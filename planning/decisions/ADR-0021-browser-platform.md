@@ -19,7 +19,7 @@ Vortex Arena needs a playable C# browser client for both its own dedicated serve
 
 - The project owns the LibGodot backport until it can qualify upstream support. Exact revisions, ABI and build flags belong in the engine lock and reproducible build instructions.
 - Legacy play needs a gateway with tightly restricted egress. Stock Xonotic sees the shared gateway IP. Placement and operation are owner decisions. A deploy requires explicit approval.
-- Legacy local hosting, browser support for downloadable mods, and Xonotic base-data delivery remain owner decisions. Any browser mod host must satisfy [ADR-0020](ADR-0020-wasm-sandbox-csharp-guests.md). These decisions are tracked independently of the required legacy multiplayer path.
+- Keep legacy local hosting through in-process loopback and qualify a browser mod host that meets [ADR-0020](ADR-0020-wasm-sandbox-csharp-guests.md). Stream cleared Xonotic base packs from the project content origin. These paths are in addition to the required stock legacy multiplayer path.
 
 ## Alternatives considered
 

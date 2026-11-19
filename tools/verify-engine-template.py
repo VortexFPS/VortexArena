@@ -71,6 +71,8 @@ import re
 import sys
 from pathlib import Path
 
+from lib.web_engine import WEB_LOCK, build_marker, wasm_has_marker
+
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 LOCKFILE = HERE / "engine-patches" / "engine.lock.json"
@@ -639,13 +641,14 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--preset-config", action="append", metavar="PRESET", default=None,
                     help="verify a preset's custom_template/release points at the pinned template (repeatable)")
     ap.add_argument("--binary", type=Path, metavar="EXE", help="verify an exported binary carries the patch markers")
+    ap.add_argument("--web-wasm", type=Path, metavar="WASM", help="verify the linked browser module carries the engine marker")
     ap.add_argument("--preset", default="windows-client", help="which preset's markers to apply (default: windows-client)")
     ap.add_argument("--lockfile", type=Path, default=LOCKFILE)
     ap.add_argument("--export-presets", type=Path, default=EXPORT_PRESETS)
     args = ap.parse_args(argv)
 
-    if not args.patches and not args.audit_presets and not args.preset_config and args.binary is None:
-        ap.error("nothing to do: pass --patches, --audit-presets, --preset-config PRESET and/or --binary EXE")
+    if not (args.patches or args.audit_presets or args.preset_config or args.binary or args.web_wasm):
+        ap.error("nothing to do: pass --patches, --audit-presets, --preset-config PRESET, --binary EXE or --web-wasm WASM")
 
     lock = load_lock(args.lockfile)
     failures: list[str] = []
@@ -674,6 +677,21 @@ def main(argv: list[str] | None = None) -> int:
         binary_failures, content_verified = check_binary(lock, args.binary, args.preset)
         failures += binary_failures
         ran.append("binary content" if content_verified else "binary canary only")
+
+    if args.web_wasm is not None:
+        web_lock = load_lock(WEB_LOCK)
+        failures += check_patches(web_lock, WEB_LOCK.parent)
+        marker = build_marker(web_lock).encode("ascii")
+        try:
+            blob = args.web_wasm.read_bytes()
+        except OSError as exc:
+            failures.append(f"{args.web_wasm}: {exc}")
+        else:
+            if not wasm_has_marker(blob, marker):
+                failures.append(f"{args.web_wasm}: missing pinned engine marker in the WebAssembly data section")
+            if b"engine.lock.json" in blob:
+                failures.append(f"{args.web_wasm}: engine lockfile contamination canary found")
+        ran.append("web engine patches and linked Wasm marker")
 
     if failures:
         print()

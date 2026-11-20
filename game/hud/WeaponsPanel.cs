@@ -133,6 +133,9 @@ public partial class WeaponsPanel : HudPanel
     // (perf 2026-08-03, R1) Driven centrally by HudManager — no per-panel Godot _Process callback.
     public override void DriveFrame(double delta) => _localClock += delta;
 
+    /// <summary><see cref="_localClock"/> when the selection highlight last slid (its own frame time).</summary>
+    private double _selSlidAt;
+
     private float NowTime()
     {
         // Prefer the sim clock, but never let a partially-wired Api (null Clock) throw from the per-frame draw
@@ -279,7 +282,13 @@ public partial class WeaponsPanel : HudPanel
         if (selIndex >= 0)
         {
             Vector2 target = CellPos(selIndex);
-            float step = (selectionSpeed <= 0f) ? 999f : (float)GetProcessDeltaTime() * selectionSpeed;
+            // The time since this panel was last DRAWN, not the frame's delta: the panel is redrawn at most
+            // hud_redraw_maxfps times a second (HudManager), so one frame's delta per draw would slide the
+            // highlight slower the faster the game ran. Bounded, so the first draw after the panel was
+            // hidden steps like a slow frame rather than jumping across the strip.
+            double sinceDraw = Math.Clamp(_localClock - _selSlidAt, 0.0, 0.1);
+            _selSlidAt = _localClock;
+            float step = (selectionSpeed <= 0f) ? 999f : (float)sinceDraw * selectionSpeed;
             _selPos = SlideToward(_selPos, target, step);
 
             // draw the highlight bg behind everything (QC draws it before the icons, while it slides)

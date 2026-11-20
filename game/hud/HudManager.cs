@@ -202,6 +202,41 @@ public partial class Hud : CanvasLayer
     private int _pongKeys;
     private int _pongKeysOld = -1;
 
+    // ---- the redraw cap (hud_redraw_maxfps) ----
+    private long _redrawInterval;        // Stopwatch ticks between redraws of one panel; 0 = every frame
+    private long _redrawIntervalReadAt;  // when the cvar and the display were last asked
+    private bool _redrawIntervalKnown;
+
+    /// <summary>
+    /// The least time between two redraws of one panel, in <c>Stopwatch</c> ticks; 0 for no cap.
+    /// <c>hud_redraw_maxfps</c>: 0 (the default) follows the display - its refresh rate, and 240 when the
+    /// display reports none; a positive number is that many redraws a second; a negative number is no cap,
+    /// which is what the HUD did before. Read once a second: the refresh-rate query is a round trip to the
+    /// display server on some platforms.
+    /// </summary>
+    private long RedrawIntervalTicks(long now)
+    {
+        if (_redrawIntervalKnown && now - _redrawIntervalReadAt < System.Diagnostics.Stopwatch.Frequency)
+            return _redrawInterval;
+        _redrawIntervalKnown = true;
+        _redrawIntervalReadAt = now;
+        var cvars = global::VortexArena.Game.Menu.MenuState.Cvars;
+        float want = string.IsNullOrWhiteSpace(cvars.GetString("hud_redraw_maxfps")) ? 0f : cvars.GetFloat("hud_redraw_maxfps");
+        double hz;
+        if (want < 0f)
+            return _redrawInterval = 0;
+        if (want > 0f)
+            hz = want;
+        else
+        {
+            hz = DisplayServer.ScreenGetRefreshRate();
+            if (!(hz > 1.0)) hz = 240.0;      // unknown (or NaN): assume a fast monitor rather than a slow one
+            else if (hz < 60.0) hz = 60.0;
+        }
+        // A hair under the period, so a game running AT the cap redraws every frame instead of every other one.
+        return _redrawInterval = (long)(System.Diagnostics.Stopwatch.Frequency / hz * 0.9);
+    }
+
     public override void _Process(double delta)
     {
         using var _hudScope = VortexArena.Game.Client.FrameProfiler.Scope("hud.mgr");
@@ -301,6 +336,9 @@ public partial class Hud : CanvasLayer
         foreach (HudPanel p in _panels)
             p.DriveFrame(delta);
 
+        long nowTicks = System.Diagnostics.Stopwatch.GetTimestamp();
+        long redrawInterval = RedrawIntervalTicks(nowTicks);
+
         foreach (HudPanel p in _panels)
         {
             // Port extras own their visibility/redraw — just keep their cvar layout fresh (full-viewport).
@@ -357,8 +395,21 @@ public partial class Hud : CanvasLayer
             // Re-record the canvas item only when the panel's displayed content actually changed (3.2-3) — most
             // dynamic panels return true (animate every frame), but the value readouts (timer/race timer/health/
             // armor/ammo/weapons) gate on an actual change so we don't re-run DrawPanel 160×/s for static content.
-            if (p.IsDynamic && p.NeedsRedraw())
+            // (perf 2026-11-19) ...and, above the display's refresh rate, not more often than the display can
+            // show it. Re-recording a panel is the expensive half of the HUD (DrawPanel formats, measures and
+            // wraps its text and issues every canvas command again): a fifth of the main thread's managed time
+            // in a sampled 500 fps capture, spent drawing each panel three or four times per refresh. A panel
+            // that is not re-recorded keeps its last picture at no cost. NeedsRedraw is only asked when the
+            // cap allows a redraw, so a panel's own change-detection always compares against what is on screen.
+            if (!p.IsDynamic)
+                continue;
+            if (redrawInterval > 0 && !p.RedrawEveryFrame && nowTicks - p.RedrawQueuedAt < redrawInterval)
+                continue;
+            if (p.NeedsRedraw())
+            {
+                p.RedrawQueuedAt = nowTicks;
                 p.QueueRedraw();
+            }
         }
 
         // Tick the configure-mode editor (QC HUD_Configure_Frame + HUD_Panel_Mouse + the PostDraw scheduling).

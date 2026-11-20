@@ -88,6 +88,12 @@ public sealed partial class ClientEntityView : Node
         // the profiler shows how many entities catharsis carries at the spawn (estimates diverged 20x).
         VortexArena.Common.Diagnostics.Prof.Mark("remote.ents", _net.RemoteIds.Count);
 
+        // (GC audit 2026-08-03) cev.drive: the per-entity proxy fill + render handoff, as a line of its own in
+        // the allocator census. (perf 2026-11-19) ONE scope around the loop, where it was one per entity:
+        // a scope is two clock reads and two allocation-counter reads, and ~170 of them a frame made this
+        // loop the profiler's own largest cost - 6% of the main thread's wall time on a machine with a slow
+        // clock, charged to the very line it was measuring. The interpolation sample is now inside the line.
+        using (FrameProfiler.Scope("cev.drive"))
         foreach (int id in _net.RemoteIds)
         {
             if (id == _net.LocalNetId)
@@ -103,10 +109,7 @@ public sealed partial class ClientEntityView : Node
             }
 
             _seen.Add(id);
-            // (GC audit 2026-08-03) cev.drive: the per-entity proxy fill + render handoff — split from the
-            // parent so the allocator census can tell the loop/interp half from the drive/render half.
-            using (FrameProfiler.Scope("cev.drive"))
-                DriveEntity(id, s, origin, angles);
+            DriveEntity(id, s, origin, angles);
         }
 
         using (FrameProfiler.Scope("cev.cull"))

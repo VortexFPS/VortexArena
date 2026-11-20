@@ -179,7 +179,7 @@ public partial class ClientWorld : Node3D
         public ItemTintSpec ItemTintSpecApplied;
         public bool ItemTintSpecValid;
         public int ItemTintSpecMeshCount;
-        public ulong ItemTintSpecFirstMeshId;
+        public MeshInstance3D? ItemTintSpecFirstMesh;
         /// <summary>PER-ENTITY dark-ghost flat (whole-mesh MaterialOverride). Never shared across entities:
         /// CsqcModelEffects' render-flag setters mutate any BaseMaterial3D MaterialOverride in place (additive/
         /// fullbright/nodepthtest), so a shared cached flat would be corrupted for every ghost at once.</summary>
@@ -192,8 +192,31 @@ public partial class ClientWorld : Node3D
         public int PaintKeyWeapon = -1;
         public bool PaintHas;
         public ItemPaint PaintCached;
+        // (perf 2026-11-19) What the entity's classname and model SAY it is, resolved once per (classname,
+        // model) pair instead of by case-insensitive string scans per entity per frame. Keyed on the two
+        // string references: an entity's classname and model change a handful of times in its life.
+        public string? KindKeyClass, KindKeyModel;
+        public bool KindItemClass;    // classname is item / item_* / weapon_* / ammo_*
+        public bool KindWeaponClass;  // classname starts with weapon_
+        public bool KindCtfFlag;      // model path contains ctf/flag
     }
     private readonly Dictionary<int, CsqcState> _csqc = new();
+
+    /// <summary>Brings <see cref="CsqcState"/>'s Kind* flags up to date with the entity's classname and model.</summary>
+    private static void RefreshKind(Entity e, CsqcState st)
+    {
+        if (ReferenceEquals(st.KindKeyClass, e.ClassName) && ReferenceEquals(st.KindKeyModel, e.Model))
+            return;
+        string cn = e.ClassName;
+        st.KindKeyClass = cn;
+        st.KindKeyModel = e.Model;
+        st.KindWeaponClass = cn.StartsWith("weapon_", StringComparison.OrdinalIgnoreCase);
+        st.KindItemClass = st.KindWeaponClass
+            || cn.Equals("item", StringComparison.OrdinalIgnoreCase)
+            || cn.StartsWith("item_", StringComparison.OrdinalIgnoreCase)
+            || cn.StartsWith("ammo_", StringComparison.OrdinalIgnoreCase);
+        st.KindCtfFlag = IsCtfFlagModel(e);
+    }
 
     /// <summary>Pool of positional audio players reused for one-shot sound events.</summary>
     private readonly List<AudioStreamPlayer3D> _audioPool = new();
@@ -597,17 +620,26 @@ public partial class ClientWorld : Node3D
     /// Safe to call every snapshot for the same entity — it creates on first sight, updates thereafter.
     /// </summary>
     // (GC audit 2026-08-03) Per-entity vehicle-classification cache — see the note at the call site.
-    private struct VehicleKindCacheEntry { public string? Cls; public string? Model; public VehicleCatalog.VehicleKind Kind; }
+    // (perf 2026-11-19) The same entry also carries the projectile verdict. IsProjectile is up to 38
+    // case-insensitive substring searches over the classname and the model path, and it ran for every entity
+    // on every frame (4% of the main thread's managed time in a sampled capture) to reach an answer that,
+    // like the vehicle kind, can only change when one of those two strings does.
+    private struct VehicleKindCacheEntry { public string? Cls; public string? Model; public VehicleCatalog.VehicleKind Kind; public bool Projectile; }
     private readonly System.Collections.Generic.Dictionary<int, VehicleKindCacheEntry> _vehicleKindCache = new();
 
-    private VehicleCatalog.VehicleKind ClassifyVehicleCached(Entity e)
+    private VehicleKindCacheEntry ClassifyCached(Entity e)
     {
         if (_vehicleKindCache.TryGetValue(e.Index, out VehicleKindCacheEntry c)
             && c.Cls == e.ClassName && c.Model == e.Model)
-            return c.Kind;
-        VehicleCatalog.VehicleKind kind = VehicleCatalog.Classify(e.ClassName + " " + e.Model);
-        _vehicleKindCache[e.Index] = new VehicleKindCacheEntry { Cls = e.ClassName, Model = e.Model, Kind = kind };
-        return kind;
+            return c;
+        bool projectile = IsProjectile(e);
+        // A projectile is routed before the vehicle test is reached, so its kind is never asked for.
+        VehicleCatalog.VehicleKind kind = projectile
+            ? VehicleCatalog.VehicleKind.None
+            : VehicleCatalog.Classify(e.ClassName + " " + e.Model);
+        c = new VehicleKindCacheEntry { Cls = e.ClassName, Model = e.Model, Kind = kind, Projectile = projectile };
+        _vehicleKindCache[e.Index] = c;
+        return c;
     }
 
     public void OnEntityUpdate(Entity entity) => OnEntityUpdate(entity, frameDriven: false);
@@ -626,7 +658,8 @@ public partial class ClientWorld : Node3D
         if (frameDriven) _frameDriven.Add(entity.Index);
         else _frameDriven.Remove(entity.Index);
 
-        if (IsProjectile(entity))
+        VehicleKindCacheEntry kindOf = ClassifyCached(entity);
+        if (kindOf.Projectile)
         {
             if (Projectiles.IsTracking(entity.Index)) Projectiles.OnUpdate(entity);
             else Projectiles.OnSpawn(entity);
@@ -640,7 +673,7 @@ public partial class ClientWorld : Node3D
         // the ~15 MB/s ambient churn at 88 entities; the cev.drive line of the new allocator census). The
         // verdict only changes when the identity strings change, so it is cached per entity index and
         // re-derived on an (alloc-free) value mismatch.
-        if (ClassifyVehicleCached(entity) != VehicleCatalog.VehicleKind.None)
+        if (kindOf.Kind != VehicleCatalog.VehicleKind.None)
         {
             UpdateVehicle(entity);
             return;
@@ -1288,7 +1321,7 @@ public partial class ClientWorld : Node3D
                 // QC ENT_CLIENT_STATUSEFFECTS frozen: hold the skeletal pose static while encased (the ice block
                 // freezes the animation, not just the tint). Set from the networked StatusEffects bitmap before posing.
                 pm.FrozenHold = HasStatusEffect(e, StatusEffectsCatalog.Frozen);
-                pm.Pose(e, dtAnim, poseCull, isLocal, distSq, cullDistSq, serverNow);
+                pm.Pose(e, dtAnim, poseCull, isLocal, distSq, cullDistSq, serverNow, hidden: !wantVisible);
                 // Cosmetic add-on layer also attaches to the skeletal player node (it follows origin/yaw like the
                 // EntityNode path) so the ice block / held buff glow ride the posed body too.
                 _cosmetics.Drive(e, pm);
@@ -1530,6 +1563,9 @@ public partial class ClientWorld : Node3D
     /// the LOD distance pick (<see cref="CsqcModelLod"/>, best-effort — see note), and the EF_*/MF_* effects pass
     /// (<see cref="CsqcModelEffects"/>). Mirrors the QC order: appearance → LOD → effects.
     /// </summary>
+    private float _ghostAlphaThisFrame = 0.45f, _stayAlphaThisFrame = 0.75f;
+    private float _itemsMaxDistThisFrame = 4500f, _itemsFadeDistThisFrame = 500f;
+
     private void DriveCsqcModelHooks(float delta)
     {
         if (_entityNodes.Count == 0 && _playerModels.Count == 0)
@@ -1538,13 +1574,6 @@ public partial class ClientWorld : Node3D
         float frameTime = Mathf.Clamp(delta, 0f, 0.1f); // QC bound(0, frametime, 0.1) used for the particle bursts
         NVec3? viewOrigin = ViewOrigin();
 
-        // LOD cvars are frame-invariant — read them ONCE here instead of per entity inside ApplyLod (it ran
-        // ~4 cvar lookups × every entity × every frame, all for a result the port currently discards). cfg seta
-        // overrides the qh inline defaults (768/2304) with 1024/3072 at runtime.
-        int lodPlayerDR = (int)CvarF("cl_playerdetailreduction", 4f);
-        int lodModelDR = (int)CvarF("cl_modeldetailreduction", 1f);
-        float lodDist1 = CvarF("cl_loddistance1", 1024f);
-        float lodDist2 = CvarF("cl_loddistance2", 3072f);
         // Weapon-item duotone toggle — frame-invariant, read ONCE (the resting-tint pass runs per item).
         bool weaponItemColors = CvarF("cl_weapon_item_colors", 1f) != 0f;
         // Ghost / weapon-stay colormods, same story: CvarColormod does a GetString + a token split + a float[]
@@ -1552,6 +1581,16 @@ public partial class ClientWorld : Node3D
         // frame with 20-30 items awaiting respawn, almost all of it discarded by ApplyItemTint's change gate.
         _ghostColorThisFrame = CvarColormod("cl_ghost_items_color", new Godot.Vector3(-1f, -1f, -1f));
         _stayColorThisFrame = CvarColormod("cl_weapon_stay_color", new Godot.Vector3(2f, 0.5f, 0.5f));
+        // (perf 2026-11-19) The rest of what the per-entity passes below read from the cvar store, read once:
+        // each was two string-keyed lookups per item (or per entity) per frame for a frame-invariant value.
+        _ghostAlphaThisFrame = Mathf.Clamp(CvarF("cl_ghost_items", 0.45f), 0f, 1f);       // QC autocvar_cl_ghost_items
+        _stayAlphaThisFrame = Mathf.Clamp(CvarF("cl_weapon_stay_alpha", 0.75f), 0f, 1f);  // xonotic-client.cfg 0.75
+        _itemsMaxDistThisFrame = CvarF("g_items_maxdist", 4500f);
+        _itemsFadeDistThisFrame = CvarF("cl_items_fadedist", 500f);
+        // Whether the dynamic-light probe can do anything this frame. When it cannot (no light grid bound, or
+        // the DarkPlaces colour pipeline lights models per pixel) the loop skips it without first fetching
+        // the node's global position from the engine - which is what it used to do for every entity.
+        bool lightProbe = ModelLightProbe.Active;
 
         // (perf 2026-08-03) Iterate the live set DriveEntityNodes already collected + validated this frame,
         // not the dictionary again: same entities, same order, one walk and one round of validity checks.
@@ -1559,13 +1598,15 @@ public partial class ClientWorld : Node3D
         foreach ((EntityNode node, Entity e) in _liveEntityScratch)
         {
             CsqcState st = CsqcStateFor(e);
+            RefreshKind(e, st);
 
             // (N2) Dynamic lights on grid-lit models. The baked grid knows where the map lamps are and
             // nothing else, so without this an explosion lights the wall behind a player and leaves the
             // player exactly as dim as before. Feeds the skin shader lobe 2, which the per-pixel grid leaves
             // free; no-op when no grid is bound (lobe 2 then belongs to the CPU sample).
-            ModelLightProbe.Apply(CsqcModelEffects.GetCachedMeshes(st.Effects, node),
-                node.GlobalPosition, ref st.LightProbe);
+            if (lightProbe)
+                ModelLightProbe.Apply(CsqcModelEffects.GetCachedMeshes(st.Effects, node),
+                    node.GlobalPosition, ref st.LightProbe);
 
             // (1) APPEARANCE (player models only): the FORCECOLORS reassignment + glowmod from the colormap +
             //     the cl_deathglow death fade. MUST run before LOD in QC; here LOD is a no-op swap so order is
@@ -1606,7 +1647,7 @@ public partial class ClientWorld : Node3D
                     st.Effects.Tint.Valid = false;
                 }
             }
-            else if (IsCtfFlagModel(e))
+            else if (st.KindCtfFlag)
             {
                 // playtest-bugs #8: the CTF flag banner (banner.tga + banner_shirt.tga) auto-compiles to the
                 // team-colorable PlayerSkinShader with shirt_color defaulting to black (→ the flag reads gray).
@@ -1624,8 +1665,9 @@ public partial class ClientWorld : Node3D
             // so the SetColormod above stays; this only adds the ice geometry.
             _cosmetics.Drive(e, node);
 
-            // (2) LOD: compute the index (faithful math) — see ApplyLod for the swap caveat.
-            ApplyLod(e, st, viewOrigin, lodPlayerDR, lodModelDR, lodDist1, lodDist2);
+            // (2) LOD: QC picks a level of detail here. The port has no alternate models to swap to, so the
+            //     pick was computed (a distance and a few branches per entity per frame) and discarded; it is
+            //     not computed until there is something to do with it. ApplyLod is where that goes.
 
             // (3) EFFECTS: EF_* lights/particles/render-flags from the networked Effects bitfield. MF_* model
             //     flags aren't networked, so 0 here for remote entities (EF_BRIGHTFIELD trail still applies) —
@@ -1662,7 +1704,7 @@ public partial class ClientWorld : Node3D
             //     expiring (despawn) factors on top. The port composes the same way: distFade is the base, the
             //     ghost/despawn fade multiplies onto it. An available, non-expiring item that is also un-faded by
             //     distance resets to opaque once (no per-frame churn).
-            if (IsItemEntity(e))
+            if (st.KindItemClass || e.ItemAnimate != 0 || e.ItemExpiringFx || !e.ItemAvailable)   // IsItemEntity
             {
                 float distAlpha = ItemDistanceAlpha(e, viewOrigin); // QC lines 144-158 base alpha
                 if (e.ItemExpiringFx)
@@ -1675,8 +1717,7 @@ public partial class ClientWorld : Node3D
                     DriveItemGhostFx(node, st, distAlpha);
                     st.ItemFaded = true;
                 }
-                else if (e.ClassName.StartsWith("weapon_", System.StringComparison.OrdinalIgnoreCase)
-                         && (e.Effects & CsqcModelEffectFlags.EF_STARDUST) != 0)
+                else if (st.KindWeaponClass && (e.Effects & CsqcModelEffectFlags.EF_STARDUST) != 0)
                 {
                     // QC ItemDraw weapon-stay branch (client/items/items.qc): a still-pickable g_weapon_stay
                     // ghost (Item_Show mode 0 set EF_STARDUST + cleared the live marker server-side; it stays
@@ -1730,7 +1771,7 @@ public partial class ClientWorld : Node3D
     /// </summary>
     private void DriveItemStayFx(EntityNode node, CsqcState st, float distAlpha = 1f)
     {
-        float stay = Mathf.Clamp(CvarF("cl_weapon_stay_alpha", 0.75f), 0f, 1f); // xonotic-client.cfg default 0.75
+        float stay = _stayAlphaThisFrame; // cl_weapon_stay_alpha, read once a frame in DriveCsqcModelHooks
         float alpha = stay * Mathf.Clamp(distAlpha, 0f, 1f); // QC: alpha = distFade; then alpha *= cl_weapon_stay_alpha
         SetTreeTransparency(node, st, 1f - alpha);
         ApplyItemTint(node, st, ItemTintSpec.ForColormod(_stayColorThisFrame));
@@ -1749,7 +1790,7 @@ public partial class ClientWorld : Node3D
     /// </summary>
     private void DriveItemGhostFx(EntityNode node, CsqcState st, float distAlpha = 1f)
     {
-        float ghost = Mathf.Clamp(CvarF("cl_ghost_items", 0.45f), 0f, 1f); // QC autocvar_cl_ghost_items default 0.45
+        float ghost = _ghostAlphaThisFrame; // cl_ghost_items, read once a frame in DriveCsqcModelHooks
         float alpha = ghost * Mathf.Clamp(distAlpha, 0f, 1f); // QC: alpha = distFade; then alpha *= cl_ghost_items
         SetTreeTransparency(node, st, 1f - alpha);
         ApplyItemTint(node, st, ItemTintSpec.ForColormod(_ghostColorThisFrame));
@@ -1797,7 +1838,7 @@ public partial class ClientWorld : Node3D
     {
         // fade_end: the per-item networked value isn't carried on the port wire, so use g_items_maxdist (the
         // server's fallback when fade_end is 0). 0 / unset → no distance fade (QC: `if(this.fade_end ...)`).
-        float fadeEnd = CvarF("g_items_maxdist", 4500f);
+        float fadeEnd = _itemsMaxDistThisFrame;   // g_items_maxdist, read once a frame in DriveCsqcModelHooks
         if (fadeEnd <= 0f || viewOrigin is not { } org)
             return 1f;
 
@@ -1806,7 +1847,7 @@ public partial class ClientWorld : Node3D
         if (originDist > fadeEnd)
             return 0f; // fully past the draw distance → hidden (QC alpha = 0)
 
-        float fadeDist = CvarF("cl_items_fadedist", 500f); // xonotic-client.cfg default 500; 0 disables fading
+        float fadeDist = _itemsFadeDistThisFrame; // cl_items_fadedist (default 500; 0 disables fading), read once a frame
         if (fadeDist <= 0f)
             return 1f;
 
@@ -1900,8 +1941,8 @@ public partial class ClientWorld : Node3D
             liveFlat.BlendMode = BaseMaterial3D.BlendModeEnum.Mix;
         }
 
-        if (st.ItemTintSpecValid && st.ItemTintSpecApplied == spec
-            && st.ItemTintSpecMeshCount == meshes.Count && st.ItemTintSpecFirstMeshId == FirstMeshId(meshes))
+        if (st.ItemTintSpecValid && st.ItemTintSpecMeshCount == meshes.Count
+            && ReferenceEquals(st.ItemTintSpecFirstMesh, FirstMesh(meshes)) && st.ItemTintSpecApplied == spec)
             return;
 
         // Channel 1 — instance uniforms. ONLY touched when a Duotone is being painted or was the previously
@@ -1957,13 +1998,15 @@ public partial class ClientWorld : Node3D
         st.ItemTintSpecApplied = spec;
         st.ItemTintSpecValid = true;
         st.ItemTintSpecMeshCount = meshes.Count;
-        st.ItemTintSpecFirstMeshId = FirstMeshId(meshes);
+        st.ItemTintSpecFirstMesh = FirstMesh(meshes);
     }
 
-    /// <summary>Mesh-list identity fingerprint for the item tint change gate: first instance id (0 = empty).
-    /// Combined with the count it catches a same-count model swap (ModelTint.TintCache pattern).</summary>
-    private static ulong FirstMeshId(List<MeshInstance3D> meshes)
-        => meshes.Count > 0 ? meshes[0].GetInstanceId() : 0;
+    /// <summary>Mesh-list identity fingerprint for the item tint change gate: the first mesh (null = empty).
+    /// Combined with the count it catches a same-count model swap (ModelTint.TintCache pattern). The object
+    /// itself rather than its instance id: asking for the id is a call into the engine, and this is asked
+    /// per item per frame.</summary>
+    private static MeshInstance3D? FirstMesh(List<MeshInstance3D> meshes)
+        => meshes.Count > 0 ? meshes[0] : null;
 
     /// <summary>
     /// Paint an item's RESTING tint — what an available, un-fx'd pickup looks like. Weapons get the two-tone
@@ -2459,22 +2502,6 @@ public partial class ClientWorld : Node3D
         return false;
     }
 
-    /// <summary>
-    /// True when <paramref name="e"/> is a world pickup (the QC <c>ENT_CLIENT_ITEM</c> the client ItemDraw alpha
-    /// pass runs for) — a spawned <c>item</c>/<c>item_*</c>/<c>weapon_*</c>/<c>ammo_*</c> classname (the same set
-    /// <see cref="IsProjectile"/> excludes from projectile routing), or any entity already carrying a networked
-    /// item render status (animate class / not-available / expiring). Gates the item-only ghost/despawn/distance
-    /// fade so it never touches players or monsters (which would wrongly hide a distant enemy under the distance
-    /// fade — QC ItemDraw runs only for the item entity class).
-    /// </summary>
-    private static bool IsItemEntity(Entity e)
-    {
-        string cn = e.ClassName.ToLowerInvariant();
-        if (cn == "item" || cn.StartsWith("item_") || cn.StartsWith("weapon_") || cn.StartsWith("ammo_"))
-            return true;
-        // A networked item that arrived as the generic proxy classname still carries item render status.
-        return e.ItemAnimate != 0 || e.ItemExpiringFx || !e.ItemAvailable;
-    }
 
     // =================================================================================================
     //  Vehicles (dedicated visual driver)

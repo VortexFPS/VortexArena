@@ -88,6 +88,7 @@ public static class LegacyData
         {
             string root = Path.Combine(UserRoot, "texcache-dl", packageSetKey);
             Directory.CreateDirectory(root);
+            VortexArena.Game.Loaders.AssetSystem.DropOpaqueJpegAlphaCacheEntries(files, root);
             if (files.Mount(root)) assets.DdsCacheRoot = root;
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException) { }
@@ -283,6 +284,7 @@ public static class LegacyData
             bool mounted = false;
             foreach (string path in files.MountedPaths)
                 if (string.Equals(path, root, StringComparison.OrdinalIgnoreCase)) { mounted = true; break; }
+            if (!mounted) VortexArena.Game.Loaders.AssetSystem.DropOpaqueJpegAlphaCacheEntries(files, root);
             if (mounted || files.Mount(root)) assets.DdsCacheRoot = root;
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException) { }

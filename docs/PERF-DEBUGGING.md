@@ -211,6 +211,15 @@ and GPU cost from the `gpu` column of a 1080p capture - the measured GPU time do
 Check the clock too: on a virtual machine whose clock source is not the TSC (`kvm-clock` here) a timestamp
 costs hundreds of nanoseconds, which makes every profiler scope several times dearer than on the dev box.
 
+### Tried and not worth it: filling remote-entity proxies once per snapshot (2026-11-20)
+
+`ClientEntityView` copies ~50 snapshot fields onto each remote proxy every frame, though snapshots arrive
+64-72 times a second. Copying only on a new snapshot, with a check every 16 frames that repairs a proxy
+something else wrote, was built and tested (local branch `perf/proxy-fill-per-snapshot`) and measured flat:
+1.78 vs 1.79 ms over three interleaved pairs on catharsis with 6 bots. Timed alone, the copy is about 5 us a
+frame for 170 proxies; the bookkeeping that makes skipping it safe costs more than that. Most of the profiler's
+`cev.drive` line is the render handoff (`OnEntityUpdate`) after the copy, not the copy.
+
 ## Discipline (what past hunts taught — the postmortems)
 
 - **Measure before theorizing.** The ENet-throttle spawn-stutter burned days of wrong guesses until live

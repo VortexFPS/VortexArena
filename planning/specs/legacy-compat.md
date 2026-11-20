@@ -658,6 +658,59 @@ entities 0.07, transforms 0.06). A burst of some thousand `gettaginfo` calls whe
 (3 to 5 ms in one message, about every second in a fight). The frame in which the watched player changes (20 to
 40 ms: the program's own work plus HUD pictures loaded on first use). The level-change trim (above).
 
+### Round six: against a stock 0.8.6 server on Linux (added 2026-11-19)
+
+**The harness.** A stock Xonotic 0.8.6 `xonotic-linux64-dedicated` on 127.0.0.1 (stormkeep, deathmatch, six
+bots, `sv_public -1`), joined with `--legacy-data <0.8.6 data> --legacy-connect 127.0.0.1:26010`. Sessions
+against a live server do not compare: each lands on another spectator view and the frame swings 15 % from one
+session to the next. So the server recorded one session itself (`sv_autodemo_perclient 1`, which writes a
+`.dem` that carries the client program) and both builds replayed that file with `--legacy-demo`. Frame times
+from `--bench-out` with the frame profiler off (docs/PERF-DEBUGGING.md), 320x180 so the frame is bound by the
+processor; the machine a six-core Ryzen 5 3600 with no display (Xvfb). Three interleaved pairs agreed to 1 %.
+
+**Where it started**: 1.93 ms a frame, of which the legacy node 1.39 and the client program 1.30 - the
+interpreter about 0.6, the builtins about 0.7 (addentities 0.26: skeleton poses 0.08, network entities 0.05,
+transforms 0.03, placement 0.03). The headless `perf` harness on the same level reads 0.69 ms for the program
+with 59,000 statements, 1,940 function entries (4.1 local cells each) and 2,000 builtin calls a frame, and
+0.63 when the same frame is drawn again warm: on this machine cold memory is a tenth of it, not the half it was
+on the development machine.
+
+**What was changed** (same memory digest from the `perf` harness; same picture at the same moments of the
+recording, cull on against cull off, to under 0.2 % of the pixels):
+
+- *Entities the level's visibility data proves out of sight are not placed, posed or drawn*
+  (`GodotLegacyPresentation.PvsCulled`; DarkPlaces' R_View_UpdateEntityVisible). Xonotic's program submits
+  every pickup of the level every frame and turns and bobs each one: about twenty of seventy entities a frame
+  on stormkeep were behind walls, and their node transforms were a tenth of the main thread's time.
+  `r_pvs_cull_entities 0` (the native game's switch) or `VORTEX_LEGACY_NOCULL=1` turns it off; the status line
+  counts them ("N out of sight").
+- *A bone is sent to the engine in one call* (`SetBonePose`), compared as a matrix, where it was a position and
+  a rotation each compared and sent on its own, with the rotation extracted for every bone to have something
+  to compare.
+- *stringwidth remembers whole answers*, not only the width of one stretch at one glyph size: the layout, the
+  colour-code strip and the stretch walk were redone sixty times a frame for the same strings.
+- *The glyph atlas does not ask the engine for a font file's id, or whether a file has a character, per
+  glyph* (shared with the native HUD's text).
+- *renderscene tells the camera what changed*; *function entry and exit copy a handful of local cells
+  without a call to the general memory move*; the world's small surfaces are merged into coarser cells
+  (`r_world_cell_merge`, shared with the native game).
+
+**Measured** (mean of three, the recording's seconds 20 to 60): 1.93 -> 1.84 ms a frame (518 -> 542 a
+second); the legacy node 1.39 -> 1.29; the client program 1.30 -> 1.21; 9.8 -> 7.1 KB allocated a frame.
+
+**What is left, by size.** The interpreter, as before - and here the numbers say what would have to change:
+the loop's own floor is 1.8 ns an instruction and the frame pays about 7, the difference being calls (a
+function entry and return every 30 statements, a builtin every 30) and branches the processor cannot guess.
+Short of compiling the program - with calls between its functions compiled too, which the attempt recorded
+in `QcVm.Run.cs` did not do - there is no large step left in it. Then the builtins' own work: 25 box traces
+(0.07 ms), skel_build (0.05), the poses of the players in view.
+
+**Seen on the way, not fixed.** A level load under heavy machine load can abort with `malloc(): unsorted
+double linked list corrupted` between the server's banner and "map loaded" - once in 25 loads with the build
+from before this round, with four cores kept busy (`_scratch/crashloop.sh`); the heap is damaged by something
+on the load path that races. Every run also ends in a segmentation fault at exit after
+"finalize can only be called from the render thread", which is why a redirected stdout loses its tail.
+
 ## 15. Colour: the picture is computed the way DarkPlaces computes it (added 2026-10-08)
 
 **What was wrong.** Legacy compatibility mode drew Xonotic's data with the native game's shaders, and the picture

@@ -109,6 +109,9 @@ public sealed partial class QcVm
         _functionInfo = info;
     }
 
+    /// <summary>The most local cells <see cref="EnterFunction"/> and <see cref="LeaveFunction"/> copy one by one.</summary>
+    private const int SmallLocals = 16;
+
     private int EnterFunction(int function)
     {
         ref FunctionInfo f = ref _functionInfo[function];
@@ -126,11 +129,22 @@ public sealed partial class QcVm
 
         // Functions share global cells for their locals (gmqcc -Ooverlap-locals), so whatever is in this
         // function's range belongs to a caller: save it, and put it back on return.
-        new ReadOnlySpan<int>(_globals, f.ParmStart, locals).CopyTo(new Span<int>(_localStack, _localStackUsed, locals));
-        _localStackUsed += locals;
-
         // Unchecked: the loader proved that ParmStart plus the parameters' cells lies inside the globals.
         ref int g = ref MemoryMarshal.GetArrayDataReference(_globals);
+        if (locals <= SmallLocals)
+        {
+            // (perf 2026-11-19) Most functions have a handful of local cells (4.1 on average over a frame of
+            // Xonotic's client program, 1,900 entries a frame): copied here, cell by cell, rather than
+            // through two bounds-checked spans and a call to the general memory move, which costs more to
+            // reach than these few cells cost to copy. The checks above already proved both ranges.
+            ref int stack = ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(_localStack), _localStackUsed);
+            ref int own = ref Unsafe.Add(ref g, f.ParmStart);
+            for (int i = 0; i < locals; i++) Unsafe.Add(ref stack, i) = Unsafe.Add(ref own, i);
+        }
+        else
+            new ReadOnlySpan<int>(_globals, f.ParmStart, locals).CopyTo(new Span<int>(_localStack, _localStackUsed, locals));
+        _localStackUsed += locals;
+
         int o = f.ParmStart;
         uint sizes = f.ParmSizes;
         for (int i = 0, parm = ProgsFile.OfsParm0; i < f.NumParms; i++, parm += 3, sizes >>= 2)
@@ -157,7 +171,14 @@ public sealed partial class QcVm
         ref FunctionInfo f = ref _functionInfo[_currentFunction];
         int locals = f.Locals;
         _localStackUsed -= locals;
-        new ReadOnlySpan<int>(_localStack, _localStackUsed, locals).CopyTo(new Span<int>(_globals, f.ParmStart, locals));
+        if (locals <= SmallLocals)
+        {
+            ref int stack = ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(_localStack), _localStackUsed);
+            ref int own = ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(_globals), f.ParmStart);
+            for (int i = 0; i < locals; i++) Unsafe.Add(ref own, i) = Unsafe.Add(ref stack, i);
+        }
+        else
+            new ReadOnlySpan<int>(_localStack, _localStackUsed, locals).CopyTo(new Span<int>(_globals, f.ParmStart, locals));
         _depth--;
         _currentFunction = _stackFunction[_depth];
         return _stackStatement[_depth];

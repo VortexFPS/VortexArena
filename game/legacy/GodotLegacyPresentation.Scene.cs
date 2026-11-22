@@ -78,8 +78,14 @@ public sealed partial class GodotLegacyPresentation
         // entities, most frames: items, torches, a player standing still) makes no call into the engine for it.
         public bool HasPlacement, Shown;
         public BoneMatrix Placement;
-        public Vector3[]? PosePositions;
-        public Quaternion[]? PoseRotations;
+        /// <summary>The bone-local pose last handed to the skeleton, per bone (NaN before the first).</summary>
+        public Transform3D[]? PoseLocals;
+        // The visibility cull (PvsCulled): how far the model reaches from its origin (0 = not measured yet,
+        // negative = too large to cull), and the last answer with what it was an answer about.
+        public float CullRadius;
+        public int CullStamp = -1;
+        public NVec3 CullOrigin;
+        public bool CullHidden;
         // The scene frame in which the entity stopped being submitted (see StealIdle).
         public long HiddenAt;
         // A Quake 1 format level (GodotLegacyPresentation.Q1.cs): the map this brush model is of, and the
@@ -147,6 +153,7 @@ public sealed partial class GodotLegacyPresentation
         _polygonMesh.ClearSurfaces();
         _ledger.BeginFrame();
         _idleFrame++;
+        BeginCullFrame();
         _refdef.BeginFrame();
         _listenerOverridden = false;
     }
@@ -396,6 +403,7 @@ public sealed partial class GodotLegacyPresentation
         if (s_debugEntities && _debugEntities.Count < 300)
             _debugEntities.Add(string.Create(System.Globalization.CultureInfo.InvariantCulture,
                 $"net {key - NetworkKeyBase,4} {model} ef {entity.Effects}->{effects} a {entity.Alpha} skin {entity.Skin} fr {entity.Frame} org {origin.X:0.#} {origin.Y:0.#} {origin.Z:0.#} ang {angles.X:0.#} {angles.Y:0.#} {angles.Z:0.#} meshes {proxy.Geometry.Count}{Q1DebugSubmodel(proxy)}"));
+        if ((effects & EfNoDepthTest) == 0 && PvsCulled(proxy, placement.Origin, scale)) return;
         if (!PlaceProxy(proxy, placement)) return;
         if (_levelQ1 is not null) ApplyQ1ModelLight(proxy, placement.Origin);
         if (proxy.Q1 is not null) ApplyQ1Frame(proxy, entity.Frame);
@@ -446,6 +454,122 @@ public sealed partial class GodotLegacyPresentation
         return now;
     }
 
+    // ---- entities the level's visibility data proves cannot be seen -------------------------------------
+    //
+    // (perf 2026-11-19) R_View_UpdateEntityVisible: DarkPlaces does not draw an entity whose box touches no
+    // leaf visible from the view ("BoxTouchingVisibleLeafs"). Legacy mode drew - and before that, moved,
+    // posed and tinted - every entity the program or the server submitted, wherever it was. Xonotic's
+    // program submits every pickup of the level on every frame and bobs and turns each one, so on a stock
+    // map some sixty node transforms a frame were sent to the engine for things behind walls: a tenth of
+    // the main thread's time in a sampled replay, before the renderer's share of drawing those the frustum
+    // did not happen to exclude. An entity that fails the test is hidden and nothing else is done for it;
+    // the frame it passes again it is placed and shown by the same code as always.
+    //
+    // Conservative on purpose (hiding something visible is far worse than drawing something hidden):
+    //  - the view is the one the last frame was drawn from OR where the view stands when the entity is
+    //    submitted - whichever sees it. The program usually sets the view before it submits, but need not;
+    //  - the box is the model's own reach around the origin, padded; a model that reaches further than
+    //    MaxCullRadius, a map submodel, a view model and anything drawn over the depth buffer are never culled;
+    //  - no visibility data, or a view outside the level: everything is drawn.
+    // r_pvs_cull_entities 0 (the native game's switch for the same cull) turns it off.
+
+    private const float CullPadding = 32f, MaxCullRadius = 1024f;
+    private bool _cullOn;
+    private int _cullStamp, _cullPrevCluster = -1, _cullNowCluster = -1, _cullStampPrev = int.MinValue, _cullStampNow = int.MinValue;
+    private bool _cullNowKnown;
+    private VortexArena.Formats.Bsp.BspPvs? _cullPvs;
+
+    /// <summary>Entities hidden by the visibility cull in the frame being built (for the status line).</summary>
+    public int CulledThisFrame { get; private set; }
+
+    private void BeginCullFrame()
+    {
+        CulledThisFrame = 0;
+        _cullNowKnown = false;
+        _cullPvs = DpPvs() is { HasVis: true } pvs ? pvs : null;
+        _cullOn = _cullPvs is not null && !s_noCull && VortexArena.Game.Menu.MenuState.Cvars is { } cvars
+            && (string.IsNullOrWhiteSpace(cvars.GetString("r_pvs_cull_entities")) || cvars.GetFloat("r_pvs_cull_entities") != 0f);
+    }
+
+    private static readonly bool s_noCull = System.Environment.GetEnvironmentVariable("VORTEX_LEGACY_NOCULL") == "1";
+
+    /// <summary>RenderScene fixed the frame's view: the cluster the next frame's entities are tested from.</summary>
+    private void NoteCullView(QcVector origin)
+    {
+        if (_cullPvs is { } pvs && Finite(origin)) _cullPrevCluster = pvs.LeafCluster(pvs.FindLeaf(N(origin)));
+        else _cullPrevCluster = -1;
+    }
+
+    /// <summary>True when <paramref name="proxy"/> at <paramref name="origin"/> cannot be seen, in which case it
+    /// has been hidden and the caller does nothing more for it this frame.</summary>
+    private bool PvsCulled(Proxy proxy, NVec3 origin, float scale)
+    {
+        if (!_cullOn || proxy.IsSubmodel || proxy.Node is not { } node || _cullPvs is not { } pvs) return ClearCull(proxy);
+        if (proxy.CullRadius == 0) proxy.CullRadius = MeasureCullRadius(proxy);
+        if (proxy.CullRadius < 0 || !Finite(origin)) return ClearCull(proxy);
+        if (!_cullNowKnown)
+        {
+            _cullNowKnown = true;
+            _cullNowCluster = Finite(View.Origin) ? pvs.LeafCluster(pvs.FindLeaf(N(View.Origin))) : -1;
+            if (_cullNowCluster != _cullStampNow || _cullPrevCluster != _cullStampPrev)
+            {
+                _cullStampNow = _cullNowCluster;
+                _cullStampPrev = _cullPrevCluster;
+                _cullStamp++;
+            }
+        }
+        // A view outside the level (a spectator in a wall) sees everything.
+        if (_cullNowCluster < 0 || _cullPrevCluster < 0) return ClearCull(proxy);
+
+        // The last answer stands while neither view has changed cluster and the entity is still inside the
+        // padding of the box that was tested: that box contains the box asked about now.
+        bool hidden;
+        if (proxy.CullStamp == _cullStamp && NVec3.DistanceSquared(proxy.CullOrigin, origin) < CullPadding * CullPadding)
+            hidden = proxy.CullHidden;
+        else
+        {
+            float reach = proxy.CullRadius * MathF.Max(1f, scale) + CullPadding * 2f;
+            NVec3 box = new(reach, reach, reach);
+            hidden = !pvs.BoxAnyClusterVisibleFrom(_cullNowCluster, origin - box, origin + box)
+                && (_cullPrevCluster == _cullNowCluster || !pvs.BoxAnyClusterVisibleFrom(_cullPrevCluster, origin - box, origin + box));
+            proxy.CullStamp = _cullStamp;
+            proxy.CullOrigin = origin;
+            proxy.CullHidden = hidden;
+        }
+        if (!hidden) return false;
+        CulledThisFrame++;
+        if (proxy.Shown)
+        {
+            proxy.Shown = false;
+            node.Visible = false;
+        }
+        return true;
+    }
+
+    private static bool ClearCull(Proxy proxy)
+    {
+        proxy.CullStamp = -1;
+        return false;
+    }
+
+    // How far a model's meshes reach from its origin, generously: for each mesh the farthest its box can be.
+    // Negative for a model too large to cull by a box around its origin.
+    private static float MeasureCullRadius(Proxy proxy)
+    {
+        float reach = 0;
+        foreach (GeometryInstance3D geometry in proxy.Geometry)
+        {
+            if (!GodotObject.IsInstanceValid(geometry)) continue;
+            Aabb box = geometry.GetAabb();
+            reach = MathF.Max(reach, geometry.Position.Length() + box.Position.Length() + box.Size.Length());
+        }
+        // A model with no mesh yet (still loading) is measured again when it has one.
+        if (proxy.Geometry.Count == 0) return 0;
+        // An animated model moves outside the box of its first frame: half as much again.
+        reach = MathF.Max(64f, reach * 1.5f);
+        return reach > MaxCullRadius ? -1 : reach;
+    }
+
     private bool AddEntityCore(in LegacyRenderEntity entity, long[]? profile)
     {
         long lap = profile is null ? 0 : System.Diagnostics.Stopwatch.GetTimestamp();
@@ -491,6 +615,11 @@ public sealed partial class GodotLegacyPresentation
             _debugEntities.Add(string.Create(System.Globalization.CultureInfo.InvariantCulture,
                 $"ent {entity.Edict,4} {model} rf {entity.RenderFlags} ef {entity.Effects} a {entity.Alpha:0.##} sc {entity.Scale:0.##} cm {entity.ColorMap} skin {entity.Skin} fr {entity.Frame:0} tag {entity.TagEntity}/{entity.TagIndex} org {entity.Origin.X:0.#} {entity.Origin.Y:0.#} {entity.Origin.Z:0.#} ang {entity.Angles.X:0.#} {entity.Angles.Y:0.#} {entity.Angles.Z:0.#} -> at {placement.Origin.X:0.#} {placement.Origin.Y:0.#} {placement.Origin.Z:0.#} |fwd| {placement.Fwd.Length():0.###} colormod {entity.ColorMod.X:0.##} {entity.ColorMod.Y:0.##} {entity.ColorMod.Z:0.##} glow {entity.GlowMod.X:0.##} {entity.GlowMod.Y:0.##} {entity.GlowMod.Z:0.##} node {(proxy.Node is null ? "none" : "ok")} failed {proxy.Failed}"));
         if (proxy.Node is null) return !proxy.Failed;
+        // Only an entity with a number of its own, drawn into the depth buffer like the level: a one-off
+        // (a flash, a model in a HUD panel's own little view) and a view model are not in the level's space.
+        if (key < DpProtocol.MaxEdicts && (entity.RenderFlags & (RfViewModel | RfDepthHack)) == 0 && (entity.Effects & EfNoDepthTest) == 0
+            && PvsCulled(proxy, placement.Origin, entity.Scale))
+            return true;
         if (!PlaceProxy(proxy, placement)) return true;
         lap = Lap(profile, 3, lap);
 
@@ -1123,8 +1252,7 @@ public sealed partial class GodotLegacyPresentation
         // The Skeleton3D was built from the same file in the same bone order; a count that differs means it was not.
         if (bones == 0 || bones != parents.Length) return;
         Span<Transform3D> world = stackalloc Transform3D[MaxBones];
-        Vector3[] positions = proxy.PosePositions ??= NewPoseCache<Vector3>(bones);
-        Quaternion[] rotations = proxy.PoseRotations ??= NewPoseCache<Quaternion>(bones);
+        Transform3D[] locals = proxy.PoseLocals is { } kept && kept.Length == bones ? kept : proxy.PoseLocals = NewPoseCache(bones);
         for (int i = 0; i < bones; i++)
         {
             ref readonly BoneMatrix bone = ref absolute[i];
@@ -1133,27 +1261,22 @@ public sealed partial class GodotLegacyPresentation
             world[i] = pose;
             int parent = parents[i];
             Transform3D local = parent >= 0 && parent < i ? world[parent].AffineInverse() * pose : pose;
-            // Only a bone that moved is handed to the engine: two calls a bone, sixty bones a player.
-            if (positions[i] != local.Origin)
-            {
-                positions[i] = local.Origin;
-                skeleton.SetBonePosePosition(i, local.Origin);
-            }
-            Quaternion rotation = local.Basis.GetRotationQuaternion();
-            if (rotations[i] != rotation)
-            {
-                rotations[i] = rotation;
-                skeleton.SetBonePoseRotation(i, rotation);
-            }
+            // Only a bone that moved is handed to the engine, and in ONE call (perf 2026-11-19). It was two - a
+            // position and a rotation, each compared and sent on its own - with the rotation taken out of
+            // the matrix here for every bone of every player whether it had moved or not, to have something
+            // to compare. The matrix is compared as it is and the engine decomposes it on its side.
+            if (locals[i] == local) continue;
+            locals[i] = local;
+            skeleton.SetBonePose(i, local);
         }
     }
 
-    // A pose cache that matches nothing yet, so the first pose sets every bone.
-    private static T[] NewPoseCache<T>(int bones) where T : struct
+    // A pose cache that matches nothing yet (NaN equals nothing), so the first pose sets every bone.
+    private static Transform3D[] NewPoseCache(int bones)
     {
-        T[] cache = new T[bones];
-        if (cache is Vector3[] positions) Array.Fill(positions, new Vector3(float.NaN, float.NaN, float.NaN));
-        else if (cache is Quaternion[] rotations) Array.Fill(rotations, new Quaternion(float.NaN, float.NaN, float.NaN, float.NaN));
+        Transform3D[] cache = new Transform3D[bones];
+        Vector3 nan = new(float.NaN, float.NaN, float.NaN);
+        Array.Fill(cache, new Transform3D(new Basis(nan, nan, nan), nan));
         return cache;
     }
 
@@ -1166,6 +1289,12 @@ public sealed partial class GodotLegacyPresentation
     /// the lights. Later calls in the same frame (a second view into a sub-rectangle) are counted and
     /// not drawn - there is one camera.
     /// </summary>
+    // What RenderScene last told the camera and the level, so that a frame says only what changed.
+    private bool _cameraSent, _cameraPerspective, _mapRootShown;
+    private Transform3D _cameraTransform;
+    private float _cameraLens = float.NaN;
+    private Node3D? _mapRootShownFor;
+
     void ILegacyScene.RenderScene()
     {
         _viewsThisFrame++;
@@ -1175,27 +1304,49 @@ public sealed partial class GodotLegacyPresentation
             return;
         }
         _mainRendered = true;
+        NoteCullView(View.Origin);
 
         if (Finite(View.Origin) && Finite(View.Angles))
         {
             // r_refdef.view.matrix. A Godot camera looks along -Z with +Y up: columns right, up, -forward.
             QcCoreBuiltins.AngleVectors(View.Angles, out QcVector forward, out QcVector right, out QcVector up);
-            _camera.Transform = new Transform3D(new Basis(G(right), G(up), -G(forward)), G(View.Origin));
-            if (View.UsePerspective)
+            // (perf 2026-11-19) The camera is told what changed, not everything every frame: the projection
+            // was read back from the engine to be compared, and the field of view and the level's
+            // visibility were written whether or not they had moved - five calls into the engine a frame
+            // where a still spectator needs none and a player turning needs one.
+            Transform3D cameraTransform = new(new Basis(G(right), G(up), -G(forward)), G(View.Origin));
+            if (!_cameraSent || cameraTransform != _cameraTransform)
             {
-                if (_camera.Projection != Camera3D.ProjectionType.Perspective) _camera.Projection = Camera3D.ProjectionType.Perspective;
-                _camera.Fov = Math.Clamp(View.VerticalFovDegrees, 1f, 179f);
+                _cameraTransform = cameraTransform;
+                _camera.Transform = cameraTransform;
             }
-            else
+            bool perspective = View.UsePerspective;
+            // For a perspective view the vertical field of view; otherwise the height of the box.
+            // VF_PERSPECTIVE 0: the two "field of view" numbers are the half-width and half-height of the box in
+            // world units (gl_rmain.c R_View_SetFrustum, "ortho_x abused as angle by VM_CL_R_SetView").
+            float lens = perspective ? Math.Clamp(View.VerticalFovDegrees, 1f, 179f) : Math.Clamp(View.FovY * 2f, 1f, 131072f);
+            if (!_cameraSent || perspective != _cameraPerspective)
             {
-                // VF_PERSPECTIVE 0: the two "field of view" numbers are the half-width and half-height of the box in
-                // world units (gl_rmain.c R_View_SetFrustum, "ortho_x abused as angle by VM_CL_R_SetView").
-                if (_camera.Projection != Camera3D.ProjectionType.Orthogonal) _camera.Projection = Camera3D.ProjectionType.Orthogonal;
-                _camera.KeepAspect = Camera3D.KeepAspectEnum.Height;
-                _camera.Size = Math.Clamp(View.FovY * 2f, 1f, 131072f);
+                _cameraPerspective = perspective;
+                _camera.Projection = perspective ? Camera3D.ProjectionType.Perspective : Camera3D.ProjectionType.Orthogonal;
+                if (!perspective) _camera.KeepAspect = Camera3D.KeepAspectEnum.Height;
+                _cameraLens = float.NaN;
             }
+            if (lens != _cameraLens)
+            {
+                _cameraLens = lens;
+                if (perspective) _camera.Fov = lens;
+                else _camera.Size = lens;
+            }
+            _cameraSent = true;
         }
-        if (_mapRoot is not null) _mapRoot.Visible = View.DrawWorld && !s_noWorld;
+        bool showWorld = View.DrawWorld && !s_noWorld;
+        if (_mapRoot is not null && (!ReferenceEquals(_mapRoot, _mapRootShownFor) || showWorld != _mapRootShown))
+        {
+            _mapRootShownFor = _mapRoot;
+            _mapRootShown = showWorld;
+            _mapRoot.Visible = showWorld;
+        }
         OrientSprites();
         ApplyProgramFog();
 

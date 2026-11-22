@@ -274,6 +274,9 @@ public static class ClientSettings
         // adaptive 0 = fixed r_world_cell_size (1024 = today). div ~= cells along the longest axis; min/max clamp.
         c.Register("r_world_cell_adaptive", "0");
         c.Register("r_world_cell_size", "1024");
+        // (perf 2026-11-19) MapLoader.CoalesceSmallSurfaces. Applied at the next map load.
+        c.Register("r_world_cell_merge", "96", CvarFlags.None,
+            "a world surface with fewer triangles than this inside one world cell is drawn as part of a larger cell instead, saving its draw call; 0 gives every material a surface in every cell it touches (takes effect at the next map load)");
         c.Register("r_world_cell_div", "8");
         c.Register("r_world_cell_min", "256");
         c.Register("r_world_cell_max", "4096");
@@ -495,6 +498,9 @@ public static class ClientSettings
         // calls/frame and distant on-screen ones refresh at half rate; the local player is never culled and
         // the locomotion clock always runs (fresh pose on re-entry). `cl_pose_cull 0` restores full-rate.
         c.Register("cl_pose_cull", "1");
+        // (perf 2026-11-19) The HUD's redraw cap - see HudManager.RedrawIntervalTicks.
+        c.Register("hud_redraw_maxfps", "0", CvarFlags.None,
+            "how often a HUD panel may be redrawn per second when the game renders faster than that: 0 follows the display's refresh rate, a negative value redraws every frame; the crosshair is never capped");
         // Quake units: beyond this an ON-SCREEN remote player refreshes at half rate (a per-model phase stagger
         // spreads the work). 0 disables the distance half-rate, keeping only the off-screen skip.
         c.Register("cl_pose_cull_distance", "1500");

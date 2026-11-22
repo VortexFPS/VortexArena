@@ -170,6 +170,7 @@ public static class MenuState
                 // the boot diagnostic RUNNING.md documents (a low `config: N cvars` total means the data dir
                 // didn't mount) — a user gamedir that always exists would otherwise mask it.
                 string userGameDir = UserPaths.GameDir;
+                Loaders.AssetSystem.DropOpaqueJpegAlphaCacheEntries(vfs, userGameDir);
                 vfs.MountContentRoot(userGameDir);
                 _vfs = vfs;
                 MapInfoCache.Invalidate();

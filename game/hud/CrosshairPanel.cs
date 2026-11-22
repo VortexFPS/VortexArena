@@ -57,6 +57,9 @@ public partial class CrosshairPanel : HudPanel
     /// panel-fade, so the HUD manager must keep updating it even while the scoreboard is up.</summary>
     public override bool DrawsWithOwnAlpha => true;
 
+    /// <summary>The crosshair sits on the 3D view and reacts to it (hit rings, trueaim): never rate-capped.</summary>
+    public override bool RedrawEveryFrame => true;
+
     // Port of crosshair.qc: SHOTTYPE_* — the true-aim hit classification.
     /// <summary>Classification of what the aim ray would hit (QC <c>SHOTTYPE_*</c>).</summary>
     public enum ShotType

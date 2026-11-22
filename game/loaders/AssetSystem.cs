@@ -1794,6 +1794,48 @@ public sealed class AssetSystem
     }
 
     /// <summary>
+    /// Before 2026-11-20 a JPEG's "_alpha" companion was ignored (see <see cref="WithAlphaCompanion"/>), so a
+    /// texture like models/sprites/minigame_busy or Pyria's hair was encoded opaque and banked that way; the
+    /// cache outranks the source, so it would stay opaque. Once per cache directory this deletes the banked
+    /// copy of every JPEG that has a companion and leaves a marker. Call it BEFORE the root is mounted: a
+    /// mount indexes the files it finds, and a file deleted under a live index fails to read.
+    /// </summary>
+    public static void DropOpaqueJpegAlphaCacheEntries(VirtualFileSystem data, string root)
+    {
+        const string Marker = ".jpeg-alpha-companions-1";
+        try
+        {
+            if (!System.IO.Directory.Exists(root)) return;
+            List<string>? stems = null;
+            foreach (string dir in System.IO.Directory.GetDirectories(root, "dds*"))
+            {
+                string name = System.IO.Path.GetFileName(dir);
+                if (name.Length < 4 || !name[3..].All(char.IsAsciiDigit)) continue;
+                string marker = System.IO.Path.Combine(dir, Marker);
+                if (System.IO.File.Exists(marker)) continue;
+                stems ??= data.Find("", "jpg").Concat(data.Find("", "jpeg"))
+                    .Where(k => k.EndsWith("_alpha.jpg", StringComparison.Ordinal) || k.EndsWith("_alpha.jpeg", StringComparison.Ordinal))
+                    .Select(k => k[..k.LastIndexOf("_alpha.", StringComparison.Ordinal)])
+                    .ToList();
+                int dropped = 0;
+                foreach (string stem in stems)
+                {
+                    string banked = System.IO.Path.Combine(dir, stem.Replace('/', System.IO.Path.DirectorySeparatorChar)) + ".dds";
+                    if (!System.IO.File.Exists(banked)) continue;
+                    System.IO.File.Delete(banked);
+                    dropped++;
+                }
+                System.IO.File.WriteAllText(marker, "JPEG textures with an _alpha companion are banked with their alpha from here on.\n");
+                if (dropped > 0) GD.Print($"[AssetSystem] dropped {dropped} opaque cached textures that have a JPEG alpha companion ({dir}).");
+            }
+        }
+        catch (Exception e) when (e is System.IO.IOException or UnauthorizedAccessException)
+        {
+            GD.PrintErr($"[AssetSystem] texture cache cleanup in '{root}' failed: {e.Message}");
+        }
+    }
+
+    /// <summary>
     /// Persist a just-compressed image as DDS beside the user gamedir's <c>dds/</c> tree, which the VFS mounts
     /// and (with r_texture_dds_load) prefers on the next run.
     ///
@@ -2340,9 +2382,50 @@ public sealed class AssetSystem
         return ext switch
         {
             "png" => LoadViaGodot(bytes, isPng: true, vpath),
-            "jpg" or "jpeg" => LoadViaGodot(bytes, isPng: false, vpath),
+            "jpg" or "jpeg" => WithAlphaCompanion(LoadViaGodot(bytes, isPng: false, vpath), vpath, ext),
             _ => DecodeUnknown(bytes, vpath), // pcx/wal/etc.: unsupported
         };
+    }
+
+    /// <summary>
+    /// image.c loadimagepixelsbgra: "jpeg can't do alpha, so let's simulate it by loading another jpeg".
+    /// A JPEG "name.jpg" takes its alpha from the blue channel of "name_alpha.jpg" when that exists in the
+    /// same format and has the same size. Xonotic's HUD skins ship every panel background this way
+    /// (gfx/hud/default/border_default.jpg + border_default_alpha.jpg): without it the translucent
+    /// panel frames drew as solid dark boxes.
+    /// </summary>
+    private Image? WithAlphaCompanion(Image? image, string vpath, string ext)
+    {
+        if (image is null) return null;
+        string companion = vpath[..^(ext.Length + 1)] + "_alpha." + ext;
+        if (!_vfs.Exists(companion)) return image;
+        Image? mask;
+        try
+        {
+            mask = LoadViaGodot(_vfs.ReadBytes(companion), isPng: false, companion);
+        }
+        catch (Exception ex)
+        {
+            GD.PrintErr($"[AssetSystem] read failed for alpha companion '{companion}': {ex.Message}");
+            return image;
+        }
+        if (mask is null) return image;
+        using (mask)
+        {
+            if (mask.GetWidth() != image.GetWidth() || mask.GetHeight() != image.GetHeight()) return image;
+            CopyAlphaFromBlue(image, mask);
+        }
+        return image;
+    }
+
+    /// <summary>Image_CopyAlphaFromBlueBGRA: the mask's blue channel becomes the image's alpha.</summary>
+    private static void CopyAlphaFromBlue(Image image, Image mask)
+    {
+        if (image.GetFormat() != Image.Format.Rgba8) image.Convert(Image.Format.Rgba8);
+        if (mask.GetFormat() != Image.Format.Rgba8) mask.Convert(Image.Format.Rgba8);
+        byte[] pixels = image.GetData(), alpha = mask.GetData();
+        for (int i = 0; i + 3 < pixels.Length && i + 3 < alpha.Length; i += 4) pixels[i + 3] = alpha[i + 2];
+        image.SetData(image.GetWidth(), image.GetHeight(), false, Image.Format.Rgba8, pixels);
     }
 
     private static Image? DecodeTga(byte[] bytes, int length, string vpath)

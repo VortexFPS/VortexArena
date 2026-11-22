@@ -2180,7 +2180,7 @@ public partial class LegacyGame : Node
         string second = string.Create(CultureInfo.InvariantCulture,
             $"t+{now - _inGameAt:0}: signon {session.State.Signon}, entity frames {session.EntityFrames}, csqc frames {session.FramesDrawn} ({session.FramesFaulted} faulted), " +
             $"faults {host?.FaultCount ?? 0}, desyncs {host?.DesyncCount ?? 0}, undecoded {session.MessagesNotDecoded}, " +
-            $"scene entities {presentation.LastSceneEntities} (submodels {presentation.SubmodelSubmissions} total, {presentation.SubmodelsBuilt} built in {presentation.SubmodelBuildSeconds:0.00} s), proxy nodes {presentation.ProxyNodes}, " +
+            $"scene entities {presentation.LastSceneEntities} ({presentation.CulledThisFrame} out of sight; submodels {presentation.SubmodelSubmissions} total, {presentation.SubmodelsBuilt} built in {presentation.SubmodelBuildSeconds:0.00} s), proxy nodes {presentation.ProxyNodes}, " +
             $"2d commands {presentation.LastDrawCommands} (dropped {presentation.DrawCommandsDropped}), sounds started {presentation.SoundsStarted}, " +
             $"effects spawned {presentation.EffectsSpawned} (unknown {presentation.EffectsUnknown}, not drawn {presentation.TempEntitiesNotDrawn + presentation.SpriteEffectsNotDrawn}), " +
             $"dynamic lights {presentation.LastDynamicLights}, extra views skipped {presentation.ExtraViewsSkipped}, polygons {presentation.PolygonsDrawn}, " +

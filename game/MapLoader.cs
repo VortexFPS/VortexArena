@@ -115,7 +115,10 @@ public static class MapLoader
     }
 
     /// <summary>One spatial cell of the split world mesh, keyed by floor(centroid / cell size).</summary>
-    private readonly record struct CellKey(int X, int Y, int Z);
+    /// <summary>A world cell. <paramref name="Level"/> 0 is the grid the map is split on; a cell of level n
+    /// is 2^n grid cells on a side and holds the surfaces too small to be worth a draw call per grid cell
+    /// (<see cref="CoalesceSmallSurfaces"/>).</summary>
+    private readonly record struct CellKey(int X, int Y, int Z, int Level = 0);
 
     /// <summary>
     /// The packed lightmap (+ deluxe) atlas (§12.5 R5b): one texture holding every USED page in a uniform
@@ -301,8 +304,7 @@ public static class MapLoader
         VortexArena.Formats.Bsp.BspPvs pvs;
         float cellSize;
         Dictionary<CellKey, HashSet<int>> cellClusters;
-        var cells = default(System.Collections.Generic.IEnumerable<
-            KeyValuePair<CellKey, Dictionary<SurfaceKey, SurfaceBuilder>>>)!;
+        Dictionary<CellKey, Dictionary<SurfaceKey, SurfaceBuilder>> cells;
         using (LoadTimeline.Phase("map.pvs+regroup"))
         {
             pvs = new VortexArena.Formats.Bsp.BspPvs(bsp);
@@ -316,6 +318,44 @@ public static class MapLoader
         var materialCache = new Dictionary<SurfaceKey, Material>();
         var pvsCells = new List<(MeshInstance3D Node, int[] Clusters)>();
         int cellCount = 0, drawSurfaces = 0;
+
+        // One material per MERGED key, shared across every cell (same instance → shared GPU state).
+        Material MaterialFor(SurfaceKey key)
+        {
+            if (materialCache.TryGetValue(key, out Material? mat))
+                return mat;
+            bool lightmapped = key.LightmapIndex >= 0 || key.LightmapIndex == AtlasLitKey;
+            bool vertexLit = key.LightmapIndex == VertexLitKey;
+            mat = key.LightmapIndex == AtlasLitKey
+                ? ResolveAtlasSurfaceMaterial(bsp, assets, key.TextureIndex, atlas!)
+                : ResolveSurfaceMaterial(bsp, assets, key, mapName, deluxe);
+            materialCache[key] = mat;
+
+            // Tally ONCE per unique material (the per-page split is gone, so this now counts the
+            // user-meaningful number: distinct lightmapped/vertex-lit/plain material families).
+            bool onLightmapShader = mat is ShaderMaterial sm && LightmapShader.IsLightmapShader(sm.Shader);
+            if (vertexLit) nVtx++;
+            else if (lightmapped) { if (onLightmapShader) nLit++; else nLitMissing++; }
+            else nPlain++;
+            if (onLightmapShader && mat is ShaderMaterial g &&
+                g.GetShaderParameter(LightmapShader.UseGlowUniform).AsBool()) nGlow++;
+            // _norm-mapped surfaces (per-pixel relief under the deluxe light). A regression that drops the
+            // LightmapDiffuse.Normal thread or the companion lookup takes this to 0 on a normal-mapped map.
+            if (onLightmapShader && mat is ShaderMaterial nmm &&
+                nmm.GetShaderParameter(LightmapShader.UseNormalUniform).AsBool()) nNormal++;
+            // Translucent (alpha-blended) lightmap surfaces — glass etc. (Q3 blendFunc blend). A regression
+            // that re-opaques these (e.g. losing the LightmapDiffuse.Translucent thread) drops this to 0.
+            if (mat is ShaderMaterial tr && tr.Shader == LightmapShader.TranslucentShader) nTrans++;
+            return mat;
+        }
+
+        // (perf 2026-11-19) Surfaces too small to be worth a draw call per grid cell move up into coarser
+        // cells. Only surfaces the depth buffer orders: see CoalesceSmallSurfaces.
+        int coalesced = 0;
+        int mergeBelow = PieceBuild ? 0 : ResolveCellMergeTriangles();
+        if (mergeBelow > 0)
+            using (LoadTimeline.Phase("map.cell-coalesce"))
+                coalesced = CoalesceSmallSurfaces(cells, cellClusters, mergeBelow, key => DepthOrdered(MaterialFor(key)));
         // O5: the mesh-pack + material-resolve loop — ArrayMesh.AddSurfaceFromArrays plus the scene-tree
         // adds. This is the block T1 would chunk and the one whose off-thread feasibility is untested.
         using (LoadTimeline.Phase("map.cell-meshes"))
@@ -340,30 +380,7 @@ public static class MapLoader
                 // lighting, alphaGen vertex, the terrain blend): DpSurfaceShader.
                 PackSurface(cellMesh, sb, lightmapped, withTangents: lightmapped, withColor: vertexLit || (assets.DarkPlacesRules && !lightmapped));
 
-                // One material per MERGED key, shared across every cell (same instance → shared GPU state).
-                if (!materialCache.TryGetValue(kv.Key, out Material? mat))
-                {
-                    mat = kv.Key.LightmapIndex == AtlasLitKey
-                        ? ResolveAtlasSurfaceMaterial(bsp, assets, kv.Key.TextureIndex, atlas!)
-                        : ResolveSurfaceMaterial(bsp, assets, kv.Key, mapName, deluxe);
-                    materialCache[kv.Key] = mat;
-
-                    // Tally ONCE per unique material (the per-page split is gone, so this now counts the
-                    // user-meaningful number: distinct lightmapped/vertex-lit/plain material families).
-                    bool onLightmapShader = mat is ShaderMaterial sm && LightmapShader.IsLightmapShader(sm.Shader);
-                    if (vertexLit) nVtx++;
-                    else if (lightmapped) { if (onLightmapShader) nLit++; else nLitMissing++; }
-                    else nPlain++;
-                    if (onLightmapShader && mat is ShaderMaterial g &&
-                        g.GetShaderParameter(LightmapShader.UseGlowUniform).AsBool()) nGlow++;
-                    // _norm-mapped surfaces (per-pixel relief under the deluxe light). A regression that drops the
-                    // LightmapDiffuse.Normal thread or the companion lookup takes this to 0 on a normal-mapped map.
-                    if (onLightmapShader && mat is ShaderMaterial nmm &&
-                        nmm.GetShaderParameter(LightmapShader.UseNormalUniform).AsBool()) nNormal++;
-                    // Translucent (alpha-blended) lightmap surfaces — glass etc. (Q3 blendFunc blend). A regression
-                    // that re-opaques these (e.g. losing the LightmapDiffuse.Translucent thread) drops this to 0.
-                    if (mat is ShaderMaterial tr && tr.Shader == LightmapShader.TranslucentShader) nTrans++;
-                }
+                Material mat = MaterialFor(kv.Key);
                 cellMesh.SurfaceSetMaterial(surfaceIndex, mat); // facade never returns null (checkerboard fallback)
                 surfaceIndex++;
                 drawSurfaces++;
@@ -378,7 +395,9 @@ public static class MapLoader
             // (a player indoors keeps a sun shadow — consistent with the sun already lighting models indoors).
             var cellInstance = new MeshInstance3D
             {
-                Name = $"Geometry_{cellKv.Key.X}_{cellKv.Key.Y}_{cellKv.Key.Z}",
+                Name = cellKv.Key.Level == 0
+                    ? $"Geometry_{cellKv.Key.X}_{cellKv.Key.Y}_{cellKv.Key.Z}"
+                    : $"Geometry_L{cellKv.Key.Level}_{cellKv.Key.X}_{cellKv.Key.Y}_{cellKv.Key.Z}",
                 Mesh = cellMesh,
                 // (F3-A) The world casts only when something is actually going to receive it. Off is still
                 // the default: making every world cell a shadow caster is the OTHER half of the dynamic-
@@ -417,7 +436,7 @@ public static class MapLoader
                  (nLitMissing > 0 ? $" lightmapMissing={nLitMissing}" : string.Empty) +
                  (nTrans > 0 ? $" translucent={nTrans}" : string.Empty) +
                  $" glow={nGlow} normalMapped={nNormal} (deluxe={deluxe}, internalPages={bsp.Lightmaps.Length}" +
-                 $", atlas={(atlas is not null ? $"{atlas.PageCount}p" : "none")}, cellSize={cellSize:0}, cells={cellCount}, surfaces={drawSurfaces})");
+                 $", atlas={(atlas is not null ? $"{atlas.PageCount}p" : "none")}, cellSize={cellSize:0}, cells={cellCount}, surfaces={drawSurfaces}, coalesced={coalesced} below {mergeBelow} tris)");
 
         // One line when a texture the map references will not render — the port's answer to DP's per-texture
         // `could not load texture` spam, which loses the count and says nothing about a shader whose stage
@@ -1221,6 +1240,124 @@ public static class MapLoader
             }
         }
         return cells;
+    }
+
+    /// <summary>How many grid cells on a side the coarsest coalesced cell spans: 2^<see cref="MaxCellLevel"/>.</summary>
+    private const int MaxCellLevel = 2;
+
+    /// <summary>
+    /// <c>r_world_cell_merge</c>: a surface with fewer triangles than this in its cell is drawn as part of a
+    /// coarser cell instead (0 = off: every material gets a surface in every grid cell it touches, the
+    /// behaviour before 2026-11-19). Read at map load, like the cell size.
+    /// </summary>
+    private static int ResolveCellMergeTriangles()
+    {
+        const int fallback = 96;
+        var cv = VortexArena.Game.Menu.MenuState.Cvars;
+        if (cv is null || string.IsNullOrWhiteSpace(cv.GetString("r_world_cell_merge")))
+            return fallback;
+        return (int)Math.Clamp(cv.GetFloat("r_world_cell_merge"), 0f, 100000f);
+    }
+
+    /// <summary>True for a world material whose pixels the depth buffer puts in order, so that it does not
+    /// matter which object they are drawn as part of: the opaque and alpha-tested lightmap shaders and an
+    /// opaque or alpha-scissored standard material. Everything else - blended, additive, a DarkPlaces-rule
+    /// surface shader - is drawn back to front by the centre of its object, and stays in its grid cell.</summary>
+    private static bool DepthOrdered(Material material) => material switch
+    {
+        ShaderMaterial sm => LightmapShader.IsLightmapShader(sm.Shader) && sm.Shader != LightmapShader.TranslucentShader,
+        BaseMaterial3D bm => bm.Transparency is BaseMaterial3D.TransparencyEnum.Disabled or BaseMaterial3D.TransparencyEnum.AlphaScissor
+                             && bm.BlendMode == BaseMaterial3D.BlendModeEnum.Mix && !bm.NoDepthTest,
+        _ => false,
+    };
+
+    /// <summary>
+    /// (perf 2026-11-19) Moves the small surfaces of the grid up into coarser cells, and returns how many it
+    /// moved.
+    ///
+    /// <para>Why. The render thread's time on a map goes with the number of surfaces it has to draw, not with
+    /// the number of triangles in them: each surface is a material bind and a draw call, about two
+    /// microseconds, and a triangle is nothing. The grid cuts EVERY material at every cell border, so a
+    /// trim texture that crosses four cells with six triangles in each is four draw calls for twenty-four
+    /// triangles. Measured on catharsis: 1,093 surfaces for 119,512 triangles, half of them under a hundred
+    /// triangles. A coarser grid fixes that (2048 qu: 623 surfaces, 6% faster frames on average over eight
+    /// views of four maps) but gives up culling for the big surfaces too, which is where culling pays.</para>
+    ///
+    /// <para>What. A (cell, material) bucket with fewer than <paramref name="minTriangles"/> triangles is
+    /// merged into the same material's bucket in the cell of twice the size that contains it, and what
+    /// collects there is tested again against the next size up, to <see cref="MaxCellLevel"/>. Big surfaces
+    /// stay exactly where they were. Only materials <paramref name="depthOrdered"/> accepts are moved: a
+    /// blended surface is sorted by its object's centre, and merging panes of glass across a room would
+    /// change which is drawn first.</para>
+    ///
+    /// <para>Visibility stays conservative. A coarse cell is shown whenever ANY cell that gave it a surface
+    /// would have been shown: it takes the union of their cluster sets, and has no set at all (always shown)
+    /// if one of them had none. So nothing is ever hidden that was drawn before.</para>
+    /// </summary>
+    private static int CoalesceSmallSurfaces(
+        Dictionary<CellKey, Dictionary<SurfaceKey, SurfaceBuilder>> cells,
+        Dictionary<CellKey, HashSet<int>> cellClusters, int minTriangles, Func<SurfaceKey, bool> depthOrdered)
+    {
+        int moved = 0;
+        var alwaysShown = new HashSet<CellKey>();   // coarse cells that inherited "no cluster set"
+        var movable = new Dictionary<SurfaceKey, bool>();
+        for (int level = 0; level < MaxCellLevel; level++)
+        {
+            var donors = new List<(CellKey Cell, SurfaceKey Key)>();
+            foreach (var cellKv in cells)
+            {
+                if (cellKv.Key.Level != level)
+                    continue;
+                foreach (var kv in cellKv.Value)
+                {
+                    if (kv.Value.Indices.Count >= minTriangles * 3 || kv.Value.Indices.Count == 0)
+                        continue;
+                    if (!movable.TryGetValue(kv.Key, out bool ok))
+                        movable[kv.Key] = ok = depthOrdered(kv.Key);
+                    if (ok)
+                        donors.Add((cellKv.Key, kv.Key));
+                }
+            }
+            foreach ((CellKey cell, SurfaceKey key) in donors)
+            {
+                // ">> 1" and not "/ 2": cell coordinates are negative on half of every map.
+                var parent = new CellKey(cell.X >> 1, cell.Y >> 1, cell.Z >> 1, level + 1);
+                Dictionary<SurfaceKey, SurfaceBuilder> from = cells[cell];
+                SurfaceBuilder src = from[key];
+                if (!cells.TryGetValue(parent, out Dictionary<SurfaceKey, SurfaceBuilder>? into))
+                    cells[parent] = into = new Dictionary<SurfaceKey, SurfaceBuilder>();
+                if (!into.TryGetValue(key, out SurfaceBuilder? dst))
+                    into[key] = dst = new SurfaceBuilder();
+
+                int vertexBase = dst.Positions.Count;
+                dst.Positions.AddRange(src.Positions);
+                dst.Normals.AddRange(src.Normals);
+                dst.Uvs.AddRange(src.Uvs);
+                dst.Uv2.AddRange(src.Uv2);
+                dst.Colors.AddRange(src.Colors);
+                foreach (int index in src.Indices)
+                    dst.Indices.Add(vertexBase + index);
+
+                // The donor cell's whole cluster set, not just this surface's: that is what decided whether
+                // the surface was drawn until now.
+                if (alwaysShown.Contains(cell) || !cellClusters.TryGetValue(cell, out HashSet<int>? donorSet) || donorSet.Count == 0)
+                    alwaysShown.Add(parent);
+                else
+                {
+                    if (!cellClusters.TryGetValue(parent, out HashSet<int>? parentSet))
+                        cellClusters[parent] = parentSet = new HashSet<int>();
+                    parentSet.UnionWith(donorSet);
+                }
+
+                from.Remove(key);
+                if (from.Count == 0)
+                    cells.Remove(cell);
+                moved++;
+            }
+        }
+        foreach (CellKey cell in alwaysShown)
+            cellClusters.Remove(cell);
+        return moved;
     }
 
     /// <summary>Copy one vertex from a source bucket into a cell's target builder (memoized per

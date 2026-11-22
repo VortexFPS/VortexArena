@@ -10,8 +10,10 @@ namespace VortexArena.Game.Audio;
 public sealed partial class DpMixerStream : AudioStream
 {
     internal DpAudio? Owner;
+    // This stream has one player. Root the managed playback while the audio thread can call it.
+    private DpMixerPlayback? _playback;
 
-    public override AudioStreamPlayback _InstantiatePlayback() => new DpMixerPlayback { Owner = Owner };
+    public override AudioStreamPlayback _InstantiatePlayback() => _playback = new DpMixerPlayback { Owner = Owner };
     public override string _GetStreamName() => "DpMixer";
     public override double _GetLength() => 0;
     public override bool _IsMonophonic() => true;

@@ -239,10 +239,9 @@ public sealed partial class DpAudio : Node
     // The engine did not call the stream (an engine whose script dispatch does not reach a C# "_mix"): the queue.
     private void FallBackToQueue()
     {
-        Direct = false;
+        StopDirect();
         if (_player is { } old)
         {
-            old.Stop();
             old.QueueFree();
             _player = null;
         }
@@ -477,23 +476,29 @@ public sealed partial class DpAudio : Node
         SaveCapture();
     }
 
-    // At shutdown the audio thread must be done with the stream before the C# side goes: a "_mix" call that finds
-    // the script gone falls through to the engine's required virtual and logs "AudioStreamPlayback::_mix must be
-    // overridden" (the headless smoke's hard error). Stop the player, then wait until the thread has stopped
-    // calling (it fades a stopped stream out over one more block) - at most a tenth of a second.
+    // Stop schedules a fade on the audio thread. Godot can dispose C# scripts before shutting down its audio
+    // driver, so give the driver time to mix the fade while the managed playback is still attached.
     private void StopDirect()
     {
         if (!Direct || _player is not { } player) return;
         player.Stop();
-        long deadline = System.Diagnostics.Stopwatch.GetTimestamp() + System.Diagnostics.Stopwatch.Frequency / 10;
-        long calls = DirectCalls;
-        while (System.Diagnostics.Stopwatch.GetTimestamp() < deadline)
+
+        // Wait for two driver mix starts after Stop: the second start proves the first block finished.
+        // A quiet 20 ms is not enough on drivers that mix in large bursts, including Godot's Dummy driver.
+        long stoppedAt = System.Diagnostics.Stopwatch.GetTimestamp();
+        long observedAt = stoppedAt;
+        int mixStarts = 0;
+        while (mixStarts < 2 && System.Diagnostics.Stopwatch.GetElapsedTime(stoppedAt).TotalMilliseconds < 250)
         {
-            Thread.Sleep(20);
-            long now = DirectCalls;
-            if (now == calls) break;
-            calls = now;
+            double elapsed = System.Diagnostics.Stopwatch.GetElapsedTime(observedAt).TotalSeconds;
+            if (AudioServer.GetTimeSinceLastMix() < elapsed)
+            {
+                mixStarts++;
+                observedAt = System.Diagnostics.Stopwatch.GetTimestamp();
+            }
+            Thread.Sleep(5);
         }
+
         Direct = false;
     }
 

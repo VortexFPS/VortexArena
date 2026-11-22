@@ -152,6 +152,12 @@ resize, particles, and `CommandQueueMT` contention with background loading
 ./vx build --no-render-thread     # Godot's default (thread_model=1); ./vx build --render-thread undoes it
 ```
 
+For a one-off exported run, pass `--render-thread safe` to the binary. Use this on the NVIDIA Vulkan
+Xvfb runner. The separate mode can leave the render device owned by the exited worker, so Godot's
+main-thread cleanup hits the finalize guard. On driver 595.99.02 the minimal Godot project also
+exited inside NVIDIA's libraries. The same Xvfb probe exited normally in safe mode. [Godot shutdown
+issue](https://github.com/godotengine/godot/issues/119000) · [Proposed engine fix](https://github.com/godotengine/godot/pull/123391)
+
 - **It is sticky.** The flag writes an `override.cfg` — a Godot mechanism, merged over `project.godot` at
   startup — and it stays until you pass `--render-thread`. `./vx doctor` reports the state and `./vx run`
   says so on every launch, because it changes frame times and is otherwise invisible from inside the game.

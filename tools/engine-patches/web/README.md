@@ -43,3 +43,24 @@ python3 tools/verify-engine-template.py --web-wasm path/to/dotnet.native.wasm
 ```
 
 The demo link and the marker prove inclusion of the pinned engine in the module. Browser startup, the JavaScript bridge and WebGL presentation need a localhost smoke run in the browser pane.
+
+## Stage the browser loader
+
+After publishing, extract `godot.web.zip` and combine its `godot.js` with the published
+`GodotBrigde.js` using the staging helper.
+
+```sh
+python3 tools/engine-patches/web/stage-browser-shell.py \
+    path/to/publish/GodotBrigde.js path/to/site/godot.js path/to/site/index.js
+```
+
+Use `index.js` in the HTML shell. Stage the published `_framework` files and put the linked
+native module at `index.wasm`. The helper hands .NET the WebAssembly response already fetched
+by Godot's preloader. It checks both pinned script shapes so a changed upstream loader fails
+at staging. Serve `index.wasm` as `application/wasm`. If serving a precompressed copy, use
+the matching `Content-Encoding` header and vary the response by `Accept-Encoding`.
+
+When staging a PCK exported separately from the .NET publish, include `dotnet` in the
+export preset's `custom_features`. This lets Godot initialize the managed runtime before
+loading a scene that references a C# script. The probe PCK without this feature failed at
+startup in `CSharpScript::reload`.

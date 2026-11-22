@@ -68,9 +68,9 @@ public partial class BackgroundAssetStreamer : Node
     /// frame can be read as "this is the frame the model build landed on".
     /// </summary>
     /// <remarks>
-    /// <paramref name="onMain"/> receives <c>T?</c> and is invoked EXACTLY ONCE per request, including when
-    /// the worker returned null or threw. It used to be skipped in those cases, which reads as a harmless
-    /// drop and is not: MenuAssetWarmer chains its entire queue through these callbacks with one unit in
+    /// While the application is running, <paramref name="onMain"/> receives <c>T?</c> exactly once per
+    /// request, including when the worker returned null or threw. Application shutdown discards pending
+    /// requests. MenuAssetWarmer chains its entire queue through these callbacks with one unit in
     /// flight, so one throwing worker stranded every remaining model, texture and sound — silently, with no
     /// completion log. The old contract was also already being fought rather than used: three separate
     /// wrapper types (SkeletalParseBox, ThumbBox, MaterialList) existed only to smuggle a null past it.
@@ -180,8 +180,8 @@ public partial class BackgroundAssetStreamer : Node
     //  workers pins thread identity (per-thread scratch converges and stays warm), caps concurrent
     //  buffer demand, and honours Priority for the OFF-thread phase too (a live player-model job
     //  overtakes queued idle-warm work; Task.Run ran them all at once). The lane is process-wide and
-    //  outlives the per-session streamer NODES — like the thread pool it replaces; idle workers park in
-    //  Monitor.Wait and, being background threads, never block process exit.
+    //  outlives the per-session streamer nodes. Application exit drains the workers before Godot tears
+    //  down the resource and rendering APIs.
     // -------------------------------------------------------------------------------------------------
 
     /// <summary>Worker-lane width: enough for a load-time texture wave to overlap the main thread's build
@@ -221,7 +221,7 @@ public partial class BackgroundAssetStreamer : Node
         int want = count <= 0 ? DefaultWorkerCount : Math.Clamp(count, 1, 64);
         lock (WorkGate)
         {
-            if (want == WorkerCount)
+            if (_stopping || want == WorkerCount)
                 return;
             WorkerCount = want;
             if (Workers.Count == 0)
@@ -259,6 +259,7 @@ public partial class BackgroundAssetStreamer : Node
     /// it retires, so the list is the set of threads that exist rather than the width that was last asked for
     /// (those differ while a shrink drains).</summary>
     private static readonly List<Thread> Workers = new();
+    private static bool _stopping;
     private static int _workerSeq;   // names only — never reused as an identity
 
     /// <summary>
@@ -291,11 +292,36 @@ public partial class BackgroundAssetStreamer : Node
     {
         lock (WorkGate)
         {
+            if (_stopping)
+                return;
             while (Workers.Count < WorkerCount)
                 StartWorker();
             WorkQueue.Add((priority, seq, work));
             if (priority == Priority.High) { _highQueued++; RetuneLanePriority(); }
             Monitor.Pulse(WorkGate);
+        }
+    }
+
+    /// <summary>Stops accepting work, discards queued prefetch, and waits for in-flight jobs.</summary>
+    /// <remarks>Call on the main thread while Godot's rendering server is still running.</remarks>
+    public static void Shutdown()
+    {
+        Thread[] workers;
+        lock (WorkGate)
+        {
+            _stopping = true;
+            WorkQueue.Clear();
+            _highQueued = 0;
+            workers = Workers.ToArray();
+            Monitor.PulseAll(WorkGate);
+        }
+
+        foreach (Thread worker in workers)
+        {
+            // In safe render mode a worker may be waiting for a Godot resource operation to run
+            // on this thread. Keep servicing the rendering queue while the jobs finish.
+            while (!worker.Join(1))
+                RenderingServer.ForceSync();
         }
     }
 
@@ -306,7 +332,7 @@ public partial class BackgroundAssetStreamer : Node
             Action work;
             lock (WorkGate)
             {
-                while (WorkQueue.Count == 0)
+                while (!_stopping && WorkQueue.Count == 0)
                 {
                     // Retire only while IDLE and only while over-wide: a shrink never interrupts a job, it just
                     // stops a parked worker from waiting again. Removing itself here is what keeps Workers the
@@ -317,6 +343,11 @@ public partial class BackgroundAssetStreamer : Node
                         return;
                     }
                     Monitor.Wait(WorkGate);
+                }
+                if (_stopping)
+                {
+                    Workers.Remove(Thread.CurrentThread);
+                    return;
                 }
                 // Highest priority (lowest enum), then FIFO by sequence — the same order as the main-thread
                 // drain. The queue peaks at a few hundred texture jobs during a warm wave; linear scan.

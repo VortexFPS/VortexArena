@@ -285,6 +285,12 @@ public partial class Main : Node
     private PosixSignalRegistration? _sigTerm, _sigInt;
     private int _shuttingDown; // 0/1 latch so a repeated signal (impatient Ctrl+C) doesn't re-enter the quit
 
+    public override void _ExitTree()
+    {
+        // Asset workers can still be inside Godot's native image decoders as the scene tree exits.
+        VortexArena.Game.Client.BackgroundAssetStreamer.Shutdown();
+    }
+
     private void RegisterShutdownSignals()
     {
         void Handle(PosixSignalContext ctx)

@@ -16,17 +16,8 @@ REM exported, so it never had this hazard.
 set "VX_ROOT=%~dp0"
 if "%VX_ROOT:~-1%"=="\" set "VX_ROOT=%VX_ROOT:~0,-1%"
 set "VX_PROJ=%VX_ROOT%\tools\vx\Vx.csproj"
-set "VX_OUTDIR=%VX_ROOT%\tools\vx\bin\Release\net8.0"
+set "VX_OUTDIR=%VX_ROOT%\tools\vx\bin\Release\net10.0"
 set "VX_DLL=%VX_OUTDIR%\vx.dll"
-
-REM Every project in this tree targets net8.0, and a host that has only a NEWER .NET refuses to START a
-REM net8.0 app even though the build just succeeded ("Framework: 'Microsoft.NETCore.App', version '8.0.0' ...
-REM The following frameworks were found: 10.0.3"). global.json rolls the SDK forward; this rolls the RUNTIME
-REM forward, for this dll and for every `dotnet` vx goes on to run. See ./vx for the full note - it is a
-REM Linux report, but the same policy gap exists wherever the installed runtime is newer than the target.
-REM Unlike the other names here it is NOT VX_-prefixed on purpose: the .NET host is the intended reader.
-REM (Unset-guarded so an explicit value from the caller wins.)
-if not defined DOTNET_ROLL_FORWARD set "DOTNET_ROLL_FORWARD=LatestMajor"
 
 where dotnet >nul 2>&1
 if errorlevel 1 (
@@ -36,8 +27,8 @@ if errorlevel 1 (
     echo It is the one dependency vx cannot install for you, because it is what vx runs on.
     echo Everything else - Godot, the maps, the engine templates - vx handles once it can start.
     echo.
-    echo   Install 8.0 or newer:  https://dotnet.microsoft.com/download
-    echo   ^(global.json pins 8.0.0 with rollForward latestMajor^)
+    echo   Install .NET 10:  https://dotnet.microsoft.com/download
+    echo   ^(global.json requires SDK 10.0.402 or a newer 10.0.4xx patch^)
     echo.
     exit /b 1
 )
@@ -55,7 +46,7 @@ set "VX_NEEDS_BUILD=0"
 if not exist "%VX_DLL%" (
     set "VX_NEEDS_BUILD=1"
 ) else (
-    for /f "delims=" %%F in ('dir /b /s /o-d "%VX_ROOT%\tools\vx\*.cs" "%VX_PROJ%" 2^>nul ^| findstr /v /i /c:"\\obj\\" /c:"\\bin\\"') do (
+    for /f "delims=" %%F in ('dir /b /s /o-d "%VX_ROOT%\tools\vx\*.cs" "%VX_PROJ%" "%VX_ROOT%\Directory.Build.props" 2^>nul ^| findstr /v /i /c:"\\obj\\" /c:"\\bin\\"') do (
         set "VX_NEWEST=%%F"
         goto :checked
     )

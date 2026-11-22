@@ -3,44 +3,12 @@
        The Godot host (Godot.NET.Sdk) and the SourceGen analyzer (netstandard2.0)
        set their own TargetFramework; the plain libraries inherit $(VortexArenaTfm). -->
   <PropertyGroup>
-    <VortexArenaTfm>net8.0</VortexArenaTfm>
+    <VortexArenaTfm>net10.0</VortexArenaTfm>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
-    <!-- Pinned, NOT "latest". "latest" means "whatever the SDK on this machine implements", and global.json
-         here rolls forward to the newest major — so CI, on a runner image carrying the .NET 10 SDK, compiles
-         this tree as C# 14 while every dev box on SDK 9 compiles C# 13. Two language versions over one source
-         tree, and the difference is invisible until something happens to land on a semantic that changed.
-
-         Conductor found out what that costs. C# 14's first-class span conversions rebind span-based extension
-         methods, and it broke there twice from one root: at compile time `byte[].Reverse()` started resolving
-         to MemoryExtensions.Reverse(Span<T>) — which returns void — and at runtime the same rebinding inside
-         expression lambdas took 35 EF Core tests down with a TypeLoadException over ReadOnlySpan<string>.
-         Neither reproduced locally, because locally it was still C# 13.
-
-         Nothing in this tree is broken by C# 14 today (no expression trees, no .Reverse() on an array). That
-         is a fact about the current code, not a property of the setup: the exposure returns the moment
-         somebody writes one of those lines, and it returns as a red CI run with no local repro. 13.0 is what
-         dev boxes already produce, so this pins the status quo and changes nothing that builds today.
-
-         Raising this is a deliberate migration, not a cleanup. Read the .NET 10 breaking change "C# 14
-         overload resolution with span parameters" first, and note that its runtime half does not appear until
-         the tests run.
-
-         LOWERED 13.0 -> 12.0 (2026-08-20) after it broke a real machine. The pin itself was right and stays;
-         the VALUE contradicted global.json, which asks for SDK 8.0.0 and therefore accepts an SDK 8 that tops
-         out at C# 12. On a box with only SDK 8 the version check passed and every project then failed to
-         COMPILE with `CS1617: Invalid option '13.0' for /langversion` — reported from a Fedora ppc64le
-         machine on SDK 8.0.129, where 8 is simply what the distro ships. Not a PowerPC problem: any SDK-8-only
-         machine hits it, and that is most distro packages.
-
-         12.0 is the floor global.json actually promises, so the two files now agree. Nothing in the tree needs
-         13 — verified by building the whole solution at 12.0 before changing this. LangVersionTests pins the
-         relationship so the next person to raise one file is told to raise the other.
-
-         To move to 13, raise global.json's sdk.version to 9.0.0 in the SAME change, and know that it drops
-         every machine whose distro ships SDK 8 — which is the platform this project just committed to
-         supporting from source (planning/ppc64le-port-2026-08-19.md). -->
-    <LangVersion>12.0</LangVersion>
+    <!-- .NET 10 span APIs use ref-struct interfaces, which require C# 13. Keep the language version
+         explicit to avoid also adopting C# 14 span overload resolution during the runtime migration. -->
+    <LangVersion>13.0</LangVersion>
     <Deterministic>true</Deterministic>
     <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
     <GenerateDocumentationFile>false</GenerateDocumentationFile>

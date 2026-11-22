@@ -187,7 +187,7 @@ runs and `./vx ci` don't need it.
 
 `./vx setup` handles these, but if you'd rather install them yourself:
 
-- [.NET SDK 8.0+](https://dotnet.microsoft.com/download)
+- [.NET SDK 10.0.402 or a newer 10.0.4xx patch](https://dotnet.microsoft.com/download)
 - [Godot 4.6.3 (.NET / mono build)](https://godotengine.org/download) — the standard build won't
   run C# projects; you need the .NET variant
 

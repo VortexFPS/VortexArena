@@ -113,39 +113,25 @@ internal static class Doctor
         if (dotnet is null)
         {
             yield return new Check(".NET SDK", Status.Missing, "not on PATH", Required: true,
-                Fix: "https://dotnet.microsoft.com/download  (8.0 or newer; global.json pins 8.0.0 rollForward latestMajor)");
+                Fix: "install .NET SDK 10.0.402 or a newer 10.0.4xx patch — https://dotnet.microsoft.com/download");
         }
         else
         {
-            var sdks = Env.Run(dotnet, "--list-sdks");
-            string newest = sdks.Out.Split('\n', StringSplitOptions.RemoveEmptyEntries).LastOrDefault()?.Split(' ')[0] ?? "unknown";
-            bool ok = int.TryParse(newest.Split('.')[0], out int major) && major >= 8;
-            yield return new Check(".NET SDK", ok ? Status.Ok : Status.Missing, $"{newest}  ({dotnet})",
-                Required: true, Fix: ok ? null : "need 8.0 or newer — https://dotnet.microsoft.com/download");
+            var sdk = Env.Run(dotnet, "--version");
+            bool sdkReady = sdk.Code == 0;
+            yield return new Check(".NET SDK", sdkReady ? Status.Ok : Status.Missing,
+                sdkReady ? $"{sdk.Out.Trim()}  ({dotnet})" : $"no SDK matches global.json ({dotnet})",
+                Required: true, Fix: sdkReady ? null : "install .NET SDK 10.0.402 or a newer 10.0.4xx patch");
 
-            // The RUNTIME is a separate question from the SDK, and conflating them cost a contributor two
-            // rounds of "install .NET 8" that changed nothing (2026-08-03, Gentoo/Calculate: SDK 8 and 10
-            // both merged, but each lives under its own /opt prefix and the selected 10.0 host only ever
-            // looks inside its own root). Everything here targets net8.0; a host with no 8.x refuses to
-            // start it unless something rolls forward, which the shims now do — so this is reported as
-            // WORKING-BUT-WORTH-KNOWING rather than as a fault, and named so the next person recognises
-            // the error text when they meet it outside vx.
             string[] runtimes = Env.Run(dotnet, "--list-runtimes").Out
                 .Split('\n', StringSplitOptions.RemoveEmptyEntries)
-                .Where(l => l.StartsWith("Microsoft.NETCore.App ", StringComparison.Ordinal))
-                .Select(l => l.Split(' ')[1])
+                .Where(line => line.StartsWith("Microsoft.NETCore.App ", StringComparison.Ordinal))
+                .Select(line => line.Split(' ')[1])
                 .ToArray();
-            if (runtimes.Length == 0)
-                yield return new Check(".NET runtime", Status.Warn, "none reported by --list-runtimes",
-                    Fix: "the SDK normally carries one; a partial install is the usual cause");
-            else
-            {
-                bool native = runtimes.Any(r => r.StartsWith("8.", StringComparison.Ordinal));
-                yield return new Check(".NET runtime", Status.Ok,
-                    $"{string.Join(", ", runtimes)}"
-                    + (native ? "  (8.x present — no roll-forward needed)"
-                              : "  (no 8.x — rolling net8.0 forward via DOTNET_ROLL_FORWARD=LatestMajor)"));
-            }
+            bool runtimeReady = runtimes.Any(version => version.StartsWith("10.0.", StringComparison.Ordinal));
+            yield return new Check(".NET runtime", runtimeReady ? Status.Ok : Status.Missing,
+                runtimes.Length == 0 ? "no Microsoft.NETCore.App runtime found" : string.Join(", ", runtimes),
+                Required: true, Fix: runtimeReady ? null : "install the .NET 10 runtime");
         }
 
         // --- Python: still required until the fetchers migrate (plan, stage 2) -----------------------

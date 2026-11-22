@@ -14,7 +14,7 @@ Performance capture + hitch diagnosis has its own playbook: **[PERF-DEBUGGING.md
 | **Godot 4.6.3 (GUI/editor)** | `C:\Program Files\Godot\Godot_v4.6.3-stable_mono_win64.exe` | The **mono/.NET** build — required (the plain build can't run C#). |
 | **Godot 4.6.3 (console)** | `C:\Program Files\Godot\Godot_v4.6.3-stable_mono_win64_console.exe` | Same engine, but **writes to stdout** — use this for headless/CLI runs so you capture `GD.Print` + errors. |
 | Godot bundled C# packages | `C:\Program Files\Godot\GodotSharp\Tools\nupkgs` | Holds `Godot.NET.Sdk 4.6.3` etc. **No longer a package source** — `nuget.config` is nuget.org-only as of 2026-08-01, because a committed local Windows path made `dotnet restore` hard-fail on every machine without that exact install. Add it per-machine if you want offline/editor-exact builds; see the comment in `nuget.config`. |
-| .NET SDK | `dotnet --version` → 9.0.308 (builds the `net8.0` targets) | net8.0 ref pack auto-restores. |
+| .NET SDK | 10.0.402 or a newer 10.0.4xx patch | Game, libraries, tests and `vx` target `net10.0`. |
 | Project root | `C:\Users\Bryan\Projects\Xonotic\VortexArena` | `project.godot` + `VortexArena.csproj` (the Godot host) live here. |
 | Game content | `data/` (committed) | Core content ships with the clone. Compiled maps are fetched into `data/maps/` by `python tools/data/fetch-maps.py`, pinned by `data/maps.lock.json`. The VFS mounts this at runtime (see `Shell.DataPath` / the `--data` flag, default `res://data`). **`Base/` is only the upstream reference used by the parity tooling — the game never reads it.** |
 
@@ -134,6 +134,8 @@ dotnet test  tests/VortexArena.Tests/VortexArena.Tests.csproj   # ~1160 tests, i
 # the Godot host (game client/server). Outputs into .godot/mono/temp/bin so the editor/engine picks it up.
 dotnet build VortexArena.csproj -c Debug
 ```
+
+For Linux qualification of the LibGodot engine candidate, use a separate source tree with the 4.7.2 SDK in `VortexArena.csproj` and run `./vx ci` with `GODOT` set to the patched 4.7.2 editor. Use the 4.6.3 SDK and locked templates for the current desktop release presets.
 
 The SourceGen analyzer: `dotnet build src/VortexArena.SourceGen/VortexArena.SourceGen.csproj`.
 

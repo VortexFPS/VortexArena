@@ -316,6 +316,29 @@ public static class WeaponOrder
     }
 
     /// <summary>
+    /// Resolve Xonotic's named weapon commands (<c>weapon_vortex</c>, <c>weapon_electro</c>, ...)
+    /// to the SAME unique impulse as <c>weapon_byid_N</c>. The shipped xonotic-client.cfg
+    /// defines these as empty placeholder aliases, to be populated by Xonotic's client
+    /// program on connection; native VortexArena does not execute that client program.
+    /// Use the authoritative by-id ordering, not the alphabetically sorted registry IDs.
+    /// Returns 0 for unknown commands, including group/priority actions handled elsewhere.
+    /// </summary>
+    public static int NamedWeaponImpulse(string? command)
+    {
+        const string prefix = "weapon_";
+        if (command is null || !command.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+            return 0;
+        string name = command[prefix.Length..];
+        if (name.Length == 0) return 0;
+
+        IReadOnlyList<Weapon> order = ByIdOrder();
+        for (int i = 0; i < order.Count && i < 24; i++) // QC unique impulses 230..253
+            if (string.Equals(order[i].NetName, name, StringComparison.OrdinalIgnoreCase))
+                return 230 + i;
+        return 0;
+    }
+
+    /// <summary>
     /// Resolve <c>weapon_byid_N</c> (<paramref name="idx"/> = the impulse minus <c>WEP_IMPULSE_BEGIN</c>) to its
     /// weapon, mirroring QC <c>Weapon_from_impulse(230 + idx)</c>. Returns null when <paramref name="idx"/> is out
     /// of range of the impulse-reachable weapons.

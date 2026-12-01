@@ -83,7 +83,10 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-dotnet@v5
-        with: { dotnet-version: "9.0.x" }
+        with:
+          dotnet-version: |
+            8.0.x
+            9.0.x
       - uses: chickensoft-games/setup-godot@v2
         with: { version: "${{ env.GODOT_VERSION }}", use-dotnet: true }
       - uses: actions/cache@v6
@@ -95,8 +98,14 @@ jobs:
         env:
           VORTEX_NO_MASTER_QUERY: '1'
         run: |
+          set -o pipefail
           export GODOT="$(command -v godot)"
-          bash ci/ci.sh
+          log="$RUNNER_TEMP/vortex-preview-ci.log"
+          if bash ci/ci.sh 2>&1 | tee "$log"; then exit 0; fi
+          sed -E $'s/\033\\[[0-9;]*m//g' "$log" \
+            | { grep -E '^FAIL:|^ERROR:|\[FAIL\]|^Failed|^Testhost process|error (MSB|NETSDK|NU|CS)[0-9]+' || true; } \
+            | tail -12 | while IFS= read -r line; do printf '::error::%s\n' "${line//%/%25}"; done
+          exit 1
   # Core content, music and fonts arrive with `actions/checkout` (committed to this repo since the
   # restructure), so the old `assets` job - download-assets.sh into a tar artifact fanned out to the
   # build jobs - is gone entirely (item 20). Compiled maps come from tools/data/fetch-maps.py, keyed on
@@ -326,15 +335,36 @@ jobs:
           find "$target" -name libhostfxr.so -print -quit | grep .
           python tools/verify-engine-template.py --binary "$target/vortexarena-dedicated.arm64" --preset linux-dedicated-arm64
           bash tools/package.sh --no-zip --version "${{ needs.prep.outputs.version }}" linux-dedicated-arm64
-      - name: Build and smoke-test the ARM64 image
+      - name: Build the ARM64 image
         run: |
           image="vortexarena-dedicated:${{ needs.prep.outputs.version }}"
-          docker build --platform linux/arm64 -t "$image" -f tools/docker/dedicated.Dockerfile dist/linux-dedicated-arm64
-          timeout 90 docker run --rm --network none "$image" stormkeep --quit-after-seconds 15 > arm64-smoke.log 2>&1 || { cat arm64-smoke.log; exit 1; }
+          log="$RUNNER_TEMP/vortex-docker-build.log"
+          set -o pipefail
+          if docker build --progress plain --platform linux/arm64 -t "$image" -f tools/docker/dedicated.Dockerfile dist/linux-dedicated-arm64 2>&1 | tee "$log"; then exit 0; fi
+          error="$(tail -1 "$log")"
+          printf '::error::ARM64 image build failed. %s\n' "${error//%/%25}"
+          exit 1
+      - name: Smoke-test the ARM64 image
+        run: |
+          image="vortexarena-dedicated:${{ needs.prep.outputs.version }}"
+          status=0
+          timeout 90 docker run --rm --network none "$image" stormkeep --quit-after-seconds 15 > arm64-smoke.log 2>&1 || status=$?
           cat arm64-smoke.log
-          grep -Fq 'DEDICATED: no local client' arm64-smoke.log
-          grep -Fq 'dedicated server listening on UDP' arm64-smoke.log
-          if grep -Eq '^ERROR:|SCRIPT ERROR|Unhandled exception' arm64-smoke.log; then exit 1; fi
+          if [ "$status" -ne 0 ] || grep -Eq '^ERROR:|SCRIPT ERROR|Unhandled exception' arm64-smoke.log; then
+            error="$(grep -m 1 -E '^ERROR:|SCRIPT ERROR|Unhandled exception|^docker:' arm64-smoke.log || tail -1 arm64-smoke.log)"
+            printf '::error::ARM64 smoke exited %s. %s\n' "$status" "${error//%/%25}"
+            exit 1
+          fi
+          for expected in 'DEDICATED: no local client' 'dedicated server listening on UDP'; do
+            if ! grep -Fq "$expected" arm64-smoke.log; then
+              printf '::error::ARM64 smoke never reported %s\n' "$expected"
+              exit 1
+            fi
+          done
+      - name: Save the ARM64 image
+        run: |
+          set -o pipefail
+          image="vortexarena-dedicated:${{ needs.prep.outputs.version }}"
           mkdir -p preview
           docker save "$image" | gzip -1 > "preview/VortexArena-${{ needs.prep.outputs.version }}-linux-dedicated-arm64-docker.tar.gz"
       - uses: actions/upload-artifact@v7

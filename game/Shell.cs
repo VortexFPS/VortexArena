@@ -1314,6 +1314,16 @@ public partial class Shell : Node
             // A level change (match end, vote, changelevel) puts the loading screen back up.
             ShowLoadingScreen = map => { ShowLoadingScreen(map); return _loadingScreen; },
         };
+        // The standalone Xonotic client has no menu.dat. Route its CSQC Welcome (Join!/Spectate)
+        // and TeamSelect requests to the native dialogs; the original Uid2Name vote stays on the HUD.
+        legacy.NativeMenuCommand = (verb, name, args) =>
+        {
+            if (_legacyGame != legacy) return; // a disconnected session cannot open a late dialog
+            if (verb == "directmenu")
+                OpenMenuDialog(name, args, resumeOnClose: true);
+            else if (verb == "closemenu")
+                CloseMenuDialog(name, args);
+        };
         legacy.ConnectionFailed = reason => HandleLegacyConnectionFailed(legacy, reason, address);
         legacy.Disconnected = () =>
         {

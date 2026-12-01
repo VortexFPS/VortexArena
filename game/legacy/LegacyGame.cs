@@ -77,6 +77,9 @@ public partial class LegacyGame : Node
     public Action? DismissLoadingScreen { get; set; }
     /// <summary>Whether a menu is in front of the game (the shell's pause menu): the game then has no keyboard.</summary>
     public Func<bool>? UiHasFocus { get; set; }
+    /// <summary>Present an Xonotic client menu dialog in the native front end (verb, name, arguments).
+    /// CSQC's original Uid2Name consent remains an in-game HUD prompt, not a second dialog.</summary>
+    public Action<string, string, IReadOnlyList<string>>? NativeMenuCommand { get; set; }
     /// <summary>The "togglemenu" console command, which Xonotic's program and configuration use.</summary>
     public Action<int>? ToggleMenu { get; set; }
     /// <summary>The "messagemode" (false) and "messagemode2" (true, team chat) commands: DarkPlaces' chat input
@@ -295,6 +298,14 @@ public partial class LegacyGame : Node
                 return;
             }
             SeedFromPlayer();
+            // A standalone session has no menu.dat, but CSQC only offers the server Welcome
+            // (Join!/Spectate) dialog if the menu reports that it supports it.
+            // Keep the HUD's existing Uid2Name/F1/F2 flow: that dialog is NOT routed here.
+            if (!Headless && string.IsNullOrEmpty(DemoPath))
+            {
+                _cvars.Set("_menu_welcome_dialog_available", "1");
+                _cvars.Set("_menu_cmd_closemenu_available", "1");
+            }
             Log($"data {DataDirectory}: {_vfs.MountedPaths.Count} packages mounted, {engineCvars} engine cvars, default.cfg executed ({_interpreter.FilesExecuted} files, {_interpreter.AliasesDefined} aliases)");
         }
         else
@@ -862,6 +873,27 @@ public partial class LegacyGame : Node
         // has to (LegacyConsole.RegisterPlayerCommand). A private session registers its own.
         if (_shared is null)
         {
+            // CSQC uses localcmd("menu_cmd directmenu Welcome ...") for the server's real
+            // Join!/Spectate choice. The private legacy console otherwise drops it because
+            // menu.dat is not running. Bridge only dialogs with native counterparts and
+            // NEVER Uid2Name, whose original HUD prompt must not be duplicated.
+            _commands.Register(interpreter, "menu_cmd", argv =>
+            {
+                if (Headless || !string.IsNullOrEmpty(DemoPath) || !_inGame || argv.Count < 3 || argv.Count > 24)
+                    return;
+                string verb = argv[1], name = argv[2];
+                if (verb is not ("directmenu" or "closemenu") ||
+                    name is not ("Welcome" or "TeamSelect"))
+                    return;
+                string[] args = new string[argv.Count - 3];
+                for (int i = 3; i < argv.Count; i++) args[i - 3] = argv[i];
+                // CSQC may request this from its draw callback; mutate Godot's menu tree later.
+                Callable.From(() =>
+                {
+                    if (!_shutDown && !_failed && _inGame)
+                        NativeMenuCommand?.Invoke(verb, name, args);
+                }).CallDeferred();
+            }, "route supported Xonotic client menu requests to the native interface");
             // Binds in the session's configuration (binds-xonotic.cfg) and from the server stay in the session:
             // the player's bind table is not this interpreter's to write.
             foreach (string name in new[] { "bind", "unbind", "unbindall", "in_bind", "in_unbind", "in_bindmap", "in_releaseall", "bindlist" })

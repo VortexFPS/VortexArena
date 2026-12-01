@@ -10,8 +10,8 @@
 #   oldest-sdk - always: build and test on the OLDEST .NET SDK global.json accepts (8.x), which no other
 #                job and no machine here uses. See that job for the failure it exists to catch.
 # Export + packaging + GitHub Releases live in a SEPARATE workflow (.github/workflows/release.yml),
-# triggered on `v*` tags (and workflow_dispatch). Keeping the heavy Godot export off this per-push gate is
-# deliberate (ADR-0014): the mono export templates are ~1 GB and the data is ~1.5 GB.
+# triggered on main pushes, `v*` tags, and workflow_dispatch. The export workflow also publishes opt-in
+# development previews from main. This test workflow runs independently of packaging.
 #
 # nuget.config is nuget.org-only, so every job restores directly with no preparation. Godot.NET.Sdk 4.6.3 /
 # GodotSharp 4.6.3 are published there (verified 2026-06) and the MSBuild SDK resolver for

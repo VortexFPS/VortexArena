@@ -18,6 +18,27 @@ To shake out the build **without** publishing a release, run the workflow manual
 (Actions → Release → *Run workflow*). That builds everything and uploads the zips as Actions artifacts, but
 creates no Release.
 
+## Development previews
+
+Every push to `main` builds the Windows and Linux client and dedicated zips. Download `zip-windows`
+or `zip-linux` from the run's **Artifacts** section. `docker-linux-arm64` contains a Docker image
+for the client-less dedicated server. To exercise the same jobs on a branch, dispatch the Release
+workflow with **Test the development preview matrix** enabled. Once downloaded and extracted, load
+and run the image with:
+
+```bash
+docker load -i VortexArena-0.0.0-preview.RUN.ATTEMPT-linux-dedicated-arm64-docker.tar.gz
+docker run --rm -p 26000:26000/udp vortexarena-dedicated:0.0.0-preview.RUN.ATTEMPT stormkeep
+```
+
+Publishing to the launcher requires the desktop exports, tests, and the native ARM64 container smoke
+to pass. The release job uses a repository Actions secret named `VORTEX_PREVIEW_RELEASE_TOKEN` with
+Contents write access to `VortexFPS/VortexData`. It uploads checksummed assets to a draft, then
+publishes the preview. Using VortexData keeps previews outside the release feed existing launcher
+versions already read. With the secret unset, the workflow still produces downloadable Actions artifacts.
+Players opt in under **Settings → Update channel → Development preview** in a launcher version that
+supports that channel.
+
 ## What ships
 
 Each target is a **"complete" zip** — game binary + the Godot runtime + **all** Xonotic data in one

@@ -59,6 +59,20 @@ public class ConfigInterpreterTests
         Assert.Equal("one; two; three", cvars.GetString("msg")); // the ; inside quotes is data, not a separator
     }
 
+    [Theory]
+    [InlineData("\n")]
+    [InlineData("\r")]
+    [InlineData("\r\n")]
+    public void Unterminated_Vote_Description_Does_Not_Swallow_Following_Aliases(string newline)
+    {
+        var interp = New(new CvarService());
+        // Xonotic 0.8.6 commands.cfg leaves the sv_vote_debug description open before the vote aliases.
+        interp.ExecuteScript(string.Join(newline, "set sv_vote_debug 0 \"description without closing quote",
+            "// comment", "alias vyes \"cl_cmd handlevote yes\"", "alias vno \"cl_cmd handlevote no\""));
+        Assert.Equal("cl_cmd handlevote yes", interp.Aliases["vyes"]);
+        Assert.Equal("cl_cmd handlevote no", interp.Aliases["vno"]);
+    }
+
     [Fact]
     public void EscapedQuotes_In_Description_Do_Not_Break_Tokenizing()
     {

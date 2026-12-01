@@ -24,6 +24,7 @@ namespace VortexArena.Game.Menu;
 /// </summary>
 public partial class MenuRoot : Control
 {
+    internal Func<bool>? InMatch { get; init; }
     private Control _background = null!;
     private Control _screenHost = null!;
 
@@ -364,6 +365,7 @@ public partial class MenuRoot : Control
     /// </summary>
     private void AddScreen(Control screen, bool framed, bool resumeOnClose = false, string? routeName = null)
     {
+        _background.Visible = InMatch?.Invoke() != true;
         if (_stack.Count > 0)
         {
             if (GetViewport().GuiGetFocusOwner() is { } focused && _stack[^1].Host.IsAncestorOf(focused))

@@ -77,8 +77,6 @@ public partial class LegacyGame : Node
     public Action? DismissLoadingScreen { get; set; }
     /// <summary>Whether a menu is in front of the game (the shell's pause menu): the game then has no keyboard.</summary>
     public Func<bool>? UiHasFocus { get; set; }
-    /// <summary>Show the native nickname consent dialog when no Xonotic menu is running.</summary>
-    public Action? OpenNamePrompt { get; set; }
     /// <summary>The "togglemenu" console command, which Xonotic's program and configuration use.</summary>
     public Action<int>? ToggleMenu { get; set; }
     /// <summary>The "messagemode" (false) and "messagemode2" (true, team chat) commands: DarkPlaces' chat input
@@ -864,14 +862,6 @@ public partial class LegacyGame : Node
         // has to (LegacyConsole.RegisterPlayerCommand). A private session registers its own.
         if (_shared is null)
         {
-            // CSQC asks every HUD frame while undecided. Only expose this one native dialog.
-            _commands.Register(interpreter, "menu_cmd", argv =>
-            {
-                if (argv.Count == 3 && argv[1] == "directmenu" && argv[2] == "Uid2Name"
-                    && _inGame && string.IsNullOrEmpty(DemoPath) && !Headless
-                    && _cvars?.GetString("cl_allow_uid2name") == "-1" && GameHasKeyFocus)
-                    OpenNamePrompt?.Invoke();
-            }, "opens the nickname consent dialog requested by the legacy client");
             // Binds in the session's configuration (binds-xonotic.cfg) and from the server stay in the session:
             // the player's bind table is not this interpreter's to write.
             foreach (string name in new[] { "bind", "unbind", "unbindall", "in_bind", "in_unbind", "in_bindmap", "in_releaseall", "bindlist" })
@@ -1929,13 +1919,6 @@ public partial class LegacyGame : Node
     // =====================================================================================================
     //  Input
     // =====================================================================================================
-
-    // Mirror Xonotic's dialog buttons: let CSQC clear its HUD vote, then report the explicit choice.
-    public void AnswerNamePrompt(bool allow)
-    {
-        string choice = allow ? "1" : "0";
-        _session?.Console.InsertText((allow ? "vyes" : "vno") + "\nsetreport cl_allow_uid2name " + choice + "\n");
-    }
 
     private bool GameHasKeyFocus => _inGame && !ConsoleState.IsOpen && UiHasFocus?.Invoke() != true;
 

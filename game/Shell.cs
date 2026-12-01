@@ -468,7 +468,7 @@ public partial class Shell : Node
         // --- the front-end menu, on a CanvasLayer above any 3D match ---
         _menuLayer = new CanvasLayer { Name = "MenuLayer", Layer = 10 };
         AddChild(_menuLayer);
-        _menu = new MenuRoot();
+        _menu = new MenuRoot { InMatch = () => MatchRunning };
         _menu.ResumeRequested += Resume;
         _menu.DisconnectRequested += ReturnToMainMenu;
         _menuLayer.AddChild(_menu); // MenuRoot._Ready shows the main menu
@@ -747,8 +747,6 @@ public partial class Shell : Node
             Log.Warn($"[Shell] menu_cmd: no dialog named '{name}'.");
             return;
         }
-        if (screen is DialogUid2Name prompt && _legacyGame is { } legacy)
-            prompt.Answered = legacy.AnswerNamePrompt;
         if (screen is DialogWelcome dialog)
         {
             dialog.SetData(_welcome);
@@ -1302,7 +1300,6 @@ public partial class Shell : Node
             LoadingScreen = _loadingScreen,
             DismissLoadingScreen = DismissLoadingScreen,
             UiHasFocus = () => _paused || _menu.Visible || Game.Hud.ChatPrompt.IsOpen || _legacyMenu is { HasKeys: true },
-            OpenNamePrompt = () => OpenMenuDialog("Uid2Name", [], resumeOnClose: true),
             ToggleMenu = HandleToggleMenu,
             // Started from Xonotic's own menu: the session runs on that menu's console (null otherwise).
             Menu = _legacyMenu,

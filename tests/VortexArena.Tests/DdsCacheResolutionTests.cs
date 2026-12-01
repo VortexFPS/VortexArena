@@ -71,6 +71,21 @@ public class DdsCacheResolutionTests : IDisposable
         Assert.Equal("dds/textures/shellsammo.dds", vfs.ResolveImage("shellsammo"));
     }
 
+    [Theory]
+    [InlineData(false, "gfx/crosshair.jpg")]
+    [InlineData(true, "dds1/gfx/crosshair.jpg-alpha.dds")]
+    public void Paired_Jpeg_Skips_Opaque_Cache(bool hasCorrectedCache, string expected)
+    {
+        using var tree = new TempTree("gfx/crosshair.jpg", "gfx/crosshair_alpha.jpg", "dds1/gfx/crosshair.dds");
+        if (hasCorrectedCache)
+            File.WriteAllBytes(Path.Combine(tree.Root, "dds1/gfx/crosshair.jpg-alpha.dds"), new byte[16]);
+        using var vfs = new VirtualFileSystem();
+        Assert.True(vfs.MountContentRoot(tree.Root));
+        VirtualFileSystem.PreferDds = true;
+        VirtualFileSystem.DdsCacheDir = "dds1";
+        Assert.Equal(expected, vfs.ResolveImage("gfx/crosshair"));
+    }
+
     /// <summary>With the cache OFF, the same stem must fall back to the uncompressed original — otherwise
     /// <c>r_texture_dds_load 0</c> would be the no-op the cvar exists to avoid being.</summary>
     [Fact]

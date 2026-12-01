@@ -295,6 +295,11 @@ public partial class LegacyGame : Node
                 return;
             }
             SeedFromPlayer();
+            // The native Audio tab edits PlayerCvars. Legacy CSQC and CD audio read the session's
+            // private cvars instead, so mirror audio volumes now and on live slider changes.
+            // All other cvars remain isolated from the native profile.
+            if (PlayerCvars is { } nativeAudio)
+                nativeAudio.Changed += OnPlayerAudioVolumeChanged;
             Log($"data {DataDirectory}: {_vfs.MountedPaths.Count} packages mounted, {engineCvars} engine cvars, default.cfg executed ({_interpreter.FilesExecuted} files, {_interpreter.AliasesDefined} aliases)");
         }
         else
@@ -813,8 +818,9 @@ public partial class LegacyGame : Node
     /// <summary>
     /// What crosses from the player's real configuration into the session, all of it read-only and all of
     /// it here: the name, the shirt and pants colours, the mouse sensitivity and pitch direction, and the
-    /// field of view. (Key binds are consulted live, also read-only: <see cref="KeyBinding"/> and the bind
-    /// table's held buttons.) Everything else in the session is Xonotic's default.
+    /// field of view and audio volume preferences. (Key binds are consulted live, also read-only:
+    /// <see cref="KeyBinding"/> and the bind table's held buttons.) Everything else in the session
+    /// is Xonotic's default.
     /// </summary>
     private void SeedFromPlayer()
     {
@@ -829,6 +835,15 @@ public partial class LegacyGame : Node
         foreach (string cvar in new[] { "_cl_color", "sensitivity", "m_pitch", "m_yaw", "fov" })
             if (player.Has(cvar) && player.GetString(cvar) is { Length: > 0 } value && float.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out float number) && float.IsFinite(number))
                 session.Set(cvar, value);
+        foreach (string cvarName in player.Names)
+            LegacyAudioCvars.Copy(player, session, cvarName);
+    }
+
+    private void OnPlayerAudioVolumeChanged(string name)
+    {
+        if (_shutDown || _shared is not null || PlayerCvars is not { } player || _cvars is not { } session)
+            return;
+        LegacyAudioCvars.Copy(player, session, name);
     }
 
     /// <summary>"host" or "host:port" (the last colon, when a port number follows it).</summary>
@@ -2252,7 +2267,11 @@ public partial class LegacyGame : Node
         finally
         {
             if (_shared is not null) _shared.Cvars.Changed -= OnSharedCvarChanged;
-            if (PlayerCvars is { } nativeCvars) nativeCvars.Changed -= OnNativeCvarTyped;
+            if (PlayerCvars is { } nativeCvars)
+            {
+                nativeCvars.Changed -= OnNativeCvarTyped;
+                nativeCvars.Changed -= OnPlayerAudioVolumeChanged;
+            }
             if (_server is { } server)
             {
                 // SV_Shutdown: every other client is told, the program's shutdown hook runs, a UDP socket is

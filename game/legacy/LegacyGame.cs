@@ -835,8 +835,8 @@ public partial class LegacyGame : Node
         foreach (string cvar in new[] { "_cl_color", "sensitivity", "m_pitch", "m_yaw", "fov" })
             if (player.Has(cvar) && player.GetString(cvar) is { Length: > 0 } value && float.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out float number) && float.IsFinite(number))
                 session.Set(cvar, value);
-        foreach (string name in player.Names)
-            LegacyAudioCvars.Copy(player, session, name);
+        foreach (string cvarName in player.Names)
+            LegacyAudioCvars.Copy(player, session, cvarName);
     }
 
     private void OnPlayerAudioVolumeChanged(string name)

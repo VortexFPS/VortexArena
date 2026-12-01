@@ -18,8 +18,8 @@ namespace VortexArena.Game.Legacy;
 /// A stock Xonotic server expects the client to have Xonotic's data: its default configuration, its
 /// models, sounds and maps. Whether Vortex ships a copy or borrows the player's Xonotic install is an
 /// open decision (spec section 11); what is here is the mechanism, with the policy left in one cvar:
-/// <c>legacy_xonotic_data</c> names a Xonotic <c>data</c> directory, and nothing joins a Xonotic server
-/// until it is set.
+/// <c>legacy_xonotic_data</c> names a Xonotic <c>data</c> directory. When unset, familiar
+/// installation locations are checked before refusing to connect.
 ///
 /// Everything a session writes goes under <c>&lt;user directory&gt;/legacy/</c>, never beside the
 /// player's own configuration.
@@ -132,7 +132,7 @@ public static class LegacyData
     public static void RegisterCvars(CvarService cvars)
     {
         cvars.Register(DataCvar, "", CvarFlags.Save,
-            "directory holding Xonotic's game data (the \"data\" folder of a Xonotic install); required to join stock Xonotic servers");
+            "directory holding Xonotic's game data (the \"data\" folder of a Xonotic install); automatically discovered when unset");
         cvars.Register(StatusCvar, "0", CvarFlags.None,
             "print a once-a-second status line while connected to a Xonotic server (always on in a headless run)");
         cvars.Register(ForceDownloadCvar, "0", CvarFlags.None,
@@ -164,7 +164,7 @@ public static class LegacyData
 
     /// <summary>What to tell a player who has not set the directory up. One sentence, naming the setting.</summary>
     public const string SetupHint =
-        "Set the cvar legacy_xonotic_data to the \"data\" folder of a Xonotic install (or start with --legacy-data <folder>).";
+        "Set legacy_xonotic_data to the \"data\" folder of a Xonotic install (or use --legacy-data <folder>) if automatic discovery does not find it.";
 
     /// <summary>
     /// The configured data directory as an absolute path, or the reason there is none.
@@ -176,7 +176,14 @@ public static class LegacyData
         string configured = ConfiguredDir(cvars);
         if (configured.Length == 0)
         {
-            problem = "No Xonotic game data is configured. " + SetupHint;
+            // Explicit CLI/cvar paths always win; never silently override an invalid selection.
+            // Only auto-discover when the player has left both unset.
+            if (VortexArena.Legacy.LegacyDataDiscovery.FindInstalledData() is { } found)
+            {
+                directory = found;
+                return true;
+            }
+            problem = "No Xonotic game data was found automatically. " + SetupHint;
             return false;
         }
         string full;

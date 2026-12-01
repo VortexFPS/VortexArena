@@ -747,6 +747,8 @@ public partial class Shell : Node
             Log.Warn($"[Shell] menu_cmd: no dialog named '{name}'.");
             return;
         }
+        if (screen is DialogUid2Name prompt && _legacyGame is { } legacy)
+            prompt.Answered = legacy.AnswerNamePrompt;
         if (screen is DialogWelcome dialog)
         {
             dialog.SetData(_welcome);
@@ -1300,6 +1302,7 @@ public partial class Shell : Node
             LoadingScreen = _loadingScreen,
             DismissLoadingScreen = DismissLoadingScreen,
             UiHasFocus = () => _paused || _menu.Visible || Game.Hud.ChatPrompt.IsOpen || _legacyMenu is { HasKeys: true },
+            OpenNamePrompt = () => OpenMenuDialog("Uid2Name", [], resumeOnClose: true),
             ToggleMenu = HandleToggleMenu,
             // Started from Xonotic's own menu: the session runs on that menu's console (null otherwise).
             Menu = _legacyMenu,

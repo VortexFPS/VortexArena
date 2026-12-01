@@ -18,6 +18,8 @@ public partial class DialogUid2Name : MenuScreen, IQcDialog
 {
     public bool QcClosable => false;
 
+    internal Action<bool>? Answered { get; set; }
+
     private const string Cvar = "cl_allow_uid2name";
 
     // dialog_uid2name.qh
@@ -67,6 +69,7 @@ public partial class DialogUid2Name : MenuScreen, IQcDialog
         CvarService cvars = MenuState.Cvars;
         cvars.Set(Cvar, allow ? "1" : "0");
         cvars.MarkArchived(Cvar);
+        Answered?.Invoke(allow);
         GoBack();
     }
 }

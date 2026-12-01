@@ -402,7 +402,7 @@ public partial class LegacyMenu : Node
         // The renderer, the sound system and the window are Godot's: a restart of any of them has nothing
         // to do, and saying nothing is what success looks like for these commands.
         foreach (string name in new[] { "vid_restart", "r_restart", "snd_restart", "fs_rescan", "r_editlights_reload", "in_releaseall", "stopsound",
-                     "stopvideo", "screenshot", "envmap", "sv_startdownload", "cl_particles_reload", "r_glsl_restart", "curl", "sendcvar", "prvm_edictset",
+                     "stopvideo", "screenshot", "envmap", "sv_startdownload", "cl_particles_reload", "r_glsl_restart", "curl", "prvm_edictset",
                      "scoreboard_columns_set", "crypto_keygen", "crypto_reload", "locs_reload" })
             interpreter.RegisterCommand(name, _ => { }, "accepted and ignored: this client has no such engine subsystem to restart");
         interpreter.RegisterCommand("toggleconsole", _ => Callable.From(() => ToggleConsole?.Invoke()).CallDeferred(), "opens or closes the console");

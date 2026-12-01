@@ -147,6 +147,9 @@ public partial class ConsoleOverlay : CanvasLayer
         _localRouter = localRouter;
         _remoteSender = remoteSender;
         _commands = new ConsoleCommands(interp, cvars, Print, Clear, localRouter, remoteSender);
+        // ConsoleCommands re-registers bind/unbind over the startup ConfigInterpreter sink.
+        // Keep their key naming identical: UPARROW/KP_INS must match live Godot key events.
+        _commands.CanonicalBindKey = BindInput.TranslateEngineKey;
         _commands.MapExists = map => MenuState.Vfs?.Exists($"maps/{map}.bsp") == true;
         _commands.MapSupportsGametype = map =>
         {

@@ -151,12 +151,14 @@ public class DeterminismTests
     private static readonly ulong[] MovementTraceReferences =
     {
         0xA169345D42F53C7DUL, // x64 / Windows CRT  (original dev-machine pin)
-        0xDF2C2D60CEC26301UL, // x64 / Linux glibc  (GitHub ubuntu-latest)
+        0xDF2C2D60CEC26301UL, // x64 / Linux glibc (GitHub Ubuntu 24.04 and 26.04)
     };
     private static readonly ulong[] QuakeMathReferences =
     {
         0x30D85D31A8B2C3EFUL, // x64 / Windows CRT  (original dev-machine pin)
-        0xB23337E9D523E7E6UL, // x64 / Linux glibc  (GitHub ubuntu-latest)
+        0xB23337E9D523E7E6UL, // x64 / Linux glibc (GitHub Ubuntu 24.04)
+        // Ubuntu 26.04 differs by at most 1 ULP in the angle sweep. The ground and airborne traces match.
+        0xC49D3F14C99CB2BBUL,
         // arm64 / macOS Apple libm (Darwin 24, .NET 9 SDK, net8.0). Added 2026-08-01 following the
         // procedure above, NOT blindly: the confirmation is that on this same run every OTHER determinism
         // check passes unchanged — Movement_Trace_Checksum_Matches_X64_Reference matches an x64 pin

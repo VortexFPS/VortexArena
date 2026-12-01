@@ -1,0 +1,85 @@
+name: Qualify Ubuntu math
+on:
+  push:
+    branches: [chore/qualify-ubuntu-2604-math]
+permissions:
+  contents: read
+jobs:
+  samples:
+    strategy:
+      fail-fast: false
+      matrix:
+        image: [ubuntu-24.04, ubuntu-26.04]
+    runs-on: ${{ matrix.image }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 8.0.x
+      - name: Measure QuakeMath and movement with the .NET 8 runtime
+        env:
+          IMAGE: ${{ matrix.image }}
+        run: |
+          mkdir -p probe
+          export VORTEX_MATH_SAMPLES="$PWD/probe/samples.tsv"
+          . /etc/os-release
+          test "ubuntu-$VERSION_ID" = "$IMAGE"
+          ldd --version > probe/environment.txt
+          dotnet --info >> probe/environment.txt
+          rc=0
+          dotnet test tests/VortexArena.Tests/VortexArena.Tests.csproj --filter FullyQualifiedName~DeterminismTests --results-directory "$PWD/probe" --logger 'trx;LogFileName=determinism.trx' --logger 'console;verbosity=detailed' > probe/results.txt 2>&1 || rc=$?
+          cat probe/results.txt
+          test -s "$VORTEX_MATH_SAMPLES"
+          python3 - "$rc" "$IMAGE" <<'PY'
+          import sys, xml.etree.ElementTree as ET
+          failure = {row.attrib["testName"].rsplit(".", 1)[-1] for row in ET.parse("probe/determinism.trx").getroot().findall(".//{*}UnitTestResult") if row.attrib["outcome"] != "Passed"}
+          allowed = {"QuakeMath_Canonical_Results_Are_Pinned"} if sys.argv[2] == "ubuntu-26.04" else set()
+          assert failure <= allowed, failure
+          assert (sys.argv[1] == "0") == (not failure), (sys.argv, failure)
+          PY
+          printf '::notice::%s %s\n' "$IMAGE" "$(grep -E '^(quakemath|movement)' "$VORTEX_MATH_SAMPLES" | tr '\n' ' ')"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: math-${{ matrix.image }}
+          path: probe
+          if-no-files-found: error
+          retention-days: 7
+  compare:
+    needs: samples
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: math-ubuntu-*
+          path: measurements
+      - name: Compare the two captures
+        run: |
+          set -o pipefail
+          python3 - <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          import math, pathlib, struct
+          def read(version):
+              folder = pathlib.Path("measurements") / ("math-ubuntu-" + version)
+              return dict((fields[0], fields[1:]) for fields in (line.split("\t") for line in (folder / "samples.tsv").read_text().splitlines()))
+          def float32(bits):
+              return struct.unpack(">f", bytes.fromhex(bits))[0]
+          def ordered(bits):
+              raw = int(bits, 16)
+              return 0x80000000 - (raw & 0x7fffffff) if raw & 0x80000000 else 0x80000000 + raw
+          left, right = read("24.04"), read("26.04")
+          assert left.keys() == right.keys()
+          assert left["movement"] == right["movement"], (left["movement"], right["movement"])
+          for group in ("libm", "basis", "angles", "ground", "air"):
+              keys = [name for name in left if name.startswith(group + ":")]
+              pairs = [(a, b) for key in keys for a, b in zip(left[key], right[key], strict=True)]
+              changed = sum(a != b for a, b in pairs)
+              ulps = max(abs(ordered(a) - ordered(b)) for a,b in pairs)
+              delta = max(abs(float32(a)-float32(b)) for a,b in pairs)
+              print(f"::notice::{group} changed {changed}/{len(pairs)}, max ULP {ulps}, max abs {delta:.10g}")
+              if group in ("ground", "air"):
+                  distance = max(math.dist(list(map(float32, left[k])), list(map(float32, right[k]))) for k in keys)
+                  print(f"::notice::{group} max per-tick distance {distance:.10g} Quake units")
+                  assert distance < 2, distance
+              if group == "libm":
+                  assert ulps <= 1, ulps
+          print(f"::notice::QuakeMath Ubuntu 24.04 {left['quakemath'][0]} and Ubuntu 26.04 {right['quakemath'][0]}")
+          PY

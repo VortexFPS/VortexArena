@@ -245,6 +245,43 @@ public class DeterminismTests
         Assert.True(airDrift < envelope, $"airborne drift {airDrift:F4} qu exceeds the {envelope} qu envelope");
     }
 
+    [Fact]
+    public void WriteQualificationSamples()
+    {
+        var destination = Environment.GetEnvironmentVariable("VORTEX_MATH_SAMPLES")
+            ?? throw new InvalidOperationException("Missing qualification sample path");
+        using var output = System.IO.File.CreateText(destination);
+        var hash = DeterminismHash.New();
+
+        void Row(string name, IEnumerable<float> values)
+            => output.WriteLine(name + "\t" + string.Join("\t", values.Select(x => BitConverter.SingleToUInt32Bits(x).ToString("X8"))));
+
+        static float[] Components(Vector3 v) => new[] { v.X, v.Y, v.Z };
+
+        for (int angle = 0; angle < 360; angle += 7)
+        {
+            var input = new Vector3(angle * 0.5f - 90f, angle, angle * 0.25f);
+            QMath.AngleVectors(input, out var f, out var r, out var u);
+            var converted = QMath.VecToAngles(f);
+            hash.Add(f);
+            hash.Add(r);
+            hash.Add(u);
+            hash.Add(converted);
+            var radians = Components(input).Select(x => x * QMath.Deg2Rad);
+            Row("libm:" + angle, radians.SelectMany(x => new[] { MathF.Sin(x), MathF.Cos(x) })
+                .Append(MathF.Atan2(input.X, input.Y + 1f)));
+            Row("basis:" + angle, Components(f).Concat(Components(r)).Concat(Components(u)));
+            Row("angles:" + angle, Components(converted));
+        }
+        output.WriteLine($"quakemath\t0x{hash.Value:X16}");
+        var (movementHash, ground) = RunCanonical();
+        output.WriteLine($"movement\t0x{movementHash:X16}");
+        foreach (var (position, tick) in ground.Select((pos, tick) => (pos, tick)))
+            Row("ground:" + tick, Components(position));
+        foreach (var (position, tick) in RunAirborneStrafe(0).Select((pos, tick) => (pos, tick)))
+            Row("air:" + tick, Components(position));
+    }
+
     private static float MaxDrift(List<Vector3> a, List<Vector3> b, int window)
     {
         float m = 0f;

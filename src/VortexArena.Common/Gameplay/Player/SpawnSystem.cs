@@ -1025,6 +1025,11 @@ public static class SpawnSystem
         // wipes score progress. Restores the QC semantics the scores-table port enables.
         p.FragsStatus = Player.FragsPlayer;
 
+        // QC CL_SpawnWeaponentity / PutPlayerInServer: a fresh weapon entity and fresh magazines.
+        // Cancel the old slot's pending thinks before assigning the new starting weapon.
+        Hook.RemoveGrapplingHooks(p);
+        p.ResetWeaponSlots();
+
         // --- starting loadout (QC PutPlayerInServer: warmup vs non-warmup branch) ---
         if (warmup)
             ApplyWarmupLoadout(p);

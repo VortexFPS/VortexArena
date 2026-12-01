@@ -42,9 +42,21 @@ jobs:
         run: |
           set -o pipefail
           export VORTEX_MATH_SAMPLES="$RUNNER_TEMP/full-suite-samples.tsv"
-          dotnet test tests/VortexArena.Tests/VortexArena.Tests.csproj --no-build --no-restore | tee "$RUNNER_TEMP/full-suite.txt"
-          printf '::notice::%s\n' "$(grep 'Passed!' "$RUNNER_TEMP/full-suite.txt" | tail -1)"
+          rc=0
+          dotnet test tests/VortexArena.Tests/VortexArena.Tests.csproj --no-build --no-restore --logger "trx;LogFileName=full.trx" --results-directory "$PWD/probe" > probe/full-suite.txt 2>&1 || rc=$?
+          cat probe/full-suite.txt
+          python3 - <<'PYTHON'
+          import xml.etree.ElementTree as ET
+          for row in ET.parse("probe/full.trx").findall(".//{*}UnitTestResult"):
+              if row.attrib["outcome"] == "Failed":
+                  for tag in ("Message", "StackTrace"):
+                      value = row.findtext(f".//{{*}}{tag}", "").replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+                      print(f"::error::{row.attrib['testName']} {value}")
+          PYTHON
+          printf '::notice::%s\n' "$(grep -E 'Passed!|Failed!' probe/full-suite.txt | tail -1)"
+          exit "$rc"
       - uses: actions/upload-artifact@v7
+        if: always()
         with:
           name: math-${{ matrix.image }}
           path: probe

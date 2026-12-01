@@ -34,6 +34,13 @@ public sealed class ConsoleCommands
     private readonly Func<string, string?>? _localRouter;
     private readonly Action<string>? _remoteSender;
 
+    /// <summary>Translate DarkPlaces key names (UPARROW, KP_INS, ...) into the actual
+    /// input-event key strings used by the host. The Godot overlay supplies BindInput's
+    /// canonical translator; headless console consumers retain identity translation.</summary>
+    public Func<string, string?>? CanonicalBindKey { get; set; }
+
+    private string? BindKey(string raw) => CanonicalBindKey is null ? raw : CanonicalBindKey(raw);
+
     /// <summary>The interpreter's intrinsic builtins (handled in its dispatch switch, not the registered table) —
     /// folded into <c>cmdlist</c>/completion so they show up alongside the registered commands.</summary>
     private static readonly string[] InterpreterBuiltins =
@@ -138,7 +145,10 @@ public sealed class ConsoleCommands
 
         _interp.RegisterCommand("bind", CmdBind,
             "bind a key to a command, or show what it is bound to: bind <key> [command]");
-        _interp.RegisterCommand("unbind", a => { if (a.Count >= 2) BindTable.Unbind(a[1]); },
+        _interp.RegisterCommand("unbind", a =>
+        {
+            if (a.Count >= 2 && BindKey(a[1]) is { } key) BindTable.Unbind(key);
+        },
             "remove the binding from a key: unbind <key>");
         _interp.RegisterCommand("unbindall", _ => BindTable.UnbindAll(),
             "remove all key bindings");
@@ -590,7 +600,12 @@ public sealed class ConsoleCommands
     private void CmdBind(IReadOnlyList<string> a)
     {
         if (a.Count < 2) { CmdBindList(); return; }
-        string key = a[1];
+        string? key = BindKey(a[1]);
+        if (key is null)
+        {
+            _print($"Unknown key \"{a[1]}\"");
+            return;
+        }
         if (a.Count < 3) // query a single key
         {
             string c = BindTable.Get(key);

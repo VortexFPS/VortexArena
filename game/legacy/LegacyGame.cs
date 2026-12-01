@@ -303,6 +303,8 @@ public partial class LegacyGame : Node
             // Keep the HUD's existing Uid2Name/F1/F2 flow: that dialog is NOT routed here.
             if (!Headless && string.IsNullOrEmpty(DemoPath))
             {
+                _cvars.Register("_menu_welcome_dialog_available", "1");
+                _cvars.Register("_menu_cmd_closemenu_available", "1");
                 _cvars.Set("_menu_welcome_dialog_available", "1");
                 _cvars.Set("_menu_cmd_closemenu_available", "1");
             }

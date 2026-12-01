@@ -641,6 +641,10 @@ public sealed class VirtualFileSystem : IDisposable
                     // AssetSystem's texture cache, which exists precisely so "two names that resolve to the
                     // same file share one GPU texture") decodes and uploads it twice.
                     resolved = m.ResolveLink(candidate);
+                    // A linked JPEG can share its RGB bytes while its own name selects a different alpha mask.
+                    if (resolved != candidate && candidate.EndsWith(".jpg", StringComparison.Ordinal)
+                        && (Exists(candidate[..^4] + "_alpha.jpg") || Exists(AssetPaths.StripImageExtension(resolved) + "_alpha.jpg")))
+                        resolved = candidate;
                     break;
                 }
             }
@@ -713,8 +717,12 @@ public sealed class VirtualFileSystem : IDisposable
     /// drop their resolve caches — both change what every stem resolves to.</summary>
     public static event Action? ResolveCachesDirty;
 
+    /// <summary>Old DDS cache entries for paired JPEGs contained only RGB. Give these images a fresh key.</summary>
+    public string CachedImagePath(string stem) =>
+        _ddsCacheDir + "/" + stem + (Exists(stem + "_alpha.jpg") ? ".jpg-alpha.dds" : ".dds");
+
     /// <summary>The ordered candidate vpaths <see cref="ResolveImage"/> probes, for a normalized stem.</summary>
-    private static IEnumerable<string> ImageCandidates(string stem)
+    private IEnumerable<string> ImageCandidates(string stem)
     {
         // Pre-compressed first when r_texture_dds_load is on — see PreferDds for why this ordering matters.
         if (_preferDds)
@@ -722,7 +730,7 @@ public sealed class VirtualFileSystem : IDisposable
             // Our own mode-tagged cache outranks the shared tree: it was produced by the setting in force now,
             // where dds/ is whatever the game shipped. See DdsCacheDir.
             if (_ddsCacheDir.Length != 0)
-                yield return _ddsCacheDir + "/" + stem + ".dds";
+                yield return CachedImagePath(stem);
             yield return "dds/" + stem + ".dds";
             yield return stem + ".dds";
             yield return stem + ".tga.dds";
@@ -765,7 +773,7 @@ public sealed class VirtualFileSystem : IDisposable
             if (_preferDds)
             {
                 if (_ddsCacheDir.Length != 0)
-                    yield return _ddsCacheDir + "/textures/" + stem + ".dds";
+                    yield return CachedImagePath("textures/" + stem);
                 yield return "dds/textures/" + stem + ".dds";
             }
             yield return "textures/" + stem + ".tga";

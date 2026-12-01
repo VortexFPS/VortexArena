@@ -1723,7 +1723,7 @@ public sealed class AssetSystem
         return ok;
     }
 
-    private static void MaybeCompress(string vpath, Image image, string? cacheRoot = null)
+    private void MaybeCompress(string vpath, Image image, string? cacheRoot = null)
     {
         // Cheap pre-check before taking the gate: the great majority of calls bail immediately (compression
         // off, already compressed, category disabled), and queueing those behind the budget would serialise
@@ -1801,7 +1801,7 @@ public sealed class AssetSystem
     /// and the user dir is already the highest-priority mount, so what we write is what gets found. Failures
     /// are counted and swallowed — a read-only disk or a full one should cost the cache, not the load.</para>
     /// </summary>
-    private static void SaveDdsCache(string vpath, Image image, string? cacheRoot = null)
+    private void SaveDdsCache(string vpath, Image image, string? cacheRoot = null)
     {
         string? fourCc = null;
         uint dxgi = 0;
@@ -1835,7 +1835,7 @@ public sealed class AssetSystem
             if (cacheDir.Length == 0)
                 return;
             string stem = AssetPaths.StripImageExtension(AssetPaths.Normalize(vpath));
-            string rel = System.IO.Path.Combine(cacheDir, stem.Replace('/', System.IO.Path.DirectorySeparatorChar)) + ".dds";
+            string rel = _vfs.CachedImagePath(stem);
             string full = System.IO.Path.Combine(cacheRoot ?? UserPaths.GameDir, rel);
             string? dir = System.IO.Path.GetDirectoryName(full);
             if (dir is null)
@@ -1859,7 +1859,7 @@ public sealed class AssetSystem
         }
     }
 
-    private static void MaybeCompressCore(string vpath, Image image, string? cacheRoot = null)
+    private void MaybeCompressCore(string vpath, Image image, string? cacheRoot = null)
     {
         int mode = TextureCompression;
         if (mode <= 0 || image.IsCompressed() || image.IsEmpty() || !image.HasMipmaps())
@@ -1936,9 +1936,7 @@ public sealed class AssetSystem
             if (DdsDebug)
             {
                 string stem = AssetPaths.StripImageExtension(AssetPaths.Normalize(vpath));
-                string cached = System.IO.Path.Combine(UserPaths.GameDir,
-                    Formats.Vfs.VirtualFileSystem.DdsCacheDir,
-                    stem.Replace('/', System.IO.Path.DirectorySeparatorChar) + ".dds");
+                string cached = System.IO.Path.Combine(cacheRoot ?? UserPaths.GameDir, _vfs.CachedImagePath(stem));
                 bool onDisk = System.IO.File.Exists(cached);
                 GD.Print($"[dds-debug] encoding '{vpath}' {image.GetWidth()}x{image.GetHeight()} "
                        + $"mips={image.GetMipmapCount()} fmt={image.GetFormat()} "
@@ -2191,7 +2189,7 @@ public sealed class AssetSystem
     /// <see cref="PrepareImage"/>, or on a streamer worker from <see cref="PredecodeTexture"/> when
     /// <see cref="CompressOffThread"/> is set. <b>Not idempotent</b> — see <see cref="Parked"/>.
     /// </summary>
-    private static void PrepareDecoded(string vpath, Image image, string? cacheRoot = null)
+    private void PrepareDecoded(string vpath, Image image, string? cacheRoot = null)
     {
         MaybePicmip(vpath, image);     // gl_picmip: halve the resolution N times before mips/compression
         EnsureMipmaps(vpath, image);   // no-op when the image already carries them (a DDS can)
@@ -2340,9 +2338,40 @@ public sealed class AssetSystem
         return ext switch
         {
             "png" => LoadViaGodot(bytes, isPng: true, vpath),
-            "jpg" or "jpeg" => LoadViaGodot(bytes, isPng: false, vpath),
+            "jpg" or "jpeg" => LoadJpeg(bytes, vpath),
             _ => DecodeUnknown(bytes, vpath), // pcx/wal/etc.: unsupported
         };
+    }
+
+    private Image? LoadJpeg(byte[] bytes, string vpath)
+    {
+        Image? image = LoadViaGodot(bytes, isPng: false, vpath);
+        if (image is null) return null;
+
+        int dot = vpath.LastIndexOf('.');
+        string maskPath = vpath.Insert(dot, "_alpha");
+        if (!_vfs.Exists(maskPath)) return image;
+
+        // DarkPlaces image.c copies the companion JPEG's blue channel into the base picture's alpha.
+        // Decode the mask directly: a mask is data, not another composite picture.
+        byte[] maskBytes;
+        try { maskBytes = _vfs.ReadBytes(maskPath); }
+        catch (Formats.AssetParseException ex)
+        {
+            GD.PrintErr($"[AssetSystem] failed to read alpha mask '{maskPath}': {ex.Message}");
+            return image;
+        }
+        using Image? mask = LoadViaGodot(maskBytes, isPng: false, maskPath);
+        if (mask is null || mask.GetSize() != image.GetSize()) return image;
+
+        image.Convert(Image.Format.Rgba8);
+        mask.Convert(Image.Format.Rgb8);
+        byte[] rgba = image.GetData();
+        byte[] rgb = mask.GetData();
+        for (int alpha = 3, blue = 2; alpha < rgba.Length; alpha += 4, blue += 3)
+            rgba[alpha] = rgb[blue];
+        image.SetData(image.GetWidth(), image.GetHeight(), false, Image.Format.Rgba8, rgba);
+        return image;
     }
 
     private static Image? DecodeTga(byte[] bytes, int length, string vpath)

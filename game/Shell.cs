@@ -468,7 +468,7 @@ public partial class Shell : Node
         // --- the front-end menu, on a CanvasLayer above any 3D match ---
         _menuLayer = new CanvasLayer { Name = "MenuLayer", Layer = 10 };
         AddChild(_menuLayer);
-        _menu = new MenuRoot();
+        _menu = new MenuRoot { InMatch = () => MatchRunning };
         _menu.ResumeRequested += Resume;
         _menu.DisconnectRequested += ReturnToMainMenu;
         _menuLayer.AddChild(_menu); // MenuRoot._Ready shows the main menu
@@ -1313,6 +1313,16 @@ public partial class Shell : Node
             MapCommand = HandleLegacyMapCommand,
             // A level change (match end, vote, changelevel) puts the loading screen back up.
             ShowLoadingScreen = map => { ShowLoadingScreen(map); return _loadingScreen; },
+        };
+        // The standalone Xonotic client has no menu.dat. Route its CSQC Welcome (Join!/Spectate)
+        // and TeamSelect requests to the native dialogs; the original Uid2Name vote stays on the HUD.
+        legacy.NativeMenuCommand = (verb, name, args) =>
+        {
+            if (_legacyGame != legacy) return; // a disconnected session cannot open a late dialog
+            if (verb == "directmenu")
+                OpenMenuDialog(name, args, resumeOnClose: true);
+            else if (verb == "closemenu")
+                CloseMenuDialog(name, args);
         };
         legacy.ConnectionFailed = reason => HandleLegacyConnectionFailed(legacy, reason, address);
         legacy.Disconnected = () =>

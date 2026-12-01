@@ -650,7 +650,7 @@ public sealed class ConfigInterpreter
 
     /// <summary>
     /// Split a script/line into individual command strings, stripping <c>//</c> and <c>/* */</c> comments and
-    /// breaking on top-level <c>;</c> and newlines — all while respecting double-quoted spans (so a <c>;</c> or
+    /// breaking on physical line endings and unquoted <c>;</c> (so a <c>;</c> or
     /// <c>//</c> inside a quoted alias body or description is preserved). Quote characters and escapes are kept
     /// intact for <see cref="Tokenize"/> to interpret. Returns trimmed, non-empty command strings.
     /// </summary>
@@ -673,9 +673,18 @@ public sealed class ConfigInterpreter
         {
             char c = text[i];
 
+            // DP Cbuf_ParseText ends a command at every physical line break, even inside quotes.
+            if (c is '\r' or '\n')
+            {
+                inQuotes = false;
+                Flush();
+                i++;
+                continue;
+            }
+
             if (inQuotes)
             {
-                if (c == '\\' && i + 1 < n)
+                if (c == '\\' && i + 1 < n && text[i + 1] is not ('\r' or '\n'))
                 {
                     sb.Append(c).Append(text[i + 1]); // keep the escape pair for Tokenize
                     i += 2;
@@ -691,7 +700,7 @@ public sealed class ConfigInterpreter
             // not in quotes
             if (c == '/' && i + 1 < n && text[i + 1] == '/')
             {
-                while (i < n && text[i] != '\n')
+                while (i < n && text[i] is not ('\r' or '\n'))
                     i++;
                 continue;
             }
@@ -710,7 +719,7 @@ public sealed class ConfigInterpreter
                 i++;
                 continue;
             }
-            if (c == '\n' || c == ';')
+            if (c == ';')
             {
                 Flush();
                 i++;

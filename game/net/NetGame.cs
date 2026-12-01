@@ -12305,8 +12305,12 @@ public sealed partial class NetGame : Node3D
         return false;
     }
 
-    /// <summary>Whether an in-world HUD UI owns the cursor.</summary>
-    private bool UiOwnsCursor => MinigameMenuOpen || QuickMenuOpen || _radar is { Clickable: true }
+    /// <summary>Whether an in-world HUD UI owns the cursor. The end-of-match map ballot
+    /// needs an actual visible pointer for hover/click selection, just like the other HUD
+    /// menus. Without this check the FPS mouse capture is reasserted on every frame of
+    /// voting and its mouse navigation becomes effectively invisible (issue #38).</summary>
+    private bool UiOwnsCursor => _fullHud?.MapVote.Visible == true
+                                 || MinigameMenuOpen || QuickMenuOpen || _radar is { Clickable: true }
                                  || (_editorOrtho?.IsOpen ?? false) || EditorMenuOpen || EditorDialogOpen;
 
     /// <summary>True while the editor's context menu is up, so it takes the cursor like any other modal HUD UI.</summary>

@@ -1004,7 +1004,7 @@ public partial class ViewModel : Node3D
     /// already handled by <see cref="PlayRaise"/> / <see cref="PlayHolster"/> on the weapon switch. No effect on
     /// sway or weapon-switch logic.</para>
     /// </summary>
-    public void SetNetAnimFrame(int frame)
+    public void SetNetAnimFrame(int frame, bool flashSecondary = false)
     {
         if (frame == _lastNetAnimFrame)
             return; // idempotent: only act on a rising edge (value change)
@@ -1024,6 +1024,7 @@ public partial class ViewModel : Node3D
                 break;
             case 5: // WFRAME_FIRE2 — the fire2 clip once (the Shotgun's melee swing; most secondaries)
                 FindFireClip(fire2: true);
+                if (flashSecondary) Fire();
                 break;
             // case 3 (raise) / case 4 (drop): the PlayRaise/PlayHolster slide already covers the local viewmodel,
             // so the networked raise/drop selector is a no-op here (no clip to start).

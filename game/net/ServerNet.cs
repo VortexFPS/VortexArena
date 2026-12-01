@@ -3589,8 +3589,7 @@ public sealed class ServerNet : IDisposable
     /// </summary>
     private static int HeldWeaponId(Player p)
     {
-        int held = p.WeaponState(new WeaponSlot(0)).CurrentWeaponId;
-        return held >= 0 ? held : p.ActiveWeaponId;
+        return Inventory.HeldWeaponId(p);
     }
 
     /// <summary>
@@ -4111,7 +4110,7 @@ public sealed class ServerNet : IDisposable
         // descriptor when the matching ring is active so a pure client's g_balance_* needn't match the server.
         hagarLoadMax = 4f;
         mineLimit = 3f;
-        Weapon? active = Inventory.CurrentWeapon(p);
+        Weapon? active = Inventory.HeldWeapon(p);
         if (active is null || p.IsDead || p.IsObserver)
             return;
         if (active is Hagar hg && hg.Secondary.LoadMax > 0f)
@@ -4188,7 +4187,9 @@ public sealed class ServerNet : IDisposable
         // only slightly negative and round-trips fine. Clamp (preserving sign) instead of truncating.
         w.WriteShort(System.Math.Clamp((int)p.Health, short.MinValue, short.MaxValue));
         w.WriteShort(System.Math.Clamp((int)p.ArmorValue, short.MinValue, short.MaxValue));
-        w.WriteShort(p.ActiveWeaponId); // QC wepent m_weapon — drives the local first-person viewmodel
+        w.WriteShort(p.IsObserver
+            ? (p.Spectatee is { IsDead: false, IsObserver: false } observed ? HeldWeaponId(observed) : p.ActiveWeaponId)
+            : HeldWeaponId(p)); // same physical m_weapon as the exterior model
 
         // QC STAT(RESPAWN_TIME) (server/client.qc:2419-2436): the dead-player respawn countdown / "press fire"
         // prompt. Absolute sim time, negated while DEAD_RESPAWNING, 0 while alive/silent. Float (a sim time can

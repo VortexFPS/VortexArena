@@ -12239,32 +12239,15 @@ public sealed partial class NetGame : Node3D
         return false;
     }
 
-    /// <summary>The live look sensitivity (DP `sensitivity` cvar) folded with the base feel — the value the
-    /// input-settings dialog writes. Falls back to the previous hardcoded feel when the cvar is unset.</summary>
-    private float LookSensitivity()
-    {
-        float s = Api.Services is not null ? Api.Cvars.GetFloat("sensitivity") : 0f;
-        return s > 0f ? s : 3f;
-    }
+    // Mouse look is a CLIENT input preference. The ambient Api.Cvars can be the local
+    // server's private store when sv_threaded=1, where sensitivity defaults to 3 regardless
+    // of the player's configured value. Always use the same client/menu store as the rest
+    // of the mouse pipeline (RefreshProcessCvars, FirstPersonView and the input dialog).
+    private float LookSensitivity() => VortexArena.Common.Input.MouseLookCvars.Sensitivity(ClientViewCvars);
 
-    /// <summary>DP `m_yaw` (default 0.022 deg/count): the yaw half of the mouse scale. Unset/0 → 0.022.</summary>
-    private static float MYaw()
-    {
-        float v = Api.Services is not null ? Api.Cvars.GetFloat("m_yaw") : 0f;
-        return v != 0f ? v : 0.022f;
-    }
+    private float MYaw() => VortexArena.Common.Input.MouseLookCvars.Yaw(ClientViewCvars);
 
-    /// <summary>DP `m_pitch` (default 0.022 deg/count, SIGNED — negative inverts the Y axis; the input
-    /// dialog's "Invert aiming" writes ±|value|). Unset/0 → +0.022. Legacy configs hold ±1 from the old
-    /// sign-only invert convention (ClientSettings used to register "1") — any DP-implausible magnitude
-    /// (≥0.5) is read as sign × 0.022 so an archived ±1 doesn't give 45× pitch.</summary>
-    private static float MPitch()
-    {
-        float v = Api.Services is not null ? Api.Cvars.GetFloat("m_pitch") : 0f;
-        if (v == 0f) return 0.022f;
-        if (MathF.Abs(v) >= 0.5f) return v < 0f ? -0.022f : 0.022f; // legacy sign-only ±1
-        return v;
-    }
+    private float MPitch() => VortexArena.Common.Input.MouseLookCvars.Pitch(ClientViewCvars);
 
     /// <summary>
     /// Sample one tick of live input into an <see cref="InputCommand"/> (the unit the client predicts on and

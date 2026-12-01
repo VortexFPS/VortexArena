@@ -8,6 +8,7 @@
 #
 # Trigger:
 #   - push a tag `vX.Y.Z`  â†’ builds all targets and PUBLISHES a GitHub Release with the zips attached.
+#   - push to main         => builds Windows/Linux artifacts and publishes passing opt-in previews.
 #   - workflow_dispatch    â†’ builds all targets and uploads them as Actions artifacts only (no Release).
 #                            Use this to shake out the export path without cutting a real release.
 #
@@ -22,6 +23,7 @@
 
 on:
   push:
+    branches: [main, chore/preview-matrix-rehearsal]
     tags: ["v*"]
   workflow_dispatch:
     inputs:
@@ -29,6 +31,10 @@ on:
         description: "Version string for the zip names (dispatch runs don't publish a Release)"
         default: "dev"
         type: string
+      preview:
+        description: "Test the development preview matrix, including the ARM64 image"
+        default: false
+        type: boolean
 
 # Least privilege: read-only for every job, write granted only to the one job that publishes (below).
 # Previously this granted contents:write workflow-wide, so all six jobs held a token that could push to
@@ -52,14 +58,45 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.v.outputs.version }}
+      preview: ${{ steps.v.outputs.preview }}
     steps:
       - id: v
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_PREVIEW: ${{ inputs.preview }}
         run: |
-          if [ "${{ github.ref_type }}" = "tag" ]; then
-            echo "version=${{ github.ref_name }}" >> "$GITHUB_OUTPUT"
+          if { [ "$GITHUB_EVENT_NAME" = push ] && { [ "$GITHUB_REF" = refs/heads/main ] || [ "$GITHUB_REF" = refs/heads/chore/preview-matrix-rehearsal ]; }; } || [ "$INPUT_PREVIEW" = true ]; then
+            version="0.0.0-preview.$GITHUB_RUN_NUMBER.$GITHUB_RUN_ATTEMPT"
+            echo "preview=true" >> "$GITHUB_OUTPUT"
+          elif [ "$GITHUB_EVENT_NAME" = push ] && [ "$GITHUB_REF_TYPE" = tag ]; then
+            version="$GITHUB_REF_NAME"
           else
-            echo "version=${{ inputs.version }}" >> "$GITHUB_OUTPUT"
+            version="$INPUT_VERSION"
           fi
+          [[ "$version" =~ ^[0-9A-Za-z][0-9A-Za-z._+-]*$ ]] || exit 1
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  preview-test:
+    needs: prep
+    if: needs.prep.outputs.preview == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-dotnet@v5
+        with: { dotnet-version: "9.0.x" }
+      - uses: chickensoft-games/setup-godot@v2
+        with: { version: "${{ env.GODOT_VERSION }}", use-dotnet: true }
+      - uses: actions/cache@v6
+        with:
+          path: data/maps
+          key: vortex-maps-${{ hashFiles('data/maps.lock.json') }}
+      - run: python tools/data/fetch-maps.py
+      - name: Run tests and headless smokes
+        env:
+          VORTEX_NO_MASTER_QUERY: '1'
+        run: |
+          export GODOT="$(command -v godot)"
+          bash ci/ci.sh
   # Core content, music and fonts arrive with `actions/checkout` (committed to this repo since the
   # restructure), so the old `assets` job - download-assets.sh into a tar artifact fanned out to the
   # build jobs - is gone entirely (item 20). Compiled maps come from tools/data/fetch-maps.py, keyed on
@@ -119,6 +156,11 @@ jobs:
           godot --headless --path . --export-release "windows-dedicated" dist/windows-dedicated/vortexarena-dedicated.exe || true
           test -f dist/windows-client/VortexArena.exe
           test -f dist/windows-dedicated/vortexarena-dedicated.exe
+          # Godot can write the executable even after the managed export fails.
+          for target in windows-client windows-dedicated; do
+            find "dist/$target" -name VortexArena.dll -print -quit | grep .
+            find "dist/$target" -name hostfxr.dll -print -quit | grep .
+          done
         shell: bash
 
       # G10. `test -f` above proves a file appeared, which is NOT the same as proving the right engine
@@ -205,6 +247,10 @@ jobs:
           godot --headless --path . --export-release "linux-dedicated" dist/linux-dedicated/vortexarena-dedicated.x86_64 || true
           test -f dist/linux-client/VortexArena.x86_64
           test -f dist/linux-dedicated/vortexarena-dedicated.x86_64
+          for target in linux-client linux-dedicated; do
+            find "dist/$target" -name VortexArena.dll -print -quit | grep .
+            find "dist/$target" -name libhostfxr.so -print -quit | grep .
+          done
 
       # Deliberately NOT called "verify the engine template that was used" like the Windows step: on
       # Linux this asserts only the contamination canary (no dev material in the pck), and the script
@@ -238,9 +284,114 @@ jobs:
       - uses: actions/upload-artifact@v7
         with: { name: zip-linux, path: "dist/VortexArena-*-linux*.zip", if-no-files-found: error }
 
+  preview-arm64:
+    needs: prep
+    if: needs.prep.outputs.preview == 'true'
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-dotnet@v5
+        with: { dotnet-version: "9.0.x" }
+      - name: Install pinned ARM64 Godot and stock headless template
+        run: |
+          install_dir="$RUNNER_TEMP/vortex-godot"
+          mkdir -p "$install_dir" "$HOME/.local/share/godot/export_templates/$GODOT_VERSION.stable.mono"
+          base="https://github.com/godotengine/godot-builds/releases/download/$GODOT_VERSION-stable"
+          editor="Godot_v$GODOT_VERSION-stable_mono_linux_arm64"
+          template_url="$(jq -er '.editor_templates.url' tools/godot.lock.json)"
+          template_sha="$(jq -er '.editor_templates.sha256' tools/godot.lock.json)"
+          cd "$install_dir"
+          curl --fail --silent --show-error --location --retry 3 "$base/$editor.zip" -o editor.zip
+          echo '970d2fecb66d8cff7457903e291cac4293e2468d24375db58b747a0f8b6c58e4  editor.zip' | sha256sum -c
+          unzip -q editor.zip
+          ln -s "$install_dir/$editor/Godot_v$GODOT_VERSION-stable_mono_linux.arm64" "$install_dir/godot"
+          curl --fail --silent --show-error --location --retry 3 "$template_url" -o templates.tpz
+          printf '%s  templates.tpz\n' "$template_sha" | sha256sum -c
+          unzip -qj templates.tpz templates/linux_release.arm64 -d "$HOME/.local/share/godot/export_templates/$GODOT_VERSION.stable.mono"
+          rm editor.zip templates.tpz
+          echo "$install_dir" >> "$GITHUB_PATH"
+      - uses: actions/cache@v6
+        with:
+          path: data/maps
+          key: vortex-maps-${{ hashFiles('data/maps.lock.json') }}
+      - run: python tools/data/fetch-maps.py
+      - name: Export and package the dedicated server
+        run: |
+          godot --headless --path . --import || true
+          target=dist/linux-dedicated-arm64
+          mkdir -p "$target"
+          godot --headless --path . --export-release linux-dedicated-arm64 "$target/vortexarena-dedicated.arm64" || true
+          readelf -h "$target/vortexarena-dedicated.arm64" | grep -q 'AArch64'
+          find "$target" -name VortexArena.dll -print -quit | grep .
+          find "$target" -name libhostfxr.so -print -quit | grep .
+          python tools/verify-engine-template.py --binary "$target/vortexarena-dedicated.arm64" --preset linux-dedicated-arm64
+          bash tools/package.sh --no-zip --version "${{ needs.prep.outputs.version }}" linux-dedicated-arm64
+      - name: Build and smoke-test the ARM64 image
+        run: |
+          image="vortexarena-dedicated:${{ needs.prep.outputs.version }}"
+          docker build --platform linux/arm64 -t "$image" -f tools/docker/dedicated.Dockerfile dist/linux-dedicated-arm64
+          timeout 90 docker run --rm --network none "$image" stormkeep --quit-after-seconds 15 > arm64-smoke.log 2>&1 || { cat arm64-smoke.log; exit 1; }
+          cat arm64-smoke.log
+          grep -Fq 'DEDICATED: no local client' arm64-smoke.log
+          grep -Fq 'dedicated server listening on UDP' arm64-smoke.log
+          if grep -Eq '^ERROR:|SCRIPT ERROR|Unhandled exception' arm64-smoke.log; then exit 1; fi
+          mkdir -p preview
+          docker save "$image" | gzip -1 > "preview/VortexArena-${{ needs.prep.outputs.version }}-linux-dedicated-arm64-docker.tar.gz"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: docker-linux-arm64
+          path: preview/*.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+
+  preview-publish:
+    needs: [prep, preview-test, windows, linux, preview-arm64]
+    if: needs.prep.outputs.preview == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    env:
+      PREVIEW_REPO: VortexFPS/VortexData
+      VERSION: ${{ needs.prep.outputs.version }}
+    steps:
+      - name: Check publishing configuration
+        id: config
+        env:
+          GH_TOKEN: ${{ secrets.VORTEX_PREVIEW_RELEASE_TOKEN }}
+        run: |
+          if [ -n "$GH_TOKEN" ]; then
+            echo 'enabled=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'VORTEX_PREVIEW_RELEASE_TOKEN is unset. This run is available as Actions artifacts.' >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Collect desktop zips and the ARM64 image
+        if: steps.config.outputs.enabled == 'true'
+        uses: actions/download-artifact@v8
+        with:
+          path: out
+          merge-multiple: true
+      - name: Publish verified preview
+        if: steps.config.outputs.enabled == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.VORTEX_PREVIEW_RELEASE_TOKEN }}
+        run: |
+          cd out
+          files=(
+            "VortexArena-$VERSION-windows-x86_64.zip"
+            "VortexArena-$VERSION-windows-dedicated-x86_64.zip"
+            "VortexArena-$VERSION-linux-x86_64.zip"
+            "VortexArena-$VERSION-linux-dedicated-x86_64.zip"
+            "VortexArena-$VERSION-linux-dedicated-arm64-docker.tar.gz"
+          )
+          sums="SHA256SUMS-$VERSION.txt"
+          sha256sum "${files[@]}" > "$sums"
+          tag="v$VERSION"
+          notes="Automated Vortex Arena preview of VortexFPS/VortexArena@$GITHUB_SHA. Build and test log: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          gh release create "$tag" --repo "$PREVIEW_REPO" --draft --prerelease --latest=false --title "Vortex Arena $VERSION" --notes "$notes" "${files[@]}" "$sums"
+          gh release edit "$tag" --repo "$PREVIEW_REPO" --draft=false --latest=false
+
   # â”€â”€ macOS desktop client (BEST-EFFORT â€” never blocks the Win/Linux release) â”€â”€
   macos:
     needs: [prep]
+    if: needs.prep.outputs.preview != 'true'
     runs-on: macos-latest
     continue-on-error: true       # macOS export config (codesign/bundle id) is unverified â€” see ADR-0014
     steps:
@@ -306,6 +457,7 @@ jobs:
   # â”€â”€ Collect every zip, checksum, and publish the GitHub Release â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
   release:
     needs: [prep, windows, linux, macos]
+    if: github.event_name == 'push' && github.ref_type == 'tag'
     runs-on: ubuntu-latest
     # softprops/action-gh-release creates the Release and uploads assets, which GitHub counts as a
     # `contents` write — there is no separate `releases` scope, so this is the narrowest grant that can

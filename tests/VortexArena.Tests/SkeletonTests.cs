@@ -150,14 +150,11 @@ public class SkeletonTests
         if (!Directory.Exists(DataDir)) return;
         using var vfs = new VirtualFileSystem();
         if (!vfs.MountContentRoot(DataDir)) return;
-        // find an IQM that actually has a skeleton with several bones (player/weapon models)
-        IqmData? skeletal = null;
-        foreach (string path in vfs.Find("models/", "iqm").Take(80))
-        {
-            var iqm = IqmReader.Read(vfs.ReadBytes(path));
-            if (iqm.Joints.Length >= 2) { skeletal = iqm; break; }
-        }
-        if (skeletal is null) return;
+        // Use a fixed shipped IQM. Some weapon files named *.iqm actually contain DarkPlaces models,
+        // and filesystem enumeration can put one of them ahead of any player model.
+        const string modelPath = "models/player/erebus.iqm";
+        var skeletal = IqmReader.Read(vfs.ReadBytes(modelPath));
+        Assert.True(skeletal.Joints.Length >= 2);
 
         var model = new IqmSkeletalModel(skeletal);
         var mgr = new SkeletonManager();

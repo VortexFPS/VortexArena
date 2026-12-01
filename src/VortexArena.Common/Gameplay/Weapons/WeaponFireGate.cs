@@ -103,7 +103,16 @@ public abstract partial class Weapon
                 return false;
         }
 
-        // --- weapon_prepareattack_do: commit the attack ---
+        CommitAttack(actor, slot, fire, attackTime, AnimtimeFor(fire));
+        return true;
+    }
+
+    // QC weapon_prepareattack_do + weapon_thinkf. Reserved-ammo attacks (Hagar load release)
+    // commit without requiring a held trigger or checking the already-paid ammo again.
+    protected void CommitAttack(Entity actor, WeaponSlot slot, FireMode fire, float attackTime, float animationTime)
+    {
+        WeaponSlotState st = actor.WeaponState(slot);
+        bool useSharedTimer = !(attackTime < 0f);
         st.State = WeaponFireState.InUse;
 
         // QC weapon_prepareattack_do: "kill spawn shield when you fire" (StatusEffects_remove(SpawnShield,
@@ -113,7 +122,7 @@ public abstract partial class Weapon
             actor.SpawnShieldExpire = 0f;
 
         float refire = float.IsNaN(attackTime) ? MathF.Max(0f, RefireFor(fire)) : attackTime;
-        float animtime = MathF.Max(0f, AnimtimeFor(fire));
+        float animtime = MathF.Max(0f, animationTime);
         // QC W_WeaponRateFactor is called with the firing entity so the WeaponRateFactor mutator hook (speed
         // powerup / speed buff) can scale the refire+animtime for THIS player. The shared fire gate is the one
         // QC point that has the actor, so wrap here (per-weapon private-timer escapes use the base no-arg form).
@@ -174,7 +183,6 @@ public abstract partial class Weapon
             actor.AnimUpperAction = AnimDecideUnit.AnimUpperAction.None;
         }
 
-        return true;
     }
 
     /// <summary>

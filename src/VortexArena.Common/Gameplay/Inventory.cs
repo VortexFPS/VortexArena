@@ -75,6 +75,21 @@ public static class Inventory
         e.SwitchWeaponId = -1;
     }
 
+    // ActiveWeaponId is the historical selection mirror; the weapon slot owns the physically held id.
+    // Presentation and replication must not show the selected target while the old weapon is still busy.
+    public static int HeldWeaponId(Entity e)
+    {
+        if (e.ActiveWeaponId < 0) return -1;
+        int held = e.WeaponState(new WeaponSlot(0)).CurrentWeaponId;
+        return held >= 0 ? held : e.ActiveWeaponId;
+    }
+
+    public static Weapon? HeldWeapon(Entity e)
+    {
+        int id = HeldWeaponId(e);
+        return id >= 0 && id < Registry<Weapon>.Count ? Registry<Weapon>.ById(id) : null;
+    }
+
     public static Weapon? CurrentWeapon(Entity e) =>
         e.ActiveWeaponId >= 0 && e.ActiveWeaponId < Registry<Weapon>.Count ? Registry<Weapon>.ById(e.ActiveWeaponId) : null;
 

@@ -717,8 +717,8 @@ public sealed class ClientManager
         p.SetResourceExplicit(ResourceType.Armor, Cvars.FloatOr("g_balance_armor_start", 0f));
         p.OwnedWeapons.Clear();
         p.OwnedWeaponSet.Clear();
-        p.ActiveWeaponId = -1;
-        p.SwitchWeaponId = -1;
+        // QC PutObserverInServer removes its weapon entities, not just the inventory bits.
+        p.ResetWeaponSlots();
 
         // QC: setmodel(MDL_Null) — hide the body. Observers are also excluded from the entity stream
         // (ServerNet skips IsObserver), so no client sees a phantom at the observer's origin.

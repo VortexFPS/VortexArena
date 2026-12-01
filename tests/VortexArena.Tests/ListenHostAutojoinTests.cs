@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
 using System.Numerics;
+using System.Linq;
+using VortexArena.Common.Physics;
 using VortexArena.Common.Framework;
 using VortexArena.Common.Gameplay;
 using VortexArena.Common.Services;
@@ -172,6 +174,105 @@ public class ListenHostAutojoinTests
         world.Commands.Execute("join", isServerConsole: false, caller: p); // must not throw
 
         Assert.True(p.IsObserver, "no spawnpoint → the join no-ops and the caller stays an observer (retry territory)");
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void WelcomeJoin_DoesNotRespawnAnExistingPlayer(bool dead)
+    {
+        var world = new GameWorld(FlatFloor(), SpawnDicts(new Vector3(0, 0, 16), new Vector3(128, 0, 16)));
+        world.Boot("dm");
+        Api.Cvars.Set("sv_spectate", "1");
+        Player p = world.Clients.ClientConnect(isBot: false, netName: "host").Player;
+        RunTo(world, world.Time + ClientManager.MinSpecTime + 0.1f, null);
+        world.Commands.Execute("join", false, p);
+        Assert.False(p.IsObserver);
+        Weapon hagar = Weapons.ByName("hagar")!;
+        Inventory.GiveWeapon(p, hagar);
+        Inventory.SwitchWeapon(p, hagar);
+        var slot = p.WeaponState(new WeaponSlot(0));
+        slot.CurrentWeaponId = hagar.RegistryId;
+        slot.State = WeaponFireState.InUse;
+        slot.HagarLoad = 3;
+        p.SetResourceExplicit(ResourceType.Rockets, 27);
+        p.SetResourceExplicit(ResourceType.Health, dead ? 0 : 42);
+        p.DeadState = dead ? DeadFlag.Dead : DeadFlag.No;
+        bool spawnParity = p.SpawnParity;
+        var origin = p.Origin;
+
+        world.Commands.Execute("join", false, p);
+
+        Assert.False(p.IsObserver);
+        Assert.Equal(dead, p.IsDead);
+        Assert.Equal(spawnParity, p.SpawnParity);
+        Assert.Equal(origin, p.Origin);
+        Assert.Equal(dead ? 0f : 42f, p.Health);
+        Assert.Equal(27f, p.GetResource(ResourceType.Rockets));
+        Assert.True(Inventory.HasWeapon(p, hagar));
+        Assert.Same(slot, p.WeaponState(new WeaponSlot(0)));
+        Assert.Equal(3, slot.HagarLoad);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void NewLife_DiscardsOldHagarSlotAndCanFireHagarAfterPickup(bool spectate)
+    {
+        var world = new GameWorld(FlatFloor(), SpawnDicts(new Vector3(0, 0, 16), new Vector3(128, 0, 16)));
+        world.Boot("dm");
+        Api.Cvars.Set("sv_spectate", "1");
+        Player p = world.Clients.ClientConnect(isBot: false, netName: "host").Player;
+        RunTo(world, world.Time + ClientManager.MinSpecTime + 0.1f, null);
+        world.Commands.Execute("join", false, p);
+        Assert.False(p.IsObserver);
+
+        Weapon hagar = Weapons.ByName("hagar")!;
+        Inventory.GiveWeapon(p, hagar);
+        Inventory.SwitchWeapon(p, hagar);
+        var slot = new WeaponSlot(0);
+        WeaponSlotState old = p.WeaponState(slot);
+        old.CurrentWeaponId = hagar.RegistryId;
+        old.SwitchWeaponId = hagar.RegistryId;
+        old.State = WeaponFireState.InUse;
+        old.HagarLoad = 3;
+        old.AttackFinished = world.Time + 100;
+        old.WeaponNextThink = world.Time + 100;
+        bool staleThink = false;
+        old.WeaponThink = (_, _) => staleThink = true;
+
+        if (spectate)
+        {
+            world.Clients.PutObserverInServer(p);
+            Assert.Equal(-1, p.WeaponState(slot).CurrentWeaponId);
+            Assert.Null(p.WeaponState(slot).WeaponThink);
+            RunTo(world, world.Time + ClientManager.MinSpecTime + 0.1f, null);
+            world.Commands.Execute("join", false, p);
+            Assert.False(p.IsObserver);
+        }
+        else
+            Assert.True(world.Clients.Spawn(p));
+
+        WeaponSlotState fresh = p.WeaponState(slot);
+        Assert.NotSame(old, fresh);
+        Assert.NotEqual(hagar.RegistryId, fresh.CurrentWeaponId);
+        Assert.Equal(0, fresh.HagarLoad);
+        Assert.Equal(0f, fresh.AttackFinished);
+        Assert.Null(fresh.WeaponThink);
+        Assert.False(Inventory.HasWeapon(p, hagar));
+        Assert.NotEqual(hagar.RegistryId, p.ActiveWeaponId);
+
+        // Pickup and equip after the lifecycle boundary; no pending think may prevent firing.
+        Inventory.GiveWeapon(p, hagar);
+        p.SetResourceExplicit(ResourceType.Rockets, 40f);
+        Inventory.SwitchWeapon(p, hagar);
+        RunTo(world, world.Time + 1f, () => WeaponFireDriver.Frame(p, null));
+        Assert.Equal(hagar.RegistryId, fresh.CurrentWeaponId);
+        Assert.Equal(WeaponFireState.Ready, fresh.State);
+        p.Angles = new Vector3(-30, 0, 0);
+        WeaponFireDriver.Frame(p, new MovementInput { ButtonAttack1 = true, FrameTime = SimulationLoop.TicRate });
+        Assert.Contains(Api.Entities.FindByClass("missile"), m => ReferenceEquals(m.Owner, p) && m.NetName == "hagar");
+        Assert.False(staleThink);
     }
 
     private static void RunTo(GameWorld world, float until, Action? perFrame)

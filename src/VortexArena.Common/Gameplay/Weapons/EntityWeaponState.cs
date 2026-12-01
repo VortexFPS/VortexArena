@@ -94,6 +94,15 @@ public partial class Entity
         return s;
     }
 
+    /// <summary>Discard the previous life's weapon entities, including pending thinks and magazine state.
+    /// Call only at spawn/observer transitions, after removing live grapple references.
+    /// The spawn path runs each weapon's WrResetPlayer on the new slots.</summary>
+    public void ResetWeaponSlots()
+    {
+        _weaponSlots?.Clear();
+        ActiveWeaponId = SwitchWeaponId = LastWeaponId = -1;
+    }
+
     /// <summary>Run <paramref name="action"/> over every populated weapon slot (QC <c>for(slot…)</c> resets).</summary>
     public void ForEachWeaponSlot(Action<WeaponSlotState> action)
     {

@@ -300,6 +300,10 @@ public sealed partial class NetGame : Node3D
     // Edge-triggered — SampleInput stamps it onto the next InputCommand then clears it, so it is sent (and
     // processed server-side) exactly once. 0 = nothing pending.
     private int _pendingImpulse;
+    // Console weapon commands are entered while key_dest is the console and gameplay input
+    // is inactive. Keep their one-shot impulse until the console closes; ordinary bound
+    // impulses are still discarded when gameplay input is inactive.
+    private int _consoleWeaponImpulse;
 
     // Spawn-zoom edge (QC cl_spawnzoom): the net path has no Teleport, so derive the (re)spawn from a Health
     // 0→>0 transition and arm the shared view's spawn-zoom on that edge. -1 until the first health snapshot.
@@ -333,6 +337,20 @@ public sealed partial class NetGame : Node3D
     /// <summary>Send a console command line to the connected server (DP <c>clc_stringcmd</c>) — used by the
     /// console on a pure client where there is no in-process world. No-op if not connected.</summary>
     public void SendStringCommand(string line) => _client?.SendStringCommand(line);
+
+    /// <summary>
+    /// The shared console intercepts native weapon commands BEFORE the shipped empty
+    /// Xonotic placeholder aliases can swallow them. A typed weapon_vortex (or group/byid
+    /// command) needs to survive the console's input-inactive frames so it is sent as an
+    /// input impulse when gameplay resumes. Returns false for non-weapon commands.
+    /// </summary>
+    public bool TryQueueConsoleWeaponCommand(string command)
+    {
+        int impulse = WeaponCommandToImpulse(command);
+        if (impulse == 0) return false;
+        _consoleWeaponImpulse = impulse;
+        return true;
+    }
 
     /// <summary>
     /// Execute a host-console gameplay command against the in-process server world, returning its output —
@@ -12145,7 +12163,8 @@ public sealed partial class NetGame : Node3D
     /// <see cref="WeaponImpulses"/> dispatches). Covers the weapon binds BindInput emits: <c>weapon_group_N</c>
     /// (1..9 → N, 0 → 14), <c>weapnext</c>/<c>weapprev</c> (10/12), <c>weapon_last</c>/<c>weaplast</c> (11),
     /// <c>weapon_best</c>/<c>weapbest</c> (13), <c>weapon_drop</c>/<c>dropweapon</c> (17),
-    /// <c>weapon_reload</c>/<c>reload</c> (20), and <c>weapon_byid_N</c> (230+N). Returns 0 for a non-weapon
+    /// <c>weapon_reload</c>/<c>reload</c> (20), <c>weapon_byid_N</c> (230+N), and Xonotic's
+    /// named <c>weapon_vortex</c>/<c>weapon_electro</c> etc. Returns 0 for a non-weapon
     /// command. Case-insensitive.
     /// </summary>
     private static int WeaponCommandToImpulse(string command)
@@ -12168,7 +12187,9 @@ public sealed partial class NetGame : Node3D
             "weapon_best" or "weapbest" => 13,
             "weapon_drop" or "dropweapon" => 17,
             "weapon_reload" or "reload" => 20,
-            _ => 0,
+            // In xonotic-client.cfg weapon_<name> is initially an EMPTY alias, configured
+            // later by Xonotic CSQC. The native client must resolve it itself.
+            _ => WeaponOrder.NamedWeaponImpulse(command),
         };
     }
 
@@ -12920,13 +12941,16 @@ public sealed partial class NetGame : Node3D
         if (ConsoleState.IsOpen || VortexArena.Game.Hud.ChatPrompt.IsOpen)
             buttons |= InputButtons.Chat; // messagemode prompt ALSO raises BUTTON_CHAT (the DP key_dest != game rule) -> server chat bubble
 
-        // C2S impulse (QC usercmd.impulse): consume the one-shot weapon-switch/reload number a bind set this
-        // frame (RunBoundCommand stamped it into _pendingImpulse, edge-triggered). Stamp it onto THIS command and
-        // clear the pending value so it rides exactly one InputCommand — the redundant input tail re-sends the
-        // same Seq (carrying the impulse), but the server's Seq-dedup processes it once, and the server zeroes it
-        // on the cached command so the starve-repeat can't re-fire it. Suppressed while input is inactive.
-        int impulse = active ? _pendingImpulse : 0;
+        // C2S impulse (QC usercmd.impulse): bind presses are one-shot and discarded while
+        // input is inactive. Commands TYPED in the console are different: they necessarily
+        // arrive while the console owns key_dest. Preserve those until gameplay resumes, or
+        // even a valid typed weapon_vortex would be lost before the console was closed.
+        // The most recent gameplay bind wins if one was pressed on the resume frame.
+        int impulse = active
+            ? (_pendingImpulse != 0 ? _pendingImpulse : _consoleWeaponImpulse)
+            : 0;
         _pendingImpulse = 0;
+        if (active) _consoleWeaponImpulse = 0;
 
         if (_client is { IsObserving: false, SpectatingNetId: 0,
             ActiveViewLocation: { SideScroll: true, FreeAim: false } region } && !ObserverCamera.Active)

@@ -79,7 +79,8 @@ jobs:
   preview-test:
     needs: prep
     if: needs.prep.outputs.preview == 'true'
-    runs-on: ubuntu-latest
+    # The canonical QuakeMath test pins the result from glibc 2.39 on Ubuntu 24.04.
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-dotnet@v5

@@ -33,11 +33,17 @@ jobs:
           python3 - "$rc" "$IMAGE" <<'PY'
           import sys, xml.etree.ElementTree as ET
           failure = {row.attrib["testName"].rsplit(".", 1)[-1] for row in ET.parse("probe/determinism.trx").getroot().findall(".//{*}UnitTestResult") if row.attrib["outcome"] != "Passed"}
-          allowed = {"QuakeMath_Canonical_Results_Are_Pinned"} if sys.argv[2] == "ubuntu-26.04" else set()
-          assert failure <= allowed, failure
+          assert not failure, failure
           assert (sys.argv[1] == "0") == (not failure), (sys.argv, failure)
           PY
           printf '::notice::%s %s\n' "$IMAGE" "$(grep -E '^(quakemath|movement)' "$VORTEX_MATH_SAMPLES" | tr '\n' ' ')"
+      - name: Run the regular suite on Ubuntu 26.04
+        if: matrix.image == 'ubuntu-26.04'
+        run: |
+          set -o pipefail
+          export VORTEX_MATH_SAMPLES="$RUNNER_TEMP/full-suite-samples.tsv"
+          dotnet test tests/VortexArena.Tests/VortexArena.Tests.csproj --no-build --no-restore | tee "$RUNNER_TEMP/full-suite.txt"
+          printf '::notice::%s\n' "$(grep 'Passed!' "$RUNNER_TEMP/full-suite.txt" | tail -1)"
       - uses: actions/upload-artifact@v7
         with:
           name: math-${{ matrix.image }}

@@ -156,7 +156,8 @@ public class DeterminismTests
     private static readonly ulong[] QuakeMathReferences =
     {
         0x30D85D31A8B2C3EFUL, // x64 / Windows CRT  (original dev-machine pin)
-        0xB23337E9D523E7E6UL, // x64 / Linux glibc  (GitHub ubuntu-latest)
+        0xB23337E9D523E7E6UL, // x64 / Linux glibc (GitHub Ubuntu 24.04)
+        0xC49D3F14C99CB2BBUL, // x64 / Linux glibc (GitHub Ubuntu 26.04)
         // arm64 / macOS Apple libm (Darwin 24, .NET 9 SDK, net8.0). Added 2026-08-01 following the
         // procedure above, NOT blindly: the confirmation is that on this same run every OTHER determinism
         // check passes unchanged — Movement_Trace_Checksum_Matches_X64_Reference matches an x64 pin

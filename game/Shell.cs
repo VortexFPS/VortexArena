@@ -341,6 +341,17 @@ public partial class Shell : Node
             RouteRemoteCommand,                      // pure-client fallback: DP clc_stringcmd to the remote server (or print a hint at the menu)
             () => MatchRunning && !_paused);         // recapture the mouse on close only inside a live match
 
+        // Xonotic's shipped xonotic-client.cfg defines weapon_vortex, weapon_electro,
+        // weapon_group_N, etc. as EMPTY aliases, filled by its own CSQC after connection.
+        // Native NetGame has no Xonotic CSQC to fill them, so intercept native weapon
+        // commands BEFORE the interpreter dispatches those empty aliases. A console
+        // command queues a C2S input impulse until the console closes; bound-key presses
+        // take their immediate path directly through NetGame.RunBoundCommand.
+        Func<string, string, bool>? previousHostCommand = MenuState.Interp!.HostCommandHandler;
+        MenuState.Interp.HostCommandHandler = (verb, line) =>
+            (_netGame?.TryQueueConsoleWeaponCommand(verb) ?? false)
+            || (previousHostCommand?.Invoke(verb, line) ?? false);
+
         // --- the mod sandbox's draw layer (planning/specs/modding.md). Above the match HUD (layer 5), below
         //     the menu (10): a mod draws over the game, never over the menu or the console. Inert until a mod
         //     is loaded, which cl_allow_mods 0 (the default) prevents. ---

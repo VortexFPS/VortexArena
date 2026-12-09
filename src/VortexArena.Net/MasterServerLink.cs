@@ -101,6 +101,39 @@ public sealed class MasterServerLink : IDisposable
         _udp.Send(p, p.Length, to);
     }
 
+    /// <summary>Longest <c>getinfo</c> challenge echoed back. Conductor sends 22 characters and Xonotic's
+    /// browser under 40; anything near this is not a challenge anyone needs answered.</summary>
+    public const int MaxEchoedChallengeLength = 128;
+
+    /// <summary>
+    /// Server → client: answer a <c>getinfo &lt;challenge&gt;</c>, echoing the token as the last infostring key,
+    /// as DP does (<c>\challenge\…</c>, SvConnectionless.Status). The asker matches its reply on it, and the
+    /// Conductor master will not list a server whose reply lacks it (announce-v1 §4). A bare <c>getinfo</c>
+    /// gets no <c>challenge</c> key. A challenge over <see cref="MaxEchoedChallengeLength"/> gets no reply at
+    /// all, the same rule the legacy server applies: echoing it would make this socket an amplifier for
+    /// whatever source address the probe claimed.
+    /// </summary>
+    public void SendInfoResponse(IPEndPoint to, IReadOnlyDictionary<string, string> info, string? challenge)
+    {
+        if (string.IsNullOrEmpty(challenge))
+        {
+            SendInfoResponse(to, info);
+            return;
+        }
+        if (challenge.Length > MaxEchoedChallengeLength)
+            return;
+
+        // Last, and never shadowed by a key the server wrote: the parser takes the first occurrence.
+        var withChallenge = new Dictionary<string, string>(info.Count + 1, StringComparer.Ordinal);
+        foreach (KeyValuePair<string, string> kv in info)
+        {
+            if (kv.Key != "challenge")
+                withChallenge[kv.Key] = kv.Value;
+        }
+        withChallenge["challenge"] = challenge;
+        SendInfoResponse(to, withChallenge);
+    }
+
     /// <summary>Send a pre-built datagram verbatim (e.g. a master forwarding a canned getserversResponse).</summary>
     public void SendRaw(byte[] datagram, IPEndPoint to) => _udp.Send(datagram, datagram.Length, to);
 

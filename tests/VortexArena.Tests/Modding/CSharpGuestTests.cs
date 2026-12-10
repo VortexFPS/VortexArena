@@ -70,7 +70,9 @@ public class CSharpGuestTests
     public void ACSharpMod_ImportsOnlyTheInterfaceAndTheWasiFunctionsTheSandboxAnswers()
     {
         if (GuestPath() is not { } path || !WasmModSandbox.IsAvailable) return;
-        using Wasmtime.Engine engine = new();
+        Config cfg = new();
+        WasmModSandbox.ConfigureMacosTraps(cfg);
+        using Wasmtime.Engine engine = new(cfg);
         using Module module = Module.FromBytes(engine, "guest", File.ReadAllBytes(path));
 
         // Anything else would be refused at load. Pinned so that a compiler upgrade which starts

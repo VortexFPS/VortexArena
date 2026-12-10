@@ -22,6 +22,7 @@ internal static class SvObjModel
         List<Vector3> vertices = new();
         bool any = false;
         string text = System.Text.Encoding.UTF8.GetString(file);
+        Span<Range> parts = stackalloc Range[5];
         foreach (ReadOnlySpan<char> rawLine in text.AsSpan().EnumerateLines())
         {
             ReadOnlySpan<char> line = rawLine.Trim();
@@ -29,7 +30,6 @@ internal static class SvObjModel
             if (line[0] == 'v' && char.IsWhiteSpace(line[1]))
             {
                 if (vertices.Count >= MaxVertices) return false;
-                Span<Range> parts = stackalloc Range[5];
                 int count = line.Split(parts, ' ', StringSplitOptions.RemoveEmptyEntries);
                 if (count < 4) { vertices.Add(default); continue; }
                 float x = Atof(line[parts[1]]), y = Atof(line[parts[2]]), z = Atof(line[parts[3]]);

@@ -1,4 +1,5 @@
 using Godot;
+using System.Threading;
 
 namespace VortexArena.Game.Audio;
 
@@ -37,21 +38,30 @@ public sealed partial class DpMixerPlayback : AudioStreamPlayback
     internal DpAudio? Owner;
     private bool _playing;
     private long _frames;
+    private volatile bool _retiring;
+    internal volatile bool EndOfStream;
+
+    internal void Retire() => _retiring = true;
 
     public override void _Start(double fromPos) => _playing = true;
     public override void _Stop() => _playing = false;
     public override bool _IsPlaying() => _playing;
     public override int _GetLoopCount() => 0;
     public override void _Seek(double position) { }
-    public override double _GetPlaybackPosition() => Owner is { MixRate: > 0 } owner ? System.Threading.Interlocked.Read(ref _frames) / (double)owner.MixRate : 0;
+    public override double _GetPlaybackPosition() => Owner is { MixRate: > 0 } owner ? Interlocked.Read(ref _frames) / (double)owner.MixRate : 0;
 
 #pragma warning disable IDE1006 // the engine calls this by its own name for the virtual
     /// <summary>AudioStreamPlayback::_mix: <paramref name="buffer"/> is an AudioFrame* (two floats a frame). Returns the frames written.</summary>
     public long _mix(long buffer, float rateScale, int frames)
     {
+        if (_retiring)
+        {
+            EndOfStream = true;
+            return 0;
+        }
         if (Owner is not { } owner || frames <= 0 || buffer == 0) return 0;
         int mixed = owner.MixDirect((System.IntPtr)buffer, frames);
-        System.Threading.Interlocked.Add(ref _frames, mixed);
+        Interlocked.Add(ref _frames, mixed);
         return mixed;
     }
 #pragma warning restore IDE1006

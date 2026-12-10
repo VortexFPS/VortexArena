@@ -177,7 +177,19 @@ public static class LegacyData
         string configured = ConfiguredDir(cvars);
         if (configured.Length == 0)
         {
-            problem = "No Xonotic game data is configured. " + SetupHint;
+            foreach (string candidate in InstalledDataCandidates())
+            {
+                if (!Directory.Exists(candidate))
+                    continue;
+                using var files = new VortexArena.Formats.Vfs.VirtualFileSystem();
+                if (files.MountGameDir(candidate) && files.Exists("default.cfg") && files.Exists("menu.dat")
+                    && files.Exists("xonotic-client.cfg"))
+                {
+                    directory = candidate;
+                    return true;
+                }
+            }
+            problem = "No Xonotic game data was found. " + SetupHint;
             return false;
         }
         string full;
@@ -194,6 +206,37 @@ public static class LegacyData
         }
         directory = full;
         return true;
+    }
+
+    private static System.Collections.Generic.IEnumerable<string> InstalledDataCandidates()
+    {
+        // Check bounded, conventional locations. Explicit settings still win over every candidate.
+        foreach (string directory in new[] { AppContext.BaseDirectory, Directory.GetCurrentDirectory() })
+        {
+            yield return Path.GetFullPath(Path.Combine(directory, "..", "Xonotic", "data"));
+            yield return Path.GetFullPath(Path.Combine(directory, "Xonotic", "data"));
+        }
+
+        string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        if (home.Length > 0)
+        {
+            yield return Path.Combine(home, "Xonotic", "data");
+            yield return Path.Combine(home, "Games", "Xonotic", "data");
+        }
+        if (OperatingSystem.IsWindows())
+        {
+            foreach (var folder in new[] { Environment.SpecialFolder.ProgramFiles, Environment.SpecialFolder.ProgramFilesX86 })
+            {
+                string programs = Environment.GetFolderPath(folder);
+                if (programs.Length > 0)
+                    yield return Path.Combine(programs, "Xonotic", "data");
+            }
+        }
+        else if (OperatingSystem.IsLinux())
+        {
+            yield return "/usr/local/share/xonotic/data";
+            yield return "/usr/share/xonotic/data";
+        }
     }
 
     /// <summary>

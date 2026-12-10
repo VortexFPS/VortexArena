@@ -170,24 +170,30 @@ public partial class PortalRenderer : Node3D
     }
 
     // Keep each feed bound to its own material while sharing compiled shader code.
+    // Both shaders sample the SubViewport texture RAW (no `source_color`) and route it through `dp_fb`:
+    // the portal SubViewport shares the main World3D/WorldEnvironment, so under `r_darkplaces_colour 1`
+    // (`dp_framebuffer = 1`) its resolved output already holds display values (canceling `linear_to_srgb`
+    // via InverseOutputTable) and must be written straight into the main display-value buffer; under
+    // `r_darkplaces_colour 0` (`dp_framebuffer = 0`) the output is sRGB-encoded and `dp_fb` decodes it
+    // back to linear light. Using `: source_color` always decoded the texture even when `dp_framebuffer = 1`,
+    // applying an unwanted sRGB-to-linear darkening curve across every portal plane.
     private static Shader? _sharedPortalShader;
     private static Shader SharedPortalShader => _sharedPortalShader ??= new Shader { Code = PortalShader };
 
     private static Shader? _fixedCameraShader;
-    private static Shader FixedCameraShader => _fixedCameraShader ??= new Shader
-    {
-        Code = """
-            shader_type spatial;
-            render_mode unshaded, depth_draw_opaque;
-            uniform sampler2D portal_tex : source_color, filter_linear, repeat_disable;
-            void fragment() { ALBEDO = texture(portal_tex, UV).rgb; }
-            """,
-    };
+    private static Shader FixedCameraShader => _fixedCameraShader ??= new Shader { Code = FixedCameraShaderCode };
+
+    private const string FixedCameraShaderCode =
+        "shader_type spatial;\n" +
+        "render_mode unshaded, depth_draw_opaque;\n" +
+        "uniform sampler2D portal_tex : filter_linear, repeat_disable;\n" +
+        DisplayFramebuffer.ShaderFunctions +
+        "void fragment() { ALBEDO = dp_fb(texture(portal_tex, UV).rgb); }\n";
 
     private const string PortalShader =
         "shader_type spatial;\n" +
         "render_mode unshaded, cull_disabled, depth_draw_opaque;\n" +
-        "uniform sampler2D portal_tex : source_color, filter_linear;\n" +
+        "uniform sampler2D portal_tex : filter_linear;\n" +
         "uniform vec3 wz_center;\n" +   // entry window center (Godot world)
         "uniform vec3 wz_right;\n" +    // entry plane right (unit, Godot world)
         "uniform vec3 wz_up;\n" +       // entry plane up (unit, Godot world)
@@ -196,6 +202,7 @@ public partial class PortalRenderer : Node3D
         "uniform vec2 wz_tan;\n" +      // tan(halfFovX), tan(halfFovY) of the exit camera
         "uniform float wz_uvtest = 0.0;\n" +   // debug: paint the computed UV as color (red=u, green=v)
         "varying vec3 wpos;\n" +
+        DisplayFramebuffer.ShaderFunctions +
         "void vertex() { wpos = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz; }\n" +
         "void fragment() {\n" +
         "    vec3 d = wpos - wz_center;\n" +
@@ -205,7 +212,7 @@ public partial class PortalRenderer : Node3D
         "    vec2 uv = vec2(0.5 + 0.5 * ndc.x, 0.5 - 0.5 * ndc.y);\n" +
         "    if (wz_uvtest > 1.5) { ALBEDO = vec3(1.0, 0.0, 1.0); }\n" +           // 2 = solid magenta (which-quad probe)
         "    else if (wz_uvtest > 0.5) { ALBEDO = vec3(uv, 0.0); } else {\n" +      // 1 = paint UVs
-        "    ALBEDO = texture(portal_tex, uv).rgb; }\n" +
+        "    ALBEDO = dp_fb(texture(portal_tex, uv).rgb); }\n" +
         "}\n";
 
     /// <summary>
@@ -379,6 +386,10 @@ public partial class PortalRenderer : Node3D
             vp.AddChild(cam);
             if (t.Valid)
                 cam.GlobalBasis = basis;
+
+            // Ensure global shader parameters (including dp_framebuffer used by DisplayFramebuffer.ShaderFunctions)
+            // are registered before compiling the shared portal shaders.
+            WorldTint.EnsureRegistered();
 
             // One shared Shader program for every portal (the code is a constant) — each portal's MATERIAL
             // stays its own (it carries that portal's viewport texture + plane params). Previously each of the

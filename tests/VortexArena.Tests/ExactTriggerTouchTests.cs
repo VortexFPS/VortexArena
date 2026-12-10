@@ -99,6 +99,34 @@ public sealed class ExactTriggerTouchTests
     }
 
     [Fact]
+    public void TeleportPredictionUsesTheBrushRatherThanItsBoundingBox()
+    {
+        EngineServices services = WedgeWorld();
+        IEngineServices previous = Api.Services;
+        Api.Services = services;
+        try
+        {
+            Entity trigger = Trigger(services);
+            trigger.ClassName = "trigger_teleport";
+            trigger.Active = MapMover.ActiveActive;
+            trigger.Enemy = BoxAt(services, new Vector3(200f, 200f, 50f));
+            var outsideBrush = new Vector3(20f, 20f, 50f);
+            Entity player = BoxAt(services, outsideBrush);
+            player.Flags |= EntFlags.Client;
+
+            TriggerTouch.PredictTeleportsAmbient(player);
+            Assert.Equal(outsideBrush, player.Origin);
+            Assert.False(player.FixAngle);
+
+            services.Entities.SetOrigin(player, new Vector3(80f, 80f, 50f));
+            TriggerTouch.PredictTeleportsAmbient(player);
+            Assert.Equal(trigger.Enemy.Origin + Vector3.UnitZ, player.Origin);
+            Assert.True(player.FixAngle);
+        }
+        finally { Api.Services = previous; }
+    }
+
+    [Fact]
     public void TriggerWithoutAModelIsItsBoundingBox()
     {
         EngineServices s = WedgeWorld();
@@ -128,6 +156,26 @@ public sealed class ExactTriggerTouchTests
         world.MapBsp = bsp;
         world.Boot("dm");
         return world;
+    }
+
+    [Fact]
+    public void WarfareElevatorMovesUpDuringThePusherTicks()
+    {
+        using var vfs = new VirtualFileSystem();
+        if (!Directory.Exists(DataDir) || !vfs.MountContentRoot(DataDir))
+            return;
+        GameWorld? world = BootMap("warfare", vfs);
+        if (world is null)
+            return;
+
+        Entity lift = Assert.Single(Api.Entities.FindByClass("door"), e => e.TargetName == "elevator");
+        Vector3 start = lift.Origin;
+        world.Simulation.Tick();
+        Doors.DoorGoUp(lift, null);
+        for (int tick = 0; tick < 100; tick++)
+            world.Simulation.Tick();
+
+        Assert.Equal(start + 320f * Vector3.UnitZ, lift.Origin);
     }
 
     /// <summary>

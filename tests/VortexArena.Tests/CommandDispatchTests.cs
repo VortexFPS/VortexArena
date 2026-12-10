@@ -83,6 +83,9 @@ public class CommandDispatchTests
     [InlineData("cvar_changes", "cmd:cvar_changes")]
     [InlineData("cvar_purechanges", "cmd:cvar_purechanges")]
     [InlineData("info", "cmd:info")]
+    [InlineData("vcall gotomap xoylent", "cmd:vote call gotomap xoylent")]
+    [InlineData("vote call map xoylent", "cmd:vote call map xoylent")]
+    [InlineData("suggestmap xoylent", "cmd:suggestmap xoylent")]
     // a qc_cmd_sv admin verb, and a qc_cmd_svmenu front-end one
     [InlineData("gotomap", "sv_cmd:gotomap")]
     [InlineData("shuffleteams", "sv_cmd:shuffleteams")]

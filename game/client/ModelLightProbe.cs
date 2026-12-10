@@ -151,6 +151,11 @@ public static class ModelLightProbe
         cache = new ProbeCache { Ambient = amb, Directed = dif, Direction = dir, Valid = true };
     }
 
+    /// <summary>Whether <see cref="Apply"/> can do anything at all right now: a light grid is bound and the
+    /// probe is enabled. Frame-invariant, so a caller with many entities asks once and skips the per-entity
+    /// work (and the arguments it would have had to fetch for it).</summary>
+    public static bool Active => ModelLighting.HasGrid && Enabled();
+
     /// <summary><c>r_model_dlight</c> — do dynamic lights reach grid-lit models? 1 by default.</summary>
     public static bool Enabled() => Cvar("r_model_dlight", 1f) != 0f
         // With DarkPlaces' colour arithmetic a dynamic light lights a model per pixel through the light pass

@@ -376,6 +376,7 @@ public sealed partial class NetGame : Node3D
     /// null only by callers that construct a NetGame outside Shell, where the watchdog stays disarmed and
     /// <c>--quit-after-seconds</c> owns the timeout instead.</para></summary>
     public Action<string>? OnConnectionFailed { get; set; }
+    internal Action? OnMapReconnect { get; set; }
     internal Action<Menu.WelcomeDialogData, bool>? OnMatchWelcome { get; set; }
 
     // Connection-failure watchdog, armed once OnConnectionFailed is wired. The deadline is stamped the first
@@ -413,6 +414,7 @@ public sealed partial class NetGame : Node3D
     public event Action<string, string, int, int, string, int>? MapChangeRequested;
 
     private string? _pendingMap; // a requested changelevel, emitted at the end of _Process (then deferred)
+    private ulong _mapTransitionDeadline;
 
     /// <summary>
     /// Request a changelevel to <paramref name="map"/> (DP <c>map</c>/<c>changelevel</c> + the end-of-match
@@ -817,6 +819,15 @@ public sealed partial class NetGame : Node3D
         if (_client.RejectReason is { } reject)
         {
             FailConnection(reject);
+            return;
+        }
+        if (OnMapReconnect is { } reconnect && _client.MapTransitionReceivedAt is > 0 and var announcedAt
+            && (_client.ConnectionLost || Time.GetTicksMsec() >= announcedAt + 4000UL))
+        {
+            // The reliable notice is only for this connection. Rejoin its original address once, using a
+            // fresh game instance so the new map starts with clean collision, prediction and entity state.
+            _connectFailed = true; // stop polling this instance until Shell takes it down
+            Callable.From(reconnect).CallDeferred();
             return;
         }
         // The link came up and then dropped (server quit, kicked us, or the peer timed out).
@@ -1912,7 +1923,7 @@ public sealed partial class NetGame : Node3D
         // proper hull + client flags to slide-and-step.
         _carrier = SpawnCarrier();
 
-        _movementStep = _carrier is not null ? new EntityMovementStep(_carrier) : null;
+        _movementStep = _carrier is not null ? new EntityMovementStep(_carrier) { Warpzones = _serverWorld?.Warpzones } : null;
         IMovementStep step = (IMovementStep?)_movementStep ?? new NullMovementStep();
 
         ClientNet? client = ClientNet.Connect(_host, _port, step, SampleInput);
@@ -2112,6 +2123,7 @@ public sealed partial class NetGame : Node3D
         VortexArena.Engine.Simulation.TriggerTouch.PredictionSeq = 0;
         VortexArena.Engine.Simulation.TriggerTouch.LastPredictedWarpSeq = 0;
         _consumedWarpSeq = 0;
+        _lastSmoothedWarpSeq = 0;
         return e;
         }
         finally
@@ -2603,7 +2615,7 @@ public sealed partial class NetGame : Node3D
             {
                 VortexArena.Formats.Md3.Md3Data? md3 = _assets.LoadMd3(path);
                 if (md3 is not null && md3.FrameCount > 1)
-                    return ModelAnimator.Create(md3);
+                    return ModelAnimator.Create(md3, assets: _assets.Assets);
                 return _assets.LoadModel(path);
             };
         }
@@ -5557,6 +5569,17 @@ public sealed partial class NetGame : Node3D
     {
         if (_pendingMap is not { } map)
             return;
+        // Leave the old ENet host ticking so reliable transition packets can be retransmitted before close.
+        if (_mapTransitionDeadline == 0 && _server is { } server
+            && server.ConnectedPeerCount > (_dedicatedNoClient ? 0 : 1))
+        {
+            server.AnnounceMapTransition();
+            _mapTransitionDeadline = Time.GetTicksMsec() + 750UL;
+            return;
+        }
+        if (Time.GetTicksMsec() < _mapTransitionDeadline)
+            return;
+        _mapTransitionDeadline = 0;
         _pendingMap = null;
         string gametype = _pendingGametype ?? CurrentGametype();
         _pendingGametype = null;
@@ -12168,6 +12191,8 @@ public sealed partial class NetGame : Node3D
             "weapon_best" or "weapbest" => 13,
             "weapon_drop" or "dropweapon" => 17,
             "weapon_reload" or "reload" => 20,
+            _ when command.StartsWith("weapon_", StringComparison.OrdinalIgnoreCase)
+                => VortexArena.Common.Gameplay.WeaponOrder.NamedWeaponImpulse(command.AsSpan("weapon_".Length)),
             _ => 0,
         };
     }
@@ -12239,32 +12264,10 @@ public sealed partial class NetGame : Node3D
         return false;
     }
 
-    /// <summary>The live look sensitivity (DP `sensitivity` cvar) folded with the base feel — the value the
-    /// input-settings dialog writes. Falls back to the previous hardcoded feel when the cvar is unset.</summary>
-    private float LookSensitivity()
-    {
-        float s = Api.Services is not null ? Api.Cvars.GetFloat("sensitivity") : 0f;
-        return s > 0f ? s : 3f;
-    }
-
-    /// <summary>DP `m_yaw` (default 0.022 deg/count): the yaw half of the mouse scale. Unset/0 → 0.022.</summary>
-    private static float MYaw()
-    {
-        float v = Api.Services is not null ? Api.Cvars.GetFloat("m_yaw") : 0f;
-        return v != 0f ? v : 0.022f;
-    }
-
-    /// <summary>DP `m_pitch` (default 0.022 deg/count, SIGNED — negative inverts the Y axis; the input
-    /// dialog's "Invert aiming" writes ±|value|). Unset/0 → +0.022. Legacy configs hold ±1 from the old
-    /// sign-only invert convention (ClientSettings used to register "1") — any DP-implausible magnitude
-    /// (≥0.5) is read as sign × 0.022 so an archived ±1 doesn't give 45× pitch.</summary>
-    private static float MPitch()
-    {
-        float v = Api.Services is not null ? Api.Cvars.GetFloat("m_pitch") : 0f;
-        if (v == 0f) return 0.022f;
-        if (MathF.Abs(v) >= 0.5f) return v < 0f ? -0.022f : 0.022f; // legacy sign-only ±1
-        return v;
-    }
+    // A listen server can have a private cvar store. Mouse look always follows the client profile.
+    private float LookSensitivity() => VortexArena.Common.Input.MouseLookCvars.Sensitivity(ClientViewCvars);
+    private float MYaw() => VortexArena.Common.Input.MouseLookCvars.Yaw(ClientViewCvars);
+    private float MPitch() => VortexArena.Common.Input.MouseLookCvars.Pitch(ClientViewCvars);
 
     /// <summary>
     /// Sample one tick of live input into an <see cref="InputCommand"/> (the unit the client predicts on and
@@ -12413,9 +12416,7 @@ public sealed partial class NetGame : Node3D
     // The last APPLIED fixangle of either kind (wall-clock seconds) — the replay-echo discard window's anchor.
     private float _lastFixApplyTime = -1f;
 
-    // One-shot consumption cursor for the carrier's LastTeleportTime pulse (the predicted-warpzone teleport
-    // signal the view smoothing snaps on — see the faithfulSmoothing block).
-    private float _lastSmoothedTeleportTime = -1f;
+    private uint _lastSmoothedWarpSeq;
 
     // One-shot consumption cursor for the predicted-warp view pulse (TriggerTouch.LastPredictedWarpSeq).
     private uint _consumedWarpSeq;
@@ -12500,7 +12501,7 @@ public sealed partial class NetGame : Node3D
                 _rlReleaseMirror = false; // QC: rl_release = 0 on the shot (inert for non-gated weapons)
             }
         }
-        else if (a1 && !_attackHeld && !LocalDeadNow()
+        else if (a1 && !_attackHeld && !LocalDeadNow() && HasAmmoNow()
                  && TryActiveRefire(VortexArena.Common.Gameplay.FireMode.Primary, out int widOff, out float refireOff)
                  && FirePredictReady(widOff))
         {
@@ -12648,6 +12649,9 @@ public sealed partial class NetGame : Node3D
             "devastator" or "minelayer" => false,
             // Machinegun: a burst (mode 1) or a first-shot snipe (mode 0), unless the balance turns it into zoom.
             "machinegun" => VortexArena.Common.Gameplay.Weapons.ById(wid) is not VortexArena.Common.Gameplay.Machinegun { ZoomOnSecondary: true },
+            // The server chooses between charging and an immediate bouncing rocket. Both modes emit their
+            // muzzle effect when the shot actually fires.
+            "hagar" => false,
             "" => false,
             _ => true,
         };
@@ -12747,22 +12751,27 @@ public sealed partial class NetGame : Node3D
         => LocalServerPlayer is { } self ? self.IsDead : (_everAlive && _client is { } c && c.Health <= 0);
 
     /// <summary>Whether the active weapon has ammo to fire — else predicting would play phantom shots after the
-    /// magazine empties. Uses the listen-server host player's live resources; a pure remote client has no server
-    /// player here, so it skips the ammo gate (accepts a shot or two of over-prediction at ammo-out).</summary>
+    /// magazine empties. A remote client reads the inventory and clip from its last owner snapshot.</summary>
     private bool HasAmmoNow()
     {
-        if (LocalServerPlayer is not { } p || _client is null || _client.ActiveWeaponId < 0)
+        if (_client is null || _client.ActiveWeaponId < 0)
             return true;
         VortexArena.Common.Gameplay.Weapon w = VortexArena.Common.Gameplay.Weapons.ById(_client.ActiveWeaponId);
         if (w is null || w.AmmoType == VortexArena.Common.Gameplay.ResourceType.None)
             return true; // infinite-ammo weapon (e.g. blaster)
+        var p = LocalServerPlayer ?? _hudMirror;
+        if (p is null)
+            return true;
         // Unlimited ammo (QC IT_UNLIMITED_AMMO — g_weaponarena / give unlimited_ammo): the numeric count can be 0
         // yet firing is allowed, so gate on the flag first (same check as Inventory.cs HasWeapon's ammo arm).
         // Without this the weapon-arena Devastator had ammo=False, which silently killed ALL fire prediction —
         // including the legitimate press-edge flash (#24 diagnostic: `ammo=False` was the only failing input).
         if (p.UnlimitedAmmo || (p.Items & 1) != 0) // bit 0 = QC IT_UNLIMITED_AMMO (common/items/item.qh)
             return true;
-        return VortexArena.Common.Gameplay.Resources.GetResource(p, w.AmmoType) > 0f;
+        float clipLoad = LocalServerPlayer is not null
+            ? p.WeaponState(new WeaponSlot(0)).ClipLoad
+            : _client.LocalWeaponRings.ClipLoad;
+        return clipLoad > 0f || VortexArena.Common.Gameplay.Resources.GetResource(p, w.AmmoType) > 0f;
     }
 
 #if VA_BOTPLAYER
@@ -13091,6 +13100,15 @@ public sealed partial class NetGame : Node3D
         _view.Spectating = false;
         _specAngForId = 0;                  // and the spectate-angle smoother re-seeds on the next follow
 
+        // Consume the warp by input sequence. A remote client's engine facade has no server clock.
+        uint warpSeq = VortexArena.Engine.Simulation.TriggerTouch.LastPredictedWarpSeq;
+        bool warped = warpSeq > _lastSmoothedWarpSeq;
+        if (warped)
+        {
+            _lastSmoothedWarpSeq = warpSeq;
+            _client.ResetPredictionSmoothing();
+        }
+
         float now = _renderClock; // the clock the reconciler armed the prediction-error decay with (see _Process)
         NVec3 predicted = _client.PredictedOrigin + _client.PredictionErrorOffset(now);
 
@@ -13167,18 +13185,8 @@ public sealed partial class NetGame : Node3D
             _faithfulSmoothing.SmoothViewHeight = CvarOr(cv, "cl_smoothviewheight", 0.05f);
             _faithfulSmoothing.StepHeight = CvarOr(cv, "sv_stepheight", 31f);
             bool onground = _carrier?.OnGround ?? true;
-            // A teleport this tick snaps the glide instead of smoothing the cross-map jump — QC csqcmodel_teleported
-            // does the same. Two signals: the carrier .fixangle (predicted trigger_teleport pass) and the
-            // LastTeleportTime pulse (the predicted WARPZONE crossing, which deliberately does not stamp fixangle
-            // — see PredictWarpzonesAmbient; without this pulse the stair smoother glides the height difference
-            // between the paired windows and every crossing reads as a dip/step).
-            bool teleported = _carrier?.FixAngle ?? false;
-            if (_carrier is not null && _carrier.LastTeleportTime != _lastSmoothedTeleportTime)
-            {
-                _lastSmoothedTeleportTime = _carrier.LastTeleportTime;
-                if (_carrier.LastTeleportTime > 0f)
-                    teleported = true;
-            }
+            // A crossing snaps the camera height to the exit floor instead of smoothing the map offset.
+            bool teleported = warped || (_carrier?.FixAngle ?? false);
             VortexArena.Net.FaithfulViewSmoothing.Result r =
                 _faithfulSmoothing.Apply(predicted.Z, dt, onground, eyeOfsZ, teleported);
             predicted.Z = r.StairZ;
@@ -14174,7 +14182,7 @@ public sealed partial class NetGame : Node3D
                 GD.Print($"[NetGame] map music: '{resolvedTrack}' (from mapinfo, client map load)");
             }
         }
-        // Remote views use the mounted BSP and keep their portal pairs out of the gameplay trace manager.
+        // The movement predictor uses the mounted pairs only when the server confirms their geometry.
         if (_mapRoot is not null && _camera is not null && _portalRenderer is null)
         {
             var context = GameMapView.GametypeContext(bsp, _gametype);
@@ -14185,6 +14193,12 @@ public sealed partial class NetGame : Node3D
             {
                 BspSurfaceBuilder.BuildAndAttach(bsp, clientServices.ModelsImpl);
                 _view.MapWarpzones = BspWarpzoneViews.StaticZones(bsp, context, clientServices.Surfaces);
+                if (_movementStep is not null && _client is not null
+                    && BspWarpzoneViews.EnablePrediction(bsp, _view.MapWarpzones, _client.ServerWarpzonePredictionKey))
+                {
+                    _movementStep.Warpzones = _view.MapWarpzones;
+                    GD.Print($"[NetGame] verified warpzone prediction for '{_map}'.");
+                }
             }
 
             WarpzoneCamera.Pose? MonitorPose(int model)

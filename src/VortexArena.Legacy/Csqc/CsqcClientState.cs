@@ -157,6 +157,7 @@ public sealed class CsqcClientState
         Stats[StatViewZoom] = 255;
         ViewEntity = RealPlayerEntity = PlayerEntity = 0;
         Intermission = 0;
+        WantsMouseMove = false; // The previous level's CSQC cursor request ends with that level.
         OnGround = InWater = false;
         PunchAngle = PunchVector = Velocity = default;
         ServerTime = ServerPrevTime = Time = 0;

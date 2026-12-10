@@ -54,6 +54,8 @@ public static class CsqcModelEffects
         // rebuilt when the root node changes (a model swap, detected by instance id) or a cached mesh is freed.
         public readonly List<MeshInstance3D> CachedMeshes = new();
         public ulong CachedMeshesRootId;
+        /// <summary>The model node <see cref="CachedMeshes"/> was collected under (the cache key).</summary>
+        public Node3D? CachedMeshesRoot;
 
         // (§11 R8) Last tint pushed by the per-frame appearance pass — ModelTint.ApplyAppearance skips the
         // 4×meshes SetInstanceShaderParameter interop when neither the colors nor the mesh list changed.
@@ -239,8 +241,13 @@ public static class CsqcModelEffects
     /// GetChildren() marshaling, which is the whole point (3.2-2). Built once and reused otherwise.</summary>
     private static List<MeshInstance3D> EnsureMeshCache(State st, Node3D root)
     {
-        ulong id = root.GetInstanceId();
-        bool stale = st.CachedMeshesRootId != id;
+        // The root is compared by REFERENCE. It used to be compared by GetInstanceId(), a call into the engine
+        // made up to three times per entity per frame (this is reached from the effects pass, the tint pass and
+        // the transparency pass): 8% of the main thread's managed time in a sampled capture, for an answer the
+        // managed wrapper already holds - one wrapper object stands for one engine object for as long as either
+        // lives, so a different node is a different reference. The id is still recorded for the callers that
+        // key their own caches on it.
+        bool stale = !ReferenceEquals(st.CachedMeshesRoot, root);
         if (!stale)
             for (int i = 0; i < st.CachedMeshes.Count; i++)
                 if (!GodotObject.IsInstanceValid(st.CachedMeshes[i])) { stale = true; break; }
@@ -248,7 +255,8 @@ public static class CsqcModelEffects
         {
             st.CachedMeshes.Clear();
             CollectMeshes(root, st.CachedMeshes);
-            st.CachedMeshesRootId = id;
+            st.CachedMeshesRoot = root;
+            st.CachedMeshesRootId = root.GetInstanceId();
         }
         return st.CachedMeshes;
     }

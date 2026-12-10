@@ -181,6 +181,18 @@ public abstract partial class HudPanel : Control
     /// </summary>
     public virtual bool NeedsRedraw() => true;
 
+    /// <summary>
+    /// Whether this panel must be re-recorded on every rendered frame even when the game renders faster than
+    /// the display refreshes (see <see cref="HudManager"/>'s redraw cap, <c>hud_redraw_maxfps</c>). True for
+    /// what is drawn where the 3D view points - the crosshair - where a picture one refresh old would be
+    /// visibly out of step with the world behind it. False for readouts: a number that changed between two
+    /// refreshes of the monitor was never going to be seen in between.
+    /// </summary>
+    public virtual bool RedrawEveryFrame => false;
+
+    /// <summary>When the manager last queued this panel's redraw (<c>Stopwatch</c> ticks); the cap's clock.</summary>
+    internal long RedrawQueuedAt;
+
     // =================================================================================================
     //  Resolved per-frame config (QC HUD_Panel_LoadCvars → current_panel_*)
     // =================================================================================================

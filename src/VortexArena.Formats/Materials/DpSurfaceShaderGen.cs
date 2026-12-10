@@ -144,6 +144,8 @@ public static class DpSurfaceShaderGen
             sb.Append("    lightgrid_tc = (lightgrid_matrix * vec4((MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz, 1.0)).xyz;\n");
         sb.Append("    POSITION = PROJECTION_MATRIX * MODELVIEW_MATRIX * vec4(VERTEX, 1.0);\n");
         sb.Append("    POSITION.z = mix(POSITION.z, POSITION.w, 1.0 - viewmodel_depth_range);\n");
+        if (def.PolygonOffset)
+            sb.Append("    POSITION.z = min(POSITION.w, POSITION.z + 0.000001 * POSITION.w);\n");
         sb.Append("}\n\n");
 
         // ---- fragment ----

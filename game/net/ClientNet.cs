@@ -276,6 +276,8 @@ public sealed class ClientNet : IDisposable
     /// <paramref name="forceWindow"/> (<c>cl_movement_errorcompensation_force_time</c>) — the longer knockback-shove
     /// glide window. Cheap (two field writes); call once per render frame so a live cvar edit (or the settings-menu
     /// checkbox) takes effect immediately, alongside <see cref="ConfigureStairSmoothing"/>.</summary>
+    public void ResetPredictionSmoothing() => _reconciler.ResetError();
+
     public void ConfigureErrorSmoothing(float errorComp, float forceWindow)
     {
         _reconciler.ErrorCompensation = errorComp;
@@ -447,6 +449,7 @@ public sealed class ClientNet : IDisposable
 
     /// <summary>True when the link was established and has since dropped — the host can prompt/auto <see cref="Reconnect"/>.</summary>
     public bool ConnectionLost => _wasConnected && !_transport.IsActive;
+    public ulong MapTransitionReceivedAt { get; private set; }
 
     /// <summary>
     /// Re-establish the link to the original server after a drop: rebuild the ENet transport and reset the
@@ -488,6 +491,7 @@ public sealed class ClientNet : IDisposable
         MapStats = default;
         MapWeaponBits = 0;
         RejectReason = null; // fresh session: clear any prior reject so a reconnect isn't born "failed"
+        MapTransitionReceivedAt = 0;
         _remotes.Clear();
         _brushColliders.Clear();
         LocalState = null; // drop the captured local entcs slice across reconnect/map change
@@ -500,6 +504,7 @@ public sealed class ClientNet : IDisposable
         _waypointSequence = null;
         _waypoints.Clear();
         _warpzoneCameras.Clear();
+        ServerWarpzonePredictionKey = "";
         _radarLinks.Clear();
         _radarLinkSequence = null;
         // Reset the echoed snapshot clock so the first post-reconnect input frame doesn't carry a stale large
@@ -773,6 +778,10 @@ public sealed class ClientNet : IDisposable
                 break;
             case NetControl.ReliableBundle: HandleReliableBundle(ref r); break;
             case NetControl.ServerPrint: HandleServerPrint(ref r); break;
+            case NetControl.MapTransition:
+                if (Accepted && r.Remaining == 0 && MapTransitionReceivedAt == 0)
+                    MapTransitionReceivedAt = Math.Max(1UL, Time.GetTicksMsec());
+                break;
             case NetControl.MinigameState: HandleMinigameState(ref r); break;
             case NetControl.MatchState: HandleMatchState(ref r); break;
             case NetControl.Waypoints: HandleWaypoints(ref r); break;
@@ -1332,6 +1341,10 @@ public sealed class ClientNet : IDisposable
         if (r.BadRead)
             return;
         PendingWelcomeDetails = welcome;
+        // Optional tail. Older servers omit it and older clients ignore it.
+        ServerWarpzonePredictionKey = r.Remaining > 0 ? r.ReadString() : "";
+        if (r.BadRead)
+            ServerWarpzonePredictionKey = "";
         _reconciler.TickRate = ServerTickRate;
         Accepted = true;
         // ReplicateVars_Start (lib/replicate.qh:50-57): push ALL replicated cvars once at session init, then the
@@ -1473,6 +1486,7 @@ public sealed class ClientNet : IDisposable
     /// loads this BSP to render the world + build its prediction collision (NetGame.LoadClientMapFromServer);
     /// "" leaves the client on its flat prediction floor.</summary>
     public string ServerMapName { get; private set; } = "";
+    public string ServerWarpzonePredictionKey { get; private set; } = "";
 
     /// <summary>The server's gametype short name, learned at handshake — the client drops the SAME gametype-
     /// conditional map submodels the server did, so its rendered world + prediction collision match authority.</summary>

@@ -360,4 +360,7 @@ public enum NetControl : byte
 
     /// <summary>Server → owner (reliable): replacement set of currently connected ignored player net IDs.</summary>
     ScoreboardIgnores = 37,
+
+    /// <summary>Server → client (reliable): the server is about to reload on the same address and port.</summary>
+    MapTransition = 38,
 }

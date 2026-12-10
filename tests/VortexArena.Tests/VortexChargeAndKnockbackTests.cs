@@ -81,10 +81,10 @@ public class VortexChargeAndKnockbackTests
         public Player Victim = null!;
         public ProbeInput AttackerInput = null!;
 
-        public static Duel Setup()
+        public static Duel Setup(CollisionWorld? collision = null)
         {
             var d = new Duel();
-            d.World = new GameWorld(FlatFloor(), SpawnDicts(
+            d.World = new GameWorld(collision ?? FlatFloor(), SpawnDicts(
                 new Vector3(-1000f, 0f, 32f), new Vector3(1000f, 0f, 32f)));
             d.World.Boot("dm");
             d.World.Services.Cvars.Set("sv_spectate", "0");
@@ -158,6 +158,37 @@ public class VortexChargeAndKnockbackTests
             }
             AttackerInput.ButtonAttack1 = false;
             return (damage, push);
+        }
+    }
+
+    [Fact]
+    public void VortexImpactStartsTwoUnitsOutsideTheWall()
+    {
+        const float wallX = 600f;
+        CollisionWorld collision = FlatFloor();
+        collision.AddBrush(Brush.FromBox(new Vector3(wallX, -256f, 0f), new Vector3(wallX + 16f, 256f, 160f),
+            SuperContents.Solid));
+        collision.BuildGrid();
+        Duel d = Duel.Setup(collision);
+        Weapon vortex = Weapons.ByName("vortex")!;
+        Inventory.GiveWeapon(d.Attacker, vortex);
+        Inventory.SwitchWeapon(d.Attacker, vortex);
+        d.Run(144);
+
+        var previousSink = EffectEmitter.Sink;
+        var recorder = new EffectEmitter.RecordingSink();
+        try
+        {
+            EffectEmitter.Sink = recorder;
+            d.FireOnce();
+
+            EffectRequest impact = Assert.Single(recorder.Log, effect => effect.Effect?.Name == "VORTEX_IMPACT");
+            Assert.InRange(impact.Origin.X, wallX - 2.0625f, wallX - 2f); // collision epsilon
+            Assert.Equal(Vector3.Zero, impact.Velocity);
+        }
+        finally
+        {
+            EffectEmitter.Sink = previousSink;
         }
     }
 

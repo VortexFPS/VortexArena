@@ -1,5 +1,8 @@
+using System;
+using System.IO;
 using System.Numerics;
 using VortexArena.Common.Gameplay;
+using VortexArena.Formats.Materials;
 using Xunit;
 
 namespace VortexArena.Tests;
@@ -72,5 +75,64 @@ public class WarpzonePortalTests
         Vector3 camPos = t.InOrigin + t.InForward * 64f;
         Vector3 portalPos = t.TransformOrigin(camPos);
         AssertVec(t.OutOrigin - t.OutForward * 64f, portalPos);
+    }
+
+    private static string? PortalRendererSource()
+    {
+        var dir = new DirectoryInfo(AppContext.BaseDirectory);
+        while (dir is not null)
+        {
+            string candidate = Path.Combine(dir.FullName, "game", "client", "PortalRenderer.cs");
+            if (File.Exists(candidate))
+                return File.ReadAllText(candidate);
+            dir = dir.Parent;
+        }
+        return null;
+    }
+
+    [Fact]
+    public void PortalShaders_SampleSubViewportRawAndRouteThroughDisplayFramebuffer()
+    {
+        string? src = PortalRendererSource();
+        if (src is null) return;
+
+        // Sampling a shared-World3D SubViewport texture with `: source_color` forces an extra sRGB->linear
+        // decode when r_darkplaces_colour = 1 (dp_framebuffer = 1), making portals much darker than the
+        // direct view on the other side of the plane. Both linked portals and fixed cameras must sample
+        // portal_tex raw and route it through dp_fb(...) so both colour pipelines match the main camera.
+        Assert.DoesNotContain("uniform sampler2D portal_tex : source_color", src);
+        Assert.Contains("uniform sampler2D portal_tex : filter_linear;", src);
+        Assert.Contains("uniform sampler2D portal_tex : filter_linear, repeat_disable;", src);
+        Assert.Contains("ALBEDO = dp_fb(texture(portal_tex, uv).rgb);", src);
+        Assert.Contains("ALBEDO = dp_fb(texture(portal_tex, UV).rgb);", src);
+        Assert.Contains("WorldTint.EnsureRegistered();", src);
+    }
+
+    [Fact]
+    public void PortalSubViewportTransfer_MatchesDirectViewInBothFramebufferModes()
+    {
+        // Under dp_framebuffer = 1 (r_darkplaces_colour 1), the SubViewport shares WorldEnvironment's
+        // InverseOutputTable so its resolved RGBA8 texture already stores display value d.
+        // Raw sample -> dp_fb(d) = d -> main viewport linear_to_srgb + InverseOutputTable -> d.
+        float[] samples = [0.05f, 0.119201f, 0.184582f, 0.234449f, 0.5f, 0.85f];
+        foreach (float display in samples)
+        {
+            float dpFramebufferOut = DpColour.Shown(display);
+            Assert.Equal(display, dpFramebufferOut, precision: 4);
+
+            // Decoding with sRGB->linear (what `: source_color` did) darkens every interior tone,
+            // and crushes dark-to-mid samples (<= 0.25) to under a quarter of their display value.
+            float wrongSourceColor = DpColour.ToLinear(display);
+            Assert.True(wrongSourceColor < display,
+                $"expected source_color decode to darken display {display}, got {wrongSourceColor}");
+            if (display <= 0.25f)
+                Assert.True(wrongSourceColor < display * 0.25f,
+                    $"expected source_color decode to crush display {display} by >4x, got {wrongSourceColor}");
+
+            // Under dp_framebuffer = 0 (r_darkplaces_colour 0), the SubViewport writes sRGB-encoded
+            // display values; dp_fb decodes via ToLinear and the main viewport re-encodes via ToDisplay.
+            float linearOut = DpColour.ToDisplay(DpColour.ToLinear(display));
+            Assert.Equal(display, linearOut, precision: 4);
+        }
     }
 }

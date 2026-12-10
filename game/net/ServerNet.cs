@@ -1609,6 +1609,17 @@ public sealed class ServerNet : IDisposable
                 SendPacket(st.PeerId, _scratchWriter.WrittenSpan, reliable: true);
     }
 
+    private volatile bool _mapTransitionAnnounced;
+
+    /// <summary>Called on the transport thread before the host tears down for a map change.</summary>
+    public void AnnounceMapTransition()
+    {
+        _mapTransitionAnnounced = true;
+        Span<byte> packet = stackalloc byte[] { (byte)NetControl.MapTransition };
+        BroadcastPacket(packet, reliable: true);
+        _transport.Flush();
+    }
+
     /// <summary>
     /// Broadcast one applied map-editor op to every accepted client (design doc §11.7, phase E6).
     ///
@@ -2481,7 +2492,13 @@ public sealed class ServerNet : IDisposable
         _scratchWriter.WriteString(_world.GameType?.RegistryName ?? "dm");
         // Presentation only, in the same per-peer reliable accept as the map and server name.
         WelcomeBriefing.Write(_scratchWriter, _world.BuildJoinWelcomeDetails());
+        string warpzoneKey = _world.GameType is EditorMode ? ""
+            : VortexArena.Engine.Collision.BspWarpzoneViews.PredictionKey(_world.MapBsp, _world.Warpzones);
+        if (warpzoneKey.Length > 0)
+            _scratchWriter.WriteString(warpzoneKey);
         SendPacket(peerId, _scratchWriter.WrittenSpan, reliable: true);
+        if (_mapTransitionAnnounced)
+            SendPacket(peerId, stackalloc byte[] { (byte)NetControl.MapTransition }, reliable: true);
         SendActiveFireballBlasts(peerId);
 
         // [W14a-QW4] QC ClientInit_misc (server/client.qc:907): right after the accept, send the per-server
@@ -4188,7 +4205,10 @@ public sealed class ServerNet : IDisposable
         // only slightly negative and round-trips fine. Clamp (preserving sign) instead of truncating.
         w.WriteShort(System.Math.Clamp((int)p.Health, short.MinValue, short.MaxValue));
         w.WriteShort(System.Math.Clamp((int)p.ArmorValue, short.MinValue, short.MaxValue));
-        w.WriteShort(p.ActiveWeaponId); // QC wepent m_weapon — drives the local first-person viewmodel
+        // A busy weapon can defer the requested switch, for example while the Hagar is loading or firing
+        // its salvo. Keep showing the gun actually performing that action until the drop can begin.
+        WeaponSlotState heldSlot = p.WeaponState(new WeaponSlot(0));
+        w.WriteShort(heldSlot.State == WeaponFireState.InUse ? HeldWeaponId(p) : p.ActiveWeaponId);
 
         // QC STAT(RESPAWN_TIME) (server/client.qc:2419-2436): the dead-player respawn countdown / "press fire"
         // prompt. Absolute sim time, negated while DEAD_RESPAWNING, 0 while alive/silent. Float (a sim time can

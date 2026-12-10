@@ -1,5 +1,6 @@
 using System.Numerics;
 using VortexArena.Common.Framework;
+using VortexArena.Common.Gameplay;
 using VortexArena.Common.Services;
 using VortexArena.Engine.Collision;
 
@@ -141,8 +142,10 @@ public static class TriggerTouch
         if (Api.Services is null || mover.IsFreed)
             return;
 
-        Vector3 areaMin = (mover.Origin + mover.Mins) - Vector3.One;
-        Vector3 areaMax = (mover.Origin + mover.Maxs) + Vector3.One;
+        Vector3 mins = mover.Origin + mover.Mins;
+        Vector3 maxs = mover.Origin + mover.Maxs;
+        Vector3 areaMin = mins - Vector3.One;
+        Vector3 areaMax = maxs + Vector3.One;
 
         foreach (Entity t in Api.Entities.FindByClass("trigger_teleport"))
         {
@@ -158,9 +161,12 @@ public static class TriggerTouch
                 continue;
             // Team-owned teleporter: only relocate a same-team mover (the common, non-INVERT_TEAMS case — matches
             // the velocity-pad gate in PredictJumppadsAmbient). Inverted-team teleporters fall back to authority.
-            if (t.Team != 0f && mover.Team != t.Team)
+            if (t.Team != 0f && (mover.Team != t.Team
+                || (t.SpawnFlags & VortexArena.Common.Gameplay.Teleporters.InvertTeams) != 0))
                 continue;
             if (!CollisionWorld.BoxesOverlap(areaMin, areaMax, t.AbsMin, t.AbsMax))
+                continue;
+            if (!VortexArena.Common.Gameplay.MapMover.ExactTriggerTouch(t, mins, maxs))
                 continue;
 
             VortexArena.Common.Gameplay.Teleporters.SimpleTeleportPlayer(t, mover, predicted: true);
@@ -168,27 +174,6 @@ public static class TriggerTouch
         }
     }
 
-    /// <summary>
-    /// CLIENT-PREDICTION warpzone pass — the local-player predictor's analogue of the server's post-move
-    /// <see cref="Run"/> for <c>trigger_warpzone</c> (the seamless-portal teleport, lib/warpzone/server.qc
-    /// WarpZone_Touch → WarpZone_Teleport). Warps <paramref name="mover"/> through any LINKED warpzone whose
-    /// trigger box it now overlaps — origin/velocity/angles/avelocity rotated by the zone's seam transform, ground
-    /// cleared, OldOrigin pinned to cancel interpolation, and the <c>.fixangle</c> view-snap signal stamped — in
-    /// PREDICTED mode (NONE of the server-only side effects: no SUB_UseTargets target relays, no projectile/stuck
-    /// recovery, no f0/f1 re-trace). Faithful to Xonotic, whose warpzone crossing runs on CSQC too
-    /// (WarpZone_FixPMove transforms pmove_org/input_angles); predicting the crossing keeps the local origin and
-    /// view in lockstep with authority so a warpzone no longer rubber-bands the camera through the server's
-    /// post-touch correction snap, exactly the way <see cref="PredictTeleportsAmbient"/> closes that gap for
-    /// trigger_teleport.
-    ///
-    /// Mirrors the other predictors: resolves zones through the published ambient
-    /// <see cref="VortexArena.Common.Gameplay.WarpzoneTrace.AmbientManager"/> (the QC global g_warpzones,
-    /// wired per-match by TraceService.SetWarpzoneManager) so it works on the demo facade AND the listen-server
-    /// wrapper; does NOT early-out on a SOLID_NOT mover (the prediction carrier is deliberately non-solid); fires
-    /// at most one warp per call (the warp moves the mover off the fixed overlap box). The crossing gate matches
-    /// the authoritative <see cref="VortexArena.Common.Gameplay.WarpzoneManager.Teleport"/> EXACTLY (only warp
-    /// when moving INTO the IN plane) so the predicted warp fires on the same tick the server's touch does.
-    /// </summary>
     /// <summary>
     /// Predicted-warp budget: how many warpzone crossings the PREDICTOR may still apply this render frame
     /// (across every reconcile replay chain). The host arms it to 1 each frame (NetGame._Process); each
@@ -216,16 +201,14 @@ public static class TriggerTouch
     public static uint LastPredictedWarpSeq;
     public static VortexArena.Common.Gameplay.WarpzoneTransform LastPredictedWarpTransform;
 
-    public static void PredictWarpzonesAmbient(Entity mover)
+    /// <summary>Predict the shared overlap and plane crossing using the movement step's portal pairs.
+    /// Transforms position and momentum without firing server-owned targets or stamping exit facing.</summary>
+    public static void PredictWarpzones(Entity mover, WarpzoneManager? manager)
     {
-        if (Api.Services is null || mover.IsFreed)
+        if (manager is null || Api.Services is null || mover.IsFreed)
             return;
         if (PredictedWarpBudget <= 0)
             return; // this frame's predicted crossing already happened — see PredictedWarpBudget
-
-        var manager = VortexArena.Common.Gameplay.WarpzoneTrace.AmbientManager;
-        if (manager is null)
-            return;
 
         // Box from the mover's CURRENT origin (no relink dependency) + DP's 1-unit areagrid expansion, matching
         // the jumppad/teleport predictors.

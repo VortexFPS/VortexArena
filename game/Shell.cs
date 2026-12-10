@@ -1207,6 +1207,11 @@ public partial class Shell : Node
         net.LoadingScreen = _loadingScreen;
         net.DismissLoadingScreen = DismissLoadingScreen;
         net.OnConnectionFailed = reason => HandleConnectionFailed(net, reason, address);
+        net.OnMapReconnect = () =>
+        {
+            if (_netGame == net)
+                ConnectToServer(address);
+        };
         WireConsoleToNet(net);
         _netGame = net;
 

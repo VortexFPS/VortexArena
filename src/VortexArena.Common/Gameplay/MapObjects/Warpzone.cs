@@ -377,6 +377,8 @@ public sealed class WarpzoneManager
         Vector3 newOrigin = wz.Transform.TransformOrigin(e.Origin + e.ViewOfs) - e.ViewOfs;
         e.Velocity = wz.Transform.TransformVelocity(e.Velocity);
         e.Angles = wz.Transform.TransformAngles(e.Angles);
+        if ((e.Flags & EntFlags.Client) != 0 || e.WarpzoneReferenceFrame.HasValue)
+            e.WarpzoneReferenceFrame = (e.WarpzoneReferenceFrame ?? WarpzoneTransformChain.Identity).Append(wz.Transform);
         if (traceCross)
             System.Console.WriteLine(
                 $"[wz] cross client={(e.Flags & EntFlags.Client) != 0} '{e.ClassName}' o {preO}->{newOrigin} v {preV}->{e.Velocity} a {preA}->{e.Angles}"

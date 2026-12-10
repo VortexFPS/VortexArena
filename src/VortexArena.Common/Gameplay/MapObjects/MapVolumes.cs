@@ -217,7 +217,7 @@ public static class MapVolumes
     {
         MapMover.InitTrigger(this_); // SOLID_TRIGGER + the brush bbox (the exact-trigger init analogue)
         this_.Think = LadderThink;
-        this_.NextThink = MapMover.Now();
+        this_.NextThink = MathF.Max(MapMover.Now(), float.Epsilon); // Zero means no scheduled think.
         MapMover.IndexRegister(this_);
     }
 

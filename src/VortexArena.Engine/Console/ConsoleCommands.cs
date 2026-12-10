@@ -97,6 +97,9 @@ public sealed class ConsoleCommands
     /// <see cref="CommandCompletion.KeyNames"/> hooks from the host to get argument completion too.</summary>
     public CommandCompletion Completion { get; }
 
+    /// <summary>Translate a console key name into the host's input-table spelling.</summary>
+    public Func<string, string?> BindKeyName { get; set; } = key => key;
+
     private void Register()
     {
         // Every registration carries DP's Cmd_AddCommand fourth argument — the one-line help. It is what
@@ -138,7 +141,11 @@ public sealed class ConsoleCommands
 
         _interp.RegisterCommand("bind", CmdBind,
             "bind a key to a command, or show what it is bound to: bind <key> [command]");
-        _interp.RegisterCommand("unbind", a => { if (a.Count >= 2) BindTable.Unbind(a[1]); },
+        _interp.RegisterCommand("unbind", a =>
+        {
+            if (a.Count >= 2 && BindKeyName(a[1]) is { } key)
+                BindTable.Unbind(key);
+        },
             "remove the binding from a key: unbind <key>");
         _interp.RegisterCommand("unbindall", _ => BindTable.UnbindAll(),
             "remove all key bindings");
@@ -590,7 +597,11 @@ public sealed class ConsoleCommands
     private void CmdBind(IReadOnlyList<string> a)
     {
         if (a.Count < 2) { CmdBindList(); return; }
-        string key = a[1];
+        if (BindKeyName(a[1]) is not { } key)
+        {
+            _print($"Unknown key \"{a[1]}\"");
+            return;
+        }
         if (a.Count < 3) // query a single key
         {
             string c = BindTable.Get(key);

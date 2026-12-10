@@ -224,7 +224,7 @@ public static class MenuState
                 // discarded, which is why `search` could only ever match cvar NAMES.
                 _interp = ConfigLoader.Load(_cvars, reader, name => _cvars.MarkArchived(name),
                     (name, desc) => _cvars.SetDescription(name, desc),
-                    "xonotic-client.cfg", "xonotic-server.cfg", "notifications.cfg",
+                    "commands.cfg", "xonotic-client.cfg", "xonotic-server.cfg", "notifications.cfg",
                     ConfigLoader.VortexCommonEntry);
                 VortexArena.Common.Diagnostics.Log.Info($"[MenuState] config: {_interp.CvarsAssigned} cvars from {_interp.FilesExecuted} cfg files " +
                          $"({_interp.AliasesDefined} aliases, {_interp.FilesMissing} missing).");
@@ -255,8 +255,7 @@ public static class MenuState
         _interp.RegisterCommand("fs_rescan",
             _ => VortexArena.Common.Diagnostics.Log.Help(RescanContent()));
 
-        // The default F11 bind reaches the shared console interpreter directly. Register its menu route here
-        // (rather than relying on commands.cfg aliases, which are not executed as executable aliases at runtime).
+        // The default F11 bind reaches the shared console interpreter directly. This is a Vortex menu command.
         _interp.RegisterCommand("menu_showbotpolicies", _ => MenuCommand.Run("menu_showbotpolicies"));
 
         // --- THE LINCHPIN: populate the canonical keybind table from binds-xonotic.cfg. ---
@@ -399,8 +398,7 @@ public static class MenuState
     /// Reload the runtime keybind table from the canonical <c>binds-xonotic.cfg</c> — the menu "Reset all"
     /// (keybinder.qc <c>KeyBinder_Bind_Reset_All</c> does <c>unbindall; exec binds-xonotic.cfg</c>). Uses a fresh
     /// interpreter wired to <see cref="BindInput"/>'s translating <c>bind</c> sink so engine key names map to the
-    /// canonical strings — independent of whichever <c>bind</c> handler is currently on <see cref="Interp"/> (the
-    /// console replaces it with its own non-translating one when it builds). The cfg's <c>seta</c> side-effects go
+    /// canonical strings. The cfg's <c>seta</c> side-effects go
     /// to a throwaway store (the real values are already in <see cref="Cvars"/>); only the <c>bind</c> lines, which
     /// land in the process-global <c>BindTable</c>, matter here. Falls back to the thin defaults with no data dir.
     /// </summary>

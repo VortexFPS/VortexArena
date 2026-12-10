@@ -384,9 +384,9 @@ public sealed class Vortex : Weapon
             EmitBeam(actor, shot.Origin, impTr.EndPos, charge);
         }
         WeaponSplash.ImpactSoundAt(impTr.EndPos, "weapons/neximpact.wav"); // QC SND_VORTEX_IMPACT (wr_impacteffect)
-        // QC vortex wr_impacteffect: boxparticles(EFFECT_VORTEX_IMPACT, .., '0 0 0', '0 0 0', 1, ..) — the impact
-        // burst carries NO inherited velocity (its own velocityjitter/sizeincrease do the work).
-        EffectEmitter.Emit("VORTEX_IMPACT", impTr.EndPos);
+        // Stock wr_impacteffect starts the burst two Quake units off the hit plane to reduce wall clipping.
+        // The particles get their velocity from effectinfo, so leave the emission velocity at zero.
+        EffectEmitter.Emit("VORTEX_IMPACT", impTr.EndPos + impTr.PlaneNormal * 2f);
         EffectEmitter.Emit("VORTEX_MUZZLEFLASH", shot.Origin, shot.Dir * 1000f, 1, except: actor);
     }
 

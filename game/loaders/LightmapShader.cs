@@ -429,6 +429,26 @@ void light() {
 
     /// <summary>The shared opaque <see cref="Shader"/> instance compiled from <see cref="Code"/>.</summary>
     private static readonly object _sharedGate = new();
+    private static readonly System.Collections.Generic.Dictionary<Shader, Shader> _depthBiased = new();
+
+    internal static void ApplyPolygonOffset(ShaderMaterial material)
+    {
+        lock (_sharedGate)
+        {
+            Shader original = material.Shader;
+            if (!_depthBiased.TryGetValue(original, out Shader? biased))
+            {
+                // Reverse Z: a small positive clip-depth offset pulls coplanar trim forward.
+                string code = original.Code.Replace("void vertex() {", """
+                    void vertex() {
+                        POSITION = PROJECTION_MATRIX * MODELVIEW_MATRIX * vec4(VERTEX, 1.0);
+                        POSITION.z = min(POSITION.w, POSITION.z + 0.000001 * POSITION.w);
+                    """);
+                _depthBiased.Add(original, biased = new Shader { Code = code });
+            }
+            material.Shader = biased;
+        }
+    }
 
     /// <summary>Shared OPAQUE instance — <see cref="Code"/> with the alpha-test block textually removed
     /// (2026-08-02): a shader that *contains* `discard` is classified alpha-discard by Godot even when the
@@ -513,7 +533,22 @@ void light() {
     /// regardless of transparency variant, so a translucent glass surface is not mistaken for a lightmap-bind
     /// miss (the regression signature the tally guards).</summary>
     public static bool IsLightmapShader(Shader? shader)
-        => shader != null && (shader == _shared || shader == _sharedMasked || shader == _sharedTranslucent);
+    {
+        if (shader == null)
+            return false;
+        lock (_sharedGate)
+            return shader == _shared || shader == _sharedMasked || shader == _sharedTranslucent
+                || _depthBiased.ContainsValue(shader);
+    }
+
+    public static bool IsTranslucentShader(Shader? shader)
+    {
+        if (shader == null)
+            return false;
+        lock (_sharedGate)
+            return shader == _sharedTranslucent
+                || (_sharedTranslucent is { } source && _depthBiased.TryGetValue(source, out Shader? biased) && shader == biased);
+    }
 
     /// <summary>
     /// Build a <see cref="ShaderMaterial"/> that modulates <paramref name="albedo"/> by

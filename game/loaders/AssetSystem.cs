@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using Godot;
+using VortexArena.Formats.Sidecars;
 using VortexArena.Formats.Materials;
 using VortexArena.Formats.Images;
 using VortexArena.Formats.Vfs;
@@ -453,6 +454,27 @@ public sealed class AssetSystem
     /// returned so a missing asset is loud but non-fatal.
     /// </summary>
     public Material ResolveMaterial(string nameOrTexture) => ResolveMaterial(nameOrTexture, forModel: false);
+
+    /// <summary>
+    /// Load and parse the model's <c>_N.skin</c> sidecar (e.g. <c>player.iqm_0.skin</c>): per-mesh material
+    /// overrides for the requested skin variant. Returns null when there is no matching skin file.
+    /// </summary>
+    internal SkinFile? LoadModelSkin(string modelKey, int skinIndex)
+    {
+        // DP convention: "<modelname>_<index>.skin" (the index after the full filename, including extension).
+        string sidecar = $"{AssetPaths.Normalize(modelKey)}_{skinIndex}.skin";
+        if (!_vfs.Exists(sidecar))
+            return null;
+        try
+        {
+            return SkinFile.Parse(_vfs.ReadText(sidecar));
+        }
+        catch (Exception ex)
+        {
+            GD.PrintErr($"[AssetSystem] skin '{sidecar}' failed: {ex.Message}");
+            return null;
+        }
+    }
 
     /// <summary>
     /// Resolve a material for MODEL geometry (players, weapons, items, gibs, props) rather than world

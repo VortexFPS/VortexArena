@@ -2707,9 +2707,10 @@ public partial class ClientWorld : Node3D
             return;
         }
 
+        var skin = Assets?.LoadModelSkin(entity.Model, skinIndex: 0);
         if (md3.FrameCount > 1)
         {
-            var anim = ModelAnimator.Create(md3, $"anim#{entity.Index}", Assets);
+            var anim = ModelAnimator.Create(md3, $"anim#{entity.Index}", Assets, skin);
             anim.Entity = entity;
             // Networked entities play their server-computed frame directly (CSQCMODEL_AUTOUPDATE); local
             // (demo) entities fall to the movement-derived clip heuristic in SelectClipFromMovement.
@@ -2727,7 +2728,7 @@ public partial class ClientWorld : Node3D
         }
         else
         {
-            MeshInstance3D model = ModelLoader.BuildModel(md3, 0, Assets);
+            MeshInstance3D model = ModelLoader.BuildModel(md3, 0, Assets, skin);
             // The stock Onslaught shields' shared surface animates environment UVs without a blendFunc.
             // Xonotic supplies the blend via EF_ADDITIVE on the shield entity. Keep the asset's shared
             // material (also referenced by a CTF skin) intact and override only this native model instance.

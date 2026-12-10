@@ -345,7 +345,7 @@ public static class MapLoader
                 nmm.GetShaderParameter(LightmapShader.UseNormalUniform).AsBool()) nNormal++;
             // Translucent (alpha-blended) lightmap surfaces — glass etc. (Q3 blendFunc blend). A regression
             // that re-opaques these (e.g. losing the LightmapDiffuse.Translucent thread) drops this to 0.
-            if (mat is ShaderMaterial tr && tr.Shader == LightmapShader.TranslucentShader) nTrans++;
+            if (mat is ShaderMaterial tr && LightmapShader.IsTranslucentShader(tr.Shader)) nTrans++;
             return mat;
         }
 
@@ -1265,7 +1265,7 @@ public static class MapLoader
     /// surface shader - is drawn back to front by the centre of its object, and stays in its grid cell.</summary>
     private static bool DepthOrdered(Material material) => material switch
     {
-        ShaderMaterial sm => LightmapShader.IsLightmapShader(sm.Shader) && sm.Shader != LightmapShader.TranslucentShader,
+        ShaderMaterial sm => LightmapShader.IsLightmapShader(sm.Shader) && !LightmapShader.IsTranslucentShader(sm.Shader),
         BaseMaterial3D bm => bm.Transparency is BaseMaterial3D.TransparencyEnum.Disabled or BaseMaterial3D.TransparencyEnum.AlphaScissor
                              && bm.BlendMode == BaseMaterial3D.BlendModeEnum.Mix && !bm.NoDepthTest,
         _ => false,
@@ -1386,7 +1386,9 @@ public static class MapLoader
     /// DarkPlaces does (LightmapShader "dp_exact"); the native highlight is its own and is left alone.</summary>
     private static ShaderMaterial WithDarkPlacesGloss(AssetSystem assets, string shaderName, ShaderMaterial material)
     {
-        if (!assets.DarkPlacesRules || assets.GetShader(shaderName) is not { } def) return material;
+        if (assets.GetShader(shaderName) is not { } def) return material;
+        if (def.PolygonOffset) LightmapShader.ApplyPolygonOffset(material);
+        if (!assets.DarkPlacesRules) return material;
         if (def.Dp.GlossExponentMod is { } exponent) material.SetShaderParameter(LightmapShader.DpGlossExponentModUniform, exponent);
         if (def.Dp.GlossIntensityMod is { } intensity) material.SetShaderParameter(LightmapShader.DpGlossIntensityModUniform, intensity);
         return material;

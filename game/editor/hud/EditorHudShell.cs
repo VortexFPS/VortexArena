@@ -1393,8 +1393,16 @@ public sealed partial class EditorHudShell : CanvasLayer
     public void SyncToolState(in EditorToolHudSnapshot state)
     {
         EnsureBuilt();
-        ToolRail?.Sync(state.ActiveTool, state.ShowRailDescription);
-        OptionBar?.Sync(in state);
+        bool flyActive = !IsRadiantActive && !IsBlocksActive && !IsDecorateActive;
+        if (flyActive)
+        {
+            ToolRail?.Sync(state.ActiveTool, state.ShowRailDescription);
+            OptionBar?.Sync(in state);
+        }
+        else if (ToolRail is not null && ToolRail.DescriptionPanel.Visible)
+        {
+            ToolRail.DescriptionPanel.Visible = false;
+        }
         if (_toolWheel.IsOpen)
             _toolWheel.UpdateAlignGridSize(state.AlignStepSize);
     }

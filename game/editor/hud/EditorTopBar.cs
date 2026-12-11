@@ -73,7 +73,7 @@ public sealed partial class EditorTopBar : EditorHudPanel
         OffsetLeft = 0f;
         OffsetRight = 0f;
         OffsetTop = 0f;
-        GrowHorizontal = GrowDirection.Both;
+        GrowHorizontal = GrowDirection.End;
         GrowVertical = GrowDirection.End;
 
         _row = new HBoxContainer
@@ -136,6 +136,10 @@ public sealed partial class EditorTopBar : EditorHudPanel
             Name = "MapTitle",
             Text = "untitled.vmap",
             VerticalAlignment = VerticalAlignment.Center,
+            ClipText = true,
+            TextOverrunBehavior = TextServer.OverrunBehavior.TrimEllipsis,
+            SizeFlagsHorizontal = SizeFlags.ExpandFill,
+            CustomMinimumSize = new Vector2(48f, 0f),
             MouseFilter = MouseFilterEnum.Ignore,
         };
         _cachedMapTitle = _mapTitleLabel.Text;
@@ -257,10 +261,9 @@ public sealed partial class EditorTopBar : EditorHudPanel
             scale: HudScale)
         {
             Name = "SettingsButton",
-            TooltipText = "Editor settings (editor_settings)",
+            TooltipText = "Editor settings — F10 (editor_settings)",
             SizeFlagsVertical = SizeFlags.ShrinkCenter,
         };
-        _settingsButton.SetBoundCommand("editor_settings");
         _settingsButton.Pressed += OnSettingsPressed;
         _row.AddChild(_settingsButton);
 
@@ -419,11 +422,11 @@ public sealed partial class EditorTopBar : EditorHudPanel
         OffsetBottom = height;
 
         AddThemeStyleboxOverride(EditorHudStyle.PropPanel, EditorHudStyle.MakeDockedBarBox(topEdge: true, s));
-        SetBodyPadding(EditorHudStyle.Px(8, s), EditorHudStyle.Px(2, s));
+        SetBodyPadding(EditorHudStyle.Px(6, s), EditorHudStyle.Px(2, s));
         Body.AddThemeConstantOverride(EditorHudStyle.PropSeparation, 0);
 
-        _row.AddThemeConstantOverride(EditorHudStyle.PropSeparation, EditorHudStyle.Px(8, s));
-        _tabsRow.AddThemeConstantOverride(EditorHudStyle.PropSeparation, EditorHudStyle.Px(3, s));
+        _row.AddThemeConstantOverride(EditorHudStyle.PropSeparation, EditorHudStyle.Px(5, s));
+        _tabsRow.AddThemeConstantOverride(EditorHudStyle.PropSeparation, EditorHudStyle.Px(2, s));
 
         foreach (EditorHudButton btn in _tabButtons.Values)
             btn.HudScale = s;

@@ -20,6 +20,9 @@ public enum EditorDecorShaderMode
 
     /// <summary>Double-sided alpha-cutout real-time lit variant for soft foliage/banners (vines, moss cards, flags).</summary>
     DoubleSidedLit = 3,
+
+    /// <summary>Double-sided translucent alpha-blended lit variant for stained-glass panes.</summary>
+    TranslucentGlass = 4,
 }
 
 /// <summary>
@@ -104,6 +107,12 @@ public static class EditorDecorShader
     public static readonly StringName CutawayEnabledParam = "cutaway_enabled";
     public static readonly StringName CutawayYMaxParam = "cutaway_y_max";
 
+    // ---- D17 Split-wipe compare (V key) & stained-glass translucency parameters --------------
+
+    public static readonly StringName SplitWipeEnabledParam = "split_wipe_enabled";
+    public static readonly StringName SplitWipeXParam = "split_wipe_x";
+    public static readonly StringName GlassAlphaParam = "glass_alpha";
+
     /// <summary>Cached <see cref="StringName"/> parameter bundle for one overlay layer slot (0..2).</summary>
     public readonly struct OverlayLayerParams
     {
@@ -148,6 +157,7 @@ public static class EditorDecorShader
     private static Shader? _atlasShader;
     private static Shader? _flatShader;
     private static Shader? _doubleSidedLitShader;
+    private static Shader? _translucentGlassShader;
 
     /// <summary>Cached real-time PBR/Lambert lit decoration shader (UV2 = blend mask).</summary>
     public static Shader LitInstance => _litShader ??= new Shader { Code = LitCode };
@@ -161,12 +171,16 @@ public static class EditorDecorShader
     /// <summary>Cached double-sided alpha-cutout lit decoration shader for soft foliage and hanging banners.</summary>
     public static Shader DoubleSidedLitInstance => _doubleSidedLitShader ??= new Shader { Code = DoubleSidedLitCode };
 
+    /// <summary>Cached double-sided translucent lit decoration shader for stained-glass panes.</summary>
+    public static Shader TranslucentGlassInstance => _translucentGlassShader ??= new Shader { Code = TranslucentGlassCode };
+
     /// <summary>Return the cached <see cref="Shader"/> for <paramref name="mode"/>.</summary>
     public static Shader GetShader(EditorDecorShaderMode mode) => mode switch
     {
         EditorDecorShaderMode.LightmapAtlas => LightmapAtlasInstance,
         EditorDecorShaderMode.Flat => FlatInstance,
         EditorDecorShaderMode.DoubleSidedLit => DoubleSidedLitInstance,
+        EditorDecorShaderMode.TranslucentGlass => TranslucentGlassInstance,
         _ => LitInstance,
     };
 
@@ -420,6 +434,17 @@ public static class EditorDecorShader
         mat.SetShaderParameter(CutawayYMaxParam, cutawayYMax);
     }
 
+    /// <summary>
+    /// Configure screen-space split-wipe clipping on <paramref name="mat"/> for V-key before/after comparison
+    /// (left of <paramref name="splitX"/> discards decoration so Original shows through; right shows Decorated).
+    /// </summary>
+    public static void ApplySplitWipe(ShaderMaterial mat, bool enabled, float splitX = 0.5f)
+    {
+        ArgumentNullException.ThrowIfNull(mat);
+        mat.SetShaderParameter(SplitWipeEnabledParam, enabled);
+        mat.SetShaderParameter(SplitWipeXParam, DecorCompareState.ClampSplitX(splitX));
+    }
+
     // =============================================================================================
     //  GDShader Source Generation
     // =============================================================================================
@@ -463,6 +488,25 @@ public static class EditorDecorShader
     }
     vec3 glow = overlay_mode == 0 ? texture(glow_tex, base_uv).rgb * glow_energy : vec3(0.0);
     EMISSION = glow + diag_emission;
+}
+";
+
+    public static string TranslucentGlassCode =>
+        "// Vortex Arena D17 colour-graded translucent stained-glass decoration shader. Generated in C#.\n"
+        + "shader_type spatial;\n"
+        + "render_mode cull_disabled, depth_draw_never, blend_mix;\n"
+        + CommonUniforms
+        + CommonFunctions
+        + StandardVertexStage
+        + "\nvoid fragment() {\n"
+        + CutawayAndCompositeBlock("UV2")
+        + @"    ALBEDO = final_albedo;
+    ALPHA = clamp(glass_alpha * base_sample.a, 0.05, 0.95);
+    ROUGHNESS = 0.16;
+    METALLIC = 0.05;
+    vec3 glass_glow = overlay_mode == 0 ? final_albedo * 0.28 : vec3(0.0);
+    vec3 glow = overlay_mode == 0 ? texture(glow_tex, base_uv).rgb * glow_energy : vec3(0.0);
+    EMISSION = glass_glow + glow + diag_emission;
 }
 ";
 
@@ -597,6 +641,11 @@ uniform vec4 class_tint_color = vec4(1.0, 1.0, 1.0, 0.0);
 uniform bool cutaway_enabled = false;
 uniform float cutaway_y_max = 1000000000.0;
 
+// D17 Split-wipe compare (V key) & stained-glass alpha
+uniform bool split_wipe_enabled = false;
+uniform float split_wipe_x = 0.5;
+uniform float glass_alpha = 0.62;
+
 varying vec3 v_world_pos;
 varying vec3 v_world_normal;
 ";
@@ -725,7 +774,10 @@ void vertex() {
 }
 ";
 
-    private static string CutawayAndCompositeBlock(string maskUvExpr) => $@"    if (cutaway_enabled && v_world_pos.y > cutaway_y_max) {{
+    private static string CutawayAndCompositeBlock(string maskUvExpr) => $@"    if (split_wipe_enabled && (FRAGCOORD.x / max(VIEWPORT_SIZE.x, 1.0)) < split_wipe_x) {{
+        discard;
+    }}
+    if (cutaway_enabled && v_world_pos.y > cutaway_y_max) {{
         discard;
     }}
 

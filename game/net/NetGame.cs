@@ -7684,6 +7684,7 @@ public sealed partial class NetGame : Node3D
             _editorHudShell.SyncInspector(_editor);
             _editorHudShell.SyncShapeBuilder(_editor);
             _editorHudShell.SyncGizmoOverlay(_editor, Menu.MenuState.Cvars);
+            _editorHudShell.SyncRadiantWorkspace(_editor, Menu.MenuState.Cvars, _camera);
         }
 
         InfoMessagesPanel im = _fullHud.InfoMessages;
@@ -9202,7 +9203,8 @@ public sealed partial class NetGame : Node3D
             }
         }
 
-        if (@event is InputEventKey { Pressed: false, Echo: false, Keycode: Key.G })
+        if (!(_editorHudShell?.IsRadiantActive ?? false)
+            && @event is InputEventKey { Pressed: false, Echo: false, Keycode: Key.G })
         {
             bool tapped = _editorGridKeyHeld && !_editorGridKeyScrolled;
             _editorGridKeyHeld = false;
@@ -9213,13 +9215,16 @@ public sealed partial class NetGame : Node3D
 
         if (@event is InputEventKey { Pressed: true, Echo: false } key)
         {
+            if (_editorHudShell is { IsRadiantActive: true } && _editorHudShell.HandleRadiantKey(key, _editor))
+                return true;
+
             switch (key.Keycode)
             {
                 // (T4) G is a MODIFIER first and a toggle second. Held, it redirects the wheel to the
                 // alignment grid; tapped, it toggles the drawn grid. Deciding on RELEASE — and only when the
                 // wheel never fired — is what lets one key do both without the toggle firing every time you
                 // hold it to resize.
-                case Key.G when !key.CtrlPressed && !key.AltPressed:
+                case Key.G when !key.CtrlPressed && !key.AltPressed && !(_editorHudShell?.IsRadiantActive ?? false):
                     _editorGridKeyHeld = true;
                     _editorGridKeyScrolled = false;
                     return true;

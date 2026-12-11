@@ -2991,6 +2991,9 @@ public sealed partial class EditorController : Node3D
         return cleared;
     }
 
+    /// <summary>Refresh 3D manipulator handles after an external workspace (such as Radiant 2D views) mutates the selection.</summary>
+    public void NotifySelectionChangedExternal() => UpdateHandles();
+
     /// <summary>Undo one selection change without modifying geometry (backlog T9, <c>editor_undo_sel</c>).</summary>
     public bool UndoSelection()
     {

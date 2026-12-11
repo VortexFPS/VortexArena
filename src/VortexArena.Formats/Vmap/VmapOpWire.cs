@@ -59,6 +59,18 @@ public static class VmapOpWire
                 sb.Append(' ').Append(t.TextureLock ? 1 : 0);
                 return sb.ToString();
 
+            case MoveSelectionOp ms:
+                sb.Append("movesel ");
+                AppendIds(sb, ms.TouchedBrushIds);
+                sb.Append(' ');
+                AppendIds(sb, ms.TouchedPatchIds);
+                sb.Append(' ');
+                AppendIds(sb, ms.EntityIds);
+                sb.Append(' ');
+                AppendVec(sb, ms.Delta);
+                sb.Append(' ').Append(ms.TextureLock ? 1 : 0);
+                return sb.ToString();
+
             case MoveFaceOp f:
                 return string.Create(CultureInfo.InvariantCulture,
                     $"face {f.TouchedBrushIds[0]} {f.FaceIndex} {Fmt(f.Distance)}");
@@ -438,6 +450,15 @@ public static class VmapOpWire
                     if (!TryReadIds(tok, 1, out int[] ids, out int next) || tok.Length < next + 3)
                         return null;
                     return new TranslateBrushesOp(ids, ReadVec(tok, next), ReadFlag(tok, next + 3));
+                }
+                case "movesel":
+                {
+                    if (!TryReadIds(tok, 1, out int[] brushIds, out int n1)
+                        || !TryReadIds(tok, n1, out int[] patchIds, out int n2)
+                        || !TryReadIds(tok, n2, out int[] entityIds, out int n3)
+                        || tok.Length < n3 + 3)
+                        return null;
+                    return new MoveSelectionOp(brushIds, patchIds, entityIds, ReadVec(tok, n3), ReadFlag(tok, n3 + 3), doc);
                 }
                 case "face":
                 {

@@ -26,8 +26,7 @@ public static class HudRegistry
         "radar", "weapons", "ammo", "powerups", "healtharmor", "notify", "timer", "score", "racetimer",
         "vote", "modicons", "pressedkeys", "engineinfo", "infomessages", "physics", "strafehud", "pickup",
         "centerprint", "itemstime", "checkpoints", "crosshair", "vehicle", "fps", "ping", "position",
-        // Editor dialogs sit above the world-state panels but below the true modal overlays.
-        "minigamehelp", "quickmenu", "editordialog",
+        "minigamehelp", "quickmenu",
         "chat", "mapvote", "scoreboard",
     };
 

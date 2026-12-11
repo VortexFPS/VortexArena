@@ -94,6 +94,7 @@ public sealed partial class EditorHudShell : CanvasLayer
     private EditorContextMenu _contextMenu = null!;
     private EditorCommandFinder _commandFinder = null!;
     private EditorFindReplaceDialog _findReplaceDialog = null!;
+    private EditorBrowserDialog _browserDialog = null!;
     private EditorProblemsPanel _problemsPanel = null!;
     private EditorToastStack _toastStack = null!;
     private EditorTourCard _tourCard = null!;
@@ -346,6 +347,16 @@ public sealed partial class EditorHudShell : CanvasLayer
         }
     }
 
+    /// <summary>Control-based modal browser, property grid, and T6 thumbnail gallery (decision O6-B).</summary>
+    public EditorBrowserDialog BrowserDialog
+    {
+        get
+        {
+            EnsureBuilt();
+            return _browserDialog;
+        }
+    }
+
     /// <summary>Docked live Map Problems panel (<c>editor_check_map</c> / top-bar Problems chip, backlog T10).</summary>
     public EditorProblemsPanel ProblemsPanel
     {
@@ -365,9 +376,9 @@ public sealed partial class EditorHudShell : CanvasLayer
     /// <summary>Latest cached <see cref="MapCheckIssue"/> list from <see cref="SyncMapChecker"/> (backlog T10).</summary>
     public IReadOnlyList<MapCheckIssue> CachedProblems => _cachedProblems;
 
-    /// <summary>True while any modal editor overlay (<see cref="ToolWheel"/>, <see cref="ContextMenu"/>, <see cref="CommandFinder"/>, or <see cref="FindReplaceDialog"/>) is open.</summary>
+    /// <summary>True while any modal editor overlay (<see cref="ToolWheel"/>, <see cref="ContextMenu"/>, <see cref="CommandFinder"/>, <see cref="FindReplaceDialog"/>, or <see cref="BrowserDialog"/>) is open.</summary>
     public bool IsAnyOverlayOpen
-        => _built && (_toolWheel.IsOpen || _contextMenu.IsOpen || _commandFinder.IsOpen || _findReplaceDialog.IsOpen);
+        => _built && (_toolWheel.IsOpen || _contextMenu.IsOpen || _commandFinder.IsOpen || _findReplaceDialog.IsOpen || _browserDialog.IsOpen);
 
     /// <summary>Optional provider returning <c>(ActiveTool, ActiveMode, AlignGridSize)</c> for <c>editor_wheel</c>.</summary>
     public Func<(EditorTool Tool, ToolMode Mode, float AlignGridSize)>? ToolWheelStateProvider { get; set; }
@@ -394,6 +405,7 @@ public sealed partial class EditorHudShell : CanvasLayer
                 _toolWheel.CommandSink = DispatchCommand;
                 _contextMenu.CommandSink = DispatchCommand;
                 _commandFinder.CommandSink = DispatchCommand;
+                _browserDialog.CommandSink = DispatchCommand;
             }
         }
     }
@@ -480,10 +492,11 @@ public sealed partial class EditorHudShell : CanvasLayer
         }
     }
 
-    /// <summary>True when a text-entry control inside the HUD shell (such as an Inspector, Find &amp; Replace, or Shape Builder field) holds focus.</summary>
+    /// <summary>True when a text-entry control inside the HUD shell (such as an Inspector, Find &amp; Replace, Shape Builder, or Browser Dialog field) holds focus.</summary>
     public bool HasTextInputFocus =>
         _built && (_inspector.HasTextInputFocus
                    || _findReplaceDialog.HasTextInputFocus
+                   || _browserDialog.HasTextInputFocus
                    || _shapeBuilderCard.HasTextInputFocus
                    || (IsInsideTree()
                        && GetViewport()?.GuiGetFocusOwner() is LineEdit or TextEdit
@@ -1094,6 +1107,7 @@ public sealed partial class EditorHudShell : CanvasLayer
             _radiantWorkspace.ApplyHudScale(_hudScale);
             if (contrastChanged)
                 _radiantWorkspace.RefreshChrome();
+            _browserDialog.ApplyHudScale(_hudScale);
             for (int i = 0; i < _panels.Count; i++)
             {
                 if (GodotObject.IsInstanceValid(_panels[i]))
@@ -1190,6 +1204,20 @@ public sealed partial class EditorHudShell : CanvasLayer
 
         _toastStack.Tick(Time.GetTicksMsec(), Visible);
         _tourCard.SyncVisibility(active, _suppressCursorPill, PointerVisible);
+
+        if (_browserDialog.IsOpen)
+        {
+            int thumbSize = 96;
+            int thumbCache = 512;
+            if (Menu.MenuState.Cvars is { } tc)
+            {
+                if (!string.IsNullOrWhiteSpace(tc.GetString("cl_editor_thumb_size")))
+                    thumbSize = (int)tc.GetFloat("cl_editor_thumb_size");
+                if (!string.IsNullOrWhiteSpace(tc.GetString("cl_editor_thumb_cache")))
+                    thumbCache = (int)tc.GetFloat("cl_editor_thumb_cache");
+            }
+            _browserDialog.SyncThumbnails(thumbSize, thumbCache);
+        }
     }
 
     /// <summary>Feed live bar data into <see cref="TopBar"/> and <see cref="StatusBar"/> (change-gated).</summary>
@@ -1226,6 +1254,7 @@ public sealed partial class EditorHudShell : CanvasLayer
         if (_contextMenu.IsOpen) _contextMenu.Close();
         if (_commandFinder.IsOpen) _commandFinder.Close();
         if (_findReplaceDialog.IsOpen) _findReplaceDialog.Close();
+        if (_browserDialog.IsOpen) _browserDialog.Close();
 
         (EditorTool tool, ToolMode mode, float gridSize) = ToolWheelStateProvider?.Invoke()
             ?? (ToolRail?.ActiveTool ?? EditorTool.Select, OptionBar?.ActiveMode ?? ToolMode.Object, 16f);
@@ -1248,6 +1277,7 @@ public sealed partial class EditorHudShell : CanvasLayer
         if (_toolWheel.IsOpen) _toolWheel.Cancel();
         if (_commandFinder.IsOpen) _commandFinder.Close();
         if (_findReplaceDialog.IsOpen) _findReplaceDialog.Close();
+        if (_browserDialog.IsOpen) _browserDialog.Close();
         _contextMenu.Open(anchor);
     }
 
@@ -1261,6 +1291,7 @@ public sealed partial class EditorHudShell : CanvasLayer
         if (_toolWheel.IsOpen) _toolWheel.Cancel();
         if (_contextMenu.IsOpen) _contextMenu.Close();
         if (_findReplaceDialog.IsOpen) _findReplaceDialog.Close();
+        if (_browserDialog.IsOpen) _browserDialog.Close();
         _commandFinder.Open(initialQuery);
     }
 
@@ -1288,6 +1319,7 @@ public sealed partial class EditorHudShell : CanvasLayer
         if (_contextMenu.IsOpen) _contextMenu.Close();
         if (_commandFinder.IsOpen) _commandFinder.Close();
         if (_findReplaceDialog.IsOpen) _findReplaceDialog.Close();
+        if (_browserDialog.IsOpen) _browserDialog.Close();
         _findReplaceDialog.Open(initialTab);
     }
 
@@ -1416,6 +1448,9 @@ public sealed partial class EditorHudShell : CanvasLayer
             return true;
         }
 
+        if (_browserDialog.IsOpen && _browserDialog.HandleEscape())
+            return true;
+
         if (_findReplaceDialog.IsOpen)
         {
             _findReplaceDialog.Close();
@@ -1459,7 +1494,7 @@ public sealed partial class EditorHudShell : CanvasLayer
         if (_contextMenu.IsOpen) _contextMenu.Close();
         if (_commandFinder.IsOpen) _commandFinder.Close();
         if (_findReplaceDialog.IsOpen) _findReplaceDialog.Close();
-        if (_findReplaceDialog.IsOpen) _findReplaceDialog.Close();
+        if (_browserDialog.IsOpen) _browserDialog.Close();
     }
 
     /// <summary>
@@ -1975,6 +2010,14 @@ public sealed partial class EditorHudShell : CanvasLayer
         _findReplaceDialog.ApplyHudScale(_hudScale);
         _findReplaceDialog.StateChanged += OnOverlayStateChanged;
         _root.AddChild(_findReplaceDialog);
+
+        _browserDialog = new EditorBrowserDialog
+        {
+            CommandSink = DispatchCommand,
+        };
+        _browserDialog.ApplyHudScale(_hudScale);
+        _browserDialog.StateChanged += OnOverlayStateChanged;
+        _root.AddChild(_browserDialog);
     }
 
     private void OnOverlayStateChanged()

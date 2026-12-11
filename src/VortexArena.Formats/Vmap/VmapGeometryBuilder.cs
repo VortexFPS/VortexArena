@@ -1,4 +1,6 @@
+using System.Globalization;
 using System.Numerics;
+using System.Text;
 
 namespace VortexArena.Formats.Vmap;
 
@@ -8,6 +10,11 @@ namespace VortexArena.Formats.Vmap;
 /// </summary>
 public sealed class VmapSurface
 {
+    private const char LayerSeparator = '\x1E';
+    private const char FieldSeparator = '\x1F';
+
+    private string? _stackKey;
+
     /// <summary>Shader/texture name shared by every triangle in this surface — the BASE layer's.</summary>
     public string Material { get; init; } = string.Empty;
 
@@ -19,6 +26,17 @@ public sealed class VmapSurface
     /// they need different materials on the GPU.
     /// </summary>
     public IReadOnlyList<VmapFaceLayer> ExtraLayers { get; init; } = Array.Empty<VmapFaceLayer>();
+
+    /// <summary>
+    /// Canonical, collision-proof, culture-invariant grouping key for this surface's full material stack
+    /// (<see cref="Material"/> plus <see cref="ExtraLayers"/>). Plain single-layer surfaces return
+    /// <see cref="Material"/> verbatim.
+    /// </summary>
+    public string StackKey
+    {
+        get => _stackKey ??= ComputeStackKey(Material, ExtraLayers);
+        init => _stackKey = value;
+    }
 
     /// <summary>Q3 surface flags (union over the contributing faces).</summary>
     public int SurfaceFlags { get; init; }
@@ -36,6 +54,41 @@ public sealed class VmapSurface
 
     public int VertexCount => Positions.Count;
     public int TriangleCount => Indices.Count / 3;
+
+    /// <summary>
+    /// Compute the canonical grouping key for a base material and optional extra layers.
+    ///
+    /// Plain single-layer surfaces return <paramref name="material"/> (or empty string if null) verbatim with
+    /// zero allocation. Layered stacks use non-printable ASCII record/unit separators (<c>\x1E</c>/<c>\x1F</c>)
+    /// and <see cref="CultureInfo.InvariantCulture"/> round-trip formatting so shader names with spaces or
+    /// punctuation never collide across layer boundaries and keys stay identical across locales.
+    /// </summary>
+    public static string ComputeStackKey(string material, IReadOnlyList<VmapFaceLayer>? extraLayers)
+    {
+        string baseMaterial = material ?? string.Empty;
+        if (extraLayers is null || extraLayers.Count == 0)
+            return baseMaterial;
+
+        var sb = new StringBuilder(baseMaterial.Length + extraLayers.Count * 64);
+        sb.Append(baseMaterial);
+        for (int i = 0; i < extraLayers.Count; i++)
+        {
+            VmapFaceLayer layer = extraLayers[i];
+            VmapTexProjection p = layer.Projection;
+            sb.Append(LayerSeparator).Append(layer.Material ?? string.Empty);
+            sb.Append(CultureInfo.InvariantCulture,
+                $"{FieldSeparator}{(int)layer.Blend}{FieldSeparator}{layer.WeightChannel}");
+            sb.Append(CultureInfo.InvariantCulture,
+                $"{FieldSeparator}{NormalizeZero(p.AxisU.X):R}{FieldSeparator}{NormalizeZero(p.AxisU.Y):R}{FieldSeparator}{NormalizeZero(p.AxisU.Z):R}");
+            sb.Append(CultureInfo.InvariantCulture,
+                $"{FieldSeparator}{NormalizeZero(p.AxisV.X):R}{FieldSeparator}{NormalizeZero(p.AxisV.Y):R}{FieldSeparator}{NormalizeZero(p.AxisV.Z):R}");
+            sb.Append(CultureInfo.InvariantCulture,
+                $"{FieldSeparator}{NormalizeZero(p.OffsetU):R}{FieldSeparator}{NormalizeZero(p.OffsetV):R}");
+        }
+        return sb.ToString();
+    }
+
+    private static float NormalizeZero(float v) => v == 0f ? 0f : v;
 }
 
 /// <summary>
@@ -347,6 +400,54 @@ public static class VmapGeometryBuilder
         return true;
     }
 
+    /// <summary>
+    /// Spatial cell coordinate for a Quake-space position at the given cell edge length.
+    /// Shared by <c>VmapMapBuilder</c> and unit tests so spatial bucketing has one single definition.
+    /// </summary>
+    public static (int X, int Y, int Z) CellKey(Vector3 quakePosition, float cellSize) => (
+        (int)MathF.Floor(quakePosition.X / cellSize),
+        (int)MathF.Floor(quakePosition.Y / cellSize),
+        (int)MathF.Floor(quakePosition.Z / cellSize));
+
+    /// <summary>
+    /// Partition every triangle of <paramref name="surface"/> into <paramref name="cells"/> by triangle
+    /// centroid spatial cell (<see cref="CellKey"/>) and then by full material-stack key
+    /// (<see cref="VmapSurface.StackKey"/>, case-insensitive).
+    /// </summary>
+    public static void BucketSurfaceTriangles<TBucket>(
+        Dictionary<(int X, int Y, int Z), Dictionary<string, TBucket>> cells,
+        VmapSurface surface,
+        float cellSize,
+        Func<VmapSurface, TBucket> createBucket,
+        Action<TBucket, VmapSurface, int, int, int> addTriangle)
+    {
+        ArgumentNullException.ThrowIfNull(cells);
+        ArgumentNullException.ThrowIfNull(surface);
+        ArgumentNullException.ThrowIfNull(createBucket);
+        ArgumentNullException.ThrowIfNull(addTriangle);
+
+        string stackKey = surface.StackKey;
+        for (int i = 0; i + 2 < surface.Indices.Count; i += 3)
+        {
+            int i0 = surface.Indices[i], i1 = surface.Indices[i + 1], i2 = surface.Indices[i + 2];
+            Vector3 p0 = surface.Positions[i0], p1 = surface.Positions[i1], p2 = surface.Positions[i2];
+
+            (int X, int Y, int Z) cellKey = CellKey((p0 + p1 + p2) / 3f, cellSize);
+            if (!cells.TryGetValue(cellKey, out Dictionary<string, TBucket>? byStack))
+            {
+                byStack = new Dictionary<string, TBucket>(StringComparer.OrdinalIgnoreCase);
+                cells[cellKey] = byStack;
+            }
+            if (!byStack.TryGetValue(stackKey, out TBucket? bucket))
+            {
+                bucket = createBucket(surface);
+                byStack[stackKey] = bucket;
+            }
+
+            addTriangle(bucket, surface, i0, i1, i2);
+        }
+    }
+
     private static Builder Get(Dictionary<string, Builder> map, string material, int surfaceFlags)
         => Get(map, material, surfaceFlags, null);
 
@@ -360,47 +461,29 @@ public static class VmapGeometryBuilder
     private static Builder Get(
         Dictionary<string, Builder> map, string material, int surfaceFlags, IReadOnlyList<VmapFaceLayer>? extra)
     {
-        string key = extra is null || extra.Count == 0 ? material : StackKey(material, extra);
+        string baseMaterial = material ?? string.Empty;
+        string key = VmapSurface.ComputeStackKey(baseMaterial, extra);
         if (!map.TryGetValue(key, out Builder? b))
         {
-            b = new Builder(material, extra);
+            b = new Builder(baseMaterial, key, extra);
             map[key] = b;
         }
         b.SurfaceFlags |= surfaceFlags;
         return b;
     }
 
-    /// <summary>
-    /// A batching key for a layered face. Includes each layer's projection, because two faces with the same
-    /// textures but different scroll offsets are genuinely different surfaces.
-    /// </summary>
-    private static string StackKey(string material, IReadOnlyList<VmapFaceLayer> extra)
-    {
-        var sb = new System.Text.StringBuilder(material.Length + extra.Count * 48);
-        sb.Append(material);
-        foreach (VmapFaceLayer l in extra)
-        {
-            VmapTexProjection p = l.Projection;
-            sb.Append('').Append(l.Material)
-              .Append('').Append((int)l.Blend)
-              .Append('').Append(l.WeightChannel)
-              .Append('').Append(p.AxisU.X).Append(',').Append(p.AxisU.Y).Append(',').Append(p.AxisU.Z)
-              .Append('').Append(p.AxisV.X).Append(',').Append(p.AxisV.Y).Append(',').Append(p.AxisV.Z)
-              .Append('').Append(p.OffsetU).Append(',').Append(p.OffsetV);
-        }
-        return sb.ToString();
-    }
-
     /// <summary>Mutable accumulator behind the immutable <see cref="VmapSurface"/> hand-off.</summary>
     private sealed class Builder
     {
-        public Builder(string material, IReadOnlyList<VmapFaceLayer>? extra = null)
+        public Builder(string material, string stackKey, IReadOnlyList<VmapFaceLayer>? extra = null)
         {
             Material = material;
+            StackKey = stackKey;
             ExtraLayers = extra ?? Array.Empty<VmapFaceLayer>();
         }
 
         public string Material { get; }
+        public string StackKey { get; }
         public IReadOnlyList<VmapFaceLayer> ExtraLayers { get; }
         public int SurfaceFlags { get; set; }
         public List<Vector3> Positions { get; } = new();
@@ -414,6 +497,7 @@ public static class VmapGeometryBuilder
             {
                 Material = Material,
                 ExtraLayers = ExtraLayers,
+                StackKey = StackKey,
                 SurfaceFlags = SurfaceFlags,
             };
             s.Positions.AddRange(Positions);

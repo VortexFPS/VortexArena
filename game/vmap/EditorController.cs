@@ -138,6 +138,9 @@ public sealed partial class EditorController : Node3D
     /// <summary>Mid-drag numeric entry buffer (backlog H9): type digits + Enter during a drag for exact values.</summary>
     public EditorTypedDragInput TypedDrag { get; } = new();
 
+    /// <summary>Live parametric Shape Builder session (backlog T11 &amp; T12).</summary>
+    public ShapeBuilderSession ShapeBuilder { get; } = new();
+
     /// <summary>World-space point where the active drag began (for snap-guide lines).</summary>
     public NVec3 DragStartPoint => _dragStartPoint;
 
@@ -2105,6 +2108,102 @@ public sealed partial class EditorController : Node3D
             _session.SetSelection(new[] { VmapSelection.OfBrush(op.CreatedBrushId) }, "Select created brush");
         }
         GeometryVersion++;
+        return true;
+    }
+
+    /// <summary>
+    /// Open (or switch) the T11/T12 interactive Shape Builder anchored at the crosshair — or centered on the
+    /// selected wall bounds when opening <see cref="EditorShapeKind.CutOpening"/> with brushes selected.
+    /// </summary>
+    public bool OpenShapeBuilder(EditorShapeKind kind)
+    {
+        if (_document is null)
+            return false;
+
+        string material = PickedMaterial.Length > 0 ? PickedMaterial : ShapeBuilderSpec.DefaultMaterial;
+
+        if (kind == EditorShapeKind.CutOpening
+            && _session is not null
+            && _session.SelectedBrushIds().Count > 0
+            && TryGetSelectionBounds(out NVec3 selMin, out NVec3 selMax))
+        {
+            NVec3 selSize = selMax - selMin;
+            int dir = selSize.X >= selSize.Y ? 0 : 1;
+            var anchor = new NVec3((selMin.X + selMax.X) * 0.5f, (selMin.Y + selMax.Y) * 0.5f, selMin.Z);
+            ShapeBuilderSpec spec = VmapShapeBuilders.DefaultSpecFor(kind, anchor, material, EffectiveGridSnap);
+            float through = MathF.Max(32f, (dir == 0 ? selSize.Y : selSize.X) + 16f);
+            float span = dir == 0 ? spec.Size.X : spec.Size.Y;
+            float w = dir == 0 ? span : through;
+            float d = dir == 0 ? through : span;
+            float h = spec.Size.Z;
+            spec = spec with
+            {
+                Direction = dir,
+                Min = new NVec3(anchor.X - w * 0.5f, anchor.Y - d * 0.5f, anchor.Z),
+                Max = new NVec3(anchor.X + w * 0.5f, anchor.Y + d * 0.5f, anchor.Z + h),
+            };
+            ShapeBuilder.Open(spec);
+            Log.Info($"editor: shape builder opened ({VmapShapeBuilders.DisplayName(kind)})");
+            return true;
+        }
+
+        NVec3 at = TryGetPastePoint(out NVec3 p) ? p : OverlayCenter;
+        ShapeBuilder.Open(kind, at, material, EffectiveGridSnap);
+        Log.Info($"editor: shape builder opened ({VmapShapeBuilders.DisplayName(kind)})");
+        return true;
+    }
+
+    /// <summary>
+    /// Commit the active T11/T12 Shape Builder preview into the document as one atomic undoable op.
+    /// </summary>
+    public bool CommitShapeBuilder()
+    {
+        if (_document is null || _session is null || !ShapeBuilder.IsActive)
+            return false;
+
+        List<int>? targets = ShapeBuilder.Spec.Kind == EditorShapeKind.CutOpening
+            ? _session.SelectedBrushIds()
+            : null;
+        if (targets is { Count: 0 })
+            targets = null;
+
+        IVmapOp? op = ShapeBuilder.BuildCommitOp(_document, targets);
+        if (op is null || !Commit(op))
+        {
+            Log.Info(ShapeBuilder.Spec.Kind == EditorShapeKind.CutOpening
+                ? "editor: cut opening missed every target brush or produced invalid geometry"
+                : "editor: shape builder refused invalid geometry");
+            return false;
+        }
+
+        if (!LastOpDeferred)
+        {
+            _session.Selection.Clear();
+            if (op is AddObjectsOp addOp)
+            {
+                foreach (int id in addOp.CreatedBrushIds)
+                    _session.Selection.Add(VmapSelection.OfBrush(id));
+            }
+            else if (op is SetObjectsOp setOp)
+            {
+                foreach (VmapBrush b in setOp.Brushes)
+                    _session.Selection.Add(VmapSelection.OfBrush(b.Id));
+            }
+        }
+
+        string label = VmapShapeBuilders.DisplayName(ShapeBuilder.Spec.Kind);
+        ShapeBuilder.Cancel();
+        GeometryVersion++;
+        Log.Info($"editor: placed {label}");
+        return true;
+    }
+
+    /// <summary>Dismiss the active T11/T12 Shape Builder preview without modifying the document.</summary>
+    public bool CancelShapeBuilder()
+    {
+        if (!ShapeBuilder.IsActive)
+            return false;
+        ShapeBuilder.Cancel();
         return true;
     }
 

@@ -7620,6 +7620,8 @@ public sealed partial class NetGame : Node3D
             _editorHudShell.FocusSelectionCallback ??= FocusEditorSelection;
             _editorHudShell.ControllerProvider ??= () => _editor;
             _editorHudShell.FlyToCallback ??= (pos, lookAt) => MoveEditorCameraTo(pos, lookAt);
+            _editorHudShell.ShapeBuilderCommitCallback ??= CommitEditorShapeBuilder;
+            _editorHudShell.ShapeBuilderCancelCallback ??= () => _editor?.CancelShapeBuilder();
             _editorHudShell.ContextMenu.ContextBuilder ??= BuildEditorContextMenu;
             _editorHudShell.ToolWheelStateProvider ??= GetEditorToolWheelState;
 
@@ -7642,6 +7644,7 @@ public sealed partial class NetGame : Node3D
             }
             _editorHudShell.SyncCrosshairAndHints(_editor, Menu.MenuState.Cvars);
             _editorHudShell.SyncInspector(_editor);
+            _editorHudShell.SyncShapeBuilder(_editor);
             _editorHudShell.SyncGizmoOverlay(_editor, Menu.MenuState.Cvars);
         }
 
@@ -8789,6 +8792,8 @@ public sealed partial class NetGame : Node3D
             return true;
         if (_editorHudShell?.HandleEscape() == true)
             return true;
+        if (_editor is { ShapeBuilder.IsActive: true } && _editor.CancelShapeBuilder())
+            return true;
         if (_scoreboard is { UiInputActive: true } scoreboard)
             return scoreboard.HandleEscape();
         if (_fullHud?.GetPanel<QuickMenuPanel>() is { IsOpen: true } menu)
@@ -9193,6 +9198,12 @@ public sealed partial class NetGame : Node3D
                     return true;
                 case Key.Delete:
                     _editor.DeleteSelection();
+                    return true;
+                case Key.Enter or Key.KpEnter when _editor.ShapeBuilder.IsActive:
+                    CommitEditorShapeBuilder();
+                    return true;
+                case Key.Escape when _editor.ShapeBuilder.IsActive:
+                    _editor.CancelShapeBuilder();
                     return true;
                 // (E8) The clip tool commits on Enter rather than on the last click: the number of points a
                 // cut needs varies by mode, and a gesture that fires the moment you happen to place the last
@@ -10769,6 +10780,7 @@ public sealed partial class NetGame : Node3D
             if (_editor?.CreateBrushAtCrosshair() == true)
                 RefreshEditorWorld();
         });
+        interp.RegisterCommand("editor_shape", CmdEditorShape);
         Vmap.EditorBinds.RegisterCommands(interp);
         Editor.Hud.EditorHudShell.RegisterCommands(interp, () => _editorHudShell);
         interp.RegisterCommand("editor_player_ghost", CmdEditorPlayerGhost);
@@ -11337,6 +11349,62 @@ public sealed partial class NetGame : Node3D
             VortexArena.Common.Diagnostics.Log.Help(
                 "usage: editor_csg subtract | hollow [thickness] | room [thickness] | merge");
             return false;
+        }
+    }
+
+    /// <summary>
+    /// <c>editor_shape [kind|commit|cancel]</c> — open, commit, or cancel the T11/T12 Shape Builder.
+    /// </summary>
+    private void CmdEditorShape(IReadOnlyList<string> args)
+    {
+        if (_editor is null || !_editor.Active)
+            return;
+
+        if (args.Count < 2)
+        {
+            EditorShapeKind kind = _editor.ShapeBuilder.IsActive ? _editor.ShapeBuilder.Spec.Kind : EditorShapeKind.Box;
+            if (_editor.OpenShapeBuilder(kind))
+                _editorHudShell?.SetCursorFree(true);
+            return;
+        }
+
+        string token = args[1].Trim().ToLowerInvariant();
+        if (token is "commit" or "place" or "apply")
+        {
+            CommitEditorShapeBuilder();
+            return;
+        }
+        if (token is "cancel" or "close" or "off")
+        {
+            _editor.CancelShapeBuilder();
+            return;
+        }
+
+        if (!VmapShapeBuilders.TryParseKind(token, out EditorShapeKind parsed))
+        {
+            VortexArena.Common.Diagnostics.Log.Help(
+                "usage: editor_shape [box|ramp|cylinder|cone|sphere|arch|straight_stairs|spiral_stairs|hollow_room|cut_opening|commit|cancel]");
+            return;
+        }
+
+        if (_editor.OpenShapeBuilder(parsed))
+            _editorHudShell?.SetCursorFree(true);
+    }
+
+    private void CommitEditorShapeBuilder()
+    {
+        if (_editor is null || !_editor.ShapeBuilder.IsActive)
+            return;
+
+        string name = VmapShapeBuilders.DisplayName(_editor.ShapeBuilder.Spec.Kind);
+        if (_editor.CommitShapeBuilder())
+        {
+            RefreshEditorWorld();
+            _editorHudShell?.ShowStatusToast($"Placed {name}", Editor.Hud.EditorTone.Good, durationSeconds: 2.5, icon: EditorIconId.StatusOk);
+        }
+        else
+        {
+            _editorHudShell?.ShowStatusToast($"Could not place {name}", Editor.Hud.EditorTone.Warn, durationSeconds: 2.8, icon: EditorIconId.StatusWarning);
         }
     }
 

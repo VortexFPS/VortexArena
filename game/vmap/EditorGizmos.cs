@@ -207,6 +207,12 @@ public sealed partial class EditorGizmos : Node3D
             anything |= DrawClipboardGhost(c, pasteAt);
         }
 
+        // --- T11/T12 Shape Builder live ghost wireframe + translucent wash ---
+        if (c.ShapeBuilder.IsActive)
+        {
+            anything |= DrawShapeBuilderGhost(c);
+        }
+
         // --- manipulator handles: drawn from the SAME list the ray test picks against, so the arrow you can
         //     see and the thing you can grab are one description rather than two that drift apart ---
         if (c.HandleList.Count > 0)
@@ -1094,6 +1100,84 @@ public sealed partial class EditorGizmos : Node3D
                 FillPolygon(pts, new Color(tint.R, tint.G, tint.B, 0.14f));
                 drew = true;
             }
+        }
+
+        return drew;
+    }
+
+    private static readonly Color ShapeGhostAmberColor = new(1f, 0.68f, 0.20f, 0.92f);
+    private static readonly Color ShapeGhostCyanColor = new(0.32f, 0.88f, 1f, 0.88f);
+    private static readonly Color ShapeGhostBlockedColor = new(1f, 0.36f, 0.42f, 0.92f);
+    private static readonly Color ShapeGhostCutoutColor = new(1f, 0.48f, 0.28f, 0.80f);
+
+    /// <summary>
+    /// Draw the live Shape Builder ghost preview (backlog T11 &amp; T12, mockup 3-D): translucent amber-cyan
+    /// wireframe and face wash driven from <see cref="ShapeBuilderSession.PreviewWindings"/>.
+    /// </summary>
+    private bool DrawShapeBuilderGhost(EditorController c)
+    {
+        ShapeBuilderSession sb = c.ShapeBuilder;
+        if (!sb.IsActive)
+            return false;
+
+        Color wireColor = sb.FitReport.Verdict switch
+        {
+            ShapeFitVerdict.Blocked => ShapeGhostBlockedColor,
+            ShapeFitVerdict.Caution => ShapeGhostAmberColor,
+            _ => sb.Spec.Kind == EditorShapeKind.CutOpening ? ShapeGhostCyanColor : ShapeGhostAmberColor,
+        };
+        Color fillColor = new(wireColor.R, wireColor.G, wireColor.B, 0.14f);
+        bool drew = false;
+
+        IReadOnlyList<NVec3[][]> brushWindings = sb.PreviewWindings;
+        for (int b = 0; b < brushWindings.Count; b++)
+        {
+            NVec3[][] windings = brushWindings[b];
+            for (int f = 0; f < windings.Length; f++)
+            {
+                NVec3[] w = windings[f];
+                if (w.Length < 3)
+                    continue;
+                Vector3[] pts = ToGodot(w, NVec3.Zero);
+                DrawLoop(pts, wireColor);
+                FillPolygon(pts, fillColor);
+                drew = true;
+            }
+        }
+
+        // For CutOpening, also highlight the carved cutout volume distinctly from the frame brushes.
+        if (sb.PreviewCutterWindings is { Length: > 0 } cutterWindings)
+        {
+            Color cutFill = new(ShapeGhostCutoutColor.R, ShapeGhostCutoutColor.G, ShapeGhostCutoutColor.B, 0.10f);
+            for (int f = 0; f < cutterWindings.Length; f++)
+            {
+                NVec3[] w = cutterWindings[f];
+                if (w.Length < 3)
+                    continue;
+                Vector3[] pts = ToGodot(w, NVec3.Zero);
+                DrawLoop(pts, ShapeGhostCutoutColor);
+                FillPolygon(pts, cutFill);
+                drew = true;
+            }
+        }
+
+        // Subtle cyan footprint accent + direction arrow for oriented shapes so facing reads immediately.
+        NVec3 min = sb.Spec.NormalizedMin;
+        NVec3 max = sb.Spec.NormalizedMax;
+        if (sb.Spec.Kind is EditorShapeKind.Ramp or EditorShapeKind.StraightStairs
+            or EditorShapeKind.Arch or EditorShapeKind.CutOpening)
+        {
+            NVec3 dirVec = sb.Spec.NormalizedDirection switch
+            {
+                0 => new NVec3(1f, 0f, 0f),
+                1 => new NVec3(0f, 1f, 0f),
+                2 => new NVec3(-1f, 0f, 0f),
+                _ => new NVec3(0f, -1f, 0f),
+            };
+            NVec3 baseCenter = new((min.X + max.X) * 0.5f, (min.Y + max.Y) * 0.5f, min.Z + 1f);
+            float arrowLen = Math.Clamp(MathF.Min(max.X - min.X, max.Y - min.Y) * 0.45f, 16f, 64f);
+            DrawArrow(baseCenter, dirVec, arrowLen, ShapeGhostCyanColor);
+            drew = true;
         }
 
         return drew;

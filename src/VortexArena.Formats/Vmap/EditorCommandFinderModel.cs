@@ -254,6 +254,17 @@ public static class EditorCommandFinderModel
 
         // ---- Create ----
         Add("create.brush", "Create New Brush", "Create", "Spawn a new solid brush at the crosshair.", "editor_brush_create", EditorIconId.ToolBrush, "new block box add");
+        Add("shape.builder", "Open Shape Builder", "Shape", "Open the interactive Shape Builder card with live preview and player fit checks.", "editor_shape", EditorIconId.ToolBrush, "shape builder parametric generator primitive");
+        Add("shape.box", "Shape: Box", "Shape", "Build a parametric axis-aligned box brush.", "editor_shape box", EditorIconId.ToolBrush, "shape cube block primitive");
+        Add("shape.ramp", "Shape: Ramp", "Shape", "Build a sloped wedge ramp with live walkability angle check.", "editor_shape ramp", EditorIconId.ToolBrush, "shape wedge slope incline");
+        Add("shape.cylinder", "Shape: Cylinder / Prism", "Shape", "Build a multi-sided prism or cylindrical column (3–32 sides).", "editor_shape cylinder", EditorIconId.ToolBrush, "shape cylinder prism pillar column");
+        Add("shape.cone", "Shape: Cone / Pyramid", "Shape", "Build a pyramid, cone, or truncated frustum (3–32 sides).", "editor_shape cone", EditorIconId.ToolBrush, "shape cone pyramid frustum spire");
+        Add("shape.sphere", "Shape: Sphere", "Shape", "Build a faceted convex sphere from latitude lathe bands.", "editor_shape sphere", EditorIconId.ToolBrush, "shape sphere ball dome");
+        Add("shape.arch", "Shape: Arch", "Shape", "Build a segmented archway with opening width, height, and clearance check.", "editor_shape arch", EditorIconId.ToolPatch, "shape arch archway portal span");
+        Add("shape.straight_stairs", "Shape: Straight Stairs", "Shape", "Build straight multi-brush steps with automatic 31u step-height walkability check.", "editor_shape straight_stairs", EditorIconId.WorkspaceBlocks, "shape stairs steps flight staircase");
+        Add("shape.spiral_stairs", "Shape: Spiral Stairs", "Shape", "Build spiraling wedge steps around an optional center pillar.", "editor_shape spiral_stairs", EditorIconId.WorkspaceBlocks, "shape spiral stairs helical steps");
+        Add("shape.hollow_room", "Shape: Hollow Room", "Shape", "Build a 6-slab non-overlapping hollow room with exact interior or exterior bounds.", "editor_shape hollow_room", EditorIconId.WorkspaceBlocks, "shape hollow room shell box chamber");
+        Add("shape.cut_opening", "Shape: Cut Doorway / Window", "Shape", "Carve a doorway or window through intersecting walls with an optional 3- or 4-sided frame.", "editor_shape cut_opening", EditorIconId.ToolClip, "shape cut opening doorway window frame carve");
         Add("create.entity", "Place Entity Palette", "Create", "Open the entity palette to place spawns, items, or triggers.", "editor_entity palette", EditorIconId.ToolEntity, "spawn pickup trigger");
         Add("create.entity_keys", "Entity Properties", "Create", "Inspect and edit keys and spawnflags on the selected entity.", "editor_entity keys", EditorIconId.ActionSettings, "inspector keyvalue");
         Add("create.entity_dissolve", "Dissolve Brush Entity", "Create", "Return a brush entity's geometry back to worldspawn.", "editor_entity dissolve", EditorIconId.ToolBrush, "worldspawn ungroup");

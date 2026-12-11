@@ -82,6 +82,7 @@ public sealed partial class EditorHudShell : CanvasLayer
     private EditorTopBar _topBar = null!;
     private EditorStatusBar _statusBar = null!;
     private EditorInspectorPanel _inspector = null!;
+    private EditorShapeBuilderCard _shapeBuilderCard = null!;
     private EditorCrosshairLabel _crosshairLabel = null!;
     private EditorHintStrip _hintStrip = null!;
     private EditorSettingsDialog _settingsDialog = null!;
@@ -107,6 +108,8 @@ public sealed partial class EditorHudShell : CanvasLayer
     private Action? _focusSelectionCallback;
     private Func<Vmap.EditorController?>? _controllerProvider;
     private Action<System.Numerics.Vector3, System.Numerics.Vector3>? _flyToCallback;
+    private Action? _shapeBuilderCommitCallback;
+    private Action? _shapeBuilderCancelCallback;
     private EditorWorkspace _activeEditWorkspace = EditorWorkspaceInfo.DefaultWorkspace;
     private bool _built;
     private bool _suppressCursorPill;
@@ -250,6 +253,16 @@ public sealed partial class EditorHudShell : CanvasLayer
         {
             EnsureBuilt();
             return _inspector;
+        }
+    }
+
+    /// <summary>Floating Shape Builder parameter card (backlog T11 &amp; T12, mockup 3-D).</summary>
+    public EditorShapeBuilderCard ShapeBuilderCard
+    {
+        get
+        {
+            EnsureBuilt();
+            return _shapeBuilderCard;
         }
     }
 
@@ -399,10 +412,35 @@ public sealed partial class EditorHudShell : CanvasLayer
         }
     }
 
-    /// <summary>True when a text-entry control inside the HUD shell (such as an Inspector or Find &amp; Replace field) holds focus.</summary>
+    /// <summary>Callback wired by the host to commit the active Shape Builder preview and refresh the world.</summary>
+    public Action? ShapeBuilderCommitCallback
+    {
+        get => _shapeBuilderCommitCallback;
+        set
+        {
+            _shapeBuilderCommitCallback = value;
+            if (_built)
+                _shapeBuilderCard.CommitRequested = value;
+        }
+    }
+
+    /// <summary>Callback wired by the host to cancel the active Shape Builder preview.</summary>
+    public Action? ShapeBuilderCancelCallback
+    {
+        get => _shapeBuilderCancelCallback;
+        set
+        {
+            _shapeBuilderCancelCallback = value;
+            if (_built)
+                _shapeBuilderCard.CancelRequested = value;
+        }
+    }
+
+    /// <summary>True when a text-entry control inside the HUD shell (such as an Inspector, Find &amp; Replace, or Shape Builder field) holds focus.</summary>
     public bool HasTextInputFocus =>
         _built && (_inspector.HasTextInputFocus
                    || _findReplaceDialog.HasTextInputFocus
+                   || _shapeBuilderCard.HasTextInputFocus
                    || (IsInsideTree()
                        && GetViewport()?.GuiGetFocusOwner() is LineEdit or TextEdit
                        && _root.IsAncestorOf(GetViewport()!.GuiGetFocusOwner()!)));
@@ -1064,6 +1102,7 @@ public sealed partial class EditorHudShell : CanvasLayer
             _crosshairLabel.Clear();
             _hintStrip.Clear();
             _inspector.Clear();
+            _shapeBuilderCard.Clear();
             _tourCard.SyncVisibility(shellActive: false, suppressed: true, pointerVisible: false);
             _hasCrosshairCacheKey = false;
             _hasInspectorCache = false;
@@ -1419,6 +1458,24 @@ public sealed partial class EditorHudShell : CanvasLayer
 
         EditorInspectorSnapshot snapshot = EditorInspectorModel.BuildSnapshot(doc, selection, defs);
         _inspector.Sync(in snapshot, doc, selection, defs, textureLock);
+    }
+
+    /// <summary>
+    /// Synchronize the T11/T12 Shape Builder card from <see cref="Vmap.EditorController.ShapeBuilder"/>.
+    /// Change-gated on <see cref="ShapeBuilderSession.Version"/> with zero per-frame <c>_Process</c> nodes.
+    /// </summary>
+    public void SyncShapeBuilder(Vmap.EditorController? controller)
+    {
+        EnsureBuilt();
+
+        if (!IsEditorSession || !IsEditing || _suppressCursorPill || !_hudPanelsVisible || IsAnyOverlayOpen
+            || controller is null)
+        {
+            _shapeBuilderCard.Clear();
+            return;
+        }
+
+        _shapeBuilderCard.Sync(controller.ShapeBuilder, _inspector.Visible);
     }
     /// <summary>Route the cursor-mode key (<c>Tab</c>) into <see cref="Cursor"/> while editing.</summary>
     public bool HandleTabKey(bool pressed)
@@ -1814,6 +1871,12 @@ public sealed partial class EditorHudShell : CanvasLayer
         _problemsPanel.IssueSelected += OnProblemIssueSelected;
         _problemsPanel.OpenChanged += open => _problemsPanelWantedOpen = open;
         AddPanel(_problemsPanel);
+
+        _shapeBuilderCard = new EditorShapeBuilderCard(_shapeBuilderCommitCallback, _shapeBuilderCancelCallback)
+        {
+            Name = "EditorShapeBuilderCard",
+        };
+        AddPanel(_shapeBuilderCard);
     }
 
     private void OnProblemIssueSelected(MapCheckIssue issue)

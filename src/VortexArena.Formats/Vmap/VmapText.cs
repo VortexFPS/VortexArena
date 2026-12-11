@@ -83,7 +83,14 @@ public static class VmapText
     // =============================================================================================
 
     /// <summary>Serialize a document to the text form.</summary>
-    public static string Write(VmapDocument doc)
+    public static string Write(VmapDocument doc) => Write(doc, includeBlendMaps: true);
+
+    /// <summary>
+    /// Serialize a document to the text form, optionally omitting the deflated <c>x</c>/<c>d</c> blend-map
+    /// blocks so <see cref="VmapBuildCache.ComputeDocumentHash"/> can hash canonical uncompressed blend payloads
+    /// in sorted id order without depending on platform zlib output bytes.
+    /// </summary>
+    internal static string Write(VmapDocument doc, bool includeBlendMaps)
     {
         ArgumentNullException.ThrowIfNull(doc);
 
@@ -122,7 +129,8 @@ public static class VmapText
         WriteBrushes(sb, doc, materials);
         WritePatches(sb, doc, materials);
         WriteEntities(sb, doc);
-        WriteBlendMaps(sb, doc);
+        if (includeBlendMaps)
+            WriteBlendMaps(sb, doc);
 
         return sb.ToString();
     }

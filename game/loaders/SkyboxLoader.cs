@@ -1,6 +1,7 @@
 using Godot;
 using VortexArena.Formats.Bsp;
 using VortexArena.Formats.Materials;
+using VortexArena.Formats.Vmap;
 
 namespace VortexArena.Game.Loaders;
 
@@ -41,6 +42,20 @@ public static class SkyboxLoader
         if (bsp is null || assets is null)
             return null;
         string name = ResolveSkyName(bsp, assets);
+        if (string.IsNullOrWhiteSpace(name))
+            return null;
+        return Build(name, assets);
+    }
+
+    /// <summary>
+    /// <see cref="VmapDocument"/> counterpart of <see cref="TryBuild(BspData?, AssetSystem?)"/>: resolves the
+    /// skybox from worldspawn keys or sky-flagged faces/patches and builds a Godot <see cref="Sky"/>.
+    /// </summary>
+    public static Sky? TryBuild(VmapDocument? doc, AssetSystem? assets)
+    {
+        if (doc is null || assets is null)
+            return null;
+        string name = SkyboxPaths.ResolveName(doc, assets.GetShader);
         if (string.IsNullOrWhiteSpace(name))
             return null;
         return Build(name, assets);

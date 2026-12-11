@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using VortexArena.Formats.Bsp;
+using VortexArena.Formats.Vmap;
 
 namespace VortexArena.Engine.Collision;
 
@@ -59,6 +60,24 @@ public static class MapEntityFilter
             if (ShouldKeepEntity(ent, gt))
                 continue;
             if (TryGetSubmodelIndex(ent, out int n))
+                dropped.Add(n);
+        }
+        return dropped;
+    }
+
+    /// <summary>
+    /// <see cref="VmapDocument"/> counterpart of <see cref="DroppedSubmodels(BspData, GametypeContext)"/>:
+    /// resolves which inline <c>"*N"</c> submodels belong to gametype-filtered brush entities in a <c>.vmap</c>.
+    /// </summary>
+    public static HashSet<int> DroppedSubmodels(VmapDocument doc, GametypeContext gt)
+    {
+        ArgumentNullException.ThrowIfNull(doc);
+        var dropped = new HashSet<int>();
+        foreach (VmapEntity ent in doc.Entities)
+        {
+            if (ShouldKeepEntity(ent.Fields, gt))
+                continue;
+            if (TryGetSubmodelIndex(ent.Fields, out int n))
                 dropped.Add(n);
         }
         return dropped;

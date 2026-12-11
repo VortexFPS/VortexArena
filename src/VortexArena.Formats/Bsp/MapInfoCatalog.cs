@@ -4,7 +4,9 @@ using System.Numerics;
 using VortexArena.Common.Menu;
 using VortexArena.Common.Services;
 using VortexArena.Formats.Vfs;
+using VmapDocument = VortexArena.Formats.Vmap.VmapDocument;
 using VmapEntity = VortexArena.Formats.Vmap.VmapEntity;
+using VmapPackage = VortexArena.Formats.Vmap.VmapPackage;
 
 namespace VortexArena.Formats.Bsp;
 
@@ -62,16 +64,51 @@ public sealed class MapInfoCatalog
     // _MapInfo_Generate and the gametype callbacks at Base 863cd3e84.
     private bool Generate(MapInfo info)
     {
-        string path = $"maps/{info.BspName}.bsp";
-        if (_vfs?.Exists(path) != true)
+        if (_vfs is null)
             return false;
 
-        bool hasArena = _q3Compat >= 2 && ReadArena(info);
+        string bspPath = $"maps/{info.BspName}.bsp";
+        string vmapPath = $"maps/{info.BspName}.vmap";
+        bool hasBsp = _vfs.Exists(bspPath);
+        bool hasVmap = !hasBsp && _vfs.Exists(vmapPath);
+        if (!hasBsp && !hasVmap)
+            return false;
+
+        bool hasArena = hasBsp && _q3Compat >= 2 && ReadArena(info);
         if (hasArena && _q3Compat == 3)
             return true;
 
         IReadOnlyList<IReadOnlyDictionary<string, string>> entities;
-        try { entities = BspMapSource.ReadEntities(_vfs, path); }
+        try
+        {
+            if (hasBsp)
+            {
+                entities = BspMapSource.ReadEntities(_vfs, bspPath);
+            }
+            else
+            {
+                VmapDocument doc = VmapPackage.Read(_vfs, vmapPath);
+                var list = new List<IReadOnlyDictionary<string, string>>(doc.Entities.Count);
+                foreach (VmapEntity e in doc.Entities)
+                {
+                    if (string.IsNullOrEmpty(e.ClassName) && !e.Fields.ContainsKey("classname"))
+                        continue;
+                    if (!string.IsNullOrEmpty(e.ClassName) && !e.Fields.ContainsKey("classname"))
+                    {
+                        var copy = new Dictionary<string, string>(e.Fields, StringComparer.OrdinalIgnoreCase)
+                        {
+                            ["classname"] = e.ClassName,
+                        };
+                        list.Add(copy);
+                    }
+                    else
+                    {
+                        list.Add(e.Fields);
+                    }
+                }
+                entities = list;
+            }
+        }
         catch (AssetParseException) { return hasArena; }
 
         bool foundWorldspawn = false;

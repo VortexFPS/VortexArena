@@ -1,6 +1,7 @@
 using System.Collections.Generic;
 using System.Globalization;
 using VortexArena.Formats.Bsp;
+using VortexArena.Formats.Vmap;
 using VortexArena.Common.Gameplay;
 using VortexArena.Engine.Collision;
 
@@ -28,6 +29,40 @@ public static class GameMapView
     {
         IReadOnlySet<int> dropped = MapEntityFilter.DroppedSubmodels(bsp, GametypeContext(bsp, gametype));
         return dropped.Count == 0 ? null : dropped;
+    }
+
+    /// <summary>
+    /// <see cref="VmapDocument"/> counterpart of <see cref="ComputeDroppedSubmodels(BspData, string)"/>:
+    /// resolves which inline <c>"*N"</c> brush entities <paramref name="gametype"/> drops so render and
+    /// collision agree on <c>.vmap</c> maps just as they do on compiled <c>.bsp</c> maps.
+    /// </summary>
+    public static IReadOnlySet<int>? ComputeDroppedSubmodels(VmapDocument doc, string gametype)
+    {
+        IReadOnlySet<int> dropped = MapEntityFilter.DroppedSubmodels(doc, GametypeContext(doc, gametype));
+        return dropped.Count == 0 ? null : dropped;
+    }
+
+    public static MapEntityFilter.GametypeContext GametypeContext(VmapDocument doc, string gametype)
+    {
+        string shortName = string.IsNullOrWhiteSpace(gametype) ? "dm" : gametype.Trim();
+        GameType? gt = GameTypes.ByName(shortName);
+        bool teamplay = gt?.TeamGame ?? false;
+
+        bool haveTeamSpawns = false;
+        foreach (VmapEntity ent in doc.Entities)
+        {
+            if (string.IsNullOrEmpty(ent.ClassName)
+                || !ent.ClassName.StartsWith("info_player_", System.StringComparison.Ordinal))
+                continue;
+            if (ent.Fields.TryGetValue("team", out string? tm) && float.TryParse(tm,
+                    NumberStyles.Float, CultureInfo.InvariantCulture, out float tv) && tv != 0f)
+            {
+                haveTeamSpawns = true;
+                break;
+            }
+        }
+
+        return new MapEntityFilter.GametypeContext(shortName, teamplay, haveTeamSpawns);
     }
 
     public static MapEntityFilter.GametypeContext GametypeContext(BspData bsp, string gametype, bool embedded = false)

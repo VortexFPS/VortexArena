@@ -38,23 +38,10 @@ public static class MapList
 
     internal static IReadOnlyList<string> Installed(VortexArena.Formats.Vfs.VirtualFileSystem? vfs)
     {
-        var found = new SortedSet<string>(StringComparer.OrdinalIgnoreCase);
-
-        // The mounted content VFS is the ONE source: every installed map, from the shipped packs and from the
-        // player's own gamedir alike, packed or loose. (It used to also scan a couple of directories with
-        // DirAccess for stray .bsp files. That listed maps the game could not then load — the directories were
-        // never mounted, so the host resolved maps/<name>.bsp to nothing and came up on an empty world — and it
-        // could not see inside a .pk3 at all, which is the form a map is actually distributed in.)
-        if (vfs is not null)
-        {
-            foreach (string vpath in vfs.Find("maps/", "bsp"))
-            {
-                if (InstalledMaps.BspName(vpath) is { } name)
-                    found.Add(name);
-            }
-        }
-
-        return new List<string>(found);
+        // The mounted content VFS is the ONE source: every installed map (.bsp and .vmap alike), from the
+        // shipped packs and from the player's own gamedir, packed or loose, sorted and de-duplicated so a map
+        // carrying both a .bsp and a .vmap appears once.
+        return VortexArena.Formats.Vmap.VmapMapSource.DiscoverInstalledMaps(vfs);
     }
 
     /// <summary>

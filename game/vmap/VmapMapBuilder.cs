@@ -27,6 +27,9 @@ public static class VmapMapBuilder
     /// </summary>
     public const float CellSize = 1024f;
 
+    /// <summary>Node name used when attaching a Tier 2 baked <see cref="OccluderInstance3D"/>.</summary>
+    public const string BakedOccluderNodeName = "BakedOccluder";
+
     /// <summary>
     /// Build the render tree: a root <see cref="Node3D"/> with one <see cref="MeshInstance3D"/> per occupied
     /// spatial cell, each holding one mesh surface per material present in that cell.
@@ -42,8 +45,23 @@ public static class VmapMapBuilder
     /// fullbright path stays because it is the only thing that is never wrong while geometry is in motion,
     /// and because a map whose lights did not survive compilation has nothing to light it with.
     /// </param>
+    /// <param name="cacheDir">
+    /// Optional P6 build-cache directory (<see cref="VmapBuildCache.CacheDirFor"/>). When supplied, Tier 1
+    /// triangulated surfaces are loaded from <c>derived.vcache</c> on a hash+options hit and rebuilt + saved
+    /// silently on a miss.
+    /// </param>
+    /// <param name="bakedCache">
+    /// Optional validated Tier 2 baked cache (<see cref="VmapBuildCache.TryLoadBaked"/>). When present and
+    /// carrying a valid <see cref="VmapBakedCache.OccludersBlob"/> blob, attaches an
+    /// <see cref="OccluderInstance3D"/> child to the built world root.
+    /// </param>
+    /// <param name="documentHash">
+    /// Optional precomputed canonical document SHA-256 (computed on load before runtime submodel assignment).
+    /// When null/empty and <paramref name="cacheDir"/> is set, computed via
+    /// <see cref="VmapBuildCache.ComputeDocumentHash"/>.
+    /// </param>
     public static Node3D BuildMap(VmapDocument doc, AssetSystem assets, VmapSurfaceOptions? options = null,
-        bool lit = false)
+        bool lit = false, string? cacheDir = null, VmapBakedCache? bakedCache = null, string? documentHash = null)
     {
         Lit = lit;
         ArgumentNullException.ThrowIfNull(doc);
@@ -57,7 +75,23 @@ public static class VmapMapBuilder
             : VmapBlendAtlas.DefaultPageSize;
         if (doc.BlendMaps.Count > 0 || _blendPages.Count > 0)
             UploadBlendAtlas(doc, blendPageSize);
-        IReadOnlyList<VmapSurface> surfaces = VmapGeometryBuilder.BuildSurfaces(doc, options);
+
+        IReadOnlyList<VmapSurface> surfaces;
+        if (!string.IsNullOrEmpty(cacheDir))
+        {
+            string effectiveHash = string.IsNullOrEmpty(documentHash)
+                ? VmapBuildCache.ComputeDocumentHash(doc)
+                : documentHash;
+            surfaces = VmapBuildCache.GetOrBuildSurfaces(doc, options, cacheDir, effectiveHash, out bool cacheHit);
+            string mapLabel = string.IsNullOrEmpty(doc.Manifest.Name) ? "<unnamed>" : doc.Manifest.Name;
+            VortexArena.Common.Diagnostics.Log.Info(
+                $"[VmapBuildCache] '{mapLabel}' derived cache {(cacheHit ? "HIT" : "MISS (rebuilt & saved)")}: " +
+                $"{surfaces.Count} surface(s)");
+        }
+        else
+        {
+            surfaces = VmapGeometryBuilder.BuildSurfaces(doc, options);
+        }
 
         // Bucket every triangle into its spatial cell, keyed by cell then full material-stack key.
         var cells = new Dictionary<(int X, int Y, int Z), Dictionary<string, CellSurface>>();
@@ -186,7 +220,34 @@ public static class VmapMapBuilder
         else
             portalRoot.QueueFree();
 
+        if (bakedCache is not null && bakedCache.TryGetBlob(VmapBakedCache.OccludersBlob, out byte[]? occluderBlob))
+            TryAttachBakedOccluder(root, occluderBlob, doc.Manifest.Name);
+
         return root;
+    }
+
+    private static void TryAttachBakedOccluder(Node3D root, byte[] occluderBlob, string mapName)
+    {
+        if (!VmapBuildCache.TryDecodeOccluderBlob(occluderBlob, out NVec3[] quakeVerts, out int[] indices))
+        {
+            VortexArena.Common.Diagnostics.Log.Warn(
+                $"[VmapMapBuilder] '{mapName}' baked occluder blob is corrupt — running without occlusion culling.");
+            return;
+        }
+
+        var godotVerts = new Vector3[quakeVerts.Length];
+        for (int i = 0; i < quakeVerts.Length; i++)
+            godotVerts[i] = Coords.ToGodot(quakeVerts[i]);
+
+        var occluder = new ArrayOccluder3D();
+        occluder.SetArrays(godotVerts, indices);
+        root.AddChild(new OccluderInstance3D
+        {
+            Name = BakedOccluderNodeName,
+            Occluder = occluder,
+        });
+        VortexArena.Common.Diagnostics.Log.Info(
+            $"[VmapMapBuilder] '{mapName}' attached baked occluder ({godotVerts.Length} verts / {indices.Length / 3} tris)");
     }
 
     /// <summary>

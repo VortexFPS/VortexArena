@@ -453,6 +453,7 @@ public sealed partial class EditorHudShell : CanvasLayer
             _flyToCallback = value;
             if (_built)
                 _findReplaceDialog.FlyToCallback = value;
+                _radiantWorkspace.FlyToCallback = value;
         }
     }
 
@@ -498,6 +499,7 @@ public sealed partial class EditorHudShell : CanvasLayer
                    || _findReplaceDialog.HasTextInputFocus
                    || _browserDialog.HasTextInputFocus
                    || _shapeBuilderCard.HasTextInputFocus
+                   || _radiantWorkspace.HasTextInputFocus
                    || (IsInsideTree()
                        && GetViewport()?.GuiGetFocusOwner() is LineEdit or TextEdit
                        && _root.IsAncestorOf(GetViewport()!.GuiGetFocusOwner()!)));
@@ -1930,6 +1932,9 @@ public sealed partial class EditorHudShell : CanvasLayer
         {
             ControllerProvider = _controllerProvider,
             CommitOpSink = DispatchInspectorOp,
+            CommandSink = DispatchCommand,
+            FlyToCallback = _flyToCallback,
+            Thumbnails = _browserDialog?.Thumbnails,
         };
         _radiantWorkspace.ApplyHudScale(_hudScale);
         _root.AddChild(_radiantWorkspace);

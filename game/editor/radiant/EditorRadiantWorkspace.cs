@@ -179,6 +179,7 @@ public sealed partial class EditorRadiantWorkspace : Control
 
         ApplyChrome();
         ApplyStatusDisplay(RadiantActionStatus.Idle);
+        InitDockedPanels();
     }
 
     /// <summary>Shared Godot-free 2D NetRadiant interaction controller.</summary>
@@ -214,6 +215,7 @@ public sealed partial class EditorRadiantWorkspace : Control
             _commitOpSink = value;
             for (int i = 0; i < Layout.OrthoPanes.Count; i++)
                 Layout.OrthoPanes[i].CommitOpSink = value;
+            ForwardDockedCommitSink(value);
         }
     }
 
@@ -271,12 +273,14 @@ public sealed partial class EditorRadiantWorkspace : Control
         _hudScale = clamped;
         ApplyChrome();
         Layout.ApplyHudScale(_hudScale);
+        ApplyDockedPanelsScale(_hudScale);
     }
 
     public void RefreshChrome()
     {
         ApplyChrome();
         Layout.QueueRedrawAll();
+        RefreshDockedPanelsChrome();
     }
 
     public void SetInteractive(bool interactive)
@@ -493,6 +497,8 @@ public sealed partial class EditorRadiantWorkspace : Control
             _lastRmbFlying = rmbFlying;
             Layout.ApplyViewState(in nextViewState, rmbFlying);
         }
+
+        SyncDockedPanels(controller, cvars);
     }
 
     private void OnLayoutPresetChanged(RadiantLayoutPreset preset)
@@ -508,6 +514,10 @@ public sealed partial class EditorRadiantWorkspace : Control
     private void OnStatusChanged(RadiantActionStatus status)
     {
         ApplyStatusDisplay(status);
+        if (status.IsRefusal)
+            _radiantStatusBar?.SetRefusal(status.Message);
+        else
+            _radiantStatusBar?.ClearRefusal();
         StatusChanged?.Invoke(status);
     }
 

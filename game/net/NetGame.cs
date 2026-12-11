@@ -7596,6 +7596,7 @@ public sealed partial class NetGame : Node3D
             Editor.Hud.EditorBrowserDialog editorDialog = _editorHudShell.BrowserDialog;
             editorDialog.IsEditorSession = IsEditorGametype;
             editorDialog.Thumbnails ??= EditorThumbnails();
+            _editorHudShell.RadiantWorkspace.Thumbnails ??= EditorThumbnails();
 
             // Leaving EDIT must not strand a modal dialog holding the cursor, same as the context menu.
             if (editorDialog.IsOpen && !(IsEditorGametype && (_client?.IsObserving ?? false)))

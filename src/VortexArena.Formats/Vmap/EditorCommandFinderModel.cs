@@ -344,6 +344,13 @@ public static class EditorCommandFinderModel
         Add("blocks.convert", "Convert Blocks to Brushes", "Blocks", "Merge blocks into minimal convex map brushes in one undo step.", "editor_block_convert", EditorIconId.ToolBrush, "blocks convert brushes merge k7");
         Add("blocks.save_build", "Save Build Stamp (.vbuild)", "Blocks", "Save the recent fill box or block build as a reusable .vbuild stamp.", "editor_block_save_build custom_build", EditorIconId.ActionSave, "blocks save build stamp prefab vbuild");
 
+        // ---- Decorate Workspace (D10, D15, D16, D3, D21) ----
+        Add("decor.open", "Open Decorate Workspace", "Decorate", "Switch to the procedural Decorate workspace (Steps 1–4: Understand, Style, Refine, Finish).", "editor_decorate", EditorIconId.WorkspaceDecorate, "decorate style theme understand refine finish f8");
+        Add("decor.style_editor", "Open Style Editor (Make Your Own Style)", "Decorate", "Clone or create a custom .vtheme procedural decoration style pack with live preview.", "editor_style_editor", EditorIconId.ModeCreate, "decorate style theme editor custom vtheme make your own d21");
+        Add("decor.reroll", "Decorate: Re-roll Style Seed", "Decorate", "Try a fresh deterministic seed roll for the active decoration style or selected room.", "editor_decor_reroll", EditorIconId.WorkspaceDecorate, "decorate roll seed shuffle r");
+        Add("decor.compare", "Decorate: Compare Original Map", "Decorate", "Compare the decorated view against the original undecorated map geometry.", "editor_decor_compare", EditorIconId.ActionShowAll, "decorate compare original before after split c v");
+        Add("decor.pin", "Decorate: Pin Selected Piece", "Decorate", "Pin or unpin the selected decoration piece so it survives seed re-rolls and style switches.", "editor_decor_pin", EditorIconId.ActionSnap, "decorate pin lock piece p");
+
         // ---- Map & Playtest ----
         Add("map.check", "Check Map Problems", "Map", "Run the live map checker and toggle the clickable Problems panel.", "editor_check_map", EditorIconId.StatusWarning, "problems checker leaks spawns steps doorways lights jumppads");
         Add("map.save", "Save Map", "Map", "Save the current .vmap document to disk.", "editor_save", EditorIconId.ActionSave, "write disk ctrl+s");

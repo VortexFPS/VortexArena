@@ -6,6 +6,7 @@ using VortexArena.Common.Diagnostics;
 using VortexArena.Common.Services;
 using VortexArena.Engine.Simulation;
 using VortexArena.Formats.Vmap;
+using VortexArena.Game.Decor;
 using VortexArena.Game.Editor.Blocks;
 using VortexArena.Game.Editor.Radiant;
 
@@ -78,6 +79,7 @@ public sealed partial class EditorHudShell : CanvasLayer
         EditorWorkspace.Blocks,
         EditorWorkspace.Fly,
         EditorWorkspace.Radiant,
+        EditorWorkspace.Decorate,
         EditorWorkspace.Play,
     };
 
@@ -85,6 +87,7 @@ public sealed partial class EditorHudShell : CanvasLayer
     private EditorGizmoOverlay _gizmoOverlay = null!;
     private EditorRadiantWorkspace _radiantWorkspace = null!;
     private EditorBlocksWorkspace _blocksWorkspace = null!;
+    private EditorDecorateWorkspace _decorateWorkspace = null!;
     private EditorTopBar _topBar = null!;
     private EditorStatusBar _statusBar = null!;
     private EditorInspectorPanel _inspector = null!;
@@ -200,6 +203,22 @@ public sealed partial class EditorHudShell : CanvasLayer
 
     /// <summary>True while the K5 Block Palette (<c>E</c>) modal is open.</summary>
     public bool IsBlocksPaletteOpen => _built && _blocksWorkspace is { IsPaletteOpen: true };
+
+    /// <summary>Decorate workspace container (backlog D10, D15, D16, D3, D21: Steps 1–4 + Style Editor).</summary>
+    public EditorDecorateWorkspace DecorateWorkspace
+    {
+        get
+        {
+            EnsureBuilt();
+            return _decorateWorkspace;
+        }
+    }
+
+    /// <summary>True while editing inside the Decorate workspace (<c>F8</c>).</summary>
+    public bool IsDecorateActive => IsEditorSession && IsEditing && ActiveWorkspace == EditorWorkspace.Decorate;
+
+    /// <summary>True while the D21 Style Editor panel inside Decorate is open.</summary>
+    public bool IsDecorateStyleEditorOpen => _built && _decorateWorkspace is { IsStyleEditorOpen: true };
 
     /// <summary>Stacked confirmation toast list (backlog H10).</summary>
     public EditorToastStack ToastStack
@@ -396,9 +415,9 @@ public sealed partial class EditorHudShell : CanvasLayer
     /// <summary>Latest cached <see cref="MapCheckIssue"/> list from <see cref="SyncMapChecker"/> (backlog T10).</summary>
     public IReadOnlyList<MapCheckIssue> CachedProblems => _cachedProblems;
 
-    /// <summary>True while any modal editor overlay (<see cref="ToolWheel"/>, <see cref="ContextMenu"/>, <see cref="CommandFinder"/>, <see cref="FindReplaceDialog"/>, <see cref="BrowserDialog"/>, or Blocks Palette) is open.</summary>
+    /// <summary>True while any modal editor overlay (<see cref="ToolWheel"/>, <see cref="ContextMenu"/>, <see cref="CommandFinder"/>, <see cref="FindReplaceDialog"/>, <see cref="BrowserDialog"/>, Blocks Palette, or Decorate Style Editor) is open.</summary>
     public bool IsAnyOverlayOpen
-        => _built && (_toolWheel.IsOpen || _contextMenu.IsOpen || _commandFinder.IsOpen || _findReplaceDialog.IsOpen || _browserDialog.IsOpen || _blocksWorkspace.IsPaletteOpen);
+        => _built && (_toolWheel.IsOpen || _contextMenu.IsOpen || _commandFinder.IsOpen || _findReplaceDialog.IsOpen || _browserDialog.IsOpen || _blocksWorkspace.IsPaletteOpen || _decorateWorkspace.IsStyleEditorOpen);
 
     /// <summary>Optional provider returning <c>(ActiveTool, ActiveMode, AlignGridSize)</c> for <c>editor_wheel</c>.</summary>
     public Func<(EditorTool Tool, ToolMode Mode, float AlignGridSize)>? ToolWheelStateProvider { get; set; }
@@ -427,6 +446,7 @@ public sealed partial class EditorHudShell : CanvasLayer
                 _commandFinder.CommandSink = DispatchCommand;
                 _browserDialog.CommandSink = DispatchCommand;
                 _blocksWorkspace.CommandSink = DispatchCommand;
+                _decorateWorkspace.CommandSink = DispatchCommand;
             }
         }
     }
@@ -446,6 +466,7 @@ public sealed partial class EditorHudShell : CanvasLayer
                 _inspector.ApplyOpSink = DispatchInspectorOp;
                 _findReplaceDialog.ApplyOpSink = DispatchInspectorOp;
                 _radiantWorkspace.CommitOpSink = DispatchInspectorOp;
+                _decorateWorkspace.ApplyOpSink = DispatchInspectorOp;
             }
         }
     }
@@ -473,8 +494,11 @@ public sealed partial class EditorHudShell : CanvasLayer
         {
             _flyToCallback = value;
             if (_built)
+            {
                 _findReplaceDialog.FlyToCallback = value;
                 _radiantWorkspace.FlyToCallback = value;
+                _decorateWorkspace.FlyToCallback = value;
+            }
         }
     }
 
@@ -522,6 +546,7 @@ public sealed partial class EditorHudShell : CanvasLayer
                    || _shapeBuilderCard.HasTextInputFocus
                    || _radiantWorkspace.HasTextInputFocus
                    || _blocksWorkspace.HasTextInputFocus
+                   || _decorateWorkspace.HasTextInputFocus
                    || (IsInsideTree()
                        && GetViewport()?.GuiGetFocusOwner() is LineEdit or TextEdit
                        && _root.IsAncestorOf(GetViewport()!.GuiGetFocusOwner()!)));
@@ -887,6 +912,81 @@ public sealed partial class EditorHudShell : CanvasLayer
 
             Log.Info("editor tour: replaying first-run tour");
         });
+
+        interp.RegisterCommand("editor_decorate", argv =>
+        {
+            EditorHudShell? shell = shellResolver();
+            if (shell is null || !shell.IsEditorSession)
+            {
+                Log.Info("editor_decorate: available only in the map editor");
+                return;
+            }
+
+            shell.SetWorkspace(EditorWorkspace.Decorate);
+            if (argv.Count > 1)
+                shell.DecorateWorkspace.TrySetStepFromToken(argv[1]);
+        });
+
+        interp.RegisterCommand("editor_style_editor", argv =>
+        {
+            EditorHudShell? shell = shellResolver();
+            if (shell is null || !shell.IsEditorSession || !shell.IsEditing)
+            {
+                Log.Info("editor_style_editor: available only while editing in the map editor");
+                return;
+            }
+
+            string verb = argv.Count > 1 ? argv[1].Trim().ToLowerInvariant() : "toggle";
+            if (verb is "close" or "hide" or "0" or "off")
+            {
+                shell.DecorateWorkspace.CloseStyleEditor();
+                return;
+            }
+
+            if (shell.ActiveWorkspace != EditorWorkspace.Decorate)
+                shell.SetWorkspace(EditorWorkspace.Decorate);
+
+            if (verb is "open" or "show" or "1" or "on")
+                shell.DecorateWorkspace.OpenStyleEditor();
+            else
+                shell.DecorateWorkspace.ToggleStyleEditor();
+
+            if (shell.DecorateWorkspace.IsStyleEditorOpen && !shell.PointerVisible)
+                shell.SetCursorFree(true);
+        });
+
+        interp.RegisterCommand("editor_decor_compare", argv =>
+        {
+            EditorHudShell? shell = shellResolver();
+            if (shell is null || !shell.IsDecorateActive)
+                return;
+
+            string verb = argv.Count > 1 ? argv[1].Trim().ToLowerInvariant() : "toggle";
+            if (verb is "split" or "wipe")
+                shell.DecorateWorkspace.ToggleSplitCompare();
+            else if (verb is "1" or "on" or "original")
+                shell.DecorateWorkspace.SetHoldCompareOriginal(true);
+            else if (verb is "0" or "off" or "decorated")
+                shell.DecorateWorkspace.SetHoldCompareOriginal(false);
+            else
+                shell.DecorateWorkspace.SetHoldCompareOriginal(!shell.DecorateWorkspace.State.HoldCompareOriginal);
+        });
+
+        interp.RegisterCommand("editor_decor_reroll", _ =>
+        {
+            EditorHudShell? shell = shellResolver();
+            if (shell is null || !shell.IsDecorateActive)
+                return;
+            shell.DecorateWorkspace.RerollActiveSeed();
+        });
+
+        interp.RegisterCommand("editor_decor_pin", _ =>
+        {
+            EditorHudShell? shell = shellResolver();
+            if (shell is null || !shell.IsDecorateActive)
+                return;
+            shell.DecorateWorkspace.TogglePinSelectedPiece();
+        });
     }
 
     public override void _Ready()
@@ -1067,6 +1167,9 @@ public sealed partial class EditorHudShell : CanvasLayer
         if (_built && _blocksWorkspace.Visible && _blocksWorkspace.IsPointOverInteractiveChrome(screenPos))
             return true;
 
+        if (_built && _decorateWorkspace.Visible && _decorateWorkspace.IsPointOverInteractiveChrome(screenPos))
+            return true;
+
         return false;
     }
 
@@ -1137,6 +1240,9 @@ public sealed partial class EditorHudShell : CanvasLayer
             _blocksWorkspace.ApplyHudScale(_hudScale);
             if (contrastChanged)
                 _blocksWorkspace.RefreshChrome();
+            _decorateWorkspace.ApplyHudScale(_hudScale);
+            if (contrastChanged)
+                _decorateWorkspace.RefreshChrome();
             _browserDialog.ApplyHudScale(_hudScale);
             for (int i = 0; i < _panels.Count; i++)
             {
@@ -1205,6 +1311,11 @@ public sealed partial class EditorHudShell : CanvasLayer
                 cvars: null,
                 camera: null,
                 overlaySuppressed: true);
+            _decorateWorkspace.Sync(
+                visible: false,
+                controller: null,
+                cvars: null,
+                camera: null);
             _crosshairLabel.Clear();
             _hintStrip.Clear();
             _inspector.Clear();
@@ -1513,6 +1624,15 @@ public sealed partial class EditorHudShell : CanvasLayer
             return true;
         }
 
+        if (_decorateWorkspace.IsStyleEditorOpen)
+        {
+            _decorateWorkspace.CloseStyleEditor();
+            return true;
+        }
+
+        if (IsDecorateActive && _decorateWorkspace.HandleEscape())
+            return true;
+
         if (IsBlocksActive && _controllerProvider?.Invoke() is { } blkEd && blkEd.CancelBlocksInteraction(this))
             return true;
 
@@ -1543,6 +1663,7 @@ public sealed partial class EditorHudShell : CanvasLayer
         if (_findReplaceDialog.IsOpen) _findReplaceDialog.Close();
         if (_browserDialog.IsOpen) _browserDialog.Close();
         if (_blocksWorkspace.IsPaletteOpen) _blocksWorkspace.ClosePalette();
+        if (_decorateWorkspace.IsStyleEditorOpen) _decorateWorkspace.CloseStyleEditor();
     }
 
     /// <summary>
@@ -1566,10 +1687,12 @@ public sealed partial class EditorHudShell : CanvasLayer
 
         _filterPanel.Sync(controller.Visibility, shellActive: true, hudPanelsVisible: _hudPanelsVisible);
 
-        if (IsRadiantActive || IsBlocksActive)
+        if (IsRadiantActive || IsBlocksActive || IsDecorateActive)
         {
             _inspector.Clear();
             _hasInspectorCache = false;
+            if (IsDecorateActive)
+                SyncDecorateWorkspace(controller, Menu.MenuState.Cvars, camera: null);
             return;
         }
 
@@ -1632,7 +1755,7 @@ public sealed partial class EditorHudShell : CanvasLayer
         EnsureBuilt();
 
         if (!IsEditorSession || !IsEditing || _suppressCursorPill || !_hudPanelsVisible || IsAnyOverlayOpen
-            || IsBlocksActive || controller is null)
+            || IsBlocksActive || IsDecorateActive || controller is null)
         {
             _shapeBuilderCard.Clear();
             return;
@@ -1679,7 +1802,7 @@ public sealed partial class EditorHudShell : CanvasLayer
     {
         EnsureBuilt();
 
-        if (!IsEditorSession || !IsEditing || controller is null || _suppressCursorPill || !_hudPanelsVisible || IsAnyOverlayOpen || IsRadiantActive || IsBlocksActive)
+        if (!IsEditorSession || !IsEditing || controller is null || _suppressCursorPill || !_hudPanelsVisible || IsAnyOverlayOpen || IsRadiantActive || IsBlocksActive || IsDecorateActive)
         {
             _crosshairLabel.Clear();
             _hintStrip.Clear();
@@ -1841,6 +1964,22 @@ public sealed partial class EditorHudShell : CanvasLayer
             overlaySuppressed: suppressed);
     }
 
+    /// <summary>
+    /// Incrementally synchronize the Phase 4 Decorate workspace (Steps 1–4 + D21 Style Editor) from the live
+    /// <see cref="Vmap.EditorController"/>, cvar store, and 3D camera. Zero <c>_Process</c> overhead.
+    /// </summary>
+    public void SyncDecorateWorkspace(Vmap.EditorController? controller, CvarService? cvars, Camera3D? camera)
+    {
+        EnsureBuilt();
+
+        bool show = IsDecorateActive && _hudPanelsVisible;
+        _decorateWorkspace.Sync(
+            visible: show,
+            controller: controller,
+            cvars: cvars,
+            camera: camera);
+    }
+
     /// <summary>Route Radiant-specific keys (2D clip commit Enter/Ctrl+Enter/Shift+Enter, Escape cancel) while Radiant is active.</summary>
     public bool HandleRadiantKey(InputEventKey key, Vmap.EditorController? controller)
         => _built && IsRadiantActive && _radiantWorkspace.HandleKey(key, controller);
@@ -1891,6 +2030,7 @@ public sealed partial class EditorHudShell : CanvasLayer
         {
             _radiantWorkspace.SetInteractive(clickable);
             _blocksWorkspace.SetInteractive(clickable);
+            _decorateWorkspace.SetInteractive(clickable);
         }
         for (int i = _panels.Count - 1; i >= 0; i--)
         {
@@ -1936,7 +2076,8 @@ public sealed partial class EditorHudShell : CanvasLayer
 
         bool radiant = IsRadiantActive;
         bool blocks = IsBlocksActive;
-        bool hideFlyChrome = radiant || blocks;
+        bool decorate = IsDecorateActive;
+        bool hideFlyChrome = radiant || blocks || decorate;
         for (int i = 0; i < _panels.Count; i++)
         {
             EditorHudPanel panel = _panels[i];
@@ -1979,6 +2120,10 @@ public sealed partial class EditorHudShell : CanvasLayer
 
         if (!blocks && _blocksWorkspace.IsPaletteOpen)
             _blocksWorkspace.ClosePalette();
+        if (!decorate)
+            _decorateWorkspace.Sync(visible: false, controller: null, cvars: null, camera: null);
+        else
+            _decorateWorkspace.Sync(visible: _hudPanelsVisible, controller: _controllerProvider?.Invoke(), cvars: Menu.MenuState.Cvars, camera: null);
 
         UpdateCursorBanner();
     }
@@ -2019,6 +2164,17 @@ public sealed partial class EditorHudShell : CanvasLayer
         _blocksWorkspace.ApplyHudScale(_hudScale);
         _blocksWorkspace.PaletteOpenChanged += _ => OnOverlayStateChanged();
         _root.AddChild(_blocksWorkspace);
+
+        _decorateWorkspace = new EditorDecorateWorkspace
+        {
+            CommandSink = DispatchCommand,
+            ApplyOpSink = DispatchInspectorOp,
+            FlyToCallback = _flyToCallback,
+            ToastCallback = (msg, tone) => ShowStatusToast(msg, tone),
+        };
+        _decorateWorkspace.ApplyHudScale(_hudScale);
+        _decorateWorkspace.StyleEditorOpenChanged += _ => OnOverlayStateChanged();
+        _root.AddChild(_decorateWorkspace);
 
         BuildDockedBars();
 

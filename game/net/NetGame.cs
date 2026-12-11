@@ -7334,16 +7334,31 @@ public sealed partial class NetGame : Node3D
             {
                 Vmap.EditorLightBake.ClearFinished();
                 Vmap.EditorLightBake.End();
-                GD.Print($"[EditorLighting] bake: {Vmap.EditorLightBake.RaysTraced:N0} rays in "
-                    + $"{Time.GetTicksMsec() - _bakeClock} ms (background)");
-                GD.Print($"[EditorLighting] encode range p99={Vmap.EditorLightBake.EncodeRange:F1}, "
-                    + $"filled {Vmap.EditorLightBake.FilledSamples:N0} black samples, "
-                    + $"{_pendingTraceCount:N0} occluders");
-                GD.Print($"[EditorLighting] samples {Vmap.EditorLightBake.CapturedUnique:N0} unique of "
-                    + $"{Vmap.EditorLightBake.CapturedOffered:N0} vertices "
-                    + $"({Vmap.EditorLightBake.CpuBudget:P0} cpu budget)");
-                _bakedShadowsStale = false;
-                Vmap.VmapMapBuilder.BeginRecolor();
+                if (Vmap.EditorLightBake.TakeFinishedAtlas() is { } bakedAtlas)
+                {
+                    _editorLightmapAtlas = bakedAtlas;
+                    _editorLightmapAtlasVersion++;
+                    _editorMapVersion = -1;
+                    _bakedShadowsStale = false;
+                    GD.Print($"[EditorLighting] lightmap atlas bake: {Vmap.EditorLightBake.RaysTraced:N0} rays in "
+                        + $"{Time.GetTicksMsec() - _bakeClock} ms "
+                        + $"({bakedAtlas.Charts.Count:N0} charts, {bakedAtlas.PageCount} pages @ {bakedAtlas.PageSize}px, "
+                        + $"luxel={bakedAtlas.LuxelSize:0.#}u, p99={bakedAtlas.EncodeRange:F1}, "
+                        + $"filled {Vmap.EditorLightBake.FilledSamples:N0} buried luxels)");
+                }
+                else
+                {
+                    GD.Print($"[EditorLighting] bake: {Vmap.EditorLightBake.RaysTraced:N0} rays in "
+                        + $"{Time.GetTicksMsec() - _bakeClock} ms (background)");
+                    GD.Print($"[EditorLighting] encode range p99={Vmap.EditorLightBake.EncodeRange:F1}, "
+                        + $"filled {Vmap.EditorLightBake.FilledSamples:N0} black samples, "
+                        + $"{_pendingTraceCount:N0} occluders");
+                    GD.Print($"[EditorLighting] samples {Vmap.EditorLightBake.CapturedUnique:N0} unique of "
+                        + $"{Vmap.EditorLightBake.CapturedOffered:N0} vertices "
+                        + $"({Vmap.EditorLightBake.CpuBudget:P0} cpu budget)");
+                    _bakedShadowsStale = false;
+                    Vmap.VmapMapBuilder.BeginRecolor();
+                }
             }
 
             if (_worldEnv is not null)
@@ -9949,6 +9964,7 @@ public sealed partial class NetGame : Node3D
             _editor.SetGametypeFilter(_gametype, _droppedSubmodels);
             Menu.MenuState.Interp?.RegisterCommand("editor_gametype", CmdEditorGametype);
             Menu.MenuState.Interp?.RegisterCommand("editor_rebake", CmdEditorRebake);
+            Menu.MenuState.Interp?.RegisterCommand("editor_bake_atlas", CmdEditorBakeAtlas);
             RegisterEditorCommands();
         }
         catch (Exception ex)
@@ -10003,6 +10019,14 @@ public sealed partial class NetGame : Node3D
                 _editorMapRoot = null;
                 _editorMapVersion = -1;
                 _lastEditorBlendVersion = -1;
+                _editorLightmapAtlas = null;
+                _editorLightmapAtlasVersion = 0;
+                _bakeAtlasNextBuild = false;
+                _atlasBakePending = false;
+                _pendingAtlas = null;
+                _pendingAtlasAlbedos = null;
+                _atlasLuxelOverride = 0f;
+                Vmap.VmapMapBuilder.UploadLightmapAtlas(null);
                 if (_editorLights is not null && GodotObject.IsInstanceValid(_editorLights))
                     _editorLights.QueueFree();
                 _editorLights = null;
@@ -10022,9 +10046,10 @@ public sealed partial class NetGame : Node3D
         // The gametype filter and the tool-brush toggle change what is drawn without touching the geometry
         // version, so both have to be part of the key or flipping them would leave the old world on screen.
         bool lit = Vmap.EditorLighting.Enabled(Menu.MenuState.Cvars);
+        bool wantAtlas = lit && Vmap.EditorLighting.LightmapAtlasEnabled(Menu.MenuState.Cvars);
         int viewKey = HashCode.Combine(
             _editor.GeometryVersion, _editor.GametypeFilter, _editor.IncludeToolBrushes,
-            _editor.CullOccludedFaces, lit, _editor.Visibility.Version);
+            _editor.CullOccludedFaces, lit, _editor.Visibility.Version, wantAtlas, _editorLightmapAtlasVersion);
         if (_editorMapVersion == viewKey)
         {
             if (_editor.BlendVersion == _lastEditorBlendVersion)
@@ -10045,11 +10070,28 @@ public sealed partial class NetGame : Node3D
         if (_editorMapRoot is not null && GodotObject.IsInstanceValid(_editorMapRoot))
             _editorMapRoot.QueueFree();
 
+        var surfaceOptions = new VmapSurfaceOptions
+        {
+            // Literally the same OBJECT the picker uses, so what you can click is what you can see —
+            // hide, isolate, region and group visibility all at once (backlog F8, F9).
+            HiddenSubmodels = _editor.PickIndex.HiddenSubmodels,
+            IncludeToolBrushes = _editor.IncludeToolBrushes,
+            Visibility = _editor.Visibility,
+            // Without this the editor draws the mapper's overlapping solids instead of the level's visible
+            // skin, and you end up looking at the inside of the masonry rather than at the room.
+            CullOccludedFaces = _editor.CullOccludedFaces,
+            PatchSubdivisions = (int)Math.Clamp(
+                CvarOr(Menu.MenuState.Cvars!, Vmap.EditorLighting.CvarPatchSubdiv, 8f), 2f, 24f),
+        };
+
         // Lights FIRST: when they are baked, the mesh builder needs them to compute vertex colours, so the
         // rig has to exist before the world it lights.
         if (_editorLights is not null && GodotObject.IsInstanceValid(_editorLights))
             _editorLights.QueueFree();
         _editorLights = null;
+        VmapLightmapAtlas? activeAtlas = wantAtlas && _editorLightmapAtlas is { HasLightmapPages: true }
+            ? _editorLightmapAtlas
+            : null;
         if (lit)
         {
             _editorLights = Vmap.EditorLighting.Build(_editor.Document!, _assets.Assets, Menu.MenuState.Cvars);
@@ -10059,6 +10101,66 @@ public sealed partial class NetGame : Node3D
                 bool shadowsWanted = Menu.MenuState.Cvars is not { } sc
                     || string.IsNullOrEmpty(sc.GetString(Vmap.EditorLighting.CvarBakeShadows))
                     || sc.GetFloat(Vmap.EditorLighting.CvarBakeShadows) != 0f;
+
+                if (wantAtlas)
+                {
+                    bool doAtlasBake = (_bakeAtlasNextBuild || _editorLightmapAtlas is null)
+                        && !Vmap.EditorLightBake.BakeRunning;
+                    _bakeAtlasNextBuild = false;
+                    if (doAtlasBake)
+                    {
+                        Vmap.EditorShadowTrace.PatchShadows =
+                            CvarOr(Menu.MenuState.Cvars!, Vmap.EditorLighting.CvarPatchShadows, 1f) != 0f;
+                        Vmap.EditorShadowTrace.PatchThickness = Math.Clamp(
+                            CvarOr(Menu.MenuState.Cvars!, Vmap.EditorLighting.CvarPatchThickness, 0.1f), 0.01f, 8f);
+                        Vmap.EditorShadowTrace.SurfaceBias = Math.Clamp(
+                            CvarOr(Menu.MenuState.Cvars!, Vmap.EditorLighting.CvarSampleOffset, 1f), 0.05f, 8f);
+                        bool atlasBounce = Menu.MenuState.Cvars is not { } atlasBc
+                            || string.IsNullOrEmpty(atlasBc.GetString(Vmap.EditorLighting.CvarBakeBounce))
+                            || atlasBc.GetFloat(Vmap.EditorLighting.CvarBakeBounce) != 0f;
+                        int atlasBounces = 8;
+                        if (Menu.MenuState.Cvars is { } atlasBn && !string.IsNullOrEmpty(atlasBn.GetString(Vmap.EditorLighting.CvarBakeBounces)))
+                            atlasBounces = (int)atlasBn.GetFloat(Vmap.EditorLighting.CvarBakeBounces);
+
+                        Vmap.EditorLightBake.RaysTraced = 0;
+                        Vmap.EditorLightBake.CpuBudget =
+                            CvarOr(Menu.MenuState.Cvars!, Vmap.EditorLighting.CvarBakeCpu, 0.75f);
+                        Vmap.EditorLightBake.DirtStrength =
+                            CvarOr(Menu.MenuState.Cvars!, Vmap.EditorLighting.CvarDirt, 0.8f);
+
+                        float luxelSize = _atlasLuxelOverride > 0f
+                            ? _atlasLuxelOverride
+                            : Vmap.EditorLighting.LightmapLuxelSize(Menu.MenuState.Cvars);
+                        _atlasLuxelOverride = 0f;
+
+                        _pendingAtlas = VmapLightmapAtlas.BuildCharts(_editor.Document!, surfaceOptions, luxelSize);
+                        _pendingAtlasAlbedos = CollectChartAlbedos(_editor.Document!, _pendingAtlas, _assets.Assets);
+                        _pendingTrace = shadowsWanted
+                            ? new Vmap.EditorShadowTrace(_editor.Document!,
+                                b2 => b2.SubmodelIndex == 0 || !_editor.PickIndex.HiddenSubmodels.Contains(b2.SubmodelIndex))
+                            : null;
+                        _pendingBounce = atlasBounce;
+                        _pendingBounces = atlasBounces;
+                        _atlasBakePending = true;
+                        _bakedShadowsStale = true;
+                    }
+
+                    if (activeAtlas is not null)
+                    {
+                        if (Vmap.EditorLightBake.CacheReady)
+                            Vmap.EditorLightBake.BeginCached();
+                        else
+                            Vmap.EditorLightBake.End();
+                        _editorLights.SuppressBakeLights();
+                    }
+                    else if (Vmap.EditorLightBake.CacheReady)
+                    {
+                        Vmap.EditorLightBake.BeginCached();
+                        _editorLights.SuppressBakeLights();
+                    }
+                    goto builtLights;
+                }
+
                 // A BAKE happens only when asked for — the first build of a session, or editor_rebake. Every
                 // other rebuild (every brush you drag) RESAMPLES the retained bake, which costs milliseconds
                 // and, more importantly, does not visibly downgrade the lighting mid-edit.
@@ -10117,23 +10219,24 @@ public sealed partial class NetGame : Node3D
         }
 
         builtLights:
-        _editorMapRoot = Vmap.VmapMapBuilder.BuildMap(_editor.Document!, _assets.Assets, new VmapSurfaceOptions
-        {
-            // Literally the same OBJECT the picker uses, so what you can click is what you can see —
-            // hide, isolate, region and group visibility all at once (backlog F8, F9).
-            HiddenSubmodels = _editor.PickIndex.HiddenSubmodels,
-            IncludeToolBrushes = _editor.IncludeToolBrushes,
-            Visibility = _editor.Visibility,
-            // Without this the editor draws the mapper's overlapping solids instead of the level's visible
-            // skin, and you end up looking at the inside of the masonry rather than at the room.
-            CullOccludedFaces = _editor.CullOccludedFaces,
-            PatchSubdivisions = (int)Math.Clamp(
-                CvarOr(Menu.MenuState.Cvars!, Vmap.EditorLighting.CvarPatchSubdiv, 8f), 2f, 24f),
-        }, lit);
-        if (_editorLights is { Baking: true })
+        _editorMapRoot = Vmap.VmapMapBuilder.BuildMap(_editor.Document!, _assets.Assets, surfaceOptions, lit, activeAtlas);
+        if (_editorLights is { Baking: true } && !_atlasBakePending)
             GD.Print($"[EditorLighting] bake: {Vmap.EditorLightBake.RaysTraced:N0} shadow rays in "
                 + $"{Time.GetTicksMsec() - _bakeClock} ms");
-        if (_bakePending)
+        if (_atlasBakePending)
+        {
+            _atlasBakePending = false;
+            _bakeClock = Time.GetTicksMsec();
+            _pendingTraceCount = _pendingTrace?.OccluderCount ?? 0;
+            Vmap.EditorLightBake.Begin(_editorLights!.BakeLights, _pendingTrace, _pendingBounce, _pendingBounces);
+            _pendingTrace = null;
+            VmapLightmapAtlas atlasToBake = _pendingAtlas!;
+            Dictionary<(int BrushId, int FaceIndex), Color>? albedos = _pendingAtlasAlbedos;
+            _pendingAtlas = null;
+            _pendingAtlasAlbedos = null;
+            _ = Vmap.EditorLightBake.RunBackgroundLightmapAtlas(atlasToBake, albedos);
+        }
+        else if (_bakePending)
         {
             _bakePending = false;
             Vmap.EditorLightBake.Deferred = false;
@@ -10179,9 +10282,72 @@ public sealed partial class NetGame : Node3D
             VortexArena.Common.Diagnostics.Log.Warn("editor_rebake: no editing session");
             return;
         }
+        if (Vmap.EditorLighting.LightmapAtlasEnabled(Menu.MenuState.Cvars))
+        {
+            Vmap.EditorLightBake.Cancel();
+            _bakeAtlasNextBuild = true;
+            _editorMapVersion = -1;
+            VortexArena.Common.Diagnostics.Log.Info("editor_rebake: recomputing lightmap atlas (traced shadows + dirt + bounce)...");
+            return;
+        }
         _bakeShadowsNextBuild = true;
         _editorMapVersion = -1;      // force the next RefreshEditorWorld to rebuild
         VortexArena.Common.Diagnostics.Log.Info("editor_rebake: recomputing lighting (traced shadows + dirt + bounce)...");
+    }
+
+    /// <summary>
+    /// <c>editor_bake_atlas [luxel_size]</c> (backlog P3): bake a per-face RGBA8 lightmap + deluxemap atlas
+    /// using <see cref="Vmap.EditorLightBake"/>'s q3map2 light model and display it via <c>UV2</c>.
+    /// </summary>
+    private void CmdEditorBakeAtlas(IReadOnlyList<string> args)
+    {
+        if (_editor is not { Active: true })
+        {
+            VortexArena.Common.Diagnostics.Log.Warn("editor_bake_atlas: no editing session");
+            return;
+        }
+
+        float luxelSize = Vmap.EditorLighting.LightmapLuxelSize(Menu.MenuState.Cvars);
+        if (args.Count >= 2
+            && float.TryParse(args[1], System.Globalization.NumberStyles.Float,
+                System.Globalization.CultureInfo.InvariantCulture, out float parsed)
+            && float.IsFinite(parsed)
+            && parsed > 0f)
+        {
+            luxelSize = Math.Clamp(parsed, 8f, 64f);
+            _atlasLuxelOverride = luxelSize;
+        }
+        else
+        {
+            _atlasLuxelOverride = 0f;
+        }
+
+        Menu.MenuState.Cvars?.Set(Vmap.EditorLighting.CvarLightmapAtlas, "1");
+        Vmap.EditorLightBake.Cancel();
+        _bakeAtlasNextBuild = true;
+        _editorMapVersion = -1;
+        VortexArena.Common.Diagnostics.Log.Info(
+            $"editor_bake_atlas: baking per-face lightmap + deluxemap atlas at {luxelSize:0.#}u luxels...");
+    }
+
+    private static Dictionary<(int BrushId, int FaceIndex), Color> CollectChartAlbedos(
+        VmapDocument doc, VmapLightmapAtlas atlas, AssetSystem assets)
+    {
+        var brushesById = new Dictionary<int, VmapBrush>(doc.Brushes.Count);
+        for (int i = 0; i < doc.Brushes.Count; i++)
+            brushesById[doc.Brushes[i].Id] = doc.Brushes[i];
+
+        var result = new Dictionary<(int BrushId, int FaceIndex), Color>(atlas.Charts.Count);
+        foreach ((int BrushId, int FaceIndex) key in atlas.Charts.Keys)
+        {
+            if (brushesById.TryGetValue(key.BrushId, out VmapBrush? brush)
+                && key.FaceIndex >= 0
+                && key.FaceIndex < brush.Faces.Count)
+            {
+                result[key] = Vmap.VmapMapBuilder.AverageAlbedo(assets, brush.Faces[key.FaceIndex].Material);
+            }
+        }
+        return result;
     }
 
     /// <summary>Seconds between autosaves. Zero disables them.</summary>
@@ -10231,6 +10397,15 @@ public sealed partial class NetGame : Node3D
 
     /// <summary>True when the next world build should trace shadows (first build, or after editor_rebake).</summary>
     private bool _bakeShadowsNextBuild = true;
+
+    /// <summary>Last completed lightmap atlas for the active editor session (backlog P3).</summary>
+    private VmapLightmapAtlas? _editorLightmapAtlas;
+    private int _editorLightmapAtlasVersion;
+    private bool _bakeAtlasNextBuild;
+    private bool _atlasBakePending;
+    private VmapLightmapAtlas? _pendingAtlas;
+    private Dictionary<(int BrushId, int FaceIndex), Color>? _pendingAtlasAlbedos;
+    private float _atlasLuxelOverride;
 
     /// <summary>
     /// Load the entity class descriptors from the game's own <c>scripts/entities.ent</c> (design doc §11.9):

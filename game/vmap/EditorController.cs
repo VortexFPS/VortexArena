@@ -581,6 +581,8 @@ public sealed partial class EditorController : Node3D
         c.Register(EditorLighting.CvarGlow, "0", CvarFlags.Save);
         c.Register(EditorLighting.CvarLuxel, "24", CvarFlags.Save);
         c.Register(EditorLighting.CvarDirt, "0.8", CvarFlags.Save);
+        c.Register(EditorLighting.CvarLightmapAtlas, "0", CvarFlags.Save);
+        c.Register(EditorLighting.CvarLightmapLuxel, "16", CvarFlags.Save);
     }
 
     /// <summary>

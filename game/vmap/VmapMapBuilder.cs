@@ -43,34 +43,58 @@ public static class VmapMapBuilder
     /// and because a map whose lights did not survive compilation has nothing to light it with.
     /// </param>
     public static Node3D BuildMap(VmapDocument doc, AssetSystem assets, VmapSurfaceOptions? options = null,
-        bool lit = false)
+        bool lit = false, VmapLightmapAtlas? lightmapAtlas = null)
     {
         Lit = lit;
         ArgumentNullException.ThrowIfNull(doc);
         ArgumentNullException.ThrowIfNull(assets);
 
-        options ??= new VmapSurfaceOptions { CullOccludedFaces = true };
+        VmapLightmapAtlas? requestedAtlas = lit ? (lightmapAtlas ?? options?.LightmapAtlas) : null;
+        VmapLightmapAtlas? activeAtlas = requestedAtlas is { IsEmpty: false, HasLightmapPages: true } ? requestedAtlas : null;
+        UploadLightmapAtlas(activeAtlas);
+
+        options ??= new VmapSurfaceOptions { CullOccludedFaces = true, LightmapAtlas = activeAtlas };
+        VmapSurfaceOptions surfaceOptions = ReferenceEquals(options.LightmapAtlas, activeAtlas)
+            ? options
+            : new VmapSurfaceOptions
+            {
+                IncludeSky = options.IncludeSky,
+                PatchSubdivisions = options.PatchSubdivisions,
+                HiddenSubmodels = options.HiddenSubmodels,
+                IncludeToolBrushes = options.IncludeToolBrushes,
+                CullOccludedFaces = options.CullOccludedFaces,
+                Visibility = options.Visibility,
+                BlendAtlasPageSize = options.BlendAtlasPageSize,
+                LightmapAtlas = activeAtlas,
+            };
 
         var root = new Node3D { Name = "VmapWorld" };
-        int blendPageSize = options.BlendAtlasPageSize > 0
-            ? options.BlendAtlasPageSize
+        int blendPageSize = surfaceOptions.BlendAtlasPageSize > 0
+            ? surfaceOptions.BlendAtlasPageSize
             : VmapBlendAtlas.DefaultPageSize;
         if (doc.BlendMaps.Count > 0 || _blendPages.Count > 0)
             UploadBlendAtlas(doc, blendPageSize);
-        IReadOnlyList<VmapSurface> surfaces = VmapGeometryBuilder.BuildSurfaces(doc, options);
+        IReadOnlyList<VmapSurface> surfaces = VmapGeometryBuilder.BuildSurfaces(doc, surfaceOptions);
 
         // Bucket every triangle into its spatial cell, keyed by cell then full material-stack key.
         var cells = new Dictionary<(int X, int Y, int Z), Dictionary<string, CellSurface>>();
         bool baked = EditorLightBake.Active;
         Func<VmapSurface, CellSurface> createCell = s =>
         {
-            var cell = new CellSurface(s.Material, s.StackKey, s.ExtraLayers, s.BlendAtlasPage);
-            if (baked)
+            var cell = new CellSurface(s.Material, s.StackKey, s.ExtraLayers, s.BlendAtlasPage, s.LightmapAtlasPage);
+            if (baked && s.LightmapAtlasPage < 0)
                 cell.AlbedoAverage = AverageAlbedo(assets, s.Material);
             return cell;
         };
         Action<CellSurface, VmapSurface, int, int, int> addTriangle = baked
-            ? AppendBakedTriangle
+            ? static (cell, s, i0, i1, i2) =>
+            {
+                // Atlas-lit surfaces sample crisp per-face luxels via UV2 and skip vertex grid subdivision.
+                if (cell.LightmapAtlasPage >= 0)
+                    cell.AddTriangle(s, i0, i1, i2);
+                else
+                    AppendBakedTriangle(cell, s, i0, i1, i2);
+            }
             : static (cell, s, i0, i1, i2) => cell.AddTriangle(s, i0, i1, i2);
 
         // Warpzone windows and their pocket decor are pulled OUT of the cell meshes into their own addressable
@@ -108,27 +132,34 @@ public static class VmapMapBuilder
         // ---- bake the vertex lighting ACROSS CORES -----------------------------------------------------
         // Every vertex is independent and the light/occluder indices are read-only, so this is the one place
         // in the build that parallelises perfectly — and it is where the shadow rays are spent.
+        // Atlas-lit cells already hold precomputed luxel textures and skip vertex baking.
         if (EditorLightBake.Active)
         {
             var bakeCells = new List<CellSurface>();
             foreach (Dictionary<string, CellSurface> byMat in cells.Values)
-                bakeCells.AddRange(byMat.Values);
-            bool wasResampled = EditorLightBake.Resampling || EditorLightBake.Deferred;
-            EditorLightBake.RunBudgeted(bakeCells.Count, i => bakeCells[i].BakeColors());
+            foreach (CellSurface cs in byMat.Values)
+                if (cs.LightmapAtlasPage < 0)
+                    bakeCells.Add(cs);
 
-            // Radiosity's shoot/gather, once: what the direct pass RECEIVED becomes virtual emitters, and a
-            // second pass adds their glow. This is what keeps traced shadows from being pitch black.
-            if (!EditorLightBake.Deferred && EditorLightBake.BounceActive && EditorLightBake.BuildBounceLights() > 0)
-                EditorLightBake.RunBudgeted(bakeCells.Count, i => bakeCells[i].AddBounceColors());
-
-            // Retain the finished light in world space so the next EDIT can resample it instead of paying
-            // for a bake. Only a real bake refills this — a resampled build must not overwrite its own source.
-            if (!wasResampled)
+            if (bakeCells.Count > 0)
             {
-                EditorLightBake.CacheReset();
-                foreach (CellSurface cs in bakeCells)
-                    for (int i = 0; i < cs.Positions.Count; i++)
-                        EditorLightBake.CacheStore(Coords.ToQuake(cs.Positions[i]), cs.Colors[i]);
+                bool wasResampled = EditorLightBake.Resampling || EditorLightBake.Deferred;
+                EditorLightBake.RunBudgeted(bakeCells.Count, i => bakeCells[i].BakeColors());
+
+                // Radiosity's shoot/gather, once: what the direct pass RECEIVED becomes virtual emitters, and a
+                // second pass adds their glow. This is what keeps traced shadows from being pitch black.
+                if (!EditorLightBake.Deferred && EditorLightBake.BounceActive && EditorLightBake.BuildBounceLights() > 0)
+                    EditorLightBake.RunBudgeted(bakeCells.Count, i => bakeCells[i].AddBounceColors());
+
+                // Retain the finished light in world space so the next EDIT can resample it instead of paying
+                // for a bake. Only a real bake refills this — a resampled build must not overwrite its own source.
+                if (!wasResampled)
+                {
+                    EditorLightBake.CacheReset();
+                    foreach (CellSurface cs in bakeCells)
+                        for (int i = 0; i < cs.Positions.Count; i++)
+                            EditorLightBake.CacheStore(Coords.ToQuake(cs.Positions[i]), cs.Colors[i]);
+                }
             }
         }
 
@@ -146,7 +177,8 @@ public static class VmapMapBuilder
                 if (cell.Indices.Count == 0)
                     continue;
                 cell.Pack(mesh);
-                materials.Add(LayeredMaterial(assets, cell.Material, cell.ExtraLayers, cell.StackKey, cell.BlendAtlasPage));
+                materials.Add(LayeredMaterial(
+                    assets, cell.Material, cell.ExtraLayers, cell.StackKey, cell.BlendAtlasPage, cell.LightmapAtlasPage));
                 packedCells.Add(cell);
             }
 
@@ -492,6 +524,8 @@ public static class VmapMapBuilder
         foreach (Dictionary<string, CellSurface> byMat in cells.Values)
         foreach (CellSurface cell in byMat.Values)
         {
+            if (cell.LightmapAtlasPage >= 0)
+                continue;
             for (int i = 0; i < cell.Positions.Count; i++)
             {
                 NVec3 n = Coords.ToQuake(cell.Normals[i]);
@@ -514,6 +548,8 @@ public static class VmapMapBuilder
         foreach (Dictionary<string, CellSurface> byMat in cells.Values)
         foreach (CellSurface cell in byMat.Values)
         {
+            if (cell.LightmapAtlasPage >= 0)
+                continue;
             float angle = 0f;
             if (assets.GetShader(cell.Material.Replace('\\', '/')) is { ShadeAngle: > 0f } sh)
                 angle = sh.ShadeAngle;
@@ -585,8 +621,16 @@ public static class VmapMapBuilder
 
             // A cell's mesh holds one surface per material, and surfaces are immutable — so the whole mesh
             // is repacked together and its materials reattached in the order they were built.
+            bool anyResampled = false;
             foreach (CellSurface cell in cells)
+            {
+                if (cell.LightmapAtlasPage >= 0 || cell.Colors.Count == 0)
+                    continue;
                 cell.ResampleColors();
+                anyResampled = true;
+            }
+            if (!anyResampled)
+                continue;
 
             mesh.ClearSurfaces();
             foreach (CellSurface cell in cells)
@@ -606,6 +650,109 @@ public static class VmapMapBuilder
     private static VmapBlendAtlas? _blendAtlas;
     private static readonly List<ImageTexture> _blendPages = new();
     private static byte[]? _blendScratch;
+
+    // ---- lightmap-atlas GPU textures (backlog P3) --------------------------------------------------
+    private static VmapLightmapAtlas? _activeLightmapAtlas;
+    private static readonly List<ImageTexture> _lightmapPages = new();
+    private static readonly List<ImageTexture> _deluxemapPages = new();
+    private static float _lightmapAtlasEncodeRange = EditorWorldShader.BakedColorRange;
+    private static int _lightmapAtlasGeneration;
+
+    /// <summary>
+    /// Upload a baked <see cref="VmapLightmapAtlas"/>'s RGBA8 lightmap and optional deluxemap pages into
+    /// GPU <see cref="ImageTexture"/> slots (backlog P3). Passing null or an unbaked atlas clears active
+    /// atlas bindings without disturbing cached vertex-baked materials.
+    /// </summary>
+    public static void UploadLightmapAtlas(VmapLightmapAtlas? atlas)
+    {
+        if (atlas is not { IsEmpty: false, HasLightmapPages: true })
+        {
+            _activeLightmapAtlas = null;
+            if (_lightmapPages.Count > 0 || _deluxemapPages.Count > 0)
+            {
+                _lightmapPages.Clear();
+                _deluxemapPages.Clear();
+                _lightmapAtlasGeneration++;
+                EditorMaterials.Clear();
+            }
+            return;
+        }
+
+        if (ReferenceEquals(_activeLightmapAtlas, atlas)
+            && _lightmapPages.Count == atlas.PageCount
+            && (!atlas.HasDeluxemapPages || _deluxemapPages.Count == atlas.PageCount)
+            && AllPagesValid(_lightmapPages, atlas.PageSize)
+            && (!atlas.HasDeluxemapPages || AllPagesValid(_deluxemapPages, atlas.PageSize)))
+        {
+            return;
+        }
+
+        _activeLightmapAtlas = atlas;
+        _lightmapAtlasEncodeRange = atlas.EncodeRange;
+
+        bool invalidated = UploadRgbaPages(atlas.LightmapPages, atlas.PageSize, _lightmapPages);
+        if (atlas.HasDeluxemapPages)
+        {
+            invalidated |= UploadRgbaPages(atlas.DeluxemapPages, atlas.PageSize, _deluxemapPages);
+        }
+        else if (_deluxemapPages.Count > 0)
+        {
+            _deluxemapPages.Clear();
+            invalidated = true;
+        }
+
+        _lightmapAtlasGeneration++;
+        if (invalidated)
+            EditorMaterials.Clear();
+    }
+
+    private static bool AllPagesValid(List<ImageTexture> pages, int pageSize)
+    {
+        for (int i = 0; i < pages.Count; i++)
+        {
+            ImageTexture tex = pages[i];
+            if (!GodotObject.IsInstanceValid(tex) || tex.GetWidth() != pageSize || tex.GetHeight() != pageSize)
+                return false;
+        }
+        return true;
+    }
+
+    private static bool UploadRgbaPages(IReadOnlyList<byte[]> srcPages, int pageSize, List<ImageTexture> dstPages)
+    {
+        bool invalidated = false;
+        for (int p = 0; p < srcPages.Count; p++)
+        {
+            using Image img = Image.CreateFromData(pageSize, pageSize, false, Image.Format.Rgba8, srcPages[p]);
+            if (p < dstPages.Count
+                && GodotObject.IsInstanceValid(dstPages[p])
+                && dstPages[p].GetWidth() == pageSize
+                && dstPages[p].GetHeight() == pageSize)
+            {
+                dstPages[p].Update(img);
+            }
+            else
+            {
+                ImageTexture tex = ImageTexture.CreateFromImage(img);
+                if (p < dstPages.Count)
+                {
+                    dstPages[p] = tex;
+                    invalidated = true;
+                }
+                else
+                {
+                    dstPages.Add(tex);
+                }
+            }
+        }
+
+        if (dstPages.Count > srcPages.Count)
+        {
+            dstPages.RemoveRange(srcPages.Count, dstPages.Count - srcPages.Count);
+            invalidated = true;
+        }
+
+        return invalidated;
+    }
 
     /// <summary>
     /// Build the blend atlas for <paramref name="doc"/> and upload every page into the live GPU
@@ -731,7 +878,7 @@ public static class VmapMapBuilder
     /// not grey. q3map2 does exactly this (per-texture reflectivity from the image average). Cached, because
     /// GetImage round-trips the GPU and one answer per shader is all a bake needs.
     /// </summary>
-    private static Color AverageAlbedo(AssetSystem assets, string shaderName)
+    internal static Color AverageAlbedo(AssetSystem assets, string shaderName)
     {
         if (_albedoAverages.TryGetValue(shaderName, out Color cached))
             return cached;
@@ -783,21 +930,31 @@ public static class VmapMapBuilder
     /// channel's RGBA mask. Unpainted or non-<see cref="VmapBlend.Vertex"/> layers stay on the unweighted F1b
     /// overlay path.
     /// </summary>
+    private static bool HasUploadedLightmapPage(int page)
+        => Lit && page >= 0 && page < _lightmapPages.Count && GodotObject.IsInstanceValid(_lightmapPages[page]);
+
+    private static string ModePrefixFor(int lightmapAtlasPage)
+        => HasUploadedLightmapPage(lightmapAtlasPage)
+            ? $"lmatlas:{_lightmapAtlasGeneration}:{lightmapAtlasPage}:"
+            : ModePrefix;
+
     private static Material LayeredMaterial(AssetSystem assets, VmapSurface surface)
-        => LayeredMaterial(assets, surface.Material, surface.ExtraLayers, surface.StackKey, surface.BlendAtlasPage);
+        => LayeredMaterial(assets, surface.Material, surface.ExtraLayers, surface.StackKey, surface.BlendAtlasPage, surface.LightmapAtlasPage);
 
     private static Material LayeredMaterial(
         AssetSystem assets,
         string baseMaterial,
         IReadOnlyList<VmapFaceLayer> extraLayers,
         string stackKey,
-        int blendAtlasPage = -1)
+        int blendAtlasPage = -1,
+        int lightmapAtlasPage = -1)
     {
-        Material baseMat = EditorMaterial(assets, baseMaterial);
+        Material baseMat = EditorMaterial(assets, baseMaterial, lightmapAtlasPage);
         if (extraLayers.Count == 0)
             return baseMat;
 
-        string cacheKey = ModePrefix + stackKey;
+        bool useLightmapAtlas = HasUploadedLightmapPage(lightmapAtlasPage);
+        string cacheKey = ModePrefixFor(lightmapAtlasPage) + stackKey;
         if (EditorMaterials.TryGetValue(cacheKey, out Material? cached) && GodotObject.IsInstanceValid(cached))
             return cached;
 
@@ -817,11 +974,11 @@ public static class VmapMapBuilder
                 && layer.Blend == VmapBlend.Vertex
                 && layer.WeightChannel is >= 0 and <= 3)
             {
-                pass = CreateBlendPassMaterial(assets, layer, _blendPages[blendAtlasPage]);
+                pass = CreateBlendPassMaterial(assets, layer, _blendPages[blendAtlasPage], lightmapAtlasPage);
             }
             else
             {
-                pass = (Material)EditorMaterial(assets, layer.Material).Duplicate();
+                pass = (Material)EditorMaterial(assets, layer.Material, lightmapAtlasPage).Duplicate();
                 if (pass is BaseMaterial3D pbr)
                 {
                     pbr.Transparency = BaseMaterial3D.TransparencyEnum.Alpha;
@@ -837,7 +994,9 @@ public static class VmapMapBuilder
                 }
                 else if (pass is ShaderMaterial sm)
                 {
-                    sm.Shader = EditorWorldShader.OverlayInstance(layer.Blend);
+                    sm.Shader = useLightmapAtlas
+                        ? EditorWorldShader.LightmapAtlasOverlayInstance(layer.Blend)
+                        : EditorWorldShader.OverlayInstance(layer.Blend);
                 }
             }
             tail.NextPass = pass;
@@ -849,14 +1008,17 @@ public static class VmapMapBuilder
     }
 
     private static ShaderMaterial CreateBlendPassMaterial(
-        AssetSystem assets, VmapFaceLayer layer, ImageTexture blendAtlas)
+        AssetSystem assets, VmapFaceLayer layer, ImageTexture blendAtlas, int lightmapAtlasPage = -1)
     {
+        bool useLightmapAtlas = HasUploadedLightmapPage(lightmapAtlasPage);
         bool baked = Lit && EditorLightBake.Active;
-        Shader shader = baked
-            ? EditorBlendShader.BakedInstance(layer.Blend)
-            : Lit
-                ? EditorBlendShader.LitInstance(layer.Blend)
-                : EditorBlendShader.FlatInstance(layer.Blend);
+        Shader shader = useLightmapAtlas
+            ? EditorBlendShader.LightmapAtlasInstance(layer.Blend)
+            : baked
+                ? EditorBlendShader.BakedInstance(layer.Blend)
+                : Lit
+                    ? EditorBlendShader.LitInstance(layer.Blend)
+                    : EditorBlendShader.FlatInstance(layer.Blend);
 
         AssetSystem.LightmapDiffuse diffuse = assets.ResolveLightmapDiffuse(layer.Material);
         Texture2D? albedo = diffuse.Texture ?? assets.LoadTexture(layer.Material);
@@ -874,6 +1036,17 @@ public static class VmapMapBuilder
         System.Numerics.Vector4 mask = VmapSurface.WeightChannelMask(layer.WeightChannel);
         mat.SetShaderParameter(EditorBlendShader.ChannelMaskParam,
             new Vector4(mask.X, mask.Y, mask.Z, mask.W));
+
+        if (useLightmapAtlas)
+        {
+            mat.SetShaderParameter(EditorBlendShader.LightmapTexParam, _lightmapPages[lightmapAtlasPage]);
+            bool hasDeluxe = lightmapAtlasPage < _deluxemapPages.Count
+                && GodotObject.IsInstanceValid(_deluxemapPages[lightmapAtlasPage]);
+            if (hasDeluxe)
+                mat.SetShaderParameter(EditorBlendShader.DeluxemapTexParam, _deluxemapPages[lightmapAtlasPage]);
+            mat.SetShaderParameter(EditorBlendShader.HasDeluxemapParam, hasDeluxe);
+            mat.SetShaderParameter(EditorBlendShader.AtlasEncodeRangeParam, _lightmapAtlasEncodeRange);
+        }
 
         if (Lit)
         {
@@ -898,7 +1071,7 @@ public static class VmapMapBuilder
     }
 
     /// <summary>
-    /// FULLBRIGHT, lit, or baked textured material for a single editor world shader.
+    /// FULLBRIGHT, lit, baked-vertex, or lightmap-atlas textured material for a single editor world shader.
     ///
     /// The truth document carries no lightmap UVs — lighting is baked data derived FROM geometry, and the
     /// geometry is what is being edited — so the game's normal lit materials resolve to unlit black here and
@@ -906,45 +1079,86 @@ public static class VmapMapBuilder
     /// same way Radiant does: draw the world fullbright. You lose the lighting, which is meaningless mid-edit
     /// anyway, and you can actually see what you are building.
     /// </summary>
-    private static Material EditorMaterial(AssetSystem assets, string shaderName)
+    private static Material EditorMaterial(AssetSystem assets, string shaderName, int lightmapAtlasPage = -1)
     {
-        string key = ModePrefix + shaderName;
+        bool useLightmapAtlas = HasUploadedLightmapPage(lightmapAtlasPage);
+        string key = ModePrefixFor(lightmapAtlasPage) + shaderName;
         if (EditorMaterials.TryGetValue(key, out Material? cached) && GodotObject.IsInstanceValid(cached))
             return cached;
 
         AssetSystem.LightmapDiffuse diffuse = assets.ResolveLightmapDiffuse(shaderName);
         Texture2D? albedo = diffuse.Texture ?? assets.LoadTexture(shaderName);
 
-        // Baked path: the precomputed light rides in the mesh's COLOR channel, so the surface needs a shader
+        // Lightmap-atlas path (backlog P3): smooth bilinear-filtered RGBA8 lightmap + deluxemap via UV2.
+        if (useLightmapAtlas)
+        {
+            var atlasMat = new ShaderMaterial { Shader = EditorWorldShader.LightmapAtlasInstance };
+            if (albedo is not null)
+                atlasMat.SetShaderParameter(EditorWorldShader.AlbedoTexParam, albedo);
+            atlasMat.SetShaderParameter(EditorWorldShader.AlbedoTintParam,
+                albedo is null ? new Vector3(0.55f, 0.55f, 0.58f) : Vector3.One);
+            atlasMat.SetShaderParameter(EditorWorldShader.UvScaleParam,
+                diffuse.UvScale.X != 0f && diffuse.UvScale.Y != 0f ? diffuse.UvScale : Vector2.One);
+            atlasMat.SetShaderParameter(EditorWorldShader.AlphaCutoffParam, diffuse.AlphaCutoff);
+
+            if (diffuse.Normal is not null)
+                atlasMat.SetShaderParameter(EditorWorldShader.NormalTexParam, diffuse.Normal);
+            atlasMat.SetShaderParameter(EditorWorldShader.NormalStrengthParam, diffuse.Normal is not null ? 1f : 0f);
+
+            float atlasEmit = SurfaceEmit(assets, shaderName);
+            if (diffuse.Glow is not null)
+            {
+                atlasMat.SetShaderParameter(EditorWorldShader.GlowTexParam, diffuse.Glow);
+                atlasMat.SetShaderParameter(EditorWorldShader.GlowEnergyParam, 1.1f);
+            }
+            else if (atlasEmit > 0f && albedo is not null)
+            {
+                atlasMat.SetShaderParameter(EditorWorldShader.GlowTexParam, albedo);
+                atlasMat.SetShaderParameter(EditorWorldShader.GlowEnergyParam, Math.Clamp(atlasEmit / 1000f, 0.3f, 1.5f));
+            }
+
+            atlasMat.SetShaderParameter(EditorWorldShader.LightmapTexParam, _lightmapPages[lightmapAtlasPage]);
+            bool hasDeluxe = lightmapAtlasPage < _deluxemapPages.Count
+                && GodotObject.IsInstanceValid(_deluxemapPages[lightmapAtlasPage]);
+            if (hasDeluxe)
+                atlasMat.SetShaderParameter(EditorWorldShader.DeluxemapTexParam, _deluxemapPages[lightmapAtlasPage]);
+            atlasMat.SetShaderParameter(EditorWorldShader.HasDeluxemapParam, hasDeluxe);
+            atlasMat.SetShaderParameter(EditorWorldShader.AtlasEncodeRangeParam, _lightmapAtlasEncodeRange);
+
+            EditorMaterials[key] = atlasMat;
+            return atlasMat;
+        }
+
+        // Baked vertex path: the precomputed light rides in the mesh's COLOR channel, so the surface needs a shader
         // that adds it as emission while leaving ALBEDO for the one real-time light left (the sun).
         if (Lit && EditorLightBake.Active)
         {
             var baked = new ShaderMaterial { Shader = EditorWorldShader.Instance };
             if (albedo is not null)
-                baked.SetShaderParameter("albedo_tex", albedo);
-            baked.SetShaderParameter("albedo_tint",
+                baked.SetShaderParameter(EditorWorldShader.AlbedoTexParam, albedo);
+            baked.SetShaderParameter(EditorWorldShader.AlbedoTintParam,
                 albedo is null ? new Vector3(0.55f, 0.55f, 0.58f) : Vector3.One);
-            baked.SetShaderParameter("uv_scale",
+            baked.SetShaderParameter(EditorWorldShader.UvScaleParam,
                 diffuse.UvScale.X != 0f && diffuse.UvScale.Y != 0f ? diffuse.UvScale : Vector2.One);
-            baked.SetShaderParameter("alpha_cutoff", diffuse.AlphaCutoff);
+            baked.SetShaderParameter(EditorWorldShader.AlphaCutoffParam, diffuse.AlphaCutoff);
 
             // A normal map is what the deluxe term needs to have anything to say; without one the shader
             // leaves the baked light exactly as the bake computed it. EVERY surface, not just the emissive
             // ones — nesting this in the glow branch left every wall and floor in the map without one.
             if (diffuse.Normal is not null)
-                baked.SetShaderParameter("normal_tex", diffuse.Normal);
-            baked.SetShaderParameter("normal_strength", diffuse.Normal is not null ? 1f : 0f);
+                baked.SetShaderParameter(EditorWorldShader.NormalTexParam, diffuse.Normal);
+            baked.SetShaderParameter(EditorWorldShader.NormalStrengthParam, diffuse.Normal is not null ? 1f : 0f);
 
             float bakedEmit = SurfaceEmit(assets, shaderName);
             if (diffuse.Glow is not null)
             {
-                baked.SetShaderParameter("glow_tex", diffuse.Glow);
-                baked.SetShaderParameter("glow_energy", 1.1f);
+                baked.SetShaderParameter(EditorWorldShader.GlowTexParam, diffuse.Glow);
+                baked.SetShaderParameter(EditorWorldShader.GlowEnergyParam, 1.1f);
             }
             else if (bakedEmit > 0f && albedo is not null)
             {
-                baked.SetShaderParameter("glow_tex", albedo);
-                baked.SetShaderParameter("glow_energy", Math.Clamp(bakedEmit / 1000f, 0.3f, 1.5f));
+                baked.SetShaderParameter(EditorWorldShader.GlowTexParam, albedo);
+                baked.SetShaderParameter(EditorWorldShader.GlowEnergyParam, Math.Clamp(bakedEmit / 1000f, 0.3f, 1.5f));
             }
 
             EditorMaterials[key] = baked;
@@ -1037,13 +1251,18 @@ public static class VmapMapBuilder
         return name.Contains("surfacelight", StringComparison.OrdinalIgnoreCase) ? 400f : 0f;
     }
 
-    /// <summary>Drop cached materials and live blend-atlas textures (called when a session closes so textures are not pinned forever).</summary>
+    /// <summary>Drop cached materials and live blend/lightmap atlas textures (called when a session closes so textures are not pinned forever).</summary>
     public static void ClearMaterialCache()
     {
         EditorMaterials.Clear();
         _blendPages.Clear();
         _blendAtlas = null;
         _blendScratch = null;
+        _lightmapPages.Clear();
+        _deluxemapPages.Clear();
+        _activeLightmapAtlas = null;
+        _lightmapAtlasEncodeRange = EditorWorldShader.BakedColorRange;
+        _lightmapAtlasGeneration++;
     }
 
     /// <summary>
@@ -1055,22 +1274,26 @@ public static class VmapMapBuilder
         private readonly Dictionary<int, int> _remap = new();
 
         public CellSurface(
-            string material, string stackKey, IReadOnlyList<VmapFaceLayer> extraLayers, int blendAtlasPage = -1)
+            string material, string stackKey, IReadOnlyList<VmapFaceLayer> extraLayers,
+            int blendAtlasPage = -1, int lightmapAtlasPage = -1)
         {
             Material = material;
             StackKey = stackKey;
             ExtraLayers = extraLayers;
             BlendAtlasPage = blendAtlasPage;
+            LightmapAtlasPage = lightmapAtlasPage;
         }
 
         public string Material { get; }
         public string StackKey { get; }
         public IReadOnlyList<VmapFaceLayer> ExtraLayers { get; }
         public int BlendAtlasPage { get; }
+        public int LightmapAtlasPage { get; }
         public List<Vector3> Positions { get; } = new();
         public List<Vector3> Normals { get; } = new();
         public List<Vector2> Uvs { get; } = new();
         public List<Vector2> BlendUvs { get; } = new();
+        public List<Vector2> LightmapUvs { get; } = new();
         public List<Color> Colors { get; } = new();
         public List<int> Indices { get; } = new();
 
@@ -1119,6 +1342,11 @@ public static class VmapMapBuilder
             {
                 NVec2 buv = source.BlendUvs[sourceIndex];
                 BlendUvs.Add(new Vector2(buv.X, buv.Y));
+            }
+            if (LightmapAtlasPage >= 0 && sourceIndex < source.LightmapUvs.Count)
+            {
+                NVec2 lmuv = source.LightmapUvs[sourceIndex];
+                LightmapUvs.Add(new Vector2(lmuv.X, lmuv.Y));
             }
             return local;
         }
@@ -1281,15 +1509,41 @@ public static class VmapMapBuilder
 
         public void Pack(ArrayMesh mesh)
         {
+            _customFormat = 0;
             var arrays = new Godot.Collections.Array();
             arrays.Resize((int)Mesh.ArrayType.Max);
             arrays[(int)Mesh.ArrayType.Vertex] = Positions.ToArray();
             arrays[(int)Mesh.ArrayType.Normal] = Normals.ToArray();
             arrays[(int)Mesh.ArrayType.TexUV] = Uvs.ToArray();
-            bool hasBlendUvs = BlendUvs.Count == Positions.Count && BlendUvs.Count > 0;
-            bool hasColors = Colors.Count == Positions.Count && Colors.Count > 0;
-            if (hasBlendUvs)
+            bool hasLightmapUvs = LightmapAtlasPage >= 0 && LightmapUvs.Count == Positions.Count && LightmapUvs.Count > 0;
+            bool hasBlendUvs = BlendAtlasPage >= 0 && BlendUvs.Count == Positions.Count && BlendUvs.Count > 0;
+            bool hasColors = !hasLightmapUvs && Colors.Count == Positions.Count && Colors.Count > 0;
+
+            if (hasLightmapUvs)
+            {
+                // Atlas-lit surfaces place lightmap/deluxemap coordinates in UV2 and, when painted with an F2
+                // blend map, carry blend-atlas UVs in CUSTOM1.xy so both atlases coexist cleanly.
+                arrays[(int)Mesh.ArrayType.TexUV2] = LightmapUvs.ToArray();
+                arrays[(int)Mesh.ArrayType.Tangent] = BuildTangents();
+                if (hasBlendUvs)
+                {
+                    var blendCustom = new float[Positions.Count * 2];
+                    for (int i = 0; i < Positions.Count; i++)
+                    {
+                        blendCustom[i * 2] = BlendUvs[i].X;
+                        blendCustom[i * 2 + 1] = BlendUvs[i].Y;
+                    }
+                    arrays[(int)Mesh.ArrayType.Custom1] = blendCustom;
+                    _customFormat |= ((uint)Mesh.ArrayCustomFormat.RgFloat
+                            << (int)Mesh.ArrayFormat.FormatCustom1Shift)
+                        | (uint)Mesh.ArrayFormat.FormatCustom1;
+                }
+            }
+            else if (hasBlendUvs)
+            {
                 arrays[(int)Mesh.ArrayType.TexUV2] = BlendUvs.ToArray();
+            }
+
             if (hasColors)
             {
                 // The mesh COLOR channel is stored 8-bit and CLAMPED to [0,1] — and baked light is not: a
@@ -1320,7 +1574,7 @@ public static class VmapMapBuilder
                         custom[i * 4 + 3] = 1f;
                     }
                     arrays[(int)Mesh.ArrayType.Custom0] = custom;
-                    _customFormat = ((uint)Mesh.ArrayCustomFormat.RgbaFloat
+                    _customFormat |= ((uint)Mesh.ArrayCustomFormat.RgbaFloat
                             << (int)Mesh.ArrayFormat.FormatCustom0Shift)
                         | (uint)Mesh.ArrayFormat.FormatCustom0;
                 }
@@ -1329,7 +1583,7 @@ public static class VmapMapBuilder
                 // term would then shade every pixel against the flat normal and change nothing.
                 arrays[(int)Mesh.ArrayType.Tangent] = BuildTangents();
             }
-            else if (Lit && hasBlendUvs)
+            else if (!hasLightmapUvs && Lit && hasBlendUvs)
             {
                 // Real-time lit blend overlays sample NORMAL_MAP, so provide an orthonormal tangent frame.
                 arrays[(int)Mesh.ArrayType.Tangent] = BuildTangents();

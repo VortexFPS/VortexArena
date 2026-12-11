@@ -329,6 +329,8 @@ public static class EditorCvarRegistry
     public const string CvarRebuildBudgetMs = "cl_editor_rebuild_budget_ms";
     public const string CvarCoeditCursors = "cl_editor_coedit_cursors";
     public const string CvarCoeditLabels = "cl_editor_coedit_labels";
+    public const string CvarLightmapAtlas = "cl_editor_lightmap_atlas";
+    public const string CvarLightmapLuxel = "cl_editor_lightmap_luxel";
 
     private static readonly EditorCvarChoice[] GridLadderChoices =
     {
@@ -639,6 +641,24 @@ public static class EditorCvarRegistry
             Page: EditorSettingsPage.Lighting,
             ControlKind: EditorCvarControlKind.Toggle,
             DefaultValue: "1"),
+        new(
+            Name: CvarLightmapAtlas,
+            Label: "Lightmap atlas baking",
+            Help: "Bake per-face RGBA8 lightmap and deluxemap atlas textures sampled via UV2 instead of per-vertex colours. Off keeps fast interactive vertex-bake edits; on produces crisp bilinear-filtered lightmaps.",
+            Page: EditorSettingsPage.Lighting,
+            ControlKind: EditorCvarControlKind.Toggle,
+            DefaultValue: "0"),
+        new(
+            Name: CvarLightmapLuxel,
+            Label: "Lightmap atlas luxel size",
+            Help: "World-space Quake units per luxel when baking lightmap atlas charts (8–64u; 16u matches q3map2 default). Smaller values sharpen shadows and allocate more chart texels.",
+            Page: EditorSettingsPage.Lighting,
+            ControlKind: EditorCvarControlKind.Slider,
+            DefaultValue: "16",
+            Min: 8f,
+            Max: 64f,
+            Step: 4f,
+            Unit: "u"),
         new(
             Name: "cl_editor_light_scale",
             Label: "Live light brightness",

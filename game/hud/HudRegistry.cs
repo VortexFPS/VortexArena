@@ -26,10 +26,8 @@ public static class HudRegistry
         "radar", "weapons", "ammo", "powerups", "healtharmor", "notify", "timer", "score", "racetimer",
         "vote", "modicons", "pressedkeys", "engineinfo", "infomessages", "physics", "strafehud", "pickup",
         "centerprint", "itemstime", "checkpoints", "crosshair", "vehicle", "fps", "ping", "position",
-        // The editor readouts sit above the world-state panels but below the true modal overlays: the action
-        // line rides just over the crosshair, and the context menu must draw over everything it covers or its
-        // rows would be unreadable against a lit wall.
-        "editoraction", "minigamehelp", "quickmenu", "editormenu", "editordialog",
+        // The editor context menu and dialogs sit above the world-state panels but below the true modal overlays.
+        "minigamehelp", "quickmenu", "editormenu", "editordialog",
         "chat", "mapvote", "scoreboard",
     };
 

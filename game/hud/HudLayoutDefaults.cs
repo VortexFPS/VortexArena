@@ -92,11 +92,9 @@ public static class HudLayoutDefaults
         ["ping"]         = E(0.00f, 0.00f, 1.00f, 1.00f, "0", "", "1", All, CfgNo),
         ["position"]     = E(0.00f, 0.00f, 1.00f, 1.00f, "0", "", "1", All, CfgNo),
         ["vehicle"]      = E(0.29f, 0.84f, 0.42f, 0.16f, "0", "", "1", Main, CfgNo),
-        // The editor's context menu and the crosshair action readout. Both draw themselves at a position
-        // derived from the crosshair rather than from the panel rect, so they take the full viewport and no
-        // frame, like the other port extras above.
+        // The editor's context menu draws itself at a position derived from the crosshair rather than from
+        // the panel rect, so it takes the full viewport and no frame, like the other port extras above.
         ["editormenu"]   = E(0.00f, 0.00f, 1.00f, 1.00f, "0", "", "1", All, CfgNo),
-        ["editoraction"] = E(0.00f, 0.00f, 1.00f, 1.00f, "0", "", "1", All, CfgNo),
         // The editor's dialogs (entity palette, key inspector, shader browser). Centres itself in the
         // viewport, so like the other editor panels it takes the full rect and draws its own frame.
         ["editordialog"] = E(0.00f, 0.00f, 1.00f, 1.00f, "0", "", "1", All, CfgNo),

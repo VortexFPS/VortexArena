@@ -989,7 +989,7 @@ public partial class EditorMenuPanel : HudPanel
 
     /// <summary>
     /// The key currently bound to a command, or empty when nothing is. Resolved live through the bind table
-    /// (the same contract <see cref="EditorPanel"/> is built on) so rebinding updates the menu instead of
+    /// (the same contract <see cref="Vmap.EditorBinds"/> is built on) so rebinding updates the menu instead of
     /// leaving it confidently wrong.
     /// </summary>
     private static string BoundKey(string command)

@@ -8,10 +8,10 @@ namespace VortexArena.Game.Hud;
 /// The editor's action readout (design doc §11.9): one line under the crosshair saying what you are about to
 /// do and to what — <c>Brush &gt; Move: Brush #412</c>, <c>Brush &gt; Paste: copy of Brush #412</c>.
 ///
-/// Separate from <see cref="EditorPanel"/> on purpose. That panel is a corner status board you consult; this
-/// is the one fact you need in peripheral vision while your eyes are on the geometry, and a corner of the
-/// screen is the wrong place for it. Keeping it to a single line is the whole design: the moment it grows a
-/// second row it stops being glanceable and becomes another thing to read.
+/// Separate from the top/status bars (<c>EditorHudShell</c>) on purpose. Those bars are docked chrome you
+/// consult; this is the one fact you need in peripheral vision while your eyes are on the geometry, and an edge
+/// of the screen is the wrong place for it. Keeping it to a single line is the whole design: the moment it grows
+/// a second row it stops being glanceable and becomes another thing to read.
 ///
 /// Drawn relative to the viewport centre rather than the panel rect, like the other crosshair-anchored port
 /// extras, but it is still a real <see cref="HudPanel"/> so it inherits show-mode gating and can be turned off.

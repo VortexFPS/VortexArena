@@ -210,10 +210,7 @@ public partial class EditorHudPanel : PanelContainer
             EditorHudStyle.MakePanelBox(_hudScale, _raised, padH: 0f, padV: 0f));
 
         int pad = EditorHudStyle.Px(8, _hudScale);
-        _bodyMargin.AddThemeConstantOverride(EditorHudStyle.PropMarginLeft, pad);
-        _bodyMargin.AddThemeConstantOverride(EditorHudStyle.PropMarginRight, pad);
-        _bodyMargin.AddThemeConstantOverride(EditorHudStyle.PropMarginTop, pad);
-        _bodyMargin.AddThemeConstantOverride(EditorHudStyle.PropMarginBottom, pad);
+        SetBodyPadding(pad, pad);
         Body.AddThemeConstantOverride(EditorHudStyle.PropSeparation, EditorHudStyle.Px(6, _hudScale));
 
         if (_hasHeader)
@@ -231,6 +228,15 @@ public partial class EditorHudPanel : PanelContainer
             _closeButton.CustomMinimumSize = new Vector2(btnSize, btnSize);
             _collapseIcon.IconSize = EditorHudStyle.Px(12, _hudScale);
         }
+    }
+
+    /// <summary>Override the inner body margins (used by docked full-width bars like TopBar/StatusBar).</summary>
+    protected void SetBodyPadding(int horizontal, int vertical)
+    {
+        _bodyMargin.AddThemeConstantOverride(EditorHudStyle.PropMarginLeft, horizontal);
+        _bodyMargin.AddThemeConstantOverride(EditorHudStyle.PropMarginRight, horizontal);
+        _bodyMargin.AddThemeConstantOverride(EditorHudStyle.PropMarginTop, vertical);
+        _bodyMargin.AddThemeConstantOverride(EditorHudStyle.PropMarginBottom, vertical);
     }
 
     private void DisableSubtreeMouse(Node root)

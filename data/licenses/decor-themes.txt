@@ -1,0 +1,137 @@
+Provenance, Licensing, and CC0 Override Guide for Procedural Decoration Themes
+==============================================================================
+
+Scope
+-----
+This file covers the 18 shipped procedural decoration theme packs under:
+
+  data/decor/themes/*.vtheme
+
+These packs implement backlog items D18 (the 6 core shipped-texture styles, including
+Void Platforms and None/Greybox) and D19 (the 12 classic arena-FPS styles) under
+planning decision O3-A ("use existing textures from the game as appropriate, with
+colour grading and layered blending, and allow clean CC0 material overrides").
+
+All 18 `.vtheme` files are strictly data-only declarative text documents containing
+zero executable code. The `.vtheme` files themselves are authored for Vortex Arena
+and licensed under the repository licence (see `COPYING` at the repository root).
+
+
+1. Shipped Texture & Skybox Provenance (`AssetSource: ShippedOnly`)
+-------------------------------------------------------------------
+Every diffuse base texture, weathering/overgrowth overlay texture, and skybox
+referenced by the 18 shipped `.vtheme` packs resolves directly to existing assets
+bundled in Vortex Arena's shipped `data/maps/shared.pk3` archive:
+
+  - Diffuse & channel textures: `dds/textures/<set>/...` (and optional `_norm`,
+    `_gloss`, and `_glow` sibling maps resolved automatically by `AssetSystem`).
+  - Skybox shaders & cube faces: `scripts/skies_*.shader` and `env/<sky>/...`.
+
+Upstream licensing for the `shared.pk3` texture and sky packs is inherited from
+Vortex Arena's upstream Xonotic content distribution — see `COPYING.xonotic`,
+`GPL-2`, `GPL-3`, `CREDITS`, and `README` in this directory, as well as the per-set
+notices inside `shared.pk3` (`textures/phillipk1x/_readme.txt`,
+`textures/phillipk2x/_readme.txt`, shader headers in `scripts/skies_*.shader`, etc.).
+
+No third-party bitmaps are duplicated or re-baked for the 18 shipped themes. Instead,
+distinct visual identities and per-variant moods are generated non-destructively at
+runtime via:
+
+  1. Curated per-`SurfaceRole` base texture assignments across all 17 architectural
+     roles (`Floor`, `FloorTrim`, `WallLower`, `WallMain`, `WallUpper`, `Ceiling`,
+     `Pillar`, `Arch`, `StairTread`, `StairRiser`, `Ramp`, `DoorFrame`, `WindowFrame`,
+     `WindowGlass`, `Trim`, `MetalAccent`, `Detail`).
+  2. Per-role, per-layer, and per-variant `DecorColorGrade` transforms (`tint`,
+     `hue_shift`, `saturation`, `contrast`, `brightness`).
+  3. Up to three height-bounded weathering and plant-growth blend layers per role
+     (`Dirt`, `Grime`, `Wear`, `Damp`, `Moss`, `Vines`, `Soot`, `Rust`, `Frost`,
+     `Emissive`) mapped onto `.vmap` multi-layer face rendering.
+  4. Parametric Godot-free kit geometry (`DecorKitGeometry` sweeps, sized openings,
+     pillar collars, wall/ceiling ribs, lighting fixtures, clutter props, and soft
+     foliage clusters) that strictly preserves map collision (`keep_collision true`).
+
+
+2. Shipped 18-Theme Inventory
+-----------------------------
+Core Shipped-Texture Packs (D18):
+  installation     Installation       SciFi       Variants: pristine, damaged, night_shift
+                   Sets: facility114x, facility114invx, techpanelx, exx, ex2x, phillipk2x, glassx, decals, terrain01x, trak6x
+  foundry          Foundry            Industrial  Variants: working, abandoned, flooded
+                   Sets: trak5x, trak6x, trak4x, metaltechx, phillipk1x, exx, ex2x, stein1x, terrain01x, decals, liquids_water
+  stone_keep       Stone Keep         Medieval    Variants: garrison, overgrown, winter
+                   Sets: stein1x, phillipk2x, narmorx, terrain01x, exx, glassx, decals
+  hive             Hive               Organic     Variants: dormant, awake, overrun
+                   Sets: exomorphx, liquids_slime, liquids_lava, terrain01x, stein1x, glassx
+  void_platforms   Void Platforms     Minimal     Variants: day, void, nebula
+                   Sets: proceduralx, facility114x, facility114invx, metaltechx, exx, ex2x, glassx
+  none             None (Greybox)     Minimal     Variants: neutral, high_contrast
+                   Sets: proceduralx, trak4x, stein1x, exx, glassx
+
+Classic Arena-FPS Packs (D19, colour-graded & layered shipped art; CC0 override-ready):
+  cathedral        Cathedral          Gothic      Variants: sanctified, ruined, crypt
+                   Sets: stein1x, narmorx, exx, glassx, terrain01x, decals
+  infernal         Infernal           Infernal    Variants: brimstone, obsidian, ashen
+                   Sets: terrain01x, stein1x, exx, trak4x, liquids_lava, decals
+  brassworks       Brassworks         Steampunk   Variants: brassworks, foundry, verdigris
+                   Sets: trak5x, trak6x, trak4x, metaltechx, narmorx, phillipk1x, exx, glassx, terrain01x, decals
+  sun_temple       Sun Temple         Ancient     Variants: noon, tomb, eclipse
+                   Sets: stein1x, phillipk2x, terrain01x, metaltechx, facility114x, glassx
+  frozen_keep      Frozen Keep        Medieval    Variants: glacier, thaw, aurora
+                   Sets: stein1x, terrain01x, exx, metaltechx, glassx, liquids_lava, liquids_water
+  neon_district    Neon District      Cyber       Variants: rain, arcade, blackout
+                   Sets: narmorx, exx, ex2x, facility114invx, techpanelx, phillipk2x, screens, glassx, liquids_water, terrain01x
+  orbital_station  Orbital Station    SciFi       Variants: operational, decompressed, red_alert
+                   Sets: facility114x, facility114invx, phillipk2x, solarpanel, metaltechx, exx, screens, glassx, terrain01x, trak6x, decals
+  elder_runic      Elder Runic        Gothic      Variants: mire, sanctum, blood_moon
+                   Sets: stein1x, terrain01x, trak4x, narmorx, exx, liquids_slime, glassx
+  jungle_ruin      Jungle Ruin        Ancient     Variants: canopy, monsoon, dusk
+                   Sets: stein1x, phillipk2x, terrain01x, exx, glassx, liquids_water
+  undercity        Undercity          Industrial  Variants: drain, toxic, substation
+                   Sets: narmorx, trak4x, trak5x, trak7x, exx, stein1x, terrain01x, liquids_slime, decals
+  dojo             Dojo               Ancient     Variants: autumn, lantern, mist
+                   Sets: narmorx, trak4x, stein1x, terrain01x, exx, glassx
+  deco_tower       Deco Tower         Steampunk   Variants: gilded, noir, emerald
+                   Sets: stein1x, proceduralx, metaltechx, exx, trak5x, glassx, terrain01x
+
+
+3. Optional CC0 Material Library Override Guide (Decision O3-A)
+---------------------------------------------------------------
+`DecorThemeCatalog.LoadFromDirectories` scans shipped packs (`data/decor/themes/`)
+first and user/gamedir overrides (`decor/themes/`) second. Any `.vtheme` pack in a
+later directory with the same `theme "<id>"` replaces the shipped pack cleanly
+without modifying shipped game files.
+
+To upgrade any theme (for example `cathedral` or `brassworks`) with dedicated CC0
+public-domain PBR materials from libraries such as AmbientCG (https://ambientcg.com)
+or Poly Haven (https://polyhaven.com):
+
+  1. Place converted diffuse textures (and optional `_norm`, `_gloss`, `_glow` maps)
+     under the gamedir or map `.pk3` path:
+
+       textures/decor_cc0/<theme_id>/<material_name>.png   (or .tga / .jpg / .dds)
+       textures/decor_cc0/<theme_id>/<material_name>_norm.png
+       textures/decor_cc0/<theme_id>/<material_name>_gloss.png
+
+     Example for Cathedral:
+       textures/decor_cc0/cathedral/gothic_ashlar01.png
+       textures/decor_cc0/cathedral/stained_glass_rose01.png
+
+  2. Copy `data/decor/themes/<theme_id>.vtheme` to:
+
+       decor/themes/<theme_id>.vtheme
+
+     (inside your user gamedir or inside a custom `.pk3` / `.pk3dir`).
+
+  3. In that override `.vtheme`:
+     - Update `asset_source` from `ShippedOnly` to `ShippedAndCc0` (or `Custom` if
+       combining non-CC0 original artwork).
+     - Increment `version` if desired and point the upgraded `role` `base_texture`
+       or overlay `layer` `texture` entries at `"textures/decor_cc0/<theme_id>/..."`.
+     - Keep `keep_collision true` and stay within `DecorThemeValidator` fairness
+       relief bounds (`<= 8` units below 96u, `<= 24` units above 96u).
+
+  4. Attribution & provenance when redistributing CC0 overrides:
+     Although CC0 1.0 Universal (https://creativecommons.org/publicdomain/zero/1.0/)
+     requires no legal attribution, always ship a sidecar `textures/decor_cc0/SOURCES.txt`
+     listing each asset's upstream ID, source URL, creator, download date, and CC0
+     verification so licence audits remain straightforward.

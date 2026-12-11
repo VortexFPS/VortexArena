@@ -1,0 +1,730 @@
+// vtheme 1
+theme "brassworks" {
+  display_name "Brassworks"
+  version 1
+  category Steampunk
+  asset_source ShippedOnly
+  description "Victorian steampunk engine hall of riveted burnished brass, copper steam pipes, warm mahogany timber, pressure gauges, valves, and filigree gas lanterns."
+  tags "steampunk" "brass" "copper" "victorian" "pipes" "gauges" "clockwork"
+
+  gameplay_keep {
+    keep_collision true
+    keep_items true
+    keep_custom_textures false
+    keep_custom_lights false
+  }
+
+  materials {
+    role Floor {
+      base_texture "textures/trak5x/floor/floor_tile2a"
+      tex_scale 1.1
+      grade {
+        tint 1.18 0.96 0.68
+        hue_shift 6
+        saturation 1.18
+        contrast 1.14
+        brightness 0.92
+      }
+      layer {
+        texture "textures/terrain01x/ground/mud02"
+        channel Grime
+        blend Vertex
+        strength 0.32
+        contrast 1.25
+        scale 1.6
+        height_min 0
+        height_max 0
+        grade {
+          tint 0.7 0.6 0.48
+          hue_shift 0
+          saturation 0.85
+          contrast 1.12
+          brightness 0.82
+        }
+      }
+      layer {
+        texture "textures/exx/base/base_metal05rust"
+        channel Rust
+        blend Vertex
+        strength 0.28
+        contrast 1.3
+        scale 1.5
+        height_min 0
+        height_max 0
+        grade {
+          tint 1.1 0.82 0.54
+          hue_shift 0
+          saturation 1.15
+          contrast 1.12
+          brightness 0.9
+        }
+      }
+    }
+    role FloorTrim {
+      base_texture "textures/metaltechx/wall/aluyellow"
+      tex_scale 1
+      grade {
+        tint 1.28 0.96 0.52
+        hue_shift 4
+        saturation 1.26
+        contrast 1.14
+        brightness 0.96
+      }
+    }
+    role WallLower {
+      base_texture "textures/narmorx/base/wood01"
+      tex_scale 1
+      grade {
+        tint 1.08 0.78 0.52
+        hue_shift 4
+        saturation 1.18
+        contrast 1.16
+        brightness 0.86
+      }
+      layer {
+        texture "textures/terrain01x/ground/mud02"
+        channel Grime
+        blend Vertex
+        strength 0.34
+        contrast 1.3
+        scale 1.5
+        height_min 0
+        height_max 48
+        grade {
+          tint 0.68 0.58 0.46
+          hue_shift 0
+          saturation 0.82
+          contrast 1.12
+          brightness 0.82
+        }
+      }
+    }
+    role WallMain {
+      base_texture "textures/trak5x/wall/wall_wall4a"
+      tex_scale 1
+      grade {
+        tint 1.28 0.98 0.6
+        hue_shift 6
+        saturation 1.28
+        contrast 1.14
+        brightness 0.96
+      }
+      layer {
+        texture "textures/exx/base/base_metal05rust"
+        channel Rust
+        blend Vertex
+        strength 0.32
+        contrast 1.35
+        scale 1.4
+        height_min 0
+        height_max 128
+        grade {
+          tint 1.08 0.84 0.56
+          hue_shift 0
+          saturation 1.15
+          contrast 1.12
+          brightness 0.9
+        }
+      }
+      layer {
+        texture "textures/decals/scorch02"
+        channel Soot
+        blend Multiply
+        strength 0.28
+        contrast 1.25
+        scale 1.4
+        height_min 64
+        height_max 224
+        grade {
+          tint 0.7 0.64 0.58
+          hue_shift 0
+          saturation 0.65
+          contrast 1.15
+          brightness 0.84
+        }
+      }
+    }
+    role WallUpper {
+      base_texture "textures/phillipk1x/walls/pk01_wall02a"
+      tex_scale 1
+      grade {
+        tint 1.22 0.94 0.58
+        hue_shift 6
+        saturation 1.22
+        contrast 1.14
+        brightness 0.94
+      }
+      layer {
+        texture "textures/decals/scorch01"
+        channel Soot
+        blend Multiply
+        strength 0.32
+        contrast 1.25
+        scale 1.4
+        height_min 96
+        height_max 288
+        grade {
+          tint 0.68 0.62 0.56
+          hue_shift 0
+          saturation 0.6
+          contrast 1.14
+          brightness 0.84
+        }
+      }
+    }
+    role Ceiling {
+      base_texture "textures/narmorx/base/wood02"
+      tex_scale 1.1
+      grade {
+        tint 1.02 0.78 0.54
+        hue_shift 4
+        saturation 1.12
+        contrast 1.14
+        brightness 0.84
+      }
+    }
+    role Pillar {
+      base_texture "textures/trak5x/base/base_pipe1b"
+      tex_scale 1
+      grade {
+        tint 1.3 0.96 0.56
+        hue_shift 6
+        saturation 1.3
+        contrast 1.15
+        brightness 0.96
+      }
+      layer {
+        texture "textures/trak4x/base/base_rust1"
+        channel Rust
+        blend Vertex
+        strength 0.28
+        contrast 1.3
+        scale 1.5
+        height_min 0
+        height_max 112
+        grade {
+          tint 0.96 0.88 0.68
+          hue_shift 12
+          saturation 1.1
+          contrast 1.12
+          brightness 0.9
+        }
+      }
+    }
+    role Arch {
+      base_texture "textures/metaltechx/wall/alu_cap"
+      tex_scale 1
+      grade {
+        tint 1.32 1 0.56
+        hue_shift 6
+        saturation 1.3
+        contrast 1.16
+        brightness 0.98
+      }
+    }
+    role StairTread {
+      base_texture "textures/exx/floor/floor_grate03"
+      tex_scale 1.1
+      grade {
+        tint 1.22 0.92 0.56
+        hue_shift 6
+        saturation 1.22
+        contrast 1.16
+        brightness 0.94
+      }
+    }
+    role StairRiser {
+      base_texture "textures/trak5x/trim/trim_trim2a"
+      tex_scale 1
+      grade {
+        tint 1.28 0.96 0.54
+        hue_shift 6
+        saturation 1.26
+        contrast 1.14
+        brightness 0.94
+      }
+    }
+    role Ramp {
+      base_texture "textures/techpanelx/base/base_diamondplate"
+      tex_scale 1.1
+      grade {
+        tint 1.22 0.94 0.58
+        hue_shift 6
+        saturation 1.2
+        contrast 1.16
+        brightness 0.94
+      }
+    }
+    role DoorFrame {
+      base_texture "textures/trak5x/trim/trim_trim1a"
+      tex_scale 1
+      grade {
+        tint 1.34 1 0.54
+        hue_shift 6
+        saturation 1.32
+        contrast 1.16
+        brightness 0.98
+      }
+    }
+    role WindowFrame {
+      base_texture "textures/trak5x/trim/trim_trim1b"
+      tex_scale 1
+      grade {
+        tint 1.3 0.98 0.56
+        hue_shift 6
+        saturation 1.28
+        contrast 1.16
+        brightness 0.96
+      }
+    }
+    role WindowGlass {
+      base_texture "textures/glassx/base/hexglass"
+      tex_scale 1
+      grade {
+        tint 1.24 1.04 0.72
+        hue_shift 4
+        saturation 1.2
+        contrast 1.08
+        brightness 1.04
+      }
+    }
+    role Trim {
+      base_texture "textures/trak5x/trim/trim_trim3a"
+      tex_scale 1
+      grade {
+        tint 1.34 1.02 0.56
+        hue_shift 6
+        saturation 1.32
+        contrast 1.15
+        brightness 0.98
+      }
+    }
+    role MetalAccent {
+      base_texture "textures/trak5x/base/base_pipe1a"
+      tex_scale 1
+      grade {
+        tint 1.36 0.92 0.52
+        hue_shift 2
+        saturation 1.35
+        contrast 1.16
+        brightness 0.98
+      }
+    }
+    role Detail {
+      base_texture "textures/trak6x/misc/misc_greeble"
+      tex_scale 1
+      grade {
+        tint 1.3 0.98 0.56
+        hue_shift 6
+        saturation 1.3
+        contrast 1.16
+        brightness 0.98
+      }
+    }
+  }
+
+  variant "brassworks" {
+    display_name "Brassworks"
+    grade {
+      tint 1.04 0.98 0.9
+      hue_shift 2
+      saturation 1.06
+      contrast 1.06
+      brightness 1.02
+    }
+    dirt_bias 0.7
+    wear_bias 0.65
+    greenery_bias 0.1
+    light_warmth 0.7
+    brightness 1.04
+    sun_color 1.14 0.88 0.54
+    sun_direction 0.6 -0.26 0.76
+    ambient_color 0.14 0.11 0.08
+    fog_color 0.14 0.1 0.06
+    fog_density 0.00045
+    sky "textures/skies/distant_sunset"
+  }
+
+  variant "foundry" {
+    display_name "Foundry"
+    grade {
+      tint 1.02 0.88 0.76
+      hue_shift -4
+      saturation 0.95
+      contrast 1.16
+      brightness 0.92
+    }
+    dirt_bias 1.7
+    wear_bias 1.55
+    greenery_bias 0.05
+    light_warmth 0.85
+    brightness 0.94
+    sun_color 1.16 0.74 0.4
+    sun_direction 0.54 -0.32 0.78
+    ambient_color 0.12 0.08 0.06
+    fog_color 0.16 0.1 0.06
+    fog_density 0.0008
+    sky "textures/skies/polluted_earth"
+  }
+
+  variant "verdigris" {
+    display_name "Verdigris"
+    grade {
+      tint 0.76 1.08 1
+      hue_shift 96
+      saturation 1.08
+      contrast 1.1
+      brightness 0.96
+    }
+    dirt_bias 1.15
+    wear_bias 1.9
+    greenery_bias 0.8
+    light_warmth -0.25
+    brightness 0.96
+    sun_color 0.76 1.04 0.98
+    sun_direction 0.44 0.34 0.83
+    ambient_color 0.08 0.14 0.13
+    fog_color 0.07 0.13 0.12
+    fog_density 0.0006
+    sky "textures/skies/calm_sea"
+    overrides {
+      role WallMain {
+        base_texture "textures/trak5x/wall/wall_wall4a"
+        tex_scale 1
+        grade {
+          tint 0.68 1.14 1.04
+          hue_shift 0
+          saturation 1.24
+          contrast 1.14
+          brightness 0.94
+        }
+        layer {
+          texture "textures/exx/base/base_metal05rust"
+          channel Rust
+          blend Vertex
+          strength 0.56
+          contrast 1.35
+          scale 1.4
+          height_min 0
+          height_max 160
+          grade {
+            tint 0.52 1.22 1.08
+            hue_shift 0
+            saturation 1.35
+            contrast 1.1
+            brightness 0.96
+          }
+        }
+      }
+    }
+  }
+
+  kit {
+    rule "brs_skirting" {
+      kind Sweep
+      target WallFoot
+      profile "skirting_bevel"
+      material_role Trim
+      secondary_role WallLower
+      relief_depth 6
+      width 16
+      height 16
+      spacing 0
+      min_span 32
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Riveted brass baseboard finishes timber wainscoting along the deck."
+    }
+    rule "brs_pipe_twin" {
+      kind Sweep
+      target WallHead
+      profile "pipe_twin"
+      material_role MetalAccent
+      secondary_role Trim
+      relief_depth 14
+      width 18
+      height 20
+      spacing 0
+      min_span 64
+      max_span 0
+      min_height 104
+      density_weight 1
+      dial Detail
+      dial_sensitivity 1.1
+      soft false
+      emits_light false
+      reason "Twin overhead copper steam manifolds run beneath brassworks ceilings."
+    }
+    rule "brs_low_pipe" {
+      kind Sweep
+      target WallFoot
+      profile "pipe_single"
+      material_role MetalAccent
+      secondary_role Trim
+      relief_depth 6
+      width 10
+      height 10
+      spacing 0
+      min_span 80
+      max_span 0
+      min_height 0
+      density_weight 0.8
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Low-relief brass pressure conduit hugs floor-level wall runs."
+    }
+    rule "brs_deco_frieze" {
+      kind Sweep
+      target WallHead
+      profile "trim_deco"
+      material_role Trim
+      secondary_role MetalAccent
+      relief_depth 10
+      width 18
+      height 18
+      spacing 0
+      min_span 48
+      max_span 0
+      min_height 96
+      density_weight 0.95
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Stepped brass frieze gives Victorian engine rooms ornate cornice silhouettes."
+    }
+    rule "brs_stair_rail" {
+      kind Sweep
+      target StairEdge
+      profile "rail_bar"
+      material_role MetalAccent
+      secondary_role Trim
+      relief_depth 5
+      width 8
+      height 28
+      spacing 0
+      min_span 48
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.9
+      soft false
+      emits_light false
+      reason "Polished brass handrail guides steep industrial stairs."
+    }
+    rule "brs_door_arch" {
+      kind Module
+      target Doorway
+      profile "round_arch"
+      material_role Arch
+      secondary_role DoorFrame
+      relief_depth 8
+      width 96
+      height 128
+      spacing 0
+      min_span 48
+      max_span 320
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.85
+      soft false
+      emits_light false
+      reason "Arched riveted brass portal frames Victorian turbine room entries."
+    }
+    rule "brs_window_mullions" {
+      kind Module
+      target Window
+      profile "window_mullions"
+      material_role WindowFrame
+      secondary_role WindowGlass
+      relief_depth 6
+      width 96
+      height 96
+      spacing 0
+      min_span 48
+      max_span 320
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.9
+      soft false
+      emits_light false
+      reason "Brass-framed factory mullions divide amber skylight glazing."
+    }
+    rule "brs_pillar_collar" {
+      kind Module
+      target Pillar
+      profile "pillar_fluted_collar"
+      material_role Trim
+      secondary_role Pillar
+      relief_depth 8
+      width 48
+      height 192
+      spacing 0
+      min_span 24
+      max_span 192
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Fluted cast-brass collars anchor engine hall columns."
+    }
+    rule "brs_ceiling_girder" {
+      kind Module
+      target CeilingRib
+      profile "ceiling_girder"
+      material_role MetalAccent
+      secondary_role Ceiling
+      relief_depth 18
+      width 192
+      height 26
+      spacing 192
+      min_span 128
+      max_span 0
+      min_height 128
+      density_weight 0.95
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Riveted iron-and-brass ceiling trusses span wide machinery halls."
+    }
+    rule "brs_lantern" {
+      kind LightFixture
+      target WallBay
+      profile "steampunk_lantern"
+      material_role MetalAccent
+      secondary_role Detail
+      relief_depth 10
+      width 14
+      height 24
+      spacing 192
+      min_span 80
+      max_span 0
+      min_height 80
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.85
+      soft false
+      emits_light true
+      light_color 1.22 0.86 0.44
+      light_intensity 1.45
+      light_radius 310
+      reason "Filigree Victorian gaslight lanterns bathe brass bays in golden warmth."
+    }
+    rule "brs_pendant" {
+      kind LightFixture
+      target CeilingCenter
+      profile "ceiling_pendant"
+      material_role MetalAccent
+      secondary_role Detail
+      relief_depth 14
+      width 24
+      height 34
+      spacing 256
+      min_span 128
+      max_span 0
+      min_height 144
+      density_weight 0.9
+      dial Detail
+      dial_sensitivity 0.8
+      soft true
+      emits_light true
+      light_color 1.18 0.88 0.5
+      light_intensity 1.65
+      light_radius 380
+      reason "Suspended brass chandelier illuminates open central machinery rooms."
+    }
+    rule "brs_gauge" {
+      kind Prop
+      target WallBay
+      profile "steam_gauge"
+      material_role MetalAccent
+      secondary_role Detail
+      relief_depth 6
+      width 16
+      height 16
+      spacing 192
+      min_span 80
+      max_span 0
+      min_height 56
+      density_weight 0.9
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Wall-mounted brass pressure dial marks steam manifolds along wall bays."
+    }
+    rule "brs_valve" {
+      kind Prop
+      target WallBay
+      profile "pipe_valve"
+      material_role MetalAccent
+      secondary_role Detail
+      relief_depth 8
+      width 18
+      height 18
+      spacing 224
+      min_span 96
+      max_span 0
+      min_height 44
+      density_weight 0.85
+      dial Clutter
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Handwheel shutoff valve punctuates copper pipe runs."
+    }
+    rule "brs_barrel" {
+      kind Prop
+      target FloorMargin
+      profile "barrel_cyl"
+      material_role WallLower
+      secondary_role MetalAccent
+      relief_depth 24
+      width 24
+      height 34
+      spacing 256
+      min_span 96
+      max_span 0
+      min_height 0
+      density_weight 0.6
+      dial Clutter
+      dial_sensitivity 1.15
+      soft false
+      emits_light false
+      reason "Brass-hooped workshop cask sits cleanly along floor margins."
+    }
+    rule "brs_crate" {
+      kind Prop
+      target FloorMargin
+      profile "crate_box"
+      material_role WallLower
+      secondary_role MetalAccent
+      relief_depth 28
+      width 32
+      height 32
+      spacing 288
+      min_span 112
+      max_span 0
+      min_height 0
+      density_weight 0.55
+      dial Clutter
+      dial_sensitivity 1.15
+      soft false
+      emits_light false
+      reason "Brass-cornered timber crate stages parts out of player traffic."
+    }
+  }
+}

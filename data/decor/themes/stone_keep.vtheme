@@ -1,0 +1,907 @@
+// vtheme 1
+theme "stone_keep" {
+  display_name "Stone Keep"
+  version 1
+  category Medieval
+  asset_source ShippedOnly
+  description "Medieval fortress castle of dressed ashlar stone, heavy oak timber, wrought-iron fittings, round stone arches, torch sconces, and hanging heraldic banners."
+  tags "medieval" "castle" "fortress" "stone" "timber" "torch" "banner"
+
+  gameplay_keep {
+    keep_collision true
+    keep_items true
+    keep_custom_textures false
+    keep_custom_lights false
+  }
+
+  materials {
+    role Floor {
+      base_texture "textures/stein1x/floor/floor_tile01"
+      tex_scale 1.2
+      grade {
+        tint 0.94 0.91 0.86
+        hue_shift 0
+        saturation 0.88
+        contrast 1.1
+        brightness 0.94
+      }
+      layer {
+        texture "textures/terrain01x/ground/mud01"
+        channel Dirt
+        blend Vertex
+        strength 0.36
+        contrast 1.25
+        scale 1.6
+        height_min 0
+        height_max 0
+        grade {
+          tint 0.76 0.68 0.56
+          hue_shift 0
+          saturation 0.88
+          contrast 1.1
+          brightness 0.86
+        }
+      }
+      layer {
+        texture "textures/stein1x/terrain/terrain_mossystone01"
+        channel Moss
+        blend Vertex
+        strength 0.24
+        contrast 1.4
+        scale 1.5
+        height_min 0
+        height_max 0
+        grade {
+          tint 0.74 0.96 0.64
+          hue_shift 0
+          saturation 1.12
+          contrast 1.06
+          brightness 0.9
+        }
+      }
+    }
+    role FloorTrim {
+      base_texture "textures/stein1x/trim/trim_cement01"
+      tex_scale 1
+      grade {
+        tint 0.9 0.88 0.84
+        hue_shift 0
+        saturation 0.85
+        contrast 1.12
+        brightness 0.92
+      }
+    }
+    role WallLower {
+      base_texture "textures/stein1x/base/base_crete02"
+      tex_scale 1
+      grade {
+        tint 0.88 0.85 0.8
+        hue_shift 0
+        saturation 0.86
+        contrast 1.14
+        brightness 0.9
+      }
+      layer {
+        texture "textures/terrain01x/ground/mud01"
+        channel Dirt
+        blend Vertex
+        strength 0.44
+        contrast 1.3
+        scale 1.5
+        height_min 0
+        height_max 52
+        grade {
+          tint 0.74 0.66 0.54
+          hue_shift 0
+          saturation 0.85
+          contrast 1.1
+          brightness 0.84
+        }
+      }
+      layer {
+        texture "textures/stein1x/terrain/terrain_mossystone02"
+        channel Moss
+        blend Vertex
+        strength 0.32
+        contrast 1.35
+        scale 1.4
+        height_min 0
+        height_max 88
+        grade {
+          tint 0.72 0.94 0.62
+          hue_shift 0
+          saturation 1.15
+          contrast 1.08
+          brightness 0.88
+        }
+      }
+    }
+    role WallMain {
+      base_texture "textures/stein1x/wall/wall_cement02"
+      tex_scale 1
+      grade {
+        tint 0.96 0.93 0.88
+        hue_shift 0
+        saturation 0.88
+        contrast 1.12
+        brightness 0.96
+      }
+      layer {
+        texture "textures/stein1x/base/base_cracks"
+        channel Wear
+        blend Vertex
+        strength 0.34
+        contrast 1.3
+        scale 1.5
+        height_min 0
+        height_max 0
+        grade {
+          tint 0.84 0.82 0.78
+          hue_shift 0
+          saturation 0.8
+          contrast 1.16
+          brightness 0.9
+        }
+      }
+      layer {
+        texture "textures/stein1x/terrain/terrain_mossystone01"
+        channel Moss
+        blend Vertex
+        strength 0.28
+        contrast 1.4
+        scale 1.4
+        height_min 0
+        height_max 144
+        grade {
+          tint 0.72 0.95 0.62
+          hue_shift 0
+          saturation 1.15
+          contrast 1.06
+          brightness 0.9
+        }
+      }
+      layer {
+        texture "textures/decals/scorch01"
+        channel Soot
+        blend Multiply
+        strength 0.18
+        contrast 1.2
+        scale 1.5
+        height_min 80
+        height_max 224
+        grade {
+          tint 0.74 0.7 0.66
+          hue_shift 0
+          saturation 0.6
+          contrast 1.12
+          brightness 0.86
+        }
+      }
+    }
+    role WallUpper {
+      base_texture "textures/stein1x/wall/wall_cement04"
+      tex_scale 1
+      grade {
+        tint 0.94 0.91 0.86
+        hue_shift 0
+        saturation 0.86
+        contrast 1.1
+        brightness 0.94
+      }
+      layer {
+        texture "textures/stein1x/terrain/terrain_mossystone03"
+        channel Vines
+        blend Vertex
+        strength 0.24
+        contrast 1.35
+        scale 1.3
+        height_min 96
+        height_max 288
+        grade {
+          tint 0.68 0.94 0.58
+          hue_shift 0
+          saturation 1.18
+          contrast 1.08
+          brightness 0.88
+        }
+      }
+    }
+    role Ceiling {
+      base_texture "textures/narmorx/base/wood02"
+      tex_scale 1.1
+      grade {
+        tint 0.88 0.78 0.66
+        hue_shift 0
+        saturation 0.96
+        contrast 1.12
+        brightness 0.84
+      }
+      layer {
+        texture "textures/decals/scorch02"
+        channel Soot
+        blend Multiply
+        strength 0.28
+        contrast 1.2
+        scale 1.4
+        height_min 0
+        height_max 0
+        grade {
+          tint 0.7 0.66 0.62
+          hue_shift 0
+          saturation 0.6
+          contrast 1.15
+          brightness 0.84
+        }
+      }
+    }
+    role Pillar {
+      base_texture "textures/stein1x/wall/wall_cement01"
+      tex_scale 1
+      grade {
+        tint 0.94 0.91 0.86
+        hue_shift 0
+        saturation 0.86
+        contrast 1.14
+        brightness 0.94
+      }
+      layer {
+        texture "textures/stein1x/terrain/terrain_mossystone01"
+        channel Moss
+        blend Vertex
+        strength 0.26
+        contrast 1.35
+        scale 1.5
+        height_min 0
+        height_max 96
+        grade {
+          tint 0.72 0.94 0.62
+          hue_shift 0
+          saturation 1.12
+          contrast 1.06
+          brightness 0.88
+        }
+      }
+    }
+    role Arch {
+      base_texture "textures/phillipk2x/walls/pk02_wall_big02b"
+      tex_scale 1
+      grade {
+        tint 0.96 0.92 0.86
+        hue_shift 0
+        saturation 0.84
+        contrast 1.14
+        brightness 0.94
+      }
+    }
+    role StairTread {
+      base_texture "textures/stein1x/base/base_cement01"
+      tex_scale 1.1
+      grade {
+        tint 0.92 0.9 0.85
+        hue_shift 0
+        saturation 0.86
+        contrast 1.12
+        brightness 0.94
+      }
+      layer {
+        texture "textures/terrain01x/ground/gravel01"
+        channel Wear
+        blend Vertex
+        strength 0.3
+        contrast 1.25
+        scale 1.6
+        height_min 0
+        height_max 0
+        grade {
+          tint 0.88 0.84 0.78
+          hue_shift 0
+          saturation 0.85
+          contrast 1.08
+          brightness 0.92
+        }
+      }
+    }
+    role StairRiser {
+      base_texture "textures/stein1x/base/base_crete01"
+      tex_scale 1
+      grade {
+        tint 0.86 0.84 0.8
+        hue_shift 0
+        saturation 0.84
+        contrast 1.14
+        brightness 0.9
+      }
+    }
+    role Ramp {
+      base_texture "textures/narmorx/floor/pavement"
+      tex_scale 1
+      grade {
+        tint 0.94 0.91 0.86
+        hue_shift 0
+        saturation 0.86
+        contrast 1.12
+        brightness 0.94
+      }
+      layer {
+        texture "textures/terrain01x/ground/mud01"
+        channel Dirt
+        blend Vertex
+        strength 0.3
+        contrast 1.25
+        scale 1.5
+        height_min 0
+        height_max 0
+        grade {
+          tint 0.78 0.7 0.58
+          hue_shift 0
+          saturation 0.86
+          contrast 1.08
+          brightness 0.88
+        }
+      }
+    }
+    role DoorFrame {
+      base_texture "textures/narmorx/base/wood01"
+      tex_scale 1
+      grade {
+        tint 0.92 0.8 0.66
+        hue_shift 0
+        saturation 0.98
+        contrast 1.14
+        brightness 0.88
+      }
+    }
+    role WindowFrame {
+      base_texture "textures/stein1x/trim/trim_cement01"
+      tex_scale 1
+      grade {
+        tint 0.9 0.88 0.84
+        hue_shift 0
+        saturation 0.84
+        contrast 1.14
+        brightness 0.92
+      }
+    }
+    role WindowGlass {
+      base_texture "textures/glassx/base/hexglass"
+      tex_scale 1
+      grade {
+        tint 0.92 0.96 1.02
+        hue_shift 0
+        saturation 0.75
+        contrast 1.06
+        brightness 0.92
+      }
+    }
+    role Trim {
+      base_texture "textures/stein1x/trim/trim_cement01"
+      tex_scale 1
+      grade {
+        tint 0.92 0.89 0.84
+        hue_shift 0
+        saturation 0.84
+        contrast 1.12
+        brightness 0.94
+      }
+    }
+    role MetalAccent {
+      base_texture "textures/exx/base/base_metal04"
+      tex_scale 1
+      grade {
+        tint 0.76 0.78 0.82
+        hue_shift 0
+        saturation 0.7
+        contrast 1.18
+        brightness 0.82
+      }
+      layer {
+        texture "textures/exx/base/base_metal05rust"
+        channel Rust
+        blend Vertex
+        strength 0.28
+        contrast 1.3
+        scale 1.5
+        height_min 0
+        height_max 0
+        grade {
+          tint 0.98 0.72 0.52
+          hue_shift 0
+          saturation 1.05
+          contrast 1.12
+          brightness 0.86
+        }
+      }
+    }
+    role Detail {
+      base_texture "textures/narmorx/wall/brick01_red"
+      tex_scale 1
+      grade {
+        tint 1.05 0.76 0.68
+        hue_shift 0
+        saturation 1.15
+        contrast 1.12
+        brightness 0.92
+      }
+    }
+  }
+
+  variant "garrison" {
+    display_name "Garrison"
+    grade {
+      tint 1.02 0.98 0.93
+      hue_shift 0
+      saturation 1
+      contrast 1.04
+      brightness 1.02
+    }
+    dirt_bias 0.75
+    wear_bias 0.7
+    greenery_bias 0.35
+    light_warmth 0.45
+    brightness 1.02
+    sun_color 1.04 0.94 0.8
+    sun_direction 0.54 -0.28 0.79
+    ambient_color 0.12 0.11 0.1
+    fog_color 0.12 0.12 0.13
+    fog_density 0.00035
+    sky "textures/skies/calm_sea"
+  }
+
+  variant "overgrown" {
+    display_name "Overgrown"
+    grade {
+      tint 0.92 1.02 0.88
+      hue_shift -4
+      saturation 1.1
+      contrast 1.08
+      brightness 0.96
+    }
+    dirt_bias 1.35
+    wear_bias 1.45
+    greenery_bias 2.4
+    light_warmth 0.15
+    brightness 0.98
+    sun_color 0.98 1.02 0.84
+    sun_direction 0.48 -0.36 0.8
+    ambient_color 0.1 0.13 0.09
+    fog_color 0.09 0.13 0.09
+    fog_density 0.0005
+    sky "textures/skies/heaven"
+    overrides {
+      role WallMain {
+        base_texture "textures/stein1x/terrain/terrain_mossystone01"
+        tex_scale 1
+        grade {
+          tint 0.88 1.04 0.78
+          hue_shift 0
+          saturation 1.12
+          contrast 1.1
+          brightness 0.94
+        }
+        layer {
+          texture "textures/stein1x/terrain/terrain_mossystone03"
+          channel Vines
+          blend Vertex
+          strength 0.62
+          contrast 1.35
+          scale 1.3
+          height_min 32
+          height_max 240
+          grade {
+            tint 0.7 1.1 0.58
+            hue_shift 0
+            saturation 1.25
+            contrast 1.08
+            brightness 0.92
+          }
+        }
+        layer {
+          texture "textures/terrain01x/ground/mud01"
+          channel Dirt
+          blend Vertex
+          strength 0.36
+          contrast 1.25
+          scale 1.6
+          height_min 0
+          height_max 48
+          grade {
+            tint 0.72 0.66 0.54
+            hue_shift 0
+            saturation 0.85
+            contrast 1.1
+            brightness 0.84
+          }
+        }
+      }
+    }
+  }
+
+  variant "winter" {
+    display_name "Winter"
+    grade {
+      tint 0.86 0.96 1.12
+      hue_shift -6
+      saturation 0.82
+      contrast 1.1
+      brightness 1.04
+    }
+    dirt_bias 0.55
+    wear_bias 0.9
+    greenery_bias 0.1
+    light_warmth -0.55
+    brightness 1.06
+    sun_color 0.86 0.96 1.14
+    sun_direction 0.42 0.34 0.84
+    ambient_color 0.12 0.15 0.2
+    fog_color 0.16 0.2 0.26
+    fog_density 0.0006
+    sky "textures/skies/exosystem"
+    overrides {
+      role Floor {
+        base_texture "textures/stein1x/floor/floor_tile01"
+        tex_scale 1.2
+        grade {
+          tint 0.88 0.96 1.1
+          hue_shift 0
+          saturation 0.78
+          contrast 1.1
+          brightness 1.02
+        }
+        layer {
+          texture "textures/terrain01x/ground/ice01"
+          channel Frost
+          blend Vertex
+          strength 0.6
+          contrast 1.25
+          scale 1.4
+          height_min 0
+          height_max 0
+          grade {
+            tint 0.92 1.04 1.18
+            hue_shift 0
+            saturation 0.85
+            contrast 1.05
+            brightness 1.12
+          }
+        }
+      }
+      role WallLower {
+        base_texture "textures/stein1x/base/base_crete02"
+        tex_scale 1
+        grade {
+          tint 0.84 0.94 1.08
+          hue_shift 0
+          saturation 0.78
+          contrast 1.12
+          brightness 1
+        }
+        layer {
+          texture "textures/terrain01x/ground/ice01"
+          channel Frost
+          blend Vertex
+          strength 0.52
+          contrast 1.3
+          scale 1.5
+          height_min 0
+          height_max 56
+          grade {
+            tint 0.94 1.05 1.18
+            hue_shift 0
+            saturation 0.8
+            contrast 1.05
+            brightness 1.14
+          }
+        }
+      }
+    }
+  }
+
+  kit {
+    rule "keep_skirting" {
+      kind Sweep
+      target WallFoot
+      profile "skirting_heavy"
+      material_role Trim
+      secondary_role WallLower
+      relief_depth 7
+      width 18
+      height 20
+      spacing 0
+      min_span 32
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Chiseled stone plinth base anchors fortress masonry walls."
+    }
+    rule "keep_cornice" {
+      kind Sweep
+      target WallHead
+      profile "cornice_stepped"
+      material_role Trim
+      secondary_role WallUpper
+      relief_depth 14
+      width 20
+      height 22
+      spacing 0
+      min_span 48
+      max_span 0
+      min_height 96
+      density_weight 1
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Corbelled stone cornice crowns upper keep walls beneath timber roofs."
+    }
+    rule "keep_door_arch" {
+      kind Module
+      target Doorway
+      profile "round_arch"
+      material_role Arch
+      secondary_role DoorFrame
+      relief_depth 8
+      width 96
+      height 128
+      spacing 0
+      min_span 48
+      max_span 320
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.85
+      soft false
+      emits_light false
+      reason "Romanesque round stone voussoir arch frames castle doorways cleanly."
+    }
+    rule "keep_window_mullions" {
+      kind Module
+      target Window
+      profile "window_mullions"
+      material_role WindowFrame
+      secondary_role WindowGlass
+      relief_depth 6
+      width 80
+      height 96
+      spacing 0
+      min_span 48
+      max_span 288
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.9
+      soft false
+      emits_light false
+      reason "Stone-and-iron mullion bars subdivide castle window embrasures."
+    }
+    rule "keep_pillar_plinth" {
+      kind Module
+      target Pillar
+      profile "pillar_plinth_cap"
+      material_role Trim
+      secondary_role Pillar
+      relief_depth 8
+      width 48
+      height 192
+      spacing 0
+      min_span 24
+      max_span 192
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Carved stone base plinth and capital dress load-bearing keep columns."
+    }
+    rule "keep_buttress" {
+      kind Module
+      target WallBay
+      profile "buttress_rib"
+      material_role Pillar
+      secondary_role Trim
+      relief_depth 8
+      width 36
+      height 192
+      spacing 256
+      min_span 128
+      max_span 0
+      min_height 0
+      density_weight 0.9
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Shallow wall buttresses break up long masonry curtains with fortress rhythm."
+    }
+    rule "keep_vault_rib" {
+      kind Module
+      target CeilingRib
+      profile "vault_rib"
+      material_role Arch
+      secondary_role Ceiling
+      relief_depth 18
+      width 192
+      height 28
+      spacing 224
+      min_span 128
+      max_span 0
+      min_height 128
+      density_weight 0.9
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Transverse stone vault ribs articulate high fortress halls."
+    }
+    rule "keep_torch" {
+      kind LightFixture
+      target Pillar
+      profile "torch_sconce"
+      material_role MetalAccent
+      secondary_role Detail
+      relief_depth 10
+      width 12
+      height 24
+      spacing 192
+      min_span 64
+      max_span 0
+      min_height 76
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.8
+      soft false
+      emits_light true
+      light_color 1.18 0.72 0.34
+      light_intensity 1.35
+      light_radius 290
+      reason "Wrought-iron wall torches cast warm firelight across corridors and pillars."
+    }
+    rule "keep_brazier" {
+      kind LightFixture
+      target Alcove
+      profile "brazier"
+      material_role MetalAccent
+      secondary_role Detail
+      relief_depth 24
+      width 28
+      height 36
+      spacing 0
+      min_span 64
+      max_span 192
+      min_height 0
+      density_weight 0.85
+      dial Clutter
+      dial_sensitivity 0.9
+      soft false
+      emits_light true
+      light_color 1.22 0.68 0.28
+      light_intensity 1.6
+      light_radius 340
+      reason "Iron fire brazier anchors stone alcoves with a strong warm focal beacon."
+    }
+    rule "keep_banner" {
+      kind Prop
+      target WallBay
+      profile "wall_banner"
+      material_role Detail
+      secondary_role MetalAccent
+      relief_depth 6
+      width 32
+      height 72
+      spacing 256
+      min_span 128
+      max_span 0
+      min_height 64
+      density_weight 0.8
+      dial Clutter
+      dial_sensitivity 1
+      soft true
+      emits_light false
+      reason "Heraldic cloth banner hangs flat against wide masonry bays without blocking movement."
+    }
+    rule "keep_barrel" {
+      kind Prop
+      target FloorMargin
+      profile "barrel_cyl"
+      material_role DoorFrame
+      secondary_role MetalAccent
+      relief_depth 24
+      width 24
+      height 34
+      spacing 256
+      min_span 96
+      max_span 0
+      min_height 0
+      density_weight 0.6
+      dial Clutter
+      dial_sensitivity 1.15
+      soft false
+      emits_light false
+      reason "Oak supply barrel tucked beside wall margins enriches garrison corners."
+    }
+    rule "keep_crate" {
+      kind Prop
+      target FloorMargin
+      profile "crate_box"
+      material_role DoorFrame
+      secondary_role MetalAccent
+      relief_depth 28
+      width 32
+      height 32
+      spacing 288
+      min_span 112
+      max_span 0
+      min_height 0
+      density_weight 0.5
+      dial Clutter
+      dial_sensitivity 1.15
+      soft false
+      emits_light false
+      reason "Timber supply crate adds medieval staging clutter out of sightlines."
+    }
+    rule "keep_ivy" {
+      kind FoliageCluster
+      target WallBay
+      profile "ivy_patch"
+      material_role Detail
+      secondary_role WallMain
+      relief_depth 6
+      width 48
+      height 64
+      spacing 192
+      min_span 96
+      max_span 0
+      min_height 32
+      density_weight 0.8
+      dial Greenery
+      dial_sensitivity 1.4
+      soft true
+      emits_light false
+      reason "Soft climbing ivy softens stone faces when greenery is active."
+    }
+    rule "keep_vines" {
+      kind FoliageCluster
+      target WallHead
+      profile "hanging_vines"
+      material_role Detail
+      secondary_role WallUpper
+      relief_depth 8
+      width 36
+      height 72
+      spacing 224
+      min_span 96
+      max_span 0
+      min_height 112
+      density_weight 0.75
+      dial Greenery
+      dial_sensitivity 1.5
+      soft true
+      emits_light false
+      reason "Draped fortress vines hang from high cornices without obstructing play."
+    }
+    rule "keep_moss" {
+      kind FoliageCluster
+      target FloorMargin
+      profile "moss_clump"
+      material_role Detail
+      secondary_role Floor
+      relief_depth 10
+      width 26
+      height 12
+      spacing 192
+      min_span 64
+      max_span 0
+      min_height 0
+      density_weight 0.75
+      dial Greenery
+      dial_sensitivity 1.4
+      soft true
+      emits_light false
+      reason "Soft moss clumps settle in damp flagstone wall joints."
+    }
+  }
+}

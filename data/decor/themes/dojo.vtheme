@@ -1,0 +1,663 @@
+// vtheme 1
+theme "dojo" {
+  display_name "Dojo"
+  version 1
+  category Ancient
+  asset_source ShippedOnly
+  description "Traditional martial-arts courtyard dojo of warm cedar timber framing, ivory shoji plaster, vermilion lacquer accents, paper-screen windows, hanging lanterns, and mossy zen gardens."
+  tags "dojo" "japanese" "wood" "timber" "shoji" "lantern" "martial" "zen"
+
+  gameplay_keep {
+    keep_collision true
+    keep_items true
+    keep_custom_textures false
+    keep_custom_lights false
+  }
+
+  materials {
+    role Floor {
+      base_texture "textures/narmorx/base/wood01"
+      tex_scale 1.15
+      grade {
+        tint 1.16 0.96 0.7
+        hue_shift 4
+        saturation 1.16
+        contrast 1.08
+        brightness 1.02
+      }
+      layer {
+        texture "textures/terrain01x/ground/sand02"
+        channel Wear
+        blend Vertex
+        strength 0.24
+        contrast 1.2
+        scale 1.6
+        height_min 0
+        height_max 0
+        grade {
+          tint 1.12 0.98 0.76
+          hue_shift 2
+          saturation 0.92
+          contrast 1.06
+          brightness 0.98
+        }
+      }
+      layer {
+        texture "textures/stein1x/terrain/terrain_mossystone01"
+        channel Moss
+        blend Vertex
+        strength 0.16
+        contrast 1.35
+        scale 1.5
+        height_min 0
+        height_max 0
+        grade {
+          tint 0.68 1.08 0.58
+          hue_shift -4
+          saturation 1.22
+          contrast 1.06
+          brightness 0.92
+        }
+      }
+    }
+    role FloorTrim {
+      base_texture "textures/narmorx/base/wood02"
+      tex_scale 1
+      grade {
+        tint 0.92 0.68 0.48
+        hue_shift 2
+        saturation 1.15
+        contrast 1.14
+        brightness 0.86
+      }
+    }
+    role WallLower {
+      base_texture "textures/trak4x/base/wood1c"
+      tex_scale 1
+      grade {
+        tint 1.06 0.8 0.54
+        hue_shift 4
+        saturation 1.18
+        contrast 1.12
+        brightness 0.9
+      }
+      layer {
+        texture "textures/terrain01x/ground/mud01"
+        channel Damp
+        blend Vertex
+        strength 0.22
+        contrast 1.25
+        scale 1.6
+        height_min 0
+        height_max 32
+        grade {
+          tint 0.76 0.68 0.54
+          hue_shift 0
+          saturation 0.85
+          contrast 1.08
+          brightness 0.86
+        }
+      }
+    }
+    role WallMain {
+      base_texture "textures/trak4x/wall/wall_plaster1"
+      tex_scale 1
+      grade {
+        tint 1.16 1.1 0.96
+        hue_shift 2
+        saturation 0.84
+        contrast 1.04
+        brightness 1.08
+      }
+      layer {
+        texture "textures/terrain01x/ground/sand01"
+        channel Dirt
+        blend Vertex
+        strength 0.22
+        contrast 1.2
+        scale 1.6
+        height_min 0
+        height_max 48
+        grade {
+          tint 1.04 0.94 0.78
+          hue_shift 2
+          saturation 0.85
+          contrast 1.05
+          brightness 0.98
+        }
+      }
+      layer {
+        texture "textures/stein1x/terrain/terrain_mossystone01"
+        channel Moss
+        blend Vertex
+        strength 0.18
+        contrast 1.35
+        scale 1.5
+        height_min 0
+        height_max 80
+        grade {
+          tint 0.68 1.06 0.58
+          hue_shift -4
+          saturation 1.2
+          contrast 1.06
+          brightness 0.92
+        }
+      }
+    }
+    role WallUpper {
+      base_texture "textures/trak4x/wall/wall_plaster3"
+      tex_scale 1
+      grade {
+        tint 1.14 1.08 0.94
+        hue_shift 2
+        saturation 0.84
+        contrast 1.04
+        brightness 1.06
+      }
+    }
+    role Ceiling {
+      base_texture "textures/trak4x/base/wood1d"
+      tex_scale 1.1
+      grade {
+        tint 0.96 0.74 0.52
+        hue_shift 4
+        saturation 1.14
+        contrast 1.12
+        brightness 0.86
+      }
+    }
+    role Pillar {
+      base_texture "textures/narmorx/base/wood02"
+      tex_scale 1
+      grade {
+        tint 1.08 0.64 0.44
+        hue_shift -2
+        saturation 1.28
+        contrast 1.14
+        brightness 0.88
+      }
+    }
+    role Arch {
+      base_texture "textures/trak4x/base/wood1c"
+      tex_scale 1
+      grade {
+        tint 1.04 0.76 0.5
+        hue_shift 2
+        saturation 1.2
+        contrast 1.14
+        brightness 0.88
+      }
+    }
+    role StairTread {
+      base_texture "textures/narmorx/base/wood01"
+      tex_scale 1.15
+      grade {
+        tint 1.12 0.9 0.64
+        hue_shift 4
+        saturation 1.14
+        contrast 1.1
+        brightness 0.96
+      }
+    }
+    role StairRiser {
+      base_texture "textures/narmorx/base/wood02"
+      tex_scale 1
+      grade {
+        tint 0.94 0.68 0.46
+        hue_shift 2
+        saturation 1.16
+        contrast 1.14
+        brightness 0.86
+      }
+    }
+    role Ramp {
+      base_texture "textures/stein1x/floor/floor_tile01"
+      tex_scale 1.1
+      grade {
+        tint 0.96 0.94 0.88
+        hue_shift 0
+        saturation 0.78
+        contrast 1.08
+        brightness 0.96
+      }
+      layer {
+        texture "textures/stein1x/terrain/terrain_mossystone01"
+        channel Moss
+        blend Vertex
+        strength 0.24
+        contrast 1.35
+        scale 1.5
+        height_min 0
+        height_max 0
+        grade {
+          tint 0.68 1.08 0.58
+          hue_shift -4
+          saturation 1.22
+          contrast 1.06
+          brightness 0.92
+        }
+      }
+    }
+    role DoorFrame {
+      base_texture "textures/narmorx/base/wood02"
+      tex_scale 1
+      grade {
+        tint 1.18 0.54 0.38
+        hue_shift -4
+        saturation 1.36
+        contrast 1.16
+        brightness 0.88
+      }
+    }
+    role WindowFrame {
+      base_texture "textures/trak4x/base/wood1c"
+      tex_scale 1
+      grade {
+        tint 0.98 0.72 0.48
+        hue_shift 2
+        saturation 1.18
+        contrast 1.14
+        brightness 0.88
+      }
+    }
+    role WindowGlass {
+      base_texture "textures/glassx/base/hexglass"
+      tex_scale 1
+      grade {
+        tint 1.24 1.16 0.96
+        hue_shift 4
+        saturation 0.75
+        contrast 1.04
+        brightness 1.14
+      }
+    }
+    role Trim {
+      base_texture "textures/narmorx/base/wood02"
+      tex_scale 1
+      grade {
+        tint 0.94 0.68 0.46
+        hue_shift 2
+        saturation 1.16
+        contrast 1.14
+        brightness 0.86
+      }
+    }
+    role MetalAccent {
+      base_texture "textures/exx/base/base_metal04"
+      tex_scale 1
+      grade {
+        tint 0.96 0.84 0.64
+        hue_shift 4
+        saturation 0.98
+        contrast 1.16
+        brightness 0.86
+      }
+    }
+    role Detail {
+      base_texture "textures/narmorx/wall/brick01_red"
+      tex_scale 1
+      grade {
+        tint 1.26 0.5 0.36
+        hue_shift -4
+        saturation 1.42
+        contrast 1.14
+        brightness 0.94
+      }
+    }
+  }
+
+  variant "autumn" {
+    display_name "Autumn"
+    grade {
+      tint 1.06 0.98 0.88
+      hue_shift 4
+      saturation 1.1
+      contrast 1.04
+      brightness 1.04
+    }
+    dirt_bias 0.65
+    wear_bias 0.65
+    greenery_bias 0.9
+    light_warmth 0.65
+    brightness 1.06
+    sun_color 1.18 0.88 0.56
+    sun_direction 0.64 -0.26 0.72
+    ambient_color 0.14 0.12 0.09
+    fog_color 0.16 0.12 0.09
+    fog_density 0.00038
+    sky "textures/skies/distant_sunset"
+  }
+
+  variant "lantern" {
+    display_name "Lantern"
+    grade {
+      tint 0.92 0.84 0.94
+      hue_shift -4
+      saturation 1.08
+      contrast 1.12
+      brightness 0.88
+    }
+    dirt_bias 0.55
+    wear_bias 0.6
+    greenery_bias 0.8
+    light_warmth 0.45
+    brightness 0.88
+    sun_color 0.56 0.52 0.86
+    sun_direction -0.44 0.34 0.83
+    ambient_color 0.08 0.07 0.12
+    fog_color 0.07 0.06 0.11
+    fog_density 0.00055
+    sky "textures/skies/purple_nebulae"
+  }
+
+  variant "mist" {
+    display_name "Mist"
+    grade {
+      tint 0.92 0.98 1.02
+      hue_shift -4
+      saturation 0.78
+      contrast 0.98
+      brightness 1.02
+    }
+    dirt_bias 0.7
+    wear_bias 0.7
+    greenery_bias 1.2
+    light_warmth -0.3
+    brightness 1.02
+    sun_color 0.88 0.96 1
+    sun_direction 0.46 0.32 0.83
+    ambient_color 0.15 0.17 0.18
+    fog_color 0.19 0.22 0.23
+    fog_density 0.00085
+    sky "textures/skies/calm_sea"
+  }
+
+  kit {
+    rule "doj_skirting" {
+      kind Sweep
+      target WallFoot
+      profile "skirting_bevel"
+      material_role FloorTrim
+      secondary_role WallLower
+      relief_depth 5
+      width 14
+      height 14
+      spacing 0
+      min_span 32
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Dark cedar sill beam joins shoji plaster walls to tatami-toned timber floors."
+    }
+    rule "doj_cornice" {
+      kind Sweep
+      target WallHead
+      profile "cornice_cove"
+      material_role Trim
+      secondary_role WallUpper
+      relief_depth 12
+      width 18
+      height 18
+      spacing 0
+      min_span 48
+      max_span 0
+      min_height 96
+      density_weight 1
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Curved timber eave beam crowns upper dojo walls cleanly."
+    }
+    rule "doj_stair_rail" {
+      kind Sweep
+      target StairEdge
+      profile "rail_bar"
+      material_role DoorFrame
+      secondary_role Trim
+      relief_depth 5
+      width 8
+      height 28
+      spacing 0
+      min_span 48
+      max_span 0
+      min_height 0
+      density_weight 0.95
+      dial Detail
+      dial_sensitivity 0.9
+      soft false
+      emits_light false
+      reason "Lacquered cedar balustrade edges dojo courtyard stairs."
+    }
+    rule "doj_door_lintel" {
+      kind Module
+      target Doorway
+      profile "flat_lintel"
+      material_role DoorFrame
+      secondary_role Trim
+      relief_depth 7
+      width 96
+      height 128
+      spacing 0
+      min_span 48
+      max_span 320
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.85
+      soft false
+      emits_light false
+      reason "Vermilion torii-inspired post-and-lintel frame highlights dojo entrances."
+    }
+    rule "doj_shoji_mullions" {
+      kind Module
+      target Window
+      profile "window_mullions"
+      material_role WindowFrame
+      secondary_role WindowGlass
+      relief_depth 5
+      width 96
+      height 96
+      spacing 0
+      min_span 48
+      max_span 320
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.9
+      soft false
+      emits_light false
+      reason "Fine cedar lattice mullions turn window openings into shoji screens."
+    }
+    rule "doj_shoji_pane" {
+      kind Module
+      target Window
+      profile "stained_glass_pane"
+      material_role WindowGlass
+      secondary_role WindowFrame
+      relief_depth 2
+      width 96
+      height 96
+      spacing 0
+      min_span 48
+      max_span 320
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.9
+      soft false
+      emits_light false
+      reason "Warm translucent rice-paper screen diffuses soft courtyard light."
+    }
+    rule "doj_pillar_plinth" {
+      kind Module
+      target Pillar
+      profile "pillar_plinth_cap"
+      material_role Trim
+      secondary_role Pillar
+      relief_depth 7
+      width 48
+      height 192
+      spacing 0
+      min_span 24
+      max_span 192
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Carved stone foot and timber bracket dress load-bearing dojo posts."
+    }
+    rule "doj_pilaster" {
+      kind Module
+      target WallBay
+      profile "wall_pilaster"
+      material_role Trim
+      secondary_role WallMain
+      relief_depth 6
+      width 24
+      height 192
+      spacing 192
+      min_span 96
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Exposed cedar wall posts subdivide plaster panels into traditional bays."
+    }
+    rule "doj_ceiling_beam" {
+      kind Module
+      target CeilingRib
+      profile "ceiling_girder"
+      material_role Trim
+      secondary_role Ceiling
+      relief_depth 16
+      width 192
+      height 22
+      spacing 192
+      min_span 128
+      max_span 0
+      min_height 128
+      density_weight 0.95
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Heavy cedar tie beams span open dojo training halls."
+    }
+    rule "doj_wall_lantern" {
+      kind LightFixture
+      target WallBay
+      profile "steampunk_lantern"
+      material_role Detail
+      secondary_role MetalAccent
+      relief_depth 10
+      width 14
+      height 24
+      spacing 192
+      min_span 80
+      max_span 0
+      min_height 80
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.85
+      soft false
+      emits_light true
+      light_color 1.28 0.86 0.44
+      light_intensity 1.4
+      light_radius 310
+      reason "Warm glowing wooden lantern casts tranquil amber light across timber bays."
+    }
+    rule "doj_pendant" {
+      kind LightFixture
+      target CeilingCenter
+      profile "ceiling_pendant"
+      material_role Detail
+      secondary_role MetalAccent
+      relief_depth 14
+      width 22
+      height 32
+      spacing 256
+      min_span 128
+      max_span 0
+      min_height 144
+      density_weight 0.9
+      dial Detail
+      dial_sensitivity 0.8
+      soft true
+      emits_light true
+      light_color 1.24 0.88 0.5
+      light_intensity 1.55
+      light_radius 360
+      reason "Suspended silk-and-cedar lantern illuminates central martial arenas."
+    }
+    rule "doj_scroll" {
+      kind Prop
+      target WallBay
+      profile "wall_banner"
+      material_role Detail
+      secondary_role Trim
+      relief_depth 5
+      width 28
+      height 72
+      spacing 256
+      min_span 128
+      max_span 0
+      min_height 64
+      density_weight 0.85
+      dial Clutter
+      dial_sensitivity 1
+      soft true
+      emits_light false
+      reason "Hanging vermilion martial scroll accents wide plaster wall bays."
+    }
+    rule "doj_ferns" {
+      kind FoliageCluster
+      target FloorMargin
+      profile "fern_cluster"
+      material_role Detail
+      secondary_role Floor
+      relief_depth 12
+      width 32
+      height 26
+      spacing 224
+      min_span 80
+      max_span 0
+      min_height 0
+      density_weight 0.8
+      dial Greenery
+      dial_sensitivity 1.35
+      soft true
+      emits_light false
+      reason "Courtyard ferns soften zen garden edges without blocking footing."
+    }
+    rule "doj_moss" {
+      kind FoliageCluster
+      target FloorMargin
+      profile "moss_clump"
+      material_role Detail
+      secondary_role Floor
+      relief_depth 10
+      width 24
+      height 12
+      spacing 192
+      min_span 64
+      max_span 0
+      min_height 0
+      density_weight 0.85
+      dial Greenery
+      dial_sensitivity 1.35
+      soft true
+      emits_light false
+      reason "Manicured zen moss pads nestle beside stone ramps and corner posts."
+    }
+  }
+}

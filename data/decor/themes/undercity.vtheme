@@ -1,0 +1,845 @@
+// vtheme 1
+theme "undercity" {
+  display_name "Undercity"
+  version 1
+  category Industrial
+  asset_source ShippedOnly
+  description "Subterranean sewer vaults and urban utility tunnels of water-stained red brick, poured concrete, corroded drainpipes, floor grates, and murky seepage."
+  tags "sewer" "undercity" "tunnel" "brick" "concrete" "damp" "grime" "pipes"
+
+  gameplay_keep {
+    keep_collision true
+    keep_items true
+    keep_custom_textures false
+    keep_custom_lights false
+  }
+
+  materials {
+    role Floor {
+      base_texture "textures/trak4x/base/base_concrete3"
+      tex_scale 1
+      grade {
+        tint 0.8 0.82 0.76
+        hue_shift 2
+        saturation 0.88
+        contrast 1.16
+        brightness 0.86
+      }
+      layer {
+        texture "textures/terrain01x/ground/mud02"
+        channel Damp
+        blend Vertex
+        strength 0.56
+        contrast 1.25
+        scale 1.5
+        height_min 0
+        height_max 0
+        grade {
+          tint 0.6 0.64 0.54
+          hue_shift 0
+          saturation 0.95
+          contrast 1.14
+          brightness 0.8
+        }
+      }
+      layer {
+        texture "textures/stein1x/terrain/terrain_mossystone02"
+        channel Moss
+        blend Vertex
+        strength 0.3
+        contrast 1.35
+        scale 1.6
+        height_min 0
+        height_max 0
+        grade {
+          tint 0.58 0.88 0.52
+          hue_shift 0
+          saturation 1.15
+          contrast 1.1
+          brightness 0.82
+        }
+      }
+    }
+    role FloorTrim {
+      base_texture "textures/trak4x/trim/trim_grate1"
+      tex_scale 1
+      grade {
+        tint 0.8 0.78 0.72
+        hue_shift 0
+        saturation 0.88
+        contrast 1.16
+        brightness 0.86
+      }
+    }
+    role WallLower {
+      base_texture "textures/trak4x/base/base_concrete4a"
+      tex_scale 1
+      grade {
+        tint 0.76 0.78 0.72
+        hue_shift 2
+        saturation 0.88
+        contrast 1.18
+        brightness 0.84
+      }
+      layer {
+        texture "textures/terrain01x/ground/mud02"
+        channel Damp
+        blend Vertex
+        strength 0.62
+        contrast 1.3
+        scale 1.5
+        height_min 0
+        height_max 68
+        grade {
+          tint 0.54 0.6 0.5
+          hue_shift 0
+          saturation 0.96
+          contrast 1.16
+          brightness 0.78
+        }
+      }
+      layer {
+        texture "textures/stein1x/terrain/terrain_mossystone02"
+        channel Moss
+        blend Vertex
+        strength 0.36
+        contrast 1.35
+        scale 1.4
+        height_min 0
+        height_max 88
+        grade {
+          tint 0.56 0.88 0.48
+          hue_shift 0
+          saturation 1.18
+          contrast 1.1
+          brightness 0.82
+        }
+      }
+    }
+    role WallMain {
+      base_texture "textures/narmorx/wall/brick01_red"
+      tex_scale 1
+      grade {
+        tint 0.86 0.76 0.68
+        hue_shift 0
+        saturation 0.92
+        contrast 1.18
+        brightness 0.86
+      }
+      layer {
+        texture "textures/terrain01x/ground/mud01"
+        channel Grime
+        blend Vertex
+        strength 0.42
+        contrast 1.3
+        scale 1.5
+        height_min 0
+        height_max 88
+        grade {
+          tint 0.58 0.56 0.48
+          hue_shift 0
+          saturation 0.85
+          contrast 1.15
+          brightness 0.8
+        }
+      }
+      layer {
+        texture "textures/stein1x/trim/trim_peeling01"
+        channel Wear
+        blend Vertex
+        strength 0.32
+        contrast 1.35
+        scale 1.4
+        height_min 24
+        height_max 160
+        grade {
+          tint 0.78 0.74 0.68
+          hue_shift 0
+          saturation 0.75
+          contrast 1.16
+          brightness 0.86
+        }
+      }
+      layer {
+        texture "textures/stein1x/terrain/terrain_mossystone02"
+        channel Moss
+        blend Vertex
+        strength 0.24
+        contrast 1.4
+        scale 1.5
+        height_min 0
+        height_max 128
+        grade {
+          tint 0.56 0.88 0.48
+          hue_shift 0
+          saturation 1.15
+          contrast 1.1
+          brightness 0.82
+        }
+      }
+    }
+    role WallUpper {
+      base_texture "textures/trak4x/wall/wall_brick1"
+      tex_scale 1
+      grade {
+        tint 0.8 0.74 0.68
+        hue_shift 0
+        saturation 0.86
+        contrast 1.18
+        brightness 0.82
+      }
+      layer {
+        texture "textures/decals/scorch02"
+        channel Soot
+        blend Multiply
+        strength 0.36
+        contrast 1.25
+        scale 1.4
+        height_min 96
+        height_max 288
+        grade {
+          tint 0.62 0.6 0.58
+          hue_shift 0
+          saturation 0.6
+          contrast 1.15
+          brightness 0.8
+        }
+      }
+    }
+    role Ceiling {
+      base_texture "textures/narmorx/base/concrete03"
+      tex_scale 1
+      grade {
+        tint 0.72 0.74 0.7
+        hue_shift 0
+        saturation 0.8
+        contrast 1.18
+        brightness 0.78
+      }
+      layer {
+        texture "textures/terrain01x/ground/mud02"
+        channel Damp
+        blend Vertex
+        strength 0.4
+        contrast 1.25
+        scale 1.5
+        height_min 0
+        height_max 0
+        grade {
+          tint 0.58 0.62 0.54
+          hue_shift 0
+          saturation 0.85
+          contrast 1.14
+          brightness 0.78
+        }
+      }
+    }
+    role Pillar {
+      base_texture "textures/narmorx/base/concrete05"
+      tex_scale 1
+      grade {
+        tint 0.78 0.78 0.74
+        hue_shift 0
+        saturation 0.84
+        contrast 1.18
+        brightness 0.84
+      }
+      layer {
+        texture "textures/trak4x/base/base_rust2"
+        channel Rust
+        blend Vertex
+        strength 0.36
+        contrast 1.3
+        scale 1.5
+        height_min 0
+        height_max 112
+        grade {
+          tint 0.96 0.7 0.48
+          hue_shift 0
+          saturation 1.1
+          contrast 1.14
+          brightness 0.84
+        }
+      }
+    }
+    role Arch {
+      base_texture "textures/trak4x/wall/wall_brick2"
+      tex_scale 1
+      grade {
+        tint 0.84 0.74 0.66
+        hue_shift 0
+        saturation 0.9
+        contrast 1.18
+        brightness 0.84
+      }
+    }
+    role StairTread {
+      base_texture "textures/exx/floor/floor_grate01"
+      tex_scale 1.1
+      grade {
+        tint 0.8 0.8 0.76
+        hue_shift 0
+        saturation 0.85
+        contrast 1.18
+        brightness 0.86
+      }
+      layer {
+        texture "textures/trak4x/base/base_rust1"
+        channel Rust
+        blend Vertex
+        strength 0.34
+        contrast 1.3
+        scale 1.5
+        height_min 0
+        height_max 0
+        grade {
+          tint 0.98 0.7 0.48
+          hue_shift 0
+          saturation 1.1
+          contrast 1.12
+          brightness 0.86
+        }
+      }
+    }
+    role StairRiser {
+      base_texture "textures/trak4x/base/base_concrete5a"
+      tex_scale 1
+      grade {
+        tint 0.74 0.76 0.72
+        hue_shift 0
+        saturation 0.82
+        contrast 1.18
+        brightness 0.82
+      }
+    }
+    role Ramp {
+      base_texture "textures/narmorx/floor/pavement"
+      tex_scale 1
+      grade {
+        tint 0.78 0.8 0.74
+        hue_shift 0
+        saturation 0.86
+        contrast 1.16
+        brightness 0.84
+      }
+    }
+    role DoorFrame {
+      base_texture "textures/trak4x/wall/wall_door1"
+      tex_scale 1
+      grade {
+        tint 0.82 0.8 0.74
+        hue_shift 0
+        saturation 0.88
+        contrast 1.18
+        brightness 0.86
+      }
+    }
+    role WindowFrame {
+      base_texture "textures/trak4x/trim/trim_trim1"
+      tex_scale 1
+      grade {
+        tint 0.78 0.78 0.74
+        hue_shift 0
+        saturation 0.84
+        contrast 1.18
+        brightness 0.84
+      }
+    }
+    role WindowGlass {
+      base_texture "textures/trak5x/misc/misc_glass"
+      tex_scale 1
+      grade {
+        tint 0.82 0.92 0.78
+        hue_shift 0
+        saturation 0.9
+        contrast 1.1
+        brightness 0.86
+      }
+    }
+    role Trim {
+      base_texture "textures/trak4x/trim/trim_trim1a"
+      tex_scale 1
+      grade {
+        tint 0.8 0.78 0.72
+        hue_shift 0
+        saturation 0.86
+        contrast 1.16
+        brightness 0.86
+      }
+    }
+    role MetalAccent {
+      base_texture "textures/trak7x/base/base_pipe1"
+      tex_scale 1
+      grade {
+        tint 0.84 0.78 0.68
+        hue_shift 0
+        saturation 0.92
+        contrast 1.18
+        brightness 0.86
+      }
+      layer {
+        texture "textures/trak4x/base/base_rust2"
+        channel Rust
+        blend Vertex
+        strength 0.42
+        contrast 1.3
+        scale 1.4
+        height_min 0
+        height_max 0
+        grade {
+          tint 1.02 0.7 0.46
+          hue_shift 0
+          saturation 1.15
+          contrast 1.14
+          brightness 0.86
+        }
+      }
+    }
+    role Detail {
+      base_texture "textures/trak7x/panel/panel_vent1"
+      tex_scale 1
+      grade {
+        tint 0.82 0.82 0.76
+        hue_shift 0
+        saturation 0.88
+        contrast 1.16
+        brightness 0.86
+      }
+    }
+  }
+
+  variant "drain" {
+    display_name "Drain"
+    grade {
+      tint 0.98 0.96 0.88
+      hue_shift 2
+      saturation 0.94
+      contrast 1.08
+      brightness 0.92
+    }
+    dirt_bias 1.35
+    wear_bias 1.25
+    greenery_bias 1.1
+    light_warmth 0.4
+    brightness 0.92
+    sun_color 0.94 0.86 0.62
+    sun_direction 0.45 -0.32 0.83
+    ambient_color 0.09 0.1 0.08
+    fog_color 0.09 0.1 0.08
+    fog_density 0.0008
+    sky "textures/skies/polluted_earth"
+  }
+
+  variant "toxic" {
+    display_name "Toxic"
+    grade {
+      tint 0.8 1.12 0.76
+      hue_shift -8
+      saturation 1.24
+      contrast 1.14
+      brightness 0.92
+    }
+    dirt_bias 1.65
+    wear_bias 1.5
+    greenery_bias 1.4
+    light_warmth -0.1
+    brightness 0.92
+    sun_color 0.64 1.16 0.5
+    sun_direction 0.42 -0.34 0.84
+    ambient_color 0.07 0.15 0.06
+    fog_color 0.06 0.16 0.06
+    fog_density 0.00105
+    sky "textures/skies/exosystem2"
+    overrides {
+      role Floor {
+        base_texture "textures/exx/floor/floor_grate01"
+        tex_scale 1
+        grade {
+          tint 0.74 0.96 0.7
+          hue_shift 0
+          saturation 1.15
+          contrast 1.18
+          brightness 0.88
+        }
+        layer {
+          texture "textures/liquids_slime/slime0"
+          channel Emissive
+          blend Add
+          strength 0.44
+          contrast 1.35
+          scale 1.5
+          height_min 0
+          height_max 0
+          grade {
+            tint 0.48 1.3 0.46
+            hue_shift 0
+            saturation 1.4
+            contrast 1.14
+            brightness 0.96
+          }
+        }
+      }
+    }
+  }
+
+  variant "substation" {
+    display_name "Substation"
+    grade {
+      tint 0.86 0.94 1.06
+      hue_shift -6
+      saturation 0.82
+      contrast 1.14
+      brightness 0.94
+    }
+    dirt_bias 0.9
+    wear_bias 1
+    greenery_bias 0.35
+    light_warmth -0.45
+    brightness 0.96
+    sun_color 0.76 0.88 1.06
+    sun_direction 0.48 0.3 0.82
+    ambient_color 0.08 0.11 0.15
+    fog_color 0.07 0.1 0.14
+    fog_density 0.0006
+    sky "textures/skies/calm_sea"
+    overrides {
+      role WallMain {
+        base_texture "textures/narmorx/base/concrete01"
+        tex_scale 1
+        grade {
+          tint 0.84 0.9 0.98
+          hue_shift 0
+          saturation 0.8
+          contrast 1.14
+          brightness 0.92
+        }
+        layer {
+          texture "textures/terrain01x/ground/mud02"
+          channel Damp
+          blend Vertex
+          strength 0.32
+          contrast 1.25
+          scale 1.5
+          height_min 0
+          height_max 56
+          grade {
+            tint 0.64 0.7 0.76
+            hue_shift 0
+            saturation 0.75
+            contrast 1.12
+            brightness 0.84
+          }
+        }
+      }
+    }
+  }
+
+  kit {
+    rule "und_skirting" {
+      kind Sweep
+      target WallFoot
+      profile "skirting_heavy"
+      material_role WallLower
+      secondary_role FloorTrim
+      relief_depth 7
+      width 18
+      height 18
+      spacing 0
+      min_span 32
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Concrete sewer curb guards lower brick vaults against runoff."
+    }
+    rule "und_pipe_twin" {
+      kind Sweep
+      target WallHead
+      profile "pipe_twin"
+      material_role MetalAccent
+      secondary_role Trim
+      relief_depth 14
+      width 18
+      height 20
+      spacing 0
+      min_span 64
+      max_span 0
+      min_height 100
+      density_weight 1
+      dial Detail
+      dial_sensitivity 1.1
+      soft false
+      emits_light false
+      reason "Overhead twin municipal water mains run through tunnel ceilings."
+    }
+    rule "und_low_pipe" {
+      kind Sweep
+      target WallFoot
+      profile "pipe_single"
+      material_role MetalAccent
+      secondary_role Trim
+      relief_depth 6
+      width 12
+      height 12
+      spacing 0
+      min_span 64
+      max_span 0
+      min_height 0
+      density_weight 0.85
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Floor-hugging corroded drainage pipe lines damp undercity walls."
+    }
+    rule "und_cables" {
+      kind Sweep
+      target CeilingRib
+      profile "cable_bundle"
+      material_role Detail
+      secondary_role MetalAccent
+      relief_depth 10
+      width 12
+      height 12
+      spacing 0
+      min_span 64
+      max_span 0
+      min_height 112
+      density_weight 0.8
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Subterranean utility cabling follows tunnel vault spans."
+    }
+    rule "und_stair_rail" {
+      kind Sweep
+      target StairEdge
+      profile "rail_bar"
+      material_role MetalAccent
+      secondary_role Trim
+      relief_depth 5
+      width 8
+      height 28
+      spacing 0
+      min_span 48
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.9
+      soft false
+      emits_light false
+      reason "Galvanized steel handrail stabilizes damp access stairs."
+    }
+    rule "und_door_arch" {
+      kind Module
+      target Doorway
+      profile "round_arch"
+      material_role Arch
+      secondary_role DoorFrame
+      relief_depth 8
+      width 96
+      height 128
+      spacing 0
+      min_span 48
+      max_span 320
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.85
+      soft false
+      emits_light false
+      reason "Masonry culvert arch frames subterranean tunnel transitions cleanly."
+    }
+    rule "und_window_mullions" {
+      kind Module
+      target Window
+      profile "window_mullions"
+      material_role WindowFrame
+      secondary_role WindowGlass
+      relief_depth 6
+      width 80
+      height 96
+      spacing 0
+      min_span 48
+      max_span 288
+      min_height 0
+      density_weight 0.9
+      dial Detail
+      dial_sensitivity 0.9
+      soft false
+      emits_light false
+      reason "Iron bar mullions secure drainage inspection openings."
+    }
+    rule "und_pillar_brace" {
+      kind Module
+      target Pillar
+      profile "pillar_tech_brace"
+      material_role MetalAccent
+      secondary_role Pillar
+      relief_depth 7
+      width 48
+      height 192
+      spacing 0
+      min_span 24
+      max_span 192
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Steel clamp bands reinforce damp concrete tunnel piers."
+    }
+    rule "und_ceiling_girder" {
+      kind Module
+      target CeilingRib
+      profile "ceiling_girder"
+      material_role MetalAccent
+      secondary_role Ceiling
+      relief_depth 18
+      width 192
+      height 26
+      spacing 192
+      min_span 128
+      max_span 0
+      min_height 128
+      density_weight 0.95
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Corroded steel shoring beams brace underground cistern roofs."
+    }
+    rule "und_wall_lamp" {
+      kind LightFixture
+      target WallBay
+      profile "wall_lamp_tech"
+      material_role MetalAccent
+      secondary_role Detail
+      relief_depth 6
+      width 14
+      height 24
+      spacing 224
+      min_span 96
+      max_span 0
+      min_height 84
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.8
+      soft false
+      emits_light true
+      light_color 1.12 0.96 0.58
+      light_intensity 1.35
+      light_radius 300
+      reason "Harsh sodium utility sconces pierce the damp undercity gloom."
+    }
+    rule "und_pendant" {
+      kind LightFixture
+      target CeilingCenter
+      profile "ceiling_pendant"
+      material_role MetalAccent
+      secondary_role Detail
+      relief_depth 14
+      width 22
+      height 32
+      spacing 256
+      min_span 128
+      max_span 0
+      min_height 144
+      density_weight 0.85
+      dial Detail
+      dial_sensitivity 0.8
+      soft true
+      emits_light true
+      light_color 1.06 0.98 0.66
+      light_intensity 1.5
+      light_radius 360
+      reason "Caged overhead utility bulb lights subterranean junctions."
+    }
+    rule "und_valve" {
+      kind Prop
+      target WallBay
+      profile "pipe_valve"
+      material_role MetalAccent
+      secondary_role Detail
+      relief_depth 10
+      width 20
+      height 20
+      spacing 224
+      min_span 96
+      max_span 0
+      min_height 48
+      density_weight 0.9
+      dial Clutter
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Sluice-gate wheel valve marks sewer control manifolds."
+    }
+    rule "und_vent" {
+      kind Prop
+      target WallBay
+      profile "vent_grate"
+      material_role Detail
+      secondary_role MetalAccent
+      relief_depth 4
+      width 32
+      height 24
+      spacing 224
+      min_span 96
+      max_span 0
+      min_height 24
+      density_weight 0.9
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Drainage grate and ventilation shaft face breaks up long tunnel walls."
+    }
+    rule "und_barrel" {
+      kind Prop
+      target FloorMargin
+      profile "barrel_cyl"
+      material_role Detail
+      secondary_role MetalAccent
+      relief_depth 24
+      width 24
+      height 34
+      spacing 256
+      min_span 96
+      max_span 0
+      min_height 0
+      density_weight 0.65
+      dial Clutter
+      dial_sensitivity 1.15
+      soft false
+      emits_light false
+      reason "Weathered utility drum sits clear of main tunnel paths."
+    }
+    rule "und_moss" {
+      kind FoliageCluster
+      target FloorMargin
+      profile "moss_clump"
+      material_role Detail
+      secondary_role Floor
+      relief_depth 10
+      width 26
+      height 12
+      spacing 192
+      min_span 64
+      max_span 0
+      min_height 0
+      density_weight 0.75
+      dial Greenery
+      dial_sensitivity 1.4
+      soft true
+      emits_light false
+      reason "Damp sewer moss collects where moisture pools along floor edges."
+    }
+  }
+}

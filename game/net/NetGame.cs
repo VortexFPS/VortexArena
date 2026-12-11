@@ -7461,6 +7461,8 @@ public sealed partial class NetGame : Node3D
 
             _editorHudShell.CommandSink ??= line => Menu.MenuState.Interp?.ExecuteLine(line);
             _editorHudShell.ClearMeasureCallback ??= () => _editor?.ClearMeasurePoints();
+            _editorHudShell.ApplyInspectorOp ??= ApplyEditorInspectorOp;
+            _editorHudShell.FocusSelectionCallback ??= FocusEditorSelection;
 
             _editorHudShell.SyncState(
                 isEditorSession: IsEditorGametype,
@@ -7477,6 +7479,7 @@ public sealed partial class NetGame : Node3D
                 SyncEditorHudToolState();
             }
             _editorHudShell.SyncCrosshairAndHints(_editor, Menu.MenuState.Cvars);
+            _editorHudShell.SyncInspector(_editor);
         }
 
         InfoMessagesPanel im = _fullHud.InfoMessages;
@@ -8651,6 +8654,12 @@ public sealed partial class NetGame : Node3D
 
         bool orthoOpen = _editorOrtho is { IsOpen: true };
         bool editorModalOpen = orthoOpen || EditorMenuOpen || EditorDialogOpen;
+
+        // (H4) While a text/numeric field inside the Inspector (or HUD shell) owns keyboard focus,
+        // swallow unhandled key events (e.g. key releases or shortcut keys) so typing numbers never
+        // triggers editor tool digits, G grid toggles, Delete, or gameplay binds.
+        if (!editorModalOpen && @event is InputEventKey && _editorHudShell is { HasTextInputFocus: true })
+            return true;
 
         // (H1) Cursor mode toggle/hold key (default Tab, live-resolved from EditorBinds `editor_cursor`).
         // Consumed on press, repeat, and release while editing so Tab never flashes the scoreboard.
@@ -9967,6 +9976,7 @@ public sealed partial class NetGame : Node3D
         interp.RegisterCommand("editor_patch", CmdEditorPatch);
         interp.RegisterCommand("editor_save", CmdEditorSave);
         interp.RegisterCommand("editor_camera", CmdEditorCamera);
+        interp.RegisterCommand("editor_focus", _ => FocusEditorSelection());
         interp.RegisterCommand("editor_prefab", CmdEditorPrefab);
         interp.RegisterCommand("editor_bots", CmdEditorBots);
         interp.RegisterCommand("editor_extrude", a =>
@@ -12105,21 +12115,8 @@ public sealed partial class NetGame : Node3D
             }
 
             case "frame":
-            {
-                if (_editor.Document is not { } doc
-                    || !VortexArena.Formats.Vmap.VmapEdit.TryGetSelectionCenter(
-                        doc, _editor.Session?.SelectedBrushIds() ?? new List<int>(),
-                        out System.Numerics.Vector3 centre))
-                {
-                    VortexArena.Common.Diagnostics.Log.Info("editor: select something to frame");
-                    return;
-                }
-                // Stand back along the current view direction rather than snapping to a fixed angle, so
-                // framing keeps the orientation the mapper was already working from.
-                System.Numerics.Vector3 back = Coords.ToQuake(_camera.GlobalTransform.Basis.Z);
-                MoveEditorCameraTo(centre + back * 256f);
+                FocusEditorSelection();
                 return;
-            }
 
             case "goto":
             {
@@ -12166,6 +12163,47 @@ public sealed partial class NetGame : Node3D
                     "editor_camera save <slot> | go <slot> | frame | goto <x y z> | here");
                 return;
         }
+    }
+
+    /// <summary>
+    /// Commit an undoable Inspector edit through <see cref="Vmap.EditorController.CommitOp"/> and refresh
+    /// the live rendered editor world (backlog H4).
+    /// </summary>
+    private bool ApplyEditorInspectorOp(VortexArena.Formats.Vmap.IVmapOp op)
+    {
+        if (_editor is null || op is null)
+            return false;
+        if (!_editor.CommitOp(op))
+            return false;
+        if (!_editor.LastOpDeferred)
+        {
+            _editor.BumpGeometryVersion();
+            RefreshEditorWorld();
+        }
+        return true;
+    }
+
+    /// <summary>
+    /// Frame the 3D fly camera on the current selection's bounding box (brushes, patches, or entities),
+    /// standing back along the current view direction (backlog H4 / <c>editor_focus</c> / <c>editor_camera frame</c>).
+    /// </summary>
+    private void FocusEditorSelection()
+    {
+        if (_editor is not { Document: { } doc, Session: { } session } || _camera is null)
+            return;
+
+        EditorInspectorSnapshot snap = EditorInspectorModel.BuildSnapshot(doc, session.Selection, _editor.Defs);
+        if (!snap.HasBounds)
+        {
+            VortexArena.Common.Diagnostics.Log.Info("editor: select something to frame");
+            return;
+        }
+
+        // Stand back along the current view direction so framing keeps the mapper's viewing angle.
+        float radius = snap.Size.Length() * 0.5f;
+        float standoff = MathF.Max(192f, radius * 2.2f + 64f);
+        System.Numerics.Vector3 back = Coords.ToQuake(_camera.GlobalTransform.Basis.Z);
+        MoveEditorCameraTo(snap.Center + back * standoff);
     }
 
     /// <summary>

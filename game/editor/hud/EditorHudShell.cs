@@ -56,6 +56,7 @@ public sealed partial class EditorHudShell : CanvasLayer
     private Control _root = null!;
     private EditorTopBar _topBar = null!;
     private EditorStatusBar _statusBar = null!;
+    private EditorInspectorPanel _inspector = null!;
     private EditorCrosshairLabel _crosshairLabel = null!;
     private EditorHintStrip _hintStrip = null!;
     private CenterContainer _cursorBannerAnchor = null!;
@@ -75,6 +76,8 @@ public sealed partial class EditorHudShell : CanvasLayer
     private EditorTone _toastTone = EditorTone.Info;
 
     private Action<string>? _commandSink;
+    private Func<IVmapOp, bool>? _applyInspectorOp;
+    private Action? _focusSelectionCallback;
     private EditorWorkspace _activeEditWorkspace = EditorWorkspaceInfo.DefaultWorkspace;
     private bool _built;
     private bool _suppressCursorPill;
@@ -84,6 +87,12 @@ public sealed partial class EditorHudShell : CanvasLayer
     private bool _hasCrosshairCacheKey;
     private CrosshairCacheKey _lastCrosshairCacheKey;
     private bool _wasSnapInvertedWhileDragging;
+    private bool _hasInspectorCache;
+    private VmapDocument? _lastInspectorDoc;
+    private int _lastInspectorGeomVersion;
+    private int _lastInspectorSelCount;
+    private int _lastInspectorSelHash;
+    private bool _lastInspectorTexLock;
 
     public EditorHudShell()
     {
@@ -148,6 +157,16 @@ public sealed partial class EditorHudShell : CanvasLayer
         }
     }
 
+    /// <summary>Right-docked collapsible Inspector panel for the active selection (backlog H4).</summary>
+    public EditorInspectorPanel Inspector
+    {
+        get
+        {
+            EnsureBuilt();
+            return _inspector;
+        }
+    }
+
     /// <summary>
     /// Active workspace. Reports <see cref="EditorWorkspace.Play"/> while playtesting inside an editor
     /// session, and the active edit workspace (<c>Blocks</c>, <c>Fly</c>, <c>Radiant</c>, or <c>Decorate</c>)
@@ -170,6 +189,40 @@ public sealed partial class EditorHudShell : CanvasLayer
             }
         }
     }
+
+    /// <summary>
+    /// Callback wired by the host (<c>NetGame</c>) to apply undoable Inspector edits through
+    /// <c>EditorController.CommitOp</c> and refresh the rendered editor world.
+    /// </summary>
+    public Func<IVmapOp, bool>? ApplyInspectorOp
+    {
+        get => _applyInspectorOp;
+        set
+        {
+            _applyInspectorOp = value;
+            if (_built)
+                _inspector.ApplyOpSink = DispatchInspectorOp;
+        }
+    }
+
+    /// <summary>Callback wired by the host to frame the camera onto the current selection.</summary>
+    public Action? FocusSelectionCallback
+    {
+        get => _focusSelectionCallback;
+        set
+        {
+            _focusSelectionCallback = value;
+            if (_built)
+                _inspector.FocusSelectionCallback = DispatchFocusSelection;
+        }
+    }
+
+    /// <summary>True when a text-entry control inside the HUD shell (such as an Inspector field) holds focus.</summary>
+    public bool HasTextInputFocus =>
+        _built && (_inspector.HasTextInputFocus
+                   || (IsInsideTree()
+                       && GetViewport()?.GuiGetFocusOwner() is LineEdit or TextEdit
+                       && _root.IsAncestorOf(GetViewport()!.GuiGetFocusOwner()!)));
 
     /// <summary>All registered <see cref="EditorHudPanel"/> instances hosted in this shell.</summary>
     public IReadOnlyList<EditorHudPanel> Panels => _panels;
@@ -527,7 +580,10 @@ public sealed partial class EditorHudShell : CanvasLayer
                 _toastAnchor.Visible = false;
             _crosshairLabel.Clear();
             _hintStrip.Clear();
+            _inspector.Clear();
             _hasCrosshairCacheKey = false;
+            _hasInspectorCache = false;
+            _lastInspectorDoc = null;
             _wasSnapInvertedWhileDragging = false;
             UpdateCursorBanner();
             return;
@@ -576,6 +632,74 @@ public sealed partial class EditorHudShell : CanvasLayer
         ToolRail?.Sync(state.ActiveTool, state.ShowRailDescription);
         OptionBar?.Sync(in state);
     }
+
+    /// <summary>
+    /// Incrementally synchronize the H4 collapsible Inspector panel from the live
+    /// <see cref="Vmap.EditorController"/>. Change-gated on document identity, <c>GeometryVersion</c>,
+    /// selection identity hash, and texture-lock flag so steady frames do zero winding recomputation.
+    /// </summary>
+    public void SyncInspector(Vmap.EditorController? controller)
+    {
+        EnsureBuilt();
+
+        if (!IsEditorSession || !IsEditing || _suppressCursorPill
+            || controller is not { Document: { } doc, Session: { } session })
+        {
+            _inspector.Clear();
+            _hasInspectorCache = false;
+            _lastInspectorDoc = null;
+            return;
+        }
+
+        IReadOnlyList<VmapSelection> selection = session.Selection;
+        int selCount = selection.Count;
+        int selHash = ComputeSelectionHash(selection);
+        int geomVer = controller.GeometryVersion;
+        bool texLock = controller.TextureLock;
+
+        if (_hasInspectorCache
+            && ReferenceEquals(doc, _lastInspectorDoc)
+            && geomVer == _lastInspectorGeomVersion
+            && selCount == _lastInspectorSelCount
+            && selHash == _lastInspectorSelHash
+            && texLock == _lastInspectorTexLock)
+        {
+            return;
+        }
+
+        _hasInspectorCache = true;
+        _lastInspectorDoc = doc;
+        _lastInspectorGeomVersion = geomVer;
+        _lastInspectorSelCount = selCount;
+        _lastInspectorSelHash = selHash;
+        _lastInspectorTexLock = texLock;
+
+        EditorInspectorSnapshot snapshot = EditorInspectorModel.BuildSnapshot(doc, selection, controller.Defs);
+        _inspector.Sync(in snapshot, doc, selection, controller.Defs, texLock);
+    }
+
+    /// <summary>
+    /// Directly synchronize the H4 collapsible Inspector panel from an explicit document and selection list.
+    /// </summary>
+    public void SyncInspector(
+        VmapDocument? doc,
+        IReadOnlyList<VmapSelection>? selection,
+        EntityDefs? defs = null,
+        bool textureLock = true)
+    {
+        EnsureBuilt();
+        _hasInspectorCache = false;
+        _lastInspectorDoc = doc;
+
+        if (!IsEditorSession || !IsEditing || _suppressCursorPill || doc is null || selection is null)
+        {
+            _inspector.Clear();
+            return;
+        }
+
+        EditorInspectorSnapshot snapshot = EditorInspectorModel.BuildSnapshot(doc, selection, defs);
+        _inspector.Sync(in snapshot, doc, selection, defs, textureLock);
+    }
     /// <summary>Route the cursor-mode key (<c>Tab</c>) into <see cref="Cursor"/> while editing.</summary>
     public bool HandleTabKey(bool pressed)
     {
@@ -619,7 +743,10 @@ public sealed partial class EditorHudShell : CanvasLayer
         {
             _crosshairLabel.Clear();
             _hintStrip.Clear();
+            _inspector.Clear();
             _hasCrosshairCacheKey = false;
+            _hasInspectorCache = false;
+            _lastInspectorDoc = null;
             _wasSnapInvertedWhileDragging = false;
             UpdateCursorBanner();
             return;
@@ -809,12 +936,50 @@ public sealed partial class EditorHudShell : CanvasLayer
         ToolRail = new EditorToolRail(DispatchCommand) { Name = "EditorToolRail" };
         AddPanel(ToolRail);
         AddPanel(ToolRail.DescriptionPanel);
+
+        _inspector = new EditorInspectorPanel(DispatchCommand, DispatchInspectorOp, DispatchFocusSelection)
+        {
+            Name = "EditorInspectorPanel",
+        };
+        AddPanel(_inspector);
     }
 
     private void DispatchCommand(string command)
     {
         if (!string.IsNullOrWhiteSpace(command))
             CommandSink?.Invoke(command);
+    }
+
+    private bool DispatchInspectorOp(IVmapOp op)
+    {
+        bool applied = _applyInspectorOp?.Invoke(op) == true;
+        if (applied)
+            _hasInspectorCache = false;
+        return applied;
+    }
+
+    private void DispatchFocusSelection()
+    {
+        if (_focusSelectionCallback is not null)
+            _focusSelectionCallback.Invoke();
+        else
+            DispatchCommand("editor_camera frame");
+    }
+
+    private static int ComputeSelectionHash(IReadOnlyList<VmapSelection> selection)
+    {
+        var hc = new HashCode();
+        hc.Add(selection.Count);
+        for (int i = 0; i < selection.Count; i++)
+        {
+            VmapSelection s = selection[i];
+            hc.Add(s.Kind);
+            hc.Add(s.BrushId);
+            hc.Add(s.FaceIndex);
+            hc.Add(s.PatchId);
+            hc.Add(s.EntityId);
+        }
+        return hc.ToHashCode();
     }
 
     private void BuildCursorBanner()

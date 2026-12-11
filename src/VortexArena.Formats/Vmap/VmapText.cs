@@ -132,6 +132,7 @@ public static class VmapText
         if (includeBlendMaps)
             WriteBlendMaps(sb, doc);
         WriteBlocks(sb, doc);
+        WriteDecor(sb, doc);
 
         return sb.ToString();
     }
@@ -334,6 +335,126 @@ public static class VmapText
         sb.Append("}\n");
     }
 
+    private static void WriteDecor(StringBuilder sb, VmapDocument doc)
+    {
+        VmapDecorState decor = doc.Decor;
+        if (decor.IsEmpty)
+            return;
+
+        DecorRecipeState r = decor.Recipe;
+        bool hasRecipeFields =
+            r.ThemeId.Length > 0
+            || r.VariantId.Length > 0
+            || r.Seed != DecorRecipeState.DefaultSeed
+            || !DecorRoomOverride.FloatEquals(r.Detail, DecorRecipeState.DefaultDetail)
+            || !DecorRoomOverride.FloatEquals(r.Wear, DecorRecipeState.DefaultWear)
+            || !DecorRoomOverride.FloatEquals(r.Clutter, DecorRecipeState.DefaultClutter)
+            || !DecorRoomOverride.FloatEquals(r.Greenery, DecorRecipeState.DefaultGreenery)
+            || !DecorRoomOverride.FloatEquals(r.LightWarmth, DecorRecipeState.DefaultLightWarmth)
+            || !DecorRoomOverride.FloatEquals(r.Brightness, DecorRecipeState.DefaultBrightness)
+            || r.KeepItems != DecorRecipeState.DefaultKeepItems
+            || r.KeepCustomTextures != DecorRecipeState.DefaultKeepCustomTextures
+            || r.KeepCustomLights != DecorRecipeState.DefaultKeepCustomLights;
+
+        sb.Append("\ndecor {\n");
+
+        if (hasRecipeFields)
+        {
+            sb.Append("  recipe {\n");
+            if (r.ThemeId.Length > 0)
+                sb.Append("    theme ").Append(Quote(r.ThemeId)).Append('\n');
+            if (r.VariantId.Length > 0)
+                sb.Append("    variant ").Append(Quote(r.VariantId)).Append('\n');
+            if (r.Seed != DecorRecipeState.DefaultSeed)
+                sb.Append("    seed ").Append(r.Seed).Append('\n');
+            sb.Append("    dials ")
+                .Append(F(r.Detail)).Append(' ')
+                .Append(F(r.Wear)).Append(' ')
+                .Append(F(r.Clutter)).Append(' ')
+                .Append(F(r.Greenery)).Append(' ')
+                .Append(F(r.LightWarmth)).Append(' ')
+                .Append(F(r.Brightness)).Append('\n');
+            sb.Append("    keep ")
+                .Append(r.KeepItems ? 1 : 0).Append(' ')
+                .Append(r.KeepCustomTextures ? 1 : 0).Append(' ')
+                .Append(r.KeepCustomLights ? 1 : 0).Append('\n');
+            sb.Append("  }\n");
+        }
+
+        if (decor.Corrections.Count > 0)
+        {
+            var sortedCorr = new List<DecorCorrection>(decor.Corrections);
+            sortedCorr.Sort(static (a, b) => StringComparer.Ordinal.Compare(a.TargetKey, b.TargetKey));
+            for (int i = 0; i < sortedCorr.Count; i++)
+            {
+                DecorCorrection c = sortedCorr[i];
+                sb.Append("  correction ")
+                    .Append(Quote(c.TargetKey)).Append(' ')
+                    .Append(Quote(c.OverrideClass)).Append(' ')
+                    .Append(Quote(c.RoomName)).Append(' ')
+                    .Append(Quote(c.RoomRole)).Append(' ')
+                    .Append(c.Ignore ? 1 : 0).Append('\n');
+            }
+        }
+
+        if (r.RoomOverrides.Count > 0)
+        {
+            var sortedRooms = new List<DecorRoomOverride>(r.RoomOverrides);
+            sortedRooms.Sort(static (a, b) => StringComparer.Ordinal.Compare(a.RoomKey, b.RoomKey));
+            for (int i = 0; i < sortedRooms.Count; i++)
+            {
+                DecorRoomOverride ro = sortedRooms[i];
+                sb.Append("  room ").Append(Quote(ro.RoomKey)).Append(' ')
+                    .Append(ro.ThemeId is null ? "-" : Quote(ro.ThemeId)).Append(' ')
+                    .Append(ro.VariantId is null ? "-" : Quote(ro.VariantId)).Append(' ')
+                    .Append(ro.Seed.HasValue ? ro.Seed.Value.ToString(CultureInfo.InvariantCulture) : "-").Append(' ')
+                    .Append(ro.Detail.HasValue ? F(ro.Detail.Value) : "-").Append(' ')
+                    .Append(ro.Wear.HasValue ? F(ro.Wear.Value) : "-").Append(' ')
+                    .Append(ro.Clutter.HasValue ? F(ro.Clutter.Value) : "-").Append(' ')
+                    .Append(ro.Greenery.HasValue ? F(ro.Greenery.Value) : "-").Append(' ')
+                    .Append(ro.LightWarmth.HasValue ? F(ro.LightWarmth.Value) : "-").Append(' ')
+                    .Append(ro.Brightness.HasValue ? F(ro.Brightness.Value) : "-").Append(' ');
+
+                string hidden = ro.HiddenLayers.Count == 0
+                    ? string.Empty
+                    : string.Join(",", ro.HiddenLayers.OrderBy(static s => s, StringComparer.Ordinal));
+                sb.Append(Quote(hidden)).Append('\n');
+            }
+        }
+
+        if (r.PieceOverrides.Count > 0)
+        {
+            var sortedPieces = new List<DecorPieceOverride>(r.PieceOverrides);
+            sortedPieces.Sort(static (a, b) => StringComparer.Ordinal.Compare(a.PieceId, b.PieceId));
+            for (int i = 0; i < sortedPieces.Count; i++)
+            {
+                DecorPieceOverride po = sortedPieces[i];
+                sb.Append("  piece ")
+                    .Append(Quote(po.PieceId)).Append(' ')
+                    .Append(po.Pinned ? 1 : 0).Append(' ')
+                    .Append(po.Removed ? 1 : 0).Append(' ')
+                    .Append(Quote(po.SwapModuleOrPropId)).Append(' ');
+                Vec3(sb, po.NudgeOffset);
+                sb.Append(' ').Append(F(po.YawOffsetDeg)).Append(' ')
+                    .Append(po.LightIntensityOverride.HasValue ? F(po.LightIntensityOverride.Value) : "-")
+                    .Append('\n');
+            }
+        }
+
+        for (int i = 0; i < r.PaintedMasks.Count; i++)
+        {
+            DecorPaintedMaskChannel m = r.PaintedMasks[i];
+            sb.Append("  mask ")
+                .Append(Quote(m.TargetKey)).Append(' ')
+                .Append(Quote(m.Channel)).Append(' ');
+            Vec3(sb, m.Center);
+            sb.Append(' ').Append(F(m.Radius))
+                .Append(' ').Append(F(m.Strength)).Append('\n');
+        }
+
+        sb.Append("}\n");
+    }
+
     private static void Ids(StringBuilder sb, string code, List<int> ids)
     {
         sb.Append(code);
@@ -406,6 +527,8 @@ public static class VmapText
         var blockPalette = new Dictionary<int, ushort>();
         ChunkCoord activeChunk = default;
         bool loadedAnyBlocks = false;
+        DecorParseState decorState = DecorParseState.None;
+        bool loadedAnyDecor = false;
         bool sawHeader = false;
         int lineNumber = 0;
 
@@ -464,6 +587,21 @@ public static class VmapText
                     patch = null;
                     entity = null;
                     ParseBlocksLine(doc, peek, lineNumber, ref blockState, blockPalette, ref activeChunk, ref loadedAnyBlocks);
+                    continue;
+                }
+            }
+
+            if (decorState != DecorParseState.None || line.StartsWith("decor"))
+            {
+                string[] peek = TokenizeBlocks(raw, lineNumber);
+                if (decorState != DecorParseState.None || (peek.Length > 0 && peek[0] == "decor"))
+                {
+                    FlushBlend();
+                    brush = null;
+                    face = null;
+                    patch = null;
+                    entity = null;
+                    ParseDecorLine(doc, peek, lineNumber, ref decorState, ref loadedAnyDecor);
                     continue;
                 }
             }
@@ -658,8 +796,12 @@ public static class VmapText
         FlushBlend();
         if (blockState != BlockParseState.None)
             throw Fail(lineNumber, "unterminated 'blocks' section (missing '}')");
+        if (decorState != DecorParseState.None)
+            throw Fail(lineNumber, "unterminated 'decor' section (missing '}')");
         if (loadedAnyBlocks)
             doc.Blocks.BumpBlockVersion();
+        if (loadedAnyDecor)
+            doc.Decor.BumpDecorVersion();
         return doc;
     }
 
@@ -878,6 +1020,206 @@ public static class VmapText
                     else
                     {
                         throw Fail(lineNumber, $"unknown record '{t}' inside block chunk");
+                    }
+                    break;
+            }
+        }
+    }
+
+    private enum DecorParseState
+    {
+        None,
+        DecorExpectOpen,
+        Decor,
+        RecipeExpectOpen,
+        Recipe,
+    }
+
+    private static void ParseDecorLine(
+        VmapDocument doc,
+        string[] tokens,
+        int lineNumber,
+        ref DecorParseState state,
+        ref bool loadedAnyDecor)
+    {
+        int i = 0;
+        while (i < tokens.Length)
+        {
+            string t = tokens[i];
+            if (t == ";")
+            {
+                i++;
+                continue;
+            }
+
+            switch (state)
+            {
+                case DecorParseState.None:
+                    if (t != "decor")
+                        throw Fail(lineNumber, $"unexpected token '{t}' before 'decor'");
+                    i++;
+                    state = DecorParseState.DecorExpectOpen;
+                    break;
+
+                case DecorParseState.DecorExpectOpen:
+                    if (t != "{")
+                        throw Fail(lineNumber, $"expected '{{' after 'decor', got '{t}'");
+                    i++;
+                    state = DecorParseState.Decor;
+                    loadedAnyDecor = true;
+                    break;
+
+                case DecorParseState.Decor:
+                    if (t == "}")
+                    {
+                        i++;
+                        state = DecorParseState.None;
+                    }
+                    else if (t == "recipe")
+                    {
+                        i++;
+                        state = DecorParseState.RecipeExpectOpen;
+                    }
+                    else if (t == "correction")
+                    {
+                        if (i + 5 >= tokens.Length)
+                            throw Fail(lineNumber, "'correction' needs targetKey, overrideClass, roomName, roomRole, ignore");
+                        doc.Decor.Corrections.Add(new DecorCorrection
+                        {
+                            TargetKey = tokens[i + 1],
+                            OverrideClass = tokens[i + 2],
+                            RoomName = tokens[i + 3],
+                            RoomRole = tokens[i + 4],
+                            Ignore = Int(tokens[i + 5], lineNumber) != 0,
+                        });
+                        i += 6;
+                    }
+                    else if (t == "room")
+                    {
+                        if (i + 11 >= tokens.Length)
+                            throw Fail(lineNumber, "'room' override needs 11 fields");
+                        var ro = new DecorRoomOverride
+                        {
+                            RoomKey = tokens[i + 1],
+                            ThemeId = tokens[i + 2] == "-" ? null : tokens[i + 2],
+                            VariantId = tokens[i + 3] == "-" ? null : tokens[i + 3],
+                            Seed = tokens[i + 4] == "-" ? null : Int(tokens[i + 4], lineNumber),
+                            Detail = tokens[i + 5] == "-" ? null : Float(tokens[i + 5], lineNumber),
+                            Wear = tokens[i + 6] == "-" ? null : Float(tokens[i + 6], lineNumber),
+                            Clutter = tokens[i + 7] == "-" ? null : Float(tokens[i + 7], lineNumber),
+                            Greenery = tokens[i + 8] == "-" ? null : Float(tokens[i + 8], lineNumber),
+                            LightWarmth = tokens[i + 9] == "-" ? null : Float(tokens[i + 9], lineNumber),
+                            Brightness = tokens[i + 10] == "-" ? null : Float(tokens[i + 10], lineNumber),
+                        };
+                        string hiddenCsv = tokens[i + 11];
+                        if (!string.IsNullOrEmpty(hiddenCsv))
+                        {
+                            foreach (string layer in hiddenCsv.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                                ro.HiddenLayers.Add(layer);
+                        }
+                        doc.Decor.Recipe.RoomOverrides.Add(ro);
+                        i += 12;
+                    }
+                    else if (t == "piece")
+                    {
+                        if (i + 9 >= tokens.Length)
+                            throw Fail(lineNumber, "'piece' override needs 9 fields");
+                        doc.Decor.Recipe.PieceOverrides.Add(new DecorPieceOverride
+                        {
+                            PieceId = tokens[i + 1],
+                            Pinned = Int(tokens[i + 2], lineNumber) != 0,
+                            Removed = Int(tokens[i + 3], lineNumber) != 0,
+                            SwapModuleOrPropId = tokens[i + 4],
+                            NudgeOffset = new Vector3(
+                                Float(tokens[i + 5], lineNumber),
+                                Float(tokens[i + 6], lineNumber),
+                                Float(tokens[i + 7], lineNumber)),
+                            YawOffsetDeg = Float(tokens[i + 8], lineNumber),
+                            LightIntensityOverride = tokens[i + 9] == "-" ? null : Float(tokens[i + 9], lineNumber),
+                        });
+                        i += 10;
+                    }
+                    else if (t == "mask")
+                    {
+                        if (i + 7 >= tokens.Length)
+                            throw Fail(lineNumber, "'mask' needs targetKey, channel, cx, cy, cz, radius, strength");
+                        doc.Decor.Recipe.PaintedMasks.Add(new DecorPaintedMaskChannel
+                        {
+                            TargetKey = tokens[i + 1],
+                            Channel = tokens[i + 2],
+                            Center = new Vector3(
+                                Float(tokens[i + 3], lineNumber),
+                                Float(tokens[i + 4], lineNumber),
+                                Float(tokens[i + 5], lineNumber)),
+                            Radius = Float(tokens[i + 6], lineNumber),
+                            Strength = Float(tokens[i + 7], lineNumber),
+                        });
+                        i += 8;
+                    }
+                    else
+                    {
+                        throw Fail(lineNumber, $"unknown record '{t}' inside 'decor'");
+                    }
+                    break;
+
+                case DecorParseState.RecipeExpectOpen:
+                    if (t != "{")
+                        throw Fail(lineNumber, $"expected '{{' after 'recipe', got '{t}'");
+                    i++;
+                    state = DecorParseState.Recipe;
+                    break;
+
+                case DecorParseState.Recipe:
+                    if (t == "}")
+                    {
+                        i++;
+                        state = DecorParseState.Decor;
+                    }
+                    else if (t == "theme")
+                    {
+                        if (i + 1 >= tokens.Length)
+                            throw Fail(lineNumber, "'theme' needs a theme id");
+                        doc.Decor.Recipe.ThemeId = tokens[i + 1];
+                        i += 2;
+                    }
+                    else if (t == "variant")
+                    {
+                        if (i + 1 >= tokens.Length)
+                            throw Fail(lineNumber, "'variant' needs a variant id");
+                        doc.Decor.Recipe.VariantId = tokens[i + 1];
+                        i += 2;
+                    }
+                    else if (t == "seed")
+                    {
+                        if (i + 1 >= tokens.Length)
+                            throw Fail(lineNumber, "'seed' needs an integer");
+                        doc.Decor.Recipe.Seed = Int(tokens[i + 1], lineNumber);
+                        i += 2;
+                    }
+                    else if (t == "dials")
+                    {
+                        if (i + 6 >= tokens.Length)
+                            throw Fail(lineNumber, "'dials' needs 6 values (detail wear clutter greenery lightWarmth brightness)");
+                        doc.Decor.Recipe.Detail = Float(tokens[i + 1], lineNumber);
+                        doc.Decor.Recipe.Wear = Float(tokens[i + 2], lineNumber);
+                        doc.Decor.Recipe.Clutter = Float(tokens[i + 3], lineNumber);
+                        doc.Decor.Recipe.Greenery = Float(tokens[i + 4], lineNumber);
+                        doc.Decor.Recipe.LightWarmth = Float(tokens[i + 5], lineNumber);
+                        doc.Decor.Recipe.Brightness = Float(tokens[i + 6], lineNumber);
+                        i += 7;
+                    }
+                    else if (t == "keep")
+                    {
+                        if (i + 3 >= tokens.Length)
+                            throw Fail(lineNumber, "'keep' needs 3 flags (keepItems keepCustomTextures keepCustomLights)");
+                        doc.Decor.Recipe.KeepItems = Int(tokens[i + 1], lineNumber) != 0;
+                        doc.Decor.Recipe.KeepCustomTextures = Int(tokens[i + 2], lineNumber) != 0;
+                        doc.Decor.Recipe.KeepCustomLights = Int(tokens[i + 3], lineNumber) != 0;
+                        i += 4;
+                    }
+                    else
+                    {
+                        throw Fail(lineNumber, $"unknown record '{t}' inside 'decor.recipe'");
                     }
                     break;
             }

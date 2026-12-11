@@ -140,15 +140,16 @@ public sealed partial class ClientEntityView : Node
             if (LocalBgmModel?.Invoke(id) == true || !_net.TryGetRemoteState(id, out NetEntityState s))
                 continue;
 
-            // Interpolated pose (origin + blended angles); fall back to the raw state if no interp yet.
-            if (!_net.SampleRemote(id, now, out NVec3 origin, out NVec3 angles))
+            // Interpolated pose (origin + blended angles + lean); fall back to the raw state if no interp yet.
+            if (!_net.SampleRemote(id, now, out NVec3 origin, out NVec3 angles, out NVec3 lean))
             {
                 origin = s.Origin;
                 angles = s.Angles;
+                lean = s.Lean;
             }
 
             _seen.Add(id);
-            DriveEntity(id, s, origin, angles, animationDelta);
+            DriveEntity(id, s, origin, angles, lean, animationDelta);
         }
 
         if (!_net.IsObserving && _net.SpectatingNetId == 0 && _net.LocalState is { Kind: NetEntityKind.Player } local
@@ -159,7 +160,7 @@ public sealed partial class ClientEntityView : Node
             NVec3 angles = _net.ActiveViewLocation is { SideScroll: true, FreeAim: true }
                 ? LocalViewLocationAim?.Invoke() ?? local.Angles
                 : local.Angles;
-            DriveEntity(_net.LocalNetId, local, _net.PredictedOrigin, angles, animationDelta);
+            DriveEntity(_net.LocalNetId, local, _net.PredictedOrigin, angles, local.Lean, animationDelta);
         }
 
         using (FrameProfiler.Scope("cev.cull"))
@@ -173,7 +174,7 @@ public sealed partial class ClientEntityView : Node
     //  Per-entity drive
     // =====================================================================================
 
-    private void DriveEntity(int id, in NetEntityState s, NVec3 origin, NVec3 angles, float animationDelta)
+    private void DriveEntity(int id, in NetEntityState s, NVec3 origin, NVec3 angles, NVec3 lean, float animationDelta)
     {
         Entity e = GetOrCreateProxy(id);
 
@@ -198,6 +199,10 @@ public sealed partial class ClientEntityView : Node
             e.Angles = angles;
             e.ViewPitch = 0f;
         }
+        // [lean] the playermodel lean offset (snapshot-blended like the angles) — EntityNode composes it
+        // onto the body render basis; nothing else reads it client-side. Orthogonal to the yaw-only body
+        // above: lean is its OWN render field and never routes through Angles, so both apply.
+        e.LeanAngles = lean;
         e.Velocity = s.Velocity;
         e.Frame = s.Frame;
         float oldSkin = e.Skin;

@@ -1766,7 +1766,7 @@ public sealed class ClientNet : IDisposable
             RemoteEntity re = GetOrCreateRemote(netId);
             re.State = s;
             bool teleported = (s.Flags & NetEntityFlags.Teleported) != 0;
-            var snap = new Snapshot { Time = serverTime, Origin = s.Origin, Angles = s.Angles };
+            var snap = new Snapshot { Time = serverTime, Origin = s.Origin, Angles = s.Angles, Lean = s.Lean };
             re.Interp.Note(snap, teleported, re.LastServerTime);
             re.LastServerTime = serverTime;
         }
@@ -1816,12 +1816,17 @@ public sealed class ClientNet : IDisposable
     /// typically <see cref="LatestServerTime"/> (a one-snapshot delay falls out of the two-snapshot lerp).
     /// </summary>
     public bool SampleRemote(int netId, float now, out NVec3 origin, out NVec3 angles)
+        => SampleRemote(netId, now, out origin, out angles, out _);
+
+    /// <inheritdoc cref="SampleRemote(int, float, out NVec3, out NVec3)"/>
+    public bool SampleRemote(int netId, float now, out NVec3 origin, out NVec3 angles, out NVec3 lean)
     {
         if (NoLerp)
         {
             // DP cl_nolerp 1: no two-snapshot interpolation — callers fall back to the raw newest state.
             origin = default;
             angles = default;
+            lean = default;
             return false;
         }
         if (_remotes.TryGetValue(netId, out RemoteEntity? re) && re.Interp.HasData)
@@ -1829,10 +1834,12 @@ public sealed class ClientNet : IDisposable
             Snapshot s = re.Interp.Sample(now);
             origin = s.Origin;
             angles = s.Angles;
+            lean = s.Lean;
             return true;
         }
         origin = default;
         angles = default;
+        lean = default;
         return false;
     }
 

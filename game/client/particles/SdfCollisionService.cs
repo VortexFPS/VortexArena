@@ -1,9 +1,9 @@
 using System;
+using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Threading;
-using System.Threading.Tasks;
 using Godot;
 using VortexArena.Common.Services;
 using VortexArena.Engine.Collision;
@@ -178,7 +178,7 @@ public sealed partial class SdfCollisionService : Node3D
             return;
         }
 
-        StartAsyncGeneration(collision, prms, bspHash, paramsHash, cacheVpath);
+        StartAsyncGeneration(collision.ShareForThread(), prms, bspHash, paramsHash, cacheVpath);
     }
 
     /// <summary>
@@ -340,46 +340,39 @@ public sealed partial class SdfCollisionService : Node3D
         _genCts = new CancellationTokenSource();
         CancellationToken token = _genCts.Token;
 
-        // The field we accumulate on the worker for the post-completion cache write. Append is single-threaded
-        // (Generate invokes onChunk serially per its contract), so no lock is needed on this list itself; the
-        // node creation is marshalled to the main thread.
-        var accumulated = new SdfField
-        {
-            VoxelSize = prms.VoxelSize,
-            ChunkSize = prms.ChunkSize,
-            Skirt = prms.Skirt,
-            Thickness = prms.Thickness,
-            GeneratorVersion = PsdfFile.GeneratorVersion,
-            BspHash = bspHash,
-            ParamsHash = paramsHash,
-        };
-
-        _ = Task.Run(() =>
+        // Run on a dedicated low-priority background thread with bounded worker concurrency so gameplay
+        // and rendering frames are never starved (issue #46).
+        string mapLabel = _mapName;
+        var worker = new Thread(() =>
         {
             try
             {
                 var gen = new SdfGenerator(prms);
-                gen.Generate(collision, chunk =>
-                {
-                    if (token.IsCancellationRequested)
-                        return;
-                    // Grid metadata is filled by the generator on the field it owns; we mirror the bits we
-                    // need for the cache write off the first chunk's geometry if the generator doesn't expose
-                    // them here. The chunk itself carries everything the runtime node needs.
-                    accumulated.Chunks.Add(chunk);
+                SdfField generatedField = gen.Generate(
+                    collision,
+                    chunk =>
+                    {
+                        if (token.IsCancellationRequested)
+                            return;
 
-                    // Marshal node creation onto the main thread — Godot scene-tree mutation is main-thread only.
-                    SdfChunk captured = chunk;
-                    Callable.From(() => OnChunkReady(captured, token)).CallDeferred();
-                }, token);
+                        // Marshal node creation onto the main thread — Godot scene-tree mutation is main-thread only.
+                        SdfChunk captured = chunk;
+                        Callable.From(() => OnChunkReady(captured, token)).CallDeferred();
+                    },
+                    token,
+                    SdfGenerator.RuntimeMaxDegreeOfParallelism);
 
                 if (token.IsCancellationRequested)
                     return;
 
-                // Persist the freshly generated field to the user cache for the warm path next load.
-                WriteUserCache(cacheVpath, accumulated);
+                // Stamp cache identity onto the returned field (preserves GridMins/GridDims* for cache reload).
+                generatedField.BspHash = bspHash;
+                generatedField.ParamsHash = paramsHash;
 
-                Callable.From(FinishBuild).CallDeferred();
+                // Persist the freshly generated field to the user cache for the warm path next load.
+                WriteUserCache(cacheVpath, generatedField);
+
+                Callable.From(() => { if (!token.IsCancellationRequested) FinishBuild(); }).CallDeferred();
             }
             catch (OperationCanceledException)
             {
@@ -387,16 +380,22 @@ public sealed partial class SdfCollisionService : Node3D
             }
             catch (Exception ex)
             {
-                GD.PushWarning($"[ParticleSDF] generation failed for '{_mapName}': {ex.Message}");
-                Callable.From(FinishBuild).CallDeferred();
+                GD.PushWarning($"[ParticleSDF] generation failed for '{mapLabel}': {ex.Message}");
+                Callable.From(() => { if (!token.IsCancellationRequested) FinishBuild(); }).CallDeferred();
             }
-        }, token);
+        })
+        {
+            Name = "ParticleSDF",
+            IsBackground = true,
+            Priority = ThreadPriority.BelowNormal,
+        };
+        worker.Start();
     }
 
     /// <summary>Main-thread: turn one generated chunk into a collider node. (CallDeferred marshal target.)</summary>
     private void OnChunkReady(SdfChunk chunk, CancellationToken token)
     {
-        if (token.IsCancellationRequested)
+        if (token.IsCancellationRequested || !IsInsideTree())
             return;
         AddChunkNode(chunk, ref _generatedChunks);
     }
@@ -468,9 +467,6 @@ public sealed partial class SdfCollisionService : Node3D
         {
             Name = $"sdf_{chunk.Cx}_{chunk.Cy}_{chunk.Cz}",
             Size = new Vector3(boxEdge, boxEdge, boxEdge),
-            // Box is centered on its node origin (the §A.4 sampling-convention assumption), so place the node
-            // at the cell center in Godot space.
-            GlobalPosition = Coords.ToGodot(cellCenterQ),
             Texture = BuildSdfTexture(chunk),
             Visible = false, // start disabled; UpdateProximity / small-map path enables.
         };
@@ -485,6 +481,13 @@ public sealed partial class SdfCollisionService : Node3D
         };
 
         AddChild(node);
+        // Box is centered on its node origin (the §A.4 sampling-convention assumption), so place the node
+        // at the cell center in Godot space AFTER AddChild so Godot never logs !is_inside_tree() (issue #46).
+        Vector3 godotCenter = Coords.ToGodot(cellCenterQ);
+        if (IsInsideTree())
+            node.GlobalPosition = godotCenter;
+        else
+            node.Position = godotCenter;
 
         if (Cv(ParticleCvars.SdfDebug) != 0f)
             record.DebugBox = AddDebugBox(cellCenterQ, chunkSize);
@@ -538,7 +541,7 @@ public sealed partial class SdfCollisionService : Node3D
                 int qz = gy;
                 int srcIndex = qx + res * (qy + res * qz);
                 float d = (srcIndex >= 0 && srcIndex < src.Length) ? src[srcIndex] : 0f;
-                BitConverter.GetBytes(d).CopyTo(sliceBytes, o);
+                BinaryPrimitives.WriteSingleLittleEndian(sliceBytes.AsSpan(o, bytesPerTexel), d);
                 o += bytesPerTexel;
             }
             layers.Add(Image.CreateFromData(res, res, false, SdfTextureFormat, sliceBytes));
@@ -609,10 +612,14 @@ public sealed partial class SdfCollisionService : Node3D
         {
             Name = "sdf_debug_box",
             Mesh = box,
-            GlobalPosition = Coords.ToGodot(cellCenterQ),
             Visible = false,
         };
         AddChild(mi);
+        Vector3 godotCenter = Coords.ToGodot(cellCenterQ);
+        if (IsInsideTree())
+            mi.GlobalPosition = godotCenter;
+        else
+            mi.Position = godotCenter;
         return mi;
     }
 

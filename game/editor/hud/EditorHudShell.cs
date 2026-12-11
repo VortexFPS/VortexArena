@@ -46,6 +46,24 @@ public sealed partial class EditorHudShell : CanvasLayer
     /// <summary>Cvar: serialized per-hint usage counts for <see cref="EditorHintsDisplayMode.UntilLearned"/> persistence.</summary>
     public const string CvarHintsLearned = "cl_editor_hints_learned";
 
+    /// <summary>Cvar: selection bounding-box size label visibility (0 = never, 1 = while dragging, 2 = always; default 2).</summary>
+    public const string CvarSizeLabels = "cl_editor_size_labels";
+
+    /// <summary>Cvar: editor measurement units (0 = game units 'u', 1 = metres 'm' at 32u = 1m; default 0).</summary>
+    public const string CvarUnits = "cl_editor_units";
+
+    /// <summary>Cvar: use colour-blind safe axis triad on handles and the orientation tripod (default 0).</summary>
+    public const string CvarColorblindAxes = "cl_editor_colorblind_axes";
+
+    /// <summary>Cvar: show the H10 player-size wireframe &amp; eye-height scale ghost (default 0).</summary>
+    public const string CvarPlayerGhost = "cl_editor_player_ghost";
+
+    /// <summary>Cvar: show the H10 ledge reachability overlay tinted by step/jump/crouch-jump height (default 0).</summary>
+    public const string CvarReachOverlay = "cl_editor_reach_overlay";
+
+    /// <summary>Cvar: first-run editor tour completion flag (0 = show tour on first entry, 1 = dismissed; default 0).</summary>
+    public const string CvarTourDone = "cl_editor_tour_done";
+
     private readonly List<EditorHudPanel> _panels = new();
     private readonly HashSet<EditorWorkspace> _loadedWorkspaces = new()
     {
@@ -54,10 +72,13 @@ public sealed partial class EditorHudShell : CanvasLayer
     };
 
     private Control _root = null!;
+    private EditorGizmoOverlay _gizmoOverlay = null!;
     private EditorTopBar _topBar = null!;
     private EditorStatusBar _statusBar = null!;
     private EditorCrosshairLabel _crosshairLabel = null!;
     private EditorHintStrip _hintStrip = null!;
+    private EditorToastStack _toastStack = null!;
+    private EditorTourCard _tourCard = null!;
     private CenterContainer _cursorBannerAnchor = null!;
     private PanelContainer _cursorBanner = null!;
     private HBoxContainer _cursorBannerRow = null!;
@@ -68,12 +89,6 @@ public sealed partial class EditorHudShell : CanvasLayer
     private EditorInputCombo _cursorBannerPeekCombo = null!;
     private Label _cursorBannerPeekLabel = null!;
 
-    private CenterContainer _toastAnchor = null!;
-    private PanelContainer _toastPanel = null!;
-    private Label _toastLabel = null!;
-    private ulong _toastExpireMsec;
-    private EditorTone _toastTone = EditorTone.Info;
-
     private Action<string>? _commandSink;
     private EditorWorkspace _activeEditWorkspace = EditorWorkspaceInfo.DefaultWorkspace;
     private bool _built;
@@ -81,6 +96,7 @@ public sealed partial class EditorHudShell : CanvasLayer
     private bool _cursorBannerRaisedForHints;
     private float _hudScale = 1f;
     private string? _lastSyncedLearnedCvar;
+    private string? _lastSyncedTourDoneCvar;
     private bool _hasCrosshairCacheKey;
     private CrosshairCacheKey _lastCrosshairCacheKey;
     private bool _wasSnapInvertedWhileDragging;
@@ -97,6 +113,39 @@ public sealed partial class EditorHudShell : CanvasLayer
 
     /// <summary>Contextual hint catalog and per-action learned tracker (backlog H5).</summary>
     public EditorHintTracker Hints { get; } = new();
+
+    /// <summary>First-run tour state model (backlog H10).</summary>
+    public EditorTourModel Tour { get; } = new(active: false);
+
+    /// <summary>Click-through gizmo read-out &amp; orientation tripod overlay (backlog H9/H10).</summary>
+    public EditorGizmoOverlay GizmoOverlay
+    {
+        get
+        {
+            EnsureBuilt();
+            return _gizmoOverlay;
+        }
+    }
+
+    /// <summary>Stacked confirmation toast list (backlog H10).</summary>
+    public EditorToastStack ToastStack
+    {
+        get
+        {
+            EnsureBuilt();
+            return _toastStack;
+        }
+    }
+
+    /// <summary>Dismissible bottom-right first-run tour card (backlog H10).</summary>
+    public EditorTourCard TourCard
+    {
+        get
+        {
+            EnsureBuilt();
+            return _tourCard;
+        }
+    }
 
     /// <summary>Click-through crosshair readout overlay (backlog H5, replacing legacy <c>EditorActionPanel</c>).</summary>
     public EditorCrosshairLabel CrosshairLabel
@@ -216,6 +265,12 @@ public sealed partial class EditorHudShell : CanvasLayer
         cvars.Register(CvarWaypointLinks, "1", CvarFlags.Save);
         cvars.Register(CvarHintsMode, "1", CvarFlags.Save);
         cvars.Register(CvarHintsLearned, "", CvarFlags.Save);
+        cvars.Register(CvarSizeLabels, "2", CvarFlags.Save);
+        cvars.Register(CvarUnits, "0", CvarFlags.Save);
+        cvars.Register(CvarColorblindAxes, "0", CvarFlags.Save);
+        cvars.Register(CvarPlayerGhost, "0", CvarFlags.Save);
+        cvars.Register(CvarReachOverlay, "0", CvarFlags.Save);
+        cvars.Register(CvarTourDone, "0", CvarFlags.Save);
     }
 
     /// <summary>
@@ -316,6 +371,28 @@ public sealed partial class EditorHudShell : CanvasLayer
 
             Log.Info("editor hints: learned progress reset");
         });
+
+        interp.RegisterCommand("editor_tour", argv =>
+        {
+            EditorHudShell? shell = shellResolver();
+            string arg = argv.Count > 1 ? argv[1].ToLowerInvariant() : "replay";
+            if (arg is "0" or "off" or "dismiss" or "done" or "hide")
+            {
+                if (shell is not null)
+                    shell.DismissTour(Menu.MenuState.Cvars);
+                else
+                    Menu.MenuState.Cvars?.Set(CvarTourDone, "1");
+                Log.Info("editor tour: dismissed");
+                return;
+            }
+
+            if (shell is not null)
+                shell.RestartTour(Menu.MenuState.Cvars);
+            else
+                Menu.MenuState.Cvars?.Set(CvarTourDone, "0");
+
+            Log.Info("editor tour: replaying first-run tour");
+        });
     }
 
     public override void _Ready()
@@ -400,29 +477,53 @@ public sealed partial class EditorHudShell : CanvasLayer
         return true;
     }
 
-    /// <summary>Display a transient click-through status toast beneath <see cref="TopBar"/>.</summary>
-    public void ShowStatusToast(string message, EditorTone tone = EditorTone.Info, double durationSeconds = 3.5)
+    /// <summary>Display a transient click-through confirmation toast in the stacked toast list beneath <see cref="TopBar"/>.</summary>
+    public void ShowStatusToast(
+        string message,
+        EditorTone tone = EditorTone.Info,
+        double durationSeconds = 3.5,
+        EditorIconId? icon = null)
     {
         EnsureBuilt();
         if (string.IsNullOrWhiteSpace(message))
-        {
-            HideStatusToast();
             return;
-        }
 
-        _toastTone = tone;
-        _toastLabel.Text = message.Trim();
-        _toastExpireMsec = Time.GetTicksMsec() + (ulong)Math.Max(500.0, durationSeconds * 1000.0);
-        StyleToast();
-        _toastAnchor.Visible = Visible;
+        _toastStack.Push(message, tone, durationSeconds, icon);
+        _toastStack.Visible = Visible && _toastStack.ActiveCount > 0;
     }
 
-    /// <summary>Dismiss the transient status toast immediately.</summary>
+    /// <summary>Dismiss all active confirmation toasts immediately.</summary>
     public void HideStatusToast()
     {
-        _toastExpireMsec = 0;
         if (_built)
-            _toastAnchor.Visible = false;
+            _toastStack.Clear();
+    }
+
+    /// <summary>Replay the H10 first-run tour from step 0 and clear <see cref="CvarTourDone"/>.</summary>
+    public void RestartTour(CvarService? cvars = null)
+    {
+        EnsureBuilt();
+        CvarService? target = cvars ?? Menu.MenuState.Cvars;
+        if (target is not null)
+        {
+            _lastSyncedTourDoneCvar = "0";
+            target.Set(CvarTourDone, "0");
+        }
+        _tourCard.RestartTour();
+        _tourCard.SyncVisibility(IsEditorSession && IsEditing, _suppressCursorPill, PointerVisible);
+    }
+
+    /// <summary>Dismiss the H10 first-run tour and persist <c>cl_editor_tour_done 1</c>.</summary>
+    public void DismissTour(CvarService? cvars = null)
+    {
+        EnsureBuilt();
+        CvarService? target = cvars ?? Menu.MenuState.Cvars;
+        if (target is not null)
+        {
+            _lastSyncedTourDoneCvar = "1";
+            target.Set(CvarTourDone, "1");
+        }
+        _tourCard.DismissTour();
     }
 
     /// <summary>Register a panel with the shell so its scale, hit-testing, and interactivity stay in sync.</summary>
@@ -488,7 +589,7 @@ public sealed partial class EditorHudShell : CanvasLayer
             _hudScale = clampedScale;
             _root.Theme = EditorHudStyle.GetTheme(_hudScale);
             StyleCursorBanner();
-            StyleToast();
+            _toastStack.ApplyHudScale(_hudScale);
             _crosshairLabel.ApplyHudScale(_hudScale);
             _hintStrip.ApplyHudScale(_hudScale);
             for (int i = 0; i < _panels.Count; i++)
@@ -523,10 +624,12 @@ public sealed partial class EditorHudShell : CanvasLayer
                 Cursor.Reset();
             if (Visible)
                 Visible = false;
-            if (_toastAnchor.Visible)
-                _toastAnchor.Visible = false;
+            if (_toastStack.Visible)
+                _toastStack.Visible = false;
+            _gizmoOverlay.Clear();
             _crosshairLabel.Clear();
             _hintStrip.Clear();
+            _tourCard.SyncVisibility(shellActive: false, suppressed: true, pointerVisible: false);
             _hasCrosshairCacheKey = false;
             _wasSnapInvertedWhileDragging = false;
             UpdateCursorBanner();
@@ -549,10 +652,8 @@ public sealed partial class EditorHudShell : CanvasLayer
             UpdateCursorBanner();
         }
 
-        if (_toastExpireMsec > 0 && Time.GetTicksMsec() >= _toastExpireMsec)
-            HideStatusToast();
-        else if (_toastExpireMsec > 0 && !_toastAnchor.Visible)
-            _toastAnchor.Visible = true;
+        _toastStack.Tick(Time.GetTicksMsec(), Visible);
+        _tourCard.SyncVisibility(active, _suppressCursorPill, PointerVisible);
     }
 
     /// <summary>Feed live bar data into <see cref="TopBar"/> and <see cref="StatusBar"/> (change-gated).</summary>
@@ -668,6 +769,56 @@ public sealed partial class EditorHudShell : CanvasLayer
         UpdateCursorBanner();
     }
 
+    /// <summary>
+    /// Synchronize the H9/H10 click-through gizmo overlay (size labels, live drag delta/snap/typed pills,
+    /// bottom-left 3D orientation tripod) and first-run tour cvar state (<c>cl_editor_tour_done</c>).
+    /// </summary>
+    public void SyncGizmoOverlay(Vmap.EditorController? controller, CvarService? cvars = null)
+    {
+        EnsureBuilt();
+
+        bool active = IsEditorSession && IsEditing;
+        if (!active)
+        {
+            _gizmoOverlay.Clear();
+            _tourCard.SyncVisibility(shellActive: false, suppressed: true, pointerVisible: false);
+            return;
+        }
+
+        EditorSizeLabelMode sizeMode = EditorSizeLabelMode.Always;
+        EditorUnitMode unitMode = EditorUnitMode.GameUnits;
+        bool colorblindAxes = false;
+
+        if (cvars is not null)
+        {
+            sizeMode = EditorDragReadoutModel.ParseSizeLabelMode(cvars.GetString(CvarSizeLabels));
+            unitMode = EditorDragReadoutModel.ParseUnitMode(cvars.GetString(CvarUnits));
+            string rawCb = cvars.GetString(CvarColorblindAxes);
+            colorblindAxes = !string.IsNullOrWhiteSpace(rawCb) && cvars.GetFloat(CvarColorblindAxes) != 0f;
+
+            string tourDone = cvars.GetString(CvarTourDone);
+            if (!string.Equals(tourDone, _lastSyncedTourDoneCvar, StringComparison.Ordinal))
+            {
+                _lastSyncedTourDoneCvar = tourDone;
+                bool done = !string.IsNullOrWhiteSpace(tourDone) && cvars.GetFloat(CvarTourDone) != 0f;
+                if (done)
+                    Tour.Dismiss();
+                else
+                    _tourCard.RestartTour();
+            }
+        }
+
+        _gizmoOverlay.Sync(
+            controller,
+            ActiveWorkspace,
+            sizeMode,
+            unitMode,
+            colorblindAxes,
+            _suppressCursorPill,
+            _hudScale);
+        _tourCard.SyncVisibility(active, _suppressCursorPill, PointerVisible);
+    }
+
     /// <summary>Record one use of <paramref name="hintId"/> and persist learned counts when needed.</summary>
     public void RecordHintUse(string hintId, CvarService? cvars = null)
     {
@@ -762,6 +913,9 @@ public sealed partial class EditorHudShell : CanvasLayer
         _root.SetAnchorsAndOffsetsPreset(Control.LayoutPreset.FullRect);
         AddChild(_root);
 
+        _gizmoOverlay = new EditorGizmoOverlay();
+        _root.AddChild(_gizmoOverlay);
+
         BuildDockedBars();
 
         _crosshairLabel = new EditorCrosshairLabel();
@@ -773,7 +927,19 @@ public sealed partial class EditorHudShell : CanvasLayer
         _root.AddChild(_hintStrip);
         BuildCursorBanner();
         BuildToolPanels();
-        BuildToast();
+
+        _tourCard = new EditorTourCard(Tour, OnTourCardDismissed);
+        AddPanel(_tourCard);
+
+        _toastStack = new EditorToastStack();
+        _toastStack.ApplyHudScale(_hudScale);
+        _root.AddChild(_toastStack);
+    }
+
+    private void OnTourCardDismissed()
+    {
+        _lastSyncedTourDoneCvar = "1";
+        Menu.MenuState.Cvars?.Set(CvarTourDone, "1");
     }
 
     private void BuildDockedBars()
@@ -888,39 +1054,6 @@ public sealed partial class EditorHudShell : CanvasLayer
         StyleCursorBanner();
     }
 
-    private void BuildToast()
-    {
-        _toastAnchor = new CenterContainer
-        {
-            Name = "StatusToastAnchor",
-            Visible = false,
-            MouseFilter = Control.MouseFilterEnum.Ignore,
-            AnchorLeft = 0f,
-            AnchorRight = 1f,
-            AnchorTop = 0f,
-            AnchorBottom = 0f,
-            GrowVertical = Control.GrowDirection.End,
-        };
-        _root.AddChild(_toastAnchor);
-
-        _toastPanel = new PanelContainer
-        {
-            Name = "StatusToast",
-            MouseFilter = Control.MouseFilterEnum.Ignore,
-        };
-        _toastAnchor.AddChild(_toastPanel);
-
-        _toastLabel = new Label
-        {
-            Name = "ToastLabel",
-            VerticalAlignment = VerticalAlignment.Center,
-            MouseFilter = Control.MouseFilterEnum.Ignore,
-        };
-        _toastPanel.AddChild(_toastLabel);
-
-        StyleToast();
-    }
-
     private void StyleCursorBanner()
     {
         if (!_built)
@@ -948,28 +1081,6 @@ public sealed partial class EditorHudShell : CanvasLayer
         _cursorBannerPeekCombo.HudScale = _hudScale;
         _cursorBannerPeekLabel.AddThemeFontSizeOverride(EditorHudStyle.PropFontSize, captionPx);
         _cursorBannerPeekLabel.AddThemeColorOverride(EditorHudStyle.PropFontColor, EditorHudPalette.DimText);
-    }
-
-    private void StyleToast()
-    {
-        if (!_built)
-            return;
-
-        int topOffset = EditorHudStyle.Px(EditorTopBar.BaseHeight + 44f, _hudScale);
-        _toastAnchor.OffsetTop = topOffset;
-        _toastAnchor.OffsetBottom = topOffset;
-        _toastAnchor.OffsetLeft = 0f;
-        _toastAnchor.OffsetRight = 0f;
-
-        Color accent = EditorHudPalette.ForTone(_toastTone);
-        _toastPanel.AddThemeStyleboxOverride(
-            EditorHudStyle.PropPanel,
-            EditorHudStyle.MakeChipBox(accent, _hudScale, filled: false));
-
-        _toastLabel.AddThemeFontSizeOverride(
-            EditorHudStyle.PropFontSize,
-            EditorHudStyle.Px(EditorHudStyle.BaseCaptionFontSize, _hudScale));
-        _toastLabel.AddThemeColorOverride(EditorHudStyle.PropFontColor, EditorHudPalette.Bright);
     }
 
     private void ApplyCursorBannerOffset()

@@ -45,6 +45,42 @@ public static class EditorHudPalette
     /// <summary>World Z-axis semantic blue (<c>#42a5f5</c>).</summary>
     public static readonly Color AxisZ = new(0.259f, 0.647f, 0.961f, 1f);
 
+    /// <summary>Colour-blind safe X-axis vermilion (Okabe-Ito, <c>cl_editor_colorblind_axes 1</c>).</summary>
+    public static readonly Color AxisXColorBlind = new(0.898f, 0.369f, 0.000f, 1f);
+
+    /// <summary>Colour-blind safe Y-axis bright yellow (Okabe-Ito, <c>cl_editor_colorblind_axes 1</c>).</summary>
+    public static readonly Color AxisYColorBlind = new(0.941f, 0.894f, 0.259f, 1f);
+
+    /// <summary>Colour-blind safe Z-axis sky blue (Okabe-Ito, <c>cl_editor_colorblind_axes 1</c>).</summary>
+    public static readonly Color AxisZColorBlind = new(0.337f, 0.706f, 0.914f, 1f);
+
+    /// <summary>Resolve the active X/Y/Z axis palette, switching to the colour-blind triad when requested.</summary>
+    public static (Color X, Color Y, Color Z) AxisColors(bool colorBlind)
+        => colorBlind
+            ? (AxisXColorBlind, AxisYColorBlind, AxisZColorBlind)
+            : (AxisX, AxisY, AxisZ);
+
+    /// <summary>Reachability overlay colour for walkable / step ledges (<see cref="ReachClass.Step"/>).</summary>
+    public static readonly Color ReachStep = new(0.349f, 0.898f, 0.482f, 0.90f);
+
+    /// <summary>Reachability overlay colour for jumpable ledges (<see cref="ReachClass.Jump"/>).</summary>
+    public static readonly Color ReachJump = new(0.302f, 0.851f, 1.000f, 0.90f);
+
+    /// <summary>Reachability overlay colour for crouch-jump / ramp ledges (<see cref="ReachClass.CrouchJumpOrRamp"/>).</summary>
+    public static readonly Color ReachCrouchJump = new(1.000f, 0.761f, 0.149f, 0.90f);
+
+    /// <summary>Reachability overlay colour for unreachable ledges (<see cref="ReachClass.Unreachable"/>).</summary>
+    public static readonly Color ReachUnreachable = new(1.000f, 0.400f, 0.443f, 0.85f);
+
+    /// <summary>Resolve a <see cref="ReachClass"/> to its semantic overlay colour.</summary>
+    public static Color ForReachClass(ReachClass reachClass) => reachClass switch
+    {
+        ReachClass.Step => ReachStep,
+        ReachClass.Jump => ReachJump,
+        ReachClass.CrouchJumpOrRamp => ReachCrouchJump,
+        _ => ReachUnreachable,
+    };
+
     /// <summary>Positive / clean status green (<c>#6fd08c</c>).</summary>
     public static readonly Color Good = new(0.435f, 0.816f, 0.549f, 1f);
 

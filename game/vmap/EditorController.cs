@@ -126,6 +126,40 @@ public sealed partial class EditorController : Node3D
     private NVec3 _dragDelta;           // current (snapped) offset, previewed but not yet applied
     private VmapPicking.SnapResult _dragSnap;
 
+    /// <summary>The active 3D editor camera, or null until attached.</summary>
+    public Camera3D? Camera => _camera;
+
+    /// <summary>Mid-drag numeric entry buffer (backlog H9): type digits + Enter during a drag for exact values.</summary>
+    public EditorTypedDragInput TypedDrag { get; } = new();
+
+    /// <summary>World-space point where the active drag began (for snap-guide lines).</summary>
+    public NVec3 DragStartPoint => _dragStartPoint;
+
+    /// <summary>True when the H10 player-size scale ghost overlay is enabled (<c>cl_editor_player_ghost</c>).</summary>
+    public bool ShowPlayerGhost => Cvar(Editor.Hud.EditorHudShell.CvarPlayerGhost, 0f) != 0f;
+
+    /// <summary>True when the H10 ledge reachability overlay is enabled (<c>cl_editor_reach_overlay</c>).</summary>
+    public bool ShowReachOverlay => Cvar(Editor.Hud.EditorHudShell.CvarReachOverlay, 0f) != 0f;
+
+    /// <summary>True when the colour-blind axis palette is enabled (<c>cl_editor_colorblind_axes</c>).</summary>
+    public bool ColorblindAxes => Cvar(Editor.Hud.EditorHudShell.CvarColorblindAxes, 0f) != 0f;
+
+    /// <summary>Floor point where a dropped player-size ghost is pinned, or null to track the live crosshair floor.</summary>
+    public NVec3? PinnedPlayerGhostFloor { get; private set; }
+
+    /// <summary>Compute the axis-aligned bounds enclosing the current selection (brushes, patches, and entities).</summary>
+    public bool TryGetSelectionBounds(out NVec3 mins, out NVec3 maxs)
+    {
+        mins = NVec3.Zero;
+        maxs = NVec3.Zero;
+        if (_document is null || _session is null || _session.Selection.Count == 0)
+            return false;
+
+        return VmapEdit.TryGetSelectionBounds(
+            _document, _session.SelectedBrushIds(), SelectedPatchIds(), SelectedEntityIds(), Defs,
+            out mins, out maxs);
+    }
+
     /// <summary>The live edit session, or null until a map has been opened for editing.</summary>
     public VmapEditSession? Session => _session;
 
@@ -958,6 +992,7 @@ public sealed partial class EditorController : Node3D
             _dragScale = NVec3.One;
             _dragAxis = handle.Kind == HandleKind.ScaleUniform ? NVec3.Zero : handle.Axis;
             _dragSnap = default;
+            TypedDrag.Clear();
             _dragging = true;
             return true;
         }
@@ -1183,10 +1218,24 @@ public sealed partial class EditorController : Node3D
             return;
         }
 
-        // An axis-constrained drag snaps per-component and skips geometry snapping: pulling the Z arrow to a
-        // vertex 300 units off in X is not what the mapper asked for, and it is exactly what the free-3D
-        // resolver would do.
-        if (_grabbedHandle is { Kind: HandleKind.MoveAxis or HandleKind.MovePlane })
+        // An axis-constrained drag snaps per-component and never pulls off-axis; on a single-axis MoveAxis
+        // drag with geometry snapping active, also check 1D alignment along that axis against nearby brushes
+        // so the H9 snap guide ("Lines up with Brush #N face") engages cleanly with zero off-axis drift.
+        if (_grabbedHandle is { Kind: HandleKind.MoveAxis } axisHandle)
+        {
+            if (SnapEnabled && !SnapInverted && TrySnapAlongAxis(axisHandle.Axis, raw, out NVec3 snappedDelta, out VmapPicking.SnapResult axisSnap))
+            {
+                _dragDelta = snappedDelta;
+                _dragSnap = axisSnap;
+                return;
+            }
+
+            _dragDelta = new NVec3(SnapDistance(raw.X), SnapDistance(raw.Y), SnapDistance(raw.Z));
+            _dragSnap = default;
+            return;
+        }
+
+        if (_grabbedHandle is { Kind: HandleKind.MovePlane })
         {
             _dragDelta = new NVec3(SnapDistance(raw.X), SnapDistance(raw.Y), SnapDistance(raw.Z));
             _dragSnap = default;
@@ -1241,38 +1290,103 @@ public sealed partial class EditorController : Node3D
         if (!_dragging || _session is null)
             return false;
 
+        return CommitActiveDrag(_dragDelta, DragAngle, _dragScale);
+    }
+
+    /// <summary>
+    /// Commit an exact user-typed mid-drag value (backlog H9) along the active drag axis, rotation ring,
+    /// or scale handle without grid or angle re-quantization. Returns true when geometry changed.
+    /// </summary>
+    public bool ApplyTypedDragValue(float value)
+    {
+        if (!_dragging || _session is null || !float.IsFinite(value))
+            return false;
+
+        if (Mode == ToolMode.Rotate)
+            return CommitActiveDrag(NVec3.Zero, value, NVec3.One);
+
+        if (Mode == ToolMode.Scale)
+        {
+            if (value < ScaleSelectionOp.MinFactor)
+            {
+                Log.Info("editor: typed scale must be positive");
+                CancelDrag();
+                return false;
+            }
+
+            NVec3 scale = new(value, value, value);
+            if (_grabbedHandle is { Kind: HandleKind.ScaleAxis } sh)
+            {
+                scale = new NVec3(
+                    MathF.Abs(sh.Axis.X) > 0.5f ? value : 1f,
+                    MathF.Abs(sh.Axis.Y) > 0.5f ? value : 1f,
+                    MathF.Abs(sh.Axis.Z) > 0.5f ? value : 1f);
+            }
+            return CommitActiveDrag(NVec3.Zero, 0f, scale);
+        }
+
+        // Linear move / face push / control-point displacement along the active drag axis.
+        NVec3 dir;
+        if (_dragSelection.Kind == VmapSelectionKind.Face && _dragAxis.LengthSquared() > 1e-4f)
+            dir = NVec3.Normalize(_dragAxis);
+        else if (_grabbedHandle is { Kind: HandleKind.MoveAxis } mh && mh.Axis.LengthSquared() > 1e-4f)
+            dir = NVec3.Normalize(mh.Axis);
+        else if (_grabbedHandle is { Kind: HandleKind.MovePlane } mp)
+            dir = _dragDelta.LengthSquared() > 1e-4f ? NVec3.Normalize(_dragDelta) : NVec3.Normalize(mp.Axis);
+        else if (_dragAxis.LengthSquared() > 1e-4f)
+            dir = NVec3.Normalize(_dragAxis);
+        else if (_dragDelta.LengthSquared() > 1e-4f)
+            dir = NVec3.Normalize(_dragDelta);
+        else
+            dir = new NVec3(1f, 0f, 0f);
+
+        return CommitActiveDrag(dir * value, 0f, NVec3.One);
+    }
+
+    private bool CommitActiveDrag(NVec3 delta, float angle, NVec3 scale)
+    {
+        if (!_dragging || _session is null)
+            return false;
+
         VmapSelection sel = _dragSelection;
-        NVec3 delta = _dragDelta;
-        NVec3 scale = _dragScale;
-        float angle = DragAngle;
         ToolMode mode = Mode;
+
+        if (_strokeMapId != 0)
+        {
+            bool painted = EndPaintStroke();
+            CancelDrag();
+            return painted;
+        }
 
         // Resolve everything that depends on the grabbed handle BEFORE clearing it: RotationAxis() reads the
         // grabbed ring, and the manipulator origin is the scale pivot.
         NVec3 rotAxis = RotationAxis();
         bool havePivot = TryGetManipulatorOrigin(out NVec3 pivot);
+        int grabbedControl = _grabbedControl;
         CancelDrag();
 
-        if (_strokeMapId != 0)
-            return EndPaintStroke();
-
-        if (_grabbedControl >= 0)
-            return EndControlPointDrag(delta);
+        if (grabbedControl >= 0)
+        {
+            _grabbedControl = grabbedControl;
+            bool ok = EndControlPointDrag(delta);
+            _grabbedControl = -1;
+            return ok;
+        }
 
         if (mode == ToolMode.Rotate)
         {
             // Rotate the whole selection about its own centre, on the axis of the ring that was grabbed.
             List<int> rotIds = _session.SelectedBrushIds();
             List<int> rotPatches = SelectedPatchIds();
-            if (angle == 0f || !havePivot || (rotIds.Count == 0 && rotPatches.Count == 0))
+            List<int> rotEntities = SelectedEntityIds();
+            if (angle == 0f || !havePivot || (rotIds.Count == 0 && rotPatches.Count == 0 && rotEntities.Count == 0))
                 return false;
 
             // Entities turn about the vertical axis with their facing keys, which is a different op from the
             // geometry rotate â€” a spawn's direction lives in a key, not in its shape.
-            List<int> rotEntities = SelectedEntityIds();
             if (rotEntities.Count > 0)
             {
-                bool turned = Commit(new RotateEntitiesOp(rotEntities, pivot, angle));
+                bool turned = CommitOp(new RotateEntitiesOp(rotEntities, pivot, angle));
                 if (rotIds.Count == 0 && rotPatches.Count == 0)
                 {
                     if (turned)
@@ -1283,7 +1397,7 @@ public sealed partial class EditorController : Node3D
 
             // ONE op for the whole selection: a mixed brush+patch rotate about a shared pivot has to be a
             // single undo step, because a single drag produced it.
-            if (!Commit(new RotateSelectionOp(rotIds, rotPatches, pivot, rotAxis, angle, TextureLock)))
+            if (!CommitOp(new RotateSelectionOp(rotIds, rotPatches, pivot, rotAxis, angle, TextureLock)))
             {
                 Log.Info("editor: rotation refused â€” that would break the brush");
                 return false;
@@ -1304,7 +1418,7 @@ public sealed partial class EditorController : Node3D
             if (scaleBrushes.Count == 0 && scalePatches.Count == 0 && scaleEntities.Count == 0)
                 return false;
 
-            if (!Commit(new ScaleSelectionOp(
+            if (!CommitOp(new ScaleSelectionOp(
                     scaleBrushes, scalePatches, pivot, scale, TextureLock, scaleEntities, _document)))
             {
                 // Only a BRUSH can refuse a scale (a degenerate solid); patches and point entities cannot.
@@ -1326,7 +1440,7 @@ public sealed partial class EditorController : Node3D
         List<int> moveEntities = SelectedEntityIds();
         if (moveEntities.Count > 0 && _session.SelectedBrushIds().Count == 0 && SelectedPatchIds().Count == 0)
         {
-            if (!Commit(new MoveEntitiesOp(moveEntities, delta, _document, TextureLock)))
+            if (!CommitOp(new MoveEntitiesOp(moveEntities, delta, _document, TextureLock)))
                 return false;
             GeometryVersion++;
             return true;
@@ -1344,7 +1458,7 @@ public sealed partial class EditorController : Node3D
         if (op is null)
             return false;
 
-        if (!Commit(op))
+        if (!CommitOp(op))
         {
             // Refused: the drag would have produced invalid geometry (Â§11.4). Say so rather than leaving the
             // mapper wondering why the wall snapped back.
@@ -1353,6 +1467,224 @@ public sealed partial class EditorController : Node3D
         }
 
         GeometryVersion++;
+        return true;
+    }
+
+    /// <summary>
+    /// Check 1D alignment along a single cardinal drag axis against nearby non-selected brush faces without
+    /// introducing any off-axis drift.
+    /// </summary>
+    private bool TrySnapAlongAxis(NVec3 axis, NVec3 rawDelta, out NVec3 snappedDelta, out VmapPicking.SnapResult snap)
+    {
+        snappedDelta = NVec3.Zero;
+        snap = default;
+        if (_document is null || _session is null || !TryGetSelectionBounds(out NVec3 selLo, out NVec3 selHi))
+            return false;
+
+        int comp = MathF.Abs(axis.X) > 0.5f ? 0 : MathF.Abs(axis.Y) > 0.5f ? 1 : MathF.Abs(axis.Z) > 0.5f ? 2 : -1;
+        if (comp < 0)
+            return false;
+
+        float radius = SnapRadius;
+        if (radius <= 0f)
+            return false;
+
+        static float Comp(NVec3 v, int i) => i == 0 ? v.X : i == 1 ? v.Y : v.Z;
+
+        NVec3 movedLo = selLo + rawDelta;
+        NVec3 movedHi = selHi + rawDelta;
+        NVec3 movedMid = (movedLo + movedHi) * 0.5f;
+        float curLo = Comp(movedLo, comp);
+        float curHi = Comp(movedHi, comp);
+
+        List<int> excluded = _session.SelectedBrushIds();
+        PickIndex.EnsureBuilt(_document, GeometryVersion, IncludeToolBrushes);
+
+        float bestDist = radius + 0.001f;
+        float bestShift = 0f;
+        int bestBrushId = 0;
+        NVec3 bestPoint = NVec3.Zero;
+        const float LateralReach = 512f;
+
+        foreach (VmapPickIndex.Entry entry in PickIndex.Entries)
+        {
+            if (excluded.Contains(entry.Brush.Id))
+                continue;
+
+            // Skip brushes far away laterally so unrelated rooms never pull an alignment guide.
+            bool nearLateral = true;
+            for (int c = 0; c < 3; c++)
+            {
+                if (c == comp) continue;
+                float bLo = Comp(entry.Mins, c);
+                float bHi = Comp(entry.Maxs, c);
+                float sLo = Comp(movedLo, c);
+                float sHi = Comp(movedHi, c);
+                if (bHi + LateralReach < sLo || bLo - LateralReach > sHi)
+                {
+                    nearLateral = false;
+                    break;
+                }
+            }
+            if (!nearLateral)
+                continue;
+
+            float tLo = Comp(entry.Mins, comp);
+            float tHi = Comp(entry.Maxs, comp);
+
+            // Check the four face-alignment pairings (min/max against target min/max).
+            void Consider(float targetVal, float shift)
+            {
+                float d = MathF.Abs(shift);
+                if (d >= bestDist)
+                    return;
+
+                bestDist = d;
+                bestShift = shift;
+                bestBrushId = entry.Brush.Id;
+                bestPoint = comp switch
+                {
+                    0 => new NVec3(targetVal, Math.Clamp(movedMid.Y, entry.Mins.Y, entry.Maxs.Y), Math.Clamp(movedMid.Z, entry.Mins.Z, entry.Maxs.Z)),
+                    1 => new NVec3(Math.Clamp(movedMid.X, entry.Mins.X, entry.Maxs.X), targetVal, Math.Clamp(movedMid.Z, entry.Mins.Z, entry.Maxs.Z)),
+                    _ => new NVec3(Math.Clamp(movedMid.X, entry.Mins.X, entry.Maxs.X), Math.Clamp(movedMid.Y, entry.Mins.Y, entry.Maxs.Y), targetVal),
+                };
+            }
+
+            Consider(tLo, tLo - curLo);
+            Consider(tHi, tHi - curLo);
+            Consider(tLo, tLo - curHi);
+            Consider(tHi, tHi - curHi);
+        }
+
+        if (bestBrushId == 0)
+            return false;
+
+        snappedDelta = comp switch
+        {
+            0 => new NVec3(rawDelta.X + bestShift, 0f, 0f),
+            1 => new NVec3(0f, rawDelta.Y + bestShift, 0f),
+            _ => new NVec3(0f, 0f, rawDelta.Z + bestShift),
+        };
+        snap = new VmapPicking.SnapResult
+        {
+            Snapped = true,
+            Position = bestPoint,
+            TargetKind = VmapSelectionKind.Face,
+            TargetBrushId = bestBrushId,
+            TargetPoints = new[] { bestPoint },
+        };
+        return true;
+    }
+
+    // =============================================================================================
+    //  Scale aids (backlog H10, overhaul plan §9) — player-size ghost & reachability floor reference
+    // =============================================================================================
+
+    /// <summary>
+    /// Resolve the floor point under the crosshair for dropping or previewing the H10 player-size ghost.
+    /// Hits a floor directly when aiming at one; when aiming at a wall, steps off the wall by 18u and drops
+    /// straight down onto the floor beneath so the 32u player hull stands cleanly beside the wall.
+    /// </summary>
+    public bool TryGetCrosshairFloorPoint(out NVec3 floorPoint)
+    {
+        floorPoint = NVec3.Zero;
+        if (_camera is null)
+            return false;
+
+        (NVec3 origin, NVec3 dir) = ActiveRay();
+        if (_document is not null)
+        {
+            PickIndex.EnsureBuilt(_document, GeometryVersion, IncludeToolBrushes);
+            VmapPickResult hit = VmapPicking.Pick(
+                PickIndex, origin, dir, VmapSelectionKind.Brush, GrabRadius, PickRange);
+            if (hit.Hit)
+            {
+                if (hit.Normal.Z >= 0.5f)
+                {
+                    floorPoint = hit.Point;
+                    return true;
+                }
+
+                // Aimed at a wall/ceiling: step off the surface and drop onto the floor beneath.
+                NVec3 probeStart = hit.Point + hit.Normal * 18f;
+                VmapPickResult down = VmapPicking.Pick(
+                    PickIndex, probeStart, new NVec3(0f, 0f, -1f), VmapSelectionKind.Brush, GrabRadius, 1024f);
+                floorPoint = down.Hit ? down.Point : hit.Point;
+                return true;
+            }
+        }
+
+        if (TryGetPastePoint(out NVec3 fallback))
+        {
+            if (_document is not null)
+            {
+                VmapPickResult down = VmapPicking.Pick(
+                    PickIndex, fallback + new NVec3(0f, 0f, 32f), new NVec3(0f, 0f, -1f), VmapSelectionKind.Brush, GrabRadius, 1024f);
+                floorPoint = down.Hit ? down.Point : fallback;
+            }
+            else
+            {
+                floorPoint = fallback;
+            }
+            return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>Pin the H10 player-size ghost at the current crosshair floor hit.</summary>
+    public bool DropPlayerGhostAtCrosshair()
+    {
+        if (!TryGetCrosshairFloorPoint(out NVec3 floor))
+            return false;
+
+        PinnedPlayerGhostFloor = floor;
+        return true;
+    }
+
+    /// <summary>Unpin any dropped player-size ghost so <c>cl_editor_player_ghost 1</c> tracks the crosshair live.</summary>
+    public void ClearPinnedPlayerGhost() => PinnedPlayerGhostFloor = null;
+
+    /// <summary>Return the floor anchor for drawing the player-size ghost when <see cref="ShowPlayerGhost"/> is on.</summary>
+    public bool TryGetPlayerGhostFloor(out NVec3 floorPoint)
+    {
+        floorPoint = NVec3.Zero;
+        if (!ShowPlayerGhost)
+            return false;
+
+        if (PinnedPlayerGhostFloor is { } pinned)
+        {
+            floorPoint = pinned;
+            return true;
+        }
+
+        return TryGetCrosshairFloorPoint(out floorPoint);
+    }
+
+    /// <summary>
+    /// Resolve the reference standing floor height directly beneath the editor camera for the H10
+    /// reachability overlay (<see cref="ShowReachOverlay"/>).
+    /// </summary>
+    public bool TryGetReferenceFloorZ(out float floorZ)
+    {
+        floorZ = 0f;
+        if (_camera is null)
+            return false;
+
+        NVec3 eye = Coords.ToQuake(_camera.GlobalTransform.Origin);
+        if (_document is not null)
+        {
+            PickIndex.EnsureBuilt(_document, GeometryVersion, IncludeToolBrushes);
+            VmapPickResult down = VmapPicking.Pick(
+                PickIndex, eye, new NVec3(0f, 0f, -1f), VmapSelectionKind.Brush, GrabRadius, 2048f);
+            if (down.Hit)
+            {
+                floorZ = down.Point.Z;
+                return true;
+            }
+        }
+
+        floorZ = eye.Z - EditorScaleAidsModel.EyeHeightFromFeet;
         return true;
     }
 
@@ -2426,6 +2758,7 @@ public sealed partial class EditorController : Node3D
         _dragAngle = 0f;
         _dragAxis = NVec3.Zero;
         _dragSnap = default;
+        TypedDrag.Clear();
     }
 
     private IVmapOp? BuildFaceOp(VmapSelection sel, NVec3 delta)

@@ -7477,6 +7477,7 @@ public sealed partial class NetGame : Node3D
                 SyncEditorHudToolState();
             }
             _editorHudShell.SyncCrosshairAndHints(_editor, Menu.MenuState.Cvars);
+            _editorHudShell.SyncGizmoOverlay(_editor, Menu.MenuState.Cvars);
         }
 
         InfoMessagesPanel im = _fullHud.InfoMessages;
@@ -8833,6 +8834,76 @@ public sealed partial class NetGame : Node3D
             }
         }
 
+        // (H9) Mid-drag numeric entry: while dragging a handle, digits 0-9, '.', '-', '+', Backspace,
+        // and Enter drive exact displacement / angle / scale values instead of switching tools via digit binds.
+        if (!editorModalOpen && _editor.IsDragging
+            && @event is InputEventKey dragKey && !dragKey.CtrlPressed && !dragKey.AltPressed)
+        {
+            if (dragKey.Keycode == Key.Backspace)
+            {
+                if (dragKey.Pressed)
+                    _editor.TypedDrag.Backspace();
+                return true;
+            }
+
+            if (dragKey.Keycode is Key.Enter or Key.KpEnter && _editor.TypedDrag.HasInput)
+            {
+                if (dragKey.Pressed && !dragKey.Echo)
+                {
+                    EditorUnitMode unitMode = Menu.MenuState.Cvars is { } ucv
+                        ? EditorDragReadoutModel.ParseUnitMode(ucv.GetString(Editor.Hud.EditorHudShell.CvarUnits))
+                        : EditorUnitMode.GameUnits;
+                    ToolMode dragMode = _editor.Mode;
+                    string rawTyped = _editor.TypedDrag.Text;
+
+                    if (_editor.TypedDrag.TryEvaluateForDrag(dragMode, unitMode, out float exactValue))
+                    {
+                        _editor.TypedDrag.Clear();
+                        if (_editor.ApplyTypedDragValue(exactValue))
+                        {
+                            RefreshEditorWorld();
+                            string unitSuffix = dragMode switch
+                            {
+                                ToolMode.Rotate => "\u00b0",
+                                ToolMode.Scale => "\u00d7",
+                                _ => unitMode == EditorUnitMode.Metres ? "m" : "u",
+                            };
+                            _editorHudShell?.ShowStatusToast(
+                                $"Applied {rawTyped}{unitSuffix}",
+                                Editor.Hud.EditorTone.Good,
+                                durationSeconds: 2.2,
+                                icon: EditorIconCatalog.ForMode(dragMode));
+                        }
+                        else
+                        {
+                            _editorHudShell?.ShowStatusToast(
+                                "Typed value refused",
+                                Editor.Hud.EditorTone.Warn,
+                                durationSeconds: 2.4,
+                                icon: EditorIconId.StatusWarning);
+                        }
+                    }
+                    else
+                    {
+                        _editorHudShell?.ShowStatusToast(
+                            "Enter a valid number",
+                            Editor.Hud.EditorTone.Warn,
+                            durationSeconds: 2.0,
+                            icon: EditorIconId.StatusWarning);
+                    }
+                }
+                return true;
+            }
+
+            char typedChar = EditorTypedDragCharOf(dragKey.Keycode);
+            if (typedChar != '\0')
+            {
+                if (dragKey.Pressed && !dragKey.Echo)
+                    _editor.TypedDrag.AppendChar(typedChar);
+                return true;
+            }
+        }
+
         if (@event is InputEventKey { Pressed: false, Echo: false, Keycode: Key.G })
         {
             bool tapped = _editorGridKeyHeld && !_editorGridKeyScrolled;
@@ -9166,6 +9237,21 @@ public sealed partial class NetGame : Node3D
         >= Key.Kp0 and <= Key.Kp9 => (int)(key - Key.Kp0),
         _ => -1,
     };
+
+    /// <summary>Numeric character for mid-drag typed values (<c>0-9</c>, <c>.</c>, <c>-</c>, <c>+</c>), or <c>'\0'</c>.</summary>
+    private static char EditorTypedDragCharOf(Key key)
+    {
+        int d = EditorDigitOf(key);
+        if (d >= 0)
+            return (char)('0' + d);
+        return key switch
+        {
+            Key.Period or Key.KpPeriod => '.',
+            Key.Minus or Key.KpSubtract => '-',
+            Key.Plus or Key.KpAdd => '+',
+            _ => '\0',
+        };
+    }
 
     /// <summary>
     /// True between a right-press and its release, when that press did not cancel a drag. The menu opens on
@@ -10033,6 +10119,8 @@ public sealed partial class NetGame : Node3D
         });
         Vmap.EditorBinds.RegisterCommands(interp);
         Editor.Hud.EditorHudShell.RegisterCommands(interp, () => _editorHudShell);
+        interp.RegisterCommand("editor_player_ghost", CmdEditorPlayerGhost);
+        interp.RegisterCommand("editor_reach_overlay", CmdEditorReachOverlay);
 
         // Stubs with an honest message rather than silence. These rows are visible-but-disabled in the menu,
         // and a mapper who reaches one from the console deserves to be told it is E8 rather than to watch
@@ -11373,17 +11461,107 @@ public sealed partial class NetGame : Node3D
     /// went into — so geometry is tried first, and the waypoint graph picks it up when there was no geometry
     /// step to roll back.
     /// </summary>
+    /// <summary>H10 player-size scale ghost command: drops/toggles a standing player wireframe at the crosshair floor.</summary>
+    private void CmdEditorPlayerGhost(IReadOnlyList<string> args)
+    {
+        if (Menu.MenuState.Cvars is not { } cv)
+            return;
+
+        string verb = args.Count > 1 ? args[1].ToLowerInvariant() : "toggle";
+        if (verb is "0" or "off" or "false" or "clear" or "hide")
+        {
+            _editor?.ClearPinnedPlayerGhost();
+            cv.Set(Editor.Hud.EditorHudShell.CvarPlayerGhost, "0");
+            _editorHudShell?.ShowStatusToast("Player ghost hidden", Editor.Hud.EditorTone.Neutral, 2.0, EditorIconId.ActionHide);
+            VortexArena.Common.Diagnostics.Log.Info("editor: player-size ghost OFF");
+            return;
+        }
+
+        if (verb == "follow")
+        {
+            _editor?.ClearPinnedPlayerGhost();
+            cv.Set(Editor.Hud.EditorHudShell.CvarPlayerGhost, "1");
+            _editorHudShell?.ShowStatusToast("Player ghost following crosshair", Editor.Hud.EditorTone.Info, 2.5, EditorIconId.ToolMeasure);
+            VortexArena.Common.Diagnostics.Log.Info("editor: player-size ghost ON (following crosshair)");
+            return;
+        }
+
+        if (verb is "drop" or "place" or "1" or "on" or "true")
+        {
+            bool dropped = _editor?.DropPlayerGhostAtCrosshair() == true;
+            cv.Set(Editor.Hud.EditorHudShell.CvarPlayerGhost, "1");
+            _editorHudShell?.ShowStatusToast(
+                dropped ? "Player ghost dropped (32 \u00d7 32 \u00d7 69u, eye 59u)" : "Player ghost ON",
+                Editor.Hud.EditorTone.Info,
+                2.8,
+                EditorIconId.ToolMeasure);
+            VortexArena.Common.Diagnostics.Log.Info("editor: player-size ghost ON");
+            return;
+        }
+
+        // Default toggle: if currently visible, turn off; otherwise drop at crosshair floor hit and enable.
+        bool currentlyOn = cv.GetFloat(Editor.Hud.EditorHudShell.CvarPlayerGhost) != 0f;
+        if (currentlyOn)
+        {
+            _editor?.ClearPinnedPlayerGhost();
+            cv.Set(Editor.Hud.EditorHudShell.CvarPlayerGhost, "0");
+            _editorHudShell?.ShowStatusToast("Player ghost hidden", Editor.Hud.EditorTone.Neutral, 2.0, EditorIconId.ActionHide);
+            VortexArena.Common.Diagnostics.Log.Info("editor: player-size ghost OFF");
+        }
+        else
+        {
+            bool dropped = _editor?.DropPlayerGhostAtCrosshair() == true;
+            cv.Set(Editor.Hud.EditorHudShell.CvarPlayerGhost, "1");
+            _editorHudShell?.ShowStatusToast(
+                dropped ? "Player ghost dropped (32 \u00d7 32 \u00d7 69u, eye 59u)" : "Player ghost ON",
+                Editor.Hud.EditorTone.Info,
+                2.8,
+                EditorIconId.ToolMeasure);
+            VortexArena.Common.Diagnostics.Log.Info("editor: player-size ghost ON");
+        }
+    }
+
+    /// <summary>H10 reachability overlay toggle command.</summary>
+    private void CmdEditorReachOverlay(IReadOnlyList<string> args)
+    {
+        if (Menu.MenuState.Cvars is not { } cv)
+            return;
+
+        bool next = cv.GetFloat(Editor.Hud.EditorHudShell.CvarReachOverlay) == 0f;
+        if (args.Count > 1)
+        {
+            string a = args[1].ToLowerInvariant();
+            if (a is "1" or "on" or "true") next = true;
+            else if (a is "0" or "off" or "false") next = false;
+        }
+
+        cv.Set(Editor.Hud.EditorHudShell.CvarReachOverlay, next ? "1" : "0");
+        _editorHudShell?.ShowStatusToast(
+            next
+                ? "Reach overlay ON \u2014 Step \u226431u \u00b7 Jump \u226442u \u00b7 Crouch \u226458u"
+                : "Reach overlay OFF",
+            next ? Editor.Hud.EditorTone.Info : Editor.Hud.EditorTone.Neutral,
+            2.8,
+            EditorIconId.ToolMeasure);
+        VortexArena.Common.Diagnostics.Log.Info($"editor: reachability overlay {(next ? "ON" : "OFF")}");
+    }
+
     private void EditorUndo()
     {
         if (_editor?.Undo() == true)
         {
             RefreshEditorWorld();
+            string label = _editor.Session?.RedoLabel ?? "edit";
+            _editorHudShell?.ShowStatusToast($"Undone: {label}", Editor.Hud.EditorTone.Info, 2.0, EditorIconId.ActionUndo);
             return;
         }
         WithWaypointNetwork(net =>
         {
             if (_waypointJournal.Undo(net))
+            {
                 VortexArena.Common.Diagnostics.Log.Info("waypoint: undone");
+                _editorHudShell?.ShowStatusToast("Undone: waypoint", Editor.Hud.EditorTone.Info, 2.0, EditorIconId.ActionUndo);
+            }
         });
     }
 
@@ -11392,12 +11570,17 @@ public sealed partial class NetGame : Node3D
         if (_editor?.Redo() == true)
         {
             RefreshEditorWorld();
+            string label = _editor.Session?.UndoLabel ?? "edit";
+            _editorHudShell?.ShowStatusToast($"Redone: {label}", Editor.Hud.EditorTone.Info, 2.0, EditorIconId.ActionRedo);
             return;
         }
         WithWaypointNetwork(net =>
         {
             if (_waypointJournal.Redo(net))
+            {
                 VortexArena.Common.Diagnostics.Log.Info("waypoint: redone");
+                _editorHudShell?.ShowStatusToast("Redone: waypoint", Editor.Hud.EditorTone.Info, 2.0, EditorIconId.ActionRedo);
+            }
         });
     }
 
@@ -12055,10 +12238,20 @@ public sealed partial class NetGame : Node3D
             VortexArena.Common.Diagnostics.Log.Info(
                 $"editor: saved {session.Document.Brushes.Count} brushes, {session.Document.Patches.Count} patches,"
                 + $" {session.Document.Entities.Count} entities to {path}");
+            _editorHudShell?.ShowStatusToast(
+                $"Saved {name}{VortexArena.Formats.Vmap.VmapPackage.Extension}",
+                Editor.Hud.EditorTone.Good,
+                3.0,
+                EditorIconId.ActionSave);
         }
         catch (Exception ex)
         {
             VortexArena.Common.Diagnostics.Log.Warn($"editor_save: {ex.Message}");
+            _editorHudShell?.ShowStatusToast(
+                $"Save failed: {ex.Message}",
+                Editor.Hud.EditorTone.Bad,
+                4.0,
+                EditorIconId.StatusError);
         }
     }
 

@@ -6,6 +6,7 @@ using VortexArena.Common.Diagnostics;
 using VortexArena.Common.Services;
 using VortexArena.Engine.Simulation;
 using VortexArena.Formats.Vmap;
+using VortexArena.Game.Editor.Radiant;
 
 namespace VortexArena.Game.Editor.Hud;
 
@@ -74,11 +75,13 @@ public sealed partial class EditorHudShell : CanvasLayer
     private readonly HashSet<EditorWorkspace> _loadedWorkspaces = new()
     {
         EditorWorkspace.Fly,
+        EditorWorkspace.Radiant,
         EditorWorkspace.Play,
     };
 
     private Control _root = null!;
     private EditorGizmoOverlay _gizmoOverlay = null!;
+    private EditorRadiantWorkspace _radiantWorkspace = null!;
     private EditorTopBar _topBar = null!;
     private EditorStatusBar _statusBar = null!;
     private EditorInspectorPanel _inspector = null!;
@@ -163,6 +166,19 @@ public sealed partial class EditorHudShell : CanvasLayer
             return _gizmoOverlay;
         }
     }
+
+    /// <summary>Four-view Radiant workspace container (backlog R1–R3, plug-in dock slots for R4–R7).</summary>
+    public EditorRadiantWorkspace RadiantWorkspace
+    {
+        get
+        {
+            EnsureBuilt();
+            return _radiantWorkspace;
+        }
+    }
+
+    /// <summary>True while editing inside the Radiant workspace.</summary>
+    public bool IsRadiantActive => IsEditorSession && IsEditing && ActiveWorkspace == EditorWorkspace.Radiant;
 
     /// <summary>Stacked confirmation toast list (backlog H10).</summary>
     public EditorToastStack ToastStack
@@ -396,6 +412,7 @@ public sealed partial class EditorHudShell : CanvasLayer
             {
                 _inspector.ApplyOpSink = DispatchInspectorOp;
                 _findReplaceDialog.ApplyOpSink = DispatchInspectorOp;
+                _radiantWorkspace.CommitOpSink = DispatchInspectorOp;
             }
         }
     }
@@ -408,7 +425,10 @@ public sealed partial class EditorHudShell : CanvasLayer
         {
             _controllerProvider = value;
             if (_built)
+            {
                 _findReplaceDialog.ControllerProvider = value;
+                _radiantWorkspace.ControllerProvider = value;
+            }
         }
     }
 
@@ -887,6 +907,8 @@ public sealed partial class EditorHudShell : CanvasLayer
         else if (returningFromPlaytest)
             _commandSink?.Invoke("editor_playtest");
 
+        UpdateWorkspaceChromeVisibility();
+
         if (showToast)
         {
             if (!_loadedWorkspaces.Contains(workspace))
@@ -1001,6 +1023,10 @@ public sealed partial class EditorHudShell : CanvasLayer
             if (GodotObject.IsInstanceValid(panel) && panel.ContainsPoint(screenPos))
                 return true;
         }
+
+        if (_built && _radiantWorkspace.Visible && _radiantWorkspace.IsPointOverInteractiveChrome(screenPos))
+            return true;
+
         return false;
     }
 
@@ -1065,6 +1091,9 @@ public sealed partial class EditorHudShell : CanvasLayer
             _contextMenu.ApplyHudScale(_hudScale);
             _commandFinder.ApplyHudScale(_hudScale);
             _findReplaceDialog.ApplyHudScale(_hudScale);
+            _radiantWorkspace.ApplyHudScale(_hudScale);
+            if (contrastChanged)
+                _radiantWorkspace.RefreshChrome();
             for (int i = 0; i < _panels.Count; i++)
             {
                 if (GodotObject.IsInstanceValid(_panels[i]))
@@ -1079,17 +1108,7 @@ public sealed partial class EditorHudShell : CanvasLayer
         if (hudVisible != _hudPanelsVisible)
         {
             _hudPanelsVisible = hudVisible;
-            for (int i = 0; i < _panels.Count; i++)
-            {
-                if (!GodotObject.IsInstanceValid(_panels[i]))
-                    continue;
-                if (ReferenceEquals(_panels[i], _problemsPanel))
-                    _panels[i].Visible = _hudPanelsVisible && _problemsPanelWantedOpen;
-                else if (ReferenceEquals(_panels[i], _filterPanel))
-                    _panels[i].Visible = _hudPanelsVisible && _filterPanel.IsOpen;
-                else
-                    _panels[i].Visible = _hudPanelsVisible;
-            }
+            UpdateWorkspaceChromeVisibility();
         }
 
         bool wasEditorSession = IsEditorSession;
@@ -1125,6 +1144,17 @@ public sealed partial class EditorHudShell : CanvasLayer
             if (_toastStack.Visible)
                 _toastStack.Visible = false;
             _gizmoOverlay.Clear();
+            _radiantWorkspace.Sync(
+                visible: false,
+                controller: null,
+                cvars: null,
+                rmbFlying: false,
+                hasCamera: false,
+                cameraPosQuake: System.Numerics.Vector3.Zero,
+                cameraForwardQuake: System.Numerics.Vector3.UnitX,
+                cameraRightQuake: -System.Numerics.Vector3.UnitY,
+                cameraUpQuake: System.Numerics.Vector3.UnitZ,
+                cameraFovDeg: 90f);
             _crosshairLabel.Clear();
             _hintStrip.Clear();
             _inspector.Clear();
@@ -1153,6 +1183,7 @@ public sealed partial class EditorHudShell : CanvasLayer
 
         if (!wasActive || bannerSuppressedChanged)
         {
+            UpdateWorkspaceChromeVisibility();
             RefreshPanelInteractivity();
             UpdateCursorBanner();
         }
@@ -1403,6 +1434,18 @@ public sealed partial class EditorHudShell : CanvasLayer
             return true;
         }
 
+        if (IsRadiantActive
+            && (_radiantWorkspace.Interaction.DragMode != RadiantDragMode.None
+                || _radiantWorkspace.Interaction.ClipPoints.Count > 0))
+        {
+            if (_radiantWorkspace.Interaction.DragMode != RadiantDragMode.None)
+                _radiantWorkspace.Interaction.CancelDrag();
+            else
+                _radiantWorkspace.Interaction.ClearClipPoints();
+            _radiantWorkspace.Layout.QueueRedrawAll();
+            return true;
+        }
+
         return false;
     }
 
@@ -1439,6 +1482,13 @@ public sealed partial class EditorHudShell : CanvasLayer
         }
 
         _filterPanel.Sync(controller.Visibility, shellActive: true, hudPanelsVisible: _hudPanelsVisible);
+
+        if (IsRadiantActive)
+        {
+            _inspector.Clear();
+            _hasInspectorCache = false;
+            return;
+        }
 
         IReadOnlyList<VmapSelection> selection = session.Selection;
         int selCount = selection.Count;
@@ -1546,7 +1596,7 @@ public sealed partial class EditorHudShell : CanvasLayer
     {
         EnsureBuilt();
 
-        if (!IsEditorSession || !IsEditing || controller is null || _suppressCursorPill || !_hudPanelsVisible || IsAnyOverlayOpen)
+        if (!IsEditorSession || !IsEditing || controller is null || _suppressCursorPill || !_hudPanelsVisible || IsAnyOverlayOpen || IsRadiantActive)
         {
             _crosshairLabel.Clear();
             _hintStrip.Clear();
@@ -1610,11 +1660,11 @@ public sealed partial class EditorHudShell : CanvasLayer
     {
         EnsureBuilt();
 
-        bool active = IsEditorSession && IsEditing;
+        bool active = IsEditorSession && IsEditing && !IsRadiantActive;
         if (!active)
         {
             _gizmoOverlay.Clear();
-            _tourCard.SyncVisibility(shellActive: false, suppressed: true, pointerVisible: false);
+            _tourCard.SyncVisibility(shellActive: IsEditorSession && IsEditing && !IsRadiantActive, suppressed: true, pointerVisible: false);
             return;
         }
 
@@ -1651,6 +1701,48 @@ public sealed partial class EditorHudShell : CanvasLayer
             _hudScale);
         _tourCard.SyncVisibility(active, _suppressCursorPill, PointerVisible);
     }
+
+    /// <summary>
+    /// Incrementally synchronize the Phase 2 Radiant multi-pane workspace (R1–R3) from the live
+    /// <see cref="Vmap.EditorController"/>, cvar store, and 3D camera. Zero <c>_Process</c> overhead.
+    /// </summary>
+    public void SyncRadiantWorkspace(Vmap.EditorController? controller, CvarService? cvars, Camera3D? camera)
+    {
+        EnsureBuilt();
+
+        bool hasCam = camera is not null && GodotObject.IsInstanceValid(camera);
+        System.Numerics.Vector3 camPos = System.Numerics.Vector3.Zero;
+        System.Numerics.Vector3 camFwd = System.Numerics.Vector3.UnitX;
+        System.Numerics.Vector3 camRight = -System.Numerics.Vector3.UnitY;
+        System.Numerics.Vector3 camUp = System.Numerics.Vector3.UnitZ;
+        float camFov = 90f;
+
+        if (hasCam)
+        {
+            Transform3D xf = camera!.GlobalTransform;
+            camPos = Coords.ToQuake(xf.Origin);
+            camFwd = Coords.ToQuake(-xf.Basis.Z);
+            camRight = Coords.ToQuake(xf.Basis.X);
+            camUp = Coords.ToQuake(xf.Basis.Y);
+            camFov = camera.Fov;
+        }
+
+        _radiantWorkspace.Sync(
+            visible: IsRadiantActive,
+            controller: controller,
+            cvars: cvars,
+            rmbFlying: Cursor.TemporaryLookHeld,
+            hasCamera: hasCam,
+            cameraPosQuake: camPos,
+            cameraForwardQuake: camFwd,
+            cameraRightQuake: camRight,
+            cameraUpQuake: camUp,
+            cameraFovDeg: camFov);
+    }
+
+    /// <summary>Route Radiant-specific keys (2D clip commit Enter/Ctrl+Enter/Shift+Enter, Escape cancel) while Radiant is active.</summary>
+    public bool HandleRadiantKey(InputEventKey key, Vmap.EditorController? controller)
+        => _built && IsRadiantActive && _radiantWorkspace.HandleKey(key, controller);
 
     /// <summary>Record one use of <paramref name="hintId"/> and persist learned counts when needed.</summary>
     public void RecordHintUse(string hintId, CvarService? cvars = null)
@@ -1694,6 +1786,8 @@ public sealed partial class EditorHudShell : CanvasLayer
     private void RefreshPanelInteractivity()
     {
         bool clickable = PointerVisible;
+        if (_built)
+            _radiantWorkspace.SetInteractive(clickable);
         for (int i = _panels.Count - 1; i >= 0; i--)
         {
             EditorHudPanel panel = _panels[i];
@@ -1728,7 +1822,55 @@ public sealed partial class EditorHudShell : CanvasLayer
             ApplyCursorBannerOffset();
         }
 
-        _cursorBannerAnchor.Visible = PointerVisible && !_suppressCursorPill && !IsAnyOverlayOpen;
+        _cursorBannerAnchor.Visible = PointerVisible && !_suppressCursorPill && !IsAnyOverlayOpen && !IsRadiantActive;
+    }
+
+    private void UpdateWorkspaceChromeVisibility()
+    {
+        if (!_built)
+            return;
+
+        bool radiant = IsRadiantActive;
+        for (int i = 0; i < _panels.Count; i++)
+        {
+            EditorHudPanel panel = _panels[i];
+            if (!GodotObject.IsInstanceValid(panel))
+                continue;
+
+            if (ReferenceEquals(panel, _problemsPanel))
+            {
+                panel.Visible = _hudPanelsVisible && _problemsPanelWantedOpen;
+            }
+            else if (ReferenceEquals(panel, _filterPanel))
+            {
+                panel.Visible = _hudPanelsVisible && _filterPanel.IsOpen;
+            }
+            else if (ReferenceEquals(panel, _topBar) || ReferenceEquals(panel, _statusBar))
+            {
+                panel.Visible = _hudPanelsVisible;
+            }
+            else if (ReferenceEquals(panel, ToolRail)
+                     || (ToolRail is not null && ReferenceEquals(panel, ToolRail.DescriptionPanel))
+                     || ReferenceEquals(panel, OptionBar)
+                     || ReferenceEquals(panel, _inspector)
+                     || ReferenceEquals(panel, _tourCard))
+            {
+                panel.Visible = _hudPanelsVisible && !radiant;
+            }
+            else
+            {
+                panel.Visible = _hudPanelsVisible;
+            }
+        }
+
+        if (radiant)
+        {
+            _gizmoOverlay.Clear();
+            _crosshairLabel.Clear();
+            _hintStrip.Clear();
+        }
+
+        UpdateCursorBanner();
     }
 
     private void EnsureBuilt()
@@ -1748,6 +1890,14 @@ public sealed partial class EditorHudShell : CanvasLayer
 
         _gizmoOverlay = new EditorGizmoOverlay();
         _root.AddChild(_gizmoOverlay);
+
+        _radiantWorkspace = new EditorRadiantWorkspace
+        {
+            ControllerProvider = _controllerProvider,
+            CommitOpSink = DispatchInspectorOp,
+        };
+        _radiantWorkspace.ApplyHudScale(_hudScale);
+        _root.AddChild(_radiantWorkspace);
 
         BuildDockedBars();
 
@@ -1957,6 +2107,8 @@ public sealed partial class EditorHudShell : CanvasLayer
 
     private void DispatchFocusSelection()
     {
+        if (IsRadiantActive)
+            _radiantWorkspace.FrameSelection(_controllerProvider?.Invoke());
         if (_focusSelectionCallback is not null)
             _focusSelectionCallback.Invoke();
         else

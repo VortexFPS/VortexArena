@@ -510,6 +510,28 @@ public sealed partial class EditorController : Node3D
     public int GeometryVersion { get; private set; }
 
     /// <summary>
+    /// Current version of the document's chunked block layer (backlog K1/K2). Separate from
+    /// <see cref="GeometryVersion"/> so placing or breaking blocks re-meshes ONLY dirty block chunks.
+    /// </summary>
+    public uint BlockVersion => _document?.Blocks.BlockVersion ?? 0;
+
+    /// <summary>
+    /// Apply a block-layer op (e.g. <see cref="SetBlockOp"/>, <see cref="FillBlocksOp"/>,
+    /// <see cref="ReplaceBlocksOp"/>, <see cref="SetBlockSizeOp"/>, or <see cref="ConvertBlocksToBrushesOp"/>).
+    /// Bumps <see cref="GeometryVersion"/> ONLY when brush geometry was also modified (such as
+    /// <see cref="ConvertBlocksToBrushesOp"/>), never for pure block edits.
+    /// </summary>
+    public bool ApplyBlockOp(IVmapOp op)
+    {
+        ArgumentNullException.ThrowIfNull(op);
+        if (!Commit(op))
+            return false;
+        if (!LastOpDeferred && _session is { LastTransitionTouchedBrushes: true })
+            GeometryVersion++;
+        return true;
+    }
+
+    /// <summary>
     /// Mark derived geometry dirty from outside the controller â€” the console entity commands apply their own
     /// ops and still need the pick index and the world rebuild to follow.
     /// </summary>
@@ -3005,7 +3027,8 @@ public sealed partial class EditorController : Node3D
                 return false;
             if (kind == VmapUndoStepKind.Edit)
             {
-                GeometryVersion++;
+                if (_session.LastTransitionTouchedBrushes)
+                    GeometryVersion++;
                 Log.Info($"undo: {_session.RedoLabel ?? "step"}");
             }
             else
@@ -3019,7 +3042,8 @@ public sealed partial class EditorController : Node3D
         if (!_session.Undo())
             return false;
         kind = VmapUndoStepKind.Edit;
-        GeometryVersion++;
+        if (_session.LastTransitionTouchedBrushes)
+            GeometryVersion++;
         Log.Info($"undo: {_session.RedoLabel ?? "step"}");
         return true;
     }
@@ -3040,7 +3064,8 @@ public sealed partial class EditorController : Node3D
                 return false;
             if (kind == VmapUndoStepKind.Edit)
             {
-                GeometryVersion++;
+                if (_session.LastTransitionTouchedBrushes)
+                    GeometryVersion++;
                 Log.Info($"redo: {_session.UndoLabel ?? "step"}");
             }
             else
@@ -3054,7 +3079,8 @@ public sealed partial class EditorController : Node3D
         if (!_session.Redo())
             return false;
         kind = VmapUndoStepKind.Edit;
-        GeometryVersion++;
+        if (_session.LastTransitionTouchedBrushes)
+            GeometryVersion++;
         Log.Info($"redo: {_session.UndoLabel ?? "step"}");
         return true;
     }

@@ -1496,6 +1496,86 @@ public static class VmapMapBuilder
     }
 
     /// <summary>
+    /// Resolve a Godot <see cref="Material"/> for a chunked block-layer surface (backlog K2).
+    /// Always uses a real-time or unshaded <see cref="StandardMaterial3D"/> (never the baked-vertex shader
+    /// that requires pre-baked mesh <c>COLOR</c>/<c>CUSTOM0</c> streams) so incrementally remeshed block
+    /// chunks render crisply in both flat and lit editor modes as well as P5 normal <c>.vmap</c> matches.
+    /// Falls back to <see cref="BlockMaterialCatalog"/>'s preview tint when a texture is missing.
+    /// </summary>
+    internal static Material ResolveBlockMaterial(AssetSystem assets, string materialOrTexture, bool lit)
+    {
+        ArgumentNullException.ThrowIfNull(assets);
+        string raw = materialOrTexture ?? string.Empty;
+        string cacheKey = (lit ? "blklit:" : "blkflat:") + raw;
+        if (EditorMaterials.TryGetValue(cacheKey, out Material? cached) && GodotObject.IsInstanceValid(cached))
+            return cached;
+
+        BlockMaterialDef def = BlockMaterialCatalog.Resolve(raw);
+        string textureName = BlockMaterialCatalog.ResolveTexture(raw);
+        AssetSystem.LightmapDiffuse diffuse = assets.ResolveLightmapDiffuse(textureName);
+        Texture2D? albedo = diffuse.Texture ?? assets.LoadTexture(textureName);
+
+        var mat = new StandardMaterial3D
+        {
+            ShadingMode = lit ? BaseMaterial3D.ShadingModeEnum.PerPixel : BaseMaterial3D.ShadingModeEnum.Unshaded,
+            Roughness = def.Meaning == BlockMeaning.Metal ? 0.45f : def.IsTranslucent ? 0.15f : 0.88f,
+            Metallic = def.Meaning == BlockMeaning.Metal ? 0.35f : 0f,
+            AlbedoTexture = albedo,
+            TextureFilter = BaseMaterial3D.TextureFilterEnum.LinearWithMipmapsAnisotropic,
+            AlbedoColor = albedo is null
+                ? new Color(def.R, def.G, def.B, def.A)
+                : def.IsTranslucent
+                    ? new Color(1f, 1f, 1f, MathF.Min(def.A, 0.72f))
+                    : Colors.White,
+            CullMode = BaseMaterial3D.CullModeEnum.Back,
+        };
+
+        if (diffuse.UvScale.X != 0f && diffuse.UvScale.Y != 0f)
+            mat.Uv1Scale = new Vector3(diffuse.UvScale.X, diffuse.UvScale.Y, 1f);
+
+        if (diffuse.AlphaCutoff > 0f)
+        {
+            mat.Transparency = BaseMaterial3D.TransparencyEnum.AlphaScissor;
+            mat.AlphaScissorThreshold = diffuse.AlphaCutoff;
+            mat.CullMode = BaseMaterial3D.CullModeEnum.Disabled;
+        }
+        else if (def.IsTranslucent || diffuse.Translucent)
+        {
+            mat.Transparency = BaseMaterial3D.TransparencyEnum.Alpha;
+        }
+
+        if (lit)
+        {
+            if (diffuse.Normal is not null)
+            {
+                mat.NormalEnabled = true;
+                mat.NormalTexture = diffuse.Normal;
+            }
+
+            float emit = SurfaceEmit(assets, textureName);
+            if (diffuse.Glow is not null)
+            {
+                mat.EmissionEnabled = true;
+                mat.Emission = Colors.White;
+                mat.EmissionTexture = diffuse.Glow;
+                mat.EmissionOperator = BaseMaterial3D.EmissionOperatorEnum.Multiply;
+                mat.EmissionEnergyMultiplier = 1.1f;
+            }
+            else if (def.IsEmissive || emit > 0f)
+            {
+                mat.EmissionEnabled = true;
+                mat.Emission = albedo is null ? new Color(def.R, def.G, def.B) : Colors.White;
+                mat.EmissionTexture = albedo;
+                mat.EmissionOperator = BaseMaterial3D.EmissionOperatorEnum.Multiply;
+                mat.EmissionEnergyMultiplier = def.IsEmissive ? 1.25f : Math.Clamp(emit / 1000f, 0.3f, 1.5f);
+            }
+        }
+
+        EditorMaterials[cacheKey] = mat;
+        return mat;
+    }
+
+    /// <summary>
     /// The shader's <c>q3map_surfaceLight</c> emission value, or 0. Falls back to a modest default when the
     /// shader def is missing but the material NAME says it is a surface light (q3map2-era content sometimes
     /// references compiled-in shader variants that have no script on disk).

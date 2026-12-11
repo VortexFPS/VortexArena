@@ -8,35 +8,130 @@ namespace VortexArena.Game.Vmap;
 /// it, the editor renders the document while the physics still trace the compiled BSP, and the mapper runs
 /// through walls they just built and bounces off walls they just deleted.
 ///
-/// This is a thin gametype-filter wrapper over <see cref="VmapCollisionBuilder"/>: collision must drop the
-/// same conditional submodels the render drops (render and collision MUST agree — the GameDemo rule), and the
-/// underlying builder deliberately knows nothing about gametype filtering.
+/// This is a thin gametype-filter wrapper over <see cref="VmapCollisionBuilder"/> plus per-chunk incremental
+/// block collision synchronization (backlog K2): placing or breaking a block swaps ONLY that 16^3 chunk's
+/// collision brushes in place without rebuilding map brushes, patches, or untouched chunks.
 /// </summary>
 public static class EditorWorldCollision
 {
     /// <summary>
     /// Build collision from <paramref name="doc"/>, excluding brushes belonging to submodels in
     /// <paramref name="droppedSubmodels"/> (the gametype-conditional <c>func_wall</c> set).
+    /// Includes the document's <see cref="VmapDocument.Blocks"/> layer per chunk.
     /// </summary>
     public static BspCollisionBuilder.Result Build(
         VmapDocument doc, IReadOnlySet<int>? droppedSubmodels)
     {
         ArgumentNullException.ThrowIfNull(doc);
+        return VmapCollisionBuilder.Build(doc, droppedSubmodels);
+    }
 
-        if (droppedSubmodels is not { Count: > 0 })
-            return VmapCollisionBuilder.Build(doc);
+    /// <summary>
+    /// Swap ONLY the explicitly named <paramref name="dirtyChunks"/> inside <paramref name="world"/> without
+    /// touching static brushes, patches, or any other block chunk (backlog K2). Returns how many chunks updated.
+    /// </summary>
+    public static int SyncBlockChunks(
+        CollisionWorld world,
+        VmapBlockLayer blocks,
+        IEnumerable<ChunkCoord> dirtyChunks)
+    {
+        ArgumentNullException.ThrowIfNull(world);
+        ArgumentNullException.ThrowIfNull(blocks);
+        ArgumentNullException.ThrowIfNull(dirtyChunks);
 
-        // A filtered VIEW, not a copy: the brush objects are shared, so this allocates one list while the
-        // session's edits keep flowing through to future rebuilds.
-        var filtered = new VmapDocument { Manifest = doc.Manifest };
-        foreach (VmapBrush brush in doc.Brushes)
-            if (brush.SubmodelIndex == 0 || !droppedSubmodels.Contains(brush.SubmodelIndex))
-                filtered.Brushes.Add(brush);
-        foreach (VmapPatch patch in doc.Patches)
-            filtered.Patches.Add(patch);
-        foreach (VmapEntity entity in doc.Entities)
-            filtered.Entities.Add(entity);
+        float chunkWorldSize = VmapBlockLayer.ChunkSize * (float)blocks.BlockSize;
+        int updated = 0;
 
-        return VmapCollisionBuilder.Build(filtered);
+        foreach (ChunkCoord coord in dirtyChunks)
+        {
+            List<Brush> brushes = VmapBlockCollision.BuildChunkBrushes(blocks, coord);
+            world.SetChunkBrushes(
+                coord.Cx, coord.Cy, coord.Cz,
+                chunkWorldSize,
+                brushes.Count > 0 ? brushes.ToArray() : null);
+            updated++;
+        }
+
+        return updated;
+    }
+
+    /// <summary>
+    /// Incrementally synchronize <paramref name="world"/>'s per-chunk block collision against
+    /// <paramref name="blocks"/> using per-chunk <see cref="VmapBlockChunk.ChunkVersion"/> tracking.
+    /// Rebuilds ONLY chunks whose cells changed, removes emptied chunks, and performs a full block-chunk
+    /// swap only when <see cref="VmapBlockLayer.BlockSize"/> changed.
+    /// </summary>
+    public static int SyncBlockChunks(
+        CollisionWorld world,
+        VmapBlockLayer blocks,
+        Dictionary<ChunkCoord, uint> syncedChunkVersions,
+        ref int syncedBlockSize)
+    {
+        ArgumentNullException.ThrowIfNull(world);
+        ArgumentNullException.ThrowIfNull(blocks);
+        ArgumentNullException.ThrowIfNull(syncedChunkVersions);
+
+        float chunkWorldSize = VmapBlockLayer.ChunkSize * (float)blocks.BlockSize;
+        int updated = 0;
+
+        if (syncedBlockSize != blocks.BlockSize)
+        {
+            world.ClearChunkBrushes();
+            syncedChunkVersions.Clear();
+            syncedBlockSize = blocks.BlockSize;
+        }
+
+        // Remove chunks that became empty and were pruned from blocks.Chunks.
+        List<ChunkCoord>? toRemove = null;
+        foreach (ChunkCoord existing in syncedChunkVersions.Keys)
+        {
+            if (!blocks.Chunks.ContainsKey(existing))
+                (toRemove ??= new List<ChunkCoord>(4)).Add(existing);
+        }
+
+        if (toRemove is not null)
+        {
+            for (int i = 0; i < toRemove.Count; i++)
+            {
+                ChunkCoord coord = toRemove[i];
+                world.SetChunkBrushes(coord.Cx, coord.Cy, coord.Cz, chunkWorldSize, null);
+                syncedChunkVersions.Remove(coord);
+                updated++;
+            }
+        }
+
+        // Rebuild only chunks whose own ChunkVersion advanced (or that are newly occupied).
+        foreach (KeyValuePair<ChunkCoord, VmapBlockChunk> kv in blocks.Chunks)
+        {
+            ChunkCoord coord = kv.Key;
+            VmapBlockChunk chunk = kv.Value;
+            if (syncedChunkVersions.TryGetValue(coord, out uint prevVer) && prevVer == chunk.ChunkVersion)
+                continue;
+
+            List<Brush> brushes = VmapBlockCollision.BuildChunkBrushes(blocks, coord);
+            world.SetChunkBrushes(
+                coord.Cx, coord.Cy, coord.Cz,
+                chunkWorldSize,
+                brushes.Count > 0 ? brushes.ToArray() : null);
+            syncedChunkVersions[coord] = chunk.ChunkVersion;
+            updated++;
+        }
+
+        return updated;
+    }
+
+    /// <summary>Record the current per-chunk versions after a full <see cref="Build"/> so later incremental syncs skip unchanged chunks.</summary>
+    public static void SeedBlockChunkVersions(
+        VmapBlockLayer blocks,
+        Dictionary<ChunkCoord, uint> syncedChunkVersions,
+        out int syncedBlockSize)
+    {
+        ArgumentNullException.ThrowIfNull(blocks);
+        ArgumentNullException.ThrowIfNull(syncedChunkVersions);
+
+        syncedChunkVersions.Clear();
+        syncedBlockSize = blocks.BlockSize;
+        foreach (KeyValuePair<ChunkCoord, VmapBlockChunk> kv in blocks.Chunks)
+            syncedChunkVersions[kv.Key] = kv.Value.ChunkVersion;
     }
 }

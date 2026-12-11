@@ -123,6 +123,19 @@ public sealed class VmapEditSession
     /// <summary>True when the document has changes not yet written to disk.</summary>
     public bool IsDirty { get; private set; }
 
+    /// <summary>
+    /// Monotonic counter incremented ONLY when brushes, patches, entities, groups, or blend layouts mutate —
+    /// NEVER when a pure block-layer op runs. Lets hosts and tests verify that placing/breaking blocks does not
+    /// trigger an 880 ms brush world rebuild.
+    /// </summary>
+    public uint GeometryVersion { get; private set; }
+
+    /// <summary>True when the most recent <see cref="Apply"/>, <see cref="Undo"/>, or <see cref="Redo"/> mutated brush/patch/entity/group/blend geometry.</summary>
+    public bool LastTransitionTouchedBrushes { get; private set; }
+
+    /// <summary>True when the most recent <see cref="Apply"/>, <see cref="Undo"/>, or <see cref="Redo"/> mutated <see cref="VmapDocument.Blocks"/>.</summary>
+    public bool LastTransitionTouchedBlocks { get; private set; }
+
     public bool CanUndo => _undo.Count > 0;
     public bool CanRedo => _redo.Count > 0;
 
@@ -213,8 +226,12 @@ public sealed class VmapEditSession
         List<(int Id, int Width, int Height)>? blendLayoutBefore = CaptureBlendLayout(Document);
         List<(int Id, string Name, bool Hidden)>? groupLayoutBefore = CaptureGroupLayout(Document);
 
+        uint blockVersionBefore = Document.Blocks.BlockVersion;
         if (!op.Apply(Document))
             return false;
+
+        VmapBlockDelta? blockDelta = (op as IVmapBlockOp)?.LastBlockDelta;
+        bool touchedBlocks = (blockDelta is { IsEmpty: false }) || Document.Blocks.BlockVersion != blockVersionBefore;
 
         bool unsnapshottedRemoval = false;
 
@@ -256,14 +273,27 @@ public sealed class VmapEditSession
             || !GroupLayoutsEqual(groupLayoutBefore, Document)
             || EntitiesChangedMetadata(entityBefore, entityAfter);
 
-        RecordDirtyTransition(before, after, patchBefore, patchAfter, requiresFullRebuild);
+        bool touchedBrushes = requiresFullRebuild
+            || before.Count > 0 || after.Count > 0
+            || patchBefore.Count > 0 || patchAfter.Count > 0
+            || entityBefore.Count > 0 || entityAfter.Count > 0;
+
+        if (touchedBrushes)
+        {
+            RecordDirtyTransition(before, after, patchBefore, patchAfter, requiresFullRebuild);
+            GeometryVersion++;
+        }
+
+        LastTransitionTouchedBrushes = touchedBrushes;
+        LastTransitionTouchedBlocks = touchedBlocks;
 
         _undo.Add(new Entry(op.Describe(), before, after,
             patchBefore, patchAfter,
             entityBefore, entityAfter,
             blendBefore, blendAfter,
             requiresFullRebuild,
-            ++_timelineSeq));
+            ++_timelineSeq,
+            blockDelta));
         if (_undo.Count > UndoLimit)
             _undo.RemoveAt(0);
 
@@ -394,6 +424,12 @@ public sealed class VmapEditSession
     public event Action<IReadOnlyList<int>, IReadOnlyList<int>, IReadOnlyList<int>,
         IReadOnlyList<VmapBlendRegion>>? Restored;
 
+    /// <summary>
+    /// Raised after an undo, redo, or history jump restored block-layer changes (backlog K1 co-editing).
+    /// Separate from <see cref="Restored"/> so existing brush/patch/entity subscribers stay unchanged.
+    /// </summary>
+    public event Action<VmapBlockDelta>? BlocksRestored;
+
     /// <summary>Roll back the most recent op.</summary>
     public bool Undo()
     {
@@ -405,13 +441,31 @@ public sealed class VmapEditSession
         RestorePatches(e.PatchesBefore);
         RestoreEntities(e.EntitiesBefore);
         RestoreBlend(e.BlendBefore);
+        bool touchedBlocks = e.BlockDelta is { IsEmpty: false };
+        if (touchedBlocks)
+            e.BlockDelta!.ApplyUndo(Document.Blocks);
+
         bool requiresFull = e.RequiresFullRebuild
             || e.BlendBefore.Count > 0 || e.BlendAfter.Count > 0
             || EntitiesChangedMetadata(e.EntitiesAfter, e.EntitiesBefore);
-        RecordDirtyTransition(e.After, e.Before, e.PatchesAfter, e.PatchesBefore, requiresFull);
+        bool touchedBrushes = requiresFull
+            || e.Before.Count > 0 || e.After.Count > 0
+            || e.PatchesBefore.Count > 0 || e.PatchesAfter.Count > 0
+            || e.EntitiesBefore.Count > 0 || e.EntitiesAfter.Count > 0;
+        if (touchedBrushes)
+        {
+            RecordDirtyTransition(e.After, e.Before, e.PatchesAfter, e.PatchesBefore, requiresFull);
+            GeometryVersion++;
+        }
+
+        LastTransitionTouchedBrushes = touchedBrushes;
+        LastTransitionTouchedBlocks = touchedBlocks;
+
         _redo.Add(e);
         IsDirty = true;
         RaiseRestored(e);
+        if (touchedBlocks)
+            BlocksRestored?.Invoke(e.BlockDelta!);
         return true;
     }
 
@@ -426,13 +480,31 @@ public sealed class VmapEditSession
         RestorePatches(e.PatchesAfter);
         RestoreEntities(e.EntitiesAfter);
         RestoreBlend(e.BlendAfter);
+        bool touchedBlocks = e.BlockDelta is { IsEmpty: false };
+        if (touchedBlocks)
+            e.BlockDelta!.ApplyRedo(Document.Blocks);
+
         bool requiresFull = e.RequiresFullRebuild
             || e.BlendBefore.Count > 0 || e.BlendAfter.Count > 0
             || EntitiesChangedMetadata(e.EntitiesBefore, e.EntitiesAfter);
-        RecordDirtyTransition(e.Before, e.After, e.PatchesBefore, e.PatchesAfter, requiresFull);
+        bool touchedBrushes = requiresFull
+            || e.Before.Count > 0 || e.After.Count > 0
+            || e.PatchesBefore.Count > 0 || e.PatchesAfter.Count > 0
+            || e.EntitiesBefore.Count > 0 || e.EntitiesAfter.Count > 0;
+        if (touchedBrushes)
+        {
+            RecordDirtyTransition(e.Before, e.After, e.PatchesBefore, e.PatchesAfter, requiresFull);
+            GeometryVersion++;
+        }
+
+        LastTransitionTouchedBrushes = touchedBrushes;
+        LastTransitionTouchedBlocks = touchedBlocks;
+
         _undo.Add(e);
         IsDirty = true;
         RaiseRestored(e);
+        if (touchedBlocks)
+            BlocksRestored?.Invoke(e.BlockDelta!);
         return true;
     }
 
@@ -783,7 +855,7 @@ public sealed class VmapEditSession
 
     // ---- snapshot plumbing -------------------------------------------------------------------
 
-    /// <summary>A journal entry: the label plus the touched brushes and patches before and after the op.</summary>
+    /// <summary>A journal entry: the label plus the touched brushes, patches, entities, blends, and block delta.</summary>
     private readonly record struct Entry(
         string Label,
         Dictionary<int, VmapBrush?> Before, Dictionary<int, VmapBrush?> After,
@@ -791,7 +863,8 @@ public sealed class VmapEditSession
         Dictionary<int, VmapEntity?> EntitiesBefore, Dictionary<int, VmapEntity?> EntitiesAfter,
         List<BlendPatch> BlendBefore, List<BlendPatch> BlendAfter,
         bool RequiresFullRebuild,
-        long Sequence = 0);
+        long Sequence = 0,
+        VmapBlockDelta? BlockDelta = null);
 
     /// <summary>A recorded selection-history transition (backlog T9).</summary>
     private readonly record struct SelectionEntry(

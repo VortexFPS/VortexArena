@@ -325,6 +325,66 @@ public static class VmapOpWire
                 AppendSetObjects(sb, set);
                 return sb.ToString();
 
+            case SetBlockOp bs:
+                return string.Create(CultureInfo.InvariantCulture,
+                    $"blkset {bs.Coord.X} {bs.Coord.Y} {bs.Coord.Z} {(int)bs.Shape} {bs.Rotation} {bs.Flags} {Escape(bs.Material)}");
+
+            case FillBlocksOp bf:
+                return string.Create(CultureInfo.InvariantCulture,
+                    $"blkfill {bf.Min.X} {bf.Min.Y} {bf.Min.Z} {bf.Max.X} {bf.Max.Y} {bf.Max.Z} {(int)bf.Mode} {(int)bf.Shape} {bf.Rotation} {bf.Flags} {Escape(bf.Material)}");
+
+            case ReplaceBlocksOp br:
+                sb.Append("blkrep ").Append(br.HasBounds ? 1 : 0);
+                if (br.HasBounds)
+                {
+                    sb.Append(' ').Append(br.Min.X).Append(' ').Append(br.Min.Y).Append(' ').Append(br.Min.Z)
+                      .Append(' ').Append(br.Max.X).Append(' ').Append(br.Max.Y).Append(' ').Append(br.Max.Z);
+                }
+                sb.Append(' ').Append(br.PreserveShape ? 1 : 0)
+                  .Append(' ').Append((int)br.TargetShape)
+                  .Append(' ').Append(br.TargetRotation)
+                  .Append(' ').Append(br.TargetFlags)
+                  .Append(' ').Append(Escape(br.SourceMaterial))
+                  .Append(' ').Append(Escape(br.TargetMaterial));
+                return sb.ToString();
+
+            case SetBlockSizeOp bsz:
+                return string.Create(CultureInfo.InvariantCulture, $"blksize {bsz.BlockSize}");
+
+            case SetBlocksBatchOp bb:
+                sb.Append("blkbatch ").Append(bb.BlockSize).Append(' ').Append(bb.Entries.Count);
+                for (int i = 0; i < bb.Entries.Count; i++)
+                {
+                    (BlockCoord c, BlockCellSnapshot snap) = bb.Entries[i];
+                    sb.Append(' ').Append(c.X).Append(' ').Append(c.Y).Append(' ').Append(c.Z)
+                      .Append(' ').Append((int)snap.Shape)
+                      .Append(' ').Append(snap.Rotation)
+                      .Append(' ').Append(snap.Flags)
+                      .Append(' ').Append(Escape(snap.Material));
+                }
+                return sb.ToString();
+
+            case ConvertBlocksToBrushesOp conv:
+                if (conv.ExplicitCoords is { } coords)
+                {
+                    sb.Append("blkconv 2 ").Append(coords.Count);
+                    for (int i = 0; i < coords.Count; i++)
+                        sb.Append(' ').Append(coords[i].X).Append(' ').Append(coords[i].Y).Append(' ').Append(coords[i].Z);
+                }
+                else if (conv.HasBounds)
+                {
+                    sb.Append("blkconv 1 ")
+                      .Append(conv.Min.X).Append(' ').Append(conv.Min.Y).Append(' ').Append(conv.Min.Z).Append(' ')
+                      .Append(conv.Max.X).Append(' ').Append(conv.Max.Y).Append(' ').Append(conv.Max.Z);
+                }
+                else
+                {
+                    sb.Append("blkconv 0");
+                }
+                sb.Append(' ');
+                AppendIds(sb, conv.WireBrushIds);
+                return sb.ToString();
+
             default:
                 // PasteOp is the one op with no verb of its own: its RESULT is what replicates, encoded as an
                 // AddObjectsOp by SerializeAfterApply once the ids exist.
@@ -756,6 +816,175 @@ public static class VmapOpWire
 
                 case "set":
                     return ReadSetObjects(tok);
+
+                case "blkset":
+                {
+                    if (tok.Length < 8)
+                        return null;
+                    int shape = int.Parse(tok[4], CultureInfo.InvariantCulture);
+                    int rot = int.Parse(tok[5], CultureInfo.InvariantCulture);
+                    int flags = int.Parse(tok[6], CultureInfo.InvariantCulture);
+                    if (shape < 0 || shape > (int)BlockShape.Arch || rot < 0 || rot > 3 || flags < 0 || flags > byte.MaxValue)
+                        return null;
+                    var coord = new BlockCoord(
+                        int.Parse(tok[1], CultureInfo.InvariantCulture),
+                        int.Parse(tok[2], CultureInfo.InvariantCulture),
+                        int.Parse(tok[3], CultureInfo.InvariantCulture));
+                    return new SetBlockOp(coord, Unescape(tok[7]), (BlockShape)shape, (byte)rot, (byte)flags);
+                }
+
+                case "blkfill":
+                {
+                    if (tok.Length < 12)
+                        return null;
+                    int mode = int.Parse(tok[7], CultureInfo.InvariantCulture);
+                    int shape = int.Parse(tok[8], CultureInfo.InvariantCulture);
+                    int rot = int.Parse(tok[9], CultureInfo.InvariantCulture);
+                    int flags = int.Parse(tok[10], CultureInfo.InvariantCulture);
+                    if (mode < 0 || mode > (int)BlockFillMode.Frame
+                        || shape < 0 || shape > (int)BlockShape.Arch
+                        || rot < 0 || rot > 3
+                        || flags < 0 || flags > byte.MaxValue)
+                        return null;
+                    var min = new BlockCoord(
+                        int.Parse(tok[1], CultureInfo.InvariantCulture),
+                        int.Parse(tok[2], CultureInfo.InvariantCulture),
+                        int.Parse(tok[3], CultureInfo.InvariantCulture));
+                    var max = new BlockCoord(
+                        int.Parse(tok[4], CultureInfo.InvariantCulture),
+                        int.Parse(tok[5], CultureInfo.InvariantCulture),
+                        int.Parse(tok[6], CultureInfo.InvariantCulture));
+                    return new FillBlocksOp(min, max, (BlockFillMode)mode, Unescape(tok[11]), (BlockShape)shape, (byte)rot, (byte)flags);
+                }
+
+                case "blkrep":
+                {
+                    if (tok.Length < 8)
+                        return null;
+                    int hasBox = int.Parse(tok[1], CultureInfo.InvariantCulture);
+                    if (hasBox is not (0 or 1))
+                        return null;
+                    int at = 2;
+                    BlockCoord? min = null, max = null;
+                    if (hasBox == 1)
+                    {
+                        if (tok.Length < 14)
+                            return null;
+                        min = new BlockCoord(
+                            int.Parse(tok[2], CultureInfo.InvariantCulture),
+                            int.Parse(tok[3], CultureInfo.InvariantCulture),
+                            int.Parse(tok[4], CultureInfo.InvariantCulture));
+                        max = new BlockCoord(
+                            int.Parse(tok[5], CultureInfo.InvariantCulture),
+                            int.Parse(tok[6], CultureInfo.InvariantCulture),
+                            int.Parse(tok[7], CultureInfo.InvariantCulture));
+                        at = 8;
+                    }
+                    int preserve = int.Parse(tok[at], CultureInfo.InvariantCulture);
+                    int shape = int.Parse(tok[at + 1], CultureInfo.InvariantCulture);
+                    int rot = int.Parse(tok[at + 2], CultureInfo.InvariantCulture);
+                    int flags = int.Parse(tok[at + 3], CultureInfo.InvariantCulture);
+                    if (preserve is not (0 or 1)
+                        || shape < 0 || shape > (int)BlockShape.Arch
+                        || rot < 0 || rot > 3
+                        || flags < 0 || flags > byte.MaxValue)
+                        return null;
+                    return new ReplaceBlocksOp(
+                        Unescape(tok[at + 4]),
+                        Unescape(tok[at + 5]),
+                        (BlockShape)shape,
+                        (byte)rot,
+                        (byte)flags,
+                        preserveShape: preserve != 0,
+                        cornerA: min,
+                        cornerB: max);
+                }
+
+                case "blksize":
+                {
+                    if (tok.Length < 2)
+                        return null;
+                    int size = int.Parse(tok[1], CultureInfo.InvariantCulture);
+                    if (!VmapBlockLayer.IsValidBlockSize(size))
+                        return null;
+                    return new SetBlockSizeOp(size);
+                }
+
+                case "blkbatch":
+                {
+                    if (tok.Length < 3)
+                        return null;
+                    int bs = int.Parse(tok[1], CultureInfo.InvariantCulture);
+                    if (bs != 0 && !VmapBlockLayer.IsValidBlockSize(bs))
+                        return null;
+                    int count = int.Parse(tok[2], CultureInfo.InvariantCulture);
+                    if (count > FillBlocksOp.MaxFillCells || !Fits(tok, 3, count, stride: 7))
+                        return null;
+                    var entries = new (BlockCoord, BlockCellSnapshot)[count];
+                    for (int i = 0; i < count; i++)
+                    {
+                        int at = 3 + i * 7;
+                        int shape = int.Parse(tok[at + 3], CultureInfo.InvariantCulture);
+                        int rot = int.Parse(tok[at + 4], CultureInfo.InvariantCulture);
+                        int flags = int.Parse(tok[at + 5], CultureInfo.InvariantCulture);
+                        if (shape < 0 || shape > (int)BlockShape.Arch || rot < 0 || rot > 3 || flags < 0 || flags > byte.MaxValue)
+                            return null;
+                        var c = new BlockCoord(
+                            int.Parse(tok[at], CultureInfo.InvariantCulture),
+                            int.Parse(tok[at + 1], CultureInfo.InvariantCulture),
+                            int.Parse(tok[at + 2], CultureInfo.InvariantCulture));
+                        entries[i] = (c, new BlockCellSnapshot(Unescape(tok[at + 6]), (BlockShape)shape, (byte)rot, (byte)flags));
+                    }
+                    return new SetBlocksBatchOp(entries, bs);
+                }
+
+                case "blkconv":
+                {
+                    if (tok.Length < 3)
+                        return null;
+                    int kind = int.Parse(tok[1], CultureInfo.InvariantCulture);
+                    if (kind == 0)
+                    {
+                        if (!TryReadIds(tok, 2, out int[] forced, out _))
+                            return null;
+                        return new ConvertBlocksToBrushesOp(forced);
+                    }
+                    if (kind == 1)
+                    {
+                        if (tok.Length < 9)
+                            return null;
+                        var min = new BlockCoord(
+                            int.Parse(tok[2], CultureInfo.InvariantCulture),
+                            int.Parse(tok[3], CultureInfo.InvariantCulture),
+                            int.Parse(tok[4], CultureInfo.InvariantCulture));
+                        var max = new BlockCoord(
+                            int.Parse(tok[5], CultureInfo.InvariantCulture),
+                            int.Parse(tok[6], CultureInfo.InvariantCulture),
+                            int.Parse(tok[7], CultureInfo.InvariantCulture));
+                        if (!TryReadIds(tok, 8, out int[] forced, out _))
+                            return null;
+                        return new ConvertBlocksToBrushesOp(min, max, forced);
+                    }
+                    if (kind == 2)
+                    {
+                        int count = int.Parse(tok[2], CultureInfo.InvariantCulture);
+                        if (count > FillBlocksOp.MaxFillCells || !Fits(tok, 3, count, stride: 3, trailing: 1))
+                            return null;
+                        var coords = new BlockCoord[count];
+                        for (int i = 0; i < count; i++)
+                        {
+                            int at = 3 + i * 3;
+                            coords[i] = new BlockCoord(
+                                int.Parse(tok[at], CultureInfo.InvariantCulture),
+                                int.Parse(tok[at + 1], CultureInfo.InvariantCulture),
+                                int.Parse(tok[at + 2], CultureInfo.InvariantCulture));
+                        }
+                        if (!TryReadIds(tok, 3 + count * 3, out int[] forced, out _))
+                            return null;
+                        return new ConvertBlocksToBrushesOp(coords, forced);
+                    }
+                    return null;
+                }
 
                 default:
                     return null;

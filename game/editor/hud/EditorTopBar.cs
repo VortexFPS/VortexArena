@@ -216,7 +216,7 @@ public sealed partial class EditorTopBar : EditorHudPanel
             scale: HudScale)
         {
             Name = "ProblemsChip",
-            TooltipText = "Map checker summary — click to inspect problems (T10)",
+            TooltipText = "Live map checker summary — click to toggle Problems panel (editor_check_map)",
         };
         _row.AddChild(_problemsChip);
 

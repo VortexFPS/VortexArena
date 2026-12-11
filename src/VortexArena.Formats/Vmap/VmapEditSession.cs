@@ -77,6 +77,14 @@ public readonly struct VmapSelection
     public bool IsEmpty => Kind == VmapSelectionKind.None;
 }
 
+/// <summary>Which history track an integrated undo/redo step acted upon (backlog T9).</summary>
+public enum VmapUndoStepKind
+{
+    None,
+    Edit,
+    Selection,
+}
+
 /// <summary>
 /// An editing session over one document: the op journal with undo/redo, and the current selection.
 ///
@@ -92,10 +100,17 @@ public sealed class VmapEditSession
 {
     private readonly List<Entry> _undo = new();
     private readonly List<Entry> _redo = new();
+    private readonly List<SelectionEntry> _selUndo = new();
+    private readonly List<SelectionEntry> _selRedo = new();
+    private VmapSelection[] _selBaseline = Array.Empty<VmapSelection>();
+    private long _timelineSeq;
     private readonly VmapIncrementalTracker _incremental = new();
 
     /// <summary>Maximum retained undo steps; older entries are dropped from the bottom.</summary>
     public int UndoLimit { get; set; } = 256;
+
+    /// <summary>Maximum retained selection undo steps (backlog T9); older entries are dropped from the bottom.</summary>
+    public int SelectionUndoLimit { get; set; } = 256;
 
     public VmapEditSession(VmapDocument document)
         => Document = document ?? throw new ArgumentNullException(nameof(document));
@@ -111,11 +126,41 @@ public sealed class VmapEditSession
     public bool CanUndo => _undo.Count > 0;
     public bool CanRedo => _redo.Count > 0;
 
+    /// <summary>True when at least one selection change can be undone (backlog T9).</summary>
+    public bool CanUndoSelection => _selUndo.Count > 0;
+
+    /// <summary>True when at least one undone selection change can be redone (backlog T9).</summary>
+    public bool CanRedoSelection => _selRedo.Count > 0;
+
+    /// <summary>Number of recorded selection undo entries currently retained.</summary>
+    public int SelectionUndoCount => _selUndo.Count;
+
+    /// <summary>Number of selection redo entries currently retained.</summary>
+    public int SelectionRedoCount => _selRedo.Count;
+
+    /// <summary>True when either an edit or a selection change can be undone on the integrated timeline.</summary>
+    public bool CanUndoWithSelection => CanUndo || CanUndoSelection;
+
+    /// <summary>True when either an edit or a selection change can be redone on the integrated timeline.</summary>
+    public bool CanRedoWithSelection => CanRedo || CanRedoSelection;
+
     /// <summary>Label of the next undo step, for the HUD ("Undo: Push face...").</summary>
     public string? UndoLabel => _undo.Count > 0 ? _undo[^1].Label : null;
 
     /// <summary>Label of the next redo step.</summary>
     public string? RedoLabel => _redo.Count > 0 ? _redo[^1].Label : null;
+
+    /// <summary>Label of the next selection undo step (backlog T9).</summary>
+    public string? SelectionUndoLabel => _selUndo.Count > 0 ? _selUndo[^1].Label : null;
+
+    /// <summary>Label of the next selection redo step (backlog T9).</summary>
+    public string? SelectionRedoLabel => _selRedo.Count > 0 ? _selRedo[^1].Label : null;
+
+    /// <summary>Label of the next step on the integrated edit + selection undo timeline.</summary>
+    public string? UndoWithSelectionLabel => NextUndoIsSelection() ? SelectionUndoLabel : UndoLabel;
+
+    /// <summary>Label of the next step on the integrated edit + selection redo timeline.</summary>
+    public string? RedoWithSelectionLabel => NextRedoIsSelection() ? SelectionRedoLabel : RedoLabel;
 
     /// <summary>True when pending changes since the last drain require a full world rebuild (backlog P7).</summary>
     public bool FullRebuildRequired => _incremental.FullRebuildRequired;
@@ -217,7 +262,8 @@ public sealed class VmapEditSession
             patchBefore, patchAfter,
             entityBefore, entityAfter,
             blendBefore, blendAfter,
-            requiresFullRebuild));
+            requiresFullRebuild,
+            ++_timelineSeq));
         if (_undo.Count > UndoLimit)
             _undo.RemoveAt(0);
 
@@ -232,6 +278,7 @@ public sealed class VmapEditSession
                 _branches.RemoveAt(0);
             _redo.Clear();
         }
+        _selRedo.Clear();
 
         IsDirty = true;
         Applied?.Invoke(op);
@@ -433,15 +480,16 @@ public sealed class VmapEditSession
         return ids;
     }
 
-    /// <summary>Replace the selection with a single item (a plain click).</summary>
+    /// <summary>Replace the selection with a single item (a plain click) and record it in selection history.</summary>
     public void Select(VmapSelection selection)
     {
         Selection.Clear();
         if (!selection.IsEmpty)
             Selection.Add(selection);
+        RecordSelectionSnapshot();
     }
 
-    /// <summary>Add to / remove from the selection (a shift-click).</summary>
+    /// <summary>Add to / remove from the selection (a shift-click) and record it in selection history.</summary>
     public void ToggleSelect(VmapSelection selection)
     {
         if (selection.IsEmpty)
@@ -451,6 +499,248 @@ public sealed class VmapEditSession
             Selection.RemoveAt(existing);
         else
             Selection.Add(selection);
+        RecordSelectionSnapshot();
+    }
+
+    /// <summary>Replace the selection with <paramref name="items"/> and record a single selection undo step.</summary>
+    public bool SetSelection(IEnumerable<VmapSelection> items, string? label = null)
+    {
+        ArgumentNullException.ThrowIfNull(items);
+        Selection.Clear();
+        foreach (VmapSelection item in items)
+        {
+            if (!item.IsEmpty)
+                Selection.Add(item);
+        }
+        return RecordSelectionSnapshot(label);
+    }
+
+    /// <summary>Clear the current selection and record a single selection undo step.</summary>
+    public bool ClearSelection(string? label = null)
+    {
+        if (Selection.Count == 0)
+            return false;
+        Selection.Clear();
+        return RecordSelectionSnapshot(label ?? "Clear selection");
+    }
+
+    /// <summary>
+    /// Snapshot the current <see cref="Selection"/> onto the bounded selection undo stack (backlog T9).
+    /// Consecutive identical selections are deduplicated. Returns true when a new step was recorded.
+    /// </summary>
+    public bool RecordSelectionSnapshot(string? label = null)
+    {
+        VmapSelection[] current = CloneSelectionArray(Selection);
+        if (SelectionsEqual(_selBaseline, current))
+            return false;
+
+        string desc = string.IsNullOrWhiteSpace(label) ? DescribeSelectionSnapshot(current) : label.Trim();
+        _selUndo.Add(new SelectionEntry(desc, _selBaseline, current, ++_timelineSeq));
+
+        int limit = Math.Max(1, SelectionUndoLimit);
+        while (_selUndo.Count > limit)
+            _selUndo.RemoveAt(0);
+
+        _selRedo.Clear();
+        _selBaseline = current;
+        return true;
+    }
+
+    /// <summary>Undo the most recent selection change without modifying map geometry (backlog T9).</summary>
+    public bool UndoSelection()
+    {
+        if (_selUndo.Count == 0)
+            return false;
+
+        // If the caller mutated Selection directly since the last snapshot, treat that unrecorded delta
+        // as the most recent change so a mis-click clearing Selection directly is still recoverable.
+        VmapSelection[] live = CloneSelectionArray(Selection);
+        if (!SelectionsEqual(live, _selBaseline))
+        {
+            var implicitEntry = new SelectionEntry(
+                DescribeSelectionSnapshot(live), _selBaseline, live, ++_timelineSeq);
+            ApplySelectionArray(_selBaseline);
+            _selRedo.Add(implicitEntry);
+            return true;
+        }
+
+        SelectionEntry entry = _selUndo[^1];
+        _selUndo.RemoveAt(_selUndo.Count - 1);
+        ApplySelectionArray(entry.Before);
+        _selBaseline = entry.Before;
+        _selRedo.Add(entry);
+        return true;
+    }
+
+    /// <summary>Redo the most recently undone selection change without modifying map geometry (backlog T9).</summary>
+    public bool RedoSelection()
+    {
+        if (_selRedo.Count == 0)
+            return false;
+
+        SelectionEntry entry = _selRedo[^1];
+        _selRedo.RemoveAt(_selRedo.Count - 1);
+        ApplySelectionArray(entry.After);
+        _selBaseline = entry.After;
+        _selUndo.Add(entry);
+
+        int limit = Math.Max(1, SelectionUndoLimit);
+        while (_selUndo.Count > limit)
+            _selUndo.RemoveAt(0);
+
+        return true;
+    }
+
+    /// <summary>
+    /// Undo whichever happened more recently on the integrated timeline: a selection change or a document op
+    /// (backlog T9, controlled by <c>cl_editor_selection_undo</c>).
+    /// </summary>
+    public bool UndoWithSelection(out VmapUndoStepKind kind)
+    {
+        if (NextUndoIsSelection())
+        {
+            if (UndoSelection())
+            {
+                kind = VmapUndoStepKind.Selection;
+                return true;
+            }
+        }
+
+        if (Undo())
+        {
+            kind = VmapUndoStepKind.Edit;
+            return true;
+        }
+
+        if (UndoSelection())
+        {
+            kind = VmapUndoStepKind.Selection;
+            return true;
+        }
+
+        kind = VmapUndoStepKind.None;
+        return false;
+    }
+
+    /// <inheritdoc cref="UndoWithSelection(out VmapUndoStepKind)"/>
+    public bool UndoWithSelection() => UndoWithSelection(out _);
+
+    /// <summary>
+    /// Redo the next step in chronological order on the integrated edit + selection timeline (backlog T9).
+    /// </summary>
+    public bool RedoWithSelection(out VmapUndoStepKind kind)
+    {
+        if (NextRedoIsSelection())
+        {
+            if (RedoSelection())
+            {
+                kind = VmapUndoStepKind.Selection;
+                return true;
+            }
+        }
+
+        if (Redo())
+        {
+            kind = VmapUndoStepKind.Edit;
+            return true;
+        }
+
+        if (RedoSelection())
+        {
+            kind = VmapUndoStepKind.Selection;
+            return true;
+        }
+
+        kind = VmapUndoStepKind.None;
+        return false;
+    }
+
+    /// <inheritdoc cref="RedoWithSelection(out VmapUndoStepKind)"/>
+    public bool RedoWithSelection() => RedoWithSelection(out _);
+
+    /// <summary>Clear the selection undo/redo history and re-anchor the baseline to the current selection.</summary>
+    public void ClearSelectionHistory()
+    {
+        _selUndo.Clear();
+        _selRedo.Clear();
+        _selBaseline = CloneSelectionArray(Selection);
+    }
+
+    private bool NextUndoIsSelection()
+    {
+        if (_selUndo.Count == 0)
+            return false;
+        if (_undo.Count == 0)
+            return true;
+        return _selUndo[^1].Sequence > _undo[^1].Sequence;
+    }
+
+    private bool NextRedoIsSelection()
+    {
+        if (_selRedo.Count == 0)
+            return false;
+        if (_redo.Count == 0)
+            return true;
+        // Chronological replay: smaller sequence number occurred earlier, so redo it first.
+        return _selRedo[^1].Sequence < _redo[^1].Sequence;
+    }
+
+    private void ApplySelectionArray(VmapSelection[] items)
+    {
+        Selection.Clear();
+        for (int i = 0; i < items.Length; i++)
+            Selection.Add(CloneSelectionItem(items[i]));
+    }
+
+    private static VmapSelection[] CloneSelectionArray(IReadOnlyList<VmapSelection> items)
+    {
+        if (items.Count == 0)
+            return Array.Empty<VmapSelection>();
+        var copy = new VmapSelection[items.Count];
+        for (int i = 0; i < items.Count; i++)
+            copy[i] = CloneSelectionItem(items[i]);
+        return copy;
+    }
+
+    private static VmapSelection CloneSelectionItem(VmapSelection s) => new()
+    {
+        Kind = s.Kind,
+        BrushId = s.BrushId,
+        FaceIndex = s.FaceIndex,
+        PatchId = s.PatchId,
+        EntityId = s.EntityId,
+        Vertices = s.Vertices is { Count: > 0 } ? s.Vertices.ToArray() : Array.Empty<Vector3>(),
+    };
+
+    private static bool SelectionsEqual(VmapSelection[] a, VmapSelection[] b)
+    {
+        if (a.Length != b.Length)
+            return false;
+        for (int i = 0; i < a.Length; i++)
+            if (!SameTarget(a[i], b[i]))
+                return false;
+        return true;
+    }
+
+    private static string DescribeSelectionSnapshot(VmapSelection[] items)
+    {
+        if (items.Length == 0)
+            return "Clear selection";
+        if (items.Length == 1)
+        {
+            VmapSelection s = items[0];
+            return s.Kind switch
+            {
+                VmapSelectionKind.Brush => $"Select brush #{s.BrushId}",
+                VmapSelectionKind.Face => $"Select face {s.FaceIndex} of brush #{s.BrushId}",
+                VmapSelectionKind.Edge => $"Select edge of brush #{s.BrushId}",
+                VmapSelectionKind.Vertex => $"Select vertex of brush #{s.BrushId}",
+                VmapSelectionKind.Patch => $"Select patch #{s.PatchId}",
+                VmapSelectionKind.Entity => $"Select entity #{s.EntityId}",
+                _ => "Selection change",
+            };
+        }
+        return $"Select {items.Length} items";
     }
 
     /// <summary>
@@ -500,7 +790,15 @@ public sealed class VmapEditSession
         Dictionary<int, VmapPatch?> PatchesBefore, Dictionary<int, VmapPatch?> PatchesAfter,
         Dictionary<int, VmapEntity?> EntitiesBefore, Dictionary<int, VmapEntity?> EntitiesAfter,
         List<BlendPatch> BlendBefore, List<BlendPatch> BlendAfter,
-        bool RequiresFullRebuild);
+        bool RequiresFullRebuild,
+        long Sequence = 0);
+
+    /// <summary>A recorded selection-history transition (backlog T9).</summary>
+    private readonly record struct SelectionEntry(
+        string Label,
+        VmapSelection[] Before,
+        VmapSelection[] After,
+        long Sequence);
 
     private void RecordDirtyTransition(
         Dictionary<int, VmapBrush?> brushesBefore,

@@ -7618,6 +7618,8 @@ public sealed partial class NetGame : Node3D
             _editorHudShell.ClearMeasureCallback ??= () => _editor?.ClearMeasurePoints();
             _editorHudShell.ApplyInspectorOp ??= ApplyEditorInspectorOp;
             _editorHudShell.FocusSelectionCallback ??= FocusEditorSelection;
+            _editorHudShell.ControllerProvider ??= () => _editor;
+            _editorHudShell.FlyToCallback ??= (pos, lookAt) => MoveEditorCameraTo(pos, lookAt);
             _editorHudShell.ContextMenu.ContextBuilder ??= BuildEditorContextMenu;
             _editorHudShell.ToolWheelStateProvider ??= GetEditorToolWheelState;
 
@@ -7633,6 +7635,7 @@ public sealed partial class NetGame : Node3D
 
             if (IsEditorGametype && editorFreeFly)
             {
+                _editorHudShell.SyncMapChecker(_editor);
                 EditorStatusSnapshot barData = BuildEditorStatusSnapshot();
                 _editorHudShell.SyncBarData(in barData);
                 SyncEditorHudToolState();
@@ -9443,8 +9446,8 @@ public sealed partial class NetGame : Node3D
             HiddenBrushCount = hiddenBrushes,
             HiddenGroupCount = hiddenGroups,
             ShowingBsp = _editorShowBsp,
-            ProblemCount = 0,
-            ErrorCount = 0,
+            ProblemCount = _editorHudShell?.CachedProblemCount ?? 0,
+            ErrorCount = _editorHudShell?.CachedErrorCount ?? 0,
             CoEditorCount = CountEditorPeers(),
 
             GridEnabled = gridOn,
@@ -10685,6 +10688,8 @@ public sealed partial class NetGame : Node3D
         interp.RegisterCommand("editor_menu", CmdEditorMenu);
         interp.RegisterCommand("editor_undo", _ => EditorUndo());
         interp.RegisterCommand("editor_redo", _ => EditorRedo());
+        interp.RegisterCommand("editor_undo_sel", _ => EditorUndoSelection());
+        interp.RegisterCommand("editor_redo_sel", _ => EditorRedoSelection());
         interp.RegisterCommand("editor_ortho", _ => ToggleEditorOrtho());
         interp.RegisterCommand("editor_ortho_axis", _ => _editorOrtho?.CycleAxis());
         interp.RegisterCommand("editor_wire", _ => Vmap.EditorOrthoView.CycleWireAlpha());
@@ -10698,6 +10703,7 @@ public sealed partial class NetGame : Node3D
         interp.RegisterCommand("editor_patch", CmdEditorPatch);
         interp.RegisterCommand("editor_save", CmdEditorSave);
         interp.RegisterCommand("editor_camera", CmdEditorCamera);
+        interp.RegisterCommand("editor_goto_pos", CmdEditorGotoPos);
         interp.RegisterCommand("editor_focus", _ => FocusEditorSelection());
         interp.RegisterCommand("editor_prefab", CmdEditorPrefab);
         interp.RegisterCommand("editor_bots", CmdEditorBots);
@@ -10837,7 +10843,7 @@ public sealed partial class NetGame : Node3D
         switch (verb)
         {
             case "deselect":
-                session.Selection.Clear();
+                _editor.ClearSelection("Deselect all");
                 return;
 
             case "copy":
@@ -12212,11 +12218,19 @@ public sealed partial class NetGame : Node3D
 
     private void EditorUndo()
     {
-        if (_editor?.Undo() == true)
+        if (_editor?.Undo(out VortexArena.Formats.Vmap.VmapUndoStepKind kind) == true)
         {
-            RefreshEditorWorld();
-            string label = _editor.Session?.RedoLabel ?? "edit";
-            _editorHudShell?.ShowStatusToast($"Undone: {label}", Editor.Hud.EditorTone.Info, 2.0, EditorIconId.ActionUndo);
+            if (kind == VortexArena.Formats.Vmap.VmapUndoStepKind.Edit)
+            {
+                RefreshEditorWorld();
+                string label = _editor.Session?.RedoLabel ?? "edit";
+                _editorHudShell?.ShowStatusToast($"Undone: {label}", Editor.Hud.EditorTone.Info, 2.0, EditorIconId.ActionUndo);
+            }
+            else
+            {
+                string label = _editor.Session?.SelectionRedoLabel ?? "selection";
+                _editorHudShell?.ShowStatusToast($"Undone selection: {label}", Editor.Hud.EditorTone.Info, 2.0, EditorIconId.ActionUndo);
+            }
             return;
         }
         WithWaypointNetwork(net =>
@@ -12231,11 +12245,19 @@ public sealed partial class NetGame : Node3D
 
     private void EditorRedo()
     {
-        if (_editor?.Redo() == true)
+        if (_editor?.Redo(out VortexArena.Formats.Vmap.VmapUndoStepKind kind) == true)
         {
-            RefreshEditorWorld();
-            string label = _editor.Session?.UndoLabel ?? "edit";
-            _editorHudShell?.ShowStatusToast($"Redone: {label}", Editor.Hud.EditorTone.Info, 2.0, EditorIconId.ActionRedo);
+            if (kind == VortexArena.Formats.Vmap.VmapUndoStepKind.Edit)
+            {
+                RefreshEditorWorld();
+                string label = _editor.Session?.UndoLabel ?? "edit";
+                _editorHudShell?.ShowStatusToast($"Redone: {label}", Editor.Hud.EditorTone.Info, 2.0, EditorIconId.ActionRedo);
+            }
+            else
+            {
+                string label = _editor.Session?.SelectionUndoLabel ?? "selection";
+                _editorHudShell?.ShowStatusToast($"Redone selection: {label}", Editor.Hud.EditorTone.Info, 2.0, EditorIconId.ActionRedo);
+            }
             return;
         }
         WithWaypointNetwork(net =>
@@ -12246,6 +12268,24 @@ public sealed partial class NetGame : Node3D
                 _editorHudShell?.ShowStatusToast("Redone: waypoint", Editor.Hud.EditorTone.Info, 2.0, EditorIconId.ActionRedo);
             }
         });
+    }
+
+    private void EditorUndoSelection()
+    {
+        if (_editor?.UndoSelection() == true)
+        {
+            string label = _editor.Session?.SelectionRedoLabel ?? "selection";
+            _editorHudShell?.ShowStatusToast($"Undone selection: {label}", Editor.Hud.EditorTone.Info, 2.0, EditorIconId.ActionUndo);
+        }
+    }
+
+    private void EditorRedoSelection()
+    {
+        if (_editor?.RedoSelection() == true)
+        {
+            string label = _editor.Session?.SelectionUndoLabel ?? "selection";
+            _editorHudShell?.ShowStatusToast($"Redone selection: {label}", Editor.Hud.EditorTone.Info, 2.0, EditorIconId.ActionRedo);
+        }
     }
 
     /// <summary>Waypoint whose links are pinned on screen, or null. Aiming at nothing releases it.</summary>
@@ -13192,23 +13232,74 @@ public sealed partial class NetGame : Node3D
     private readonly Dictionary<string, System.Numerics.Vector3> _cameraBookmarks = new();
 
     /// <summary>
-    /// Put the free-fly camera at a world point.
+    /// <c>editor_goto_pos &lt;x&gt; &lt;y&gt; &lt;z&gt;</c> — fly the free-fly editor camera directly to world coordinates (backlog T10).
+    /// </summary>
+    private void CmdEditorGotoPos(IReadOnlyList<string> args)
+    {
+        if (_editor is null || _camera is null)
+            return;
+
+        if (args.Count < 4
+            || !float.TryParse(args[1], System.Globalization.NumberStyles.Float,
+                System.Globalization.CultureInfo.InvariantCulture, out float x)
+            || !float.TryParse(args[2], System.Globalization.NumberStyles.Float,
+                System.Globalization.CultureInfo.InvariantCulture, out float y)
+            || !float.TryParse(args[3], System.Globalization.NumberStyles.Float,
+                System.Globalization.CultureInfo.InvariantCulture, out float z)
+            || !float.IsFinite(x) || !float.IsFinite(y) || !float.IsFinite(z))
+        {
+            VortexArena.Common.Diagnostics.Log.Help("usage: editor_goto_pos <x> <y> <z>");
+            return;
+        }
+
+        MoveEditorCameraTo(new System.Numerics.Vector3(x, y, z));
+    }
+
+    /// <summary>
+    /// Put the free-fly camera at a world point, optionally orienting view angles directly toward
+    /// <paramref name="lookAt"/> (backlog T8/T10).
     ///
     /// Goes through the SERVER player’s origin rather than the Godot camera, because in EDIT the camera
     /// follows the observer entity — moving the node directly would be overwritten by the next snapshot, which
     /// is the same trap that made the ortho view appear to do nothing until it took ownership of the camera.
     /// </summary>
-    private void MoveEditorCameraTo(System.Numerics.Vector3 at)
+    private void MoveEditorCameraTo(System.Numerics.Vector3 at, System.Numerics.Vector3? lookAt = null)
     {
         if (LocalServerPlayer is not { } player)
             return;
 
+        System.Numerics.Vector3? targetAngles = null;
+        if (lookAt is { } target)
+        {
+            System.Numerics.Vector3 dir = target - at;
+            float lenSq = dir.LengthSquared();
+            if (lenSq > 1e-4f)
+            {
+                float horiz = MathF.Sqrt(dir.X * dir.X + dir.Y * dir.Y);
+                float yaw = MathF.Atan2(dir.Y, dir.X) * (180f / MathF.PI);
+                float pitch = -MathF.Atan2(dir.Z, horiz) * (180f / MathF.PI);
+                pitch = Mathf.Clamp(pitch, _pitchMinCv, _pitchMaxCv);
+                targetAngles = new System.Numerics.Vector3(pitch, yaw, 0f);
+                _viewAngles = targetAngles.Value;
+            }
+        }
+
         object? gate = _server?.SimGate;
         if (gate is null)
+        {
             player.Origin = at;
+            if (targetAngles is { } ang)
+                player.Angles = ang;
+        }
         else
+        {
             lock (gate)
+            {
                 player.Origin = at;
+                if (targetAngles is { } ang)
+                    player.Angles = ang;
+            }
+        }
 
         VortexArena.Common.Diagnostics.Log.Info($"editor: camera to {at.X:0} {at.Y:0} {at.Z:0}");
     }

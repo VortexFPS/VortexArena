@@ -224,12 +224,15 @@ public static class EditorCommandFinderModel
         Add("edit.mode_cycle", "Cycle Tool Mode", "Edit", "Step to the next mode offered by the active tool.", "editor_mode", EditorIconId.ModeMove, "mode next switch");
         Add("edit.undo", "Undo", "Edit", "Revert the most recent map edit.", "editor_undo", EditorIconId.ActionUndo, "ctrl+z revert back");
         Add("edit.redo", "Redo", "Edit", "Re-apply the most recently undone map edit.", "editor_redo", EditorIconId.ActionRedo, "ctrl+y forward");
+        Add("edit.find_replace", "Find & Replace", "Edit", "Find and replace textures across the map or selection, or locate entities by class, key, or value.", "editor_find_replace", EditorIconId.ActionSearch, "texture material swap replace entity search");
         Add("edit.history", "Show Edit History", "Edit", "Print the undo/redo history journal to the console.", "editor_history", EditorIconId.ActionUndo, "journal branches log");
         Add("edit.extrude", "Extrude Face", "Edit", "Sweep the selected face outward into a new solid brush.", "editor_extrude", EditorIconId.ToolFace, "pull push face");
         Add("edit.bevel", "Bevel Edge", "Edit", "Chamfer the selected edge with an angled plane.", "editor_bevel", EditorIconId.ToolEdge, "chamfer corner edge");
         Add("edit.snap_grid", "Snap Vertices to Grid", "Edit", "Snap selected corners onto the nearest alignment grid point.", "editor_snap_grid", EditorIconId.ActionSnap, "vertex align grid");
 
         // ---- Selection ----
+        Add("sel.undo", "Undo Selection", "Selection", "Restore the previous selection without undoing geometry edits.", "editor_undo_sel", EditorIconId.ActionUndo, "selection history misclick back");
+        Add("sel.redo", "Redo Selection", "Selection", "Re-apply the most recently undone selection.", "editor_redo_sel", EditorIconId.ActionRedo, "selection history forward");
         Add("sel.deselect", "Deselect All", "Selection", "Clear the current selection.", "editor_select deselect", EditorIconId.Close, "clear none unselect");
         Add("sel.copy", "Copy Selection", "Selection", "Copy selected brushes, curves, or entities to the clipboard.", "editor_select copy", EditorIconId.ActionCopy, "clipboard");
         Add("sel.paste", "Paste Clipboard", "Selection", "Enter paste mode to place a ghost copy at the crosshair.", "editor_select paste", EditorIconId.ModePaste, "clipboard place");
@@ -297,6 +300,7 @@ public static class EditorCommandFinderModel
         Add("view.fly_up", "Increase Fly Speed", "View", "Step the free-fly camera speed higher.", "editor_flyspeed +", EditorIconId.WorkspaceFly, "camera faster");
         Add("view.fly_down", "Decrease Fly Speed", "View", "Step the free-fly camera speed lower.", "editor_flyspeed -", EditorIconId.WorkspaceFly, "camera slower");
         Add("view.frame", "Frame Selection", "View", "Fly the camera to frame the current selection.", "editor_camera frame", EditorIconId.CursorLook, "focus zoom goto");
+        Add("view.goto_pos", "Go to World Coordinates", "View", "Fly the camera to explicit X Y Z world coordinates (editor_goto_pos <x> <y> <z>).", "editor_goto_pos 0 0 64", EditorIconId.WorkspaceFly, "teleport coordinates position fly");
         Add("view.cam_save1", "Save Camera Bookmark 1", "View", "Save the current camera position and angle to slot 1.", "editor_camera save 1", EditorIconId.ActionSave, "bookmark slot");
         Add("view.cam_go1", "Go to Camera Bookmark 1", "View", "Jump the camera to saved slot 1.", "editor_camera go 1", EditorIconId.WorkspaceFly, "bookmark slot jump");
         Add("view.cam_save2", "Save Camera Bookmark 2", "View", "Save the current camera position and angle to slot 2.", "editor_camera save 2", EditorIconId.ActionSave, "bookmark slot");
@@ -316,6 +320,7 @@ public static class EditorCommandFinderModel
         Add("light.ent_occlude", "Toggle Entity Occlusion", "Lighting", "Cull entity helper boxes that stand behind solid walls.", "toggle cl_editor_entity_occlusion", EditorIconId.ActionHide, "walls xray");
 
         // ---- Map & Playtest ----
+        Add("map.check", "Check Map Problems", "Map", "Run the live map checker and toggle the clickable Problems panel.", "editor_check_map", EditorIconId.StatusWarning, "problems checker leaks spawns steps doorways lights jumppads");
         Add("map.save", "Save Map", "Map", "Save the current .vmap document to disk.", "editor_save", EditorIconId.ActionSave, "write disk ctrl+s");
         Add("map.playtest", "Toggle Playtest", "Map", "Drop into live gameplay on the edited map or return to editing.", "editor_playtest", EditorIconId.WorkspacePlay, "play test spawn");
         Add("map.bots", "Add Playtest Bots (2)", "Map", "Spawn 2 bots for testing flow and item timing in playtest.", "editor_bots 2", EditorIconId.ToolWaypoint, "ai bots");

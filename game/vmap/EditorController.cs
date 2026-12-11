@@ -82,6 +82,12 @@ public sealed partial class EditorController : Node3D
     public const string CvarGroupSelect = "cl_editor_group_select";
 
     /// <summary>
+    /// Include selection changes in the integrated Ctrl+Z / Undo and Redo timeline (backlog T9).
+    /// Default ON so an accidental mis-click never destroys a careful multi-selection.
+    /// </summary>
+    public const string CvarSelectionUndo = EditorCvarRegistry.CvarSelectionUndo;
+
+    /// <summary>
     /// Blend-map resolution for newly painted faces, in world units per texel (backlog F2). Frozen into each
     /// map at creation, so changing it later affects the next face rather than rescaling the last one.
     /// </summary>
@@ -535,6 +541,7 @@ public sealed partial class EditorController : Node3D
         c.Register(CvarEntityOcclusion, "1", CvarFlags.Save);
         c.Register(CvarThumbnails, "1", CvarFlags.Save);
         c.Register(CvarGroupSelect, "1", CvarFlags.Save);
+        c.Register(CvarSelectionUndo, "1", CvarFlags.Save);
         c.Register(CvarBlendTexel, "4", CvarFlags.Save);
         c.Register(CvarPaintRadius, "0.15", CvarFlags.Save);
         c.Register(CvarPaintStrength, "0.6", CvarFlags.Save);
@@ -1004,7 +1011,7 @@ public sealed partial class EditorController : Node3D
         {
             // Clicking empty space clears the selection, which is also how you put the handles away.
             if (!addToSelection)
-                _session.Selection.Clear();
+                _session.ClearSelection("Clear selection");
             return false;
         }
 
@@ -1775,8 +1782,7 @@ public sealed partial class EditorController : Node3D
         // does not exist until the server's echo lands, and there is no id yet to select.
         if (!LastOpDeferred)
         {
-            _session.Selection.Clear();
-            _session.Selection.Add(VmapSelection.OfBrush(op.CreatedBrushId));
+            _session.SetSelection(new[] { VmapSelection.OfBrush(op.CreatedBrushId) }, "Select extruded brush");
         }
         GeometryVersion++;
         return true;
@@ -2041,8 +2047,7 @@ public sealed partial class EditorController : Node3D
         }
 
         // The survivor keeps the first id, so re-selecting it is the whole cleanup.
-        _session.Selection.Clear();
-        _session.Selection.Add(VmapSelection.OfBrush(ids[0]));
+        _session.SetSelection(new[] { VmapSelection.OfBrush(ids[0]) }, "Select merged brush");
         GeometryVersion++;
         Log.Info($"editor: merged {ids.Count} brushes into #{ids[0]}");
         return true;
@@ -2097,8 +2102,7 @@ public sealed partial class EditorController : Node3D
 
         if (!LastOpDeferred)
         {
-            _session.Selection.Clear();
-            _session.Selection.Add(VmapSelection.OfBrush(op.CreatedBrushId));
+            _session.SetSelection(new[] { VmapSelection.OfBrush(op.CreatedBrushId) }, "Select created brush");
         }
         GeometryVersion++;
         return true;
@@ -2123,6 +2127,8 @@ public sealed partial class EditorController : Node3D
                 continue;   // invisible scaffolding the mapper cannot see is not something to select
             _session.Selection.Add(VmapSelection.OfBrush(b.Id));
         }
+        _session.RecordSelectionSnapshot("Invert selection");
+        UpdateHandles();
         Log.Info($"editor: {_session.Selection.Count} selected");
         return true;
     }
@@ -2160,6 +2166,8 @@ public sealed partial class EditorController : Node3D
                     _session.Selection.Add(VmapSelection.OfFace(brush.Id, f));
         }
 
+        _session.RecordSelectionSnapshot($"Select faces using {EditorStatusFormatter.FormatShortMaterial(want)}");
+        UpdateHandles();
         Log.Info($"editor: {_session.Selection.Count} faces using {want}");
         return true;
     }
@@ -2665,6 +2673,7 @@ public sealed partial class EditorController : Node3D
             _session.Selection.Add(VmapSelection.OfBrush(id));
         foreach (int id in op.CreatedPatchIds)
             _session.Selection.Add(VmapSelection.OfPatch(id));
+        _session.RecordSelectionSnapshot("Select pasted objects");
 
         Log.Info($"editor: pasted {op.CreatedBrushIds.Count} brushes, {op.CreatedPatchIds.Count} patches");
         return true;
@@ -2822,21 +2831,111 @@ public sealed partial class EditorController : Node3D
         Log.Info($"editor tool: {EditorTools.ActionLine(Tool, Mode)}");
     }
 
-    /// <summary>Undo one step and refresh derived geometry.</summary>
-    public bool Undo()
+    /// <summary>Replace the active selection and record a selection undo snapshot (backlog T8/T9/T10).</summary>
+    public bool SetSelection(IEnumerable<VmapSelection> items, string? label = null)
     {
-        if (_session is null || !_session.Undo())
+        if (_session is null)
             return false;
+        bool recorded = _session.SetSelection(items, label);
+        UpdateHandles();
+        return recorded || _session.Selection.Count > 0;
+    }
+
+    /// <summary>Clear the active selection and record a selection undo snapshot (backlog T9).</summary>
+    public bool ClearSelection(string? label = null)
+    {
+        if (_session is null)
+            return false;
+        bool cleared = _session.ClearSelection(label);
+        UpdateHandles();
+        return cleared;
+    }
+
+    /// <summary>Undo one selection change without modifying geometry (backlog T9, <c>editor_undo_sel</c>).</summary>
+    public bool UndoSelection()
+    {
+        if (_session is null || !_session.UndoSelection())
+            return false;
+        UpdateHandles();
+        Log.Info($"undo selection: {_session.SelectionRedoLabel ?? "selection"}");
+        return true;
+    }
+
+    /// <summary>Redo one selection change without modifying geometry (backlog T9, <c>editor_redo_sel</c>).</summary>
+    public bool RedoSelection()
+    {
+        if (_session is null || !_session.RedoSelection())
+            return false;
+        UpdateHandles();
+        Log.Info($"redo selection: {_session.SelectionUndoLabel ?? "selection"}");
+        return true;
+    }
+
+    /// <summary>Undo one step (integrating selection history when <see cref="SelectionUndoEnabled"/> is on).</summary>
+    public bool Undo() => Undo(out _);
+
+    /// <summary>Undo one step and report whether it reverted a document edit or a selection change.</summary>
+    public bool Undo(out VmapUndoStepKind kind)
+    {
+        kind = VmapUndoStepKind.None;
+        if (_session is null)
+            return false;
+
+        if (SelectionUndoEnabled)
+        {
+            if (!_session.UndoWithSelection(out kind))
+                return false;
+            if (kind == VmapUndoStepKind.Edit)
+            {
+                GeometryVersion++;
+                Log.Info($"undo: {_session.RedoLabel ?? "step"}");
+            }
+            else
+            {
+                UpdateHandles();
+                Log.Info($"undo selection: {_session.SelectionRedoLabel ?? "selection"}");
+            }
+            return true;
+        }
+
+        if (!_session.Undo())
+            return false;
+        kind = VmapUndoStepKind.Edit;
         GeometryVersion++;
         Log.Info($"undo: {_session.RedoLabel ?? "step"}");
         return true;
     }
 
-    /// <summary>Redo one step.</summary>
-    public bool Redo()
+    /// <summary>Redo one step (integrating selection history when <see cref="SelectionUndoEnabled"/> is on).</summary>
+    public bool Redo() => Redo(out _);
+
+    /// <summary>Redo one step and report whether it re-applied a document edit or a selection change.</summary>
+    public bool Redo(out VmapUndoStepKind kind)
     {
-        if (_session is null || !_session.Redo())
+        kind = VmapUndoStepKind.None;
+        if (_session is null)
             return false;
+
+        if (SelectionUndoEnabled)
+        {
+            if (!_session.RedoWithSelection(out kind))
+                return false;
+            if (kind == VmapUndoStepKind.Edit)
+            {
+                GeometryVersion++;
+                Log.Info($"redo: {_session.UndoLabel ?? "step"}");
+            }
+            else
+            {
+                UpdateHandles();
+                Log.Info($"redo selection: {_session.SelectionUndoLabel ?? "selection"}");
+            }
+            return true;
+        }
+
+        if (!_session.Redo())
+            return false;
+        kind = VmapUndoStepKind.Edit;
         GeometryVersion++;
         Log.Info($"redo: {_session.UndoLabel ?? "step"}");
         return true;
@@ -2874,7 +2973,7 @@ public sealed partial class EditorController : Node3D
         if (!any)
             return false;
 
-        _session.Selection.Clear();
+        _session.ClearSelection("Clear deleted selection");
         GeometryVersion++;
         return true;
     }
@@ -2905,7 +3004,7 @@ public sealed partial class EditorController : Node3D
         foreach (int id in entities)
             Visibility.HiddenEntityIds.Add(id);
 
-        _session.Selection.Clear();
+        _session.ClearSelection("Clear hidden selection");
         RefreshVisibility();
         Log.Info($"editor: {Visibility.ExplicitHiddenCount} object(s) hidden (editor_hide show brings them back)");
         return true;
@@ -3186,6 +3285,7 @@ public sealed partial class EditorController : Node3D
         foreach (VmapEntity e in _document.Entities)
             if (e.GroupId == groupId)
                 _session.Selection.Add(VmapSelection.OfEntity(e.Id));
+        _session.RecordSelectionSnapshot("Select group");
     }
 
     private int GroupOf(VmapSelection sel) => sel.Kind switch
@@ -3228,8 +3328,7 @@ public sealed partial class EditorController : Node3D
         // exists until the server's echo lands and there is no id yet.
         if (!LastOpDeferred)
         {
-            _session.Selection.Clear();
-            _session.Selection.Add(VmapSelection.OfEntity(op.CreatedEntityId));
+            _session.SetSelection(new[] { VmapSelection.OfEntity(op.CreatedEntityId) }, $"Select {className}");
         }
 
         GeometryVersion++;
@@ -3273,7 +3372,7 @@ public sealed partial class EditorController : Node3D
             return false;
         }
 
-        _session.Selection.Clear();
+        _session.ClearSelection("Clear dissolved entity");
         GeometryVersion++;
         Log.Info($"editor: dissolved {ids.Count} brush entit{(ids.Count == 1 ? "y" : "ies")}"
                  + " — the geometry stays, as worldspawn");
@@ -3346,6 +3445,9 @@ public sealed partial class EditorController : Node3D
 
     /// <summary>Whether clicking one member of a group takes the whole group.</summary>
     public bool GroupSelectEnabled => Cvar(CvarGroupSelect, 1f) != 0f;
+
+    /// <summary>Whether selection changes participate in integrated Ctrl+Z Undo/Redo (backlog T9).</summary>
+    public bool SelectionUndoEnabled => Cvar(CvarSelectionUndo, 1f) != 0f;
 
     /// <summary>True when geometry snapping is enabled (shown in the HUD).</summary>
     public bool SnapEnabled => Cvar(CvarSnapEnabled, 1f) != 0f;

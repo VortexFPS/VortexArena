@@ -88,6 +88,8 @@ public sealed partial class EditorHudShell : CanvasLayer
     private EditorToolWheel _toolWheel = null!;
     private EditorContextMenu _contextMenu = null!;
     private EditorCommandFinder _commandFinder = null!;
+    private EditorFindReplaceDialog _findReplaceDialog = null!;
+    private EditorProblemsPanel _problemsPanel = null!;
     private EditorToastStack _toastStack = null!;
     private EditorTourCard _tourCard = null!;
     private CenterContainer _cursorBannerAnchor = null!;
@@ -103,6 +105,8 @@ public sealed partial class EditorHudShell : CanvasLayer
     private Action<string>? _commandSink;
     private Func<IVmapOp, bool>? _applyInspectorOp;
     private Action? _focusSelectionCallback;
+    private Func<Vmap.EditorController?>? _controllerProvider;
+    private Action<System.Numerics.Vector3, System.Numerics.Vector3>? _flyToCallback;
     private EditorWorkspace _activeEditWorkspace = EditorWorkspaceInfo.DefaultWorkspace;
     private bool _built;
     private bool _suppressCursorPill;
@@ -123,6 +127,12 @@ public sealed partial class EditorHudShell : CanvasLayer
     private int _lastInspectorSelCount;
     private int _lastInspectorSelHash;
     private bool _lastInspectorTexLock;
+    private VmapDocument? _lastCheckedDoc;
+    private int _lastCheckedGeomVersion = -1;
+    private IReadOnlyList<MapCheckIssue> _cachedProblems = Array.Empty<MapCheckIssue>();
+    private int _cachedProblemCount;
+    private int _cachedErrorCount;
+    private bool _problemsPanelWantedOpen;
 
     public EditorHudShell()
     {
@@ -273,9 +283,38 @@ public sealed partial class EditorHudShell : CanvasLayer
         }
     }
 
-    /// <summary>True while any modal editor overlay (<see cref="ToolWheel"/>, <see cref="ContextMenu"/>, or <see cref="CommandFinder"/>) is open.</summary>
+    /// <summary>Floating Find &amp; Replace dialog (<c>editor_find_replace</c>, backlog T8).</summary>
+    public EditorFindReplaceDialog FindReplaceDialog
+    {
+        get
+        {
+            EnsureBuilt();
+            return _findReplaceDialog;
+        }
+    }
+
+    /// <summary>Docked live Map Problems panel (<c>editor_check_map</c> / top-bar Problems chip, backlog T10).</summary>
+    public EditorProblemsPanel ProblemsPanel
+    {
+        get
+        {
+            EnsureBuilt();
+            return _problemsPanel;
+        }
+    }
+
+    /// <summary>Latest cached total issue count from <see cref="SyncMapChecker"/> (backlog T10).</summary>
+    public int CachedProblemCount => _cachedProblemCount;
+
+    /// <summary>Latest cached error-severity issue count from <see cref="SyncMapChecker"/> (backlog T10).</summary>
+    public int CachedErrorCount => _cachedErrorCount;
+
+    /// <summary>Latest cached <see cref="MapCheckIssue"/> list from <see cref="SyncMapChecker"/> (backlog T10).</summary>
+    public IReadOnlyList<MapCheckIssue> CachedProblems => _cachedProblems;
+
+    /// <summary>True while any modal editor overlay (<see cref="ToolWheel"/>, <see cref="ContextMenu"/>, <see cref="CommandFinder"/>, or <see cref="FindReplaceDialog"/>) is open.</summary>
     public bool IsAnyOverlayOpen
-        => _built && (_toolWheel.IsOpen || _contextMenu.IsOpen || _commandFinder.IsOpen);
+        => _built && (_toolWheel.IsOpen || _contextMenu.IsOpen || _commandFinder.IsOpen || _findReplaceDialog.IsOpen);
 
     /// <summary>Optional provider returning <c>(ActiveTool, ActiveMode, AlignGridSize)</c> for <c>editor_wheel</c>.</summary>
     public Func<(EditorTool Tool, ToolMode Mode, float AlignGridSize)>? ToolWheelStateProvider { get; set; }
@@ -317,7 +356,34 @@ public sealed partial class EditorHudShell : CanvasLayer
         {
             _applyInspectorOp = value;
             if (_built)
+            {
                 _inspector.ApplyOpSink = DispatchInspectorOp;
+                _findReplaceDialog.ApplyOpSink = DispatchInspectorOp;
+            }
+        }
+    }
+
+    /// <summary>Provider returning the active <see cref="Vmap.EditorController"/> for Find &amp; Replace and Problems fly/select.</summary>
+    public Func<Vmap.EditorController?>? ControllerProvider
+    {
+        get => _controllerProvider;
+        set
+        {
+            _controllerProvider = value;
+            if (_built)
+                _findReplaceDialog.ControllerProvider = value;
+        }
+    }
+
+    /// <summary>Callback flying the free-fly camera to <c>(focusPos, lookAtPos)</c> (backlog T8/T10).</summary>
+    public Action<System.Numerics.Vector3, System.Numerics.Vector3>? FlyToCallback
+    {
+        get => _flyToCallback;
+        set
+        {
+            _flyToCallback = value;
+            if (_built)
+                _findReplaceDialog.FlyToCallback = value;
         }
     }
 
@@ -333,9 +399,10 @@ public sealed partial class EditorHudShell : CanvasLayer
         }
     }
 
-    /// <summary>True when a text-entry control inside the HUD shell (such as an Inspector field) holds focus.</summary>
+    /// <summary>True when a text-entry control inside the HUD shell (such as an Inspector or Find &amp; Replace field) holds focus.</summary>
     public bool HasTextInputFocus =>
         _built && (_inspector.HasTextInputFocus
+                   || _findReplaceDialog.HasTextInputFocus
                    || (IsInsideTree()
                        && GetViewport()?.GuiGetFocusOwner() is LineEdit or TextEdit
                        && _root.IsAncestorOf(GetViewport()!.GuiGetFocusOwner()!)));
@@ -625,6 +692,56 @@ public sealed partial class EditorHudShell : CanvasLayer
             }
         });
 
+        interp.RegisterCommand("editor_find_replace", argv =>
+        {
+            EditorHudShell? shell = shellResolver();
+            if (shell is null || !shell.IsEditorSession || !shell.IsEditing)
+            {
+                Log.Info("editor_find_replace: available only while free-flying in the map editor");
+                return;
+            }
+
+            string arg = argv.Count > 1 ? argv[1].Trim().ToLowerInvariant() : string.Empty;
+            if (arg is "close" or "hide" or "0" or "off")
+                shell.CloseFindReplace();
+            else
+                shell.ToggleFindReplace(arg.Length > 0 ? arg : null);
+        });
+
+        interp.RegisterCommand("editor_check_map", argv =>
+        {
+            EditorHudShell? shell = shellResolver();
+            if (shell is null || !shell.IsEditorSession || !shell.IsEditing)
+            {
+                Log.Info("editor_check_map: available only while free-flying in the map editor");
+                return;
+            }
+
+            string verb = argv.Count > 1 ? argv[1].Trim().ToLowerInvariant() : "toggle";
+            if (verb is "close" or "hide" or "0" or "off")
+            {
+                shell.CloseProblemsPanel();
+                return;
+            }
+
+            if (verb is "refresh" or "run" or "open" or "show" or "1" or "on")
+            {
+                shell.ForceRefreshMapCheck(logSummary: true);
+                shell.OpenProblemsPanel();
+                return;
+            }
+
+            if (shell.ProblemsPanel.IsOpen)
+            {
+                shell.CloseProblemsPanel();
+            }
+            else
+            {
+                shell.ForceRefreshMapCheck(logSummary: true);
+                shell.OpenProblemsPanel();
+            }
+        });
+
         interp.RegisterCommand("editor_tour", argv =>
         {
             EditorHudShell? shell = shellResolver();
@@ -885,6 +1002,7 @@ public sealed partial class EditorHudShell : CanvasLayer
             _toolWheel.ApplyHudScale(_hudScale);
             _contextMenu.ApplyHudScale(_hudScale);
             _commandFinder.ApplyHudScale(_hudScale);
+            _findReplaceDialog.ApplyHudScale(_hudScale);
             for (int i = 0; i < _panels.Count; i++)
             {
                 if (GodotObject.IsInstanceValid(_panels[i]))
@@ -901,7 +1019,11 @@ public sealed partial class EditorHudShell : CanvasLayer
             _hudPanelsVisible = hudVisible;
             for (int i = 0; i < _panels.Count; i++)
             {
-                if (GodotObject.IsInstanceValid(_panels[i]))
+                if (!GodotObject.IsInstanceValid(_panels[i]))
+                    continue;
+                if (ReferenceEquals(_panels[i], _problemsPanel))
+                    _panels[i].Visible = _hudPanelsVisible && _problemsPanelWantedOpen;
+                else
                     _panels[i].Visible = _hudPanelsVisible;
             }
         }
@@ -1006,6 +1128,7 @@ public sealed partial class EditorHudShell : CanvasLayer
 
         if (_contextMenu.IsOpen) _contextMenu.Close();
         if (_commandFinder.IsOpen) _commandFinder.Close();
+        if (_findReplaceDialog.IsOpen) _findReplaceDialog.Close();
 
         (EditorTool tool, ToolMode mode, float gridSize) = ToolWheelStateProvider?.Invoke()
             ?? (ToolRail?.ActiveTool ?? EditorTool.Select, OptionBar?.ActiveMode ?? ToolMode.Object, 16f);
@@ -1027,6 +1150,7 @@ public sealed partial class EditorHudShell : CanvasLayer
 
         if (_toolWheel.IsOpen) _toolWheel.Cancel();
         if (_commandFinder.IsOpen) _commandFinder.Close();
+        if (_findReplaceDialog.IsOpen) _findReplaceDialog.Close();
         _contextMenu.Open(anchor);
     }
 
@@ -1039,6 +1163,7 @@ public sealed partial class EditorHudShell : CanvasLayer
 
         if (_toolWheel.IsOpen) _toolWheel.Cancel();
         if (_contextMenu.IsOpen) _contextMenu.Close();
+        if (_findReplaceDialog.IsOpen) _findReplaceDialog.Close();
         _commandFinder.Open(initialQuery);
     }
 
@@ -1053,6 +1178,127 @@ public sealed partial class EditorHudShell : CanvasLayer
             _commandFinder.Close();
         else
             OpenCommandFinder(initialQuery);
+    }
+
+    /// <summary>Open the Find &amp; Replace dialog (<c>editor_find_replace</c>, backlog T8).</summary>
+    public void OpenFindReplace(string? initialTab = null)
+    {
+        EnsureBuilt();
+        if (!IsEditorSession || !IsEditing)
+            return;
+
+        if (_toolWheel.IsOpen) _toolWheel.Cancel();
+        if (_contextMenu.IsOpen) _contextMenu.Close();
+        if (_commandFinder.IsOpen) _commandFinder.Close();
+        if (_findReplaceDialog.IsOpen) _findReplaceDialog.Close();
+        _findReplaceDialog.Open(initialTab);
+    }
+
+    /// <summary>Close the Find &amp; Replace dialog.</summary>
+    public void CloseFindReplace()
+    {
+        if (!_built)
+            return;
+        _findReplaceDialog.Close();
+    }
+
+    /// <summary>Toggle the Find &amp; Replace dialog open or closed.</summary>
+    public void ToggleFindReplace(string? initialTab = null)
+    {
+        EnsureBuilt();
+        if (!IsEditorSession || !IsEditing)
+            return;
+
+        if (_findReplaceDialog.IsOpen && string.IsNullOrWhiteSpace(initialTab))
+            _findReplaceDialog.Close();
+        else
+            OpenFindReplace(initialTab);
+    }
+
+    /// <summary>Open the docked live Map Problems panel (backlog T10).</summary>
+    public void OpenProblemsPanel()
+    {
+        EnsureBuilt();
+        if (!IsEditorSession || !IsEditing)
+            return;
+
+        _problemsPanelWantedOpen = true;
+        _problemsPanel.Open();
+        if (!PointerVisible)
+            SetCursorFree(true);
+    }
+
+    /// <summary>Close the docked live Map Problems panel (backlog T10).</summary>
+    public void CloseProblemsPanel()
+    {
+        _problemsPanelWantedOpen = false;
+        if (_built)
+            _problemsPanel.Close();
+    }
+
+    /// <summary>Toggle the docked live Map Problems panel (backlog T10).</summary>
+    public void ToggleProblemsPanel()
+    {
+        EnsureBuilt();
+        if (!IsEditorSession || !IsEditing)
+            return;
+
+        if (_problemsPanel.IsOpen)
+            CloseProblemsPanel();
+        else
+        {
+            ForceRefreshMapCheck(logSummary: false);
+            OpenProblemsPanel();
+        }
+    }
+
+    /// <summary>
+    /// Incrementally refresh the T10 live map checker whenever the edited document or
+    /// <see cref="Vmap.EditorController.GeometryVersion"/> changes. Steady frames do zero work.
+    /// </summary>
+    public void SyncMapChecker(Vmap.EditorController? controller, bool force = false)
+    {
+        EnsureBuilt();
+        if (!IsEditorSession || !IsEditing || controller is not { Document: { } doc })
+        {
+            if (_lastCheckedDoc is not null)
+            {
+                _lastCheckedDoc = null;
+                _lastCheckedGeomVersion = -1;
+                _cachedProblems = Array.Empty<MapCheckIssue>();
+                _cachedProblemCount = 0;
+                _cachedErrorCount = 0;
+                _problemsPanel.SetIssues(_cachedProblems);
+            }
+            return;
+        }
+
+        int geomVer = controller.GeometryVersion;
+        if (!force && ReferenceEquals(doc, _lastCheckedDoc) && geomVer == _lastCheckedGeomVersion)
+            return;
+
+        _lastCheckedDoc = doc;
+        _lastCheckedGeomVersion = geomVer;
+
+        _cachedProblems = VmapMapChecker.Check(doc, controller.Defs);
+        VmapMapChecker.CountBySeverity(_cachedProblems, out _cachedErrorCount, out _, out _);
+        _cachedProblemCount = _cachedProblems.Count;
+        _problemsPanel.SetIssues(_cachedProblems);
+
+        if (_findReplaceDialog.IsOpen)
+            _findReplaceDialog.RefreshLive();
+    }
+
+    /// <summary>Force an immediate map check right now (used by Refresh button and <c>editor_check_map</c>).</summary>
+    public void ForceRefreshMapCheck(bool logSummary = false)
+    {
+        Vmap.EditorController? controller = _controllerProvider?.Invoke();
+        SyncMapChecker(controller, force: true);
+        if (logSummary)
+        {
+            VmapMapChecker.CountBySeverity(_cachedProblems, out int errs, out int warns, out int infos);
+            Log.Info($"editor map check: {_cachedProblemCount} problem(s) ({errs} error(s), {warns} warning(s), {infos} info)");
+        }
     }
 
     /// <summary>
@@ -1070,6 +1316,12 @@ public sealed partial class EditorHudShell : CanvasLayer
                 _commandFinder.CancelBindCapture();
             else
                 _commandFinder.Close();
+            return true;
+        }
+
+        if (_findReplaceDialog.IsOpen)
+        {
+            _findReplaceDialog.Close();
             return true;
         }
 
@@ -1097,6 +1349,8 @@ public sealed partial class EditorHudShell : CanvasLayer
         if (_toolWheel.IsOpen) _toolWheel.Cancel();
         if (_contextMenu.IsOpen) _contextMenu.Close();
         if (_commandFinder.IsOpen) _commandFinder.Close();
+        if (_findReplaceDialog.IsOpen) _findReplaceDialog.Close();
+        if (_findReplaceDialog.IsOpen) _findReplaceDialog.Close();
     }
 
     /// <summary>
@@ -1473,6 +1727,17 @@ public sealed partial class EditorHudShell : CanvasLayer
         _commandFinder.StateChanged += OnOverlayStateChanged;
         _commandFinder.BindAssigned += OnCommandFinderBindAssigned;
         _root.AddChild(_commandFinder);
+
+        _findReplaceDialog = new EditorFindReplaceDialog
+        {
+            ControllerProvider = _controllerProvider,
+            ApplyOpSink = DispatchInspectorOp,
+            FlyToCallback = _flyToCallback,
+            ToastCallback = (msg, tone) => ShowStatusToast(msg, tone),
+        };
+        _findReplaceDialog.ApplyHudScale(_hudScale);
+        _findReplaceDialog.StateChanged += OnOverlayStateChanged;
+        _root.AddChild(_findReplaceDialog);
     }
 
     private void OnOverlayStateChanged()
@@ -1511,6 +1776,7 @@ public sealed partial class EditorHudShell : CanvasLayer
         _topBar.WorkspaceRequested += OnTopBarWorkspaceRequested;
         _topBar.SettingsRequested += ToggleSettings;
         _topBar.CommandFinderRequested += () => ToggleCommandFinder();
+        _topBar.ProblemsClicked += ToggleProblemsPanel;
         AddPanel(_topBar);
 
         _statusBar = new EditorStatusBar
@@ -1542,6 +1808,37 @@ public sealed partial class EditorHudShell : CanvasLayer
             Name = "EditorInspectorPanel",
         };
         AddPanel(_inspector);
+
+        _problemsPanel = new EditorProblemsPanel();
+        _problemsPanel.RefreshRequested += () => ForceRefreshMapCheck(logSummary: true);
+        _problemsPanel.IssueSelected += OnProblemIssueSelected;
+        _problemsPanel.OpenChanged += open => _problemsPanelWantedOpen = open;
+        AddPanel(_problemsPanel);
+    }
+
+    private void OnProblemIssueSelected(MapCheckIssue issue)
+    {
+        Vmap.EditorController? controller = _controllerProvider?.Invoke();
+        if (controller is not null)
+        {
+            if (issue.RelatedEntityId is { } eid)
+                controller.SetSelection(new[] { VmapSelection.OfEntity(eid) }, $"Problem: {issue.Title}");
+            else if (issue.RelatedBrushId is { } bid && issue.RelatedFaceIndex is { } fi)
+                controller.SetSelection(new[] { VmapSelection.OfFace(bid, fi) }, $"Problem: {issue.Title}");
+            else if (issue.RelatedBrushId is { } bidOnly)
+                controller.SetSelection(new[] { VmapSelection.OfBrush(bidOnly) }, $"Problem: {issue.Title}");
+            else if (issue.RelatedPatchId is { } pid)
+                controller.SetSelection(new[] { VmapSelection.OfPatch(pid) }, $"Problem: {issue.Title}");
+        }
+
+        _flyToCallback?.Invoke(issue.FocusTargetPos, issue.WorldPos);
+        EditorTone tone = issue.Severity switch
+        {
+            MapCheckSeverity.Error => EditorTone.Bad,
+            MapCheckSeverity.Warning => EditorTone.Warn,
+            _ => EditorTone.Info,
+        };
+        ShowStatusToast(issue.Title, tone, durationSeconds: 3.0);
     }
 
     private void DispatchCommand(string command)

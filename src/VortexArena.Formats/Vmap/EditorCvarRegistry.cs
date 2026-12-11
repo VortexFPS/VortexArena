@@ -332,6 +332,7 @@ public static class EditorCvarRegistry
     public const string CvarCoeditLabels = "cl_editor_coedit_labels";
     public const string CvarLightmapAtlas = "cl_editor_lightmap_atlas";
     public const string CvarLightmapLuxel = "cl_editor_lightmap_luxel";
+    public const string CvarSelectionUndo = "cl_editor_selection_undo";
 
     private static readonly EditorCvarChoice[] GridLadderChoices =
     {
@@ -416,6 +417,13 @@ public static class EditorCvarRegistry
             Name: "cl_editor_group_select",
             Label: "Select whole groups",
             Help: "Clicking any brush or entity inside a named group selects the entire group. Turn off to pick individual members without ungrouping.",
+            Page: EditorSettingsPage.General,
+            ControlKind: EditorCvarControlKind.Toggle,
+            DefaultValue: "1"),
+        new(
+            Name: CvarSelectionUndo,
+            Label: "Include selection in Undo/Redo",
+            Help: "When on, Ctrl+Z / Undo and Redo step through selection changes as well as map edits so a mis-click never loses a careful selection. Use editor_undo_sel / editor_redo_sel for selection-only undo.",
             Page: EditorSettingsPage.General,
             ControlKind: EditorCvarControlKind.Toggle,
             DefaultValue: "1"),

@@ -7476,12 +7476,18 @@ public sealed partial class NetGame : Node3D
                 _editorHudShell.EndTemporaryLook();
             }
 
+            _editorHudShell.CommandSink ??= line => Menu.MenuState.Interp?.ExecuteLine(line);
+            _editorHudShell.ClearMeasureCallback ??= () => _editor?.ClearMeasurePoints();
+
             _editorHudShell.SyncState(
                 isEditorSession: IsEditorGametype,
                 isEditing: editorFreeFly,
                 hudScale: hudScale,
                 holdToFree: cursorHold,
                 modalOpen: editorModal);
+
+            if (IsEditorGametype && editorFreeFly)
+                SyncEditorHudToolState();
         }
 
         InfoMessagesPanel im = _fullHud.InfoMessages;
@@ -7534,6 +7540,42 @@ public sealed partial class NetGame : Node3D
                 }
             }
         }
+    }
+
+    /// <summary>
+    /// Push the current editor tool, mode, and contextual tool settings into <see cref="Editor.Hud.EditorHudShell"/>
+    /// (backlog H3). Struct-based and allocation-free; the shell early-outs when nothing changed.
+    /// </summary>
+    private void SyncEditorHudToolState()
+    {
+        if (_editorHudShell is null || !GodotObject.IsInstanceValid(_editorHudShell))
+            return;
+
+        VortexArena.Engine.Simulation.CvarService? cv = Menu.MenuState.Cvars;
+        Vmap.EditorController? ed = _editor;
+        bool hasCvars = cv is not null;
+
+        var snapshot = new VortexArena.Formats.Vmap.EditorToolHudSnapshot(
+            ActiveTool: ed?.Tool ?? VortexArena.Formats.Vmap.EditorTool.None,
+            ActiveMode: ed?.Mode ?? VortexArena.Formats.Vmap.ToolMode.None,
+            ShowRailDescription: !hasCvars || CvarOr(cv!, Editor.Hud.EditorHudShell.CvarRailDesc, 1f) != 0f,
+            GridSnapEnabled: !hasCvars || CvarOr(cv!, Vmap.EditorGrid.CvarSnapEnabled, 1f) != 0f,
+            AlignStepSize: hasCvars ? CvarOr(cv!, Vmap.EditorGrid.CvarSnapSize, 16f) : 16f,
+            GeometrySnapEnabled: ed?.SnapEnabled ?? (!hasCvars || CvarOr(cv!, Vmap.EditorController.CvarSnapEnabled, 1f) != 0f),
+            TextureLockEnabled: ed?.TextureLock ?? (!hasCvars || CvarOr(cv!, Vmap.EditorController.CvarTextureLock, 1f) != 0f),
+            EntityOcclusionEnabled: ed?.EntityOcclusion ?? (!hasCvars || CvarOr(cv!, Vmap.EditorController.CvarEntityOcclusion, 1f) != 0f),
+            PaintChannel: ed?.PaintChannel ?? (hasCvars ? (int)Math.Clamp(CvarOr(cv!, Vmap.EditorController.CvarPaintChannel, 0f), 0f, 3f) : 0),
+            PaintRadius: ed?.PaintRadius ?? (hasCvars ? Math.Clamp(CvarOr(cv!, Vmap.EditorController.CvarPaintRadius, 0.15f), 0.01f, 2f) : 0.15f),
+            PaintStrength: ed?.PaintStrength ?? (hasCvars ? Math.Clamp(CvarOr(cv!, Vmap.EditorController.CvarPaintStrength, 0.6f), 0.01f, 1f) : 0.6f),
+            PaintHardness: ed?.PaintHardness ?? (hasCvars ? Math.Clamp(CvarOr(cv!, Vmap.EditorController.CvarPaintHardness, 0.35f), 0f, 1f) : 0.35f),
+            LightingPreviewEnabled: Vmap.EditorLighting.Enabled(cv),
+            WaypointShowLinks: !hasCvars || CvarOr(cv!, Editor.Hud.EditorHudShell.CvarWaypointLinks, 1f) != 0f,
+            ClipKeep: ed?.ClipKeep ?? VortexArena.Formats.Vmap.ClipKeep.Back,
+            ClipPointCount: ed?.ClipPoints.Count ?? 0,
+            ClipPointsNeeded: ed?.ClipPointsNeeded ?? 0,
+            MeasurePointCount: ed?.MeasurePoints.Count ?? 0);
+
+        _editorHudShell.SyncToolState(in snapshot);
     }
 
     /// <summary>

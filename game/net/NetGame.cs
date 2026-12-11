@@ -134,6 +134,9 @@ public sealed partial class NetGame : Node3D
     // geometry never reflects an edit: the overlay outline moves and the wall stays put.
     private Node3D? _editorMapRoot;
     private int _editorMapVersion = -1;
+    private int _editorMapModeKey = -1;
+    private int _editorMapGeometryVersion = -1;
+    private VortexArena.Formats.Vmap.VmapDocument? _editorMapDocument;
     private int _lastEditorBlendVersion = -1;
 
     /// <summary>The editor's live light rig (design doc §10.1 rung 1); null when lighting is off.</summary>
@@ -10125,9 +10128,11 @@ public sealed partial class NetGame : Node3D
     /// it. Once a session is open the editor swaps in geometry generated from the document, so what you see is
     /// what you are editing.
     ///
-    /// The whole world is rebuilt per edit rather than patched incrementally. That is honest but blunt: it
-    /// costs a visible pause on a large map. Rebuilding only the chunks a change touches is the obvious
-    /// follow-up, and the cell split in VmapMapBuilder is already the right unit for it.
+    /// When the editor world already exists and only <c>GeometryVersion</c> changed (not view mode, gametype,
+    /// lighting, or rebake state), <see cref="Vmap.VmapMapBuilder.RebuildDirtyCells"/> swaps only the 1024-unit
+    /// spatial cells dirtied by the session since the last refresh (backlog P7, gated by
+    /// <c>cl_editor_incremental_rebuild</c>), falling back cleanly to a full <c>BuildMap</c> for bulk edits,
+    /// global-state changes, portals, or blend-atlas layout changes.
     /// </summary>
     private void RefreshEditorWorld()
     {
@@ -10148,7 +10153,11 @@ public sealed partial class NetGame : Node3D
                     _editorMapRoot.QueueFree();
                 _editorMapRoot = null;
                 _editorMapVersion = -1;
+                _editorMapModeKey = -1;
+                _editorMapGeometryVersion = -1;
+                _editorMapDocument = null;
                 _lastEditorBlendVersion = -1;
+                Vmap.VmapMapBuilder.ClearLiveWorld();
                 if (_editorLights is not null && GodotObject.IsInstanceValid(_editorLights))
                     _editorLights.QueueFree();
                 _editorLights = null;
@@ -10168,9 +10177,16 @@ public sealed partial class NetGame : Node3D
         // The gametype filter and the tool-brush toggle change what is drawn without touching the geometry
         // version, so both have to be part of the key or flipping them would leave the old world on screen.
         bool lit = Vmap.EditorLighting.Enabled(Menu.MenuState.Cvars);
-        int viewKey = HashCode.Combine(
-            _editor.GeometryVersion, _editor.GametypeFilter, _editor.IncludeToolBrushes,
-            _editor.CullOccludedFaces, lit, _editor.Visibility.Version);
+        int patchSubdiv = Menu.MenuState.Cvars is { } subCv
+            ? (int)Math.Clamp(CvarOr(subCv, Vmap.EditorLighting.CvarPatchSubdiv, 8f), 2f, 24f)
+            : 8;
+        bool bakeEnabled = lit && (Menu.MenuState.Cvars is not { } bakeCv
+            || string.IsNullOrEmpty(bakeCv.GetString(Vmap.EditorLighting.CvarBakeLights))
+            || bakeCv.GetFloat(Vmap.EditorLighting.CvarBakeLights) != 0f);
+        int modeKey = HashCode.Combine(
+            _editor.GametypeFilter, _editor.IncludeToolBrushes,
+            _editor.CullOccludedFaces, lit, _editor.Visibility.Version, patchSubdiv, bakeEnabled);
+        int viewKey = HashCode.Combine(_editor.GeometryVersion, modeKey);
         if (_editorMapVersion == viewKey)
         {
             if (_editor.BlendVersion == _lastEditorBlendVersion)
@@ -10187,6 +10203,69 @@ public sealed partial class NetGame : Node3D
         }
 
         using var _scope = VortexArena.Game.Client.FrameProfiler.Scope("editor.world");
+
+        var surfaceOptions = new VmapSurfaceOptions
+        {
+            // Literally the same OBJECT the picker uses, so what you can click is what you can see —
+            // hide, isolate, region and group visibility all at once (backlog F8, F9).
+            HiddenSubmodels = _editor.PickIndex.HiddenSubmodels,
+            IncludeToolBrushes = _editor.IncludeToolBrushes,
+            Visibility = _editor.Visibility,
+            // Without this the editor draws the mapper's overlapping solids instead of the level's visible
+            // skin, and you end up looking at the inside of the masonry rather than at the room.
+            CullOccludedFaces = _editor.CullOccludedFaces,
+            PatchSubdivisions = patchSubdiv,
+        };
+
+        // P7 incremental world rebuild: when the world root already exists, only GeometryVersion changed (not
+        // gametype/visibility/lighting/show-tool-brushes mode), and the session's dirty cell set is bounded,
+        // swap ONLY the touched VmapCell_X_Y_Z meshes instead of tearing down and rebuilding the entire map.
+        bool incrementalEnabled = Menu.MenuState.Cvars is not { } incCv
+            || CvarOr(incCv, VortexArena.Formats.Vmap.EditorCvarRegistry.CvarIncrementalRebuild, 1f) != 0f;
+        bool needsInitialBake = lit && _editorLights is { Baking: true }
+            && !Vmap.EditorLightBake.CacheReady && !Vmap.EditorLightBake.BakeRunning;
+        bool onlyGeometryChanged = _editorMapVersion != -1
+            && _editorMapRoot is not null && GodotObject.IsInstanceValid(_editorMapRoot)
+            && ReferenceEquals(_editorMapDocument, _editor.Document)
+            && _editorMapModeKey == modeKey
+            && _editorMapGeometryVersion != _editor.GeometryVersion
+            && (!_bakeShadowsNextBuild)
+            && !needsInitialBake
+            && (!lit || (_editorLights is not null && GodotObject.IsInstanceValid(_editorLights)));
+
+        if (onlyGeometryChanged && incrementalEnabled && _editor.Session is { } incSession)
+        {
+            HashSet<(int X, int Y, int Z)> dirtyCells = incSession.ConsumeDirtyCells(
+                Vmap.VmapMapBuilder.CellSize, out bool fullRebuild);
+            if (!fullRebuild && dirtyCells.Count > 0)
+            {
+                bool resampleBake = lit && _editorLights is { Baking: true };
+                if (resampleBake)
+                {
+                    _bakedShadowsStale = true;
+                    Vmap.EditorLightBake.BeginCached();
+                }
+
+                bool patched = Vmap.VmapMapBuilder.RebuildDirtyCells(
+                    _editorMapRoot!, _editor.Document!, _assets.Assets, dirtyCells, surfaceOptions, lit);
+
+                if (resampleBake)
+                    Vmap.EditorLightBake.End();
+
+                if (patched)
+                {
+                    _editorMapVersion = viewKey;
+                    _editorMapModeKey = modeKey;
+                    _editorMapGeometryVersion = _editor.GeometryVersion;
+                    _lastEditorBlendVersion = _editor.BlendVersion;
+                    ApplyEditorWorldVisibility();
+                    return;
+                }
+            }
+        }
+
+        // Full rebuild path: drain any accumulated dirty regions so subsequent edits start clean.
+        _editor.Session?.ConsumeDirtyCells(Vmap.VmapMapBuilder.CellSize, out _);
 
         if (_editorMapRoot is not null && GodotObject.IsInstanceValid(_editorMapRoot))
             _editorMapRoot.QueueFree();
@@ -10263,19 +10342,7 @@ public sealed partial class NetGame : Node3D
         }
 
         builtLights:
-        _editorMapRoot = Vmap.VmapMapBuilder.BuildMap(_editor.Document!, _assets.Assets, new VmapSurfaceOptions
-        {
-            // Literally the same OBJECT the picker uses, so what you can click is what you can see —
-            // hide, isolate, region and group visibility all at once (backlog F8, F9).
-            HiddenSubmodels = _editor.PickIndex.HiddenSubmodels,
-            IncludeToolBrushes = _editor.IncludeToolBrushes,
-            Visibility = _editor.Visibility,
-            // Without this the editor draws the mapper's overlapping solids instead of the level's visible
-            // skin, and you end up looking at the inside of the masonry rather than at the room.
-            CullOccludedFaces = _editor.CullOccludedFaces,
-            PatchSubdivisions = (int)Math.Clamp(
-                CvarOr(Menu.MenuState.Cvars!, Vmap.EditorLighting.CvarPatchSubdiv, 8f), 2f, 24f),
-        }, lit);
+        _editorMapRoot = Vmap.VmapMapBuilder.BuildMap(_editor.Document!, _assets.Assets, surfaceOptions, lit);
         if (_editorLights is { Baking: true })
             GD.Print($"[EditorLighting] bake: {Vmap.EditorLightBake.RaysTraced:N0} shadow rays in "
                 + $"{Time.GetTicksMsec() - _bakeClock} ms");
@@ -10296,6 +10363,9 @@ public sealed partial class NetGame : Node3D
         }
         AddChild(_editorMapRoot);
         _editorMapVersion = viewKey;
+        _editorMapModeKey = modeKey;
+        _editorMapGeometryVersion = _editor.GeometryVersion;
+        _editorMapDocument = _editor.Document;
         _lastEditorBlendVersion = _editor.BlendVersion;
 
         // The regenerated world carries its own "Portals" node, so the portal renderer has to be re-pointed at

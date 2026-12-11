@@ -113,24 +113,29 @@ public static class VmapMapBuilder
         // warpzone draws its flat placeholder shader and the portal never appears.
         var portalRoot = new Node3D { Name = "Portals" };
 
+        LiveCells.Clear();
+        _liveCellNodes.Clear();
+        _livePortalCells.Clear();
+        _liveWorldRoot = root;
+        RecolorRemaining = 0;
+
         foreach (VmapSurface surface in surfaces)
         {
             if (IsPortalCameraShader(assets, surface.Material))
             {
+                RecordPortalCells(surface);
                 AppendPortalNodes(portalRoot, surface, assets, decor: false);
                 continue;
             }
             if (IsWarpzoneDecorShader(assets, surface.Material))
             {
+                RecordPortalCells(surface);
                 AppendPortalNodes(portalRoot, surface, assets, decor: true);
                 continue;
             }
 
             VmapGeometryBuilder.BucketSurfaceTriangles(cells, surface, CellSize, createCell, addTriangle);
         }
-
-        LiveCells.Clear();
-        RecolorRemaining = 0;
 
         // ---- phong: blend the LIGHTING normals across adjacent faces -----------------------------------
         // q3map_shadeAngle. The mesh stays faceted — this only changes the normal the bake shades with, which
@@ -168,52 +173,7 @@ public static class VmapMapBuilder
 
         // Deterministic node order so two builds of the same document produce an identical tree.
         foreach ((int X, int Y, int Z) key in cells.Keys.OrderBy(k => k.X).ThenBy(k => k.Y).ThenBy(k => k.Z))
-        {
-            Dictionary<string, CellSurface> byStack = cells[key];
-            var mesh = new ArrayMesh();
-            var materials = new List<Material>(byStack.Count);
-            var packedCells = new List<CellSurface>(byStack.Count);
-
-            foreach (string stackKey in byStack.Keys.OrderBy(k => k, StringComparer.Ordinal))
-            {
-                CellSurface cell = byStack[stackKey];
-                if (cell.Indices.Count == 0)
-                    continue;
-                cell.Pack(mesh);
-                materials.Add(LayeredMaterial(assets, cell.Material, cell.ExtraLayers, cell.StackKey, cell.BlendAtlasPage));
-                packedCells.Add(cell);
-            }
-
-            if (mesh.GetSurfaceCount() == 0)
-                continue;
-
-            // Retained for the post-bake recolour (see LiveCells): the same vertices, relit in place.
-            if (lit)
-                LiveCells.Add((mesh, packedCells, materials));
-
-            var instance = new MeshInstance3D
-            {
-                Name = $"VmapCell_{key.X}_{key.Y}_{key.Z}",
-                Mesh = mesh,
-                // SDFGI only sees geometry that opts in. Static is right even though the map is being edited:
-                // it describes how the surface participates in GI, and a rebuild re-registers it anyway.
-                GIMode = GeometryInstance3D.GIModeEnum.Static,
-                // DOUBLE-SIDED shadows, though the materials are cull_back. The occlusion-culled world keeps
-                // only the visible skin, so a roof exists solely as its interior ceiling face — which, seen
-                // from the sun outside the map, is a backface. A one-sided shadow pass skips it and the sun
-                // pours straight through the roof, while walls whose exterior faces happened to survive DO
-                // block: exactly the "wrong geometry casts the shadow" symptom. Double-sided casting makes
-                // every kept face a blocker from both sides.
-                CastShadow = GeometryInstance3D.ShadowCastingSetting.DoubleSided,
-            // Baked geometry sits on its own layer so real-time lights can skip it — its light is already
-            // in the vertex colours, and receiving the same sun again would double it.
-            Layers = Lit ? EditorLighting.WorldLayerMask : 1u,
-            };
-            for (int s = 0; s < materials.Count; s++)
-                instance.SetSurfaceOverrideMaterial(s, materials[s]);
-
-            root.AddChild(instance);
-        }
+            BuildAndAttachCellNode(root, key, cells[key], assets, lit);
 
         if (portalRoot.GetChildCount() > 0)
             root.AddChild(portalRoot);
@@ -248,6 +208,225 @@ public static class VmapMapBuilder
         });
         VortexArena.Common.Diagnostics.Log.Info(
             $"[VmapMapBuilder] '{mapName}' attached baked occluder ({godotVerts.Length} verts / {indices.Length / 3} tris)");
+    }
+
+    /// <summary>
+    /// Incrementally replace ONLY the spatial cell <see cref="MeshInstance3D"/> nodes listed in
+    /// <paramref name="dirtyCells"/> on an existing <paramref name="worldRoot"/> built by <see cref="BuildMap"/>
+    /// (backlog P7).
+    ///
+    /// Keeps <see cref="LiveCells"/> and cell-node tracking in sync so post-bake recolouring remains valid.
+    /// Returns <c>false</c> (leaving <paramref name="worldRoot"/> untouched) whenever a portal/warpzone surface
+    /// or a changed blend-atlas layout is encountered so the caller can fall back cleanly to <see cref="BuildMap"/>.
+    /// </summary>
+    public static bool RebuildDirtyCells(
+        Node3D worldRoot,
+        VmapDocument doc,
+        AssetSystem assets,
+        IReadOnlySet<(int X, int Y, int Z)> dirtyCells,
+        VmapSurfaceOptions? options = null,
+        bool lit = false)
+    {
+        ArgumentNullException.ThrowIfNull(worldRoot);
+        ArgumentNullException.ThrowIfNull(doc);
+        ArgumentNullException.ThrowIfNull(assets);
+        ArgumentNullException.ThrowIfNull(dirtyCells);
+
+        if (!GodotObject.IsInstanceValid(worldRoot)
+            || !ReferenceEquals(worldRoot, _liveWorldRoot)
+            || dirtyCells.Count == 0)
+            return false;
+
+        options ??= new VmapSurfaceOptions { CullOccludedFaces = true };
+        int blendPageSize = options.BlendAtlasPageSize > 0
+            ? options.BlendAtlasPageSize
+            : VmapBlendAtlas.DefaultPageSize;
+
+        // If blend-atlas layout, page count, or GPU page textures changed, UV2s across untouched cells may
+        // have moved — fall back safely to a full BuildMap.
+        if (!IsBlendAtlasCompatible(doc, blendPageSize))
+            return false;
+
+        // If any dirty cell overlaps an existing portal/warpzone node, fall back so PortalRenderer rebinds cleanly.
+        if (_livePortalCells.Count > 0)
+        {
+            foreach ((int X, int Y, int Z) cell in dirtyCells)
+                if (_livePortalCells.Contains(cell))
+                    return false;
+        }
+
+        IReadOnlyList<VmapSurface> surfaces = VmapGeometryBuilder.BuildSurfacesForCells(
+            doc, options, dirtyCells, CellSize);
+
+        // If any newly generated surface in the dirty region is a portal/warpzone surface, fall back to BuildMap.
+        for (int i = 0; i < surfaces.Count; i++)
+        {
+            string mat = surfaces[i].Material;
+            if (IsPortalCameraShader(assets, mat) || IsWarpzoneDecorShader(assets, mat))
+                return false;
+        }
+
+        Lit = lit;
+
+        var cells = new Dictionary<(int X, int Y, int Z), Dictionary<string, CellSurface>>();
+        bool baked = EditorLightBake.Active;
+        Func<VmapSurface, CellSurface> createCell = s =>
+        {
+            var cell = new CellSurface(s.Material, s.StackKey, s.ExtraLayers, s.BlendAtlasPage);
+            if (baked)
+                cell.AlbedoAverage = AverageAlbedo(assets, s.Material);
+            return cell;
+        };
+        Action<CellSurface, VmapSurface, int, int, int> addTriangle = baked
+            ? AppendBakedTriangle
+            : static (cell, s, i0, i1, i2) => cell.AddTriangle(s, i0, i1, i2);
+
+        for (int i = 0; i < surfaces.Count; i++)
+            VmapGeometryBuilder.BucketSurfaceTriangles(cells, surfaces[i], CellSize, createCell, addTriangle);
+
+        if (baked && PhongShading && cells.Count > 0)
+            SmoothShadingNormals(cells, assets);
+
+        if (baked && cells.Count > 0)
+        {
+            var bakeCells = new List<CellSurface>();
+            foreach (Dictionary<string, CellSurface> byMat in cells.Values)
+                bakeCells.AddRange(byMat.Values);
+            if (bakeCells.Count > 0)
+            {
+                EditorLightBake.RunBudgeted(bakeCells.Count, i => bakeCells[i].BakeColors());
+                if (!EditorLightBake.Deferred && EditorLightBake.BounceActive && EditorLightBake.BuildBounceLights() > 0)
+                    EditorLightBake.RunBudgeted(bakeCells.Count, i => bakeCells[i].AddBounceColors());
+            }
+        }
+
+        // Detach old VmapCell_X_Y_Z nodes BEFORE adding replacements so Godot keeps the exact canonical node names
+        // (QueueFree alone defers detachment until end-of-frame and would auto-rename the replacement).
+        foreach ((int X, int Y, int Z) key in dirtyCells)
+        {
+            if (_liveCellNodes.Remove(key, out MeshInstance3D? oldNode) && GodotObject.IsInstanceValid(oldNode))
+            {
+                worldRoot.RemoveChild(oldNode);
+                oldNode.QueueFree();
+            }
+        }
+
+        LiveCells.RemoveAll(entry => dirtyCells.Contains(entry.Key));
+
+        // Attach fresh cell nodes ONLY for occupied dirty cells, keeping deterministic order.
+        foreach ((int X, int Y, int Z) key in cells.Keys.OrderBy(k => k.X).ThenBy(k => k.Y).ThenBy(k => k.Z))
+        {
+            if (!dirtyCells.Contains(key))
+                continue;
+            BuildAndAttachCellNode(worldRoot, key, cells[key], assets, lit);
+        }
+
+        // Keep an in-progress post-bake recolor valid after LiveCells changed.
+        if (RecolorRemaining > 0)
+            RecolorTotal = RecolorRemaining = LiveCells.Count;
+
+        return true;
+    }
+
+    /// <summary>Drop live cell-node references when leaving the editor world without freeing cached materials.</summary>
+    public static void ClearLiveWorld()
+    {
+        _liveWorldRoot = null;
+        _liveCellNodes.Clear();
+        _livePortalCells.Clear();
+        LiveCells.Clear();
+        RecolorRemaining = 0;
+        RecolorTotal = 0;
+    }
+
+    private static void BuildAndAttachCellNode(
+        Node3D root,
+        (int X, int Y, int Z) key,
+        Dictionary<string, CellSurface> byStack,
+        AssetSystem assets,
+        bool lit)
+    {
+        var mesh = new ArrayMesh();
+        var materials = new List<Material>(byStack.Count);
+        var packedCells = new List<CellSurface>(byStack.Count);
+
+        foreach (string stackKey in byStack.Keys.OrderBy(k => k, StringComparer.Ordinal))
+        {
+            CellSurface cell = byStack[stackKey];
+            if (cell.Indices.Count == 0)
+                continue;
+            cell.Pack(mesh);
+            materials.Add(LayeredMaterial(assets, cell.Material, cell.ExtraLayers, cell.StackKey, cell.BlendAtlasPage));
+            packedCells.Add(cell);
+        }
+
+        if (mesh.GetSurfaceCount() == 0)
+            return;
+
+        // Retained for the post-bake recolour (see LiveCells): the same vertices, relit in place.
+        if (lit)
+            LiveCells.Add((key, mesh, packedCells, materials));
+
+        var instance = new MeshInstance3D
+        {
+            Name = $"VmapCell_{key.X}_{key.Y}_{key.Z}",
+            Mesh = mesh,
+            // SDFGI only sees geometry that opts in. Static is right even though the map is being edited:
+            // it describes how the surface participates in GI, and a rebuild re-registers it anyway.
+            GIMode = GeometryInstance3D.GIModeEnum.Static,
+            // DOUBLE-SIDED shadows, though the materials are cull_back. The occlusion-culled world keeps
+            // only the visible skin, so a roof exists solely as its interior ceiling face — which, seen
+            // from the sun outside the map, is a backface. A one-sided shadow pass skips it and the sun
+            // pours straight through the roof, while walls whose exterior faces happened to survive DO
+            // block: exactly the "wrong geometry casts the shadow" symptom. Double-sided casting makes
+            // every kept face a blocker from both sides.
+            CastShadow = GeometryInstance3D.ShadowCastingSetting.DoubleSided,
+            // Baked geometry sits on its own layer so real-time lights can skip it — its light is already
+            // in the vertex colours, and receiving the same sun again would double it.
+            Layers = Lit ? EditorLighting.WorldLayerMask : 1u,
+        };
+        for (int s = 0; s < materials.Count; s++)
+            instance.SetSurfaceOverrideMaterial(s, materials[s]);
+
+        root.AddChild(instance);
+        _liveCellNodes[key] = instance;
+    }
+
+    private static bool IsBlendAtlasCompatible(VmapDocument doc, int blendPageSize)
+    {
+        if (doc.BlendMaps.Count == 0)
+            return (_blendAtlas is null || _blendAtlas.IsEmpty) && _blendPages.Count == 0;
+
+        if (_blendAtlas is null
+            || _blendAtlas.IsEmpty
+            || _blendAtlas.PageSize != blendPageSize
+            || _blendPages.Count != _blendAtlas.PageCount
+            || !_blendAtlas.MatchesDocumentLayout(doc))
+            return false;
+
+        for (int p = 0; p < _blendPages.Count; p++)
+        {
+            ImageTexture tex = _blendPages[p];
+            if (!GodotObject.IsInstanceValid(tex)
+                || tex.GetWidth() != blendPageSize
+                || tex.GetHeight() != blendPageSize)
+                return false;
+        }
+        return true;
+    }
+
+    private static void RecordPortalCells(VmapSurface surface)
+    {
+        for (int i = 0; i + 2 < surface.Indices.Count; i += 3)
+        {
+            NVec3 p0 = surface.Positions[surface.Indices[i]];
+            NVec3 p1 = surface.Positions[surface.Indices[i + 1]];
+            NVec3 p2 = surface.Positions[surface.Indices[i + 2]];
+            NVec3 lo = NVec3.Min(p0, NVec3.Min(p1, p2));
+            NVec3 hi = NVec3.Max(p0, NVec3.Max(p1, p2));
+            var region = new VmapDirtyRegion(lo, hi);
+            region.TryAddCells(_livePortalCells, CellSize, VmapIncrementalTracker.BoundaryPadding);
+        }
     }
 
     /// <summary>
@@ -615,8 +794,13 @@ public static class VmapMapBuilder
     /// stays usable. Repacking vertex data skips tessellation, occlusion culling, material resolution and
     /// node creation entirely.
     /// </summary>
-    private static readonly List<(ArrayMesh Mesh, List<CellSurface> Cells, List<Material> Materials)> LiveCells
+    private static readonly List<((int X, int Y, int Z) Key, ArrayMesh Mesh, List<CellSurface> Cells, List<Material> Materials)> LiveCells
         = new();
+
+    /// <summary>Live root and per-cell node lookup from the latest <see cref="BuildMap"/> (zero-XG0001 O(1) swap for P7).</summary>
+    private static Node3D? _liveWorldRoot;
+    private static readonly Dictionary<(int X, int Y, int Z), MeshInstance3D> _liveCellNodes = new();
+    private static readonly HashSet<(int X, int Y, int Z)> _livePortalCells = new();
 
     /// <summary>Surfaces still to recolour; 0 when idle.</summary>
     public static int RecolorRemaining { get; private set; }
@@ -640,7 +824,9 @@ public static class VmapMapBuilder
         {
             int index = LiveCells.Count - RecolorRemaining;
             RecolorRemaining--;
-            (ArrayMesh mesh, List<CellSurface> cells, List<Material> materials) = LiveCells[index];
+            if ((uint)index >= (uint)LiveCells.Count)
+                continue;
+            (_, ArrayMesh mesh, List<CellSurface> cells, List<Material> materials) = LiveCells[index];
             if (!GodotObject.IsInstanceValid(mesh))
                 continue;
 
@@ -1105,6 +1291,7 @@ public static class VmapMapBuilder
         _blendPages.Clear();
         _blendAtlas = null;
         _blendScratch = null;
+        ClearLiveWorld();
     }
 
     /// <summary>

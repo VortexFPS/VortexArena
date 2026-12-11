@@ -92,6 +92,7 @@ public sealed class VmapEditSession
 {
     private readonly List<Entry> _undo = new();
     private readonly List<Entry> _redo = new();
+    private readonly VmapIncrementalTracker _incremental = new();
 
     /// <summary>Maximum retained undo steps; older entries are dropped from the bottom.</summary>
     public int UndoLimit { get; set; } = 256;
@@ -115,6 +116,21 @@ public sealed class VmapEditSession
 
     /// <summary>Label of the next redo step.</summary>
     public string? RedoLabel => _redo.Count > 0 ? _redo[^1].Label : null;
+
+    /// <summary>True when pending changes since the last drain require a full world rebuild (backlog P7).</summary>
+    public bool FullRebuildRequired => _incremental.FullRebuildRequired;
+
+    /// <summary>Flag that the next world refresh must perform a full rebuild.</summary>
+    public void MarkFullRebuildRequired() => _incremental.MarkFullRebuildRequired();
+
+    /// <summary>
+    /// Drain all spatial cells dirtied since the last call (backlog P7).
+    /// Returns the dirty cell set at <paramref name="cellSize"/> (padded by
+    /// <see cref="VmapIncrementalTracker.BoundaryPadding"/>) and sets <paramref name="fullRebuild"/> when global
+    /// state changed or dirty cells exceed 50% of occupied cells.
+    /// </summary>
+    public HashSet<(int X, int Y, int Z)> ConsumeDirtyCells(float cellSize, out bool fullRebuild)
+        => _incremental.ConsumeDirtyCells(Document, cellSize, out fullRebuild);
 
     /// <summary>
     /// Apply an op. On success it is journalled and the redo stack is cleared (the standard linear-history
@@ -149,9 +165,13 @@ public sealed class VmapEditSession
         var idsBefore = new HashSet<int>(Document.Brushes.Select(b => b.Id));
         var patchIdsBefore = new HashSet<int>(Document.Patches.Select(p => p.Id));
         var entityIdsBefore = new HashSet<int>(Document.Entities.Select(e => e.Id));
+        List<(int Id, int Width, int Height)>? blendLayoutBefore = CaptureBlendLayout(Document);
+        List<(int Id, string Name, bool Hidden)>? groupLayoutBefore = CaptureGroupLayout(Document);
 
         if (!op.Apply(Document))
             return false;
+
+        bool unsnapshottedRemoval = false;
 
         // Fold in anything the op created or removed that its declared set did not cover.
         foreach (VmapBrush b in Document.Brushes)
@@ -159,14 +179,20 @@ public sealed class VmapEditSession
                 before[b.Id] = null;                       // created: undo removes it
         foreach (int id in idsBefore)
             if (Document.FindBrush(id) is null && !before.ContainsKey(id))
+            {
                 before[id] = null;                          // removed but unsnapshotted: cannot restore
+                unsnapshottedRemoval = true;
+            }
 
         foreach (VmapPatch p in Document.Patches)
             if (!patchIdsBefore.Contains(p.Id))
                 patchBefore[p.Id] = null;
         foreach (int id in patchIdsBefore)
             if (Document.FindPatch(id) is null && !patchBefore.ContainsKey(id))
+            {
                 patchBefore[id] = null;
+                unsnapshottedRemoval = true;
+            }
 
         foreach (VmapEntity e in Document.Entities)
             if (!entityIdsBefore.Contains(e.Id))
@@ -175,10 +201,23 @@ public sealed class VmapEditSession
             if (Document.FindEntity(id) is null && !entityBefore.ContainsKey(id))
                 entityBefore[id] = null;
 
-        _undo.Add(new Entry(op.Describe(), before, Snapshot(before.Keys.ToList()),
-            patchBefore, SnapshotPatches(patchBefore.Keys.ToList()),
-            entityBefore, SnapshotEntities(entityBefore.Keys.ToList()),
-            blendBefore, SnapshotBlend(op.TouchedBlendRegions)));
+        Dictionary<int, VmapBrush?> after = Snapshot(before.Keys.ToList());
+        Dictionary<int, VmapPatch?> patchAfter = SnapshotPatches(patchBefore.Keys.ToList());
+        Dictionary<int, VmapEntity?> entityAfter = SnapshotEntities(entityBefore.Keys.ToList());
+        List<BlendPatch> blendAfter = SnapshotBlend(op.TouchedBlendRegions);
+
+        bool requiresFullRebuild = unsnapshottedRemoval
+            || !BlendLayoutsEqual(blendLayoutBefore, Document)
+            || !GroupLayoutsEqual(groupLayoutBefore, Document)
+            || EntitiesChangedMetadata(entityBefore, entityAfter);
+
+        RecordDirtyTransition(before, after, patchBefore, patchAfter, requiresFullRebuild);
+
+        _undo.Add(new Entry(op.Describe(), before, after,
+            patchBefore, patchAfter,
+            entityBefore, entityAfter,
+            blendBefore, blendAfter,
+            requiresFullRebuild));
         if (_undo.Count > UndoLimit)
             _undo.RemoveAt(0);
 
@@ -319,6 +358,10 @@ public sealed class VmapEditSession
         RestorePatches(e.PatchesBefore);
         RestoreEntities(e.EntitiesBefore);
         RestoreBlend(e.BlendBefore);
+        bool requiresFull = e.RequiresFullRebuild
+            || e.BlendBefore.Count > 0 || e.BlendAfter.Count > 0
+            || EntitiesChangedMetadata(e.EntitiesAfter, e.EntitiesBefore);
+        RecordDirtyTransition(e.After, e.Before, e.PatchesAfter, e.PatchesBefore, requiresFull);
         _redo.Add(e);
         IsDirty = true;
         RaiseRestored(e);
@@ -336,6 +379,10 @@ public sealed class VmapEditSession
         RestorePatches(e.PatchesAfter);
         RestoreEntities(e.EntitiesAfter);
         RestoreBlend(e.BlendAfter);
+        bool requiresFull = e.RequiresFullRebuild
+            || e.BlendBefore.Count > 0 || e.BlendAfter.Count > 0
+            || EntitiesChangedMetadata(e.EntitiesBefore, e.EntitiesAfter);
+        RecordDirtyTransition(e.Before, e.After, e.PatchesBefore, e.PatchesAfter, requiresFull);
         _undo.Add(e);
         IsDirty = true;
         RaiseRestored(e);
@@ -452,7 +499,140 @@ public sealed class VmapEditSession
         Dictionary<int, VmapBrush?> Before, Dictionary<int, VmapBrush?> After,
         Dictionary<int, VmapPatch?> PatchesBefore, Dictionary<int, VmapPatch?> PatchesAfter,
         Dictionary<int, VmapEntity?> EntitiesBefore, Dictionary<int, VmapEntity?> EntitiesAfter,
-        List<BlendPatch> BlendBefore, List<BlendPatch> BlendAfter);
+        List<BlendPatch> BlendBefore, List<BlendPatch> BlendAfter,
+        bool RequiresFullRebuild);
+
+    private void RecordDirtyTransition(
+        Dictionary<int, VmapBrush?> brushesBefore,
+        Dictionary<int, VmapBrush?> brushesAfter,
+        Dictionary<int, VmapPatch?> patchesBefore,
+        Dictionary<int, VmapPatch?> patchesAfter,
+        bool requiresFullRebuild)
+    {
+        if (requiresFullRebuild)
+        {
+            _incremental.MarkFullRebuildRequired();
+            return;
+        }
+
+        if (brushesBefore.Count == 0 && brushesAfter.Count == 0
+            && patchesBefore.Count == 0 && patchesAfter.Count == 0)
+            return;
+
+        var directRegions = new List<VmapDirtyRegion>(
+            brushesBefore.Count + brushesAfter.Count + patchesBefore.Count + patchesAfter.Count);
+
+        foreach (VmapBrush? b in brushesBefore.Values)
+            if (_incremental.TryRecordBrush(b, out VmapDirtyRegion r))
+                directRegions.Add(r);
+        foreach (VmapBrush? b in brushesAfter.Values)
+            if (_incremental.TryRecordBrush(b, out VmapDirtyRegion r))
+                directRegions.Add(r);
+
+        foreach (VmapPatch? p in patchesBefore.Values)
+            if (_incremental.TryRecordPatch(p, out VmapDirtyRegion r))
+                directRegions.Add(r);
+        foreach (VmapPatch? p in patchesAfter.Values)
+            if (_incremental.TryRecordPatch(p, out VmapDirtyRegion r))
+                directRegions.Add(r);
+
+        if (directRegions.Count > 0 && !_incremental.FullRebuildRequired)
+        {
+            HashSet<int>? skipIds = brushesBefore.Count > 0 ? new HashSet<int>(brushesBefore.Keys) : null;
+            _incremental.RecordOverlappingNeighbors(Document, directRegions, skipIds);
+        }
+    }
+
+    private static List<(int Id, int Width, int Height)>? CaptureBlendLayout(VmapDocument doc)
+    {
+        if (doc.BlendMaps.Count == 0)
+            return null;
+        var list = new List<(int Id, int Width, int Height)>(doc.BlendMaps.Count);
+        for (int i = 0; i < doc.BlendMaps.Count; i++)
+        {
+            VmapBlendMap bm = doc.BlendMaps[i];
+            if (bm.IsValid)
+                list.Add((bm.Id, bm.Width, bm.Height));
+        }
+        return list;
+    }
+
+    private static bool BlendLayoutsEqual(List<(int Id, int Width, int Height)>? before, VmapDocument doc)
+    {
+        int beforeCount = before?.Count ?? 0;
+        if (beforeCount == 0 && doc.BlendMaps.Count == 0)
+            return true;
+
+        int validAfter = 0;
+        for (int i = 0; i < doc.BlendMaps.Count; i++)
+        {
+            VmapBlendMap bm = doc.BlendMaps[i];
+            if (!bm.IsValid)
+                continue;
+            if (validAfter >= beforeCount)
+                return false;
+            (int id, int w, int h) = before![validAfter];
+            if (bm.Id != id || bm.Width != w || bm.Height != h)
+                return false;
+            validAfter++;
+        }
+        return validAfter == beforeCount;
+    }
+
+    private static List<(int Id, string Name, bool Hidden)>? CaptureGroupLayout(VmapDocument doc)
+    {
+        if (doc.Groups.Count == 0)
+            return null;
+        var list = new List<(int Id, string Name, bool Hidden)>(doc.Groups.Count);
+        for (int i = 0; i < doc.Groups.Count; i++)
+        {
+            VmapGroup g = doc.Groups[i];
+            list.Add((g.Id, g.Name, g.Hidden));
+        }
+        return list;
+    }
+
+    private static bool GroupLayoutsEqual(List<(int Id, string Name, bool Hidden)>? before, VmapDocument doc)
+    {
+        int beforeCount = before?.Count ?? 0;
+        if (beforeCount != doc.Groups.Count)
+            return false;
+        for (int i = 0; i < beforeCount; i++)
+        {
+            VmapGroup g = doc.Groups[i];
+            (int id, string name, bool hidden) = before![i];
+            if (g.Id != id || g.Hidden != hidden || !string.Equals(g.Name, name, StringComparison.Ordinal))
+                return false;
+        }
+        return true;
+    }
+
+    private static bool EntitiesChangedMetadata(
+        Dictionary<int, VmapEntity?> before,
+        Dictionary<int, VmapEntity?> after)
+    {
+        foreach ((int id, VmapEntity? a) in before)
+        {
+            after.TryGetValue(id, out VmapEntity? b);
+            if (a is null && b is null)
+                continue;
+            if (a is null || b is null)
+                return true;
+            if (!string.Equals(a.ClassName, b.ClassName, StringComparison.OrdinalIgnoreCase))
+                return true;
+            if (a.Fields.Count != b.Fields.Count)
+                return true;
+            foreach ((string k, string v) in a.Fields)
+                if (!b.Fields.TryGetValue(k, out string? bv) || !string.Equals(v, bv, StringComparison.Ordinal))
+                    return true;
+        }
+
+        foreach ((int id, VmapEntity? b) in after)
+            if (b is not null && !before.ContainsKey(id))
+                return true;
+
+        return false;
+    }
 
     /// <summary>
     /// A rectangle of one blend map's texels, before or after an op (backlog F2).

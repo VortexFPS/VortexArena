@@ -187,6 +187,10 @@ public sealed partial class EditorGizmos : Node3D
         if (c.ShowVertices || c.ShowCollision)
             anything |= DrawOverlays(c, doc);
 
+        // --- T15: entity target links and ballistic jump-pad trajectory arcs ---
+        if (c.ShowEntityLinks || c.ShowJumpPadArcs)
+            anything |= DrawEntityLinksAndJumpPads(c, doc);
+
         // --- H10 / §9 scale aids: player-size ghost & ledge reachability overlay ---
         if (c.ShowPlayerGhost)
             anything |= DrawPlayerSizeGhost(c);

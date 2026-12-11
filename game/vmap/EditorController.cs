@@ -27,6 +27,12 @@ public sealed partial class EditorController : Node3D
     /// <summary>Cvar: grab radius in world units for resolving a vertex/edge instead of the face.</summary>
     public const string CvarGrabRadius = "cl_editor_grab_radius";
 
+    /// <summary>Cvar: draw directed target→targetname links between entities (backlog T15).</summary>
+    public const string CvarEntityLinks = "cl_editor_entity_links";
+
+    /// <summary>Cvar: draw exact ballistic jump-pad arcs and landing rings (backlog T15).</summary>
+    public const string CvarJumpPadArcs = "cl_editor_jumppad_arcs";
+
     /// <summary>Cvar: draw a marker at every brush corner near the camera (Â§11.5 vertices overlay).</summary>
     public const string CvarShowVertices = "cl_editor_show_vertices";
 
@@ -545,6 +551,8 @@ public sealed partial class EditorController : Node3D
         c.Register(CvarShowVertices, "0", CvarFlags.Save);
         c.Register(CvarShowCollision, "0", CvarFlags.Save);
         c.Register(CvarOverlayRange, "1024", CvarFlags.Save);
+        c.Register(CvarEntityLinks, "1", CvarFlags.Save);
+        c.Register(CvarJumpPadArcs, "1", CvarFlags.Save);
         c.Register("cl_editor_autosave", "300", CvarFlags.Save);
         c.Register(EditorLighting.CvarEnabled, "1", CvarFlags.Save);
         c.Register(EditorLighting.CvarShadowBudget, "6", CvarFlags.Save);
@@ -638,6 +646,7 @@ public sealed partial class EditorController : Node3D
         ArgumentNullException.ThrowIfNull(document);
         _document = document;
         _session = new VmapEditSession(document);
+        Visibility.SyncDocumentKinds(document);
         CancelDrag();
         GeometryVersion++;
     }
@@ -672,6 +681,7 @@ public sealed partial class EditorController : Node3D
 
         UpdateHandles();
         UpdateControlHandles();
+        UpdateJumpPadTargetHandle();
 
         // A live stroke follows the crosshair, so its samples are gathered per frame and committed on release.
         if (_strokeMapId != 0)
@@ -979,6 +989,10 @@ public sealed partial class EditorController : Node3D
         // Control points are their own grab targets and there is no manipulator in that mode, so they get
         // the click before the handle test rather than competing with it.
         if (Tool == EditorTool.Patch && Mode == ToolMode.ControlPoints && TryGrabControlPoint())
+            return true;
+
+        // Jump-pad landing ring drag (backlog T15): grab the selected pad's landing ring to re-aim its arc.
+        if (TryGrabJumpPadTargetHandle())
             return true;
 
         // --- phase two: a handle is under the crosshair, so transform along it ---
@@ -1365,6 +1379,7 @@ public sealed partial class EditorController : Node3D
         NVec3 rotAxis = RotationAxis();
         bool havePivot = TryGetManipulatorOrigin(out NVec3 pivot);
         int grabbedControl = _grabbedControl;
+        int grabbedJumpPadId = _draggingJumpPadId;
         CancelDrag();
 
         if (grabbedControl >= 0)
@@ -1374,6 +1389,9 @@ public sealed partial class EditorController : Node3D
             _grabbedControl = -1;
             return ok;
         }
+
+        if (grabbedJumpPadId != 0)
+            return EndJumpPadTargetDrag(grabbedJumpPadId, delta);
 
         if (mode == ToolMode.Rotate)
         {
@@ -2753,6 +2771,7 @@ public sealed partial class EditorController : Node3D
         _dragging = false;
         _grabbedHandle = null;
         _grabbedControl = -1;
+        _draggingJumpPadId = 0;
         _dragScale = NVec3.One;
         _dragSelection = VmapSelection.None;
         _dragDelta = NVec3.Zero;
@@ -3366,6 +3385,12 @@ public sealed partial class EditorController : Node3D
 
     /// <summary>True when the collision overlay is on.</summary>
     public bool ShowCollision => Cvar(CvarShowCollision, 0f) != 0f;
+
+    /// <summary>True when directed entity links overlay is enabled (backlog T15).</summary>
+    public bool ShowEntityLinks => Cvar(CvarEntityLinks, 1f) != 0f;
+
+    /// <summary>True when jump-pad ballistic trajectory arcs are enabled (backlog T15).</summary>
+    public bool ShowJumpPadArcs => Cvar(CvarJumpPadArcs, 1f) != 0f;
 
     /// <summary>
     /// How far the overlays reach. Ranged rather than whole-map on purpose: stormkeep has 5400 brushes and

@@ -82,6 +82,7 @@ public sealed partial class EditorHudShell : CanvasLayer
     private EditorTopBar _topBar = null!;
     private EditorStatusBar _statusBar = null!;
     private EditorInspectorPanel _inspector = null!;
+    private EditorFilterPanel _filterPanel = null!;
     private EditorCrosshairLabel _crosshairLabel = null!;
     private EditorHintStrip _hintStrip = null!;
     private EditorSettingsDialog _settingsDialog = null!;
@@ -241,6 +242,30 @@ public sealed partial class EditorHudShell : CanvasLayer
             EnsureBuilt();
             return _inspector;
         }
+    }
+
+    /// <summary>Kind-level visibility filter panel toggled via <c>editor_filter</c> (backlog T14).</summary>
+    public EditorFilterPanel FilterPanel
+    {
+        get
+        {
+            EnsureBuilt();
+            return _filterPanel;
+        }
+    }
+
+    /// <summary>Toggle the T14 visibility filter panel open or closed.</summary>
+    public void ToggleFilterPanel()
+    {
+        EnsureBuilt();
+        _filterPanel.Toggle();
+    }
+
+    /// <summary>Explicitly open or close the T14 visibility filter panel.</summary>
+    public void SetFilterPanelOpen(bool open)
+    {
+        EnsureBuilt();
+        _filterPanel.SetOpen(open);
     }
 
     /// <summary>Centered radial tool &amp; mode wheel overlay (backlog H6).</summary>
@@ -901,7 +926,11 @@ public sealed partial class EditorHudShell : CanvasLayer
             _hudPanelsVisible = hudVisible;
             for (int i = 0; i < _panels.Count; i++)
             {
-                if (GodotObject.IsInstanceValid(_panels[i]))
+                if (!GodotObject.IsInstanceValid(_panels[i]))
+                    continue;
+                if (ReferenceEquals(_panels[i], _filterPanel))
+                    _panels[i].Visible = _hudPanelsVisible && _filterPanel.IsOpen;
+                else
                     _panels[i].Visible = _hudPanelsVisible;
             }
         }
@@ -942,6 +971,7 @@ public sealed partial class EditorHudShell : CanvasLayer
             _crosshairLabel.Clear();
             _hintStrip.Clear();
             _inspector.Clear();
+            _filterPanel.Sync(null, shellActive: false, hudPanelsVisible: false);
             _tourCard.SyncVisibility(shellActive: false, suppressed: true, pointerVisible: false);
             _hasCrosshairCacheKey = false;
             _hasInspectorCache = false;
@@ -1112,10 +1142,13 @@ public sealed partial class EditorHudShell : CanvasLayer
             || controller is not { Document: { } doc, Session: { } session })
         {
             _inspector.Clear();
+            _filterPanel.Sync(controller?.Visibility, shellActive: false, hudPanelsVisible: _hudPanelsVisible);
             _hasInspectorCache = false;
             _lastInspectorDoc = null;
             return;
         }
+
+        _filterPanel.Sync(controller.Visibility, shellActive: true, hudPanelsVisible: _hudPanelsVisible);
 
         IReadOnlyList<VmapSelection> selection = session.Selection;
         int selCount = selection.Count;
@@ -1542,6 +1575,13 @@ public sealed partial class EditorHudShell : CanvasLayer
             Name = "EditorInspectorPanel",
         };
         AddPanel(_inspector);
+
+        _filterPanel = new EditorFilterPanel(DispatchCommand)
+        {
+            Name = "EditorFilterPanel",
+        };
+        AddPanel(_filterPanel);
+        _filterPanel.Visible = false;
     }
 
     private void DispatchCommand(string command)

@@ -139,6 +139,17 @@ public sealed partial class NetGame : Node3D
     private VortexArena.Formats.Vmap.VmapDocument? _editorMapDocument;
     private int _lastEditorBlendVersion = -1;
 
+    // K2: per-chunk rendered block layer for the active editor session (synced only when BlockVersion moves).
+    private Vmap.EditorBlockWorld? _editorBlockWorld;
+    private VortexArena.Formats.Vmap.VmapDocument? _editorBlockWorldDocument;
+    private uint _lastEditorBlockRenderVersion;
+    private bool _lastEditorBlockRenderLit;
+
+    // K2: per-chunk collision tracking so block edits swap ONLY dirty block chunks in place.
+    private uint _lastEditorBlockCollisionVersion;
+    private readonly System.Collections.Generic.Dictionary<VortexArena.Formats.Vmap.ChunkCoord, uint> _syncedCollisionBlockChunks = new();
+    private int _syncedCollisionBlockSize = VortexArena.Formats.Vmap.VmapBlockLayer.DefaultBlockSize;
+
     /// <summary>The editor's live light rig (design doc §10.1 rung 1); null when lighting is off.</summary>
     private Vmap.EditorLighting? _editorLights;
 
@@ -2539,6 +2550,12 @@ public sealed partial class NetGame : Node3D
             _mapRoot = Vmap.VmapMapBuilder.BuildMap(
                 _vmapDoc, _assets.Assets, surfaceOptions, lit: false,
                 cacheDir: cacheDir, bakedCache: baked, documentHash: docHash);
+        if (_vmapDoc.Blocks.TotalBlockCount > 0)
+        {
+            var blockWorld = new Vmap.EditorBlockWorld { Name = "VmapBlockWorld" };
+            blockWorld.SyncAll(_vmapDoc.Blocks, _assets.Assets, lit: false);
+            _mapRoot.AddChild(blockWorld);
+        }
         AddChild(_mapRoot);
 
         if (_mapRoot.GetNodeOrNull<OccluderInstance3D>(Vmap.VmapMapBuilder.BakedOccluderNodeName) is not null
@@ -7432,17 +7449,38 @@ public sealed partial class NetGame : Node3D
             // brush entity's "*N" model key, and the reconcile is what spawns it. The other way round, a
             // func_door you had just authored spawned with no model for setmodel to resolve — invisible
             // and non-solid — until some later edit happened to run the build first.
-            if (!editorFreeFly && IsEditorGametype && _editor.Document is not null
-                && _editorCollisionVersion != _editor.GeometryVersion && _serverWorld is not null)
+            if (!editorFreeFly && IsEditorGametype && _editor.Document is not null && _serverWorld is not null)
             {
-                _editorCollisionVersion = _editor.GeometryVersion;
-                BspCollisionBuilder.Result rebuilt =
-                    Vmap.EditorWorldCollision.Build(_editor.Document, _droppedSubmodels);
-                _serverWorld.Services.SetCollisionWorld(rebuilt.World);
-                _serverWorld.BrushModels = rebuilt.Submodels;
-                BspCollisionBuilder.RegisterSubmodels(rebuilt.Submodels, _serverWorld.Services.ModelsImpl);
-                VortexArena.Common.Diagnostics.Log.Info(
-                    $"editor: collision rebuilt from the document (v{_editor.GeometryVersion})");
+                if (_editorCollisionVersion != _editor.GeometryVersion)
+                {
+                    _editorCollisionVersion = _editor.GeometryVersion;
+                    BspCollisionBuilder.Result rebuilt =
+                        Vmap.EditorWorldCollision.Build(_editor.Document, _droppedSubmodels);
+                    _serverWorld.Services.SetCollisionWorld(rebuilt.World);
+                    _serverWorld.BrushModels = rebuilt.Submodels;
+                    BspCollisionBuilder.RegisterSubmodels(rebuilt.Submodels, _serverWorld.Services.ModelsImpl);
+                    Vmap.EditorWorldCollision.SeedBlockChunkVersions(
+                        _editor.Document.Blocks, _syncedCollisionBlockChunks, out _syncedCollisionBlockSize);
+                    _lastEditorBlockCollisionVersion = _editor.Document.Blocks.BlockVersion;
+                    VortexArena.Common.Diagnostics.Log.Info(
+                        $"editor: collision rebuilt from the document (v{_editor.GeometryVersion})");
+                }
+                else if (_lastEditorBlockCollisionVersion != _editor.Document.Blocks.BlockVersion)
+                {
+                    // K2: only the block layer changed — swap ONLY dirty 16^3 block chunks in place without
+                    // rebuilding any brush or patch collision.
+                    int swapped = Vmap.EditorWorldCollision.SyncBlockChunks(
+                        _serverWorld.Services.CollisionWorld,
+                        _editor.Document.Blocks,
+                        _syncedCollisionBlockChunks,
+                        ref _syncedCollisionBlockSize);
+                    _lastEditorBlockCollisionVersion = _editor.Document.Blocks.BlockVersion;
+                    if (swapped > 0)
+                    {
+                        VortexArena.Common.Diagnostics.Log.Info(
+                            $"editor: swapped collision for {swapped} block chunk(s) (bv{_lastEditorBlockCollisionVersion})");
+                    }
+                }
             }
 
             // (B2) The EDIT -> PLAYTEST edge: reconcile the live entity set with the document, so what you
@@ -9864,6 +9902,7 @@ public sealed partial class NetGame : Node3D
             // Undo restores a snapshot rather than replaying an inverse gesture, so it has no op to send; what
             // goes out is the state it put back. Without this, Ctrl+Z on the host is invisible everywhere else.
             session.Restored += OnEditorStateRestored;
+            session.BlocksRestored += OnEditorBlocksRestored;
             return;
         }
 
@@ -9945,6 +9984,7 @@ public sealed partial class NetGame : Node3D
             {
                 session.Applied -= OnEditorOpApplied;
                 session.Restored -= OnEditorStateRestored;
+                session.BlocksRestored -= OnEditorBlocksRestored;
             }
         }
         if (_client is not null)
@@ -10022,6 +10062,17 @@ public sealed partial class NetGame : Node3D
             BroadcastEditorOpGated(blendLine);
     }
 
+    /// <summary>Replicate an undone/redone block-layer delta to every connected editor peer (backlog K1).</summary>
+    private void OnEditorBlocksRestored(VortexArena.Formats.Vmap.VmapBlockDelta delta)
+    {
+        if (_server is null || _editor?.Session is not { } session)
+            return;
+
+        var batch = VortexArena.Formats.Vmap.SetBlocksBatchOp.Capture(session.Document, delta);
+        if (!batch.IsEmpty && VortexArena.Formats.Vmap.VmapOpWire.Serialize(batch) is { } line)
+            BroadcastEditorOpGated(line);
+    }
+
     /// <summary>
     /// Apply an op the server has already accepted — the only thing that changes a guest's document.
     ///
@@ -10050,11 +10101,11 @@ public sealed partial class NetGame : Node3D
             return;
         }
 
-        // Painted texels changed but no geometry did, so the atlas needs a re-upload and the world does NOT
-        // need a rebuild — which is the whole reason a blend map beats a per-vertex weight.
+        // Painted texels and pure block-layer ops never modify brush geometry, so they must NOT bump
+        // GeometryVersion (which would trigger a brush world rebuild).
         if (op is VortexArena.Formats.Vmap.PaintBlendOp or VortexArena.Formats.Vmap.SetBlendRegionOp)
             _editor.BumpBlendVersion();
-        else
+        else if (session.LastTransitionTouchedBrushes)
             _editor.BumpGeometryVersion();
         RefreshEditorWorld();
     }
@@ -10067,14 +10118,16 @@ public sealed partial class NetGame : Node3D
     /// </summary>
     private void DrainEditorOps()
     {
-        if (_serverWorld?.Commands.EditorOps is not { } ops || _editor is null)
+        if (_serverWorld?.Commands.EditorOps is not { } ops || _editor?.Session is not { } session)
             return;
+        uint geomBefore = session.GeometryVersion;
         if (ops.Drain() == 0)
             return;
 
-        // A guest's edit changed the geometry without going through a local tool, so nothing has bumped the
-        // version the world build and the collision rebuild are both keyed on.
-        _editor.BumpGeometryVersion();
+        // Only bump GeometryVersion if a drained op actually touched brush/patch/entity geometry; pure
+        // block ops bump doc.Blocks.BlockVersion and update only dirty block chunks.
+        if (session.GeometryVersion != geomBefore)
+            _editor.BumpGeometryVersion();
         RefreshEditorWorld();
     }
 
@@ -10123,6 +10176,9 @@ public sealed partial class NetGame : Node3D
             // The load-time collision was built from this same document, so the live collision is already
             // current — without this seed, the first not-free-fly frame pays a pointless full rebuild.
             _editorCollisionVersion = _editor.GeometryVersion;
+            Vmap.EditorWorldCollision.SeedBlockChunkVersions(
+                doc.Blocks, _syncedCollisionBlockChunks, out _syncedCollisionBlockSize);
+            _lastEditorBlockCollisionVersion = doc.Blocks.BlockVersion;
             // Default to the mode actually running, so the editor opens showing the map the player sees.
             _editor.SetGametypeFilter(_gametype, _droppedSubmodels);
             Menu.MenuState.Interp?.RegisterCommand("editor_gametype", CmdEditorGametype);
@@ -10199,6 +10255,14 @@ public sealed partial class NetGame : Node3D
                 if (_editorLights is not null && GodotObject.IsInstanceValid(_editorLights))
                     _editorLights.QueueFree();
                 _editorLights = null;
+                if (_editorBlockWorld is not null)
+                {
+                    if (GodotObject.IsInstanceValid(_editorBlockWorld))
+                        _editorBlockWorld.QueueFree();
+                    _editorBlockWorld = null;
+                }
+                _editorBlockWorldDocument = null;
+                _lastEditorBlockRenderVersion = 0;
                 Vmap.EditorLighting.RestoreEnvironment();
                 Vmap.EditorLighting.SuppressSceneSun(this, false);
                 if (_mapRoot is not null && GodotObject.IsInstanceValid(_mapRoot))
@@ -10229,6 +10293,7 @@ public sealed partial class NetGame : Node3D
         int viewKey = HashCode.Combine(_editor.GeometryVersion, modeKey);
         if (_editorMapVersion == viewKey)
         {
+            SyncEditorBlockWorld(lit);
             if (_editor.BlendVersion == _lastEditorBlendVersion)
                 return;
 
@@ -10298,6 +10363,7 @@ public sealed partial class NetGame : Node3D
                     _editorMapModeKey = modeKey;
                     _editorMapGeometryVersion = _editor.GeometryVersion;
                     _lastEditorBlendVersion = _editor.BlendVersion;
+                    SyncEditorBlockWorld(lit);
                     ApplyEditorWorldVisibility();
                     return;
                 }
@@ -10492,7 +10558,54 @@ public sealed partial class NetGame : Node3D
 
         // Hide the compiled world rather than freeing it, so leaving the editor restores it instantly —
         // unless the mapper is holding the BSP-comparison view, which a rebuild must not silently exit.
+        SyncEditorBlockWorld(lit);
         ApplyEditorWorldVisibility();
+    }
+
+    /// <summary>
+    /// Incrementally synchronize the editor's <see cref="Vmap.EditorBlockWorld"/> node against
+    /// <see cref="VmapDocument.Blocks"/> when <see cref="VmapBlockLayer.BlockVersion"/>, lighting mode, or
+    /// document identity changed (backlog K2). Steady frames with unchanged <c>BlockVersion</c> do zero work.
+    /// </summary>
+    private void SyncEditorBlockWorld(bool lit)
+    {
+        if (_editor?.Document is not { } doc || _assets?.Assets is not { } assets)
+            return;
+
+        VortexArena.Formats.Vmap.VmapBlockLayer blocks = doc.Blocks;
+        bool docChanged = !ReferenceEquals(_editorBlockWorldDocument, doc);
+        bool litChanged = _lastEditorBlockRenderLit != lit;
+        bool versionChanged = _lastEditorBlockRenderVersion != blocks.BlockVersion;
+
+        if (!docChanged && !litChanged && !versionChanged)
+            return;
+
+        if (blocks.TotalBlockCount == 0 && _editorBlockWorld is null)
+        {
+            _editorBlockWorldDocument = doc;
+            _lastEditorBlockRenderLit = lit;
+            _lastEditorBlockRenderVersion = blocks.BlockVersion;
+            return;
+        }
+
+        using var _blkScope = VortexArena.Game.Client.FrameProfiler.Scope("editor.world");
+
+        if (_editorBlockWorld is null || !GodotObject.IsInstanceValid(_editorBlockWorld))
+        {
+            _editorBlockWorld = new Vmap.EditorBlockWorld { Name = "EditorBlockWorld" };
+            AddChild(_editorBlockWorld);
+            docChanged = true;
+        }
+
+        if (docChanged || litChanged)
+            _editorBlockWorld.SyncAll(blocks, assets, lit);
+        else
+            _editorBlockWorld.SyncDirtyChunks(blocks, assets, lit);
+
+        _editorBlockWorldDocument = doc;
+        _lastEditorBlockRenderLit = lit;
+        _lastEditorBlockRenderVersion = blocks.BlockVersion;
+        _editorBlockWorld.Visible = !_editorShowBsp;
     }
 
     /// <summary>
@@ -13537,6 +13650,8 @@ public sealed partial class NetGame : Node3D
             _editorMapRoot.Visible = !_editorShowBsp;
         if (_editorLights is not null && GodotObject.IsInstanceValid(_editorLights))
             _editorLights.Visible = !_editorShowBsp;
+        if (_editorBlockWorld is not null && GodotObject.IsInstanceValid(_editorBlockWorld))
+            _editorBlockWorld.Visible = !_editorShowBsp;
     }
 
     private Vmap.EditorShadowTrace? _pendingTrace;

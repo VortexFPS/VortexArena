@@ -79,6 +79,13 @@ public sealed class VmapDocument
     /// </summary>
     public List<VmapGroup> Groups { get; } = new();
 
+    /// <summary>
+    /// Sparse 16x16x16 chunked block layer (backlog K1, decision O2-A). Empty on every map that has no blocks
+    /// and omitted completely from <see cref="VmapText"/> output when empty so blockless maps serialize
+    /// byte-identically to before.
+    /// </summary>
+    public VmapBlockLayer Blocks { get; } = new();
+
     /// <summary>Look up a group by its stable <see cref="VmapGroup.Id"/>.</summary>
     public VmapGroup? FindGroup(int id)
     {

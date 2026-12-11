@@ -403,7 +403,30 @@ public sealed class CollisionWorld
     private int[]? _mark;
     private int _markNumber;
 
+    // Optional per-chunk block collision layer (backlog K2): copy-on-write dictionary so updating a single
+    // chunk swaps ONLY that chunk's Brush[] in O(1) without touching static world brushes/grid/BIH and stays
+    // lock-free safe for concurrent readers under sv_threaded.
+    private readonly record struct ChunkBucket(Vector3 Mins, Vector3 Maxs, Brush[] Brushes);
+    private volatile Dictionary<(int Cx, int Cy, int Cz), ChunkBucket>? _chunkBrushes;
+    private float _chunkWorldSize;
+
     public IReadOnlyList<Brush> Brushes => _brushes;
+    public int ChunkCount => _chunkBrushes?.Count ?? 0;
+
+    public int ChunkBrushCount
+    {
+        get
+        {
+            Dictionary<(int Cx, int Cy, int Cz), ChunkBucket>? chunks = _chunkBrushes;
+            if (chunks is null || chunks.Count == 0)
+                return 0;
+            int total = 0;
+            foreach (ChunkBucket bucket in chunks.Values)
+                total += bucket.Brushes.Length;
+            return total;
+        }
+    }
+
     internal bool DarkPlacesArithmetic { get; init; }
 
     public CollisionWorld() { }
@@ -425,6 +448,8 @@ public sealed class CollisionWorld
         DarkPlacesArithmetic = source.DarkPlacesArithmetic;
         _mark = new int[_brushes.Count];
         Hulls = source.Hulls;   // a Quake 1 format world: its hulls are only read by a query
+        _chunkBrushes = source._chunkBrushes;
+        _chunkWorldSize = source._chunkWorldSize;
     }
 
     /// <summary>
@@ -471,8 +496,123 @@ public sealed class CollisionWorld
     public void Clear()
     {
         _brushes.Clear();
+        _chunkBrushes = null;
+        _chunkWorldSize = 0f;
         _gridBuilt = false;
         _bih = null;
+    }
+
+    /// <summary>
+    /// Replace or remove the collision brushes belonging to a single block chunk <c>(cx, cy, cz)</c> in place
+    /// without rebuilding static world brushes, the broadphase grid, or the BIH (backlog K2).
+    /// Copy-on-write dictionary swap keeps concurrent readers safe.
+    /// </summary>
+    public void SetChunkBrushes(int cx, int cy, int cz, float chunkWorldSize, Brush[]? brushes)
+    {
+        var key = (cx, cy, cz);
+        Dictionary<(int Cx, int Cy, int Cz), ChunkBucket>? prev = _chunkBrushes;
+
+        if (brushes is null || brushes.Length == 0)
+        {
+            if (prev is null || !prev.ContainsKey(key))
+                return;
+            var removed = new Dictionary<(int Cx, int Cy, int Cz), ChunkBucket>(prev);
+            removed.Remove(key);
+            _chunkBrushes = removed.Count > 0 ? removed : null;
+            return;
+        }
+
+        Vector3 lo = brushes[0].Mins;
+        Vector3 hi = brushes[0].Maxs;
+        for (int i = 1; i < brushes.Length; i++)
+        {
+            lo = Vector3.Min(lo, brushes[i].Mins);
+            hi = Vector3.Max(hi, brushes[i].Maxs);
+        }
+
+        var next = prev is not null
+            ? new Dictionary<(int Cx, int Cy, int Cz), ChunkBucket>(prev)
+            : new Dictionary<(int Cx, int Cy, int Cz), ChunkBucket>(4);
+        next[key] = new ChunkBucket(lo, hi, brushes);
+        _chunkWorldSize = chunkWorldSize > 0f ? chunkWorldSize : _chunkWorldSize;
+        _chunkBrushes = next;
+
+        if (_brushes.Count == 0 && (prev is null || prev.Count == 0))
+        {
+            _worldMins = lo;
+            _worldMaxs = hi;
+        }
+        else
+        {
+            _worldMins = Vector3.Min(_worldMins, lo);
+            _worldMaxs = Vector3.Max(_worldMaxs, hi);
+        }
+    }
+
+    /// <summary>Remove all per-chunk block collision brushes without disturbing static world brushes.</summary>
+    public void ClearChunkBrushes()
+    {
+        _chunkBrushes = null;
+        _chunkWorldSize = 0f;
+    }
+
+    private void QueryChunkBrushes(Vector3 mins, Vector3 maxs, List<Brush> result)
+    {
+        Dictionary<(int Cx, int Cy, int Cz), ChunkBucket>? chunks = _chunkBrushes;
+        if (chunks is null || chunks.Count == 0)
+            return;
+
+        float cw = _chunkWorldSize;
+        if (cw > 0f)
+        {
+            float inv = 1f / cw;
+            int x0 = (int)MathF.Floor(mins.X * inv);
+            int y0 = (int)MathF.Floor(mins.Y * inv);
+            int z0 = (int)MathF.Floor(mins.Z * inv);
+            int x1 = (int)MathF.Floor(maxs.X * inv);
+            int y1 = (int)MathF.Floor(maxs.Y * inv);
+            int z1 = (int)MathF.Floor(maxs.Z * inv);
+
+            long dx = (long)x1 - x0 + 1;
+            long dy = (long)y1 - y0 + 1;
+            long dz = (long)z1 - z0 + 1;
+
+            if (dx > 0 && dy > 0 && dz > 0
+                && dx <= chunks.Count && dy <= chunks.Count && dz <= chunks.Count
+                && dx * dy <= chunks.Count && dx * dy * dz <= chunks.Count)
+            {
+                for (int cz = z0; cz <= z1; cz++)
+                for (int cy = y0; cy <= y1; cy++)
+                for (int cx = x0; cx <= x1; cx++)
+                {
+                    if (!chunks.TryGetValue((cx, cy, cz), out ChunkBucket bucket))
+                        continue;
+                    if (!BoxesOverlap(mins, maxs, bucket.Mins, bucket.Maxs))
+                        continue;
+                    Brush[] list = bucket.Brushes;
+                    for (int i = 0; i < list.Length; i++)
+                    {
+                        Brush b = list[i];
+                        if (BoxesOverlap(mins, maxs, b.Mins, b.Maxs))
+                            result.Add(b);
+                    }
+                }
+                return;
+            }
+        }
+
+        foreach (ChunkBucket bucket in chunks.Values)
+        {
+            if (!BoxesOverlap(mins, maxs, bucket.Mins, bucket.Maxs))
+                continue;
+            Brush[] list = bucket.Brushes;
+            for (int i = 0; i < list.Length; i++)
+            {
+                Brush b = list[i];
+                if (BoxesOverlap(mins, maxs, b.Mins, b.Maxs))
+                    result.Add(b);
+            }
+        }
     }
 
     /// <summary>
@@ -618,6 +758,7 @@ public sealed class CollisionWorld
             // A box at rest, walked as a move of no length. (DarkPlaces' walk pads the box by a unit;
             // the candidates are a superset of the grid's.)
             QueryBih(bih, Vector3.Zero, Vector3.Zero, mins, maxs, result);
+            QueryChunkBrushes(mins, maxs, result);
             return;
         }
         if (!_gridBuilt) BuildGrid();
@@ -631,6 +772,7 @@ public sealed class CollisionWorld
                 if (BoxesOverlap(mins, maxs, b.Mins, b.Maxs))
                     result.Add(b);
             }
+            QueryChunkBrushes(mins, maxs, result);
             return;
         }
 
@@ -675,6 +817,8 @@ public sealed class CollisionWorld
                 }
             }
         }
+
+        QueryChunkBrushes(mins, maxs, result);
     }
 
     /// <summary>AABB overlap test (DP BoxesOverlap).</summary>
@@ -702,6 +846,15 @@ public sealed class CollisionWorld
         if (Bih is { } bih)
         {
             QueryBih(bih, start, end, boxMins, boxMaxs, result);
+            Vector3 bihMins = new(
+                MathF.Min(start.X, end.X) + boxMins.X - 1f,
+                MathF.Min(start.Y, end.Y) + boxMins.Y - 1f,
+                MathF.Min(start.Z, end.Z) + boxMins.Z - 1f);
+            Vector3 bihMaxs = new(
+                MathF.Max(start.X, end.X) + boxMaxs.X + 1f,
+                MathF.Max(start.Y, end.Y) + boxMaxs.Y + 1f,
+                MathF.Max(start.Z, end.Z) + boxMaxs.Z + 1f);
+            QueryChunkBrushes(bihMins, bihMaxs, result);
             return;
         }
         if (!_gridBuilt) BuildGrid();
@@ -809,5 +962,7 @@ public sealed class CollisionWorld
             }
             p = q;
         }
+
+        QueryChunkBrushes(fullMins, fullMaxs, result);
     }
 }

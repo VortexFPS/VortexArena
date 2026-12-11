@@ -81,6 +81,20 @@ public static class VmapCollisionBuilder
 
         world.BuildGrid();
 
+        if (doc.Blocks.TotalBlockCount > 0)
+        {
+            float chunkWorldSize = VmapBlockLayer.ChunkSize * (float)doc.Blocks.BlockSize;
+            var sortedChunks = new List<ChunkCoord>(doc.Blocks.Chunks.Keys);
+            sortedChunks.Sort();
+            for (int i = 0; i < sortedChunks.Count; i++)
+            {
+                ChunkCoord coord = sortedChunks[i];
+                List<Brush> chunkBrushes = VmapBlockCollision.BuildChunkBrushes(doc.Blocks, coord);
+                if (chunkBrushes.Count > 0)
+                    world.SetChunkBrushes(coord.Cx, coord.Cy, coord.Cz, chunkWorldSize, chunkBrushes.ToArray());
+            }
+        }
+
         // Names already spoken for by imported entities. Minting positionally is not enough on a document a
         // mapper has edited: dissolve an entity that held "*2" and assign a new one, and the counter hands the
         // new one "*3" while the imported entity holding "*3" is still there. Two submodels then arrive at the

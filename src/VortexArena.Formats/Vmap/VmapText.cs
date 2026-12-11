@@ -131,6 +131,7 @@ public static class VmapText
         WriteEntities(sb, doc);
         if (includeBlendMaps)
             WriteBlendMaps(sb, doc);
+        WriteBlocks(sb, doc);
 
         return sb.ToString();
     }
@@ -253,6 +254,86 @@ public static class VmapText
         }
     }
 
+    private static void WriteBlocks(StringBuilder sb, VmapDocument doc)
+    {
+        VmapBlockLayer blocks = doc.Blocks;
+        if (blocks.TotalBlockCount == 0 || blocks.Chunks.Count == 0)
+            return;
+
+        // Compact palette in deterministic first-encounter order across sorted chunks so writing, reading,
+        // and writing again always produces byte-identical output and drops unused palette entries.
+        var sortedChunks = new List<VmapBlockChunk>(blocks.Chunks.Values);
+        sortedChunks.Sort(static (a, b) => a.Coord.CompareTo(b.Coord));
+
+        var paletteRemap = new Dictionary<ushort, ushort>();
+        var usedPalette = new List<string>();
+        foreach (VmapBlockChunk chunk in sortedChunks)
+        {
+            if (chunk.IsEmpty)
+                continue;
+            ReadOnlySpan<BlockCell> cells = chunk.Cells;
+            for (int i = 0; i < cells.Length; i++)
+            {
+                ushort oldIdx = cells[i].MaterialIndex;
+                if (oldIdx == 0 || paletteRemap.ContainsKey(oldIdx))
+                    continue;
+                string name = blocks.GetMaterialName(oldIdx);
+                if (name.Length == 0)
+                    continue;
+                usedPalette.Add(name);
+                paletteRemap[oldIdx] = (ushort)usedPalette.Count;
+            }
+        }
+
+        if (usedPalette.Count == 0)
+            return;
+
+        sb.Append("\nblocks {\n");
+        sb.Append("  blocksize ").Append(blocks.BlockSize).Append('\n');
+        sb.Append("  palette {\n");
+        for (int i = 0; i < usedPalette.Count; i++)
+            sb.Append("    ").Append(i + 1).Append(' ').Append(Quote(usedPalette[i])).Append('\n');
+        sb.Append("  }\n");
+
+        foreach (VmapBlockChunk chunk in sortedChunks)
+        {
+            if (chunk.IsEmpty)
+                continue;
+
+            ReadOnlySpan<BlockCell> cells = chunk.Cells;
+            sb.Append("  chunk ")
+                .Append(chunk.Coord.Cx).Append(' ')
+                .Append(chunk.Coord.Cy).Append(' ')
+                .Append(chunk.Coord.Cz).Append(" {\n");
+
+            int i = 0;
+            while (i < cells.Length)
+            {
+                BlockCell cell = cells[i];
+                if (cell.IsEmpty || !paletteRemap.TryGetValue(cell.MaterialIndex, out ushort newMat))
+                {
+                    i++;
+                    continue;
+                }
+
+                int start = i;
+                i++;
+                while (i < cells.Length && cells[i] == cell)
+                    i++;
+
+                int count = i - start;
+                sb.Append("    r ").Append(start).Append(' ').Append(count).Append(' ').Append(newMat);
+                if (cell.Shape != BlockShape.Block || cell.Rotation != 0 || cell.Flags != 0)
+                    sb.Append(' ').Append((int)cell.Shape).Append(' ').Append(cell.Rotation).Append(' ').Append(cell.Flags);
+                sb.Append('\n');
+            }
+
+            sb.Append("  }\n");
+        }
+
+        sb.Append("}\n");
+    }
+
     private static void Ids(StringBuilder sb, string code, List<int> ids)
     {
         sb.Append(code);
@@ -301,6 +382,9 @@ public static class VmapText
     //  Reading
     // =============================================================================================
 
+    /// <summary>Alias for <see cref="Read"/>.</summary>
+    public static VmapDocument Parse(string text) => Read(text);
+
     /// <summary>
     /// Parse the text form. Throws <see cref="AssetParseException"/> with the LINE NUMBER on anything
     /// malformed — a map that will not load has to say where, or the mapper is diffing a two-megabyte file by
@@ -318,6 +402,10 @@ public static class VmapText
         VmapEntity? entity = null;
         VmapBlendMap? blend = null;
         StringBuilder? blendData = null;
+        BlockParseState blockState = BlockParseState.None;
+        var blockPalette = new Dictionary<int, ushort>();
+        ChunkCoord activeChunk = default;
+        bool loadedAnyBlocks = false;
         bool sawHeader = false;
         int lineNumber = 0;
 
@@ -364,6 +452,21 @@ public static class VmapText
 
             if (!sawHeader)
                 throw Fail(lineNumber, $"not a .vmap: expected '{Magic} {Version}' first");
+
+            if (blockState != BlockParseState.None || line.StartsWith("blocks"))
+            {
+                string[] peek = TokenizeBlocks(raw, lineNumber);
+                if (blockState != BlockParseState.None || (peek.Length > 0 && peek[0] == "blocks"))
+                {
+                    FlushBlend();
+                    brush = null;
+                    face = null;
+                    patch = null;
+                    entity = null;
+                    ParseBlocksLine(doc, peek, lineNumber, ref blockState, blockPalette, ref activeChunk, ref loadedAnyBlocks);
+                    continue;
+                }
+            }
 
             string[] tok = Tokenize(raw, lineNumber);
             if (tok.Length == 0)
@@ -553,8 +656,302 @@ public static class VmapText
         }
 
         FlushBlend();
+        if (blockState != BlockParseState.None)
+            throw Fail(lineNumber, "unterminated 'blocks' section (missing '}')");
+        if (loadedAnyBlocks)
+            doc.Blocks.BumpBlockVersion();
         return doc;
     }
+
+    private enum BlockParseState
+    {
+        None,
+        BlocksExpectOpen,
+        Blocks,
+        PaletteExpectOpen,
+        Palette,
+        ChunkExpectOpen,
+        Chunk,
+    }
+
+    private static void ParseBlocksLine(
+        VmapDocument doc,
+        string[] tokens,
+        int lineNumber,
+        ref BlockParseState state,
+        Dictionary<int, ushort> blockPalette,
+        ref ChunkCoord activeChunk,
+        ref bool loadedAnyBlocks)
+    {
+        int i = 0;
+        while (i < tokens.Length)
+        {
+            string t = tokens[i];
+            if (t == ";")
+            {
+                i++;
+                continue;
+            }
+
+            switch (state)
+            {
+                case BlockParseState.None:
+                    if (t != "blocks")
+                        throw Fail(lineNumber, $"unexpected token '{t}' before 'blocks'");
+                    i++;
+                    state = BlockParseState.BlocksExpectOpen;
+                    break;
+
+                case BlockParseState.BlocksExpectOpen:
+                    if (t != "{")
+                        throw Fail(lineNumber, $"expected '{{' after 'blocks', got '{t}'");
+                    i++;
+                    blockPalette.Clear();
+                    state = BlockParseState.Blocks;
+                    break;
+
+                case BlockParseState.Blocks:
+                    if (t == "}")
+                    {
+                        i++;
+                        state = BlockParseState.None;
+                    }
+                    else if (t == "blocksize")
+                    {
+                        if (i + 1 >= tokens.Length)
+                            throw Fail(lineNumber, "'blocksize' needs a value (16, 32, or 64)");
+                        int bs = Int(tokens[i + 1], lineNumber);
+                        if (!VmapBlockLayer.IsValidBlockSize(bs))
+                            throw Fail(lineNumber, $"invalid blocksize {bs} (expected 16, 32, or 64)");
+                        doc.Blocks.LoadBlockSize(bs);
+                        i += 2;
+                    }
+                    else if (t == "palette")
+                    {
+                        i++;
+                        state = BlockParseState.PaletteExpectOpen;
+                    }
+                    else if (t == "chunk")
+                    {
+                        if (i + 3 >= tokens.Length)
+                            throw Fail(lineNumber, "'chunk' needs Cx Cy Cz coordinates");
+                        int cx = Int(tokens[i + 1], lineNumber);
+                        int cy = Int(tokens[i + 2], lineNumber);
+                        int cz = Int(tokens[i + 3], lineNumber);
+                        activeChunk = new ChunkCoord(cx, cy, cz);
+                        i += 4;
+                        state = BlockParseState.ChunkExpectOpen;
+                    }
+                    else
+                    {
+                        throw Fail(lineNumber, $"unknown record '{t}' inside 'blocks'");
+                    }
+                    break;
+
+                case BlockParseState.PaletteExpectOpen:
+                    if (t != "{")
+                        throw Fail(lineNumber, $"expected '{{' after 'palette', got '{t}'");
+                    i++;
+                    state = BlockParseState.Palette;
+                    break;
+
+                case BlockParseState.Palette:
+                    if (t == "}")
+                    {
+                        i++;
+                        state = BlockParseState.Blocks;
+                    }
+                    else
+                    {
+                        if (i + 1 >= tokens.Length)
+                            throw Fail(lineNumber, "block palette entry needs '<index> \"<material>\"'");
+                        int rawIdx = Int(t, lineNumber);
+                        if (rawIdx <= 0 || rawIdx >= ushort.MaxValue)
+                            throw Fail(lineNumber, $"block palette index {rawIdx} is out of range");
+                        string matName = tokens[i + 1];
+                        ushort interned = doc.Blocks.InternMaterial(matName);
+                        if (interned == 0)
+                            throw Fail(lineNumber, $"block palette entry {rawIdx} has an empty material name");
+                        blockPalette[rawIdx] = interned;
+                        i += 2;
+                    }
+                    break;
+
+                case BlockParseState.ChunkExpectOpen:
+                    if (t != "{")
+                        throw Fail(lineNumber, $"expected '{{' after 'chunk', got '{t}'");
+                    i++;
+                    state = BlockParseState.Chunk;
+                    break;
+
+                case BlockParseState.Chunk:
+                    if (t == "}")
+                    {
+                        i++;
+                        state = BlockParseState.Blocks;
+                    }
+                    else if (t == "r")
+                    {
+                        // r <startIdx> <count> <matIdx> [<shape> <rot> <flags>]
+                        if (i + 3 >= tokens.Length)
+                            throw Fail(lineNumber, "'r' run record needs startIndex, count, and materialIndex");
+                        int startIdx = Int(tokens[i + 1], lineNumber);
+                        int count = Int(tokens[i + 2], lineNumber);
+                        int rawMat = Int(tokens[i + 3], lineNumber);
+                        if (startIdx < 0 || count <= 0 || startIdx + count > VmapBlockChunk.CellCount)
+                            throw Fail(lineNumber, $"block run [{startIdx}..{startIdx + count}) exceeds chunk bounds (0..4096)");
+                        if (!blockPalette.TryGetValue(rawMat, out ushort matIdx))
+                            throw Fail(lineNumber, $"block material index {rawMat} is not in the block palette");
+
+                        i += 4;
+                        BlockShape shape = BlockShape.Block;
+                        byte rot = 0, flags = 0;
+                        if (i < tokens.Length && IsNumericToken(tokens[i]))
+                        {
+                            if (i + 2 >= tokens.Length)
+                                throw Fail(lineNumber, "block run shape extension needs shape, rotation, and flags");
+                            int rawShape = Int(tokens[i], lineNumber);
+                            int rawRot = Int(tokens[i + 1], lineNumber);
+                            int rawFlags = Int(tokens[i + 2], lineNumber);
+                            if (rawShape < 0 || rawShape > (int)BlockShape.Arch)
+                                throw Fail(lineNumber, $"invalid block shape {rawShape}");
+                            if (rawRot < 0 || rawRot > 3)
+                                throw Fail(lineNumber, $"invalid block rotation {rawRot}");
+                            if (rawFlags < 0 || rawFlags > byte.MaxValue)
+                                throw Fail(lineNumber, $"invalid block flags {rawFlags}");
+                            shape = (BlockShape)rawShape;
+                            rot = (byte)rawRot;
+                            flags = (byte)rawFlags;
+                            i += 3;
+                        }
+
+                        var cell = new BlockCell(matIdx, shape, rot, flags);
+                        BlockCoord baseCoord = activeChunk.MinBlock;
+                        for (int k = 0; k < count; k++)
+                        {
+                            VmapBlockChunk.FromLinearIndex(startIdx + k, out int lx, out int ly, out int lz);
+                            doc.Blocks.SetCellInternal(baseCoord.X + lx, baseCoord.Y + ly, baseCoord.Z + lz, cell);
+                        }
+                        loadedAnyBlocks = true;
+                    }
+                    else if (t == "c")
+                    {
+                        // c <lx> <ly> <lz> <matIdx> [<shape> <rot> <flags>]
+                        if (i + 4 >= tokens.Length)
+                            throw Fail(lineNumber, "'c' cell record needs lx, ly, lz, and materialIndex");
+                        int lx = Int(tokens[i + 1], lineNumber);
+                        int ly = Int(tokens[i + 2], lineNumber);
+                        int lz = Int(tokens[i + 3], lineNumber);
+                        int rawMat = Int(tokens[i + 4], lineNumber);
+                        if ((uint)lx >= VmapBlockLayer.ChunkSize || (uint)ly >= VmapBlockLayer.ChunkSize || (uint)lz >= VmapBlockLayer.ChunkSize)
+                            throw Fail(lineNumber, $"block local coord ({lx},{ly},{lz}) is outside 0..15");
+                        if (!blockPalette.TryGetValue(rawMat, out ushort matIdx))
+                            throw Fail(lineNumber, $"block material index {rawMat} is not in the block palette");
+
+                        i += 5;
+                        BlockShape shape = BlockShape.Block;
+                        byte rot = 0, flags = 0;
+                        if (i < tokens.Length && IsNumericToken(tokens[i]))
+                        {
+                            if (i + 2 >= tokens.Length)
+                                throw Fail(lineNumber, "block cell shape extension needs shape, rotation, and flags");
+                            int rawShape = Int(tokens[i], lineNumber);
+                            int rawRot = Int(tokens[i + 1], lineNumber);
+                            int rawFlags = Int(tokens[i + 2], lineNumber);
+                            if (rawShape < 0 || rawShape > (int)BlockShape.Arch)
+                                throw Fail(lineNumber, $"invalid block shape {rawShape}");
+                            if (rawRot < 0 || rawRot > 3)
+                                throw Fail(lineNumber, $"invalid block rotation {rawRot}");
+                            if (rawFlags < 0 || rawFlags > byte.MaxValue)
+                                throw Fail(lineNumber, $"invalid block flags {rawFlags}");
+                            shape = (BlockShape)rawShape;
+                            rot = (byte)rawRot;
+                            flags = (byte)rawFlags;
+                            i += 3;
+                        }
+
+                        var cell = new BlockCell(matIdx, shape, rot, flags);
+                        BlockCoord baseCoord = activeChunk.MinBlock;
+                        doc.Blocks.SetCellInternal(baseCoord.X + lx, baseCoord.Y + ly, baseCoord.Z + lz, cell);
+                        loadedAnyBlocks = true;
+                    }
+                    else
+                    {
+                        throw Fail(lineNumber, $"unknown record '{t}' inside block chunk");
+                    }
+                    break;
+            }
+        }
+    }
+
+    private static string[] TokenizeBlocks(string line, int lineNumber)
+    {
+        var tokens = new List<string>(16);
+        var sb = new StringBuilder(32);
+        int i = 0;
+
+        while (i < line.Length)
+        {
+            while (i < line.Length && char.IsWhiteSpace(line[i]))
+                i++;
+            if (i >= line.Length)
+                break;
+
+            if (line[i] == '/' && i + 1 < line.Length && line[i + 1] == '/')
+                break;
+
+            if (line[i] is '{' or '}' or ';')
+            {
+                tokens.Add(line[i].ToString());
+                i++;
+                continue;
+            }
+
+            if (line[i] == '"')
+            {
+                i++;
+                sb.Clear();
+                bool closed = false;
+                while (i < line.Length)
+                {
+                    char c = line[i++];
+                    if (c == '\\' && i < line.Length)
+                    {
+                        char esc = line[i++];
+                        sb.Append(esc switch
+                        {
+                            'n' => '\n',
+                            'r' => '\r',
+                            '"' => '"',
+                            '\\' => '\\',
+                            _ => esc,
+                        });
+                        continue;
+                    }
+                    if (c == '"')
+                    {
+                        closed = true;
+                        break;
+                    }
+                    sb.Append(c);
+                }
+                if (!closed)
+                    throw Fail(lineNumber, "unterminated quoted string");
+                tokens.Add(sb.ToString());
+                continue;
+            }
+
+            int start = i;
+            while (i < line.Length && !char.IsWhiteSpace(line[i]) && line[i] is not ('{' or '}' or ';'))
+                i++;
+            tokens.Add(line[start..i]);
+        }
+
+        return tokens.ToArray();
+    }
+
+    private static bool IsNumericToken(string s)
+        => s.Length > 0 && (char.IsAsciiDigit(s[0]) || (s[0] == '-' && s.Length > 1 && char.IsAsciiDigit(s[1])));
 
     private static void ApplyManifest(VmapDocument doc, string key, string value)
     {

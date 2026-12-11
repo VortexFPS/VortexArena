@@ -327,6 +327,7 @@ public static class EditorCvarRegistry
     public const string CvarRadiantLayout = "cl_editor_radiant_layout";
     public const string CvarRadiantClassicClick = "cl_editor_radiant_classic_click";
     public const string CvarRebuildBudgetMs = "cl_editor_rebuild_budget_ms";
+    public const string CvarIncrementalRebuild = "cl_editor_incremental_rebuild";
     public const string CvarCoeditCursors = "cl_editor_coedit_cursors";
     public const string CvarCoeditLabels = "cl_editor_coedit_labels";
 
@@ -1213,6 +1214,13 @@ public static class EditorCvarRegistry
         // =========================================================================
         //  Performance
         // =========================================================================
+        new(
+            Name: CvarIncrementalRebuild,
+            Label: "Incremental world rebuild",
+            Help: "Rebuild only the spatial world cells touched by an edit instead of regenerating the entire map. Turn off to force full rebuilds for A/B comparison.",
+            Page: EditorSettingsPage.Performance,
+            ControlKind: EditorCvarControlKind.Toggle,
+            DefaultValue: "1"),
         new(
             Name: CvarRebuildBudgetMs,
             Label: "World rebuild frame budget",

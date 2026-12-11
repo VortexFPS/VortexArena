@@ -52,13 +52,12 @@ public static class EditorWorkspaceInfo
     /// <summary>Cvar: workspace opened when entering the map editor.</summary>
     public const string CvarDefaultWorkspace = "cl_editor_workspace_default";
 
-    // O4-B: flips to "blocks" once K1-K4 ship
+    // O4-B: editor opens in Blocks by default once Blocks is loaded (changeable via cl_editor_workspace_default)
     /// <summary>Shipped string value for <see cref="CvarDefaultWorkspace"/>.</summary>
-    public const string DefaultWorkspaceValue = "fly";
+    public const string DefaultWorkspaceValue = "blocks";
 
-    // O4-B: flips to "blocks" once K1-K4 ship
     /// <summary>Default workspace entered when no valid cvar preference is configured.</summary>
-    public const EditorWorkspace DefaultWorkspace = EditorWorkspace.Fly;
+    public const EditorWorkspace DefaultWorkspace = EditorWorkspace.Blocks;
 
     private static readonly EditorWorkspaceDescriptor[] Table =
     {
@@ -192,16 +191,16 @@ public static class EditorWorkspaceInfo
 
     /// <summary>
     /// Resolve the initial editing workspace from <see cref="CvarDefaultWorkspace"/>.
-    /// Never opens directly in <see cref="EditorWorkspace.Play"/>; falls back to Blocks once
-    /// <paramref name="blocksAvailable"/> is true (O4-B) or <see cref="DefaultWorkspace"/> until then.
+    /// Never opens directly in <see cref="EditorWorkspace.Play"/>; opens in <see cref="EditorWorkspace.Blocks"/>
+    /// by default once Blocks is loaded (O4-B), falling back to <see cref="EditorWorkspace.Fly"/> only when
+    /// <paramref name="blocksAvailable"/> is false.
     /// </summary>
-    public static EditorWorkspace ResolveInitialWorkspace(string? rawCvar, bool blocksAvailable = false)
+    public static EditorWorkspace ResolveInitialWorkspace(string? rawCvar, bool blocksAvailable = true)
     {
         if (TryParse(rawCvar, out EditorWorkspace parsed) && parsed != EditorWorkspace.Play)
             return parsed;
 
-        // O4-B: flips to "blocks" once K1-K4 ship
-        return blocksAvailable ? EditorWorkspace.Blocks : DefaultWorkspace;
+        return blocksAvailable ? EditorWorkspace.Blocks : EditorWorkspace.Fly;
     }
 }
 

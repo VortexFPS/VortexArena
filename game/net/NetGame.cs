@@ -7673,6 +7673,8 @@ public sealed partial class NetGame : Node3D
                 defaultWorkspaceCvar: defaultWorkspace);
 
             Vmap.EditorBinds.ActiveWorkspace = _editorHudShell.ActiveWorkspace;
+            if (_editor is not null)
+                _editor.BlocksWorkspaceActive = _editorHudShell.IsBlocksActive;
 
             if (IsEditorGametype && editorFreeFly)
             {
@@ -7686,6 +7688,7 @@ public sealed partial class NetGame : Node3D
             _editorHudShell.SyncShapeBuilder(_editor);
             _editorHudShell.SyncGizmoOverlay(_editor, Menu.MenuState.Cvars);
             _editorHudShell.SyncRadiantWorkspace(_editor, Menu.MenuState.Cvars, _camera);
+            _editorHudShell.SyncBlocksWorkspace(_editor, Menu.MenuState.Cvars, _camera);
         }
 
         InfoMessagesPanel im = _fullHud.InfoMessages;
@@ -8941,6 +8944,22 @@ public sealed partial class NetGame : Node3D
             }
         }
 
+        // (K5) While the Blocks Palette (E) is open, let Escape reach HandleHudOverlayEscape, allow 1-9
+        // hover-slot assignment and E toggle-close when not typing in search/save inputs, and swallow
+        // leftover events so they cannot leak underneath.
+        if (_editorHudShell is { IsBlocksPaletteOpen: true })
+        {
+            if (@event is InputEventKey palKey)
+            {
+                if (palKey.Keycode == Key.Escape)
+                    return false;
+                if (_editorHudShell.BlocksWorkspace.HandlePaletteKey(palKey))
+                    return true;
+                return !_editorHudShell.BlocksWorkspace.HasTextInputFocus;
+            }
+            return @event is InputEventMouseButton;
+        }
+
         // While a Control-based editor overlay (ToolWheel, ContextMenu, CommandFinder) is open, swallow
         // leftover unhandled events (e.g. key releases from typing in CommandFinder) so they cannot leak
         // into editor binds or match gameplay underneath.
@@ -9038,6 +9057,39 @@ public sealed partial class NetGame : Node3D
         {
             if (orthoOpen)
                 return HandleOrthoMouse(mb);
+
+            // (K4/K5/K6/K8) Blocks workspace mouse controls:
+            // LMB breaks / hold drags box-break; RMB places / hold drags fill (wheel cycles Solid/Hollow/Frame);
+            // MMB picks aimed block material+shape; wheel picks hotbar slot (Shift+wheel cycles shape).
+            if (_editorHudShell is { IsBlocksActive: true })
+            {
+                switch (mb.ButtonIndex)
+                {
+                    case MouseButton.Left:
+                        if (_editor.OnBlocksPrimaryMouse(mb.Pressed, _editorHudShell))
+                            RefreshEditorWorld();
+                        return true;
+                    case MouseButton.Right:
+                        if (_editor.OnBlocksSecondaryMouse(mb.Pressed, _editorHudShell))
+                            RefreshEditorWorld();
+                        return true;
+                    case MouseButton.Middle when mb.Pressed:
+                        _editor.OnBlocksMiddleMouse(_editorHudShell);
+                        return true;
+                    case MouseButton.Middle:
+                        return true;
+                    case MouseButton.WheelUp when mb.Pressed:
+                        _editor.OnBlocksWheel(+1, Input.IsKeyPressed(Key.Shift), _editorHudShell);
+                        return true;
+                    case MouseButton.WheelDown when mb.Pressed:
+                        _editor.OnBlocksWheel(-1, Input.IsKeyPressed(Key.Shift), _editorHudShell);
+                        return true;
+                    case MouseButton.WheelUp:
+                    case MouseButton.WheelDown:
+                        return true;
+                }
+                return false;
+            }
 
             switch (mb.ButtonIndex)
             {
@@ -9218,6 +9270,14 @@ public sealed partial class NetGame : Node3D
         {
             if (_editorHudShell is { IsRadiantActive: true } && _editorHudShell.HandleRadiantKey(key, _editor))
                 return true;
+
+            // (K4) Shift+R in Blocks flips top/bottom slab or inverted orientation.
+            if (_editorHudShell is { IsBlocksActive: true }
+                && key.Keycode == Key.R && key.ShiftPressed && !key.CtrlPressed && !key.AltPressed)
+            {
+                Menu.MenuState.Interp?.ExecuteLine("editor_block_rotate flip");
+                return true;
+            }
 
             switch (key.Keycode)
             {
@@ -10903,6 +10963,7 @@ public sealed partial class NetGame : Node3D
         Vmap.EditorBinds.RegisterCommands(interp);
         Editor.Hud.EditorHudShell.RegisterCommands(interp, () => _editorHudShell);
         Vmap.EditorController.RegisterToolCommands(interp, () => _editor, RefreshEditorWorld, () => _editorHudShell);
+        Vmap.EditorController.RegisterBlocksCommands(interp, () => _editor, RefreshEditorWorld, () => _editorHudShell);
         interp.RegisterCommand("editor_player_ghost", CmdEditorPlayerGhost);
         interp.RegisterCommand("editor_reach_overlay", CmdEditorReachOverlay);
 

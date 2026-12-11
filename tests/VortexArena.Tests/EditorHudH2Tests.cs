@@ -30,8 +30,9 @@ public class EditorHudH2Tests
 
         Assert.Equal(5, EditorWorkspaceInfo.Descriptors.Count);
         Assert.Equal("cl_editor_workspace_default", EditorWorkspaceInfo.CvarDefaultWorkspace);
-        Assert.Equal("fly", EditorWorkspaceInfo.DefaultWorkspaceValue);
-        Assert.Equal(EditorWorkspace.Fly, EditorWorkspaceInfo.DefaultWorkspace);
+        // Decision O4-B: editor opens in Blocks by default once Blocks (Phase 3 K1-K8) ships.
+        Assert.Equal("blocks", EditorWorkspaceInfo.DefaultWorkspaceValue);
+        Assert.Equal(EditorWorkspace.Blocks, EditorWorkspaceInfo.DefaultWorkspace);
     }
 
     [Theory]

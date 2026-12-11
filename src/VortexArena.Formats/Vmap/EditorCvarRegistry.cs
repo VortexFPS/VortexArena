@@ -363,8 +363,8 @@ public static class EditorCvarRegistry
             DefaultValue: EditorWorkspaceInfo.DefaultWorkspaceValue,
             Choices: new[]
             {
-                new EditorCvarChoice("Fly", "fly"),
                 new EditorCvarChoice("Blocks", "blocks"),
+                new EditorCvarChoice("Fly", "fly"),
                 new EditorCvarChoice("Radiant", "radiant"),
                 new EditorCvarChoice("Decorate", "decorate"),
             }),
@@ -999,7 +999,7 @@ public static class EditorCvarRegistry
             Help: "How many blocks away from the camera you can place, pick, fill, or break blocks.",
             Page: EditorSettingsPage.Blocks,
             ControlKind: EditorCvarControlKind.IntStepper,
-            DefaultValue: "8",
+            DefaultValue: "16",
             Min: 2f,
             Max: 32f,
             Step: 1f),

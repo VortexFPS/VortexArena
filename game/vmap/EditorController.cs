@@ -702,6 +702,13 @@ public sealed partial class EditorController : Node3D
             return;
         }
 
+        if (_blocksWorkspaceActive)
+        {
+            Hover = VmapPickResult.Miss;
+            UpdateBlocksAim();
+            return;
+        }
+
         // The hover is frozen mid-drag: the crosshair is parked on the grabbed feature, and re-picking would
         // let the highlight wander onto whatever the ghost happens to overlap.
         // Before the hover: the pick honours the visibility map, so solving it against this frame's answers

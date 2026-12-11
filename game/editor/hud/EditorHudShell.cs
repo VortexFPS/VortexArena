@@ -34,6 +34,12 @@ public sealed partial class EditorHudShell : CanvasLayer
     /// <summary>Cvar: uniform scale multiplier for the editor Control HUD (0.75–1.75, default 1).</summary>
     public const string CvarHudScale = "cl_editor_hud_scale";
 
+    /// <summary>Cvar: show the 1-line tool description callout beside the active tool on the rail (default 1).</summary>
+    public const string CvarRailDesc = "cl_editor_rail_desc";
+
+    /// <summary>Cvar: show bot navigation links while working with the Waypoint tool (default 1).</summary>
+    public const string CvarWaypointLinks = "cl_editor_waypoint_links";
+
     private readonly List<EditorHudPanel> _panels = new();
     private readonly HashSet<EditorWorkspace> _loadedWorkspaces = new()
     {
@@ -133,6 +139,15 @@ public sealed partial class EditorHudShell : CanvasLayer
     /// <summary>All registered <see cref="EditorHudPanel"/> instances hosted in this shell.</summary>
     public IReadOnlyList<EditorHudPanel> Panels => _panels;
 
+    /// <summary>Vertical left-docked tool rail panel (backlog H3).</summary>
+    public EditorToolRail? ToolRail { get; private set; }
+
+    /// <summary>Horizontal contextual option bar panel docked below the top bar (backlog H3).</summary>
+    public EditorOptionBar? OptionBar { get; private set; }
+
+    /// <summary>Callback wired by the host to clear placed measurement points for <c>editor_measure clear</c>.</summary>
+    public Action? ClearMeasureCallback { get; set; }
+
     /// <summary>Current clamped editor HUD scale (<see cref="CvarHudScale"/>).</summary>
     public float HudScale => _hudScale;
 
@@ -162,6 +177,8 @@ public sealed partial class EditorHudShell : CanvasLayer
         cvars.Register(CvarHudScale, "1", CvarFlags.Save);
         // O4-B: flips to "blocks" once K1-K4 ship
         cvars.Register(EditorWorkspaceInfo.CvarDefaultWorkspace, EditorWorkspaceInfo.DefaultWorkspaceValue, CvarFlags.Save);
+        cvars.Register(CvarRailDesc, "1", CvarFlags.Save);
+        cvars.Register(CvarWaypointLinks, "1", CvarFlags.Save);
     }
 
     /// <summary>
@@ -230,6 +247,26 @@ public sealed partial class EditorHudShell : CanvasLayer
             }
 
             shell.SetWorkspace(target);
+        });
+
+        interp.RegisterCommand("editor_measure", argv =>
+        {
+            EditorHudShell? shell = shellResolver();
+            if (shell is null || !shell.IsEditorSession || !shell.IsEditing)
+            {
+                Log.Info("editor_measure: available only while free-flying in the map editor");
+                return;
+            }
+
+            string verb = argv.Count > 1 ? argv[1].ToLowerInvariant() : "clear";
+            if (verb is "clear" or "reset" or "cancel")
+            {
+                shell.ClearMeasureCallback?.Invoke();
+                Log.Info("editor: cleared measure points");
+                return;
+            }
+
+            Log.Help("usage: editor_measure clear");
         });
     }
 
@@ -475,6 +512,16 @@ public sealed partial class EditorHudShell : CanvasLayer
     /// <summary>Alias for <see cref="SyncHudData"/> used by <c>NetGame</c>'s per-frame editor sync loop.</summary>
     public void SyncBarData(in EditorStatusSnapshot snapshot) => SyncHudData(in snapshot);
 
+    /// <summary>
+    /// Incrementally feed active tool, mode, and contextual tool settings into the H3 Tool Rail and Option Bar.
+    /// Zero work on steady frames when <paramref name="state"/> is unchanged.
+    /// </summary>
+    public void SyncToolState(in EditorToolHudSnapshot state)
+    {
+        EnsureBuilt();
+        ToolRail?.Sync(state.ActiveTool, state.ShowRailDescription);
+        OptionBar?.Sync(in state);
+    }
     /// <summary>Route the cursor-mode key (<c>Tab</c>) into <see cref="Cursor"/> while editing.</summary>
     public bool HandleTabKey(bool pressed)
     {
@@ -561,6 +608,7 @@ public sealed partial class EditorHudShell : CanvasLayer
 
         BuildDockedBars();
         BuildCursorBanner();
+        BuildToolPanels();
         BuildToast();
     }
 
@@ -587,6 +635,22 @@ public sealed partial class EditorHudShell : CanvasLayer
             _commandSink(EditorWorkspaceInfo.Command(workspace));
         else
             SetWorkspace(workspace);
+    }
+
+    private void BuildToolPanels()
+    {
+        OptionBar = new EditorOptionBar(DispatchCommand) { Name = "EditorOptionBar" };
+        AddPanel(OptionBar);
+
+        ToolRail = new EditorToolRail(DispatchCommand) { Name = "EditorToolRail" };
+        AddPanel(ToolRail);
+        AddPanel(ToolRail.DescriptionPanel);
+    }
+
+    private void DispatchCommand(string command)
+    {
+        if (!string.IsNullOrWhiteSpace(command))
+            CommandSink?.Invoke(command);
     }
 
     private void BuildCursorBanner()

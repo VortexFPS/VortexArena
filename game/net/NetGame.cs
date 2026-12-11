@@ -7553,10 +7553,10 @@ public sealed partial class NetGame : Node3D
             Vmap.EditorLighting.SuppressSceneSun(this, true);
         }
 
-        if (_fullHud.GetPanel<VortexArena.Game.Hud.EditorDialogPanel>() is { } editorDialog)
+        if (_editorHudShell is not null && GodotObject.IsInstanceValid(_editorHudShell))
         {
+            Editor.Hud.EditorBrowserDialog editorDialog = _editorHudShell.BrowserDialog;
             editorDialog.IsEditorSession = IsEditorGametype;
-            editorDialog.CommandSink ??= line => Menu.MenuState.Interp?.ExecuteLine(line);
             editorDialog.Thumbnails ??= EditorThumbnails();
 
             // Leaving EDIT must not strand a modal dialog holding the cursor, same as the context menu.
@@ -12446,8 +12446,8 @@ public sealed partial class NetGame : Node3D
     //  (E8) Editor dialogs — the entity palette, the key inspector, the shader browser
     // =============================================================================================
 
-    private Hud.EditorDialogPanel? EditorDialog
-        => _fullHud?.GetPanel<Hud.EditorDialogPanel>();
+    private Editor.Hud.EditorBrowserDialog? EditorDialog
+        => _editorHudShell?.BrowserDialog;
 
     /// <summary>
     /// The entity CREATE palette: every placeable class from the game's own <c>entities.ent</c>, grouped by
@@ -12465,14 +12465,14 @@ public sealed partial class NetGame : Node3D
             return;
         }
 
-        var rows = new List<Hud.EditorDialogPanel.DialogRow>();
+        var rows = new List<Editor.Hud.EditorBrowserDialog.DialogRow>();
         foreach (string category in defs.Categories())
         {
             // Lights have their own tool now (backlog T2). Leaving them here as well would undo the split the
             // moment a mapper reached for the palette, which is the one place they were hardest to find.
             if (category == "light")
             {
-                rows.Add(new Hud.EditorDialogPanel.DialogRow
+                rows.Add(new Editor.Hud.EditorBrowserDialog.DialogRow
                 {
                     Label = "light",
                     Group = "light",
@@ -12485,7 +12485,7 @@ public sealed partial class NetGame : Node3D
 
             foreach (VortexArena.Formats.Vmap.EntityClassDef d in defs.InCategory(category))
             {
-                rows.Add(new Hud.EditorDialogPanel.DialogRow
+                rows.Add(new Editor.Hud.EditorBrowserDialog.DialogRow
                 {
                     Label = d.Name,
                     Group = category,
@@ -12502,7 +12502,7 @@ public sealed partial class NetGame : Node3D
             }
         }
 
-        dialog.Open(Hud.EditorDialogPanel.DialogKind.Browser, "Place entity", rows,
+        dialog.OpenBrowser("Place entity", rows,
             "arrows move · Enter places at the crosshair · type to filter · Esc closes");
     }
 
@@ -12531,14 +12531,14 @@ public sealed partial class NetGame : Node3D
         VortexArena.Formats.Vmap.EntityClassDef def = ed.Defs?.GetOrPlaceholder(ent.ClassName)
             ?? new VortexArena.Formats.Vmap.EntityClassDef { Name = ent.ClassName };
 
-        var rows = new List<Hud.EditorDialogPanel.DialogRow>();
+        var rows = new List<Editor.Hud.EditorBrowserDialog.DialogRow>();
 
         foreach (KeyValuePair<string, string> kv in ent.Fields)
         {
             // classname is shown but not editable here: retyping it turns the entity into something else, and
             // that is a decision for the palette rather than a slip of the keyboard in a key list.
             bool locked = kv.Key.Equals("classname", StringComparison.OrdinalIgnoreCase);
-            rows.Add(new Hud.EditorDialogPanel.DialogRow
+            rows.Add(new Editor.Hud.EditorBrowserDialog.DialogRow
             {
                 Label = kv.Key,
                 Value = kv.Value,
@@ -12553,7 +12553,7 @@ public sealed partial class NetGame : Node3D
         {
             if (ent.Fields.ContainsKey(k.Key))
                 continue;
-            rows.Add(new Hud.EditorDialogPanel.DialogRow
+            rows.Add(new Editor.Hud.EditorBrowserDialog.DialogRow
             {
                 Label = k.Key,
                 Value = "",
@@ -12569,7 +12569,7 @@ public sealed partial class NetGame : Node3D
             // Shown as ON/OFF and confirmed to TOGGLE. The row used to read "bit 4" beside a field you typed
             // the whole spawnflags number into — which needed the mapper to know that entities.ent's bit= is
             // an index, work out 1<<4, and OR it into whatever was already set. All three are the editor's job.
-            rows.Add(new Hud.EditorDialogPanel.DialogRow
+            rows.Add(new Editor.Hud.EditorBrowserDialog.DialogRow
             {
                 Label = flag.Name,
                 Value = (SpawnflagsOf(ent) & flag.Value) != 0 ? "on" : "off",
@@ -12579,7 +12579,7 @@ public sealed partial class NetGame : Node3D
             });
         }
 
-        dialog.Open(Hud.EditorDialogPanel.DialogKind.Properties,
+        dialog.OpenProperties(
             $"{ent.ClassName} #{ent.Id}", rows,
             "Enter edits · type the value · empty clears the key · Esc closes");
     }
@@ -12620,8 +12620,8 @@ public sealed partial class NetGame : Node3D
             => float.TryParse(Key(k), System.Globalization.NumberStyles.Float,
                 System.Globalization.CultureInfo.InvariantCulture, out float v) ? v : fallback;
 
-        var rows = new List<Hud.EditorDialogPanel.DialogRow>();
-        void Row(string group, string key, string detail) => rows.Add(new Hud.EditorDialogPanel.DialogRow
+        var rows = new List<Editor.Hud.EditorBrowserDialog.DialogRow>();
+        void Row(string group, string key, string detail) => rows.Add(new Editor.Hud.EditorBrowserDialog.DialogRow
         {
             Label = key,
             Value = Key(key),
@@ -12642,7 +12642,7 @@ public sealed partial class NetGame : Node3D
             Row("not read by the editor bake", k, $"{HelpFor(def, k)} — not read by the editor bake yet");
 
         foreach (VortexArena.Formats.Vmap.EntityFlagDef flag in def.Flags)
-            rows.Add(new Hud.EditorDialogPanel.DialogRow
+            rows.Add(new Editor.Hud.EditorBrowserDialog.DialogRow
             {
                 Label = flag.Name,
                 // 1 << Bit, because entities.ent's bit= is an INDEX. The value is what lands in spawnflags.
@@ -12654,7 +12654,7 @@ public sealed partial class NetGame : Node3D
 
         float intensity = KeyF("light", 300f);
         float range = Vmap.EditorLighting.RangeForIntensity(intensity, ed.LightRangeScale);
-        rows.Add(new Hud.EditorDialogPanel.DialogRow
+        rows.Add(new Editor.Hud.EditorBrowserDialog.DialogRow
         {
             Label = "range",
             Value = $"{range:0}u",
@@ -12673,7 +12673,7 @@ public sealed partial class NetGame : Node3D
                         + $" at {distance:0}u";
                     break;
                 }
-        rows.Add(new Hud.EditorDialogPanel.DialogRow
+        rows.Add(new Editor.Hud.EditorBrowserDialog.DialogRow
         {
             Label = "spot cone",
             Value = cone,
@@ -12681,7 +12681,7 @@ public sealed partial class NetGame : Node3D
             Detail = "half-angle of the cone, from radius and the distance to the target",
         });
 
-        dialog.Open(Hud.EditorDialogPanel.DialogKind.Properties,
+        dialog.OpenProperties(
             $"{ent.ClassName} #{ent.Id}" + (ids.Count > 1 ? $" (+{ids.Count - 1} more selected)" : ""),
             rows,
             "Enter edits · the real-time rig follows immediately · editor_rebake re-traces the shadows · Esc closes");
@@ -12714,7 +12714,7 @@ public sealed partial class NetGame : Node3D
         if (EditorDialog is not { } dialog || _assets is null)
             return;
 
-        var rows = new List<Hud.EditorDialogPanel.DialogRow>();
+        var rows = new List<Editor.Hud.EditorBrowserDialog.DialogRow>();
         foreach (string name in _assets.Assets.ShaderNames())
         {
             // Tool shaders are compiler scaffolding rather than surfaces a mapper picks, and they would
@@ -12722,7 +12722,7 @@ public sealed partial class NetGame : Node3D
             if (VortexArena.Formats.Vmap.VmapBrush.IsToolMaterial(name))
                 continue;
 
-            rows.Add(new Hud.EditorDialogPanel.DialogRow
+            rows.Add(new Editor.Hud.EditorBrowserDialog.DialogRow
             {
                 Label = name,
                 Group = GroupOfShader(name),
@@ -12743,12 +12743,16 @@ public sealed partial class NetGame : Node3D
         bool thumbs = Menu.MenuState.Cvars is not { } cv
             || CvarOr(cv, Vmap.EditorController.CvarThumbnails, 1f) != 0f;
 
-        dialog.Open(
-            thumbs ? Hud.EditorDialogPanel.DialogKind.Gallery : Hud.EditorDialogPanel.DialogKind.Browser,
-            "Shaders", rows,
-            thumbs
-                ? "arrows move · Enter applies to the selection or the aimed face · type to search · Esc closes"
-                : "arrows move · Enter applies to the selection or the aimed face · type to filter · Esc closes");
+        if (thumbs)
+        {
+            dialog.OpenGallery("Shaders", rows,
+                "arrows move · Enter applies to the selection or the aimed face · type to search · Esc closes");
+        }
+        else
+        {
+            dialog.OpenBrowser("Shaders", rows,
+                "arrows move · Enter applies to the selection or the aimed face · type to filter · Esc closes");
+        }
     }
 
     /// <summary>
@@ -12775,12 +12779,12 @@ public sealed partial class NetGame : Node3D
             cont = b.Faces[targets[0].FaceIndex].ContentFlags;
         }
 
-        var rows = new List<Hud.EditorDialogPanel.DialogRow>();
+        var rows = new List<Editor.Hud.EditorBrowserDialog.DialogRow>();
 
         void Flag(string name, string group, int bit, bool content, string help)
         {
             bool on = ((content ? cont : surf) & bit) != 0;
-            rows.Add(new Hud.EditorDialogPanel.DialogRow
+            rows.Add(new Editor.Hud.EditorBrowserDialog.DialogRow
             {
                 Label = name,
                 Group = group,
@@ -12802,7 +12806,7 @@ public sealed partial class NetGame : Node3D
         Flag("trigger", "content", 0x40000000, true, "A trigger volume rather than a solid.");
         Flag("water", "content", 0x00000020, true, "Swimmable volume.");
 
-        dialog.Open(Hud.EditorDialogPanel.DialogKind.Properties,
+        dialog.OpenProperties(
             $"Surface flags \u2014 {targets.Count} face(s)", rows,
             "Enter toggles the flag on every target face \u00b7 Esc closes");
     }
@@ -12927,12 +12931,12 @@ public sealed partial class NetGame : Node3D
         if (EditorDialog is not { } dialog)
             return;
 
-        var rows = new List<Hud.EditorDialogPanel.DialogRow>();
+        var rows = new List<Editor.Hud.EditorBrowserDialog.DialogRow>();
         foreach (VortexArena.Formats.Vmap.PatchPrimitive kind in
                  Enum.GetValues<VortexArena.Formats.Vmap.PatchPrimitive>())
         {
             (int w, int h) = VortexArena.Formats.Vmap.VmapPatchPrimitives.DimensionsOf(kind);
-            rows.Add(new Hud.EditorDialogPanel.DialogRow
+            rows.Add(new Editor.Hud.EditorBrowserDialog.DialogRow
             {
                 Label = kind.ToString(),
                 Value = $"{w}x{h}",
@@ -12941,7 +12945,7 @@ public sealed partial class NetGame : Node3D
             });
         }
 
-        dialog.Open(Hud.EditorDialogPanel.DialogKind.Browser, "Create patch", rows,
+        dialog.OpenBrowser("Create patch", rows,
             "built inside the selected brush's bounds, or a grid-sized box at the crosshair");
     }
 
@@ -12957,11 +12961,11 @@ public sealed partial class NetGame : Node3D
             return;
         }
 
-        var rows = new List<Hud.EditorDialogPanel.DialogRow>();
+        var rows = new List<Editor.Hud.EditorBrowserDialog.DialogRow>();
         foreach (VortexArena.Formats.Vmap.PatchOperation op in
                  Enum.GetValues<VortexArena.Formats.Vmap.PatchOperation>())
         {
-            rows.Add(new Hud.EditorDialogPanel.DialogRow
+            rows.Add(new Editor.Hud.EditorBrowserDialog.DialogRow
             {
                 Label = VortexArena.Formats.Vmap.VmapPatchEdit.Label(op),
                 Detail = VortexArena.Formats.Vmap.VmapPatchEdit.Describe(op),
@@ -12972,7 +12976,7 @@ public sealed partial class NetGame : Node3D
         string what = ed.Document?.FindPatch(ed.SelectedPatchIds()[0]) is { } p
             ? $"Patch #{p.Id}  ({p.Width}x{p.Height})"
             : "Patch";
-        dialog.Open(Hud.EditorDialogPanel.DialogKind.Browser, what, rows);
+        dialog.OpenBrowser(what, rows);
     }
 
     /// <summary>
@@ -13786,9 +13790,9 @@ public sealed partial class NetGame : Node3D
     private bool EditorMenuOpen
         => _editorHudShell is { ContextMenu.IsOpen: true };
 
-    /// <summary>True while an editor dialog is up. Modal for the same reason: it owns the keyboard.</summary>
+    /// <summary>True while an editor browser/properties/gallery dialog is up. Modal for the same reason: it owns the keyboard.</summary>
     private bool EditorDialogOpen
-        => _fullHud?.GetPanel<VortexArena.Game.Hud.EditorDialogPanel>() is { IsOpen: true };
+        => _editorHudShell is { BrowserDialog.IsOpen: true };
 
     /// <summary>Whether gameplay owns keyboard/mouse input this frame — false whenever a UI owner has it (the DP
     /// key_dest states): the pause/auto-pause, the console, the messagemode chat prompt (key_dest = message:

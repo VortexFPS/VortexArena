@@ -154,6 +154,7 @@ public static class EditorKeyPresets
         new("editor_grid_snap_size -", "Halve grid step", "Grid & View", "Step the alignment grid down one power of two.", EditorIconId.ActionGrid),
         new("editor_grid_snap_size +", "Double grid step", "Grid & View", "Step the alignment grid up one power of two.", EditorIconId.ActionGrid),
         new("editor_ortho", "Toggle flat ortho view", "Grid & View", "Switch between 3D perspective and flat ortho view.", EditorIconId.WorkspaceRadiant),
+        new("editor_ortho_axis", "Cycle flat ortho view", "Grid & View", "Cycle the orthographic flat view between Top (XY), Front (XZ), and Side (YZ).", EditorIconId.WorkspaceRadiant),
         new("editor_show_bsp", "Compare original BSP", "Grid & View", "Toggle the original compiled BSP view.", EditorIconId.ToolNone),
         new("editor_hide", "Hide selected", "Grid & View", "Temporarily hide the current selection.", EditorIconId.ActionHide),
         new("editor_hide show", "Show all hidden", "Grid & View", "Unhide all hidden brushes and groups.", EditorIconId.ActionShowAll),
@@ -240,6 +241,13 @@ public static class EditorKeyPresets
 
         if (trimmed.StartsWith("editor_block_slot ", StringComparison.OrdinalIgnoreCase))
             return $"Block hotbar slot {trimmed["editor_block_slot ".Length..].Trim()}";
+
+        if (trimmed.StartsWith("editor_grid_snap_size ", StringComparison.OrdinalIgnoreCase))
+        {
+            string arg = trimmed["editor_grid_snap_size ".Length..].Trim();
+            if (arg is not ("+" or "-"))
+                return $"Grid size {arg}u";
+        }
 
         return trimmed;
     }
@@ -358,6 +366,68 @@ public static class EditorKeyPresets
         return all.TryGetValue(workspace, out Dictionary<string, string>? layer)
             ? layer
             : new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    /// Resolve which key layout preset effectively governs <paramref name="workspace"/>.
+    /// Entering <see cref="EditorWorkspace.Radiant"/> always activates <see cref="EditorKeyPreset.NetRadiantClassic"/>
+    /// semantics while preserving any user overrides recorded for that workspace (backlog R7).
+    /// </summary>
+    public static EditorKeyPreset EffectivePresetForWorkspace(EditorWorkspace workspace, EditorKeyPreset globalPreset)
+        => workspace == EditorWorkspace.Radiant
+            ? EditorKeyPreset.NetRadiantClassic
+            : globalPreset;
+
+    /// <summary>
+    /// Ensure <see cref="EditorWorkspace.Radiant"/> carries the complete <see cref="EditorKeyPreset.NetRadiantClassic"/>
+    /// binding set while respecting every user override (custom rebinds and explicit unbinds stored as empty/null).
+    /// Returns the merged layer for <see cref="EditorWorkspace.Radiant"/>.
+    /// </summary>
+    public static Dictionary<string, string> ActivateRadiantPresetPreservingOverrides(
+        IDictionary<EditorWorkspace, Dictionary<string, string>> layers,
+        IReadOnlyDictionary<string, string?>? userOverrides = null)
+    {
+        ArgumentNullException.ThrowIfNull(layers);
+
+        Dictionary<string, string> merged = BuildRadiantClassicLayer();
+
+        // Preserve any non-default bindings already present in the Radiant layer if no explicit override map was passed.
+        if (userOverrides is not null && userOverrides.Count > 0)
+        {
+            foreach ((string rawKey, string? overrideCmd) in userOverrides)
+            {
+                string nk = NormalizeKey(rawKey);
+                if (nk.Length == 0)
+                    continue;
+
+                if (string.IsNullOrWhiteSpace(overrideCmd))
+                {
+                    merged.Remove(nk);
+                }
+                else
+                {
+                    string trimmed = overrideCmd.Trim();
+                    // Avoid silently leaving the same command duplicated on its default key when the user moved it.
+                    string? defaultKey = FindKeyForCommand(merged, trimmed, excludeKey: nk);
+                    if (!string.IsNullOrEmpty(defaultKey) && !userOverrides.ContainsKey(defaultKey))
+                        merged.Remove(defaultKey);
+                    merged[nk] = trimmed;
+                }
+            }
+        }
+        else if (layers.TryGetValue(EditorWorkspace.Radiant, out Dictionary<string, string>? existing) && existing is not null)
+        {
+            // Keep existing keys intact and only backfill missing classic defaults that do not collide with user choices.
+            foreach ((string rawKey, string rawCmd) in existing)
+            {
+                string nk = NormalizeKey(rawKey);
+                if (nk.Length > 0 && !string.IsNullOrWhiteSpace(rawCmd))
+                    merged[nk] = rawCmd.Trim();
+            }
+        }
+
+        layers[EditorWorkspace.Radiant] = merged;
+        return merged;
     }
 
     /// <summary>
@@ -663,7 +733,7 @@ public static class EditorKeyPresets
     private static Dictionary<string, string> BuildRadiantClassicLayer()
     {
         var map = CreateShellLayer();
-        // Overhaul plan §7 NetRadiant classic keys
+        // Overhaul plan §7 & R7 NetRadiant classic keys
         map["w"] = "editor_mode Move";
         map["r"] = "editor_mode Rotate";
         map["q"] = "editor_mode Scale";
@@ -672,6 +742,8 @@ public static class EditorKeyPresets
         map["v"] = "editor_tool Vertex";
         map["e"] = "editor_tool Edge";
         map["f"] = "editor_tool Face";
+        map["shift+lmb"] = "editor_tool Select";
+        map["ctrl+tab"] = "editor_ortho_axis";
         map["space"] = "editor_select duplicate";
         map["backspace"] = "editor_select delete";
         map["escape"] = "editor_select deselect";
@@ -680,6 +752,16 @@ public static class EditorKeyPresets
         map["shift+h"] = "editor_hide show";
         map["["] = "editor_grid_snap_size -";
         map["]"] = "editor_grid_snap_size +";
+        // Classic NetRadiant power-of-two grid sizes on digits 1-9 (1u through 256u).
+        map["1"] = "editor_grid_snap_size 1";
+        map["2"] = "editor_grid_snap_size 2";
+        map["3"] = "editor_grid_snap_size 4";
+        map["4"] = "editor_grid_snap_size 8";
+        map["5"] = "editor_grid_snap_size 16";
+        map["6"] = "editor_grid_snap_size 32";
+        map["7"] = "editor_grid_snap_size 64";
+        map["8"] = "editor_grid_snap_size 128";
+        map["9"] = "editor_grid_snap_size 256";
         map["s"] = "editor_shader";
         map["n"] = "editor_entity";
         map["t"] = "editor_shader browse";

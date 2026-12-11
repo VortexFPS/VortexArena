@@ -24,6 +24,7 @@ public static class EditorBinds
     private static EditorKeyPreset _activePreset = EditorKeyPreset.Vortex;
     private static Dictionary<EditorWorkspace, Dictionary<string, string>> _layers =
         EditorKeyPresets.BuildLayers(EditorKeyPreset.Vortex);
+    private static readonly Dictionary<EditorWorkspace, Dictionary<string, string?>> _userOverrides = new();
 
     /// <summary>Raised whenever any editor binding, active workspace, or preset changes, so live HUD keycaps refresh immediately.</summary>
     public static event Action? Changed;
@@ -33,7 +34,8 @@ public static class EditorBinds
     /// <summary>
     /// Workspace whose bind layer is consulted by <see cref="Command"/>, <see cref="KeyLabel"/>,
     /// <see cref="Set"/>, and <see cref="All"/>. Changing it fires <see cref="Changed"/> so live HUD
-    /// keycaps immediately reflect the active workspace's shortcuts.
+    /// keycaps immediately reflect the active workspace's shortcuts. Entering <see cref="EditorWorkspace.Radiant"/>
+    /// activates <see cref="EditorKeyPreset.NetRadiantClassic"/> automatically while preserving user overrides (R7).
     /// </summary>
     public static EditorWorkspace ActiveWorkspace
     {
@@ -43,18 +45,32 @@ public static class EditorBinds
             if (_activeWorkspace == value)
                 return;
             _activeWorkspace = value;
+            if (value == EditorWorkspace.Radiant)
+            {
+                _userOverrides.TryGetValue(EditorWorkspace.Radiant, out Dictionary<string, string?>? overrides);
+                EditorKeyPresets.ActivateRadiantPresetPreservingOverrides(_layers, overrides);
+            }
             Changed?.Invoke();
         }
     }
 
-    /// <summary>Currently active key layout preset.</summary>
+    /// <summary>Currently active global key layout preset.</summary>
     public static EditorKeyPreset ActivePreset => _activePreset;
+
+    /// <summary>Effective key preset for <see cref="ActiveWorkspace"/> (NetRadiant classic inside Radiant).</summary>
+    public static EditorKeyPreset EffectivePreset
+        => EditorKeyPresets.EffectivePresetForWorkspace(_activeWorkspace, _activePreset);
+
+    /// <summary>True when the user has customized at least one binding in <paramref name="workspace"/>.</summary>
+    public static bool HasWorkspaceOverrides(EditorWorkspace workspace)
+        => _userOverrides.TryGetValue(workspace, out Dictionary<string, string?>? ov) && ov.Count > 0;
 
     /// <summary>Restore the shipped <see cref="EditorKeyPreset.Vortex"/> layout across all workspaces.</summary>
     public static void Reset()
     {
         _activePreset = EditorKeyPreset.Vortex;
         _layers = EditorKeyPresets.BuildLayers(_activePreset);
+        _userOverrides.Clear();
         Changed?.Invoke();
     }
 
@@ -63,6 +79,7 @@ public static class EditorBinds
     {
         _activePreset = preset;
         _layers = EditorKeyPresets.BuildLayers(preset);
+        _userOverrides.Clear();
         Changed?.Invoke();
     }
 
@@ -70,6 +87,7 @@ public static class EditorBinds
     public static void ResetWorkspace(EditorWorkspace workspace)
     {
         _layers[workspace] = EditorKeyPresets.BuildWorkspaceLayer(_activePreset, workspace);
+        _userOverrides.Remove(workspace);
         Changed?.Invoke();
     }
 
@@ -131,9 +149,16 @@ public static class EditorBinds
 
         Dictionary<string, string> table = EnsureWorkspaceTable(_activeWorkspace);
         if (string.IsNullOrWhiteSpace(command))
+        {
             table.Remove(norm);
+            RecordUserOverride(_activeWorkspace, norm, null);
+        }
         else
-            table[norm] = command.Trim();
+        {
+            string trimmed = command.Trim();
+            table[norm] = trimmed;
+            RecordUserOverride(_activeWorkspace, norm, trimmed);
+        }
         Changed?.Invoke();
     }
 
@@ -155,7 +180,10 @@ public static class EditorBinds
             cmd,
             EditorBindConflictResolution.Replace);
         if (result.Applied)
+        {
+            RecordRebindOverrides(result);
             Changed?.Invoke();
+        }
         return result;
     }
 
@@ -176,7 +204,10 @@ public static class EditorBinds
             cmd,
             resolution);
         if (result.Applied)
+        {
+            RecordRebindOverrides(result);
             Changed?.Invoke();
+        }
         return result;
     }
 
@@ -201,7 +232,10 @@ public static class EditorBinds
             return false;
 
         for (int i = 0; i < toRemove.Count; i++)
+        {
             table.Remove(toRemove[i]);
+            RecordUserOverride(workspace, toRemove[i], null);
+        }
         Changed?.Invoke();
         return true;
     }
@@ -251,6 +285,26 @@ public static class EditorBinds
         }
 
         _layers = next;
+        _userOverrides.Clear();
+        Dictionary<EditorWorkspace, Dictionary<string, string>> defaults = EditorKeyPresets.BuildLayers(_activePreset);
+        foreach ((EditorWorkspace ws, Dictionary<string, string> layer) in next)
+        {
+            if (!defaults.TryGetValue(ws, out Dictionary<string, string>? defLayer))
+                continue;
+            foreach ((string k, string v) in layer)
+            {
+                if (!defLayer.TryGetValue(k, out string? defV)
+                    || !string.Equals(defV, v, StringComparison.OrdinalIgnoreCase))
+                {
+                    RecordUserOverride(ws, k, v);
+                }
+            }
+            foreach (string defK in defLayer.Keys)
+            {
+                if (!layer.ContainsKey(defK))
+                    RecordUserOverride(ws, defK, null);
+            }
+        }
         Changed?.Invoke();
     }
 
@@ -363,5 +417,26 @@ public static class EditorBinds
             _layers[workspace] = table;
         }
         return table;
+    }
+
+    private static void RecordUserOverride(EditorWorkspace workspace, string normalizedKey, string? command)
+    {
+        if (string.IsNullOrWhiteSpace(normalizedKey))
+            return;
+        if (!_userOverrides.TryGetValue(workspace, out Dictionary<string, string?>? map))
+        {
+            map = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
+            _userOverrides[workspace] = map;
+        }
+        map[normalizedKey] = string.IsNullOrWhiteSpace(command) ? null : command.Trim();
+    }
+
+    private static void RecordRebindOverrides(EditorRebindResult result)
+    {
+        if (result.Key.Length > 0)
+            RecordUserOverride(result.Workspace, result.Key, string.IsNullOrWhiteSpace(result.Command) ? null : result.Command);
+
+        if (!string.IsNullOrEmpty(result.DisplacedMovedToKey) && !string.IsNullOrEmpty(result.DisplacedCommand))
+            RecordUserOverride(result.Workspace, result.DisplacedMovedToKey, result.DisplacedCommand);
     }
 }

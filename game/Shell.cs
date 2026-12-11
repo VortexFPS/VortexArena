@@ -468,7 +468,7 @@ public partial class Shell : Node
         // --- the front-end menu, on a CanvasLayer above any 3D match ---
         _menuLayer = new CanvasLayer { Name = "MenuLayer", Layer = 10 };
         AddChild(_menuLayer);
-        _menu = new MenuRoot();
+        _menu = new MenuRoot { InMatch = () => MatchRunning };
         _menu.ResumeRequested += Resume;
         _menu.DisconnectRequested += ReturnToMainMenu;
         _menuLayer.AddChild(_menu); // MenuRoot._Ready shows the main menu

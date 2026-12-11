@@ -12765,7 +12765,7 @@ public sealed partial class NetGame : Node3D
             return true; // infinite-ammo weapon (e.g. blaster)
         var p = LocalServerPlayer ?? _hudMirror;
         if (p is null)
-            return true;
+            return _isListenServer;
         // Unlimited ammo (QC IT_UNLIMITED_AMMO — g_weaponarena / give unlimited_ammo): the numeric count can be 0
         // yet firing is allowed, so gate on the flag first (same check as Inventory.cs HasWeapon's ammo arm).
         // Without this the weapon-arena Devastator had ammo=False, which silently killed ALL fire prediction —
@@ -12775,7 +12775,8 @@ public sealed partial class NetGame : Node3D
         float clipLoad = LocalServerPlayer is not null
             ? p.WeaponState(new WeaponSlot(0)).ClipLoad
             : _client.LocalWeaponRings.ClipLoad;
-        return clipLoad > 0f || VortexArena.Common.Gameplay.Resources.GetResource(p, w.AmmoType) > 0f;
+        float minAmmo = w is VortexArena.Common.Gameplay.Shotgun sg ? MathF.Max(0.0001f, sg.Primary.Ammo) : 0.0001f;
+        return clipLoad >= minAmmo || VortexArena.Common.Gameplay.Resources.GetResource(p, w.AmmoType) >= minAmmo;
     }
 
 #if VA_BOTPLAYER

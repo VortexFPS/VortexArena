@@ -35,7 +35,13 @@ public partial class EditorHudPanel : PanelContainer
 
     public EditorHudPanel()
     {
-        _outer = new VBoxContainer { Name = "Outer", MouseFilter = MouseFilterEnum.Ignore };
+        _outer = new VBoxContainer
+        {
+            Name = "Outer",
+            MouseFilter = MouseFilterEnum.Ignore,
+            SizeFlagsHorizontal = SizeFlags.ExpandFill,
+            SizeFlagsVertical = SizeFlags.ExpandFill,
+        };
         _outer.AddThemeConstantOverride(EditorHudStyle.PropSeparation, 0);
         AddChild(_outer);
 
@@ -69,10 +75,22 @@ public partial class EditorHudPanel : PanelContainer
         _headerRow.AddChild(_closeButton);
 
         // Body content container
-        _bodyMargin = new MarginContainer { Name = "BodyMargin", MouseFilter = MouseFilterEnum.Ignore };
+        _bodyMargin = new MarginContainer
+        {
+            Name = "BodyMargin",
+            MouseFilter = MouseFilterEnum.Ignore,
+            SizeFlagsHorizontal = SizeFlags.ExpandFill,
+            SizeFlagsVertical = SizeFlags.ExpandFill,
+        };
         _outer.AddChild(_bodyMargin);
 
-        Body = new VBoxContainer { Name = "Body", MouseFilter = MouseFilterEnum.Ignore };
+        Body = new VBoxContainer
+        {
+            Name = "Body",
+            MouseFilter = MouseFilterEnum.Ignore,
+            SizeFlagsHorizontal = SizeFlags.ExpandFill,
+            SizeFlagsVertical = SizeFlags.ExpandFill,
+        };
         _bodyMargin.AddChild(Body);
 
         ApplyPanelChrome();
@@ -293,6 +311,8 @@ public sealed partial class EditorHudButton : Button
     private bool _isActive;
     private bool _compact;
     private float _hudScale = 1f;
+    private Vector2 _lastAutoMin;
+    private Vector2 _userMinFloor;
 
     public EditorHudButton()
     {
@@ -326,8 +346,28 @@ public sealed partial class EditorHudButton : Button
         _keyCap = new EditorKeyCap { Visible = false };
         _content.AddChild(_keyCap);
 
-        _margin.MinimumSizeChanged += UpdateMinimumSize;
+        _margin.MinimumSizeChanged += SyncMinimumSize;
+        _content.MinimumSizeChanged += SyncMinimumSize;
+        _label.MinimumSizeChanged += SyncMinimumSize;
         ApplyVisuals();
+    }
+
+    public override void _Ready()
+    {
+        base._Ready();
+        SyncMinimumSize();
+        Callable.From(SyncMinimumSize).CallDeferred();
+    }
+
+    public override void _Notification(int what)
+    {
+        base._Notification(what);
+        if (what == (int)NotificationThemeChanged || what == (int)NotificationEnterTree)
+        {
+            SyncMinimumSize();
+            if (IsInsideTree())
+                Callable.From(SyncMinimumSize).CallDeferred();
+        }
     }
 
     public EditorHudButton(
@@ -394,7 +434,7 @@ public sealed partial class EditorHudButton : Button
         _icon.Visible = _hasIcon;
         if (icon.HasValue)
             _icon.IconId = icon.Value;
-        UpdateMinimumSize();
+        SyncMinimumSize();
     }
 
     public void SetLabel(string? text)
@@ -402,7 +442,7 @@ public sealed partial class EditorHudButton : Button
         string value = text ?? string.Empty;
         _label.Text = value;
         _label.Visible = value.Length > 0;
-        UpdateMinimumSize();
+        SyncMinimumSize();
     }
 
     /// <summary>Show a static keycap badge on the button (pass null/empty to hide).</summary>
@@ -419,7 +459,7 @@ public sealed partial class EditorHudButton : Button
             _keyCap.SetKey(rawKey);
             _keyCap.Visible = true;
         }
-        UpdateMinimumSize();
+        SyncMinimumSize();
     }
 
     /// <summary>Bind the button's keycap badge live to an <see cref="Vmap.EditorBinds"/> command.</summary>
@@ -429,11 +469,37 @@ public sealed partial class EditorHudButton : Button
         _keyCap.Visible = _hasKeyCap;
         if (_hasKeyCap)
             _keyCap.SetCommand(editorCommand);
-        UpdateMinimumSize();
+        SyncMinimumSize();
     }
 
     public override Vector2 _GetMinimumSize()
         => _margin is null ? base._GetMinimumSize() : _margin.GetCombinedMinimumSize();
+
+    /// <summary>
+    /// Godot 4's native C++ <c>Button::get_minimum_size()</c> does not invoke script <c>_GetMinimumSize</c>,
+    /// so we mirror the child <see cref="MarginContainer"/>'s combined minimum size into
+    /// <see cref="Control.CustomMinimumSize"/> whenever content, scale, or theme fonts update.
+    /// </summary>
+    private void SyncMinimumSize()
+    {
+        if (_margin is null)
+            return;
+
+        Vector2 cur = CustomMinimumSize;
+        if (cur.X > _lastAutoMin.X + 0.5f)
+            _userMinFloor.X = cur.X;
+        if (cur.Y > _lastAutoMin.Y + 0.5f)
+            _userMinFloor.Y = cur.Y;
+
+        Vector2 contentMin = _margin.GetCombinedMinimumSize();
+        Vector2 next = new(
+            MathF.Max(contentMin.X, _userMinFloor.X),
+            MathF.Max(contentMin.Y, _userMinFloor.Y));
+        _lastAutoMin = next;
+        if (CustomMinimumSize != next)
+            CustomMinimumSize = next;
+        UpdateMinimumSize();
+    }
 
     private void ApplyVisuals()
     {
@@ -466,7 +532,7 @@ public sealed partial class EditorHudButton : Button
             _label.AddThemeFontOverride(EditorHudStyle.PropFont, body);
 
         _keyCap.HudScale = _hudScale;
-        UpdateMinimumSize();
+        SyncMinimumSize();
     }
 }
 

@@ -440,6 +440,9 @@ public sealed partial class EditorShapeBuilderCard : EditorHudPanel
         }
     }
 
+    /// <summary>True while a shape builder session is actively open on screen.</summary>
+    public bool IsCardActive => _session is { IsActive: true };
+
     /// <summary>Hide the card and clear cached sync state.</summary>
     public void Clear()
     {

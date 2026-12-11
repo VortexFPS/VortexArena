@@ -361,6 +361,21 @@ public sealed partial class EditorDecorateWorkspace : Control
         return true;
     }
 
+    /// <summary>Select a theme (and optional variant) via console command as one undoable op.</summary>
+    public bool TrySelectTheme(string themeId, string? variantId = null)
+    {
+        EnsureCatalogLoaded();
+        if (_document is null || string.IsNullOrWhiteSpace(themeId))
+            return false;
+        if (!_catalog.TryGetById(themeId.Trim(), out DecorThemePack pack))
+            return false;
+        string? resolvedVar = string.IsNullOrWhiteSpace(variantId)
+            ? pack.DefaultVariant?.Id
+            : variantId.Trim();
+        SetDecorStateOp op = DecorWorkspaceModel.BuildSelectThemeOp(_document, pack.Id, resolvedVar, pack);
+        return ApplyOpSink?.Invoke(op) == true;
+    }
+
     /// <summary>Open the D21 Style Editor cloned from <paramref name="sourceTheme"/> (or active theme / blank template).</summary>
     public void OpenStyleEditor(DecorThemePack? sourceTheme = null)
     {

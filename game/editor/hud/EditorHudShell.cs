@@ -923,8 +923,16 @@ public sealed partial class EditorHudShell : CanvasLayer
             }
 
             shell.SetWorkspace(EditorWorkspace.Decorate);
-            if (argv.Count > 1)
+            if (argv.Count > 2 && string.Equals(argv[1], "apply", StringComparison.OrdinalIgnoreCase))
+            {
+                string? variant = argv.Count > 3 ? argv[3] : null;
+                if (shell.DecorateWorkspace.TrySelectTheme(argv[2], variant))
+                    shell.DecorateWorkspace.SetStep(VortexArena.Decor.DecorateStep.Style);
+            }
+            else if (argv.Count > 1)
+            {
                 shell.DecorateWorkspace.TrySetStepFromToken(argv[1]);
+            }
         });
 
         interp.RegisterCommand("editor_style_editor", argv =>
@@ -2092,6 +2100,10 @@ public sealed partial class EditorHudShell : CanvasLayer
             {
                 panel.Visible = _hudPanelsVisible && _filterPanel.IsOpen;
             }
+            else if (ReferenceEquals(panel, _shapeBuilderCard))
+            {
+                panel.Visible = _hudPanelsVisible && !hideFlyChrome && _shapeBuilderCard.IsCardActive;
+            }
             else if (ReferenceEquals(panel, _topBar) || ReferenceEquals(panel, _statusBar))
             {
                 panel.Visible = _hudPanelsVisible;
@@ -2110,9 +2122,16 @@ public sealed partial class EditorHudShell : CanvasLayer
             }
         }
 
+        if (_radiantWorkspace is not null && GodotObject.IsInstanceValid(_radiantWorkspace))
+            _radiantWorkspace.Visible = _hudPanelsVisible && radiant;
+        if (_blocksWorkspace is not null && GodotObject.IsInstanceValid(_blocksWorkspace))
+            _blocksWorkspace.Visible = _hudPanelsVisible && blocks;
+        if (_decorateWorkspace is not null && GodotObject.IsInstanceValid(_decorateWorkspace))
+            _decorateWorkspace.Visible = _hudPanelsVisible && decorate;
+
         if (hideFlyChrome)
         {
-            if (radiant)
+            if (radiant || decorate || blocks)
                 _gizmoOverlay.Clear();
             _crosshairLabel.Clear();
             _hintStrip.Clear();

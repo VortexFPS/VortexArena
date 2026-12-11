@@ -62,6 +62,27 @@ public static class SkyboxLoader
     }
 
     /// <summary>
+    /// Build a Godot <see cref="Sky"/> directly from a theme variant's <c>SkyId</c> (backlog D17) — either a
+    /// Q3 sky shader name (e.g. <c>textures/skies/calm_sea</c>, resolved through its <c>skyParms</c> far box)
+    /// or a direct skybox base path (e.g. <c>env/calm_sea/calm_sea</c>). Returns null if empty or not found.
+    /// </summary>
+    public static Sky? TryBuildByName(string? skyIdOrShader, AssetSystem? assets)
+    {
+        if (string.IsNullOrWhiteSpace(skyIdOrShader) || assets is null)
+            return null;
+
+        string normalized = skyIdOrShader.Trim().Replace('\\', '/');
+        string boxName = normalized;
+        if (assets.GetShader(normalized) is { IsSky: true, SkyParms.FarBox: { Length: > 0 } farBox }
+            && farBox != "-")
+        {
+            boxName = farBox.Trim();
+        }
+
+        return Build(boxName, assets);
+    }
+
+    /// <summary>
     /// The skybox base name for this map: a worldspawn <c>sky</c>/<c>skyname</c> key if present (DP override),
     /// otherwise the first sky shader's <c>skyParms</c> far box (DP default). Empty when neither exists.
     /// </summary>

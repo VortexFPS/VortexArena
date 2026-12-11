@@ -1,0 +1,80 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Fly workspace: the tool wheel (hold Q)</title>
+<link rel="stylesheet" href="mock.css">
+<style>
+  .wheel text { font-family: Xolonium, sans-serif; fill: #eaf2fb; text-anchor: middle; }
+  .wheel .seg-o { fill: rgb(9 14 24 / .88); stroke: rgb(147 166 192 / .35); stroke-width: 1; }
+  .wheel .seg-o.cur { fill: rgb(240 115 28 / .30); stroke: #f0731c; stroke-width: 1.5; }
+  .wheel .seg-o.hov { fill: rgb(109 180 242 / .30); stroke: #8cc8ff; stroke-width: 2; }
+  .wheel .icn { fill: none; stroke: #eaf2fb; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+  .wheel .t { font-size: 11.5px; } .wheel .k { font-size: 9.5px; font-weight: 700; }
+</style>
+<body>
+<div class="screen dimmed" style="background-image:url(../renders/fly-dev-plain.jpg)">
+  <div data-top="fly"></div>
+  <svg class="abs wheel" style="left:0;top:0;z-index:2" width="1600" height="900" id="wheel"></svg>
+
+  <div class="panel pad flat" style="left:1138px;top:330px;width:292px;z-index:2">
+    <h3><i data-ic="grid" class="sm"></i>While the wheel is open</h3>
+    <div class="col" style="gap:8px;font-size:12.5px">
+      <div class="row"><i class="mouse w"></i><span>Scroll: grid size</span><span class="right seg"><span>8</span><span class="on">16</span><span>32</span><span>64</span></span></div>
+      <div class="row"><i class="mouse l"></i><span>Click the centre: last tool used</span></div>
+      <div class="row"><i class="mouse r"></i><span>Right-click: close, keep the tool</span></div>
+      <div class="row"><span class="kbd">1</span>–<span class="kbd">6</span><span>still jump straight to a tool</span></div>
+    </div>
+  </div>
+  <div class="panel pad flat" style="left:170px;top:356px;width:292px;z-index:2">
+    <h3><i data-ic="info" class="sm"></i>How it works</h3>
+    <div class="dim" style="font-size:12.5px;line-height:1.5">Hold <span class="kbd sm">Q</span>, push the mouse toward a tool, let go. No click, no aiming at small buttons: the direction is the choice, so it becomes muscle memory. The inner ring is the same idea for what the tool does.</div>
+  </div>
+  <div id="hints" style="z-index:2;position:relative"></div>
+  <div id="status"></div>
+</div>
+<script src="vx-scene.js"></script><script src="mock.js"></script>
+<script>
+const { kbd, mouse } = MOCK;
+const tools = [['select', 'Select', '1'], ['brush', 'Brush', '2'], ['face', 'Face', '3'], ['edge', 'Edge', '4'], ['vertex', 'Vertex', '5'], ['patch', 'Curve', '6'],
+  ['shader', 'Texture'], ['paint', 'Blend paint'], ['entity', 'Entity'], ['light', 'Light'], ['waypoint', 'Bot path'], ['clip', 'Cut'], ['measure', 'Measure'], ['build', 'Build shape']];
+const modes = [['move', 'Move'], ['rotate', 'Rotate'], ['scale', 'Scale'], ['plus', 'Create'], ['paste', 'Paste']];
+const cx = 800, cy = 452, CUR = 1, HOV = 11;
+const pol = (r, a) => [cx + r * Math.sin(a), cy - r * Math.cos(a)];
+const arc = (r0, r1, a0, a1) => {
+  const p = pol(r1, a0), q = pol(r1, a1), r = pol(r0, a1), s = pol(r0, a0);
+  return `M${p}A${r1},${r1} 0 0 1 ${q}L${r}A${r0},${r0} 0 0 0 ${s}Z`;
+};
+const iconAt = (name, x, y, s) => `<g transform="translate(${x - 12 * s},${y - 12 * s}) scale(${s})">${MOCK.ic(name).replace('<svg class="ic "', '<svg class="icn" width="24" height="24" overflow="visible"')}</g>`;
+let s = '';
+const N = tools.length, da = Math.PI * 2 / N, gap = 0.012;
+tools.forEach(([icn, name, key], i) => {
+  const a0 = (i - 0.5) * da + gap, a1 = (i + 0.5) * da - gap, am = i * da;
+  s += `<path class="seg-o ${i === CUR ? 'cur' : ''} ${i === HOV ? 'hov' : ''}" d="${arc(156, i === HOV ? 286 : 272, a0, a1)}"/>`;
+  const [ix, iy] = pol(222, am), [tx, ty] = pol(i === HOV ? 222 : 222, am);
+  s += iconAt(icn, ix, iy - 9, 1.15) + `<text class="t" x="${tx}" y="${ty + 22}" ${i === HOV ? 'font-weight="700"' : ''}>${name}</text>`;
+  if (key) { const [kx, ky] = pol(176, am); s += `<rect x="${kx - 8}" y="${ky - 8}" width="16" height="16" rx="3" fill="rgb(147 166 192 / .2)" stroke="rgb(147 166 192 / .5)"/><text class="k" x="${kx}" y="${ky + 3.5}">${key}</text>`; }
+});
+// inner ring: what the current tool does (its modes)
+const M = modes.length, dm = Math.PI * 2 / M;
+modes.forEach(([icn, name], i) => {
+  const a0 = (i - 0.5) * dm + 0.02, a1 = (i + 0.5) * dm - 0.02, am = i * dm;
+  s += `<path class="seg-o ${i === 0 ? 'cur' : ''}" d="${arc(72, 148, a0, a1)}"/>`;
+  const [ix, iy] = pol(112, am);
+  s += iconAt(icn, ix, iy - 7, 0.85) + `<text class="t" style="font-size:10.5px" x="${ix}" y="${iy + 16}">${name}</text>`;
+});
+// the pointer: a spoke from the centre toward the mouse
+const [px, py] = pol(152, HOV * da), [qx, qy] = pol(300, HOV * da), [rx, ry] = pol(318, HOV * da);
+s += `<circle cx="${px}" cy="${py}" r="5" fill="#8cc8ff" stroke="#06101c" stroke-width="1.5"/>`;
+s += `<path d="M${qx - 1},${qy - 13}l-9,6 1,4 -5,1 12,7z" fill="#fff" stroke="#000" stroke-width="1.2" transform="translate(${rx - qx},${ry - qy})"/>`;
+s += `<circle cx="${cx}" cy="${cy}" r="66" fill="rgb(5 10 20 / .94)" stroke="rgb(147 166 192 / .4)"/>`;
+s += `<text x="${cx}" y="${cy - 14}" font-size="16" font-weight="700" style="fill:#8cc8ff">Cut</text>`;
+s += `<text x="${cx}" y="${cy + 6}" font-size="10.5" style="fill:#93a6c0">Slice brushes with</text><text x="${cx}" y="${cy + 20}" font-size="10.5" style="fill:#93a6c0">a plane you draw</text>`;
+s += `<text x="${cx}" y="${cy + 42}" font-size="10" style="fill:#5d6c82">now: Brush · Move</text>`;
+document.getElementById('wheel').innerHTML = s;
+document.getElementById('hints').outerHTML = MOCK.hints([
+  [kbd('Q') + ' release', 'choose the lit tool'], ['move the mouse', 'aim'], [mouse('w'), 'grid size'], [kbd('Esc'), 'cancel'],
+]).replace('class="hints"', 'class="hints" style="z-index:2"');
+document.getElementById('status').outerHTML = MOCK.status([
+  ['grid', 'Grid', '16', 'G'], ['magnet', 'Snap', 'grid + corners', '9', true], ['brush', '', 'nothing selected'], ['target', 'At', '40  300  132'], ['speed', 'Fly', '600 u/s'],
+], [['undo', 'Undo', 'Move brush', 'Ctrl Z'], ['save', '', 'Saved 2 min ago', 'Ctrl S']]);
+MOCK.fillIn();
+</script>

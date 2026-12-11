@@ -1,0 +1,131 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Fly workspace: the HUD with one brush selected</title>
+<link rel="stylesheet" href="mock.css">
+<body>
+<div class="screen" id="s" style="background-image:url(../renders/fly-dev.jpg)">
+  <div id="world"></div>
+  <div data-top="fly"></div>
+
+  <!-- what the active tool will do, and the knobs that change it -->
+  <div class="optbar">
+    <span class="name"><i data-ic="brush"></i>Brush</span>
+    <div class="seg">
+      <span class="on"><i data-ic="move" class="sm"></i>Move</span><span><i data-ic="rotate" class="sm"></i>Rotate</span><span><i data-ic="scale" class="sm"></i>Scale</span>
+      <span><i data-ic="plus" class="sm"></i>Create</span><span><i data-ic="paste" class="sm"></i>Paste</span>
+    </div>
+    <span class="kbd sm">7</span>
+    <span class="vsep"></span>
+    <label>Step</label><span class="num">16<span class="u">u</span></span>
+    <label>Snap to</label>
+    <span class="chk on"><i></i>Grid</span><span class="chk on"><i></i>Corners</span><span class="chk"><i></i>Faces</span>
+    <span class="vsep"></span>
+    <span class="chk"><i></i>Clone while dragging</span><span class="kbd sm">Shift</span>
+  </div>
+
+  <!-- tools: the six on number keys, the rest one wheel-flick away -->
+  <div class="rail">
+    <div class="tool"><i data-ic="select" class="lg"></i><span class="kbd sm">1</span></div>
+    <div class="tool on"><i data-ic="brush" class="lg"></i><span class="kbd sm acc">2</span></div>
+    <div class="tool"><i data-ic="face" class="lg"></i><span class="kbd sm">3</span></div>
+    <div class="tool"><i data-ic="edge" class="lg"></i><span class="kbd sm">4</span></div>
+    <div class="tool"><i data-ic="vertex" class="lg"></i><span class="kbd sm">5</span></div>
+    <div class="tool"><i data-ic="patch" class="lg"></i><span class="kbd sm">6</span></div>
+    <hr>
+    <div class="tool"><i data-ic="shader" class="lg"></i></div>
+    <div class="tool"><i data-ic="paint" class="lg"></i></div>
+    <div class="tool"><i data-ic="entity" class="lg"></i></div>
+    <div class="tool"><i data-ic="light" class="lg"></i></div>
+    <hr>
+    <div class="tool"><i data-ic="clip" class="lg"></i></div>
+    <div class="tool"><i data-ic="measure" class="lg"></i></div>
+    <div class="tool"><i data-ic="build" class="lg"></i></div>
+    <hr>
+    <div class="tool" style="height:30px;color:var(--text)"><span class="kbd">Q</span></div>
+  </div>
+  <div class="panel pad flat" style="left:70px;top:150px;padding:6px 10px;border-color:var(--accent-line)">
+    <b>Brush</b> <span class="dim">— whole blocks of the map. Grab an arrow to move one.</span>
+  </div>
+
+  <!-- inspector: the selection, in numbers you can type over -->
+  <div class="panel pad" style="right:10px;top:104px;width:296px">
+    <h3><i data-ic="brush" class="sm"></i>Selection<span class="right dim">1 brush</span></h3>
+    <div class="kv">
+      <label>Position</label><div class="xyz"><span class="num">480</span><span class="num">560</span><span class="num">0</span></div>
+      <label>Size</label><div class="xyz"><span class="num">64</span><span class="num">64</span><span class="num">320</span></div>
+      <label>Turn</label><div class="xyz"><span class="num">0°</span><span class="num">0°</span><span class="num">0°</span></div>
+    </div>
+    <div class="sep"></div>
+    <div class="row" style="gap:10px">
+      <div class="thumb" style="width:54px;background:linear-gradient(135deg,#9aa3b0,#6f7885)"></div>
+      <div class="col" style="gap:3px"><span>dev/pillar_grey</span><span class="dim" style="font-size:11.5px">6 faces share this material</span>
+        <div class="row" style="gap:6px"><span class="btn sm"><i data-ic="shader" class="sm"></i>Change</span><span class="btn sm"><i data-ic="pick" class="sm"></i>Pick</span></div></div>
+    </div>
+    <div class="sep"></div>
+    <div class="kv">
+      <label>Kind</label><div class="seg"><span class="on">Structural</span><span>Detail</span></div>
+      <label>Group</label><span class="sel">colonnade · 4 brushes</span>
+    </div>
+    <div class="sep"></div>
+    <div class="row" style="flex-wrap:wrap;gap:6px">
+      <span class="btn sm"><i data-ic="copy" class="sm"></i>Duplicate <span class="kbd sm">Ctrl D</span></span>
+      <span class="btn sm"><i data-ic="rotate" class="sm"></i>Turn 90° <span class="kbd sm">R</span></span>
+      <span class="btn sm"><i data-ic="drop" class="sm"></i>Drop to floor</span>
+      <span class="btn sm"><i data-ic="hollow" class="sm"></i>Hollow</span>
+      <span class="btn sm"><i data-ic="hide" class="sm"></i>Hide <span class="kbd sm">H</span></span>
+      <span class="btn sm"><i data-ic="trash" class="sm"></i>Delete <span class="kbd sm">Del</span></span>
+    </div>
+  </div>
+
+  <!-- crosshair: what you are aiming at, and what the next click does -->
+  <div class="cross"></div>
+  <div class="action" id="action"></div>
+
+  <div id="hints"></div>
+  <div id="status"></div>
+  <svg class="abs" style="left:76px;bottom:44px" width="74" height="74" viewBox="-37 -37 74 74" id="tripod"></svg>
+</div>
+<script src="vx-scene.js"></script><script src="mock.js"></script>
+<script>
+const { ic, kbd, mouse } = MOCK, A = VX.arena();
+const sel = A.brushes.find((b) => b.role === 'pillar' && b.min[0] === 480 && b.min[1] === 560);
+let hov;
+document.getElementById('world').outerHTML = MOCK.world(VX.shots.fly, 1600, 900, (W) => {
+  hov = MOCK.pick(A.brushes, W.cam.pos, W.cam.ray(800, 450));
+  const c = [512, 592, 132], [x0, y0] = sel.min, [x1, y1, z1] = sel.max;
+  return [
+    hov ? W.brush(hov.brush, 'hov-line') : '',
+    W.brush(sel, 'sel-line'),
+    W.dim([x0, y1, 0], [x0, y1, z1], '320', { dx: -28 }),
+    W.dim([x0, y0, 0], [x1, y0, 0], '64', { dy: 16 }),
+    W.dim([x0, y0, 0], [x0, y1, 0], '64', { dy: 18, dx: -10 }),
+    W.gizmo(c, 84, { hot: 'axx' }),
+    W.label(VX.add(c, [100, 0, 0]), 'X', { style: 'fill:#ff8a8a', dx: 16, dy: 5 }),
+    W.label(VX.add(c, [0, 100, 0]), 'Y', { style: 'fill:#a6ee8a', dx: -14, dy: 5 }),
+    W.label(VX.add(c, [0, 0, 100]), 'Z', { style: 'fill:#8cc0ff', dy: -18 }),
+  ];
+});
+const names = { step: 'Stair step', pillar: 'Pillar', struct: 'Wall', pad: 'Jump pad', glass: 'Window glass' };
+document.getElementById('action').innerHTML =
+  `<b>${names[hov.brush.role] || 'Brush'}</b> <span class="dim">· ${Math.round(hov.t)} u away</span>` +
+  `<small>${mouse('l')} select it &nbsp; ${kbd('Shift', 'sm')} + ${mouse('l')} add to selection &nbsp; ${mouse('r')} menu</small>`;
+document.getElementById('hints').outerHTML = MOCK.hints([
+  [mouse('l') + ' drag an arrow', 'move along it'], [mouse('l') + ' drag a pad', 'move in a plane'], [kbd('Shift') + ' drag', 'leave a copy'],
+  [mouse('r'), 'menu'], [kbd('Q') + ' hold', 'tool wheel'], [kbd('Tab'), 'free the cursor'], [mouse('w'), 'fly speed'],
+]);
+document.getElementById('status').outerHTML = MOCK.status([
+  ['grid', 'Grid', '16', 'G'], ['magnet', 'Snap', 'grid + corners', '9', true], ['brush', '', '1 brush · 64 × 64 × 320'],
+  ['target', 'At', '40  300  132'], ['speed', 'Fly', '600 u/s'], ['sun', 'Light', 'preview · bake is 4 edits old'],
+], [['undo', 'Undo', 'Move brush', 'Ctrl Z'], ['save', '', 'Saved 2 min ago', 'Ctrl S']]);
+// orientation tripod: which way the three axes point from where you stand
+(() => {
+  const cam = VX.camera(Object.assign({ w: 1600, h: 900 }, VX.shots.fly)), L = 21;
+  const ax = [[1, 0, 0, '#ff5a5a', 'X'], [0, 1, 0, '#7ddc5a', 'Y'], [0, 0, 1, '#5aa0ff', 'Z']].map(([x, y, z, c, n]) => {
+    const d = [x, y, z], sx = VX.dot(d, cam.r) * L, sy = -VX.dot(d, cam.u) * L, depth = VX.dot(d, cam.f);
+    return { sx, sy, c, n, depth };
+  }).sort((a, b) => b.depth - a.depth);
+  document.getElementById('tripod').innerHTML = `<circle r="35" fill="rgb(5 10 20 / .6)" stroke="rgb(147 166 192 / .3)"/>` +
+    ax.map((a) => `<line x1="0" y1="0" x2="${a.sx}" y2="${a.sy}" stroke="${a.c}" stroke-width="3" stroke-linecap="round"/><text x="${a.sx * 1.28}" y="${a.sy * 1.28 + 4}" text-anchor="middle" font-family="Xolonium" font-size="10" font-weight="700" fill="${a.c}">${a.n}</text>`).join('');
+})();
+MOCK.fillIn();
+</script>

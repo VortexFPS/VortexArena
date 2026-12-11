@@ -6,6 +6,10 @@ a Vortex Arena map with. IDs are stable — cite them in commits and branches.
 Design doc: `planning/procedural-map-decoration.html` (§11 the editor, §11.2 the file format, §13.1 the
 completeness audit).
 
+Overhaul plan (2026-12-11): `planning/map-editor-overhaul/index.html` — the visual HUD, the Radiant and Blocks
+workspaces, the Editor settings menu and theme-driven procedural decoration, with mockups, phases and an
+estimate. It added the H, S, R and K series below, T8–T16, P7, F1b and D9–D21.
+
 > **Format note, 2026-07-29.** A `.vmap` is now ONE text file, not a directory-or-zip of JSON sections. The
 > container was duplicating the `.pk3dir`/`.pk3` pair, and the JSON was 22 MB for stormkeep and 476 MB for
 > catharsis — the latter past GitHub's single-file limit, so "deterministic bytes so `.vmap`s merge in git" was
@@ -19,6 +23,11 @@ completeness audit).
 | **B** | Bugs |
 | **C** | Co-editing |
 | **V** | Verification |
+| **H** | HUD shell — the visual interface shared by every workspace |
+| **S** | Editor settings menu |
+| **R** | Radiant workspace — camera plus flat views |
+| **K** | Blocks workspace — building with blocks |
+| **D** | Procedural decoration (D1–D8 are defined in the design doc §13; D9+ here) |
 
 Status: **open** · **partial** (some of it landed) · **done**.
 
@@ -49,6 +58,7 @@ is a cache, not a format.
 | **P4** | **Visibility for `.vmap`.** **Settled** (see below): bake Godot occluders for rendering, no PVS; a coarse cell bitset for gameplay *only if* a bigger match profiles it as needed; no portal-flood vis compiler. Ships in P6's baked tier. | open, **decided** |
 | **P1** | **`.map` writer.** Brushes are already plane sets and patches already control grids, so both are near-direct writes into a format q3map2 and NetRadiant already read. This is the **interop** route — not the engine's route — so it ranks after the engine can stand on its own. | open |
 | **P2** | **Layer flattening on export.** `.map` has one shader per face, so a P1 export flattens a layer stack to its base and says what it dropped. Lossy on purpose; silence is the thing to avoid. | open |
+| **P7** | **Incremental world rebuild.** A `GeometryVersion` bump rebuilds the whole world (~880 ms on stormkeep). Rebuild only the cells an op touched, so shape builders, typed sizes and per-room decoration feel immediate. Blocks (K2) sidestep it with their own chunks; everything else needs this. | open |
 
 ### P6 — the two tiers
 
@@ -125,6 +135,7 @@ bitset if a bigger match shows it on a profile. No portal-flood vis compiler, at
 |---|---|---|
 | **F1** | **Face layer stacks.** A face is a stack of layers, each with its own material, projection and blend, instead of one material. Persisted, replicated, rendered as a `next_pass` chain, undo-safe. Single-layer faces write the bytes they always did. | **done** (`82c8b27`) |
 | **F2** | **Blend maps — paintable layer weights.** A weight TEXTURE with its own planar projection, sampled per-texel, not a per-vertex weight. Format, atlas packer, ops, undo, wire and persistence landed; the SHADER that samples it is the one piece left — see below. | **partial** (`111f5bc`) |
+| **F1b** | **Layer stacks actually render.** Piece 1 of "F2 — what landed" below, split out and named because procedural decoration cannot start without it: `VmapMapBuilder` buckets by `surface.Material` alone, so a stack draws its base layer only. | open |
 | **F3** | **The paint tool.** What makes F2 usable: a brush that paints into the blend map, sized and softened, one stroke = one op. | **done** (`111f5bc`) |
 | **F4** | **Brush entities can be created.** Nothing turns a selection into a `func_door` — they import and their keys edit, but the editor authors only static geometry and point entities, and every dynamic element in a Xonotic map is a brush entity. An op assigning selected brush/patch ids to a new entity; the ownership plumbing exists everywhere else already. | **done** (`f722a13`) |
 | **F5** | **CSG: subtract.** Radiant's carving workflow. No workaround today. | **done** (`c8d3d77`) |
@@ -202,6 +213,15 @@ Consequences worth keeping written down:
 | **T5** | **Snap to adjacent brush / plane.** Toggleable, with a snap distance you can raise and lower. Snap candidates: nearby face planes, edges and vertices of neighbouring brushes, so things line up without hand-typing coordinates. The measure tool's picking already finds nearby geometry and is the obvious starting point. | **done** (`6e94bf1`) |
 | **T6** | **Texture browser thumbnails.** It is a name list grouped by path segment. Nobody picks a wall texture from strings. | **done** (`144fca2`) |
 | **T7** | **Entity scaling.** `ScaleSelectionOp` took brush and patch ids only. A brush entity now scales the geometry it owns; a point entity's ORIGIN scales about the pivot, spreading a rack of spawns apart with the walls. See B4. | **done** (`348c16d`) |
+| **T8** | **Find and replace.** Swap one texture for another across the map, a room or the selection; find entities by class or key; preview the count first. One op. (Named in the VibeRadiant review, never built.) | open |
+| **T9** | **Selection undo.** Undo and redo step through selection changes too, so a mis-click that loses a careful selection is recoverable. (Named in the VibeRadiant review, never built.) | open |
+| **T10** | **Check the map.** A live problems list, each row clickable to fly there: no spawns, leaks, steps over 31 units, doorways narrower than a player, floating or buried items, lights inside solids, jump pads that miss, textured faces nobody can see. Drives a "No problems" chip in the top bar. (Named in the VibeRadiant review, never built.) | open |
+| **T11** | **Shape builder framework.** Drag out a ghost, edit it on a card of numbers or by arrows in the world, live fit check, one op on placing. | open |
+| **T12** | **The shapes.** Box, ramp, cylinder/prism, cone, sphere, arch, straight stairs, spiral stairs, hollow room, cut a doorway or window. | open |
+| **T13** | **Repeat and arrange.** Repeat in a row or grid with count and spacing; mirror; turn 90°; drop to floor; align and distribute. | open |
+| **T14** | **Select touching / inside / by material / by class, and a filter panel** to hide whole kinds of thing. | open |
+| **T15** | **Entity links and jump-pad arcs.** Lines between linked entities; the exact arc, landing spot and flight time of every jump pad from the movement code; drag the landing spot to re-aim. | open |
+| **T16** | **Texture copy/paste across faces, align to edge, and "hide unseen faces"** (mark faces buried against other brushes so they cost nothing). | open |
 
 ---
 
@@ -230,6 +250,106 @@ no delete op.*
 | **C1** | **Op replication.** Server-authoritative ops, id-carrying create handshake, paste as `AddObjectsOp`, undo as `SetObjectsOp`, per-brush locks. Protocol v20. | **done** (`d16453c`) |
 | **C2** | **Document handshake on join.** A guest imports the map itself rather than receiving the host's document, so a host editing a saved `.vmap` and a guest importing the `.bsp` would number brushes differently and every replicated op would land on the wrong solid. It says so on join instead of diverging silently. | open |
 | **C3** | **Guest-local undo.** Undo is the host's journal; a guest submits and watches. Fine for one authoritative mapper plus helpers, wrong for two peers. | open |
+
+---
+
+## H · HUD shell
+
+The editor's interface today is text: a right-aligned column, a ten-row text menu, a text line at the crosshair
+(`EditorPanel`, `EditorMenuPanel`, `EditorActionPanel`, `EditorDialogPanel`). This series replaces it panel by
+panel with no legacy fallback (plan §15, O6-B), using the shell drawn in `planning/map-editor-overhaul/index.html`
+§5 (mockups 1–3). Every panel stays a view over the same console commands, with key labels read live from
+`EditorBinds`. The editor opens in Blocks by default once Blocks lands (plan §15, O4-B; changeable in settings).
+
+**Order: H1 → H2/H3/H5/H7 → H4/H6/H8/H9 → H10.** H1 unblocks the R, K and D interface work as well.
+
+| ID | Item | Status |
+|---|---|---|
+| **H1** | **HUD toolkit.** Control-based panels on `MenuSkin`; key and mouse glyphs; the icon set; **cursor mode** (Tab frees the pointer so panels are clickable, Tab again returns to mouse-look). | open |
+| **H2** | **Top bar, workspace switching, status bar.** Blocks / Fly / Radiant / Decorate / Play on F5–F9; map name and unsaved state; problems chip; co-editors; grid, snap, selection, position, fly speed, lighting state, next undo, save state. | open |
+| **H3** | **Tool rail and option bar.** One icon per `EditorTool` with its key; the active tool's `ToolMode`s as a segmented control plus that tool's settings. | open |
+| **H4** | **Inspector.** Position, size and turn as typed numbers (each edit an op), material, structural/detail, group, six common actions. | open |
+| **H5** | **Crosshair label and hint strip.** What is under the crosshair and what each mouse button will do; the reason when an action is refused; a strip of the inputs that matter in the current state, each fading once learned. | open |
+| **H6** | **Tool wheel.** Hold Q, flick toward a tool, release; inner ring is the current tool's modes; scroll changes the grid. | open |
+| **H7** | **Visual right-click menu.** Icons, real shortcuts on every row, cascading sub-menus; number keys still choose rows. | open |
+| **H8** | **Command finder.** F1, type, and get tools, `editor_*` commands, checks and settings with their help text; bind a key from the result. | open |
+| **H9** | **Gizmo read-outs.** Size labels on the selection, the delta during a drag, snap guides ("lines up with…"), a faint outline of where it started, typed values mid-drag. | open |
+| **H10** | **Toasts, orientation tripod, first-run tour.** | open |
+
+---
+
+## S · Editor settings
+
+65 `cl_editor_*` cvars exist and none has a menu. Plan §10 (mockup 11).
+
+| ID | Item | Status |
+|---|---|---|
+| **S1** | **The dialog.** Page list, search across pages, help pane showing the cvar name; opened by F10, the top-bar gear, the main Settings menu and the command finder. Built on `CvarControls`. | open |
+| **S2** | **One registry for editor cvars** — help text, range, page, control type — from which the pages and the command finder are generated. A cvar with no page fails a unit test. | open |
+| **S3** | **Key layouts and per-workspace keys.** Presets (Vortex, NetRadiant classic, Block builder); one bind layer per workspace in `EditorBinds`; conflicts are shown and resolved, never silently unbound. | open |
+| **S4** | **Hints, accessibility, export/import.** Learned-hint tracking and reset; HUD scale, high contrast, alternative axis colours, reduce motion, hold-versus-toggle; export and import of a whole setup. | open |
+
+---
+
+## R · Radiant workspace
+
+Camera plus Top/Front/Side views with a free cursor and NetRadiant's keys. Plan §7 (mockup 4). Interaction
+rules follow NetRadiantWeb's behaviour (plain click selects; drag in empty space draws a brush; drag inside the
+selection moves it; drag outside stretches the nearest side). **No code or assets are taken from NetRadiantWeb: it states no licence** (plan §15, O1-A — behaviour and layout
+only, with a licence inquiry drafted for the author).
+
+| ID | Item | Status |
+|---|---|---|
+| **R1** | **Pane layout.** Camera viewport plus up to three flat views, resizable, double-click a title to maximise. Grows out of `EditorOrthoView`. | open |
+| **R2** | **Flat-view drawing.** Grid with coordinates, brush outlines, selection with handles and size labels, entity icons, camera marker. | open |
+| **R3** | **Flat-view editing.** Select, cycle through stacked objects, draw, move, stretch by side or corner, cut points, rotate and scale handles, pan and zoom. | open |
+| **R4** | **Menu bar and toolbar** with name, key and a one-line explanation on hover. | open |
+| **R5** | **Entity list and plain-language entity panel** from `EntityDefs`, raw class and key names beside the plain ones. | open |
+| **R6** | **Docked surface panel and texture browser** (reuses the T6 thumbnails). | open |
+| **R7** | **NetRadiant key preset and a status line that explains every action and every refusal.** | open |
+
+---
+
+## K · Blocks workspace
+
+Minecraft-style building: 32-unit blocks, left breaks, right places, hold right to fill. Plan §8 (mockups 5–6).
+Behaviour follows the Xonbox "Sandbox" builder; storage does not (it uses one entity per block, capped at 4000).
+
+| ID | Item | Status |
+|---|---|---|
+| **K1** | **Block layer in the document.** A sparse grid in 16³ chunks, each cell a material, shape and turn; text form in the `.vmap`; set/fill/replace ops through `VmapEditSession`; undo; wire verbs. | open |
+| **K2** | **Chunk mesher and chunk collision.** Greedy-merged faces per material; only the touched chunk rebuilds, so a placement never bumps the world rebuild. | open |
+| **K3** | **Shapes.** Slab, ramp, stairs, pillar, arch, with turning, in mesher and collision. | open |
+| **K4** | **Blocks HUD.** Hotbar, shape strip, ghost, crosshair label with the refusal reason, hold-to-fill (solid / hollow / frame) with a live block count, pick, break. | open |
+| **K5** | **Palette (E), search, saved builds.** | open |
+| **K6** | **Gameplay pieces on the block grid.** Spawns, items, jump pads aimed by looking at the landing spot, teleporters, flags. | open |
+| **K7** | **Convert to brushes**, and block materials as meanings (wall, floor, window, light, frame) that the decorator reads. | open |
+| **K8** | **Block size option (16 / 32 / 64) and mixing blocks with brushes.** | open |
+
+---
+
+## D · Procedural decoration (D9+)
+
+D1–D8 are defined in the design doc §13 and keep their meaning. These continue the series with the layer that
+design did not have: reading a map as architecture, and dressing it from a theme. Plan §11 (mockups 7–10).
+
+**Needs first: F1b, F2, P3, P6, P7.** D11 and D12 depend on nothing and can start at any time.
+
+| ID | Item | Status |
+|---|---|---|
+| **D9** | **Reading the map.** Flood the playable air with 16-unit cells; split it into rooms at its narrow places; flatten the boundary into floor/wall/ceiling/slope runs; recognise pillars, stairs, ramps, doorways and windows by shape; attach gameplay entities; raise questions where unsure. Corrections persist in the document. | open |
+| **D10** | **The Understand view.** Cutaway coloured by class, rooms named and given roles, the questions, and "this is a…" corrections as ops. | open |
+| **D11** | **Theme pack format.** Data only: materials by role as colour-graded layer stacks (supporting grime/dirt, wear, moss and plant growth blending over shipped or CC0 textures; plan §15, O3-A), kit rules, variants, lighting, sky. Loader and validation. | open |
+| **D12** | **Kit geometry.** Sweeps along runs and edges; modules sized to the opening or bay they are given; instanced props placed by rule. | open |
+| **D13** | **The solver.** Recipe (theme, variant, seed, dials) in, pieces out; permanent ids from what a piece is anchored to; pins and per-room and per-piece overrides stored in the document; per-room re-solve; byte-identical results across platforms. | open |
+| **D14** | **Fairness checker.** Decoration is render-only. Relief within 8 units of a solid where touchable (24 above 96), never inside a doorway's clear width; soft pieces only where they cannot hide a player; solid-looking pieces only where nobody can be; a minimum-brightness check; a "what is solid" view. | open |
+| **D15** | **Decorate panels.** Step bar, theme gallery with thumbnails of this map, variants, rolls, six dials, keep switches, hold-C and split compare. | open |
+| **D16** | **Refine panels.** Pick a piece, "why is this here", swap, scope (this one / like it here / all), pin, remove, make it mine; room card with inherited dials and per-layer show/hide/re-roll. | open |
+| **D17** | **Theme lighting.** Lights from pieces, tinted light through glass, sky/sun/fog per variant; preview at once, final bake behind it. | open |
+| **D18** | **First four themes from shipped textures,** three variants each, with colour grading and layered weathering/overgrowth blending: Installation, Foundry, Stone keep, Hive. | open |
+| **D19** | **Six more themes,** starting with Cathedral, Infernal and Brassworks, combining colour-graded/blended shipped textures with CC0 material libraries (plan §15, O3-A). | open |
+| **D20** | **Headless decorate command and theme cvars** (`./vx decorate <map> --style …`; map recipe decides with no player override — plan §15, O5-B). | open |
+| **D21** | **Make-your-own theme editor.** | open |
 
 ---
 

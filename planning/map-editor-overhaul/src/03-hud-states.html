@@ -1,0 +1,136 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>HUD details at actual size: context menu, command finder, drag readout, shape builder</title>
+<link rel="stylesheet" href="mock.css">
+<style>
+  .q { position: absolute; width: 798px; height: 448px; overflow: hidden; background: #070c16 url(../renders/fly-dev-plain.jpg) no-repeat; background-size: 1600px 900px; outline: 1px solid #000; }
+  .q.sel { background-image: url(../renders/fly-dev.jpg); }
+  .q svg.world { position: absolute; }
+  .q .cross { position: absolute; }
+  .menu { width: 292px; padding: 6px; }
+  .menu .hd { display: flex; align-items: center; gap: 8px; padding: 4px 6px 8px; border-bottom: 1px solid var(--line-soft); margin-bottom: 4px; }
+  .menu .it { display: flex; align-items: center; gap: 9px; height: 27px; padding: 0 6px; border-radius: 3px; font-size: 12.5px; }
+  .menu .it.hov { background: var(--info-soft); outline: 1px solid var(--info-line); outline-offset: -1px; }
+  .menu .it .n { width: 14px; color: var(--faint); font-size: 10.5px; font-weight: 700; }
+  .menu .it .right { color: var(--dim); display: flex; gap: 4px; align-items: center; }
+  .pal .res { display: grid; grid-template-columns: 22px 1fr auto; gap: 2px 10px; align-items: center; padding: 6px 10px; border-radius: 3px; }
+  .pal .res.hov { background: var(--info-soft); outline: 1px solid var(--info-line); outline-offset: -1px; }
+  .pal .res small { grid-column: 2; color: var(--dim); font-size: 11px; }
+  .pal .res code { font: 11px var(--mono); color: var(--faint); }
+  mark { background: none; color: var(--warn); }
+  .field { display: grid; grid-template-columns: 74px 1fr; align-items: center; gap: 6px 8px; font-size: 12px; }
+  .field > label { color: var(--dim); }
+  .field > * { justify-self: start; }
+</style>
+<body>
+<div class="screen" style="background:#000">
+
+  <!-- A: right-click menu on the thing under the crosshair -->
+  <div class="q" style="left:0;top:0;background-position:-550px -210px" id="qa">
+    <div class="cross" style="left:250px;top:240px"></div>
+    <div class="panel menu" style="left:272px;top:66px">
+      <div class="hd"><i data-ic="brush"></i><div><b>Stair step</b><div class="dim" style="font-size:11px">brush · 128 × 160 × 24 · group “stairs”</div></div></div>
+      <div class="it"><span class="n">1</span><i data-ic="select" class="sm"></i>Select<span class="right"><i class="mouse l"></i></span></div>
+      <div class="it"><span class="n">2</span><i data-ic="group" class="sm"></i>Select the whole group<span class="right"><span class="kbd sm">Ctrl</span><i class="mouse l"></i></span></div>
+      <div class="it hov"><span class="n">3</span><i data-ic="shader" class="sm"></i>Texture<span class="right"><i data-ic="chev" class="sm"></i></span></div>
+      <div class="it"><span class="n">4</span><i data-ic="copy" class="sm"></i>Duplicate<span class="right"><span class="kbd sm">Ctrl</span><span class="kbd sm">D</span></span></div>
+      <div class="it"><span class="n">5</span><i data-ic="array" class="sm"></i>Repeat in a row…</div>
+      <div class="it"><span class="n">6</span><i data-ic="hide" class="sm"></i>Hide<span class="right"><span class="kbd sm">H</span></span></div>
+      <div class="it"><span class="n">7</span><i data-ic="focus" class="sm"></i>Fly to it</div>
+      <div class="it"><span class="n">8</span><i data-ic="trash" class="sm"></i><span class="bad">Delete</span><span class="right"><span class="kbd sm">Del</span></span></div>
+      <div class="sep" style="margin:4px 0"></div>
+      <div class="it dim"><span class="n">9</span><i data-ic="menu" class="sm"></i>Everything else…<span class="right"><span class="kbd sm">F1</span></span></div>
+    </div>
+    <div class="panel menu" style="left:562px;top:150px;width:226px;border-color:var(--info-line)">
+      <div class="it"><span class="n">1</span><i data-ic="pick" class="sm"></i>Pick this texture<span class="right"><i class="mouse m"></i></span></div>
+      <div class="it"><span class="n">2</span><i data-ic="paste" class="sm"></i>Apply the picked one</div>
+      <div class="it"><span class="n">3</span><i data-ic="image" class="sm"></i>Browse textures…</div>
+      <div class="it"><span class="n">4</span><i data-ic="focus" class="sm"></i>Fit to the face</div>
+      <div class="it"><span class="n">5</span><i data-ic="replace" class="sm"></i>Replace everywhere…</div>
+      <div class="sep" style="margin:4px 0"></div>
+      <div class="row" style="gap:5px;padding:2px 6px 4px"><span class="dim" style="font-size:11px;width:44px">Recent</span>
+        <span class="thumb" style="width:30px;background:linear-gradient(135deg,#8d99a8,#5f6a78)"></span><span class="thumb" style="width:30px;background:linear-gradient(135deg,#b98a52,#7b5a31)"></span><span class="thumb" style="width:30px;background:linear-gradient(135deg,#6f7f6a,#465243)"></span><span class="thumb" style="width:30px;background:linear-gradient(135deg,#a1483a,#6a2c23)"></span></div>
+    </div>
+    <div class="frame-title">A · Right-click: a menu for what you are looking at</div>
+    <div class="note" style="left:20px;top:372px">Rows are only what this thing can do. Number keys still pick a row,</div>
+    <div class="note" style="left:20px;top:398px">and each row shows its real shortcut so the menu teaches the keys.</div>
+  </div>
+
+  <!-- B: find a command -->
+  <div class="q" style="left:802px;top:0;background-position:-400px -40px" id="qb">
+    <div style="position:absolute;inset:0;background:rgb(3 6 13 / .5)"></div>
+    <div class="panel pal" style="left:110px;top:62px;width:580px;padding:10px">
+      <div class="search" style="height:36px;font-size:14px;color:var(--text);border-color:var(--info-line)"><i data-ic="search"></i>stair<span style="width:1.5px;height:18px;background:#fff;margin-left:-5px"></span><span class="right dim" style="font-size:11px">27 tools · 212 commands · 64 settings</span></div>
+      <div style="height:8px"></div>
+      <div class="res hov"><i data-ic="stairs"></i><span><b>Build <mark>stair</mark>s…</b></span><span class="row" style="gap:8px"><code>editor_build stairs</code><span class="kbd sm">Enter</span></span><small>Straight flight between two heights; steps are worked out for you.</small></div>
+      <div class="res"><i data-ic="rotate"></i><span>Build spiral <mark>stair</mark>s…</span><code>editor_build spiral</code><small>Around a centre post; set the turn and the rise.</small></div>
+      <div class="res"><i data-ic="group"></i><span>Select group “<mark>stair</mark>s”</span><code>editor_select group stairs</code><small>4 brushes in the hall.</small></div>
+      <div class="res"><i data-ic="check"></i><span>Check: steps too tall to walk up</span><code>editor_check step_height</code><small>Finds <mark>stair</mark>s over 31 units, which players must jump.</small></div>
+      <div class="res"><i data-ic="gear"></i><span>Setting: default <mark>stair</mark> step height</span><code>cl_editor_build_step 16</code><small>Editor settings › Shapes</small></div>
+      <div class="sep"></div>
+      <div class="row dim" style="font-size:11.5px;gap:14px;padding:0 6px"><span><span class="kbd sm">↑</span> <span class="kbd sm">↓</span> choose</span><span><span class="kbd sm">Enter</span> run</span><span><span class="kbd sm">Ctrl</span>+<span class="kbd sm">B</span> bind a key to it</span><span class="right"><span class="kbd sm">Esc</span> close</span></div>
+    </div>
+    <div class="frame-title">B · F1: find any tool, command or setting by typing</div>
+  </div>
+
+  <!-- C: live readout while dragging -->
+  <div class="q sel" style="left:0;top:452px;background-position:-250px -200px" id="qc">
+    <div class="panel pad flat" style="left:400px;top:118px;padding:7px 10px;border-color:var(--accent-line);white-space:nowrap">
+      <div class="row" style="gap:10px"><b class="xc">X</b><span class="mono" style="font-size:14px">+32</span><span class="dim">→ 512</span><span class="chip info" style="height:20px;font-size:11px"><i data-ic="magnet" class="sm"></i>lines up with the stairs</span></div>
+      <div class="dim" style="font-size:11px;margin-top:4px"><span class="kbd sm">Alt</span> ignore snapping &nbsp; <span class="kbd sm">Shift</span> leave a copy &nbsp; or type a number</div>
+    </div>
+    <div class="frame-title">C · Dragging: where it is going, by how much, and what it snapped to</div>
+    <div class="note" style="left:20px;top:418px">The faint outline is where it started; right-click or Esc puts it back.</div>
+  </div>
+
+  <!-- D: a shape builder -->
+  <div class="q" style="left:802px;top:452px;background-position:-520px -400px" id="qd">
+    <div class="panel pad" style="left:500px;top:40px;width:284px">
+      <h3><i data-ic="stairs" class="sm"></i>Build stairs<span class="right"><i data-ic="x" class="sm"></i></span></h3>
+      <div class="field">
+        <label>Climbs</label><span class="num w">96<span class="u">u</span></span>
+        <label>Runs</label><span class="num w">192<span class="u">u</span></span>
+        <label>Width</label><span class="num w">128<span class="u">u</span></span>
+        <label>Steps</label><div class="row"><span class="num">6</span><span class="dim" style="font-size:11px">16 high · walkable</span></div>
+        <label>Style</label><div class="seg"><span class="on">Solid</span><span>Open</span><span>Ramp</span></div>
+        <label>Texture</label><span class="sel">same as floor</span>
+      </div>
+      <div class="sep"></div>
+      <div class="row good" style="font-size:11.5px"><i data-ic="ok" class="sm"></i>Fits: 64 u clear above the top step</div>
+      <div class="sep"></div>
+      <div class="row"><span class="btn primary grow">Place <span class="kbd sm">Enter</span></span><span class="btn">Cancel <span class="kbd sm">Esc</span></span></div>
+    </div>
+    <div class="frame-title">D · Build shape: drag it out, tune the numbers, place</div>
+    <div class="note" style="left:20px;top:418px">The preview is the real geometry. Dragging its arrows edits the same numbers as the card.</div>
+  </div>
+</div>
+<script src="vx-scene.js"></script><script src="mock.js"></script>
+<script>
+const A = VX.arena(), S = VX.shots.fly;
+const put = (id, ox, oy, draw) => document.getElementById(id).insertAdjacentHTML('afterbegin', MOCK.world(S, 1600, 900, draw, -ox, -oy));
+// A: hover outline on the step under the crosshair
+put('qa', 550, 210, (W) => { const h = MOCK.pick(A.brushes, W.cam.pos, W.cam.ray(800, 450)); return [W.brush(h.brush, 'hov-line')]; });
+// C: the pillar dragged +32 on X
+put('qc', 250, 200, (W) => {
+  const a = [480, 560, 0], b = [544, 624, 320], d = 32, c = [512 + d, 592, 132];
+  return [
+    W.boxOf(a, b, 'sel-hidden'),
+    W.boxOf([a[0] + d, a[1], a[2]], [b[0] + d, b[1], b[2]], 'ghost-fill'),
+    W.line([576, 624, 0], [576, 464, 0], '', 'stroke="#8cc8ff" stroke-width="1.6" stroke-dasharray="6 5"'),
+    W.dot([576, 560, 0], 4.5, '#8cc8ff', '#06101c'), W.dot([576, 464, 0], 4.5, '#8cc8ff', '#06101c'),
+    W.gizmo(c, 84, { hot: 'axx' }),
+    W.dim([480, 560, 0], [512, 560, 0], '+32', { dy: 20 }),
+  ];
+});
+// D: a ghost flight of six steps on the open floor
+put('qd', 520, 400, (W) => {
+  const out = [], x0 = 300, y0 = 300, wdt = 128, run = 32, rise = 16, n = 6;
+  for (let i = 0; i < n; i++) out.push(W.boxOf([x0 + run * i, y0, 0], [x0 + run * n, y0 + wdt, rise * (i + 1)], 'ghost-fill'));
+  out.push(W.dim([x0, y0, 0], [x0 + run * n, y0, 0], '192', { dy: 18 }));
+  out.push(W.dim([x0 + run * n, y0, 0], [x0 + run * n, y0, rise * n], '96', { dx: 26 }));
+  out.push(W.dim([x0, y0, 0], [x0, y0 + wdt, 0], '128', { dx: -30 }));
+  out.push(W.gizmo([x0 + run * n, y0 + wdt / 2, rise * n], 60));
+  return out;
+});
+MOCK.fillIn();
+</script>

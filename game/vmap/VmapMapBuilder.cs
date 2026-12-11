@@ -52,6 +52,11 @@ public static class VmapMapBuilder
         options ??= new VmapSurfaceOptions { CullOccludedFaces = true };
 
         var root = new Node3D { Name = "VmapWorld" };
+        int blendPageSize = options.BlendAtlasPageSize > 0
+            ? options.BlendAtlasPageSize
+            : VmapBlendAtlas.DefaultPageSize;
+        if (doc.BlendMaps.Count > 0 || _blendPages.Count > 0)
+            UploadBlendAtlas(doc, blendPageSize);
         IReadOnlyList<VmapSurface> surfaces = VmapGeometryBuilder.BuildSurfaces(doc, options);
 
         // Bucket every triangle into its spatial cell, keyed by cell then full material-stack key.
@@ -59,7 +64,7 @@ public static class VmapMapBuilder
         bool baked = EditorLightBake.Active;
         Func<VmapSurface, CellSurface> createCell = s =>
         {
-            var cell = new CellSurface(s.Material, s.StackKey, s.ExtraLayers);
+            var cell = new CellSurface(s.Material, s.StackKey, s.ExtraLayers, s.BlendAtlasPage);
             if (baked)
                 cell.AlbedoAverage = AverageAlbedo(assets, s.Material);
             return cell;
@@ -141,7 +146,7 @@ public static class VmapMapBuilder
                 if (cell.Indices.Count == 0)
                     continue;
                 cell.Pack(mesh);
-                materials.Add(LayeredMaterial(assets, cell.Material, cell.ExtraLayers, cell.StackKey));
+                materials.Add(LayeredMaterial(assets, cell.Material, cell.ExtraLayers, cell.StackKey, cell.BlendAtlasPage));
                 packedCells.Add(cell);
             }
 
@@ -199,6 +204,10 @@ public static class VmapMapBuilder
     {
         NVec3 a = surface.Positions[i0], b = surface.Positions[i1], c = surface.Positions[i2];
         NVec2 ua = surface.Uvs[i0], ub = surface.Uvs[i1], uc = surface.Uvs[i2];
+        bool hasBlend = cell.BlendAtlasPage >= 0 && surface.BlendUvs.Count == surface.Positions.Count;
+        NVec2 ba = hasBlend ? surface.BlendUvs[i0] : default;
+        NVec2 bb = hasBlend ? surface.BlendUvs[i1] : default;
+        NVec2 bc = hasBlend ? surface.BlendUvs[i2] : default;
         NVec3 normal = surface.Normals[i0];
         NVec3 na = normal, nb = surface.Normals[i1], nc = surface.Normals[i2];
         Vector3 gn = Coords.ToGodot(normal);
@@ -267,9 +276,10 @@ public static class VmapMapBuilder
                 if (final.Count < 3) continue;
 
                 // Fan the (convex) piece; colours stay black here and are filled by the parallel passes.
-                (Vector3, Vector3, Vector2, Color) Vtx(NVec3 pt)
+                (Vector3, Vector3, Vector2, Vector2, Color) Vtx(NVec3 pt)
                 {
                     NVec2 uv;
+                    NVec2 buv = default;
                     Vector3 vn = gn;
                     if (canInterp)
                     {
@@ -278,6 +288,8 @@ public static class VmapMapBuilder
                         float w1 = (pu * e2v - e2u * pv) / det;
                         float w2 = (e1u * pv - pu * e1v) / det;
                         uv = ua + (ub - ua) * w1 + (uc - ua) * w2;
+                        if (hasBlend)
+                            buv = ba + (bb - ba) * w1 + (bc - ba) * w2;
 
                         // The NORMAL is interpolated too, with the same weights the UV uses.
                         //
@@ -299,21 +311,22 @@ public static class VmapMapBuilder
                         // meaningless here, but the FIRST vertex's normal is still the wrong answer: fall
                         // back to the nearest source vertex, which is at least a normal that belongs to
                         // this part of the surface.
-                        uv = ua;
                         float da = (pt - a).LengthSquared();
                         float db = (pt - b).LengthSquared();
                         float dc = (pt - c).LengthSquared();
                         NVec3 nn = da <= db && da <= dc ? na : db <= dc ? nb : nc;
                         uv = da <= db && da <= dc ? ua : db <= dc ? ub : uc;
+                        if (hasBlend)
+                            buv = da <= db && da <= dc ? ba : db <= dc ? bb : bc;
                         if (nn.LengthSquared() > 1e-8f)
                             vn = Coords.ToGodot(NVec3.Normalize(nn));
                     }
-                    return (Coords.ToGodot(pt), vn, new Vector2(uv.X, uv.Y), Colors.Black);
+                    return (Coords.ToGodot(pt), vn, new Vector2(uv.X, uv.Y), new Vector2(buv.X, buv.Y), Colors.Black);
                 }
 
-                (Vector3, Vector3, Vector2, Color) first = Vtx(final[0]);
+                (Vector3, Vector3, Vector2, Vector2, Color) first = Vtx(final[0]);
                 for (int t = 1; t + 1 < final.Count; t++)
-                    cell.AddBakedTriangle(first, Vtx(final[t]), Vtx(final[t + 1]));
+                    cell.AddBakedTriangle(first, Vtx(final[t]), Vtx(final[t + 1]), hasBlend);
             }
         }
     }
@@ -404,7 +417,8 @@ public static class VmapMapBuilder
 
             if (!groups.TryGetValue(key, out CellSurface? group))
             {
-                groups[key] = group = new CellSurface(surface.Material, surface.StackKey, surface.ExtraLayers);
+                groups[key] = group = new CellSurface(
+                    surface.Material, surface.StackKey, surface.ExtraLayers, surface.BlendAtlasPage);
                 planes[key] = (NVec3.Zero, NVec3.Zero, 0);
             }
             group.AddTriangle(surface, i0, i1, i2);
@@ -586,6 +600,132 @@ public static class VmapMapBuilder
     /// lit-ness, because the two variants of one shader are different materials.</summary>
     private static readonly Dictionary<string, Material> EditorMaterials = new(StringComparer.OrdinalIgnoreCase);
 
+    // ---- live blend-atlas GPU textures (backlog F2) ------------------------------------------------
+    // Kept alongside the packed atlas layout so a paint stroke updates the existing ImageTexture pages IN PLACE
+    // via ImageTexture.Update(img) — zero mesh rebuild, zero GeometryVersion bump.
+    private static VmapBlendAtlas? _blendAtlas;
+    private static readonly List<ImageTexture> _blendPages = new();
+    private static byte[]? _blendScratch;
+
+    /// <summary>
+    /// Build the blend atlas for <paramref name="doc"/> and upload every page into the live GPU
+    /// <see cref="ImageTexture"/> pool. Existing valid pages of the same size are updated in place so cached
+    /// materials retain their texture bindings.
+    /// </summary>
+    public static VmapBlendAtlas? UploadBlendAtlas(
+        VmapDocument doc, int pageSize = VmapBlendAtlas.DefaultPageSize)
+    {
+        ArgumentNullException.ThrowIfNull(doc);
+        if (doc.BlendMaps.Count == 0)
+        {
+            _blendAtlas = null;
+            if (_blendPages.Count > 0)
+            {
+                _blendPages.Clear();
+                EditorMaterials.Clear();
+            }
+            return null;
+        }
+
+        VmapBlendAtlas atlas = VmapBlendAtlas.Build(doc, pageSize);
+        _blendAtlas = atlas;
+        if (atlas.PageCount == 0)
+        {
+            if (_blendPages.Count > 0)
+            {
+                _blendPages.Clear();
+                EditorMaterials.Clear();
+            }
+            return atlas;
+        }
+
+        int pageBytes = atlas.PageSize * atlas.PageSize * 4;
+        if (_blendScratch is null || _blendScratch.Length != pageBytes)
+            _blendScratch = new byte[pageBytes];
+
+        bool invalidatedBindings = false;
+        for (int p = 0; p < atlas.PageCount; p++)
+        {
+            atlas.RasterizePage(doc, p, _blendScratch);
+            using Image img = Image.CreateFromData(
+                atlas.PageSize, atlas.PageSize, false, Image.Format.Rgba8, _blendScratch);
+
+            if (p < _blendPages.Count
+                && GodotObject.IsInstanceValid(_blendPages[p])
+                && _blendPages[p].GetWidth() == atlas.PageSize
+                && _blendPages[p].GetHeight() == atlas.PageSize)
+            {
+                _blendPages[p].Update(img);
+            }
+            else
+            {
+                ImageTexture tex = ImageTexture.CreateFromImage(img);
+                if (p < _blendPages.Count)
+                {
+                    _blendPages[p] = tex;
+                    invalidatedBindings = true;
+                }
+                else
+                {
+                    _blendPages.Add(tex);
+                }
+            }
+        }
+
+        if (_blendPages.Count > atlas.PageCount)
+        {
+            _blendPages.RemoveRange(atlas.PageCount, _blendPages.Count - atlas.PageCount);
+            invalidatedBindings = true;
+        }
+
+        if (invalidatedBindings)
+            EditorMaterials.Clear();
+
+        return atlas;
+    }
+
+    /// <summary>
+    /// Re-rasterize painted blend-map texels and update the live GPU <see cref="ImageTexture"/> pages in place
+    /// without rebuilding any mesh or bumping <c>GeometryVersion</c>.
+    ///
+    /// Returns <c>true</c> when every page updated in place (normal paint strokes on existing blend maps).
+    /// Returns <c>false</c> when the atlas layout or page count changed (for example, a face gained its first
+    /// blend map) so the caller knows a world rebuild is needed once for the new UV2s.
+    /// </summary>
+    public static bool RefreshBlendAtlas(VmapDocument doc)
+    {
+        ArgumentNullException.ThrowIfNull(doc);
+        if (doc.BlendMaps.Count == 0)
+            return _blendAtlas is null || _blendAtlas.IsEmpty;
+
+        if (_blendAtlas is null
+            || _blendAtlas.PageCount == 0
+            || _blendPages.Count != _blendAtlas.PageCount
+            || !_blendAtlas.MatchesDocumentLayout(doc))
+            return false;
+
+        int pageSize = _blendAtlas.PageSize;
+        int pageBytes = pageSize * pageSize * 4;
+        if (_blendScratch is null || _blendScratch.Length != pageBytes)
+            _blendScratch = new byte[pageBytes];
+
+        for (int p = 0; p < _blendAtlas.PageCount; p++)
+        {
+            ImageTexture tex = _blendPages[p];
+            if (!GodotObject.IsInstanceValid(tex)
+                || tex.GetWidth() != pageSize
+                || tex.GetHeight() != pageSize)
+                return false;
+
+            _blendAtlas.RasterizePage(doc, p, _blendScratch);
+            using Image img = Image.CreateFromData(
+                pageSize, pageSize, false, Image.Format.Rgba8, _blendScratch);
+            tex.Update(img);
+        }
+
+        return true;
+    }
+
     /// <summary>
     /// Average colour of a shader's albedo page, for the bounce: light reflecting off a rust floor is rust,
     /// not grey. q3map2 does exactly this (per-texture reflectivity from the image average). Cached, because
@@ -637,19 +777,21 @@ public static class VmapMapBuilder
     /// something the renderer already understands. Resolved stacks are cached in <see cref="EditorMaterials"/>
     /// by lighting mode plus <see cref="VmapSurface.StackKey"/> so cells sharing a stack share one GPU material.
     ///
-    /// <see cref="VmapBlend.Vertex"/> layers are drawn at full strength for now: steering them needs the
-    /// per-vertex weight channel and a shader that reads it, which the mesh does not yet carry. Drawing them
-    /// unweighted is wrong in degree but right in kind — the layer is visible and the mapper can see the stack
-    /// they built, rather than authoring into a preview that shows nothing.
+    /// When the surface carries a blend-atlas page (<paramref name="blendAtlasPage"/> &gt;= 0) and an extra
+    /// layer uses <see cref="VmapBlend.Vertex"/> with a valid weight channel (<c>0..3</c>), the overlay pass
+    /// uses <see cref="EditorBlendShader"/> bound to the live atlas page <see cref="ImageTexture"/> and the
+    /// channel's RGBA mask. Unpainted or non-<see cref="VmapBlend.Vertex"/> layers stay on the unweighted F1b
+    /// overlay path.
     /// </summary>
     private static Material LayeredMaterial(AssetSystem assets, VmapSurface surface)
-        => LayeredMaterial(assets, surface.Material, surface.ExtraLayers, surface.StackKey);
+        => LayeredMaterial(assets, surface.Material, surface.ExtraLayers, surface.StackKey, surface.BlendAtlasPage);
 
     private static Material LayeredMaterial(
         AssetSystem assets,
         string baseMaterial,
         IReadOnlyList<VmapFaceLayer> extraLayers,
-        string stackKey)
+        string stackKey,
+        int blendAtlasPage = -1)
     {
         Material baseMat = EditorMaterial(assets, baseMaterial);
         if (extraLayers.Count == 0)
@@ -667,23 +809,36 @@ public static class VmapMapBuilder
         {
             if (string.IsNullOrEmpty(layer.Material))
                 continue;
-            var pass = (Material)EditorMaterial(assets, layer.Material).Duplicate();
-            if (pass is BaseMaterial3D pbr)
+
+            Material pass;
+            if (blendAtlasPage >= 0
+                && blendAtlasPage < _blendPages.Count
+                && GodotObject.IsInstanceValid(_blendPages[blendAtlasPage])
+                && layer.Blend == VmapBlend.Vertex
+                && layer.WeightChannel is >= 0 and <= 3)
             {
-                pbr.Transparency = BaseMaterial3D.TransparencyEnum.Alpha;
-                pbr.BlendMode = layer.Blend switch
-                {
-                    VmapBlend.Add => BaseMaterial3D.BlendModeEnum.Add,
-                    VmapBlend.Multiply => BaseMaterial3D.BlendModeEnum.Mul,
-                    _ => BaseMaterial3D.BlendModeEnum.Mix,
-                };
-                // A pass sitting exactly on the surface under it z-fights with it; the depth draw belongs to
-                // the base, which has already laid it down.
-                pbr.DepthDrawMode = BaseMaterial3D.DepthDrawModeEnum.Disabled;
+                pass = CreateBlendPassMaterial(assets, layer, _blendPages[blendAtlasPage]);
             }
-            else if (pass is ShaderMaterial sm)
+            else
             {
-                sm.Shader = EditorWorldShader.OverlayInstance(layer.Blend);
+                pass = (Material)EditorMaterial(assets, layer.Material).Duplicate();
+                if (pass is BaseMaterial3D pbr)
+                {
+                    pbr.Transparency = BaseMaterial3D.TransparencyEnum.Alpha;
+                    pbr.BlendMode = layer.Blend switch
+                    {
+                        VmapBlend.Add => BaseMaterial3D.BlendModeEnum.Add,
+                        VmapBlend.Multiply => BaseMaterial3D.BlendModeEnum.Mul,
+                        _ => BaseMaterial3D.BlendModeEnum.Mix,
+                    };
+                    // A pass sitting exactly on the surface under it z-fights with it; the depth draw belongs to
+                    // the base, which has already laid it down.
+                    pbr.DepthDrawMode = BaseMaterial3D.DepthDrawModeEnum.Disabled;
+                }
+                else if (pass is ShaderMaterial sm)
+                {
+                    sm.Shader = EditorWorldShader.OverlayInstance(layer.Blend);
+                }
             }
             tail.NextPass = pass;
             tail = pass;
@@ -691,6 +846,55 @@ public static class VmapMapBuilder
 
         EditorMaterials[cacheKey] = chain;
         return chain;
+    }
+
+    private static ShaderMaterial CreateBlendPassMaterial(
+        AssetSystem assets, VmapFaceLayer layer, ImageTexture blendAtlas)
+    {
+        bool baked = Lit && EditorLightBake.Active;
+        Shader shader = baked
+            ? EditorBlendShader.BakedInstance(layer.Blend)
+            : Lit
+                ? EditorBlendShader.LitInstance(layer.Blend)
+                : EditorBlendShader.FlatInstance(layer.Blend);
+
+        AssetSystem.LightmapDiffuse diffuse = assets.ResolveLightmapDiffuse(layer.Material);
+        Texture2D? albedo = diffuse.Texture ?? assets.LoadTexture(layer.Material);
+
+        var mat = new ShaderMaterial { Shader = shader };
+        if (albedo is not null)
+            mat.SetShaderParameter(EditorBlendShader.AlbedoTexParam, albedo);
+        mat.SetShaderParameter(EditorBlendShader.AlbedoTintParam,
+            albedo is null ? new Vector3(0.55f, 0.55f, 0.58f) : Vector3.One);
+        mat.SetShaderParameter(EditorBlendShader.UvScaleParam,
+            diffuse.UvScale.X != 0f && diffuse.UvScale.Y != 0f ? diffuse.UvScale : Vector2.One);
+        mat.SetShaderParameter(EditorBlendShader.AlphaCutoffParam, diffuse.AlphaCutoff);
+
+        mat.SetShaderParameter(EditorBlendShader.BlendAtlasParam, blendAtlas);
+        System.Numerics.Vector4 mask = VmapSurface.WeightChannelMask(layer.WeightChannel);
+        mat.SetShaderParameter(EditorBlendShader.ChannelMaskParam,
+            new Vector4(mask.X, mask.Y, mask.Z, mask.W));
+
+        if (Lit)
+        {
+            if (diffuse.Normal is not null)
+                mat.SetShaderParameter(EditorBlendShader.NormalTexParam, diffuse.Normal);
+            mat.SetShaderParameter(EditorBlendShader.NormalStrengthParam, diffuse.Normal is not null ? 1f : 0f);
+
+            float emit = SurfaceEmit(assets, layer.Material);
+            if (diffuse.Glow is not null)
+            {
+                mat.SetShaderParameter(EditorBlendShader.GlowTexParam, diffuse.Glow);
+                mat.SetShaderParameter(EditorBlendShader.GlowEnergyParam, 1.1f);
+            }
+            else if (emit > 0f && albedo is not null)
+            {
+                mat.SetShaderParameter(EditorBlendShader.GlowTexParam, albedo);
+                mat.SetShaderParameter(EditorBlendShader.GlowEnergyParam, Math.Clamp(emit / 1000f, 0.3f, 1.5f));
+            }
+        }
+
+        return mat;
     }
 
     /// <summary>
@@ -833,8 +1037,14 @@ public static class VmapMapBuilder
         return name.Contains("surfacelight", StringComparison.OrdinalIgnoreCase) ? 400f : 0f;
     }
 
-    /// <summary>Drop cached materials (called when a session closes so textures are not pinned forever).</summary>
-    public static void ClearMaterialCache() => EditorMaterials.Clear();
+    /// <summary>Drop cached materials and live blend-atlas textures (called when a session closes so textures are not pinned forever).</summary>
+    public static void ClearMaterialCache()
+    {
+        EditorMaterials.Clear();
+        _blendPages.Clear();
+        _blendAtlas = null;
+        _blendScratch = null;
+    }
 
     /// <summary>
     /// Per-(cell, material stack) vertex accumulator. Vertices are re-indexed as triangles are added, because a
@@ -844,19 +1054,23 @@ public static class VmapMapBuilder
     {
         private readonly Dictionary<int, int> _remap = new();
 
-        public CellSurface(string material, string stackKey, IReadOnlyList<VmapFaceLayer> extraLayers)
+        public CellSurface(
+            string material, string stackKey, IReadOnlyList<VmapFaceLayer> extraLayers, int blendAtlasPage = -1)
         {
             Material = material;
             StackKey = stackKey;
             ExtraLayers = extraLayers;
+            BlendAtlasPage = blendAtlasPage;
         }
 
         public string Material { get; }
         public string StackKey { get; }
         public IReadOnlyList<VmapFaceLayer> ExtraLayers { get; }
+        public int BlendAtlasPage { get; }
         public List<Vector3> Positions { get; } = new();
         public List<Vector3> Normals { get; } = new();
         public List<Vector2> Uvs { get; } = new();
+        public List<Vector2> BlendUvs { get; } = new();
         public List<Color> Colors { get; } = new();
         public List<int> Indices { get; } = new();
 
@@ -872,16 +1086,19 @@ public static class VmapMapBuilder
         /// generated rather than referenced, so they cannot be shared through the source index remap.
         /// </summary>
         public void AddBakedTriangle(
-            (Vector3 P, Vector3 N, Vector2 Uv, Color C) a,
-            (Vector3 P, Vector3 N, Vector2 Uv, Color C) b,
-            (Vector3 P, Vector3 N, Vector2 Uv, Color C) c)
+            (Vector3 P, Vector3 N, Vector2 Uv, Vector2 BlendUv, Color C) a,
+            (Vector3 P, Vector3 N, Vector2 Uv, Vector2 BlendUv, Color C) b,
+            (Vector3 P, Vector3 N, Vector2 Uv, Vector2 BlendUv, Color C) c,
+            bool hasBlendUv)
         {
-            foreach ((Vector3 P, Vector3 N, Vector2 Uv, Color C) v in stackalloc[] { a, b, c })
+            foreach ((Vector3 P, Vector3 N, Vector2 Uv, Vector2 BlendUv, Color C) v in stackalloc[] { a, b, c })
             {
                 Indices.Add(Positions.Count);
                 Positions.Add(v.P);
                 Normals.Add(v.N);
                 Uvs.Add(v.Uv);
+                if (hasBlendUv)
+                    BlendUvs.Add(v.BlendUv);
                 Colors.Add(v.C);
             }
         }
@@ -898,6 +1115,11 @@ public static class VmapMapBuilder
             Normals.Add(Coords.ToGodot(source.Normals[sourceIndex]));
             NVec2 uv = source.Uvs[sourceIndex];
             Uvs.Add(new Vector2(uv.X, uv.Y));
+            if (BlendAtlasPage >= 0 && sourceIndex < source.BlendUvs.Count)
+            {
+                NVec2 buv = source.BlendUvs[sourceIndex];
+                BlendUvs.Add(new Vector2(buv.X, buv.Y));
+            }
             return local;
         }
 
@@ -1064,7 +1286,11 @@ public static class VmapMapBuilder
             arrays[(int)Mesh.ArrayType.Vertex] = Positions.ToArray();
             arrays[(int)Mesh.ArrayType.Normal] = Normals.ToArray();
             arrays[(int)Mesh.ArrayType.TexUV] = Uvs.ToArray();
-            if (Colors.Count == Positions.Count && Colors.Count > 0)
+            bool hasBlendUvs = BlendUvs.Count == Positions.Count && BlendUvs.Count > 0;
+            bool hasColors = Colors.Count == Positions.Count && Colors.Count > 0;
+            if (hasBlendUvs)
+                arrays[(int)Mesh.ArrayType.TexUV2] = BlendUvs.ToArray();
+            if (hasColors)
             {
                 // The mesh COLOR channel is stored 8-bit and CLAMPED to [0,1] — and baked light is not: a
                 // fixture-adjacent vertex routinely carries 2-6. Packed raw, everything bright saturates to
@@ -1101,6 +1327,11 @@ public static class VmapMapBuilder
 
                 // Tangents, because a normal map without them has no frame to be expressed in — the deluxe
                 // term would then shade every pixel against the flat normal and change nothing.
+                arrays[(int)Mesh.ArrayType.Tangent] = BuildTangents();
+            }
+            else if (Lit && hasBlendUvs)
+            {
+                // Real-time lit blend overlays sample NORMAL_MAP, so provide an orthonormal tangent frame.
                 arrays[(int)Mesh.ArrayType.Tangent] = BuildTangents();
             }
             arrays[(int)Mesh.ArrayType.Index] = Indices.ToArray();

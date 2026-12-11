@@ -67,7 +67,7 @@ public sealed class VmapBlendAtlas
             return byHeight != 0 ? byHeight : a.Id.CompareTo(b.Id);
         });
 
-        int page = 0, shelfY = 0, shelfH = 0, cursorX = 0;
+        int page = 0, shelfY = 0, shelfH = 0, cursorX = 0, maxPage = -1;
         foreach (VmapBlendMap m in ordered)
         {
             int w = m.Width + Gutter * 2;
@@ -80,6 +80,7 @@ public sealed class VmapBlendAtlas
                 if (cursorX > 0 || shelfY > 0 || shelfH > 0)
                     page++;
                 atlas._slots[m.Id] = new Slot(page, Gutter, Gutter, m.Width, m.Height);
+                maxPage = Math.Max(maxPage, page);
                 page++;
                 shelfY = 0;
                 shelfH = 0;
@@ -102,12 +103,147 @@ public sealed class VmapBlendAtlas
             }
 
             atlas._slots[m.Id] = new Slot(page, cursorX + Gutter, shelfY + Gutter, m.Width, m.Height);
+            maxPage = Math.Max(maxPage, page);
             cursorX += w;
             shelfH = Math.Max(shelfH, h);
         }
 
-        atlas.PageCount = atlas._slots.Count == 0 ? 0 : page + 1;
+        atlas.PageCount = maxPage + 1;
         return atlas;
+    }
+
+    /// <summary>
+    /// True when <paramref name="doc"/>'s valid blend maps have the exact same ids and dimensions this atlas
+    /// was packed from — meaning a live paint stroke can re-rasterize and upload pages in place without
+    /// rebuilding mesh UV2s or changing page bindings.
+    /// </summary>
+    public bool MatchesDocumentLayout(VmapDocument doc)
+    {
+        ArgumentNullException.ThrowIfNull(doc);
+        int validCount = 0;
+        for (int i = 0; i < doc.BlendMaps.Count; i++)
+        {
+            VmapBlendMap m = doc.BlendMaps[i];
+            if (!m.IsValid)
+                continue;
+            validCount++;
+            if (!_slots.TryGetValue(m.Id, out Slot slot) || slot.Width != m.Width || slot.Height != m.Height)
+                return false;
+        }
+        return validCount == _slots.Count;
+    }
+
+    /// <summary>
+    /// Allocate and rasterize every atlas page into <c>PageSize x PageSize x 4</c> RGBA8 buffers, blitting each
+    /// slot's texels and replicating its <see cref="Gutter"/> border (clamping edge texels into the 2-texel
+    /// gutter on all four sides and corners so bilinear filtering never bleeds from neighbouring faces).
+    /// </summary>
+    public byte[][] RasterizePages(VmapDocument doc)
+    {
+        ArgumentNullException.ThrowIfNull(doc);
+        if (PageCount == 0)
+            return Array.Empty<byte[]>();
+
+        int pageBytes = PageSize * PageSize * 4;
+        var pages = new byte[PageCount][];
+        for (int p = 0; p < PageCount; p++)
+            pages[p] = new byte[pageBytes];
+
+        for (int i = 0; i < doc.BlendMaps.Count; i++)
+        {
+            VmapBlendMap bm = doc.BlendMaps[i];
+            if (!bm.IsValid)
+                continue;
+            if (!_slots.TryGetValue(bm.Id, out Slot slot) || slot.Page < 0 || slot.Page >= PageCount)
+                continue;
+            if (bm.Width != slot.Width || bm.Height != slot.Height)
+                continue;
+            BlitSlot(bm, slot, pages[slot.Page]);
+        }
+
+        return pages;
+    }
+
+    /// <summary>
+    /// Rasterize a single atlas <paramref name="page"/> into a caller-supplied <c>PageSize x PageSize x 4</c>
+    /// RGBA8 buffer, clearing unused areas to zero and replicating each slot's <see cref="Gutter"/> border.
+    /// </summary>
+    public void RasterizePage(VmapDocument doc, int page, byte[] dst)
+    {
+        ArgumentNullException.ThrowIfNull(doc);
+        ArgumentNullException.ThrowIfNull(dst);
+        if (page < 0 || page >= PageCount)
+            throw new ArgumentOutOfRangeException(nameof(page));
+
+        int required = PageSize * PageSize * 4;
+        if (dst.Length < required)
+            throw new ArgumentException($"Destination buffer must be at least {required} bytes.", nameof(dst));
+
+        Array.Clear(dst, 0, required);
+
+        for (int i = 0; i < doc.BlendMaps.Count; i++)
+        {
+            VmapBlendMap bm = doc.BlendMaps[i];
+            if (!bm.IsValid)
+                continue;
+            if (!_slots.TryGetValue(bm.Id, out Slot slot) || slot.Page != page)
+                continue;
+            if (bm.Width != slot.Width || bm.Height != slot.Height)
+                continue;
+            BlitSlot(bm, slot, dst);
+        }
+    }
+
+    private void BlitSlot(VmapBlendMap bm, Slot slot, byte[] dst)
+    {
+        byte[] src = bm.Texels;
+        int w = slot.Width;
+        int h = slot.Height;
+
+        int dyStart = Math.Max(0, slot.Y - Gutter);
+        int dyEnd = Math.Min(PageSize, slot.Y + h + Gutter);
+        int leftStart = Math.Max(0, slot.X - Gutter);
+        int leftEnd = Math.Min(PageSize, slot.X);
+        int copyStart = Math.Max(0, slot.X);
+        int copyEnd = Math.Min(PageSize, slot.X + w);
+        int rightStart = Math.Max(0, slot.X + w);
+        int rightEnd = Math.Min(PageSize, slot.X + w + Gutter);
+
+        for (int dy = dyStart; dy < dyEnd; dy++)
+        {
+            int sy = Math.Clamp(dy - slot.Y, 0, h - 1);
+            int srcRowOffset = sy * w * 4;
+            int dstRowOffset = dy * PageSize * 4;
+
+            if (copyEnd > copyStart)
+            {
+                Buffer.BlockCopy(
+                    src, srcRowOffset + (copyStart - slot.X) * 4,
+                    dst, dstRowOffset + copyStart * 4,
+                    (copyEnd - copyStart) * 4);
+            }
+
+            // Replicate left edge (and top-left / bottom-left corners when sy is clamped to 0 or h - 1).
+            for (int dx = leftStart; dx < leftEnd; dx++)
+            {
+                int d = dstRowOffset + dx * 4;
+                dst[d] = src[srcRowOffset];
+                dst[d + 1] = src[srcRowOffset + 1];
+                dst[d + 2] = src[srcRowOffset + 2];
+                dst[d + 3] = src[srcRowOffset + 3];
+            }
+
+            // Replicate right edge (and top-right / bottom-right corners when sy is clamped to 0 or h - 1).
+            int srcRightOffset = srcRowOffset + (w - 1) * 4;
+            for (int dx = rightStart; dx < rightEnd; dx++)
+            {
+                int d = dstRowOffset + dx * 4;
+                dst[d] = src[srcRightOffset];
+                dst[d + 1] = src[srcRightOffset + 1];
+                dst[d + 2] = src[srcRightOffset + 2];
+                dst[d + 3] = src[srcRightOffset + 3];
+            }
+        }
     }
 
     /// <summary>

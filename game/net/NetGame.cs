@@ -134,6 +134,7 @@ public sealed partial class NetGame : Node3D
     // geometry never reflects an edit: the overlay outline moves and the wall stays put.
     private Node3D? _editorMapRoot;
     private int _editorMapVersion = -1;
+    private int _lastEditorBlendVersion = -1;
 
     /// <summary>The editor's live light rig (design doc §10.1 rung 1); null when lighting is off.</summary>
     private Vmap.EditorLighting? _editorLights;
@@ -9214,11 +9215,6 @@ public sealed partial class NetGame : Node3D
             return;
         }
 
-        // Painted texels changed but no geometry did, so the atlas needs a re-upload and the world does NOT
-        // need a rebuild — which is the whole reason a blend map beats a per-vertex weight.
-        if (op is VortexArena.Formats.Vmap.PaintBlendOp or VortexArena.Formats.Vmap.SetBlendRegionOp)
-            _editor?.BumpBlendVersion();
-
         if (!session.Apply(op))
         {
             // The op landed on the server but not here: the two documents no longer agree, and every op after
@@ -9228,7 +9224,12 @@ public sealed partial class NetGame : Node3D
             return;
         }
 
-        _editor.BumpGeometryVersion();
+        // Painted texels changed but no geometry did, so the atlas needs a re-upload and the world does NOT
+        // need a rebuild — which is the whole reason a blend map beats a per-vertex weight.
+        if (op is VortexArena.Formats.Vmap.PaintBlendOp or VortexArena.Formats.Vmap.SetBlendRegionOp)
+            _editor.BumpBlendVersion();
+        else
+            _editor.BumpGeometryVersion();
         RefreshEditorWorld();
     }
 
@@ -9353,6 +9354,7 @@ public sealed partial class NetGame : Node3D
                     _editorMapRoot.QueueFree();
                 _editorMapRoot = null;
                 _editorMapVersion = -1;
+                _lastEditorBlendVersion = -1;
                 if (_editorLights is not null && GodotObject.IsInstanceValid(_editorLights))
                     _editorLights.QueueFree();
                 _editorLights = null;
@@ -9376,7 +9378,19 @@ public sealed partial class NetGame : Node3D
             _editor.GeometryVersion, _editor.GametypeFilter, _editor.IncludeToolBrushes,
             _editor.CullOccludedFaces, lit, _editor.Visibility.Version);
         if (_editorMapVersion == viewKey)
-            return;
+        {
+            if (_editor.BlendVersion == _lastEditorBlendVersion)
+                return;
+
+            using var _blendScope = VortexArena.Game.Client.FrameProfiler.Scope("editor.world");
+            if (Vmap.VmapMapBuilder.RefreshBlendAtlas(_editor.Document!))
+            {
+                _lastEditorBlendVersion = _editor.BlendVersion;
+                return;
+            }
+            // Atlas layout or page count changed (e.g. a brand-new face received its first blend map):
+            // fall through once to rebuild the world so mesh UV2s and page bindings match.
+        }
 
         using var _scope = VortexArena.Game.Client.FrameProfiler.Scope("editor.world");
 
@@ -9488,6 +9502,7 @@ public sealed partial class NetGame : Node3D
         }
         AddChild(_editorMapRoot);
         _editorMapVersion = viewKey;
+        _lastEditorBlendVersion = _editor.BlendVersion;
 
         // The regenerated world carries its own "Portals" node, so the portal renderer has to be re-pointed at
         // it — including after every edit, since the rebuild frees the nodes it was holding.

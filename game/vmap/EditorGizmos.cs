@@ -127,6 +127,18 @@ public sealed partial class EditorGizmos : Node3D
 
         bool anything = false;
 
+        // --- K4/K5/K6 Blocks workspace: amber ghost box, fill/break volume, stamp preview, and 2-click jump-pad arcs ---
+        if (c.BlocksWorkspaceActive)
+        {
+            anything |= DrawBlocksWorkspaceGhost(c, doc);
+            if (c.ShowEntityLinks || c.ShowJumpPadArcs)
+                anything |= DrawEntityLinksAndJumpPads(c, doc);
+            if (c.ShowPlayerGhost)
+                anything |= DrawPlayerSizeGhost(c);
+            EmitOverlaySurfaces();
+            return;
+        }
+
         // --- selection (or start-origin faint wireframe ghost while dragging, H9) ---
         if (c.Session is { } session)
         {
@@ -227,8 +239,13 @@ public sealed partial class EditorGizmos : Node3D
 
         // Only open a surface when there is something to put in it: ImmediateMesh errors on SurfaceEnd with no
         // vertices, and an idle editor (nothing hovered, nothing selected) is the common case.
-        _overlayMesh.ClearSurfaces();
         _ = anything;
+        EmitOverlaySurfaces();
+    }
+
+    private void EmitOverlaySurfaces()
+    {
+        _overlayMesh.ClearSurfaces();
 
         // Fills first, outlines second: the translucent face wash reads as "this is the thing", and drawing the
         // crisp outline over it keeps the exact boundary legible against busy level art.

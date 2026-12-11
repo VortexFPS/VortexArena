@@ -106,7 +106,7 @@ public readonly record struct EditorInspectorSnapshot
 /// Declares the union of all touched ids up front so <see cref="VmapEditSession"/> snapshots every
 /// modified object before <see cref="Apply"/> runs.
 /// </summary>
-public sealed class CompositeVmapOp : IVmapOp
+public sealed class CompositeVmapOp : IVmapBlockOp
 {
     private readonly IVmapOp[] _ops;
     private readonly string _description;
@@ -114,6 +114,7 @@ public sealed class CompositeVmapOp : IVmapOp
     private readonly int[] _patchIds;
     private readonly int[] _entityIds;
     private readonly VmapBlendRegion[] _blendRegions;
+    private VmapBlockDelta? _lastBlockDelta;
 
     public CompositeVmapOp(string description, IReadOnlyList<IVmapOp> ops)
     {
@@ -158,22 +159,42 @@ public sealed class CompositeVmapOp : IVmapOp
     public IReadOnlyList<int> TouchedPatchIds => _patchIds;
     public IReadOnlyList<int> TouchedEntityIds => _entityIds;
     public IReadOnlyList<VmapBlendRegion> TouchedBlendRegions => _blendRegions;
+    public VmapBlockDelta? LastBlockDelta => _lastBlockDelta;
 
     public string Describe() => _description;
 
     public bool Apply(VmapDocument doc)
     {
         ArgumentNullException.ThrowIfNull(doc);
+        _lastBlockDelta = null;
         if (_ops.Length == 0)
             return false;
 
+        int initialBlockSize = doc.Blocks.BlockSize;
+        List<VmapBlockCellDelta>? blockChanges = null;
         bool anyApplied = false;
         for (int i = 0; i < _ops.Length; i++)
         {
             if (!_ops[i].Apply(doc))
                 return false;
             anyApplied = true;
+
+            if (_ops[i] is IVmapBlockOp blockOp && blockOp.LastBlockDelta is { IsEmpty: false } delta)
+            {
+                blockChanges ??= new List<VmapBlockCellDelta>(delta.Changes.Count);
+                for (int c = 0; c < delta.Changes.Count; c++)
+                    blockChanges.Add(delta.Changes[c]);
+            }
         }
+
+        if (anyApplied && ((blockChanges is { Count: > 0 }) || initialBlockSize != doc.Blocks.BlockSize))
+        {
+            _lastBlockDelta = new VmapBlockDelta(
+                initialBlockSize,
+                doc.Blocks.BlockSize,
+                (IReadOnlyList<VmapBlockCellDelta>?)blockChanges ?? Array.Empty<VmapBlockCellDelta>());
+        }
+
         return anyApplied;
     }
 }

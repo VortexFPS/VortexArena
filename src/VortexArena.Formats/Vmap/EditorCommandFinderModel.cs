@@ -330,6 +330,20 @@ public static class EditorCommandFinderModel
         Add("light.bsp", "Compare Original BSP", "Lighting", "Flip between live edited geometry and the original compiled BSP.", "editor_show_bsp", EditorIconId.StatusWarning, "original ground truth");
         Add("light.ent_occlude", "Toggle Entity Occlusion", "Lighting", "Cull entity helper boxes that stand behind solid walls.", "toggle cl_editor_entity_occlusion", EditorIconId.ActionHide, "walls xray");
 
+        // ---- Blocks Workspace (K4–K8) ----
+        Add("blocks.palette", "Block Palette", "Blocks", "Open the block material, shape, gameplay piece, and saved build palette.", "editor_block_palette", EditorIconId.WorkspaceBlocks, "blocks e palette materials shapes builds");
+        Add("blocks.rotate", "Turn Block Piece 90°", "Blocks", "Rotate the active block shape, gameplay piece, or saved build stamp 90 degrees.", "editor_block_rotate", EditorIconId.ModeRotate, "blocks r turn rotate");
+        Add("blocks.flip", "Flip Block Top / Bottom", "Blocks", "Toggle upper-half slab or inverted block orientation (Shift+R).", "editor_block_rotate flip", EditorIconId.ModeRotate, "blocks slab flip invert top");
+        Add("blocks.fly", "Toggle Walk / Fly in Blocks", "Blocks", "Toggle between flying and walking mode in the Blocks workspace.", "editor_block_fly", EditorIconId.WorkspaceFly, "blocks f fly walk");
+        Add("blocks.size_16", "Block Size: 16u (Fine)", "Blocks", "Switch the block layer cell size to 16 Quake units.", "editor_block_size 16", EditorIconId.ActionGrid, "blocks size 16 fine");
+        Add("blocks.size_32", "Block Size: 32u (Standard)", "Blocks", "Switch the block layer cell size to 32 Quake units.", "editor_block_size 32", EditorIconId.ActionGrid, "blocks size 32 standard");
+        Add("blocks.size_64", "Block Size: 64u (Large)", "Blocks", "Switch the block layer cell size to 64 Quake units.", "editor_block_size 64", EditorIconId.ActionGrid, "blocks size 64 large");
+        Add("blocks.fill_solid", "Fill Mode: Solid", "Blocks", "Fill every block inside a dragged Hold-RMB box.", "editor_block_fillmode solid", EditorIconId.WorkspaceBlocks, "blocks fill solid");
+        Add("blocks.fill_hollow", "Fill Mode: Hollow", "Blocks", "Fill only the six outer walls of a dragged Hold-RMB box.", "editor_block_fillmode hollow", EditorIconId.WorkspaceBlocks, "blocks fill hollow room");
+        Add("blocks.fill_frame", "Fill Mode: Frame", "Blocks", "Fill only the twelve structural edges of a dragged Hold-RMB box.", "editor_block_fillmode frame", EditorIconId.WorkspaceBlocks, "blocks fill frame cage");
+        Add("blocks.convert", "Convert Blocks to Brushes", "Blocks", "Merge blocks into minimal convex map brushes in one undo step.", "editor_block_convert", EditorIconId.ToolBrush, "blocks convert brushes merge k7");
+        Add("blocks.save_build", "Save Build Stamp (.vbuild)", "Blocks", "Save the recent fill box or block build as a reusable .vbuild stamp.", "editor_block_save_build custom_build", EditorIconId.ActionSave, "blocks save build stamp prefab vbuild");
+
         // ---- Map & Playtest ----
         Add("map.check", "Check Map Problems", "Map", "Run the live map checker and toggle the clickable Problems panel.", "editor_check_map", EditorIconId.StatusWarning, "problems checker leaks spawns steps doorways lights jumppads");
         Add("map.save", "Save Map", "Map", "Save the current .vmap document to disk.", "editor_save", EditorIconId.ActionSave, "write disk ctrl+s");

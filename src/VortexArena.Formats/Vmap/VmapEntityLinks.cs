@@ -156,8 +156,41 @@ public static class VmapEntityLinks
 
         Vector3 startPos = GetEntityPosition(doc, pad);
         Vector3 targetPos = GetEntityPosition(doc, target);
-        float grav = gravity > 0f && float.IsFinite(gravity) ? gravity : DefaultGravity;
         float height = ReadFloatKey(pad, "height", 0f);
+        return ComputeJumpPadArcBetween(doc, pad, pad.Id, target.Id, startPos, targetPos, height, gravity, sampleCount);
+    }
+
+    /// <summary>
+    /// Preview the exact ballistic jump-pad trajectory from <paramref name="startPos"/> to an arbitrary
+    /// <paramref name="targetPos"/> (used during K6 two-click jump-pad aiming before the <c>target_position</c>
+    /// entity is committed), checking both solid brushes and <see cref="VmapDocument.Blocks"/> for obstructions.
+    /// </summary>
+    public static JumpPadArc ComputeJumpPadArcPreview(
+        VmapDocument doc,
+        Vector3 startPos,
+        Vector3 targetPos,
+        float height = 0f,
+        int padEntityId = 0,
+        float gravity = DefaultGravity,
+        int sampleCount = DefaultSampleCount)
+    {
+        ArgumentNullException.ThrowIfNull(doc);
+        VmapEntity? pad = padEntityId != 0 ? doc.FindEntity(padEntityId) : null;
+        return ComputeJumpPadArcBetween(doc, pad, padEntityId, 0, startPos, targetPos, height, gravity, sampleCount);
+    }
+
+    private static JumpPadArc ComputeJumpPadArcBetween(
+        VmapDocument doc,
+        VmapEntity? pad,
+        int padEntityId,
+        int targetEntityId,
+        Vector3 startPos,
+        Vector3 targetPos,
+        float height,
+        float gravity,
+        int sampleCount)
+    {
+        float grav = gravity > 0f && float.IsFinite(gravity) ? gravity : DefaultGravity;
 
         (Vector3 launchVel, float flightTime) = CalculateJumpPadVelocity(startPos, targetPos, height, grav);
 
@@ -165,8 +198,8 @@ public static class VmapEntityLinks
         {
             bool misses = (targetPos - startPos).LengthSquared() > 1f;
             return new JumpPadArc(
-                pad.Id,
-                target.Id,
+                padEntityId,
+                targetEntityId,
                 startPos,
                 targetPos,
                 new[] { startPos, targetPos },
@@ -187,6 +220,7 @@ public static class VmapEntityLinks
 
         // Gather solid obstacle brushes once (exclude tool brushes, trigger volumes, and the pad's own brushes).
         List<SolidObstacle> obstacles = CollectObstacles(doc, pad);
+        bool hasBlocks = doc.Blocks.TotalBlockCount > 0;
 
         bool hitsCeiling = false;
         bool missesTarget = false;
@@ -201,8 +235,42 @@ public static class VmapEntityLinks
             float t = flightTime * i / segments;
             Vector3 next = i == segments ? targetPos : EvalBallistic(startPos, launchVel, grav, t);
 
+            bool hitAny = false;
+            float hitFrac = float.MaxValue;
+            Vector3 hitPos = next;
+            Vector3 hitNormal = Vector3.UnitZ;
+
             if (obstacles.Count > 0
-                && TryTraceObstacles(obstacles, prev, next, out float hitFrac, out Vector3 hitPos, out Vector3 hitNormal))
+                && TryTraceObstacles(obstacles, prev, next, out float brushFrac, out Vector3 brushPos, out Vector3 brushNormal))
+            {
+                hitAny = true;
+                hitFrac = brushFrac;
+                hitPos = brushPos;
+                hitNormal = brushNormal;
+            }
+
+            if (hasBlocks)
+            {
+                Vector3 seg = next - prev;
+                float segLen = seg.Length();
+                if (segLen > 1e-4f)
+                {
+                    BlockRaycastHit blk = doc.Blocks.Raycast(prev, seg / segLen, segLen);
+                    if (blk.Hit && blk.Distance > 1e-3f)
+                    {
+                        float blkFrac = Math.Clamp(blk.Distance / segLen, 0f, 1f);
+                        if (!hitAny || blkFrac < hitFrac)
+                        {
+                            hitAny = true;
+                            hitFrac = blkFrac;
+                            hitPos = blk.HitPoint;
+                            hitNormal = blk.FaceNormal;
+                        }
+                    }
+                }
+            }
+
+            if (hitAny)
             {
                 // Landing right on a floor surface at TargetPos is a clean arrival, not an obstruction.
                 bool cleanArrival = (hitPos - targetPos).LengthSquared() <= 16f && hitNormal.Z > 0.5f;
@@ -227,8 +295,8 @@ public static class VmapEntityLinks
         }
 
         return new JumpPadArc(
-            pad.Id,
-            target.Id,
+            padEntityId,
+            targetEntityId,
             startPos,
             targetPos,
             points.ToArray(),
@@ -412,9 +480,9 @@ public static class VmapEntityLinks
         return EntityLinkKind.Generic;
     }
 
-    private static List<SolidObstacle> CollectObstacles(VmapDocument doc, VmapEntity pad)
+    private static List<SolidObstacle> CollectObstacles(VmapDocument doc, VmapEntity? pad)
     {
-        var ignoredBrushes = new HashSet<int>(pad.BrushIds);
+        var ignoredBrushes = pad is not null ? new HashSet<int>(pad.BrushIds) : new HashSet<int>();
         foreach (VmapEntity e in doc.Entities)
         {
             if (e.IsBrushEntity && VmapVisibility.IsTriggerEntity(e))

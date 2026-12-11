@@ -397,6 +397,14 @@ public static class VmapOpWire
                 AppendIds(sb, conv.WireBrushIds);
                 return sb.ToString();
 
+            case SetDecorCorrectionOp dc:
+                return string.Create(CultureInfo.InvariantCulture,
+                    $"decorcorr {(dc.Remove ? 1 : 0)} {(dc.Ignore ? 1 : 0)} {Escape(dc.TargetKey)} {Escape(dc.OverrideClass)} {Escape(dc.RoomName)} {Escape(dc.RoomRole)}");
+
+            case SetDecorStateOp ds:
+                AppendDecorState(sb, ds);
+                return sb.ToString();
+
             default:
                 // PasteOp is the one op with no verb of its own: its RESULT is what replicates, encoded as an
                 // AddObjectsOp by SerializeAfterApply once the ids exist.
@@ -1007,6 +1015,24 @@ public static class VmapOpWire
                     return null;
                 }
 
+                case "decorcorr":
+                {
+                    if (tok.Length < 7)
+                        return null;
+                    bool remove = int.Parse(tok[1], CultureInfo.InvariantCulture) != 0;
+                    bool ignore = int.Parse(tok[2], CultureInfo.InvariantCulture) != 0;
+                    return new SetDecorCorrectionOp(
+                        targetKey: Unescape(tok[3]),
+                        overrideClass: Unescape(tok[4]),
+                        roomName: Unescape(tok[5]),
+                        roomRole: Unescape(tok[6]),
+                        ignore: ignore,
+                        remove: remove);
+                }
+
+                case "decorstate":
+                    return TryReadDecorState(tok);
+
                 default:
                     return null;
             }
@@ -1431,6 +1457,198 @@ public static class VmapOpWire
             return false;
         value = int.Parse(tok[at++], CultureInfo.InvariantCulture);
         return value >= 0;
+    }
+
+    private const int MaxDecorWireEntries = 16384;
+
+    private static void AppendDecorState(StringBuilder sb, SetDecorStateOp op)
+    {
+        VmapDecorState st = op.NewState;
+        DecorRecipeState r = st.Recipe;
+        sb.Append("decorstate ")
+          .Append(Escape(op.Describe())).Append(' ')
+          .Append(Escape(r.ThemeId)).Append(' ')
+          .Append(Escape(r.VariantId)).Append(' ')
+          .Append(r.Seed).Append(' ')
+          .Append(Fmt(r.Detail)).Append(' ')
+          .Append(Fmt(r.Wear)).Append(' ')
+          .Append(Fmt(r.Clutter)).Append(' ')
+          .Append(Fmt(r.Greenery)).Append(' ')
+          .Append(Fmt(r.LightWarmth)).Append(' ')
+          .Append(Fmt(r.Brightness)).Append(' ')
+          .Append(r.KeepItems ? 1 : 0).Append(' ')
+          .Append(r.KeepCustomTextures ? 1 : 0).Append(' ')
+          .Append(r.KeepCustomLights ? 1 : 0);
+
+        sb.Append(' ').Append(st.Corrections.Count);
+        for (int i = 0; i < st.Corrections.Count; i++)
+        {
+            DecorCorrection c = st.Corrections[i];
+            sb.Append(' ').Append(Escape(c.TargetKey))
+              .Append(' ').Append(Escape(c.OverrideClass))
+              .Append(' ').Append(Escape(c.RoomName))
+              .Append(' ').Append(Escape(c.RoomRole))
+              .Append(' ').Append(c.Ignore ? 1 : 0);
+        }
+
+        sb.Append(' ').Append(r.RoomOverrides.Count);
+        for (int i = 0; i < r.RoomOverrides.Count; i++)
+        {
+            DecorRoomOverride ro = r.RoomOverrides[i];
+            sb.Append(' ').Append(Escape(ro.RoomKey))
+              .Append(' ').Append(ro.ThemeId is null ? "\\n" : Escape(ro.ThemeId))
+              .Append(' ').Append(ro.VariantId is null ? "\\n" : Escape(ro.VariantId))
+              .Append(' ').Append(ro.Seed.HasValue ? ro.Seed.Value.ToString(CultureInfo.InvariantCulture) : "-")
+              .Append(' ').Append(ro.Detail.HasValue ? Fmt(ro.Detail.Value) : "-")
+              .Append(' ').Append(ro.Wear.HasValue ? Fmt(ro.Wear.Value) : "-")
+              .Append(' ').Append(ro.Clutter.HasValue ? Fmt(ro.Clutter.Value) : "-")
+              .Append(' ').Append(ro.Greenery.HasValue ? Fmt(ro.Greenery.Value) : "-")
+              .Append(' ').Append(ro.LightWarmth.HasValue ? Fmt(ro.LightWarmth.Value) : "-")
+              .Append(' ').Append(ro.Brightness.HasValue ? Fmt(ro.Brightness.Value) : "-")
+              .Append(' ').Append(Escape(string.Join(",", ro.HiddenLayers)));
+        }
+
+        sb.Append(' ').Append(r.PieceOverrides.Count);
+        for (int i = 0; i < r.PieceOverrides.Count; i++)
+        {
+            DecorPieceOverride po = r.PieceOverrides[i];
+            sb.Append(' ').Append(Escape(po.PieceId))
+              .Append(' ').Append(po.Pinned ? 1 : 0)
+              .Append(' ').Append(po.Removed ? 1 : 0)
+              .Append(' ').Append(Escape(po.SwapModuleOrPropId))
+              .Append(' ');
+            AppendVec(sb, po.NudgeOffset);
+            sb.Append(' ').Append(Fmt(po.YawOffsetDeg))
+              .Append(' ').Append(po.LightIntensityOverride.HasValue ? Fmt(po.LightIntensityOverride.Value) : "-");
+        }
+
+        sb.Append(' ').Append(r.PaintedMasks.Count);
+        for (int i = 0; i < r.PaintedMasks.Count; i++)
+        {
+            DecorPaintedMaskChannel m = r.PaintedMasks[i];
+            sb.Append(' ').Append(Escape(m.TargetKey))
+              .Append(' ').Append(Escape(m.Channel))
+              .Append(' ');
+            AppendVec(sb, m.Center);
+            sb.Append(' ').Append(Fmt(m.Radius))
+              .Append(' ').Append(Fmt(m.Strength));
+        }
+    }
+
+    private static SetDecorStateOp? TryReadDecorState(string[] tok)
+    {
+        // verb + label + 12 recipe tokens + 4 list counts minimum = 18 tokens
+        if (tok.Length < 18)
+            return null;
+
+        int at = 1;
+        string label = Unescape(tok[at++]);
+        var state = new VmapDecorState();
+        DecorRecipeState r = state.Recipe;
+        r.ThemeId = Unescape(tok[at++]);
+        r.VariantId = Unescape(tok[at++]);
+        r.Seed = int.Parse(tok[at++], CultureInfo.InvariantCulture);
+        r.Detail = ReadFloat(tok[at++]);
+        r.Wear = ReadFloat(tok[at++]);
+        r.Clutter = ReadFloat(tok[at++]);
+        r.Greenery = ReadFloat(tok[at++]);
+        r.LightWarmth = ReadFloat(tok[at++]);
+        r.Brightness = ReadFloat(tok[at++]);
+        r.KeepItems = int.Parse(tok[at++], CultureInfo.InvariantCulture) != 0;
+        r.KeepCustomTextures = int.Parse(tok[at++], CultureInfo.InvariantCulture) != 0;
+        r.KeepCustomLights = int.Parse(tok[at++], CultureInfo.InvariantCulture) != 0;
+
+        if (!TryCount(tok, ref at, out int corrCount) || corrCount > MaxDecorWireEntries
+            || !Fits(tok, at, corrCount, stride: 5, trailing: 3))
+            return null;
+        for (int i = 0; i < corrCount; i++)
+        {
+            state.Corrections.Add(new DecorCorrection
+            {
+                TargetKey = Unescape(tok[at++]),
+                OverrideClass = Unescape(tok[at++]),
+                RoomName = Unescape(tok[at++]),
+                RoomRole = Unescape(tok[at++]),
+                Ignore = int.Parse(tok[at++], CultureInfo.InvariantCulture) != 0,
+            });
+        }
+
+        if (!TryCount(tok, ref at, out int roomCount) || roomCount > MaxDecorWireEntries
+            || !Fits(tok, at, roomCount, stride: 11, trailing: 2))
+            return null;
+        for (int i = 0; i < roomCount; i++)
+        {
+            var ro = new DecorRoomOverride
+            {
+                RoomKey = Unescape(tok[at++]),
+                ThemeId = tok[at] == "\\n" ? null : Unescape(tok[at]),
+                VariantId = tok[at + 1] == "\\n" ? null : Unescape(tok[at + 1]),
+                Seed = tok[at + 2] == "-" ? null : int.Parse(tok[at + 2], CultureInfo.InvariantCulture),
+                Detail = tok[at + 3] == "-" ? null : ReadFloat(tok[at + 3]),
+                Wear = tok[at + 4] == "-" ? null : ReadFloat(tok[at + 4]),
+                Clutter = tok[at + 5] == "-" ? null : ReadFloat(tok[at + 5]),
+                Greenery = tok[at + 6] == "-" ? null : ReadFloat(tok[at + 6]),
+                LightWarmth = tok[at + 7] == "-" ? null : ReadFloat(tok[at + 7]),
+                Brightness = tok[at + 8] == "-" ? null : ReadFloat(tok[at + 8]),
+            };
+            string hiddenCsv = Unescape(tok[at + 9]);
+            at += 10;
+            if (!string.IsNullOrEmpty(hiddenCsv))
+            {
+                foreach (string layer in hiddenCsv.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                    ro.HiddenLayers.Add(layer);
+            }
+            r.RoomOverrides.Add(ro);
+        }
+
+        if (!TryCount(tok, ref at, out int pieceCount) || pieceCount > MaxDecorWireEntries
+            || !Fits(tok, at, pieceCount, stride: 9, trailing: 1))
+            return null;
+        for (int i = 0; i < pieceCount; i++)
+        {
+            string pieceId = Unescape(tok[at++]);
+            bool pinned = int.Parse(tok[at++], CultureInfo.InvariantCulture) != 0;
+            bool removed = int.Parse(tok[at++], CultureInfo.InvariantCulture) != 0;
+            string swapId = Unescape(tok[at++]);
+            Vector3 nudge = ReadVec(tok, at);
+            at += 3;
+            float yaw = ReadFloat(tok[at++]);
+            float? lightOverride = tok[at] == "-" ? null : ReadFloat(tok[at]);
+            at++;
+            r.PieceOverrides.Add(new DecorPieceOverride
+            {
+                PieceId = pieceId,
+                Pinned = pinned,
+                Removed = removed,
+                SwapModuleOrPropId = swapId,
+                NudgeOffset = nudge,
+                YawOffsetDeg = yaw,
+                LightIntensityOverride = lightOverride,
+            });
+        }
+
+        if (!TryCount(tok, ref at, out int maskCount) || maskCount > MaxDecorWireEntries
+            || !Fits(tok, at, maskCount, stride: 7))
+            return null;
+        for (int i = 0; i < maskCount; i++)
+        {
+            string targetKey = Unescape(tok[at++]);
+            string channel = Unescape(tok[at++]);
+            Vector3 center = ReadVec(tok, at);
+            at += 3;
+            float radius = ReadFloat(tok[at++]);
+            float strength = ReadFloat(tok[at++]);
+            r.PaintedMasks.Add(new DecorPaintedMaskChannel
+            {
+                TargetKey = targetKey,
+                Channel = channel,
+                Center = center,
+                Radius = radius,
+                Strength = strength,
+            });
+        }
+
+        return new SetDecorStateOp(state, label);
     }
 }
 

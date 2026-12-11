@@ -136,6 +136,9 @@ public sealed class VmapEditSession
     /// <summary>True when the most recent <see cref="Apply"/>, <see cref="Undo"/>, or <see cref="Redo"/> mutated <see cref="VmapDocument.Blocks"/>.</summary>
     public bool LastTransitionTouchedBlocks { get; private set; }
 
+    /// <summary>True when the most recent <see cref="Apply"/>, <see cref="Undo"/>, or <see cref="Redo"/> mutated <see cref="VmapDocument.Decor"/>.</summary>
+    public bool LastTransitionTouchedDecor { get; private set; }
+
     public bool CanUndo => _undo.Count > 0;
     public bool CanRedo => _redo.Count > 0;
 
@@ -227,11 +230,15 @@ public sealed class VmapEditSession
         List<(int Id, string Name, bool Hidden)>? groupLayoutBefore = CaptureGroupLayout(Document);
 
         uint blockVersionBefore = Document.Blocks.BlockVersion;
+        uint decorVersionBefore = Document.Decor.DecorVersion;
         if (!op.Apply(Document))
             return false;
 
         VmapBlockDelta? blockDelta = (op as IVmapBlockOp)?.LastBlockDelta;
         bool touchedBlocks = (blockDelta is { IsEmpty: false }) || Document.Blocks.BlockVersion != blockVersionBefore;
+
+        VmapDecorDelta? decorDelta = (op as IVmapDecorOp)?.LastDecorDelta;
+        bool touchedDecor = (decorDelta is { IsEmpty: false }) || Document.Decor.DecorVersion != decorVersionBefore;
 
         bool unsnapshottedRemoval = false;
 
@@ -286,6 +293,7 @@ public sealed class VmapEditSession
 
         LastTransitionTouchedBrushes = touchedBrushes;
         LastTransitionTouchedBlocks = touchedBlocks;
+        LastTransitionTouchedDecor = touchedDecor;
 
         _undo.Add(new Entry(op.Describe(), before, after,
             patchBefore, patchAfter,
@@ -293,7 +301,8 @@ public sealed class VmapEditSession
             blendBefore, blendAfter,
             requiresFullRebuild,
             ++_timelineSeq,
-            blockDelta));
+            blockDelta,
+            decorDelta));
         if (_undo.Count > UndoLimit)
             _undo.RemoveAt(0);
 
@@ -430,6 +439,11 @@ public sealed class VmapEditSession
     /// </summary>
     public event Action<VmapBlockDelta>? BlocksRestored;
 
+    /// <summary>
+    /// Raised after an undo, redo, or history jump restored procedural decoration state (backlog D9 / D13).
+    /// </summary>
+    public event Action<VmapDecorDelta>? DecorRestored;
+
     /// <summary>Roll back the most recent op.</summary>
     public bool Undo()
     {
@@ -444,6 +458,10 @@ public sealed class VmapEditSession
         bool touchedBlocks = e.BlockDelta is { IsEmpty: false };
         if (touchedBlocks)
             e.BlockDelta!.ApplyUndo(Document.Blocks);
+
+        bool touchedDecor = e.DecorDelta is { IsEmpty: false };
+        if (touchedDecor)
+            e.DecorDelta!.ApplyUndo(Document.Decor);
 
         bool requiresFull = e.RequiresFullRebuild
             || e.BlendBefore.Count > 0 || e.BlendAfter.Count > 0
@@ -460,12 +478,15 @@ public sealed class VmapEditSession
 
         LastTransitionTouchedBrushes = touchedBrushes;
         LastTransitionTouchedBlocks = touchedBlocks;
+        LastTransitionTouchedDecor = touchedDecor;
 
         _redo.Add(e);
         IsDirty = true;
         RaiseRestored(e);
         if (touchedBlocks)
             BlocksRestored?.Invoke(e.BlockDelta!);
+        if (touchedDecor)
+            DecorRestored?.Invoke(e.DecorDelta!);
         return true;
     }
 
@@ -484,6 +505,10 @@ public sealed class VmapEditSession
         if (touchedBlocks)
             e.BlockDelta!.ApplyRedo(Document.Blocks);
 
+        bool touchedDecor = e.DecorDelta is { IsEmpty: false };
+        if (touchedDecor)
+            e.DecorDelta!.ApplyRedo(Document.Decor);
+
         bool requiresFull = e.RequiresFullRebuild
             || e.BlendBefore.Count > 0 || e.BlendAfter.Count > 0
             || EntitiesChangedMetadata(e.EntitiesBefore, e.EntitiesAfter);
@@ -499,12 +524,15 @@ public sealed class VmapEditSession
 
         LastTransitionTouchedBrushes = touchedBrushes;
         LastTransitionTouchedBlocks = touchedBlocks;
+        LastTransitionTouchedDecor = touchedDecor;
 
         _undo.Add(e);
         IsDirty = true;
         RaiseRestored(e);
         if (touchedBlocks)
             BlocksRestored?.Invoke(e.BlockDelta!);
+        if (touchedDecor)
+            DecorRestored?.Invoke(e.DecorDelta!);
         return true;
     }
 
@@ -855,7 +883,7 @@ public sealed class VmapEditSession
 
     // ---- snapshot plumbing -------------------------------------------------------------------
 
-    /// <summary>A journal entry: the label plus the touched brushes, patches, entities, blends, and block delta.</summary>
+    /// <summary>A journal entry: the label plus the touched brushes, patches, entities, blends, block delta, and decor delta.</summary>
     private readonly record struct Entry(
         string Label,
         Dictionary<int, VmapBrush?> Before, Dictionary<int, VmapBrush?> After,
@@ -864,7 +892,8 @@ public sealed class VmapEditSession
         List<BlendPatch> BlendBefore, List<BlendPatch> BlendAfter,
         bool RequiresFullRebuild,
         long Sequence = 0,
-        VmapBlockDelta? BlockDelta = null);
+        VmapBlockDelta? BlockDelta = null,
+        VmapDecorDelta? DecorDelta = null);
 
     /// <summary>A recorded selection-history transition (backlog T9).</summary>
     private readonly record struct SelectionEntry(

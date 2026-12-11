@@ -37,8 +37,8 @@ public sealed class VmapBakedCache
     public const string DecorBlob = "decor";
 
     public int FormatVersion { get; init; } = VmapBuildCache.BakedFormatVersion;
-    public string DocumentHash { get; init; } = string.Empty;
-    public string RecipeHash { get; init; } = string.Empty;
+    public string DocumentHash { get; set; } = string.Empty;
+    public string RecipeHash { get; set; } = string.Empty;
     public Dictionary<string, byte[]> Blobs { get; } = new(StringComparer.Ordinal);
     public Dictionary<string, int> BlobVersions { get; } = new(StringComparer.Ordinal);
 

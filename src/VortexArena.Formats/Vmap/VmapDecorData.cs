@@ -409,6 +409,12 @@ public sealed class VmapDecorState
     /// <summary>True when no recipe settings, overrides, masks, or map-reading corrections are stored.</summary>
     public bool IsEmpty => Corrections.Count == 0 && Recipe.IsDefault;
 
+    /// <summary>
+    /// True when this document stores a non-empty decoration recipe theme id (regardless of whether the id is
+    /// <c>"none"</c>; see <c>DecorRuntimePolicy.ShouldRenderDecoration</c> for O5-B runtime gating).
+    /// </summary>
+    public bool HasActiveRecipe => Recipe is not null && !string.IsNullOrWhiteSpace(Recipe.ThemeId);
+
     public void BumpDecorVersion() => DecorVersion++;
 
     public DecorCorrection? FindCorrection(string targetKey)

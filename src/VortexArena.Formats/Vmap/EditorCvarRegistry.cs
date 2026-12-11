@@ -245,7 +245,7 @@ public static class EditorSettingsPageInfo
         EditorSettingsPage.Blocks => "Block grid cell size and building reach for the Minecraft-style Blocks workspace.",
         EditorSettingsPage.Fly => "First-person Fly editing defaults including blend-map painting resolution and brush feel.",
         EditorSettingsPage.Radiant => "Four-view pane layout, classic Shift+Click vs plain-click selection, and orthographic wireframe defaults.",
-        EditorSettingsPage.Decorate => "Procedural decoration preview detail, roll thumbnail count, classification prompts, and fairness relief limit.",
+        EditorSettingsPage.Decorate => "Editor-only procedural decoration preview detail, roll thumbnail count, classification prompts, and fairness relief limit. Under decision O5-B, the map's saved recipe decides in gameplay with no player override.",
         EditorSettingsPage.CoEdit => "Multiplayer co-editing visibility for peer cursors, active selections, and nameplates.",
         EditorSettingsPage.Help => "Contextual input hint strip fading, learned-hint reset, tool rail descriptions, and first-run tour.",
         EditorSettingsPage.Accessibility => "HUD panel scale, high-contrast outlines, colour-blind-friendly axis colours, reduced motion, and hold-vs-toggle.",
@@ -1124,12 +1124,12 @@ public static class EditorCvarRegistry
             Step: 0.05f),
 
         // =========================================================================
-        //  Decorate workspace
+        //  Decorate workspace (editor-only; O5-B: map recipe decides in gameplay, no player override)
         // =========================================================================
         new(
             Name: CvarDecorPreviewDetail,
             Label: "Decoration preview detail",
-            Help: "Geometry detail level generated while interactively tuning procedural style dials.",
+            Help: "Editor-only geometry detail level generated while interactively tuning procedural style dials. Does not override gameplay rendering: under O5-B, the map's saved recipe decides for every player.",
             Page: EditorSettingsPage.Decorate,
             ControlKind: EditorCvarControlKind.Choice,
             DefaultValue: "medium",
@@ -1142,7 +1142,7 @@ public static class EditorCvarRegistry
         new(
             Name: CvarDecorRolls,
             Label: "Style roll thumbnails",
-            Help: "How many deterministic seed variation thumbnails to generate when previewing a decoration style.",
+            Help: "Editor-only count of deterministic seed variation thumbnails generated when previewing a decoration style.",
             Page: EditorSettingsPage.Decorate,
             ControlKind: EditorCvarControlKind.IntStepper,
             DefaultValue: "4",
@@ -1152,14 +1152,14 @@ public static class EditorCvarRegistry
         new(
             Name: CvarDecorAskUnsure,
             Label: "Ask when map analysis is unsure",
-            Help: "Prompt with plain-English confirmation questions during Understand when a room feature could be classified more than one way.",
+            Help: "Editor-only prompt setting: show plain-English confirmation questions during Understand when a room feature could be classified more than one way.",
             Page: EditorSettingsPage.Decorate,
             ControlKind: EditorCvarControlKind.Toggle,
             DefaultValue: "1"),
         new(
             Name: CvarDecorReliefLimit,
             Label: "Fairness relief depth limit",
-            Help: "Maximum render-only architectural relief depth (in Quake units) allowed within player touch height so decoration never lies about collision.",
+            Help: "Editor-only authoring limit: maximum render-only architectural relief depth (in Quake units) allowed within player touch height so decoration never lies about collision.",
             Page: EditorSettingsPage.Decorate,
             ControlKind: EditorCvarControlKind.Slider,
             DefaultValue: "8",

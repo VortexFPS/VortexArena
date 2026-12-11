@@ -618,6 +618,20 @@ public static class EditorCvarRegistry
             ControlKind: EditorCvarControlKind.Toggle,
             DefaultValue: "1"),
         new(
+            Name: "cl_editor_entity_links",
+            Label: "Show entity target links",
+            Help: "Draw directed target-to-targetname arrows between linked entities (triggers, teleporters, doors, and spotlights).",
+            Page: EditorSettingsPage.View,
+            ControlKind: EditorCvarControlKind.Toggle,
+            DefaultValue: "1"),
+        new(
+            Name: "cl_editor_jumppad_arcs",
+            Label: "Show jump-pad trajectories",
+            Help: "Draw exact ballistic flight arcs, apex markers, and draggable landing rings for trigger_push jump pads.",
+            Page: EditorSettingsPage.View,
+            ControlKind: EditorCvarControlKind.Toggle,
+            DefaultValue: "1"),
+        new(
             Name: "cl_editor_cull_occluded",
             Label: "Cull buried brush faces",
             Help: "Drop face area completely buried inside neighbouring solids when building the editor world. Turn off to inspect hidden internal overlaps.",

@@ -10783,6 +10783,7 @@ public sealed partial class NetGame : Node3D
         interp.RegisterCommand("editor_shape", CmdEditorShape);
         Vmap.EditorBinds.RegisterCommands(interp);
         Editor.Hud.EditorHudShell.RegisterCommands(interp, () => _editorHudShell);
+        Vmap.EditorController.RegisterToolCommands(interp, () => _editor, RefreshEditorWorld, () => _editorHudShell);
         interp.RegisterCommand("editor_player_ghost", CmdEditorPlayerGhost);
         interp.RegisterCommand("editor_reach_overlay", CmdEditorReachOverlay);
 

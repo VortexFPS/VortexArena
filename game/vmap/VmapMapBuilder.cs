@@ -716,7 +716,8 @@ public static class VmapMapBuilder
         if (Lit && EditorLightBake.Active)
         {
             var baked = new ShaderMaterial { Shader = EditorWorldShader.Instance };
-            baked.SetShaderParameter("albedo_tex", albedo);
+            if (albedo is not null)
+                baked.SetShaderParameter("albedo_tex", albedo);
             baked.SetShaderParameter("albedo_tint",
                 albedo is null ? new Vector3(0.55f, 0.55f, 0.58f) : Vector3.One);
             baked.SetShaderParameter("uv_scale",
@@ -726,7 +727,8 @@ public static class VmapMapBuilder
             // A normal map is what the deluxe term needs to have anything to say; without one the shader
             // leaves the baked light exactly as the bake computed it. EVERY surface, not just the emissive
             // ones — nesting this in the glow branch left every wall and floor in the map without one.
-            baked.SetShaderParameter("normal_tex", diffuse.Normal);
+            if (diffuse.Normal is not null)
+                baked.SetShaderParameter("normal_tex", diffuse.Normal);
             baked.SetShaderParameter("normal_strength", diffuse.Normal is not null ? 1f : 0f);
 
             float bakedEmit = SurfaceEmit(assets, shaderName);

@@ -44,13 +44,7 @@ public enum DecorMaskBrushKind
     Erase = 5,
 }
 
-/// <summary>Active before/after comparison mode across the Decorate workspace (backlog D15, Mockup 10).</summary>
-public enum DecorCompareMode
-{
-    Decorated = 0,
-    HoldOriginal = 1,
-    SplitWipe = 2,
-}
+// DecorCompareMode is unified in DecorRenderState.cs (with HoldOriginal / SplitWipe aliases).
 
 /// <summary>
 /// Five deterministic colour-graded RGB swatches (in <c>[0, 1]</c>) representing a theme + variant's

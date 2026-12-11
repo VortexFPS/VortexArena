@@ -19,8 +19,14 @@ public enum DecorCompareMode
     /// <summary>Hold-C instant compare: hides decoration and restores original map lighting/sky/fog with zero re-solve.</summary>
     OriginalHoldC = 1,
 
+    /// <summary>Alias for <see cref="OriginalHoldC"/> used by workspace UI panels.</summary>
+    HoldOriginal = OriginalHoldC,
+
     /// <summary>V-key split-wipe compare: screen-space divider showing Original (left) and Decorated (right).</summary>
     SplitWipeV = 2,
+
+    /// <summary>Alias for <see cref="SplitWipeV"/> used by workspace UI panels.</summary>
+    SplitWipe = SplitWipeV,
 
     /// <summary>D14 "What is solid" collision diagnostic: flat-shaded solid world with non-solid decoration ghosted/hidden.</summary>
     SolidCollisionView = 3,

@@ -2556,6 +2556,7 @@ public sealed partial class NetGame : Node3D
             blockWorld.SyncAll(_vmapDoc.Blocks, _assets.Assets, lit: false);
             _mapRoot.AddChild(blockWorld);
         }
+        AttachVmapRuntimeDecoration(_vmapDoc, baked, cacheDir);
         AddChild(_mapRoot);
 
         if (_mapRoot.GetNodeOrNull<OccluderInstance3D>(Vmap.VmapMapBuilder.BakedOccluderNodeName) is not null
@@ -7689,6 +7690,7 @@ public sealed partial class NetGame : Node3D
             _editorHudShell.SyncGizmoOverlay(_editor, Menu.MenuState.Cvars);
             _editorHudShell.SyncRadiantWorkspace(_editor, Menu.MenuState.Cvars, _camera);
             _editorHudShell.SyncBlocksWorkspace(_editor, Menu.MenuState.Cvars, _camera);
+            SyncEditorDecorateIntegration();
         }
 
         InfoMessagesPanel im = _fullHud.InfoMessages;

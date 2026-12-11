@@ -263,18 +263,28 @@ public sealed class LegacyClientSession : IDisposable
             return false;
         }
         // CL_LerpPoint, then "interpolate the angles if playing a demo".
-        double span = Math.Min(Clock.ServerTime - Clock.ServerPrevTime, 0.1);
-        double frac = span <= 0 || Clock.TimeDemo ? 1 : Math.Clamp((Clock.Time - (Clock.ServerTime - span)) / span, 0, 1);
-        State.ViewAngles = new QcVector(LerpAngle(_demoAngles1.X, _demoAngles0.X, frac), LerpAngle(_demoAngles1.Y, _demoAngles0.Y, frac), LerpAngle(_demoAngles1.Z, _demoAngles0.Z, frac));
+        State.ViewAngles = LerpServerAngles(
+            new QcVector(_demoAngles1.X, _demoAngles1.Y, _demoAngles1.Z),
+            new QcVector(_demoAngles0.X, _demoAngles0.Y, _demoAngles0.Z));
         if (State.Signon >= DpProtocol.Signons) State.Time = Clock.Time;
         return true;
+    }
 
-        static float LerpAngle(float from, float to, double frac)
+    private QcVector LerpServerAngles(QcVector from, QcVector to)
+    {
+        double span = Math.Min(Clock.ServerTime - Clock.ServerPrevTime, 0.1);
+        double frac = span <= 0 || Clock.TimeDemo ? 1 : Math.Clamp((Clock.Time - (Clock.ServerTime - span)) / span, 0, 1);
+        return new QcVector(
+            LerpAngle(from.X, to.X, frac),
+            LerpAngle(from.Y, to.Y, frac),
+            LerpAngle(from.Z, to.Z, frac));
+
+        static float LerpAngle(float a, float b, double f)
         {
-            float d = to - from;
+            float d = b - a;
             if (d > 180) d -= 360;
             else if (d < -180) d += 360;
-            return (float)(from + frac * d);
+            return (float)(a + f * d);
         }
     }
 
@@ -371,6 +381,11 @@ public sealed class LegacyClientSession : IDisposable
         Console.Execute();
         // Curl_Frame: the replies to the program's uri_get requests, between its entry points and before it draws.
         host.DeliverUriReplies();
+        // DarkPlaces CL_UpdateNetworkEntities (cl_main.c:1867): "interpolate the angles if playing a demo
+        // or spectating someone". Keeps cl.viewangles locked to the server's fixangle stream between snapshots.
+        if (!State.IsDemo && State.FixAngle)
+            State.ViewAngles = LerpServerAngles(State.ServerPrevViewAngles, State.ServerViewAngles);
+
         int faults = host.FaultCount;
         host.UpdateView(_options.ViewWidth, _options.ViewHeight, frameTime);
         FramesDrawn++;

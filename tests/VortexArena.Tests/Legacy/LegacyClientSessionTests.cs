@@ -441,4 +441,86 @@ public partial class LegacyClientSessionTests
         Assert.Contains(rig.Events, e => e.Contains("refused"));
         Assert.Equal(DpClientState.Connected, session.Client.State);
     }
+
+    [Fact]
+    public void Continuous_SetAngle_WhileSpectating_LocksAndInterpolatesViewAngles_UntilCleared()
+    {
+        // Issue #48: on a legacy server when spectating a player, the server sends svc_setangle every tick.
+        // DarkPlaces sets cl.fixangle[0..1] and interpolates cl.viewangles between cl.mviewangles[1..0]
+        // on every render frame so mouse movement cannot warp the POV between net snapshots.
+        using Rig rig = new(localProgram: true);
+        LegacyClientSession session = rig.Session;
+        session.Connect(0);
+        rig.Settle();
+        rig.Reliable(w =>
+        {
+            w.WriteByte(9); w.WriteString($"csqc_progname csprogs.dat\ncsqc_progsize {rig.ProgramBytes.Length}\ncsqc_progcrc {Crc16.Block(rig.ProgramBytes)}\n");
+            DpServerMessageParserTests.WriteServerInfo(w, maxClients: 8);
+            w.WriteByte(25); w.WriteByte(1);
+            w.WriteByte(25); w.WriteByte(2);
+            w.WriteByte(25); w.WriteByte(3);
+            w.WriteByte((int)Svc.Entities); w.WriteLong(1); w.WriteLong(0); w.WriteShort(0x8000);
+        });
+        Assert.Equal(DpProtocol.Signons, session.State.Signon);
+        Assert.False(session.State.FixAngle);
+
+        // Snapshot 1: server begins spectate fixangle stream at yaw=10.
+        rig.Unreliable(w =>
+        {
+            w.WriteByte((int)Svc.Time); w.WriteFloat(1.0f);
+            w.WriteByte((int)Svc.SetAngle); w.WriteAngle16i(0f); w.WriteAngle16i(10f); w.WriteAngle16i(0f);
+        });
+        rig.Step();
+        Assert.True(session.State.FixAngle);
+        Assert.False(session.State.PrevFixAngle);
+        Assert.InRange(session.State.ViewAngles.Y, 9.9f, 10.1f);
+
+        // Snapshot 2 (50ms later): server updates spectatee aim to yaw=30.
+        rig.Unreliable(w =>
+        {
+            w.WriteByte((int)Svc.Time); w.WriteFloat(1.05f);
+            w.WriteByte((int)Svc.SetAngle); w.WriteAngle16i(0f); w.WriteAngle16i(30f); w.WriteAngle16i(0f);
+        });
+        rig.Step();
+        Assert.True(session.State.FixAngle);
+        Assert.True(session.State.PrevFixAngle);
+
+        // Even if something tries to drift ViewAngles between snapshots, Draw() restores the
+        // interpolated server-fixed angle (between 10 and 30).
+        session.State.ViewAngles = new QcVector(45f, -120f, 0f);
+        session.Draw(0.01);
+        Assert.InRange(session.State.ViewAngles.X, -0.1f, 0.1f);
+        Assert.InRange(session.State.ViewAngles.Y, 9.9f, 30.1f);
+
+        // Snapshot 3 without svc_setangle (player leaves spectate / returns to free observer or joins):
+        // FixAngle clears immediately so normal mouse look works again.
+        rig.Unreliable(w =>
+        {
+            w.WriteByte((int)Svc.Time); w.WriteFloat(1.10f);
+        });
+        rig.Step();
+        Assert.False(session.State.FixAngle);
+        Assert.True(session.State.PrevFixAngle);
+
+        session.State.ViewAngles = new QcVector(15f, -75f, 0f);
+        session.Draw(0.01);
+        Assert.InRange(session.State.ViewAngles.X, 14.9f, 15.1f);
+        Assert.InRange(session.State.ViewAngles.Y, -75.1f, -74.9f);
+    }
+
+    [Fact]
+    public void LegacyGame_SampleInput_SuppressesMouseLook_WhenFixAngleOrCsqcConsumed()
+    {
+        // Regression pin for issue #48: LegacyGame.SampleInput must check both host.InputEvent(2, ...)
+        // consumption and !state.FixAngle before applying LegacyInputMath.MouseLook.
+        string repoRoot = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", ".."));
+        string src = File.ReadAllText(Path.Combine(repoRoot, "game", "legacy", "LegacyGame.cs"));
+
+        int sampleIdx = src.IndexOf("private LegacyInput SampleInput(", StringComparison.Ordinal);
+        Assert.True(sampleIdx > 0);
+        string body = src.Substring(sampleIdx, 3500);
+
+        Assert.Contains("bool consumed = host.InputEvent(2, delta.X, delta.Y);", body);
+        Assert.Contains("if (!consumed && !state.FixAngle)", body);
+    }
 }

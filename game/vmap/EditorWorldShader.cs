@@ -1,4 +1,5 @@
 using Godot;
+using VortexArena.Formats.Vmap;
 
 namespace VortexArena.Game.Vmap;
 
@@ -30,15 +31,52 @@ public static class EditorWorldShader
 
 
     private static Shader? _shader;
+    private static Shader? _overlayMix;
+    private static Shader? _overlayAdd;
+    private static Shader? _overlayMul;
 
     public static Shader Instance => _shader ??= new Shader { Code = Code };
 
-    public const string Code = @"// Vortex Arena editor world (baked vertex lighting). Generated in C#.
+    /// <summary>
+    /// Cached baked-mode overlay shader for an extra face layer blended over the base pass.
+    /// Keeps the base shader's vertex lighting, deluxemap, and emission terms while turning depth writes off
+    /// (<c>depth_draw_never</c>) and selecting the matching GPU blend mode.
+    /// </summary>
+    public static Shader OverlayInstance(VmapBlend blend) => blend switch
+    {
+        VmapBlend.Add => _overlayAdd ??= new Shader { Code = OverlayCode(VmapBlend.Add) },
+        VmapBlend.Multiply => _overlayMul ??= new Shader { Code = OverlayCode(VmapBlend.Multiply) },
+        _ => _overlayMix ??= new Shader { Code = OverlayCode(VmapBlend.Alpha) },
+    };
+
+    /// <summary>Build the GDShader source for a baked-mode overlay pass.</summary>
+    public static string OverlayCode(VmapBlend blend) => blend switch
+    {
+        VmapBlend.Add =>
+            ShaderHeader
+            + "render_mode cull_back, depth_draw_never, blend_add, ambient_light_disabled;\n"
+            + ShaderBody
+            + "}\n",
+        VmapBlend.Multiply =>
+            ShaderHeader
+            + "render_mode cull_back, depth_draw_never, blend_mul, ambient_light_disabled;\n"
+            + ShaderBody
+            + "}\n",
+        _ =>
+            ShaderHeader
+            + "render_mode cull_back, depth_draw_never, blend_mix, ambient_light_disabled;\n"
+            + ShaderBody
+            + "    ALPHA = t.a;\n"
+            + "}\n",
+    };
+
+    private const string ShaderHeader = @"// Vortex Arena editor world (baked vertex lighting). Generated in C#.
 shader_type spatial;
 // ambient_light_disabled: the baked term already accounts for fill; letting the environment add its own on
 // top washes out exactly the contrast the bake exists to provide.
-render_mode cull_back, depth_draw_opaque, ambient_light_disabled;
+";
 
+    private const string ShaderBody = @"
 uniform sampler2D albedo_tex : source_color, filter_linear_mipmap_anisotropic;
 uniform vec3 albedo_tint = vec3(1.0);
 uniform vec2 uv_scale = vec2(1.0, 1.0);
@@ -128,6 +166,11 @@ void fragment() {
     }
     EMISSION = base * (baked + vec3(editor_bake_ambient))
         + texture(glow_tex, UV * uv_scale).rgb * glow_energy;
-}
 ";
+
+    public const string Code =
+        ShaderHeader
+        + "render_mode cull_back, depth_draw_opaque, ambient_light_disabled;\n"
+        + ShaderBody
+        + "}\n";
 }

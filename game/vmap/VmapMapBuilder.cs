@@ -54,8 +54,19 @@ public static class VmapMapBuilder
         var root = new Node3D { Name = "VmapWorld" };
         IReadOnlyList<VmapSurface> surfaces = VmapGeometryBuilder.BuildSurfaces(doc, options);
 
-        // Bucket every triangle into its spatial cell, keyed by cell then material.
+        // Bucket every triangle into its spatial cell, keyed by cell then full material-stack key.
         var cells = new Dictionary<(int X, int Y, int Z), Dictionary<string, CellSurface>>();
+        bool baked = EditorLightBake.Active;
+        Func<VmapSurface, CellSurface> createCell = s =>
+        {
+            var cell = new CellSurface(s.Material, s.StackKey, s.ExtraLayers);
+            if (baked)
+                cell.AlbedoAverage = AverageAlbedo(assets, s.Material);
+            return cell;
+        };
+        Action<CellSurface, VmapSurface, int, int, int> addTriangle = baked
+            ? AppendBakedTriangle
+            : static (cell, s, i0, i1, i2) => cell.AddTriangle(s, i0, i1, i2);
 
         // Warpzone windows and their pocket decor are pulled OUT of the cell meshes into their own addressable
         // nodes, exactly as MapLoader does — PortalRenderer finds them by node metadata and swaps a live
@@ -76,30 +87,7 @@ public static class VmapMapBuilder
                 continue;
             }
 
-            for (int i = 0; i + 2 < surface.Indices.Count; i += 3)
-            {
-                int i0 = surface.Indices[i], i1 = surface.Indices[i + 1], i2 = surface.Indices[i + 2];
-                NVec3 p0 = surface.Positions[i0], p1 = surface.Positions[i1], p2 = surface.Positions[i2];
-
-                (int, int, int) key = CellKey((p0 + p1 + p2) / 3f);
-                if (!cells.TryGetValue(key, out Dictionary<string, CellSurface>? byMaterial))
-                {
-                    byMaterial = new Dictionary<string, CellSurface>(StringComparer.Ordinal);
-                    cells[key] = byMaterial;
-                }
-                if (!byMaterial.TryGetValue(surface.Material, out CellSurface? cell))
-                {
-                    cell = new CellSurface(surface.Material);
-                    if (EditorLightBake.Active)
-                        cell.AlbedoAverage = AverageAlbedo(assets, surface.Material);
-                    byMaterial[surface.Material] = cell;
-                }
-
-                if (EditorLightBake.Active)
-                    AppendBakedTriangle(cell, surface, i0, i1, i2);
-                else
-                    cell.AddTriangle(surface, i0, i1, i2);
-            }
+            VmapGeometryBuilder.BucketSurfaceTriangles(cells, surface, CellSize, createCell, addTriangle);
         }
 
         LiveCells.Clear();
@@ -142,18 +130,18 @@ public static class VmapMapBuilder
         // Deterministic node order so two builds of the same document produce an identical tree.
         foreach ((int X, int Y, int Z) key in cells.Keys.OrderBy(k => k.X).ThenBy(k => k.Y).ThenBy(k => k.Z))
         {
-            Dictionary<string, CellSurface> byMaterial = cells[key];
+            Dictionary<string, CellSurface> byStack = cells[key];
             var mesh = new ArrayMesh();
-            var materials = new List<Material>(byMaterial.Count);
-            var packedCells = new List<CellSurface>(byMaterial.Count);
+            var materials = new List<Material>(byStack.Count);
+            var packedCells = new List<CellSurface>(byStack.Count);
 
-            foreach (string material in byMaterial.Keys.OrderBy(m => m, StringComparer.Ordinal))
+            foreach (string stackKey in byStack.Keys.OrderBy(k => k, StringComparer.Ordinal))
             {
-                CellSurface cell = byMaterial[material];
+                CellSurface cell = byStack[stackKey];
                 if (cell.Indices.Count == 0)
                     continue;
                 cell.Pack(mesh);
-                materials.Add(EditorMaterial(assets, material));
+                materials.Add(LayeredMaterial(assets, cell.Material, cell.ExtraLayers, cell.StackKey));
                 packedCells.Add(cell);
             }
 
@@ -416,7 +404,7 @@ public static class VmapMapBuilder
 
             if (!groups.TryGetValue(key, out CellSurface? group))
             {
-                groups[key] = group = new CellSurface(surface.Material);
+                groups[key] = group = new CellSurface(surface.Material, surface.StackKey, surface.ExtraLayers);
                 planes[key] = (NVec3.Zero, NVec3.Zero, 0);
             }
             group.AddTriangle(surface, i0, i1, i2);
@@ -639,21 +627,15 @@ public static class VmapMapBuilder
 
     private static readonly Dictionary<string, Color> _albedoAverages = new(StringComparer.OrdinalIgnoreCase);
 
-    /// <summary>
-    /// FULLBRIGHT textured material for the editor world.
-    ///
-    /// The truth document carries no lightmap UVs — lighting is baked data derived FROM geometry, and the
-    /// geometry is what is being edited — so the game's normal lit materials resolve to unlit black here and
-    /// the map looks destroyed even though every surface is exactly where it should be. Editors solve this the
-    /// same way Radiant does: draw the world fullbright. You lose the lighting, which is meaningless mid-edit
-    /// anyway, and you can actually see what you are building.
-    /// </summary>
+    private static string ModePrefix => Lit ? (EditorLightBake.Active ? "baked:" : "lit:") : "flat:";
+
     /// <summary>
     /// The material for a surface, including any layers blended over its base.
     ///
     /// Extra layers become a <c>next_pass</c> chain — the same mechanism the shader compiler already uses for
     /// a multi-stage Q3 shader, so a blended layer costs nothing new on the GPU path and behaves like
-    /// something the renderer already understands.
+    /// something the renderer already understands. Resolved stacks are cached in <see cref="EditorMaterials"/>
+    /// by lighting mode plus <see cref="VmapSurface.StackKey"/> so cells sharing a stack share one GPU material.
     ///
     /// <see cref="VmapBlend.Vertex"/> layers are drawn at full strength for now: steering them needs the
     /// per-vertex weight channel and a shader that reads it, which the mesh does not yet carry. Drawing them
@@ -661,23 +643,34 @@ public static class VmapMapBuilder
     /// they built, rather than authoring into a preview that shows nothing.
     /// </summary>
     private static Material LayeredMaterial(AssetSystem assets, VmapSurface surface)
+        => LayeredMaterial(assets, surface.Material, surface.ExtraLayers, surface.StackKey);
+
+    private static Material LayeredMaterial(
+        AssetSystem assets,
+        string baseMaterial,
+        IReadOnlyList<VmapFaceLayer> extraLayers,
+        string stackKey)
     {
-        Material baseMat = EditorMaterial(assets, surface.Material);
-        if (surface.ExtraLayers.Count == 0)
+        Material baseMat = EditorMaterial(assets, baseMaterial);
+        if (extraLayers.Count == 0)
             return baseMat;
+
+        string cacheKey = ModePrefix + stackKey;
+        if (EditorMaterials.TryGetValue(cacheKey, out Material? cached) && GodotObject.IsInstanceValid(cached))
+            return cached;
 
         // Duplicated before the chain is attached: EditorMaterial hands back a CACHED instance shared by every
         // surface using that shader, and setting NextPass on it would blend the extra layer over all of them.
         Material chain = (Material)baseMat.Duplicate();
         Material tail = chain;
-        foreach (VmapFaceLayer layer in surface.ExtraLayers)
+        foreach (VmapFaceLayer layer in extraLayers)
         {
             if (string.IsNullOrEmpty(layer.Material))
                 continue;
             var pass = (Material)EditorMaterial(assets, layer.Material).Duplicate();
             if (pass is BaseMaterial3D pbr)
             {
-                pbr.Transparency = BaseMaterial3D.TransparencyEnum.AlphaDepthPrePass;
+                pbr.Transparency = BaseMaterial3D.TransparencyEnum.Alpha;
                 pbr.BlendMode = layer.Blend switch
                 {
                     VmapBlend.Add => BaseMaterial3D.BlendModeEnum.Add,
@@ -688,15 +681,30 @@ public static class VmapMapBuilder
                 // the base, which has already laid it down.
                 pbr.DepthDrawMode = BaseMaterial3D.DepthDrawModeEnum.Disabled;
             }
+            else if (pass is ShaderMaterial sm)
+            {
+                sm.Shader = EditorWorldShader.OverlayInstance(layer.Blend);
+            }
             tail.NextPass = pass;
             tail = pass;
         }
+
+        EditorMaterials[cacheKey] = chain;
         return chain;
     }
 
+    /// <summary>
+    /// FULLBRIGHT, lit, or baked textured material for a single editor world shader.
+    ///
+    /// The truth document carries no lightmap UVs — lighting is baked data derived FROM geometry, and the
+    /// geometry is what is being edited — so the game's normal lit materials resolve to unlit black here and
+    /// the map looks destroyed even though every surface is exactly where it should be. Editors solve this the
+    /// same way Radiant does: draw the world fullbright. You lose the lighting, which is meaningless mid-edit
+    /// anyway, and you can actually see what you are building.
+    /// </summary>
     private static Material EditorMaterial(AssetSystem assets, string shaderName)
     {
-        string key = (Lit ? (EditorLightBake.Active ? "baked:" : "lit:") : "flat:") + shaderName;
+        string key = ModePrefix + shaderName;
         if (EditorMaterials.TryGetValue(key, out Material? cached) && GodotObject.IsInstanceValid(cached))
             return cached;
 
@@ -826,22 +834,24 @@ public static class VmapMapBuilder
     /// <summary>Drop cached materials (called when a session closes so textures are not pinned forever).</summary>
     public static void ClearMaterialCache() => EditorMaterials.Clear();
 
-    private static (int, int, int) CellKey(NVec3 quakePosition) => (
-        (int)MathF.Floor(quakePosition.X / CellSize),
-        (int)MathF.Floor(quakePosition.Y / CellSize),
-        (int)MathF.Floor(quakePosition.Z / CellSize));
-
     /// <summary>
-    /// Per-(cell, material) vertex accumulator. Vertices are re-indexed as triangles are added, because a
+    /// Per-(cell, material stack) vertex accumulator. Vertices are re-indexed as triangles are added, because a
     /// source surface's vertices are shared across cells and each cell needs its own compact buffer.
     /// </summary>
     private sealed class CellSurface
     {
         private readonly Dictionary<int, int> _remap = new();
 
-        public CellSurface(string material) => Material = material;
+        public CellSurface(string material, string stackKey, IReadOnlyList<VmapFaceLayer> extraLayers)
+        {
+            Material = material;
+            StackKey = stackKey;
+            ExtraLayers = extraLayers;
+        }
 
         public string Material { get; }
+        public string StackKey { get; }
+        public IReadOnlyList<VmapFaceLayer> ExtraLayers { get; }
         public List<Vector3> Positions { get; } = new();
         public List<Vector3> Normals { get; } = new();
         public List<Vector2> Uvs { get; } = new();

@@ -40,6 +40,11 @@ public static class EditorBinds
         ("g", "editor_grid"),
         ("0", "editor_show_bsp"),
         ("tab", "editor_cursor"),
+        ("f5", "editor_workspace blocks"),
+        ("f6", "editor_workspace fly"),
+        ("f7", "editor_workspace radiant"),
+        ("f8", "editor_workspace decorate"),
+        ("f9", "editor_workspace play"),
     };
 
     /// <summary>Raised whenever any editor binding changes or resets, so live HUD keycaps refresh immediately.</summary>

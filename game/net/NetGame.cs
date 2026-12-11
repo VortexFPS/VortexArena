@@ -2728,9 +2728,14 @@ public sealed partial class NetGame : Node3D
         _hud.SetAnchorsPreset(Control.LayoutPreset.FullRect);
         hudLayer.AddChild(_hud);
 
-        // (H1) Control-based map-editor HUD shell (Layer 7: above FullHud/NetHud/ModLayer, below MenuLayer 10).
+        // (H1/H2) Control-based map-editor HUD shell (Layer 7: above FullHud/NetHud/ModLayer, below MenuLayer 10).
         // Inert and hidden until an editor session enters free-fly EDIT mode; driven from UpdateInfoMessages().
-        _editorHudShell = new Editor.Hud.EditorHudShell { Name = "EditorHudShell" };
+        _editorHudShell = new Editor.Hud.EditorHudShell
+        {
+            Name = "EditorHudShell",
+            CommandSink = line => Menu.MenuState.Interp?.ExecuteLine(line),
+        };
+        _editorHudShell.CursorStateChanged += OnEditorHudCursorStateChanged;
         AddChild(_editorHudShell);
 
         // Notifications (QC Local_Notification): centerprint + kill-feed + announcer voice on the net path, routed
@@ -7382,7 +7387,7 @@ public sealed partial class NetGame : Node3D
             Vmap.EditorLighting.SuppressSceneSun(this, true);
         }
 
-        // (E7) The editor context menu and the crosshair action readout: same feed pattern as EditorPanel.
+        // (E7) The editor context menu and the crosshair action readout.
         if (_fullHud.GetPanel<VortexArena.Game.Hud.EditorMenuPanel>() is { } editorMenu)
         {
             editorMenu.IsEditorSession = IsEditorGametype;
@@ -7417,46 +7422,26 @@ public sealed partial class NetGame : Node3D
             editorAction.Controller = _editor;
         }
 
-        if (_fullHud.GetPanel<VortexArena.Game.Hud.EditorPanel>() is { } editorPanel)
+        // Suppress match-only HUD panels (standings, spectator join prompt) while inside an editor session.
+        Hud.HudPanel.EditorSession = IsEditorGametype;
+
+        // The cvar is the same switch key 0 flips, so a scripted capture and a keypress cannot disagree.
+        if (IsEditorGametype && Menu.MenuState.Cvars is { } bc3)
         {
-            editorPanel.IsEditorSession = IsEditorGametype;
-            Hud.HudPanel.EditorSession = IsEditorGametype;
-            editorPanel.IsEditing = _client?.IsObserving ?? true;
-            editorPanel.FlySpeed = LocalServerPlayer?.SpectatorSpeed ?? 1f;
-            editorPanel.Controller = _editor;
-            editorPanel.Ortho = _editorOrtho;
-            editorPanel.Lights = _editorLights is not null && GodotObject.IsInstanceValid(_editorLights)
-                ? _editorLights.TotalLightCount : -1;
-            editorPanel.Baked = _editorLights is not null && GodotObject.IsInstanceValid(_editorLights)
-                && _editorLights.Baking;
-            editorPanel.ShadowsStale = _bakedShadowsStale;
-            editorPanel.BakeRunning = Vmap.EditorLightBake.BakeRunning;
-            editorPanel.BakePhase = Vmap.EditorLightBake.ProgressPhase;
-            editorPanel.ApplyRemaining = Vmap.VmapMapBuilder.RecolorRemaining;
-            editorPanel.ApplyTotal = Vmap.VmapMapBuilder.RecolorTotal;
-            // The cvar is the same switch key 0 flips, so a scripted capture and a keypress cannot disagree.
-            if (Menu.MenuState.Cvars is { } bc3)
+            bool want = !string.IsNullOrEmpty(bc3.GetString(Vmap.EditorLighting.CvarShowBsp))
+                && bc3.GetFloat(Vmap.EditorLighting.CvarShowBsp) != 0f;
+            if (want != _editorShowBsp)
             {
-                bool want = !string.IsNullOrEmpty(bc3.GetString(Vmap.EditorLighting.CvarShowBsp))
-                    && bc3.GetFloat(Vmap.EditorLighting.CvarShowBsp) != 0f;
-                if (want != _editorShowBsp)
-                {
-                    _editorShowBsp = want;
-                    ApplyEditorWorldVisibility();
-                }
+                _editorShowBsp = want;
+                ApplyEditorWorldVisibility();
             }
-            editorPanel.ShowingBsp = _editorShowBsp;
-            editorPanel.BakeProgress = Vmap.EditorLightBake.ProgressTotal > 0
-                ? (float)Vmap.EditorLightBake.Progress / Vmap.EditorLightBake.ProgressTotal
-                : 0f;
-            editorPanel.HasMapSun = _editorLights is not null && GodotObject.IsInstanceValid(_editorLights)
-                && _editorLights.HasMapSun;
         }
 
         if (_editorHudShell is not null && GodotObject.IsInstanceValid(_editorHudShell))
         {
             float hudScale = 1f;
             bool cursorHold = false;
+            string? defaultWorkspace = null;
             if (Menu.MenuState.Cvars is { } hc)
             {
                 string rawScale = hc.GetString(Editor.Hud.EditorHudShell.CvarHudScale);
@@ -7465,6 +7450,10 @@ public sealed partial class NetGame : Node3D
 
                 string rawHold = hc.GetString(Editor.Hud.EditorHudShell.CvarCursorHold);
                 cursorHold = !string.IsNullOrWhiteSpace(rawHold) && hc.GetFloat(Editor.Hud.EditorHudShell.CvarCursorHold) != 0f;
+
+                string rawWs = hc.GetString(EditorWorkspaceInfo.CvarDefaultWorkspace);
+                if (!string.IsNullOrWhiteSpace(rawWs))
+                    defaultWorkspace = rawWs;
             }
 
             bool editorModal = (_editorOrtho?.IsOpen ?? false) || EditorMenuOpen || EditorDialogOpen;
@@ -7482,7 +7471,14 @@ public sealed partial class NetGame : Node3D
                 isEditing: editorFreeFly,
                 hudScale: hudScale,
                 holdToFree: cursorHold,
-                modalOpen: editorModal);
+                modalOpen: editorModal,
+                defaultWorkspaceCvar: defaultWorkspace);
+
+            if (IsEditorGametype && editorFreeFly)
+            {
+                EditorStatusSnapshot barData = BuildEditorStatusSnapshot();
+                _editorHudShell.SyncBarData(in barData);
+            }
         }
 
         InfoMessagesPanel im = _fullHud.InfoMessages;
@@ -8845,9 +8841,254 @@ public sealed partial class NetGame : Node3D
                     Menu.MenuState.Interp?.ExecuteLine(cmd);
                 return true;
             }
+
+            // (H2) Non-digit EditorBinds keys (e.g. F5–F9 workspace switches or user-rebound editor keys).
+            // Consumed ahead of the game's BindTable while free-flying so workspace tabs never trigger normal
+            // match binds (team select / sandbox / minigame) underneath.
+            if (!EditorMenuOpen && !EditorDialogOpen && !key.CtrlPressed && !key.AltPressed)
+            {
+                string? keyName = BindInput.EventKey(key);
+                if (!string.IsNullOrEmpty(keyName))
+                {
+                    string cmd = Vmap.EditorBinds.Command(keyName);
+                    if (cmd.Length > 0
+                        && !string.Equals(cmd, "editor_cursor", StringComparison.OrdinalIgnoreCase))
+                    {
+                        Menu.MenuState.Interp?.ExecuteLine(cmd);
+                        return true;
+                    }
+                }
+            }
+        }
+
+        // Swallow auto-repeat and key release for non-digit EditorBinds keys so they never leak to BindTable.
+        if (!EditorMenuOpen && !EditorDialogOpen
+            && @event is InputEventKey editorBindKey && !editorBindKey.CtrlPressed && !editorBindKey.AltPressed
+            && (!editorBindKey.Pressed || editorBindKey.Echo)
+            && EditorDigitOf(editorBindKey.Keycode) < 0)
+        {
+            string? keyName = BindInput.EventKey(editorBindKey);
+            if (!string.IsNullOrEmpty(keyName) && Vmap.EditorBinds.Command(keyName).Length > 0)
+                return true;
         }
 
         return false;
+    }
+
+    private void OnEditorHudCursorStateChanged()
+    {
+        if (_editorHudShell is { PointerVisible: true })
+        {
+            BindTable.ReleaseAll();
+            _rightPressArmedMenu = false;
+        }
+        if (IsInsideTree() && !GetTree().Paused && !ConsoleState.IsOpen)
+            MouseCapture.SetWantCapture(!UiOwnsCursor);
+    }
+
+    /// <summary>Build the live HUD bar snapshot feeding <see cref="Editor.Hud.EditorHudShell.SyncBarData"/>.</summary>
+    private EditorStatusSnapshot BuildEditorStatusSnapshot()
+    {
+        Engine.Simulation.CvarService? cv = Menu.MenuState.Cvars;
+        bool gridOn = cv is not null && CvarOr(cv, Vmap.EditorGrid.CvarEnabled, 0f) != 0f;
+        float gridSize = cv is not null ? CvarOr(cv, Vmap.EditorGrid.CvarSize, 64f) : 64f;
+        bool alignOn = cv is null || CvarOr(cv, Vmap.EditorGrid.CvarSnapEnabled, 1f) != 0f;
+        float alignSize = cv is not null ? CvarOr(cv, Vmap.EditorGrid.CvarSnapSize, 16f) : 16f;
+        bool snapOn = _editor?.SnapEnabled ?? (cv is null || CvarOr(cv, Vmap.EditorController.CvarSnapEnabled, 1f) != 0f);
+        float snapRadius = _editor?.SnapRadiusDisplay ?? (cv is not null ? CvarOr(cv, Vmap.EditorController.CvarSnapRadius, 16f) : 16f);
+
+        bool lightingEnabled = Vmap.EditorLighting.Enabled(cv);
+        bool lightsValid = _editorLights is not null && GodotObject.IsInstanceValid(_editorLights);
+        int lightCount = lightsValid ? _editorLights!.TotalLightCount : -1;
+        bool baked = lightsValid && _editorLights!.Baking;
+        float bakeProgress = Vmap.EditorLightBake.ProgressTotal > 0
+            ? (float)Vmap.EditorLightBake.Progress / Vmap.EditorLightBake.ProgressTotal
+            : 0f;
+
+        int selCount = 0;
+        VmapSelectionKind selKind = VmapSelectionKind.None;
+        int selBrushId = 0;
+        int selFaceIndex = -1;
+        int selPatchId = 0;
+        int selEntityId = 0;
+        string? selEntityLabel = null;
+        bool selMixed = false;
+        string? hoveredMaterial = null;
+
+        bool isDragging = false;
+        ToolMode dragMode = ToolMode.None;
+        NVec3 dragDelta = NVec3.Zero;
+        float dragAngle = 0f;
+        NVec3 dragScale = NVec3.One;
+        NVec3 dragAxis = NVec3.Zero;
+        bool dragSnapped = false;
+        string? dragSnapTarget = null;
+
+        bool hasPos = false;
+        NVec3 pos = NVec3.Zero;
+
+        bool isDirty = false;
+        bool canUndo = false;
+        string? undoLabel = null;
+        bool hasRegion = false;
+        int hiddenBrushes = 0;
+        int hiddenGroups = 0;
+
+        if (_editor is { } c)
+        {
+            hasRegion = c.Visibility.HasRegion;
+            hiddenBrushes = c.Visibility.ExplicitHiddenCount;
+            hiddenGroups = c.Visibility.HiddenGroups.Count;
+
+            if (c.Session is { } session)
+            {
+                isDirty = session.IsDirty;
+                canUndo = session.CanUndo;
+                undoLabel = session.UndoLabel;
+
+                if (session.Selection.Count > 0)
+                {
+                    selCount = session.Selection.Count;
+                    VmapSelection first = session.Selection[0];
+                    selKind = first.Kind;
+                    selBrushId = first.BrushId;
+                    selFaceIndex = first.FaceIndex;
+                    selPatchId = first.PatchId;
+                    selEntityId = first.EntityId;
+
+                    if (selCount == 1 && first.Kind == VmapSelectionKind.Entity
+                        && c.Document?.FindEntity(first.EntityId) is { } ent)
+                    {
+                        string tn = ent.Fields.TryGetValue("targetname", out string? t) && t.Length > 0 ? $" \"{t}\"" : "";
+                        selEntityLabel = string.IsNullOrEmpty(ent.ClassName) ? $"Entity #{first.EntityId}{tn}" : $"{ent.ClassName}{tn}";
+                    }
+                    else if (selCount > 1)
+                    {
+                        for (int i = 1; i < selCount; i++)
+                        {
+                            if (session.Selection[i].Kind != first.Kind)
+                            {
+                                selMixed = true;
+                                break;
+                            }
+                        }
+                    }
+
+                    if (c.Document is { } doc
+                        && VmapEdit.TryGetSelectionCenter(doc, session.SelectedBrushIds(), out NVec3 center))
+                    {
+                        hasPos = true;
+                        pos = center;
+                    }
+                }
+            }
+
+            VmapSelection hoverInfo = c.IsDragging ? c.DragSelection : c.Hover.Selection;
+            if (!hoverInfo.IsEmpty && c.Document?.FindBrush(hoverInfo.BrushId) is { } infoBrush
+                && hoverInfo.FaceIndex >= 0 && hoverInfo.FaceIndex < infoBrush.Faces.Count)
+            {
+                hoveredMaterial = infoBrush.Faces[hoverInfo.FaceIndex].Material;
+            }
+
+            isDragging = c.IsDragging;
+            if (isDragging)
+            {
+                dragMode = c.Mode;
+                dragDelta = c.DragDelta;
+                dragAngle = c.DragAngle;
+                dragScale = c.DragScale;
+                dragAxis = c.DragAxis;
+                dragSnapped = c.DragSnap.Snapped;
+                dragSnapTarget = dragSnapped ? c.DragSnap.TargetKind.ToString().ToLowerInvariant() : null;
+            }
+            else if (!hasPos && c.Hover.Hit)
+            {
+                hasPos = true;
+                pos = c.Hover.Point;
+            }
+        }
+
+        if (!hasPos && _camera is not null && GodotObject.IsInstanceValid(_camera))
+        {
+            hasPos = true;
+            pos = Coords.ToQuake(_camera.GlobalPosition);
+        }
+
+        return new EditorStatusSnapshot
+        {
+            MapName = _map,
+            IsDirty = isDirty,
+            ShowWipBadge = true,
+            HasRegion = hasRegion,
+            HiddenBrushCount = hiddenBrushes,
+            HiddenGroupCount = hiddenGroups,
+            ShowingBsp = _editorShowBsp,
+            ProblemCount = 0,
+            ErrorCount = 0,
+            CoEditorCount = CountEditorPeers(),
+
+            GridEnabled = gridOn,
+            GridSize = gridSize,
+            AlignEnabled = alignOn,
+            AlignSize = alignSize,
+            SnapEnabled = snapOn,
+            SnapRadius = snapRadius,
+
+            SelectionCount = selCount,
+            SelectionKind = selKind,
+            SelectionBrushId = selBrushId,
+            SelectionFaceIndex = selFaceIndex,
+            SelectionPatchId = selPatchId,
+            SelectionEntityId = selEntityId,
+            SelectionEntityLabel = selEntityLabel,
+            SelectionMixed = selMixed,
+            HoveredMaterial = hoveredMaterial,
+
+            IsDragging = isDragging,
+            DragMode = dragMode,
+            DragDelta = dragDelta,
+            DragAngle = dragAngle,
+            DragScale = dragScale,
+            DragAxis = dragAxis,
+            DragSnapped = dragSnapped,
+            DragSnapTarget = dragSnapTarget,
+            HasPosition = hasPos,
+            Position = pos,
+
+            FlySpeed = LocalServerPlayer?.SpectatorSpeed ?? 1f,
+
+            LightingEnabled = lightingEnabled,
+            LightingBaked = baked,
+            LightCount = lightCount,
+            BakeRunning = Vmap.EditorLightBake.BakeRunning,
+            BakeProgress = bakeProgress,
+            BakePhase = Vmap.EditorLightBake.ProgressPhase,
+            ApplyRemaining = Vmap.VmapMapBuilder.RecolorRemaining,
+            ApplyTotal = Vmap.VmapMapBuilder.RecolorTotal,
+            ShadowsStale = _bakedShadowsStale,
+
+            CanUndo = canUndo,
+            UndoLabel = undoLabel,
+        };
+    }
+
+    private int CountEditorPeers()
+    {
+        if (_server is not null)
+            return Math.Max(1, _server.ConnectedPeerCount);
+
+        if (_client?.LatestScoreboard is { } board)
+        {
+            int humans = 0;
+            foreach (ScoreRowWire row in board.Rows)
+            {
+                if (row.PingMs >= 0 || row.IsSpectator)
+                    humans++;
+            }
+            return Math.Max(1, humans);
+        }
+
+        return 1;
     }
 
     /// <summary>Digit 0-9 from a keycode (top row or numpad), or -1 for anything else.</summary>

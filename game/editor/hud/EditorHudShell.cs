@@ -10,16 +10,18 @@ using VortexArena.Formats.Vmap;
 namespace VortexArena.Game.Editor.Hud;
 
 /// <summary>
-/// Root <see cref="CanvasLayer"/> host for the Control-based map editor HUD (backlog H1).
+/// Root <see cref="CanvasLayer"/> host for the Control-based map editor HUD (backlog H1/H2).
 ///
 /// Sits on <see cref="DefaultLayer"/> (layer 7: above <c>FullHud</c> layer 4, <c>NetHud</c> layer 5, and
 /// <c>ModLayer</c> layer 6; below <c>MenuLayer</c> layer 10, chat layer 90, loading layer 100, and the
 /// developer console layer 128). Driven directly from <c>NetGame</c>'s existing editor-HUD sync loop via
-/// <see cref="SyncState"/> — zero extra per-frame <c>_Process</c> overhead.
+/// <see cref="SyncState"/> and <see cref="SyncBarData"/> — zero extra per-frame <c>_Process</c> overhead.
 ///
 /// Owns <see cref="EditorCursorState"/> for Tab cursor mode + temporary RMB viewport look, manages all
-/// registered <see cref="EditorHudPanel"/> instances (toggling their interactivity cleanly on cursor-mode
-/// edges), and displays a minimal click-through cursor-mode indicator pill while the cursor is free.
+/// registered <see cref="EditorHudPanel"/> instances (including the docked <see cref="TopBar"/> and
+/// <see cref="StatusBar"/>), tracks the active <see cref="EditorWorkspace"/>, and displays both a minimal
+/// click-through cursor-mode indicator pill above the status bar and transient status toasts beneath the
+/// top bar.
 /// </summary>
 public sealed partial class EditorHudShell : CanvasLayer
 {
@@ -33,8 +35,16 @@ public sealed partial class EditorHudShell : CanvasLayer
     public const string CvarHudScale = "cl_editor_hud_scale";
 
     private readonly List<EditorHudPanel> _panels = new();
+    private readonly HashSet<EditorWorkspace> _loadedWorkspaces = new()
+    {
+        EditorWorkspace.Fly,
+        EditorWorkspace.Play,
+    };
 
     private Control _root = null!;
+    private EditorTopBar _topBar = null!;
+    private EditorStatusBar _statusBar = null!;
+
     private CenterContainer _cursorBannerAnchor = null!;
     private PanelContainer _cursorBanner = null!;
     private HBoxContainer _cursorBannerRow = null!;
@@ -45,6 +55,14 @@ public sealed partial class EditorHudShell : CanvasLayer
     private EditorInputCombo _cursorBannerPeekCombo = null!;
     private Label _cursorBannerPeekLabel = null!;
 
+    private CenterContainer _toastAnchor = null!;
+    private PanelContainer _toastPanel = null!;
+    private Label _toastLabel = null!;
+    private ulong _toastExpireMsec;
+    private EditorTone _toastTone = EditorTone.Info;
+
+    private Action<string>? _commandSink;
+    private EditorWorkspace _activeEditWorkspace = EditorWorkspaceInfo.DefaultWorkspace;
     private bool _built;
     private bool _suppressCursorPill;
     private float _hudScale = 1f;
@@ -69,6 +87,49 @@ public sealed partial class EditorHudShell : CanvasLayer
         }
     }
 
+    /// <summary>Full-width docked top bar (workspace tabs, map name, safety alerts, utility hooks).</summary>
+    public EditorTopBar TopBar
+    {
+        get
+        {
+            EnsureBuilt();
+            return _topBar;
+        }
+    }
+
+    /// <summary>Full-width docked bottom status bar (grid, align, snap, selection, coords, lighting, undo, save).</summary>
+    public EditorStatusBar StatusBar
+    {
+        get
+        {
+            EnsureBuilt();
+            return _statusBar;
+        }
+    }
+
+    /// <summary>
+    /// Active workspace. Reports <see cref="EditorWorkspace.Play"/> while playtesting inside an editor
+    /// session, and the active edit workspace (<c>Blocks</c>, <c>Fly</c>, <c>Radiant</c>, or <c>Decorate</c>)
+    /// while free-flying in EDIT.
+    /// </summary>
+    public EditorWorkspace ActiveWorkspace
+        => IsEditorSession && !IsEditing ? EditorWorkspace.Play : _activeEditWorkspace;
+
+    /// <summary>Console command sink routed from <c>NetGame</c> for clickable bar buttons and playtest toggle.</summary>
+    public Action<string>? CommandSink
+    {
+        get => _commandSink;
+        set
+        {
+            _commandSink = value;
+            if (_built)
+            {
+                _topBar.CommandSink = value;
+                _statusBar.CommandSink = value;
+            }
+        }
+    }
+
     /// <summary>All registered <see cref="EditorHudPanel"/> instances hosted in this shell.</summary>
     public IReadOnlyList<EditorHudPanel> Panels => _panels;
 
@@ -81,7 +142,7 @@ public sealed partial class EditorHudShell : CanvasLayer
     /// <summary>True while the local mapper is free-flying in EDIT (false in PLAYTEST).</summary>
     public bool IsEditing { get; private set; }
 
-    /// <summary>True when cursor mode is freeing the mouse pointer right now.</summary>
+    /// <summary>True when cursor mode (or a free-cursor workspace like Radiant) frees the mouse pointer right now.</summary>
     public bool PointerVisible => IsEditorSession && IsEditing && Cursor.PointerVisible;
 
     /// <summary>True while cursor mode (or a temporary RMB peek from cursor mode) is active.</summary>
@@ -90,15 +151,23 @@ public sealed partial class EditorHudShell : CanvasLayer
     /// <summary>Raised whenever cursor visibility or temporary-look state transitions.</summary>
     public event Action? CursorStateChanged;
 
+    /// <summary>Raised whenever <see cref="SetWorkspace"/> changes the active workspace.</summary>
+    public event Action<EditorWorkspace>? WorkspaceChanged;
+
     /// <summary>Register persisted editor HUD cvars at boot.</summary>
     public static void RegisterDefaults(CvarService cvars)
     {
         ArgumentNullException.ThrowIfNull(cvars);
         cvars.Register(CvarCursorHold, "0", CvarFlags.Save);
         cvars.Register(CvarHudScale, "1", CvarFlags.Save);
+        // O4-B: flips to "blocks" once K1-K4 ship
+        cvars.Register(EditorWorkspaceInfo.CvarDefaultWorkspace, EditorWorkspaceInfo.DefaultWorkspaceValue, CvarFlags.Save);
     }
 
-    /// <summary>Register the <c>editor_cursor [0|1|toggle]</c> console/bind command.</summary>
+    /// <summary>
+    /// Register the <c>editor_cursor [0|1|toggle]</c> and
+    /// <c>editor_workspace &lt;blocks|fly|radiant|decorate|play&gt;</c> console/bind commands.
+    /// </summary>
     public static void RegisterCommands(ConfigInterpreter interp, Func<EditorHudShell?> shellResolver)
     {
         ArgumentNullException.ThrowIfNull(interp);
@@ -137,6 +206,31 @@ public sealed partial class EditorHudShell : CanvasLayer
 
             Log.Help("usage: editor_cursor [0|1|toggle]");
         });
+
+        interp.RegisterCommand("editor_workspace", argv =>
+        {
+            EditorHudShell? shell = shellResolver();
+            if (shell is null || !shell.IsEditorSession)
+            {
+                Log.Info("editor_workspace: available only in the map editor");
+                return;
+            }
+
+            if (argv.Count <= 1)
+            {
+                Log.Info($"editor workspace: {EditorWorkspaceInfo.Label(shell.ActiveWorkspace)}");
+                Log.Help("usage: editor_workspace <blocks|fly|radiant|decorate|play>");
+                return;
+            }
+
+            if (!EditorWorkspaceInfo.TryParse(argv[1], out EditorWorkspace target))
+            {
+                Log.Help($"editor_workspace: unknown workspace '{argv[1]}' (use: blocks, fly, radiant, decorate, play)");
+                return;
+            }
+
+            shell.SetWorkspace(target);
+        });
     }
 
     public override void _Ready()
@@ -151,6 +245,99 @@ public sealed partial class EditorHudShell : CanvasLayer
     {
         Cursor.StateChanged -= OnCursorStateChanged;
         base._ExitTree();
+    }
+
+    /// <summary>Mark a workspace implementation as loaded so switching to it skips placeholder toasts.</summary>
+    public void MarkWorkspaceLoaded(EditorWorkspace workspace, bool loaded = true)
+    {
+        if (loaded)
+            _loadedWorkspaces.Add(workspace);
+        else
+            _loadedWorkspaces.Remove(workspace);
+    }
+
+    /// <summary>True when a workspace's dedicated UI/tooling has registered itself as loaded.</summary>
+    public bool IsWorkspaceLoaded(EditorWorkspace workspace) => _loadedWorkspaces.Contains(workspace);
+
+    /// <summary>
+    /// Switch to <paramref name="workspace"/>.
+    /// <see cref="EditorWorkspace.Play"/> invokes <c>editor_playtest</c>; the four edit workspaces update
+    /// <see cref="ActiveWorkspace"/>, sync <see cref="EditorCursorState.WorkspaceForcesFreeCursor"/>, and
+    /// display a concise status toast when a workspace's dedicated panel is not loaded yet.
+    /// </summary>
+    public bool SetWorkspace(EditorWorkspace workspace, bool showToast = true)
+    {
+        EnsureBuilt();
+
+        if (workspace == EditorWorkspace.Play)
+        {
+            Log.Info("editor workspace: Play (toggling playtest)");
+            _commandSink?.Invoke("editor_playtest");
+            WorkspaceChanged?.Invoke(EditorWorkspace.Play);
+            return true;
+        }
+
+        bool returningFromPlaytest = IsEditorSession && !IsEditing;
+        bool changed = _activeEditWorkspace != workspace;
+        _activeEditWorkspace = workspace;
+        _topBar.SetActiveWorkspace(workspace);
+
+        if (IsEditorSession && IsEditing)
+            Cursor.WorkspaceForcesFreeCursor = EditorWorkspaceInfo.ForcesFreeCursor(workspace);
+        else if (returningFromPlaytest)
+            _commandSink?.Invoke("editor_playtest");
+
+        if (showToast)
+        {
+            if (!_loadedWorkspaces.Contains(workspace))
+            {
+                string message = workspace switch
+                {
+                    EditorWorkspace.Blocks => "Blocks workspace active — block layer & hotbar coming in Phase 3",
+                    EditorWorkspace.Radiant => "Radiant workspace active — free cursor on (four-view panes coming in Phase 2)",
+                    EditorWorkspace.Decorate => "Decorate workspace active — style gallery coming in Phase 5",
+                    _ => $"{EditorWorkspaceInfo.Label(workspace)} workspace active",
+                };
+                ShowStatusToast(message, EditorTone.Info);
+            }
+            else
+            {
+                HideStatusToast();
+            }
+        }
+
+        if (changed)
+        {
+            Log.Info($"editor workspace: {EditorWorkspaceInfo.Label(workspace)}");
+            WorkspaceChanged?.Invoke(workspace);
+        }
+
+        return true;
+    }
+
+    /// <summary>Display a transient click-through status toast beneath <see cref="TopBar"/>.</summary>
+    public void ShowStatusToast(string message, EditorTone tone = EditorTone.Info, double durationSeconds = 3.5)
+    {
+        EnsureBuilt();
+        if (string.IsNullOrWhiteSpace(message))
+        {
+            HideStatusToast();
+            return;
+        }
+
+        _toastTone = tone;
+        _toastLabel.Text = message.Trim();
+        _toastExpireMsec = Time.GetTicksMsec() + (ulong)Math.Max(500.0, durationSeconds * 1000.0);
+        StyleToast();
+        _toastAnchor.Visible = Visible;
+    }
+
+    /// <summary>Dismiss the transient status toast immediately.</summary>
+    public void HideStatusToast()
+    {
+        _toastExpireMsec = 0;
+        if (_built)
+            _toastAnchor.Visible = false;
     }
 
     /// <summary>Register a panel with the shell so its scale, hit-testing, and interactivity stay in sync.</summary>
@@ -195,14 +382,16 @@ public sealed partial class EditorHudShell : CanvasLayer
 
     /// <summary>
     /// Feed live editor session state from <c>NetGame</c>'s existing per-frame update path.
-    /// Automatically hides the shell and resets cursor mode whenever leaving EDIT (e.g. entering PLAYTEST).
+    /// Automatically hides the shell and resets cursor mode whenever leaving EDIT (e.g. entering PLAYTEST),
+    /// initializes the default workspace on session entry (O4-B), and expires transient status toasts.
     /// </summary>
     public void SyncState(
         bool isEditorSession,
         bool isEditing,
         float hudScale,
         bool holdToFree,
-        bool modalOpen = false)
+        bool modalOpen = false,
+        string? defaultWorkspaceCvar = null)
     {
         EnsureBuilt();
 
@@ -214,6 +403,7 @@ public sealed partial class EditorHudShell : CanvasLayer
             _hudScale = clampedScale;
             _root.Theme = EditorHudStyle.GetTheme(_hudScale);
             StyleCursorBanner();
+            StyleToast();
             for (int i = 0; i < _panels.Count; i++)
             {
                 if (GodotObject.IsInstanceValid(_panels[i]))
@@ -221,6 +411,7 @@ public sealed partial class EditorHudShell : CanvasLayer
             }
         }
 
+        bool wasEditorSession = IsEditorSession;
         bool wasActive = IsEditorSession && IsEditing;
         bool active = isEditorSession && isEditing;
         bool bannerSuppressedChanged = _suppressCursorPill != modalOpen;
@@ -229,12 +420,24 @@ public sealed partial class EditorHudShell : CanvasLayer
         IsEditing = isEditing;
         _suppressCursorPill = modalOpen;
 
+        // First entry into an editor session: pick initial workspace from cl_editor_workspace_default (O4-B).
+        if (!wasEditorSession && isEditorSession)
+        {
+            EditorWorkspace initial = EditorWorkspaceInfo.ResolveInitialWorkspace(
+                defaultWorkspaceCvar,
+                blocksAvailable: _loadedWorkspaces.Contains(EditorWorkspace.Blocks));
+            _activeEditWorkspace = initial;
+            _topBar.SetActiveWorkspace(initial);
+        }
+
         if (!active)
         {
             if (wasActive || Cursor.IsCursorSessionActive)
                 Cursor.Reset();
             if (Visible)
                 Visible = false;
+            if (_toastAnchor.Visible)
+                _toastAnchor.Visible = false;
             UpdateCursorBanner();
             return;
         }
@@ -242,12 +445,35 @@ public sealed partial class EditorHudShell : CanvasLayer
         if (!Visible)
             Visible = true;
 
+        // Entering EDIT (or returning from PLAYTEST): restore active tab and workspace cursor rule.
+        if (!wasActive)
+        {
+            _topBar.SetActiveWorkspace(_activeEditWorkspace);
+            Cursor.WorkspaceForcesFreeCursor = EditorWorkspaceInfo.ForcesFreeCursor(_activeEditWorkspace);
+        }
+
         if (!wasActive || bannerSuppressedChanged)
         {
             RefreshPanelInteractivity();
             UpdateCursorBanner();
         }
+
+        if (_toastExpireMsec > 0 && Time.GetTicksMsec() >= _toastExpireMsec)
+            HideStatusToast();
+        else if (_toastExpireMsec > 0 && !_toastAnchor.Visible)
+            _toastAnchor.Visible = true;
     }
+
+    /// <summary>Feed live bar data into <see cref="TopBar"/> and <see cref="StatusBar"/> (change-gated).</summary>
+    public void SyncHudData(in EditorStatusSnapshot snapshot)
+    {
+        EnsureBuilt();
+        _topBar.Sync(in snapshot);
+        _statusBar.Sync(in snapshot);
+    }
+
+    /// <summary>Alias for <see cref="SyncHudData"/> used by <c>NetGame</c>'s per-frame editor sync loop.</summary>
+    public void SyncBarData(in EditorStatusSnapshot snapshot) => SyncHudData(in snapshot);
 
     /// <summary>Route the cursor-mode key (<c>Tab</c>) into <see cref="Cursor"/> while editing.</summary>
     public bool HandleTabKey(bool pressed)
@@ -333,12 +559,39 @@ public sealed partial class EditorHudShell : CanvasLayer
         _root.SetAnchorsAndOffsetsPreset(Control.LayoutPreset.FullRect);
         AddChild(_root);
 
+        BuildDockedBars();
         BuildCursorBanner();
+        BuildToast();
+    }
+
+    private void BuildDockedBars()
+    {
+        _topBar = new EditorTopBar
+        {
+            CommandSink = _commandSink,
+            UnhandledHookFallback = msg => ShowStatusToast(msg, EditorTone.Info),
+        };
+        _topBar.WorkspaceRequested += OnTopBarWorkspaceRequested;
+        AddPanel(_topBar);
+
+        _statusBar = new EditorStatusBar
+        {
+            CommandSink = _commandSink,
+        };
+        AddPanel(_statusBar);
+    }
+
+    private void OnTopBarWorkspaceRequested(EditorWorkspace workspace)
+    {
+        if (_commandSink is not null)
+            _commandSink(EditorWorkspaceInfo.Command(workspace));
+        else
+            SetWorkspace(workspace);
     }
 
     private void BuildCursorBanner()
     {
-        // Bottom-center indicator pill, raised above where H2's bottom status bar will dock.
+        // Bottom-center indicator pill, raised cleanly above EditorStatusBar.
         _cursorBannerAnchor = new CenterContainer
         {
             Name = "CursorModeBannerAnchor",
@@ -407,12 +660,46 @@ public sealed partial class EditorHudShell : CanvasLayer
         StyleCursorBanner();
     }
 
+    private void BuildToast()
+    {
+        _toastAnchor = new CenterContainer
+        {
+            Name = "StatusToastAnchor",
+            Visible = false,
+            MouseFilter = Control.MouseFilterEnum.Ignore,
+            AnchorLeft = 0f,
+            AnchorRight = 1f,
+            AnchorTop = 0f,
+            AnchorBottom = 0f,
+            GrowVertical = Control.GrowDirection.End,
+        };
+        _root.AddChild(_toastAnchor);
+
+        _toastPanel = new PanelContainer
+        {
+            Name = "StatusToast",
+            MouseFilter = Control.MouseFilterEnum.Ignore,
+        };
+        _toastAnchor.AddChild(_toastPanel);
+
+        _toastLabel = new Label
+        {
+            Name = "ToastLabel",
+            VerticalAlignment = VerticalAlignment.Center,
+            MouseFilter = Control.MouseFilterEnum.Ignore,
+        };
+        _toastPanel.AddChild(_toastLabel);
+
+        StyleToast();
+    }
+
     private void StyleCursorBanner()
     {
         if (!_built)
             return;
 
-        int bottomOffset = EditorHudStyle.Px(46, _hudScale);
+        // Sit cleanly above EditorStatusBar at every cl_editor_hud_scale.
+        int bottomOffset = EditorHudStyle.Px(EditorStatusBar.BaseHeight + 12f, _hudScale);
         _cursorBannerAnchor.OffsetTop = -bottomOffset;
         _cursorBannerAnchor.OffsetBottom = -bottomOffset;
         _cursorBannerAnchor.OffsetLeft = 0f;
@@ -438,6 +725,28 @@ public sealed partial class EditorHudShell : CanvasLayer
         _cursorBannerPeekCombo.HudScale = _hudScale;
         _cursorBannerPeekLabel.AddThemeFontSizeOverride(EditorHudStyle.PropFontSize, captionPx);
         _cursorBannerPeekLabel.AddThemeColorOverride(EditorHudStyle.PropFontColor, EditorHudPalette.DimText);
+    }
+
+    private void StyleToast()
+    {
+        if (!_built)
+            return;
+
+        int topOffset = EditorHudStyle.Px(EditorTopBar.BaseHeight + 8f, _hudScale);
+        _toastAnchor.OffsetTop = topOffset;
+        _toastAnchor.OffsetBottom = topOffset;
+        _toastAnchor.OffsetLeft = 0f;
+        _toastAnchor.OffsetRight = 0f;
+
+        Color accent = EditorHudPalette.ForTone(_toastTone);
+        _toastPanel.AddThemeStyleboxOverride(
+            EditorHudStyle.PropPanel,
+            EditorHudStyle.MakeChipBox(accent, _hudScale, filled: false));
+
+        _toastLabel.AddThemeFontSizeOverride(
+            EditorHudStyle.PropFontSize,
+            EditorHudStyle.Px(EditorHudStyle.BaseCaptionFontSize, _hudScale));
+        _toastLabel.AddThemeColorOverride(EditorHudStyle.PropFontColor, EditorHudPalette.Bright);
     }
 
     private static VSeparator MakeBannerDivider() => new()

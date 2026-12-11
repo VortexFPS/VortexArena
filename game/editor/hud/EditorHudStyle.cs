@@ -247,6 +247,34 @@ public static class EditorHudStyle
         return sb;
     }
 
+    /// <summary>
+    /// Flat full-width docked bar stylebox (0 corner radius, 1px hairline border on the viewport-facing edge)
+    /// for <see cref="EditorTopBar"/> (<paramref name="topEdge"/> true) and <see cref="EditorStatusBar"/>
+    /// (<paramref name="topEdge"/> false).
+    /// </summary>
+    public static StyleBoxFlat MakeDockedBarBox(bool topEdge, float scale = 1f)
+    {
+        float s = ClampScale(scale);
+        return new StyleBoxFlat
+        {
+            BgColor = topEdge
+                ? EditorHudPalette.WithAlpha(EditorHudPalette.SurfaceHeader, 0.94f)
+                : EditorHudPalette.WithAlpha(EditorHudPalette.Surface, 0.92f),
+            BorderColor = EditorHudPalette.Border,
+            BorderWidthTop = topEdge ? 0 : 1,
+            BorderWidthBottom = topEdge ? 1 : 0,
+            BorderWidthLeft = 0,
+            BorderWidthRight = 0,
+            ContentMarginLeft = 0,
+            ContentMarginRight = 0,
+            ContentMarginTop = 0,
+            ContentMarginBottom = 0,
+            AntiAliasing = false,
+            ShadowColor = topEdge ? new Color(0f, 0f, 0f, 0.25f) : Colors.Transparent,
+            ShadowSize = topEdge ? Px(3, s) : 0,
+        };
+    }
+
     /// <summary>Panel header bar stylebox (rounded top corners, hairline bottom divider).</summary>
     public static StyleBoxFlat MakeHeaderBox(float scale = 1f, bool collapsed = false)
     {

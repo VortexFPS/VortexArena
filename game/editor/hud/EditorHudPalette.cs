@@ -1,4 +1,5 @@
 using Godot;
+using VortexArena.Formats.Vmap;
 using VortexArena.Game.Menu;
 
 namespace VortexArena.Game.Editor.Hud;
@@ -104,6 +105,17 @@ public static class EditorHudPalette
         EditorTone.Warn => Warn,
         EditorTone.Bad => Bad,
         _ => DimText,
+    };
+
+    /// <summary>Map a Godot-free <see cref="EditorStatusTone"/> onto the matching <see cref="EditorTone"/>.</summary>
+    public static EditorTone FromStatusTone(EditorStatusTone tone) => tone switch
+    {
+        EditorStatusTone.Accent => EditorTone.Accent,
+        EditorStatusTone.Info => EditorTone.Info,
+        EditorStatusTone.Good => EditorTone.Good,
+        EditorStatusTone.Warn => EditorTone.Warn,
+        EditorStatusTone.Bad => EditorTone.Bad,
+        _ => EditorTone.Neutral,
     };
 
     /// <summary>Return <paramref name="c"/> with its alpha replaced by <paramref name="alpha"/>.</summary>

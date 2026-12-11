@@ -39,7 +39,11 @@ public static class EditorBinds
         ("9", "editor_grid_snap"),
         ("g", "editor_grid"),
         ("0", "editor_show_bsp"),
+        ("tab", "editor_cursor"),
     };
+
+    /// <summary>Raised whenever any editor binding changes or resets, so live HUD keycaps refresh immediately.</summary>
+    public static event System.Action? Changed;
 
     private static readonly Dictionary<string, string> Table = new(System.StringComparer.OrdinalIgnoreCase);
 
@@ -51,6 +55,7 @@ public static class EditorBinds
         Table.Clear();
         foreach ((string key, string command) in Defaults)
             Table[key] = command;
+        Changed?.Invoke();
     }
 
     /// <summary>The command bound to <paramref name="key"/>, or empty.</summary>
@@ -84,6 +89,7 @@ public static class EditorBinds
             Table.Remove(key);
         else
             Table[key] = command;
+        Changed?.Invoke();
     }
 
     /// <summary>Every binding, for the console listing.</summary>

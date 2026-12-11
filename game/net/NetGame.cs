@@ -2556,8 +2556,8 @@ public sealed partial class NetGame : Node3D
             blockWorld.SyncAll(_vmapDoc.Blocks, _assets.Assets, lit: false);
             _mapRoot.AddChild(blockWorld);
         }
-        AttachVmapRuntimeDecoration(_vmapDoc, baked, cacheDir);
         AddChild(_mapRoot);
+        AttachVmapRuntimeDecoration(_vmapDoc, baked, cacheDir);
 
         if (_mapRoot.GetNodeOrNull<OccluderInstance3D>(Vmap.VmapMapBuilder.BakedOccluderNodeName) is not null
             && GetViewport() is { } vp)

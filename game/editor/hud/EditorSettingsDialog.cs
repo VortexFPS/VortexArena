@@ -36,7 +36,7 @@ namespace VortexArena.Game.Editor.Hud;
 /// </summary>
 public sealed partial class EditorSettingsDialog : Control
 {
-    public const float BaseWindowWidth = 960f;
+    public const float BaseWindowWidth = 1040f;
     public const float BaseWindowHeight = 620f;
     private const float ViewportMarginPx = 28f;
     private const string SetupFileName = "editor-setup.json";
@@ -221,13 +221,13 @@ public sealed partial class EditorSettingsDialog : Control
         _autoSaveHint = new Label
         {
             Name = "AutoSaveHint",
-            Text = "Changes apply at once",
+            Text = "Auto-applies",
             VerticalAlignment = VerticalAlignment.Center,
             MouseFilter = MouseFilterEnum.Ignore,
         };
         _headerRow.AddChild(_autoSaveHint);
 
-        _exportBtn = new EditorHudButton("Export setup", EditorIconId.ActionSave, compact: true, scale: _hudScale)
+        _exportBtn = new EditorHudButton("Export", EditorIconId.ActionSave, compact: true, scale: _hudScale)
         {
             Name = "ExportButton",
             TooltipText = "Export all editor settings and workspace keybinds as JSON",
@@ -235,7 +235,7 @@ public sealed partial class EditorSettingsDialog : Control
         _exportBtn.Pressed += OpenExportDrawer;
         _headerRow.AddChild(_exportBtn);
 
-        _importBtn = new EditorHudButton("Import setup", EditorIconId.ModePaste, compact: true, scale: _hudScale)
+        _importBtn = new EditorHudButton("Import", EditorIconId.ModePaste, compact: true, scale: _hudScale)
         {
             Name = "ImportButton",
             TooltipText = "Import an exported JSON editor setup",
@@ -767,7 +767,7 @@ public sealed partial class EditorSettingsDialog : Control
         if (EditorHudStyle.BoldFont is { } bold)
             _headerTitle.AddThemeFontOverride(EditorHudStyle.PropFont, bold);
 
-        _searchEdit.CustomMinimumSize = new Vector2(EditorHudStyle.Px(220, s), EditorHudStyle.Px(28, s));
+        _searchEdit.CustomMinimumSize = new Vector2(EditorHudStyle.Px(140, s), EditorHudStyle.Px(28, s));
 
         int captionPx = EditorHudStyle.Px(EditorHudStyle.BaseCaptionFontSize, s);
         _autoSaveHint.AddThemeFontSizeOverride(EditorHudStyle.PropFontSize, captionPx);

@@ -127,6 +127,7 @@ public sealed partial class NetGame : Node3D
     private Vmap.EditorController? _editor;
     private Vmap.EditorGizmos? _editorGizmos;
     private Vmap.EditorOrthoView? _editorOrtho;
+    private Editor.Hud.EditorHudShell? _editorHudShell;
     private bool _orthoPanning;
 
     // The editor renders the world from the EDITABLE document, not the compiled BSP. Without this the textured
@@ -2725,6 +2726,11 @@ public sealed partial class NetGame : Node3D
         _hud = new NetHud { Name = "NetHud", Net = _client, ViewLocationCrosshair = _fullHud.Crosshair };
         _hud.SetAnchorsPreset(Control.LayoutPreset.FullRect);
         hudLayer.AddChild(_hud);
+
+        // (H1) Control-based map-editor HUD shell (Layer 7: above FullHud/NetHud/ModLayer, below MenuLayer 10).
+        // Inert and hidden until an editor session enters free-fly EDIT mode; driven from UpdateInfoMessages().
+        _editorHudShell = new Editor.Hud.EditorHudShell { Name = "EditorHudShell" };
+        AddChild(_editorHudShell);
 
         // Notifications (QC Local_Notification): centerprint + kill-feed + announcer voice on the net path, routed
         // into the full HUD's panels. Previously only MSG_ANNCE was handled (via a hidden host Hud); now the full
@@ -7446,6 +7452,38 @@ public sealed partial class NetGame : Node3D
                 && _editorLights.HasMapSun;
         }
 
+        if (_editorHudShell is not null && GodotObject.IsInstanceValid(_editorHudShell))
+        {
+            float hudScale = 1f;
+            bool cursorHold = false;
+            if (Menu.MenuState.Cvars is { } hc)
+            {
+                string rawScale = hc.GetString(Editor.Hud.EditorHudShell.CvarHudScale);
+                if (!string.IsNullOrWhiteSpace(rawScale))
+                    hudScale = hc.GetFloat(Editor.Hud.EditorHudShell.CvarHudScale);
+
+                string rawHold = hc.GetString(Editor.Hud.EditorHudShell.CvarCursorHold);
+                cursorHold = !string.IsNullOrWhiteSpace(rawHold) && hc.GetFloat(Editor.Hud.EditorHudShell.CvarCursorHold) != 0f;
+            }
+
+            bool editorModal = (_editorOrtho?.IsOpen ?? false) || EditorMenuOpen || EditorDialogOpen;
+
+            // Watchdog: if the window lost focus, paused, opened console, or RMB was released outside the
+            // viewport during a temporary look peek, drop back to the free cursor instead of stranding look mode.
+            if (_editorHudShell.Cursor.TemporaryLookHeld
+                && (GetTree().Paused || ConsoleState.IsOpen || !Input.IsMouseButtonPressed(MouseButton.Right)))
+            {
+                _editorHudShell.EndTemporaryLook();
+            }
+
+            _editorHudShell.SyncState(
+                isEditorSession: IsEditorGametype,
+                isEditing: editorFreeFly,
+                hudScale: hudScale,
+                holdToFree: cursorHold,
+                modalOpen: editorModal);
+        }
+
         InfoMessagesPanel im = _fullHud.InfoMessages;
         // In the editor, jump flies you upward and PLAYTEST is its own toggle, so the stock join hint would be
         // pointing at the wrong key. The editor panel carries the real binding.
@@ -8581,6 +8619,84 @@ public sealed partial class NetGame : Node3D
             return false;
 
         bool orthoOpen = _editorOrtho is { IsOpen: true };
+        bool editorModalOpen = orthoOpen || EditorMenuOpen || EditorDialogOpen;
+
+        // (H1) Cursor mode toggle/hold key (default Tab, live-resolved from EditorBinds `editor_cursor`).
+        // Consumed on press, repeat, and release while editing so Tab never flashes the scoreboard.
+        if (!editorModalOpen && _editorHudShell is not null
+            && @event is InputEventKey cursorKey && !cursorKey.CtrlPressed && !cursorKey.AltPressed)
+        {
+            string? keyName = BindInput.EventKey(cursorKey);
+            if (!string.IsNullOrEmpty(keyName)
+                && string.Equals(Vmap.EditorBinds.Command(keyName), "editor_cursor", StringComparison.OrdinalIgnoreCase))
+            {
+                if (!cursorKey.Echo && !(cursorKey.Pressed && _editor.IsDragging))
+                {
+                    if (_editorHudShell.HandleTabKey(cursorKey.Pressed))
+                    {
+                        if (_editorHudShell.PointerVisible)
+                        {
+                            BindTable.ReleaseAll();
+                            _rightPressArmedMenu = false;
+                        }
+                        if (!GetTree().Paused && !ConsoleState.IsOpen)
+                            MouseCapture.SetWantCapture(!UiOwnsCursor);
+                    }
+                }
+                return true;
+            }
+        }
+
+        // (H1) While cursor mode (or a temporary RMB peek from cursor mode) is active:
+        // - Holding RMB over empty viewport space looks around temporarily; releasing restores the free cursor.
+        // - While the pointer is visible, panel clicks have already been handled by Godot's GUI pass;
+        //   unhandled viewport mouse buttons are swallowed so they do not start crosshair drags or fire binds.
+        if (!editorModalOpen && _editorHudShell is { IsCursorSessionActive: true })
+        {
+            if (@event is InputEventMouseButton cmb)
+            {
+                if (cmb.ButtonIndex == MouseButton.Right)
+                {
+                    if (cmb.Pressed)
+                    {
+                        bool overUi = _editorHudShell.IsPointOverPanel(cmb.Position);
+                        if (_editorHudShell.HandleRightMouse(pressed: true, pointerOverUi: overUi))
+                        {
+                            _rightPressArmedMenu = false;
+                            if (!GetTree().Paused && !ConsoleState.IsOpen)
+                                MouseCapture.SetWantCapture(!UiOwnsCursor);
+                            return true;
+                        }
+                    }
+                    else if (_editorHudShell.HandleRightMouse(pressed: false, pointerOverUi: false))
+                    {
+                        BindTable.ReleaseAll();
+                        if (!GetTree().Paused && !ConsoleState.IsOpen)
+                            MouseCapture.SetWantCapture(!UiOwnsCursor);
+                        return true;
+                    }
+
+                    if (_editorHudShell.PointerVisible)
+                        return true;
+                }
+                else if (_editorHudShell.PointerVisible)
+                {
+                    return true;
+                }
+                else if (_editorHudShell.Cursor.TemporaryLookHeld)
+                {
+                    if (cmb.ButtonIndex == MouseButton.WheelUp && cmb.Pressed)
+                        AdjustEditorWheel(+1);
+                    else if (cmb.ButtonIndex == MouseButton.WheelDown && cmb.Pressed)
+                        AdjustEditorWheel(-1);
+                    return true;
+                }
+            }
+            else if (@event is InputEventMouseMotion)
+            {
+                return false;
+            }
+        }
 
         if (@event is InputEventMouseButton mb)
         {
@@ -9590,6 +9706,7 @@ public sealed partial class NetGame : Node3D
                 RefreshEditorWorld();
         });
         Vmap.EditorBinds.RegisterCommands(interp);
+        Editor.Hud.EditorHudShell.RegisterCommands(interp, () => _editorHudShell);
 
         // Stubs with an honest message rather than silence. These rows are visible-but-disabled in the menu,
         // and a mapper who reaches one from the console deserves to be told it is E8 rather than to watch
@@ -12314,7 +12431,8 @@ public sealed partial class NetGame : Node3D
     /// voting and its mouse navigation becomes effectively invisible (issue #38).</summary>
     private bool UiOwnsCursor => _fullHud?.MapVote.Visible == true
                                  || MinigameMenuOpen || QuickMenuOpen || _radar is { Clickable: true }
-                                 || (_editorOrtho?.IsOpen ?? false) || EditorMenuOpen || EditorDialogOpen;
+                                 || (_editorOrtho?.IsOpen ?? false) || EditorMenuOpen || EditorDialogOpen
+                                 || (_editorHudShell?.PointerVisible ?? false);
 
     /// <summary>True while the editor's context menu is up, so it takes the cursor like any other modal HUD UI.</summary>
     private bool EditorMenuOpen

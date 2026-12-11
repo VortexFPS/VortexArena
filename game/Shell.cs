@@ -455,6 +455,7 @@ public partial class Shell : Node
         Vmap.EditorGrid.RegisterCommands(MenuState.Interp!, MenuState.Cvars);
         Vmap.EditorController.RegisterDefaults(MenuState.Cvars);
         Vmap.EditorOrthoView.RegisterDefaults(MenuState.Cvars);
+        Editor.Hud.EditorHudShell.RegisterDefaults(MenuState.Cvars);
 
         // Dev/CI: `--menu-screen nexposee:<Title>[:<Tab>]` opens that panel (and tab) inside the nexposee on boot (vs the plain
         // `--menu-screen settings` which pushes a framed dialog). Consumed by MainMenu; clear it so the

@@ -32,9 +32,17 @@ public sealed partial class EditorHudShell : CanvasLayer
     /// <summary>Cvar: uniform scale multiplier for the editor Control HUD (0.75–1.75, default 1).</summary>
     public const string CvarHudScale = "cl_editor_hud_scale";
 
+    /// <summary>Cvar: contextual hint strip display mode (0 = Always, 1 = UntilLearned, 2 = Never; default 1).</summary>
+    public const string CvarHintsMode = "cl_editor_hints_mode";
+
+    /// <summary>Cvar: serialized per-hint usage counts for <see cref="EditorHintsDisplayMode.UntilLearned"/> persistence.</summary>
+    public const string CvarHintsLearned = "cl_editor_hints_learned";
+
     private readonly List<EditorHudPanel> _panels = new();
 
     private Control _root = null!;
+    private EditorCrosshairLabel _crosshairLabel = null!;
+    private EditorHintStrip _hintStrip = null!;
     private CenterContainer _cursorBannerAnchor = null!;
     private PanelContainer _cursorBanner = null!;
     private HBoxContainer _cursorBannerRow = null!;
@@ -47,7 +55,12 @@ public sealed partial class EditorHudShell : CanvasLayer
 
     private bool _built;
     private bool _suppressCursorPill;
+    private bool _cursorBannerRaisedForHints;
     private float _hudScale = 1f;
+    private string? _lastSyncedLearnedCvar;
+    private bool _hasCrosshairCacheKey;
+    private CrosshairCacheKey _lastCrosshairCacheKey;
+    private bool _wasSnapInvertedWhileDragging;
 
     public EditorHudShell()
     {
@@ -58,6 +71,29 @@ public sealed partial class EditorHudShell : CanvasLayer
 
     /// <summary>Pure cursor-mode state machine (Tab toggle/hold + temporary RMB look).</summary>
     public EditorCursorState Cursor { get; } = new();
+
+    /// <summary>Contextual hint catalog and per-action learned tracker (backlog H5).</summary>
+    public EditorHintTracker Hints { get; } = new();
+
+    /// <summary>Click-through crosshair readout overlay (backlog H5, replacing legacy <c>EditorActionPanel</c>).</summary>
+    public EditorCrosshairLabel CrosshairLabel
+    {
+        get
+        {
+            EnsureBuilt();
+            return _crosshairLabel;
+        }
+    }
+
+    /// <summary>Click-through bottom-center contextual hint strip (backlog H5).</summary>
+    public EditorHintStrip HintStrip
+    {
+        get
+        {
+            EnsureBuilt();
+            return _hintStrip;
+        }
+    }
 
     /// <summary>Full-rect Control root carrying the scaled editor <see cref="Theme"/>.</summary>
     public Control Root
@@ -96,6 +132,8 @@ public sealed partial class EditorHudShell : CanvasLayer
         ArgumentNullException.ThrowIfNull(cvars);
         cvars.Register(CvarCursorHold, "0", CvarFlags.Save);
         cvars.Register(CvarHudScale, "1", CvarFlags.Save);
+        cvars.Register(CvarHintsMode, "1", CvarFlags.Save);
+        cvars.Register(CvarHintsLearned, "", CvarFlags.Save);
     }
 
     /// <summary>Register the <c>editor_cursor [0|1|toggle]</c> console/bind command.</summary>
@@ -136,6 +174,17 @@ public sealed partial class EditorHudShell : CanvasLayer
             }
 
             Log.Help("usage: editor_cursor [0|1|toggle]");
+        });
+
+        interp.RegisterCommand("editor_hints_reset", _ =>
+        {
+            EditorHudShell? shell = shellResolver();
+            if (shell is not null)
+                shell.ResetLearnedHints(Menu.MenuState.Cvars);
+            else
+                Menu.MenuState.Cvars?.Set(CvarHintsLearned, string.Empty);
+
+            Log.Info("editor hints: learned progress reset");
         });
     }
 
@@ -214,6 +263,8 @@ public sealed partial class EditorHudShell : CanvasLayer
             _hudScale = clampedScale;
             _root.Theme = EditorHudStyle.GetTheme(_hudScale);
             StyleCursorBanner();
+            _crosshairLabel.ApplyHudScale(_hudScale);
+            _hintStrip.ApplyHudScale(_hudScale);
             for (int i = 0; i < _panels.Count; i++)
             {
                 if (GodotObject.IsInstanceValid(_panels[i]))
@@ -235,6 +286,10 @@ public sealed partial class EditorHudShell : CanvasLayer
                 Cursor.Reset();
             if (Visible)
                 Visible = false;
+            _crosshairLabel.Clear();
+            _hintStrip.Clear();
+            _hasCrosshairCacheKey = false;
+            _wasSnapInvertedWhileDragging = false;
             UpdateCursorBanner();
             return;
         }
@@ -276,6 +331,101 @@ public sealed partial class EditorHudShell : CanvasLayer
     /// <summary>End temporary RMB look if focus was lost or RMB is no longer held.</summary>
     public bool EndTemporaryLook() => Cursor.EndTemporaryLook();
 
+    /// <summary>
+    /// Synchronize the H5 crosshair readout card and bottom-center contextual hint strip from the live
+    /// <see cref="Vmap.EditorController"/> and cvar store. Performs value-type change detection first so
+    /// steady frames allocate zero strings and trigger zero Godot redraws.
+    /// </summary>
+    public void SyncCrosshairAndHints(
+        Vmap.EditorController? controller,
+        CvarService? cvars = null,
+        string? explicitRefusal = null)
+    {
+        EnsureBuilt();
+
+        if (!IsEditorSession || !IsEditing || controller is null || _suppressCursorPill)
+        {
+            _crosshairLabel.Clear();
+            _hintStrip.Clear();
+            _hasCrosshairCacheKey = false;
+            _wasSnapInvertedWhileDragging = false;
+            UpdateCursorBanner();
+            return;
+        }
+
+        if (cvars is not null)
+        {
+            Hints.DisplayMode = EditorHintTracker.ParseDisplayMode(cvars.GetString(CvarHintsMode));
+
+            string persisted = cvars.GetString(CvarHintsLearned);
+            if (!string.Equals(persisted, _lastSyncedLearnedCvar, StringComparison.Ordinal))
+            {
+                _lastSyncedLearnedCvar = persisted;
+                Hints.Deserialize(persisted);
+            }
+        }
+
+        // Edge-detect Ctrl snap inversion during an active drag to teach/fade the snap_invert hint.
+        bool snapInvertActive = controller.IsDragging && controller.SnapInverted;
+        if (snapInvertActive && !_wasSnapInvertedWhileDragging)
+            RecordHintUse("snap_invert", cvars);
+        _wasSnapInvertedWhileDragging = snapInvertActive;
+
+        CrosshairCacheKey key = BuildCrosshairCacheKey(controller, PointerVisible, explicitRefusal);
+        if (!_hasCrosshairCacheKey || !key.Equals(_lastCrosshairCacheKey))
+        {
+            _lastCrosshairCacheKey = key;
+            _hasCrosshairCacheKey = true;
+
+            EditorCrosshairInput input = BuildCrosshairInput(controller, PointerVisible, explicitRefusal);
+            EditorCrosshairData formatted = EditorCrosshairFormatter.Format(in input);
+            _crosshairLabel.Apply(in formatted);
+        }
+
+        int selectionCount = controller.Session?.Selection.Count ?? 0;
+        EditorHintState hintState = EditorHintTracker.ResolveState(
+            controller.Tool,
+            controller.Mode,
+            controller.IsDragging,
+            PointerVisible,
+            controller.HoverHandle.HasValue,
+            controller.IsPainting,
+            selectionCount);
+
+        _hintStrip.Sync(Hints, hintState, suppressed: _suppressCursorPill);
+        UpdateCursorBanner();
+    }
+
+    /// <summary>Record one use of <paramref name="hintId"/> and persist learned counts when needed.</summary>
+    public void RecordHintUse(string hintId, CvarService? cvars = null)
+    {
+        Hints.RecordUse(hintId);
+        if (!Hints.PersistenceDirty)
+            return;
+
+        CvarService? target = cvars ?? Menu.MenuState.Cvars;
+        if (target is not null)
+        {
+            string serialized = Hints.Serialize();
+            _lastSyncedLearnedCvar = serialized;
+            target.Set(CvarHintsLearned, serialized);
+        }
+        Hints.ClearPersistenceDirty();
+    }
+
+    /// <summary>Reset all learned hint progress and clear <see cref="CvarHintsLearned"/>.</summary>
+    public void ResetLearnedHints(CvarService? cvars = null)
+    {
+        Hints.ResetLearned();
+        CvarService? target = cvars ?? Menu.MenuState.Cvars;
+        if (target is not null)
+        {
+            _lastSyncedLearnedCvar = string.Empty;
+            target.Set(CvarHintsLearned, string.Empty);
+        }
+        Hints.ClearPersistenceDirty();
+    }
+
     private void OnCursorStateChanged()
     {
         RefreshPanelInteractivity();
@@ -315,6 +465,13 @@ public sealed partial class EditorHudShell : CanvasLayer
         if (!_built)
             return;
 
+        bool raiseForHints = _hintStrip is not null && _hintStrip.Visible;
+        if (raiseForHints != _cursorBannerRaisedForHints)
+        {
+            _cursorBannerRaisedForHints = raiseForHints;
+            ApplyCursorBannerOffset();
+        }
+
         _cursorBannerAnchor.Visible = PointerVisible && !_suppressCursorPill;
     }
 
@@ -332,6 +489,14 @@ public sealed partial class EditorHudShell : CanvasLayer
         };
         _root.SetAnchorsAndOffsetsPreset(Control.LayoutPreset.FullRect);
         AddChild(_root);
+
+        _crosshairLabel = new EditorCrosshairLabel();
+        _crosshairLabel.ApplyHudScale(_hudScale);
+        _root.AddChild(_crosshairLabel);
+
+        _hintStrip = new EditorHintStrip();
+        _hintStrip.ApplyHudScale(_hudScale);
+        _root.AddChild(_hintStrip);
 
         BuildCursorBanner();
     }
@@ -412,11 +577,7 @@ public sealed partial class EditorHudShell : CanvasLayer
         if (!_built)
             return;
 
-        int bottomOffset = EditorHudStyle.Px(46, _hudScale);
-        _cursorBannerAnchor.OffsetTop = -bottomOffset;
-        _cursorBannerAnchor.OffsetBottom = -bottomOffset;
-        _cursorBannerAnchor.OffsetLeft = 0f;
-        _cursorBannerAnchor.OffsetRight = 0f;
+        ApplyCursorBannerOffset();
 
         _cursorBanner.AddThemeStyleboxOverride(
             EditorHudStyle.PropPanel,
@@ -439,6 +600,207 @@ public sealed partial class EditorHudShell : CanvasLayer
         _cursorBannerPeekLabel.AddThemeFontSizeOverride(EditorHudStyle.PropFontSize, captionPx);
         _cursorBannerPeekLabel.AddThemeColorOverride(EditorHudStyle.PropFontColor, EditorHudPalette.DimText);
     }
+
+    private void ApplyCursorBannerOffset()
+    {
+        int basePx = _cursorBannerRaisedForHints ? 80 : 46;
+        int bottomOffset = EditorHudStyle.Px(basePx, _hudScale);
+        _cursorBannerAnchor.OffsetTop = -bottomOffset;
+        _cursorBannerAnchor.OffsetBottom = -bottomOffset;
+        _cursorBannerAnchor.OffsetLeft = 0f;
+        _cursorBannerAnchor.OffsetRight = 0f;
+    }
+
+    private static CrosshairCacheKey BuildCrosshairCacheKey(
+        Vmap.EditorController c,
+        bool cursorFree,
+        string? explicitRefusal)
+    {
+        IReadOnlyList<VmapSelection>? sel = c.Session?.Selection;
+        int selCount = sel?.Count ?? 0;
+        VmapSelection firstSel = selCount > 0 ? sel![0] : VmapSelection.None;
+        bool selMixed = false;
+        if (selCount > 1)
+        {
+            VmapSelectionKind firstKind = firstSel.Kind;
+            for (int i = 1; i < selCount; i++)
+            {
+                if (sel![i].Kind != firstKind)
+                {
+                    selMixed = true;
+                    break;
+                }
+            }
+        }
+
+        VmapPickResult hover = c.Hover;
+        int hoverDistRounded = hover.Hit && float.IsFinite(hover.Distance) ? (int)MathF.Round(hover.Distance) : 0;
+        EditorHandle? h = c.HoverHandle;
+
+        return new CrosshairCacheKey(
+            c.Tool,
+            c.Mode,
+            hover.Hit,
+            hover.Selection.Kind,
+            hover.Selection.BrushId,
+            hover.Selection.FaceIndex,
+            hover.Selection.PatchId,
+            hover.Selection.EntityId,
+            hoverDistRounded,
+            h.HasValue,
+            h?.Kind ?? HandleKind.MoveAxis,
+            h?.Axis ?? System.Numerics.Vector3.Zero,
+            h?.Axis2 ?? System.Numerics.Vector3.Zero,
+            selCount,
+            selMixed,
+            firstSel.Kind,
+            firstSel.BrushId,
+            firstSel.FaceIndex,
+            firstSel.PatchId,
+            firstSel.EntityId,
+            c.IsDragging,
+            c.DragDelta,
+            c.DragAngle,
+            c.DragScale,
+            c.DragAxis,
+            c.DragSnap.Snapped,
+            c.DragSnap.TargetKind,
+            c.SnapInverted,
+            c.IsPainting,
+            c.PaintChannel,
+            c.Clipboard.IsEmpty,
+            c.Clipboard.Count,
+            c.HasPickedShader,
+            c.PickedMaterial,
+            c.ClipPoints.Count,
+            c.ClipPointsNeeded,
+            c.ClipKeep,
+            c.MeasurePoints.Count,
+            cursorFree,
+            explicitRefusal);
+    }
+
+    private static EditorCrosshairInput BuildCrosshairInput(
+        Vmap.EditorController c,
+        bool cursorFree,
+        string? explicitRefusal)
+    {
+        VmapDocument? doc = c.Document;
+        VmapPickResult hover = c.Hover;
+        string hoverSubject = string.Empty;
+        if (hover.Hit && !hover.Selection.IsEmpty)
+        {
+            string? entLabel = hover.Selection.Kind == VmapSelectionKind.Entity
+                ? DescribeEntityLabel(doc, hover.Selection.EntityId)
+                : null;
+            hoverSubject = EditorCrosshairFormatter.FormatSelectionSubject(hover.Selection, entLabel);
+        }
+
+        IReadOnlyList<VmapSelection>? sel = c.Session?.Selection;
+        int selCount = sel?.Count ?? 0;
+        string selSubject = selCount > 0
+            ? EditorCrosshairFormatter.FormatSelectionSummary(sel!, id => DescribeEntityLabel(doc, id))
+            : string.Empty;
+
+        EditorHandle? h = c.HoverHandle;
+        string clipboardSummary = c.Mode == ToolMode.Paste && !c.Clipboard.IsEmpty
+            ? c.Clipboard.Describe()
+            : string.Empty;
+        string measureSummary = c.Tool == EditorTool.Measure && c.MeasurePoints.Count > 0
+            ? c.MeasureReadout()
+            : string.Empty;
+
+        return new EditorCrosshairInput
+        {
+            Tool = c.Tool,
+            Mode = c.Mode,
+            HoverHit = hover.Hit,
+            HoverKind = hover.Selection.Kind,
+            HoverSubject = hoverSubject,
+            HoverDistance = hover.Hit ? hover.Distance : 0f,
+            HasHoverHandle = h.HasValue,
+            HoverHandleKind = h?.Kind ?? HandleKind.MoveAxis,
+            HoverHandleAxis = h?.Axis ?? System.Numerics.Vector3.Zero,
+            HoverHandleAxis2 = h?.Axis2 ?? System.Numerics.Vector3.Zero,
+            SelectionCount = selCount,
+            SelectionSubject = selSubject,
+            IsDragging = c.IsDragging,
+            DragDelta = c.DragDelta,
+            DragAngle = c.DragAngle,
+            DragScale = c.DragScale,
+            DragAxis = c.DragAxis,
+            DragSnapped = c.DragSnap.Snapped,
+            DragSnapKind = c.DragSnap.TargetKind,
+            SnapInverted = c.SnapInverted,
+            IsPainting = c.IsPainting,
+            PaintChannel = c.PaintChannel,
+            ClipboardEmpty = c.Clipboard.IsEmpty,
+            ClipboardSummary = clipboardSummary,
+            HasPickedShader = c.HasPickedShader,
+            PickedShader = c.PickedMaterial,
+            ClipPointCount = c.ClipPoints.Count,
+            ClipPointsNeeded = c.ClipPointsNeeded,
+            ClipKeep = c.ClipKeep,
+            MeasureSummary = measureSummary,
+            CursorFree = cursorFree,
+            Refusal = explicitRefusal,
+        };
+    }
+
+    private static string DescribeEntityLabel(VmapDocument? doc, int entityId)
+    {
+        if (doc?.FindEntity(entityId) is not { } e)
+            return $"Entity #{entityId}";
+
+        string targetName = e.Fields.TryGetValue("targetname", out string? t) && t.Length > 0
+            ? $" \"{t}\""
+            : string.Empty;
+        return string.IsNullOrEmpty(e.ClassName)
+            ? $"Entity #{entityId}{targetName}"
+            : $"{e.ClassName}{targetName}";
+    }
+
+    private readonly record struct CrosshairCacheKey(
+        EditorTool Tool,
+        ToolMode Mode,
+        bool HoverHit,
+        VmapSelectionKind HoverKind,
+        int HoverBrushId,
+        int HoverFaceIndex,
+        int HoverPatchId,
+        int HoverEntityId,
+        int HoverDistanceRounded,
+        bool HasHoverHandle,
+        HandleKind HoverHandleKind,
+        System.Numerics.Vector3 HoverHandleAxis,
+        System.Numerics.Vector3 HoverHandleAxis2,
+        int SelectionCount,
+        bool SelectionMixed,
+        VmapSelectionKind FirstSelKind,
+        int FirstSelBrushId,
+        int FirstSelFaceIndex,
+        int FirstSelPatchId,
+        int FirstSelEntityId,
+        bool IsDragging,
+        System.Numerics.Vector3 DragDelta,
+        float DragAngle,
+        System.Numerics.Vector3 DragScale,
+        System.Numerics.Vector3 DragAxis,
+        bool DragSnapped,
+        VmapSelectionKind DragSnapKind,
+        bool SnapInverted,
+        bool IsPainting,
+        int PaintChannel,
+        bool ClipboardEmpty,
+        int ClipboardCount,
+        bool HasPickedShader,
+        string PickedMaterial,
+        int ClipPointCount,
+        int ClipPointsNeeded,
+        ClipKeep ClipKeep,
+        int MeasurePointCount,
+        bool CursorFree,
+        string? ExplicitRefusal);
 
     private static VSeparator MakeBannerDivider() => new()
     {

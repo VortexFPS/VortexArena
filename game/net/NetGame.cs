@@ -7409,13 +7409,6 @@ public sealed partial class NetGame : Node3D
                 editorDialog.Close();
         }
 
-        if (_fullHud.GetPanel<VortexArena.Game.Hud.EditorActionPanel>() is { } editorAction)
-        {
-            editorAction.IsEditorSession = IsEditorGametype;
-            editorAction.IsEditing = _client?.IsObserving ?? true;
-            editorAction.Controller = _editor;
-        }
-
         if (_fullHud.GetPanel<VortexArena.Game.Hud.EditorPanel>() is { } editorPanel)
         {
             editorPanel.IsEditorSession = IsEditorGametype;
@@ -7482,6 +7475,7 @@ public sealed partial class NetGame : Node3D
                 hudScale: hudScale,
                 holdToFree: cursorHold,
                 modalOpen: editorModal);
+            _editorHudShell.SyncCrosshairAndHints(_editor, Menu.MenuState.Cvars);
         }
 
         InfoMessagesPanel im = _fullHud.InfoMessages;
@@ -8634,6 +8628,9 @@ public sealed partial class NetGame : Node3D
                 {
                     if (_editorHudShell.HandleTabKey(cursorKey.Pressed))
                     {
+                        _editorHudShell.RecordHintUse(
+                            _editorHudShell.PointerVisible ? "cursor_free" : "cursor_look",
+                            Menu.MenuState.Cvars);
                         if (_editorHudShell.PointerVisible)
                         {
                             BindTable.ReleaseAll();
@@ -8662,6 +8659,7 @@ public sealed partial class NetGame : Node3D
                         bool overUi = _editorHudShell.IsPointOverPanel(cmb.Position);
                         if (_editorHudShell.HandleRightMouse(pressed: true, pointerOverUi: overUi))
                         {
+                            _editorHudShell.RecordHintUse("cursor_peek", Menu.MenuState.Cvars);
                             _rightPressArmedMenu = false;
                             if (!GetTree().Paused && !ConsoleState.IsOpen)
                                 MouseCapture.SetWantCapture(!UiOwnsCursor);
@@ -8706,11 +8704,31 @@ public sealed partial class NetGame : Node3D
             switch (mb.ButtonIndex)
             {
                 case MouseButton.Left when mb.Pressed:
-                    _editor.BeginDrag(addToSelection: Input.IsKeyPressed(Key.Shift));
+                {
+                    bool add = Input.IsKeyPressed(Key.Shift);
+                    bool wasClip = _editor.Tool == EditorTool.Clip && (_editor.Session?.Selection.Count ?? 0) > 0;
+                    bool wasPaint = _editor.Tool == EditorTool.Paint && _editor.Mode != ToolMode.Browse;
+                    bool hadHandle = _editor.HoverHandle.HasValue;
+                    _editor.BeginDrag(addToSelection: add);
+                    if (_editorHudShell is not null)
+                    {
+                        string hintId = wasClip ? "clip_point"
+                            : wasPaint ? "paint_stroke"
+                            : hadHandle && _editor.IsDragging ? "drag_handle"
+                            : add ? "multiselect"
+                            : "select";
+                        _editorHudShell.RecordHintUse(hintId, Menu.MenuState.Cvars);
+                    }
                     return true;
+                }
                 case MouseButton.Left:
+                {
+                    bool wasDragging = _editor.IsDragging;
                     _editor.EndDrag();
+                    if (wasDragging)
+                        _editorHudShell?.RecordHintUse("drag_commit", Menu.MenuState.Cvars);
                     return true;
+                }
                 case MouseButton.Right when mb.Pressed:
                     // Right-click still cancels an in-flight grab: that is the universal editor escape, and it
                     // has to keep working, so the press is CONSUMED and the menu never opens mid-drag.
@@ -8719,6 +8737,7 @@ public sealed partial class NetGame : Node3D
                     if (_editor.IsDragging)
                     {
                         _editor.CancelDrag();
+                        _editorHudShell?.RecordHintUse("drag_cancel_rmb", Menu.MenuState.Cvars);
                         _rightPressArmedMenu = false;
                     }
                     else
@@ -8731,6 +8750,7 @@ public sealed partial class NetGame : Node3D
                     if (_rightPressArmedMenu)
                     {
                         _rightPressArmedMenu = false;
+                        _editorHudShell?.RecordHintUse("context_menu", Menu.MenuState.Cvars);
                         OpenEditorMenuAtCrosshair();
                     }
                     return true;
@@ -8803,6 +8823,7 @@ public sealed partial class NetGame : Node3D
                     return true;
                 case Key.Z when key.CtrlPressed:
                     EditorUndo();
+                    _editorHudShell?.RecordHintUse("undo", Menu.MenuState.Cvars);
                     return true;
                 case Key.Y when key.CtrlPressed:
                     EditorRedo();
@@ -8815,14 +8836,17 @@ public sealed partial class NetGame : Node3D
                 // one gives no chance to look at the preview before committing.
                 case Key.Enter or Key.KpEnter when _editor.Tool == EditorTool.Clip:
                     _editor.ApplyClip();
+                    _editorHudShell?.RecordHintUse("clip_commit", Menu.MenuState.Cvars);
                     RefreshEditorWorld();
                     return true;
                 case Key.Escape when _editor.Tool == EditorTool.Clip && _editor.ClipPoints.Count > 0:
                     _editor.ClearClipPoints();
+                    _editorHudShell?.RecordHintUse("clip_clear", Menu.MenuState.Cvars);
                     return true;
 
                 case Key.Escape when _editor.IsDragging:
                     _editor.CancelDrag();
+                    _editorHudShell?.RecordHintUse("drag_cancel_esc", Menu.MenuState.Cvars);
                     return true;
                 case Key.Escape when orthoOpen && _editor.IsDragging:
                     _editor.CancelDrag();
@@ -8841,7 +8865,11 @@ public sealed partial class NetGame : Node3D
             {
                 string cmd = Vmap.EditorBinds.CommandForDigit(digit);
                 if (cmd.Length > 0)
+                {
                     Menu.MenuState.Interp?.ExecuteLine(cmd);
+                    if (string.Equals(cmd, "editor_mode", StringComparison.OrdinalIgnoreCase))
+                        _editorHudShell?.RecordHintUse("cycle_mode", Menu.MenuState.Cvars);
+                }
                 return true;
             }
         }
@@ -8880,11 +8908,13 @@ public sealed partial class NetGame : Node3D
         if (_editorGridKeyHeld)
         {
             _editorGridKeyScrolled = true;
+            _editorHudShell?.RecordHintUse("grid_resize", Menu.MenuState.Cvars);
             Menu.MenuState.Interp?.ExecuteLine(
                 direction > 0 ? "editor_grid_snap_size +" : "editor_grid_snap_size -");
             return;
         }
 
+        _editorHudShell?.RecordHintUse("fly_speed", Menu.MenuState.Cvars);
         Menu.MenuState.Interp?.ExecuteLine(direction > 0 ? "editor_flyspeed +" : "editor_flyspeed -");
     }
 

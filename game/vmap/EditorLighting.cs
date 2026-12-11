@@ -231,6 +231,17 @@ public sealed partial class EditorLighting : Node3D
     /// <summary>Ambient-occlusion strength baked per sample, 0..1 — q3map2's -dirty. 0 disables it.</summary>
     public const string CvarDirt = "cl_editor_bake_dirt";
 
+    /// <summary>
+    /// Use per-face RGBA8 lightmap + deluxemap atlas textures sampled via UV2 instead of per-vertex lighting
+    /// (backlog P3). Default 0 keeps interactive vertex-bake edits fast; 1 enables crisp atlas baking.
+    /// </summary>
+    public const string CvarLightmapAtlas = "cl_editor_lightmap_atlas";
+
+    /// <summary>
+    /// World-space Quake units per luxel when baking lightmap atlas charts (backlog P3; range 8..64, default 16).
+    /// </summary>
+    public const string CvarLightmapLuxel = "cl_editor_lightmap_luxel";
+
     /// <summary>Cap on generated surface lights (the largest emitters win). Keeps pathological maps bounded.</summary>
     private const int MaxSurfaceLights = 768;
 
@@ -276,6 +287,13 @@ public sealed partial class EditorLighting : Node3D
     public float SunEnergy { get; private set; }
 
     public static bool Enabled(CvarService? cvars) => ReadFloat(cvars, CvarEnabled, 1f) != 0f;
+
+    /// <summary>True when lightmap-atlas baking/rendering is enabled (<c>cl_editor_lightmap_atlas 1</c>).</summary>
+    public static bool LightmapAtlasEnabled(CvarService? cvars) => ReadFloat(cvars, CvarLightmapAtlas, 0f) != 0f;
+
+    /// <summary>Configured world-space luxel size for lightmap atlas baking, clamped to <c>[8..64]</c>.</summary>
+    public static float LightmapLuxelSize(CvarService? cvars)
+        => Math.Clamp(ReadFloat(cvars, CvarLightmapLuxel, VmapLightmapAtlas.DefaultLuxelSize), 8f, 64f);
 
     /// <summary>
     /// Build the light rig for <paramref name="doc"/>. Returns a node holding every light; add it to the

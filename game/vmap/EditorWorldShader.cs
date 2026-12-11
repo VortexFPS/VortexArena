@@ -30,12 +30,67 @@ public static class EditorWorldShader
     public const float BakedColorRange = 48f;
 
 
+    public static readonly StringName AlbedoTexParam = "albedo_tex";
+    public static readonly StringName AlbedoTintParam = "albedo_tint";
+    public static readonly StringName UvScaleParam = "uv_scale";
+    public static readonly StringName AlphaCutoffParam = "alpha_cutoff";
+    public static readonly StringName GlowTexParam = "glow_tex";
+    public static readonly StringName GlowEnergyParam = "glow_energy";
+    public static readonly StringName NormalTexParam = "normal_tex";
+    public static readonly StringName NormalStrengthParam = "normal_strength";
+    public static readonly StringName LightmapTexParam = "lightmap_tex";
+    public static readonly StringName DeluxemapTexParam = "deluxemap_tex";
+    public static readonly StringName HasDeluxemapParam = "has_deluxemap";
+    public static readonly StringName AtlasEncodeRangeParam = "atlas_encode_range";
+
     private static Shader? _shader;
     private static Shader? _overlayMix;
     private static Shader? _overlayAdd;
     private static Shader? _overlayMul;
+    private static Shader? _atlasShader;
+    private static Shader? _atlasOverlayMix;
+    private static Shader? _atlasOverlayAdd;
+    private static Shader? _atlasOverlayMul;
 
     public static Shader Instance => _shader ??= new Shader { Code = Code };
+
+    /// <summary>
+    /// Cached lightmap-atlas spatial shader (backlog P3): samples precomputed RGBA8 <c>lightmap_tex</c> and
+    /// optional <c>deluxemap_tex</c> via <c>UV2</c> with smooth bilinear luxel filtering instead of vertex
+    /// <c>COLOR</c>/<c>CUSTOM0</c>.
+    /// </summary>
+    public static Shader LightmapAtlasInstance => _atlasShader ??= new Shader { Code = LightmapAtlasCode };
+
+    /// <summary>
+    /// Cached lightmap-atlas overlay shader for an extra unweighted face layer blended over an atlas-lit base pass.
+    /// </summary>
+    public static Shader LightmapAtlasOverlayInstance(VmapBlend blend) => blend switch
+    {
+        VmapBlend.Add => _atlasOverlayAdd ??= new Shader { Code = LightmapAtlasOverlayCode(VmapBlend.Add) },
+        VmapBlend.Multiply => _atlasOverlayMul ??= new Shader { Code = LightmapAtlasOverlayCode(VmapBlend.Multiply) },
+        _ => _atlasOverlayMix ??= new Shader { Code = LightmapAtlasOverlayCode(VmapBlend.Alpha) },
+    };
+
+    /// <summary>Build the GDShader source for a lightmap-atlas overlay pass.</summary>
+    public static string LightmapAtlasOverlayCode(VmapBlend blend) => blend switch
+    {
+        VmapBlend.Add =>
+            AtlasShaderHeader
+            + "render_mode cull_back, depth_draw_never, blend_add, ambient_light_disabled;\n"
+            + AtlasShaderBody
+            + "}\n",
+        VmapBlend.Multiply =>
+            AtlasShaderHeader
+            + "render_mode cull_back, depth_draw_never, blend_mul, ambient_light_disabled;\n"
+            + AtlasShaderBody
+            + "}\n",
+        _ =>
+            AtlasShaderHeader
+            + "render_mode cull_back, depth_draw_never, blend_mix, ambient_light_disabled;\n"
+            + AtlasShaderBody
+            + "    ALPHA = t.a;\n"
+            + "}\n",
+    };
 
     /// <summary>
     /// Cached baked-mode overlay shader for an extra face layer blended over the base pass.
@@ -172,5 +227,84 @@ void fragment() {
         ShaderHeader
         + "render_mode cull_back, depth_draw_opaque, ambient_light_disabled;\n"
         + ShaderBody
+        + "}\n";
+
+    private const string AtlasShaderHeader = @"// Vortex Arena editor world (baked lightmap atlas + deluxemap via UV2). Generated in C#.
+shader_type spatial;
+// ambient_light_disabled: the baked lightmap atlas already accounts for direct + indirect bounce lighting.
+";
+
+    private const string AtlasShaderBody = @"
+uniform sampler2D albedo_tex : source_color, filter_linear_mipmap_anisotropic;
+uniform vec3 albedo_tint = vec3(1.0);
+uniform vec2 uv_scale = vec2(1.0, 1.0);
+uniform float alpha_cutoff = 0.0;
+
+uniform sampler2D glow_tex : source_color, hint_default_black;
+uniform float glow_energy = 0.0;
+
+uniform sampler2D normal_tex : hint_normal;
+uniform float normal_strength = 0.0;
+
+// Linear RGBA8 lightmap atlas sampled at UV2 (sqrt-HDR encoded; no source_color so decode stays linear).
+uniform sampler2D lightmap_tex : hint_default_black, filter_linear, repeat_disable;
+// Optional linear RGBA8 deluxemap atlas sampled at UV2 (Quake-space unit light direction * 0.5 + 0.5).
+uniform sampler2D deluxemap_tex : hint_default_black, filter_linear, repeat_disable;
+uniform bool has_deluxemap = false;
+// Per-atlas HDR decode ceiling; falls back to global editor_bake_range when <= 0.
+uniform float atlas_encode_range = 0.0;
+
+global uniform float editor_bake_scale;
+global uniform float editor_bake_ambient;
+global uniform float editor_bake_gamma;
+global uniform float editor_bake_range;
+global uniform float editor_deluxe;
+
+const float DELUXE_FLOOR = 0.55;
+const float DELUXE_CEIL = 1.6;
+const float DELUXE_SOFT = 0.25;
+
+void fragment() {
+    vec4 t = texture(albedo_tex, UV * uv_scale);
+    if (alpha_cutoff > 0.0 && t.a < alpha_cutoff) {
+        discard;
+    }
+
+    vec3 base = t.rgb * albedo_tint;
+    ALBEDO = base;
+    ROUGHNESS = 0.9;
+    METALLIC = 0.0;
+
+    vec3 stored = max(texture(lightmap_tex, UV2).rgb, vec3(0.0));
+    float decode_range = atlas_encode_range > 0.0 ? atlas_encode_range : editor_bake_range;
+    vec3 baked = pow(stored * stored * decode_range, vec3(editor_bake_gamma)) * editor_bake_scale;
+
+    if (has_deluxemap && normal_strength > 0.0 && editor_deluxe > 0.0) {
+        vec3 nm = texture(normal_tex, UV * uv_scale).xyz * 2.0 - 1.0;
+        nm.xy *= normal_strength;
+        vec3 n_view = normalize(TANGENT * nm.x + BINORMAL * nm.y + NORMAL * nm.z);
+        vec3 n_world = normalize((INV_VIEW_MATRIX * vec4(n_view, 0.0)).xyz);
+        vec3 flat_world = normalize((INV_VIEW_MATRIX * vec4(NORMAL, 0.0)).xyz);
+
+        // Deluxemap encodes Quake-space direction; map to Godot world space via Coords.ToGodot = (x, z, -y).
+        vec3 dq = texture(deluxemap_tex, UV2).rgb * 2.0 - 1.0;
+        vec3 dg = vec3(dq.x, dq.z, -dq.y);
+        float dg_len = length(dg);
+        vec3 ldir = dg_len > 1e-4 ? dg / dg_len : flat_world;
+
+        float nd_flat = max(dot(flat_world, ldir), 0.0) + DELUXE_SOFT;
+        float nd_px = max(dot(n_world, ldir), 0.0) + DELUXE_SOFT;
+        float k = clamp(nd_px / nd_flat, DELUXE_FLOOR, DELUXE_CEIL);
+        baked *= mix(1.0, k, editor_deluxe);
+    }
+
+    EMISSION = base * (baked + vec3(editor_bake_ambient))
+        + texture(glow_tex, UV * uv_scale).rgb * glow_energy;
+";
+
+    public const string LightmapAtlasCode =
+        AtlasShaderHeader
+        + "render_mode cull_back, depth_draw_opaque, ambient_light_disabled;\n"
+        + AtlasShaderBody
         + "}\n";
 }

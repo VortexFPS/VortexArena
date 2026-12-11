@@ -65,12 +65,18 @@ public static class EditorHudStyle
     public static readonly StringName PropGrabberHighlight = new("grabber_highlight");
     public static readonly StringName PropGrabberPressed = new("grabber_pressed");
     public static readonly StringName PropSeparator = new("separator");
+    public static readonly StringName PropSlider = new("slider");
+    public static readonly StringName PropGrabberArea = new("grabber_area");
+    public static readonly StringName PropGrabberAreaHighlight = new("grabber_area_highlight");
 
     private static readonly StringName TypePanelContainer = new("PanelContainer");
     private static readonly StringName TypePanel = new("Panel");
     private static readonly StringName TypeLabel = new("Label");
     private static readonly StringName TypeButton = new("Button");
+    private static readonly StringName TypeOptionButton = new("OptionButton");
     private static readonly StringName TypeLineEdit = new("LineEdit");
+    private static readonly StringName TypeTextEdit = new("TextEdit");
+    private static readonly StringName TypeHSlider = new("HSlider");
     private static readonly StringName TypeCheckButton = new("CheckButton");
     private static readonly StringName TypeCheckBox = new("CheckBox");
     private static readonly StringName TypeTooltipPanel = new("TooltipPanel");
@@ -95,15 +101,16 @@ public static class EditorHudStyle
     public static int Px(float basePx, float scale = 1f)
         => Math.Max(1, (int)MathF.Round(basePx * ClampScale(scale)));
 
-    /// <summary>Return a cached editor <see cref="Theme"/> for the requested scale.</summary>
+    /// <summary>Return a cached editor <see cref="Theme"/> for the requested scale and current contrast mode.</summary>
     public static Theme GetTheme(float scale = 1f)
     {
         float clamped = ClampScale(scale);
-        int key = (int)MathF.Round(clamped * 100f);
+        int scaleKey = (int)MathF.Round(clamped * 100f);
+        int key = (scaleKey << 1) | (EditorHudPalette.HighContrast ? 1 : 0);
         if (ThemeCache.TryGetValue(key, out Theme? cached))
             return cached;
 
-        Theme built = BuildTheme(key / 100f);
+        Theme built = BuildTheme(scaleKey / 100f);
         ThemeCache[key] = built;
         return built;
     }
@@ -145,17 +152,66 @@ public static class EditorHudStyle
         t.SetColor(PropFontDisabledColor, TypeButton, EditorHudPalette.FaintText);
         t.SetFontSize(PropFontSize, TypeButton, bodyPx);
 
-        // LineEdit
+        // OptionButton (matches Button chrome)
+        t.SetStylebox(PropNormal, TypeOptionButton, MakeButtonBox(EditorButtonVisualState.Normal, s));
+        t.SetStylebox(PropHover, TypeOptionButton, MakeButtonBox(EditorButtonVisualState.Hover, s));
+        t.SetStylebox(PropPressed, TypeOptionButton, MakeButtonBox(EditorButtonVisualState.Pressed, s));
+        t.SetStylebox(PropDisabled, TypeOptionButton, MakeButtonBox(EditorButtonVisualState.Disabled, s));
+        t.SetStylebox(PropFocus, TypeOptionButton, MakeButtonBox(EditorButtonVisualState.Hover, s));
+        t.SetColor(PropFontColor, TypeOptionButton, EditorHudPalette.Bright);
+        t.SetColor(PropFontHoverColor, TypeOptionButton, EditorHudPalette.Bright);
+        t.SetColor(PropFontPressedColor, TypeOptionButton, EditorHudPalette.Bright);
+        t.SetColor(PropFontFocusColor, TypeOptionButton, EditorHudPalette.Bright);
+        t.SetColor(PropFontDisabledColor, TypeOptionButton, EditorHudPalette.FaintText);
+        t.SetFontSize(PropFontSize, TypeOptionButton, bodyPx);
+
+        // LineEdit & TextEdit
         StyleBoxFlat inputNormal = MakeInputBox(focused: false, s);
         StyleBoxFlat inputFocus = MakeInputBox(focused: true, s);
-        t.SetStylebox(PropNormal, TypeLineEdit, inputNormal);
-        t.SetStylebox(PropFocus, TypeLineEdit, inputFocus);
-        t.SetStylebox(PropReadOnly, TypeLineEdit, inputNormal);
-        t.SetColor(PropFontColor, TypeLineEdit, EditorHudPalette.Bright);
-        t.SetColor(PropFontPlaceholderColor, TypeLineEdit, EditorHudPalette.FaintText);
-        t.SetColor(PropCaretColor, TypeLineEdit, EditorHudPalette.Accent);
-        t.SetColor(PropSelectionColor, TypeLineEdit, EditorHudPalette.AccentSoft);
-        t.SetFontSize(PropFontSize, TypeLineEdit, bodyPx);
+        foreach (StringName inputType in new[] { TypeLineEdit, TypeTextEdit })
+        {
+            t.SetStylebox(PropNormal, inputType, inputNormal);
+            t.SetStylebox(PropFocus, inputType, inputFocus);
+            t.SetStylebox(PropReadOnly, inputType, inputNormal);
+            t.SetColor(PropFontColor, inputType, EditorHudPalette.Bright);
+            t.SetColor(PropFontPlaceholderColor, inputType, EditorHudPalette.FaintText);
+            t.SetColor(PropCaretColor, inputType, EditorHudPalette.Accent);
+            t.SetColor(PropSelectionColor, inputType, EditorHudPalette.AccentSoft);
+            t.SetFontSize(PropFontSize, inputType, bodyPx);
+        }
+
+        // HSlider (accent-orange filled bar on dark recessed track, matching mockup 11)
+        int sliderPad = Math.Max(2, Px(3, s));
+        var sliderTrack = new StyleBoxFlat
+        {
+            BgColor = EditorHudPalette.Border,
+            ContentMarginTop = sliderPad,
+            ContentMarginBottom = sliderPad,
+            AntiAliasing = true,
+        };
+        sliderTrack.SetCornerRadiusAll(sliderPad);
+
+        var sliderFill = new StyleBoxFlat
+        {
+            BgColor = EditorHudPalette.Accent,
+            ContentMarginTop = sliderPad,
+            ContentMarginBottom = sliderPad,
+            AntiAliasing = true,
+        };
+        sliderFill.SetCornerRadiusAll(sliderPad);
+
+        var sliderFillHi = new StyleBoxFlat
+        {
+            BgColor = EditorHudPalette.Accent.Lightened(0.14f),
+            ContentMarginTop = sliderPad,
+            ContentMarginBottom = sliderPad,
+            AntiAliasing = true,
+        };
+        sliderFillHi.SetCornerRadiusAll(sliderPad);
+
+        t.SetStylebox(PropSlider, TypeHSlider, sliderTrack);
+        t.SetStylebox(PropGrabberArea, TypeHSlider, sliderFill);
+        t.SetStylebox(PropGrabberAreaHighlight, TypeHSlider, sliderFillHi);
 
         // CheckButton / CheckBox
         var checkEmpty = new StyleBoxEmpty

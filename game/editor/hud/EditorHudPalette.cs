@@ -24,26 +24,41 @@ public enum EditorTone
 /// </summary>
 public static class EditorHudPalette
 {
+    /// <summary>When true (<c>cl_editor_high_contrast</c>), panels use denser backdrops and brighter borders.</summary>
+    public static bool HighContrast { get; set; }
+
+    /// <summary>When true (<c>cl_editor_alt_axis_colors</c>), X/Y/Z axes use a colour-blind-safe palette.</summary>
+    public static bool AltAxisColors { get; set; }
+
     /// <summary>Primary selection/active highlight (Xonotic accent orange, <c>#f0731c</c> in Luma).</summary>
     public static Color Accent => MenuSkin.Accent;
 
     /// <summary>Translucent accent wash behind active tool/mode buttons and pills.</summary>
-    public static Color AccentSoft => WithAlpha(Accent, 0.22f);
+    public static Color AccentSoft => WithAlpha(Accent, HighContrast ? 0.32f : 0.22f);
 
     /// <summary>Crisp border tint for active controls.</summary>
-    public static Color AccentBorder => WithAlpha(Accent, 0.85f);
+    public static Color AccentBorder => WithAlpha(Accent, HighContrast ? 1.0f : 0.85f);
 
     /// <summary>Hover / informational sky-blue highlight (<c>#6db4f2</c>).</summary>
     public static readonly Color Info = new(0.427f, 0.706f, 0.949f, 1f);
 
-    /// <summary>World X-axis semantic red (<c>#ef5350</c>).</summary>
-    public static readonly Color AxisX = new(0.937f, 0.325f, 0.314f, 1f);
+    private static readonly Color DefaultAxisX = new(0.937f, 0.325f, 0.314f, 1f);
+    private static readonly Color DefaultAxisY = new(0.400f, 0.733f, 0.416f, 1f);
+    private static readonly Color DefaultAxisZ = new(0.259f, 0.647f, 0.961f, 1f);
 
-    /// <summary>World Y-axis semantic green (<c>#66bb6a</c>).</summary>
-    public static readonly Color AxisY = new(0.400f, 0.733f, 0.416f, 1f);
+    // Okabe-Ito inspired colour-blind-safe alternative axis colours (always paired with X/Y/Z letters).
+    private static readonly Color AltAxisX = new(0.960f, 0.494f, 0.165f, 1f);
+    private static readonly Color AltAxisY = new(0.176f, 0.831f, 0.749f, 1f);
+    private static readonly Color AltAxisZ = new(0.478f, 0.635f, 0.996f, 1f);
 
-    /// <summary>World Z-axis semantic blue (<c>#42a5f5</c>).</summary>
-    public static readonly Color AxisZ = new(0.259f, 0.647f, 0.961f, 1f);
+    /// <summary>World X-axis semantic colour (red by default, vermilion-orange in alt-axis mode).</summary>
+    public static Color AxisX => AltAxisColors ? AltAxisX : DefaultAxisX;
+
+    /// <summary>World Y-axis semantic colour (green by default, high-contrast teal in alt-axis mode).</summary>
+    public static Color AxisY => AltAxisColors ? AltAxisY : DefaultAxisY;
+
+    /// <summary>World Z-axis semantic colour (blue by default, bright periwinkle-sky in alt-axis mode).</summary>
+    public static Color AxisZ => AltAxisColors ? AltAxisZ : DefaultAxisZ;
 
     /// <summary>Positive / clean status green (<c>#6fd08c</c>).</summary>
     public static readonly Color Good = new(0.435f, 0.816f, 0.549f, 1f);
@@ -54,20 +69,32 @@ public static class EditorHudPalette
     /// <summary>Error / destructive coral red (<c>#ff6f7b</c>).</summary>
     public static readonly Color Bad = new(1.000f, 0.435f, 0.482f, 1f);
 
-    /// <summary>Default translucent panel backdrop (<c>#0c121cd9</c>).</summary>
-    public static readonly Color Surface = new(0.047f, 0.071f, 0.110f, 0.851f);
+    private static readonly Color DefaultSurface = new(0.047f, 0.071f, 0.110f, 0.851f);
+    private static readonly Color HighContrastSurface = new(0.031f, 0.047f, 0.078f, 0.965f);
+
+    private static readonly Color DefaultSurfaceRaised = new(0.071f, 0.102f, 0.153f, 0.922f);
+    private static readonly Color HighContrastSurfaceRaised = new(0.055f, 0.082f, 0.129f, 0.985f);
+
+    private static readonly Color DefaultBorder = new(0.141f, 0.192f, 0.275f, 1f);
+    private static readonly Color HighContrastBorder = new(0.380f, 0.486f, 0.651f, 1f);
+
+    private static readonly Color DefaultBorderBright = new(0.227f, 0.290f, 0.388f, 1f);
+    private static readonly Color HighContrastBorderBright = new(0.667f, 0.769f, 0.914f, 1f);
+
+    /// <summary>Default translucent panel backdrop (<c>#0c121cd9</c>, denser in high-contrast mode).</summary>
+    public static Color Surface => HighContrast ? HighContrastSurface : DefaultSurface;
 
     /// <summary>Elevated surface for popovers, dropdowns, and tooltips (<c>#121a27eb</c>).</summary>
-    public static readonly Color SurfaceRaised = new(0.071f, 0.102f, 0.153f, 0.922f);
+    public static Color SurfaceRaised => HighContrast ? HighContrastSurfaceRaised : DefaultSurfaceRaised;
 
     /// <summary>Panel header bar background (<c>#162030f2</c>).</summary>
     public static readonly Color SurfaceHeader = new(0.086f, 0.125f, 0.188f, 0.949f);
 
-    /// <summary>Subtle 1px structural divider / panel outline (<c>#243146</c>).</summary>
-    public static readonly Color Border = new(0.141f, 0.192f, 0.275f, 1f);
+    /// <summary>Subtle 1px structural divider / panel outline (<c>#243146</c>, boosted in high-contrast mode).</summary>
+    public static Color Border => HighContrast ? HighContrastBorder : DefaultBorder;
 
-    /// <summary>Emphasised border for hover states, inputs, and keycaps (<c>#3a4a63</c>).</summary>
-    public static readonly Color BorderBright = new(0.227f, 0.290f, 0.388f, 1f);
+    /// <summary>Emphasised border for hover states, inputs, and keycaps (<c>#3a4a63</c>, boosted in high-contrast mode).</summary>
+    public static Color BorderBright => HighContrast ? HighContrastBorderBright : DefaultBorderBright;
 
     /// <summary>Raised keycap face colour (<c>#1a2332</c>).</summary>
     public static readonly Color KeyBg = new(0.102f, 0.137f, 0.196f, 1f);

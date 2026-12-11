@@ -251,14 +251,15 @@ public sealed partial class EditorTopBar : EditorHudPanel
         _settingsButton = new EditorHudButton(
             label: null,
             icon: EditorIconId.ActionSettings,
-            keyHint: "F10",
+            keyHint: null,
             compact: true,
             scale: HudScale)
         {
             Name = "SettingsButton",
-            TooltipText = "Editor settings (F10)",
+            TooltipText = "Editor settings (editor_settings)",
             SizeFlagsVertical = SizeFlags.ShrinkCenter,
         };
+        _settingsButton.SetBoundCommand("editor_settings");
         _settingsButton.Pressed += OnSettingsPressed;
         _row.AddChild(_settingsButton);
 

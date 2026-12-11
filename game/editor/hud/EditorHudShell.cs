@@ -58,6 +58,7 @@ public sealed partial class EditorHudShell : CanvasLayer
     private EditorStatusBar _statusBar = null!;
     private EditorCrosshairLabel _crosshairLabel = null!;
     private EditorHintStrip _hintStrip = null!;
+    private EditorSettingsDialog _settingsDialog = null!;
     private CenterContainer _cursorBannerAnchor = null!;
     private PanelContainer _cursorBanner = null!;
     private HBoxContainer _cursorBannerRow = null!;
@@ -80,6 +81,10 @@ public sealed partial class EditorHudShell : CanvasLayer
     private bool _suppressCursorPill;
     private bool _cursorBannerRaisedForHints;
     private float _hudScale = 1f;
+    private bool _highContrast;
+    private bool _altAxisColors;
+    private bool _hudPanelsVisible = true;
+    private string? _lastSyncedPresetCvar;
     private string? _lastSyncedLearnedCvar;
     private bool _hasCrosshairCacheKey;
     private CrosshairCacheKey _lastCrosshairCacheKey;
@@ -148,6 +153,19 @@ public sealed partial class EditorHudShell : CanvasLayer
         }
     }
 
+    /// <summary>Modal Map Editor Settings dialog (backlog S1 &amp; S4).</summary>
+    public EditorSettingsDialog SettingsDialog
+    {
+        get
+        {
+            EnsureBuilt();
+            return _settingsDialog;
+        }
+    }
+
+    /// <summary>True while the Editor Settings dialog is open.</summary>
+    public bool IsSettingsOpen => _built && _settingsDialog is { IsOpen: true };
+
     /// <summary>
     /// Active workspace. Reports <see cref="EditorWorkspace.Play"/> while playtesting inside an editor
     /// session, and the active edit workspace (<c>Blocks</c>, <c>Fly</c>, <c>Radiant</c>, or <c>Decorate</c>)
@@ -167,6 +185,7 @@ public sealed partial class EditorHudShell : CanvasLayer
             {
                 _topBar.CommandSink = value;
                 _statusBar.CommandSink = value;
+                _settingsDialog.CommandSink = value;
             }
         }
     }
@@ -204,7 +223,36 @@ public sealed partial class EditorHudShell : CanvasLayer
     /// <summary>Raised whenever <see cref="SetWorkspace"/> changes the active workspace.</summary>
     public event Action<EditorWorkspace>? WorkspaceChanged;
 
-    /// <summary>Register persisted editor HUD cvars at boot.</summary>
+    /// <summary>Raised whenever the Editor Settings modal opens or closes.</summary>
+    public event Action<bool>? SettingsStateChanged;
+
+    /// <summary>Open the Editor Settings modal dialog (optionally targeting a specific page).</summary>
+    public void OpenSettings(EditorSettingsPage? page = null)
+    {
+        EnsureBuilt();
+        _settingsDialog.Open(page);
+    }
+
+    /// <summary>Close the Editor Settings modal dialog if open.</summary>
+    public void CloseSettings()
+    {
+        if (!_built)
+            return;
+        _settingsDialog.Close();
+    }
+
+    /// <summary>Toggle the Editor Settings modal dialog open or closed.</summary>
+    public void ToggleSettings()
+    {
+        EnsureBuilt();
+        _settingsDialog.Toggle();
+    }
+
+    /// <summary>Route Escape to the Editor Settings dialog when open. Returns true if consumed.</summary>
+    public bool HandleSettingsEscape()
+        => _built && _settingsDialog.HandleEscape();
+
+    /// <summary>Register persisted editor HUD cvars and every missing <see cref="EditorCvarRegistry"/> entry at boot.</summary>
     public static void RegisterDefaults(CvarService cvars)
     {
         ArgumentNullException.ThrowIfNull(cvars);
@@ -216,6 +264,14 @@ public sealed partial class EditorHudShell : CanvasLayer
         cvars.Register(CvarWaypointLinks, "1", CvarFlags.Save);
         cvars.Register(CvarHintsMode, "1", CvarFlags.Save);
         cvars.Register(CvarHintsLearned, "", CvarFlags.Save);
+
+        // S2 unified registry: register every remaining cl_editor_* cvar and attach help descriptions for all of them.
+        IReadOnlyList<EditorCvarSpec> all = EditorCvarRegistry.All;
+        for (int i = 0; i < all.Count; i++)
+        {
+            EditorCvarSpec spec = all[i];
+            cvars.Register(spec.Name, spec.DefaultValue, spec.Persist ? CvarFlags.Save : CvarFlags.None, spec.Help);
+        }
     }
 
     /// <summary>
@@ -316,6 +372,56 @@ public sealed partial class EditorHudShell : CanvasLayer
 
             Log.Info("editor hints: learned progress reset");
         });
+
+        interp.RegisterCommand("editor_settings", argv =>
+        {
+            EditorHudShell? shell = shellResolver();
+            if (shell is null || !shell.IsEditorSession)
+            {
+                Menu.MenuCommand.OpenDialogOverlay?.Invoke("EditorSettings");
+                return;
+            }
+
+            if (argv.Count > 1)
+            {
+                string verb = argv[1].Trim().ToLowerInvariant();
+                if (verb is "close" or "hide" or "0" or "off")
+                {
+                    shell.CloseSettings();
+                    return;
+                }
+                if (verb is "open" or "show" or "1" or "on")
+                {
+                    shell.OpenSettings();
+                    return;
+                }
+                if (EditorSettingsPageInfo.TryParse(argv[1], out EditorSettingsPage targetPage))
+                {
+                    shell.OpenSettings(targetPage);
+                    return;
+                }
+            }
+
+            shell.ToggleSettings();
+        });
+
+        interp.RegisterCommand("editor_tour", _ =>
+        {
+            EditorHudShell? shell = shellResolver();
+            if (shell is null || !shell.IsEditorSession)
+            {
+                Log.Info("editor_tour: enter a map-editor session to run the first-run tour");
+                return;
+            }
+
+            shell.CloseSettings();
+            shell.ResetLearnedHints(Menu.MenuState.Cvars);
+            shell.ShowStatusToast(
+                "Editor tour: 1–6 pick tools · Tab frees the cursor · F5–F9 switch workspaces · F10 opens Settings",
+                EditorTone.Info,
+                durationSeconds: 7.0);
+            Log.Info("editor_tour: started first-run overview and reset contextual hints");
+        });
     }
 
     public override void _Ready()
@@ -366,6 +472,7 @@ public sealed partial class EditorHudShell : CanvasLayer
         bool changed = _activeEditWorkspace != workspace;
         _activeEditWorkspace = workspace;
         _topBar.SetActiveWorkspace(workspace);
+        Vmap.EditorBinds.ActiveWorkspace = ActiveWorkspace;
 
         if (IsEditorSession && IsEditing)
             Cursor.WorkspaceForcesFreeCursor = EditorWorkspaceInfo.ForcesFreeCursor(workspace);
@@ -483,7 +590,37 @@ public sealed partial class EditorHudShell : CanvasLayer
         Cursor.HoldToFree = holdToFree;
 
         float clampedScale = EditorHudStyle.ClampScale(hudScale);
-        if (MathF.Abs(clampedScale - _hudScale) >= 0.005f)
+        bool highContrast = Menu.MenuState.Cvars is { } ac && ac.Has(EditorCvarRegistry.CvarHighContrast)
+            && ac.GetFloat(EditorCvarRegistry.CvarHighContrast) != 0f;
+        bool altAxis = Menu.MenuState.Cvars is { } ax && ax.Has(EditorCvarRegistry.CvarAltAxisColors)
+            && ax.GetFloat(EditorCvarRegistry.CvarAltAxisColors) != 0f;
+        bool hudVisible = Menu.MenuState.Cvars is not { } hv || !hv.Has(EditorCvarRegistry.CvarHudVisible)
+            || hv.GetFloat(EditorCvarRegistry.CvarHudVisible) != 0f;
+
+        if (Menu.MenuState.Cvars is { } kp && kp.Has(EditorCvarRegistry.CvarKeyPreset))
+        {
+            string rawPreset = kp.GetString(EditorCvarRegistry.CvarKeyPreset);
+            if (!string.Equals(rawPreset, _lastSyncedPresetCvar, StringComparison.OrdinalIgnoreCase))
+            {
+                _lastSyncedPresetCvar = rawPreset;
+                if (EditorKeyPresets.TryParse(rawPreset, out EditorKeyPreset parsedPreset)
+                    && Vmap.EditorBinds.ActivePreset != parsedPreset)
+                {
+                    Vmap.EditorBinds.ApplyPreset(parsedPreset);
+                }
+            }
+        }
+
+        bool contrastChanged = highContrast != _highContrast || altAxis != _altAxisColors;
+        if (contrastChanged)
+        {
+            _highContrast = highContrast;
+            _altAxisColors = altAxis;
+            EditorHudPalette.HighContrast = highContrast;
+            EditorHudPalette.AltAxisColors = altAxis;
+        }
+
+        if (contrastChanged || MathF.Abs(clampedScale - _hudScale) >= 0.005f)
         {
             _hudScale = clampedScale;
             _root.Theme = EditorHudStyle.GetTheme(_hudScale);
@@ -491,10 +628,25 @@ public sealed partial class EditorHudShell : CanvasLayer
             StyleToast();
             _crosshairLabel.ApplyHudScale(_hudScale);
             _hintStrip.ApplyHudScale(_hudScale);
+            _settingsDialog.ApplyHudScale(_hudScale, forceRefresh: contrastChanged);
             for (int i = 0; i < _panels.Count; i++)
             {
                 if (GodotObject.IsInstanceValid(_panels[i]))
+                {
                     _panels[i].ApplyHudScale(_hudScale);
+                    if (contrastChanged)
+                        _panels[i].RefreshChrome();
+                }
+            }
+        }
+
+        if (hudVisible != _hudPanelsVisible)
+        {
+            _hudPanelsVisible = hudVisible;
+            for (int i = 0; i < _panels.Count; i++)
+            {
+                if (GodotObject.IsInstanceValid(_panels[i]))
+                    _panels[i].Visible = _hudPanelsVisible;
             }
         }
 
@@ -515,10 +667,13 @@ public sealed partial class EditorHudShell : CanvasLayer
                 blocksAvailable: _loadedWorkspaces.Contains(EditorWorkspace.Blocks));
             _activeEditWorkspace = initial;
             _topBar.SetActiveWorkspace(initial);
+            Vmap.EditorBinds.ActiveWorkspace = ActiveWorkspace;
         }
 
         if (!active)
         {
+            if (IsSettingsOpen)
+                CloseSettings();
             if (wasActive || Cursor.IsCursorSessionActive)
                 Cursor.Reset();
             if (Visible)
@@ -529,6 +684,7 @@ public sealed partial class EditorHudShell : CanvasLayer
             _hintStrip.Clear();
             _hasCrosshairCacheKey = false;
             _wasSnapInvertedWhileDragging = false;
+            Vmap.EditorBinds.ActiveWorkspace = ActiveWorkspace;
             UpdateCursorBanner();
             return;
         }
@@ -540,6 +696,7 @@ public sealed partial class EditorHudShell : CanvasLayer
         if (!wasActive)
         {
             _topBar.SetActiveWorkspace(_activeEditWorkspace);
+            Vmap.EditorBinds.ActiveWorkspace = ActiveWorkspace;
             Cursor.WorkspaceForcesFreeCursor = EditorWorkspaceInfo.ForcesFreeCursor(_activeEditWorkspace);
         }
 
@@ -615,7 +772,7 @@ public sealed partial class EditorHudShell : CanvasLayer
     {
         EnsureBuilt();
 
-        if (!IsEditorSession || !IsEditing || controller is null || _suppressCursorPill)
+        if (!IsEditorSession || !IsEditing || controller is null || _suppressCursorPill || !_hudPanelsVisible)
         {
             _crosshairLabel.Clear();
             _hintStrip.Clear();
@@ -774,6 +931,18 @@ public sealed partial class EditorHudShell : CanvasLayer
         BuildCursorBanner();
         BuildToolPanels();
         BuildToast();
+        BuildSettingsDialog();
+    }
+
+    private void BuildSettingsDialog()
+    {
+        _settingsDialog = new EditorSettingsDialog
+        {
+            CommandSink = _commandSink,
+        };
+        _settingsDialog.ApplyHudScale(_hudScale);
+        _settingsDialog.OpenChanged += open => SettingsStateChanged?.Invoke(open);
+        _root.AddChild(_settingsDialog);
     }
 
     private void BuildDockedBars()
@@ -784,6 +953,7 @@ public sealed partial class EditorHudShell : CanvasLayer
             UnhandledHookFallback = msg => ShowStatusToast(msg, EditorTone.Info),
         };
         _topBar.WorkspaceRequested += OnTopBarWorkspaceRequested;
+        _topBar.SettingsRequested += ToggleSettings;
         AddPanel(_topBar);
 
         _statusBar = new EditorStatusBar

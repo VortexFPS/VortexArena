@@ -21,6 +21,7 @@ public partial class DialogSettingsGame : QcTab
         ("Models", "Customize how players and items are displayed in game", () => new DialogSettingsGameModel()),
         ("Messages", "", () => new DialogSettingsGameMessages()),
         ("Damage text", "", () => new DialogSettingsGameDamageText()),
+        ("Map Editor", "Configure map editor workspaces, keys, grid, lighting, hints, and accessibility", () => new DialogSettingsGameEditor()),
     };
 
     private readonly QcTab?[] _made = new QcTab?[Topics.Length];
@@ -828,5 +829,70 @@ public partial class DialogSettingsGameDamageText : QcTab
             TD(1, 1.2f, Qc.Label("Or opacity greater than:")).DepNot("cl_damagetext_accumulate_lifetime", 0).DepAnd("cl_damagetext", 1, 1);
             TD(1, 1.6f, Qc.Slider(0, 1, 0.05f, "cl_damagetext_accumulate_alpha_rel", "", "%"))
                 .DepNot("cl_damagetext_accumulate_lifetime", 0).DepAnd("cl_damagetext", 1, 1);
+    }
+}
+
+// =============================================================================================================
+//  Map Editor — entry point into the unified Map Editor Settings dialog (backlog S1)
+// =============================================================================================================
+
+public partial class DialogSettingsGameEditor : QcTab
+{
+    public DialogSettingsGameEditor() : base(rows: 15.5f, columns: 5f, intendedWidth: 0.9f) { }
+
+    protected override void Fill()
+    {
+        GotoRC(0, 0.5f); SetFirstColumn(CurrentColumn);
+            TD(1, 4, Qc.Header("Map Editor"));
+        TR();
+            TD(1, 1.5f, Qc.Label("Default workspace:"));
+            TD(1, 2.5f, QcLook.Slider(new QcTextSlider(
+                    () => MenuState.Cvars.GetString(VortexArena.Formats.Vmap.EditorWorkspaceInfo.CvarDefaultWorkspace),
+                    id =>
+                    {
+                        MenuState.Cvars.Set(VortexArena.Formats.Vmap.EditorWorkspaceInfo.CvarDefaultWorkspace, id);
+                        MenuState.Cvars.MarkArchived(VortexArena.Formats.Vmap.EditorWorkspaceInfo.CvarDefaultWorkspace);
+                    })
+                .Add("Fly", "fly")
+                .Add("Blocks", "blocks")
+                .Add("Radiant", "radiant")
+                .Add("Decorate", "decorate")));
+        TR();
+            TD(1, 1.5f, Qc.Label("Key layout preset:"));
+            TD(1, 2.5f, QcLook.Slider(new QcTextSlider(
+                    () => MenuState.Cvars.GetString(VortexArena.Formats.Vmap.EditorCvarRegistry.CvarKeyPreset),
+                    id =>
+                    {
+                        MenuState.Cvars.Set(VortexArena.Formats.Vmap.EditorCvarRegistry.CvarKeyPreset, id);
+                        MenuState.Cvars.MarkArchived(VortexArena.Formats.Vmap.EditorCvarRegistry.CvarKeyPreset);
+                        if (VortexArena.Formats.Vmap.EditorKeyPresets.TryParse(id, out var preset))
+                            Vmap.EditorBinds.ApplyPreset(preset);
+                    })
+                .Add("Vortex", "vortex")
+                .Add("NetRadiant classic", "radiant")
+                .Add("Block builder", "blocks")));
+        TR();
+            TD(1, 1.5f, Qc.Label("Editor HUD scale:"));
+            TD(1, 2.5f, Qc.Slider(0.75f, 1.75f, 0.05f, Editor.Hud.EditorHudShell.CvarHudScale,
+                "Uniform scale multiplier for the map editor HUD", "%sx"));
+        TR();
+            TD(1, 4, Qc.Check(0, VortexArena.Formats.Vmap.EditorCvarRegistry.CvarHighContrast,
+                "High-contrast editor panels & borders"));
+        TR();
+            TD(1, 4, Qc.Check(0, Editor.Hud.EditorHudShell.CvarCursorHold,
+                "Hold Tab for free cursor instead of toggling"));
+        TR();
+        TR();
+            TD(1, 4, Qc.Label("Open the full Map Editor Settings dialog for all 13 pages, search, per-workspace keys, lighting, hints, and setup export/import."));
+        TR();
+        TR();
+            TDempty(0.5f);
+            TD(1, 3, Qc.Button("Map Editor Settings…", () =>
+            {
+                if (Menu is not null)
+                    Menu.Push(new DialogEditorSettings());
+                else
+                    MenuCommand.OpenDialogOverlay?.Invoke("EditorSettings");
+            }, "Open the unified Map Editor Settings dialog (also F10 inside the editor)"));
     }
 }

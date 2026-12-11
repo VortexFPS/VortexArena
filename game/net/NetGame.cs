@@ -2736,6 +2736,7 @@ public sealed partial class NetGame : Node3D
             CommandSink = line => Menu.MenuState.Interp?.ExecuteLine(line),
         };
         _editorHudShell.CursorStateChanged += OnEditorHudCursorStateChanged;
+        _editorHudShell.SettingsStateChanged += OnEditorHudSettingsStateChanged;
         AddChild(_editorHudShell);
 
         // Notifications (QC Local_Notification): centerprint + kill-feed + announcer voice on the net path, routed
@@ -7449,7 +7450,7 @@ public sealed partial class NetGame : Node3D
                     defaultWorkspace = rawWs;
             }
 
-            bool editorModal = (_editorOrtho?.IsOpen ?? false) || EditorMenuOpen || EditorDialogOpen;
+            bool editorModal = (_editorOrtho?.IsOpen ?? false) || EditorMenuOpen || EditorDialogOpen || EditorSettingsOpen;
 
             // Watchdog: if the window lost focus, paused, opened console, or RMB was released outside the
             // viewport during a temporary look peek, drop back to the free cursor instead of stranding look mode.
@@ -7469,6 +7470,8 @@ public sealed partial class NetGame : Node3D
                 holdToFree: cursorHold,
                 modalOpen: editorModal,
                 defaultWorkspaceCvar: defaultWorkspace);
+
+            Vmap.EditorBinds.ActiveWorkspace = _editorHudShell.ActiveWorkspace;
 
             if (IsEditorGametype && editorFreeFly)
             {
@@ -8619,6 +8622,8 @@ public sealed partial class NetGame : Node3D
 
     public bool HandleHudOverlayEscape()
     {
+        if (_editorHudShell is { IsSettingsOpen: true } && _editorHudShell.HandleSettingsEscape())
+            return true;
         if (_scoreboard is { UiInputActive: true } scoreboard)
             return scoreboard.HandleEscape();
         if (_fullHud?.GetPanel<QuickMenuPanel>() is { IsOpen: true } menu)
@@ -8650,7 +8655,33 @@ public sealed partial class NetGame : Node3D
             return false;
 
         bool orthoOpen = _editorOrtho is { IsOpen: true };
-        bool editorModalOpen = orthoOpen || EditorMenuOpen || EditorDialogOpen;
+        bool settingsOpen = EditorSettingsOpen;
+        bool editorModalOpen = orthoOpen || EditorMenuOpen || EditorDialogOpen || settingsOpen;
+
+        // (S1) While the Editor Settings modal is open, allow the bound editor_settings key (default F10)
+        // to toggle it closed (when not capturing a keybind), and swallow remaining viewport input so
+        // clicks/keys behind the dialog never trigger crosshair drags or gameplay binds.
+        if (settingsOpen)
+        {
+            if (@event is InputEventKey sKey)
+            {
+                if (sKey.Keycode == Key.Escape)
+                    return false; // Let Shell._UnhandledKeyInput route Escape cleanly to HandleHudOverlayEscape.
+
+                if (sKey.Pressed && !sKey.Echo && !(_editorHudShell?.SettingsDialog.IsCapturingKey ?? false))
+                {
+                    string? sKeyName = FormatEditorBindKey(sKey);
+                    if (!string.IsNullOrEmpty(sKeyName)
+                        && string.Equals(Vmap.EditorBinds.Command(sKeyName), "editor_settings", StringComparison.OrdinalIgnoreCase))
+                    {
+                        Menu.MenuState.Interp?.ExecuteLine("editor_settings");
+                        return true;
+                    }
+                }
+                return true;
+            }
+            return @event is InputEventMouseButton;
+        }
 
         // (H1) Cursor mode toggle/hold key (default Tab, live-resolved from EditorBinds `editor_cursor`).
         // Consumed on press, repeat, and release while editing so Tab never flashes the scoreboard.
@@ -8910,12 +8941,12 @@ public sealed partial class NetGame : Node3D
                 return true;
             }
 
-            // (H2) Non-digit EditorBinds keys (e.g. F5–F9 workspace switches or user-rebound editor keys).
-            // Consumed ahead of the game's BindTable while free-flying so workspace tabs never trigger normal
-            // match binds (team select / sandbox / minigame) underneath.
-            if (!EditorMenuOpen && !EditorDialogOpen && !key.CtrlPressed && !key.AltPressed)
+            // (H2/S3) Non-digit EditorBinds keys (e.g. F5–F9 workspace switches, F10 settings, [/] grid step,
+            // Ctrl+D / Shift+H, or user-rebound editor keys). Consumed ahead of the game's BindTable while
+            // free-flying so editor shortcuts never trigger normal match binds underneath.
+            if (!EditorMenuOpen && !EditorDialogOpen)
             {
-                string? keyName = BindInput.EventKey(key);
+                string? keyName = FormatEditorBindKey(key);
                 if (!string.IsNullOrEmpty(keyName))
                 {
                     string cmd = Vmap.EditorBinds.Command(keyName);
@@ -8931,16 +8962,44 @@ public sealed partial class NetGame : Node3D
 
         // Swallow auto-repeat and key release for non-digit EditorBinds keys so they never leak to BindTable.
         if (!EditorMenuOpen && !EditorDialogOpen
-            && @event is InputEventKey editorBindKey && !editorBindKey.CtrlPressed && !editorBindKey.AltPressed
+            && @event is InputEventKey editorBindKey
             && (!editorBindKey.Pressed || editorBindKey.Echo)
             && EditorDigitOf(editorBindKey.Keycode) < 0)
         {
-            string? keyName = BindInput.EventKey(editorBindKey);
+            string? keyName = FormatEditorBindKey(editorBindKey);
             if (!string.IsNullOrEmpty(keyName) && Vmap.EditorBinds.Command(keyName).Length > 0)
                 return true;
         }
 
         return false;
+    }
+
+    private static string? FormatEditorBindKey(InputEventKey key)
+    {
+        string? rawMain = BindInput.EventKey(key);
+        if (string.IsNullOrEmpty(rawMain))
+            return null;
+
+        if (!key.CtrlPressed && !key.AltPressed && !key.ShiftPressed)
+            return EditorKeyPresets.NormalizeKey(rawMain);
+
+        string combo = string.Empty;
+        if (key.CtrlPressed) combo += "ctrl+";
+        if (key.AltPressed) combo += "alt+";
+        if (key.ShiftPressed) combo += "shift+";
+        combo += rawMain;
+        return EditorKeyPresets.NormalizeKey(combo);
+    }
+
+    private void OnEditorHudSettingsStateChanged(bool open)
+    {
+        if (open)
+        {
+            BindTable.ReleaseAll();
+            _rightPressArmedMenu = false;
+        }
+        if (IsInsideTree() && !GetTree().Paused && !ConsoleState.IsOpen)
+            MouseCapture.SetWantCapture(!UiOwnsCursor);
     }
 
     private void OnEditorHudCursorStateChanged()
@@ -9867,8 +9926,11 @@ public sealed partial class NetGame : Node3D
         if (_editor is not { Session: { IsDirty: true } } ed || string.IsNullOrEmpty(_map))
             return;
 
-        float interval = Menu.MenuState.Cvars is { } cv && cv.Has(CvarAutosave)
-            ? cv.GetFloat(CvarAutosave) : 300f;
+        float interval = Menu.MenuState.Cvars is { } cv
+            ? (cv.Has(EditorCvarRegistry.CvarAutosaveInterval)
+                ? cv.GetFloat(EditorCvarRegistry.CvarAutosaveInterval)
+                : (cv.Has(CvarAutosave) ? cv.GetFloat(CvarAutosave) : 300f))
+            : 300f;
         if (interval <= 0f)
             return;
 
@@ -12758,7 +12820,12 @@ public sealed partial class NetGame : Node3D
     private bool UiOwnsCursor => _fullHud?.MapVote.Visible == true
                                  || MinigameMenuOpen || QuickMenuOpen || _radar is { Clickable: true }
                                  || (_editorOrtho?.IsOpen ?? false) || EditorMenuOpen || EditorDialogOpen
+                                 || EditorSettingsOpen
                                  || (_editorHudShell?.PointerVisible ?? false);
+
+    /// <summary>True while the unified Map Editor Settings dialog is open (backlog S1).</summary>
+    private bool EditorSettingsOpen
+        => _editorHudShell is { IsSettingsOpen: true };
 
     /// <summary>True while the editor's context menu is up, so it takes the cursor like any other modal HUD UI.</summary>
     private bool EditorMenuOpen

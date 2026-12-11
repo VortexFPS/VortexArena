@@ -201,6 +201,9 @@ public partial class EditorHudPanel : PanelContainer
         ApplyPanelChrome();
     }
 
+    /// <summary>Re-apply panel chrome immediately (e.g. after toggling high-contrast mode).</summary>
+    public void RefreshChrome() => ApplyPanelChrome();
+
     protected virtual void ApplyPanelChrome()
     {
         // Outer container holds zero content margin when a header is present so the header fills flush to

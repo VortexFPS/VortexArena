@@ -1270,6 +1270,75 @@ public static class EditorCvarRegistry
             Min: 64f,
             Max: 2048f,
             Step: 64f),
+
+        // ---- H6-H10 additions ----
+        new(
+            Name: "cl_editor_wheel_enabled",
+            Label: "Enable radial tool wheel",
+            Help: "Show the hold-Q radial tool and mode wheel for flick-based tool selection.",
+            Page: EditorSettingsPage.Controls,
+            ControlKind: EditorCvarControlKind.Toggle,
+            DefaultValue: "1"),
+        new(
+            Name: "cl_editor_wheel_toggle",
+            Label: "Toggle tool wheel instead of hold",
+            Help: "When on, tapping Q opens or commits the radial tool wheel instead of requiring Q to be held.",
+            Page: EditorSettingsPage.Accessibility,
+            ControlKind: EditorCvarControlKind.Toggle,
+            DefaultValue: "0"),
+        new(
+            Name: "cl_editor_size_labels",
+            Label: "Selection size labels",
+            Help: "Controls when W × D × H bounding-box dimension badges are drawn on the active selection.",
+            Page: EditorSettingsPage.View,
+            ControlKind: EditorCvarControlKind.Choice,
+            DefaultValue: "2",
+            Choices: new[]
+            {
+                new EditorCvarChoice("Never", "0"),
+                new EditorCvarChoice("While dragging", "1"),
+                new EditorCvarChoice("Always", "2"),
+            }),
+        new(
+            Name: "cl_editor_units",
+            Label: "Measurement units",
+            Help: "Display dimensions and drag deltas in Quake game units (u) or metres (m, 32u = 1m).",
+            Page: EditorSettingsPage.General,
+            ControlKind: EditorCvarControlKind.Choice,
+            DefaultValue: "0",
+            Choices: new[]
+            {
+                new EditorCvarChoice("Game units (u)", "0"),
+                new EditorCvarChoice("Metres (m)", "1"),
+            }),
+        new(
+            Name: "cl_editor_colorblind_axes",
+            Label: "Colour-blind axis triad",
+            Help: "Use an Okabe-Ito colour-blind safe triad for 3D transform handles and the orientation tripod.",
+            Page: EditorSettingsPage.Accessibility,
+            ControlKind: EditorCvarControlKind.Toggle,
+            DefaultValue: "0"),
+        new(
+            Name: "cl_editor_player_ghost",
+            Label: "Player-size scale ghost",
+            Help: "Show a translucent standing/crouch player-hull wireframe at the crosshair or pinned spot to judge corridor and doorway scale.",
+            Page: EditorSettingsPage.View,
+            ControlKind: EditorCvarControlKind.Toggle,
+            DefaultValue: "0"),
+        new(
+            Name: "cl_editor_reach_overlay",
+            Label: "Ledge reachability overlay",
+            Help: "Tint nearby ledge height markers by whether a player can step, jump, crouch-jump, or cannot reach them from the current floor.",
+            Page: EditorSettingsPage.View,
+            ControlKind: EditorCvarControlKind.Toggle,
+            DefaultValue: "0"),
+        new(
+            Name: "cl_editor_tour_done",
+            Label: "First-run tour completed",
+            Help: "Marks the first-run editor tour as dismissed. Set to 0 or run editor_tour to replay it.",
+            Page: EditorSettingsPage.Help,
+            ControlKind: EditorCvarControlKind.Toggle,
+            DefaultValue: "0"),
     };
 
     private static readonly Dictionary<string, EditorCvarSpec> Lookup = BuildLookup();

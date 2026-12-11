@@ -40,6 +40,8 @@ public static class EditorBinds
         ("g", "editor_grid"),
         ("0", "editor_show_bsp"),
         ("tab", "editor_cursor"),
+        ("q", "editor_wheel"),
+        ("f1", "editor_find"),
         ("f5", "editor_workspace blocks"),
         ("f6", "editor_workspace fly"),
         ("f7", "editor_workspace radiant"),

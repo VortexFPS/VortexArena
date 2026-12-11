@@ -46,6 +46,12 @@ public sealed partial class EditorHudShell : CanvasLayer
     /// <summary>Cvar: serialized per-hint usage counts for <see cref="EditorHintsDisplayMode.UntilLearned"/> persistence.</summary>
     public const string CvarHintsLearned = "cl_editor_hints_learned";
 
+    /// <summary>Cvar: enable the radial tool wheel on Q (default 1 = enabled).</summary>
+    public const string CvarWheelEnabled = "cl_editor_wheel_enabled";
+
+    /// <summary>Cvar: when non-zero, Q toggles the tool wheel instead of hold-to-open (default 0 = hold).</summary>
+    public const string CvarWheelToggle = "cl_editor_wheel_toggle";
+
     private readonly List<EditorHudPanel> _panels = new();
     private readonly HashSet<EditorWorkspace> _loadedWorkspaces = new()
     {
@@ -58,6 +64,9 @@ public sealed partial class EditorHudShell : CanvasLayer
     private EditorStatusBar _statusBar = null!;
     private EditorCrosshairLabel _crosshairLabel = null!;
     private EditorHintStrip _hintStrip = null!;
+    private EditorToolWheel _toolWheel = null!;
+    private EditorContextMenu _contextMenu = null!;
+    private EditorCommandFinder _commandFinder = null!;
     private CenterContainer _cursorBannerAnchor = null!;
     private PanelContainer _cursorBanner = null!;
     private HBoxContainer _cursorBannerRow = null!;
@@ -148,6 +157,43 @@ public sealed partial class EditorHudShell : CanvasLayer
         }
     }
 
+    /// <summary>Centered radial tool &amp; mode wheel overlay (backlog H6).</summary>
+    public EditorToolWheel ToolWheel
+    {
+        get
+        {
+            EnsureBuilt();
+            return _toolWheel;
+        }
+    }
+
+    /// <summary>Control-based cascading right-click context menu (backlog H7, replacing legacy <c>EditorMenuPanel</c>).</summary>
+    public EditorContextMenu ContextMenu
+    {
+        get
+        {
+            EnsureBuilt();
+            return _contextMenu;
+        }
+    }
+
+    /// <summary>Centered modal Command Finder (<c>F1</c> / <c>editor_find</c>, backlog H8).</summary>
+    public EditorCommandFinder CommandFinder
+    {
+        get
+        {
+            EnsureBuilt();
+            return _commandFinder;
+        }
+    }
+
+    /// <summary>True while any modal editor overlay (<see cref="ToolWheel"/>, <see cref="ContextMenu"/>, or <see cref="CommandFinder"/>) is open.</summary>
+    public bool IsAnyOverlayOpen
+        => _built && (_toolWheel.IsOpen || _contextMenu.IsOpen || _commandFinder.IsOpen);
+
+    /// <summary>Optional provider returning <c>(ActiveTool, ActiveMode, AlignGridSize)</c> for <c>editor_wheel</c>.</summary>
+    public Func<(EditorTool Tool, ToolMode Mode, float AlignGridSize)>? ToolWheelStateProvider { get; set; }
+
     /// <summary>
     /// Active workspace. Reports <see cref="EditorWorkspace.Play"/> while playtesting inside an editor
     /// session, and the active edit workspace (<c>Blocks</c>, <c>Fly</c>, <c>Radiant</c>, or <c>Decorate</c>)
@@ -167,6 +213,9 @@ public sealed partial class EditorHudShell : CanvasLayer
             {
                 _topBar.CommandSink = value;
                 _statusBar.CommandSink = value;
+                _toolWheel.CommandSink = DispatchCommand;
+                _contextMenu.CommandSink = DispatchCommand;
+                _commandFinder.CommandSink = DispatchCommand;
             }
         }
     }
@@ -201,6 +250,9 @@ public sealed partial class EditorHudShell : CanvasLayer
     /// <summary>Raised whenever cursor visibility or temporary-look state transitions.</summary>
     public event Action? CursorStateChanged;
 
+    /// <summary>Raised whenever any modal overlay (<see cref="ToolWheel"/>, <see cref="ContextMenu"/>, <see cref="CommandFinder"/>) opens or closes.</summary>
+    public event Action? OverlayStateChanged;
+
     /// <summary>Raised whenever <see cref="SetWorkspace"/> changes the active workspace.</summary>
     public event Action<EditorWorkspace>? WorkspaceChanged;
 
@@ -216,6 +268,8 @@ public sealed partial class EditorHudShell : CanvasLayer
         cvars.Register(CvarWaypointLinks, "1", CvarFlags.Save);
         cvars.Register(CvarHintsMode, "1", CvarFlags.Save);
         cvars.Register(CvarHintsLearned, "", CvarFlags.Save);
+        cvars.Register(CvarWheelEnabled, "1", CvarFlags.Save);
+        cvars.Register(CvarWheelToggle, "0", CvarFlags.Save);
     }
 
     /// <summary>
@@ -315,6 +369,65 @@ public sealed partial class EditorHudShell : CanvasLayer
                 Menu.MenuState.Cvars?.Set(CvarHintsLearned, string.Empty);
 
             Log.Info("editor hints: learned progress reset");
+        });
+
+        interp.RegisterCommand("editor_wheel", argv =>
+        {
+            EditorHudShell? shell = shellResolver();
+            if (shell is null || !shell.IsEditorSession || !shell.IsEditing)
+            {
+                Log.Info("editor_wheel: available only while free-flying in the map editor");
+                return;
+            }
+
+            if (Menu.MenuState.Cvars is { } cv
+                && !string.IsNullOrWhiteSpace(cv.GetString(CvarWheelEnabled))
+                && cv.GetFloat(CvarWheelEnabled) == 0f)
+            {
+                Log.Info("editor_wheel: disabled (cl_editor_wheel_enabled 0)");
+                return;
+            }
+
+            string verb = argv.Count > 1 ? argv[1].ToLowerInvariant() : "toggle";
+            if (verb is "close" or "cancel" or "0" or "off")
+            {
+                shell.ToolWheel.Cancel();
+                return;
+            }
+
+            if (verb is "commit")
+            {
+                shell.ToolWheel.CommitAndClose();
+                return;
+            }
+
+            if (shell.ToolWheel.IsOpen && verb is "toggle")
+            {
+                shell.ToolWheel.CommitAndClose();
+                return;
+            }
+
+            shell.OpenToolWheel(toggleMode: true);
+        });
+
+        interp.RegisterCommand("editor_find", argv =>
+        {
+            EditorHudShell? shell = shellResolver();
+            if (shell is null || !shell.IsEditorSession || !shell.IsEditing)
+            {
+                Log.Info("editor_find: available only while free-flying in the map editor");
+                return;
+            }
+
+            if (argv.Count > 1)
+            {
+                string query = string.Join(' ', argv, 1, argv.Count - 1);
+                shell.OpenCommandFinder(query);
+            }
+            else
+            {
+                shell.ToggleCommandFinder();
+            }
         });
     }
 
@@ -491,6 +604,9 @@ public sealed partial class EditorHudShell : CanvasLayer
             StyleToast();
             _crosshairLabel.ApplyHudScale(_hudScale);
             _hintStrip.ApplyHudScale(_hudScale);
+            _toolWheel.ApplyHudScale(_hudScale);
+            _contextMenu.ApplyHudScale(_hudScale);
+            _commandFinder.ApplyHudScale(_hudScale);
             for (int i = 0; i < _panels.Count; i++)
             {
                 if (GodotObject.IsInstanceValid(_panels[i]))
@@ -501,11 +617,12 @@ public sealed partial class EditorHudShell : CanvasLayer
         bool wasEditorSession = IsEditorSession;
         bool wasActive = IsEditorSession && IsEditing;
         bool active = isEditorSession && isEditing;
-        bool bannerSuppressedChanged = _suppressCursorPill != modalOpen;
+        bool effectiveModal = modalOpen || IsAnyOverlayOpen;
+        bool bannerSuppressedChanged = _suppressCursorPill != effectiveModal;
 
         IsEditorSession = isEditorSession;
         IsEditing = isEditing;
-        _suppressCursorPill = modalOpen;
+        _suppressCursorPill = effectiveModal;
 
         // First entry into an editor session: pick initial workspace from cl_editor_workspace_default (O4-B).
         if (!wasEditorSession && isEditorSession)
@@ -519,6 +636,7 @@ public sealed partial class EditorHudShell : CanvasLayer
 
         if (!active)
         {
+            CloseAllOverlays();
             if (wasActive || Cursor.IsCursorSessionActive)
                 Cursor.Reset();
             if (Visible)
@@ -575,6 +693,110 @@ public sealed partial class EditorHudShell : CanvasLayer
         EnsureBuilt();
         ToolRail?.Sync(state.ActiveTool, state.ShowRailDescription);
         OptionBar?.Sync(in state);
+        if (_toolWheel.IsOpen)
+            _toolWheel.UpdateAlignGridSize(state.AlignStepSize);
+    }
+
+    /// <summary>Open the radial tool wheel (closing any competing overlay).</summary>
+    public void OpenToolWheel(bool toggleMode)
+    {
+        EnsureBuilt();
+        if (!IsEditorSession || !IsEditing)
+            return;
+
+        if (_contextMenu.IsOpen) _contextMenu.Close();
+        if (_commandFinder.IsOpen) _commandFinder.Close();
+
+        (EditorTool tool, ToolMode mode, float gridSize) = ToolWheelStateProvider?.Invoke()
+            ?? (ToolRail?.ActiveTool ?? EditorTool.Select, OptionBar?.ActiveMode ?? ToolMode.Object, 16f);
+        _toolWheel.Open(tool, mode, toggleMode, gridSize);
+    }
+
+    /// <summary>Open or toggle the cascading right-click context menu at <paramref name="anchor"/>.</summary>
+    public void ToggleContextMenu(Vector2 anchor)
+    {
+        EnsureBuilt();
+        if (!IsEditorSession || !IsEditing)
+            return;
+
+        if (_contextMenu.IsOpen)
+        {
+            _contextMenu.Close();
+            return;
+        }
+
+        if (_toolWheel.IsOpen) _toolWheel.Cancel();
+        if (_commandFinder.IsOpen) _commandFinder.Close();
+        _contextMenu.Open(anchor);
+    }
+
+    /// <summary>Open the modal Command Finder (<c>F1</c> / <c>editor_find</c>).</summary>
+    public void OpenCommandFinder(string? initialQuery = null)
+    {
+        EnsureBuilt();
+        if (!IsEditorSession || !IsEditing)
+            return;
+
+        if (_toolWheel.IsOpen) _toolWheel.Cancel();
+        if (_contextMenu.IsOpen) _contextMenu.Close();
+        _commandFinder.Open(initialQuery);
+    }
+
+    /// <summary>Toggle the modal Command Finder open or closed.</summary>
+    public void ToggleCommandFinder(string? initialQuery = null)
+    {
+        EnsureBuilt();
+        if (!IsEditorSession || !IsEditing)
+            return;
+
+        if (_commandFinder.IsOpen)
+            _commandFinder.Close();
+        else
+            OpenCommandFinder(initialQuery);
+    }
+
+    /// <summary>
+    /// Handle the Escape release edge from <c>NetGame.HandleHudOverlayEscape</c>: cancels active bind capture
+    /// or closes whichever modal editor overlay is open without letting Escape reach the pause menu.
+    /// </summary>
+    public bool HandleEscape()
+    {
+        if (!_built)
+            return false;
+
+        if (_commandFinder.IsOpen)
+        {
+            if (_commandFinder.IsCapturingBind)
+                _commandFinder.CancelBindCapture();
+            else
+                _commandFinder.Close();
+            return true;
+        }
+
+        if (_contextMenu.IsOpen)
+        {
+            _contextMenu.Close();
+            return true;
+        }
+
+        if (_toolWheel.IsOpen)
+        {
+            _toolWheel.Cancel();
+            return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>Close all open modal editor overlays cleanly (e.g. when leaving EDIT or pausing).</summary>
+    public void CloseAllOverlays()
+    {
+        if (!_built)
+            return;
+
+        if (_toolWheel.IsOpen) _toolWheel.Cancel();
+        if (_contextMenu.IsOpen) _contextMenu.Close();
+        if (_commandFinder.IsOpen) _commandFinder.Close();
     }
     /// <summary>Route the cursor-mode key (<c>Tab</c>) into <see cref="Cursor"/> while editing.</summary>
     public bool HandleTabKey(bool pressed)
@@ -615,7 +837,7 @@ public sealed partial class EditorHudShell : CanvasLayer
     {
         EnsureBuilt();
 
-        if (!IsEditorSession || !IsEditing || controller is null || _suppressCursorPill)
+        if (!IsEditorSession || !IsEditing || controller is null || _suppressCursorPill || IsAnyOverlayOpen)
         {
             _crosshairLabel.Clear();
             _hintStrip.Clear();
@@ -744,7 +966,7 @@ public sealed partial class EditorHudShell : CanvasLayer
             ApplyCursorBannerOffset();
         }
 
-        _cursorBannerAnchor.Visible = PointerVisible && !_suppressCursorPill;
+        _cursorBannerAnchor.Visible = PointerVisible && !_suppressCursorPill && !IsAnyOverlayOpen;
     }
 
     private void EnsureBuilt()
@@ -774,6 +996,61 @@ public sealed partial class EditorHudShell : CanvasLayer
         BuildCursorBanner();
         BuildToolPanels();
         BuildToast();
+        BuildOverlays();
+    }
+
+    private void BuildOverlays()
+    {
+        _toolWheel = new EditorToolWheel
+        {
+            CommandSink = DispatchCommand,
+        };
+        _toolWheel.ApplyHudScale(_hudScale);
+        _toolWheel.StateChanged += OnOverlayStateChanged;
+        _root.AddChild(_toolWheel);
+
+        _contextMenu = new EditorContextMenu
+        {
+            CommandSink = DispatchCommand,
+        };
+        _contextMenu.ApplyHudScale(_hudScale);
+        _contextMenu.StateChanged += OnOverlayStateChanged;
+        _root.AddChild(_contextMenu);
+
+        _commandFinder = new EditorCommandFinder
+        {
+            CommandSink = DispatchCommand,
+        };
+        _commandFinder.ApplyHudScale(_hudScale);
+        _commandFinder.StateChanged += OnOverlayStateChanged;
+        _commandFinder.BindAssigned += OnCommandFinderBindAssigned;
+        _root.AddChild(_commandFinder);
+    }
+
+    private void OnOverlayStateChanged()
+    {
+        if (IsAnyOverlayOpen)
+        {
+            _crosshairLabel.Clear();
+            _hintStrip.Clear();
+            _hasCrosshairCacheKey = false;
+        }
+        UpdateCursorBanner();
+        OverlayStateChanged?.Invoke();
+    }
+
+    private void OnCommandFinderBindAssigned(string keyName, EditorCommandEntry entry, bool bound)
+    {
+        if (bound)
+        {
+            string pretty = EditorGlyphParser.FormatKeyLabel(keyName);
+            ShowStatusToast($"Bound [{pretty}] to {entry.Title}", EditorTone.Good, durationSeconds: 2.5);
+        }
+        else if (!string.IsNullOrEmpty(keyName))
+        {
+            string pretty = EditorGlyphParser.FormatKeyLabel(keyName);
+            ShowStatusToast($"Unbound [{pretty}] from {entry.Title}", EditorTone.Info, durationSeconds: 2.5);
+        }
     }
 
     private void BuildDockedBars()
@@ -784,6 +1061,7 @@ public sealed partial class EditorHudShell : CanvasLayer
             UnhandledHookFallback = msg => ShowStatusToast(msg, EditorTone.Info),
         };
         _topBar.WorkspaceRequested += OnTopBarWorkspaceRequested;
+        _topBar.CommandFinderRequested += () => ToggleCommandFinder();
         AddPanel(_topBar);
 
         _statusBar = new EditorStatusBar

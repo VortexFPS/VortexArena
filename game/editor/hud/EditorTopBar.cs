@@ -237,14 +237,15 @@ public sealed partial class EditorTopBar : EditorHudPanel
         _findButton = new EditorHudButton(
             label: "Find",
             icon: EditorIconId.ActionSearch,
-            keyHint: "F1",
+            keyHint: null,
             compact: true,
             scale: HudScale)
         {
             Name = "FindButton",
-            TooltipText = "Find any tool, command, or setting (F1)",
+            TooltipText = "Find any tool, command, or setting (editor_find)",
             SizeFlagsVertical = SizeFlags.ShrinkCenter,
         };
+        _findButton.SetBoundCommand("editor_find");
         _findButton.Pressed += OnCommandFinderPressed;
         _row.AddChild(_findButton);
 

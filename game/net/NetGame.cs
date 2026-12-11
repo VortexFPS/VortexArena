@@ -2736,6 +2736,7 @@ public sealed partial class NetGame : Node3D
             CommandSink = line => Menu.MenuState.Interp?.ExecuteLine(line),
         };
         _editorHudShell.CursorStateChanged += OnEditorHudCursorStateChanged;
+        _editorHudShell.OverlayStateChanged += OnEditorHudCursorStateChanged;
         AddChild(_editorHudShell);
 
         // Notifications (QC Local_Notification): centerprint + kill-feed + announcer voice on the net path, routed
@@ -7387,23 +7388,6 @@ public sealed partial class NetGame : Node3D
             Vmap.EditorLighting.SuppressSceneSun(this, true);
         }
 
-        // (E7) The editor context menu and the crosshair action readout.
-        if (_fullHud.GetPanel<VortexArena.Game.Hud.EditorMenuPanel>() is { } editorMenu)
-        {
-            editorMenu.IsEditorSession = IsEditorGametype;
-            editorMenu.Controller = _editor;
-            editorMenu.OrthoOpen = _editorOrtho is { IsOpen: true };
-            editorMenu.FlySpeed = LocalServerPlayer?.SpectatorSpeed ?? 1f;
-            // Rows carry command STRINGS, so the menu drives the editor through the same vocabulary the binds
-            // and the console use rather than growing a private API of its own.
-            editorMenu.CommandSink ??= line => Menu.MenuState.Interp?.ExecuteLine(line);
-
-            // Leaving EDIT (into playtest, or out of the gametype) must not leave a modal menu holding the
-            // cursor: there would be no way to close it, because its own keys are gone with the mode.
-            if (editorMenu.IsOpen && !(IsEditorGametype && (_client?.IsObserving ?? false)))
-                editorMenu.Close();
-        }
-
         if (_fullHud.GetPanel<VortexArena.Game.Hud.EditorDialogPanel>() is { } editorDialog)
         {
             editorDialog.IsEditorSession = IsEditorGametype;
@@ -7449,7 +7433,9 @@ public sealed partial class NetGame : Node3D
                     defaultWorkspace = rawWs;
             }
 
-            bool editorModal = (_editorOrtho?.IsOpen ?? false) || EditorMenuOpen || EditorDialogOpen;
+            bool editorModal = (_editorOrtho?.IsOpen ?? false)
+                || _editorHudShell.IsAnyOverlayOpen
+                || EditorDialogOpen;
 
             // Watchdog: if the window lost focus, paused, opened console, or RMB was released outside the
             // viewport during a temporary look peek, drop back to the free cursor instead of stranding look mode.
@@ -7459,8 +7445,13 @@ public sealed partial class NetGame : Node3D
                 _editorHudShell.EndTemporaryLook();
             }
 
+            if (_editorHudShell.IsAnyOverlayOpen && (GetTree().Paused || ConsoleState.IsOpen))
+                _editorHudShell.CloseAllOverlays();
+
             _editorHudShell.CommandSink ??= line => Menu.MenuState.Interp?.ExecuteLine(line);
             _editorHudShell.ClearMeasureCallback ??= () => _editor?.ClearMeasurePoints();
+            _editorHudShell.ContextMenu.ContextBuilder ??= BuildEditorContextMenu;
+            _editorHudShell.ToolWheelStateProvider ??= GetEditorToolWheelState;
 
             _editorHudShell.SyncState(
                 isEditorSession: IsEditorGametype,
@@ -8619,6 +8610,8 @@ public sealed partial class NetGame : Node3D
 
     public bool HandleHudOverlayEscape()
     {
+        if (_editorHudShell?.HandleEscape() == true)
+            return true;
         if (_scoreboard is { UiInputActive: true } scoreboard)
             return scoreboard.HandleEscape();
         if (_fullHud?.GetPanel<QuickMenuPanel>() is { IsOpen: true } menu)
@@ -8650,7 +8643,61 @@ public sealed partial class NetGame : Node3D
             return false;
 
         bool orthoOpen = _editorOrtho is { IsOpen: true };
-        bool editorModalOpen = orthoOpen || EditorMenuOpen || EditorDialogOpen;
+        bool overlayOpen = _editorHudShell?.IsAnyOverlayOpen ?? false;
+        bool editorModalOpen = orthoOpen || overlayOpen || EditorDialogOpen;
+
+        // (H6) Radial Tool Wheel key (default Q, live-resolved from EditorBinds `editor_wheel`).
+        // Hold-to-open by default (cl_editor_wheel_toggle 0): press opens and frees the pointer,
+        // release commits the hovered sector. When cl_editor_wheel_toggle is non-zero, press toggles.
+        if (_editorHudShell is not null
+            && @event is InputEventKey wheelKey && !wheelKey.CtrlPressed && !wheelKey.AltPressed)
+        {
+            string? keyName = BindInput.EventKey(wheelKey);
+            if (!string.IsNullOrEmpty(keyName)
+                && string.Equals(Vmap.EditorBinds.Command(keyName), "editor_wheel", StringComparison.OrdinalIgnoreCase))
+            {
+                Engine.Simulation.CvarService? cv = Menu.MenuState.Cvars;
+                bool wheelEnabled = cv is null
+                    || string.IsNullOrWhiteSpace(cv.GetString(Editor.Hud.EditorHudShell.CvarWheelEnabled))
+                    || cv.GetFloat(Editor.Hud.EditorHudShell.CvarWheelEnabled) != 0f;
+
+                if (wheelEnabled)
+                {
+                    bool toggleMode = cv is not null
+                        && !string.IsNullOrWhiteSpace(cv.GetString(Editor.Hud.EditorHudShell.CvarWheelToggle))
+                        && cv.GetFloat(Editor.Hud.EditorHudShell.CvarWheelToggle) != 0f;
+
+                    if (_editorHudShell.ToolWheel.IsOpen)
+                    {
+                        if (!wheelKey.Echo)
+                        {
+                            if (!wheelKey.Pressed && !_editorHudShell.ToolWheel.IsToggleMode)
+                                _editorHudShell.ToolWheel.CommitAndClose();
+                            else if (wheelKey.Pressed && _editorHudShell.ToolWheel.IsToggleMode)
+                                _editorHudShell.ToolWheel.CommitAndClose();
+                        }
+                        return true;
+                    }
+
+                    if (!editorModalOpen && !_editor.IsDragging)
+                    {
+                        if (wheelKey.Pressed && !wheelKey.Echo)
+                        {
+                            BindTable.ReleaseAll();
+                            _rightPressArmedMenu = false;
+                            _editorHudShell.OpenToolWheel(toggleMode);
+                        }
+                        return true;
+                    }
+                }
+            }
+        }
+
+        // While a Control-based editor overlay (ToolWheel, ContextMenu, CommandFinder) is open, swallow
+        // leftover unhandled events (e.g. key releases from typing in CommandFinder) so they cannot leak
+        // into editor binds or match gameplay underneath.
+        if (overlayOpen)
+            return true;
 
         // (H1) Cursor mode toggle/hold key (default Tab, live-resolved from EditorBinds `editor_cursor`).
         // Consumed on press, repeat, and release while editing so Tab never flashes the scoreboard.
@@ -8910,7 +8957,7 @@ public sealed partial class NetGame : Node3D
                 return true;
             }
 
-            // (H2) Non-digit EditorBinds keys (e.g. F5–F9 workspace switches or user-rebound editor keys).
+            // (H2) Non-digit EditorBinds keys (e.g. F1 command finder, F5–F9 workspace switches, or user-rebound keys).
             // Consumed ahead of the game's BindTable while free-flying so workspace tabs never trigger normal
             // match binds (team select / sandbox / minigame) underneath.
             if (!EditorMenuOpen && !EditorDialogOpen && !key.CtrlPressed && !key.AltPressed)
@@ -8920,7 +8967,8 @@ public sealed partial class NetGame : Node3D
                 {
                     string cmd = Vmap.EditorBinds.Command(keyName);
                     if (cmd.Length > 0
-                        && !string.Equals(cmd, "editor_cursor", StringComparison.OrdinalIgnoreCase))
+                        && !string.Equals(cmd, "editor_cursor", StringComparison.OrdinalIgnoreCase)
+                        && !string.Equals(cmd, "editor_wheel", StringComparison.OrdinalIgnoreCase))
                     {
                         Menu.MenuState.Interp?.ExecuteLine(cmd);
                         return true;
@@ -8945,7 +8993,7 @@ public sealed partial class NetGame : Node3D
 
     private void OnEditorHudCursorStateChanged()
     {
-        if (_editorHudShell is { PointerVisible: true })
+        if (_editorHudShell is { PointerVisible: true } or { IsAnyOverlayOpen: true })
         {
             BindTable.ReleaseAll();
             _rightPressArmedMenu = false;
@@ -9211,13 +9259,147 @@ public sealed partial class NetGame : Node3D
     /// </summary>
     private void OpenEditorMenuAtCrosshair()
     {
-        if (_fullHud?.GetPanel<VortexArena.Game.Hud.EditorMenuPanel>() is not { } menu)
+        if (_editorHudShell is null || !GodotObject.IsInstanceValid(_editorHudShell))
             return;
 
-        Vector2 anchor = _editorOrtho is { IsOpen: true }
+        Vector2 anchor = (_editorOrtho is { IsOpen: true } || _editorHudShell.PointerVisible)
             ? GetViewport().GetMousePosition()
             : GetViewport().GetVisibleRect().Size * 0.5f;
-        menu.Toggle(anchor);
+        _editorHudShell.ToggleContextMenu(anchor);
+    }
+
+    private (EditorTool Tool, ToolMode Mode, float AlignGridSize) GetEditorToolWheelState()
+    {
+        Engine.Simulation.CvarService? cv = Menu.MenuState.Cvars;
+        float alignSize = cv is not null ? CvarOr(cv, Vmap.EditorGrid.CvarSnapSize, 16f) : 16f;
+        return (_editor?.Tool ?? EditorTool.Select, _editor?.Mode ?? ToolMode.Object, alignSize);
+    }
+
+    private EditorContextMenuTree BuildEditorContextMenu()
+    {
+        Vmap.EditorController? c = _editor;
+        VmapEditSession? session = c?.Session;
+        VmapDocument? doc = c?.Document;
+        Engine.Simulation.CvarService? cv = Menu.MenuState.Cvars;
+
+        IReadOnlyList<VmapSelection>? sel = session?.Selection;
+        int selCount = sel?.Count ?? 0;
+        int brushCount = session?.SelectedBrushIds().Count ?? 0;
+        int faceCount = 0;
+        int patchCount = 0;
+        int entityCount = 0;
+        bool allEntitiesLights = false;
+        if (sel is not null && selCount > 0)
+        {
+            bool anyLight = false;
+            bool anyNonLightEntity = false;
+            for (int i = 0; i < selCount; i++)
+            {
+                VmapSelection s = sel[i];
+                switch (s.Kind)
+                {
+                    case VmapSelectionKind.Face:
+                        faceCount++;
+                        break;
+                    case VmapSelectionKind.Patch:
+                        patchCount++;
+                        break;
+                    case VmapSelectionKind.Entity:
+                        entityCount++;
+                        if (doc?.FindEntity(s.EntityId) is { } ent
+                            && ent.ClassName.StartsWith("light", StringComparison.OrdinalIgnoreCase))
+                            anyLight = true;
+                        else
+                            anyNonLightEntity = true;
+                        break;
+                }
+            }
+            allEntitiesLights = entityCount > 0 && anyLight && !anyNonLightEntity;
+        }
+
+        string selTitle = selCount > 0 && sel is not null
+            ? EditorCrosshairFormatter.FormatSelectionSummary(sel, id => DescribeEditorEntity(doc, id))
+            : string.Empty;
+
+        VmapPickResult hover = c?.Hover ?? default;
+        string hoverLabel = string.Empty;
+        if (hover.Hit && !hover.Selection.IsEmpty)
+        {
+            string? entLabel = hover.Selection.Kind == VmapSelectionKind.Entity
+                ? DescribeEditorEntity(doc, hover.Selection.EntityId)
+                : null;
+            hoverLabel = EditorCrosshairFormatter.FormatSelectionSubject(hover.Selection, entLabel);
+        }
+
+        var ctx = new EditorContextMenuContext
+        {
+            ActiveTool = c?.Tool ?? EditorTool.Select,
+            ActiveMode = c?.Mode ?? ToolMode.Object,
+            ClipKeep = c?.ClipKeep ?? ClipKeep.Back,
+
+            SelectionCount = selCount,
+            SelectedBrushCount = brushCount,
+            SelectedFaceCount = faceCount,
+            SelectedPatchCount = patchCount,
+            SelectedEntityCount = entityCount,
+            SelectionIsLight = allEntitiesLights,
+            SelectionTitle = selTitle,
+
+            HoverHit = hover.Hit,
+            HoverKind = hover.Selection.Kind,
+            HoverLabel = hoverLabel,
+
+            ClipboardHasContent = c is { Clipboard.IsEmpty: false },
+            ClipboardDescription = c is { Clipboard.IsEmpty: false } ? c.Clipboard.Describe() : string.Empty,
+            HasPickedShader = c?.HasPickedShader ?? false,
+            PickedShader = c?.PickedMaterial ?? string.Empty,
+
+            HiddenCount = c?.Visibility.ExplicitHiddenCount ?? 0,
+            HasRegion = c?.Visibility.HasRegion ?? false,
+
+            CanUndo = session?.CanUndo ?? false,
+            UndoLabel = session?.UndoLabel ?? string.Empty,
+            CanRedo = session?.CanRedo ?? false,
+            RedoLabel = session?.RedoLabel ?? string.Empty,
+            IsDirty = session?.IsDirty ?? false,
+
+            OrthoOpen = _editorOrtho is { IsOpen: true },
+            FlySpeed = LocalServerPlayer?.SpectatorSpeed ?? 1f,
+            GridDrawn = cv is null || CvarOr(cv, Vmap.EditorGrid.CvarEnabled, 1f) != 0f,
+            GridSize = cv is not null ? CvarOr(cv, Vmap.EditorGrid.CvarSize, 64f) : 64f,
+            GridSnapEnabled = cv is null || CvarOr(cv, Vmap.EditorGrid.CvarSnapEnabled, 1f) != 0f,
+            GridSnapSize = cv is not null ? CvarOr(cv, Vmap.EditorGrid.CvarSnapSize, 16f) : 16f,
+            GeometrySnapEnabled = cv is null || CvarOr(cv, Vmap.EditorController.CvarSnapEnabled, 1f) != 0f,
+            GeometrySnapRadius = cv is not null ? CvarOr(cv, Vmap.EditorController.CvarSnapRadius, 16f) : 16f,
+
+            ShowVertices = cv is not null && CvarOr(cv, Vmap.EditorController.CvarShowVertices, 0f) != 0f,
+            ShowCollision = cv is not null && CvarOr(cv, Vmap.EditorController.CvarShowCollision, 0f) != 0f,
+            ShowToolBrushes = cv is not null && CvarOr(cv, Vmap.EditorController.CvarShowToolBrushes, 0f) != 0f,
+            OverlayRange = cv is not null ? CvarOr(cv, Vmap.EditorController.CvarOverlayRange, 1024f) : 1024f,
+
+            LightingEnabled = cv is null || CvarOr(cv, Vmap.EditorLighting.CvarEnabled, 1f) != 0f,
+            BakeShadows = cv is null || CvarOr(cv, Vmap.EditorLighting.CvarBakeShadows, 1f) != 0f,
+            BakeBounce = cv is null || CvarOr(cv, Vmap.EditorLighting.CvarBakeBounce, 1f) != 0f,
+            BakeBounces = (int)MathF.Round(cv is not null ? CvarOr(cv, Vmap.EditorLighting.CvarBakeBounces, 8f) : 8f),
+            AmbientOcclusion = cv is null || CvarOr(cv, Vmap.EditorLighting.CvarSsao, 1f) != 0f,
+            ShowOriginalBsp = cv is not null && CvarOr(cv, Vmap.EditorLighting.CvarShowBsp, 0f) != 0f,
+            EntityOcclusion = cv is null || CvarOr(cv, Vmap.EditorController.CvarEntityOcclusion, 1f) != 0f,
+            BrowserThumbnails = cv is null || CvarOr(cv, Vmap.EditorController.CvarThumbnails, 1f) != 0f,
+        };
+
+        return EditorContextMenuModel.Build(in ctx);
+    }
+
+    private static string DescribeEditorEntity(VmapDocument? doc, int entityId)
+    {
+        if (doc?.FindEntity(entityId) is not { } e)
+            return $"Entity #{entityId}";
+        string targetName = e.Fields.TryGetValue("targetname", out string? t) && t.Length > 0
+            ? $" \"{t}\""
+            : string.Empty;
+        return string.IsNullOrEmpty(e.ClassName)
+            ? $"Entity #{entityId}{targetName}"
+            : $"{e.ClassName}{targetName}";
     }
 
     /// <summary>
@@ -10121,12 +10303,30 @@ public sealed partial class NetGame : Node3D
                     VortexArena.Common.Diagnostics.Log.Info("editor: clipboard is empty");
                     return;
                 }
+                if (!EditorTools.Supports(_editor.Tool, ToolMode.Paste))
+                    _editor.SetTool(EditorTool.Brush);
                 // Paste is a MODE, not an action: the ghost follows the crosshair and a left-click places it
                 // (§11.9). Entering the mode is all this command does.
                 _editor.SetMode(ToolMode.Paste);
                 VortexArena.Common.Diagnostics.Log.Info(
                     $"editor: placing {_editor.Clipboard.Describe()} — click to place, Esc to stop");
                 return;
+
+            case "duplicate":
+            {
+                int n = _editor.Clipboard.CopyFrom(session.Document, session.Selection);
+                if (n <= 0)
+                {
+                    VortexArena.Common.Diagnostics.Log.Info("editor: nothing to duplicate");
+                    return;
+                }
+                if (!EditorTools.Supports(_editor.Tool, ToolMode.Paste))
+                    _editor.SetTool(EditorTool.Brush);
+                _editor.SetMode(ToolMode.Paste);
+                VortexArena.Common.Diagnostics.Log.Info(
+                    $"editor: duplicating {_editor.Clipboard.Describe()} — click to place, Esc to stop");
+                return;
+            }
 
             case "delete":
                 if (_editor.DeleteSelection())
@@ -10143,7 +10343,7 @@ public sealed partial class NetGame : Node3D
 
             default:
                 VortexArena.Common.Diagnostics.Log.Help(
-                    "usage: editor_select deselect|copy|paste|delete|invert|all_shader");
+                    "usage: editor_select deselect|copy|paste|duplicate|delete|invert|all_shader");
                 return;
         }
     }
@@ -12758,11 +12958,12 @@ public sealed partial class NetGame : Node3D
     private bool UiOwnsCursor => _fullHud?.MapVote.Visible == true
                                  || MinigameMenuOpen || QuickMenuOpen || _radar is { Clickable: true }
                                  || (_editorOrtho?.IsOpen ?? false) || EditorMenuOpen || EditorDialogOpen
-                                 || (_editorHudShell?.PointerVisible ?? false);
+                                 || (_editorHudShell?.PointerVisible ?? false)
+                                 || (_editorHudShell?.IsAnyOverlayOpen ?? false);
 
-    /// <summary>True while the editor's context menu is up, so it takes the cursor like any other modal HUD UI.</summary>
+    /// <summary>True while the editor's cascading context menu is up, so it takes the cursor like any other modal HUD UI.</summary>
     private bool EditorMenuOpen
-        => _fullHud?.GetPanel<VortexArena.Game.Hud.EditorMenuPanel>() is { IsOpen: true };
+        => _editorHudShell is { ContextMenu.IsOpen: true };
 
     /// <summary>True while an editor dialog is up. Modal for the same reason: it owns the keyboard.</summary>
     private bool EditorDialogOpen

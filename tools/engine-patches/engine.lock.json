@@ -114,6 +114,11 @@
       "loudly, and never counts as verified.",
       "Emptying this object is the goal. Adding to it needs a reason that survives being read out loud."
     ],
+    "linux-dedicated-arm64": {
+      "reason": "The ARM64 Docker preview uses the official Linux Mono template, extracted in CI from Godot's SHA-256-verified export archive. The dedicated server has no renderer that needs the runtime texture-compression patches.",
+      "blocked_on": "Publish an ARM64 build of the patched engine and record its raw ELF in template.platforms if a dedicated server patch requires it.",
+      "exposure": "The release preview job checks the archive hash, ELF architecture, package contents and a native dedicated-server boot."
+    },
     "macos-client": {
       "reason": "The published macOS template asset is a raw Mach-O fat binary, and Godot's macOS exporter requires the macos.zip form (a zip with macos_template.app/ inside). Pointing the preset at the published asset does not fall back to stock - it aborts the export outright, which on a continue-on-error job means the macOS build vanishes from the release without failing it.",
       "blocked_on": "Republish the macOS template in macos.zip form: take the official Godot 4.6.3 mono macos.zip and swap macos_template.app/Contents/MacOS/godot_macos_release.universal for our lipo output, then re-pin filename/sha256/template_form here and set presets to ['macos-client'].",

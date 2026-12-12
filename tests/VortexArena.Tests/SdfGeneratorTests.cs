@@ -195,4 +195,124 @@ public class SdfGeneratorTests
         // First 8 bytes → 16 hex chars: 00 01 02 03 04 05 06 07.
         Assert.Equal("dance-0001020304050607.psdf", name);
     }
+
+    [Fact]
+    public void Generate_ConvexWedgeAndBox_Matches_Exact_SignedDistance()
+    {
+        // Build a non-AABB convex wedge (triangular prism): x in [0, 128], y in [0, 128], z in [0, 128 - x].
+        Vector3 nSlope = Vector3.Normalize(new Vector3(1, 0, 1));
+        float dSlope = Vector3.Dot(nSlope, new Vector3(128, 0, 0));
+        var wedgeSides = new[]
+        {
+            new BrushPlane(new Vector3(-1, 0, 0), 0f),
+            new BrushPlane(new Vector3(0, -1, 0), 0f),
+            new BrushPlane(new Vector3(0, 1, 0), 128f),
+            new BrushPlane(new Vector3(0, 0, -1), 0f),
+            new BrushPlane(nSlope, dSlope),
+        };
+        var wedgePts = new[]
+        {
+            new Vector3(0, 0, 0), new Vector3(128, 0, 0), new Vector3(0, 0, 128),
+            new Vector3(0, 128, 0), new Vector3(128, 128, 0), new Vector3(0, 128, 128),
+        };
+        var wedge = new Brush(wedgeSides, wedgePts, Array.Empty<Vector3>(), SuperContents.Solid);
+
+        // Plus an overlapping AABB pillar.
+        var pillar = Brush.FromBox(new Vector3(112, 32, 0), new Vector3(176, 96, 128), SuperContents.Solid);
+
+        var world = new CollisionWorld();
+        world.AddBrush(wedge);
+        world.AddBrush(pillar);
+        world.BuildGrid();
+
+        SdfGenParams prms = SmallParams();
+        SdfField field = new SdfGenerator(prms).Generate(world, maxDegreeOfParallelism: 1);
+        Assert.NotEmpty(field.Chunks);
+
+        // Deep inside wedge: (24, 64, 24) has plane dists: -24, -64, -64, -24, (48-128)/sqrt(2)=-56.57 -> max=-24.
+        // After dilate (0.5*16 = 8): -32.
+        Assert.True(TrySample(field, new Vector3(24, 64, 24), out float insideWedge));
+        Assert.InRange(insideWedge, -32.1f, -31.9f);
+
+        // Outside the sloped face: voxel center (88, 64, 88) -> slope dist = (88+88-128)/sqrt(2) = 48/sqrt(2) ≈ 33.941.
+        // Distance to pillar [112..176] is 112-88 = 24 (closer!). After dilate 8 -> 16.
+        Assert.True(TrySample(field, new Vector3(88, 64, 88), out float nearPillar));
+        Assert.InRange(nearPillar, 15.9f, 16.1f);
+
+        // Outside the sloped face far from pillar: voxel center (88, 8, 88).
+        // Dist to slope = 48/sqrt(2) ≈ 33.941; dist to pillar (112,32,88) = sqrt(24^2+24^2) = 33.941.
+        // After dilate 8 -> ~25.941.
+        Assert.True(TrySample(field, new Vector3(88, 8, 88), out float nearSlope));
+        Assert.InRange(nearSlope, 25.8f, 26.1f);
+
+        // Far empty tile (beyond band=64): returns band - dilate = 56.
+        Assert.True(TrySample(field, new Vector3(248, 248, 248), out float far));
+        Assert.InRange(far, 55.9f, 56.1f);
+    }
+
+    [Fact]
+    public void Generate_RuntimeMaxDegreeOfParallelism_IsBounded_And_MatchesSerialOutput()
+    {
+        Assert.InRange(SdfGenerator.RuntimeMaxDegreeOfParallelism, 1, 2);
+
+        var world = new CollisionWorld();
+        world.AddBrush(Brush.FromBox(new Vector3(0, 0, 0), new Vector3(600, 600, 64), SuperContents.Solid));
+        world.AddBrush(Brush.FromBox(new Vector3(300, 300, 64), new Vector3(420, 420, 300), SuperContents.Solid));
+        world.BuildGrid();
+
+        SdfGenParams prms = SmallParams();
+        SdfField serial = new SdfGenerator(prms).Generate(world, maxDegreeOfParallelism: 1);
+        SdfField bounded = new SdfGenerator(prms).Generate(world, maxDegreeOfParallelism: 2);
+
+        Assert.Equal(serial.Chunks.Count, bounded.Chunks.Count);
+        for (int i = 0; i < serial.Chunks.Count; i++)
+        {
+            Assert.Equal(serial.Chunks[i].Cx, bounded.Chunks[i].Cx);
+            Assert.Equal(serial.Chunks[i].Cy, bounded.Chunks[i].Cy);
+            Assert.Equal(serial.Chunks[i].Cz, bounded.Chunks[i].Cz);
+            Assert.Equal(serial.Chunks[i].Distances, bounded.Chunks[i].Distances);
+        }
+    }
+
+    [Fact]
+    public void Generate_Honors_CancellationToken()
+    {
+        CollisionWorld world = BoxWorld(new Vector3(0, 0, 0), new Vector3(128, 128, 128));
+        using var cts = new System.Threading.CancellationTokenSource();
+        cts.Cancel();
+
+        Assert.ThrowsAny<OperationCanceledException>(() =>
+            new SdfGenerator(SmallParams()).Generate(world, ct: cts.Token, maxDegreeOfParallelism: 1));
+    }
+
+    [Fact]
+    public void SdfCollisionService_AddsNodesToTree_BeforeSettingGlobalPosition()
+    {
+        // Regression pin for issue #46: setting GlobalPosition in the object initializer before AddChild
+        // emitted Godot `!is_inside_tree()` errors on every generated chunk and debug box.
+        string repoRoot = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", ".."));
+        string svcPath = Path.Combine(repoRoot, "game", "client", "particles", "SdfCollisionService.cs");
+        string src = File.ReadAllText(svcPath);
+
+        int addChunkIdx = src.IndexOf("private void AddChunkNode(", StringComparison.Ordinal);
+        int addDebugIdx = src.IndexOf("private MeshInstance3D AddDebugBox(", StringComparison.Ordinal);
+        Assert.True(addChunkIdx > 0 && addDebugIdx > addChunkIdx);
+
+        string addChunkBody = src.Substring(addChunkIdx, addDebugIdx - addChunkIdx);
+        int chunkAddChild = addChunkBody.IndexOf("AddChild(node);", StringComparison.Ordinal);
+        int chunkGlobalPos = addChunkBody.IndexOf("GlobalPosition", StringComparison.Ordinal);
+        Assert.True(chunkAddChild > 0 && chunkGlobalPos > chunkAddChild,
+            "AddChunkNode must call AddChild(node) before setting GlobalPosition");
+
+        string addDebugBody = src.Substring(addDebugIdx, src.IndexOf("private void FinishBuild(", StringComparison.Ordinal) - addDebugIdx);
+        int debugAddChild = addDebugBody.IndexOf("AddChild(mi);", StringComparison.Ordinal);
+        int debugGlobalPos = addDebugBody.IndexOf("GlobalPosition", StringComparison.Ordinal);
+        Assert.True(debugAddChild > 0 && debugGlobalPos > debugAddChild,
+            "AddDebugBox must call AddChild(mi) before setting GlobalPosition");
+
+        // Also ensure StartAsyncGeneration does not run unbounded Task.Run or drop GridMins from the cached field.
+        Assert.Contains("SdfGenerator.RuntimeMaxDegreeOfParallelism", src);
+        Assert.Contains("ThreadPriority.BelowNormal", src);
+        Assert.Contains("WriteUserCache(cacheVpath, generatedField);", src);
+    }
 }

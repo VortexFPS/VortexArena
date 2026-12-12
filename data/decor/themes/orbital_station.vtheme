@@ -1,0 +1,683 @@
+// vtheme 1
+theme "orbital_station" {
+  display_name "Orbital Station"
+  version 1
+  category SciFi
+  asset_source ShippedOnly
+  description "High-orbit aerospace habitat of bright ceramic-white hull plating, brushed titanium deck plates, pressurized airlock bulkheads, solar-panel accents, and open starfield viewports."
+  tags "scifi" "space" "orbital" "station" "white" "sterile" "aerospace" "stars"
+
+  gameplay_keep {
+    keep_collision true
+    keep_items true
+    keep_custom_textures false
+    keep_custom_lights false
+  }
+
+  materials {
+    role Floor {
+      base_texture "textures/facility114x/floor/floor02"
+      tex_scale 1
+      grade {
+        tint 1.06 1.1 1.16
+        hue_shift 0
+        saturation 0.72
+        contrast 1.04
+        brightness 1.12
+      }
+      layer {
+        texture "textures/exx/floor/floor_panel01"
+        channel Wear
+        blend Vertex
+        strength 0.2
+        contrast 1.2
+        scale 1.5
+        height_min 0
+        height_max 0
+        grade {
+          tint 0.96 1 1.08
+          hue_shift 0
+          saturation 0.65
+          contrast 1.08
+          brightness 1.02
+        }
+      }
+    }
+    role FloorTrim {
+      base_texture "textures/facility114x/trim/trim02"
+      tex_scale 1
+      grade {
+        tint 1.02 1.08 1.16
+        hue_shift 0
+        saturation 0.8
+        contrast 1.08
+        brightness 1.08
+      }
+    }
+    role WallLower {
+      base_texture "textures/facility114x/wall/corridor03"
+      tex_scale 1
+      grade {
+        tint 1.04 1.08 1.14
+        hue_shift 0
+        saturation 0.74
+        contrast 1.06
+        brightness 1.1
+      }
+      layer {
+        texture "textures/trak6x/base/base_base1b_dirty"
+        channel Grime
+        blend Vertex
+        strength 0.16
+        contrast 1.2
+        scale 1.5
+        height_min 0
+        height_max 44
+        grade {
+          tint 0.86 0.9 0.96
+          hue_shift 0
+          saturation 0.55
+          contrast 1.08
+          brightness 0.94
+        }
+      }
+    }
+    role WallMain {
+      base_texture "textures/facility114x/wall/corridor00"
+      tex_scale 1
+      grade {
+        tint 1.1 1.14 1.2
+        hue_shift 0
+        saturation 0.7
+        contrast 1.04
+        brightness 1.14
+      }
+      layer {
+        texture "textures/exx/base/base_metal02"
+        channel Wear
+        blend Vertex
+        strength 0.16
+        contrast 1.2
+        scale 1.5
+        height_min 0
+        height_max 0
+        grade {
+          tint 0.96 1 1.08
+          hue_shift 0
+          saturation 0.65
+          contrast 1.08
+          brightness 1.02
+        }
+      }
+      layer {
+        texture "textures/decals/scorch01"
+        channel Soot
+        blend Multiply
+        strength 0.14
+        contrast 1.25
+        scale 1.5
+        height_min 16
+        height_max 160
+        grade {
+          tint 0.76 0.78 0.84
+          hue_shift 0
+          saturation 0.45
+          contrast 1.12
+          brightness 0.88
+        }
+      }
+    }
+    role WallUpper {
+      base_texture "textures/facility114x/wall/corridor04"
+      tex_scale 1
+      grade {
+        tint 1.08 1.12 1.18
+        hue_shift 0
+        saturation 0.72
+        contrast 1.05
+        brightness 1.12
+      }
+    }
+    role Ceiling {
+      base_texture "textures/facility114x/ceiling/ceiling01"
+      tex_scale 1
+      grade {
+        tint 1.08 1.12 1.18
+        hue_shift 0
+        saturation 0.7
+        contrast 1.04
+        brightness 1.12
+      }
+    }
+    role Pillar {
+      base_texture "textures/phillipk2x/panels/pk02_panels01a"
+      tex_scale 1
+      grade {
+        tint 1.04 1.1 1.16
+        hue_shift 0
+        saturation 0.75
+        contrast 1.08
+        brightness 1.1
+      }
+    }
+    role Arch {
+      base_texture "textures/facility114x/base/base"
+      tex_scale 1
+      grade {
+        tint 1.08 1.12 1.18
+        hue_shift 0
+        saturation 0.72
+        contrast 1.06
+        brightness 1.12
+      }
+    }
+    role StairTread {
+      base_texture "textures/metaltechx/detail/grate"
+      tex_scale 1.15
+      grade {
+        tint 1 1.06 1.14
+        hue_shift 0
+        saturation 0.75
+        contrast 1.1
+        brightness 1.06
+      }
+    }
+    role StairRiser {
+      base_texture "textures/facility114x/trim/trim01b"
+      tex_scale 1
+      grade {
+        tint 0.96 1.08 1.2
+        hue_shift 0
+        saturation 0.95
+        contrast 1.08
+        brightness 1.08
+      }
+    }
+    role Ramp {
+      base_texture "textures/facility114x/floor/floor00"
+      tex_scale 1
+      grade {
+        tint 1.06 1.1 1.16
+        hue_shift 0
+        saturation 0.74
+        contrast 1.06
+        brightness 1.1
+      }
+    }
+    role DoorFrame {
+      base_texture "textures/facility114x/misc/door01"
+      tex_scale 1
+      grade {
+        tint 1.06 1.12 1.18
+        hue_shift 0
+        saturation 0.78
+        contrast 1.08
+        brightness 1.1
+      }
+    }
+    role WindowFrame {
+      base_texture "textures/solarpanel/solarmetal"
+      tex_scale 1
+      grade {
+        tint 1 1.06 1.14
+        hue_shift 0
+        saturation 0.78
+        contrast 1.1
+        brightness 1.06
+      }
+    }
+    role WindowGlass {
+      base_texture "textures/glassx/base/hexglass"
+      tex_scale 1
+      grade {
+        tint 0.86 1.12 1.3
+        hue_shift 0
+        saturation 1.15
+        contrast 1.04
+        brightness 1.12
+      }
+    }
+    role Trim {
+      base_texture "textures/facility114x/trim/trim00"
+      tex_scale 1
+      grade {
+        tint 1.06 1.1 1.18
+        hue_shift 0
+        saturation 0.76
+        contrast 1.08
+        brightness 1.1
+      }
+    }
+    role MetalAccent {
+      base_texture "textures/solarpanel/panels"
+      tex_scale 1
+      grade {
+        tint 0.88 1.02 1.22
+        hue_shift 0
+        saturation 1.1
+        contrast 1.12
+        brightness 1.04
+      }
+    }
+    role Detail {
+      base_texture "textures/screens/screen_door0"
+      tex_scale 1
+      grade {
+        tint 0.92 1.08 1.24
+        hue_shift 0
+        saturation 1.15
+        contrast 1.1
+        brightness 1.08
+      }
+    }
+  }
+
+  variant "operational" {
+    display_name "Operational"
+    grade {
+      tint 1.02 1.04 1.06
+      hue_shift 0
+      saturation 0.96
+      contrast 1.02
+      brightness 1.06
+    }
+    dirt_bias 0.2
+    wear_bias 0.25
+    greenery_bias 0.05
+    light_warmth -0.2
+    brightness 1.12
+    sun_color 1 1.02 1.08
+    sun_direction 0.55 -0.28 0.79
+    ambient_color 0.16 0.19 0.24
+    fog_color 0.06 0.09 0.14
+    fog_density 0.00018
+    sky "textures/skies/extragalactic_planets"
+  }
+
+  variant "decompressed" {
+    display_name "Decompressed"
+    grade {
+      tint 0.78 0.88 1.04
+      hue_shift -8
+      saturation 0.72
+      contrast 1.18
+      brightness 0.86
+    }
+    dirt_bias 1.8
+    wear_bias 2.1
+    greenery_bias 0
+    light_warmth -0.65
+    brightness 0.84
+    sun_color 0.76 0.9 1.14
+    sun_direction -0.48 0.36 0.8
+    ambient_color 0.06 0.09 0.14
+    fog_color 0.05 0.08 0.14
+    fog_density 0.00045
+    sky "textures/skies/extragalactic_asteroids"
+    overrides {
+      role WallMain {
+        base_texture "textures/facility114invx/wall/corridor02inv"
+        tex_scale 1
+        grade {
+          tint 0.82 0.92 1.08
+          hue_shift -4
+          saturation 0.8
+          contrast 1.18
+          brightness 0.9
+        }
+        layer {
+          texture "textures/terrain01x/ground/ice01"
+          channel Frost
+          blend Vertex
+          strength 0.44
+          contrast 1.3
+          scale 1.5
+          height_min 0
+          height_max 128
+          grade {
+            tint 0.88 1.04 1.24
+            hue_shift 0
+            saturation 0.9
+            contrast 1.08
+            brightness 1.1
+          }
+        }
+        layer {
+          texture "textures/decals/scorch02"
+          channel Soot
+          blend Multiply
+          strength 0.46
+          contrast 1.3
+          scale 1.4
+          height_min 0
+          height_max 192
+          grade {
+            tint 0.64 0.66 0.72
+            hue_shift 0
+            saturation 0.5
+            contrast 1.18
+            brightness 0.8
+          }
+        }
+      }
+    }
+  }
+
+  variant "red_alert" {
+    display_name "Red Alert"
+    grade {
+      tint 1.24 0.76 0.72
+      hue_shift -4
+      saturation 1.22
+      contrast 1.14
+      brightness 0.94
+    }
+    dirt_bias 0.45
+    wear_bias 0.5
+    greenery_bias 0
+    light_warmth 0.75
+    brightness 0.96
+    sun_color 1.26 0.42 0.32
+    sun_direction 0.5 -0.3 0.81
+    ambient_color 0.16 0.06 0.06
+    fog_color 0.14 0.04 0.04
+    fog_density 0.0005
+    sky "textures/skies/exosystem2"
+    overrides {
+      role WallMain {
+        base_texture "textures/facility114x/wall/corridor00r"
+        tex_scale 1
+        grade {
+          tint 1.12 0.88 0.84
+          hue_shift 0
+          saturation 1.18
+          contrast 1.1
+          brightness 1.02
+        }
+      }
+      role Ceiling {
+        base_texture "textures/facility114x/ceiling/ceiling00r"
+        tex_scale 1
+        grade {
+          tint 1.12 0.86 0.82
+          hue_shift 0
+          saturation 1.16
+          contrast 1.1
+          brightness 1
+        }
+      }
+    }
+  }
+
+  kit {
+    rule "orb_skirting" {
+      kind Sweep
+      target WallFoot
+      profile "skirting_bevel"
+      material_role FloorTrim
+      secondary_role Trim
+      relief_depth 5
+      width 14
+      height 12
+      spacing 0
+      min_span 32
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Clean pressurized hull skirting seals deck-to-wall joints."
+    }
+    rule "orb_upper_strip" {
+      kind Sweep
+      target WallHead
+      profile "trim_strip"
+      material_role Trim
+      secondary_role MetalAccent
+      relief_depth 8
+      width 16
+      height 14
+      spacing 0
+      min_span 48
+      max_span 0
+      min_height 96
+      density_weight 1
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Aerospace fascia band lines upper orbital module seams."
+    }
+    rule "orb_cables" {
+      kind Sweep
+      target CeilingRib
+      profile "cable_bundle"
+      material_role MetalAccent
+      secondary_role Detail
+      relief_depth 10
+      width 12
+      height 10
+      spacing 0
+      min_span 64
+      max_span 0
+      min_height 112
+      density_weight 0.8
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Neat bundled life-support conduits trace high station bulkheads."
+    }
+    rule "orb_stair_rail" {
+      kind Sweep
+      target StairEdge
+      profile "rail_bar"
+      material_role Trim
+      secondary_role MetalAccent
+      relief_depth 4
+      width 6
+      height 28
+      spacing 0
+      min_span 48
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.9
+      soft false
+      emits_light false
+      reason "Zero-g handhold rail edges orbital stair flights."
+    }
+    rule "orb_airlock_frame" {
+      kind Module
+      target Doorway
+      profile "tech_bulkhead_frame"
+      material_role DoorFrame
+      secondary_role MetalAccent
+      relief_depth 7
+      width 96
+      height 128
+      spacing 0
+      min_span 48
+      max_span 320
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.85
+      soft false
+      emits_light false
+      reason "Pressurized octagonal airlock collar frames station doorways cleanly."
+    }
+    rule "orb_viewport_mullions" {
+      kind Module
+      target Window
+      profile "window_mullions"
+      material_role WindowFrame
+      secondary_role WindowGlass
+      relief_depth 6
+      width 96
+      height 96
+      spacing 0
+      min_span 48
+      max_span 320
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.9
+      soft false
+      emits_light false
+      reason "Reinforced titanium viewport struts frame deep-space observation windows."
+    }
+    rule "orb_pillar_brace" {
+      kind Module
+      target Pillar
+      profile "pillar_tech_brace"
+      material_role Trim
+      secondary_role Pillar
+      relief_depth 6
+      width 48
+      height 192
+      spacing 0
+      min_span 24
+      max_span 192
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Machined aerospace collar rings lock orbital deck stanchions."
+    }
+    rule "orb_ceiling_girder" {
+      kind Module
+      target CeilingRib
+      profile "ceiling_girder"
+      material_role Trim
+      secondary_role Ceiling
+      relief_depth 14
+      width 192
+      height 22
+      spacing 192
+      min_span 128
+      max_span 0
+      min_height 128
+      density_weight 0.9
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Lightweight hull stiffener ribs span wide orbital atrium ceilings."
+    }
+    rule "orb_wall_lamp" {
+      kind LightFixture
+      target WallBay
+      profile "wall_lamp_tech"
+      material_role Trim
+      secondary_role Detail
+      relief_depth 5
+      width 14
+      height 28
+      spacing 192
+      min_span 96
+      max_span 0
+      min_height 88
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.75
+      soft false
+      emits_light true
+      light_color 0.9 0.98 1.12
+      light_intensity 1.5
+      light_radius 340
+      reason "Clinical LED strip sconces flood sterile white corridors with crisp light."
+    }
+    rule "orb_pendant" {
+      kind LightFixture
+      target CeilingCenter
+      profile "ceiling_pendant"
+      material_role Trim
+      secondary_role Detail
+      relief_depth 12
+      width 22
+      height 28
+      spacing 256
+      min_span 128
+      max_span 0
+      min_height 144
+      density_weight 0.85
+      dial Detail
+      dial_sensitivity 0.8
+      soft true
+      emits_light true
+      light_color 0.94 1 1.1
+      light_intensity 1.6
+      light_radius 380
+      reason "Suspended orbital ring lamp lights central flight-deck spaces."
+    }
+    rule "orb_console" {
+      kind Prop
+      target Alcove
+      profile "console_panel"
+      material_role Detail
+      secondary_role MetalAccent
+      relief_depth 16
+      width 36
+      height 44
+      spacing 0
+      min_span 64
+      max_span 192
+      min_height 0
+      density_weight 0.85
+      dial Clutter
+      dial_sensitivity 1.1
+      soft false
+      emits_light true
+      light_color 0.45 0.88 1.22
+      light_intensity 0.65
+      light_radius 150
+      reason "Telemetry flight console fits neatly into side alcoves."
+    }
+    rule "orb_vent" {
+      kind Prop
+      target WallBay
+      profile "vent_grate"
+      material_role Trim
+      secondary_role MetalAccent
+      relief_depth 4
+      width 32
+      height 24
+      spacing 256
+      min_span 96
+      max_span 0
+      min_height 24
+      density_weight 0.8
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Recessed O2 scrubber louver breaks up large hull wall panels."
+    }
+    rule "orb_crate" {
+      kind Prop
+      target FloorMargin
+      profile "crate_box"
+      material_role Trim
+      secondary_role MetalAccent
+      relief_depth 26
+      width 30
+      height 30
+      spacing 288
+      min_span 112
+      max_span 0
+      min_height 0
+      density_weight 0.5
+      dial Clutter
+      dial_sensitivity 1.15
+      soft false
+      emits_light false
+      reason "Pressurized cargo container sits out of traffic along deck edges."
+    }
+  }
+}

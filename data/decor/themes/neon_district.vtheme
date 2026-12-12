@@ -1,0 +1,730 @@
+// vtheme 1
+theme "neon_district" {
+  display_name "Neon District"
+  version 1
+  category Cyber
+  asset_source ShippedOnly
+  description "Cyberpunk midnight street-arena of rain-slick charcoal concrete, wet asphalt, electric cyan and hot-magenta neon strip signage, terminals, and overhead cable runs."
+  tags "cyberpunk" "neon" "rain" "city" "urban" "dark" "scifi" "magenta" "cyan"
+
+  gameplay_keep {
+    keep_collision true
+    keep_items true
+    keep_custom_textures false
+    keep_custom_lights false
+  }
+
+  materials {
+    role Floor {
+      base_texture "textures/narmorx/floor/asphalt01"
+      tex_scale 1
+      grade {
+        tint 0.58 0.64 0.82
+        hue_shift -6
+        saturation 1.08
+        contrast 1.24
+        brightness 0.8
+      }
+      layer {
+        texture "textures/liquids_water/water0"
+        channel Damp
+        blend Vertex
+        strength 0.58
+        contrast 1.25
+        scale 1.5
+        height_min 0
+        height_max 0
+        grade {
+          tint 0.52 0.92 1.28
+          hue_shift 0
+          saturation 1.3
+          contrast 1.18
+          brightness 0.96
+        }
+      }
+      layer {
+        texture "textures/ex2x/light/light_beam_blue"
+        channel Emissive
+        blend Add
+        strength 0.24
+        contrast 1.4
+        scale 1.8
+        height_min 0
+        height_max 0
+        grade {
+          tint 0.36 0.96 1.4
+          hue_shift 0
+          saturation 1.4
+          contrast 1.15
+          brightness 0.94
+        }
+      }
+    }
+    role FloorTrim {
+      base_texture "textures/techpanelx/trim/trim_section1b"
+      tex_scale 1
+      grade {
+        tint 0.56 1.02 1.36
+        hue_shift -6
+        saturation 1.35
+        contrast 1.18
+        brightness 1.02
+      }
+    }
+    role WallLower {
+      base_texture "textures/narmorx/base/concrete04"
+      tex_scale 1
+      grade {
+        tint 0.56 0.6 0.76
+        hue_shift -4
+        saturation 0.96
+        contrast 1.22
+        brightness 0.8
+      }
+      layer {
+        texture "textures/terrain01x/ground/mud02"
+        channel Grime
+        blend Vertex
+        strength 0.44
+        contrast 1.3
+        scale 1.6
+        height_min 0
+        height_max 48
+        grade {
+          tint 0.48 0.5 0.62
+          hue_shift 0
+          saturation 0.75
+          contrast 1.18
+          brightness 0.74
+        }
+      }
+      layer {
+        texture "textures/liquids_water/water0"
+        channel Damp
+        blend Vertex
+        strength 0.36
+        contrast 1.25
+        scale 1.5
+        height_min 0
+        height_max 72
+        grade {
+          tint 0.54 0.86 1.18
+          hue_shift 0
+          saturation 1.2
+          contrast 1.15
+          brightness 0.88
+        }
+      }
+    }
+    role WallMain {
+      base_texture "textures/narmorx/base/concrete02"
+      tex_scale 1
+      grade {
+        tint 0.6 0.64 0.8
+        hue_shift -4
+        saturation 0.98
+        contrast 1.22
+        brightness 0.82
+      }
+      layer {
+        texture "textures/ex2x/light/light_beam_red"
+        channel Emissive
+        blend Add
+        strength 0.26
+        contrast 1.45
+        scale 1.6
+        height_min 64
+        height_max 176
+        grade {
+          tint 1.4 0.36 1.12
+          hue_shift 0
+          saturation 1.45
+          contrast 1.16
+          brightness 1.02
+        }
+      }
+      layer {
+        texture "textures/terrain01x/ground/mud01"
+        channel Grime
+        blend Vertex
+        strength 0.3
+        contrast 1.3
+        scale 1.5
+        height_min 0
+        height_max 72
+        grade {
+          tint 0.5 0.52 0.64
+          hue_shift 0
+          saturation 0.75
+          contrast 1.16
+          brightness 0.76
+        }
+      }
+    }
+    role WallUpper {
+      base_texture "textures/exx/wall/wall_crete02"
+      tex_scale 1
+      grade {
+        tint 0.56 0.62 0.78
+        hue_shift -4
+        saturation 0.94
+        contrast 1.22
+        brightness 0.78
+      }
+      layer {
+        texture "textures/ex2x/light/light_beam_blue"
+        channel Emissive
+        blend Add
+        strength 0.24
+        contrast 1.4
+        scale 1.6
+        height_min 112
+        height_max 272
+        grade {
+          tint 0.36 1.04 1.42
+          hue_shift 0
+          saturation 1.4
+          contrast 1.15
+          brightness 0.98
+        }
+      }
+    }
+    role Ceiling {
+      base_texture "textures/facility114invx/ceiling/ceiling00inv"
+      tex_scale 1
+      grade {
+        tint 0.56 0.62 0.78
+        hue_shift -4
+        saturation 0.96
+        contrast 1.2
+        brightness 0.78
+      }
+    }
+    role Pillar {
+      base_texture "textures/exx/wall/wall_crete01"
+      tex_scale 1
+      grade {
+        tint 0.58 0.64 0.8
+        hue_shift -4
+        saturation 0.96
+        contrast 1.22
+        brightness 0.8
+      }
+      layer {
+        texture "textures/liquids_water/water0"
+        channel Damp
+        blend Vertex
+        strength 0.34
+        contrast 1.25
+        scale 1.5
+        height_min 0
+        height_max 96
+        grade {
+          tint 0.58 0.88 1.18
+          hue_shift 0
+          saturation 1.15
+          contrast 1.14
+          brightness 0.88
+        }
+      }
+    }
+    role Arch {
+      base_texture "textures/facility114invx/trim/trim01inv"
+      tex_scale 1
+      grade {
+        tint 0.64 0.72 0.92
+        hue_shift -4
+        saturation 1.08
+        contrast 1.2
+        brightness 0.86
+      }
+    }
+    role StairTread {
+      base_texture "textures/exx/floor/floor_grate04"
+      tex_scale 1.1
+      grade {
+        tint 0.6 0.68 0.84
+        hue_shift -4
+        saturation 1
+        contrast 1.2
+        brightness 0.84
+      }
+    }
+    role StairRiser {
+      base_texture "textures/ex2x/light/light_beam_blue"
+      tex_scale 1
+      grade {
+        tint 0.42 1.02 1.38
+        hue_shift 0
+        saturation 1.38
+        contrast 1.16
+        brightness 1.02
+      }
+    }
+    role Ramp {
+      base_texture "textures/narmorx/floor/pavement"
+      tex_scale 1
+      grade {
+        tint 0.58 0.64 0.8
+        hue_shift -4
+        saturation 0.98
+        contrast 1.22
+        brightness 0.82
+      }
+      layer {
+        texture "textures/liquids_water/water0"
+        channel Damp
+        blend Vertex
+        strength 0.48
+        contrast 1.25
+        scale 1.5
+        height_min 0
+        height_max 0
+        grade {
+          tint 0.56 0.88 1.22
+          hue_shift 0
+          saturation 1.22
+          contrast 1.15
+          brightness 0.92
+        }
+      }
+    }
+    role DoorFrame {
+      base_texture "textures/facility114invx/misc/door01inv"
+      tex_scale 1
+      grade {
+        tint 0.62 0.72 0.92
+        hue_shift -4
+        saturation 1.1
+        contrast 1.2
+        brightness 0.88
+      }
+    }
+    role WindowFrame {
+      base_texture "textures/facility114invx/trim/trim00inv"
+      tex_scale 1
+      grade {
+        tint 0.58 0.68 0.86
+        hue_shift -4
+        saturation 1.05
+        contrast 1.2
+        brightness 0.84
+      }
+    }
+    role WindowGlass {
+      base_texture "textures/glassx/base/hexglass"
+      tex_scale 1
+      grade {
+        tint 1.28 0.44 1.18
+        hue_shift 0
+        saturation 1.45
+        contrast 1.14
+        brightness 1.06
+      }
+    }
+    role Trim {
+      base_texture "textures/facility114invx/trim/trim01inv"
+      tex_scale 1
+      grade {
+        tint 0.64 0.78 1
+        hue_shift -4
+        saturation 1.15
+        contrast 1.2
+        brightness 0.88
+      }
+    }
+    role MetalAccent {
+      base_texture "textures/techpanelx/panel/panel_tech2b"
+      tex_scale 1
+      grade {
+        tint 0.48 1.04 1.38
+        hue_shift -4
+        saturation 1.36
+        contrast 1.18
+        brightness 1
+      }
+    }
+    role Detail {
+      base_texture "textures/screens/screen_airlock0"
+      tex_scale 1
+      grade {
+        tint 1.32 0.48 1.16
+        hue_shift 0
+        saturation 1.42
+        contrast 1.16
+        brightness 1.12
+      }
+    }
+  }
+
+  variant "rain" {
+    display_name "Rain"
+    grade {
+      tint 0.88 0.94 1.08
+      hue_shift -4
+      saturation 1.12
+      contrast 1.1
+      brightness 0.94
+    }
+    dirt_bias 1.35
+    wear_bias 1
+    greenery_bias 0.1
+    light_warmth -0.55
+    brightness 0.94
+    sun_color 0.38 0.7 1.12
+    sun_direction -0.45 0.35 0.82
+    ambient_color 0.06 0.09 0.16
+    fog_color 0.05 0.08 0.15
+    fog_density 0.0008
+    sky "textures/skies/purple_nebulae"
+  }
+
+  variant "arcade" {
+    display_name "Arcade"
+    grade {
+      tint 1.06 0.92 1.14
+      hue_shift 8
+      saturation 1.35
+      contrast 1.12
+      brightness 1.04
+    }
+    dirt_bias 0.8
+    wear_bias 0.75
+    greenery_bias 0.05
+    light_warmth -0.1
+    brightness 1.06
+    sun_color 1.12 0.48 1.16
+    sun_direction 0.42 -0.38 0.82
+    ambient_color 0.11 0.08 0.16
+    fog_color 0.1 0.06 0.16
+    fog_density 0.0006
+    sky "textures/skies/extragalactic_nebulae"
+    overrides {
+      role Detail {
+        base_texture "textures/phillipk2x/computer/pk02_computer01c"
+        tex_scale 1
+        grade {
+          tint 1.38 0.46 1.24
+          hue_shift 0
+          saturation 1.48
+          contrast 1.16
+          brightness 1.16
+        }
+      }
+    }
+  }
+
+  variant "blackout" {
+    display_name "Blackout"
+    grade {
+      tint 0.78 0.72 0.76
+      hue_shift 12
+      saturation 0.72
+      contrast 1.22
+      brightness 0.78
+    }
+    dirt_bias 1.75
+    wear_bias 1.4
+    greenery_bias 0.2
+    light_warmth 0.25
+    brightness 0.76
+    sun_color 0.76 0.34 0.28
+    sun_direction 0.5 -0.32 0.8
+    ambient_color 0.05 0.04 0.06
+    fog_color 0.07 0.05 0.06
+    fog_density 0.00105
+    sky "textures/skies/polluted_earth"
+  }
+
+  kit {
+    rule "neo_skirting" {
+      kind Sweep
+      target WallFoot
+      profile "skirting_bevel"
+      material_role FloorTrim
+      secondary_role WallLower
+      relief_depth 5
+      width 14
+      height 14
+      spacing 0
+      min_span 32
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Dark curb trim with glowing seam grounds brutalist street walls."
+    }
+    rule "neo_cables" {
+      kind Sweep
+      target WallHead
+      profile "cable_bundle"
+      material_role MetalAccent
+      secondary_role Trim
+      relief_depth 12
+      width 16
+      height 14
+      spacing 0
+      min_span 64
+      max_span 0
+      min_height 104
+      density_weight 1
+      dial Detail
+      dial_sensitivity 1.15
+      soft false
+      emits_light false
+      reason "Tangled overhead data and power cable bundles drape cyberpunk alley roofs."
+    }
+    rule "neo_corner_pipe" {
+      kind Sweep
+      target CornerEdge
+      profile "pipe_single"
+      material_role Trim
+      secondary_role MetalAccent
+      relief_depth 6
+      width 10
+      height 10
+      spacing 0
+      min_span 64
+      max_span 0
+      min_height 0
+      density_weight 0.85
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Rain drainpipes run down dark concrete street corners."
+    }
+    rule "neo_stair_rail" {
+      kind Sweep
+      target StairEdge
+      profile "rail_bar"
+      material_role MetalAccent
+      secondary_role FloorTrim
+      relief_depth 5
+      width 8
+      height 28
+      spacing 0
+      min_span 48
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.9
+      soft false
+      emits_light false
+      reason "Lit steel transit handrail frames wet urban stairways."
+    }
+    rule "neo_door_frame" {
+      kind Module
+      target Doorway
+      profile "industrial_frame"
+      material_role DoorFrame
+      secondary_role MetalAccent
+      relief_depth 7
+      width 96
+      height 128
+      spacing 0
+      min_span 48
+      max_span 320
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.85
+      soft false
+      emits_light false
+      reason "Heavy steel street-level portal frames neon district doorways."
+    }
+    rule "neo_window_mullions" {
+      kind Module
+      target Window
+      profile "window_mullions"
+      material_role WindowFrame
+      secondary_role WindowGlass
+      relief_depth 6
+      width 96
+      height 96
+      spacing 0
+      min_span 48
+      max_span 320
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.9
+      soft false
+      emits_light false
+      reason "Dark alloy mullions frame magenta-backlit storefront windows."
+    }
+    rule "neo_pillar_brace" {
+      kind Module
+      target Pillar
+      profile "pillar_tech_brace"
+      material_role MetalAccent
+      secondary_role Pillar
+      relief_depth 7
+      width 48
+      height 192
+      spacing 0
+      min_span 24
+      max_span 192
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Steel street-bollard collars reinforce transit concrete columns."
+    }
+    rule "neo_ceiling_girder" {
+      kind Module
+      target CeilingRib
+      profile "ceiling_girder"
+      material_role Trim
+      secondary_role Ceiling
+      relief_depth 18
+      width 192
+      height 24
+      spacing 192
+      min_span 128
+      max_span 0
+      min_height 128
+      density_weight 0.95
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Exposed subway steel girders span overhead covered concourses."
+    }
+    rule "neo_cyan_strip" {
+      kind LightFixture
+      target WallBay
+      profile "neon_strip"
+      material_role MetalAccent
+      secondary_role Detail
+      relief_depth 5
+      width 52
+      height 8
+      spacing 192
+      min_span 96
+      max_span 0
+      min_height 88
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.9
+      soft false
+      emits_light true
+      light_color 0.28 1.08 1.42
+      light_intensity 1.5
+      light_radius 320
+      reason "Electric cyan neon tube casts crisp cyberpunk color across wet walls."
+    }
+    rule "neo_magenta_sign" {
+      kind LightFixture
+      target WallHead
+      profile "neon_strip"
+      material_role Detail
+      secondary_role MetalAccent
+      relief_depth 8
+      width 60
+      height 10
+      spacing 224
+      min_span 96
+      max_span 0
+      min_height 112
+      density_weight 0.95
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light true
+      light_color 1.4 0.34 1.12
+      light_intensity 1.55
+      light_radius 340
+      reason "High hot-magenta neon fascia crowns street bays with unmistakable synth glow."
+    }
+    rule "neo_console" {
+      kind Prop
+      target Alcove
+      profile "console_panel"
+      material_role Detail
+      secondary_role MetalAccent
+      relief_depth 16
+      width 36
+      height 44
+      spacing 0
+      min_span 64
+      max_span 192
+      min_height 0
+      density_weight 0.85
+      dial Clutter
+      dial_sensitivity 1.1
+      soft false
+      emits_light true
+      light_color 0.35 0.96 1.32
+      light_intensity 0.7
+      light_radius 160
+      reason "Holographic kiosk terminal occupies urban alcoves without blocking routes."
+    }
+    rule "neo_vent" {
+      kind Prop
+      target WallBay
+      profile "vent_grate"
+      material_role Trim
+      secondary_role MetalAccent
+      relief_depth 4
+      width 32
+      height 24
+      spacing 224
+      min_span 96
+      max_span 0
+      min_height 28
+      density_weight 0.85
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Steaming subway exhaust louver vents humid air into street bays."
+    }
+    rule "neo_crates" {
+      kind Prop
+      target FloorMargin
+      profile "crate_stack"
+      material_role Trim
+      secondary_role Detail
+      relief_depth 32
+      width 44
+      height 44
+      spacing 288
+      min_span 112
+      max_span 0
+      min_height 0
+      density_weight 0.6
+      dial Clutter
+      dial_sensitivity 1.2
+      soft false
+      emits_light false
+      reason "Street delivery crates stack cleanly along deep alley margins."
+    }
+    rule "neo_barrel" {
+      kind Prop
+      target FloorMargin
+      profile "barrel_cyl"
+      material_role Trim
+      secondary_role MetalAccent
+      relief_depth 24
+      width 24
+      height 34
+      spacing 256
+      min_span 96
+      max_span 0
+      min_height 0
+      density_weight 0.55
+      dial Clutter
+      dial_sensitivity 1.15
+      soft false
+      emits_light false
+      reason "Utility drum placed along curb edges adds urban street detail."
+    }
+  }
+}

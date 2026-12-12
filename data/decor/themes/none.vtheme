@@ -1,0 +1,310 @@
+// vtheme 1
+theme "none" {
+  display_name "None (Greybox)"
+  version 1
+  category Minimal
+  asset_source ShippedOnly
+  description "Clean neutral developer blockout with matte desaturated surfaces, zero weathering noise, and ultra-minimal trim so layout geometry and sightlines stay completely clear."
+  tags "greybox" "dev" "neutral" "blockout" "minimal" "none" "clean"
+
+  gameplay_keep {
+    keep_collision true
+    keep_items true
+    keep_custom_textures false
+    keep_custom_lights false
+  }
+
+  materials {
+    role Floor {
+      base_texture "textures/proceduralx/pattern/tiles01"
+      tex_scale 1
+      grade {
+        tint 0.88 0.89 0.91
+        hue_shift 0
+        saturation 0.08
+        contrast 0.96
+        brightness 0.96
+      }
+    }
+    role FloorTrim {
+      base_texture "textures/trak4x/base/base_concrete1a"
+      tex_scale 1
+      grade {
+        tint 0.76 0.78 0.8
+        hue_shift 0
+        saturation 0.06
+        contrast 0.98
+        brightness 0.9
+      }
+    }
+    role WallLower {
+      base_texture "textures/trak4x/base/base_concrete2a"
+      tex_scale 1
+      grade {
+        tint 0.8 0.81 0.83
+        hue_shift 0
+        saturation 0.06
+        contrast 0.96
+        brightness 0.92
+      }
+    }
+    role WallMain {
+      base_texture "textures/trak4x/base/base_concrete1b"
+      tex_scale 1
+      grade {
+        tint 0.86 0.87 0.89
+        hue_shift 0
+        saturation 0.06
+        contrast 0.94
+        brightness 0.98
+      }
+    }
+    role WallUpper {
+      base_texture "textures/trak4x/base/base_concrete1a"
+      tex_scale 1
+      grade {
+        tint 0.9 0.91 0.93
+        hue_shift 0
+        saturation 0.06
+        contrast 0.94
+        brightness 1
+      }
+    }
+    role Ceiling {
+      base_texture "textures/trak4x/base/base_concrete3"
+      tex_scale 1
+      grade {
+        tint 0.82 0.83 0.85
+        hue_shift 0
+        saturation 0.05
+        contrast 0.94
+        brightness 0.94
+      }
+    }
+    role Pillar {
+      base_texture "textures/stein1x/base/base_cement01"
+      tex_scale 1
+      grade {
+        tint 0.8 0.82 0.84
+        hue_shift 0
+        saturation 0.06
+        contrast 0.98
+        brightness 0.92
+      }
+    }
+    role Arch {
+      base_texture "textures/stein1x/trim/trim_cement01"
+      tex_scale 1
+      grade {
+        tint 0.78 0.8 0.82
+        hue_shift 0
+        saturation 0.06
+        contrast 0.98
+        brightness 0.9
+      }
+    }
+    role StairTread {
+      base_texture "textures/proceduralx/pattern/tiles02"
+      tex_scale 1
+      grade {
+        tint 0.76 0.78 0.82
+        hue_shift 0
+        saturation 0.08
+        contrast 1
+        brightness 0.9
+      }
+    }
+    role StairRiser {
+      base_texture "textures/trak4x/base/base_concrete2a"
+      tex_scale 1
+      grade {
+        tint 0.68 0.7 0.74
+        hue_shift 0
+        saturation 0.08
+        contrast 1
+        brightness 0.86
+      }
+    }
+    role Ramp {
+      base_texture "textures/proceduralx/pattern/tiles03"
+      tex_scale 1
+      grade {
+        tint 0.82 0.84 0.86
+        hue_shift 0
+        saturation 0.08
+        contrast 0.98
+        brightness 0.94
+      }
+    }
+    role DoorFrame {
+      base_texture "textures/stein1x/trim/trim_cement01"
+      tex_scale 1
+      grade {
+        tint 0.74 0.76 0.78
+        hue_shift 0
+        saturation 0.08
+        contrast 1
+        brightness 0.88
+      }
+    }
+    role WindowFrame {
+      base_texture "textures/stein1x/trim/trim_cement01"
+      tex_scale 1
+      grade {
+        tint 0.74 0.76 0.78
+        hue_shift 0
+        saturation 0.08
+        contrast 1
+        brightness 0.88
+      }
+    }
+    role WindowGlass {
+      base_texture "textures/glassx/base/hexglass"
+      tex_scale 1
+      grade {
+        tint 0.86 0.94 1
+        hue_shift 0
+        saturation 0.25
+        contrast 1
+        brightness 0.98
+      }
+    }
+    role Trim {
+      base_texture "textures/trak4x/base/base_concrete4a"
+      tex_scale 1
+      grade {
+        tint 0.76 0.78 0.8
+        hue_shift 0
+        saturation 0.06
+        contrast 0.98
+        brightness 0.9
+      }
+    }
+    role MetalAccent {
+      base_texture "textures/exx/base/base_metal02"
+      tex_scale 1
+      grade {
+        tint 0.78 0.8 0.82
+        hue_shift 0
+        saturation 0.08
+        contrast 0.98
+        brightness 0.92
+      }
+    }
+    role Detail {
+      base_texture "textures/proceduralx/pattern/tiles04"
+      tex_scale 1
+      grade {
+        tint 0.8 0.82 0.86
+        hue_shift 0
+        saturation 0.1
+        contrast 1
+        brightness 0.94
+      }
+    }
+  }
+
+  variant "neutral" {
+    display_name "Neutral"
+    dirt_bias 0
+    wear_bias 0
+    greenery_bias 0
+    light_warmth 0
+    brightness 1.05
+    sun_color 0.98 0.98 1
+    sun_direction 0.5 -0.3 0.81
+    ambient_color 0.24 0.24 0.26
+    fog_color 0 0 0
+    fog_density 0
+    sky "textures/skies/calm_sea"
+  }
+
+  variant "high_contrast" {
+    display_name "High Contrast"
+    grade {
+      tint 1 1 1
+      hue_shift 0
+      saturation 0.15
+      contrast 1.24
+      brightness 1.02
+    }
+    dirt_bias 0
+    wear_bias 0
+    greenery_bias 0
+    light_warmth 0
+    brightness 1.08
+    sun_color 1.04 1.04 1.04
+    sun_direction 0.45 -0.35 0.82
+    ambient_color 0.18 0.18 0.2
+    fog_color 0 0 0
+    fog_density 0
+    sky "textures/skies/exosystem"
+    overrides {
+      role Floor {
+        base_texture "textures/proceduralx/pattern/tiles01"
+        tex_scale 1
+        grade {
+          tint 1.06 1.06 1.08
+          hue_shift 0
+          saturation 0.05
+          contrast 1.04
+          brightness 1.12
+        }
+      }
+      role WallMain {
+        base_texture "textures/trak4x/base/base_concrete4b"
+        tex_scale 1
+        grade {
+          tint 0.58 0.6 0.64
+          hue_shift 0
+          saturation 0.05
+          contrast 1.12
+          brightness 0.78
+        }
+      }
+    }
+  }
+
+  kit {
+    rule "none_floor_strip" {
+      kind Sweep
+      target WallFoot
+      profile "trim_strip"
+      material_role FloorTrim
+      secondary_role Trim
+      relief_depth 2
+      width 6
+      height 6
+      spacing 0
+      min_span 48
+      max_span 0
+      min_height 0
+      density_weight 0.6
+      dial Detail
+      dial_sensitivity 0.5
+      soft false
+      emits_light false
+      reason "Minimal 2-unit floor border keeps wall-to-floor joins legible in greybox testing."
+    }
+    rule "none_door_lintel" {
+      kind Module
+      target Doorway
+      profile "flat_lintel"
+      material_role DoorFrame
+      secondary_role Trim
+      relief_depth 3
+      width 96
+      height 128
+      spacing 0
+      min_span 48
+      max_span 320
+      min_height 0
+      density_weight 0.6
+      dial Detail
+      dial_sensitivity 0.5
+      soft false
+      emits_light false
+      reason "Minimal low-relief doorway outline marks clearances without adding visual noise."
+    }
+  }
+}

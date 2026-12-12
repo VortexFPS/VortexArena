@@ -1,4 +1,6 @@
+using System.Globalization;
 using System.Numerics;
+using System.Text;
 
 namespace VortexArena.Formats.Vmap;
 
@@ -8,6 +10,13 @@ namespace VortexArena.Formats.Vmap;
 /// </summary>
 public sealed class VmapSurface
 {
+    private const char LightmapPageSeparator = '\x1C';
+    private const char PageSeparator = '\x1D';
+    private const char LayerSeparator = '\x1E';
+    private const char FieldSeparator = '\x1F';
+
+    private string? _stackKey;
+
     /// <summary>Shader/texture name shared by every triangle in this surface — the BASE layer's.</summary>
     public string Material { get; init; } = string.Empty;
 
@@ -20,12 +29,49 @@ public sealed class VmapSurface
     /// </summary>
     public IReadOnlyList<VmapFaceLayer> ExtraLayers { get; init; } = Array.Empty<VmapFaceLayer>();
 
+    /// <summary>
+    /// Blend-atlas page sampled by faces in this surface (backlog F2): <c>-1</c> when unpainted / no blend map,
+    /// or <c>&gt;= 0</c> when <see cref="BlendUvs"/> carries per-vertex UV2 coordinates into that atlas page.
+    /// </summary>
+    public int BlendAtlasPage { get; init; } = -1;
+
+    /// <summary>
+    /// Lightmap-atlas page sampled by faces in this surface (backlog P3): <c>-1</c> when unmapped / vertex-baked,
+    /// or <c>&gt;= 0</c> when <see cref="LightmapUvs"/> carries per-vertex UV2 coordinates into that atlas page.
+    /// </summary>
+    public int LightmapAtlasPage { get; init; } = -1;
+
+    /// <summary>
+    /// Canonical, collision-proof, culture-invariant grouping key for this surface's full material stack
+    /// (<see cref="Material"/>, <see cref="ExtraLayers"/>, <see cref="BlendAtlasPage"/>, and
+    /// <see cref="LightmapAtlasPage"/>). Plain single-layer unpainted unmapped surfaces return
+    /// <see cref="Material"/> verbatim.
+    /// </summary>
+    public string StackKey
+    {
+        get => _stackKey ??= ComputeStackKey(Material, ExtraLayers, BlendAtlasPage, LightmapAtlasPage);
+        init => _stackKey = value;
+    }
+
     /// <summary>Q3 surface flags (union over the contributing faces).</summary>
     public int SurfaceFlags { get; init; }
 
     public List<Vector3> Positions { get; } = new();
     public List<Vector3> Normals { get; } = new();
     public List<Vector2> Uvs { get; } = new();
+
+    /// <summary>
+    /// Per-vertex UV2 coordinates into <see cref="VmapBlendAtlas"/> page <see cref="BlendAtlasPage"/>.
+    /// Empty when <see cref="BlendAtlasPage"/> &lt; 0; same vertex count as <see cref="Positions"/> otherwise.
+    /// </summary>
+    public List<Vector2> BlendUvs { get; } = new();
+
+    /// <summary>
+    /// Per-vertex lightmap UV2 coordinates into <see cref="VmapLightmapAtlas"/> page
+    /// <see cref="LightmapAtlasPage"/>. Empty when <see cref="LightmapAtlasPage"/> &lt; 0; same vertex count
+    /// as <see cref="Positions"/> otherwise.
+    /// </summary>
+    public List<Vector2> LightmapUvs { get; } = new();
 
     /// <summary>
     /// Triangle indices in the same winding a compiled Q3 face uses — CLOCKWISE seen from outside the solid.
@@ -36,6 +82,69 @@ public sealed class VmapSurface
 
     public int VertexCount => Positions.Count;
     public int TriangleCount => Indices.Count / 3;
+
+    /// <summary>
+    /// Unit RGBA channel mask for a blend-map <see cref="VmapFaceLayer.WeightChannel"/> (<c>0..3</c> -&gt;
+    /// R/G/B/A unit vector). Returns <see cref="Vector4.Zero"/> when <paramref name="channel"/> is outside
+    /// <c>0..3</c> (the blend shader treats a zero mask as unweighted full <c>1.0</c>).
+    /// </summary>
+    public static Vector4 WeightChannelMask(int channel) => channel switch
+    {
+        0 => new Vector4(1f, 0f, 0f, 0f),
+        1 => new Vector4(0f, 1f, 0f, 0f),
+        2 => new Vector4(0f, 0f, 1f, 0f),
+        3 => new Vector4(0f, 0f, 0f, 1f),
+        _ => Vector4.Zero,
+    };
+
+    /// <summary>
+    /// Compute the canonical grouping key for a base material, optional extra layers, optional blend-atlas
+    /// page (<c>-1</c> when unpainted), and optional lightmap-atlas page (<c>-1</c> when vertex-lit / unmapped).
+    ///
+    /// Plain single-layer unpainted unmapped surfaces return <paramref name="material"/> (or empty string if null)
+    /// verbatim with zero allocation. Layered stacks and atlased surfaces use non-printable ASCII separators
+    /// (<c>\x1C</c>/<c>\x1D</c>/<c>\x1E</c>/<c>\x1F</c>) and <see cref="CultureInfo.InvariantCulture"/>
+    /// round-trip formatting so shader names with spaces or punctuation never collide across layer boundaries
+    /// and keys stay identical across locales.
+    /// </summary>
+    public static string ComputeStackKey(
+        string material, IReadOnlyList<VmapFaceLayer>? extraLayers, int blendAtlasPage = -1,
+        int lightmapAtlasPage = -1)
+    {
+        string baseMaterial = material ?? string.Empty;
+        bool hasLayers = extraLayers is not null && extraLayers.Count > 0;
+        bool hasBlendPage = blendAtlasPage >= 0;
+        bool hasLightmapPage = lightmapAtlasPage >= 0;
+        if (!hasLayers && !hasBlendPage && !hasLightmapPage)
+            return baseMaterial;
+
+        var sb = new StringBuilder(baseMaterial.Length + (hasLayers ? extraLayers!.Count * 64 : 16));
+        sb.Append(baseMaterial);
+        if (hasLayers)
+        {
+            for (int i = 0; i < extraLayers!.Count; i++)
+            {
+                VmapFaceLayer layer = extraLayers[i];
+                VmapTexProjection p = layer.Projection;
+                sb.Append(LayerSeparator).Append(layer.Material ?? string.Empty);
+                sb.Append(CultureInfo.InvariantCulture,
+                    $"{FieldSeparator}{(int)layer.Blend}{FieldSeparator}{layer.WeightChannel}");
+                sb.Append(CultureInfo.InvariantCulture,
+                    $"{FieldSeparator}{NormalizeZero(p.AxisU.X):R}{FieldSeparator}{NormalizeZero(p.AxisU.Y):R}{FieldSeparator}{NormalizeZero(p.AxisU.Z):R}");
+                sb.Append(CultureInfo.InvariantCulture,
+                    $"{FieldSeparator}{NormalizeZero(p.AxisV.X):R}{FieldSeparator}{NormalizeZero(p.AxisV.Y):R}{FieldSeparator}{NormalizeZero(p.AxisV.Z):R}");
+                sb.Append(CultureInfo.InvariantCulture,
+                    $"{FieldSeparator}{NormalizeZero(p.OffsetU):R}{FieldSeparator}{NormalizeZero(p.OffsetV):R}");
+            }
+        }
+        if (hasBlendPage)
+            sb.Append(CultureInfo.InvariantCulture, $"{PageSeparator}{blendAtlasPage}");
+        if (hasLightmapPage)
+            sb.Append(CultureInfo.InvariantCulture, $"{LightmapPageSeparator}{lightmapAtlasPage}");
+        return sb.ToString();
+    }
+
+    private static float NormalizeZero(float v) => v == 0f ? 0f : v;
 }
 
 /// <summary>
@@ -76,6 +185,19 @@ public sealed class VmapSurfaceOptions
     /// wanted "hide these submodels" are untouched.
     /// </summary>
     public VmapVisibility? Visibility { get; init; }
+
+    /// <summary>
+    /// Blend-atlas page size in texels when packing painted faces (backlog F2). Defaults to
+    /// <see cref="VmapBlendAtlas.DefaultPageSize"/>.
+    /// </summary>
+    public int BlendAtlasPageSize { get; init; } = VmapBlendAtlas.DefaultPageSize;
+
+    /// <summary>
+    /// Optional precomputed lightmap atlas (backlog P3). When supplied, drawable brush faces present in the
+    /// atlas batch by <see cref="VmapSurface.LightmapAtlasPage"/> and emit half-texel-inset
+    /// <see cref="VmapSurface.LightmapUvs"/>. Null keeps the default vertex-baked / unmapped pipeline unchanged.
+    /// </summary>
+    public VmapLightmapAtlas? LightmapAtlas { get; init; }
 
     /// <summary>Whether a brush belongs to the view these options describe.</summary>
     public bool IsBrushVisible(VmapBrush brush)
@@ -159,11 +281,29 @@ public static class VmapGeometryBuilder
         // from the same visibility predicate the geometry is.
         VmapFaceCulling? culling = options.CullOccludedFaces ? new VmapFaceCulling(doc, Visible) : null;
 
+        // Build the blend atlas once per surface build — zero cost when the document has no blend maps.
+        VmapBlendAtlas? atlas = doc.BlendMaps.Count > 0
+            ? VmapBlendAtlas.Build(doc, options.BlendAtlasPageSize > 0 ? options.BlendAtlasPageSize : VmapBlendAtlas.DefaultPageSize)
+            : null;
+        Dictionary<int, VmapBlendMap>? blendMapsById = null;
+        if (atlas is { IsEmpty: false })
+        {
+            blendMapsById = new Dictionary<int, VmapBlendMap>(doc.BlendMaps.Count);
+            for (int i = 0; i < doc.BlendMaps.Count; i++)
+            {
+                VmapBlendMap bm = doc.BlendMaps[i];
+                if (bm.IsValid)
+                    blendMapsById[bm.Id] = bm;
+            }
+        }
+
+        VmapLightmapAtlas? lightmapAtlas = options.LightmapAtlas is { IsEmpty: false } lm ? lm : null;
+
         foreach (VmapBrush brush in doc.Brushes)
         {
             if (!Visible(brush))
                 continue;
-            AppendBrush(brush, byMaterial, options.IncludeSky, culling);
+            AppendBrush(brush, byMaterial, options.IncludeSky, culling, atlas, blendMapsById, lightmapAtlas);
         }
 
         foreach (VmapPatch patch in doc.Patches)
@@ -182,8 +322,512 @@ public static class VmapGeometryBuilder
         return result;
     }
 
+    /// <summary>
+    /// Build drawable surfaces restricted strictly to triangles whose centroids land in
+    /// <paramref name="targetCells"/> at spatial grid size <paramref name="cellSize"/> (backlog P7).
+    ///
+    /// Pre-filters brushes and patches against the target cells' Quake-space bounds so untouched parts of the
+    /// map pay zero winding or tessellation work, while scoping <see cref="VmapFaceCulling"/> to every opaque
+    /// solid overlapping the candidate brushes so boundary faces cull identically to <see cref="BuildSurfaces"/>.
+    /// </summary>
+    public static IReadOnlyList<VmapSurface> BuildSurfacesForCells(
+        VmapDocument doc,
+        VmapSurfaceOptions options,
+        IReadOnlySet<(int X, int Y, int Z)> targetCells,
+        float cellSize)
+    {
+        ArgumentNullException.ThrowIfNull(doc);
+        ArgumentNullException.ThrowIfNull(options);
+        ArgumentNullException.ThrowIfNull(targetCells);
+        if (cellSize <= 0f || !float.IsFinite(cellSize))
+            throw new ArgumentOutOfRangeException(nameof(cellSize), "Cell size must be positive and finite.");
+        if (targetCells.Count == 0)
+            return Array.Empty<VmapSurface>();
+
+        // 1. Compute union AABB of targetCells (plus a small safety epsilon for boundary-flush faces).
+        int minCx = int.MaxValue, minCy = int.MaxValue, minCz = int.MaxValue;
+        int maxCx = int.MinValue, maxCy = int.MinValue, maxCz = int.MinValue;
+        foreach ((int cx, int cy, int cz) in targetCells)
+        {
+            if (cx < minCx) minCx = cx;
+            if (cy < minCy) minCy = cy;
+            if (cz < minCz) minCz = cz;
+            if (cx > maxCx) maxCx = cx;
+            if (cy > maxCy) maxCy = cy;
+            if (cz > maxCz) maxCz = cz;
+        }
+
+        const float candidatePad = 1f;
+        var padVec = new Vector3(candidatePad);
+        Vector3 unionMin = new Vector3(minCx * cellSize, minCy * cellSize, minCz * cellSize) - padVec;
+        Vector3 unionMax = new Vector3((maxCx + 1) * cellSize, (maxCy + 1) * cellSize, (maxCz + 1) * cellSize) + padVec;
+        Vector3 unionCenter = (unionMin + unionMax) * 0.5f;
+        Vector3 unionExtent = (unionMax - unionMin) * 0.5f;
+
+        // When targetCells has a small number of disjoint cells (e.g. a single brush moved across the map),
+        // also keep individual cell boxes so brushes sitting in the gap between old and new cells are rejected
+        // before building windings.
+        (Vector3 Center, Vector3 Extent)[]? cellBoxes = null;
+        if (targetCells.Count > 1 && targetCells.Count <= 32)
+        {
+            cellBoxes = new (Vector3 Center, Vector3 Extent)[targetCells.Count];
+            float half = cellSize * 0.5f + candidatePad;
+            var ext = new Vector3(half);
+            int idx = 0;
+            foreach ((int cx, int cy, int cz) in targetCells)
+            {
+                var c = new Vector3((cx + 0.5f) * cellSize, (cy + 0.5f) * cellSize, (cz + 0.5f) * cellSize);
+                cellBoxes[idx++] = (c, ext);
+            }
+        }
+
+        bool Visible(VmapBrush b) => options.IsBrushVisible(b);
+
+        // 2. Pre-filter visible brushes overlapping targetCells and cache their windings + occlusion clusters.
+        var candidateBrushes = new List<(VmapBrush Brush, Vector3[][] Windings)>();
+        var occluderRegions = new List<VmapDirtyRegion>(8);
+
+        foreach (VmapBrush brush in doc.Brushes)
+        {
+            if (!Visible(brush))
+                continue;
+            if (VmapIncrementalTracker.BoxIsOutsideBrush(brush, unionCenter, unionExtent, tolerance: 0.5f))
+                continue;
+
+            if (cellBoxes is not null)
+            {
+                bool hitsAnyCell = false;
+                for (int c = 0; c < cellBoxes.Length; c++)
+                {
+                    if (!VmapIncrementalTracker.BoxIsOutsideBrush(brush, cellBoxes[c].Center, cellBoxes[c].Extent, tolerance: 0.5f))
+                    {
+                        hitsAnyCell = true;
+                        break;
+                    }
+                }
+                if (!hitsAnyCell)
+                    continue;
+            }
+
+            Vector3[][] windings = VmapWinding.BuildBrushWindings(brush);
+            if (!TryGetWindingsBounds(windings, out Vector3 bMin, out Vector3 bMax))
+                continue;
+            if (!OverlapsAnyTargetCell(bMin, bMax, targetCells, cellSize, eps: 0.05f))
+                continue;
+
+            candidateBrushes.Add((brush, windings));
+            MergeOccluderRegion(occluderRegions, new VmapDirtyRegion(bMin, bMax));
+        }
+
+        // 3. Build occlusion culler scoped to all solids overlapping the candidate brushes' bounds.
+        VmapFaceCulling? culling = options.CullOccludedFaces && candidateBrushes.Count > 0
+            ? new VmapFaceCulling(doc, Visible, occluderRegions)
+            : null;
+
+        // 4. Build the full blend atlas so atlas pages and UV2 slots match BuildSurfaces verbatim.
+        VmapBlendAtlas? atlas = doc.BlendMaps.Count > 0
+            ? VmapBlendAtlas.Build(doc, options.BlendAtlasPageSize > 0 ? options.BlendAtlasPageSize : VmapBlendAtlas.DefaultPageSize)
+            : null;
+        Dictionary<int, VmapBlendMap>? blendMapsById = null;
+        if (atlas is { IsEmpty: false })
+        {
+            blendMapsById = new Dictionary<int, VmapBlendMap>(doc.BlendMaps.Count);
+            for (int i = 0; i < doc.BlendMaps.Count; i++)
+            {
+                VmapBlendMap bm = doc.BlendMaps[i];
+                if (bm.IsValid)
+                    blendMapsById[bm.Id] = bm;
+            }
+        }
+
+        var byMaterial = new Dictionary<string, Builder>(StringComparer.OrdinalIgnoreCase);
+
+        // 5. Emit candidate brush faces whose triangle centroids land in targetCells.
+        for (int bIdx = 0; bIdx < candidateBrushes.Count; bIdx++)
+        {
+            (VmapBrush brush, Vector3[][] windings) = candidateBrushes[bIdx];
+            AppendBrushWindingsForCells(
+                brush, windings, byMaterial, options.IncludeSky, culling, atlas, blendMapsById,
+                targetCells, cellSize);
+        }
+
+        // 6. Pre-filter and emit visible patches overlapping targetCells.
+        foreach (VmapPatch patch in doc.Patches)
+        {
+            if (!options.IsPatchVisible(patch))
+                continue;
+            if (!patch.IsValid || !IsDrawable(patch.SurfaceFlags, options.IncludeSky))
+                continue;
+            if (!VmapIncrementalTracker.TryGetPatchBounds(patch, out Vector3 pMin, out Vector3 pMax))
+                continue;
+            if (pMax.X < unionMin.X || pMin.X > unionMax.X
+                || pMax.Y < unionMin.Y || pMin.Y > unionMax.Y
+                || pMax.Z < unionMin.Z || pMin.Z > unionMax.Z)
+                continue;
+            if (!OverlapsAnyTargetCell(pMin, pMax, targetCells, cellSize, eps: 0.05f))
+                continue;
+
+            AppendPatchForCells(patch, byMaterial, options.PatchSubdivisions, targetCells, cellSize);
+        }
+
+        var result = new List<VmapSurface>(byMaterial.Count);
+        foreach (string key in byMaterial.Keys.OrderBy(k => k, StringComparer.Ordinal))
+        {
+            Builder builder = byMaterial[key];
+            if (builder.Indices.Count > 0)
+                result.Add(builder.ToSurface());
+        }
+        return result;
+    }
+
+    private static bool TryGetWindingsBounds(Vector3[][] windings, out Vector3 min, out Vector3 max)
+    {
+        bool any = false;
+        Vector3 lo = default, hi = default;
+        for (int i = 0; i < windings.Length; i++)
+        {
+            Vector3[] w = windings[i];
+            if (w.Length < 3)
+                continue;
+            for (int v = 0; v < w.Length; v++)
+            {
+                Vector3 p = w[v];
+                if (!any)
+                {
+                    lo = hi = p;
+                    any = true;
+                }
+                else
+                {
+                    lo = Vector3.Min(lo, p);
+                    hi = Vector3.Max(hi, p);
+                }
+            }
+        }
+        min = lo;
+        max = hi;
+        return any;
+    }
+
+    private static bool OverlapsAnyTargetCell(
+        Vector3 min, Vector3 max, IReadOnlySet<(int X, int Y, int Z)> targetCells, float cellSize, float eps)
+    {
+        var pad = new Vector3(eps);
+        (int x0, int y0, int z0) = CellKey(min - pad, cellSize);
+        (int x1, int y1, int z1) = CellKey(max + pad, cellSize);
+
+        long nx = (long)x1 - x0 + 1;
+        long ny = (long)y1 - y0 + 1;
+        long nz = (long)z1 - z0 + 1;
+        if (nx <= 0 || ny <= 0 || nz <= 0)
+            return false;
+
+        if (nx > targetCells.Count || ny > targetCells.Count || nz > targetCells.Count
+            || nx * ny > targetCells.Count || nx * ny * nz > targetCells.Count)
+        {
+            foreach ((int tx, int ty, int tz) in targetCells)
+                if (tx >= x0 && tx <= x1 && ty >= y0 && ty <= y1 && tz >= z0 && tz <= z1)
+                    return true;
+            return false;
+        }
+
+        for (int x = x0; x <= x1; x++)
+        for (int y = y0; y <= y1; y++)
+        for (int z = z0; z <= z1; z++)
+            if (targetCells.Contains((x, y, z)))
+                return true;
+        return false;
+    }
+
+    /// <summary>Keep a compact set (at most 8) of merged AABB clusters covering every candidate brush.</summary>
+    private static void MergeOccluderRegion(List<VmapDirtyRegion> clusters, VmapDirtyRegion region)
+    {
+        const float clusterSlack = 4f;
+        VmapDirtyRegion expanded = region.Expanded(clusterSlack);
+
+        int firstHit = -1;
+        for (int i = 0; i < clusters.Count; i++)
+        {
+            if (!clusters[i].Overlaps(expanded))
+                continue;
+            if (firstHit < 0)
+            {
+                clusters[i] = VmapDirtyRegion.Union(clusters[i], region);
+                firstHit = i;
+            }
+            else
+            {
+                clusters[firstHit] = VmapDirtyRegion.Union(clusters[firstHit], clusters[i]);
+                clusters.RemoveAt(i);
+                i--;
+            }
+        }
+
+        if (firstHit >= 0)
+            return;
+
+        if (clusters.Count < 8)
+        {
+            clusters.Add(region);
+            return;
+        }
+
+        // Collapse into the single overall union once more than 8 disjoint clusters exist.
+        VmapDirtyRegion all = region;
+        for (int i = 0; i < clusters.Count; i++)
+            all = VmapDirtyRegion.Union(all, clusters[i]);
+        clusters.Clear();
+        clusters.Add(all);
+    }
+
+    private static void AppendBrushWindingsForCells(
+        VmapBrush brush,
+        Vector3[][] windings,
+        Dictionary<string, Builder> byMaterial,
+        bool includeSky,
+        VmapFaceCulling? culling,
+        VmapBlendAtlas? atlas,
+        Dictionary<int, VmapBlendMap>? blendMapsById,
+        IReadOnlySet<(int X, int Y, int Z)> targetCells,
+        float cellSize)
+    {
+        for (int i = 0; i < windings.Length; i++)
+        {
+            Vector3[] w = windings[i];
+            if (w.Length < 3)
+                continue;
+
+            VmapFace face = brush.Faces[i];
+            if (!IsDrawable(face.SurfaceFlags, includeSky))
+                continue;
+            if (VmapBrush.IsToolMaterial(face.Material))
+                continue;
+
+            if (culling is null)
+            {
+                AppendPolygonForCells(byMaterial, brush.Id, i, face, w, atlas, blendMapsById, targetCells, cellSize);
+                continue;
+            }
+
+            foreach (List<Vector3> fragment in culling.Subtract(brush, face.Plane, w))
+                AppendPolygonForCells(byMaterial, brush.Id, i, face, fragment, atlas, blendMapsById, targetCells, cellSize);
+        }
+    }
+
+    private static void AppendPolygonForCells(
+        Dictionary<string, Builder> byMaterial,
+        int brushId,
+        int faceIndex,
+        VmapFace face,
+        IReadOnlyList<Vector3> polygon,
+        VmapBlendAtlas? atlas,
+        Dictionary<int, VmapBlendMap>? blendMapsById,
+        IReadOnlySet<(int X, int Y, int Z)> targetCells,
+        float cellSize)
+    {
+        int count = polygon.Count;
+        if (count < 3)
+            return;
+
+        int triCount = count - 2;
+        Span<bool> keep = triCount <= 64 ? stackalloc bool[triCount] : new bool[triCount];
+        int keptCount = 0;
+        Vector3 p0 = polygon[0];
+        for (int v = 1; v + 1 < count; v++)
+        {
+            // Exact same addition order (p0 + p1 + p2) / 3f as BucketSurfaceTriangles.
+            Vector3 centroid = (p0 + polygon[v + 1] + polygon[v]) / 3f;
+            bool inside = targetCells.Contains(CellKey(centroid, cellSize));
+            keep[v - 1] = inside;
+            if (inside)
+                keptCount++;
+        }
+
+        if (keptCount == 0)
+            return;
+        if (keptCount == triCount)
+        {
+            AppendPolygon(byMaterial, brushId, faceIndex, face, polygon, atlas, blendMapsById, lightmapAtlas: null);
+            return;
+        }
+
+        VmapBlendMap? blendMap = null;
+        int blendPage = -1;
+        if (face.BlendMapId != 0
+            && atlas is not null
+            && blendMapsById is not null
+            && blendMapsById.TryGetValue(face.BlendMapId, out VmapBlendMap? candidate)
+            && candidate.IsValid
+            && atlas.Slots.TryGetValue(candidate.Id, out VmapBlendAtlas.Slot slot))
+        {
+            blendMap = candidate;
+            blendPage = slot.Page;
+        }
+
+        Builder b = Get(byMaterial, face.Material, face.SurfaceFlags,
+            face.IsLayered ? face.Layers.Skip(1).ToArray() : null, blendPage, lightmapAtlasPage: -1);
+        Vector3 n = face.Plane.Normal;
+        VmapTexProjection proj = face.Projection.IsValid
+            ? face.Projection
+            : VmapTexProjection.AxialFor(n);
+
+        Span<int> remap = count <= 64 ? stackalloc int[count] : new int[count];
+        remap.Fill(-1);
+
+        for (int v = 1; v + 1 < count; v++)
+        {
+            if (!keep[v - 1])
+                continue;
+            int i0 = EmitPolygonVertex(b, polygon, remap, 0, n, proj, blendMap, atlas);
+            int i1 = EmitPolygonVertex(b, polygon, remap, v + 1, n, proj, blendMap, atlas);
+            int i2 = EmitPolygonVertex(b, polygon, remap, v, n, proj, blendMap, atlas);
+            b.Indices.Add(i0);
+            b.Indices.Add(i1);
+            b.Indices.Add(i2);
+        }
+    }
+
+    private static int EmitPolygonVertex(
+        Builder b,
+        IReadOnlyList<Vector3> polygon,
+        Span<int> remap,
+        int srcIdx,
+        Vector3 normal,
+        VmapTexProjection proj,
+        VmapBlendMap? blendMap,
+        VmapBlendAtlas? atlas)
+    {
+        int dst = remap[srcIdx];
+        if (dst >= 0)
+            return dst;
+
+        dst = b.Positions.Count;
+        remap[srcIdx] = dst;
+        Vector3 pos = polygon[srcIdx];
+        b.Positions.Add(pos);
+        b.Normals.Add(normal);
+        b.Uvs.Add(proj.Evaluate(pos));
+        if (blendMap is not null)
+        {
+            Vector2 faceUv = blendMap.Projection.Evaluate(pos);
+            atlas!.TryToAtlasUv(blendMap.Id, faceUv, out _, out Vector2 atlasUv);
+            b.BlendUvs.Add(atlasUv);
+        }
+        return dst;
+    }
+
+    private static void AppendPatchForCells(
+        VmapPatch patch,
+        Dictionary<string, Builder> byMaterial,
+        int subdivisions,
+        IReadOnlySet<(int X, int Y, int Z)> targetCells,
+        float cellSize)
+    {
+        int patchesX = (patch.Width - 1) / 2;
+        int patchesY = (patch.Height - 1) / 2;
+        int steps = Math.Max(1, subdivisions);
+        int stride = steps + 1;
+        int gridCount = stride * stride;
+
+        var gridPos = new Vector3[gridCount];
+        var gridNorm = new Vector3[gridCount];
+        var gridUv = new Vector2[gridCount];
+        var remap = new int[gridCount];
+        Builder? builder = null;
+
+        for (int py = 0; py < patchesY; py++)
+        for (int px = 0; px < patchesX; px++)
+        {
+            int col = px * 2;
+            int row = py * 2;
+
+            for (int i = 0; i <= steps; i++)
+            {
+                float t = (float)i / steps;
+                for (int j = 0; j <= steps; j++)
+                {
+                    float s = (float)j / steps;
+
+                    Vector3 pos = Vector3.Zero;
+                    Vector2 uv = Vector2.Zero;
+                    Vector3 dS = Vector3.Zero, dT = Vector3.Zero;
+
+                    for (int cy = 0; cy < 3; cy++)
+                    {
+                        float bt = Bernstein(cy, t), dbt = BernsteinDerivative(cy, t);
+                        for (int cx = 0; cx < 3; cx++)
+                        {
+                            int idx = (row + cy) * patch.Width + (col + cx);
+                            Vector3 cp = patch.Controls[idx];
+                            Vector2 cuv = patch.ControlUvs[idx];
+                            float bs = Bernstein(cx, s), dbs = BernsteinDerivative(cx, s);
+
+                            pos += cp * (bs * bt);
+                            uv += cuv * (bs * bt);
+                            dS += cp * (dbs * bt);
+                            dT += cp * (bs * dbt);
+                        }
+                    }
+
+                    Vector3 normal = Vector3.Cross(dS, dT);
+                    float len = normal.Length();
+                    normal = len > 1e-6f ? normal / len : Vector3.UnitZ;
+
+                    int g = i * stride + j;
+                    gridPos[g] = pos;
+                    gridNorm[g] = normal;
+                    gridUv[g] = uv;
+                }
+            }
+
+            Array.Fill(remap, -1);
+
+            for (int i = 0; i < steps; i++)
+            for (int j = 0; j < steps; j++)
+            {
+                int v0 = i * stride + j;
+                int v1 = v0 + 1;
+                int v2 = v0 + stride;
+                int v3 = v2 + 1;
+
+                // Exact same triangle vertex order & centroid sum order as TessellateBiquadratic + BucketSurfaceTriangles.
+                if (targetCells.Contains(CellKey((gridPos[v0] + gridPos[v2] + gridPos[v1]) / 3f, cellSize)))
+                {
+                    builder ??= Get(byMaterial, patch.Material, patch.SurfaceFlags);
+                    builder.Indices.Add(EmitPatchVertex(builder, gridPos, gridNorm, gridUv, remap, v0));
+                    builder.Indices.Add(EmitPatchVertex(builder, gridPos, gridNorm, gridUv, remap, v2));
+                    builder.Indices.Add(EmitPatchVertex(builder, gridPos, gridNorm, gridUv, remap, v1));
+                }
+
+                if (targetCells.Contains(CellKey((gridPos[v1] + gridPos[v2] + gridPos[v3]) / 3f, cellSize)))
+                {
+                    builder ??= Get(byMaterial, patch.Material, patch.SurfaceFlags);
+                    builder.Indices.Add(EmitPatchVertex(builder, gridPos, gridNorm, gridUv, remap, v1));
+                    builder.Indices.Add(EmitPatchVertex(builder, gridPos, gridNorm, gridUv, remap, v2));
+                    builder.Indices.Add(EmitPatchVertex(builder, gridPos, gridNorm, gridUv, remap, v3));
+                }
+            }
+        }
+    }
+
+    private static int EmitPatchVertex(
+        Builder b, Vector3[] gridPos, Vector3[] gridNorm, Vector2[] gridUv, int[] remap, int srcIdx)
+    {
+        int dst = remap[srcIdx];
+        if (dst >= 0)
+            return dst;
+
+        dst = b.Positions.Count;
+        remap[srcIdx] = dst;
+        b.Positions.Add(gridPos[srcIdx]);
+        b.Normals.Add(gridNorm[srcIdx]);
+        b.Uvs.Add(gridUv[srcIdx]);
+        return dst;
+    }
+
     private static void AppendBrush(
-        VmapBrush brush, Dictionary<string, Builder> byMaterial, bool includeSky, VmapFaceCulling? culling)
+        VmapBrush brush, Dictionary<string, Builder> byMaterial, bool includeSky, VmapFaceCulling? culling,
+        VmapBlendAtlas? atlas, Dictionary<int, VmapBlendMap>? blendMapsById, VmapLightmapAtlas? lightmapAtlas)
     {
         Vector3[][] windings = VmapWinding.BuildBrushWindings(brush);
         for (int i = 0; i < windings.Length; i++)
@@ -203,24 +847,48 @@ public static class VmapGeometryBuilder
 
             if (culling is null)
             {
-                AppendPolygon(byMaterial, face, w);
+                AppendPolygon(byMaterial, brush.Id, i, face, w, atlas, blendMapsById, lightmapAtlas);
                 continue;
             }
 
             foreach (List<Vector3> fragment in culling.Subtract(brush, face.Plane, w))
-                AppendPolygon(byMaterial, face, fragment);
+                AppendPolygon(byMaterial, brush.Id, i, face, fragment, atlas, blendMapsById, lightmapAtlas);
         }
     }
 
     /// <summary>Emit one convex polygon of a face as a fan-triangulated run of vertices.</summary>
     private static void AppendPolygon(
-        Dictionary<string, Builder> byMaterial, VmapFace face, IReadOnlyList<Vector3> polygon)
+        Dictionary<string, Builder> byMaterial, int brushId, int faceIndex, VmapFace face,
+        IReadOnlyList<Vector3> polygon, VmapBlendAtlas? atlas, Dictionary<int, VmapBlendMap>? blendMapsById,
+        VmapLightmapAtlas? lightmapAtlas)
     {
         if (polygon.Count < 3)
             return;
 
+        VmapBlendMap? blendMap = null;
+        int blendPage = -1;
+        if (face.BlendMapId != 0
+            && atlas is not null
+            && blendMapsById is not null
+            && blendMapsById.TryGetValue(face.BlendMapId, out VmapBlendMap? candidate)
+            && candidate.IsValid
+            && atlas.Slots.TryGetValue(candidate.Id, out VmapBlendAtlas.Slot slot))
+        {
+            blendMap = candidate;
+            blendPage = slot.Page;
+        }
+
+        int lightmapPage = -1;
+        if (lightmapAtlas is not null
+            && lightmapAtlas.Slots.TryGetValue((brushId, faceIndex), out VmapLightmapAtlas.Slot lmSlot)
+            && lmSlot.Page >= 0
+            && lmSlot.Page < lightmapAtlas.PageCount)
+        {
+            lightmapPage = lmSlot.Page;
+        }
+
         Builder b = Get(byMaterial, face.Material, face.SurfaceFlags,
-            face.IsLayered ? face.Layers.Skip(1).ToArray() : null);
+            face.IsLayered ? face.Layers.Skip(1).ToArray() : null, blendPage, lightmapPage);
         int baseIndex = b.Positions.Count;
         Vector3 n = face.Plane.Normal;
         VmapTexProjection proj = face.Projection.IsValid
@@ -229,9 +897,21 @@ public static class VmapGeometryBuilder
 
         for (int v = 0; v < polygon.Count; v++)
         {
-            b.Positions.Add(polygon[v]);
+            Vector3 pos = polygon[v];
+            b.Positions.Add(pos);
             b.Normals.Add(n);
-            b.Uvs.Add(proj.Evaluate(polygon[v]));
+            b.Uvs.Add(proj.Evaluate(pos));
+            if (blendMap is not null)
+            {
+                Vector2 faceUv = blendMap.Projection.Evaluate(pos);
+                atlas!.TryToAtlasUv(blendMap.Id, faceUv, out _, out Vector2 atlasUv);
+                b.BlendUvs.Add(atlasUv);
+            }
+            if (lightmapPage >= 0)
+            {
+                lightmapAtlas!.TryToAtlasUv(brushId, faceIndex, pos, out _, out Vector2 lmUv);
+                b.LightmapUvs.Add(lmUv);
+            }
         }
 
         // Fan-triangulate the convex polygon, REVERSING the winding. VmapWinding yields vertices
@@ -347,65 +1027,108 @@ public static class VmapGeometryBuilder
         return true;
     }
 
-    private static Builder Get(Dictionary<string, Builder> map, string material, int surfaceFlags)
-        => Get(map, material, surfaceFlags, null);
+    /// <summary>
+    /// Spatial cell coordinate for a Quake-space position at the given cell edge length.
+    /// Shared by <c>VmapMapBuilder</c> and unit tests so spatial bucketing has one single definition.
+    /// </summary>
+    public static (int X, int Y, int Z) CellKey(Vector3 quakePosition, float cellSize) => (
+        (int)MathF.Floor(quakePosition.X / cellSize),
+        (int)MathF.Floor(quakePosition.Y / cellSize),
+        (int)MathF.Floor(quakePosition.Z / cellSize));
 
     /// <summary>
-    /// The accumulator for a material, or for a material PLUS a layer stack.
+    /// Partition every triangle of <paramref name="surface"/> into <paramref name="cells"/> by triangle
+    /// centroid spatial cell (<see cref="CellKey"/>) and then by full material-stack key
+    /// (<see cref="VmapSurface.StackKey"/>, case-insensitive).
+    /// </summary>
+    public static void BucketSurfaceTriangles<TBucket>(
+        Dictionary<(int X, int Y, int Z), Dictionary<string, TBucket>> cells,
+        VmapSurface surface,
+        float cellSize,
+        Func<VmapSurface, TBucket> createBucket,
+        Action<TBucket, VmapSurface, int, int, int> addTriangle)
+    {
+        ArgumentNullException.ThrowIfNull(cells);
+        ArgumentNullException.ThrowIfNull(surface);
+        ArgumentNullException.ThrowIfNull(createBucket);
+        ArgumentNullException.ThrowIfNull(addTriangle);
+
+        string stackKey = surface.StackKey;
+        for (int i = 0; i + 2 < surface.Indices.Count; i += 3)
+        {
+            int i0 = surface.Indices[i], i1 = surface.Indices[i + 1], i2 = surface.Indices[i + 2];
+            Vector3 p0 = surface.Positions[i0], p1 = surface.Positions[i1], p2 = surface.Positions[i2];
+
+            (int X, int Y, int Z) cellKey = CellKey((p0 + p1 + p2) / 3f, cellSize);
+            if (!cells.TryGetValue(cellKey, out Dictionary<string, TBucket>? byStack))
+            {
+                byStack = new Dictionary<string, TBucket>(StringComparer.OrdinalIgnoreCase);
+                cells[cellKey] = byStack;
+            }
+            if (!byStack.TryGetValue(stackKey, out TBucket? bucket))
+            {
+                bucket = createBucket(surface);
+                byStack[stackKey] = bucket;
+            }
+
+            addTriangle(bucket, surface, i0, i1, i2);
+        }
+    }
+
+    private static Builder Get(Dictionary<string, Builder> map, string material, int surfaceFlags)
+        => Get(map, material, surfaceFlags, null, -1, -1);
+
+    /// <summary>
+    /// The accumulator for a material, or for a material PLUS a layer stack, optional blend-atlas page, and
+    /// optional lightmap-atlas page.
     ///
-    /// The key carries the stack because two faces sharing a base material but differing above it cannot share
-    /// a mesh surface — they resolve to different GPU materials. Keying on the base alone would merge them and
-    /// whichever face was seen first would decide how both looked.
+    /// The key carries the stack and atlas pages because two faces sharing a base material but differing above
+    /// it — or sampling different blend/lightmap pages — cannot share a mesh surface: they resolve to different
+    /// GPU materials. Keying on the base alone would merge them and whichever face was seen first would decide
+    /// how both looked.
     /// </summary>
     private static Builder Get(
-        Dictionary<string, Builder> map, string material, int surfaceFlags, IReadOnlyList<VmapFaceLayer>? extra)
+        Dictionary<string, Builder> map, string material, int surfaceFlags,
+        IReadOnlyList<VmapFaceLayer>? extra, int blendAtlasPage, int lightmapAtlasPage)
     {
-        string key = extra is null || extra.Count == 0 ? material : StackKey(material, extra);
+        string baseMaterial = material ?? string.Empty;
+        int bPage = blendAtlasPage >= 0 ? blendAtlasPage : -1;
+        int lmPage = lightmapAtlasPage >= 0 ? lightmapAtlasPage : -1;
+        string key = VmapSurface.ComputeStackKey(baseMaterial, extra, bPage, lmPage);
         if (!map.TryGetValue(key, out Builder? b))
         {
-            b = new Builder(material, extra);
+            b = new Builder(baseMaterial, key, extra, bPage, lmPage);
             map[key] = b;
         }
         b.SurfaceFlags |= surfaceFlags;
         return b;
     }
 
-    /// <summary>
-    /// A batching key for a layered face. Includes each layer's projection, because two faces with the same
-    /// textures but different scroll offsets are genuinely different surfaces.
-    /// </summary>
-    private static string StackKey(string material, IReadOnlyList<VmapFaceLayer> extra)
-    {
-        var sb = new System.Text.StringBuilder(material.Length + extra.Count * 48);
-        sb.Append(material);
-        foreach (VmapFaceLayer l in extra)
-        {
-            VmapTexProjection p = l.Projection;
-            sb.Append('').Append(l.Material)
-              .Append('').Append((int)l.Blend)
-              .Append('').Append(l.WeightChannel)
-              .Append('').Append(p.AxisU.X).Append(',').Append(p.AxisU.Y).Append(',').Append(p.AxisU.Z)
-              .Append('').Append(p.AxisV.X).Append(',').Append(p.AxisV.Y).Append(',').Append(p.AxisV.Z)
-              .Append('').Append(p.OffsetU).Append(',').Append(p.OffsetV);
-        }
-        return sb.ToString();
-    }
-
     /// <summary>Mutable accumulator behind the immutable <see cref="VmapSurface"/> hand-off.</summary>
     private sealed class Builder
     {
-        public Builder(string material, IReadOnlyList<VmapFaceLayer>? extra = null)
+        public Builder(
+            string material, string stackKey, IReadOnlyList<VmapFaceLayer>? extra = null,
+            int blendAtlasPage = -1, int lightmapAtlasPage = -1)
         {
             Material = material;
+            StackKey = stackKey;
             ExtraLayers = extra ?? Array.Empty<VmapFaceLayer>();
+            BlendAtlasPage = blendAtlasPage;
+            LightmapAtlasPage = lightmapAtlasPage;
         }
 
         public string Material { get; }
+        public string StackKey { get; }
         public IReadOnlyList<VmapFaceLayer> ExtraLayers { get; }
+        public int BlendAtlasPage { get; }
+        public int LightmapAtlasPage { get; }
         public int SurfaceFlags { get; set; }
         public List<Vector3> Positions { get; } = new();
         public List<Vector3> Normals { get; } = new();
         public List<Vector2> Uvs { get; } = new();
+        public List<Vector2> BlendUvs { get; } = new();
+        public List<Vector2> LightmapUvs { get; } = new();
         public List<int> Indices { get; } = new();
 
         public VmapSurface ToSurface()
@@ -414,11 +1137,18 @@ public static class VmapGeometryBuilder
             {
                 Material = Material,
                 ExtraLayers = ExtraLayers,
+                BlendAtlasPage = BlendAtlasPage,
+                LightmapAtlasPage = LightmapAtlasPage,
+                StackKey = StackKey,
                 SurfaceFlags = SurfaceFlags,
             };
             s.Positions.AddRange(Positions);
             s.Normals.AddRange(Normals);
             s.Uvs.AddRange(Uvs);
+            if (BlendUvs.Count > 0)
+                s.BlendUvs.AddRange(BlendUvs);
+            if (LightmapUvs.Count > 0)
+                s.LightmapUvs.AddRange(LightmapUvs);
             s.Indices.AddRange(Indices);
             return s;
         }

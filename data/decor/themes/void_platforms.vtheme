@@ -1,0 +1,569 @@
+// vtheme 1
+theme "void_platforms" {
+  display_name "Void Platforms"
+  version 1
+  category Minimal
+  asset_source ShippedOnly
+  description "Abstract floating space-arena monoliths with crisp geometric slabs, glowing edge bands, open celestial skies, and high-visibility arena sightlines."
+  tags "minimal" "void" "space" "floating" "abstract" "clean" "q3dm17"
+
+  gameplay_keep {
+    keep_collision true
+    keep_items true
+    keep_custom_textures false
+    keep_custom_lights false
+  }
+
+  materials {
+    role Floor {
+      base_texture "textures/proceduralx/pattern/tiles02"
+      tex_scale 1.2
+      grade {
+        tint 0.96 0.99 1.04
+        hue_shift 0
+        saturation 0.85
+        contrast 1.08
+        brightness 1.06
+      }
+      layer {
+        texture "textures/exx/floor/floor_simplines"
+        channel Wear
+        blend Vertex
+        strength 0.2
+        contrast 1.2
+        scale 1.5
+        height_min 0
+        height_max 0
+        grade {
+          tint 0.9 0.96 1.04
+          hue_shift 0
+          saturation 0.8
+          contrast 1.08
+          brightness 1
+        }
+      }
+    }
+    role FloorTrim {
+      base_texture "textures/facility114x/trim/trim01b"
+      tex_scale 1
+      grade {
+        tint 0.88 1.08 1.24
+        hue_shift 0
+        saturation 1.25
+        contrast 1.1
+        brightness 1.08
+      }
+      layer {
+        texture "textures/ex2x/light/light_beam_blue"
+        channel Emissive
+        blend Add
+        strength 0.28
+        contrast 1.2
+        scale 1.4
+        height_min 0
+        height_max 0
+        grade {
+          tint 0.55 0.95 1.28
+          hue_shift 0
+          saturation 1.25
+          contrast 1.1
+          brightness 1.05
+        }
+      }
+    }
+    role WallLower {
+      base_texture "textures/facility114x/base/basegray"
+      tex_scale 1
+      grade {
+        tint 0.92 0.96 1.02
+        hue_shift 0
+        saturation 0.82
+        contrast 1.08
+        brightness 1
+      }
+    }
+    role WallMain {
+      base_texture "textures/facility114x/base/base"
+      tex_scale 1
+      grade {
+        tint 0.98 1 1.05
+        hue_shift 0
+        saturation 0.8
+        contrast 1.06
+        brightness 1.05
+      }
+      layer {
+        texture "textures/proceduralx/pattern/tiles01"
+        channel Wear
+        blend Vertex
+        strength 0.16
+        contrast 1.15
+        scale 1.6
+        height_min 0
+        height_max 0
+        grade {
+          tint 0.92 0.96 1.02
+          hue_shift 0
+          saturation 0.75
+          contrast 1.05
+          brightness 1
+        }
+      }
+    }
+    role WallUpper {
+      base_texture "textures/facility114x/base/baseblue"
+      tex_scale 1
+      grade {
+        tint 0.92 0.98 1.06
+        hue_shift 0
+        saturation 0.9
+        contrast 1.06
+        brightness 1.02
+      }
+    }
+    role Ceiling {
+      base_texture "textures/facility114x/ceiling/ceiling01"
+      tex_scale 1
+      grade {
+        tint 0.92 0.96 1.04
+        hue_shift 0
+        saturation 0.84
+        contrast 1.06
+        brightness 1
+      }
+    }
+    role Pillar {
+      base_texture "textures/proceduralx/wall/fruitconcrete"
+      tex_scale 1
+      grade {
+        tint 0.94 0.98 1.04
+        hue_shift 0
+        saturation 0.82
+        contrast 1.08
+        brightness 1.02
+      }
+    }
+    role Arch {
+      base_texture "textures/facility114x/trim/trim02"
+      tex_scale 1
+      grade {
+        tint 0.94 0.99 1.06
+        hue_shift 0
+        saturation 0.9
+        contrast 1.08
+        brightness 1.04
+      }
+    }
+    role StairTread {
+      base_texture "textures/proceduralx/pattern/tiles03"
+      tex_scale 1.25
+      grade {
+        tint 0.94 0.98 1.04
+        hue_shift 0
+        saturation 0.84
+        contrast 1.1
+        brightness 1.04
+      }
+    }
+    role StairRiser {
+      base_texture "textures/facility114x/trim/trim01b"
+      tex_scale 1
+      grade {
+        tint 0.88 1.06 1.22
+        hue_shift 0
+        saturation 1.2
+        contrast 1.1
+        brightness 1.06
+      }
+    }
+    role Ramp {
+      base_texture "textures/facility114x/floor/floor02"
+      tex_scale 1
+      grade {
+        tint 0.94 0.98 1.05
+        hue_shift 0
+        saturation 0.86
+        contrast 1.08
+        brightness 1.04
+      }
+    }
+    role DoorFrame {
+      base_texture "textures/facility114x/trim/trim00"
+      tex_scale 1
+      grade {
+        tint 0.92 0.98 1.06
+        hue_shift 0
+        saturation 0.92
+        contrast 1.1
+        brightness 1.04
+      }
+    }
+    role WindowFrame {
+      base_texture "textures/facility114x/trim/trim00"
+      tex_scale 1
+      grade {
+        tint 0.9 0.96 1.04
+        hue_shift 0
+        saturation 0.9
+        contrast 1.1
+        brightness 1.02
+      }
+    }
+    role WindowGlass {
+      base_texture "textures/glassx/base/hexglass"
+      tex_scale 1
+      grade {
+        tint 0.8 1.08 1.28
+        hue_shift 0
+        saturation 1.2
+        contrast 1.05
+        brightness 1.1
+      }
+    }
+    role Trim {
+      base_texture "textures/facility114x/trim/trim01"
+      tex_scale 1
+      grade {
+        tint 0.92 0.98 1.06
+        hue_shift 0
+        saturation 0.9
+        contrast 1.08
+        brightness 1.04
+      }
+    }
+    role MetalAccent {
+      base_texture "textures/metaltechx/wall/alu02"
+      tex_scale 1
+      grade {
+        tint 0.92 1 1.1
+        hue_shift 0
+        saturation 0.95
+        contrast 1.1
+        brightness 1.04
+      }
+    }
+    role Detail {
+      base_texture "textures/ex2x/light/light_beam_blue"
+      tex_scale 1
+      grade {
+        tint 0.68 1.08 1.32
+        hue_shift 0
+        saturation 1.25
+        contrast 1.1
+        brightness 1.14
+      }
+    }
+  }
+
+  variant "day" {
+    display_name "Day"
+    grade {
+      tint 1.02 1.02 1.04
+      hue_shift 0
+      saturation 0.96
+      contrast 1.04
+      brightness 1.08
+    }
+    dirt_bias 0.1
+    wear_bias 0.2
+    greenery_bias 0.05
+    light_warmth 0.05
+    brightness 1.12
+    sun_color 1.04 1 0.94
+    sun_direction 0.52 -0.3 0.8
+    ambient_color 0.18 0.2 0.24
+    fog_color 0.18 0.22 0.28
+    fog_density 0.00018
+    sky "textures/skies/heaven"
+  }
+
+  variant "void" {
+    display_name "Void"
+    grade {
+      tint 0.66 0.74 0.88
+      hue_shift -8
+      saturation 1.06
+      contrast 1.18
+      brightness 0.86
+    }
+    dirt_bias 0.15
+    wear_bias 0.35
+    greenery_bias 0
+    light_warmth -0.6
+    brightness 0.92
+    sun_color 0.58 0.82 1.18
+    sun_direction -0.45 0.35 0.82
+    ambient_color 0.07 0.1 0.16
+    fog_color 0.02 0.04 0.08
+    fog_density 0.00028
+    sky "textures/skies/extragalactic_asteroids"
+    overrides {
+      role Floor {
+        base_texture "textures/facility114invx/floor/floor00inv"
+        tex_scale 1
+        grade {
+          tint 0.74 0.84 1
+          hue_shift 0
+          saturation 1.02
+          contrast 1.16
+          brightness 0.9
+        }
+      }
+      role WallMain {
+        base_texture "textures/facility114invx/base/baseblack"
+        tex_scale 1
+        grade {
+          tint 0.76 0.86 1.04
+          hue_shift 0
+          saturation 1.05
+          contrast 1.18
+          brightness 0.92
+        }
+        layer {
+          texture "textures/ex2x/light/light_beam_blue"
+          channel Emissive
+          blend Add
+          strength 0.3
+          contrast 1.25
+          scale 1.5
+          height_min 0
+          height_max 32
+          grade {
+            tint 0.45 0.95 1.35
+            hue_shift 0
+            saturation 1.3
+            contrast 1.12
+            brightness 1.08
+          }
+        }
+      }
+    }
+  }
+
+  variant "nebula" {
+    display_name "Nebula"
+    grade {
+      tint 0.94 0.82 1.14
+      hue_shift 16
+      saturation 1.22
+      contrast 1.12
+      brightness 0.96
+    }
+    dirt_bias 0.1
+    wear_bias 0.25
+    greenery_bias 0
+    light_warmth -0.15
+    brightness 0.98
+    sun_color 0.98 0.68 1.16
+    sun_direction 0.48 0.38 0.79
+    ambient_color 0.12 0.08 0.18
+    fog_color 0.09 0.05 0.14
+    fog_density 0.00032
+    sky "textures/skies/extragalactic_nebulae"
+    overrides {
+      role FloorTrim {
+        base_texture "textures/facility114x/base/basepurple"
+        tex_scale 1
+        grade {
+          tint 1.12 0.82 1.28
+          hue_shift 0
+          saturation 1.3
+          contrast 1.12
+          brightness 1.1
+        }
+      }
+    }
+  }
+
+  kit {
+    rule "void_base_strip" {
+      kind Sweep
+      target WallFoot
+      profile "trim_strip"
+      material_role FloorTrim
+      secondary_role Detail
+      relief_depth 4
+      width 10
+      height 10
+      spacing 0
+      min_span 32
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.9
+      soft false
+      emits_light false
+      reason "Clean glowing edge band delineates platform boundaries against open space."
+    }
+    rule "void_upper_band" {
+      kind Sweep
+      target WallHead
+      profile "trim_strip"
+      material_role Trim
+      secondary_role FloorTrim
+      relief_depth 6
+      width 12
+      height 10
+      spacing 0
+      min_span 48
+      max_span 0
+      min_height 96
+      density_weight 0.95
+      dial Detail
+      dial_sensitivity 0.9
+      soft false
+      emits_light false
+      reason "Sharp coping trim finishes upper monolith edges cleanly."
+    }
+    rule "void_stair_rail" {
+      kind Sweep
+      target StairEdge
+      profile "rail_bar"
+      material_role MetalAccent
+      secondary_role Detail
+      relief_depth 4
+      width 6
+      height 26
+      spacing 0
+      min_span 48
+      max_span 0
+      min_height 0
+      density_weight 0.9
+      dial Detail
+      dial_sensitivity 0.85
+      soft false
+      emits_light false
+      reason "Minimalist rail marks floating stair boundaries without visual clutter."
+    }
+    rule "void_door_lintel" {
+      kind Module
+      target Doorway
+      profile "flat_lintel"
+      material_role DoorFrame
+      secondary_role Detail
+      relief_depth 6
+      width 96
+      height 128
+      spacing 0
+      min_span 48
+      max_span 320
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.8
+      soft false
+      emits_light false
+      reason "Geometric monolithic portal frames transitions between floating decks."
+    }
+    rule "void_pillar_brace" {
+      kind Module
+      target Pillar
+      profile "pillar_tech_brace"
+      material_role MetalAccent
+      secondary_role Pillar
+      relief_depth 6
+      width 48
+      height 192
+      spacing 0
+      min_span 24
+      max_span 192
+      min_height 0
+      density_weight 0.9
+      dial Detail
+      dial_sensitivity 0.9
+      soft false
+      emits_light false
+      reason "Crisp geometric collar accents freestanding monolith columns."
+    }
+    rule "void_pilaster" {
+      kind Module
+      target WallBay
+      profile "wall_pilaster"
+      material_role Pillar
+      secondary_role Trim
+      relief_depth 5
+      width 24
+      height 192
+      spacing 256
+      min_span 128
+      max_span 0
+      min_height 0
+      density_weight 0.8
+      dial Detail
+      dial_sensitivity 0.9
+      soft false
+      emits_light false
+      reason "Minimal fluted wall fins create clean perspective markers across open bays."
+    }
+    rule "void_edge_neon" {
+      kind LightFixture
+      target WallBay
+      profile "neon_strip"
+      material_role Detail
+      secondary_role FloorTrim
+      relief_depth 4
+      width 48
+      height 8
+      spacing 192
+      min_span 96
+      max_span 0
+      min_height 96
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.8
+      soft false
+      emits_light true
+      light_color 0.58 0.94 1.24
+      light_intensity 1.35
+      light_radius 300
+      reason "Linear luminous strip casts clean sci-fi edge light along platform walls."
+    }
+    rule "void_pendant" {
+      kind LightFixture
+      target CeilingCenter
+      profile "ceiling_pendant"
+      material_role MetalAccent
+      secondary_role Detail
+      relief_depth 12
+      width 20
+      height 28
+      spacing 256
+      min_span 128
+      max_span 0
+      min_height 144
+      density_weight 0.8
+      dial Detail
+      dial_sensitivity 0.75
+      soft true
+      emits_light true
+      light_color 0.9 0.96 1.12
+      light_intensity 1.5
+      light_radius 380
+      reason "Clean suspended beacon lights enclosed deck interiors."
+    }
+    rule "void_rune_pad" {
+      kind LightFixture
+      target Alcove
+      profile "glow_rune"
+      material_role Detail
+      secondary_role FloorTrim
+      relief_depth 4
+      width 24
+      height 24
+      spacing 0
+      min_span 64
+      max_span 192
+      min_height 0
+      density_weight 0.75
+      dial Clutter
+      dial_sensitivity 0.9
+      soft false
+      emits_light true
+      light_color 0.64 0.96 1.24
+      light_intensity 0.9
+      light_radius 200
+      reason "Geometric glowing sigil accents platform alcoves and jump-pad flanks."
+    }
+  }
+}

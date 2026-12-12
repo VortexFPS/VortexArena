@@ -258,7 +258,7 @@ public partial class Shell : Node
             : "server.cfg";
         MenuState.Interp!.RegisterCommand("maplist", args =>
             VortexArena.Engine.Console.ConsoleCommands.EditMaplist(args, MenuState.Cvars, text => GD.Print(text),
-                map => MenuState.Vfs?.Exists($"maps/{map}.bsp") == true,
+                map => VortexArena.Formats.Vmap.VmapMapSource.MapExists(map, MenuState.Vfs, Vmap.VmapService.FindPackage),
                 map => MapInfoCache.Supports(MapInfoCache.Get(map),
                     GameTypes.ByName(BootGametype)?.NetName ?? "dm", MenuState.Cvars), Random.Shared));
         MenuState.ExecServerConfig(fileName);
@@ -455,6 +455,7 @@ public partial class Shell : Node
         Vmap.EditorGrid.RegisterCommands(MenuState.Interp!, MenuState.Cvars);
         Vmap.EditorController.RegisterDefaults(MenuState.Cvars);
         Vmap.EditorOrthoView.RegisterDefaults(MenuState.Cvars);
+        Editor.Hud.EditorHudShell.RegisterDefaults(MenuState.Cvars);
 
         // Dev/CI: `--menu-screen nexposee:<Title>[:<Tab>]` opens that panel (and tab) inside the nexposee on boot (vs the plain
         // `--menu-screen settings` which pushes a framed dialog). Consumed by MainMenu; clear it so the
@@ -1727,7 +1728,7 @@ public partial class Shell : Node
         // against the live search path, so a pack added with fs_rescan is openable at once.
         var vfs = Menu.MenuState.Vfs;
         string? error = VortexArena.Common.Menu.InstalledMaps.EditorOpenError(target,
-            stem => vfs is null || vfs.Exists($"maps/{stem}.bsp"),
+            stem => vfs is null || vfs.Exists($"maps/{stem}.bsp") || vfs.Exists($"maps/{stem}.vmap"),
             stem => Vmap.VmapService.FindPackage(stem) is not null);
         if (error is not null)
         {

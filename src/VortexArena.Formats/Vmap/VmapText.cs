@@ -83,7 +83,14 @@ public static class VmapText
     // =============================================================================================
 
     /// <summary>Serialize a document to the text form.</summary>
-    public static string Write(VmapDocument doc)
+    public static string Write(VmapDocument doc) => Write(doc, includeBlendMaps: true);
+
+    /// <summary>
+    /// Serialize a document to the text form, optionally omitting the deflated <c>x</c>/<c>d</c> blend-map
+    /// blocks so <see cref="VmapBuildCache.ComputeDocumentHash"/> can hash canonical uncompressed blend payloads
+    /// in sorted id order without depending on platform zlib output bytes.
+    /// </summary>
+    internal static string Write(VmapDocument doc, bool includeBlendMaps)
     {
         ArgumentNullException.ThrowIfNull(doc);
 
@@ -122,7 +129,10 @@ public static class VmapText
         WriteBrushes(sb, doc, materials);
         WritePatches(sb, doc, materials);
         WriteEntities(sb, doc);
-        WriteBlendMaps(sb, doc);
+        if (includeBlendMaps)
+            WriteBlendMaps(sb, doc);
+        WriteBlocks(sb, doc);
+        WriteDecor(sb, doc);
 
         return sb.ToString();
     }
@@ -245,6 +255,206 @@ public static class VmapText
         }
     }
 
+    private static void WriteBlocks(StringBuilder sb, VmapDocument doc)
+    {
+        VmapBlockLayer blocks = doc.Blocks;
+        if (blocks.TotalBlockCount == 0 || blocks.Chunks.Count == 0)
+            return;
+
+        // Compact palette in deterministic first-encounter order across sorted chunks so writing, reading,
+        // and writing again always produces byte-identical output and drops unused palette entries.
+        var sortedChunks = new List<VmapBlockChunk>(blocks.Chunks.Values);
+        sortedChunks.Sort(static (a, b) => a.Coord.CompareTo(b.Coord));
+
+        var paletteRemap = new Dictionary<ushort, ushort>();
+        var usedPalette = new List<string>();
+        foreach (VmapBlockChunk chunk in sortedChunks)
+        {
+            if (chunk.IsEmpty)
+                continue;
+            ReadOnlySpan<BlockCell> cells = chunk.Cells;
+            for (int i = 0; i < cells.Length; i++)
+            {
+                ushort oldIdx = cells[i].MaterialIndex;
+                if (oldIdx == 0 || paletteRemap.ContainsKey(oldIdx))
+                    continue;
+                string name = blocks.GetMaterialName(oldIdx);
+                if (name.Length == 0)
+                    continue;
+                usedPalette.Add(name);
+                paletteRemap[oldIdx] = (ushort)usedPalette.Count;
+            }
+        }
+
+        if (usedPalette.Count == 0)
+            return;
+
+        sb.Append("\nblocks {\n");
+        sb.Append("  blocksize ").Append(blocks.BlockSize).Append('\n');
+        sb.Append("  palette {\n");
+        for (int i = 0; i < usedPalette.Count; i++)
+            sb.Append("    ").Append(i + 1).Append(' ').Append(Quote(usedPalette[i])).Append('\n');
+        sb.Append("  }\n");
+
+        foreach (VmapBlockChunk chunk in sortedChunks)
+        {
+            if (chunk.IsEmpty)
+                continue;
+
+            ReadOnlySpan<BlockCell> cells = chunk.Cells;
+            sb.Append("  chunk ")
+                .Append(chunk.Coord.Cx).Append(' ')
+                .Append(chunk.Coord.Cy).Append(' ')
+                .Append(chunk.Coord.Cz).Append(" {\n");
+
+            int i = 0;
+            while (i < cells.Length)
+            {
+                BlockCell cell = cells[i];
+                if (cell.IsEmpty || !paletteRemap.TryGetValue(cell.MaterialIndex, out ushort newMat))
+                {
+                    i++;
+                    continue;
+                }
+
+                int start = i;
+                i++;
+                while (i < cells.Length && cells[i] == cell)
+                    i++;
+
+                int count = i - start;
+                sb.Append("    r ").Append(start).Append(' ').Append(count).Append(' ').Append(newMat);
+                if (cell.Shape != BlockShape.Block || cell.Rotation != 0 || cell.Flags != 0)
+                    sb.Append(' ').Append((int)cell.Shape).Append(' ').Append(cell.Rotation).Append(' ').Append(cell.Flags);
+                sb.Append('\n');
+            }
+
+            sb.Append("  }\n");
+        }
+
+        sb.Append("}\n");
+    }
+
+    private static void WriteDecor(StringBuilder sb, VmapDocument doc)
+    {
+        VmapDecorState decor = doc.Decor;
+        if (decor.IsEmpty)
+            return;
+
+        DecorRecipeState r = decor.Recipe;
+        bool hasRecipeFields =
+            r.ThemeId.Length > 0
+            || r.VariantId.Length > 0
+            || r.Seed != DecorRecipeState.DefaultSeed
+            || !DecorRoomOverride.FloatEquals(r.Detail, DecorRecipeState.DefaultDetail)
+            || !DecorRoomOverride.FloatEquals(r.Wear, DecorRecipeState.DefaultWear)
+            || !DecorRoomOverride.FloatEquals(r.Clutter, DecorRecipeState.DefaultClutter)
+            || !DecorRoomOverride.FloatEquals(r.Greenery, DecorRecipeState.DefaultGreenery)
+            || !DecorRoomOverride.FloatEquals(r.LightWarmth, DecorRecipeState.DefaultLightWarmth)
+            || !DecorRoomOverride.FloatEquals(r.Brightness, DecorRecipeState.DefaultBrightness)
+            || r.KeepItems != DecorRecipeState.DefaultKeepItems
+            || r.KeepCustomTextures != DecorRecipeState.DefaultKeepCustomTextures
+            || r.KeepCustomLights != DecorRecipeState.DefaultKeepCustomLights;
+
+        sb.Append("\ndecor {\n");
+
+        if (hasRecipeFields)
+        {
+            sb.Append("  recipe {\n");
+            if (r.ThemeId.Length > 0)
+                sb.Append("    theme ").Append(Quote(r.ThemeId)).Append('\n');
+            if (r.VariantId.Length > 0)
+                sb.Append("    variant ").Append(Quote(r.VariantId)).Append('\n');
+            if (r.Seed != DecorRecipeState.DefaultSeed)
+                sb.Append("    seed ").Append(r.Seed).Append('\n');
+            sb.Append("    dials ")
+                .Append(F(r.Detail)).Append(' ')
+                .Append(F(r.Wear)).Append(' ')
+                .Append(F(r.Clutter)).Append(' ')
+                .Append(F(r.Greenery)).Append(' ')
+                .Append(F(r.LightWarmth)).Append(' ')
+                .Append(F(r.Brightness)).Append('\n');
+            sb.Append("    keep ")
+                .Append(r.KeepItems ? 1 : 0).Append(' ')
+                .Append(r.KeepCustomTextures ? 1 : 0).Append(' ')
+                .Append(r.KeepCustomLights ? 1 : 0).Append('\n');
+            sb.Append("  }\n");
+        }
+
+        if (decor.Corrections.Count > 0)
+        {
+            var sortedCorr = new List<DecorCorrection>(decor.Corrections);
+            sortedCorr.Sort(static (a, b) => StringComparer.Ordinal.Compare(a.TargetKey, b.TargetKey));
+            for (int i = 0; i < sortedCorr.Count; i++)
+            {
+                DecorCorrection c = sortedCorr[i];
+                sb.Append("  correction ")
+                    .Append(Quote(c.TargetKey)).Append(' ')
+                    .Append(Quote(c.OverrideClass)).Append(' ')
+                    .Append(Quote(c.RoomName)).Append(' ')
+                    .Append(Quote(c.RoomRole)).Append(' ')
+                    .Append(c.Ignore ? 1 : 0).Append('\n');
+            }
+        }
+
+        if (r.RoomOverrides.Count > 0)
+        {
+            var sortedRooms = new List<DecorRoomOverride>(r.RoomOverrides);
+            sortedRooms.Sort(static (a, b) => StringComparer.Ordinal.Compare(a.RoomKey, b.RoomKey));
+            for (int i = 0; i < sortedRooms.Count; i++)
+            {
+                DecorRoomOverride ro = sortedRooms[i];
+                sb.Append("  room ").Append(Quote(ro.RoomKey)).Append(' ')
+                    .Append(ro.ThemeId is null ? "-" : Quote(ro.ThemeId)).Append(' ')
+                    .Append(ro.VariantId is null ? "-" : Quote(ro.VariantId)).Append(' ')
+                    .Append(ro.Seed.HasValue ? ro.Seed.Value.ToString(CultureInfo.InvariantCulture) : "-").Append(' ')
+                    .Append(ro.Detail.HasValue ? F(ro.Detail.Value) : "-").Append(' ')
+                    .Append(ro.Wear.HasValue ? F(ro.Wear.Value) : "-").Append(' ')
+                    .Append(ro.Clutter.HasValue ? F(ro.Clutter.Value) : "-").Append(' ')
+                    .Append(ro.Greenery.HasValue ? F(ro.Greenery.Value) : "-").Append(' ')
+                    .Append(ro.LightWarmth.HasValue ? F(ro.LightWarmth.Value) : "-").Append(' ')
+                    .Append(ro.Brightness.HasValue ? F(ro.Brightness.Value) : "-").Append(' ');
+
+                string hidden = ro.HiddenLayers.Count == 0
+                    ? string.Empty
+                    : string.Join(",", ro.HiddenLayers.OrderBy(static s => s, StringComparer.Ordinal));
+                sb.Append(Quote(hidden)).Append('\n');
+            }
+        }
+
+        if (r.PieceOverrides.Count > 0)
+        {
+            var sortedPieces = new List<DecorPieceOverride>(r.PieceOverrides);
+            sortedPieces.Sort(static (a, b) => StringComparer.Ordinal.Compare(a.PieceId, b.PieceId));
+            for (int i = 0; i < sortedPieces.Count; i++)
+            {
+                DecorPieceOverride po = sortedPieces[i];
+                sb.Append("  piece ")
+                    .Append(Quote(po.PieceId)).Append(' ')
+                    .Append(po.Pinned ? 1 : 0).Append(' ')
+                    .Append(po.Removed ? 1 : 0).Append(' ')
+                    .Append(Quote(po.SwapModuleOrPropId)).Append(' ');
+                Vec3(sb, po.NudgeOffset);
+                sb.Append(' ').Append(F(po.YawOffsetDeg)).Append(' ')
+                    .Append(po.LightIntensityOverride.HasValue ? F(po.LightIntensityOverride.Value) : "-")
+                    .Append('\n');
+            }
+        }
+
+        for (int i = 0; i < r.PaintedMasks.Count; i++)
+        {
+            DecorPaintedMaskChannel m = r.PaintedMasks[i];
+            sb.Append("  mask ")
+                .Append(Quote(m.TargetKey)).Append(' ')
+                .Append(Quote(m.Channel)).Append(' ');
+            Vec3(sb, m.Center);
+            sb.Append(' ').Append(F(m.Radius))
+                .Append(' ').Append(F(m.Strength)).Append('\n');
+        }
+
+        sb.Append("}\n");
+    }
+
     private static void Ids(StringBuilder sb, string code, List<int> ids)
     {
         sb.Append(code);
@@ -293,6 +503,9 @@ public static class VmapText
     //  Reading
     // =============================================================================================
 
+    /// <summary>Alias for <see cref="Read"/>.</summary>
+    public static VmapDocument Parse(string text) => Read(text);
+
     /// <summary>
     /// Parse the text form. Throws <see cref="AssetParseException"/> with the LINE NUMBER on anything
     /// malformed — a map that will not load has to say where, or the mapper is diffing a two-megabyte file by
@@ -310,6 +523,12 @@ public static class VmapText
         VmapEntity? entity = null;
         VmapBlendMap? blend = null;
         StringBuilder? blendData = null;
+        BlockParseState blockState = BlockParseState.None;
+        var blockPalette = new Dictionary<int, ushort>();
+        ChunkCoord activeChunk = default;
+        bool loadedAnyBlocks = false;
+        DecorParseState decorState = DecorParseState.None;
+        bool loadedAnyDecor = false;
         bool sawHeader = false;
         int lineNumber = 0;
 
@@ -356,6 +575,36 @@ public static class VmapText
 
             if (!sawHeader)
                 throw Fail(lineNumber, $"not a .vmap: expected '{Magic} {Version}' first");
+
+            if (blockState != BlockParseState.None || line.StartsWith("blocks"))
+            {
+                string[] peek = TokenizeBlocks(raw, lineNumber);
+                if (blockState != BlockParseState.None || (peek.Length > 0 && peek[0] == "blocks"))
+                {
+                    FlushBlend();
+                    brush = null;
+                    face = null;
+                    patch = null;
+                    entity = null;
+                    ParseBlocksLine(doc, peek, lineNumber, ref blockState, blockPalette, ref activeChunk, ref loadedAnyBlocks);
+                    continue;
+                }
+            }
+
+            if (decorState != DecorParseState.None || line.StartsWith("decor"))
+            {
+                string[] peek = TokenizeBlocks(raw, lineNumber);
+                if (decorState != DecorParseState.None || (peek.Length > 0 && peek[0] == "decor"))
+                {
+                    FlushBlend();
+                    brush = null;
+                    face = null;
+                    patch = null;
+                    entity = null;
+                    ParseDecorLine(doc, peek, lineNumber, ref decorState, ref loadedAnyDecor);
+                    continue;
+                }
+            }
 
             string[] tok = Tokenize(raw, lineNumber);
             if (tok.Length == 0)
@@ -545,8 +794,506 @@ public static class VmapText
         }
 
         FlushBlend();
+        if (blockState != BlockParseState.None)
+            throw Fail(lineNumber, "unterminated 'blocks' section (missing '}')");
+        if (decorState != DecorParseState.None)
+            throw Fail(lineNumber, "unterminated 'decor' section (missing '}')");
+        if (loadedAnyBlocks)
+            doc.Blocks.BumpBlockVersion();
+        if (loadedAnyDecor)
+            doc.Decor.BumpDecorVersion();
         return doc;
     }
+
+    private enum BlockParseState
+    {
+        None,
+        BlocksExpectOpen,
+        Blocks,
+        PaletteExpectOpen,
+        Palette,
+        ChunkExpectOpen,
+        Chunk,
+    }
+
+    private static void ParseBlocksLine(
+        VmapDocument doc,
+        string[] tokens,
+        int lineNumber,
+        ref BlockParseState state,
+        Dictionary<int, ushort> blockPalette,
+        ref ChunkCoord activeChunk,
+        ref bool loadedAnyBlocks)
+    {
+        int i = 0;
+        while (i < tokens.Length)
+        {
+            string t = tokens[i];
+            if (t == ";")
+            {
+                i++;
+                continue;
+            }
+
+            switch (state)
+            {
+                case BlockParseState.None:
+                    if (t != "blocks")
+                        throw Fail(lineNumber, $"unexpected token '{t}' before 'blocks'");
+                    i++;
+                    state = BlockParseState.BlocksExpectOpen;
+                    break;
+
+                case BlockParseState.BlocksExpectOpen:
+                    if (t != "{")
+                        throw Fail(lineNumber, $"expected '{{' after 'blocks', got '{t}'");
+                    i++;
+                    blockPalette.Clear();
+                    state = BlockParseState.Blocks;
+                    break;
+
+                case BlockParseState.Blocks:
+                    if (t == "}")
+                    {
+                        i++;
+                        state = BlockParseState.None;
+                    }
+                    else if (t == "blocksize")
+                    {
+                        if (i + 1 >= tokens.Length)
+                            throw Fail(lineNumber, "'blocksize' needs a value (16, 32, or 64)");
+                        int bs = Int(tokens[i + 1], lineNumber);
+                        if (!VmapBlockLayer.IsValidBlockSize(bs))
+                            throw Fail(lineNumber, $"invalid blocksize {bs} (expected 16, 32, or 64)");
+                        doc.Blocks.LoadBlockSize(bs);
+                        i += 2;
+                    }
+                    else if (t == "palette")
+                    {
+                        i++;
+                        state = BlockParseState.PaletteExpectOpen;
+                    }
+                    else if (t == "chunk")
+                    {
+                        if (i + 3 >= tokens.Length)
+                            throw Fail(lineNumber, "'chunk' needs Cx Cy Cz coordinates");
+                        int cx = Int(tokens[i + 1], lineNumber);
+                        int cy = Int(tokens[i + 2], lineNumber);
+                        int cz = Int(tokens[i + 3], lineNumber);
+                        activeChunk = new ChunkCoord(cx, cy, cz);
+                        i += 4;
+                        state = BlockParseState.ChunkExpectOpen;
+                    }
+                    else
+                    {
+                        throw Fail(lineNumber, $"unknown record '{t}' inside 'blocks'");
+                    }
+                    break;
+
+                case BlockParseState.PaletteExpectOpen:
+                    if (t != "{")
+                        throw Fail(lineNumber, $"expected '{{' after 'palette', got '{t}'");
+                    i++;
+                    state = BlockParseState.Palette;
+                    break;
+
+                case BlockParseState.Palette:
+                    if (t == "}")
+                    {
+                        i++;
+                        state = BlockParseState.Blocks;
+                    }
+                    else
+                    {
+                        if (i + 1 >= tokens.Length)
+                            throw Fail(lineNumber, "block palette entry needs '<index> \"<material>\"'");
+                        int rawIdx = Int(t, lineNumber);
+                        if (rawIdx <= 0 || rawIdx >= ushort.MaxValue)
+                            throw Fail(lineNumber, $"block palette index {rawIdx} is out of range");
+                        string matName = tokens[i + 1];
+                        ushort interned = doc.Blocks.InternMaterial(matName);
+                        if (interned == 0)
+                            throw Fail(lineNumber, $"block palette entry {rawIdx} has an empty material name");
+                        blockPalette[rawIdx] = interned;
+                        i += 2;
+                    }
+                    break;
+
+                case BlockParseState.ChunkExpectOpen:
+                    if (t != "{")
+                        throw Fail(lineNumber, $"expected '{{' after 'chunk', got '{t}'");
+                    i++;
+                    state = BlockParseState.Chunk;
+                    break;
+
+                case BlockParseState.Chunk:
+                    if (t == "}")
+                    {
+                        i++;
+                        state = BlockParseState.Blocks;
+                    }
+                    else if (t == "r")
+                    {
+                        // r <startIdx> <count> <matIdx> [<shape> <rot> <flags>]
+                        if (i + 3 >= tokens.Length)
+                            throw Fail(lineNumber, "'r' run record needs startIndex, count, and materialIndex");
+                        int startIdx = Int(tokens[i + 1], lineNumber);
+                        int count = Int(tokens[i + 2], lineNumber);
+                        int rawMat = Int(tokens[i + 3], lineNumber);
+                        if (startIdx < 0 || count <= 0 || startIdx + count > VmapBlockChunk.CellCount)
+                            throw Fail(lineNumber, $"block run [{startIdx}..{startIdx + count}) exceeds chunk bounds (0..4096)");
+                        if (!blockPalette.TryGetValue(rawMat, out ushort matIdx))
+                            throw Fail(lineNumber, $"block material index {rawMat} is not in the block palette");
+
+                        i += 4;
+                        BlockShape shape = BlockShape.Block;
+                        byte rot = 0, flags = 0;
+                        if (i < tokens.Length && IsNumericToken(tokens[i]))
+                        {
+                            if (i + 2 >= tokens.Length)
+                                throw Fail(lineNumber, "block run shape extension needs shape, rotation, and flags");
+                            int rawShape = Int(tokens[i], lineNumber);
+                            int rawRot = Int(tokens[i + 1], lineNumber);
+                            int rawFlags = Int(tokens[i + 2], lineNumber);
+                            if (rawShape < 0 || rawShape > (int)BlockShape.Arch)
+                                throw Fail(lineNumber, $"invalid block shape {rawShape}");
+                            if (rawRot < 0 || rawRot > 3)
+                                throw Fail(lineNumber, $"invalid block rotation {rawRot}");
+                            if (rawFlags < 0 || rawFlags > byte.MaxValue)
+                                throw Fail(lineNumber, $"invalid block flags {rawFlags}");
+                            shape = (BlockShape)rawShape;
+                            rot = (byte)rawRot;
+                            flags = (byte)rawFlags;
+                            i += 3;
+                        }
+
+                        var cell = new BlockCell(matIdx, shape, rot, flags);
+                        BlockCoord baseCoord = activeChunk.MinBlock;
+                        for (int k = 0; k < count; k++)
+                        {
+                            VmapBlockChunk.FromLinearIndex(startIdx + k, out int lx, out int ly, out int lz);
+                            doc.Blocks.SetCellInternal(baseCoord.X + lx, baseCoord.Y + ly, baseCoord.Z + lz, cell);
+                        }
+                        loadedAnyBlocks = true;
+                    }
+                    else if (t == "c")
+                    {
+                        // c <lx> <ly> <lz> <matIdx> [<shape> <rot> <flags>]
+                        if (i + 4 >= tokens.Length)
+                            throw Fail(lineNumber, "'c' cell record needs lx, ly, lz, and materialIndex");
+                        int lx = Int(tokens[i + 1], lineNumber);
+                        int ly = Int(tokens[i + 2], lineNumber);
+                        int lz = Int(tokens[i + 3], lineNumber);
+                        int rawMat = Int(tokens[i + 4], lineNumber);
+                        if ((uint)lx >= VmapBlockLayer.ChunkSize || (uint)ly >= VmapBlockLayer.ChunkSize || (uint)lz >= VmapBlockLayer.ChunkSize)
+                            throw Fail(lineNumber, $"block local coord ({lx},{ly},{lz}) is outside 0..15");
+                        if (!blockPalette.TryGetValue(rawMat, out ushort matIdx))
+                            throw Fail(lineNumber, $"block material index {rawMat} is not in the block palette");
+
+                        i += 5;
+                        BlockShape shape = BlockShape.Block;
+                        byte rot = 0, flags = 0;
+                        if (i < tokens.Length && IsNumericToken(tokens[i]))
+                        {
+                            if (i + 2 >= tokens.Length)
+                                throw Fail(lineNumber, "block cell shape extension needs shape, rotation, and flags");
+                            int rawShape = Int(tokens[i], lineNumber);
+                            int rawRot = Int(tokens[i + 1], lineNumber);
+                            int rawFlags = Int(tokens[i + 2], lineNumber);
+                            if (rawShape < 0 || rawShape > (int)BlockShape.Arch)
+                                throw Fail(lineNumber, $"invalid block shape {rawShape}");
+                            if (rawRot < 0 || rawRot > 3)
+                                throw Fail(lineNumber, $"invalid block rotation {rawRot}");
+                            if (rawFlags < 0 || rawFlags > byte.MaxValue)
+                                throw Fail(lineNumber, $"invalid block flags {rawFlags}");
+                            shape = (BlockShape)rawShape;
+                            rot = (byte)rawRot;
+                            flags = (byte)rawFlags;
+                            i += 3;
+                        }
+
+                        var cell = new BlockCell(matIdx, shape, rot, flags);
+                        BlockCoord baseCoord = activeChunk.MinBlock;
+                        doc.Blocks.SetCellInternal(baseCoord.X + lx, baseCoord.Y + ly, baseCoord.Z + lz, cell);
+                        loadedAnyBlocks = true;
+                    }
+                    else
+                    {
+                        throw Fail(lineNumber, $"unknown record '{t}' inside block chunk");
+                    }
+                    break;
+            }
+        }
+    }
+
+    private enum DecorParseState
+    {
+        None,
+        DecorExpectOpen,
+        Decor,
+        RecipeExpectOpen,
+        Recipe,
+    }
+
+    private static void ParseDecorLine(
+        VmapDocument doc,
+        string[] tokens,
+        int lineNumber,
+        ref DecorParseState state,
+        ref bool loadedAnyDecor)
+    {
+        int i = 0;
+        while (i < tokens.Length)
+        {
+            string t = tokens[i];
+            if (t == ";")
+            {
+                i++;
+                continue;
+            }
+
+            switch (state)
+            {
+                case DecorParseState.None:
+                    if (t != "decor")
+                        throw Fail(lineNumber, $"unexpected token '{t}' before 'decor'");
+                    i++;
+                    state = DecorParseState.DecorExpectOpen;
+                    break;
+
+                case DecorParseState.DecorExpectOpen:
+                    if (t != "{")
+                        throw Fail(lineNumber, $"expected '{{' after 'decor', got '{t}'");
+                    i++;
+                    state = DecorParseState.Decor;
+                    loadedAnyDecor = true;
+                    break;
+
+                case DecorParseState.Decor:
+                    if (t == "}")
+                    {
+                        i++;
+                        state = DecorParseState.None;
+                    }
+                    else if (t == "recipe")
+                    {
+                        i++;
+                        state = DecorParseState.RecipeExpectOpen;
+                    }
+                    else if (t == "correction")
+                    {
+                        if (i + 5 >= tokens.Length)
+                            throw Fail(lineNumber, "'correction' needs targetKey, overrideClass, roomName, roomRole, ignore");
+                        doc.Decor.Corrections.Add(new DecorCorrection
+                        {
+                            TargetKey = tokens[i + 1],
+                            OverrideClass = tokens[i + 2],
+                            RoomName = tokens[i + 3],
+                            RoomRole = tokens[i + 4],
+                            Ignore = Int(tokens[i + 5], lineNumber) != 0,
+                        });
+                        i += 6;
+                    }
+                    else if (t == "room")
+                    {
+                        if (i + 11 >= tokens.Length)
+                            throw Fail(lineNumber, "'room' override needs 11 fields");
+                        var ro = new DecorRoomOverride
+                        {
+                            RoomKey = tokens[i + 1],
+                            ThemeId = tokens[i + 2] == "-" ? null : tokens[i + 2],
+                            VariantId = tokens[i + 3] == "-" ? null : tokens[i + 3],
+                            Seed = tokens[i + 4] == "-" ? null : Int(tokens[i + 4], lineNumber),
+                            Detail = tokens[i + 5] == "-" ? null : Float(tokens[i + 5], lineNumber),
+                            Wear = tokens[i + 6] == "-" ? null : Float(tokens[i + 6], lineNumber),
+                            Clutter = tokens[i + 7] == "-" ? null : Float(tokens[i + 7], lineNumber),
+                            Greenery = tokens[i + 8] == "-" ? null : Float(tokens[i + 8], lineNumber),
+                            LightWarmth = tokens[i + 9] == "-" ? null : Float(tokens[i + 9], lineNumber),
+                            Brightness = tokens[i + 10] == "-" ? null : Float(tokens[i + 10], lineNumber),
+                        };
+                        string hiddenCsv = tokens[i + 11];
+                        if (!string.IsNullOrEmpty(hiddenCsv))
+                        {
+                            foreach (string layer in hiddenCsv.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                                ro.HiddenLayers.Add(layer);
+                        }
+                        doc.Decor.Recipe.RoomOverrides.Add(ro);
+                        i += 12;
+                    }
+                    else if (t == "piece")
+                    {
+                        if (i + 9 >= tokens.Length)
+                            throw Fail(lineNumber, "'piece' override needs 9 fields");
+                        doc.Decor.Recipe.PieceOverrides.Add(new DecorPieceOverride
+                        {
+                            PieceId = tokens[i + 1],
+                            Pinned = Int(tokens[i + 2], lineNumber) != 0,
+                            Removed = Int(tokens[i + 3], lineNumber) != 0,
+                            SwapModuleOrPropId = tokens[i + 4],
+                            NudgeOffset = new Vector3(
+                                Float(tokens[i + 5], lineNumber),
+                                Float(tokens[i + 6], lineNumber),
+                                Float(tokens[i + 7], lineNumber)),
+                            YawOffsetDeg = Float(tokens[i + 8], lineNumber),
+                            LightIntensityOverride = tokens[i + 9] == "-" ? null : Float(tokens[i + 9], lineNumber),
+                        });
+                        i += 10;
+                    }
+                    else if (t == "mask")
+                    {
+                        if (i + 7 >= tokens.Length)
+                            throw Fail(lineNumber, "'mask' needs targetKey, channel, cx, cy, cz, radius, strength");
+                        doc.Decor.Recipe.PaintedMasks.Add(new DecorPaintedMaskChannel
+                        {
+                            TargetKey = tokens[i + 1],
+                            Channel = tokens[i + 2],
+                            Center = new Vector3(
+                                Float(tokens[i + 3], lineNumber),
+                                Float(tokens[i + 4], lineNumber),
+                                Float(tokens[i + 5], lineNumber)),
+                            Radius = Float(tokens[i + 6], lineNumber),
+                            Strength = Float(tokens[i + 7], lineNumber),
+                        });
+                        i += 8;
+                    }
+                    else
+                    {
+                        throw Fail(lineNumber, $"unknown record '{t}' inside 'decor'");
+                    }
+                    break;
+
+                case DecorParseState.RecipeExpectOpen:
+                    if (t != "{")
+                        throw Fail(lineNumber, $"expected '{{' after 'recipe', got '{t}'");
+                    i++;
+                    state = DecorParseState.Recipe;
+                    break;
+
+                case DecorParseState.Recipe:
+                    if (t == "}")
+                    {
+                        i++;
+                        state = DecorParseState.Decor;
+                    }
+                    else if (t == "theme")
+                    {
+                        if (i + 1 >= tokens.Length)
+                            throw Fail(lineNumber, "'theme' needs a theme id");
+                        doc.Decor.Recipe.ThemeId = tokens[i + 1];
+                        i += 2;
+                    }
+                    else if (t == "variant")
+                    {
+                        if (i + 1 >= tokens.Length)
+                            throw Fail(lineNumber, "'variant' needs a variant id");
+                        doc.Decor.Recipe.VariantId = tokens[i + 1];
+                        i += 2;
+                    }
+                    else if (t == "seed")
+                    {
+                        if (i + 1 >= tokens.Length)
+                            throw Fail(lineNumber, "'seed' needs an integer");
+                        doc.Decor.Recipe.Seed = Int(tokens[i + 1], lineNumber);
+                        i += 2;
+                    }
+                    else if (t == "dials")
+                    {
+                        if (i + 6 >= tokens.Length)
+                            throw Fail(lineNumber, "'dials' needs 6 values (detail wear clutter greenery lightWarmth brightness)");
+                        doc.Decor.Recipe.Detail = Float(tokens[i + 1], lineNumber);
+                        doc.Decor.Recipe.Wear = Float(tokens[i + 2], lineNumber);
+                        doc.Decor.Recipe.Clutter = Float(tokens[i + 3], lineNumber);
+                        doc.Decor.Recipe.Greenery = Float(tokens[i + 4], lineNumber);
+                        doc.Decor.Recipe.LightWarmth = Float(tokens[i + 5], lineNumber);
+                        doc.Decor.Recipe.Brightness = Float(tokens[i + 6], lineNumber);
+                        i += 7;
+                    }
+                    else if (t == "keep")
+                    {
+                        if (i + 3 >= tokens.Length)
+                            throw Fail(lineNumber, "'keep' needs 3 flags (keepItems keepCustomTextures keepCustomLights)");
+                        doc.Decor.Recipe.KeepItems = Int(tokens[i + 1], lineNumber) != 0;
+                        doc.Decor.Recipe.KeepCustomTextures = Int(tokens[i + 2], lineNumber) != 0;
+                        doc.Decor.Recipe.KeepCustomLights = Int(tokens[i + 3], lineNumber) != 0;
+                        i += 4;
+                    }
+                    else
+                    {
+                        throw Fail(lineNumber, $"unknown record '{t}' inside 'decor.recipe'");
+                    }
+                    break;
+            }
+        }
+    }
+
+    private static string[] TokenizeBlocks(string line, int lineNumber)
+    {
+        var tokens = new List<string>(16);
+        var sb = new StringBuilder(32);
+        int i = 0;
+
+        while (i < line.Length)
+        {
+            while (i < line.Length && char.IsWhiteSpace(line[i]))
+                i++;
+            if (i >= line.Length)
+                break;
+
+            if (line[i] == '/' && i + 1 < line.Length && line[i + 1] == '/')
+                break;
+
+            if (line[i] is '{' or '}' or ';')
+            {
+                tokens.Add(line[i].ToString());
+                i++;
+                continue;
+            }
+
+            if (line[i] == '"')
+            {
+                i++;
+                sb.Clear();
+                bool closed = false;
+                while (i < line.Length)
+                {
+                    char c = line[i++];
+                    if (c == '\\' && i < line.Length)
+                    {
+                        char esc = line[i++];
+                        sb.Append(esc switch
+                        {
+                            'n' => '\n',
+                            'r' => '\r',
+                            '"' => '"',
+                            '\\' => '\\',
+                            _ => esc,
+                        });
+                        continue;
+                    }
+                    if (c == '"')
+                    {
+                        closed = true;
+                        break;
+                    }
+                    sb.Append(c);
+                }
+                if (!closed)
+                    throw Fail(lineNumber, "unterminated quoted string");
+                tokens.Add(sb.ToString());
+                continue;
+            }
+
+            int start = i;
+            while (i < line.Length && !char.IsWhiteSpace(line[i]) && line[i] is not ('{' or '}' or ';'))
+                i++;
+            tokens.Add(line[start..i]);
+        }
+
+        return tokens.ToArray();
+    }
+
+    private static bool IsNumericToken(string s)
+        => s.Length > 0 && (char.IsAsciiDigit(s[0]) || (s[0] == '-' && s.Length > 1 && char.IsAsciiDigit(s[1])));
 
     private static void ApplyManifest(VmapDocument doc, string key, string value)
     {

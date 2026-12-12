@@ -1,5 +1,6 @@
 using System.Threading;
 using Godot;
+using VortexArena.Formats.Vmap;
 using NVec3 = System.Numerics.Vector3;
 
 namespace VortexArena.Game.Vmap;
@@ -526,6 +527,327 @@ public static class EditorLightBake
     private static int _running;
     private static int _finished;
     private static int _cancel;
+    private static VmapLightmapAtlas? _finishedAtlas;
+
+    /// <summary>
+    /// Retrieve and clear the completed <see cref="VmapLightmapAtlas"/> produced by
+    /// <see cref="RunBackgroundLightmapAtlas"/>, or null when the last finished bake was a vertex bake.
+    /// </summary>
+    public static VmapLightmapAtlas? TakeFinishedAtlas() => Interlocked.Exchange(ref _finishedAtlas, null);
+
+    /// <summary>
+    /// Bake a per-face <see cref="VmapLightmapAtlas"/> for <paramref name="doc"/> synchronously using the
+    /// armed q3map2 light model (<see cref="Sample"/> direct + dirt + deluxemap, <see cref="SampleBounce"/>
+    /// multi-bounce radiosity, and chart-local buried-luxel fill).
+    /// </summary>
+    public static VmapLightmapAtlas BakeLightmapAtlas(
+        VmapDocument doc,
+        VmapSurfaceOptions? options = null,
+        float luxelSize = VmapLightmapAtlas.DefaultLuxelSize,
+        int pageSize = VmapLightmapAtlas.DefaultPageSize,
+        Func<string, Color>? albedoLookup = null)
+    {
+        ArgumentNullException.ThrowIfNull(doc);
+        VmapLightmapAtlas atlas = VmapLightmapAtlas.BuildCharts(doc, options, luxelSize, pageSize);
+        if (atlas.IsEmpty)
+            return atlas;
+
+        Dictionary<(int BrushId, int FaceIndex), Color> chartAlbedos =
+            ResolveChartAlbedos(doc, atlas, albedoLookup);
+        BakeAtlasCore(atlas, chartAlbedos, trackProgress: false);
+        return atlas;
+    }
+
+    /// <summary>
+    /// Populate a pre-built <see cref="VmapLightmapAtlas"/> off the main thread using the armed lights and
+    /// occluder index, publishing progress through <see cref="Progress"/>/<see cref="ProgressTotal"/> and the
+    /// finished atlas through <see cref="TakeFinishedAtlas"/>.
+    /// </summary>
+    public static async System.Threading.Tasks.Task RunBackgroundLightmapAtlas(
+        VmapLightmapAtlas atlas,
+        IReadOnlyDictionary<(int BrushId, int FaceIndex), Color>? chartAlbedos = null)
+    {
+        ArgumentNullException.ThrowIfNull(atlas);
+        if (atlas.IsEmpty || _grid is null)
+        {
+            Interlocked.Exchange(ref _finishedAtlas, atlas);
+            Volatile.Write(ref _finished, 1);
+            return;
+        }
+
+        Volatile.Write(ref _running, 1);
+        Volatile.Write(ref _progress, 0);
+        Volatile.Write(ref _cancel, 0);
+        Interlocked.Exchange(ref _finishedAtlas, null);
+
+        VmapLightmapChart[] ordered = atlas.GetOrderedCharts();
+        int totalLuxels = 0;
+        for (int i = 0; i < ordered.Length; i++)
+            totalLuxels += ordered[i].Width * ordered[i].Height;
+        ProgressTotal = totalLuxels * (_bounceWanted ? 2 : 1);
+        CapturedOffered = totalLuxels;
+        CapturedUnique = totalLuxels;
+        _phase = "direct";
+
+        try
+        {
+            await System.Threading.Tasks.Task.Run(() =>
+            {
+                BakeAtlasCore(atlas, chartAlbedos, trackProgress: true);
+            }).ConfigureAwait(false);
+
+            if (Volatile.Read(ref _cancel) == 0)
+                Interlocked.Exchange(ref _finishedAtlas, atlas);
+        }
+        finally
+        {
+            Volatile.Write(ref _running, 0);
+            Volatile.Write(ref _finished, 1);
+        }
+    }
+
+    private static Dictionary<(int BrushId, int FaceIndex), Color> ResolveChartAlbedos(
+        VmapDocument doc, VmapLightmapAtlas atlas, Func<string, Color>? albedoLookup)
+    {
+        var result = new Dictionary<(int BrushId, int FaceIndex), Color>(atlas.Charts.Count);
+        if (albedoLookup is null)
+        {
+            foreach ((int BrushId, int FaceIndex) key in atlas.Charts.Keys)
+                result[key] = _greyAlbedo;
+            return result;
+        }
+
+        var brushesById = new Dictionary<int, VmapBrush>(doc.Brushes.Count);
+        for (int i = 0; i < doc.Brushes.Count; i++)
+            brushesById[doc.Brushes[i].Id] = doc.Brushes[i];
+
+        foreach ((int BrushId, int FaceIndex) key in atlas.Charts.Keys)
+        {
+            if (brushesById.TryGetValue(key.BrushId, out VmapBrush? brush)
+                && key.FaceIndex >= 0
+                && key.FaceIndex < brush.Faces.Count)
+            {
+                result[key] = albedoLookup(brush.Faces[key.FaceIndex].Material);
+            }
+            else
+            {
+                result[key] = _greyAlbedo;
+            }
+        }
+
+        return result;
+    }
+
+    private static void BakeAtlasCore(
+        VmapLightmapAtlas atlas,
+        IReadOnlyDictionary<(int BrushId, int FaceIndex), Color>? chartAlbedos,
+        bool trackProgress)
+    {
+        VmapLightmapChart[] ordered = atlas.GetOrderedCharts();
+        if (ordered.Length == 0)
+            return;
+
+        var chartLights = new NVec3[ordered.Length][];
+        var chartDeluxes = new NVec3[ordered.Length][];
+        var chartDirts = new float[ordered.Length][];
+        var chartBuried = new bool[ordered.Length][];
+        float baseLuxelArea = MathF.Max(1e-4f, atlas.LuxelSize * atlas.LuxelSize);
+
+        // Pass 1: Direct light + dirt + deluxemap + bounce gather across cores.
+        _phase = "direct";
+        RunBudgeted(ordered.Length, c =>
+        {
+            if (Volatile.Read(ref _cancel) != 0)
+                return;
+
+            VmapLightmapChart chart = ordered[c];
+            int w = chart.Width;
+            int h = chart.Height;
+            int count = w * h;
+            var lights = new NVec3[count];
+            var deluxes = new NVec3[count];
+            var dirts = new float[count];
+            var buried = new bool[count];
+
+            Color albedo = chartAlbedos is not null
+                && chartAlbedos.TryGetValue((chart.BrushId, chart.FaceIndex), out Color resolved)
+                ? resolved
+                : _greyAlbedo;
+            float bounceAreaScale = Math.Clamp(chart.LuxelArea / baseLuxelArea, 0.01f, 64f);
+
+            for (int ly = 0; ly < h; ly++)
+            {
+                int row = ly * w;
+                for (int lx = 0; lx < w; lx++)
+                {
+                    NVec3 pos = chart.LuxelWorldPosition(lx, ly);
+                    Color direct = SampleDirect(
+                        pos, chart.Normal, chart.Normal, albedo,
+                        out float dirt, out NVec3 ld, out bool isBuried, bounceAreaScale);
+                    int idx = row + lx;
+                    lights[idx] = new NVec3(direct.R, direct.G, direct.B);
+                    deluxes[idx] = ld;
+                    dirts[idx] = dirt;
+                    buried[idx] = isBuried;
+                }
+            }
+
+            chartLights[c] = lights;
+            chartDeluxes[c] = deluxes;
+            chartDirts[c] = dirts;
+            chartBuried[c] = buried;
+
+            if (trackProgress)
+                Interlocked.Add(ref _progress, count);
+        });
+
+        if (Volatile.Read(ref _cancel) != 0)
+            return;
+
+        // Pass 2: Multi-bounce radiosity gather scaled by each luxel's dirt factor.
+        _phase = "bounce";
+        if (_bounceWanted && BuildBounceLights(atlas.LuxelSize) > 0)
+        {
+            RunBudgeted(ordered.Length, c =>
+            {
+                if (Volatile.Read(ref _cancel) != 0)
+                    return;
+
+                VmapLightmapChart chart = ordered[c];
+                int w = chart.Width;
+                int h = chart.Height;
+                NVec3[] lights = chartLights[c];
+                float[] dirts = chartDirts[c];
+
+                for (int ly = 0; ly < h; ly++)
+                {
+                    int row = ly * w;
+                    for (int lx = 0; lx < w; lx++)
+                    {
+                        int idx = row + lx;
+                        Color bounce = SampleBounce(chart.LuxelWorldPosition(lx, ly), chart.Normal);
+                        float d = dirts[idx];
+                        lights[idx] += new NVec3(bounce.R * d, bounce.G * d, bounce.B * d);
+                    }
+                }
+
+                if (trackProgress)
+                    Interlocked.Add(ref _progress, w * h);
+            });
+        }
+        else if (trackProgress && _bounceWanted)
+        {
+            int total = 0;
+            for (int i = 0; i < ordered.Length; i++)
+                total += ordered[i].Width * ordered[i].Height;
+            Interlocked.Add(ref _progress, total);
+        }
+
+        if (Volatile.Read(ref _cancel) != 0)
+            return;
+
+        // Pass 3: Chart-local buried/seam luxel repair (never crosses walls into neighboring faces).
+        _phase = "finalize";
+        int totalFilled = 0;
+        for (int c = 0; c < ordered.Length; c++)
+            totalFilled += FillBuriedChartLuxels(ordered[c], chartLights[c], chartDeluxes[c], chartBuried[c]);
+        FilledSamples = totalFilled;
+
+        var lightDict = new Dictionary<(int BrushId, int FaceIndex), NVec3[]>(ordered.Length);
+        var deluxeDict = new Dictionary<(int BrushId, int FaceIndex), NVec3[]>(ordered.Length);
+        for (int c = 0; c < ordered.Length; c++)
+        {
+            (int, int) key = (ordered[c].BrushId, ordered[c].FaceIndex);
+            lightDict[key] = chartLights[c];
+            deluxeDict[key] = chartDeluxes[c];
+        }
+
+        atlas.EncodeSamples(lightDict, deluxeDict);
+        EncodeRange = atlas.EncodeRange;
+    }
+
+    /// <summary>
+    /// Iteratively replace buried (inside-solid) or isolated-black seam luxels on a single chart using
+    /// 8-connected open lit neighbors on the SAME face chart so bilinear filtering near face edges never
+    /// bleeds black seams while legitimately dark rooms remain dark.
+    /// </summary>
+    private static int FillBuriedChartLuxels(
+        VmapLightmapChart chart, NVec3[] lights, NVec3[] deluxes, bool[] buried)
+    {
+        int w = chart.Width;
+        int h = chart.Height;
+        int filled = 0;
+        var nextLights = new NVec3[lights.Length];
+        var nextDeluxes = new NVec3[deluxes.Length];
+        var nextBuried = new bool[buried.Length];
+
+        for (int pass = 0; pass < 4; pass++)
+        {
+            Array.Copy(lights, nextLights, lights.Length);
+            Array.Copy(deluxes, nextDeluxes, deluxes.Length);
+            Array.Copy(buried, nextBuried, buried.Length);
+            int passFilled = 0;
+
+            for (int ly = 0; ly < h; ly++)
+            {
+                for (int lx = 0; lx < w; lx++)
+                {
+                    int idx = ly * w + lx;
+                    bool isBuried = buried[idx];
+                    float luma = lights[idx].X + lights[idx].Y + lights[idx].Z;
+                    if (!isBuried && luma > 1e-4f)
+                        continue;
+
+                    NVec3 sumL = NVec3.Zero;
+                    NVec3 sumD = NVec3.Zero;
+                    int openLit = 0;
+
+                    for (int dy = -1; dy <= 1; dy++)
+                    {
+                        int ny = ly + dy;
+                        if (ny < 0 || ny >= h)
+                            continue;
+                        for (int dx = -1; dx <= 1; dx++)
+                        {
+                            if (dx == 0 && dy == 0)
+                                continue;
+                            int nx = lx + dx;
+                            if (nx < 0 || nx >= w)
+                                continue;
+                            int nIdx = ny * w + nx;
+                            if (buried[nIdx])
+                                continue;
+                            NVec3 nl = lights[nIdx];
+                            if (nl.X + nl.Y + nl.Z <= 1e-4f)
+                                continue;
+                            sumL += nl;
+                            sumD += deluxes[nIdx];
+                            openLit++;
+                        }
+                    }
+
+                    // Buried corner luxels accept >= 1 valid neighbor; unburied zero luxels need >= 3 neighbors.
+                    if (openLit < (isBuried ? 1 : 3))
+                        continue;
+
+                    nextLights[idx] = sumL / openLit;
+                    nextDeluxes[idx] = sumD.LengthSquared() > 1e-8f ? NVec3.Normalize(sumD) : chart.Normal;
+                    nextBuried[idx] = false;
+                    passFilled++;
+                }
+            }
+
+            if (passFilled == 0)
+                break;
+
+            Array.Copy(nextLights, lights, lights.Length);
+            Array.Copy(nextDeluxes, deluxes, deluxes.Length);
+            Array.Copy(nextBuried, buried, buried.Length);
+            filled += passFilled;
+        }
+
+        return filled;
+    }
 
     /// <summary>
     /// Ask a running bake to stop and wait briefly for it to notice.
@@ -913,7 +1235,7 @@ public static class EditorLightBake
 
     private static Color SampleDirect(
         NVec3 position, NVec3 shadeNormal, NVec3 geoNormal, Color albedo,
-        out float dirt, out NVec3 lightDir, out bool buried)
+        out float dirt, out NVec3 lightDir, out bool buried, float bounceAreaScale = 1f)
     {
         dirt = 1f;
         lightDir = shadeNormal;
@@ -937,9 +1259,11 @@ public static class EditorLightBake
         // they are already in `direct` and therefore already feed the bounce. No special case needed.
         Color received = direct;
 
-        if (_bounceWanted && (received.R > 0.001f || received.G > 0.001f || received.B > 0.001f))
+        if (_bounceWanted && !buried && (received.R > 0.001f || received.G > 0.001f || received.B > 0.001f))
             AccumulateBounce(position, shadeNormal, new Color(
-                received.R * albedo.R, received.G * albedo.G, received.B * albedo.B));
+                received.R * albedo.R * bounceAreaScale,
+                received.G * albedo.G * bounceAreaScale,
+                received.B * albedo.B * bounceAreaScale));
 
         return direct;
     }
@@ -1133,7 +1457,13 @@ public static class EditorLightBake
     /// the two passes. Emitters sit just off their region's average surface, tinted by what arrived there,
     /// scaled by <see cref="BounceAlbedo"/>.
     /// </summary>
-    public static int BuildBounceLights()
+    public static int BuildBounceLights() => BuildBounceLights(0f);
+
+    /// <summary>
+    /// Turn the accumulated received light into virtual emitters, optionally overriding the nominal luxel
+    /// spacing used to convert sample sums to world surface area (used by lightmap-atlas bakes).
+    /// </summary>
+    public static int BuildBounceLights(float sampleSpacingOverride)
     {
         if (!_bounceWanted || _bounceAccum.IsEmpty)
         {
@@ -1141,6 +1471,7 @@ public static class EditorLightBake
             return 0;
         }
 
+        float spacing = sampleSpacingOverride > 0f ? sampleSpacingOverride : SampleSpacing;
         var pos = new List<NVec3>(_bounceAccum.Count);
         var nrm = new List<NVec3>(_bounceAccum.Count);
         var col = new List<NVec3>(_bounceAccum.Count);   // rgb energy, unnormalised
@@ -1165,7 +1496,7 @@ public static class EditorLightBake
             // Multiplying by the luxel's own area states the intent directly: one sample stands for one
             // luxel of surface. The result no longer moves when sample density does, so cl_editor_bake_luxel
             // is now a quality knob rather than a brightness knob, which it had silently been all along.
-            col.Add(new NVec3(acc.R, acc.G, acc.B) * (BounceEmitterScale * SampleSpacing * SampleSpacing));
+            col.Add(new NVec3(acc.R, acc.G, acc.B) * (BounceEmitterScale * spacing * spacing));
         }
 
         // Bounces 2..N as EMITTER-TO-EMITTER radiosity. Iterating at the patch level is what makes "8

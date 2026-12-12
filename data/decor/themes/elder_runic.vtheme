@@ -1,0 +1,717 @@
+// vtheme 1
+theme "elder_runic" {
+  display_name "Elder Runic"
+  version 1
+  category Gothic
+  asset_source ShippedOnly
+  description "Classic Quake-style eldritch stronghold of brooding olive-umber cyclopean stone, corroded iron ribs, glowing arcane glyphs, mire moss, and flickering torches."
+  tags "quake" "eldritch" "runic" "lovecraft" "gothic" "dark" "moss" "arcane"
+
+  gameplay_keep {
+    keep_collision true
+    keep_items true
+    keep_custom_textures false
+    keep_custom_lights false
+  }
+
+  materials {
+    role Floor {
+      base_texture "textures/stein1x/floor/floor_tile01"
+      tex_scale 1.15
+      grade {
+        tint 0.82 0.76 0.6
+        hue_shift 6
+        saturation 1.05
+        contrast 1.22
+        brightness 0.84
+      }
+      layer {
+        texture "textures/stein1x/terrain/terrain_mossystone02"
+        channel Moss
+        blend Vertex
+        strength 0.44
+        contrast 1.35
+        scale 1.4
+        height_min 0
+        height_max 0
+        grade {
+          tint 0.7 0.9 0.52
+          hue_shift 4
+          saturation 1.15
+          contrast 1.12
+          brightness 0.82
+        }
+      }
+      layer {
+        texture "textures/terrain01x/ground/mud01"
+        channel Damp
+        blend Vertex
+        strength 0.4
+        contrast 1.3
+        scale 1.6
+        height_min 0
+        height_max 0
+        grade {
+          tint 0.68 0.6 0.44
+          hue_shift 4
+          saturation 0.95
+          contrast 1.14
+          brightness 0.78
+        }
+      }
+    }
+    role FloorTrim {
+      base_texture "textures/exx/base/base_metal04"
+      tex_scale 1
+      grade {
+        tint 0.76 0.72 0.58
+        hue_shift 4
+        saturation 0.92
+        contrast 1.22
+        brightness 0.78
+      }
+    }
+    role WallLower {
+      base_texture "textures/terrain01x/rock/rock01"
+      tex_scale 1
+      grade {
+        tint 0.82 0.74 0.56
+        hue_shift 6
+        saturation 1.04
+        contrast 1.24
+        brightness 0.8
+      }
+      layer {
+        texture "textures/terrain01x/ground/mud01"
+        channel Damp
+        blend Vertex
+        strength 0.48
+        contrast 1.3
+        scale 1.5
+        height_min 0
+        height_max 56
+        grade {
+          tint 0.64 0.58 0.42
+          hue_shift 4
+          saturation 0.95
+          contrast 1.15
+          brightness 0.76
+        }
+      }
+      layer {
+        texture "textures/stein1x/terrain/terrain_mossystone02"
+        channel Moss
+        blend Vertex
+        strength 0.42
+        contrast 1.35
+        scale 1.4
+        height_min 0
+        height_max 104
+        grade {
+          tint 0.66 0.88 0.5
+          hue_shift 4
+          saturation 1.18
+          contrast 1.1
+          brightness 0.82
+        }
+      }
+    }
+    role WallMain {
+      base_texture "textures/stein1x/wall/wall_cement06"
+      tex_scale 1
+      grade {
+        tint 0.86 0.78 0.6
+        hue_shift 6
+        saturation 1.04
+        contrast 1.22
+        brightness 0.84
+      }
+      layer {
+        texture "textures/stein1x/base/base_cracks"
+        channel Wear
+        blend Vertex
+        strength 0.4
+        contrast 1.35
+        scale 1.4
+        height_min 0
+        height_max 0
+        grade {
+          tint 0.72 0.66 0.52
+          hue_shift 4
+          saturation 0.95
+          contrast 1.2
+          brightness 0.8
+        }
+      }
+      layer {
+        texture "textures/stein1x/terrain/terrain_mossystone01"
+        channel Moss
+        blend Vertex
+        strength 0.36
+        contrast 1.4
+        scale 1.4
+        height_min 0
+        height_max 152
+        grade {
+          tint 0.66 0.88 0.5
+          hue_shift 4
+          saturation 1.15
+          contrast 1.1
+          brightness 0.82
+        }
+      }
+      layer {
+        texture "textures/liquids_slime/slime0"
+        channel Emissive
+        blend Add
+        strength 0.16
+        contrast 1.5
+        scale 1.8
+        height_min 32
+        height_max 160
+        grade {
+          tint 0.52 1.14 0.68
+          hue_shift 0
+          saturation 1.3
+          contrast 1.15
+          brightness 0.88
+        }
+      }
+    }
+    role WallUpper {
+      base_texture "textures/trak4x/wall/wall_brick2"
+      tex_scale 1
+      grade {
+        tint 0.8 0.74 0.58
+        hue_shift 6
+        saturation 1
+        contrast 1.22
+        brightness 0.8
+      }
+      layer {
+        texture "textures/stein1x/terrain/terrain_mossystone03"
+        channel Vines
+        blend Vertex
+        strength 0.34
+        contrast 1.35
+        scale 1.3
+        height_min 96
+        height_max 288
+        grade {
+          tint 0.62 0.86 0.48
+          hue_shift 4
+          saturation 1.18
+          contrast 1.1
+          brightness 0.8
+        }
+      }
+    }
+    role Ceiling {
+      base_texture "textures/stein1x/base/base_crete02"
+      tex_scale 1
+      grade {
+        tint 0.72 0.68 0.56
+        hue_shift 4
+        saturation 0.92
+        contrast 1.22
+        brightness 0.74
+      }
+    }
+    role Pillar {
+      base_texture "textures/stein1x/wall/wall_cement02"
+      tex_scale 1
+      grade {
+        tint 0.84 0.76 0.58
+        hue_shift 6
+        saturation 1.04
+        contrast 1.24
+        brightness 0.82
+      }
+      layer {
+        texture "textures/stein1x/terrain/terrain_mossystone02"
+        channel Moss
+        blend Vertex
+        strength 0.34
+        contrast 1.35
+        scale 1.5
+        height_min 0
+        height_max 112
+        grade {
+          tint 0.66 0.88 0.5
+          hue_shift 4
+          saturation 1.15
+          contrast 1.1
+          brightness 0.82
+        }
+      }
+    }
+    role Arch {
+      base_texture "textures/stein1x/trim/trim_cement01"
+      tex_scale 1
+      grade {
+        tint 0.82 0.76 0.6
+        hue_shift 6
+        saturation 1.02
+        contrast 1.24
+        brightness 0.82
+      }
+    }
+    role StairTread {
+      base_texture "textures/terrain01x/rock/rock02"
+      tex_scale 1.15
+      grade {
+        tint 0.8 0.74 0.58
+        hue_shift 6
+        saturation 1.02
+        contrast 1.22
+        brightness 0.82
+      }
+    }
+    role StairRiser {
+      base_texture "textures/exx/base/base_metal04"
+      tex_scale 1
+      grade {
+        tint 0.74 0.68 0.54
+        hue_shift 4
+        saturation 0.96
+        contrast 1.24
+        brightness 0.76
+      }
+    }
+    role Ramp {
+      base_texture "textures/narmorx/floor/pavement"
+      tex_scale 1
+      grade {
+        tint 0.82 0.76 0.6
+        hue_shift 6
+        saturation 1.02
+        contrast 1.22
+        brightness 0.82
+      }
+    }
+    role DoorFrame {
+      base_texture "textures/exx/base/base_metal05rust"
+      tex_scale 1
+      grade {
+        tint 0.82 0.74 0.54
+        hue_shift 6
+        saturation 1.06
+        contrast 1.24
+        brightness 0.8
+      }
+    }
+    role WindowFrame {
+      base_texture "textures/exx/base/base_metal04"
+      tex_scale 1
+      grade {
+        tint 0.74 0.7 0.58
+        hue_shift 4
+        saturation 0.94
+        contrast 1.24
+        brightness 0.78
+      }
+    }
+    role WindowGlass {
+      base_texture "textures/glassx/base/hexglass"
+      tex_scale 1
+      grade {
+        tint 0.68 1.12 0.76
+        hue_shift 0
+        saturation 1.28
+        contrast 1.12
+        brightness 0.96
+      }
+    }
+    role Trim {
+      base_texture "textures/trak4x/base/base_rust1"
+      tex_scale 1
+      grade {
+        tint 0.86 0.74 0.54
+        hue_shift 4
+        saturation 1.08
+        contrast 1.22
+        brightness 0.82
+      }
+    }
+    role MetalAccent {
+      base_texture "textures/exx/base/base_metal04"
+      tex_scale 1
+      grade {
+        tint 0.76 0.72 0.6
+        hue_shift 4
+        saturation 0.95
+        contrast 1.24
+        brightness 0.78
+      }
+    }
+    role Detail {
+      base_texture "textures/liquids_slime/slime0"
+      tex_scale 1
+      grade {
+        tint 0.64 1.22 0.72
+        hue_shift 0
+        saturation 1.35
+        contrast 1.16
+        brightness 1.02
+      }
+    }
+  }
+
+  variant "mire" {
+    display_name "Mire"
+    grade {
+      tint 0.98 0.96 0.86
+      hue_shift 4
+      saturation 1.02
+      contrast 1.08
+      brightness 0.94
+    }
+    dirt_bias 1.35
+    wear_bias 1.25
+    greenery_bias 1.55
+    light_warmth 0.25
+    brightness 0.92
+    sun_color 0.9 0.86 0.62
+    sun_direction 0.48 -0.32 0.82
+    ambient_color 0.1 0.11 0.08
+    fog_color 0.1 0.11 0.07
+    fog_density 0.0008
+    sky "textures/skies/polluted_earth"
+  }
+
+  variant "sanctum" {
+    display_name "Sanctum"
+    grade {
+      tint 0.86 0.84 1.12
+      hue_shift -24
+      saturation 1.18
+      contrast 1.14
+      brightness 0.92
+    }
+    dirt_bias 0.9
+    wear_bias 1.05
+    greenery_bias 0.95
+    light_warmth -0.35
+    brightness 0.9
+    sun_color 0.76 0.68 1.14
+    sun_direction -0.44 0.34 0.83
+    ambient_color 0.08 0.07 0.14
+    fog_color 0.07 0.06 0.13
+    fog_density 0.00075
+    sky "textures/skies/purple_nebulae"
+  }
+
+  variant "blood_moon" {
+    display_name "Blood Moon"
+    grade {
+      tint 1.18 0.82 0.74
+      hue_shift -8
+      saturation 1.16
+      contrast 1.16
+      brightness 0.92
+    }
+    dirt_bias 1.2
+    wear_bias 1.35
+    greenery_bias 0.65
+    light_warmth 0.75
+    brightness 0.9
+    sun_color 1.22 0.46 0.36
+    sun_direction 0.62 -0.22 0.75
+    ambient_color 0.14 0.06 0.06
+    fog_color 0.15 0.06 0.05
+    fog_density 0.00085
+    sky "textures/skies/distant_sunset"
+  }
+
+  kit {
+    rule "eld_skirting" {
+      kind Sweep
+      target WallFoot
+      profile "skirting_heavy"
+      material_role FloorTrim
+      secondary_role WallLower
+      relief_depth 7
+      width 18
+      height 22
+      spacing 0
+      min_span 32
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Heavy cyclopean iron-bound plinth anchors eldritch dungeon walls."
+    }
+    rule "eld_gothic_crown" {
+      kind Sweep
+      target WallHead
+      profile "trim_gothic"
+      material_role Trim
+      secondary_role WallUpper
+      relief_depth 14
+      width 20
+      height 22
+      spacing 0
+      min_span 48
+      max_span 0
+      min_height 96
+      density_weight 1
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Carved runic crown molding rims high temple walls."
+    }
+    rule "eld_pointed_arch" {
+      kind Module
+      target Doorway
+      profile "pointed_arch"
+      material_role Arch
+      secondary_role DoorFrame
+      relief_depth 8
+      width 96
+      height 128
+      spacing 0
+      min_span 48
+      max_span 320
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.85
+      soft false
+      emits_light false
+      reason "Steep Gothic stone archway frames classic Quake-era dungeon doors."
+    }
+    rule "eld_window_tracery" {
+      kind Module
+      target Window
+      profile "window_tracery"
+      material_role WindowFrame
+      secondary_role WindowGlass
+      relief_depth 7
+      width 80
+      height 112
+      spacing 0
+      min_span 48
+      max_span 288
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.9
+      soft false
+      emits_light false
+      reason "Heavy iron-and-stone tracery divides eldritch lancet windows."
+    }
+    rule "eld_pillar_plinth" {
+      kind Module
+      target Pillar
+      profile "pillar_plinth_cap"
+      material_role MetalAccent
+      secondary_role Pillar
+      relief_depth 8
+      width 48
+      height 192
+      spacing 0
+      min_span 24
+      max_span 192
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Stepped stone-and-iron plinth collars dress ancient keep piers."
+    }
+    rule "eld_buttress" {
+      kind Module
+      target WallBay
+      profile "buttress_rib"
+      material_role Pillar
+      secondary_role MetalAccent
+      relief_depth 8
+      width 36
+      height 192
+      spacing 224
+      min_span 128
+      max_span 0
+      min_height 0
+      density_weight 0.95
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Cyclopean stone buttresses break up brooding dungeon walls."
+    }
+    rule "eld_vault_rib" {
+      kind Module
+      target CeilingRib
+      profile "vault_rib"
+      material_role Arch
+      secondary_role Ceiling
+      relief_depth 18
+      width 192
+      height 28
+      spacing 224
+      min_span 128
+      max_span 0
+      min_height 128
+      density_weight 0.95
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Heavy stone vault ribs span dark overhead ceilings."
+    }
+    rule "eld_torch" {
+      kind LightFixture
+      target Pillar
+      profile "torch_sconce"
+      material_role MetalAccent
+      secondary_role Detail
+      relief_depth 10
+      width 12
+      height 24
+      spacing 192
+      min_span 64
+      max_span 0
+      min_height 76
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.85
+      soft false
+      emits_light true
+      light_color 1.24 0.78 0.34
+      light_intensity 1.4
+      light_radius 300
+      reason "Flickering iron torches light dark mossy corridors with Quake-style amber pools."
+    }
+    rule "eld_brazier" {
+      kind LightFixture
+      target Alcove
+      profile "brazier"
+      material_role MetalAccent
+      secondary_role Detail
+      relief_depth 24
+      width 28
+      height 36
+      spacing 0
+      min_span 64
+      max_span 192
+      min_height 0
+      density_weight 0.9
+      dial Clutter
+      dial_sensitivity 0.9
+      soft false
+      emits_light true
+      light_color 1.26 0.74 0.3
+      light_intensity 1.6
+      light_radius 340
+      reason "Iron altar brazier marks recessed alcoves with warm firelight."
+    }
+    rule "eld_glow_rune" {
+      kind LightFixture
+      target WallBay
+      profile "glow_rune"
+      material_role Detail
+      secondary_role MetalAccent
+      relief_depth 5
+      width 28
+      height 28
+      spacing 224
+      min_span 96
+      max_span 0
+      min_height 88
+      density_weight 0.95
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light true
+      light_color 0.58 1.24 0.66
+      light_intensity 1.15
+      light_radius 240
+      reason "Arcane elder rune glows with eldritch jade energy on dungeon bays."
+    }
+    rule "eld_tablet" {
+      kind Prop
+      target WallBay
+      profile "rune_tablet"
+      material_role Arch
+      secondary_role Detail
+      relief_depth 6
+      width 32
+      height 46
+      spacing 224
+      min_span 96
+      max_span 0
+      min_height 36
+      density_weight 0.9
+      dial Clutter
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Weathered stone rune tablet sets occult lore into flat wall bays."
+    }
+    rule "eld_banner" {
+      kind Prop
+      target WallBay
+      profile "wall_banner"
+      material_role Trim
+      secondary_role MetalAccent
+      relief_depth 6
+      width 32
+      height 74
+      spacing 288
+      min_span 128
+      max_span 0
+      min_height 64
+      density_weight 0.75
+      dial Clutter
+      dial_sensitivity 1
+      soft true
+      emits_light false
+      reason "Aged runic standard hangs high along elder halls."
+    }
+    rule "eld_moss" {
+      kind FoliageCluster
+      target FloorMargin
+      profile "moss_clump"
+      material_role Detail
+      secondary_role Floor
+      relief_depth 10
+      width 26
+      height 12
+      spacing 192
+      min_span 64
+      max_span 0
+      min_height 0
+      density_weight 0.85
+      dial Greenery
+      dial_sensitivity 1.4
+      soft true
+      emits_light false
+      reason "Damp mire moss settles along stone corners."
+    }
+    rule "eld_vines" {
+      kind FoliageCluster
+      target WallHead
+      profile "hanging_vines"
+      material_role Detail
+      secondary_role WallUpper
+      relief_depth 8
+      width 36
+      height 72
+      spacing 224
+      min_span 96
+      max_span 0
+      min_height 112
+      density_weight 0.8
+      dial Greenery
+      dial_sensitivity 1.45
+      soft true
+      emits_light false
+      reason "Creeping dungeon vines drape from high arches without blocking movement."
+    }
+  }
+}

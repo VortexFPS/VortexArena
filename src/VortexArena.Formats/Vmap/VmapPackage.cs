@@ -90,15 +90,30 @@ public static class VmapPackage
         if (File.Exists(path))
         {
             byte[] bytes = File.ReadAllBytes(path);
-            if (VmapText.LooksLikeVmapText(bytes))
-                return VmapText.Read(Encoding.UTF8.GetString(bytes));
-
-            using var ms = new MemoryStream(bytes, writable: false);
-            return ReadFromZip(ms);
+            return Read(bytes);
         }
 
         throw new AssetParseException($"vmap: nothing at '{path}'");
     }
+
+    /// <summary>
+    /// Read a <c>.vmap</c> directly from raw bytes (current text form or legacy zip form), e.g. loaded from
+    /// the <see cref="VirtualFileSystem"/>.
+    /// </summary>
+    public static VmapDocument Read(ReadOnlySpan<byte> bytes)
+    {
+        if (VmapText.LooksLikeVmapText(bytes))
+            return VmapText.Read(Encoding.UTF8.GetString(bytes));
+
+        using var ms = new MemoryStream(bytes.ToArray(), writable: false);
+        return ReadFromZip(ms);
+    }
+
+    /// <summary>
+    /// Read a packaged <c>.vmap</c> through the virtual file system — alias of <see cref="ReadFromVfs"/> so
+    /// callers can use <c>VmapPackage.Read</c> uniformly for disk paths, raw bytes, and VFS entries.
+    /// </summary>
+    public static VmapDocument Read(VirtualFileSystem vfs, string vpath) => ReadFromVfs(vfs, vpath);
 
     /// <summary>
     /// Write a map as a single text file, through a sibling temporary so an interrupted write cannot leave a
@@ -160,12 +175,7 @@ public static class VmapPackage
     {
         ArgumentNullException.ThrowIfNull(vfs);
         ArgumentException.ThrowIfNullOrEmpty(vpath);
-        byte[] bytes = vfs.ReadBytes(vpath);
-        if (VmapText.LooksLikeVmapText(bytes))
-            return VmapText.Read(Encoding.UTF8.GetString(bytes));
-
-        using var ms = new MemoryStream(bytes, writable: false);
-        return ReadFromZip(ms);
+        return Read(vfs.ReadBytes(vpath));
     }
 
     private static string? ReadTextFile(string path, bool required)

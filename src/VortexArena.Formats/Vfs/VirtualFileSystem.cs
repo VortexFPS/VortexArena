@@ -469,6 +469,25 @@ public sealed class VirtualFileSystem : IDisposable
     }
 
     /// <summary>
+    /// Absolute on-disk path of the highest-priority occurrence of <paramref name="vpath"/> when it is backed
+    /// by a loose directory mount, or <c>null</c> when absent or packed inside a <c>.pk3</c> archive.
+    /// Used so sidecar build caches (<c>&lt;vmap&gt;.cache</c>) can live beside loose <c>.vmap</c> files.
+    /// </summary>
+    public string? TryResolveDiskPath(string vpath)
+    {
+        string key = AssetPaths.Normalize(vpath);
+        if (key.Length == 0)
+            return null;
+        foreach (IMount m in _mounts)
+        {
+            if (!m.Contains(key))
+                continue;
+            return m.TryGetDiskPath(key);
+        }
+        return null;
+    }
+
+    /// <summary>
     /// Reads the highest-priority occurrence of <paramref name="vpath"/> as raw bytes.
     /// Throws <see cref="AssetParseException"/> if no mount contains the path, or if the underlying
     /// archive/file read fails (so callers can skip a bad asset instead of crashing).
@@ -882,6 +901,9 @@ public sealed class VirtualFileSystem : IDisposable
         /// cache keyed on the result stores the same file twice under two names.
         /// </summary>
         string ResolveLink(string key) => key;
+
+        /// <summary>Absolute on-disk path for <paramref name="key"/> if backed by a loose file, else null.</summary>
+        string? TryGetDiskPath(string key) => null;
     }
 
     /// <summary>A loose directory mount (<c>.pk3dir</c> or a plain gamedir). Files read straight off disk.</summary>
@@ -913,6 +935,7 @@ public sealed class VirtualFileSystem : IDisposable
         public string SourcePath => _root;
         public IEnumerable<string> Keys => _index.Keys;
         public bool Contains(string key) => _index.ContainsKey(key);
+        public string? TryGetDiskPath(string key) => _index.TryGetValue(key, out string? full) ? full : null;
 
         public byte[] ReadBytes(string key)
         {

@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using VortexArena.Formats.Bsp;
+using VortexArena.Formats.Vmap;
 
 namespace VortexArena.Formats.Materials;
 
@@ -84,6 +85,57 @@ public static class SkyboxPaths
         IReadOnlyDictionary<string, string> ws = FindWorldspawn(bsp);
         foreach (string key in SkyKeys)
             if (ws.TryGetValue(key, out string? v) && !string.IsNullOrWhiteSpace(v))
+                return v;
+        return string.Empty;
+    }
+
+    /// <summary>
+    /// <see cref="VmapDocument"/> counterpart of <see cref="ResolveName(BspData, Func{string, ShaderDef?})"/>:
+    /// checks worldspawn sky keys first, then the first sky shader referenced by a brush face or patch.
+    /// </summary>
+    public static string ResolveName(VmapDocument doc, Func<string, ShaderDef?> lookupShader)
+    {
+        ArgumentNullException.ThrowIfNull(doc);
+        ArgumentNullException.ThrowIfNull(lookupShader);
+
+        string ws = WorldspawnSky(doc);
+        if (!string.IsNullOrWhiteSpace(ws))
+            return ws.Trim();
+
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (VmapBrush b in doc.Brushes)
+        {
+            foreach (VmapFace f in b.Faces)
+            {
+                if (string.IsNullOrEmpty(f.Material) || !seen.Add(f.Material))
+                    continue;
+                ShaderDef? def = lookupShader(f.Material);
+                string? farBox = def?.SkyParms?.FarBox;
+                if (def is { IsSky: true } && !string.IsNullOrWhiteSpace(farBox) && farBox != "-")
+                    return farBox!.Trim();
+            }
+        }
+        foreach (VmapPatch p in doc.Patches)
+        {
+            if (string.IsNullOrEmpty(p.Material) || !seen.Add(p.Material))
+                continue;
+            ShaderDef? def = lookupShader(p.Material);
+            string? farBox = def?.SkyParms?.FarBox;
+            if (def is { IsSky: true } && !string.IsNullOrWhiteSpace(farBox) && farBox != "-")
+                return farBox!.Trim();
+        }
+        return string.Empty;
+    }
+
+    /// <summary>The worldspawn skybox key of a <see cref="VmapDocument"/>, or empty.</summary>
+    public static string WorldspawnSky(VmapDocument doc)
+    {
+        ArgumentNullException.ThrowIfNull(doc);
+        VmapEntity? ws = doc.Worldspawn() ?? (doc.Entities.Count > 0 ? doc.Entities[0] : null);
+        if (ws is null)
+            return string.Empty;
+        foreach (string key in SkyKeys)
+            if (ws.Fields.TryGetValue(key, out string? v) && !string.IsNullOrWhiteSpace(v))
                 return v;
         return string.Empty;
     }

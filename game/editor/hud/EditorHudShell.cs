@@ -827,7 +827,24 @@ public sealed partial class EditorHudShell : CanvasLayer
 
             if (argv.Count > 1)
             {
-                string query = string.Join(' ', argv, 1, argv.Count - 1);
+                string verb = argv[1].Trim().ToLowerInvariant();
+                if (argv.Count == 2 && verb is "close" or "hide" or "0" or "off")
+                {
+                    shell.CloseCommandFinder();
+                    return;
+                }
+                if (argv.Count == 2 && verb is "open" or "show" or "1" or "on")
+                {
+                    shell.OpenCommandFinder();
+                    return;
+                }
+                if (argv.Count == 2 && verb is "toggle")
+                {
+                    shell.ToggleCommandFinder();
+                    return;
+                }
+
+                string query = string.Join(' ', argv.Skip(1));
                 shell.OpenCommandFinder(query);
             }
             else
@@ -1456,6 +1473,13 @@ public sealed partial class EditorHudShell : CanvasLayer
         if (_findReplaceDialog.IsOpen) _findReplaceDialog.Close();
         if (_browserDialog.IsOpen) _browserDialog.Close();
         _commandFinder.Open(initialQuery);
+    }
+
+    /// <summary>Close the modal Command Finder if open.</summary>
+    public void CloseCommandFinder()
+    {
+        if (_commandFinder.IsOpen)
+            _commandFinder.Close();
     }
 
     /// <summary>Toggle the modal Command Finder open or closed.</summary>
@@ -2112,9 +2136,14 @@ public sealed partial class EditorHudShell : CanvasLayer
             {
                 panel.Visible = _hudPanelsVisible && !hideFlyChrome && _shapeBuilderCard.IsCardActive;
             }
-            else if (ReferenceEquals(panel, _topBar) || ReferenceEquals(panel, _statusBar))
+            else if (ReferenceEquals(panel, _topBar))
             {
                 panel.Visible = _hudPanelsVisible;
+            }
+            else if (ReferenceEquals(panel, _statusBar))
+            {
+                // Radiant owns its own single full-width bottom status bar (Mockup 04); hide the shared bar there.
+                panel.Visible = _hudPanelsVisible && !radiant;
             }
             else if (ReferenceEquals(panel, ToolRail)
                      || (ToolRail is not null && ReferenceEquals(panel, ToolRail.DescriptionPanel))

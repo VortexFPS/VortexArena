@@ -36,9 +36,9 @@ namespace VortexArena.Game.Editor.Hud;
 /// </summary>
 public sealed partial class EditorSettingsDialog : Control
 {
-    public const float BaseWindowWidth = 1040f;
-    public const float BaseWindowHeight = 620f;
-    private const float ViewportMarginPx = 28f;
+    public const float BaseWindowWidth = 1200f;
+    public const float BaseWindowHeight = 720f;
+    private const float ViewportMarginPx = 22f;
     private const string SetupFileName = "editor-setup.json";
 
     private static readonly EditorWorkspace[] TableWorkspaces =
@@ -221,39 +221,38 @@ public sealed partial class EditorSettingsDialog : Control
         _autoSaveHint = new Label
         {
             Name = "AutoSaveHint",
-            Text = "Auto-applies",
+            Text = "Changes apply at once and are remembered",
             VerticalAlignment = VerticalAlignment.Center,
             MouseFilter = MouseFilterEnum.Ignore,
         };
         _headerRow.AddChild(_autoSaveHint);
 
-        _exportBtn = new EditorHudButton("Export", EditorIconId.ActionSave, compact: true, scale: _hudScale)
+        _exportBtn = new EditorHudButton("Export my setup", EditorIconId.ActionSave, compact: true, scale: _hudScale)
         {
             Name = "ExportButton",
             TooltipText = "Export all editor settings and workspace keybinds as JSON",
         };
         _exportBtn.Pressed += OpenExportDrawer;
-        _headerRow.AddChild(_exportBtn);
 
-        _importBtn = new EditorHudButton("Import", EditorIconId.ModePaste, compact: true, scale: _hudScale)
+        _importBtn = new EditorHudButton("Import…", EditorIconId.ModePaste, compact: true, scale: _hudScale)
         {
             Name = "ImportButton",
             TooltipText = "Import an exported JSON editor setup",
         };
         _importBtn.Pressed += OpenImportDrawer;
-        _headerRow.AddChild(_importBtn);
 
         _resetPageBtn = new EditorHudButton("Reset page", EditorIconId.ActionUndo, compact: true, scale: _hudScale)
         {
             Name = "ResetPageButton",
+            Visible = false,
             TooltipText = "Restore every setting on the current page to its shipped default",
         };
         _resetPageBtn.Pressed += ResetCurrentPage;
-        _headerRow.AddChild(_resetPageBtn);
 
         _closeBtn = new EditorHudButton("Close", EditorIconId.Close, keyHint: "Esc", compact: true, scale: _hudScale)
         {
             Name = "CloseButton",
+            Role = EditorButtonRole.Ghost,
             TooltipText = "Close Editor Settings (Esc)",
         };
         _closeBtn.Pressed += Close;
@@ -461,6 +460,14 @@ public sealed partial class EditorSettingsDialog : Control
         };
         _helpNoteBox.AddChild(_helpNoteLabel);
 
+        // Mockup 11: Export / Import buttons live neatly at the bottom of the right aside column.
+        _helpBox.AddChild(new HSeparator { MouseFilter = MouseFilterEnum.Ignore });
+        var asideTransferRow = new HBoxContainer { Name = "AsideTransferRow", MouseFilter = MouseFilterEnum.Ignore };
+        asideTransferRow.AddThemeConstantOverride(EditorHudStyle.PropSeparation, 8);
+        asideTransferRow.AddChild(_exportBtn);
+        asideTransferRow.AddChild(_importBtn);
+        _helpBox.AddChild(asideTransferRow);
+
         // ---- Footer bar ----
         _footerBar = new PanelContainer
         {
@@ -481,7 +488,10 @@ public sealed partial class EditorSettingsDialog : Control
         _footerResetPageBtn.Pressed += ResetCurrentPage;
         _footerRow.AddChild(_footerResetPageBtn);
 
-        _footerResetAllBtn = new EditorHudButton("Reset everything…", EditorIconId.ActionDelete, compact: true, scale: _hudScale);
+        _footerResetAllBtn = new EditorHudButton("Reset everything…", icon: null, compact: true, scale: _hudScale)
+        {
+            Role = EditorButtonRole.Ghost,
+        };
         _footerResetAllBtn.Pressed += OnResetEverythingPressed;
         _footerRow.AddChild(_footerResetAllBtn);
 
@@ -754,23 +764,33 @@ public sealed partial class EditorSettingsDialog : Control
         float s = _hudScale;
         Theme = EditorHudStyle.GetTheme(s);
 
-        _window.AddThemeStyleboxOverride(
-            EditorHudStyle.PropPanel,
-            EditorHudStyle.MakePanelBox(s, raised: true, padH: 0f, padV: 0f));
+        var winBox = EditorHudStyle.MakePanelBox(s, raised: true, padH: 0f, padV: 0f);
+        winBox.BgColor = new Color(8f / 255f, 13f / 255f, 23f / 255f, 0.97f);
+        _window.AddThemeStyleboxOverride(EditorHudStyle.PropPanel, winBox);
 
-        _headerBar.AddThemeStyleboxOverride(EditorHudStyle.PropPanel, EditorHudStyle.MakeHeaderBox(s));
-        _headerRow.AddThemeConstantOverride(EditorHudStyle.PropSeparation, EditorHudStyle.Px(8, s));
-        _headerIcon.IconSize = EditorHudStyle.Px(16, s);
+        var headerBox = new StyleBoxFlat
+        {
+            BgColor = Colors.Transparent,
+            BorderColor = EditorHudPalette.Border,
+            BorderWidthBottom = 1,
+            ContentMarginLeft = EditorHudStyle.Px(16, s),
+            ContentMarginRight = EditorHudStyle.Px(16, s),
+            ContentMarginTop = EditorHudStyle.Px(11, s),
+            ContentMarginBottom = EditorHudStyle.Px(11, s),
+        };
+        _headerBar.AddThemeStyleboxOverride(EditorHudStyle.PropPanel, headerBox);
+        _headerRow.AddThemeConstantOverride(EditorHudStyle.PropSeparation, EditorHudStyle.Px(12, s));
+        _headerIcon.IconSize = EditorHudStyle.Px(20, s);
 
-        _headerTitle.AddThemeFontSizeOverride(EditorHudStyle.PropFontSize, EditorHudStyle.Px(15, s));
+        _headerTitle.AddThemeFontSizeOverride(EditorHudStyle.PropFontSize, EditorHudStyle.Px(17, s));
         _headerTitle.AddThemeColorOverride(EditorHudStyle.PropFontColor, EditorHudPalette.Bright);
         if (EditorHudStyle.BoldFont is { } bold)
             _headerTitle.AddThemeFontOverride(EditorHudStyle.PropFont, bold);
 
-        _searchEdit.CustomMinimumSize = new Vector2(EditorHudStyle.Px(140, s), EditorHudStyle.Px(28, s));
+        _searchEdit.CustomMinimumSize = new Vector2(EditorHudStyle.Px(240, s), EditorHudStyle.Px(28, s));
 
         int captionPx = EditorHudStyle.Px(EditorHudStyle.BaseCaptionFontSize, s);
-        _autoSaveHint.AddThemeFontSizeOverride(EditorHudStyle.PropFontSize, captionPx);
+        _autoSaveHint.AddThemeFontSizeOverride(EditorHudStyle.PropFontSize, EditorHudStyle.Px(11.5f, s));
         _autoSaveHint.AddThemeColorOverride(EditorHudStyle.PropFontColor, EditorHudPalette.DimText);
 
         _exportBtn.HudScale = s;
@@ -778,12 +798,12 @@ public sealed partial class EditorSettingsDialog : Control
         _resetPageBtn.HudScale = s;
         _closeBtn.HudScale = s;
 
-        _navScroll.CustomMinimumSize = new Vector2(EditorHudStyle.Px(190, s), 0f);
-        _navList.AddThemeConstantOverride(EditorHudStyle.PropSeparation, EditorHudStyle.Px(3, s));
+        _navScroll.CustomMinimumSize = new Vector2(EditorHudStyle.Px(216, s), 0f);
+        _navList.AddThemeConstantOverride(EditorHudStyle.PropSeparation, EditorHudStyle.Px(2, s));
         foreach (NavPageRow row in _navRows.Values)
             row.ApplyScale(s);
 
-        _centerContent.AddThemeConstantOverride(EditorHudStyle.PropSeparation, EditorHudStyle.Px(8, s));
+        _centerContent.AddThemeConstantOverride(EditorHudStyle.PropSeparation, EditorHudStyle.Px(2, s));
 
         _transferPanel.AddThemeStyleboxOverride(
             EditorHudStyle.PropPanel,
@@ -798,38 +818,57 @@ public sealed partial class EditorSettingsDialog : Control
         _transferFileBtn.HudScale = s;
         _transferBackBtn.HudScale = s;
 
-        _helpPanel.CustomMinimumSize = new Vector2(EditorHudStyle.Px(235, s), 0f);
+        _helpPanel.CustomMinimumSize = new Vector2(EditorHudStyle.Px(268, s), 0f);
         _helpPanel.AddThemeStyleboxOverride(
             EditorHudStyle.PropPanel,
             MakeSubtleSideBox(s));
         _helpBox.AddThemeConstantOverride(EditorHudStyle.PropSeparation, EditorHudStyle.Px(8, s));
 
-        _helpTitle.AddThemeFontSizeOverride(EditorHudStyle.PropFontSize, EditorHudStyle.Px(14, s));
+        _helpTitle.AddThemeFontSizeOverride(EditorHudStyle.PropFontSize, EditorHudStyle.Px(13, s));
         _helpTitle.AddThemeColorOverride(EditorHudStyle.PropFontColor, EditorHudPalette.Bright);
         if (EditorHudStyle.BoldFont is { } boldH)
             _helpTitle.AddThemeFontOverride(EditorHudStyle.PropFont, boldH);
 
         _helpBody.AddThemeFontSizeOverride(EditorHudStyle.PropFontSize, captionPx);
-        _helpBody.AddThemeColorOverride(EditorHudStyle.PropFontColor, EditorHudPalette.Text);
+        _helpBody.AddThemeColorOverride(EditorHudStyle.PropFontColor, EditorHudPalette.DimText);
 
-        _helpCodeBox.AddThemeStyleboxOverride(EditorHudStyle.PropPanel, EditorHudStyle.MakeInputBox(focused: false, s));
-        _helpCvarLabel.AddThemeFontSizeOverride(EditorHudStyle.PropFontSize, captionPx);
-        _helpCvarLabel.AddThemeColorOverride(EditorHudStyle.PropFontColor, EditorHudPalette.Info);
+        _helpCodeBox.AddThemeStyleboxOverride(EditorHudStyle.PropPanel, EditorHudStyle.MakeWellBox(s, padH: 8f, padV: 7f));
+        _helpCvarLabel.AddThemeFontSizeOverride(EditorHudStyle.PropFontSize, EditorHudStyle.Px(11, s));
+        _helpCvarLabel.AddThemeColorOverride(EditorHudStyle.PropFontColor, EditorHudPalette.Text);
+        if (EditorHudStyle.MonoFont is { } mono)
+        {
+            _helpCvarLabel.AddThemeFontOverride(EditorHudStyle.PropFont, mono);
+            _helpValueLabel.AddThemeFontOverride(EditorHudStyle.PropFont, mono);
+        }
         _helpValueLabel.AddThemeFontSizeOverride(EditorHudStyle.PropFontSize, EditorHudStyle.Px(11, s));
         _helpValueLabel.AddThemeColorOverride(EditorHudStyle.PropFontColor, EditorHudPalette.DimText);
         _helpResetBtn.HudScale = s;
 
-        _helpNoteBox.AddThemeStyleboxOverride(
-            EditorHudStyle.PropPanel,
-            EditorHudStyle.MakeChipBox(EditorHudPalette.Warn, s, filled: false));
-        _helpNoteLabel.AddThemeFontSizeOverride(EditorHudStyle.PropFontSize, EditorHudStyle.Px(11, s));
+        // Clean plain amber note matching Mockup 11 (no heavy orange box border).
+        var noteBox = new StyleBoxEmpty
+        {
+            ContentMarginTop = EditorHudStyle.Px(4, s),
+            ContentMarginBottom = EditorHudStyle.Px(4, s),
+        };
+        _helpNoteBox.AddThemeStyleboxOverride(EditorHudStyle.PropPanel, noteBox);
+        _helpNoteLabel.AddThemeFontSizeOverride(EditorHudStyle.PropFontSize, EditorHudStyle.Px(11.5f, s));
         _helpNoteLabel.AddThemeColorOverride(EditorHudStyle.PropFontColor, EditorHudPalette.Warn);
 
-        _footerBar.AddThemeStyleboxOverride(EditorHudStyle.PropPanel, EditorHudStyle.MakeDockedBarBox(topEdge: false, s));
-        _footerRow.AddThemeConstantOverride(EditorHudStyle.PropSeparation, EditorHudStyle.Px(8, s));
+        var footerBox = new StyleBoxFlat
+        {
+            BgColor = Colors.Transparent,
+            BorderColor = EditorHudPalette.Border,
+            BorderWidthTop = 1,
+            ContentMarginLeft = EditorHudStyle.Px(16, s),
+            ContentMarginRight = EditorHudStyle.Px(16, s),
+            ContentMarginTop = EditorHudStyle.Px(9, s),
+            ContentMarginBottom = EditorHudStyle.Px(9, s),
+        };
+        _footerBar.AddThemeStyleboxOverride(EditorHudStyle.PropPanel, footerBox);
+        _footerRow.AddThemeConstantOverride(EditorHudStyle.PropSeparation, EditorHudStyle.Px(10, s));
         _footerResetPageBtn.HudScale = s;
         _footerResetAllBtn.HudScale = s;
-        _footerHintLabel.AddThemeFontSizeOverride(EditorHudStyle.PropFontSize, EditorHudStyle.Px(11, s));
+        _footerHintLabel.AddThemeFontSizeOverride(EditorHudStyle.PropFontSize, EditorHudStyle.Px(11.5f, s));
         _footerHintLabel.AddThemeColorOverride(EditorHudStyle.PropFontColor, EditorHudPalette.DimText);
     }
 
@@ -2364,9 +2403,9 @@ public sealed partial class EditorSettingsDialog : Control
 
     private Label MakeSectionHeader(string text)
     {
-        var lbl = new Label { Text = text, MouseFilter = MouseFilterEnum.Ignore };
-        lbl.AddThemeFontSizeOverride(EditorHudStyle.PropFontSize, EditorHudStyle.Px(12, _hudScale));
-        lbl.AddThemeColorOverride(EditorHudStyle.PropFontColor, EditorHudPalette.Info);
+        var lbl = new Label { Text = text.ToUpperInvariant(), MouseFilter = MouseFilterEnum.Ignore };
+        lbl.AddThemeFontSizeOverride(EditorHudStyle.PropFontSize, EditorHudStyle.Px(11, _hudScale));
+        lbl.AddThemeColorOverride(EditorHudStyle.PropFontColor, EditorHudPalette.DimText);
         if (EditorHudStyle.BoldFont is { } bold)
             lbl.AddThemeFontOverride(EditorHudStyle.PropFont, bold);
         return lbl;
@@ -2404,10 +2443,10 @@ public sealed partial class EditorSettingsDialog : Control
 
     private static StyleBoxFlat MakeSubtleSideBox(float scale)
     {
-        int pad = EditorHudStyle.Px(12, scale);
+        int pad = EditorHudStyle.Px(14, scale);
         return new StyleBoxFlat
         {
-            BgColor = EditorHudPalette.WithAlpha(EditorHudPalette.SurfaceHeader, 0.72f),
+            BgColor = Colors.Transparent,
             ContentMarginLeft = pad,
             ContentMarginRight = pad,
             ContentMarginTop = pad,
@@ -2417,40 +2456,41 @@ public sealed partial class EditorSettingsDialog : Control
 
     private static StyleBoxFlat MakeRowCardBox(bool hovered, float scale)
     {
-        int padH = EditorHudStyle.Px(10, scale);
+        // Mockup 11 .opt rows: flat borderless rows separated by subtle 1px bottom hairlines.
+        int padH = EditorHudStyle.Px(6, scale);
         int padV = EditorHudStyle.Px(7, scale);
+        return new StyleBoxFlat
+        {
+            BgColor = hovered ? new Color(147f / 255f, 166f / 255f, 192f / 255f, 0.05f) : Colors.Transparent,
+            BorderColor = EditorHudPalette.RowDivider,
+            BorderWidthBottom = 1,
+            BorderWidthTop = 0,
+            BorderWidthLeft = 0,
+            BorderWidthRight = 0,
+            ContentMarginLeft = padH,
+            ContentMarginRight = padH,
+            ContentMarginTop = padV,
+            ContentMarginBottom = padV,
+            AntiAliasing = false,
+        };
+    }
+
+    private static StyleBoxFlat MakePresetCardBox(bool active, float scale)
+    {
+        int padH = EditorHudStyle.Px(11, scale);
+        int padV = EditorHudStyle.Px(10, scale);
         var sb = new StyleBoxFlat
         {
-            BgColor = hovered
-                ? EditorHudPalette.WithAlpha(EditorHudPalette.ButtonHoverBg, 0.55f)
-                : EditorHudPalette.WithAlpha(EditorHudPalette.SurfaceHeader, 0.42f),
-            BorderColor = hovered ? EditorHudPalette.BorderBright : EditorHudPalette.WithAlpha(EditorHudPalette.Border, 0.65f),
+            BgColor = active ? EditorHudPalette.AccentSoft : new Color(147f / 255f, 166f / 255f, 192f / 255f, 0.05f),
+            BorderColor = active ? EditorHudPalette.Accent : EditorHudPalette.Border,
             ContentMarginLeft = padH,
             ContentMarginRight = padH,
             ContentMarginTop = padV,
             ContentMarginBottom = padV,
             AntiAliasing = true,
         };
-        sb.SetBorderWidthAll(1);
-        sb.SetCornerRadiusAll(EditorHudStyle.Px(5, scale));
-        return sb;
-    }
-
-    private static StyleBoxFlat MakePresetCardBox(bool active, float scale)
-    {
-        int pad = EditorHudStyle.Px(10, scale);
-        var sb = new StyleBoxFlat
-        {
-            BgColor = active ? EditorHudPalette.AccentSoft : EditorHudPalette.WithAlpha(EditorHudPalette.ButtonBg, 0.72f),
-            BorderColor = active ? EditorHudPalette.AccentBorder : EditorHudPalette.Border,
-            ContentMarginLeft = pad,
-            ContentMarginRight = pad,
-            ContentMarginTop = pad,
-            ContentMarginBottom = pad,
-            AntiAliasing = true,
-        };
         sb.SetBorderWidthAll(active ? 2 : 1);
-        sb.SetCornerRadiusAll(EditorHudStyle.Px(6, scale));
+        sb.SetCornerRadiusAll(EditorHudStyle.Px(4, scale));
         return sb;
     }
 
@@ -2533,28 +2573,29 @@ public sealed partial class EditorSettingsDialog : Control
         public void ApplyScale(float scale)
         {
             _scale = scale;
-            _button.CustomMinimumSize = new Vector2(0f, EditorHudStyle.Px(28, scale));
-            _icon.IconSize = EditorHudStyle.Px(13, scale);
-            _label.AddThemeFontSizeOverride(EditorHudStyle.PropFontSize, EditorHudStyle.Px(EditorHudStyle.BaseCaptionFontSize, scale));
+            _button.CustomMinimumSize = new Vector2(0f, EditorHudStyle.Px(31, scale));
+            _icon.IconSize = EditorHudStyle.Px(14, scale);
+            _label.AddThemeFontSizeOverride(EditorHudStyle.PropFontSize, EditorHudStyle.Px(EditorHudStyle.BaseBodyFontSize, scale));
             _badge.AddThemeFontSizeOverride(EditorHudStyle.PropFontSize, EditorHudStyle.Px(11, scale));
             ApplyVisuals();
         }
 
         private void ApplyVisuals()
         {
-            EditorButtonVisualState normal = _active ? EditorButtonVisualState.Active : EditorButtonVisualState.Normal;
-            EditorButtonVisualState hover = _active ? EditorButtonVisualState.ActiveHover : EditorButtonVisualState.Hover;
+            // Mockup 11 .nav > div: borderless flat row, active row uses deep blue #17427a + #4aa8ff outline.
+            EditorButtonVisualState normal = _active ? EditorButtonVisualState.NavActive : EditorButtonVisualState.Flat;
+            EditorButtonVisualState hover = _active ? EditorButtonVisualState.NavActiveHover : EditorButtonVisualState.FlatHover;
             _button.AddThemeStyleboxOverride(EditorHudStyle.PropNormal, EditorHudStyle.MakeButtonBox(normal, _scale, 0f, 0f));
             _button.AddThemeStyleboxOverride(EditorHudStyle.PropHover, EditorHudStyle.MakeButtonBox(hover, _scale, 0f, 0f));
-            _button.AddThemeStyleboxOverride(EditorHudStyle.PropPressed, EditorHudStyle.MakeButtonBox(EditorButtonVisualState.Pressed, _scale, 0f, 0f));
+            _button.AddThemeStyleboxOverride(EditorHudStyle.PropPressed, EditorHudStyle.MakeButtonBox(EditorButtonVisualState.NavActive, _scale, 0f, 0f));
 
             bool zeroSearchMatch = _matchCount == 0;
             _icon.IconColor = _active
-                ? EditorHudPalette.Accent
+                ? EditorHudPalette.Bright
                 : (zeroSearchMatch ? EditorHudPalette.FaintText : EditorHudPalette.DimText);
             _label.AddThemeColorOverride(
                 EditorHudStyle.PropFontColor,
-                _active ? EditorHudPalette.Bright : (zeroSearchMatch ? EditorHudPalette.FaintText : EditorHudPalette.Text));
+                _active ? EditorHudPalette.Bright : (zeroSearchMatch ? EditorHudPalette.FaintText : EditorHudPalette.DimText));
 
             if (_matchCount >= 0)
             {

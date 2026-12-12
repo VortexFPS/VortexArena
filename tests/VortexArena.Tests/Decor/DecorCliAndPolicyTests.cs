@@ -660,17 +660,27 @@ public sealed class DecorCliAndPolicyTests
             Assert.Equal(0, res.ExitCode);
             Assert.Equal(mapPath, res.WrittenVmapPath);
             Assert.True(res.BakedFaceCount > 0);
+            Assert.True(res.OccluderVertexCount > 0);
+            Assert.True(res.OccluderTriangleCount > 0);
             Assert.Equal(VmapBuildCache.BakedPath(VmapBuildCache.CacheDirFor(mapPath)), res.WrittenBakedCachePath);
             Assert.True(File.Exists(res.WrittenBakedCachePath!));
 
-            // Reload and confirm baked materials & P6 baked.vcache STILL match and hit after reload
+            // Reload and confirm baked materials & P6 baked.vcache STILL match and hit after reload (both decor + P4 occluders)
             VmapDocument reloaded = VmapPackage.Read(mapPath);
             Assert.Equal("hive", reloaded.Decor.Recipe.ThemeId);
             Assert.Equal("awake", reloaded.Decor.Recipe.VariantId);
 
+            string cacheDir = VmapBuildCache.CacheDirFor(mapPath);
+            string reloadedHash = VmapBuildCache.ComputeDocumentHash(reloaded);
+            Assert.True(VmapBuildCache.TryLoadBaked(cacheDir, reloadedHash, out VmapBakedCache? loadedBaked, out _));
+            Assert.NotNull(loadedBaked);
+            Assert.True(loadedBaked!.TryGetBlob(VmapBakedCache.OccludersBlob, out byte[]? occBlob));
+            Assert.True(VmapBuildCache.TryDecodeOccluderBlob(occBlob!, out _, out int[] occIndices));
+            Assert.Equal(res.OccluderTriangleCount * 3, occIndices.Length);
+
             DecorThemeCatalog catalog = LoadShippedCatalog();
             DecorSolution? runtimeSol = DecorRuntimePolicy.ResolveForRuntime(
-                reloaded, catalog, out DecorRuntimeResolveInfo info, cacheDir: VmapBuildCache.CacheDirFor(mapPath));
+                reloaded, catalog, out DecorRuntimeResolveInfo info, cacheDir: cacheDir);
             Assert.NotNull(runtimeSol);
             Assert.True(info.CacheHit);
             Assert.Equal(res.SolutionFingerprint, runtimeSol!.SolutionFingerprint);

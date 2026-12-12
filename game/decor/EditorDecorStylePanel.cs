@@ -28,11 +28,11 @@ namespace VortexArena.Game.Decor;
 /// </summary>
 public sealed partial class EditorDecorStylePanel : Control
 {
-    public const float TopOffsetPx = 86f;
-    public const float BottomMarginPx = EditorStatusBar.BaseHeight + 12f;
+    public const float TopOffsetPx = 102f;
+    public const float BottomMarginPx = EditorStatusBar.BaseHeight + 10f;
     public const float SideMarginPx = 10f;
-    public const float GalleryWidthPx = 286f;
-    public const float InspectorWidthPx = 344f;
+    public const float GalleryWidthPx = 304f;
+    public const float InspectorWidthPx = 330f;
 
     private static readonly StringName PropHSeparation = new("h_separation");
     private static readonly StringName PropVSeparation = new("v_separation");
@@ -380,9 +380,10 @@ public sealed partial class EditorDecorStylePanel : Control
         _inspectorContent.AddChild(_keepLightsCheck);
 
         // ---- Fairness Badge & Footer Actions ----
-        _fairnessChip = new EditorHudChip("Fair · 0 issues", EditorTone.Good, EditorIconId.StatusOk, filled: true, scale: _hudScale)
+        _fairnessChip = new EditorHudChip("Fair · 0 issues", EditorTone.Good, EditorIconId.StatusOk, filled: false, scale: _hudScale)
         {
             Name = "FairnessBadge",
+            Flat = true,
             TooltipText = "Automated D14 fairness guarantee: identical collision, clear doorways, protected gameplay pieces.",
         };
         _inspectorPanel.Body.AddChild(_fairnessChip);
@@ -390,16 +391,17 @@ public sealed partial class EditorDecorStylePanel : Control
         _makeOwnStyleBtn = new EditorHudButton("Make your own style from this one", EditorIconId.ModeCreate, compact: true, scale: _hudScale)
         {
             Name = "MakeOwnStyleButton",
+            Role = EditorButtonRole.Ghost,
             SizeFlagsHorizontal = SizeFlags.ExpandFill,
             TooltipText = "Clone the active style into the D21 Style Editor to customize colours, layers, and kit rules",
         };
         _makeOwnStyleBtn.Pressed += () => OpenStyleEditorRequested?.Invoke(_activeTheme);
         _inspectorPanel.Body.AddChild(_makeOwnStyleBtn);
 
-        _proceedBtn = new EditorHudButton("Refine rooms & pieces ›", icon: null, compact: false, scale: _hudScale)
+        _proceedBtn = new EditorHudButton("Looks right — refine ›", icon: null, compact: false, scale: _hudScale)
         {
             Name = "ProceedToRefineButton",
-            IsActive = true,
+            Role = EditorButtonRole.Primary,
             SizeFlagsHorizontal = SizeFlags.ExpandFill,
             TooltipText = "Advance to Step 3 — Refine individual pieces, rooms, and painted masks",
         };
@@ -1053,8 +1055,8 @@ public sealed partial class EditorDecorStylePanel : Control
             }
             AddThemeStyleboxOverride(EditorHudStyle.PropPanel, box);
 
-            _col.AddThemeConstantOverride(EditorHudStyle.PropSeparation, EditorHudStyle.Px(3, _scale));
-            _swatchStrip.CustomMinimumSize = new Vector2(0f, EditorHudStyle.Px(10, _scale));
+            _col.AddThemeConstantOverride(EditorHudStyle.PropSeparation, EditorHudStyle.Px(4, _scale));
+            _swatchStrip.CustomMinimumSize = new Vector2(0f, EditorHudStyle.Px(16, _scale));
 
             _titleLabel.AddThemeFontSizeOverride(EditorHudStyle.PropFontSize, EditorHudStyle.Px(EditorHudStyle.BaseBodyFontSize, _scale));
             _titleLabel.AddThemeColorOverride(EditorHudStyle.PropFontColor, _selected ? EditorHudPalette.Bright : EditorHudPalette.Text);
@@ -1101,26 +1103,24 @@ public sealed partial class EditorDecorStylePanel : Control
             _formatter = formatter;
             _onChanged = onChanged;
 
-            Root = new VBoxContainer { MouseFilter = MouseFilterEnum.Ignore };
-
-            var top = new HBoxContainer { MouseFilter = MouseFilterEnum.Ignore };
-            Root.AddChild(top);
+            // Single-line horizontal slider matching .slider { grid-template-columns: 96px 1fr 38px } in mock.css.
+            Root = new HBoxContainer { MouseFilter = MouseFilterEnum.Ignore };
 
             _label = new Label
             {
                 Text = title,
-                SizeFlagsHorizontal = SizeFlags.ExpandFill,
+                VerticalAlignment = VerticalAlignment.Center,
                 MouseFilter = MouseFilterEnum.Ignore,
             };
-            top.AddChild(_label);
+            Root.AddChild(_label);
 
             _valueLabel = new Label
             {
                 Text = formatter(min),
                 HorizontalAlignment = HorizontalAlignment.Right,
+                VerticalAlignment = VerticalAlignment.Center,
                 MouseFilter = MouseFilterEnum.Ignore,
             };
-            top.AddChild(_valueLabel);
 
             _slider = new HSlider
             {
@@ -1130,6 +1130,7 @@ public sealed partial class EditorDecorStylePanel : Control
                 Value = min,
                 FocusMode = FocusModeEnum.None,
                 SizeFlagsHorizontal = SizeFlags.ExpandFill,
+                SizeFlagsVertical = SizeFlags.ShrinkCenter,
             };
             _slider.ValueChanged += val =>
             {
@@ -1139,9 +1140,10 @@ public sealed partial class EditorDecorStylePanel : Control
                     _onChanged(fv);
             };
             Root.AddChild(_slider);
+            Root.AddChild(_valueLabel);
         }
 
-        public VBoxContainer Root { get; }
+        public HBoxContainer Root { get; }
 
         public void SetValue(float value)
         {
@@ -1153,12 +1155,17 @@ public sealed partial class EditorDecorStylePanel : Control
 
         public void ApplyScale(float scale)
         {
-            Root.AddThemeConstantOverride(EditorHudStyle.PropSeparation, EditorHudStyle.Px(2, scale));
+            Root.AddThemeConstantOverride(EditorHudStyle.PropSeparation, EditorHudStyle.Px(8, scale));
             int px = EditorHudStyle.Px(EditorHudStyle.BaseCaptionFontSize, scale);
+            int valPx = EditorHudStyle.Px(11.5f, scale);
+            _label.CustomMinimumSize = new Vector2(EditorHudStyle.Px(90, scale), 0f);
             _label.AddThemeFontSizeOverride(EditorHudStyle.PropFontSize, px);
             _label.AddThemeColorOverride(EditorHudStyle.PropFontColor, EditorHudPalette.Text);
-            _valueLabel.AddThemeFontSizeOverride(EditorHudStyle.PropFontSize, px);
-            _valueLabel.AddThemeColorOverride(EditorHudStyle.PropFontColor, EditorHudPalette.Bright);
+            _valueLabel.CustomMinimumSize = new Vector2(EditorHudStyle.Px(40, scale), 0f);
+            _valueLabel.AddThemeFontSizeOverride(EditorHudStyle.PropFontSize, valPx);
+            _valueLabel.AddThemeColorOverride(EditorHudStyle.PropFontColor, EditorHudPalette.DimText);
+            if (EditorHudStyle.MonoFont is { } mono)
+                _valueLabel.AddThemeFontOverride(EditorHudStyle.PropFont, mono);
         }
     }
 }

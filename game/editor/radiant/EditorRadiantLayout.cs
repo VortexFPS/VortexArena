@@ -186,15 +186,9 @@ public sealed partial class RadiantCameraPaneFrame : Control
 
             if (bodyFont is not null)
             {
-                string hint = _owner._rmbFlying ? "Flying (release RMB for cursor)" : "Hold RMB to look & fly (WASD)";
-                Color hintCol = _owner._rmbFlying ? EditorHudPalette.Accent : EditorHudPalette.DimText;
-                float avail = Size.X - x - 135f * s;
-                if (avail > 60f * s)
-                    DrawString(bodyFont, new Vector2(x, baseline), hint, HorizontalAlignment.Left, avail, metaPx, hintCol);
-
                 float rightX = Size.X - 6f * s;
 
-                // [Max] / [Restore] chip
+                // [Max] / [Restore] chip (measure right chips first so left text never collides with them)
                 string maxLabel = _owner._isMaximized ? "Restore" : "Max";
                 Vector2 ms = bodyFont.GetStringSize(maxLabel, HorizontalAlignment.Left, -1f, metaPx);
                 float mw = ms.X + 10f * s;
@@ -215,6 +209,13 @@ public sealed partial class RadiantCameraPaneFrame : Control
                 DrawRect(_presetChipRect, presetHot ? EditorHudPalette.AccentSoft : EditorHudPalette.ButtonBg, filled: true);
                 DrawRect(_presetChipRect, presetHot ? EditorHudPalette.AccentBorder : EditorHudPalette.Border, filled: false, width: 1f);
                 DrawString(bodyFont, new Vector2(_presetChipRect.Position.X + 5f * s, baseline), presetLabel, HorizontalAlignment.Left, -1f, metaPx, EditorHudPalette.Text);
+                rightX = _presetChipRect.Position.X - 8f * s;
+
+                string hint = _owner._rmbFlying ? "Flying (release RMB)" : "Hold RMB to look · WASD";
+                Color hintCol = _owner._rmbFlying ? EditorHudPalette.Accent : EditorHudPalette.DimText;
+                float avail = rightX - x;
+                if (avail > 80f * s)
+                    DrawString(bodyFont, new Vector2(x, baseline), hint, HorizontalAlignment.Left, avail, metaPx, hintCol);
             }
         }
     }

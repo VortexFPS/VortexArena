@@ -18,8 +18,8 @@ namespace VortexArena.Game.Editor.Hud;
 /// </summary>
 public sealed partial class EditorStatusBar : EditorHudPanel
 {
-    /// <summary>Logical base height in pixels at <c>cl_editor_hud_scale 1</c>.</summary>
-    public const float BaseHeight = 28f;
+    /// <summary>Logical base height in pixels at <c>cl_editor_hud_scale 1</c> (matching <c>.status</c> in <c>mock.css</c>).</summary>
+    public const float BaseHeight = 30f;
 
     private readonly bool _initialized;
 
@@ -378,25 +378,25 @@ public sealed partial class EditorStatusBar : EditorHudPanel
         OffsetTop = -height;
 
         AddThemeStyleboxOverride(EditorHudStyle.PropPanel, EditorHudStyle.MakeDockedBarBox(topEdge: false, s));
-        SetBodyPadding(EditorHudStyle.Px(8, s), EditorHudStyle.Px(2, s));
+        SetBodyPadding(EditorHudStyle.Px(12, s), EditorHudStyle.Px(2, s));
         Body.AddThemeConstantOverride(EditorHudStyle.PropSeparation, 0);
 
-        _row.AddThemeConstantOverride(EditorHudStyle.PropSeparation, EditorHudStyle.Px(6, s));
+        _row.AddThemeConstantOverride(EditorHudStyle.PropSeparation, EditorHudStyle.Px(10, s));
 
         int divH = EditorHudStyle.Px(14, s);
         _div1.CustomMinimumSize = new Vector2(1f, divH);
         _div2.CustomMinimumSize = new Vector2(1f, divH);
 
-        _gridChip.HudScale = s;
-        _alignChip.HudScale = s;
-        _snapChip.HudScale = s;
-        _selectionChip.HudScale = s;
-        _shaderChip.HudScale = s;
-        _coordsChip.HudScale = s;
-        _flyChip.HudScale = s;
-        _lightingChip.HudScale = s;
-        _undoChip.HudScale = s;
-        _saveChip.HudScale = s;
+        // Status bar items are clean borderless inline readouts matching .status .item in mock.css.
+        foreach (EditorHudChip chip in new[]
+        {
+            _gridChip, _alignChip, _snapChip, _selectionChip, _shaderChip,
+            _coordsChip, _flyChip, _lightingChip, _undoChip, _saveChip,
+        })
+        {
+            chip.Flat = true;
+            chip.HudScale = s;
+        }
     }
 
     private void OnLightingClicked()

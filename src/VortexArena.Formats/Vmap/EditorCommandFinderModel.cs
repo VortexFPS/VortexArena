@@ -323,6 +323,7 @@ public static class EditorCommandFinderModel
         // ---- Lighting ----
         Add("light.rebake", "Recompute Lightmaps", "Lighting", "Run a full lightmap bake with traced shadows, dirt, and bounce.", "editor_rebake", EditorIconId.ToolLight, "bake shadows gi");
         Add("light.bake_atlas", "Bake Lightmap Atlas", "Lighting", "Bake crisp per-face RGBA8 lightmap and deluxemap atlas textures sampled via UV2.", "editor_bake_atlas", EditorIconId.ToolLight, "atlas uv2 luxel deluxe");
+        Add("light.bake_occluders", "Bake Occluders (P4)", "Lighting", "Bake static Godot occlusion-culling geometry into P6 baked.vcache for faster gameplay rendering.", "editor_bake_occluders", EditorIconId.ActionHide, "occluder visibility culling vcache p4 p6");
         Add("light.toggle", "Toggle Lighting Preview", "Lighting", "Switch between lit preview and fullbright flat shading.", "toggle cl_editor_lighting", EditorIconId.ToolLight, "fullbright");
         Add("light.shadows", "Toggle Traced Shadows in Bake", "Lighting", "Enable or disable ray-traced shadows during lightmap bakes.", "toggle cl_editor_bake_shadows", EditorIconId.ToolLight, "raytrace");
         Add("light.bounce", "Toggle Bounce Light", "Lighting", "Enable or disable radiosity bounce passes in lightmap bakes.", "toggle cl_editor_bake_bounce", EditorIconId.ToolLight, "radiosity gi");

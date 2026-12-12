@@ -2036,11 +2036,14 @@ public partial class LegacyGame : Node
             }
             else if (focus && delta != Vector2.Zero)
             {
-                host.InputEvent(2, delta.X, delta.Y);
-                float zoom = state.Stats[CsqcClientState.StatViewZoom] > 0 ? state.Stats[CsqcClientState.StatViewZoom] / 255f : 1;
-                state.ViewAngles = LegacyInputMath.MouseLook(state.ViewAngles, delta.X, delta.Y,
-                    Positive(cvars, "sensitivity", 3), float.IsFinite(state.SensitivityScale) ? state.SensitivityScale : 1, zoom,
-                    Number(cvars, "m_yaw", 0.022f), Number(cvars, "m_pitch", 0.022f), Number(cvars, "in_pitch_min", -90), Number(cvars, "in_pitch_max", 90));
+                bool consumed = host.InputEvent(2, delta.X, delta.Y);
+                if (!consumed && !state.FixAngle)
+                {
+                    float zoom = state.Stats[CsqcClientState.StatViewZoom] > 0 ? state.Stats[CsqcClientState.StatViewZoom] / 255f : 1;
+                    state.ViewAngles = LegacyInputMath.MouseLook(state.ViewAngles, delta.X, delta.Y,
+                        Positive(cvars, "sensitivity", 3), float.IsFinite(state.SensitivityScale) ? state.SensitivityScale : 1, zoom,
+                        Number(cvars, "m_yaw", 0.022f), Number(cvars, "m_pitch", 0.022f), Number(cvars, "in_pitch_min", -90), Number(cvars, "in_pitch_max", 90));
+                }
             }
         }
 

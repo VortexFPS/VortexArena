@@ -38,7 +38,7 @@ public static class DecorReviewViews
             return true;
         }
 
-        bool Add(string kind, string source, Vector3 target, Vector3 direction, float standOff)
+        bool Add(string kind, string source, Vector3 target, Vector3 direction, float standOff, InterpretedFeature? door = null)
         {
             direction.Z = 0;
             if (direction.LengthSquared() < 0.1f) return false;
@@ -51,8 +51,22 @@ public static class DecorReviewViews
                 var probe = target + (direction + side * shift) * d + up * dz;
                 if (!grid.TryGetCell(probe, out var air) || air.InLiquid || air.FloorHeight > 184 ||
                     !fields.TryCameraEye(probe, out var eye) || !Valid(eye, target)) continue;
-                if (kind == "door" && (VmapPicking.IsOccluded(curves, eye, target - 44 * direction) ||
+                if ((kind is "door" or "passage") && (VmapPicking.IsOccluded(curves, eye, target - 44 * direction) ||
                     fields.BlocksLight(target, -direction, 44))) continue;
+                if (door != null)
+                {
+                    // Avoid keyhole views where the centre ray misses an obstruction but a
+                    // jamb or lintel would disappear behind a foreground column or curve.
+                    bool Visible(float x, float z)
+                    {
+                        var corner = door.Center + side*(door.Width*x) + up*(door.Height*z);
+                        var ray = corner-eye;
+                        return !fields.BlocksLight(eye, Vector3.Normalize(ray), ray.Length())
+                            && !VmapPicking.IsOccluded(curves,eye,corner);
+                    }
+                    if (!Visible(-.42f,.41f) || !Visible(.42f,.41f)
+                        || !Visible(-.42f,-.4f) || !Visible(.42f,-.4f)) continue;
+                }
                 result.Add(new(kind, source, eye, target));
                 return true;
             }
@@ -69,18 +83,17 @@ public static class DecorReviewViews
             target.Z = feature.ClearMin.Z + Math.Clamp(feature.Height * .4f, 30, 56);
             float distance = Math.Clamp(feature.Width * 1.25f, 110, 210);
             if ((fields.TryDoorMount(feature, feature.FacingNormal, out _) &&
-                 Add("door", $"feature {feature.Id}", target, feature.FacingNormal, distance)) ||
+                 Add("door", $"feature {feature.Id}", target, feature.FacingNormal, distance, feature)) ||
                 (fields.TryDoorMount(feature, -feature.FacingNormal, out _) &&
-                 Add("door", $"feature {feature.Id}", target, -feature.FacingNormal, distance))) break;
+                 Add("door", $"feature {feature.Id}", target, -feature.FacingNormal, distance, feature))) break;
         }
         if (result.Count == 0)
         {
-            foreach (var door in doors)
+            foreach (var door in map.Features.Where(f => f.Kind == InterpretedFeatureKind.Passage && !f.Ignored))
             {
                 var target = door.Center with { Z = door.ClearMin.Z + 38 };
-                if (!fields.HasPassage(target, door.FacingNormal, door.Width)) continue;
-                if (Add("door", $"passage {door.Id}", target, door.FacingNormal, 148) ||
-                    Add("door", $"passage {door.Id}", target, -door.FacingNormal, 148)) break;
+                if (Add("passage", $"feature {door.Id}", target, door.FacingNormal, 148) ||
+                    Add("passage", $"feature {door.Id}", target, -door.FacingNormal, 148)) break;
             }
         }
         foreach (var f in map.Features.Where(f => f.Kind == InterpretedFeatureKind.Stairs && !f.Ignored)

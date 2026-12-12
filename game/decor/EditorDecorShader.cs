@@ -71,6 +71,9 @@ public static class EditorDecorShader
 
     public static readonly StringName LightingTexParam = "decor_lighting_tex";
     public static readonly StringName GlossTexParam = "gloss_tex";
+    public static readonly StringName ColorMetalParam = "color_metal";
+    public static readonly StringName ReliefMapParam = "relief_map";
+    public static readonly StringName HasMaterialParam = "has_material_set";
     public static readonly StringName FinishTexParam = "finish_tex";
     public static readonly StringName FinishFamilyParam = "finish_family";
     public static readonly StringName FinishPitchParam = "finish_pitch";
@@ -471,14 +474,15 @@ public static class EditorDecorShader
         + StandardVertexStage
         + "\nvoid fragment() {\n"
         + CutawayAndCompositeBlock("UV2")
-        + @"    float gloss = texture(gloss_tex, base_uv).r;
+        + @"    float gloss = texture(gloss_tex, base_uv).r * (1.0 - coverage);
     ALBEDO = final_albedo * (1.0 - 0.29 * wet);
-    ROUGHNESS = mix(clamp(roughness_value - gloss * 0.47 - alloy * 0.39 + (grain - 0.5) * 0.17, 0.24, 0.96), 0.18, wet);
-    METALLIC = max(metallic_value, alloy * 0.54) * (1.0 - wet);
+    float finish_rough = mix(roughness_value - gloss * 0.47, material_rough, material_weight);
+    ROUGHNESS = mix(clamp(finish_rough - alloy * 0.39 + (grain - 0.5) * 0.17, 0.18, 0.96), 0.18, wet);
+    METALLIC = max(max(metallic_value, material_metal), alloy * 0.54) * (1.0 - wet);
     AO = occlusion;
     AO_LIGHT_AFFECT = 0.48;
     if (overlay_mode == 0) {
-        NORMAL = decor_bump(VERTEX, NORMAL, base_uv, texture(normal_tex, base_uv).rgb,
+        NORMAL = decor_bump(VERTEX, NORMAL, base_uv, mix(texture(normal_tex, base_uv).rgb, vec3(0.5,0.5,1.0), coverage), material_normal,
             (dot(final_albedo, DECOR_LUMA_WEIGHTS) * 0.46 + grain * 0.19 + relief) * (1.0 - wet));
     }
     vec3 glow = overlay_mode == 0 ? texture(glow_tex, base_uv).rgb * glow_energy : vec3(0.0);
@@ -506,14 +510,15 @@ public static class EditorDecorShader
         + StandardVertexStage
         + "\nvoid fragment() {\n"
         + CutawayAndCompositeBlock("UV2")
-        + @"    float gloss = texture(gloss_tex, base_uv).r;
+        + @"    float gloss = texture(gloss_tex, base_uv).r * (1.0 - coverage);
     ALBEDO = final_albedo * (1.0 - 0.29 * wet);
-    ROUGHNESS = mix(clamp(roughness_value - gloss * 0.47 - alloy * 0.39 + (grain - 0.5) * 0.17, 0.24, 0.96), 0.18, wet);
-    METALLIC = max(metallic_value, alloy * 0.54) * (1.0 - wet);
+    float finish_rough = mix(roughness_value - gloss * 0.47, material_rough, material_weight);
+    ROUGHNESS = mix(clamp(finish_rough - alloy * 0.39 + (grain - 0.5) * 0.17, 0.18, 0.96), 0.18, wet);
+    METALLIC = max(max(metallic_value, material_metal), alloy * 0.54) * (1.0 - wet);
     AO = occlusion;
     AO_LIGHT_AFFECT = 0.48;
     if (overlay_mode == 0) {
-        NORMAL = decor_bump(VERTEX, NORMAL, base_uv, texture(normal_tex, base_uv).rgb,
+        NORMAL = decor_bump(VERTEX, NORMAL, base_uv, mix(texture(normal_tex, base_uv).rgb, vec3(0.5,0.5,1.0), coverage), material_normal,
             (dot(final_albedo, DECOR_LUMA_WEIGHTS) * 0.46 + grain * 0.19 + relief) * (1.0 - wet));
     }
     vec3 glow = overlay_mode == 0 ? texture(glow_tex, base_uv).rgb * glow_energy : vec3(0.0);
@@ -635,6 +640,9 @@ uniform float glow_energy = 0.0;
 uniform sampler2D decor_lighting_tex : hint_default_black, filter_linear, repeat_disable;
 uniform sampler2D gloss_tex : hint_default_black, filter_linear_mipmap_anisotropic;
 uniform sampler2D finish_tex : source_color, hint_default_black, filter_linear_mipmap_anisotropic;
+uniform sampler2D color_metal : filter_linear_mipmap_anisotropic, repeat_enable;
+uniform sampler2D relief_map : filter_linear_mipmap_anisotropic, repeat_enable;
+uniform bool has_material_set = false;
 uniform int finish_family = 0;
 uniform float finish_pitch = 128.0;
 uniform float finish_detail = 0.0;
@@ -831,7 +839,7 @@ float decor_noise(vec3 p) {
 // Signed distances in map units. Preserve projection and mip derivatives across randomized
 // inserts. The inset mask, patina, relief and metal response all share one antialiased edge.
 void decor_finish(vec2 world, vec3 seed, float macro, float streak, float grain, float splash,
-        inout vec3 base, inout float relief, inout float alloy, inout vec3 emission) {
+        vec3 original_finish, inout float coverage, inout vec3 base, inout float relief, inout float alloy, inout vec3 emission) {
     bool machined = finish_family == 1;
     bool shell = finish_family == 2;
     bool timber = finish_family == 3;
@@ -892,6 +900,14 @@ void decor_finish(vec2 world, vec3 seed, float macro, float streak, float grain,
     vec3 detail = textureGrad(finish_tex,uv*1.59+delta,dFdx(uv)*1.59,dFdy(uv)*1.59).rgb;
     vec3 fleck = texture(finish_tex, mat2(vec2(0.8,0.6),vec2(-0.6,0.8))*uv*4.27).rgb;
     float fine = clamp(dot(fleck, DECOR_LUMA_WEIGHTS)*1.8,0.0,1.0);
+    // Replace whole plate interiors in coherent groups. The procedural finish has
+    // its own response, so a buried grate must lose its legacy gloss and bumps too.
+    if (has_material_set) {
+        float cluster = decor_hash(vec3(floor(cell / vec2(2.0, 3.0)), 7.1) + seed*0.01);
+        coverage = reveal * smoothstep(0.30,0.58,cluster*0.57 + id*0.43)
+            * smoothstep(0.0,1.85+aa,edge) * fade;
+        base = mix(base,original_finish,coverage*0.94);
+    }
     float intensity = max(0.0,dot(base, DECOR_LUMA_WEIGHTS));
     float detail_y = dot(detail,DECOR_LUMA_WEIGHTS);
     vec3 insert_rgb = mix(vec3(detail_y),detail,0.78) *
@@ -912,18 +928,48 @@ void decor_finish(vec2 world, vec3 seed, float macro, float streak, float grain,
     emission += finish_accent * amount * mark * (machined ? 0.32 : 0.11);
 }
 
+// A continuous triangular lattice. Adjacent triangles share both random phases
+// along their common edge. Keep grain direction and use the original UV gradients
+// for every tap so the phase jumps never select a blurry mip.
+void decor_material(vec2 uv, vec2 parallax, out vec4 pigment, out vec4 relief_data) {
+    vec2 dx = dFdx(uv), dy = dFdy(uv);
+    vec2 q = vec2(uv.x - uv.y * 0.57735, uv.y * 1.1547);
+    vec2 cell = floor(q);
+    vec2 f = fract(q);
+    float half_id = step(1.0, f.x + f.y);
+    vec2 t = mix(f, 1.0 - f, half_id);
+    vec3 w = max(vec3(1.0 - t.x - t.y, t), vec3(0.0));
+    w *= w;
+    w /= max(0.00001, dot(w, vec3(1.0)));
+    pigment = vec4(0.0);
+    relief_data = vec4(0.0);
+    for (int i = 0; i < 3; i++) {
+        vec2 vertex = cell + vec2(half_id) + (1.0 - 2.0*half_id) *
+            (i == 0 ? vec2(0.0) : (i == 1 ? vec2(1.0,0.0) : vec2(0.0,1.0)));
+        vec2 phase = vec2(decor_hash(vec3(vertex, 1.7)), decor_hash(vec3(vertex, 8.2)));
+        vec2 coord = uv + phase;
+        vec4 tap = textureGrad(relief_map, coord, dx, dy);
+        if (dot(parallax, parallax) > 1e-10) {
+            coord += parallax * (tap.b - 0.5);
+            tap = textureGrad(relief_map, coord, dx, dy);
+        }
+        relief_data += tap * w[i];
+        pigment += textureGrad(color_metal, coord, dx, dy) * w[i];
+    }
+}
+
 // View-space cotangent frame. Generated sweeps and mirrored face projections have no tangent stream.
-vec3 decor_bump(vec3 p, vec3 n, vec2 uv, vec3 normal_sample, float h) {
+vec3 decor_bump(vec3 p, vec3 n, vec2 uv, vec3 normal_sample, vec2 relief_normal, float h) {
     vec3 dx = dFdx(p), dy = dFdy(p);
     vec2 du = dFdx(uv), dv = dFdy(uv);
     vec3 a = cross(dy, n), b = cross(n, dx);
     vec3 t = a * du.x + b * dv.x, bi = a * du.y + b * dv.y;
     float inv = inversesqrt(max(1e-12, max(dot(t,t), dot(bi,bi))));
-    vec2 xy = normal_sample.xy * 2.0 - 1.0;
+    vec2 xy = (normal_sample.xy * 2.0 - 1.0) * normal_strength + relief_normal;
     float area = dot(dx, a);
     vec3 tangent_detail = (xy.x * t + xy.y * bi) * inv * sign(area);
     vec3 gradient = (a * dFdx(h) + b * dFdy(h)) * sign(area) / max(0.00001, abs(area));
-    return normalize(n + tangent_detail * normal_strength - gradient / (1.0 + length(gradient)));
+    return normalize(n + tangent_detail - gradient / (1.0 + length(gradient)));
 }
 
 // Height-aware sharp blend weight preserving exact w=0 -> 0 and w=1 -> 1 endpoints.
@@ -999,7 +1045,10 @@ void vertex() {
 
     vec3 wn = normalize(v_world_normal);
     vec2 base_uv = use_triplanar_overlays ? decor_box_uv(v_world_pos, wn, uv_scale.x / 160.0) : UV * uv_scale;
-    if (use_triplanar_overlays && alpha_cutoff <= 0.0 && overlay_mode == 0) {{
+    if (has_material_set && vertex_tint && UV2.y == 0.0) {{
+        base_uv = decor_box_uv(v_world_pos, wn, 1.0 / 96.0);
+    }}
+    if (!has_material_set && use_triplanar_overlays && alpha_cutoff <= 0.0 && overlay_mode == 0) {{
         vec3 eye = (INV_VIEW_MATRIX * vec4(VIEW, 0.0)).xyz;
         base_uv = decor_relief(base_uv, eye, wn, length(VERTEX));
     }}
@@ -1016,6 +1065,12 @@ void vertex() {
         ? fract(decor_box_uv(v_world_pos, v_world_normal, world_mask_scale))
         : {maskUvExpr};
     vec4 mask_val = texture(blend_mask_tex, mask_uv);
+    vec3 original_finish = vec3(0.0);
+    float coverage = 0.0;
+    vec2 material_normal = vec2(0.0);
+    float material_weight = 0.0;
+    float material_rough = 0.0;
+    float material_metal = 0.0;
     float relief = 0.0;
     float alloy = 0.0;
     float wet = 0.0;
@@ -1030,6 +1085,25 @@ void vertex() {
             // Deep chamfers and polished arrises stay distinct even on dark kit textures.
             composite = mix(composite, COLOR.rgb * COLOR.rgb * 0.39, 0.31);
             alloy = COLOR.r * 0.74;
+            if (has_material_set && overlay_mode == 0) {{
+                // Share a world-space grain through the caps, returns and straight runs.
+                // Recesses collect dirt, projecting arrises expose polished bare material.
+                vec2 uv = decor_box_uv(v_world_pos + weather_seed, wn, 1.0 / 66.0);
+                vec4 cm = texture(color_metal, uv);
+                vec4 nr = texture(relief_map, uv);
+                float cavity = clamp(-UV2.x, 0.0, 1.0);
+                float polish = smoothstep(0.49, 0.99, COLOR.r) * (1.0 - cavity);
+                float stain = smoothstep(0.39, 0.79, decor_noise((v_world_pos + weather_seed) * 0.083)
+                    + 0.24 * cavity - 0.18 * polish);
+                material_weight = smoothstep(0.0,0.79,finish_detail);
+                material_normal = (nr.rg * 2.0 - 1.0) * material_weight;
+                material_rough = clamp(nr.a + 0.24*stain - 0.17*polish,0.18,0.96);
+                material_metal = cm.a * material_weight * (1.0 - 0.65 * stain);
+                alloy *= 1.0 - 0.64*stain;
+                occlusion = 1.0 - 0.57*cavity*material_weight;
+                composite *= mix(vec3(1.0),cm.rgb * (0.93 + 0.86*nr.b) *
+                    (1.0 - 0.53*stain) + vec3(0.11*polish),material_weight);
+            }}
         }}
         if (UV2.y > 0.5) {{
             composite = mix(composite, COLOR.rgb, 0.56);
@@ -1049,9 +1123,28 @@ void vertex() {
             seam = (1.0 - smoothstep(0.009, 0.015 + width, abs(vein - 0.5)))
                 * smoothstep(0.35, 0.72, streak) * (1.0 - smoothstep(0.04, 0.26, width));
         }}
+        if (has_material_set && overlay_mode == 0) {{
+            vec3 view_world = (INV_VIEW_MATRIX * vec4(VIEW, 0.0)).xyz;
+            float facing = abs(dot(wn, view_world));
+            float fade = smoothstep(0.18, 0.48, facing) * (1.0 - smoothstep(0.45, 2.0, footprint));
+            vec2 parallax = decor_box_uv(view_world, wn, 0.009 * fade / max(facing, 0.25));
+            vec4 cm, nr;
+            decor_material(decor_box_uv(p, wn, 1.0/132.0), parallax, cm, nr);
+            material_weight = smoothstep(0.0, 0.82, finish_detail);
+            material_normal = (nr.rg * 2.0 - 1.0) * material_weight * 1.32;
+            material_rough = nr.a;
+            material_metal = cm.a * material_weight;
+            vec3 patina = cm.rgb * (1.38 + (nr.b - 0.5) * 0.72);
+            original_finish = patina * (0.060 + 0.077 * macro + 0.031 * grain) *
+                mix(vec3(1.0), tint_rgb, 0.47);
+            vec3 substrate = composite * (0.67 + 0.66 * macro);
+            composite = mix(composite, (substrate * 0.77 + vec3(0.023 + 0.19 * base_luma)) * patina,
+                material_weight * 0.84);
+            base_luma = clamp(dot(composite, DECOR_LUMA_WEIGHTS), 0.0, 1.0);
+        }}
         if (finish_family > 0 && finish_detail > 0.001 && overlay_mode == 0) {{
             decor_finish(decor_box_uv(v_world_pos, wn, 1.0),weather_seed,macro,streak,grain,splash,
-                composite,relief,alloy,layer_glow);
+                original_finish,coverage,composite,relief,alloy,layer_glow);
         }}
         float breakup = macro * 0.55 + streak * 0.25 + grain * 0.2;
         mask_val = clamp(mask_val * (0.55 + 2.5 * smoothstep(0.28, 0.76, breakup) + splash), 0.0, 1.0);

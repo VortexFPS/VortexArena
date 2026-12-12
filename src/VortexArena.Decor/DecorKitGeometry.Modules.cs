@@ -128,15 +128,15 @@ public static partial class DecorKitGeometry
         float jambR = r * 0.85f;
 
         // Left & right jamb shafts + stepped base plinths (strictly outside |x| >= hw)
-        AddBox(mesh, origin, right, normal, up, -hw - fw, -hw, 0f, jambR, 0f, h, uv, White);
-        AddBox(mesh, origin, right, normal, up, hw, hw + fw, 0f, jambR, 0f, h, uv, White);
-        AddBox(mesh, origin, right, normal, up, -hw - fw * 1.15f, -hw, 0f, r, 0f, plinthH, uv, White);
-        AddBox(mesh, origin, right, normal, up, hw, hw + fw * 1.15f, 0f, r, 0f, plinthH, uv, White);
+        AddDressedBox(mesh, origin, right, normal, up, -hw - fw, -hw, 0f, jambR, 0f, h, uv, White);
+        AddDressedBox(mesh, origin, right, normal, up, hw, hw + fw, 0f, jambR, 0f, h, uv, White);
+        AddDressedBox(mesh, origin, right, normal, up, -hw - fw * 1.15f, -hw, 0f, r, 0f, plinthH, uv, White);
+        AddDressedBox(mesh, origin, right, normal, up, hw, hw + fw * 1.15f, 0f, r, 0f, plinthH, uv, White);
 
         // Impost blocks at springing line (strictly outside |x| >= hw)
         float impH = MathF.Min(fw * 0.55f, h * 0.12f);
-        AddBox(mesh, origin, right, normal, up, -hw - fw * 1.18f, -hw, 0f, r, h - impH, h, uv, White);
-        AddBox(mesh, origin, right, normal, up, hw, hw + fw * 1.18f, 0f, r, h - impH, h, uv, White);
+        AddDressedBox(mesh, origin, right, normal, up, -hw - fw * 1.18f, -hw, 0f, r, h - impH, h, uv, White);
+        AddDressedBox(mesh, origin, right, normal, up, hw, hw + fw * 1.18f, 0f, r, h - impH, h, uv, White);
 
         // Gothic pointed arch ring strictly at z >= h (left & right ogival halves meeting at apex)
         float archRise = Math.Clamp(w * 0.42f, fw * 1.2f, MathF.Max(fw * 1.5f, h * 0.6f));
@@ -178,7 +178,7 @@ public static partial class DecorKitGeometry
         }
 
         // Apex finial block (strictly above h + archRise)
-        AddBox(mesh, origin, right, normal, up,
+        AddDressedBox(mesh, origin, right, normal, up,
             -fw * 0.35f, fw * 0.35f, 0f, r,
             h + archRise, h + archRise + fw * 1.25f, uv, White);
     }
@@ -193,12 +193,12 @@ public static partial class DecorKitGeometry
         float impH = MathF.Min(fw * 0.5f, h * 0.12f);
 
         // Jambs, plinths, and impost capitals (strictly |x| >= hw)
-        AddBox(mesh, origin, right, normal, up, -hw - fw, -hw, 0f, jambR, 0f, h, uv, White);
-        AddBox(mesh, origin, right, normal, up, hw, hw + fw, 0f, jambR, 0f, h, uv, White);
-        AddBox(mesh, origin, right, normal, up, -hw - fw * 1.12f, -hw, 0f, r, 0f, plinthH, uv, White);
-        AddBox(mesh, origin, right, normal, up, hw, hw + fw * 1.12f, 0f, r, 0f, plinthH, uv, White);
-        AddBox(mesh, origin, right, normal, up, -hw - fw * 1.15f, -hw, 0f, r, h - impH, h, uv, White);
-        AddBox(mesh, origin, right, normal, up, hw, hw + fw * 1.15f, 0f, r, h - impH, h, uv, White);
+        AddDressedBox(mesh, origin, right, normal, up, -hw - fw, -hw, 0f, jambR, 0f, h, uv, White);
+        AddDressedBox(mesh, origin, right, normal, up, hw, hw + fw, 0f, jambR, 0f, h, uv, White);
+        AddDressedBox(mesh, origin, right, normal, up, -hw - fw * 1.12f, -hw, 0f, r, 0f, plinthH, uv, White);
+        AddDressedBox(mesh, origin, right, normal, up, hw, hw + fw * 1.12f, 0f, r, 0f, plinthH, uv, White);
+        AddDressedBox(mesh, origin, right, normal, up, -hw - fw * 1.15f, -hw, 0f, r, h - impH, h, uv, White);
+        AddDressedBox(mesh, origin, right, normal, up, hw, hw + fw * 1.15f, 0f, r, h - impH, h, uv, White);
 
         // Semicircular/segmental arch ring strictly at z >= h
         float archRise = Math.Clamp(w * 0.34f, fw, hw);
@@ -237,22 +237,22 @@ public static partial class DecorKitGeometry
         float jambR = r * 0.80f;
 
         // Left & right jambs
-        AddBox(mesh, origin, right, normal, up, -hw - fw, -hw, 0f, jambR, 0f, h, uv, White);
-        AddBox(mesh, origin, right, normal, up, hw, hw + fw, 0f, jambR, 0f, h, uv, White);
+        AddDressedBox(mesh, origin, right, normal, up, -hw - fw, -hw, 0f, jambR, 0f, h, uv, White);
+        AddDressedBox(mesh, origin, right, normal, up, hw, hw + fw, 0f, jambR, 0f, h, uv, White);
 
         // Base plinths outside clear opening
         float baseH = MathF.Min(fw, h * 0.18f);
-        AddBox(mesh, origin, right, normal, up, -hw - fw * 1.12f, -hw, 0f, r, 0f, baseH, uv, White);
-        AddBox(mesh, origin, right, normal, up, hw, hw + fw * 1.12f, 0f, r, 0f, baseH, uv, White);
+        AddDressedBox(mesh, origin, right, normal, up, -hw - fw * 1.12f, -hw, 0f, r, 0f, baseH, uv, White);
+        AddDressedBox(mesh, origin, right, normal, up, hw, hw + fw * 1.12f, 0f, r, 0f, baseH, uv, White);
 
         // Stepped header lintel strictly above z >= h
-        AddBox(mesh, origin, right, normal, up, -hw - fw * 1.15f, hw + fw * 1.15f, 0f, jambR, h, h + fw * 0.72f, uv, White);
-        AddBox(mesh, origin, right, normal, up, -hw - fw * 1.25f, hw + fw * 1.25f, 0f, r, h + fw * 0.72f, h + fw * 1.15f, uv, White);
+        AddDressedBox(mesh, origin, right, normal, up, -hw - fw * 1.15f, hw + fw * 1.15f, 0f, jambR, h, h + fw * 0.72f, uv, White);
+        AddDressedBox(mesh, origin, right, normal, up, -hw - fw * 1.25f, hw + fw * 1.25f, 0f, r, h + fw * 0.72f, h + fw * 1.15f, uv, White);
 
         // Corbel brackets under lintel overhang (strictly |x| >= hw)
         float corbH = MathF.Min(fw * 0.85f, h * 0.16f);
-        AddBox(mesh, origin, right, normal, up, -hw - fw * 1.2f, -hw, 0f, r, h - corbH, h, uv, White);
-        AddBox(mesh, origin, right, normal, up, hw, hw + fw * 1.2f, 0f, r, h - corbH, h, uv, White);
+        AddDressedBox(mesh, origin, right, normal, up, -hw - fw * 1.2f, -hw, 0f, r, h - corbH, h, uv, White);
+        AddDressedBox(mesh, origin, right, normal, up, hw, hw + fw * 1.2f, 0f, r, h - corbH, h, uv, White);
     }
 
     private static void BuildIndustrialDoorFrame(
@@ -269,23 +269,23 @@ public static partial class DecorKitGeometry
             float xInner = side < 0 ? -hw - fw : hw;
             float xOuter = side < 0 ? -hw : hw + fw;
             // Web plate
-            AddBox(mesh, origin, right, normal, up, xInner, xOuter, 0f, webR, 0f, h, uv, White);
+            AddDressedBox(mesh, origin, right, normal, up, xInner, xOuter, 0f, webR, 0f, h, uv, White);
             // Inner & outer flanges protruding to full relief
-            AddBox(mesh, origin, right, normal, up, xInner, xInner + flangeW, 0f, r, 0f, h, uv, White);
-            AddBox(mesh, origin, right, normal, up, xOuter - flangeW, xOuter, 0f, r, 0f, h, uv, White);
+            AddDressedBox(mesh, origin, right, normal, up, xInner, xInner + flangeW, 0f, r, 0f, h, uv, White);
+            AddDressedBox(mesh, origin, right, normal, up, xOuter - flangeW, xOuter, 0f, r, 0f, h, uv, White);
         }
 
         // Heavy header girder (strictly z >= h)
-        AddBox(mesh, origin, right, normal, up, -hw - fw, hw + fw, 0f, webR, h, h + fw, uv, White);
-        AddBox(mesh, origin, right, normal, up, -hw - fw, hw + fw, 0f, r, h, h + flangeW, uv, White);
-        AddBox(mesh, origin, right, normal, up, -hw - fw, hw + fw, 0f, r, h + fw - flangeW, h + fw, uv, White);
+        AddDressedBox(mesh, origin, right, normal, up, -hw - fw, hw + fw, 0f, webR, h, h + fw, uv, White);
+        AddDressedBox(mesh, origin, right, normal, up, -hw - fw, hw + fw, 0f, r, h, h + flangeW, uv, White);
+        AddDressedBox(mesh, origin, right, normal, up, -hw - fw, hw + fw, 0f, r, h + fw - flangeW, h + fw, uv, White);
 
         // Bolt/gusset stiffener ribs along header (strictly z >= h)
         int ribs = Math.Max(2, (int)MathF.Round(w / 48f));
         for (int i = 0; i <= ribs; i++)
         {
             float x = -hw + (w * i / ribs);
-            AddBox(mesh, origin, right, normal, up, x - flangeW * 0.5f, x + flangeW * 0.5f, webR, r, h + flangeW, h + fw - flangeW, uv, White);
+            AddDressedBox(mesh, origin, right, normal, up, x - flangeW * 0.5f, x + flangeW * 0.5f, webR, r, h + flangeW, h + fw - flangeW, uv, White);
         }
     }
 
@@ -333,7 +333,7 @@ public static partial class DecorKitGeometry
         AddExtruded2DPolygon(mesh, origin, right, up, normal, header, 0f, jambR, uv, White);
 
         // Proud status light bezel bar across header (strictly z >= h + fw*0.3)
-        AddBox(mesh, origin, right, normal, up,
+        AddDressedBox(mesh, origin, right, normal, up,
             -hw * 0.82f, hw * 0.82f, jambR * 0.85f, accentR,
             h + fw * 0.32f, h + fw * 0.72f, uv, new Vector4(0.85f, 0.95f, 1f, 1f));
     }
@@ -352,10 +352,10 @@ public static partial class DecorKitGeometry
         float mullionR = r * 0.75f;
 
         // Outer window surround frame
-        AddBox(mesh, origin, right, normal, up, -hw - frame, -hw, 0f, r, 0f, h, uv, White);
-        AddBox(mesh, origin, right, normal, up, hw, hw + frame, 0f, r, 0f, h, uv, White);
-        AddBox(mesh, origin, right, normal, up, -hw - frame, hw + frame, 0f, r, -frame * 0.6f, 0f, uv, White);
-        AddBox(mesh, origin, right, normal, up, -hw - frame, hw + frame, 0f, r, h, h + frame, uv, White);
+        AddDressedBox(mesh, origin, right, normal, up, -hw - frame, -hw, 0f, r, 0f, h, uv, White);
+        AddDressedBox(mesh, origin, right, normal, up, hw, hw + frame, 0f, r, 0f, h, uv, White);
+        AddDressedBox(mesh, origin, right, normal, up, -hw - frame, hw + frame, 0f, r, -frame * 0.6f, 0f, uv, White);
+        AddDressedBox(mesh, origin, right, normal, up, -hw - frame, hw + frame, 0f, r, h, h + frame, uv, White);
 
         // Vertical Gothic mullions
         int bays = Math.Clamp((int)MathF.Round(w / 40f), 2, 5);
@@ -363,11 +363,11 @@ public static partial class DecorKitGeometry
         for (int i = 1; i < bays; i++)
         {
             float x = -hw + (w * i / bays);
-            AddBox(mesh, origin, right, normal, up, x - mullionW * 0.5f, x + mullionW * 0.5f, 0f, mullionR, 0f, springZ, uv, White);
+            AddDressedBox(mesh, origin, right, normal, up, x - mullionW * 0.5f, x + mullionW * 0.5f, 0f, mullionR, 0f, springZ, uv, White);
         }
 
         // Horizontal transom bar at springing height
-        AddBox(mesh, origin, right, normal, up, -hw, hw, 0f, mullionR, springZ - mullionW * 0.5f, springZ + mullionW * 0.5f, uv, White);
+        AddDressedBox(mesh, origin, right, normal, up, -hw, hw, 0f, mullionR, springZ - mullionW * 0.5f, springZ + mullionW * 0.5f, uv, White);
 
         // Gothic lancet sub-arches above each bay
         float bayW = w / bays;
@@ -425,17 +425,17 @@ public static partial class DecorKitGeometry
         float barR = r * 0.72f;
 
         // Outer frame + window sill
-        AddBox(mesh, origin, right, normal, up, -hw - frame, -hw, 0f, r, 0f, h, uv, White);
-        AddBox(mesh, origin, right, normal, up, hw, hw + frame, 0f, r, 0f, h, uv, White);
-        AddBox(mesh, origin, right, normal, up, -hw - frame * 1.15f, hw + frame * 1.15f, 0f, r, -frame * 0.7f, 0f, uv, White);
-        AddBox(mesh, origin, right, normal, up, -hw - frame, hw + frame, 0f, r, h, h + frame * 0.8f, uv, White);
+        AddDressedBox(mesh, origin, right, normal, up, -hw - frame, -hw, 0f, r, 0f, h, uv, White);
+        AddDressedBox(mesh, origin, right, normal, up, hw, hw + frame, 0f, r, 0f, h, uv, White);
+        AddDressedBox(mesh, origin, right, normal, up, -hw - frame * 1.15f, hw + frame * 1.15f, 0f, r, -frame * 0.7f, 0f, uv, White);
+        AddDressedBox(mesh, origin, right, normal, up, -hw - frame, hw + frame, 0f, r, h, h + frame * 0.8f, uv, White);
 
         // Evenly spaced vertical mullions
         int cols = Math.Clamp((int)MathF.Round(w / 48f), 2, 6);
         for (int i = 1; i < cols; i++)
         {
             float x = -hw + (w * i / cols);
-            AddBox(mesh, origin, right, normal, up, x - barW * 0.5f, x + barW * 0.5f, 0f, barR, 0f, h, uv, White);
+            AddDressedBox(mesh, origin, right, normal, up, x - barW * 0.5f, x + barW * 0.5f, 0f, barR, 0f, h, uv, White);
         }
 
         // Evenly spaced horizontal transoms
@@ -443,7 +443,7 @@ public static partial class DecorKitGeometry
         for (int j = 1; j < rows; j++)
         {
             float z = h * j / rows;
-            AddBox(mesh, origin, right, normal, up, -hw, hw, 0f, barR, z - barW * 0.5f, z + barW * 0.5f, uv, White);
+            AddDressedBox(mesh, origin, right, normal, up, -hw, hw, 0f, barR, z - barW * 0.5f, z + barW * 0.5f, uv, White);
         }
     }
 
@@ -612,9 +612,9 @@ public static partial class DecorKitGeometry
         float capH = MathF.Min(22f, h * 0.16f);
 
         // Stepped base plinth hugging wall
-        AddBox(mesh, origin, right, normal, up, -hw * 1.15f, hw * 1.15f, 0f, r, 0f, footH, uv, White);
+        AddDressedBox(mesh, origin, right, normal, up, -hw * 1.15f, hw * 1.15f, 0f, r, 0f, footH, uv, White);
         // Main shaft
-        AddBox(mesh, origin, right, normal, up, -hw, hw, 0f, r * 0.82f, footH, MathF.Max(footH + 1f, h - capH), uv, White);
+        AddDressedBox(mesh, origin, right, normal, up, -hw, hw, 0f, r * 0.82f, footH, MathF.Max(footH + 1f, h - capH), uv, White);
         // Sloped buttress cap (extruded along right across [-hw, +hw])
         float zCap0 = MathF.Max(footH, h - capH);
         Span<Vector2> capSide = stackalloc Vector2[4]
@@ -698,23 +698,23 @@ public static partial class DecorKitGeometry
         float capH = MathF.Min(20f, h * 0.15f);
 
         // Stepped base
-        AddBox(mesh, origin, right, normal, up, -hw * 1.15f, hw * 1.15f, 0f, r, 0f, baseH * 0.6f, uv, White);
-        AddBox(mesh, origin, right, normal, up, -hw * 1.05f, hw * 1.05f, 0f, r * 0.85f, baseH * 0.6f, baseH, uv, White);
+        AddDressedBox(mesh, origin, right, normal, up, -hw * 1.15f, hw * 1.15f, 0f, r, 0f, baseH * 0.6f, uv, White);
+        AddDressedBox(mesh, origin, right, normal, up, -hw * 1.05f, hw * 1.05f, 0f, r * 0.85f, baseH * 0.6f, baseH, uv, White);
 
         // Grooved shaft (backing plate + 3 raised vertical reed strips)
         float shaftZ0 = baseH;
         float shaftZ1 = MathF.Max(shaftZ0 + 1f, h - capH);
-        AddBox(mesh, origin, right, normal, up, -hw, hw, 0f, r * 0.55f, shaftZ0, shaftZ1, uv, White);
+        AddDressedBox(mesh, origin, right, normal, up, -hw, hw, 0f, r * 0.55f, shaftZ0, shaftZ1, uv, White);
         float reedW = pilW * 0.18f;
         for (int i = -1; i <= 1; i++)
         {
             float cx = i * pilW * 0.32f;
-            AddBox(mesh, origin, right, normal, up, cx - reedW * 0.5f, cx + reedW * 0.5f, r * 0.55f, r * 0.82f, shaftZ0, shaftZ1, uv, White);
+            AddDressedBox(mesh, origin, right, normal, up, cx - reedW * 0.5f, cx + reedW * 0.5f, r * 0.55f, r * 0.82f, shaftZ0, shaftZ1, uv, White);
         }
 
         // Stepped capital
-        AddBox(mesh, origin, right, normal, up, -hw * 1.08f, hw * 1.08f, 0f, r * 0.88f, shaftZ1, shaftZ1 + capH * 0.45f, uv, White);
-        AddBox(mesh, origin, right, normal, up, -hw * 1.22f, hw * 1.22f, 0f, r, shaftZ1 + capH * 0.45f, h, uv, White);
+        AddDressedBox(mesh, origin, right, normal, up, -hw * 1.08f, hw * 1.08f, 0f, r * 0.88f, shaftZ1, shaftZ1 + capH * 0.45f, uv, White);
+        AddDressedBox(mesh, origin, right, normal, up, -hw * 1.22f, hw * 1.22f, 0f, r, shaftZ1 + capH * 0.45f, h, uv, White);
     }
 
     private static void BuildBioRib(

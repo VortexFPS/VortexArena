@@ -86,6 +86,8 @@ public sealed class DecorThemePackCatalogTests
             Assert.Equal(3, theme.Variants.Count);
             var panel = Assert.Single(theme.KitRules, r => r.TargetClass == DecorTargetClass.Panel);
             Assert.True(DecorKitGeometry.IsPanel(panel.ProfileOrModuleId));
+            Assert.NotEqual(DecorMaterialSet.None, DecorMaterials.Select(theme.Id,SurfaceRole.WallMain));
+            Assert.NotEqual(DecorMaterialSet.None, DecorMaterials.Select(theme.Id,SurfaceRole.Floor));
             Assert.Equal(DecorDialKind.Detail, panel.ScaleDial);
             Assert.True(panel.LightColor.Length() > .5f);
             foreach (var variant in theme.Variants)

@@ -326,6 +326,14 @@ public sealed class DecorInterpreterTests
                 Assert.InRange(d, -.01f, piece.AnchorNormal.Z > .45f ? .85f : 7.01f);
             });
         });
+        var returns = solved.Pieces.Where(p => p.AnchorKey.Contains(":return:")).ToArray();
+        Assert.Equal(4, returns.Length);
+        foreach (var piece in returns)
+        {
+            Assert.True(piece.Mesh.TriangleCount >= 32);
+            Assert.True(piece.BoundsMax.X-piece.BoundsMin.X < 6);
+            Assert.True(piece.BoundsMax.Y-piece.BoundsMin.Y < 6);
+        }
         Assert.All(solved.Surfaces, s => Assert.Equal("conduit", s.Finish.Profile));
         recipe.Detail = 0;
         Assert.Empty(DecorSolver.Solve(doc, map, pack).Pieces);
@@ -1073,6 +1081,227 @@ public sealed class DecorInterpreterTests
             Assert.Equal(x < 4 ? 12 : 213, batch.Atlas![i]);
             Assert.Equal(batch.Atlas[i] + 1, batch.LightingRgba![i]);
         }
+    }
+
+    [Theory]
+    [InlineData(128, false, InterpretedFeatureKind.Doorway)]
+    [InlineData(192, false, InterpretedFeatureKind.Passage)]
+    [InlineData(128, true, InterpretedFeatureKind.BlockedOpening)]
+    public void OpeningsRequireAHeaderAndFullStandingClearance(int top, bool clip, InterpretedFeatureKind kind)
+    {
+        var doc = new VmapDocument();
+        AddRoomShell(doc, Vector3.Zero, new(1056,512,192));
+        AddWallWithOpeningX(doc,512,544,0,512,0,192,192,320,0,top);
+        if (clip)
+        {
+            // Past the wall. The centre ray, both jambs and the floor remain clear.
+            doc.Brushes.Add(MakeBox(doc.NextBrushId(), new(556,267,51), new(564,272,90),
+                "textures/common/playerclip", contentFlags: 0x10000));
+        }
+        doc.Entities.Add(MakePointEntity(1,"info_player_deathmatch",new(256,256,32)));
+        var map = MapInterpreter.Interpret(doc);
+        var f = Assert.Single(map.Features, f => f.Kind == kind);
+        Assert.InRange(f.Center.Y,252,260);
+        var views = DecorReviewViews.Select(new DecorFieldSampler(doc,map));
+        Assert.Equal(kind == InterpretedFeatureKind.Doorway, views.Any(v => v.Kind == "door"));
+        Assert.Equal(kind == InterpretedFeatureKind.Passage, views.Any(v => v.Kind == "passage"));
+        if (kind != InterpretedFeatureKind.Doorway) Assert.Empty(map.FeaturesOfKind(InterpretedFeatureKind.Doorway));
+    }
+
+    [Fact]
+    public void ThreeLintelSlabsMakeOneContinuousOpening()
+    {
+        var doc = new VmapDocument();
+        AddRoomShell(doc,Vector3.Zero,new(1056,1024,256));
+        AddWallWithOpeningX(doc,480,544,320,704,0,192,416,608,0,192);
+        foreach (var (a,b) in new[] { (480,496), (496,528), (528,544) })
+            doc.Brushes.Add(MakeBox(doc.NextBrushId(),new(a,416,128),new(b,608,192)));
+        doc.Entities.Add(MakePointEntity(1,"info_player_deathmatch",new(256,512,32)));
+        var map = MapInterpreter.Interpret(doc);
+        var door = Assert.Single(map.FeaturesOfKind(InterpretedFeatureKind.Doorway));
+        Assert.Equal(64,door.Depth,2);
+        Assert.Equal(512,door.Center.X,2);
+        Assert.Equal(192,door.Width,2);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void DoorRouteIncludesSolidPatchSlabsButIgnoresNonSolidOnes(bool solid)
+    {
+        var doc = new VmapDocument();
+        AddRoomShell(doc,Vector3.Zero,new(1056,512,192));
+        AddWallWithOpeningX(doc,512,544,0,512,0,192,192,320,0,128);
+        doc.Entities.Add(MakePointEntity(1,"info_player_deathmatch",new(256,256,32)));
+        var panel = new VmapPatch
+        {
+            Id = 1, Width = 3, Height = 3, Material = "textures/test/curved",
+            SurfaceFlags = solid ? 0 : 0x4000,
+        };
+        for (int v = 0; v < 3; v++)
+        for (int u = 0; u < 3; u++)
+        {
+            panel.Controls.Add(new(568+(u==1 ? 3 : 0),210+u*46,v*47));
+            panel.ControlUvs.Add(new(u,v));
+        }
+        doc.Patches.Add(panel);
+        var map = MapInterpreter.Interpret(doc);
+        Assert.Equal(!solid,map.Features.Any(f => f.Kind == InterpretedFeatureKind.Doorway));
+    }
+
+    [Theory]
+    [InlineData("heat_sink")]
+    [InlineData("conduit")]
+    [InlineData("lattice")]
+    [InlineData("carapace")]
+    [InlineData("sunburst")]
+    [InlineData("lancet")]
+    public void ArcadesUseSharedStationsAcrossBrushSeamsButStopAtGaps(string profile)
+    {
+        var doc = new VmapDocument();
+        AddRoomShell(doc,Vector3.Zero,new(512,512,192));
+        doc.Entities.Add(MakePointEntity(1,"info_player_deathmatch",new(256,256,32)));
+        var layout = MapInterpreter.Interpret(doc);
+        var room = layout.Rooms.First();
+        var rule = new DecorKitRule
+        {
+            Kind = DecorKitRuleKind.Module, TargetClass = DecorTargetClass.Panel, ProfileOrModuleId = profile,
+            RuleId = "test", Width = 128, Height = 160, ReliefDepth = 7, DensityWeight = 2,
+            ScaleDial = DecorDialKind.Detail, MaterialRole = SurfaceRole.WallMain,
+        };
+        var pack = new DecorThemePack { Id = "dojo", KitRules = [rule] };
+        var recipe = doc.Decor.Recipe;
+        recipe.KeepCustomTextures = false;
+        recipe.Detail = 1;
+        InterpretedSurfaceRun Wall(int id, float a, float b) => new()
+        {
+            Id = id, RoomId = room.Id, Class = SurfaceClass.Wall, Normal = Vector3.UnitY, Area = 192*(b-a),
+            BoundsMin = new(a,0,0), BoundsMax = new(b,0,192), SpanLength = b-a, Height = 192,
+            Polygons = [[new(a,0,0),new(b,0,0),new(b,0,192),new(a,0,192)]],
+        };
+        var map = new InterpretedMap
+        {
+            Rooms = layout.Rooms, Voxels = layout.Voxels,
+            Surfaces = [Wall(1,8,136), Wall(2,136,264), Wall(3,344,472)]
+        };
+        var result = DecorSolver.Solve(doc,map,pack);
+        var arcade = Assert.Single(result.Pieces, p => p.AnchorKey.Contains("arcade"));
+        Assert.Equal(2,result.Pieces.Count);
+        Assert.True(arcade.Mesh.ValidateGeometry(out string? error),error);
+        Assert.True(arcade.BoundsMin.X < 24 && arcade.BoundsMax.X > 240);
+        Assert.All(result.Pieces, p => Assert.All(p.Mesh.Vertices,v =>
+        {
+            Assert.InRange(v.Y,-.01f,7.01f);
+            Assert.InRange(v.Z,14.99f,174.01f);
+            Assert.True(v.X < 264 || v.X > 344);
+        }));
+        var cached = DecorCacheCodec.Decode(DecorCacheCodec.Encode(result));
+        Assert.Equal(result.SolutionFingerprint,cached.SolutionFingerprint);
+        Assert.All(cached.Surfaces,s => Assert.Equal(DecorMaterialSet.Cedar,s.Finish.Material));
+        string mesh = arcade.Mesh.ComputeGeometryHash();
+        Assert.Equal(mesh,DecorSolver.Solve(doc,map,pack).Pieces.Single(p => p.AnchorKey == arcade.AnchorKey).Mesh.ComputeGeometryHash());
+        recipe.Seed += 23;
+        Assert.NotEqual(mesh,DecorSolver.Solve(doc,map,pack).Pieces.Single(p => p.AnchorKey == arcade.AnchorKey).Mesh.ComputeGeometryHash());
+        recipe.PaintedMasks.Add(new() { Channel = "clear", Center = new(136,0,94), Radius = 40, Strength = 1 });
+        Assert.DoesNotContain(DecorSolver.Solve(doc,map,pack).Pieces,p => p.AnchorKey.Contains("arcade"));
+    }
+
+    [Theory]
+    [InlineData("bio_tendril")]
+    [InlineData("skirting_bevel")]
+    [InlineData("cornice_stepped")]
+    public void MiteredTrimSharesAllProfileVerticesAndTexturePhase(string profile)
+    {
+        var first = DecorKitGeometry.GenerateSweep(profile, [new(-125,0,0),Vector3.Zero],Vector3.UnitY,6,16,
+            endJoin: -Vector3.UnitX,capEnds:false);
+        var second = DecorKitGeometry.GenerateSweep(profile,[Vector3.Zero,new(0,87,0)],-Vector3.UnitX,6,16,
+            startJoin:Vector3.UnitY,textureOffset:125,capEnds:false);
+        static (Vector3,Vector2)[] AtJoint(DecorMeshData m) => m.Vertices.Zip(m.Uvs)
+            .Where(p => p.First.Length() < 26).Distinct().OrderBy(p => p.Second.Y).ToArray();
+        Assert.NotEmpty(AtJoint(first));
+        Assert.Equal(AtJoint(first),AtJoint(second));
+        Assert.True(first.ValidateGeometry(out string? error),error);
+        Assert.True(second.ValidateGeometry(out error),error);
+    }
+
+    [Fact]
+    public void OutsideCornerReturnFitsBothWallsAndStopsAtTheTrim()
+    {
+        var doc = new VmapDocument();
+        AddRoomShell(doc,Vector3.Zero,new(512,512,192));
+        doc.Brushes.Add(MakeBox(doc.NextBrushId(),new(128,128,0),new(320,320,192)));
+        doc.Entities.Add(MakePointEntity(1,"info_player_deathmatch",new(64,64,32)));
+        doc.Decor.Recipe.KeepCustomTextures = false;
+        doc.Decor.Recipe.Detail = 1;
+        var layout = MapInterpreter.Interpret(doc);
+        var map = new InterpretedMap
+        {
+            Rooms = layout.Rooms, Voxels = layout.Voxels,
+            Surfaces = new[] {Vector3.UnitX,Vector3.UnitY}.Select((n,i) =>
+            {
+                Vector3 p = new(320,320,0), q = p - new Vector3(n.Y,n.X,0)*192;
+                Vector3 u = Vector3.UnitZ*192;
+                return new InterpretedSurfaceRun
+                {
+                    Id = i+1, RoomId = layout.Rooms.First().Id, Class = SurfaceClass.Wall, Normal = n,
+                    BoundsMin = q, BoundsMax = p+u, Height = 192, SpanLength = 192, Area = 192*192,
+                    FootStart = i==0 ? q : p, FootEnd = i==0 ? p : q,
+                    HeadStart = (i==0 ? q : p)+u, HeadEnd = (i==0 ? p : q)+u,
+                    Polygons = [[p,q,q+u,p+u]],
+                };
+            }).ToArray()
+        };
+        DecorKitRule Rule(DecorTargetClass target,string profile,float height) => new()
+        {
+            Kind = target == DecorTargetClass.Panel ? DecorKitRuleKind.Module : DecorKitRuleKind.Sweep,
+            RuleId = profile, TargetClass = target, ProfileOrModuleId = profile,
+            Height = height, Width = 128, ReliefDepth = 6, DensityWeight = 2, ScaleDial = DecorDialKind.Detail,
+            MaterialRole = SurfaceRole.Trim,
+        };
+        var theme = new DecorThemePack { Id = "dojo", KitRules =
+        [
+            Rule(DecorTargetClass.WallFoot,"skirting_bevel",14),
+            Rule(DecorTargetClass.WallHead,"cornice_stepped",18),
+            Rule(DecorTargetClass.Panel,"lattice",156),
+        ]};
+        var solved = DecorSolver.Solve(doc,map,theme);
+        var post = Assert.Single(solved.Pieces,p => p.AnchorKey.Contains(":return:"));
+        Assert.True(post.Mesh.ValidateGeometry(out var error),error);
+        Assert.Equal(14,post.BoundsMin.Z,3);
+        Assert.Equal(174,post.BoundsMax.Z,3);
+        Assert.Contains(post.Mesh.Vertices,p => p.X > 321 && p.Y > 321);
+        Assert.All(post.Mesh.Vertices,p => Assert.True(p.X >= 320 || p.Y >= 320));
+    }
+
+    [Fact]
+    public void MaterialNormalsFollowWrappedHeightAndRoughnessVaries()
+    {
+        var seen = new HashSet<string>();
+        foreach (var set in Enum.GetValues<DecorMaterialSet>().Where(s => s != DecorMaterialSet.None))
+        {
+            var maps = DecorMaterials.Generate(set);
+            int n = maps.Size;
+            var packed = maps.NormalHeightRough;
+            Assert.Equal(n*n*4,maps.ColorMetal.Length);
+            Assert.Equal(n*n*4,packed.Length);
+            Assert.True(seen.Add(Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(packed))));
+            int Height(int x,int y) => packed[4*((y+n)%n*n+(x+n)%n)+2];
+            int min = 255, max = 0;
+            for (int y = 0; y < n; y+=7)
+            for (int x = 0; x < n; x+=7)
+            {
+                int p = 4*(y*n+x);
+                var normal = Vector3.Normalize(new Vector3(Height(x-1,y)-Height(x+1,y),
+                    Height(x,y-1)-Height(x,y+1),.38f*255));
+                Assert.InRange(Math.Abs(packed[p] - (normal.X+1)*127.5f),0,2.5f);
+                Assert.InRange(Math.Abs(packed[p+1] - (normal.Y+1)*127.5f),0,2.5f);
+                min = Math.Min(min,packed[p+3]);
+                max = Math.Max(max,packed[p+3]);
+            }
+            Assert.True(max-min > 24);
+        }
+        Assert.Equal(8,seen.Count);
+        Assert.Equal(DecorMaterialSet.None,DecorMaterials.Select("third_party",SurfaceRole.Floor));
     }
 
     [Fact]

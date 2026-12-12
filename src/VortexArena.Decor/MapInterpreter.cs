@@ -148,6 +148,14 @@ public static class MapInterpreter
         List<InterpretedFeature> features = RecognizeFeatures(
             doc, solids, blockRegions, grid, publicVoxels, rooms, portals, surfaces, candidateFaces, questions);
 
+        // Retain existing correction and anchor keys even when a guessed door turns out
+        // to be open air. Newly measured openings are appended after the numbered features.
+        if (rooms.Count > 0)
+        {
+            var fields = new DecorFieldSampler(doc, new InterpretedMap { Voxels = publicVoxels });
+            fields.ClassifyOpenings(features, surfaces);
+        }
+
         // Curves are skinned in their own parameterization, never used as planar module anchors.
         AppendPatchRuns(doc, publicVoxels, surfaces);
 

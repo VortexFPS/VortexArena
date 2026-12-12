@@ -17,6 +17,11 @@ zero executable code. The `.vtheme` files themselves are authored for Vortex Are
 and licensed under the repository licence (see `COPYING` at the repository root).
 
 
+The additional colour, metalness, normal, height and roughness layers are
+generated from original mathematical functions in
+src/VortexArena.Decor/DecorMaterials.cs. They use no external image assets.
+The theme's base texture, overlays and skybox still use the sources below.
+
 1. Shipped Texture & Skybox Provenance (`AssetSource: ShippedOnly`)
 -------------------------------------------------------------------
 Every diffuse base texture, weathering/overgrowth overlay texture, and skybox

@@ -17,7 +17,7 @@ public static partial class DecorKitGeometry
         var edge = new Vector4(0.87f, 0.87f, 0.82f, 1);
         var patina = new Vector4(rng.Range(0.52f, 0.78f), 0.61f, rng.Range(0.46f, 0.73f), 1);
         void Bar(float x0, float x1, float y0, float y1, float back, float front, Vector4 color) =>
-            AddBox(mesh, spec.Origin, right, normal, up, x0, x1, relief * back, relief * front, y0, y1, uv, color);
+            AddDressedBox(mesh, spec.Origin, right, normal, up, x0, x1, relief * back, relief * front, y0, y1, uv, color);
 
         // Concentric chamfered rings. The changes in slope catch grazing highlights. No coplanar
         // stacked rectangles and no face behind the central opening.
@@ -49,6 +49,7 @@ public static partial class DecorKitGeometry
                new(-half * 0.86f, h * 0.81f), new(-half, h * 0.68f)]
             : [new(-half + cut, 0), new(half - cut, 0), new(half, cut), new(half, h - cut),
                new(half - cut, h), new(-half + cut, h), new(-half, h - cut), new(-half, cut)];
+        outline = RoundOutline(outline, Vector2.One, unit * 3);
         Band(outline, 0, 2 * unit, 0, 0.48f, recess);
         Band(outline, 2 * unit, 4 * unit, 0.48f, 0.52f, patina);
         Band(outline, 6 * unit, unit, 0.52f, 0.19f, recess);

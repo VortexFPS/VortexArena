@@ -72,6 +72,7 @@ public static partial class DecorKitGeometry
             _ => [new(-.76f,-1),new(.76f,-1),new(1,-.76f),new(1,.76f),new(.76f,1),
                   new(-.76f,1),new(-1,.76f),new(-1,-.76f)]
         };
+        frame = RoundOutline(frame, new(w,h), Math.Min(3.8f, .085f*Math.Min(w,h)));
         Band(frame,1,.968f,.04f,.38f,recess);
         Band(frame,.968f,.908f,.38f,.76f,metal);
         Band(frame,.908f,.89f,.76f,.81f,edge);
@@ -114,9 +115,9 @@ public static partial class DecorKitGeometry
                 {
                     float x = .47f + i * .105f;
                     float end = .42f + i * .105f;
-                    Rib(new(-x,-.64f),new(-x,.32f),.039f,.08f,.52f,metal);
-                    Rib(new(-x,.32f),new(-x+.25f,end),.039f,.08f,.52f,metal);
-                    Rib(new(-x+.25f,end),new(.26f,end),.039f,.08f,.52f,metal);
+                    Vector2 Local(float px, float py) => new(px*w,(1+py)*h);
+                    RaisedRib(mesh,spec,[Local(-x,-.64f),Local(-x,.32f),Local(-x+.25f,end),Local(.26f,end)],
+                        .039f*Math.Min(w,h),.08f*d,.52f*d,metal);
                 }
             }
             foreach (int s in new[] { -1, 1 })

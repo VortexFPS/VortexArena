@@ -42,6 +42,8 @@ public enum InterpretedFeatureKind
     CeilingVault = 7,
     Cover = 8,
     LightFixture = 9,
+    Passage = 10,
+    BlockedOpening = 11,
 }
 
 /// <summary>Gameplay entity category tracked for clearance protection and traffic wear (backlog D9 / D2 / D14).</summary>

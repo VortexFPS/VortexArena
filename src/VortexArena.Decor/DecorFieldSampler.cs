@@ -32,7 +32,7 @@ public readonly record struct DecorFieldSample(
 ///     and sky-exposed recesses (drives dark damp stains and moss).</item>
 /// </list>
 /// </summary>
-public sealed class DecorFieldSampler
+public sealed partial class DecorFieldSampler
 {
     public const float MaxEnclosureRange = 96f;
     public const float MaxSkyTraceRange = 8192f;
@@ -84,6 +84,7 @@ public sealed class DecorFieldSampler
     {
         ArgumentNullException.ThrowIfNull(doc);
         _map = interpreted ?? MapInterpreter.Interpret(doc);
+        _routeWorld = new(() => new(VortexArena.Engine.Collision.VmapCollisionBuilder.BuildStaticWorld(doc)));
         Brushes = DecorSurfaceSkinBuilder.IndexBrushes(doc);
         Patches = doc.Patches.ToDictionary(p => p.Id);
 
@@ -205,44 +206,6 @@ public sealed class DecorFieldSampler
 
     internal bool BlocksLight(Vector3 origin, Vector3 direction, float distance)
         => TraceRay(origin, direction, distance - 0.5f, out _, out _, out _, skipGlass: true);
-
-    // A watershed portal can cross entirely open air. A rigid frame needs two coplanar,
-    // load-bearing sides. Find the actual surface depth rather than the voxel boundary.
-    internal bool TryDoorMount(InterpretedFeature door, Vector3 normal, out Vector3 mount)
-    {
-        mount = (door.Center with { Z = door.ClearMin.Z }) + normal * (.5f * door.Depth + .25f);
-        if (door.FromBlockLayer) return true;
-        if (MathF.Abs(normal.Z) > .01f) return false;
-        Vector3 right = Vector3.Cross(Vector3.UnitZ, normal);
-        float radius = Math.Clamp(_map.Voxels.CellSize * 2.5f, 28, 72);
-        float distance = -1;
-        foreach (float sign in new[] { -1f, 1f })
-        foreach (float z in new[] { .16f, .67f })
-        {
-            var p = mount + right * (sign * (door.Width * .5f + Math.Clamp(door.Width * .084f, 5, 13)))
-                + Vector3.UnitZ * (door.Height * z);
-            if (!TraceRay(p + normal * radius, -normal, radius * 2, out float t, out bool sky, out bool glass)
-                || sky || glass || t < 1 || (distance >= 0 && MathF.Abs(t - distance) > 1)) return false;
-            distance = t;
-        }
-        mount += normal * (radius - distance + .2f);
-        return true;
-    }
-
-    // A recessed opening or a passage between staggered walls can still be worth inspecting
-    // even if the two sides do not meet the stricter requirements for mounting a rigid frame.
-    internal bool HasPassage(Vector3 point, Vector3 normal, float width)
-    {
-        if (MathF.Abs(normal.Z) > .01f || !TraceRay(point, -Vector3.UnitZ, 90, out float height,
-            out bool sky, out _) || sky || height < 14) return false;
-        var side = Vector3.Cross(Vector3.UnitZ, normal);
-        foreach (float sign in new[] {-1, 1})
-        {
-            if (!TraceRay(point, side * sign, width * .75f + 40, out float t, out sky, out _)
-                || sky || t < 14 || TraceRay(point, normal * sign, 22, out _, out _, out _)) return false;
-        }
-        return true;
-    }
 
     internal bool TryRoomSightline(Vector3 eye, Vector3 direction, out Vector3 target)
     {
@@ -767,6 +730,7 @@ public sealed class DecorFieldSampler
             switch (f.Kind)
             {
                 case InterpretedFeatureKind.Doorway:
+                case InterpretedFeatureKind.Passage:
                     _trafficAnchors.Add(new TrafficAnchor(f.Center, 160f, 0.95f));
                     break;
                 case InterpretedFeatureKind.Stairs:

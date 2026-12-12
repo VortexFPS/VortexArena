@@ -357,7 +357,8 @@ public sealed class DecorSolvedPiece
 }
 
 /// <summary>Surface insets share their rhythm and enamel colour with the room's architectural kit.</summary>
-public readonly record struct DecorFinish(string Profile, string Texture, Vector3 Accent, float Pitch, float Detail);
+public readonly record struct DecorFinish(string Profile, string Texture, Vector3 Accent, float Pitch, float Detail,
+    DecorMaterialSet Material = DecorMaterialSet.None);
 
 /// <summary>
 /// Resolved surface re-texturing, colour grading, and 4-channel procedural weathering/overgrowth blend mask
@@ -503,6 +504,7 @@ public sealed class DecorSolution
             DecorDeterministicHash.WriteVec3(hasher, s.Finish.Accent);
             DecorDeterministicHash.WriteFloat(hasher, s.Finish.Pitch);
             DecorDeterministicHash.WriteFloat(hasher, s.Finish.Detail);
+            DecorDeterministicHash.WriteInt(hasher, (int)s.Finish.Material);
             DecorDeterministicHash.WriteString(hasher, s.ResolvedMaterial.BaseTexture);
             DecorDeterministicHash.WriteGrade(hasher, s.ResolvedMaterial.BaseGrade);
             DecorDeterministicHash.WriteFloat(hasher, s.ResolvedMaterial.TexScale);

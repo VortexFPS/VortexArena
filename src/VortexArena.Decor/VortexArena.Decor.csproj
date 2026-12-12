@@ -10,5 +10,6 @@
   <ItemGroup>
     <ProjectReference Include="..\VortexArena.Common\VortexArena.Common.csproj" />
     <ProjectReference Include="..\VortexArena.Formats\VortexArena.Formats.csproj" />
+    <ProjectReference Include="..\VortexArena.Engine\VortexArena.Engine.csproj" />
   </ItemGroup>
 </Project>

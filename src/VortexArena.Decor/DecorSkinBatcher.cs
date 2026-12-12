@@ -28,7 +28,7 @@ public static class DecorSkinBatcher
             var m = s.ResolvedMaterial;
             int res = s.MaskRes is >= 2 and <= 256 && s.BlendMaskRgba?.Length == s.MaskRes * s.MaskRes * 4
                 ? s.MaskRes : 0;
-            return (s.RoomId, res, m.Role, m.BaseTexture, m.BaseGrade, m.TexScale, Key(m, 0), Key(m, 1), Key(m, 2));
+            return (s.RoomId, res, s.Finish, m.Role, m.BaseTexture, m.BaseGrade, m.TexScale, Key(m, 0), Key(m, 1), Key(m, 2));
         });
         foreach (var group in groups)
         {

@@ -89,7 +89,7 @@ theme "installation" {
       }
     }
     role WallLower {
-      base_texture "textures/facility114x/wall/corridor02"
+      base_texture "textures/facility114x/wall/corridor03"
       tex_scale 1
       grade {
         tint 0.88 0.93 1
@@ -179,7 +179,7 @@ theme "installation" {
       }
     }
     role WallUpper {
-      base_texture "textures/facility114x/wall/corridor01"
+      base_texture "textures/facility114x/wall/corridor04"
       tex_scale 1
       grade {
         tint 0.92 0.97 1.04

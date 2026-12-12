@@ -220,6 +220,7 @@ public static class DecorFairnessChecker
             switch (f.Kind)
             {
                 case InterpretedFeatureKind.Doorway:
+                case InterpretedFeatureKind.Passage:
                     doorways.Add(f);
                     break;
                 case InterpretedFeatureKind.Pillar:

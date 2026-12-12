@@ -23,6 +23,7 @@ public static partial class DecorKitGeometry
     /// <param name="profileUpHint">Optional reference up axis for orienting profile height (defaults to world +Z).</param>
     /// <param name="startJoin">Optional adjacent wall normal at a supported start joint.</param>
     /// <param name="endJoin">Optional adjacent wall normal at a supported end joint.</param>
+    /// <param name="textureOffset">World distance already covered by adjoining trim.</param>
     public static DecorMeshData GenerateSweep(
         string profileId,
         IReadOnlyList<Vector3> polyline,
@@ -35,7 +36,7 @@ public static partial class DecorKitGeometry
         bool closedLoop = false,
         bool capEnds = true,
         Vector3? profileUpHint = null,
-        Vector3? startJoin = null, Vector3? endJoin = null)
+        Vector3? startJoin = null, Vector3? endJoin = null, float textureOffset = 0)
     {
         ArgumentNullException.ThrowIfNull(polyline);
         if (!IsKnownSweepProfile(profileId))
@@ -126,11 +127,11 @@ public static partial class DecorKitGeometry
             stationUp[i] = upAxis;
             if (!closedLoop && i == 0)
             {
-                stationOut[i] = startJoin is { } first ? DecorWallLayout.Miter(segNormals[0], first, reliefDepth, arcLengths[1]) : segNormals[0];
+                stationOut[i] = startJoin is { } first ? DecorWallLayout.Miter(wallNormal, first, reliefDepth, arcLengths[1]) : segNormals[0];
             }
             else if (!closedLoop && i == stationCount - 1)
             {
-                stationOut[i] = endJoin is { } last ? DecorWallLayout.Miter(segNormals[^1], last, reliefDepth, arcLengths[^1] - arcLengths[^2]) : segNormals[^1];
+                stationOut[i] = endJoin is { } last ? DecorWallLayout.Miter(segCount == 1 ? wallNormal : segNormals[^1], last, reliefDepth, arcLengths[^1] - arcLengths[^2]) : segNormals[^1];
             }
             else
             {
@@ -157,7 +158,8 @@ public static partial class DecorKitGeometry
         for (int l = 0; l < loops.Length; l++)
         {
             SweepProfileLoop loop = loops[l];
-            Vector2[] profile = loop.Points;
+            Vector2[] profile = loop.SmoothNormals ? loop.Points :
+                RoundOutline(loop.Points, new(reliefDepth,height), .76f, molding: true);
             int pCount = profile.Length;
 
             // Precompute profile perimeter arc coordinates & 2D outward edge/vertex normals
@@ -189,7 +191,7 @@ public static partial class DecorKitGeometry
                 if (isBio && pNorm.X > 0.05f)
                 {
                     // Gentle deterministic organic rib undulation strictly within [0.82, 1.0] * reliefDepth
-                    depthMod = 0.91f + 0.09f * MathF.Sin(arcPos * 0.14f);
+                    depthMod = 0.91f + 0.09f * MathF.Sin(Vector3.Dot(pts[stIdx], new Vector3(.14f, .12f, .09f)));
                 }
                 float d = pNorm.X * reliefDepth * depthMod;
                 float h = pNorm.Y * height;
@@ -201,8 +203,8 @@ public static partial class DecorKitGeometry
             {
                 int i0 = s;
                 int i1 = (s + 1) % stationCount;
-                float u0 = arcLengths[s] * uvScale;
-                float u1 = arcLengths[s + 1] * uvScale;
+                float u0 = (textureOffset + arcLengths[s]) * uvScale;
+                float u1 = (textureOffset + arcLengths[s + 1]) * uvScale;
                 Vector3 segN = segNormals[s];
                 Vector3 segU = upAxis;
 

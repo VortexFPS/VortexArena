@@ -576,6 +576,14 @@ public sealed partial class DecorRenderer : Node3D
             return;
 
         var roomNodes = new Dictionary<int, Node3D>();
+        var finishes = new Dictionary<int, DecorFinish>();
+        if (_solution != null)
+        {
+            foreach (var run in _solution.Surfaces)
+                if (run.Finish.Material != DecorMaterialSet.None && run.SurfaceRole is
+                    SurfaceRole.WallMain or SurfaceRole.WallLower or SurfaceRole.WallUpper)
+                    finishes.TryAdd(run.RoomId,run.Finish);
+        }
 
         for (int i = 0; i < batchResult.Batches.Count; i++)
         {
@@ -594,7 +602,8 @@ public sealed partial class DecorRenderer : Node3D
             if (arrayMesh is null)
                 continue;
 
-            ShaderMaterial material = CreateBatchMaterial(batch, assets);
+            finishes.TryGetValue(batch.RoomId, out var finish);
+            ShaderMaterial material = CreateBatchMaterial(batch, assets, finish);
             _activeMaterials.Add(material);
 
             // Render-only MeshInstance3D — strictly ZERO StaticBody3D / CollisionShape3D (D14 parity).
@@ -641,10 +650,17 @@ public sealed partial class DecorRenderer : Node3D
         foreach (var range in batch.PieceRanges)
         {
             if (!_piecesById.TryGetValue(range.PieceId, out var piece)) continue;
-            if (piece.TargetClass == DecorTargetClass.Panel)
+            if (piece.TargetClass is DecorTargetClass.Panel or DecorTargetClass.WallFoot
+                or DecorTargetClass.WallHead or DecorTargetClass.Doorway or DecorTargetClass.Window)
             {
+                // Negative X on rigid trim carries proximity to the mounting surface.
+                // Keep fixture, lens and foliage semantics distinct in the same batch.
                 for (int i = range.VertexStart; i < range.VertexStart + range.VertexCount; i++)
-                    if (cols[i].W == 0) gUv2[i] = new Vector2(1.1f, -1f);
+                {
+                    float depth = NVec3.Dot(batch.MergedMesh.Vertices[i]-piece.AnchorPos, piece.AnchorNormal);
+                    gUv2[i] = cols[i].W == 0 && piece.TargetClass == DecorTargetClass.Panel
+                        ? new Vector2(1.1f,-1f) : new Vector2(-Math.Clamp(1-depth/4,0,1),0);
+                }
             }
             if (piece.EmitsLight && piece.LayerKind == DecorKitRuleKind.LightFixture)
             {
@@ -682,7 +698,7 @@ public sealed partial class DecorRenderer : Node3D
         return mesh;
     }
 
-    private ShaderMaterial CreateBatchMaterial(DecorMeshBatch batch, AssetSystem? assets)
+    private ShaderMaterial CreateBatchMaterial(DecorMeshBatch batch, AssetSystem? assets, DecorFinish finish)
     {
         ResolveTextures(assets, batch.MaterialName, out Texture2D? albedo, out Texture2D? normal,
             out Texture2D? glow, out float alphaCutoff, out float glowEnergy);
@@ -714,6 +730,12 @@ public sealed partial class DecorRenderer : Node3D
 
         SetIndirectLight(mat);
         mat.SetShaderParameter(EditorDecorShader.VertexTintParam, true);
+        if (!batch.IsGlass && !batch.IsSoft && alphaCutoff <= 0 && finish.Detail > 0)
+        {
+            BindMaterialMaps(mat, finish.Material);
+            mat.SetShaderParameter(EditorDecorShader.FinishDetailParam, finish.Detail);
+            SetWeatherSeed(mat);
+        }
         if (batch.IsGlass)
             mat.SetShaderParameter(EditorDecorShader.GlassAlphaParam, 0.62f);
 
@@ -778,6 +800,29 @@ public sealed partial class DecorRenderer : Node3D
         mat.SetShaderParameter(EditorDecorShader.BounceParam, tint * (.15f * MathF.Sqrt(_lightingConfig.AmbientEnergy)));
     }
 
+    // Lazily built on the render host's main thread. A theme switch reuses the GPU pair
+    // across all its rooms, including the small atlas pages of highly fragmented maps.
+    private static readonly Dictionary<DecorMaterialSet, (ImageTexture Color, ImageTexture Relief)> MaterialMaps = new();
+
+    private static void BindMaterialMaps(ShaderMaterial mat, DecorMaterialSet set)
+    {
+        if (set == DecorMaterialSet.None) return;
+        if (!MaterialMaps.TryGetValue(set, out var pair))
+        {
+            var maps = DecorMaterials.Generate(set);
+            ImageTexture Texture(byte[] bytes)
+            {
+                using var image = Image.CreateFromData(maps.Size, maps.Size, false, Image.Format.Rgba8, bytes);
+                image.GenerateMipmaps();
+                return ImageTexture.CreateFromImage(image);
+            }
+            MaterialMaps[set] = pair = (Texture(maps.ColorMetal), Texture(maps.NormalHeightRough));
+        }
+        mat.SetShaderParameter(EditorDecorShader.ColorMetalParam, pair.Color);
+        mat.SetShaderParameter(EditorDecorShader.ReliefMapParam, pair.Relief);
+        mat.SetShaderParameter(EditorDecorShader.HasMaterialParam, true);
+    }
+
     private ShaderMaterial CreateSurfaceMaterial(DecorSolvedSurface surface, AssetSystem? assets, byte[]? mask, int size)
     {
         DecorRoleMaterialSpec spec = surface.ResolvedMaterial;
@@ -813,6 +858,11 @@ public sealed partial class DecorRenderer : Node3D
             useWorldMask: blendMaskTex is null);
         SetIndirectLight(mat);
         var finish = surface.Finish;
+        if (finish.Detail > 0 && alphaCutoff <= 0)
+        {
+            BindMaterialMaps(mat, finish.Material);
+            mat.SetShaderParameter(EditorDecorShader.FinishDetailParam, finish.Detail);
+        }
         if (finish.Detail > 0 && !string.IsNullOrEmpty(finish.Texture))
         {
             ResolveTextures(assets, finish.Texture, out Texture2D? insert, out _, out _, out _, out _);
@@ -830,14 +880,19 @@ public sealed partial class DecorRenderer : Node3D
                     new Vector3(finish.Accent.X, finish.Accent.Y, finish.Accent.Z));
             }
         }
-        int seed = _solution?.Seed ?? 0;
-        mat.SetShaderParameter(EditorDecorShader.WeatherSeedParam,
-            new Vector3(seed & 1023, (seed >> 10) & 1023, (seed >> 20) & 1023) * 3.73f);
+        SetWeatherSeed(mat);
         if (assets?.ResolveLightmapDiffuse(spec.BaseTexture).Gloss is { } gloss)
             mat.SetShaderParameter(EditorDecorShader.GlossTexParam, gloss);
         if (spec.Role is SurfaceRole.MetalAccent or SurfaceRole.Trim or SurfaceRole.DoorFrame)
             mat.SetShaderParameter(EditorDecorShader.MetallicParam, 0.38f);
         return mat;
+    }
+
+    private void SetWeatherSeed(ShaderMaterial mat)
+    {
+        int seed = _solution?.Seed ?? 0;
+        mat.SetShaderParameter(EditorDecorShader.WeatherSeedParam,
+            new Vector3(seed & 1023, (seed >> 10) & 1023, (seed >> 20) & 1023) * 3.73f);
     }
 
     private static ImageTexture? CreateAtlasTexture(byte[]? rgba, int res)

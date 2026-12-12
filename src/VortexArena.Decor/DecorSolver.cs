@@ -22,6 +22,7 @@ public static partial class DecorSolver
 
     private sealed class RoomSolveContext
     {
+        public readonly Dictionary<(int Run, bool Start), Vector3> FittedEnds = new();
         public required InterpretedRoom Room { get; init; }
         public required DecorThemePack Theme { get; init; }
         public required DecorVariantSpec BaseVariant { get; init; }
@@ -351,6 +352,8 @@ public static partial class DecorSolver
             .OrderBy(static s => s.Id)
             .ToList();
 
+        FitWallEnds(ctx, wallRuns, sampler);
+
         // 3. Evaluate kit rules in deterministic order.
         DecorKitRule[] sortedRules = ctx.Theme.KitRules
             .OrderBy(static r => r.TargetClass)
@@ -504,7 +507,7 @@ public static partial class DecorSolver
                 SourceFaces = run.SourceFaces,
                 SurfaceRole = role,
                 ResolvedMaterial = matSpec,
-                Finish = finish,
+                Finish = panel == null ? default : finish with { Material = DecorMaterials.Select(ctx.Theme.Id, role) },
                 EffectiveGrade = effectiveGrade,
                 BlendMaskRgba = blendMask,
                 MaskProjection = frame?.Projection ?? default,
@@ -715,7 +718,7 @@ public static partial class DecorSolver
             float z = head ? run.HeadStart.Z - height : run.FootStart.Z;
             float relief = MathF.Min(rule.ReliefDepth, head && z > ctx.Room.FloorZ + 96 ? 24 : 8);
             var segments = new List<(Vector3 A, Vector3 B)>();
-            foreach (var strip in DecorWallLayout.Strips(run, z, height))
+            foreach (var strip in FittedStrips(ctx, run, z, height))
                 segments.AddRange(ClipPolylineAroundDoorways(strip.A, strip.B, run.Normal, relief, height, doorways));
 
             for (int i = 0; i < segments.Count; i++)
@@ -740,26 +743,49 @@ public static partial class DecorSolver
         }
 
         // Resolve joints after omissions, overrides and doorway cuts. T junctions retain capped ends.
-        Vector3? Join(WallStrip current, Vector3 p)
+        WallStrip? Join(WallStrip current, Vector3 p)
         {
             var at = joints[Key(p)];
             if (at.Count != 2 || current.Override != null) return null;
             var other = ReferenceEquals(at[0], current) ? at[1] : at[0];
             if (other.Override != null || other.Profile != current.Profile || (current.A == p) == (Key(other.A) == Key(p))
-                || MathF.Abs(current.Height - other.Height) > 0.1f || current.Relief != other.Relief) return null;
+                || current.Height != other.Height || current.Relief != other.Relief) return null;
             float length = Math.Min(Vector3.Distance(other.A, other.B), Vector3.Distance(current.A, current.B));
+            if (Vector3.DistanceSquared(other.Normal,current.Normal) < 1e-8f) return other;
             return DecorWallLayout.Miter(current.Normal, other.Normal, current.Relief, length) == current.Normal
-                ? null : other.Normal;
+                ? null : other;
         }
 
         ResolvePieceMaterial(ctx, rule.MaterialRole, out string material, out DecorColorGrade grade);
-        foreach (var s in strips)
+        // Share the actual station (the rounded key is only a neighbour search) and a
+        // running UV distance. Fit a whole number of repeats around a closed circuit.
+        var seen = new HashSet<WallStrip>();
+        foreach (var start in strips.Where(s => Join(s,s.A) == null).Concat(strips))
         {
-            var mesh = DecorKitGeometry.GenerateSweep(s.Profile, [s.A, s.B], s.Normal, s.Relief, s.Height,
-                material, grade, uvScale: ResolveUvScale(ctx, rule.MaterialRole), profileUpHint: Vector3.UnitZ,
-                startJoin: Join(s, s.A), endJoin: Join(s, s.B));
-            FinalizeAndAddPiece(ctx, rule, s.Anchor, s.Profile, s.Override, s.Pinned, s.Swapped, mesh,
-                (s.A + s.B) * 0.5f, s.Normal, pieces, lights);
+            if (seen.Contains(start)) continue;
+            var chain = new List<(WallStrip Strip, Vector3 A, Vector3 B, float Offset)>();
+            float distance = 0;
+            WallStrip? next = start;
+            while (next is { } current && seen.Add(current))
+            {
+                var prev = Join(current,current.A);
+                next = Join(current,current.B);
+                var a = prev == null ? current.A : (prev.B + current.A) * .5f;
+                var b = next == null ? current.B : (current.B + next.A) * .5f;
+                chain.Add((current,a,b,distance));
+                distance += Vector3.Distance(a,b);
+            }
+            float scale = ResolveUvScale(ctx, rule.MaterialRole);
+            if (ReferenceEquals(next,start)) scale = Math.Max(1, MathF.Round(distance*scale)) / distance;
+            foreach (var (s,a,b,offset) in chain)
+            {
+                // Keep each strip watertight. The fairness pass can still remove its neighbour.
+                var mesh = DecorKitGeometry.GenerateSweep(s.Profile, [a,b], s.Normal, s.Relief, s.Height,
+                    material, grade, uvScale: scale, profileUpHint: Vector3.UnitZ,
+                    startJoin: Join(s,s.A)?.Normal, endJoin: Join(s,s.B)?.Normal, textureOffset: offset);
+                FinalizeAndAddPiece(ctx, rule, s.Anchor, s.Profile, s.Override, s.Pinned, s.Swapped, mesh,
+                    (a+b)*.5f, s.Normal, pieces, lights);
+            }
         }
     }
 
@@ -2347,7 +2373,8 @@ public static partial class DecorSolver
     {
         var list = new List<InterpretedFeature>();
         for (int i = 0; i < map.Features.Count; i++)
-            if (!map.Features[i].Ignored && map.Features[i].Kind == kind)
+            if (!map.Features[i].Ignored && (map.Features[i].Kind == kind
+                || (kind == InterpretedFeatureKind.Doorway && map.Features[i].Kind == InterpretedFeatureKind.Passage)))
                 list.Add(map.Features[i]);
         return list;
     }

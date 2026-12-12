@@ -16,7 +16,7 @@ namespace VortexArena.Decor;
 /// </summary>
 public static class DecorCacheCodec
 {
-    public const int FormatVersion = 3; // Includes the resolved room finish for cached skins.
+    public const int FormatVersion = 4; // Matched relief, roughness and material identity.
 
     private static readonly byte[] Magic = "VDEC1"u8.ToArray();
     private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
@@ -385,6 +385,7 @@ public static class DecorCacheCodec
         WriteVec3(w, s.Finish.Accent);
         WriteFloat(w, s.Finish.Pitch);
         WriteFloat(w, s.Finish.Detail);
+        w.Write((byte)s.Finish.Material);
 
         w.Write(s.MaskRes);
         int maskLen = s.BlendMaskRgba?.Length ?? 0;
@@ -593,7 +594,8 @@ public static class DecorCacheCodec
             return false;
         DecorColorGrade effGrade = ReadGrade(r);
         if (!TryReadString(r, out var profile) || !TryReadString(r, out var texture)) return false;
-        var finish = new DecorFinish(profile, texture, ReadVec3(r), ReadFloat(r), ReadFloat(r));
+        var finish = new DecorFinish(profile, texture, ReadVec3(r), ReadFloat(r), ReadFloat(r), (DecorMaterialSet)r.ReadByte());
+        if (!Enum.IsDefined(finish.Material)) throw new InvalidDataException("Unknown decoration material set.");
         int maskRes = r.ReadInt32();
         int maskLen = r.ReadInt32();
         if (maskRes < 0 || maskRes > 256 || maskLen < 0 || maskLen > MaxMaskBytes

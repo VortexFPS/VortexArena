@@ -2,7 +2,7 @@
 """Join a successful vx decorate --audit-maps --solve audit to Godot cycle captures."""
 
 import argparse
-from base64 import b64encode
+from base64 import b64decode, b64encode
 import json
 from pathlib import Path
 import re
@@ -53,13 +53,44 @@ def collect(audit, folder, require_survey=False, retakes=False):
         row["views"] = {}
         for view in shot.get("views", []):
             kind = view["kind"]
-            if kind not in ("door", "stairs", "corner", "room") or kind in row["views"]:
+            if kind not in ("door", "passage", "stairs", "corner", "room") or kind in row["views"]:
                 raise ValueError(f"Invalid or duplicate viewpoint on {name}")
             view["render"], other = image(folder / f"cycle-{name}-{shot['theme']}-{kind}.png")
             if size != other or len(view["eye"]) != 3 or len(view["target"]) != 3:
                 raise ValueError(f"Mismatched viewpoint for {name} {kind}")
             row["views"][kind] = view
     return maps
+
+
+def compare_previous(maps, baseline):
+    """Include only images at the same resolution, spawn, recipe and camera."""
+    records = json.loads((baseline / "decor-cycle.json").read_text(encoding="utf-8"))
+    old = {s["name"]: s for s in records}
+    if len(records) != len(old):
+        raise ValueError("Duplicate map in baseline cycle")
+    for row in maps:
+        name = row["name"]
+        prior = old.get(name)
+        if not prior:
+            continue
+        expected = dict(theme=row["solution"]["theme"], faces=row["faces"], seed=47,
+                        variant=row["variant"], spawn=row["spawn"])
+        if any(prior.get(k) != v for k, v in expected.items()):
+            raise ValueError(f"Different baseline recipe or spawn for {name}")
+        prefix = baseline / f"cycle-{name}-{prior['theme']}"
+        current_size = b64decode(row["render"].split(",", 1)[1][:32])[16:24]
+
+        def add(target, path):
+            target["previous"], size = image(path)
+            if size != current_size:
+                raise ValueError(f"Different baseline resolution at {path}")
+
+        add(row, Path(f"{prefix}.png"))
+        for camera in prior.get("views", []):
+            kind = camera["kind"]
+            now = row["views"].get(kind)
+            if now and now["eye"] == camera["eye"] and now["target"] == camera["target"]:
+                add(now, Path(f"{prefix}-{kind}.png"))
 
 
 # Embed the captures for an offline, portable report. Only text nodes receive map data.
@@ -92,16 +123,18 @@ details p{overflow-wrap:anywhere}#count{color:#7ee4c6;font-variant-numeric:tabul
 <div class="row"><button id="back" aria-label="Previous map">←</button>
 <select id="pick" aria-label="Map and theme"></select><button id="next" aria-label="Next map">→</button><span id="count"></span></div>
 <div class="row" id="views"></div><div id="viewer"><img id="render" alt="Decorated import"><img id="labels" alt="Compiled map geometry by role"><div id="line"></div></div>
-<div class="row" id="overlay"><button id="showLabels">Geometry</button>
-<input id="wipe" type="range" min="0" max="100" value="25" aria-label="Geometry overlay percentage">
+<div class="row" id="overlay"><select id="layer" aria-label="Compare with"><option value="previous">Earlier art pass</option><option value="labels">Geometry</option></select><button id="showLabels">Geometry</button>
+<input id="wipe" type="range" min="0" max="100" value="25" aria-label="Comparison image percentage">
 <button id="showRender">Themed</button></div>
 <div class="row" id="legend"></div>
 <h2 id="heading"></h2><p id="recipe"></p><div id="stats"></div>
 <section id="breakdown"></section>
-<p>Drag the slider to compare compiled faces and the decorated editable import at the same spawn.
+<p>Drag to compare the same camera. The geometry view is available at spawn.
+When an earlier capture matches the camera, the slider can compare the two art passes.
 Sky, invisible triggers, collision clips and no-draw surfaces are hidden in the geometry view.
 The audit counts all source faces. Room boundaries and architectural features are inferred.
-Feature views show inferred openings, stairs, wall junctions and room centres with a clear camera.
+Door views require a traversable threshold, both jambs and a lintel. Open passages have a clear route
+without enough support for a frame. Blocked openings failed the standing route check at the sample point.
 An absent view means the search found no supported angle for that category.</p>
 </main>
 <script id="data" type="application/json">__MAPS__</script>
@@ -117,6 +150,7 @@ for(const [role,color] of Object.entries({Floor:'48c69b',Wall:'598bbe',Ceiling:'
     const chip=document.createElement('span');chip.textContent=role;chip.style.setProperty('--color','#'+color);el('legend').append(chip);
 }
 maps.forEach((m,i)=>pick.add(new Option(m.name+'   /   '+m.solution.theme.replaceAll('_',' '),i)));
+let preferred='previous';
 function show(i){
     pick.selectedIndex=(i+maps.length)%maps.length;
     const m=maps[pick.selectedIndex], s=m.solution;
@@ -129,31 +163,51 @@ function show(i){
     function view(key) {
         const v=m.views[key];
         el('render').src=v?v.render:m.render;
-        el('overlay').style.display=v?'none':'flex';
-        el('legend').style.display=v?'none':'flex';
-        el('labels').style.display=v?'none':'block';
-        el('line').style.display=v?'none':'block';
+        const prior=(v||m).previous, select=el('layer'), compare=!!prior||!v;
+        el('overlay').style.display=compare?'flex':'none';
+        el('labels').style.display=compare?'block':'none';
+        el('line').style.display=compare?'block':'none';
+        select.style.display=prior&&!v?'block':'none';
+        function layer(key){
+            select.value=key;
+            el('labels').src=key==='previous'?prior:m.labels;
+            el('labels').alt=key==='previous'?'Earlier art pass':'Compiled map geometry by role';
+            el('showLabels').textContent=key==='previous'?'Earlier':'Geometry';
+            el('legend').style.display=!v&&key==='labels'?'flex':'none';
+        }
+        layer(prior?(v?'previous':preferred):'labels');
+        select.onchange=()=>{preferred=select.value;layer(preferred)};
         el('recipe').textContent=v?v.source+'   ·   Camera ('+v.eye.map(Math.round).join(', ')+')   ·   Aim ('+v.target.map(Math.round).join(', ')+')':spawn;
         for(const b of el('views').children)b.disabled=b.value===key;
     }
-    for(const [key,label] of Object.entries({spawn:'Spawn comparison',door:'Door',stairs:'Stairs',corner:'Corner',room:'Room centre'})){
+    for(const [key,label] of Object.entries({spawn:'Spawn comparison',door:'Door',passage:'Open passage',stairs:'Stairs',corner:'Corner',room:'Room centre'})){
         if(key!=='spawn'&&!m.views[key])continue;
         const b=document.createElement('button');b.value=key;b.textContent=label;b.onclick=()=>view(key);el('views').append(b);
     }
     view('spawn');
     el('stats').replaceChildren();el('breakdown').replaceChildren();
     for(const [k,v] of Object.entries({Faces:m.faces,Brushes:m.brushes,Components:m.components,Rooms:m.rooms,
-        'Skinned runs':s.skins,'Skin batches':s.batches,Pieces:s.pieces,'Kit triangles':s.triangles})){
+        'Skinned runs':s.skins,'Skin batches':s.batches,Pieces:s.pieces,'Kit triangles':s.triangles,
+        'Joined wall sections':s.arcades??0,'Fitted corners':s.cornerReturns??0})){
         const p=document.createElement('p'), n=document.createElement('strong');n.textContent=num(v);p.append(n,k);el('stats').append(p);
     }
     for(const [k,counts] of Object.entries({'Face types':m.geometry,'Face roles':m.roles,'Brush volumes':m.volumes,
-        'Entity classes':m.classes,'Room features':m.features,'Generated details':s.profiles})){
+        'Entity classes':m.classes,'Room features':m.features,'Generated details':s.profiles,'Material sets by run':s.materials??{}})){
         const d=document.createElement('details'), label=document.createElement('summary'), p=document.createElement('p');
         label.textContent=k;p.textContent=Object.entries(counts).map(([k,v])=>k+' × '+num(v)).join('   ·   ')||'None';
         d.append(label,p);el('breakdown').append(d);
     }
 }
 function split(n){wipe.value=n;el('viewer').style.setProperty('--pos',n+'%');}
+const viewer=el('viewer');
+viewer.style.touchAction='pan-y';
+viewer.style.cursor='ew-resize';
+function drag(e){
+    const box=viewer.getBoundingClientRect();
+    split(Math.max(0,Math.min(100,(e.clientX-box.left)*100/box.width)));
+}
+viewer.onpointerdown=e=>{e.preventDefault();viewer.setPointerCapture(e.pointerId);drag(e)};
+viewer.onpointermove=e=>{if(viewer.hasPointerCapture(e.pointerId))drag(e)};
 el('showLabels').onclick=()=>split(100);el('showRender').onclick=()=>split(0);wipe.oninput=()=>split(wipe.value);
 el('back').onclick=()=>show(pick.selectedIndex-1);el('next').onclick=()=>show(pick.selectedIndex+1);
 pick.onchange=()=>show(pick.selectedIndex);
@@ -167,13 +221,23 @@ def main():
     parser.add_argument("--folder", type=Path, default=Path("screenshots"), help="Directory containing Godot cycle PNGs")
     parser.add_argument("--require-survey", action="store_true", help="Require the audited feature cameras for every map")
     parser.add_argument("--retakes", action="store_true", help="Use the latest partial cycle for re-rendered maps")
+    parser.add_argument("--baseline", type=Path, help="Older cycle folder for comparisons at matching cameras")
+    parser.add_argument("--maps-per-page", type=int, help="Split portable reports into numbered files for sharing")
     args = parser.parse_args()
+    if args.maps_per_page is not None and args.maps_per_page < 1:
+        parser.error("--maps-per-page must be positive")
     try:
         maps = collect(args.audit, args.folder, args.require_survey, args.retakes)
-        output = args.folder / "decoration-review.html"
-        data = json.dumps(maps, allow_nan=False, separators=(",", ":")).replace("<", r"\u003c")
-        output.write_text(PAGE.replace("__MAPS__", data), encoding="utf-8")
-        print(f"Saved {len(maps)} comparisons in {output}")
+        if args.baseline:
+            compare_previous(maps, args.baseline)
+        chunk = args.maps_per_page or len(maps)
+        for i in range(0, len(maps), chunk):
+            page = maps[i:i+chunk]
+            suffix = f"-{i//chunk + 1}" if args.maps_per_page else ""
+            output = args.folder / f"decoration-review{suffix}.html"
+            data = json.dumps(page, allow_nan=False, separators=(",", ":")).replace("<", r"\u003c")
+            output.write_text(PAGE.replace("__MAPS__", data), encoding="utf-8")
+            print(f"Saved {len(page)} comparisons in {output}")
     except (OSError, ValueError, KeyError, TypeError) as error:
         parser.error(str(error))
 

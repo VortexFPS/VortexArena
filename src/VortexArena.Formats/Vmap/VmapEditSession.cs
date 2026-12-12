@@ -199,8 +199,24 @@ public sealed class VmapEditSession
     /// nothing is journalled — a rejected drag must not leave an empty step in the undo list.
     /// </summary>
     public bool Apply(IVmapOp op)
+        => TryExecuteAndCapture(op, out _, pushUndoStack: true, raiseApplied: true);
+
+    /// <summary>
+    /// Apply an authoritative replicated op arriving from a co-editing server (backlog C2/C3).
+    /// Updates geometry, dirty cells, and <see cref="GeometryVersion"/> identically to <see cref="Apply"/>,
+    /// without polluting the local single-player undo journal or re-raising <see cref="Applied"/>.
+    /// </summary>
+    public bool ApplyReplicated(IVmapOp op)
+        => TryExecuteAndCapture(op, out _, pushUndoStack: false, raiseApplied: false);
+
+    internal bool TryExecuteAndCapture(
+        IVmapOp op,
+        out Entry entry,
+        bool pushUndoStack,
+        bool raiseApplied)
     {
         ArgumentNullException.ThrowIfNull(op);
+        entry = default;
 
         // Snapshot BEFORE applying. An op that creates a brush reports no touched ids yet, so also capture the
         // brush-id set to detect additions.
@@ -295,32 +311,38 @@ public sealed class VmapEditSession
         LastTransitionTouchedBlocks = touchedBlocks;
         LastTransitionTouchedDecor = touchedDecor;
 
-        _undo.Add(new Entry(op.Describe(), before, after,
+        entry = new Entry(op.Describe(), before, after,
             patchBefore, patchAfter,
             entityBefore, entityAfter,
             blendBefore, blendAfter,
             requiresFullRebuild,
             ++_timelineSeq,
             blockDelta,
-            decorDelta));
-        if (_undo.Count > UndoLimit)
-            _undo.RemoveAt(0);
+            decorDelta);
 
-        // Editing after undoing normally DISCARDS the redone future. Filing it as a branch instead costs the
-        // memory that was already allocated and removes the whole class of "I undid four steps, touched one
-        // thing, and lost the rest" — which the design doc calls out as strictly better than warning about it
-        // (§11.9), because a warning still ends with the work gone.
-        if (_redo.Count > 0)
+        if (pushUndoStack)
         {
-            _branches.Add(new Branch(_redo[^1].Label, _redo.ToList()));
-            if (_branches.Count > BranchLimit)
-                _branches.RemoveAt(0);
-            _redo.Clear();
+            _undo.Add(entry);
+            if (_undo.Count > UndoLimit)
+                _undo.RemoveAt(0);
+
+            // Editing after undoing normally DISCARDS the redone future. Filing it as a branch instead costs the
+            // memory that was already allocated and removes the whole class of "I undid four steps, touched one
+            // thing, and lost the rest" — which the design doc calls out as strictly better than warning about it
+            // (§11.9), because a warning still ends with the work gone.
+            if (_redo.Count > 0)
+            {
+                _branches.Add(new Branch(_redo[^1].Label, _redo.ToList()));
+                if (_branches.Count > BranchLimit)
+                    _branches.RemoveAt(0);
+                _redo.Clear();
+            }
+            _selRedo.Clear();
         }
-        _selRedo.Clear();
 
         IsDirty = true;
-        Applied?.Invoke(op);
+        if (raiseApplied)
+            Applied?.Invoke(op);
         return true;
     }
 
@@ -451,42 +473,8 @@ public sealed class VmapEditSession
             return false;
         Entry e = _undo[^1];
         _undo.RemoveAt(_undo.Count - 1);
-        Restore(e.Before);
-        RestorePatches(e.PatchesBefore);
-        RestoreEntities(e.EntitiesBefore);
-        RestoreBlend(e.BlendBefore);
-        bool touchedBlocks = e.BlockDelta is { IsEmpty: false };
-        if (touchedBlocks)
-            e.BlockDelta!.ApplyUndo(Document.Blocks);
-
-        bool touchedDecor = e.DecorDelta is { IsEmpty: false };
-        if (touchedDecor)
-            e.DecorDelta!.ApplyUndo(Document.Decor);
-
-        bool requiresFull = e.RequiresFullRebuild
-            || e.BlendBefore.Count > 0 || e.BlendAfter.Count > 0
-            || EntitiesChangedMetadata(e.EntitiesAfter, e.EntitiesBefore);
-        bool touchedBrushes = requiresFull
-            || e.Before.Count > 0 || e.After.Count > 0
-            || e.PatchesBefore.Count > 0 || e.PatchesAfter.Count > 0
-            || e.EntitiesBefore.Count > 0 || e.EntitiesAfter.Count > 0;
-        if (touchedBrushes)
-        {
-            RecordDirtyTransition(e.After, e.Before, e.PatchesAfter, e.PatchesBefore, requiresFull);
-            GeometryVersion++;
-        }
-
-        LastTransitionTouchedBrushes = touchedBrushes;
-        LastTransitionTouchedBlocks = touchedBlocks;
-        LastTransitionTouchedDecor = touchedDecor;
-
         _redo.Add(e);
-        IsDirty = true;
-        RaiseRestored(e);
-        if (touchedBlocks)
-            BlocksRestored?.Invoke(e.BlockDelta!);
-        if (touchedDecor)
-            DecorRestored?.Invoke(e.DecorDelta!);
+        ApplyCapturedRestore(e, isUndo: true, raiseEvents: true);
         return true;
     }
 
@@ -497,43 +485,76 @@ public sealed class VmapEditSession
             return false;
         Entry e = _redo[^1];
         _redo.RemoveAt(_redo.Count - 1);
-        Restore(e.After);
-        RestorePatches(e.PatchesAfter);
-        RestoreEntities(e.EntitiesAfter);
-        RestoreBlend(e.BlendAfter);
+        _undo.Add(e);
+        ApplyCapturedRestore(e, isUndo: false, raiseEvents: true);
+        return true;
+    }
+
+    internal void ApplyCapturedRestore(Entry e, bool isUndo, bool raiseEvents)
+    {
+        Restore(isUndo ? e.Before : e.After);
+        RestorePatches(isUndo ? e.PatchesBefore : e.PatchesAfter);
+        RestoreEntities(isUndo ? e.EntitiesBefore : e.EntitiesAfter);
+        RestoreBlend(isUndo ? e.BlendBefore : e.BlendAfter);
+
         bool touchedBlocks = e.BlockDelta is { IsEmpty: false };
         if (touchedBlocks)
-            e.BlockDelta!.ApplyRedo(Document.Blocks);
+        {
+            if (isUndo)
+                e.BlockDelta!.ApplyUndo(Document.Blocks);
+            else
+                e.BlockDelta!.ApplyRedo(Document.Blocks);
+        }
 
         bool touchedDecor = e.DecorDelta is { IsEmpty: false };
         if (touchedDecor)
-            e.DecorDelta!.ApplyRedo(Document.Decor);
+        {
+            if (isUndo)
+                e.DecorDelta!.ApplyUndo(Document.Decor);
+            else
+                e.DecorDelta!.ApplyRedo(Document.Decor);
+        }
 
         bool requiresFull = e.RequiresFullRebuild
             || e.BlendBefore.Count > 0 || e.BlendAfter.Count > 0
-            || EntitiesChangedMetadata(e.EntitiesBefore, e.EntitiesAfter);
+            || (isUndo
+                ? EntitiesChangedMetadata(e.EntitiesAfter, e.EntitiesBefore)
+                : EntitiesChangedMetadata(e.EntitiesBefore, e.EntitiesAfter));
         bool touchedBrushes = requiresFull
             || e.Before.Count > 0 || e.After.Count > 0
             || e.PatchesBefore.Count > 0 || e.PatchesAfter.Count > 0
             || e.EntitiesBefore.Count > 0 || e.EntitiesAfter.Count > 0;
         if (touchedBrushes)
         {
-            RecordDirtyTransition(e.Before, e.After, e.PatchesBefore, e.PatchesAfter, requiresFull);
+            if (isUndo)
+                RecordDirtyTransition(e.After, e.Before, e.PatchesAfter, e.PatchesBefore, requiresFull);
+            else
+                RecordDirtyTransition(e.Before, e.After, e.PatchesBefore, e.PatchesAfter, requiresFull);
             GeometryVersion++;
         }
 
         LastTransitionTouchedBrushes = touchedBrushes;
         LastTransitionTouchedBlocks = touchedBlocks;
         LastTransitionTouchedDecor = touchedDecor;
-
-        _undo.Add(e);
         IsDirty = true;
-        RaiseRestored(e);
-        if (touchedBlocks)
-            BlocksRestored?.Invoke(e.BlockDelta!);
-        if (touchedDecor)
-            DecorRestored?.Invoke(e.DecorDelta!);
-        return true;
+
+        if (raiseEvents)
+        {
+            RaiseRestored(e);
+            if (touchedBlocks)
+                BlocksRestored?.Invoke(e.BlockDelta!);
+            if (touchedDecor)
+                DecorRestored?.Invoke(e.DecorDelta!);
+        }
+    }
+
+    internal static List<VmapBlendRegion> ExtractBlendRegions(Entry e)
+    {
+        var blend = new List<VmapBlendRegion>(e.BlendBefore.Count);
+        foreach (BlendPatch b in e.BlendBefore)
+            if (b.W > 0 && b.H > 0)
+                blend.Add(new VmapBlendRegion(b.MapId, b.X, b.Y, b.W, b.H));
+        return blend;
     }
 
     /// <summary>The journal entry names every id it snapshotted, which is exactly the set a restore rewrote.</summary>
@@ -541,11 +562,7 @@ public sealed class VmapEditSession
     {
         if (Restored is null)
             return;
-        var blend = new List<VmapBlendRegion>(e.BlendBefore.Count);
-        foreach (BlendPatch b in e.BlendBefore)
-            if (b.W > 0 && b.H > 0)
-                blend.Add(new VmapBlendRegion(b.MapId, b.X, b.Y, b.W, b.H));
-
+        List<VmapBlendRegion> blend = ExtractBlendRegions(e);
         Restored(e.Before.Keys.ToList(), e.PatchesBefore.Keys.ToList(), e.EntitiesBefore.Keys.ToList(), blend);
     }
 
@@ -884,7 +901,7 @@ public sealed class VmapEditSession
     // ---- snapshot plumbing -------------------------------------------------------------------
 
     /// <summary>A journal entry: the label plus the touched brushes, patches, entities, blends, block delta, and decor delta.</summary>
-    private readonly record struct Entry(
+    internal readonly record struct Entry(
         string Label,
         Dictionary<int, VmapBrush?> Before, Dictionary<int, VmapBrush?> After,
         Dictionary<int, VmapPatch?> PatchesBefore, Dictionary<int, VmapPatch?> PatchesAfter,
@@ -1040,7 +1057,7 @@ public sealed class VmapEditSession
     /// A RECTANGLE rather than the whole map, and that is not a nicety: the journal keeps 256 entries with a
     /// before and an after, so whole-map snapshots of one painted wall would cost 128 MB.
     /// </summary>
-    private readonly record struct BlendPatch(int MapId, int X, int Y, int W, int H, byte[]? Texels);
+    internal readonly record struct BlendPatch(int MapId, int X, int Y, int W, int H, byte[]? Texels);
 
     /// <summary>Copy the declared rectangles out of the live maps; a null block records "did not exist".</summary>
     private List<BlendPatch> SnapshotBlend(IReadOnlyList<VmapBlendRegion> regions)

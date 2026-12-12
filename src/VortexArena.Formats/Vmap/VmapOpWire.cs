@@ -1219,7 +1219,12 @@ public static class VmapOpWire
         sb.Append(brushes.Count);
         foreach (VmapBrush b in brushes)
         {
-            sb.Append(' ').Append(b.Id).Append(' ').Append(b.Faces.Count);
+            sb.Append(' ').Append(b.Id)
+              .Append(' ').Append(b.Faces.Count)
+              .Append(' ').Append(b.ContentFlags)
+              .Append(' ').Append(b.IsDetail ? 1 : 0)
+              .Append(' ').Append(b.SubmodelIndex)
+              .Append(' ').Append(b.GroupId);
             foreach (VmapFace f in b.Faces)
             {
                 sb.Append(' ');
@@ -1227,6 +1232,7 @@ public static class VmapOpWire
                 sb.Append(' ').Append(Fmt(f.Plane.Dist)).Append(' ');
                 AppendProjection(sb, f.Projection);
                 sb.Append(' ').Append(f.SurfaceFlags).Append(' ').Append(f.ContentFlags)
+                  .Append(' ').Append(f.BlendMapId)
                   .Append(' ').Append(Escape(f.Material));
 
                 // Then the layers ABOVE the base, count first. A plain face writes a single extra token, so
@@ -1252,6 +1258,7 @@ public static class VmapOpWire
         {
             sb.Append(' ').Append(p.Id).Append(' ').Append(p.Width).Append(' ').Append(p.Height)
               .Append(' ').Append(p.SurfaceFlags).Append(' ').Append(p.ContentFlags)
+              .Append(' ').Append(p.GroupId)
               .Append(' ').Append(Escape(p.Material));
             foreach (Vector3 c in p.Controls)
             {
@@ -1265,7 +1272,7 @@ public static class VmapOpWire
 
     private static void AppendEntity(StringBuilder sb, VmapEntity e)
     {
-        sb.Append(' ').Append(e.Id).Append(' ').Append(e.Fields.Count);
+        sb.Append(' ').Append(e.Id).Append(' ').Append(e.GroupId).Append(' ').Append(e.Fields.Count);
         foreach (KeyValuePair<string, string> kv in e.Fields)
             sb.Append(' ').Append(Escape(kv.Key)).Append(' ').Append(Escape(kv.Value));
     }
@@ -1338,24 +1345,37 @@ public static class VmapOpWire
         if (!TryCount(tok, ref at, out int brushCount))
             return false;
 
-        // The smallest possible brush is 2 tokens (its id and a face count of zero).
-        if (!Fits(tok, at, brushCount, stride: 2))
+        // The smallest possible brush is 6 tokens (id, faceCount, contentFlags, isDetail, submodelIndex, groupId).
+        if (!Fits(tok, at, brushCount, stride: 6))
             return false;
 
         for (int i = 0; i < brushCount; i++)
         {
             if (!TryCount(tok, ref at, out int id) || !TryCount(tok, ref at, out int faceCount))
                 return false;
+            if (at + 4 > tok.Length)
+                return false;
+            int brushContentFlags = int.Parse(tok[at], CultureInfo.InvariantCulture);
+            bool isDetail = int.Parse(tok[at + 1], CultureInfo.InvariantCulture) != 0;
+            int submodelIndex = int.Parse(tok[at + 2], CultureInfo.InvariantCulture);
+            int groupId = int.Parse(tok[at + 3], CultureInfo.InvariantCulture);
+            at += 4;
 
-            // 16, not 15: the smallest face is its fixed fields plus an extra-layer count of zero. The stack
-            // makes a face variable-length, so this bounds the COUNT and each face re-checks as it is read.
-            if (!Fits(tok, at, faceCount, stride: 16))
+            // 17: 16 fixed face fields (incl. BlendMapId) plus an extra-layer count of zero.
+            if (!Fits(tok, at, faceCount, stride: 17))
                 return false;
 
-            var brush = new VmapBrush { Id = id };
+            var brush = new VmapBrush
+            {
+                Id = id,
+                ContentFlags = brushContentFlags,
+                IsDetail = isDetail,
+                SubmodelIndex = submodelIndex,
+                GroupId = groupId,
+            };
             for (int f = 0; f < faceCount; f++)
             {
-                if (at + 15 > tok.Length)
+                if (at + 16 > tok.Length)
                     return false;
                 var face = new VmapFace
                 {
@@ -1363,9 +1383,10 @@ public static class VmapOpWire
                     Projection = ReadProjection(tok, at + 4),
                     SurfaceFlags = int.Parse(tok[at + 12], CultureInfo.InvariantCulture),
                     ContentFlags = int.Parse(tok[at + 13], CultureInfo.InvariantCulture),
-                    Material = Unescape(tok[at + 14]),
+                    BlendMapId = int.Parse(tok[at + 14], CultureInfo.InvariantCulture),
+                    Material = Unescape(tok[at + 15]),
                 };
-                at += 15;
+                at += 16;
 
                 if (!TryCount(tok, ref at, out int extraLayers) || !Fits(tok, at, extraLayers, stride: 11))
                     return false;
@@ -1394,13 +1415,13 @@ public static class VmapOpWire
         if (!TryCount(tok, ref at, out int patchCount))
             return false;
 
-        // The smallest possible patch is its 6 header tokens with a degenerate grid behind them.
-        if (!Fits(tok, at, patchCount, stride: 6))
+        // The smallest possible patch is its 7 header tokens (incl. GroupId) with a degenerate grid behind them.
+        if (!Fits(tok, at, patchCount, stride: 7))
             return false;
 
         for (int i = 0; i < patchCount; i++)
         {
-            if (at + 6 > tok.Length)
+            if (at + 7 > tok.Length)
                 return false;
             var patch = new VmapPatch
             {
@@ -1409,9 +1430,10 @@ public static class VmapOpWire
                 Height = int.Parse(tok[at + 2], CultureInfo.InvariantCulture),
                 SurfaceFlags = int.Parse(tok[at + 3], CultureInfo.InvariantCulture),
                 ContentFlags = int.Parse(tok[at + 4], CultureInfo.InvariantCulture),
-                Material = Unescape(tok[at + 5]),
+                GroupId = int.Parse(tok[at + 5], CultureInfo.InvariantCulture),
+                Material = Unescape(tok[at + 6]),
             };
-            at += 6;
+            at += 7;
 
             // Each dimension is bounded BEFORE they are multiplied: the product of two large ints overflows
             // and can come back small (or negative), which would let a claimed grid past a check on the
@@ -1435,12 +1457,13 @@ public static class VmapOpWire
     private static bool TryReadEntity(string[] tok, ref int at, out VmapEntity entity)
     {
         entity = new VmapEntity();
-        if (!TryCount(tok, ref at, out int id) || !TryCount(tok, ref at, out int fieldCount))
+        if (!TryCount(tok, ref at, out int id) || !TryCount(tok, ref at, out int groupId) || !TryCount(tok, ref at, out int fieldCount))
             return false;
         if (!Fits(tok, at, fieldCount, stride: 2))
             return false;
 
         entity.Id = id;
+        entity.GroupId = groupId;
         for (int k = 0; k < fieldCount; k++, at += 2)
             entity.Fields[Unescape(tok[at])] = Unescape(tok[at + 1]);
 
@@ -1716,20 +1739,35 @@ public sealed class VmapEditLocks
 }
 
 /// <summary>
-/// The server-authoritative apply path for a co-editing session: check the locks, apply the op, and report
-/// whether it should be echoed to the other clients.
+/// The server-authoritative apply path for a co-editing session (phase E6, backlog C1/C2/C3):
+/// enforces per-brush locks, maintains a monotonic revision sequence for C2 document snapshots &amp;
+/// ordered op envelopes, and keeps per-client undo/redo stacks with per-object conflict detection (C3).
 /// </summary>
 public sealed class VmapEditServer
 {
+    /// <summary>Reserved client id for the local listen-server host.</summary>
+    public const int HostClientId = 0;
+
     private readonly VmapEditSession _session;
+    private readonly Dictionary<int, ClientJournal> _journals = new();
+    private readonly Dictionary<ObjectTouchKey, Dictionary<int, long>> _touchLog = new();
 
     public VmapEditServer(VmapEditSession session)
         => _session = session ?? throw new ArgumentNullException(nameof(session));
 
     public VmapEditLocks Locks { get; } = new();
 
+    /// <summary>The authoritative session owned by the server.</summary>
+    public VmapEditSession Session => _session;
+
     /// <summary>The authoritative document every client mirrors.</summary>
     public VmapDocument Document => _session.Document;
+
+    /// <summary>Monotonically increasing revision number incremented on every broadcast mutation (C2/C3).</summary>
+    public long Revision { get; private set; }
+
+    /// <summary>Maximum retained personal undo steps per client (backlog C3).</summary>
+    public int UndoLimit { get; set; } = 256;
 
     /// <summary>Outcome of a submitted op.</summary>
     public enum Result
@@ -1747,12 +1785,7 @@ public sealed class VmapEditServer
         Malformed,
     }
 
-    /// <summary>Apply a wire-encoded op submitted by a client.</summary>
-    /// <param name="echo">
-    /// On <see cref="Result.Applied"/>, the line to broadcast: the same op re-encoded AFTER the apply, so any
-    /// id the apply minted is in it. Broadcasting the submitted line instead would send "you choose an id" to
-    /// every peer and let each of them choose differently.
-    /// </param>
+    /// <summary>Apply a wire-encoded op submitted by a client, returning the plain wire echo.</summary>
     public Result Submit(int clientId, string wireLine, out string? echo)
     {
         echo = null;
@@ -1762,59 +1795,600 @@ public sealed class VmapEditServer
         return Submit(clientId, op, out echo);
     }
 
-    /// <summary>Apply an already-decoded op on behalf of a client.</summary>
-    /// <inheritdoc cref="Submit(int, string, out string?)" path="/param[@name='echo']"/>
+    /// <summary>Apply an already-decoded op on behalf of a client, returning the plain wire echo.</summary>
     public Result Submit(int clientId, IVmapOp op, out string? echo)
     {
+        Result res = SubmitInternal(clientId, op, out string? wireLine, out _);
+        echo = res == Result.Applied ? wireLine : null;
+        return res;
+    }
+
+    /// <summary>
+    /// Apply a wire-encoded op and return sequenced <c>@v1</c> <see cref="VmapCoEditEnvelope"/> lines ready
+    /// for C2/C3 broadcast to every peer.
+    /// </summary>
+    public Result SubmitSequenced(int clientId, string wireLine, out IReadOnlyList<string> envelopeLines)
+    {
+        envelopeLines = Array.Empty<string>();
+        IVmapOp? op = VmapOpWire.Deserialize(wireLine, _session.Document);
+        if (op is null)
+            return Result.Malformed;
+        return SubmitSequenced(clientId, op, out envelopeLines);
+    }
+
+    /// <summary>
+    /// Apply an already-decoded op and return sequenced <c>@v1</c> <see cref="VmapCoEditEnvelope"/> lines
+    /// ready for C2/C3 broadcast to every peer.
+    /// </summary>
+    public Result SubmitSequenced(int clientId, IVmapOp op, out IReadOnlyList<string> envelopeLines)
+        => SubmitInternal(clientId, op, out _, out envelopeLines);
+
+    private Result SubmitInternal(
+        int clientId,
+        IVmapOp op,
+        out string? directWireLine,
+        out IReadOnlyList<string> envelopeLines)
+    {
         ArgumentNullException.ThrowIfNull(op);
-        echo = null;
+        directWireLine = null;
+        envelopeLines = Array.Empty<string>();
 
         if (!Locks.TryAcquire(clientId, op.TouchedBrushIds))
             return Result.Locked;
 
-        bool ok = _session.Apply(op);
-
-        // A lock is only held for the duration of the edit it guarded; holding it past the commit would let a
-        // client silently own a brush forever if it never sent an explicit release.
-        Locks.Release(clientId, op.TouchedBrushIds);
+        bool ok;
+        VmapEditSession.Entry entry;
+        try
+        {
+            ok = _session.TryExecuteAndCapture(op, out entry, pushUndoStack: false, raiseApplied: false);
+        }
+        finally
+        {
+            // A lock is only held for the duration of the edit it guarded; holding it past the commit would let
+            // a client silently own a brush forever if it never sent an explicit release.
+            Locks.Release(clientId, op.TouchedBrushIds);
+        }
 
         if (!ok)
             return Result.Rejected;
 
-        echo = VmapOpWire.SerializeAfterApply(op, _session.Document);
+        directWireLine = VmapOpWire.SerializeAfterApply(op, _session.Document);
+        List<string> wireLines;
+        if (directWireLine is not null)
+        {
+            wireLines = new List<string>(1) { directWireLine };
+        }
+        else
+        {
+            wireLines = EmitStateLinesForEntry(entry, entry.Label);
+            if (wireLines.Count > 0)
+                directWireLine = wireLines[0];
+        }
+
+        var envelopes = new List<string>(wireLines.Count);
+        for (int i = 0; i < wireLines.Count; i++)
+        {
+            long rev = ++Revision;
+            VmapCoEditAction action = i == 0 ? VmapCoEditAction.Apply : VmapCoEditAction.Sync;
+            envelopes.Add(new VmapCoEditEnvelope(rev, clientId, action, entry.Label, wireLines[i]).Format());
+        }
+
+        long commitRev = Revision;
+        List<ObjectTouchKey> touchedKeys = CollectTouchedKeys(entry);
+        RecordTouch(clientId, touchedKeys, commitRev);
+
+        ClientJournal journal = GetOrCreateJournal(clientId);
+        journal.Undo.Add(new ClientEntry(entry, commitRev));
+        int limit = Math.Max(1, UndoLimit);
+        while (journal.Undo.Count > limit)
+            journal.Undo.RemoveAt(0);
+        journal.Redo.Clear();
+
+        envelopeLines = envelopes;
         return Result.Applied;
+    }
+
+    // ---- per-client undo / redo (backlog C3) -----------------------------------------------------
+
+    /// <summary>
+    /// Undo the most recent edit made by <paramref name="clientId"/> without touching other mappers' edits.
+    /// Rejects with <see cref="VmapClientUndoStatus.Conflict"/> if another mapper modified any object touched
+    /// by that edit afterwards, or <see cref="VmapClientUndoStatus.Locked"/> if another mapper holds a live lock.
+    /// </summary>
+    public VmapClientUndoStatus UndoClient(
+        int clientId,
+        out IReadOnlyList<string> envelopeLines,
+        out string? message)
+    {
+        envelopeLines = Array.Empty<string>();
+        message = null;
+
+        if (!_journals.TryGetValue(clientId, out ClientJournal? journal) || journal.Undo.Count == 0)
+        {
+            message = "Nothing to undo.";
+            return VmapClientUndoStatus.Empty;
+        }
+
+        ClientEntry item = journal.Undo[^1];
+        List<int> lockBrushes = item.Entry.Before.Count > 0
+            ? item.Entry.Before.Keys.ToList()
+            : new List<int>();
+        if (lockBrushes.Count > 0 && !Locks.TryAcquire(clientId, lockBrushes))
+        {
+            message = $"Cannot undo \"{item.Entry.Label}\": another mapper is currently editing a brush it touches.";
+            return VmapClientUndoStatus.Locked;
+        }
+
+        try
+        {
+            List<ObjectTouchKey> touchedKeys = CollectTouchedKeys(item.Entry);
+            if (FindConflict(clientId, touchedKeys, item.AppliedRevision, out ObjectTouchKey conflict))
+            {
+                message = $"Cannot undo \"{item.Entry.Label}\": another mapper modified {DescribeTouchKey(conflict)} afterwards.";
+                return VmapClientUndoStatus.Conflict;
+            }
+
+            _session.ApplyCapturedRestore(item.Entry, isUndo: true, raiseEvents: false);
+            List<string> wireLines = EmitStateLinesForEntry(item.Entry, $"Undo: {item.Entry.Label}");
+
+            var envelopes = new List<string>(wireLines.Count);
+            for (int i = 0; i < wireLines.Count; i++)
+            {
+                long rev = ++Revision;
+                VmapCoEditAction action = i == 0 ? VmapCoEditAction.Undo : VmapCoEditAction.Sync;
+                envelopes.Add(new VmapCoEditEnvelope(rev, clientId, action, item.Entry.Label, wireLines[i]).Format());
+            }
+
+            long commitRev = Revision;
+            RecordTouch(clientId, touchedKeys, commitRev);
+
+            journal.Undo.RemoveAt(journal.Undo.Count - 1);
+            item.UndoneRevision = commitRev;
+            journal.Redo.Add(item);
+
+            envelopeLines = envelopes;
+            message = $"Undo: {item.Entry.Label}";
+            return VmapClientUndoStatus.Applied;
+        }
+        finally
+        {
+            if (lockBrushes.Count > 0)
+                Locks.Release(clientId, lockBrushes);
+        }
+    }
+
+    /// <summary>
+    /// Redo the most recently undone edit belonging to <paramref name="clientId"/>, checking for locks and
+    /// intervening modifications by other mappers.
+    /// </summary>
+    public VmapClientUndoStatus RedoClient(
+        int clientId,
+        out IReadOnlyList<string> envelopeLines,
+        out string? message)
+    {
+        envelopeLines = Array.Empty<string>();
+        message = null;
+
+        if (!_journals.TryGetValue(clientId, out ClientJournal? journal) || journal.Redo.Count == 0)
+        {
+            message = "Nothing to redo.";
+            return VmapClientUndoStatus.Empty;
+        }
+
+        ClientEntry item = journal.Redo[^1];
+        List<int> lockBrushes = item.Entry.Before.Count > 0
+            ? item.Entry.Before.Keys.ToList()
+            : new List<int>();
+        if (lockBrushes.Count > 0 && !Locks.TryAcquire(clientId, lockBrushes))
+        {
+            message = $"Cannot redo \"{item.Entry.Label}\": another mapper is currently editing a brush it touches.";
+            return VmapClientUndoStatus.Locked;
+        }
+
+        try
+        {
+            List<ObjectTouchKey> touchedKeys = CollectTouchedKeys(item.Entry);
+            if (FindConflict(clientId, touchedKeys, item.UndoneRevision, out ObjectTouchKey conflict))
+            {
+                message = $"Cannot redo \"{item.Entry.Label}\": another mapper modified {DescribeTouchKey(conflict)} afterwards.";
+                return VmapClientUndoStatus.Conflict;
+            }
+
+            _session.ApplyCapturedRestore(item.Entry, isUndo: false, raiseEvents: false);
+            List<string> wireLines = EmitStateLinesForEntry(item.Entry, $"Redo: {item.Entry.Label}");
+
+            var envelopes = new List<string>(wireLines.Count);
+            for (int i = 0; i < wireLines.Count; i++)
+            {
+                long rev = ++Revision;
+                VmapCoEditAction action = i == 0 ? VmapCoEditAction.Redo : VmapCoEditAction.Sync;
+                envelopes.Add(new VmapCoEditEnvelope(rev, clientId, action, item.Entry.Label, wireLines[i]).Format());
+            }
+
+            long commitRev = Revision;
+            RecordTouch(clientId, touchedKeys, commitRev);
+
+            journal.Redo.RemoveAt(journal.Redo.Count - 1);
+            item.AppliedRevision = commitRev;
+            journal.Undo.Add(item);
+            int limit = Math.Max(1, UndoLimit);
+            while (journal.Undo.Count > limit)
+                journal.Undo.RemoveAt(0);
+
+            envelopeLines = envelopes;
+            message = $"Redo: {item.Entry.Label}";
+            return VmapClientUndoStatus.Applied;
+        }
+        finally
+        {
+            if (lockBrushes.Count > 0)
+                Locks.Release(clientId, lockBrushes);
+        }
+    }
+
+    public bool CanUndoClient(int clientId)
+        => _journals.TryGetValue(clientId, out ClientJournal? j) && j.Undo.Count > 0;
+
+    public bool CanRedoClient(int clientId)
+        => _journals.TryGetValue(clientId, out ClientJournal? j) && j.Redo.Count > 0;
+
+    public int UndoCountForClient(int clientId)
+        => _journals.TryGetValue(clientId, out ClientJournal? j) ? j.Undo.Count : 0;
+
+    public int RedoCountForClient(int clientId)
+        => _journals.TryGetValue(clientId, out ClientJournal? j) ? j.Redo.Count : 0;
+
+    public string? UndoLabelForClient(int clientId)
+        => _journals.TryGetValue(clientId, out ClientJournal? j) && j.Undo.Count > 0 ? j.Undo[^1].Entry.Label : null;
+
+    public string? RedoLabelForClient(int clientId)
+        => _journals.TryGetValue(clientId, out ClientJournal? j) && j.Redo.Count > 0 ? j.Redo[^1].Entry.Label : null;
+
+    /// <summary>Personal history rows (oldest first) for <paramref name="clientId"/>, for <c>editor_history</c>.</summary>
+    public IReadOnlyList<VmapEditSession.HistoryStep> HistoryForClient(int clientId)
+    {
+        if (!_journals.TryGetValue(clientId, out ClientJournal? j))
+            return Array.Empty<VmapEditSession.HistoryStep>();
+        var rows = new List<VmapEditSession.HistoryStep>(j.Undo.Count + j.Redo.Count);
+        for (int i = 0; i < j.Undo.Count; i++)
+            rows.Add(new VmapEditSession.HistoryStep(j.Undo[i].Entry.Label, i == j.Undo.Count - 1, false));
+        for (int i = j.Redo.Count - 1; i >= 0; i--)
+            rows.Add(new VmapEditSession.HistoryStep(j.Redo[i].Entry.Label, false, true));
+        return rows;
+    }
+
+    /// <summary>Encode the authoritative document snapshot at <see cref="Revision"/> for <paramref name="clientId"/> (backlog C2).</summary>
+    public byte[] BuildSnapshotForClient(int clientId)
+        => VmapCoEditSync.EncodeSnapshot(_session.Document, Revision, clientId);
+
+    /// <summary>Release locks and discard personal undo/redo history when a peer disconnects (preserving touch log for conflict safety).</summary>
+    public void OnClientDisconnected(int clientId)
+    {
+        Locks.ReleaseAll(clientId);
+        _journals.Remove(clientId);
+    }
+
+    private ClientJournal GetOrCreateJournal(int clientId)
+    {
+        if (!_journals.TryGetValue(clientId, out ClientJournal? journal))
+        {
+            journal = new ClientJournal();
+            _journals[clientId] = journal;
+        }
+        return journal;
+    }
+
+    private List<string> EmitStateLinesForEntry(VmapEditSession.Entry entry, string label)
+    {
+        var lines = new List<string>();
+
+        if (entry.Before.Count > 0 || entry.PatchesBefore.Count > 0 || entry.EntitiesBefore.Count > 0)
+        {
+            SetObjectsOp setOp = SetObjectsOp.Capture(
+                _session.Document,
+                entry.Before.Keys.ToList(),
+                entry.PatchesBefore.Keys.ToList(),
+                entry.EntitiesBefore.Keys.ToList());
+            if (!setOp.IsEmpty && VmapOpWire.Serialize(setOp) is { } setLine)
+                lines.Add(setLine);
+        }
+
+        List<VmapBlendRegion> blendRegions = VmapEditSession.ExtractBlendRegions(entry);
+        if (blendRegions.Count > 0)
+        {
+            SetBlendRegionOp blendOp = SetBlendRegionOp.Capture(_session.Document, blendRegions);
+            if (blendOp.Regions.Count > 0 && VmapOpWire.Serialize(blendOp) is { } blendLine)
+                lines.Add(blendLine);
+        }
+
+        if (entry.BlockDelta is { IsEmpty: false } blockDelta)
+        {
+            SetBlocksBatchOp batchOp = SetBlocksBatchOp.Capture(_session.Document, blockDelta);
+            if (!batchOp.IsEmpty && VmapOpWire.Serialize(batchOp) is { } blockLine)
+                lines.Add(blockLine);
+        }
+
+        if (entry.DecorDelta is { IsEmpty: false })
+        {
+            var decorOp = new SetDecorStateOp(_session.Document.Decor.Clone(), label);
+            if (VmapOpWire.Serialize(decorOp) is { } decorLine)
+                lines.Add(decorLine);
+        }
+
+        return lines;
+    }
+
+    private static List<ObjectTouchKey> CollectTouchedKeys(VmapEditSession.Entry entry)
+    {
+        var keys = new List<ObjectTouchKey>();
+        foreach (int id in entry.Before.Keys)
+            keys.Add(new ObjectTouchKey(TouchDomain.Brush, id, 0, 0, 0));
+        foreach (int id in entry.PatchesBefore.Keys)
+            keys.Add(new ObjectTouchKey(TouchDomain.Patch, id, 0, 0, 0));
+        foreach (int id in entry.EntitiesBefore.Keys)
+            keys.Add(new ObjectTouchKey(TouchDomain.Entity, id, 0, 0, 0));
+
+        if (entry.BlendBefore.Count > 0)
+        {
+            var seenMaps = new HashSet<int>();
+            foreach (VmapEditSession.BlendPatch bp in entry.BlendBefore)
+                if (bp.W > 0 && bp.H > 0 && seenMaps.Add(bp.MapId))
+                    keys.Add(new ObjectTouchKey(TouchDomain.BlendMap, bp.MapId, 0, 0, 0));
+        }
+
+        if (entry.BlockDelta is { IsEmpty: false } bd)
+        {
+            if (bd.BlockSizeChanged)
+                keys.Add(new ObjectTouchKey(TouchDomain.BlockSize, 0, 0, 0, 0));
+            if (bd.Changes.Count > 0)
+            {
+                var seenCoords = new HashSet<BlockCoord>();
+                foreach (VmapBlockCellDelta ch in bd.Changes)
+                    if (seenCoords.Add(ch.Coord))
+                        keys.Add(new ObjectTouchKey(TouchDomain.BlockCell, 0, ch.Coord.X, ch.Coord.Y, ch.Coord.Z));
+            }
+        }
+
+        if (entry.DecorDelta is { IsEmpty: false })
+            keys.Add(new ObjectTouchKey(TouchDomain.Decor, 0, 0, 0, 0));
+
+        return keys;
+    }
+
+    private bool FindConflict(int clientId, List<ObjectTouchKey> keys, long sinceRevision, out ObjectTouchKey conflictingKey)
+    {
+        for (int i = 0; i < keys.Count; i++)
+        {
+            ObjectTouchKey key = keys[i];
+            if (!_touchLog.TryGetValue(key, out Dictionary<int, long>? authors))
+                continue;
+            foreach ((int authorId, long rev) in authors)
+            {
+                if (authorId != clientId && rev > sinceRevision)
+                {
+                    conflictingKey = key;
+                    return true;
+                }
+            }
+        }
+        conflictingKey = default;
+        return false;
+    }
+
+    private void RecordTouch(int clientId, List<ObjectTouchKey> keys, long revision)
+    {
+        for (int i = 0; i < keys.Count; i++)
+        {
+            ObjectTouchKey key = keys[i];
+            if (!_touchLog.TryGetValue(key, out Dictionary<int, long>? authors))
+            {
+                authors = new Dictionary<int, long>(2);
+                _touchLog[key] = authors;
+            }
+            authors[clientId] = revision;
+        }
+    }
+
+    private static string DescribeTouchKey(ObjectTouchKey key) => key.Domain switch
+    {
+        TouchDomain.Brush => $"brush #{key.Id}",
+        TouchDomain.Patch => $"patch #{key.Id}",
+        TouchDomain.Entity => $"entity #{key.Id}",
+        TouchDomain.BlendMap => $"blend map #{key.Id}",
+        TouchDomain.BlockCell => $"block ({key.X}, {key.Y}, {key.Z})",
+        TouchDomain.BlockSize => "the block size",
+        TouchDomain.Decor => "procedural decoration",
+        _ => "a shared object",
+    };
+
+    private enum TouchDomain : byte
+    {
+        Brush = 0,
+        Patch = 1,
+        Entity = 2,
+        BlendMap = 3,
+        BlockCell = 4,
+        BlockSize = 5,
+        Decor = 6,
+    }
+
+    private readonly record struct ObjectTouchKey(TouchDomain Domain, int Id, int X, int Y, int Z);
+
+    private sealed class ClientJournal
+    {
+        public readonly List<ClientEntry> Undo = new();
+        public readonly List<ClientEntry> Redo = new();
+    }
+
+    private sealed class ClientEntry
+    {
+        public ClientEntry(VmapEditSession.Entry entry, long appliedRevision)
+        {
+            Entry = entry;
+            AppliedRevision = appliedRevision;
+        }
+
+        public VmapEditSession.Entry Entry { get; }
+        public long AppliedRevision { get; set; }
+        public long UndoneRevision { get; set; }
     }
 
     // ---- deferred submission ----
     //
-    // A client's op arrives on whichever thread reads packets, and the document is owned by the editor on the
-    // main thread. Applying it where it lands would be a second writer on shared geometry, which is the same
-    // class of bug as the cross-thread transport race — so an incoming op is queued here and applied by the
-    // owner when it drains.
+    // A client's op, undo/redo, or sync request arrives on whichever thread reads packets, and the document
+    // is owned by the editor on the main thread. A single FIFO queue preserves exact ordering across ops,
+    // undos, redos, snapshots, and disconnects.
 
-    private readonly System.Collections.Concurrent.ConcurrentQueue<(int ClientId, string Line)> _pending = new();
+    private enum RequestKind : byte
+    {
+        Op = 0,
+        Undo = 1,
+        Redo = 2,
+        SyncRequest = 3,
+        Disconnect = 4,
+    }
+
+    private readonly record struct QueuedRequest(RequestKind Kind, int ClientId, string? Line);
+
+    private readonly System.Collections.Concurrent.ConcurrentQueue<QueuedRequest> _pending = new();
 
     /// <summary>Queue a client's op for the owning thread to apply. Safe from any thread.</summary>
     public void Enqueue(int clientId, string wireLine)
     {
         if (!string.IsNullOrWhiteSpace(wireLine))
-            _pending.Enqueue((clientId, wireLine));
+            _pending.Enqueue(new QueuedRequest(RequestKind.Op, clientId, wireLine));
     }
 
+    /// <summary>Queue a client-local Undo request (backlog C3). Safe from any thread.</summary>
+    public void EnqueueUndo(int clientId)
+        => _pending.Enqueue(new QueuedRequest(RequestKind.Undo, clientId, null));
+
+    /// <summary>Queue a client-local Redo request (backlog C3). Safe from any thread.</summary>
+    public void EnqueueRedo(int clientId)
+        => _pending.Enqueue(new QueuedRequest(RequestKind.Redo, clientId, null));
+
+    /// <summary>Queue an authoritative C2 document snapshot request for a joining or resyncing client.</summary>
+    public void EnqueueSyncRequest(int clientId)
+        => _pending.Enqueue(new QueuedRequest(RequestKind.SyncRequest, clientId, null));
+
+    /// <summary>Queue peer cleanup when a co-editing client disconnects.</summary>
+    public void EnqueueDisconnect(int clientId)
+        => _pending.Enqueue(new QueuedRequest(RequestKind.Disconnect, clientId, null));
+
     /// <summary>
-    /// Apply every queued op, calling <paramref name="echo"/> with the line to broadcast for each one that
-    /// lands. Call from the thread that owns the document. Returns how many were applied.
+    /// Apply every queued op, calling <paramref name="echo"/> with the plain wire line to broadcast for each
+    /// one that lands. Call from the thread that owns the document. Returns how many were applied.
     /// </summary>
     public int Drain(Action<string>? echo = null)
     {
         int applied = 0;
-        while (_pending.TryDequeue(out (int ClientId, string Line) item))
+        while (_pending.TryDequeue(out QueuedRequest req))
         {
-            if (Submit(item.ClientId, item.Line, out string? line) != Result.Applied)
-                continue;
-            applied++;
-            if (line is not null)
-                echo?.Invoke(line);
+            switch (req.Kind)
+            {
+                case RequestKind.Op:
+                    if (req.Line is not null && Submit(req.ClientId, req.Line, out string? line) == Result.Applied)
+                    {
+                        applied++;
+                        if (line is not null)
+                            echo?.Invoke(line);
+                    }
+                    break;
+
+                case RequestKind.Undo:
+                    if (UndoClient(req.ClientId, out _, out _) == VmapClientUndoStatus.Applied)
+                        applied++;
+                    break;
+
+                case RequestKind.Redo:
+                    if (RedoClient(req.ClientId, out _, out _) == VmapClientUndoStatus.Applied)
+                        applied++;
+                    break;
+
+                case RequestKind.Disconnect:
+                    OnClientDisconnected(req.ClientId);
+                    break;
+            }
+        }
+        return applied;
+    }
+
+    /// <summary>
+    /// Drain all queued C2/C3 requests in strict FIFO order on the owning thread: broadcasts sequenced
+    /// <c>@v1</c> op/undo/redo envelopes, transmits C2 binary snapshots directly to requesting peers, and
+    /// sends human-readable rejection/conflict notices back to the originating client.
+    /// Returns the number of document-mutating transitions applied.
+    /// </summary>
+    public int DrainAll(
+        Action<string>? broadcastEnvelope,
+        Action<int, byte[]>? sendSnapshotToClient,
+        Action<int, string>? notifyClient = null)
+    {
+        int applied = 0;
+        while (_pending.TryDequeue(out QueuedRequest req))
+        {
+            switch (req.Kind)
+            {
+                case RequestKind.Op:
+                    if (req.Line is null)
+                        break;
+                    Result res = SubmitSequenced(req.ClientId, req.Line, out IReadOnlyList<string> envs);
+                    if (res == Result.Applied)
+                    {
+                        applied++;
+                        for (int i = 0; i < envs.Count; i++)
+                            broadcastEnvelope?.Invoke(envs[i]);
+                    }
+                    else if (res == Result.Locked)
+                    {
+                        notifyClient?.Invoke(req.ClientId, "editor: edit blocked — another mapper holds a lock on that brush.");
+                    }
+                    else if (res == Result.Rejected)
+                    {
+                        notifyClient?.Invoke(req.ClientId, "editor: edit rejected (invalid geometry or stale target).");
+                    }
+                    break;
+
+                case RequestKind.Undo:
+                    VmapClientUndoStatus undoStatus = UndoClient(req.ClientId, out IReadOnlyList<string> undoEnvs, out string? undoMsg);
+                    if (undoStatus == VmapClientUndoStatus.Applied)
+                    {
+                        applied++;
+                        for (int i = 0; i < undoEnvs.Count; i++)
+                            broadcastEnvelope?.Invoke(undoEnvs[i]);
+                    }
+                    else if (!string.IsNullOrEmpty(undoMsg))
+                    {
+                        notifyClient?.Invoke(req.ClientId, $"editor: {undoMsg}");
+                    }
+                    break;
+
+                case RequestKind.Redo:
+                    VmapClientUndoStatus redoStatus = RedoClient(req.ClientId, out IReadOnlyList<string> redoEnvs, out string? redoMsg);
+                    if (redoStatus == VmapClientUndoStatus.Applied)
+                    {
+                        applied++;
+                        for (int i = 0; i < redoEnvs.Count; i++)
+                            broadcastEnvelope?.Invoke(redoEnvs[i]);
+                    }
+                    else if (!string.IsNullOrEmpty(redoMsg))
+                    {
+                        notifyClient?.Invoke(req.ClientId, $"editor: {redoMsg}");
+                    }
+                    break;
+
+                case RequestKind.SyncRequest:
+                    if (sendSnapshotToClient is not null)
+                    {
+                        byte[] payload = BuildSnapshotForClient(req.ClientId);
+                        sendSnapshotToClient(req.ClientId, payload);
+                    }
+                    break;
+
+                case RequestKind.Disconnect:
+                    OnClientDisconnected(req.ClientId);
+                    break;
+            }
         }
         return applied;
     }

@@ -128,6 +128,9 @@ public static class ClientCommandRegistry
         //      server validates every op against the real geometry before applying it, and per-brush locks stop
         //      one client interfering with another's drag. ----
         "editor_op",
+        "editor_sync",
+        "editor_undo",
+        "editor_redo",
         "editor_playtest",
     };
 

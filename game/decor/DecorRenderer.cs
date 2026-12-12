@@ -140,6 +140,7 @@ public sealed partial class DecorRenderer : Node3D
     private SavedSunState? _savedSun;
     private bool _atmosphereApplied;
     private bool _solidDiagnosticBuilt;
+    private float _unlitAmbientFloor;
 
     private bool _cutawayEnabled;
     private float _cutawayYMax = 1e9f;
@@ -228,9 +229,11 @@ public sealed partial class DecorRenderer : Node3D
         bool keepCustomLights = false,
         int maxDynamicPreviewLights = DecorLightingPreviewConfig.DefaultMaxDynamicPreviewLights,
         IReadOnlySet<int>? authoredLightRoomIds = null,
-        float previewBrightnessScale = 1f)
+        float previewBrightnessScale = 1f,
+        float unlitAmbientFloor = 0f)
     {
         EnsureContainerNodes();
+        _unlitAmbientFloor = float.IsFinite(unlitAmbientFloor) && unlitAmbientFloor > 0f ? unlitAmbientFloor : 0f;
 
         if (worldEnvironment is not null || sceneSun is not null)
             BindSceneAtmosphere(worldEnvironment ?? _targetEnv, sceneSun ?? _targetSun);
@@ -673,6 +676,8 @@ public sealed partial class DecorRenderer : Node3D
 
         if (batch.IsGlass)
             mat.SetShaderParameter(EditorDecorShader.GlassAlphaParam, 0.62f);
+        else if (_unlitAmbientFloor > 0f)
+            mat.SetShaderParameter(EditorDecorShader.UnlitAmbientFloorParam, _unlitAmbientFloor);
 
         return mat;
     }
@@ -688,7 +693,7 @@ public sealed partial class DecorRenderer : Node3D
             if (surface is null || surface.PreservedCustomTexture)
                 continue;
 
-            ShaderMaterial mat = CreateSurfaceMaterial(surface, assets);
+            ShaderMaterial mat = CreateSurfaceMaterial(surface, assets, _unlitAmbientFloor);
             _resolvedSurfaceMaterials[surface.SurfaceRunId] = mat;
             _activeMaterials.Add(mat);
 
@@ -726,7 +731,8 @@ public sealed partial class DecorRenderer : Node3D
         }
     }
 
-    private static ShaderMaterial CreateSurfaceMaterial(DecorSolvedSurface surface, AssetSystem? assets)
+    private static ShaderMaterial CreateSurfaceMaterial(
+        DecorSolvedSurface surface, AssetSystem? assets, float unlitAmbientFloor = 0f)
     {
         DecorRoleMaterialSpec spec = surface.ResolvedMaterial;
         ResolveTextures(assets, spec.BaseTexture, out Texture2D? baseTex, out Texture2D? normalTex,
@@ -746,7 +752,7 @@ public sealed partial class DecorRenderer : Node3D
 
         Texture2D? blendMaskTex = CreateBlendMaskTexture(surface.BlendMaskRgba, surface.MaskRes);
 
-        return EditorDecorShader.CreateMaterial(
+        ShaderMaterial mat = EditorDecorShader.CreateMaterial(
             roleSpec: spec,
             variantGrade: DecorColorGrade.Identity,
             baseTex: baseTex,
@@ -759,6 +765,9 @@ public sealed partial class DecorRenderer : Node3D
             mode: EditorDecorShaderMode.Lit,
             useTriplanarOverlays: true,
             useWorldMask: blendMaskTex is null);
+        if (unlitAmbientFloor > 0f)
+            mat.SetShaderParameter(EditorDecorShader.UnlitAmbientFloorParam, unlitAmbientFloor);
+        return mat;
     }
 
     private static ImageTexture? CreateBlendMaskTexture(byte[]? rgba, int res)

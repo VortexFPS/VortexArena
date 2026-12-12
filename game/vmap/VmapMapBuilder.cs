@@ -60,11 +60,24 @@ public static class VmapMapBuilder
     /// When null/empty and <paramref name="cacheDir"/> is set, computed via
     /// <see cref="VmapBuildCache.ComputeDocumentHash"/>.
     /// </param>
+    /// <summary>Default hemisphere ambient emission floor used when booting an unbaked <c>.vmap</c> in normal gameplay (L1-A).</summary>
+    public const float DefaultUnbakedAmbientFloor = 0.85f;
+
+    /// <summary>
+    /// True during a <see cref="BuildMap"/> pass that is rendering an unbaked <c>.vmap</c> in normal gameplay
+    /// (no baked <c>"lightmaps"</c> blob) using the readable hemisphere-shaded ambient fallback (L1-A).
+    /// </summary>
+    public static bool UnbakedAmbientFallback { get; private set; }
+
+    /// <summary>Strength of the hemisphere-modulated ambient emission floor when <see cref="UnbakedAmbientFallback"/> is active.</summary>
+    public static float UnbakedAmbientFloor { get; set; } = DefaultUnbakedAmbientFloor;
+
     public static Node3D BuildMap(VmapDocument doc, AssetSystem assets, VmapSurfaceOptions? options = null,
         bool lit = false, string? cacheDir = null, VmapBakedCache? bakedCache = null, string? documentHash = null,
-        VmapLightmapAtlas? lightmapAtlas = null)
+        VmapLightmapAtlas? lightmapAtlas = null, bool unbakedAmbientFallback = false)
     {
         Lit = lit;
+        UnbakedAmbientFallback = !lit && unbakedAmbientFallback;
         ArgumentNullException.ThrowIfNull(doc);
         ArgumentNullException.ThrowIfNull(assets);
 
@@ -1189,7 +1202,9 @@ public static class VmapMapBuilder
 
     private static readonly Dictionary<string, Color> _albedoAverages = new(StringComparer.OrdinalIgnoreCase);
 
-    private static string ModePrefix => Lit ? (EditorLightBake.Active ? "baked:" : "lit:") : "flat:";
+    private static string ModePrefix => Lit
+        ? (EditorLightBake.Active ? "baked:" : "lit:")
+        : (UnbakedAmbientFallback ? $"fallback:{UnbakedAmbientFloor:F2}:" : "flat:");
 
     /// <summary>
     /// The material for a surface, including any layers blended over its base.
@@ -1271,7 +1286,9 @@ public static class VmapMapBuilder
                 {
                     sm.Shader = useLightmapAtlas
                         ? EditorWorldShader.LightmapAtlasOverlayInstance(layer.Blend)
-                        : EditorWorldShader.OverlayInstance(layer.Blend);
+                        : (!Lit && UnbakedAmbientFallback)
+                            ? EditorWorldShader.UnbakedFallbackOverlayInstance(layer.Blend)
+                            : EditorWorldShader.OverlayInstance(layer.Blend);
                 }
             }
             tail.NextPass = pass;
@@ -1440,6 +1457,41 @@ public static class VmapMapBuilder
             return baked;
         }
 
+        // Readable unbaked ambient/hemisphere fallback (L1-A): normal-gametype .vmap without baked lightmaps.
+        // Preserves real-time lighting on ALBEDO while supplying a directional-hemisphere ambient floor so
+        // enclosed rooms stay cleanly readable with distinct wall/floor/ceiling shading instead of crushing black.
+        if (!Lit && UnbakedAmbientFallback && !diffuse.Translucent)
+        {
+            var fb = new ShaderMaterial { Shader = EditorWorldShader.UnbakedFallbackInstance };
+            if (albedo is not null)
+                fb.SetShaderParameter(EditorWorldShader.AlbedoTexParam, albedo);
+            fb.SetShaderParameter(EditorWorldShader.AlbedoTintParam,
+                albedo is null ? new Vector3(0.55f, 0.55f, 0.58f) : Vector3.One);
+            fb.SetShaderParameter(EditorWorldShader.UvScaleParam,
+                diffuse.UvScale.X != 0f && diffuse.UvScale.Y != 0f ? diffuse.UvScale : Vector2.One);
+            fb.SetShaderParameter(EditorWorldShader.AlphaCutoffParam, diffuse.AlphaCutoff);
+            fb.SetShaderParameter(EditorWorldShader.AmbientFloorParam, Math.Clamp(UnbakedAmbientFloor, 0.15f, 1.5f));
+
+            if (diffuse.Normal is not null)
+                fb.SetShaderParameter(EditorWorldShader.NormalTexParam, diffuse.Normal);
+            fb.SetShaderParameter(EditorWorldShader.NormalStrengthParam, diffuse.Normal is not null ? 1f : 0f);
+
+            float fbEmit = SurfaceEmit(assets, shaderName);
+            if (diffuse.Glow is not null)
+            {
+                fb.SetShaderParameter(EditorWorldShader.GlowTexParam, diffuse.Glow);
+                fb.SetShaderParameter(EditorWorldShader.GlowEnergyParam, 1.1f);
+            }
+            else if (fbEmit > 0f && albedo is not null)
+            {
+                fb.SetShaderParameter(EditorWorldShader.GlowTexParam, albedo);
+                fb.SetShaderParameter(EditorWorldShader.GlowEnergyParam, Math.Clamp(fbEmit / 1000f, 0.3f, 1.5f));
+            }
+
+            EditorMaterials[key] = fb;
+            return fb;
+        }
+
         var mat = new StandardMaterial3D
         {
             ShadingMode = Lit ? BaseMaterial3D.ShadingModeEnum.PerPixel : BaseMaterial3D.ShadingModeEnum.Unshaded,
@@ -1524,7 +1576,8 @@ public static class VmapMapBuilder
     {
         ArgumentNullException.ThrowIfNull(assets);
         string raw = materialOrTexture ?? string.Empty;
-        string cacheKey = (lit ? "blklit:" : "blkflat:") + raw;
+        bool useFallback = !lit && UnbakedAmbientFallback;
+        string cacheKey = (lit ? "blklit:" : useFallback ? $"blkfb:{UnbakedAmbientFloor:F2}:" : "blkflat:") + raw;
         if (EditorMaterials.TryGetValue(cacheKey, out Material? cached) && GodotObject.IsInstanceValid(cached))
             return cached;
 
@@ -1532,6 +1585,24 @@ public static class VmapMapBuilder
         string textureName = BlockMaterialCatalog.ResolveTexture(raw);
         AssetSystem.LightmapDiffuse diffuse = assets.ResolveLightmapDiffuse(textureName);
         Texture2D? albedo = diffuse.Texture ?? assets.LoadTexture(textureName);
+
+        if (useFallback && !def.IsTranslucent && !def.IsEmissive)
+        {
+            var fb = new ShaderMaterial { Shader = EditorWorldShader.UnbakedFallbackInstance };
+            if (albedo is not null)
+                fb.SetShaderParameter(EditorWorldShader.AlbedoTexParam, albedo);
+            fb.SetShaderParameter(EditorWorldShader.AlbedoTintParam,
+                albedo is null ? new Vector3(def.R, def.G, def.B) : Vector3.One);
+            fb.SetShaderParameter(EditorWorldShader.UvScaleParam,
+                diffuse.UvScale.X != 0f && diffuse.UvScale.Y != 0f ? diffuse.UvScale : Vector2.One);
+            fb.SetShaderParameter(EditorWorldShader.AlphaCutoffParam, diffuse.AlphaCutoff);
+            fb.SetShaderParameter(EditorWorldShader.AmbientFloorParam, Math.Clamp(UnbakedAmbientFloor, 0.15f, 1.5f));
+            if (diffuse.Normal is not null)
+                fb.SetShaderParameter(EditorWorldShader.NormalTexParam, diffuse.Normal);
+            fb.SetShaderParameter(EditorWorldShader.NormalStrengthParam, diffuse.Normal is not null ? 1f : 0f);
+            EditorMaterials[cacheKey] = fb;
+            return fb;
+        }
 
         var mat = new StandardMaterial3D
         {

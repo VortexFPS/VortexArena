@@ -397,7 +397,14 @@ public sealed class ServerNet : IDisposable
         // is off (the stock default) — the sim then reads the global cvars exactly as before.
         _presetProvider = ResolvePresetVector;
         MovementParameters.PresetProvider = _presetProvider;
+
+        // C2/C3 co-editing: map each Player to its stable peer NetId so snapshots, personal undo stacks, and
+        // conflict notices route to the exact peer.
+        _editorClientIdResolver = NetIdFor;
+        _world.Commands.EditorClientIdResolver = _editorClientIdResolver;
     }
+
+    private readonly System.Func<Player, int> _editorClientIdResolver;
 
     // --- per-player preset physics (T54): the provider + a per-sim-tick resolve cache ---
     private readonly System.Func<Entity, float[]?> _presetProvider;
@@ -1418,6 +1425,8 @@ public sealed class ServerNet : IDisposable
         _mods?.PeerDisconnected(peerId);
         if (_peers.Remove(peerId, out PeerState? st) && st.Player is not null)
         {
+            if (st.NetId != 0)
+                _world.Commands.EditorOps?.EnqueueDisconnect(st.NetId);
             _byPlayer.Remove(st.Player);
             _antilag.Remove(st.Player);
             _lastSnapOrigin.Remove(st.Player);
@@ -1657,6 +1666,57 @@ public sealed class ServerNet : IDisposable
     /// inside the 65535 the length field can express.
     /// </summary>
     private const int EditorOpChunkChars = 8192;
+
+    /// <summary>Bytes per <see cref="NetControl.EditorSnapshot"/> binary chunk (well under 65535 ushort length).</summary>
+    private const int EditorSnapshotChunkBytes = 16384;
+
+    /// <summary>
+    /// Send a C2 authoritative compressed <c>VmapDocument</c> snapshot directly to one accepted co-editing
+    /// client over the reliable channel in ordered binary chunks.
+    /// </summary>
+    public void SendEditorSnapshot(int clientNetId, ReadOnlySpan<byte> payload)
+    {
+        if (clientNetId <= 0 || payload.IsEmpty)
+            return;
+
+        PeerState? target = null;
+        foreach (PeerState st in _peers.Values)
+        {
+            if (st.Accepted && !st.IsLocalHost && st.NetId == clientNetId)
+            {
+                target = st;
+                break;
+            }
+        }
+        if (target is null)
+            return;
+
+        for (int at = 0; at < payload.Length; at += EditorSnapshotChunkBytes)
+        {
+            int len = Math.Min(EditorSnapshotChunkBytes, payload.Length - at);
+            _scratchWriter.Reset();
+            _scratchWriter.WriteByte((byte)NetControl.EditorSnapshot);
+            _scratchWriter.WriteByte(at + len < payload.Length ? (byte)1 : (byte)0);
+            _scratchWriter.WriteUShort(len);
+            _scratchWriter.WriteBytes(payload.Slice(at, len));
+            SendPacket(target.PeerId, _scratchWriter.WrittenSpan, reliable: true);
+        }
+    }
+
+    /// <summary>Send a single-peer co-editing status or conflict notice (backlog C3) via <c>svc_print</c>.</summary>
+    public void SendEditorNotice(int clientNetId, string text)
+    {
+        if (clientNetId <= 0 || string.IsNullOrEmpty(text))
+            return;
+        foreach (PeerState st in _peers.Values)
+        {
+            if (st.Accepted && st.NetId == clientNetId)
+            {
+                SendPrint(st.PeerId, text);
+                return;
+            }
+        }
+    }
 
     // =============================================================================================
     // [T46] chat delivery — per-player sprint + team/private routing with ignore filtering. The chat engine
@@ -4884,6 +4944,8 @@ public sealed class ServerNet : IDisposable
         // rebuild that a disposed lane cancels on the spot.
         if (ReferenceEquals(_world.Commands.MasterCatalogRefreshHandler, _catalogRefreshHook))
             _world.Commands.MasterCatalogRefreshHandler = null;
+        if (ReferenceEquals(_world.Commands.EditorClientIdResolver, _editorClientIdResolver))
+            _world.Commands.EditorClientIdResolver = null;
         Menu.MenuState.ContentRescanned -= OnContentRescanned;
         // DS-7 first: it joins its in-flight announce (bounded wait) while the transport is still alive, so a
         // map change that tears this down mid-announce does not race the socket out from under the worker.

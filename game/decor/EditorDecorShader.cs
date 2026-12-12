@@ -85,6 +85,7 @@ public static class EditorDecorShader
     public static readonly StringName NormalStrengthParam = "normal_strength";
     public static readonly StringName GlowTexParam = "glow_tex";
     public static readonly StringName GlowEnergyParam = "glow_energy";
+    public static readonly StringName UnlitAmbientFloorParam = "unlit_ambient_floor";
 
     // ---- Blend mask & triplanar parameters ---------------------------------------------------
 
@@ -466,7 +467,14 @@ public static class EditorDecorShader
         NORMAL_MAP_DEPTH = normal_strength;
     }
     vec3 glow = overlay_mode == 0 ? texture(glow_tex, base_uv).rgb * glow_energy : vec3(0.0);
-    EMISSION = glow + diag_emission;
+    vec3 unlit_fill = vec3(0.0);
+    if (unlit_ambient_floor > 0.0 && overlay_mode == 0) {
+        vec3 wn = normalize(v_world_normal);
+        float hemi = mix(0.76, 1.05, clamp(wn.y * 0.5 + 0.5, 0.0, 1.0));
+        float key_fill = 0.86 + 0.18 * clamp(dot(wn, normalize(vec3(0.42, 0.78, 0.46))), -1.0, 1.0);
+        unlit_fill = final_albedo * clamp(unlit_ambient_floor, 0.0, 1.5) * hemi * key_fill;
+    }
+    EMISSION = unlit_fill + glow + diag_emission;
 }
 ";
 
@@ -487,7 +495,14 @@ public static class EditorDecorShader
         NORMAL_MAP_DEPTH = normal_strength;
     }
     vec3 glow = overlay_mode == 0 ? texture(glow_tex, base_uv).rgb * glow_energy : vec3(0.0);
-    EMISSION = glow + diag_emission;
+    vec3 unlit_fill = vec3(0.0);
+    if (unlit_ambient_floor > 0.0 && overlay_mode == 0) {
+        vec3 wn = normalize(v_world_normal);
+        float hemi = mix(0.76, 1.05, clamp(wn.y * 0.5 + 0.5, 0.0, 1.0));
+        float key_fill = 0.86 + 0.18 * clamp(dot(wn, normalize(vec3(0.42, 0.78, 0.46))), -1.0, 1.0);
+        unlit_fill = final_albedo * clamp(unlit_ambient_floor, 0.0, 1.5) * hemi * key_fill;
+    }
+    EMISSION = unlit_fill + glow + diag_emission;
 }
 ";
 
@@ -586,6 +601,7 @@ uniform sampler2D normal_tex : hint_normal;
 uniform float normal_strength = 0.0;
 uniform sampler2D glow_tex : source_color, hint_default_black;
 uniform float glow_energy = 0.0;
+uniform float unlit_ambient_floor = 0.0;
 
 // 4-channel linear RGBA weathering/overgrowth blend mask (R=Dirt/Grime, G=Wear/Rust, B=Damp/Frost, A=Moss/Vines)
 uniform sampler2D blend_mask_tex : hint_default_black, filter_linear, repeat_disable;

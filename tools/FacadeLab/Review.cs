@@ -2,7 +2,7 @@ namespace FacadeLab;
 
 // Offline clay study. Project the same compiled static faces, patches and shared
 // solved kit in all three arms. Keep a depth buffer before adding the wall layer.
-sealed class Review
+sealed partial class Review
 {
     public const int Width = 800, Height = 450;
     const int Pixels = Width * Height;

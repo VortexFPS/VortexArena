@@ -10,8 +10,9 @@ static class JoinStudy
     static readonly string[] Arms = ["previous","tide","basalt","porcelain"];
     static readonly JsonSerializerOptions Options = new() { IncludeFields = true, WriteIndented = true };
 
-    public static void Run(BspData bsp, string name, string dir)
+    public static void Run(BspData bsp, string name, string dir, string? bspHash = null)
     {
+        bool tour = bspHash != null;
         Directory.CreateDirectory(dir);
         foreach (var file in Directory.GetFiles("tools/FacadeLab/Capture"))
             File.Copy(file, Path.Combine(dir, Path.GetFileName(file)), true);
@@ -35,7 +36,7 @@ static class JoinStudy
         var oldSkip = new HashSet<int>();
         var risers = new HashSet<int>();
         var oldFlights = FlightFit.Read(inventory,risers);
-        var old = Contours.Read(bsp,inventory,oldSkip,risers);
+        var old = tour ? [] : Contours.Read(bsp,inventory,oldSkip,risers);
         var sw = Stopwatch.StartNew();
         var skip = new HashSet<int>();
         var flights = StairGuide.Read(bsp,inventory);
@@ -62,8 +63,9 @@ static class JoinStudy
         AddCorners(plan,views,traces);
         var shots = new List<object>();
         var log = new List<object>();
+        var styles = new List<object>();
         var limited = new HashSet<int>();
-        foreach (string arm in Arms)
+        foreach (string arm in Arms.Skip(tour ? 1 : 0))
         {
             sw.Restart();
             DecorMeshData mesh;
@@ -77,7 +79,7 @@ static class JoinStudy
             }
             else
             {
-                var casing = new Casing(plan,arm);
+                var casing = new Casing(plan,arm,simplify: tour);
                 casing.Build();
                 checks = casing.Checked;
                 caps = casing.Caps;
@@ -97,6 +99,8 @@ static class JoinStudy
             }
             using var src = File.OpenRead(file);
             string digest = Convert.ToHexString(SHA256.HashData(src)).ToLowerInvariant();
+            styles.Add(new { name = arm, digest, vertices = mesh.VertexCount, walls = mesh.TriangleCount,
+                floors = paving.TriangleCount, checks, caps, wallMs, floorMs });
             log.Add(new { arm, digest, walls = mesh.TriangleCount, floors = paving.TriangleCount,
                 checks, caps, wallMs, floorMs });
             foreach (var view in views)
@@ -109,6 +113,10 @@ static class JoinStudy
         }
         Checks.Require(hash == Checks.CollisionHash(VmapCollisionBuilder.BuildStaticWorld(doc)), "changed collision");
         File.WriteAllText(Path.Combine(dir,"study.json"),JsonSerializer.Serialize(new { shots },Options));
+        if (tour)
+        {
+            File.WriteAllText(Path.Combine(dir,"tour.json"),JsonSerializer.Serialize(new { name, bspHash, styles },Options));
+        }
         int partial = plan.Joints.Count(j => j.Top ? j.From.At.Foot != j.To.At.Foot : j.From.At.Head != j.To.At.Head);
         var fitted = plan.Spans.Where(p => p.Fitted).Select(p => new { p.Run.Wall, p.Run.Nodes });
         File.WriteAllText(Path.Combine(dir,"joins.json"),JsonSerializer.Serialize(new { name, seed = 47, hash,

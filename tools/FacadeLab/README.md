@@ -1,5 +1,7 @@
 # The tide observatory
 
+**[Motion checks and playable tour](MOTION.md)** covers the lighter trim mesh, 13 short camera paths and the optional Debug build. Try Tide, Basalt, Porcelain and the stock map in one client. Ordinary game builds do not include the tour.
+
 **[Stairs and corners](JOINS.md) extends the isolated skin experiment to eight maps.** It checks both sides of each connected trim edge, follows a flight through changes of ceiling height and compares three finishes with the previous stone study and the tested solver.
 
 **See [Following the climb](SECTIONS.md) for the second experiment.** It replaces isolated modules with recessed elevations, carries trim up stairs and compares individual paving stones with industrial plates in a standalone Godot viewer. The original layout experiment below remains reproducible without Godot.

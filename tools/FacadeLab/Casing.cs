@@ -2,10 +2,29 @@ namespace FacadeLab;
 
 // Material-independent construction. The two strips share a flush perimeter
 // with the field, so a height mismatch never needs a box over the opening.
-sealed class Casing(JoinPlan plan, string style)
+sealed class Casing(JoinPlan plan, string style, bool simplify = false)
 {
     readonly record struct Point(Vector3 P, Vector4 Tint);
     readonly record struct Moulding(float Height, float Depth, Vector4 Tint);
+    readonly record struct VertexKey(Vector3 Position, Vector3 Normal, Vector4 Tint, Vector2 Uv);
+    readonly Dictionary<VertexKey,int>? vertices = simplify ? new() : null;
+
+    // Extend a strip only by a forward translation of its whole cross-section.
+    // A taper, change of direction, return, or paint break ends the strip.
+    readonly record struct Face(Vector3 A, Vector3 B, Vector3 C, Vector3 D, Vector4 Tint,
+        bool CheckStart = false, bool CheckEnd = false)
+    {
+        public bool CanExtend(Face next)
+        {
+            if (CheckEnd || next.CheckStart || Tint != next.Tint || B != next.A || C != next.D)
+                return false;
+            Vector3 along = B-A, step = next.B-B;
+            return along == C-D && step == next.C-C && D-A == C-B && C-B == next.C-next.B &&
+                Vector3.Dot(along,step) > 0 && Vector3.Cross(along,step) == Vector3.Zero &&
+                Vector3.Cross(along,D-A).LengthSquared() >= 1e-11f &&
+                Vector3.Cross(step,D-A).LengthSquared() >= 1e-11f;
+        }
+    }
 
     static Vector4 Paint(int rgb, float emission = 0) =>
         new((rgb >> 16) / 255f, ((rgb >> 8) & 255) / 255f, (rgb & 255) / 255f, emission);
@@ -40,6 +59,7 @@ sealed class Casing(JoinPlan plan, string style)
         var hi = Band(true);
         foreach (var span in plan.Spans)
         {
+            vertices?.Clear(); // independent runs and returns keep their own vertices
             var run = span.Run;
             var nodes = run.Nodes;
             var first = nodes[0];
@@ -121,6 +141,7 @@ sealed class Casing(JoinPlan plan, string style)
             float Near(float x) => supports.Min(p => Math.Abs(p-x));
             int segment = 1;
             Point[]? prev = null;
+            Face?[]? pending = null;
             float prevX = first.X;
             foreach (float x in joints)
             {
@@ -192,6 +213,7 @@ sealed class Casing(JoinPlan plan, string style)
                 var current = ring.ToArray();
                 if (prev != null)
                 {
+                    if (vertices != null) pending ??= new Face?[current.Length];
                     float mid = (prevX+x)*.5f;
                     float space = Near(mid);
                     bool lamp = lights.Any(c => Math.Abs(mid-c) < 10);
@@ -206,26 +228,40 @@ sealed class Casing(JoinPlan plan, string style)
                             else if (space <= 13) tint = highlight;
                         }
                         else if (lamp && (k == 3 || k == current.Length-3)) tint = light;
-                        int start = Mesh.Indices.Count;
-                        Quad(prev[k-1].P,current[k-1].P,current[k].P,prev[k].P,tint);
-                        // Check the emitted triangles too. A matching pair of planned
-                        // profiles could still lose a triangle to a degenerate quad.
                         bool Linked(JoinPlan.End e) => (k < lo.Length && e.Lower != null) ||
                             (k > current.Length-hi.Length && e.Upper != null);
-                        if (prevX == first.X && Linked(span.Start))
-                            CheckEdge(start,prev[k-1].P,prev[k].P);
-                        if (end != null && Linked(span.Finish))
-                            CheckEdge(start,current[k].P,current[k-1].P);
+                        var face = new Face(prev[k-1].P,current[k-1].P,current[k].P,prev[k].P,tint,
+                            prevX == first.X && Linked(span.Start),end != null && Linked(span.Finish));
+                        if (pending == null) { Emit(face); continue; }
+                        if (pending[k] is Face prior)
+                        {
+                            if (prior.CanExtend(face))
+                                face = prior with { B = face.B, C = face.C, CheckEnd = face.CheckEnd };
+                            else Emit(prior);
+                        }
+                        pending[k] = face;
                     }
                 }
                 prevX = x;
                 prev = current;
             }
+            if (pending != null)
+                foreach (var face in pending)
+                    if (face.HasValue) Emit(face.Value);
         }
         Checks.Require(connected.Count == 0 && Checked == plan.Joints.Count, "unpaired trim");
         Checks.Require(Edges == Checked * 2 * (lo.Length-1), "missing trim edges");
         Mesh.RecalculateBounds();
         Checks.Require(Mesh.ValidateGeometry(out var reason), "casing " + reason);
+    }
+
+    void Emit(Face face)
+    {
+        // Verify actual directed edges after merging and degenerate culling.
+        int start = Mesh.Indices.Count;
+        Quad(face.A, face.B, face.C, face.D, face.Tint);
+        if (face.CheckStart) CheckEdge(start,face.A,face.D);
+        if (face.CheckEnd) CheckEdge(start,face.C,face.B);
     }
 
     void CheckEdge(int start, Vector3 a, Vector3 b)
@@ -250,11 +286,22 @@ sealed class Casing(JoinPlan plan, string style)
             n = Vector3.Normalize(n);
             void Vertex(Vector3 v)
             {
+                var uv = new Vector2(v.X+v.Y,v.Z);
+                if (vertices != null)
+                {
+                    var key = new VertexKey(v,n,tint,uv);
+                    if (vertices.TryGetValue(key,out int index))
+                    {
+                        Mesh.Indices.Add(index);
+                        return;
+                    }
+                    vertices.Add(key,Mesh.VertexCount);
+                }
                 Mesh.Indices.Add(Mesh.VertexCount);
                 Mesh.Vertices.Add(v);
                 Mesh.Normals.Add(n);
                 Mesh.Colors.Add(tint);
-                Mesh.Uvs.Add(new(v.X+v.Y,v.Z));
+                Mesh.Uvs.Add(uv);
             }
             Vertex(p);
             Vertex(r);
@@ -262,5 +309,65 @@ sealed class Casing(JoinPlan plan, string style)
         }
         Triangle(a,b,c);
         Triangle(a,c,d);
+    }
+
+    public static void TestSimplification()
+    {
+        Vector3 u = Vector3.UnitX, v = Vector3.UnitZ;
+        var a = new Face(Vector3.Zero,u,u+v,v,Gap);
+        var b = new Face(u,3*u,3*u+v,u+v,Gap);
+        Checks.Require(a.CanExtend(b) && !a.CanExtend(b with { Tint = Vector4.One }) &&
+            !a.CanExtend(b with { B = b.B+Vector3.UnitY, C = b.C+Vector3.UnitY }) &&
+            !a.CanExtend(b with { C = b.C+v }) && !a.CanExtend(b with { CheckStart = true }) &&
+            !a.CanExtend(b with { B = a.A, C = a.D }), "unsafe strip extension");
+
+        var run = new Elevation(new(65536,0,0), [new(-512,0,160),new(-384,0,160),new(0,0,160)]);
+        var turn = new Elevation(new(0,-65536,0), [new(0,0,160),new(128,64,160)]);
+        var plan = new JoinPlan([run,turn], [], [], null);
+        foreach (string style in new[] { "tide", "basalt", "porcelain" })
+        {
+            var original = new Casing(plan,style);
+            var compact = new Casing(plan,style,true);
+            original.Build();
+            compact.Build();
+            var raw = original.Mesh;
+            var mesh = compact.Mesh;
+            Checks.Require(mesh.TriangleCount < raw.TriangleCount && mesh.VertexCount < mesh.Indices.Count &&
+                mesh.BoundsMin == raw.BoundsMin && mesh.BoundsMax == raw.BoundsMax &&
+                compact.Edges == 28 && compact.Caps == original.Caps, "casing reduction or corner mismatch");
+            for (int i = 0; i < mesh.VertexCount; i++)
+            {
+                var p = mesh.Vertices[i];
+                Checks.Require(mesh.Uvs[i] == new Vector2(p.X+p.Y,p.Z), "casing UV drift");
+            }
+            var areas = Areas(raw);
+            var reduced = Areas(mesh);
+            Checks.Require(areas.Count == reduced.Count && areas.All(pair =>
+                Math.Abs(reduced.GetValueOrDefault(pair.Key)-pair.Value) <= pair.Value*1e-5),
+                "casing paint coverage changed");
+        }
+
+        // Even coincident endpoints of independent, inactive returns remain separate.
+        var shortRun = new Elevation(run.Wall,[new(-8,0,16),new(0,0,16)]);
+        var adjacent = new Elevation(run.Wall,[new(0,0,16),new(8,0,16)]);
+        var returns = new Casing(new JoinPlan([shortRun,adjacent],[],[],null),"tide",true);
+        returns.Build();
+        Checks.Require(returns.Mesh.VertexCount == 8, "welded independent returns");
+
+        static Dictionary<Vector4,double> Areas(DecorMeshData mesh)
+        {
+            Dictionary<Vector4,double> areas = [];
+            for (int i = 0; i < mesh.Indices.Count; i += 3)
+            {
+                int j = mesh.Indices[i], k = mesh.Indices[i+1], l = mesh.Indices[i+2];
+                Vector4 color = mesh.Colors[j];
+                Vector3 n = Vector3.Cross(mesh.Vertices[l]-mesh.Vertices[j],mesh.Vertices[k]-mesh.Vertices[j]);
+                Checks.Require(mesh.Colors[k] == color && mesh.Colors[l] == color &&
+                    mesh.Normals[k] == mesh.Normals[j] && mesh.Normals[l] == mesh.Normals[j] &&
+                    Vector3.Dot(Vector3.Normalize(n),mesh.Normals[j]) > .99999f, "blended paint or crease");
+                areas[color] = areas.GetValueOrDefault(color) + .5 * n.Length();
+            }
+            return areas;
+        }
     }
 }

@@ -4,6 +4,7 @@
     <TargetFramework>$(VortexArenaTfm)</TargetFramework>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Remove="Play/**/*.cs" />
     <ProjectReference Include="../../src/VortexArena.Decor/VortexArena.Decor.csproj" />
   </ItemGroup>
 </Project>

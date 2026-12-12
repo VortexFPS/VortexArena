@@ -14,7 +14,9 @@ static class Program
 {
     static readonly string[] Maps = ["fuse", "finalrage", "catharsis", "runningman"];
 
-    static BspData Load(string folder, string name)
+    static BspData Load(string folder, string name) => Load(folder, name, out _);
+
+    static BspData Load(string folder, string name, out string bspHash)
     {
         using var manifest = JsonDocument.Parse(File.ReadAllText("data/maps.lock.json"));
         string? expected = manifest.RootElement.GetProperty("packs").GetProperty(name).GetProperty("sha256").GetString();
@@ -27,6 +29,7 @@ static class Program
         using var stream = entry.Open();
         byte[] bytes = new byte[entry.Length];
         stream.ReadExactly(bytes);
+        bspHash = Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
         return BspReader.Read(bytes);
     }
 
@@ -35,11 +38,14 @@ static class Program
         Checks.SelfTest();
         Contours.Test();
         JoinPlan.Test();
-        if (args.Length == 4 && args[0] is "--joins" or "--audit" or "--preview" &&
+        Casing.TestSimplification();
+        if (args.Length == 4 && args[0] is "--joins" or "--audit" or "--preview" or "--tour" or "--motion" &&
             (Maps.Contains(args[3]) || args[3] is "afterslime" or "atelier" or "stormkeep" or "solarium"))
         {
-            var bsp = Load(args[1], args[3]);
-            if (args[0] == "--joins") JoinStudy.Run(bsp, args[3], args[2]);
+            var bsp = Load(args[1], args[3], out string bspHash);
+            if (args[0] == "--tour") JoinStudy.Run(bsp, args[3], args[2], bspHash);
+            else if (args[0] == "--motion") Motion.Run(bsp, args[3], args[2]);
+            else if (args[0] == "--joins") JoinStudy.Run(bsp, args[3], args[2]);
             else JoinStudy.Audit(bsp, args[3], args[2], args[0] == "--preview");
             return;
         }

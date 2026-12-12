@@ -1,6 +1,8 @@
 # Lighting editable maps
 
-**Use a compiler bake for a q3map2 result.** On the five controlled scenes, the saved atlas reproduced q3map2's RGB within one 8-bit level at every matched position. That measures storage and reprojection. The independent direct preview missed bounce and some shadow edges. On Runningman its mean absolute error reached 78.86 levels. Neither measurement establishes whole-map or rendered-frame parity.
+**Compatibility mode uses q3map2 itself.** The offline tool runs the compiler on a source map or imports a finished Quake 3 binary space partition (BSP) map with its lighting pages. The editor and game draw that compiled world through the regular BSP renderer. The editable document still owns collision, entities and edits.
+
+Eleven fresh compiler comparisons and four pinned release imports matched the complete reference BSP byte for byte. The decoded lighting also matched. The gate checks all samples, including direction maps, vertex lighting, lightmap coordinates and model probes. The tests establish exact agreement for those inputs and settings. They cannot establish universal equivalence for every compiler revision, map or renderer.
 
 **Enhanced** traces visibility, contact occlusion and one diffuse bounce on the CPU, then adds a limited number of live lights with raster shadows. The map chooses the path. Existing maps without a setting retain their original lighting.
 
@@ -8,9 +10,9 @@
 
 At decoration revision `f73636d4e4243068e9cc3a10b1928350b5675f1f`, the editor could bake vertex lighting or a brush atlas, while the normal editable-map match built the world in flat mode. Decor used small fixture masks, an ambient term and unshadowed preview lights. The map compiler, editor and decor had different exposure and cache assumptions. See the [original gap review](../planning/editor-lighting-q3map2-gaps.md) and [editor implementation notes](../planning/lighting-implementation-2026-08-05.md).
 
-The new paths share a saved worldspawn field, the editor and runtime brush atlas reader and versioned caches. Enhanced decoration evaluates the same lighting after the solver's fairness pass in the editor, the headless tool and a match. Ordinary compiled BSP matches retain their existing renderer.
+The two paths share an undoable worldspawn field and a versioned cache. Only Enhanced uses the native brush atlas. Enhanced decoration evaluates the same lighting after the solver's fairness pass in the editor, the headless tool and a match. Both BSP and compatibility maps honor the compiled grid spacing, including the 90% scale used on Catharsis.
 
-The game defaults to DarkPlaces display-space arithmetic. Editable brush atlases store normalized linear values. The base and blend shaders restore display values for the texture and the lightmap before multiplying by the game's 2× lightmap scale and adding glow. With `r_darkplaces_colour 0` the product stays linear in Forward+. Authored decorative skins and foliage convert their linear light and albedo for a display-valued frame buffer after weathering and contact shading. They use a separate theme response without the brush multiplier. The standalone preview uses linear rendering and the game applies additional scene effects.
+The game defaults to DarkPlaces display-space arithmetic. Enhanced brush atlases store normalized linear values. The base and blend shaders restore display values for the texture and the lightmap before multiplying by the game's 2× lightmap scale and adding glow. With `r_darkplaces_colour 0` the product stays linear in Forward+. Authored decorative skins and foliage convert their linear light and albedo for a display-valued frame buffer after weathering and contact shading. They use a separate theme response without the brush multiplier. The standalone preview uses linear rendering and the game applies additional scene effects.
 
 ## Select and save
 
@@ -18,49 +20,66 @@ In **F8 → Style → Map lighting**, choose **Original**, **q3map2** or **Enhan
 
 | Command | Effect |
 |---|---|
-| `editor_lighting q3map2 8` | Load a matching compiler projection or use the direct preview. |
+| `editor_lighting q3map2 8` | Load a matching compiler bake. An unfinished map stays editable with a warning. |
 | `editor_lighting enhanced 24 8 6 2` | Use 24 Quake units between brush samples, eight secondary rays per sample, up to six local lights and two local shadow maps. |
 | `editor_lighting enhanced 32 0 0 0` | Keep traced direct visibility. Disable the diffuse gather, contact rays and live local lights. |
 | `editor_lighting legacy` | Restore original behavior. |
-| `editor_rebake` | Request a fresh native preview. The game never launches an external compiler. |
+| `editor_rebake` | Reload the compatibility cache or recompute the Enhanced preview. Only the offline tool launches q3map2. |
 
-Spacing accepts 4–128 units. Each brush chart has 4–256 samples per axis, including endpoints. The decor masks use their own grid. Enhanced accepts 0–32 secondary rays, 0–24 local lights and 0–8 local shadows, capped by the light count. Lower the ray count to reduce solve time. Lower the light and shadow counts to reduce rendering work. A theme sun is additional and needs a nonzero shadow budget for its live direct light. With zero shadows, indirect sunlight can still be gathered. Only the map author changes these settings.
+Spacing accepts 4–128 units. Each Enhanced brush chart has 4–256 samples per axis, including endpoints. The decor masks use their own grid. Enhanced accepts 0–32 secondary rays, 0–24 local lights and 0–8 local shadows, capped by the light count. Lower the ray count to reduce solve time. Lower the light and shadow counts to reduce rendering work. A theme sun is additional and needs a nonzero shadow budget for its live direct light. With zero shadows, indirect sunlight can still be gathered. Only the map author changes these settings.
 
-Save after the editor reports a finished atlas to retain the brush bake. Saving during a solve keeps the setting but cannot publish the unfinished result. Use an explicit `.vmap` path in a match, since a bare name can prefer the installed BSP. Distribute the map and its adjacent `.vmap.cache/baked.vcache` together. Use the offline workflow again after changing the source map or compiler assets.
+Save the edited document and run `vx light` on that file. Open the new output package, since the source fingerprint belongs to the new bake. Hide, isolate, region and tool-brush views use the editable mesh. Clear those filters to see the complete compiled mesh. A match rejects a missing or stale compiler bake. Generated decoration requires Enhanced or Original lighting. A q3map2 bake cannot include generated meshes the compiler has never seen.
+
+For Enhanced, save after the editor reports a finished atlas to retain the brush bake. Saving during a solve keeps the setting but cannot publish the unfinished result. Use an explicit `.vmap` path in a match, since a bare name can prefer the installed BSP. Distribute the map and its adjacent `.vmap.cache/baked.vcache` together. Use the offline workflow again after changing the source map or compiler assets.
 
 ## Compile and compare
 
-The reference is NetRadiant q3map2 `2.5.17n-git-c00084bc`, revision [c00084bc741a16438e9257dc5a64da989085532f](https://gitlab.com/xonotic/netradiant/-/commit/c00084bc741a16438e9257dc5a64da989085532f). The native implementation follows [CreateEntityLights and LightContributionToSample](https://gitlab.com/xonotic/netradiant/-/blob/c00084bc741a16438e9257dc5a64da989085532f/tools/quake3/q3map2/light.c) and the [Xonotic game profile](https://gitlab.com/xonotic/netradiant/-/blob/c00084bc741a16438e9257dc5a64da989085532f/tools/quake3/q3map2/game_xonotic.h). I built the unmodified source on Linux with GCC, using the lighting sources listed in NetRadiant’s `tools/quake3/CMakeLists.txt` and the version string above. The executable had SHA-256 `afd85ed5a681bf6fd4bd893962bc33dcdc7c3b66361ce6b082ba2339dd3886e6`. Toolchain changes can change the binary hash. The compiler is an external authoring tool and is not bundled.
+The reference is NetRadiant q3map2 `2.5.17n-git-c00084bc`, revision [c00084bc741a16438e9257dc5a64da989085532f](https://gitlab.com/xonotic/netradiant/-/commit/c00084bc741a16438e9257dc5a64da989085532f). The Enhanced direct solver draws on [CreateEntityLights and LightContributionToSample](https://gitlab.com/xonotic/netradiant/-/blob/c00084bc741a16438e9257dc5a64da989085532f/tools/quake3/q3map2/light.c) and the [Xonotic game profile](https://gitlab.com/xonotic/netradiant/-/blob/c00084bc741a16438e9257dc5a64da989085532f/tools/quake3/q3map2/game_xonotic.h). I built the unmodified source on Linux with GCC, using the lighting sources listed in NetRadiant’s `tools/quake3/CMakeLists.txt` and the version string above. The executable had SHA-256 `afd85ed5a681bf6fd4bd893962bc33dcdc7c3b66361ce6b082ba2339dd3886e6`. Toolchain changes can change the binary hash. The compiler is an external authoring tool and is not bundled.
 
-From the repository root, set `Q3MAP2` to the executable built from that revision. Use trusted source maps and a game root containing `data/` with the source shaders and textures.
+### Run the reference comparison
+
+Use a trusted q3map2 executable. The second command also checks the four packs from `data/maps.lock.json` and requires ImageMagick’s `convert`.
 
 ```sh
 python3 tools/q3map2-bake.py "$Q3MAP2" --check
-python3 tools/q3map2-bake.py "$Q3MAP2" "$SOURCE_MAP" "$OUTPUT_VMAP" \
-    --base "$GAME_ROOT" --spacing 8 --bounce 2
+python3 tools/q3map2-bake.py "$Q3MAP2" --check --check-packs
+./vx light "$SOURCE_MAP" "$OUTPUT_VMAP" "q3map2 8" \
+    --compiler "$Q3MAP2" --base "$GAME_ROOT" --bounce 2
 ```
 
-The wrapper stages a copy in a temporary game directory, runs BSP construction with `-meta -samplesize 8`, visibility, then `-light -deluxe -patchshadows` with the specified bounce count. It uses `-game xonotic -threads 1 -fs_nohomepath -fs_nomagicpath`. It rejects leaks and compiler failures. With `--check` it creates five sealed rooms with a constant grey texture, uses zero bounces except on the last scene, and checks coverage and errors. For a precompiled matching BSP with internal pages, use `./vx light "$SOURCE_MAP" "$OUTPUT_VMAP" "q3map2 8" --compiled "$BSP"`. Without `--compiled`, the command produces the native approximation.
+The input can be an original `.map` or edited `.vmap`. Start with the original map when available. The command passes the original source bytes to the compiler unchanged. Inspect the exact compiler input after editing with `./vx light --export-map edited.vmap new.map`. The conversion rejects block and blended geometry. An import from a finished BSP cannot reconstruct compiler-stripped authoring data.
 
-### What the numbers measure
+For compatibility imports from a source map, `vx light` retains the original plane points and texture definitions on the text map’s face records. The optional `classic` and `brushDef` suffixes contain three points and two triples of texture settings. When only the lights change, the compiler can reuse these inputs, including the original texel scale for a texture of any size. A changed plane or projection cannot reuse its old definition. Older readers ignore these suffixes and drop them on save.
 
-Each editable brush chart supplies world-space sample positions, called luxels. A short ray perpendicular to the plane must find a compiled flat or mesh triangle within 0.125 units and with absolute normal agreement of at least 0.995. The importer interpolates triangle lightmap coordinates, bilinearly samples the RGB page at texel centers and converts sRGB to linear. It also reads direction pages where present. The reader and the measurement share this projection. The native solver calculates direct light independently using the same world positions. The stored comparison reloads the serialized atlas, decodes the square-root encoding and compares in 8-bit sRGB. Mean absolute error (MAE) and maximum error are over all matched red, green and blue channels, with no tolerance removed.
+When a map needs new or edited brush projections, the exporter uses brush primitives throughout and the editor's current coordinates. An older import or an edit that converts a classic map to brush primitives can inherit the editor’s 64 × 64 fallback for missing texture dimensions. Check diffuse mapping after those conversions. Curved surfaces export as Bézier patches (`patchDef2`).
 
-| Scene | Matched / chart luxels | Native MAE | Native max | Stored MAE | Stored max |
+The tool stages source in a fresh directory, runs `-bsp -meta -samplesize 8`, then `-vis`, then `-light -deluxe -patchshadows -bounce 2`. It uses `-game xonotic -threads 1 -fs_nohomepath -fs_nomagicpath`. Supply the game root containing `data/` for the correct shaders, textures and models. The tool rejects leaks, compiler failures and incomplete pages. Files cannot nominate or execute a compiler during play. For different flags or an existing production build, import the finished BSP and its pages.
+
+For each fixture the test executes the real compiler separately from the production command. Both runs use the same source, material and profile in distinct staging directories. The Python reader compares all 17 BSP sections and then the entire file, including header, directory and padding. This compiler records the lighting flags in the entity data and omits the temporary search paths. The results include SHA-256 hashes of both files. A second comparison uses `./vx light --extract out.vmap NEW_DIRECTORY` to check the **decoded** page bytes, model grid and per-vertex lightmap coordinates and colors. A single differing byte, missing page or empty result fails. Each release import checks both the complete BSP and the external light and direction pages.
+
+| Scene | Faces | Vertices | Light and direction bytes | Grid bytes | Differing bytes |
 |---|---:|---:|---:|---:|---:|
-| Point | 5,478 / 13,300 | 0 | 0 | 0.06462 | 1 |
-| Two colored lights and angle scaling | 5,478 / 13,300 | 0 | 0 | 0.07205 | 1 |
-| Targeted spotlight | 5,478 / 13,300 | 0.04874 | 13 | 0.01406 | 1 |
-| Solid blocker | 6,302 / 14,124 | 0.21882 | 99 | 0.02475 | 1 |
-| Same blocker, two bounces | 6,302 / 14,124 | 14.50175 | 107 | 0.11060 | 1 |
-| Runningman release, external pages | 461,059 / 680,846 | 78.86378 | 255 | 0.23518 | 1 |
-| Fuse release, external pages | 823,555 / 949,878 | 44.82870 | 255 | 0.14535 | 1 |
-| Final Rage release, external pages | 385,697 / 618,881 | 36.20446 | 255 | 0.12519 | 1 |
-| Catharsis release, external pages | 1,689,926 / 3,463,403 | 68.76417 | 255 | 0.22407 | 1 |
+| Point | 6 | 24 | 98,304 | 400 | 0 |
+| Point after light edit | 6 | 24 | 98,304 | 400 | 0 |
+| Two colored sources | 6 | 24 | 98,304 | 400 | 0 |
+| Targeted spot | 6 | 24 | 98,304 | 400 | 0 |
+| Blocker | 11 | 44 | 98,304 | 400 | 0 |
+| Blocker with two bounces | 11 | 44 | 98,304 | 400 | 0 |
+| Curved patch and custom grid | 7 | 33 | 98,304 | 3,240 | 0 |
+| Curve after light edit | 7 | 33 | 98,304 | 3,240 | 0 |
+| Sloped brush with a texture matrix | 11 | 44 | 98,304 | 400 | 0 |
+| Sloped brush after light edit | 11 | 44 | 98,304 | 400 | 0 |
+| Emissive ceiling without point lights | 6 | 24 | 98,304 | 400 | 0 |
+| Runningman release | 4,427 | 27,877 | 6,291,456 | 272,160 | 0 |
+| Fuse release | 6,292 | 42,756 | 12,582,912 | 336,720 | 0 |
+| Final Rage release | 3,004 | 35,538 | 6,291,456 | 87,552 | 0 |
+| Catharsis release | 10,816 | 107,996 | 18,874,368 | 839,168 | 0 |
 
-The five controlled scenes cover 29,038 positions and 87,114 channels. The four release comparisons use the existing external pages and cover 3,360,237 positions out of 5,713,008 editable chart samples. Runningman's BSP reports `2.5.17n-git-b4b295d`, eight bounces, four samples and dirt.
+The fixtures use a sealed room with constant grey textures and zero bounces except for the two-bounce case. The emitter case uses a ceiling shader with `q3map_surfacelight 400` and no light entity. A black first lightmap fails the check. Each of three edits changes a 120-unit light to 260. The old cache must fail and the new lightmaps must change. In addition to compiling the exported document independently, the test makes the same edit directly in the original source and compares the complete BSP to that build.
 
-A rectangular editable chart can extend outside the visible polygon, and the compiler can strip faces or split surfaces. Unmatched samples use native lighting and are excluded from the statistics. A mismatch with zero coverage fails. Partial overlap cannot prove that a user-supplied BSP belongs to the input. These coverage fractions measure the chart grid. They do not describe the percentage of visible pixels covered. The audit does not measure direction-map error, shading after normal maps, post-processing, or final pixels.
+The first direct-source comparison checked only the lighting data. Expanding the comparison exposed two changed plane bytes and 76 changed base texture coordinate bytes in each of the point and patch cases. Those maps use a 16 × 16 texture. Reconstructing their plane points and baking in the editor's default texture size had altered the compiler input. Preserving the original definitions brought both differences to zero. The sloped brush case checks an asymmetric texture matrix as well.
+
+The four production maps are imports of the shipped compiler output. Runningman records q3map2 `2.5.17n-git-b4b295d`, eight bounces, four samples and dirt. The release comparison establishes correct preservation and decoding, without attempting to reconstruct those source builds.
 
 ### Reproduce the release comparison and the enhanced version
 
@@ -72,8 +91,8 @@ unzip -q data/maps/runningman.pk3 maps/runningman.bsp 'maps/runningman/lm_*.png'
 bsp="$work/maps/runningman.bsp"
 convert "$work"/maps/runningman/lm_*.png -depth 8 "rgb:$work/pages.rgb"
 mkdir -p "$work/compiled" "$work/enhanced"
-./vx light "$bsp" "$work/compiled/runningman.vmap" "q3map2 8" \
-    --compiled "$bsp" --deluxe-rgb "$work/pages.rgb"
+./vx light "$bsp" "$work/compiled/runningman.vmap" q3map2 \
+    --deluxe-rgb "$work/pages.rgb"
 ./vx decorate "$bsp" --style jungle_ruin --lighting "enhanced 24 8 6 2" \
     --detail 0.92 --greenery 0.86 --wear 0.72 --clutter 0.36 --seed 47 \
     --keep-custom-lights false --keep-custom-textures false \
@@ -86,21 +105,21 @@ For the other three release comparisons substitute `fuse`, `finalrage` or `catha
 
 | Stage | Actual work and limits |
 |---|---|
-| Compiler result | q3map2 performs the light stage offline. Vortex transfers matching samples into editable brush charts. The external tool is never run from gameplay or from an untrusted map. |
-| Direct preview | The native CPU solver traces occlusion segments for point lights and targeted cones. The Xonotic profile scales intensity by 7,500, uses a 16-unit minimum distance and supports color normalization, angle scaling, extra distance and linear attenuation. Compiler radiosity, area emitters, shader suns, style layers, exact filtering and sample nudges are outside this preview. |
+| Compiler result | q3map2 performs offline visibility and lighting. The game uses the compiler mesh, patches, original page indices and coordinates, vertex colors and model light grid. There is no native estimate for a missing sample. |
+| Enhanced direct light | The native CPU solver traces shadow rays for point lights and targeted cones. It uses the Xonotic intensity scale and approximate attenuation. Its filtering, sample positions, sky lighting and emissive surfaces can differ from q3map2. |
 | Enhanced gather | A bounding volume hierarchy accelerates real two-sided ray/triangle intersections. Each cosine-weighted secondary ray stops at its nearest surface within 768 units. A second visibility test determines what lights that surface receives. Energy is weighted by approximate diffuse reflectance. This is one static bounce. Nearby hits within 56 units reduce ambient light and a fraction of the direct term. A low floor keeps crevices legible. No energy travels between samples solely because they are near each other. |
 | Decoration | The solver traces surviving foreground prop and foliage meshes as well as the underlying world. Fixtures can illuminate visible surfaces across room boundaries. Post-fairness lighting goes into RGB of `decor_lighting_tex` with visibility in alpha. The shader limits leaf emission and specular response. These small grids, ambient floor, sky term and fixed reflectances are approximations. |
 | Live lighting | Godot omni lights and the theme sun use raster shadow maps. The enhanced sun belongs to the decoration renderer so the game's model-shadow settings cannot redirect it. Non-glass kit meshes cast shadows and soft growth casts on both sides. Shadowed primary sources reserve part of their baked intensity for the live term. Unshadowed local lights exclude the world layer. Spot cones and negative sources stay baked. The split, shadow bias, attenuation, falloff and dynamic range are approximate. There is no hardware ray tracing, per-frame ray tracing or multi-bounce path tracer in the game. |
 
-Rays see drawable triangles, including tessellated patches and block meshes. Cutout alpha, translucent transmission, moving geometry, animated foliage and full structural kit detail are not represented in the static trace. Only editable planar brush charts receive the compiler projection. Generated decor, curved patches, blocks and player models do not acquire exact compiler shading. In a themed q3map2 preview generated fixtures are estimated separately. The compiler measurements concern brush data only.
+Enhanced rays see drawable triangles, including tessellated patches and block meshes. The static trace omits cutout alpha, translucent transmission, moving geometry, animated foliage and full structural kit detail. The Enhanced brush atlas has planar receivers. Dynamic models use the available engine lighting.
 
 An enhanced theme replacing map lights uses the solved masks and live fixture rig instead of baking the old world emitters beneath it. With **Keep custom lights** enabled the map lights supply the rig. Shadow or ray budgets can be zero. On a missing or invalid brush cache the game tries a native bake, limited to 24 atlas pages and an estimated 16 million sample/light evaluations on synchronous load. Over budget it logs a live fallback. For larger maps precompute the atlas or increase spacing. Rebuilding a missing decor solution can still be expensive. These controls do not guarantee a frame rate.
 
 ## Invalidation and integration
 
-- The canonical document hash covers geometry, lights, material keys, blend maps, recipe and the complete `_vx_lighting` value. For a projection, `_vx_light_source` records hashes of the compiled BSP and any external page bytes. Changing external files requires rerunning the importer. The game does not watch the authoring directory.
-- Version 2 of the lightmap blob carries normalized native data. Version 3 carries a compiler projection with native coverage for misses. Readers check the document hash, blob version, atlas format, page count and spacing. The editor logs which source it used. A forced preview cannot replace a valid offline projection on an unchanged save.
-- The editor cancels superseded atlas jobs, waits for 240 ms of stability before taking a snapshot, and checks the document and edit revisions before publishing or saving. The disk hash can be reused for the exact snapshot immediately after the engine adds collision model keys. Undo, brush, entity, block, recipe and blend edits invalidate the current snapshot. Saved themed maps transfer their solution to the editor renderer on open, including outside F8. The capture hook waits for pending lighting work.
+- The canonical document hash covers geometry, lights, material keys, blend maps, recipe and the complete `_vx_lighting` value. For a compatibility bake, `_vx_light_source` records hashes of the compiled BSP and any external page bytes. Changing external files requires rerunning the importer. The game does not watch the authoring directory.
+- Compatibility uses version 1 of `q3map2.bsp` and, for external pages, `q3map2.deluxe-rgb`. The reader validates the hash of both blobs, page pairing and grid length. The retired version 3 projection and a version 2 native Enhanced atlas cannot satisfy compatibility mode. Import or compile again to migrate. Page order and provenance of a manually supplied RGB file remain the author’s responsibility.
+- The editor can transfer an unchanged compiler bake to Save As even with preview off. Saving edits that require another bake displays a warning. The editor cancels superseded atlas jobs, waits for 240 ms of stability before taking a snapshot, and checks the document and edit revisions before publishing or saving. The disk hash can be reused for the exact snapshot immediately after the engine adds collision model keys. Undo, brush, entity, block, recipe and blend edits invalidate the current snapshot. Saved themed maps transfer their solution to the editor renderer on open, including outside F8. The capture hook waits for pending lighting work.
 - Decor cache keys include theme content and a versioned transport identifier, in addition to the document hash. Changing the document clears stale companion blobs before updating the in-memory cache. The new paths re-solve the full layout on room edits since light can pass through a doorway.
 - This branch starts at `f73636d4`. Integrating the separate art pass requires retaining its solver placement, borders, weathering and foliage changes, and calling `DecorMaskFrame.BakeLighting` once after fairness. Retain a single cast-shadow decision per batch. The art pass also transfers skin irradiance and occlusion to kit vertices through a shared 3D texture. Use the normalized mask values once there. Do not multiply an already attenuated contact term twice or reapply the old fixture gain. Review the leaf-emission guard after the updated foliage shading. The paired captures predate the art pass's rooftop vine placement fix.
 
@@ -114,10 +133,10 @@ VX_LIGHTING_PACKS=1 DOTNET_ROLL_FORWARD=LatestMajor dotnet test \
   tests/VortexArena.Tests/VortexArena.Tests.csproj -m:2 \
   --filter 'FullyQualifiedName~MapLighting|FullyQualifiedName~VmapLightmapAtlasTests|FullyQualifiedName~DecorCliAndPolicyTests'
 DOTNET_ROLL_FORWARD=LatestMajor dotnet test tests/VortexArena.Tests/VortexArena.Tests.csproj \
-  --no-build --filter 'FullyQualifiedName~DecorRendererModelTests|FullyQualifiedName~DecorUiModelTests|FullyQualifiedName~DecorSolverFairnessTests|FullyQualifiedName~VmapBuildCacheTests.Tier2'
+  --no-build --filter 'FullyQualifiedName~VmapImportTests|FullyQualifiedName~DecorRendererModelTests|FullyQualifiedName~DecorUiModelTests|FullyQualifiedName~DecorSolverFairnessTests|FullyQualifiedName~VmapBuildCacheTests.Tier2|(FullyQualifiedName~LightGridLayoutTests&FullyQualifiedName!~Real_Map)|(FullyQualifiedName~BspReaderLayoutTests&FullyQualifiedName!~RealMap)'
 ```
 
-The first command group passed 39 lighting, atlas, policy and pack cases. The second passed 42 renderer, editor model, fairness and cache regression cases. The final incremental Debug host build reported 36 warnings and zero errors. The earlier build that also recompiled dependencies reported 50 warnings.
+The Debug build completed with 50 warnings and zero errors. The lighting run passed 43 tests, including the four pack cases. The regression run passed 67 importer, renderer, editor model, fairness, cache, BSP reader and grid cases. Neither run skipped any tests. Its filters exclude real-map tests that select an arbitrary installed map.
 
 | Enhanced Jungle Ruin | Solved surfaces | Pieces | Solved lights | Cache and fairness |
 |---|---:|---:|---:|---|
@@ -175,25 +194,99 @@ xvfb-run -a -s '-screen 0 960x540x24' "$GODOT" --path . --render-thread safe \
   --quit-after-seconds 150
 ```
 
-Inspect the log for `compiler-projected Q3Map2` on the compiler path and for a decoration cache hit with `jungle_ruin/canopy` on the enhanced path. An ordinary launch without the observer and first-run settings can capture the welcome dialog or editor tour. Match and editor frames use different interfaces. The paired decoration survey controls the materials and camera more tightly. The Debug profiler treats its default string `0` as enabled. Passing the numeric equivalent `0.0` records a deliberate override and removes the graph from these frames.
+Look for `q3map2 compiler HIT` in a match and `editor loaded q3map2` in the editor. Enhanced reports a decoration cache hit, 1,778 pieces, six live local lights, two local shadow maps and a shadowed sun for this saved theme. The checks load the saved choice in Fly. The separate Save As check uses the console. These checks do not cover clicking the graphical controls.
 
-Both final enhanced startups reported the same 1,778 pieces, six live local lights, two local shadow maps and a shadowed sun. Both compiler startups loaded a projection. One earlier multi-run command lost its virtual display during enhanced startup (`X connection to :105 broken`, exit 143). I discarded that attempt and verified separate successful launches. The final five startups and two survey runs wrote their images and exited successfully. The editor checks exercised loading a saved choice in Fly. They did not exercise clicking a selector, undoing it or saving through the graphical interface.
+The Runningman match logged a compiler hit with 4,427 faces, one lightmap and 34,020 probes. Both match and editor bound the 45 × 42 × 60 packed model texture. Changing the saved setting to `q3map2 32` while retaining the old cache produced a document-hash mismatch. The game refused the match and returned to the menu with zero game frames.
 
-### How close does the editable map look?
+### Reproduce the editor Save As check
 
-Repeat the deathmatch capture with `--map runningman` and a separate output path for the released BSP. Both captures used the same pinned observer and the default DarkPlaces display mode. The editable version loaded the projected atlas with 3,872 charts. The editor logged the same compiler source. The first match check caught a very dark display even though the atlas bytes passed. Applying the game's colour conversion and lightmap scale raised mean luma in the central band from 5.14 to 63.47.
+Use the same isolated editor command, add `--fixed-fps 30`, start with `--cvar cl_editor_lighting 0`, change the screenshot frame count to 90 and add these boot commands before the final flag.
 
-| Rectangle in the 800 × 450 match | BSP luma | Editable luma | RGB MAE | Largest channel difference |
-|---|---:|---:|---:|---:|
-| Central band, `800x250+0+159` | 65.54 | 63.47 | 5.79 | 225 |
-| Floor, `100x55+60+315` | 67.92 | 70.02 | 2.81 | 60 |
-| Center pillar and wall, `150x66+378+108` | 76.26 | 53.63 | 24.15 | 214 |
+```sh
++defer 1.40 editor_save runningman_copy +defer 1.50 cl_editor_lighting 1 \
++defer 1.90 editor_save runningman_lit
+```
 
-These numbers compare rendered RGB8 pixels in the two match frames. They include differences in geometry, material response, pickups and effects at different animation times. The pillar remains visibly darker. The stock loader also reported one unresolved texture on 25 faces with the scoped packs, and startup logged a missing `models/items/buff.md3` preload. Neither warning prevented the captures. The controlled compiler measurement above isolates the bake more closely.
+The log must show the first save preceding `editor loaded q3map2` and the second following it. On Linux with the isolated directories above, check the saved copies against the original package.
 
-Use the same luma command as for the leaf sample. To reproduce the channel differences set `BSP_PNG`, `COMPILED_PNG` and `RECT` to the two match images and one rectangle from the table.
+```sh
+./vx light --extract "$work/compiled/runningman.vmap" "$work/reference"
+for name in runningman_copy runningman_lit; do
+    ./vx light --extract "$XDG_DATA_HOME/godot/app_userdata/VortexArena/vmaps/$name.vmap" "$work/$name"
+    for file in world.bsp pages.rgb decoded.rgb vertices.bin grid.bin; do
+        cmp "$work/reference/$file" "$work/$name/$file" || exit 1
+    done
+done
+```
+
+All ten file comparisons passed, including the first copy saved with lighting preview off.
+
+### Compare the game’s static world pixels
+
+Run after importing each locked pack as above. Reserve the client slot and check the host before each launch. Set `map` to one of `runningman`, `fuse`, `finalrage` or `catharsis`. The command writes two PNGs for each camera and exits with an error for any different pixel.
+
+```sh
+xvfb-run -a -s '-screen 0 960x540x24' "$GODOT" --path . --render-thread safe \
+  --resolution 800x450 --audio-driver Dummy res://game/vmap/CompatibilityReview.tscn \
+  -- "$map" "$work/compiled/$map.vmap" "$work/pairs"
+```
+
+The first viewport loads the mounted release BSP and external textures. The second independently reads the editable package and its compiled cache. Both use `MapLoader.BuildMap` with separate worlds, 800 × 450 RGB frames, the same shader clock, a fixed background and the same camera transform. This checks internal page upload against the normal external texture path, including shader selection, geometry, tessellation, lightmap coordinates and directions. The test excludes the match interface, sky, moving entities, world effects and editor overlays.
+
+| Map | Spawn indices | Different pixels | Maximum channel difference |
+|---|---|---:|---:|
+| Runningman | 0, 5, 9 | 0 / 1,080,000 | 0 |
+| Fuse | 0, 6, 11 | 0 / 1,080,000 | 0 |
+| Final Rage | 0, 6, 11 | 0 / 1,080,000 | 0 |
+| Catharsis | 0, 6, 11 | 0 / 1,080,000 | 0 |
+
+Godot 4.6.3 Forward+ on Vulkan llvmpipe produced 12 byte-identical PNG pairs. A shared renderer error can still affect both images. The loader reported the same missing texture on each side of Runningman (25 faces) and Fuse (five faces). The raw compiler comparison is the separate check on the input to this renderer.
+
+### What changed in the live Runningman match
+
+The previous projection had a visibly darker pillar. These measurements compare three captures at the same observer position. Each error is the mean absolute difference across 8-bit red, green and blue channels relative to the released map. Separate launches put pickups, effects and the clock at different times.
+
+| Region in the match | Old projection error | Compiler mesh error | Largest new channel error |
+|---|---:|---:|---:|
+| Floor, `100x55+60+315` | 2.81 | 0 | 0 |
+| Pillar and wall, `150x66+378+108` | 24.15 | 0 | 0 |
+| Band including animated pickups, `800x250+0+159` | 5.79 | 1.93 | 198 |
+
+The last row is a real frame difference. The synchronized static test isolates the baked world. Neither check establishes pixel identity for two independently running matches. For the released capture, replace the map argument with `--map runningman`. Compare the same rectangle in both captures with ImageMagick.
 
 ```sh
 convert "$BSP_PNG" "$COMPILED_PNG" -alpha off -crop "$RECT" +repage \
-  -compose Difference -composite -format '%[fx:mean*255] %[fx:maxima*255]\n' info:
+    -compose Difference -composite -format '%[fx:mean*255] %[fx:maxima*255]\n' info:
+```
+
+### Check the entire Runningman frame
+
+At `68bc477d` I repeated the released map and compatibility match with `--fixed-fps 30` and the same 38-frame capture setting. The full frames differed at 3,956 of 360,000 pixels with mean absolute channel error 0.37587 and maximum 255. The server clocks read 19:37 and 19:48. A fixed client time step does not synchronize two server launches.
+
+Every difference fell in the following three rectangles. Coordinates start at the top left and include both endpoints. These bounds were measured after comparing every pixel.
+
+| Region | X | Y | Changed pixels |
+|---|---|---|---:|
+| Clock digits | 400–422 | 1–13 | 253 |
+| Distant pickup | 600–619 | 183–197 | 260 |
+| Foreground pickup | 435–559 | 238–282 | 3,443 |
+| Everywhere else | | | 0 |
+
+The floor and pillar again had zero error. The later source-face change is confined to imports from authoring maps. It does not affect the tested release BSP imports. The time-sensitive differences remain visible in the supplied images. The test does not establish identical shading on moving objects at different poses.
+
+To check the counts, export each PNG as RGB8 in row order and compare each triplet. From the evidence archive run the following in the `match` directory.
+
+```sh
+python3 - <<'PY'
+import subprocess
+def pixels(arm):
+    return subprocess.check_output(['convert', f'timed-{arm}-dm.png', '-alpha', 'off', '-depth', '8', 'rgb:-'])
+a, b = pixels('stock'), pixels('compiled')
+assert len(a) == len(b) == 800 * 450 * 3
+points = [(i // 3 % 800, i // 2400) for i in range(0, len(a), 3) if a[i:i+3] != b[i:i+3]]
+print(len(points), sum(abs(x-y) for x,y in zip(a,b)) / len(a))
+for lo, hi in [(0, 32), (32, 159), (159, 220), (220, 318), (318, 450)]:
+    changed = [(x,y) for x,y in points if lo <= y < hi]
+    print(len(changed), [(min(axis), max(axis)) for axis in zip(*changed)])
+PY
 ```

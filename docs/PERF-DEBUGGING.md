@@ -7,6 +7,8 @@ tracer: see **NET-DEBUGGING.md** (`net_input_trace`) and **TROUBLESHOOTING.md**.
 
 ---
 
+For paired runs on maps saved by the editor, see [Profile the Windows release](PROCEDURAL-DECORATION.md#profile-the-windows-release). Use explicit `.vmap` paths and the `Original` or `Themed` value of `-MapArm`. An ordinary map name can resolve to the original compiled BSP.
+
 ## Quickstart: "it hitched, what was it?"
 
 1. **Capture on the release export** (debug builds hitch differently and are watermarked as such):

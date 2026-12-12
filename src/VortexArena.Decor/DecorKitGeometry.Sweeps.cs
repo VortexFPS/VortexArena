@@ -21,6 +21,8 @@ public static partial class DecorKitGeometry
     /// <param name="closedLoop">True to miter-join the last point back to the first point.</param>
     /// <param name="capEnds">True to emit start and end caps on open polylines.</param>
     /// <param name="profileUpHint">Optional reference up axis for orienting profile height (defaults to world +Z).</param>
+    /// <param name="startJoin">Optional adjacent wall normal at a supported start joint.</param>
+    /// <param name="endJoin">Optional adjacent wall normal at a supported end joint.</param>
     public static DecorMeshData GenerateSweep(
         string profileId,
         IReadOnlyList<Vector3> polyline,
@@ -32,7 +34,8 @@ public static partial class DecorKitGeometry
         float uvScale = 1f / 64f,
         bool closedLoop = false,
         bool capEnds = true,
-        Vector3? profileUpHint = null)
+        Vector3? profileUpHint = null,
+        Vector3? startJoin = null, Vector3? endJoin = null)
     {
         ArgumentNullException.ThrowIfNull(polyline);
         if (!IsKnownSweepProfile(profileId))
@@ -123,11 +126,11 @@ public static partial class DecorKitGeometry
             stationUp[i] = upAxis;
             if (!closedLoop && i == 0)
             {
-                stationOut[i] = segNormals[0];
+                stationOut[i] = startJoin is { } first ? DecorWallLayout.Miter(segNormals[0], first, reliefDepth, arcLengths[1]) : segNormals[0];
             }
             else if (!closedLoop && i == stationCount - 1)
             {
-                stationOut[i] = segNormals[segCount - 1];
+                stationOut[i] = endJoin is { } last ? DecorWallLayout.Miter(segNormals[^1], last, reliefDepth, arcLengths[^1] - arcLengths[^2]) : segNormals[^1];
             }
             else
             {
@@ -227,8 +230,13 @@ public static partial class DecorKitGeometry
                     {
                         Vector2 en = edgeNormals2D[k];
                         Vector3 faceHint = SafeNormalize(segN * en.X + segU * en.Y, segN);
+                        // Dark coves under a projecting lip and bright upper arrises. Each
+                        // edge follows the same endpoint miter as the main sweep.
+                        float depth = (profile[k].X + profile[kNext].X) * .5f;
+                        float tone = Math.Clamp(.25f + depth * .57f + en.Y * .32f, .14f, 1);
+                        var tint = new Vector4(tone, tone, tone, 1);
                         AddFlatQuad(mesh, a0, a1, b1, b0, faceHint,
-                            new(u0, v0), new(u1, v0), new(u1, v1), new(u0, v1), White);
+                            new(u0, v0), new(u1, v0), new(u1, v1), new(u0, v1), tint);
                     }
                 }
             }
@@ -242,8 +250,8 @@ public static partial class DecorKitGeometry
 
                 List<(int A, int B, int C)> capTris = TriangulateSimplePolygon2D(scaled2D);
 
-                Vector3 startNormal = -segDirs[0];
-                Vector3 endNormal = segDirs[segCount - 1];
+                Vector3 startNormal = SafeNormalize(Vector3.Cross(upAxis, stationOut[0]) * sideSign, -segDirs[0]);
+                Vector3 endNormal = SafeNormalize(Vector3.Cross(stationOut[^1], upAxis) * sideSign, segDirs[^1]);
                 int lastStation = stationCount - 1;
 
                 for (int t = 0; t < capTris.Count; t++)
@@ -282,7 +290,11 @@ public static partial class DecorKitGeometry
             {
                 new(0.00f, 0.00f),
                 new(1.00f, 0.00f),
-                new(1.00f, 0.72f),
+                new(1.00f, 0.13f), new(0.83f, 0.20f),
+                new(0.83f, 0.25f), new(0.96f, 0.30f),
+                new(0.96f, 0.64f), new(0.86f, 0.68f),
+                new(0.75f, 0.68f), new(0.75f, 0.78f),
+                new(0.89f, 0.82f), new(0.89f, 0.89f),
                 new(0.55f, 1.00f),
                 new(0.00f, 1.00f),
             }, SmoothNormals: false),
@@ -294,8 +306,11 @@ public static partial class DecorKitGeometry
             {
                 new(0.00f, 0.00f),
                 new(1.00f, 0.00f),
-                new(1.00f, 0.45f),
-                new(0.72f, 0.54f),
+                new(1.00f, 0.10f), new(0.81f, 0.17f),
+                new(0.81f, 0.23f), new(0.94f, 0.27f),
+                new(1.00f, 0.32f), new(1.00f, 0.45f),
+                new(0.72f, 0.54f), new(0.72f, 0.68f),
+                new(0.58f, 0.70f), new(0.58f, 0.74f), new(0.72f, 0.77f),
                 new(0.72f, 0.84f),
                 new(0.36f, 1.00f),
                 new(0.00f, 1.00f),
@@ -310,8 +325,11 @@ public static partial class DecorKitGeometry
                 new(0.34f, 0.00f),
                 new(0.34f, 0.28f),
                 new(0.68f, 0.34f),
-                new(0.68f, 0.66f),
-                new(1.00f, 0.72f),
+                new(0.68f, 0.41f), new(0.54f, 0.46f),
+                new(0.54f, 0.55f), new(0.78f, 0.61f),
+                new(0.78f, 0.66f), new(1.00f, 0.72f),
+                new(1.00f, 0.79f), new(0.86f, 0.82f),
+                new(0.86f, 0.88f), new(1.00f, 0.91f),
                 new(1.00f, 1.00f),
                 new(0.00f, 1.00f),
             }, SmoothNormals: false),
@@ -361,8 +379,9 @@ public static partial class DecorKitGeometry
             {
                 new(0.00f, 0.00f),
                 new(0.84f, 0.00f),
-                new(1.00f, 0.18f),
-                new(1.00f, 0.82f),
+                new(1.00f, 0.18f), new(1.00f, 0.33f),
+                new(0.77f, 0.41f), new(0.77f, 0.59f),
+                new(1.00f, 0.67f), new(1.00f, 0.82f),
                 new(0.84f, 1.00f),
                 new(0.00f, 1.00f),
             }, SmoothNormals: false),

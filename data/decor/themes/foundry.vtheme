@@ -464,9 +464,9 @@ theme "foundry" {
     grade {
       tint 1.06 0.96 0.86
       hue_shift 4
-      saturation 1.08
-      contrast 1.1
-      brightness 1
+      saturation 0.972
+      contrast 1.001
+      brightness 1.13
     }
     dirt_bias 1
     wear_bias 0.95
@@ -475,7 +475,7 @@ theme "foundry" {
     brightness 1.02
     sun_color 1.12 0.78 0.48
     sun_direction 0.58 -0.32 0.75
-    ambient_color 0.13 0.1 0.08
+    ambient_color 0.31 0.252 0.213
     fog_color 0.15 0.1 0.07
     fog_density 0.00055
     sky "textures/skies/polluted_earth"
@@ -486,9 +486,9 @@ theme "foundry" {
     grade {
       tint 0.86 0.88 0.86
       hue_shift -6
-      saturation 0.72
-      contrast 1.14
-      brightness 0.86
+      saturation 0.648
+      contrast 1.037
+      brightness 0.972
     }
     dirt_bias 1.65
     wear_bias 2.25
@@ -497,7 +497,7 @@ theme "foundry" {
     brightness 0.84
     sun_color 0.72 0.78 0.84
     sun_direction 0.35 0.42 0.84
-    ambient_color 0.08 0.09 0.1
+    ambient_color 0.219 0.24 0.261
     fog_color 0.08 0.09 0.1
     fog_density 0.00075
     sky "textures/skies/calm_sea"
@@ -555,9 +555,9 @@ theme "foundry" {
     grade {
       tint 0.78 0.92 0.96
       hue_shift -12
-      saturation 0.92
-      contrast 1.16
-      brightness 0.88
+      saturation 0.828
+      contrast 1.056
+      brightness 0.994
     }
     dirt_bias 1.8
     wear_bias 1.7
@@ -566,7 +566,7 @@ theme "foundry" {
     brightness 0.86
     sun_color 0.68 0.82 0.88
     sun_direction 0.4 -0.45 0.8
-    ambient_color 0.07 0.11 0.13
+    ambient_color 0.194 0.271 0.31
     fog_color 0.06 0.12 0.14
     fog_density 0.0009
     sky "textures/skies/distant_sunset"
@@ -620,6 +620,47 @@ theme "foundry" {
   }
 
   kit {
+    rule "foundry_panels" {
+      kind Module
+      target Panel
+      profile "heat_sink"
+      material_role MetalAccent
+      secondary_role Detail
+      relief_depth 7.5
+      width 120
+      height 144
+      spacing 0
+      min_span 52
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.62
+      soft false
+      emits_light false
+      light_color 1 0.26 0.05
+      reason "Inclined cooling fins, edge braces and inset signal lights."
+    }
+    rule "foundry_surround" {
+      kind Module
+      target WallBay
+      profile "service_bay"
+      material_role MetalAccent
+      secondary_role Trim
+      relief_depth 8
+      width 208
+      height 240
+      spacing 192
+      min_span 112
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.36
+      soft false
+      emits_light false
+      reason "Chamfered access surround with fasteners and recessed ventilation."
+    }
     rule "fnd_skirting" {
       kind Sweep
       target WallFoot

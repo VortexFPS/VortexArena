@@ -1,3 +1,4 @@
+using System.Threading.Tasks;
 using System.Numerics;
 using VortexArena.Decor;
 using VortexArena.Formats.Vmap;
@@ -205,13 +206,13 @@ public sealed class DecorUiModelTests
     // =============================================================================================
 
     [Fact]
-    public void StyleGallery_SearchFilterAndPaletteSwatches_WorkAcrossAll18ShippedThemes()
+    public void StyleGallery_SearchFilterAndPaletteSwatches_WorkAcrossAll21ShippedThemes()
     {
         DecorThemeCatalog catalog = LoadShippedCatalog();
-        Assert.Equal(18, catalog.Packs.Count);
+        Assert.Equal(21, catalog.Packs.Count);
 
         IReadOnlyList<DecorThemePack> all = DecorWorkspaceModel.FilterThemes(catalog);
-        Assert.Equal(18, all.Count);
+        Assert.Equal(21, all.Count);
 
         // Plain-word search
         IReadOnlyList<DecorThemePack> gothicMatches = DecorWorkspaceModel.FilterThemes(catalog, search: "gothic");
@@ -770,5 +771,50 @@ public sealed class DecorUiModelTests
 
         Assert.NotNull(byRule);
         return byRule!.OrderBy(static p => p.RoomId).ThenBy(static p => p.PieceId, StringComparer.Ordinal).First();
+    }
+
+    [Fact]
+    public void StyleGeneratorsAreRepeatableUndoableAndPreserveHandEdits()
+    {
+        var (doc, session, _, _, theme) = CreateSolvedFixture();
+        doc.Decor.Recipe.KeepCustomTextures = true;
+        var original = doc.Decor.Recipe.Clone();
+        Assert.True(session.Apply(DecorWorkspaceModel.GenerateStyle(doc, theme, -451, true)));
+        var aged = doc.Decor.Recipe.Clone();
+        Assert.True(aged.KeepCustomTextures);
+        Assert.Equal(-451, aged.Seed);
+        Assert.True(aged.Greenery > 0.7f && aged.Wear > 0.6f);
+        Assert.Contains(theme.Variants, v => v.Id == aged.VariantId);
+        Assert.True(session.Undo());
+        Assert.Equal(original.Seed, doc.Decor.Recipe.Seed);
+        Assert.Equal(original.Wear, doc.Decor.Recipe.Wear);
+        Assert.True(session.Apply(DecorWorkspaceModel.GenerateStyle(doc, theme, -451, false)));
+        Assert.True(doc.Decor.Recipe.Greenery < 0.15f && doc.Decor.Recipe.Wear < 0.33f);
+        Assert.True(session.Apply(DecorWorkspaceModel.GenerateStyle(doc, theme, -451, true)));
+        var r = doc.Decor.Recipe;
+        Assert.Equal((aged.VariantId, aged.Greenery, aged.Detail, aged.Clutter, aged.Wear, aged.LightWarmth, aged.Brightness),
+            (r.VariantId, r.Greenery, r.Detail, r.Clutter, r.Wear, r.LightWarmth, r.Brightness));
+    }
+
+    [Fact]
+    public async Task PreviewQueueCoalescesEditsAndNeverReadsTheMutableDocument()
+    {
+        var (doc, _, map, catalog, theme) = CreateSolvedFixture();
+        var queue = new DecorPreviewQueue(doc, map);
+        var settings = new DecorFairnessSettings();
+        foreach (int seed in new[] { 1, 2, 3 })
+        {
+            doc.Decor.Recipe.Seed = seed;
+            queue.Submit(doc.Decor.Recipe, theme, catalog, settings);
+        }
+        var expected = DecorSolver.Solve(doc, map, theme, themeCatalog: catalog, fairnessSettings: settings);
+        doc.Decor.Recipe.Seed = 4;
+        doc.Brushes.Clear();
+        DecorPreviewQueue.Result? result;
+        using var timeout = new System.Threading.CancellationTokenSource(TimeSpan.FromSeconds(30));
+        while ((result = queue.TryTake()) == null) await Task.Delay(5, timeout.Token);
+        Assert.Null(result.Error);
+        Assert.Equal(expected.SolutionFingerprint, result.Solution!.SolutionFingerprint);
+        Assert.False(queue.Pending);
     }
 }

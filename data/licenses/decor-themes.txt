@@ -3,16 +3,16 @@ Provenance, Licensing, and CC0 Override Guide for Procedural Decoration Themes
 
 Scope
 -----
-This file covers the 18 shipped procedural decoration theme packs under:
+This file covers the 21 shipped procedural decoration theme packs under:
 
   data/decor/themes/*.vtheme
 
-These packs implement backlog items D18 (the 6 core shipped-texture styles, including
-Void Platforms and None/Greybox) and D19 (the 12 classic arena-FPS styles) under
+The inventory includes six core packs (including the greybox), twelve classic
+arena styles and three architectural styles. All use the same asset policy under
 planning decision O3-A ("use existing textures from the game as appropriate, with
 colour grading and layered blending, and allow clean CC0 material overrides").
 
-All 18 `.vtheme` files are strictly data-only declarative text documents containing
+All 21 `.vtheme` files are strictly data-only declarative text documents containing
 zero executable code. The `.vtheme` files themselves are authored for Vortex Arena
 and licensed under the repository licence (see `COPYING` at the repository root).
 
@@ -20,7 +20,7 @@ and licensed under the repository licence (see `COPYING` at the repository root)
 1. Shipped Texture & Skybox Provenance (`AssetSource: ShippedOnly`)
 -------------------------------------------------------------------
 Every diffuse base texture, weathering/overgrowth overlay texture, and skybox
-referenced by the 18 shipped `.vtheme` packs resolves directly to existing assets
+referenced by the 21 shipped `.vtheme` packs resolves directly to existing assets
 bundled in Vortex Arena's shipped `data/maps/shared.pk3` archive:
 
   - Diffuse & channel textures: `dds/textures/<set>/...` (and optional `_norm`,
@@ -33,7 +33,7 @@ Vortex Arena's upstream Xonotic content distribution — see `COPYING.xonotic`,
 notices inside `shared.pk3` (`textures/phillipk1x/_readme.txt`,
 `textures/phillipk2x/_readme.txt`, shader headers in `scripts/skies_*.shader`, etc.).
 
-No third-party bitmaps are duplicated or re-baked for the 18 shipped themes. Instead,
+No third-party bitmaps are duplicated or re-baked for the 21 shipped themes. Instead,
 distinct visual identities and per-variant moods are generated non-destructively at
 runtime via:
 
@@ -51,8 +51,16 @@ runtime via:
      foliage clusters) that strictly preserves map collision (`keep_collision true`).
 
 
-2. Shipped 18-Theme Inventory
+2. Shipped 21-Theme Inventory
 -----------------------------
+Additional architectural styles (20 active themes plus the greybox option):
+  tideglass        Tideglass          Steampunk   Variants: lagoon, abyss, salvage
+                   Sets: decals, exx, facility114x, glassx, metaltechx, phillipk1x, proceduralx, solarpanel, stein1x, techpanelx, terrain01x, trak4x, trak5x, trak6x
+  canopy_lab       Canopy Lab         Organic     Variants: sprout, orchid, quarantine
+                   Sets: decals, exomorphx, exx, facility114x, glassx, phillipk1x, phillipk2x, stein1x, techpanelx, terrain01x, trak5x, trak6x
+  salt_palace      Salt Palace        Ancient     Variants: alabaster, rose, geode
+                   Sets: decals, exx, glassx, liquids_lava, metaltechx, narmorx, stein1x, terrain01x
+
 Core Shipped-Texture Packs (D18):
   installation     Installation       SciFi       Variants: pristine, damaged, night_shift
                    Sets: facility114x, facility114invx, techpanelx, exx, ex2x, phillipk2x, glassx, decals, terrain01x, trak6x

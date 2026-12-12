@@ -379,9 +379,9 @@ theme "hive" {
     grade {
       tint 0.86 0.94 0.96
       hue_shift -6
-      saturation 0.86
-      contrast 1.12
-      brightness 0.86
+      saturation 0.774
+      contrast 1.019
+      brightness 0.972
     }
     dirt_bias 0.9
     wear_bias 0.85
@@ -390,7 +390,7 @@ theme "hive" {
     brightness 0.84
     sun_color 0.48 0.72 0.68
     sun_direction 0.42 -0.34 0.84
-    ambient_color 0.06 0.11 0.11
+    ambient_color 0.183 0.29 0.29
     fog_color 0.05 0.1 0.1
     fog_density 0.0007
     sky "textures/skies/exosystem2"
@@ -401,9 +401,9 @@ theme "hive" {
     grade {
       tint 0.9 1.12 0.94
       hue_shift 0
-      saturation 1.24
-      contrast 1.14
-      brightness 0.98
+      saturation 1.116
+      contrast 1.037
+      brightness 1.107
     }
     dirt_bias 1.15
     wear_bias 1.05
@@ -412,7 +412,7 @@ theme "hive" {
     brightness 1
     sun_color 0.62 1.1 0.78
     sun_direction 0.5 -0.25 0.83
-    ambient_color 0.08 0.16 0.12
+    ambient_color 0.22 0.37 0.295
     fog_color 0.07 0.15 0.11
     fog_density 0.0006
     sky "textures/skies/purple_nebulae"
@@ -423,9 +423,9 @@ theme "hive" {
     grade {
       tint 1.16 0.82 0.74
       hue_shift 38
-      saturation 1.3
-      contrast 1.18
-      brightness 0.96
+      saturation 1.17
+      contrast 1.074
+      brightness 1.085
     }
     dirt_bias 1.65
     wear_bias 1.45
@@ -434,7 +434,7 @@ theme "hive" {
     brightness 0.98
     sun_color 1.12 0.56 0.36
     sun_direction 0.55 -0.3 0.78
-    ambient_color 0.14 0.07 0.08
+    ambient_color 0.339 0.202 0.221
     fog_color 0.14 0.06 0.07
     fog_density 0.0008
     sky "textures/skies/distant_sunset"
@@ -488,6 +488,27 @@ theme "hive" {
   }
 
   kit {
+    rule "hive_panels" {
+      kind Module
+      target Panel
+      profile "carapace"
+      material_role MetalAccent
+      secondary_role WallLower
+      relief_depth 7.5
+      width 108
+      height 136
+      spacing 0
+      min_span 52
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.62
+      soft false
+      emits_light false
+      light_color 1 0.54 0.1
+      reason "Interlocking shell plates with a faceted rosette."
+    }
     rule "hive_base_tendril" {
       kind Sweep
       target WallFoot

@@ -407,7 +407,7 @@ theme "cathedral" {
     brightness 1.06
     sun_color 1.1 0.94 0.72
     sun_direction 0.72 -0.18 0.67
-    ambient_color 0.12 0.1 0.08
+    ambient_color 0.24 0.208 0.175
     fog_color 0.12 0.09 0.06
     fog_density 0.00045
     sky "textures/skies/heaven"
@@ -429,7 +429,7 @@ theme "cathedral" {
     brightness 0.9
     sun_color 0.68 0.78 0.94
     sun_direction 0.5 0.24 0.83
-    ambient_color 0.08 0.1 0.12
+    ambient_color 0.175 0.208 0.24
     fog_color 0.07 0.09 0.11
     fog_density 0.00075
     sky "textures/skies/calm_sea"
@@ -481,7 +481,7 @@ theme "cathedral" {
     brightness 0.78
     sun_color 0.36 0.46 0.64
     sun_direction 0.35 -0.4 0.85
-    ambient_color 0.05 0.07 0.1
+    ambient_color 0.127 0.161 0.213
     fog_color 0.04 0.06 0.09
     fog_density 0.0011
     sky "textures/skies/purple_nebulae"
@@ -518,6 +518,47 @@ theme "cathedral" {
   }
 
   kit {
+    rule "cathedral_panels" {
+      kind Module
+      target Panel
+      profile "lancet"
+      material_role Trim
+      secondary_role Detail
+      relief_depth 7.5
+      width 148
+      height 248
+      spacing 0
+      min_span 52
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.62
+      soft false
+      emits_light false
+      light_color 1 0.47 0.17
+      reason "Pointed stone recesses with fluted ribs and an illuminated boss."
+    }
+    rule "cathedral_surround" {
+      kind Module
+      target WallBay
+      profile "reliquary"
+      material_role Arch
+      secondary_role Trim
+      relief_depth 8
+      width 208
+      height 240
+      spacing 192
+      min_span 112
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.36
+      soft false
+      emits_light false
+      reason "Carved archivolt with fluted jambs and radial stonework."
+    }
     rule "cath_skirting" {
       kind Sweep
       target WallFoot

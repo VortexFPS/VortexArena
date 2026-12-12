@@ -183,6 +183,14 @@ public static class DecorThemeValidator
                     $"Kit id '{r.ProfileOrModuleId}' is not a known {r.Kind} profile/module/prop.");
             }
 
+            if (r.TargetClass == DecorTargetClass.Panel)
+            {
+                if (r.Kind != DecorKitRuleKind.Module || !DecorKitGeometry.IsPanel(r.ProfileOrModuleId ?? string.Empty))
+                    AddError(diags, "INVALID_PANEL", $"{rPath}.profile", "Panels require a surface-mounted panel module.");
+                if (!r.EmitsLight)
+                    ValidateColorVec(diags, $"{rPath}.light_color", r.LightColor, maxChannel: 16f);
+            }
+
             // Dimensions & fairness relief sanity checks
             if (!float.IsFinite(r.ReliefDepth) || r.ReliefDepth < 0f || r.ReliefDepth > MaxSanityReliefDepth)
             {

@@ -555,6 +555,26 @@ public static class DecorWorkspaceModel
         return new SetDecorStateOp(next, label);
     }
 
+    /// <summary>One reproducible style roll. Only global dials and variant change. Preserve edits and keep flags.</summary>
+    public static SetDecorStateOp GenerateStyle(VmapDocument doc, DecorThemePack theme, int seed, bool overgrown)
+    {
+        var next = doc.Decor.Clone();
+        var recipe = next.Recipe;
+        var rng = new DecorKitGeometry.DecorRng(seed);
+        recipe.ThemeId = theme.Id;
+        recipe.Seed = seed;
+        recipe.VariantId = theme.Variants.Count == 0 ? "" : theme.Variants[(int)(rng.NextUInt() % theme.Variants.Count)].Id;
+        // Snap to the inspector steps so moving one control never quantizes the others.
+        float Dial(float min, float max, float step = 0.02f) => MathF.Round(rng.Range(min, max) / step) * step;
+        recipe.Detail = Dial(0.68f, 1f);
+        recipe.Wear = overgrown ? Dial(0.64f, 1f) : Dial(0.04f, 0.32f);
+        recipe.Greenery = overgrown ? Dial(0.72f, 1f) : Dial(0f, 0.14f);
+        recipe.Clutter = overgrown ? Dial(0.35f, 0.76f) : Dial(0.06f, 0.3f);
+        recipe.LightWarmth = Dial(-0.65f, 0.65f, 0.05f);
+        recipe.Brightness = Dial(0.95f, 1.35f, 0.05f);
+        return new SetDecorStateOp(next, $"Generate {theme.DisplayName} #{seed}");
+    }
+
     /// <summary>Build one atomic undoable op switching the active variant within the current style.</summary>
     public static SetDecorStateOp BuildSetVariantOp(VmapDocument doc, string variantId)
     {

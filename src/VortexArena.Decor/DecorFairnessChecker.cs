@@ -350,7 +350,7 @@ public static class DecorFairnessChecker
 
                 if (piece.TargetClass == DecorTargetClass.Pillar && piece.LayerKind == DecorKitRuleKind.Module)
                 {
-                    InterpretedFeature? hostPillar = FindNearestFeature(pillarsByRoom, piece.RoomId, piece.AnchorPos);
+                    InterpretedFeature? hostPillar = FindPillar(pillarsByRoom, piece);
                     if (hostPillar is not null)
                     {
                         float maxRel = MeasurePillarRelief(piece.Mesh, hostPillar);
@@ -763,9 +763,9 @@ public static class DecorFairnessChecker
         float maxRel = 0f;
         for (int i = 0; i < mesh.Vertices.Count; i++)
         {
-            Vector3 v = mesh.Vertices[i];
-            float rx = MathF.Max(pillar.BoundsMin.X - v.X, v.X - pillar.BoundsMax.X);
-            float ry = MathF.Max(pillar.BoundsMin.Y - v.Y, v.Y - pillar.BoundsMax.Y);
+            Vector3 v = mesh.Vertices[i] - pillar.Center;
+            float rx = MathF.Abs(Vector3.Dot(v, pillar.TangentRight)) - pillar.Width * 0.5f;
+            float ry = MathF.Abs(Vector3.Dot(v, pillar.FacingNormal)) - pillar.Depth * 0.5f;
             float r = MathF.Max(rx, ry);
             if (r > maxRel)
                 maxRel = r;
@@ -786,22 +786,16 @@ public static class DecorFairnessChecker
         if (scale < 0.12f)
             return false;
 
+        // Compress only the material outside the actual column, in its local frame.
+        // World-axis clamping would shear diagonal wraps and miss their inner corners.
         for (int i = 0; i < mesh.Vertices.Count; i++)
         {
-            Vector3 v = mesh.Vertices[i];
-            float x = v.X;
-            float y = v.Y;
-            if (x < pillar.BoundsMin.X)
-                x = pillar.BoundsMin.X - (pillar.BoundsMin.X - x) * scale;
-            else if (x > pillar.BoundsMax.X)
-                x = pillar.BoundsMax.X + (x - pillar.BoundsMax.X) * scale;
-
-            if (y < pillar.BoundsMin.Y)
-                y = pillar.BoundsMin.Y - (pillar.BoundsMin.Y - y) * scale;
-            else if (y > pillar.BoundsMax.Y)
-                y = pillar.BoundsMax.Y + (y - pillar.BoundsMax.Y) * scale;
-
-            mesh.Vertices[i] = new Vector3(x, y, v.Z);
+            Vector3 v = mesh.Vertices[i] - pillar.Center;
+            float x = Vector3.Dot(v, pillar.TangentRight);
+            float y = Vector3.Dot(v, pillar.FacingNormal);
+            float dx = x - Math.Clamp(x, -pillar.Width * 0.5f, pillar.Width * 0.5f);
+            float dy = y - Math.Clamp(y, -pillar.Depth * 0.5f, pillar.Depth * 0.5f);
+            mesh.Vertices[i] -= (1 - scale) * (dx * pillar.TangentRight + dy * pillar.FacingNormal);
         }
 
         mesh.RecalculateBounds();
@@ -1254,13 +1248,17 @@ public static class DecorFairnessChecker
         list.Add(f);
     }
 
-    private static InterpretedFeature? FindNearestFeature(
+    private static InterpretedFeature? FindPillar(
         Dictionary<int, List<InterpretedFeature>> byRoom,
-        int roomId,
-        Vector3 pos)
+        DecorSolvedPiece piece)
     {
-        if (!byRoom.TryGetValue(roomId, out List<InterpretedFeature>? list) || list.Count == 0)
+        if (!byRoom.TryGetValue(piece.RoomId, out List<InterpretedFeature>? list) || list.Count == 0)
             return null;
+        // The closest centre to a tall column's base can belong to an adjacent short block.
+        if (DecorPieceAnchorId.TryParse(piece.PieceId, out var anchor))
+            foreach (var candidate in list)
+                if (candidate.Id == anchor.AnchorIndex) return candidate;
+        Vector3 pos = piece.AnchorPos;
         InterpretedFeature best = list[0];
         float bestD2 = Vector3.DistanceSquared(best.Center, pos);
         for (int i = 1; i < list.Count; i++)

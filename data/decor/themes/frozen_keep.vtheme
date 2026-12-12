@@ -356,7 +356,7 @@ theme "frozen_keep" {
     brightness 1.08
     sun_color 0.82 0.98 1.22
     sun_direction 0.48 -0.3 0.82
-    ambient_color 0.14 0.2 0.28
+    ambient_color 0.143 0.184 0.24
     fog_color 0.16 0.24 0.34
     fog_density 0.00055
     sky "textures/skies/exosystem"
@@ -378,7 +378,7 @@ theme "frozen_keep" {
     brightness 0.98
     sun_color 0.94 0.96 1.02
     sun_direction 0.52 -0.24 0.82
-    ambient_color 0.12 0.14 0.16
+    ambient_color 0.133 0.15 0.167
     fog_color 0.14 0.17 0.2
     fog_density 0.0007
     sky "textures/skies/calm_sea"
@@ -447,13 +447,54 @@ theme "frozen_keep" {
     brightness 0.92
     sun_color 0.48 1.08 0.96
     sun_direction -0.4 0.36 0.84
-    ambient_color 0.08 0.16 0.2
+    ambient_color 0.099 0.162 0.193
     fog_color 0.06 0.14 0.18
     fog_density 0.00065
     sky "textures/skies/purple_nebulae"
   }
 
   kit {
+    rule "frozen_keep_panels" {
+      kind Module
+      target Panel
+      profile "lancet"
+      material_role MetalAccent
+      secondary_role Ceiling
+      relief_depth 7.5
+      width 112
+      height 168
+      spacing 0
+      min_span 52
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.62
+      soft false
+      emits_light false
+      light_color 0.2 0.78 1
+      reason "Pointed stone recesses with fluted ribs and an illuminated boss."
+    }
+    rule "frozen_keep_surround" {
+      kind Module
+      target WallBay
+      profile "reliquary"
+      material_role Arch
+      secondary_role Trim
+      relief_depth 8
+      width 208
+      height 240
+      spacing 192
+      min_span 112
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.36
+      soft false
+      emits_light false
+      reason "Carved archivolt with fluted jambs and radial stonework."
+    }
     rule "frz_skirting" {
       kind Sweep
       target WallFoot

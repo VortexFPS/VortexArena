@@ -413,9 +413,9 @@ theme "undercity" {
     grade {
       tint 0.98 0.96 0.88
       hue_shift 2
-      saturation 0.94
-      contrast 1.08
-      brightness 0.92
+      saturation 0.846
+      contrast 0.983
+      brightness 1.04
     }
     dirt_bias 1.35
     wear_bias 1.25
@@ -424,7 +424,7 @@ theme "undercity" {
     brightness 0.92
     sun_color 0.94 0.86 0.62
     sun_direction 0.45 -0.32 0.83
-    ambient_color 0.09 0.1 0.08
+    ambient_color 0.267 0.29 0.243
     fog_color 0.09 0.1 0.08
     fog_density 0.0008
     sky "textures/skies/polluted_earth"
@@ -435,9 +435,9 @@ theme "undercity" {
     grade {
       tint 0.8 1.12 0.76
       hue_shift -8
-      saturation 1.24
-      contrast 1.14
-      brightness 0.92
+      saturation 1.116
+      contrast 1.037
+      brightness 1.04
     }
     dirt_bias 1.65
     wear_bias 1.5
@@ -446,7 +446,7 @@ theme "undercity" {
     brightness 0.92
     sun_color 0.64 1.16 0.5
     sun_direction 0.42 -0.34 0.84
-    ambient_color 0.07 0.15 0.06
+    ambient_color 0.214 0.377 0.194
     fog_color 0.06 0.16 0.06
     fog_density 0.00105
     sky "textures/skies/exosystem2"
@@ -487,9 +487,9 @@ theme "undercity" {
     grade {
       tint 0.86 0.94 1.06
       hue_shift -6
-      saturation 0.82
-      contrast 1.14
-      brightness 0.94
+      saturation 0.738
+      contrast 1.037
+      brightness 1.062
     }
     dirt_bias 0.9
     wear_bias 1
@@ -498,7 +498,7 @@ theme "undercity" {
     brightness 0.96
     sun_color 0.76 0.88 1.06
     sun_direction 0.48 0.3 0.82
-    ambient_color 0.08 0.11 0.15
+    ambient_color 0.235 0.296 0.377
     fog_color 0.07 0.1 0.14
     fog_density 0.0006
     sky "textures/skies/calm_sea"
@@ -535,6 +535,47 @@ theme "undercity" {
   }
 
   kit {
+    rule "undercity_panels" {
+      kind Module
+      target Panel
+      profile "heat_sink"
+      material_role Trim
+      secondary_role Detail
+      relief_depth 7.5
+      width 132
+      height 142
+      spacing 0
+      min_span 52
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.62
+      soft false
+      emits_light false
+      light_color 0.59 1 0.15
+      reason "Inclined cooling fins, edge braces and inset signal lights."
+    }
+    rule "undercity_surround" {
+      kind Module
+      target WallBay
+      profile "service_bay"
+      material_role MetalAccent
+      secondary_role Trim
+      relief_depth 8
+      width 208
+      height 240
+      spacing 192
+      min_span 112
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.36
+      soft false
+      emits_light false
+      reason "Chamfered access surround with fasteners and recessed ventilation."
+    }
     rule "und_skirting" {
       kind Sweep
       target WallFoot

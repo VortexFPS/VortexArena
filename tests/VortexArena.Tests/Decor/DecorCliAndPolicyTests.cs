@@ -5,6 +5,7 @@ using System.Linq;
 using System.Numerics;
 using System.Text;
 using VortexArena.Decor;
+using VortexArena.Engine.Collision;
 using VortexArena.Formats.Vmap;
 using Xunit;
 
@@ -40,7 +41,7 @@ public sealed class DecorCliAndPolicyTests
     {
         DecorThemeCatalog catalog = DecorThemeCatalog.LoadFromDirectories([ShippedThemesDir]);
         Assert.Empty(catalog.LoadErrors);
-        Assert.Equal(18, catalog.Packs.Count);
+        Assert.Equal(21, catalog.Packs.Count);
         return catalog;
     }
 
@@ -275,6 +276,29 @@ public sealed class DecorCliAndPolicyTests
     // =============================================================================================
 
     [Fact]
+    public void RuntimeBakedDecoration_SurvivesCollisionAssigningInlineModelNames()
+    {
+        var catalog = LoadShippedCatalog();
+        var doc = BuildTwoRoomArena();
+        var door = MakePointEntity(doc.NextEntityId(), "func_door", new Vector3(60,80,24));
+        door.BrushIds.Add(doc.Brushes.Last().Id);
+        doc.Entities.Add(door);
+        doc.Decor.Recipe.ThemeId = "stone_keep";
+        var cache = new VmapBakedCache();
+        var initial = DecorRuntimePolicy.ResolveForRuntime(doc, catalog, out var cold, bakedCache: cache);
+        Assert.NotNull(initial);
+        Assert.True(cold.CachePopulated);
+        VmapCollisionBuilder.Build(doc);
+        Assert.StartsWith("*", door.Fields["model"]);
+        Assert.NotEqual(cold.MapHash, VmapBuildCache.ComputeDocumentHash(doc));
+        var loaded = DecorRuntimePolicy.ResolveForRuntime(doc, catalog, out var warm, bakedCache: cache,
+            documentHashBeforeCollision: cold.MapHash);
+        Assert.True(warm.CacheHit);
+        Assert.Equal(initial.SolutionFingerprint, loaded!.SolutionFingerprint);
+        Assert.Equal(initial.Surfaces.Select(s => s.Finish), loaded.Surfaces.Select(s => s.Finish));
+    }
+
+    [Fact]
     public void DecorRuntimePolicy_EnforcesO5B_NoPlayerOverride_AndNoneOrEmptyReturnsNull()
     {
         Assert.Equal("O5-B", DecorRuntimePolicy.PolicyId);
@@ -505,7 +529,7 @@ public sealed class DecorCliAndPolicyTests
     // =============================================================================================
 
     [Fact]
-    public void DecorHeadlessRunner_ListStyles_ReturnsAll18ShippedThemes()
+    public void DecorHeadlessRunner_ListStyles_ReturnsAll21ShippedThemes()
     {
         DecorHeadlessResult res = DecorHeadlessRunner.Run(new DecorHeadlessOptions
         {
@@ -517,7 +541,7 @@ public sealed class DecorCliAndPolicyTests
         Assert.Equal(0, res.ExitCode);
         Assert.True(res.IsListStyles);
         Assert.Empty(res.CatalogLoadErrors);
-        Assert.Equal(18, res.Styles.Count);
+        Assert.Equal(21, res.Styles.Count);
         Assert.Contains(res.Styles, s => s.Id == "cathedral");
         Assert.Contains(res.Styles, s => s.Id == "installation");
         Assert.Contains(res.Styles, s => s.Id == "foundry");

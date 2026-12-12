@@ -41,7 +41,7 @@ public partial class NetGame
     {
         string[] candidates =
         {
-            Path.Combine(ProjectSettings.GlobalizePath("res://"), "data", "decor", "themes"),
+            Path.Combine(DataPaths.Resolve("res://data"), "decor", "themes"),
             Path.Combine(Directory.GetCurrentDirectory(), "data", "decor", "themes"),
             Path.Combine(AppContext.BaseDirectory, "data", "decor", "themes"),
         };
@@ -177,7 +177,7 @@ public partial class NetGame
     /// Runtime procedural decoration attachment on normal <c>.vmap</c> boot (P5 + D17 + D20).
     /// Strictly obeys Decision O5-B: the map's saved recipe decides, with zero player override.
     /// </summary>
-    private void AttachVmapRuntimeDecoration(VmapDocument doc, VmapBakedCache? baked, string? cacheDir)
+    private void AttachVmapRuntimeDecoration(VmapDocument doc, VmapBakedCache? baked, string? cacheDir, string documentHash)
     {
         if (_mapRoot is null || _assets?.Assets is null || !DecorRuntimePolicy.ShouldRenderDecoration(doc))
             return;
@@ -191,7 +191,8 @@ public partial class NetGame
             cacheDir: cacheDir,
             mapKey: _map,
             populateCache: true,
-            warn: msg => Log.Warn($"[DecorRuntime] {msg}"));
+            warn: msg => Log.Warn($"[DecorRuntime] {msg}"),
+            documentHashBeforeCollision: documentHash);
 
         if (solution is null)
             return;

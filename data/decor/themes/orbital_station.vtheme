@@ -288,7 +288,7 @@ theme "orbital_station" {
     brightness 1.12
     sun_color 1 1.02 1.08
     sun_direction 0.55 -0.28 0.79
-    ambient_color 0.16 0.19 0.24
+    ambient_color 0.131 0.15 0.18
     fog_color 0.06 0.09 0.14
     fog_density 0.00018
     sky "textures/skies/extragalactic_planets"
@@ -310,7 +310,7 @@ theme "orbital_station" {
     brightness 0.84
     sun_color 0.76 0.9 1.14
     sun_direction -0.48 0.36 0.8
-    ambient_color 0.06 0.09 0.14
+    ambient_color 0.078 0.103 0.145
     fog_color 0.05 0.08 0.14
     fog_density 0.00045
     sky "textures/skies/extragalactic_asteroids"
@@ -379,7 +379,7 @@ theme "orbital_station" {
     brightness 0.96
     sun_color 1.26 0.42 0.32
     sun_direction 0.5 -0.3 0.81
-    ambient_color 0.16 0.06 0.06
+    ambient_color 0.145 0.072 0.072
     fog_color 0.14 0.04 0.04
     fog_density 0.0005
     sky "textures/skies/exosystem2"
@@ -410,6 +410,47 @@ theme "orbital_station" {
   }
 
   kit {
+    rule "orbital_station_panels" {
+      kind Module
+      target Panel
+      profile "conduit"
+      material_role MetalAccent
+      secondary_role WallUpper
+      relief_depth 7.5
+      width 182
+      height 136
+      spacing 0
+      min_span 52
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.62
+      soft false
+      emits_light false
+      light_color 0.32 0.68 1
+      reason "Folded service lines, valve covers and inset indicator slots."
+    }
+    rule "orbital_station_surround" {
+      kind Module
+      target WallBay
+      profile "service_bay"
+      material_role MetalAccent
+      secondary_role Trim
+      relief_depth 8
+      width 208
+      height 240
+      spacing 192
+      min_span 112
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.36
+      soft false
+      emits_light false
+      reason "Chamfered access surround with fasteners and recessed ventilation."
+    }
     rule "orb_skirting" {
       kind Sweep
       target WallFoot

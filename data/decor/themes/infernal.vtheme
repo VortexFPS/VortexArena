@@ -377,20 +377,20 @@ theme "infernal" {
   variant "brimstone" {
     display_name "Brimstone"
     grade {
-      tint 1.12 0.92 0.8
-      hue_shift 4
-      saturation 1.18
-      contrast 1.1
-      brightness 1.02
+      tint 0.96 1.08 1.26
+      hue_shift -3
+      saturation 0.63
+      contrast 0.95
+      brightness 1.32
     }
     dirt_bias 1.2
     wear_bias 1.25
     greenery_bias 0
-    light_warmth 1.1
+    light_warmth 0.48
     brightness 1.02
-    sun_color 1.32 0.58 0.22
+    sun_color 1.12 0.68 0.45
     sun_direction 0.6 -0.25 0.76
-    ambient_color 0.16 0.06 0.04
+    ambient_color 0.258 0.258 0.31
     fog_color 0.18 0.06 0.03
     fog_density 0.0008
     sky "textures/skies/distant_sunset"
@@ -412,7 +412,7 @@ theme "infernal" {
     brightness 0.88
     sun_color 0.94 0.42 0.68
     sun_direction -0.48 0.32 0.82
-    ambient_color 0.09 0.05 0.1
+    ambient_color 0.133 0.086 0.145
     fog_color 0.08 0.04 0.09
     fog_density 0.00075
     sky "textures/skies/purple_nebulae"
@@ -464,7 +464,7 @@ theme "infernal" {
     brightness 0.92
     sun_color 1.04 0.8 0.64
     sun_direction 0.52 -0.35 0.78
-    ambient_color 0.13 0.11 0.1
+    ambient_color 0.166 0.145 0.135
     fog_color 0.18 0.15 0.13
     fog_density 0.00105
     sky "textures/skies/polluted_earth"
@@ -501,6 +501,47 @@ theme "infernal" {
   }
 
   kit {
+    rule "infernal_panels" {
+      kind Module
+      target Panel
+      profile "lancet"
+      material_role MetalAccent
+      secondary_role WallMain
+      relief_depth 7.5
+      width 124
+      height 224
+      spacing 0
+      min_span 52
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.62
+      soft false
+      emits_light false
+      light_color 1 0.19 0.035
+      reason "Pointed stone recesses with fluted ribs and an illuminated boss."
+    }
+    rule "infernal_surround" {
+      kind Module
+      target WallBay
+      profile "reliquary"
+      material_role Arch
+      secondary_role Trim
+      relief_depth 8
+      width 208
+      height 240
+      spacing 192
+      min_span 112
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.36
+      soft false
+      emits_light false
+      reason "Carved archivolt with fluted jambs and radial stonework."
+    }
     rule "inf_skirting" {
       kind Sweep
       target WallFoot

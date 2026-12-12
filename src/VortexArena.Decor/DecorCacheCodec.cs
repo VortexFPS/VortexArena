@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using System.Diagnostics.CodeAnalysis;
+using System.IO.Compression;
 using System.Numerics;
 using System.Security.Cryptography;
 using System.Text;
@@ -15,7 +16,7 @@ namespace VortexArena.Decor;
 /// </summary>
 public static class DecorCacheCodec
 {
-    public const int FormatVersion = 1;
+    public const int FormatVersion = 3; // Includes the resolved room finish for cached skins.
 
     private static readonly byte[] Magic = "VDEC1"u8.ToArray();
     private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
@@ -26,6 +27,7 @@ public static class DecorCacheCodec
     private const int MaxVerticesPerPiece = 1_000_000;
     private const int MaxIndicesPerPiece = 3_000_000;
     private const int MaxMaskBytes = 256 * 256 * 4;
+    private const int MaxDecodedBytes = 256 * 1024 * 1024; // Same ceiling as a VmapBuildCache blob.
 
     /// <summary>
     /// Store an encoded <see cref="DecorSolution"/> into <paramref name="cache"/> under
@@ -75,9 +77,6 @@ public static class DecorCacheCodec
         using var ms = new MemoryStream(capacity: 8192);
         using (var w = new BinaryWriter(ms, Utf8NoBom, leaveOpen: true))
         {
-            w.Write(Magic);
-            w.Write(FormatVersion);
-
             WriteString(w, solution.ThemeId);
             WriteString(w, solution.VariantId);
             w.Write(solution.Seed);
@@ -113,12 +112,23 @@ public static class DecorCacheCodec
             w.Flush();
         }
 
-        byte[] payload = ms.ToArray();
-        byte[] checksum = SHA256.HashData(payload);
-        var finalBytes = new byte[payload.Length + Sha256Bytes];
-        Buffer.BlockCopy(payload, 0, finalBytes, 0, payload.Length);
-        Buffer.BlockCopy(checksum, 0, finalBytes, payload.Length, Sha256Bytes);
-        return finalBytes;
+        // Repeated mesh attributes and mostly empty atlas channels compress well. Feed the
+        // encoder a contiguous span, not millions of individual vertex component writes.
+        if (ms.Length > MaxDecodedBytes)
+            throw new IOException("Decoration exceeds the 256 MiB decoded cache limit.");
+        using var encoded = new MemoryStream();
+        encoded.Write(Magic);
+        using (var header = new BinaryWriter(encoded, Utf8NoBom, leaveOpen: true))
+        {
+            header.Write(FormatVersion);
+            header.Write(checked((int)ms.Length));
+        }
+        using (var compressor = new BrotliStream(encoded, CompressionLevel.Fastest, leaveOpen: true))
+            compressor.Write(ms.GetBuffer().AsSpan(0, (int)ms.Length));
+        if (encoded.Length + Sha256Bytes > MaxDecodedBytes)
+            throw new IOException("Decoration exceeds the 256 MiB cache blob limit.");
+        encoded.Write(SHA256.HashData(encoded.GetBuffer().AsSpan(0, (int)encoded.Length)));
+        return encoded.ToArray();
     }
 
     /// <summary>Decode a <c>VDEC1</c> binary payload or throw <see cref="InvalidDataException"/> on failure.</summary>
@@ -136,7 +146,8 @@ public static class DecorCacheCodec
         out string? error)
     {
         solution = null;
-        if (bytes.Length < Magic.Length + sizeof(int) + Sha256Bytes)
+        int headerSize = Magic.Length + 2 * sizeof(int);
+        if (bytes.Length < headerSize + Sha256Bytes)
         {
             error = "VDEC1 payload truncated.";
             return false;
@@ -157,17 +168,30 @@ public static class DecorCacheCodec
 
         try
         {
-            using var ms = new MemoryStream(bytes[..payloadLen].ToArray(), writable: false);
-            using var r = new BinaryReader(ms, Utf8NoBom, leaveOpen: false);
-
-            ms.Position = Magic.Length;
-            int version = r.ReadInt32();
+            int version = BinaryPrimitives.ReadInt32LittleEndian(bytes[Magic.Length..]);
             if (version != FormatVersion)
             {
                 error = $"Unsupported VDEC1 version {version} (expected {FormatVersion}).";
                 return false;
             }
 
+            int length = BinaryPrimitives.ReadInt32LittleEndian(bytes[(Magic.Length + sizeof(int))..]);
+            if (length <= 0 || length > MaxDecodedBytes)
+            {
+                error = "Invalid VDEC1 uncompressed size.";
+                return false;
+            }
+            var data = GC.AllocateUninitializedArray<byte>(length);
+            using var decoder = new BrotliDecoder();
+            var compressed = bytes[headerSize..payloadLen];
+            if (decoder.Decompress(compressed, data, out int read, out int written) != System.Buffers.OperationStatus.Done
+                || read != compressed.Length || written != length)
+            {
+                error = "Corrupt VDEC1 compressed data.";
+                return false;
+            }
+            using var ms = new MemoryStream(data, writable: false);
+            using var r = new BinaryReader(ms, Utf8NoBom, leaveOpen: false);
             if (!TryReadString(r, out string themeId)
                 || !TryReadString(r, out string variantId))
             {
@@ -263,7 +287,7 @@ public static class DecorCacheCodec
                 return false;
             }
 
-            if (ms.Position != payloadLen)
+            if (ms.Position != ms.Length)
             {
                 error = "Unexpected trailing bytes in VDEC1 payload.";
                 return false;
@@ -356,12 +380,23 @@ public static class DecorCacheCodec
 
         WriteRoleMaterial(w, s.ResolvedMaterial);
         WriteGrade(w, s.EffectiveGrade);
+        WriteString(w, s.Finish.Profile ?? string.Empty);
+        WriteString(w, s.Finish.Texture ?? string.Empty);
+        WriteVec3(w, s.Finish.Accent);
+        WriteFloat(w, s.Finish.Pitch);
+        WriteFloat(w, s.Finish.Detail);
 
         w.Write(s.MaskRes);
         int maskLen = s.BlendMaskRgba?.Length ?? 0;
         w.Write(maskLen);
         if (maskLen > 0)
             w.Write(s.BlendMaskRgba!);
+        w.Write(s.LightingRgba?.Length ?? 0);
+        if (s.LightingRgba is { } lighting) w.Write(lighting);
+        WriteVec3(w, s.MaskProjection.AxisU);
+        WriteVec3(w, s.MaskProjection.AxisV);
+        w.Write(s.MaskProjection.OffsetU);
+        w.Write(s.MaskProjection.OffsetV);
     }
 
     private static void WriteRoleMaterial(BinaryWriter w, DecorRoleMaterialSpec m)
@@ -557,9 +592,12 @@ public static class DecorCacheCodec
         if (!TryReadRoleMaterial(r, out DecorRoleMaterialSpec? resolvedMat))
             return false;
         DecorColorGrade effGrade = ReadGrade(r);
+        if (!TryReadString(r, out var profile) || !TryReadString(r, out var texture)) return false;
+        var finish = new DecorFinish(profile, texture, ReadVec3(r), ReadFloat(r), ReadFloat(r));
         int maskRes = r.ReadInt32();
         int maskLen = r.ReadInt32();
-        if (maskLen < 0 || maskLen > MaxMaskBytes)
+        if (maskRes < 0 || maskRes > 256 || maskLen < 0 || maskLen > MaxMaskBytes
+            || (maskLen != 0 && maskLen != maskRes * maskRes * 4))
             return false;
         byte[]? mask = null;
         if (maskLen > 0)
@@ -569,6 +607,12 @@ public static class DecorCacheCodec
                 return false;
         }
 
+        int numSamples = r.ReadInt32();
+        if (numSamples < 0 || numSamples > MaxMaskBytes || (numSamples != 0 && numSamples != maskLen))
+            return false;
+        byte[]? lighting = numSamples > 0 ? r.ReadBytes(numSamples) : null;
+        if (lighting != null && lighting.Length != numSamples) return false;
+        var projection = new VmapTexProjection(ReadVec3(r), ReadVec3(r), r.ReadSingle(), r.ReadSingle());
         surface = new DecorSolvedSurface
         {
             SurfaceRunId = runId,
@@ -580,7 +624,10 @@ public static class DecorCacheCodec
             SurfaceRole = role,
             ResolvedMaterial = resolvedMat!,
             EffectiveGrade = effGrade,
+            Finish = finish,
             BlendMaskRgba = mask,
+            LightingRgba = lighting,
+            MaskProjection = projection,
             MaskRes = maskRes,
             PreservedCustomTexture = preserved,
             OriginalMaterial = origMat,

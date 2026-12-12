@@ -38,6 +38,9 @@ What works today:
 - **Maps & rendering** — Q3-style `.bsp` loading (lightmaps, patches, Q3 shaders), skeletal player models,
   team colors, warpzones/portals (including combat traversal), and map-entity content (movers, hazards,
   ambient particles, weather, triggered sound/music).
+- **[Procedural decoration](docs/PROCEDURAL-DECORATION.md)** — press F8 in the map editor to apply a seeded
+  theme, tune the generated details and compare the result with the original. `./vx decorate --audit-maps`
+  inspects the complete set of pinned maps.
 - **Modes & extras** — mutators (Instagib, NIX, dodging, nades, and more), the single-player campaign,
   minigames, server chat (team/private/ignore/flood control), and a hardened client command bus.
 - **Engineering** — a frame profiler with hitch classification, a performance-debugging playbook, and a

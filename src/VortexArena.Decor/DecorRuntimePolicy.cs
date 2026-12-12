@@ -249,6 +249,7 @@ public static class DecorRuntimePolicy
     /// <summary>
     /// Same as <see cref="ResolveForRuntime(VmapDocument, DecorThemeCatalog, VmapBakedCache?, string?, string?, bool, DecorFairnessSettings?, Action{string}?)"/>,
     /// returning structured <paramref name="info"/> diagnostics (cache hit/miss, hashes, warnings, timing).
+    /// The game can supply the hash it computed before collision assigned runtime submodel names.
     /// </summary>
     public static DecorSolution? ResolveForRuntime(
         VmapDocument doc,
@@ -259,7 +260,8 @@ public static class DecorRuntimePolicy
         string? mapKey = null,
         bool populateCache = true,
         DecorFairnessSettings? fairnessSettings = null,
-        Action<string>? warn = null)
+        Action<string>? warn = null,
+        string? documentHashBeforeCollision = null)
     {
         ArgumentNullException.ThrowIfNull(doc);
         ArgumentNullException.ThrowIfNull(catalog);
@@ -327,7 +329,7 @@ public static class DecorRuntimePolicy
         string expectedVariantId = resolvedVariantSpec?.Id ?? string.Empty;
 
         // 3. Compute exact P6 cache keys: (mapHash, recipeFingerprint, themeContentHash).
-        string mapHash = VmapBuildCache.ComputeDocumentHash(doc);
+        string mapHash = documentHashBeforeCollision ?? VmapBuildCache.ComputeDocumentHash(doc);
         string recipeFp = ComputeRecipeFingerprint(doc.Decor);
         string themeHash = theme.ComputeContentHash();
         string cacheRecipeHash = ComputeRecipeThemeHash(doc.Decor, theme, catalog, recipeFp, themeHash);
@@ -409,10 +411,20 @@ public static class DecorRuntimePolicy
         {
             if (bakedCache is not null)
             {
-                bakedCache.DocumentHash = mapHash;
-                bakedCache.RecipeHash = cacheRecipeHash;
-                DecorCacheCodec.WriteToBakedCache(bakedCache, solved);
-                populated = true;
+                try
+                {
+                    DecorCacheCodec.WriteToBakedCache(bakedCache, solved);
+                    bakedCache.DocumentHash = mapHash;
+                    bakedCache.RecipeHash = cacheRecipeHash;
+                    populated = true;
+                }
+                catch (IOException ex)
+                {
+                    // An oversized result is still playable. Leave any previous cache with its old key.
+                    string saveWarn = $"[DecorRuntimePolicy] Could not cache decoration: {ex.Message}";
+                    warning = warning is null ? saveWarn : warning + " " + saveWarn;
+                    EmitWarning(saveWarn, warn);
+                }
             }
 
             if (!string.IsNullOrWhiteSpace(cacheDir))

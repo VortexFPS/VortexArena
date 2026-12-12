@@ -53,6 +53,8 @@ public sealed partial class DecorRenderer : Node3D
         public readonly Color FogLightColor;
         public readonly float FogDensity;
         public readonly float FogSkyAffect;
+        public readonly Godot.Environment.ToneMapper Tonemapper;
+        public readonly bool AmbientOcclusionEnabled;
 
         public SavedEnvironmentState(Godot.Environment env)
         {
@@ -66,6 +68,8 @@ public sealed partial class DecorRenderer : Node3D
             FogLightColor = env.FogLightColor;
             FogDensity = env.FogDensity;
             FogSkyAffect = env.FogSkyAffect;
+            Tonemapper = env.TonemapMode;
+            AmbientOcclusionEnabled = env.SsaoEnabled;
         }
 
         public void Restore()
@@ -81,6 +85,8 @@ public sealed partial class DecorRenderer : Node3D
             Env.FogLightColor = FogLightColor;
             Env.FogDensity = FogDensity;
             Env.FogSkyAffect = FogSkyAffect;
+            Env.TonemapMode = Tonemapper;
+            Env.SsaoEnabled = AmbientOcclusionEnabled;
         }
     }
 
@@ -92,6 +98,7 @@ public sealed partial class DecorRenderer : Node3D
         public readonly float LightEnergy;
         public readonly Transform3D Transform;
         public readonly bool ShadowEnabled;
+        public readonly float ShadowDistance;
 
         public SavedSunState(DirectionalLight3D sun)
         {
@@ -101,6 +108,7 @@ public sealed partial class DecorRenderer : Node3D
             LightEnergy = sun.LightEnergy;
             Transform = sun.Transform;
             ShadowEnabled = sun.ShadowEnabled;
+            ShadowDistance = sun.DirectionalShadowMaxDistance;
         }
 
         public void Restore()
@@ -112,6 +120,7 @@ public sealed partial class DecorRenderer : Node3D
             Sun.LightEnergy = LightEnergy;
             Sun.Transform = Transform;
             Sun.ShadowEnabled = ShadowEnabled;
+            Sun.DirectionalShadowMaxDistance = ShadowDistance;
         }
     }
 
@@ -139,6 +148,7 @@ public sealed partial class DecorRenderer : Node3D
     private SavedEnvironmentState? _savedEnv;
     private SavedSunState? _savedSun;
     private bool _atmosphereApplied;
+    public bool ControlsSceneLighting => _atmosphereApplied && !_lightingConfig.PreserveOriginalMapLights;
     private bool _solidDiagnosticBuilt;
 
     private bool _cutawayEnabled;
@@ -248,6 +258,12 @@ public sealed partial class DecorRenderer : Node3D
         _solution = solution;
         _document = doc;
         _assets = assets;
+        _lightingConfig = DecorLightingPreviewConfig.Build(
+            solution,
+            keepCustomLights: keepCustomLights,
+            maxDynamicPreviewLights: maxDynamicPreviewLights,
+            authoredLightRoomIds: authoredLightRoomIds,
+            brightnessScale: previewBrightnessScale);
         _solidDiagnosticBuilt = false;
 
         // Index pieces for O(1) highlight lookup.
@@ -266,12 +282,6 @@ public sealed partial class DecorRenderer : Node3D
         BuildSurfaceMaterialsAndOverlays(solution, doc, assets);
 
         // 3. Budgeted dynamic preview lights + complete P3 bake light config.
-        _lightingConfig = DecorLightingPreviewConfig.Build(
-            solution,
-            keepCustomLights: keepCustomLights,
-            maxDynamicPreviewLights: maxDynamicPreviewLights,
-            authoredLightRoomIds: authoredLightRoomIds,
-            brightnessScale: previewBrightnessScale);
         BuildDynamicPreviewLights(_lightingConfig);
 
         // 4. Re-apply active compare mode, cutaway, and piece highlight cleanly.
@@ -600,7 +610,7 @@ public sealed partial class DecorRenderer : Node3D
         }
     }
 
-    private static ArrayMesh? UploadBatchArrayMesh(DecorMeshBatch batch)
+    private ArrayMesh? UploadBatchArrayMesh(DecorMeshBatch batch)
     {
         batch.BuildGodotSpaceBuffers(
             out NVec3[] pos,
@@ -623,8 +633,39 @@ public sealed partial class DecorRenderer : Node3D
             gPos[i] = new Vector3(pos[i].X, pos[i].Y, pos[i].Z);
             gNorm[i] = new Vector3(norm[i].X, norm[i].Y, norm[i].Z);
             gUv[i] = new Vector2(uvs[i].X, uvs[i].Y);
-            gUv2[i] = gUv[i];
             gCol[i] = new Color(cols[i].X, cols[i].Y, cols[i].Z, cols[i].W);
+        }
+
+        // Kit meshes have no painted mask. Encode flexibility in UV2.x and the
+        // foliage flag in UV2.y per piece, even when batched alongside other props.
+        foreach (var range in batch.PieceRanges)
+        {
+            if (!_piecesById.TryGetValue(range.PieceId, out var piece)) continue;
+            if (piece.TargetClass == DecorTargetClass.Panel)
+            {
+                for (int i = range.VertexStart; i < range.VertexStart + range.VertexCount; i++)
+                    if (cols[i].W == 0) gUv2[i] = new Vector2(1.1f, -1f);
+            }
+            if (piece.EmitsLight && piece.LayerKind == DecorKitRuleKind.LightFixture)
+            {
+                // Fixture meshes use bright vertex colours for the lens, muted ones for the housing.
+                for (int i = range.VertexStart; i < range.VertexStart + range.VertexCount; i++)
+                {
+                    var c = cols[i];
+                    if (MathF.Max(c.X, MathF.Max(c.Y, c.Z)) < 0.76f) continue;
+                    gCol[i] = new Color(piece.LightColor.X, piece.LightColor.Y, piece.LightColor.Z);
+                    gUv2[i] = new Vector2(Math.Min(piece.LightIntensity, 2f), -1f);
+                }
+            }
+            if (piece.ProfileOrModuleId is not ("hanging_vines" or "ivy_patch" or "fern_cluster" or "moss_clump"))
+                continue;
+            float reach = MathF.Max(1f, (piece.BoundsMax - piece.BoundsMin).Length());
+            for (int i = range.VertexStart; i < range.VertexStart + range.VertexCount; i++)
+            {
+                float distance = NVec3.Distance(batch.MergedMesh.Vertices[i], piece.AnchorPos);
+                float weight = piece.ProfileOrModuleId == "moss_clump" ? 0f : Math.Clamp(distance / reach, 0, 1);
+                gUv2[i] = new Vector2(weight * weight, 1f);
+            }
         }
 
         var arrays = new Godot.Collections.Array();
@@ -671,6 +712,8 @@ public sealed partial class DecorRenderer : Node3D
             alphaCutoff: batch.IsSoft && alphaCutoff <= 0f ? 0.35f : alphaCutoff,
             mode: shaderMode);
 
+        SetIndirectLight(mat);
+        mat.SetShaderParameter(EditorDecorShader.VertexTintParam, true);
         if (batch.IsGlass)
             mat.SetShaderParameter(EditorDecorShader.GlassAlphaParam, 0.62f);
 
@@ -682,34 +725,22 @@ public sealed partial class DecorRenderer : Node3D
         if (solution.Surfaces.Count == 0)
             return;
 
-        for (int i = 0; i < solution.Surfaces.Count; i++)
+        if (doc is null)
         {
-            DecorSolvedSurface surface = solution.Surfaces[i];
-            if (surface is null || surface.PreservedCustomTexture)
-                continue;
+            foreach (var run in solution.Surfaces)
+                if (!run.PreservedCustomTexture)
+                    RegisterMaterial([run], CreateSurfaceMaterial(run, assets, run.BlendMaskRgba, run.MaskRes));
+            return;
+        }
 
-            ShaderMaterial mat = CreateSurfaceMaterial(surface, assets);
-            _resolvedSurfaceMaterials[surface.SurfaceRunId] = mat;
-            _activeMaterials.Add(mat);
-
-            if (surface.SourceFaces.Count > 0)
-            {
-                for (int f = 0; f < surface.SourceFaces.Count; f++)
-                    _resolvedFaceMaterials[surface.SourceFaces[f]] = mat;
-            }
-            else if (surface.BrushId > 0 && surface.FaceIndex >= 0)
-            {
-                _resolvedFaceMaterials[(surface.BrushId, surface.FaceIndex)] = mat;
-            }
-
-            if (doc is null)
-                continue;
-
-            DecorSurfaceSkinMesh skin = DecorSurfaceSkinBuilder.Build(doc, surface);
-            if (skin.IsEmpty)
-                continue;
-
-            ArrayMesh? skinMesh = UploadSurfaceSkinMesh(skin);
+        foreach (var batch in DecorSkinBatcher.Build(doc, solution.Surfaces))
+        {
+            var surface = batch.Runs[0];
+            var mat = CreateSurfaceMaterial(surface, assets, batch.Atlas, batch.Size);
+            if (CreateAtlasTexture(batch.LightingRgba, batch.Size) is { } lighting)
+                mat.SetShaderParameter(EditorDecorShader.LightingTexParam, lighting);
+            RegisterMaterial(batch.Runs, mat);
+            ArrayMesh? skinMesh = UploadSurfaceSkinMesh(batch.Skin);
             if (skinMesh is null)
                 continue;
 
@@ -726,7 +757,28 @@ public sealed partial class DecorRenderer : Node3D
         }
     }
 
-    private static ShaderMaterial CreateSurfaceMaterial(DecorSolvedSurface surface, AssetSystem? assets)
+    private void RegisterMaterial(DecorSolvedSurface[] runs, ShaderMaterial mat)
+    {
+        _activeMaterials.Add(mat);
+        foreach (var run in runs)
+        {
+            _resolvedSurfaceMaterials[run.SurfaceRunId] = mat;
+            foreach (var face in run.SourceFaces) _resolvedFaceMaterials[face] = mat;
+            if (run.SourceFaces.Count == 0 && run.BrushId > 0 && run.FaceIndex >= 0)
+                _resolvedFaceMaterials[(run.BrushId, run.FaceIndex)] = mat;
+        }
+    }
+
+    private void SetIndirectLight(ShaderMaterial mat)
+    {
+        if (_lightingConfig.PreserveOriginalMapLights) return;
+        // A small diffuse contribution retains the colour of materials in deep alcoves.
+        var ambient = _lightingConfig.AmbientColorRgb;
+        var tint = new Vector3(ambient.X, ambient.Y, ambient.Z).Lerp(Vector3.One, .76f);
+        mat.SetShaderParameter(EditorDecorShader.BounceParam, tint * (.15f * MathF.Sqrt(_lightingConfig.AmbientEnergy)));
+    }
+
+    private ShaderMaterial CreateSurfaceMaterial(DecorSolvedSurface surface, AssetSystem? assets, byte[]? mask, int size)
     {
         DecorRoleMaterialSpec spec = surface.ResolvedMaterial;
         ResolveTextures(assets, spec.BaseTexture, out Texture2D? baseTex, out Texture2D? normalTex,
@@ -744,9 +796,9 @@ public sealed partial class DecorRenderer : Node3D
             }
         }
 
-        Texture2D? blendMaskTex = CreateBlendMaskTexture(surface.BlendMaskRgba, surface.MaskRes);
+        Texture2D? blendMaskTex = CreateAtlasTexture(mask, size);
 
-        return EditorDecorShader.CreateMaterial(
+        var mat = EditorDecorShader.CreateMaterial(
             roleSpec: spec,
             variantGrade: DecorColorGrade.Identity,
             baseTex: baseTex,
@@ -759,9 +811,36 @@ public sealed partial class DecorRenderer : Node3D
             mode: EditorDecorShaderMode.Lit,
             useTriplanarOverlays: true,
             useWorldMask: blendMaskTex is null);
+        SetIndirectLight(mat);
+        var finish = surface.Finish;
+        if (finish.Detail > 0 && !string.IsNullOrEmpty(finish.Texture))
+        {
+            ResolveTextures(assets, finish.Texture, out Texture2D? insert, out _, out _, out _, out _);
+            if (insert is not null)
+            {
+                int family = finish.Profile switch
+                {
+                    "heat_sink" or "conduit" => 1, "carapace" => 2, "lattice" => 3, _ => 4,
+                };
+                mat.SetShaderParameter(EditorDecorShader.FinishFamilyParam, family);
+                mat.SetShaderParameter(EditorDecorShader.FinishTexParam, insert);
+                mat.SetShaderParameter(EditorDecorShader.FinishPitchParam, finish.Pitch);
+                mat.SetShaderParameter(EditorDecorShader.FinishDetailParam, finish.Detail);
+                mat.SetShaderParameter(EditorDecorShader.FinishAccentParam,
+                    new Vector3(finish.Accent.X, finish.Accent.Y, finish.Accent.Z));
+            }
+        }
+        int seed = _solution?.Seed ?? 0;
+        mat.SetShaderParameter(EditorDecorShader.WeatherSeedParam,
+            new Vector3(seed & 1023, (seed >> 10) & 1023, (seed >> 20) & 1023) * 3.73f);
+        if (assets?.ResolveLightmapDiffuse(spec.BaseTexture).Gloss is { } gloss)
+            mat.SetShaderParameter(EditorDecorShader.GlossTexParam, gloss);
+        if (spec.Role is SurfaceRole.MetalAccent or SurfaceRole.Trim or SurfaceRole.DoorFrame)
+            mat.SetShaderParameter(EditorDecorShader.MetallicParam, 0.38f);
+        return mat;
     }
 
-    private static ImageTexture? CreateBlendMaskTexture(byte[]? rgba, int res)
+    private static ImageTexture? CreateAtlasTexture(byte[]? rgba, int res)
     {
         if (rgba is null || res < 2 || rgba.Length != res * res * 4)
             return null;
@@ -818,7 +897,7 @@ public sealed partial class DecorRenderer : Node3D
                 Name = $"DecorLight_{i}_{pl.SourceKind}",
                 Position = new Vector3(pl.PositionGodot.X, pl.PositionGodot.Y, pl.PositionGodot.Z),
                 LightColor = new Color(pl.ColorRgb.X, pl.ColorRgb.Y, pl.ColorRgb.Z),
-                LightEnergy = pl.Energy,
+                LightEnergy = pl.Energy * 0.6f,
                 OmniRange = pl.RangeQuake,
                 OmniAttenuation = pl.Attenuation,
                 ShadowEnabled = false,
@@ -962,15 +1041,26 @@ public sealed partial class DecorRenderer : Node3D
                 }
             }
 
+            _targetEnv.TonemapMode = Godot.Environment.ToneMapper.Filmic;
+            // Layered skins already carry visibility in the light atlas. Screen-space AO
+            // can black out adjacent unskinned faces, even at its minimum intensity.
+            if (!config.PreserveOriginalMapLights)
+                _targetEnv.SsaoEnabled = false;
+
             // Ambient
             if (!config.PreserveOriginalMapLights && config.AmbientEnergy > 0f)
             {
                 _targetEnv.AmbientLightSource = Godot.Environment.AmbientSource.Color;
+                // The skin atlas bakes local emitters and visibility but has no indirect
+                // colour bounce. Recover a neutral component in dim, colour-cast shadows.
+                // Keep the response monotonic, even when the brightness dial is very low.
+                float energy = config.AmbientEnergy;
+                float indirect = MathF.Sqrt(energy * 0.62f);
                 _targetEnv.AmbientLightColor = new Color(
                     config.AmbientColorRgb.X,
                     config.AmbientColorRgb.Y,
-                    config.AmbientColorRgb.Z);
-                _targetEnv.AmbientLightEnergy = config.AmbientEnergy;
+                    config.AmbientColorRgb.Z).Lerp(Colors.White, Math.Clamp(0.38f + (1f - energy / indirect) * 0.48f, 0, 1));
+                _targetEnv.AmbientLightEnergy = indirect;
             }
 
             // Fog
@@ -981,8 +1071,9 @@ public sealed partial class DecorRenderer : Node3D
                     config.FogColorRgb.X,
                     config.FogColorRgb.Y,
                     config.FogColorRgb.Z);
-                _targetEnv.FogDensity = config.FogDensity;
-                _targetEnv.FogSkyAffect = config.FogSkyAffect;
+                // Distances here are Quake units. Keep the near field legible even in large atriums.
+                _targetEnv.FogDensity = MathF.Min(0.00042f, config.FogDensity * 0.28f);
+                _targetEnv.FogSkyAffect = config.FogSkyAffect * .48f;
             }
         }
 
@@ -996,8 +1087,10 @@ public sealed partial class DecorRenderer : Node3D
                 _targetSun.Visible = config.HasSun;
                 if (config.HasSun)
                 {
-                    _targetSun.LightColor = new Color(config.SunColorRgb.X, config.SunColorRgb.Y, config.SunColorRgb.Z);
-                    _targetSun.LightEnergy = config.SunEnergy;
+                    _targetSun.LightColor = new Color(config.SunColorRgb.X, config.SunColorRgb.Y, config.SunColorRgb.Z).Lerp(Colors.White, 0.22f);
+                    _targetSun.LightEnergy = config.SunEnergy * 0.57f;
+                    _targetSun.ShadowEnabled = true;
+                    _targetSun.DirectionalShadowMaxDistance = MathF.Max(2048, _targetSun.DirectionalShadowMaxDistance);
 
                     Vector3 travel = new Vector3(
                         config.SunTravelDirectionGodot.X,

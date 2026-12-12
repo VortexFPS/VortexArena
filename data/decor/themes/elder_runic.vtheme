@@ -362,9 +362,9 @@ theme "elder_runic" {
     grade {
       tint 0.98 0.96 0.86
       hue_shift 4
-      saturation 1.02
-      contrast 1.08
-      brightness 0.94
+      saturation 0.918
+      contrast 0.983
+      brightness 1.062
     }
     dirt_bias 1.35
     wear_bias 1.25
@@ -373,7 +373,7 @@ theme "elder_runic" {
     brightness 0.92
     sun_color 0.9 0.86 0.62
     sun_direction 0.48 -0.32 0.82
-    ambient_color 0.1 0.11 0.08
+    ambient_color 0.222 0.24 0.187
     fog_color 0.1 0.11 0.07
     fog_density 0.0008
     sky "textures/skies/polluted_earth"
@@ -384,9 +384,9 @@ theme "elder_runic" {
     grade {
       tint 0.86 0.84 1.12
       hue_shift -24
-      saturation 1.18
-      contrast 1.14
-      brightness 0.92
+      saturation 1.062
+      contrast 1.037
+      brightness 1.04
     }
     dirt_bias 0.9
     wear_bias 1.05
@@ -395,7 +395,7 @@ theme "elder_runic" {
     brightness 0.9
     sun_color 0.76 0.68 1.14
     sun_direction -0.44 0.34 0.83
-    ambient_color 0.08 0.07 0.14
+    ambient_color 0.183 0.167 0.281
     fog_color 0.07 0.06 0.13
     fog_density 0.00075
     sky "textures/skies/purple_nebulae"
@@ -406,9 +406,9 @@ theme "elder_runic" {
     grade {
       tint 1.18 0.82 0.74
       hue_shift -8
-      saturation 1.16
-      contrast 1.16
-      brightness 0.92
+      saturation 1.044
+      contrast 1.056
+      brightness 1.04
     }
     dirt_bias 1.2
     wear_bias 1.35
@@ -417,13 +417,54 @@ theme "elder_runic" {
     brightness 0.9
     sun_color 1.22 0.46 0.36
     sun_direction 0.62 -0.22 0.75
-    ambient_color 0.14 0.06 0.06
+    ambient_color 0.281 0.151 0.151
     fog_color 0.15 0.06 0.05
     fog_density 0.00085
     sky "textures/skies/distant_sunset"
   }
 
   kit {
+    rule "elder_runic_panels" {
+      kind Module
+      target Panel
+      profile "lancet"
+      material_role MetalAccent
+      secondary_role WallUpper
+      relief_depth 7.5
+      width 146
+      height 200
+      spacing 0
+      min_span 52
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.62
+      soft false
+      emits_light false
+      light_color 0.35 1 0.48
+      reason "Pointed stone recesses with fluted ribs and an illuminated boss."
+    }
+    rule "elder_runic_surround" {
+      kind Module
+      target WallBay
+      profile "reliquary"
+      material_role Arch
+      secondary_role Trim
+      relief_depth 8
+      width 208
+      height 240
+      spacing 192
+      min_span 112
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.36
+      soft false
+      emits_light false
+      reason "Carved archivolt with fluted jambs and radial stonework."
+    }
     rule "eld_skirting" {
       kind Sweep
       target WallFoot

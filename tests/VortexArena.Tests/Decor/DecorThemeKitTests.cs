@@ -499,7 +499,7 @@ public sealed class DecorThemeKitTests
     [Fact]
     public void KitGeometry_AllModules_ProduceValidDeterministicMeshes()
     {
-        Assert.Equal(16, DecorKitGeometry.ModuleIds.Count);
+        Assert.Equal(24, DecorKitGeometry.ModuleIds.Count);
 
         var spec = new DecorModuleSpec(
             Origin: new Vector3(100f, 200f, 0f),

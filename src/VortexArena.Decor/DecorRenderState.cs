@@ -1010,6 +1010,22 @@ public static class DecorSurfaceSkinBuilder
         ArgumentNullException.ThrowIfNull(doc);
         ArgumentNullException.ThrowIfNull(surface);
 
+        return Build(IndexBrushes(doc), doc.Patches.ToDictionary(p => p.Id), surface, normalOffset);
+    }
+
+    internal static Dictionary<int, VmapBrush> IndexBrushes(VmapDocument doc)
+    {
+        var brushes = doc.Brushes.ToDictionary(b => b.Id);
+        int id = -1;
+        if (doc.Blocks.TotalBlockCount > 0)
+            foreach (var b in VmapBlockConvert.BuildBrushes(doc.Blocks, () => id--))
+                brushes[b.Id] = b;
+        return brushes;
+    }
+
+    internal static DecorSurfaceSkinMesh Build(Dictionary<int, VmapBrush> brushById,
+        Dictionary<int, VmapPatch> patches, DecorSolvedSurface surface, float normalOffset)
+    {
         var result = new DecorSurfaceSkinMesh
         {
             SurfaceRunId = surface.SurfaceRunId,
@@ -1021,10 +1037,6 @@ public static class DecorSurfaceSkinBuilder
 
         float offset = float.IsFinite(normalOffset) ? Math.Clamp(normalOffset, 0.02f, 2f) : DefaultNormalOffset;
 
-        var brushById = new Dictionary<int, VmapBrush>(doc.Brushes.Count);
-        for (int i = 0; i < doc.Brushes.Count; i++)
-            brushById[doc.Brushes[i].Id] = doc.Brushes[i];
-
         IReadOnlyList<(int BrushId, int FaceIndex)> faces = surface.SourceFaces.Count > 0
             ? surface.SourceFaces
             : (surface.BrushId > 0 && surface.FaceIndex >= 0
@@ -1034,6 +1046,30 @@ public static class DecorSurfaceSkinBuilder
         for (int f = 0; f < faces.Count; f++)
         {
             (int brushId, int faceIdx) = faces[f];
+            if (brushId == 0 && patches.TryGetValue(faceIdx, out var patch) && patch.IsValid)
+            {
+                // Match the real renderer at every Bezier sample, including non-planar seams.
+                var one = new VmapDocument();
+                one.Patches.Add(patch);
+                foreach (var grid in VmapGeometryBuilder.BuildSurfaces(one))
+                {
+                    int first = result.VerticesQuake.Count;
+                    int steps = VmapGeometryBuilder.DefaultPatchSubdivisions;
+                    int stride = steps + 1;
+                    int cols = patch.Width / 2, rows = patch.Height / 2;
+                    for (int i = 0; i < grid.Positions.Count; i++)
+                    {
+                        int tile = i / (stride * stride);
+                        result.VerticesQuake.Add(grid.Positions[i] + grid.Normals[i] * offset);
+                        result.NormalsQuake.Add(grid.Normals[i]);
+                        result.Uv1.Add(grid.Uvs[i]);
+                        result.Uv2.Add(new Vector2((tile % cols + i % stride / (float)steps) / cols,
+                            (tile / cols + i / stride % stride / (float)steps) / rows));
+                    }
+                    foreach (int index in grid.Indices) result.Indices.Add(first + index);
+                }
+                continue;
+            }
             if (!brushById.TryGetValue(brushId, out VmapBrush? brush))
                 continue;
             if (brush.IsToolBrush || faceIdx < 0 || faceIdx >= brush.Faces.Count)
@@ -1083,7 +1119,9 @@ public static class DecorSurfaceSkinBuilder
                 result.Uv1.Add(proj.Evaluate(wp));
                 float u2 = Math.Clamp((Vector3.Dot(wp, axisU) - uMin) / uSpan, 0f, 1f);
                 float v2 = Math.Clamp((Vector3.Dot(wp, axisV) - vMin) / vSpan, 0f, 1f);
-                result.Uv2.Add(new Vector2(u2, v2));
+                result.Uv2.Add(surface.MaskProjection.IsValid
+                    ? Vector2.Clamp(surface.MaskProjection.Evaluate(wp), Vector2.Zero, Vector2.One)
+                    : new Vector2(u2, v2));
             }
 
             // Fan-triangulate with guaranteed outward clockwise winding in Quake space (matches Godot front face).

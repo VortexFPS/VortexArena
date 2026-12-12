@@ -63,6 +63,8 @@ public sealed partial class EditorDecorateWorkspace : Control
     private EditorController? _controller;
     private InterpretedMap? _interpretedMap;
     private DecorFieldSampler? _fieldSampler;
+    private DecorPreviewQueue? _preview;
+    private bool _previewFailed;
     private DecorSolution? _solution;
 
     // Change-gating keys
@@ -660,6 +662,23 @@ public sealed partial class EditorDecorateWorkspace : Control
             RefinePanel.Visible = false;
             FinishPanel.Visible = false;
             EmitUnderstandStateIfChanged();
+            // A mapper can switch to Play while a large map is still generating. Publish
+            // only to the original, unchanged document, never to its replacement.
+            if (_preview?.Pending == true)
+            {
+                if (controller?.Document is { } current && ReferenceEquals(current, _solvedDoc)
+                    && controller.GeometryVersion == _interpretedGeomVer
+                    && current.Blocks.BlockVersion == _interpretedBlockVer
+                    && current.Decor.DecorVersion == _solvedDecorVer)
+                    CollectPreview();
+                else
+                {
+                    _preview = null;
+                    _forceReinterpret = true;
+                    _solution = null;
+                    SolutionChanged?.Invoke(null);
+                }
+            }
             return;
         }
 
@@ -687,7 +706,13 @@ public sealed partial class EditorDecorateWorkspace : Control
             _forceReinterpret = false;
             _interpretedMap = MapInterpreter.Interpret(doc);
             _interpretedMapFp = _interpretedMap.ComputeFingerprint();
-            _fieldSampler = new DecorFieldSampler(doc, _interpretedMap);
+            _fieldSampler = null;
+            if (_solution != null || _preview?.Pending == true)
+            {
+                _solution = null;
+                SolutionChanged?.Invoke(null);
+            }
+            _preview = null;
             _interpretedDoc = doc;
             _interpretedGeomVer = geomVer;
             _interpretedBlockVer = blockVer;
@@ -712,14 +737,13 @@ public sealed partial class EditorDecorateWorkspace : Control
         if (needSolve)
         {
             _forceResolve = false;
+            _previewFailed = false;
             DecorThemePack? theme = ResolveActiveTheme();
             if (theme is null)
             {
-                if (_solution is not null)
-                {
-                    _solution = null;
-                    SolutionChanged?.Invoke(null);
-                }
+                _preview = null;
+                _solution = null;
+                SolutionChanged?.Invoke(null);
             }
             else
             {
@@ -735,25 +759,24 @@ public sealed partial class EditorDecorateWorkspace : Control
                     && string.Equals(_solution.ThemeId, theme.Id, StringComparison.OrdinalIgnoreCase);
 
                 InterpretedMap interpreted = _interpretedMap!;
-                _solution = canRoomSolve
-                    ? DecorSolver.SolveRoom(
-                        doc,
-                        interpreted,
-                        roomSolveId!.Value,
-                        theme,
-                        existing: _solution,
-                        fields: _fieldSampler,
-                        themeCatalog: _catalog,
-                        fairnessSettings: settings)
-                    : DecorSolver.Solve(
-                        doc,
-                        interpreted,
-                        theme,
-                        fields: _fieldSampler,
-                        themeCatalog: _catalog,
-                        fairnessSettings: settings);
-
-                SolutionChanged?.Invoke(_solution);
+                if (interpreted.Surfaces.Count >= 256)
+                {
+                    _preview ??= new DecorPreviewQueue(doc, interpreted);
+                    _preview.Submit(doc.Decor.Recipe, theme, _catalog, settings,
+                        canRoomSolve ? roomSolveId : null, canRoomSolve ? _solution : null);
+                    // Retain the last frame visually, but don't let Refine/Finish use stale geometry.
+                    _solution = null;
+                }
+                else
+                {
+                    _fieldSampler ??= new DecorFieldSampler(doc, interpreted);
+                    _solution = canRoomSolve
+                        ? DecorSolver.SolveRoom(doc, interpreted, roomSolveId!.Value, theme, existing: _solution,
+                            fields: _fieldSampler, themeCatalog: _catalog, fairnessSettings: settings)
+                        : DecorSolver.Solve(doc, interpreted, theme, fields: _fieldSampler,
+                            themeCatalog: _catalog, fairnessSettings: settings);
+                    SolutionChanged?.Invoke(_solution);
+                }
             }
 
             _solvedDoc = doc;
@@ -763,6 +786,8 @@ public sealed partial class EditorDecorateWorkspace : Control
             _solvedReliefLimit = reliefLimit;
         }
 
+        CollectPreview();
+
         // 3. Sync visible step panel & Step 1 overlay state.
         SyncVisiblePanels();
         EmitUnderstandStateIfChanged();
@@ -771,6 +796,19 @@ public sealed partial class EditorDecorateWorkspace : Control
     // =============================================================================================
     //  Internal Coordination Helpers
     // =============================================================================================
+
+    private void CollectPreview()
+    {
+        if (_preview?.TryTake() is not { } result) return;
+        _solution = result.Solution;
+        if (result.Error is { } error)
+        {
+            _previewFailed = true;
+            Log.Warn($"Decor preview failed: {error}");
+            _toastCallback?.Invoke("Could not generate the style preview", EditorTone.Bad);
+        }
+        SolutionChanged?.Invoke(_solution);
+    }
 
     private void EnsureCatalogLoaded()
     {
@@ -802,7 +840,8 @@ public sealed partial class EditorDecorateWorkspace : Control
         if (step == DecorateStep.Understand)
             UnderstandPanel.OffsetTop = EditorHudStyle.Px(StepPanelTopOffsetPx, _hudScale);
 
-        StylePanel.Sync(_document, _catalog, activeTheme, _solution, visible: step == DecorateStep.Style);
+        StylePanel.Sync(_document, _catalog, activeTheme, _solution, visible: step == DecorateStep.Style,
+            generating: _preview?.Pending == true, failed: _previewFailed);
         RefinePanel.Sync(_document, _interpretedMap, _catalog, activeTheme, _solution, State, visible: step == DecorateStep.Refine);
         FinishPanel.Sync(_document, _interpretedMap, activeTheme, _solution, State, visible: step == DecorateStep.Finish);
     }

@@ -59,6 +59,10 @@ public sealed class DecorFieldSampler
     private readonly record struct CorridorSegment(Vector3 A, Vector3 B, float HalfWidth);
 
     private readonly InterpretedMap _map;
+    internal readonly Dictionary<int, VmapBrush> Brushes;
+    internal readonly Dictionary<int, VmapPatch> Patches;
+    // Geometry probes do not depend on variant, seed or dials. Reuse them during slider edits.
+    private readonly Dictionary<(Vector3, Vector3), DecorFieldSample> _samples = new();
     private readonly List<TraceSolid> _solids = new();
     private readonly Dictionary<(int X, int Y, int Z), List<int>> _grid = new();
     private readonly List<(Vector3 Min, Vector3 Max)> _liquidBoxes = new();
@@ -80,6 +84,8 @@ public sealed class DecorFieldSampler
     {
         ArgumentNullException.ThrowIfNull(doc);
         _map = interpreted ?? MapInterpreter.Interpret(doc);
+        Brushes = DecorSurfaceSkinBuilder.IndexBrushes(doc);
+        Patches = doc.Patches.ToDictionary(p => p.Id);
 
         BuildSolidAccelerator(doc, out _worldMin, out _worldMax);
         BuildTrafficAndWindowContext();
@@ -95,6 +101,7 @@ public sealed class DecorFieldSampler
     public DecorFieldSample Sample(Vector3 worldPos, Vector3 surfaceNormal)
     {
         Vector3 n = surfaceNormal.LengthSquared() > 1e-6f ? Vector3.Normalize(surfaceNormal) : Vector3.UnitZ;
+        if (_samples.TryGetValue((worldPos, n), out var cached)) return cached;
         Vector3 origin = worldPos + n * 1.75f;
 
         float enclosure = SampleEnclosure(origin, n);
@@ -103,12 +110,14 @@ public sealed class DecorFieldSampler
         float trafficWear = SampleTrafficWear(worldPos, n, floorHeight);
         float dampness = SampleDampness(worldPos, n, enclosure, skyExposure, floorHeight);
 
-        return new DecorFieldSample(
+        var sample = new DecorFieldSample(
             Enclosure: Math.Clamp(enclosure, 0f, 1f),
             SkyExposure: Math.Clamp(skyExposure, 0f, 1f),
             FloorHeight: MathF.Max(0f, floorHeight),
             TrafficWear: Math.Clamp(trafficWear, 0f, 1f),
             Dampness: Math.Clamp(dampness, 0f, 1f));
+        if (_samples.Count < 262144) _samples[(worldPos, n)] = sample;
+        return sample;
     }
 
     // =============================================================================================
@@ -193,6 +202,82 @@ public sealed class DecorFieldSampler
 
         return Math.Clamp(MathF.Max(directSky, directSky * 0.85f + windowBleed), 0f, 1f);
     }
+
+    internal bool BlocksLight(Vector3 origin, Vector3 direction, float distance)
+        => TraceRay(origin, direction, distance - 0.5f, out _, out _, out _, skipGlass: true);
+
+    // A watershed portal can cross entirely open air. A rigid frame needs two coplanar,
+    // load-bearing sides. Find the actual surface depth rather than the voxel boundary.
+    internal bool TryDoorMount(InterpretedFeature door, Vector3 normal, out Vector3 mount)
+    {
+        mount = (door.Center with { Z = door.ClearMin.Z }) + normal * (.5f * door.Depth + .25f);
+        if (door.FromBlockLayer) return true;
+        if (MathF.Abs(normal.Z) > .01f) return false;
+        Vector3 right = Vector3.Cross(Vector3.UnitZ, normal);
+        float radius = Math.Clamp(_map.Voxels.CellSize * 2.5f, 28, 72);
+        float distance = -1;
+        foreach (float sign in new[] { -1f, 1f })
+        foreach (float z in new[] { .16f, .67f })
+        {
+            var p = mount + right * (sign * (door.Width * .5f + Math.Clamp(door.Width * .084f, 5, 13)))
+                + Vector3.UnitZ * (door.Height * z);
+            if (!TraceRay(p + normal * radius, -normal, radius * 2, out float t, out bool sky, out bool glass)
+                || sky || glass || t < 1 || (distance >= 0 && MathF.Abs(t - distance) > 1)) return false;
+            distance = t;
+        }
+        mount += normal * (radius - distance + .2f);
+        return true;
+    }
+
+    // A recessed opening or a passage between staggered walls can still be worth inspecting
+    // even if the two sides do not meet the stricter requirements for mounting a rigid frame.
+    internal bool HasPassage(Vector3 point, Vector3 normal, float width)
+    {
+        if (MathF.Abs(normal.Z) > .01f || !TraceRay(point, -Vector3.UnitZ, 90, out float height,
+            out bool sky, out _) || sky || height < 14) return false;
+        var side = Vector3.Cross(Vector3.UnitZ, normal);
+        foreach (float sign in new[] {-1, 1})
+        {
+            if (!TraceRay(point, side * sign, width * .75f + 40, out float t, out sky, out _)
+                || sky || t < 14 || TraceRay(point, normal * sign, 22, out _, out _, out _)) return false;
+        }
+        return true;
+    }
+
+    internal bool TryRoomSightline(Vector3 eye, Vector3 direction, out Vector3 target)
+    {
+        target = default;
+        if (!TraceRay(eye, direction, 1100, out float distance, out bool sky, out _)
+            || sky || distance < 90) return false;
+        target = eye + direction * (distance - 4);
+        return true;
+    }
+
+    internal bool TryCameraEye(Vector3 probe, out Vector3 eye)
+    {
+        eye = default;
+        if (!TraceRay(probe, -Vector3.UnitZ, 196, out float distance, out bool sky, out bool glass)
+            || sky || glass || distance < 1) return false;
+        eye = probe + Vector3.UnitZ * (46 - distance);
+        return !TraceRay(eye, -Vector3.UnitZ, 45, out _, out _, out _);
+    }
+
+    internal bool ClearCamera(Vector3 eye, Vector3 direction, float length)
+    {
+        if (TraceRay(eye, direction, length, out _, out _, out _)) return false;
+        foreach (var axis in new[] { Vector3.UnitX, -Vector3.UnitX, Vector3.UnitY, -Vector3.UnitY, Vector3.UnitZ })
+            if (TraceRay(eye, axis, 18, out _, out _, out _)) return false;
+        return true;
+    }
+
+    internal bool HasTread(Vector3 p, float tolerance)
+        => TraceRay(p + Vector3.UnitZ * tolerance, -Vector3.UnitZ, 2 * tolerance,
+            out float distance, out bool sky, out bool glass) && distance > 0 && !sky && !glass;
+
+    // Trace back from the open side. A point inside another solid hits at distance zero.
+    internal bool HasBacking(Vector3 p, Vector3 n, float offset = 3f)
+        => TraceRay(p + n * offset, -n, offset + 1, out float distance, out bool sky, out bool glass)
+            && distance >= offset - 1 && !sky && !glass;
 
     private float SampleFloorHeight(Vector3 origin, Vector3 rawPos, Vector3 normal)
     {
@@ -319,7 +404,8 @@ public sealed class DecorFieldSampler
         float wearDial,
         float greeneryDial,
         int resolution = 16,
-        int seed = 1)
+        int seed = 1,
+        DecorMaskFrame? frame = null)
     {
         ArgumentNullException.ThrowIfNull(map);
         ArgumentNullException.ThrowIfNull(fields);
@@ -335,6 +421,22 @@ public sealed class DecorFieldSampler
         if (!TryComputeFacePlanarFrame(brush, faceIndex, out Vector3 normal, out Vector3 axisU, out Vector3 axisV,
                 out float uMin, out float uMax, out float vMin, out float vMax, out float planeDist))
             return texels;
+
+        if (frame != null)
+        {
+            // A merged run uses ONE world-aligned frame including all constituent brush faces.
+            foreach (Vector3[] poly in frame.Run.Polygons)
+            foreach (Vector3 v in poly)
+            {
+                float u = Vector3.Dot(v, axisU), t = Vector3.Dot(v, axisV);
+                uMin = MathF.Min(uMin, u);
+                uMax = MathF.Max(uMax, u);
+                vMin = MathF.Min(vMin, t);
+                vMax = MathF.Max(vMax, t);
+            }
+            float w = MathF.Max(0.001f, uMax - uMin), h = MathF.Max(0.001f, vMax - vMin);
+            frame.Projection = new VmapTexProjection(axisU / w, axisV / h, -uMin / w, -vMin / h);
+        }
 
         DecorVariantSpec? effVariant = variant ?? theme.DefaultVariant;
         SurfaceRole role = InferSurfaceRole(normal);
@@ -419,6 +521,7 @@ public sealed class DecorFieldSampler
                 }
 
                 int off = (ty * res + tx) * 4;
+                frame?.Store(ty * res + tx, s, worldPos, normal);
                 texels[off] = ToByte(rWeight);
                 texels[off + 1] = ToByte(gWeight);
                 texels[off + 2] = ToByte(bWeight);
@@ -717,7 +820,7 @@ public sealed class DecorFieldSampler
         float maxDist,
         out float bestDist,
         out bool hitSky,
-        out bool hitGlass)
+        out bool hitGlass, bool skipGlass = false)
     {
         bestDist = maxDist;
         hitSky = false;
@@ -763,6 +866,7 @@ public sealed class DecorFieldSampler
                 for (int i = 0; i < bucket.Count; i++)
                 {
                     TraceSolid solid = _solids[bucket[i]];
+                    if (skipGlass && solid.IsGlass) continue;
                     if (!RayIntersectsAabb(origin, dir, solid.BoundsMin, solid.BoundsMax, 0f, bestDist, out _, out _))
                         continue;
                     if (RayIntersectsConvex(origin, dir, solid.Planes, bestDist, out float tHit))

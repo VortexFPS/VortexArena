@@ -31,6 +31,8 @@ internal static class Program
         {
             return command switch
             {
+                "--check-runner-inputs" or "--record-runner-inputs" when commandArgs.Length == 1 =>
+                    RunnerInputs.Check(commandArgs[0], record: command == "--record-runner-inputs"),
                 "doctor" => Doctor.Run(commandArgs, json),
                 "maps" => Maps.Run(commandArgs, json),
                 "decorate" => Decorate.Run(commandArgs, json),

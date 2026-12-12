@@ -31,7 +31,9 @@ param(
     # real map traversal + gunplay. idle = the old stand-at-spawn camera (floor measurements / old-baseline
     # comparisons only; it never leaves the spawn room and exercises almost no gunplay).
     [ValidateSet("demo", "idle")]
-    [string]$Scenario = "demo"
+    [string]$Scenario = "demo",
+    [ValidateSet("Bsp", "Original", "Themed")]
+    [string]$MapArm = "Bsp"
 )
 
 $ErrorActionPreference = "Stop"
@@ -57,7 +59,7 @@ if ($DebugBuild) {
     . (Join-Path $root "tools\lib\Find-Godot.ps1")
     $exe = Find-Godot -Root $root
     if (-not $exe) { Write-GodotNotFound -Root $root; throw "Godot not found (debug capture needs the editor binary)" }
-    $exeArgs = @("--path", $root)
+    $exeArgs = @("--path", ('"' + $root + '"'))
     $workDir = $root          # --path already roots res://, so content resolution is CWD-independent here
 } else {
     $exe = Join-Path $root "dist\windows-client\VortexArena.exe"
@@ -74,7 +76,7 @@ if ($DebugBuild) {
     # nothing left on disk - and the junction was not free: tools/package.sh writes to that exact path, so an
     # rsync --delete or rm -rf aimed there resolved straight into the committed content tree. It does not
     # perturb the capture either: --data changes path resolution at startup, not frame times. (2026-08-03)
-    $exeArgs += @("--data", (Join-Path $root "data"))
+    $exeArgs += @("--data", ('"' + (Join-Path $root "data") + '"'))
 
     # A junction left by an older perf-run / run-release.ps1 is now obsolete AND is the hazard above, so
     # clear it - but ONLY when it really is a reparse point. A real directory here is a packaged install
@@ -96,14 +98,26 @@ if ($DebugBuild) {
 # numbers for a scene that is not the benchmark. That burned the 2026-08-02 interleaved A/B - the
 # A-arm worktree launched minutes after creation, before its maps were synced, and its first cell
 # silently measured a flat floor. Fail HERE, before spending capture minutes.
-$mapPk3 = Join-Path $root "data\maps\$Map.pk3"
-if (-not (Test-Path $mapPk3) -and -not (Test-Path (Join-Path $root "data\*.pk3dir\maps\$Map.bsp"))) {
-    throw ("map '$Map' not found in this checkout (no $mapPk3, no data\*.pk3dir\maps\$Map.bsp). " +
-           "A fresh clone/worktree has no map content - run ./vx setup, or sync data\maps from the main checkout.")
+if ($MapArm -eq "Bsp") {
+    $mapPk3 = Join-Path $root "data\maps\$Map.pk3"
+    if (-not (Test-Path $mapPk3) -and -not (Test-Path (Join-Path $root "data\*.pk3dir\maps\$Map.bsp"))) {
+        throw ("map '$Map' not found in this checkout (no $mapPk3, no data\*.pk3dir\maps\$Map.bsp). " +
+               "A fresh clone/worktree has no map content - run ./vx setup, or sync data\maps from the main checkout.")
+    }
+} else {
+    if (-not $Map.EndsWith(".vmap", [StringComparison]::OrdinalIgnoreCase) -or -not (Test-Path -LiteralPath $Map)) {
+        throw "A decoration profile requires an existing explicit .vmap path"
+    }
+    $Map = (Resolve-Path -LiteralPath $Map).Path
+    if ($MapArm -eq "Themed" -and -not (Test-Path -LiteralPath (Join-Path "$Map.cache" "baked.vcache"))) {
+        throw "Missing baked decoration cache for $Map"
+    }
 }
 
-# --- clean strays (an orphaned host keeps UDP 26000 bound) -----------------------------------
-Get-Process Godot*, VortexArena* -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+# A second client would skew the profile and could occupy the host port.
+if (Get-Process Godot*, VortexArena*, darkplaces* -ErrorAction SilentlyContinue) {
+    throw "Another client is running. Wait for it to exit before starting a capture."
+}
 
 $before = Get-ChildItem $logDir -Filter "session-*.log" -ErrorAction SilentlyContinue |
     Sort-Object LastWriteTime -Descending | Select-Object -First 1
@@ -129,7 +143,7 @@ $before = Get-ChildItem $logDir -Filter "session-*.log" -ErrorAction SilentlyCon
 #                       EXTERNAL cannot be told apart and every draw-side hitch lands in UNKNOWN. The
 #                       sync it costs is paid by BOTH arms of an A/B, so a diff stays honest - do not
 #                       compare a rendertime=1 capture against a rendertime=0 one (the banner records it).
-$exeArgs += @("--host", $Map, "--gametype", $Gametype, "--bots", "$Bots",
+$exeArgs += @("--host", ('"' + $Map + '"'), "--gametype", $Gametype, "--bots", "$Bots",
               "--cvar", "cl_frameprofiler", "2",
               "--cvar", "cl_frameprofiler_hitchms", "8",
               "--cvar", "cl_frameprofiler_rendertime", "1",
@@ -181,6 +195,18 @@ if ($flatFloor) {
     Write-Warning "capture INVALID: the engine could not mount the requested map - it ran on a flat floor. No json written."
     Select-String -Path $stdout -Pattern "not found" -SimpleMatch | Select-Object -First 4 | ForEach-Object { Write-Host "    $($_.Line)" }
     exit 1
+}
+
+if ($MapArm -ne "Bsp") {
+    # The log may be mirrored to stdout or captured in the file sink. Check the actual
+    # runtime attachment, so neither a BSP nor a missing theme can masquerade as a pass.
+    $logs = @($stdout, $new.FullName)
+    $loaded = Select-String -LiteralPath $logs -Pattern "loaded .vmap '$Map'" -SimpleMatch -Quiet
+    $decorated = Select-String -LiteralPath $logs -Pattern "\[DecorRuntime\].+decorated with" -Quiet
+    $hit = Select-String -LiteralPath $logs -Pattern "\[DecorRuntime\].+decorated with.+baked cache HIT" -Quiet
+    if (-not $loaded -or ($MapArm -eq "Themed" -and -not $hit) -or ($MapArm -eq "Original" -and $decorated)) {
+        throw "Invalid $MapArm capture. Check the loaded .vmap, theme and cache status in $stdout and $($new.FullName)"
+    }
 }
 
 # --- report (+ json for later -Baseline use, + optional diff) --------------------------------

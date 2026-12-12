@@ -6,7 +6,7 @@ REM THIS FILE IS A SHIM, NOT THE TOOL. It finds dotnet, builds tools\vx when it 
 REM hands over every argument. All real work lives in the C# tool - see the header of ./vx and
 REM planning\bootstrap-and-task-runner-2026-08-01.md.
 REM ---------------------------------------------------------------------------------------------------
-setlocal EnableDelayedExpansion
+setlocal DisableDelayedExpansion
 
 REM Every name here is VX_-prefixed on purpose. `set` in cmd creates an ENVIRONMENT variable, which every
 REM child inherits, and MSBuild reads the environment as properties (case-insensitively) — so a bare OUTDIR
@@ -42,32 +42,13 @@ if errorlevel 1 (
     exit /b 1
 )
 
-REM Rebuild when any source is newer than the dll. cmd has no `find -newer`, so this compares the newest
-REM source timestamp against the dll's via a sorted directory listing - same intent as the sh side.
-REM
-REM The findstr filter is load-bearing, not tidiness. `dir /s` walks into obj\, where the BUILD writes its
-REM own C# - Vx.AssemblyInfo.cs, Vx.GlobalUsings.g.cs - so without it this compares the build's output
-REM against the build's other output. Those land a second or two before vx.dll, and xcopy /D's timestamp
-REM comparison is far too coarse to see a gap that small, so it answered "source is newer" every time and
-REM vx rebuilt itself on EVERY invocation. Two of those overlapping is a CS2012 "being used by another
-REM process" on vx.dll, which surfaces to a caller as vx randomly failing to start.
-set "VX_NEEDS_BUILD=0"
-if not exist "%VX_DLL%" (
-    set "VX_NEEDS_BUILD=1"
-) else (
-    for /f "delims=" %%F in ('dir /b /s /o-d "%VX_ROOT%\tools\vx\*.cs" "%VX_PROJ%" 2^>nul ^| findstr /v /i /c:"\\obj\\" /c:"\\bin\\"') do (
-        set "VX_NEWEST=%%F"
-        goto :checked
-    )
-    :checked
-    if defined VX_NEWEST (
-        REM String compare is unreliable across locales, so use xcopy's /L /D test: it lists the file only
-        REM when the source is NEWER than the destination.
-        xcopy /L /D /Y "!VX_NEWEST!" "%VX_DLL%" 2>nul | findstr /i /c:".cs" >nul && set "VX_NEEDS_BUILD=1"
-    )
-)
+REM Both shims use RunnerInputs, including transitive references. Bootstrap older runners once.
+if not exist "%VX_DLL%" goto build
+if not exist "%VX_OUTDIR%\vx.inputs.sha256" goto build
+dotnet "%VX_DLL%" --check-runner-inputs "%VX_PROJ%"
+if "%ERRORLEVEL%"=="0" goto run
 
-if "%VX_NEEDS_BUILD%"=="1" (
+:build
     echo vx: building the task runner ^(first run or sources changed^)... 1>&2
     REM -nodeReuse:false because vx is a short build run by other tools. MSBuild otherwise leaves worker
     REM nodes alive for ~15 minutes holding obj\...\vx.dll, and the next rebuild fails CS2012 "being used
@@ -79,7 +60,9 @@ if "%VX_NEEDS_BUILD%"=="1" (
         echo     If this is a restore failure, check nuget.config is reachable - it is nuget.org-only. 1>&2
         exit /b 1
     )
-)
+    dotnet "%VX_DLL%" --record-runner-inputs "%VX_PROJ%"
+    if errorlevel 1 exit /b 1
 
+:run
 dotnet "%VX_DLL%" %*
 exit /b %ERRORLEVEL%

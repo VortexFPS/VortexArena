@@ -63,6 +63,8 @@ public sealed partial class EditorDecorStylePanel : Control
     private readonly EditorHudButton[] _rollPresetButtons = new EditorHudButton[3];
     private readonly EditorHudButton _shuffleBtn;
     private readonly Label _seedReadoutLabel;
+    private readonly LineEdit _seedInput;
+    private readonly EditorHudButton[] _generators = new EditorHudButton[2];
 
     private readonly Label _dialsHeader;
     private readonly DialSliderRow _detailSlider;
@@ -299,6 +301,43 @@ public sealed partial class EditorDecorStylePanel : Control
         _shuffleBtn.Pressed += ShuffleSeed;
         _rollsRow.AddChild(_shuffleBtn);
 
+        var generatorRow = new HBoxContainer { Name = "StyleGenerators" };
+        _inspectorContent.AddChild(generatorRow);
+        _seedInput = new LineEdit
+        {
+            PlaceholderText = "Seed",
+            TooltipText = "Type a seed. Enter sets placement only. Pristine and Reclaimed generate all six dials and a variant from this seed. Leave blank for a fresh roll.",
+            MaxLength = 11, SizeFlagsHorizontal = SizeFlags.ExpandFill,
+        };
+        _seedInput.TextSubmitted += value =>
+        {
+            if (int.TryParse(value, out int seed)) ApplyRollSeed(seed);
+            _seedInput.ReleaseFocus();
+        };
+        generatorRow.AddChild(_seedInput);
+        for (int i = 0; i < _generators.Length; i++)
+        {
+            bool aged = i == 1;
+            var button = new EditorHudButton(aged ? "Reclaimed" : "Pristine", icon: null, compact: true, scale: _hudScale)
+            {
+                TooltipText = "Generate a variant and six new dial values. Keeps room edits, pins and preservation settings. Undo as one change.",
+            };
+            button.Pressed += () =>
+            {
+                if (_document is null || _activeTheme is null) return;
+                int seed = Random.Shared.Next();
+                if (_seedInput.Text.Length > 0 && !int.TryParse(_seedInput.Text, out seed))
+                {
+                    _seedInput.GrabFocus();
+                    _seedInput.SelectAll();
+                    return;
+                }
+                OpSubmitted?.Invoke(DecorWorkspaceModel.GenerateStyle(_document, _activeTheme, seed, aged));
+            };
+            _generators[i] = button;
+            generatorRow.AddChild(button);
+        }
+
         _inspectorContent.AddChild(new HSeparator { MouseFilter = MouseFilterEnum.Ignore });
 
         // ---- 6 Live Dials ----
@@ -417,7 +456,8 @@ public sealed partial class EditorDecorStylePanel : Control
     public event Action<DecorThemePack?>? OpenStyleEditorRequested;
     public event Action? ProceedToRefineRequested;
 
-    public bool HasTextInputFocus => GodotObject.IsInstanceValid(_searchEdit) && _searchEdit.HasFocus();
+    public bool HasTextInputFocus => (GodotObject.IsInstanceValid(_searchEdit) && _searchEdit.HasFocus())
+        || (GodotObject.IsInstanceValid(_seedInput) && _seedInput.HasFocus());
 
     public bool ContainsPoint(Vector2 screenPos)
         => Visible && (_galleryPanel.ContainsPoint(screenPos) || _inspectorPanel.ContainsPoint(screenPos));
@@ -450,7 +490,7 @@ public sealed partial class EditorDecorStylePanel : Control
         DecorThemeCatalog catalog,
         DecorThemePack? activeTheme,
         DecorSolution? solution,
-        bool visible)
+        bool visible, bool generating = false, bool failed = false)
     {
         if (Visible != visible)
             Visible = visible;
@@ -466,7 +506,7 @@ public sealed partial class EditorDecorStylePanel : Control
         uint decorVer = doc?.Decor.DecorVersion ?? 0u;
         string activeThemeId = doc?.Decor.Recipe.ThemeId ?? string.Empty;
         string activeVariantId = doc?.Decor.Recipe.VariantId ?? string.Empty;
-        string solFp = solution?.SolutionFingerprint ?? string.Empty;
+        string solFp = generating ? "generating" : failed ? "failed" : solution?.SolutionFingerprint ?? string.Empty;
 
         bool catalogChanged = _catalog.Packs.Count != _builtCatalogCount;
         bool galleryChanged = catalogChanged
@@ -488,7 +528,15 @@ public sealed partial class EditorDecorStylePanel : Control
             RebuildGalleryCards();
 
         if (inspectorChanged)
+        {
             RefreshInspector();
+            if (generating || failed)
+            {
+                _fairnessChip.SetText(failed ? "Preview failed" : "Generating preview…");
+                _fairnessChip.SetTone(failed ? EditorTone.Bad : EditorTone.Info, filled: true);
+                _fairnessChip.SetIcon(failed ? EditorIconId.StatusWarning : EditorIconId.WorkspaceDecorate);
+            }
+        }
 
         _builtCatalogCount = _catalog.Packs.Count;
         _builtSearch = _searchQuery;
@@ -850,6 +898,7 @@ public sealed partial class EditorDecorStylePanel : Control
         for (int i = 0; i < _rollPresetButtons.Length; i++)
             _rollPresetButtons[i].HudScale = s;
         _shuffleBtn.HudScale = s;
+        foreach (var button in _generators) button.HudScale = s;
         _fairnessChip.HudScale = s;
         _makeOwnStyleBtn.HudScale = s;
         _proceedBtn.HudScale = s;
@@ -1131,11 +1180,19 @@ public sealed partial class EditorDecorStylePanel : Control
                 FocusMode = FocusModeEnum.None,
                 SizeFlagsHorizontal = SizeFlags.ExpandFill,
             };
+            // Keep the readout live but do a single solve and undo entry for a drag.
+            bool dragging = false;
+            _slider.DragStarted += () => dragging = true;
+            _slider.DragEnded += changed =>
+            {
+                dragging = false;
+                if (changed && !_suppress) _onChanged((float)_slider.Value);
+            };
             _slider.ValueChanged += val =>
             {
                 float fv = (float)val;
                 _valueLabel.Text = _formatter(fv);
-                if (!_suppress)
+                if (!_suppress && !dragging)
                     _onChanged(fv);
             };
             Root.AddChild(_slider);

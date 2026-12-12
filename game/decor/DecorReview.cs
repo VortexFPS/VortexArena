@@ -1,0 +1,199 @@
+#if DEBUG
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Threading.Tasks;
+using Godot;
+using VortexArena.Decor;
+using VortexArena.Formats.Bsp;
+using VortexArena.Formats.Vfs;
+using VortexArena.Formats.Vmap;
+using VortexArena.Game.Loaders;
+using VortexArena.Game.Vmap;
+using Vec = System.Numerics.Vector3;
+
+namespace VortexArena.Game.Decor;
+
+/// <summary>Offline visual regression scene. Same import, solver, meshes and lighting as Decorate.</summary>
+public partial class DecorReview : Node3D
+{
+    private readonly Camera3D _camera = new() { Near = 2, Far = 32000, Fov = 76 };
+    private readonly Godot.Environment _env = new()
+    {
+        AmbientLightSource = Godot.Environment.AmbientSource.Color,
+        AmbientLightColor = new Color(0.65f, 0.7f, 0.8f),
+        BackgroundMode = Godot.Environment.BGMode.Color,
+        BackgroundColor = new Color(0.05f, 0.07f, 0.1f),
+        GlowEnabled = true, GlowIntensity = 0.8f, GlowBloom = 0.05f, GlowHdrThreshold = 1f,
+        GlowBlendMode = Godot.Environment.GlowBlendModeEnum.Screen,
+    };
+
+    public override async void _Ready()
+    {
+        try
+        {
+            string output = ProjectSettings.GlobalizePath("res://screenshots");
+            Directory.CreateDirectory(output);
+            AddChild(_camera);
+            AddChild(new WorldEnvironment { Environment = _env });
+            var sun = new DirectionalLight3D { RotationDegrees = new Vector3(-55, -35, 0) };
+            AddChild(sun);
+            string[] args = OS.GetCmdlineUserArgs();
+            if (args.Length == 0) throw new ArgumentException("Expected maps [themes] [spawn index] [panel|survey]");
+            string data = DataPaths.Resolve("res://data");
+            using var files = new VirtualFileSystem();
+            files.MountContentRoot(data);
+            var assets = new AssetLoader(files);
+            var catalog = DecorThemeCatalog.LoadFromDirectories([Path.Combine(data, "decor", "themes")]);
+            var maps = args[0] == "all" ? assets.EnumerateMaps().Select(p => Path.GetFileNameWithoutExtension(p)).Order(StringComparer.Ordinal)
+                : args[0].Split(',').AsEnumerable();
+            bool cycle = args.Length > 1 && args[1] == "cycle";
+            var captures = new List<object>();
+            var sequence = DecorReviewSettings.Cycle(catalog);
+            int index = 0;
+            foreach (string map in maps)
+            {
+                if (map != Path.GetFileName(map)) throw new ArgumentException("Expected map name");
+                BspData bsp = assets.ReadBsp($"maps/{map}.bsp") ?? throw new InvalidDataException(map);
+                var poses = MapLoader.SpawnPoints(bsp).ToArray();
+                if (poses.Length == 0)
+                    poses = DecorMapInventory.Read(bsp).Entities.Where(e => e.Role == "Spawn" && e.Origin.HasValue)
+                        .Select(e => (e.Class, e.Origin!.Value, 0f)).ToArray();
+                if (poses.Length == 0) throw new InvalidDataException($"No camera for {map}");
+                int spawn = args.Length > 2 ? int.Parse(args[2]) : 0;
+                if ((uint)spawn >= poses.Length) throw new ArgumentException($"No spawn {spawn} in {map}");
+                var pose = poses[spawn];
+                float angle = Mathf.DegToRad(pose.angle);
+                _camera.Position = ToGodot(pose.origin) + Vector3.Up * 22;
+                _camera.LookAt(_camera.Position + new Vector3(Mathf.Cos(angle), -0.08f, -Mathf.Sin(angle)));
+                var spawnTransform = _camera.Transform;
+                var labels = BuildLabels(bsp);
+                AddChild(labels);
+                await Capture((cycle ? "cycle-" : "") + map + "-labels");
+                labels.Free();
+                if (args.Length > 1 && args[1] != "labels")
+                {
+                    var doc = BspToVmap.Import(bsp, map);
+                    var interpreted = MapInterpreter.Interpret(doc);
+                    var fields = new DecorFieldSampler(doc, interpreted);
+                    var views = args.Contains("survey") ? DecorReviewViews.Select(fields) : [];
+                    var world = VmapMapBuilder.BuildMap(doc, assets.Assets, lit: true);
+                    AddChild(world);
+                    if (!cycle) await Capture(map + "-original");
+                    var renderer = new DecorRenderer();
+                    AddChild(renderer);
+                    string[] styles = cycle ? [sequence[index++ % sequence.Length].Id] : args[1].Split(',');
+                    foreach (string id in styles)
+                    {
+                        if (!catalog.TryGetById(id, out var pack)) throw new InvalidDataException(id);
+                        DecorReviewSettings.Configure(doc, pack);
+                        var solved = DecorSolver.Solve(doc, interpreted, pack, fields: fields);
+                        GD.Print($"{map} {id} {solved.Pieces.Count} pieces, {solved.Fairness.SummaryBadge}");
+                        renderer.ApplySolution(solved, doc, assets.Assets, _env, sun);
+                        await Capture((cycle ? "cycle-" : "") + map + "-" + pack.Id);
+                        foreach (var view in views)
+                        {
+                            _camera.Position = ToGodot(view.Eye);
+                            _camera.LookAt(ToGodot(view.Target));
+                            await Capture((cycle ? "cycle-" : "") + map + "-" + pack.Id + "-" + view.Kind);
+                        }
+                        _camera.Transform = spawnTransform;
+                        if (cycle)
+                        {
+                            captures.Add(new { name = map, spawn, theme = pack.Id, seed = doc.Decor.Recipe.Seed,
+                                variant = doc.Decor.Recipe.VariantId, faces = bsp.Faces.Length, pieces = solved.Pieces.Count,
+                                views = views.Select(v => new { kind = v.Kind, source = v.Source,
+                                    eye = new[] { v.Eye.X, v.Eye.Y, v.Eye.Z },
+                                    target = new[] { v.Target.X, v.Target.Y, v.Target.Z } }).ToArray() });
+                        }
+                        if (args.Length > 3 && args[3] == "panel" && id == styles[0])
+                        {
+                            var panel = new EditorDecorStylePanel();
+                            AddChild(panel);
+                            panel.Sync(doc, catalog, pack, solved, visible: true);
+                            panel.SetInteractive(true);
+                            await Capture(map + "-style-panel");
+                            panel.Free();
+                        }
+                    }
+                    renderer.Clear();
+                    renderer.Free();
+                    world.Free();
+                    VmapMapBuilder.ClearLiveWorld();
+                    // Flush queued frees before the next large level enters the tree.
+                    await ToSignal(GetTree(), SceneTree.SignalName.ProcessFrame);
+                }
+            }
+            if (cycle)
+                File.WriteAllText(Path.Combine(output, "decor-cycle.json"), System.Text.Json.JsonSerializer.Serialize(captures));
+            GetTree().Quit();
+        }
+        catch (Exception e)
+        {
+            GD.PushError(e.ToString());
+            GetTree().Quit(1);
+        }
+    }
+
+    private async Task Capture(string name)
+    {
+        for (int i = 0; i < 2; i++) await ToSignal(RenderingServer.Singleton, RenderingServer.SignalName.FramePostDraw);
+        using Image frame = GetViewport().GetTexture().GetImage();
+        string path = ProjectSettings.GlobalizePath($"res://screenshots/{name}.png");
+        if (frame.SavePng(path) != Error.Ok) throw new IOException(path);
+        GD.Print(path);
+    }
+
+    private static Vector3 ToGodot(Vec v) => new(v.X, v.Z, -v.Y);
+
+    private static MeshInstance3D BuildLabels(BspData bsp)
+    {
+        var positions = new List<Vector3>();
+        var colors = new List<Color>();
+        var indices = new List<int>();
+        foreach (var face in DecorMapInventory.Read(bsp).Faces)
+        {
+            if (face.Role is "NoDraw" or "Clip" or "Trigger" or "Sky") continue;
+            BspFace f = bsp.Faces[face.Index];
+            int start = positions.Count;
+            if (f.Type == BspFaceType.Patch)
+            {
+                var patch = BezierPatch.Tessellate(f, bsp.Vertices, 4);
+                if (patch == null) continue;
+                foreach (var v in patch.Vertices) positions.Add(ToGodot(v.Position));
+                foreach (int j in patch.Indices) indices.Add(start + j);
+            }
+            else
+            {
+                foreach (var v in bsp.Vertices.AsSpan(f.FirstVertex, f.VertexCount)) positions.Add(ToGodot(v.Position));
+                foreach (int j in bsp.Triangles.AsSpan(f.FirstIndex, f.IndexCount)) indices.Add(start + j);
+            }
+            Color color = face.Model > 0 ? new("ff4455") : new(face.Role switch
+            {
+                "Wall" => "598bbe", "Floor" => "48c69b", "Slope" => "ffc559", "Ceiling" => "596081",
+                "Mesh" => "f38a5a", "Curve" => "b684ef", "Glass" => "9cdcf9", _ => "d6ea51",
+            });
+            // Retain the category hue and distinguish adjoining components.
+            color = color.Darkened((face.Component * 17 % 7) * 0.035f);
+            while (colors.Count < positions.Count) colors.Add(color);
+        }
+        var arrays = new Godot.Collections.Array();
+        arrays.Resize((int)Mesh.ArrayType.Max);
+        arrays[(int)Mesh.ArrayType.Vertex] = positions.ToArray();
+        arrays[(int)Mesh.ArrayType.Color] = colors.ToArray();
+        arrays[(int)Mesh.ArrayType.Index] = indices.ToArray();
+        var mesh = new ArrayMesh();
+        mesh.AddSurfaceFromArrays(Mesh.PrimitiveType.Triangles, arrays);
+        return new MeshInstance3D
+        {
+            Mesh = mesh,
+            MaterialOverride = new StandardMaterial3D
+            {
+                VertexColorUseAsAlbedo = true, ShadingMode = BaseMaterial3D.ShadingModeEnum.Unshaded,
+                CullMode = BaseMaterial3D.CullModeEnum.Disabled,
+            },
+        };
+    }
+}
+#endif

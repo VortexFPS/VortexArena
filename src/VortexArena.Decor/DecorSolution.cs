@@ -356,12 +356,16 @@ public sealed class DecorSolvedPiece
     public string PlainReason { get; init; } = string.Empty;
 }
 
+/// <summary>Surface insets share their rhythm and enamel colour with the room's architectural kit.</summary>
+public readonly record struct DecorFinish(string Profile, string Texture, Vector3 Accent, float Pitch, float Detail);
+
 /// <summary>
 /// Resolved surface re-texturing, colour grading, and 4-channel procedural weathering/overgrowth blend mask
 /// for one interpreted surface run (backlog D2 / D13 / D17).
 /// </summary>
 public sealed class DecorSolvedSurface
 {
+    public DecorFinish Finish { get; init; }
     public int SurfaceRunId { get; init; }
     public string TargetKey { get; init; } = string.Empty;
     public int RoomId { get; init; }
@@ -373,6 +377,10 @@ public sealed class DecorSolvedSurface
     public DecorColorGrade EffectiveGrade { get; init; } = DecorColorGrade.Identity;
     public byte[]? BlendMaskRgba { get; init; }
     public int MaskRes { get; init; }
+    internal DecorMaskFrame? Probes { get; set; }
+    /// <summary>Compressed local irradiance (RGB) and ambient visibility (A), aligned with the weather mask.</summary>
+    public byte[]? LightingRgba { get; init; }
+    public VmapTexProjection MaskProjection { get; init; }
     public bool PreservedCustomTexture { get; init; }
     public string OriginalMaterial { get; init; } = string.Empty;
 }
@@ -490,6 +498,11 @@ public sealed class DecorSolution
             DecorDeterministicHash.WriteInt(hasher, (int)s.SurfaceRole);
             DecorDeterministicHash.WriteBool(hasher, s.PreservedCustomTexture);
             DecorDeterministicHash.WriteString(hasher, s.OriginalMaterial);
+            DecorDeterministicHash.WriteString(hasher, s.Finish.Profile);
+            DecorDeterministicHash.WriteString(hasher, s.Finish.Texture);
+            DecorDeterministicHash.WriteVec3(hasher, s.Finish.Accent);
+            DecorDeterministicHash.WriteFloat(hasher, s.Finish.Pitch);
+            DecorDeterministicHash.WriteFloat(hasher, s.Finish.Detail);
             DecorDeterministicHash.WriteString(hasher, s.ResolvedMaterial.BaseTexture);
             DecorDeterministicHash.WriteGrade(hasher, s.ResolvedMaterial.BaseGrade);
             DecorDeterministicHash.WriteFloat(hasher, s.ResolvedMaterial.TexScale);
@@ -513,6 +526,11 @@ public sealed class DecorSolution
             DecorDeterministicHash.WriteInt(hasher, maskLen);
             if (maskLen > 0)
                 hasher.AppendData(s.BlendMaskRgba!);
+            if (s.LightingRgba is { } lighting) hasher.AppendData(lighting);
+            DecorDeterministicHash.WriteVec3(hasher, s.MaskProjection.AxisU);
+            DecorDeterministicHash.WriteVec3(hasher, s.MaskProjection.AxisV);
+            DecorDeterministicHash.WriteFloat(hasher, s.MaskProjection.OffsetU);
+            DecorDeterministicHash.WriteFloat(hasher, s.MaskProjection.OffsetV);
         }
 
         // Pieces (canonical sort by RoomId, PieceId)

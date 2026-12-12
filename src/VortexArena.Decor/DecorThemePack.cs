@@ -96,6 +96,7 @@ public enum DecorTargetClass
     FloorMargin = 9,
     Alcove = 10,
     CeilingCenter = 11,
+    Panel = 12,
 }
 
 /// <summary>Which user dial in Step 2 (D15) scales a <see cref="DecorKitRule"/>.</summary>
@@ -272,7 +273,7 @@ public sealed class DecorKitRule
     /// <summary>True when this piece emits a theme light in D17.</summary>
     public bool EmitsLight { get; init; }
 
-    /// <summary>Light RGB colour when <see cref="EmitsLight"/> is true.</summary>
+    /// <summary>RGB colour of a panel inlay or emitted light.</summary>
     public Vector3 LightColor { get; init; } = Vector3.One;
 
     /// <summary>Light intensity when <see cref="EmitsLight"/> is true.</summary>

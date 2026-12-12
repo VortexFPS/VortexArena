@@ -96,6 +96,13 @@ public static partial class DecorKitGeometry
             case "vault_rib":
                 BuildVaultRib(mesh, spec.Origin, right, up, normal, w, r, fw, uv);
                 break;
+            case var panel when IsPanel(panel):
+                BuildPanel(mesh, panel, spec, right, up, normal);
+                break;
+            case "service_bay":
+            case "reliquary":
+                BuildFacade(mesh, moduleId.ToLowerInvariant(), spec, right, up, normal);
+                break;
             case "wall_pilaster":
                 BuildWallPilaster(mesh, spec.Origin, right, up, normal, w, h, r, fw, uv);
                 break;

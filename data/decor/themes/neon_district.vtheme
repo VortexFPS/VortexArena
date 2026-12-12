@@ -362,9 +362,9 @@ theme "neon_district" {
     grade {
       tint 0.88 0.94 1.08
       hue_shift -4
-      saturation 1.12
-      contrast 1.1
-      brightness 0.94
+      saturation 1.008
+      contrast 1.001
+      brightness 1.062
     }
     dirt_bias 1.35
     wear_bias 1
@@ -373,7 +373,7 @@ theme "neon_district" {
     brightness 0.94
     sun_color 0.38 0.7 1.12
     sun_direction -0.45 0.35 0.82
-    ambient_color 0.06 0.09 0.16
+    ambient_color 0.158 0.207 0.32
     fog_color 0.05 0.08 0.15
     fog_density 0.0008
     sky "textures/skies/purple_nebulae"
@@ -384,9 +384,9 @@ theme "neon_district" {
     grade {
       tint 1.06 0.92 1.14
       hue_shift 8
-      saturation 1.35
-      contrast 1.12
-      brightness 1.04
+      saturation 1.215
+      contrast 1.019
+      brightness 1.175
     }
     dirt_bias 0.8
     wear_bias 0.75
@@ -395,7 +395,7 @@ theme "neon_district" {
     brightness 1.06
     sun_color 1.12 0.48 1.16
     sun_direction 0.42 -0.38 0.82
-    ambient_color 0.11 0.08 0.16
+    ambient_color 0.239 0.19 0.32
     fog_color 0.1 0.06 0.16
     fog_density 0.0006
     sky "textures/skies/extragalactic_nebulae"
@@ -419,9 +419,9 @@ theme "neon_district" {
     grade {
       tint 0.78 0.72 0.76
       hue_shift 12
-      saturation 0.72
-      contrast 1.22
-      brightness 0.78
+      saturation 0.648
+      contrast 1.11
+      brightness 0.881
     }
     dirt_bias 1.75
     wear_bias 1.4
@@ -430,13 +430,54 @@ theme "neon_district" {
     brightness 0.76
     sun_color 0.76 0.34 0.28
     sun_direction 0.5 -0.32 0.8
-    ambient_color 0.05 0.04 0.06
+    ambient_color 0.146 0.123 0.169
     fog_color 0.07 0.05 0.06
     fog_density 0.00105
     sky "textures/skies/polluted_earth"
   }
 
   kit {
+    rule "neon_district_panels" {
+      kind Module
+      target Panel
+      profile "heat_sink"
+      material_role MetalAccent
+      secondary_role WallLower
+      relief_depth 7.5
+      width 112
+      height 190
+      spacing 0
+      min_span 52
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.62
+      soft false
+      emits_light false
+      light_color 1 0.13 0.62
+      reason "Inclined cooling fins, edge braces and inset signal lights."
+    }
+    rule "neon_district_surround" {
+      kind Module
+      target WallBay
+      profile "service_bay"
+      material_role MetalAccent
+      secondary_role Trim
+      relief_depth 8
+      width 208
+      height 240
+      spacing 192
+      min_span 112
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.36
+      soft false
+      emits_light false
+      reason "Chamfered access surround with fasteners and recessed ventilation."
+    }
     rule "neo_skirting" {
       kind Sweep
       target WallFoot

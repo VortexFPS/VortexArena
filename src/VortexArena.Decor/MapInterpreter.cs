@@ -10,7 +10,7 @@ namespace VortexArena.Decor;
 /// <see cref="VmapBlockLayer"/> builds (consuming <see cref="VmapBlockConvert.ExtractBlockSemanticRegions"/>
 /// directly when blocks are present):
 /// <list type="number">
-///   <item>16u playable-air voxel flood seeded from spawns (with interior fallback).</item>
+///   <item>Adaptive playable-air voxel flood seeded from spawns (with interior fallback).</item>
 ///   <item>Horizontal Euclidean distance-field watershed segmentation into named rooms + adjacency portals.</item>
 ///   <item>Boundary surface classification and coplanar merging into Floor/Wall/Ceiling/Slope/Step runs.</item>
 ///   <item>Architectural feature recognition (pillars, stairs, ramps, doorways, windows, bays, alcoves, vaults).</item>
@@ -33,8 +33,7 @@ public static class MapInterpreter
     private const int SurfaceSky = VmapGeometryBuilder.SurfaceSky;
     private const int SurfaceNoDraw = VmapGeometryBuilder.SurfaceNoDraw;
 
-    private const int MaxGridCells = 6_000_000;
-    private const int MaxPlayableVoxels = 500_000;
+    private const int MaxGridCells = 1_600_000;
     private const int MaxQuestions = 12;
 
     private const byte OccAir = 0;
@@ -108,7 +107,7 @@ public static class MapInterpreter
             };
         }
 
-        // 1. 16u Playable-air voxel flood.
+        // 1. Adaptive playable-air voxel flood.
         VoxelGridData grid = BuildVoxelGridAndFlood(doc, solids, liquidBoxes, out bool usedSpawnSeeds);
 
         // 2. Horizontal distance-field watershed room segmentation & portal extraction.
@@ -148,6 +147,9 @@ public static class MapInterpreter
 
         List<InterpretedFeature> features = RecognizeFeatures(
             doc, solids, blockRegions, grid, publicVoxels, rooms, portals, surfaces, candidateFaces, questions);
+
+        // Curves are skinned in their own parameterization, never used as planar module anchors.
+        AppendPatchRuns(doc, publicVoxels, surfaces);
 
         // 6. Apply persistent user corrections from doc.Decor.Corrections and suppress answered questions.
         ApplyPersistentCorrections(doc.Decor, rooms, surfaces, features, questions);
@@ -350,6 +352,7 @@ public static class MapInterpreter
 
     private sealed class VoxelGridData
     {
+        public float CellSize;
         public int MinX, MinY, MinZ;
         public int Nx, Ny, Nz;
         public int GeoMinX, GeoMinY, GeoMinZ;
@@ -378,15 +381,15 @@ public static class MapInterpreter
             => (uint)lx < (uint)Nx && (uint)ly < (uint)Ny && (uint)lz < (uint)Nz;
 
         public Vector3 LocalCenter(int lx, int ly, int lz) => new(
-            (MinX + lx + 0.5f) * VoxelSize,
-            (MinY + ly + 0.5f) * VoxelSize,
-            (MinZ + lz + 0.5f) * VoxelSize);
+            (MinX + lx + 0.5f) * CellSize,
+            (MinY + ly + 0.5f) * CellSize,
+            (MinZ + lz + 0.5f) * CellSize);
 
         public bool WorldToLocal(Vector3 p, out int lx, out int ly, out int lz)
         {
-            lx = (int)MathF.Floor(p.X / VoxelSize) - MinX;
-            ly = (int)MathF.Floor(p.Y / VoxelSize) - MinY;
-            lz = (int)MathF.Floor(p.Z / VoxelSize) - MinZ;
+            lx = (int)MathF.Floor(p.X / CellSize) - MinX;
+            ly = (int)MathF.Floor(p.Y / CellSize) - MinY;
+            lz = (int)MathF.Floor(p.Z / CellSize) - MinZ;
             return InBounds(lx, ly, lz);
         }
     }
@@ -410,43 +413,25 @@ public static class MapInterpreter
             geoMax = Vector3.Max(geoMax, liquidBoxes[i].Max);
         }
 
-        int gMinX = (int)MathF.Floor(geoMin.X / VoxelSize);
-        int gMinY = (int)MathF.Floor(geoMin.Y / VoxelSize);
-        int gMinZ = (int)MathF.Floor(geoMin.Z / VoxelSize);
-        int gMaxX = (int)MathF.Ceiling(geoMax.X / VoxelSize) - 1;
-        int gMaxY = (int)MathF.Ceiling(geoMax.Y / VoxelSize) - 1;
-        int gMaxZ = (int)MathF.Ceiling(geoMax.Z / VoxelSize) - 1;
-        if (gMaxX < gMinX) gMaxX = gMinX;
-        if (gMaxY < gMinY) gMaxY = gMinY;
-        if (gMaxZ < gMinZ) gMaxZ = gMinZ;
-
-        // Pad by 1 voxel on every side so exterior boundaries are cleanly represented.
+        // Bound memory, never the part of the level we inspect. Only room inference is
+        // quantized. Brush windings, detail and gameplay anchors stay at source precision.
+        float cell = VoxelSize;
+        int gMinX, gMinY, gMinZ, gMaxX, gMaxY, gMaxZ;
+        while (true)
+        {
+            gMinX = (int)MathF.Floor(geoMin.X / cell);
+            gMinY = (int)MathF.Floor(geoMin.Y / cell);
+            gMinZ = (int)MathF.Floor(geoMin.Z / cell);
+            gMaxX = Math.Max(gMinX, (int)MathF.Ceiling(geoMax.X / cell) - 1);
+            gMaxY = Math.Max(gMinY, (int)MathF.Ceiling(geoMax.Y / cell) - 1);
+            gMaxZ = Math.Max(gMinZ, (int)MathF.Ceiling(geoMax.Z / cell) - 1);
+            double countPadded = (gMaxX - (double)gMinX + 3) * (gMaxY - (double)gMinY + 3) * (gMaxZ - (double)gMinZ + 3);
+            if (countPadded <= MaxGridCells)
+                break;
+            cell += MathF.Max(4, MathF.Floor(cell / 16) * 4);
+        }
         int minX = gMinX - 1, minY = gMinY - 1, minZ = gMinZ - 1;
         int maxX = gMaxX + 1, maxY = gMaxY + 1, maxZ = gMaxZ + 1;
-
-        long total = (long)(maxX - minX + 1) * (maxY - minY + 1) * (maxZ - minZ + 1);
-        if (total > MaxGridCells)
-        {
-            // Defensively clamp around entity/solid centroid if an outlier brush explodes world extents.
-            Vector3 anchor = FindSeedCenter(doc, (geoMin + geoMax) * 0.5f);
-            int halfXY = 96; // 3072u box
-            int halfZ = 32;  // 1024u height
-            int cx = (int)MathF.Floor(anchor.X / VoxelSize);
-            int cy = (int)MathF.Floor(anchor.Y / VoxelSize);
-            int cz = (int)MathF.Floor(anchor.Z / VoxelSize);
-            minX = Math.Max(minX, cx - halfXY);
-            maxX = Math.Min(maxX, cx + halfXY);
-            minY = Math.Max(minY, cy - halfXY);
-            maxY = Math.Min(maxY, cy + halfXY);
-            minZ = Math.Max(minZ, cz - halfZ);
-            maxZ = Math.Min(maxZ, cz + halfZ);
-            gMinX = Math.Clamp(gMinX, minX, maxX);
-            gMaxX = Math.Clamp(gMaxX, minX, maxX);
-            gMinY = Math.Clamp(gMinY, minY, maxY);
-            gMaxY = Math.Clamp(gMaxY, minY, maxY);
-            gMinZ = Math.Clamp(gMinZ, minZ, maxZ);
-            gMaxZ = Math.Clamp(gMaxZ, minZ, maxZ);
-        }
 
         int nx = maxX - minX + 1;
         int ny = maxY - minY + 1;
@@ -455,6 +440,7 @@ public static class MapInterpreter
 
         var grid = new VoxelGridData
         {
+            CellSize = cell,
             MinX = minX,
             MinY = minY,
             MinZ = minZ,
@@ -480,12 +466,12 @@ public static class MapInterpreter
         for (int i = 0; i < liquidBoxes.Count; i++)
         {
             (Vector3 lo, Vector3 hi) = liquidBoxes[i];
-            int x0 = Math.Clamp((int)MathF.Floor(lo.X / VoxelSize) - minX, 0, nx - 1);
-            int y0 = Math.Clamp((int)MathF.Floor(lo.Y / VoxelSize) - minY, 0, ny - 1);
-            int z0 = Math.Clamp((int)MathF.Floor(lo.Z / VoxelSize) - minZ, 0, nz - 1);
-            int x1 = Math.Clamp((int)MathF.Ceiling(hi.X / VoxelSize) - 1 - minX, 0, nx - 1);
-            int y1 = Math.Clamp((int)MathF.Ceiling(hi.Y / VoxelSize) - 1 - minY, 0, ny - 1);
-            int z1 = Math.Clamp((int)MathF.Ceiling(hi.Z / VoxelSize) - 1 - minZ, 0, nz - 1);
+            int x0 = Math.Clamp((int)MathF.Floor(lo.X / grid.CellSize) - minX, 0, nx - 1);
+            int y0 = Math.Clamp((int)MathF.Floor(lo.Y / grid.CellSize) - minY, 0, ny - 1);
+            int z0 = Math.Clamp((int)MathF.Floor(lo.Z / grid.CellSize) - minZ, 0, nz - 1);
+            int x1 = Math.Clamp((int)MathF.Ceiling(hi.X / grid.CellSize) - 1 - minX, 0, nx - 1);
+            int y1 = Math.Clamp((int)MathF.Ceiling(hi.Y / grid.CellSize) - 1 - minY, 0, ny - 1);
+            int z1 = Math.Clamp((int)MathF.Ceiling(hi.Z / grid.CellSize) - 1 - minZ, 0, nz - 1);
             for (int lz = z0; lz <= z1; lz++)
             for (int ly = y0; ly <= y1; ly++)
             for (int lx = x0; lx <= x1; lx++)
@@ -496,21 +482,21 @@ public static class MapInterpreter
             }
         }
 
-        // Rasterize all solid convex records into the 16u occupancy grid.
+        // Rasterize all solid convex records into the occupancy grid.
         for (int i = 0; i < solids.Count; i++)
         {
             SolidRecord s = solids[i];
             byte tag = s.IsSky ? OccSky : (s.IsGlass ? OccGlass : OccSolid);
             Vector3 size = s.Size;
-            bool isThin = size.X < VoxelSize - 0.5f || size.Y < VoxelSize - 0.5f || size.Z < VoxelSize - 0.5f;
-            float coreHalf = isThin ? 4.0f : 0f;
+            bool isThin = size.X < grid.CellSize - 0.5f || size.Y < grid.CellSize - 0.5f || size.Z < grid.CellSize - 0.5f;
+            float coreHalf = isThin ? MathF.Max(4f, (grid.CellSize - MathF.Min(size.X, MathF.Min(size.Y, size.Z))) * 0.5f) : 0f;
 
-            int x0 = Math.Clamp((int)MathF.Floor(s.BoundsMin.X / VoxelSize) - minX, 0, nx - 1);
-            int y0 = Math.Clamp((int)MathF.Floor(s.BoundsMin.Y / VoxelSize) - minY, 0, ny - 1);
-            int z0 = Math.Clamp((int)MathF.Floor(s.BoundsMin.Z / VoxelSize) - minZ, 0, nz - 1);
-            int x1 = Math.Clamp((int)MathF.Floor((s.BoundsMax.X - 0.01f) / VoxelSize) - minX, 0, nx - 1);
-            int y1 = Math.Clamp((int)MathF.Floor((s.BoundsMax.Y - 0.01f) / VoxelSize) - minY, 0, ny - 1);
-            int z1 = Math.Clamp((int)MathF.Floor((s.BoundsMax.Z - 0.01f) / VoxelSize) - minZ, 0, nz - 1);
+            int x0 = Math.Clamp((int)MathF.Floor(s.BoundsMin.X / grid.CellSize) - minX, 0, nx - 1);
+            int y0 = Math.Clamp((int)MathF.Floor(s.BoundsMin.Y / grid.CellSize) - minY, 0, ny - 1);
+            int z0 = Math.Clamp((int)MathF.Floor(s.BoundsMin.Z / grid.CellSize) - minZ, 0, nz - 1);
+            int x1 = Math.Clamp((int)MathF.Floor((s.BoundsMax.X - 0.01f) / grid.CellSize) - minX, 0, nx - 1);
+            int y1 = Math.Clamp((int)MathF.Floor((s.BoundsMax.Y - 0.01f) / grid.CellSize) - minY, 0, ny - 1);
+            int z1 = Math.Clamp((int)MathF.Floor((s.BoundsMax.Z - 0.01f) / grid.CellSize) - minZ, 0, nz - 1);
 
             for (int lz = z0; lz <= z1; lz++)
             for (int ly = y0; ly <= y1; ly++)
@@ -655,7 +641,7 @@ public static class MapInterpreter
             }
         }
 
-        while (queue.Count > 0 && grid.PlayableIndices.Count < MaxPlayableVoxels)
+        while (queue.Count > 0)
         {
             int cur = queue.Dequeue();
             grid.PlayableIndices.Add(cur);
@@ -701,17 +687,6 @@ public static class MapInterpreter
                 return false;
         }
         return true;
-    }
-
-    private static Vector3 FindSeedCenter(VmapDocument doc, Vector3 fallback)
-    {
-        for (int i = 0; i < doc.Entities.Count; i++)
-        {
-            VmapEntity e = doc.Entities[i];
-            if (!e.IsBrushEntity && IsPlayerSpawn(e.ClassName))
-                return e.Origin();
-        }
-        return fallback;
     }
 
     private static bool TryFindEligibleSeedNear(
@@ -766,7 +741,7 @@ public static class MapInterpreter
             q.Clear();
             q.Enqueue(idx);
             int size = 0;
-            while (q.Count > 0 && size < MaxPlayableVoxels)
+            while (q.Count > 0 && size < MaxGridCells)
             {
                 int cur = q.Dequeue();
                 size++;
@@ -881,7 +856,7 @@ public static class MapInterpreter
                     int d2 = DistSq(u, s[q], g[rowOff + s[q]]);
                     int idx = sliceBase + rowOff + u;
                     if (grid.Playable[idx])
-                        grid.WallDist[idx] = MathF.Sqrt(d2) * VoxelSize;
+                        grid.WallDist[idx] = MathF.Sqrt(d2) * grid.CellSize;
                     if (u == t[q])
                         q--;
                 }
@@ -922,7 +897,7 @@ public static class MapInterpreter
                     break;
                 }
             }
-            float floorH = zFloor >= 0 ? (lz - zFloor - 0.5f) * VoxelSize : (lz + 0.5f) * VoxelSize;
+            float floorH = zFloor >= 0 ? (lz - zFloor - 0.5f) * grid.CellSize : (lz + 0.5f) * grid.CellSize;
             grid.FloorHeight[idx] = MathF.Max(0f, floorH);
 
             // Upward clearance & sky check.
@@ -962,7 +937,7 @@ public static class MapInterpreter
 
             grid.SkyVisible[idx] = hitsSky;
             int openCells = Math.Max(1, zCeil - (zFloor + 1));
-            grid.ClearanceHeight[idx] = openCells * VoxelSize;
+            grid.ClearanceHeight[idx] = openCells * grid.CellSize;
         }
     }
 
@@ -1195,8 +1170,8 @@ public static class MapInterpreter
                 stats[r] = acc;
             }
             grid.FromIndex(idx, out int lx, out int ly, out int lz);
-            var cellMin = new Vector3((grid.MinX + lx) * VoxelSize, (grid.MinY + ly) * VoxelSize, (grid.MinZ + lz) * VoxelSize);
-            var cellMax = cellMin + new Vector3(VoxelSize);
+            var cellMin = new Vector3((grid.MinX + lx) * grid.CellSize, (grid.MinY + ly) * grid.CellSize, (grid.MinZ + lz) * grid.CellSize);
+            var cellMax = cellMin + new Vector3(grid.CellSize);
             acc.Min = Vector3.Min(acc.Min, cellMin);
             acc.Max = Vector3.Max(acc.Max, cellMax);
             acc.VoxelCount++;
@@ -1257,7 +1232,7 @@ public static class MapInterpreter
                 FloorZ = floorZ,
                 CeilingZ = acc.Max.Z,
                 AverageHeight = avgH,
-                FootprintArea = acc.FloorColumns.Count * VoxelSize * VoxelSize,
+                FootprintArea = acc.FloorColumns.Count * grid.CellSize * grid.CellSize,
                 SkyExposureFraction = acc.VoxelCount > 0 ? (float)acc.SkyCount / acc.VoxelCount : 0f,
                 LiquidFraction = acc.VoxelCount > 0 ? (float)acc.LiquidCount / acc.VoxelCount : 0f,
                 VoxelCount = acc.VoxelCount,
@@ -1360,22 +1335,22 @@ public static class MapInterpreter
                 {
                     int cur = queue.Dequeue();
                     grid.FromIndex(cur, out int lx, out int ly, out int lz);
-                    var bMin = new Vector3((grid.MinX + lx) * VoxelSize, (grid.MinY + ly) * VoxelSize, (grid.MinZ + lz) * VoxelSize);
-                    var bMax = bMin + new Vector3(VoxelSize);
+                    var bMin = new Vector3((grid.MinX + lx) * grid.CellSize, (grid.MinY + ly) * grid.CellSize, (grid.MinZ + lz) * grid.CellSize);
+                    var bMax = bMin + new Vector3(grid.CellSize);
                     clearMin = Vector3.Min(clearMin, bMin);
                     clearMax = Vector3.Max(clearMax, bMax);
 
-                    if (grid.FloorHeight[cur] <= VoxelSize * 1.5f)
+                    if (grid.FloorHeight[cur] <= grid.CellSize * 1.5f)
                         hasFloorTouch = true;
 
                     foreach ((int idxB, Vector3 dir) in entryByIdxA[cur])
                     {
                         dirSum += dir;
                         grid.FromIndex(idxB, out int bx, out int by, out int bz);
-                        var oMin = new Vector3((grid.MinX + bx) * VoxelSize, (grid.MinY + by) * VoxelSize, (grid.MinZ + bz) * VoxelSize);
+                        var oMin = new Vector3((grid.MinX + bx) * grid.CellSize, (grid.MinY + by) * grid.CellSize, (grid.MinZ + bz) * grid.CellSize);
                         clearMin = Vector3.Min(clearMin, oMin);
-                        clearMax = Vector3.Max(clearMax, oMin + new Vector3(VoxelSize));
-                        if (grid.FloorHeight[idxB] <= VoxelSize * 1.5f)
+                        clearMax = Vector3.Max(clearMax, oMin + new Vector3(grid.CellSize));
+                        if (grid.FloorHeight[idxB] <= grid.CellSize * 1.5f)
                             hasFloorTouch = true;
                     }
 
@@ -1468,9 +1443,9 @@ public static class MapInterpreter
                 SkyVisible: grid.SkyVisible[idx],
                 InLiquid: grid.Occ[idx] == OccLiquid);
 
-            var lo = new Vector3(coord.X * VoxelSize, coord.Y * VoxelSize, coord.Z * VoxelSize);
+            var lo = new Vector3(coord.X * grid.CellSize, coord.Y * grid.CellSize, coord.Z * grid.CellSize);
             wMin = Vector3.Min(wMin, lo);
-            wMax = Vector3.Max(wMax, lo + new Vector3(VoxelSize));
+            wMax = Vector3.Max(wMax, lo + new Vector3(grid.CellSize));
         }
 
         var solidCells = new HashSet<VoxelCoord>();
@@ -1485,7 +1460,7 @@ public static class MapInterpreter
         if (cells.Count == 0)
             wMin = wMax = Vector3.Zero;
 
-        return new PlayableAirVoxelGrid(VoxelSize, wMin, wMax, cells, solidCells);
+        return new PlayableAirVoxelGrid(grid.CellSize, wMin, wMax, cells, solidCells);
     }
 
     // =============================================================================================
@@ -1503,7 +1478,7 @@ public static class MapInterpreter
         for (int sIdx = 0; sIdx < solids.Count; sIdx++)
         {
             SolidRecord s = solids[sIdx];
-            if (s.IsSky)
+            if (s.IsSky || s.IsGlass || s.Brush.SubmodelIndex > 0)
                 continue;
 
             for (int fIdx = 0; fIdx < s.Brush.Faces.Count; fIdx++)
@@ -1594,11 +1569,11 @@ public static class MapInterpreter
                 {
                     int ib = bucket[b];
                     CandidateFace fb = candidates[ib];
-                    if (Vector3.Dot(fa.Normal, fb.Normal) < 0.995f)
+                    if (Vector3.Dot(fa.Normal, fb.Normal) < 0.99999f)
                         continue;
-                    if (MathF.Abs(fa.PlaneDist - fb.PlaneDist) > 2.5f)
+                    if (MathF.Abs(fa.PlaneDist - fb.PlaneDist) > 0.25f)
                         continue;
-                    if (!AabbOverlaps(fa.BoundsMin, fa.BoundsMax, fb.BoundsMin, fb.BoundsMax, pad: 4.5f))
+                    if (!AabbOverlaps(fa.BoundsMin, fa.BoundsMax, fb.BoundsMin, fb.BoundsMax, pad: 0.25f))
                         continue;
 
                     int ra = Find(ia);
@@ -1717,6 +1692,7 @@ public static class MapInterpreter
                 DominantMaterial = domMat,
                 SourceBrushIds = brushIds.ToArray(),
                 SourceFaces = faceRefs.ToArray(),
+                Polygons = grp.Select(c => c.Vertices).ToArray(),
                 FromBlockLayer = anyBlock,
             });
         }
@@ -1759,11 +1735,51 @@ public static class MapInterpreter
                 DominantMaterial = r.DominantMaterial,
                 SourceBrushIds = r.SourceBrushIds,
                 SourceFaces = r.SourceFaces,
+                Polygons = r.Polygons,
                 FromBlockLayer = r.FromBlockLayer,
             });
         }
 
         return numbered;
+    }
+
+    private static void AppendPatchRuns(VmapDocument doc, PlayableAirVoxelGrid voxels, List<InterpretedSurfaceRun> runs)
+    {
+        var owned = doc.Entities.Where(e => e.ClassName != "worldspawn").SelectMany(e => e.PatchIds).ToHashSet();
+        foreach (VmapPatch patch in doc.Patches.OrderBy(p => p.Id))
+        {
+            if (!patch.IsValid || owned.Contains(patch.Id) || (patch.SurfaceFlags & (SurfaceNoDraw | SurfaceSky)) != 0
+                || (patch.ContentFlags & (ContentsTranslucent | ContentsWater | ContentsSlime | ContentsLava)) != 0
+                || VmapBrush.IsToolMaterial(patch.Material) || IsGlassMaterial(patch.Material))
+                continue;
+            Vector3 lo = patch.Controls[0], hi = lo, sum = Vector3.Zero;
+            var votes = new Dictionary<int, int>();
+            float area = 0;
+            for (int i = 0; i < patch.Controls.Count; i++)
+            {
+                Vector3 p = patch.Controls[i];
+                lo = Vector3.Min(lo, p);
+                hi = Vector3.Max(hi, p);
+                if (i % patch.Width == patch.Width - 1 || i + patch.Width >= patch.Controls.Count) continue;
+                Vector3 dx = patch.Controls[i + 1] - p, dy = patch.Controls[i + patch.Width] - p;
+                Vector3 n = Vector3.Cross(dx, dy);
+                if (n.LengthSquared() < 1e-6f) continue;
+                area += n.Length();
+                sum += n;
+                int room = voxels.FindRoomIdNear(p + (dx + dy) * 0.5f + Vector3.Normalize(n) * (voxels.CellSize * 0.5f));
+                if (room > 0) votes[room] = votes.GetValueOrDefault(room) + 1;
+            }
+            if (votes.Count == 0) continue;
+            Vector3 normal = DecorKitGeometry.SafeNormalize(sum, Vector3.UnitX);
+            runs.Add(new InterpretedSurfaceRun
+            {
+                Id = runs.Count + 1, TargetKey = $"patch:{patch.Id}",
+                RoomId = votes.OrderByDescending(v => v.Value).ThenBy(v => v.Key).First().Key,
+                Normal = normal, Class = ClassifyNormal(normal), Area = area,
+                BoundsMin = lo, BoundsMax = hi, Height = hi.Z - lo.Z, SpanLength = (hi - lo).Length(),
+                DominantMaterial = patch.Material, SourceFaces = [(0, patch.Id)],
+            });
+        }
     }
 
     private static int VoteFaceRoomId(Vector3[] verts, Vector3 centroid, Vector3 normal, VoxelGridData grid)
@@ -1772,7 +1788,7 @@ public static class MapInterpreter
 
         void Probe(Vector3 p)
         {
-            Vector3 airPt = p + normal * (VoxelSize * 0.5f);
+            Vector3 airPt = p + normal * (grid.CellSize * 0.5f);
             if (grid.WorldToLocal(airPt, out int lx, out int ly, out int lz))
             {
                 int rid = grid.RoomId[grid.Index(lx, ly, lz)];
@@ -1783,7 +1799,7 @@ public static class MapInterpreter
                 }
             }
             // Fallback probe one full voxel out (for faces aligned on voxel boundaries).
-            Vector3 airPt2 = p + normal * VoxelSize;
+            Vector3 airPt2 = p + normal * grid.CellSize;
             if (grid.WorldToLocal(airPt2, out int lx2, out int ly2, out int lz2))
             {
                 int rid2 = grid.RoomId[grid.Index(lx2, ly2, lz2)];
@@ -1816,7 +1832,7 @@ public static class MapInterpreter
         return bestRoom;
     }
 
-    private static SurfaceClass ClassifyNormal(Vector3 n)
+    internal static SurfaceClass ClassifyNormal(Vector3 n)
     {
         if (n.Z >= FlatFloorNormalZ)
             return SurfaceClass.Floor;
@@ -1983,7 +1999,7 @@ public static class MapInterpreter
         return result;
     }
 
-    private static GameplayEntityKind ClassifyEntityKind(string className, out float clearanceRadius)
+    internal static GameplayEntityKind ClassifyEntityKind(string className, out float clearanceRadius)
     {
         if (IsPlayerSpawn(className))
         {
@@ -2383,8 +2399,8 @@ public static class MapInterpreter
                             BoundsMax = wMax,
                             ClearMin = wMin,
                             ClearMax = wMax,
-                            FacingNormal = Vector3.UnitX,
-                            TangentRight = Vector3.UnitY,
+                            FacingNormal = Vector3.UnitY,
+                            TangentRight = Vector3.UnitX,
                             Width = sz.X,
                             Height = sz.Z,
                             Depth = sz.Y,
@@ -2459,6 +2475,47 @@ public static class MapInterpreter
         }
     }
 
+    // A diagonal wall slice can have the same world bounds as a square column. Fit the
+    // wrap in the frame of the broadest vertical face and verify all eight corners.
+    private static bool TryColumnFrame(SolidRecord solid, Vector3 center, out Vector3 right,
+        out Vector3 forward, out float width, out float depth)
+    {
+        right = forward = default;
+        width = depth = 0;
+        float largest = 0;
+        for (int i = 0; i < solid.Windings.Length; i++)
+        {
+            Vector3 n = solid.Brush.Faces[i].Plane.Normal;
+            if (MathF.Abs(n.Z) > 0.001f || solid.Windings[i].Length < 3) continue;
+            float area = ComputePolygonArea(solid.Windings[i]);
+            if (area <= largest) continue;
+            largest = area;
+            forward = Vector3.Normalize(n with { Z = 0 });
+        }
+        if (largest <= 0) return false;
+        // Keep X as the width axis on unrotated boxes, irrespective of face order.
+        if (MathF.Abs(forward.X) > MathF.Abs(forward.Y))
+            forward = Vector3.Cross(Vector3.UnitZ, forward);
+        if (forward.Y < 0) forward = -forward;
+        right = Vector3.Cross(forward, Vector3.UnitZ);
+        foreach (Vector3[] winding in solid.Windings)
+        foreach (Vector3 vertex in winding)
+        {
+            width = MathF.Max(width, 2 * MathF.Abs(Vector3.Dot(vertex - center, right)));
+            depth = MathF.Max(depth, 2 * MathF.Abs(Vector3.Dot(vertex - center, forward)));
+        }
+        // The box corner farthest along each outward plane normal has this signed
+        // distance. Reject tapered posts and chamfers wider than the contact tolerance.
+        foreach (var face in solid.Brush.Faces)
+        {
+            Vector3 n = face.Plane.Normal;
+            float reach = MathF.Abs(Vector3.Dot(n, right)) * width
+                + MathF.Abs(Vector3.Dot(n, forward)) * depth + MathF.Abs(n.Z) * solid.Size.Z;
+            if (face.Plane.Distance(center) + reach * 0.5f > 0.75f) return false;
+        }
+        return true;
+    }
+
     private static void RecognizePillars(
         List<SolidRecord> solids,
         VoxelGridData grid,
@@ -2470,32 +2527,28 @@ public static class MapInterpreter
         for (int i = 0; i < solids.Count; i++)
         {
             SolidRecord s = solids[i];
-            if (s.IsSky || s.IsGlass)
+            if (s.IsSky || s.IsGlass || s.Brush.SubmodelIndex > 0)
                 continue;
 
             Vector3 sz = s.Size;
-            float minH = MathF.Min(sz.X, sz.Y);
-            float maxH = MathF.Max(sz.X, sz.Y);
-
-            // Pillar horizontal footprint bounds: freestanding column thickness 12..128u, height >= 40u, not a long wall.
-            if (minH < 12f || maxH > 128f || sz.Z < 40f)
+            if (sz.Z < 40f || sz.X > 182f || sz.Y > 182f) continue;
+            Vector3 center = (s.BoundsMin + s.BoundsMax) * 0.5f;
+            if (!TryColumnFrame(s, center, out var right, out var forward, out float width, out float depth))
                 continue;
-            if (maxH / minH > 2.5f)
+            float minH = MathF.Min(width, depth), maxH = MathF.Max(width, depth);
+            if (minH < 12f || maxH > 128f || maxH / minH > 2.5f)
                 continue;
 
             // Skip if already covered by an explicit BlockShape.Pillar feature.
-            Vector3 center = (s.BoundsMin + s.BoundsMax) * 0.5f;
             if (HasNearbyFeature(features, InterpretedFeatureKind.Pillar, center, 24f))
                 continue;
 
-            // Probe all 4 cardinal sides around the column at mid-height for playable air.
-            float zMid = center.Z;
+            // Probe the actual four sides, including rotated columns.
+            Vector3 across = right * (width * 0.5f + 12f);
+            Vector3 along = forward * (depth * 0.5f + 12f);
             Vector3[] sideProbes =
             {
-                new(s.BoundsMax.X + 12f, center.Y, zMid),
-                new(s.BoundsMin.X - 12f, center.Y, zMid),
-                new(center.X, s.BoundsMax.Y + 12f, zMid),
-                new(center.X, s.BoundsMin.Y - 12f, zMid),
+                center + across, center - across, center + along, center - along,
             };
 
             int airSides = 0;
@@ -2520,22 +2573,20 @@ public static class MapInterpreter
 
             string tempKey = $"__pillar_probe:{i}";
             float confidence = tallEnough ? (airSides == 4 ? 0.95f : 0.85f) : 0.50f;
-            InterpretedFeatureKind kind = tallEnough ? InterpretedFeatureKind.Pillar : InterpretedFeatureKind.Pillar;
-
             features.Add(new InterpretedFeature
             {
                 TargetKey = tempKey,
-                Kind = kind,
+                Kind = InterpretedFeatureKind.Pillar,
                 RoomId = roomId,
                 BoundsMin = s.BoundsMin,
                 BoundsMax = s.BoundsMax,
                 ClearMin = s.BoundsMin,
                 ClearMax = s.BoundsMax,
-                FacingNormal = Vector3.UnitX,
-                TangentRight = Vector3.UnitY,
-                Width = sz.X,
+                FacingNormal = forward,
+                TangentRight = right,
+                Width = width,
                 Height = sz.Z,
-                Depth = sz.Y,
+                Depth = depth,
                 Confidence = confidence,
                 SourceBrushIds = s.FromBlockLayer ? Array.Empty<int>() : new[] { s.BrushId },
                 FromBlockLayer = s.FromBlockLayer,
@@ -2546,7 +2597,7 @@ public static class MapInterpreter
                 questions.Add(new MapInterpretationQuestion(
                     Id: $"q:pillar:{roomId}:{i}",
                     TargetKey: tempKey,
-                    Prompt: $"Room {roomId} — Is this freestanding block ({sz.X:0}×{sz.Y:0}×{sz.Z:0}u) a Pillar or Cover?",
+                    Prompt: $"Room {roomId} — Is this freestanding block ({width:0}×{depth:0}×{sz.Z:0}u) a Pillar or Cover?",
                     WorldPos: center,
                     FocusTargetPos: center + DefaultFocusOffset,
                     Confidence: confidence,
@@ -2867,7 +2918,11 @@ public static class MapInterpreter
         for (int i = 0; i < solids.Count; i++)
         {
             SolidRecord s = solids[i];
-            if (!s.IsGlass)
+            // Compilers use the translucent content flag on grates, light strips and
+            // decals too. They transmit light, but only actual glazing gets a frame.
+            if (!s.IsGlass || s.Brush.SubmodelIndex > 0 || (!s.FromBlockLayer
+                && !s.Brush.Faces.Any(f => (f.SurfaceFlags & SurfaceNoDraw) == 0
+                    && IsGlassMaterial(f.Material) && MathF.Abs(f.Plane.Normal.Z) < 0.25f)))
                 continue;
             Vector3 center = (s.BoundsMin + s.BoundsMax) * 0.5f;
             if (HasNearbyFeature(features, InterpretedFeatureKind.Window, center, 24f))
@@ -2975,9 +3030,9 @@ public static class MapInterpreter
                     int cur = q.Dequeue();
                     voxelCount++;
                     grid.FromIndex(cur, out int lx, out int ly, out int lz);
-                    var bMin = new Vector3((grid.MinX + lx) * VoxelSize, (grid.MinY + ly) * VoxelSize, (grid.MinZ + lz) * VoxelSize);
+                    var bMin = new Vector3((grid.MinX + lx) * grid.CellSize, (grid.MinY + ly) * grid.CellSize, (grid.MinZ + lz) * grid.CellSize);
                     cMin = Vector3.Min(cMin, bMin);
-                    cMax = Vector3.Max(cMax, bMin + new Vector3(VoxelSize));
+                    cMax = Vector3.Max(cMax, bMin + new Vector3(grid.CellSize));
 
                     for (int d = 0; d < Offsets6.Length; d++)
                     {
@@ -3095,6 +3150,7 @@ public static class MapInterpreter
                     continue;
                 Vector3 right = spanVec / spanLen;
                 float bayWidth = spanLen / bayCount;
+                var supported = DecorWallLayout.Strips(run, run.FootStart.Z, run.Height);
 
                 for (int b = 0; b < bayCount; b++)
                 {
@@ -3107,6 +3163,9 @@ public static class MapInterpreter
                     Vector3 bMin = Vector3.Min(Vector3.Min(f0, f1), Vector3.Min(h0, h1));
                     Vector3 bMax = Vector3.Max(Vector3.Max(f0, f1), Vector3.Max(h0, h1));
                     Vector3 center = (bMin + bMax) * 0.5f;
+
+                    if (!supported.Any(s => Vector3.Dot(f0 - s.A, right) >= -0.25f
+                        && Vector3.Dot(s.B - f1, right) >= -0.25f)) continue;
 
                     // Don't place a decorative wall bay directly on top of a doorway or window.
                     if (HasNearbyFeature(features, InterpretedFeatureKind.Doorway, center, bayWidth * 0.45f)
@@ -3253,6 +3312,7 @@ public static class MapInterpreter
                     && Enum.TryParse(c.OverrideClass, ignoreCase: true, out InterpretedFeatureKind parsedKind))
                 {
                     features[f].Kind = parsedKind;
+                    features[f].Confidence = 1f;
                 }
                 features[f].Ignored = c.Ignore;
                 answeredKeys.Add(features[f].TargetKey);

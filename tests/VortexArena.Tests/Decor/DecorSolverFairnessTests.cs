@@ -12,7 +12,7 @@ namespace VortexArena.Tests.Decor;
 
 /// <summary>
 /// Comprehensive test suite for Phase 4 D13 (Deterministic Decoration Solver, Freeze Ops, P6 Cache Codec)
-/// and D14 (Fairness Checker), including an end-to-end smoke pass across all 18 shipped <c>.vtheme</c> packs.
+/// and D14 (Fairness Checker), including an end-to-end smoke pass across all 21 shipped <c>.vtheme</c> packs.
 /// </summary>
 public sealed class DecorSolverFairnessTests
 {
@@ -39,7 +39,7 @@ public sealed class DecorSolverFairnessTests
     {
         DecorThemeCatalog catalog = DecorThemeCatalog.LoadFromDirectories([ShippedThemesDir]);
         Assert.Empty(catalog.LoadErrors);
-        Assert.Equal(18, catalog.Packs.Count);
+        Assert.Equal(21, catalog.Packs.Count);
         return catalog;
     }
 
@@ -643,6 +643,17 @@ public sealed class DecorSolverFairnessTests
         byte[] encodedB = DecorCacheCodec.Encode(original);
         Assert.Equal(encodedA, encodedB); // Byte-identical deterministic encoding!
         Assert.Equal("VDEC1"u8.ToArray(), encodedA[..5]);
+        // Header = magic + version + decoded byte count. Reject dishonest bounds even
+        // if a cache writer recomputes the checksum.
+        int decodedSize = System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(encodedA.AsSpan(9));
+        Assert.True(encodedA.Length < decodedSize);
+        foreach (int size in new[] { -1, int.MaxValue, decodedSize - 1, decodedSize + 1 })
+        {
+            byte[] invalid = encodedA.ToArray();
+            System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(invalid.AsSpan(9), size);
+            System.Security.Cryptography.SHA256.HashData(invalid.AsSpan(..^32), invalid.AsSpan(^32..));
+            Assert.False(DecorCacheCodec.TryDecode(invalid, out _, out _));
+        }
 
         // Store inside Tier 2 VmapBakedCache under VmapBakedCache.DecorBlob and save/load on disk.
         string tempDir = Path.Combine(Path.GetTempPath(), "va-d13-cache-" + Guid.NewGuid().ToString("N"));
@@ -882,14 +893,14 @@ public sealed class DecorSolverFairnessTests
     }
 
     // =============================================================================================
-    //  9. End-to-End Smoke Across ALL 18 Shipped .vtheme Packs
+    //  9. End-to-End Smoke Across ALL 21 Shipped .vtheme Packs
     // =============================================================================================
 
     [Fact]
-    public void EndToEndSmoke_All18ShippedThemesSolveDeterministicallyAndPassFairness()
+    public void EndToEndSmoke_All21ShippedThemesSolveDeterministicallyAndPassFairness()
     {
         DecorThemeCatalog catalog = LoadShippedCatalog();
-        Assert.Equal(18, catalog.Packs.Count);
+        Assert.Equal(21, catalog.Packs.Count);
 
         VmapDocument doc = BuildMultiRoomArena();
         InterpretedMap map = MapInterpreter.Interpret(doc);

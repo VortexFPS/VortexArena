@@ -271,7 +271,7 @@ theme "void_platforms" {
     brightness 1.12
     sun_color 1.04 1 0.94
     sun_direction 0.52 -0.3 0.8
-    ambient_color 0.18 0.2 0.24
+    ambient_color 0.199 0.216 0.25
     fog_color 0.18 0.22 0.28
     fog_density 0.00018
     sky "textures/skies/heaven"
@@ -293,7 +293,7 @@ theme "void_platforms" {
     brightness 0.92
     sun_color 0.58 0.82 1.18
     sun_direction -0.45 0.35 0.82
-    ambient_color 0.07 0.1 0.16
+    ambient_color 0.105 0.134 0.192
     fog_color 0.02 0.04 0.08
     fog_density 0.00028
     sky "textures/skies/extragalactic_asteroids"
@@ -356,7 +356,7 @@ theme "void_platforms" {
     brightness 0.98
     sun_color 0.98 0.68 1.16
     sun_direction 0.48 0.38 0.79
-    ambient_color 0.12 0.08 0.18
+    ambient_color 0.151 0.114 0.207
     fog_color 0.09 0.05 0.14
     fog_density 0.00032
     sky "textures/skies/extragalactic_nebulae"
@@ -376,6 +376,27 @@ theme "void_platforms" {
   }
 
   kit {
+    rule "void_platforms_panels" {
+      kind Module
+      target Panel
+      profile "lattice"
+      material_role MetalAccent
+      secondary_role WallLower
+      relief_depth 7.5
+      width 174
+      height 162
+      spacing 0
+      min_span 52
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.62
+      soft false
+      emits_light false
+      light_color 0.68 0.47 1
+      reason "A cross-lapped screen of narrow beveled rails."
+    }
     rule "void_base_strip" {
       kind Sweep
       target WallFoot

@@ -587,6 +587,31 @@ public static partial class DecorKitGeometry
     //  Greenery / Plant Growth (ALL tagged IsSoft = true, scaled cleanly by Greenery dial)
     // =============================================================================================
 
+    // A raised central rib, drooping tip and separate normals across the fold catch
+    // moving light. Only the soft, two-sided material is used for this geometry.
+    private static void AddLeaf(DecorMeshData mesh, Vector3 root, Vector3 length, Vector3 width,
+        Vector3 normal, Vector4 color)
+    {
+        Vector3 arch = normal * (width.Length() * 0.42f);
+        Vector4 ridge = color * new Vector4(1.26f, 1.16f, 1.12f, 1);
+        Vector4 edge = color * new Vector4(0.66f, 0.78f, 0.64f, 1);
+        for (int side = -1; side <= 1; side += 2)
+        {
+            Vector3 half = width * side;
+            Vector3 n = SafeNormalize(normal + Vector3.Normalize(half) * 0.39f, normal);
+            Vector3 mid = root + length * 0.42f + arch;
+            Vector3 tip = root + length - arch * 0.55f;
+            Vector3 shoulder = root + length * 0.29f + half;
+            Vector3 end = root + length * 0.7f + half * 0.62f - arch * 0.24f;
+            Vector2 uvL = new(0.29f, (1 + side) * 0.5f);
+            Vector2 uvR = new(0.7f, 0.5f + 0.31f * side);
+            Vector2 uvM = new(0.42f, 0.5f);
+            AddTriangle(mesh, root, shoulder, mid, n, n, n, new(0, 0.5f), uvL, uvM, color, edge, ridge);
+            AddTriangle(mesh, mid, shoulder, end, n, n, n, uvM, uvL, uvR, ridge, edge, edge);
+            AddTriangle(mesh, mid, end, tip, n, n, n, uvM, uvR, new(1, 0.5f), ridge, edge, color);
+        }
+    }
+
     private static void BuildHangingVines(
         DecorMeshData mesh, Vector3 o, Vector3 r, Vector3 f, Vector3 u, float s, float uv, ref DecorRng rng)
     {
@@ -619,7 +644,7 @@ public static partial class DecorKitGeometry
                     Vector3 ry = SafeNormalize(Vector3.Cross(axis, rx), f);
                     AddPrism(mesh, prev, rx, ry, axis, 0.7f * s, 0.55f * s, segLen, 4, uv, stemColor, capBottom: false, capTop: false);
 
-                    // Alternating double-sided diamond leaf cards along the vine
+                    // Alternate folded leaves along the vine
                     float leafSide = (k % 2 == 0) ? 1f : -1f;
                     float leafLen = rng.Range(5.5f, 9.5f) * s;
                     float leafW = leafLen * 0.46f;
@@ -628,13 +653,8 @@ public static partial class DecorKitGeometry
                     Vector3 leafNormal = SafeNormalize(Vector3.Cross(leafPerp, leafDir), f);
 
                     Vector3 mid = (prev + next) * 0.5f;
-                    Vector3 lBase = mid;
-                    Vector3 lMidL = mid + leafDir * (leafLen * 0.45f) + leafPerp * leafW;
-                    Vector3 lMidR = mid + leafDir * (leafLen * 0.45f) - leafPerp * leafW;
-                    Vector3 lTip = mid + leafDir * leafLen;
                     Vector4 leafCol = new(rng.Range(0.22f, 0.34f), rng.Range(0.48f, 0.68f), rng.Range(0.16f, 0.26f), 1f);
-                    AddDoubleSidedQuad(mesh, lBase, lMidL, lTip, lMidR, leafNormal,
-                        new(0f, 0.5f), new(0.5f, 1f), new(1f, 0.5f), new(0.5f, 0f), leafCol);
+                    AddLeaf(mesh, mid, leafDir * leafLen, leafPerp * leafW, leafNormal, leafCol);
                 }
 
                 prev = next;
@@ -695,12 +715,7 @@ public static partial class DecorKitGeometry
                 Vector3 lNorm = SafeNormalize(Vector3.Cross(lPerp, lDir), f);
                 Vector4 leafCol = new(rng.Range(0.20f, 0.32f), rng.Range(0.46f, 0.66f), rng.Range(0.16f, 0.28f), 1f);
 
-                Vector3 c0 = anchor;
-                Vector3 c1 = anchor + lDir * (leafLen * 0.45f) + lPerp * leafW;
-                Vector3 c2 = anchor + lDir * leafLen;
-                Vector3 c3 = anchor + lDir * (leafLen * 0.45f) - lPerp * leafW;
-                AddDoubleSidedQuad(mesh, c0, c1, c2, c3, lNorm,
-                    new(0f, 0.5f), new(0.5f, 1f), new(1f, 0.5f), new(0.5f, 0f), leafCol);
+                AddLeaf(mesh, anchor, lDir * leafLen, lPerp * leafW, -lNorm, leafCol);
             }
         }
     }
@@ -736,6 +751,15 @@ public static partial class DecorKitGeometry
                 Vector3 fwdDir = SafeNormalize(c1 - c0, radial);
                 Vector3 upNorm = SafeNormalize(Vector3.Cross(tangent, fwdDir), u);
 
+                for (int side = -1; side <= 1; side += 2)
+                {
+                    Vector3 mid = Vector3.Lerp(c0, c1, side < 0 ? 0.42f : 0.58f);
+                    float size = (w0 + w1) * 0.82f;
+                    AddLeaf(mesh, mid, (tangent * side + fwdDir * 0.62f) * size,
+                        (fwdDir - tangent * (side * 0.62f)) * (size * 0.22f), -upNorm, frondCol);
+                }
+                w0 *= 0.26f;
+                w1 *= 0.26f;
                 if (k == segs - 1)
                 {
                     // Pointed frond tip triangle (double-sided)

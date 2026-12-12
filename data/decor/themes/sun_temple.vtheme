@@ -373,7 +373,7 @@ theme "sun_temple" {
     brightness 1.14
     sun_color 1.22 1.08 0.82
     sun_direction 0.3 -0.22 0.93
-    ambient_color 0.18 0.14 0.1
+    ambient_color 0.23 0.189 0.147
     fog_color 0.22 0.18 0.12
     fog_density 0.00035
     sky "textures/skies/heaven"
@@ -395,7 +395,7 @@ theme "sun_temple" {
     brightness 0.84
     sun_color 0.94 0.68 0.36
     sun_direction 0.64 -0.2 0.74
-    ambient_color 0.08 0.06 0.05
+    ambient_color 0.145 0.116 0.101
     fog_color 0.1 0.08 0.05
     fog_density 0.00085
     sky "textures/skies/exosystem2"
@@ -447,13 +447,54 @@ theme "sun_temple" {
     brightness 0.88
     sun_color 1.18 0.56 0.42
     sun_direction 0.76 -0.15 0.63
-    ambient_color 0.1 0.07 0.12
+    ambient_color 0.153 0.117 0.177
     fog_color 0.12 0.07 0.11
     fog_density 0.0007
     sky "textures/skies/distant_sunset"
   }
 
   kit {
+    rule "sun_temple_panels" {
+      kind Module
+      target Panel
+      profile "sunburst"
+      material_role Trim
+      secondary_role WallMain
+      relief_depth 7.5
+      width 168
+      height 184
+      spacing 0
+      min_span 52
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.62
+      soft false
+      emits_light false
+      light_color 1 0.69 0.13
+      reason "Radial tracery in a stepped stone coffer."
+    }
+    rule "sun_temple_surround" {
+      kind Module
+      target WallBay
+      profile "reliquary"
+      material_role Arch
+      secondary_role Trim
+      relief_depth 8
+      width 208
+      height 240
+      spacing 192
+      min_span 112
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.36
+      soft false
+      emits_light false
+      reason "Carved archivolt with fluted jambs and radial stonework."
+    }
     rule "sun_skirting" {
       kind Sweep
       target WallFoot

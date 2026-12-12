@@ -322,7 +322,7 @@ theme "dojo" {
     brightness 1.06
     sun_color 1.18 0.88 0.56
     sun_direction 0.64 -0.26 0.72
-    ambient_color 0.14 0.12 0.09
+    ambient_color 0.26 0.23 0.185
     fog_color 0.16 0.12 0.09
     fog_density 0.00038
     sky "textures/skies/distant_sunset"
@@ -344,7 +344,7 @@ theme "dojo" {
     brightness 0.88
     sun_color 0.56 0.52 0.86
     sun_direction -0.44 0.34 0.83
-    ambient_color 0.08 0.07 0.12
+    ambient_color 0.172 0.156 0.235
     fog_color 0.07 0.06 0.11
     fog_density 0.00055
     sky "textures/skies/purple_nebulae"
@@ -366,13 +366,34 @@ theme "dojo" {
     brightness 1.02
     sun_color 0.88 0.96 1
     sun_direction 0.46 0.32 0.83
-    ambient_color 0.15 0.17 0.18
+    ambient_color 0.265 0.292 0.306
     fog_color 0.19 0.22 0.23
     fog_density 0.00085
     sky "textures/skies/calm_sea"
   }
 
   kit {
+    rule "dojo_panels" {
+      kind Module
+      target Panel
+      profile "lattice"
+      material_role Trim
+      secondary_role FloorTrim
+      relief_depth 7.5
+      width 124
+      height 162
+      spacing 0
+      min_span 52
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.62
+      soft false
+      emits_light false
+      light_color 1 0.6 0.27
+      reason "A cross-lapped screen of narrow beveled rails."
+    }
     rule "doj_skirting" {
       kind Sweep
       target WallFoot

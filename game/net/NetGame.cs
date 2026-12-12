@@ -2557,7 +2557,7 @@ public sealed partial class NetGame : Node3D
             _mapRoot.AddChild(blockWorld);
         }
         AddChild(_mapRoot);
-        AttachVmapRuntimeDecoration(_vmapDoc, baked, cacheDir);
+        AttachVmapRuntimeDecoration(_vmapDoc, baked, cacheDir, docHash);
 
         if (_mapRoot.GetNodeOrNull<OccluderInstance3D>(Vmap.VmapMapBuilder.BakedOccluderNodeName) is not null
             && GetViewport() is { } vp)
@@ -7549,7 +7549,10 @@ public sealed partial class NetGame : Node3D
                 }
             }
 
-            if (_worldEnv is not null)
+            // Compare and Clear restore the editor's saved atmosphere. While a theme is
+            // active, leave its ambient, fog and shadow-casting sun in control.
+            bool themeLighting = _editorDecorRenderer?.ControlsSceneLighting == true;
+            if (!themeLighting && _worldEnv is not null)
                 Vmap.EditorLighting.ApplyEnvironment(_worldEnv, Menu.MenuState.Cvars);
 
             // The baked-light controls are GLOBAL shader uniforms fed from cvars every frame, changed-gated.
@@ -7589,7 +7592,7 @@ public sealed partial class NetGame : Node3D
                     RenderingServer.GlobalShaderParameterSet("editor_bake_range", _bakeUniformRange);
                 }
             }
-            Vmap.EditorLighting.SuppressSceneSun(this, true);
+            if (!themeLighting) Vmap.EditorLighting.SuppressSceneSun(this, true);
         }
 
         if (_editorHudShell is not null && GodotObject.IsInstanceValid(_editorHudShell))

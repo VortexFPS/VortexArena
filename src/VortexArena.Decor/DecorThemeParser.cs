@@ -139,9 +139,10 @@ public static class DecorThemeParser
                 sb.Append("      dial_sensitivity ").Append(F(r.DialSensitivity)).Append('\n');
                 sb.Append("      soft ").Append(Bool(r.SoftPiece)).Append('\n');
                 sb.Append("      emits_light ").Append(Bool(r.EmitsLight)).Append('\n');
+                if (r.EmitsLight || r.TargetClass == DecorTargetClass.Panel)
+                    sb.Append("      light_color ").Append(Vec3(r.LightColor)).Append('\n');
                 if (r.EmitsLight)
                 {
-                    sb.Append("      light_color ").Append(Vec3(r.LightColor)).Append('\n');
                     sb.Append("      light_intensity ").Append(F(r.LightIntensity)).Append('\n');
                     sb.Append("      light_radius ").Append(F(r.LightRadius)).Append('\n');
                 }

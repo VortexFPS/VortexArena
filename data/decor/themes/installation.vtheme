@@ -441,7 +441,7 @@ theme "installation" {
     brightness 1.1
     sun_color 0.94 0.98 1.06
     sun_direction 0.45 -0.35 0.82
-    ambient_color 0.14 0.16 0.2
+    ambient_color 0.159 0.176 0.21
     fog_color 0.1 0.13 0.18
     fog_density 0.00025
     sky "textures/skies/exosystem"
@@ -463,7 +463,7 @@ theme "installation" {
     brightness 0.92
     sun_color 1.05 0.84 0.64
     sun_direction 0.62 -0.24 0.74
-    ambient_color 0.11 0.1 0.1
+    ambient_color 0.145 0.134 0.134
     fog_color 0.14 0.11 0.09
     fog_density 0.00065
     sky "textures/skies/polluted_earth"
@@ -532,7 +532,7 @@ theme "installation" {
     brightness 0.82
     sun_color 0.35 0.52 0.88
     sun_direction -0.38 0.45 0.8
-    ambient_color 0.06 0.09 0.15
+    ambient_color 0.09 0.118 0.174
     fog_color 0.04 0.07 0.13
     fog_density 0.00055
     sky "textures/skies/purple_nebulae"
@@ -569,6 +569,47 @@ theme "installation" {
   }
 
   kit {
+    rule "installation_panels" {
+      kind Module
+      target Panel
+      profile "conduit"
+      material_role Trim
+      secondary_role MetalAccent
+      relief_depth 7.5
+      width 156
+      height 172
+      spacing 0
+      min_span 52
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.62
+      soft false
+      emits_light false
+      light_color 0.4 0.89 1
+      reason "Folded service lines, valve covers and inset indicator slots."
+    }
+    rule "installation_surround" {
+      kind Module
+      target WallBay
+      profile "service_bay"
+      material_role MetalAccent
+      secondary_role Trim
+      relief_depth 8
+      width 208
+      height 240
+      spacing 192
+      min_span 112
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.36
+      soft false
+      emits_light false
+      reason "Chamfered access surround with fasteners and recessed ventilation."
+    }
     rule "inst_skirting" {
       kind Sweep
       target WallFoot

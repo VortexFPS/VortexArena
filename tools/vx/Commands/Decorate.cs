@@ -24,6 +24,9 @@ internal static class Decorate
             return 0;
         }
 
+        if (args[0] is "--audit-maps" or "--profile-pairs")
+            return DecorAudit.Run(args, json);
+
         if (!TryParseArgs(args, out DecorHeadlessOptions options, out string? parseError))
         {
             if (json)
@@ -501,10 +504,14 @@ internal static class Decorate
             vx decorate — headless procedural map decoration (D20, policy O5-B)
 
             Usage:
+              ./vx decorate --audit-maps [report-directory] [--solve] [--json]
+              ./vx decorate --profile-pairs <new-directory> <map1,map2,...> [--json]
               ./vx decorate --list-styles [--themes-dir <dir>] [--user-themes-dir <dir>] [--json]
               ./vx decorate <map.vmap|map.bsp|map.map> --style <id> [options]
 
             Options:
+              --audit-maps [dir]       Verify locked packs and inventory every map. Optionally save per-map JSON.
+              --solve                  Also run high-detail generation and check meshes, skins and fairness.
               --list-styles            List all available .vtheme styles, categories, variants, and descriptions.
               --style <id>             Decoration theme id (required unless input .vmap already has a recipe).
               --variant <v>            Theme variant id (defaults to theme's first variant).

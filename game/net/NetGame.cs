@@ -187,6 +187,7 @@ public sealed partial class NetGame : Node3D
     private VortexArena.Game.Client.WaypointSpriteLayer? _waypointLayer; // 3D in-world waypoint/objective markers
     private Node3D? _mapRoot;                                              // the built map scene (holds the "Portals" child)
     private Godot.Environment? _worldEnv;                                  // the WorldEnvironment's env — kept so a pure client can swap in the real map sky/fog/tint once its BSP loads
+    private DirectionalLight3D? _sceneSun;                                 // scene DirectionalLight3D created by AddLight(), bound by DecorRenderer for theme sun direction/energy
     private string? _lastServerFog;
     private MapClientVisualSettings _lastServerMapVisualSuggestions;
     private bool _clientMapLoaded;                                         // a pure --connect client has loaded the server's map (render + prediction collision) — one-shot
@@ -2402,6 +2403,10 @@ public sealed partial class NetGame : Node3D
 
         using (LoadTimeline.Phase("light"))
             AddLight();
+
+        // Bind theme skybox/ambient/sun/fog onto any runtime DecorRenderer created during AttachVmapWorldRender
+        // (which ran before AddLight() populated _worldEnv and _sceneSun).
+        BindRuntimeDecorAtmosphere();
     }
 
     /// <summary>
@@ -2546,18 +2551,38 @@ public sealed partial class NetGame : Node3D
             HiddenSubmodels = _droppedSubmodels,
             CullOccludedFaces = true,
         };
+        bool hasBakedLightmap = baked is not null
+            && baked.TryGetBlob(VortexArena.Formats.Vmap.VmapBakedCache.LightmapsBlob, out byte[]? lmBlob)
+            && lmBlob is { Length: > 0 };
+
+        Menu.MenuState.Cvars?.Register("r_vmap_unlit_ambient",
+            Vmap.VmapMapBuilder.DefaultUnbakedAmbientFloor.ToString("0.00", System.Globalization.CultureInfo.InvariantCulture));
+        float unlitAmbient = Menu.MenuState.Cvars is { } acv
+            ? Math.Clamp(acv.GetFloat("r_vmap_unlit_ambient"), 0.15f, 1.5f)
+            : Vmap.VmapMapBuilder.DefaultUnbakedAmbientFloor;
+        Vmap.VmapMapBuilder.UnbakedAmbientFloor = unlitAmbient;
+
+        if (!hasBakedLightmap)
+        {
+            VortexArena.Common.Diagnostics.Log.Info(
+                $"[VmapMapBuilder] '{_map}' no baked lightmaps — using readable unbaked ambient fallback (floor={unlitAmbient:0.00})");
+        }
+
         using (LoadTimeline.Phase("map.build"))
             _mapRoot = Vmap.VmapMapBuilder.BuildMap(
-                _vmapDoc, _assets.Assets, surfaceOptions, lit: false,
-                cacheDir: cacheDir, bakedCache: baked, documentHash: docHash);
+                _vmapDoc, _assets.Assets, surfaceOptions, lit: hasBakedLightmap,
+                cacheDir: cacheDir, bakedCache: baked, documentHash: docHash,
+                unbakedAmbientFallback: !hasBakedLightmap);
         if (_vmapDoc.Blocks.TotalBlockCount > 0)
         {
             var blockWorld = new Vmap.EditorBlockWorld { Name = "VmapBlockWorld" };
-            blockWorld.SyncAll(_vmapDoc.Blocks, _assets.Assets, lit: false);
+            blockWorld.SyncAll(_vmapDoc.Blocks, _assets.Assets, lit: hasBakedLightmap);
             _mapRoot.AddChild(blockWorld);
         }
         AddChild(_mapRoot);
-        AttachVmapRuntimeDecoration(_vmapDoc, baked, cacheDir);
+        AttachVmapRuntimeDecoration(
+            _vmapDoc, baked, cacheDir,
+            unlitAmbientFloor: hasBakedLightmap ? 0f : unlitAmbient * 0.80f);
 
         if (_mapRoot.GetNodeOrNull<OccluderInstance3D>(Vmap.VmapMapBuilder.BakedOccluderNodeName) is { } bakedOccluder
             && GetViewport() is { } vp)
@@ -9493,8 +9518,8 @@ public sealed partial class NetGame : Node3D
             if (c.Session is { } session)
             {
                 isDirty = session.IsDirty;
-                canUndo = session.CanUndo;
-                undoLabel = session.UndoLabel;
+                canUndo = c.CanUndoEdit;
+                undoLabel = c.UndoEditLabel;
 
                 if (session.Selection.Count > 0)
                 {
@@ -9806,10 +9831,10 @@ public sealed partial class NetGame : Node3D
             HiddenCount = c?.Visibility.ExplicitHiddenCount ?? 0,
             HasRegion = c?.Visibility.HasRegion ?? false,
 
-            CanUndo = session?.CanUndo ?? false,
-            UndoLabel = session?.UndoLabel ?? string.Empty,
-            CanRedo = session?.CanRedo ?? false,
-            RedoLabel = session?.RedoLabel ?? string.Empty,
+            CanUndo = c?.CanUndoEdit ?? false,
+            UndoLabel = c?.UndoEditLabel ?? string.Empty,
+            CanRedo = c?.CanRedoEdit ?? false,
+            RedoLabel = c?.RedoEditLabel ?? string.Empty,
             IsDirty = session?.IsDirty ?? false,
 
             OrthoOpen = _editorOrtho is { IsOpen: true },
@@ -9943,22 +9968,21 @@ public sealed partial class NetGame : Node3D
     /// <summary>True once <see cref="WireEditorReplication"/> has run for the current session.</summary>
     private bool _editorReplicationWired;
 
+    /// <summary>Guest-side C2 sync state machine and C3 personal undo/redo label stack.</summary>
+    private readonly VortexArena.Formats.Vmap.VmapCoEditGuestState _coEditGuest = new();
+
     /// <summary>
     /// True when this process owns the authoritative document — a listen host or a solo editing session.
     ///
-    /// The distinction drives everything else in E6. A host's local apply IS the edit, so it broadcasts and
-    /// ignores anything coming back (its own echo would otherwise apply twice). A pure client's local apply is
-    /// a prediction, so it also submits the op and waits for the server's version of events.
+    /// The distinction drives everything else in E6/C2/C3. A host routes every edit, undo, and redo through
+    /// <see cref="VortexArena.Formats.Vmap.VmapEditServer"/> synchronously and broadcasts sequenced
+    /// <c>@v1</c> envelopes. A pure client waits for the C2 authoritative document snapshot from the host,
+    /// submits edits and personal undo/redo requests over <c>clc_stringcmd</c>, and applies server echoes.
     /// </summary>
     private bool IsEditorAuthority => _serverWorld is not null;
 
     /// <summary>
-    /// Connect the editing session to the network (design doc §11.7, phase E6).
-    ///
-    /// Everything hangs off <see cref="VortexArena.Formats.Vmap.VmapEditSession.Applied"/> rather than off the
-    /// twenty individual tool call sites. A tool added next month replicates because it applies an op, not
-    /// because someone remembered to add a send next to it — which is the only version of this that stays true
-    /// as the editor grows.
+    /// Connect the editing session to the network (design doc §11.7, phase E6, backlog C2/C3).
     /// </summary>
     private void WireEditorReplication()
     {
@@ -9969,34 +9993,47 @@ public sealed partial class NetGame : Node3D
         if (IsEditorAuthority)
         {
             // The server-authoritative apply path shares the session, which on a listen host is the same object
-            // the local editor draws from. That sharing is the whole reason the editor can be in-process at all
-            // (it is what _preloadedEditorDoc already relies on for collision).
-            _serverWorld!.Commands.EditorOps = new VortexArena.Formats.Vmap.VmapEditServer(session);
+            // the local editor draws from. Host edits and host Undo/Redo pass through VmapEditServer under
+            // HostClientId so host and guest maintain separate C3 undo stacks with per-object conflict safety.
+            var editServer = new VortexArena.Formats.Vmap.VmapEditServer(session);
+            _serverWorld!.Commands.EditorOps = editServer;
 
-            // Every applied op goes out, whoever originated it — the host's own gesture and the drained
-            // submission from a guest take the same path out.
-            session.Applied += OnEditorOpApplied;
-
-            // Undo restores a snapshot rather than replaying an inverse gesture, so it has no op to send; what
-            // goes out is the state it put back. Without this, Ctrl+Z on the host is invisible everywhere else.
-            session.Restored += OnEditorStateRestored;
-            session.BlocksRestored += OnEditorBlocksRestored;
+            editor.OpApplyAuthority = ApplyHostEditorOp;
+            editor.UndoSubmit = SubmitHostEditorUndo;
+            editor.RedoSubmit = SubmitHostEditorRedo;
+            editor.UndoIsDeferred = false;
+            editor.CanUndoOverride = () => _serverWorld?.Commands.EditorOps?.CanUndoClient(
+                VortexArena.Formats.Vmap.VmapEditServer.HostClientId) ?? false;
+            editor.CanRedoOverride = () => _serverWorld?.Commands.EditorOps?.CanRedoClient(
+                VortexArena.Formats.Vmap.VmapEditServer.HostClientId) ?? false;
+            editor.UndoLabelOverride = () => _serverWorld?.Commands.EditorOps?.UndoLabelForClient(
+                VortexArena.Formats.Vmap.VmapEditServer.HostClientId);
+            editor.RedoLabelOverride = () => _serverWorld?.Commands.EditorOps?.RedoLabelForClient(
+                VortexArena.Formats.Vmap.VmapEditServer.HostClientId);
             return;
         }
 
-        // A guest submits and waits. Nothing is applied locally, so there is no Applied hook here: the only
-        // thing that changes this document is an op arriving from the server.
+        // Guest: reset C2 sync state, attach network listeners, wire personal C3 undo/redo, and request the
+        // host's authoritative document snapshot so IDs match even when the host edits a saved .vmap.
+        _coEditGuest.Reset();
         editor.OpSubmit = SubmitEditorOp;
-        if (_client is not null)
-            _client.EditorOpReceived += OnEditorOpReceived;
+        editor.UndoSubmit = SubmitGuestEditorUndo;
+        editor.RedoSubmit = SubmitGuestEditorRedo;
+        editor.UndoIsDeferred = true;
+        editor.CanUndoOverride = () => _coEditGuest.CanUndoEdit;
+        editor.CanRedoOverride = () => _coEditGuest.CanRedoEdit;
+        editor.UndoLabelOverride = () => _coEditGuest.UndoEditLabel;
+        editor.RedoLabelOverride = () => _coEditGuest.RedoEditLabel;
 
-        // The guest built its document by importing the same BSP, not by receiving the host's. That matches
-        // whenever the host is editing the compiled map, and does NOT when the host opened a saved .vmap — the
-        // ids would be numbered differently and every replicated op would land on the wrong brush. Said out
-        // loud because the failure is otherwise invisible until the geometry is already wrong.
+        if (_client is not null)
+        {
+            _client.EditorOpReceived += OnEditorOpReceived;
+            _client.EditorSnapshotReceived += OnEditorSnapshotReceived;
+        }
+
+        SendStringCommand("editor_sync");
         VortexArena.Common.Diagnostics.Log.Info(
-            "editor: joined as a guest — edits are submitted to the server; "
-            + "the document is the locally imported map (no document handshake yet)");
+            "editor: joined as a guest — requested authoritative document snapshot (C2) and enabled guest-local undo (C3)");
     }
 
     /// <summary>
@@ -10009,11 +10046,131 @@ public sealed partial class NetGame : Node3D
     /// </summary>
     private const int MaxSubmittedEditorOpChars = 16000;
 
+    /// <summary>Apply a host edit synchronously through <see cref="VortexArena.Formats.Vmap.VmapEditServer"/> and broadcast sequenced envelopes.</summary>
+    private bool ApplyHostEditorOp(VortexArena.Formats.Vmap.IVmapOp op)
+    {
+        if (_serverWorld?.Commands.EditorOps is not { } ops)
+            return _editor?.Session is { } fallback && fallback.Apply(op);
+
+        VortexArena.Formats.Vmap.VmapEditServer.Result res = ops.SubmitSequenced(
+            VortexArena.Formats.Vmap.VmapEditServer.HostClientId, op, out IReadOnlyList<string> envelopes);
+        if (res == VortexArena.Formats.Vmap.VmapEditServer.Result.Locked)
+        {
+            _editorHudShell?.ShowStatusToast(
+                "Edit blocked — another mapper holds a lock on that brush.",
+                Editor.Hud.EditorTone.Warn, 2.5);
+            return false;
+        }
+        if (res != VortexArena.Formats.Vmap.VmapEditServer.Result.Applied)
+            return false;
+
+        for (int i = 0; i < envelopes.Count; i++)
+            BroadcastEditorOpGated(envelopes[i]);
+        return true;
+    }
+
+    /// <summary>Run host-local Undo through <see cref="VortexArena.Formats.Vmap.VmapEditServer"/> so guest edits are never clobbered (C3).</summary>
+    private bool SubmitHostEditorUndo()
+    {
+        if (_serverWorld?.Commands.EditorOps is not { } ops)
+            return false;
+
+        VortexArena.Formats.Vmap.VmapClientUndoStatus status = ops.UndoClient(
+            VortexArena.Formats.Vmap.VmapEditServer.HostClientId,
+            out IReadOnlyList<string> envelopes,
+            out string? message);
+        if (status == VortexArena.Formats.Vmap.VmapClientUndoStatus.Applied)
+        {
+            for (int i = 0; i < envelopes.Count; i++)
+            {
+                BroadcastEditorOpGated(envelopes[i]);
+                if (envelopes[i].Contains(" | blendset ", StringComparison.Ordinal))
+                    _editor?.BumpBlendVersion();
+            }
+            return true;
+        }
+        if (status is VortexArena.Formats.Vmap.VmapClientUndoStatus.Conflict
+            or VortexArena.Formats.Vmap.VmapClientUndoStatus.Locked
+            && !string.IsNullOrEmpty(message))
+        {
+            VortexArena.Common.Diagnostics.Log.Warn($"editor: {message}");
+            _editorHudShell?.ShowStatusToast(message, Editor.Hud.EditorTone.Warn, 3.0, EditorIconId.ActionUndo);
+        }
+        return false;
+    }
+
+    /// <summary>Run host-local Redo through <see cref="VortexArena.Formats.Vmap.VmapEditServer"/> with per-object conflict checks (C3).</summary>
+    private bool SubmitHostEditorRedo()
+    {
+        if (_serverWorld?.Commands.EditorOps is not { } ops)
+            return false;
+
+        VortexArena.Formats.Vmap.VmapClientUndoStatus status = ops.RedoClient(
+            VortexArena.Formats.Vmap.VmapEditServer.HostClientId,
+            out IReadOnlyList<string> envelopes,
+            out string? message);
+        if (status == VortexArena.Formats.Vmap.VmapClientUndoStatus.Applied)
+        {
+            for (int i = 0; i < envelopes.Count; i++)
+            {
+                BroadcastEditorOpGated(envelopes[i]);
+                if (envelopes[i].Contains(" | blendset ", StringComparison.Ordinal))
+                    _editor?.BumpBlendVersion();
+            }
+            return true;
+        }
+        if (status is VortexArena.Formats.Vmap.VmapClientUndoStatus.Conflict
+            or VortexArena.Formats.Vmap.VmapClientUndoStatus.Locked
+            && !string.IsNullOrEmpty(message))
+        {
+            VortexArena.Common.Diagnostics.Log.Warn($"editor: {message}");
+            _editorHudShell?.ShowStatusToast(message, Editor.Hud.EditorTone.Warn, 3.0, EditorIconId.ActionRedo);
+        }
+        return false;
+    }
+
+    /// <summary>Request guest-local Undo on the server (backlog C3).</summary>
+    private bool SubmitGuestEditorUndo()
+    {
+        if (!_coEditGuest.IsSynced)
+        {
+            _editorHudShell?.ShowStatusToast("Waiting for map sync from host...", Editor.Hud.EditorTone.Warn, 2.0);
+            return false;
+        }
+        if (!_coEditGuest.CanUndoEdit)
+            return false;
+
+        SendStringCommand("editor_undo");
+        return true;
+    }
+
+    /// <summary>Request guest-local Redo on the server (backlog C3).</summary>
+    private bool SubmitGuestEditorRedo()
+    {
+        if (!_coEditGuest.IsSynced)
+        {
+            _editorHudShell?.ShowStatusToast("Waiting for map sync from host...", Editor.Hud.EditorTone.Warn, 2.0);
+            return false;
+        }
+        if (!_coEditGuest.CanRedoEdit)
+            return false;
+
+        SendStringCommand("editor_redo");
+        return true;
+    }
+
     /// <summary>Encode a guest's op and send it to the server, which owns the geometry.</summary>
     private bool SubmitEditorOp(VortexArena.Formats.Vmap.IVmapOp op)
     {
         if (_editor is not { Session: not null } editor)
             return false;
+
+        if (!_coEditGuest.IsSynced)
+        {
+            VortexArena.Common.Diagnostics.Log.Info("editor: waiting for C2 document snapshot from host before submitting edits");
+            _editorHudShell?.ShowStatusToast("Waiting for map sync from host...", Editor.Hud.EditorTone.Warn, 2.0);
+            return false;
+        }
 
         // A paste has no verb of its own — its result is what replicates. On the host that result is captured
         // from the document AFTER applying; a guest has applied nothing, so it sends the clipboard contents
@@ -10057,38 +10214,24 @@ public sealed partial class NetGame : Node3D
 
         if (_editor is { } editor)
         {
+            editor.OpApplyAuthority = null;
             editor.OpSubmit = null;
-            if (editor.Session is { } session)
-            {
-                session.Applied -= OnEditorOpApplied;
-                session.Restored -= OnEditorStateRestored;
-                session.BlocksRestored -= OnEditorBlocksRestored;
-            }
+            editor.UndoSubmit = null;
+            editor.RedoSubmit = null;
+            editor.UndoIsDeferred = false;
+            editor.CanUndoOverride = null;
+            editor.CanRedoOverride = null;
+            editor.UndoLabelOverride = null;
+            editor.RedoLabelOverride = null;
         }
         if (_client is not null)
+        {
             _client.EditorOpReceived -= OnEditorOpReceived;
+            _client.EditorSnapshotReceived -= OnEditorSnapshotReceived;
+        }
+        _coEditGuest.Reset();
         if (_serverWorld is not null)
             _serverWorld.Commands.EditorOps = null;
-    }
-
-    /// <summary>Send an op that just changed the authoritative document out to every connected editor.</summary>
-    private void OnEditorOpApplied(VortexArena.Formats.Vmap.IVmapOp op)
-    {
-        if (_server is null || _editor?.Session is not { } session)
-            return;
-
-        string? line = VortexArena.Formats.Vmap.VmapOpWire.SerializeAfterApply(op, session.Document);
-        if (line is null)
-        {
-            // No wire form. Say so rather than letting the documents drift apart in silence, which is the
-            // failure mode that makes a co-editing session impossible to debug from the inside. Only worth
-            // saying when someone is actually connected to hear it.
-            VortexArena.Common.Diagnostics.Log.Warn(
-                $"editor: '{op.Describe()}' has no wire form and was NOT replicated");
-            return;
-        }
-
-        BroadcastEditorOpGated(line);
     }
 
     /// <summary>
@@ -10097,9 +10240,7 @@ public sealed partial class NetGame : Node3D
     /// This runs on the MAIN thread — a mapper's drag, or the per-frame drain — while the sim worker owns the
     /// world with sv_threaded on. <see cref="ServerNet.BroadcastEditorOp"/> fills ServerNet's shared scratch
     /// writer and walks its peer dictionary, both of which the worker also touches on its own send paths, so
-    /// going in ungated is the same shape of bug as the cross-thread transport race: two threads in one
-    /// non-thread-safe object, intermittently, under load. Every other main-thread route into ServerNet
-    /// (the host console, the waypoint editor) takes this gate for the same reason.
+    /// going in ungated is the same shape of bug as the cross-thread transport race.
     /// </summary>
     private void BroadcastEditorOpGated(string line)
     {
@@ -10114,98 +10255,157 @@ public sealed partial class NetGame : Node3D
                 server.BroadcastEditorOp(line);
     }
 
+    /// <summary>Send a C2 authoritative document snapshot to one peer under <see cref="ServerNet.SimGate"/>.</summary>
+    private void SendEditorSnapshotGated(int clientNetId, byte[] payload)
+    {
+        if (_server is not { } server)
+            return;
+
+        object? gate = server.SimGate;
+        if (gate is null)
+            server.SendEditorSnapshot(clientNetId, payload);
+        else
+            lock (gate)
+                server.SendEditorSnapshot(clientNetId, payload);
+    }
+
+    /// <summary>Send a C3 conflict/lock notice to one peer under <see cref="ServerNet.SimGate"/>.</summary>
+    private void SendEditorNoticeGated(int clientNetId, string message)
+    {
+        if (_server is not { } server)
+            return;
+
+        object? gate = server.SimGate;
+        if (gate is null)
+            server.SendEditorNotice(clientNetId, message);
+        else
+            lock (gate)
+                server.SendEditorNotice(clientNetId, message);
+    }
+
     /// <summary>
-    /// Send the state an undo, redo or history jump put back.
-    ///
-    /// A restore is not an op, so nothing here is replayed on the far side — the objects are simply set to
-    /// what they now are, and the ones that stopped existing are named so they can be removed.
+    /// Install an authoritative C2 document snapshot received from the host, replay any strictly-newer ops
+    /// buffered while the snapshot was in flight, and rebuild the guest's editor world to match the server.
     /// </summary>
-    private void OnEditorStateRestored(
-        IReadOnlyList<int> brushIds, IReadOnlyList<int> patchIds, IReadOnlyList<int> entityIds,
-        IReadOnlyList<VortexArena.Formats.Vmap.VmapBlendRegion> blendRegions)
+    private void OnEditorSnapshotReceived(byte[] payload)
     {
-        if (_server is null || _editor?.Session is not { } session)
+        if (IsEditorAuthority || _editor is null)
             return;
 
-        var op = VortexArena.Formats.Vmap.SetObjectsOp.Capture(
-            session.Document, brushIds, patchIds, entityIds);
-        if (!op.IsEmpty && VortexArena.Formats.Vmap.VmapOpWire.Serialize(op) is { } line)
-            BroadcastEditorOpGated(line);
-
-        // Undone PAINT replicates as the resulting texels of exactly the rectangles the step touched — the
-        // same reasoning as the geometry capture above, and small for the same reason the journal snapshots
-        // rectangles rather than whole maps.
-        var blend = VortexArena.Formats.Vmap.SetBlendRegionOp.Capture(session.Document, blendRegions);
-        if (!blend.IsEmpty && VortexArena.Formats.Vmap.VmapOpWire.Serialize(blend) is { } blendLine)
-            BroadcastEditorOpGated(blendLine);
-    }
-
-    /// <summary>Replicate an undone/redone block-layer delta to every connected editor peer (backlog K1).</summary>
-    private void OnEditorBlocksRestored(VortexArena.Formats.Vmap.VmapBlockDelta delta)
-    {
-        if (_server is null || _editor?.Session is not { } session)
+        if (!VortexArena.Formats.Vmap.VmapCoEditSync.TryDecodeSnapshot(
+                payload, out VortexArena.Formats.Vmap.VmapCoEditSnapshot? snapshot, out string? error)
+            || snapshot is null)
+        {
+            VortexArena.Common.Diagnostics.Log.Warn($"editor: invalid C2 snapshot from host ({error ?? "unknown"}) — requesting resync");
+            _coEditGuest.Reset();
+            SendStringCommand("editor_sync");
             return;
+        }
 
-        var batch = VortexArena.Formats.Vmap.SetBlocksBatchOp.Capture(session.Document, delta);
-        if (!batch.IsEmpty && VortexArena.Formats.Vmap.VmapOpWire.Serialize(batch) is { } line)
-            BroadcastEditorOpGated(line);
+        VortexArena.Formats.Vmap.VmapEditSession syncedSession =
+            _coEditGuest.InstallSnapshot(snapshot, out int replayed, out bool needsResync);
+        _editor.ReplaceSession(syncedSession);
+        _editorMapVersion = -1;
+        _editorMapDocument = null;
+        _editorCollisionVersion = -1;
+        RefreshEditorWorld();
+
+        VortexArena.Common.Diagnostics.Log.Info(
+            $"editor: synced C2 snapshot from host ({syncedSession.Document.Brushes.Count} brushes, "
+            + $"{syncedSession.Document.Blocks.TotalBlockCount} blocks, rev {_coEditGuest.AppliedRevision}, "
+            + $"client #{_coEditGuest.LocalClientId}, replayed {replayed} buffered op(s))");
+        _editorHudShell?.ShowStatusToast(
+            $"Synced map from host ({syncedSession.Document.Brushes.Count} brushes, rev {_coEditGuest.AppliedRevision})",
+            Editor.Hud.EditorTone.Info, 2.5);
+
+        if (needsResync)
+        {
+            VortexArena.Common.Diagnostics.Log.Warn("editor: buffered op gap after snapshot — requesting fresh C2 resync");
+            _coEditGuest.Reset();
+            SendStringCommand("editor_sync");
+        }
     }
 
     /// <summary>
-    /// Apply an op the server has already accepted — the only thing that changes a guest's document.
+    /// Apply an authoritative op (or C3 undo/redo restore) arriving from the server on a guest.
     ///
     /// The authority never gets here: it holds the document that produced the broadcast, so applying its own
     /// echo would run the edit twice.
     /// </summary>
     private void OnEditorOpReceived(string line)
     {
-        if (IsEditorAuthority || _editor?.Session is not { } session)
+        if (IsEditorAuthority || _editor is null)
             return;
 
-        VortexArena.Formats.Vmap.IVmapOp? op =
-            VortexArena.Formats.Vmap.VmapOpWire.Deserialize(line, session.Document);
-        if (op is null)
-        {
-            VortexArena.Common.Diagnostics.Log.Warn("editor: could not decode a replicated op");
+        VortexArena.Formats.Vmap.VmapCoEditReceiveOutcome outcome =
+            _coEditGuest.ReceiveWireLine(line, _editor.Session);
+        if (outcome.Buffered || outcome.DuplicateIgnored)
             return;
-        }
 
-        if (!session.Apply(op))
+        if (outcome.NeedsResync)
         {
-            // The op landed on the server but not here: the two documents no longer agree, and every op after
-            // this one is suspect. Better to know than to keep editing a divergent copy.
             VortexArena.Common.Diagnostics.Log.Warn(
-                "editor: a replicated op did not apply — this document has diverged from the server's");
+                $"editor: {outcome.Error ?? "replicated op out of sync"} — requesting fresh C2 snapshot from host");
+            _coEditGuest.Reset();
+            SendStringCommand("editor_sync");
+            _editorHudShell?.ShowStatusToast(
+                "Map out of sync — re-syncing from host...",
+                Editor.Hud.EditorTone.Warn, 2.5);
             return;
         }
+
+        if (!outcome.Applied)
+            return;
 
         // Painted texels and pure block-layer ops never modify brush geometry, so they must NOT bump
         // GeometryVersion (which would trigger a brush world rebuild).
-        if (op is VortexArena.Formats.Vmap.PaintBlendOp or VortexArena.Formats.Vmap.SetBlendRegionOp)
+        if (outcome.TouchedBlend)
             _editor.BumpBlendVersion();
-        else if (session.LastTransitionTouchedBrushes)
+        else if (outcome.TouchedBrushes)
             _editor.BumpGeometryVersion();
         RefreshEditorWorld();
+
+        if (VortexArena.Formats.Vmap.VmapCoEditEnvelope.TryParse(line, out VortexArena.Formats.Vmap.VmapCoEditEnvelope env)
+            && env.AuthorClientId == _coEditGuest.LocalClientId)
+        {
+            if (env.Action == VortexArena.Formats.Vmap.VmapCoEditAction.Undo)
+                _editorHudShell?.ShowStatusToast($"Undone: {env.Label}", Editor.Hud.EditorTone.Info, 2.0, EditorIconId.ActionUndo);
+            else if (env.Action == VortexArena.Formats.Vmap.VmapCoEditAction.Redo)
+                _editorHudShell?.ShowStatusToast($"Redone: {env.Label}", Editor.Hud.EditorTone.Info, 2.0, EditorIconId.ActionRedo);
+        }
     }
 
     /// <summary>
-    /// Apply the ops clients have submitted, on the thread that owns the document.
-    ///
-    /// The broadcast is left to <see cref="OnEditorOpApplied"/> rather than done here: one sender for every
-    /// applied op, whoever originated it, is what stops a submitted edit going out twice.
+    /// Drain queued guest ops, C2 snapshot sync requests, C3 personal undo/redo requests, and disconnects on
+    /// the main thread that owns the authoritative document.
     /// </summary>
     private void DrainEditorOps()
     {
         if (_serverWorld?.Commands.EditorOps is not { } ops || _editor?.Session is not { } session)
             return;
+
         uint geomBefore = session.GeometryVersion;
-        if (ops.Drain() == 0)
+        bool blendBroadcast = false;
+        int applied = ops.DrainAll(
+            broadcastEnvelope: env =>
+            {
+                if (env.Contains(" | paint ", StringComparison.Ordinal)
+                    || env.Contains(" | blendset ", StringComparison.Ordinal))
+                    blendBroadcast = true;
+                BroadcastEditorOpGated(env);
+            },
+            sendSnapshotToClient: SendEditorSnapshotGated,
+            notifyClient: SendEditorNoticeGated);
+
+        if (applied == 0)
             return;
 
         // Only bump GeometryVersion if a drained op actually touched brush/patch/entity geometry; pure
         // block ops bump doc.Blocks.BlockVersion and update only dirty block chunks.
         if (session.GeometryVersion != geomBefore)
             _editor.BumpGeometryVersion();
+        if (blendBroadcast)
+            _editor.BumpBlendVersion();
         RefreshEditorWorld();
     }
 
@@ -11916,6 +12116,7 @@ public sealed partial class NetGame : Node3D
             return;
 
         string verb = args.Count > 1 ? args[1].ToLowerInvariant() : "";
+        VortexArena.Formats.Vmap.VmapEditServer? editServer = IsEditorAuthority ? _serverWorld?.Commands.EditorOps : null;
         switch (verb)
         {
             case "goto":
@@ -11923,6 +12124,31 @@ public sealed partial class NetGame : Node3D
                 if (args.Count < 3 || !int.TryParse(args[2], out int step))
                 {
                     VortexArena.Common.Diagnostics.Log.Help("usage: editor_history goto <step>");
+                    return;
+                }
+                if (editServer is not null)
+                {
+                    const int hostId = VortexArena.Formats.Vmap.VmapEditServer.HostClientId;
+                    int total = editServer.UndoCountForClient(hostId) + editServer.RedoCountForClient(hostId);
+                    int target = Math.Clamp(step, 0, total);
+                    bool moved = false;
+                    while (editServer.UndoCountForClient(hostId) > target && SubmitHostEditorUndo())
+                        moved = true;
+                    while (editServer.UndoCountForClient(hostId) < target && SubmitHostEditorRedo())
+                        moved = true;
+                    if (moved)
+                    {
+                        _editor.BumpGeometryVersion();
+                        RefreshEditorWorld();
+                        VortexArena.Common.Diagnostics.Log.Info(
+                            $"editor: at step {editServer.UndoCountForClient(hostId)}/{total}");
+                    }
+                    return;
+                }
+                if (!IsEditorAuthority)
+                {
+                    VortexArena.Common.Diagnostics.Log.Info(
+                        "editor: use editor_undo / editor_redo to step through your personal co-edit history");
                     return;
                 }
                 if (session.TravelTo(step))
@@ -11963,14 +12189,35 @@ public sealed partial class NetGame : Node3D
 
             default:
             {
-                IReadOnlyList<VmapEditSession.HistoryStep> steps = session.History();
+                IReadOnlyList<VmapEditSession.HistoryStep> steps;
+                int pos;
+                int len;
+                if (editServer is not null)
+                {
+                    const int hostId = VortexArena.Formats.Vmap.VmapEditServer.HostClientId;
+                    steps = editServer.HistoryForClient(hostId);
+                    pos = editServer.UndoCountForClient(hostId);
+                    len = steps.Count;
+                }
+                else if (!IsEditorAuthority)
+                {
+                    steps = _coEditGuest.LocalHistory();
+                    pos = _coEditGuest.LocalUndoCount;
+                    len = steps.Count;
+                }
+                else
+                {
+                    steps = session.History();
+                    pos = session.HistoryPosition;
+                    len = session.HistoryLength;
+                }
                 if (steps.Count == 0)
                 {
                     VortexArena.Common.Diagnostics.Log.Info("editor: nothing edited yet");
                     return;
                 }
                 VortexArena.Common.Diagnostics.Log.Info(
-                    $"--- history ({session.HistoryPosition}/{session.HistoryLength} applied) ---");
+                    $"--- history ({pos}/{len} applied) ---");
                 VortexArena.Common.Diagnostics.Log.Info("  0: (map as opened)");
                 for (int i = 0; i < steps.Count; i++)
                 {
@@ -12185,10 +12432,10 @@ public sealed partial class NetGame : Node3D
                 }
                 int n = 0;
                 foreach ((int brushId, int faceIndex) in ed.ShaderTargets())
-                    if (ed.Session!.Apply(new VortexArena.Formats.Vmap.SetFaceMaterialOp(
+                    if (ed.CommitOp(new VortexArena.Formats.Vmap.SetFaceMaterialOp(
                             brushId, faceIndex, args[2])))
                         n++;
-                if (n > 0)
+                if (n > 0 && !ed.LastOpDeferred)
                     ed.BumpGeometryVersion();
                 Report(n, "retextured");
                 return;
@@ -12567,8 +12814,10 @@ public sealed partial class NetGame : Node3D
         {
             if (kind == VortexArena.Formats.Vmap.VmapUndoStepKind.Edit)
             {
+                if (_editor.LastUndoDeferred)
+                    return;
                 RefreshEditorWorld();
-                string label = _editor.Session?.RedoLabel ?? "edit";
+                string label = _editor.RedoEditLabel ?? "edit";
                 _editorHudShell?.ShowStatusToast($"Undone: {label}", Editor.Hud.EditorTone.Info, 2.0, EditorIconId.ActionUndo);
             }
             else
@@ -12594,8 +12843,10 @@ public sealed partial class NetGame : Node3D
         {
             if (kind == VortexArena.Formats.Vmap.VmapUndoStepKind.Edit)
             {
+                if (_editor.LastUndoDeferred)
+                    return;
                 RefreshEditorWorld();
-                string label = _editor.Session?.UndoLabel ?? "edit";
+                string label = _editor.UndoEditLabel ?? "edit";
                 _editorHudShell?.ShowStatusToast($"Redone: {label}", Editor.Hud.EditorTone.Info, 2.0, EditorIconId.ActionRedo);
             }
             else
@@ -13151,16 +13402,19 @@ public sealed partial class NetGame : Node3D
             var op = new VortexArena.Formats.Vmap.CreatePatchOp(
                 kind, mins, maxs, ed.PickedMaterial.Length > 0 ? ed.PickedMaterial : DefaultPatchMaterial, w, h);
 
-            if (!session.Apply(op))
+            if (!ed.CommitOp(op))
             {
                 VortexArena.Common.Diagnostics.Log.Warn("editor: could not create that patch here");
                 return;
             }
 
-            session.Selection.Clear();
-            session.Selection.Add(VortexArena.Formats.Vmap.VmapSelection.OfPatch(op.CreatedPatchId));
-            ed.BumpGeometryVersion();
-            RefreshEditorWorld();
+            if (!ed.LastOpDeferred)
+            {
+                session.Selection.Clear();
+                session.Selection.Add(VortexArena.Formats.Vmap.VmapSelection.OfPatch(op.CreatedPatchId));
+                ed.BumpGeometryVersion();
+                RefreshEditorWorld();
+            }
             VortexArena.Common.Diagnostics.Log.Info($"editor: created a {kind} patch");
             return;
         }
@@ -13183,10 +13437,10 @@ public sealed partial class NetGame : Node3D
 
         int changed = 0;
         foreach (int id in ids)
-            if (session.Apply(new VortexArena.Formats.Vmap.ModifyPatchOp(id, operation)))
+            if (ed.CommitOp(new VortexArena.Formats.Vmap.ModifyPatchOp(id, operation)))
                 changed++;
 
-        if (changed > 0)
+        if (changed > 0 && !ed.LastOpDeferred)
         {
             ed.BumpGeometryVersion();
             RefreshEditorWorld();
@@ -15682,7 +15936,8 @@ public sealed partial class NetGame : Node3D
         // extra draws (every caster x4 cascades), atlas renders, and per-pixel PCF taps at 4x MSAA, for pixels
         // that never read the result. `r_sun_shadow 1` restores it for A/B or a future consumer.
         bool sunShadow = (_sharedCvars?.GetFloat("r_sun_shadow") ?? 0f) != 0f;
-        AddChild(new DirectionalLight3D { Name = "Sun", RotationDegrees = new GVec3(-50f, -30f, 0f), ShadowEnabled = sunShadow });
+        _sceneSun = new DirectionalLight3D { Name = "Sun", RotationDegrees = new GVec3(-50f, -30f, 0f), ShadowEnabled = sunShadow };
+        AddChild(_sceneSun);
 
         // The map's real Xonotic skybox (DP R_LoadSkyBox semantics), falling back to the procedural sky when
         // the map declares none. Same path GameDemo.AddLighting uses; works for both BSP and .vmap maps.

@@ -172,10 +172,18 @@ public sealed partial class Commands
     public Func<string>? ContentRescanHandler { get; set; }
 
     /// <summary>
-    /// E6: the authoritative editing session, when the editor gametype has one open. Set by the host; null in
-    /// every other mode, which is what makes <c>editor_op</c> inert outside an editing session.
+    /// E6/C2/C3: the authoritative editing session, when the editor gametype has one open. Set by the host; null
+    /// in every other mode, which is what makes <c>editor_op</c>, <c>editor_sync</c>, <c>editor_undo</c>, and
+    /// <c>editor_redo</c> inert outside an editing session.
     /// </summary>
     public VortexArena.Formats.Vmap.VmapEditServer? EditorOps { get; set; }
+
+    /// <summary>
+    /// Optional stable per-player numeric client id resolver wired by <c>ServerNet</c> (<c>NetIdFor</c>) so
+    /// C2 snapshots, C3 personal undo stacks, and server notices target the exact connected peer. Falls back
+    /// to <c>caller.GetHashCode()</c> in bare unit-test worlds without a network driver.
+    /// </summary>
+    public Func<Player, int>? EditorClientIdResolver { get; set; }
 
     /// <summary>
     /// Optional sink the host wires to shut the server down (QC <c>localcmd("quit\n")</c>). Invoked at match end
@@ -930,6 +938,9 @@ public sealed partial class Commands
         Register("spec", "spec — become a spectator (alias of spectate, F3)", CmdSpectate);
         Register("team_auto", "team_auto — join the team the balancer picks (F6)", CmdTeamAuto);
         Register("editor_op", "editor_op <wire> — apply a map-editor geometry op (server-authoritative)", CmdEditorOp);
+        Register("editor_sync", "editor_sync — request the server's authoritative map-editor document snapshot (C2)", CmdEditorSync);
+        Register("editor_undo", "editor_undo — undo your own most recent map-editor edit on the server (C3)", CmdEditorUndo);
+        Register("editor_redo", "editor_redo — redo your own most recently undone map-editor edit on the server (C3)", CmdEditorRedo);
         Register("selectteam", "selectteam <red|blue|yellow|pink|auto> — choose a team", CmdSelectTeam);
         // QC the engine `color` command → SV_ChangeTeam (server/teamplay.qc:1340): in DP `color`/`topcolor`/
         // `bottomcolor` are engine-handled (host_cmd.c) and call SV_ChangeTeam, which only re-colors in a NON-team
@@ -1838,26 +1849,70 @@ public sealed partial class Commands
     /// line is readable in a packet log when co-editing misbehaves. Per-brush locks stop two mappers from
     /// interleaving edits on the same brush.
     /// </summary>
-    private bool CmdEditorOp(CommandContext ctx)
+    private int ResolveEditorClientId(Player? caller)
+        => caller is null
+            ? VortexArena.Formats.Vmap.VmapEditServer.HostClientId
+            : (EditorClientIdResolver?.Invoke(caller) ?? caller.GetHashCode());
+
+    private bool CheckEditorCommandGate(CommandContext ctx, string cmdName)
     {
         if (_world.GameType is not VortexArena.Common.Gameplay.EditorMode)
         {
-            ctx.Print("editor_op: not in the editor gametype");
-            return true;
+            ctx.Print($"{cmdName}: not in the editor gametype");
+            return false;
         }
         if (EditorOps is null)
         {
-            ctx.Print("editor_op: no editing session is open on the server");
-            return true;
+            ctx.Print($"{cmdName}: no editing session is open on the server");
+            return false;
         }
+        return true;
+    }
 
-        // Client id: the caller's entity identity is enough to keep two editors' locks apart.
-        int clientId = ctx.Caller?.GetHashCode() ?? 0;
+    private bool CmdEditorOp(CommandContext ctx)
+    {
+        if (!CheckEditorCommandGate(ctx, "editor_op"))
+            return true;
+
+        int clientId = ResolveEditorClientId(ctx.Caller);
 
         // Queued, not applied here. This runs on whichever thread read the packet, and the document belongs to
         // the editor on the main thread; the host drains the queue there and broadcasts what landed. The reply
         // is therefore an acknowledgement of receipt — the outcome arrives as the echo, or as its absence.
-        EditorOps.Enqueue(clientId, ctx.ArgTail(1));
+        EditorOps!.Enqueue(clientId, ctx.ArgTail(1));
+        return true;
+    }
+
+    /// <summary>
+    /// C2: request the host's authoritative <c>VmapDocument</c> snapshot so a joining or out-of-sync guest
+    /// edits the exact same brush/patch/entity/block/decor IDs as the server.
+    /// </summary>
+    private bool CmdEditorSync(CommandContext ctx)
+    {
+        if (!CheckEditorCommandGate(ctx, "editor_sync"))
+            return true;
+
+        EditorOps!.EnqueueSyncRequest(ResolveEditorClientId(ctx.Caller));
+        return true;
+    }
+
+    /// <summary>C3: undo only the caller's own most recent edit on the authoritative server.</summary>
+    private bool CmdEditorUndo(CommandContext ctx)
+    {
+        if (!CheckEditorCommandGate(ctx, "editor_undo"))
+            return true;
+
+        EditorOps!.EnqueueUndo(ResolveEditorClientId(ctx.Caller));
+        return true;
+    }
+
+    /// <summary>C3: redo only the caller's own most recently undone edit on the authoritative server.</summary>
+    private bool CmdEditorRedo(CommandContext ctx)
+    {
+        if (!CheckEditorCommandGate(ctx, "editor_redo"))
+            return true;
+
+        EditorOps!.EnqueueRedo(ResolveEditorClientId(ctx.Caller));
         return true;
     }
 

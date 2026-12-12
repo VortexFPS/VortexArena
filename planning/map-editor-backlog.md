@@ -248,8 +248,8 @@ no delete op.*
 | ID | Item | Status |
 |---|---|---|
 | **C1** | **Op replication.** Server-authoritative ops, id-carrying create handshake, paste as `AddObjectsOp`, undo as `SetObjectsOp`, per-brush locks. Protocol v20. | **done** (`d16453c`) |
-| **C2** | **Document handshake on join.** A guest imports the map itself rather than receiving the host's document, so a host editing a saved `.vmap` and a guest importing the `.bsp` would number brushes differently and every replicated op would land on the wrong solid. It says so on join instead of diverging silently. | open |
-| **C3** | **Guest-local undo.** Undo is the host's journal; a guest submits and watches. Fine for one authoritative mapper plus helpers, wrong for two peers. | open |
+| **C2** | **Document handshake on join.** Authoritative compressed binary snapshot (`VMCS` over `NetControl.EditorSnapshot`, protocol v34) sent on `editor_sync` with SHA-256 document hash verification, pre-snapshot op buffering, strictly-ordered `@v1` envelope replay, and automatic sequence-gap resync. | **done** (`feat/vmap-unlit-fallback-and-coedit`) |
+| **C3** | **Guest-local undo.** Server-tracked per-client undo/redo stacks (`editor_undo`/`editor_redo` + host-local undo on `VmapEditServer`) with exact per-object cross-mapper conflict protection across brushes, patches, entities, blend maps, blocks, and procedural decoration, plus guest HUD label tracking (`VmapCoEditGuestState`). | **done** (`feat/vmap-unlit-fallback-and-coedit`) |
 
 ---
 

@@ -159,7 +159,8 @@ public static class NetProtocol
     /// v31: snapshot solid inline brush poses for client presentation collision.
     /// v32: radar-link snapshots have a sequence shared by reliable clears and best-effort updates.
     /// v33: entity scale uses its own delta bit alongside countdown indicators.
-    public const uint ProtocolVersion = 33;
+    /// v34: added <see cref="NetControl.EditorSnapshot"/> for C2 co-editing document handshake and C3 guest-local undo envelopes.
+    public const uint ProtocolVersion = 34;
 
     /// <summary>Ordered, reliable ENet channel — handshake, spawns/removes, notifications, scores.</summary>
     public const int ReliableChannel = 0;
@@ -363,4 +364,7 @@ public enum NetControl : byte
 
     /// <summary>Server → client (reliable): the server is about to reload on the same address and port.</summary>
     MapTransition = 38,
+
+    /// <summary>Server → joining/resyncing co-editor (reliable, chunked binary): authoritative compressed <c>VmapDocument</c> snapshot (backlog C2).</summary>
+    EditorSnapshot = 39,
 }

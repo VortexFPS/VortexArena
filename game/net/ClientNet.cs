@@ -507,6 +507,8 @@ public sealed class ClientNet : IDisposable
         ServerWarpzonePredictionKey = "";
         _radarLinks.Clear();
         _radarLinkSequence = null;
+        _editorOp.Clear();
+        _editorSnapshotBuf.SetLength(0);
         // Reset the echoed snapshot clock so the first post-reconnect input frame doesn't carry a stale large
         // server-time the server would read as a near-zero/negative RTT (it self-heals via the rtt<0 clamp, but
         // this avoids the brief under-report). 0 = "no snapshot yet", which the server treats as "measure nothing".
@@ -790,6 +792,7 @@ public sealed class ClientNet : IDisposable
             case NetControl.ClientInit: HandleClientInit(ref r); break;
             case NetControl.MapVote: HandleMapVote(ref r); break;
             case NetControl.EditorOp: HandleEditorOp(ref r); break;
+            case NetControl.EditorSnapshot: HandleEditorSnapshot(ref r); break;
             case NetControl.ModFrame: HandleModFrame(data); break;
             case NetControl.JoinNotice:
                 if (Accepted && JoinNotice.Read(ref r) is { } notice)
@@ -1323,6 +1326,48 @@ public sealed class ClientNet : IDisposable
         string line = _editorOp.ToString();
         _editorOp.Clear();
         EditorOpReceived?.Invoke(line);
+    }
+
+    /// <summary>
+    /// Raised with a complete authoritative C2 <see cref="VortexArena.Formats.Vmap.VmapCoEditSync"/> binary
+    /// snapshot payload sent by the host when joining or resyncing a co-editing session.
+    /// </summary>
+    public event Action<byte[]>? EditorSnapshotReceived;
+
+    private const int MaxEditorSnapshotBytes = 32 * 1024 * 1024;
+    private readonly System.IO.MemoryStream _editorSnapshotBuf = new();
+
+    private void HandleEditorSnapshot(ref BitReader r)
+    {
+        if (!Accepted)
+        {
+            _editorSnapshotBuf.SetLength(0);
+            return;
+        }
+
+        bool more = r.ReadByte() != 0;
+        int len = r.ReadUShort();
+        ReadOnlySpan<byte> chunk = r.ReadBytes(len);
+        if (r.BadRead)
+        {
+            _editorSnapshotBuf.SetLength(0);
+            return;
+        }
+
+        if (_editorSnapshotBuf.Length + chunk.Length > MaxEditorSnapshotBytes)
+        {
+            _editorSnapshotBuf.SetLength(0);
+            VortexArena.Common.Diagnostics.Log.Warn("editor: dropped an oversized C2 document snapshot");
+            return;
+        }
+
+        _editorSnapshotBuf.Write(chunk);
+        if (more)
+            return;
+
+        byte[] payload = _editorSnapshotBuf.ToArray();
+        _editorSnapshotBuf.SetLength(0);
+        EditorSnapshotReceived?.Invoke(payload);
     }
 
     private void HandleAccept(ref BitReader r)

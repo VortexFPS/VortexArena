@@ -19,6 +19,7 @@ namespace VortexArena.Game.Net;
 public partial class NetGame
 {
     private DecorRenderer? _editorDecorRenderer;
+    private DecorRenderer? _runtimeDecorRenderer;
     private EditorDecorUnderstandOverlay? _decorUnderstandOverlay;
     private DecorCompareOverlay? _decorCompareOverlay;
     private bool _decorWorkspaceEventsWired;
@@ -174,11 +175,26 @@ public partial class NetGame
     }
 
     /// <summary>
+    /// Re-bind theme atmosphere (skybox, sun, ambient, fog) onto the runtime <see cref="DecorRenderer"/>
+    /// once <see cref="AddLight"/> has created <see cref="_worldEnv"/> and <see cref="_sceneSun"/>.
+    /// </summary>
+    private void BindRuntimeDecorAtmosphere()
+    {
+        if (_runtimeDecorRenderer is not null && GodotObject.IsInstanceValid(_runtimeDecorRenderer)
+            && (_worldEnv is not null || _sceneSun is not null))
+        {
+            _runtimeDecorRenderer.BindSceneAtmosphere(_worldEnv, _sceneSun);
+        }
+    }
+
+    /// <summary>
     /// Runtime procedural decoration attachment on normal <c>.vmap</c> boot (P5 + D17 + D20).
     /// Strictly obeys Decision O5-B: the map's saved recipe decides, with zero player override.
     /// </summary>
-    private void AttachVmapRuntimeDecoration(VmapDocument doc, VmapBakedCache? baked, string? cacheDir)
+    private void AttachVmapRuntimeDecoration(
+        VmapDocument doc, VmapBakedCache? baked, string? cacheDir, float unlitAmbientFloor = 0f)
     {
+        _runtimeDecorRenderer = null;
         if (_mapRoot is null || _assets?.Assets is null || !DecorRuntimePolicy.ShouldRenderDecoration(doc))
             return;
 
@@ -198,16 +214,19 @@ public partial class NetGame
 
         var renderer = new DecorRenderer { Name = "VmapRuntimeDecorRenderer" };
         _mapRoot.AddChild(renderer);
+        _runtimeDecorRenderer = renderer;
         renderer.ApplySolution(
             solution,
             doc: doc,
             assets: _assets.Assets,
             worldEnvironment: _worldEnv,
-            sceneSun: null,
-            keepCustomLights: doc.Decor.Recipe.KeepCustomLights);
+            sceneSun: _sceneSun,
+            keepCustomLights: doc.Decor.Recipe.KeepCustomLights,
+            unlitAmbientFloor: unlitAmbientFloor);
 
         Log.Info($"[DecorRuntime] '{_map}' decorated with '{solution.ThemeId}/{solution.VariantId}' " +
                  $"({solution.Pieces.Count} pieces, {solution.Lights.Count} lights, " +
-                 $"{(info.CacheHit ? "baked cache HIT" : "solved live")}, policy={DecorRuntimePolicy.PolicyId})");
+                 $"{(info.CacheHit ? "baked cache HIT" : "solved live")}, policy={DecorRuntimePolicy.PolicyId}, " +
+                 $"unlitFloor={unlitAmbientFloor:0.00})");
     }
 }

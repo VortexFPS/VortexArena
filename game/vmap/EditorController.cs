@@ -179,15 +179,45 @@ public sealed partial class EditorController : Node3D
     public VmapEditSession? Session => _session;
 
     /// <summary>
-    /// Where an op goes when this editor is a GUEST in a session someone else owns (design doc Â§11.7, E6).
+    /// Where an op goes when this editor is the authoritative listen-server HOST in a C2/C3 session.
+    /// Applies synchronously through <c>VmapEditServer</c> (recording into the host's personal C3 undo stack
+    /// and broadcasting sequenced envelopes), so <see cref="LastOpDeferred"/> stays <c>false</c>.
+    /// </summary>
+    public Func<IVmapOp, bool>? OpApplyAuthority { get; set; }
+
+    /// <summary>
+    /// Where an op goes when this editor is a GUEST in a session someone else owns (design doc §11.7, E6).
     ///
     /// Null on a host and in a solo session: the op is applied to the local document, which IS the map. Set on
     /// a client connected to someone else's editing server, where the op is instead SUBMITTED and the geometry
-    /// changes when the server's echo comes back. A guest deliberately does not apply optimistically â€” an
+    /// changes when the server's echo comes back. A guest deliberately does not apply optimistically — an
     /// op it applied and the server then refused would leave it editing a map nobody else can see, and the
     /// round trip is imperceptible next to a gesture that only fires on mouse release.
     /// </summary>
     public Func<IVmapOp, bool>? OpSubmit { get; set; }
+
+    /// <summary>C3 co-editing hook for personal Undo (host runs via VmapEditServer; guest sends <c>editor_undo</c>).</summary>
+    public Func<bool>? UndoSubmit { get; set; }
+
+    /// <summary>C3 co-editing hook for personal Redo (host runs via VmapEditServer; guest sends <c>editor_redo</c>).</summary>
+    public Func<bool>? RedoSubmit { get; set; }
+
+    /// <summary>True on a guest where <see cref="UndoSubmit"/>/<see cref="RedoSubmit"/> awaits the server echo.</summary>
+    public bool UndoIsDeferred { get; set; }
+
+    /// <summary>True when the most recent <see cref="Undo(out VmapUndoStepKind)"/> or <see cref="Redo(out VmapUndoStepKind)"/> was deferred to the server.</summary>
+    public bool LastUndoDeferred { get; private set; }
+
+    /// <summary>Optional C3 overrides so HUD status/menu labels show this mapper's own undo/redo stack.</summary>
+    public Func<bool>? CanUndoOverride { get; set; }
+    public Func<bool>? CanRedoOverride { get; set; }
+    public Func<string?>? UndoLabelOverride { get; set; }
+    public Func<string?>? RedoLabelOverride { get; set; }
+
+    public bool CanUndoEdit => CanUndoOverride is not null ? CanUndoOverride() : (_session?.CanUndo ?? false);
+    public bool CanRedoEdit => CanRedoOverride is not null ? CanRedoOverride() : (_session?.CanRedo ?? false);
+    public string? UndoEditLabel => UndoLabelOverride is not null ? UndoLabelOverride() : _session?.UndoLabel;
+    public string? RedoEditLabel => RedoLabelOverride is not null ? RedoLabelOverride() : _session?.RedoLabel;
 
     /// <summary>
     /// True when the last <see cref="Commit"/> was submitted rather than applied. Callers that read what an
@@ -201,14 +231,17 @@ public sealed partial class EditorController : Node3D
     /// </summary>
     private bool Commit(IVmapOp op)
     {
-        if (OpSubmit is null)
+        if (OpSubmit is not null)
         {
-            LastOpDeferred = false;
-            return _session is not null && _session.Apply(op);
+            LastOpDeferred = true;
+            return OpSubmit(op);
         }
 
-        LastOpDeferred = true;
-        return OpSubmit(op);
+        LastOpDeferred = false;
+        if (OpApplyAuthority is not null)
+            return OpApplyAuthority(op);
+
+        return _session is not null && _session.Apply(op);
     }
 
     /// <summary>
@@ -681,6 +714,22 @@ public sealed partial class EditorController : Node3D
         Visibility.SyncDocumentKinds(document);
         CancelDrag();
         GeometryVersion++;
+    }
+
+    /// <summary>
+    /// Atomically replace the active session with an authoritative C2 snapshot session received from the host
+    /// without tearing down editor tools, hooks, or camera pose.
+    /// </summary>
+    public void ReplaceSession(VmapEditSession session)
+    {
+        ArgumentNullException.ThrowIfNull(session);
+        _session = session;
+        _document = session.Document;
+        Visibility.SyncDocumentKinds(session.Document);
+        CancelDrag();
+        Hover = VmapPickResult.Miss;
+        GeometryVersion++;
+        BlendVersion++;
     }
 
     /// <summary>Close the session (leaving the editor gametype), discarding selection and any in-flight drag.</summary>
@@ -3028,8 +3077,29 @@ public sealed partial class EditorController : Node3D
     public bool Undo(out VmapUndoStepKind kind)
     {
         kind = VmapUndoStepKind.None;
+        LastUndoDeferred = false;
         if (_session is null)
             return false;
+
+        if (UndoSubmit is not null)
+        {
+            if (!CanUndoEdit && SelectionUndoEnabled && _session.UndoSelection())
+            {
+                kind = VmapUndoStepKind.Selection;
+                UpdateHandles();
+                Log.Info($"undo selection: {_session.SelectionRedoLabel ?? "selection"}");
+                return true;
+            }
+
+            if (!UndoSubmit())
+                return false;
+
+            LastUndoDeferred = UndoIsDeferred;
+            kind = VmapUndoStepKind.Edit;
+            if (!LastUndoDeferred && _session.LastTransitionTouchedBrushes)
+                GeometryVersion++;
+            return true;
+        }
 
         if (SelectionUndoEnabled)
         {
@@ -3065,8 +3135,29 @@ public sealed partial class EditorController : Node3D
     public bool Redo(out VmapUndoStepKind kind)
     {
         kind = VmapUndoStepKind.None;
+        LastUndoDeferred = false;
         if (_session is null)
             return false;
+
+        if (RedoSubmit is not null)
+        {
+            if (!CanRedoEdit && SelectionUndoEnabled && _session.RedoSelection())
+            {
+                kind = VmapUndoStepKind.Selection;
+                UpdateHandles();
+                Log.Info($"redo selection: {_session.SelectionUndoLabel ?? "selection"}");
+                return true;
+            }
+
+            if (!RedoSubmit())
+                return false;
+
+            LastUndoDeferred = UndoIsDeferred;
+            kind = VmapUndoStepKind.Edit;
+            if (!LastUndoDeferred && _session.LastTransitionTouchedBrushes)
+                GeometryVersion++;
+            return true;
+        }
 
         if (SelectionUndoEnabled)
         {

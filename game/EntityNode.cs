@@ -169,7 +169,13 @@ public partial class EntityNode : Node3D, IEntityPresence
         // this (a Quake yaw θ is +θ about Godot +Y), so every item a mapper turned to 90° faced 270°, and the
         // carried CTF flag (#7) counter-rotated against its own carry offset. Setting Basis also resets the scale,
         // which is re-applied just below.
-        Basis = Coords.EntityBasis(new System.Numerics.Vector3(Entity.Angles.X, yawDeg, Entity.Angles.Z), Entity.Model);
+        // [lean] A networked playermodel lean offset (PlayerLean — Zero for everyone while at rest/disabled)
+        // composes onto the entity angles in Quake space BEFORE the one Godot conversion:
+        // composed = base ∘ lean (the original QC's LA = Multiply(FromAngles(angles), LF) order).
+        var angles = new System.Numerics.Vector3(Entity.Angles.X, yawDeg, Entity.Angles.Z);
+        if (Entity.LeanAngles != System.Numerics.Vector3.Zero)
+            angles = VortexArena.Common.Math.QMath.AnglesTransformMultiply(angles, Entity.LeanAngles);
+        Basis = Coords.EntityBasis(angles, Entity.Model);
 
         // [T48] Prop scale (QC .scale → Entity.ScaleFactor, models.qc g_model_init). 0 = unset (= 1).
         float s = Entity.ScaleFactor;

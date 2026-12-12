@@ -168,6 +168,13 @@ public enum EntityField : uint
     // ignored their 0.5 / 0.6, and misc_gamemodel "scale"/"modelscale" props drew unscaled (playtest-bugs #80,
     // #4). Wire 0 = the default scale 1 (DP's 16), so an unscaled entity leaves the bit clear.
     Scale = 1 << 28,
+
+    // [lean] The playermodel lean offset (the recovered mirceakitsune/lean_players branch — PlayerLean.cs):
+    // a makevectors-space angle triple the client composes onto the body render basis (EntityNode). Kept
+    // SEPARATE from Angles because the port's player Angles drive the weapon fire direction (W_SetupShot) —
+    // contaminating them with lean would tilt aim. Zero (no lean) keeps the bit clear, so a stationary/
+    // disabled player costs nothing on the wire. Bit 29, verified free.
+    Lean = 1 << 29,
 }
 
 /// <summary>
@@ -190,6 +197,10 @@ public struct NetEntityState
     public Vector3 Origin;
     public Vector3 Angles;
     public Vector3 Velocity;
+
+    /// <summary>[lean] The playermodel lean offset (PlayerLean.Step output; Zero = no lean) — a render-only
+    /// angle transform the client composes onto the body basis. See <see cref="EntityField.Lean"/>.</summary>
+    public Vector3 Lean;
     public int Effects;          // EF_* render flags bitfield
     public int Colormap;         // player colors (top/bottom) or team tint
     public int Colors;           // [r15 #43] packed 16*shirt+pants clientcolors (0 = colorless, bit stays clear)
@@ -436,6 +447,8 @@ public struct NetEntityState
         // [W-vehicleview] per-player vehicle HUD view-state — re-send when ANY field differs. None (VehKind 0 =
         // on-foot/observing) keeps the bit clear so a non-pilot costs nothing.
         if (!baseline.VehicleView.Equals(current.VehicleView)) m |= EntityField.VehicleView;
+        // [lean] playermodel lean offset — re-send when it changes; Zero-vs-Zero keeps the bit clear.
+        if (baseline.Lean != current.Lean) m |= EntityField.Lean;
         return m;
     }
 
@@ -573,8 +586,10 @@ public static class EntityStateCodec
             w.WriteFloat(current.OrbExpire);
             w.WriteUShort(current.OrbRadius);
         }
-        // [W-vehicleview] per-player vehicle HUD view-state — the FINAL block (fixed 11-byte VehicleViewCodec layout).
+        // [W-vehicleview] per-player vehicle HUD view-state (fixed 11-byte VehicleViewCodec layout).
         if ((mask & EntityField.VehicleView) != 0) VehicleViewCodec.Write(w, current.VehicleView);
+        // [lean] playermodel lean offset — the FINAL block, appended after VehicleView (8i angles, 3 bytes).
+        if ((mask & EntityField.Lean) != 0) w.WriteAngles(current.Lean, NetPrecision.Low);
         return mask;
     }
 
@@ -668,8 +683,10 @@ public static class EntityStateCodec
             s.OrbExpire = r.ReadFloat();
             s.OrbRadius = r.ReadUShort();
         }
-        // [W-vehicleview] per-player vehicle HUD view-state — the FINAL block (SAME fixed VehicleViewCodec layout).
+        // [W-vehicleview] per-player vehicle HUD view-state (SAME fixed VehicleViewCodec layout).
         if ((mask & EntityField.VehicleView) != 0) s.VehicleView = VehicleViewCodec.Read(ref r);
+        // [lean] playermodel lean offset — the FINAL block, SAME order as WriteDelta (8i angles).
+        if ((mask & EntityField.Lean) != 0) s.Lean = r.ReadAngles(NetPrecision.Low);
         return s;
     }
 }

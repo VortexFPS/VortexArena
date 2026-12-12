@@ -69,6 +69,7 @@ public static class EditorDecorShader
 
     // ---- Base material & grading parameters --------------------------------------------------
 
+    public static readonly StringName MapLightingParam = "decor_map_lighting";
     public static readonly StringName LightingTexParam = "decor_lighting_tex";
     public static readonly StringName GlossTexParam = "gloss_tex";
     public static readonly StringName ColorMetalParam = "color_metal";
@@ -538,6 +539,11 @@ public static class EditorDecorShader
         glow += final_albedo * irradiance + reflected * sky_fill * decor_bounce * indirect + layer_glow;
         if (vertex_tint && UV2.y < -0.5) glow += COLOR.rgb * (0.9 + UV2.x * 0.58);
     }
+    // A moving leaf receives the local light. Do not add a self-lit silhouette.
+    if (decor_map_lighting && vertex_tint && UV2.y > 0.5 && overlay_mode == 0) {
+        glow = final_albedo * (irradiance + decor_bounce * occlusion * 0.12);
+        SPECULAR = 0.16;
+    }
     EMISSION = glow + diag_emission;
 }
 ";
@@ -647,6 +653,7 @@ uniform int finish_family = 0;
 uniform float finish_pitch = 128.0;
 uniform float finish_detail = 0.0;
 uniform vec3 finish_accent = vec3(1.0);
+uniform bool decor_map_lighting = false;
 uniform vec3 decor_bounce = vec3(0.0);
 uniform vec3 weather_seed = vec3(0.0);
 uniform bool vertex_tint = false;
@@ -1151,7 +1158,9 @@ void vertex() {
         wet = mask_val.b * smoothstep(0.32, 0.7, breakup) * (0.25 + 0.75 * max(wn.y, 0.0));
         vec4 lighting = texture(decor_lighting_tex, mask_uv);
         occlusion = lighting.a * (1.0 - 0.28 * mask_val.r);
-        irradiance = lighting.rgb * (OUTPUT_IS_SRGB ? 1.75 : 2.4);
+        irradiance = decor_map_lighting
+            ? (OUTPUT_IS_SRGB ? sqrt(lighting.rgb) : lighting.rgb)
+            : lighting.rgb * (OUTPUT_IS_SRGB ? 1.75 : 2.4);
         composite *= (0.82 + 0.28 * macro + 0.08 * grain) * (1.0 - mask_val.r * (0.23 + 0.32 * splash));
     }}
 

@@ -4,6 +4,7 @@ using System.Globalization;
 using Godot;
 using VortexArena.Decor;
 using VortexArena.Formats.Vmap;
+using VortexArena.Formats.Lighting;
 using VortexArena.Game.Editor.Hud;
 using NVec3 = System.Numerics.Vector3;
 
@@ -74,6 +75,9 @@ public sealed partial class EditorDecorStylePanel : Control
     private readonly DialSliderRow _warmthSlider;
     private readonly DialSliderRow _brightnessSlider;
 
+    private readonly Label _lightingHeader;
+    private readonly EditorHudButton[] _pathButtons = new EditorHudButton[3];
+    private string? _builtLighting;
     private readonly Label _keepHeader;
     private readonly CheckBox _keepCollisionCheck;
     private readonly CheckBox _keepItemsCheck;
@@ -370,6 +374,26 @@ public sealed partial class EditorDecorStylePanel : Control
 
         _inspectorContent.AddChild(new HSeparator { MouseFilter = MouseFilterEnum.Ignore });
 
+        _lightingHeader = MakeSectionHeader("MAP LIGHTING", EditorHudPalette.DimText);
+        _inspectorContent.AddChild(_lightingHeader);
+        var paths = new HFlowContainer();
+        _inspectorContent.AddChild(paths);
+        AddPath(LightingPath.Legacy, "Original", "Use the existing editor and map lighting settings.");
+        AddPath(LightingPath.Q3Map2, "q3map2", "Preview direct lights. Compile the source map offline for full q3map2 lighting.");
+        AddPath(LightingPath.Enhanced, "Enhanced", "Trace contact shadows and bounced light. Use editor_lighting to set budgets.");
+
+        void AddPath(LightingPath mode, string label, string hint)
+        {
+            var button = new EditorHudButton(label, icon: null, compact: true, scale: _hudScale) { TooltipText = hint };
+            button.Pressed += () =>
+            {
+                if (_document?.Worldspawn() is not { } world || MapLighting.Read(_document).Path == mode) return;
+                OpSubmitted?.Invoke(new SetEntityKeyOp(world.Id, MapLighting.Key, mode.ToString().ToLowerInvariant()));
+            };
+            paths.AddChild(button);
+            _pathButtons[(int)mode] = button;
+        }
+
         // ---- Keep from Original Map Switches ----
         _keepHeader = MakeSectionHeader("KEEP FROM ORIGINAL MAP", EditorHudPalette.DimText);
         _inspectorContent.AddChild(_keepHeader);
@@ -514,6 +538,14 @@ public sealed partial class EditorDecorStylePanel : Control
             || _categoryFilter != _builtCategory
             || !string.Equals(activeThemeId, _builtActiveThemeId, StringComparison.OrdinalIgnoreCase)
             || !string.Equals(activeVariantId, _builtActiveVariantId, StringComparison.OrdinalIgnoreCase);
+
+        string? lighting = doc?.Worldspawn()?.Fields.GetValueOrDefault(MapLighting.Key);
+        if (lighting != _builtLighting || catalogChanged)
+        {
+            _builtLighting = lighting;
+            int mode = (int)MapLighting.Read(doc).Path;
+            for (int i = 0; i < _pathButtons.Length; i++) _pathButtons[i].IsActive = i == mode;
+        }
 
         bool inspectorChanged = catalogChanged
             || decorVer != _builtDecorVersion
@@ -891,6 +923,8 @@ public sealed partial class EditorDecorStylePanel : Control
         ApplySectionFont(_variantTitleLabel, s);
         ApplySectionFont(_rollsHeader, s);
         ApplySectionFont(_dialsHeader, s);
+        ApplySectionFont(_lightingHeader, s);
+        foreach (var button in _pathButtons) button.HudScale = s;
         ApplySectionFont(_keepHeader, s);
 
         _prevVariantBtn.HudScale = s;

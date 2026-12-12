@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using Godot;
 using VortexArena.Decor;
 using VortexArena.Formats.Vmap;
+using VortexArena.Formats.Lighting;
 using VortexArena.Game.Editor.Hud;
 using VortexArena.Game.Loaders;
 using VortexArena.Game.Vmap;
@@ -141,6 +142,9 @@ public sealed partial class DecorRenderer : Node3D
     private VmapDocument? _document;
     private AssetSystem? _assets;
     private DecorMeshBatchResult _batchResult = DecorMeshBatchResult.Empty;
+    private MapLighting _mapLighting;
+    private bool Enhanced => _mapLighting.Path == LightingPath.Enhanced;
+    private bool ReferenceBake => _mapLighting.Path == LightingPath.Q3Map2;
     private DecorLightingPreviewConfig _lightingConfig = DecorLightingPreviewConfig.Empty;
 
     private Godot.Environment? _targetEnv;
@@ -257,6 +261,9 @@ public sealed partial class DecorRenderer : Node3D
 
         _solution = solution;
         _document = doc;
+        _mapLighting = MapLighting.Read(doc);
+        if (_mapLighting.Path != LightingPath.Legacy)
+            maxDynamicPreviewLights = keepCustomLights ? 0 : Math.Min(maxDynamicPreviewLights, _mapLighting.Lights);
         _assets = assets;
         _lightingConfig = DecorLightingPreviewConfig.Build(
             solution,
@@ -615,6 +622,10 @@ public sealed partial class DecorRenderer : Node3D
                 CastShadow = GeometryInstance3D.ShadowCastingSetting.Off,
                 GIMode = GeometryInstance3D.GIModeEnum.Disabled,
             };
+            if (Enhanced && !batch.IsGlass)
+                instance.CastShadow = batch.IsSoft ? GeometryInstance3D.ShadowCastingSetting.DoubleSided
+                    : GeometryInstance3D.ShadowCastingSetting.On;
+            if (Enhanced) instance.Layers = EditorLighting.WorldLayerMask;
             roomNode.AddChild(instance);
         }
     }
@@ -775,6 +786,7 @@ public sealed partial class DecorRenderer : Node3D
                 CastShadow = GeometryInstance3D.ShadowCastingSetting.Off,
                 GIMode = GeometryInstance3D.GIModeEnum.Disabled,
             };
+            if (Enhanced) inst.Layers = EditorLighting.WorldLayerMask;
             _surfacesRoot!.AddChild(inst);
         }
     }
@@ -793,11 +805,13 @@ public sealed partial class DecorRenderer : Node3D
 
     private void SetIndirectLight(ShaderMaterial mat)
     {
-        if (_lightingConfig.PreserveOriginalMapLights) return;
+        if (_mapLighting.Path != LightingPath.Legacy)
+            mat.SetShaderParameter(EditorDecorShader.MapLightingParam, true);
+        if (_lightingConfig.PreserveOriginalMapLights || ReferenceBake) return;
         // A small diffuse contribution retains the colour of materials in deep alcoves.
         var ambient = _lightingConfig.AmbientColorRgb;
         var tint = new Vector3(ambient.X, ambient.Y, ambient.Z).Lerp(Vector3.One, .76f);
-        mat.SetShaderParameter(EditorDecorShader.BounceParam, tint * (.15f * MathF.Sqrt(_lightingConfig.AmbientEnergy)));
+        mat.SetShaderParameter(EditorDecorShader.BounceParam, tint * ((Enhanced ? .085f : .15f) * MathF.Sqrt(_lightingConfig.AmbientEnergy)));
     }
 
     // Lazily built on the render host's main thread. A theme switch reuses the GPU pair
@@ -947,15 +961,17 @@ public sealed partial class DecorRenderer : Node3D
         for (int i = 0; i < previewLights.Count; i++)
         {
             DecorPreviewLight pl = previewLights[i];
+            bool shadow = Enhanced && i < _mapLighting.Shadows;
             var omni = new OmniLight3D
             {
                 Name = $"DecorLight_{i}_{pl.SourceKind}",
                 Position = new Vector3(pl.PositionGodot.X, pl.PositionGodot.Y, pl.PositionGodot.Z),
                 LightColor = new Color(pl.ColorRgb.X, pl.ColorRgb.Y, pl.ColorRgb.Z),
-                LightEnergy = pl.Energy * 0.6f,
+                LightEnergy = pl.Energy * (Enhanced ? .32f : .6f),
                 OmniRange = pl.RangeQuake,
                 OmniAttenuation = pl.Attenuation,
-                ShadowEnabled = false,
+                ShadowEnabled = shadow,
+                LightCullMask = Enhanced && !shadow ? 0xFFFFFu & ~EditorLighting.WorldLayerMask : 0xFFFFFu,
                 LightSpecular = pl.SourceKind == DecorLightSourceKind.FairnessFill ? 0.05f : 0.25f,
                 DistanceFadeEnabled = true,
                 DistanceFadeBegin = 2400f,
@@ -1110,7 +1126,7 @@ public sealed partial class DecorRenderer : Node3D
                 // colour bounce. Recover a neutral component in dim, colour-cast shadows.
                 // Keep the response monotonic, even when the brightness dial is very low.
                 float energy = config.AmbientEnergy;
-                float indirect = MathF.Sqrt(energy * 0.62f);
+                float indirect = MathF.Sqrt(energy * (Enhanced ? .45f : .62f));
                 _targetEnv.AmbientLightColor = new Color(
                     config.AmbientColorRgb.X,
                     config.AmbientColorRgb.Y,
@@ -1139,12 +1155,13 @@ public sealed partial class DecorRenderer : Node3D
 
             if (!config.PreserveOriginalMapLights)
             {
-                _targetSun.Visible = config.HasSun;
+                _targetSun.Visible = config.HasSun && !ReferenceBake;
                 if (config.HasSun)
                 {
                     _targetSun.LightColor = new Color(config.SunColorRgb.X, config.SunColorRgb.Y, config.SunColorRgb.Z).Lerp(Colors.White, 0.22f);
-                    _targetSun.LightEnergy = config.SunEnergy * 0.57f;
-                    _targetSun.ShadowEnabled = true;
+                    // Never let an unshadowed sun shine through roofs.
+                    _targetSun.LightEnergy = Enhanced && _mapLighting.Shadows == 0 ? 0 : config.SunEnergy * .57f;
+                    _targetSun.ShadowEnabled = !Enhanced || _mapLighting.Shadows > 0;
                     _targetSun.DirectionalShadowMaxDistance = MathF.Max(2048, _targetSun.DirectionalShadowMaxDistance);
 
                     Vector3 travel = new Vector3(

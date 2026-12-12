@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using Godot;
 using VortexArena.Formats.Vfs;
 using VortexArena.Formats.Vmap;
+using VortexArena.Formats.Lighting;
 using VortexArena.Common;            // GameInit
 using VortexArena.Common.Framework;
 using VortexArena.Common.Gameplay;   // Player (LocalServerPlayer)
@@ -962,7 +963,7 @@ public sealed partial class NetGame : Node3D
                 _preloadedEditorDoc ??= VortexArena.Formats.Vmap.BspToVmap.Import(
                     bsp, _map, $"maps/{_map}.bsp", sourceHash: "", droppedSubmodels: _droppedSubmodels);
 
-                built = Vmap.EditorWorldCollision.Build(_preloadedEditorDoc, _droppedSubmodels);
+                built = BuildInitialEditorCollision(_preloadedEditorDoc);
                 collision = built.World;
                 VortexArena.Common.Diagnostics.Log.Info(
                     $"editor: map is the {(fromSave ? "saved" : "imported")} document "
@@ -991,7 +992,7 @@ public sealed partial class NetGame : Node3D
             if (IsEditorGametype)
             {
                 _preloadedEditorDoc = vmapDoc;
-                built = Vmap.EditorWorldCollision.Build(_preloadedEditorDoc, _droppedSubmodels);
+                built = BuildInitialEditorCollision(_preloadedEditorDoc);
                 collision = built.World;
                 VortexArena.Common.Diagnostics.Log.Info(
                     $"editor: map is .vmap '{resolvedVmap.Path}' ({vmapDoc.Brushes.Count} brushes, "
@@ -2402,6 +2403,7 @@ public sealed partial class NetGame : Node3D
 
         using (LoadTimeline.Phase("light"))
             AddLight();
+        BindRuntimeLighting();
     }
 
     /// <summary>
@@ -2538,7 +2540,7 @@ public sealed partial class NetGame : Node3D
         else
         {
             VortexArena.Common.Diagnostics.Log.Info(
-                $"[VmapBuildCache] '{_map}' running degraded (unlit / no baked occluders): {missReason}");
+                $"[VmapBuildCache] '{_map}' baked cache unavailable: {missReason}");
         }
 
         var surfaceOptions = new VortexArena.Formats.Vmap.VmapSurfaceOptions
@@ -2546,14 +2548,19 @@ public sealed partial class NetGame : Node3D
             HiddenSubmodels = _droppedSubmodels,
             CullOccludedFaces = true,
         };
+        var settings = IsEditorGametype ? default : MapLighting.Read(_vmapDoc);
+        bool authored = settings.Path != LightingPath.Legacy;
+        var atlas = RuntimeAtlas(_vmapDoc, baked, docHash, settings);
+        _hasRuntimeAtlas = atlas is { HasLightmapPages: true };
         using (LoadTimeline.Phase("map.build"))
             _mapRoot = Vmap.VmapMapBuilder.BuildMap(
-                _vmapDoc, _assets.Assets, surfaceOptions, lit: false,
-                cacheDir: cacheDir, bakedCache: baked, documentHash: docHash);
+                _vmapDoc, _assets.Assets, surfaceOptions, lit: authored,
+                cacheDir: cacheDir, bakedCache: baked, documentHash: docHash, lightmapAtlas: atlas);
+        AddLiveLights(_mapRoot, _vmapDoc, settings);
         if (_vmapDoc.Blocks.TotalBlockCount > 0)
         {
             var blockWorld = new Vmap.EditorBlockWorld { Name = "VmapBlockWorld" };
-            blockWorld.SyncAll(_vmapDoc.Blocks, _assets.Assets, lit: false);
+            blockWorld.SyncAll(_vmapDoc.Blocks, _assets.Assets, lit: authored);
             _mapRoot.AddChild(blockWorld);
         }
         AddChild(_mapRoot);
@@ -4433,6 +4440,8 @@ public sealed partial class NetGame : Node3D
     public override void _ExitTree()
     {
         ConsoleState.Opened -= ReleaseRadarBind;
+        ResetMapLighting();
+        CaptureGate.DecorPending = false;
         Vmap.EditorLightBake.Cancel();   // never tear the scene down with rays still in flight
         Shutdown();
     }
@@ -7693,7 +7702,8 @@ public sealed partial class NetGame : Node3D
             _editorHudShell.SyncGizmoOverlay(_editor, Menu.MenuState.Cvars);
             _editorHudShell.SyncRadiantWorkspace(_editor, Menu.MenuState.Cvars, _camera);
             _editorHudShell.SyncBlocksWorkspace(_editor, Menu.MenuState.Cvars, _camera);
-            SyncEditorDecorateIntegration();
+            using (VortexArena.Game.Client.FrameProfiler.Scope("editor.world"))
+                SyncEditorDecorateIntegration();
         }
 
         InfoMessagesPanel im = _fullHud.InfoMessages;
@@ -9601,14 +9611,14 @@ public sealed partial class NetGame : Node3D
             FlySpeed = LocalServerPlayer?.SpectatorSpeed ?? 1f,
 
             LightingEnabled = lightingEnabled,
-            LightingBaked = baked,
+            LightingBaked = baked || _mapAtlas is { HasLightmapPages: true },
             LightCount = lightCount,
-            BakeRunning = Vmap.EditorLightBake.BakeRunning,
+            BakeRunning = _snapshotAt != 0 || _lightingJob != null || Vmap.EditorLightBake.BakeRunning,
             BakeProgress = bakeProgress,
             BakePhase = Vmap.EditorLightBake.ProgressPhase,
             ApplyRemaining = Vmap.VmapMapBuilder.RecolorRemaining,
             ApplyTotal = Vmap.VmapMapBuilder.RecolorTotal,
-            ShadowsStale = _bakedShadowsStale,
+            ShadowsStale = _lighting.Path == LightingPath.Legacy && _bakedShadowsStale,
 
             CanUndo = canUndo,
             UndoLabel = undoLabel,
@@ -10253,6 +10263,7 @@ public sealed partial class NetGame : Node3D
             // Default to the mode actually running, so the editor opens showing the map the player sees.
             _editor.SetGametypeFilter(_gametype, _droppedSubmodels);
             Menu.MenuState.Interp?.RegisterCommand("editor_gametype", CmdEditorGametype);
+            Menu.MenuState.Interp?.RegisterCommand("editor_lighting", CmdEditorLighting);
             Menu.MenuState.Interp?.RegisterCommand("editor_rebake", CmdEditorRebake);
             Menu.MenuState.Interp?.RegisterCommand("editor_bake_atlas", CmdEditorBakeAtlas);
             RegisterEditorCommands();
@@ -10314,6 +10325,7 @@ public sealed partial class NetGame : Node3D
                 _editorMapGeometryVersion = -1;
                 _editorMapDocument = null;
                 _lastEditorBlendVersion = -1;
+                ResetMapLighting();
                 Vmap.VmapMapBuilder.ClearLiveWorld();
                 _editorLightmapAtlas = null;
                 _editorLightmapAtlasVersion = 0;
@@ -10356,11 +10368,15 @@ public sealed partial class NetGame : Node3D
         bool bakeEnabled = lit && (Menu.MenuState.Cvars is not { } bakeCv
             || string.IsNullOrEmpty(bakeCv.GetString(Vmap.EditorLighting.CvarBakeLights))
             || bakeCv.GetFloat(Vmap.EditorLighting.CvarBakeLights) != 0f);
-        bool wantAtlas = lit && Vmap.EditorLighting.LightmapAtlasEnabled(Menu.MenuState.Cvars);
+        using (VortexArena.Game.Client.FrameProfiler.Scope("editor.world"))
+            SyncMapLighting(lit);
+        CaptureGate.AtlasPending = _snapshotAt != 0 || _lightingJob != null;
+        bool authored = _lighting.Path != LightingPath.Legacy;
+        bool wantAtlas = lit && !authored && Vmap.EditorLighting.LightmapAtlasEnabled(Menu.MenuState.Cvars);
         int modeKey = HashCode.Combine(
             _editor.GametypeFilter, _editor.IncludeToolBrushes,
             _editor.CullOccludedFaces, lit, _editor.Visibility.Version, patchSubdiv, bakeEnabled,
-            HashCode.Combine(wantAtlas, _editorLightmapAtlasVersion));
+            HashCode.Combine(wantAtlas, _editorLightmapAtlasVersion, _lightingGeneration));
         int viewKey = HashCode.Combine(_editor.GeometryVersion, modeKey);
         if (_editorMapVersion == viewKey)
         {
@@ -10400,7 +10416,7 @@ public sealed partial class NetGame : Node3D
             || CvarOr(incCv, VortexArena.Formats.Vmap.EditorCvarRegistry.CvarIncrementalRebuild, 1f) != 0f;
         bool needsInitialBake = lit && _editorLights is { Baking: true }
             && !Vmap.EditorLightBake.CacheReady && !Vmap.EditorLightBake.BakeRunning;
-        bool onlyGeometryChanged = _editorMapVersion != -1
+        bool onlyGeometryChanged = !authored && _editorMapVersion != -1
             && _editorMapRoot is not null && GodotObject.IsInstanceValid(_editorMapRoot)
             && ReferenceEquals(_editorMapDocument, _editor.Document)
             && _editorMapModeKey == modeKey
@@ -10454,8 +10470,16 @@ public sealed partial class NetGame : Node3D
         _editorLights = null;
         VmapLightmapAtlas? activeAtlas = wantAtlas && _editorLightmapAtlas is { HasLightmapPages: true }
             ? _editorLightmapAtlas
-            : null;
-        if (lit)
+            : _mapAtlas;
+        if (authored)
+        {
+            if (_editorDecorRenderer?.ControlsSceneLighting != true)
+            {
+                Vmap.EditorLighting.SuppressSceneSun(this, _mapAtlas is { HasLightmapPages: true });
+                Vmap.EditorLighting.RestoreEnvironment();
+            }
+        }
+        else if (lit)
         {
             _editorLights = Vmap.EditorLighting.Build(_editor.Document!, _assets.Assets, Menu.MenuState.Cvars);
             AddChild(_editorLights);
@@ -10615,6 +10639,7 @@ public sealed partial class NetGame : Node3D
         {
             Vmap.EditorLightBake.End();
         }
+        AddLiveLights(_editorMapRoot, _editor.Document!, _lighting);
         AddChild(_editorMapRoot);
         _editorMapVersion = viewKey;
         _editorMapModeKey = modeKey;
@@ -10696,6 +10721,13 @@ public sealed partial class NetGame : Node3D
             VortexArena.Common.Diagnostics.Log.Warn("editor_rebake: no editing session");
             return;
         }
+        if (_lighting.Path != LightingPath.Legacy)
+        {
+            _lightingDoc = null;
+            _ignoreLightCache = true;
+            _editor.BumpGeometryVersion();
+            return;
+        }
         if (Vmap.EditorLighting.LightmapAtlasEnabled(Menu.MenuState.Cvars))
         {
             Vmap.EditorLightBake.Cancel();
@@ -10721,6 +10753,12 @@ public sealed partial class NetGame : Node3D
             return;
         }
 
+        if (_lighting.Path != LightingPath.Legacy)
+        {
+            VortexArena.Common.Diagnostics.Log.Info("Using saved spacing. Change it with editor_lighting.");
+            CmdEditorRebake(args);
+            return;
+        }
         float luxelSize = Vmap.EditorLighting.LightmapLuxelSize(Menu.MenuState.Cvars);
         if (args.Count >= 2
             && float.TryParse(args[1], System.Globalization.NumberStyles.Float,
@@ -13191,6 +13229,7 @@ public sealed partial class NetGame : Node3D
             string dir = Vmap.VmapService.EditorOutputDirectory();
             string path = System.IO.Path.Combine(dir, name + VortexArena.Formats.Vmap.VmapPackage.Extension);
             ed.Save(path);
+            SaveMapLighting(session.Document, path);
 
             // The mapinfo is part of the map, so a save that wrote geometry and left stale metadata behind
             // would be half a save.
@@ -16000,6 +16039,8 @@ public sealed partial class NetGame : Node3D
         string mapInfoPath = $"maps/{_map}.mapinfo";
         var mapInfo = new MapInfoBackend(path => path == mapInfoPath ? ReadMountedMapText(path) : null, _ => false);
         ApplyMapSky(mapInfo.Parse(_map));
+
+        BindRuntimeLighting();
 
         // (4) HUD / ambience feeds.
         if (_radar is not null)

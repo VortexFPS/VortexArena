@@ -76,6 +76,14 @@ public partial class DecorReview : Node3D
                 if (args.Length > 1 && args[1] != "labels")
                 {
                     var doc = BspToVmap.Import(bsp, map);
+                    string? lighting = args.FirstOrDefault(a => a.StartsWith("lighting="));
+                    if (lighting != null)
+                    {
+                        string mode = lighting["lighting=".Length..];
+                        if (!Formats.Lighting.MapLighting.TryParse(mode, out _))
+                            throw new ArgumentException(Formats.Lighting.MapLighting.Usage);
+                        doc.Worldspawn()!.Fields[Formats.Lighting.MapLighting.Key] = mode;
+                    }
                     var interpreted = MapInterpreter.Interpret(doc);
                     var fields = new DecorFieldSampler(doc, interpreted);
                     var views = args.Contains("survey") ? DecorReviewViews.Select(fields) : [];

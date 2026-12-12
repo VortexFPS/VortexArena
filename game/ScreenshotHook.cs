@@ -65,7 +65,7 @@ public partial class ScreenshotHook : Node
         // photographed a world 31% recoloured — half old lighting, half new, and plausible enough to publish.
         for (int guard = 0; guard < 4; guard++)
         {
-            while (VortexArena.Game.Vmap.EditorLightBake.BakeRunning
+            while (CaptureGate.LightingPending || VortexArena.Game.Vmap.EditorLightBake.BakeRunning
                    || VortexArena.Game.Vmap.EditorLightBake.BakeFinished
                    || VortexArena.Game.Vmap.VmapMapBuilder.RecolorRemaining > 0)
                 await ToSignal(GetTree(), SceneTree.SignalName.ProcessFrame);
@@ -74,7 +74,7 @@ public partial class ScreenshotHook : Node
             for (int i = 0; i < 8; i++)
                 await ToSignal(GetTree(), SceneTree.SignalName.ProcessFrame);
 
-            if (!VortexArena.Game.Vmap.EditorLightBake.BakeRunning
+            if (!CaptureGate.LightingPending && !VortexArena.Game.Vmap.EditorLightBake.BakeRunning
                 && !VortexArena.Game.Vmap.EditorLightBake.BakeFinished
                 && VortexArena.Game.Vmap.VmapMapBuilder.RecolorRemaining == 0)
                 break;

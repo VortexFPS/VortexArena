@@ -285,6 +285,7 @@ void vertex() {
 uniform sampler2D lightmap_tex : hint_default_black, filter_linear, repeat_disable;
 uniform sampler2D deluxemap_tex : hint_default_black, filter_linear, repeat_disable;
 uniform bool has_deluxemap = false;
+uniform bool map_lighting = false;
 uniform float atlas_encode_range = 0.0;
 
 varying vec2 v_blend_uv;
@@ -326,7 +327,8 @@ void vertex() {
 
     vec3 stored = max(texture(lightmap_tex, UV2).rgb, vec3(0.0));
     float decode_range = atlas_encode_range > 0.0 ? atlas_encode_range : editor_bake_range;
-    vec3 baked = pow(stored * stored * decode_range, vec3(editor_bake_gamma)) * editor_bake_scale;
+    vec3 irradiance = stored * stored * decode_range;
+    vec3 baked = map_lighting ? irradiance : pow(irradiance, vec3(editor_bake_gamma)) * editor_bake_scale;
 
     if (has_deluxemap && normal_strength > 0.0 && editor_deluxe > 0.0) {
         vec3 nm = texture(normal_tex, uv).xyz * 2.0 - 1.0;
@@ -346,7 +348,7 @@ void vertex() {
         baked *= mix(1.0, k, editor_deluxe);
     }
 
-    vec3 emit = base * (baked + vec3(editor_bake_ambient))
+    vec3 emit = base * (baked + vec3(map_lighting ? 0.0 : editor_bake_ambient))
         + texture(glow_tex, uv).rgb * glow_energy;
 ";
 }

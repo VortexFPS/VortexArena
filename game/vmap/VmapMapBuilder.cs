@@ -1,4 +1,5 @@
 using Godot;
+using VortexArena.Formats.Lighting;
 using VortexArena.Formats.Vmap;
 using VortexArena.Game.Loaders;
 using NVec2 = System.Numerics.Vector2;
@@ -68,8 +69,9 @@ public static class VmapMapBuilder
         ArgumentNullException.ThrowIfNull(doc);
         ArgumentNullException.ThrowIfNull(assets);
 
+        _mapLighting = MapLighting.Read(doc).Path != LightingPath.Legacy;
         VmapLightmapAtlas? bakedBlobAtlas = null;
-        if (lit && lightmapAtlas is null && options?.LightmapAtlas is null
+        if (lit && !_mapLighting && lightmapAtlas is null && options?.LightmapAtlas is null
             && bakedCache is not null
             && bakedCache.TryGetBlob(VmapBakedCache.LightmapsBlob, out byte[]? lmBlob)
             && lmBlob is { Length: > 0 })
@@ -909,6 +911,8 @@ public static class VmapMapBuilder
     private static byte[]? _blendScratch;
 
     // ---- lightmap-atlas GPU textures (backlog P3) --------------------------------------------------
+    private static readonly StringName MapLightingParam = "map_lighting";
+    private static bool _mapLighting;
     private static VmapLightmapAtlas? _activeLightmapAtlas;
     private static readonly List<ImageTexture> _lightmapPages = new();
     private static readonly List<ImageTexture> _deluxemapPages = new();
@@ -1302,6 +1306,7 @@ public static class VmapMapBuilder
             if (hasDeluxe)
                 mat.SetShaderParameter(EditorBlendShader.DeluxemapTexParam, _deluxemapPages[lightmapAtlasPage]);
             mat.SetShaderParameter(EditorBlendShader.HasDeluxemapParam, hasDeluxe);
+            mat.SetShaderParameter(MapLightingParam, _mapLighting);
             mat.SetShaderParameter(EditorBlendShader.AtlasEncodeRangeParam, _lightmapAtlasEncodeRange);
         }
 
@@ -1380,6 +1385,7 @@ public static class VmapMapBuilder
             if (hasDeluxe)
                 atlasMat.SetShaderParameter(EditorWorldShader.DeluxemapTexParam, _deluxemapPages[lightmapAtlasPage]);
             atlasMat.SetShaderParameter(EditorWorldShader.HasDeluxemapParam, hasDeluxe);
+            atlasMat.SetShaderParameter(MapLightingParam, _mapLighting);
             atlasMat.SetShaderParameter(EditorWorldShader.AtlasEncodeRangeParam, _lightmapAtlasEncodeRange);
 
             EditorMaterials[key] = atlasMat;

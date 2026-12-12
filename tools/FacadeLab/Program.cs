@@ -33,6 +33,17 @@ static class Program
     static void Main(string[] args)
     {
         Checks.SelfTest();
+        Contours.Test();
+        if (args.Length == 4 && args[0] == "--inspect" && Maps.Contains(args[3]))
+        {
+            SectionStudy.Inspect(Load(args[1], args[3]), args[3], args[2]);
+            return;
+        }
+        if (args.Length == 4 && args[0] is "--section" or "--compare" && Maps.Contains(args[3]))
+        {
+            SectionStudy.Run(Load(args[1], args[3]), args[3], args[2], args[0] == "--compare");
+            return;
+        }
         if (args.Length == 0) return;
         if (args.Length is < 2 or > 3 || args.Length == 3 && !Maps.Contains(args[2]))
             throw new ArgumentException("Expected pack directory, output directory and optional study map");

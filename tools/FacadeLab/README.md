@@ -1,5 +1,7 @@
 # The tide observatory
 
+**See [Following the climb](SECTIONS.md) for the second experiment.** It replaces isolated modules with recessed elevations, carries trim up stairs and compares individual paving stones with industrial plates in a standalone Godot viewer. The original layout experiment below remains reproducible without Godot.
+
 **Keep the existing layout solver in charge. Use a deterministic shape grammar for the first layout, then use local wave function collapse (WFC) to repair edits.** In this experiment, local repair satisfied all 1,491 single-bay requests. Solving from scratch with WFC also satisfied all of them, but changed 1,849 neighbouring bays instead of 1,166. The larger obstacle to integration was deciding where a wall actually exists.
 
 This is an isolated, Godot-free experiment based on `f73636d4e4243068e9cc3a10b1928350b5675f1f`. No production project references it. It reads four pinned archives and emits reports, a source ledger and images. It never writes a map, changes a collider or installs a theme. The design goal taken from the Tiny Glade reference is that a small edit should produce a considered architectural join. The kit is original. No claim about that game's algorithms is needed.

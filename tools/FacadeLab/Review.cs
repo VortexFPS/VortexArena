@@ -23,6 +23,26 @@ sealed class Review
         Array.Fill(depth, 32000);
     }
 
+    // Independent depth check on the exact stream sent to the Godot viewer.
+    public object CompareSection(string path, Review original)
+    {
+        var raw = File.ReadAllBytes(path + ".bin");
+        var floats = System.Runtime.InteropServices.MemoryMarshal.Cast<byte,float>(raw.AsSpan(4));
+        for (int i = 0; i < floats.Length; i += 21)
+            Triangle(new(floats[i..]), new(floats[(i+7)..]), new(floats[(i+14)..]), new(floats[(i+3)..]));
+        int lost = 0, gained = 0, closer = 0, further = 0;
+        for (int i = 0; i < Pixels; i++)
+        {
+            if (depth[i] == 32000 && original.depth[i] < 32000) lost++;
+            else if (depth[i] < 32000 && original.depth[i] == 32000) gained++;
+            else if (depth[i] < original.depth[i] - 32) closer++;
+            else if (depth[i] > original.depth[i] + 32) further++;
+        }
+        return new { lost, gained, closer, further };
+    }
+
+    public void Preview(string path) => Save(path);
+
     Vector3 Camera(Vector3 p) => new(Vector3.Dot(p, right), Vector3.Dot(p, down), Vector3.Dot(p, forward));
 
     static Vector3 Project(Vector3 p, float f) =>

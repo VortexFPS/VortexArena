@@ -39,6 +39,14 @@ class DecorationTools(unittest.TestCase):
                 "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="))
         manifest.write_text(json.dumps([shot]))
         self.assertIn("room", review.collect(audit, self.root, require_survey=True)[0]["views"])
+        retakes = self.root / "decor-cycle-partial.json"
+        manifest.write_text(json.dumps([dict(shot, views=[])]))
+        retakes.write_text(json.dumps([shot]))
+        self.assertIn("room", review.collect(audit, self.root, require_survey=True, retakes=True)[0]["views"])
+        for invalid in ([dict(shot, spawn=1)], [dict(shot, name="other")], [shot, shot]):
+            retakes.write_text(json.dumps(invalid))
+            with self.assertRaises(ValueError):
+                review.collect(audit, self.root, require_survey=True, retakes=True)
         for change in (dict(seed=48), dict(pieces=68), dict(views=[]),
                        dict(views=[dict(view, target=[81, 2, 3])])):
             manifest.write_text(json.dumps([dict(shot, **change)]))

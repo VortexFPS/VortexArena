@@ -15,7 +15,7 @@ def image(path):
     return "data:image/png;base64," + b64encode(data).decode("ascii"), data[16:24]
 
 
-def collect(audit, folder, require_survey=False):
+def collect(audit, folder, require_survey=False, retakes=False):
     report = json.loads(audit.read_text(encoding="utf-8"))
     if report["schema"] != 1 or report["errors"] or not report["maps"]:
         raise ValueError("Expected a successful, nonempty schema 1 audit")
@@ -24,6 +24,15 @@ def collect(audit, folder, require_survey=False):
     if len(shots) != len(maps) or len({m["name"] for m in maps}) != len(maps):
         raise ValueError("The audit and the cycle must cover the same maps once each")
     captures = {s["name"]: s for s in shots}
+    if retakes:
+        partial = json.loads((folder / "decor-cycle-partial.json").read_text(encoding="utf-8"))
+        replacements = {s["name"]: s for s in partial}
+        if not partial or len(partial) != len(replacements) or not replacements.keys() <= captures.keys():
+            raise ValueError("Retakes must name distinct maps from the original cycle")
+        for name, shot in replacements.items():
+            if any(shot[k] != captures[name][k] for k in ("theme", "variant", "spawn", "seed")):
+                raise ValueError(f"Different recipe or spawn for retake of {name}")
+        captures.update(replacements)
     for row in maps:
         name, solution = row["name"], row["solution"]
         if not solution or row["issues"]:
@@ -157,9 +166,10 @@ def main():
     parser.add_argument("audit", type=Path, help="JSON summary from vx decorate --audit-maps --solve --json")
     parser.add_argument("--folder", type=Path, default=Path("screenshots"), help="Directory containing Godot cycle PNGs")
     parser.add_argument("--require-survey", action="store_true", help="Require the audited feature cameras for every map")
+    parser.add_argument("--retakes", action="store_true", help="Use the latest partial cycle for re-rendered maps")
     args = parser.parse_args()
     try:
-        maps = collect(args.audit, args.folder, args.require_survey)
+        maps = collect(args.audit, args.folder, args.require_survey, args.retakes)
         output = args.folder / "decoration-review.html"
         data = json.dumps(maps, allow_nan=False, separators=(",", ":")).replace("<", r"\u003c")
         output.write_text(PAGE.replace("__MAPS__", data), encoding="utf-8")

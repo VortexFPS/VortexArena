@@ -166,12 +166,32 @@ public static class DecorReviewViews
             if (!candidates.TryGetValue(key, out var old) || cost < old.Cost || (cost == old.Cost && c.CompareTo(old.Cell) < 0))
                 candidates[key] = (cost, c);
         }
-        DecorReviewView? fallback = null;
-        foreach (var r in rooms.Values)
-        foreach (var best in candidates.Where(c => c.Key.Room == r.Id).Select(c => c.Value)
-                     .OrderBy(c => c.Cost).ThenBy(c => c.Cell))
+        // When every central cell is obstructed, work back from each room's centre
+        // towards a known playable spawn. A stacked room can have several floors.
+        IEnumerable<(int Room, Vector3 Point)> RoomProbes()
         {
-            if (!fields.TryCameraEye(grid.VoxelCenter(best.Cell), out var eye)) continue;
+            foreach (var r in rooms.Values)
+            foreach (var best in candidates.Where(c => c.Key.Room == r.Id).Select(c => c.Value)
+                         .OrderBy(c => c.Cost).ThenBy(c => c.Cell))
+                yield return (r.Id, grid.VoxelCenter(best.Cell));
+
+            foreach (var spawn in map.Entities.Where(e => e.Kind == GameplayEntityKind.Spawn).OrderBy(e => e.EntityId))
+            {
+                if (!rooms.TryGetValue(spawn.RoomId, out var room)) continue;
+                var center = room.Center with { Z = spawn.Origin.Z };
+                foreach (float t in new[] { 0f, .33f, .67f, 1f })
+                {
+                    var point = Vector3.Lerp(center, spawn.Origin, t);
+                    if (grid.TryGetCell(point, out var cell) && cell.RoomId == room.Id)
+                        yield return (room.Id, point);
+                }
+            }
+        }
+
+        DecorReviewView? fallback = null;
+        foreach (var (roomId, point) in RoomProbes())
+        {
+            if (!fields.TryCameraEye(point, out var eye)) continue;
             float score = 0;
             Vector3 focus = default;
             // A steeper angle can find the floor of a large arena with no close walls.
@@ -191,7 +211,7 @@ public static class DecorReviewViews
                         VmapPicking.IsOccluded(curves, eye, eye + ray * depth)) open = false;
                 if (!open)
                 {
-                    fallback ??= new("room", $"room {r.Id}", eye, target);
+                    fallback ??= new("room", $"room {roomId}", eye, target);
                     continue;
                 }
                 float value = Math.Min(distance, 520) - Math.Max(0, distance - 520) * .43f;
@@ -200,7 +220,7 @@ public static class DecorReviewViews
                 focus = target;
             }
             if (score <= 0) continue;
-            result.Add(new("room", $"room {r.Id}", eye, focus));
+            result.Add(new("room", $"room {roomId}", eye, focus));
             return result;
         }
         if (fallback.HasValue) result.Add(fallback.Value);

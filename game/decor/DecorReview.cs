@@ -46,12 +46,13 @@ public partial class DecorReview : Node3D
             files.MountContentRoot(data);
             var assets = new AssetLoader(files);
             var catalog = DecorThemeCatalog.LoadFromDirectories([Path.Combine(data, "decor", "themes")]);
-            var maps = args[0] == "all" ? assets.EnumerateMaps().Select(p => Path.GetFileNameWithoutExtension(p)).Order(StringComparer.Ordinal)
-                : args[0].Split(',').AsEnumerable();
+            var installed = assets.EnumerateMaps().Select(p => Path.GetFileNameWithoutExtension(p))
+                .Order(StringComparer.Ordinal).ToArray();
+            bool fullRun = args[0] == "all";
+            var maps = fullRun ? installed : args[0].Split(',');
             bool cycle = args.Length > 1 && args[1] == "cycle";
             var captures = new List<object>();
             var sequence = DecorReviewSettings.Cycle(catalog);
-            int index = 0;
             foreach (string map in maps)
             {
                 if (map != Path.GetFileName(map)) throw new ArgumentException("Expected map name");
@@ -83,7 +84,10 @@ public partial class DecorReview : Node3D
                     if (!cycle) await Capture(map + "-original");
                     var renderer = new DecorRenderer();
                     AddChild(renderer);
-                    string[] styles = cycle ? [sequence[index++ % sequence.Length].Id] : args[1].Split(',');
+                    // A retake must use the same theme as a complete run, regardless of request order.
+                    int index = Array.IndexOf(installed, map);
+                    if (cycle && index < 0) throw new InvalidDataException($"Map outside the review rotation: {map}");
+                    string[] styles = cycle ? [sequence[index % sequence.Length].Id] : args[1].Split(',');
                     foreach (string id in styles)
                     {
                         if (!catalog.TryGetById(id, out var pack)) throw new InvalidDataException(id);
@@ -126,7 +130,8 @@ public partial class DecorReview : Node3D
                 }
             }
             if (cycle)
-                File.WriteAllText(Path.Combine(output, "decor-cycle.json"), System.Text.Json.JsonSerializer.Serialize(captures));
+                File.WriteAllText(Path.Combine(output, fullRun ? "decor-cycle.json" : "decor-cycle-partial.json"),
+                    System.Text.Json.JsonSerializer.Serialize(captures));
             GetTree().Quit();
         }
         catch (Exception e)

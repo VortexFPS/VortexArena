@@ -4,7 +4,7 @@ using VortexArena.Formats.Vmap;
 namespace VortexArena.Decor;
 
 /// <summary>Shared coordinates for weather, brush baking and diffuse lighting in a surface run.</summary>
-public sealed class DecorMaskFrame
+public sealed partial class DecorMaskFrame
 {
     internal DecorMaskFrame(InterpretedSurfaceRun run, int res)
     {

@@ -185,6 +185,12 @@ internal static class Decorate
                     options.KeepCustomTextures = keepTex;
                     break;
 
+                case "--lighting":
+                    if (!TryConsumeValue(args, ref i, flag, inlineVal, out string? lighting, out error))
+                        return false;
+                    options.Lighting = lighting;
+                    break;
+
                 case "--keep-custom-lights":
                     if (!TryConsumeOptionalBool(args, ref i, flag, inlineVal, defaultTrue: true, out bool keepLights, out error))
                         return false;
@@ -525,6 +531,7 @@ internal static class Decorate
               --keep-items [bool]      Preserve gameplay item presentation (default: true).
               --keep-custom-textures [bool]
                                        Preserve hand-textured non-greybox brush faces.
+              --lighting "enhanced [spacing [rays [lights [shadows]]]]" | "q3map2 [spacing]" | legacy
               --keep-custom-lights [bool]
                                        Preserve authored map light entities in rooms that have them.
               --out <path.vmap>        Write updated .vmap atomically to <path.vmap>.

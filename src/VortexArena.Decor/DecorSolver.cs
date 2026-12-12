@@ -172,7 +172,7 @@ public static partial class DecorSolver
         DecorFairnessReport fairness = DecorFairnessChecker.CheckAndRemediate(
             map, pieces, lights, mapEffectiveVariant, doc, fairnessSettings, onlyRoomId: null);
 
-        DecorMaskFrame.FinishLighting(surfaces, lights, sampler);
+        DecorMaskFrame.BakeLighting(doc, recipe, mapEffectiveVariant, surfaces, pieces, lights, sampler);
 
         // Compute orphaned overrides (any non-default override whose anchor did not match any candidate).
         List<DecorOrphanedOverride> orphans = BuildOrphanedOverrides(recipe.PieceOverrides, overrides.MatchedPieceIds);
@@ -211,7 +211,9 @@ public static partial class DecorSolver
         ArgumentNullException.ThrowIfNull(map);
         ArgumentNullException.ThrowIfNull(theme);
 
-        if (existing is null)
+        // Visibility and bounce can cross room boundaries. A local edit can
+        // invalidate every neighbouring room even when its geometry is identical.
+        if (existing is null || Formats.Lighting.MapLighting.Read(doc).Path != Formats.Lighting.LightingPath.Legacy)
             return Solve(doc, map, theme, recipeOverride, fields, themeCatalog, fairnessSettings);
 
         DecorRecipeState recipe = recipeOverride ?? doc.Decor.Recipe;

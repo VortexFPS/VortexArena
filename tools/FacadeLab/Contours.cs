@@ -73,7 +73,8 @@ static class Contours
         }
     }
 
-    public static List<Elevation> Read(BspData bsp, DecorMapInventory inventory, HashSet<int> replaced, HashSet<int> risers)
+    public static List<Elevation> Read(BspData bsp, DecorMapInventory inventory, HashSet<int> replaced, HashSet<int> risers,
+        Dictionary<(Wall Plane, float X), Vector3>? anchors = null)
     {
         var planes = new Dictionary<Wall, List<int>>();
         foreach (var face in inventory.Faces.Where(f => f.Model == 0 && f.Role == "Wall"))
@@ -101,8 +102,18 @@ static class Contours
                 Vector2 P(int i)
                 {
                     var p = bsp.Vertices[f.FirstVertex + bsp.Triangles[f.FirstIndex + i]].Position;
-                    if (Math.Abs(Vector3.Dot(p, plane.N) - plane.D / 16f) > .08f) valid = false;
-                    return new(MathF.Round(Vector3.Dot(p, plane.U) * 128) / 128, p.Z);
+                    if (Math.Abs(Vector3.Dot(p, plane.N) - plane.D / 16f) > (anchors == null ? .08f : .13f)) valid = false;
+                    float x = MathF.Round(Vector3.Dot(p, plane.U) * 128) / 128;
+                    // Quantized coordinates identify the vertical line. Restore
+                    // the actual source vertex when constructing a corner.
+                    if (anchors != null)
+                    {
+                        var xy = p with { Z = 0 };
+                        if (anchors.TryGetValue((plane, x), out var old) &&
+                            Vector3.DistanceSquared(old, xy) > .0001f) valid = false;
+                        else anchors.TryAdd((plane,x),xy);
+                    }
+                    return new(x, p.Z);
                 }
                 for (int j = 0; j < f.IndexCount; j += 3)
                     triangles.Add(new(P(j), P(j + 1), P(j + 2)));
@@ -126,7 +137,9 @@ static class Contours
                     path.Add(c.B);
                 }
             }
-            if (!runs.Any(e => e.Length >= 72 && e.Nodes.Any(p => p.Height >= 72))) continue;
+            float minWidth = anchors == null ? 72 : 12;
+            float minHeight = anchors == null ? 72 : 36;
+            if (!runs.Any(e => e.Length >= minWidth && e.Nodes.Any(p => p.Height >= minHeight))) continue;
             replaced.UnionWith(faces);
             result.AddRange(runs);
         }

@@ -24,21 +24,57 @@ sealed class Review
     }
 
     // Independent depth check on the exact stream sent to the Godot viewer.
-    public object CompareSection(string path, Review original)
+    public object CompareSection(string path, Review original, bool checkRays = false)
     {
         var raw = File.ReadAllBytes(path + ".bin");
         var floats = System.Runtime.InteropServices.MemoryMarshal.Cast<byte,float>(raw.AsSpan(4));
         for (int i = 0; i < floats.Length; i += 21)
             Triangle(new(floats[i..]), new(floats[(i+7)..]), new(floats[(i+14)..]), new(floats[(i+3)..]));
+        var uncovered = new List<int>();
         int lost = 0, gained = 0, closer = 0, further = 0;
         for (int i = 0; i < Pixels; i++)
         {
-            if (depth[i] == 32000 && original.depth[i] < 32000) lost++;
+            if (depth[i] == 32000 && original.depth[i] < 32000)
+            {
+                lost++;
+                if (!checkRays) continue;
+                var ray = forward + ((i%Width+.5f-Width/2)/focal)*right + ((i/Width+.5f-Height/2)/focal)*down;
+                if (!Intersects(floats, eye, ray))
+                {
+                    uncovered.Add(i);
+                    if (uncovered.Count <= 4)
+                        Console.WriteLine($"{path} open at {i%Width},{i/Width} source {eye+ray*original.depth[i]}");
+                }
+            }
             else if (depth[i] < 32000 && original.depth[i] == 32000) gained++;
             else if (depth[i] < original.depth[i] - 32) closer++;
             else if (depth[i] > original.depth[i] + 32) further++;
         }
+        if (checkRays) return new { lost, gained, closer, further, uncovered };
         return new { lost, gained, closer, further };
+    }
+
+    // Re-test a missing raster sample in world space. Two-sided scalar triple
+    // products in double precision avoid screen-space division on thin strips.
+    static bool Intersects(ReadOnlySpan<float> data, Vector3 eye, Vector3 d)
+    {
+        static double Det(Vector3 a, Vector3 b, Vector3 c) =>
+            a.X*((double)b.Y*c.Z-(double)b.Z*c.Y) +
+            a.Y*((double)b.Z*c.X-(double)b.X*c.Z) +
+            a.Z*((double)b.X*c.Y-(double)b.Y*c.X);
+        for (int i=0; i<data.Length; i+=21)
+        {
+            var a = new Vector3(data[i..])-eye;
+            var b = new Vector3(data[(i+7)..])-eye;
+            var c = new Vector3(data[(i+14)..])-eye;
+            double u = Det(d,b,c), v = Det(d,c,a);
+            if (u*v < 0) continue;
+            double w = Det(d,a,b);
+            if (w*u < 0 || w*v < 0 || u+v+w == 0) continue;
+            double t = Det(a,b,c)/(u+v+w);
+            if (t is >= Near and < 32000) return true;
+        }
+        return false;
     }
 
     public void Preview(string path) => Save(path);

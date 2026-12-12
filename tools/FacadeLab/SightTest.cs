@@ -37,7 +37,7 @@ static class SightTest
         return result;
     }
 
-    public static void Run(BspData bsp, DecorMapInventory inventory, string name, string dir)
+    public static void Run(BspData bsp, DecorMapInventory inventory, string name, string dir, string[]? arms = null)
     {
         var doc = BspToVmap.Import(bsp, name);
         var probes = new Probes(MapInterpreter.Interpret(doc),
@@ -47,7 +47,7 @@ static class SightTest
             original.Static(bsp, inventory, null, null);
         var control = FirstHits(probes, memory.ToArray());
         var changes = new List<object>();
-        foreach (var arm in new[] { "baseline", "previous", "hand", "stone", "metal" })
+        foreach (var arm in arms ?? new[] { "baseline", "previous", "hand", "stone", "metal" })
         {
             string path = Path.Combine(dir, arm + ".bin");
             if (!File.Exists(path)) continue;

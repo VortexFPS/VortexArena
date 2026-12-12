@@ -169,7 +169,7 @@ sealed class Reveals(TraceService world, bool hand)
         if (checkStair) Checks.Require(StairSides == 2, $"expected two continuous stair profiles, found {StairSides}");
     }
 
-    float Backing(Elevation e, float desired)
+    internal float Backing(Elevation e, float desired)
     {
         // Reduce the whole run together. A hollow or uncertain substrate gets
         // a flush colour treatment instead of cutting through to the next room.

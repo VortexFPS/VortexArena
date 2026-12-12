@@ -1,5 +1,7 @@
 # The tide observatory
 
+**[Stairs and corners](JOINS.md) extends the isolated skin experiment to eight maps.** It checks both sides of each connected trim edge, follows a flight through changes of ceiling height and compares three finishes with the previous stone study and the tested solver.
+
 **See [Following the climb](SECTIONS.md) for the second experiment.** It replaces isolated modules with recessed elevations, carries trim up stairs and compares individual paving stones with industrial plates in a standalone Godot viewer. The original layout experiment below remains reproducible without Godot.
 
 **Keep the existing layout solver in charge. Use a deterministic shape grammar for the first layout, then use local wave function collapse (WFC) to repair edits.** In this experiment, local repair satisfied all 1,491 single-bay requests. Solving from scratch with WFC also satisfied all of them, but changed 1,849 neighbouring bays instead of 1,166. The larger obstacle to integration was deciding where a wall actually exists.

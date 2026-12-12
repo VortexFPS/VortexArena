@@ -34,6 +34,15 @@ static class Program
     {
         Checks.SelfTest();
         Contours.Test();
+        JoinPlan.Test();
+        if (args.Length == 4 && args[0] is "--joins" or "--audit" or "--preview" &&
+            (Maps.Contains(args[3]) || args[3] is "afterslime" or "atelier" or "stormkeep" or "solarium"))
+        {
+            var bsp = Load(args[1], args[3]);
+            if (args[0] == "--joins") JoinStudy.Run(bsp, args[3], args[2]);
+            else JoinStudy.Audit(bsp, args[3], args[2], args[0] == "--preview");
+            return;
+        }
         if (args.Length == 4 && args[0] == "--inspect" && Maps.Contains(args[3]))
         {
             SectionStudy.Inspect(Load(args[1], args[3]), args[3], args[2]);

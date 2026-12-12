@@ -7,7 +7,7 @@ namespace FacadeLab;
 static class Paving
 {
     public static DecorMeshData Build(BspData bsp, DecorMapInventory inventory, bool stone,
-        Probes probes, HashSet<int> limited, IReadOnlyList<DecorSolvedPiece>? bands = null)
+        Probes probes, HashSet<int> limited, IReadOnlyList<DecorSolvedPiece>? bands = null, string finish = "tide")
     {
         var mesh = new DecorMeshData { MaterialName = "lab/paving" };
         var floors = inventory.Faces.Where(f => f.Model == 0 && f.Role == "Floor" &&
@@ -28,7 +28,7 @@ static class Paving
             float clearance = Clearance(face, probes);
             if (clearance < .82f) limited.Add(face.Index);
             if (clearance < .18f) continue;
-            var frame = new Frame(mesh, face, masonry, uphill, clearance);
+            var frame = new Frame(mesh, face, masonry, uphill, clearance, finish);
             for (int i = 0; i < f.IndexCount; i += 3)
                 frame.Cover(P(i), P(i + 1), P(i + 2), bands);
         }
@@ -106,17 +106,19 @@ static class Paving
     {
         readonly DecorMeshData mesh;
         readonly Vector3 u, v;
-        readonly bool stone, tread;
+        readonly bool stone, tread, basalt, porcelain;
         readonly float z, clearance;
         readonly Vector2 start, end;
         Vector2 Local(Vector3 p) => new(Vector3.Dot(p, u), Vector3.Dot(p, v));
         Vector3 World(Vector3 p) => u * p.X + v * p.Y + Vector3.UnitZ * (z + p.Z);
 
-        public Frame(DecorMeshData mesh, Face face, bool stone, Vector3 uphill, float clearance)
+        public Frame(DecorMeshData mesh, Face face, bool stone, Vector3 uphill, float clearance, string finish)
         {
             this.clearance = clearance;
             this.mesh = mesh;
-            this.stone = stone;
+            basalt = finish == "basalt";
+            porcelain = finish == "porcelain";
+            this.stone = basalt || (stone && !porcelain);
             tread = uphill != default;
             v = tread ? uphill : Vector3.UnitY;
             u = Vector3.Cross(v, Vector3.UnitZ);
@@ -144,7 +146,8 @@ static class Paving
                         band.BoundsMin.Y < hi.Y && band.BoundsMax.Y > lo.Y) return;
             }
 
-            var grout = new Vector3(.26f, .28f, .29f);
+            var grout = basalt ? new Vector3(.15f, .156f, .17f) : porcelain ? new Vector3(.25f, .32f, .42f)
+                : new Vector3(.26f, .28f, .29f);
             Emit(new(p, .08f), new(q, .08f), new(r, .08f), grout);
             if (tread)
             {
@@ -158,7 +161,8 @@ static class Paving
                 }
                 return;
             }
-            int length = stone ? 80 : 112, depth = stone ? 44 : 96;
+            int length = basalt ? 96 : porcelain ? 144 : stone ? 80 : 112;
+            int depth = basalt ? 52 : porcelain ? 84 : stone ? 44 : 96;
             for (int j = (int)Math.Floor(lo.Y / depth); j * depth < hi.Y; j++)
             {
                 float offset = stone && (j & 1) != 0 ? length * .5f : 0;
@@ -179,6 +183,18 @@ static class Paving
             float height = Math.Min(clearance, stone ? .64f + .18f * tone : .62f);
             float edge = stone ? 1.1f : .70f;
             float seam = stone ? .55f : .4f;
+            if (basalt)
+            {
+                color = new Vector3(.355f, .366f, .385f) + tone * new Vector3(.101f, .085f, .07f);
+                edge = 1.35f;
+                seam = .65f;
+            }
+            if (porcelain)
+            {
+                color = new Vector3(.71f, .752f, .777f) + new Vector3(tone * .036f);
+                edge = .92f;
+                seam = .48f;
+            }
             float x = lo.X + seam, y = lo.Y + seam, w = hi.X - seam, h = hi.Y - seam;
             float l = x + edge, t = y + edge, b = h - edge, m = w - edge;
             Vector3 a0 = new(x, y, .11f), a1 = new(w, y, .11f), a2 = new(w, h, .11f), a3 = new(x, h, .11f);
@@ -187,7 +203,42 @@ static class Paving
             Quad(p, q, r, a1, a2, c2, c1, color * .84f);
             Quad(p, q, r, a2, a3, c3, c2, color * .81f);
             Quad(p, q, r, a3, a0, c0, c3, color * 1.04f);
-            if (tread)
+            if (basalt || porcelain)
+            {
+                var inlay = basalt ? new Vector3(.74f, .434f, .244f) : new Vector3(.19f, .38f, .674f);
+                if (tread)
+                {
+                    // A honed nose wraps down into a shallow metal grip channel.
+                    // All offsets descend from the sightline-limited tread plane.
+                    void Strip(float width, float depth, Vector3 tint)
+                    {
+                        var d0 = new Vector3(l, c0.Y + width, height - depth);
+                        var d1 = new Vector3(m, d0.Y, d0.Z);
+                        Quad(p, q, r, c0, c1, d1, d0, tint);
+                        c0 = d0;
+                        c1 = d1;
+                    }
+                    float dip = Math.Min(.22f, height - .13f);
+                    Strip(1.22f, 0, color * 1.18f);
+                    Strip(.37f, dip, color * .52f);
+                    Strip(1.04f, dip, inlay);
+                    Strip(.37f, 0, color * .84f);
+                }
+                else if ((i + 2 * j) % 4 == 0)
+                {
+                    // A clipped metal key marks one joint in four. Its phase
+                    // survives source face splits because i and j are world cells.
+                    var left = c0 + new Vector3(0, 2.3f, 0);
+                    var right = c1 + new Vector3(0, 2.3f, 0);
+                    var toe = c0 + new Vector3(basalt ? 16 : 27, 0, 0);
+                    var heel = toe + new Vector3(-2.3f, 2.3f, 0);
+                    Quad(p, q, r, c0, toe, heel, left, Vector3.Lerp(color, inlay, .74f));
+                    Quad(p, q, r, toe, c1, right, heel, color);
+                    c0 = left;
+                    c1 = right;
+                }
+            }
+            else if (tread)
             {
                 // Continuous honed lip and a single narrow traction cut. All
                 // subdivisions are in-plane to avoid overlapping coplanar decals.

@@ -151,6 +151,7 @@ public sealed partial class DecorRenderer : Node3D
     private DirectionalLight3D? _targetSun;
     private SavedEnvironmentState? _savedEnv;
     private SavedSunState? _savedSun;
+    private uint? _sceneSunLayers;
     private bool _atmosphereApplied;
     public bool ControlsSceneLighting => _atmosphereApplied && !_lightingConfig.PreserveOriginalMapLights;
     private bool _solidDiagnosticBuilt;
@@ -257,8 +258,12 @@ public sealed partial class DecorRenderer : Node3D
             return;
         }
 
+        if (Enhanced || MapLighting.Read(doc).Path == LightingPath.Enhanced)
+            RestoreAtmosphere();
         ClearGeneratedNodesOnly();
 
+        // Standalone review scenes skip Main's registration of dp_framebuffer.
+        WorldTint.EnsureRegistered();
         _solution = solution;
         _document = doc;
         _mapLighting = MapLighting.Read(doc);
@@ -958,6 +963,19 @@ public sealed partial class DecorRenderer : Node3D
     private void BuildDynamicPreviewLights(DecorLightingPreviewConfig config)
     {
         IReadOnlyList<DecorPreviewLight> previewLights = config.DynamicPreviewLights;
+        // NativeColour and r_shadows own the scene's Sun. They can hide or reorient
+        // it after level load. The theme needs a stable light in its own compare group.
+        bool directSun = Enhanced && config.HasSun && !config.PreserveOriginalMapLights && _mapLighting.Shadows > 0;
+        if (directSun)
+        {
+            var sun = new DirectionalLight3D
+            {
+                Name = "DecorSun",
+                LightCullMask = EditorLighting.WorldLayerMask,
+            };
+            _lightsRoot!.AddChild(sun);
+            ConfigureSun(sun, config);
+        }
         for (int i = 0; i < previewLights.Count; i++)
         {
             DecorPreviewLight pl = previewLights[i];
@@ -978,6 +996,24 @@ public sealed partial class DecorRenderer : Node3D
                 DistanceFadeLength = 1200f,
             };
             _lightsRoot!.AddChild(omni);
+        }
+        if (Enhanced)
+            GD.Print($"[MapLighting] {previewLights.Count} live theme lights, " +
+                $"{Math.Min(previewLights.Count, _mapLighting.Shadows)} local shadow maps, shadowed sun={directSun}");
+    }
+
+    private static void ConfigureSun(DirectionalLight3D sun, DecorLightingPreviewConfig config)
+    {
+        sun.LightColor = new Color(config.SunColorRgb.X, config.SunColorRgb.Y, config.SunColorRgb.Z).Lerp(Colors.White, 0.22f);
+        sun.LightEnergy = config.SunEnergy * .57f;
+        sun.ShadowEnabled = true;
+        sun.DirectionalShadowMaxDistance = MathF.Max(2048, sun.DirectionalShadowMaxDistance);
+        var travel = new Vector3(config.SunTravelDirectionGodot.X, config.SunTravelDirectionGodot.Y,
+            config.SunTravelDirectionGodot.Z).Normalized();
+        if (travel.LengthSquared() > 1e-4f)
+        {
+            Vector3 up = Mathf.Abs(travel.Y) > 0.99f ? Vector3.Right : Vector3.Up;
+            sun.LookAtFromPosition(sun.Position, sun.Position + travel, up);
         }
     }
 
@@ -1148,32 +1184,18 @@ public sealed partial class DecorRenderer : Node3D
             }
         }
 
-        if (_targetSun is not null && GodotObject.IsInstanceValid(_targetSun))
+        if (_targetSun is not null && GodotObject.IsInstanceValid(_targetSun) && !config.PreserveOriginalMapLights)
         {
-            if (!_savedSun.HasValue || !ReferenceEquals(_savedSun.Value.Sun, _targetSun))
-                _savedSun = new SavedSunState(_targetSun);
-
-            if (!config.PreserveOriginalMapLights)
+            if (Enhanced)
             {
+                _sceneSunLayers ??= _targetSun.LightCullMask;
+                _targetSun.LightCullMask &= ~EditorLighting.WorldLayerMask;
+            }
+            else
+            {
+                _savedSun ??= new SavedSunState(_targetSun);
                 _targetSun.Visible = config.HasSun && !ReferenceBake;
-                if (config.HasSun)
-                {
-                    _targetSun.LightColor = new Color(config.SunColorRgb.X, config.SunColorRgb.Y, config.SunColorRgb.Z).Lerp(Colors.White, 0.22f);
-                    // Never let an unshadowed sun shine through roofs.
-                    _targetSun.LightEnergy = Enhanced && _mapLighting.Shadows == 0 ? 0 : config.SunEnergy * .57f;
-                    _targetSun.ShadowEnabled = !Enhanced || _mapLighting.Shadows > 0;
-                    _targetSun.DirectionalShadowMaxDistance = MathF.Max(2048, _targetSun.DirectionalShadowMaxDistance);
-
-                    Vector3 travel = new Vector3(
-                        config.SunTravelDirectionGodot.X,
-                        config.SunTravelDirectionGodot.Y,
-                        config.SunTravelDirectionGodot.Z).Normalized();
-                    if (travel.LengthSquared() > 1e-4f)
-                    {
-                        Vector3 up = Mathf.Abs(travel.Y) > 0.99f ? Vector3.Right : Vector3.Up;
-                        _targetSun.LookAtFromPosition(_targetSun.Position, _targetSun.Position + travel, up);
-                    }
-                }
+                if (_targetSun.Visible) ConfigureSun(_targetSun, config);
             }
         }
 
@@ -1182,6 +1204,9 @@ public sealed partial class DecorRenderer : Node3D
 
     private void RestoreAtmosphere()
     {
+        if (_sceneSunLayers is { } mask && _targetSun is not null && GodotObject.IsInstanceValid(_targetSun))
+            _targetSun.LightCullMask = mask;
+        _sceneSunLayers = null;
         if (!_atmosphereApplied && !_savedEnv.HasValue && !_savedSun.HasValue)
             return;
 

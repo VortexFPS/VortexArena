@@ -466,11 +466,24 @@ public static class EditorDecorShader
     //  GDShader Source Generation
     // =============================================================================================
 
+    // The authored theme's mask and material response are linear in Forward+.
+    // Convert only when the game uses its display-valued 3D buffer. Do not change
+    // the whole environment's colour correction (shared with sky, effects and models).
+    private const string LitOutput = @"
+    if (decor_map_lighting && overlay_mode == 0 && dp_framebuffer > 0.5 && !OUTPUT_IS_SRGB) {
+        ALBEDO = dp_display(ALBEDO);
+        glow = dp_display(glow);
+    }
+    EMISSION = glow + diag_emission;
+}
+";
+
     public static string LitCode =>
         "// Vortex Arena D1 colour-graded multi-layer decoration shader (real-time lit). Generated in C#.\n"
         + "shader_type spatial;\n"
         + "render_mode cull_back, depth_draw_opaque;\n"
         + CommonUniforms
+        + Client.DisplayFramebuffer.ShaderFunctions
         + CommonFunctions
         + StandardVertexStage
         + "\nvoid fragment() {\n"
@@ -498,15 +511,14 @@ public static class EditorDecorShader
         glow += final_albedo * irradiance + reflected * sky_fill * decor_bounce * indirect + layer_glow;
         if (vertex_tint && UV2.y < -0.5) glow += COLOR.rgb * (0.9 + UV2.x * 0.58);
     }
-    EMISSION = glow + diag_emission;
-}
-";
+" + LitOutput;
 
     public static string DoubleSidedLitCode =>
         "// Vortex Arena D1 colour-graded multi-layer decoration shader (double-sided lit foliage/banners). Generated in C#.\n"
         + "shader_type spatial;\n"
         + "render_mode cull_disabled, depth_draw_opaque;\n"
         + CommonUniforms
+        + Client.DisplayFramebuffer.ShaderFunctions
         + CommonFunctions
         + StandardVertexStage
         + "\nvoid fragment() {\n"
@@ -544,9 +556,7 @@ public static class EditorDecorShader
         glow = final_albedo * (irradiance + decor_bounce * occlusion * 0.12);
         SPECULAR = 0.16;
     }
-    EMISSION = glow + diag_emission;
-}
-";
+" + LitOutput;
 
     public static string TranslucentGlassCode =>
         "// Vortex Arena D17 colour-graded translucent stained-glass decoration shader. Generated in C#.\n"

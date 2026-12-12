@@ -43,9 +43,12 @@ for `textures/map_space-elevator/hangwires`). On Linux,
 with the shared machine's client slot free, run from the project root in Bash.
 Each invocation starts one Godot process on a private X display. Keep the same disposable
 profile for the editor check. Never use a real player profile here.
-For a full OpenGL Compatibility match on Linux, switch to the Safe render thread
-first (`./vx build --no-render-thread`) because Godot 4.6.3's experimental separate
-render thread (`driver/threads/thread_model=2`) aborts during Compatibility loading.
+For a full OpenGL Compatibility match, `./vx run` automatically passes
+`--render-thread safe` (`thread_model=1`) whenever `--rendering-method gl_compatibility`
+or `--rendering-driver opengl3*` is requested. When invoking Godot directly outside
+`./vx run`, pass `--render-thread safe` (or run `./vx build --no-render-thread`)
+because Godot 4.6.3's experimental separate render thread (`driver/threads/thread_model=2`)
+aborts during Compatibility loading.
 
 ```bash
 dotnet build VortexArena.csproj -c Debug

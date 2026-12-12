@@ -164,8 +164,11 @@ resize, particles, and `CommandQueueMT` contention with background loading
   `project_settings.cpp:749-750`, `main.cpp:1637-1640` and `main.cpp:2056`.)
 - `override.cfg` is gitignored, so the workaround can't ride along in an unrelated commit.
 
-**A player** hitting the same bug doesn't need vx: drop a file called `override.cfg` next to the game
-executable containing `[rendering]` and `driver/threads/thread_model=1`, on their own two lines.
+**A player** hitting the same bug doesn't need vx: pass `--render-thread safe` on the command line, or drop a
+file called `override.cfg` next to the game executable containing `[rendering]` and
+`driver/threads/thread_model=1`, on their own two lines. `./vx run` automatically passes `--render-thread safe`
+whenever `--rendering-method gl_compatibility` or `--rendering-driver opengl3*` is requested (without writing a
+sticky `override.cfg`), because Godot 4.6.3's separate render thread aborts during OpenGL Compatibility loading.
 
 ---
 

@@ -771,6 +771,76 @@ public static class VmapBuildCache
         WriteFileAtomic(cacheDir, BakedFileName, finalBytes);
     }
 
+    /// <summary>
+    /// Atomically update a single named blob inside <c>&lt;cacheDir&gt;/baked.vcache</c> for
+    /// <paramref name="docHash"/> while preserving every other valid blob already stored for that exact
+    /// document hash (for example writing <c>"occluders"</c> without clobbering <c>"lightmaps"</c> or
+    /// <c>"decor"</c>).
+    /// </summary>
+    public static VmapBakedCache SaveOrUpdateBakedBlob(
+        string cacheDir,
+        string docHash,
+        string blobName,
+        byte[] blobData,
+        int blobVersion = 1,
+        string? recipeHash = null)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(cacheDir);
+        ArgumentException.ThrowIfNullOrEmpty(docHash);
+        ArgumentException.ThrowIfNullOrEmpty(blobName);
+        ArgumentNullException.ThrowIfNull(blobData);
+
+        var updates = new Dictionary<string, (byte[] Data, int Version)>(1, StringComparer.Ordinal)
+        {
+            [blobName] = (blobData, blobVersion),
+        };
+        return SaveOrUpdateBakedBlobs(cacheDir, docHash, updates, recipeHash);
+    }
+
+    /// <summary>
+    /// Atomically merge one or more named blobs into <c>&lt;cacheDir&gt;/baked.vcache</c> for
+    /// <paramref name="docHash"/>, preserving any other sibling blobs already stored for that hash.
+    /// </summary>
+    public static VmapBakedCache SaveOrUpdateBakedBlobs(
+        string cacheDir,
+        string docHash,
+        IReadOnlyDictionary<string, (byte[] Data, int Version)> updates,
+        string? recipeHash = null)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(cacheDir);
+        ArgumentException.ThrowIfNullOrEmpty(docHash);
+        ArgumentNullException.ThrowIfNull(updates);
+
+        TryLoadBaked(cacheDir, docHash, expectedRecipeHash: null, out VmapBakedCache? existing, out _);
+
+        var merged = new VmapBakedCache
+        {
+            FormatVersion = BakedFormatVersion,
+            DocumentHash = docHash,
+            RecipeHash = recipeHash ?? existing?.RecipeHash ?? string.Empty,
+        };
+
+        if (existing is not null)
+        {
+            foreach (KeyValuePair<string, byte[]> kv in existing.Blobs)
+            {
+                merged.Blobs[kv.Key] = kv.Value;
+                merged.BlobVersions[kv.Key] = existing.GetBlobVersion(kv.Key);
+            }
+        }
+
+        foreach (KeyValuePair<string, (byte[] Data, int Version)> kv in updates)
+        {
+            if (string.IsNullOrEmpty(kv.Key))
+                continue;
+            merged.Blobs[kv.Key] = kv.Value.Data ?? Array.Empty<byte>();
+            merged.BlobVersions[kv.Key] = kv.Value.Version;
+        }
+
+        SaveBaked(cacheDir, docHash, merged);
+        return merged;
+    }
+
     // =============================================================================================
     //  Baked Occluder Blob Codec (Quake-space triangle mesh for Godot ArrayOccluder3D)
     // =============================================================================================

@@ -720,7 +720,7 @@ public static class MenuSkin
         _theme = null;
         _skin = null;
         _valuesLoaded = false;
-        _font = _fontBold = _fontTitle = _fontRawBold = null;
+        _font = _fontBold = _fontTitle = _fontRawBody = _fontRawBold = _fontRawMono = null;
         _texCache.Clear();
     }
 
@@ -859,11 +859,19 @@ public static class MenuSkin
         }
     }
 
+    /// <summary>Xolonium regular as a plain scalable vector font (for crisp arbitrary pixel sizes in the editor HUD).</summary>
+    public static FontFile? RawBodyFont => _fontRawBody ??= RawFont(bold: false);
+
     /// <summary>Xolonium bold as a plain scalable font, for text that is not Xonotic menu text and is drawn at
-    /// sizes no font map exists for (the fallback "XONOTIC" wordmark).</summary>
+    /// sizes no font map exists for (the fallback "XONOTIC" wordmark and the editor HUD).</summary>
     public static FontFile? RawBoldFont => _fontRawBold ??= RawFont(bold: true);
 
-    private static FontFile? _fontTitle, _fontRawBold;
+    /// <summary>DejaVu Sans Mono as a plain scalable vector monospace font (numeric readouts, cvars, commands).</summary>
+    public static FontFile? RawMonoFont => _fontRawMono ??= LoadRawFontPaths(
+        "fonts/DejaVuSansMono.ttf",
+        "fonts/dejavusansmono.ttf");
+
+    private static FontFile? _fontTitle, _fontRawBody, _fontRawBold, _fontRawMono;
 
     /// <summary>gl_draw.c DrawQ_GetTextColor: "colour * r_textcontrast + r_textbrightness" on every text colour
     /// (0.8 and 0.2 in Xonotic), alpha untouched.</summary>
@@ -876,14 +884,17 @@ public static class MenuSkin
     }
 
     private static FontFile? RawFont(bool bold)
+        => LoadRawFontPaths(bold
+            ? new[] { "fonts/xolonium-bold.otf", "fonts/xolonium-regular.otf" }
+            : new[] { "fonts/xolonium-regular.otf", "fonts/xolonium-bold.otf" });
+
+    private static FontFile? LoadRawFontPaths(params string[] paths)
     {
         VirtualFileSystem? vfs = MenuState.Vfs;
         if (vfs == null)
             return null;
 
-        foreach (string path in bold
-                     ? new[] { "fonts/xolonium-bold.otf", "fonts/xolonium-regular.otf" }
-                     : new[] { "fonts/xolonium-regular.otf", "fonts/xolonium-bold.otf" })
+        foreach (string path in paths)
         {
             try
             {

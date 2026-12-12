@@ -16,7 +16,7 @@ namespace VortexArena.Game.Editor.Radiant;
 /// </summary>
 public sealed partial class EditorRadiantStatusBar : EditorHudPanel
 {
-    public const float BaseHeight = 28f;
+    public const float BaseHeight = 30f;
 
     private readonly bool _initialized;
     private readonly HBoxContainer _row;
@@ -208,14 +208,17 @@ public sealed partial class EditorRadiantStatusBar : EditorHudPanel
 
         float s = HudScale;
         AddThemeStyleboxOverride(EditorHudStyle.PropPanel, EditorHudStyle.MakeDockedBarBox(topEdge: false, s));
-        SetBodyPadding(EditorHudStyle.Px(8, s), EditorHudStyle.Px(3, s));
+        SetBodyPadding(EditorHudStyle.Px(12, s), EditorHudStyle.Px(2, s));
         CustomMinimumSize = new Vector2(0f, EditorHudStyle.Px(BaseHeight, s));
 
-        _row.AddThemeConstantOverride(EditorHudStyle.PropSeparation, EditorHudStyle.Px(6, s));
+        _row.AddThemeConstantOverride(EditorHudStyle.PropSeparation, EditorHudStyle.Px(10, s));
         _messageIcon.IconSize = EditorHudStyle.Px(14, s);
         _messageLabel.AddThemeFontSizeOverride(EditorHudStyle.PropFontSize, EditorHudStyle.Px(EditorHudStyle.BaseCaptionFontSize, s));
         _divider.CustomMinimumSize = new Vector2(1f, EditorHudStyle.Px(14, s));
 
+        _selectionChip.Flat = true;
+        _gridChip.Flat = true;
+        _presetChip.Flat = true;
         _selectionChip.HudScale = s;
         _gridChip.HudScale = s;
         _presetChip.HudScale = s;

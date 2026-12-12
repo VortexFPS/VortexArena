@@ -22,7 +22,7 @@ namespace VortexArena.Game.Editor.Hud;
 public sealed partial class EditorInspectorPanel : EditorHudPanel
 {
     public const float BaseWidthPx = 256f;
-    public const float TopOffsetPx = 92f;
+    public const float TopOffsetPx = 104f;
     public const float RightMarginPx = 10f;
 
     private const string SegStructural = "structural";

@@ -2559,10 +2559,16 @@ public sealed partial class NetGame : Node3D
         AddChild(_mapRoot);
         AttachVmapRuntimeDecoration(_vmapDoc, baked, cacheDir);
 
-        if (_mapRoot.GetNodeOrNull<OccluderInstance3D>(Vmap.VmapMapBuilder.BakedOccluderNodeName) is not null
+        if (_mapRoot.GetNodeOrNull<OccluderInstance3D>(Vmap.VmapMapBuilder.BakedOccluderNodeName) is { } bakedOccluder
             && GetViewport() is { } vp)
         {
-            vp.UseOcclusionCulling = true;
+            Menu.MenuState.Cvars?.Register("r_vmap_occlusion_cull", "1");
+            bool allowOcc = Menu.MenuState.Cvars is not { } cv
+                || cv.GetFloat("r_vmap_occlusion_cull") != 0f;
+            bakedOccluder.Visible = allowOcc;
+            vp.UseOcclusionCulling = allowOcc;
+            VortexArena.Common.Diagnostics.Log.Info(
+                $"[VmapMapBuilder] '{_map}' occlusion culling {(allowOcc ? "ENABLED" : "DISABLED (r_vmap_occlusion_cull 0)")}");
         }
 
         _render.Pvs = null;
@@ -7496,7 +7502,10 @@ public sealed partial class NetGame : Node3D
         // suppressed. Re-enable NetHud's lightweight one here — on the PER-FRAME path, because the player-setup
         // path only runs when the local player REFERENCE changes and would never re-evaluate this.
         if (_hud is not null && GodotObject.IsInstanceValid(_hud) && IsEditorGametype)
+        {
             _hud.SuppressCrosshairAndHealth = !IsEditorFreeFly && LocalServerPlayer is not null;
+            _hud.SuppressHealth = IsEditorFreeFly;
+        }
 
         // Ortho panning on the movement axes. The ortho view owns the cursor, so flying is suspended and those
         // keys are free; this is also far more reliable than depending on the middle mouse button arriving.
@@ -7604,8 +7613,9 @@ public sealed partial class NetGame : Node3D
                 editorDialog.Close();
         }
 
-        // Suppress match-only HUD panels (standings, spectator join prompt) while inside an editor session.
+        // Suppress match-only HUD panels (standings, spectator join prompt, match clock) while inside an editor session.
         Hud.HudPanel.EditorSession = IsEditorGametype;
+        Hud.HudPanel.EditorFreeFly = IsEditorFreeFly;
 
         // The cvar is the same switch key 0 flips, so a scripted capture and a keypress cannot disagree.
         if (IsEditorGametype && Menu.MenuState.Cvars is { } bc3)
@@ -10252,6 +10262,7 @@ public sealed partial class NetGame : Node3D
             Menu.MenuState.Interp?.RegisterCommand("editor_gametype", CmdEditorGametype);
             Menu.MenuState.Interp?.RegisterCommand("editor_rebake", CmdEditorRebake);
             Menu.MenuState.Interp?.RegisterCommand("editor_bake_atlas", CmdEditorBakeAtlas);
+            Menu.MenuState.Interp?.RegisterCommand("editor_bake_occluders", CmdEditorBakeOccluders);
             RegisterEditorCommands();
         }
         catch (Exception ex)
@@ -10739,6 +10750,89 @@ public sealed partial class NetGame : Node3D
         _editorMapVersion = -1;
         VortexArena.Common.Diagnostics.Log.Info(
             $"editor_bake_atlas: baking per-face lightmap + deluxemap atlas at {luxelSize:0.#}u luxels...");
+    }
+
+    /// <summary>
+    /// <c>editor_bake_occluders [min_area]</c> (backlog P4): extract conservative opaque static occluder
+    /// geometry from worldspawn brushes, opaque patches, and opaque blocks, then persist it into P6
+    /// <c>baked.vcache</c> under <see cref="VmapBakedCache.OccludersBlob"/> without clobbering sibling blobs
+    /// (<c>"lightmaps"</c>, <c>"decor"</c>).
+    /// </summary>
+    private void CmdEditorBakeOccluders(IReadOnlyList<string> args)
+    {
+        if (_editor is not { Active: true, Document: { } doc })
+        {
+            VortexArena.Common.Diagnostics.Log.Warn("editor_bake_occluders: no editing session");
+            return;
+        }
+
+        float minArea = VmapOccluderBakeOptions.DefaultMinTriangleArea;
+        if (args.Count >= 2
+            && float.TryParse(args[1], System.Globalization.NumberStyles.Float,
+                System.Globalization.CultureInfo.InvariantCulture, out float parsed)
+            && float.IsFinite(parsed)
+            && parsed >= 0f)
+        {
+            minArea = parsed;
+        }
+
+        string mapName = !string.IsNullOrEmpty(_map)
+            ? _map
+            : (!string.IsNullOrWhiteSpace(doc.Manifest.Name) ? doc.Manifest.Name : "untitled");
+        string cacheDir = _resolvedVmap.IsFileSystemPath && !string.IsNullOrEmpty(_resolvedVmap.Path)
+            ? VmapBuildCache.CacheDirFor(_resolvedVmap.Path)
+            : VmapBuildCache.CacheDirFor(System.IO.Path.Combine(
+                Vmap.VmapService.EditorOutputDirectory(),
+                mapName + VmapPackage.Extension));
+
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        string docHash = VmapBuildCache.ComputeDocumentHash(doc);
+        var bakeOptions = new VmapOccluderBakeOptions
+        {
+            MinTriangleArea = minArea,
+            IsOpaqueMaterial = _assets?.Assets is { } assets
+                ? mat => Vmap.VmapMapBuilder.IsOpaqueOccluderMaterial(assets, mat)
+                : null,
+        };
+
+        try
+        {
+            VmapOccluderBakeResult result = VmapOccluderBaker.BakeAndSave(doc, cacheDir, docHash, bakeOptions);
+            sw.Stop();
+
+            if (result.IsEmpty)
+            {
+                VortexArena.Common.Diagnostics.Log.Warn(
+                    $"editor_bake_occluders: '{mapName}' produced 0 occluder triangles (no opaque worldspawn geometry found)");
+                _editorHudShell?.ShowStatusToast(
+                    "No opaque worldspawn geometry to bake occluders",
+                    Editor.Hud.EditorTone.Warn,
+                    3.5,
+                    EditorIconId.StatusWarning);
+                return;
+            }
+
+            string bakedPath = VmapBuildCache.BakedPath(cacheDir);
+            VortexArena.Common.Diagnostics.Log.Info(
+                $"editor_bake_occluders: baked {result.VertexCount} verts / {result.TriangleCount} tris " +
+                $"({result.SourceBrushCount} brushes, {result.SourcePatchCount} patches, {result.SourceBlockChunkCount} block chunks; " +
+                $"welded {result.WeldedVertexCount}, dropped {result.DroppedSliverCount} slivers) " +
+                $"in {sw.Elapsed.TotalMilliseconds:F1} ms -> {bakedPath}");
+            _editorHudShell?.ShowStatusToast(
+                $"Baked occluders ({result.TriangleCount} tris)",
+                Editor.Hud.EditorTone.Good,
+                3.0,
+                EditorIconId.StatusOk);
+        }
+        catch (Exception ex)
+        {
+            VortexArena.Common.Diagnostics.Log.Warn($"editor_bake_occluders: {ex.Message}");
+            _editorHudShell?.ShowStatusToast(
+                $"Occluder bake failed: {ex.Message}",
+                Editor.Hud.EditorTone.Bad,
+                4.0,
+                EditorIconId.StatusError);
+        }
     }
 
     private static Dictionary<(int BrushId, int FaceIndex), Color> CollectChartAlbedos(

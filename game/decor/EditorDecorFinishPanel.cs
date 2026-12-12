@@ -25,7 +25,7 @@ namespace VortexArena.Game.Decor;
 /// </summary>
 public sealed partial class EditorDecorFinishPanel : Control
 {
-    public const float TopOffsetPx = 86f;
+    public const float TopOffsetPx = 102f;
     public const float BottomMarginPx = EditorStatusBar.BaseHeight + 12f;
     public const float SideMarginPx = 10f;
     public const float PanelWidthPx = 360f;
@@ -267,7 +267,7 @@ public sealed partial class EditorDecorFinishPanel : Control
         _playtestBtn = new EditorHudButton("Open Playtest", EditorIconId.WorkspacePlay, keyHint: "F9", compact: false, scale: _hudScale)
         {
             Name = "OpenPlaytestButton",
-            IsActive = true,
+            Role = EditorButtonRole.Primary,
             SizeFlagsHorizontal = SizeFlags.ExpandFill,
             TooltipText = "Drop into live gameplay on the decorated map (F9)",
         };

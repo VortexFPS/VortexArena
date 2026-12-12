@@ -144,7 +144,6 @@ public sealed partial class DecorRenderer : Node3D
     private DecorMeshBatchResult _batchResult = DecorMeshBatchResult.Empty;
     private MapLighting _mapLighting;
     private bool Enhanced => _mapLighting.Path == LightingPath.Enhanced;
-    private bool ReferenceBake => _mapLighting.Path == LightingPath.Q3Map2;
     private DecorLightingPreviewConfig _lightingConfig = DecorLightingPreviewConfig.Empty;
 
     private Godot.Environment? _targetEnv;
@@ -252,7 +251,7 @@ public sealed partial class DecorRenderer : Node3D
         else
             TryAutoDiscoverAtmosphere();
 
-        if (solution is null)
+        if (solution is null || MapLighting.Read(doc).Path == LightingPath.Q3Map2)
         {
             Clear();
             return;
@@ -267,7 +266,7 @@ public sealed partial class DecorRenderer : Node3D
         _solution = solution;
         _document = doc;
         _mapLighting = MapLighting.Read(doc);
-        if (_mapLighting.Path != LightingPath.Legacy)
+        if (Enhanced)
             maxDynamicPreviewLights = keepCustomLights ? 0 : Math.Min(maxDynamicPreviewLights, _mapLighting.Lights);
         _assets = assets;
         _lightingConfig = DecorLightingPreviewConfig.Build(
@@ -810,9 +809,9 @@ public sealed partial class DecorRenderer : Node3D
 
     private void SetIndirectLight(ShaderMaterial mat)
     {
-        if (_mapLighting.Path != LightingPath.Legacy)
+        if (Enhanced)
             mat.SetShaderParameter(EditorDecorShader.MapLightingParam, true);
-        if (_lightingConfig.PreserveOriginalMapLights || ReferenceBake) return;
+        if (_lightingConfig.PreserveOriginalMapLights) return;
         // A small diffuse contribution retains the colour of materials in deep alcoves.
         var ambient = _lightingConfig.AmbientColorRgb;
         var tint = new Vector3(ambient.X, ambient.Y, ambient.Z).Lerp(Vector3.One, .76f);
@@ -1194,7 +1193,7 @@ public sealed partial class DecorRenderer : Node3D
             else
             {
                 _savedSun ??= new SavedSunState(_targetSun);
-                _targetSun.Visible = config.HasSun && !ReferenceBake;
+                _targetSun.Visible = config.HasSun;
                 if (_targetSun.Visible) ConfigureSun(_targetSun, config);
             }
         }

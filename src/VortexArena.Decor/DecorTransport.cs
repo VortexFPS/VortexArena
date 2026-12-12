@@ -13,25 +13,23 @@ public sealed partial class DecorMaskFrame
         IReadOnlyList<DecorSolvedLight> lights, DecorFieldSampler fields)
     {
         var settings = MapLighting.Read(doc);
-        if (settings.Path == LightingPath.Legacy)
+        if (settings.Path != LightingPath.Enhanced)
         {
             FinishLighting(surfaces, lights, fields);
             return;
         }
 
-        bool enhanced = settings.Path == LightingPath.Enhanced;
         var config = DecorLightingPreviewConfig.Build(new() { EffectiveVariant = variant, Lights = lights },
             recipe.KeepCustomLights, settings.Lights);
         var live = config.DynamicPreviewLights.Take(settings.Shadows).Select(l => l.LightId).ToHashSet();
         var sources = lights.Where(l => l.SourceKind != DecorLightSourceKind.FairnessFill &&
             l.Intensity > 0 && l.Radius > 1 && !recipe.KeepCustomLights).ToArray();
-        var authored = recipe.KeepCustomLights || !enhanced ? MapEmitter.Read(doc).ToArray() : [];
+        var authored = recipe.KeepCustomLights ? MapEmitter.Read(doc).ToArray() : [];
         var trace = new LightTrace(LightTrace.World(doc).Concat(Props()));
         Vector3 sun = config.SunDirectionToSunQuake;
 
         IEnumerable<LightTrace.Triangle> Props()
         {
-            if (!enhanced) yield break;
             // Structural relief casts live shadows. Trace foreground props and
             // growth here as well to catch near-field contact under diffuse light.
             for (int i = 0; i < pieces.Count; i++)
@@ -61,13 +59,9 @@ public sealed partial class DecorMaskFrame
                 var dir = delta / distance;
                 if (trace.Blocked(p, dir, distance - .1f)) continue;
                 float weight = light.Intensity * Vector3.Dot(normal, dir);
-                if (enhanced)
-                {
-                    float fade = 1 - d2 / radius2;
-                    weight *= fade * fade / (1 + 10 * d2 / radius2);
-                    if (primary && live.Contains(light.LightId)) weight *= .65f;
-                }
-                else weight *= radius2 * 1.1f / (255 * Math.Max(256, d2));
+                float fade = 1 - d2 / radius2;
+                weight *= fade * fade / (1 + 10 * d2 / radius2);
+                if (primary && live.Contains(light.LightId)) weight *= .65f;
                 rgb += light.Color * weight;
             }
             return Vector3.Clamp(rgb, Vector3.Zero, Vector3.One);
@@ -93,7 +87,7 @@ public sealed partial class DecorMaskFrame
             for (int i = 0; i < frame._samples.Length; i++)
             {
                 var (p, normal) = frame._samples[i];
-                p += normal * (enhanced ? .4f : 1);
+                p += normal * .4f;
                 var direct = Direct(p, normal, true);
                 var bounce = DiffuseGather.Sample(trace, p, normal, settings.Rays, reflect, out float visibility);
                 int k = i * 4;

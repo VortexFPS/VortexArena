@@ -5,7 +5,8 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import shutil
+import struct
+import zipfile
 import subprocess
 import tempfile
 
@@ -34,8 +35,27 @@ def room(name):
              box((-128, -144, 0), (128, -128, 192)), box((-128, 128, 0), (128, 144, 192))]
     if name in ('occluded', 'bounce'):
         walls.append(box((-8, -64, 0), (8, 64, 136)))
+    if name == 'curve':
+        # A curved, lightmapped patch with asymmetric UVs and a non-default model grid.
+        walls.append('''{
+patchDef2
+{
+vx/matte
+( 3 3 0 0 0 )
+(
+( ( -56 64 12 0 0 ) ( -56 0 12 0 0.5 ) ( -56 -64 12 0 1 ) )
+( ( 0 64 84 0.5 0 ) ( 0 0 84 0.5 0.5 ) ( 0 -64 84 0.5 1 ) )
+( ( 56 64 12 1 0 ) ( 56 0 12 1 0.5 ) ( 56 -64 12 1 1 ) )
+)
+}
+}''')
+        walls.insert(0, '"gridsize" "32 32 48"')
     light = {'classname': 'light', 'origin': '-64 0 96', 'light': '120'}
     entities = [{'classname': 'info_player_deathmatch', 'origin': '64 0 32'}, light]
+    if name == 'emitter':
+        # No point light. Only the ceiling shader can light the room.
+        walls[1] = walls[1].replace('vx/matte', 'vx/panel')
+        entities.remove(light)
     if name == 'color':
         light.update(_color='0.27 0.55 0.8', _anglescale='0.72')
         entities.append(dict(classname='light', origin='80 48 64', light='80', _color='1 0.25 0.1'))
@@ -48,35 +68,165 @@ def room(name):
     return '\n'.join(lines) + '\n'
 
 
-def bake(args, src, output, bounce):
+def vx(*args):
+    runner = ROOT / ('vx.cmd' if os.name == 'nt' else 'vx')
+    return subprocess.check_output([str(runner), 'light', *map(str, args)], cwd=ROOT, text=True)
+
+
+def compile_map(args, src, output, count, assets=None):
+    opts = ['--base', assets.resolve()] if assets else []
+    return json.loads(vx(src.resolve(), output.resolve(), f'q3map2 {args.spacing}',
+                         '--compiler', args.compiler.resolve(), '--bounce', count, *opts).splitlines()[-1])
+
+
+def lump(bsp, i):
+    start, length = struct.unpack_from('<ii', bsp, 8 + i * 8)
+    if bsp[:4] != b'IBSP' or min(start, length) < 0 or start + length > len(bsp):
+        raise ValueError('Invalid BSP directory')
+    return bsp[start:start + length]
+
+
+def vertex_lighting(bsp):
+    data = lump(bsp, 10)
+    return b''.join(data[i+20:i+28] + data[i+40:i+44] for i in range(0, len(data), 44))
+
+
+def compare(name, reference, output, external=None):
+    # Reference reader is independent of BspReader. Compare EVERY compiled byte
+    # in the lighting-bearing lumps as well as the renderer's de-interleaved data.
     with tempfile.TemporaryDirectory() as tmp:
-        base = Path(tmp)
-        maps = base / 'data/maps'
-        maps.mkdir(parents=True)
-        target = maps / src.name
-        shutil.copyfile(src, target)
-        if args.check:
-            # Constant opaque 50% grey TGA for reproducible radiosity.
-            tex = base / 'data/textures/vx/matte.tga'
-            tex.parent.mkdir(parents=True)
-            tex.write_bytes(bytes([0, 0, 2] + [0] * 9 + [16, 0, 16, 0, 24, 0]) + bytes([128] * 768))
-        common = ['-game', 'xonotic', '-fs_basepath', str(base), '-fs_nohomepath',
-                  '-fs_nomagicpath', '-threads', '1']
-        if args.base:
-            common.extend(['-fs_basepath', str(args.base.resolve())])
-        for stage in [['-bsp', '-meta', '-samplesize', str(args.spacing)], ['-vis'],
-                      ['-light', '-deluxe', '-patchshadows', '-bounce', str(bounce)]]:
-            cmd = [str(args.compiler.resolve()), *stage[:1], *common, *stage[1:], str(target)]
-            run = subprocess.run(cmd, cwd=base, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-            if run.returncode or b'**** leaked ****' in run.stdout.lower():
-                raise RuntimeError(run.stdout.decode(errors='replace')[-3000:])
-        vx = 'vx.cmd' if os.name == 'nt' else 'vx'
-        result = subprocess.check_output([str(ROOT / vx), 'light', str(src.resolve()), str(output.resolve()),
-                                          f'q3map2 {args.spacing}', '--compiled', str(target.with_suffix('.bsp'))],
-                                         cwd=ROOT, text=True)
-        data = json.loads(result.splitlines()[-1])
-        print(json.dumps(data), flush=True)
-        return data
+        saved = Path(tmp) / 'saved'
+        vx('--extract', output, saved)
+        actual = (saved / 'world.bsp').read_bytes()
+
+        def equal(label, ref, encoded):
+            if ref != encoded:
+                raise RuntimeError(f'{name} {label}: {len(ref)} vs {len(encoded)} bytes, '
+                                   f'{sum(a != b for a,b in zip(ref, encoded))} differences in common range')
+
+        for i in range(1, 17):
+            # The entity lump includes compiler command paths. It carries no sampled
+            # lighting. Vertex, surface, triangle, page, grid and PVS bytes must match.
+            equal('lump ' + str(i), lump(reference, i), lump(actual, i))
+        if external is not None:
+            equal('release BSP', reference, actual)
+            equal('external pages', external, (saved / 'pages.rgb').read_bytes())
+        rgb = external if external is not None else lump(reference, 14)
+        grid = lump(reference, 15)
+        vertices = lump(reference, 10)
+        uv_colors = vertex_lighting(reference)
+        if not rgb or not grid or not vertices or len(vertices) % 44 or len(rgb) % 6:
+            raise RuntimeError(f'{name} empty or malformed reference')
+        equal('decoded light and direction pages', rgb, (saved / 'decoded.rgb').read_bytes())
+        equal('decoded vertex UV and colour', uv_colors, (saved / 'vertices.bin').read_bytes())
+        equal('decoded light grid', grid, (saved / 'grid.bin').read_bytes())
+        print(json.dumps(dict(scene=name, source='release' if external is not None else 'fresh q3map2',
+                              faces=len(lump(reference, 13)) // 104, vertices=len(vertices) // 44,
+                              rgbBytes=len(rgb), gridBytes=len(grid), comparedLumps=16, differentBytes=0,
+                              pageSha256=hashlib.sha256(rgb).hexdigest())), flush=True)
+
+
+def check_room(args, name, root):
+    # Independent invocation. The vx bake has a separate directory and a separate
+    # compilation of the source. Neither bake reads the other's BSP.
+    base = root / 'reference'
+    (base / 'data/maps').mkdir(parents=True)
+    tex = base / 'data/textures/vx/matte.tga'
+    tex.parent.mkdir(parents=True)
+    tex.write_bytes(bytes([0, 0, 2] + [0] * 9 + [16, 0, 16, 0, 24, 0]) + bytes([128] * 768))
+    if name == 'emitter':
+        scripts = base / 'data/scripts'
+        scripts.mkdir()
+        (scripts / 'shaderlist.txt').write_text('fixture\n')
+        tex.with_name('panel.tga').write_bytes(tex.read_bytes())
+        (scripts / 'fixture.shader').write_text("""textures/vx/panel
+{
+    q3map_surfacelight 400
+    q3map_lightsubdivide 64
+    {
+        map textures/vx/panel.tga
+    }
+}
+""")
+    target = base / 'data/maps' / (name + '.map')
+    src = root / target.name
+    src.write_text(room(name))
+    target.write_bytes(src.read_bytes())
+    count = 2 if name == 'bounce' else 0
+    output = root / (name + '.vmap')
+    compile_map(args, src, output, count, base)
+    reference = reference_compile(args, base, target, count)
+    if not any(lump(reference, 14)[:128 * 128 * 3]):
+        raise RuntimeError(f'{name} has a black reference lightmap')
+    if name == 'curve':
+        faces = lump(reference, 13)
+        if not any(struct.unpack_from('<i', faces, i+8)[0] == 2 for i in range(0, len(faces), 104)):
+            raise RuntimeError('Compiler lost the test patch')
+    compare(name, reference, output)
+    if name in ('point', 'curve'):
+        text = output.read_text()
+        changed = text.replace('"light" "120"', '"light" "260"')
+        if text == changed:
+            raise RuntimeError('Light edit was not applied')
+        output.write_text(changed)
+        rejected = subprocess.run([str(ROOT / ('vx.cmd' if os.name == 'nt' else 'vx')), 'light',
+                                   '--extract', str(output), str(root / 'stale')], cwd=ROOT, capture_output=True)
+        if not rejected.returncode or b'validation' not in rejected.stdout + rejected.stderr:
+            raise RuntimeError('Stale bake was not rejected for its document hash')
+        rebaked = root / 'edited.vmap'
+        compile_map(args, output, rebaked, count, base)
+        exported = target.with_name('edited.map')
+        vx('--export-map', output, exported)
+        edited = reference_compile(args, base, exported, count)
+        if lump(edited, 14) == lump(reference, 14):
+            raise RuntimeError('Edited light kept stale pages')
+        if len(lump(edited, 13)) != len(lump(reference, 13)):
+            raise RuntimeError('Re-export changed face count')
+        # Also edit the original classic map independently. A bug in the brush
+        # exporter must not pass just because both compilers saw the same mistake.
+        direct = target.with_name('direct.map')
+        direct.write_text(src.read_text().replace('"light" "120"', '"light" "260"'))
+        direct_edit = reference_compile(args, base, direct, count)
+        for i in (13, 14, 15):
+            if lump(direct_edit, i) != lump(edited, i):
+                raise RuntimeError(f'{name} changed compiler lighting on source round trip (lump {i})')
+        if vertex_lighting(direct_edit) != vertex_lighting(edited):
+            raise RuntimeError(f'{name} changed vertex lighting on source round trip')
+        compare(name + '-edited', edited, rebaked)
+
+
+def reference_compile(args, base, target, count):
+    for stage in [['-bsp', '-meta', '-samplesize', '8'], ['-vis'],
+                  ['-light', '-deluxe', '-patchshadows', '-bounce', str(count)]]:
+        cmd = [str(args.compiler.resolve()), stage[0], '-game', 'xonotic', '-fs_basepath', str(base),
+               '-fs_nohomepath', '-fs_nomagicpath', '-threads', '1', *stage[1:], str(target)]
+        run = subprocess.run(cmd, cwd=base, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        if run.returncode or b'**** leaked ****' in run.stdout.lower():
+            raise RuntimeError(run.stdout.decode(errors='replace')[-3000:])
+    return target.with_suffix('.bsp').read_bytes()
+
+
+def check_pack(name, root):
+    pack = ROOT / 'data/maps' / (name + '.pk3')
+    digest = json.loads((ROOT / 'data/maps.lock.json').read_text())['packs'][name]['sha256']
+    if hashlib.sha256(pack.read_bytes()).hexdigest() != digest:
+        raise RuntimeError(f'{name} pack hash mismatch')
+    with zipfile.ZipFile(pack) as archive:
+        bsp = root / (name + '.bsp')
+        bsp.write_bytes(archive.read('maps/' + bsp.name))
+        names = sorted(p for p in archive.namelist() if p.startswith(f'maps/{name}/lm_') and p.endswith('.png'))
+        if not names or names != [f'maps/{name}/lm_{i:04d}.png' for i in range(len(names))]:
+            raise RuntimeError('Non-contiguous external lightmaps')
+        images = []
+        for filename in names:
+            path = root / Path(filename).name
+            path.write_bytes(archive.read(filename))
+            images.append(path)
+    rgb = root / 'pages.rgb'
+    subprocess.run(['convert', *images, '-depth', '8', 'rgb:' + str(rgb)], check=True)
+    out = root / (name + '.vmap')
+    vx(bsp, out, 'q3map2', '--deluxe-rgb', rgb)
+    compare(name, bsp.read_bytes(), out, rgb.read_bytes())
 
 
 def main():
@@ -85,34 +235,27 @@ def main():
     parser.add_argument('source', type=Path, nargs='?')
     parser.add_argument('output', type=Path, nargs='?')
     parser.add_argument('--check', action='store_true')
+    parser.add_argument('--check-packs', action='store_true')
     parser.add_argument('--base', type=Path, help='game root containing data/ with shaders and textures')
     parser.add_argument('--spacing', type=int, default=8, choices=range(4, 129), metavar='4..128')
     parser.add_argument('--bounce', type=int, default=2, choices=range(9))
     args = parser.parse_args()
-    print('q3map2 SHA-256', hashlib.sha256(args.compiler.read_bytes()).hexdigest(), flush=True)
-    if not args.check:
-        if not args.source or args.source.suffix != '.map' or not args.output:
-            parser.error('expected source.map output.vmap')
-        bake(args, args.source, args.output, args.bounce)
+    print(json.dumps(dict(compilerSha256=hashlib.sha256(args.compiler.read_bytes()).hexdigest())), flush=True)
+    if not (args.check or args.check_packs):
+        if not args.source or not args.output:
+            parser.error('expected source.map or source.vmap and a separate output.vmap')
+        print(json.dumps(compile_map(args, args.source, args.output, args.bounce, args.base)))
         return
-    if args.base or args.spacing != 8:
+    if args.base or args.spacing != 8 or args.source or args.output:
         parser.error('controlled fixtures require isolated assets and spacing 8')
-    with tempfile.TemporaryDirectory() as tmp:
-        # Limits are in 8-bit sRGB levels, over every matching RGB channel.
-        # Keep the independent solver honest as well as checking reprojection.
-        limits = {'point': (0.01, 1), 'color': (0.01, 1), 'spot': (0.06, 14),
-                  'occluded': (0.25, 100), 'bounce': (15.0, 110)}
-        for name, (mean, peak) in limits.items():
-            src = Path(tmp) / (name + '.map')
-            src.write_text(room(name))
-            data = bake(args, src, src.with_suffix('.vmap'), 2 if name == 'bounce' else 0)
-            stats = data['comparison']
-            if stats['nativeMAE'] > mean or stats['nativeMax'] > peak:
-                raise RuntimeError(f'{name} exceeded native deviation limits')
-            expected = 6302 if name in ('occluded', 'bounce') else 5478
-            if (data['compiledLuxels'] != expected or stats['samples'] != 3 * expected
-                    or stats['storedMax'] > 1 or stats['storedMAE'] > 0.13):
-                raise RuntimeError('Insufficient coverage or excessive atlas error')
+    if args.check:
+        for name in ('point', 'color', 'spot', 'occluded', 'bounce', 'curve', 'emitter'):
+            with tempfile.TemporaryDirectory() as tmp:
+                check_room(args, name, Path(tmp))
+    if args.check_packs:
+        for name in ('runningman', 'fuse', 'finalrage', 'catharsis'):
+            with tempfile.TemporaryDirectory() as tmp:
+                check_pack(name, Path(tmp))
 
 
 if __name__ == '__main__':

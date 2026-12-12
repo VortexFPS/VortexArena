@@ -9,6 +9,7 @@ using VortexArena.Common.Diagnostics;
 using VortexArena.Decor;
 using VortexArena.Engine.Collision;
 using VortexArena.Formats.Lighting;
+using BspData = VortexArena.Formats.Bsp.BspData;
 using VortexArena.Formats.Vmap;
 using VortexArena.Game.Decor;
 using VortexArena.Game.Vmap;
@@ -22,8 +23,13 @@ public partial class NetGame
     private VmapDocument? _lightingDoc;
     private (int Geometry, uint Session, uint Blocks, uint Decor, int Blend, bool Lit) _lightingRevision;
     private CancellationTokenSource? _cancelLighting;
-    private Task<(VmapLightmapAtlas? Atlas, int Version, string Message)>? _lightingJob;
-    private int _atlasVersion;
+    private Task<(VmapLightmapAtlas? Atlas, CompiledLight? Compiler, string Hash, string Message)>? _lightingJob;
+    private CompiledLight? _editorCompiler;
+    private VmapBakedCache? _openingCompilerCache;
+    private string? _previewHash;
+    private BspData? _runtimeCompilerWorld;
+    private BspData? LightingBsp => _editorCompiler?.World ?? _runtimeCompilerWorld ?? _bsp;
+    private bool _compilerRejected;
     private ulong _snapshotAt;
     private bool _ignoreLightCache;
     private int _lightingGeneration;
@@ -61,6 +67,14 @@ public partial class NetGame
         }
     }
 
+    private void BindModelGrid()
+    {
+        var grid = LightingBsp?.LightGrid;
+        Client.ModelLighting.ApplyMap(grid);
+        if (_render is not null && GodotObject.IsInstanceValid(_render) && _render.FakeShadows is not null)
+            _render.FakeShadows.Grid = grid;
+    }
+
     private void ResetMapLighting()
     {
         CaptureGate.AtlasPending = false;
@@ -71,6 +85,12 @@ public partial class NetGame
         _snapshotAt = 0;
         _lightingDoc = null;
         _mapAtlas = null;
+        _previewHash = null;
+        if (_editorCompiler != null)
+        {
+            _editorCompiler = null;
+            BindModelGrid();
+        }
         _lighting = default;
         _lightingGeneration++;
     }
@@ -91,7 +111,12 @@ public partial class NetGame
                 var result = done.GetAwaiter().GetResult();
                 _lightingJob = null;
                 _mapAtlas = result.Atlas;
-                _atlasVersion = result.Version;
+                _editorCompiler = result.Compiler;
+                _previewHash = result.Hash;
+                if (_editorCompiler != null)
+                    BindModelGrid();
+                else if (_lighting.Path == LightingPath.Q3Map2)
+                    _editorHudShell?.ShowStatusToast(result.Message, Editor.Hud.EditorTone.Warn, 7);
                 _lightingGeneration++;
                 Log.Info($"[MapLighting] {result.Message}");
             }
@@ -125,6 +150,16 @@ public partial class NetGame
             _ignoreLightCache = false;
             return;
         }
+        if (settings.Path == LightingPath.Q3Map2)
+        {
+            _editorDecorRenderer?.Clear();
+            if (DecorRuntimePolicy.ShouldRenderDecoration(doc))
+            {
+                _editorHudShell?.ShowStatusToast("Generated decoration requires Enhanced or Original lighting.",
+                    Editor.Hud.EditorTone.Warn, 7);
+                return;
+            }
+        }
         // Coalesce a drag before serializing a potentially large editable map.
         _snapshotAt = Godot.Time.GetTicksMsec() + 240;
     }
@@ -135,55 +170,117 @@ public partial class NetGame
         var settings = _lighting;
         bool force = _ignoreLightCache;
         _ignoreLightCache = false;
-        string? path = _resolvedVmap.IsFileSystemPath ? _resolvedVmap.Path : VmapService.FindPackage(_map);
+        string? path = EditorBakePath();
         string? diskHash = ReferenceEquals(doc, _preloadedEditorDoc) ? _beforeCollisionHash : null;
         string? loadedHash = _afterCollisionHash;
+        var packaged = _openingCompilerCache;
         string snapshot = VmapText.Write(doc);
         _cancelLighting = new();
         var token = _cancelLighting.Token;
         Log.Info($"[MapLighting] {settings.Path} preview at {settings.Luxel} units");
-        _lightingJob = Task.Run<(VmapLightmapAtlas?, int, string)>(() =>
+        _lightingJob = Task.Run<(VmapLightmapAtlas?, CompiledLight?, string, string)>(() =>
         {
             try
             {
                 token.ThrowIfCancellationRequested();
                 var copy = VmapText.Read(snapshot);
-                string hash = VmapBuildCache.ComputeDocumentHash(copy);
-                if (diskHash != null && hash == loadedHash) hash = diskHash;
-                if (!force && path != null && VmapBuildCache.TryLoadBaked(VmapBuildCache.CacheDirFor(path),
-                    hash, out var cached, out _) && MapBake.Cached(cached, hash, settings) is { } atlas)
+                string current = VmapBuildCache.ComputeDocumentHash(copy);
+                string hash = diskHash != null && current == loadedHash ? diskHash : current;
+                VmapBakedCache? cached = null;
+                if (path != null && (!force || settings.Path == LightingPath.Q3Map2))
+                    VmapBuildCache.TryLoadBaked(VmapBuildCache.CacheDirFor(path), hash, out cached, out _);
+                if (settings.Path == LightingPath.Q3Map2)
                 {
-                    int version = cached!.GetBlobVersion(VmapBakedCache.LightmapsBlob);
-                    return (atlas, version, $"loaded {AtlasSource(version)} {settings.Path} atlas");
+                    var compiler = CompiledLight.Load(copy, cached ?? packaged, hash);
+                    return (null, compiler, current, $"editor loaded q3map2 ({compiler.World.Faces.Length} faces)");
                 }
+                if (MapBake.Cached(cached, hash, settings) is { } atlas)
+                    return (atlas, null, current, "loaded native Enhanced atlas");
                 token.ThrowIfCancellationRequested();
                 var baked = new MapBake(copy).Bake(copy, token);
-                return (baked, MapBake.BlobVersion, $"native {settings.Path} preview, {baked.Charts.Count} charts (no external compiler)");
+                return (baked, null, current, $"native Enhanced preview, {baked.Charts.Count} charts");
             }
-            catch (OperationCanceledException) { return (null, 0, "cancelled"); }
-            catch (Exception e) { return (null, 0, $"live fallback, bake failed. {e.Message}"); }
+            catch (OperationCanceledException) { return (null, null, "", "cancelled"); }
+            catch (Exception e)
+            {
+                return (null, null, "", settings.Path == LightingPath.Q3Map2
+                    ? $"q3map2 unavailable. {e.Message}" : $"live fallback, bake failed. {e.Message}");
+            }
         });
     }
 
-    private static string AtlasSource(int version) => version == MapBake.CompiledBlobVersion
-        ? "compiler-projected" : "native";
+    private string? EditorBakePath() => _resolvedVmap.IsFileSystemPath ? _resolvedVmap.Path : VmapService.FindPackage(_map);
 
-    private void SaveMapLighting(VmapDocument doc, string path)
+    // Returns false only when the saved document still needs a q3map2 bake.
+    private bool SaveMapLighting(VmapDocument doc, string path)
     {
-        if (_mapAtlas is not { HasLightmapPages: true } atlas || !ReferenceEquals(doc, _lightingDoc)
-            || _editor == null || _lightingRevision != (_editor.GeometryVersion, _editor.Session?.GeometryVersion ?? 0,
-                _editor.BlockVersion, doc.Decor.DecorVersion, _editor.BlendVersion, true)) return;
+        bool compatibility = MapLighting.Read(doc).Path == LightingPath.Q3Map2;
+        if (!compatibility && _mapAtlas is not { HasLightmapPages: true }) return true;
         string hash = VmapBuildCache.ComputeDocumentHash(doc);
+        bool current = hash == _previewHash && ReferenceEquals(doc, _lightingDoc) && _editor != null &&
+            _lightingRevision == (_editor.GeometryVersion, _editor.Session?.GeometryVersion ?? 0,
+                _editor.BlockVersion, doc.Decor.DecorVersion, _editor.BlendVersion, true);
+        var compiler = current ? _editorCompiler : null;
+        if (compatibility && compiler == null)
+        {
+            // Save As must carry an unchanged bake even with preview turned off
+            // or while the editor's background reader is still pending.
+            if (!ReferenceEquals(doc, _preloadedEditorDoc) || hash != _afterCollisionHash ||
+                _beforeCollisionHash == null || DecorRuntimePolicy.ShouldRenderDecoration(doc)) return false;
+            VmapBakedCache? original = null;
+            if (EditorBakePath() is { } source)
+                VmapBuildCache.TryLoadBaked(VmapBuildCache.CacheDirFor(source), _beforeCollisionHash, out original, out _);
+            try { compiler = CompiledLight.Load(doc, original ?? _openingCompilerCache, _beforeCollisionHash); }
+            catch (Exception e)
+            {
+                Log.Warn($"[MapLighting] Could not transfer the original cache. {e.Message}");
+                return false;
+            }
+        }
+        else if (!current) return true;
         string dir = VmapBuildCache.CacheDirFor(path);
         VmapBuildCache.TryLoadBaked(dir, hash, out var existing, out _);
         var cache = existing ?? new VmapBakedCache();
-        // A forced preview of an unchanged map must not replace the offline result.
-        if (_atlasVersion != MapBake.CompiledBlobVersion &&
-            cache.GetBlobVersion(VmapBakedCache.LightmapsBlob) == MapBake.CompiledBlobVersion &&
-            MapBake.Cached(cache, hash, _lighting) != null) return;
-        cache.SetBlob(VmapBakedCache.LightmapsBlob, atlas.Serialize(), _atlasVersion);
+        if (compiler != null) compiler.Store(cache);
+        else cache.SetBlob(VmapBakedCache.LightmapsBlob, _mapAtlas!.Serialize(), MapBake.BlobVersion);
         VmapBuildCache.SaveBaked(dir, hash, cache);
+        return true;
     }
+
+    // Reject stale or incomplete compiler assets before joining a match. Keep
+    // the editor usable so the author can repair and export an unfinished map.
+    private bool PrepareCompilerWorld()
+    {
+        _runtimeCompilerWorld = null;
+        if (_vmapDoc == null || IsEditorGametype || _dedicatedSlim ||
+            MapLighting.Read(_vmapDoc).Path != LightingPath.Q3Map2) return true;
+        try
+        {
+            if (DecorRuntimePolicy.ShouldRenderDecoration(_vmapDoc))
+                throw new InvalidDataException("Generated decoration requires Enhanced or Original lighting.");
+            var cache = LoadVmapBakedCache(_vmapDocHash!, out _);
+            _runtimeCompilerWorld = CompiledLight.Load(_vmapDoc, cache, _vmapDocHash!).World;
+            Log.Info($"[MapLighting] q3map2 compiler HIT ({_runtimeCompilerWorld.Faces.Length} faces, " +
+                $"{_runtimeCompilerWorld.Lightmaps.Length} pages, {_runtimeCompilerWorld.LightGrid?.CellCount ?? 0} probes)");
+            return true;
+        }
+        catch (Exception ex)
+        {
+            _compilerRejected = true;
+            GD.PrintErr($"[MapLighting] Cannot play '{_map}' in q3map2 mode. {ex.Message}");
+            Callable.From(() =>
+            {
+                if (!IsInsideTree()) return;
+                if (_isHeadless || Menu.MenuCommand.Disconnect == null) GetTree()?.Quit(ExitMapNotFound);
+                else Menu.MenuCommand.Disconnect.Invoke();
+            }).CallDeferred();
+            return false;
+        }
+    }
+
+    private bool EditorSurfaceFilterActive() => _editor == null || _editor.IncludeToolBrushes ||
+        _editor.Visibility.HasKindFilters || _editor.Visibility.HiddenGroups.Count != 0 ||
+        _editor.Visibility.HasRegion || _editor.Visibility.ExplicitHiddenCount != 0;
 
     private static bool ThemeReplacesLights(VmapDocument doc, MapLighting settings)
         => settings.Path == LightingPath.Enhanced && DecorRuntimePolicy.ShouldRenderDecoration(doc)
@@ -193,11 +290,10 @@ public partial class NetGame
 
     private VmapLightmapAtlas? RuntimeAtlas(VmapDocument doc, VmapBakedCache? cache, string hash, MapLighting settings)
     {
-        if (settings.Path == LightingPath.Legacy || ThemeReplacesLights(doc, settings)) return null;
+        if (settings.Path != LightingPath.Enhanced || ThemeReplacesLights(doc, settings)) return null;
         if (MapBake.Cached(cache, hash, settings) is { } atlas)
         {
-            string source = AtlasSource(cache!.GetBlobVersion(VmapBakedCache.LightmapsBlob));
-            Log.Info($"[MapLighting] {source} {settings.Path} atlas HIT ({atlas.Charts.Count} charts)");
+            Log.Info($"[MapLighting] native {settings.Path} atlas HIT ({atlas.Charts.Count} charts)");
             return atlas;
         }
         Log.Warn($"[MapLighting] {settings.Path} cache miss, using native bake without compiler inputs");

@@ -8,26 +8,18 @@ namespace VortexArena.Formats.Lighting;
 public sealed class MapBake
 {
     public const int BlobVersion = 2;
-    // Same normalized encoding. Only this version carries real compiler samples.
-    public const int CompiledBlobVersion = 3;
     private readonly MapLighting _settings;
     private readonly LightTrace _trace;
     private readonly MapEmitter[] _sources;
     private readonly DiffuseGather.Incident _reflect;
-    private readonly CompiledLight? _compiled;
-    private int _matched;
-    public int Matched => _matched;
 
-    public MapBake(VmapDocument doc, CompiledLight? compiled = null)
+    public MapBake(VmapDocument doc)
     {
         _settings = MapLighting.Read(doc);
-        if (_settings.Path == LightingPath.Legacy || compiled != null && _settings.Path != LightingPath.Q3Map2)
-            throw new ArgumentException("Choose q3map2 or enhanced lighting before baking.");
+        if (_settings.Path != LightingPath.Enhanced)
+            throw new ArgumentException("The native solver is for Enhanced only. Compatibility requires q3map2 output.");
         _trace = new(LightTrace.World(doc));
-        var sources = MapEmitter.Read(doc);
-        _sources = (_settings.Path == LightingPath.Enhanced
-            ? sources.OrderByDescending(e => e.LiveOmni) : sources).ToArray();
-        _compiled = compiled;
+        _sources = MapEmitter.Read(doc).OrderByDescending(e => e.LiveOmni).ToArray();
         _reflect = (p, n, payload) => Vector3.Clamp(Direct(p, n, out _, false), Vector3.Zero, Vector3.One) * .48f;
     }
 
@@ -46,20 +38,10 @@ public sealed class MapBake
 
     public (Vector3 Light, Vector3 Direction) Sample(Vector3 p, Vector3 normal)
     {
-        if (_compiled != null && _compiled.Sample(p, normal, out var compiled, out var deluxe))
-        {
-            Interlocked.Increment(ref _matched);
-            return (compiled, deluxe);
-        }
-
-        bool enhanced = _settings.Path == LightingPath.Enhanced;
-        Vector3 origin = p + normal * (enhanced ? .4f : 1);
-        var direct = Direct(origin, normal, out var direction, enhanced);
-        if (enhanced)
-        {
-            var bounce = DiffuseGather.Sample(_trace, origin, normal, _settings.Rays, _reflect, out float visibility);
-            direct = direct * (.8f + .2f * visibility) + bounce + new Vector3(.012f + .045f * visibility);
-        }
+        var origin = p + normal * .4f;
+        var direct = Direct(origin, normal, out var direction, true);
+        var bounce = DiffuseGather.Sample(_trace, origin, normal, _settings.Rays, _reflect, out float visibility);
+        direct = direct * (.8f + .2f * visibility) + bounce + new Vector3(.012f + .045f * visibility);
         var rgb = Vector3.Max(Vector3.Zero, direct);
         float peak = Math.Max(rgb.X, Math.Max(rgb.Y, rgb.Z));
         return (rgb / Math.Max(1, peak), direction);
@@ -82,7 +64,6 @@ public sealed class MapBake
             CancellationToken = cancellation,
         };
         atlas.BakeCharts(Sample, true, (count, work) => Parallel.For(0, count, options, work));
-        if (_compiled != null && Matched == 0) throw new InvalidDataException("No matching BSP luxels.");
         return atlas;
     }
 
@@ -90,10 +71,10 @@ public sealed class MapBake
     // materials, geometry and recipe. Also reject previous lightmap encodings.
     public static VmapLightmapAtlas? Cached(VmapBakedCache? cache, string documentHash, MapLighting settings)
     {
-        if (settings.Path == LightingPath.Legacy || cache == null || cache.DocumentHash != documentHash ||
+        if (settings.Path != LightingPath.Enhanced || cache == null || cache.DocumentHash != documentHash ||
             !cache.TryGetBlob(VmapBakedCache.LightmapsBlob, out var bytes)) return null;
         int version = cache.GetBlobVersion(VmapBakedCache.LightmapsBlob);
-        if (version != BlobVersion && !(settings.Path == LightingPath.Q3Map2 && version == CompiledBlobVersion))
+        if (version != BlobVersion)
             return null;
         try
         {

@@ -379,7 +379,7 @@ public sealed partial class EditorDecorStylePanel : Control
         var paths = new HFlowContainer();
         _inspectorContent.AddChild(paths);
         AddPath(LightingPath.Legacy, "Original", "Use the existing editor and map lighting settings.");
-        AddPath(LightingPath.Q3Map2, "q3map2", "Preview direct lights. Compile the source map offline for full q3map2 lighting.");
+        AddPath(LightingPath.Q3Map2, "q3map2", "Show the exact offline compiler result. Save and bake with vx light after edits. Generated decoration requires Enhanced or Original.");
         AddPath(LightingPath.Enhanced, "Enhanced", "Trace contact shadows and bounced light. Use editor_lighting to set budgets.");
 
         void AddPath(LightingPath mode, string label, string hint)

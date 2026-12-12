@@ -123,10 +123,16 @@ public sealed class DecorCliAndPolicyTests
         doc.Entities.Add(light);
         var fields = doc.Worldspawn()!.Fields;
         fields[MapLighting.Key] = "q3map2";
-        var open = new MapBake(doc);
-        Assert.True(open.Sample(new(480, 192, 0), Vector3.UnitZ).Light.X > .1f);
+        Assert.Throws<ArgumentException>(() => new MapBake(doc));
+        var emitter = MapEmitter.Read(doc).Single();
+        Vector3 Direct(Vector3 point, Vector3 normal)
+        {
+            Vector3 direction = default;
+            return emitter.Sample(point + normal * .4f, normal, new LightTrace(LightTrace.World(doc)), ref direction);
+        }
+        Assert.True(Direct(new(480, 192, 0), Vector3.UnitZ).X > .1f);
         doc.Brushes.Add(MakeBox(doc.NextBrushId(), new(384, 128, 0), new(416, 256, 128)));
-        Assert.Equal(Vector3.Zero, new MapBake(doc).Sample(new(480, 192, 0), Vector3.UnitZ).Light);
+        Assert.Equal(Vector3.Zero, Direct(new(480, 192, 0), Vector3.UnitZ));
         fields[MapLighting.Key] = "enhanced 32 32 0 0";
         var closed = new MapBake(doc);
         var dark = closed.Sample(new(480, 192, 0), Vector3.UnitZ).Light;
@@ -134,7 +140,7 @@ public sealed class DecorCliAndPolicyTests
         Assert.InRange(dark.X, .01f, .06f);
         // The pillar hides the red source from this wall, but the ceiling can relay light.
         Vector3 behind = new(0, 192, 96);
-        Assert.Equal(Vector3.Zero, open.Sample(behind, Vector3.UnitX).Light);
+        Assert.Equal(Vector3.Zero, Direct(behind, Vector3.UnitX));
         var indirect = closed.Sample(behind, Vector3.UnitX).Light;
         Assert.True(indirect.X > indirect.Y);
     }
@@ -157,8 +163,8 @@ public sealed class DecorCliAndPolicyTests
         cache.SetBlob(VmapBakedCache.LightmapsBlob, bytes, MapBake.BlobVersion);
         Assert.Equal(bytes, Load()!.Serialize());
         Assert.Equal(bytes, new MapBake(doc).Bake(doc).Serialize());
-        cache.SetBlob(VmapBakedCache.LightmapsBlob, bytes, MapBake.CompiledBlobVersion);
-        Assert.Null(Load()); // compiler projections can only be used by q3map2
+        cache.SetBlob(VmapBakedCache.LightmapsBlob, bytes, 3);
+        Assert.Null(Load()); // retired compiler projections are never accepted
         cache.SetBlob(VmapBakedCache.LightmapsBlob, [1, 2, 3], MapBake.BlobVersion);
         Assert.Null(Load());
         cache.SetBlob(VmapBakedCache.LightmapsBlob, bytes, MapBake.BlobVersion);

@@ -19,28 +19,107 @@ public sealed class MapLightingTests
         => Assert.False(MapLighting.TryParse(value, out _));
 
     [Fact]
-    public void ExternalPairsUseRawPageNumbersAndBilinearTexelCenters()
+    public void CompilerCachePreservesRawPageIndicesAndRejectsStaleOrCorruptInputs()
     {
-        var bsp = new BspData
+        // One model and a face referencing raw page 2 in a four-page external set.
+        byte[] model = new byte[144 + 40 + 104];
+        void Int(int i, int value) => System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(model.AsSpan(i), value);
+        "IBSP"u8.CopyTo(model);
+        Int(4, 46);
+        Int(8 + 7 * 8, 144);
+        Int(12 + 7 * 8, 40);
+        Int(8 + 13 * 8, 184);
+        Int(12 + 13 * 8, 104);
+        Int(184 + 8, (int)BspFaceType.Flat);
+        Int(184 + 28, 2);
+        byte[] pages = Enumerable.Range(0, 48).Select(i => (byte)i).ToArray();
+        var compiled = new CompiledLight(model, pages);
+        var doc = new VmapDocument();
+        doc.Entities.Add(new() { Id = 1, ClassName = "worldspawn", Fields =
+            { [MapLighting.Key] = "q3map2", [CompiledLight.SourceKey] = compiled.Fingerprint } });
+        string hash = VmapBuildCache.ComputeDocumentHash(doc);
+        var cache = new VmapBakedCache { DocumentHash = hash };
+        cache.SetBlob(VmapBakedCache.LightmapsBlob, [1], 3);
+        CompiledLight Load() => CompiledLight.Load(doc, cache, VmapBuildCache.ComputeDocumentHash(doc));
+        Assert.Throws<InvalidDataException>(Load);
+        compiled.Store(cache);
+        var bsp = Load().World;
+        Assert.Equal(2, bsp.LightmapWidth);
+        Assert.Equal(2, bsp.Faces[0].LightmapIndex);
+        Assert.Equal(pages[24..36], bsp.Lightmaps[bsp.RealLightmapIndex(2)]);
+        Assert.Equal(pages[36..], bsp.Deluxemaps[1]);
+        Assert.False(cache.TryGetBlob(VmapBakedCache.LightmapsBlob, out _));
+        Assert.Throws<InvalidDataException>(() => new CompiledLight(model, pages[..47]));
+        Assert.Throws<InvalidDataException>(() => new CompiledLight(model));
+        int start = 8 + (int)BspLump.Lightmaps * 8;
+        Int(start, model.Length);
+        Int(start + 4, 1);
+        Assert.Throws<InvalidDataException>(() => new CompiledLight([.. model, 0], pages));
+        Int(start, 0);
+        Int(start + 4, 0);
+        doc.Worldspawn()!.Fields["ambient"] = "12";
+        Assert.Throws<InvalidDataException>(Load);
+        doc.Worldspawn()!.Fields.Remove("ambient");
+        cache.SetBlob(CompiledLight.PagesBlob, pages, 22);
+        Assert.Throws<InvalidDataException>(Load);
+        compiled.Store(cache);
+        pages[8] ^= 1;
+        Assert.Throws<InvalidDataException>(Load);
+        pages[8] ^= 1;
+        model[150] ^= 1;
+        Assert.Throws<InvalidDataException>(Load);
+    }
+
+    [Fact]
+    public void ScaledCatharsisGridUsesAuthoredSpacingAndChecksCellCount()
+    {
+        Vector3 min = new(-1872, -1008, -475.19998f), max = new(1785.6f, 7545.5996f, 763.19995f);
+        Vector3 cell = new(57.599998f, 57.599998f, 115.199997f);
+        byte[] grid = new byte[839168];
+        var result = Assert.IsType<LightGridData>(LightGridData.Build(min, max, grid, cell));
+        Assert.Equal((64, 149, 11), (result.Nx, result.Ny, result.Nz));
+        Assert.Equal(cell, result.CellSize);
+        Assert.Null(LightGridData.Build(min, max, grid));
+        Assert.Null(LightGridData.Build(min, max, grid, -cell));
+        Assert.Null(LightGridData.Build(min, max, grid[..^8], cell));
+    }
+
+    [Fact]
+    public void FlatGridReturnsExactEdgeProbesWithoutBlendingOrInvalidClamp()
+    {
+        byte[] cells = [0, 0, 0, 0, 0, 0, 0, 0, 200, 150, 100, 90, 40, 120, 0, 0];
+        var grid = Assert.IsType<LightGridData>(LightGridData.Build(Vector3.Zero, new(64, 0, 0), cells));
+        grid.Sample(new(1000, -400, 72), out var ambient, out var direct, out _);
+        Assert.Equal(new Vector3(200, 150, 100), ambient);
+        Assert.Equal(new Vector3(90, 40, 120), direct);
+    }
+
+    [Fact]
+    public void BrushPrimitiveExportRetainsPlanarUvsIncludingObliqueFaces()
+    {
+        var doc = new VmapDocument();
+        doc.Entities.Add(new() { Id = 1, ClassName = "worldspawn", Fields = { [MapLighting.Key] = "q3map2" } });
+        var brush = new VmapBrush { Id = 1, IsDetail = true };
+        doc.Brushes.Add(brush);
+        foreach (var n in new[] { -Vector3.UnitX, Vector3.UnitY, Vector3.UnitZ, -Vector3.UnitZ,
+                     Vector3.Normalize(new Vector3(2, -3, 1)) })
+            brush.Faces.Add(new() { Plane = new(n, 64), Material = "textures/vx/matte",
+                Projection = new(new(.01f, .02f, .03f), new(.03f, -.04f, .02f), .75f, -.125f) });
+        string source = System.Text.Encoding.UTF8.GetString(Q3MapSource.Export(doc));
+        Assert.DoesNotContain(MapLighting.Key, source);
+        var result = Assert.Single(MapSourceReader.Read(source).Brushes);
+        Assert.True(result.IsDetail);
+        Assert.Equal(brush.Faces.Count, result.Faces.Count);
+        for (int i = 0; i < brush.Faces.Count; i++)
         {
-            Faces = [new(0, 0, BspFaceType.Flat, 0, 3, 0, 3, 2, 0, 0)],
-            Vertices = [new(default, default, default, Vector3.UnitZ, default),
-                new(Vector3.UnitX, default, Vector2.UnitX, Vector3.UnitZ, default),
-                new(Vector3.UnitY, default, Vector2.UnitY, Vector3.UnitZ, default)],
-            Triangles = [0, 1, 2],
-        };
-        // Two pairs, 2x2 RGB8. Only the second pair contains light.
-        byte[] pages = new byte[48];
-        pages[24] = 255;
-        pages[38] = 255;
-        var compiled = new CompiledLight(bsp, pages);
-        Assert.True(compiled.Sample(new(.25f, .25f, 0), Vector3.UnitZ, out var rgb, out var deluxe));
-        Assert.Equal(Vector3.UnitX, rgb);
-        Assert.Equal(new Vector3(-1, -1, 1), deluxe);
-        Assert.True(compiled.Sample(new(.5f, .25f, 0), Vector3.UnitZ, out rgb, out _));
-        Assert.Equal(MapEmitter.Linear(.5f), rgb.X);
-        Assert.False(compiled.Sample(new(.25f, .25f, 1), Vector3.UnitZ, out _, out _));
-        Assert.Throws<InvalidDataException>(() => new CompiledLight(bsp, pages[..47]));
+            var before = brush.Faces[i];
+            var after = result.Faces[i];
+            Assert.InRange(Vector3.Distance(before.Plane.Normal, after.Plane.Normal), 0, .00001f);
+            Assert.InRange(Math.Abs(before.Plane.Dist - after.Plane.Dist), 0, .0001f);
+            Vector3 origin = before.Plane.Normal * before.Plane.Dist;
+            Vector3 point = origin + Vector3.Cross(before.Plane.Normal, new Vector3(17, -56, 43));
+            Assert.InRange(Vector2.Distance(before.Projection.Evaluate(point), after.Projection.Evaluate(point)), 0, .00001f);
+        }
     }
 
     [Fact]

@@ -829,6 +829,9 @@ public static class DecorHeadlessRunner
             world.Fields[MapLighting.Key] = lighting;
         }
 
+        if (MapLighting.Read(doc).Path == LightingPath.Q3Map2)
+            return Fail(2, "Generated decoration requires --lighting enhanced or legacy.", sw.Elapsed.TotalMilliseconds, warnings);
+
         // Update doc.Decor.Recipe deterministically.
         DecorRecipeState recipe = doc.Decor.Recipe;
         recipe.ThemeId = theme.Id;

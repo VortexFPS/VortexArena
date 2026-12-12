@@ -73,7 +73,7 @@ public partial class NetGame
         }
 
         var workspace = _editorHudShell.DecorateWorkspace;
-        workspace.MaintainLighting = IsEditorGametype && _lighting.Path != LightingPath.Legacy &&
+        workspace.MaintainLighting = IsEditorGametype && _lighting.Path == LightingPath.Enhanced &&
             DecorRuntimePolicy.ShouldRenderDecoration(_editor?.Document);
         if (_openingDecor is { } saved && _editor?.Document is { } doc)
         {
@@ -133,6 +133,12 @@ public partial class NetGame
             return;
 
         VmapDocument? doc = _editor?.Document;
+        if (solution != null && MapLighting.Read(doc).Path == LightingPath.Q3Map2)
+        {
+            _editorHudShell?.ShowStatusToast("Generated decoration requires Enhanced or Original lighting.",
+                EditorTone.Warn, 7);
+            solution = null;
+        }
         bool keepCustomLights = doc?.Decor.Recipe.KeepCustomLights ?? false;
         _editorDecorRenderer.ApplySolution(
             solution,
@@ -195,7 +201,8 @@ public partial class NetGame
     /// </summary>
     private void AttachVmapRuntimeDecoration(VmapDocument doc, VmapBakedCache? baked, string? cacheDir, string documentHash)
     {
-        if (_mapRoot is null || _assets?.Assets is null || !DecorRuntimePolicy.ShouldRenderDecoration(doc))
+        if (_mapRoot is null || _assets?.Assets is null || MapLighting.Read(doc).Path == LightingPath.Q3Map2 ||
+            !DecorRuntimePolicy.ShouldRenderDecoration(doc))
             return;
 
         DecorThemeCatalog catalog = GetOrLoadRuntimeDecorCatalog();

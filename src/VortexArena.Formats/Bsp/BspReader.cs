@@ -56,6 +56,11 @@ public static class BspReader
     public static BspData Read(ReadOnlySpan<byte> data) => Read(data, null);
 
     public static BspData Read(ReadOnlySpan<byte> data, string? entityTextOverride)
+        => Read(data, entityTextOverride, null);
+
+    // Offline compatibility packs can carry Xonotic's external lm_NNNN colour/direction
+    // pairs as packed RGB8. Keep the original face indices and exact texture dimensions.
+    internal static BspData Read(ReadOnlySpan<byte> data, string? entityTextOverride, byte[]? externalPairs)
     {
         ReadLumpDirectory(data, out int version, out RawLump[] lumps);
         BspTexture[] textures = ReadTextures(data, lumps[(int)BspLump.Textures]);
@@ -78,6 +83,26 @@ public static class BspReader
         // probe heuristic; even page = lightmap, odd page = light direction.)
         DeluxemapSplit split = DetectAndSplitDeluxemaps(rawLightmapPages, faces, entities, BspData.LightmapSize);
 
+        int side = BspData.LightmapSize;
+        if (externalPairs != null)
+        {
+            int last = faces.Select(f => f.LightmapIndex).DefaultIfEmpty(-1).Max();
+            if (rawLightmapPages.Length != 0 || last is < 0 or > 4094 ||
+                faces.Any(f => f.LightmapIndex >= 0 && (f.LightmapIndex & 1) != 0))
+                throw new InvalidDataException("Expected external paired -deluxe pages.");
+            int count = last / 2 + 1;
+            side = (int)Math.Sqrt(externalPairs.Length / (6 * count));
+            if (side is < 2 or > 4096 || !int.IsPow2(side) || 6L * count * side * side != externalPairs.Length)
+                throw new InvalidDataException($"Expected {count} square RGB8 lightmap and direction pairs.");
+            split = new(new byte[count][], new byte[count][], true);
+            int stride = 3 * side * side;
+            for (int i = 0; i < count; i++)
+            {
+                split.Lightmaps[i] = externalPairs.AsSpan(2 * i * stride, stride).ToArray();
+                split.Deluxemaps[i] = externalPairs.AsSpan((2 * i + 1) * stride, stride).ToArray();
+            }
+        }
+
         var embeddedEntities = entityTextOverride is null ? null : entities;
 
         // The embedded worldspawn describes the baked lightmaps even when gameplay entities are overridden.
@@ -93,8 +118,15 @@ public static class BspReader
         {
             RawLump gl = lumps[(int)BspLump.LightGrid];
             if (gl.Length >= 8 && models.Length > 0)
+            {
+                // The grid belongs to the compiled geometry, even when gameplay
+                // overrides the entity lump. Catharsis stores a scaled grid.
+                var world = (embeddedEntities ?? entities).FirstOrDefault();
+                string? spacing = world?.GetValueOrDefault("gridsize") ?? world?.GetValueOrDefault("_gridsize");
                 lightGrid = LightGridData.Build(models[0].Mins, models[0].Maxs,
-                    data.Slice(gl.Offset, gl.Length).ToArray());
+                    data.Slice(gl.Offset, gl.Length).ToArray(),
+                    Vmap.VmapEntity.TryParseVector(spacing, out var cell) ? cell : null);
+            }
         }
 
         return new BspData
@@ -116,6 +148,8 @@ public static class BspReader
             Vertices = vertices,
             Triangles = triangles,
             Faces = faces,
+            LightmapWidth = side,
+            LightmapHeight = side,
             Lightmaps = split.Lightmaps,
             Deluxemaps = split.Deluxemaps,
             IsDeluxemapped = split.IsDeluxemapped,

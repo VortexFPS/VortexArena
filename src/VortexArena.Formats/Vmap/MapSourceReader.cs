@@ -405,6 +405,15 @@ public static class MapSourceReader
         yv = new Vector3(baseAxis[bestAxis * 9 + 6], baseAxis[bestAxis * 9 + 7], baseAxis[bestAxis * 9 + 8]);
     }
 
+    // q3map2 ComputeAxisBase. A brush primitive's matrix uses the tangent
+    // plane, unlike the dominant axes of a classic texdef.
+    internal static (Vector3 S, Vector3 T) BrushPrimitiveAxes(Vector3 normal)
+    {
+        var s = normal.X * normal.X + normal.Y * normal.Y < 1e-12f ? Vector3.UnitY
+            : Vector3.Normalize(new Vector3(-normal.Y, normal.X, 0));
+        return (s, Vector3.Cross(s, normal));
+    }
+
     /// <summary>
     /// Q3 "brush primitives" (<c>brushDef</c>): planes as usual, but the texture is a 2x3 matrix already
     /// expressed in normalized (repeat) space, which is exactly our canonical form once lifted onto the
@@ -449,7 +458,7 @@ public static class MapSourceReader
                 _ = ReadFloat(tok);
             }
 
-            TextureAxisFromPlane(plane.Normal, out Vector3 xv, out Vector3 yv);
+            var (xv, yv) = BrushPrimitiveAxes(plane.Normal);
             Vector3 axisU = xv * row0.X + yv * row0.Y;
             Vector3 axisV = xv * row1.X + yv * row1.Y;
 

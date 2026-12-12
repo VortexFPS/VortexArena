@@ -1,89 +1,86 @@
-using System.Numerics;
+using System.Security.Cryptography;
 using VortexArena.Formats.Bsp;
+using VortexArena.Formats.Vmap;
 
 namespace VortexArena.Formats.Lighting;
 
-/// <summary>Reproject actual q3map2 pages onto editable brush charts. The BSP may split
-/// or merge faces, so match by world-space triangle, never by brush or face ordinal.</summary>
+/// <summary>
+/// A compatibility bake keeps the compiler's complete render model. A brush chart
+/// cannot represent all its seams, UVs, tessellation, light styles or vertex lighting.
+/// Only the offline authoring tool writes new compiler bytes. No map can execute a tool.
+/// </summary>
 public sealed class CompiledLight
 {
-    private readonly record struct Chart(int Page, Vector2 A, Vector2 B, Vector2 C);
-    private readonly List<Chart> _charts = new();
-    private readonly LightTrace _tree;
-    private readonly byte[][] _lightmaps, _deluxemaps;
-    private readonly int _width, _height;
+    public const string SourceKey = "_vx_light_source";
+    public const string ModelBlob = "q3map2.bsp";
+    public const string PagesBlob = "q3map2.deluxe-rgb";
+    public const int Version = 1;
+    private const int MaxBytes = 256 * 1024 * 1024; // VmapBuildCache limit per blob
+    public byte[] ModelBytes { get; }
+    public byte[]? PageBytes { get; }
+    public string Fingerprint { get; }
+    public BspData World { get; }
 
-    /// <param name="externalDeluxeRgb">Optional packed RGB8 square pages in lm_NNNN order.
-    /// The Xonotic external -deluxe layout pairs each lightmap with its direction map.</param>
-    public CompiledLight(BspData bsp, byte[]? externalDeluxeRgb = null)
+    private static string Digest(byte[] model, byte[]? pages)
+        => Convert.ToHexString(SHA256.HashData(model)) +
+            (pages == null ? "" : "+" + Convert.ToHexString(SHA256.HashData(pages)));
+
+    public CompiledLight(byte[] model, byte[]? pages = null) : this(model, pages, null) { }
+
+    private CompiledLight(byte[] model, byte[]? pages, string? expected)
     {
-        (_lightmaps, _deluxemaps) = (bsp.Lightmaps, bsp.Deluxemaps);
-        (_width, _height) = (bsp.LightmapWidth, bsp.LightmapHeight);
-        if (externalDeluxeRgb != null)
+        if (model.Length > MaxBytes || pages is { Length: > MaxBytes })
+            throw new InvalidDataException("Compiler payload exceeds the cache size limit.");
+        ModelBytes = model;
+        PageBytes = pages;
+        Fingerprint = Digest(model, pages);
+        if (expected != null && expected != Fingerprint)
+            throw new InvalidDataException("The q3map2 lighting payload does not match this map.");
+        World = BspReader.Read(model, null, pages);
+        if (World.Models.Length == 0 || World.Faces.Length == 0)
+            throw new InvalidDataException("The compiled map has no render model.");
+        int internalBytes = World.RawLumps[(int)BspLump.Lightmaps].Length;
+        if (internalBytes != 0 && (pages != null || internalBytes !=
+            (World.Lightmaps.Length + World.Deluxemaps.Length) * BspData.LightmapSize * BspData.LightmapSize * 3))
+            throw new InvalidDataException("The compiler's internal lightmap section is incomplete.");
+        if (World.RawLumps[(int)BspLump.LightGrid].Length != 0 && World.LightGrid == null)
+            throw new InvalidDataException("The compiled light grid does not match the map bounds and spacing.");
+        foreach (var face in World.Faces)
         {
-            int last = bsp.Faces.Select(f => f.LightmapIndex).DefaultIfEmpty(-1).Max();
-            if (_lightmaps.Length != 0 || last is < 0 or > 4094 ||
-                bsp.Faces.Any(f => f.LightmapIndex >= 0 && (f.LightmapIndex & 1) != 0))
-                throw new InvalidDataException("Expected a BSP with external paired -deluxe pages.");
-            int count = last / 2 + 1;
-            int side = (int)Math.Sqrt(externalDeluxeRgb.Length / (6 * count));
-            if (side is < 2 or > 4096 || !int.IsPow2(side) || 6L * count * side * side != externalDeluxeRgb.Length)
-                throw new InvalidDataException($"Expected {count} square RGB8 lightmap and direction pairs.");
-            _width = _height = side;
-            _lightmaps = new byte[count][];
-            _deluxemaps = new byte[count][];
-            int stride = 3 * side * side;
-            for (int i = 0; i < count; i++)
-            {
-                _lightmaps[i] = externalDeluxeRgb.AsSpan(2 * i * stride, stride).ToArray();
-                _deluxemaps[i] = externalDeluxeRgb.AsSpan((2 * i + 1) * stride, stride).ToArray();
-            }
+            if (face.LightmapIndex < 0) continue;
+            int page = World.RealLightmapIndex(face.LightmapIndex);
+            if ((World.IsDeluxemapped && ((face.LightmapIndex & 1) != 0 || page >= World.Deluxemaps.Length))
+                || page >= World.Lightmaps.Length)
+                throw new InvalidDataException("Incomplete lightmaps. External paired pages require --deluxe-rgb.");
         }
-        var tris = new List<LightTrace.Triangle>();
-        foreach (var face in bsp.Faces)
-        {
-            int page = externalDeluxeRgb == null ? bsp.RealLightmapIndex(face.LightmapIndex) : face.LightmapIndex >> 1;
-            if ((uint)page >= _lightmaps.Length || face.Type is not (BspFaceType.Flat or BspFaceType.Mesh)) continue;
-            BspVertex Vertex(int i) => bsp.Vertices[face.FirstVertex + bsp.Triangles[face.FirstIndex + i]];
-            for (int i = 0; i + 2 < face.IndexCount; i += 3)
-            {
-                var a = Vertex(i);
-                var b = Vertex(i + 1);
-                var c = Vertex(i + 2);
-                tris.Add(new(a.Position, b.Position, c.Position, _charts.Count));
-                _charts.Add(new(page, a.LightmapCoord, b.LightmapCoord, c.LightmapCoord));
-            }
-        }
-        if (tris.Count == 0) throw new InvalidDataException("No lightmapped BSP triangles. For external -deluxe pages supply --deluxe-rgb.");
-        _tree = new(tris);
     }
 
-    public bool Sample(Vector3 p, Vector3 normal, out Vector3 linear, out Vector3 direction)
+    public void Store(VmapBakedCache cache)
     {
-        linear = default;
-        direction = normal;
-        if (!_tree.Trace(p + normal * .125f, -normal, .25f, out var hit) ||
-            Vector3.Dot(hit.Normal, normal) < .995f) return false;
-        var t = _charts[hit.Payload];
-        var uv = t.A * (1 - hit.U - hit.V) + t.B * hit.U + t.C * hit.V;
-        var rgb = Read(_lightmaps[t.Page], uv);
-        linear = new(MapEmitter.Linear(rgb.X), MapEmitter.Linear(rgb.Y), MapEmitter.Linear(rgb.Z));
-        if (t.Page < _deluxemaps.Length)
-            direction = Read(_deluxemaps[t.Page], uv) * 2 - Vector3.One;
-        return true;
+        // Never allow a legacy projection to be mistaken for the compiler result.
+        cache.Blobs.Remove(VmapBakedCache.LightmapsBlob);
+        cache.BlobVersions.Remove(VmapBakedCache.LightmapsBlob);
+        cache.SetBlob(ModelBlob, ModelBytes, Version);
+        if (PageBytes != null) cache.SetBlob(PagesBlob, PageBytes, Version);
+        else
+        {
+            cache.Blobs.Remove(PagesBlob);
+            cache.BlobVersions.Remove(PagesBlob);
+        }
     }
 
-    private Vector3 Read(byte[] page, Vector2 uv)
+    /// <summary>The caller supplies the canonical document hash from before collision
+    /// preparation adds transient model keys. Only an unchanged snapshot may reuse it.</summary>
+    public static CompiledLight Load(VmapDocument doc, VmapBakedCache? cache, string hash)
     {
-        int w = _width, h = _height;
-        float x = Math.Clamp(uv.X * w - .5f, 0, w - 1), y = Math.Clamp(uv.Y * h - .5f, 0, h - 1);
-        Vector3 Pixel(int u, int v)
-        {
-            int offset = 3 * (Math.Min(v, h - 1) * w + Math.Min(u, w - 1));
-            return new Vector3(page[offset], page[offset + 1], page[offset + 2]) / 255;
-        }
-        int i = (int)x, j = (int)y;
-        return Vector3.Lerp(Vector3.Lerp(Pixel(i, j), Pixel(i + 1, j), x - i),
-            Vector3.Lerp(Pixel(i, j + 1), Pixel(i + 1, j + 1), x - i), y - j);
+        if (MapLighting.Read(doc).Path != LightingPath.Q3Map2 || cache == null ||
+            cache.DocumentHash != hash || cache.GetBlobVersion(ModelBlob) != Version ||
+            !cache.TryGetBlob(ModelBlob, out var model))
+            throw new InvalidDataException("Missing or stale q3map2 bake. Rebuild with vx light and include baked.vcache.");
+        cache.TryGetBlob(PagesBlob, out var pages);
+        if ((pages != null && cache.GetBlobVersion(PagesBlob) != Version) ||
+            doc.Worldspawn()?.Fields.GetValueOrDefault(SourceKey) is not { } expected)
+            throw new InvalidDataException("The q3map2 lighting payload does not match this map.");
+        return new CompiledLight(model, pages, expected);
     }
 }

@@ -44,13 +44,15 @@ public static class MapSourceReader
     /// <param name="sourceHash">Content hash of the source bytes.</param>
     /// <param name="textureSize">Resolves a shader name to its (width, height) in pixels.</param>
     /// <param name="warnings">Optional sink for non-fatal problems (unknown syntax, degenerate brushes).</param>
+    /// <param name="preserveCompilerSource">Retain the compiler's original plane points and texture definitions for offline rebakes.</param>
     public static VmapDocument Read(
         string text,
         string mapName = "",
         string sourcePath = "",
         string sourceHash = "",
         Func<string, (int Width, int Height)>? textureSize = null,
-        IList<string>? warnings = null)
+        IList<string>? warnings = null,
+        bool preserveCompilerSource = false)
     {
         ArgumentNullException.ThrowIfNull(text);
 
@@ -67,7 +69,7 @@ public static class MapSourceReader
         };
 
         var tok = new Tokenizer(text);
-        var ctx = new ParseContext(doc, textureSize, warnings);
+        var ctx = new ParseContext(doc, textureSize, warnings) { PreserveSource = preserveCompilerSource };
 
         while (tok.TryPeek(out string? token))
         {
@@ -93,6 +95,7 @@ public static class MapSourceReader
         }
 
         public VmapDocument Doc { get; }
+        public bool PreserveSource { get; init; }
         public Func<string, (int Width, int Height)>? TextureSize { get; }
         public IList<string>? Warnings { get; }
         public int NextBrushId = 1;
@@ -277,6 +280,7 @@ public static class MapSourceReader
         (float texW, float texH) = ctx.SizeOf(shader);
 
         VmapTexProjection projection;
+        Q3FaceSource? source = null;
         if (tok.TryPeek(out string? next) && next == "[")
         {
             // ---- Valve 220: explicit axes in texels ----
@@ -310,11 +314,16 @@ public static class MapSourceReader
             }
 
             projection = ClassicProjection(plane.Normal, shiftU, shiftV, rotate, scaleU, scaleV, texW, texH);
+            // Only a projection created with the default dimensions can be
+            // compared to the original texdef without an asset resolver.
+            if (ctx.PreserveSource && ctx.TextureSize == null)
+                source = new(p0, p1, p2, true, new(shiftU, shiftV, rotate), new(scaleU, scaleV, 0));
         }
 
         face = new VmapFace
         {
             Plane = plane,
+            CompilerSource = source,
             Material = shader,
             Projection = projection,
             ContentFlags = contents,
@@ -414,6 +423,12 @@ public static class MapSourceReader
         return (s, Vector3.Cross(s, normal));
     }
 
+    internal static VmapTexProjection PrimitiveProjection(Vector3 normal, Vector3 row0, Vector3 row1)
+    {
+        var (xv, yv) = BrushPrimitiveAxes(normal);
+        return new(xv * row0.X + yv * row0.Y, xv * row1.X + yv * row1.Y, row0.Z, row1.Z);
+    }
+
     /// <summary>
     /// Q3 "brush primitives" (<c>brushDef</c>): planes as usual, but the texture is a 2x3 matrix already
     /// expressed in normalized (repeat) space, which is exactly our canonical form once lifted onto the
@@ -458,15 +473,12 @@ public static class MapSourceReader
                 _ = ReadFloat(tok);
             }
 
-            var (xv, yv) = BrushPrimitiveAxes(plane.Normal);
-            Vector3 axisU = xv * row0.X + yv * row0.Y;
-            Vector3 axisV = xv * row1.X + yv * row1.Y;
-
             brush.Faces.Add(new VmapFace
             {
                 Plane = plane,
                 Material = shader,
-                Projection = new VmapTexProjection(axisU, axisV, row0.Z, row1.Z),
+                Projection = PrimitiveProjection(plane.Normal, row0, row1),
+                CompilerSource = ctx.PreserveSource ? new(p0, p1, p2, false, row0, row1) : null,
                 ContentFlags = contents,
             });
         }

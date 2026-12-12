@@ -989,7 +989,8 @@ public static class DecorHeadlessRunner
     /// Load a <see cref="VmapDocument"/> from a <c>.vmap</c> (text file or legacy package directory/zip),
     /// compiled <c>.bsp</c> (<see cref="BspToVmap"/>), or NetRadiant <c>.map</c> (<see cref="MapSourceReader"/>).
     /// </summary>
-    public static VmapDocument LoadDocument(string inputPath, out string inputKind, IList<string>? warnings = null)
+    public static VmapDocument LoadDocument(string inputPath, out string inputKind, IList<string>? warnings = null,
+        bool preserveCompilerSource = false)
     {
         ArgumentException.ThrowIfNullOrEmpty(inputPath);
 
@@ -1029,7 +1030,8 @@ public static class DecorHeadlessRunner
                 mapName: mapName,
                 sourcePath: inputPath,
                 sourceHash: VmapPackage.HashBytes(utf8),
-                warnings: warnings);
+                warnings: warnings,
+                preserveCompilerSource: preserveCompilerSource);
         }
 
         // Extension-agnostic content sniff fallback.

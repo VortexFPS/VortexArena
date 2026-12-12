@@ -515,10 +515,31 @@ public sealed class VmapFaceLayer
 }
 
 /// <summary>
+/// Original q3map2 inputs retained for lighting-only edits. Classic rows are
+/// (shiftU, shiftV, rotation) and (scaleU, scaleV, 0). Primitive rows are the
+/// two rows of the brushDef matrix. Never use them over an edited projection.
+/// </summary>
+internal sealed record Q3FaceSource(Vector3 A, Vector3 B, Vector3 C, bool Classic, Vector3 U, Vector3 V)
+{
+    internal bool Matches(VmapFace face)
+    {
+        if (!VmapPlane.TryFromPoints(A, B, C, out var plane) || plane != face.Plane) return false;
+        var projection = Classic
+            ? MapSourceReader.ClassicProjection(plane.Normal, U.X, U.Y, U.Z, V.X, V.Y)
+            : MapSourceReader.PrimitiveProjection(plane.Normal, U, V);
+        var current = face.Projection;
+        return projection.AxisU == current.AxisU && projection.AxisV == current.AxisV &&
+            projection.OffsetU == current.OffsetU && projection.OffsetV == current.OffsetV;
+    }
+}
+
+/// <summary>
 /// One bounding face of a convex brush: its outward plane, its stack of textured layers, and its Q3 flags.
 /// </summary>
 public sealed class VmapFace
 {
+    internal Q3FaceSource? CompilerSource { get; set; }
+
     /// <summary>Outward-facing plane; the brush interior is <c>Dot(Normal, p) &lt;= Dist</c>.</summary>
     public VmapPlane Plane { get; set; }
 
@@ -582,6 +603,7 @@ public sealed class VmapFace
         var copy = new VmapFace
         {
             Plane = Plane,
+            CompilerSource = CompilerSource,
             SurfaceFlags = SurfaceFlags,
             ContentFlags = ContentFlags,
             BlendMapId = BlendMapId,

@@ -5,8 +5,8 @@ using VortexArena.Formats.Vmap;
 
 namespace VortexArena.Formats.Lighting;
 
-/// <summary>Export an edited document to q3map2's brush primitives. The original
-/// .map bypasses this conversion entirely. Unsupported geometry must not disappear.</summary>
+/// <summary>Export an edited document for q3map2. The original .map bypasses
+/// this conversion entirely. Unsupported geometry must not disappear.</summary>
 public static class Q3MapSource
 {
     public static byte[] Export(VmapDocument doc)
@@ -19,6 +19,10 @@ public static class Q3MapSource
         var patches = doc.Patches.ToDictionary(p => p.Id);
         var ownedBrushes = doc.Entities.Where(e => e != world).SelectMany(e => e.BrushIds).ToHashSet();
         var ownedPatches = doc.Entities.Where(e => e != world).SelectMany(e => e.PatchIds).ToHashSet();
+        // q3map2 requires one brush format for the map. Unmodified classic
+        // texdefs allow the compiler to resolve shader dimensions itself.
+        bool classic = doc.Brushes.All(b => b.Faces.All(f =>
+            f.CompilerSource is { Classic: true } src && src.Matches(f)));
         var text = new StringBuilder();
         foreach (var e in doc.Entities.OrderByDescending(e => e == world))
         {
@@ -34,9 +38,9 @@ public static class Q3MapSource
             foreach (var b in e == world ? doc.Brushes.Where(b => !ownedBrushes.Contains(b.Id))
                                          : e.BrushIds.Select(id => brushes[id]))
             {
-                text.AppendLine("{\nbrushDef\n{");
-                foreach (var f in b.Faces) Face(text, f, b.IsDetail);
-                text.AppendLine("}\n}");
+                text.AppendLine(classic ? "{" : "{\nbrushDef\n{");
+                foreach (var f in b.Faces) Face(text, f, b.IsDetail, classic);
+                text.AppendLine(classic ? "}" : "}\n}");
             }
             foreach (var p in e == world ? doc.Patches.Where(p => !ownedPatches.Contains(p.Id))
                                          : e.PatchIds.Select(id => patches[id]))
@@ -78,8 +82,19 @@ public static class Q3MapSource
         ? value.ToString("R", CultureInfo.InvariantCulture) : throw new InvalidDataException("Nonfinite brush data.");
     private static string Vec(Vector3 p) => $"{F(p.X)} {F(p.Y)} {F(p.Z)}";
 
-    private static void Face(StringBuilder text, VmapFace face, bool detail)
+    private static void Face(StringBuilder text, VmapFace face, bool detail, bool classic)
     {
+        string texture = Texture(face.Material);
+        int contents = detail ? 0x08000000 : 0;
+        if (face.CompilerSource is { } src && src.Classic == classic && src.Matches(face))
+        {
+            text.Append($"( {Vec(src.A)} ) ( {Vec(src.B)} ) ( {Vec(src.C)} ) ");
+            if (classic)
+                text.AppendLine($"{texture} {Vec(src.U)} {F(src.V.X)} {F(src.V.Y)} {contents} 0 0");
+            else
+                text.AppendLine($"( ( {Vec(src.U)} ) ( {Vec(src.V)} ) ) {texture} {contents} 0 0");
+            return;
+        }
         var n = Vector3.Normalize(face.Plane.Normal);
         var center = n * face.Plane.Dist;
         // q3map2 ComputeAxisBase. Cross(s,t) points into the solid. Remove the
@@ -90,6 +105,6 @@ public static class Q3MapSource
         var uv = face.Projection;
         text.Append($"( {Vec(center + s * 128)} ) ( {Vec(center)} ) ( {Vec(center - t * 128)} ) ");
         text.Append($"( {Row(uv.AxisU, uv.OffsetU)} {Row(uv.AxisV, uv.OffsetV)} ) ");
-        text.AppendLine($"{Texture(face.Material)} {(detail ? 0x08000000 : 0)} 0 0");
+        text.AppendLine($"{texture} {contents} 0 0");
     }
 }

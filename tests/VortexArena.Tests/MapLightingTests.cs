@@ -95,6 +95,42 @@ public sealed class MapLightingTests
     }
 
     [Fact]
+    public void LightingEditRetainsOriginalFaceDefinitionsUntilPlaneOrProjectionChanges()
+    {
+        const string source = """
+            {
+            "classname" "worldspawn"
+            {
+            ( 0 0 0 ) ( 0 1 0 ) ( 0 0 1 ) vx/matte 4 -8 17 0.5 1.25 0 0 0
+            ( 0 0 0 ) ( 0 0 1 ) ( 1 0 0 ) vx/matte 0 0 0 1 1 0 0 0
+            ( 0 0 0 ) ( 1 0 0 ) ( 0 1 0 ) vx/matte 0 0 0 1 1 0 0 0
+            ( 32 0 0 ) ( 0 0 32 ) ( 0 32 0 ) vx/matte 0 0 0 1 1 0 0 0
+            }
+            }
+            """;
+        static string Export(VmapDocument doc) => System.Text.Encoding.UTF8.GetString(Q3MapSource.Export(doc));
+        var ordinary = MapSourceReader.Read(source);
+        Assert.DoesNotContain(" classic ", VmapText.Write(ordinary));
+        var doc = VmapText.Read(VmapText.Write(MapSourceReader.Read(source, preserveCompilerSource: true)));
+        doc.Worldspawn()!.Fields["ambient"] = "24";
+        doc.Brushes[0] = doc.Brushes[0].Clone();
+        Assert.Contains("( 0 0 0 ) ( 0 1 0 ) ( 0 0 1 ) vx/matte 4 -8 17 0.5 1.25", Export(doc));
+        var face = doc.Brushes[0].Faces[0];
+        var original = face.Plane;
+        face.Plane = new(original.Normal, 2);
+        string moved = Export(doc);
+        Assert.Contains("brushDef", moved);
+        Assert.Equal(2, MapSourceReader.Read(moved).Brushes[0].Faces[0].Plane.Dist);
+        face.Plane = original;
+        var uv = face.Projection;
+        uv.OffsetU = 0.125f;
+        face.Projection = uv;
+        string reprojected = Export(VmapText.Read(VmapText.Write(doc)));
+        Assert.Contains("brushDef", reprojected);
+        Assert.Equal(0.125f, MapSourceReader.Read(reprojected).Brushes[0].Faces[0].Projection.OffsetU);
+    }
+
+    [Fact]
     public void BrushPrimitiveExportRetainsPlanarUvsIncludingObliqueFaces()
     {
         var doc = new VmapDocument();

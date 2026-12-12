@@ -34,6 +34,7 @@ namespace VortexArena.Formats.Vmap;
 ///   grp &lt;id&gt; &lt;hidden&gt; "name"             group
 ///   b   &lt;id&gt; &lt;detail&gt; &lt;contents&gt; &lt;submodel&gt; &lt;tool&gt; &lt;group&gt;
 ///   f   &lt;nx ny nz d&gt; &lt;mat&gt; &lt;surf&gt; &lt;cont&gt; &lt;blend&gt; &lt;ux uy uz  vx vy vz  ou ov&gt;      face of the last b
+///       optional suffix for compiler imports: classic|brushDef &lt;p0 p1 p2 row0 row1&gt; (five triples)
 ///   l   &lt;mat&gt; &lt;mode&gt; &lt;chan&gt; &lt;ux uy uz  vx vy vz  ou ov&gt;                          layer above the last f
 ///   p   &lt;id&gt; &lt;mat&gt; &lt;w&gt; &lt;h&gt; &lt;surf&gt; &lt;cont&gt; &lt;group&gt;
 ///   c   &lt;x y z&gt; &lt;u v&gt;                    control point of the last p; w*h of them follow
@@ -176,6 +177,17 @@ public static class VmapText
                     .Append(' ').Append(f.SurfaceFlags).Append(' ').Append(f.ContentFlags)
                     .Append(' ').Append(f.BlendMapId).Append(' ');
                 Projection(sb, baseLayer.Projection);
+                // Older readers already ignore trailing face fields. Retire
+                // source values as soon as geometry or UV edits supersede them.
+                if (f.CompilerSource is { } src && src.Matches(f))
+                {
+                    sb.Append(src.Classic ? " classic " : " brushDef ");
+                    Vec3(sb, src.A);
+                    Vec3(sb.Append(' '), src.B);
+                    Vec3(sb.Append(' '), src.C);
+                    Vec3(sb.Append(' '), src.U);
+                    Vec3(sb.Append(' '), src.V);
+                }
                 sb.Append('\n');
 
                 for (int i = 1; i < f.Layers.Count; i++)
@@ -669,6 +681,13 @@ public static class VmapText
                         BlendMapId = Int(tok[8], lineNumber),
                         Projection = ReadProjection(tok, 9, lineNumber),
                     };
+                    if (tok.Length > 17 && tok[17] is "classic" or "brushDef")
+                    {
+                        Need(tok, 33, lineNumber);
+                        face.CompilerSource = new(ReadVec3(tok, 18, lineNumber), ReadVec3(tok, 21, lineNumber),
+                            ReadVec3(tok, 24, lineNumber), tok[17] == "classic",
+                            ReadVec3(tok, 27, lineNumber), ReadVec3(tok, 30, lineNumber));
+                    }
                     brush.Faces.Add(face);
                     break;
                 }

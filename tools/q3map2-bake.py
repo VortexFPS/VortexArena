@@ -13,7 +13,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def box(lo, hi):
+def box(lo, hi, *, slope=0):
     lines = ['{']
     for axis in range(3):
         for high in (False, True):
@@ -23,6 +23,8 @@ def box(lo, hi):
             a, b = base.copy(), base.copy()
             a[(axis + 1) % 3] += 64
             b[(axis + 2) % 3] += 64
+            if axis == 2 and high:
+                a[2] += slope
             points = [base, b, a] if high else [base, a, b]
             lines.append(' '.join('( %d %d %d )' % tuple(p) for p in points)
                          + ' vx/matte 0 0 0 1 1 0 0 0')
@@ -35,6 +37,12 @@ def room(name):
              box((-128, -144, 0), (128, -128, 192)), box((-128, 128, 0), (128, 144, 192))]
     if name in ('occluded', 'bounce'):
         walls.append(box((-8, -64, 0), (8, 64, 136)))
+    if name == 'primitive':
+        # An oblique top plane and asymmetric texture matrix. Reconstructing
+        # these from a normalized plane can perturb both vertices and lighting.
+        walls.append(box((-40, -40, 0), (40, 40, 64), slope=31))
+        projection = '( ( 0.028125 -0.003 0.375 ) ( 0.00625 0.03125 -0.225 ) ) vx/matte'
+        walls = ['{\nbrushDef\n' + w.replace('vx/matte 0 0 0 1 1', projection) + '\n}' for w in walls]
     if name == 'curve':
         # A curved, lightmapped patch with asymmetric UVs and a non-default model grid.
         walls.append('''{
@@ -104,12 +112,12 @@ def compare(name, reference, output, external=None):
                 raise RuntimeError(f'{name} {label}: {len(ref)} vs {len(encoded)} bytes, '
                                    f'{sum(a != b for a,b in zip(ref, encoded))} differences in common range')
 
-        for i in range(1, 17):
-            # The entity lump includes compiler command paths. It carries no sampled
-            # lighting. Vertex, surface, triangle, page, grid and PVS bytes must match.
+        for i in range(17):
             equal('lump ' + str(i), lump(reference, i), lump(actual, i))
+        # This compiler records the lighting flags but omits the temporary
+        # filesystem paths. Also gate on the header, directory and padding.
+        equal('complete BSP', reference, actual)
         if external is not None:
-            equal('release BSP', reference, actual)
             equal('external pages', external, (saved / 'pages.rgb').read_bytes())
         rgb = external if external is not None else lump(reference, 14)
         grid = lump(reference, 15)
@@ -122,7 +130,9 @@ def compare(name, reference, output, external=None):
         equal('decoded light grid', grid, (saved / 'grid.bin').read_bytes())
         print(json.dumps(dict(scene=name, source='release' if external is not None else 'fresh q3map2',
                               faces=len(lump(reference, 13)) // 104, vertices=len(vertices) // 44,
-                              rgbBytes=len(rgb), gridBytes=len(grid), comparedLumps=16, differentBytes=0,
+                              rgbBytes=len(rgb), gridBytes=len(grid), comparedLumps=17, differentBytes=0,
+                              bspBytes=len(reference), referenceBspSha256=hashlib.sha256(reference).hexdigest(),
+                              savedBspSha256=hashlib.sha256(actual).hexdigest(),
                               pageSha256=hashlib.sha256(rgb).hexdigest())), flush=True)
 
 
@@ -163,7 +173,7 @@ def check_room(args, name, root):
         if not any(struct.unpack_from('<i', faces, i+8)[0] == 2 for i in range(0, len(faces), 104)):
             raise RuntimeError('Compiler lost the test patch')
     compare(name, reference, output)
-    if name in ('point', 'curve'):
+    if name in ('point', 'curve', 'primitive'):
         text = output.read_text()
         changed = text.replace('"light" "120"', '"light" "260"')
         if text == changed:
@@ -182,16 +192,14 @@ def check_room(args, name, root):
             raise RuntimeError('Edited light kept stale pages')
         if len(lump(edited, 13)) != len(lump(reference, 13)):
             raise RuntimeError('Re-export changed face count')
-        # Also edit the original classic map independently. A bug in the brush
+        # Also edit the original map independently. A bug in the brush
         # exporter must not pass just because both compilers saw the same mistake.
         direct = target.with_name('direct.map')
         direct.write_text(src.read_text().replace('"light" "120"', '"light" "260"'))
         direct_edit = reference_compile(args, base, direct, count)
-        for i in (13, 14, 15):
-            if lump(direct_edit, i) != lump(edited, i):
-                raise RuntimeError(f'{name} changed compiler lighting on source round trip (lump {i})')
-        if vertex_lighting(direct_edit) != vertex_lighting(edited):
-            raise RuntimeError(f'{name} changed vertex lighting on source round trip')
+        if direct_edit != edited:
+            changed = [i for i in range(17) if lump(direct_edit, i) != lump(edited, i)]
+            raise RuntimeError(f'{name} changed compiler data on source round trip (changed lumps {changed})')
         compare(name + '-edited', edited, rebaked)
 
 
@@ -249,7 +257,7 @@ def main():
     if args.base or args.spacing != 8 or args.source or args.output:
         parser.error('controlled fixtures require isolated assets and spacing 8')
     if args.check:
-        for name in ('point', 'color', 'spot', 'occluded', 'bounce', 'curve', 'emitter'):
+        for name in ('point', 'color', 'spot', 'occluded', 'bounce', 'curve', 'primitive', 'emitter'):
             with tempfile.TemporaryDirectory() as tmp:
                 check_room(args, name, Path(tmp))
     if args.check_packs:

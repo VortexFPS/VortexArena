@@ -70,7 +70,8 @@ internal static class Light
         for (int i = 3; i < args.Length; i += 2)
             if (i + 1 == args.Length || !options.TryAdd(args[i], args[i + 1]))
                 throw new ArgumentException($"Invalid option {args[i]}");
-        var doc = DecorHeadlessRunner.LoadDocument(args[0], out var kind);
+        var doc = DecorHeadlessRunner.LoadDocument(args[0], out var kind,
+            preserveCompilerSource: settings.Path == LightingPath.Q3Map2);
         var world = doc.Worldspawn() ?? throw new InvalidDataException("Missing worldspawn.");
         world.Fields[MapLighting.Key] = args[2];
         world.Fields.Remove(CompiledLight.SourceKey);

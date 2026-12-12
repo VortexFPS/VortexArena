@@ -236,6 +236,10 @@ varying vec3 v_eye_model; // camera minus vertex in modelspace (deluxe specular 
 vec3 srgb_to_linear(vec3 c) {
     return mix(c * (1.0 / 12.92), pow((c + 0.055) * (1.0 / 1.055), vec3(2.4)), step(vec3(0.04045), c));
 }
+vec3 linear_to_srgb(vec3 c) {
+    vec3 clamped = max(c, vec3(0.0));
+    return mix(clamped * 12.92, pow(clamped, vec3(1.0 / 2.4)) * 1.055 - 0.055, step(vec3(0.0031308), clamped));
+}
 @@DPLIGHT@@
 void vertex() {
     // In vertex() the basis is modelspace (pre view transform) — the same space the deluxemap encodes the
@@ -368,13 +372,22 @@ void fragment() {
     if (dp_framebuffer > 0.5 && dp_usenormalmap > 0.5) { NORMAL = rn; }
     // In sRGB mode combined is linear (let Godot encode it). In the default gamma-space mode it's the
     // display-ready value, so pre-encode it to linear to cancel Godot's linear->sRGB output transform.
+    // On the Compatibility (GLES3) renderer the 3D buffer already holds display (sRGB) values with no
+    // linear->sRGB output transform, so linear_combine encodes to sRGB and display modes pass through raw.
     // The baked result goes to EMISSION, not ALBEDO: emission is not affected by lighting, so the static
     // lightmap look survives exactly as-is and dynamic lights ADD to it rather than replacing it.
-    EMISSION = linear_combine ? combined
+#if CURRENT_RENDERER == RENDERER_COMPATIBILITY
+    vec3 out_emission = linear_combine ? linear_to_srgb(combined) : clamp(combined, vec3(0.0), vec3(1.0));
+    vec3 out_albedo = (linear_combine ? linear_to_srgb(albedo) : albedo) * map_tint;
+#else
+    vec3 out_emission = linear_combine ? combined
         : (dp_framebuffer > 0.5 ? clamp(combined, vec3(0.0), vec3(1.0)) : srgb_to_linear(combined));
+    vec3 out_albedo = (linear_combine || dp_framebuffer > 0.5 ? albedo : srgb_to_linear(albedo)) * map_tint;
+#endif
+    EMISSION = out_emission;
     // Linear diffuse for the dynamic-light term below. Tinted to match, so a dlight on a tinted map picks up
     // the tint too.
-    ALBEDO = (linear_combine || dp_framebuffer > 0.5 ? albedo : srgb_to_linear(albedo)) * map_tint;
+    ALBEDO = out_albedo;
     // World surfaces are OPAQUE: do NOT write ALPHA. Writing it pushes the material into Godot's transparent
     // pass, which is depth-sorted per-object and doesn't occlude — i.e. you'd see through walls. Masked
     // surfaces (grates/foliage) instead alpha-TEST via discard below, which stays in the opaque pass.
@@ -511,7 +524,7 @@ void light() {
     /// <summary>The line of <see cref="Code"/> after which the translucent variant writes ALPHA. A constant, and
     /// checked: the replacement used to name a line that a later edit had rewritten, so the variant silently
     /// stayed opaque and lightmapped glass was a solid wall.</summary>
-    internal const string TranslucentAnchor = "    ALBEDO = (linear_combine || dp_framebuffer > 0.5 ? albedo : srgb_to_linear(albedo)) * map_tint;\n";
+    internal const string TranslucentAnchor = "    ALBEDO = out_albedo;\n";
 
     internal static string MakeTranslucent(string code)
     {

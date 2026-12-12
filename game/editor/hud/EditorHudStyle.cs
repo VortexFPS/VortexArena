@@ -87,15 +87,22 @@ public static class EditorHudStyle
     private static readonly StringName TypeHSeparator = new("HSeparator");
     private static readonly StringName TypeVSeparator = new("VSeparator");
 
-    /// <summary>Primary body font (Xolonium regular from <see cref="MenuSkin"/> or HUD fallback).</summary>
-    public static Font? BodyFont => MenuSkin.BodyFont ?? HudPanel.HudFont;
+    /// <summary>Primary body font (scalable Xolonium regular from <see cref="MenuSkin"/> or HUD fallback).
+    /// Uses <see cref="MenuSkin.RawBodyFont"/> rather than <see cref="MenuSkin.BodyFont"/> because the latter
+    /// is a fixed-size bitmap font pre-scaled for <see cref="MenuRoot"/>'s 1080p design canvas and would ignore
+    /// editor font sizes and blow up 2× in pixel-space viewports like 960×540.</summary>
+    public static Font? BodyFont => MenuSkin.RawBodyFont ?? HudPanel.HudFont;
 
-    /// <summary>Bold header/keycap font (Xolonium bold from <see cref="MenuSkin"/> or HUD fallback).</summary>
-    public static Font? BoldFont => MenuSkin.BoldFont ?? HudSkin.BoldFont ?? BodyFont;
+    /// <summary>Bold header/keycap font (scalable Xolonium bold from <see cref="MenuSkin"/> or HUD fallback).</summary>
+    public static Font? BoldFont => MenuSkin.RawBoldFont ?? HudSkin.BoldFont ?? BodyFont;
 
     /// <summary>Clamp a raw <c>cl_editor_hud_scale</c> cvar value to the supported display range.</summary>
     public static float ClampScale(float scale)
-        => float.IsFinite(scale) ? Math.Clamp(scale, MinScale, MaxScale) : 1f;
+        => Formats.Vmap.EditorHudResponsiveLayout.ClampScale(scale);
+
+    /// <summary>Fit <paramref name="scale"/> for narrow/short viewports (e.g. 960×540) without changing 1280×720+.</summary>
+    public static float FitScaleForViewport(float scale, Vector2 viewportSize)
+        => Formats.Vmap.EditorHudResponsiveLayout.FitScaleForViewport(scale, viewportSize.X, viewportSize.Y);
 
     /// <summary>Scale a logical pixel metric by <paramref name="scale"/>, rounded to at least 1px.</summary>
     public static int Px(float basePx, float scale = 1f)

@@ -37,10 +37,15 @@ arrangement for that code. No SDK binaries or vendor detection shortcuts are inc
 
 ## Repeat the renderer check
 
-Use a Debug build and installed `data/maps/fuse.pk3` and `shared.pk3`. On Linux,
+Use a Debug build and the pinned map packs in `data/maps/` (from `./vx maps` /
+`data/maps.lock.json`; Fuse requires `fuse.pk3`, `shared.pk3`, and `space-elevator.pk3`
+for `textures/map_space-elevator/hangwires`). On Linux,
 with the shared machine's client slot free, run from the project root in Bash.
 Each invocation starts one Godot process on a private X display. Keep the same disposable
 profile for the editor check. Never use a real player profile here.
+For a full OpenGL Compatibility match on Linux, switch to the Safe render thread
+first (`./vx build --no-render-thread`) because Godot 4.6.3's experimental separate
+render thread (`driver/threads/thread_model=2`) aborts during Compatibility loading.
 
 ```bash
 dotnet build VortexArena.csproj -c Debug
@@ -77,25 +82,23 @@ These checks cover rendering correctness, not frame rate.
 ## Local verification on Fuse
 
 Godot 4.6.3 .NET Debug on Linux, Mesa llvmpipe. Both Debug and Release built.
-All four renderer probes printed PASS. The editor probe completed in its own log
-after the outer shell ended, so its process exit code was unavailable.
+All renderer probes exited 0 and printed PASS.
 
 | Check | Observed |
 | --- | --- |
 | Forward+ fixed camera and match | Native 960×540. At 67% the renderer reported 643×361 with bilinear and FSR 2.2. |
 | Resize with Video open | FSR 2.2 rendered 536×335 to 800×500. No invalid font handles after preserving the bitmap face during rebake. |
 | Config round trip | Saved 0.67 and mode 1, reverted to native on invalid input, reloaded 536×335 FSR 1. |
-| Editor restart | Loaded 0.67 and mode 1, rendered 960×540 to 960×540. Toolbars are crowded at this size. |
-| Compatibility | Both FSR requests used bilinear. The fixed view was very dark even at native. |
+| Editor restart | Loaded 0.67 and mode 1, rendered 960×540 to 960×540. Switching editor HUD fonts from 1080p menu-space `DpBitmapFont` to scalable `MenuSkin.RawBodyFont`/`RawBoldFont`, scaling below 1180×640, and lifting Quick Tour above the Blocks bottom dock removed all toolbar clipping and overlap at 960×540. |
+| Compatibility | Both FSR requests fell back to bilinear. Fixed view and full match now match Forward+ brightness after skipping `InverseOutputTable()` / `ForEngine` pre-encoding on `gl_compatibility` and guarding `LightmapShader`, `PlayerSkinShader`, and `dp_fb` with `#if CURRENT_RENDERER == RENDERER_COMPATIBILITY`. |
+| Missing texture audit | `r_missingtextures fuse` reports `108 textures, 0 missing, 0 partial (0 of 6292 faces affected)` once `space-elevator.pk3` is present in `data/maps/`. |
+| Render thread A/B | `thread_model=2` (Separate) logs 3–4× `p_image->is_empty()` in Forward+ `_texture_2d_update` during loading, exits with the documented `finalize`/`ObjectDB` warning, and aborts (`CowData::get(0)`) on a full Compatibility match. `thread_model=1` (Safe) runs both Forward+ and Compatibility full matches with zero errors, zero leaks, and clean exit 0. |
 | Canvas | All 128 alternating one-pixel samples stayed black or white in both fixed-view runs. |
 
 FSR 2.2 retained more ramp and grille detail than bilinear. Fine screen textures
-were softer than native in the live match. The magenta checkerboard appeared in
-both native and scaled frames. Fuse reported a missing texture on five faces.
-The match and editor also logged empty texture updates during loading. Forward+
-logged the separate render thread shutdown warning documented in project.godot.
+were softer than native in the live match.
 
-The four storage tests passed with
-`DOTNET_ROLL_FORWARD=Major dotnet test tests/VortexArena.Tests/VortexArena.Tests.csproj --filter FullyQualifiedName~ArchivedNamesToPersist`
+The targeted unit tests passed (112/112) with
+`DOTNET_ROLL_FORWARD=Major dotnet test tests/VortexArena.Tests/VortexArena.Tests.csproj --filter "FullyQualifiedName~EditorHudH910Tests|FullyQualifiedName~LegacyColourTests|FullyQualifiedName~DarkPlacesRenderTests|FullyQualifiedName~ArchivedNamesToPersist"`
 on the .NET 10 host. The standard perf smoke uses a map outside this check's
 scope. No hardware speedup, motion quality or DLSS result is claimed.

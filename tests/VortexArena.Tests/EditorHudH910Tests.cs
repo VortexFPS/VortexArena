@@ -315,4 +315,37 @@ public class EditorHudH910Tests
         Assert.Equal(0, tour.CurrentStep);
         Assert.True(tour.IsFirstStep);
     }
+
+    // =========================================================================
+    //  EditorHudResponsiveLayout — small viewport scaling and tour placement
+    // =========================================================================
+
+    [Fact]
+    public void ResponsiveScaleLeavesStandardResolutionsUntouchedAndShrinksAt960x540()
+    {
+        Assert.Equal(1.0f, EditorHudResponsiveLayout.FitScaleForViewport(1.0f, 1280f, 720f), precision: 4);
+        Assert.Equal(1.0f, EditorHudResponsiveLayout.FitScaleForViewport(1.0f, 1920f, 1080f), precision: 4);
+
+        float small = EditorHudResponsiveLayout.FitScaleForViewport(1.0f, 960f, 540f);
+        Assert.InRange(small, EditorHudResponsiveLayout.MinScale, 0.85f);
+
+        // Extremely small viewports still respect MinScale.
+        Assert.Equal(EditorHudResponsiveLayout.MinScale, EditorHudResponsiveLayout.FitScaleForViewport(1.0f, 640f, 360f), precision: 4);
+    }
+
+    [Fact]
+    public void TourPlacementLiftsAboveBlocksDockOnNarrowViewportsAndStaysInsideBounds()
+    {
+        float smallScale = EditorHudResponsiveLayout.FitScaleForViewport(1.0f, 960f, 540f);
+        EditorTourPlacement fly = EditorHudResponsiveLayout.ComputeTourPlacement(smallScale, 960f, 540f, avoidBlocksBottomDock: false);
+        EditorTourPlacement blocks = EditorHudResponsiveLayout.ComputeTourPlacement(smallScale, 960f, 540f, avoidBlocksBottomDock: true);
+
+        Assert.True(blocks.BottomClearPx > fly.BottomClearPx, "Blocks workspace on 960x540 must lift tour above the bottom dock");
+        Assert.True(blocks.WidthPx + blocks.RightMarginPx * 2 <= 960);
+
+        // Wide 1920x1080 has room beside the centered Blocks dock, so no lift is needed.
+        EditorTourPlacement wideBlocks = EditorHudResponsiveLayout.ComputeTourPlacement(1.0f, 1920f, 1080f, avoidBlocksBottomDock: true);
+        EditorTourPlacement wideFly = EditorHudResponsiveLayout.ComputeTourPlacement(1.0f, 1920f, 1080f, avoidBlocksBottomDock: false);
+        Assert.Equal(wideFly.BottomClearPx, wideBlocks.BottomClearPx);
+    }
 }

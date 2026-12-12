@@ -243,7 +243,11 @@ vec3 skin_to_linear(vec3 c) {
     return mix(c * (1.0 / 12.92), pow((max(c, vec3(0.0)) + 0.055) * (1.0 / 1.055), vec3(2.4)), step(vec3(0.04045), c));
 }
 vec3 skin_to_display(vec3 c) {
+#if CURRENT_RENDERER == RENDERER_COMPATIBILITY
+    return c;
+#else
     return mix(c * 12.92, 1.055 * pow(max(c, vec3(0.0)), vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), c));
+#endif
 }
 
 void vertex() {
@@ -406,7 +410,11 @@ void fragment() {
                 if (!(model_light_gamma > 2.5 || grid_lit > 2.5 || no_grid)) { light_albedo = d_tex * d_mod; }
                 v_shadowable = clamp(res - d_glow, vec3(0.0), vec3(1.0));
             } else {
+#if CURRENT_RENDERER == RENDERER_COMPATIBILITY
+                lit = res;
+#else
                 lit = skin_to_linear(res);
+#endif
             }
         } else if (model_light_gamma > 0.5) {
             // Gamma-faithful (A): rebuild the authored gamma texels ((a*b)^(1/g) == a^(1/g)*b^(1/g), so the

@@ -4,6 +4,7 @@ Operational reference for building, running, and smoke-testing the port. A scrat
 "Tricks & techniques" section as we learn more** (visual tests, profiling, dedicated server, etc.).
 Performance capture + hitch diagnosis has its own playbook: **[PERF-DEBUGGING.md](PERF-DEBUGGING.md)**
 (`tools/perf-run.ps1` → `tools/perf-report.py`).
+For game resolution, upscaler choices and the live renderer check, see [RENDER-SCALE.md](RENDER-SCALE.md).
 
 ---
 

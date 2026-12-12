@@ -121,7 +121,10 @@ public static class DpBitmapFont
         _ = DpText.Look;
         entry.Generation = DpText.Generation;
         FontFile font = entry.Font;
-        font.ClearCache();
+        // Shaped labels keep the face RID across a window resize. ClearCache frees that
+        // RID, leaving the text server with dangling glyph references while the menu
+        // reflows. Rebuild just our size data and notify after the new atlas is ready.
+        font.ClearSizeCache(0);
         font.FixedSize = entry.Key;
 
         Vector2 window = Godot.Engine.GetMainLoop() is SceneTree tree ? tree.Root.Size : new Vector2(1280, 720);
@@ -247,5 +250,6 @@ public static class DpBitmapFont
         Godot.Collections.Array<Font> fallbacks = new();
         foreach (FontFile face in faces) fallbacks.Add(face);
         font.Fallbacks = fallbacks;
+        font.EmitChanged();
     }
 }

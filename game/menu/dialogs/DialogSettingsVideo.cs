@@ -54,11 +54,19 @@ public partial class DialogSettingsVideo : QcTab
             TD(1, 3, Qc.CheckEx(2, 0, "r_viewfbo", "High-quality frame buffer"));
 
         TR();
+            TD(1, 1.2f, Qc.Label("3D render scale:"));
+            TD(1, 1.8f, Qc.Mixed("r_viewscale",
+                "Live in matches. Lower values draw fewer pixels but lose detail. HUD and editor stay native.")
+                .Add("50%", 0.5f).Add("59%", 0.59f).Add("67%", 0.67f).Add("75%", 0.75f)
+                .Add("85%", 0.85f).Add("Native", 1).Done(10f / 9f));
         TR();
-            TD(1, 1.2f, Qc.Label("Resolution scaling:"));
-            TD(1, 1.8f, Qc.Slider(0.5f, 2, 0.25f, "r_viewscale",
-                "Screen or window size multiplier, above 1x does antialiasing, below 1x may help slow GPUs",
-                "%sx", QcLook.DefaultValueSpace * 10f / 9f));
+            TD(1, 1.2f, Qc.Label("Upscaler:"));
+            if (Client.GameRenderScale.SupportsFsr)
+                TD(1, 1.8f, Qc.Mixed("r_upscaler",
+                    "Below native only. Bilinear is fast but soft. FSR 1 sharpens edges. FSR 2.2 replaces MSAA and can leave motion trails.")
+                    .Add("Bilinear", 0).Add("FSR 1", 1).Add("FSR 2.2", 2).Done(10f / 9f));
+            else
+                TD(1, 1.8f, Qc.Label("Bilinear (FSR needs Forward+)"));
         TR();
             TD(1, 1.2f, Qc.Label("Anisotropy:"));
             TD(1, 1.8f, Qc.Mixed("gl_texture_anisotropy", "Anisotropic filtering quality", "%sx")

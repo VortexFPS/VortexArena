@@ -451,6 +451,81 @@ public sealed class WarpzoneDynamicTests
         Near(wireFrame.ToRoom(cmd2.ViewAngles), convertedAim);
     }
 
+    [Fact]
+    public void RemoteTopologyFollowsMovementAndReconnectWithoutReplacingMeshes()
+    {
+        var (services, server) = Setup();
+        Entity a = SpawnZone(services, "*1", "a", "b", moving: true);
+        SpawnZone(services, "*2", "b", "");
+        SpawnZone(services, "*3", "c", "");
+        server.InitMapZones();
+        var remote = new WarpzoneStateWire.Receiver();
+        int bindings = 0;
+        remote.MembershipChanged += () => bindings++;
+        void Publish()
+        {
+            var writer = new BitWriter();
+            WarpzoneStateWire.Write(writer, server.Zones.Select(z => new WarpzoneStateWire.Entry(
+                int.Parse(z.Trigger!.Model[1..]), z.Partner is null ? 0 : int.Parse(z.Partner.Trigger!.Model[1..]),
+                z.Trigger.Origin, z.Trigger.Angles, z.Trigger.Mins, z.Trigger.Maxs, z.InOrigin, z.InAngles)).ToArray());
+            var reader = new BitReader(writer.WrittenSpan);
+            Assert.True(remote.Receive(ref reader));
+            Assert.Equal(0, reader.Remaining);
+        }
+
+        Publish();
+        var entry = remote.Manager.Zones[0];
+        Assert.Same(remote.Manager.Zones[1], entry.Partner);
+        services.Entities.SetOrigin(a, new(38, 83, 1));
+        a.Angles = new(0, 90, 0);
+        server.ThinkMovingZones();
+        Publish();
+        Assert.Same(entry, remote.Manager.Zones[0]);
+        Near(a.Origin, entry.Trigger!.Origin);
+        Near(a.Angles, entry.Trigger.Angles);
+        Assert.True(entry.Transform.Matches(server.Zones[0].Transform));
+
+        server.Zones[0].Target = "c";
+        server.Reconnect();
+        Publish();
+        Assert.Same(remote.Manager.Zones[2], entry.Partner);
+        Assert.False(remote.Manager.Zones[1].Linked);
+        Assert.Equal(1, bindings);
+        var t = server.Zones[0].Transform;
+        var player = new Entity { Origin = t.InOrigin - 3 * t.InForward, Velocity = -360 * t.InForward };
+        Assert.True(remote.Manager.MovePlayer(player, t.InOrigin + t.InForward, predicted: true));
+        Near(t.OutOrigin + 3 * t.OutForward, player.Origin);
+        Near(360 * t.OutForward, player.Velocity);
+    }
+
+    [Fact]
+    public void InvalidOrPartialPortalSetCannotCorruptLiveState()
+    {
+        var remote = new WarpzoneStateWire.Receiver();
+        var zone = new WarpzoneStateWire.Entry(1, 0, default, default, -Vector3.One, Vector3.One, default, default);
+        var writer = new BitWriter();
+        bool Apply(params WarpzoneStateWire.Entry[] entries)
+        {
+            writer.Reset();
+            WarpzoneStateWire.Write(writer, entries);
+            var reader = new BitReader(writer.WrittenSpan);
+            return remote.Receive(ref reader);
+        }
+        Assert.True(Apply(zone));
+        var original = remote.Manager;
+        Assert.False(Apply(zone, zone));
+        Assert.False(Apply(zone with { Destination = 9 }));
+        Assert.False(Apply(zone with { Model = 0 }));
+        Assert.False(Apply(zone with { Mins = new(5) }));
+        Assert.False(Apply(zone with { PlaneAngles = new(float.NaN) }));
+        var truncated = new BitReader(writer.WrittenSpan[..^1]);
+        Assert.False(remote.Receive(ref truncated));
+        Assert.Same(original, remote.Manager);
+        Assert.Single(original.Zones);
+        Assert.True(Apply());
+        Assert.Empty(remote.Manager.Zones);
+    }
+
     private sealed class LinearWalk(WarpzoneManager? zones) : IMovementStep
     {
         public void Step(ref PredictedState state, in InputCommand cmd, in PlayerState vars)

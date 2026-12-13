@@ -2342,15 +2342,14 @@ public sealed partial class NetGame : Node3D
         // broadcast effect/sound costs the dedicated host nothing beyond the packet decode.
         if (_client is not null && !_dedicatedSlim)
         {
-            _entityView = new ClientEntityView(_client, _render)
-            {
-                LocalViewLocationAim = () => _viewAngles,
-            };
+            _entityView = new ClientEntityView(_client, _render);
             // Third-person carried weapons: build each remote player's held weapon from the asset pipeline
             // (RC6) instead of the gray placeholder box — same v_ model the first-person viewmodel uses.
             _entityView.WeaponModelFactory = BuildWeaponWorldModel;
             _entityView.LocalBgmModel = _bgmModels is { } bgmModels ? bgmModels.RendersAlias : null;
             AddChild(_entityView);
+            // Publish this frame's proxies before ClientWorld poses and splits their meshes.
+            MoveChild(_entityView, _render.GetIndex());
 
             // Surface decoded effects/sounds to the renderer as packets arrive: effects → particles, sounds →
             // spatial AudioStreamPlayer3D (DP SV_StartSound). Announcer voices are wired separately in
@@ -2370,8 +2369,8 @@ public sealed partial class NetGame : Node3D
             _render.EntityOriginResolver = ResolveEntityOrigin;
         }
 
-        // The editor's world-space alignment grid (E2). Added unconditionally but hidden until
-        // cl_editor_grid is set: it is a full-screen pass that costs nothing while invisible, and having it
+        // The editor's world-space alignment grid (E2). Visible only while editing with
+        // cl_editor_grid set: it is a full-screen pass that costs nothing while invisible, and having it
         // resident means the `editor_grid` bind works instantly instead of building a shader on first toggle
         // (which would be a pipeline-compile hitch at exactly the wrong moment).
         LoadTimeline.Handle editorNodes = LoadTimeline.Open("editor.nodes");
@@ -5018,7 +5017,7 @@ public sealed partial class NetGame : Node3D
         // Rationale + risks: docs/TROUBLESHOOTING.md.
         _client.RecentHitch = _hitchHoldCv && rawDt > HitchFrameSeconds; // hitch detection must see the REAL frame
         using (VortexArena.Game.Client.FrameProfiler.Scope("ng.poll"))
-            _client.Poll();
+            _client.Poll(_localPauseSlowmo is not null);
 
         if (!_connectFailed && OnConnectionFailed is not null)
             CheckConnectionFailure();
@@ -5534,7 +5533,8 @@ public sealed partial class NetGame : Node3D
         // per frame; finish + quit when the scripted input is exhausted. Inert unless --camera-trace was passed.
         if (CameraTrace.Active && _cameraReady && _carrier is not null && _client is { Health: > 0 } && !IsLocalObserving)
         {
-            bool waitingRemoteStart = _server is null && CameraTrace.StartOrigin is not null;
+            bool waitingRemoteStart = _server is null
+                && (CameraTrace.StartOrigin is not null || CameraTrace.WaitForPlayerAt is not null);
             if (!waitingRemoteStart)
             {
                 CameraTrace.RemoteSample[]? remotes = null;
@@ -14480,7 +14480,20 @@ public sealed partial class NetGame : Node3D
         // --camera-trace was passed; falls through to real input once the script is exhausted.
         if (CameraTrace.Active && _cameraReady && _carrier is not null && _client is { Health: > 0 } && !IsLocalObserving)
         {
-            if (_server is null && CameraTrace.NeedsRemoteStartSync(_renderClock, _client.PredictedOrigin, out bool sendSetpos))
+            // A cold map load can take longer than the other client's entire trace.
+            // Place each player first, then start the script once both are visible.
+            if (_server is null && CameraTrace.WaitForPlayerAt is { } peer)
+            {
+                foreach (int id in _client.RemoteIds)
+                    if (_client.TryGetRemoteState(id, out var state) && state.Kind == NetEntityKind.Player
+                        && NVec3.DistanceSquared(peer, state.Origin) <= 16 * 16)
+                    {
+                        CameraTrace.WaitForPlayerAt = null;
+                        break;
+                    }
+            }
+            if (_server is null && (CameraTrace.NeedsRemoteStartSync(_renderClock, _client.PredictedOrigin, out bool sendSetpos)
+                || CameraTrace.WaitForPlayerAt is not null))
             {
                 if (sendSetpos && CameraTrace.StartOrigin is { } target)
                 {
@@ -14929,7 +14942,11 @@ public sealed partial class NetGame : Node3D
         }
         bool showLocalBody = !IsLocalObserving && (_view.ChaseActive || _client.ActiveViewLocation is not null);
         if (_entityView is not null)
+        {
             _entityView.ShowLocalBody = showLocalBody;
+            _entityView.LocalBodyOrigin = !localDead && showLocalBody ? predicted : null;
+            _entityView.LocalBodyAngles = _viewAngles;
+        }
         _render?.SetViewedFirstPerson(!IsLocalObserving && !showLocalBody ? _client.LocalNetId : 0);
     }
 
@@ -15959,6 +15976,31 @@ public sealed partial class NetGame : Node3D
 
             _portalRenderer = new VortexArena.Game.Client.PortalRenderer { Name = "PortalRenderer" };
             AddChild(_portalRenderer);
+            // Control packets can straddle the map load. Adopt a complete set now
+            // or on delivery, before reconciliation reads it. Subsequent pose and
+            // link changes mutate the same zone objects without rebuilding viewports.
+            void AdoptPortals()
+            {
+                if (_client is null || !_client.MapPortals.Received) return;
+                var manager = _client.MapPortals.Manager;
+                foreach (var zone in manager.Zones)
+                    if (!BspWarpzoneViews.TryInlineModel(zone.Trigger!.Model, out int model)
+                        || model >= bsp.Models.Length || _droppedSubmodels?.Contains(model) == true)
+                        return;
+                _render.MapWarpzones = _view.MapWarpzones = manager;
+                if (_movementStep is not null) _movementStep.MapWarpzones = manager;
+                GD.Print($"[NetGame] adopted {manager.Zones.Count} authoritative map portals for '{_map}'.");
+            }
+
+            if (_client is not null)
+            {
+                AdoptPortals();
+                _client.MapPortals.MembershipChanged += () =>
+                {
+                    AdoptPortals();
+                    _portalRenderer.Rebind(_mapRoot, _camera, _view.MapWarpzones, MonitorPose);
+                };
+            }
             _portalRenderer.Setup(_mapRoot, _camera, _view.MapWarpzones, MonitorPose);
         }
 

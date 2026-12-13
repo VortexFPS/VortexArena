@@ -316,6 +316,9 @@ public class WarpzoneContinuityTests
     [InlineData(64f, 150f)]    // mild strafe off-center (old code was ~1.8x blurry!)
     [InlineData(32f, 50f)]     // close approach (old code hit 1024 cap!)
     [InlineData(0f, 33f)]      // just above old 32u MainViewCone cliff
+    [InlineData(0f, 0.05625f)] // minimum eye standoff with near = 0.05
+    [InlineData(0f, 0.07236f)] // Stormkeep last pre-crossing frame
+    [InlineData(0f, 0.18f)]
     [InlineData(0f, 10f)]      // walking directly into the plane
     public void PortalProjectionMaintainsNativeTexelDensityAcrossAnglesAndDistances(float lateralOffset, float planeDist)
     {
@@ -335,7 +338,7 @@ public class WarpzoneContinuityTests
 
         var result = WarpzoneProjection.Compute(new WarpzoneProjection.Input(
             CamPos: camPos, CamRight: camRight, CamUp: camUp, CamForward: camFwd,
-            MainFovDeg: 73.7398f, KeepWidth: false, MainNear: 0.25f,
+            MainFovDeg: 73.7398f, KeepWidth: false, MainNear: 0.05f,
             ScreenWidth: 1920f, ScreenHeight: 1080f,
             EntryCenter: entryCenter, InRight: t.InRight, InUp: t.InUp,
             HalfRight: 64f, HalfUp: 64f,

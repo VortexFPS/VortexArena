@@ -291,6 +291,7 @@ public sealed class ClientNet : IDisposable
     public event Action<EffectEvent>? EffectReceived;
     public event Action<FireballBlastEffect>? FireballBlastReceived;
     public event Action<AttachedDamageWire>? AttachedDamageReceived;
+    public WarpzoneStateWire.Receiver MapPortals { get; private set; } = new();
     private readonly WarpzoneCameraWire.Receiver _warpzoneCameras = new();
     public IReadOnlyDictionary<int, WarpzoneCamera.Pose?> WarpzoneCameraPoses => _warpzoneCameras.Poses;
 
@@ -505,6 +506,7 @@ public sealed class ClientNet : IDisposable
         _waypointSequence = null;
         _waypoints.Clear();
         _warpzoneCameras.Clear();
+        MapPortals = new();
         ServerWarpzonePredictionKey = "";
         _radarLinks.Clear();
         _radarLinkSequence = null;
@@ -527,13 +529,23 @@ public sealed class ClientNet : IDisposable
     //  Per-frame drive
     // =====================================================================================
 
+    private ulong _nextPausedPing;
+
     /// <summary>
     /// Pump the transport: completes the ENet connection, sends the build-parity handshake once connected,
     /// and dispatches any received snapshots / event bundles. Call once per host frame before reading state.
     /// </summary>
-    public void Poll()
+    public void Poll(bool localPaused = false)
     {
         _transport.Poll();
+
+        // With the local simulation frozen, inputs and snapshots both stop.
+        // Keep the loopback link alive on wall time without advancing the match.
+        if (localPaused && _transport.IsConnected && Godot.Time.GetTicksMsec() >= _nextPausedPing)
+        {
+            _nextPausedPing = Godot.Time.GetTicksMsec() + 250;
+            _transport.PingServer();
+        }
 
         if (_transport.IsConnected)
             _wasConnected = true; // arm loss detection (ConnectionLost / Reconnect)
@@ -802,6 +814,10 @@ public sealed class ClientNet : IDisposable
             case NetControl.JoinNotice:
                 if (Accepted && JoinNotice.Read(ref r) is { } notice)
                     JoinNoticeReceived?.Invoke(notice);
+                break;
+            case NetControl.WarpzoneState:
+                if (Accepted && !MapPortals.Receive(ref r))
+                    GD.PrintErr("[ClientNet] rejected invalid warpzone state");
                 break;
             case NetControl.WarpzoneCameraPoses:
                 if (Accepted)

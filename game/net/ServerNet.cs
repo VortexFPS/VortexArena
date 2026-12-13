@@ -894,6 +894,7 @@ public sealed class ServerNet : IDisposable
     /// All sends route through <see cref="SendPacket"/>, which stages to the outbox on the worker.</summary>
     private void EncodeGameState()
     {
+        SendMapPortals();
         BroadcastSnapshots();
         SendChangedServerFlags();
         SendScoreboardIgnores();
@@ -2086,6 +2087,56 @@ public sealed class ServerNet : IDisposable
     private readonly System.Collections.Generic.List<VortexArena.Common.Gameplay.Waypoints.WaypointSprite> _wpScratch = new();
     private readonly System.Collections.Generic.List<VortexArena.Common.Gameplay.Waypoints.WaypointSprite> _wpVisible = new();
 
+    private bool _havePortalBaseline, _mapPortalsChanged;
+    private readonly List<WarpzoneStateWire.Entry> _mapPortals = new();
+    private readonly List<WarpzoneStateWire.Entry> _lastPortals = new();
+
+    // Ordered with the handshake. A joining peer needs a complete baseline even if
+    // nothing moved this tick. Encode once per change, including the final unlink.
+    private void SendMapPortals(PeerState? joining = null)
+    {
+        if (_world.MapBsp is null || _world.GameType is EditorMode
+            || (_world.Warpzones.Zones.Count == 0 && _lastPortals.Count == 0)) return;
+        var zones = _world.Warpzones.Zones;
+        _mapPortals.Clear();
+        for (int i = 0; i < zones.Count; i++)
+        {
+            var z = zones[i];
+            if (z.Owner is not null || z.Trigger is not { IsFreed: false } brush) continue;
+            if (!VortexArena.Engine.Collision.BspWarpzoneViews.TryInlineModel(brush.Model, out int model)
+                || model >= _world.MapBsp.Models.Length || model > ushort.MaxValue) continue;
+            int dest = 0;
+            if (z.Linked && z.Partner is { Owner: null, Trigger: { IsFreed: false } exit })
+                VortexArena.Engine.Collision.BspWarpzoneViews.TryInlineModel(exit.Model, out dest);
+            _mapPortals.Add(new(model, dest, brush.Origin, brush.Angles, brush.Mins, brush.Maxs, z.InOrigin, z.InAngles));
+        }
+        if (_mapPortals.Count > WarpzoneStateWire.MaxZones) return;
+        if (!_havePortalBaseline)
+        {
+            // A handshake can precede the first snapshot. Remember the exact
+            // state sent so motion on the very next tick is never swallowed.
+            _lastPortals.AddRange(_mapPortals);
+            _havePortalBaseline = true;
+            if (joining is null) return;
+        }
+        else if (joining is null)
+        {
+            if (System.Runtime.InteropServices.CollectionsMarshal.AsSpan(_mapPortals).SequenceEqual(
+                System.Runtime.InteropServices.CollectionsMarshal.AsSpan(_lastPortals))) return;
+            _lastPortals.Clear();
+            _lastPortals.AddRange(_mapPortals);
+            _mapPortalsChanged = true;
+        }
+        if (joining is not null && _mapPortals.Count == 0) return;
+
+        _scratchWriter.Reset();
+        _scratchWriter.WriteByte((byte)NetControl.WarpzoneState);
+        WarpzoneStateWire.Write(_scratchWriter, _mapPortals);
+        foreach (var peer in _peers.Values)
+            if (peer.Accepted && (joining is null || peer == joining))
+                SendPacket(peer.PeerId, _scratchWriter.WrittenSpan, reliable: true);
+    }
+
     private void SendWarpzoneCameraPoses(PeerState? joiningPeer = null)
     {
         var baked = BakedWarpzoneCameras;
@@ -2508,6 +2559,7 @@ public sealed class ServerNet : IDisposable
         SendQuickMenuFile(peerId);
         foreach (string sample in _world.Services.SoundImpl.PrecachedSamples)
             SendSoundPrecache(peerId, sample);
+        if (warpzoneKey.Length == 0 || _mapPortalsChanged) SendMapPortals(st);
         SendWarpzoneCameraPoses(st);
 
         // Offer this server's mod, if it has one. The offer itself goes out on the next PumpMods.

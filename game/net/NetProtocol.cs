@@ -160,7 +160,8 @@ public static class NetProtocol
     /// v32: radar-link snapshots have a sequence shared by reliable clears and best-effort updates.
     /// v33: entity scale uses its own delta bit alongside countdown indicators.
     /// v34: owner warp rotation with each position ack, input aim in the original room frame.
-    public const uint ProtocolVersion = 34;
+    /// v35: reliable map warpzone geometry and link changes.
+    public const uint ProtocolVersion = 35;
 
     /// <summary>Ordered, reliable ENet channel — handshake, spawns/removes, notifications, scores.</summary>
     public const int ReliableChannel = 0;
@@ -364,4 +365,7 @@ public enum NetControl : byte
 
     /// <summary>Server → client (reliable): the server is about to reload on the same address and port.</summary>
     MapTransition = 38,
+
+    /// <summary>Server to client, reliable replacement of dynamic map portals.</summary>
+    WarpzoneState = 39,
 }

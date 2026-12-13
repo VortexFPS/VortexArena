@@ -16,7 +16,9 @@ import math
 import os
 import random
 import socket
+import struct
 import subprocess
+import zipfile
 import sys
 import tempfile
 import threading
@@ -288,11 +290,29 @@ def main():
     ap.add_argument("--jitter-ms", type=float, default=10.0, help="Uniform +/- one-way jitter in ms")
     ap.add_argument("--loss", type=float, default=0.025, help="Packet drop probability per direction")
     ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--dynamic", action="store_true",
+                    help="Flag both brushes as movable on the server only, forcing authoritative replication")
     args = ap.parse_args()
 
     work_dir = Path(args.work_dir) if args.work_dir else Path(tempfile.mkdtemp(prefix="wz-mp-"))
     work_dir.mkdir(parents=True, exist_ok=True)
     project_root = Path(args.project).resolve()
+
+    server_env = os.environ.copy()
+    if args.dynamic:
+        # Keep the clients on the unmodified map. Never edit the installed map pack.
+        server_dir = work_dir.resolve() / "dynamic-server"
+        server_env["VORTEX_USERDIR"] = str(server_dir)
+        with zipfile.ZipFile(project_root / "data/maps/stormkeep.pk3") as pack:
+            bsp = pack.read("maps/stormkeep.bsp")
+        offset, length = struct.unpack_from("<II", bsp, 8)
+        entities = bsp[offset:offset + length].rstrip(b"\0")
+        trigger = b'"classname" "trigger_warpzone"'
+        if entities.count(trigger) != 2:
+            raise ValueError("Expected two Stormkeep warpzone triggers")
+        override = server_dir / "data/test.pk3dir/maps/stormkeep.ent"
+        override.parent.mkdir(parents=True, exist_ok=True)
+        override.write_bytes(entities.replace(trigger, trigger + b'\n"spawnflags" "1"'))
 
     # Mover: 180 idle in A (~2.5s so observer joins and settles at Portal A), 42 forward A->B,
     # 70 idle in B (~1.0s), 55 backward B->A, 45 idle in A = 392 frames (~5.4s at 72fps).
@@ -309,6 +329,7 @@ def main():
         "map": "stormkeep",
         "gametype": "dm",
         "startOrigin": [1216, 312, -7],
+        "waitForPlayerAt": [1150, 350, -7],
         "relativeAim": True,
         "inputs": mover_inputs,
     }), encoding="utf-8")
@@ -320,6 +341,7 @@ def main():
         "map": "stormkeep",
         "gametype": "dm",
         "startOrigin": [1150, 350, -7],
+        "waitForPlayerAt": [1216, 312, -7],
         "recordRemotes": True,
         "frames": 800,
         "input": {"f": 0, "yaw": -65},
@@ -352,7 +374,7 @@ def main():
                 "--cvar", "sv_threaded", "1",
                 "--cvar", "sv_warpzone_trace", "1",
             ],
-            stdout=f_srv_out, stderr=f_srv_err, cwd=str(project_root),
+            stdout=f_srv_out, stderr=f_srv_err, cwd=str(project_root), env=server_env,
         )
         procs.append(srv)
 
@@ -375,12 +397,12 @@ def main():
                     "--camera-trace", str(scenario), str(out_path),
                 ],
                 stdout=c_log, stderr=c_err, cwd=str(project_root),
+                env={**os.environ, "VORTEX_USERDIR": str(work_dir.resolve() / f"{name}-user")},
             )
             procs.append(p)
             return p
 
-        # Launch mover and observer together (SessionProfileLog appends -p<pid>, so simultaneous clients sharing
-        # logs/ never collide; mover idles 180 frames at Portal A so observer settles before the A->B->A run).
+        # Each client holds at its own start until it sees the other player there.
         c_mov = launch_client("mover", args.server_port + 1, mover_scenario, mover_out)
         c_obs = launch_client("observer", args.server_port + 2, observer_scenario, observer_out)
 
@@ -396,6 +418,11 @@ def main():
         if not observer_out.exists():
             raise RuntimeError(f"Observer trace missing. Log tail:\n{(work_dir / 'observer.log').read_text(errors='ignore')[-1200:]}")
 
+        if args.dynamic:
+            for client in ("mover", "observer"):
+                log = (work_dir / f"{client}.log").read_text(errors="ignore")
+                if "adopted 2 authoritative map portals" not in log:
+                    raise RuntimeError(f"{client} did not adopt the server portal set")
         m_res = verify_mover(mover_out)
         o_res = verify_observer(observer_out)
         print("MOVER OK:", json.dumps(m_res))

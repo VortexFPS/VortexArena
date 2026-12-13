@@ -45,6 +45,7 @@ namespace VortexArena.Game.Client;
 /// </summary>
 public partial class PortalRenderer : Node3D
 {
+    private readonly List<(MeshInstance3D Surface, VortexArena.Common.Framework.Entity Brush)> _brushSurfaces = new();
     private const int MaxPortals = 6; // cap the per-frame extra scene renders
 
     // Cached shader-param names — hoisted out of the per-frame portal drive so the implicit string→StringName
@@ -242,7 +243,8 @@ public partial class PortalRenderer : Node3D
     /// root are attached to nodes that are now hidden or freed — the warpzone stops rendering and shows its
     /// flat placeholder shader instead.
     /// </summary>
-    public void Rebind(Node3D mapRoot, Camera3D mainCamera)
+    public void Rebind(Node3D mapRoot, Camera3D mainCamera, WarpzoneManager? mapZones = null,
+        Func<int, WarpzoneCamera.Pose?>? remoteCameraPose = null)
     {
         foreach (Portal p in _portals)
         {
@@ -258,10 +260,13 @@ public partial class PortalRenderer : Node3D
                 p.Viewport.QueueFree();
         }
         _portals.Clear();
+        foreach (var (surface, _) in _brushSurfaces)
+            if (GodotObject.IsInstanceValid(surface)) surface.Transform = Transform3D.Identity;
+        _brushSurfaces.Clear();
         ActiveExitViewsQuake.Clear();
         _built = false;
         _scanned = false;
-        Setup(mapRoot, mainCamera);
+        Setup(mapRoot, mainCamera, mapZones, remoteCameraPose);
     }
 
     /// <summary>Wire the renderer: the map root (whose "Portals" child holds the window meshes) and the live
@@ -292,6 +297,18 @@ public partial class PortalRenderer : Node3D
             // Warpzone pocket DECOR (the authored backdrop + rims, see MapLoader.BuildPortalSurfaces): visible
             // to the player as authored, EXCLUDED from every portal camera (they sit inside the pocket volume
             // the frustum's near plane grazes).
+            Warpzone? owner = null;
+            if (zones is not null && surface.HasMeta("wz_brush"))
+            {
+                string model = surface.GetMeta("wz_brush").AsString();
+                foreach (var zone in zones.Zones)
+                {
+                    if (zone.Owner is not null || zone.Trigger is not { } brush || brush.Model != model) continue;
+                    owner = zone;
+                    _brushSurfaces.Add((surface, brush));
+                    break;
+                }
+            }
             if (surface.HasMeta("wz_decor"))
             {
                 surface.Layers = PortalSurfaceLayerBit;
@@ -332,6 +349,11 @@ public partial class PortalRenderer : Node3D
                 }
                 if (fixedCamera is null)
                     continue;
+            }
+            else if (owner is not null)
+            {
+                matchedZone = owner;
+                t = owner.Transform;
             }
             else if (zones is null || !TryMatchZone(zones, surfOrigin, surfNormal, out matchedZone, out t))
                 continue;
@@ -569,6 +591,14 @@ public partial class PortalRenderer : Node3D
             camPosQ = eye;
         }
 
+        foreach (var (surface, brush) in _brushSurfaces)
+        {
+            // The baked mesh already contains its BSP coordinates. Apply only
+            // the live entity's translation and rotation, never its centroid.
+            var pose = new Transform3D(Coords.EntityBasis(brush.Angles, brush.Model), Coords.ToGodot(brush.Origin));
+            if (surface.Transform != pose) surface.Transform = pose;
+        }
+
         foreach (Portal p in _portals)
         {
             if (p.FixedCamera is null && p.Zone is { } liveZone)
@@ -608,7 +638,8 @@ public partial class PortalRenderer : Node3D
             if (visible && !force)
             {
                 int interval = (int)ReadClientFloat("cl_portal_update_interval", 1f);
-                if (interval > 1 && (Godot.Engine.GetProcessFrames() + (ulong)_portals.IndexOf(p)) % (ulong)interval != 0)
+                if (interval > 1 && NVec3.Dot(camPosQ - p.InOriginQ, p.InForwardQ) > 16f
+                    && (Godot.Engine.GetProcessFrames() + (ulong)_portals.IndexOf(p)) % (ulong)interval != 0)
                     visible = false; // hold last texture this frame
             }
 

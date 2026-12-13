@@ -2,9 +2,61 @@
 
 December 12, 2026 | Windows | Godot 4.6.3 Mono | Native game
 
-First-person crossings, portal resolution/sharpness, third-person held-weapon lighting, Windows baseline tests, and remote multiplayer prediction under simulated network stress (delay, jitter, and packet loss) are verified.
+**Update both clients and servers to protocol 35.** Version 34 introduced rotation and crossing counters. Version 35 adds reliable map portal changes. Older peers fail the compatibility check.
 
-**Compatibility.** Network protocol 34 adds the owning player's accumulated portal rotation and crossing counter to snapshots. Update client and server together. A protocol 33 peer cannot read the new snapshot layout.
+## Follow-up after the Stormkeep playtest
+
+### Rendered frames
+
+I captured the game viewport after drawing at 1920 ? 1080 with a fixed 72 Hz frame step. In the forward run the eye came within 0.073 map units of the entrance. A fixed 0.25-unit minimum in the projection calculation shrank the portal texture from 2048 ? 1536 to 768 ? 384 for the last view through the window. Computing offsets relative to the camera and scaling the minimum with plane distance kept that view at 2048 ? 1536. The renderer also refreshes nearby portals on every frame even if an update interval is set.
+
+| Forward hallway detail | Capture 22 | Capture 23 | Capture 24 |
+|---|---:|---:|---:|
+| Before | 9.45 | **4.50** | 11.48 |
+| After | 9.45 | **9.20** | 11.46 |
+
+The score adds the mean absolute grayscale difference between adjacent pixels horizontally and vertically in the same hallway crop. A single frame below 70% of both neighbors fails. The original images failed at 23. The four updated seven-frame windows passed. Lighting still changes between rooms, most visibly on the first-person weapon. The score tests lost scene detail and cannot rule out every possible lighting transition.
+
+| Camera | Body crossing tick | Eye crossing tick | Eye error in map units |
+|---|---:|---:|---:|
+| First person, forward | 23 | 23 | 0.0055 |
+| First person, reverse | 26 | 26 | 0.0021 |
+| Chase, forward | 23 | 32 | 0.0003 |
+| Chase, reverse | 25 | 35 | 0.0001 |
+
+The body previously faced sideways in captures 25?26 because its pose mixed predicted movement with older server angles. The local player now uses the current position, facing and velocity before the renderer splits the model at the portal. The camera can stay behind the player in the entry room until its own crossing. The verifier checks the two crossings separately. Capture indices identify the post-draw readbacks. A threaded renderer can display a pose one sample later than the simulation.
+
+For a repeatable forward capture use the following PowerShell commands with the .NET Godot editor in `$godot`. Use a fresh directory for each run. The optional PNG check requires Pillow. GPU readback synchronizes the renderer and is unsuitable for measuring performance.
+
+```powershell
+$run = Join-Path $env:TASUAL_SCRATCH "portal-forward"
+$env:VORTEX_TRACE_FRAMES = Join-Path $run "frames"
+New-Item -ItemType Directory -Path $env:VORTEX_TRACE_FRAMES -Force
+try {
+    & $godot --path . --fixed-fps 72 --cvar sv_threaded 0 --cvar chase_active 0 --camera-trace tools/warpzone-stormkeep.json "$run/trace.json" | Out-Host
+    python tools/verify-warpzone-trace.py "$run/trace.json" --frames $env:VORTEX_TRACE_FRAMES
+} finally {
+    Remove-Item Env:VORTEX_TRACE_FRAMES
+}
+```
+
+For chase mode set `chase_active 1` and pass `--chase` to the verifier. For reverse travel set the scenario's startOrigin to `[-696, 224, 41]` and yaw to `0`.
+
+### Dedicated server and remote clients
+
+The server sends a full set of inline BSP brush poses, planes and links when a dynamic client joins and when the set changes. A receiver validates the entire message before changing the objects shared by rendering and movement prediction. Motion and relinking preserve object identity. Membership changes rebuild the bindings. This covers up to 256 map zones. Player-created portals use a separate path. The client uses the most recent confirmed pose and does not extrapolate the motion of a moving brush during network delay.
+
+Both `tools/verify-warpzone-multiplayer.py` and its `--dynamic` variant passed with two headless clients, 80 ms round trip, ?20 ms jitter and 2.5% loss. Both clients wait to see each other at the test coordinates. This prevents the observer from starting after a cold load has already consumed the mover's entire run. Maximum eye error was 0.00003 units across the two runs, with no crossing correction and no interpolated samples between rooms.
+
+The dynamic scenario marks both server brushes as moving using an isolated entity override. In a separate instrumented run I moved brush *5 up seven units, restored it, unlinked the pair and reconnected it. Both remote logs recorded plane heights 32 ? 39 ? 32 and linked ? unlinked ? linked before the walk. The two crossings then passed. The temporary movement driver and logging were removed. Automated tests cover rotation, changing the destination, invalid and partial messages and prediction against the remote state.
+
+### Playtest settings and apparent crash
+
+The saved profile enabled both chase mode and the editor grid. Chase mode was reset locally. The grid now requires an active editor even when its saved setting is on. Speed and invisibility use the shipped relic mesh with skins 9 and 12.
+
+The reported session logged 6,435 null font-data errors, a lost listen-server connection and continued menu frames. No matching process crash was confirmed. Rebuilding bitmap font sizes now preserves the live font handle. A paused local game reproduced the disconnect twice. The local client now pings its own server every 250 ms of wall time while paused, without advancing the game clock. Tests included 185 seconds of two-bot play, a pause of about a minute, resume and a video restart. The pause test reloaded both portals and exited cleanly without those font errors or a lost connection. The original exit cause remains unconfirmed.
+
+## Earlier verification at protocol 34
 
 ## What changed
 

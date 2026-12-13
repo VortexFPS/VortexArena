@@ -29,6 +29,7 @@ public static class CameraTrace
     /// <summary>Bot count from the scenario (default 0) — set &gt;0 to capture the bot-join transition.</summary>
     public static int Bots { get; private set; }
     public static NVec3? StartOrigin { get; internal set; }
+    public static NVec3? WaitForPlayerAt { get; internal set; }
     public static bool RecordRemotes { get; private set; }
     private static bool RelativeAim { get; set; }
     private static float _remoteStartBegan = -1f;
@@ -124,6 +125,8 @@ public static class CameraTrace
             Bots = r.TryGetProperty("bots", out var b) ? b.GetInt32() : 0;
             StartOrigin = r.TryGetProperty("startOrigin", out var start)
                 ? new NVec3(start[0].GetSingle(), start[1].GetSingle(), start[2].GetSingle()) : null;
+            WaitForPlayerAt = r.TryGetProperty("waitForPlayerAt", out var peer)
+                ? new NVec3(peer[0].GetSingle(), peer[1].GetSingle(), peer[2].GetSingle()) : null;
             RecordRemotes = r.TryGetProperty("recordRemotes", out var recRem) && recRem.GetBoolean();
             RelativeAim = r.TryGetProperty("relativeAim", out var relative) && relative.GetBoolean();
             _remoteStartBegan = -1f;
@@ -182,6 +185,24 @@ public static class CameraTrace
         return false;
     }
 
+    // Optional GPU evidence for --camera-trace. Subscribe once per sample, after the
+    // viewport and its portal subviews have both rendered. Never read back in normal play.
+    private static readonly string? FrameDirectory = System.Environment.GetEnvironmentVariable("VORTEX_TRACE_FRAMES");
+
+    private static void CaptureFrame(Window viewport, int index)
+    {
+        if (string.IsNullOrEmpty(FrameDirectory)) return;
+        void Save()
+        {
+            RenderingServer.FramePostDraw -= Save;
+            using var image = viewport.GetTexture().GetImage();
+            string path = System.IO.Path.Combine(FrameDirectory, $"{index:D4}.png");
+            if (image.SavePng(path) != Error.Ok)
+                Log.Severe($"[camera-trace] could not save {path}");
+        }
+        RenderingServer.FramePostDraw += Save;
+    }
+
     /// <summary>Record one rendered frame (Quake space). <paramref name="viewOriginGodot"/> is the camera world
     /// position; the rest come from the predicted local state. The tick is the running frame index.</summary>
     public static void RecordFrame(float time, float dt,
@@ -198,6 +219,8 @@ public static class CameraTrace
                 Log.Info($"[camera-trace] cvar {kv.Key} = {kv.Value}");
             }
         }
+        if (FrameDirectory is not null && Godot.Engine.GetMainLoop() is SceneTree scene)
+            CaptureFrame(scene.Root, _frames.Count);
         _frames.Add(new Frame(_frames.Count, time, dt, physicsOrigin,
             VortexArena.Game.Coords.ToQuake(viewOriginGodot), velocity, onGround, viewOfsZ, reconcileError, viewForward, remotes));
     }

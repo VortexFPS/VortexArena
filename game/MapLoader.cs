@@ -593,17 +593,27 @@ public static class MapLoader
         // Coplanar grouping: quantize each face's plane (Quake normal direction + plane distance) so the (often
         // several) faces of one warpzone surface collapse into a single window mesh. Decor also groups by texture
         // (a rim and a backdrop must not merge even if somehow coplanar).
-        var groupFaces = new Dictionary<(long, long, long, long, int), List<int>>();
-        var groupPlane = new Dictionary<(long, long, long, long, int), (NVec3 NSum, NVec3 OSum, int N, int Lm)>();
+        // Two moving windows can be coplanar at load and separate later. Keep each
+        // inline model's mesh independent and retain its identity for late joins.
+        var groupFaces = new Dictionary<(long, long, long, long, int, int Brush), List<int>>();
+        var groupPlane = new Dictionary<(long, long, long, long, int, int), (NVec3 NSum, NVec3 OSum, int N, int Lm)>();
         foreach (int fi in faces)
         {
             BspFace face = bsp.Faces[fi];
             FacePlaneQuake(bsp, face, out NVec3 nq, out NVec3 oq);
             NVec3 nn = nq.LengthSquared() > 1e-9f ? NVec3.Normalize(nq) : new NVec3(0f, 0f, 1f);
+            int brush = 0;
+            for (int m = 1; m < bsp.Models.Length; m++)
+            {
+                var model = bsp.Models[m];
+                if (fi < model.FirstFace || fi >= model.FirstFace + model.FaceCount) continue;
+                brush = m;
+                break;
+            }
             var key = (
                 (long)MathF.Round(nn.X * 32f), (long)MathF.Round(nn.Y * 32f), (long)MathF.Round(nn.Z * 32f),
                 (long)MathF.Round(NVec3.Dot(oq, nn) / 8f), // 8-unit plane-distance buckets
-                decor ? face.TextureIndex : 0);
+                decor ? face.TextureIndex : 0, brush);
             if (!groupFaces.TryGetValue(key, out List<int>? list))
             {
                 list = new List<int>();
@@ -616,7 +626,7 @@ public static class MapLoader
         }
 
         int built = 0;
-        foreach (KeyValuePair<(long, long, long, long, int), List<int>> kv in groupFaces)
+        foreach (var kv in groupFaces)
         {
             var sb = new SurfaceBuilder();
             int tex = bsp.Faces[kv.Value[0]].TextureIndex;
@@ -668,6 +678,8 @@ public static class MapLoader
             }
             if (cameraModel != 0)
                 mi.SetMeta("wz_camera_model", cameraModel);
+            else if (kv.Key.Brush > 0)
+                mi.SetMeta("wz_brush", "*" + kv.Key.Brush);
             portalsRoot.AddChild(mi);
             built++;
         }

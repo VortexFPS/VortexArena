@@ -10,7 +10,7 @@ public static class WarpzoneView
 {
     /// <summary>World-space AABB enclosing a warpzone trigger brush (exact for axis-aligned brushes; rotated
     /// Quake FLU bounding box when <c>brush.Angles != 0</c>).</summary>
-    internal static void TriggerWorldBounds(Entity brush, out Vector3 min, out Vector3 max)
+    public static void TriggerWorldBounds(Entity brush, out Vector3 min, out Vector3 max)
     {
         if (brush.Angles == Vector3.Zero)
         {

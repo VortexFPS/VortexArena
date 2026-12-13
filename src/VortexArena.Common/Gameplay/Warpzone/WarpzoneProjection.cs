@@ -127,17 +127,16 @@ public static class WarpzoneProjection
         float maxRx = 0f, maxRy = 0f;
         float minDist = float.PositiveInfinity;
         float minNdcX = 1f, maxNdcX = -1f, minNdcY = 1f, maxNdcY = -1f;
-        float minValidDist = MathF.Max(planeDist * 0.6f, 0.25f);
+        // The eye can get within 0.056 units of a window. A fixed 0.25 floor
+        // reduced the last full-screen frame to a quarter of native resolution.
+        float minValidDist = planeDist * 0.6f;
 
         for (int i = 0; i < count; i++)
         {
             Vector3 v = poly[i];
-            Vector3 worldQ = input.CamPos
-                + input.CamRight * v.X
-                + input.CamUp * v.Y
-                + input.CamForward * v.Z;
-            Vector3 exitQ = input.Transform.TransformOrigin(worldQ);
-            Vector3 rel = exitQ - pPos;
+            // Keep sub-unit offsets camera-relative even on large maps.
+            Vector3 rel = input.Transform.Rotate(input.CamRight * v.X
+                + input.CamUp * v.Y + input.CamForward * v.Z);
             maxRx = MathF.Max(maxRx, MathF.Abs(Vector3.Dot(rel, input.Transform.OutRight)));
             maxRy = MathF.Max(maxRy, MathF.Abs(Vector3.Dot(rel, input.Transform.OutUp)));
 

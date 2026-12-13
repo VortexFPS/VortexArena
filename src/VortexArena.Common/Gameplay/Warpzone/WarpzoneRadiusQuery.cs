@@ -9,6 +9,7 @@
 // (see TraceServiceWarpzoneExt header).
 using System.Numerics;
 using VortexArena.Common.Framework;
+using VortexArena.Common.Math;
 using VortexArena.Common.Services;
 
 // NOTE: deliberately placed in the existing warpzone namespace (VortexArena.Common.Gameplay), NOT a nested
@@ -286,11 +287,26 @@ public static class WarpzoneTrace
     {
         if (wz.Trigger is { } t)
         {
-            Vector3 lo = t.Origin + t.Mins - Vector3.One;
-            Vector3 hi = t.Origin + t.Maxs + Vector3.One;
-            return p.X >= lo.X && p.X <= hi.X
-                && p.Y >= lo.Y && p.Y <= hi.Y
-                && p.Z >= lo.Z && p.Z <= hi.Z;
+            Vector3 lo, hi, q;
+            if (t.Angles == Vector3.Zero)
+            {
+                lo = t.Origin + t.Mins - Vector3.One;
+                hi = t.Origin + t.Maxs + Vector3.One;
+                q = p;
+            }
+            else
+            {
+                // Exact inverse of SurfaceService.ToWorld (Quake FLU entity basis: world = Origin + F*lx + L*ly + U*lz).
+                QMath.AngleVectors(t.Angles, out Vector3 f, out Vector3 r, out Vector3 u);
+                Vector3 l = -r;
+                Vector3 rel = p - t.Origin;
+                q = new Vector3(Vector3.Dot(rel, f), Vector3.Dot(rel, l), Vector3.Dot(rel, u));
+                lo = t.Mins - Vector3.One;
+                hi = t.Maxs + Vector3.One;
+            }
+            return q.X >= lo.X && q.X <= hi.X
+                && q.Y >= lo.Y && q.Y <= hi.Y
+                && q.Z >= lo.Z && q.Z <= hi.Z;
         }
         // No trigger entity (pure transform test): accept any crossing near the plane center within a generous
         // 256qu box so the headless-test portals (constructed without a trigger) still drive the recursion.

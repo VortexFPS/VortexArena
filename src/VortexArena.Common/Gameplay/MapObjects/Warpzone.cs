@@ -85,6 +85,13 @@ public readonly struct WarpzoneTransform
 
     public WarpzoneTransform Inverse() => new(this);
 
+    /// <summary>Exact structural comparison used by dynamic/reconnected portal renderers to detect updates.</summary>
+    public bool Matches(in WarpzoneTransform other) =>
+        Valid == other.Valid
+        && _inOrigin == other._inOrigin && _outOrigin == other._outOrigin
+        && _inFwd == other._inFwd && _inRight == other._inRight && _inUp == other._inUp
+        && _outFwd == other._outFwd && _outRight == other._outRight && _outUp == other._outUp;
+
     /// <summary>
     /// [T45] Decompose this transform into its affine form <c>p → R·p + shift</c> for the trace/radius
     /// recursion accumulator (<see cref="WarpzoneTransformChain"/>). The rotation rows are emitted so
@@ -146,9 +153,10 @@ public sealed class Warpzone
     public float Scale = 1f;
 
     /// <summary>QC <c>warpzone_save_origin/_angles/_eorigin/_eangles</c> (server.qc:25-28): the cached brush
-    /// origin/angles of this zone and its partner from the last transform derivation, so <c>WarpZone_Think</c> only
-    /// re-derives when something actually moved.</summary>
+    /// origin/angles of this zone and its partner (plus optional explicit-orientation aiments) from the last
+    /// transform derivation, so <c>WarpZone_Think</c> only re-derives when something actually moved.</summary>
     public Vector3 SaveOrigin, SaveAngles, SaveEOrigin, SaveEAngles;
+    public Vector3 SaveAimentOrigin, SaveAimentAngles, SaveEAimentOrigin, SaveEAimentAngles;
 
     /// <summary>QC warpzone_origin/_angles — the IN plane this zone presents.</summary>
     public Vector3 InOrigin, InAngles;
@@ -1001,20 +1009,30 @@ public sealed class WarpzoneManager
     private void SeedMovingSnapshots()
     {
         foreach (Warpzone wz in _zones)
-        {
-            if (!wz.Moving || wz.Trigger is null) continue;
-            wz.SaveOrigin = wz.Trigger.Origin;
-            wz.SaveAngles = wz.Trigger.Angles;
-            wz.SaveEOrigin = wz.Partner?.Trigger?.Origin ?? Vector3.Zero;
-            wz.SaveEAngles = wz.Partner?.Trigger?.Angles ?? Vector3.Zero;
-        }
+            if (wz.Moving && wz.Trigger is not null)
+                CaptureMovingSnapshot(wz);
+    }
+
+    private static void CaptureMovingSnapshot(Warpzone wz)
+    {
+        if (wz.Trigger is null) return;
+        Entity? partnerTrig = wz.Partner?.Trigger;
+        Entity? partnerAim = wz.Partner?.Aiment;
+        wz.SaveOrigin = wz.Trigger.Origin;
+        wz.SaveAngles = wz.Trigger.Angles;
+        wz.SaveEOrigin = partnerTrig?.Origin ?? Vector3.Zero;
+        wz.SaveEAngles = partnerTrig?.Angles ?? Vector3.Zero;
+        wz.SaveAimentOrigin = wz.Aiment?.Origin ?? Vector3.Zero;
+        wz.SaveAimentAngles = wz.Aiment?.Angles ?? Vector3.Zero;
+        wz.SaveEAimentOrigin = partnerAim?.Origin ?? Vector3.Zero;
+        wz.SaveEAimentAngles = partnerAim?.Angles ?? Vector3.Zero;
     }
 
     /// <summary>
     /// QC <c>WarpZone_Think</c> (server.qc:714-731): for every MOVING warpzone (spawnflag 1), re-derive the IN plane
-    /// + transform whenever the zone or its partner brush has moved/rotated since the last derivation. Call once per
-    /// server frame (it self-gates on the warpzone_save_* snapshot so a static map costs nothing). A no-op when the
-    /// map has no moving warpzones.
+    /// + transform whenever the zone, its partner brush, or either explicit-orientation aiment has moved/rotated
+    /// since the last derivation. Call once per server frame (it self-gates on the warpzone_save_* snapshot so a
+    /// static map costs nothing). A no-op when the map has no moving warpzones.
     /// </summary>
     public void ThinkMovingZones()
     {
@@ -1027,10 +1045,15 @@ public sealed class WarpzoneManager
             Warpzone wz = _zones[i];
             if (!wz.Moving || wz.Trigger is null) continue;
             Entity? e = wz.Partner?.Trigger;
+            Entity? ea = wz.Partner?.Aiment;
             bool moved = wz.Trigger.Origin != wz.SaveOrigin
                 || wz.Trigger.Angles != wz.SaveAngles
                 || (e?.Origin ?? Vector3.Zero) != wz.SaveEOrigin
-                || (e?.Angles ?? Vector3.Zero) != wz.SaveEAngles;
+                || (e?.Angles ?? Vector3.Zero) != wz.SaveEAngles
+                || (wz.Aiment?.Origin ?? Vector3.Zero) != wz.SaveAimentOrigin
+                || (wz.Aiment?.Angles ?? Vector3.Zero) != wz.SaveAimentAngles
+                || (ea?.Origin ?? Vector3.Zero) != wz.SaveEAimentOrigin
+                || (ea?.Angles ?? Vector3.Zero) != wz.SaveEAimentAngles;
             if (!moved) continue;
 
             // QC: WarpZone_InitStep_UpdateTransform(this) + (this.enemy), then FinalizeTransform both.
@@ -1040,11 +1063,10 @@ public sealed class WarpzoneManager
             {
                 LinkOneWay(wz, p2);
                 LinkOneWay(p2, wz);
+                if (p2.Moving && p2.Trigger is not null)
+                    CaptureMovingSnapshot(p2);
             }
-            wz.SaveOrigin = wz.Trigger.Origin;
-            wz.SaveAngles = wz.Trigger.Angles;
-            wz.SaveEOrigin = e?.Origin ?? Vector3.Zero;
-            wz.SaveEAngles = e?.Angles ?? Vector3.Zero;
+            CaptureMovingSnapshot(wz);
         }
     }
 
@@ -1057,8 +1079,11 @@ public sealed class WarpzoneManager
         if (!ok) return;
         wz.InOrigin = org;
         wz.InAngles = ang;
+        // Re-link the brush trigger at its OWN entity origin (QC `setorigin(this, this.origin)`), NOT the world-space
+        // surface centroid `org`: inline BSP models bake world vertex coordinates with brush.Origin=(0,0,0) as the
+        // move delta, so overwriting brush.Origin with `org` would double-translate the trigger away from the portal.
         if (Api.Services is not null && wz.Trigger is { IsFreed: false } trig)
-            Api.Entities.SetOrigin(trig, org);
+            Api.Entities.SetOrigin(trig, trig.Origin);
     }
 
     /// <summary>
@@ -1097,10 +1122,11 @@ public sealed class WarpzoneManager
             if (!camera.Surface.IsFreed && (all || camera.Surface.Target == target))
                 camera.ResolveTarget();
 
-        // Collect the zones to reconnect (matching .target) + their existing partners (server.qc:803 e.enemy too).
+        // Collect the zones to reconnect (matching .target or .targetname) + their existing partners so rewiring a
+        // zone onto a destination that previously had another partner cleanly unlinks both former partners too.
         var touched = new HashSet<Warpzone>();
         foreach (Warpzone wz in _zones)
-            if (wz.Owner is null && (all || wz.Target == target)) // skip Porto portals (keep their link)
+            if (wz.Owner is null && (all || wz.Target == target || wz.TargetName == target)) // skip Porto portals
             {
                 touched.Add(wz);
                 if (wz.Partner is { Owner: null } p) touched.Add(p);
@@ -1147,9 +1173,10 @@ public sealed class WarpzoneManager
         foreach (Warpzone wz in _zones)
         {
             if (wz.Trigger is not { IsFreed: false } t) continue;
-            if (mn.X <= t.AbsMax.X && mx.X >= t.AbsMin.X
-                && mn.Y <= t.AbsMax.Y && mx.Y >= t.AbsMin.Y
-                && mn.Z <= t.AbsMax.Z && mx.Z >= t.AbsMin.Z)
+            WarpzoneView.TriggerWorldBounds(t, out Vector3 tMin, out Vector3 tMax);
+            if (mn.X <= tMax.X && mx.X >= tMin.X
+                && mn.Y <= tMax.Y && mx.Y >= tMin.Y
+                && mn.Z <= tMax.Z && mx.Z >= tMin.Z)
                 return wz;
         }
         return null;

@@ -108,6 +108,19 @@ no step at all, with every job still green.
   (`game/text/DpText.cs` writes every advance the engine returns) and compare against DarkPlaces'
   FreeType. A real upstream bug candidate.
 
+- **godot-4.6.3-font-atlas-upload-race.patch** (2026-12-12, **not yet in a published template**) — fixes
+  [godotengine/godot#126109](https://github.com/godotengine/godot/issues/126109) in both text servers
+  (`modules/text_server_adv/text_server_adv.cpp`, `modules/text_server_fb/text_server_fb.cpp`):
+  every glyph-atlas upload site (`_font_set_texture_image`, `_font_get_glyph_texture_rid`,
+  `_font_get_glyph_texture_size`, `_font_draw_glyph`, `_font_draw_glyph_outline`) now hands
+  `ImageTexture::create_from_image` / `update` a distinct `tex.image->duplicate()` wrapper (O(1)
+  `CowData` refcount bump) instead of aliasing `tex.image` directly. Under `thread_model=2` (separate
+  render thread), passing `tex.image` directly raced with the next glyph's `tex.image->ptrw()` calling
+  `CowData::_copy_to_new_buffer_exact()` (transiently setting `_ptr = nullptr` / `size = 0`), producing
+  `_texture_2d_update: p_image->is_empty()` and `Required size (131072) != supplied size (0)` errors on
+  Vulkan (and a fatal OOB crash in GLES3). Cross-platform (`modules/`), no binary marker; verify
+  behaviourally under `thread_model=2`.
+
 ## Rebuilding the template
 
 **Use `tools/build-engine.sh`** (`./vx build-engine`). It is the executable copy of

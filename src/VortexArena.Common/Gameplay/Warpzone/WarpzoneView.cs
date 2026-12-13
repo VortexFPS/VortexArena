@@ -1,18 +1,39 @@
 using System;
 using System.Numerics;
+using VortexArena.Common.Framework;
+using VortexArena.Common.Math;
 
 namespace VortexArena.Common.Gameplay;
 
 /// <summary>View-only queries for a rendered eye and its near-plane corners.</summary>
 public static class WarpzoneView
 {
+    /// <summary>World-space AABB enclosing a warpzone trigger brush (exact for axis-aligned brushes; rotated
+    /// Quake FLU bounding box when <c>brush.Angles != 0</c>).</summary>
+    internal static void TriggerWorldBounds(Entity brush, out Vector3 min, out Vector3 max)
+    {
+        if (brush.Angles == Vector3.Zero)
+        {
+            min = brush.Origin + brush.Mins;
+            max = brush.Origin + brush.Maxs;
+            return;
+        }
+        QMath.AngleVectors(brush.Angles, out Vector3 f, out Vector3 r, out Vector3 u);
+        Vector3 l = -r;
+        Vector3 localCenter = 0.5f * (brush.Mins + brush.Maxs);
+        Vector3 half = 0.5f * (brush.Maxs - brush.Mins);
+        Vector3 worldCenter = brush.Origin + f * localCenter.X + l * localCenter.Y + u * localCenter.Z;
+        Vector3 worldHalf = Vector3.Abs(f) * half.X + Vector3.Abs(l) * half.Y + Vector3.Abs(u) * half.Z;
+        min = worldCenter - worldHalf;
+        max = worldCenter + worldHalf;
+    }
+
     // The BSP trigger bounds approximate WarpZone_Find's brush query on the native client.
     private static bool Overlaps(Warpzone zone, Vector3 min, Vector3 max)
     {
         if (!zone.Linked || !zone.Transform.Valid || zone.Trigger is not { IsFreed: false } brush)
             return false;
-        Vector3 lo = brush.Origin + brush.Mins;
-        Vector3 hi = brush.Origin + brush.Maxs;
+        TriggerWorldBounds(brush, out Vector3 lo, out Vector3 hi);
         return lo.X <= max.X && hi.X >= min.X
             && lo.Y <= max.Y && hi.Y >= min.Y
             && lo.Z <= max.Z && hi.Z >= min.Z;

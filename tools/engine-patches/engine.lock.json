@@ -102,6 +102,36 @@
         "NOT YET IN A PUBLISHED TEMPLATE: template.platforms still pins the build made before this patch",
         "existed. Until a new template tag is built and pinned, release exports do not carry this change."
       ]
+    },
+    {
+      "file": "godot-4.6.3-font-atlas-upload-race.patch",
+      "sha256": "2d73f7c1fe40a078b716b4ee446f461948850da8e46d8a3b2b5809a252f8f306",
+      "bytes": 9504,
+      "upstream": "https://github.com/godotengine/godot/issues/126109",
+      "drop_at_engine": "whenever upstream snapshots or synchronizes glyph-atlas Image uploads in modules/text_server_adv and modules/text_server_fb",
+      "$comment": [
+        "In both text servers (TextServerAdvanced and TextServerFallback), every glyph-atlas upload site",
+        "(_font_set_texture_image, _font_get_glyph_texture_rid, _font_get_glyph_texture_size,",
+        "_font_draw_glyph, _font_draw_glyph_outline) previously passed tex.image directly to",
+        "ImageTexture::create_from_image / update when mipmaps were off. Under rendering/driver/threads/",
+        "thread_model=2 (separate render thread), RenderingServer queues that Ref<Image> asynchronously;",
+        "the next glyph rasterized on the main thread calls tex.image->ptrw(), whose CowData::",
+        "_copy_to_new_buffer_exact transiently sets _ptr=nullptr and size=0 while the render thread reads",
+        "the same Image — logging '_texture_2d_update: p_image->is_empty()' and 'Required size for texture",
+        "update (131072) does not match data supplied size (0)' on Vulkan, or crashing in GLES3.",
+        "",
+        "FIX: hand RenderingServer tex.image->duplicate() (a distinct Image wrapper sharing the CowData",
+        "buffer by atomic refcount). When not racing the CowData refcount returns to 1 and ptrw() writes",
+        "in-place with zero byte copies; when an upload is in flight, ptrw() forks a fresh buffer for",
+        "tex.image while the queued Image stays immutable on the render thread.",
+        "",
+        "CROSS-PLATFORM (modules/text_server_adv + modules/text_server_fb). NO binary marker: verify",
+        "behaviourally by running Stormkeep under thread_model=2 and confirming zero _texture_2d_update",
+        "empty-image errors.",
+        "",
+        "NOT YET IN A PUBLISHED TEMPLATE: template.platforms still pins vortex2. Until a new template tag",
+        "is built and published, release exports do not carry this change."
+      ]
     }
   ],
   "unpinned_presets": {

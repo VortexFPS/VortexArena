@@ -379,10 +379,9 @@ def main():
             procs.append(p)
             return p
 
-        # Launch mover first (180 idle frames at Portal A) and observer 1.2s later (avoids FrameProfiler's 1s
-        # session-log filename collision while guaranteeing observer is settled before mover walks A->B->A).
+        # Launch mover and observer together (SessionProfileLog appends -p<pid>, so simultaneous clients sharing
+        # logs/ never collide; mover idles 180 frames at Portal A so observer settles before the A->B->A run).
         c_mov = launch_client("mover", args.server_port + 1, mover_scenario, mover_out)
-        time.sleep(1.2)
         c_obs = launch_client("observer", args.server_port + 2, observer_scenario, observer_out)
 
         c_mov.wait(timeout=45)

@@ -50,6 +50,9 @@ public partial class PortalRenderer : Node3D
     // Cached shader-param names — hoisted out of the per-frame portal drive so the implicit string→StringName
     // conversion (godot#105750, analyzer XG0002) doesn't allocate a StringName every frame per portal.
     private static readonly StringName ParamPortalTex = "portal_tex";
+    private static readonly StringName ParamWzCenter = "wz_center";
+    private static readonly StringName ParamWzRight = "wz_right";
+    private static readonly StringName ParamWzUp = "wz_up";
     private static readonly StringName ParamWzOff = "wz_off";
     private static readonly StringName ParamWzDist = "wz_dist";
     private static readonly StringName ParamWzTan = "wz_tan";
@@ -72,7 +75,10 @@ public partial class PortalRenderer : Node3D
     private sealed class Portal
     {
         public MeshInstance3D Surface = null!;
+        public Warpzone? Zone;                // live server/static zone ref so moving/reconnected portals stay in sync
         public WarpzoneTransform Transform;
+        public Transform3D LastSurfaceXform;  // detect moving portal surface mesh transforms
+        public Vector3 LocalOriginG;          // initial wz_origin in Surface-local Godot coords
         public Func<WarpzoneCamera.Pose?>? FixedCamera;
         public uint OriginalLayers;
         public SubViewport Viewport = null!;
@@ -306,6 +312,7 @@ public partial class PortalRenderer : Node3D
             NVec3 surfNormal = new(ng.X, ng.Y, ng.Z);
 
             Func<WarpzoneCamera.Pose?>? fixedCamera = null;
+            Warpzone? matchedZone = null;
             WarpzoneTransform t = default;
             if (surface.HasMeta("wz_camera_model"))
             {
@@ -326,7 +333,7 @@ public partial class PortalRenderer : Node3D
                 if (fixedCamera is null)
                     continue;
             }
-            else if (zones is null || !TryMatchZone(zones, surfOrigin, surfNormal, out t))
+            else if (zones is null || !TryMatchZone(zones, surfOrigin, surfNormal, out matchedZone, out t))
                 continue;
 
             // The window rectangle on the EXIT plane: warp the entry mesh's corners through the zone and
@@ -356,7 +363,7 @@ public partial class PortalRenderer : Node3D
             {
                 Name = $"PortalView_{_portals.Count}",
                 Size = size,
-                RenderTargetUpdateMode = fixedCamera is null
+                RenderTargetUpdateMode = fixedCamera is null && t.Valid
                     ? SubViewport.UpdateMode.Always
                     : SubViewport.UpdateMode.Disabled,
                 // The portal camera hugs the exit plane from behind: occlusion culling would cull the whole
@@ -385,8 +392,9 @@ public partial class PortalRenderer : Node3D
 
             // Fixed orientation: perpendicular to the exit plane, looking INTO the exit room. Basis columns =
             // (right, up, -forward) in Godot space. KeepHeight ensures camTanX == camTanY * aspect.
-            var basis = new Basis(
-                Coords.ToGodot(t.OutRight), Coords.ToGodot(t.OutUp), -Coords.ToGodot(t.OutForward));
+            var basis = t.Valid
+                ? new Basis(Coords.ToGodot(t.OutRight), Coords.ToGodot(t.OutUp), -Coords.ToGodot(t.OutForward))
+                : Basis.Identity;
             var cam = new Camera3D
             {
                 Name = "PortalCam",
@@ -411,13 +419,13 @@ public partial class PortalRenderer : Node3D
             // up-to-6 portals compiled an identical program with its own PSO family.
             var mat = new ShaderMaterial { Shader = fixedCamera is null ? SharedPortalShader : FixedCameraShader };
             mat.SetShaderParameter(ParamPortalTex, vp.GetTexture());
-            if (fixedCamera is null)
+            if (fixedCamera is null && t.Valid)
             {
-                mat.SetShaderParameter("wz_center", Coords.ToGodot(surfOrigin));
-                mat.SetShaderParameter("wz_right", Coords.ToGodot(t.InRight));
-                mat.SetShaderParameter("wz_up", Coords.ToGodot(t.InUp));
+                mat.SetShaderParameter(ParamWzCenter, Coords.ToGodot(surfOrigin));
+                mat.SetShaderParameter(ParamWzRight, Coords.ToGodot(t.InRight));
+                mat.SetShaderParameter(ParamWzUp, Coords.ToGodot(t.InUp));
             }
-            if (fixedCamera is null || fixedCamera() is not null)
+            if ((fixedCamera is null && t.Valid) || (fixedCamera is not null && fixedCamera() is not null))
                 surface.MaterialOverride = mat;
             uint originalLayers = surface.Layers;
             surface.Layers = PortalSurfaceLayerBit;
@@ -430,7 +438,10 @@ public partial class PortalRenderer : Node3D
 
             _portals.Add(new Portal
             {
-                Surface = surface, Transform = t, FixedCamera = fixedCamera, OriginalLayers = originalLayers,
+                Surface = surface, Zone = matchedZone, Transform = t,
+                LastSurfaceXform = surface.GlobalTransform,
+                LocalOriginG = surface.GlobalTransform.AffineInverse() * Coords.ToGodot(surfOrigin),
+                FixedCamera = fixedCamera, OriginalLayers = originalLayers,
                 Viewport = vp, Cam = cam,
                 Material = mat, Notifier = notifier,
                 InOriginQ = t.Valid ? t.InOrigin : surfOrigin, InForwardQ = t.Valid ? t.InForward : surfNormal,
@@ -560,6 +571,21 @@ public partial class PortalRenderer : Node3D
 
         foreach (Portal p in _portals)
         {
+            if (p.FixedCamera is null && p.Zone is { } liveZone)
+            {
+                if (!liveZone.Linked || !liveZone.Transform.Valid)
+                {
+                    if (p.Viewport.RenderTargetUpdateMode != SubViewport.UpdateMode.Disabled)
+                        p.Viewport.RenderTargetUpdateMode = SubViewport.UpdateMode.Disabled;
+                    if (p.Surface.MaterialOverride is not null)
+                        p.Surface.MaterialOverride = null;
+                    continue;
+                }
+                if (p.Surface.MaterialOverride != p.Material)
+                    p.Surface.MaterialOverride = p.Material;
+                SyncPortalFromZone(p, liveZone);
+            }
+
             // Render gate: the window must be on screen AND the main camera on the FRONT side of the IN plane
             // (from behind you see the window's back face with whatever the texture last held; once the eye
             // actually crosses, WarpzoneFixView owns the whole screen). Disabled viewports keep their last
@@ -702,31 +728,77 @@ public partial class PortalRenderer : Node3D
         }
     }
 
+    /// <summary>Refresh cached plane, exit basis, aperture extents, and shader uniforms when a moving or
+    /// reconnected warpzone changes its transform or surface mesh pose.</summary>
+    private static void SyncPortalFromZone(Portal p, Warpzone wz)
+    {
+        WarpzoneTransform t = wz.Transform;
+        Transform3D xform = p.Surface.GlobalTransform;
+        if (t.Matches(p.Transform) && xform == p.LastSurfaceXform)
+            return;
+
+        NVec3 entryCenter = Coords.ToQuake(xform * p.LocalOriginG);
+        NVec3 exitCenter = t.TransformOrigin(entryCenter);
+        Aabb local = p.Surface.GetAabb();
+        float halfR = 1f, halfU = 1f;
+        for (int i = 0; i < 8; i++)
+        {
+            Vector3 cornerG = xform * local.GetEndpoint(i);
+            NVec3 cQ = t.TransformOrigin(Coords.ToQuake(cornerG)) - exitCenter;
+            halfR = Mathf.Max(halfR, Mathf.Abs(NVec3.Dot(cQ, t.OutRight)));
+            halfU = Mathf.Max(halfU, Mathf.Abs(NVec3.Dot(cQ, t.OutUp)));
+        }
+
+        p.Transform = t;
+        p.LastSurfaceXform = xform;
+        p.InOriginQ = t.InOrigin;
+        p.InForwardQ = t.InForward;
+        p.EntryCenterQ = entryCenter;
+        p.InRightQ = t.InRight;
+        p.InUpQ = t.InUp;
+        p.ExitCenterQ = exitCenter;
+        p.OutFwdQ = t.OutForward;
+        p.OutRightQ = t.OutRight;
+        p.OutUpQ = t.OutUp;
+        p.HalfR = halfR;
+        p.HalfU = halfU;
+        p.ExitBasisG = new Basis(
+            Coords.ToGodot(t.OutRight), Coords.ToGodot(t.OutUp), -Coords.ToGodot(t.OutForward));
+        p.ExitViewQuake = t.OutOrigin + t.OutForward * 8f;
+
+        p.Material.SetShaderParameter(ParamWzCenter, Coords.ToGodot(entryCenter));
+        p.Material.SetShaderParameter(ParamWzRight, Coords.ToGodot(t.InRight));
+        p.Material.SetShaderParameter(ParamWzUp, Coords.ToGodot(t.InUp));
+    }
+
     /// <summary>Match a portal surface to the linked warpzone whose IN plane it is: the zone's IN origin must lie
     /// (near) the surface plane with an aligned normal — nearest such zone within a distance bound. Returns that
-    /// zone's IN→OUT transform — the warp a portal camera applies to the main view.</summary>
-    private static bool TryMatchZone(WarpzoneManager zones, NVec3 surfOrigin, NVec3 surfNormal, out WarpzoneTransform best)
+    /// zone and its IN→OUT transform — the warp a portal camera applies to the main view.</summary>
+    private static bool TryMatchZone(WarpzoneManager zones, NVec3 surfOrigin, NVec3 surfNormal, out Warpzone? bestZone, out WarpzoneTransform best)
     {
+        bestZone = null;
         best = default;
         float bestDist = 96f * 96f; // within 96 units of the surface centroid
         bool found = false;
         NVec3 sn = surfNormal.LengthSquared() > 1e-9f ? NVec3.Normalize(surfNormal) : surfNormal;
         foreach (Warpzone wz in zones.Zones)
         {
-            if (!wz.Linked || !wz.Transform.Valid)
+            if (wz.Owner is not null)
                 continue;
-            NVec3 inFwd = wz.Transform.InForward;
+            NVec3 inOrigin = wz.Transform.Valid ? wz.Transform.InOrigin : wz.InOrigin;
+            NVec3 inFwd = wz.Transform.Valid ? wz.Transform.InForward : Common.Math.QMath.Forward(wz.InAngles);
             float align = System.MathF.Abs(NVec3.Dot(sn, inFwd.LengthSquared() > 1e-9f ? NVec3.Normalize(inFwd) : inFwd));
             if (align < 0.7f)
                 continue; // not the same plane orientation
             // The zone's IN plane must be (near-)coplanar with the surface — an offset parallel face (the zone
             // box's backdrop) is decor, not the window.
-            if (System.MathF.Abs(NVec3.Dot(wz.Transform.InOrigin - surfOrigin, sn)) > 8f)
+            if (System.MathF.Abs(NVec3.Dot(inOrigin - surfOrigin, sn)) > 8f)
                 continue;
-            float d = (wz.Transform.InOrigin - surfOrigin).LengthSquared();
+            float d = (inOrigin - surfOrigin).LengthSquared();
             if (d < bestDist)
             {
                 bestDist = d;
+                bestZone = wz;
                 best = wz.Transform;
                 found = true;
             }

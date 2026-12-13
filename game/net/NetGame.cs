@@ -2988,6 +2988,8 @@ public sealed partial class NetGame : Node3D
         {
             _portalRenderer = new VortexArena.Game.Client.PortalRenderer { Name = "PortalRenderer" };
             AddChild(_portalRenderer);
+            // Publish this frame's exit views before world and entity visibility run.
+            MoveChild(_portalRenderer, 0);
             _portalRenderer.Setup(_mapRoot, _camera);
 
             // Warpzone portal DISC (the cosmetic skinned-model ring DP draws on a warpzone face, separate from the
@@ -8510,8 +8512,9 @@ public sealed partial class NetGame : Node3D
         // QC FixIntermissionClient / SVC_INTERMISSION: at intermission the engine freezes the player view at the
         // intermission camera and mouse-look is locked. Mirror it by ignoring look input while the match is over
         // (the angles latched at intermission entry are held), so the scoreboard view doesn't swing with the mouse.
+        // Relative camera traces own the mouse deltas, including on the crossing frame.
         if (@event is InputEventMouseMotion motion && Input.MouseMode == Input.MouseModeEnum.Captured
-            && !(_client?.MatchIntermission ?? false))
+            && !CameraTrace.Active && !(_client?.MatchIntermission ?? false))
         {
             _mouseDx += motion.Relative.X;
             _mouseDy += motion.Relative.Y;
@@ -15976,6 +15979,8 @@ public sealed partial class NetGame : Node3D
 
             _portalRenderer = new VortexArena.Game.Client.PortalRenderer { Name = "PortalRenderer" };
             AddChild(_portalRenderer);
+            // Publish this frame's exit views before world and entity visibility run.
+            MoveChild(_portalRenderer, 0);
             // Control packets can straddle the map load. Adopt a complete set now
             // or on delivery, before reconciliation reads it. Subsequent pose and
             // link changes mutate the same zone objects without rebuilding viewports.
@@ -16082,6 +16087,8 @@ public sealed partial class NetGame : Node3D
         {
             _portalRenderer = new VortexArena.Game.Client.PortalRenderer { Name = "PortalRenderer" };
             AddChild(_portalRenderer);
+            // Publish this frame's exit views before world and entity visibility run.
+            MoveChild(_portalRenderer, 0);
             _portalRenderer.Setup(_mapRoot, _camera);
         }
 

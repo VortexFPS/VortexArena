@@ -102,7 +102,13 @@ public class WarpzonePortalTests
         // portal_tex raw and route it through dp_fb(...) so both colour pipelines match the main camera.
         Assert.DoesNotContain("uniform sampler2D portal_tex : source_color", src);
         Assert.Contains("uniform sampler2D portal_tex : filter_linear, repeat_disable;", src);
-        Assert.Contains("ALBEDO = dp_fb(texture(portal_tex, clamp(uv, border, 1.0 - border)).rgb);", src);
+        Assert.Contains("ALBEDO = dp_fb(texture(portal_tex, dp_distort(uv, shift, vec2(textureSize(portal_tex, 0)))).rgb);", src);
+        Assert.Contains("DpWaterModel.SafeDistortion", src);
+        Assert.Contains("0.5 / size_px", DpWaterModel.SafeDistortion);
+        Assert.Contains("clamp(base + shift", DpWaterModel.SafeDistortion);
+        Assert.Contains("texture(wz_normal_map, UV + wz_scroll * TIME)", src);
+        Assert.Contains("smoothstep(0.0, 6.0, min(edge.x, edge.y))", src);
+        Assert.Contains("if (wz_match_view) { uv = SCREEN_UV; }", src);
         Assert.Contains("ALBEDO = dp_fb(texture(portal_tex, UV).rgb);", src);
         Assert.Contains("WorldTint.EnsureRegistered();", src);
     }

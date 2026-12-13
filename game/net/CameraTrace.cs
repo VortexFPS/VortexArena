@@ -195,6 +195,7 @@ public static class CameraTrace
         void Save()
         {
             RenderingServer.FramePostDraw -= Save;
+            if (!GodotObject.IsInstanceValid(viewport)) return;
             using var image = viewport.GetTexture().GetImage();
             string path = System.IO.Path.Combine(FrameDirectory, $"{index:D4}.png");
             if (image.SavePng(path) != Error.Ok)
@@ -271,7 +272,18 @@ public static class CameraTrace
         {
             Log.Severe($"[camera-trace] failed to write '{_outPath}': {ex.Message}");
         }
-        tree.Quit();
+        // The last Save callback is still pending. Quitting here can dispose
+        // the root Window before the render thread hands back the last frame.
+        if (!string.IsNullOrEmpty(FrameDirectory) && DisplayServer.GetName() != "headless")
+        {
+            void QuitAfterDraw()
+            {
+                RenderingServer.FramePostDraw -= QuitAfterDraw;
+                if (GodotObject.IsInstanceValid(tree)) tree.Quit();
+            }
+            RenderingServer.FramePostDraw += QuitAfterDraw;
+        }
+        else tree.Quit();
     }
 
     private static string JsonEncode(string s) => "\"" + s.Replace("\\", "\\\\").Replace("\"", "\\\"") + "\"";

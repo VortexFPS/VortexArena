@@ -369,6 +369,46 @@ public class WarpzoneContinuityTests
                 $"Expected wide viewport for lateral oblique view, got {result.TargetWidth}x{result.TargetHeight}");
     }
 
+    [Theory]
+    [InlineData(104f, -82f)] // approach
+    [InlineData(56f, -65f)]
+    [InlineData(3.1f, -44f)] // blurred Stormkeep capture
+    [InlineData(0.08f, -5f)]
+    [InlineData(0.9f, 43f)] // looking away with the return window still in a corner
+    public void TurningThroughAWindowKeepsTheSameScreenRays(float distance, float yaw)
+    {
+        var t = new WarpzoneTransform(new(1216, 208, 32), new(0, 90, 0),
+            new(-592, 224, 80), new(0, 180, 0));
+        QMath.AngleVectors(new(0, yaw, 0), out var forward, out var right, out var up);
+        var eye = t.InOrigin + t.InForward * distance + t.InRight * 3;
+        var input = new WarpzoneProjection.Input(eye, right, up, forward, 74, false, 0.05f,
+            1920, 1080, t.InOrigin, t.InRight, t.InUp, 64, 64, t, t.OutOrigin, 1, false);
+        var result = WarpzoneProjection.Compute(input);
+        Assert.True(result.Visible);
+        Assert.True(result.MatchedNear > 0);
+        foreach (float x in new[] { -1.2f, 0f, 1.2f })
+        {
+            var ray = forward + right * x + up * 0.2f;
+            float depth = -distance / Vector3.Dot(ray, t.InForward);
+            if (depth < input.MainNear) continue;
+            var hit = eye + ray * depth;
+            if (MathF.Abs(hit.X - t.InOrigin.X) > 64 || MathF.Abs(hit.Z - t.InOrigin.Z) > 64) continue;
+            Assert.True(result.MatchedNear <= depth + 0.001f);
+            Near(t.TransformOrigin(hit), result.PortalCamPos +
+                (t.Rotate(forward) + t.Rotate(right) * x + t.Rotate(up) * 0.2f) * depth);
+        }
+        var outside = WarpzoneProjection.Compute(input with { CamPos = eye + t.InRight * 500, ForceVisible = true });
+        Assert.Equal(0f, outside.MatchedNear);
+    }
+
+    [Fact]
+    public void MatchedResolutionPreservesAspectAtTheLimitAndHonorsScale()
+    {
+        Assert.Equal((1920, 1080), WarpzoneProjection.ViewSize(1920, 1080, 1));
+        Assert.Equal((960, 540), WarpzoneProjection.ViewSize(1920, 1080, 0.5f));
+        Assert.Equal((4096, 1728), WarpzoneProjection.ViewSize(5120, 2160, 1));
+    }
+
     [Fact]
     public void PortalProjectionClipsOffScreenWindowAndHysteresisAvoidsThrash()
     {

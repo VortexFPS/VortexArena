@@ -4,9 +4,8 @@ using System.Numerics;
 namespace VortexArena.Common.Gameplay;
 
 /// <summary>
-/// Pure math for sizing and aiming a plane-aligned portal <c>Camera3D</c> (<c>SetPerspective</c>)
-/// so the visible portion of a warpzone window renders at 1:1 native screen pixel density from any
-/// distance or viewing angle without wasting pixels on off-screen or off-axis areas.
+/// Clip the entry window to the current view and choose between a screen-aligned
+/// crossing and a plane-aligned render of the visible aperture.
 /// </summary>
 public static class WarpzoneProjection
 {
@@ -51,7 +50,18 @@ public static class WarpzoneProjection
         float WantHeight,
         int TargetWidth,
         int TargetHeight,
-        float ProjectedScreenPx);
+        float ProjectedScreenPx,
+        float MatchedNear);
+
+    // A screen-aligned render uses the visible screen's pixel grid, with one
+    // common scale to preserve the field of view even at the texture size cap.
+    public static (int Width, int Height) ViewSize(float width, float height, float resolutionScale)
+    {
+        float scale = MathF.Min(System.Math.Clamp(resolutionScale, 0.25f, 2f),
+            4096f / MathF.Max(1f, MathF.Max(width, height)));
+        return (System.Math.Max(2, (int)MathF.Round(width * scale)),
+                System.Math.Max(2, (int)MathF.Round(height * scale)));
+    }
 
     /// <summary>
     /// Clip the entry portal quad against the main camera's 5 frustum planes (near + 4 sides),
@@ -124,6 +134,7 @@ public static class WarpzoneProjection
             count = 4;
         }
 
+        float nearestZ = float.PositiveInfinity, farthestZ = 0f;
         float maxRx = 0f, maxRy = 0f;
         float minDist = float.PositiveInfinity;
         float minNdcX = 1f, maxNdcX = -1f, minNdcY = 1f, maxNdcY = -1f;
@@ -134,6 +145,8 @@ public static class WarpzoneProjection
         for (int i = 0; i < count; i++)
         {
             Vector3 v = poly[i];
+            nearestZ = MathF.Min(nearestZ, v.Z);
+            farthestZ = MathF.Max(farthestZ, v.Z);
             // Keep sub-unit offsets camera-relative even on large maps.
             Vector3 rel = input.Transform.Rotate(input.CamRight * v.X
                 + input.CamUp * v.Y + input.CamForward * v.Z);
@@ -198,6 +211,25 @@ public static class WarpzoneProjection
         int targetH = QuantizeBucket(wantH, maxDim);
         ClampAspect(ref targetW, ref targetH, maxDim);
 
+        // A plane-normal camera approaches a 180 degree cone during a turn.
+        // Its texture can be enormous and still have very few texels near the
+        // crosshair. Instead rotate the actual view through the opening when
+        // it fills much of the frame or the eye is about to cross.
+        //
+        // Use the nearest *visible* vertex for the clip distance. Along the
+        // longest ray, the segment behind the exit has perpendicular depth
+        // D * (1 - nearestZ/farthestZ). Keep that inside the 64-unit pocket
+        // whose backdrop is excluded. Outside its lateral bounds a side wall
+        // could intervene, so keep the plane clip there and for small windows.
+        float matchedNear = 0f;
+        if (MathF.Abs(offX) < input.HalfRight && MathF.Abs(offY) < input.HalfUp &&
+            (planeDist <= 64f || projPx >= 0.6f * MathF.Min(screenW, screenH)))
+        {
+            float clip = usedFallback ? nearClip : MathF.Max(nearClip, nearestZ - 0.125f);
+            if (planeDist <= 64f || (!usedFallback && planeDist * (1f - clip / farthestZ) <= 64f))
+                matchedNear = clip;
+        }
+
         return new Result(
             Visible: true,
             PortalCamPos: pPos,
@@ -210,7 +242,8 @@ public static class WarpzoneProjection
             WantHeight: wantH,
             TargetWidth: targetW,
             TargetHeight: targetH,
-            ProjectedScreenPx: projPx);
+            ProjectedScreenPx: projPx,
+            MatchedNear: matchedNear);
     }
 
     /// <summary>

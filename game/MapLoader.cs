@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using Godot;
 using VortexArena.Formats.Bsp;
 using VortexArena.Formats.Materials;
+using VortexArena.Formats.Vfs;
 using VortexArena.Engine.Collision;
 using VortexArena.Game.Loaders;
 using NVec3 = System.Numerics.Vector3;
@@ -675,6 +676,31 @@ public static class MapLoader
                 // WarpzoneManager zones (also Quake). NOT Coords-converted — the renderer reads them back as Quake.
                 mi.SetMeta("wz_origin", new Vector3(planeO.X, planeO.Y, planeO.Z));
                 mi.SetMeta("wz_normal", new Vector3(planeN.X, planeN.Y, planeN.Z));
+                // The camera override replaces the whole material. Carry the authored
+                // refraction stage over to it, leaving plain monitors untouched.
+                if (cameraModel == 0 && assets.GetShader(bsp.Textures[tex].ShaderName) is { Dp.Refract: { } refract } def)
+                {
+                    foreach (var stage in def.Stages)
+                    {
+                        if (stage.IsLightmap || string.IsNullOrEmpty(stage.MapTexture)) continue;
+                        var normal = assets.LoadTexture(AssetPaths.StripImageExtension(stage.MapTexture) + "_norm");
+                        // Generic linked windows (Glowplant) have only a transparent
+                        // stage. Use the shared warpzone waves when no normal was authored.
+                        Vector2 scroll = Vector2.Zero;
+                        if (normal is null)
+                        {
+                            normal = assets.LoadTexture("textures/effects_warpzone/wavy_norm");
+                            if (normal is null) continue;
+                            scroll = new Vector2(0.06f, 0.06f);
+                        }
+                        foreach (var mod in stage.TcMods)
+                            if (mod.Type == TcModType.Scroll) scroll += new Vector2(mod.P(0), mod.P(1));
+                        mi.SetMeta("wz_normal_map", normal);
+                        mi.SetMeta("wz_scroll", scroll);
+                        mi.SetMeta("wz_refract", refract.Factor);
+                        break;
+                    }
+                }
             }
             if (cameraModel != 0)
                 mi.SetMeta("wz_camera_model", cameraModel);

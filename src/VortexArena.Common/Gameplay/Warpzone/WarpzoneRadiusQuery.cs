@@ -283,7 +283,7 @@ public static class WarpzoneTrace
     /// <summary>True if <paramref name="p"/> is inside the portal's trigger volume (its world AABB, padded 1qu to
     /// match QC's adjacent-trigger touch slack). Falls back to a generous slab around the plane center for a POJO
     /// zone with no trigger entity (headless tests).</summary>
-    private static bool WithinTriggerBounds(Warpzone wz, Vector3 p)
+    public static bool WithinTriggerBounds(Warpzone wz, Vector3 p)
     {
         if (wz.Trigger is { } t)
         {
@@ -449,22 +449,35 @@ public static class WarpzoneRadiusQuery
             Warpzone wz = zones[z];
             if (!wz.Linked || path.Contains(wz)) continue;
 
+            Entity? trigger = wz.Trigger;
+            if (trigger is not null && IsBadEntity(trigger)) continue;
+
+            // Measure distance to the portal's trigger world bounds when a trigger exists (so corner/floor
+            // blasts on wide doorways like Stormkeep 128x128 or Glowplant 272x144 still cross the seam),
+            // falling back to the mouth center for triggerless POJO test portals.
+            Vector3 nearest;
+            if (trigger is not null)
+            {
+                WarpzoneView.TriggerWorldBounds(trigger, out Vector3 lo, out Vector3 hi);
+                nearest = Vector3.Clamp(org, lo, hi);
+            }
+            else
+            {
+                nearest = wz.InOrigin;
+            }
+
             if (tracePortalExits)
             {
-                // QC admits the trigger through findradius, which measures to its world-space bounding box.
-                // A triggerless test portal falls back to its mouth origin.
-                Entity? trigger = wz.Trigger;
-                if (trigger is not null && IsBadEntity(trigger)) continue;
-                Vector3 nearest = trigger is not null
-                    ? Vector3.Clamp(org, trigger.Origin + trigger.Mins, trigger.Origin + trigger.Maxs)
-                    : wz.InOrigin;
                 if (Vector3.DistanceSquared(org, nearest) > rad * rad) continue;
             }
             else
             {
-                // The splash and Fireball callers retain their directional mouth-center search.
-                if (Vector3.DistanceSquared(org, wz.InOrigin) >= rad * rad) continue;
-                if (Vector3.Dot(org - wz.InOrigin, wz.Transform.InForward) < 0f) continue;
+                if (Vector3.DistanceSquared(org, nearest) >= rad * rad) continue;
+                // Admit blasts on the front side (with 1qu threshold slack) or inside the trigger volume,
+                // while still rejecting blasts behind solid walls outside the portal trigger.
+                float planeDist = Vector3.Dot(org - wz.InOrigin, wz.Transform.InForward);
+                if (planeDist < -1f && !(trigger is not null && WarpzoneTrace.WithinTriggerBounds(wz, org)))
+                    continue;
             }
 
             Vector3 nominalOriginNew = wz.Transform.TransformOrigin(org);

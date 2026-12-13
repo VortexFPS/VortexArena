@@ -3,6 +3,7 @@ using Godot;
 using VortexArena.Formats.Materials;
 using VortexArena.Common.Gameplay;  // WarpzoneTrace, WarpzoneManager, Warpzone, WarpzoneTransform
 using VortexArena.Common.Services;  // Api
+using VortexArena.Engine.Particles; // ParticleView
 using NVec3 = System.Numerics.Vector3;
 // Coords (Quake<->Godot axis swap) lives in the parent VortexArena.Game namespace — reachable implicitly.
 
@@ -51,6 +52,11 @@ public partial class PortalRenderer : Node3D
     /// covered by the window-point cluster (every through-window sightline crosses the window plane).
     /// Rebuilt every frame by the live renderer; empty when no portal is rendering (menus, remote clients).</summary>
     public static readonly List<NVec3> ActiveExitViewsQuake = new();
+
+    /// <summary>Active portal/monitor camera poses (Quake origin + unit forward) rendered this frame.
+    /// Consumed by the particle renderer so explosions, trails, and sparks seen through a warpzone are
+    /// never culled or faded out by the main camera's near plane or draw distance.</summary>
+    public static readonly List<ParticleView> ActivePortalViewsQuake = new();
 
     private sealed class Portal
     {
@@ -259,6 +265,7 @@ public partial class PortalRenderer : Node3D
             if (GodotObject.IsInstanceValid(surface)) surface.Transform = Transform3D.Identity;
         _brushSurfaces.Clear();
         ActiveExitViewsQuake.Clear();
+        ActivePortalViewsQuake.Clear();
         _built = false;
         _scanned = false;
         Setup(mapRoot, mainCamera, mapZones, remoteCameraPose);
@@ -530,6 +537,7 @@ public partial class PortalRenderer : Node3D
         // Drop the published exit viewpoints with the renderer (a stale entry would feed the NEXT map's PVS
         // cullers clusters from the WRONG tree).
         ActiveExitViewsQuake.Clear();
+        ActivePortalViewsQuake.Clear();
     }
 
     public override void _Process(double delta)
@@ -542,6 +550,7 @@ public partial class PortalRenderer : Node3D
 
         // Rebuilt every frame: only portals that actually render this frame contribute a PVS-union viewpoint.
         ActiveExitViewsQuake.Clear();
+        ActivePortalViewsQuake.Clear();
         if (_portals.Count == 0 || _mainCamera is null)
             return;
 
@@ -682,6 +691,9 @@ public partial class PortalRenderer : Node3D
                     Coords.ToGodot(pose.Origin));
                 p.Cam.SetPerspective(main.Fov, main.Near, main.Far);
                 ActiveExitViewsQuake.Add(pose.Origin);
+                float fwdLen = fwd.Length();
+                if (fwdLen > 1e-6f)
+                    ActivePortalViewsQuake.Add(new ParticleView(pose.Origin, fwd / fwdLen));
                 continue;
             }
 
@@ -755,6 +767,10 @@ public partial class PortalRenderer : Node3D
                     Coords.ToGodot(proj.PortalCamPos));
                 p.Cam.KeepAspect = main.KeepAspect;
                 p.Cam.SetPerspective(main.Fov, proj.MatchedNear, main.Far);
+                NVec3 portalFwd = t.Rotate(Coords.ToQuake(-mainBasis.Z));
+                float portalFwdLen = portalFwd.Length();
+                if (portalFwdLen > 1e-6f)
+                    ActivePortalViewsQuake.Add(new ParticleView(proj.PortalCamPos, portalFwd / portalFwdLen));
                 p.NextShrinkOk = Time.GetTicksMsec() * 0.001f + 0.75f;
                 p.SizeInitialized = true;
                 continue;
@@ -784,6 +800,9 @@ public partial class PortalRenderer : Node3D
             p.Cam.GlobalBasis = p.ExitBasisG;
             p.Cam.GlobalPosition = Coords.ToGodot(proj.PortalCamPos);
             p.Cam.SetPerspective(fovYDeg, proj.PlaneDist + 0.00390625f, main.Far);
+            float outFwdLen = p.OutFwdQ.Length();
+            if (outFwdLen > 1e-6f)
+                ActivePortalViewsQuake.Add(new ParticleView(proj.PortalCamPos, p.OutFwdQ / outFwdLen));
 
             // Feed the projective mapping (see PortalShader): the window subrect of the exit image.
             p.Material.SetShaderParameter(ParamWzOff, new Vector2(proj.OffsetX, proj.OffsetY));

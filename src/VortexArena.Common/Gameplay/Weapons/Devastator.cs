@@ -219,8 +219,9 @@ public sealed class Devastator : Weapon
 
         // setsize '-3 -3 -3'..'3 3 3' so the rocket can be shot down.
         Api.Entities.SetSize(missile, new Vector3(-3, -3, -3), new Vector3(3, 3, 3));
-        // setorigin(missile, w_shotorg - v_forward * 3) — back it off so it hits the wall at the right point.
-        Api.Entities.SetOrigin(missile, shot.Origin - shot.Dir * 3f);
+        // setorigin(missile, w_shotorg - v_forward * 3) — back it off so it hits the wall at the right point,
+        // without backing it across a warpzone plane behind the shooter.
+        Api.Entities.SetOrigin(missile, WeaponFiring.ClampBeforeWarpzone(shot.Origin, shot.Origin - shot.Dir * 3f));
 
         // Shootable rocket (event_damage -> W_Devastator_Damage): give it health + DAMAGE_YES.
         missile.TakeDamage = DamageMode.Yes;
@@ -386,6 +387,16 @@ public sealed class Devastator : Weapon
         return QMath.Normalize(thisdir + goaldir * x);
     }
 
+    private static Vector3 OwnerCenterInRocketFrame(Entity self, Entity owner)
+    {
+        Vector3 center = owner.Origin + (owner.Mins + owner.Maxs) * 0.5f;
+        if (owner.WarpzoneReferenceFrame is { HasTransform: true } ownerFrame)
+            center = ownerFrame.InverseTransformPoint(center);
+        if (self.WarpzoneReferenceFrame is { HasTransform: true } rocketFrame)
+            center = rocketFrame.TransformPoint(center);
+        return center;
+    }
+
     // W_Devastator_RemoteExplode — only detonate once the spawnshield timer / proximity safety allows. The gate
     // is the rocket's own Entity.ProjectileDetonateTime (QC this.spawnshieldtime), so the Rocket Flying mutator's
     // EditProjectile write (= time) reaches it: time >= the just-set timer => detonation opens immediately.
@@ -396,7 +407,7 @@ public sealed class Devastator : Weapon
         if (self.ProjectileDetonateTime >= 0f)
             allowed = Api.Clock.Time >= self.ProjectileDetonateTime; // timer gate (QC time >= spawnshieldtime)
         else
-            allowed = (self.Origin - (owner.Origin + (owner.Mins + owner.Maxs) * 0.5f)).Length() > Cvars.RemoteRadius; // safety
+            allowed = (self.Origin - OwnerCenterInRocketFrame(self, owner)).Length() > Cvars.RemoteRadius; // safety
         if (allowed)
             DoRemoteExplode(self, owner);
     }
@@ -429,7 +440,7 @@ public sealed class Devastator : Weapon
         bool handledAsRocketjump = false;
         if (allowRocketjump && Cvars.RemoteJumpRadius != 0f
             && owner.TakeDamage != DamageMode.No
-            && (self.Origin - (owner.Origin + (owner.Mins + owner.Maxs) * 0.5f)).Length() <= Cvars.RemoteJumpRadius)
+            && (self.Origin - OwnerCenterInRocketFrame(self, owner)).Length() <= Cvars.RemoteJumpRadius)
         {
             handledAsRocketjump = true;
 

@@ -131,4 +131,36 @@ public static class WarpzoneView
         }
         return shift;
     }
+
+    /// <summary>Return the shortest acoustic origin for <paramref name="soundOrigin"/> relative to
+    /// <paramref name="listener"/>, mapping through a linked map warpzone when listener and sound sit on
+    /// the front sides of paired portals and the portal path is closer than the direct world distance.</summary>
+    public static Vector3 ClosestSoundOrigin(WarpzoneManager? zones, Vector3 listener, Vector3 soundOrigin,
+        float maxPortalDist = 1600f)
+    {
+        if (zones is null || zones.Zones.Count == 0)
+            return soundOrigin;
+
+        float bestDistSq = Vector3.DistanceSquared(listener, soundOrigin);
+        float maxDistSq = maxPortalDist * maxPortalDist;
+        Vector3 best = soundOrigin;
+        foreach (Warpzone zone in zones.Zones)
+        {
+            if (!zone.Linked || zone.Owner is not null || !zone.Transform.Valid)
+                continue;
+            WarpzoneTransform t = zone.Transform;
+            if (Vector3.Dot(listener - t.InOrigin, t.InForward) < 0f)
+                continue;
+            if (Vector3.Dot(soundOrigin - t.OutOrigin, t.OutForward) < 0f)
+                continue;
+            Vector3 virtualOrigin = t.Inverse().TransformOrigin(soundOrigin);
+            float distSq = Vector3.DistanceSquared(listener, virtualOrigin);
+            if (distSq < bestDistSq && distSq < maxDistSq)
+            {
+                bestDistSq = distSq;
+                best = virtualOrigin;
+            }
+        }
+        return best;
+    }
 }

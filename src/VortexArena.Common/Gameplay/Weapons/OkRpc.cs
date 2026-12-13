@@ -136,7 +136,7 @@ public sealed class OkRpc : Weapon
         // setsize '-3 -3 -3'..'3 3 3' so it can be shot down.
         Api.Entities.SetSize(missile, new Vector3(-3, -3, -3), new Vector3(3, 3, 3));
         // setorigin(missile, w_shotorg - v_forward * 3) — back it off so it hits the wall at the right point.
-        Api.Entities.SetOrigin(missile, shot.Origin - shot.Dir * 3f);
+        Api.Entities.SetOrigin(missile, WeaponFiring.ClampBeforeWarpzone(shot.Origin, shot.Origin - shot.Dir * 3f));
 
         // takedamage = DAMAGE_YES; SetResourceExplicit(missile, RES_HEALTH, health).
         missile.TakeDamage = DamageMode.Yes;
@@ -206,7 +206,8 @@ public sealed class OkRpc : Weapon
 
         // tracebox(origin, mins, maxs, origin + mydir * (2 * myspeed_accel), MOVE_NORMAL, this)
         Vector3 end = self.Origin + mydir * (2f * myspeedAccelStep);
-        TraceResult tr = Api.Trace.Trace(self.Origin, self.Mins, self.Maxs, end, MoveFilter.Normal, self);
+        WarpzoneTraceResult wzr = Api.Trace.TraceBoxWarpzone(self.Origin, self.Mins, self.Maxs, end, MoveFilter.Normal, self);
+        TraceResult tr = wzr.Trace;
         Entity? hit = tr.Ent;
 
         // if (IS_PLAYER(trace_ent)) { ... chainsaw damage ... }
@@ -217,8 +218,9 @@ public sealed class OkRpc : Weapon
 
             // Damage(trace_ent, this, this.realowner, damage2, projectiledeathtype, ..., origin,
             //        normalize(origin - trace_ent.origin) * force)
-            Vector3 force = QMath.Normalize(self.Origin - hit.Origin) * Cvars.Force;
-            Combat.Damage(hit, self, owner, Cvars.Damage2, DeathTypes.FromWeapon(NetName), self.Origin, force);
+            Vector3 selfOrgInFrame = wzr.ZonesCrossed > 0 ? wzr.Transform.TransformPoint(self.Origin) : self.Origin;
+            Vector3 force = QMath.Normalize(selfOrgInFrame - hit.Origin) * Cvars.Force;
+            Combat.Damage(hit, self, owner, Cvars.Damage2, DeathTypes.FromWeapon(NetName), tr.EndPos, force);
         }
 
         // this.velocity = mydir * (myspeed + speedaccel * frametime)

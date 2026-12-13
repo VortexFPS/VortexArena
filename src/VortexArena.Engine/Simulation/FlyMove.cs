@@ -141,6 +141,28 @@ public sealed class PhysicsContext
         Vector3 start = ent.Origin;
         Vector3 end = start + push;
 
+        var zones = Warpzones ?? (Trace as TraceService)?.Warpzones;
+        bool projectileWarp = doTouch && zones is { Zones.Count: > 0 }
+            && ent.MoveType is MoveType.FlyMissile or MoveType.BounceMissile or MoveType.Bounce
+                or MoveType.Toss or MoveType.Fly or MoveType.FlyWorldOnly;
+        Warpzone? lastZone = null;
+
+        // If a projectile already sits behind a linked map warpzone plane (inside the "in" trigger pocket),
+        // warp it into exit space before sweeping so it never collides with hidden pocket walls/backdrops.
+        if (projectileWarp && WarpzoneView.FindCrossedZone(zones!, start) is { Owner: null } insideZone)
+        {
+            var t = insideZone.Transform;
+            if (!zones!.CrossMapPlane(ent, insideZone) || ent.IsFreed)
+            {
+                trace = TraceResult.Miss(ent.Origin);
+                return false;
+            }
+            lastZone = insideZone.Partner;
+            start = ent.Origin;
+            push = t.Rotate(push);
+            end = start + push;
+        }
+
         MoveFilter type = MoveFilterFor(ent);
         trace = Trace.Trace(start, ent.Mins, ent.Maxs, end, type, ent);
 
@@ -164,18 +186,16 @@ public sealed class PhysicsContext
 
         // A thin trigger can be completely behind the missile by the end of one tick.
         // Sweep only to the first solid, then trace the unspent displacement in exit space.
-        var zones = Warpzones ?? (Trace as TraceService)?.Warpzones;
-        if (doTouch && zones is { Zones.Count: > 0 }
-            && ent.MoveType is MoveType.FlyMissile or MoveType.BounceMissile or MoveType.Bounce
-                or MoveType.Toss or MoveType.Fly or MoveType.FlyWorldOnly)
+        if (projectileWarp)
         {
             for (int depth = 0; depth < WarpzoneTrace.MaxZoneDepth; depth++)
             {
-                var zone = WarpzoneTrace.FindCrossedZone(zones, start, trace.EndPos, null, out var hit, mapMovement: true);
+                var zone = WarpzoneTrace.FindCrossedZone(zones!, start, trace.EndPos, lastZone, out var hit, mapMovement: true);
                 if (zone is null) break;
                 var t = zone.Transform;
                 ent.Origin = hit;
-                if (!zones.CrossMapPlane(ent, zone) || ent.IsFreed) return false;
+                if (!zones!.CrossMapPlane(ent, zone) || ent.IsFreed) return false;
+                lastZone = zone.Partner;
                 start = ent.Origin;
                 end = t.TransformOrigin(end);
                 trace = Trace.Trace(start, ent.Mins, ent.Maxs, end, type, ent);

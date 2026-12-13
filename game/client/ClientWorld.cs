@@ -940,6 +940,9 @@ public partial class ClientWorld : Node3D
         }
     }
 
+    internal NVec3 WarpzoneSoundOrigin(NVec3 origin, NVec3 listenerQuake)
+        => WarpzoneView.ClosestSoundOrigin(MapWarpzones ?? WarpzoneTrace.AmbientManager, listenerQuake, origin);
+
     /// <summary>Rent, configure and play a one-shot positional player and register it in <see cref="_activeOneShots"/>
     /// so it is re-spatialized each frame (<see cref="DriveOneShots"/>): it FOLLOWS its emitter when the record has
     /// a valid net id — DP attaches a sound to the entity so it tracks the moving emitter instead of being stranded
@@ -951,8 +954,12 @@ public partial class ClientWorld : Node3D
         AudioStreamPlayer3D player = RentAudioPlayer();
         player.Stream = stream;
         player.Bus = bus;
-        // ATTEN_NONE: play centered on the listener (DP plays these non-spatialized); else at the emit point.
-        player.GlobalPosition = attenuation <= 0f ? listener : Coords.ToGodot(origin);
+        // ATTEN_NONE: play centered on the listener (DP plays these non-spatialized); else at the emit point
+        // (mapped through any linked map warpzone when the portal path is shorter than world distance).
+        NVec3 soundOrigin = attenuation > 0f && _dpSceneOrigins is null
+            ? WarpzoneSoundOrigin(origin, Coords.ToQuake(listener))
+            : origin;
+        player.GlobalPosition = attenuation <= 0f ? listener : Coords.ToGodot(soundOrigin);
         player.PitchScale = pitch;
         SetSpatialVolume(player, volume, attenuation, listener); // initial DP-attenuated volume (no 1-frame blast)
         player.Play();

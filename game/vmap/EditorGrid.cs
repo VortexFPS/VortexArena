@@ -126,7 +126,8 @@ public sealed partial class EditorGrid : MeshInstance3D
             return;
 
         bool enabled = Cvar(CvarEnabled, 0f) != 0f;
-        Visible = enabled;
+        if (Visible != enabled)
+            Visible = enabled;
         if (!enabled)
             return;
 

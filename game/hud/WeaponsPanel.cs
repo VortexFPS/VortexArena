@@ -133,6 +133,45 @@ public partial class WeaponsPanel : HudPanel
     // (perf 2026-08-03, R1) Driven centrally by HudManager — no per-panel Godot _Process callback.
     public override void DriveFrame(double delta) => _localClock += delta;
 
+    private bool _nrHas;
+    private bool _nrNull;
+    private WepSet _nrOwned;
+    private string? _nrSelected;
+    private float _nrBgA, _nrFgA;
+    private Vector2 _nrSize;
+    private bool _nrInfAmmo;
+
+    public override bool HasVisibleContent => Player is not null;
+
+    public override bool NeedsRedraw()
+    {
+        if (Player is null)
+        {
+            if (!_nrHas || !_nrNull)
+            {
+                _nrHas = true; _nrNull = true;
+                return true;
+            }
+            return false;
+        }
+        float now = NowTime();
+        // Keep animating during complain bubble or timeout fade transitions or selection slide.
+        if (now - _complainTime < 3.0f) return true;
+        float timeout = CvarF("timeout", 0f);
+        if (timeout > 0f && now - _lastActivity < timeout + 3.0f) return true;
+        if (now - _lastActivity < 0.75f) return true;
+        WepSet owned = Player.OwnedWeaponSet;
+        string? sel = SelectedNetName();
+        if (!_nrHas || _nrNull || !owned.Equals(_nrOwned) || sel != _nrSelected || InfiniteAmmo != _nrInfAmmo
+            || LiveBgAlpha != _nrBgA || LiveFgAlpha != _nrFgA || Size2 != _nrSize)
+        {
+            _nrHas = true; _nrNull = false; _nrOwned = owned; _nrSelected = sel; _nrInfAmmo = InfiniteAmmo;
+            _nrBgA = LiveBgAlpha; _nrFgA = LiveFgAlpha; _nrSize = Size2;
+            return true;
+        }
+        return false;
+    }
+
     /// <summary><see cref="_localClock"/> when the selection highlight last slid (its own frame time).</summary>
     private double _selSlidAt;
 

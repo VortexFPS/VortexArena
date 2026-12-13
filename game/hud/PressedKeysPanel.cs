@@ -79,17 +79,50 @@ public partial class PressedKeysPanel : HudPanel
     /// <summary>QC <c>hud_panel_pressedkeys_attack</c>: draw the extra atck1/atck2 row (default 0 = hidden).</summary>
     private bool ShowAttack => CvarBool("attack");
 
-    /// <summary>Always animating — the highlighted key changes as the player moves, so redraw each frame.</summary>
+    /// <summary>Always animating — the highlighted key changes as the player moves, so redraw when keys change.</summary>
     public override bool IsDynamic => true;
 
-    /// <summary>Repaint each frame WHILE SHOWN so the highlighted key tracks the held buttons live. Skips the
-    /// redraw when the integration layer has hidden the panel (the QC <c>spectatee_status</c> / value-2 visibility
-    /// gate is applied externally by toggling <see cref="Godot.Node.Visible"/>), matching the other always-on
-    /// panels (PingPanel/FpsPanel) instead of churning a redraw on a hidden panel.</summary>
+    private bool ShouldShowKeys()
+    {
+        if (!Cfg.Enabled) return false;
+        if (Configuring) return true;
+        if (SpectateeStatus < 0) return false;
+        if (SpectateeStatus <= 0 && GlobalF($"hud_panel_{PanelId}", 1f) < 2f) return false;
+        return true;
+    }
+
+    public override bool HasVisibleContent => ShouldShowKeys();
+
+    private bool _nrWasShown;
+    private int _nrPressed = int.MinValue;
+    private Vector2 _nrSize;
+    private float _nrFgA = -1f, _nrBgA = -1f;
+
+    public override bool NeedsRedraw()
+    {
+        bool show = ShouldShowKeys();
+        if (!show)
+        {
+            if (!_nrWasShown) return false;
+            _nrWasShown = false;
+            return true;
+        }
+        int pressed = PressedKeysOverride ?? LocalPressedKeys();
+        if (!_nrWasShown || pressed != _nrPressed || Size2 != _nrSize || LiveFgAlpha != _nrFgA || LiveBgAlpha != _nrBgA)
+        {
+            _nrWasShown = true;
+            _nrPressed = pressed;
+            _nrSize = Size2;
+            _nrFgA = LiveFgAlpha;
+            _nrBgA = LiveBgAlpha;
+            return true;
+        }
+        return false;
+    }
+
     public override void _Process(double delta)
     {
-        if (Visible)
-            QueueRedraw();
+        // Driven via HudManager + NeedsRedraw; avoid forcing unconditional per-frame redraws while self-blanked.
     }
 
     /// <summary>Register this panel's behaviour cvars (QC <c>HUD_PressedKeys_Export</c> saved these into hud skins).

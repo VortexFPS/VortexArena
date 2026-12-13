@@ -128,6 +128,7 @@ public sealed partial class NetGame : Node3D
     private Vmap.EditorGizmos? _editorGizmos;
     private Vmap.EditorOrthoView? _editorOrtho;
     private Editor.Hud.EditorHudShell? _editorHudShell;
+    private bool _editorHudShellActive;
     private bool _orthoPanning;
 
     // The editor renders the world from the EDITABLE document, not the compiled BSP. Without this the textured
@@ -2878,17 +2879,9 @@ public sealed partial class NetGame : Node3D
         _hud.SetAnchorsPreset(Control.LayoutPreset.FullRect);
         hudLayer.AddChild(_hud);
 
-        // (H1/H2) Control-based map-editor HUD shell (Layer 7: above FullHud/NetHud/ModLayer, below MenuLayer 10).
-        // Inert and hidden until an editor session enters free-fly EDIT mode; driven from UpdateInfoMessages().
-        _editorHudShell = new Editor.Hud.EditorHudShell
-        {
-            Name = "EditorHudShell",
-            CommandSink = line => Menu.MenuState.Interp?.ExecuteLine(line),
-        };
-        _editorHudShell.CursorStateChanged += OnEditorHudCursorStateChanged;
-        _editorHudShell.SettingsStateChanged += OnEditorHudSettingsStateChanged;
-        _editorHudShell.OverlayStateChanged += OnEditorHudCursorStateChanged;
-        AddChild(_editorHudShell);
+        // (H1/H2) Control-based map-editor HUD shell (Layer 7) is created lazily via EnsureEditorHudShell()
+        // only when IsEditorGametype becomes true — avoids instantiating ~2,800 unused editor Control nodes
+        // during normal matches (DM/CTF/etc.).
 
         // Notifications (QC Local_Notification): centerprint + kill-feed + announcer voice on the net path, routed
         // into the full HUD's panels. Previously only MSG_ANNCE was handled (via a hidden host Hud); now the full
@@ -5716,7 +5709,11 @@ public sealed partial class NetGame : Node3D
             if (QuickMenuBlocked && _fullHud?.GetPanel<QuickMenuPanel>() is { IsOpen: true } openMenu)
                 openMenu.Close();
             if (_radar is not null)
-                _radar.Visible = _fullHud?.MapVote.Visible != true;
+            {
+                bool wantRadarVis = _fullHud?.MapVote.Visible != true;
+                if (_radar.Visible != wantRadarVis)
+                    _radar.Visible = wantRadarVis;
+            }
             UpdateRacePanels();
             UpdateHudDynamicFollow();
         }
@@ -6844,6 +6841,8 @@ public sealed partial class NetGame : Node3D
     /// vote counts + the local player's own vote + the running countdown, and the winner reveal once decided. The
     /// panel is in <c>StartHiddenIds</c>, so its Visible is owned here (shown while the vote runs/reveals).
     /// </summary>
+    private readonly System.Collections.Generic.List<MvCand> _mapVoteCandScratch = new();
+
     private void UpdateMapVotePanel()
     {
         if (_fullHud is null)
@@ -6855,8 +6854,14 @@ public sealed partial class NetGame : Node3D
         // from _serverWorld.MapVote, which is null remotely).
         MapVoting? vote = _serverWorld?.MapVote;
         NetMapVote? net = vote is null && _client is { Accepted: true } client ? client.MapVote : null;
+        if (vote is null && net is null)
+        {
+            if (mv.Visible) mv.Visible = false;
+            return;
+        }
 
-        var cands = new System.Collections.Generic.List<MvCand>();
+        _mapVoteCandScratch.Clear();
+        var cands = _mapVoteCandScratch;
         bool showing, finished, isGametypeVote, detail, abstainPresent;
         double now, timeout;
         int ownVote, winnerSlot;                    // winnerSlot: 1-based winning cell (abstain-stripped), 0 = none
@@ -7592,23 +7597,42 @@ public sealed partial class NetGame : Node3D
             Vmap.EditorLighting.SuppressSceneSun(this, true);
         }
 
-        if (_editorHudShell is not null && GodotObject.IsInstanceValid(_editorHudShell))
-        {
-            Editor.Hud.EditorBrowserDialog editorDialog = _editorHudShell.BrowserDialog;
-            editorDialog.IsEditorSession = IsEditorGametype;
-            editorDialog.Thumbnails ??= EditorThumbnails();
-            _editorHudShell.RadiantWorkspace.Thumbnails ??= EditorThumbnails();
-
-            // Leaving EDIT must not strand a modal dialog holding the cursor, same as the context menu.
-            if (editorDialog.IsOpen && !(IsEditorGametype && (_client?.IsObserving ?? false)))
-                editorDialog.Close();
-        }
-
         // Suppress match-only HUD panels (standings, spectator join prompt) while inside an editor session.
         Hud.HudPanel.EditorSession = IsEditorGametype;
 
-        // The cvar is the same switch key 0 flips, so a scripted capture and a keypress cannot disagree.
-        if (IsEditorGametype && Menu.MenuState.Cvars is { } bc3)
+        // Skip all EditorHudShell setup/EnsureBuilt/Sync* calls in normal non-editor matches (avoids building
+        // ~2,800 hidden editor Control nodes and running 9 per-frame Sync* passes during DM/CTF/etc.), while
+        // STILL falling through to update InfoMessagesPanel below!
+        if (IsEditorGametype || _editorHudShellActive)
+        {
+            _editorHudShellActive = IsEditorGametype;
+            if (IsEditorGametype && (_editorHudShell is null || !GodotObject.IsInstanceValid(_editorHudShell)))
+            {
+                _editorHudShell = new Editor.Hud.EditorHudShell
+                {
+                    Name = "EditorHudShell",
+                    CommandSink = line => Menu.MenuState.Interp?.ExecuteLine(line),
+                };
+                _editorHudShell.CursorStateChanged += OnEditorHudCursorStateChanged;
+                _editorHudShell.SettingsStateChanged += OnEditorHudSettingsStateChanged;
+                _editorHudShell.OverlayStateChanged += OnEditorHudCursorStateChanged;
+                AddChild(_editorHudShell);
+            }
+
+            if (_editorHudShell is not null && GodotObject.IsInstanceValid(_editorHudShell))
+            {
+                Editor.Hud.EditorBrowserDialog editorDialog = _editorHudShell.BrowserDialog;
+                editorDialog.IsEditorSession = IsEditorGametype;
+                editorDialog.Thumbnails ??= EditorThumbnails();
+                _editorHudShell.RadiantWorkspace.Thumbnails ??= EditorThumbnails();
+
+                // Leaving EDIT must not strand a modal dialog holding the cursor, same as the context menu.
+                if (editorDialog.IsOpen && !(IsEditorGametype && (_client?.IsObserving ?? false)))
+                    editorDialog.Close();
+            }
+
+            // The cvar is the same switch key 0 flips, so a scripted capture and a keypress cannot disagree.
+            if (IsEditorGametype && Menu.MenuState.Cvars is { } bc3)
         {
             bool want = !string.IsNullOrEmpty(bc3.GetString(Vmap.EditorLighting.CvarShowBsp))
                 && bc3.GetFloat(Vmap.EditorLighting.CvarShowBsp) != 0f;
@@ -7691,6 +7715,7 @@ public sealed partial class NetGame : Node3D
             _editorHudShell.SyncRadiantWorkspace(_editor, Menu.MenuState.Cvars, _camera);
             _editorHudShell.SyncBlocksWorkspace(_editor, Menu.MenuState.Cvars, _camera);
             SyncEditorDecorateIntegration();
+        }
         }
 
         InfoMessagesPanel im = _fullHud.InfoMessages;
@@ -15594,7 +15619,12 @@ public sealed partial class NetGame : Node3D
         // the map declares none. Same path GameDemo.AddLighting uses; works for both BSP and .vmap maps.
         Sky sky = VortexArena.Game.Loaders.SkyboxLoader.TryBuild(_bsp, _assets?.Assets)
                   ?? VortexArena.Game.Loaders.SkyboxLoader.TryBuild(_vmapDoc, _assets?.Assets)
-                  ?? new Sky { SkyMaterial = new ProceduralSkyMaterial() };
+                  ?? new Sky
+                  {
+                      SkyMaterial = new ProceduralSkyMaterial(),
+                      ProcessMode = Sky.ProcessModeEnum.Quality,
+                      RadianceSize = Client.DisplayFramebuffer.Active ? Sky.RadianceSizeEnum.Size32 : Sky.RadianceSizeEnum.Size256,
+                  };
 
         var env = new Godot.Environment
         {

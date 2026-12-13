@@ -109,7 +109,8 @@ public sealed partial class DecalSplats : Node3D
                 }
                 else if (face.Type == BspFaceType.Patch)
                 {
-                    BezierPatch.Tessellation? tess = BezierPatch.Tessellate(face, bsp.Vertices);
+                    (int su, int sv) = BezierPatch.SubdivisionsForUV(face, bsp.Vertices, 4.0f);
+                    BezierPatch.Tessellation? tess = BezierPatch.Tessellate(face, bsp.Vertices, su, sv);
                     if (tess is null)
                         continue;
                     for (int i = 0; i + 2 < tess.Indices.Count; i += 3)

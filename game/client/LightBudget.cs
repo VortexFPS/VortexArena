@@ -77,6 +77,10 @@ public sealed partial class LightBudget : Node
         /// <summary>(F2) DP rtlight <c>coronasizescale</c> - flare radius as a fraction of light radius.</summary>
         public float CoronaSize = 0.25f;
         public float Rank;
+        /// <summary>True while this light passed the budget gate + cap on the last frame (even when rendered via
+        /// <see cref="DpDynamicLightBuffer"/> with the Godot light node hidden).</summary>
+        public bool BudgetVisible;
+        public bool CastShadow;
     }
 
     /// <summary>How many lights cast at once when <c>r_shadow_dlight_shadow_budget</c> is unset or 0.</summary>
@@ -85,6 +89,7 @@ public sealed partial class LightBudget : Node
     private readonly List<Entry> _lights = new();
     private readonly Dictionary<ulong, Entry> _byId = new();
     private readonly List<Entry> _ranked = new();
+    private readonly DpDynamicLightBuffer.PackedLight[] _packed = new DpDynamicLightBuffer.PackedLight[DpDynamicLightBuffer.MaxLights];
 
     /// <summary>Live counts, for the console/HUD readout and for tests.</summary>
     public int Registered => _lights.Count;
@@ -96,7 +101,10 @@ public sealed partial class LightBudget : Node
     public override void _ExitTree()
     {
         if (Instance == this)
+        {
             Instance = null;
+            DpDynamicLightBuffer.Clear();
+        }
     }
 
     // =================================================================================================
@@ -226,7 +234,10 @@ public sealed partial class LightBudget : Node
             bool gated = !dlightsOn && e.Role != Role.World;
             if (gated || !e.OwnerVisible)
             {
-                e.Light.Visible = false;
+                e.BudgetVisible = false;
+                e.CastShadow = false;
+                if (e.Light.Visible) e.Light.Visible = false;
+                if (e.Light.ShadowEnabled) e.Light.ShadowEnabled = false;
                 continue;
             }
 
@@ -238,27 +249,94 @@ public sealed partial class LightBudget : Node
         // insertion-order-stable partial select would cost more to maintain than it saves here.
         _ranked.Sort(static (a, b) => b.Rank.CompareTo(a.Rank));
 
+        bool hasNonOmniVisible = false;
         for (int i = 0; i < _ranked.Count; i++)
         {
             Entry e = _ranked[i];
             bool visible = visibleCap == 0 || i < visibleCap;
-            e.Light.Visible = visible;
+            e.BudgetVisible = visible;
             if (!visible)
             {
-                e.Light.ShadowEnabled = false;
+                e.CastShadow = false;
                 continue;
             }
             VisibleCount++;
+            if (e.Light is not OmniLight3D)
+                hasNonOmniVisible = true;
 
             bool cast = VortexArena.Formats.Lighting.DpLightModel.CastsShadow(shadowMapping, !e.NoShadow, e.Role == Role.World, worldShadows, dlightShadows)
                 && ShadowCount < shadowBudget;
-            // Only touch the property on a change: ShadowEnabled churn re-allocates the light's shadow atlas
-            // slot, so flipping it every frame on a light that is oscillating around the budget edge is worse
-            // than either state.
-            if (e.Light.ShadowEnabled != cast)
-                e.Light.ShadowEnabled = cast;
+            e.CastShadow = cast;
             if (cast)
                 ShadowCount++;
+        }
+
+        // Fast path: when no light casts shadows, r_shadows is off, DisplayFramebuffer is active, and all active
+        // lights are OmniLight3Ds within DpDynamicLightBuffer.MaxLights, pack them into the global shader texture
+        // and run world + model shaders in render_mode unshaded. That skips Forward+ light-cluster work and lit
+        // shader passes completely while keeping exact DarkPlaces dynamic lighting.
+        bool unshadedAllowed = Cvar("r_shadow_dlight_unshaded", 1f) != 0f;
+        bool useUnshaded = unshadedAllowed && DisplayFramebuffer.Active
+            && ShadowCount == 0 && !ShadowSettings.ModelShadowsActive
+            && !hasNonOmniVisible && VisibleCount <= DpDynamicLightBuffer.MaxLights;
+
+        if (useUnshaded)
+        {
+            int packedCount = 0;
+            WorldPvsCuller? pvs = VisibleCount > 0 ? WorldPvsCuller.Instance : null;
+            bool pvsActive = pvs is not null && pvs.CullActive;
+            Camera3D? cam = VisibleCount > 0 && PortalRenderer.ActiveExitViewsQuake.Count == 0 ? GetViewport()?.GetCamera3D() : null;
+            Godot.Collections.Array<Plane>? frustum = cam is not null && GodotObject.IsInstanceValid(cam) ? cam.GetFrustum() : null;
+            Vector3 frustumInside = frustum is not null ? cam!.GlobalPosition - cam.GlobalBasis.Z * (cam.Near + 1f) : Vector3.Zero;
+            for (int i = 0; i < _ranked.Count; i++)
+            {
+                Entry e = _ranked[i];
+                if (e.BudgetVisible && e.Light is OmniLight3D omni && packedCount < DpDynamicLightBuffer.MaxLights)
+                {
+                    Vector3 gPos = omni.GlobalPosition;
+                    float radius = omni.OmniRange;
+                    bool lightVisible = radius > 0f;
+                    if (lightVisible && frustum is not null)
+                    {
+                        for (int p = 0; p < frustum.Count; p++)
+                        {
+                            Plane side = frustum[p];
+                            float d = side.DistanceTo(gPos);
+                            if (side.DistanceTo(frustumInside) > 0f) d = -d;
+                            if (d > radius)
+                            {
+                                lightVisible = false;
+                                break;
+                            }
+                        }
+                    }
+                    if (lightVisible && pvsActive)
+                    {
+                        System.Numerics.Vector3 qPos = Coords.ToQuake(gPos);
+                        System.Numerics.Vector3 rBox = new(radius + 16f, radius + 16f, radius + 16f);
+                        lightVisible = pvs!.BoxVisibleFromAnyView(qPos - rBox, qPos + rBox);
+                    }
+                    if (lightVisible)
+                        _packed[packedCount++] = DpDynamicLightBuffer.FromOmni(omni);
+                }
+                if (e.Light.Visible) e.Light.Visible = false;
+                if (e.Light.ShadowEnabled) e.Light.ShadowEnabled = false;
+            }
+            DpDynamicLightBuffer.SetUnshadedMode(true);
+            DpDynamicLightBuffer.Upload(_packed.AsSpan(0, packedCount));
+        }
+        else
+        {
+            DpDynamicLightBuffer.SetUnshadedMode(false);
+            for (int i = 0; i < _ranked.Count; i++)
+            {
+                Entry e = _ranked[i];
+                if (e.Light.Visible != e.BudgetVisible)
+                    e.Light.Visible = e.BudgetVisible;
+                // Only touch ShadowEnabled on a change: churn re-allocates the light's shadow atlas slot.
+                if (e.Light.ShadowEnabled != e.CastShadow)
+                    e.Light.ShadowEnabled = e.CastShadow;
+            }
         }
     }
 
@@ -313,7 +391,7 @@ public sealed partial class LightBudget : Node
     {
         foreach (Entry e in _ranked)
         {
-            if (!GodotObject.IsInstanceValid(e.Light) || !e.Light.Visible)
+            if (!e.BudgetVisible || !GodotObject.IsInstanceValid(e.Light))
                 continue;
             float range = e.Light switch
             {
@@ -334,7 +412,7 @@ public sealed partial class LightBudget : Node
     {
         foreach (Entry e in _ranked)
         {
-            if (e.Corona <= 0f || !GodotObject.IsInstanceValid(e.Light) || !e.Light.Visible)
+            if (e.Corona <= 0f || !e.BudgetVisible || !GodotObject.IsInstanceValid(e.Light))
                 continue;
             yield return (e.Light, e.Corona, e.CoronaSize);
         }

@@ -29,6 +29,12 @@ public static class DisplayFramebuffer
     /// generated or a colour is handed to the engine; never true in the native game.</summary>
     public static bool Active { get; private set; }
 
+    /// <summary>True when the active rendering backend renders 3D in linear space and applies a linear→sRGB
+    /// output encode (Vulkan Forward+ / Mobile), requiring <see cref="InverseOutputTable"/> to cancel it.
+    /// OpenGL Compatibility (<c>GetRenderingDevice() == null</c>) renders directly in sRGB display space,
+    /// so applying the inverse table there would double-darken the image.</summary>
+    public static bool NeedsInverseOutputTable => RenderingServer.GetRenderingDevice() is not null;
+
     public static void Set(bool on)
     {
         Active = on;

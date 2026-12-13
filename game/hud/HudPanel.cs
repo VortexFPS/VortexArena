@@ -142,8 +142,35 @@ public abstract partial class HudPanel : Control
     public virtual string DefaultBgBorder => HudLayoutDefaults.For(PanelId).Border;
     public virtual string DefaultEnable => HudLayoutDefaults.For(PanelId).Enable;
 
+    /// <summary>Monotonic dirty counter bumped whenever any <see cref="HudPanel"/> or <see cref="HudDock"/>
+    /// schedules a redraw, so <see cref="Hud"/>'s cached HUD SubViewport re-renders only on frames whose HUD
+    /// contents actually changed.</summary>
+    internal static ulong HudDirtyVersion { get; private set; }
+
+    internal static void NotifyHudDirty() => HudDirtyVersion++;
+
+    internal SubViewport? CacheViewport;
+
+    internal static string? LastDirtyPanelName { get; private set; }
+
+    /// <summary>Schedule a canvas redraw and mark the shared HUD cache dirty (only when visible and hosted inside the cache).</summary>
+    public new void QueueRedraw()
+    {
+        base.QueueRedraw();
+        if (Visible && CacheViewport is { } vp && GodotObject.IsInstanceValid(vp))
+        {
+            HudDirtyVersion++;
+            LastDirtyPanelName = PanelId;
+            vp.RenderTargetUpdateMode = SubViewport.UpdateMode.Once;
+        }
+    }
+
     /// <summary>Whether contents change every frame (health/ammo/timer/crosshair/killfeed). Unchanged.</summary>
     public virtual bool IsDynamic => true;
+
+    /// <summary>True when this panel currently has pixels to draw (used by <see cref="Hud"/>'s cached HUD blit
+    /// to skip blitting transparent rectangles for self-blanking panels when they are empty).</summary>
+    public virtual bool HasVisibleContent => true;
 
     /// <summary>(R8) This panel renders with its OWN alpha (e.g. the crosshair's <c>crosshair_alpha</c>) rather
     /// than the scoreboard panel-fade, so the manager must NOT stop re-recording it when the scoreboard is up.
@@ -212,6 +239,9 @@ public abstract partial class HudPanel : Control
 
     /// <summary>Post-fade foreground alpha for this frame (<c>Cfg.FgAlpha × hud_fade × panel_fade</c>).</summary>
     protected float LiveFgAlpha { get; private set; } = 0.9f;
+
+    internal float LastBgAlpha => LiveBgAlpha;
+    internal float LastFgAlpha => LiveFgAlpha;
 
     /// <summary>The panel's screen rectangle in absolute pixels. Mirrors QC <c>panel_pos</c>/<c>panel_size</c>.</summary>
     public Rect2 PanelRect { get; private set; }

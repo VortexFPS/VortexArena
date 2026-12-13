@@ -133,6 +133,7 @@ public partial class PowerupsPanel : HudPanel
     /// <summary>Clear the owner-pushed powerups (QC resetPowerupItems).</summary>
     public void Clear()
     {
+        if (_manual.Count == 0) return;
         _manual.Clear();
         QueueRedraw();
     }
@@ -160,6 +161,23 @@ public partial class PowerupsPanel : HudPanel
 
     // (perf 2026-08-03, R1) Driven centrally by HudManager — no per-panel Godot _Process callback.
     public override void DriveFrame(double delta) => _localClock += delta;
+
+    private bool _nrHadRows;
+
+    public override bool HasVisibleContent => BuildRows().Count > 0;
+
+    public override bool NeedsRedraw()
+    {
+        bool hasRows = BuildRows().Count > 0;
+        if (!hasRows)
+        {
+            if (!_nrHadRows) return false;
+            _nrHadRows = false;
+            return true;
+        }
+        _nrHadRows = true;
+        return true;
+    }
 
     private float CurrentTime()
     {

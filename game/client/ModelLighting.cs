@@ -164,9 +164,34 @@ public static class ModelLighting
         return v <= 0f ? 1f : v;
     }
 
+    private static float _appliedScale = 1f;
+    private static volatile bool _cvarsDirty = true;
+    private static VortexArena.Engine.Simulation.CvarService? _hookedCvars;
+
+    private static void EnsureCvarHook()
+    {
+        var cvars = MenuState.Cvars;
+        if (ReferenceEquals(cvars, _hookedCvars))
+            return;
+        if (_hookedCvars is not null) _hookedCvars.Changed -= OnCvarChanged;
+        _hookedCvars = cvars;
+        cvars.Changed += OnCvarChanged;
+        _cvarsDirty = true;
+    }
+
+    private static void OnCvarChanged(string name)
+    {
+        if (name is "r_model_light_scale" or "r_model_lightgrid")
+            _cvarsDirty = true;
+    }
+
     /// <summary>Poll <c>r_model_light_scale</c> and re-push only when it actually moved (per client frame).</summary>
     public static void PollCvars()
     {
+        EnsureCvarHook();
+        if (!_cvarsDirty)
+            return;
+        _cvarsDirty = false;
         PollGridToggle();
         if (_current is null)
             return;
@@ -176,8 +201,6 @@ public static class ModelLighting
         _appliedScale = s;
         PushParams();
     }
-
-    private static float _appliedScale = 1f;
 
     /// <summary>The last map grid, kept so a live <c>r_model_lightgrid</c> toggle can rebuild the texture
     /// without a map reload.</summary>

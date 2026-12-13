@@ -491,11 +491,52 @@ public static class DpText
             float drop = pass == 1 ? _look.Shadow : 0;
             float pen = 0;
             int previous = 0;
+            Texture2D? batchTex = null;
+            float invTw = 0f, invTh = 0f;
+            int batchCount = 0;
+            Rect2 singleDst = default, singleSrc = default;
+            s_glyphVerts.Clear();
+            s_glyphUvs.Clear();
+            Rid itemRid = target.GetCanvasItem();
+
+            void FlushGlyphs()
+            {
+                if (batchCount == 0 || batchTex is null) return;
+                if (batchCount == 1)
+                {
+                    target.DrawTextureRectRegion(batchTex, singleDst, singleSrc, modulate);
+                }
+                else
+                {
+                    int vc = batchCount * 4;
+                    int ic = batchCount * 6;
+                    var indices = new int[ic];
+                    var pts = new Vector2[vc];
+                    var uvs = new Vector2[vc];
+                    var cols = new Color[vc];
+                    for (int q = 0; q < batchCount; q++)
+                    {
+                        int v = q * 4, o = q * 6;
+                        indices[o] = v; indices[o + 1] = v + 1; indices[o + 2] = v + 2;
+                        indices[o + 3] = v; indices[o + 4] = v + 2; indices[o + 5] = v + 3;
+                    }
+                    s_glyphVerts.CopyTo(0, pts, 0, vc);
+                    s_glyphUvs.CopyTo(0, uvs, 0, vc);
+                    for (int i = 0; i < vc; i++) cols[i] = modulate;
+                    RenderingServer.CanvasItemAddTriangleArray(itemRid, indices, pts, cols, uvs, null, null, batchTex.GetRid());
+                }
+                batchCount = 0;
+                batchTex = null;
+                s_glyphVerts.Clear();
+                s_glyphUvs.Clear();
+            }
+
             foreach (Rune rune in text.EnumerateRunes())
             {
                 if (rune.Value < ' ') continue;
                 if (rune.Value is >= 0xE000 and <= 0xE0FF)
                 {
+                    FlushGlyphs();
                     // Its cell of the 16 x 16 bitmap font, as wide as the width table says, in the text's colour
                     // ("s = (ch & 15)*0.0625f + (0.5f / tw)", "u = 0.0625f * thisw - (1.0f / tw)").
                     int g = rune.Value - 0xE000;
@@ -521,10 +562,37 @@ public static class DpText
                     Rect2 rect = exact
                         ? new Rect2(x + pen + glyph.Offset.X + drop, baseline + glyph.Offset.Y + drop, glyph.Region.Size)
                         : new Rect2(x + (pen + glyph.Offset.X) * sx + drop, baseline + glyph.Offset.Y * sy + drop, glyph.Region.Size.X * sx, glyph.Region.Size.Y * sy);
-                    target.DrawTextureRectRegion(glyph.Texture, rect, glyph.Region, modulate);
+                    if (!ReferenceEquals(glyph.Texture, batchTex))
+                    {
+                        FlushGlyphs();
+                        batchTex = glyph.Texture;
+                        Vector2 ts = batchTex.GetSize();
+                        invTw = ts.X > 0f ? 1f / ts.X : 0f;
+                        invTh = ts.Y > 0f ? 1f / ts.Y : 0f;
+                    }
+                    if (batchCount == 0)
+                    {
+                        singleDst = rect;
+                        singleSrc = glyph.Region;
+                    }
+                    float x0 = rect.Position.X, y0 = rect.Position.Y;
+                    float x1 = x0 + rect.Size.X, y1 = y0 + rect.Size.Y;
+                    float u0 = glyph.Region.Position.X * invTw, v0 = glyph.Region.Position.Y * invTh;
+                    float u1 = (glyph.Region.Position.X + glyph.Region.Size.X) * invTw;
+                    float v1 = (glyph.Region.Position.Y + glyph.Region.Size.Y) * invTh;
+                    s_glyphVerts.Add(new Vector2(x0, y0));
+                    s_glyphVerts.Add(new Vector2(x1, y0));
+                    s_glyphVerts.Add(new Vector2(x1, y1));
+                    s_glyphVerts.Add(new Vector2(x0, y1));
+                    s_glyphUvs.Add(new Vector2(u0, v0));
+                    s_glyphUvs.Add(new Vector2(u1, v0));
+                    s_glyphUvs.Add(new Vector2(u1, v1));
+                    s_glyphUvs.Add(new Vector2(u0, v1));
+                    batchCount++;
                 }
                 pen += glyph.Advance;
             }
+            FlushGlyphs();
             if (pass == 0)
             {
                 GlyphAtlas.Flush();
@@ -533,4 +601,7 @@ public static class DpText
         }
         return 0;
     }
+
+    private static readonly List<Vector2> s_glyphVerts = new(128);
+    private static readonly List<Vector2> s_glyphUvs = new(128);
 }

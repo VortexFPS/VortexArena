@@ -526,7 +526,7 @@ public sealed partial class FaithfulParticleBackend : Node3D
             VortexArena.Game.Legacy.LegacyPerfLog.Extra(VortexArena.Game.Legacy.LegacyPerfLog.XParticleSim, began);
             began = VortexArena.Game.Legacy.LegacyPerfLog.Stamp();
             using (VortexArena.Common.Diagnostics.Prof.Sample("particles.sync"))
-                _renderer.Sync(_sim.Pool, _sim.HighWater, viewOrigin, viewForward, _clientTime);
+                _renderer.Sync(_sim.Pool, _sim.HighWater, viewOrigin, viewForward, _clientTime, cam);
             VortexArena.Game.Legacy.LegacyPerfLog.Extra(VortexArena.Game.Legacy.LegacyPerfLog.XParticleSync, began);
             return;
         }
@@ -537,7 +537,7 @@ public sealed partial class FaithfulParticleBackend : Node3D
         _packViewOrigin = viewOrigin;
         _packViewForward = viewForward;
         _packTime = _clientTime;
-        _packSettings = _renderer.ReadSyncSettings();
+        _packSettings = _renderer.ReadSyncSettings(cam);
         _uploadPending = true;
         _runner.Begin(_clientTime, updateSettings, _packOnWorker);
     }

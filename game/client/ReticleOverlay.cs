@@ -41,6 +41,7 @@ public partial class ReticleOverlay : CanvasLayer
         // Layer 0: above the 3D world + ViewEffects (-1), below every crosshair (demo HUD layer 1, net HUD layer
         // 5) so the crosshair sits on top of the scope — matching QC's reticle-then-crosshair draw order.
         Layer = 0;
+        Visible = false;
 
         // Idempotent — never clobbers a value the cfg/menu store already set (also registered at boot by
         // ClientSettings so the menu/console see them pre-match).
@@ -82,7 +83,8 @@ public partial class ReticleOverlay : CanvasLayer
         // QC crosshair.qc:650 — master gate.
         if (CvarF("cl_reticle", 1f) == 0f)
         {
-            _rect.Visible = false;
+            if (Visible) Visible = false;
+            if (_rect.Visible) _rect.Visible = false;
             return;
         }
 
@@ -111,7 +113,8 @@ public partial class ReticleOverlay : CanvasLayer
 
         if (reticleType == 0)
         {
-            _rect.Visible = false;
+            if (Visible) Visible = false;
+            if (_rect.Visible) _rect.Visible = false;
             return;
         }
 
@@ -127,21 +130,24 @@ public partial class ReticleOverlay : CanvasLayer
         float alpha = Mathf.Clamp(f * alphaCvar, 0f, 1f);
         if (alpha <= 0.001f)
         {
-            _rect.Visible = false;
+            if (Visible) Visible = false;
+            if (_rect.Visible) _rect.Visible = false;
             return;
         }
 
         Texture2D? tex = TextureCache.Get(image);
         if (tex is null)
         {
-            _rect.Visible = false;
+            if (Visible) Visible = false;
+            if (_rect.Visible) _rect.Visible = false;
             return;
         }
 
         ApplyGeometry();
         _rect.Texture = tex;
         _rect.Modulate = new Color(1f, 1f, 1f, alpha); // QC drawpic(... '1 1 1', f * alpha) — white tint, alpha = fade
-        _rect.Visible = true;
+        if (!Visible) Visible = true;
+        if (!_rect.Visible) _rect.Visible = true;
     }
 
     /// <summary>

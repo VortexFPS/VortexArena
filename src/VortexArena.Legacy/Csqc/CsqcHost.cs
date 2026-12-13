@@ -322,7 +322,9 @@ public sealed partial class CsqcHost : IDisposable
         if (_options.EntityIndex && Fields.Think >= 0 && Fields.Predraw >= 0 && Fields.DrawMask >= 0)
             Vm.WatchFields(stackalloc int[] { Fields.Think, Fields.Predraw, Fields.DrawMask });
 
-        Vm.RecordTouches = _options.PrefetchFrameMemory;
+        // PrefetchRecorded() is a no-op when the JIT compiler + hot slab are active, whereas leaving
+        // RecordTouches enabled disables pureLeaf and inline entity-store codegen across csprogs.dat.
+        Vm.RecordTouches = _options.PrefetchFrameMemory && !Vm.EnableCompiler;
 
         presentation.Attach(this);
         console.Host = this;
@@ -901,9 +903,9 @@ public sealed partial class CsqcHost : IDisposable
     /// <summary>CSQC_Think: run an entity's think function if its time has come.</summary>
     internal void Think(int edict)
     {
-        int think = Vm.FieldInt(edict, Fields.Think);
+        int think = Vm.PeekFieldInt(edict, Fields.Think);
         if (think == 0) return;
-        float next = Vm.FieldFloat(edict, Fields.NextThink);
+        float next = Vm.PeekFieldFloat(edict, Fields.NextThink);
         if (next == 0 || !(next <= GetFloat(Globals.Time))) return;
         Vm.FieldFloat(edict, Fields.NextThink) = 0;
         int oldSelf = GetInt(Globals.Self);
@@ -915,7 +917,7 @@ public sealed partial class CsqcHost : IDisposable
     /// <summary>CSQC_Predraw: run an entity's predraw function.</summary>
     internal void Predraw(int edict)
     {
-        int predraw = Vm.FieldInt(edict, Fields.Predraw);
+        int predraw = Vm.PeekFieldInt(edict, Fields.Predraw);
         if (predraw == 0) return;
         int oldSelf = GetInt(Globals.Self);
         SetInt(Globals.Self, edict);
@@ -927,7 +929,7 @@ public sealed partial class CsqcHost : IDisposable
     public string? ModelNameOf(int edict)
     {
         if ((uint)edict >= (uint)Vm.MaxEdicts || Vm.IsFree(edict)) return null;
-        return State.ModelNameForIndex(QcVm.FloatToInt(Vm.FieldFloat(edict, Fields.ModelIndex)));
+        return State.ModelNameForIndex(QcVm.FloatToInt(Vm.PeekFieldFloat(edict, Fields.ModelIndex)));
     }
 
     /// <summary>A model's existence and normal bounds, asked of the presentation once per name.</summary>
@@ -957,9 +959,9 @@ public sealed partial class CsqcHost : IDisposable
     internal void LinkEdict(int edict)
     {
         if (edict <= 0 || edict >= Vm.NumEdicts || Vm.IsFree(edict)) return; // "don't add the world"
-        QcVector origin = Vm.FieldVector(edict, Fields.Origin);
-        QcVector mins = Vm.FieldVector(edict, Fields.Mins), maxs = Vm.FieldVector(edict, Fields.Maxs);
-        if (Vm.FieldFloat(edict, Fields.Solid) == SolidBsp)
+        QcVector origin = Vm.PeekFieldVector(edict, Fields.Origin);
+        QcVector mins = Vm.PeekFieldVector(edict, Fields.Mins), maxs = Vm.PeekFieldVector(edict, Fields.Maxs);
+        if (Vm.PeekFieldFloat(edict, Fields.Solid) == SolidBsp)
         {
             string? model = ModelNameOf(edict);
             if (model is null) Services.Print($"edict {edict}: SOLID_BSP with invalid modelindex!\n");
@@ -977,6 +979,14 @@ public sealed partial class CsqcHost : IDisposable
             Array.Resize(ref _linked, size);
             Array.Resize(ref _linkMins, size);
             Array.Resize(ref _linkMaxs, size);
+        }
+        if (_linked[edict])
+        {
+            ref QcVector prevMin = ref _linkMins[edict];
+            ref QcVector prevMax = ref _linkMaxs[edict];
+            if (prevMin.X == absMin.X && prevMin.Y == absMin.Y && prevMin.Z == absMin.Z
+                && prevMax.X == absMax.X && prevMax.Y == absMax.Y && prevMax.Z == absMax.Z)
+                return;
         }
         if (!_linked[edict])
         {
@@ -1020,6 +1030,8 @@ public sealed partial class CsqcHost : IDisposable
     /// where and when each was linked; the set is the same.</remarks>
     internal int EntitiesInBox(QcVector mins, QcVector maxs, Span<int> edicts)
     {
+        if (Presentation.World is BspLegacyWorld world && world.HasMap)
+            return world.AllEdictsInBoxSorted(Vm, mins, maxs, edicts);
         int count = 0;
         int end = Math.Min(Vm.NumEdicts, _linked.Length);
         int[] ids = _linkedIds;

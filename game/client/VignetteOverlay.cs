@@ -40,13 +40,71 @@ public partial class VignetteOverlay : CanvasLayer
     /// <summary>Max colour bands (band 1 = outermost/edge … band 4 = innermost).</summary>
     private const int MaxBands = 4;
 
-    /// <summary>Stops uploaded to the shader: one per band plus the transparent centre anchor.</summary>
-    private const int MaxStops = MaxBands + 1;
+    private const int BakedSize = 128;
 
-    private ColorRect _rect = null!;
-    private ShaderMaterial _material = null!;
+    private partial class RingCanvas : Control
+    {
+        public ImageTexture? Texture;
+        public float InnerU0, InnerV0, InnerU1, InnerV1;
+        public bool HasHole;
+
+        public override void _Draw()
+        {
+            if (Texture is null) return;
+            Vector2 sz = Size;
+            if (sz.X <= 0f || sz.Y <= 0f) return;
+            Rid rid = GetCanvasItem();
+            Rid texRid = Texture.GetRid();
+            if (!HasHole)
+            {
+                DrawTextureRect(Texture, new Rect2(Vector2.Zero, sz), false);
+                return;
+            }
+            float x0 = InnerU0 * sz.X, x1 = InnerU1 * sz.X;
+            float y0 = InnerV0 * sz.Y, y1 = InnerV1 * sz.Y;
+            float w = sz.X, h = sz.Y;
+            float u0 = InnerU0, u1 = InnerU1, v0 = InnerV0, v1 = InnerV1;
+            // 4 border strips (top, bottom, left-mid, right-mid) covering 100% of non-zero vignette pixels
+            // while skipping the fully transparent interior rectangle (~40-55% less 2D alpha-blend fillrate).
+            Vector2[] pts =
+            {
+                // Top strip [0..w] x [0..y0]
+                new(0, 0), new(w, 0), new(w, y0), new(0, y0),
+                // Bottom strip [0..w] x [y1..h]
+                new(0, y1), new(w, y1), new(w, h), new(0, h),
+                // Left strip [0..x0] x [y0..y1]
+                new(0, y0), new(x0, y0), new(x0, y1), new(0, y1),
+                // Right strip [x1..w] x [y0..y1]
+                new(x1, y0), new(w, y0), new(w, y1), new(x1, y1),
+            };
+            Vector2[] uvs =
+            {
+                new(0, 0), new(1, 0), new(1, v0), new(0, v0),
+                new(0, v1), new(1, v1), new(1, 1), new(0, 1),
+                new(0, v0), new(u0, v0), new(u0, v1), new(0, v1),
+                new(u1, v0), new(1, v0), new(1, v1), new(u1, v1),
+            };
+            int[] idx =
+            {
+                0, 1, 2, 0, 2, 3,
+                4, 5, 6, 4, 6, 7,
+                8, 9, 10, 8, 10, 11,
+                12, 13, 14, 12, 14, 15,
+            };
+            Color[] cols = new Color[16];
+            Array.Fill(cols, Colors.White);
+            RenderingServer.CanvasItemAddTriangleArray(rid, idx, pts, cols, uvs, null, null, texRid);
+        }
+    }
+
+    private RingCanvas _rect = null!;
+    private ImageTexture? _texture;
+    private byte[]? _pixels;
     private Sig _last;     // last applied cvar snapshot — skip the re-upload while nothing changed
     private bool _hasLast;
+    private volatile bool _dirty = true;
+    private VortexArena.Engine.Simulation.CvarService? _apiStore;
+    private bool _subscribedMenu;
 
     // One band of the gradient: an "r g b" colour, an opacity, and the radial thickness over which it blends
     // inward to the next band (the innermost band blends to a fully-transparent centre).
@@ -71,32 +129,60 @@ public partial class VignetteOverlay : CanvasLayer
         // ClientSettings so the menu/console see them pre-match).
         RegisterDefaults(Api.Cvars);
 
-        _material = new ShaderMaterial { Shader = new Shader { Code = ShaderCode } };
-
-        _rect = new ColorRect
+        // Pre-baked 128x128 bilinear 4-strip hollow ring replaces a full-screen per-pixel loop shader with a
+        // single CanvasItemAddTriangleArray covering only the non-transparent border rim (~40-55% less 2D fill).
+        _rect = new RingCanvas
         {
             Name = "Vignette",
-            // Full-rect anchors so it tracks any window resize (the shader works in UV space, 0..1).
             AnchorRight = 1f,
             AnchorBottom = 1f,
             OffsetLeft = 0f,
             OffsetTop = 0f,
             OffsetRight = 0f,
             OffsetBottom = 0f,
-            // The shader overwrites COLOR wholesale, so the rect's own colour is irrelevant; keep white.
-            Color = Colors.White,
-            // Purely cosmetic — never eat input.
+            TextureFilter = CanvasItem.TextureFilterEnum.Linear,
             MouseFilter = Control.MouseFilterEnum.Ignore,
-            Material = _material,
         };
         AddChild(_rect);
 
+        if (Api.Services is not null && Api.Cvars is VortexArena.Engine.Simulation.CvarService apiStore)
+        {
+            _apiStore = apiStore;
+            apiStore.Changed += OnCvarChanged;
+        }
+        VortexArena.Game.Menu.MenuState.Cvars.Changed += OnCvarChanged;
+        _subscribedMenu = true;
+
+        _dirty = false;
         Apply(ReadSig());
+    }
+
+    public override void _ExitTree()
+    {
+        if (_apiStore is not null)
+        {
+            _apiStore.Changed -= OnCvarChanged;
+            _apiStore = null;
+        }
+        if (_subscribedMenu)
+        {
+            VortexArena.Game.Menu.MenuState.Cvars.Changed -= OnCvarChanged;
+            _subscribedMenu = false;
+        }
+    }
+
+    private void OnCvarChanged(string name)
+    {
+        if (name.StartsWith("cl_vignette", StringComparison.Ordinal))
+            _dirty = true;
     }
 
     public override void _Process(double delta)
     {
+        if (!_dirty && _hasLast)
+            return;
         using var _prof = FrameProfiler.Scope("clientmisc");
+        _dirty = false;
         Sig s = ReadSig();
         if (!_hasLast || !s.Equals(_last))
             Apply(s);
@@ -115,10 +201,11 @@ public partial class VignetteOverlay : CanvasLayer
         if (!s.Enabled || bands.Length == 0)
         {
             _rect.Visible = false;
+            Visible = false;
             return;
         }
 
-        // Build the stops from the edge inward, then reverse to ascending (centre → edge) for the shader.
+        // Build the stops from the edge inward, then reverse to ascending (centre → edge).
         int n = bands.Length;
         int stopCount = n + 1; // bands + transparent centre anchor
         var descPos = new float[stopCount];
@@ -144,47 +231,100 @@ public partial class VignetteOverlay : CanvasLayer
         if (maxAlpha <= 0.001f)
         {
             _rect.Visible = false;
+            Visible = false;
             return;
         }
 
-        var pos = new float[MaxStops];
-        var col = new Vector4[MaxStops];
+        var pos = new float[stopCount];
+        var col = new Vector4[stopCount];
         for (int i = 0; i < stopCount; i++)
         {
             pos[i] = descPos[stopCount - 1 - i]; // reverse → ascending positions (centre → edge)
             col[i] = descCol[stopCount - 1 - i];
         }
-        // Pad the unused tail with the outer (edge) stop so the shader's dynamic indexing stays in range.
-        for (int i = stopCount; i < MaxStops; i++)
+
+        float r = Mathf.Clamp(roundness, 0f, 1f);
+        byte[] data = _pixels ??= new byte[BakedSize * BakedSize * 4];
+        const float invN = 1f / BakedSize;
+        int lastStop = stopCount - 1;
+        for (int y = 0; y < BakedSize; y++)
         {
-            pos[i] = pos[stopCount - 1];
-            col[i] = col[stopCount - 1];
+            float py = ((y + 0.5f) * invN - 0.5f) * 2f;
+            float apy = MathF.Abs(py);
+            float py2 = py * py;
+            int row = y * BakedSize * 4;
+            for (int x = 0; x < BakedSize; x++)
+            {
+                float px = ((x + 0.5f) * invN - 0.5f) * 2f;
+                float box = MathF.Max(MathF.Abs(px), apy);
+                float circ = MathF.Sqrt(px * px + py2);
+                float t = box + (circ - box) * r;
+
+                Vector4 c = col[0];
+                for (int i = 0; i < lastStop; i++)
+                {
+                    if (t >= pos[i])
+                    {
+                        float seg = MathF.Max(pos[i + 1] - pos[i], 1e-5f);
+                        float f = Math.Clamp((t - pos[i]) / seg, 0f, 1f);
+                        c = col[i] + (col[i + 1] - col[i]) * f;
+                    }
+                }
+                if (t >= pos[lastStop])
+                    c = col[lastStop];
+
+                int o = row + x * 4;
+                data[o + 0] = (byte)Math.Clamp((int)MathF.Round(c.X * 255f), 0, 255);
+                data[o + 1] = (byte)Math.Clamp((int)MathF.Round(c.Y * 255f), 0, 255);
+                data[o + 2] = (byte)Math.Clamp((int)MathF.Round(c.Z * 255f), 0, 255);
+                data[o + 3] = (byte)Math.Clamp((int)MathF.Round(c.W * 255f), 0, 255);
+            }
         }
 
-        var colArr = new Godot.Collections.Array();
-        var posArr = new Godot.Collections.Array();
-        for (int i = 0; i < MaxStops; i++)
+        // Find the largest centered square/box strictly inside the transparent center (2-texel safety margin for
+        // bilinear filtering so every boundary pixel stays bit-identical to a full-screen quad).
+        int half = BakedSize / 2;
+        int safeRadius = 0;
+        for (int rad = 1; rad < half - 2; rad++)
         {
-            colArr.Add(col[i]);
-            posArr.Add(pos[i]);
+            bool clean = true;
+            int lo = half - rad - 2, hi = half + rad + 1;
+            for (int k = lo; k <= hi && clean; k++)
+            {
+                if (data[(lo * BakedSize + k) * 4 + 3] != 0
+                    || data[(hi * BakedSize + k) * 4 + 3] != 0
+                    || data[(k * BakedSize + lo) * 4 + 3] != 0
+                    || data[(k * BakedSize + hi) * 4 + 3] != 0)
+                    clean = false;
+            }
+            if (!clean) break;
+            safeRadius = rad;
+        }
+        bool hasHole = safeRadius >= 8;
+        _rect.HasHole = hasHole;
+        if (hasHole)
+        {
+            _rect.InnerU0 = (half - safeRadius) * invN;
+            _rect.InnerV0 = (half - safeRadius) * invN;
+            _rect.InnerU1 = (half + safeRadius) * invN;
+            _rect.InnerV1 = (half + safeRadius) * invN;
         }
 
-        _material.SetShaderParameter(URoundness, Mathf.Clamp(roundness, 0f, 1f));
-        _material.SetShaderParameter(UStopCount, stopCount);
-        _material.SetShaderParameter(UStopColor, colArr);
-        _material.SetShaderParameter(UStopPos, posArr);
+        Image img = Image.CreateFromData(BakedSize, BakedSize, false, Image.Format.Rgba8, data);
+        if (_texture is null)
+        {
+            _texture = ImageTexture.CreateFromImage(img);
+            _rect.Texture = _texture;
+        }
+        else
+        {
+            _texture.Update(img);
+        }
+        img.Dispose();
+        Visible = true;
         _rect.Visible = true;
+        _rect.QueueRedraw();
     }
-
-    // C2: cached StringName uniform names. Apply is change-gated (only on a signature change), so these mint no
-    // StringName per frame today — but passing a string literal to SetShaderParameter (a StringName parameter)
-    // would, so they are cached here. STANDING RULE: never pass a string literal to a Godot API typed
-    // StringName/NodePath from a per-frame path — cache it as a static readonly StringName (see godot#105750 /
-    // planning/PERFORMANCE_REPORT.md C2/C3). The XG0002 analyzer flags new violations inside _Process/_PhysicsProcess/_Draw.
-    private static readonly StringName URoundness = "roundness";
-    private static readonly StringName UStopCount = "stop_count";
-    private static readonly StringName UStopColor = "stop_color";
-    private static readonly StringName UStopPos = "stop_pos";
 
     /// <summary>
     /// Resolve the selected preset (or the custom cvars) into a roundness + an ordered band list (band 0 =
@@ -249,15 +389,23 @@ public partial class VignetteOverlay : CanvasLayer
         }
     }
 
-    private static Sig ReadSig() => new(
-        CvarF("cl_vignette", 1f) != 0f,
-        (int)CvarF("cl_vignette_preset", 2f),
-        CvarF("cl_vignette_roundness", 0.60f),
-        (int)CvarF("cl_vignette_bands", 2f),
-        CvarC("cl_vignette_band1_color", Colors.Black), CvarF("cl_vignette_band1_alpha", 0.50f), CvarF("cl_vignette_band1_thickness", 0.30f),
-        CvarC("cl_vignette_band2_color", Colors.Black), CvarF("cl_vignette_band2_alpha", 0.18f), CvarF("cl_vignette_band2_thickness", 0.42f),
-        CvarC("cl_vignette_band3_color", Colors.Black), CvarF("cl_vignette_band3_alpha", 0.00f), CvarF("cl_vignette_band3_thickness", 0.20f),
-        CvarC("cl_vignette_band4_color", Colors.Black), CvarF("cl_vignette_band4_alpha", 0.00f), CvarF("cl_vignette_band4_thickness", 0.20f));
+    private static Sig ReadSig()
+    {
+        bool enabled = CvarF("cl_vignette", 1f) != 0f;
+        int preset = (int)CvarF("cl_vignette_preset", 2f);
+        if (!enabled || preset != 5)
+            return new Sig(enabled, preset, 0f, 0,
+                Colors.Black, 0f, 0f, Colors.Black, 0f, 0f, Colors.Black, 0f, 0f, Colors.Black, 0f, 0f);
+        return new Sig(
+            enabled,
+            preset,
+            CvarF("cl_vignette_roundness", 0.60f),
+            (int)CvarF("cl_vignette_bands", 2f),
+            CvarC("cl_vignette_band1_color", Colors.Black), CvarF("cl_vignette_band1_alpha", 0.50f), CvarF("cl_vignette_band1_thickness", 0.30f),
+            CvarC("cl_vignette_band2_color", Colors.Black), CvarF("cl_vignette_band2_alpha", 0.18f), CvarF("cl_vignette_band2_thickness", 0.42f),
+            CvarC("cl_vignette_band3_color", Colors.Black), CvarF("cl_vignette_band3_alpha", 0.00f), CvarF("cl_vignette_band3_thickness", 0.20f),
+            CvarC("cl_vignette_band4_color", Colors.Black), CvarF("cl_vignette_band4_alpha", 0.00f), CvarF("cl_vignette_band4_thickness", 0.20f));
+    }
 
     /// <summary>
     /// Register the <c>cl_vignette_*</c> defaults (archived, like the DP <c>seta</c> audio cvars). Idempotent —
@@ -315,39 +463,4 @@ public partial class VignetteOverlay : CanvasLayer
             return fallback;
         return new Color(r, g, b);
     }
-
-    // A multi-band radial vignette. `t` is a radial coordinate: 0 at the screen centre, 1 at the screen edge
-    // (>1 toward the corners). `roundness` morphs the iso-darkness contours from screen-hugging rectangles (0)
-    // to ellipses/circles (1). The colour is a piecewise-linear ramp over up to 5 stops (4 colour bands plus a
-    // transparent centre anchor), uploaded from C# as `stop_pos` (ascending, centre→edge) and `stop_color`
-    // (rgba; alpha = band opacity).
-    private const string ShaderCode = @"
-shader_type canvas_item;
-
-uniform float roundness : hint_range(0.0, 1.0) = 0.85;
-uniform int stop_count = 2;
-uniform vec4 stop_color[5];
-uniform float stop_pos[5];
-
-void fragment() {
-    vec2 p = (UV - vec2(0.5)) * 2.0;            // -1..1 per axis
-    float box = max(abs(p.x), abs(p.y));         // rectangle-hugging: 1 on every border
-    float circ = length(p);                      // round: 1 at edge mid, ~1.41 at corner
-    float t = mix(box, circ, clamp(roundness, 0.0, 1.0));
-
-    vec4 col = stop_color[0];                     // below the innermost stop -> transparent centre
-    for (int i = 0; i < stop_count - 1; i++) {
-        if (t >= stop_pos[i]) {
-            float seg = max(stop_pos[i + 1] - stop_pos[i], 1e-5);
-            float f = clamp((t - stop_pos[i]) / seg, 0.0, 1.0);
-            col = mix(stop_color[i], stop_color[i + 1], f);
-        }
-    }
-    if (t >= stop_pos[stop_count - 1]) {
-        col = stop_color[stop_count - 1];         // beyond the outer stop -> full edge colour
-    }
-
-    COLOR = col;
-}
-";
 }

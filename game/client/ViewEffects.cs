@@ -100,6 +100,7 @@ public partial class ViewEffects : CanvasLayer
         // we use a negative layer so health/ammo/crosshair composite ON TOP of the tint, matching CSQC draw order
         // where HUD_Damage/HUD_Contents run before the HUD panels but the crosshair draws last).
         Layer = -1;
+        Visible = false;
 
         _nightVision = new NightVisionOverlay();
         AddChild(_nightVision);
@@ -110,6 +111,7 @@ public partial class ViewEffects : CanvasLayer
         _frozen = MakeFullScreenRect("FrozenOverlay");
         _darkBlind = MakeFullScreenRect("DarknessBlind");
         _orbFlash = MakeFullScreenRect("OrbColorFlash");
+        _bloodSplat.Visible = false;
         // orb_draw2d paints the screen ADDITIVELY (drawfill DRAWFLAG_ADDITIVE) so the orb's colour brightens the
         // view rather than darkening it; a CanvasItemMaterial in Add blend mode reproduces that compositing.
         _orbFlash.Material = new CanvasItemMaterial { BlendMode = CanvasItemMaterial.BlendModeEnum.Add };
@@ -142,11 +144,23 @@ public partial class ViewEffects : CanvasLayer
     };
 
     public void UpdateNightVision(float time, float frameTime, int serverFlags)
-        => _nightVision.UpdateOverlay(time, frameTime, serverFlags);
+    {
+        _nightVision.UpdateOverlay(time, frameTime, serverFlags);
+        SyncLayerVisible();
+    }
+
+    private void SyncLayerVisible()
+    {
+        bool any = _nightVision.Visible || _contents.Visible || _bloodSplat.Visible
+            || _damage.Visible || _frozen.Visible || _darkBlind.Visible || _orbFlash.Visible;
+        if (Visible != any)
+            Visible = any;
+    }
 
     private static ColorRect MakeFullScreenRect(string name) => new()
     {
         Name = name,
+        Visible = false,
         // Full-rect anchors so it tracks any window resize (QC redrew against vid_conwidth each frame).
         AnchorRight = 1f,
         AnchorBottom = 1f,
@@ -192,6 +206,7 @@ public partial class ViewEffects : CanvasLayer
 
         UpdateDamage(dt, health, observing, suppressDamage);
         UpdateContents(dt, eyeContents);
+        SyncLayerVisible();
     }
 
     // -------------------------------------------------------------------------------------------------
@@ -400,6 +415,7 @@ public partial class ViewEffects : CanvasLayer
         if (!frozen)
         {
             SetAlpha(_frozen, new Color(0f, 0f, 0f), 0f);
+            SyncLayerVisible();
             return;
         }
 
@@ -409,6 +425,7 @@ public partial class ViewEffects : CanvasLayer
         // QC base col '0.25 0.90 1'; as col_fade rises the tint warms (R up, G/B down toward white-ish).
         Color col = new(0.25f + colFade, 0.90f - colFade, 1f - colFade);
         SetAlpha(_frozen, col, alphaFade);
+        SyncLayerVisible();
     }
 
     /// <summary>
@@ -423,6 +440,7 @@ public partial class ViewEffects : CanvasLayer
         if (darknessRemaining <= 0f)
         {
             SetAlpha(_darkBlind, new Color(0f, 0f, 0f), 0f);
+            SyncLayerVisible();
             return;
         }
 
@@ -431,6 +449,7 @@ public partial class ViewEffects : CanvasLayer
         // pain-threshold pulse uses, so the blink keeps ticking with the rest of the view effects.
         float alpha = Mathf.Clamp(Mathf.Sin(_time * 10f) * 0.25f + 0.75f, 0.2f, 0.9f);
         SetAlpha(_darkBlind, new Color(0f, 0f, 0f), alpha);
+        SyncLayerVisible();
     }
 
     /// <summary>
@@ -453,19 +472,27 @@ public partial class ViewEffects : CanvasLayer
                 if (delta.X <= extent && delta.Y <= extent && delta.Z <= extent)
                 {
                     SetAlpha(_orbFlash, orb.Color, flashAlpha * orb.Alpha * 0.6f);
+                    SyncLayerVisible();
                     return;
                 }
             }
         }
         SetAlpha(_orbFlash, Colors.Black, 0f);
+        SyncLayerVisible();
     }
 
     private static void SetAlpha(ColorRect rect, Color rgb, float alpha)
     {
         alpha = Mathf.Clamp(alpha, 0f, 1f);
-        rect.Visible = alpha > 0.0001f;
-        if (rect.Visible)
-            rect.Color = new Color(rgb.R, rgb.G, rgb.B, alpha);
+        bool show = alpha > 0.0001f;
+        if (rect.Visible != show)
+            rect.Visible = show;
+        if (show)
+        {
+            var col = new Color(rgb.R, rgb.G, rgb.B, alpha);
+            if (rect.Color != col)
+                rect.Color = col;
+        }
     }
 
     /// <summary>

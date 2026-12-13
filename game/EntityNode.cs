@@ -161,19 +161,14 @@ public partial class EntityNode : Node3D, IEntityPresence
             yawDeg += 100f * (time % 3.6f);
         }
 
-        Position = position;
-
-        // One orientation path for every entity, pitched or not: the AngleVectors → Coords.ToGodot columns basis
-        // DarkPlaces' Matrix4x4_CreateFromQuakeEntity builds, including its alias-model pitch reversal
-        // (Coords.EntityBasis). playtest-bugs #76: the old yaw-only shortcut `Rotation.Y = -yaw` was the MIRROR of
-        // this (a Quake yaw θ is +θ about Godot +Y), so every item a mapper turned to 90° faced 270°, and the
-        // carried CTF flag (#7) counter-rotated against its own carry offset. Setting Basis also resets the scale,
-        // which is re-applied just below.
-        Basis = Coords.EntityBasis(new System.Numerics.Vector3(Entity.Angles.X, yawDeg, Entity.Angles.Z), Entity.Model);
+        // Combine Position + Basis + Scale into ONE Transform write (1 Godot interop call instead of 2-3).
+        Basis basis = Coords.EntityBasis(new System.Numerics.Vector3(Entity.Angles.X, yawDeg, Entity.Angles.Z), Entity.Model);
 
         // [T48] Prop scale (QC .scale → Entity.ScaleFactor, models.qc g_model_init). 0 = unset (= 1).
         float s = Entity.ScaleFactor;
         if (s > 0f && System.MathF.Abs(s - 1f) > 0.001f)
-            Scale = new Vector3(s, s, s);
+            basis = basis.Scaled(new Vector3(s, s, s));
+
+        Transform = new Transform3D(basis, position);
     }
 }

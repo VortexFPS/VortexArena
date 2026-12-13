@@ -58,7 +58,7 @@ public static class ShadowSettings
 
     private static bool s_seeded;
     private static int s_filter = -99;
-    private static int s_atlas;
+    private static int s_atlas = -1;
 
     /// <summary>Once per frame from <see cref="LightBudget"/> (inside its profiler scope).</summary>
     public static void Poll(Node any, bool lightShadowsWanted)
@@ -96,8 +96,11 @@ public static class ShadowSettings
 
         // r_shadow_shadowmapping_texturesize is DarkPlaces' atlas (8192: 2x3 blocks of at most 512 a light). The
         // engine's atlas gives a light a quadrant slot instead; 4096 holds the same number of lights at the same
-        // 512 a face, so that is the ceiling here.
-        int atlas = Math.Clamp(Mathf.NearestPo2((int)Cvar("r_shadow_shadowmapping_texturesize", 8192f)), 1024, 4096);
+        // 512 a face, so that is the ceiling here. When no positional light casts shadows, size 0 skips
+        // allocating and clearing the 4096×4096 depth atlas altogether.
+        int atlas = lightShadowsWanted
+            ? Math.Clamp(Mathf.NearestPo2((int)Cvar("r_shadow_shadowmapping_texturesize", 8192f)), 1024, 4096)
+            : 0;
         if (atlas != s_atlas && any.IsInsideTree() && any.GetViewport() is { } viewport)
         {
             s_atlas = atlas;
@@ -111,6 +114,9 @@ public static class ShadowSettings
     private static float s_darkenApplied;
     private static bool s_modelShadowsOn;
     private static Vector3 s_directionApplied;
+
+    /// <summary>True while DarkPlaces' model shadows (<c>r_shadows</c>) are active on the directional light.</summary>
+    public static bool ModelShadowsActive => s_modelShadowsOn;
 
     /// <summary>Forget the previous level's sun (called when a level's environment is attached).</summary>
     public static void ResetLevel()
@@ -136,7 +142,8 @@ public static class ShadowSettings
             s_darkenApplied = darken;
             RenderingServer.GlobalShaderParameterSet("dp_model_shadow", darken);
         }
-        Vector3 direction = ThrowDirection();
+        if (!on && !s_modelShadowsOn) return;
+        Vector3 direction = on ? ThrowDirection() : s_directionApplied;
         if (on == s_modelShadowsOn && (!on || direction == s_directionApplied)) return;
 
         DirectionalLight3D? sun = null;

@@ -375,8 +375,68 @@ public partial class FrameProfiler : CanvasLayer
         }
     }
 
+    private static readonly bool s_gpuPasses =
+        System.Environment.GetEnvironmentVariable("VORTEX_GPU_PASSES") == "1";
+    private int _gpuPassFrames;
+    private bool _gpuPassArmed;
+
+    private void PollGpuPassDump()
+    {
+        if (!s_gpuPasses || GetViewport() is not { } vp)
+            return;
+        Rid vpRid = vp.GetViewportRid();
+        if (!_gpuPassArmed)
+        {
+            _gpuPassArmed = true;
+            RenderingServer.ViewportSetMeasureRenderTime(vpRid, true);
+            RenderingServer.ViewportSetUpdateMode(vpRid, RenderingServer.ViewportUpdateMode.Always);
+        }
+        _gpuPassFrames++;
+        if (_gpuPassFrames is not (50 or 120 or 240))
+            return;
+        int f = _gpuPassFrames;
+        double rcpu = RenderingServer.ViewportGetMeasuredRenderTimeCpu(vpRid);
+        double rgpu = RenderingServer.ViewportGetMeasuredRenderTimeGpu(vpRid);
+        int vDraws = RenderingServer.ViewportGetRenderInfo(vpRid, RenderingServer.ViewportRenderInfoType.Visible, RenderingServer.ViewportRenderInfo.DrawCallsInFrame);
+        int vPrims = RenderingServer.ViewportGetRenderInfo(vpRid, RenderingServer.ViewportRenderInfoType.Visible, RenderingServer.ViewportRenderInfo.PrimitivesInFrame);
+        int vObjs = RenderingServer.ViewportGetRenderInfo(vpRid, RenderingServer.ViewportRenderInfoType.Visible, RenderingServer.ViewportRenderInfo.ObjectsInFrame);
+        int sDraws = RenderingServer.ViewportGetRenderInfo(vpRid, RenderingServer.ViewportRenderInfoType.Shadow, RenderingServer.ViewportRenderInfo.DrawCallsInFrame);
+        int cDraws = RenderingServer.ViewportGetRenderInfo(vpRid, RenderingServer.ViewportRenderInfoType.Canvas, RenderingServer.ViewportRenderInfo.DrawCallsInFrame);
+        int cPrims = RenderingServer.ViewportGetRenderInfo(vpRid, RenderingServer.ViewportRenderInfoType.Canvas, RenderingServer.ViewportRenderInfo.PrimitivesInFrame);
+        int cObjs = RenderingServer.ViewportGetRenderInfo(vpRid, RenderingServer.ViewportRenderInfoType.Canvas, RenderingServer.ViewportRenderInfo.ObjectsInFrame);
+        GD.Print($"[GpuPasses f={f}] rcpu={rcpu:F2}ms rgpu={rgpu:F2}ms | 3D(draws={vDraws} objs={vObjs} prims={vPrims}) shadow(draws={sDraws}) 2D(draws={cDraws} objs={cObjs} prims={cPrims}) | dlights={DpDynamicLightBuffer.LastCount} unshaded={DpDynamicLightBuffer.UnshadedActive} portals={PortalRenderer.ActiveExitViewsQuake.Count} water={WaterRenderer.ActiveRenderedPlanes}");
+        RenderingServer.CallOnRenderThread(Callable.From(() =>
+        {
+            RenderingDevice? rd = RenderingServer.GetRenderingDevice();
+            if (rd is null) return;
+            uint count = rd.GetCapturedTimestampsCount();
+            if (count < 2) return;
+            var sb = new System.Text.StringBuilder();
+            sb.Append($"[GpuPasses f={f}] RD timestamps ({count}):");
+            ulong prevGpu = rd.GetCapturedTimestampGpuTime(0);
+            ulong prevCpu = rd.GetCapturedTimestampCpuTime(0);
+            ulong baseGpu = prevGpu, baseCpu = prevCpu;
+            for (uint i = 1; i < count; i++)
+            {
+                string name = rd.GetCapturedTimestampName(i);
+                ulong g = rd.GetCapturedTimestampGpuTime(i);
+                ulong c = rd.GetCapturedTimestampCpuTime(i);
+                double dg = (g >= prevGpu ? g - prevGpu : 0) / 1000.0;
+                double dc = (c >= prevCpu ? c - prevCpu : 0) / 1000.0;
+                prevGpu = g; prevCpu = c;
+                if (dg >= 0.05 || dc >= 0.05)
+                    sb.Append($"\n  {name,-48} gpu={dg,7:F2}ms cpu={dc,7:F2}ms");
+            }
+            ulong endGpu = rd.GetCapturedTimestampGpuTime(count - 1);
+            ulong endCpu = rd.GetCapturedTimestampCpuTime(count - 1);
+            sb.Append($"\n  TOTAL                                            gpu={(endGpu - baseGpu) / 1000.0,7:F2}ms cpu={(endCpu - baseCpu) / 1000.0,7:F2}ms");
+            GD.Print(sb.ToString());
+        }));
+    }
+
     public override void _Process(double delta)
     {
+        if (s_gpuPasses) PollGpuPassDump();
         TryRegisterDefaults();
         int mode = Mode();
         Prof.Enabled = mode >= 1;
@@ -392,6 +452,7 @@ public partial class FrameProfiler : CanvasLayer
         if (mode < 1)
         {
             if (_view.Visible) _view.Visible = false;
+            if (Visible) Visible = false;
             _pending = null;   // a mid-session re-enable restarts the delayed-record pipeline cleanly
             return;   // fully idle when off (besides the cheap cvar reads above)
         }
@@ -588,6 +649,8 @@ public partial class FrameProfiler : CanvasLayer
             ArmCensusSweep();   // next window's census completes within ~a second, printed at the NEXT emit
         }
 
+        if (!Visible)
+            Visible = true;
         if (!_view.Visible)
             _view.Visible = true;
         // The overlay is an INSTRUMENT, so it must not be a cost centre of the frames it reports. Redrawing it

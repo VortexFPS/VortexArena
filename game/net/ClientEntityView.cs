@@ -45,7 +45,19 @@ public sealed partial class ClientEntityView : Node
 
     // One reusable proxy entity per net id (mutated in place each frame, like a CSQCModel slot).
     private readonly Dictionary<int, Entity> _proxies = new();
+    private readonly Dictionary<int, StaticItemCache> _staticItemCache = new();
     private readonly HashSet<int> _seen = new();
+
+    private struct StaticItemCache
+    {
+        public NVec3 Origin, Angles;
+        public int ModelIndex, Skin, Effects, Alpha, Colormap, Colors, ColorMapOverride, Weapon;
+        public CountdownIndicatorState Countdown;
+        public byte Scale, ObjState;
+        public NetEntityFlags Flags;
+        public byte[]? StatusBlob;
+        public string? Model;
+    }
     private readonly List<int> _stale = new();
     private readonly Dictionary<int, ControlPointIconAnimation> _controlPointIcons = new();
     private float _iconTime;
@@ -175,6 +187,41 @@ public sealed partial class ClientEntityView : Node
 
     private void DriveEntity(int id, in NetEntityState s, NVec3 origin, NVec3 angles, float animationDelta)
     {
+        // Fast skip for unchanged static pickups/items (~80-145 entities per map that rarely change):
+        // when the proxy already exists and every visual field matches last frame, skip the 40-field copy,
+        // identity lookup, status decode, and OnEntityUpdate dispatch.
+        if (s.Kind == NetEntityKind.Item && s.ObjState == 0 && _proxies.ContainsKey(id))
+        {
+            if (_staticItemCache.TryGetValue(id, out StaticItemCache c)
+                && c.Origin == origin && c.Angles == angles
+                && c.ModelIndex == s.ModelIndex && c.Skin == s.Skin
+                && c.Effects == s.Effects && c.Alpha == s.Alpha
+                && c.Colormap == s.Colormap && c.Colors == s.Colors
+                && c.ColorMapOverride == s.ColorMapOverride && c.Weapon == s.Weapon
+                && c.Scale == s.Scale && c.Flags == s.Flags && c.ObjState == s.ObjState
+                && c.Countdown.Equals(s.CountdownIndicator)
+                && ReferenceEquals(c.StatusBlob, s.StatusEffects)
+                && string.Equals(c.Model, s.Model, StringComparison.Ordinal))
+            {
+                return;
+            }
+            _staticItemCache[id] = new StaticItemCache
+            {
+                Origin = origin, Angles = angles,
+                ModelIndex = s.ModelIndex, Skin = s.Skin,
+                Effects = s.Effects, Alpha = s.Alpha,
+                Colormap = s.Colormap, Colors = s.Colors,
+                ColorMapOverride = s.ColorMapOverride, Weapon = s.Weapon,
+                Scale = s.Scale, Flags = s.Flags, ObjState = s.ObjState,
+                Countdown = s.CountdownIndicator,
+                StatusBlob = s.StatusEffects, Model = s.Model,
+            };
+        }
+        else if (_staticItemCache.Count > 0)
+        {
+            _staticItemCache.Remove(id);
+        }
+
         Entity e = GetOrCreateProxy(id);
 
         // Fill the proxy from the decoded state + interpolated pose (the CSQCModel property copy).
@@ -570,6 +617,7 @@ public sealed partial class ClientEntityView : Node
             _render.NadeOrbs?.OnRemove(id);
             _render.OnEntityRemove(id, e.Origin);
             _proxies.Remove(id);
+            _staticItemCache.Remove(id);
         }
     }
 

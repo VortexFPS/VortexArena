@@ -207,9 +207,11 @@ public partial class PlayerModel : Node3D
     public void Pose(Entity e, float dt, bool cullEnabled = false, bool isLocal = false,
         float distSqToView = 0f, float cullDistSq = 0f, float serverNow = float.NaN, bool hidden = false)
     {
-        // Render the networked per-entity alpha (Cloaked / fades) every frame, before the skeletal early-out so a
-        // non-skeletal static prop / streaming placeholder also fades. Cheap when unchanged (idempotent).
-        ApplyAlpha(e.Alpha);
+        // Render the networked per-entity alpha (Cloaked / fades) when visible, before the skeletal early-out so
+        // a non-skeletal static prop / streaming placeholder also fades. Skipped while hidden (PVS-culled or
+        // first-person local body) to avoid 4-6 native interop checks per hidden player per frame.
+        if (!hidden)
+            ApplyAlpha(e.Alpha);
 
         if (!Active) return;
 
@@ -465,6 +467,8 @@ public partial class PlayerModel : Node3D
             _bonePushed = new Transform3D[n];
         Transform3D[] pushed = _bonePushed!;
         Span<Transform3D> worldGodot = n <= 256 ? stackalloc Transform3D[n] : new Transform3D[n];
+        Span<Transform3D> worldInv = n <= 256 ? stackalloc Transform3D[n] : new Transform3D[n];
+        Span<bool> hasInv = n <= 256 ? stackalloc bool[n] : new bool[n];
         for (int i = 0; i < n; i++)
         {
             BoneMatrix abs = _player.GetBoneAbs(i + 1); // PlayerSkeleton bones are 1-based; Skeleton3D 0-based, same order
@@ -473,7 +477,20 @@ public partial class PlayerModel : Node3D
             worldGodot[i] = wg;
 
             int parent = _boneParents[i];
-            Transform3D local = (parent >= 0 && parent < i) ? worldGodot[parent].AffineInverse() * wg : wg;
+            Transform3D local;
+            if (parent >= 0 && parent < i)
+            {
+                if (!hasInv[parent])
+                {
+                    worldInv[parent] = FastAffineInverse(in worldGodot[parent]);
+                    hasInv[parent] = true;
+                }
+                local = worldInv[parent] * wg;
+            }
+            else
+            {
+                local = wg;
+            }
 
             // Exact comparison on purpose: the poser is deterministic, so an unchanged input gives a
             // bit-identical matrix, and "nearly equal" would let a slow drift go unsent for ever.
@@ -502,6 +519,25 @@ public partial class PlayerModel : Node3D
 
     private int _boneCount = -1;            // the skeleton's bone count: fixed once Setup built it
     private Transform3D _tagWeaponPushed;   // the weapon-tag marker's last local transform, as _bonePushed
+
+    /// <summary>Fast affine inverse: rigid/orthonormal bone matrices (the 99% case) invert via transpose without
+    /// cofactors or divisions; scaled/sheared bones fall back to exact <see cref="Transform3D.AffineInverse"/>.</summary>
+    internal static Transform3D FastAffineInverse(in Transform3D t)
+    {
+        Basis b = t.Basis;
+        Vector3 x = b.Column0, y = b.Column1, z = b.Column2;
+        if (System.MathF.Abs(x.LengthSquared() - 1f) < 1e-4f
+            && System.MathF.Abs(y.LengthSquared() - 1f) < 1e-4f
+            && System.MathF.Abs(z.LengthSquared() - 1f) < 1e-4f
+            && System.MathF.Abs(x.Dot(y)) < 1e-4f
+            && System.MathF.Abs(x.Dot(z)) < 1e-4f
+            && System.MathF.Abs(y.Dot(z)) < 1e-4f)
+        {
+            Basis bt = b.Transposed();
+            return new Transform3D(bt, -(bt * t.Origin));
+        }
+        return t.AffineInverse();
+    }
 
     // A Quake-space BoneMatrix (Fwd/Left/Up columns + Origin) as a Godot Transform3D, still in Quake coords
     // (the conjugation to Godot space happens afterward). Godot's Basis(x,y,z) takes the COLUMN vectors.

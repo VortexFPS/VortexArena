@@ -112,6 +112,8 @@ public partial class ScreenshotService : Node
     /// </summary>
     public override void _Input(InputEvent @event)
     {
+        if (@event is InputEventMouseMotion)
+            return;
         if (_interp is null || KeyCaptureButton.Capturing || QcKeyBinder.AnyGrabbing)
             return;
         string? cmd = BindInput.ResolvePress(@event);

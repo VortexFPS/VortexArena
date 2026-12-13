@@ -24,6 +24,17 @@ namespace VortexArena.Game.Loaders;
 /// </summary>
 public static class DpSurfaceShader
 {
+    private static readonly object s_depthGate = new();
+    private static readonly HashSet<Shader> s_depthOrderedShaders = new();
+
+    /// <summary>True when <paramref name="shader"/> was generated for an opaque (non-blended) DarkPlaces surface,
+    /// so <see cref="MapLoader"/> can coalesce its small cell fragments across grid boundaries.</summary>
+    public static bool IsDepthOrdered(Shader? shader)
+    {
+        if (shader is null) return false;
+        lock (s_depthGate) return s_depthOrderedShaders.Contains(shader);
+    }
+
     /// <summary>Global shader parameter: the legacy session's cl.time, for tcMod / deform / animMap.</summary>
     public static readonly StringName TimeUniform = "dp_time";
 
@@ -95,7 +106,12 @@ public static class DpSurfaceShader
         bool reflect = reflectMask is not null && reflectCube is not null;
 
         string code = DpSurfaceShaderGen.Generate(def, plan, stage, background, forModel, glow is not null, frames, lightmap is not null, reflect);
-        ShaderMaterial material = new() { Shader = ShaderCompiler.SharedShader(code), ResourceName = def.Name + "/dp" };
+        Shader sharedShader = ShaderCompiler.SharedShader(code);
+        if (!plan.Blended)
+        {
+            lock (s_depthGate) s_depthOrderedShaders.Add(sharedShader);
+        }
+        ShaderMaterial material = new() { Shader = sharedShader, ResourceName = def.Name + "/dp" };
         if (!forModel && def.Dp.Water is { } water && plan.Blended)
         {
             // r_water: the reflective and refractive variant of the same material; WaterRenderer switches a

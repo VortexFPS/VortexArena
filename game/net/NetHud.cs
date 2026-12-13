@@ -73,9 +73,24 @@ public sealed partial class NetHud : Control
     /// <summary>Pulse the firing ring (called on the rising edge of attack so a shot reads on the crosshair).</summary>
     public void PulseFire() => _fireRing = 1f;
 
+    private bool _wasDrawing;
+    private Vector2 _lastStatsPos = new(float.NaN, float.NaN);
+
     public override void _Process(double delta)
     {
         using var _nhScope = VortexArena.Game.Client.FrameProfiler.Scope("nethud"); // [profiling] NetHud per-frame
+        bool hasViewLoc = Net?.ActiveViewLocation is not null;
+        if (SuppressCrosshairAndHealth && !hasViewLoc)
+        {
+            if (_stats.Visible) _stats.Visible = false;
+            if (_wasDrawing)
+            {
+                _wasDrawing = false;
+                QueueRedraw();
+            }
+            return;
+        }
+
         if (_fireRing > 0f)
             _fireRing = Mathf.Max(0f, _fireRing - (float)delta / FireDecay);
 
@@ -84,14 +99,20 @@ public sealed partial class NetHud : Control
         if (Net is { Accepted: true } && !SuppressCrosshairAndHealth)
         {
             _stats.Text = $"♥ {Mathf.Max(0, Net.Health)}    ▩ {Mathf.Max(0, Net.Armor)}";
-            _stats.Visible = true;
+            if (!_stats.Visible) _stats.Visible = true;
+            Vector2 pos = new(32f, Size.Y - 56f);
+            if (_lastStatsPos != pos)
+            {
+                _lastStatsPos = pos;
+                _stats.Position = pos;
+            }
         }
-        else
+        else if (_stats.Visible)
         {
             _stats.Visible = false;
         }
-        _stats.Position = new Vector2(32f, Size.Y - 56f);
 
+        _wasDrawing = true;
         QueueRedraw();
     }
 

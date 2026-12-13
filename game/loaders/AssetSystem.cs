@@ -755,11 +755,19 @@ public sealed class AssetSystem
         if (!alwaysBuild && shirt == null && pants == null && reflect == null)
             return null; // not a team-colorable / reflective skin, and not model geometry -> ordinary material
 
-        var mat = new ShaderMaterial { Shader = PlayerSkinShader.Shader, ResourceName = baseName + "/skin" };
+        var mat = PlayerSkinShader.CreateMaterial(baseName + "/skin");
         mat.SetShaderParameter(PlayerSkinShader.AlbedoUniform, albedo ?? WhiteTexture());
 
-        if (shirt != null) mat.SetShaderParameter(PlayerSkinShader.ShirtMaskUniform, shirt);
-        if (pants != null) mat.SetShaderParameter(PlayerSkinShader.PantsMaskUniform, pants);
+        if (shirt != null)
+        {
+            mat.SetShaderParameter(PlayerSkinShader.ShirtMaskUniform, shirt);
+            mat.SetShaderParameter("has_shirt", true);
+        }
+        if (pants != null)
+        {
+            mat.SetShaderParameter(PlayerSkinShader.PantsMaskUniform, pants);
+            mat.SetShaderParameter("has_pants", true);
+        }
 
         if (reflect != null)
         {
@@ -775,7 +783,7 @@ public sealed class AssetSystem
             // diffuse) is the faithful default look; revisit binding the cube only with a real rtlight pass.
         }
 
-        Texture2D? norm = LoadTexture(baseName + "_norm");
+        Texture2D? norm = LoadNonFlatNormal(baseName);
         if (norm != null)
         {
             mat.SetShaderParameter("normal_tex", norm);
@@ -783,13 +791,13 @@ public sealed class AssetSystem
             if (IsRgTexture(norm))
                 mat.SetShaderParameter("norm_rg", true); // BC5 two-channel — shader reconstructs Z
         }
-        Texture2D? gloss = LoadTexture(baseName + "_gloss");
+        Texture2D? gloss = LoadNonBlackCompanion(baseName, "_gloss");
         if (gloss != null)
         {
             mat.SetShaderParameter("gloss_tex", gloss);
             mat.SetShaderParameter("has_gloss", true);
         }
-        Texture2D? glow = LoadTexture(baseName + "_glow");
+        Texture2D? glow = LoadNonBlackCompanion(baseName, "_glow");
         if (glow != null)
         {
             mat.SetShaderParameter(PlayerSkinShader.GlowUniform, glow);
@@ -800,6 +808,7 @@ public sealed class AssetSystem
         // are bound here, but the colors are driven per model instance by the player/view renderer
         // (ModelTint). They default to no team tint / white colormod when unset, so there is nothing to set
         // on the shared, cached material.
+        PlayerSkinShader.FinalizeMaterial(mat);
         return mat;
     }
 
@@ -1022,19 +1031,139 @@ public sealed class AssetSystem
 
     /// <summary>Load the <c>_glow</c> self-illumination companion for a diffuse image. The extension MUST be
     /// stripped first: a shader stage often names its map WITH an extension (<c>map foo.tga</c>), and naively
-    /// appending the suffix yields <c>foo.tga_glow</c>, which never resolves. Mirrors DP's companion lookup.</summary>
+    /// appending the suffix yields <c>foo.tga_glow</c>, which never resolves. Mirrors DP's companion lookup.
+    /// Returns null if the texture is provably all-black RGB (saves a per-pixel sampler fetch with zero visual change).</summary>
     private Texture2D? LoadGlow(string image)
-        => LoadTexture(AssetPaths.StripImageExtension(image) + "_glow");
+        => LoadNonBlackCompanion(AssetPaths.StripImageExtension(image), "_glow");
 
     /// <summary>Load the <c>_norm</c> (tangentspace normal) companion for a diffuse image; the extension is
-    /// stripped first (same hazard as <see cref="LoadGlow"/>). Null when the surface ships no normal map.</summary>
+    /// stripped first (same hazard as <see cref="LoadGlow"/>). Null when the surface ships no normal map or the
+    /// normal map is provably uniform flat (0,0,1).</summary>
     private Texture2D? LoadNorm(string image)
-        => LoadTexture(AssetPaths.StripImageExtension(image) + "_norm");
+        => LoadNonFlatNormal(AssetPaths.StripImageExtension(image));
 
     /// <summary>Load the <c>_gloss</c> (specular) companion for a diffuse image; the extension is stripped
-    /// first (see <see cref="LoadNorm"/>). Null when the surface ships no gloss map.</summary>
+    /// first (see <see cref="LoadNorm"/>). Null when the surface ships no gloss map or is provably all-black RGB.</summary>
     private Texture2D? LoadGloss(string image)
-        => LoadTexture(AssetPaths.StripImageExtension(image) + "_gloss");
+        => LoadNonBlackCompanion(AssetPaths.StripImageExtension(image), "_gloss");
+
+    private const byte TexFlagAllBlackRgb = 1;
+    private const byte TexFlagFlatNormal  = 2;
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> _textureContentFlags = new(StringComparer.OrdinalIgnoreCase);
+
+    private Texture2D? LoadNonBlackCompanion(string strippedBase, string suffix)
+    {
+        string path = strippedBase + suffix;
+        Texture2D? tex = LoadTexture(path);
+        if (tex is null) return null;
+        string? vpath = _vfs.ResolveImage(path);
+        if (vpath is not null && _textureContentFlags.TryGetValue(vpath, out byte flags) && (flags & TexFlagAllBlackRgb) != 0)
+            return null;
+        return tex;
+    }
+
+    private Texture2D? LoadNonFlatNormal(string strippedBase)
+    {
+        string path = strippedBase + "_norm";
+        Texture2D? tex = LoadTexture(path);
+        if (tex is null) return null;
+        string? vpath = _vfs.ResolveImage(path);
+        if (vpath is not null && _textureContentFlags.TryGetValue(vpath, out byte flags) && (flags & TexFlagFlatNormal) != 0)
+            return null;
+        return tex;
+    }
+
+    private void InspectCompanionContent(string vpath, Image image)
+    {
+        if (image.IsCompressed() || image.IsEmpty())
+            return;
+        bool wantBlack = vpath.Contains("_gloss.", StringComparison.OrdinalIgnoreCase)
+                      || vpath.Contains("_glow.", StringComparison.OrdinalIgnoreCase);
+        bool wantFlatNorm = vpath.Contains("_norm.", StringComparison.OrdinalIgnoreCase);
+        if (!wantBlack && !wantFlatNorm)
+            return;
+        if (_textureContentFlags.ContainsKey(vpath))
+            return;
+
+        Image.Format fmt = image.GetFormat();
+        int stride = fmt switch
+        {
+            Image.Format.Rgb8 => 3,
+            Image.Format.Rgba8 => 4,
+            Image.Format.Rg8 => 2,
+            Image.Format.L8 => 1,
+            _ => 0,
+        };
+        if (stride == 0)
+            return;
+
+        byte[] data = image.GetData();
+        int mip0Pixels = image.GetWidth() * image.GetHeight();
+        int mip0Bytes = mip0Pixels * stride;
+        if (mip0Bytes <= 0 || data.Length < mip0Bytes)
+            return;
+
+        byte flags = 0;
+        if (wantBlack)
+        {
+            bool allZero = true;
+            if (stride == 4)
+            {
+                for (int i = 0; i < mip0Bytes; i += 4)
+                    if ((data[i] | data[i + 1] | data[i + 2]) != 0) { allZero = false; break; }
+            }
+            else if (stride == 3)
+            {
+                for (int i = 0; i < mip0Bytes; i += 3)
+                    if ((data[i] | data[i + 1] | data[i + 2]) != 0) { allZero = false; break; }
+            }
+            else if (stride == 1)
+            {
+                for (int i = 0; i < mip0Bytes; i++)
+                    if (data[i] != 0) { allZero = false; break; }
+            }
+            else
+            {
+                allZero = false;
+            }
+            if (allZero)
+                flags |= TexFlagAllBlackRgb;
+        }
+        if (wantFlatNorm)
+        {
+            bool allFlat = true;
+            if (stride is 3 or 4)
+            {
+                for (int i = 0; i < mip0Bytes; i += stride)
+                {
+                    int r = data[i], g = data[i + 1], b = data[i + 2];
+                    if ((uint)(r - 127) > 2u || (uint)(g - 127) > 2u || b < 254)
+                    {
+                        allFlat = false;
+                        break;
+                    }
+                }
+            }
+            else if (stride == 2)
+            {
+                for (int i = 0; i < mip0Bytes; i += 2)
+                {
+                    if ((uint)(data[i] - 127) > 2u || (uint)(data[i + 1] - 127) > 2u)
+                    {
+                        allFlat = false;
+                        break;
+                    }
+                }
+            }
+            else
+            {
+                allFlat = false;
+            }
+            if (allFlat)
+                flags |= TexFlagFlatNormal;
+        }
+        _textureContentFlags[vpath] = flags;
+    }
 
     /// <summary>The Godot alpha-scissor cutoff for a stage's Q3 <c>alphaFunc</c> (GE128→0.5, GT0→~0, else 0.5);
     /// 0 when the stage has no alpha test. Mirrors <see cref="ShaderCompiler"/>'s mapping.</summary>
@@ -2143,6 +2272,7 @@ public sealed class AssetSystem
 
     private void PrepareOrDefer(string vpath, Image image)
     {
+        InspectCompanionContent(vpath, image);
         if (DeferCompression is { } defer && TextureCompression > 0
             && (UsesBptcEncoder() || VortexArena.Common.Diagnostics.Prof.IsMainThread))
         {

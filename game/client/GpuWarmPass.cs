@@ -47,9 +47,26 @@ public partial class GpuWarmPass : Node
             // host builds from the AssetLoader + item registry (NetGame.BuildItemWarmupInstances). Warmed alongside
             // the effect/projectile families so an item first-seen mid-match doesn't compile its pipeline that frame.
             if (extra is not null) pass._instances.AddRange(extra);
+
+            // Warm the two shared Tier 1 packed-dlight unshaded shaders during load so the first dynamic light
+            // of a match never triggers a synchronous shader compile stall mid-fight.
+            if (DisplayFramebuffer.Active)
+                pass._instances.AddRange(BuildDlightTier1WarmupInstances());
         }
         parent.AddChild(pass);
         return pass;
+    }
+
+    private static MeshInstance3D[] BuildDlightTier1WarmupInstances()
+    {
+        var quad = new QuadMesh { Size = new Vector2(8f, 8f) };
+        var worldMat = new ShaderMaterial { Shader = Loaders.LightmapShader.UnshadedShader };
+        var skinMat = new ShaderMaterial { Shader = Loaders.PlayerSkinShader.UnshadedShader };
+        return new[]
+        {
+            new MeshInstance3D { Name = "WarmDlightWorld", Mesh = quad, MaterialOverride = worldMat, CastShadow = GeometryInstance3D.ShadowCastingSetting.Off },
+            new MeshInstance3D { Name = "WarmDlightSkin", Mesh = quad, MaterialOverride = skinMat, CastShadow = GeometryInstance3D.ShadowCastingSetting.Off },
+        };
     }
 
     /// <summary>

@@ -103,8 +103,9 @@ public static class MdlBuilder
         {
             // A legacy session: lit from the level's light grid by the skin shader, as DarkPlaces lights every
             // model, instead of by the engine's sun (which such a session does not have).
-            var skin = new ShaderMaterial { Shader = PlayerSkinShader.Shader };
+            var skin = PlayerSkinShader.CreateMaterial();
             skin.SetShaderParameter(PlayerSkinShader.AlbedoUniform, tex);
+            PlayerSkinShader.FinalizeMaterial(skin);
             return skin;
         }
         return new StandardMaterial3D

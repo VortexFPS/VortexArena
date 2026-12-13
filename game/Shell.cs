@@ -472,6 +472,14 @@ public partial class Shell : Node
         _menu = new MenuRoot();
         _menu.ResumeRequested += Resume;
         _menu.DisconnectRequested += ReturnToMainMenu;
+        _menu.VisibilityChanged += () =>
+        {
+            if (GodotObject.IsInstanceValid(_menuLayer))
+            {
+                _menuLayer.Visible = _menu.Visible;
+                _menuLayer.ProcessMode = _menu.Visible ? ProcessModeEnum.Inherit : ProcessModeEnum.Disabled;
+            }
+        };
         _menuLayer.AddChild(_menu); // MenuRoot._Ready shows the main menu
 
         MouseCapture.SetWantCapture(false); // at the menu the cursor is free
@@ -1040,23 +1048,25 @@ public partial class Shell : Node
     private static bool IsExplicitZero(VortexArena.Engine.Simulation.CvarService cv, string name) =>
         !string.IsNullOrEmpty(cv.GetString(name)) && cv.GetFloat(name) == 0f;
 
+    private static readonly bool s_isHeadless = DisplayServer.GetName() == "headless";
+    private double _focusPollAccum;
+
     public override void _Process(double delta)
     {
-        // #28: derive window focus from OS TRUTH every frame (not just the notification edges). A window LAUNCHED
-        // into the background misses its focus edges entirely — Godot's flag sits stale-TRUE, the spawn-frame
-        // capture then set the system-wide ClipCursor confine, and the pointer stayed trapped in the game's window
-        // border while ANOTHER app was foreground, with no edge ever arriving to release it. Polling
-        // WindowReallyFocused (Godot flag AND Win32 GetForegroundWindow) both releases such a confine within a
-        // frame (SetFocused → Apply) and lets the #19 auto-pause treat a never-focused background launch as
-        // unfocused (paused until the player actually clicks in). Skipped headless: no cursor to manage, and the
-        // headless DisplayServer's focus answer must never pause an automated smoke/CI run.
-        if (DisplayServer.GetName() != "headless")
+        // #28: derive window focus from OS TRUTH (throttled to 10 Hz so Win32 GetForegroundWindow isn't polled
+        // hundreds of times per second). Skipped headless.
+        if (!s_isHeadless)
         {
-            bool osFocused = MouseCapture.WindowReallyFocused();
-            if (osFocused != _windowFocused)
+            _focusPollAccum += delta;
+            if (_focusPollAccum >= 0.1)
             {
-                _windowFocused = osFocused;
-                MouseCapture.SetFocused(osFocused);
+                _focusPollAccum = 0.0;
+                bool osFocused = MouseCapture.WindowReallyFocused();
+                if (osFocused != _windowFocused)
+                {
+                    _windowFocused = osFocused;
+                    MouseCapture.SetFocused(osFocused);
+                }
             }
         }
 

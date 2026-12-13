@@ -75,6 +75,9 @@ public static class MapLoader
     /// </summary>
     private const int AtlasLitKey = -4;
 
+    /// <summary>Base sentinel <see cref="SurfaceKey.TextureIndex"/> for <see cref="WorldMegaBatch"/> merged surfaces.</summary>
+    private const int MegaKeyBase = -10000;
+
     /// <summary>
     /// World-space cell edge (Quake units) for the frustum-culling split (§12.5 R5a). 1024 qu ≈ a large room:
     /// big enough that cells×materials stays in the low hundreds of draw surfaces, small enough that looking
@@ -129,8 +132,14 @@ public static class MapLoader
     {
         public Texture2D Lightmap = null!;
         public Texture2D? Deluxe;
+        public Texture2D? DeluxeTangent;
+        public byte[]? DeluxeRawBytes;
+        public int AtlasWidth;
+        public int AtlasHeight;
+        public readonly HashSet<int> TangentDeluxeBlocked = new();
         public readonly Dictionary<int, (Vector2 Offset, Vector2 Scale)> PageUv = new();
         public int PageCount => PageUv.Count;
+        public bool CanUseTangentDeluxe(int textureIndex) => DeluxeTangent is not null && !TangentDeluxeBlocked.Contains(textureIndex);
     }
 
     /// <summary>Per-surface accumulation buffers (Quake-space positions; converted at pack time).</summary>
@@ -147,6 +156,11 @@ public static class MapLoader
         /// so the cell regroup can union each triangle's face → PVS-cluster set (lump-5 leaffaces) into its cell.
         /// Appended one entry per complete triangle by the face/patch appenders.</summary>
         public readonly List<int> TriangleFaces = new();
+
+        /// <summary>Optional precomputed tangents + per-vertex custom attributes for <see cref="WorldMegaBatch"/>.</summary>
+        public List<float>? Tangents;
+        public List<float>? Custom0;
+        public List<float>? Custom1;
     }
 
     /// <summary>
@@ -263,8 +277,11 @@ public static class MapLoader
             // disagreeing about where a curve is puts players at a visibly wrong height on it.
             float tessTol = SubdivisionTolerance();
             System.Threading.Tasks.Parallel.For(0, patchJobs.Count, j =>
-                tessResults[j] = BezierPatch.Tessellate(bsp.Faces[patchJobs[j].Fi], bsp.Vertices,
-                    BezierPatch.SubdivisionsFor(bsp.Faces[patchJobs[j].Fi], bsp.Vertices, tessTol)));
+            {
+                ref readonly BspFace pf = ref bsp.Faces[patchJobs[j].Fi];
+                (int su, int sv) = BezierPatch.SubdivisionsForUV(pf, bsp.Vertices, tessTol);
+                tessResults[j] = BezierPatch.Tessellate(pf, bsp.Vertices, su, sv);
+            });
             for (int j = 0; j < patchJobs.Count; j++)
             {
                 BezierPatch.Tessellation? tess = tessResults[j];
@@ -302,22 +319,59 @@ public static class MapLoader
         // pvs and cellSize are both read again further down (the PVS culler wiring, the cell-size log), so
         // they are declared out here rather than inside the timing scope.
         VortexArena.Formats.Bsp.BspPvs pvs;
+        int[][]? faceClusters;
         float cellSize;
         Dictionary<CellKey, HashSet<int>> cellClusters;
         Dictionary<CellKey, Dictionary<SurfaceKey, SurfaceBuilder>> cells;
         using (LoadTimeline.Phase("map.pvs+regroup"))
         {
             pvs = new VortexArena.Formats.Bsp.BspPvs(bsp);
-            int[][]? faceClusters = pvs.HasVis && !PieceBuild ? pvs.BuildFaceClusterSets() : null;
+            faceClusters = pvs.HasVis && !PieceBuild ? pvs.BuildFaceClusterSets() : null;
             cellSize = ResolveCellSize(bsp);
             cells = RegroupIntoCells(surfaces, atlas, faceClusters, cellSize, out cellClusters);
         }
+
+        // Pre-transform the deluxemap atlas into tangent space for conflict-free atlas materials so the Tier 0
+        // specialized world shader eliminates v_tangent/v_binormal/v_normal (9 varying floats) and the per-pixel
+        // model→tangent transform. Reuses the computed tangents on each SurfaceBuilder so PackSurface skips a
+        // redundant BuildTangents pass.
+        if (!PieceBuild && atlas is { DeluxeRawBytes: not null, DeluxeTangent: null })
+            using (LoadTimeline.Phase("map.deluxe-ts"))
+                BuildTangentDeluxeAtlas(atlas, cells);
 
         // --- pack each cell into its own ArrayMesh + MeshInstance3D, sharing materials across cells ---
         int nLit = 0, nLitMissing = 0, nVtx = 0, nPlain = 0, nGlow = 0, nTrans = 0, nNormal = 0; // surface-material tally (logged below)
         var materialCache = new Dictionary<SurfaceKey, Material>();
         var pvsCells = new List<(MeshInstance3D Node, int[] Clusters)>();
         int cellCount = 0, drawSurfaces = 0;
+
+        // Texture2DArray mega-batching: collapse eligible opaque/alpha-tested atlas-lightmapped surfaces
+        // into shared array materials per PVS cell before small-surface coalescing.
+        WorldMegaBatch.Plan? megaPlan = null;
+        if (!PieceBuild && atlas is not null && WorldMegaBatch.Enabled())
+        {
+            using (LoadTimeline.Phase("map.megabatch"))
+            {
+                var atlasTexIndices = new HashSet<int>();
+                foreach (var cellKv in cells)
+                    foreach (var kv in cellKv.Value)
+                        if (kv.Key.LightmapIndex == AtlasLitKey && kv.Value.Indices.Count > 0)
+                            atlasTexIndices.Add(kv.Key.TextureIndex);
+                if (atlasTexIndices.Count >= 2)
+                {
+                    megaPlan = WorldMegaBatch.TryBuildPlan(bsp, assets, atlas.Lightmap, atlas.Deluxe, atlasTexIndices);
+                    if (megaPlan is not null)
+                    {
+                        for (int b = 0; b < megaPlan.BucketMaterials.Count; b++)
+                            materialCache[new SurfaceKey(MegaKeyBase - b, AtlasLitKey)] = megaPlan.BucketMaterials[b];
+                        nLit += megaPlan.BatchedMaterials;
+                        nGlow += megaPlan.BatchedGlow;
+                        nNormal += megaPlan.BatchedNormal;
+                        ApplyMegaBatchToCells(cells, megaPlan);
+                    }
+                }
+            }
+        }
 
         // One material per MERGED key, shared across every cell (same instance → shared GPU state).
         Material MaterialFor(SurfaceKey key)
@@ -349,6 +403,17 @@ public static class MapLoader
             return mat;
         }
 
+        // Per-leaf BSP PVS + frustum + front-to-back dynamic index streaming for opaque world surfaces:
+        // collapses 137-584 cell surfaces into 6-35 consolidated streams while culling 75-88% of triangles
+        // per leaf in exact front-to-back order (hardware Early-Z without a depth pre-pass).
+        BspPvsIndexWorld? indexWorld = null;
+        if (!PieceBuild && pvs.HasVis && ResolveBspPvsIndexEnabled()
+            && bsp.Nodes.Length > 0 && bsp.Leafs.Length > 0 && bsp.LeafFaces.Length > 0)
+        {
+            using (LoadTimeline.Phase("map.pvs-index-world"))
+                indexWorld = BuildBspPvsIndexWorld(root, bsp, pvs, assets, cells, MaterialFor, ref drawSurfaces);
+        }
+
         // (perf 2026-11-19) Surfaces too small to be worth a draw call per grid cell move up into coarser
         // cells. Only surfaces the depth buffer orders: see CoalesceSmallSurfaces.
         int coalesced = 0;
@@ -362,6 +427,7 @@ public static class MapLoader
         foreach (var cellKv in cells)
         {
             var cellMesh = new ArrayMesh();
+            List<(int SurfaceIndex, ShaderMaterial BaseMaterial)>? cellDlightSurfaces = PieceBuild ? null : new();
             int surfaceIndex = 0;
             foreach (var kv in cellKv.Value)
             {
@@ -371,46 +437,32 @@ public static class MapLoader
 
                 bool lightmapped = kv.Key.LightmapIndex >= 0 || kv.Key.LightmapIndex == AtlasLitKey;
                 bool vertexLit = kv.Key.LightmapIndex == VertexLitKey;
-                // The lightmap shader reads a per-surface tangent frame for the deluxemap directional diffuse term
-                // (DP MODE_LIGHTDIRECTIONMAP_MODELSPACE). Generate tangents for every lightmapped surface so that
-                // shader's TANGENT/BINORMAL inputs are always backed by real mesh data; on a non-deluxemapped map
-                // they go unused (use_deluxemap is off) for only a little load-time work. Vertex-lit surfaces carry
-                // a COLOR array instead (their modulation source); lightmapped surfaces carry UV2.
-                // A legacy session's shaders read the vertex colour of every unlightmapped surface (rgbGen vertex
-                // lighting, alphaGen vertex, the terrain blend): DpSurfaceShader.
                 PackSurface(cellMesh, sb, lightmapped, withTangents: lightmapped, withColor: vertexLit || (assets.DarkPlacesRules && !lightmapped));
 
                 Material mat = MaterialFor(kv.Key);
                 cellMesh.SurfaceSetMaterial(surfaceIndex, mat); // facade never returns null (checkerboard fallback)
+                if (cellDlightSurfaces is not null && mat is ShaderMaterial sm
+                    && (LightmapShader.IsLightmapShader(sm.Shader) || WorldMegaBatch.IsMegaBatchShader(sm.Shader)))
+                    cellDlightSurfaces.Add((surfaceIndex, sm));
                 surfaceIndex++;
                 drawSurfaces++;
             }
             if (surfaceIndex == 0)
                 continue;
 
-            // The world never casts realtime shadows: static shadowing is lightmap-authoritative (the
-            // LightmapShader is unshaded, so the sun's cascades can't change the world's own look anyway), and
-            // keeping the map out of the directional shadow pass saves re-rendering every surface into every
-            // cascade each frame. Trade-off: dynamic-model shadows are no longer occluded by world geometry
-            // (a player indoors keeps a sun shadow — consistent with the sun already lighting models indoors).
             var cellInstance = new MeshInstance3D
             {
                 Name = cellKv.Key.Level == 0
                     ? $"Geometry_{cellKv.Key.X}_{cellKv.Key.Y}_{cellKv.Key.Z}"
                     : $"Geometry_L{cellKv.Key.Level}_{cellKv.Key.X}_{cellKv.Key.Y}_{cellKv.Key.Z}",
                 Mesh = cellMesh,
-                // (F3-A) The world casts only when something is actually going to receive it. Off is still
-                // the default: making every world cell a shadow caster is the OTHER half of the dynamic-
-                // shadow cost (the first half is the six cube faces per light), and on 2026-08-02 this was
-                // measured as pure waste while nothing cast. r_shadow_world_casts 1 turns it back on for
-                // the people who enable r_shadow_realtime_dlight_shadows.
                 CastShadow = WorldCastsShadows() || VortexArena.Game.Client.ShadowSettings.WorldCasts
                     ? GeometryInstance3D.ShadowCastingSetting.On
                     : GeometryInstance3D.ShadowCastingSetting.Off,
             };
-            // The shadow settings switch the level's casting with the light shadows (ShadowSettings), and the
-            // model-shadow pass (r_shadows) leaves the level out of its shadow map by this layer.
             VortexArena.Game.Client.ShadowSettings.RegisterWorldCell(cellInstance);
+            if (cellDlightSurfaces is { Count: > 0 })
+                VortexArena.Game.Client.DpDynamicLightBuffer.RegisterWorldCell(cellInstance, cellMesh.GetAabb(), cellDlightSurfaces.ToArray());
             if (VortexArena.Game.Client.DisplayFramebuffer.Active) cellInstance.Layers = VortexArena.Game.Client.ShadowSettings.WorldCellLayer;
             root.AddChild(cellInstance);
             cellClusters.TryGetValue(cellKv.Key, out HashSet<int>? clusters);
@@ -418,11 +470,15 @@ public static class MapLoader
             cellCount++;
         }
 
+        // Build the warpzone/portal "window" meshes and pocket decor before adding WorldPvsCuller so pocket decor
+        // nodes are PVS-culled when behind walls (saves transparent-pass draws on occluded portals).
+        BuildPortalSurfaces(root, bsp, assets, mapName, deluxe, portalFaces, decorFaces, cameraFaces, faceClusters, pvsCells);
+
         // (§12.8) PVS-driven cell visibility: the map's own precomputed vis hides cells behind walls — true
         // occlusion culling, conservative by construction (q3map2 vis is a superset of real visibility),
         // exactly the data DP culls with. Only wired when the map actually carries vis.
-        if (pvs.HasVis && pvsCells.Count > 0 && !PieceBuild)
-            root.AddChild(new WorldPvsCuller(pvs, pvsCells));
+        if (pvs.HasVis && (pvsCells.Count > 0 || indexWorld is not null) && !PieceBuild)
+            root.AddChild(new WorldPvsCuller(pvs, pvsCells, indexWorld));
 
         // (§12.8 A/B) Godot-native occlusion culling — orthogonal to the PVS culler, off by default
         // (r_occlusion_cull 0). Present on every map (no vis dependency); WorldOcclusion self-gates on the cvar.
@@ -436,16 +492,15 @@ public static class MapLoader
                  (nLitMissing > 0 ? $" lightmapMissing={nLitMissing}" : string.Empty) +
                  (nTrans > 0 ? $" translucent={nTrans}" : string.Empty) +
                  $" glow={nGlow} normalMapped={nNormal} (deluxe={deluxe}, internalPages={bsp.Lightmaps.Length}" +
-                 $", atlas={(atlas is not null ? $"{atlas.PageCount}p" : "none")}, cellSize={cellSize:0}, cells={cellCount}, surfaces={drawSurfaces}, coalesced={coalesced} below {mergeBelow} tris)");
+                 $", atlas={(atlas is not null ? $"{atlas.PageCount}p" : "none")}, cellSize={cellSize:0}, cells={cellCount}, surfaces={drawSurfaces}, coalesced={coalesced} below {mergeBelow} tris" +
+                 (indexWorld is not null ? $", pvsStreams={indexWorld.StreamCount}" : string.Empty) +
+                 (megaPlan is not null ? $", megaBatch={megaPlan.BucketMaterials.Count}b/{megaPlan.BatchedMaterials}m" : string.Empty) + ")");
 
         // One line when a texture the map references will not render — the port's answer to DP's per-texture
         // `could not load texture` spam, which loses the count and says nothing about a shader whose stage
         // image is missing. Silent on a clean map; `r_missingtextures` prints the detail.
         if (!PieceBuild)
             MissingTextures.LogLoadSummary(bsp, assets, mapName);
-
-        // Build the warpzone/portal "window" meshes (no-op when the map has none).
-        BuildPortalSurfaces(root, bsp, assets, mapName, deluxe, portalFaces, decorFaces, cameraFaces);
 
         return root;
     }
@@ -557,18 +612,19 @@ public static class MapLoader
     }
 
     private static void BuildPortalSurfaces(Node3D root, BspData bsp, AssetSystem assets, string mapName, bool deluxe,
-        List<int> portalFaces, List<int> decorFaces, Dictionary<int, List<int>> cameraFaces)
+        List<int> portalFaces, List<int> decorFaces, Dictionary<int, List<int>> cameraFaces,
+        int[][]? faceClusters, List<(MeshInstance3D Node, int[] Clusters)> pvsCells)
     {
         if (portalFaces.Count == 0 && decorFaces.Count == 0 && cameraFaces.Count == 0)
             return;
 
         var portalsRoot = new Node3D { Name = "Portals" };
-        int built = BuildPortalGroup(portalsRoot, bsp, assets, mapName, deluxe, portalFaces, decor: false, 0);
-        int decor = BuildPortalGroup(portalsRoot, bsp, assets, mapName, deluxe, decorFaces, decor: true, built);
+        int built = BuildPortalGroup(portalsRoot, bsp, assets, mapName, deluxe, portalFaces, decor: false, 0, faceClusters, pvsCells);
+        int decor = BuildPortalGroup(portalsRoot, bsp, assets, mapName, deluxe, decorFaces, decor: true, built, faceClusters, pvsCells);
         int cameras = 0;
         foreach (var (model, faces) in cameraFaces)
             cameras += BuildPortalGroup(portalsRoot, bsp, assets, mapName, deluxe, faces, decor: false,
-                built + cameras, cameraModel: model);
+                built + cameras, faceClusters, pvsCells, cameraModel: model);
         if (built + decor + cameras > 0)
             root.AddChild(portalsRoot);
         if (!PieceBuild)
@@ -582,7 +638,8 @@ public static class MapLoader
     /// faces (backdrop/rims) get <c>wz_decor</c> and keep their authored material — PortalRenderer only moves
     /// them onto the portal-excluded render layer. Returns the number of nodes built.</summary>
     private static int BuildPortalGroup(Node3D portalsRoot, BspData bsp, AssetSystem assets, string mapName,
-        bool deluxe, List<int> faces, bool decor, int nameBase, int cameraModel = 0)
+        bool deluxe, List<int> faces, bool decor, int nameBase,
+        int[][]? faceClusters, List<(MeshInstance3D Node, int[] Clusters)> pvsCells, int cameraModel = 0)
     {
         if (faces.Count == 0)
             return 0;
@@ -655,6 +712,16 @@ public static class MapLoader
             if (decor)
             {
                 mi.SetMeta("wz_decor", true);
+                if (faceClusters is not null)
+                {
+                    var clusters = new HashSet<int>();
+                    foreach (int fi in kv.Value)
+                        if (fi >= 0 && fi < faceClusters.Length)
+                            foreach (int c in faceClusters[fi])
+                                clusters.Add(c);
+                    if (clusters.Count > 0)
+                        pvsCells.Add((mi, System.Linq.Enumerable.ToArray(clusters)));
+                }
             }
             else
             {
@@ -809,8 +876,8 @@ public static class MapLoader
     /// MODE_LIGHTDIRECTIONMAP_MODELSPACE); every lightmapped surface requests it, and the deluxe diffuse
     /// path is its only consumer.
     /// </summary>
-    private static void PackSurface(ArrayMesh mesh, SurfaceBuilder sb, bool lightmapped,
-        bool withTangents = false, bool withColor = false)
+    private static Godot.Collections.Array BuildSurfaceArrays(SurfaceBuilder sb, bool lightmapped,
+        bool withTangents, bool withColor, out Mesh.ArrayFormat extraFlags)
     {
         var arrays = new Godot.Collections.Array();
         arrays.Resize((int)Mesh.ArrayType.Max);
@@ -820,12 +887,37 @@ public static class MapLoader
         if (lightmapped)
             arrays[(int)Mesh.ArrayType.TexUV2] = sb.Uv2.ToArray();
         if (withTangents)
-            arrays[(int)Mesh.ArrayType.Tangent] = BuildTangents(sb);
+            arrays[(int)Mesh.ArrayType.Tangent] = sb.Tangents is { Count: > 0 } ? sb.Tangents.ToArray() : BuildTangents(sb);
         if (withColor)
             arrays[(int)Mesh.ArrayType.Color] = sb.Colors.ToArray();
         arrays[(int)Mesh.ArrayType.Index] = sb.Indices.ToArray();
 
-        mesh.AddSurfaceFromArrays(Mesh.PrimitiveType.Triangles, arrays);
+        if (sb.Custom0 is { Count: > 0 } && sb.Custom1 is { Count: > 0 })
+        {
+            arrays[(int)Mesh.ArrayType.Custom0] = sb.Custom0.ToArray();
+            arrays[(int)Mesh.ArrayType.Custom1] = sb.Custom1.ToArray();
+            const uint customFmt =
+                ((uint)Mesh.ArrayCustomFormat.RgbaFloat << (int)Mesh.ArrayFormat.FormatCustom0Shift)
+                | (uint)Mesh.ArrayFormat.FormatCustom0
+                | ((uint)Mesh.ArrayCustomFormat.RgbaFloat << (int)Mesh.ArrayFormat.FormatCustom1Shift)
+                | (uint)Mesh.ArrayFormat.FormatCustom1;
+            extraFlags = (Mesh.ArrayFormat)customFmt;
+        }
+        else
+        {
+            extraFlags = 0;
+        }
+        return arrays;
+    }
+
+    private static void PackSurface(ArrayMesh mesh, SurfaceBuilder sb, bool lightmapped,
+        bool withTangents = false, bool withColor = false)
+    {
+        Godot.Collections.Array arrays = BuildSurfaceArrays(sb, lightmapped, withTangents, withColor, out Mesh.ArrayFormat extraFlags);
+        if (extraFlags != 0)
+            mesh.AddSurfaceFromArrays(Mesh.PrimitiveType.Triangles, arrays, null, null, extraFlags);
+        else
+            mesh.AddSurfaceFromArrays(Mesh.PrimitiveType.Triangles, arrays);
         // Keep `arrays` reachable until the engine has returned. The binding hands the engine the array's
         // native handle WITHOUT taking a reference, then allocates its two default arguments (an empty
         // blend-shape array and an empty LOD dictionary) before making the call. In optimised code `arrays`
@@ -925,11 +1017,9 @@ public static class MapLoader
             {
                 // DarkPlaces adds the texture's _glow companion to a vertex-lit surface as to any other.
                 AssetSystem.LightmapDiffuse plain = assets.ResolveLightmapDiffuse(shaderName);
-                ShaderMaterial lit = LightmapShader.MakeMaterial(plain.Texture, null, glow: plain.Glow);
-                lit.SetShaderParameter(LightmapShader.UseVertexColorUniform, true);
-                return lit;
+                return LightmapShader.MakeMaterial(plain.Texture, null, glow: plain.Glow, vertexLit: true, worldCellScoped: !PieceBuild);
             }
-            return LightmapShader.MakeVertexLitMaterial(assets.LoadTexture(shaderName));
+            return LightmapShader.MakeMaterial(assets.LoadTexture(shaderName), null, vertexLit: true, worldCellScoped: !PieceBuild);
         }
 
         if (key.LightmapIndex >= 0)
@@ -958,7 +1048,7 @@ public static class MapLoader
                 return WithDarkPlacesGloss(assets, shaderName, LightmapShader.MakeMaterial(diffuse.Texture, lightmapTex, deluxemap: deluxeTex,
                     albedoUvScale: diffuse.UvScale, alphaCutoff: diffuse.AlphaCutoff, glow: diffuse.Glow,
                     translucent: diffuse.Translucent, normal: diffuse.Normal, gloss: diffuse.Gloss,
-                    reflectMask: diffuse.ReflectMask, reflectCube: diffuse.ReflectCube));
+                    reflectMask: diffuse.ReflectMask, reflectCube: diffuse.ReflectCube, worldCellScoped: !PieceBuild));
             }
             // No lightmap available — degrade to the plain material rather than dropping the surface.
         }
@@ -1087,10 +1177,298 @@ public static class MapLoader
         }
 
         atlas.Lightmap = ImageTexture.CreateFromImage(atlasImg);
+        atlas.AtlasWidth = atlasW;
+        atlas.AtlasHeight = atlasH;
         if (deluxeImg is not null)
+        {
             atlas.Deluxe = ImageTexture.CreateFromImage(deluxeImg);
+            atlas.DeluxeRawBytes = deluxeImg.GetData();
+        }
         SharedLightmapAtlases?.Add(atlas);
         return atlas;
+    }
+
+    /// <summary>
+    /// Pre-transform model-space deluxemap atlas texels into per-surface tangent space (DarkPlaces
+    /// <c>dp_exact</c> handedness: <c>vs = TANGENT</c>, <c>vt = -BINORMAL</c>, <c>vr = NORMAL</c>) for every
+    /// lightmap texel covered by the world's atlas-lit triangles. Materials whose triangles touch any texel with
+    /// conflicting tangent bases (e.g. mirrored or seam-bleeding lightmap charts) are recorded in
+    /// <see cref="LightmapAtlas.TangentDeluxeBlocked"/> and safely stay on model-space deluxemaps.
+    /// </summary>
+    private static void BuildTangentDeluxeAtlas(
+        LightmapAtlas atlas,
+        Dictionary<CellKey, Dictionary<SurfaceKey, SurfaceBuilder>> cells)
+    {
+        byte[]? srcBytes = atlas.DeluxeRawBytes;
+        atlas.DeluxeRawBytes = null;
+        int w = atlas.AtlasWidth, h = atlas.AtlasHeight;
+        if (srcBytes is null || w <= 0 || h <= 0 || srcBytes.Length < w * h * 3)
+            return;
+
+        int total = w * h;
+        var owner = new byte[total]; // 0 = empty, 1 = 1px border dilation, 2 = interior, 3 = conflict
+        var basisS = new Vector3[total];
+        var basisT = new Vector3[total];
+        var basisR = new Vector3[total];
+        var tangentCache = new Dictionary<SurfaceBuilder, float[]>();
+        var seenTextures = new HashSet<int>();
+
+        // Pass 1: build tangents (cached onto each SurfaceBuilder for PackSurface) and rasterize UV2 triangles.
+        foreach (var cellKv in cells)
+        {
+            foreach (var kv in cellKv.Value)
+            {
+                if (kv.Key.LightmapIndex != AtlasLitKey)
+                    continue;
+                SurfaceBuilder sb = kv.Value;
+                if (sb.Indices.Count < 3 || sb.Uv2.Count != sb.Positions.Count)
+                    continue;
+                seenTextures.Add(kv.Key.TextureIndex);
+
+                float[] tangents = sb.Tangents is { Count: > 0 } ? sb.Tangents.ToArray() : BuildTangents(sb);
+                if (sb.Tangents is null)
+                    sb.Tangents = new List<float>(tangents);
+                tangentCache[sb] = tangents;
+
+                for (int i = 0; i + 2 < sb.Indices.Count; i += 3)
+                {
+                    int i0 = sb.Indices[i], i1 = sb.Indices[i + 1], i2 = sb.Indices[i + 2];
+                    Vector2 p0 = new(sb.Uv2[i0].X * w, sb.Uv2[i0].Y * h);
+                    Vector2 p1 = new(sb.Uv2[i1].X * w, sb.Uv2[i1].Y * h);
+                    Vector2 p2 = new(sb.Uv2[i2].X * w, sb.Uv2[i2].Y * h);
+
+                    GetBasis(sb, tangents, i0, out Vector3 s0, out Vector3 t0, out Vector3 r0);
+                    GetBasis(sb, tangents, i1, out Vector3 s1, out Vector3 t1, out Vector3 r1);
+                    GetBasis(sb, tangents, i2, out Vector3 s2, out Vector3 t2, out Vector3 r2);
+                    bool flatBasis = r0.Dot(r1) > 0.9999f && r0.Dot(r2) > 0.9999f
+                                  && s0.Dot(s1) > 0.9999f && s0.Dot(s2) > 0.9999f
+                                  && t0.Dot(t1) > 0.9999f && t0.Dot(t2) > 0.9999f;
+
+                    int minX = Math.Clamp((int)MathF.Floor(MathF.Min(p0.X, MathF.Min(p1.X, p2.X))) - 1, 0, w - 1);
+                    int maxX = Math.Clamp((int)MathF.Floor(MathF.Max(p0.X, MathF.Max(p1.X, p2.X))) + 1, 0, w - 1);
+                    int minY = Math.Clamp((int)MathF.Floor(MathF.Min(p0.Y, MathF.Min(p1.Y, p2.Y))) - 1, 0, h - 1);
+                    int maxY = Math.Clamp((int)MathF.Floor(MathF.Max(p0.Y, MathF.Max(p1.Y, p2.Y))) + 1, 0, h - 1);
+
+                    float denom = (p1.Y - p2.Y) * (p0.X - p2.X) + (p2.X - p1.X) * (p0.Y - p2.Y);
+                    bool degen = MathF.Abs(denom) < 1e-6f;
+                    float invDenom = degen ? 0f : 1f / denom;
+
+                    for (int py = minY; py <= maxY; py++)
+                    {
+                        float cy = py + 0.5f;
+                        int row = py * w;
+                        for (int px = minX; px <= maxX; px++)
+                        {
+                            float cx = px + 0.5f;
+                            float b0, b1, b2;
+                            bool interior;
+                            if (degen)
+                            {
+                                b0 = b1 = b2 = 1f / 3f;
+                                interior = DistSqToTriangle(cx, cy, p0, p1, p2) <= 0.30f;
+                            }
+                            else
+                            {
+                                b0 = ((p1.Y - p2.Y) * (cx - p2.X) + (p2.X - p1.X) * (cy - p2.Y)) * invDenom;
+                                b1 = ((p2.Y - p0.Y) * (cx - p2.X) + (p0.X - p2.X) * (cy - p2.Y)) * invDenom;
+                                b2 = 1f - b0 - b1;
+                                interior = b0 >= -1e-3f && b1 >= -1e-3f && b2 >= -1e-3f;
+                            }
+
+                            if (!interior && DistSqToTriangle(cx, cy, p0, p1, p2) > 1.5625f) // 1.25^2
+                                continue;
+
+                            Vector3 vs, vt, vr;
+                            if (flatBasis)
+                            {
+                                vs = s0; vt = t0; vr = r0;
+                            }
+                            else
+                            {
+                                float cb0 = MathF.Max(b0, 0f), cb1 = MathF.Max(b1, 0f), cb2 = MathF.Max(b2, 0f);
+                                float bsum = cb0 + cb1 + cb2;
+                                if (bsum > 1e-6f) { float ib = 1f / bsum; cb0 *= ib; cb1 *= ib; cb2 *= ib; }
+                                else { cb0 = cb1 = cb2 = 1f / 3f; }
+                                vs = (s0 * cb0 + s1 * cb1 + s2 * cb2).Normalized();
+                                vt = (t0 * cb0 + t1 * cb1 + t2 * cb2).Normalized();
+                                vr = (r0 * cb0 + r1 * cb1 + r2 * cb2).Normalized();
+                            }
+
+                            int idx = row + px;
+                            byte cur = owner[idx];
+                            if (interior)
+                            {
+                                if (cur < 2)
+                                {
+                                    owner[idx] = 2;
+                                    basisS[idx] = vs; basisT[idx] = vt; basisR[idx] = vr;
+                                }
+                                else if (cur == 2)
+                                {
+                                    if (vr.Dot(basisR[idx]) < 0.95f || vs.Dot(basisS[idx]) < 0.95f || vt.Dot(basisT[idx]) < 0.95f)
+                                        owner[idx] = 3;
+                                }
+                            }
+                            else if (cur == 0)
+                            {
+                                owner[idx] = 1;
+                                basisS[idx] = vs; basisT[idx] = vt; basisR[idx] = vr;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Pass 2: verify every material's bilinear footprint agrees with the rasterized basis.
+        foreach (var cellKv in cells)
+        {
+            foreach (var kv in cellKv.Value)
+            {
+                if (kv.Key.LightmapIndex != AtlasLitKey || atlas.TangentDeluxeBlocked.Contains(kv.Key.TextureIndex))
+                    continue;
+                SurfaceBuilder sb = kv.Value;
+                if (!tangentCache.TryGetValue(sb, out float[]? tangents))
+                    continue;
+                bool blocked = false;
+                for (int i = 0; i + 2 < sb.Indices.Count && !blocked; i += 3)
+                {
+                    int i0 = sb.Indices[i], i1 = sb.Indices[i + 1], i2 = sb.Indices[i + 2];
+                    Vector2 p0 = new(sb.Uv2[i0].X * w, sb.Uv2[i0].Y * h);
+                    Vector2 p1 = new(sb.Uv2[i1].X * w, sb.Uv2[i1].Y * h);
+                    Vector2 p2 = new(sb.Uv2[i2].X * w, sb.Uv2[i2].Y * h);
+
+                    GetBasis(sb, tangents, i0, out Vector3 s0, out Vector3 t0, out Vector3 r0);
+                    GetBasis(sb, tangents, i1, out Vector3 s1, out Vector3 t1, out Vector3 r1);
+                    GetBasis(sb, tangents, i2, out Vector3 s2, out Vector3 t2, out Vector3 r2);
+                    bool flatBasis = r0.Dot(r1) > 0.9999f && r0.Dot(r2) > 0.9999f
+                                  && s0.Dot(s1) > 0.9999f && s0.Dot(s2) > 0.9999f
+                                  && t0.Dot(t1) > 0.9999f && t0.Dot(t2) > 0.9999f;
+
+                    int minX = Math.Clamp((int)MathF.Floor(MathF.Min(p0.X, MathF.Min(p1.X, p2.X)) - 0.5f), 0, w - 1);
+                    int maxX = Math.Clamp((int)MathF.Floor(MathF.Max(p0.X, MathF.Max(p1.X, p2.X)) - 0.5f) + 1, 0, w - 1);
+                    int minY = Math.Clamp((int)MathF.Floor(MathF.Min(p0.Y, MathF.Min(p1.Y, p2.Y)) - 0.5f), 0, h - 1);
+                    int maxY = Math.Clamp((int)MathF.Floor(MathF.Max(p0.Y, MathF.Max(p1.Y, p2.Y)) - 0.5f) + 1, 0, h - 1);
+
+                    float denom = (p1.Y - p2.Y) * (p0.X - p2.X) + (p2.X - p1.X) * (p0.Y - p2.Y);
+                    bool degen = MathF.Abs(denom) < 1e-6f;
+                    float invDenom = degen ? 0f : 1f / denom;
+
+                    for (int py = minY; py <= maxY && !blocked; py++)
+                    {
+                        float cy = py + 0.5f;
+                        int row = py * w;
+                        for (int px = minX; px <= maxX; px++)
+                        {
+                            float cx = px + 0.5f;
+                            float b0 = 1f / 3f, b1 = 1f / 3f, b2 = 1f / 3f;
+                            bool interior = false;
+                            if (!degen)
+                            {
+                                b0 = ((p1.Y - p2.Y) * (cx - p2.X) + (p2.X - p1.X) * (cy - p2.Y)) * invDenom;
+                                b1 = ((p2.Y - p0.Y) * (cx - p2.X) + (p0.X - p2.X) * (cy - p2.Y)) * invDenom;
+                                b2 = 1f - b0 - b1;
+                                interior = b0 >= -1e-3f && b1 >= -1e-3f && b2 >= -1e-3f;
+                            }
+                            if (!interior && DistSqToTriangle(cx, cy, p0, p1, p2) > 0.5625f) // 0.75^2
+                                continue;
+                            int idx = row + px;
+                            byte cur = owner[idx];
+                            if (cur == 0 || cur == 3)
+                            {
+                                blocked = true;
+                                break;
+                            }
+                            Vector3 vs, vt, vr;
+                            if (flatBasis)
+                            {
+                                vs = s0; vt = t0; vr = r0;
+                            }
+                            else
+                            {
+                                float cb0 = MathF.Max(b0, 0f), cb1 = MathF.Max(b1, 0f), cb2 = MathF.Max(b2, 0f);
+                                float bsum = cb0 + cb1 + cb2;
+                                if (bsum > 1e-6f) { float ib = 1f / bsum; cb0 *= ib; cb1 *= ib; cb2 *= ib; }
+                                else { cb0 = cb1 = cb2 = 1f / 3f; }
+                                vs = (s0 * cb0 + s1 * cb1 + s2 * cb2).Normalized();
+                                vt = (t0 * cb0 + t1 * cb1 + t2 * cb2).Normalized();
+                                vr = (r0 * cb0 + r1 * cb1 + r2 * cb2).Normalized();
+                            }
+                            if (vr.Dot(basisR[idx]) < 0.90f || vs.Dot(basisS[idx]) < 0.90f || vt.Dot(basisT[idx]) < 0.90f)
+                            {
+                                blocked = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (blocked)
+                    atlas.TangentDeluxeBlocked.Add(kv.Key.TextureIndex);
+            }
+        }
+
+        // Pass 3: transform valid texels into tangent space.
+        var dstBytes = new byte[total * 3];
+        for (int idx = 0; idx < total; idx++)
+        {
+            int o = idx * 3;
+            byte cur = owner[idx];
+            if (cur is 1 or 2)
+            {
+                float dx = srcBytes[o + 0] * (2f / 255f) - 1f;
+                float dy = srcBytes[o + 1] * (2f / 255f) - 1f;
+                float dz = srcBytes[o + 2] * (2f / 255f) - 1f;
+                var lmMs = new Vector3(dx, dz, -dy); // Coords.ToGodot
+                float lx = lmMs.Dot(basisS[idx]);
+                float ly = lmMs.Dot(basisT[idx]);
+                float lz = lmMs.Dot(basisR[idx]);
+                float len = MathF.Sqrt(lx * lx + ly * ly + lz * lz);
+                if (len > 1e-6f) { float inv = 1f / len; lx *= inv; ly *= inv; lz *= inv; }
+                else { lx = 0f; ly = 0f; lz = 1f; }
+                dstBytes[o + 0] = (byte)Math.Clamp((int)MathF.Round((lx * 0.5f + 0.5f) * 255f), 0, 255);
+                dstBytes[o + 1] = (byte)Math.Clamp((int)MathF.Round((ly * 0.5f + 0.5f) * 255f), 0, 255);
+                dstBytes[o + 2] = (byte)Math.Clamp((int)MathF.Round((lz * 0.5f + 0.5f) * 255f), 0, 255);
+            }
+            else
+            {
+                dstBytes[o + 0] = 128;
+                dstBytes[o + 1] = 128;
+                dstBytes[o + 2] = 255;
+            }
+        }
+
+        atlas.DeluxeTangent = ImageTexture.CreateFromImage(Image.CreateFromData(w, h, false, Image.Format.Rgb8, dstBytes));
+        int blockedCount = atlas.TangentDeluxeBlocked.Count;
+        int allowedCount = Math.Max(0, seenTextures.Count - blockedCount);
+        GD.Print($"[MapLoader] deluxe-ts: {allowedCount}/{seenTextures.Count} materials tangent-space ({blockedCount} fallback), {w}x{h}");
+    }
+
+    private static void GetBasis(SurfaceBuilder sb, float[] tangents, int v, out Vector3 vs, out Vector3 vt, out Vector3 vr)
+    {
+        vr = sb.Normals[v].Normalized();
+        int ti = v * 4;
+        vs = new Vector3(tangents[ti], tangents[ti + 1], tangents[ti + 2]);
+        float tw = tangents[ti + 3];
+        // Godot BINORMAL = cross(NORMAL, TANGENT) * w; DP dp_exact uses vt = -BINORMAL.
+        vt = -vr.Cross(vs) * tw;
+    }
+
+    private static float DistSqToTriangle(float px, float py, Vector2 a, Vector2 b, Vector2 c)
+    {
+        float d0 = DistSqToSeg(px, py, a, b);
+        float d1 = DistSqToSeg(px, py, b, c);
+        float d2 = DistSqToSeg(px, py, c, a);
+        return MathF.Min(d0, MathF.Min(d1, d2));
+    }
+
+    private static float DistSqToSeg(float px, float py, Vector2 a, Vector2 b)
+    {
+        float abx = b.X - a.X, aby = b.Y - a.Y;
+        float apx = px - a.X, apy = py - a.Y;
+        float lenSq = abx * abx + aby * aby;
+        float t = lenSq > 1e-12f ? Math.Clamp((apx * abx + apy * aby) / lenSq, 0f, 1f) : 0f;
+        float dx = apx - abx * t, dy = apy - aby * t;
+        return dx * dx + dy * dy;
     }
 
     /// <summary>Blit a page at (x, y) and fill the <see cref="AtlasGutter"/> ring around it with replicated
@@ -1234,16 +1612,18 @@ public static class MapLoader
                     }
                 }
 
+                int triFace = (i / 3) < src.TriangleFaces.Count ? src.TriangleFaces[i / 3] : -1;
                 dst.Indices.Add(CopyVertex(src, dst, a, cell, remap, uv, hasColor));
                 dst.Indices.Add(CopyVertex(src, dst, b, cell, remap, uv, hasColor));
                 dst.Indices.Add(CopyVertex(src, dst, c, cell, remap, uv, hasColor));
+                dst.TriangleFaces.Add(triFace);
             }
         }
         return cells;
     }
 
     /// <summary>How many grid cells on a side the coarsest coalesced cell spans: 2^<see cref="MaxCellLevel"/>.</summary>
-    private const int MaxCellLevel = 2;
+    private const int MaxCellLevel = 3;
 
     /// <summary>
     /// <c>r_world_cell_merge</c>: a surface with fewer triangles than this in its cell is drawn as part of a
@@ -1252,7 +1632,7 @@ public static class MapLoader
     /// </summary>
     private static int ResolveCellMergeTriangles()
     {
-        const int fallback = 96;
+        const int fallback = 256;
         var cv = VortexArena.Game.Menu.MenuState.Cvars;
         if (cv is null || string.IsNullOrWhiteSpace(cv.GetString("r_world_cell_merge")))
             return fallback;
@@ -1260,16 +1640,355 @@ public static class MapLoader
     }
 
     /// <summary>True for a world material whose pixels the depth buffer puts in order, so that it does not
-    /// matter which object they are drawn as part of: the opaque and alpha-tested lightmap shaders and an
-    /// opaque or alpha-scissored standard material. Everything else - blended, additive, a DarkPlaces-rule
-    /// surface shader - is drawn back to front by the centre of its object, and stays in its grid cell.</summary>
+    /// matter which object they are drawn as part of: the opaque and alpha-tested lightmap shaders, opaque
+    /// DarkPlaces surface shaders, and opaque/alpha-scissored standard materials. Everything blended is drawn
+    /// back to front by the centre of its object, and stays in its grid cell.</summary>
     private static bool DepthOrdered(Material material) => material switch
     {
-        ShaderMaterial sm => LightmapShader.IsLightmapShader(sm.Shader) && !LightmapShader.IsTranslucentShader(sm.Shader),
+        ShaderMaterial sm => WorldMegaBatch.IsMegaBatchShader(sm.Shader)
+                             || (LightmapShader.IsLightmapShader(sm.Shader) && !LightmapShader.IsTranslucentShader(sm.Shader))
+                             || DpSurfaceShader.IsDepthOrdered(sm.Shader),
         BaseMaterial3D bm => bm.Transparency is BaseMaterial3D.TransparencyEnum.Disabled or BaseMaterial3D.TransparencyEnum.AlphaScissor
                              && bm.BlendMode == BaseMaterial3D.BlendModeEnum.Mix && !bm.NoDepthTest,
         _ => false,
     };
+
+    /// <summary>Merge per-texture atlas surfaces inside each cell into their assigned <see cref="WorldMegaBatch"/>
+    /// bucket surfaces, building tangents on unscaled UVs first and then baking UV scale + layer metadata.</summary>
+    private static void ApplyMegaBatchToCells(
+        Dictionary<CellKey, Dictionary<SurfaceKey, SurfaceBuilder>> cells,
+        WorldMegaBatch.Plan plan)
+    {
+        var toMove = new List<(SurfaceKey Key, SurfaceBuilder Src, WorldMegaBatch.Slot Slot)>();
+        foreach (var cellKv in cells)
+        {
+            Dictionary<SurfaceKey, SurfaceBuilder> map = cellKv.Value;
+            toMove.Clear();
+            foreach (var kv in map)
+            {
+                if (kv.Key.LightmapIndex == AtlasLitKey && kv.Value.Indices.Count > 0
+                    && plan.Slots.TryGetValue(kv.Key.TextureIndex, out WorldMegaBatch.Slot slot))
+                {
+                    toMove.Add((kv.Key, kv.Value, slot));
+                }
+            }
+            if (toMove.Count == 0)
+                continue;
+
+            foreach (var (oldKey, src, slot) in toMove)
+            {
+                map.Remove(oldKey);
+                var megaKey = new SurfaceKey(MegaKeyBase - slot.BucketId, AtlasLitKey);
+                if (!map.TryGetValue(megaKey, out SurfaceBuilder? dst))
+                {
+                    dst = new SurfaceBuilder
+                    {
+                        Tangents = new List<float>(),
+                        Custom0 = new List<float>(),
+                        Custom1 = new List<float>(),
+                    };
+                    map[megaKey] = dst;
+                }
+
+                // Compute tangents from unscaled UVs so negative tcMod scale preserves exact handedness.
+                float[] tangents = BuildTangents(src);
+                int vertexBase = dst.Positions.Count;
+                int vCount = src.Positions.Count;
+                dst.Positions.AddRange(src.Positions);
+                dst.Normals.AddRange(src.Normals);
+                Vector2 uvScale = slot.UvScale;
+                if (uvScale == Vector2.One)
+                {
+                    dst.Uvs.AddRange(src.Uvs);
+                }
+                else
+                {
+                    for (int i = 0; i < src.Uvs.Count; i++)
+                        dst.Uvs.Add(src.Uvs[i] * uvScale);
+                }
+                dst.Uv2.AddRange(src.Uv2);
+                dst.Tangents!.AddRange(tangents);
+
+                List<float> c0 = dst.Custom0!;
+                List<float> c1 = dst.Custom1!;
+                float lA = slot.AlbedoLayer, lN = slot.NormalLayer, lG = slot.GlossLayer, lGw = slot.GlowLayer;
+                float expMod = slot.DpGlossExponentMod, intMod = slot.DpGlossIntensityMod;
+                float gwScale = slot.GlowScale, cutoff = slot.AlphaCutoff;
+                for (int i = 0; i < vCount; i++)
+                {
+                    c0.Add(lA); c0.Add(lN); c0.Add(lG); c0.Add(lGw);
+                    c1.Add(expMod); c1.Add(intMod); c1.Add(gwScale); c1.Add(cutoff);
+                }
+                foreach (int idx in src.Indices)
+                    dst.Indices.Add(vertexBase + idx);
+                dst.TriangleFaces.AddRange(src.TriangleFaces);
+            }
+        }
+    }
+
+    private static bool ResolveBspPvsIndexEnabled()
+    {
+        var cv = VortexArena.Game.Menu.MenuState.Cvars;
+        if (cv is null || string.IsNullOrWhiteSpace(cv.GetString("r_bsp_pvs_index")))
+            return true;
+        return cv.GetFloat("r_bsp_pvs_index") != 0f;
+    }
+
+    /// <summary>
+    /// Extract all opaque (<see cref="DepthOrdered"/>) world surfaces from <paramref name="cells"/> into
+    /// consolidated per-material / per-mega-bucket streams driven by <see cref="BspPvsIndexWorld"/>.
+    /// Splits any stream exceeding 60,000 vertices so every stream stays on 16-bit indices.
+    /// </summary>
+    private static BspPvsIndexWorld? BuildBspPvsIndexWorld(
+        Node3D root,
+        BspData bsp,
+        BspPvs pvs,
+        AssetSystem assets,
+        Dictionary<CellKey, Dictionary<SurfaceKey, SurfaceBuilder>> cells,
+        Func<SurfaceKey, Material> materialFor,
+        ref int drawSurfaces)
+    {
+        const int MaxChunkVerts = 60000;
+        var grouped = new Dictionary<SurfaceKey, List<SurfaceBuilder>>();
+        var depthOrderedCache = new Dictionary<SurfaceKey, bool>();
+        var emptyCells = new List<CellKey>();
+        var removeKeys = new List<SurfaceKey>();
+
+        foreach (var cellKv in cells)
+        {
+            removeKeys.Clear();
+            foreach (var kv in cellKv.Value)
+            {
+                if (kv.Value.Indices.Count == 0 || kv.Value.Positions.Count == 0)
+                    continue;
+                if (!depthOrderedCache.TryGetValue(kv.Key, out bool ok))
+                    depthOrderedCache[kv.Key] = ok = DepthOrdered(materialFor(kv.Key));
+                if (!ok)
+                    continue;
+                if (!grouped.TryGetValue(kv.Key, out List<SurfaceBuilder>? list))
+                    grouped[kv.Key] = list = new List<SurfaceBuilder>();
+                list.Add(kv.Value);
+                removeKeys.Add(kv.Key);
+            }
+            for (int i = 0; i < removeKeys.Count; i++)
+                cellKv.Value.Remove(removeKeys[i]);
+            if (cellKv.Value.Count == 0)
+                emptyCells.Add(cellKv.Key);
+        }
+        for (int i = 0; i < emptyCells.Count; i++)
+            cells.Remove(emptyCells[i]);
+
+        if (grouped.Count == 0)
+            return null;
+
+        int faceCount = bsp.Faces.Length;
+        // Identify which BSP faces are referenced by at least one non-solid leaf in Lump 5 (LeafFaces).
+        var leafReferenced = new bool[faceCount];
+        for (int li = 0; li < bsp.Leafs.Length; li++)
+        {
+            ref readonly BspLeaf leaf = ref bsp.Leafs[li];
+            if (leaf.Cluster < 0 || leaf.LeafFaceCount <= 0)
+                continue;
+            int s = Math.Max(0, leaf.FirstLeafFace);
+            int e = Math.Min(bsp.LeafFaces.Length, leaf.FirstLeafFace + leaf.LeafFaceCount);
+            for (int k = s; k < e; k++)
+            {
+                int fi = bsp.LeafFaces[k];
+                if ((uint)fi < (uint)faceCount)
+                    leafReferenced[fi] = true;
+            }
+        }
+
+        var streams = new List<BspPvsIndexWorld.SurfaceStream>();
+        var perFaceSpans = new List<BspPvsIndexWorld.FaceSpan>?[faceCount + 1];
+        var alwaysVisibleSet = new HashSet<int>();
+        bool castShadows = WorldCastsShadows() || VortexArena.Game.Client.ShadowSettings.WorldCasts;
+        var shadowSetting = castShadows ? GeometryInstance3D.ShadowCastingSetting.On : GeometryInstance3D.ShadowCastingSetting.Off;
+
+        foreach (var (key, parts) in grouped)
+        {
+            Material mat = materialFor(key);
+            bool lightmapped = key.LightmapIndex >= 0 || key.LightmapIndex == AtlasLitKey;
+            bool vertexLit = key.LightmapIndex == VertexLitKey;
+            bool withColor = vertexLit || (assets.DarkPlacesRules && !lightmapped);
+            bool hasCustom = parts[0].Custom0 is not null;
+
+            // Pack parts into chunks of <= MaxChunkVerts vertices.
+            int pIdx = 0;
+            int chunkNum = 0;
+            while (pIdx < parts.Count)
+            {
+                var merged = new SurfaceBuilder();
+                if (hasCustom)
+                {
+                    merged.Tangents = new List<float>();
+                    merged.Custom0 = new List<float>();
+                    merged.Custom1 = new List<float>();
+                }
+                bool allHaveTangents = !hasCustom;
+                var faceTriIndices = new Dictionary<int, List<int>>();
+
+                while (pIdx < parts.Count)
+                {
+                    SurfaceBuilder src = parts[pIdx];
+                    if (merged.Positions.Count > 0 && merged.Positions.Count + src.Positions.Count > MaxChunkVerts)
+                        break;
+                    pIdx++;
+
+                    int vBase = merged.Positions.Count;
+                    merged.Positions.AddRange(src.Positions);
+                    merged.Normals.AddRange(src.Normals);
+                    merged.Uvs.AddRange(src.Uvs);
+                    merged.Uv2.AddRange(src.Uv2);
+                    if (withColor)
+                        merged.Colors.AddRange(src.Colors);
+
+                    if (hasCustom)
+                    {
+                        merged.Tangents!.AddRange(src.Tangents!);
+                        merged.Custom0!.AddRange(src.Custom0!);
+                        merged.Custom1!.AddRange(src.Custom1!);
+                    }
+                    else if (allHaveTangents)
+                    {
+                        if (src.Tangents is { Count: > 0 } && src.Tangents.Count == src.Positions.Count * 4)
+                            (merged.Tangents ??= new List<float>()).AddRange(src.Tangents);
+                        else
+                        {
+                            allHaveTangents = false;
+                            merged.Tangents = null;
+                        }
+                    }
+
+                    int triCount = src.Indices.Count / 3;
+                    for (int t = 0; t < triCount; t++)
+                    {
+                        int fi = t < src.TriangleFaces.Count ? src.TriangleFaces[t] : faceCount;
+                        if ((uint)fi >= (uint)faceCount) fi = faceCount;
+                        if (!faceTriIndices.TryGetValue(fi, out List<int>? fList))
+                            faceTriIndices[fi] = fList = new List<int>(6);
+                        int io = t * 3;
+                        fList.Add(vBase + src.Indices[io]);
+                        fList.Add(vBase + src.Indices[io + 1]);
+                        fList.Add(vBase + src.Indices[io + 2]);
+                    }
+                }
+
+                if (merged.Positions.Count == 0 || faceTriIndices.Count == 0)
+                    continue;
+
+                // Emit face index groups contiguously so each (face, stream) has one single FaceSpan.
+                int streamIndex = streams.Count;
+                var flatIndices = new List<int>();
+                foreach (var (fi, fIdx) in faceTriIndices)
+                {
+                    int start = flatIndices.Count;
+                    flatIndices.AddRange(fIdx);
+                    (perFaceSpans[fi] ??= new List<BspPvsIndexWorld.FaceSpan>(1))
+                        .Add(new BspPvsIndexWorld.FaceSpan(streamIndex, start, fIdx.Count));
+                    if (fi == faceCount || !leafReferenced[fi])
+                        alwaysVisibleSet.Add(fi);
+                }
+
+                int[] flatArr = flatIndices.ToArray();
+                merged.Indices.AddRange(flatIndices);
+                Godot.Collections.Array surfaceArrays = BuildSurfaceArrays(merged, lightmapped, withTangents: lightmapped, withColor: withColor, out Mesh.ArrayFormat extraFlags);
+
+                // Build the full-capacity tier first to obtain exact bounds and index stride.
+                var fullMesh = new ArrayMesh();
+                if (extraFlags != 0)
+                    fullMesh.AddSurfaceFromArrays(Mesh.PrimitiveType.Triangles, surfaceArrays, null, null, extraFlags);
+                else
+                    fullMesh.AddSurfaceFromArrays(Mesh.PrimitiveType.Triangles, surfaceArrays);
+                fullMesh.SurfaceSetMaterial(0, mat);
+                Aabb fullAabb = fullMesh.GetAabb();
+
+                int stride = (int)RenderingServer.MeshSurfaceGetFormatIndexStride(
+                    (RenderingServer.ArrayFormat)fullMesh.SurfaceGetFormat(0), merged.Positions.Count);
+                if (stride != 2 && stride != 4)
+                    stride = merged.Positions.Count <= 65535 ? 2 : 4;
+
+                bool dlightCellScoped = mat is ShaderMaterial smMat && (LightmapShader.IsLightmapShader(smMat.Shader) || WorldMegaBatch.IsMegaBatchShader(smMat.Shader));
+                ShaderMaterial? dlightSm = dlightCellScoped ? (ShaderMaterial)mat : null;
+                bool displayLayer = VortexArena.Game.Client.DisplayFramebuffer.Active;
+                string baseName = chunkNum == 0 ? $"WorldPvs_{key.TextureIndex}_{key.LightmapIndex}" : $"WorldPvs_{key.TextureIndex}_{key.LightmapIndex}_{chunkNum}";
+
+                // Build tight power-of-4 capacity tiers (< 75% of full) initialized with zero indices so GPU vertex
+                // processing never pays for tens of thousands of trailing degenerate triangles on large streams.
+                ReadOnlySpan<int> tierTriCaps = stackalloc int[] { 128, 512, 2048, 8192 };
+                int totalTris = flatArr.Length / 3;
+                var tiers = new List<BspPvsIndexWorld.Tier>(5);
+                for (int tc = 0; tc < tierTriCaps.Length; tc++)
+                {
+                    int capTris = tierTriCaps[tc];
+                    if (capTris * 4 >= totalTris * 3)
+                        break;
+                    int capIndices = capTris * 3;
+                    surfaceArrays[(int)Mesh.ArrayType.Index] = new int[capIndices];
+                    var tierMesh = new ArrayMesh();
+                    if (extraFlags != 0)
+                        tierMesh.AddSurfaceFromArrays(Mesh.PrimitiveType.Triangles, surfaceArrays, null, null, extraFlags);
+                    else
+                        tierMesh.AddSurfaceFromArrays(Mesh.PrimitiveType.Triangles, surfaceArrays);
+                    tierMesh.SurfaceSetMaterial(0, mat);
+
+                    var tierNode = new MeshInstance3D
+                    {
+                        Name = $"{baseName}_t{capTris}",
+                        Mesh = tierMesh,
+                        CustomAabb = fullAabb,
+                        CastShadow = shadowSetting,
+                        Visible = false,
+                    };
+                    VortexArena.Game.Client.ShadowSettings.RegisterWorldCell(tierNode);
+                    if (dlightSm is not null)
+                        VortexArena.Game.Client.DpDynamicLightBuffer.RegisterWorldCell(tierNode, fullAabb, new[] { (0, dlightSm) });
+                    if (displayLayer)
+                        tierNode.Layers = VortexArena.Game.Client.ShadowSettings.WorldCellLayer;
+                    root.AddChild(tierNode);
+                    tiers.Add(new BspPvsIndexWorld.Tier(tierNode, tierMesh, capIndices, initiallyVisible: false, initialActiveCount: 0));
+                }
+
+                var fullNode = new MeshInstance3D
+                {
+                    Name = baseName,
+                    Mesh = fullMesh,
+                    CastShadow = shadowSetting,
+                };
+                VortexArena.Game.Client.ShadowSettings.RegisterWorldCell(fullNode);
+                if (dlightSm is not null)
+                    VortexArena.Game.Client.DpDynamicLightBuffer.RegisterWorldCell(fullNode, fullAabb, new[] { (0, dlightSm) });
+                if (displayLayer)
+                    fullNode.Layers = VortexArena.Game.Client.ShadowSettings.WorldCellLayer;
+                root.AddChild(fullNode);
+                tiers.Add(new BspPvsIndexWorld.Tier(fullNode, fullMesh, flatArr.Length, initiallyVisible: true, initialActiveCount: flatArr.Length));
+
+                GC.KeepAlive(surfaceArrays);
+                streams.Add(new BspPvsIndexWorld.SurfaceStream(tiers.ToArray(), flatArr, stride));
+                drawSurfaces++;
+                chunkNum++;
+            }
+        }
+
+        if (streams.Count == 0)
+            return null;
+
+        // Flatten per-face spans into tight contiguous arrays (slot `faceCount` holds unindexed faces).
+        var faceSpanStart = new int[faceCount + 1];
+        var faceSpanCount = new int[faceCount + 1];
+        var allSpans = new List<BspPvsIndexWorld.FaceSpan>(faceCount);
+        for (int fi = 0; fi <= faceCount; fi++)
+        {
+            if (perFaceSpans[fi] is { Count: > 0 } list)
+            {
+                faceSpanStart[fi] = allSpans.Count;
+                faceSpanCount[fi] = list.Count;
+                allSpans.AddRange(list);
+            }
+        }
+        int[] alwaysVisible = alwaysVisibleSet.Count > 0 ? System.Linq.Enumerable.ToArray(alwaysVisibleSet) : Array.Empty<int>();
+        return new BspPvsIndexWorld(bsp, pvs, streams.ToArray(), faceSpanStart, faceSpanCount, allSpans.ToArray(), alwaysVisible);
+    }
 
     /// <summary>
     /// (perf 2026-11-19) Moves the small surfaces of the grid up into coarser cells, and returns how many it
@@ -1301,6 +2020,19 @@ public static class MapLoader
         int moved = 0;
         var alwaysShown = new HashSet<CellKey>();   // coarse cells that inherited "no cluster set"
         var movable = new Dictionary<SurfaceKey, bool>();
+        // Shift Level-0 cell coordinates to non-negative indices before halving so maps centered on (0,0,0)
+        // coalesce smoothly across the X=0/Y=0/Z=0 planes instead of splitting into 8 disjoint octants
+        // ((-1) >> 1 == -1 while 0 >> 1 == 0).
+        int minX = int.MaxValue, minY = int.MaxValue, minZ = int.MaxValue;
+        foreach (CellKey k in cells.Keys)
+        {
+            if (k.Level != 0) continue;
+            if (k.X < minX) minX = k.X;
+            if (k.Y < minY) minY = k.Y;
+            if (k.Z < minZ) minZ = k.Z;
+        }
+        if (minX == int.MaxValue) return 0;
+
         for (int level = 0; level < MaxCellLevel; level++)
         {
             var donors = new List<(CellKey Cell, SurfaceKey Key)>();
@@ -1310,7 +2042,8 @@ public static class MapLoader
                     continue;
                 foreach (var kv in cellKv.Value)
                 {
-                    if (kv.Value.Indices.Count >= minTriangles * 3 || kv.Value.Indices.Count == 0)
+                    int triLimit = kv.Key.TextureIndex <= MegaKeyBase ? Math.Max(minTriangles, 512) : minTriangles;
+                    if (kv.Value.Indices.Count >= triLimit * 3 || kv.Value.Indices.Count == 0)
                         continue;
                     if (!movable.TryGetValue(kv.Key, out bool ok))
                         movable[kv.Key] = ok = depthOrdered(kv.Key);
@@ -1320,8 +2053,10 @@ public static class MapLoader
             }
             foreach ((CellKey cell, SurfaceKey key) in donors)
             {
-                // ">> 1" and not "/ 2": cell coordinates are negative on half of every map.
-                var parent = new CellKey(cell.X >> 1, cell.Y >> 1, cell.Z >> 1, level + 1);
+                int sx = level == 0 ? cell.X - minX : cell.X;
+                int sy = level == 0 ? cell.Y - minY : cell.Y;
+                int sz = level == 0 ? cell.Z - minZ : cell.Z;
+                var parent = new CellKey(sx >> 1, sy >> 1, sz >> 1, level + 1);
                 Dictionary<SurfaceKey, SurfaceBuilder> from = cells[cell];
                 SurfaceBuilder src = from[key];
                 if (!cells.TryGetValue(parent, out Dictionary<SurfaceKey, SurfaceBuilder>? into))
@@ -1335,8 +2070,15 @@ public static class MapLoader
                 dst.Uvs.AddRange(src.Uvs);
                 dst.Uv2.AddRange(src.Uv2);
                 dst.Colors.AddRange(src.Colors);
+                if (src.Tangents is not null)
+                    (dst.Tangents ??= new List<float>()).AddRange(src.Tangents);
+                if (src.Custom0 is not null)
+                    (dst.Custom0 ??= new List<float>()).AddRange(src.Custom0);
+                if (src.Custom1 is not null)
+                    (dst.Custom1 ??= new List<float>()).AddRange(src.Custom1);
                 foreach (int index in src.Indices)
                     dst.Indices.Add(vertexBase + index);
+                dst.TriangleFaces.AddRange(src.TriangleFaces);
 
                 // The donor cell's whole cluster set, not just this surface's: that is what decided whether
                 // the surface was drawn until now.
@@ -1406,10 +2148,11 @@ public static class MapLoader
             && DpSurfaceShader.CompileLightmapped(def, assets, atlas.Lightmap) is { } faithful)
             return faithful;   // a blended, animated or terrain-blended lit surface, by DarkPlaces' rules
         AssetSystem.LightmapDiffuse diffuse = assets.ResolveLightmapDiffuse(shaderName);
+        Texture2D? deluxeTs = !PieceBuild && atlas.CanUseTangentDeluxe(textureIndex) ? atlas.DeluxeTangent : null;
         return WithDarkPlacesGloss(assets, shaderName, LightmapShader.MakeMaterial(diffuse.Texture, atlas.Lightmap, deluxemap: atlas.Deluxe,
             albedoUvScale: diffuse.UvScale, alphaCutoff: diffuse.AlphaCutoff, glow: diffuse.Glow,
             translucent: diffuse.Translucent, normal: diffuse.Normal, gloss: diffuse.Gloss,
-                    reflectMask: diffuse.ReflectMask, reflectCube: diffuse.ReflectCube));
+            reflectMask: diffuse.ReflectMask, reflectCube: diffuse.ReflectCube, deluxemapTangent: deluxeTs, worldCellScoped: !PieceBuild));
     }
 
     /// <summary>
@@ -1654,22 +2397,44 @@ public static class MapLoader
     {
         var verts = new List<Vector3>();
         var indices = new List<int>();
+        var remap = new Dictionary<int, int>();
+        // Keep only structural Polygon faces with area >= 512 qu^2 (|e1 x e2| >= 1024) so Godot's CPU
+        // software occlusion rasterizer skips tens of thousands of tiny detail/trim/patch triangles while
+        // preserving solid room-to-room wall occlusion (strictly conservative: fewer occluders never false-cull).
+        const float MinCrossSq = 1024f * 1024f;
         foreach (var kv in surfaces)
         {
             if (!IsOpaqueOccluder(bsp, assets, kv.Key.TextureIndex))
                 continue;
             SurfaceBuilder sb = kv.Value;
-            int baseIndex = verts.Count;
-            verts.AddRange(sb.Positions);
-            foreach (int idx in sb.Indices)
-                indices.Add(baseIndex + idx);
+            remap.Clear();
+            for (int i = 0; i + 2 < sb.Indices.Count; i += 3)
+            {
+                int tri = i / 3;
+                if (tri < sb.TriangleFaces.Count)
+                {
+                    int fi = sb.TriangleFaces[tri];
+                    if (fi >= 0 && fi < bsp.Faces.Length && bsp.Faces[fi].Type != BspFaceType.Flat)
+                        continue;
+                }
+                int a = sb.Indices[i], b = sb.Indices[i + 1], c = sb.Indices[i + 2];
+                Vector3 pa = sb.Positions[a], pb = sb.Positions[b], pc = sb.Positions[c];
+                if ((pb - pa).Cross(pc - pa).LengthSquared() < MinCrossSq)
+                    continue;
+                if (!remap.TryGetValue(a, out int ra)) { ra = verts.Count; verts.Add(pa); remap[a] = ra; }
+                if (!remap.TryGetValue(b, out int rb)) { rb = verts.Count; verts.Add(pb); remap[b] = rb; }
+                if (!remap.TryGetValue(c, out int rc)) { rc = verts.Count; verts.Add(pc); remap[c] = rc; }
+                indices.Add(ra);
+                indices.Add(rb);
+                indices.Add(rc);
+            }
         }
         if (indices.Count == 0)
             return null;
 
         var occ = new ArrayOccluder3D();
         occ.SetArrays(verts.ToArray(), indices.ToArray());
-        GD.Print($"[MapLoader] occluder: {verts.Count} verts / {indices.Count / 3} tris (r_occlusion_cull A/B)");
+        GD.Print($"[MapLoader] occluder: {verts.Count} verts / {indices.Count / 3} tris (structural Polygon >=512qu2, r_occlusion_cull A/B)");
         return occ;
     }
 
@@ -1815,8 +2580,8 @@ public static class MapLoader
                 continue;
             if (ShouldSkipCollision(bsp, face.TextureIndex))
                 continue;
-            BezierPatch.Tessellation? tess = BezierPatch.Tessellate(face, bsp.Vertices,
-                BezierPatch.SubdivisionsFor(face, bsp.Vertices, SubdivisionTolerance()));
+            (int su, int sv) = BezierPatch.SubdivisionsForUV(face, bsp.Vertices, SubdivisionTolerance());
+            BezierPatch.Tessellation? tess = BezierPatch.Tessellate(face, bsp.Vertices, su, sv);
             if (tess is null)
                 continue;
             for (int i = 0; i < tess.Indices.Count; i++)

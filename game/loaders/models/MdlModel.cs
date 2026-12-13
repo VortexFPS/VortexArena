@@ -132,7 +132,7 @@ public sealed class MdlShared
             // R_SkinFrame_LoadExternal looks for "<name>_glow", then "<name>.blend", "<name>_blend" and
             // "<name>_luma" (the name Quake engines use; most replacement skins of Quake content have one).
             // The asset system knows the first; the others are added here.
-            if (material is ShaderMaterial skin && skin.Shader == PlayerSkinShader.Shader
+            if (material is ShaderMaterial skin && PlayerSkinShader.IsPlayerSkinShader(skin.Shader)
                 && skin.GetShaderParameter("has_glow").AsBool() == false)
             {
                 Texture2D? glow = _assets.LoadTexture(external + "_blend") ?? _assets.LoadTexture(external + "_luma");
@@ -171,15 +171,24 @@ public sealed class MdlShared
     /// </summary>
     private static ShaderMaterial SkinMaterial(Texture2D albedo, Texture2D? glow, Texture2D? shirt, Texture2D? pants)
     {
-        var material = new ShaderMaterial { Shader = PlayerSkinShader.Shader };
+        var material = PlayerSkinShader.CreateMaterial();
         material.SetShaderParameter(PlayerSkinShader.AlbedoUniform, albedo);
         if (glow is not null)
         {
             material.SetShaderParameter(PlayerSkinShader.GlowUniform, glow);
             material.SetShaderParameter("has_glow", true);
         }
-        if (shirt is not null) material.SetShaderParameter(PlayerSkinShader.ShirtMaskUniform, shirt);
-        if (pants is not null) material.SetShaderParameter(PlayerSkinShader.PantsMaskUniform, pants);
+        if (shirt is not null)
+        {
+            material.SetShaderParameter(PlayerSkinShader.ShirtMaskUniform, shirt);
+            material.SetShaderParameter("has_shirt", true);
+        }
+        if (pants is not null)
+        {
+            material.SetShaderParameter(PlayerSkinShader.PantsMaskUniform, pants);
+            material.SetShaderParameter("has_pants", true);
+        }
+        PlayerSkinShader.FinalizeMaterial(material);
         return material;
     }
 }

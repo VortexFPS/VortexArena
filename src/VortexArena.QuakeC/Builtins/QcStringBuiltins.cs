@@ -161,6 +161,8 @@ public sealed partial class QcStringBuiltins
         return Text(z.AsSpan(0, z.Length - 1));
     }
 
+    private readonly string[] _concatParts = new string[ProgsFile.MaxParms];
+
     private string Concat(int first)
     {
         int count = _vm.ArgCount;
@@ -168,23 +170,29 @@ public sealed partial class QcStringBuiltins
         if (first == count - 1) return _vm.ArgString(first);
         // Short results - nearly all of them: labels, numbers with a unit, a name and a colour code -
         // are put together on the stack and looked up in the VM's cache of strings made before.
-        int total = 0;
-        for (int i = first; i < count; i++) total += _vm.ArgString(i).Length;
+        string[] parts = _concatParts;
+        int total = 0, n = 0;
+        for (int i = first; i < count; i++)
+        {
+            string p = _vm.ArgString(i);
+            parts[n++] = p;
+            total += p.Length;
+        }
         if (total <= 96)
         {
             Span<char> joined = stackalloc char[96];
             int at = 0;
-            for (int i = first; i < count; i++)
+            for (int i = 0; i < n; i++)
             {
-                string part = _vm.ArgString(i);
+                string part = parts[i];
                 part.CopyTo(joined[at..]);
                 at += part.Length;
             }
             return _vm.CachedString(joined[..at]);
         }
-        StringBuilder text = new();
+        StringBuilder text = new(Math.Min(total, _size));
         // Like the C loop, stop once the buffer is certainly full: nothing after that could be kept.
-        for (int i = first; i < count && text.Length < _size; i++) text.Append(_vm.ArgString(i));
+        for (int i = 0; i < n && text.Length < _size; i++) text.Append(parts[i]);
         return text.ToString();
     }
 
@@ -297,8 +305,9 @@ public sealed partial class QcStringBuiltins
     private void StrLen(QcVm vm)
     {
         Parms(1, 1, "VM_strlen");
-        string s = vm.ArgString(0);
-        vm.ReturnFloat(System.Text.Ascii.IsValid(s) && !s.Contains('\0') ? s.Length : QcStringUtf8.StrLen(Z(s), Utf8));
+        int handle = vm.ArgInt(0);
+        string s = vm.GetString(handle);
+        vm.ReturnFloat(vm.IsCleanAscii(handle, s) ? s.Length : QcStringUtf8.StrLen(Z(s), Utf8));
     }
 
     // string(string s, string...) strcat = #115
@@ -312,12 +321,13 @@ public sealed partial class QcStringBuiltins
     private void Substring(QcVm vm)
     {
         Parms(3, 3, "VM_substring");
-        string text = vm.ArgString(0);
+        int handle = vm.ArgInt(0);
+        string text = vm.GetString(handle);
         int start = QcVm.FloatToInt(vm.ArgFloat(1));
         int length = QcVm.FloatToInt(vm.ArgFloat(2));
 
         // In ASCII a character is a byte whichever way utf8_enable is set, and this is the hot path.
-        if (System.Text.Ascii.IsValid(text) && !text.Contains('\0'))
+        if (vm.IsCleanAscii(handle, text))
         {
             int total = text.Length;
             if (start < 0) start = Math.Clamp(start + total, 0, total);
@@ -378,24 +388,42 @@ public sealed partial class QcStringBuiltins
     private void StrStrOfs(QcVm vm)
     {
         Parms(2, 3, "VM_strstrofs");
-        byte[] s = Z(vm.ArgString(0));
-        byte[] match = Z(vm.ArgString(1));
+        int h0 = vm.ArgInt(0), h1 = vm.ArgInt(1);
+        string sText = vm.GetString(h0), mText = vm.GetString(h1);
+        if (vm.IsCleanAscii(h0, sText) && vm.IsCleanAscii(h1, mText))
+        {
+            int startArg = vm.ArgCount > 2 ? QcVm.FloatToInt(vm.ArgFloat(2)) : 0;
+            int first = startArg < 0 ? sText.Length : Math.Min(startArg, sText.Length);
+            int found = sText.AsSpan(first).IndexOf(mText.AsSpan(), StringComparison.Ordinal);
+            vm.ReturnFloat(found < 0 ? -1 : first + found);
+            return;
+        }
+        byte[] s = Z(sText);
+        byte[] match = Z(mText);
         bool utf8 = Utf8;
         // The start is a character index; a negative one is a huge size_t, i.e. the end of the string,
         // where only the empty string can still be found.
-        int first = ByteLen(s, 0, Size(vm.ArgCount > 2 ? QcVm.FloatToInt(vm.ArgFloat(2)) : 0), utf8);
-        int found = s.AsSpan(first, s.Length - 1 - first).IndexOf(match.AsSpan(0, match.Length - 1));
-        vm.ReturnFloat(found < 0 ? -1 : StrNLen(s, first + found, utf8));
+        int firstByte = ByteLen(s, 0, Size(vm.ArgCount > 2 ? QcVm.FloatToInt(vm.ArgFloat(2)) : 0), utf8);
+        int foundByte = s.AsSpan(firstByte, s.Length - 1 - firstByte).IndexOf(match.AsSpan(0, match.Length - 1));
+        vm.ReturnFloat(foundByte < 0 ? -1 : StrNLen(s, firstByte + foundByte, utf8));
     }
 
     // float(string str, float ofs) str2chr = #222
     private void Str2Chr(QcVm vm)
     {
         Parms(2, 2, "VM_str2chr");
-        byte[] s = Z(vm.ArgString(0));
+        int h0 = vm.ArgInt(0);
+        string sText = vm.GetString(h0);
+        int ofs = QcVm.FloatToInt(vm.ArgFloat(1));
+        if (vm.IsCleanAscii(h0, sText))
+        {
+            vm.ReturnFloat((uint)ofs < (uint)sText.Length ? (byte)sText[ofs] : 0);
+            return;
+        }
+        byte[] s = Z(sText);
         bool utf8 = Utf8;
         // No counting from the end here: a negative index lands on the terminator and reads as 0.
-        int index = ByteLen(s, 0, Size(QcVm.FloatToInt(vm.ArgFloat(1))), utf8);
+        int index = ByteLen(s, 0, Size(ofs), utf8);
         if (index >= s.Length - 1) vm.ReturnFloat(0);
         else vm.ReturnFloat(utf8 ? GetChar(s, index) : s[index]);
     }

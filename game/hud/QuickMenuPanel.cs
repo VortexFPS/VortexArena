@@ -118,6 +118,8 @@ public partial class QuickMenuPanel : HudPanel
     public bool IsOpen => _isOpen && _page.Count > 0;
 
     public override bool IsDynamic => true;
+    public override bool HasVisibleContent => IsOpen;
+    public override bool NeedsRedraw() => IsOpen;
 
     // =====================================================================================
     //  Lifecycle

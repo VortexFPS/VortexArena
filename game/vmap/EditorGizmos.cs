@@ -93,8 +93,8 @@ public sealed partial class EditorGizmos : Node3D
 
         if (_controller is null || !_controller.Active || _controller.Document is null)
         {
-            _overlay.Visible = false;
-            _wireframe.Visible = false;
+            if (_overlay.Visible) _overlay.Visible = false;
+            if (_wireframe.Visible) _wireframe.Visible = false;
             return;
         }
 

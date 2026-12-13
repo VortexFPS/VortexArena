@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Procedural map decoration engine (backlog D9-D14, planning/map-editor-overhaul/index.html §11-§12):
+       data-only .vtheme packs with colour grading and layered weathering/overgrowth blending, parametric kit
+       geometry (sweeps, sized architectural modules, procedural props/foliage), and future map reader/solver/
+       fairness checker. Strictly Godot-free so all generation is deterministic, headless, and unit-testable. -->
+  <PropertyGroup>
+    <TargetFramework>$(VortexArenaTfm)</TargetFramework>
+    <RootNamespace>VortexArena.Decor</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\VortexArena.Common\VortexArena.Common.csproj" />
+    <ProjectReference Include="..\VortexArena.Formats\VortexArena.Formats.csproj" />
+  </ItemGroup>
+</Project>

@@ -57,6 +57,11 @@ public readonly struct WarpzoneTransformChain
         Vector3.Dot(_r1, v),
         Vector3.Dot(_r2, v));
 
+    public Vector3 InverseTransformPoint(Vector3 p) => InverseTransformDirection(p - _shift);
+
+    // The inverse of an orthogonal rotation is its transpose.
+    public Vector3 InverseTransformDirection(Vector3 v) => v.X * _r0 + v.Y * _r1 + v.Z * _r2;
+
     /// <summary>
     /// QC <c>WarpZone_Accumulator_Add</c>: compose the running chain with one more crossed zone. The new map is
     /// "apply this chain, then apply <paramref name="wz"/>" (the freshly-crossed zone is the outer transform),

@@ -3346,6 +3346,7 @@ public sealed class SetObjectsOp : IVmapOp
     private readonly int[] _removedBrushes;
     private readonly int[] _removedPatches;
     private readonly int[] _removedEntities;
+    private readonly string? _description;
 
     public SetObjectsOp(
         IReadOnlyList<VmapBrush> brushes,
@@ -3353,7 +3354,8 @@ public sealed class SetObjectsOp : IVmapOp
         IReadOnlyList<VmapEntity> entities,
         IReadOnlyList<int> removedBrushIds,
         IReadOnlyList<int> removedPatchIds,
-        IReadOnlyList<int> removedEntityIds)
+        IReadOnlyList<int> removedEntityIds,
+        string? description = null)
     {
         ArgumentNullException.ThrowIfNull(brushes);
         ArgumentNullException.ThrowIfNull(patches);
@@ -3365,6 +3367,7 @@ public sealed class SetObjectsOp : IVmapOp
         _removedBrushes = removedBrushIds?.ToArray() ?? Array.Empty<int>();
         _removedPatches = removedPatchIds?.ToArray() ?? Array.Empty<int>();
         _removedEntities = removedEntityIds?.ToArray() ?? Array.Empty<int>();
+        _description = string.IsNullOrWhiteSpace(description) ? null : description.Trim();
     }
 
     /// <summary>The state being written. Read by the wire codec.</summary>
@@ -3397,6 +3400,9 @@ public sealed class SetObjectsOp : IVmapOp
 
     public string Describe()
     {
+        if (_description is not null)
+            return _description;
+
         int n = _brushes.Length + _patches.Length + _entities.Length
                 + _removedBrushes.Length + _removedPatches.Length + _removedEntities.Length;
         return n == 1 ? "Restore 1 object" : $"Restore {n} objects";

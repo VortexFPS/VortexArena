@@ -1,0 +1,734 @@
+// vtheme 1
+theme "infernal" {
+  display_name "Infernal"
+  version 1
+  category Infernal
+  asset_source ShippedOnly
+  description "Demonic volcanic bastion of charred basalt masonry, blackened bronze ribs, glowing magma fissures, occult rune tablets, and roaring braziers."
+  tags "infernal" "hell" "demonic" "quake" "lava" "basalt" "obsidian" "fire"
+
+  gameplay_keep {
+    keep_collision true
+    keep_items true
+    keep_custom_textures false
+    keep_custom_lights false
+  }
+
+  materials {
+    role Floor {
+      base_texture "textures/terrain01x/rock/rock02"
+      tex_scale 1.1
+      grade {
+        tint 0.64 0.46 0.42
+        hue_shift -4
+        saturation 1.12
+        contrast 1.26
+        brightness 0.78
+      }
+      layer {
+        texture "textures/liquids_lava/lava0"
+        channel Emissive
+        blend Add
+        strength 0.34
+        contrast 1.5
+        scale 1.5
+        height_min 0
+        height_max 0
+        grade {
+          tint 1.35 0.62 0.24
+          hue_shift 0
+          saturation 1.35
+          contrast 1.2
+          brightness 1.05
+        }
+      }
+      layer {
+        texture "textures/decals/scorch01"
+        channel Soot
+        blend Multiply
+        strength 0.46
+        contrast 1.3
+        scale 1.5
+        height_min 0
+        height_max 0
+        grade {
+          tint 0.55 0.48 0.46
+          hue_shift 0
+          saturation 0.7
+          contrast 1.2
+          brightness 0.76
+        }
+      }
+    }
+    role FloorTrim {
+      base_texture "textures/exx/base/base_metal07rust"
+      tex_scale 1
+      grade {
+        tint 0.92 0.52 0.36
+        hue_shift -6
+        saturation 1.24
+        contrast 1.22
+        brightness 0.8
+      }
+    }
+    role WallLower {
+      base_texture "textures/terrain01x/rock/rock03"
+      tex_scale 1
+      grade {
+        tint 0.58 0.42 0.38
+        hue_shift -4
+        saturation 1.15
+        contrast 1.28
+        brightness 0.74
+      }
+      layer {
+        texture "textures/liquids_lava/lava0"
+        channel Emissive
+        blend Add
+        strength 0.36
+        contrast 1.55
+        scale 1.6
+        height_min 0
+        height_max 48
+        grade {
+          tint 1.4 0.58 0.2
+          hue_shift 0
+          saturation 1.38
+          contrast 1.2
+          brightness 1.04
+        }
+      }
+      layer {
+        texture "textures/decals/scorch02"
+        channel Soot
+        blend Multiply
+        strength 0.48
+        contrast 1.3
+        scale 1.4
+        height_min 0
+        height_max 88
+        grade {
+          tint 0.52 0.46 0.44
+          hue_shift 0
+          saturation 0.7
+          contrast 1.2
+          brightness 0.74
+        }
+      }
+    }
+    role WallMain {
+      base_texture "textures/stein1x/wall/wall_cement06"
+      tex_scale 1
+      grade {
+        tint 0.62 0.44 0.4
+        hue_shift -4
+        saturation 1.14
+        contrast 1.28
+        brightness 0.76
+      }
+      layer {
+        texture "textures/stein1x/base/base_cracks"
+        channel Wear
+        blend Vertex
+        strength 0.44
+        contrast 1.35
+        scale 1.4
+        height_min 0
+        height_max 0
+        grade {
+          tint 0.56 0.38 0.34
+          hue_shift 0
+          saturation 1.1
+          contrast 1.24
+          brightness 0.74
+        }
+      }
+      layer {
+        texture "textures/liquids_lava/lava0"
+        channel Emissive
+        blend Add
+        strength 0.28
+        contrast 1.6
+        scale 1.7
+        height_min 0
+        height_max 160
+        grade {
+          tint 1.38 0.56 0.22
+          hue_shift 0
+          saturation 1.35
+          contrast 1.2
+          brightness 1.02
+        }
+      }
+      layer {
+        texture "textures/decals/scorch01"
+        channel Soot
+        blend Multiply
+        strength 0.4
+        contrast 1.3
+        scale 1.4
+        height_min 48
+        height_max 240
+        grade {
+          tint 0.52 0.46 0.46
+          hue_shift 0
+          saturation 0.65
+          contrast 1.22
+          brightness 0.74
+        }
+      }
+    }
+    role WallUpper {
+      base_texture "textures/terrain01x/rock/rock01"
+      tex_scale 1
+      grade {
+        tint 0.56 0.4 0.38
+        hue_shift -4
+        saturation 1.12
+        contrast 1.26
+        brightness 0.72
+      }
+      layer {
+        texture "textures/decals/scorch02"
+        channel Soot
+        blend Multiply
+        strength 0.48
+        contrast 1.3
+        scale 1.4
+        height_min 96
+        height_max 320
+        grade {
+          tint 0.5 0.44 0.44
+          hue_shift 0
+          saturation 0.6
+          contrast 1.2
+          brightness 0.72
+        }
+      }
+    }
+    role Ceiling {
+      base_texture "textures/terrain01x/rock/mars02"
+      tex_scale 1
+      grade {
+        tint 0.56 0.38 0.34
+        hue_shift -6
+        saturation 1.16
+        contrast 1.26
+        brightness 0.7
+      }
+      layer {
+        texture "textures/decals/scorch01"
+        channel Soot
+        blend Multiply
+        strength 0.5
+        contrast 1.3
+        scale 1.3
+        height_min 0
+        height_max 0
+        grade {
+          tint 0.48 0.44 0.42
+          hue_shift 0
+          saturation 0.6
+          contrast 1.2
+          brightness 0.72
+        }
+      }
+    }
+    role Pillar {
+      base_texture "textures/exx/base/base_metal06rust"
+      tex_scale 1
+      grade {
+        tint 0.78 0.48 0.36
+        hue_shift -6
+        saturation 1.2
+        contrast 1.26
+        brightness 0.76
+      }
+      layer {
+        texture "textures/decals/scorch02"
+        channel Soot
+        blend Multiply
+        strength 0.38
+        contrast 1.3
+        scale 1.5
+        height_min 0
+        height_max 128
+        grade {
+          tint 0.54 0.48 0.46
+          hue_shift 0
+          saturation 0.65
+          contrast 1.2
+          brightness 0.76
+        }
+      }
+    }
+    role Arch {
+      base_texture "textures/exx/base/base_metal04"
+      tex_scale 1
+      grade {
+        tint 0.86 0.52 0.36
+        hue_shift -4
+        saturation 1.22
+        contrast 1.24
+        brightness 0.78
+      }
+    }
+    role StairTread {
+      base_texture "textures/exx/floor/floor_grate02"
+      tex_scale 1.1
+      grade {
+        tint 0.82 0.52 0.38
+        hue_shift -4
+        saturation 1.18
+        contrast 1.22
+        brightness 0.8
+      }
+    }
+    role StairRiser {
+      base_texture "textures/exx/base/base_metal07rust"
+      tex_scale 1
+      grade {
+        tint 0.76 0.44 0.32
+        hue_shift -4
+        saturation 1.22
+        contrast 1.24
+        brightness 0.76
+      }
+    }
+    role Ramp {
+      base_texture "textures/terrain01x/rock/mars01"
+      tex_scale 1
+      grade {
+        tint 0.68 0.44 0.36
+        hue_shift -4
+        saturation 1.16
+        contrast 1.24
+        brightness 0.78
+      }
+    }
+    role DoorFrame {
+      base_texture "textures/exx/base/base_metal07rust"
+      tex_scale 1
+      grade {
+        tint 0.92 0.52 0.34
+        hue_shift -4
+        saturation 1.24
+        contrast 1.24
+        brightness 0.8
+      }
+    }
+    role WindowFrame {
+      base_texture "textures/exx/base/base_metal04"
+      tex_scale 1
+      grade {
+        tint 0.74 0.46 0.36
+        hue_shift -4
+        saturation 1.18
+        contrast 1.24
+        brightness 0.76
+      }
+    }
+    role WindowGlass {
+      base_texture "textures/liquids_lava/lava0"
+      tex_scale 1
+      grade {
+        tint 1.28 0.58 0.24
+        hue_shift 0
+        saturation 1.35
+        contrast 1.15
+        brightness 1.06
+      }
+    }
+    role Trim {
+      base_texture "textures/trak4x/base/base_rust1"
+      tex_scale 1
+      grade {
+        tint 0.94 0.52 0.34
+        hue_shift -4
+        saturation 1.24
+        contrast 1.24
+        brightness 0.8
+      }
+    }
+    role MetalAccent {
+      base_texture "textures/exx/base/base_metal06rust"
+      tex_scale 1
+      grade {
+        tint 1.16 0.66 0.34
+        hue_shift -4
+        saturation 1.32
+        contrast 1.22
+        brightness 0.88
+      }
+    }
+    role Detail {
+      base_texture "textures/liquids_lava/lava0"
+      tex_scale 1
+      grade {
+        tint 1.35 0.6 0.22
+        hue_shift 0
+        saturation 1.35
+        contrast 1.18
+        brightness 1.12
+      }
+    }
+  }
+
+  variant "brimstone" {
+    display_name "Brimstone"
+    grade {
+      tint 1.12 0.92 0.8
+      hue_shift 4
+      saturation 1.18
+      contrast 1.1
+      brightness 1.02
+    }
+    dirt_bias 1.2
+    wear_bias 1.25
+    greenery_bias 0
+    light_warmth 1.1
+    brightness 1.02
+    sun_color 1.32 0.58 0.22
+    sun_direction 0.6 -0.25 0.76
+    ambient_color 0.16 0.06 0.04
+    fog_color 0.18 0.06 0.03
+    fog_density 0.0008
+    sky "textures/skies/distant_sunset"
+  }
+
+  variant "obsidian" {
+    display_name "Obsidian"
+    grade {
+      tint 0.72 0.64 0.84
+      hue_shift -18
+      saturation 1.08
+      contrast 1.28
+      brightness 0.84
+    }
+    dirt_bias 0.8
+    wear_bias 1.1
+    greenery_bias 0
+    light_warmth 0.2
+    brightness 0.88
+    sun_color 0.94 0.42 0.68
+    sun_direction -0.48 0.32 0.82
+    ambient_color 0.09 0.05 0.1
+    fog_color 0.08 0.04 0.09
+    fog_density 0.00075
+    sky "textures/skies/purple_nebulae"
+    overrides {
+      role Floor {
+        base_texture "textures/stein1x/base/base_marble"
+        tex_scale 1.1
+        grade {
+          tint 0.46 0.42 0.52
+          hue_shift -10
+          saturation 0.85
+          contrast 1.35
+          brightness 0.72
+        }
+        layer {
+          texture "textures/liquids_lava/lava0_purple"
+          channel Emissive
+          blend Add
+          strength 0.36
+          contrast 1.5
+          scale 1.6
+          height_min 0
+          height_max 0
+          grade {
+            tint 1.28 0.42 0.78
+            hue_shift 0
+            saturation 1.35
+            contrast 1.18
+            brightness 1.04
+          }
+        }
+      }
+    }
+  }
+
+  variant "ashen" {
+    display_name "Ashen"
+    grade {
+      tint 0.92 0.88 0.84
+      hue_shift 0
+      saturation 0.52
+      contrast 1.16
+      brightness 0.94
+    }
+    dirt_bias 1.9
+    wear_bias 1.65
+    greenery_bias 0
+    light_warmth 0.35
+    brightness 0.92
+    sun_color 1.04 0.8 0.64
+    sun_direction 0.52 -0.35 0.78
+    ambient_color 0.13 0.11 0.1
+    fog_color 0.18 0.15 0.13
+    fog_density 0.00105
+    sky "textures/skies/polluted_earth"
+    overrides {
+      role Floor {
+        base_texture "textures/terrain01x/ground/barren02"
+        tex_scale 1
+        grade {
+          tint 0.82 0.78 0.74
+          hue_shift 0
+          saturation 0.45
+          contrast 1.18
+          brightness 0.86
+        }
+        layer {
+          texture "textures/decals/scorch01"
+          channel Soot
+          blend Multiply
+          strength 0.46
+          contrast 1.25
+          scale 1.5
+          height_min 0
+          height_max 0
+          grade {
+            tint 0.64 0.6 0.58
+            hue_shift 0
+            saturation 0.5
+            contrast 1.18
+            brightness 0.82
+          }
+        }
+      }
+    }
+  }
+
+  kit {
+    rule "inf_skirting" {
+      kind Sweep
+      target WallFoot
+      profile "skirting_heavy"
+      material_role Trim
+      secondary_role WallLower
+      relief_depth 8
+      width 20
+      height 22
+      spacing 0
+      min_span 32
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Heavy blackened-bronze plinth frames charred volcanic walls."
+    }
+    rule "inf_gothic_crown" {
+      kind Sweep
+      target WallHead
+      profile "trim_gothic"
+      material_role MetalAccent
+      secondary_role Trim
+      relief_depth 16
+      width 22
+      height 24
+      spacing 0
+      min_span 48
+      max_span 0
+      min_height 96
+      density_weight 1
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Jagged demonic molding crowns high basalt chambers."
+    }
+    rule "inf_pointed_arch" {
+      kind Module
+      target Doorway
+      profile "pointed_arch"
+      material_role Arch
+      secondary_role DoorFrame
+      relief_depth 8
+      width 96
+      height 128
+      spacing 0
+      min_span 48
+      max_span 320
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.85
+      soft false
+      emits_light false
+      reason "Sharp pointed obsidian-and-bronze arch gives doorways an infernal silhouette."
+    }
+    rule "inf_pillar_collar" {
+      kind Module
+      target Pillar
+      profile "pillar_fluted_collar"
+      material_role MetalAccent
+      secondary_role Pillar
+      relief_depth 8
+      width 48
+      height 192
+      spacing 0
+      min_span 24
+      max_span 192
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Seared bronze rings band demonic support pillars."
+    }
+    rule "inf_buttress" {
+      kind Module
+      target WallBay
+      profile "buttress_rib"
+      material_role Pillar
+      secondary_role MetalAccent
+      relief_depth 8
+      width 36
+      height 192
+      spacing 224
+      min_span 128
+      max_span 0
+      min_height 0
+      density_weight 0.95
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Heavy volcanic buttresses rhythmically punctuate fortress walls."
+    }
+    rule "inf_vault_rib" {
+      kind Module
+      target CeilingRib
+      profile "vault_rib"
+      material_role Arch
+      secondary_role Ceiling
+      relief_depth 20
+      width 192
+      height 30
+      spacing 192
+      min_span 128
+      max_span 0
+      min_height 128
+      density_weight 1
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Ribbed iron vault arches span overhead hellish arenas."
+    }
+    rule "inf_brazier" {
+      kind LightFixture
+      target Alcove
+      profile "brazier"
+      material_role MetalAccent
+      secondary_role Detail
+      relief_depth 26
+      width 30
+      height 38
+      spacing 0
+      min_span 64
+      max_span 192
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.9
+      soft false
+      emits_light true
+      light_color 1.35 0.56 0.18
+      light_intensity 1.85
+      light_radius 360
+      reason "Blazing fire brazier floods alcoves with fierce molten-orange hellfire."
+    }
+    rule "inf_torch" {
+      kind LightFixture
+      target Pillar
+      profile "torch_sconce"
+      material_role MetalAccent
+      secondary_role Detail
+      relief_depth 10
+      width 12
+      height 24
+      spacing 192
+      min_span 64
+      max_span 0
+      min_height 76
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.85
+      soft false
+      emits_light true
+      light_color 1.3 0.52 0.16
+      light_intensity 1.45
+      light_radius 300
+      reason "Iron hellfire torches flare from columns to outline combat sightlines."
+    }
+    rule "inf_glow_rune" {
+      kind LightFixture
+      target WallBay
+      profile "glow_rune"
+      material_role Detail
+      secondary_role MetalAccent
+      relief_depth 5
+      width 28
+      height 28
+      spacing 224
+      min_span 96
+      max_span 0
+      min_height 88
+      density_weight 0.95
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light true
+      light_color 1.35 0.34 0.18
+      light_intensity 1.15
+      light_radius 240
+      reason "Glowing magma sigil burns on basalt wall bays as an iconic infernal landmark."
+    }
+    rule "inf_tablet" {
+      kind Prop
+      target WallBay
+      profile "rune_tablet"
+      material_role Pillar
+      secondary_role Detail
+      relief_depth 6
+      width 32
+      height 44
+      spacing 256
+      min_span 96
+      max_span 0
+      min_height 36
+      density_weight 0.8
+      dial Clutter
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Carved basalt occult tablet insets flat wall bays with demonic reliefs."
+    }
+    rule "inf_banner" {
+      kind Prop
+      target WallBay
+      profile "wall_banner"
+      material_role Detail
+      secondary_role MetalAccent
+      relief_depth 6
+      width 32
+      height 76
+      spacing 288
+      min_span 128
+      max_span 0
+      min_height 64
+      density_weight 0.75
+      dial Clutter
+      dial_sensitivity 1
+      soft true
+      emits_light false
+      reason "Tattered crimson war standard hangs overhead without hindering movement."
+    }
+  }
+}

@@ -238,8 +238,18 @@ public sealed class WasmModSandbox : IDisposable
     /// the compile cache's key, so it MUST change whenever <see cref="BuildConfig"/> does - Wasmtime would
     /// refuse a mismatched artifact anyway, but a stale key would make every load a wasted read.
     /// </summary>
-    private static string EngineFingerprint(ModLimits limits) =>
-        $"epoch=1;threads=0;memory64=0;multi-memory=0;gc=0;component-model=0;stack={limits.MaxStackBytes}";
+    private static int EffectiveMaxStackBytes(ModLimits limits) =>
+        // macOS secondary threads (including .NET ThreadPool workers) default to a 512 KiB OS stack, so a
+        // 1 MiB Wasm stack limit puts Wasmtime's check past the OS stack guard page on runaway recursion.
+        OperatingSystem.IsMacOS() ? Math.Min(limits.MaxStackBytes, 256 * 1024) : limits.MaxStackBytes;
+
+    private static string EngineFingerprint(ModLimits limits)
+    {
+        int stack = EffectiveMaxStackBytes(limits);
+        return OperatingSystem.IsMacOS()
+            ? $"epoch=1;threads=0;memory64=0;multi-memory=0;gc=0;component-model=0;stack={stack};traps=software"
+            : $"epoch=1;threads=0;memory64=0;multi-memory=0;gc=0;component-model=0;stack={stack}";
+    }
 
     /// <summary>Runs the guest's one-off start-up (<c>_initialize</c>, then <c>mod_init</c>).</summary>
     public bool Init()
@@ -316,7 +326,9 @@ public sealed class WasmModSandbox : IDisposable
     {
         try
         {
-            using Engine engine = new();
+            // Must use BuildConfig (not bare `new Engine()`) so macOS never installs Wasmtime's
+            // process-global Mach exception port handler thread on the first Engine creation.
+            using Engine engine = new(BuildConfig(ModLimits.Default));
             return null;
         }
         catch (Exception e) when (e is DllNotFoundException or BadImageFormatException or EntryPointNotFoundException or TypeInitializationException)
@@ -329,7 +341,7 @@ public sealed class WasmModSandbox : IDisposable
     {
         Config config = new Config()
             .WithEpochInterruption(true)
-            .WithMaximumStackSize(limits.MaxStackBytes);
+            .WithMaximumStackSize(EffectiveMaxStackBytes(limits));
 
         // Features no v1 guest needs. Each is one less piece of the engine a hostile module can reach.
         // Guarded individually because the C API omits entry points for features a given native build
@@ -340,11 +352,57 @@ public sealed class WasmModSandbox : IDisposable
         Optional(() => config.WithGc(false));
         Optional(() => config.WithComponentModel(false));
 
-        // On macOS Wasmtime catches traps on a Mach-port handler thread by default, which fights the
-        // .NET runtime's own handlers; plain signals coexist. The entry point exists only in the macOS
-        // library, so it cannot be called unconditionally.
-        if (OperatingSystem.IsMacOS()) Optional(() => config.WithMacosMachPorts(false));
+        // On macOS CoreCLR registers a Mach exception port on the process, which runs BEFORE POSIX
+        // sigaction handlers: enabling Wasmtime Mach ports fights CoreCLR's handler, while disabling
+        // Mach ports alone lets Wasmtime's hardware trap faults (udf / guard pages) hit CoreCLR's Mach
+        // port first and abort with Internal CLR error 0x80131506. Disabling both Mach ports and
+        // signals-based traps makes Wasmtime handle all WebAssembly traps purely in software.
+        ConfigureMacosTraps(config);
         return config;
+    }
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate void NativeConfigBoolSetter(nint config, [MarshalAs(UnmanagedType.I1)] bool enable);
+
+    /// <summary>
+    /// Configure Wasmtime on macOS to avoid both Mach exception ports and hardware signal-based traps so
+    /// WebAssembly traps never collide with the .NET CoreCLR Mach exception handler.
+    /// Calls <c>wasmtime_config_macos_use_mach_ports_set</c> (working around Wasmtime.Dotnet 48.0.2's
+    /// missing <c>_set</c> suffix) and <c>wasmtime_config_signals_based_traps_set</c> directly.
+    /// </summary>
+    public static void ConfigureMacosTraps(Config config)
+    {
+        if (!OperatingSystem.IsMacOS()) return;
+        Optional(() => config.WithMemoryGuardSize(0));
+
+        bool machPortsSet = false;
+        try
+        {
+            config.WithMacosMachPorts(false);
+            machPortsSet = true;
+        }
+        catch (EntryPointNotFoundException) { }
+
+        if (typeof(Config).GetProperty("NativeHandle", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public)?.GetValue(config) is not SafeHandle handle
+            || handle.IsInvalid)
+            return;
+        if (!NativeLibrary.TryLoad("wasmtime", typeof(Engine).Assembly, null, out nint lib))
+            return;
+
+        bool added = false;
+        try
+        {
+            handle.DangerousAddRef(ref added);
+            nint raw = handle.DangerousGetHandle();
+            if (!machPortsSet && NativeLibrary.TryGetExport(lib, "wasmtime_config_macos_use_mach_ports_set", out nint setMach))
+                Marshal.GetDelegateForFunctionPointer<NativeConfigBoolSetter>(setMach)(raw, false);
+            if (NativeLibrary.TryGetExport(lib, "wasmtime_config_signals_based_traps_set", out nint setSignals))
+                Marshal.GetDelegateForFunctionPointer<NativeConfigBoolSetter>(setSignals)(raw, false);
+        }
+        finally
+        {
+            if (added) handle.DangerousRelease();
+        }
     }
 
     private static void Optional(Action configure)

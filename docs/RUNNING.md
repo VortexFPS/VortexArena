@@ -222,6 +222,9 @@ and an orphaned host keeps UDP 26000 bound (the next run then fails with "Couldn
 clean up strays with `powershell "Get-Process Godot* | Stop-Process -Force"`). A `--quit-after-seconds`
 (or explicit `--no-save-config`) run also **never writes `~/XonData/config.cfg`** — DP's `-benchmark`
 rule — so scripted runs and their `--cvar`/`--bots` pins can't pollute the player's saved settings.
+It also leaves the run's frame times - fps, mean, percentiles, 1% low - in `<userdir>/logs/bench-last.txt`,
+whether or not the frame profiler was on (`--bench-after <s>` skips loading, default 20; `--bench-out <file>`
+names the file; docs/PERF-DEBUGGING.md).
 
 ### Operating a dedicated host (v2)
 

@@ -199,6 +199,7 @@ public sealed class Devastator : Weapon
 
         Entity missile = Api.Entities.Spawn();
         missile.ClassName = "rocket";
+        missile.WarpzoneReferenceFrame = actor.WarpzoneReferenceFrame ?? WarpzoneTransformChain.Identity;
         missile.Owner = actor;
         missile.NetName = NetName;
         missile.MoveType = MoveType.Fly;
@@ -314,6 +315,18 @@ public sealed class Devastator : Weapon
             QMath.AngleVectors(owner.Angles, out Vector3 desiredDir, out _, out _); // owner view forward (v_angle)
             Vector3 desiredOrigin = owner.Origin + owner.ViewOfs;                   // aim-ray origin (no dual-wield offset)
             Vector3 olddir = QMath.Normalize(self.Velocity);
+
+            // Express the owner's current aim ray in the rocket's space. Either can cross a portal independently.
+            if (owner.WarpzoneReferenceFrame is { HasTransform: true } ownerFrame)
+            {
+                desiredOrigin = ownerFrame.InverseTransformPoint(desiredOrigin);
+                desiredDir = ownerFrame.InverseTransformDirection(desiredDir);
+            }
+            if (self.WarpzoneReferenceFrame is { HasTransform: true } rocketFrame)
+            {
+                desiredOrigin = rocketFrame.TransformPoint(desiredOrigin);
+                desiredDir = rocketFrame.TransformDirection(desiredDir);
+            }
 
             // QC goal-point steering: project the rocket onto the aim ray and target a point guidegoal units
             // further along it, then steer toward that goal — so the rocket curves ONTO the aim line (lead),

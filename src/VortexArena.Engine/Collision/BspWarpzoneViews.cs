@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Security.Cryptography;
 using System.Numerics;
 using VortexArena.Common.Framework;
 using VortexArena.Common.Gameplay;
@@ -76,6 +77,9 @@ public static class BspWarpzoneViews
                 brush.Maxs *= scale;
             }
 
+            brush.AbsMin = brush.Origin + brush.Mins;
+            brush.AbsMax = brush.Origin + brush.Maxs;
+
             string explicitTarget = Field(entity, "killtarget");
             var aim = (explicitTarget.Length > 0 ? targetsByName[explicitTarget].FirstOrDefault() : null)
                 ?? positions[name].FirstOrDefault();
@@ -85,6 +89,55 @@ public static class BspWarpzoneViews
         }
         manager.Link();
         return manager;
+    }
+
+    /// <summary>Fingerprint the inputs to movement prediction on both peers. Moving and map-relinked
+    /// zones remain server-controlled until their changes can be replicated.</summary>
+    public static string PredictionKey(BspData? bsp, WarpzoneManager manager)
+    {
+        if (bsp is null || bsp.Entities.Any(entity => Field(entity, "classname")
+            is "trigger_warpzone_reconnect" or "target_warpzone_reconnect"))
+            return "";
+
+        var zones = manager.Zones.Where(zone => zone.Owner is null)
+            .OrderBy(zone => zone.Trigger?.Model, StringComparer.Ordinal).ToArray();
+        if (zones.Length == 0)
+            return "";
+
+        using var data = new MemoryStream();
+        using var writer = new BinaryWriter(data);
+        foreach (Warpzone zone in zones)
+        {
+            if (zone.Moving || !zone.Linked || zone.Trigger is not { IsFreed: false } brush
+                || zone.Partner?.Trigger is not { } destination || !TryInlineModel(brush.Model, out _))
+                return "";
+
+            writer.Write(brush.Model);
+            writer.Write(destination.Model);
+            Write(brush.AbsMin);
+            Write(brush.AbsMax);
+            Write(zone.InOrigin);
+            Write(zone.InAngles);
+            Write(zone.OutOrigin);
+            Write(zone.OutAngles);
+        }
+        return Convert.ToHexString(SHA256.HashData(data.GetBuffer().AsSpan(0, (int)data.Length)));
+
+        void Write(Vector3 vector)
+        {
+            writer.Write(vector.X == 0f ? 0f : vector.X);
+            writer.Write(vector.Y == 0f ? 0f : vector.Y);
+            writer.Write(vector.Z == 0f ? 0f : vector.Z);
+        }
+    }
+
+    public static bool EnablePrediction(BspData bsp, WarpzoneManager manager, string serverKey)
+    {
+        if (serverKey.Length == 0 || PredictionKey(bsp, manager) != serverKey)
+            return false;
+        foreach (Warpzone zone in manager.Zones)
+            zone.Trigger!.Solid = Solid.Trigger;
+        return true;
     }
 
     public static bool TryInlineModel(string model, out int index)

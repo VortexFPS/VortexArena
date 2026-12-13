@@ -267,7 +267,15 @@ public partial class Main : Node
                 System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture,
                 out double quitSecs) && quitSecs > 0)
         {
-            GetTree().CreateTimer(quitSecs).Timeout += () => GetTree().Quit();
+            // The run's frame-time record (game/client/BenchCounter.cs): independent of the frame profiler,
+            // so a capture with cl_frameprofiler 0 still has a number, written to a file before the quit.
+            var bench = VortexArena.Game.Client.BenchCounter.FromArgs(args);
+            AddChild(bench);
+            GetTree().CreateTimer(quitSecs).Timeout += () =>
+            {
+                bench.Report();
+                GetTree().Quit();
+            };
         }
 
         // DS-4: graceful shutdown on SIGTERM/SIGINT (systemd `stop`, Ctrl+C, a supervisor stop). Without this a

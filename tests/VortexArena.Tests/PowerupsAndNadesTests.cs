@@ -60,6 +60,8 @@ public class PowerupsAndNadesTests
     {
         var facade = new TestFacade();
         Api.Services = facade;
+        // This fixture has no round-based match. A prior GameWorld may have armed its round gate.
+        RoundHandler.RoundNotStartedProvider = null;
         GameRegistries.Reset();          // drop any mutator hooks from a prior test
         StatusEffectsCatalog.RegisterAll();
         NadeRegistry.RegisterAll();

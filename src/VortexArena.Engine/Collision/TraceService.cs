@@ -92,6 +92,9 @@ public sealed class TraceService : ITraceService
     /// </summary>
     public void SetCollisionWorld(CollisionWorld world) => _world = world;
 
+    /// <summary>The active static collision world this service currently traces against.</summary>
+    public CollisionWorld World => _world;
+
     /// <summary>
     /// [T45] Wire this world's warpzone manager (QC global <c>g_warpzones</c>) so the warpzone-aware trace
     /// extensions (<see cref="VortexArena.Common.Gameplay.WarpzoneManager"/> via

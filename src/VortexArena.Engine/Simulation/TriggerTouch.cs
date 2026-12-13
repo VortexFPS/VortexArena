@@ -1,5 +1,6 @@
 using System.Numerics;
 using VortexArena.Common.Framework;
+using VortexArena.Common.Gameplay;
 using VortexArena.Common.Services;
 using VortexArena.Engine.Collision;
 
@@ -141,8 +142,10 @@ public static class TriggerTouch
         if (Api.Services is null || mover.IsFreed)
             return;
 
-        Vector3 areaMin = (mover.Origin + mover.Mins) - Vector3.One;
-        Vector3 areaMax = (mover.Origin + mover.Maxs) + Vector3.One;
+        Vector3 mins = mover.Origin + mover.Mins;
+        Vector3 maxs = mover.Origin + mover.Maxs;
+        Vector3 areaMin = mins - Vector3.One;
+        Vector3 areaMax = maxs + Vector3.One;
 
         foreach (Entity t in Api.Entities.FindByClass("trigger_teleport"))
         {
@@ -158,9 +161,12 @@ public static class TriggerTouch
                 continue;
             // Team-owned teleporter: only relocate a same-team mover (the common, non-INVERT_TEAMS case — matches
             // the velocity-pad gate in PredictJumppadsAmbient). Inverted-team teleporters fall back to authority.
-            if (t.Team != 0f && mover.Team != t.Team)
+            if (t.Team != 0f && (mover.Team != t.Team
+                || (t.SpawnFlags & VortexArena.Common.Gameplay.Teleporters.InvertTeams) != 0))
                 continue;
             if (!CollisionWorld.BoxesOverlap(areaMin, areaMax, t.AbsMin, t.AbsMax))
+                continue;
+            if (!VortexArena.Common.Gameplay.MapMover.ExactTriggerTouch(t, mins, maxs))
                 continue;
 
             VortexArena.Common.Gameplay.Teleporters.SimpleTeleportPlayer(t, mover, predicted: true);

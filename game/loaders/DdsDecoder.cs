@@ -17,6 +17,7 @@ namespace VortexArena.Game.Loaders;
 ///   <item>DXT1 / BC1 — RGB with optional 1-bit alpha (FourCC <c>"DXT1"</c>)</item>
 ///   <item>DXT3 / BC2 — explicit 4-bit alpha (FourCC <c>"DXT3"</c>)</item>
 ///   <item>DXT5 / BC3 — interpolated alpha (FourCC <c>"DXT5"</c>)</item>
+///   <item>DXT2 / DXT4 — BC2 / BC3 decoded from premultiplied to straight alpha</item>
 ///   <item>BC4 — single channel (FourCC <c>"ATI1"</c>/<c>"BC4U"</c>, or DX10)</item>
 ///   <item>BC5 — two channel (FourCC <c>"ATI2"</c>/<c>"BC5U"</c>, or DX10)</item>
 ///   <item>BC6H / BC7 via the DX10 extended header — passed through compressed</item>
@@ -104,10 +105,13 @@ internal static class DdsDecoder
             BcKind kind;
             int blockBytes;
             Image.Format gpuFormat;
+            bool premultiplied = fourCc == FourCc('D', 'X', 'T', '2') || fourCc == FourCc('D', 'X', 'T', '4');
 
             if (fourCc == FourCc('D', 'X', 'T', '1')) { kind = BcKind.Dxt1; blockBytes = 8;  gpuFormat = Image.Format.Dxt1; }
-            else if (fourCc == FourCc('D', 'X', 'T', '3')) { kind = BcKind.Dxt3; blockBytes = 16; gpuFormat = Image.Format.Dxt3; }
-            else if (fourCc == FourCc('D', 'X', 'T', '5')) { kind = BcKind.Dxt5; blockBytes = 16; gpuFormat = Image.Format.Dxt5; }
+            else if (fourCc == FourCc('D', 'X', 'T', '2') || fourCc == FourCc('D', 'X', 'T', '3'))
+            { kind = BcKind.Dxt3; blockBytes = 16; gpuFormat = Image.Format.Dxt3; }
+            else if (fourCc == FourCc('D', 'X', 'T', '4') || fourCc == FourCc('D', 'X', 'T', '5'))
+            { kind = BcKind.Dxt5; blockBytes = 16; gpuFormat = Image.Format.Dxt5; }
             // The pre-DX10 spellings of BC4/BC5 (ATI's originals + the "U"nsigned aliases some tools write).
             else if (fourCc == FourCc('A', 'T', 'I', '1') || fourCc == FourCc('B', 'C', '4', 'U'))
             { kind = BcKind.Bc4; blockBytes = 8;  gpuFormat = Image.Format.RgtcR; }
@@ -141,8 +145,8 @@ internal static class DdsDecoder
             // breakage (the skin shader reads gloss from .g, which RGTC_R leaves at 0). It is 3 files here, so
             // the residual cost is a rounding error against the 40 — and the real fix is upstream of this
             // decoder anyway, in MaybeCompress choosing RGTC_R for a greyscale glow/gloss map at all.
-            bool passThrough = kind is BcKind.Dxt1 or BcKind.Dxt3 or BcKind.Dxt5
-                                    or BcKind.Bc5 or BcKind.PassThroughOnly;
+            bool passThrough = !premultiplied && kind is (BcKind.Dxt1 or BcKind.Dxt3 or BcKind.Dxt5
+                                    or BcKind.Bc5 or BcKind.PassThroughOnly);
             if (passThrough)
             {
                 (int chainLevels, long chainBytes) = FullChainSize(width, height, blockBytes);
@@ -197,6 +201,8 @@ internal static class DdsDecoder
                 };
                 if (!ok)
                     return null;
+                if (premultiplied)
+                    RestoreStraightAlpha(outRgba);
                 return Image.CreateFromData(width, height, false, Image.Format.Rgba8, outRgba);
             }
             finally
@@ -222,6 +228,18 @@ internal static class DdsDecoder
         }
 
         return null; // luminance / YUV / other — not shipped for world textures
+    }
+
+    // DXT2/DXT4 store RGB scaled by alpha. The engine's particle and image shaders apply alpha themselves.
+    private static void RestoreStraightAlpha(byte[] rgba)
+    {
+        for (int i = 0; i < rgba.Length; i += 4)
+        {
+            int alpha = rgba[i + 3];
+            if (alpha == 255) continue;
+            for (int channel = i; channel < i + 3; channel++)
+                rgba[channel] = alpha == 0 ? (byte)0 : (byte)System.Math.Min(255, (rgba[channel] * 255 + alpha / 2) / alpha);
+        }
     }
 
     /// <summary>

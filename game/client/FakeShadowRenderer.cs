@@ -49,8 +49,11 @@ public sealed partial class FakeShadowRenderer : Node3D
     private readonly List<MeshInstance3D> _pool = new();
     private QuadMesh? _quad;
 
-    private sealed class Caster
+    // A struct: one was allocated per caster per frame while this was a class (the 330 KB/s the allocator
+    // census charged to this scope).
+    private struct Caster
     {
+        public int Index;
         public NVec3 Origin;
         public float Radius;
         public float Height;
@@ -109,6 +112,7 @@ public sealed partial class FakeShadowRenderer : Node3D
         float sizeScale = MathF.Max(0.05f, Cvar("r_fakeshadows_size", 1f));
 
         int used = 0;
+        long now = System.Diagnostics.Stopwatch.GetTimestamp();
         foreach (Caster c in _casters)
         {
             if (used >= MaxShadows)
@@ -117,26 +121,76 @@ public sealed partial class FakeShadowRenderer : Node3D
             // Trace from just inside the caster's feet so a model standing ON the floor still hits it.
             NVec3 dir = ThrowDirection(mode, c.Origin);
             NVec3 start = c.Origin + new NVec3(0f, 0f, MathF.Max(2f, c.Height * 0.25f));
-            TraceResult tr = Api.Trace.Trace(start, NVec3.Zero, NVec3.Zero,
-                start + dir * throwDist, MoveFilter.WorldOnly, null);
-            if (tr.Fraction >= 1f)
+            Drop drop = DropFor(c.Index, start, dir, throwDist, now);
+            if (drop.Fraction >= 1f)
                 continue;   // nothing under it within throw distance — no shadow, which is correct over a pit
 
             // Fade with throw distance, the way a real penumbra washes out: a player mid-jump casts a
             // fainter, larger blob than one standing on the floor.
-            float travelled = throwDist * tr.Fraction;
+            float travelled = throwDist * drop.Fraction;
             float fade = 1f - Math.Clamp(travelled / throwDist, 0f, 1f);
             float alpha = darken * fade;
             if (alpha <= 0.01f)
                 continue;
 
-            MeshInstance3D quad = Acquire(used++);
-            PlaceOnSurface(quad, tr.EndPos, tr.PlaneNormal,
+            PlaceOnSurface(used++, drop.End, drop.Normal,
                 c.Radius * RadiusScale * sizeScale * (1f + (1f - fade) * 0.6f), alpha);
         }
 
         for (int i = used; i < _pool.Count; i++)
-            _pool[i].Visible = false;
+            SetSlotVisible(i, false);
+    }
+
+    // =================================================================================================
+    //  What does not change is not done again (perf 2026-11-19)
+    // =================================================================================================
+    // Most casters are pickups, and a pickup does not move: its blob was nevertheless traced against the map
+    // and its quad re-placed (a transform, an instance uniform and a visibility write, each a call into the
+    // engine) on every frame - 9% of the main thread's managed time in a sampled capture for a picture that
+    // had not changed. A drop is now traced once per (start, direction, distance) and re-checked a couple of
+    // times a second in case a door moved under it; a pool slot is written only when its value differs.
+
+    private struct Drop
+    {
+        public NVec3 Start, Dir, End, Normal;
+        public float ThrowDist, Fraction;
+        public long At;
+    }
+
+    private readonly Dictionary<int, Drop> _drops = new();
+    private static readonly long DropLifetime = System.Diagnostics.Stopwatch.Frequency / 2;
+
+    private Drop DropFor(int index, NVec3 start, NVec3 dir, float throwDist, long now)
+    {
+        if (_drops.TryGetValue(index, out Drop d) && d.Start == start && d.Dir == dir && d.ThrowDist == throwDist
+            && now - d.At < DropLifetime)
+            return d;
+        TraceResult tr = Api.Trace.Trace(start, NVec3.Zero, NVec3.Zero,
+            start + dir * throwDist, MoveFilter.WorldOnly, null);
+        // Spread the re-checks out: without the offset every pickup on the map would re-trace on one frame.
+        long jitter = (index & 15) * (DropLifetime / 16);
+        d = new Drop { Start = start, Dir = dir, ThrowDist = throwDist, Fraction = tr.Fraction, End = tr.EndPos,
+                       Normal = tr.PlaneNormal, At = now - jitter };
+        if (_drops.Count > 1024) _drops.Clear();   // entity numbers come and go; never grow without bound
+        _drops[index] = d;
+        return d;
+    }
+
+    private struct Slot
+    {
+        public Transform3D Transform;
+        public float Alpha;
+        public bool Visible, Placed;
+    }
+
+    private Slot[] _slots = new Slot[MaxShadows];
+
+    private void SetSlotVisible(int index, bool visible)
+    {
+        if (_slots[index].Visible == visible)
+            return;
+        _slots[index].Visible = visible;
+        _pool[index].Visible = visible;
     }
 
     // =================================================================================================
@@ -165,6 +219,7 @@ public sealed partial class FakeShadowRenderer : Node3D
                 continue;
             _casters.Add(new Caster
             {
+                Index = e.Index,
                 Origin = e.Origin + new NVec3(0f, 0f, e.Mins.Z),
                 Radius = MathF.Max(4f, MathF.Max(size.X, size.Y) * 0.5f),
                 Height = size.Z,
@@ -225,13 +280,17 @@ public sealed partial class FakeShadowRenderer : Node3D
             };
             AddChild(mi);
             _pool.Add(mi);
+            if (_pool.Count > _slots.Length)
+                Array.Resize(ref _slots, _pool.Count * 2);
+            _slots[_pool.Count - 1] = default;   // a new quad: hidden, nothing placed yet
         }
         return _pool[index];
     }
 
-    /// <summary>Lay the quad flat on the hit surface, sized and faded.</summary>
-    private static void PlaceOnSurface(MeshInstance3D quad, NVec3 hit, NVec3 normal, float radius, float alpha)
+    /// <summary>Lay pool quad <paramref name="index"/> flat on the hit surface, sized and faded.</summary>
+    private void PlaceOnSurface(int index, NVec3 hit, NVec3 normal, float radius, float alpha)
     {
+        MeshInstance3D quad = Acquire(index);
         Vector3 n = Coords.ToGodot(normal).Normalized();
         if (n.LengthSquared() < 0.5f)
             n = Vector3.Up;
@@ -241,10 +300,21 @@ public sealed partial class FakeShadowRenderer : Node3D
         Vector3 up = MathF.Abs(n.Dot(Vector3.Up)) > 0.99f ? Vector3.Forward : Vector3.Up;
         Vector3 x = up.Cross(n).Normalized();
         Vector3 y = n.Cross(x).Normalized();
-        quad.GlobalTransform = new Transform3D(new Basis(x, y, n).Scaled(new Vector3(radius, radius, 1f)), pos);
+        var transform = new Transform3D(new Basis(x, y, n).Scaled(new Vector3(radius, radius, 1f)), pos);
 
-        quad.SetInstanceShaderParameter(AlphaUniform, alpha);
-        quad.Visible = true;
+        ref Slot slot = ref _slots[index];
+        if (!slot.Placed || slot.Transform != transform)
+        {
+            slot.Transform = transform;
+            quad.GlobalTransform = transform;
+        }
+        if (!slot.Placed || slot.Alpha != alpha)
+        {
+            slot.Alpha = alpha;
+            quad.SetInstanceShaderParameter(AlphaUniform, alpha);
+        }
+        slot.Placed = true;
+        SetSlotVisible(index, true);
     }
 
     private QuadMesh SharedQuad() => _quad ??= new QuadMesh { Size = new Vector2(2f, 2f) };
@@ -306,9 +376,9 @@ void fragment() {
 
     private void HideAll()
     {
-        foreach (MeshInstance3D mi in _pool)
-            if (GodotObject.IsInstanceValid(mi))
-                mi.Visible = false;
+        for (int i = 0; i < _pool.Count; i++)
+            if (GodotObject.IsInstanceValid(_pool[i]))
+                SetSlotVisible(i, false);
     }
 
     private static float Cvar(string name, float fallback)

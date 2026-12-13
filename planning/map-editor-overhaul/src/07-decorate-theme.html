@@ -1,0 +1,97 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Decorate workspace: choose a theme, a variant, and how far it goes</title>
+<link rel="stylesheet" href="mock.css">
+<style>
+  .steps { position: absolute; top: 52px; left: 50%; transform: translateX(-50%); display: flex; align-items: center; height: 38px; padding: 0 6px; background: var(--panel); border: 1px solid var(--line); border-radius: 19px; white-space: nowrap; }
+  .steps .st { display: flex; align-items: center; gap: 7px; padding: 0 12px; height: 28px; border-radius: 14px; color: var(--dim); font-size: 12.5px; }
+  .steps .st i.n { width: 18px; height: 18px; border-radius: 50%; display: grid; place-items: center; font: 700 10px Xolonium; font-style: normal; background: rgb(147 166 192 / .2); color: var(--text); }
+  .steps .st.done i.n { background: var(--good); color: #06101c; } .steps .st.on { background: var(--accent-soft); color: #fff; outline: 1px solid var(--accent-line); font-weight: 700; } .steps .st.on i.n { background: var(--accent); }
+  .steps .ar { color: var(--faint); }
+  .cards { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  .card { position: relative; border: 1px solid var(--line); border-radius: 4px; overflow: hidden; background: #000 center / cover; aspect-ratio: 16 / 9; }
+  .card.on { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent); }
+  .card .nm { position: absolute; left: 0; right: 0; bottom: 0; display: flex; align-items: center; gap: 6px; padding: 14px 7px 4px; font-size: 12px; background: linear-gradient(transparent, rgb(3 6 13 / .92)); }
+  .card .nm small { margin-left: auto; color: var(--dim); font-size: 10.5px; }
+  .card .tick { position: absolute; right: 5px; top: 5px; width: 18px; height: 18px; border-radius: 50%; background: var(--accent); display: grid; place-items: center; color: #fff; }
+  .vars { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
+  .vars .card .nm { padding: 10px 5px 3px; font-size: 11px; }
+  .keep { display: grid; grid-template-columns: 1fr 1fr; gap: 6px 10px; }
+</style>
+<body>
+<div class="screen" style="background-image:url(../renders/fly-gothic.jpg)">
+  <div data-top="decorate"></div>
+  <div class="steps">
+    <div class="st done"><i class="n">✓</i>Understand the map</div><span class="ar">›</span>
+    <div class="st on"><i class="n">2</i>Choose a style</div><span class="ar">›</span>
+    <div class="st"><i class="n">3</i>Refine</div><span class="ar">›</span>
+    <div class="st"><i class="n">4</i>Finish &amp; play</div>
+  </div>
+
+  <!-- themes -->
+  <div class="panel pad" style="left:10px;top:104px;width:356px;bottom:40px">
+    <h3><i data-ic="wand" class="sm"></i>Style<span class="right dim">18 installed</span></h3>
+    <div class="search"><i data-ic="search" class="sm"></i>Search styles — “church”, “lava”, “clean”…</div>
+    <div class="row" style="gap:5px;margin:8px 0;flex-wrap:wrap">
+      <span class="chip on" style="height:22px;font-size:11.5px">All</span><span class="chip" style="height:22px;font-size:11.5px">Sci-fi</span><span class="chip" style="height:22px;font-size:11.5px">Stone &amp; gothic</span><span class="chip" style="height:22px;font-size:11.5px">Industrial</span><span class="chip" style="height:22px;font-size:11.5px">Outdoor</span>
+    </div>
+    <div class="cards" id="cards"></div>
+    <div class="row dim" style="font-size:11.5px;margin-top:10px"><i data-ic="plus" class="sm"></i>Get more styles, or make your own from this one</div>
+  </div>
+
+  <!-- the chosen theme -->
+  <div class="panel pad" style="right:10px;top:104px;width:330px;bottom:40px">
+    <h3><i data-ic="layers" class="sm"></i>Cathedral<span class="right dim">whole map ▾</span></h3>
+    <div class="dim" style="font-size:11px;margin-bottom:5px">Variant</div>
+    <div class="vars">
+      <div class="card on" style="background-image:url(../renders/card-gothic-sanctified.jpg)"><div class="nm">Sanctified</div></div>
+      <div class="card" style="background-image:url(../renders/card-gothic-ruined.jpg)"><div class="nm">Ruined</div></div>
+      <div class="card" style="background-image:url(../renders/card-gothic-crypt.jpg)"><div class="nm">Crypt</div></div>
+    </div>
+    <div class="row" style="margin:12px 0 5px"><span class="dim" style="font-size:11px">Same style, different roll</span><span class="right btn sm"><i data-ic="dice" class="sm"></i>Shuffle <span class="kbd sm">R</span></span></div>
+    <div class="vars">
+      <div class="card on" style="background-image:url(../renders/card-gothic-sanctified.jpg)"><div class="nm">#1</div></div>
+      <div class="card" style="background-image:url(../renders/seed-gothic-2.jpg)"><div class="nm">#2</div></div>
+      <div class="card" style="background-image:url(../renders/seed-gothic-3.jpg)"><div class="nm">#3</div></div>
+    </div>
+    <div class="sep" style="margin:12px 0"></div>
+    <div class="col" style="gap:11px">
+      <div class="slider"><span>Detail</span><div class="t"><i style="width:62%"></i><b style="left:62%"></b></div><span class="v">62</span></div>
+      <div class="slider"><span>Wear &amp; age</span><div class="t"><i style="width:35%"></i><b style="left:35%"></b></div><span class="v">35</span></div>
+      <div class="slider"><span>Clutter</span><div class="t"><i style="width:20%"></i><b style="left:20%"></b></div><span class="v">20</span></div>
+      <div class="slider"><span>Greenery</span><div class="t"><i style="width:8%"></i><b style="left:8%"></b></div><span class="v">8</span></div>
+      <div class="slider"><span>Light warmth</span><div class="t" style="background:linear-gradient(90deg,#6db4f2,#fff 50%,#ffb060)"><b style="left:74%"></b></div><span class="v">warm</span></div>
+      <div class="slider"><span>Brightness</span><div class="t"><i style="width:55%"></i><b style="left:55%"></b></div><span class="v">55</span></div>
+    </div>
+    <div class="sep" style="margin:12px 0"></div>
+    <div class="dim" style="font-size:11px;margin-bottom:6px">Keep from my map as it is</div>
+    <div class="keep">
+      <span class="chk on"><i></i>Shape &amp; collision</span><span class="chk on"><i></i>Items &amp; jump pads</span>
+      <span class="chk"><i></i>My textures</span><span class="chk"><i></i>My lights</span>
+    </div>
+    <div class="row good" style="font-size:11.5px;margin-top:10px"><i data-ic="lock" class="sm"></i>Decoration never changes where players can walk or shoot.</div>
+    <div class="sep" style="margin:12px 0"></div>
+    <div class="row"><span class="btn primary grow">Looks right — refine <i data-ic="chev" class="sm"></i></span><span class="btn"><i data-ic="save" class="sm"></i>Preset</span></div>
+  </div>
+
+  <div class="toast" style="top:100px;border-left-color:var(--info)"><i data-ic="clock" class="sm"></i><span>Preview lighting <b>ready</b> <span class="dim">· final quality in 14 s, keep working</span></span>
+    <span style="width:90px;height:5px;border-radius:3px;background:rgb(147 166 192 / .25);position:relative"><i style="position:absolute;left:0;top:0;bottom:0;width:62%;border-radius:3px;background:var(--info)"></i></span></div>
+
+  <div id="hints"></div>
+  <div id="status"></div>
+</div>
+<script src="vx-scene.js"></script><script src="mock.js"></script>
+<script>
+const { kbd, mouse } = MOCK;
+const T = [['card-dev', 'None (greybox)', ''], ['card-tech-installation', 'Installation', '3'], ['card-gothic-sanctified', 'Cathedral', '3', 1], ['card-hell-brimstone', 'Infernal', '3'],
+  ['card-steam-brassworks', 'Brassworks', '3'], ['card-egypt-base', 'Sun temple', '2'], ['card-ice-base', 'Frozen keep', '2'], ['card-hive-base', 'Hive', '2'],
+  ['card-castle-base', 'Stone keep', '3'], ['card-tech-neon', 'Neon district', '2']];
+document.getElementById('cards').innerHTML = T.map(([f, n, v, on]) => `<div class="card ${on ? 'on' : ''}" style="background-image:url(../renders/${f}.jpg)">${on ? `<div class="tick">${MOCK.ic('ok', 'sm')}</div>` : ''}<div class="nm">${n}${v ? `<small>${v} variants</small>` : ''}</div></div>`).join('');
+document.getElementById('hints').outerHTML = MOCK.hints([
+  [kbd('C') + ' hold', 'see the original'], [kbd('R'), 'shuffle'], [mouse('w') + ' on a card', 'flip through variants'], [mouse('l') + ' on the map', 'refine that thing'], [kbd('Tab'), 'fly around'],
+]);
+document.getElementById('status').outerHTML = MOCK.status([
+  ['wand', 'Style', 'Cathedral · Sanctified · roll #1'], ['layers', '', '3 rooms · 172 pieces added · 6 lights'], ['sun', 'Light', 'preview'], ['bolt', 'Cost', '+0.4 ms a frame · fine'],
+], [['undo', 'Undo', 'Change style', 'Ctrl Z'], ['save', '', 'Saved 1 min ago', 'Ctrl S']]);
+MOCK.fillIn();
+</script>

@@ -242,6 +242,34 @@ public sealed class LegacyCanvas : ILegacyDraw
     {
         if (string.IsNullOrEmpty(text)) return 0;
         if (text.Length > LegacyDrawList.MaxTextLength) text = text[..LegacyDrawList.MaxTextLength];
+
+        // (perf 2026-11-19) The answers really are kept now. Only the innermost step was (the raster width
+        // of one stretch at one glyph size): every call still resolved the font slot, built the layout,
+        // stripped the colour codes into a new string and walked the stretches through an iterator - about
+        // a microsecond, sixty-odd times a frame, for the same strings as the frame before. The whole
+        // answer is a function of the arguments and of what WidthsEpoch gathers, so it is remembered
+        // against both: a change of window, console size, font or text cvar empties the table.
+        WidthsEpoch epoch = new(_generation, Atlas.Generation, FontKerning, FontSizeSnapping, PixelWidth, PixelHeight, ConWidth, ConHeight);
+        if (epoch != _widthsEpoch)
+        {
+            _widthsEpoch = epoch;
+            _widths.Clear();
+        }
+        WidthKey key = new(text, ignoreColorCodes, scale.X, scale.Y, font, fontScale.X, fontScale.Y);
+        if (_widths.TryGetValue(key, out float known)) return known;
+        float width = MeasureStringWidth(text, ignoreColorCodes, scale, font, fontScale);
+        if (_widths.Count >= MaxMeasuredStrings) _widths.Clear();
+        _widths[key] = width;
+        return width;
+    }
+
+    private readonly record struct WidthKey(string Text, bool IgnoreColorCodes, float Width, float Height, int Font, float FontScaleX, float FontScaleY);
+    private readonly record struct WidthsEpoch(int Fonts, int Atlas, bool Kerning, float Snapping, float PixelWidth, float PixelHeight, float ConWidth, float ConHeight);
+    private readonly Dictionary<WidthKey, float> _widths = new();
+    private WidthsEpoch _widthsEpoch;
+
+    private float MeasureStringWidth(string text, bool ignoreColorCodes, QcVector scale, int font, QcVector fontScale)
+    {
         // "if (!h) h = w": a cell with no height is square.
         LegacyTextLayout layout = Layout(scale.X, scale.Y != 0 ? scale.Y : scale.X, fontScale.X, fontScale.Y, font, out _);
         if (layout.ScaleX == 0) return 0;

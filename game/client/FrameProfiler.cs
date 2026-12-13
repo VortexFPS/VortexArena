@@ -137,7 +137,10 @@ public partial class FrameProfiler : CanvasLayer
           // so this line is then a WORKER's time - ticks of about 2 ms at 60 Hz, more with many bots - plus,
           // on the main thread, draining what the server queued (console lines, level changes). With
           // legacy_server_thread 0 the whole server frame is main-thread time under this name.
-          "legacy-server" };
+          "legacy-server",
+          // The unattended-run frame counter (BenchCounter): one timestamp and one array store a frame, and
+          // only present on a --quit-after-seconds run.
+          "bench" };
           // NOTE (2026-07-31): there is deliberately no "menu.warm" entry. MenuAssetWarmer briefly had one while
           // it still drained work on the main thread; it now owns none (everything runs on the streamer lane, so
           // its whole main-thread cost is the drain already counted as stream.build) and has no _Process at all.
@@ -297,6 +300,10 @@ public partial class FrameProfiler : CanvasLayer
     private PhaseWatchdog? _watchdog;
 
     private FrameProfilerGraph _view = null!;
+    /// <summary>How often the overlay repaints. The collector still records every frame.</summary>
+    private const int OverlayRedrawHz = 10;
+    private Vector2 _overlaySize;
+    private long _overlayDrawnAt;
     private bool _expanded;   // Ctrl+F11 toggle: expanded overlay (top scopes + tree)
 
     public override void _Ready()
@@ -581,12 +588,28 @@ public partial class FrameProfiler : CanvasLayer
             ArmCensusSweep();   // next window's census completes within ~a second, printed at the NEXT emit
         }
 
-        bool show = true;
-        if (_view.Visible != show)
-            _view.Visible = show;
-        _view.CustomMinimumSize = new Vector2(GraphWidth, _expanded ? GraphHeight + 70f + ExpandedExtraHeight : GraphHeight + 70f);
-        _view.Size = _view.CustomMinimumSize;
-        _view.QueueRedraw();
+        if (!_view.Visible)
+            _view.Visible = true;
+        // The overlay is an INSTRUMENT, so it must not be a cost centre of the frames it reports. Redrawing it
+        // every frame was: a sampled release capture (catharsis, 6 bots, 2026-11-19) put a third of the main
+        // thread's wall time inside DrawInto - ~250 canvas commands plus a text layout a frame, re-submitted at
+        // 300+ fps for a graph nobody can read faster than a few times a second. It now repaints at
+        // OverlayRedrawHz, and at once when its size changes (F11), so every capture taken with the profiler
+        // on stops paying for its own picture. The numbers it shows are the same ones, a few frames older.
+        var wantSize = new Vector2(GraphWidth, _expanded ? GraphHeight + 70f + ExpandedExtraHeight : GraphHeight + 70f);
+        long nowTicks = System.Diagnostics.Stopwatch.GetTimestamp();
+        bool resized = wantSize != _overlaySize;
+        if (resized)
+        {
+            _overlaySize = wantSize;
+            _view.CustomMinimumSize = wantSize;
+            _view.Size = wantSize;
+        }
+        if (resized || nowTicks - _overlayDrawnAt >= System.Diagnostics.Stopwatch.Frequency / OverlayRedrawHz)
+        {
+            _overlayDrawnAt = nowTicks;
+            _view.QueueRedraw();
+        }
 
         Prof.MarkCollectorEnd();   // open the post-process window: the fence measures it, the watchdog labels it
     }
@@ -1486,11 +1509,21 @@ public partial class FrameProfiler : CanvasLayer
         }
     }
 
+    // The display's refresh rate, asked for once a second rather than on every use. The query is not a field
+    // read: on X11 it is a round trip to the display server (measured at 12.6% of the main thread's wall time
+    // when the overlay asked every frame), and no monitor changes its mode faster than this notices.
+    private static double _budgetMs;
+    private static long _budgetReadAt;
+
     private static double BudgetMs()
     {
+        long now = System.Diagnostics.Stopwatch.GetTimestamp();
+        if (_budgetMs > 0.0 && now - _budgetReadAt < System.Diagnostics.Stopwatch.Frequency)
+            return _budgetMs;
         double hz = DisplayServer.ScreenGetRefreshRate();
-        if (hz <= 1.0) hz = 60.0;
-        return 1000.0 / hz;
+        if (!(hz > 1.0)) hz = 60.0;   // also catches NaN (a display server that reports no rate, e.g. Xvfb)
+        _budgetReadAt = now;
+        return _budgetMs = 1000.0 / hz;
     }
 
     // ---- cvars -----------------------------------------------------------------------------------------------

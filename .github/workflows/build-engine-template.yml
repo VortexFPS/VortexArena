@@ -97,8 +97,10 @@ jobs:
             template_bin: bin/godot.windows.template_release.x86_64.mono.exe
             extra_flags: "arch=x86_64 d3d12=no"
             assemblies_platform: windows
+          # Godot 4.6.3's bundled Embree failed to link its AVX2 symbols
+          # on ubuntu-26.04 (run 49064018511). Keep the 24.04 toolchain.
           - leg: linux
-            runs-on: ubuntu-latest
+            runs-on: ubuntu-24.04
             godot_platform: linuxbsd
             editor_bin: ./bin/godot.linuxbsd.editor.x86_64.mono
             template_bin: bin/godot.linuxbsd.template_release.x86_64.mono
@@ -176,8 +178,8 @@ jobs:
         uses: actions/cache@v4
         with:
           path: .scons-cache
-          key: scons-${{ inputs.godot_tag }}-${{ hashFiles('arena/tools/engine-patches/*.patch') }}
-          restore-keys: scons-${{ inputs.godot_tag }}-
+          key: scons-${{ matrix.runs-on }}-${{ inputs.godot_tag }}-${{ hashFiles('arena/tools/engine-patches/*.patch') }}
+          restore-keys: scons-${{ matrix.runs-on }}-${{ inputs.godot_tag }}-
 
       # Resolve -j ONCE and assert it is a number before anything expensive starts.
       #

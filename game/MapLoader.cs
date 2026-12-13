@@ -490,7 +490,10 @@ public static class MapLoader
         if (def is not null)
             return def.Dp.Camera; // authoritative: dpcamera == a portal window; rims/backdrops stay normal faces
         string n = name.ToLowerInvariant();
-        return n.Contains("/portals/") || n.StartsWith("portals/", StringComparison.Ordinal)
+        // A single downloaded map can lack the shared pack containing dp_camera.
+        // Match only the window, never its coplanar edge art or backdrop.
+        return n.EndsWith("/effects_warpzone/wavy", StringComparison.Ordinal)
+            || n.Contains("/portals/") || n.StartsWith("portals/", StringComparison.Ordinal)
             || n.Contains("portals_") || n.Contains("mirror");
     }
 

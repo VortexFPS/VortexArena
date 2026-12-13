@@ -2107,11 +2107,7 @@ public sealed partial class NetGame : Node3D
         e.Mins = HullMins;
         e.Maxs = HullMaxs;
         e.ViewOfs = new NVec3(0f, 0f, EyeHeight);
-        // Fresh carrier = fresh input-sequence space (seqs restart per connection): reset the seq-keyed
-        // predicted-warp pulse or a stale high seq from the previous match would gate it shut forever.
-        VortexArena.Engine.Simulation.TriggerTouch.PredictionSeq = 0;
-        VortexArena.Engine.Simulation.TriggerTouch.LastPredictedWarpSeq = 0;
-        _consumedWarpSeq = 0;
+        _viewFrame = default;
         return e;
         }
         finally
@@ -4600,11 +4596,6 @@ public sealed partial class NetGame : Node3D
         // client visuals in lockstep instead of leaving them running on wall clock.
         VortexArena.Game.Client.ClientRenderTime.Scale = slowmo;
 
-        // Arm the predicted-warpzone budget: ONE predicted crossing per render frame, across every reconcile
-        // replay chain this frame runs (see TriggerTouch.PredictedWarpBudget — kills the replay round-trip
-        // through both paired zones that stamped a bogus entry-facing view snap).
-        VortexArena.Engine.Simulation.TriggerTouch.PredictedWarpBudget = 1;
-
         // Drive the listen server (if any) by real elapsed time — it runs its fixed ticks, pulls each client's
         // queued input, simulates, and broadcasts snapshots.
         // S5: when threaded, the dedicated worker (XG-ServerSim) owns ServerNet.Tick — the main thread must NOT
@@ -5067,6 +5058,7 @@ public sealed partial class NetGame : Node3D
 
 
             // Apply the forced facing before the next input sample can send an old view back to the server.
+            ApplyWarpFrame();
             NVec3? fixAngle = _client.ConsumeFixAngle();
             if (LocalServerPlayer is { FixAngle: true } fixSelf)
             {
@@ -5075,17 +5067,7 @@ public sealed partial class NetGame : Node3D
             }
             if (fixAngle is { } fa)
             {
-                // Warpzone/teleporter crossings are usually snapped FIRST by the predictor
-                // (ConsumePredictedFixAngle) — the server's stamp for the SAME crossing lands here 1-3 frames
-                // later (its tick runs behind the replay). Re-applying it would throw away every mouse delta
-                // in between (a "view fights me" snap-back on each crossing), so recognise it — same facing,
-                // recent — and only clear the flag. Spawn snaps and unpredicted (multi-dest) teleports, which
-                // the predictor never saw, still apply. Base sidesteps this by NOT using fixangle for player
-                // warpzone crossings at all (server.qc:150-170 networks the transform; the client rotates its
-                // own view ONCE) — this is the listen-host equivalent of that single-apply.
-                // The AUTHORITATIVE stamp drives warpzone view snaps (the predicted apply is disabled on the
-                // listen host — see the wz_predict_apply block above). Skip only when a predicted path (the
-                // teleporter snap) already applied this same facing recently — the round-3 known-good rule.
+                // A predicted ordinary teleporter may already have applied this absolute facing.
                 float yawDiff = Mathf.Abs(Mathf.RadToDeg(Mathf.AngleDifference(
                     Mathf.DegToRad(fa.Y), Mathf.DegToRad(_lastPredictedFixAngles.Y))));
                 bool predictedSame = Time.GetTicksMsec() * 0.001f - _lastPredictedFixTime < 1f
@@ -5097,8 +5079,6 @@ public sealed partial class NetGame : Node3D
                     _viewAngles.Y = fa.Y;
                     _viewAngles.Z = 0f;
                     _lastFixApplyTime = Time.GetTicksMsec() * 0.001f; // arm the predicted replay-echo discard window
-                    // Re-seed the view-model sway to the new facing (warpzone crossings now snap ONLY through
-                    // this authoritative path — the predicted warp no longer stamps a view snap).
                     if (_viewModel is not null && GodotObject.IsInstanceValid(_viewModel))
                         _viewModel.NotifyTeleported();
                 }
@@ -5362,16 +5342,39 @@ public sealed partial class NetGame : Node3D
         // per frame; finish + quit when the scripted input is exhausted. Inert unless --camera-trace was passed.
         if (CameraTrace.Active && _cameraReady && _carrier is not null && _client is { Health: > 0 } && !IsLocalObserving)
         {
-            CameraTrace.RecordFrame(
-                time: _renderClock, dt: dt,
-                physicsOrigin: _client.PredictedOrigin,
-                viewOriginGodot: _camera.GlobalPosition,
-                velocity: _client.PredictedVelocity,
-                onGround: _client.PredictedOnGround,
-                viewOfsZ: _carrier.ViewOfs.Z,
-                reconcileError: _client.LastReconcileError);
-            if (CameraTrace.Done)
-                CameraTrace.Finish(GetTree());
+            bool waitingRemoteStart = _server is null && CameraTrace.StartOrigin is not null;
+            if (!waitingRemoteStart)
+            {
+                CameraTrace.RemoteSample[]? remotes = null;
+                if (CameraTrace.RecordRemotes)
+                {
+                    var remList = new List<CameraTrace.RemoteSample>();
+                    foreach (int id in _client.RemoteIds)
+                    {
+                        if (!_client.TryGetRemoteState(id, out NetEntityState st) || st.Kind != NetEntityKind.Player)
+                            continue;
+                        if (!_client.SampleRemote(id, _renderClock, out NVec3 rOrg, out NVec3 rAng))
+                        {
+                            rOrg = st.Origin;
+                            rAng = st.Angles;
+                        }
+                        remList.Add(new CameraTrace.RemoteSample(id, rOrg, rAng));
+                    }
+                    remotes = remList.ToArray();
+                }
+                CameraTrace.RecordFrame(
+                    time: _renderClock, dt: dt,
+                    physicsOrigin: _client.PredictedOrigin,
+                    viewOriginGodot: _camera.GlobalPosition,
+                    velocity: _client.PredictedVelocity,
+                    onGround: _client.PredictedOnGround,
+                    viewOfsZ: _carrier.ViewOfs.Z,
+                    reconcileError: _client.LastReconcileError,
+                    viewForward: Coords.ToQuake(-_camera.GlobalBasis.Z),
+                    remotes: remotes);
+                if (CameraTrace.Done)
+                    CameraTrace.Finish(GetTree());
+            }
         }
 
         // Dev capture (--fx-demo): burst the configured effect from the predicted eye along the aim. Inert (a
@@ -12334,38 +12337,7 @@ public sealed partial class NetGame : Node3D
     /// </summary>
     private void ConsumePredictedFixAngle()
     {
-        // PREDICTED WARPZONE CROSSING (the seq-keyed one-shot pulse — see TriggerTouch.LastPredictedWarpSeq):
-        // apply the view rotation IMMEDIATELY and RELATIVELY — `view = T(view)`, Base's
-        // `setproperty(VF_CL_VIEWANGLES, WarpZone_TransformVAngles(this, getpropertyvec(VF_CL_VIEWANGLES)))`
-        // (lib/warpzone/client.qc:141) — and rotate the pending input ring (DP CL_RotateMoves, builtin #638)
-        // so post-warp reconcile replays use post-warp view angles.
-        //
-        // DISABLED BY DEFAULT (wz_predict_apply 0): on the LISTEN HOST this proved counterproductive — the
-        // server's sim runs a tick behind the predictor, so the crossing tick's input reaches it carrying the
-        // ALREADY-ROTATED view (session-11 trace: every server crossing's entry angles == the post-apply view),
-        // double-rotating the server state and fighting the reconcile — worse than the 1-2 frame authoritative
-        // latency it was meant to hide. The infrastructure stays for the REMOTE-client path (where Base's
-        // CL_RotateMoves actually lives) behind the cvar for future work.
-        if (_carrier is not null
-            && MenuState.Cvars.GetFloat("wz_predict_apply") != 0f
-            && VortexArena.Engine.Simulation.TriggerTouch.LastPredictedWarpSeq > _consumedWarpSeq)
-        {
-            _consumedWarpSeq = VortexArena.Engine.Simulation.TriggerTouch.LastPredictedWarpSeq;
-            Common.Gameplay.WarpzoneTransform wt = VortexArena.Engine.Simulation.TriggerTouch.LastPredictedWarpTransform;
-            _viewAngles = wt.TransformAngles(_viewAngles);
-            _viewAngles.X = Mathf.Clamp(_viewAngles.X, _pitchMinCv, _pitchMaxCv);
-            _client.RotatePendingMoves(a => wt.TransformAngles(a));
-            float nowW = Time.GetTicksMsec() * 0.001f;
-            // Arm the same guards the (now mostly redundant) fixangle paths use: the server's authoritative
-            // stamp for this crossing recognises the applied facing and skips; late replay echoes discard.
-            _lastPredictedFixAngles = _viewAngles;
-            _lastPredictedFixTime = nowW;
-            _lastFixApplyTime = nowW;
-            if (MenuState.Cvars.GetFloat("sv_warpzone_trace") != 0f)
-                GD.Print($"[wzview] predicted warp apply -> {_viewAngles} (ring rotated)");
-            if (_viewModel is not null && GodotObject.IsInstanceValid(_viewModel))
-                _viewModel.NotifyTeleported();
-        }
+        ApplyWarpFrame();
 
         if (_carrier is not null && _carrier.FixAngle)
         {
@@ -12399,7 +12371,7 @@ public sealed partial class NetGame : Node3D
                 GD.Print($"[wzview] predicted snap -> {_viewAngles}");
             // Tell the view-model we teleported so its lean sway re-seeds to the destination facing instead of
             // snapping the gun across the screen (Base csqcmodel_teleported guard in viewmodel_animate). The
-            // fixangle edge is exactly the predicted single-dest teleporter / warpzone view-snap.
+            // fixangle edge is exactly the predicted single-destination teleporter view change.
             if (_viewModel is not null && GodotObject.IsInstanceValid(_viewModel))
                 _viewModel.NotifyTeleported();
         }
@@ -12413,12 +12385,23 @@ public sealed partial class NetGame : Node3D
     // The last APPLIED fixangle of either kind (wall-clock seconds) — the replay-echo discard window's anchor.
     private float _lastFixApplyTime = -1f;
 
-    // One-shot consumption cursor for the carrier's LastTeleportTime pulse (the predicted-warpzone teleport
-    // signal the view smoothing snaps on — see the faithfulSmoothing block).
+    // Ordinary teleporter smoothing pulse.
     private float _lastSmoothedTeleportTime = -1f;
 
-    // One-shot consumption cursor for the predicted-warp view pulse (TriggerTouch.LastPredictedWarpSeq).
-    private uint _consumedWarpSeq;
+    private WarpFrame _viewFrame;
+
+    private void ApplyWarpFrame()
+    {
+        var current = _client.ViewFrame;
+        if (current == _viewFrame) return;
+        _viewAngles = current.ConvertFrom(_viewFrame, _viewAngles);
+        _viewAngles.X = Mathf.Clamp(_viewAngles.X, _pitchMinCv, _pitchMaxCv);
+        _viewFrame = current;
+        _client.ResetSmoothing();
+        _faithfulSmoothing.CrossWarp();
+        if (_viewModel is not null && GodotObject.IsInstanceValid(_viewModel))
+            _viewModel.NotifyTeleported();
+    }
 
     /// <summary>
     /// Per-render-frame local fire prediction + feedback, decoupled from the 1/72 s input cadence. With
@@ -12827,17 +12810,42 @@ public sealed partial class NetGame : Node3D
         // Camera-trace (apparatus A2): once spawned, feed the deterministic scripted input instead of the live
         // keyboard/mouse, and slave the view angles to it so the captured camera is reproducible. Inert unless
         // --camera-trace was passed; falls through to real input once the script is exhausted.
-        if (CameraTrace.Active && _cameraReady && _carrier is not null && _client is { Health: > 0 } && !IsLocalObserving
-            && CameraTrace.TryNextInput(out CameraTrace.InputSpec spec))
+        if (CameraTrace.Active && _cameraReady && _carrier is not null && _client is { Health: > 0 } && !IsLocalObserving)
         {
-            _viewAngles = spec.ViewAngles;
-            return new InputCommand
+            if (_server is null && CameraTrace.NeedsRemoteStartSync(_renderClock, _client.PredictedOrigin, out bool sendSetpos))
             {
-                ViewAngles = spec.ViewAngles,
-                Forward = spec.Forward, Side = spec.Side, Up = spec.Up,
-                Buttons = spec.Buttons, Impulse = 0,
-                DeltaTime = _inputDeltaTime,
-            };
+                if (sendSetpos && CameraTrace.StartOrigin is { } target)
+                {
+                    var inv = System.Globalization.CultureInfo.InvariantCulture;
+                    _client.SendStringCommand($"setpos {target.X.ToString("R", inv)} {target.Y.ToString("R", inv)} {target.Z.ToString("R", inv)}");
+                }
+                _viewAngles = CameraTrace.PeekFirstInput().ViewAngles;
+                return new InputCommand
+                {
+                    ViewAngles = _viewAngles,
+                    DeltaTime = _inputDeltaTime,
+                };
+            }
+            if (CameraTrace.TryNextInput(out CameraTrace.InputSpec spec))
+            {
+                if (CameraTrace.StartOrigin is { } start && LocalServerPlayer is { } player && _server is not null)
+                {
+                    CameraTrace.StartOrigin = null;
+                    _server.RunOnSimThread(() =>
+                    {
+                        _serverWorld!.Services.Entities.SetOrigin(player, start);
+                        player.Velocity = default;
+                    });
+                }
+                _viewAngles = CameraTrace.SampleAim(_viewAngles, spec);
+                return new InputCommand
+                {
+                    ViewAngles = _viewAngles,
+                    Forward = spec.Forward, Side = spec.Side, Up = spec.Up,
+                    Buttons = spec.Buttons, Impulse = 0,
+                    DeltaTime = _inputDeltaTime,
+                };
+            }
         }
 
         // Re-capture on click if the cursor came free (e.g. after alt-tab); never while the tree is paused (the
@@ -13167,11 +13175,7 @@ public sealed partial class NetGame : Node3D
             _faithfulSmoothing.SmoothViewHeight = CvarOr(cv, "cl_smoothviewheight", 0.05f);
             _faithfulSmoothing.StepHeight = CvarOr(cv, "sv_stepheight", 31f);
             bool onground = _carrier?.OnGround ?? true;
-            // A teleport this tick snaps the glide instead of smoothing the cross-map jump — QC csqcmodel_teleported
-            // does the same. Two signals: the carrier .fixangle (predicted trigger_teleport pass) and the
-            // LastTeleportTime pulse (the predicted WARPZONE crossing, which deliberately does not stamp fixangle
-            // — see PredictWarpzonesAmbient; without this pulse the stair smoother glides the height difference
-            // between the paired windows and every crossing reads as a dip/step).
+            // ApplyWarpFrame resets the smoother directly for map crossings.
             bool teleported = _carrier?.FixAngle ?? false;
             if (_carrier is not null && _carrier.LastTeleportTime != _lastSmoothedTeleportTime)
             {
@@ -14185,6 +14189,8 @@ public sealed partial class NetGame : Node3D
             {
                 BspSurfaceBuilder.BuildAndAttach(bsp, clientServices.ModelsImpl);
                 _view.MapWarpzones = BspWarpzoneViews.StaticZones(bsp, context, clientServices.Surfaces);
+                if (_movementStep is not null) _movementStep.MapWarpzones = _view.MapWarpzones;
+                _render.MapWarpzones = _view.MapWarpzones;
             }
 
             WarpzoneCamera.Pose? MonitorPose(int model)

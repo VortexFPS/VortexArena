@@ -1,5 +1,6 @@
 using System.Numerics;
 using VortexArena.Common.Framework;
+using VortexArena.Common.Gameplay;
 using VortexArena.Common.Services;
 using VortexArena.Engine.Collision;
 
@@ -14,6 +15,7 @@ namespace VortexArena.Engine.Simulation;
 public sealed class PhysicsContext
 {
     public ITraceService Trace { get; }
+    public WarpzoneManager? Warpzones { get; set; }
 
     /// <summary>Relink an entity into the broadphase + recompute AbsMin/AbsMax (DP SV_LinkEdict).</summary>
     public Action<Entity> LinkEdict { get; }
@@ -160,6 +162,26 @@ public sealed class PhysicsContext
             }
         }
 
+        // A thin trigger can be completely behind the missile by the end of one tick.
+        // Sweep only to the first solid, then trace the unspent displacement in exit space.
+        var zones = Warpzones ?? (Trace as TraceService)?.Warpzones;
+        if (doTouch && zones is { Zones.Count: > 0 }
+            && ent.MoveType is MoveType.FlyMissile or MoveType.BounceMissile or MoveType.Bounce
+                or MoveType.Toss or MoveType.Fly or MoveType.FlyWorldOnly)
+        {
+            for (int depth = 0; depth < WarpzoneTrace.MaxZoneDepth; depth++)
+            {
+                var zone = WarpzoneTrace.FindCrossedZone(zones, start, trace.EndPos, null, out var hit, mapMovement: true);
+                if (zone is null) break;
+                var t = zone.Transform;
+                ent.Origin = hit;
+                if (!zones.CrossMapPlane(ent, zone) || ent.IsFreed) return false;
+                start = ent.Origin;
+                end = t.TransformOrigin(end);
+                trace = Trace.Trace(start, ent.Mins, ent.Maxs, end, type, ent);
+            }
+        }
+
         ent.Origin = trace.EndPos;
         ent.OldOrigin = trace.EndPos;
         LinkEdict(ent);
@@ -168,6 +190,7 @@ public sealed class PhysicsContext
         {
             // SV_LinkEdict_TouchAreaGrid — fire SOLID_TRIGGER .touch for every trigger the entity now overlaps.
             TouchAreaGrid(ent);
+            if (ent.IsFreed || ent.Origin != trace.EndPos) return false;
 
             // The blocking impact (the solid we actually hit), DP order. SV_Impact runs against whatever the sweep
             // hit — another entity (trace.Ent) OR the world brush itself. The port's traces report a null trace.Ent

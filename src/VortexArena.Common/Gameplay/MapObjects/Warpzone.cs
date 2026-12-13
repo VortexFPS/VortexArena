@@ -68,19 +68,22 @@ public readonly struct WarpzoneTransform
     /// NORMALIZE. The trailing <see cref="QMath.AnglesTransformNormalize"/> is essential — Base ends
     /// WarpZone_TransformVAngles with AnglesTransform_Normalize, and the view consumer clamps pitch to [−89, 89];
     /// without normalization a <see cref="QMath.FixedVecToAngles"/> result for an exit facing even slightly DOWN is
-    /// pitch ≈ −355, which clamps to −89 → the view snaps STRAIGHT UP (the warpzone exit-angle bug). Roll is not
-    /// modeled here (forward-only); a roll-imparting / tilted plane pair is a separate follow-up.
+    /// pitch ≈ −355, which clamps to −89 → the view snaps STRAIGHT UP (the warpzone exit-angle bug). Rotate up too so tilted windows preserve roll.
     /// </summary>
     public Vector3 TransformAngles(Vector3 angles)
     {
-        QMath.AngleVectors(angles, out Vector3 fwd, out _, out _);
-        return QMath.AnglesTransformNormalize(QMath.FixedVecToAngles(Rotate(fwd)), minimizeRoll: false);
+        QMath.AngleVectors(angles, out var fwd, out _, out var up);
+        return QMath.AnglesTransformNormalize(QMath.FixedVecToAngles2(Rotate(fwd), Rotate(up)));
     }
 
-    /// <summary>The inverse transform (the OUT→IN direction), for tracing/queries the other way.</summary>
-    public WarpzoneTransform Inverse() => new(_outOrigin, AnglesOf(_outFwd, _outUp), _inOrigin, AnglesOf(_inFwd, _inUp));
+    private WarpzoneTransform(in WarpzoneTransform t)
+    {
+        (_inOrigin, _inFwd, _inRight, _inUp) = (t._outOrigin, t._outFwd, t._outRight, t._outUp);
+        (_outOrigin, _outFwd, _outRight, _outUp) = (t._inOrigin, t._inFwd, t._inRight, t._inUp);
+        Valid = t.Valid;
+    }
 
-    private static Vector3 AnglesOf(Vector3 fwd, Vector3 up) => QMath.FixedVecToAngles(fwd); // roll from up not modeled
+    public WarpzoneTransform Inverse() => new(this);
 
     /// <summary>
     /// [T45] Decompose this transform into its affine form <c>p → R·p + shift</c> for the trace/radius
@@ -240,9 +243,10 @@ public sealed class WarpzoneManager
     /// QC <c>.warpzone_teleport_finishtime</c> — the per-entity same-frame re-teleport guard (server.qc:186). After a
     /// crossing the entity emerges potentially inside/touching the PARTNER zone (or re-touches this one as the touch
     /// pass re-fires); a teleport is suppressed while <c>time &lt;= finishtime</c> so a single cross can't ping-pong
-    /// between the two zones in one frame. Keyed by entity (QC stores it on the edict); pruned lazily when freed.
+    /// between the two zones in one frame. Weak keys keep expired projectiles collectible.
     /// </summary>
-    private readonly Dictionary<Entity, float> _teleportFinishTime = new();
+    private readonly System.Runtime.CompilerServices.ConditionalWeakTable<Entity, Cooldown> _teleportFinishTime = new();
+    private sealed class Cooldown { public float Until; }
 
     /// <summary>Register a warpzone (QC trigger_warpzone spawnfunc → IL_PUSH(g_warpzones)).</summary>
     public Warpzone Add(Warpzone wz) { _zones.Add(wz); return wz; }
@@ -303,7 +307,51 @@ public sealed class WarpzoneManager
     /// (<c>warpzone_teleport_finishtime</c>) prevents a ping-pong between the paired zones in one frame. Returns true
     /// if the teleport happened.
     /// </summary>
-    public bool Teleport(Entity e, Warpzone wz)
+    public bool Teleport(Entity e, Warpzone wz) => Teleport(e, wz, false);
+
+    /// <summary>Run once per movement command on both sides, even when several commands
+    /// arrive in a single packet. Only authority fires targets and changes the world.</summary>
+    public bool MovePlayer(Entity player, Vector3 previousOrigin, bool predicted, ITraceService? trace = null)
+    {
+        if (_zones.Count == 0 || player.IsFreed || player.MoveType == MoveType.Follow)
+            return false;
+        var eye = player.ViewOfs;
+        var zone = WarpzoneTrace.FindCrossedZone(this, previousOrigin + eye, player.Origin + eye,
+            null, out var hit, mapMovement: true);
+        if (zone is null) return false;
+        var t = zone.Transform;
+        var end = t.TransformOrigin(player.Origin + eye) - eye;
+        if (trace is not null)
+        {
+            var start = t.TransformOrigin(hit) - eye;
+            var sweep = trace.Trace(start, player.Mins, player.Maxs, end, MoveFilter.Normal, player);
+            if (!sweep.StartSolid && sweep.Fraction < 1f)
+            {
+                end = sweep.EndPos;
+                var velocity = t.Rotate(player.Velocity);
+                float inward = Vector3.Dot(velocity, sweep.PlaneNormal);
+                if (inward < 0f)
+                    player.Velocity = t.Inverse().Rotate(velocity - inward * sweep.PlaneNormal);
+            }
+        }
+        if (!predicted)
+            return Teleport(player, zone, true, end);
+
+        player.Origin = player.OldOrigin = end;
+        player.Velocity = t.Rotate(player.Velocity);
+        player.AVelocity = t.Rotate(player.AVelocity);
+        player.ViewAngles = player.Angles = t.TransformAngles(player.Angles);
+        player.WarpFrame = player.WarpFrame.Cross(t);
+        player.Flags &= ~EntFlags.OnGround;
+        return true;
+    }
+
+    // A swept crossing proves front-to-back motion independently of the overlap cooldown.
+    // Several input commands (including a genuine reversal) can run in one server tick.
+    public bool CrossMapPlane(Entity e, Warpzone wz) =>
+        wz.Owner is null && Teleport(e, wz, true);
+
+    private bool Teleport(Entity e, Warpzone wz, bool swept, Vector3? destination = null)
     {
         if (!wz.Linked) return false;
 
@@ -320,10 +368,10 @@ public sealed class WarpzoneManager
         // QC server.qc:186 — already teleported this frame (the entity emerges in/near the partner zone and would
         // immediately re-touch). Suppress until the guard expires.
         float now = MapMover.Now();
-        if (_teleportFinishTime.TryGetValue(e, out float finish))
+        if (!swept && _teleportFinishTime.TryGetValue(e, out var finish))
         {
             if (e.IsFreed) _teleportFinishTime.Remove(e);   // don't pin a freed edict (QC stores it on the entity)
-            else if (now <= finish) return false;
+            else if (now <= finish.Until) return false;
         }
 
         // QC Portal_Touch portal_activatetime self-skip (server/portals.qc:301-306): a Porto portal does NOT
@@ -362,7 +410,7 @@ public sealed class WarpzoneManager
         // teleport yet. PlaneDist = (point - warpzone_origin)·warpzone_forward; the entity must be PAST the plane
         // (negative side) before it warps. This is the plane-side test, NOT a velocity-direction gate.
         Vector3 point = e.Origin + e.ViewOfs;
-        if (Vector3.Dot(point - wz.Transform.InOrigin, wz.Transform.InForward) >= 0f)
+        if (!swept && Vector3.Dot(point - wz.Transform.InOrigin, wz.Transform.InForward) >= 0f)
             return false; // not yet across the seam
 
         // sv_warpzone_trace 1 — one-line crossing dump (entry→exit origin/velocity/angles + the zone planes) for
@@ -374,27 +422,26 @@ public sealed class WarpzoneManager
         // view_ofs`) and the entity is placed at `o1 - view_ofs` — view_ofs is a local upright offset that does NOT
         // rotate with the crossing. Identical to transforming the origin for an upright zone pair (R·view_ofs ==
         // view_ofs) and degenerate for non-clients (view_ofs '0 0 0'), but a TILTED zone warps the eye, not the feet.
-        Vector3 newOrigin = wz.Transform.TransformOrigin(e.Origin + e.ViewOfs) - e.ViewOfs;
+        Vector3 newOrigin = destination ?? (wz.Transform.TransformOrigin(e.Origin + e.ViewOfs) - e.ViewOfs);
         e.Velocity = wz.Transform.TransformVelocity(e.Velocity);
         e.Angles = wz.Transform.TransformAngles(e.Angles);
         if (traceCross)
             System.Console.WriteLine(
                 $"[wz] cross client={(e.Flags & EntFlags.Client) != 0} '{e.ClassName}' o {preO}->{newOrigin} v {preV}->{e.Velocity} a {preA}->{e.Angles}"
                 + $" | in o={wz.Transform.InOrigin} f={wz.Transform.InForward} | out o={wz.Transform.OutOrigin} f={wz.Transform.OutForward}");
-        // QC WarpZone_TeleportPlayer (server.qc:51) — `player.fixangle = true`. The exit facing is
-        // SERVER-AUTHORITATIVE in Base: the engine snaps the client view to the teleported `player.angles`. Stamp
-        // the same fixangle channel here so the listen host snaps the LOCAL view to the rotated facing
-        // (NetGame reads `LocalServerPlayer.FixAngle`). Without this the only view-snap was the client predictor's
-        // one-shot `carrier.FixAngle` (TriggerTouch.PredictWarpzonesAmbient) — which EntityMovementStep clears
-        // every replayed tick, and which the server-warps-then-reconciles race on a 0-latency listen host drops
-        // before it is read: the body + velocity warp but the VIEW stays put, so you emerge looking 90° into the
-        // now-perpendicular exit corridor (the "comes out at the wrong angle / rotated sideways" report). The math
-        // (TransformAngles) was already Base-faithful for these perpendicular vertical-wall zones — the snap simply
-        // never fired. FixAngleAngles carries the already-transformed exit facing the host applies verbatim.
+        // Ordinary touch teleports still use fixangle. A swept player crossing
+        // carries the relative change in the same snapshot as the position.
         if ((e.Flags & EntFlags.Client) != 0)
         {
-            e.FixAngle = true;
-            e.FixAngleAngles = e.Angles;
+            if (swept)
+                e.WarpFrame = e.WarpFrame.Cross(wz.Transform);
+            // Network movement sends the accumulated frame with the position. An absolute
+            // fixangle arriving separately would overwrite mouse input sampled since crossing.
+            if (!swept)
+            {
+                e.FixAngle = true;
+                e.FixAngleAngles = e.Angles;
+            }
             // QC WarpZone_TeleportPlayer (server.qc:54-58): a BOT's aim state must follow the seam — Base sets
             // `player.v_angle = player.angles` + bot_aim_reset for bot clients. The port's BotBrain re-seeds its
             // aim from bot.ViewAngles at think start (and writes it back over .Angles at think end), so a STALE
@@ -415,11 +462,7 @@ public sealed class WarpzoneManager
         // networked teleport bit so the client cancels its model interpolation across the seam (no stretch on the
         // remote model crossing a zone).
         e.Effects ^= EffectFlags.Teleport;
-        // QC WarpZone_TeleportPlayer (server.qc:65-66) — `if (IS_PLAYER(player)) BITCLR_ASSIGN(player.flags,
-        // FL_ONGROUND)`: a player crossing the seam is airborne until the next ground trace re-grounds them. The
-        // PREDICTED crossing (TriggerTouch.PredictWarpzonesAmbient) already clears it; without the same clear HERE
-        // the server keeps ground friction + step-snap for a tick while the prediction doesn't — the reconcile then
-        // rubber-bands the exit and eats momentum at the seam.
+        // Reacquire ground in the exit room on the next move, just as prediction does.
         if ((e.Flags & EntFlags.Client) != 0)
             e.Flags &= ~EntFlags.OnGround;
 
@@ -448,7 +491,7 @@ public sealed class WarpzoneManager
         // QC server.qc:355 — stamp the same-frame re-teleport guard so the partner-zone touch (which the entity now
         // overlaps after emerging) doesn't immediately warp it straight back. Base uses
         // time + PHYS_INPUT_FRAMETIME - dt as a back-teleport guard; with no per-move dt here we hold for one frame.
-        _teleportFinishTime[e] = now + MapMover.FrameTime();
+        _teleportFinishTime.GetOrCreateValue(e).Until = now + MapMover.FrameTime();
 
         // QC Portal_TeleportPlayer (server/portals.qc:188-201): a Porto-portal crossing force-telefrags whoever is
         // standing at the exit (TELEPORT_FLAGS_PORTAL → FORCE_TDEATH), then EITHER awards the Amazing announcer (on a
@@ -491,10 +534,10 @@ public sealed class WarpzoneManager
         // QC WarpZone_Touch fires the targets of BOTH this zone and its partner (this.enemy) on a crossing, with the
         // QC skip masks: this → SkipTargets BIT(1)|BIT(3); this.enemy → BIT(1)|BIT(2) (server.qc:218-219). A map can
         // chain a relay/sound/door off either side of a warpzone. No-op when neither trigger carries a target.
-        if (wz.Trigger is { } trig)
+        if (Api.Services is not null && wz.Trigger is { } trig)
             MapMover.UseTargetsEx(trig, e, trig, preventReuse: false,
                 skipTargets: MapMover.SkipTarget1 | MapMover.SkipTarget3);
-        if (wz.Partner?.Trigger is { } partnerTrig)
+        if (Api.Services is not null && wz.Partner?.Trigger is { } partnerTrig)
             MapMover.UseTargetsEx(partnerTrig, e, e, preventReuse: false,
                 skipTargets: MapMover.SkipTarget1 | MapMover.SkipTarget2);
         return true;
@@ -1119,10 +1162,10 @@ public sealed class WarpzoneManager
     private void TeleportNoTargets(Entity e, Warpzone wz)
     {
         float now = MapMover.Now();
-        if (_teleportFinishTime.TryGetValue(e, out float finish))
+        if (_teleportFinishTime.TryGetValue(e, out var finish))
         {
             if (e.IsFreed) { _teleportFinishTime.Remove(e); }
-            else if (now <= finish) return;
+            else if (now <= finish.Until) return;
         }
         // QC WarpZone_Teleport (server.qc:84/88/137): the transform is applied to the EYE point (`o0 = origin +
         // view_ofs`) and the entity is placed at `o1 - view_ofs` — view_ofs is a local upright offset that does NOT
@@ -1148,7 +1191,7 @@ public sealed class WarpzoneManager
         else e.Origin = newOrigin;
         e.OldOrigin = newOrigin;
         e.Effects ^= EffectFlags.Teleport; // QC EF_TELEPORT_BIT — cancel client interp across the seam
-        _teleportFinishTime[e] = now + MapMover.FrameTime();
+        _teleportFinishTime.GetOrCreateValue(e).Until = now + MapMover.FrameTime();
     }
 
     /// <summary>The explicit-orientation entity for a zone (QC WarpZone_InitStep_FindOriginTarget + the

@@ -18,6 +18,46 @@ public static class WarpzoneView
             && lo.Z <= max.Z && hi.Z >= min.Z;
     }
 
+    /// <summary>Recover a short continuous segment from two samples on opposite sides.
+    /// Reject unrelated teleports, stale samples and jumps outside the aperture.</summary>
+    public static bool TryUnfold(WarpzoneManager? zones, Vector3 from, Vector3 to, out WarpzoneTransform transform)
+    {
+        transform = default;
+        if (zones is null) return false;
+        float best = MathF.Min(Vector3.DistanceSquared(from, to), 256f * 256f);
+        foreach (var zone in zones.Zones)
+        {
+            if (!zone.Linked || zone.Owner is not null || zone.Trigger is not { IsFreed: false }) continue;
+            var t = zone.Transform;
+            var unwrapped = t.Inverse().TransformOrigin(to);
+            float distance = Vector3.DistanceSquared(from, unwrapped);
+            if (distance >= best || Vector3.Dot(from - t.InOrigin, t.InForward) < 0f
+                || Vector3.Dot(unwrapped - t.InOrigin, t.InForward) >= 0f) continue;
+            if (WarpzoneTrace.FindCrossedZone(zones, from, unwrapped, null, out _, mapMovement: true) != zone)
+                continue;
+            transform = t;
+            best = distance;
+        }
+        return transform.Valid;
+    }
+
+    /// <summary>Choose the nearest linked aperture intersecting the model bounds.</summary>
+    public static Warpzone? Straddling(WarpzoneManager zones, Vector3 center, Vector3 extent)
+    {
+        Warpzone? closest = null;
+        float best = float.PositiveInfinity;
+        foreach (var zone in zones.Zones)
+        {
+            if (zone.Owner is not null || !Overlaps(zone, center - extent, center + extent)) continue;
+            var t = zone.Transform;
+            float distance = MathF.Abs(Vector3.Dot(center - t.InOrigin, t.InForward));
+            if (distance >= best || distance >= Vector3.Dot(extent, Vector3.Abs(t.InForward))) continue;
+            closest = zone;
+            best = distance;
+        }
+        return closest;
+    }
+
     public static Warpzone? FindCrossedZone(WarpzoneManager zones, Vector3 eye)
     {
         Warpzone? nearest = null;

@@ -238,8 +238,8 @@ public static class WarpzoneTrace
     /// re-enter the zone it just left (QC: the <c>trace_ent == wz</c> guard + the step-back). Returns null when
     /// the segment crosses no portal; <paramref name="crossPoint"/> is the crossing point on the IN plane.
     /// </summary>
-    private static Warpzone? FindCrossedZone(WarpzoneManager manager, Vector3 from, Vector3 to,
-        Warpzone? ignoreZone, out Vector3 crossPoint)
+    public static Warpzone? FindCrossedZone(WarpzoneManager manager, Vector3 from, Vector3 to,
+        Warpzone? ignoreZone, out Vector3 crossPoint, bool mapMovement = false)
     {
         crossPoint = to;
         Warpzone? best = null;
@@ -251,14 +251,15 @@ public static class WarpzoneTrace
         {
             Warpzone wz = zones[z];
             if (!wz.Linked) continue;
-            if (ReferenceEquals(wz, ignoreZone)) continue;
+            if (ReferenceEquals(wz, ignoreZone) || wz.Trigger is { IsFreed: true }) continue;
+            if (mapMovement && (wz.Owner is not null || wz.Trigger is null)) continue;
 
             Vector3 n = wz.Transform.InForward;             // plane normal, faces the approaching side
             float denom = Vector3.Dot(n, seg);
             if (denom >= 0f) continue;                       // not moving INTO the plane (QC: must enter the front)
 
             float t = Vector3.Dot(n, wz.InOrigin - from) / denom;
-            if (t < 0f || t > 1f) continue;                  // crossing is outside this segment
+            if (t < 0f || t > 1f || (mapMovement && t == 1f)) continue;                  // crossing is outside this segment
             if (t >= bestT) continue;                        // a nearer portal already wins
 
             // The crossing must land within the portal's trigger volume, else the ray merely passes the infinite

@@ -216,6 +216,15 @@ public static class CsqcModelEffects
     /// </summary>
     public static List<MeshInstance3D> GetCachedMeshes(State st, Node3D root) => EnsureMeshCache(st, root);
 
+    /// <summary>Force the cached mesh list to rebuild on the next query (e.g. after attaching or swapping a held
+    /// weapon under an entity's hand tag without changing the entity root or freeing a body mesh).</summary>
+    public static void InvalidateMeshCache(State st)
+    {
+        st.CachedMeshes.Clear();
+        st.CachedMeshesRootId = 0;
+        st.Tint.Valid = false;
+    }
+
     /// <summary>
     /// Override the per-player FORCED glowmod on a cached mesh list — the glow companion to
     /// <see cref="ModelTint.SetColormod"/>, for the Wave-3 presentation layer to tint a player's model glow by

@@ -102,7 +102,12 @@ public sealed class TraceService : ITraceService
     /// trace extensions (<c>ITraceService.TraceLineWarpzone</c>/<c>TraceBoxWarpzone</c>) resolve.
     /// </summary>
     public void SetWarpzoneManager(VortexArena.Common.Gameplay.WarpzoneManager? manager)
-        => TraceServiceWarpzoneBridge.Publish(manager);
+    {
+        Warpzones = manager;
+        TraceServiceWarpzoneBridge.Publish(manager);
+    }
+
+    public VortexArena.Common.Gameplay.WarpzoneManager? Warpzones { get; private set; }
 
     /// <summary>
     /// The map's compiled visibility set (DP Mod_Q3BSP vis), backing <see cref="CheckPvs"/>. Set by the host

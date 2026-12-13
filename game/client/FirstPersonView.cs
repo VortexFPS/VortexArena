@@ -536,6 +536,18 @@ public sealed class FirstPersonView
 
         if (zones is { Zones.Count: > 0 })
         {
+            // Shrink the near plane only in the last few units. Pushing the camera
+            // back by an entire near-plane diagonal otherwise stalls it at the seam.
+            float near = 1f;
+            foreach (var zone in zones.Zones)
+            {
+                if (!zone.Linked || zone.Trigger is not { IsFreed: false } trigger) continue;
+                var relative = camQuake - trigger.Origin;
+                if (NVec3.DistanceSquared(relative, NVec3.Clamp(relative, trigger.Mins, trigger.Maxs)) > 16f) continue;
+                float distance = MathF.Abs(NVec3.Dot(camQuake - zone.Transform.InOrigin, zone.Transform.InForward));
+                near = MathF.Min(near, MathF.Max(0.05f, distance * 0.25f));
+            }
+            if (camera.Near != near) camera.Near = near;
             NVec3 shift = WarpzoneFixView.FixNearClip(zones, camera, camQuake);
             if (shift != NVec3.Zero)
             {

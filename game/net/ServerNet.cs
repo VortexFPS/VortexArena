@@ -2670,7 +2670,7 @@ public sealed class ServerNet : IDisposable
             // T44: for an OBSERVER (spectator free-flight) the impulse is NOT a weapon command — the speed-step
             // impulses (1-19/200-209/220-229) drive the spectator-speed ladder in PlayerPhysics.SpectatorControl,
             // which reads it off the MovementInput. So skip the weapon dispatch for observers and let the impulse
-            // ride into ToMovementInput(cmd) below (cmd keeps it; only st.Last is cleared). In QC the spectator
+            // ride into ToMovementInput(cmd, p) below (cmd keeps it; only st.Last is cleared). In QC the spectator
             // branch handles the impulse BEFORE weapon impulses for non-players (physics.qc:58-62), and weapon
             // impulses don't apply to a spectator anyway. We still ZERO st.Last so the starve-repeat doesn't
             // re-step the ladder every starved tick (QC's CS(this).impulse = 0 after spectator_control consumes it).
@@ -2694,7 +2694,7 @@ public sealed class ServerNet : IDisposable
             return LiveZero();
         }
 
-        IMovementInput resolved = ToMovementInput(cmd);
+        IMovementInput resolved = ToMovementInput(cmd, p);
 
         // +use rising edge (QC PlayerUseKey, client.qc): board/exit a vehicle on the RELEASED->PRESSED edge of
         // the +use button. PlayerUseKey is edge-driven in DP (fired once per press), so detecting the edge here
@@ -2765,7 +2765,7 @@ public sealed class ServerNet : IDisposable
                 InputCommand z = st.Last; z.Impulse = 0; st.Last = z;
             }
 
-            st.TickBatch.Add(ToMovementInput(cmd));
+            st.TickBatch.Add(ToMovementInput(cmd, p));
             DbgBatch++; // net_input_trace diagnostic
             mergedButtons |= cmd.TypedButtons;
             last = cmd;
@@ -2804,7 +2804,7 @@ public sealed class ServerNet : IDisposable
         mergedCmd.Buttons = (int)((mergedButtons & ~InputButtons.Drag) | (last.TypedButtons & InputButtons.Drag));
         mergedCmd.Impulse = 0;
         mergedCmd.DeltaTime = _world.Simulation.TickSeconds;   // one merged command spans exactly this tick
-        IMovementInput merged = ToMovementInput(mergedCmd);
+        IMovementInput merged = ToMovementInput(mergedCmd, p);
 
         // +use rising edge from the merged state (once per tick, like the legacy path).
         bool useDown = merged.ButtonUse;
@@ -2866,12 +2866,12 @@ public sealed class ServerNet : IDisposable
     // runs on the sim thread only, so one shared buffer is safe.
     private readonly List<int> _droppedImpulseScratch = new(4);
 
-    private static MovementInput ToMovementInput(in InputCommand c)
+    private static MovementInput ToMovementInput(in InputCommand c, Player p)
     {
         InputButtons b = c.TypedButtons;
         return new MovementInput
         {
-            ViewAngles = c.ViewAngles,
+            ViewAngles = p.WarpFrame.ToRoom(c.ViewAngles),
             // Rescale the normalized (±1) wish-move to wish-velocity units via the fixspeed value a live Base
             // client runs with — max(sv_maxspeed, sv_maxairspeed) = 360 stock (sys_phys_fixspeed stuffcmd; see
             // WishMoveScaling). MUST use the SAME scaling the client predictor (EntityMovementStep) uses or
@@ -4178,6 +4178,7 @@ public sealed class ServerNet : IDisposable
         w.WriteVector(p.Origin, VortexArena.Net.NetPrecision.Float);
         w.WriteVector(p.Velocity, VortexArena.Net.NetPrecision.Float);
         w.WriteBool(p.OnGround);
+        WarpFrameWire.Write(w, p.WarpFrame);
         // Health/armor ride a SIGNED 16-bit field, and WriteShort casts (silently truncating) — so a value
         // outside ±32767 wraps and can flip sign. A player's health goes hugely negative on death: QC
         // ClientKill_Now suicides with Damage(…, 100000, DEATH_KILL, …), whose overkill excess is passed on to

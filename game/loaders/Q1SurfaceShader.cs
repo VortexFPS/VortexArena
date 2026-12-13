@@ -274,9 +274,11 @@ public static class Q1LightStyleTexture
 
     private static void Upload()
     {
-        if (s_texture is null || s_image is null || !GodotObject.IsInstanceValid(s_texture)) return;
+        if (s_texture is null || !GodotObject.IsInstanceValid(s_texture)) return;
         Buffer.BlockCopy(s_scales, 0, s_bytes, 0, s_bytes.Length);
-        s_image.SetData(Q1LightStyles.Count, 1, false, Image.Format.Rf, s_bytes);
+        // Hand the render thread its own immutable Image snapshot: mutating a single Image in place via
+        // SetData() while an earlier Update() is still queued under thread_model=2 races _texture_2d_update.
+        s_image = Image.CreateFromData(Q1LightStyles.Count, 1, false, Image.Format.Rf, s_bytes);
         s_texture.Update(s_image);
     }
 }

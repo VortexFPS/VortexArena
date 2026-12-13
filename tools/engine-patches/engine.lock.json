@@ -99,8 +99,8 @@
         "has it. NO binary marker: the change adds no symbol or string to find. What verifies it is",
         "behavioural - run with VORTEX_FONT_PROBE=<file> and compare against DarkPlaces' FreeType (README).",
         "",
-        "NOT YET IN A PUBLISHED TEMPLATE: template.platforms still pins the build made before this patch",
-        "existed. Until a new template tag is built and pinned, release exports do not carry this change."
+        "PUBLISHED IN vortex3 (2026-12-13): included in all three platform templates at tag",
+        "engine-4.6.3-stable-vortex3 (Windows/macOS run 49064018511, Linux run 49067451075)."
       ]
     },
     {
@@ -129,8 +129,8 @@
         "behaviourally by running Stormkeep under thread_model=2 and confirming zero _texture_2d_update",
         "empty-image errors.",
         "",
-        "NOT YET IN A PUBLISHED TEMPLATE: template.platforms still pins vortex2. Until a new template tag",
-        "is built and published, release exports do not carry this change."
+        "PUBLISHED IN vortex3 (2026-12-13): included in all three platform templates at tag",
+        "engine-4.6.3-stable-vortex3 (Windows/macOS run 49064018511, Linux run 49067451075)."
       ]
     }
   ],
@@ -314,7 +314,7 @@
   },
   "template": {
     "$comment": [
-      "Published 2026-07-30 as a PRERELEASE at tag engine-4.6.3-stable-vortex2. Prerelease is load-bearing, not tidiness:",
+      "Published 2026-12-13 as a PRERELEASE at tag engine-4.6.3-stable-vortex3 (succeeding vortex2). Prerelease is load-bearing, not tidiness:",
       "GitHub resolves releases/latest to the newest non-prerelease, and the launcher's primary update feed",
       "is /releases/latest/download/latest.json. A full release here would 404 that manifest and drop every",
       "client onto the unauthenticated API at 60 req/hr, quietly.",
@@ -351,14 +351,14 @@
       "'Could not find template app to export: \"%s\".' next to each other in export_plugin.cpp order.",
       "This distinction is not academic - see unpinned_presets.macos-client."
     ],
-    "tag": "engine-4.6.3-stable-vortex2",
-    "release_url": "https://github.com/VortexFPS/VortexArena/releases/tag/engine-4.6.3-stable-vortex2",
+    "tag": "engine-4.6.3-stable-vortex3",
+    "release_url": "https://github.com/VortexFPS/VortexArena/releases/tag/engine-4.6.3-stable-vortex3",
     "platforms": {
       "windows": {
         "filename": "godot.windows.template_release.x86_64.mono.exe",
-        "url": "https://github.com/VortexFPS/VortexArena/releases/download/engine-4.6.3-stable-vortex2/godot.windows.template_release.x86_64.mono.exe",
-        "sha256": "18123e912a053886860092c4127e597173821fde81fde41a448bdc98cba9f724",
-        "bytes": 67065344,
+        "url": "https://github.com/VortexFPS/VortexArena/releases/download/engine-4.6.3-stable-vortex3/godot.windows.template_release.x86_64.mono.exe",
+        "sha256": "046ec9c299b760aadae3472c44722202f5f3aaa56c8d0338859c73fb70b5dcdf",
+        "bytes": 65798144,
         "template_form": "pe",
         "presets": [
           "windows-client",
@@ -366,46 +366,22 @@
         ],
         "patched": true,
         "$comment": [
-          "vortex2 (2026-08-04): mouse-input backport + the etcpak un-gate + cvtt_export_templates=yes.",
-          "This is the artifact of workflow run 30866027088, PUBLISHED FROM THAT RUN rather than rebuilt —",
-          "deliberately, because Godot does not build reproducibly (see the template $comment) so a rebuild",
-          "would have published bytes nobody measured, which is the exact gate vortex2 existed to satisfy.",
-          "",
-          "WHAT IT FIXES. On vortex1 gl_texturecompression was a silent no-op in every release export: BOTH",
-          "encoder entry points were absent — _image_compress_bc_func (etcpak, TOOLS_ENABLED upstream) and",
-          "_image_compress_bptc_func (cvtt, excluded from template builds unless cvtt_export_templates=yes,",
-          "modules/cvtt/config.py). 148acefd added the patch and the flag but did NOT rebuild this artifact,",
-          "so the pinned binary predated both and the ~3.4 GB -> ~1.6 GB VRAM win was never shipped.",
-          "ci.sh's smoke structurally cannot catch that: it boots the PROJECT, where the editor build",
-          "registers both encoders; only an EXPORT hits the gap.",
-          "",
-          "WHY IT WAS MEASURED BEFORE PINNING. A LOCALLY built vortex2 (dev-box MSVC) was rejected on",
-          "2026-08-02: ~25% slower across every CPU bucket than CI-built vortex1 on identical code and flags",
-          "(catharsis p50 4.06 -> 5.46/6.17 ms; the features-OFF control is what convicted the template",
-          "rather than the feature — perf-deep-dive-2026-08-02.md 5c). So this one is built on the same",
-          "runner that produced vortex1, and the same features-off control was re-run against it.",
-          "",
-          "MEASURED (RTX 3080 dev box, interleaved A/B, catharsis demo, 90 s cells, 3 cells/arm, 2026-08-04):",
-          "  both arms compression OFF — isolates CODEGEN, the thing that killed the local build:",
-          "    vortex1  p50 3.48  p95 5.26  p99 7.82  avg 244.5 fps  1%low 127.9",
-          "    vortex2  p50 3.35  p95 5.04  p99 7.41  avg 252.0 fps  1%low 135.0   (better in every bucket)",
-          "  VRAM, in-session census, 527 resident textures in all three runs:",
-          "    vortex1 2381 MB · vortex2+compression 486 MB · vortex2 compression-off 2381 MB (control)",
-          "    'compression: mode 1, s3tc yes, ok 292, bc7-fallback 0, failed 0' — real S3TC at 4 bpp, not",
-          "    the 8 bpp BC7 fallback, which is why this beats the earlier 2378 -> 805 MB estimate.",
-          "",
-          "KNOWN COST, OPEN AT PIN TIME. With compression ON the TAIL regresses vs vortex1: p99 +14%,",
-          "1% lows -12%, as load-time compression work lands in stream.build ASSET-BUILD hitches. That is",
-          "the FEATURE's cost, not this template's — the compression-off control above is better than",
-          "vortex1 in every bucket. Under investigation; if it proves unfixable the lever is",
-          "gl_texturecompression's default, NOT this pin. n=3 per arm: the codegen direction is consistent",
-          "across all six cells, the magnitude of the tail cost is indicative rather than established."
+          "vortex3 (2026-12-13): all five patches in patches[] (mouse-input backport, etcpak un-gate,",
+          "ppc64 RID editor patch, hinted-glyph-advance, and font-atlas-upload-race) + cvtt_export_templates=yes.",
+          "Published from CI workflow run 49064018511 (Windows + macOS) alongside Linux run 49067451075.",
+          "MEASURED (RTX 3080 dev box, catharsis demo, 30 s cells, 2026-12-13):",
+          "  both arms gl_texturecompression 0 (isolates codegen):",
+          "    vortex2  p50 2.1  p95 3.5  p99 9.6  avg 299.2 fps  1%low 104.0  (post-load p50 2.0, p99 6.3, 1%low 158.5; 1 _texture_2d_update error)",
+          "    vortex3  p50 2.2  p95 3.5  p99 7.2  avg 293.6 fps  1%low 138.7  (post-load p50 2.2, p99 4.9, 1%low 204.1; 0 _texture_2d_update errors)",
+          "  vortex3 default (gl_texturecompression 1): p50 1.9, p95 3.3, p99 7.6, avg 299.7 fps, 1%low 132.1;",
+          "    VRAM 488 MB (540 textures, 'compression: mode 1, s3tc yes, ok 391, bc7-fallback 0, failed 0'), 0 _texture_2d_update errors.",
+          "History: vortex2 (2026-08-04, run 30866027088) added etcpak + cvtt_export_templates=yes."
         ]
       },
       "linux": {
         "filename": "godot.linuxbsd.template_release.x86_64.mono",
-        "url": "https://github.com/VortexFPS/VortexArena/releases/download/engine-4.6.3-stable-vortex2/godot.linuxbsd.template_release.x86_64.mono",
-        "sha256": "2a735f0c4a0e68efac8f20bd4241210ee1651aa9f7a28391fd406f6b24ef4550",
+        "url": "https://github.com/VortexFPS/VortexArena/releases/download/engine-4.6.3-stable-vortex3/godot.linuxbsd.template_release.x86_64.mono",
+        "sha256": "3b9f6e8fc784efe362e3fb76bafadc0ae76d040975f43ba48330eeeaf13d2902",
         "bytes": 87501576,
         "template_form": "elf",
         "presets": [
@@ -414,30 +390,24 @@
         ],
         "patched": true,
         "$comment": [
-          "'patched' FLIPPED false -> true at vortex2 (2026-08-04), and it is a real change of fact rather",
-          "than bookkeeping. Through vortex1 the patch set touched platform/windows/ exclusively, so the",
-          "Linux template was stock-equivalent in behaviour and pinned for provenance alone. vortex2 adds",
-          "godot-4.6.3-etcpak-runtime-encode.patch (cross-platform: modules/etcpak) and builds with",
-          "cvtt_export_templates=yes (cross-platform: modules/cvtt), so THIS binary differs from stock in",
-          "texture-compression capability - and only that. A Linux client on vortex1 could not compress a",
-          "texture at runtime; on vortex2 it can. Note binary_markers.linux-client still carries no",
-          "REQUIRED marker: one is now possible (image_compress_etcpak / CVTT both discriminate), but",
-          "adding it is a deliberate follow-up, not something to slip in beside a re-pin."
+          "vortex3 (2026-12-13, CI workflow run 49067451075 on Ubuntu 24.04): carries the cross-platform",
+          "etcpak un-gate, cvtt_export_templates=yes, hinted-glyph-advance, and font-atlas-upload-race patches.",
+          "Note binary_markers.linux-client still carries no REQUIRED marker: adding one is a separate follow-up."
         ]
       },
       "macos": {
         "filename": "godot.macos.template_release.universal.mono",
-        "url": "https://github.com/VortexFPS/VortexArena/releases/download/engine-4.6.3-stable-vortex2/godot.macos.template_release.universal.mono",
-        "sha256": "c10a05c7d8e12c840a0abbb06c1e630ca31ee339e084a2963bbae03501439719",
-        "bytes": 149951176,
+        "url": "https://github.com/VortexFPS/VortexArena/releases/download/engine-4.6.3-stable-vortex3/godot.macos.template_release.universal.mono",
+        "sha256": "a32fc153d5bd453906ad1c59d5dc01e8c42ae90e7859a51d32a182779a46fa69",
+        "bytes": 150198312,
         "template_form": "macho_fat",
         "presets": [],
         "patched": true,
         "$comment": [
-          "'patched' is true from vortex2 (2026-08-04) for the same reason as linux: the etcpak un-gate and",
-          "cvtt_export_templates=yes are cross-platform, so this binary differs from stock in",
-          "texture-compression capability. It remains consumed by NOTHING (see below), so that capability",
-          "is latent until the macos.zip repackaging in unpinned_presets.macos-client happens.",
+          "vortex3 (2026-12-13, CI workflow run 49064018511): carries the cross-platform etcpak un-gate,",
+          "cvtt_export_templates=yes, hinted-glyph-advance, and font-atlas-upload-race patches. It remains",
+          "consumed by NOTHING (see below), so those changes are latent until the macos.zip repackaging in",
+          "unpinned_presets.macos-client happens.",
           "",
           "'presets' is EMPTY and that is the correction of 2026-07-31, not an omission. This asset is the",
           "raw lipo output from build-engine-template.yml - measured first bytes ca fe ba be 00 00 00 02,",

@@ -3,8 +3,10 @@
 // Design note. A director is a function from "what the world looks like at time t" to a ViewPose. It reads the
 // world through two narrow, Godot-free seams:
 //
-//   IEntitySampler — who exists and where they are at an arbitrary time on the RENDER clock (the same
-//                    interpolated set the renderer draws, so a camera never leads or lags the models).
+//   IEntitySampler — who exists and where they are at a time on the ENTITY RENDER clock (the clock the renderer
+//                    draws remote models at — ClientNet.RemoteRenderTime — so a camera never leads or lags the
+//                    models). Whether ANY time can be asked for, or only "now", is IsTimeAddressable: the live
+//                    interpolation adapter keeps two snapshots and answers only around the newest.
 //   IWorldQuery    — traces, point contents and (when the map has it) PVS leaf/cluster visibility.
 //
 // The same seams are implemented over a replay host, a live connection, a relay viewer, the legacy .dem
@@ -15,7 +17,11 @@
 // EvaluateAt(t_demo, IEntitySampler) to be pure so video capture is deterministic. A director that honours
 // that reports IsTimePure = true: its Evaluate depends only on ctx.Time, the sampler and the world, never on
 // ctx.Dt, input, or state carried from the previous frame — so it is seek-safe and can be evaluated at any
-// time in any order. Interactive directors (free fly, the damped follow chase) carry state across frames and
+// time in any order, PROVIDED the sampler can answer for any time (IEntitySampler.IsTimeAddressable;
+// CameraDirectorCore.CanEvaluateDeterministically checks both). Over the live interpolation sampler a time-pure
+// director is still only right at "now": a time outside the current two-snapshot window comes back clamped to
+// the nearest snapshot, not refused. T75's capture path therefore needs a demo-time-addressable sampler (one
+// that seeks the replay's recorded frames), not the live adapter. Interactive directors (free fly, the damped follow chase) carry state across frames and
 // say so; the host and the capture path can then refuse to use them where determinism is required.
 using System.Collections.Generic;
 using System.Numerics;
@@ -54,11 +60,23 @@ public interface IEntitySampler
     void GetEntities(List<CameraEntity> into);
 
     /// <summary>
-    /// Sample entity <paramref name="id"/> at <paramref name="time"/> on the render clock. Returns false when the
-    /// entity is unknown or has no sample — a director must treat that as "not here right now" (it may come back:
-    /// a seek to before a spawn, a PVS-culled player), never as "gone for good".
+    /// Sample entity <paramref name="id"/> at <paramref name="time"/> on the entity render clock. Returns false
+    /// when the entity is unknown or has no sample — a director must treat that as "not here right now" (it may
+    /// come back: a seek to before a spawn, a PVS-culled player), never as "gone for good".
+    /// <para>The range of times a sampler answers CORRECTLY is <see cref="IsTimeAddressable"/>'s business: a
+    /// non-addressable sampler still returns true for a time outside its window, with the pose clamped to the
+    /// nearest sample it holds.</para>
     /// </summary>
     bool TrySample(int id, double time, out EntityPose pose);
+
+    /// <summary>
+    /// True when <see cref="TrySample"/> answers correctly for ANY time (a sampler over recorded demo frames, a
+    /// scripted test fake): what a deterministic capture needs. False when it only answers for "now" — the live
+    /// <see cref="InterpolatedEntitySampler"/> holds the previous and current snapshot per entity, so a time
+    /// before the previous one returns the previous pose and a time past the current one the (slightly
+    /// extrapolated) current pose. Interactive directors that only ever ask for ctx.Time do not care.
+    /// </summary>
+    bool IsTimeAddressable { get; }
 }
 
 /// <summary>
@@ -136,8 +154,9 @@ public readonly record struct CameraInput(
 }
 
 /// <summary>
-/// [T77] Everything a director may read for one evaluation. <see cref="Time"/> is the render clock (the time the
-/// entity sampler interpolates at — on a replay it follows the demo playhead); <see cref="Dt"/> is the real frame
+/// [T77] Everything a director may read for one evaluation. <see cref="Time"/> is the entity render clock (the
+/// time the renderer draws remote models at and the sampler interpolates at — on a replay it follows the demo
+/// playhead); <see cref="Dt"/> is the real frame
 /// delta for interactive smoothing. <see cref="FollowedId"/> is the host's shared "who are we watching" (0 = no
 /// one): the live spectatee on a normal server, the F-cycled player in a replay.
 /// </summary>
@@ -205,6 +224,9 @@ public sealed class EmptyEntitySampler : IEntitySampler
     public static readonly EmptyEntitySampler Instance = new();
 
     public void GetEntities(List<CameraEntity> into) => into.Clear();
+
+    /// <summary>Nothing at every time is a correct answer for every time.</summary>
+    public bool IsTimeAddressable => true;
 
     public bool TrySample(int id, double time, out EntityPose pose)
     {

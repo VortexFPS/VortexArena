@@ -7,9 +7,17 @@
 // connection feed the SAME ClientNet — a replay is a listen server whose entities come from the demo (spec §2) —
 // so one adapter serves both, and a relay viewer (T80) is just another live connection.
 //
-// Sampling time. The sampler interpolates at the time it is ASKED for (the render clock the host passes in),
-// not at the newest snapshot time. The old spectator follow sampled at LatestServerTime, a snapshot ahead of the
-// models the renderer draws at _renderClock, so the camera visibly led its own subject.
+// Sampling time. The sampler interpolates at the time it is ASKED for. The host passes the entity render clock
+// (ClientNet.RemoteRenderTime — the time ClientEntityView draws every remote model at, today LatestServerTime,
+// the one-snapshot delay falling out of the two-snapshot lerp), so the camera pivot and the model it films come
+// from the SAME lerp and the subject stays centred. NetGame._renderClock is a different clock (the local
+// prediction/HUD clock, slewed about one snapshot interval behind) and must not be used here: sampling remotes
+// at it puts the camera ~13 qu behind a 400 qu/s strafer at 30 Hz snapshots.
+//
+// Time window. This adapter is NOT time-addressable (IsTimeAddressable = false): ClientNet keeps only the
+// previous and current snapshot per entity (SnapshotInterpolation), and a time outside that window is clamped to
+// the nearest one rather than refused. That is right for every interactive director (they ask for "now") and
+// wrong for a deterministic capture asking for an arbitrary demo time — see CameraContracts' purity note.
 using System.Collections.Generic;
 using System.Numerics;
 
@@ -50,6 +58,9 @@ public sealed class InterpolatedEntitySampler : IEntitySampler
         NetEntityKind.Item => CameraEntityKind.Item,
         _ => CameraEntityKind.Other,
     };
+
+    /// <summary>Only the current two-snapshot window answers correctly (see the file note).</summary>
+    public bool IsTimeAddressable => false;
 
     public void GetEntities(List<CameraEntity> into)
     {

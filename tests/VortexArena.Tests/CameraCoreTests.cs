@@ -65,6 +65,9 @@ internal sealed class FakeSampler : IEntitySampler
     public readonly Dictionary<int, Func<double, Vector3>> Players = new();
     public readonly List<double> SampledTimes = new();
 
+    /// <summary>Positions are pure functions of time, so every time answers correctly.</summary>
+    public bool IsTimeAddressable => true;
+
     public void GetEntities(List<CameraEntity> into)
     {
         into.Clear();
@@ -412,6 +415,166 @@ public class CameraDirectorCoreTests
         Assert.Null(core.Update(Ctx()));
     }
 
+    // ---- Host frame (CameraDirectorHost._Process's decisions, Godot-free) ----
+
+    private static CameraDirectorCore HostCore(out FakeDirector a, out FakeDirector b)
+    {
+        var core = new CameraDirectorCore();
+        a = new FakeDirector("a") { Next = At(10f) };
+        b = new FakeDirector("b") { Next = At(20f) };
+        core.Register(a);
+        core.Register(b);
+        return core;
+    }
+
+    [Fact]
+    public void HostFrame_Take_Over_Seeds_From_Screen_And_Cuts()
+    {
+        var core = HostCore(out FakeDirector a, out _);
+        int cuts = 0;
+        core.Cut += () => cuts++;
+        ViewPose onScreen = At(-5f);
+        ViewPose? p = core.HostFrame("a", Ctx(), wasDriving: false, () => onScreen, releaseWhenIdle: true, 0.3f);
+        Assert.Equal(At(10f), p);
+        Assert.Equal(onScreen, a.EnteredFrom);   // free fly would continue from the first-person view
+        Assert.Equal(1, cuts);
+        Assert.False(core.Blending);
+    }
+
+    [Fact]
+    public void HostFrame_Switch_While_Driving_Blends_And_Does_Not_Read_The_Screen()
+    {
+        var core = HostCore(out _, out FakeDirector b);
+        core.HostFrame("a", Ctx(), false, () => At(0f), true, 0.3f);
+        bool read = false;
+        ViewPose? p = core.HostFrame("b", Ctx(dt: 0.1f), wasDriving: true, () => { read = true; return At(0f); },
+            true, 0.3f);
+        Assert.False(read);
+        Assert.Equal(1, b.Enters);
+        Assert.True(core.Blending);
+        Assert.InRange(p!.Value.Origin.X, 10.01f, 19.99f);   // part way from a's frozen pose to b's
+        // Case-insensitive name: the same director stays active, no re-enter.
+        core.HostFrame("B", Ctx(), true, null, true, 0.3f);
+        Assert.Equal(1, b.Enters);
+    }
+
+    [Fact]
+    public void HostFrame_Null_Or_Unknown_Deactivates_And_Does_Not_Drive()
+    {
+        var core = HostCore(out FakeDirector a, out _);
+        core.HostFrame("a", Ctx(), false, null, true, 0.3f);
+        Assert.Null(core.HostFrame(null, Ctx(), true, null, true, 0.3f));   // the live gate closed
+        Assert.Null(core.Active);
+        Assert.Equal(1, a.Exits);
+        Assert.Null(core.HostFrame("nope", Ctx(), false, null, true, 0.3f));
+        Assert.Null(core.Active);
+    }
+
+    [Fact]
+    public void HostFrame_ReleaseWhenIdle_Hands_Back_But_A_Replay_Holds()
+    {
+        var live = HostCore(out FakeDirector la, out _);
+        live.HostFrame("a", Ctx(), false, null, releaseWhenIdle: true, 0.3f);
+        la.Next = null;   // Follow with nobody to follow
+        Assert.Null(live.HostFrame("a", Ctx(), true, null, releaseWhenIdle: true, 0.3f));
+
+        var replay = HostCore(out FakeDirector ra, out _);
+        replay.HostFrame("a", Ctx(), false, null, releaseWhenIdle: false, 0.3f);
+        ra.Next = null;
+        Assert.Equal(At(10f), replay.HostFrame("a", Ctx(), true, null, releaseWhenIdle: false, 0.3f));
+    }
+
+    [Fact]
+    public void HostFrame_Idle_Director_Keeps_Driving_Until_A_Blend_In_Flight_Finishes()
+    {
+        var core = HostCore(out _, out FakeDirector b);
+        core.HostFrame("a", Ctx(), false, null, true, 0.3f);
+        b.Next = null;
+        // Switched to b, which has no opinion yet: the blend still runs, so the live host keeps the view.
+        Assert.NotNull(core.HostFrame("b", Ctx(dt: 0.1f), true, null, true, 0.3f));
+        Assert.Null(core.HostFrame("b", Ctx(dt: 0.5f), true, null, true, 0.3f));
+    }
+
+    [Fact]
+    public void ResolveDirector_Falls_Back_On_An_Unknown_Name_And_Reports_It()
+    {
+        var core = HostCore(out _, out _);
+        Assert.Equal("a", core.ResolveDirector(" A ", "b", out string? unknown));
+        Assert.Null(unknown);
+        Assert.Equal("b", core.ResolveDirector("actioncam", "b", out unknown));   // stale cvar: replay default
+        Assert.Equal("actioncam", unknown);
+        Assert.Null(core.ResolveDirector("actioncam", null, out unknown));       // live: the normal camera
+        Assert.Equal("actioncam", unknown);
+        Assert.Equal("b", core.ResolveDirector("", "b", out unknown));
+        Assert.Null(unknown);
+        Assert.Null(core.ResolveDirector(null, "nope", out unknown));
+        Assert.Null(unknown);
+    }
+
+    [Fact]
+    public void ExternalFollow_Adopts_Glides_And_Clears_When_The_Server_Stops()
+    {
+        var core = HostCore(out _, out _);
+        core.HostFrame("a", Ctx(), false, null, true, 0.3f);   // something on screen so a blend can start
+        Assert.True(core.ApplyExternalFollow(7, 0.3f));
+        Assert.Equal(7, core.FollowedId);
+        Assert.True(core.Blending);
+        Assert.False(core.ApplyExternalFollow(7, 0.3f));       // steady state: nothing to do
+        Assert.True(core.ApplyExternalFollow(9, 0.3f));
+        Assert.Equal(9, core.FollowedId);
+        Assert.True(core.ApplyExternalFollow(0, 0.3f));        // back to free observing
+        Assert.Equal(0, core.FollowedId);
+        Assert.False(core.ApplyExternalFollow(0, 0.3f));
+    }
+
+    [Fact]
+    public void ExternalFollow_Zero_Never_Clears_A_Host_Picked_Target()
+    {
+        var core = new CameraDirectorCore { FollowedId = 4 };   // the replay's F cycle
+        Assert.False(core.ApplyExternalFollow(0, 0.3f));
+        Assert.Equal(4, core.FollowedId);
+        // An external target that was later overridden by the host is not cleared by the external drop either.
+        core.ApplyExternalFollow(6, 0.3f);
+        core.FollowedId = 8;
+        core.ApplyExternalFollow(0, 0.3f);
+        Assert.Equal(8, core.FollowedId);
+    }
+
+    [Fact]
+    public void Live_Follow_Releases_The_View_After_The_Server_Stops_The_Follow()
+    {
+        // End to end over the real FollowDirector: following 7, then the spectatee drops to 0.
+        var core = new CameraDirectorCore();
+        core.Register(new FollowDirector());
+        var s = new FakeSampler();
+        s.Players[7] = _ => new Vector3(100f, 0f, 0f);
+        CameraContext C() => new(1.0, 0.016f, s, new FakeWorld(), core.FollowedId);
+        core.ApplyExternalFollow(7, 0.3f);
+        Assert.NotNull(core.HostFrame(FollowDirector.DirectorName, C(), false, () => At(0f), true, 0.3f));
+        core.ApplyExternalFollow(0, 0.3f);
+        Assert.Null(core.HostFrame(FollowDirector.DirectorName, C(), true, null, true, 0.3f));
+    }
+
+    [Fact]
+    public void Deterministic_Evaluation_Needs_A_Time_Pure_Director_And_A_Time_Addressable_Sampler()
+    {
+        var pure = new FakeDirector("p");   // IsTimePure
+        Assert.True(CameraDirectorCore.CanEvaluateDeterministically(pure, new FakeSampler()));
+        Assert.False(CameraDirectorCore.CanEvaluateDeterministically(new FollowDirector(), new FakeSampler()));
+        var live = new InterpolatedEntitySampler(new EmptySource());
+        Assert.False(CameraDirectorCore.CanEvaluateDeterministically(pure, live));
+        Assert.True(EmptyEntitySampler.Instance.IsTimeAddressable);
+    }
+
+    private sealed class EmptySource : IInterpolatedEntitySource
+    {
+        public void CopyIds(List<int> into) => into.Clear();
+        public bool TryGetState(int id, out NetEntityState state) { state = default; return false; }
+        public bool TrySampleInterpolated(int id, float time, out Vector3 origin, out Vector3 angles)
+        { origin = angles = default; return false; }
+        public bool TryGetViewAngles(int id, float time, out Vector3 viewAngles) { viewAngles = default; return false; }
+    }
+
     [Fact]
     public void NextFollowId_Cycles_Free_First_Next_Then_Back_To_Free()
     {
@@ -659,6 +822,92 @@ public class ChasePlacementTests
     }
 }
 
+/// <summary>
+/// [T77] The live ChaseCamera event/vehicle pull-back now runs through ChasePlacement over a PLAIN
+/// TraceWorldQuery (ChaseCamera.LivePlainWorld: Api.Trace, no zones). These pin that path to the inline code it
+/// replaced (kept below verbatim as the oracle), so routing the player's own death cam through the camera core
+/// stays a no-op.
+/// </summary>
+public class LiveChasePathTests
+{
+    /// <summary>Scripted collision: box sweeps and line traces answer from separate hooks; records filters.</summary>
+    private sealed class ScriptTrace : ITraceService
+    {
+        public Func<Vector3, Vector3, TraceResult> Box = (_, e) => TraceResult.Miss(e);
+        public Func<Vector3, Vector3, TraceResult> Line = (_, e) => TraceResult.Miss(e);
+        public readonly List<MoveFilter> Filters = new();
+
+        public TraceResult Trace(Vector3 start, Vector3 mins, Vector3 maxs, Vector3 end, MoveFilter filter,
+            Entity? ignore)
+        {
+            Filters.Add(filter);
+            return mins == Vector3.Zero && maxs == Vector3.Zero ? Line(start, end) : Box(start, end);
+        }
+
+        public int PointContents(Vector3 point) => 0;
+        public bool CheckPvs(Vector3 viewpoint, Vector3 target) => true;
+    }
+
+    /// <summary>The pre-T77 ChaseCamera.ApplyEvent/ApplyVehicle tail, verbatim (Api.Trace → <paramref name="t"/>).</summary>
+    private static Vector3 OldInline(ITraceService t, Vector3 pivot, Vector3 target, Vector3 forwardQuake)
+    {
+        Vector3 mins = new(-12f, -12f, -8f), maxs = new(12f, 12f, 8f);
+        TraceResult tr = t.Trace(pivot, mins, maxs, target, MoveFilter.WorldOnly, null);
+        if (tr.StartSolid)
+        {
+            TraceResult lt = t.Trace(pivot, Vector3.Zero, Vector3.Zero, target, MoveFilter.WorldOnly, null);
+            return lt.EndPos - forwardQuake * mins.Z;
+        }
+        return tr.EndPos;
+    }
+
+    private static Vector3 NewPath(ITraceService t, Vector3 pivot, Vector3 target, Vector3 forwardQuake)
+        => ChasePlacement.PullBack(new TraceWorldQuery(() => t), pivot, target, forwardQuake).EndPos;
+
+    public static IEnumerable<object[]> Cases()
+    {
+        yield return new object[] { "open" };
+        yield return new object[] { "wall" };
+        yield return new object[] { "startsolid" };
+    }
+
+    [Theory]
+    [MemberData(nameof(Cases))]
+    public void Plain_World_PullBack_Matches_The_Old_Inline_Trace(string scenario)
+    {
+        var t = new ScriptTrace();
+        Vector3 pivot = new(10f, 20f, 50f);
+        Vector3 forward = Vector3.Normalize(new Vector3(1f, 0.5f, -0.2f));
+        Vector3 target = pivot - forward * 120f;
+        switch (scenario)
+        {
+            case "wall":
+                t.Box = (s, e) => new TraceResult { Fraction = 0.4f, EndPos = Vector3.Lerp(s, e, 0.4f),
+                    PlaneNormal = Vector3.UnitX };
+                break;
+            case "startsolid":
+                t.Box = (s, _) => new TraceResult { Fraction = 0f, EndPos = s, StartSolid = true, AllSolid = true };
+                t.Line = (s, e) => new TraceResult { Fraction = 0.25f, EndPos = Vector3.Lerp(s, e, 0.25f),
+                    PlaneNormal = -Vector3.UnitX };
+                break;
+        }
+        Vector3 expected = OldInline(t, pivot, target, forward);
+        t.Filters.Clear();
+        CamAssert.Near(expected, NewPath(t, pivot, target, forward), 1e-4f);
+        Assert.All(t.Filters, f => Assert.Equal(MoveFilter.WorldOnly, f));
+    }
+
+    [Fact]
+    public void No_Collision_Service_Returns_The_Target_Like_The_Old_Api_Guard()
+    {
+        // Old code: `if (Api.Services is not null) { ...trace... } return target;` — LivePlainWorld's provider
+        // answers null when Api.Services is null, and a null trace service is a miss at the target.
+        Vector3 pivot = new(0f, 0f, 40f), target = new(-100f, 0f, 40f);
+        Vector3 got = ChasePlacement.PullBack(new TraceWorldQuery(() => null), pivot, target, Vector3.UnitX).EndPos;
+        Assert.Equal(target, got);
+    }
+}
+
 internal sealed class MissTrace : ITraceService
 {
     public int Calls;
@@ -818,6 +1067,45 @@ public class InterpolatedEntitySamplerTests
         Assert.Equal(new Vector3(50f, 60f, 70f), p.Origin);
         Assert.Equal(new Vector3(0f, 45f, 0f), p.Angles);
         Assert.Null(p.ViewAngles);
+    }
+
+    /// <summary>A source over the REAL two-snapshot buffer ClientNet uses, to pin down the window limit.</summary>
+    private sealed class BufferSource : IInterpolatedEntitySource
+    {
+        public readonly InterpolationBuffer Buffer = new();
+        public void CopyIds(List<int> into) { into.Clear(); into.Add(1); }
+        public bool TryGetState(int id, out NetEntityState state)
+        {
+            state = new NetEntityState { Kind = NetEntityKind.Player, Origin = Buffer.Current.Origin };
+            return id == 1;
+        }
+        public bool TrySampleInterpolated(int id, float time, out Vector3 origin, out Vector3 angles)
+        {
+            Snapshot snap = Buffer.Sample(time);
+            origin = snap.Origin;
+            angles = snap.Angles;
+            return true;
+        }
+        public bool TryGetViewAngles(int id, float time, out Vector3 viewAngles) { viewAngles = default; return false; }
+    }
+
+    [Fact]
+    public void Live_Adapter_Is_Not_Time_Addressable_Outside_The_Two_Snapshot_Window_It_Clamps()
+    {
+        // Three snapshots 0.05 s apart, moving +100 qu each: only the last two are held.
+        var src = new BufferSource();
+        for (int i = 0; i < 3; i++)
+            src.Buffer.Note(new Snapshot { Time = 1f + 0.05f * i, Origin = new Vector3(100f * i, 0f, 0f) }, false,
+                1f + 0.05f * (i - 1));
+        var sampler = new InterpolatedEntitySampler(src);
+        Assert.False(sampler.IsTimeAddressable);
+
+        Assert.True(sampler.TrySample(1, 1.075, out EntityPose mid));       // inside: a real lerp
+        Assert.InRange(mid.Origin.X, 149f, 151f);
+        Assert.True(sampler.TrySample(1, 1.0, out EntityPose old));         // the dropped snapshot's time...
+        Assert.InRange(old.Origin.X, 99f, 101f);                            // ...clamps to the oldest HELD pose
+        Assert.True(sampler.TrySample(1, 0.5, out EntityPose older));
+        Assert.Equal(old.Origin, older.Origin);                              // anything earlier answers the same
     }
 
     [Fact]

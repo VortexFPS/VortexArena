@@ -69,6 +69,107 @@ public sealed class CameraDirectorCore
     /// opinion and the core held the previous pose). A live host uses it to hand the view back to the game.</summary>
     public bool LastProduced { get; private set; }
 
+    /// <summary>The last externally decided follow id <see cref="ApplyExternalFollow"/> saw (0 = none).</summary>
+    private int _lastExternalFollow;
+
+    /// <summary>
+    /// Reconcile <see cref="FollowedId"/> with a follow target decided OUTSIDE the host — the live server's
+    /// spectatee. A non-zero id that differs from the current one is adopted with a glide of
+    /// <paramref name="blendSeconds"/>. When the external id drops back to 0 (the server stopped the follow: the
+    /// viewer went back to free observing), a follow target that came from outside is cleared too, so a Follow
+    /// director stops chasing a player the server no longer shows and a releasing host hands the view back. A
+    /// target the host picked itself (0 externally all along — the replay's F cycle) is never touched. Returns
+    /// true when <see cref="FollowedId"/> changed.
+    /// </summary>
+    public bool ApplyExternalFollow(int external, float blendSeconds)
+    {
+        int previous = _lastExternalFollow;
+        _lastExternalFollow = external;
+        if (external != 0)
+        {
+            if (external == FollowedId)
+                return false;
+            FollowedId = external;
+            StartBlend(blendSeconds);
+            return true;
+        }
+        if (previous != 0 && FollowedId == previous)
+        {
+            FollowedId = 0;
+            return true;
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// The registered director to run for a requested name: <paramref name="desired"/> when it is registered,
+    /// otherwise <paramref name="fallback"/> when THAT is registered, otherwise null (idle). Empty = no request.
+    /// <paramref name="unknown"/> is the requested name when it was non-empty but not registered (so the host can
+    /// warn) — a stale or future <c>cl_camera_director</c> value in a config must not freeze a replay camera, which
+    /// has no other camera path to fall back to. Returns the REGISTERED spelling of the name.
+    /// </summary>
+    public string? ResolveDirector(string? desired, string? fallback, out string? unknown)
+    {
+        unknown = null;
+        string want = desired?.Trim() ?? "";
+        if (want.Length > 0)
+        {
+            if (_directors.TryGetValue(want, out ICameraDirector? d))
+                return d.Name;
+            unknown = want;
+        }
+        string fb = fallback?.Trim() ?? "";
+        return fb.Length > 0 && _directors.TryGetValue(fb, out ICameraDirector? f) ? f.Name : null;
+    }
+
+    /// <summary>
+    /// One host frame, everything but the Godot writes: run <paramref name="director"/> (a name already resolved
+    /// by <see cref="ResolveDirector"/>; null = idle, which deactivates) and return the pose the host should put
+    /// on screen, or null when the host should NOT drive the camera this frame (the game's own camera path keeps
+    /// or takes back the view).
+    /// <list type="bullet">
+    /// <item>Taking the camera over from the game (<paramref name="wasDriving"/> false) seeds the core with what is
+    /// on screen (<paramref name="onScreen"/>) so free fly continues from the first-person view, and is a cut.
+    /// Switching between two directors while already driving glides over <paramref name="switchBlendSeconds"/>.</item>
+    /// <item>With <paramref name="releaseWhenIdle"/> (the live seam) a director with no opinion and no blend in
+    /// flight releases the view; without it (a replay, which has no other camera) the held pose stays up.</item>
+    /// </list>
+    /// </summary>
+    public ViewPose? HostFrame(string? director, in CameraContext ctx, bool wasDriving, Func<ViewPose>? onScreen,
+        bool releaseWhenIdle, float switchBlendSeconds)
+    {
+        if (string.IsNullOrEmpty(director) || !_directors.ContainsKey(director))
+        {
+            if (_active is not null)
+                Deactivate();
+            return null;
+        }
+
+        if (_active is null || !string.Equals(_active.Name, director, StringComparison.OrdinalIgnoreCase))
+        {
+            bool fromGame = !wasDriving;
+            if (fromGame && onScreen is not null)
+                SeedPose(onScreen());
+            Activate(director, fromGame ? CameraTransition.Cut : CameraTransition.Blend(switchBlendSeconds), ctx);
+        }
+
+        ViewPose? pose = Update(ctx);
+        if (pose is null || (releaseWhenIdle && !LastProduced && !Blending))
+            return null;
+        if (!wasDriving)
+            NotifyExternalCut(); // the view jumps from the game's camera to the director's
+        return pose;
+    }
+
+    /// <summary>
+    /// Whether <paramref name="director"/> over <paramref name="sampler"/> can be evaluated at an arbitrary time
+    /// with a reproducible answer — what a deterministic capture (cinematic spec §4, T75) must check before it
+    /// drives one. Both halves are needed: a time-pure director over a sampler that only answers for "now" (the
+    /// live interpolation window, see <see cref="IEntitySampler.IsTimeAddressable"/>) is still wrong off-now.
+    /// </summary>
+    public static bool CanEvaluateDeterministically(ICameraDirector director, IEntitySampler sampler)
+        => director.IsTimePure && sampler.IsTimeAddressable;
+
     /// <summary>Register a director under its <see cref="ICameraDirector.Name"/> (replacing one of the same name).</summary>
     public void Register(ICameraDirector director)
     {

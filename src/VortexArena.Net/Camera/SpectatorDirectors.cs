@@ -5,8 +5,10 @@
 // action camera (T79) or a mod camera without the spectator code knowing. Their behaviour is unchanged — same
 // speeds, same chase offsets, same critically-damped glide (rate 12/s) — except for the four fixes T77 asked for:
 //
-//   1. Follow samples its target at ctx.Time (the render clock), not the newest snapshot time, so the camera no
-//      longer leads the model it is following.
+//   1. Follow samples its target at ctx.Time, the entity render clock the host passes — the same clock the
+//      renderer draws remote models at (ClientNet.RemoteRenderTime) — so pivot and model come from one lerp and
+//      the camera neither leads nor trails its subject. (Today that clock equals LatestServerTime, which is what
+//      the old inline follow hard-coded; the director no longer hard-codes any clock.)
 //   2. Follow places the camera with ChasePlacement (the traced pull-back the live event-chase uses), warpzone-
 //      aware through the IWorldQuery, instead of floating through walls.
 //   3. A follow target that disappears (seek to before its spawn, PVS cull, death gib) is HELD, not dropped: the

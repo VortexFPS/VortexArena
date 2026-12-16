@@ -1,0 +1,248 @@
+// Camera core (T77) — the Godot-free heart of the camera host: which director is active, how a switch is
+// presented (cut or blend), and the shared follow target.
+//
+// Design note. game/client/CameraDirectorHost.cs is a thin Node shell over this class: it builds the
+// CameraContext from the live client each frame, calls Update, and writes the returned pose onto a Camera3D.
+// Everything with a decision in it lives here so it can be tested with a fake director (CameraDirectorCoreTests).
+//
+// Transitions. A switch is either a Cut (the new director's pose lands this frame) or a Blend over a duration:
+// the outgoing pose is frozen at the moment of the switch and cross-faded into the incoming director's LIVE
+// pose with a smoothstep ease. Freezing the outgoing side (rather than evaluating both directors) keeps the
+// contract simple — a director that has been exited is never evaluated again — and is what the cinematic spec's
+// Blend asks for when one side is not time-pure. A director can force a cut at any frame through WantsCut; that
+// also cancels a blend in progress, because blending INTO a deliberate discontinuity smears it.
+using System;
+using System.Collections.Generic;
+
+namespace VortexArena.Net.Camera;
+
+/// <summary>[T77] How a director switch is presented.</summary>
+public readonly record struct CameraTransition(bool IsBlend, float Duration)
+{
+    public static CameraTransition Cut => new(false, 0f);
+    public static CameraTransition Blend(float seconds) => new(seconds > 0f, seconds > 0f ? seconds : 0f);
+}
+
+/// <summary>
+/// [T77] Owns the registered directors and the active one, applies cut/blend transitions, tracks the shared
+/// follow target and the presented pose. Not thread-safe: the main (render) thread owns it.
+/// </summary>
+public sealed class CameraDirectorCore
+{
+    private readonly Dictionary<string, ICameraDirector> _directors = new(StringComparer.OrdinalIgnoreCase);
+    private readonly List<string> _order = new();
+    private ICameraDirector? _active;
+    private ViewPose? _pose;
+
+    // Blend state: the frozen pose we are fading out of, and how far through the fade we are.
+    private ViewPose _blendFrom;
+    private float _blendElapsed;
+    private float _blendDuration;
+
+    /// <summary>The active director, or null when the host is idle (the game's own camera path is in charge).</summary>
+    public ICameraDirector? Active => _active;
+
+    /// <summary>The pose last presented (null before the first one). The host's public Quake-space pose.</summary>
+    public ViewPose? Pose => _pose;
+
+    /// <summary>True while a Blend transition is still fading.</summary>
+    public bool Blending => _blendDuration > 0f && _blendElapsed < _blendDuration;
+
+    /// <summary>
+    /// The shared follow target (0 = none). Directors read it through <see cref="CameraContext.FollowedId"/>.
+    /// Survives director switches on purpose: following a player and switching to the action camera keeps the
+    /// action camera on that player.
+    /// </summary>
+    public int FollowedId { get; set; }
+
+    /// <summary>True when the pose presented by the last <see cref="Update"/> was a cut (switch, director
+    /// WantsCut, or an explicit <see cref="SetPose"/>).</summary>
+    public bool CutThisFrame { get; private set; }
+
+    /// <summary>Raised once per cut, after the cut pose is decided. The replay core hooks transient clearing and
+    /// interpolation resets here (a cut must not drag motion blur or a decal trail across the screen).</summary>
+    public event Action? Cut;
+
+    private bool _pendingCut;
+
+    /// <summary>True when the active director returned a pose in the last <see cref="Update"/> (false = it had no
+    /// opinion and the core held the previous pose). A live host uses it to hand the view back to the game.</summary>
+    public bool LastProduced { get; private set; }
+
+    /// <summary>Register a director under its <see cref="ICameraDirector.Name"/> (replacing one of the same name).</summary>
+    public void Register(ICameraDirector director)
+    {
+        ArgumentNullException.ThrowIfNull(director);
+        if (!_directors.ContainsKey(director.Name))
+            _order.Add(director.Name);
+        else if (ReferenceEquals(_active, _directors[director.Name]))
+        {
+            _active.Exit();
+            _active = null;
+        }
+        _directors[director.Name] = director;
+    }
+
+    /// <summary>The registered director names, in registration order.</summary>
+    public IReadOnlyList<string> Names => _order;
+
+    public bool TryGet(string name, out ICameraDirector director)
+        => _directors.TryGetValue(name, out director!);
+
+    /// <summary>
+    /// Make <paramref name="name"/> the active director. Returns false (and changes nothing) for an unknown name.
+    /// Re-activating the active director is a no-op. The new director's <see cref="ICameraDirector.Enter"/>
+    /// receives the pose currently on screen.
+    /// </summary>
+    public bool Activate(string name, CameraTransition transition, in CameraContext ctx)
+    {
+        if (!_directors.TryGetValue(name, out ICameraDirector? next))
+            return false;
+        if (ReferenceEquals(next, _active))
+            return true;
+        _active?.Exit();
+        _active = next;
+        next.Enter(ctx, _pose);
+        BeginTransition(transition);
+        return true;
+    }
+
+    /// <summary>Stop driving the camera: exit the active director. The game's own camera path takes back over.</summary>
+    public void Deactivate()
+    {
+        _active?.Exit();
+        _active = null;
+        _blendDuration = 0f;
+    }
+
+    /// <summary>
+    /// Place the camera from outside (a console teleport, a mod, a campath "jump to keyframe"). Cancels any blend
+    /// and re-enters the active director from the new pose, which for free fly means "continue from here" and
+    /// for a follow camera means "keep this view direction". Counts as a cut.
+    /// </summary>
+    public void SetPose(ViewPose pose, in CameraContext ctx)
+    {
+        _pose = pose;
+        _blendDuration = 0f;
+        if (_active is not null)
+        {
+            _active.Exit();
+            _active.Enter(ctx, pose);
+        }
+        _pendingCut = true;
+    }
+
+    /// <summary>
+    /// Record the pose currently on screen WITHOUT telling any director or flagging a cut — the host calls this
+    /// just before activating a director over a view something else was producing (the game's first-person
+    /// camera), so <see cref="ICameraDirector.Enter"/> receives the real starting point.
+    /// </summary>
+    public void SeedPose(ViewPose pose)
+    {
+        _pose = pose;
+        _blendDuration = 0f;
+    }
+
+    /// <summary>Raise <see cref="Cut"/> for a discontinuity the host caused outside <see cref="Update"/> (e.g. the
+    /// view jumping from the game's own camera to a director's). No-op if this frame already cut.</summary>
+    public void NotifyExternalCut()
+    {
+        if (!CutThisFrame)
+            RaiseCut();
+    }
+
+    /// <summary>
+    /// Evaluate the active director for this frame and return the pose to present, or null when idle or when
+    /// nothing has ever produced a pose. Advances a blend by <see cref="CameraContext.Dt"/>.
+    /// </summary>
+    public ViewPose? Update(in CameraContext ctx)
+    {
+        CutThisFrame = false;
+        LastProduced = false;
+        if (_active is null)
+        {
+            _pendingCut = false;
+            return null;
+        }
+
+        ViewPose? produced = _active.Evaluate(ctx);
+        bool cut = _pendingCut || _active.WantsCut;
+        _pendingCut = false;
+
+        if (produced is not { } target)
+        {
+            // No opinion this frame: hold. A blend in flight keeps its clock so it still ends on time.
+            if (Blending) _blendElapsed += Math.Max(0f, ctx.Dt);
+            if (cut) RaiseCut();
+            return _pose;
+        }
+
+        LastProduced = true;
+        if (cut)
+            _blendDuration = 0f;
+
+        ViewPose presented = target;
+        if (Blending)
+        {
+            _blendElapsed += Math.Max(0f, ctx.Dt);
+            float u = _blendDuration > 0f ? _blendElapsed / _blendDuration : 1f;
+            presented = ViewPose.Blend(_blendFrom, target, ViewPose.SmoothStep(u));
+            if (_blendElapsed >= _blendDuration)
+                _blendDuration = 0f;
+        }
+
+        _pose = presented;
+        if (cut) RaiseCut();
+        return presented;
+    }
+
+    /// <summary>
+    /// Fade from the pose on screen into whatever the active director produces over the next
+    /// <paramref name="seconds"/> — for a change the HOST initiated without switching director (a new follow target
+    /// picked with F glides there instead of jumping). Ignored before the first pose.
+    /// </summary>
+    public void StartBlend(float seconds) => BeginTransition(CameraTransition.Blend(seconds));
+
+    private void BeginTransition(CameraTransition transition)
+    {
+        if (transition.IsBlend && _pose is { } from)
+        {
+            _blendFrom = from;
+            _blendElapsed = 0f;
+            _blendDuration = transition.Duration;
+        }
+        else
+        {
+            // A cut — or a blend with nothing on screen yet to blend from, which can only be a cut.
+            _blendDuration = 0f;
+            _pendingCut = true;
+        }
+    }
+
+    private void RaiseCut()
+    {
+        CutThisFrame = true;
+        Cut?.Invoke();
+    }
+
+    /// <summary>
+    /// The replay spectator's F-key order over the followable ids (QC spectate next): from "no one" to the first
+    /// id, then each next id, and past the last back to "no one" (0) — which is how the old SpectatorCamera
+    /// returned to free fly. A current id that is no longer listed restarts at the first. <paramref name="ids"/>
+    /// must be ascending.
+    /// </summary>
+    public static int NextFollowId(IReadOnlyList<int> ids, int current)
+    {
+        if (ids.Count == 0)
+            return 0;
+        if (current == 0)
+            return ids[0];
+        for (int i = 0; i < ids.Count; i++)
+        {
+            if (ids[i] != current)
+                continue;
+            return i + 1 < ids.Count ? ids[i + 1] : 0;
+        }
+        return ids[0];
+    }
+}

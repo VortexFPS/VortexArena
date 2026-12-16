@@ -1,0 +1,835 @@
+using System;
+using System.Collections.Generic;
+using System.Numerics;
+using VortexArena.Common.Framework;
+using VortexArena.Common.Gameplay;
+using VortexArena.Common.Math;
+using VortexArena.Common.Services;
+using VortexArena.Formats.Bsp;
+using VortexArena.Net;
+using VortexArena.Net.Camera;
+using Xunit;
+
+namespace VortexArena.Tests;
+
+// [T77] Camera core: ViewPose math, the director host's cut/blend logic, the refactored spectator directors
+// (follow re-acquire, traced chase placement, free fly), the world-query and entity-sampler adapters.
+// planning/specs/demo-replay-and-spectator.md §8 "Camera core".
+
+internal static class CamAssert
+{
+    public static void Near(Vector3 expected, Vector3 actual, float tol = 1e-3f)
+        => Assert.True(Vector3.Distance(expected, actual) <= tol, $"expected {expected}, got {actual}");
+
+    public static void AnglesNear(Vector3 expected, Vector3 actual, float tol = 1e-2f)
+    {
+        for (int i = 0; i < 3; i++)
+        {
+            float e = i == 0 ? expected.X : i == 1 ? expected.Y : expected.Z;
+            float a = i == 0 ? actual.X : i == 1 ? actual.Y : actual.Z;
+            Assert.True(MathF.Abs(ViewPose.Wrap180(e - a)) <= tol, $"angle {i}: expected {expected}, got {actual}");
+        }
+    }
+}
+
+/// <summary>A world with no geometry unless a hook says otherwise; records the traces it was asked for.</summary>
+internal sealed class FakeWorld : IWorldQuery
+{
+    public Func<Vector3, Vector3, Vector3, Vector3, CameraTraceResult>? Box;
+    public Func<Vector3, Vector3, CameraTraceResult>? Line;
+    public readonly List<(Vector3 Start, Vector3 End, bool IsBox)> Calls = new();
+
+    public CameraTraceResult TraceLine(Vector3 start, Vector3 end)
+    {
+        Calls.Add((start, end, false));
+        return Line?.Invoke(start, end) ?? CameraTraceResult.Miss(end);
+    }
+
+    public CameraTraceResult TraceBox(Vector3 start, Vector3 mins, Vector3 maxs, Vector3 end)
+    {
+        Calls.Add((start, end, true));
+        return Box?.Invoke(start, mins, maxs, end) ?? CameraTraceResult.Miss(end);
+    }
+
+    public int PointContents(Vector3 point) => 0;
+    public bool HasPvs => false;
+    public int LeafAt(Vector3 point) => -1;
+    public int ClusterAt(Vector3 point) => -1;
+    public bool ClustersVisible(int from, int to) => true;
+    public bool PointsPotentiallyVisible(Vector3 a, Vector3 b) => true;
+}
+
+/// <summary>Entities at fixed or time-dependent positions; records the times it was sampled at.</summary>
+internal sealed class FakeSampler : IEntitySampler
+{
+    public readonly Dictionary<int, Func<double, Vector3>> Players = new();
+    public readonly List<double> SampledTimes = new();
+
+    public void GetEntities(List<CameraEntity> into)
+    {
+        into.Clear();
+        var ids = new List<int>(Players.Keys);
+        ids.Sort();
+        foreach (int id in ids)
+            into.Add(new CameraEntity(id, CameraEntityKind.Player, 0, false));
+    }
+
+    public bool TrySample(int id, double time, out EntityPose pose)
+    {
+        SampledTimes.Add(time);
+        if (Players.TryGetValue(id, out var at))
+        {
+            pose = new EntityPose(at(time), Vector3.Zero);
+            return true;
+        }
+        pose = default;
+        return false;
+    }
+}
+
+public class ViewPoseTests
+{
+    [Fact]
+    public void QuakeGodot_Axis_Swap_Matches_Coords_And_RoundTrips()
+    {
+        var q = new Vector3(12f, -34f, 56f);
+        Assert.Equal(new Vector3(12f, 56f, 34f), ViewPose.QuakeToGodot(q)); // godot = (q.X, q.Z, -q.Y)
+        Assert.Equal(q, ViewPose.GodotToQuake(ViewPose.QuakeToGodot(q)));
+    }
+
+    [Fact]
+    public void GodotBasis_Is_Right_Up_MinusForward_Of_AngleVectors()
+    {
+        var pose = new ViewPose(Vector3.Zero, new Vector3(20f, 135f, 10f));
+        pose.GetGodotBasis(out Vector3 x, out Vector3 y, out Vector3 z);
+        QMath.AngleVectors(pose.Angles, out Vector3 f, out Vector3 r, out Vector3 u);
+        CamAssert.Near(ViewPose.QuakeToGodot(r), x);
+        CamAssert.Near(ViewPose.QuakeToGodot(u), y);
+        CamAssert.Near(-ViewPose.QuakeToGodot(f), z);
+    }
+
+    [Fact]
+    public void Yaw90_Looks_Down_Godot_MinusZ_And_Positive_Pitch_Looks_Down()
+    {
+        // Quake yaw 90 faces +Y (left of +X) — which is Godot −Z, a camera's default view direction.
+        new ViewPose(Vector3.Zero, new Vector3(0f, 90f, 0f)).GetGodotBasis(out _, out _, out Vector3 z);
+        CamAssert.Near(new Vector3(0f, 0f, 1f), z); // the basis Z column is BACK, so the view is −Z
+
+        new ViewPose(Vector3.Zero, new Vector3(30f, 0f, 0f)).GetGodotBasis(out _, out _, out Vector3 z2);
+        Assert.True(-z2.Y < 0f, "positive Quake pitch must look DOWN (Godot forward.y < 0)");
+    }
+
+    [Theory]
+    [InlineData(0f, 0f, 0f)]
+    [InlineData(15f, 45f, 0f)]
+    [InlineData(-60f, -170f, 0f)]
+    [InlineData(30f, 100f, 20f)]
+    [InlineData(-85f, 10f, -15f)]
+    public void FromGodot_RoundTrips_GetGodotBasis(float pitch, float yaw, float roll)
+    {
+        var pose = new ViewPose(new Vector3(100f, -200f, 300f), new Vector3(pitch, yaw, roll), 90f);
+        pose.GetGodotBasis(out Vector3 x, out Vector3 y, out Vector3 z);
+        ViewPose back = ViewPose.FromGodot(pose.GodotOrigin, x, y, z, 90f);
+        CamAssert.Near(pose.Origin, back.Origin);
+        CamAssert.AnglesNear(pose.Angles, back.Angles);
+        Assert.Equal(90f, back.Fov);
+    }
+
+    [Theory]
+    [InlineData(10f, 20f, 0f)]
+    [InlineData(-45f, 200f, 30f)]
+    public void Rotation_RoundTrips_Angles(float pitch, float yaw, float roll)
+    {
+        var pose = new ViewPose(Vector3.Zero, new Vector3(pitch, yaw, roll));
+        CamAssert.AnglesNear(pose.Angles, ViewPose.AnglesFromRotation(pose.ToRotation()));
+        // and the rotation carries local +X to the view forward
+        CamAssert.Near(pose.Forward, Vector3.Transform(Vector3.UnitX, pose.ToRotation()));
+    }
+
+    [Fact]
+    public void VerticalFov_Matches_The_FirstPersonView_Formula()
+    {
+        // fov 100 (4:3 horizontal) → ~83.6° vertical (FirstPersonView.ComputeVerticalFov's documented value).
+        Assert.InRange(ViewPose.VerticalFov(100f), 83.5f, 83.7f);
+        Assert.InRange(ViewPose.HorizontalFov43(ViewPose.VerticalFov(100f)), 99.99f, 100.01f);
+        // zoom narrows it
+        Assert.True(ViewPose.VerticalFov(100f, 0.5f) < ViewPose.VerticalFov(100f));
+    }
+
+    [Fact]
+    public void Blend_Slerps_The_Short_Way_Round_And_Lerps_Origin()
+    {
+        var a = new ViewPose(new Vector3(0f, 0f, 0f), new Vector3(0f, 350f, 0f));
+        var b = new ViewPose(new Vector3(100f, 0f, 0f), new Vector3(0f, 10f, 0f));
+        ViewPose mid = ViewPose.Blend(a, b, 0.5f);
+        CamAssert.Near(new Vector3(50f, 0f, 0f), mid.Origin);
+        CamAssert.AnglesNear(new Vector3(0f, 0f, 0f), mid.Angles); // not yaw 180
+    }
+
+    [Fact]
+    public void Blend_Endpoints_Clamp_And_NaN_Holds_The_Start()
+    {
+        var a = new ViewPose(Vector3.Zero, new Vector3(0f, 0f, 0f));
+        var b = new ViewPose(Vector3.One, new Vector3(0f, 90f, 0f));
+        Assert.Equal(a, ViewPose.Blend(a, b, 0f));
+        Assert.Equal(a, ViewPose.Blend(a, b, float.NaN));
+        Assert.Equal(b, ViewPose.Blend(a, b, 1f));
+        Assert.Equal(b, ViewPose.Blend(a, b, 7f));
+    }
+
+    [Fact]
+    public void Blend_Fov_Borrows_The_Known_Side()
+    {
+        var noFov = new ViewPose(Vector3.Zero, Vector3.Zero);
+        var withFov = new ViewPose(Vector3.Zero, Vector3.Zero, 60f);
+        Assert.Equal(60f, ViewPose.Blend(noFov, withFov, 0.5f).Fov);
+        Assert.False(ViewPose.Blend(noFov, noFov, 0.5f).HasFov);
+        Assert.Equal(80f, ViewPose.Blend(withFov, withFov.WithFov(100f), 0.5f).Fov, 3);
+    }
+
+    [Fact]
+    public void LookAt_Aims_At_The_Target()
+    {
+        var from = new Vector3(0f, 0f, 100f);
+        var target = new Vector3(100f, 100f, 0f);
+        ViewPose p = ViewPose.LookAt(from, target);
+        CamAssert.Near(Vector3.Normalize(target - from), p.Forward);
+        Assert.True(p.Angles.X > 0f, "looking down → positive pitch");
+    }
+}
+
+/// <summary>A director whose next pose and cut flag the test sets; records its lifecycle.</summary>
+internal sealed class FakeDirector : ICameraDirector
+{
+    public FakeDirector(string name) => Name = name;
+    public string Name { get; }
+    public bool IsTimePure => true;
+    public bool WantsCut { get; set; }
+    public ViewPose? Next;
+    public ViewPose? EnteredFrom;
+    public int Enters, Exits, Evaluations;
+    public int LastFollowedId;
+
+    public void Enter(in CameraContext ctx, ViewPose? from)
+    {
+        Enters++;
+        EnteredFrom = from;
+    }
+
+    public void Exit() => Exits++;
+
+    public ViewPose? Evaluate(in CameraContext ctx)
+    {
+        Evaluations++;
+        LastFollowedId = ctx.FollowedId;
+        return Next;
+    }
+}
+
+public class CameraDirectorCoreTests
+{
+    private static CameraContext Ctx(float dt = 0.1f, int follow = 0)
+        => new(0.0, dt, EmptyEntitySampler.Instance, new FakeWorld(), follow);
+
+    private static ViewPose At(float x) => new(new Vector3(x, 0f, 0f), Vector3.Zero);
+
+    [Fact]
+    public void Idle_Core_Produces_Nothing()
+    {
+        var core = new CameraDirectorCore();
+        Assert.Null(core.Update(Ctx()));
+        Assert.Null(core.Active);
+    }
+
+    [Fact]
+    public void Activate_Unknown_Name_Fails_And_Changes_Nothing()
+    {
+        var core = new CameraDirectorCore();
+        core.Register(new FakeDirector("a"));
+        Assert.False(core.Activate("nope", CameraTransition.Cut, Ctx()));
+        Assert.Null(core.Active);
+    }
+
+    [Fact]
+    public void Cut_Presents_The_New_Pose_Immediately_And_Raises_Cut()
+    {
+        var core = new CameraDirectorCore();
+        var a = new FakeDirector("a") { Next = At(10f) };
+        core.Register(a);
+        int cuts = 0;
+        core.Cut += () => cuts++;
+
+        Assert.True(core.Activate("A", CameraTransition.Cut, Ctx())); // names are case-insensitive
+        Assert.Equal(At(10f), core.Update(Ctx()));
+        Assert.True(core.CutThisFrame);
+        Assert.Equal(1, cuts);
+        Assert.Equal(1, a.Enters);
+
+        Assert.Equal(At(10f), core.Update(Ctx()));
+        Assert.False(core.CutThisFrame);
+        Assert.Equal(1, cuts);
+    }
+
+    [Fact]
+    public void Blend_CrossFades_From_The_Frozen_Pose_And_Finishes_On_Time()
+    {
+        var core = new CameraDirectorCore();
+        var a = new FakeDirector("a") { Next = At(0f) };
+        var b = new FakeDirector("b") { Next = At(100f) };
+        core.Register(a);
+        core.Register(b);
+        core.Activate("a", CameraTransition.Cut, Ctx());
+        core.Update(Ctx());
+
+        core.Activate("b", CameraTransition.Blend(1f), Ctx());
+        Assert.Equal(1, a.Exits);
+        Assert.Equal(At(0f), b.EnteredFrom); // the incoming director starts from what was on screen
+        Assert.True(core.Blending);
+
+        ViewPose half = core.Update(Ctx(0.5f))!.Value;
+        Assert.Equal(50f, half.Origin.X, 3); // smoothstep(0.5) = 0.5
+        Assert.False(core.CutThisFrame);
+
+        ViewPose quarter = core.Update(Ctx(0.25f))!.Value; // t = 0.75 → smoothstep 0.84375
+        Assert.Equal(84.375f, quarter.Origin.X, 2);
+
+        ViewPose done = core.Update(Ctx(0.25f))!.Value;
+        Assert.Equal(At(100f), done);
+        Assert.False(core.Blending);
+        Assert.Equal(1, a.Evaluations); // the exited director is never evaluated again
+    }
+
+    [Fact]
+    public void Director_WantsCut_Cancels_A_Blend_In_Progress()
+    {
+        var core = new CameraDirectorCore();
+        var a = new FakeDirector("a") { Next = At(0f) };
+        var b = new FakeDirector("b") { Next = At(100f) };
+        core.Register(a);
+        core.Register(b);
+        core.Activate("a", CameraTransition.Cut, Ctx());
+        core.Update(Ctx());
+        core.Activate("b", CameraTransition.Blend(1f), Ctx());
+        core.Update(Ctx(0.1f));
+        Assert.True(core.Blending);
+
+        int cuts = 0;
+        core.Cut += () => cuts++;
+        b.WantsCut = true;
+        b.Next = At(500f);
+        Assert.Equal(At(500f), core.Update(Ctx(0.1f)));
+        Assert.False(core.Blending);
+        Assert.Equal(1, cuts);
+    }
+
+    [Fact]
+    public void Blend_With_Nothing_On_Screen_Is_A_Cut()
+    {
+        var core = new CameraDirectorCore();
+        core.Register(new FakeDirector("a") { Next = At(5f) });
+        core.Activate("a", CameraTransition.Blend(1f), Ctx());
+        Assert.Equal(At(5f), core.Update(Ctx()));
+        Assert.True(core.CutThisFrame);
+    }
+
+    [Fact]
+    public void No_Opinion_Holds_The_Last_Pose()
+    {
+        var core = new CameraDirectorCore();
+        var a = new FakeDirector("a") { Next = At(7f) };
+        core.Register(a);
+        core.Activate("a", CameraTransition.Cut, Ctx());
+        core.Update(Ctx());
+        a.Next = null;
+        Assert.Equal(At(7f), core.Update(Ctx()));
+        Assert.False(core.LastProduced);
+    }
+
+    [Fact]
+    public void SetPose_ReEnters_The_Director_From_There_And_Cuts()
+    {
+        var core = new CameraDirectorCore();
+        var a = new FakeDirector("a") { Next = At(1f) };
+        core.Register(a);
+        core.Activate("a", CameraTransition.Cut, Ctx());
+        core.Update(Ctx());
+
+        core.SetPose(At(42f), Ctx());
+        Assert.Equal(At(42f), core.Pose);
+        Assert.Equal(2, a.Enters);
+        Assert.Equal(1, a.Exits);
+        Assert.Equal(At(42f), a.EnteredFrom);
+        core.Update(Ctx());
+        Assert.True(core.CutThisFrame);
+    }
+
+    [Fact]
+    public void SeedPose_Is_Silent_And_Feeds_The_Next_Enter()
+    {
+        var core = new CameraDirectorCore();
+        var a = new FakeDirector("a") { Next = At(1f) };
+        core.Register(a);
+        int cuts = 0;
+        core.Cut += () => cuts++;
+        core.SeedPose(At(9f));
+        Assert.Equal(0, cuts);
+        core.Activate("a", CameraTransition.Cut, Ctx());
+        Assert.Equal(At(9f), a.EnteredFrom);
+    }
+
+    [Fact]
+    public void StartBlend_Glides_Within_The_Same_Director()
+    {
+        var core = new CameraDirectorCore();
+        var a = new FakeDirector("a") { Next = At(0f) };
+        core.Register(a);
+        core.Activate("a", CameraTransition.Cut, Ctx());
+        core.Update(Ctx());
+        core.FollowedId = 3;
+        core.StartBlend(1f);
+        a.Next = At(10f);
+        Assert.Equal(5f, core.Update(Ctx(0.5f, follow: core.FollowedId))!.Value.Origin.X, 3);
+        Assert.Equal(3, a.LastFollowedId);
+    }
+
+    [Fact]
+    public void Deactivate_And_Replace_Exit_The_Active_Director()
+    {
+        var core = new CameraDirectorCore();
+        var a = new FakeDirector("a") { Next = At(0f) };
+        core.Register(a);
+        core.Activate("a", CameraTransition.Cut, Ctx());
+        core.Register(new FakeDirector("a")); // re-registering the active name exits the old instance
+        Assert.Equal(1, a.Exits);
+        Assert.Null(core.Active);
+        Assert.Equal(new[] { "a" }, core.Names);
+
+        var b = new FakeDirector("b");
+        core.Register(b);
+        core.Activate("b", CameraTransition.Cut, Ctx());
+        core.Deactivate();
+        Assert.Equal(1, b.Exits);
+        Assert.Null(core.Update(Ctx()));
+    }
+
+    [Fact]
+    public void NextFollowId_Cycles_Free_First_Next_Then_Back_To_Free()
+    {
+        var ids = new[] { 3, 7, 9 };
+        Assert.Equal(3, CameraDirectorCore.NextFollowId(ids, 0));
+        Assert.Equal(7, CameraDirectorCore.NextFollowId(ids, 3));
+        Assert.Equal(9, CameraDirectorCore.NextFollowId(ids, 7));
+        Assert.Equal(0, CameraDirectorCore.NextFollowId(ids, 9));   // past the last → free fly
+        Assert.Equal(3, CameraDirectorCore.NextFollowId(ids, 5));   // current left → restart at the first
+        Assert.Equal(0, CameraDirectorCore.NextFollowId(Array.Empty<int>(), 3));
+    }
+}
+
+public class SpectatorDirectorTests
+{
+    private const float Eye = 35f;
+
+    private static CameraContext Ctx(FakeSampler s, IWorldQuery w, double t, float dt, int follow,
+        CameraInput input = default)
+        => new(t, dt, s, w, follow, input);
+
+    [Fact]
+    public void Follow_Samples_The_Render_Clock_It_Is_Given()
+    {
+        var s = new FakeSampler();
+        s.Players[5] = _ => Vector3.Zero;
+        var f = new FollowDirector();
+        f.Enter(Ctx(s, new FakeWorld(), 0, 0f, 5), null);
+        f.Evaluate(Ctx(s, new FakeWorld(), 12.375, 0.016f, 5));
+        Assert.Equal(12.375, Assert.Single(s.SampledTimes));
+    }
+
+    [Fact]
+    public void Follow_Places_The_Camera_Behind_And_Above_The_Head_In_Open_Space()
+    {
+        var s = new FakeSampler();
+        s.Players[5] = _ => new Vector3(100f, 200f, 0f);
+        var f = new FollowDirector();
+        f.Enter(Ctx(s, new FakeWorld(), 0, 0f, 5), new ViewPose(Vector3.Zero, new Vector3(0f, 0f, 0f)));
+        ViewPose p = f.Evaluate(Ctx(s, new FakeWorld(), 1, 0.016f, 5))!.Value;
+        // yaw 0 → forward +X: 160 behind (−X) the eye, 24 above it.
+        CamAssert.Near(new Vector3(100f - 160f, 200f, Eye + 24f), p.Origin);
+        CamAssert.AnglesNear(Vector3.Zero, p.Angles);
+        Assert.False(f.WantsCut);
+    }
+
+    [Fact]
+    public void Follow_Stops_At_A_Wall_Between_Head_And_Goal()
+    {
+        var s = new FakeSampler();
+        s.Players[5] = _ => Vector3.Zero;
+        var wall = new FakeWorld
+        {
+            // a wall at x = −50: anything pulled back past it stops there
+            Box = (start, _, _, end) => end.X < -50f
+                ? new CameraTraceResult(0.3f, new Vector3(-50f, end.Y, end.Z), Vector3.UnitX, false, false, 0,
+                    WarpzoneTransformChain.Identity)
+                : CameraTraceResult.Miss(end),
+        };
+        var f = new FollowDirector();
+        f.Enter(Ctx(s, wall, 0, 0f, 5), new ViewPose(Vector3.Zero, Vector3.Zero));
+        ViewPose p = f.Evaluate(Ctx(s, wall, 1, 0.016f, 5))!.Value;
+        Assert.Equal(-50f, p.Origin.X, 3);
+        Assert.Contains(wall.Calls, c => c.IsBox && c.Start == new Vector3(0f, 0f, Eye)); // traced from the head
+    }
+
+    [Fact]
+    public void Follow_Holds_A_Lost_Target_And_ReAcquires_It_With_A_Cut()
+    {
+        var s = new FakeSampler();
+        s.Players[5] = _ => Vector3.Zero;
+        var w = new FakeWorld();
+        var f = new FollowDirector();
+        f.Enter(Ctx(s, w, 0, 0f, 5), new ViewPose(Vector3.Zero, Vector3.Zero));
+        ViewPose before = f.Evaluate(Ctx(s, w, 1, 0.016f, 5))!.Value;
+
+        // Seek to before the spawn: the entity is gone. The camera HOLDS (it used to drop to free fly forever).
+        s.Players.Remove(5);
+        ViewPose held = f.Evaluate(Ctx(s, w, 2, 0.016f, 5))!.Value;
+        Assert.True(f.TargetLost);
+        Assert.Equal(5, f.TargetId);
+        CamAssert.Near(before.Origin, held.Origin, 0.5f);
+
+        // It comes back somewhere else: re-acquired, as a cut.
+        s.Players[5] = _ => new Vector3(1000f, 0f, 0f);
+        ViewPose back = f.Evaluate(Ctx(s, w, 3, 0.016f, 5))!.Value;
+        Assert.False(f.TargetLost);
+        Assert.True(f.WantsCut);
+        CamAssert.Near(new Vector3(1000f - 160f, 0f, Eye + 24f), back.Origin);
+    }
+
+    [Fact]
+    public void Follow_Never_Seen_Target_Has_No_Opinion()
+    {
+        var f = new FollowDirector();
+        var s = new FakeSampler();
+        f.Enter(Ctx(s, new FakeWorld(), 0, 0f, 5), null);
+        Assert.Null(f.Evaluate(Ctx(s, new FakeWorld(), 1, 0.016f, 5)));
+        Assert.Null(f.Evaluate(Ctx(s, new FakeWorld(), 1, 0.016f, 0))); // and nobody followed at all
+    }
+
+    [Fact]
+    public void Follow_Teleporting_Target_Cuts_Instead_Of_Gliding_But_Running_Does_Not()
+    {
+        var s = new FakeSampler();
+        Vector3 pos = Vector3.Zero;
+        s.Players[5] = _ => pos;
+        var w = new FakeWorld();
+        var f = new FollowDirector();
+        f.Enter(Ctx(s, w, 0, 0f, 5), new ViewPose(Vector3.Zero, Vector3.Zero));
+        f.Evaluate(Ctx(s, w, 0, 0.016f, 5));
+
+        pos = new Vector3(20f, 0f, 0f); // a fast run step: glide
+        ViewPose glide = f.Evaluate(Ctx(s, w, 0.016, 0.016f, 5))!.Value;
+        Assert.False(f.WantsCut);
+        Assert.True(glide.Origin.X < 20f - 160f, "smoothed: the camera trails the step");
+
+        pos = new Vector3(4000f, 0f, 0f); // a seek / teleporter: cut straight to the new chase spot
+        ViewPose jump = f.Evaluate(Ctx(s, w, 0.032, 0.016f, 5))!.Value;
+        Assert.True(f.WantsCut);
+        CamAssert.Near(new Vector3(4000f - 160f, 0f, Eye + 24f), jump.Origin);
+    }
+
+    [Fact]
+    public void Follow_Mouse_Look_Orbits_And_Clamps_Pitch()
+    {
+        var s = new FakeSampler();
+        s.Players[5] = _ => Vector3.Zero;
+        var w = new FakeWorld();
+        var f = new FollowDirector();
+        f.Enter(Ctx(s, w, 0, 0f, 5), new ViewPose(Vector3.Zero, Vector3.Zero));
+        ViewPose p = f.Evaluate(Ctx(s, w, 0, 0.016f, 5,
+            new CameraInput(200f, 90f, 0f, 0f, 0f, false, false)))!.Value;
+        Assert.Equal(89f, p.Angles.X, 3);  // clamped, and look still applies while movement is inactive
+        Assert.Equal(90f, p.Angles.Y, 3);
+    }
+
+    [Fact]
+    public void FreeFly_Continues_From_The_Entered_Pose_And_Flies_Along_The_View()
+    {
+        var f = new FreeFlyDirector();
+        var s = new FakeSampler();
+        var start = new ViewPose(new Vector3(10f, 20f, 30f), new Vector3(0f, 90f, 0f));
+        f.Enter(Ctx(s, new FakeWorld(), 0, 0f, 0), start);
+
+        // No input: stays put (and keeps the entered view direction).
+        ViewPose still = f.Evaluate(Ctx(s, new FakeWorld(), 0, 0.1f, 0))!.Value;
+        CamAssert.Near(start.Origin, still.Origin);
+        CamAssert.AnglesNear(start.Angles, still.Angles);
+
+        // Forward at yaw 90 is +Y; the goal moves 500 qu/s, the eye glides toward it (critically damped).
+        var fwd = new CameraInput(0f, 0f, 1f, 0f, 0f, false, true);
+        ViewPose moved = f.Evaluate(Ctx(s, new FakeWorld(), 0, 0.1f, 0, fwd))!.Value;
+        float goalY = 20f + 50f;
+        float expectedY = 20f + (goalY - 20f) * (1f - MathF.Exp(-12f * 0.1f));
+        Assert.Equal(expectedY, moved.Origin.Y, 2);
+        Assert.Equal(10f, moved.Origin.X, 2);
+
+        // Fast rung triples the goal step; inactive input does not move.
+        var f2 = new FreeFlyDirector { SmoothingRate = 1e6f };
+        f2.Enter(Ctx(s, new FakeWorld(), 0, 0f, 0), new ViewPose(Vector3.Zero, Vector3.Zero));
+        ViewPose fast = f2.Evaluate(Ctx(s, new FakeWorld(), 0, 0.1f, 0,
+            new CameraInput(0f, 0f, 1f, 0f, 0f, true, true)))!.Value;
+        Assert.Equal(150f, fast.Origin.X, 1);
+        ViewPose idle = f2.Evaluate(Ctx(s, new FakeWorld(), 0, 0.1f, 0,
+            new CameraInput(0f, 0f, 1f, 0f, 0f, true, false)))!.Value;
+        Assert.Equal(150f, idle.Origin.X, 1);
+    }
+
+    [Fact]
+    public void Spectator_Directors_Are_Not_Time_Pure()
+    {
+        Assert.False(new FreeFlyDirector().IsTimePure);
+        Assert.False(new FollowDirector().IsTimePure);
+    }
+}
+
+public class ChasePlacementTests
+{
+    [Fact]
+    public void Open_Space_Returns_The_Desired_Spot_And_The_Given_Angles()
+    {
+        var w = new FakeWorld();
+        var angles = new Vector3(10f, 45f, 0f);
+        ViewPose p = ChasePlacement.Place(w, Vector3.Zero, new Vector3(-100f, -100f, 30f), angles, 90f);
+        Assert.Equal(new Vector3(-100f, -100f, 30f), p.Origin);
+        Assert.Equal(angles, p.Angles);
+        Assert.Equal(90f, p.Fov);
+        Assert.True(Assert.Single(w.Calls).IsBox);
+    }
+
+    [Fact]
+    public void StartSolid_Falls_Back_To_A_Line_Trace_Backed_Off_By_The_Box()
+    {
+        var w = new FakeWorld
+        {
+            Box = (_, _, _, end) => CameraTraceResult.Miss(end) with { StartSolid = true },
+            Line = (_, end) => new CameraTraceResult(0.5f, new Vector3(-40f, 0f, 0f), Vector3.UnitX, false, false, 0,
+                WarpzoneTransformChain.Identity),
+        };
+        CameraTraceResult r = ChasePlacement.PullBack(w, Vector3.Zero, new Vector3(-80f, 0f, 0f), Vector3.UnitX);
+        // QC/ChaseCamera: lt.endpos − forward * mins.z = (−40,0,0) − (1,0,0)·(−8) = (−32,0,0)
+        Assert.Equal(new Vector3(-32f, 0f, 0f), r.EndPos);
+    }
+
+    [Collection("GlobalState")]
+    public class Warpzones
+    {
+        private static WarpzoneManager TwoZonePair()
+        {
+            var mgr = new WarpzoneManager();
+            mgr.Spawn(new Vector3(0, 0, 0), new Vector3(0, 0, 0), "wzA", "wzB",
+                new Vector3(-8, -64, -64), new Vector3(8, 64, 64));
+            mgr.Spawn(new Vector3(100, 0, 0), new Vector3(0, 180, 0), "wzB", "wzA",
+                new Vector3(-8, -64, -64), new Vector3(8, 64, 64));
+            mgr.Link();
+            return mgr;
+        }
+
+        [Fact]
+        public void PullBack_Through_A_Portal_Lands_On_The_Far_Side_Facing_Back_Through_It()
+        {
+            WarpzoneManager mgr = TwoZonePair();
+            var world = new TraceWorldQuery(() => new MissTrace(), zones: () => mgr);
+            var angles = Vector3.Zero; // looking +X, so the pull-back runs −X through the IN plane at x = 0
+            CameraTraceResult tr = world.TraceBox(new Vector3(50f, 0f, 0f), ChasePlacement.BoxMins,
+                ChasePlacement.BoxMaxs, new Vector3(-50f, 0f, 0f));
+            Assert.Equal(1, tr.ZonesCrossed);
+
+            ViewPose p = ChasePlacement.Place(world, new Vector3(50f, 0f, 0f), new Vector3(-50f, 0f, 0f), angles);
+            CamAssert.Near(tr.EndPos, p.Origin, 0.05f);
+            CamAssert.Near(tr.Transform.TransformDirection(Vector3.UnitX), p.Forward, 1e-3f);
+        }
+
+        [Fact]
+        public void No_Zone_Provider_Is_A_Plain_Trace()
+        {
+            var trace = new MissTrace();
+            var world = new TraceWorldQuery(() => trace);
+            CameraTraceResult tr = world.TraceLine(new Vector3(50f, 0f, 0f), new Vector3(-50f, 0f, 0f));
+            Assert.Equal(0, tr.ZonesCrossed);
+            Assert.Equal(1, trace.Calls);
+            Assert.Equal(MoveFilter.WorldOnly, trace.LastFilter);
+        }
+    }
+}
+
+internal sealed class MissTrace : ITraceService
+{
+    public int Calls;
+    public MoveFilter LastFilter;
+    public TraceResult Trace(Vector3 start, Vector3 mins, Vector3 maxs, Vector3 end, MoveFilter filter, Entity? ignore)
+    {
+        Calls++;
+        LastFilter = filter;
+        return TraceResult.Miss(end);
+    }
+    public int PointContents(Vector3 point) => 7;
+    public bool CheckPvs(Vector3 viewpoint, Vector3 target) => true;
+}
+
+public class TraceWorldQueryTests
+{
+    private static BspData TwoClusterBsp() => new()
+    {
+        Planes = new[] { new BspPlane(new Vector3(1, 0, 0), 0f) },
+        Nodes = new[] { new BspNode(0, -1, -2) },
+        Leafs = new[] { new BspLeaf(0, 0, 0, 0, 0, 0), new BspLeaf(1, 0, 0, 0, 0, 0) },
+        Vis = new BspVis(2, 1, new byte[] { 0b0000_0001, 0b0000_0010 }), // each cluster sees only itself
+    };
+
+    [Fact]
+    public void No_Collision_World_Misses_And_Reads_Empty()
+    {
+        var w = new TraceWorldQuery(() => null);
+        CameraTraceResult r = w.TraceBox(Vector3.Zero, -Vector3.One, Vector3.One, new Vector3(10f, 0f, 0f));
+        Assert.False(r.Hit);
+        Assert.Equal(new Vector3(10f, 0f, 0f), r.EndPos);
+        Assert.Equal(0, w.PointContents(Vector3.Zero));
+    }
+
+    [Fact]
+    public void Without_Pvs_Every_Query_Degrades_To_Visible()
+    {
+        // A .vmap map: collision but no BSP at all.
+        var w = new TraceWorldQuery(() => new MissTrace(), () => null);
+        Assert.False(w.HasPvs);
+        Assert.Equal(-1, w.LeafAt(Vector3.Zero));
+        Assert.Equal(-1, w.ClusterAt(Vector3.Zero));
+        Assert.True(w.ClustersVisible(0, 1));
+        Assert.True(w.PointsPotentiallyVisible(new Vector3(10, 0, 0), new Vector3(-10, 0, 0)));
+        Assert.Equal(7, w.PointContents(Vector3.Zero));
+    }
+
+    [Fact]
+    public void Unvised_Bsp_Has_Leaves_But_No_Clusters()
+    {
+        BspData vised = TwoClusterBsp();
+        var bsp = new BspData
+        {
+            Planes = vised.Planes, Nodes = vised.Nodes, Leafs = vised.Leafs,
+            Vis = new BspVis(0, 0, Array.Empty<byte>()),
+        };
+        var w = new TraceWorldQuery(() => null, () => new BspPvs(bsp));
+        Assert.False(w.HasPvs);
+        Assert.Equal(1, w.LeafAt(new Vector3(-10, 0, 0)));
+        Assert.Equal(-1, w.ClusterAt(new Vector3(-10, 0, 0)));
+        Assert.True(w.PointsPotentiallyVisible(new Vector3(10, 0, 0), new Vector3(-10, 0, 0)));
+    }
+
+    [Fact]
+    public void Vised_Bsp_Answers_Leaf_Cluster_And_Visibility()
+    {
+        var pvs = new BspPvs(TwoClusterBsp());
+        var w = new TraceWorldQuery(() => null, () => pvs);
+        Assert.True(w.HasPvs);
+        var front = new Vector3(10, 0, 0);
+        var back = new Vector3(-10, 0, 0);
+        Assert.Equal(0, w.ClusterAt(front));
+        Assert.Equal(1, w.ClusterAt(back));
+        Assert.True(w.ClustersVisible(0, 0));
+        Assert.False(w.ClustersVisible(0, 1));
+        Assert.True(w.ClustersVisible(-1, 1)); // unknown cluster → conservative
+        Assert.False(w.PointsPotentiallyVisible(front, back));
+    }
+
+    [Fact]
+    public void Providers_Are_Read_Per_Call_So_A_Map_Change_Is_Seen()
+    {
+        BspPvs? current = null;
+        var w = new TraceWorldQuery(() => null, () => current);
+        Assert.False(w.HasPvs);
+        current = new BspPvs(TwoClusterBsp());
+        Assert.True(w.HasPvs);
+    }
+}
+
+public class InterpolatedEntitySamplerTests
+{
+    private sealed class FakeSource : IInterpolatedEntitySource
+    {
+        public readonly Dictionary<int, NetEntityState> States = new();
+        public readonly Dictionary<int, Vector3> Interp = new();
+        public int ViewAnglesFor;
+        public float LastTime;
+
+        public void CopyIds(List<int> into)
+        {
+            into.Clear();
+            into.AddRange(States.Keys);
+            into.Sort();
+        }
+
+        public bool TryGetState(int id, out NetEntityState state) => States.TryGetValue(id, out state);
+
+        public bool TrySampleInterpolated(int id, float time, out Vector3 origin, out Vector3 angles)
+        {
+            LastTime = time;
+            angles = new Vector3(0f, 45f, 0f);
+            return Interp.TryGetValue(id, out origin);
+        }
+
+        public bool TryGetViewAngles(int id, float time, out Vector3 viewAngles)
+        {
+            viewAngles = new Vector3(5f, 6f, 0f);
+            return id == ViewAnglesFor;
+        }
+    }
+
+    private static NetEntityState State(NetEntityKind kind, Vector3 origin, NetEntityFlags flags = 0, int colormap = 0)
+        => new() { Kind = kind, Origin = origin, Angles = new Vector3(0f, 90f, 0f), Flags = flags, Colormap = colormap };
+
+    [Fact]
+    public void Lists_Entities_Ascending_With_Kind_Team_And_Dead()
+    {
+        var src = new FakeSource();
+        src.States[9] = State(NetEntityKind.Projectile, Vector3.Zero);
+        src.States[2] = State(NetEntityKind.Player, Vector3.Zero, NetEntityFlags.Dead, colormap: 5);
+        src.States[4] = State(NetEntityKind.Gib, Vector3.Zero);
+        src.States[6] = State(NetEntityKind.None, Vector3.Zero);
+        var list = new List<CameraEntity>();
+        new InterpolatedEntitySampler(src).GetEntities(list);
+        Assert.Equal(new[]
+        {
+            new CameraEntity(2, CameraEntityKind.Player, 5, true),
+            new CameraEntity(4, CameraEntityKind.Other, 0, false),
+            new CameraEntity(9, CameraEntityKind.Projectile, 0, false),
+        }, list);
+
+        var ids = new List<int>();
+        InterpolatedEntitySampler.CollectIds(new InterpolatedEntitySampler(src), CameraEntityKind.Player, list, ids);
+        Assert.Equal(new[] { 2 }, ids);
+    }
+
+    [Fact]
+    public void Samples_The_Interpolated_Pose_At_The_Requested_Time()
+    {
+        var src = new FakeSource();
+        src.States[3] = State(NetEntityKind.Player, new Vector3(1f, 1f, 1f));
+        src.Interp[3] = new Vector3(50f, 60f, 70f);
+        var sampler = new InterpolatedEntitySampler(src);
+        Assert.True(sampler.TrySample(3, 12.5, out EntityPose p));
+        Assert.Equal(12.5f, src.LastTime);
+        Assert.Equal(new Vector3(50f, 60f, 70f), p.Origin);
+        Assert.Equal(new Vector3(0f, 45f, 0f), p.Angles);
+        Assert.Null(p.ViewAngles);
+    }
+
+    [Fact]
+    public void Falls_Back_To_The_Raw_State_Without_Interpolation_And_Reports_View_Angles_When_Known()
+    {
+        var src = new FakeSource { ViewAnglesFor = 3 };
+        src.States[3] = State(NetEntityKind.Player, new Vector3(1f, 2f, 3f));
+        var sampler = new InterpolatedEntitySampler(src);
+        Assert.True(sampler.TrySample(3, 0.0, out EntityPose p));
+        Assert.Equal(new Vector3(1f, 2f, 3f), p.Origin);   // cl_nolerp / no sample → newest decoded state
+        Assert.Equal(new Vector3(0f, 90f, 0f), p.Angles);
+        Assert.Equal(new Vector3(5f, 6f, 0f), p.ViewAngles);
+        Assert.False(sampler.TrySample(99, 0.0, out _));
+    }
+}

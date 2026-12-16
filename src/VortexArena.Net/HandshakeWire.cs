@@ -1,0 +1,87 @@
+namespace VortexArena.Net;
+
+/// <summary>
+/// The [T80] additions to the native handshake, as codecs the server and client share. Each one is a TAIL: it
+/// is written after the fields the message already had, and a reader that finds no bytes left takes the old
+/// meaning. The protocol version still moves (v36) because the build-parity gate is what keeps mismatched
+/// builds apart, but a tail that is optional on read keeps a half-written packet from being misparsed.
+///
+/// <para>Message shapes after the control byte:</para>
+/// <list type="bullet">
+///   <item><c>HandshakeRequest</c>: parity, name, public key, then <b><c>u8 intent</c></b> (<see cref="JoinIntent"/>).</item>
+///   <item><c>HandshakeChallenge</c>: challenge, then <b><c>u8 flags</c></b> (<see cref="ChallengeFlags"/>).</item>
+///   <item><c>HandshakeAuth</c>: signature, then <b><c>u16 len + password proof</c></b> (0 = none sent).</item>
+///   <item><c>HandshakeRedirect</c> (new): <c>string address, string reason</c>.</item>
+/// </list>
+/// </summary>
+public static class HandshakeWire
+{
+    /// <summary>What the server tells the client alongside its challenge.</summary>
+    [Flags]
+    public enum ChallengeFlags : byte
+    {
+        None = 0,
+
+        /// <summary>The server has <c>sv_password</c> set: answer with a <see cref="JoinPassword"/> proof.</summary>
+        PasswordRequired = 1,
+    }
+
+    /// <summary>Longest redirect address accepted from a server. A host:port is far shorter; the cap only keeps a
+    /// hostile server from handing the client something absurd to resolve and show.</summary>
+    public const int MaxRedirectAddressLength = 255;
+
+    public static void WriteIntent(BitWriter w, JoinIntent intent) => w.WriteByte((byte)intent);
+
+    /// <summary>Read the intent tail. Absent (an older writer) or unknown values mean <see cref="JoinIntent.Play"/>:
+    /// a client never gets MORE access by sending a value this build does not know.</summary>
+    public static JoinIntent ReadIntent(ref BitReader r)
+    {
+        if (r.BadRead || r.Remaining < 1) return JoinIntent.Play;
+        int v = r.ReadByte();
+        return v == (int)JoinIntent.Spectate ? JoinIntent.Spectate : JoinIntent.Play;
+    }
+
+    public static void WriteChallengeFlags(BitWriter w, ChallengeFlags flags) => w.WriteByte((byte)flags);
+
+    public static ChallengeFlags ReadChallengeFlags(ref BitReader r)
+    {
+        if (r.BadRead || r.Remaining < 1) return ChallengeFlags.None;
+        return (ChallengeFlags)r.ReadByte();
+    }
+
+    public static void WritePasswordProof(BitWriter w, ReadOnlySpan<byte> proof)
+    {
+        w.WriteUShort(proof.Length);
+        w.WriteBytes(proof);
+    }
+
+    /// <summary>Read the proof tail; empty when absent or malformed (which the server treats as "no password").</summary>
+    public static byte[] ReadPasswordProof(ref BitReader r)
+    {
+        if (r.BadRead || r.Remaining < 2) return Array.Empty<byte>();
+        int len = r.ReadUShort();
+        if (len == 0 || len > 256) return Array.Empty<byte>();
+        byte[] proof = r.ReadBytes(len).ToArray();
+        return r.BadRead ? Array.Empty<byte>() : proof;
+    }
+
+    public static void WriteRedirect(BitWriter w, string address, string reason)
+    {
+        w.WriteString(address);
+        w.WriteString(reason);
+    }
+
+    /// <summary>Read a redirect body. False when it is malformed or the address is empty, too long or contains
+    /// characters no host:port has; the client then treats the packet as a plain refusal.</summary>
+    public static bool TryReadRedirect(ref BitReader r, out string address, out string reason)
+    {
+        address = r.ReadString().Trim();
+        reason = r.ReadString();
+        if (r.BadRead || address.Length == 0 || address.Length > MaxRedirectAddressLength)
+            return false;
+        foreach (char c in address)
+            if (char.IsWhiteSpace(c) || char.IsControl(c) || c is '/' or '\\' or '@' or '?' or '#')
+                return false;
+        return true;
+    }
+}

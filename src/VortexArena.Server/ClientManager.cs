@@ -40,6 +40,14 @@ public sealed class ClientManager
         /// <summary>Reusable position in the server's client table (QC sv_entnum order).</summary>
         public int ClientSlot { get; internal set; }
 
+        /// <summary>
+        /// [T80] Admitted as a spectator for the whole connection (<c>JoinIntent.Spectate</c> on a server with no
+        /// relay). <see cref="JoinAllowed"/> refuses this client, so a spectator who got in without passing the
+        /// player allowlist cannot type <c>join</c> to take a seat. Set by the network host right after
+        /// <see cref="ClientConnect"/>; a bot or a listen host's own client never has it.
+        /// </summary>
+        public bool SpectatorOnly { get; set; }
+
         /// <summary>QC <c>.jointime</c>: sim time the client joined as a player (0 while observing).</summary>
         public float JoinTime { get; internal set; }
 
@@ -380,6 +388,8 @@ public sealed class ClientManager
     {
         ClientInfo? info = InfoOf(p);
         if (info is null) return false;
+        if (info.SpectatorOnly) // [T80] connected to watch only; see ClientInfo.SpectatorOnly
+            return false;
         if (now < info.JoinTime + MinSpecTime) // QC: time < jointime + MIN_SPEC_TIME
             return false;
         if (_teamplay.IsTeamGame && TeamsLocked) // QC: teamplay && lockteams
@@ -566,8 +576,9 @@ public sealed class ClientManager
         // server clears the former (sv_spectate 0) and, for a single-player campaign, opts the host out of the
         // latter so it spawns straight into the level instead of spectating it (CampaignHostAutojoin).
         bool campaignHold = Api.Cvars.GetFloat("g_campaign") != 0f && !CampaignHostAutojoin;
-        bool spectateOnly = Api.Services is not null
-            && (Api.Cvars.GetFloat("sv_spectate") != 0f || campaignHold);
+        bool spectateOnly = (Api.Services is not null
+            && (Api.Cvars.GetFloat("sv_spectate") != 0f || campaignHold))
+            || InfoOf(p)?.SpectatorOnly == true; // [T80] held for the whole connection, no autojoin retries
         // QC: autojoin unless held as a spectator (sv_spectate / g_campaign). Not gated on warmup (joinable).
         if (earlyJoinRequested || !spectateOnly)
         {

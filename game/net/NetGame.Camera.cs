@@ -32,6 +32,16 @@ public sealed partial class NetGame : Node3D
     private bool LiveDirectorDrivesCamera => _spectatorCam is null && _cameraHost is { DrivingCamera: true };
 
     /// <summary>
+    /// [T77] True when the game camera is NOT at the viewed player's own eye: FirstPersonView's chase (death cam,
+    /// event chase, chase_active) or a live camera director. Everything that belongs to the first-person eye — the
+    /// weapon viewmodel (a child of the camera), the porto preview, the zoom reticle, the hook rope's gun origin,
+    /// shownames' chase handling — keys on this instead of FirstPersonView.ChaseActive, which a director-driven
+    /// frame never updates (UpdateCamera is skipped), so following a player first-person and switching to a
+    /// director would otherwise leave the spectatee's gun floating in front of a chase camera.
+    /// </summary>
+    private bool CameraDetachedFromEye => _view.ChaseActive || LiveDirectorDrivesCamera;
+
+    /// <summary>
     /// [T77] Build the camera-director host and its directors. In a demo replay also build the SpectatorCamera
     /// (the free-roam view that replaces the first-person predicted eye — UpdateCamera is gated off while it
     /// exists) and point the host at it; otherwise point the host at the game camera for the live seam.
@@ -51,7 +61,8 @@ public sealed partial class NetGame : Node3D
                 () => Api.Services is null ? null : Api.Trace,
                 () => _render?.Pvs,
                 () => _view.MapWarpzones ?? WarpzoneTrace.AmbientManager),
-            Clock = () => _renderClock,
+            // The clock remote models are drawn at, not _renderClock (a snapshot behind it): see RemoteRenderTime.
+            Clock = () => _client?.RemoteRenderTime ?? 0f,
             DesiredDirector = DesiredCameraDirector,
         };
         host.Core.Register(new FreeFlyDirector());
@@ -66,6 +77,7 @@ public sealed partial class NetGame : Node3D
             _spectatorCam.MakeCurrent();
             host.Target = _spectatorCam;
             host.InputSource = _spectatorCam.PollInput;
+            host.FallbackDirector = () => _spectatorCam?.DefaultDirector; // a stale cvar must not freeze the replay
         }
         else
         {
@@ -95,7 +107,7 @@ public sealed partial class NetGame : Node3D
 
     /// <summary>
     /// The director the host should run this frame. Replay: <c>cl_camera_director</c> if set, else the spectator's
-    /// own FreeFly/Follow choice. Live: <c>cl_camera_director</c>, but only while observing or following someone —
+    /// own FreeFly/Follow choice (also the host's fallback when the cvar names an unknown director). Live: <c>cl_camera_director</c>, but only while observing or following someone —
     /// a director never replaces a PLAYING client's own eye — and never over the <c>--observe</c> pin or the
     /// editor's ortho view, which own the camera outright.
     /// </summary>

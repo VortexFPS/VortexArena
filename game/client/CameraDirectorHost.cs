@@ -46,7 +46,9 @@ public sealed partial class CameraDirectorHost : Node
     /// <summary>The static world (null = no collision, no PVS).</summary>
     public IWorldQuery? World { get; set; }
 
-    /// <summary>The render clock the sampler interpolates at (NetGame._renderClock).</summary>
+    /// <summary>The entity render clock the sampler interpolates at — ClientNet.RemoteRenderTime, the clock remote
+    /// models are DRAWN at, so the camera and its subject come from one lerp (not NetGame._renderClock, which runs
+    /// about a snapshot behind it).</summary>
     public Func<double>? Clock { get; set; }
 
     /// <summary>This frame's camera input (null = none).</summary>
@@ -58,8 +60,16 @@ public sealed partial class CameraDirectorHost : Node
     /// </summary>
     public Func<string?>? DesiredDirector { get; set; }
 
-    /// <summary>An externally decided follow target (the live server's spectatee). Non-zero overrides
-    /// <see cref="CameraDirectorCore.FollowedId"/>; zero leaves the host's own choice alone.</summary>
+    /// <summary>
+    /// The director to run when <see cref="DesiredDirector"/> names one that is not registered (a stale cvar from a
+    /// config). The replay points this at the spectator's own FreeFly/Follow choice so a bad name never freezes the
+    /// only camera it has; live leaves it null, so a bad name means "the normal camera". Warned once either way.
+    /// </summary>
+    public Func<string?>? FallbackDirector { get; set; }
+
+    /// <summary>An externally decided follow target (the live server's spectatee), reconciled every frame by
+    /// <see cref="CameraDirectorCore.ApplyExternalFollow"/>: non-zero overrides the follow target, and a drop back
+    /// to zero clears a target that came from here (the viewer went back to free observing).</summary>
     public Func<int>? ExternalFollowId { get; set; }
 
     /// <summary>The fov (horizontal, 4:3 — the <c>fov</c> cvar unit) for a pose without one. Null = leave the
@@ -104,12 +114,8 @@ public sealed partial class CameraDirectorHost : Node
     /// leaves the input source alone (it drains accumulated mouse motion, which belongs to the frame's update).</summary>
     public CameraContext BuildContext(float dt, bool pollInput = true)
     {
-        int external = ExternalFollowId?.Invoke() ?? 0;
-        if (external != 0 && external != Core.FollowedId)
-        {
-            Core.FollowedId = external;
-            Core.StartBlend(SwitchBlendSeconds);
-        }
+        if (ExternalFollowId is not null)
+            Core.ApplyExternalFollow(ExternalFollowId(), SwitchBlendSeconds);
         return new CameraContext(
             Clock?.Invoke() ?? 0.0,
             dt,
@@ -136,41 +142,41 @@ public sealed partial class CameraDirectorHost : Node
         float dt = (float)delta;
 
         Camera3D? cam = Target;
-        string? desired = cam is not null && GodotObject.IsInstanceValid(cam) ? DesiredDirector?.Invoke() : null;
-        if (string.IsNullOrEmpty(desired) || !Core.TryGet(desired, out _))
+        bool haveCam = cam is not null && GodotObject.IsInstanceValid(cam);
+        string? director = null;
+        if (haveCam)
         {
-            if (!string.IsNullOrEmpty(desired) && desired != _warnedUnknown)
+            director = Core.ResolveDirector(DesiredDirector?.Invoke(), FallbackDirector?.Invoke(),
+                out string? unknown);
+            if (unknown is null)
+                _warnedUnknown = null;
+            else if (unknown != _warnedUnknown)
             {
-                _warnedUnknown = desired;
-                GD.PrintErr($"[camera] unknown camera director '{desired}' (camera_director list)");
+                _warnedUnknown = unknown;
+                GD.PrintErr($"[camera] unknown camera director '{unknown}' (camera_director list)"
+                            + (director is null ? "" : $"; using '{director}'"));
             }
-            if (Core.Active is not null)
-                Core.Deactivate();
+        }
+        if (director is null)
+        {
+            // Idle: still track the external follow target so a stop/start while the gate is closed is not missed.
+            if (ExternalFollowId is not null)
+                Core.ApplyExternalFollow(ExternalFollowId(), SwitchBlendSeconds);
+            Core.HostFrame(null, default, DrivingCamera, null, ReleaseWhenIdle, SwitchBlendSeconds);
             SetDriving(false);
             return;
         }
-        _warnedUnknown = null;
 
+        // The decisions (take-over seed + cut, switch blend, release when idle) live in the Godot-free core;
+        // ReadPose is only called when the host takes the camera over from the game.
         CameraContext ctx = BuildContext(dt);
-        if (Core.Active?.Name != desired)
-        {
-            // Taking the camera over from the game (first frame, or the live gate re-opened): start from what is
-            // on screen, so free fly continues from the first-person view rather than from a stale pose. That is a
-            // cut. Switching between two directors while already driving glides instead.
-            bool fromGame = !DrivingCamera;
-            if (fromGame)
-                Core.SeedPose(ReadPose(cam!));
-            Core.Activate(desired, fromGame ? CameraTransition.Cut : CameraTransition.Blend(SwitchBlendSeconds), ctx);
-        }
-
-        ViewPose? pose = Core.Update(ctx);
-        if (pose is null || (ReleaseWhenIdle && !Core.LastProduced && !Core.Blending))
+        ViewPose? pose = Core.HostFrame(director, ctx, DrivingCamera, () => ReadPose(cam!), ReleaseWhenIdle,
+            SwitchBlendSeconds);
+        if (pose is null)
         {
             SetDriving(false);
             return;
         }
-        if (!DrivingCamera)
-            Core.NotifyExternalCut(); // the view jumps from the game's camera to the director's
         Apply(cam!, pose.Value, DefaultFov?.Invoke());
         SetDriving(true);
     }

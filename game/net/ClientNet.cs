@@ -82,6 +82,15 @@ public sealed class ClientNet : IDisposable
 
     /// <summary>The latest server time carried by a snapshot (the clock we interpolate remote entities at).</summary>
     public float LatestServerTime { get; private set; }
+
+    /// <summary>
+    /// The ENTITY render clock: the time every remote entity model is drawn at (ClientEntityView) and the time a
+    /// camera director samples its subject at (T77), named once so the two cannot drift apart — a camera sampled
+    /// on another clock than the model it films trails or leads it by up to a snapshot interval. Today this is
+    /// <see cref="LatestServerTime"/> (the one-snapshot delay falls out of the two-snapshot lerp); it is NOT
+    /// NetGame's <c>_renderClock</c>, the local prediction/HUD clock slewed about one interval behind it.
+    /// </summary>
+    public float RemoteRenderTime => LatestServerTime;
     private bool _hasSnapshot;
     private float _lastMoveVarsTime = -1f;
     private float _lastResolvedMoveVarsTime = -1f;
@@ -1857,7 +1866,7 @@ public sealed class ClientNet : IDisposable
         int followId = SpectatingNetId;
         if (followId != 0)
         {
-            if (SampleRemote(followId, LatestServerTime, out origin, out angles))
+            if (SampleRemote(followId, RemoteRenderTime, out origin, out angles))
                 return true;
             if (TryGetViewedState(followId, out var state))
             {

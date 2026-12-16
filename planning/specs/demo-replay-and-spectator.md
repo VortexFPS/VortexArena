@@ -322,21 +322,25 @@ FirstPersonView construction). Orientation blends as a quaternion slerp, never a
 | Type | Role |
 |---|---|
 | `ICameraDirector` | `Name`, `IsTimePure`, `Enter(ctx, fromPose)`, `Exit()`, `Evaluate(in CameraContext) → ViewPose?` (null = no opinion, host holds), `WantsCut` (this pose is a deliberate discontinuity). |
-| `CameraContext` | `Time` (render clock — the sampler interpolates here; on a replay it follows the playhead), `Dt` (real frame delta, for interactive smoothing only), `Sampler`, `World`, `FollowedId` (host-owned "who we watch"; the live spectatee on a server, the F-cycled player in a replay), `Input`. |
-| `IEntitySampler` | `GetEntities(list)` (ascending ids; kind, team, dead) and `TrySample(id, time) → EntityPose` (origin, body angles, and `ViewAngles` only when truly known — the live spectatee today, every player once format v3 records them). False = "not here now", never "gone for good". |
+| `CameraContext` | `Time` (the ENTITY render clock, `ClientNet.RemoteRenderTime` — the time remote models are drawn at and the sampler interpolates at; not NetGame's `_renderClock`, which runs about a snapshot behind it; on a replay it follows the playhead), `Dt` (real frame delta, for interactive smoothing only), `Sampler`, `World`, `FollowedId` (host-owned "who we watch"; the live spectatee on a server, the F-cycled player in a replay), `Input`. |
+| `IEntitySampler` | `GetEntities(list)` (ascending ids; kind, team, dead) and `TrySample(id, time) → EntityPose` (origin, body angles, and `ViewAngles` only when truly known — the live spectatee today, every player once format v3 records them). False = "not here now", never "gone for good". `IsTimeAddressable`: true only when any time answers correctly (a demo-frame sampler, test fakes); the live `InterpolatedEntitySampler` is false — it holds two snapshots per entity and clamps a time outside them to the nearest. |
 | `IWorldQuery` | World-only `TraceLine`/`TraceBox` (warpzone-aware: the result carries `ZonesCrossed` and the start→end portal transform), `PointContents`, and PVS: `HasPvs`, `LeafAt`, `ClusterAt`, `ClustersVisible`, `PointsPotentiallyVisible`. Without PVS (`.vmap`, unvised BSP) leaf/cluster read −1 and visibility reads true, so a room heuristic falls back to traces. |
-| `CameraDirectorCore` | The host's decisions, Godot-free: registry, active director, Cut vs Blend(seconds) transitions (blend = the outgoing pose frozen, cross-faded with smoothstep into the incoming director's live pose; a `WantsCut` cancels it), `SetPose` (external placement: re-enters the director from there; a cut), the shared `FollowedId`, and a `Cut` event the replay core hooks `ClearTransients()` to. |
+| `CameraDirectorCore` | The host's decisions, Godot-free: registry, active director, Cut vs Blend(seconds) transitions (blend = the outgoing pose frozen, cross-faded with smoothstep into the incoming director's live pose; a `WantsCut` cancels it), `HostFrame` (one host frame: take-over seed + cut, switch blend, release-when-idle), `ResolveDirector` (an unknown name falls back to the context default, warned once), `ApplyExternalFollow` (the live spectatee; a drop to 0 clears it), `SetPose` (external placement: re-enters the director from there; a cut), the shared `FollowedId`, and a `Cut` event the replay core hooks `ClearTransients()` to. |
 | `ChasePlacement` | The traced pull-back (QC `View_EventChase` box `-12 -12 -8`/`12 12 8`, StartSolid line fallback) shared with the live `ChaseCamera`; through a warpzone it lands on the far side with the view carried through the portal transform. |
 | `TraceWorldQuery`, `InterpolatedEntitySampler` | The adapters: collision world + `BspPvs` + warpzones (all providers read per call, so a map change is seen), and the client's interpolated entity table (`ClientNetEntitySource` over `ClientNet`; identical for a replay host, a live connection and a relay viewer). |
 
 **Purity.** `IsTimePure` = `Evaluate` depends only on (`ctx.Time`, sampler, world) — no `Dt`, no input, no state
 carried across frames — so it is seek-safe and deterministic under capture. This is the cinematic spec's
-`EvaluateAt(t_demo, IEntitySampler)` contract; a scripted capture must refuse a director that is not time-pure.
-FreeFly and Follow are interactive and say so.
+`EvaluateAt(t_demo, IEntitySampler)` contract; a scripted capture must refuse a director that is not time-pure
+AND a sampler that is not time-addressable (`CameraDirectorCore.CanEvaluateDeterministically`). FreeFly and Follow
+are interactive and say so. **T75 therefore needs a demo-time-addressable sampler** (one that seeks the replay's
+recorded frames); the live interpolation adapter only answers for "now".
 
 **Refactored modes.** FreeFly and Follow are now `FreeFlyDirector`/`FollowDirector`; `SpectatorCamera` is only the
 replay's input source and render target (mouse look, movement binds, F cycles `FollowedId`). Behaviour is unchanged
-except: Follow samples at the render clock (it used `LatestServerTime`, a snapshot ahead of the drawn model);
+except: Follow samples at `ctx.Time`, the entity render clock the renderer draws at (numerically the
+`LatestServerTime` the old code hard-coded — the director no longer hard-codes a clock, and `ClientEntityView` reads
+the same `RemoteRenderTime` property);
 it places the camera with the traced pull-back (warpzone-aware) instead of floating through walls; a lost target is
 held at its last spot and re-acquired (with a cut) when it returns, instead of dropping to FreeFly for good; and a
 target jump (seek, teleporter) cuts instead of gliding through the level.
@@ -345,7 +349,10 @@ target jump (seek, teleporter) cuts instead of gliding through the level.
 Replay default: Follow while a target is picked, else FreeFly. Live (a normal server or a relay): a director drives
 the game camera only while the local client is observing or following someone, never a playing client's own eye,
 never over `--observe` or the editor ortho view; when the director has no opinion the view goes back to
-FirstPersonView. That live path is a seam for T79, not a shipped mode.
+FirstPersonView. While a director drives, everything tied to the first-person eye (viewmodel, porto preview,
+reticle, hook-rope gun origin, shownames' chase arm) treats the view as detached (`NetGame.CameraDetachedFromEye`).
+When the server stops the follow (spectatee back to 0) the host clears the follow target it was given. That live
+path is a seam for T79, not a shipped mode.
 
 **Known gaps.** The live `ChaseCamera` (the player's own death/vehicle cam) still traces without warpzone recursion
 — routed through `ChasePlacement` byte-identically, gap documented on `ChaseCamera.LivePlainWorld`. The replay camera

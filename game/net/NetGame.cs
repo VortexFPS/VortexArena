@@ -4561,9 +4561,8 @@ public sealed partial class NetGame : Node3D
         // leave the menu / the next match's visuals frozen at the old factor.
         VortexArena.Game.Client.ClientRenderTime.Scale = 1f;
 
-        // [T62/T63] Finalize any in-flight demo recording (writes the seek index + patches the duration, so a
-        // quit mid-match still leaves a playable file) and release the playback reader's file handle.
-        StopDemoRecording();
+        // [T62/T63] Release the playback reader's file handle. (The in-flight recording is finalized AFTER the
+        // sim worker is joined below — [T76]: stopping it here raced the worker's last RecordTick.)
         _demoPlayback?.Dispose();
         _demoPlayback = null;
 
@@ -4604,6 +4603,9 @@ public sealed partial class NetGame : Node3D
         // late main-thread _Process this frame takes no lock. No-op when not threaded (both null).
         _serverThread?.Dispose();
         _serverThread = null;
+        // [T62/T76] Finalize any in-flight demo recording (seek index + patched duration, so a quit mid-match
+        // still leaves a playable file) — now that no worker tick can be inside DemoSink.RecordTick.
+        StopDemoRecording();
         if (_server is not null)
             _server.SimGate = null;
         if (_musicPlayer is not null && Godot.GodotObject.IsInstanceValid(_musicPlayer))

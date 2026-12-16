@@ -37,6 +37,11 @@ public sealed class DemoRecorder : IDemoSink, IDisposable
     /// ticks at 72 Hz). Denser keyframes = faster seeks but a larger file.</summary>
     public const float DefaultKeyframeIntervalSeconds = 5f;
 
+    // [T76] Serializes the sim-thread taps (RecordTick/RecordEventPacket/AddRosterEntry, on the worker when
+    // sv_threaded) against Stop, which the console `stop` command and shutdown call from the MAIN thread. Without
+    // it a stop landing mid-RecordTick disposed the writer under the encoder (a torn final frame, or an
+    // ObjectDisposedException on the worker). Uncontended in the common case: one Monitor enter per tick.
+    private readonly object _sync = new();
     private readonly DemoFormat.Writer _writer;
     private readonly DemoHeaderInfo _header; // live: roster catch-up appends here, serialized in the Finish trailer
     private readonly float _keyframeInterval;
@@ -83,12 +88,15 @@ public sealed class DemoRecorder : IDemoSink, IDisposable
     /// </summary>
     public void AddRosterEntry(DemoRosterEntry entry)
     {
-        if (_stopped)
-            return;
-        for (int i = 0; i < _header.Roster.Count; i++)
-            if (_header.Roster[i].NetId == entry.NetId)
+        lock (_sync)
+        {
+            if (_stopped)
                 return;
-        _header.Roster.Add(entry);
+            for (int i = 0; i < _header.Roster.Count; i++)
+                if (_header.Roster[i].NetId == entry.NetId)
+                    return;
+            _header.Roster.Add(entry);
+        }
     }
 
     /// <summary>Open <paramref name="path"/> for writing (creating its directory) and start a recorder on it.</summary>
@@ -104,6 +112,12 @@ public sealed class DemoRecorder : IDemoSink, IDisposable
 
     /// <inheritdoc />
     public void RecordTick(float serverTime, IReadOnlyDictionary<int, NetEntityState> entities)
+    {
+        lock (_sync)
+            RecordTickLocked(serverTime, entities);
+    }
+
+    private void RecordTickLocked(float serverTime, IReadOnlyDictionary<int, NetEntityState> entities)
     {
         if (_stopped)
             return;
@@ -139,19 +153,25 @@ public sealed class DemoRecorder : IDemoSink, IDisposable
         // Events are flushed after the snapshot each tick, so the last recorded tick is their timestamp. A
         // packet arriving before any entity frame has no time anchor on the demo timeline — drop it (only
         // possible in the sub-tick window between attaching the sink and the first broadcast).
-        if (_stopped || !_hasFrame || packet.IsEmpty)
-            return;
-        _writer.WriteEventPacket(_lastTick, _lastServerTime, packet, reliable);
+        lock (_sync)
+        {
+            if (_stopped || !_hasFrame || packet.IsEmpty)
+                return;
+            _writer.WriteEventPacket(_lastTick, _lastServerTime, packet, reliable);
+        }
     }
 
     /// <summary>Finalize the demo (write the keyframe index, patch duration/frame count, close the file).
     /// Idempotent; the host calls it on the <c>stop</c> command, at match boundaries, and on shutdown.</summary>
     public void Stop()
     {
-        if (_stopped)
-            return;
-        _stopped = true;
-        _writer.Dispose();
+        lock (_sync)
+        {
+            if (_stopped)
+                return;
+            _stopped = true;
+            _writer.Dispose();
+        }
     }
 
     public void Dispose() => Stop();

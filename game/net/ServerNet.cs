@@ -91,13 +91,11 @@ public sealed class ServerNet : IDisposable
     /// and observer join-edges are suppressed so viewers stay free-flying spectators.</summary>
     public VortexArena.Net.Demo.IReplayEntitySource? ReplaySource { get; set; }
 
-    /// <summary>[T63] Re-broadcast a recorded server→client wire packet (an effect/sound/notification bundle,
-    /// leading control byte included) to every viewer — the replay host emits these as the demo playhead
-    /// crosses their recorded timestamps.
-    /// <para>Routes through <see cref="BroadcastPacket"/>, not the transport directly: today's only caller is
-    /// the replay drive in NetGame._Process (main thread, where this is a straight passthrough), but going
-    /// through the funnel keeps it ordered against worker-staged outbox packets and safe if it is ever called
-    /// from the sim worker.</para></summary>
+    /// <summary>[T63] Broadcast a raw server→client wire packet (leading control byte included) to every viewer.
+    /// <para>The replay drive no longer uses this: recorded events are drained by <see cref="FlushReplayEvents"/>
+    /// inside the encode so they stay ordered after their snapshot ([T76]). Kept for hosts that inject packets
+    /// of their own (the relay, T80). Routes through <see cref="BroadcastPacket"/>, so it is outbox-safe from
+    /// the sim worker.</para></summary>
     public void BroadcastRaw(ReadOnlySpan<byte> packet, bool reliable) => BroadcastPacket(packet, reliable);
 
     // Reused writers (the networking spec's allocation discipline: one writer per send path, reset+refilled).
@@ -3277,7 +3275,7 @@ public sealed class ServerNet : IDisposable
         // conservatively keeps every recorded entity; antilag rings are pointless here (no shooting).
         if (ReplaySource is not null)
         {
-            ReplaySource.CopyEntities(_entityScratch);
+            ReplaySource.CopyEntities(_entityScratch, now); // [T76] `now` rebases recorded absolute times
             return;
         }
 
@@ -4601,6 +4599,28 @@ public sealed class ServerNet : IDisposable
         FlushFireballBlasts();
         FlushSounds();
         FlushNotifications();
+        FlushReplayEvents();
+    }
+
+    private readonly List<VortexArena.Net.Demo.DemoEventPacket> _replayEvents = new();
+
+    /// <summary>
+    /// [T76] Re-broadcast the recorded event packets the demo playhead crossed. Drained HERE — inside the same
+    /// encode, right after the snapshot carrying the matching recorded entity state — instead of from the replay
+    /// drive in NetGame._Process: there they went straight to the transport before the tick that built the
+    /// snapshot, so a viewer could get a projectile's sound before the projectile, and on a threaded host they
+    /// skipped the worker outbox altogether and raced the staged snapshots. Live order is snapshot, then this
+    /// tick's events (the recorder stamps events with the tick just recorded); this keeps it. A replay world is
+    /// inert, so the live effect/sound/notification queues above are empty and add nothing in between.
+    /// </summary>
+    private void FlushReplayEvents()
+    {
+        if (ReplaySource is null)
+            return;
+        ReplaySource.DrainEvents(_replayEvents);
+        for (int i = 0; i < _replayEvents.Count; i++)
+            BroadcastPacket(_replayEvents[i].Data, _replayEvents[i].Reliable);
+        _replayEvents.Clear();
     }
 
     private void CaptureFireballBlast(FireballBlastEffect effect)

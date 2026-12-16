@@ -1078,7 +1078,8 @@ public sealed partial class NetGame : Node3D
         bool wantThreaded =
             _sharedCvars is not null
             && (!_sharedCvars.Has("sv_threaded") || _sharedCvars.GetFloat("sv_threaded") != 0f)
-            && DisplayServer.GetName() != "headless";
+            && DisplayServer.GetName() != "headless"
+            && !IsReplay; // [T76] replay = one thread: playhead advance, entity copy and event drain stay ordered (NetGame.Replay.cs)
         bool unifyStore = _sharedCvars is not null && !wantThreaded;
 
         _serverWorld = new GameWorld(collision, mapEntities,
@@ -4838,9 +4839,9 @@ public sealed partial class NetGame : Node3D
         // gibs, entity/player animators, ambient emitters, faithful particles) — the port of DP scaling cl.time
         // (which ALL CSQC animation reads) by movevars_timescale, so a slowmo/paused sim slows/freezes the
         // client visuals in lockstep instead of leaving them running on wall clock.
-        VortexArena.Game.Client.ClientRenderTime.Scale = slowmo;
+        VortexArena.Game.Client.ClientRenderTime.Scale = slowmo * ReplayVisualTimeScale(); // [T76] visuals follow the demo playhead
 
-        DriveReplay(dt); // [T63] advance the demo playhead + re-broadcast crossed events (NetGame.Replay.cs)
+        DriveReplay(dt); // [T63/T76] advance the demo playhead; crossed events go out after the snapshot (NetGame.Replay.cs)
 
         // Drive the listen server (if any) by real elapsed time — it runs its fixed ticks, pulls each client's
         // queued input, simulates, and broadcasts snapshots.

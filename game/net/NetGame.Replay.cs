@@ -73,19 +73,37 @@ public sealed partial class NetGame : Node3D
 
     // [T63] Replay drive (the two-clock model, spec §3): advance the demo playhead by real time × speed
     // BEFORE the server tick so BuildEntitySet injects the fresh recorded set (the sim/snapshot clock keeps
-    // running at real time — pause freezes the entities, not the stream), then re-broadcast the recorded
-    // event packets the playhead crossed so effects/sounds/kill-feed re-fire exactly like live.
+    // running at real time — pause freezes the entities, not the stream). [T76] The crossed event packets are
+    // NOT sent from here any more: ServerNet.FlushReplayEvents drains them inside the encode, after the snapshot
+    // that carries their entity state, so a viewer gets them in live order. Replay hosts are single-threaded
+    // (StartListenServer), so this, the copy and the drain all run on the main thread in that order.
     private void DriveReplay(float dt)
     {
         if (_demoPlayback is null || _server is null)
             return;
-        _demoPlayback.Advance(dt);
-        System.Collections.Generic.IReadOnlyList<VortexArena.Net.Demo.DemoEventPacket> demoEvents =
-            _demoPlayback.PendingEvents;
-        for (int i = 0; i < demoEvents.Count; i++)
-            _server.BroadcastRaw(demoEvents[i].Data, demoEvents[i].Reliable);
-        _demoPlayback.ClearPendingEvents();
+        using (VortexArena.Common.Diagnostics.Prof.Sample("replay.drive"))
+            _demoPlayback.Advance(dt);
     }
+
+    /// <summary>[T76] The factor the client's visual clocks run at on top of slowmo: the playhead's
+    /// <see cref="VortexArena.Net.Demo.DemoPlayback.VisualTimeScale"/> in a replay (pause freezes smoke and legs,
+    /// slow motion slows them, rewind freezes them), 1 everywhere else.</summary>
+    private float ReplayVisualTimeScale() => _demoPlayback?.VisualTimeScale ?? 1f;
+
+    /// <summary>[T76] DemoEventIndex mirrors three NetControl bytes (the enum lives in this assembly, which the
+    /// pure library cannot reference). Checked when a replay opens so a renumbering fails loudly instead of
+    /// silently leaving sound loops keyed to the wrong entities.</summary>
+    private static bool DemoEventControlBytesMatch()
+        => VortexArena.Net.Demo.DemoEventIndex.ControlEventBundle == (byte)NetControl.EventBundle
+           && VortexArena.Net.Demo.DemoEventIndex.ControlReliableBundle == (byte)NetControl.ReliableBundle
+           && VortexArena.Net.Demo.DemoEventIndex.ControlSoundBundle == (byte)NetControl.SoundBundle;
+
+    /// <summary>[T76] Parse a demo time/speed console argument, refusing NaN/∞ (and junk, which ArgFloat would
+    /// read as 0) so a typo cannot freeze the playhead.</summary>
+    private static bool TryParseDemoNumber(string arg, out double value)
+        => double.TryParse(arg, System.Globalization.NumberStyles.Float,
+               System.Globalization.CultureInfo.InvariantCulture, out value)
+           && double.IsFinite(value);
 
     // =====================================================================================
     //  Demo record/replay wiring (T62/T63 — planning/specs/demo-replay-and-spectator.md)
@@ -115,6 +133,9 @@ public sealed partial class NetGame : Node3D
                 }
                 else
                 {
+                    if (!DemoEventControlBytesMatch())
+                        GD.PrintErr("[NetGame] DemoEventIndex control bytes no longer match NetControl — replayed sound loops will not follow their entities. Update DemoEventIndex.");
+                    playback.Log = msg => GD.Print(msg);
                     _demoPlayback = playback;
                     _server.ReplaySource = playback;
                     GD.Print($"[NetGame] replaying demo '{_replayDemoPath}' "
@@ -202,17 +223,27 @@ public sealed partial class NetGame : Node3D
         cmd.Register("demo_seek", "demo_seek <seconds> — seek demo playback to an absolute time", ctx =>
         {
             if (_demoPlayback is null) { ctx.Print("not playing a demo"); return true; }
-            _demoPlayback.Seek(ctx.ArgFloat(1));
+            if (!TryParseDemoNumber(ctx.Arg(1), out double seconds))
+            {
+                ctx.Print($"usage: demo_seek <seconds> (demo at {_demoPlayback.PlayheadSeconds:0.0}s / {_demoPlayback.DurationSeconds:0.0}s)");
+                return true;
+            }
+            _demoPlayback.Seek(seconds);
             ctx.Print($"demo at {_demoPlayback.PlayheadSeconds:0.0}s / {_demoPlayback.DurationSeconds:0.0}s");
             return true;
         });
 
-        cmd.Register("demo_speed", "demo_speed <factor> — set demo playback speed (0.25×–4×)", ctx =>
+        cmd.Register("demo_speed", "demo_speed <factor> — set demo playback speed (0.25×–4×; negative rewinds)", ctx =>
         {
             if (_demoPlayback is null) { ctx.Print("not playing a demo"); return true; }
-            float factor = ctx.ArgFloat(1);
-            if (factor <= 0f) { ctx.Print($"demo speed is {_demoPlayback.Speed:0.##}×"); return true; }
-            _demoPlayback.Speed = factor;
+            // [T76] Negative = smooth rewind (it was only reachable from the control bar's R key). 0, NaN and ∞
+            // print the current speed instead of reaching the playhead.
+            if (!TryParseDemoNumber(ctx.Arg(1), out double factor) || factor == 0.0)
+            {
+                ctx.Print($"demo speed is {_demoPlayback.Speed:0.##}×");
+                return true;
+            }
+            _demoPlayback.Speed = (float)factor;
             ctx.Print($"demo speed {_demoPlayback.Speed:0.##}×");
             return true;
         });

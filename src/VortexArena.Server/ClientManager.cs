@@ -48,6 +48,20 @@ public sealed class ClientManager
         /// </summary>
         public bool SpectatorOnly { get; set; }
 
+        /// <summary>
+        /// [T80] Admitted on a server that takes no spectators (<c>sv_maxspectators 0</c> or a relay address):
+        /// the delayed autojoin puts this client into the match whatever <c>sv_spectate</c> says, and the
+        /// <c>spectate</c> command is refused. Without it, a client that claimed it came to play could sit as an
+        /// observer for the whole match on a server whose point is that nobody watches from it. Set by the
+        /// network host right after <see cref="ClientConnect"/>; never set together with <see cref="SpectatorOnly"/>.
+        /// </summary>
+        public bool MustPlay { get; set; }
+
+        /// <summary>[T80] Holds one of the <c>maxplayers</c> seats. Watch-only spectators do not: they connect
+        /// through a separate reserve (<c>sv_maxspectators</c>), so a stranger who came to watch never blocks
+        /// a player's seat, a bot's slot or the browser's free-slot count.</summary>
+        public bool TakesSeat => !SpectatorOnly;
+
         /// <summary>QC <c>.jointime</c>: sim time the client joined as a player (0 while observing).</summary>
         public float JoinTime { get; internal set; }
 
@@ -133,6 +147,27 @@ public sealed class ClientManager
 
     /// <summary>How many connected clients are humans (not bots).</summary>
     public int HumanCount => _clients.Count - BotCount;
+
+    /// <summary>[T80] Clients holding a <c>maxplayers</c> seat: everyone but watch-only spectators
+    /// (<see cref="ClientInfo.TakesSeat"/>). The full-server check counts this, not <see cref="PlayerCount"/>.</summary>
+    public int SeatCount
+    {
+        get
+        {
+            int n = 0;
+            for (int i = 0; i < _clients.Count; i++)
+                if (_clients[i].TakesSeat) n++;
+            return n;
+        }
+    }
+
+    /// <summary>[T80] Why a watch-only client's <c>join</c> / +jump does nothing, shown to them, because the
+    /// refusal is otherwise silent and <c>cl_connect_spectate</c> is easy to leave set.</summary>
+    public const string SpectatorOnlyJoinRefusal =
+        "You connected as a spectator only, so you cannot join from this connection. Reconnect without --spectate (set cl_connect_spectate 0) to play.";
+
+    /// <summary>[T80] Why a <see cref="ClientInfo.MustPlay"/> client's <c>spectate</c> does nothing.</summary>
+    public const string MustPlaySpectateRefusal = "This server does not accept spectators.";
 
     public ClientManager(SimulationLoop sim, Scores scores, Teamplay teamplay, MatchController match)
     {
@@ -478,7 +513,14 @@ public sealed class ClientManager
         // autojoin below still spawns the host without any keypress.)
         if (p.JoinJumpReleased)
         {
-            if (jumpHeld && (JoinAllowed(p, now) || withinGrace))
+            if (jumpHeld && info.SpectatorOnly)
+            {
+                // [T80] say why instead of ignoring the press (once per press: JoinJumpReleased re-arms it).
+                p.JoinJumpReleased = false;
+                if (!p.IsBot)
+                    NotificationSystem.SendCenterRaw(NotifBroadcast.OneOnly, p, SpectatorOnlyJoinRefusal);
+            }
+            else if (jumpHeld && (JoinAllowed(p, now) || withinGrace))
             {
                 p.JoinJumpReleased = false;
                 if (JoinAllowed(p, now))
@@ -576,9 +618,12 @@ public sealed class ClientManager
         // server clears the former (sv_spectate 0) and, for a single-player campaign, opts the host out of the
         // latter so it spawns straight into the level instead of spectating it (CampaignHostAutojoin).
         bool campaignHold = Api.Cvars.GetFloat("g_campaign") != 0f && !CampaignHostAutojoin;
+        ClientInfo? access = InfoOf(p);
         bool spectateOnly = (Api.Services is not null
             && (Api.Cvars.GetFloat("sv_spectate") != 0f || campaignHold))
-            || InfoOf(p)?.SpectatorOnly == true; // [T80] held for the whole connection, no autojoin retries
+            || access?.SpectatorOnly == true; // [T80] held for the whole connection, no autojoin retries
+        if (access?.MustPlay == true)
+            spectateOnly = false; // [T80] a server with no spectators: into the match, retrying until it lands
         // QC: autojoin unless held as a spectator (sv_spectate / g_campaign). Not gated on warmup (joinable).
         if (earlyJoinRequested || !spectateOnly)
         {

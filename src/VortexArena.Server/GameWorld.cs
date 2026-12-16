@@ -1803,6 +1803,8 @@ public sealed class GameWorld
         IReadOnlyList<ClientManager.ClientInfo> roster = Clients.Clients;
         for (int i = 0; i < roster.Count; i++)
         {
+            if (!roster[i].TakesSeat)
+                continue; // [T80] watch-only spectators connect through their own reserve, not a seat
             totalClients++; // QC counts every client, bots included
             if (!roster[i].Player.IsObserver) // QC IS_PLAYER(it) || INGAME(it)
                 currentlyPlaying++;

@@ -453,7 +453,7 @@ public sealed class BotPopulation
     /// excess). Returns false on a spawn failure (server full), arming the 10s backoff.</summary>
     private bool FixCount(float time, bool multiplePerFrame = false)
     {
-        int activeRealPlayers = 0, realPlayers = 0;
+        int activeRealPlayers = 0, realPlayers = 0, watchOnly = 0;
         // QC MUTATOR_HOOKFUNCTION(lms, Bot_FixCount, CBC_ORDER_EXCLUSIVE) (sv_lms.qc:693): LMS overrides the
         // active-real-player count so that eliminated (out-of-game) players no longer keep a bot slot filled —
         // only INGAME real clients count as activerealplayers. Mirror that by checking OutOfGame on LmsState.
@@ -463,6 +463,7 @@ public sealed class BotPopulation
         foreach (ClientManager.ClientInfo c in _world.Clients.Clients)
         {
             if (c.IsBot) continue;
+            if (!c.TakesSeat) watchOnly++;
             realPlayers++;
             if (!c.Player.IsObserver)
             {
@@ -485,7 +486,10 @@ public sealed class BotPopulation
             // QC bot_fixcount calls GetPlayerLimit() (server/client.qc:2154) — the SAME function the human join
             // gate uses, so duel's 1v1 cap, g_maxplayers and the slot count can't disagree between the two.
             playerLimit: _world.GetPlayerLimit(),
-            maxClients: MaxClients,
+            // [T80] Watch-only spectators still count as "humans around" (realPlayers: the fill keeps running for
+            // them, as for any QC spectator), but they connected through their own reserve rather than a seat, so
+            // the slot ceiling grows by exactly them and they never displace a bot's slot.
+            maxClients: MaxClients + watchOnly,
             currentBots: _currentBots,
             time: time,
             botJoinEmpty: Cvars.Bool("bot_join_empty"),

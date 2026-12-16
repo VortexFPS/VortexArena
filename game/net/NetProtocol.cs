@@ -161,9 +161,10 @@ public static class NetProtocol
     /// v33: entity scale uses its own delta bit alongside countdown indicators.
     /// v34: owner warp rotation with each position ack, input aim in the original room frame.
     /// v35: reliable map warpzone geometry and link changes.
-    /// v36: [T80] join access — intent tail on HandshakeRequest, flags on HandshakeChallenge, password proof on
-    ///      HandshakeAuth, and the new HandshakeRedirect (VortexArena.Net.HandshakeWire).
-    public const uint ProtocolVersion = 36;
+    /// (not bumped for [T80] join access: its handshake tails are optional on read and HandshakeRedirect is backed
+    /// by a plain HandshakeReject, so old and new builds still understand each other; a bump would only have
+    /// changed BuildParity and orphaned every recorded demo — see VortexArena.Net.HandshakeWire.)
+    public const uint ProtocolVersion = 35;
 
     /// <summary>Ordered, reliable ENet channel — handshake, spawns/removes, notifications, scores.</summary>
     public const int ReliableChannel = 0;

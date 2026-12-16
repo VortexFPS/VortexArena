@@ -372,8 +372,13 @@ public sealed partial class ServerNet : IDisposable
         public JoinIntent Intent;
         public byte[] PasswordProof = System.Array.Empty<byte>();
 
-        /// <summary>[T80] Admitted as a spectator for the whole connection; counted against sv_maxspectators.</summary>
+        /// <summary>[T80] Admitted as a spectator for the whole connection; counted against sv_maxspectators and
+        /// never against the maxplayers seats.</summary>
         public bool SpectatorOnly;
+
+        /// <summary>[T80] Admitted on a server that takes no spectators: put into the match at once, may not
+        /// `spectate` (ClientManager.ClientInfo.MustPlay).</summary>
+        public bool MustPlay;
 
         /// <summary>True for the host's own in-process client (see <see cref="SetLocalClient"/>).</summary>
         public bool IsLocalHost;
@@ -473,8 +478,15 @@ public sealed partial class ServerNet : IDisposable
     /// <summary>Convenience: start a server on <paramref name="port"/> and drive <paramref name="world"/>.</summary>
     public static ServerNet? Start(GameWorld world, int port, int maxClients = 32, string serverName = "VortexArena Server")
     {
-        NetTransport.Server? t = NetTransport.Server.Start(port, maxClients);
-        return t is null ? null : new ServerNet(t, world, serverName) { _maxClients = maxClients };
+        // [T80] Watch-only spectators get connections of their own beyond the maxplayers seats
+        // (ServerNet.Access.cs), so the transport opens seats + that reserve; the seat budget stays maxClients.
+        int spectatorReserve = SpectatorReserveFor(world, maxClients);
+        NetTransport.Server? t = NetTransport.Server.Start(port, maxClients + spectatorReserve);
+        return t is null ? null : new ServerNet(t, world, serverName)
+        {
+            _maxClients = maxClients,
+            _spectatorReserve = spectatorReserve,
+        };
     }
 
     // =====================================================================================
@@ -2533,22 +2545,11 @@ public sealed partial class ServerNet : IDisposable
         }
         st.IdentityFingerprint = PlayerIdentity.ComputeFingerprint(st.PendingPublicKey);
         st.IsLocalHost = _localClientFingerprint is { Length: > 0 } local && local == st.IdentityFingerprint;
-        // [T80] password / allowlist / spectator slots / relay redirect (ServerNet.Access.cs).
-        if (!EnforceJoinAccess(peerId, st))
+        // [T80] password / allowlist / spectator pool / relay redirect, then DP SV_ConnectClient's full-server
+        // check against the maxplayers seats (watch-only spectators excluded). JoinGate owns the order.
+        if (!AdmitThroughJoinGate(peerId, st))
             return;
         st.AuthChallenge = null;
-
-        // DP SV_ConnectClient's full-server check. `maxplayers` counts humans AND bots in ONE budget (host_cmd.c
-        // :3070 "how many players (or bots) may be connected"), but bots are not ENet peers — so the transport's
-        // peer cap alone would let maxplayers humans in ON TOP OF a full bot roster, and a "16 slot" server would
-        // quietly hold 31. The roster is the authority, so the gate belongs here.
-        if (_world.Clients.PlayerCount >= _maxClients)
-        {
-            Reject(peerId, "server is full");
-            GD.Print($"[ServerNet] peer {peerId} REJECTED: server full " +
-                     $"({_world.Clients.PlayerCount}/{_maxClients}: {_world.Clients.HumanCount} human, {_world.Clients.BotCount} bot).");
-            return;
-        }
 
         // admit: create the player on the world's client roster (spawns it via PutClientInServer).
         ClientManager.ClientInfo info = _world.Clients.ClientConnect(isBot: false,
@@ -2566,8 +2567,11 @@ public sealed partial class ServerNet : IDisposable
         st.Player = info.Player;
         st.NetId = NetIdFor(info.Player);
         st.Accepted = true;
-        if (st.SpectatorOnly && _world.Clients.InfoOf(info.Player) is { } spectatorInfo)
-            spectatorInfo.SpectatorOnly = true; // [T80] watch-only: JoinAllowed refuses this client
+        if ((st.SpectatorOnly || st.MustPlay) && _world.Clients.InfoOf(info.Player) is { } accessInfo)
+        {
+            accessInfo.SpectatorOnly = st.SpectatorOnly; // [T80] watch-only: JoinAllowed refuses this client
+            accessInfo.MustPlay = st.MustPlay;           // [T80] no-spectator server: autojoin, no `spectate`
+        }
         if (_world.Services.Cvars.GetString("sv_join_notices").Length > 0)
             st.JoinNoticeAt = _world.Time + 1f;
         _byPlayer[info.Player] = st;

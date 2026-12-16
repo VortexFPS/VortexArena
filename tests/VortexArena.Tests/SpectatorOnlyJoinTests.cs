@@ -78,4 +78,81 @@ public class SpectatorOnlyJoinTests
         }
         Assert.True(p.IsObserver, "a watch-only client is never autojoined");
     }
+
+    [Fact]
+    public void SpectatorOnly_JoinCommand_SaysWhy()
+    {
+        GameWorld world = World();
+        ClientManager.ClientInfo watcher = world.Clients.ClientConnect(isBot: false, netName: "watcher");
+        watcher.SpectatorOnly = true;
+        for (int i = 0; i < 200 && world.Time <= ClientManager.MinSpecTime; i++)
+            world.Frame(SimulationLoop.TicRate);
+
+        CommandContext ctx = world.Commands.Execute("join", isServerConsole: false, caller: watcher.Player);
+        Assert.Contains(ClientManager.SpectatorOnlyJoinRefusal, ctx.Output);
+    }
+
+    [Fact]
+    public void SpectatorOnly_DoesNotTakeASeat()
+    {
+        GameWorld world = World();
+        world.Bots.MaxClients = 2;
+        ClientManager.ClientInfo watcher = world.Clients.ClientConnect(isBot: false, netName: "watcher");
+        watcher.SpectatorOnly = true;
+        world.Clients.ClientConnect(isBot: false, netName: "duelist");
+
+        Assert.Equal(2, world.Clients.PlayerCount);
+        Assert.Equal(1, world.Clients.SeatCount);
+        Assert.False(watcher.TakesSeat);
+        // The browser's free-slot count is not eaten by the watcher either (QC maxclients - totalClients).
+        Assert.Equal(1, world.FreeSlotsForStatus());
+    }
+
+    [Fact]
+    public void MustPlay_IsAutojoined_EvenWithSvSpectate1()
+    {
+        GameWorld world = World();
+        Api.Cvars.Set("sv_spectate", "1"); // would otherwise hold a remote client as an observer
+        ClientManager.ClientInfo duelist = world.Clients.ClientConnect(isBot: false, netName: "duelist");
+        duelist.MustPlay = true;
+        ClientManager.ClientInfo ordinary = world.Clients.ClientConnect(isBot: false, netName: "ordinary");
+
+        float until = world.Time + 2.0f;
+        while (world.Time < until)
+        {
+            world.Frame(SimulationLoop.TicRate);
+            world.Clients.ObserverOrSpectatorThink(duelist.Player, jumpHeld: false, attackHeld: false);
+            world.Clients.ObserverOrSpectatorThink(ordinary.Player, jumpHeld: false, attackHeld: false);
+        }
+        Assert.False(duelist.Player.IsObserver, "a client on a no-spectator server is put into the match");
+        Assert.True(ordinary.Player.IsObserver, "an ordinary client still gets the sv_spectate observer hold");
+    }
+
+    [Fact]
+    public void MustPlay_CannotSpectate()
+    {
+        GameWorld world = World();
+        Api.Cvars.Set("sv_spectate", "1");
+        Api.Cvars.Set("sv_relay_address", "relay.example.org:26010");
+        try
+        {
+            ClientManager.ClientInfo duelist = world.Clients.ClientConnect(isBot: false, netName: "duelist");
+            duelist.MustPlay = true;
+            for (int i = 0; i < 200 && world.Time <= ClientManager.MinSpecTime; i++)
+                world.Frame(SimulationLoop.TicRate);
+            world.Commands.Execute("join", isServerConsole: false, caller: duelist.Player);
+            Assert.False(duelist.Player.IsObserver);
+
+            CommandContext ctx = world.Commands.Execute("spectate", isServerConsole: false, caller: duelist.Player);
+            Assert.Contains(ClientManager.MustPlaySpectateRefusal, ctx.Output);
+            Assert.Contains("relay.example.org:26010", ctx.Output);
+            for (int i = 0; i < 300; i++)
+                world.Frame(SimulationLoop.TicRate); // past any kill-delay countdown
+            Assert.False(duelist.Player.IsObserver, "`spectate` must not turn a must-play client into an observer");
+        }
+        finally
+        {
+            Api.Cvars.Set("sv_relay_address", "");
+        }
+    }
 }

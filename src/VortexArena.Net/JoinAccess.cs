@@ -39,7 +39,14 @@ public enum JoinVerdict : byte
 
 /// <summary>The server's answer to one join attempt. <see cref="Reason"/> is shown to the player as written,
 /// so it is a sentence that tells them what to do, not a code.</summary>
-public readonly record struct JoinDecision(JoinVerdict Verdict, string Reason = "", string RedirectAddress = "")
+/// <param name="MustPlay">Only with <see cref="JoinVerdict.AdmitPlayer"/>: the server takes no spectators
+/// (<see cref="JoinAccessPolicy.SpectatorsRefused"/>), so this client is put into the match at once and may not
+/// <c>spectate</c>. Without it a client could claim Play and sit as an observer for the whole match, which is
+/// exactly the omniscient view a relay-only or spectator-free server exists to withhold.</param>
+/// <param name="WrongPassword">The refusal was a wrong password: the one outcome the guessing throttle counts.
+/// A flag rather than a comparison of <see cref="Reason"/>, so rewording the message cannot switch it off.</param>
+public readonly record struct JoinDecision(JoinVerdict Verdict, string Reason = "", string RedirectAddress = "",
+    bool MustPlay = false, bool WrongPassword = false)
 {
     public bool Admitted => Verdict is JoinVerdict.AdmitPlayer or JoinVerdict.AdmitSpectator;
 }
@@ -52,8 +59,9 @@ public readonly record struct JoinDecision(JoinVerdict Verdict, string Reason = 
 /// <param name="Allowlist">Player ids (lowercase SessionAuth fingerprints) allowed to PLAY; empty = anyone who
 /// passes the password. It does not constrain spectators: a spectator is either redirected to the relay or
 /// held as a spectator for the whole connection, so they never take a player's seat.</param>
-/// <param name="MaxSpectators"><c>sv_maxspectators</c>: how many spectator-intent clients may be connected at
-/// once. Negative = no limit, 0 = none at all.</param>
+/// <param name="MaxSpectators">How many watch-only (spectator-intent) clients may be connected at once: the
+/// <c>sv_maxspectators</c> cvar already clamped by <see cref="EffectiveSpectatorCap"/> to the connection reserve
+/// the server opened at start. Negative = no limit (only tests pass that), 0 = none at all.</param>
 /// <param name="RelayAddress"><c>sv_relay_address</c>: where spectators are sent instead; empty = no relay.</param>
 public sealed record JoinAccessPolicy(string Password, IReadOnlySet<string> Allowlist, int MaxSpectators, string RelayAddress)
 {
@@ -62,6 +70,36 @@ public sealed record JoinAccessPolicy(string Password, IReadOnlySet<string> Allo
 
     public bool PasswordRequired => Password.Length > 0;
     public bool HasRelay => RelayAddress.Length > 0;
+
+    /// <summary>
+    /// No one may watch the match from THIS server: <c>sv_maxspectators 0</c>, or a relay is set (spectators
+    /// belong there). Then a spectator-intent client is refused or redirected, AND a play-intent client is
+    /// admitted only when it can actually take part (<see cref="JoinDecision.MustPlay"/>): it is put into the
+    /// match straight away and may not <c>spectate</c>, and when the match has no free player slot it is
+    /// refused or redirected like a spectator. Otherwise "no spectators" would hold only for clients honest
+    /// enough to say they came to watch.
+    /// </summary>
+    public bool SpectatorsRefused => MaxSpectators == 0 || HasRelay;
+
+    /// <summary>Hard ceiling on the extra connection reserve (ENet caps a host at 4095 peers in all).</summary>
+    public const int MaxSpectatorReserve = 1024;
+
+    /// <summary>
+    /// How many connections the server opens ON TOP of its <c>maxplayers</c> seats for watch-only spectators,
+    /// from <c>sv_maxspectators</c> as it stands at server start: the cvar itself when it is 0 or more, and one
+    /// extra per seat when it is negative ("no limit" still needs a number, because the transport's peer table
+    /// is sized once). Watch-only spectators live in this separate pool, so they never take a player's seat.
+    /// </summary>
+    public static int SpectatorPeerReserve(int maxSpectatorsCvar, int playerSlots) =>
+        Math.Clamp(maxSpectatorsCvar >= 0 ? maxSpectatorsCvar : Math.Max(0, playerSlots), 0, MaxSpectatorReserve);
+
+    /// <summary>
+    /// The spectator cap a join is judged against: <c>sv_maxspectators</c>, but never more than the reserve the
+    /// transport was opened with (a spectator past it would take a connection a player needs), and the whole
+    /// reserve for the negative "no limit" value.
+    /// </summary>
+    public static int EffectiveSpectatorCap(int maxSpectatorsCvar, int reserve) =>
+        maxSpectatorsCvar < 0 ? Math.Max(0, reserve) : Math.Min(maxSpectatorsCvar, Math.Max(0, reserve));
 
     /// <summary>
     /// Build the allowlist from the <c>sv_allowlist</c> cvar text and the lines of the <c>sv_allowlist_file</c>
@@ -169,6 +207,9 @@ public readonly record struct JoinAttempt(JoinIntent Intent, string Fingerprint,
 ///   password is refused, not redirected: they meant to play and need to know the password was wrong.</item>
 ///   <item><b>Players need to be on the allowlist</b>, when there is one. Not on it: redirected to the relay
 ///   if there is one, else refused with their own id in the message so they can send it to the operator.</item>
+///   <item><b>On a server that takes no spectators, players must play</b>
+///   (<see cref="JoinAccessPolicy.SpectatorsRefused"/>): admitted with <see cref="JoinDecision.MustPlay"/> when
+///   the match has a free player slot, else redirected or refused like a spectator.</item>
 /// </list>
 /// </summary>
 public static class JoinAccess
@@ -180,6 +221,9 @@ public static class JoinAccess
     public const string ReasonPasswordWrong = "Incorrect server password.";
     public const string ReasonRedirectSpectator = "Spectators on this server watch through its relay.";
     public const string ReasonRedirectNotPlayer = "This match is private; you are being sent to its relay to watch.";
+    public const string ReasonMatchFullNoSpectators =
+        "The match is full, and this server does not accept spectators.";
+    public const string ReasonRedirectMatchFull = "The match is full; you are being sent to its relay to watch.";
 
     /// <summary>The refusal text for a player who is not on the allowlist, naming their id.</summary>
     public static string ReasonNotAllowlisted(string fingerprint) =>
@@ -188,7 +232,12 @@ public static class JoinAccess
     /// <param name="policy">The server's rules.</param>
     /// <param name="attempt">The verified attempt.</param>
     /// <param name="connectedSpectators">Spectator-intent clients already connected (not counting this one).</param>
-    public static JoinDecision Evaluate(JoinAccessPolicy policy, in JoinAttempt attempt, int connectedSpectators)
+    /// <param name="playerSlotFree">Whether the match has room for one more PLAYER right now (the server's
+    /// advertised free-slot count is above zero). Read only when <see cref="JoinAccessPolicy.SpectatorsRefused"/>:
+    /// a play-intent client that could not take part would otherwise become exactly the spectator the server
+    /// refuses.</param>
+    public static JoinDecision Evaluate(JoinAccessPolicy policy, in JoinAttempt attempt, int connectedSpectators,
+        bool playerSlotFree = true)
     {
         ArgumentNullException.ThrowIfNull(policy);
 
@@ -205,14 +254,16 @@ public static class JoinAccess
             if (policy.MaxSpectators > 0 && connectedSpectators >= policy.MaxSpectators)
                 return new(JoinVerdict.Reject, ReasonSpectatorsFull);
             if (!passwordOk)
-                return new(JoinVerdict.Reject, sentPassword ? ReasonPasswordWrong : ReasonPasswordMissing);
+                return sentPassword
+                    ? new(JoinVerdict.Reject, ReasonPasswordWrong, WrongPassword: true)
+                    : new(JoinVerdict.Reject, ReasonPasswordMissing);
             return new(JoinVerdict.AdmitSpectator);
         }
 
         if (!passwordOk)
         {
             if (sentPassword)
-                return new(JoinVerdict.Reject, ReasonPasswordWrong);
+                return new(JoinVerdict.Reject, ReasonPasswordWrong, WrongPassword: true);
             return policy.HasRelay
                 ? new(JoinVerdict.Redirect, ReasonRedirectNotPlayer, policy.RelayAddress)
                 : new(JoinVerdict.Reject, ReasonPasswordMissing);
@@ -223,6 +274,15 @@ public static class JoinAccess
             return policy.HasRelay
                 ? new(JoinVerdict.Redirect, ReasonRedirectNotPlayer, policy.RelayAddress)
                 : new(JoinVerdict.Reject, ReasonNotAllowlisted(attempt.Fingerprint ?? ""));
+        }
+
+        if (policy.SpectatorsRefused)
+        {
+            if (!playerSlotFree)
+                return policy.HasRelay
+                    ? new(JoinVerdict.Redirect, ReasonRedirectMatchFull, policy.RelayAddress)
+                    : new(JoinVerdict.Reject, ReasonMatchFullNoSpectators);
+            return new(JoinVerdict.AdmitPlayer, MustPlay: true);
         }
 
         return new(JoinVerdict.AdmitPlayer);

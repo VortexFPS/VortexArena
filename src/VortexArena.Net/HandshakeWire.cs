@@ -3,8 +3,11 @@ namespace VortexArena.Net;
 /// <summary>
 /// The [T80] additions to the native handshake, as codecs the server and client share. Each one is a TAIL: it
 /// is written after the fields the message already had, and a reader that finds no bytes left takes the old
-/// meaning. The protocol version still moves (v36) because the build-parity gate is what keeps mismatched
-/// builds apart, but a tail that is optional on read keeps a half-written packet from being misparsed.
+/// meaning, while the older readers in this codebase never look past the fields they know. That is why the
+/// protocol version did NOT move for them: a bump changes <c>NetProtocol.BuildParity</c>, and playdemo refuses
+/// every .xgd whose recorded parity differs, so it would have orphaned every demo for a change the demo frames
+/// never see. The one new message, <c>HandshakeRedirect</c>, is followed by a plain <c>HandshakeReject</c>
+/// (<see cref="LegacyRedirectRejectText"/>) so a client that does not know it still gets a readable refusal.
 ///
 /// <para>Message shapes after the control byte:</para>
 /// <list type="bullet">
@@ -29,6 +32,16 @@ public static class HandshakeWire
     /// <summary>Longest redirect address accepted from a server. A host:port is far shorter; the cap only keeps a
     /// hostile server from handing the client something absurd to resolve and show.</summary>
     public const int MaxRedirectAddressLength = 255;
+
+    /// <summary>Longest redirect reason shown to the player; a longer one is cut here. It goes straight into the
+    /// connection-failed dialog, and a hostile server should not be able to fill the screen with it.</summary>
+    public const int MaxRedirectReasonLength = 512;
+
+    /// <summary>The <c>HandshakeReject</c> text sent right after a redirect, for clients that predate it.</summary>
+    public static string LegacyRedirectRejectText(string address, string reason) =>
+        string.IsNullOrWhiteSpace(reason)
+            ? $"Not admitted here. Connect to {address} instead."
+            : $"{reason} Connect to {address} instead.";
 
     public static void WriteIntent(BitWriter w, JoinIntent intent) => w.WriteByte((byte)intent);
 
@@ -77,6 +90,8 @@ public static class HandshakeWire
     {
         address = r.ReadString().Trim();
         reason = r.ReadString();
+        if (reason.Length > MaxRedirectReasonLength)
+            reason = reason[..MaxRedirectReasonLength];
         if (r.BadRead || address.Length == 0 || address.Length > MaxRedirectAddressLength)
             return false;
         foreach (char c in address)

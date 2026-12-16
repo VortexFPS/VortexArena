@@ -484,10 +484,12 @@ public static class Cvars
         // comma or semicolon separated. The file is relative to the user data dir, one id per line, # comments.
         new("sv_allowlist", "", "player ids allowed to PLAY here ('' = anyone with the password); spectators are not affected"),
         new("sv_allowlist_file", "", "file (in the user data dir) listing more player ids for sv_allowlist, one per line"),
-        new("sv_maxspectators", "-1", "how many clients may connect only to spectate (-1 = no limit, 0 = none)"),
+        // Watch-only clients get their own pool beside the maxplayers seats, sized at server start
+        // (JoinAccessPolicy.SpectatorPeerReserve). 0 also forces every admitted client to play (JoinDecision.MustPlay).
+        new("sv_maxspectators", "-1", "watch-only clients allowed, outside the player seats; read at server start (-1 = one per seat, 0 = no spectators at all: everyone admitted must play)"),
         // A redirect, not a proxy: the match server refuses the spectator with this address and the client
         // reconnects there by itself (ClientNet.RedirectAddress, RedirectTrail's loop guard).
-        new("sv_relay_address", "", "host:port of this match's relay; spectators are sent there instead of joining ('' = no relay)"),
+        new("sv_relay_address", "", "host:port of this match's relay; spectators (and anyone arriving to a full match) are sent there, and nobody may spectate here ('' = no relay)"),
         // ---- [T80] relay uplink settings (protocol groundwork: VortexArena.Net.Relay; streaming is F2) ----
         new("sv_relay_key", "", CvarFlags.Private, "shared secret this server proves to its relay (at least 16 characters; same value on the relay)"),
         new("sv_relay_delay", "0", "seconds the relay holds the match back from its viewers (0 = live; never below sv_relay_delay_min)"),

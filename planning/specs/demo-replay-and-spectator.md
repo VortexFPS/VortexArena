@@ -482,7 +482,7 @@ version:
    scoreboard fed from recorded blocks; first-person Follow + target cycling; Director cam; timeline event
    markers from the sidecar (**including user bookmarks and jump-to-bookmark**, §17); jump-to-keyframe;
    free-cursor toggle for the scrub bar.
-4. **T64/T65 video capture**, then **T66 cinematic scripts** (unchanged).
+4. **T64/T65 video capture**, then **T75 cinematic scripts** (renumbered from T66, which FilterItem already used) (unchanged).
 
 ### Known implementation notes
 
@@ -575,7 +575,7 @@ nothing is re-simulated — §1 non-goals), which is why demos are the *easy* co
    range) before reaching native math. A malicious *demo* is the same threat as a malicious server mod.
 4. **Sandbox contract is ADR-0013's, unchanged** — a shared demo is executable content: zero ambient
    authority, curated host imports, epoch/memory caps, hash-pinned downloads. Nothing demo-specific.
-5. **Cinematic scripts (`.xgcs`, T66)** reference a demo and inherit its pinning — valid iff the demo plays.
+5. **Cinematic scripts (`.xgcs`, T75)** reference a demo and inherit its pinning — valid iff the demo plays.
 6. **CI regression corpus:** once packaging exists, replay golden demos from past versions headless under
    every new build — compatibility becomes a *tested* promise; the corpus doubles as a renderer/HUD
    regression harness.

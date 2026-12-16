@@ -2,7 +2,9 @@
 // + bot_spawn (:45-60) + the name/model slice of bot_setnameandstuff (:163-349)
 // + the live per-tick input seam of ecs/systems/sv_physics.qc sys_phys_ai (:41-46).
 using System.Globalization;
+using System.Linq;
 using System.Numerics;
+using VortexArena.Common.Diagnostics;
 using VortexArena.Common.Framework;
 using VortexArena.Common.Gameplay;
 using VortexArena.Common.Physics;
@@ -27,8 +29,22 @@ public sealed class BotPopulation
 {
     private readonly GameWorld _world;
 
-    /// <summary>Engine <c>maxclients</c> (the spawnclient capacity cap in bot_fixcount). Host-set; default 16.</summary>
-    public int MaxClients = 16;
+    /// <summary>
+    /// Engine <c>maxclients</c> (the spawnclient capacity cap in bot_fixcount) — how many clients, humans AND
+    /// bots together, this server may hold. Host-set at server start from <c>ServerSlots.Adopt()</c>, which is
+    /// what the <c>maxplayers</c> command writes; the default matches <c>ServerSlots.DefaultSlots</c> so a world
+    /// built without a host (most tests) behaves exactly as it did when this was a hardcoded 16.
+    /// </summary>
+    public int MaxClients = VortexArena.Common.Config.ServerSlots.DefaultSlots;
+
+    /// <summary>
+    /// QC <c>bots_would_leave</c> (bot.qc:639,659): how many of the current bot target are fill-only — bots the
+    /// server added to reach <c>minplayers</c> rather than because <c>bot_number</c> asked for them, and which
+    /// would therefore make way for an arriving human. QC <c>nJoinAllowed</c> (client.qc:2200) adds this back to
+    /// the advertised free-slot count, so a server kept full by minplayers fill still shows as joinable.
+    /// Recomputed every fixcount pass.
+    /// </summary>
+    public int BotsWouldLeave { get; private set; }
 
     /// <summary>The shared map waypoint graph (QC g_waypoints), loaded once on the first frame with bots.</summary>
     public WaypointNetwork? Network { get; private set; }
@@ -60,9 +76,66 @@ public sealed class BotPopulation
     /// removal path funnels through it.</summary>
     public event Action<Player>? BotRemoved;
 
+    /// <summary>
+    /// The server-wide learned-locomotion resources (policy weights, baked navigation field, map features).
+    /// Owned by <see cref="GameWorld"/>; null in a world that never booted one.
+    /// </summary>
+    public Neural.NeuralBotService? Neural;
+
+    /// <summary>
+    /// Attach or detach the learned locomotor across every live brain, following <c>bot_neural</c> and the
+    /// service's readiness.
+    ///
+    /// <para>Re-evaluated each frame rather than latched at spawn, because the field bake finishes
+    /// asynchronously: a bot that spawned during the bake starts on the classic steer and picks up the
+    /// policy the moment the field lands, with no respawn and no reconnect.</para>
+    /// </summary>
+    private void SyncNeuralLocomotors()
+    {
+        bool want = Neural is { Ready: true } && Cvars.Bool("bot_neural");
+        Neural.PolicyNetwork? desired = want ? Neural!.Network : null;
+        bool generationChanged = !ReferenceEquals(_neuralGeneration, desired);
+
+        // Deliberately NOT short-circuited on "nothing changed globally". The first version was, and it
+        // meant a bot that connected AFTER the first sync never got a locomotor at all — which is every
+        // bot on a real server, because fixcount fills one per frame and the sync runs at the top of the
+        // frame. The loop is over a handful of brains and does nothing when they are already correct.
+        for (int i = 0; i < _brains.Count; i++)
+            AttachLocomotor(_brains[i], want, generationChanged);
+#if VA_BOTPLAYER
+        // The bot-player harness brain (a synthetic "human" client driven by a brain) gets the same
+        // treatment: it exists to exercise the real input path, so it has to exercise this one too.
+        if (_botPlayerBrain is not null)
+            AttachLocomotor(_botPlayerBrain, want, generationChanged);
+#endif
+        _neuralGeneration = desired;
+    }
+
+    private void AttachLocomotor(BotBrain brain, bool want, bool generationChanged)
+    {
+        if (!want)
+        {
+            if (brain.Locomotor is null) return;
+            brain.Locomotor = null;
+            brain.Neural = null;
+            return;
+        }
+
+        Neural.PolicyNetwork net = Neural!.Network!;
+        brain.Neural = Neural;
+        if (brain.Locomotor is null)
+            brain.Locomotor = new Neural.NeuralLocomotor(net);
+        else if (generationChanged)
+            brain.Locomotor.SetNetwork(net);   // a bot_neural_weights reload mid-match
+    }
+
+    private Neural.PolicyNetwork? _neuralGeneration;
+
     // brains in connect order (QC bot_list; the order drives strategy-token rotation + remove-newest).
     private readonly List<BotBrain> _brains = new();
     private readonly Dictionary<Player, BotBrain> _byPlayer = new();
+    private readonly record struct DirectedGoal(Vector3 Position, bool IsSurfacePoint);
+    private readonly Dictionary<Player, DirectedGoal> _directedGoals = new();
 
     /// <summary>QC <c>currentbots</c>; -1 is the "recount next frame" sentinel armed while time &lt; 2.5.</summary>
     private int _currentBots;
@@ -74,7 +147,14 @@ public sealed class BotPopulation
     private float _lastSkillCvar = float.NaN; // QC the `skill` global resync (bot.qc:725-736)
     private int _tokenIndex;             // QC bot_strategytoken (index into _brains)
     private bool _tokenTaken = true;     // QC bot_strategytoken_taken (true → rotate next frame)
+
+    /// <summary>QC <c>bot_waypoint_queue_owner</c>: the one bot currently running an unstuck reachability scan.</summary>
+    private BotBrain? _unstuckQueueOwner;
     private int _seedCounter = 1;
+
+    /// <summary>Set the deterministic seed used by subsequently spawned bot brains.</summary>
+    /// <remarks>Used by repeatable training/benchmark harnesses; live servers keep the default sequence.</remarks>
+    public void SetBotSeed(int seed) => _seedCounter = seed == 0 ? 1 : seed;
     private float _autoskillNextThink;   // QC autoskill_nextthink (5 s autoskill recheck clock)
     private float _nextDangerTime;        // QC botframe_nextdangertime (danger-detection recompute clock)
     // QC the per-client totalfrags_lastcheck baseline: frags-since-last-autoskill is ScoreFrags - this.
@@ -97,19 +177,70 @@ public sealed class BotPopulation
         public bool ButtonUse => Input.ButtonUse;
         public bool ButtonAttack1 => Input.ButtonAttack1;
         public bool ButtonAttack2 => Input.ButtonAttack2;
+        public bool ButtonHook => Input.ButtonHook;
         public bool ButtonJetpack => Input.ButtonJetpack;
         public bool Typing => Input.Typing;
         public int Impulse => Input.Impulse;
         public bool Predicted => Input.Predicted;
     }
     private readonly Dictionary<Player, TickInput> _tickInputs = new();
-    private static readonly IMovementInput ZeroInput = new MovementInput { FrameTime = Engine.Simulation.SimulationLoop.TicRate };
+    // Boxed ONCE into the interface (no per-call boxing on the return) and RE-boxed only when sys_ticrate
+    // changes the live tick length - one allocation per rate change. Single-writer: the server tick thread.
+    private static IMovementInput ZeroInput = new MovementInput { FrameTime = Engine.Simulation.SimulationLoop.TicRate };
 
     /// <summary>The live brains, in connect order (QC bot_list). Exposed for tests/diagnostics.</summary>
     public IReadOnlyList<BotBrain> Brains => _brains;
 
     /// <summary>The brain driving <paramref name="p"/>, or null if it isn't a managed bot.</summary>
     public BotBrain? BrainOf(Player p) => _byPlayer.TryGetValue(p, out BotBrain? b) ? b : null;
+
+    internal float ScriptBarrierTime { get; private set; }
+
+    internal void ResetScripts()
+    {
+        foreach (BotBrain brain in _brains)
+        {
+            brain.Script?.Reset();
+            brain.ScriptBarrierReleased = false;
+        }
+        ScriptBarrierTime = _world.Time;
+    }
+
+    internal void TryReleaseScriptBarrier(float now)
+    {
+        foreach (BotBrain brain in _brains)
+            if (brain.Script is { HasCommands: true } script && (!script.AtBarrier || brain.ScriptBarrierReleased))
+                return;
+
+        ScriptBarrierTime = now;
+        // Idle bots also acknowledge the release, even before their first command queue exists.
+        foreach (BotBrain brain in _brains)
+            brain.ScriptBarrierReleased = true;
+    }
+
+    internal BotCommandQueue ScriptFor(BotBrain brain) => brain.Script ??= new BotCommandQueue(brain, this, _world);
+
+    internal BotBrain? FindScriptBot(string selector)
+    {
+        // QC findchainflags(FL_CLIENT) visits bots in reverse edict order.
+        if (int.TryParse(selector, NumberStyles.Integer, CultureInfo.InvariantCulture, out int number)
+            && number > 0 && number <= _brains.Count)
+            return _brains.OrderByDescending(brain => brain.Bot.Index).ElementAt(number - 1);
+        return _brains.Find(brain => brain.Bot.NetName.Equals(selector, StringComparison.Ordinal));
+    }
+
+    internal bool ReplaceScriptBots(int count)
+    {
+        SettempCvars.Set("bot_vs_human", 0);
+        SettempCvars.Set("minplayers", 0);
+        SettempCvars.Set("minplayers_per_team", 0);
+        SettempCvars.Set("bot_number", 0);
+        while (_brains.Count > 0)
+            RemoveNewest();
+        SettempCvars.Set("bot_number", count);
+        _currentBots = _brains.Count;
+        return FixCount(_world.Time, multiplePerFrame: true) && _brains.Count == count;
+    }
 
     public BotPopulation(GameWorld world)
     {
@@ -134,6 +265,9 @@ public sealed class BotPopulation
         // its normal interval. This is the hard bound that turns the bot-tick tail (Release p99 6.2ms /
         // max 17.1ms, all strategy walks) into a flat O(budget) cost.
         BotTracewalk.ResetTickBudget();
+
+        // Follow bot_neural and the async field bake. Cheap: an early-out compare unless something changed.
+        SyncNeuralLocomotors();
 
         // (a) intermission (bot.qc:691-702): after the match ends bots STAY unless every human left — then all
         // bots are dropped (so an abandoned server empties out).
@@ -198,8 +332,9 @@ public sealed class BotPopulation
         // (f) population fill/trim (bot.qc:749-753): one add per frame; a failed spawn backs off 10s.
         if (time > _nextThink)
         {
-            if (!FixCount(time))
-                _nextThink = time + 10f;
+            using (Prof.Sample("bots.fixcount"))
+                if (!FixCount(time))
+                    _nextThink = time + 10f;
         }
 
         // (g) waypoint load-once (bot.qc:761-784): the first frame with bots present loads the map graph
@@ -222,6 +357,7 @@ public sealed class BotPopulation
         // match; the cursor walks the entity list once per graph load.
         if (Network is { } net && !_itemPrewarmDone)
         {
+            using var _prewarmScope = Prof.Sample("bots.prewarm");
             var all = Common.Services.Api.Entities.All;
             if (all is null)
                 _itemPrewarmDone = true;
@@ -269,6 +405,7 @@ public sealed class BotPopulation
         // cost so bots route AROUND hazards, complementing the per-frame havocbot_checkdanger brake in BotBrain.
         if (Network is not null && time >= _nextDangerTime)
         {
+            using var _dangerScope = Prof.Sample("bots.danger");
             float interval = Cvars.FloatOr("bot_ai_dangerdetectioninterval", 0.25f);
             // QC: catch up the clock if we fell more than 1.5 intervals behind, then advance one interval.
             if (_nextDangerTime < time - interval * 1.5f)
@@ -290,7 +427,11 @@ public sealed class BotPopulation
     public IMovementInput InputFor(Player p, float dt)
     {
         if (!_byPlayer.TryGetValue(p, out BotBrain? brain))
+        {
+            if (ZeroInput.FrameTime != _world.Simulation.TickSeconds)  // follow the live tick (sys_ticrate)
+                ZeroInput = new MovementInput { FrameTime = _world.Simulation.TickSeconds };
             return ZeroInput;
+        }
         if (!_tickInputs.TryGetValue(p, out TickInput? cache))
             _tickInputs[p] = cache = new TickInput();
         float now = _world.Time;
@@ -298,6 +439,8 @@ public sealed class BotPopulation
         {
             cache.Time = now;
             cache.Input = brain.ThinkProduce(p, dt);
+            if (brain.Script?.TakeImpulse() is > 0 and var impulse)
+                _world.Commands.Execute($"impulse {impulse}", isServerConsole: false, caller: p);
         }
         return cache; // the IMovementInput-implementing cache object itself — no per-read struct box
     }
@@ -308,7 +451,7 @@ public sealed class BotPopulation
 
     /// <summary>QC <c>bot_fixcount(false)</c>: converge the roster on the target (ONE add per frame, trims all
     /// excess). Returns false on a spawn failure (server full), arming the 10s backoff.</summary>
-    private bool FixCount(float time)
+    private bool FixCount(float time, bool multiplePerFrame = false)
     {
         int activeRealPlayers = 0, realPlayers = 0;
         // QC MUTATOR_HOOKFUNCTION(lms, Bot_FixCount, CBC_ORDER_EXCLUSIVE) (sv_lms.qc:693): LMS overrides the
@@ -339,19 +482,23 @@ public sealed class BotPopulation
             minPlayers: Cvars.Float("minplayers"),
             minPlayersPerTeam: Cvars.Float("minplayers_per_team"),
             botNumber: Cvars.Float("bot_number"),
-            // QC bot_fixcount calls GetPlayerLimit() (server/client.qc:2155), which short-circuits to 2 for
-            // duel — so bot-fill respects the 1v1 cap, not the raw g_maxplayers.
-            playerLimit: _world.GameType is Duel ? Duel.PlayerLimit : Cvars.Int("g_maxplayers"),
+            // QC bot_fixcount calls GetPlayerLimit() (server/client.qc:2154) — the SAME function the human join
+            // gate uses, so duel's 1v1 cap, g_maxplayers and the slot count can't disagree between the two.
+            playerLimit: _world.GetPlayerLimit(),
             maxClients: MaxClients,
             currentBots: _currentBots,
             time: time,
-            botJoinEmpty: Cvars.Bool("bot_join_empty"));
+            botJoinEmpty: Cvars.Bool("bot_join_empty"),
+            botsWouldLeave: out int botsWouldLeave);
+        BotsWouldLeave = botsWouldLeave;
 
         // only add ONE bot per frame to avoid utter chaos (QC bot.qc:667-681, multiple_per_frame=false).
-        if (_currentBots < target)
+        while (_currentBots < target)
         {
             if (SpawnBot(null, null) is null)
                 return false;
+            if (!multiplePerFrame)
+                break;
         }
         while (_currentBots > target && target >= 0)
             RemoveNewest();
@@ -361,12 +508,18 @@ public sealed class BotPopulation
     /// <summary>
     /// The pure fixcount target math (QC bot_fixcount:623-664), exposed for tests: how many bots should be on
     /// the server right now. <paramref name="availableTeams"/> is QC AVAILABLE_TEAMS (0 outside teamplay);
-    /// <paramref name="playerLimit"/> is GetPlayerLimit() (g_maxplayers; 0 = unlimited).
+    /// <paramref name="playerLimit"/> is GetPlayerLimit() (0 = unlimited).
+    /// <paramref name="botsWouldLeave"/> is QC <c>bots_would_leave</c> (bot.qc:639,659): how many of the target
+    /// are fill-only bots that would give their slot up to an arriving human — see <see cref="BotsWouldLeave"/>.
     /// </summary>
     public static int TargetBotCount(float botVsHuman, int availableTeams, int activeRealPlayers, int realPlayers,
         bool teamplay, float minPlayers, float minPlayersPerTeam, float botNumber, int playerLimit, int maxClients,
-        int currentBots, float time, bool botJoinEmpty)
+        int currentBots, float time, bool botJoinEmpty, out int botsWouldLeave)
     {
+        // QC bot.qc:639: cleared before the branch — only the minplayers/bot_number arm below ever sets it, so
+        // a bot_vs_human roster (and an empty server) reports none deductible.
+        botsWouldLeave = 0;
+
         // bot_vs_human: an all-bot team sized as |ratio| × active humans (QC bot.qc:642-643).
         if (botVsHuman != 0f && availableTeams == 2)
             return System.Math.Min((int)MathF.Ceiling(MathF.Abs(botVsHuman) * activeRealPlayers),
@@ -384,7 +537,11 @@ public sealed class BotPopulation
             int bots = System.Math.Max(minBots, min - activeRealPlayers);
             if (playerLimit > 0)
                 bots = System.Math.Min(bots, System.Math.Max(playerLimit - activeRealPlayers, 0));
-            return System.Math.Min(bots, maxClients - realPlayers);
+            bots = System.Math.Min(bots, maxClients - realPlayers);
+            // QC bot.qc:659 — computed from the CLAMPED count, after both caps above. Bots asked for explicitly
+            // via bot_number are not deductible; only the minplayers overshoot is.
+            botsWouldLeave = System.Math.Max(0, bots - minBots);
+            return bots;
         }
 
         return 0; // no players → remove bots (QC bot.qc:661-664)
@@ -407,6 +564,44 @@ public sealed class BotPopulation
         return brain;
     }
 
+    /// <summary>
+    /// Spawn a bot whose only high-level instruction is to reach the controlling player's latest HERE marker.
+    /// The last pointed position is retained after the marker's normal visual lifetime expires; placing another
+    /// HERE marker retargets it immediately.
+    /// </summary>
+    public BotBrain? AddDirectedBot(Player? controller, string? name = null)
+    {
+        controller ??= _world.Clients.Players.FirstOrDefault(p => !p.IsBot);
+        if (controller is null) return null;
+        BotBrain? brain = AddBot(string.IsNullOrWhiteSpace(name) ? "Waypoint Bot" : name, Cvars.Skill);
+        if (brain is null) return null;
+
+        brain.DirectedGoalProvider = () =>
+        {
+            if (!_directedGoals.TryGetValue(controller, out DirectedGoal goal)) return null;
+            if (!goal.IsSurfacePoint) return goal.Position;
+
+            // Crosshair HERE is a trace endpoint ON geometry, not the origin of a body standing there.
+            // Resolve lazily so a marker placed while the asynchronous nav bake is running becomes exact
+            // as soon as the field lands, without requiring the player to place it again.
+            if (Neural?.Field is { } field
+                && field.TryProjectSurfaceGoal(goal.Position, out Vector3 projected))
+                return projected;
+
+            // Before the field is ready, the common floor-hit case still has the correct convention.
+            return goal.Position + new Vector3(0f, 0f,
+                global::VortexArena.Server.Bot.Neural.NavDistanceField.OriginAboveFloor);
+        };
+        return brain;
+    }
+
+    /// <summary>Publish the controlling player's latest HERE position to every directed bot they own.</summary>
+    public void SetDirectedGoal(Player controller, Vector3 goal, bool isSurfacePoint = false)
+        => _directedGoals[controller] = new DirectedGoal(goal, isSurfacePoint);
+
+    /// <summary>Drop retained directed-control state when its human controller leaves the server.</summary>
+    public void ForgetDirectedController(Player controller) => _directedGoals.Remove(controller);
+
     /// <summary>Console <c>bot_remove</c>: drop the newest bot (optionally matching <paramref name="name"/>)
     /// and lower <c>bot_number</c> with it so fixcount doesn't immediately re-add one.</summary>
     public bool RemoveBot(string? name = null)
@@ -426,18 +621,30 @@ public sealed class BotPopulation
     /// The brain is created by the ClientManager OnBotConnected hook → <see cref="RegisterBot"/>.</summary>
     private BotBrain? SpawnBot(string? name, float? skill)
     {
-        (string botName, string model, string skin, int forcedTeam, int color, float aggresSkill, float aimSkill)
+        (string botName, string model, string skin, int forcedTeam, int color, BotSkills skills)
             = string.IsNullOrWhiteSpace(name)
                 ? PickNameAndModel()
-                : (name!, "", "", 0, -1, 0f, 0f);
+                : (name!, "", "", 0, -1, default(BotSkills));
 
         ClientManager.ClientInfo info = _world.Clients.ClientConnect(isBot: true, netName: botName);
         Player p = info.Player;
         p.BotSkill = skill ?? Cvars.Skill;                  // QC the global `skill` cvar seeds new bots
         // QC the bots.txt per-bot fire-skill modifiers (bot.qc:282/285): carried so the aim fire decision +
         // max-fire-deviation reflect each bot's aggression/aim personality (default 0 when no column present).
-        p.BotAggresSkill = aggresSkill;
-        p.BotAimSkill = aimSkill;
+        // QC bot.qc:275-290 — the full READSKILL set, stamped onto the bot so aim, movement, weapon choice and
+        // reaction rate all carry this bot's personality rather than one shared skill number.
+        p.BotKeyboardSkill   = skills.Keyboard;
+        p.BotMoveSkill       = skills.Move;
+        p.BotDodgeSkill      = skills.Dodge;
+        p.BotPingSkill       = skills.Ping;
+        p.BotWeaponSkill     = skills.Weapon;
+        p.BotAggresSkill     = skills.Aggres;
+        p.BotRangePreference = skills.RangePreference;
+        p.BotAimSkill        = skills.Aim;
+        p.BotOffsetSkill     = skills.Offset;
+        p.BotMouseSkill      = skills.Mouse;
+        p.BotThinkSkill      = skills.Think;
+        p.BotAiSkill         = skills.Ai;
 
         // QC bot_forced_team (bot.qc:255-262 / client.qc:592): a bots.txt-pinned team (argv5) overrides the
         // auto-balance that ClientConnect just ran — but only in teamplay and not under bot_vs_human/2-team.
@@ -470,7 +677,10 @@ public sealed class BotPopulation
         if (!string.IsNullOrEmpty(model))
             _preferredModel[p] = model;
         if (!string.IsNullOrEmpty(model) || _preferredSkin.ContainsKey(p))
+        {
             ApplyPreferredModel(p);                          // the connect auto-Join already spawned it
+            _world.UpdatePlayerSpecies(p);
+        }
         // the OnBotConnected hook registered the brain; sync its skill now that BotSkill is final.
         if (_byPlayer.TryGetValue(p, out BotBrain? brain))
         {
@@ -495,7 +705,7 @@ public sealed class BotPopulation
         {
             // largest team by live player count (QC TeamBalance largest-team pick).
             int bestTeam = 0, bestCount = -1;
-            foreach (int team in Teams.Active(_world.Teamplay.TeamCount))
+            foreach (int team in _world.Teamplay.ActiveTeams)
             {
                 int n = _world.Teamplay.CountTeam(team, _world.Clients.Players);
                 if (n > bestCount) { bestCount = n; bestTeam = team; }
@@ -530,6 +740,22 @@ public sealed class BotPopulation
             MovementHold = MovementHeld,
         };
         brain.OnStrategyTokenUsed = () => _tokenTaken = true;
+        // QC bot_waypoint_queue_owner (navigation.qc:1925-1932): one server-wide unstuck scan at a time, so a
+        // room full of wedged bots costs one reachability sweep rather than N.
+        brain.TryOwnUnstuckQueueHook = b =>
+        {
+            if (_unstuckQueueOwner is null || ReferenceEquals(_unstuckQueueOwner, b) || _unstuckQueueOwner.Bot.IsFreed)
+            {
+                _unstuckQueueOwner = b;
+                return true;
+            }
+            return false;
+        };
+        brain.ReleaseUnstuckQueueHook = b =>
+        {
+            if (ReferenceEquals(_unstuckQueueOwner, b))
+                _unstuckQueueOwner = null;
+        };
         _brains.Add(brain);
         _byPlayer[p] = brain;
         if (_currentBots >= 0)
@@ -696,9 +922,20 @@ public sealed class BotPopulation
     // can apply faithfully: shirt/pants → ClientColors (16*shirt+pants), and the two fire-relevant skill
     // modifiers bot_aggresskill (argv11) + bot_aimskill (argv13) → the aim fire decision. The remaining 10 skill
     // columns stay folded into the single BotSkill knob (the documented skill.modifiers intended divergence).
+    /// <summary>
+    /// The 12 READSKILL per-bot modifier columns (QC bot.qc:264-290). Each is
+    /// <c>stof(argv(prio)) * w</c> when the cell is filled, else a random draw
+    /// <c>(2*random()-1) * r * w</c> — so a BLANK cell is not always 0: the four columns with r &gt; 0
+    /// (keyboard, offset, mouse, think) get genuine per-bot variance from an empty cell, which is where much
+    /// of a Xonotic roster's personality comes from. Suppressed in campaign mode, like QC.
+    /// </summary>
+    private readonly record struct BotSkills(
+        float Keyboard, float Move, float Dodge, float Ping, float Weapon, float Aggres,
+        float RangePreference, float Aim, float Offset, float Mouse, float Think, float Ai);
+
     private readonly record struct BotRow(
         string Name, string Model, string Skin, int ForcedTeam,
-        int Color, float AggresSkill, float AimSkill);
+        int Color, BotSkills Skills);
     private List<BotRow>? _botRows; // parsed once per world
 
     /// <summary>
@@ -709,7 +946,7 @@ public sealed class BotPopulation
     /// small built-in name table when the file isn't mounted. The skin/shirt/pants columns and the 12 skill
     /// modifiers are unported (single-knob skill; see residuals).
     /// </summary>
-    private (string name, string model, string skin, int forcedTeam, int color, float aggresSkill, float aimSkill) PickNameAndModel()
+    private (string name, string model, string skin, int forcedTeam, int color, BotSkills skills) PickNameAndModel()
     {
         _botRows ??= ParseBotFile();
 
@@ -731,7 +968,7 @@ public sealed class BotPopulation
 
         string baseName = "Bot", model = "", skin = "";
         int forcedTeam = 0, color = -1;
-        float aggresSkill = 0f, aimSkill = 0f;
+        BotSkills skills = default;
         if (candidates.Count > 0)
         {
             BotRow row = candidates[_nameRng.Next(candidates.Count)];
@@ -740,8 +977,7 @@ public sealed class BotPopulation
             skin = row.Skin;
             forcedTeam = row.ForcedTeam;
             color = row.Color;
-            aggresSkill = row.AggresSkill;
-            aimSkill = row.AimSkill;
+            skills = row.Skills;
         }
 
         string name = prefix + baseName + suffix;
@@ -760,7 +996,7 @@ public sealed class BotPopulation
             color = _nameRng.Next(15) * 16 + _nameRng.Next(15);
 
         string modelPath = string.IsNullOrEmpty(model) ? "" : $"models/player/{model}.iqm"; // QC appends .iqm
-        return (name, modelPath, skin, forcedTeam, color, aggresSkill, aimSkill);
+        return (name, modelPath, skin, forcedTeam, color, skills);
     }
 
     private readonly Random _nameRng = new(12345);
@@ -821,17 +1057,29 @@ public sealed class BotPopulation
                 // The 12 READSKILL columns start at argv(6) (QC prio = 6). Only the two fire-relevant modifiers
                 // are carried: bot_aggresskill = stof(argv(11)) * 1 (prio 11), bot_aimskill = stof(argv(13)) * 2
                 // (prio 13). Blank cells → 0 (the stock READSKILL reward factor for both is 0).
-                float aggresSkill = ReadSkillColumn(f, 11, 1f);
-                float aimSkill = ReadSkillColumn(f, 13, 2f);
+                // QC READSKILL table, prio starting at 6 (bot.qc:275-290): (weight, randomReward).
+                var skills = new BotSkills(
+                    Keyboard:        ReadSkillColumn(f, 6, 0.5f, 0.5f),
+                    Move:            ReadSkillColumn(f, 7, 2f, 0f),
+                    Dodge:           ReadSkillColumn(f, 8, 2f, 0f),
+                    Ping:            ReadSkillColumn(f, 9, 0.5f, 0f),
+                    Weapon:          ReadSkillColumn(f, 10, 2f, 0f),
+                    Aggres:          ReadSkillColumn(f, 11, 1f, 0f),
+                    RangePreference: ReadSkillColumn(f, 12, 1f, 0f),
+                    Aim:             ReadSkillColumn(f, 13, 2f, 0f),
+                    Offset:          ReadSkillColumn(f, 14, 2f, 0.5f),
+                    Mouse:           ReadSkillColumn(f, 15, 1f, 0.5f),
+                    Think:           ReadSkillColumn(f, 16, 1f, 0.5f),
+                    Ai:              ReadSkillColumn(f, 17, 2f, 0f));
                 rows.Add(new BotRow(f[0].Trim(), f.Length > 1 ? f[1].Trim() : "", skin, forcedTeam,
-                    color, aggresSkill, aimSkill));
+                    color, skills));
             }
         }
         if (rows.Count == 0)
         {
             // no bots.txt mounted: the old built-in table (kept so a bare test floor still names its bots).
             foreach (string n in new[] { "Hellfire", "Toxic", "Scorcher", "Discbot", "Nexus", "Eureka", "Sensible", "Mystery" })
-                rows.Add(new BotRow(n, "", "", 0, -1, 0f, 0f));
+                rows.Add(new BotRow(n, "", "", 0, -1, default));
         }
         return rows;
     }
@@ -849,13 +1097,23 @@ public sealed class BotPopulation
     /// <summary>QC READSKILL(f, w, r) (bot.qc:266-272) for a present cell: <c>stof(argv(prio)) * w</c>. A blank
     /// cell returns 0 (the carried columns both have stock reward factor r = 0, so absent → 0; the random
     /// per-bot variance of the r&gt;0 columns is the documented single-knob skill.modifiers divergence).</summary>
-    private static float ReadSkillColumn(string[] f, int idx, float weight)
+    private static float ReadSkillColumn(string[] f, int idx, float weight, float randomReward)
     {
-        if (idx >= f.Length) return 0f;
-        string s = f[idx].Trim();
-        if (s.Length == 0) return 0f;
-        return float.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out float v) ? v * weight : 0f;
+        string s = idx < f.Length ? f[idx].Trim() : "";
+        if (s.Length > 0
+            && float.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out float v))
+            return v * weight;
+
+        // QC's else-branch: `(!autocvar_g_campaign) * (2 * random() - 1) * r * w`. A blank cell is NOT
+        // automatically zero — for the four columns with r > 0 it draws genuine per-bot variance, which is
+        // most of where a roster's personality comes from. Campaign play suppresses it so its opponents are
+        // reproducible.
+        if (randomReward <= 0f || Cvars.Bool("g_campaign")) return 0f;
+        return (2f * (float)_skillRng.NextDouble() - 1f) * randomReward * weight;
     }
+
+    /// <summary>RNG for the READSKILL random-variance columns (QC <c>random()</c> during bot_setnameandstuff).</summary>
+    private static readonly System.Random _skillRng = new();
 
 #if VA_BOTPLAYER
     // =============================================================================================

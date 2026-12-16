@@ -1,4 +1,5 @@
 using System.Numerics;
+using VortexArena.Common.Gameplay;
 using VortexArena.Common.Math;
 
 namespace VortexArena.Net;
@@ -58,6 +59,7 @@ public sealed class InterpolationBuffer
     /// <summary>Gap (seconds) between updates beyond which we stop lerping. QC: <c>dt &gt;= 0.2</c>.</summary>
     public const float MaxInterval = 0.2f;
 
+    private WarpzoneTransform _crossing;
     private Snapshot _prev;   // iorigin1 / itime1
     private Snapshot _cur;    // iorigin2 / itime2
     private bool _havePrev;
@@ -100,8 +102,9 @@ public sealed class InterpolationBuffer
     /// <paramref name="serverPrevTime"/> is the previous server frame time (QC <c>serverprevtime</c>) used
     /// as the lerp start when interpolating normally.
     /// </summary>
-    public void Note(in Snapshot snap, bool teleported, float serverPrevTime)
+    public void Note(in Snapshot snap, bool teleported, float serverPrevTime, WarpzoneManager? zones = null)
     {
+        _crossing = default;
         float dt = _haveCur ? snap.Time - _cur.Time : 0f;
 
         // shift current → previous
@@ -112,6 +115,17 @@ public sealed class InterpolationBuffer
         }
         _cur = snap;
         _haveCur = true;
+
+        // Interpolate in exit coordinates, returning the entry-side pose until the
+        // interpolated center actually reaches the plane. Never lerp across the map.
+        if (_havePrev && dt > 0f && dt < MaxInterval
+            && WarpzoneView.TryUnfold(zones, _prev.Origin, _cur.Origin, out _crossing))
+        {
+            _prev.Origin = _crossing.TransformOrigin(_prev.Origin);
+            _prev.Angles = _crossing.TransformAngles(_prev.Angles);
+            _prev.Velocity = _crossing.Rotate(_prev.Velocity);
+            teleported = false;
+        }
 
         // derive velocity from origin delta when not trusting a sent value
         if (AutoVelocity && _havePrev && _cur.Time != _prev.Time)
@@ -130,7 +144,7 @@ public sealed class InterpolationBuffer
         float velocityJump = (_cur.Velocity - _prev.Velocity).Length();
 
         if (teleported || originJump > TeleportDistance
-            || (AutoVelocity && velocityJump > TeleportDistance) || dt >= MaxInterval)
+            || (!_crossing.Valid && AutoVelocity && velocityJump > TeleportDistance) || dt >= MaxInterval)
         {
             // IFLAG_TELEPORTED, a big origin/velocity jump, or a long stall: collapse the interval (snap).
             _lerpStart = _lerpEnd = snap.Time;
@@ -172,6 +186,13 @@ public sealed class InterpolationBuffer
         result.Origin = f1 * _prev.Origin + f * _cur.Origin;
         result.Velocity = f1 * _prev.Velocity + f * _cur.Velocity;
         result.Angles = BlendAngles(_prev.Angles, _cur.Angles, f);
+        if (_crossing.Valid && Vector3.Dot(result.Origin - _crossing.OutOrigin, _crossing.OutForward) < 0f)
+        {
+            var back = _crossing.Inverse();
+            result.Origin = back.TransformOrigin(result.Origin);
+            result.Velocity = back.Rotate(result.Velocity);
+            result.Angles = back.TransformAngles(result.Angles);
+        }
         return result;
     }
 

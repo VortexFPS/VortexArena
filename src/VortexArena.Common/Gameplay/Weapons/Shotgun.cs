@@ -209,12 +209,21 @@ public sealed class Shotgun : Weapon
     // within melee_range, otherwise ATCK (the pellet fan). The brain has already decided the shot via the
     // generic BotAim; this hook only owns the primary-vs-secondary button pick. Returning true routes the shot
     // onto ATCK2.
+    // QC wr_aim passes shot_accurate = false to bot_aim (shotgun.qc:270,272): this weapon fires on a
+    // deliberately WIDE fire-deviation cone (f = 1.6), independent of whether it is hitscan.
+    public override bool? BotAimAccurate() => false;
+
     public override bool BotWantsSecondary(float enemyDistance, float skill, ref BotAimState ctx)
         => enemyDistance <= Secondary.MeleeRange;
 
     // Refire/animtime from the (cvar-seeded) balance blocks (primary fan vs secondary melee/triple).
     public override float RefireFor(FireMode fire) => fire == FireMode.Secondary ? Secondary.Refire : Primary.Refire;
     public override float AnimtimeFor(FireMode fire) => fire == FireMode.Secondary ? Secondary.Animtime : Primary.Animtime;
+
+    // shotgun.qc: the melee (secondary 1) runs W_Shotgun_Attack2 -> weapon_thinkf(WFRAME_FIRE2, ...), the 23-frame
+    // swing of h_shotgun's fire2 group; the triple shot (secondary 2) and the primary use WFRAME_FIRE1.
+    public override int FireFrameFor(FireMode fire)
+        => fire == FireMode.Secondary && Secondary.Secondary == 1 ? WFrameFire2 : WFrameFire1;
 
     // W_Shotgun_Attack — fire `bullets` hitscan pellets in a spread pattern. shotgun.qc
     private void Attack(Entity actor, WeaponSlot slot)
@@ -315,7 +324,9 @@ public sealed class Shotgun : Weapon
     // W_Shotgun_Melee_Think to begin after melee_delay, spreading its melee_traces over melee_time.
     private void Melee(Entity actor, WeaponSlot slot)
     {
-        Api.Sound.Play(actor, SoundChannel.Weapon, "weapons/shotgun_melee.wav");
+        // QC sound(actor, CH_WEAPON_A, SND_SHOTGUN_MELEE, ...): an AUTO channel, so a weapon switch or dry-fire
+        // click on the single weapon channel cannot cut the swing sound off.
+        Api.Sound.Play(actor, SoundChannel.WeaponAuto, "weapons/shotgun_melee.wav");
 
         float rate = WeaponRateFactor(actor);
 
@@ -393,9 +404,11 @@ public sealed class Shotgun : Weapon
                 float swingFactor = (1f - (i / Secondary.MeleeTraces)) * 2f - 1f;
                 Vector3 targPos = eye + meleePath * swingFactor + forward * Secondary.MeleeRange;
 
-                TraceResult tr = Api.Trace.Trace(eye, Vector3.Zero, Vector3.Zero, targPos, MoveFilter.Normal, actor);
+                WarpzoneTraceResult wzr = Api.Trace.TraceLineWarpzone(eye, targPos, MoveFilter.Normal, actor);
+                TraceResult tr = wzr.Trace;
+                Vector3 wooshDir = wzr.ZonesCrossed > 0 ? wzr.Transform.TransformDirection(meleePath) : meleePath;
                 // QC Send_Effect(EFFECT_SHOTGUN_WOOSH, trace_endpos, -melee_path, 1) per swing trace.
-                WeaponFiring.MeleeWoosh(actor, tr.EndPos, -meleePath, "SHOTGUN_WOOSH", swingSound: null);
+                WeaponFiring.MeleeWoosh(actor, tr.EndPos, -wooshDir, "SHOTGUN_WOOSH", swingSound: null);
 
                 Entity? victim = tr.Ent;
                 if (tr.Fraction < 1f && victim is not null && victim.TakeDamage != DamageMode.No
@@ -409,8 +422,10 @@ public sealed class Shotgun : Weapon
                     if (!isPlayer && Secondary.MeleeNonplayerDamage == 0f) continue; // QC nonplayer gate
                     float swingDamage = baseDmg * MathF.Min(1f, swingFactor + 1f);
 
-                    Vector3 force = forward * Secondary.Force;
-                    Combat.Damage(victim, actor, actor, swingDamage, slapDeathType, eye, force);
+                    Vector3 hitEye = wzr.ZonesCrossed > 0 ? wzr.Transform.TransformPoint(eye) : eye;
+                    Vector3 force = (wzr.ZonesCrossed > 0 ? wzr.Transform.TransformDirection(forward) : forward)
+                        * Secondary.Force;
+                    Combat.Damage(victim, actor, actor, swingDamage, slapDeathType, hitEye, force);
 
                     if (Secondary.MeleeMultihit != 0f)
                     {

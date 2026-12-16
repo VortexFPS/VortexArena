@@ -33,10 +33,11 @@ public partial class MenuRoot : Control
     // ResumeOnClose marks a dialog opened by `menu_cmd directmenu` (QC m_goto(name, true)): closing it while a
     // match is live should DISMISS the whole menu (resume the match), not just pop back to the pause menu —
     // mirroring the QC "hide the menu when this dialog is closed" semantics. See OpenDialog in MenuCommand.
-    private readonly List<(Control Host, Control Screen, bool ResumeOnClose)> _stack = new();
+    private readonly List<(Control Host, Control Screen, bool ResumeOnClose, string? RouteName)> _stack = new();
 
     /// <summary>The screen currently on top of the stack (null before the first ShowScreen).</summary>
     public Control? Current => _stack.Count > 0 ? _stack[^1].Screen : null;
+    internal string? CurrentRouteName => _stack.Count > 0 ? _stack[^1].RouteName : null;
 
     /// <summary>True when there's a screen above the root that <see cref="Pop"/> can close (drives ESC behavior).</summary>
     public bool CanPop => _stack.Count > 1;
@@ -56,9 +57,35 @@ public partial class MenuRoot : Control
     /// <summary>Fire <see cref="DisconnectRequested"/>.</summary>
     public void RequestDisconnect() => DisconnectRequested?.Invoke();
 
+    private void OnTextLookChanged() => Callable.From(() => { if (IsInsideTree()) RedrawTree(this); }).CallDeferred();
+
+    private static void RedrawTree(Node node)
+    {
+        if (node is CanvasItem item) item.QueueRedraw();
+        foreach (Node child in node.GetChildren(includeInternal: true)) RedrawTree(child);
+    }
+
+    private void SyncSnapping()
+    {
+        if (IsInsideTree()) GetViewport().GuiSnapControlsToPixels = !IsVisibleInTree();
+    }
+
+    // Whether keyboard focus lights a widget depends on whether the keyboard is what is moving it (QcLook).
+    public override void _Input(InputEvent @event) => QcLook.NoteInput(@event);
+
     public override void _Ready()
     {
         Name = "MenuRoot";
+        // Xonotic's menu draws its pictures at fractional positions (a dialog row is 21.4 menu px apart) and only
+        // snaps text. Godot's per-control snapping rounds every nested control's position in the scaled design
+        // space instead, which piles up into whole-pixel offsets against Xonotic's layout, so it is off while the
+        // menu is showing (text is snapped by QcDraw as DrawQ_String snaps it).
+        VisibilityChanged += SyncSnapping;
+        SyncSnapping();
+        // Text, and every colour the r_text* lift is folded into, is drawn once and kept; when DarkPlaces' text
+        // look changes (the cvars arriving after the first frame, a window resize), the whole menu redraws.
+        VortexArena.Game.Text.DpText.Changed += OnTextLookChanged;
+        TreeExiting += () => VortexArena.Game.Text.DpText.Changed -= OnTextLookChanged;
         // Top-left anchors (not full-rect): a Control under a CanvasLayer isn't auto-sized to the viewport, so
         // we drive Position+Size ourselves via FitToViewport. Equal opposite anchors also avoid Godot's
         // "size overridden after _ready" warning that full-rect anchors + an explicit Size would trip.
@@ -79,6 +106,12 @@ public partial class MenuRoot : Control
         FitToViewport();
         GetViewport().SizeChanged += FitToViewport;
 
+        // Give every scrollable in the front-end the Xonotic scroll feel. Hooked once, here, rather than at each
+        // of the ~30 construction sites: a QC listbox eases toward its scroll target instead of snapping (see
+        // SmoothScroll), and that is a property of the menu as a whole rather than of individual dialogs — a
+        // list added to a screen later should get it without anyone having to remember to ask.
+        GetTree().NodeAdded += OnNodeAdded;
+
         BuildBackground();
 
         // A dedicated host node keeps the screen subtrees separate from the background panel,
@@ -97,8 +130,39 @@ public partial class MenuRoot : Control
         ShowScreen(new MainMenu());
     }
 
+    /// <summary>
+    /// Attach <see cref="SmoothScroll"/> to any scrollable Godot control that lands under this menu. The type
+    /// test comes first so the signal — which fires for every node the game ever adds, including a map's tens
+    /// of thousands — costs one type check for everything that isn't a list.
+    /// </summary>
+    private void OnNodeAdded(Node node)
+    {
+        // Text-drawing controls anywhere under the menu draw DarkPlaces font-map glyphs, which have to land on
+        // whole window pixels (MenuTextSnap). Cheap type test first; the ancestor walk only for those.
+        if (node is Label or BaseButton or LineEdit or RichTextLabel or ItemList or Tree or TabBar or TextEdit or MenuListBox or PickerGrid)
+        {
+            for (Node? p = node.GetParent(); p is not null; p = p.GetParent())
+                if (ReferenceEquals(p, this)) { MenuTextSnap.Apply(node); break; }
+        }
+        if (node is not (ItemList or Tree or ScrollContainer))
+            return;
+        for (Node? p = node.GetParent(); p is not null; p = p.GetParent())
+        {
+            if (!ReferenceEquals(p, this))
+                continue;
+            // Deferred: we are inside the tree's own node-added dispatch, and the control is still setting its
+            // own children up.
+            var control = (Control)node;
+            Callable.From(() => { if (IsInstanceValid(control)) SmoothScroll.Attach(control); }).CallDeferred();
+            return;
+        }
+    }
+
     public override void _ExitTree()
     {
+        if (GetTree() is { } tree)
+            tree.NodeAdded -= OnNodeAdded;
+
         // Release the skinned custom mouse cursor installed in _Ready/Restart BEFORE the RenderingServer is
         // torn down. The DisplayServer holds the cursor image's texture independently of the scene tree, so it
         // outlives every node we free; left set, its texture RID is released only after RenderingServer::finish(),
@@ -189,18 +253,22 @@ public partial class MenuRoot : Control
             k = 1f;
         // Design space is as wide as the viewport's aspect demands (so pillarboxing is computed in design coords)
         // and exactly DesignHeight tall; scaling by k = vp.Y/DesignHeight maps it back to fill the real viewport.
+        // The width is DarkPlaces' vid_conwidth in design units, which vid_conwidthauto rounds DOWN (1066 at 1280x720,
+        // not 1066.67): the menu is drawn 1280/1066 wide per unit but 720/600 high, and matching that keeps the
+        // right-hand side of a dialog from drifting a fraction of a pixel against Xonotic's.
+        float conWidth = MathF.Max(1f, MathF.Floor(MenuMetrics.ConHeight * vp.X / vp.Y));
+        float designWidth = conWidth * MenuMetrics.DesignUnit;
         _screenHost.Position = Vector2.Zero;
-        _screenHost.Scale = new Vector2(k, k);
-        _screenHost.Size = new Vector2(vp.X / k, DesignHeight);
+        _screenHost.Scale = new Vector2(vp.X / designWidth, k);
+        _screenHost.Size = new Vector2(designWidth, DesignHeight);
     }
 
     private void BuildBackground()
     {
         // The Xonotic menu backdrop: the luma skin's space/earth photo (gfx/menu/luma/background.tga), scaled to
-        // cover the viewport (the skin's ALIGN_BACKGROUND "c5h5" = crop-centre, fit-to-height) and darkened a
-        // little so the full-bleed dialog text stays legible over it. The full QC menu also crossfades rotating
-        // map screenshots in front of this (nexposee.qc) — an animation polish item — but the skinned space
-        // backdrop itself is the signature look, and it's real here.
+        // cover the viewport and centred (the skin's ALIGN_BACKGROUND "c5h5": crop, centred). The full QC menu
+        // also crossfades rotating map screenshots in front of this (nexposee.qc) — an animation polish item —
+        // but the skinned space backdrop itself is the signature look, and it's real here.
         Texture2D? space = MenuSkin.Background;
         if (space != null)
         {
@@ -209,10 +277,11 @@ public partial class MenuRoot : Control
                 Name = "Background",
                 Texture = space,
                 StretchMode = TextureRect.StretchModeEnum.KeepAspectCovered,
+                // Without IgnoreSize the rect is never smaller than the 2560x2048 picture, and "covered" then
+                // showed a zoomed-in corner of it (stars) instead of the whole photo cropped to the window.
+                ExpandMode = TextureRect.ExpandModeEnum.IgnoreSize,
                 MouseFilter = MouseFilterEnum.Stop,
-                // Near-full brightness like Base — the nexposee/dialog panels supply their own dark backing, so
-                // the space backdrop is meant to read vivid rather than dimmed (only a faint cool tint).
-                Modulate = new Color(0.92f, 0.94f, 1.0f, 1f),
+                // drawBackground draws it untinted.
             };
             bg.SetAnchorsPreset(LayoutPreset.FullRect);
             _background = bg;
@@ -255,13 +324,21 @@ public partial class MenuRoot : Control
     /// Replace the entire stack with a single root screen. Frees any screens currently in the stack.
     /// Use this for top-level entry (the main menu); use <see cref="Push"/> to layer dialogs on top.
     /// </summary>
-    public void ShowScreen(Control screen)
+    public void ShowScreen(Control screen) => ReplaceScreen(screen, framed: false);
+
+    internal void ShowResumeOnClose(Control screen, string routeName) =>
+        ReplaceScreen(screen, framed: true, resumeOnClose: true, routeName: routeName);
+
+    private void ReplaceScreen(Control screen, bool framed, bool resumeOnClose = false, string? routeName = null)
     {
         for (int i = _stack.Count - 1; i >= 0; i--)
+        {
+            _stack[i].Host.Hide();
             _stack[i].Host.QueueFree();
+        }
         _stack.Clear();
 
-        AddScreen(screen, framed: false);
+        AddScreen(screen, framed, resumeOnClose, routeName);
     }
 
     /// <summary>
@@ -269,7 +346,7 @@ public partial class MenuRoot : Control
     /// screen underneath is hidden (but kept) so <see cref="Pop"/> can restore it. The new screen is given a
     /// reference back to this host (via <see cref="MenuScreen"/>) when it implements it, so it can navigate on.
     /// </summary>
-    public void Push(Control screen) => AddScreen(screen, framed: true);
+    public void Push(Control screen, string? routeName = null) => AddScreen(screen, framed: true, routeName: routeName);
 
     /// <summary>
     /// Push <paramref name="screen"/> framed (like <see cref="Push"/>), but mark it so that closing it while a
@@ -277,17 +354,28 @@ public partial class MenuRoot : Control
     /// pause menu. This is the C# successor to QC <c>m_goto(name, true)</c> — the <c>menu_cmd directmenu</c>
     /// "hide the menu when this dialog is closed" behavior (dialog_gamemenu's Servers/Profile/Input buttons).
     /// </summary>
-    public void PushResumeOnClose(Control screen) => AddScreen(screen, framed: true, resumeOnClose: true);
+    public void PushResumeOnClose(Control screen, string? routeName = null) =>
+        AddScreen(screen, framed: true, resumeOnClose: true, routeName: routeName);
 
     /// <summary>
     /// Add a screen to the stack. A root screen (<paramref name="framed"/> false) fills the viewport; a
     /// pushed sub-dialog is wrapped in a centered, bordered <see cref="PanelContainer"/> (the skin's border.tga
     /// dialog frame, via the menu theme) so every dialog gets the authentic translucent-blue Xonotic panel.
     /// </summary>
-    private void AddScreen(Control screen, bool framed, bool resumeOnClose = false)
+    private void AddScreen(Control screen, bool framed, bool resumeOnClose = false, string? routeName = null)
     {
         if (_stack.Count > 0)
-            _stack[^1].Host.Visible = false;
+        {
+            if (GetViewport().GuiGetFocusOwner() is { } focused && _stack[^1].Host.IsAncestorOf(focused))
+                focused.ReleaseFocus();
+
+            // ModalController state 2: under a QC dialog the screen it was opened from stays drawn, faded to
+            // SKINALPHA_BEHIND (MainWindow.fadedAlpha); anything else replaces the screen beneath it.
+            if (framed && screen is IQcDialog)
+                _stack[^1].Host.Modulate = new Color(1f, 1f, 1f, MenuSkin.SkinNumber("ALPHA_BEHIND", 0.5f));
+            else
+                _stack[^1].Host.Visible = false;
+        }
 
         if (screen is IMenuScreen ms)
             ms.Menu = this;
@@ -295,7 +383,13 @@ public partial class MenuRoot : Control
         Control host;
         // A dialog that draws its own modal frame (its own dim backdrop + centered panel, e.g. the quit
         // confirm) opts out of the outer frame so it isn't double-framed into a tiny panel-in-a-panel.
-        if (framed && screen is not ISelfFramedDialog)
+        // (The in-game menu is a root screen, framed all the same: Xonotic draws it as a dialog over the match.)
+        if ((framed || screen is PauseMenu) && screen is IQcDialog qcDialog)
+        {
+            // A dialog that knows its QC size gets Xonotic's own frame for it, centred at that size.
+            host = new QcDialogFrame(screen, qcDialog, Pop);
+        }
+        else if (framed && screen is not ISelfFramedDialog)
         {
             // A centered panel inset from the viewport edges; the PanelContainer lays the screen out to fill
             // its content area, so the screen's own layout reflows inside the frame with no per-dialog changes.
@@ -314,7 +408,7 @@ public partial class MenuRoot : Control
             host = screen;
         }
 
-        _stack.Add((host, screen, resumeOnClose));
+        _stack.Add((host, screen, resumeOnClose, routeName));
         _screenHost.AddChild(host);
         host.Visible = true;
     }
@@ -331,6 +425,8 @@ public partial class MenuRoot : Control
             // top-level dialogs live inside the nexposee, not on the stack, so there's nothing to pop).
             if (Current is MainMenu nexposee)
                 nexposee.CloseActivePanel();
+            else if (Current is PauseMenu || (_stack.Count == 1 && _stack[0].ResumeOnClose))
+                RequestResume(); // the Game menu's close button closes the menu, back to the match
             return; // never pop the root screen away
         }
 
@@ -340,7 +436,10 @@ public partial class MenuRoot : Control
         top.QueueFree();
 
         if (_stack.Count > 0)
+        {
             _stack[^1].Host.Visible = true;
+            _stack[^1].Host.Modulate = Colors.White;
+        }
 
         // QC m_goto(name, true): a directmenu-opened dialog hides the whole menu on close, dropping the player
         // back into the live match. The Shell's ResumeRequested handler no-ops when no match is running, so this

@@ -92,6 +92,7 @@ public partial class PlayerModel : Node3D
     private static readonly BoxMesh PlaceholderMesh = new() { Size = new Vector3(24f, 56f, 24f) };
     private static readonly StandardMaterial3D PlaceholderMaterial = new() { AlbedoColor = new Color(0.6f, 0.6f, 0.65f) };
     private MeshInstance3D? _placeholder;
+    private Node3D? _bodyRoot;
 
     /// <summary>Show the streaming placeholder box (no-op if already shown). Cleared by <see cref="Setup"/>.</summary>
     public void ShowPlaceholder()
@@ -133,12 +134,16 @@ public partial class PlayerModel : Node3D
         foreach (Node child in iqmRoot.GetChildren())
             if (child is AnimationPlayer ap) { ap.Stop(); ap.Autoplay = ""; }
 
+        _bodyRoot = iqmRoot;
         AddChild(iqmRoot);
         Skeleton3D? skel = IqmBuilder.FindSkeleton(iqmRoot);
         if (skel is null || iqm.Joints.Length == 0)
             return; // not skeletal — render it as the static prop it is
 
         _skeleton = skel;
+        _boneCount = -1;      // a different skeleton: nothing has been sent to it yet (see PushBones)
+        _bonePushed = null;
+        _boneParents = null;
         var model = new IqmSkeletalModel(iqm);
         _mgr = new SkeletonManager();
         _skel = _mgr.Create(model);
@@ -196,8 +201,11 @@ public partial class PlayerModel : Node3D
     /// default so existing callers (the <c>--skeleton-smoke</c> test) keep cull OFF and push every frame.
     /// </para>
     /// </summary>
+    /// <param name="hidden">The model is not drawn at all this frame (the caller hid the node: a player
+    /// outside the server's view set, or the one the camera sits inside). Its clocks still advance, but the
+    /// pose is neither synthesised nor sent - see the note where the push is decided.</param>
     public void Pose(Entity e, float dt, bool cullEnabled = false, bool isLocal = false,
-        float distSqToView = 0f, float cullDistSq = 0f, float serverNow = float.NaN)
+        float distSqToView = 0f, float cullDistSq = 0f, float serverNow = float.NaN, bool hidden = false)
     {
         // Render the networked per-entity alpha (Cloaked / fades) every frame, before the skeletal early-out so a
         // non-skeletal static prop / streaming placeholder also fades. Cheap when unchanged (idempotent).
@@ -213,17 +221,43 @@ public partial class PlayerModel : Node3D
         LocomotionBlend.DirLocomotion loco =
             LocomotionBlend.SelectLegsDirectional(e.Velocity, e.Angles, e.OnGround, e.IsDucked, dead);
 
+        bool bodyClone = e.ClassName == PlayerBody.ClassName;
         // [freezetag.presentation.frozen_anim] A frozen player holds the standing/idle pose: force the idle
         // locomotion and DO NOT advance _legsTime, so the legs morph is pinned to one frame (Base sets the frozen
         // frame and stops the animation). The body still aims with view pitch via FromFrames below. The upper-body
         // action overlay is skipped further down so a frozen player plays no shoot/pain torso.
-        if (FrozenHold)
+        if (bodyClone)
+        {
+            loco = (L)System.Math.Clamp((int)e.Frame, 0, _legClips.Length - 1);
+            _legsTime = 0f;
+        }
+        else if (FrozenHold)
         {
             loco = L.Idle;
             _lastLoco = loco; // pin: equal-loco path increments _legsTime, so keep it consistent without advancing
         }
         else if (loco != _lastLoco) { _legsTime = 0f; _lastLoco = loco; }
         else _legsTime += dt;
+
+        // 3.3: decide whether to PUSH the posed bones onto the Skeleton3D this frame. Order matters:
+        // OFF / local / forced always push; an off-screen remote skips (only when the notifier is wired);
+        // a distant on-screen remote pushes on parity-matched frames; near players always push.
+        // (perf 2026-11-19) Decided BEFORE the pose is synthesised, and a hidden model never pushes. The
+        // synthesis below is a pure function of the clocks advanced above and of the entity (two skeleton
+        // builds over every bone), and nothing but PushBones reads its result - so a frame that will not
+        // push has no use for it. It used to run regardless, and a model whose node the caller had hidden
+        // was posed, pushed, re-skinned on the GPU and then not drawn. The next frame that does push
+        // synthesises from the current clocks, so the pose shown is the one it would have been.
+        bool doPush;
+        if (hidden) doPush = false;
+        else if (!cullEnabled || isLocal) doPush = true;
+        else if (_forcePush) doPush = true;
+        else if (_visNotifier is not null && !_onScreen) doPush = false;
+        else if (cullDistSq > 0f && distSqToView > cullDistSq) doPush = ((_frameTick & 1) == _farPhase);
+        else doPush = true;
+        _frameTick++;
+        if (!doPush)
+            return;
 
         FrameGroup legs = _legClips[(int)loco];
 
@@ -239,9 +273,11 @@ public partial class PlayerModel : Node3D
         // action is active. Initialized up front so the compiler sees `anim` definitely assigned regardless
         // of the action-clip branch (the static Split for an overlaid frame is a rare, brief-window cost).
         SkeletonAnim anim = LocomotionBlend.Split(legs, _legsTime, _torsoClip, 0f);
-        if (!FrozenHold && !float.IsNaN(serverNow) && e.UpperAction != 0)
+        if (e.UpperAction != 0 && (bodyClone || (!FrozenHold && !float.IsNaN(serverNow))))
         {
-            var (active, phase) = LocomotionBlend.SelectTorsoAction(e.UpperAction, e.AnimActionTime, serverNow);
+            var (active, phase) = bodyClone
+                ? (true, e.AnimActionTime)
+                : LocomotionBlend.SelectTorsoAction(e.UpperAction, e.AnimActionTime, serverNow);
             if (active)
             {
                 FrameGroup actionClip = _actionClips[e.UpperAction < _actionClips.Length ? e.UpperAction : 0];
@@ -257,20 +293,10 @@ public partial class PlayerModel : Node3D
         float aimPitch = e.ViewPitch != 0f ? e.ViewPitch : e.Angles.X;
         _player.FromFrames(anim, aimPitch, dead);
 
-        // 3.3: decide whether to PUSH the posed bones onto the Skeleton3D this frame. The synthesis above always
-        // ran, so the skip never produces a stale logical pose — only a delayed visual refresh. Order matters:
-        // OFF / local / forced always push; an off-screen remote skips (only when the notifier is wired);
-        // a distant on-screen remote pushes on parity-matched frames; near players always push.
-        bool doPush;
-        if (!cullEnabled || isLocal) doPush = true;
-        else if (_forcePush) doPush = true;
-        else if (_visNotifier is not null && !_onScreen) doPush = false;
-        else if (cullDistSq > 0f && distSqToView > cullDistSq) doPush = ((_frameTick & 1) == _farPhase);
-        else doPush = true;
-        _frameTick++;
         // Clear _forcePush only after a successful push, so a regain that lands on an off-screen-again frame
         // still pushes once it's actually drawn.
-        if (doPush) { PushBones(); _forcePush = false; }
+        PushBones();
+        _forcePush = false;
     }
 
     /// <summary>Release the CPU skeleton handle (QC <c>skel_delete</c>). Call before freeing the node.</summary>
@@ -300,15 +326,29 @@ public partial class PlayerModel : Node3D
     {
         if (n is MeshInstance3D mi)
         {
-            if (mi.Skin is Skin skin)
+            // (2026-08-02) The skinned ArrayMesh + rest Skin are CACHE-owned and shared by every wearer of a
+            // (model, skin) — IqmBuilder.SharedSkinnedGeometry. Disposing them here would free the geometry out
+            // from under every other player still rendering it, so shared resources are excluded exactly like
+            // the surface materials, the AnimationLibrary and the placeholder always were. Anything still
+            // exclusively owned (a non-shared build) is released as before.
+            if (mi.Skin is Skin skin && !IqmBuilder.IsShared(skin))
             {
                 mi.Skin = null;
                 skin.Dispose();
             }
-            if (mi.Mesh is Mesh m && !ReferenceEquals(m, PlaceholderMesh))
+            else if (mi.Skin is not null)
+            {
+                mi.Skin = null; // drop this instance's reference; the cache keeps the resource alive
+            }
+
+            if (mi.Mesh is Mesh m && !ReferenceEquals(m, PlaceholderMesh) && !IqmBuilder.IsShared(m))
             {
                 mi.Mesh = null;
                 m.Dispose();
+            }
+            else if (mi.Mesh is not null && !ReferenceEquals(mi.Mesh, PlaceholderMesh))
+            {
+                mi.Mesh = null;
             }
         }
         foreach (Node c in n.GetChildren())
@@ -349,7 +389,11 @@ public partial class PlayerModel : Node3D
         _lastAlphaApplied = transparency;
         foreach (GeometryInstance3D mi in _alphaMeshes)
             if (GodotObject.IsInstanceValid(mi))
+            {
+                // Compatibility rendering ignores Transparency. Hide only body geometry.
+                mi.Visible = clamped > 0f;
                 mi.Transparency = transparency;
+            }
     }
 
     /// <summary>Rebuild the flattened mesh list when the model tree changed (swap / freed mesh / placeholder→real),
@@ -365,7 +409,10 @@ public partial class PlayerModel : Node3D
         if (!stale)
             return;
         _alphaMeshes.Clear();
-        CollectGeometry(this, _alphaMeshes);
+        if (GodotObject.IsInstanceValid(_bodyRoot))
+            CollectGeometry(_bodyRoot!, _alphaMeshes);
+        else if (GodotObject.IsInstanceValid(_placeholder))
+            _alphaMeshes.Add(_placeholder!);
         _alphaMeshesChildGen = gen;
         _lastAlphaApplied = float.NaN; // fresh meshes are opaque — force a re-apply of the current alpha
     }
@@ -381,26 +428,42 @@ public partial class PlayerModel : Node3D
         return n;
     }
 
-    private static void CollectGeometry(Node node, List<GeometryInstance3D> into)
+    private void CollectGeometry(Node node, List<GeometryInstance3D> into)
     {
+        if (node == _tagWeapon)
+            return;
         if (node is GeometryInstance3D gi)
             into.Add(gi);
         foreach (Node child in node.GetChildren())
             CollectGeometry(child, into);
     }
 
-    // 3.3: per-bone flag — true when this bone currently has a NON-unit pose scale set. Player skeletons are
-    // rigid (every bone is unit-scale), so SetBonePoseScale is a pure-overhead interop call ~50-60×/player/frame;
-    // we skip it while the scale stays unit. The flag makes the skip safe for a model that DOES animate a bone's
-    // scale: when such a bone returns to unit we set it back to one (instead of leaving the stale scale).
-    private bool[]? _boneScaleNonUnit;
+    // (perf 2026-08-03) The bone hierarchy is immutable after Setup, but GetBoneParent was read per bone per
+    // frame — ~60 marshalled native reads per player per frame (~420/frame at 7 players) for a constant.
+    // Cached alongside the bone count on first push (and re-derived if a rebuild changes the count).
+    private int[]? _boneParents;
+
+    // (perf 2026-11-19) The bone-local pose last handed to the Skeleton3D, per bone. A bone whose pose did not
+    // change is not sent again: setting a pose is a call into the engine AND it marks the whole skeleton
+    // dirty, which makes the engine recompute every bone's global pose and re-send every bone of every skin
+    // to the renderer. A player standing still, a corpse and a frozen player therefore now cost nothing here,
+    // where each used to cost the full ~150 calls and a skeleton update every frame.
+    private Transform3D[]? _bonePushed;
 
     /// <summary>Convert each CPU bone's posed model-space transform → Godot bone-local pose, parents first.</summary>
     private void PushBones()
     {
-        int n = _skeleton.GetBoneCount();
-        if (_boneScaleNonUnit is null || _boneScaleNonUnit.Length != n)
-            _boneScaleNonUnit = new bool[n];
+        int n = _boneCount >= 0 ? _boneCount : (_boneCount = _skeleton.GetBoneCount());
+        if (_boneParents is null || _boneParents.Length != n)
+        {
+            _boneParents = new int[n];
+            for (int i = 0; i < n; i++)
+                _boneParents[i] = _skeleton.GetBoneParent(i);
+        }
+        bool first = _bonePushed is null || _bonePushed.Length != n;
+        if (first)
+            _bonePushed = new Transform3D[n];
+        Transform3D[] pushed = _bonePushed!;
         Span<Transform3D> worldGodot = n <= 256 ? stackalloc Transform3D[n] : new Transform3D[n];
         for (int i = 0; i < n; i++)
         {
@@ -409,26 +472,17 @@ public partial class PlayerModel : Node3D
             Transform3D wg = IqmBuilder.ConjugateQuakeWorldToGodot(quakeWorld);
             worldGodot[i] = wg;
 
-            int parent = _skeleton.GetBoneParent(i);
+            int parent = _boneParents[i];
             Transform3D local = (parent >= 0 && parent < i) ? worldGodot[parent].AffineInverse() * wg : wg;
 
-            _skeleton.SetBonePosePosition(i, local.Origin);
-            _skeleton.SetBonePoseRotation(i, local.Basis.GetRotationQuaternion());
-
-            // 3.3: skip the SetBonePoseScale interop while the scale is unit (the rigid-player common case);
-            // only touch it when this bone's scale is non-unit, or to reset a bone that just returned to unit.
-            Vector3 scale = local.Basis.Scale;
-            bool unit = IsUnitScale(scale);
-            if (!unit)
-            {
-                _skeleton.SetBonePoseScale(i, scale);
-                _boneScaleNonUnit[i] = true;
-            }
-            else if (_boneScaleNonUnit[i])
-            {
-                _skeleton.SetBonePoseScale(i, Vector3.One);
-                _boneScaleNonUnit[i] = false;
-            }
+            // Exact comparison on purpose: the poser is deterministic, so an unchanged input gives a
+            // bit-identical matrix, and "nearly equal" would let a slow drift go unsent for ever.
+            if (!first && pushed[i] == local)
+                continue;
+            pushed[i] = local;
+            // One call for position, rotation and scale. It was two (three for a scaled bone) with the
+            // rotation extracted here; the engine does the same decomposition on its side of the call.
+            _skeleton.SetBonePose(i, local);
         }
 
         // QW1: drive the weapon-tag marker from the resolved weapon bone. worldGodot[boneIdx] is the bone's
@@ -436,15 +490,18 @@ public partial class PlayerModel : Node3D
         // above); the marker is a child of the Skeleton3D, so that transform IS its local transform. A remote
         // player's held weapon (reparented to this marker by ViewEntityRenderer) then tracks the hand bone.
         if (_tagWeapon is not null && (uint)_boneWeaponIndex < (uint)n)
-            _tagWeapon.Transform = worldGodot[_boneWeaponIndex];
+        {
+            Transform3D tag = worldGodot[_boneWeaponIndex];
+            if (first || tag != _tagWeaponPushed)
+            {
+                _tagWeaponPushed = tag;
+                _tagWeapon.Transform = tag;
+            }
+        }
     }
 
-    /// <summary>True when a bone scale is unit within a small epsilon (so the scale interop can be skipped).</summary>
-    private static bool IsUnitScale(Vector3 s)
-    {
-        const float eps = 0.001f;
-        return MathF.Abs(s.X - 1f) < eps && MathF.Abs(s.Y - 1f) < eps && MathF.Abs(s.Z - 1f) < eps;
-    }
+    private int _boneCount = -1;            // the skeleton's bone count: fixed once Setup built it
+    private Transform3D _tagWeaponPushed;   // the weapon-tag marker's last local transform, as _bonePushed
 
     // A Quake-space BoneMatrix (Fwd/Left/Up columns + Origin) as a Godot Transform3D, still in Quake coords
     // (the conjugation to Godot space happens afterward). Godot's Basis(x,y,z) takes the COLUMN vectors.

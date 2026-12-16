@@ -16,6 +16,8 @@
     <PackageReference Include="Microsoft.CodeAnalysis.CSharp" Version="4.8.0" />
   </ItemGroup>
   <ItemGroup>
+    <None Include="../fixtures/record-migration/*.db" Link="RecordMigrationFixtures/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <ProjectReference Include="../../tools/race-record-migration/RaceRecordMigration.csproj" />
     <ProjectReference Include="..\..\src\VortexArena.Common\VortexArena.Common.csproj" />
     <ProjectReference Include="..\..\src\VortexArena.Engine\VortexArena.Engine.csproj" />
     <ProjectReference Include="..\..\src\VortexArena.Net\VortexArena.Net.csproj" />
@@ -23,5 +25,9 @@
     <ProjectReference Include="..\..\src\VortexArena.Server\VortexArena.Server.csproj" />
     <!-- Normal (non-analyzer) reference: SourceGenTests instantiate RegistryGenerator directly. -->
     <ProjectReference Include="..\..\src\VortexArena.SourceGen\VortexArena.SourceGen.csproj" />
+    <ProjectReference Include="..\..\src\VortexArena.Modding\VortexArena.Modding.csproj" />
+    <ProjectReference Include="..\..\src\VortexArena.QuakeC\VortexArena.QuakeC.csproj" />
+    <ProjectReference Include="..\..\src\VortexArena.Legacy\VortexArena.Legacy.csproj" />
+    <ProjectReference Include="..\..\src\VortexArena.Decor\VortexArena.Decor.csproj" />
   </ItemGroup>
 </Project>

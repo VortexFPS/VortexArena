@@ -44,6 +44,9 @@ public sealed class EngineServices : IEngineServices
     /// </summary>
     public void SetCollisionWorld(CollisionWorld world) => TraceImpl.SetCollisionWorld(world);
 
+    /// <summary>The active static collision world traced by <see cref="TraceImpl"/>.</summary>
+    public CollisionWorld CollisionWorld => TraceImpl.World;
+
     /// <param name="world">The collision world this facade traces against.</param>
     /// <param name="sharedCvars">
     /// An optional process-wide cvar store to reuse instead of a fresh one. The menu front-end creates the
@@ -284,6 +287,52 @@ public sealed class EntityService : IEntityService, TraceService.IEntityProvider
         results.RemoveRange(w, results.Count - w);
     }
 
+    /// <summary>
+    /// <see cref="IEntityService.BoxTouchesBrushModel"/>: test the world box against each of the entity's
+    /// model-local clip brushes, carried into world space by the entity's transform. A brush is touched unless
+    /// one of its planes (or its bounding box) separates it from the box — the plane set DP's zero-length
+    /// tracebox uses for a compiled brush, whose bevels already cover the box's own axes. Touching counts, as
+    /// a startsolid trace does.
+    /// </summary>
+    public bool BoxTouchesBrushModel(Entity trigger, Vector3 mins, Vector3 maxs)
+    {
+        if (!TryGetEntityBrushModel(trigger, out IReadOnlyList<Brush> brushes, out EntityMatrix toWorld))
+            return true; // no brush data: the bounding box is all there is to go on (QC !modelindex)
+
+        for (int b = 0; b < brushes.Count; b++)
+        {
+            Brush brush = brushes[b];
+            if (brush.IsTriangle || brush.Points.Length == 0)
+                continue; // no volume to be inside of
+
+            // Brush bounding box in world space (rotated corners → AABB): a quick reject.
+            Vector3 lo = toWorld.TransformPoint(brush.Points[0]), hi = lo;
+            for (int i = 1; i < brush.Points.Length; i++)
+            {
+                Vector3 p = toWorld.TransformPoint(brush.Points[i]);
+                lo = Vector3.Min(lo, p);
+                hi = Vector3.Max(hi, p);
+            }
+            if (mins.X > hi.X || maxs.X < lo.X || mins.Y > hi.Y || maxs.Y < lo.Y || mins.Z > hi.Z || maxs.Z < lo.Z)
+                continue;
+
+            bool separated = false;
+            for (int s = 0; s < brush.Sides.Length && !separated; s++)
+            {
+                (Vector3 n, float d) = toWorld.TransformPositivePlane(brush.Sides[s].Normal, brush.Sides[s].Dist);
+                // The box corner deepest behind this plane; if even it is in front, the plane separates them.
+                float nearest = n.X * (n.X > 0f ? mins.X : maxs.X)
+                              + n.Y * (n.Y > 0f ? mins.Y : maxs.Y)
+                              + n.Z * (n.Z > 0f ? mins.Z : maxs.Z);
+                if (nearest - d > 0f)
+                    separated = true;
+            }
+            if (!separated)
+                return true;
+        }
+        return false;
+    }
+
     // --- TraceService.IEntityProvider ---
 
     public IReadOnlyList<Entity> SolidEntities
@@ -372,7 +421,27 @@ public sealed class CvarService : ICvarService
         // its registered default — never force-dumped. This is the half my first cut dropped (it gated the escape
         // on !DefaultLocked alone), which is why every late-registered-but-unchanged cvar bloated config.cfg.
         public bool Allocated;
+        // Written after LockDefaults, i.e. by the user's config.cfg, the console, the menu or a --cvar pin —
+        // never by the shipped cfg tree. See CvarService.WasSetByUser.
+        public bool UserSet;
+        public string? MapTempOriginal;
     }
+
+    /// <summary>
+    /// DP <c>cvar_t.description</c> — the one-line help string <c>apropos</c>/<c>search</c> and Tab completion
+    /// print. Held BESIDE the value table rather than on <see cref="Var"/> so the packaged engine help table can
+    /// be loaded in one pass without caring whether each cvar exists yet (a description for a name the port never
+    /// registers is simply never surfaced: every reader walks <see cref="Names"/> and looks the description up,
+    /// not the other way round).
+    ///
+    /// <para>Three sources, in the order they land: the shipped cfg tree's <c>set name value "description"</c>
+    /// third argument (the bulk — ~3000 Xonotic cvars), the packaged DP engine help table for the engine cvars
+    /// those cfgs assign bare (<c>cl_maxfps</c>, <c>vid_*</c>, <c>r_*</c>…), and a C# <see cref="Register"/> that
+    /// passes one. Concurrent because a threaded listen server may <see cref="Register"/> off the main thread
+    /// while the console reads; it is never touched per-frame, so the dictionary's cost is irrelevant here.</para>
+    /// </summary>
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, string> _descriptions =
+        new(StringComparer.Ordinal);
 
     // WS1 stage 3 (sv_threaded): DUAL-MODE backing. Default = a plain Dictionary — the tick's hot path does
     // hundreds of GetFloat reads per player-move, and a ConcurrentDictionary there measured +32% ms/tick
@@ -475,6 +544,16 @@ public sealed class CvarService : ICvarService
         }
         if ((v.Flags & CvarFlags.ReadOnly) != 0)
             return;
+        // Everything the shipped cfg tree does happens BEFORE LockDefaults; everything after it is the user's
+        // config.cfg, the console, the menu or a --cvar pin. That is the whole basis of WasSetByUser, and it is
+        // recorded even when the value is unchanged — writing a cvar's own default is still a choice.
+        if (_defaultsLocked)
+            v.UserSet = true;
+        SetValue(name, v, value);
+    }
+
+    private void SetValue(string name, Var v, string value)
+    {
         bool changed = !string.Equals(v.Value, value, StringComparison.Ordinal);
         v.Value = value;
         v.FloatValue = ParseFloat(value);
@@ -482,8 +561,38 @@ public sealed class CvarService : ICvarService
             Changed?.Invoke(name);
     }
 
-    public void Register(string name, string defaultValue, CvarFlags flags = CvarFlags.None)
+    public bool SetMapTemporary(string name, string value)
     {
+        if (!TryGetVar(name, out var v) || (v.Flags & (CvarFlags.ReadOnly | CvarFlags.Private)) != 0)
+            return false;
+        v.MapTempOriginal ??= v.Value;
+        SetValue(name, v, value);
+        return true;
+    }
+
+    public void RestoreMapTemporary(string name)
+    {
+        if (!TryGetVar(name, out var v) || v.MapTempOriginal is not { } original)
+            return;
+        v.MapTempOriginal = null;
+        SetValue(name, v, original);
+    }
+
+    public string GetPersistentString(string name) =>
+        TryGetVar(name, out var v) ? v.MapTempOriginal ?? v.Value : "";
+
+    public void Register(string name, string defaultValue, CvarFlags flags = CvarFlags.None)
+        => Register(name, defaultValue, flags, description: null);
+
+    /// <summary>
+    /// <see cref="Register(string, string, CvarFlags)"/> with DP's fourth <c>Cvar_RegisterVariable</c> field: the
+    /// one-line help string <c>apropos</c>/<c>search</c>/<c>cvarlist -d</c> and Tab completion print. Optional —
+    /// most port cvars inherit their description from the shipped cfg tree's <c>set … "description"</c> instead.
+    /// </summary>
+    public void Register(string name, string defaultValue, CvarFlags flags, string? description)
+    {
+        if (!string.IsNullOrEmpty(description))
+            SetDescription(name, description!);
         if (TryGetVar(name, out var existing))
         {
             // Idempotent for the VALUE (keep whatever a cfg/user already set), but a Register DECLARES the cvar:
@@ -543,6 +652,35 @@ public sealed class CvarService : ICvarService
     /// <summary>The cvar's baseline default (registered default, or the first value a cfg set). "" if unknown.</summary>
     public string GetDefault(string name) => TryGetVar(name, out var v) ? v.Default : "";
 
+    public bool IsPrivate(string name) =>
+        name.Equals("rcon_password", StringComparison.OrdinalIgnoreCase) ||
+        name.Equals("rcon_restricted_password", StringComparison.OrdinalIgnoreCase) ||
+        (TryGetVar(name, out var v) && (v.Flags & CvarFlags.Private) != 0);
+
+    public void MarkPrivate(string name)
+    {
+        if (TryGetVar(name, out var v))
+            v.Flags |= CvarFlags.Private;
+    }
+
+    /// <summary>
+    /// Attach DP's help string to a cvar name (see <see cref="_descriptions"/>). First writer wins for a given
+    /// name and a blank never overwrites: the cfg tree's own <c>set … "description"</c> is the authority for
+    /// Xonotic cvars, and the packaged engine table — loaded after it — only fills the gaps. Safe to call for a
+    /// cvar that does not exist (or never will); nothing reads a description except through a live cvar name.
+    /// </summary>
+    public void SetDescription(string name, string description)
+    {
+        if (string.IsNullOrEmpty(name) || string.IsNullOrWhiteSpace(description))
+            return;
+        _descriptions.TryAdd(name, description);
+    }
+
+    /// <summary>The cvar's one-line help string, or "" when nothing has described it (DP prints it after the
+    /// value in <c>Cvar_PrintHelp</c>; <c>search</c> matches keywords against it).</summary>
+    public string GetDescription(string name)
+        => _descriptions.TryGetValue(name, out string? d) ? d : "";
+
     /// <summary>True when the cvar's current value differs from its default (the reset dialogs flag these).</summary>
     public bool IsModified(string name)
         => TryGetVar(name, out var v) && v.HasDefault && !string.Equals(v.Value, v.Default, StringComparison.Ordinal);
@@ -569,7 +707,11 @@ public sealed class CvarService : ICvarService
         {
             if (exclude is not null && exclude.Contains(name)) continue;
             if (to.HasVar(name) && from.IsModified(name))
+            {
+                if (from.IsPrivate(name))
+                    to.MarkPrivate(name);
                 to.Set(name, from.GetString(name));
+            }
         }
     }
 
@@ -578,6 +720,13 @@ public sealed class CvarService : ICvarService
     {
         if (TryGetVar(name, out var v))
             v.Archived = true;
+    }
+
+    /// <summary>Undo <see cref="MarkArchived"/>: a plain <c>set</c> cvar that an earlier build saved by mistake.</summary>
+    public void UnmarkArchived(string name)
+    {
+        if (TryGetVar(name, out var v))
+            v.Archived = false;
     }
 
     /// <summary>True if the cvar is archived (declared <c>seta</c>/<see cref="CvarFlags.Save"/>, or menu-touched).</summary>
@@ -610,7 +759,23 @@ public sealed class CvarService : ICvarService
             v.HasDefault = true;
             v.DefaultLocked = true;
         }
+        _defaultsLocked = true;
     }
+
+    /// <summary>True once <see cref="LockDefaults"/> has run — after which every <see cref="Set"/> is a user act.</summary>
+    private bool _defaultsLocked;
+
+    /// <summary>
+    /// Did anything write this cvar AFTER the shipped baseline was locked — i.e. the user's <c>config.cfg</c>, a
+    /// console <c>set</c>, a menu widget, or a <c>--cvar</c> pin?
+    ///
+    /// <para>Distinct from <see cref="IsModified"/>, and the distinction matters wherever code wants to know
+    /// "did the player CHOOSE this" rather than "is this different from stock". A setting deliberately set to
+    /// the same number as the shipped default is a choice; <see cref="IsModified"/> cannot see it, and code that
+    /// leans on a magic value instead (<c>cl_maxfps == 256 means nobody picked it</c>) silently overrides the
+    /// player the moment they pick that exact value.</para>
+    /// </summary>
+    public bool WasSetByUser(string name) => TryGetVar(name, out var v) && v.UserSet;
 
     /// <summary>
     /// The archived cvars to write to <c>user://config.cfg</c> — DP <c>Cvar_WriteVariables</c>'s EXACT rule
@@ -631,7 +796,7 @@ public sealed class CvarService : ICvarService
                 var v = kv.Value;
                 if (!(v.Archived || (v.Flags & CvarFlags.Save) != 0))
                     continue;
-                bool modified = v.HasDefault && !string.Equals(v.Value, v.Default, StringComparison.Ordinal);
+                bool modified = v.HasDefault && !string.Equals(v.MapTempOriginal ?? v.Value, v.Default, StringComparison.Ordinal);
                 if (modified || (v.Allocated && !v.DefaultLocked))
                     yield return kv.Key;
             }
@@ -674,6 +839,19 @@ public sealed class SoundService : ISoundService
     // no locking is added here. (With sv_threaded 0 everything is on one thread, unchanged.)
     /// <summary>Fired for every <see cref="Play"/>/<see cref="Stop"/> — the server→client sound emission (SV_StartSound).</summary>
     public event Action<SoundEvent>? Broadcast;
+
+    // Like the server's DarkPlaces sound table, this lives for the map and survives bot queue resets.
+    private readonly HashSet<string> _precachedSamples = new(StringComparer.Ordinal);
+    public IReadOnlyCollection<string> PrecachedSamples => _precachedSamples;
+    public event Action<string>? SamplePrecached;
+
+    /// <summary>Register a sample for the active and joining clients without emitting a positional sound.</summary>
+    public void Precache(string sample)
+    {
+        // The original sound table is bounded by MAX_SOUNDS.
+        if (sample.Length > 0 && _precachedSamples.Count < 4096 && _precachedSamples.Add(sample))
+            SamplePrecached?.Invoke(sample);
+    }
 
     public void Play(Entity e, SoundChannel channel, string sample, float volume = 1f, float attenuation = 1f, bool loop = false, float pitch = 1f)
     {

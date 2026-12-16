@@ -7,15 +7,20 @@
 #   build-host â€” always: compile the Godot host project (VortexArena.csproj) from a clean clone with
 #                NO Godot editor installed â€” proves the Godot.NET.Sdk/GodotSharp 4.6.3 restore works
 #                purely from nuget.org.
+#   oldest-sdk - always: build and test on the OLDEST .NET SDK global.json accepts (8.x), which no other
+#                job and no machine here uses. See that job for the failure it exists to catch.
 # Export + packaging + GitHub Releases live in a SEPARATE workflow (.github/workflows/release.yml),
 # triggered on `v*` tags (and workflow_dispatch). Keeping the heavy Godot export off this per-push gate is
 # deliberate (ADR-0014): the mono export templates are ~1 GB and the data is ~1.5 GB.
 #
-# The one repo-specific gotcha: nuget.config adds the Windows dev machine's Godot editor nupkgs folder
-# as a package source ("godot-editor"). On a Linux runner that path doesn't exist and NuGet hard-fails
-# on a missing local source â€” and the MSBuild SDK resolver for `Sdk="Godot.NET.Sdk/4.6.3"` reads the
-# same config. Every job therefore removes that source FIRST. Godot.NET.Sdk 4.6.3 / GodotSharp 4.6.3
-# are published on nuget.org (verified 2026-06), so everything restores from there.
+# nuget.config is nuget.org-only, so every job restores directly with no preparation. Godot.NET.Sdk 4.6.3 /
+# GodotSharp 4.6.3 are published there (verified 2026-06) and the MSBuild SDK resolver for
+# `Sdk="Godot.NET.Sdk/4.6.3"` reads the same config.
+#
+# Until 2026-08-01 that file also carried a "godot-editor" source pointing at the Windows dev machine's
+# editor nupkgs folder, and because NuGet hard-fails on a MISSING LOCAL SOURCE, every job here had to run
+# `dotnet nuget remove source godot-editor` before restoring. Those steps are gone with the source itself
+# (bootstrap Phase 0) — the same missing-path failure broke every fresh clone, not just CI runners.
 
 name: Tests
 
@@ -44,9 +49,6 @@ jobs:
         with:
           dotnet-version: "9.0.x" # global.json: 8.0.0 + rollForward latestMajor (matches the dev machine)
 
-      - name: Drop the Windows-only Godot editor NuGet source
-        run: dotnet nuget remove source godot-editor --configfile nuget.config
-
       - name: Restore
         run: dotnet restore tests/VortexArena.Tests/VortexArena.Tests.csproj
 
@@ -64,6 +66,39 @@ jobs:
           name: test-results
           path: TestResults
 
+  # WHY THIS JOB EXISTS. Four separate bugs were fixed on 2026-08-01 — hardcoded Windows Godot paths, a
+  # committed local NuGet source, bare `python`, and `timeout` — and every one of them survived for the same
+  # reason: the dev box is Windows, CI was Linux, and nothing ever ran on a Mac. They were not four
+  # oversights, they were one blind spot with four symptoms. This job is the fix for the blind spot.
+  #
+  # It runs ci/ci.sh rather than dotnet directly, deliberately: the SHELL SCRIPTS are what rotted, so the
+  # thing worth exercising is tools/lib/find-godot.sh, find-python.sh and run-timeout.sh under a real BSD
+  # userland with bash 3.2 — not just whether the C# compiles. --no-smoke because there is no Godot here;
+  # every other step runs.
+  macos:
+    name: macOS (arm64) — local gate scripts + suite
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: "9.0.x"
+
+      # Record what this runner actually is. Cheap, and it is the evidence for the portability claims the
+      # scripts make — e.g. that `timeout` is genuinely absent here rather than assumed to be.
+      - name: Toolchain facts
+        run: |
+          uname -sm
+          sw_vers || true
+          /bin/bash --version | head -1
+          for t in python3 python timeout gtimeout perl curl; do
+            printf '%-10s %s\n' "$t" "$(command -v $t || echo '(absent)')"
+          done
+
+      - name: Local gate (ci/ci.sh --no-smoke)
+        run: bash ci/ci.sh --no-smoke
+
   build-host:
     name: Build Godot host (nuget.org SDK restore)
     runs-on: ubuntu-latest
@@ -74,8 +109,84 @@ jobs:
         with:
           dotnet-version: "9.0.x"
 
-      - name: Drop the Windows-only Godot editor NuGet source
-        run: dotnet nuget remove source godot-editor --configfile nuget.config
-
       - name: Build the Godot host project
         run: dotnet build VortexArena.csproj -c Debug
+
+  # WHY THIS JOB EXISTS. global.json asks for SDK 8.0.0 with rollForward:latestMajor, so an SDK 8 satisfies
+  # it - but every machine involved in this project (the dev box, all three CI legs above) has 9 or newer,
+  # and latestMajor means all of them silently compile with the newest one present. Nothing anywhere
+  # actually built this tree on the oldest SDK it claims to accept.
+  #
+  # That gap shipped a real break on 2026-08-20. LangVersion was pinned to 13.0, which needs SDK 9; the
+  # global.json check passed on SDK 8 and then EVERY project failed to compile with `CS1617: Invalid option
+  # '13.0' for /langversion`. It was found by a contributor on Fedora ppc64le, where 8 is simply what the
+  # distribution ships - and that is the general case rather than a PowerPC quirk. Most distro packages are
+  # a major behind, and this project supports being built from source on exactly those machines
+  # (planning/ppc64le-port-2026-08-19.md).
+  #
+  # LangVersionTests guards the DECLARED contradiction by reading the two files against each other, and
+  # would have caught that one. It cannot catch the other half: a C# 13 language FEATURE someone writes,
+  # which compiles everywhere here and not on SDK 8. Only a real compile on a real SDK 8 catches that.
+  oldest-sdk:
+    name: Tests (oldest SDK global.json accepts)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      # setup-dotnet installs INTO this directory rather than alongside the runner's preinstalled SDKs, and
+      # puts it first on PATH. The isolation IS the job: with 9 and 10 still visible, rollForward:latestMajor
+      # picks the newest and this leg quietly becomes a duplicate of `test`.
+      #
+      # Set in a STEP rather than a job-level `env:` block, because `runner` is not one of the contexts
+      # available to jobs.<id>.env - putting ${{ runner.temp }} there makes GitHub reject the whole workflow
+      # file before a single job starts. That is how this was found: run 32397388364 failed with no jobs at
+      # all and "this run likely failed because of a workflow file issue".
+      - name: Install the SDK into a directory of its own
+        run: echo "DOTNET_INSTALL_DIR=${{ runner.temp }}/dotnet-oldest" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: "8.0.x"
+
+      # Without this the job is a tautology: it would pass on SDK 10 exactly as it passes on SDK 8, so the
+      # one thing it exists to prove would go unproven the first time the isolation above stopped working,
+      # and nothing would go red to say so. Assert the selected SDK, and print the evidence either way.
+      - name: Assert the SDK in use really is 8.x
+        run: |
+          set -euo pipefail
+          echo "dotnet on PATH: $(command -v dotnet)"
+          dotnet --list-sdks
+          selected="$(dotnet --version)"
+          echo "global.json selected: $selected"
+          case "$selected" in
+            8.*) echo "ok: building on SDK $selected" ;;
+            *)
+              echo "::error::this leg must run on SDK 8, but global.json selected $selected."
+              echo "::error::DOTNET_INSTALL_DIR isolation is not taking effect, so this job would prove"
+              echo "::error::nothing the 'test' job does not already cover. Fix the isolation rather than"
+              echo "::error::relaxing this check."
+              exit 1
+              ;;
+          esac
+
+      # The libraries and the suite. This is the shape the 2026-08-20 break took: the first project to
+      # compile was the SourceGen analyzer, and it failed there before anything else got a chance.
+      - name: Build and test the libraries on SDK 8
+        run: >
+          dotnet test tests/VortexArena.Tests/VortexArena.Tests.csproj
+          -c Debug
+          --logger "trx;LogFileName=test-results-sdk8.trx"
+          --results-directory TestResults
+
+      # ./vx is the front door on a fresh clone and the first thing anyone on a distro SDK runs, so it has
+      # to compile there too. It carries its own <LangVersion>latest</LangVersion>, which resolves to
+      # whatever the SDK supports and is therefore fine on 8 - but only a build here says so.
+      - name: Build the vx task runner on SDK 8
+        run: dotnet build tools/vx/Vx.csproj -c Release
+
+      - name: Upload test results
+        uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: test-results-sdk8
+          path: TestResults

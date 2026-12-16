@@ -106,7 +106,7 @@ With `vsync=Enabled`, `maxfps=0` on a ~160 Hz display, total frame work (~6 ms) 
 **Plan B1:**
 1. **Expose and try `DisplayServer.VSyncMode.Mailbox`** (`vid_vsync 2`?) — on Vulkan this renders uncapped and presents the latest complete frame at vblank: no tearing, no beat-doubling. This is the single best pacing fix for high-refresh displays. Wire it in `ClientSettings.ApplyVideoSettings` (`game/menu/framework/ClientSettings.cs:134-142`).
 2. **`cl_maxfps` guidance**: when vsync is off, cap to a rate the machine holds *consistently* (or to the display rate). A cap slightly *under* the worst-case sustainable rate is smoother than uncapped. **Second reason to cap (per godot#105750, see §3.4):** per-frame allocation cost scales with framerate — uncapped at 200–600 fps multiplies any per-frame Godot-interop or managed alloc into a much higher *bytes/second* GC rate. Our measured 40–87 KB/*frame* is benign at 100 fps but becomes a Gen0 treadmill uncapped. A cap protects pacing *and* GC headroom at once.
-3. **Test in an exported release build** — editor/IDE runs always load the Debug C# assembly (verified: Rider's Release switch does NOT change the launched game) and add scheduler noise. `run-release.sh` exists; export templates must be installed once via the editor.
+3. **Test in an exported release build** — editor/IDE runs always load the Debug C# assembly (verified: Rider's Release switch does NOT change the launched game) and add scheduler noise. `./vx run` is that build (it exports when stale and places `data/` beside the binary); `./vx engine` installs the pinned export template. (Was `run-release.sh`, retired 2026-08-03 once `vx` carried its two workarounds.)
 4. Everything in classes 1/3/4 that lowers per-frame cost adds headroom that prevents budget overruns in the first place.
 
 ### 2.2 Input quantization + local view stepping (PARTIALLY FIXED)
@@ -331,9 +331,31 @@ areagrid differential + analyzer suites); stormkeep windowed screenshots verify 
 - **B2** `cl_movement_perframe` default-on — kept default 0: that's the parity-faithful default (stock DP = fixed
   72 Hz input); flipping changes movement *feel* and needs the windowed feel-test the report gates it on (a user
   step). Feature already cvar-exposed.
-- **S7** render `thread_model=2` — **not applicable to Godot 4.6**: the Godot-3-era `rendering/driver/threads/
-  thread_model` was removed in Godot 4, which already runs the RenderingServer on a separate thread via its
-  command queue. Setting the key is inert (ProjectSettings stores it unread); tested → reverted.
+- **S7** render `thread_model=2` — ~~"not applicable to Godot 4.6 … removed in Godot 4 … the key is inert
+  (ProjectSettings stores it unread); tested → reverted"~~ **THIS WAS WRONG IN EVERY CLAUSE, and it cost the
+  single biggest measured win of the whole campaign. Corrected 2026-08-03, verified against the PINNED
+  4.6.3 source, not documentation:**
+  - `main/main.cpp:2722` — `separate_thread_render = (int)GLOBAL_DEF("rendering/driver/threads/thread_model",
+    OS::RENDER_THREAD_SAFE) == OS::RENDER_SEPARATE_THREAD;` — the key **is** read.
+  - `core/os/os.h:93-95` — `RENDER_THREAD_UNSAFE=0, RENDER_THREAD_SAFE=1, RENDER_SEPARATE_THREAD=2`, unchanged.
+  - `rendering_server_default.cpp draw()` — `if (create_thread) command_queue.push(_draw) else _draw(...)`.
+    At the DEFAULT (Safe) the whole render pass runs **INLINE ON THE MAIN THREAD** inside `Main::iteration`.
+    Godot 4 does *not* "already run the RenderingServer on a separate thread"; that is the Separate mode.
+
+  **Measured after enabling** (release export, catharsis demo 90 s): p50 **4.21 → 3.72 ms**, i.e.
+  **237 → 269 fps**, with `rest` **1.76 → 0.78 ms** and `proc` *rising* 1.70 → 2.06 (RenderingServer calls
+  from main now marshal through `CommandQueueMT`). Landed in `project.godot` 2026-08-03; still experimental
+  upstream (resize/particle crashes, `CommandQueueMT` contention vs background loading — godot#112452), so
+  it needs a soak + resize/alt-tab pass before release.
+
+  **Two traps that made the original test read "inert", both worth remembering:**
+  1. Inside the `[rendering]` INI section the key is **section-relative** — `driver/threads/thread_model=2`.
+     Writing the full `rendering/driver/...` path there silently resolves to `rendering/rendering/...` and
+     does nothing.
+  2. The activation `WARN_PRINT` (`main.cpp:3417`) goes to **stderr**, which `perf-run.ps1` does not capture.
+     Its absence from stdout is NOT evidence the mode is off. Capture stderr to confirm.
+  Also note `main.cpp:2725` force-disables it in the editor/project-manager, so it can only be evaluated on
+  an exported build.
 
 **Deferred (conditional/high-risk per the report — gated on a manual measurement this automated pass can't run):**
 - **3.2-1** GpuParticles3D node pooling — §3.2-1 explicitly says "do A1 caching first, **measure**, pool *if node
@@ -886,8 +908,15 @@ not — orders of magnitude below the texture fetches in the same shader. Per-se
    allocation bursts → reused buffers (the remaining 30-70 ms GC-pause class).
 3. **Client-side PVS culling for ENTITIES** — players/items behind walls still pose+draw; reuse BspPvs per
    entity (DP-faithful, conservative). Pairs with cl_pose_cull.
-4. **Off-thread texture UPLOAD spike** — the remaining 5-10 ms/job main-thread cost; Godot's threaded loader
-   pattern, needs its own verification pass.
+4. ~~**Off-thread texture UPLOAD spike**~~ — **VERIFIED + DONE for the menu warm (2026-07-31).** Godot 4.6.3
+   (Forward+/Vulkan) accepts `ImageTexture.CreateFromImage` AND material/generated-shader construction from a
+   `BackgroundAssetStreamer` worker: no engine errors, and a turntable render of a model whose textures and
+   materials were built off-thread is **byte-identical** to the same render built on the main thread. Wired
+   through `AssetSystem.WarmTextureOffThread` + a gated `_textureCache`/`_materialCache`, and used ONLY by
+   `MenuAssetWarmer` (best-effort prefetch, so a failure degrades to "the match loads it normally"). Took the
+   menu boot from 20 asset-build hitches to **0**. The live in-match paths deliberately still upload on the
+   main thread — extending this to them is a separate call with a real blast radius (a bad material renders
+   wrong rather than crashing), and would want the same visual A/B.
 5. **Cluster-aligned (or smaller) world cells** — sharpens PVS culling; benefit indoor-map dependent.
 6. **Godot occlusion culling (OccluderInstance3D)** — would also cull models/particles; pop-in risk if
    occluders are over-aggressive; ranked behind #3.

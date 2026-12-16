@@ -1,11 +1,26 @@
 {
   "$comment": [
-    "Pins the engine template the Windows release export must be built from (restructure item 29, G10).",
-    "Two independent jobs, because the failure they guard has two ends:",
-    "  'patches' pins the SOURCE \u2014 the patch files on disk, by sha256, so a silent edit to a patch is",
+    "Pins the engine template EVERY release export must be built from (restructure item 29, G10).",
+    "Widened 2026-07-31 from 'the Windows release export': all four presets in export_presets.cfg now point",
+    "at a template pinned here, so no platform can fall back to whatever stock template the exporting",
+    "machine happens to have installed. THROUGH vortex1 only the Windows template differed from stock in",
+    "BEHAVIOUR and the others were pinned for PROVENANCE alone. That changed at vortex2 (2026-08-04): the",
+    "etcpak un-gate and cvtt_export_templates=yes are cross-platform, so EVERY template now differs from",
+    "stock in texture-compression capability, and only the mouse-input backport is still Windows-only. See",
+    "each platform's 'patched' flag and $comment. Provenance is still the weaker property the non-Windows",
+    "pins also buy - a known build from known inputs whose hash we can check - and it is what makes 'which",
+    "engine is this Linux server running' an answerable question.",
+    "Three jobs, because the failure they guard has three ends:",
+    "  'patches' pins the SOURCE — the patch files on disk, by sha256, so a silent edit to a patch is",
     "    caught before anyone rebuilds a template from it.",
-    "  'binary_markers' pins the RESULT \u2014 byte sequences that must (or must not) appear in the exported",
-    "    game binary, which is the only check that speaks to what actually shipped.",
+    "  'template.platforms' pins the INPUT — the published template artifact by sha256 AND by FORM,",
+    "    checked when it is fetched and again before an export (--preset-config), which is what catches an",
+    "    emptied or re-pointed custom_template/release.",
+    "  'binary_markers' pins the RESULT — byte sequences that must (or must not) appear in the exported",
+    "    game binary, which is the only check that speaks to what actually shipped. It can only",
+    "    discriminate patched-vs-stock where a patch exists to discriminate on, i.e. Windows; see the",
+    "    binary_markers comment below, which is deliberately explicit about what the other presets do NOT",
+    "    prove.",
     "Verify with tools/verify-engine-template.py; see tools/engine-patches/README.md for the rebuild recipe."
   ],
   "engine": {
@@ -13,7 +28,7 @@
     "channel": "stable",
     "dotnet": true,
     "upstream_tag": "4.6.3-stable",
-    "scons": "platform=windows target=template_release arch=x86_64 module_mono_enabled=yes d3d12=no"
+    "scons": "platform=windows target=template_release arch=x86_64 module_mono_enabled=yes cvtt_export_templates=yes d3d12=no"
   },
   "patches": [
     {
@@ -24,15 +39,192 @@
       "drop_at_engine": "4.8",
       "$comment": [
         "Hash is over the LF form. .gitattributes pins *.patch to eol=lf precisely so this value is",
-        "the same on Windows and on the Linux runner \u2014 without that rule the file checks out CRLF",
+        "the same on Windows and on the Linux runner — without that rule the file checks out CRLF",
         "under core.autocrlf and this hash fails on whichever platform did not write it."
+      ]
+    },
+    {
+      "file": "godot-4.6.3-etcpak-runtime-encode.patch",
+      "sha256": "dd95bc1301420b7d8d94d7249112d3fe521548fdd15de15918b3f96ff615e57f",
+      "bytes": 2169,
+      "upstream": "none - deliberate deviation: upstream considers runtime VRAM-compression encode an editor feature (etcpak register_types.cpp TOOLS_ENABLED); this game compresses at load time (gl_texturecompression)",
+      "drop_at_engine": "never (re-evaluate on engine upgrades: re-check the guard is still present upstream)",
+      "$comment": [
+        "Removes the TOOLS_ENABLED guard around the etcpak encoder registrations + declarations",
+        "(register_types.cpp, image_compress_etcpak.h/.cpp). The encode kernels (thirdparty",
+        "ProcessDxtc/ProcessRGB) were ALWAYS compiled into templates; only the entry points were",
+        "stripped. cvtt/BPTC needs no patch (registers unconditionally)."
+      ]
+    },
+    {
+      "file": "godot-4.6.3-ppc64-dotnet-rid.patch",
+      "sha256": "cfc07075bf108a687565497ac96342070819dec778dadb63f0c7495f36fdc934",
+      "bytes": 954,
+      "upstream": "none yet - a candidate to submit: Godot's C# export plugin maps the engine's arch name to a .NET RID through a hardcoded switch that has no PowerPC arm, while the C++ side of the same exporter already knows ppc64 (platform/linuxbsd/export/export_plugin.cpp maps ELF e_machine 0x0015 to 'ppc64' and offers it in the binary_format/architecture enum). The C# half is the only thing missing.",
+      "drop_at_engine": "whenever upstream adds a ppc64 arm to DetermineRuntimeIdentifierArch (check modules/mono/editor/GodotTools/GodotTools/Export/ExportPlugin.cs on every engine upgrade)",
+      "$comment": [
+        "Adds  \"ppc64\" => \"ppc64le\"  to DetermineRuntimeIdentifierArch. Without it an export targeting",
+        "PowerPC throws ArgumentOutOfRangeException(\"Unexpected architecture\") inside GodotTools before",
+        "writing anything, so the whole platform is unreachable from `--export-release` no matter how well",
+        "the engine itself builds.",
+        "",
+        "The mapping is not symmetric and that is deliberate. Godot's architecture is spelled ppc64 (its",
+        "SConstruct aliases ppc64le TO ppc64, and the engine is little-endian only); .NET's runtime",
+        "identifier is spelled ppc64le, and .NET publishes NO big-endian PowerPC RID at all. So the one",
+        "name maps to the other with nothing ambiguous in between.",
+        "",
+        "AFFECTS THE EDITOR/EXPORT TOOLING ONLY, never a shipped binary: DetermineRuntimeIdentifierArch",
+        "runs in GodotTools, which lives in the editor. It therefore has NO binary marker and could not",
+        "have one - see binary_markers below for why an unfindable required marker is worse than none."
+      ]
+    },
+    {
+      "file": "godot-4.6.3-hinted-glyph-advance.patch",
+      "sha256": "96c5b2ddf62e5b1d580cece2bf4762af002d8a4f7afbd0d0985daa36bc9ac0f6",
+      "bytes": 2438,
+      "upstream": "none yet - a candidate to submit as a bug: for hinting NORMAL on a CFF font, FT_Get_Advance takes FreeType's advance-only path, which returns the unhinted advance while the glyph drawn afterwards was fitted to the pixel grid.",
+      "drop_at_engine": "whenever upstream takes the advance from the loaded glyph (check _ensure_glyph in modules/text_server_adv and modules/text_server_fb on every engine upgrade)",
+      "$comment": [
+        "In both text servers' _ensure_glyph: after FT_Load_Glyph succeeds, a fully hinted outline glyph takes",
+        "its horizontal advance from the loaded glyph (glyph->advance.x) instead of from FT_Get_Advance.",
+        "Unhinted and lightly hinted fonts, bitmap glyphs and the vertical advance are untouched.",
+        "",
+        "WHY: the DarkPlaces text look (game/text/DpText.cs) reproduces Xonotic's text widths, and DarkPlaces",
+        "uses the loaded glyph's advance (ft2.c Font_LoadMap). Measured before the patch against DarkPlaces'",
+        "own FreeType: Unifont (TrueType) 10,314 of 10,314 size x glyph cells equal, Xolonium Regular (CFF)",
+        "7,270 of 10,314, Xolonium Bold 7,044 of 10,314 - lines 3-5% narrow. No Godot API returns the hinted",
+        "value, so it cannot be corrected from C#.",
+        "",
+        "CROSS-PLATFORM, like the etcpak patch: it touches modules/, so every template built from this set",
+        "has it. NO binary marker: the change adds no symbol or string to find. What verifies it is",
+        "behavioural - run with VORTEX_FONT_PROBE=<file> and compare against DarkPlaces' FreeType (README).",
+        "",
+        "PUBLISHED IN vortex3 (2026-12-13): included in all three platform templates at tag",
+        "engine-4.6.3-stable-vortex3 (Windows/macOS run 49064018511, Linux run 49067451075)."
+      ]
+    },
+    {
+      "file": "godot-4.6.3-font-atlas-upload-race.patch",
+      "sha256": "2d73f7c1fe40a078b716b4ee446f461948850da8e46d8a3b2b5809a252f8f306",
+      "bytes": 9504,
+      "upstream": "https://github.com/godotengine/godot/issues/126109",
+      "drop_at_engine": "whenever upstream snapshots or synchronizes glyph-atlas Image uploads in modules/text_server_adv and modules/text_server_fb",
+      "$comment": [
+        "In both text servers (TextServerAdvanced and TextServerFallback), every glyph-atlas upload site",
+        "(_font_set_texture_image, _font_get_glyph_texture_rid, _font_get_glyph_texture_size,",
+        "_font_draw_glyph, _font_draw_glyph_outline) previously passed tex.image directly to",
+        "ImageTexture::create_from_image / update when mipmaps were off. Under rendering/driver/threads/",
+        "thread_model=2 (separate render thread), RenderingServer queues that Ref<Image> asynchronously;",
+        "the next glyph rasterized on the main thread calls tex.image->ptrw(), whose CowData::",
+        "_copy_to_new_buffer_exact transiently sets _ptr=nullptr and size=0 while the render thread reads",
+        "the same Image — logging '_texture_2d_update: p_image->is_empty()' and 'Required size for texture",
+        "update (131072) does not match data supplied size (0)' on Vulkan, or crashing in GLES3.",
+        "",
+        "FIX: hand RenderingServer tex.image->duplicate() (a distinct Image wrapper sharing the CowData",
+        "buffer by atomic refcount). When not racing the CowData refcount returns to 1 and ptrw() writes",
+        "in-place with zero byte copies; when an upload is in flight, ptrw() forks a fresh buffer for",
+        "tex.image while the queued Image stays immutable on the render thread.",
+        "",
+        "CROSS-PLATFORM (modules/text_server_adv + modules/text_server_fb). NO binary marker: verify",
+        "behaviourally by running Stormkeep under thread_model=2 and confirming zero _texture_2d_update",
+        "empty-image errors.",
+        "",
+        "PUBLISHED IN vortex3 (2026-12-13): included in all three platform templates at tag",
+        "engine-4.6.3-stable-vortex3 (Windows/macOS run 49064018511, Linux run 49067451075)."
       ]
     }
   ],
+  "unpinned_presets": {
+    "$comment": [
+      "Presets that deliberately run on the STOCK export template, each with the reason it cannot be",
+      "pinned yet. This list exists so that 'unpinned' is a declared state rather than an empty field",
+      "nobody notices - verify-engine-template.py --audit-presets requires every preset in",
+      "export_presets.cfg to be either pinned in template.platforms[].presets or named here, so a preset",
+      "added later cannot end up checked by nothing at all. An entry here is reported as a KNOWN GAP,",
+      "loudly, and never counts as verified.",
+      "Emptying this object is the goal. Adding to it needs a reason that survives being read out loud."
+    ],
+    "macos-client": {
+      "reason": "The published macOS template asset is a raw Mach-O fat binary, and Godot's macOS exporter requires the macos.zip form (a zip with macos_template.app/ inside). Pointing the preset at the published asset does not fall back to stock - it aborts the export outright, which on a continue-on-error job means the macOS build vanishes from the release without failing it.",
+      "blocked_on": "Republish the macOS template in macos.zip form: take the official Godot 4.6.3 mono macos.zip and swap macos_template.app/Contents/MacOS/godot_macos_release.universal for our lipo output, then re-pin filename/sha256/template_form here and set presets to ['macos-client'].",
+      "exposure": "Provenance only. The patch set touches platform/windows/ exclusively, so the stock macOS template is exactly what a pinned one would have been in behaviour - no backport is lost. What is lost is the ability to say which template a macOS build used.",
+      "since": "2026-07-31"
+    }
+  },
+  "local_build_presets": {
+    "$comment": [
+      "Presets whose export template is BUILT BY THE PERSON EXPORTING, on their own machine, and is never",
+      "published. The third category of preset, added 2026-08-19 for platforms this project deliberately",
+      "does not ship binaries for.",
+      "",
+      "WHY A THIRD CATEGORY RATHER THAN REUSING unpinned_presets. The two existing ones make opposite",
+      "assertions about custom_template/release and neither fits: a PINNED preset's field must name a",
+      "published artifact that hashes to the pin, and a DECLARED GAP's field must be EMPTY because the",
+      "point of that category is 'this one runs on the stock template'. A source-only platform has a",
+      "POPULATED field and no hash: populated because there is no stock template for it to fall back to",
+      "(upstream Godot publishes no PowerPC build at all, so an empty field fails loudly rather than",
+      "silently, inverting the usual danger), and no hash because Godot does not build reproducibly - the",
+      "template $comment already records two identically-configured builds producing different bytes.",
+      "Filing these under unpinned_presets would have failed the audit outright, since check_declared_gap",
+      "fails a non-empty field on purpose.",
+      "",
+      "WHAT IS CHECKED, AND WHAT IS NOT. check_local_build asserts the SHAPE - the field is populated, it",
+      "names the file `vx build-engine --install` writes, and that file exists before an export is",
+      "attempted. Nothing here proves WHICH engine produced it, and the tooling says LOCAL BUILD out loud",
+      "rather than letting it read as verified. The existence check is the part that earns its keep: it",
+      "turns Godot's 'Mismatching custom export template executable architecture: found \"invalid\"' - which",
+      "reads like an arch problem and tempts you to blank the field, the one genuinely dangerous value -",
+      "into 'the template is not built yet, here is the command'.",
+      "",
+      "POLICY, and the reason these are not in the release matrix: this project ships prebuilt binaries for",
+      "x86_64 and macOS-universal only. ppc64le is supported as a BUILD-FROM-SOURCE platform - the game is",
+      "meant to compile and run there, not to arrive as a download. .github/workflows/release.yml names its",
+      "presets explicitly and does not name these, so they cannot leak into a release by accident, and",
+      "tools/make-manifest.py declares the platform under source_build instead of listing an artifact.",
+      "See planning/ppc64le-port-2026-08-19.md."
+    ],
+    "linux-client-ppc64le": {
+      "export_quirk": "dotnet/include_scripts_content is TRUE for this preset, unlike every shipping preset, and it is a crash workaround rather than a choice about shipping sources. With the default (false), GodotTools calls AddFile(path, byte[]) once per .cs file to blank the script contents, and that byte[]-to-PackedByteArray marshaling crashed the export on ppc64le - signal 11 inside godotsharp_packed_byte_array_new_mem_copy, reported 2026-08-20, stacktrace in planning/ppc64le-port-2026-08-19.md. True keeps script handling on the C++ export pipeline, which makes no managed interop calls. Cost: the C# sources ship inside the pck - acceptable for a GPLv3 game on a platform whose every player builds from source anyway. Re-test on engine upgrades: if the marshaling is fixed, this can revert to false.",
+      "reason": "64-bit little-endian PowerPC. No upstream Godot build exists for this architecture and no artifact is published for it here, so the export template is built on the machine that exports.",
+      "template": "tools/engine-templates/godot.linuxbsd.template_release.ppc64.mono",
+      "build_with": "./vx build-engine --arch ppc64 --install",
+      "published": false,
+      "requires_patch": "godot-4.6.3-ppc64-dotnet-rid.patch",
+      "since": "2026-08-19"
+    },
+    "linux-dedicated-ppc64le": {
+      "export_quirk": "dotnet/include_scripts_content is TRUE for this preset, unlike every shipping preset, and it is a crash workaround rather than a choice about shipping sources. With the default (false), GodotTools calls AddFile(path, byte[]) once per .cs file to blank the script contents, and that byte[]-to-PackedByteArray marshaling crashed the export on ppc64le - signal 11 inside godotsharp_packed_byte_array_new_mem_copy, reported 2026-08-20, stacktrace in planning/ppc64le-port-2026-08-19.md. True keeps script handling on the C++ export pipeline, which makes no managed interop calls. Cost: the C# sources ship inside the pck - acceptable for a GPLv3 game on a platform whose every player builds from source anyway. Re-test on engine upgrades: if the marshaling is fixed, this can revert to false.",
+      "reason": "Same template as linux-client-ppc64le - one file, two presets, exactly as the x86_64 Linux pair works. A dedicated_server export changes which resources are packed, not which engine it was built from.",
+      "template": "tools/engine-templates/godot.linuxbsd.template_release.ppc64.mono",
+      "build_with": "./vx build-engine --arch ppc64 --install",
+      "published": false,
+      "requires_patch": "godot-4.6.3-ppc64-dotnet-rid.patch",
+      "since": "2026-08-19"
+    }
+  },
   "binary_markers": {
     "$comment": [
-      "Applies to the windows-client preset only; the other presets use stock templates by design and",
-      "have custom_template/release empty legitimately.",
+      "REQUIRED markers exist for windows-client ONLY, and that is a fact about the patch set rather than",
+      "an unfinished job. The patch set touches platform/windows/ exclusively, so the Linux and macOS",
+      "templates published at this tag are built from stock sources for their platform and are",
+      "byte-equivalent in behaviour to the official ones. There is therefore NO marker that could tell a",
+      "'patched' Linux template from a stock one, because there is no difference to find. Inventing one",
+      "would repeat the RAWINPUTHEADER mistake below in its worst form: a required marker that is absent",
+      "from a perfectly good binary.",
+      "",
+      "So the non-Windows presets carry the FORBIDDEN canary and nothing else. That canary is genuinely",
+      "platform-independent - it asserts no dev material leaked into the pck - and it was previously",
+      "checked on Windows alone even though exclude_filter can regress on any preset.",
+      "",
+      "What guards the pinned non-Windows presets against G10 instead is verify-engine-template.py",
+      "--preset-config: custom_template/release is non-empty, names the file this lockfile pins, that",
+      "file's sha256 matches, and its FORM is one the platform's exporter can actually open. (macos-client",
+      "is not pinned at all yet - unpinned_presets.macos-client - so for it even that does not apply, and",
+      "the tooling says so rather than implying otherwise.) Combined with Godot's HARD ABORT on a",
+      "populated-but-missing template path, that leaves only 'Godot ignored a valid path' uncovered,",
+      "versus the empty-field case which is the one that fails silently. It is a check on the INPUT, not",
+      "on what shipped. Do not let the absence of a required marker below read as 'verified' -",
+      "verify-engine-template.py prints the gap out loud.",
       "",
       "Chosen by MEASURING all three candidates against both real templates rather than by reading the",
       "patch, because two of the three do not discriminate:",
@@ -61,11 +253,68 @@
         "export, which a shipped game pck has no business carrying anyway. This canary is the belt: if anything",
         "ever re-includes this file in a build, the check fails LOUDLY instead of silently becoming a tautology."
       ]
+    },
+    "windows-dedicated": {
+      "required": [
+        "GetRawInputBuffer"
+      ],
+      "forbidden": [
+        "engine.lock.json"
+      ],
+      "$comment": [
+        "Same marker as windows-client, because it is the same pinned Windows template: a dedicated_server",
+        "export changes which resources are packed and which subsystem the binary asks for, not which engine",
+        "it was built from. VERIFIED rather than assumed - the exported dedicated binary was checked against",
+        "binary_markers['windows-client'] and reported 'GetRawInputBuffer present (1x)'.",
+        "",
+        "Added because the preset shipped without it, and the gap was the silent kind: verify-engine-template",
+        "printed 'NOT CONTENT-VERIFIED ... nothing here was asserted about the shipped binary' on every export",
+        "and still exited 0. Windows is the ONLY platform where this check can say anything at all (the patch",
+        "set touches platform/windows/ only), so leaving the second Windows preset canary-only gave up the one",
+        "assertion that speaks to what actually ships."
+      ]
+    },
+    "linux-client": {
+      "required": [],
+      "forbidden": [
+        "engine.lock.json"
+      ],
+      "$comment": [
+        "No required marker, and none is possible: the patch set does not touch platform/linuxbsd/, so a",
+        "patched and a stock Linux template contain the same engine code. This entry exists so the",
+        "contamination canary runs here too, and so a reader finds a stated reason rather than a gap."
+      ]
+    },
+    "linux-dedicated": {
+      "required": [],
+      "forbidden": [
+        "engine.lock.json"
+      ],
+      "$comment": [
+        "Same as linux-client - same template file, and the mouse backport is doubly irrelevant to a",
+        "headless server. Pinned anyway so 'which engine is this server running' has an answer; see the",
+        "linux-dedicated note in export_presets.cfg for why an unpinned preset was judged the worse option."
+      ]
+    },
+    "macos-client": {
+      "required": [],
+      "forbidden": [
+        "engine.lock.json"
+      ],
+      "$comment": [
+        "No required marker, for the same reason as linux-client, and doubly so while this preset exports",
+        "from the STOCK template (unpinned_presets.macos-client). The canary is still worth running: it is",
+        "about dev material in the pck, which is a property of exclude_filter, not of the template.",
+        "Note the binary lives INSIDE the bundle at VortexArena.app/Contents/MacOS/ -",
+        "verify-engine-template.py resolves a .app path to it rather than reading the directory, because a",
+        "check pointed at a path that cannot exist would fail for the wrong reason and teach everyone to",
+        "ignore it."
+      ]
     }
   },
   "template": {
     "$comment": [
-      "Published 2026-07-30 as a PRERELEASE at tag engine-4.6.3-stable-vortex1. Prerelease is load-bearing, not tidiness:",
+      "Published 2026-12-13 as a PRERELEASE at tag engine-4.6.3-stable-vortex3 (succeeding vortex2). Prerelease is load-bearing, not tidiness:",
       "GitHub resolves releases/latest to the newest non-prerelease, and the launcher's primary update feed",
       "is /releases/latest/download/latest.json. A full release here would 404 that manifest and drop every",
       "client onto the unauthenticated API at 60 req/hr, quietly.",
@@ -76,6 +325,13 @@
       "anything. macos is universal (arm64 + x86_64 lipo'd); a single-arch macOS template would refuse to",
       "run on half the Mac fleet, which no marker check can see.",
       "",
+      "As of 2026-07-31 the windows and linux templates are consumed by three of the four presets, so",
+      "'patched: false' means 'carries no patch', NOT 'unused'. macos is published and pinned but consumed",
+      "by nothing yet - see its own comment and unpinned_presets.macos-client. The 'presets' list is what",
+      "verify-engine-template.py reads to tell a preset it knows has no markers from a preset name someone",
+      "typo'd - the first must not fail the build, the second must not read as verified. Keep it in step",
+      "with export_presets.cfg; --audit-presets fails if they drift.",
+      "",
       "sha256 means THIS EXACT PUBLISHED ARTIFACT, which is what a fetcher needs to verify a download. It is",
       "NOT a reproducibility claim: Godot does not build reproducibly across toolchain versions, so",
       "rebuilding from these same pinned inputs yields a different hash and that must not be read as",
@@ -84,34 +340,85 @@
       "proves the RESULT carries them.",
       "",
       "Every hash below was verified by downloading the published asset and hashing it, not taken from the",
-      "API - the value that causes a hard failure should be checked against what a fetcher actually gets."
+      "API - the value that causes a hard failure should be checked against what a fetcher actually gets.",
+      "",
+      "'template_form' is what Godot's exporter for that platform will actually OPEN, and it is pinned",
+      "because a sha256 cannot see it. The Windows and Linux exporters take the template binary directly",
+      "(EditorExportPlatformPC copies it and appends the pck), so those are a raw PE and a raw ELF. The",
+      "macOS exporter does NOT: it calls unzOpen2() on custom_template/release and reads entries under",
+      "'macos_template.app/', i.e. it requires the macos.zip-shaped archive, not a Mach-O. Verified against",
+      "the 4.6.3 editor binary, which carries the strings 'macos.zip', 'macos_template.app/' and",
+      "'Could not find template app to export: \"%s\".' next to each other in export_plugin.cpp order.",
+      "This distinction is not academic - see unpinned_presets.macos-client."
     ],
-    "tag": "engine-4.6.3-stable-vortex1",
-    "release_url": "https://github.com/VortexFPS/VortexArena/releases/tag/engine-4.6.3-stable-vortex1",
+    "tag": "engine-4.6.3-stable-vortex3",
+    "release_url": "https://github.com/VortexFPS/VortexArena/releases/tag/engine-4.6.3-stable-vortex3",
     "platforms": {
       "windows": {
         "filename": "godot.windows.template_release.x86_64.mono.exe",
-        "url": "https://github.com/VortexFPS/VortexArena/releases/download/engine-4.6.3-stable-vortex1/godot.windows.template_release.x86_64.mono.exe",
-        "sha256": "ab7535661c3e51f8bc73833afe5e77519e1279762f1c701f69522c81d7940a73",
-        "bytes": 66842624,
-        "preset": "windows-client",
-        "patched": true
+        "url": "https://github.com/VortexFPS/VortexArena/releases/download/engine-4.6.3-stable-vortex3/godot.windows.template_release.x86_64.mono.exe",
+        "sha256": "046ec9c299b760aadae3472c44722202f5f3aaa56c8d0338859c73fb70b5dcdf",
+        "bytes": 65798144,
+        "template_form": "pe",
+        "presets": [
+          "windows-client",
+          "windows-dedicated"
+        ],
+        "patched": true,
+        "$comment": [
+          "vortex3 (2026-12-13): all five patches in patches[] (mouse-input backport, etcpak un-gate,",
+          "ppc64 RID editor patch, hinted-glyph-advance, and font-atlas-upload-race) + cvtt_export_templates=yes.",
+          "Published from CI workflow run 49064018511 (Windows + macOS) alongside Linux run 49067451075.",
+          "MEASURED (RTX 3080 dev box, catharsis demo, 30 s cells, 2026-12-13):",
+          "  both arms gl_texturecompression 0 (isolates codegen):",
+          "    vortex2  p50 2.1  p95 3.5  p99 9.6  avg 299.2 fps  1%low 104.0  (post-load p50 2.0, p99 6.3, 1%low 158.5; 1 _texture_2d_update error)",
+          "    vortex3  p50 2.2  p95 3.5  p99 7.2  avg 293.6 fps  1%low 138.7  (post-load p50 2.2, p99 4.9, 1%low 204.1; 0 _texture_2d_update errors)",
+          "  vortex3 default (gl_texturecompression 1): p50 1.9, p95 3.3, p99 7.6, avg 299.7 fps, 1%low 132.1;",
+          "    VRAM 488 MB (540 textures, 'compression: mode 1, s3tc yes, ok 391, bc7-fallback 0, failed 0'), 0 _texture_2d_update errors.",
+          "History: vortex2 (2026-08-04, run 30866027088) added etcpak + cvtt_export_templates=yes."
+        ]
       },
       "linux": {
         "filename": "godot.linuxbsd.template_release.x86_64.mono",
-        "url": "https://github.com/VortexFPS/VortexArena/releases/download/engine-4.6.3-stable-vortex1/godot.linuxbsd.template_release.x86_64.mono",
-        "sha256": "a5efb7020881695bc467b76491d003c5bd8e1488ff8c8b9c0255d9410b2e820e",
-        "bytes": 87089704,
-        "preset": "linux-client",
-        "patched": false
+        "url": "https://github.com/VortexFPS/VortexArena/releases/download/engine-4.6.3-stable-vortex3/godot.linuxbsd.template_release.x86_64.mono",
+        "sha256": "3b9f6e8fc784efe362e3fb76bafadc0ae76d040975f43ba48330eeeaf13d2902",
+        "bytes": 87501576,
+        "template_form": "elf",
+        "presets": [
+          "linux-client",
+          "linux-dedicated"
+        ],
+        "patched": true,
+        "$comment": [
+          "vortex3 (2026-12-13, CI workflow run 49067451075 on Ubuntu 24.04): carries the cross-platform",
+          "etcpak un-gate, cvtt_export_templates=yes, hinted-glyph-advance, and font-atlas-upload-race patches.",
+          "Note binary_markers.linux-client still carries no REQUIRED marker: adding one is a separate follow-up."
+        ]
       },
       "macos": {
         "filename": "godot.macos.template_release.universal.mono",
-        "url": "https://github.com/VortexFPS/VortexArena/releases/download/engine-4.6.3-stable-vortex1/godot.macos.template_release.universal.mono",
-        "sha256": "b0cba97cd41ca2adf53a183b847b8f3f3aec8a52f970474f482e7bf3c2657667",
-        "bytes": 149612968,
-        "preset": "macos-client",
-        "patched": false
+        "url": "https://github.com/VortexFPS/VortexArena/releases/download/engine-4.6.3-stable-vortex3/godot.macos.template_release.universal.mono",
+        "sha256": "a32fc153d5bd453906ad1c59d5dc01e8c42ae90e7859a51d32a182779a46fa69",
+        "bytes": 150198312,
+        "template_form": "macho_fat",
+        "presets": [],
+        "patched": true,
+        "$comment": [
+          "vortex3 (2026-12-13, CI workflow run 49064018511): carries the cross-platform etcpak un-gate,",
+          "cvtt_export_templates=yes, hinted-glyph-advance, and font-atlas-upload-race patches. It remains",
+          "consumed by NOTHING (see below), so those changes are latent until the macos.zip repackaging in",
+          "unpinned_presets.macos-client happens.",
+          "",
+          "'presets' is EMPTY and that is the correction of 2026-07-31, not an omission. This asset is the",
+          "raw lipo output from build-engine-template.yml - measured first bytes ca fe ba be 00 00 00 02,",
+          "a Mach-O fat binary with two architectures. Godot's macOS exporter cannot consume that: it",
+          "unzOpen2()s custom_template/release and reads 'macos_template.app/' entries out of it, so",
+          "pointing macos-client here aborts the export with 'Could not find template app to export'.",
+          "The artifact is still worth pinning and publishing - it is the input a macos.zip would be built",
+          "FROM - but nothing may point a preset at it until it is republished in macos.zip form. Tracked",
+          "in unpinned_presets.macos-client, which is what keeps that from being a fact someone has to",
+          "remember."
+        ]
       }
     }
   }

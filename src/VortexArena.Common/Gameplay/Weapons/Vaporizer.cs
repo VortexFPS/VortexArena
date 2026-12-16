@@ -222,8 +222,12 @@ public sealed class Vaporizer : Weapon
         Entity? hit = WeaponFiring.FireRailgunBullet(actor, shot.Origin, end, damage, RegistryId, Primary.Force,
             headshotNotify: true);
 
-        // QC vaporizer.qc:139: sound played separately at VOL_BASE * 0.8 (and bypasses the strength sound).
-        Api.Sound.Play(actor, SoundChannel.Weapon, "weapons/minstanexfire.wav", SoundLevels.VolBase * 0.8f);
+        // QC vaporizer.qc:139: sound(actor, CH_WEAPON_A, SND_VAPORIZER_FIRE, VOL_BASE * 0.8, ATTEN_NORM), played
+        // separately so it bypasses the strength sound. CH_WEAPON_A is an AUTO channel: the 2.4 s sample keeps
+        // ringing under the next shot (refire 1 s) instead of being cut off, as it was on the single weapon
+        // channel; ATTEN_NORM, not the service default 1 (twice as steep a falloff). Playtest #83.
+        Api.Sound.Play(actor, SoundChannel.WeaponAuto, "weapons/minstanexfire.wav",
+            SoundLevels.VolBase * 0.8f, SoundLevels.AttenNorm);
 
         // Rail-endpoint trace (world-only) → the impact point + surface flags, used for the beam visual, the
         // impact effect/sound, and the Rocket-Minsta sky/noimpact explosion gate (QC trace_endpos / trace_
@@ -390,7 +394,7 @@ public sealed class Vaporizer : Weapon
         // QC vaporizer.qc:263: W_CalculateProjectileVelocity(actor, actor.velocity, vel, /*forceAbsolute*/true).
         // With forceAbsolute true the Newtonian owner-velocity inheritance is bypassed (newton_style forced 0),
         // so the only live effect is the g_weaponspeedfactor scale (util.qc get_shotvelocity: spd * dir).
-        float speedFactor = WeaponSpeedFactor();
+        float speedFactor = WeaponFiring.WeaponSpeedFactor(actor);
 
         // QC vaporizer.qc:230,245: the bolts set up + tag as WEP_ELECTRO (proj.projectiledeathtype = WEP_ELECTRO
         // .m_id) — so the RocketMinsta mutator's electro-keyed no-self-damage hook matches and the kill feed /
@@ -400,7 +404,7 @@ public sealed class Vaporizer : Weapon
         int laserDeathType = electro?.RegistryId ?? RegistryId;
 
         QMath.AngleVectors(actor.Angles, out Vector3 forward, out Vector3 right, out _);
-        ShotInfo shot = WeaponFiring.SetupShot(actor, forward, new Vector3(0, 0, -3), new Vector3(0, 0, -3));
+        ShotInfo shot = WeaponFiring.SetupShot(actor, forward, new Vector3(0, 0, -3), new Vector3(0, 0, -3), wep: electro ?? this);
 
         // QC vaporizer.qc:233: W_MuzzleFlash(WEP_ELECTRO) — the barrage uses electro muzzle effects.
         EffectEmitter.Emit("ELECTRO_MUZZLEFLASH", shot.Origin, shot.Dir * 1000f, 1, except: actor);
@@ -481,8 +485,9 @@ public sealed class Vaporizer : Weapon
         // QC vaporizer.qc:229: snd = (mode==0) ? SND_CRYLINK_FIRE : SND_ELECTRO_FIRE2. W_SetupShot_ProjectileSize
         // already plays this on CH_WEAPON_A; the port emits it here. mode-0 fan = crylink_fire, mode-1 stream =
         // electro_fire2.
-        Api.Sound.Play(actor, SoundChannel.Weapon,
-            mode == 0 ? "weapons/crylink_fire.wav" : "weapons/electro_fire2.wav");
+        Api.Sound.Play(actor, SoundChannel.WeaponAuto,
+            mode == 0 ? "weapons/crylink_fire.wav" : "weapons/electro_fire2.wav",
+            SoundLevels.VolBase, SoundLevels.AttenNorm); // W_SetupShot: CH_WEAPON_A, VOL_BASE, ATTN_NORM
     }
 
     // W_RocketMinsta_Laser_Explode — the TIMEOUT explode path (vaporizer.qc:194-205). Awards the Electrobitch
@@ -501,15 +506,6 @@ public sealed class Vaporizer : Weapon
         WeaponSplash.RadiusDamage(self, self.Origin, damagePerBolt, damagePerBolt, radius,
             self.Owner, laserDeathType, forcePerBolt, directHit: directHit);
         Api.Entities.Remove(self);
-    }
-
-    // QC W_WeaponSpeedFactor / W_CalculateProjectileVelocity(forceAbsolute=true): g_weaponspeedfactor (default 1).
-    // Mirrors Devastator.WeaponSpeedFactor — only positive values take effect.
-    private static float WeaponSpeedFactor()
-    {
-        if (Api.Services is null) return 1f;
-        float f = Api.Cvars.GetFloat("g_weaponspeedfactor");
-        return f > 0f ? f : 1f;
     }
 
     // bool IsFlying(entity) — airshot test (mirrors Devastator/Vortex): airborne, not swimming, ≥24u clearance.

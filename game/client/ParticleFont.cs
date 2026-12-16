@@ -88,7 +88,8 @@ public sealed class ParticleFont
     /// (e.g. <c>VirtualFileSystem.ReadText</c>). Returns a loaded font, or a font with <see cref="Loaded"/>
     /// false if either source is missing/unreadable (never throws — the caller falls back to solid quads).
     /// </summary>
-    public static ParticleFont Load(Func<string, Texture2D?>? texLoader, Func<string, string?>? textLoader)
+    public static ParticleFont Load(Func<string, Texture2D?>? texLoader, Func<string, string?>? textLoader,
+        string vpathPrefix = "")
     {
         var font = new ParticleFont();
         if (texLoader is null || textLoader is null)
@@ -97,7 +98,7 @@ public sealed class ParticleFont
         // 1) the UV table — the same normalized rects DP loads in CL_Particles_Init.
         try
         {
-            string? table = textLoader(TableVPath);
+            string? table = textLoader(vpathPrefix + TableVPath);
             if (!string.IsNullOrEmpty(table))
                 font.ParseTable(table);
         }
@@ -109,7 +110,7 @@ public sealed class ParticleFont
         // 2) the atlas image. LoadTexture returns an ImageTexture; pull its Image for cropping.
         try
         {
-            Texture2D? tex = texLoader(AtlasVPath);
+            Texture2D? tex = texLoader(vpathPrefix + AtlasVPath);
             Image? img = tex?.GetImage();
             if (img is not null)
             {
@@ -170,6 +171,24 @@ public sealed class ParticleFont
     /// The sprite texture for atlas <paramref name="index"/>, cropped from the atlas and cached. Returns null
     /// when the font isn't loaded or the index has no cell (caller falls back to a solid quad/disc).
     /// </summary>
+    /// <summary>
+    /// (zero-hitch 2026-08-03) Atlas UV rect of cell <paramref name="index"/>, normalized 0..1 — for renderers
+    /// that draw MANY cells in ONE mesh sampling <see cref="AtlasTexture"/> directly (the merged decal-splat
+    /// mesh) instead of holding a cropped per-cell texture each. False when the atlas/cell is missing.
+    /// </summary>
+    public bool CellUvRect(int index, out Rect2 uvRect)
+    {
+        uvRect = default;
+        if (_atlas is null || !_cells.TryGetValue(index, out Rect2I rect) || rect.Size.X <= 0)
+            return false;
+        Vector2 atlasSize = new(_atlas.GetWidth(), _atlas.GetHeight());
+        if (atlasSize.X <= 0 || atlasSize.Y <= 0)
+            return false;
+        uvRect = new Rect2(rect.Position.X / atlasSize.X, rect.Position.Y / atlasSize.Y,
+                           rect.Size.X / atlasSize.X, rect.Size.Y / atlasSize.Y);
+        return true;
+    }
+
     public ImageTexture? Cell(int index)
     {
         if (_atlas is null || !_cells.TryGetValue(index, out Rect2I rect) || rect.Size.X <= 0)

@@ -1,4 +1,5 @@
 using System;
+using System.Runtime.InteropServices;
 using Godot;
 using VortexArena.Common.Diagnostics;
 using VortexArena.Common.Gameplay;
@@ -152,6 +153,36 @@ public partial class Main : Node
             int c = Array.IndexOf(args, "--connect");
             if (c >= 0 && c + 1 < args.Length)
                 shell.ConnectAddress = args[c + 1];
+            // Legacy compatibility mode (planning/specs/legacy-compat.md): `--legacy-connect <addr>` joins a
+            //   stock Xonotic (DarkPlaces) server, host[:port], default port 26000; `--legacy-data <dir>` names
+            //   the Xonotic "data" folder that supplies its game data for this run, in place of the
+            //   legacy_xonotic_data cvar and without being saved into the player's configuration.
+            int ld = Array.IndexOf(args, "--legacy-data");
+            if (ld >= 0 && ld + 1 < args.Length)
+                VortexArena.Game.Legacy.LegacyData.CommandLineDataDir = args[ld + 1];
+            int lc = Array.IndexOf(args, "--legacy-connect");
+            if (lc >= 0 && lc + 1 < args.Length)
+                shell.LegacyConnectAddress = args[lc + 1];
+            //   `--legacy-menu` starts Xonotic's own menu program (menu.dat) in place of the native front end;
+            //   it needs the same `--legacy-data <dir>` (or the legacy_xonotic_data cvar).
+            if (Array.IndexOf(args, "--legacy-menu") >= 0)
+                shell.BootLegacyMenu = true;
+            //   `--legacy-map <map> [--legacy-gametype <type>] [--legacy-bots <n>]` starts a LOCAL Xonotic game:
+            //   Xonotic's own server program hosted in this process and joined by its own client program. It
+            //   needs the same `--legacy-data <dir>`. No socket is opened unless the legacy_listen cvar asks.
+            int lm = Array.IndexOf(args, "--legacy-map");
+            if (lm >= 0 && lm + 1 < args.Length)
+                shell.BootLegacyMap = args[lm + 1];
+            //   `--legacy-demo <file.dem>` plays a DarkPlaces recording (its `playdemo`): no server, no socket.
+            int ldm = Array.IndexOf(args, "--legacy-demo");
+            if (ldm >= 0 && ldm + 1 < args.Length)
+                shell.BootLegacyDemo = args[ldm + 1];
+            int lgt = Array.IndexOf(args, "--legacy-gametype");
+            if (lgt >= 0 && lgt + 1 < args.Length)
+                shell.BootLegacyGametype = args[lgt + 1];
+            int lb = Array.IndexOf(args, "--legacy-bots");
+            if (lb >= 0 && lb + 1 < args.Length && int.TryParse(args[lb + 1], out int legacyBots))
+                shell.BootLegacyBots = legacyBots;
             if (Array.IndexOf(args, "--host") >= 0)
             {
                 shell.BootHost = true;
@@ -160,15 +191,49 @@ public partial class Main : Node
                 if (h + 1 < args.Length && !args[h + 1].StartsWith("--") && string.IsNullOrEmpty(shell.BootMap))
                     shell.BootMap = args[h + 1];
             }
+            // DS-1 `--dedicated [map]` (DP `-dedicated`): boot a CLIENT-LESS server — same host path as --host,
+            // but NetGame builds no local client (see NetGame._dedicatedNoClient), so no player slot is burned
+            // and the browser's player count is real. The dedicated-server export template implies it via
+            // OS.HasFeature("dedicated_server"). `--headless --host` intentionally keeps the v1 observer host.
+            if (VortexArena.Game.Net.NetGame.DedicatedRequested)
+            {
+                shell.BootHost = true;
+                int ded = Array.IndexOf(args, "--dedicated");
+                if (ded >= 0 && ded + 1 < args.Length && !args[ded + 1].StartsWith("--")
+                    && string.IsNullOrEmpty(shell.BootMap))
+                    shell.BootMap = args[ded + 1];
+            }
             int b = Array.IndexOf(args, "--bots");
             if (b >= 0 && b + 1 < args.Length && int.TryParse(args[b + 1], out int bots))
                 shell.BootBots = bots;
+            // `--maxplayers <n>` (DP `-dedicated N` / `-listen N`): how many clients — humans AND bots together —
+            // this host's server may hold. Stashed rather than applied now: the cfg tree hasn't loaded yet and
+            // xonotic-server.cfg carries its own `maxplayers`, so Shell applies it once that has run.
+            int mp = Array.IndexOf(args, "--maxplayers");
+            if (mp >= 0 && mp + 1 < args.Length && int.TryParse(args[mp + 1], out int maxPlayers) && maxPlayers > 0)
+                shell.BootMaxPlayers = maxPlayers;
             // `--port <n>` (DP `-port`): bind the hosted listen server off the stock 26000 — scripted/agent
             // runs must not collide with a live instance (a busy port makes the host's self-client attach to
             // the WRONG server behind a plausible-looking handshake; see RUNNING.md).
             int pt = Array.IndexOf(args, "--port");
-            if (pt >= 0 && pt + 1 < args.Length && int.TryParse(args[pt + 1], out int port) && port > 0)
-                shell.BootPort = port;
+            if (pt >= 0)
+            {
+                // Parsed and range-checked by VortexArena.Net.HostPort, which is also what
+                // Shell.ResolveHostPort probes through. The range check is not tidiness: IPEndPoint THROWS on
+                // anything outside 1..65535 rather than reporting it busy, so an unchecked value would take
+                // the host path down instead of falling back. A bad --port logs and boots on the default
+                // rather than refusing to start — a mistyped flag should not block the menu.
+                string? portText = pt + 1 < args.Length ? args[pt + 1] : null;
+                if (VortexArena.Net.HostPort.TryParse(portText, out int port, out string? portError))
+                {
+                    shell.BootPort = port;
+                    shell.BootPortExplicit = true; // pinned: host FAILS if taken, no auto-increment (Shell.ResolveHostPort)
+                }
+                else
+                {
+                    Log.Severe($"[Main] --port: {portError}. Hosting on {shell.BootPort} instead.");
+                }
+            }
 #if VA_BOTPLAYER
             // `--bot-player [skill]`: hand the LOCAL player to a bot brain so an unattended run drives the real
             // player pipeline (see Directory.Build.props / VaBotPlayer). The flag only exists in a build that
@@ -191,6 +256,13 @@ public partial class Main : Node
         // docs/RUNNING.md "Visual capture"). An agent can then read the PNG to *see* the running game.
         MaybeCaptureScreenshot(args);
 
+        // An unattended run must not query the public master servers when it falls back to the menu (see
+        // MultiplayerScreen.SuppressAutoRefresh).
+        if (Array.IndexOf(args, "--quit-after-seconds") >= 0
+            || Array.Exists(args, a => a.StartsWith("--legacy-", StringComparison.Ordinal) && a != "--legacy-data")
+            || System.Environment.GetEnvironmentVariable("VORTEX_NO_MASTER_QUERY") is "1")
+            VortexArena.Game.Menu.MultiplayerScreen.SuppressAutoRefresh = true;
+
         // `--quit-after-seconds <s>`: wall-clock self-quit for scripted/CI runs (the headless host smoke).
         // Godot's own `--quit-after` counts FRAMES (wall-time varies wildly headless), and Windows `timeout`
         // can't kill the Godot child — an orphaned host then holds UDP 26000 and later runs fail with
@@ -200,8 +272,65 @@ public partial class Main : Node
                 System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture,
                 out double quitSecs) && quitSecs > 0)
         {
-            GetTree().CreateTimer(quitSecs).Timeout += () => GetTree().Quit();
+            // The run's frame-time record (game/client/BenchCounter.cs): independent of the frame profiler,
+            // so a capture with cl_frameprofiler 0 still has a number, written to a file before the quit.
+            var bench = VortexArena.Game.Client.BenchCounter.FromArgs(args);
+            AddChild(bench);
+            GetTree().CreateTimer(quitSecs).Timeout += () =>
+            {
+                bench.Report();
+                GetTree().Quit();
+            };
         }
+
+        // DS-4: graceful shutdown on SIGTERM/SIGINT (systemd `stop`, Ctrl+C, a supervisor stop). Without this a
+        // signal HARD-kills the process mid-frame — the ENet host never closes (peers hang until they time out)
+        // and the UDP port isn't released (the next host then fails to bind, the RUNNING.md orphaned-port trap).
+        // We cancel the default terminate and instead post a clean quit to the MAIN thread (the handler runs on a
+        // threadpool thread, so every Godot touch must be deferred): notify connected clients, then Quit(0) —
+        // which runs the normal teardown (NetGame._ExitTree → Shutdown → transport Close, releasing the port, and
+        // the config-save guard). On Windows SIGINT is Ctrl+C; SIGTERM is best-effort (the CLR catches what the OS
+        // delivers). Registrations are stored so the GC can't collect them (that would silently drop the handler).
+        RegisterShutdownSignals();
+    }
+
+    // Kept alive for the process lifetime — a collected PosixSignalRegistration removes its handler.
+    private PosixSignalRegistration? _sigTerm, _sigInt;
+    private int _shuttingDown; // 0/1 latch so a repeated signal (impatient Ctrl+C) doesn't re-enter the quit
+
+    private void RegisterShutdownSignals()
+    {
+        void Handle(PosixSignalContext ctx)
+        {
+            // ESCALATION PATH: only the FIRST signal is cancelled+handled gracefully. A second one is left
+            // uncancelled so the runtime terminates the process itself. Cancelling unconditionally meant that
+            // once the latch was set — including when the graceful quit could not run, e.g. the main loop
+            // blocked in a synchronous BSP/collision build, or GracefulQuit threw because the node had left
+            // the tree — every later SIGTERM/SIGINT was swallowed. The server then ignored `systemctl stop`
+            // until TimeoutStopSec expired, and Ctrl+C forever, leaving only kill -9.
+            if (System.Threading.Interlocked.Exchange(ref _shuttingDown, 1) != 0)
+            {
+                GD.Print($"[Main] received {ctx.Signal} again; letting the runtime terminate.");
+                return; // ctx.Cancel stays false → the OS default action runs
+            }
+            ctx.Cancel = true; // first signal: quit gracefully below
+            GD.Print($"[Main] received {ctx.Signal}; shutting down gracefully (signal again to force).");
+            Callable.From(GracefulQuit).CallDeferred();
+        }
+
+        try { _sigTerm = PosixSignalRegistration.Create(PosixSignal.SIGTERM, Handle); } catch { /* unsupported on this OS */ }
+        try { _sigInt = PosixSignalRegistration.Create(PosixSignal.SIGINT, Handle); } catch { /* unsupported on this OS */ }
+    }
+
+    /// <summary>Runs on the MAIN thread (posted via CallDeferred): tell any live server its clients are about to
+    /// lose the link, then quit cleanly with success. The normal tree teardown does the ENet close + port release.</summary>
+    private void GracefulQuit()
+    {
+        try { NetGame.GracefulShutdownHook?.Invoke(); } catch { /* best-effort client notice */ }
+        // Null-guarded like the sibling DS-4 quit sites: this runs deferred, so the node may have left the
+        // tree in between. Throwing here would leave the shutdown latch set with the process still alive and
+        // (before the escalation path above) deaf to every further signal.
+        GetTree()?.Quit(0);
     }
 
     /// <summary>

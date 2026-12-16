@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # Package VortexArena distributions (T33 — ADR-0014; extended 2026-06 for the full release matrix).
-# Takes the export-preset outputs under dist/<target>/ (produced by `ci/ci.sh --export`, run-release.*,
+# Takes the export-preset outputs under dist/<target>/ (produced by `./vx export`, `ci/ci.sh --export`,
 # or the release workflow), lays the game assets beside each binary, adds the launcher + licenses + a
-# README, and zips each into a versioned "fat" archive (binary + Godot runtime + all Xonotic data — one
-# download, unzip and play). Mirrors the upstream layout: one install dir = binary + data + launch script.
+# README, and zips each into a versioned "complete" archive (binary + Godot runtime + all Xonotic data
+# — one download, unzip and play). Mirrors the upstream layout: one install dir = binary + data +
+# launch script.
 #
 # Targets (each = one export preset → one zip):
 #   windows-client    dist/windows-client/VortexArena.exe            → VortexArena-<ver>-windows-x86_64.zip
@@ -25,6 +26,10 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# Python spelling differs by platform (`python` is gone on macOS 12.3+/most Linux; `python3` does not
+# exist under the python.org Windows install), so resolve it for the hints below rather than guessing.
+. "$ROOT/tools/lib/find-python.sh"
+VX_PY="$(find_python 2>/dev/null || echo python3)"
 DIST="$ROOT/dist"
 # The committed port content. Was $ROOT/assets/data, which on a dev box is a JUNCTION to the
 # pristine upstream reference — packaging from it shipped upstream content with no vortex-*.cfg
@@ -58,21 +63,56 @@ fi
 version="${version#v}"   # a "v0.1.0" tag → "0.1.0" in the file name
 info "version: $version"
 
-# target → (export-output marker, friendly zip suffix)
-marker_for()  { case "$1" in
-    windows-client)  echo "windows-client/VortexArena.exe" ;;
-    linux-client)    echo "linux-client/VortexArena.x86_64" ;;
-    linux-dedicated) echo "linux-dedicated/vortexarena-dedicated.x86_64" ;;
-    macos-client)    echo "macos-client/VortexArena.app" ;;
+# ── target names carry an optional ARCHITECTURE SUFFIX ────────────────────────
+# `linux-client` is the x86_64 build and `linux-client-ppc64le` is the same target built for 64-bit
+# little-endian PowerPC. x86_64 is the default and carries NO suffix, so every name that existed before
+# means exactly what it did before — nothing about the shipping matrix moves because a second
+# architecture became expressible.
+#
+# The suffix is the DISTRIBUTION spelling (ppc64le), which is what uname, .NET's runtime identifier and
+# every distro use, and it names the endianness that Godot's own `ppc64` only implies. The engine build
+# needs the other spelling; see tools/build-engine.sh and planning/ppc64le-port-2026-08-19.md.
+#
+# Adding an architecture is these two functions and nothing else: everything below asks base_of/arch_of
+# rather than matching a literal name.
+arch_of() { case "$1" in
+    *-ppc64le) echo "ppc64le" ;;
+    *-arm64)   echo "arm64" ;;
+    *)         echo "x86_64" ;;
 esac; }
-suffix_for()  { case "$1" in
-    windows-client)  echo "windows-x86_64" ;;
-    linux-client)    echo "linux-x86_64" ;;
-    linux-dedicated) echo "linux-dedicated-x86_64" ;;
-    macos-client)    echo "macos-universal" ;;
+base_of() { case "$1" in
+    *-ppc64le|*-arm64) echo "${1%-*}" ;;
+    *)                 echo "$1" ;;
 esac; }
 
-ALL_TARGETS=(windows-client linux-client linux-dedicated macos-client)
+# target → (export-output marker, friendly zip suffix). The marker is relative to dist/, and the target
+# name IS the dist directory, so a suffixed target reads its binary out of its own directory.
+marker_for()  { case "$(base_of "$1")" in
+    windows-client)    echo "$1/VortexArena.exe" ;;
+    windows-dedicated) echo "$1/vortexarena-dedicated.exe" ;;
+    linux-client)      echo "$1/VortexArena.$(arch_of "$1")" ;;
+    linux-dedicated)   echo "$1/vortexarena-dedicated.$(arch_of "$1")" ;;
+    macos-client)      echo "$1/VortexArena.app" ;;
+esac; }
+suffix_for()  { case "$(base_of "$1")" in
+    windows-client)    echo "windows-$(arch_of "$1")" ;;
+    windows-dedicated) echo "windows-dedicated-$(arch_of "$1")" ;;
+    linux-client)      echo "linux-$(arch_of "$1")" ;;
+    linux-dedicated)   echo "linux-dedicated-$(arch_of "$1")" ;;
+    macos-client)      echo "macos-universal" ;;   # genuinely universal: arm64 + x86_64 in one binary
+esac; }
+
+# There is deliberately no macos-dedicated. A dedicated server is a thing operators run on a host they
+# rent, and nobody rents macOS hosts; the macos-client target is already best-effort here (it exports
+# from the STOCK template, see engine.lock.json unpinned_presets) and adding a second macOS target
+# would double that unpinned surface for no operator who exists.
+#
+# ppc64le targets are deliberately NOT in this list, and that is policy rather than an unfinished job:
+# this project publishes no PowerPC binaries. It supports ppc64le as a BUILD-FROM-SOURCE platform, so the
+# export presets exist (export_presets.cfg, declared under engine.lock.json local_build_presets) and a
+# person on POWER packages their own build by naming it — `tools/package.sh linux-client-ppc64le`. Putting
+# them here would print a skip warning on every release for everyone, for an artifact nobody publishes.
+ALL_TARGETS=(windows-client windows-dedicated linux-client linux-dedicated macos-client)
 [ ${#requested[@]} -gt 0 ] || requested=("${ALL_TARGETS[@]}")
 
 # ── 1. find which requested targets actually have an export output ────────────
@@ -100,17 +140,32 @@ info "packaging: ${targets[*]}"
 if [ ! -d "$ASSETS_SRC" ] || [ -z "$(ls -A "$ASSETS_SRC" 2>/dev/null)" ]; then
     error "content tree missing or empty: $ASSETS_SRC"
     error "  core content is committed — if it is absent this checkout is broken."
-    error "  compiled maps: python tools/data/fetch-maps.py"
+    error "  compiled maps: $VX_PY tools/data/fetch-maps.py"
     exit 1
 fi
 if [ ! -d "$ASSETS_SRC/maps" ] || [ -z "$(ls -A "$ASSETS_SRC/maps" 2>/dev/null)" ]; then
     warn "no compiled maps in $ASSETS_SRC/maps — this build will ship without playable maps."
-    warn "  run: python tools/data/fetch-maps.py"
+    warn "  run: $VX_PY tools/data/fetch-maps.py"
 fi
 
 copy_assets() {  # copy_assets <dest-data-dir>
     local dest="$1"
     info "  content → ${dest#$DIST/}"
+
+    # UNLINK FIRST. `dest` is dist/<target>/data, which is exactly where `./vx export` leaves a LINK to the
+    # repo's data/ so an exported build can find content without a 0.9 GB copy (Wrappers.PlaceContent).
+    # Packaging must replace that with a REAL directory, and writing through it instead is bad twice over:
+    #   rsync -a --delete  → source and destination resolve to the SAME tree, and --delete is pointed at
+    #                        the committed content tree rather than at a staging copy.
+    #   cp fallback        → `rm -rf "$dest"` one resolved link away from deleting data/ outright.
+    # Removing the link (never its target) makes both paths operate on a fresh directory, which is what
+    # every later step already assumes. -L catches Unix symlinks and, under Git Bash/MSYS, the Windows
+    # junction `vx export` prefers there.
+    if [ -L "$dest" ]; then
+        info "  (replacing the dev link at ${dest#$DIST/} with a real copy)"
+        rm -f "$dest"
+    fi
+
     mkdir -p "$dest"
     # The .git exclusion is gone with the pk3dir clones it existed for: content is committed to this
     # repo now, so there are no nested checkouts under it to strip.
@@ -128,8 +183,9 @@ write_readme() {  # write_readme <dir> <target>
 Vortex Arena — $t ($version)
 A fork of Xonotic, reborn on Godot + C#.  https://github.com/VortexFPS/VortexArena
 
-This is a "fat" build: the game binary, the Godot runtime, and all Xonotic game data are
-bundled together. Keep the files together — the game loads data/ from beside the binary.
+This is a "complete" build: the game binary, the Godot runtime, the .NET runtime, and all Xonotic
+game data are bundled together. You do not need .NET installed on your system. Keep the files
+together — the game loads data/ from beside the binary.
 
 Source code and licensing
 -------------------------
@@ -142,7 +198,7 @@ The complete corresponding source for this build, and the licence texts, are ava
 Licence texts for the bundled game content are in data/licenses/ beside this file.
 No charge, no registration, same place as the download — see GPLv3 section 6(d).
 EOF
-    case "$t" in
+    case "$(base_of "$t")" in
         windows-client)
             cat >> "$dir/README.txt" <<'EOF'
 
@@ -150,15 +206,27 @@ RUN:  double-click VortexArena.exe  (or VortexArena.console.exe for a debug cons
 EOF
             ;;
         linux-client)
+            cat >> "$dir/README.txt" <<EOF
+
+RUN:  ./run-client.sh        (or run ./VortexArena.$(arch_of "$t") directly)
+EOF
+            ;;
+        windows-dedicated)
             cat >> "$dir/README.txt" <<'EOF'
 
-RUN:  ./run-client.sh        (or run ./VortexArena.x86_64 directly)
+RUN:  run-dedicated.cmd [map]       (dedicated server, e.g. run-dedicated.cmd stormkeep)
+
+Use the .cmd rather than the .exe directly: the build finds data\ relative to the working
+directory, and only the script guarantees that is this folder.
+
+Server output goes to the window the script was started from. If you launch it by
+double-clicking, a console window opens and closes with the server.
 EOF
             ;;
         linux-dedicated)
             cat >> "$dir/README.txt" <<'EOF'
 
-RUN:  ./run-dedicated.sh [map]      (headless listen server, e.g. ./run-dedicated.sh stormkeep)
+RUN:  ./run-dedicated.sh [map]      (dedicated server, e.g. ./run-dedicated.sh stormkeep)
 EOF
             ;;
         macos-client)
@@ -190,13 +258,17 @@ for t in "${targets[@]}"; do
     done
     write_readme "$tdir" "$t"
 
-    case "$t" in
+    case "$(base_of "$t")" in
         linux-client)
             cp "$ROOT/tools/run-client.sh" "$tdir/"
-            chmod +x "$tdir/run-client.sh" "$tdir/VortexArena.x86_64" 2>/dev/null || true ;;
+            chmod +x "$tdir/run-client.sh" "$tdir/VortexArena.$(arch_of "$t")" 2>/dev/null || true ;;
         linux-dedicated)
             cp "$ROOT/tools/run-dedicated.sh" "$tdir/"
-            chmod +x "$tdir/run-dedicated.sh" "$tdir/vortexarena-dedicated.x86_64" 2>/dev/null || true ;;
+            chmod +x "$tdir/run-dedicated.sh" "$tdir/vortexarena-dedicated.$(arch_of "$t")" 2>/dev/null || true ;;
+        windows-dedicated)
+            # No chmod: the zip is built on the Windows runner and unpacked on Windows, where the
+            # executable bit does not exist. Copy only.
+            cp "$ROOT/tools/run-dedicated.cmd" "$tdir/" ;;
     esac
 done
 
@@ -242,4 +314,9 @@ if $do_zip; then
 fi
 
 info "Done. Distributions in $DIST/"
-$do_zip && info "Zips: $(cd "$DIST" && ls VortexArena-"$version"-*.zip 2>/dev/null | tr '\n' ' ')"
+# An `if` rather than `$do_zip && info ...`: as the script's last command that AND-list makes the
+# whole script exit 1 under --no-zip even though packaging succeeded (set -e never fires, since the
+# test sits in a condition position), so callers reading the exit code saw a bogus failure.
+if $do_zip; then
+    info "Zips: $(cd "$DIST" && ls VortexArena-"$version"-*.zip 2>/dev/null | tr '\n' ' ')"
+fi

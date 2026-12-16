@@ -68,14 +68,27 @@ public static class PlayerSkinShader
     /// instead of Godot's scene lights. Default 0 = the PBR path (also the no-grid-map fallback).</summary>
     public static readonly StringName GridLitUniform = "grid_lit";
 
-    /// <summary>Instance uniform: lightgrid ambient RGB at the entity origin (DP scale: 1.0 ≈ grid byte 128).</summary>
+    /// <summary>Instance uniform: the PER-ENTITY ambient RGB (lobe 2). Carries the CPU lightgrid sample when
+    /// the map has no GPU grid texture, and the dynamic-light probe's ambient term when it does.</summary>
     public static readonly StringName GridAmbientUniform = "grid_ambient";
 
-    /// <summary>Instance uniform: lightgrid directed RGB (drives the N·L lobe AND the colored specular).</summary>
+    /// <summary>Instance uniform: the PER-ENTITY directed RGB (lobe 2) — drives its N·L lobe AND its specular.</summary>
     public static readonly StringName GridDiffuseUniform = "grid_diffuse";
 
-    /// <summary>Instance uniform: lightgrid light direction, normalized, GODOT world axes, pointing AT the light.</summary>
+    /// <summary>Instance uniform: lobe 2's light direction, normalized, GODOT world axes, pointing AT the light.</summary>
     public static readonly StringName GridDirUniform = "grid_dir";
+
+    // ---- F1-B: the global GPU lightgrid (DP mod_q3bsp_lightgrid_texture) ----------------------------------
+
+    /// <summary>Global shader param: the packed lightgrid 3-D texture (see <see cref="LightGridTexture"/>).</summary>
+    public static readonly StringName LightGridTexUniform = "lightgrid_tex";
+
+    /// <summary>Global shader param: Godot world position → lightgrid texture coordinate (mat4).</summary>
+    public static readonly StringName LightGridMatrixUniform = "lightgrid_matrix";
+
+    /// <summary>Global shader param: <c>(zmin, zmax, scale, enabled)</c> for the grid sample. <c>enabled</c>
+    /// 0 means no grid texture is bound and lobe 1 contributes nothing.</summary>
+    public static readonly StringName LightGridParamsUniform = "lightgrid_params";
 
     /// <summary>Global shader param behind <c>r_model_light_gamma</c>: 1 = DP-faithful gamma-space light
     /// response on grid-lit models, 0 = plain linear multiply. Registered/polled by <c>WorldTint</c>.</summary>
@@ -113,6 +126,7 @@ uniform sampler2D shirt_mask : hint_default_black;
 uniform sampler2D pants_mask : hint_default_black;
 uniform sampler2D reflect_mask : hint_default_black;
 uniform sampler2D normal_tex : hint_normal;
+uniform bool norm_rg = false;  // BC5/RGTC two-channel normal: reconstruct z = sqrt(1 - x^2 - y^2).
 uniform sampler2D gloss_tex : hint_default_white;
 uniform sampler2D glow_tex : hint_default_black;
 // dpreflectcube (playtest #36): the environment cubemap the _reflect mask gates. DP ADDS mask x cubemap on
@@ -124,23 +138,66 @@ uniform bool has_gloss = false;
 uniform bool has_glow = false;
 uniform bool has_reflect = false;
 uniform bool has_reflect_cube = false;
+// A legacy session's gloss: the shader's dpglossexponentmod / dpglossintensitymod (see LightmapShader).
+uniform float dp_gloss_exponent_mod = 1.0;
+uniform float dp_gloss_intensity_mod = 1.0;
 // Per-entity tints are instance uniforms so the shared (cached) skin material can still be reused while
 // each model instance carries its own colors (set via MeshInstance3D.set_instance_shader_parameter).
-instance uniform vec3 shirt_color : source_color = vec3(0.0);
-instance uniform vec3 pants_color : source_color = vec3(0.0);
-instance uniform vec3 colormod : source_color = vec3(1.0);
-instance uniform vec3 glowmod : source_color = vec3(1.0);
-// Lightgrid model lighting (playtest r14 experiments B/C): DP lights every model from ONE source — the BSP
-// lightgrid sample at the entity origin (Mod_Q3BSP_LightPoint -> MODE_LIGHTDIRECTION). When grid_lit is on,
-// this branch reproduces that formula and bypasses Godot's scene lights entirely (EMISSION-only output):
+// (The indices are the ones the declaration order gave these before they were written out: a mesh that also
+// carries a DpSurfaceShader surface shares the instance's slots with it by index.)
+instance uniform vec3 shirt_color : source_color, instance_index(0) = vec3(0.0);
+instance uniform vec3 pants_color : source_color, instance_index(1) = vec3(0.0);
+instance uniform vec3 colormod : source_color, instance_index(2) = vec3(1.0);
+instance uniform vec3 glowmod : source_color, instance_index(3) = vec3(1.0);
+// Lightgrid model lighting: DP lights every model from the BSP lightgrid -> MODE_LIGHTDIRECTION. When
+// grid_lit is on, this branch reproduces that formula and bypasses Godot's scene lights entirely
+// (EMISSION-only output):
 //    tex x ambient  +  tex x diffuse x max(0,N.L)  +  gloss.rgb x diffuse x pow(max(0,N.H), 1+32*gloss.a)
 //    + glow                                            (DP gl_rmain.c R_SetupShader_Surface, glsl default.glsl)
 // Values are DP scale (1.0 = grid byte 128) and may exceed 1 — q3map overbright is what turns the near-black
 // weapon albedos into readable gunmetal. NOT source_color: the C# side passes raw floats, no sRGB decode.
-instance uniform float grid_lit = 0.0;
-instance uniform vec3 grid_ambient = vec3(1.0);
-instance uniform vec3 grid_diffuse = vec3(0.0);
-instance uniform vec3 grid_dir = vec3(0.0, 1.0, 0.0); // Godot WORLD axes, points AT the light
+//
+// TWO LOBES (F1-B + N2). The formula above is evaluated for two independent (ambient, diffuse, direction)
+// triples and summed:
+//   * lobe 1 = the PER-PIXEL sample of the map's baked lightgrid 3-D texture (DP's default
+//     mod_q3bsp_lightgrid_texture path). Contributes nothing when no grid texture is bound.
+//   * lobe 2 = the PER-ENTITY instance uniforms below. On a map with a grid texture these carry the
+//     DYNAMIC-light probe (N2 — the nearest live dlights accumulated into one lobe, the same first-order
+//     combine DP's R_CompleteLightPoint does for its LP_DYNLIGHT term); on a map WITHOUT one they carry the
+//     CPU lightgrid sample, which is the pre-F1-B behaviour bit for bit.
+// One code path serves both, so the no-grid fallback can never drift from the grid path's shading structure.
+// 0 = PBR path. 1 = grid-lit IF a grid texture is bound, otherwise fall back to PBR - the default for
+// players, items and props, which are attached before the map binds its grid and can have it dropped under
+// them by r_model_lightgrid, so ""grid-lit"" has to be a request rather than an assertion. 2 = grid-lit
+// unconditionally, for the one caller that always supplies its own lobe-2 terms (the viewmodel CPU sample).
+instance uniform float grid_lit : instance_index(4) = 0.0;
+// Lobe 2 defaults to NOTHING, not to white. It is additive on top of lobe 1 now, so a grid-lit instance that
+// nobody pushes per-entity values to is lit purely by the map's grid — which is the common case after F1-B
+// (players, items, gibs). A white default here would flood every such model with full ambient.
+instance uniform vec3 grid_ambient : instance_index(5) = vec3(0.0);
+instance uniform vec3 grid_diffuse : instance_index(6) = vec3(0.0);
+instance uniform vec3 grid_dir : instance_index(7) = vec3(0.0, 1.0, 0.0); // Godot WORLD axes, points AT the light
+// (N8) Gameplay rim light: a thin band along the silhouette, coloured by something the player needs to know
+// at a glance - a teammate is teal, a powerup carrier pulses. Delivering that through the LIGHTING rather
+// than through more HUD is the whole argument for it in a game where target identification happens in a
+// fraction of a second. Black (the default) is off, and every driver of it is a cvar, because this is a
+// competitive-information change and not a cosmetic one.
+instance uniform vec3 rim_color : instance_index(8) = vec3(0.0);
+instance uniform float rim_power : instance_index(9) = 2.5;
+
+// ---- F1-B: the map's baked lightgrid as a 3-D texture, sampled PER PIXEL --------------------------------
+// The port of DP's MODE_LIGHTGRID (shader_glsl.h:1567-1590). Layout, matrix and encoding are built by
+// LightGridTexture.cs — see that file for the block/padding scheme. Three stacked z-blocks: ambient at
+// [0,1/3), directed at [1/3,2/3), bent-normal direction at [2/3,1].
+// `repeat_disable` is NOT optional: DP relies on clamp-to-edge here, and a repeating grid tiles the map's
+// lighting across the whole scene.
+global uniform sampler3D lightgrid_tex : filter_linear, repeat_disable;
+global uniform mat4 lightgrid_matrix;
+// x = z clamp min, y = z clamp max (the first/last DATA slice of block 0 — see below), z = value scale
+// (255/128 x r_model_light_scale, matching the CPU path's raw-byte/128 DP scale), w = 1 when a grid is bound.
+global uniform vec4 lightgrid_params;
+varying vec3 lightgrid_tc;
+varying vec3 v_shadowable;   // the lit colour before glow: what a model shadow (r_shadows) darkens
 // DP first-person viewmodel depth hack (MATERIALFLAG_SHORTDEPTHRANGE = GL_DepthRange(0, 0.0625),
 // gl_rmain.c:6214/8581): RENDER_VIEWMODEL entities compress their depth into the nearest 1/16 of the depth
 // buffer with depth TESTING still on — the gun keeps its own self-occlusion but always beats world geometry,
@@ -169,7 +226,29 @@ global uniform vec3 entity_tint;
 // (~L^0.45). 1 = emulate DP: redo the multiply on gamma-encoded values and pre-decode the result so
 // Linear tonemap + sRGB encode displays it verbatim. 0 (default — preferred in the r15 playtest A/B)
 // = plain linear multiply; the grid shading structure is identical either way.
+// 2 = a legacy session (LegacyColour): DarkPlaces' own arithmetic, exactly, on the STORED texel values -
+// what vid_sRGB 0 does. Every input that reaches this shader decoded (source_color) is encoded again with the
+// exact sRGB curve, the sum is formed as shader_glsl.h MODE_LIGHTGRID forms it, and the result is decoded
+// once more so that the output transform shows it unchanged. 3 = the same with every model at full light
+// (developer aid: DarkPlaces' r_fullbright).
 global uniform float model_light_gamma;
+// 1 while a legacy session keeps display values in the 3D buffer (DisplayFramebuffer); 0 = linear light.
+global uniform float dp_framebuffer;
+// The lightmap intensity of the level (LightmapShader's global); read by the legacy arithmetic only.
+global uniform float world_lightmap_scale;
+" + VortexArena.Formats.Materials.DpColour.DebugLightingShader + @"
+
+// The exact sRGB curve and its inverse (the pair the output transform uses), valid above 1 as well.
+vec3 skin_to_linear(vec3 c) {
+    return mix(c * (1.0 / 12.92), pow((max(c, vec3(0.0)) + 0.055) * (1.0 / 1.055), vec3(2.4)), step(vec3(0.04045), c));
+}
+vec3 skin_to_display(vec3 c) {
+    return mix(c * 12.92, 1.055 * pow(max(c, vec3(0.0)), vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), c));
+}
+
+// Zero plane disables clipping for ordinary draws. Evaluate after skinning/morphing.
+instance uniform vec4 warp_plane : instance_index(10) = vec4(0.0);
+varying float warp_distance;
 
 void vertex() {
     // GPU MD3 vertex-morph (see morph_amount above): frameA is the mesh's own streams, frameB rides
@@ -188,11 +267,18 @@ void vertex() {
     // remap (morph aside), so view-space lighting in fragment() is unaffected. Viewmodel meshes cast no
     // shadows (the C# side sets CastShadow=Off), so the light-projection shadow pass never sees a
     // compressed depth. Computed from the (possibly morphed) VERTEX.
+    warp_distance = dot(warp_plane, MODEL_MATRIX * vec4(VERTEX, 1.0));
     POSITION = PROJECTION_MATRIX * MODELVIEW_MATRIX * vec4(VERTEX, 1.0);
     POSITION.z = mix(POSITION.z, POSITION.w, 1.0 - viewmodel_depth_range);
+    // Lightgrid texture coordinate, from the (possibly morphed) WORLD position — DP computes the same thing
+    // in its vertex stage (shader_glsl.h:1344, LightGridTC = LightGridMatrix * Attrib_Position). The matrix
+    // already folds in the Quake<->Godot axis swap, so this is one mat4 multiply and nothing per fragment.
+    lightgrid_tc = (lightgrid_matrix * vec4((MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz, 1.0)).xyz;
 }
 
 void fragment() {
+    if (warp_distance < 0.0) { discard; }
+    v_shadowable = vec3(0.0);
     vec4 base = texture(albedo_tex, UV);
     // DP _shirt/_pants: greyscale mask, additively (Screen-ish) blended with the team color tint.
     float shirt = texture(shirt_mask, UV).r;
@@ -204,7 +290,26 @@ void fragment() {
     // NOTE: deliberately NOT writing ALPHA — see the opaque-skin note in the render_mode header. base.a is a
     // spec/mask channel here, not transparency, and writing it would force the transparent (no-depth) pass.
 
-    if (grid_lit > 0.5) {
+    // grid_lit is a REQUEST, not an assertion (see the uniform above): 1 asks for grid lighting and settles
+    // for the PBR path when no grid texture is bound, 2 insists because the caller supplies lobe 2 itself.
+    // (A legacy session - model_light_gamma above 1.5 - lights every surface of this shader as DarkPlaces
+    // does, asked or not: from the level's grid, or at full light on a level that has none.)
+    bool grid_on = model_light_gamma > 1.5 || grid_lit > 1.5 || (grid_lit > 0.5 && lightgrid_params.w > 0.5);
+    if (native_debug_lighting.x > 0.5) {
+        vec3 glow = has_glow ? texture(glow_tex, UV).rgb * glowmod : vec3(0.0);
+        float lighting = grid_lit > 2.5 ? 1.0 : native_debug_light(NORMAL);
+        if (dp_framebuffer > 0.5) {
+            vec3 texel = skin_to_display(base.rgb) + shirt * skin_to_display(shirt_color) + pants * skin_to_display(pants_color);
+            vec3 display_glow = has_glow ? texture(glow_tex, UV).rgb * skin_to_display(glowmod) : vec3(0.0);
+            EMISSION = clamp(texel * skin_to_display(colormod) * entity_tint * lighting + display_glow, vec3(0.0), vec3(1.0));
+        } else {
+            EMISSION = tinted * lighting + glow;
+        }
+        ALBEDO = vec3(0.0);
+        ROUGHNESS = 1.0;
+        METALLIC = 0.0;
+        SPECULAR = 0.0;
+    } else if (grid_on) {
         // ---- DP lightgrid model lighting (playtest r14 B/C/A) ----
         // Normal-mapping applied manually: NORMAL_MAP feeds Godot's scene-light path, which this branch
         // bypasses (missing/zero tangents degrade toward the vertex normal — same binding contract as
@@ -212,19 +317,104 @@ void fragment() {
         vec3 nrm = normalize(NORMAL);
         if (has_normal) {
             vec3 nm = texture(normal_tex, UV).rgb * 2.0 - 1.0;
+            if (norm_rg) { nm.z = sqrt(max(0.0, 1.0 - dot(nm.xy, nm.xy))); }
             nrm = normalize(TANGENT * nm.x + BINORMAL * nm.y + NORMAL * nm.z);
         }
+        vec4 gloss_px = has_gloss ? texture(gloss_tex, UV) : vec4(0.0);
+        float spec_pow = 1.0 + 32.0 * gloss_px.a;
+        vec3 glow = has_glow ? texture(glow_tex, UV).rgb * glowmod : vec3(0.0);
+
+        // ---- lobe 1: the per-pixel lightgrid texture sample (F1-B) ----
+        // Zero when no grid is bound (lightgrid_params.w == 0), so the whole lobe folds away and this is
+        // exactly the lobe-2-only shading the pre-F1-B build did.
+        vec3 amb1 = vec3(0.0), dif1 = vec3(0.0);
+        float ndl1 = 0.0, spc1 = 0.0;
+        if (lightgrid_params.w > 0.5) {
+            // Clamp z into block 0's DATA range before the +1/3 and +2/3 offsets, so all three samples stay
+            // inside their own block. DP only clamps the TOP (min(z, 1/3), shader_glsl.h:1573) and leans on
+            // clamp-to-edge for the rest — which is correct for the base sample but lets a position BELOW the
+            // grid shift the offset samples into the wrong block. Clamping both ends costs nothing and cannot
+            // be wrong: outside the grid we land on the neutral padding slices (black light, no direction),
+            // which is DP's intended ""the grid does not cover this"" degradation.
+            vec3 LGTC = vec3(lightgrid_tc.xy, clamp(lightgrid_tc.z, lightgrid_params.x, lightgrid_params.y));
+            amb1 = texture(lightgrid_tex, LGTC).rgb * lightgrid_params.z;
+            dif1 = texture(lightgrid_tex, LGTC + vec3(0.0, 0.0, 0.3333333)).rgb * lightgrid_params.z;
+            // The direction is stored in QUAKE axes as x*127+127; decode, then swap to Godot
+            // (godot = (qx, qz, -qy), the Coords.ToGodot mapping).
+            vec3 dq = texture(lightgrid_tex, LGTC + vec3(0.0, 0.0, 0.6666667)).rgb * 2.0 - 1.0;
+            vec3 dw = vec3(dq.x, dq.z, -dq.y);
+            // A padding/unlit cell decodes to ~0; normalize() of that is a NaN that would blacken the pixel.
+            if (dot(dw, dw) > 1e-6) {
+                vec3 l1 = normalize((VIEW_MATRIX * vec4(dw, 0.0)).xyz);
+                ndl1 = max(dot(nrm, l1), 0.0);
+                spc1 = pow(max(dot(nrm, normalize(l1 + VIEW)), 0.0), spec_pow);
+            }
+        }
+
+        // ---- lobe 2: the per-entity instance uniforms ----
+        // On a grid-texture map this is the dynamic-light probe (N2); otherwise it is the CPU grid sample.
+        // DP specular: Blinn half-vector against the light direction, exponent
+        // 1 + r_shadow_glossexponent(32) * gloss.a, colored by gloss.rgb x the directed term
+        // (default.glsl MODE_LIGHTDIRECTION; no N.L gate — DP has none, the high exponent handles it).
         vec3 ldir = normalize((VIEW_MATRIX * vec4(grid_dir, 0.0)).xyz);
         float ndl = max(dot(nrm, ldir), 0.0);
-        // DP specular: Blinn half-vector against the BAKED light direction, exponent
-        // 1 + r_shadow_glossexponent(32) * gloss.a, colored by gloss.rgb x the directed grid term
-        // (default.glsl MODE_LIGHTDIRECTION; no N.L gate — DP has none, the high exponent handles it).
-        vec4 gloss_px = has_gloss ? texture(gloss_tex, UV) : vec4(0.0);
-        vec3 half_v = normalize(ldir + VIEW);
-        float spec = pow(max(dot(nrm, half_v), 0.0), 1.0 + 32.0 * gloss_px.a);
-        vec3 glow = has_glow ? texture(glow_tex, UV).rgb * glowmod : vec3(0.0);
+        float spec = pow(max(dot(nrm, normalize(ldir + VIEW)), 0.0), spec_pow);
+
         vec3 lit;
-        if (model_light_gamma > 0.5) {
+        vec3 light_albedo = vec3(0.0);   // what the engine's lights multiply; nothing unless set below
+        if (model_light_gamma > 1.5) {
+            // DarkPlaces, vid_sRGB 0 (shader_glsl.h, MODE_LIGHTGRID; gl_rmain.c R_UpdateCurrentTexture):
+            //   diffusetex = texel + pants * Color_Pants + shirt * Color_Shirt  [+ reflectmask * reflectcube]
+            //   color = diffusetex * Color_Diffuse * (ambientcolor + diffuse * lightcolor)
+            //         + glosstex.rgb * Color_Specular * specular * lightcolor + glowtex * Color_Glow
+            // with Color_Diffuse = colormod * 2, Color_Specular = 2 (both twos are in lightgrid_params.z),
+            // Color_Glow = glowmod, diffuse = sat(dot(N, L)), and - r_shadow_glossexact 1 -
+            //   specular = pow(sat(dot(reflect(L, N), -eye)), 1 + (32 * dpglossexponentmod * 0.25 - 1) * glosstex.a),
+            // Color_Specular also times dpglossintensitymod.
+            vec3 d_tex = skin_to_display(base.rgb) + shirt * skin_to_display(shirt_color) + pants * skin_to_display(pants_color);
+            if (has_reflect && has_reflect_cube) {
+                vec3 rdir = reflect(-VIEW, nrm);
+                vec3 rworld = normalize((INV_VIEW_MATRIX * vec4(rdir, 0.0)).xyz);
+                d_tex += texture(reflect_mask, UV).rgb * skin_to_display(texture(reflect_cube, vec3(rworld.x, -rworld.z, rworld.y)).rgb);
+            }
+            vec3 d_mod = skin_to_display(colormod) * entity_tint;
+            vec3 d_glow = has_glow ? texture(glow_tex, UV).rgb * skin_to_display(glowmod) : vec3(0.0);
+            vec3 res;
+            // A level without a light grid is drawn at full light (r_shadow.c R_CompleteLightPoint, the unlit-map case).
+            bool no_grid = lightgrid_params.w < 0.5 && grid_lit < 1.5;
+            if (model_light_gamma > 2.5 || grid_lit > 2.5 || no_grid) {
+                // EF_FULLBRIGHT / RF_FULLBRIGHT / r_fullbright: MODE_FLATCOLOR, Color_Ambient = colormod.
+                res = d_tex * d_mod + d_glow;
+            } else {
+                float e_pow = 1.0 + (32.0 * dp_gloss_exponent_mod * 0.25 - 1.0) * gloss_px.a;
+                float s1 = 0.0;
+                if (lightgrid_params.w > 0.5) {
+                    vec3 dq2 = texture(lightgrid_tex, vec3(lightgrid_tc.xy, clamp(lightgrid_tc.z, lightgrid_params.x, lightgrid_params.y)) + vec3(0.0, 0.0, 0.6666667)).rgb * 2.0 - 1.0;
+                    vec3 dw2 = vec3(dq2.x, dq2.z, -dq2.y);
+                    if (dot(dw2, dw2) > 1e-6) {
+                        vec3 l2 = normalize((VIEW_MATRIX * vec4(dw2, 0.0)).xyz);
+                        s1 = pow(clamp(dot(reflect(l2, nrm), -VIEW), 0.0, 1.0), e_pow);
+                    }
+                }
+                float s2 = pow(clamp(dot(reflect(ldir, nrm), -VIEW), 0.0, 1.0), e_pow);
+                // world_lightmap_scale: r_refdef.scene.lightmapintensity, which DarkPlaces multiplies by the
+                // value of light style 0 (1.03125 for the usual m) - it scales the grid light of a model
+                // exactly as it scales a wall's lightmap (render_lightmap_diffuse / _specular).
+                res = (d_tex * d_mod * (amb1 + grid_ambient + dif1 * ndl1 + grid_diffuse * ndl)
+                    + gloss_px.rgb * dp_gloss_intensity_mod * (dif1 * s1 + grid_diffuse * s2)) * world_lightmap_scale + d_glow;
+            }
+            res = clamp(res, vec3(0.0), vec3(1.0));
+            if (dp_framebuffer > 0.5) {
+                // The buffer holds display values: the result is written as it is, and a dynamic light adds
+                // diffusetex * colormod * light to it there, as DarkPlaces' light pass does. A full-bright
+                // entity takes no light (render_rtlight_disabled).
+                lit = res;
+                if (!(model_light_gamma > 2.5 || grid_lit > 2.5 || no_grid)) { light_albedo = d_tex * d_mod; }
+                v_shadowable = clamp(res - d_glow, vec3(0.0), vec3(1.0));
+            } else {
+                lit = skin_to_linear(res);
+            }
+        } else if (model_light_gamma > 0.5) {
             // Gamma-faithful (A): rebuild the authored gamma texels ((a*b)^(1/g) == a^(1/g)*b^(1/g), so the
             // tint factors survive re-encoding), run DP's multiply there, clamp to displayable range (DP's
             // framebuffer saturates — overbright clips to white, no bloom), then pre-decode so the Linear
@@ -232,16 +422,23 @@ void fragment() {
             vec3 g_tex = pow(max(tinted, vec3(0.0)), vec3(1.0 / 2.2));
             vec3 g_gloss = pow(max(gloss_px.rgb, vec3(0.0)), vec3(1.0 / 2.2));
             vec3 g_glow = pow(max(glow, vec3(0.0)), vec3(1.0 / 2.2));
-            vec3 res_g = g_tex * grid_ambient + g_tex * grid_diffuse * ndl
-                       + g_gloss * grid_diffuse * spec + g_glow;
+            vec3 res_g = g_tex * (amb1 + grid_ambient)
+                       + g_tex * (dif1 * ndl1 + grid_diffuse * ndl)
+                       + g_gloss * (dif1 * spc1 + grid_diffuse * spec) + g_glow;
             lit = pow(clamp(res_g, vec3(0.0), vec3(1.0)), vec3(2.2));
         } else {
             // Linear variant (r_model_light_gamma 0): same structure, straight multiply in linear space.
-            lit = tinted * grid_ambient + tinted * grid_diffuse * ndl
-                + gloss_px.rgb * grid_diffuse * spec + glow;
+            lit = tinted * (amb1 + grid_ambient)
+                + tinted * (dif1 * ndl1 + grid_diffuse * ndl)
+                + gloss_px.rgb * (dif1 * spc1 + grid_diffuse * spec) + glow;
         }
-        // EMISSION-only output: scene lights must not double-light the grid-lit surface.
-        ALBEDO = vec3(0.0);
+        // (N8) Rim: brightest where the surface turns away from the eye. Added AFTER the light terms so it
+        // survives a dark room - the entire point is that it is readable when the model is not.
+        lit += rim_color * pow(1.0 - max(dot(nrm, VIEW), 0.0), rim_power);
+
+        // EMISSION-only output: scene lights must not double-light the grid-lit surface. (In a legacy
+        // session on display values the dynamic lights are DarkPlaces' own additive pass: light_albedo.)
+        ALBEDO = light_albedo;
         ROUGHNESS = 1.0;
         METALLIC = 0.0;
         SPECULAR = 0.0;
@@ -251,7 +448,13 @@ void fragment() {
         ALBEDO = tinted;
 
         if (has_normal) {
-            NORMAL_MAP = texture(normal_tex, UV).rgb;
+            vec3 nmap = texture(normal_tex, UV).rgb;
+            if (norm_rg) {
+                // Reconstruct the encoded [0,1] blue so Godot's NORMAL_MAP decode sees a full vector.
+                vec2 xy = nmap.rg * 2.0 - 1.0;
+                nmap.b = sqrt(max(0.0, 1.0 - dot(xy, xy))) * 0.5 + 0.5;
+            }
+            NORMAL_MAP = nmap;
         }
 
         // Resolve roughness/metallic locally (avoid reading write-only builtins), then assign once.
@@ -283,8 +486,12 @@ void fragment() {
         ROUGHNESS = rough;
         METALLIC = metal;
 
+        // (N8) Rim light on the PBR fallback path too, so a map with no light grid still gets it.
+        vec3 rim_n = has_normal ? NORMAL : normalize(NORMAL);
+        vec3 rim = rim_color * pow(1.0 - max(dot(rim_n, VIEW), 0.0), rim_power);
+
         // Emission composes the additive cubemap reflection with the _glow map (DP adds both over the lit surface).
-        vec3 emis = reflect_add;
+        vec3 emis = reflect_add + rim;
         if (has_glow) {
             // glowmod: per-entity glow tint (DP render_glowmod); viewmodels/players use the pants color.
             emis += texture(glow_tex, UV).rgb * glowmod;
@@ -297,5 +504,48 @@ void fragment() {
     private static Shader? _shared;
 
     /// <summary>The shared <see cref="Shader"/> instance compiled from <see cref="Code"/>.</summary>
-    public static Shader Shader => _shared ??= new Shader { Code = Code };
+    private static readonly object _sharedGate = new();
+
+    /// <summary>
+    /// The shared <see cref="Shader"/> instance compiled from <see cref="Code"/>.
+    ///
+    /// <para>Locked, not <c>??=</c>. The menu warm resolves materials on a streamer worker, and a stock
+    /// player model reaches TryBuildSkinMaterial there — so this can be FIRST TOUCHED off the main thread
+    /// while a match touches it on the main thread over the same AssetSystem. Unguarded, two Shader objects
+    /// get compiled, half the skin materials bind each, Godot compiles a duplicate pipeline set that
+    /// GpuWarmPass's pre-warm misses, and one Shader leaks. The non-volatile field could also publish the
+    /// reference before the Code setter's effects were visible, yielding a material bound to an empty
+    /// shader and then cached permanently.</para>
+    /// </summary>
+    /// <summary>
+    /// The light() of a skin while the 3D buffer holds display values (appended when the shader is first made in
+    /// that state): DarkPlaces' light pass, shader_glsl.h MODE_LIGHTSOURCE - the light's colour times its
+    /// falloff times (ambient + diffuse * N.L), which the engine multiplies by ALBEDO (the texel times
+    /// colormod) and adds to the buffer - and the model shadows of r_shadows on the directional light.
+    /// Without it the engine's own diffuse model and its falloff window would light a model differently
+    /// from the wall beside it.
+    /// </summary>
+    public const string DarkPlacesLightCode = VortexArena.Formats.Lighting.DpLightModel.ShaderFunctions + @"
+global uniform float dp_usenormalmap;
+global uniform float dp_model_shadow;
+void light() {
+    if (!LIGHT_IS_DIRECTIONAL) {
+        vec3 scales = dp_light_scales(SPECULAR_AMOUNT);
+        if (dp_usenormalmap < 0.5) { scales = vec3(scales.x + scales.y, 0.0, 0.0); }
+        float ndotl = clamp(dot(normalize(NORMAL), normalize(LIGHT)), 0.0, 1.0);
+        DIFFUSE_LIGHT += LIGHT_COLOR * (dp_light_att(ATTENUATION) * (scales.x + scales.y * ndotl) * 0.31830989);
+    } else if (dp_model_shadow > 0.0) {
+        SPECULAR_LIGHT -= v_shadowable * (dp_model_shadow * (1.0 - clamp(ATTENUATION, 0.0, 1.0)));
+    }
+}
+";
+
+    public static Shader Shader
+    {
+        get
+        {
+            lock (_sharedGate)
+                return _shared ??= new Shader { Code = VortexArena.Game.Client.DisplayFramebuffer.Active ? Code + DarkPlacesLightCode : Code };
+        }
+    }
 }

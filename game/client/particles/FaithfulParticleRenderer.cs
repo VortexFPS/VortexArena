@@ -58,25 +58,54 @@ public sealed partial class FaithfulParticleRenderer : Node3D
 
     private sealed class Batch
     {
-        public MultiMeshInstance3D Node = null!;
-        public MultiMesh Mesh = null!;
+        // One MultiMesh per capacity tier (TierCaps), all drawn by the same material from the same place; only
+        // the smallest tier that holds this frame's instances is shown and uploaded. See TierCaps.
+        public MultiMeshInstance3D[] Nodes = Array.Empty<MultiMeshInstance3D>();
+        public Rid[] Meshes = Array.Empty<Rid>();
+        public string Name = "";
         public ShaderMaterial Material = null!;
         public float[] Buffer = Array.Empty<float>();
         public int Count;
+        // What the engine was last told, so that a frame that changes neither makes no call for it.
+        public int ShownTier = -1, ShownCount = -1;
         // Scratch indices into the pool for this batch (filled each Sync, sorted, then packed).
-        public readonly List<int> Indices = new();
-        // (§11 R6) Capacity-decay bookkeeping: the upload is always the FULL capacity buffer (the
-        // MultimeshSetBuffer contract), so capacity must track the RECENT peak, not the all-session peak.
-        public int PeakSinceCheck;
-        public float NextDecayAt;
+        public int[] Indices = new int[256];
+        public int IndexCount;
+
+        public void Add(int i)
+        {
+            if (IndexCount == Indices.Length) Array.Resize(ref Indices, Indices.Length * 2);
+            Indices[IndexCount++] = i;
+        }
     }
 
-    // (§11 R6) Batch capacity policy: pre-size so a typical first burst never grows mid-burst, grow in
-    // power-of-two steps (one realloc per doubling instead of one per new highwater), and every
-    // DecaySeconds shrink back toward the recent peak so the steady-state per-frame upload (capacity ×
-    // 80 B) tracks actual usage after a heavy firefight instead of staying at the session maximum.
-    private const int InitialInstances = 512;
-    private const float DecaySeconds = 10f;
+    // (hitch fix 2026-08-03) Fixed instance capacity — see the note in the pack loop. Sized to cover a
+    // heavy firefight in one allocation so MultiMesh.InstanceCount is never written after creation (that
+    // write is a GPU buffer realloc, and a render-thread rendezvous once thread_model=Separate is on).
+    // 8192 is 2x the largest capacity the old grow path was observed reaching (4096) on stormkeep.
+    private const int MaxInstances = 8192;
+
+    // (2026-10-08) The instance buffer of a MultiMesh can only be replaced whole (MultimeshSetBuffer takes
+    // InstanceCount x stride floats), so with one MultiMesh of 8,192 instances every frame with a single live
+    // particle copied 640 KB to the engine, which copied it to the render thread, which sent it to the GPU:
+    // most of what a frame of particles cost. Each batch therefore keeps one MultiMesh per capacity below, made
+    // once and never resized (the 2026-08-03 rule stands), and a frame uploads to the smallest that holds it -
+    // 10 KB for a hundred particles. The instances, their order, the material and the node's place and bounds
+    // are the same whichever tier draws them, so the picture is the same.
+    private static readonly int[] TierCaps = { 128, 512, 2048, MaxInstances };
+
+    // sRGB byte / 256 -> linear, exactly SrgbToLinear(b * (1f / 256f)) for each of the 256 inputs.
+    private static readonly float[] s_srgbByteToLinear = BuildSrgbTable();
+
+    private static float[] BuildSrgbTable()
+    {
+        float[] t = new float[256];
+        for (int i = 0; i < 256; i++) t[i] = SrgbToLinear(i * (1f / 256f));
+        return t;
+    }
+
+    // DP texnum (a byte) -> shader slot; 0 for a cell the atlas does not hold (what the dictionary miss gave).
+    private readonly int[] _slotTable = new int[256];
 
     private Batch? _premul;   // DP GL_ONE / GL_ONE_MINUS_SRC_ALPHA — alpha AND additive particles
     private Batch? _invmod;   // DP GL_ZERO / GL_ONE_MINUS_SRC_COLOR — dst·(1−src) via blend_mul
@@ -94,16 +123,43 @@ public sealed partial class FaithfulParticleRenderer : Node3D
     // Cached depth-sort state — the comparator reads these instead of capturing a closure, so Sync
     // allocates nothing per frame. Key: squared distance of the particle's SortOrg (the EFFECT center)
     // from the view origin, farthest first; ties by pool index ascending (DP queue-insertion order).
-    private Particle[] _sortPool = Array.Empty<Particle>();
-    private NVec3 _sortVo;
-    private Comparison<int>? _depthCmp;
+    // (hitch fix 2026-08-03) Depth sort WITHOUT a comparison delegate. The old shape —
+    // List<int>.Sort(CompareDepthFarthestFirst) — recomputed BOTH particles' view distances on every one of
+    // the ~n·log n comparisons, each a random ~100-byte-stride struct access (a cache miss), through a
+    // delegate call. At a burst-filled pool that is over a million delegate comparisons and two million
+    // distance computes in one frame: measured as the residual 400-840 ms particles.cpu freezes on stormkeep
+    // AFTER the sim's trace/content budgets landed (watchdog 3656/3664 samples in particles.cpu with both
+    // budgets capped). Now each particle's distance is computed ONCE into a sortable ulong key —
+    //   [ ~bits(distSq) : 32 ][ pool index : 32 ]
+    // — and Array.Sort(keys, indices) runs the tight primitive-key introsort. distSq is non-negative, and
+    // IEEE bit patterns of non-negative floats are order-isomorphic to their values, so ~bits gives
+    // ascending = FARTHEST FIRST; the embedded pool index makes equal distances resolve in pool order
+    // (spawn/block order within a burst) exactly like the old explicit tie-break, with no stability
+    // requirement on the sort itself.
+    private ulong[] _sortKeys = Array.Empty<ulong>();
+    private int[] _sortIdx = Array.Empty<int>();
 
-    private int CompareDepthFarthestFirst(int ia, int ib)
+    /// <summary>Sort a cull stream's indices farthest-first (ties in pool order) via the key arrays.</summary>
+    private void SortDepth(int[] indices, int n, Particle[] pool, NVec3 viewOrigin)
     {
-        NVec3 da = _sortPool[ia].SortOrg - _sortVo, db = _sortPool[ib].SortOrg - _sortVo;
-        float fa = NVec3.Dot(da, da), fb = NVec3.Dot(db, db);
-        int c = fb.CompareTo(fa);                 // farthest first
-        return c != 0 ? c : ia.CompareTo(ib);     // tie: pool order (spawn/block order within a burst)
+        if (n <= 1) return;
+        if (_sortKeys.Length < n)
+        {
+            int cap = System.Numerics.BitOperations.RoundUpToPowerOf2((uint)n) is var c && c > 0 ? (int)c : n;
+            _sortKeys = new ulong[cap];
+            _sortIdx = new int[cap];
+        }
+        for (int k = 0; k < n; k++)
+        {
+            int i = indices[k];
+            NVec3 d = pool[i].SortOrg - viewOrigin;
+            uint bits = System.BitConverter.SingleToUInt32Bits(NVec3.Dot(d, d));
+            _sortKeys[k] = ((ulong)~bits << 32) | (uint)i;
+            _sortIdx[k] = i;
+        }
+        Array.Sort(_sortKeys, _sortIdx, 0, n);
+        for (int k = 0; k < n; k++)
+            indices[k] = _sortIdx[k];
     }
 
     public override void _Ready()
@@ -136,6 +192,7 @@ public sealed partial class FaithfulParticleRenderer : Node3D
     {
         _built = false;
         _slotOf.Clear();
+        Array.Clear(_slotTable);
         _atlasTex = null;
         _cellRects = Array.Empty<Vector4>();
         if (font is null || !font.Loaded)
@@ -196,6 +253,7 @@ public sealed partial class FaithfulParticleRenderer : Node3D
             float dv = (h - 1f) / atlasH;
             _cellRects[slot] = new Vector4(u0, v0, du, dv);
             _slotOf[index] = slot;
+            if ((uint)index < 256u) _slotTable[index] = slot;
         }
 
         _atlasTex = ImageTexture.CreateFromImage(atlas);
@@ -239,6 +297,7 @@ public sealed partial class FaithfulParticleRenderer : Node3D
                 float du = uv.Size.X - 1f / aw;
                 float dv = uv.Size.Y - 1f / ah;
                 _slotOf[i] = rects.Count;
+                if ((uint)i < 256u) _slotTable[i] = rects.Count;
                 rects.Add(new Vector4(u0, v0, du, dv));
             }
         if (rects.Count == 0)
@@ -318,7 +377,7 @@ public sealed partial class FaithfulParticleRenderer : Node3D
 
             list.Add(new MultiMeshInstance3D
             {
-                Name = "warm_" + b.Node.Name,
+                Name = "warm_fp_" + b.Name,
                 Multimesh = mm,
                 MaterialOverride = b.Material,
                 CastShadow = GeometryInstance3D.ShadowCastingSetting.Off,
@@ -335,18 +394,6 @@ public sealed partial class FaithfulParticleRenderer : Node3D
         // billboards (and oriented sparks) still draw.
         var quad = new QuadMesh { Size = new Vector2(1f, 1f) };
 
-        var mm = new MultiMesh
-        {
-            TransformFormat = MultiMesh.TransformFormatEnum.Transform3D,
-            UseColors = true,
-            UseCustomData = true,
-            Mesh = quad,
-            // (§11 R6) Pre-size so the GPU buffer exists before the first burst (no mid-burst realloc) —
-            // VisibleInstanceCount 0 keeps the uninitialized instances from drawing until the first Sync.
-            InstanceCount = InitialInstances,
-            VisibleInstanceCount = 0,
-        };
-
         var mat = new ShaderMaterial { Shader = ParticleShader(invmod) };
         if (invmod)
             // Multiplicative darkening composites over the premul stream (DP interleaves them in one
@@ -354,21 +401,47 @@ public sealed partial class FaithfulParticleRenderer : Node3D
             // what's under them).
             mat.RenderPriority = 1;
 
-        var node = new MultiMeshInstance3D
+        var nodes = new MultiMeshInstance3D[TierCaps.Length];
+        var meshes = new Rid[TierCaps.Length];
+        for (int tier = 0; tier < TierCaps.Length; tier++)
         {
-            Name = "fp_" + name,
-            Multimesh = mm,
-            MaterialOverride = mat,
-            // Particles are emissive sprites: never cast/receive shadows, never affected by GI.
-            CastShadow = GeometryInstance3D.ShadowCastingSetting.Off,
-            GIMode = GeometryInstance3D.GIModeEnum.Disabled,
-            // A generous custom AABB so the renderer doesn't cull the whole batch when instances are far
-            // from the node origin (we never recompute a tight AABB per frame).
-            CustomAabb = new Aabb(new Vector3(-1e6f, -1e6f, -1e6f), new Vector3(2e6f, 2e6f, 2e6f)),
-        };
-        AddChild(node);
+            var mm = new MultiMesh
+            {
+                TransformFormat = MultiMesh.TransformFormatEnum.Transform3D,
+                UseColors = true,
+                UseCustomData = true,
+                Mesh = quad,
+                // Pre-size so the GPU buffer exists before the first burst and is NEVER resized afterwards —
+                // VisibleInstanceCount 0 keeps the uninitialized instances from drawing until the first Sync.
+                InstanceCount = TierCaps[tier],
+                VisibleInstanceCount = 0,
+            };
+            var node = new MultiMeshInstance3D
+            {
+                // The largest tier keeps the name the single MultiMesh had.
+                Name = tier == TierCaps.Length - 1 ? "fp_" + name : "fp_" + name + "_" + TierCaps[tier],
+                Multimesh = mm,
+                MaterialOverride = mat,
+                // Particles are emissive sprites: never cast/receive shadows, never affected by GI.
+                CastShadow = GeometryInstance3D.ShadowCastingSetting.Off,
+                GIMode = GeometryInstance3D.GIModeEnum.Disabled,
+                // A generous custom AABB so the renderer doesn't cull the whole batch when instances are far
+                // from the node origin (we never recompute a tight AABB per frame).
+                CustomAabb = new Aabb(new Vector3(-1e6f, -1e6f, -1e6f), new Vector3(2e6f, 2e6f, 2e6f)),
+                Visible = false,
+            };
+            AddChild(node);
+            nodes[tier] = node;
+            meshes[tier] = mm.GetRid();
+        }
 
-        return new Batch { Node = node, Mesh = mm, Material = mat };
+        // One CPU buffer for all tiers, sized once for the largest — the pack loop never reallocates it, and a
+        // frame hands the engine only the stretch its tier holds.
+        return new Batch
+        {
+            Nodes = nodes, Meshes = meshes, Name = name, Material = mat,
+            Buffer = new float[MaxInstances * FloatsPerInstance],
+        };
     }
 
     /// <summary>
@@ -399,7 +472,11 @@ public sealed partial class FaithfulParticleRenderer : Node3D
                 // Depth TEST on (walls occlude), depth WRITE off for transparency (matches the growth
                 // shader, EffectSystem.cs:1455-1458). Unshaded emissive sprites, two-sided.
                 "render_mode " + blendMode + ", unshaded, cull_disabled, shadows_disabled, depth_draw_opaque;\n" +
-                "uniform sampler2D albedo_tex : source_color, filter_linear;\n" +
+                // A legacy session on display values (DisplayFramebuffer) composes the stored texel and the
+                // stored colour, as DarkPlaces does; otherwise the atlas is decoded to linear light.
+                (DisplayFramebuffer.Active
+                    ? "uniform sampler2D albedo_tex : filter_linear;\n"
+                    : "uniform sampler2D albedo_tex : source_color, filter_linear;\n") +
                 "uniform vec4 cell_rects[256];\n" +   // slot -> (u0, v0, du, dv); covers 0-95 + 200-205
                 "uniform int cell_count = 0;\n" +
                 "varying flat int v_slot;\n" +
@@ -445,33 +522,66 @@ public sealed partial class FaithfulParticleRenderer : Node3D
     /// DP's premultiplied vertex colors. <paramref name="viewOrigin"/>/<paramref name="viewForward"/> are
     /// QUAKE space; <paramref name="time"/> is the SIM clock (drives draw-time spin + the delayed gate).
     /// </summary>
-    public void Sync(Particle[] pool, int highWater, NVec3 viewOrigin, NVec3 viewForward, float time)
+    public void Sync(Particle[] pool, int highWater, NVec3 viewOrigin, NVec3 viewForward, float time,
+        ReadOnlySpan<ParticleView> extraViews = default)
+    {
+        Pack(pool, highWater, viewOrigin, viewForward, time, ReadSyncSettings(), extraViews);
+        Upload();
+    }
+
+    /// <summary>What one <see cref="Pack"/> reads from outside the pool: the draw cvars and the colour space.</summary>
+    public readonly struct SyncSettings
+    {
+        public readonly float SizeScale, AlphaScale, NearMin, NearMax, DrawDistance;
+        public readonly bool Display;
+
+        public SyncSettings(float sizeScale, float alphaScale, float nearMin, float nearMax, float drawDistance, bool display)
+        {
+            SizeScale = sizeScale; AlphaScale = alphaScale; NearMin = nearMin; NearMax = nearMax; DrawDistance = drawDistance; Display = display;
+        }
+    }
+
+    /// <summary>Reads the cvars a pack needs. Main thread (the cvar store's owner).</summary>
+    public SyncSettings ReadSyncSettings() => new(
+        ReadCvar(ParticleCvars.Size, 1f), ReadCvar(ParticleCvars.Alpha, 1f),
+        ReadCvar(ParticleCvars.NearClipMin, 4f), ReadCvar(ParticleCvars.NearClipMax, 4f),
+        ReadCvar(ParticleCvars.DrawDistance, 2000f), DisplayFramebuffer.Active);
+
+    /// <summary>
+    /// The first half of <see cref="Sync"/>: cull, sort and write the instances into this renderer's own
+    /// buffers. It calls nothing in the engine and reads only its arguments and what <see cref="BuildAtlas"/>
+    /// set up, so the particle worker runs it (FaithfulParticleBackend); <see cref="Upload"/> then hands the
+    /// result to the engine on the main thread. One Pack at a time, and no Upload during one.
+    /// </summary>
+    public void Pack(Particle[] pool, int highWater, NVec3 viewOrigin, NVec3 viewForward, float time,
+        in SyncSettings settings, ReadOnlySpan<ParticleView> extraViews = default)
     {
         Batch? premul = _premul, invmod = _invmod;
-        if (!_built || premul is null || invmod is null || pool is null || highWater <= 0)
+        if (premul is null || invmod is null) return;
+        if (!_built || pool is null || highWater <= 0)
         {
-            ClearBatch(premul);
-            ClearBatch(invmod);
+            premul.Count = 0;
+            invmod.Count = 0;
             return;
         }
 
         // cl_particles_size scales every particle's drawn size (cl_particles.c:2732).
-        float sizeScale = ReadCvar(ParticleCvars.Size, 1f);
+        float sizeScale = settings.SizeScale;
         if (sizeScale <= 0f) sizeScale = 1f;
-        float alphaScale = MathF.Max(0f, ReadCvar(ParticleCvars.Alpha, 1f));
+        float alphaScale = MathF.Max(0f, settings.AlphaScale);
 
         // Near-clip band + size-scaled drawdistance (cl_particles.c:2655-2656, 3158).
-        float nearMin = ReadCvar(ParticleCvars.NearClipMin, 4f);
-        float nearMax = ReadCvar(ParticleCvars.NearClipMax, 4f);
-        float drawDist = ReadCvar(ParticleCvars.DrawDistance, 2000f);
+        float nearMin = settings.NearMin;
+        float nearMax = settings.NearMax;
+        float drawDist = settings.DrawDistance;
         float drawDistSq = drawDist > 0f ? drawDist * drawDist : 0f;   // 0 keeps "disabled" semantics
         NVec3 fwd = Normalize(viewForward);
         float planeStart = NVec3.Dot(viewOrigin, fwd) + nearMin;       // minparticledist_start
         float planeEnd = NVec3.Dot(viewOrigin, fwd) + nearMax;         // minparticledist_end
         bool doFade = planeStart < planeEnd;
 
-        premul.Indices.Clear();
-        invmod.Indices.Clear();
+        premul.IndexCount = 0;
+        invmod.IndexCount = 0;
 
         // 1) Cull + bucket by blend state (DP groups INVMOD apart from the shared premultiplied stream).
         for (int i = 0; i < highWater; i++)
@@ -486,84 +596,82 @@ public sealed partial class FaithfulParticleRenderer : Node3D
             if (p.Orientation == ParticleOrientation.Beam)
                 continue;
 
-            float along = NVec3.Dot(p.Org, fwd);
-            if (along < planeStart)             // hard near cull (:3158, dot(org,fwd) >= start)
+            float scaledSize = MathF.Max(p.Size * sizeScale, 0.0001f);
+            if (!ParticleGeometry.IsVisible(p.Org, scaledSize, viewOrigin, fwd, planeStart, drawDistSq,
+                    extraViews, nearMin))
                 continue;
-            if (drawDistSq > 0f)
-            {
-                // DP: VectorDistance2(org, vieworg) < drawdist² · size² — big sprites stay visible farther.
-                NVec3 d = p.Org - viewOrigin;
-                float size = MathF.Max(p.Size * sizeScale, 0.0001f);
-                if (NVec3.Dot(d, d) >= drawDistSq * size * size)
-                    continue;
-            }
 
             if (p.BlendMode == ParticleBlend.InvMod)
-                invmod.Indices.Add(i);
+                invmod.Add(i);
             else
-                premul.Indices.Add(i);
+                premul.Add(i);
         }
 
         // 2) Sort both streams the way DP's transparent queue does: farthest SortOrg (the effect center)
         //    first, ties in pool order — a burst composites in its spawn/block order.
-        _sortPool = pool;
-        _sortVo = viewOrigin;
-        _depthCmp ??= CompareDepthFarthestFirst;
-        if (premul.Indices.Count > 1) premul.Indices.Sort(_depthCmp);
-        if (invmod.Indices.Count > 1) invmod.Indices.Sort(_depthCmp);
+        SortDepth(premul.Indices, premul.IndexCount, pool, viewOrigin);
+        SortDepth(invmod.Indices, invmod.IndexCount, pool, viewOrigin);
 
-        // 3) Pack + upload.
-        PackAndUpload(premul, pool, sizeScale, alphaScale, fwd, time, planeStart, planeEnd, doFade, invmod: false);
-        PackAndUpload(invmod, pool, sizeScale, alphaScale, fwd, time, planeStart, planeEnd, doFade, invmod: true);
+        // 3) Pack.
+        PackBatch(premul, pool, sizeScale, alphaScale, viewOrigin, fwd, time, planeStart, planeEnd, drawDistSq,
+            nearMin, nearMax, extraViews, doFade, invmod: false, settings.Display);
+        PackBatch(invmod, pool, sizeScale, alphaScale, viewOrigin, fwd, time, planeStart, planeEnd, drawDistSq,
+            nearMin, nearMax, extraViews, doFade, invmod: true, settings.Display);
     }
 
-    private void PackAndUpload(Batch b, Particle[] pool, float sizeScale, float alphaScale, NVec3 viewFwd,
-        float time, float planeStart, float planeEnd, bool doFade, bool invmod)
+    /// <summary>The second half of <see cref="Sync"/>: shows what the last <see cref="Pack"/> wrote. Main thread.</summary>
+    public void Upload()
     {
-        int n = b.Indices.Count;
+        UploadBatch(_premul);
+        UploadBatch(_invmod);
+    }
+
+    private void PackBatch(Batch b, Particle[] pool, float sizeScale, float alphaScale, NVec3 viewOrigin, NVec3 viewFwd,
+        float time, float planeStart, float planeEnd, float drawDistSq, float nearMin, float nearMax,
+        ReadOnlySpan<ParticleView> extraViews, bool doFade, bool invmod, bool display)
+    {
+        int n = b.IndexCount;
         if (n == 0)
         {
-            ClearBatch(b);
+            b.Count = 0;
             return;
         }
 
         // Reuse the buffer; InstanceCount tracks the buffer capacity and VisibleInstanceCount limits
         // what's drawn, so the per-frame path allocates NOTHING (only a native marshal copy in the upload).
-        // Capacity grows in power-of-two steps and decays toward the recent peak (§11 R6, fields above).
-        int need = n * FloatsPerInstance;
-        if (b.Buffer.Length < need)
+        // (hitch fix 2026-08-03) CAPACITY IS FIXED. Writing MultiMesh.InstanceCount frees and re-creates the
+        // GPU instance buffer, and under the separate render thread that realloc has to rendezvous with the
+        // render thread — measured as 678-836 ms stalls MID-MATCH on stormkeep, watchdog 6869/6973 samples in
+        // particles.cpu, with the frame's own events reading "fp_premul capacity -> 2048 (GPU realloc);
+        // -> 4096 (GPU realloc)". The old grow-then-decay policy made that permanent rather than one-off: a
+        // firefight grew the buffer, DecaySeconds later it shrank back, and the next firefight paid again.
+        // Now the buffer is sized once at MaxInstances and never resized; VisibleInstanceCount (set by the
+        // caller) is what limits drawing, which is the cheap per-frame knob the MultiMesh contract intends.
+        // Cost is memory, and it is small: MaxInstances x 20 floats x 4 B ~= 0.65 MB per batch.
+        // Overflow beyond MaxInstances is CLAMPED rather than reallocated - dropping part of one
+        // extreme burst is invisible next to an 800 ms freeze, and the sim's own pool ceiling bounds n.
+        // (2026-08-03) The clamp keeps the NEAREST MaxInstances: the stream is sorted farthest-first, so
+        // taking the FIRST n kept the far particles and dropped the ones in the player's face. Packing the
+        // TAIL window keeps the near subset, still in farthest-first order within itself (correct
+        // transparent compositing).
+        int first = 0;
+        if (n > MaxInstances)
         {
-            int cap = Math.Max(InitialInstances, (int)System.Numerics.BitOperations.RoundUpToPowerOf2((uint)n));
-            b.Buffer = new float[cap * FloatsPerInstance];
-            b.Mesh.InstanceCount = cap;
-            VortexArena.Common.Diagnostics.Prof.Event($"particles: {b.Node.Name} capacity -> {cap} (GPU realloc)");
-        }
-        b.PeakSinceCheck = Math.Max(b.PeakSinceCheck, n);
-        if (time + DecaySeconds < b.NextDecayAt)
-            b.NextDecayAt = time + DecaySeconds;   // sim clock went backwards (map change) — re-arm
-        if (time >= b.NextDecayAt)
-        {
-            int capInst = b.Buffer.Length / FloatsPerInstance;
-            int target = Math.Max(InitialInstances,
-                (int)System.Numerics.BitOperations.RoundUpToPowerOf2((uint)Math.Max(1, b.PeakSinceCheck)));
-            if (target < capInst)
-            {
-                // One quiet realloc back to the recent peak's tier; PeakSinceCheck ≥ n, so target fits n.
-                b.Buffer = new float[target * FloatsPerInstance];
-                b.Mesh.InstanceCount = target;
-                VortexArena.Common.Diagnostics.Prof.Event($"particles: {b.Node.Name} capacity decay -> {target}");
-            }
-            b.PeakSinceCheck = 0;
-            b.NextDecayAt = time + DecaySeconds;
+            first = n - MaxInstances;
+            n = MaxInstances;
         }
         float[] buf = b.Buffer;
+        int[] indices = b.Indices;
+        int[] slotTable = _slotTable;
+        float[] toLinear = s_srgbByteToLinear;
+        // (display: a session on display values takes the bytes as they are - DisplayFramebuffer.)
 
         for (int k = 0; k < n; k++)
         {
-            ref Particle p = ref pool[b.Indices[k]];
+            ref Particle p = ref pool[indices[first + k]];
             int o = k * FloatsPerInstance;
 
-            int slot = _slotOf.TryGetValue(p.TexNum, out int s) ? s : 0;
+            int slot = slotTable[p.TexNum];
             // Draw-time spin (cl_particles.c:2740): angle + spin·(time − delayedspawn), degrees → radians.
             float angle = (p.Angle + p.Spin * (time - p.DelayedSpawn)) * (MathF.PI / 180f);
 
@@ -574,14 +682,15 @@ public sealed partial class FaithfulParticleRenderer : Node3D
             float alphaNorm = p.Alpha * alphaScale * (1f / 256f);
             if (doFade)
             {
-                float along = NVec3.Dot(p.Org, viewFwd);
-                alphaNorm *= MathF.Min(1f, (along - planeStart) / (planeEnd - planeStart));
+                float scaledSize = MathF.Max(p.Size * sizeScale, 0.0001f);
+                alphaNorm *= ParticleGeometry.NearFade(p.Org, scaledSize, viewOrigin, viewFwd, planeStart, planeEnd,
+                    drawDistSq, extraViews, nearMin, nearMax);
             }
             if (alphaNorm > 1f) alphaNorm = 1f;
 
-            float lr = SrgbToLinear(p.ColorR * (1f / 256f));
-            float lg = SrgbToLinear(p.ColorG * (1f / 256f));
-            float lb = SrgbToLinear(p.ColorB * (1f / 256f));
+            float lr = display ? p.ColorR * (1f / 256f) : toLinear[p.ColorR];
+            float lg = display ? p.ColorG * (1f / 256f) : toLinear[p.ColorG];
+            float lb = display ? p.ColorB * (1f / 256f) : toLinear[p.ColorB];
 
             // Premultiply (DP :2683 ADD, :2727 ALPHA, :2680 INVMOD). Additive carries vertex alpha 0 so
             // the premultiplied blend leaves the destination intact (pure add); invmod's COLOR is the
@@ -598,29 +707,32 @@ public sealed partial class FaithfulParticleRenderer : Node3D
 
             if (p.Orientation == ParticleOrientation.Spark)
             {
-                // Velocity-stretched spark (cl_particles.c:2812-2825): half-length along the CURRENT
-                // velocity = max(stretch · 0.04 · |vel|, size · 0.5); cross HALF-width = size —
-                // R_CalcBeam_Vertex3f places corners at org ± size·right (gl_rmain.c:6269-6280), so the
-                // full width is 2·size, same ± convention as DP's billboard corners. Build the basis
-                // CPU-side so the shader draws it verbatim (sparkFlag = 1). The quad is 1x1 centered, so
-                // the X axis becomes the full width and Y the full length.
-                float size = p.Size * sizeScale;
-                float speed = p.Vel.Length();
-                float stretch = p.Stretch > 0f ? p.Stretch : 1f;
-                float halfLen = MathF.Max(stretch * 0.04f * speed, size * 0.5f);
-                float width = MathF.Max(size * 2f, 0.001f);
-
-                Vector3 gvel = speed > 1e-4f ? Coords.ToGodot(p.Vel).Normalized() : Vector3.Up;
-                Vector3 gfwd = Coords.ToGodot(viewFwd);
-                Vector3 widthAxis = gvel.Cross(gfwd);
-                if (widthAxis.LengthSquared() < 1e-6f)
-                    widthAxis = gvel.Cross(Vector3.Right);
-                widthAxis = widthAxis.Normalized();
-                Vector3 faceAxis = widthAxis.Cross(gvel).Normalized();
-
-                Vector3 xAxis = widthAxis * width;          // full width across the streak
-                Vector3 yAxis = gvel * (halfLen * 2f);      // full length along velocity
-                Vector3 zAxis = faceAxis;                   // unit normal (no scale needed)
+                // Velocity-stretched spark (cl_particles.c:2817-2825 + R_CalcBeam_Vertex3f): half-length
+                // along the CURRENT velocity = max(stretch · 0.04 · |vel|, size · 0.5); half-width = size,
+                // across the streak and across the line from the spark to the EYE (not the camera's forward
+                // axis: that made a spark away from the screen centre thinner, and one flying along the view
+                // direction vanish). The maths is ParticleGeometry.SparkAxes, held to DarkPlaces by
+                // ParticleDarkPlacesTests. The shader draws the basis verbatim (sparkFlag = 1).
+                //
+                // The texture runs ALONG the streak: DarkPlaces gives the tail (org − along) the cell's
+                // left edge s1 and the head s2, with t across (:2826-2829) — so the 1x1 quad's X (its U
+                // axis) carries the full length, tail to head, and its Y the full width, with the top row
+                // (V = 0, t1) on the −across side. Cell 41 (the bar the laser/electro sparks use) is drawn
+                // lengthwise; with the axes the other way round it lay across the streak.
+                Vector3 xAxis, yAxis, zAxis;
+                NVec3 sparkEye = ParticleGeometry.NearestViewOrigin(p.Org, viewOrigin, extraViews);
+                if (ParticleGeometry.SparkAxes(p.Org, p.Vel, p.Size * sizeScale, p.Stretch, sparkEye,
+                        out NVec3 along, out NVec3 across))
+                {
+                    xAxis = Coords.ToGodot(along) * 2f;
+                    yAxis = Coords.ToGodot(across) * -2f;
+                    zAxis = xAxis.Cross(yAxis).Normalized();
+                }
+                else
+                {
+                    xAxis = yAxis = Vector3.Zero;               // no velocity / end-on: nothing to draw
+                    zAxis = Vector3.Back;
+                }
                 WriteTransform(buf, o, xAxis, yAxis, zAxis, gpos);
                 WriteColor(buf, o, col);
                 WriteCustom(buf, o, slot, angle, sparkFlag: 1f);
@@ -657,23 +769,50 @@ public sealed partial class FaithfulParticleRenderer : Node3D
             }
         }
 
-        b.Mesh.VisibleInstanceCount = n;       // draw only the n filled instances (buffer may be larger)
         b.Count = n;
+    }
 
-        // One upload of the reused buffer (length == InstanceCount*stride, the contract MultimeshSetBuffer
-        // requires). No managed allocation here — only the native marshal copy.
-        RenderingServer.MultimeshSetBuffer(b.Mesh.GetRid(), buf);
-        b.Node.Visible = true;
+    private void UploadBatch(Batch? b)
+    {
+        if (b is null) return;
+        int n = b.Count;
+        if (n == 0)
+        {
+            ClearBatch(b);
+            return;
+        }
+        float[] buf = b.Buffer;
+
+        // The smallest tier that holds the n instances draws them; the one that drew the last frame's is hidden.
+        int tier = 0;
+        while (TierCaps[tier] < n) tier++;
+        if (tier != b.ShownTier)
+        {
+            if (b.ShownTier >= 0) b.Nodes[b.ShownTier].Visible = false;
+            b.Nodes[tier].Visible = true;
+            b.ShownTier = tier;
+            b.ShownCount = -1;
+        }
+        if (n != b.ShownCount)
+        {
+            RenderingServer.MultimeshSetVisibleInstances(b.Meshes[tier], n);   // draw only the n filled instances
+            b.ShownCount = n;
+        }
+
+        // One upload of the reused buffer's first InstanceCount*stride floats (the length MultimeshSetBuffer
+        // requires of this tier). No managed allocation here — only the native marshal copy.
+        long began = VortexArena.Game.Legacy.LegacyPerfLog.Stamp();
+        RenderingServer.MultimeshSetBuffer(b.Meshes[tier], new ReadOnlySpan<float>(buf, 0, TierCaps[tier] * FloatsPerInstance));
+        VortexArena.Game.Legacy.LegacyPerfLog.Extra(VortexArena.Game.Legacy.LegacyPerfLog.XParticleUpload, began);
     }
 
     private static void ClearBatch(Batch? b)
     {
         if (b is null) return;
-        b.Count = 0;
-        if (b.Mesh is not null)
-            b.Mesh.VisibleInstanceCount = 0;
-        if (b.Node is not null)
-            b.Node.Visible = false;
+        if (b.ShownTier < 0) return;
+        b.Nodes[b.ShownTier].Visible = false;
+        b.ShownTier = -1;
+        b.ShownCount = -1;
     }
 
     // --- MultiMesh buffer writers (row-major Transform3D: 3 rows of [basisRow.x, .y, .z, origin]) -----

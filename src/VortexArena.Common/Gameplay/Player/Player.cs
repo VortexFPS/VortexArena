@@ -74,6 +74,7 @@ public sealed class Player : Entity
     /// <see cref="SpawnSystem"/>. 0 at construction (player has never spawned).
     /// </summary>
     public float SpawnTime;
+    public bool SpawnParity; // toggles on every spawn, including a live-to-live map reset
 
     /// <summary>
     /// QC <c>STAT(WEAPONS, this)</c> — the owned-weapon set (a WEPSET bitfield in QC). Modeled here as a set
@@ -122,13 +123,47 @@ public sealed class Player : Entity
     /// </summary>
     public float BotAimSkill;
 
+    // ---- the remaining READSKILL per-bot modifier columns (server/bot/default/bot.qc:264-290) ----
+    // All default 0, which is the population mean of the shipped bots.txt — so an unset column leaves the
+    // AVERAGE bot faithful and only loses the spread. Filled by BotPopulation's bots.txt parse.
+
+    /// <summary>QC <c>.havocbot_keyboardskill</c> (bot.qc:275, column 6): shifts the keyboard-quantisation clock.</summary>
+    public float BotKeyboardSkill;
+
+    /// <summary>QC <c>.bot_dodgeskill</c> (bot.qc:277, column 8): scales dodge strength and the evade standoff.</summary>
+    public float BotDodgeSkill;
+
+    /// <summary>QC <c>.bot_pingskill</c> (bot.qc:279, column 9): shifts the simulated ping / reflex delay.</summary>
+    public float BotPingSkill;
+
+    /// <summary>QC <c>.bot_weaponskill</c> (bot.qc:281, column 10): shifts the weapon-combo threshold.</summary>
+    public float BotWeaponSkill;
+
+    /// <summary>
+    /// QC <c>.bot_rangepreference</c> (bot.qc:283, column 12): a power-of-two scale on the measured enemy
+    /// distance in weapon selection (havocbot.qc:1565), so a "sniper" bot reaches its long-range gun sooner
+    /// and a "spammer" stays on close-range weapons further out.
+    /// </summary>
+    public float BotRangePreference;
+
+    /// <summary>QC <c>.bot_offsetskill</c> (bot.qc:286, column 14): scales the injected aim error.</summary>
+    public float BotOffsetSkill;
+
+    /// <summary>QC <c>.bot_mouseskill</c> (bot.qc:287, column 15): scales the aim turn rate.</summary>
+    public float BotMouseSkill;
+
+    /// <summary>QC <c>.bot_thinkskill</c> (bot.qc:289, column 16): shifts the aim-think (mouse commit) clock.</summary>
+    public float BotThinkSkill;
+
+    /// <summary>QC <c>.bot_aiskill</c> (bot.qc:290, column 17): shifts the bot_think interval (reaction rate).</summary>
+    public float BotAiSkill;
+
     /// <summary>QC <c>.maycheat</c>: a per-player override that always permits cheats regardless of <c>sv_cheats</c>.</summary>
     public bool MayCheat;
 
-    /// <summary>QC <c>.lip</c> (reused by server/cheats.qc): the count of corpse clones this player has spawned this
-    /// life via the CLONE_MOVING/CLONE_STANDING cheats. The clone impulses are permitted (independent of
-    /// <c>sv_cheats</c>) while this is below <c>sv_clones</c> — see <c>Cheats.Allowed</c>.</summary>
-    public int Lip;
+    /// <summary>QC <c>.lip</c>: clone impulse count since the last armed kill countdown.
+    /// The clone allowance applies while this is below <c>sv_clones</c>.</summary>
+    public new int Lip;
 
     /// <summary>
     /// QC <c>.speedrunning</c> (server/cheats.qc CHIMPULSE_SPEEDRUN): set when the player has teleported back to
@@ -166,6 +201,9 @@ public sealed class Player : Entity
     /// the event log. "" / "bot" / "local" for a non-remote client. See the server ban + stats systems.
     /// </summary>
     public string NetAddress = "";
+
+    /// <summary>Authoritative shot observer installed only while this client's hitplot is open.</summary>
+    public Action<Player, Weapon?>? HitPlotShot { get; set; }
 
     /// <summary>
     /// QC <c>.playerid</c>: a per-match unique integer id for this client (distinct from the net id), used as
@@ -244,6 +282,7 @@ public sealed class Player : Entity
     /// player's first death (which, with a zero <see cref="DeathOrigin"/>, disables the penalty anyway).
     /// </summary>
     public float DeathTime;
+    internal bool CorpseHullPending;
 
     // ===== chat state (server/chat.qc Say + server/command/cmd.qc ignore-list CRUD — T46) =====
     // The flat per-client chat fields QC keeps on the clientstate (CS(this)): the three per-say-type flood

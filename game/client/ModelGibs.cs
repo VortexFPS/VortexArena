@@ -1,7 +1,8 @@
 using System;
 using System.Collections.Generic;
 using Godot;
-using VortexArena.Game;
+using VortexArena.Common.Gameplay;
+using VortexArena.Common.Services;
 using NVec3 = System.Numerics.Vector3;
 
 namespace VortexArena.Game.Client;
@@ -10,102 +11,195 @@ namespace VortexArena.Game.Client;
 /// Model gibs — the real limb/chunk meshes a player throws when gibbed, instead of a generic particle
 /// burst. The C# successor to CSQC's gibs.qc (the <c>net_gibsplash</c> handler + TossGib / Gib_Draw):
 /// a gib splash of "type 1" tosses an eye, a bloody skull, then per-amount a spray of arms, chests, legs and
-/// fast-flying chunks, each a bouncing MOVETYPE_BOUNCE body that fades out after cl_gibs_lifetime.
+/// fast-flying chunks, each a bouncing MOVETYPE_BOUNCE body. Model gibs and Raptor fragments advance
+/// fixed client tics against the map collision world and draw the remaining fraction separately.
 ///
-/// We load the real gib models from the mounted content (the MD3 limbs models/gibs/*.md3 and the Quake1
-/// <c>chunk.mdl</c>, now handled by the host loader) via the model loader; a small generated mesh is the
-/// fallback when the loader is unwired. Physics (gravity + ground bounce + tumble) are integrated client-side per tick,
-/// exactly as the QC gib is a pure client drawable advanced by Movetype_Physics_MatchTicrate.
+/// (zero-hitch 2026-08-03) STRUCT-ARRAY SIM + MULTIMESH RENDER — the ShellCasings recipe. The previous
+/// shape was one <c>GibBody : Node3D</c> per gib: at the 64 cap that is 64 scene nodes each with its own
+/// <c>_PhysicsProcess</c> native callback, 64 render objects/draws, and a slaughter's spawn/QueueFree churn
+/// burst (part of the draw-count spikes + unscoped/post-process hitch classes in the release captures).
+/// The ballistics advance in one render callback and draw through one
+/// fixed-capacity <see cref="MultiMesh"/> batch PER DISTINCT GIB MODEL (~10 total: the limb set, eye,
+/// skull, chunk, the raptor shellfrag) — buffers sized once and never resized, zero per-gib nodes, zero
+/// steady-state allocation.
+///
+/// One deliberate visual deviation: end-of-life is the classic idTech CORPSE SINK (the gib settles into the
+/// floor over its fade window) instead of the old per-instance alpha fade — per-instance transparency does
+/// not compose with the shared skin ShaderMaterials under MultiMesh, and sinking bodies are period-correct.
 /// </summary>
 public sealed partial class ModelGibs : Node3D
 {
-    /// <summary>Gib lifetime seconds (DP cl_gibs_lifetime default 14, trimmed so they don't pile up).</summary>
-    [Export] public float GibLifetime { get; set; } = 8f;
+    /// <summary>Lifetime in seconds when the client has no cl_gibs_lifetime setting.</summary>
+    [Export] public float GibLifetime { get; set; } = 2.5f;
 
-    /// <summary>Hard cap on live gibs (DP cl_gibs_maxcount).</summary>
-    [Export] public int MaxGibs { get; set; } = 64;
+    /// <summary>Fallback live gib limit when no client cvar is available.</summary>
+    [Export] public int MaxGibs { get; set; } = 100;
 
-    private int _liveCount;
+    internal ICvarService? Cvars { get; init; }
+    internal DebrisTrace? WorldTrace { get; set; }
 
     /// <summary>Host model loader (e.g. <c>AssetLoader.LoadModel</c>); null =&gt; generated placeholder chunks.</summary>
     public Func<string, Node3D?>? ModelLoader { get; set; }
+    internal Func<string, int, Node3D?>? SkinnedModelLoader { get; set; }
 
     // The MD3 limb models a normal (type 0x01) gib splash tosses (gibs.qc). The fast chunk.mdl is a Quake1 MDL.
-    private static readonly string[] LimbModels =
+    private static readonly (string Path, float Height, float BaseSpeed)[] LimbModels =
     {
-        "models/gibs/arm.md3",
-        "models/gibs/arm.md3",
-        "models/gibs/chest.md3",
-        "models/gibs/smallchest.md3",
-        "models/gibs/leg1.md3",
-        "models/gibs/leg2.md3",
+        ("models/gibs/arm.md3", 8f, 90f),
+        ("models/gibs/arm.md3", 8f, 90f),
+        ("models/gibs/chest.md3", 0f, 80f),
+        ("models/gibs/smallchest.md3", 0f, 80f),
+        ("models/gibs/leg1.md3", -5f, 85f),
+        ("models/gibs/leg2.md3", -5f, 85f),
     };
+    private static readonly string[] RobotFragments = Enumerable.Range(1, 8)
+        .Select(i => $"models/gibs/robo{i}.md3").ToArray();
+
+    /// <summary>
+    /// Every distinct gib model the client can ever spawn — the limb set plus the three
+    /// <see cref="Splash"/> always tosses. Map-independent and fixed, so it is also the work-list the
+    /// MENU-time asset warm uses (<c>MenuAssetWarmer</c>) and the source
+    /// <see cref="BuildWarmupInstances"/> iterates, which is what keeps the warmed set and the spawnable
+    /// set from drifting apart. Deduplicated (arm.md3 appears twice in <see cref="LimbModels"/>, once per arm).
+    /// </summary>
+    public static IReadOnlyList<string> AllModelPaths { get; } = BuildAllModelPaths();
+
+    private static string[] BuildAllModelPaths()
+    {
+        var all = new List<string>(LimbModels.Length + 3);
+        void Add(string p) { if (!all.Contains(p, StringComparer.OrdinalIgnoreCase)) all.Add(p); }
+        foreach (var limb in LimbModels) Add(limb.Path);
+        Add("models/gibs/eye.md3");
+        Add("models/gibs/bloodyskull.md3");
+        Add("models/gibs/chunk.mdl");
+        Add("models/gibs/robo.md3");
+        foreach (string m in RobotFragments) Add(m);
+        return all.ToArray();
+    }
+
+    private const float BounceFactor = 0.5f;  // QC MOVETYPE_BOUNCE default
+    // Maximum gibbage on the stock wire, multiplied by EKG.
+    internal const float MaxSplashAmount = 5f * 255f / 16f;
+    private static readonly NVec3 GibHalfSize = new(8f);
+    private const float SinkDepth = 16f;      // Quake units the gib settles into the floor over its fade window
+
+    /// <summary>One simulated gib (pure data — no node, no allocation).</summary>
+    private struct Gib
+    {
+        public int BatchIdx;         // which model batch renders it
+        public DebrisMotion Motion;
+        public double Age;
+        public float Lifetime, FloorZ, GravityScale;
+        public bool DestroyOnTouch;
+        public uint FragmentRandom; // Per-fragment jitter state, advanced only on committed tics.
+    }
+
+    private readonly RubblePool<Gib> _pool = new();
+    private readonly RubblePool<Gib> _shellfrags = new();
+    private const int ShellfragLimit = 64;
+
+    /// <summary>One MultiMesh batch per distinct gib model (mesh/material resolved once via SharedMeshCache).</summary>
+    private sealed class Batch
+    {
+        public MultiMeshInstance3D Node = null!;
+        public MultiMesh Mesh = null!;
+        public Transform3D BaseXform;
+        public int Visible;
+    }
+
+    private readonly List<Batch> _batches = new();
+    private readonly Dictionary<(string Model, int Skin), int> _batchByModel = new();
+    private int[] _packCounts = Array.Empty<int>();   // per-batch pack cursor, reused each frame
 
     /// <summary>
     /// Spawn a full gib splash at <paramref name="origin"/> (Quake space) with base <paramref name="velocity"/>,
-    /// scaled by <paramref name="amount"/> (the QC gibbage multiplier, ~1..15). Bounces off the ground plane at
-    /// <paramref name="floorZ"/>. This is the type 0x01 ("full") splash; lesser types fall out as a few chunks.
+    /// scaled by <paramref name="amount"/> after the client's gib settings. The ground plane at
+    /// <paramref name="floorZ"/> is available when there is no map tracer.
     /// </summary>
-    public void Splash(NVec3 origin, NVec3 velocity, float amount = 4f, float floorZ = float.NegativeInfinity)
+    public void Splash(NVec3 origin, NVec3 velocity, float amount = 4f, float floorZ = float.NegativeInfinity,
+        ModelSpecies species = ModelSpecies.Human)
     {
-        amount = Math.Clamp(amount, 1f, 16f);
-
-        // Always toss an eye and a bloody skull (QC tosses these unconditionally with prandom gates).
-        Toss("models/gibs/eye.md3", origin, velocity, RandomVec() * 150f, floorZ, destroyOnTouch: false);
-        Toss("models/gibs/bloodyskull.md3", origin + RandomVec() * 16f, velocity, RandomVec() * 100f, floorZ, false);
+        if (!(amount > 0f) || !float.IsFinite(amount))
+            return;
+        // The stock wire carries at most 255/16 units; EKG multiplies the received amount by five.
+        amount = Math.Min(amount, MaxSplashAmount);
+        if (GibRandom() < amount)
+            Toss("models/gibs/eye.md3", origin, velocity, RandomGibVector() * 150f, floorZ, false, origin, species);
+        if (GibRandom() < amount)
+            Toss("models/gibs/bloodyskull.md3", origin + RandomGibVector() * 16f, velocity, RandomGibVector() * 100f, floorZ, false, origin, species);
 
         // Per the QC loop: for c in 0..amount, gate each limb on (amount-c) so early iterations spawn more.
         for (int c = 0; c < amount; c++)
         {
             float randomValue = amount - c;
-            foreach (string mdl in LimbModels)
+            foreach (var limb in LimbModels)
             {
-                if (GD.Randf() < randomValue)
+                if (GibRandom() < randomValue)
                 {
-                    NVec3 jitter = RandomVec() * 16f + new NVec3(0f, 0f, 4f);
-                    Toss(mdl, origin + jitter, velocity, RandomVec() * (GD.Randf() * 120f + 85f), floorZ, false);
+                    NVec3 jitter = RandomGibVector() * 16f + new NVec3(0f, 0f, limb.Height);
+                    Toss(limb.Path, origin + jitter, velocity, RandomGibVector() * (GibRandom() * 120f + limb.BaseSpeed), floorZ, false, origin, species);
                 }
             }
             // Fast chunks that splat on impact (the real Quake1 chunk.mdl).
             for (int k = 0; k < 4; k++)
-                if (GD.Randf() < randomValue)
-                    Toss("models/gibs/chunk.mdl", origin + RandomVec() * 16f, velocity, RandomVec() * 450f, floorZ, destroyOnTouch: true);
+                if (GibRandom() < randomValue)
+                    Toss("models/gibs/chunk.mdl", origin + RandomGibVector() * 16f, velocity, RandomGibVector() * 450f, floorZ, true, origin, species);
         }
     }
 
-    /// <summary>Toss one gib of the given model. Public so callers can drop a single gib (e.g. a chunk).</summary>
-    public Node3D Toss(string modelPath, NVec3 origin, NVec3 baseVel, NVec3 randVel, float floorZ, bool destroyOnTouch)
+    public void ImpactChunk(NVec3 origin, NVec3 velocity, float amount, ModelSpecies species)
     {
-        // QC: velocity = vconst*velocity_scale + vrand*velocity_random + up. We fold the cvars into sane
-        // constants (scale 1, random 1, up 100) so it reads like the default config.
-        NVec3 vel = baseVel + randVel + new NVec3(0f, 0f, 100f);
+        // Type 3 tests probability once. EKG can make the toss certain, but never adds chunks per event.
+        if (GibRandom() < amount)
+            Toss("models/gibs/chunk.mdl", origin, velocity, RandomGibVector() * (GibRandom() * 30f + 20f),
+                float.NegativeInfinity, true, origin, species);
+    }
 
-        Node3D mesh = BuildMesh(modelPath);
-        var gib = new GibBody
+    /// <summary>Toss one gib of the given model. Public so callers can drop a single gib (e.g. a chunk).
+    /// Returns this node (legacy signature — gibs no longer have per-spawn nodes).</summary>
+    public Node3D Toss(string modelPath, NVec3 origin, NVec3 baseVel, NVec3 randVel, float floorZ, bool destroyOnTouch)
+        => Toss(modelPath, origin, baseVel, randVel, floorZ, destroyOnTouch, origin);
+
+    private Node3D Toss(string modelPath, NVec3 origin, NVec3 baseVel, NVec3 randVel, float floorZ,
+        bool destroyOnTouch, NVec3 safeOrigin, ModelSpecies species = ModelSpecies.Human)
+    {
+        int limit = RubblePool<Gib>.ReadLimit(Cvars, "cl_gibs_maxcount", MaxGibs);
+        if (!_pool.TrySpawn(limit, out int slot))
+            return this;
+        NVec3 vel = baseVel * Cvar("cl_gibs_velocity_scale", 0.5f)
+            + randVel * Cvar("cl_gibs_velocity_random", 2f)
+            + NVec3.UnitZ * Cvar("cl_gibs_velocity_up", 1f);
+        if (origin != safeOrigin && WorldTrace is not null)
+            origin = WorldTrace(safeOrigin, origin, GibHalfSize).EndPos;
+
+        int skin = (int)species;
+        if ((species is ModelSpecies.RobotRusty or ModelSpecies.RobotShiny)
+            || (species == ModelSpecies.RobotSolid && modelPath == "models/gibs/chunk.mdl"))
         {
-            Name = "gib",
-            Position = Coords.ToGodot(origin),
-            VelocityQuake = vel,
-            Lifetime = GibLifetime * (1f + GD.Randf() * 0.15f),
+            modelPath = modelPath == "models/gibs/bloodyskull.md3"
+                ? "models/gibs/robo.md3"
+                : RobotFragments[GD.Randi() % (uint)RobotFragments.Length];
+            skin = species == ModelSpecies.RobotShiny ? 1 : 0;
+        }
+
+        _pool[slot] = new Gib
+        {
+            BatchIdx = EnsureBatch(modelPath, skin),
+            Motion = new DebrisMotion(origin, vel, RandomGibVector() * vel.Length() * Cvar("cl_gibs_avelocity_scale", 1f)),
+            Lifetime = Cvar("cl_gibs_lifetime", GibLifetime) * (1f + GibRandom() * 0.15f),
             FloorZ = floorZ,
             DestroyOnTouch = destroyOnTouch,
-            AngularVel = RandomVecG() * (vel.Length() * 0.02f),
+            GravityScale = 1f,
         };
-        gib.AddChild(mesh);
-
-        AddChild(gib);
-        gib.OnFreed = () => _liveCount = Math.Max(0, _liveCount - 1);
-        _liveCount++;
-        CullIfNeeded();
-        return gib;
+        return this;
     }
 
     /// <summary>
     /// Toss the raptor cluster-bomb shell-fragment gibs (QC <c>RaptorCBShellfragToss</c> /
     /// <c>RaptorCBShellfragDraw</c>, raptor_weapons.qc:244-284, dispatched from the DEATH_VH_RAPT_FRAGMENT burst
     /// FX in damageeffects.qc:353-360). Three bouncing <c>clusterbomb_fragment.md3</c> drawables thrown outward
-    /// from the burst point: gravity 0.15, an avelocity = ±|velocity| seed plus a per-frame ±15 tumble jitter,
-    /// a 3s lifetime that fades over its final second (QC cnt = time+2, nextthink = time+3). Pure cosmetic
+    /// from the burst point: gravity 0.15, a ±|velocity| spin seed and ongoing tumble jitter,
+    /// a 3s lifetime that settles over its final second (QC cnt = time+2, nextthink = time+3). Pure cosmetic
     /// debris — <paramref name="origin"/>/<paramref name="bombVel"/> are Quake space (the bursting bomb's pose).
     /// </summary>
     public void TossShellfrags(NVec3 origin, NVec3 bombVel)
@@ -115,83 +209,148 @@ public sealed partial class ModelGibs : Node3D
             // QC damageeffects.qc: vel = normalize(w_org - (w_org + force_dir*16)) + randomvec()*128. We lack the
             // surface backoff (force_dir) headless, so seed a small outward/upward bias + the dominant random spray.
             NVec3 vel = new NVec3(0f, 0f, 0.4f) + RandomVec() * 128f;
-            Node3D mesh = BuildMesh("models/vehicles/clusterbomb_fragment.md3");
-            var frag = new GibBody
+            _shellfrags.TrySpawn(ShellfragLimit, out int slot);
+            _shellfrags[slot] = new Gib
             {
-                Name = "raptor_cb_shellfrag",
-                Position = Coords.ToGodot(origin),
-                VelocityQuake = vel,
-                GravityScale = 0.15f,                       // QC sfrag.gravity = 0.15
-                Lifetime = 3f,                              // QC sfrag.nextthink = time + 3
-                FadeDuration = 1f,                          // QC cnt = time + 2 → fades over the final second
+                BatchIdx = EnsureBatch("models/vehicles/clusterbomb_fragment.md3"),
+                Motion = new DebrisMotion(origin, vel, RandomVec() * vel.Length()),
+                GravityScale = 0.15f,
+                Lifetime = 3f,
                 FloorZ = float.NegativeInfinity,
-                DestroyOnTouch = false,
-                // QC: avelocity = prandomvec() * vlen(velocity); plus a +15/draw jitter (AngularJitter).
-                AngularVel = RandomVecG() * vel.Length(),
-                AngularJitter = 15f,
+                FragmentRandom = GD.Randi() | 1u,
             };
-            frag.AddChild(mesh);
-            AddChild(frag);
-            frag.OnFreed = () => _liveCount = Math.Max(0, _liveCount - 1);
-            _liveCount++;
         }
-        CullIfNeeded();
     }
 
-    /// <summary>
-    /// (engine-perf 2026-06-16) Build one hidden instance per DISTINCT gib model for the offscreen GPU pipeline
-    /// warm pass (<see cref="GpuWarmPass"/>). The gib world-models render via the entity feed and are otherwise
-    /// un-warmed, so the FIRST combat death first-instances their (mesh,material) pipeline mid-match — a
-    /// synchronous SURFACE compile (the residual a RenderDoc capture pinned to the MD3-entity class). Uses the
-    /// SAME <see cref="BuildMesh"/> factory a live <see cref="Toss"/> uses, so it warms exactly what plays: the
-    /// real MD3 limb when <see cref="ModelLoader"/> resolves it, the generated chunk fallback otherwise. The
-    /// returned nodes are unparented — the warm pass parents, renders, and frees them.
-    /// </summary>
-    public List<Node3D> BuildWarmupInstances()
+    public override void _Process(double delta)
     {
-        var list = new List<Node3D>();
-        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        // One opaque instance (the first-draw variant) + one alpha-override instance (the final-second fade
-        // variant ApplyAlpha switches to — a distinct PSO otherwise compiled mid-match on the first gib fade).
-        void Warm(string path)
+        double dt = delta * ClientRenderTime.Scale;
+        if (dt <= 0.0)
+            return;
+
+        if (_pool.IsEmpty && _shellfrags.IsEmpty)
         {
-            if (!seen.Add(path)) return;
-            list.Add(BuildMesh(path));
-            list.Add(GpuWarmPass.AlphaWarm(BuildMesh(path)));
+            for (int b = 0; b < _batches.Count; b++)
+                if (_batches[b].Visible != 0) { _batches[b].Mesh.VisibleInstanceCount = 0; _batches[b].Visible = 0; }
+            return;
         }
-        foreach (string mdl in LimbModels) Warm(mdl);   // arm (listed twice → deduped), chest, smallchest, leg1, leg2
-        Warm("models/gibs/eye.md3");                    // the eye + bloody skull Splash() always tosses
-        Warm("models/gibs/bloodyskull.md3");
-        Warm("models/gibs/chunk.mdl");                  // fast chunks (real Quake1 MDL)
-        return list;
-    }
 
-    // ------------------------------------------------------------------------------------------------
+        using var _scope = FrameProfiler.Scope("gibs"); // house rule: per-frame node → scoped
 
-    private Node3D BuildMesh(string modelPath)
-    {
-        // All shipped gib models load through the host loader now, including the Quake1 chunk.mdl (MdlReader
-        // added 2026-07); GeneratedChunk stays as the fallback when the loader is unwired or a parse fails.
-        // [crash fix 2026-07-26] one built tree per gib model EVER; every gib shares its mesh
-        // (SharedMeshCache) — the per-gib Md3Builder ArrayMesh (~3-7 finalizer-thread frees/s in combat)
-        // was the #2 residual churn source.
-        if (ModelLoader is not null)
+        if (_packCounts.Length < _batches.Count)
+            _packCounts = new int[_batches.Count];
+        Array.Clear(_packCounts, 0, _packCounts.Length);
+
+        DebrisTiming timing = DebrisTiming.Read(Cvars, "cl_gibs_ticrate", "cl_gibs_sloppy", 0.1f);
+        PackGibs(_pool, dt, timing, GibHalfSize, removeOnNoImpact: true);
+        PackGibs(_shellfrags, dt, timing, NVec3.Zero, removeOnNoImpact: false);
+
+        for (int b = 0; b < _batches.Count; b++)
         {
-            MeshInstance3D? shared = SharedMeshCache.Instantiate(modelPath, () => ModelLoader(modelPath));
-            if (shared is not null)
-                return shared;
+            int want = _packCounts[b];
+            if (_batches[b].Visible != want) { _batches[b].Mesh.VisibleInstanceCount = want; _batches[b].Visible = want; }
         }
-        return GeneratedChunk();
     }
 
-    // The fallback chunk mesh+material is identical for every generated gib, so build it once and share the Mesh
-    // resource across all instances (only the lightweight MeshInstance3D node is per-gib). Avoids constructing a
-    // BoxMesh + StandardMaterial3D — and compiling that material's shader on first draw — on the gib's frame.
-    private static BoxMesh? _chunkMesh;
-
-    /// <summary>A small reddish chunk used for chunk.mdl and any model that fails to load.</summary>
-    private static MeshInstance3D GeneratedChunk()
+    private void PackGibs(RubblePool<Gib> pool, double dt, DebrisTiming timing,
+        NVec3 halfSize, bool removeOnNoImpact)
     {
+        for (int i = 0; i < pool.Length; i++)
+        {
+            if (!pool.IsActive(i))
+                continue;
+
+            ref Gib g = ref pool[i];
+            g.Age += dt;
+            if (g.Age >= g.Lifetime) { pool.Remove(i); continue; }
+
+            float gravity = timing.Gravity * g.GravityScale;
+            int steps = g.Motion.Schedule(dt, timing.Ticrate, out double step, out double remainder);
+            for (int j = 0; j < steps && !g.Motion.Resting; j++)
+            {
+                if (!g.Motion.Step((float)step, gravity, BounceFactor, g.FloorZ, halfSize,
+                    WorldTrace, g.DestroyOnTouch, removeOnNoImpact, removeInSolid: false, out _))
+                {
+                    pool.Remove(i);
+                    break;
+                }
+
+                // QC adds angular noise per draw. Sample at committed tics so the native tumble
+                // stays consistent across render rates, with an independent sequence per fragment.
+                if (g.FragmentRandom != 0 && !g.Motion.Resting)
+                {
+                    g.Motion.AngularVelocity += new NVec3(NextJitter(ref g.FragmentRandom),
+                        NextJitter(ref g.FragmentRandom), NextJitter(ref g.FragmentRandom)) * 15f;
+                }
+            }
+            if (!pool.IsActive(i))
+                continue;
+
+            Batch b = _batches[g.BatchIdx];
+            int idx = _packCounts[g.BatchIdx]++;
+            float remaining = (float)(g.Lifetime - g.Age);
+            float sink = (1f - Math.Clamp(remaining, 0f, 1f)) * SinkDepth;
+            Transform3D pose = g.Motion.Draw((float)remainder, gravity, timing.Sloppy, g.FloorZ,
+                halfSize, WorldTrace, flattenOnGround: false, sink, out _);
+            b.Mesh.SetInstanceTransform(idx, pose * b.BaseXform);
+        }
+    }
+
+    private static float NextJitter(ref uint state)
+    {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        return (state >> 8) * (2f / 16777216f) - 1f;
+    }
+
+    private int EnsureBatch(string modelPath, int skin = 0)
+    {
+        var key = (modelPath, skin);
+        if (_batchByModel.TryGetValue(key, out int idx))
+            return idx;
+        (Mesh mesh, Material? mat, Transform3D baseXf) = ResolveMesh(modelPath, skin);
+        var mm = new MultiMesh
+        {
+            TransformFormat = MultiMesh.TransformFormatEnum.Transform3D,
+            Mesh = mesh,
+            InstanceCount = RubblePool<Gib>.Capacity + ShellfragLimit,   // fixed forever — never resized (GPU realloc)
+            VisibleInstanceCount = 0,
+        };
+        var node = new MultiMeshInstance3D
+        {
+            Name = "gibs_" + System.IO.Path.GetFileNameWithoutExtension(modelPath),
+            Multimesh = mm,
+            MaterialOverride = mat,
+            CastShadow = GeometryInstance3D.ShadowCastingSetting.Off,
+            GIMode = GeometryInstance3D.GIModeEnum.Disabled,
+            // Instances scatter across the map inside one batch — never cull the lot on a stale AABB.
+            ExtraCullMargin = 16384f,
+        };
+        AddChild(node);
+        _batches.Add(new Batch { Node = node, Mesh = mm, BaseXform = baseXf });
+        idx = _batches.Count - 1;
+        _batchByModel[key] = idx;
+        return idx;
+    }
+
+    /// <summary>The gib mesh + material + the source node's own transform (folded into every instance).
+    /// Prefers the real model via <see cref="SharedMeshCache"/> ([crash fix 2026-07-26]: one built tree per
+    /// gib model EVER); generated chunk fallback when the loader is unwired or the parse fails.</summary>
+    private (Mesh, Material?, Transform3D) ResolveMesh(string modelPath, int skin = 0)
+    {
+        string key = skin == 0 ? modelPath : $"{modelPath}#skin{skin}";
+        if (SharedMeshCache.Instantiate(key,
+                () => SkinnedModelLoader?.Invoke(modelPath, skin) ?? ModelLoader?.Invoke(modelPath)) is { } mi)
+        {
+            Material? mat = mi.MaterialOverride;
+            if (mat is null && mi.GetSurfaceOverrideMaterialCount() > 0)
+                mat = mi.GetSurfaceOverrideMaterial(0);
+            Mesh m = mi.Mesh;
+            Transform3D xf = mi.Transform;
+            mi.QueueFree();   // only needed its resolved (mesh, material, transform)
+            return (m, mat, xf);
+        }
         _chunkMesh ??= new BoxMesh
         {
             Size = new Vector3(4f, 4f, 4f),
@@ -201,124 +360,65 @@ public sealed partial class ModelGibs : Node3D
                 Roughness = 0.9f,
             },
         };
-        return new MeshInstance3D { Mesh = _chunkMesh };
+        return (_chunkMesh, null, Transform3D.Identity);
     }
 
-    private void CullIfNeeded()
+    private static BoxMesh? _chunkMesh;
+
+    /// <summary>
+    /// One hidden instance per DISTINCT gib model for the offscreen GPU pipeline warm pass — as MULTIMESH
+    /// instances, because instanced rendering is its own vertex format and therefore its own pipeline (warming
+    /// a plain MeshInstance3D would leave the live batches' pipelines cold). Same meshes/materials the live
+    /// batches resolve; <see cref="AllModelPaths"/> keeps this set and the spawnable set from drifting apart.
+    /// The warm pass parents, renders, and frees them.
+    /// </summary>
+    public List<Node3D> BuildWarmupInstances()
     {
-        if (_liveCount <= MaxGibs)
-            return;
-        foreach (Node child in GetChildren())
+        var list = new List<Node3D>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (string mdl in AllModelPaths)
         {
-            if (child is GibBody gb && GodotObject.IsInstanceValid(gb))
+            if (!seen.Add(mdl))
+                continue;
+            (Mesh mesh, Material? mat, Transform3D baseXf) = ResolveMesh(mdl);
+            var mm = new MultiMesh
             {
-                gb.QueueFree();
-                _liveCount = Math.Max(0, _liveCount - 1);
-                if (_liveCount <= MaxGibs)
-                    break;
-            }
+                TransformFormat = MultiMesh.TransformFormatEnum.Transform3D,
+                Mesh = mesh,
+                InstanceCount = 1,
+                VisibleInstanceCount = 1,
+            };
+            mm.SetInstanceTransform(0, baseXf);
+            list.Add(new MultiMeshInstance3D
+            {
+                Name = "gib_warm_" + System.IO.Path.GetFileNameWithoutExtension(mdl),
+                Multimesh = mm,
+                MaterialOverride = mat,
+                CastShadow = GeometryInstance3D.ShadowCastingSetting.Off,
+                GIMode = GeometryInstance3D.GIModeEnum.Disabled,
+            });
         }
+        return list;
     }
 
     private static NVec3 RandomVec()
         => new((float)GD.RandRange(-1.0, 1.0), (float)GD.RandRange(-1.0, 1.0), (float)GD.RandRange(-1.0, 1.0));
 
-    private static Vector3 RandomVecG()
-        => new((float)GD.RandRange(-1.0, 1.0), (float)GD.RandRange(-1.0, 1.0), (float)GD.RandRange(-1.0, 1.0));
-
-    // ================================================================================================
-    //  Per-gib ballistic body (the client MOVETYPE_BOUNCE analogue from Gib_Draw)
-    // ================================================================================================
-
-    public sealed partial class GibBody : Node3D
+    private float Cvar(string name, float fallback)
     {
-        public NVec3 VelocityQuake;
-        public Vector3 AngularVel;
-        public float Lifetime = 8f;
-        public float FloorZ = float.NegativeInfinity;
-        public bool DestroyOnTouch;
-        public Action? OnFreed;
-
-        /// <summary>QC <c>.gravity</c> scale (1 = full sv_gravity). The raptor shellfrags use 0.15.</summary>
-        public float GravityScale = 1f;
-
-        /// <summary>Per-tick avelocity jitter (QC <c>RaptorCBShellfragDraw: avelocity += randomvec()*15</c>); 0 = none.</summary>
-        public float AngularJitter;
-
-        /// <summary>How long the final fade-out lasts (QC gibs fade over their last second; shellfrags fade
-        /// over the cnt..nextthink window, ~1s). The alpha ramps 0→1 over this many seconds before death.</summary>
-        public float FadeDuration = 1f;
-
-        private const float Gravity = 800f;       // sv_gravity; gibs use gravity 1 (full)
-        private const float BounceFactor = 0.4f;  // gib bouncefactor-ish
-        private float _age;
-        private bool _resting;
-
-        public override void _PhysicsProcess(double delta)
-        {
-            // #30 slowmo/pause: gib tosses are Base CSQC (cl.time-driven) — scale like the casings so gibs
-            // hang frozen at slowmo 0 instead of settling on wall clock.
-            float dt = VortexArena.Game.Client.ClientRenderTime.ScaleDelta((float)delta);
-            if (dt <= 0f)
-                return; // paused — hold everything in place
-            _age += dt;
-            if (_age >= Lifetime)
-            {
-                OnFreed?.Invoke();
-                QueueFree();
-                return;
-            }
-
-            if (!_resting)
-            {
-                VelocityQuake.Z -= Gravity * GravityScale * dt;
-                // QC RaptorCBShellfragDraw: avelocity += randomvec() * 15 each draw — a continuous tumble jitter.
-                if (AngularJitter != 0f)
-                    AngularVel += RandomVecG() * (AngularJitter * dt);
-                NVec3 posQ = Coords.ToQuake(Position) + VelocityQuake * dt;
-
-                if (!float.IsNegativeInfinity(FloorZ) && posQ.Z <= FloorZ && VelocityQuake.Z < 0f)
-                {
-                    if (DestroyOnTouch)
-                    {
-                        // chunk.mdl-style: splat on first ground contact.
-                        OnFreed?.Invoke();
-                        QueueFree();
-                        return;
-                    }
-                    posQ.Z = FloorZ;
-                    VelocityQuake.Z = -VelocityQuake.Z * BounceFactor;
-                    VelocityQuake.X *= 0.6f;
-                    VelocityQuake.Y *= 0.6f;
-                    AngularVel *= 0.5f;
-                    if (VelocityQuake.Length() < 25f)
-                    {
-                        _resting = true;
-                        VelocityQuake = default;
-                    }
-                }
-                Position = Coords.ToGodot(posQ);
-                RotateObjectLocal(Vector3.Up, AngularVel.Z * dt);
-                RotateObjectLocal(Vector3.Right, AngularVel.X * dt);
-            }
-
-            // Fade over the final FadeDuration seconds (QC sets alpha = bound(0, nextthink-time, 1)).
-            float remaining = Lifetime - _age;
-            if (remaining < FadeDuration)
-                ApplyAlpha(this, Math.Clamp(remaining / Math.Max(0.001f, FadeDuration), 0f, 1f));
-        }
-
-        private static void ApplyAlpha(Node node, float a)
-        {
-            // Per-INSTANCE fade (GeometryInstance3D.Transparency, Forward+). The old per-surface material
-            // write hit the AssetSystem-cached SHARED material — and since the SharedMeshCache merge the
-            // mesh is shared by every live gib of this model AND outlives the map (cl_persist_asset_cache):
-            // all gibs faded in lockstep, and a gib dying mid-fade left the cached material near-invisible
-            // for the rest of the session. Instance transparency touches no shared resource.
-            if (node is GeometryInstance3D gi)
-                gi.Transparency = 1f - a;
-            foreach (Node child in node.GetChildren())
-                ApplyAlpha(child, a);
-        }
+        float value = Cvars?.Has(name) == true ? Cvars.GetFloat(name) : fallback;
+        return float.IsFinite(value) ? value : fallback;
     }
+
+    // CSQC lib/random.qc uses three unsigned prandom() values, each in [0, 1).
+    // The Raptor code uses the separate, signed randomvec() distribution.
+    private static float GibRandom() => (GD.Randi() >> 16) / 65536f;
+
+    private static NVec3 RandomGibVector()
+    {
+        NVec3 vector;
+        do { vector = new NVec3(GibRandom(), GibRandom(), GibRandom()); } while (vector.LengthSquared() > 1f);
+        return vector;
+    }
+
 }

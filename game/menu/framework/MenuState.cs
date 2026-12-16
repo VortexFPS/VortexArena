@@ -1,4 +1,5 @@
 using System;
+using System.IO;
 using System.Linq;
 using System.Text;
 using Godot;
@@ -31,6 +32,38 @@ public static class MenuState
     /// <summary>Where the menu persists the user's archived (DP <c>seta</c>) preferences
     /// (under <see cref="UserPaths.BaseDir"/>, i.e. <c>~/XonData/config.cfg</c> by default).</summary>
     public static string UserConfigPath => UserPaths.Resolve("config.cfg");
+
+    /// <summary>
+    /// DS-5: exec the operator's <c>server.cfg</c> (or <paramref name="fileName"/> from <c>--serverconfig</c>) over
+    /// the loaded config tree — DP's dedicated-server convention. Runs AFTER the stock tree + <c>config.cfg</c>
+    /// (so the operator's server settings override both) and, by the caller, BEFORE the <c>--cvar</c> pins (so a
+    /// CLI override is still the last word). Read from the user dir (<c>~/XonData/server.cfg</c>), NOT the pk3 VFS,
+    /// because it's operator-authored, not shipped. Uses the FULL interpreter (server.cfg legitimately contains
+    /// <c>set</c>/<c>seta</c>/<c>alias</c>/<c>exec</c>, unlike the menu's own set-only config.cfg). No-op — and no
+    /// error — when the file is absent (the stock install ships only <c>server.cfg.example</c>, so nobody who
+    /// hasn't opted in pays anything). Returns the number of lines executed (0 = file absent/empty).
+    /// </summary>
+    public static int ExecServerConfig(string fileName = "server.cfg")
+    {
+        if (_interp is null)
+            return 0;
+        string path = UserPaths.Resolve(fileName);
+        using FileAccess? f = FileAccess.Open(path, FileAccess.ModeFlags.Read);
+        if (f is null)
+            return 0; // no server.cfg — operator hasn't created one (the common/default case)
+
+        int executed = 0;
+        foreach (string raw in f.GetAsText().Split('\n'))
+        {
+            string line = raw.Trim();
+            if (line.Length == 0 || line.StartsWith("//"))
+                continue;
+            _interp.ExecuteLine(line);
+            executed++;
+        }
+        GD.Print($"[MenuState] server config: {executed} line(s) from {path}.");
+        return executed;
+    }
 
     private static CvarService? _cvars;
     private static VirtualFileSystem? _vfs;
@@ -112,6 +145,11 @@ public static class MenuState
         UserPaths.MigrateLegacyUserData();
 
         _cvars ??= new CvarService();
+        _cvars.Changed += name =>
+        {
+            if (name == "g_mapinfo_q3compat")
+                MapInfoCache.Invalidate();
+        };
 
         // --- mount the asset VFS (same gamedir the match uses; resolved identically) ---
         try
@@ -121,7 +159,24 @@ public static class MenuState
             // MountContentRoot mounts <data>/maps (the fetched per-map packages) and then <data> itself,
             // in that order — see its remarks for why the order is load-bearing. Restructure G11, §9.3.
             if (vfs.MountContentRoot(DataPaths.Resolve(dataPath)))
+            {
+                // The player's own gamedir (~/XonData/data), mounted SECOND so its whole block outranks the
+                // shipped content — DP's FS_Init adds the basedir gamedir and then the userdir one. This is
+                // where a downloaded map .pk3 goes, and mounting it here is what puts that map in the
+                // create-game list and lets the host actually load it.
+                //
+                // Gated on the shipped root having mounted, for two reasons: without core content there is no
+                // game for a user pack to add to, and keeping _vfs conditional on the SHIPPED root preserves
+                // the boot diagnostic RUNNING.md documents (a low `config: N cvars` total means the data dir
+                // didn't mount) — a user gamedir that always exists would otherwise mask it.
+                string userGameDir = UserPaths.GameDir;
+                Loaders.AssetSystem.DropOpaqueJpegAlphaCacheEntries(vfs, userGameDir);
+                vfs.MountContentRoot(userGameDir);
                 _vfs = vfs;
+                MapInfoCache.Invalidate();
+                VortexArena.Common.Diagnostics.Log.Info(
+                    $"[MenuState] user gamedir mounted: {userGameDir} (drop .pk3 packs in its maps/ subfolder).");
+            }
             else
                 VortexArena.Common.Diagnostics.Log.Warn($"[MenuState] data dir '{dataPath}' not found — menu runs on registered cvar defaults only.");
         }
@@ -153,7 +208,7 @@ public static class MenuState
         //     is KEPT (MenuState.Interp) so the in-game console shares this command buffer — runtime `exec`, the
         //     boot-time aliases, and the shared cvar store are all already wired into it. The file reader resolves
         //     through the VFS (returns null when unmounted, so a stray runtime `exec` is a no-op, not a crash). ---
-        Func<string, string?> reader = p => _vfs is not null && _vfs.Exists(p) ? _vfs.ReadText(p) : null;
+        Func<string, string?> reader = ReadMountedConfig;
         if (_vfs is not null)
         {
             try
@@ -164,11 +219,23 @@ public static class MenuState
                 // vortex-common.cfg LAST: it is the Vortex divergence layer (D8/§11) and relies on
                 // last-wins `set` to override the upstream chain without any xonotic-*.cfg being edited.
                 // It also has to land before LockDefaults below, which it does — see the G15 note there.
+                // The description hook carries DP's cvar_t.description: the third argument of
+                // `set name value "help text"`. The shipped tree writes ~3000 of them and they were being
+                // discarded, which is why `search` could only ever match cvar NAMES.
                 _interp = ConfigLoader.Load(_cvars, reader, name => _cvars.MarkArchived(name),
-                    "xonotic-client.cfg", "xonotic-server.cfg", "notifications.cfg",
+                    (name, desc) => _cvars.SetDescription(name, desc),
+                    "commands.cfg", "xonotic-client.cfg", "xonotic-server.cfg", "notifications.cfg",
                     ConfigLoader.VortexCommonEntry);
                 VortexArena.Common.Diagnostics.Log.Info($"[MenuState] config: {_interp.CvarsAssigned} cvars from {_interp.FilesExecuted} cfg files " +
                          $"({_interp.AliasesDefined} aliases, {_interp.FilesMissing} missing).");
+
+                // The other half of DP's cvar_t.description: the ENGINE cvars the cfgs above assign bare
+                // (cl_maxfps, con_textsize, vid_vsync, r_*) declare their help string in DarkPlaces C source,
+                // not in any cfg. Loaded AFTER the tree so the tree's own descriptions win (SetDescription is
+                // first-writer-wins). Metadata only — it never creates or assigns a cvar.
+                int help = VortexArena.Engine.Console.CvarHelpTable.Load(_cvars, reader);
+                if (help > 0)
+                    VortexArena.Common.Diagnostics.Log.Info($"[MenuState] cvar help: {help} engine descriptions.");
             }
             catch (Exception ex)
             {
@@ -177,6 +244,19 @@ public static class MenuState
         }
         // Even without a data dir (config skipped/failed) the console still needs a live command buffer.
         _interp ??= new ConfigInterpreter(_cvars, reader);
+        // `maxplayers` for that fallback interpreter — the tree path already got it inside ConfigLoader.Load
+        // (it has to be registered before xonotic-server.cfg:31 execs). RegisterCommand overwrites by name, so
+        // re-registering on the normal path is harmless and keeps the command present in both.
+        ServerSlots.RegisterCommand(_interp);
+
+        // `fs_rescan` (DP FS_Rescan_f). Registered HERE rather than alongside the console's host commands
+        // because this is where the VFS lives and the command needs nothing from the Godot front-end — so the
+        // one registration serves a console line, a bind, and a server.cfg alike.
+        _interp.RegisterCommand("fs_rescan",
+            _ => VortexArena.Common.Diagnostics.Log.Help(RescanContent()));
+
+        // The default F11 bind reaches the shared console interpreter directly. This is a Vortex menu command.
+        _interp.RegisterCommand("menu_showbotpolicies", _ => MenuCommand.Run("menu_showbotpolicies"));
 
         // --- THE LINCHPIN: populate the canonical keybind table from binds-xonotic.cfg. ---
         // xonotic-client.cfg:603 already exec'd binds-xonotic.cfg above, but `bind` is on the interpreter's
@@ -259,11 +339,66 @@ public static class MenuState
     }
 
     /// <summary>
+    /// Raised on the MAIN thread after an <c>fs_rescan</c> has rebuilt the search path and dropped the menu
+    /// caches. For state derived from the installed content that nothing re-reads on its own: an open Create
+    /// Game map list, and the map catalog a public server reports to the master (otherwise rebuilt only at the
+    /// next map change or by <c>sv_master_catalog_refresh</c>).
+    /// </summary>
+    public static event Action? ContentRescanned;
+
+    /// <summary>
+    /// <c>fs_rescan</c> — re-read the content search path so a <c>.pk3</c> dropped into the user gamedir (or
+    /// the shipped data dir) while the game is running becomes usable without a restart, and a pack deleted
+    /// there stops being offered. Returns the rescan's tally, or null when no content is mounted at all.
+    ///
+    /// <para>Beyond the search path itself this drops the derived caches that would otherwise keep answering
+    /// from the OLD one. All three cache MISSES as well as hits, which is what makes them wrong rather than
+    /// merely stale after a rescan: a map that was not installed a moment ago is remembered as having no
+    /// <c>.mapinfo</c> and no preview image, and its pack's <c>scripts/*.shader</c> were not in the table the
+    /// material builder reads.</para>
+    ///
+    /// <para><b>What it does not do</b>, matching DP: assets already decoded this session keep their loaded
+    /// copies. A newly shadowed texture or model that is already on screen stays as it is until the thing
+    /// holding it is rebuilt (a map change, or <c>vid_restart</c>); this refreshes where files are FOUND.</para>
+    ///
+    /// <para>Returns the one-line summary rather than printing it, because the two callers report differently:
+    /// the client console logs it, and the dedicated server's console prints it into the command's own output
+    /// (<c>Commands.ContentRescanHandler</c>). Logging here as well would double it on a headless host.</para>
+    /// </summary>
+    public static string RescanContent()
+    {
+        if (_vfs is null)
+            return "fs_rescan: no content is mounted — nothing to rescan.";
+
+        // Timed and reported, because this is synchronous and a threaded host runs it ON THE SIM THREAD — an
+        // operator who rescans a large tree mid-match deserves to see what it cost rather than wonder whether
+        // the stutter they just felt was this.
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+
+        // Both of these are internally synchronized, so they are safe on whichever thread called us.
+        VirtualFileSystem.RescanResult r = _vfs.Rescan();
+        _sharedAssets?.Assets.ReloadShaders();
+
+        MapInfoCache.Invalidate();
+        Callable.From(() =>
+        {
+            MenuSkin.InvalidateImageCache();
+            // After the caches drop, so a listener that re-reads the map list sees the new search path.
+            ContentRescanned?.Invoke();
+        }).CallDeferred();
+
+        // The real count off the search path, not MapList.Available() — that one substitutes a hardcoded
+        // fallback list when nothing is installed, which would make an empty install report 21 maps.
+        int maps = _vfs.Find("maps/", "bsp").Count();
+        return $"fs_rescan: {r.Mounts} mounts ({r.Added} added, {r.Removed} removed, {r.Reused} reused), "
+               + $"{maps} maps, {sw.ElapsedMilliseconds} ms.";
+    }
+
+    /// <summary>
     /// Reload the runtime keybind table from the canonical <c>binds-xonotic.cfg</c> — the menu "Reset all"
     /// (keybinder.qc <c>KeyBinder_Bind_Reset_All</c> does <c>unbindall; exec binds-xonotic.cfg</c>). Uses a fresh
     /// interpreter wired to <see cref="BindInput"/>'s translating <c>bind</c> sink so engine key names map to the
-    /// canonical strings — independent of whichever <c>bind</c> handler is currently on <see cref="Interp"/> (the
-    /// console replaces it with its own non-translating one when it builds). The cfg's <c>seta</c> side-effects go
+    /// canonical strings. The cfg's <c>seta</c> side-effects go
     /// to a throwaway store (the real values are already in <see cref="Cvars"/>); only the <c>bind</c> lines, which
     /// land in the process-global <c>BindTable</c>, matter here. Falls back to the thin defaults with no data dir.
     /// </summary>
@@ -331,17 +466,108 @@ public static class MenuState
     /// </summary>
     public static void SaveUserConfig()
     {
-        if (_cvars is null)
+        if (!CanSaveConfig())
             return;
-        // DP Host_SaveConfig's guards: no config write on automation runs (-benchmark/-capturedemo ⇔ our
-        // --quit-after-seconds/--no-save-config) and none from a session that never booted the config chain
-        // (host_framecount < 3 ⇔ !_booted) — either would overwrite the player's real prefs with junk.
-        if (!_booted || ConfigSaveSuppressedBy is not null)
+        WriteConfig("config.cfg", forExec: false);
+    }
+
+    /// <summary>Write a snapshot of the live preferences under the writable gamedir, as DP's named saveconfig does.</summary>
+    internal static bool SaveNamedConfig(string filename)
+    {
+        if (!CanSaveConfig())
+            return false;
+        if (!VortexArena.Legacy.Csqc.LegacyQcHost.IsSafePath(filename) || filename.EndsWith('/'))
+        {
+            GD.PushWarning($"[MenuState] invalid saveconfig filename: '{filename}'.");
+            return false;
+        }
+
+        return WriteConfig($"{UserPaths.GameDirFolderName}/{filename}", forExec: true);
+    }
+
+    private static string? ReadMountedConfig(string filename)
+    {
+        if (!VortexArena.Legacy.Csqc.LegacyQcHost.IsSafePath(filename)) return null;
+        // The writable gamedir is the highest mount. Its startup index predates newly saved configs.
+        string local = Path.Combine(UserPaths.BaseDir, UserPaths.GameDirFolderName, filename);
+        if (File.Exists(local)) return File.ReadAllText(local);
+        return _vfs?.Exists(filename) == true ? _vfs.ReadText(filename) : null;
+    }
+
+    private static bool WriteConfig(string relativePath, bool forExec)
+    {
+        // Keep the last successful config until the complete replacement is on disk.
+        string? pending = null;
+        try
+        {
+            string path = UserPaths.Resolve(relativePath);
+            string temporaryPath = Path.Combine(Path.GetDirectoryName(path)!, Path.GetRandomFileName());
+            var options = new FileStreamOptions { Mode = FileMode.CreateNew, Access = System.IO.FileAccess.Write };
+            if (!OperatingSystem.IsWindows())
+                options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+            using (var stream = new FileStream(temporaryPath, options))
+            {
+                pending = temporaryPath;
+                using var writer = new StreamWriter(stream);
+                writer.Write(SerializeConfig(forExec));
+            }
+            if (!OperatingSystem.IsWindows() && File.Exists(path))
+                File.SetUnixFileMode(temporaryPath, File.GetUnixFileMode(path) & (UnixFileMode)0x1ff);
+            File.Move(temporaryPath, path, overwrite: true);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            GD.PushWarning($"[MenuState] could not write {relativePath}: {ex.Message}");
+            if (pending is not null)
+            {
+                try { File.Delete(pending); }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+            }
+            return false;
+        }
+    }
+
+    internal static void FactoryReset()
+    {
+        if (SaveNamedConfig("backup.cfg"))
+            ExecuteMenuConfig("default.cfg");
+    }
+
+    /// <summary>Execute an explicitly selected menu config through the shared, mounted command interpreter.</summary>
+    internal static void ExecuteMenuConfig(string filename)
+    {
+        if (_interp?.ExecuteFile(filename, forwardUnknownCommands: false) != true)
+        {
+            GD.Print($"[MenuState] couldn't exec {filename}");
             return;
+        }
+
+        // The stock default.cfg reinstates upstream values and binds. ADR-0018 keeps the Vortex layer last.
+        // The boot baseline stays locked, and cvars the scripts do not assign retain their current values.
+        if (filename.Equals("default.cfg", StringComparison.OrdinalIgnoreCase))
+        {
+            _interp.ExecuteFile(ConfigLoader.VortexCommonEntry, forwardUnknownCommands: false);
+            _interp.ExecuteFile("vortex-binds.cfg", forwardUnknownCommands: false);
+        }
+    }
+
+    // DP Host_SaveConfig guards: skip automated runs and sessions that never booted the config chain.
+    private static bool CanSaveConfig() => _booted && _cvars is not null && ConfigSaveSuppressedBy is null;
+
+    private static string SerializeConfig(bool forExec)
+    {
+        var cvars = Cvars;
         var sb = new StringBuilder();
         sb.Append("// VortexArena — saved menu preferences (archived cvars + keybinds). Auto-generated; edits may be overwritten.\n");
-        foreach (string name in _cvars.ArchivedNamesToPersist.OrderBy(n => n, StringComparer.Ordinal))
-            sb.Append($"seta {name} \"{Escape(_cvars.GetString(name))}\"\n");
+        foreach (string name in cvars.ArchivedNamesToPersist.OrderBy(n => n, StringComparer.Ordinal))
+        {
+            string value = Escape(cvars.GetPersistentString(name));
+            // Named configs run through command expansion. The primary config has a literal settings reader.
+            if (forExec) value = value.Replace("$", "$$");
+            sb.Append($"seta {name} \"{value}\"\n");
+        }
 
         // Dump the runtime keybind table (DP Key_WriteBindings) as `bind "KEY" "cmd"` lines so the user's
         // rebinds persist alongside the archived cvars — replacing the legacy user://settings.cfg keybind
@@ -349,13 +575,7 @@ public static class MenuState
         // after binds-xonotic.cfg, so a rebind wins over the default.
         BindInput.WriteBindings(sb);
 
-        using FileAccess? f = FileAccess.Open(UserConfigPath, FileAccess.ModeFlags.Write);
-        if (f is null)
-        {
-            GD.PushWarning($"[MenuState] could not write {UserConfigPath}: {FileAccess.GetOpenError()}");
-            return;
-        }
-        f.StoreString(sb.ToString());
+        return sb.ToString();
     }
 
     /// <summary>Parse a single <c>set</c>/<c>seta</c> line into (name, value), handling a quoted value. </summary>

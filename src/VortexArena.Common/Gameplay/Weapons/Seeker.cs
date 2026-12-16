@@ -210,14 +210,14 @@ public sealed class Seeker : Weapon
         missile.Solid = Solid.BBox;
         missile.Flags = EntFlags.Item; // QC FL_PROJECTILE
         Api.Entities.SetSize(missile, new Vector3(-4, -4, -4), new Vector3(4, 4, 4));
-        Api.Entities.SetOrigin(missile, shot.Origin + offset);
+        Api.Entities.SetOrigin(missile, WeaponFiring.ClampBeforeWarpzone(shot.Origin, shot.Origin + offset));
 
         missile.TakeDamage = DamageMode.Yes; // shootable
         missile.Health = Missile.Health;
         missile.DamageForceScale = Missile.DamageForceScale;
 
         // W_SetupProjVelocity_UP_PRE: velocity = normalize(w_shotdir + up*(speed_up/speed)) * speed.
-        missile.Velocity = WeaponFiring.ProjectileVelocity(shot.Dir, up, Missile.Speed, Missile.SpeedUp);
+        missile.Velocity = WeaponFiring.ProjectileVelocity(actor, shot.Dir, up, Missile.Speed, Missile.SpeedUp);
         missile.Angles = QMath.VecToAngles(missile.Velocity);
 
         // QC seeker.qc:178-179 — flag the seeker missile as a dodgeable hazard (rating = missile damage).
@@ -363,7 +363,7 @@ public sealed class Seeker : Weapon
         Api.Entities.SetOrigin(missile, origin);
 
         // W_SetupProjVelocity_UP_PRE(flac_): w_shotdir*speed + up*speed_up, with random per-shot spread.
-        missile.Velocity = WeaponFiring.ProjectileVelocity(shot.Dir, up, Flac.Speed, Flac.SpeedUp, 0f, Flac.Spread);
+        missile.Velocity = WeaponFiring.ProjectileVelocity(actor, shot.Dir, up, Flac.Speed, Flac.SpeedUp, 0f, Flac.Spread);
         missile.Angles = QMath.VecToAngles(missile.Velocity);
 
         // QC seeker.qc:281-282 — flag the flac projectile as a dodgeable hazard (rating = flac damage).
@@ -442,7 +442,7 @@ public sealed class Seeker : Weapon
         missile.DamageForceScale = Tag.DamageForceScale;
 
         // W_SetupProjVelocity_PRE(tag_): velocity = w_shotdir * speed (with tag_spread, normally 0).
-        missile.Velocity = WeaponFiring.ProjectileVelocity(shot.Dir, Vector3.UnitZ, Tag.Speed, 0f, 0f, Tag.Spread);
+        missile.Velocity = WeaponFiring.ProjectileVelocity(actor, shot.Dir, Vector3.UnitZ, Tag.Speed, 0f, 0f, Tag.Spread);
         missile.Angles = QMath.VecToAngles(missile.Velocity);
 
         // QC seeker.qc:498-499 — flag the tag missile as a dodgeable hazard (rating = hardcoded 50).
@@ -610,6 +610,9 @@ public sealed class Seeker : Weapon
     // QC the Seeker refire/animtime are sub-weapon-specific (missile/tag/flac), and which sub-weapon a mode
     // uses depends on g_balance_seeker_type: type 1 -> primary=missile, secondary=tag; type 0 -> primary=tag,
     // secondary=flac. Mirror that selection here (the default _primary_/_secondary_ cvar convention misses it).
+    // seeker.qc wr_think: missile, tag and flac all use weapon_thinkf(WFRAME_FIRE2, ...), primary included.
+    public override int FireFrameFor(FireMode fire) => WFrameFire2;
+
     public override float RefireFor(FireMode fire)
     {
         bool secondary = fire == FireMode.Secondary;
@@ -636,6 +639,10 @@ public sealed class Seeker : Weapon
     // in type 1 the missiles ARE the primary (lead at missile_speed). The flac/secondary is not bot-driven (the
     // homing missiles do the work), so the default primary-only press stands; this hook only supplies the per-type
     // lead speed. Non-lobbed, so the brain's straight-line lead applies.
+    // QC wr_aim passes shot_accurate = false to bot_aim (seeker.qc:536,538): this weapon fires on a
+    // deliberately WIDE fire-deviation cone (f = 1.6), independent of whether it is hitscan.
+    public override bool? BotAimAccurate() => false;
+
     public override float BotAimShotSpeed(float defaultSpeed)
         => Type == 1 ? Missile.Speed : Tag.Speed;
 }

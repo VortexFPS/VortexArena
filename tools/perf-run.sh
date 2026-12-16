@@ -5,9 +5,11 @@
 #   perf-run.sh pvs_off  35 --cvar r_pvs_cull 0
 # Env: PERF_MAP (default catharsis), PERF_BOTS (default 6), PERF_DEBUG=1 (Godot console binary
 # on the project instead of the release export — NOT release-representative),
-# PERF_USERDIR (capture profile dir; default _scratch/perf-userdir, "real" = the daily ~/XonData).
+# PERF_USERDIR (capture profile dir; default _scratch/perf-userdir, "real" = the daily ~/XonData),
+# PERF_BASELINE (path to a perf_*.json to --diff against; the twin of perf-run.ps1's -Baseline).
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+. "$ROOT/tools/lib/run-timeout.sh"   # portable `timeout` (absent on macOS)
 LABEL="${1:-run}"; SECS="${2:-35}"; shift 2 || true
 MAP="${PERF_MAP:-catharsis}"; BOTS="${PERF_BOTS:-6}"
 
@@ -24,19 +26,41 @@ else
 fi
 
 if [ "${PERF_DEBUG:-0}" = "1" ]; then
-    EXE="/c/Program Files/Godot/Godot_v4.6.3-stable_mono_win64_console.exe"
+    # Debug capture runs the project through the editor binary rather than an export.
+    . "$ROOT/tools/lib/find-godot.sh"
+    EXE="$(find_godot "$ROOT")" || { godot_not_found "$ROOT"; exit 1; }
     EXTRA_ARGS=(--path "$ROOT")
 else
-    EXE="$ROOT/dist/windows-client/VortexArena.exe"
+    # The export for THIS platform. Hardcoding the Windows path made every non-Windows capture impossible;
+    # the presets and their output names are export_presets.cfg's, mirrored in tools/package.sh.
+    case "$(uname -s)" in
+        Darwin) PRESET="macos-client"; EXE="$ROOT/dist/macos-client/VortexArena.app/Contents/MacOS/VortexArena" ;;
+        Linux)  PRESET="linux-client"; EXE="$ROOT/dist/linux-client/VortexArena.x86_64" ;;
+        *)      PRESET="windows-client"; EXE="$ROOT/dist/windows-client/VortexArena.exe" ;;
+    esac
     EXTRA_ARGS=()
-    [ -x "$EXE" ] || { echo "!!! release export missing at $EXE — export windows-client first (or PERF_DEBUG=1)"; exit 1; }
+    [ -x "$EXE" ] || { echo "!!! release export missing at $EXE — run: ./vx export --preset $PRESET   (or PERF_DEBUG=1)"; exit 1; }
+
+    # POINT the build at the content; do not lay content out around it. The export excludes data/* from the
+    # pck, so without this the binary launches, mounts NOTHING, self-quits and writes a session log full of
+    # flattering numbers for a game that loaded nothing — which is precisely how the first capture of the
+    # menu-warm investigation came back clean. That is still the failure being guarded against; only the
+    # remedy changed (2026-08-03).
+    #
+    # This used to symlink/junction data/ beside the binary. `--data` (Main.cs) is the same guarantee with
+    # nothing left on disk — and the link was not free: tools/package.sh writes to that exact path, so an
+    # rsync --delete or rm -rf aimed there resolved straight into the committed content tree. It also does
+    # not perturb the capture: --data changes path resolution at startup, not frame times.
+    EXTRA_ARGS+=(--data "$ROOT/data")
 fi
 
 powershell -NoProfile -Command "Get-Process Godot*,VortexArena* -ErrorAction SilentlyContinue | Stop-Process -Force" 2>/dev/null
 BEFORE=$(ls -t "$LOGDIR"/*.log 2>/dev/null | head -1)
 echo ">>> [$LABEL] $MAP + $BOTS bots, ${SECS}s  extra: $*"
 # Pinned capture profile (later --cvar wins, so caller flags override the pins — see perf-run.ps1
-# for the rationale per pin; cl_maxfps 0 = truly uncapped since 2026-07-06, captures measure peak).
+# for the rationale per pin; cl_maxfps 0 = truly uncapped since 2026-07-06, captures measure peak;
+# cl_frameprofiler_rendertime 1 buys the rcpu/gpu split that the game defaults OFF, and both arms of
+# an A/B pay it equally — never diff a rendertime=1 capture against a rendertime=0 one).
 # PERF_SCENARIO=idle opts out of the demo (spectated-bot gameplay) scenario.
 SCENARIO_ARGS=()
 if [ "${PERF_SCENARIO:-demo}" = "demo" ]; then
@@ -45,10 +69,15 @@ if [ "${PERF_SCENARIO:-demo}" = "demo" ]; then
                    --cvar g_forced_respawn 1
                    --cvar bot_ai_weapon_rotate 8)
 fi
-timeout $((SECS+60)) "$EXE" "${EXTRA_ARGS[@]}" --host "$MAP" --gametype dm --bots "$BOTS" \
+# ${arr[@]+"${arr[@]}"} rather than "${arr[@]}": under `set -u`, macOS's bash 3.2 treats expanding an EMPTY
+# array as an unbound variable and aborts. bash 4.4+ does not, which is why this only ever failed off the dev
+# box. EXTRA_ARGS carries --path on a PERF_DEBUG run and --data on a release capture, so it is no longer
+# empty either way — the guard stays regardless, since which branch fills it is not this line's business.
+run_with_timeout $((SECS+60)) "$EXE" ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} --host "$MAP" --gametype dm --bots "$BOTS" \
     --cvar cl_frameprofiler 2 --cvar cl_frameprofiler_hitchms 8 \
+    --cvar cl_frameprofiler_rendertime 1 \
     --cvar cl_autopause 0 --cvar cl_portal_render 0 --cvar vid_vsync 0 --cvar cl_maxfps 0 \
-    "${SCENARIO_ARGS[@]}" \
+    ${SCENARIO_ARGS[@]+"${SCENARIO_ARGS[@]}"} \
     "$@" --quit-after-seconds "$SECS" > "$ROOT/_scratch/perf_${LABEL}.out" 2>&1
 sleep 2   # session-log writer flush
 NEW=$(ls -t "$LOGDIR"/*.log 2>/dev/null | head -1)
@@ -56,4 +85,16 @@ if [ "$NEW" = "${BEFORE:-}" ] || [ -z "$NEW" ]; then
     echo "!!! no new session log (boot failed?) — see _scratch/perf_${LABEL}.out"; tail -20 "$ROOT/_scratch/perf_${LABEL}.out"; exit 1
 fi
 echo ">>> [$LABEL] session: $(basename "$NEW")"
-python "$ROOT/tools/perf-report.py" "$NEW" --json "$ROOT/_scratch/perf_${LABEL}.json"
+. "$ROOT/tools/lib/find-python.sh"
+PYTHON="$(find_python)" || { python_not_found; exit 1; }
+# PERF_BASELINE is the .sh counterpart of perf-run.ps1's -Baseline. Its absence was drift, not design: the
+# two scripts are documented as twins, and perf-smoke's --live gate has nothing to compare against without it.
+REPORT_ARGS=("$NEW" --json "$ROOT/_scratch/perf_${LABEL}.json")
+if [ -n "${PERF_BASELINE:-}" ]; then
+    if [ -f "$PERF_BASELINE" ]; then
+        REPORT_ARGS+=(--diff "$PERF_BASELINE")
+    else
+        echo ">>> baseline '$PERF_BASELINE' not found — reporting without a diff" >&2
+    fi
+fi
+"$PYTHON" "$ROOT/tools/perf-report.py" "${REPORT_ARGS[@]}"

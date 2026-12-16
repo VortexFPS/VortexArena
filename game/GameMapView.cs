@@ -1,6 +1,7 @@
 using System.Collections.Generic;
 using System.Globalization;
 using VortexArena.Formats.Bsp;
+using VortexArena.Formats.Vmap;
 using VortexArena.Common.Gameplay;
 using VortexArena.Engine.Collision;
 
@@ -26,6 +27,46 @@ public static class GameMapView
     /// </summary>
     public static IReadOnlySet<int>? ComputeDroppedSubmodels(BspData bsp, string gametype)
     {
+        IReadOnlySet<int> dropped = MapEntityFilter.DroppedSubmodels(bsp, GametypeContext(bsp, gametype));
+        return dropped.Count == 0 ? null : dropped;
+    }
+
+    /// <summary>
+    /// <see cref="VmapDocument"/> counterpart of <see cref="ComputeDroppedSubmodels(BspData, string)"/>:
+    /// resolves which inline <c>"*N"</c> brush entities <paramref name="gametype"/> drops so render and
+    /// collision agree on <c>.vmap</c> maps just as they do on compiled <c>.bsp</c> maps.
+    /// </summary>
+    public static IReadOnlySet<int>? ComputeDroppedSubmodels(VmapDocument doc, string gametype)
+    {
+        IReadOnlySet<int> dropped = MapEntityFilter.DroppedSubmodels(doc, GametypeContext(doc, gametype));
+        return dropped.Count == 0 ? null : dropped;
+    }
+
+    public static MapEntityFilter.GametypeContext GametypeContext(VmapDocument doc, string gametype)
+    {
+        string shortName = string.IsNullOrWhiteSpace(gametype) ? "dm" : gametype.Trim();
+        GameType? gt = GameTypes.ByName(shortName);
+        bool teamplay = gt?.TeamGame ?? false;
+
+        bool haveTeamSpawns = false;
+        foreach (VmapEntity ent in doc.Entities)
+        {
+            if (string.IsNullOrEmpty(ent.ClassName)
+                || !ent.ClassName.StartsWith("info_player_", System.StringComparison.Ordinal))
+                continue;
+            if (ent.Fields.TryGetValue("team", out string? tm) && float.TryParse(tm,
+                    NumberStyles.Float, CultureInfo.InvariantCulture, out float tv) && tv != 0f)
+            {
+                haveTeamSpawns = true;
+                break;
+            }
+        }
+
+        return new MapEntityFilter.GametypeContext(shortName, teamplay, haveTeamSpawns);
+    }
+
+    public static MapEntityFilter.GametypeContext GametypeContext(BspData bsp, string gametype, bool embedded = false)
+    {
         string shortName = string.IsNullOrWhiteSpace(gametype) ? "dm" : gametype.Trim();
 
         // teamplay: the active gametype's team flag (QC GAMETYPE_FLAG_TEAMPLAY → teamplay). DM / unknown = FFA.
@@ -35,7 +76,8 @@ public static class GameMapView
         // have_team_spawns: does the map ship team-tagged spawn points? (QC have_team_spawns > 0 — set when any
         // info_player_* carries a non-zero "team"). Only meaningful in team games; cheap to compute regardless.
         bool haveTeamSpawns = false;
-        foreach (IReadOnlyDictionary<string, string> ent in bsp.Entities)
+        var entities = embedded ? bsp.EmbeddedEntities ?? bsp.Entities : bsp.Entities;
+        foreach (IReadOnlyDictionary<string, string> ent in entities)
         {
             if (!ent.TryGetValue("classname", out string? cn) || cn is null ||
                 !cn.StartsWith("info_player_", System.StringComparison.Ordinal))
@@ -48,8 +90,6 @@ public static class GameMapView
             }
         }
 
-        var ctx = new MapEntityFilter.GametypeContext(shortName, teamplay, haveTeamSpawns);
-        IReadOnlySet<int> dropped = MapEntityFilter.DroppedSubmodels(bsp, ctx);
-        return dropped.Count == 0 ? null : dropped;
+        return new MapEntityFilter.GametypeContext(shortName, teamplay, haveTeamSpawns);
     }
 }

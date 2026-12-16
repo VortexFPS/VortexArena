@@ -19,16 +19,40 @@ public sealed class MasterServerLink : IDisposable
 {
     private readonly UdpClient _udp;
 
+    /// <summary>The wildcard of this link's family — Receive needs a sender placeholder of the socket's own family.</summary>
+    private readonly IPAddress _any;
+
     /// <summary>The local UDP endpoint actually bound (port is ephemeral when 0 was requested).</summary>
     public IPEndPoint LocalEndPoint => (IPEndPoint)_udp.Client.LocalEndPoint!;
 
-    public MasterServerLink(int localPort = 0)
+    /// <summary>The address family this link sends and receives on (IPv4 unless asked otherwise).</summary>
+    public AddressFamily Family { get; }
+
+    /// <param name="localPort">Port to bind; 0 = ephemeral.</param>
+    /// <param name="family">IPv4 (the default, and what every server-side caller uses) or IPv6 — the client
+    /// browser opens a second, IPv6 link for the masters that publish only an IPv6 address.</param>
+    public MasterServerLink(int localPort = 0, AddressFamily family = AddressFamily.InterNetwork)
     {
-        _udp = new UdpClient(new IPEndPoint(IPAddress.Any, localPort));
+        Family = family;
+        _any = family == AddressFamily.InterNetworkV6 ? IPAddress.IPv6Any : IPAddress.Any;
+        _udp = new UdpClient(new IPEndPoint(_any, localPort));
         _udp.Client.Blocking = false;
     }
 
     // ---- events (raised from Poll) ----
+
+    /// <summary>
+    /// How many datagrams one <see cref="Poll"/> will drain. BUDGETED: an unauthenticated UDP flood (rcon
+    /// getchallenge spam, master noise) would otherwise pin the calling thread inside the drain and stop the
+    /// sim from ticking at all. Anything left over is read next frame — the socket buffer is the queue.
+    ///
+    /// <para>A CLIENT-side browser link raises this a long way, because there the leftovers are not a backlog
+    /// to work through later but measurement error: the browser times a server's ping from when it sent the
+    /// probe to when it reads the reply, so a reply that waits several frames for a drain slot reports the
+    /// queue depth rather than the round trip. A browser link only ever receives answers to probes it sent,
+    /// so there is no flood for the low budget to protect it from.</para>
+    /// </summary>
+    public int MaxPacketsPerPoll { get; set; } = 64;
 
     /// <summary>A master replied with a server list (client browser). The list is (ip, port) game servers.</summary>
     public event Action<IReadOnlyList<(IPAddress ip, int port)>>? ServerListReceived;
@@ -38,6 +62,12 @@ public sealed class MasterServerLink : IDisposable
 
     /// <summary>A client asked this (server) for its info — answer with <see cref="SendInfoResponse"/>.</summary>
     public event Action<IPEndPoint, string>? GetInfoRequested;
+
+    /// <summary>DS-6: a connectionless <c>rcon</c>/<c>srcon</c>/<c>getchallenge</c> packet arrived. Arg is the RAW
+    /// OOB body (header already stripped) — passed as bytes, not a string, because a secure srcon packet embeds a
+    /// raw 16-byte HMAC that ASCII-decoding would corrupt. The server hands it to <see cref="RconProtocol"/> and
+    /// replies via <see cref="SendRaw"/>. Null handler = rcon disabled (the packet is ignored).</summary>
+    public event Action<IPEndPoint, byte[]>? RconReceived;
 
     // =====================================================================================
     //  Send (server + client)
@@ -81,7 +111,7 @@ public sealed class MasterServerLink : IDisposable
     /// <summary>Drain pending datagrams (non-blocking) and raise the matching event for each recognised message.</summary>
     public void Poll()
     {
-        while (true)
+        for (int i = 0; i < MaxPacketsPerPoll; i++)
         {
             byte[] data;
             IPEndPoint from;
@@ -89,7 +119,7 @@ public sealed class MasterServerLink : IDisposable
             {
                 if (_udp.Available <= 0)
                     return;
-                var ep = new IPEndPoint(IPAddress.Any, 0);
+                var ep = new IPEndPoint(_any, 0);
                 data = _udp.Receive(ref ep);
                 from = ep;
             }
@@ -98,7 +128,11 @@ public sealed class MasterServerLink : IDisposable
                 return; // would-block / transient — done for this frame
             }
 
-            Dispatch(data, from);
+            // Dispatch runs handler code (rcon auth + command execution + the reply send). A throw here used
+            // to escape Poll → PumpMasterServer → _Process and take the whole frame loop down; one bad packet
+            // or an oversized reply must never do that.
+            try { Dispatch(data, from); }
+            catch (Exception ex) { VortexArena.Common.Diagnostics.Log.Warn($"[master] dropped packet: {ex.Message}"); }
         }
     }
 
@@ -116,6 +150,16 @@ public sealed class MasterServerLink : IDisposable
         {
             InfoReceived?.Invoke(from, MasterServerProtocol.ParseInfoResponse(data));
         }
+        // DS-6: rcon / srcon / getchallenge — the server-console-over-UDP verbs. Detected on the ASCII PREFIX
+        // (intact even in a binary srcon packet) but forwarded as RAW bytes so the embedded 16-byte HMAC survives.
+        // "getchallenge" is checked before "getinfo" (both start with "get") so a challenge request isn't mistaken
+        // for an info probe.
+        else if (text.StartsWith("getchallenge", StringComparison.Ordinal)
+              || text.StartsWith("srcon ", StringComparison.Ordinal)
+              || text.StartsWith("rcon ", StringComparison.Ordinal))
+        {
+            RconReceived?.Invoke(from, body.ToArray());
+        }
         else if (text.StartsWith("getinfo", StringComparison.Ordinal))
         {
             // a client probing this server — pass the challenge token (everything after "getinfo ").
@@ -124,6 +168,10 @@ public sealed class MasterServerLink : IDisposable
             GetInfoRequested?.Invoke(from, challenge);
         }
     }
+
+    /// <summary>DS-6: send a pre-built connectionless packet (rcon reply / challenge reply) to <paramref name="to"/>.
+    /// The bytes already include the OOB header (<see cref="RconProtocol"/> builds them).</summary>
+    public void SendRaw(IPEndPoint to, byte[] packet) => _udp.Send(packet, packet.Length, to);
 
     public void Dispose() => _udp.Dispose();
 }

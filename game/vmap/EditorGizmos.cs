@@ -1,5 +1,6 @@
 using Godot;
 using VortexArena.Formats.Vmap;
+using VortexArena.Game.Editor.Hud;
 using NVec3 = System.Numerics.Vector3;
 
 namespace VortexArena.Game.Vmap;
@@ -21,8 +22,14 @@ public sealed partial class EditorGizmos : Node3D
 {
     private static readonly Color HoverColor = new(1f, 0.85f, 0.3f, 0.9f);
     private static readonly Color SelectionColor = new(0.35f, 0.9f, 1f, 0.95f);
+    private static readonly Color StartGhostColor = new(0.60f, 0.78f, 0.96f, 0.34f);
     private static readonly Color GhostColor = new(0.4f, 1f, 0.55f, 0.85f);
     private static readonly Color SnapColor = new(1f, 0.4f, 0.85f, 1f);
+    private static readonly Color SnapGuideColor = new(0.55f, 0.80f, 1f, 0.95f);
+    private static readonly Color PlayerGhostWireColor = new(0.42f, 0.88f, 1f, 0.85f);
+    private static readonly Color PlayerGhostEyeColor = new(1f, 0.78f, 0.25f, 0.95f);
+    private static readonly Color PlayerGhostCrouchColor = new(0.42f, 0.88f, 1f, 0.40f);
+    private static readonly Color ReachRefFloorColor = new(0.75f, 0.90f, 1f, 0.75f);
     private static readonly Color WireColor = new(0.55f, 0.65f, 0.75f, 0.5f);
 
     /// <summary>Half-size of the cross drawn at a picked vertex, in world units.</summary>
@@ -120,29 +127,60 @@ public sealed partial class EditorGizmos : Node3D
 
         bool anything = false;
 
-        // --- selection ---
+        // --- K4/K5/K6 Blocks workspace: amber ghost box, fill/break volume, stamp preview, and 2-click jump-pad arcs ---
+        if (c.BlocksWorkspaceActive)
+        {
+            anything |= DrawBlocksWorkspaceGhost(c, doc);
+            if (c.ShowEntityLinks || c.ShowJumpPadArcs)
+                anything |= DrawEntityLinksAndJumpPads(c, doc);
+            if (c.ShowPlayerGhost)
+                anything |= DrawPlayerSizeGhost(c);
+            EmitOverlaySurfaces();
+            return;
+        }
+
+        // --- selection (or start-origin faint wireframe ghost while dragging, H9) ---
         if (c.Session is { } session)
         {
+            Color selColor = c.IsDragging ? StartGhostColor : SelectionColor;
+            float selFill = c.IsDragging ? 0f : 0.16f;
             foreach (VmapSelection sel in session.Selection)
-                anything |= DrawSelection(doc, sel, SelectionColor, NVec3.Zero, fillAlpha: 0.16f);
+                anything |= DrawSelection(doc, sel, selColor, NVec3.Zero, fillAlpha: selFill);
         }
 
         // --- hover (skipped mid-drag: the ghost already says what is moving) ---
         if (!c.IsDragging && c.Hover.Hit)
             anything |= DrawSelection(doc, c.Hover.Selection, HoverColor, NVec3.Zero, fillAlpha: 0.10f);
 
-        // --- drag ghost: the same outline, offset by the pending delta ---
-        if (c.IsDragging && c.DragDelta != NVec3.Zero)
+        // --- drag ghost + snap guide alignment line (H9) ---
+        if (c.IsDragging)
         {
-            anything |= DrawSelection(doc, c.DragSelection, GhostColor, c.DragDelta, fillAlpha: 0.24f);
-
-            // --- snap hint: mark the feature the drag latched onto ---
-            VmapPicking.SnapResult snap = c.DragSnap;
-            if (snap.Snapped && snap.TargetPoints is { Count: > 0 })
+            if (c.DragDelta != NVec3.Zero)
             {
-                if (snap.TargetPoints.Count >= 2)
+                if (c.DragSelection.Kind is VmapSelectionKind.Brush or VmapSelectionKind.Patch or VmapSelectionKind.Entity
+                    && c.Session is { } dragSession && dragSession.Selection.Count > 1)
+                {
+                    foreach (VmapSelection sel in dragSession.Selection)
+                        anything |= DrawSelection(doc, sel, GhostColor, c.DragDelta, fillAlpha: 0.22f);
+                }
+                else
+                {
+                    anything |= DrawSelection(doc, c.DragSelection, GhostColor, c.DragDelta, fillAlpha: 0.24f);
+                }
+            }
+
+            // --- snap hint + dashed alignment guide line to DragSnap.Position ---
+            VmapPicking.SnapResult snap = c.DragSnap;
+            if (snap.Snapped)
+            {
+                if (snap.TargetPoints is { Count: >= 2 })
                     Line(snap.TargetPoints[0], snap.TargetPoints[1], SnapColor);
-                DrawCross(snap.Position, VertexMarker * 1.5f, SnapColor);
+
+                NVec3 guideFrom = c.DragStartPoint + c.DragDelta;
+                if ((snap.Position - guideFrom).LengthSquared() > 1f)
+                    DrawDashedLine(guideFrom, snap.Position, SnapGuideColor, dashLength: 10f, gapLength: 7f);
+
+                DrawCross(snap.Position, VertexMarker * 1.6f, SnapColor);
                 anything = true;
             }
         }
@@ -161,6 +199,16 @@ public sealed partial class EditorGizmos : Node3D
         if (c.ShowVertices || c.ShowCollision)
             anything |= DrawOverlays(c, doc);
 
+        // --- T15: entity target links and ballistic jump-pad trajectory arcs ---
+        if (c.ShowEntityLinks || c.ShowJumpPadArcs)
+            anything |= DrawEntityLinksAndJumpPads(c, doc);
+
+        // --- H10 / §9 scale aids: player-size ghost & ledge reachability overlay ---
+        if (c.ShowPlayerGhost)
+            anything |= DrawPlayerSizeGhost(c);
+        if (c.ShowReachOverlay)
+            anything |= DrawReachOverlay(c, doc);
+
         // --- patch control lattice: the grab targets, drawn as the grid they form (§11.9) ---
         if (c.Tool == EditorTool.Patch && c.Mode == ToolMode.ControlPoints)
             anything |= DrawControlLattice(c);
@@ -175,18 +223,29 @@ public sealed partial class EditorGizmos : Node3D
             anything |= DrawClipboardGhost(c, pasteAt);
         }
 
+        // --- T11/T12 Shape Builder live ghost wireframe + translucent wash ---
+        if (c.ShapeBuilder.IsActive)
+        {
+            anything |= DrawShapeBuilderGhost(c);
+        }
+
         // --- manipulator handles: drawn from the SAME list the ray test picks against, so the arrow you can
         //     see and the thing you can grab are one description rather than two that drift apart ---
         if (c.HandleList.Count > 0)
         {
-            DrawHandles(c.HandleList, c.HoverHandle);
+            DrawHandles(c.HandleList, c.HoverHandle, c.ColorblindAxes);
             anything = true;
         }
 
         // Only open a surface when there is something to put in it: ImmediateMesh errors on SurfaceEnd with no
         // vertices, and an idle editor (nothing hovered, nothing selected) is the common case.
-        _overlayMesh.ClearSurfaces();
         _ = anything;
+        EmitOverlaySurfaces();
+    }
+
+    private void EmitOverlaySurfaces()
+    {
+        _overlayMesh.ClearSurfaces();
 
         // Fills first, outlines second: the translucent face wash reads as "this is the thing", and drawing the
         // crisp outline over it keeps the exact boundary legible against busy level art.
@@ -236,12 +295,12 @@ public sealed partial class EditorGizmos : Node3D
     /// handle re-selects instead of transforming, so knowing whether you are on one is the difference between
     /// the edit you meant and starting over.
     /// </summary>
-    private void DrawHandles(IReadOnlyList<EditorHandle> handles, EditorHandle? hovered)
+    private void DrawHandles(IReadOnlyList<EditorHandle> handles, EditorHandle? hovered, bool colorblindAxes)
     {
         foreach (EditorHandle h in handles)
         {
             bool active = hovered is { } hv && Same(hv, h);
-            Color color = active ? AxisActive : ColorFor(h.Axis);
+            Color color = active ? AxisActive : ColorFor(h.Axis, colorblindAxes);
 
             switch (h.Kind)
             {
@@ -661,11 +720,14 @@ public sealed partial class EditorGizmos : Node3D
     private static bool Same(EditorHandle a, EditorHandle b)
         => a.Kind == b.Kind && a.Axis == b.Axis && a.Axis2 == b.Axis2 && a.Sign == b.Sign;
 
-    private static Color ColorFor(NVec3 axis)
+    private static Color ColorFor(NVec3 axis, bool colorblindAxes)
     {
-        if (MathF.Abs(axis.X) > 0.5f && MathF.Abs(axis.Y) < 0.5f && MathF.Abs(axis.Z) < 0.5f) return AxisX;
-        if (MathF.Abs(axis.Y) > 0.5f && MathF.Abs(axis.Z) < 0.5f) return AxisY;
-        if (MathF.Abs(axis.Z) > 0.5f) return AxisZ;
+        (Color cx, Color cy, Color cz) = colorblindAxes
+            ? EditorHudPalette.AxisColors(true)
+            : (AxisX, AxisY, AxisZ);
+        if (MathF.Abs(axis.X) > 0.5f && MathF.Abs(axis.Y) < 0.5f && MathF.Abs(axis.Z) < 0.5f) return cx;
+        if (MathF.Abs(axis.Y) > 0.5f && MathF.Abs(axis.Z) < 0.5f) return cy;
+        if (MathF.Abs(axis.Z) > 0.5f) return cz;
         return UniformColor;
     }
 
@@ -770,8 +832,28 @@ public sealed partial class EditorGizmos : Node3D
     private bool DrawSelection(VmapDocument doc, VmapSelection sel, Color color, NVec3 offset, float fillAlpha = 0f)
     {
         EditorController c0 = _controller!;
-        if (sel.IsEmpty || doc.FindBrush(sel.BrushId) is not { } brush)
+        if (sel.IsEmpty)
             return false;
+
+        if (sel.Kind == VmapSelectionKind.Entity)
+        {
+            foreach (VmapPickIndex.EntityEntry ee in c0.PickIndex.Entities)
+            {
+                if (ee.Entity.Id != sel.EntityId)
+                    continue;
+                DrawAabb(ee.Mins + offset, ee.Maxs + offset, color);
+                return true;
+            }
+            return false;
+        }
+
+        VmapBrush? resolvedBrush = null;
+        if (sel.Kind != VmapSelectionKind.Patch)
+        {
+            resolvedBrush = doc.FindBrush(sel.BrushId);
+            if (resolvedBrush is null)
+                return false;
+        }
 
         switch (sel.Kind)
         {
@@ -790,11 +872,13 @@ public sealed partial class EditorGizmos : Node3D
 
             case VmapSelectionKind.Face:
             {
+                VmapBrush brush = resolvedBrush!;
                 if (sel.FaceIndex < 0 || sel.FaceIndex >= brush.Faces.Count)
                     return false;
                 Vector3[] w = ToGodot(VmapWinding.BuildFaceWinding(brush, sel.FaceIndex), offset);
                 DrawLoop(w, color);
-                FillPolygon(w, new Color(color.R, color.G, color.B, fillAlpha));
+                if (fillAlpha > 0f)
+                    FillPolygon(w, new Color(color.R, color.G, color.B, fillAlpha));
                 return w.Length >= 3;
             }
 
@@ -827,6 +911,7 @@ public sealed partial class EditorGizmos : Node3D
 
             case VmapSelectionKind.Brush:
             {
+                VmapBrush brush = resolvedBrush!;
                 NVec3[][] windings = VmapWinding.BuildBrushWindings(brush);
                 bool drew = false;
                 for (int i = 0; i < windings.Length; i++)
@@ -835,7 +920,8 @@ public sealed partial class EditorGizmos : Node3D
                     if (w.Length < 3)
                         continue;
                     DrawLoop(w, color);
-                    FillPolygon(w, new Color(color.R, color.G, color.B, fillAlpha * 0.6f));
+                    if (fillAlpha > 0f)
+                        FillPolygon(w, new Color(color.R, color.G, color.B, fillAlpha * 0.6f));
                     drew = true;
                 }
                 return drew;
@@ -928,6 +1014,210 @@ public sealed partial class EditorGizmos : Node3D
             return;
         for (int i = 0; i < points.Length; i++)
             Line(points[i], points[(i + 1) % points.Length], color);
+    }
+
+    /// <summary>
+    /// H10 / §9 player-size ghost: draws the exact Xonotic standing player bounding box
+    /// (<c>32 × 32 × 69u</c>), an eye-level ring at <c>+59u</c>, and a subtle crouch-height ring at
+    /// <c>+49u</c> so the mapper can judge doorway, hallway, and cover scale directly in-world.
+    /// </summary>
+    private bool DrawPlayerSizeGhost(EditorController c)
+    {
+        if (!c.TryGetPlayerGhostFloor(out NVec3 floor))
+            return false;
+
+        EditorScaleAidsModel.ComputePlayerHullAtFloor(floor, out NVec3 mins, out NVec3 maxs, out float eyeZ);
+        DrawAabb(mins, maxs, PlayerGhostWireColor);
+
+        // Translucent vertical side panels so the hull volume reads cleanly against complex brushwork.
+        Color wash = new(PlayerGhostWireColor.R, PlayerGhostWireColor.G, PlayerGhostWireColor.B, 0.08f);
+        Vector3[] front =
+        {
+            Coords.ToGodot(new NVec3(mins.X, mins.Y, mins.Z)),
+            Coords.ToGodot(new NVec3(maxs.X, mins.Y, mins.Z)),
+            Coords.ToGodot(new NVec3(maxs.X, mins.Y, maxs.Z)),
+            Coords.ToGodot(new NVec3(mins.X, mins.Y, maxs.Z)),
+        };
+        Vector3[] back =
+        {
+            Coords.ToGodot(new NVec3(mins.X, maxs.Y, mins.Z)),
+            Coords.ToGodot(new NVec3(maxs.X, maxs.Y, mins.Z)),
+            Coords.ToGodot(new NVec3(maxs.X, maxs.Y, maxs.Z)),
+            Coords.ToGodot(new NVec3(mins.X, maxs.Y, maxs.Z)),
+        };
+        FillPolygon(front, wash);
+        FillPolygon(back, wash);
+
+        // Eye-level ring (+59u above feet, matching StandViewOfs.Z = 35 from origin)
+        NVec3 zAxis = new(0f, 0f, 1f);
+        DrawRing(new NVec3(floor.X, floor.Y, eyeZ), zAxis, 15f, PlayerGhostEyeColor);
+
+        // Crouch crown reference ring (+49u above feet)
+        DrawRing(new NVec3(floor.X, floor.Y, floor.Z + EditorScaleAidsModel.CrouchHeight), zAxis, 14f, PlayerGhostCrouchColor);
+
+        // Footprint cross on the floor
+        DrawCross(floor, VertexMarker * 1.5f, PlayerGhostWireColor);
+        return true;
+    }
+
+    /// <summary>
+    /// H10 / §9 reachability overlay: tints horizontal ledge surfaces within overlay range by whether a
+    /// player standing on the reference floor beneath the camera can step, jump, crouch-jump, or cannot
+    /// reach them (<see cref="EditorScaleAidsModel.ClassifyHeightDelta"/>).
+    /// </summary>
+    private bool DrawReachOverlay(EditorController c, VmapDocument doc)
+    {
+        if (!c.TryGetReferenceFloorZ(out float refFloorZ))
+            return false;
+
+        c.PickIndex.EnsureBuilt(doc, c.GeometryVersion, c.IncludeToolBrushes);
+
+        NVec3 centre = c.OverlayCenter;
+        float range = c.OverlayRange;
+        float rangeSq = range * range;
+        bool drew = false;
+
+        // Mark the reference floor directly under the camera so height colours have a clear datum.
+        DrawRing(new NVec3(centre.X, centre.Y, refFloorZ + 0.5f), new NVec3(0f, 0f, 1f), 16f, ReachRefFloorColor);
+        drew = true;
+
+        var lift = new NVec3(0f, 0f, 0.6f);
+        foreach (VmapPickIndex.Entry entry in c.PickIndex.Entries)
+        {
+            if (entry.Brush.IsToolBrush)
+                continue;
+
+            NVec3 mid = (entry.Mins + entry.Maxs) * 0.5f;
+            if ((mid - centre).LengthSquared() > rangeSq)
+                continue;
+
+            int faceCount = Math.Min(entry.Windings.Length, entry.Brush.Faces.Count);
+            for (int fi = 0; fi < faceCount; fi++)
+            {
+                VmapFace face = entry.Brush.Faces[fi];
+                if (face.Plane.Normal.Z < 0.7f
+                    || (face.SurfaceFlags & VmapGeometryBuilder.SurfaceNoDraw) != 0
+                    || VmapBrush.IsToolMaterial(face.Material))
+                {
+                    continue;
+                }
+
+                NVec3[] winding = entry.Windings[fi];
+                if (winding.Length < 3)
+                    continue;
+
+                float sumZ = 0f;
+                for (int k = 0; k < winding.Length; k++)
+                    sumZ += winding[k].Z;
+                float avgZ = sumZ / winding.Length;
+                float dz = avgZ - refFloorZ;
+                if (dz <= 0.5f || dz > 256f)
+                    continue;
+
+                ReachClass rc = EditorScaleAidsModel.ClassifyHeightDelta(dz);
+                Color tint = EditorHudPalette.ForReachClass(rc);
+                Vector3[] pts = ToGodot(winding, lift);
+                DrawLoop(pts, tint);
+                FillPolygon(pts, new Color(tint.R, tint.G, tint.B, 0.14f));
+                drew = true;
+            }
+        }
+
+        return drew;
+    }
+
+    private static readonly Color ShapeGhostAmberColor = new(1f, 0.68f, 0.20f, 0.92f);
+    private static readonly Color ShapeGhostCyanColor = new(0.32f, 0.88f, 1f, 0.88f);
+    private static readonly Color ShapeGhostBlockedColor = new(1f, 0.36f, 0.42f, 0.92f);
+    private static readonly Color ShapeGhostCutoutColor = new(1f, 0.48f, 0.28f, 0.80f);
+
+    /// <summary>
+    /// Draw the live Shape Builder ghost preview (backlog T11 &amp; T12, mockup 3-D): translucent amber-cyan
+    /// wireframe and face wash driven from <see cref="ShapeBuilderSession.PreviewWindings"/>.
+    /// </summary>
+    private bool DrawShapeBuilderGhost(EditorController c)
+    {
+        ShapeBuilderSession sb = c.ShapeBuilder;
+        if (!sb.IsActive)
+            return false;
+
+        Color wireColor = sb.FitReport.Verdict switch
+        {
+            ShapeFitVerdict.Blocked => ShapeGhostBlockedColor,
+            ShapeFitVerdict.Caution => ShapeGhostAmberColor,
+            _ => sb.Spec.Kind == EditorShapeKind.CutOpening ? ShapeGhostCyanColor : ShapeGhostAmberColor,
+        };
+        Color fillColor = new(wireColor.R, wireColor.G, wireColor.B, 0.14f);
+        bool drew = false;
+
+        IReadOnlyList<NVec3[][]> brushWindings = sb.PreviewWindings;
+        for (int b = 0; b < brushWindings.Count; b++)
+        {
+            NVec3[][] windings = brushWindings[b];
+            for (int f = 0; f < windings.Length; f++)
+            {
+                NVec3[] w = windings[f];
+                if (w.Length < 3)
+                    continue;
+                Vector3[] pts = ToGodot(w, NVec3.Zero);
+                DrawLoop(pts, wireColor);
+                FillPolygon(pts, fillColor);
+                drew = true;
+            }
+        }
+
+        // For CutOpening, also highlight the carved cutout volume distinctly from the frame brushes.
+        if (sb.PreviewCutterWindings is { Length: > 0 } cutterWindings)
+        {
+            Color cutFill = new(ShapeGhostCutoutColor.R, ShapeGhostCutoutColor.G, ShapeGhostCutoutColor.B, 0.10f);
+            for (int f = 0; f < cutterWindings.Length; f++)
+            {
+                NVec3[] w = cutterWindings[f];
+                if (w.Length < 3)
+                    continue;
+                Vector3[] pts = ToGodot(w, NVec3.Zero);
+                DrawLoop(pts, ShapeGhostCutoutColor);
+                FillPolygon(pts, cutFill);
+                drew = true;
+            }
+        }
+
+        // Subtle cyan footprint accent + direction arrow for oriented shapes so facing reads immediately.
+        NVec3 min = sb.Spec.NormalizedMin;
+        NVec3 max = sb.Spec.NormalizedMax;
+        if (sb.Spec.Kind is EditorShapeKind.Ramp or EditorShapeKind.StraightStairs
+            or EditorShapeKind.Arch or EditorShapeKind.CutOpening)
+        {
+            NVec3 dirVec = sb.Spec.NormalizedDirection switch
+            {
+                0 => new NVec3(1f, 0f, 0f),
+                1 => new NVec3(0f, 1f, 0f),
+                2 => new NVec3(-1f, 0f, 0f),
+                _ => new NVec3(0f, -1f, 0f),
+            };
+            NVec3 baseCenter = new((min.X + max.X) * 0.5f, (min.Y + max.Y) * 0.5f, min.Z + 1f);
+            float arrowLen = Math.Clamp(MathF.Min(max.X - min.X, max.Y - min.Y) * 0.45f, 16f, 64f);
+            DrawArrow(baseCenter, dirVec, arrowLen, ShapeGhostCyanColor);
+            drew = true;
+        }
+
+        return drew;
+    }
+
+    private void DrawDashedLine(NVec3 a, NVec3 b, Color color, float dashLength = 10f, float gapLength = 6f)
+    {
+        NVec3 diff = b - a;
+        float len = diff.Length();
+        if (len < 0.01f)
+            return;
+
+        NVec3 dir = diff / len;
+        float step = MathF.Max(1f, dashLength + gapLength);
+        for (float d = 0f; d < len; d += step)
+        {
+            float end = MathF.Min(len, d + dashLength);
+            Line(a + dir * d, a + dir * end, color);
+        }
     }
 
     /// <summary>A three-axis cross marking a point — readable from any angle, unlike a flat square.</summary>

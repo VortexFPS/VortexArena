@@ -1,179 +1,162 @@
 using System;
 using System.Collections.Generic;
-using System.Globalization;
+using System.Linq;
+using System.Text.RegularExpressions;
 using Godot;
+using VortexArena.Common.Menu;
 
 namespace VortexArena.Game.Menu;
 
 /// <summary>
-/// Demos tab — a faithful C# port of <c>XonoticDemoBrowserTab_fill</c>
-/// (qcsrc/menu/xonotic/dialog_media_demo.qc). The QC builds a filter box + an
-/// <c>XonoticDemoList</c> (engine-enumerated *.dem files) with "Auto record demos"
-/// (<c>cl_autodemo</c>), Refresh, Timedemo and Play buttons.
+/// The Demos tab — <c>XonoticDemoBrowserTab_fill</c> (qcsrc/menu/xonotic/dialog_media_demo.qc) on its 17 x 6.5 grid:
+/// the filter box and "Auto record demos" (<c>cl_autodemo</c>) + Refresh half a row down, the demo list
+/// (<see cref="QcNameList"/>, demolist.qc) from row 2, Timedemo and Play under it.
 ///
-/// Wired to the port's demo backend (T62/T63): the list enumerates the recorded <c>.xgd</c> files under
-/// <c>user://demos/</c> (each row shows the demo's map + length from its header), the filter box narrows it
-/// (QC <c>DemoList_Filter_Change</c> — client-side, no cvar), Refresh rescans, and Play / double-click boots
-/// the selected demo through the same <see cref="Net.NetGame.PendingReplayDemo"/> one-shot the console
-/// <c>playdemo</c> command and the <c>--playdemo</c> CLI flag use (via
-/// <see cref="CreateGameScreen.RaiseStartGame"/>, the menu's standard start-a-match seam). Only Timedemo
-/// remains representative (routed through <see cref="MenuCommand"/>, logged as having no backend — the port
-/// has no benchmark playback mode). The <c>cl_autodemo</c> checkbox binds the same cvar the QC binds.
+/// The list is demolist.qc getDemos: <c>demos/*/*.dem</c> and <c>demos/*.dem</c> through the game's file system,
+/// a subdirectory's demos first with their directory in SKINCOLOR_DEMOLIST_SUBDIR, the lot sorted. Play and Timedemo
+/// start playback or benchmarking through the legacy viewer.
+///
+/// After them come the port's own recordings (T62/T63): the <c>.xgd</c> files under <c>user://demos/</c>, which
+/// the <c>record</c> command and <c>cl_autodemo</c> write. Those live in the user data folder, not the game's file
+/// system, so they are enumerated separately, shown with their extension, and filtered by the same glob. Play hands
+/// either kind to <see cref="MenuCommand.PlayDemo"/>, and the Shell routes by extension: <c>.xgd</c> to the native
+/// replay host, <c>.dem</c> to the legacy viewer.
 /// </summary>
-public partial class DialogMediaDemo : Control
+public partial class DialogMediaDemo : QcTab
 {
-    /// <summary>One enumerated demo file: where it is + what its header says (display fields).</summary>
-    private readonly struct DemoRow
-    {
-        public readonly string Path;      // absolute path, handed to PendingReplayDemo
-        public readonly string FileName;  // bare name, the filter's subject (QC filters on the file name)
-        public readonly string Display;   // list row text
-        public readonly string MapName;   // from the header; "" when unreadable
-        public readonly string Gametype;  // from the header (the recorded match's mode)
-        public readonly bool Playable;
+    private QcNameList _list = null!;
+    private List<(string Name, string Path)> _demos = new();
+    private string? _filter;
 
-        public DemoRow(string path, string fileName, string display, string mapName, string gametype, bool playable)
-        {
-            Path = path;
-            FileName = fileName;
-            Display = display;
-            MapName = mapName;
-            Gametype = gametype;
-            Playable = playable;
-        }
+    public DialogMediaDemo() : base(rows: 17f, columns: 6.5f, intendedWidth: 0.96f) { }
+
+    protected override void Fill()
+    {
+        _list = new QcNameList(skinColor: true);
+        _list.ItemActivated += _ => StartDemo();
+
+        GotoRC(0.5f, 0); SetFirstColumn(CurrentColumn);
+            TD(1, 0.6f, Qc.Label("Filter:", 1f));
+            var filter = TD(1, 2.9f, QcLook.InputBox(new LineEdit()));
+                filter.TextChanged += t => { _filter = Glob(t); GetDemos(); };
+
+        GotoRC(0.5f, 3.7f);
+            TD(1, 1.5f, Qc.Check(0, "cl_autodemo", "Auto record demos"));
+            TD(1, 1, Qc.Button("Refresh", GetDemos));
+
+        GotoRC(2, 0);
+            TD(Rows - 3, Columns, _list);
+
+        GotoRC(Rows - 1, 0);
+            TD(1, Columns / 2, Qc.Button("Timedemo", TimeDemo, "Benchmark how fast your computer can run the highlighted demo"));
+            TD(1, Columns / 2, Qc.Button("Play", StartDemo));
+
+        GetDemos();
     }
 
-    private readonly List<DemoRow> _demos = new();      // full scan result
-    private readonly List<int> _visible = new();        // indexes into _demos after the filter
-    private ItemList _list = null!;
-    private LineEdit _filter = null!;
-    private Label _note = null!;
+    /// <summary>DemoList_Filter_Change: a plain word matches anywhere in the name.</summary>
+    internal static string? Glob(string text)
+        => text.Length == 0 ? null : text.Contains('*') || text.Contains('?') ? text : "*" + text + "*";
 
-    public override void _Ready()
+    internal static bool Matches(string name, string? glob)
+        => glob is null || Regex.IsMatch(name, "^" + Regex.Escape(glob).Replace("\\*", ".*").Replace("\\?", ".") + "$",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
+    /// <summary>XonoticDemoList_getDemos.</summary>
+    private void GetDemos()
     {
-        SizeFlagsHorizontal = SizeFlags.ExpandFill;
-        SizeFlagsVertical = SizeFlags.ExpandFill;
-
-        var margin = new MarginContainer();
-        margin.SetAnchorsPreset(LayoutPreset.FullRect);
-        foreach (string side in new[] { "margin_left", "margin_right", "margin_top", "margin_bottom" })
-            margin.AddThemeConstantOverride(side, 16);
-        AddChild(margin);
-
-        var box = new VBoxContainer { SizeFlagsHorizontal = SizeFlags.ExpandFill, SizeFlagsVertical = SizeFlags.ExpandFill };
-        box.AddThemeConstantOverride("separation", 8);
-        margin.AddChild(box);
-
-        // Top row: filter (QC makeXonoticInputBox + DemoList_Filter_Change — no cvar; live client-side filter)
-        // and "Auto record demos" + Refresh.
-        _filter = new LineEdit { PlaceholderText = "Filter demos…", SizeFlagsHorizontal = SizeFlags.ExpandFill };
-        _filter.TextChanged += _ => ApplyFilter();
-        box.AddChild(Ui.Row("Filter:", _filter, 80f));
-
-        var topButtons = new HBoxContainer { SizeFlagsHorizontal = SizeFlags.ExpandFill };
-        topButtons.AddThemeConstantOverride("separation", 10);
-        // QC: makeXonoticCheckBox(0, "cl_autodemo", _("Auto record demos")) — live, binds the same cvar.
-        var autodemo = Widgets.CheckBox("cl_autodemo", "Auto record demos");
-        autodemo.SizeFlagsHorizontal = SizeFlags.ExpandFill;
-        topButtons.AddChild(autodemo);
-        // QC: makeXonoticButton(_("Refresh"), …) onClick=DemoList_Refresh_Click — rescan the demo dir.
-        topButtons.AddChild(Ui.Button("Refresh", Rescan));
-        box.AddChild(topButtons);
-
-        // The demo list (QC: demolist = makeXonoticDemoList(); spans the middle). Double-click plays, like the
-        // QC list's dblclick handler.
-        _list = new ItemList
-        {
-            SizeFlagsHorizontal = SizeFlags.ExpandFill,
-            SizeFlagsVertical = SizeFlags.ExpandFill,
-            CustomMinimumSize = new Vector2(0, 240),
-        };
-        _list.ItemActivated += _ => PlaySelected();
-        box.AddChild(_list);
-        _note = Ui.Label("");
-        box.AddChild(_note);
-
-        // Bottom row: Timedemo (left half) + Play (right half), matching the QC two-column split.
-        // QC handlers run demolist.timeDemo / demolist.startDemo. Play boots the real replay; Timedemo has no
-        // benchmark backend — the representative DP command routes through MenuCommand and is logged honestly.
-        var bottom = Ui.ButtonBar(
-            Ui.Button("Timedemo", () => MenuCommand.Run("timedemo")),
-            Ui.Button("Play", PlaySelected));
-        box.AddChild(bottom);
-
-        Rescan();
+        _demos = ScanEntries("demos/", new[] { ".dem" }, _filter, "COLOR_DEMOLIST_SUBDIR");
+        _demos.AddRange(ScanNativeDemos(_filter));
+        _list.SetNames(_demos.Select(demo => demo.Name).ToList());
     }
 
-    /// <summary>Enumerate <c>user://demos/*.xgd</c> and rebuild the rows (QC DemoList_Refresh_Click). Each
-    /// row shows map + length from the demo header; an unreadable file is listed but not playable.</summary>
-    private void Rescan()
+    /// <summary>
+    /// getDemos_for_ext / getScreenshots_for_ext for each extension: <c>dir/*/filter.ext</c>, then
+    /// <c>dir/filter.ext</c>, the directory and extension cut off and the name decolorized; a subdirectory's file
+    /// gets a leading "/" (it sorts first) and its directory drawn in <paramref name="subdirColor"/>. buf_sort.
+    /// </summary>
+    internal static List<string> Scan(string dir, string[] extensions, string? glob, string subdirColor)
+        => ScanEntries(dir, extensions, glob, subdirColor).Select(entry => entry.Name).ToList();
+
+    private static List<(string Name, string Path)> ScanEntries(
+        string dir, string[] extensions, string? glob, string subdirColor)
     {
-        _demos.Clear();
-        string dir = System.IO.Path.Combine(OS.GetUserDataDir(), "demos");
-        if (System.IO.Directory.Exists(dir))
+        var entries = new List<(string Name, string Path)>();
+        Color sub = MenuSkin.SkinColor(subdirColor, 0.5f, 0.5f, 0.5f);
+        string code = Hex(sub);
+        foreach (string ext in extensions)
         {
-            string[] files = System.IO.Directory.GetFiles(dir, "*.xgd");
-            Array.Sort(files, StringComparer.OrdinalIgnoreCase);
-            foreach (string path in files)
+            foreach (string path in MenuDataBridge.Files.Find(dir, ext))
             {
-                string name = System.IO.Path.GetFileNameWithoutExtension(path);
-                try
-                {
-                    var header = VortexArena.Net.Demo.DemoFormat.ReadHeader(path);
-                    string len = header.DurationSeconds > 0f
-                        ? header.DurationSeconds.ToString("0.0", CultureInfo.InvariantCulture) + "s"
-                        : "unfinished"; // crash-truncated: duration never patched (still playable via scan)
-                    _demos.Add(new DemoRow(path, name, $"{name}  —  {header.MapName}, {len}",
-                        header.MapName, header.Gametype, playable: true));
-                }
-                catch (Exception)
-                {
-                    _demos.Add(new DemoRow(path, name, $"{name}  —  (unreadable)", "", "", playable: false));
-                }
+                string s = path[dir.Length..^ext.Length];
+                int slash = s.IndexOf('/');
+                if (slash != s.LastIndexOf('/')) continue; // one directory level, as dir/*/ matches
+                if (!Matches(slash >= 0 ? s[(slash + 1)..] : s, glob)) continue;
+                s = MenuTextFormat.Decolorize(s);
+                string name = slash >= 0 ? "/" + code + s.Replace("/", "^7/") : s;
+                entries.Add((name, path));
             }
         }
-        ApplyFilter();
-    }
-
-    /// <summary>Rebuild the visible rows from the filter text (QC DemoList_Filter_Change: case-insensitive
-    /// substring on the file name).</summary>
-    private void ApplyFilter()
-    {
-        _visible.Clear();
-        _list.Clear();
-        string needle = _filter.Text.Trim();
-        for (int i = 0; i < _demos.Count; i++)
+        entries.Sort(static (left, right) =>
         {
-            if (needle.Length > 0 && !_demos[i].FileName.Contains(needle, StringComparison.OrdinalIgnoreCase))
-                continue;
-            _visible.Add(i);
-            _list.AddItem(_demos[i].Display);
-        }
-        _note.Text = _demos.Count == 0
-            ? "(no demos yet — enable auto-record above, or use the `record` console command in a match)"
-            : $"{_visible.Count} of {_demos.Count} demo(s)";
-    }
-
-    /// <summary>Boot the selected demo (QC demolist.startDemo): the same PendingReplayDemo one-shot handoff
-    /// the console <c>playdemo</c> and the <c>--playdemo</c> CLI use — the replay host boots as a listen
-    /// server on the demo's own map through the menu's standard start seam.</summary>
-    private void PlaySelected()
-    {
-        int[] selected = _list.GetSelectedItems();
-        if (selected.Length == 0 || selected[0] >= _visible.Count)
-            return;
-        DemoRow row = _demos[_visible[selected[0]]];
-        if (!row.Playable)
-        {
-            VortexArena.Common.Diagnostics.Log.Info("[DialogMediaDemo] cannot play an unreadable demo file");
-            return;
-        }
-        Net.NetGame.PendingReplayDemo = row.Path;
-        CreateGameScreen.RaiseStartGame(new MatchConfig
-        {
-            Map = row.MapName,
-            Gametype = string.IsNullOrEmpty(row.Gametype) ? "dm" : row.Gametype,
-            BotCount = 0,
+            int byName = string.CompareOrdinal(left.Name, right.Name);
+            return byName != 0 ? byName : string.CompareOrdinal(left.Path, right.Path);
         });
+        return entries;
+    }
+
+    /// <summary>
+    /// The port's native recordings: <c>user://demos/*.xgd</c>, by file name (extension kept, so they read apart
+    /// from the <c>.dem</c> rows), filtered by <paramref name="glob"/>, sorted. Paths are absolute OS paths.
+    /// </summary>
+    private static List<(string Name, string Path)> ScanNativeDemos(string? glob)
+    {
+        var entries = new List<(string Name, string Path)>();
+        string dir = System.IO.Path.Combine(OS.GetUserDataDir(), "demos");
+        if (!System.IO.Directory.Exists(dir))
+            return entries;
+        foreach (string path in System.IO.Directory.GetFiles(dir, "*.xgd"))
+        {
+            string name = System.IO.Path.GetFileName(path);
+            if (Matches(System.IO.Path.GetFileNameWithoutExtension(path), glob))
+                entries.Add((name, path));
+        }
+        entries.Sort(static (left, right) => string.CompareOrdinal(left.Name, right.Name));
+        return entries;
+    }
+
+    /// <summary>rgb_to_hexcolor.</summary>
+    private static string Hex(Color c)
+    {
+        static char D(float v) => "0123456789ABCDEF"[(int)Math.Floor(Math.Clamp(v, 0f, 1f) * 15f + 0.5f)];
+        return $"^x{D(c.R)}{D(c.G)}{D(c.B)}";
+    }
+
+    private string? SelectedDemo()
+    {
+        int i = _list.SelectedItem;
+        return i >= 0 && i < _demos.Count ? _demos[i].Path : null;
+    }
+
+    // XonoticDemoList_startDemo / timeDemo, behind DemoConfirm_ListClick_Check_Gamestatus: in a match the player
+    // confirms first (DialogDemoConfirm).
+    private void StartDemo()
+    {
+        if (SelectedDemo() is { } s)
+            Confirm(timing: false, () => MenuCommand.PlayDemo?.Invoke(s, false));
+    }
+
+    private void TimeDemo()
+    {
+        if (SelectedDemo() is { } s)
+            Confirm(timing: true, () => MenuCommand.PlayDemo?.Invoke(s, true));
+    }
+
+    private void Confirm(bool timing, System.Action start)
+    {
+        if (MenuCommand.InMatch?.Invoke() ?? false)
+            Menu?.Push(new DialogDemoConfirm(timing, start));
+        else
+            start();
     }
 }

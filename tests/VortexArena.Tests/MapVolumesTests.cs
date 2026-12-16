@@ -136,6 +136,38 @@ public sealed class MapVolumesTests
     //  func_ladder / func_water — tag overlapping players
     // =====================================================================================
 
+    [Theory]
+    [InlineData("func_ladder")]
+    [InlineData("func_water")]
+    public void LadderVolumeSpawnedAtTimeZero_ThinksOnSuccessiveTicks(string className)
+    {
+        IEngineServices previous = Api.Services;
+        var simulation = new SimulationLoop(new CollisionWorld());
+        try
+        {
+            simulation.InstallAsAmbient();
+            MapObjectsRegistry.RegisterAll();
+            Entity volume = Volume(className, new Vector3(-32, -32, -64), new Vector3(32, 32, 64));
+            Entity player = Player(Vector3.Zero);
+
+            simulation.Tick();
+            Assert.Same(volume, player.LadderEntity);
+
+            Api.Entities.SetOrigin(player, new Vector3(10000f, 0f, 0f));
+            simulation.Tick();
+            Assert.Null(player.LadderEntity);
+            Api.Entities.SetOrigin(player, Vector3.Zero);
+            simulation.Tick();
+            Assert.Same(volume, player.LadderEntity);
+        }
+        finally
+        {
+            MapMover.ClearIndex();
+            MapObjectsState.Reset();
+            Api.Services = previous;
+        }
+    }
+
     [Fact]
     public void Ladder_TagsOverlappingPlayer()
     {

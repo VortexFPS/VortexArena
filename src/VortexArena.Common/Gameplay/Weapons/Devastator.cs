@@ -199,6 +199,7 @@ public sealed class Devastator : Weapon
 
         Entity missile = Api.Entities.Spawn();
         missile.ClassName = "rocket";
+        missile.WarpzoneReferenceFrame = actor.WarpzoneReferenceFrame ?? WarpzoneTransformChain.Identity;
         missile.Owner = actor;
         missile.NetName = NetName;
         missile.MoveType = MoveType.Fly;
@@ -218,15 +219,16 @@ public sealed class Devastator : Weapon
 
         // setsize '-3 -3 -3'..'3 3 3' so the rocket can be shot down.
         Api.Entities.SetSize(missile, new Vector3(-3, -3, -3), new Vector3(3, 3, 3));
-        // setorigin(missile, w_shotorg - v_forward * 3) — back it off so it hits the wall at the right point.
-        Api.Entities.SetOrigin(missile, shot.Origin - shot.Dir * 3f);
+        // setorigin(missile, w_shotorg - v_forward * 3) — back it off so it hits the wall at the right point,
+        // without backing it across a warpzone plane behind the shooter.
+        Api.Entities.SetOrigin(missile, WeaponFiring.ClampBeforeWarpzone(shot.Origin, shot.Origin - shot.Dir * 3f));
 
         // Shootable rocket (event_damage -> W_Devastator_Damage): give it health + DAMAGE_YES.
         missile.TakeDamage = DamageMode.Yes;
         missile.Health = Cvars.Health;
 
         // W_SetupProjVelocity_Basic(missile, speedstart, 0) — launches at speedstart, the think accelerates it.
-        missile.Velocity = shot.Dir * Cvars.SpeedStart;
+        missile.Velocity = WeaponFiring.CalculateProjectileVelocity(actor, shot.Dir * Cvars.SpeedStart);
         missile.Angles = QMath.VecToAngles(missile.Velocity);
 
         // QC devastator.qc:301-302 — flag the rocket as a dodgeable hazard; rating = damage * 2 ("* 2 because it
@@ -291,7 +293,7 @@ public sealed class Devastator : Weapon
 
         // accelerate: velspeed = speed*W_WeaponSpeedFactor - (velocity . forward); add up to
         // speedaccel*W_WeaponSpeedFactor*frametime along forward (QC W_Devastator_Think:198-200).
-        float speedFactor = WeaponSpeedFactor();
+        float speedFactor = WeaponFiring.WeaponSpeedFactor(owner);
         Vector3 forward = QMath.Normalize(self.Velocity);
         if (forward == Vector3.Zero) forward = QMath.Forward(self.Angles);
         float velAlong = QMath.Dot(self.Velocity, forward);
@@ -314,6 +316,18 @@ public sealed class Devastator : Weapon
             QMath.AngleVectors(owner.Angles, out Vector3 desiredDir, out _, out _); // owner view forward (v_angle)
             Vector3 desiredOrigin = owner.Origin + owner.ViewOfs;                   // aim-ray origin (no dual-wield offset)
             Vector3 olddir = QMath.Normalize(self.Velocity);
+
+            // Express the owner's current aim ray in the rocket's space. Either can cross a portal independently.
+            if (owner.WarpzoneReferenceFrame is { HasTransform: true } ownerFrame)
+            {
+                desiredOrigin = ownerFrame.InverseTransformPoint(desiredOrigin);
+                desiredDir = ownerFrame.InverseTransformDirection(desiredDir);
+            }
+            if (self.WarpzoneReferenceFrame is { HasTransform: true } rocketFrame)
+            {
+                desiredOrigin = rocketFrame.TransformPoint(desiredOrigin);
+                desiredDir = rocketFrame.TransformDirection(desiredDir);
+            }
 
             // QC goal-point steering: project the rocket onto the aim ray and target a point guidegoal units
             // further along it, then steer toward that goal — so the rocket curves ONTO the aim line (lead),
@@ -373,6 +387,16 @@ public sealed class Devastator : Weapon
         return QMath.Normalize(thisdir + goaldir * x);
     }
 
+    private static Vector3 OwnerCenterInRocketFrame(Entity self, Entity owner)
+    {
+        Vector3 center = owner.Origin + (owner.Mins + owner.Maxs) * 0.5f;
+        if (owner.WarpzoneReferenceFrame is { HasTransform: true } ownerFrame)
+            center = ownerFrame.InverseTransformPoint(center);
+        if (self.WarpzoneReferenceFrame is { HasTransform: true } rocketFrame)
+            center = rocketFrame.TransformPoint(center);
+        return center;
+    }
+
     // W_Devastator_RemoteExplode — only detonate once the spawnshield timer / proximity safety allows. The gate
     // is the rocket's own Entity.ProjectileDetonateTime (QC this.spawnshieldtime), so the Rocket Flying mutator's
     // EditProjectile write (= time) reaches it: time >= the just-set timer => detonation opens immediately.
@@ -383,7 +407,7 @@ public sealed class Devastator : Weapon
         if (self.ProjectileDetonateTime >= 0f)
             allowed = Api.Clock.Time >= self.ProjectileDetonateTime; // timer gate (QC time >= spawnshieldtime)
         else
-            allowed = (self.Origin - (owner.Origin + (owner.Mins + owner.Maxs) * 0.5f)).Length() > Cvars.RemoteRadius; // safety
+            allowed = (self.Origin - OwnerCenterInRocketFrame(self, owner)).Length() > Cvars.RemoteRadius; // safety
         if (allowed)
             DoRemoteExplode(self, owner);
     }
@@ -416,7 +440,7 @@ public sealed class Devastator : Weapon
         bool handledAsRocketjump = false;
         if (allowRocketjump && Cvars.RemoteJumpRadius != 0f
             && owner.TakeDamage != DamageMode.No
-            && (self.Origin - (owner.Origin + (owner.Mins + owner.Maxs) * 0.5f)).Length() <= Cvars.RemoteJumpRadius)
+            && (self.Origin - OwnerCenterInRocketFrame(self, owner)).Length() <= Cvars.RemoteJumpRadius)
         {
             handledAsRocketjump = true;
 
@@ -532,15 +556,6 @@ public sealed class Devastator : Weapon
                 s.LastRocket = null;
     }
 
-    // QC W_WeaponSpeedFactor: g_weaponspeedfactor (default 1) — multiplies the rocket's target speed + per-tick
-    // acceleration. Mirrors the WeaponImpulses reader (only positive values take effect).
-    private static float WeaponSpeedFactor()
-    {
-        if (Api.Services is null) return 1f;
-        float f = Api.Cvars.GetFloat("g_weaponspeedfactor");
-        return f > 0f ? f : 1f;
-    }
-
     // bool IsFlying(entity) — common/physics/player.qc, the airshot test: airborne, not swimming, and at least
     // 24u of clearance below (so a player skimming the ground doesn't count).
     private static bool IsFlying(Entity e)
@@ -576,7 +591,7 @@ public sealed class Devastator : Weapon
     // the grave"): on (re)spawn / round reset, clear this slot's still-live rocket reference and re-arm the
     // rl_release latch so the first primary press after respawn launches (instead of trying to guide a rocket
     // that belonged to a previous life). QC clears lastrocket + rl_release on the weaponentity; the port dispatches
-    // WrResetPlayer per populated slot (SpawnSystem), so the per-slot clear here is the full reset. (Explode/
+    // WrResetPlayer per weapon per slot (SpawnSystem), so the per-slot clear here is the full reset. (Explode/
     // DoRemoteExplode already call Unregister per-rocket, and OnThink's owner-alive gate stops a dead owner's
     // guiding — this adds the proactive respawn-time clear QC does.)
     public override void WrResetPlayer(Entity actor, WeaponSlot slot)

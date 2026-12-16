@@ -746,7 +746,28 @@ else already does).
 
 **G7 — After the TGA delete there is no rollback source.**
 
-- **Status:** **Accepted 2026-07-29** — archive outside git until the gate passes.
+- **Status:** **CLOSED 2026-07-30** — gate retired without the decode measurement, by decision.
+  The archive obligation is lifted with it: `Projects/Vortex/Base/` may be updated again.
+
+  **There was never a separate archive to discard, and `Base/` itself stays.** Item 17 chose to let the
+  pristine upstream clone serve as the G7 archive rather than making a frozen copy, so "discard the
+  archive" resolves to "stop freezing `Base/`", not to deleting anything. `Base/` is also the parity
+  baseline — eight tools under `tools/` plus `TestPaths.BaseData` (`VA_BASE_DIR`, else the
+  sibling-of-repo fallback) resolve against it — so deleting it would break the parity gate and the
+  asset-dependent tests. `data/` holds **zero** `.tga` files, so there is no leftover to sweep either.
+
+  **A premise worth correcting, because it will come up again:** it is natural to assume Godot converts
+  these textures to its own format so decode cost is a non-issue. It does not, for *these* textures.
+  Godot's import pipeline produces `.ctex` only for assets imported as engine resources under `res://`;
+  our map/content textures are read out of `.pk3` archives at runtime through our own VFS and decoded
+  per load — `game/loaders/AssetSystem.cs:851` calls `Image.LoadPngFromBuffer` on the raw bytes. So
+  the PNG decode cost is real and is paid at map load.
+
+  Closing anyway is still defensible, which is why it is closed: it is a **load-time** cost rather than
+  a per-frame one, `cl_persist_asset_cache` already mitigates it, and G7's own note below concedes the
+  outcome was never going to be a revert. The measurement would have informed nothing that changes.
+  What is lost is a number, not a safety net — but if map-load times are ever reported as slow, this
+  is the first thing to measure, and `perf-smoke.ps1 -Live` is still how.
 
 - **Breaks:** if the §8 perf gate fails and PNG decode proves too expensive, the original data exists
   only in a git history that G1 deliberately kept it out of.
@@ -918,13 +939,44 @@ else already does).
     tree hash is identical at both commits (`6930c37`) because the five intervening commits touched only
     build tooling — so a rebuild from the tag would use the same sources either way. The tag now points
     one commit set later than where it was cut, which is untidy rather than harmful.
+  - **Decision 2026-07-30: leave the tag where it is.** The lockfile is what tooling reads, and it pins
+    `provenance.source_commit` explicitly while recording `release_tag_commit` beside it, so nothing
+    resolves through the tag. Moving it would mean deleting and recreating a protected tag —
+    precisely the operation the G12 ruleset exists to block — performed to fix something cosmetic.
+    Not worth spending the protection to tidy a pointer that nothing follows.
   - **Lesson worth keeping:** a protection rule that has not been tested against the specific action you
     fear is a guess. This one read as complete and had a hole in exactly the direction that matters.
-- **Do (2):** `fetch-maps.py --rebuild`, which compiles from the pinned `maps-src` submodule when a
-  fetch fails. This makes the **git sources the real backup** — distributed, and every clone is a
-  copy — rather than depending on one host staying up. §8.3 already requires pinning the q3map2
-  version and flags, so reproducibility is a stated requirement and this is mostly wiring. It is the
-  same escape hatch as `--rebuild-bake` for the vmap era (§9.4).
+- **Do (2): built 2026-07-30.** `fetch-maps.py --rebuild` compiles from the pinned `maps-src`
+  submodule. This makes the **git sources the real backup** — distributed, and every clone is a
+  copy — rather than depending on one host staying up. It is the same escape hatch as
+  `--rebuild-bake` for the vmap era (§9.4).
+
+  **Two claims in this paragraph were wrong, both found while building it:**
+
+  1. *"reproducibility is a stated requirement and this is mostly wiring."* It was not wiring, and
+     reproducibility is not achieved. `--rebuild` cannot reproduce the pinned sha256s and does not
+     try. q3map2 output is not byte-stable across compiler builds, and its lighting phase is threaded
+     — pinning the version and flags (§8.3) narrows that variance, it does not eliminate it. The
+     durability guarantee is **"a working map set can be regenerated from sources we control"**, which
+     is what G12 actually needs. Byte-identity is a stronger property that nothing here delivers.
+     Writing the weaker guarantee down matters, because a durability story that quietly assumes the
+     stronger one is false in exactly the emergency it exists for.
+  2. *The pinned packs are q3map2 output.* They are not. `data/maps.lock.json` said
+     `"backend": "q3map2"`; it now says `"split-pack"`, with the evidence recorded under
+     `provenance.evidence`. Three independent checks agree: all 32 release assets were uploaded in a
+     **5-second window** (00:23:45—00:23:50Z), which is a local batch upload rather than a 31-job
+     matrix finishing one at a time; every workflow run before that timestamp **failed**, the first
+     success landing three hours later at 03:22Z; and the external lightmap pages inside the packs are
+     **`.jpg`**, the form upstream Xonotic ships, where our q3map2 path emits `.tga` and converts it to
+     `.png`. So the shipped set is upstream's prebuilt compiled maps re-split by `split-pack.py`. The
+     q3map2 pipeline works — run `30511841165` compiled stormkeep end to end — but **it has never
+     produced the shipped set**, and a `--rebuild` written assuming it had would have "failed"
+     reproducibility for a reason that was never about q3map2.
+
+  The lockfile now pins `provenance.source_commit` (VortexMaps `3a36228`, whose pipeline is known-good)
+  and `provenance.sources_tree` (`6930c37`). The `maps-2026.07` tag is recorded too, but is *not* the
+  build pin: every CI run at or below it failed. The sources tree is identical at both, so the map
+  geometry is unambiguous either way — only the build tooling moved.
 - **Not doing:** a mirror URL on a second host. The `urls` array in the lockfile stays an array so
   one can be added without a schema change, but nothing is set up today. Revisit if we ever self-host
   a CDN.
@@ -1350,9 +1402,15 @@ this plan, and each one shrinks the migration's surface or makes its proof gate 
     - **`tools/data/fetch-maps.py` works end to end** against the real release: 32 packs downloaded,
       hash-verified, extracted atomically into the gitignored `data/maps/`. Tested `--verify-only`, a
       no-op re-run, and a poisoned lockfile hash (hard failure, existing pack untouched).
-    - **`maps-src` submodule: not added.** It buys map authors a `git submodule update` instead of a
-      clone, and nothing in the game build needs it — `sources/` is never read at runtime. Deferred
-      rather than skipped.
+    - **`maps-src` submodule: added 2026-07-30** (was deferred here, and this line said so). It is
+      pinned at VortexMaps `3a36228` and carries `update = none`, which is what makes it free:
+      that setting is honoured by **both** `git submodule update` and `git clone
+      --recurse-submodules` — verified, the latter prints `Skipping submodule 'maps-src'`. So a
+      normal clone pays nothing for ~1.3 GB of history it does not want, and map authors opt in
+      with `git submodule update --init maps-src`. The reasoning for deferring still held
+      (`sources/` is never read at runtime); what changed is that `--rebuild` needs a pinned
+      source tree to be meaningful, so the submodule stopped being a convenience and became the
+      thing G12's durability claim rests on.
     - **The CI compile workflow is parked**, see the note under stage 1 item 6 and
       `VortexMaps/build/README.md`. `split-pack.py` covers the frozen set; rebuilding from sources needs
       a decision about upstream's Perl wrapper first.
@@ -1376,7 +1434,9 @@ this plan, and each one shrinks the migration's surface or makes its proof gate 
     `.shader` lines and 46 `.qc` lines that name `.tga` explicitly resolve to the PNG unchanged.
     Same for `LaserRenderer.cs:145`. The `.tga` literals in `Q3ShaderParserDirectiveTests` and
     `AutospriteBoltTests` are synthetic parser input and touch no real file.
-17. **Gate (G7): run 2026-07-29 — correctness proven, decode cost still unmeasured.**
+17. **Gate (G7): run 2026-07-29; CLOSED 2026-07-30 without the decode measurement.** Correctness
+    proven. The decode number was deliberately never taken — see G7's status entry for why that
+    is acceptable and what it costs.
     - **`tools/perf-smoke.ps1` passes.** `ServerTickPerfBench` against the fetched `atelier`:
       boot 174 ms (453 map entities), 4 players at **0.4423 ms/tick — 3.2% of the 72 Hz budget**,
       per-player marginal cost 0.1022 ms.
@@ -1393,11 +1453,10 @@ this plan, and each one shrinks the migration's surface or makes its proof gate 
       it needs `perf-smoke.ps1 -Live` (a 30 s windowed release-export capture diffed against
       `tools/perf-baselines/catharsis-release.json`), which wants a release export and a GUI session.
     - Two consequences still standing:
-    - **Do not discard the pre-conversion source.** `Projects/Vortex/Base/data/` is a pristine upstream
-      clone (verified: `git status --porcelain` empty, no local edits) and is the rollback source. It
-      also serves as the G7 archive, which is cheaper than the separate frozen copy stage 0 item 5
-      called for — **but only while nothing updates it.** Do not run the upstream update script until
-      this gate passes.
+    - ~~**Do not discard the pre-conversion source.**~~ **Freeze lifted 2026-07-30** when G7 closed.
+      `Projects/Vortex/Base/data/` served as the G7 archive instead of a separate frozen copy, so the
+      upstream update script may run again. `Base/` itself stays regardless — it is the parity
+      baseline, not just an archive.
     - **The expected outcome is still not a revert.** Per G7, if map-load regresses the mitigation is
       `cl_persist_asset_cache`, not the format. The measured conversion ratio came in at 23.7% rather
       than the projected 38.6%, so the I/O saving is larger than the plan assumed and the trade tilts
@@ -1712,7 +1771,10 @@ The pin must not rot.
 - Map release tags are immutable, enforced by a GitHub tag-protection ruleset on `VortexMaps`; never
   force-push a map tag, never delete a release that any `VortexArena` commit pins. (G12, accepted.)
 - `fetch-maps.py --rebuild` compiles from the pinned `maps-src` submodule when a fetch fails, making
-  the distributed git sources the durable backup rather than any single host. (G12, accepted.)
+  the distributed git sources the durable backup rather than any single host. (G12, **built
+  2026-07-30**.) It regenerates a **working** map set; it does not reproduce the pinned sha256s,
+  and the packs pinned today did not come from q3map2 at all — see the correction under G12 and
+  `provenance.evidence` in `data/maps.lock.json`.
 - The lockfile holds a `urls` array rather than a single `url`, so a mirror can be added later
   without a schema change. Nothing is mirrored today; that was considered and deferred.
 

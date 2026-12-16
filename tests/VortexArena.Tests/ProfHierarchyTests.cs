@@ -111,6 +111,94 @@ public sealed class ProfHierarchyTests
         finally { Prof.Enabled = false; Drain(out _, out _, out _); }
     }
 
+    [Fact]
+    public void LeakedInnerScope_IsRepairedByOuterDispose()
+    {
+        Prof.Enabled = true;
+        try
+        {
+            Drain(out _, out _, out _);
+
+            // Leak "inner" (Dispose never called — the exception / using-spans-await class of bug), then close
+            // "outer". Before the depth-identity fix, outer's Dispose popped INNER's frame, stranding outer's
+            // frame forever and mis-charging every later pop on this thread.
+            var outer = Prof.Sample("outer");
+            var inner = Prof.Sample("inner");
+            Spin(2);
+            _ = inner; // intentionally not disposed
+            outer.Dispose();
+
+            Drain(out var incl, out _, out var parent);
+            Assert.True(incl.ContainsKey("outer"));
+            Assert.True(incl.ContainsKey("inner"));   // repaired: charged to its own name at unwind
+            Assert.Equal("outer", parent["inner"]);
+
+            // The stack is healthy again: a fresh root scope records as a root with sane magnitude.
+            using (Prof.Sample("after")) Spin(2);
+            Drain(out var incl2, out _, out var parent2);
+            Assert.True(incl2.ContainsKey("after"));
+            Assert.Equal("", parent2["after"]);
+            Assert.InRange(incl2["after"], 0.0, 1000.0); // not an aged cross-frame bogus total
+        }
+        finally { Prof.Enabled = false; Drain(out _, out _, out _); }
+    }
+
+    [Fact]
+    public void DoubleDispose_IsANoOp()
+    {
+        Prof.Enabled = true;
+        try
+        {
+            Drain(out _, out _, out _);
+
+            var a = Prof.Sample("a");
+            Spin(1);
+            a.Dispose();
+            a.Dispose(); // second Dispose owns nothing — must not pop or charge anyone else's frame
+
+            using (Prof.Sample("b")) Spin(1);
+            Drain(out var incl, out _, out var parent);
+            Assert.True(incl.ContainsKey("a"));
+            Assert.True(incl.ContainsKey("b"));
+            Assert.Equal("", parent["b"]); // stack healthy: the extra Dispose popped nothing
+        }
+        finally { Prof.Enabled = false; Drain(out _, out _, out _); }
+    }
+
+    [Fact]
+    public void SessionLogNaming_IncludesPidSuffixAndPreservesChronologicalPruning()
+    {
+        var t0 = new System.DateTime(2026, 12, 12, 22, 30, 05, System.DateTimeKind.Local);
+        string clientA = SessionLogNaming.BuildStem(t0, 1042);
+        string clientB = SessionLogNaming.BuildStem(t0, 2099);
+        Assert.Equal("session-20261212-223005-p1042", clientA);
+        Assert.Equal("session-20261212-223005-p2099", clientB);
+        Assert.NotEqual(clientA, clientB);
+
+        // Lexicographical ordering across seconds stays chronological across both legacy and PID-suffixed stems.
+        string[] files =
+        [
+            "logs/session-20261212-223004.log",
+            "logs/session-20261212-223004.csv",
+            $"logs/{clientA}.log",
+            $"logs/{clientA}.csv",
+            $"logs/{clientB}.log",
+            $"logs/{clientB}.csv",
+            "logs/session-20261212-223006-p12.log",
+            "logs/session-20261212-223006-p12.csv",
+            "logs/unrelated.log",
+            "logs/session-20261212-223003.txt",
+        ];
+
+        // Keeping 2 newest sessions prunes the legacy 223004 pair and one of the two 223005 pairs,
+        // while keeping the newest 223006 pair and ignoring unrelated files/extensions.
+        var pruned = SessionLogNaming.SelectStemsToPrune(files, keepSessions: 2);
+        Assert.Equal(2, pruned.Count);
+        Assert.Equal("session-20261212-223004", pruned[0]);
+        Assert.Equal(clientA, pruned[1]);
+        Assert.Empty(SessionLogNaming.SelectStemsToPrune(files, keepSessions: 4));
+    }
+
     /// <summary>Burn a few hundred microseconds of wall time so the Stopwatch-based scope records a nonzero span
     /// (and child time is strictly inside parent time) without depending on Thread.Sleep resolution.</summary>
     private static void Spin(int ms)

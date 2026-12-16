@@ -1,6 +1,7 @@
 using Godot;
 using VortexArena.Formats.Bsp;
 using VortexArena.Formats.Materials;
+using VortexArena.Formats.Vmap;
 
 namespace VortexArena.Game.Loaders;
 
@@ -27,27 +28,9 @@ namespace VortexArena.Game.Loaders;
 /// </summary>
 public static class SkyboxLoader
 {
-    // DP box side order: 0=+X 1=-X 2=+Y 3=-Y 4=+Z 5=-Z (r_sky.c skyboxvertex3f). suffix[conv][side]
-    // copied verbatim from r_sky.c:27-53 (the suffix[3][6] table).
-    private static readonly string[][] Suffixes =
-    {
-        new[] { "px", "nx", "py", "ny", "pz", "nz" },
-        new[] { "posx", "negx", "posy", "negy", "posz", "negz" },
-        new[] { "rt", "lf", "bk", "ft", "up", "dn" },
-    };
-
-    // (flipX, flipY, flipDiagonal) per side, per convention — the third column of r_sky.c's suffix table.
-    // Only the rt/lf/... convention flips; px/nx and posx/negx are stored already box-aligned.
-    private static readonly (bool Fx, bool Fy, bool Diag)[][] Flips =
-    {
-        new[] { (false, false, false), (false, false, false), (false, false, false),
-                (false, false, false), (false, false, false), (false, false, false) },
-        new[] { (false, false, false), (false, false, false), (false, false, false),
-                (false, false, false), (false, false, false), (false, false, false) },
-        new[] { (false, false, true),  (true,  true,  true),  (false, true,  false),
-                (true,  false, false), (false, false, true),  (false, false, true) },
-    };
-
+    // The DP suffix/flip tables and the per-face path forms now live in VortexArena.Formats
+    // (SkyboxPaths) so this loader and MapTextureAudit's skybox check probe the same files — see that
+    // class for why they cannot be allowed to diverge.
     private static readonly string[] Uniforms = { "face_px", "face_nx", "face_py", "face_ny", "face_pz", "face_nz" };
 
     /// <summary>
@@ -65,26 +48,46 @@ public static class SkyboxLoader
     }
 
     /// <summary>
+    /// <see cref="VmapDocument"/> counterpart of <see cref="TryBuild(BspData?, AssetSystem?)"/>: resolves the
+    /// skybox from worldspawn keys or sky-flagged faces/patches and builds a Godot <see cref="Sky"/>.
+    /// </summary>
+    public static Sky? TryBuild(VmapDocument? doc, AssetSystem? assets)
+    {
+        if (doc is null || assets is null)
+            return null;
+        string name = SkyboxPaths.ResolveName(doc, assets.GetShader);
+        if (string.IsNullOrWhiteSpace(name))
+            return null;
+        return Build(name, assets);
+    }
+
+    /// <summary>
+    /// Build a Godot <see cref="Sky"/> directly from a theme variant's <c>SkyId</c> (backlog D17) — either a
+    /// Q3 sky shader name (e.g. <c>textures/skies/calm_sea</c>, resolved through its <c>skyParms</c> far box)
+    /// or a direct skybox base path (e.g. <c>env/calm_sea/calm_sea</c>). Returns null if empty or not found.
+    /// </summary>
+    public static Sky? TryBuildByName(string? skyIdOrShader, AssetSystem? assets)
+    {
+        if (string.IsNullOrWhiteSpace(skyIdOrShader) || assets is null)
+            return null;
+
+        string normalized = skyIdOrShader.Trim().Replace('\\', '/');
+        string boxName = normalized;
+        if (assets.GetShader(normalized) is { IsSky: true, SkyParms.FarBox: { Length: > 0 } farBox }
+            && farBox != "-")
+        {
+            boxName = farBox.Trim();
+        }
+
+        return Build(boxName, assets);
+    }
+
+    /// <summary>
     /// The skybox base name for this map: a worldspawn <c>sky</c>/<c>skyname</c> key if present (DP override),
     /// otherwise the first sky shader's <c>skyParms</c> far box (DP default). Empty when neither exists.
     /// </summary>
     public static string ResolveSkyName(BspData bsp, AssetSystem assets)
-    {
-        // worldspawn override (DP CL_ParseEntityLump: a "sky"/"skyname" key beats the shader default).
-        string ws = MapLoader.BuildWorldspawn(bsp).Sky;
-        if (!string.IsNullOrWhiteSpace(ws))
-            return ws.Trim();
-
-        // shader default: first surface whose shader is a sky shader carrying a skyParms far box.
-        foreach (BspTexture t in bsp.Textures)
-        {
-            ShaderDef? def = assets.GetShader(t.ShaderName);
-            string? fb = def?.SkyParms?.FarBox;
-            if (def is not null && def.IsSky && !string.IsNullOrWhiteSpace(fb))
-                return fb!.Trim();
-        }
-        return string.Empty;
-    }
+        => SkyboxPaths.ResolveName(bsp, assets.GetShader);
 
     private static Sky? Build(string name, AssetSystem assets)
     {
@@ -95,12 +98,13 @@ public static class SkyboxLoader
             return null;
         }
 
-        var mat = new ShaderMaterial { Shader = new Shader { Code = ShaderCode } };
+        // A legacy session on display values (DisplayFramebuffer) writes the faces' stored texels, as
+        // DarkPlaces' R_SkyBox does; otherwise they are decoded to linear light.
+        string code = VortexArena.Game.Client.DisplayFramebuffer.Active ? ShaderCode.Replace(" : source_color, filter_linear,", " : filter_linear,") : ShaderCode;
+        var mat = new ShaderMaterial { Shader = new Shader { Code = code } };
+        // No mipmaps, as in DP: r_sky.c loads the six sides TEXF_CLAMP only (no TEXF_MIPMAP). See the shader note.
         for (int i = 0; i < 6; i++)
-        {
-            faces[i].GenerateMipmaps();
             mat.SetShaderParameter(Uniforms[i], ImageTexture.CreateFromImage(faces[i]));
-        }
 
         GD.Print($"[Skybox] loaded '{name}'.");
         return new Sky { SkyMaterial = mat, RadianceSize = Sky.RadianceSizeEnum.Size256 };
@@ -110,16 +114,18 @@ public static class SkyboxLoader
     // reoriented to the canonical box layout the shader samples.
     private static Image[]? LoadFaces(string name, AssetSystem assets)
     {
-        for (int conv = 0; conv < Suffixes.Length; conv++)
+        for (int conv = 0; conv < SkyboxPaths.Suffixes.Count; conv++)
         {
-            var faces = new Image[6];
+            var faces = new Image[SkyboxPaths.Sides];
             bool all = true;
-            for (int side = 0; side < 6; side++)
+            for (int side = 0; side < SkyboxPaths.Sides; side++)
             {
-                Image? img = LoadFace(name, Suffixes[conv][side], assets);
+                Image? img = LoadFace(name, SkyboxPaths.Suffixes[conv][side], assets);
                 if (img is null) { all = false; break; }
-                var (fx, fy, diag) = Flips[conv][side];
-                faces[side] = ApplyMux(img, fx, fy, diag);
+                var (fx, fy, diag) = SkyboxPaths.Flips[conv][side];
+                Image? oriented = ApplyMux(img, fx, fy, diag);
+                if (oriented is null) { all = false; break; }
+                faces[side] = oriented;
             }
             if (all)
                 return faces;
@@ -127,29 +133,38 @@ public static class SkyboxLoader
         return null;
     }
 
-    // DP R_LoadSkyBox path forms: the "_" separator only on the first form (so "env/foo/foo" + "_" + "rt"
-    // hits env/foo/foo_rt, and a name already ending in "_" hits via the second form). Extension search is
+    // The candidate path forms are SkyboxPaths.FaceCandidates (DP R_LoadSkyBox); the extension search is
     // handled by VirtualFileSystem.ResolveImage inside LoadImage.
     private static Image? LoadFace(string name, string suffix, AssetSystem assets)
-        => assets.LoadImage(name + "_" + suffix)
-        ?? assets.LoadImage(name + suffix)
-        ?? assets.LoadImage("env/" + name + suffix)
-        ?? assets.LoadImage("gfx/env/" + name + suffix);
+    {
+        foreach (string candidate in SkyboxPaths.FaceCandidates(name, suffix))
+            if (assets.LoadImage(candidate) is { } img)
+                return img;
+        return null;
+    }
 
     /// <summary>
     /// Reorient a face exactly as DP's <c>Image_CopyMux</c> does (image.c): <paramref name="diag"/> transposes
     /// (swapping width/height), then <paramref name="fx"/>/<paramref name="fy"/> mirror. Operates on raw RGBA8.
     /// </summary>
-    private static Image ApplyMux(Image src, bool fx, bool fy, bool diag)
+    private static Image? ApplyMux(Image src, bool fx, bool fy, bool diag)
     {
+        // The image loader can preserve DDS blocks or return a runtime-compressed image. Convert
+        // only operates on decoded pixels, and the mux needs four bytes per pixel for every face.
+        if (src.IsEmpty() || (src.IsCompressed() && src.Decompress() != Error.Ok))
+            return null;
+        if (src.HasMipmaps())
+            src.ClearMipmaps();
         if (src.GetFormat() != Image.Format.Rgba8)
             src.Convert(Image.Format.Rgba8);
 
-        int w = src.GetWidth(), h = src.GetHeight();
-        byte[] inb = src.GetData();
-
         if (!fx && !fy && !diag)
             return src; // identity (px/nx and posx/negx conventions)
+
+        int w = src.GetWidth(), h = src.GetHeight();
+        byte[] inb = src.GetData();
+        if (inb.LongLength != (long)w * h * 4)
+            return null;
 
         int ow = diag ? h : w;
         int oh = diag ? w : h;
@@ -185,15 +200,22 @@ public static class SkyboxLoader
     // samples the (canonical-oriented) face texture with the same per-vertex texcoords DP's box uses.
     // EYEDIR is Godot world space (Y-up); q is the Quake-space ray (see game/Coords.cs ToQuake). The faces
     // are loaded sRGB (source_color) so they tonemap with the rest of the linear-space frame.
+    //
+    // Sampling is filter_linear + repeat_disable with NO mipmaps — DP's exact sampler state (r_sky.c loads the
+    // sides TEXF_CLAMP, without TEXF_MIPMAP). playtest-bugs #78 (lines along the box's edges and corners): the
+    // faces used to be mipmapped and sampled with an implicit-LOD texture(). Along a cube edge a 2x2 pixel quad
+    // straddles two faces, so the UV jumps from ~1 to ~0 (or onto another axis) between neighbouring pixels;
+    // that derivative picks the smallest mip, the face's average colour, and drew a thin line down every edge.
+    // DP draws real box geometry with continuous UVs per face, and no mips to pick from either way.
     private const string ShaderCode = @"
 shader_type sky;
 
-uniform sampler2D face_px : source_color, filter_linear_mipmap, repeat_disable;
-uniform sampler2D face_nx : source_color, filter_linear_mipmap, repeat_disable;
-uniform sampler2D face_py : source_color, filter_linear_mipmap, repeat_disable;
-uniform sampler2D face_ny : source_color, filter_linear_mipmap, repeat_disable;
-uniform sampler2D face_pz : source_color, filter_linear_mipmap, repeat_disable;
-uniform sampler2D face_nz : source_color, filter_linear_mipmap, repeat_disable;
+uniform sampler2D face_px : source_color, filter_linear, repeat_disable;
+uniform sampler2D face_nx : source_color, filter_linear, repeat_disable;
+uniform sampler2D face_py : source_color, filter_linear, repeat_disable;
+uniform sampler2D face_ny : source_color, filter_linear, repeat_disable;
+uniform sampler2D face_pz : source_color, filter_linear, repeat_disable;
+uniform sampler2D face_nz : source_color, filter_linear, repeat_disable;
 
 void sky() {
     // Godot (Y-up) view direction -> Quake (Z-up) direction.

@@ -93,12 +93,16 @@ public partial class HealthArmorPanel : HudPanel
         c.Register("hud_panel_healtharmor_oxygenbar_startalpha", "0.2", save);
     }
 
-    public override void _Process(double delta) => _localClock += delta;
+    // (perf 2026-08-03, R1) Driven centrally by HudManager — no per-panel Godot _Process callback.
+    public override void DriveFrame(double delta) => _localClock += delta;
 
     // Use the slaved sim clock when set (>= 0 and finite); otherwise the local wall clock. Guarding against a
     // non-finite Now matters because Time feeds Mathf.Sin in the blink/pulse effects — sin(Infinity) is NaN,
     // which would then taint every blinking color/alpha this frame.
     private float Time => Now >= 0.0 && double.IsFinite(Now) ? (float)Now : (float)_localClock;
+
+    // QC healtharmor.qc:135-324: draw_beginBoldFont() ... draw_endBoldFont() around everything the panel draws.
+    protected override bool BoldPanel => true;
 
     protected override void DrawPanel()
     {
@@ -559,7 +563,8 @@ public partial class HealthArmorPanel : HudPanel
         DrawRect(rect, new Color(box.R, box.G, box.B, modulate.A * 0.85f));
     }
 
-    private int NumberSize(float cellH) => (int)Mathf.Clamp(cellH * 0.95f, 9f, 40f);
+    // drawstring_aspect draws at '1 1 0' * sz.y: the CELL height (DrawQ_String's size), not an em size.
+    private int NumberSize(float cellH) => Mathf.Clamp(Mathf.RoundToInt(cellH), 9, 256);
 
     // =================================================================================================
     //  Color helpers (QC HUD_Get_Num_Color — full 5-stop ramp + blink, replacing the base 2-stop NumColor)

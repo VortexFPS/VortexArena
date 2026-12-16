@@ -173,14 +173,24 @@ public partial class ModelAnimator : Node3D
         return a;
     }
 
+    /// <summary>A measuring hook: when set, called with a step's name and the Stopwatch timestamp at which it
+    /// began, once per step of building an animator. Null (always, outside a perf capture): nothing is timed.</summary>
+    internal static Action<string, long>? BuildProbe;
+
     private void Initialize(Md3Data md3, AssetSystem? assets, SkinFile? skin)
     {
         _md3 = md3 ?? throw new ArgumentNullException(nameof(md3));
         _assets = assets;
+        long probe = BuildProbe is null ? 0 : System.Diagnostics.Stopwatch.GetTimestamp();
         ResolveSurfaces(skin);
+        if (BuildProbe is { } p1) { p1("animator step: materials " + md3.Name, probe); probe = System.Diagnostics.Stopwatch.GetTimestamp(); }
 
-        _mesh = ModelLoader.BuildModel(_md3, 0, _assets, skin);
-        _mesh.Name = "Mesh";
+        // (playtest-bugs #69) No throwaway frame-0 snapshot: the old ModelLoader.BuildModel here built and
+        // uploaded a full ArrayMesh that the first ApplyFrame (Play below, or the explicit one at the end)
+        // replaced and disposed straight away — a second mesh build per animator, and an animator is built every
+        // time an MD3 entity (re)enters the client's view, not once per model. The persistent morph mesh is
+        // built once, by BuildMorphBuffers, before Initialize returns.
+        _mesh = new MeshInstance3D { Name = "Mesh" };
         AddChild(_mesh);
 
         _tagsRoot = ModelLoader.BuildTags(_md3, 0);
@@ -193,7 +203,9 @@ public partial class ModelAnimator : Node3D
                     _tagMarkers.Add((tag, m));
             }
 
+        if (BuildProbe is { } p3) { p3("animator step: tags " + md3.Name, probe); probe = System.Diagnostics.Stopwatch.GetTimestamp(); }
         AutoRegisterClips();
+        if (BuildProbe is { } p4) { p4("animator step: clips " + md3.Name, probe); probe = System.Diagnostics.Stopwatch.GetTimestamp(); }
 
         // Default to the first registered clip (idle if present), else just hold frame 0.
         if (_clips.TryGetValue("idle", out AnimClip idle)) Play(idle.Name);
@@ -201,6 +213,11 @@ public partial class ModelAnimator : Node3D
         {
             foreach (AnimClip c in _clips.Values) { Play(c.Name); break; }
         }
+        // No clip registered (a frame-driven or held-frame model): hold frame 0, which builds the morph mesh now
+        // so the node never draws empty before its first Advance.
+        if (!_morphInit)
+            ApplyFrame(0, 0, 0f);
+        BuildProbe?.Invoke("animator step: first clip frame " + md3.Name, probe);
     }
 
     /// <summary>
@@ -222,7 +239,7 @@ public partial class ModelAnimator : Node3D
                 else if (!string.IsNullOrEmpty(remap))
                     shader = remap;
             }
-            Material? material = visible ? _assets?.ResolveMaterial(shader) : null;
+            Material? material = visible ? _assets?.ResolveModelMaterial(shader) : null;
             _surfaces.Add((surface, material, visible));
         }
     }
@@ -281,6 +298,19 @@ public partial class ModelAnimator : Node3D
         _playing = false;
         int f = Math.Clamp(frame, 0, Math.Max(0, _md3.FrameCount - 1));
         ApplyFrame(f, f, 0f);
+    }
+
+    /// <summary>
+    /// Hold a blend of two raw MD3 frames (DarkPlaces' frame / frame2 / lerpfrac): <paramref name="lerp"/> 0
+    /// shows <paramref name="frameA"/>, 1 shows <paramref name="frameB"/>. No playback. Additive accessor for
+    /// the legacy-compatibility scene (game/legacy), whose client program supplies the blend each frame.
+    /// </summary>
+    public void SetRawFrameBlend(int frameA, int frameB, float lerp)
+    {
+        _hasClip = false;
+        _playing = false;
+        int last = Math.Max(0, _md3.FrameCount - 1);
+        ApplyFrame(Math.Clamp(frameA, 0, last), Math.Clamp(frameB, 0, last), Math.Clamp(float.IsFinite(lerp) ? lerp : 0f, 0f, 1f));
     }
 
     // =================================================================================================
@@ -460,12 +490,19 @@ public partial class ModelAnimator : Node3D
         // so a same-frame Dispose of the replaced mesh is safe.)
         Mesh? initialMesh = _mesh.Mesh;
         _mesh.Mesh = _morphMesh;
-        if (initialMesh is not null && initialMesh != _morphMesh)
+        // (2026-08-02) Never dispose a CACHE-owned mesh (IqmBuilder.SharedSkinnedGeometry) — freeing it here
+        // would pull the geometry out from under every other user. This animator only ever drives MD3 (its own
+        // per-instance build), so the guard is insurance against a future IQM/DPM caller, same rule as
+        // PlayerModel._ExitTree.
+        if (initialMesh is not null && initialMesh != _morphMesh
+            && !VortexArena.Game.Loaders.Models.IqmBuilder.IsShared(initialMesh))
             initialMesh.Dispose();
 
-        // One-shot build breadcrumb: which morph path this model took and why (per-model, boot/spawn-time
-        // volume). The r16 flag investigation needed exactly this to see WHY a model stayed on the CPU path.
-        if (_md3.FrameCount > 1)
+        // Build breadcrumb: which morph path this model took and why. The r16 flag investigation needed exactly
+        // this to see WHY a model stayed on the CPU path. It fires once per ANIMATOR, i.e. every time an MD3
+        // entity enters the client's view (a respawn across the map re-enters the flags), so it is a developer
+        // trace (developer 1), not console output for players (playtest-bugs #69).
+        if (_md3.FrameCount > 1 && VortexArena.Common.Diagnostics.Log.WillTrace)
         {
             var mats = new System.Text.StringBuilder();
             foreach ((Md3Surface s, Material? m, bool vis) in _surfaces)
@@ -477,7 +514,7 @@ public partial class ModelAnimator : Node3D
                     ShaderMaterial => "shader! ", // no morph vertex stage — pins the model to the CPU path
                     _ => "other! ",
                 });
-            VortexArena.Common.Diagnostics.Log.Info(
+            VortexArena.Common.Diagnostics.Log.Trace(
                 $"[md3morph] '{_md3.Name}' frames={_md3.FrameCount} gpu={_gpuMorph} mats: {mats.ToString().TrimEnd()}");
         }
     }

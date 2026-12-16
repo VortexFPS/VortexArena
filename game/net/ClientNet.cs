@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using Godot;
 using VortexArena.Common.Framework;
 using VortexArena.Common.Gameplay;
+using VortexArena.Common.Menu;
 using VortexArena.Common.Physics;
 using VortexArena.Common.Services;
 using VortexArena.Net;
@@ -60,6 +61,8 @@ public sealed class ClientNet : IDisposable
 
     // remote entities, keyed by their server net id.
     private readonly Dictionary<int, RemoteEntity> _remotes = new();
+    private readonly Dictionary<int, NetEntityState> _brushColliders = new();
+    internal IReadOnlyDictionary<int, NetEntityState> BrushColliders => _brushColliders;
 
     private sealed class RemoteEntity
     {
@@ -79,6 +82,12 @@ public sealed class ClientNet : IDisposable
 
     /// <summary>The latest server time carried by a snapshot (the clock we interpolate remote entities at).</summary>
     public float LatestServerTime { get; private set; }
+    private bool _hasSnapshot;
+    private float _lastMoveVarsTime = -1f;
+    private float _lastResolvedMoveVarsTime = -1f;
+    private float _lastScoreInfoTime = -1f;
+    private float _lastScoreboardTime = -1f;
+    private float _lastModeStatusTime = -1f;
 
     /// <summary>The round-trip latency to the server in milliseconds (ENet's smoothed RTT estimate), or -1 when
     /// not connected — the value the HUD ping readout shows. ~0 on a loopback listen server, the real ping on a
@@ -94,6 +103,8 @@ public sealed class ClientNet : IDisposable
     // NoLerp (DP `cl_nolerp 1`): remote entities render their raw newest snapshot state (no two-snapshot
     // interpolation). NetGame pushes both flags + RenderNow (the interp-domain clock) each frame.
     public bool UseClientMovement = true;
+    public void ResetSmoothing() => _reconciler.ResetError();
+    public WarpFrame ViewFrame => UseClientMovement ? _reconciler.Predicted.WarpFrame : _serverState.WarpFrame;
     public bool NoLerp;
     public float RenderNow;
     private NVec3 _ownerOrigin, _ownerVelocity;
@@ -159,8 +170,8 @@ public sealed class ClientNet : IDisposable
     /// </summary>
     public int SpectateeStatus { get; private set; }
 
-    /// <summary>QC <c>spectatee_status_changed_time</c>: the client clock time at which <see cref="SpectateeStatus"/>
-    /// last changed. Drives the 1-second shownames grace window in which the freshly-followed player's own name tag
+    /// <summary>QC <c>spectatee_status_changed_time</c>: the server time of the snapshot in which
+    /// <see cref="SpectateeStatus"/> last changed. Drives the 1-second shownames grace window in which the freshly-followed player's own name tag
     /// stays visible even with <c>hud_shownames_self</c> off (<c>Draw_ShowNames</c>).</summary>
     public float SpectateeStatusChangedTime { get; private set; }
 
@@ -236,13 +247,6 @@ public sealed class ClientNet : IDisposable
     /// gate the airborne snap on vertical speed and scale the catch-up so a fast climb doesn't yank the camera.
     /// Cheap (a few field writes); call once per render frame so live cvar edits take effect immediately.
     /// </summary>
-    /// <summary>DP <c>CL_RotateMoves</c> (builtin #638): rotate the view angles of every UNACKED pending input
-    /// command by a warpzone crossing's transform, so post-warp reconcile replays use post-warp view angles
-    /// (see <see cref="PredictionBuffer.RotatePendingViewAngles"/>). Called by the host the frame the predicted
-    /// crossing happens, together with the client-side view rotation.</summary>
-    public void RotatePendingMoves(System.Func<System.Numerics.Vector3, System.Numerics.Vector3> rotate)
-        => _inputBuffer.RotatePendingViewAngles(rotate);
-
     public void ConfigureStairSmoothing(float smoothSpeed, float stepHeight, float snapSpeed, float catchupTime)
     {
         if (smoothSpeed <= 0f)
@@ -273,6 +277,8 @@ public sealed class ClientNet : IDisposable
     /// <paramref name="forceWindow"/> (<c>cl_movement_errorcompensation_force_time</c>) — the longer knockback-shove
     /// glide window. Cheap (two field writes); call once per render frame so a live cvar edit (or the settings-menu
     /// checkbox) takes effect immediately, alongside <see cref="ConfigureStairSmoothing"/>.</summary>
+    public void ResetPredictionSmoothing() => _reconciler.ResetError();
+
     public void ConfigureErrorSmoothing(float errorComp, float forceWindow)
     {
         _reconciler.ErrorCompensation = errorComp;
@@ -283,9 +289,21 @@ public sealed class ClientNet : IDisposable
 
     /// <summary>Raised for each received effect/temp-entity (the client renderer spawns the particle/sound).</summary>
     public event Action<EffectEvent>? EffectReceived;
+    public event Action<FireballBlastEffect>? FireballBlastReceived;
+    public event Action<AttachedDamageWire>? AttachedDamageReceived;
+    public WarpzoneStateWire.Receiver MapPortals { get; private set; } = new();
+    private readonly WarpzoneCameraWire.Receiver _warpzoneCameras = new();
+    public IReadOnlyDictionary<int, WarpzoneCamera.Pose?> WarpzoneCameraPoses => _warpzoneCameras.Poses;
+
+    public OnslaughtDestruction? OnslaughtCamera { get; private set; }
+    public event Action<OnslaughtDestruction?>? OnslaughtDestructionChanged;
+    public event Action? OnslaughtRadarRequested;
+    public string QuickMenuFile { get; private set; } = "";
+    public IReadOnlySet<int> ScoreboardIgnores { get; private set; } = new HashSet<int>();
 
     /// <summary>Raised for each received positional sound (the client renderer plays it spatially). DP SV_StartSound.</summary>
     public event Action<SoundEvent>? SoundReceived;
+    public event Action<string>? SoundPrecacheReceived;
 
     /// <summary>Raised for each received notification (the client HUD shows the kill-feed / centerprint / announce).</summary>
     public event Action<NotificationEvent>? NotificationReceived;
@@ -300,10 +318,22 @@ public sealed class ClientNet : IDisposable
         public readonly int Count;
         public readonly NVec3 ColorMin;
         public readonly NVec3 ColorMax;
+        public readonly bool FirstPersonCasing;
         public EffectEvent(Effect? effect, NVec3 origin, NVec3 velocity, int count, NVec3 colorMin, NVec3 colorMax)
             : this(effect, effect?.Name ?? "", origin, velocity, count, colorMin, colorMax) { }
-        public EffectEvent(Effect? effect, string effectName, NVec3 origin, NVec3 velocity, int count, NVec3 colorMin, NVec3 colorMax)
-        { Effect = effect; EffectName = effectName; Origin = origin; Velocity = velocity; Count = count; ColorMin = colorMin; ColorMax = colorMax; }
+
+        public EffectEvent(Effect? effect, string effectName, NVec3 origin, NVec3 velocity, int count,
+            NVec3 colorMin, NVec3 colorMax, bool firstPersonCasing = false)
+        {
+            Effect = effect;
+            EffectName = effectName;
+            Origin = origin;
+            Velocity = velocity;
+            Count = count;
+            ColorMin = colorMin;
+            ColorMax = colorMax;
+            FirstPersonCasing = firstPersonCasing;
+        }
     }
 
     /// <summary>A decoded positional sound (the client-side counterpart of the engine's <c>SoundEvent</c>). Kept
@@ -341,10 +371,13 @@ public sealed class ClientNet : IDisposable
         { Notification = n; Type = type; Text = text; StringArgs = s; FloatArgs = f; }
     }
 
-    public ClientNet(NetTransport.Client transport, IMovementStep movement, Func<InputCommand> sampleInput)
+    public ClientNet(NetTransport.Client transport, IMovementStep movement, Func<InputCommand> sampleInput,
+        PlayerIdentity? identity = null)
     {
+        Identity = identity ?? PlayerIdentity.Generate();
         _transport = transport;
         _sampleInput = sampleInput;
+        _entityMovement = movement as EntityMovementStep;
         _reconciler = new Reconciler(_inputBuffer, movement)
         {
             // smoothing on by default so corrections/steps are visually gradual (cl_movement_errorcompensation).
@@ -360,7 +393,17 @@ public sealed class ClientNet : IDisposable
     {
         NetTransport.Client? t = NetTransport.Client.Connect(host, port);
         if (t is null) return null;
-        var cn = new ClientNet(t, movement, sampleInput) { _host = host, _port = port };
+        PlayerIdentity? identity = null;
+        try
+        {
+            identity = PlayerIdentityFile.LoadOrCreate(UserPaths.Resolve(PlayerIdentityFile.FileName));
+        }
+        catch (Exception ex) when (ex is System.IO.IOException or UnauthorizedAccessException
+                                  or System.Security.Cryptography.CryptographicException)
+        {
+            GD.PushWarning($"[ClientNet] Could not load the profile identity. This connection uses a temporary identity: {ex.Message}");
+        }
+        var cn = new ClientNet(t, movement, sampleInput, identity) { _host = host, _port = port };
         return cn;
     }
 
@@ -372,6 +415,26 @@ public sealed class ClientNet : IDisposable
     /// weapon-switch reach the server with minimal latency at high fps while steady movement stays rate-limited.</summary>
     public bool ImmediateButtons { get; set; } = true;
     private int _lastSentButtons; // last transmitted button bits (for the ImmediateButtons change-detect)
+
+    /// <summary>
+    /// Input commands pushed since the last datagram actually went out. The redundant tail is sized to cover ALL
+    /// of them — see <see cref="SendInput"/>'s "no command is ever stranded" note.
+    /// </summary>
+    private int _pushedSinceSend;
+
+    /// <summary>
+    /// Ceiling on commands per input datagram, so the redundant tail cannot exceed the MTU: one serialized
+    /// <see cref="InputCommand"/> is ~29 bytes, so 40 ≈ 1.2 KB of payload. When the frame rate would push past
+    /// this between two rate-gated sends, <see cref="SendInput"/> transmits early rather than dropping the
+    /// excess — the packet rate rises a little above ~2900 fps (at the default <c>cl_netfps</c> 72), which is a
+    /// far better trade than silently deleting simulated time. Also stays well inside
+    /// <see cref="PredictionBuffer.Capacity"/> (128), so every command in the tail is still resident.
+    /// </summary>
+    private const int MaxCommandsPerDatagram = 40;
+
+    /// <summary>Extra commands beyond the strictly-needed ones, so a single lost datagram doesn't strand an
+    /// input (the original redundancy's whole purpose).</summary>
+    private const int DropMargin = 3;
 
     /// <summary>(Fix B) Set by the host each frame when the last render frame was a HITCH (dt &gt; threshold) — i.e. the
     /// shared listen-server thread stalled (GC / heavy map streaming). Arms the post-hitch stall hold in
@@ -388,11 +451,23 @@ public sealed class ClientNet : IDisposable
 
     /// <summary>True when the link was established and has since dropped — the host can prompt/auto <see cref="Reconnect"/>.</summary>
     public bool ConnectionLost => _wasConnected && !_transport.IsActive;
+    public ulong MapTransitionReceivedAt { get; private set; }
 
     /// <summary>
     /// Re-establish the link to the original server after a drop: rebuild the ENet transport and reset the
     /// handshake + delta baseline + remote-entity state so the fresh session starts clean. Returns false if the
     /// socket couldn't be created.
+    ///
+    /// <para><b>No callers yet</b>, by decision rather than by oversight: <see cref="ConnectionLost"/> exists to
+    /// let the host prompt or auto-reconnect, and this is the other half of that, kept ready. Wiring it up is a
+    /// feature (what to prompt, whether to retry unattended, how many times) rather than a fix, so it is left
+    /// for whoever builds that.</para>
+    ///
+    /// <para>It used to be a trap as well as unused. NetGame's connect watchdog armed its deadline once and
+    /// never cleared it, so the first call would have arrived with a deadline long past and been failed before
+    /// its first packet — a bug nobody could hit, waiting for the day somebody wired this up and then had to
+    /// find it. NetGame.CheckConnectionFailure now disarms on accept, so a re-armed handshake is measured on
+    /// its own clock and this is safe to call.</para>
     /// </summary>
     public bool Reconnect()
     {
@@ -408,18 +483,45 @@ public sealed class ClientNet : IDisposable
         _handshakeSent = false;
         _wasConnected = false;
         Accepted = false;
+        LocalNetId = 0;
+        PendingWelcomeDetails = null;
+        ServerMapVisualSuggestions = default;
+        _mapVisualSubscription = false;
+        QuickMenuFile = "";
+        ScoreboardIgnores = new HashSet<int>();
+        HasMatchState = false;
+        MapStats = default;
+        MapWeaponBits = 0;
+        RejectReason = null; // fresh session: clear any prior reject so a reconnect isn't born "failed"
+        MapTransitionReceivedAt = 0;
         _remotes.Clear();
+        _brushColliders.Clear();
         LocalState = null; // drop the captured local entcs slice across reconnect/map change
         // session-scoped replication state: a fresh session re-sends all cvars and starts override-free.
         MovementParameters.PredictionOverride = null;
         _replicatedLastSent.Clear();
         _replicateSendAll = false;
-        _radarPingTimes.Clear(); // drop stale per-waypoint radar ping stamps across reconnect/map change
-        _radarLinks.Clear();     // drop stale Onslaught radar links across reconnect/map change
+        _radarPings.Clear();
+        _nextRadarPings.Clear();
+        _waypointSequence = null;
+        _waypoints.Clear();
+        _warpzoneCameras.Clear();
+        MapPortals = new();
+        ServerWarpzonePredictionKey = "";
+        _radarLinks.Clear();
+        _radarLinkSequence = null;
         // Reset the echoed snapshot clock so the first post-reconnect input frame doesn't carry a stale large
         // server-time the server would read as a near-zero/negative RTT (it self-heals via the rtt<0 clamp, but
         // this avoids the brief under-report). 0 = "no snapshot yet", which the server treats as "measure nothing".
         LatestServerTime = 0f;
+        _hasSnapshot = false;
+        _lastMoveVarsTime = -1f;
+        _lastResolvedMoveVarsTime = -1f;
+        _lastScoreInfoTime = -1f;
+        _lastScoreboardTime = -1f;
+        _lastModeStatusTime = -1f;
+        OnslaughtCamera = null;
+        OnslaughtDestructionChanged?.Invoke(null);
         return true;
     }
 
@@ -427,13 +529,23 @@ public sealed class ClientNet : IDisposable
     //  Per-frame drive
     // =====================================================================================
 
+    private ulong _nextPausedPing;
+
     /// <summary>
     /// Pump the transport: completes the ENet connection, sends the build-parity handshake once connected,
     /// and dispatches any received snapshots / event bundles. Call once per host frame before reading state.
     /// </summary>
-    public void Poll()
+    public void Poll(bool localPaused = false)
     {
         _transport.Poll();
+
+        // With the local simulation frozen, inputs and snapshots both stop.
+        // Keep the loopback link alive on wall time without advancing the match.
+        if (localPaused && _transport.IsConnected && Godot.Time.GetTicksMsec() >= _nextPausedPing)
+        {
+            _nextPausedPing = Godot.Time.GetTicksMsec() + 250;
+            _transport.PingServer();
+        }
 
         if (_transport.IsConnected)
             _wasConnected = true; // arm loss detection (ConnectionLost / Reconnect)
@@ -444,13 +556,75 @@ public sealed class ClientNet : IDisposable
             SendHandshake();
             _handshakeSent = true;
         }
+
+        // The link dropped (the server quit, changed map - a native server restarts its transport for that -
+        // or kicked us): the server's mod stops with it. The session object is kept until this ClientNet is
+        // disposed or re-accepted, so an "allow once" outlives a Reconnect() to the same server.
+        if (_modSession && !_modLinkLostHandled && ConnectionLost)
+        {
+            _modLinkLostHandled = true;
+            if (OwnedModLayer() is { } mods) mods.OnLevelChanged();
+        }
+    }
+
+    // =====================================================================================
+    //  Client mods: the server's offer (planning/specs/modding.md, section 9.6)
+    // =====================================================================================
+
+    // True once this connection handed the mod layer a session. Nothing here does anything until the server
+    // accepts the handshake, and nothing is ever SENT unless the server offers a mod first.
+    private bool _modSession;
+    private bool _modLinkLostHandled;
+    private Action<byte[]>? _modSend;
+    private readonly BitWriter _modWriter = new(256);
+
+    /// <summary>The mod layer, but only while the session it holds is the one this connection opened - so a
+    /// connection that is being torn down can never end, or feed frames to, its successor's session.</summary>
+    private VortexArena.Game.Modding.ModLayer? OwnedModLayer() =>
+        _modSession && _modSend is not null && VortexArena.Game.Modding.ModLayer.Instance is { } mods && mods.OwnsServerSession(_modSend)
+            ? mods
+            : null;
+
+    private void BeginModSession()
+    {
+        if (VortexArena.Game.Modding.ModLayer.Instance is not { } mods) return;   // no mod layer (never, in the shell)
+        if (OwnedModLayer() is { } current)
+        {
+            // Accepted again on the same ClientNet (Reconnect): to the mod this is a level change - the running
+            // instance stops and the server's next offer starts a fresh one, with this connection's answers kept.
+            current.OnLevelChanged();
+        }
+        else
+        {
+            _modSend = SendModFrame;
+            mods.BeginServerSession($"{_host}:{_port}", NetProtocol.BuildParity(), _modSend);
+            _modSession = true;
+        }
+        _modLinkLostHandled = false;
+    }
+
+    private void SendModFrame(byte[] frame)
+    {
+        if (!Accepted) return;
+        _modWriter.Reset();
+        _modWriter.WriteByte((byte)NetControl.ModFrame);
+        _modWriter.WriteBytes(frame);
+        _transport.SendToServer(_modWriter.WrittenSpan, reliable: true);
+    }
+
+    private void HandleModFrame(byte[] data)
+    {
+        // Before the accept there is no session, and a frame then is dropped unread. After it, every byte past
+        // the id goes to the offer flow, which is where a hostile server's input is actually judged.
+        if (data.Length < 2 || OwnedModLayer() is not { } mods) return;
+        mods.HandleServerFrame(data.AsSpan(1));
     }
 
     private bool _handshakeSent;
 
     /// <summary>This client's cryptographic identity (its public-key fingerprint is the stable player id). Defaults
-    /// to a fresh ephemeral key; the host may assign a persisted <see cref="PlayerIdentity"/> before connecting.</summary>
-    public PlayerIdentity Identity { get; set; } = PlayerIdentity.Generate();
+    /// to a temporary key when the native profile is unavailable.</summary>
+    public PlayerIdentity Identity { get; }
 
     private void SendHandshake()
     {
@@ -508,14 +682,23 @@ public sealed class ClientNet : IDisposable
         // Push changed replicated cl_* cvars on the QC ReplicateVars cadence (piggybacks the input clock).
         PumpReplicatedCvars(now);
 
-        InputCommand cmd = _sampleInput();
+        // [zero-hitch 2026-08-03] cn.sample/cn.predict: the ng.input hitch class showed 14-18ms with its
+        // children near zero -- the cost is INSIDE SendInput, split between the input sampler and the
+        // prediction replay (a deep unacked buffer replays many movement steps in one frame). Scoped so
+        // the census names the half; the transmit tail below is byte-writing and stays unscoped.
+        InputCommand cmd;
+        using (VortexArena.Common.Diagnostics.Prof.Sample("cn.sample"))
+            cmd = _sampleInput();
+        cmd.ViewAngles = ViewFrame.ToCommand(cmd.ViewAngles);
         uint seq = _inputBuffer.Push(cmd);
         DbgPush++; // net_input_trace diagnostic
+        _pushedSinceSend++;
 
         // Re-predict from the last authoritative state with the freshly-extended input history so the local
         // view reflects this tick immediately (client-side prediction). We reconcile against the last server
         // state we have; if none yet, the reconciler simply replays from the current predicted state.
-        Predict(now);
+        using (VortexArena.Common.Diagnostics.Prof.Sample("cn.predict"))
+            Predict(now);
 
         // Send the redundant tail (unreliable): a single dropped datagram won't strand an input. Lead with the
         // newest snapshot we decoded so the server can delta the next snapshot against a baseline we hold. The
@@ -527,9 +710,22 @@ public sealed class ClientNet : IDisposable
         // cl_netfps. Button changes are infrequent (you don't toggle fire 144×/s), so this doesn't flood the link —
         // it just removes the up-to-one-interval (~13.9 ms) wait a fire would otherwise sit through.
         bool important = cmd.Impulse != 0 || (ImmediateButtons && cmd.Buttons != _lastSentButtons);
-        if (important || InputSendInterval <= 0f || now - _lastInputSend >= InputSendInterval)
+        // Never let more commands pile up than one datagram can carry: transmit early instead of stranding them.
+        bool tailFull = _pushedSinceSend >= MaxCommandsPerDatagram - DropMargin;
+        if (important || tailFull || InputSendInterval <= 0f || now - _lastInputSend >= InputSendInterval)
         {
-            int redundancy = InputSendInterval > 0f ? (int)(InputSendInterval * ServerTickRate) + 3 : 3;
+            // NO COMMAND IS EVER STRANDED. The tail must span every command pushed since the last datagram, not
+            // a fixed "one tick's worth" — because each command carries its OWN DeltaTime and the server
+            // integrates per command, so a command that never reaches the wire is simulated time the server
+            // never advances. The old size, `(int)(InputSendInterval * ServerTickRate) + 3`, worked out to 4
+            // commands at the default cl_netfps 72: fine up to ~288 fps, and quietly lossy above it. Measured
+            // uncapped on a 3080: 626 commands generated, 482 delivered — 23% of the player's simulated time
+            // deleted, which is felt as the whole world moving in slow motion (and gets worse the faster the
+            // machine renders). DarkPlaces never has this problem because its move frametime is
+            // `cl.cmd.time - cl.movecmd[1].time` (cl_input.c:1840) and the queue only shifts once a move is
+            // actually sent, so a suppressed frame's time rolls into the next delivered move. We keep per-frame
+            // commands (Path A predicts every frame), so the equivalent guarantee is to carry them all.
+            int redundancy = Math.Min(MaxCommandsPerDatagram, _pushedSinceSend + DropMargin);
             _writer.Reset();
             _writer.WriteByte((byte)NetControl.InputFrame);
             _writer.WriteUShort(_snapHistory.LastDecodedSeq);
@@ -551,6 +747,7 @@ public sealed class ClientNet : IDisposable
             _transport.Flush();
             _lastInputSend = now;
             _lastSentButtons = cmd.Buttons; // for the cl_netimmediatebuttons change-detect above
+            _pushedSinceSend = 0;
         }
         return seq;
     }
@@ -581,10 +778,30 @@ public sealed class ClientNet : IDisposable
             case NetControl.HandshakeAccept: HandleAccept(ref r); break;
             case NetControl.HandshakeReject: HandleReject(ref r); break;
             case NetControl.Snapshot: HandleSnapshot(ref r); break;
-            case NetControl.EventBundle: HandleEventBundle(ref r); break;
-            case NetControl.SoundBundle: HandleSoundBundle(ref r); break;
+            // [zero-hitch 2026-08-03] cn.events/cn.sounds: the ng.poll hitch class showed 10-15ms with
+            // cn.snapshot at 0.2ms and the rest UNATTRIBUTED inside the poll — the event/sound bundle
+            // handlers (a slaughter is a burst of effect + sound messages, each spawning into the particle
+            // sim / audio) run inside the transport dispatch. Scoped so the next capture names the half.
+            case NetControl.EventBundle:
+                using (VortexArena.Common.Diagnostics.Prof.Sample("cn.events")) HandleEventBundle(ref r);
+                break;
+            case NetControl.SoundBundle:
+                using (VortexArena.Common.Diagnostics.Prof.Sample("cn.sounds")) HandleSoundBundle(ref r);
+                break;
+            case NetControl.SoundPrecache:
+                if (Accepted)
+                {
+                    string sample = r.ReadString();
+                    if (!r.BadRead && r.Remaining == 0 && VortexArena.Legacy.Csqc.LegacyQcHost.IsSafePath(sample))
+                        SoundPrecacheReceived?.Invoke(sample);
+                }
+                break;
             case NetControl.ReliableBundle: HandleReliableBundle(ref r); break;
             case NetControl.ServerPrint: HandleServerPrint(ref r); break;
+            case NetControl.MapTransition:
+                if (Accepted && r.Remaining == 0 && MapTransitionReceivedAt == 0)
+                    MapTransitionReceivedAt = Math.Max(1UL, Time.GetTicksMsec());
+                break;
             case NetControl.MinigameState: HandleMinigameState(ref r); break;
             case NetControl.MatchState: HandleMatchState(ref r); break;
             case NetControl.Waypoints: HandleWaypoints(ref r); break;
@@ -593,8 +810,75 @@ public sealed class ClientNet : IDisposable
             case NetControl.ClientInit: HandleClientInit(ref r); break;
             case NetControl.MapVote: HandleMapVote(ref r); break;
             case NetControl.EditorOp: HandleEditorOp(ref r); break;
+            case NetControl.ModFrame: HandleModFrame(data); break;
+            case NetControl.JoinNotice:
+                if (Accepted && JoinNotice.Read(ref r) is { } notice)
+                    JoinNoticeReceived?.Invoke(notice);
+                break;
+            case NetControl.WarpzoneState:
+                if (Accepted && !MapPortals.Receive(ref r))
+                    GD.PrintErr("[ClientNet] rejected invalid warpzone state");
+                break;
+            case NetControl.WarpzoneCameraPoses:
+                if (Accepted)
+                    _warpzoneCameras.Receive(ref r);
+                break;
+            case NetControl.OnslaughtDestruction:
+                if (Accepted && OnslaughtDestructionWire.TryRead(ref r, out var destruction, out bool showCamera))
+                {
+                    OnslaughtCamera = showCamera ? destruction : null;
+                    OnslaughtDestructionChanged?.Invoke(destruction);
+                }
+                break;
+            case NetControl.OnslaughtRadar:
+                if (Accepted && ServerGametype == "ons" && r.Remaining == 0)
+                    OnslaughtRadarRequested?.Invoke();
+                break;
+            case NetControl.ScoreboardIgnores:
+                if (Accepted)
+                {
+                    int count = r.ReadByte();
+                    if (!r.BadRead && r.Remaining == count * sizeof(ushort))
+                    {
+                        var ignored = new HashSet<int>();
+                        for (int i = 0; i < count; i++) ignored.Add(r.ReadUShort());
+                        ScoreboardIgnores = ignored;
+                    }
+                }
+                break;
+            case NetControl.QuickMenuFile:
+                if (Accepted)
+                {
+                    string file = r.ReadString();
+                    if (!r.BadRead && r.Remaining == 0 && VortexArena.Legacy.Csqc.LegacyQcHost.IsSafePath(file))
+                        QuickMenuFile = file;
+                }
+                break;
+            case NetControl.FireballBlast:
+                if (Accepted && FireballBlastWire.Read(ref r) is { } blast)
+                    FireballBlastReceived?.Invoke(blast);
+                break;
+            case NetControl.FixAngle:
+                if (LocalNetId != 0 && r.Remaining == 2 * sizeof(float))
+                    _pendingFixAngle = new NVec3(r.ReadFloat(), r.ReadFloat(), 0f);
+                break;
             default: break;
         }
+    }
+
+    public event Action<JoinNotice>? JoinNoticeReceived;
+
+    private readonly EntityMovementStep? _entityMovement;
+    public ViewLocationState? ActiveViewLocation { get; private set; }
+
+    private NVec3? _pendingFixAngle;
+
+    /// <summary>Consume the most recent authoritative view snap before sampling new input.</summary>
+    public NVec3? ConsumeFixAngle()
+    {
+        NVec3? angles = _pendingFixAngle;
+        _pendingFixAngle = null;
+        return angles;
     }
 
     /// <summary>Raised with a decoded minigame-session envelope (the S2C <see cref="NetControl.MinigameState"/>
@@ -651,6 +935,10 @@ public sealed class ClientNet : IDisposable
     /// so on a listen server the client's draws never corrupt the server world's stream. RESERVED — no consumer yet.</summary>
     public VortexArena.Common.Math.PrandomContext RandomRng { get; } = new();
 
+    public (int MonstersTotal, int MonstersKilled, int SecretsTotal, int SecretsFound) MapStats { get; private set; }
+
+    public ulong MapWeaponBits { get; private set; }
+
     private void HandleMatchState(ref BitReader r)
     {
         float gameStart = r.ReadFloat();
@@ -665,6 +953,13 @@ public sealed class ClientNet : IDisposable
         int randomSeed = r.ReadUShort();
         if (r.BadRead)
             return;
+        // Older native builds end MatchState after the seed. The four map stats are an optional suffix.
+        MapStats = r.Remaining >= 4 * sizeof(int)
+            ? (r.ReadLong(), r.ReadLong(), r.ReadLong(), r.ReadLong())
+            : default;
+        MapWeaponBits = r.Remaining >= 2 * sizeof(uint)
+            ? r.ReadULong() | ((ulong)r.ReadULong() << 32)
+            : 0;
         MatchStartTime = gameStart;
         MatchTimeLimit = timeLimit;
         MatchWarmup = warmup;
@@ -684,7 +979,7 @@ public sealed class ClientNet : IDisposable
 
     // ---- client init constants (S2C NetControl.ClientInit; QC ENT_CLIENT_INIT / ClientInit_misc) ----
 
-    /// <summary>[W14a-QW4] True once the one-shot <see cref="NetControl.ClientInit"/> constant bundle has arrived.</summary>
+    /// <summary>[W14a-QW4] True once the first <see cref="NetControl.ClientInit"/> constant bundle has arrived.</summary>
     public bool HasClientInit { get; private set; }
 
     /// <summary>QC <c>hook_shotorigin</c> — the grappling-hook muzzle offset (the port models a single offset, not the
@@ -704,17 +999,36 @@ public sealed class ClientNet : IDisposable
     public float ArmorBlockPercent { get; private set; }
 
     /// <summary>QC networked <c>serverflags</c> — the SERVERFLAG_* bitmap (fullbright / forbid-pickuptimer / teamplay).
-    /// The client gates fullbright player rendering + the HUD pickup timer off these bits.</summary>
+    /// The native night-vision overlay reads this bitmap.</summary>
     public int ServerFlags { get; private set; }
 
-    /// <summary>QC <c>world.fog</c> (when <c>sv_foginterval</c>) — the server's fog string, or "" when none.</summary>
+    /// <summary>Effective server map fog, with explicit "none" distinguished from an absent value.</summary>
     public string ServerFog { get; private set; } = "";
 
     /// <summary>QC <c>g_nexball_meter_period</c> — the nexball powershot meter cycle period.</summary>
     public float NexballMeterPeriod { get; private set; }
 
+    public MapClientVisualSettings ServerMapVisualSuggestions { get; private set; }
+    private bool _mapVisualSubscription;
+
+    public void UpdateMapVisualSubscription(bool accept)
+    {
+        if (!Accepted || accept == _mapVisualSubscription)
+            return;
+
+        _mapVisualSubscription = accept;
+        if (!accept)
+            ServerMapVisualSuggestions = default;
+        _writer.Reset();
+        _writer.WriteByte((byte)NetControl.MapVisualSubscription);
+        _writer.WriteByte(accept ? 1 : 0);
+        _transport.SendToServer(_writer.WrittenSpan, reliable: true);
+    }
+
     private void HandleClientInit(ref BitReader r)
     {
+        if (!Accepted)
+            return;
         // Same field order as ServerNet.SendClientInit.
         NVec3 hookOrigin = r.ReadVector(NetPrecision.Float);
         float trueAimMin = r.ReadFloat();
@@ -732,6 +1046,7 @@ public sealed class ClientNet : IDisposable
         ServerFlags = serverFlags;
         ServerFog = fog ?? "";
         NexballMeterPeriod = nexballMeter;
+        ServerMapVisualSuggestions = _mapVisualSubscription ? MapVisualSuggestionsWire.Read(ref r) : default;
         HasClientInit = true;
     }
 
@@ -754,7 +1069,8 @@ public sealed class ClientNet : IDisposable
         bool finished = r.ReadBool();
         bool isGametypeVote = r.ReadBool();
         bool detail = r.ReadBool();
-        float remaining = r.ReadFloat();
+        float serverTime = r.ReadFloat();
+        float deadline = r.ReadFloat();
         int winner1Based = r.ReadShort();
         int own = r.ReadShort();
         bool abstain = r.ReadBool();
@@ -782,7 +1098,8 @@ public sealed class ClientNet : IDisposable
             Finished = finished,
             IsGametypeVote = isGametypeVote,
             Detail = detail,
-            Remaining = remaining,
+            ServerTime = serverTime,
+            Deadline = deadline,
             Winner1Based = winner1Based,
             Own = own,
             AbstainPresent = abstain,
@@ -800,14 +1117,32 @@ public sealed class ClientNet : IDisposable
     /// wholesale each <see cref="NetControl.Waypoints"/> message; empty in waypoint-less modes (plain DM).</summary>
     public IReadOnlyList<VortexArena.Common.Gameplay.Waypoints.WaypointNet> Waypoints => _waypoints;
 
-    /// <summary>Per-waypoint-id radar ping timestamps (server time of the last ping) — the C# analogue of QC's
-    /// per-icon <c>teamradar_times</c> array. The radar draws an expanding gfx/teamradar_ping ring for ~1s after
-    /// each stamp. Stamped on decode when bit 7 of the radar-icon byte is set; read by <see cref="Game.Hud.RadarPanel"/>.</summary>
-    private readonly Dictionary<int, float> _radarPingTimes = new();
+    private sealed class RadarPingHistory
+    {
+        private readonly float[] _times = new float[32];
+        private int _next;
+        private int _count;
+        private uint _lastSequence;
 
-    /// <summary>The server time of the most recent radar ping for <paramref name="waypointId"/>, or 0 if none.</summary>
-    public float RadarPingTime(int waypointId)
-        => _radarPingTimes.TryGetValue(waypointId, out float t) ? t : 0f;
+        public ReadOnlySpan<float> Times => _times.AsSpan(0, _count);
+
+        public void Record(uint sequence, float time)
+        {
+            if (_count > 0 && sequence == _lastSequence)
+                return;
+            _lastSequence = sequence;
+            _times[_next] = time;
+            _next = (_next + 1) % _times.Length;
+            _count = Math.Min(_count + 1, _times.Length);
+        }
+    }
+
+    private uint? _waypointSequence;
+    private Dictionary<int, RadarPingHistory> _radarPings = new();
+    private Dictionary<int, RadarPingHistory> _nextRadarPings = new();
+
+    public ReadOnlySpan<float> RadarPingTimes(int waypointId)
+        => _radarPings.TryGetValue(waypointId, out var history) ? history.Times : default;
 
     // ---- onslaught radar links (S2C NetControl.RadarLinks; QC the networked ENT_CLIENT_RADARLINK entities) ----
 
@@ -816,6 +1151,7 @@ public sealed class ClientNet : IDisposable
     public readonly record struct RadarLink(NVec3 A, int TeamA, NVec3 B, int TeamB);
 
     private readonly List<RadarLink> _radarLinks = new();
+    private uint? _radarLinkSequence;
 
     /// <summary>The live Onslaught control-point/generator connection lines (QC g_radarlinks). Drives the radar's
     /// draw_teamradar_link pass. Replaced wholesale each <see cref="NetControl.RadarLinks"/> message; empty in any
@@ -824,6 +1160,10 @@ public sealed class ClientNet : IDisposable
 
     private void HandleRadarLinks(ref BitReader r)
     {
+        // Reliable clears and best-effort updates can arrive in either order.
+        uint sequence = unchecked((uint)r.ReadLong());
+        if (_radarLinkSequence is uint previous && unchecked((int)(sequence - previous)) <= 0)
+            return;
         int count = r.ReadByte();
         // Decode into a temp so a truncated packet never leaves a half-updated list on screen.
         var tmp = new List<RadarLink>(count);
@@ -839,30 +1179,31 @@ public sealed class ClientNet : IDisposable
             return;
         _radarLinks.Clear();
         _radarLinks.AddRange(tmp);
+        _radarLinkSequence = sequence;
     }
 
     private void HandleWaypoints(ref BitReader r)
     {
+        // Reliable clears and unordered updates share a sequence. Simulation time can stop during a pause.
+        uint snapshotSequence = unchecked((uint)r.ReadLong());
+        if (_waypointSequence is uint previous && unchecked((int)(snapshotSequence - previous)) <= 0)
+            return;
+        float packetTime = r.ReadFloat();
+        if (!float.IsFinite(packetTime))
+            return;
         int count = r.ReadByte();
         // Decode into a temp so a truncated packet never leaves a half-updated list on screen.
         var tmp = new List<VortexArena.Common.Gameplay.Waypoints.WaypointNet>(count);
+        Span<uint?> pingSequences = stackalloc uint?[count];
         for (int i = 0; i < count; i++)
         {
             int id = r.ReadLong();
             float x = r.ReadFloat(), y = r.ReadFloat(), z = r.ReadFloat();
             int team = r.ReadByte();
             string sprite = r.ReadString();
-            // QC: the radar-icon byte packs m_radaricon in the low 7 bits and a ping pulse in bit 7
-            // (waypointsprites.qc:187-192). Stamp a per-id ping time on a fresh ping so the radar can draw an
-            // expanding gfx/teamradar_ping ring; de-dupe within the 0.3s ping window (one ring per ping event).
             int radarByte = r.ReadByte();
             int radarIcon = radarByte & 0x7F;
-            if ((radarByte & 0x80) != 0)
-            {
-                float servTime = LatestServerTime;
-                if (!_radarPingTimes.TryGetValue(id, out float prev) || servTime - prev >= 0.3f)
-                    _radarPingTimes[id] = servTime;
-            }
+            pingSequences[i] = (radarByte & 0x80) != 0 ? unchecked((uint)r.ReadLong()) : null;
             float cr = r.ReadByte() / 255f, cg = r.ReadByte() / 255f, cb = r.ReadByte() / 255f;
             float health = r.ReadFloat();
             float fade = r.ReadFloat();
@@ -875,6 +1216,23 @@ public sealed class ClientNet : IDisposable
         }
         if (r.BadRead)
             return;
+        // Apply pulse events only after decoding the whole packet. A removed waypoint loses its history.
+        for (int i = 0; i < tmp.Count; i++)
+        {
+            int id = tmp[i].Id;
+            _radarPings.TryGetValue(id, out var history);
+            if (pingSequences[i] is uint sequence)
+            {
+                history ??= new RadarPingHistory();
+                history.Record(sequence, packetTime);
+            }
+
+            if (history is not null)
+                _nextRadarPings[id] = history;
+        }
+        (_radarPings, _nextRadarPings) = (_nextRadarPings, _radarPings);
+        _nextRadarPings.Clear();
+        _waypointSequence = snapshotSequence;
         _waypoints.Clear();
         _waypoints.AddRange(tmp);
     }
@@ -993,6 +1351,8 @@ public sealed class ClientNet : IDisposable
 
     private void HandleAccept(ref BitReader r)
     {
+        if (Accepted)
+            return; // A duplicate accept must not re-arm Welcome or restart the mod session.
         LocalNetId = r.ReadUShort();
         ServerTickRate = r.ReadFloat();
         if (ServerTickRate <= 0f) ServerTickRate = 72f;
@@ -1001,6 +1361,14 @@ public sealed class ClientNet : IDisposable
         // and its prediction collision. Read in the same order ServerNet.HandleAuth writes them.
         ServerMapName = r.ReadString();
         ServerGametype = r.ReadString();
+        string welcome = WelcomeBriefing.Read(ref r);
+        if (r.BadRead)
+            return;
+        PendingWelcomeDetails = welcome;
+        // Optional tail. Older servers omit it and older clients ignore it.
+        ServerWarpzonePredictionKey = r.Remaining > 0 ? r.ReadString() : "";
+        if (r.BadRead)
+            ServerWarpzonePredictionKey = "";
         _reconciler.TickRate = ServerTickRate;
         Accepted = true;
         // ReplicateVars_Start (lib/replicate.qh:50-57): push ALL replicated cvars once at session init, then the
@@ -1008,6 +1376,7 @@ public sealed class ClientNet : IDisposable
         _replicateSendAll = true;
         _nextReplicateTime = 0f;
         GD.Print($"[ClientNet] handshake accepted by '{ServerName}': netId {LocalNetId}, tickrate {ServerTickRate} Hz.");
+        BeginModSession();
     }
 
     // =====================================================================================
@@ -1036,13 +1405,19 @@ public sealed class ClientNet : IDisposable
     {
         "cl_autoswitch",
         "cl_autoscreenshot",
+        "cl_casings",
+        "r_drawviewmodel",
         "cl_clippedspectating",
         "cl_autoswitch_cts",
         "cl_handicap",
         "cl_handicap_damage_given",
         "cl_handicap_damage_taken",
         "cl_noantilag",
+        "cl_allow_uidtracking",
+        "cl_allow_uid2name",
+        "cl_spawn_near_teammate",
         "g_xonoticversion",
+        "cl_gunalign",          // common/weapons/all.qc:804 REPLICATE(cvar_cl_gunalign) — the shot-origin side
         // --- port-specific (not in Base REPLICATE) ---
         "cl_weaponpriority",
         "cl_physics",
@@ -1129,21 +1504,29 @@ public sealed class ClientNet : IDisposable
 
     /// <summary>The server's display name, learned at handshake (for the client UI / server browser).</summary>
     public string ServerName { get; private set; } = "";
+    internal string? PendingWelcomeDetails { get; set; }
 
     /// <summary>The map the server is currently running, learned at handshake. A pure <c>--connect</c> client
     /// loads this BSP to render the world + build its prediction collision (NetGame.LoadClientMapFromServer);
     /// "" leaves the client on its flat prediction floor.</summary>
     public string ServerMapName { get; private set; } = "";
+    public string ServerWarpzonePredictionKey { get; private set; } = "";
 
     /// <summary>The server's gametype short name, learned at handshake — the client drops the SAME gametype-
     /// conditional map submodels the server did, so its rendered world + prediction collision match authority.</summary>
     public string ServerGametype { get; private set; } = "";
+
+    /// <summary>The reason string from a server <c>HandshakeReject</c>, or null if we were never rejected. The host
+    /// reads this to surface a graceful "couldn't join" notice instead of leaving the loading screen hung — a reject
+    /// keeps <see cref="Accepted"/> false forever, which is otherwise indistinguishable from "still connecting".</summary>
+    public string? RejectReason { get; private set; }
 
     private void HandleReject(ref BitReader r)
     {
         string reason = r.ReadString();
         GD.PrintErr($"[ClientNet] handshake REJECTED: {reason}");
         Accepted = false;
+        RejectReason = string.IsNullOrWhiteSpace(reason) ? "The server refused the connection." : reason;
     }
 
     private void HandleSnapshot(ref BitReader r)
@@ -1155,157 +1538,158 @@ public sealed class ClientNet : IDisposable
         uint ackedSeq = r.ReadULong();
 
         int ownerNetId = r.ReadUShort();
+        if (!Accepted || ownerNetId == 0 || ownerNetId != LocalNetId || r.BadRead)
+            return;
+
+        // Reliable snapshots (scoreboard/layout changes or over-MTU baselines) ride ENet's reliable channel while
+        // ordinary snapshots ride the unreliable channel. Under packet loss a retransmitted reliable snapshot can
+        // arrive hundreds of milliseconds AFTER newer unreliable snapshots: never let an older snapshot rewind
+        // prediction, owner state, LatestServerTime, or remote interpolation — while still reading its stream so
+        // one-shot reliable metadata blocks (MoveVars, ScoreInfo, Scoreboard, ModeStatus, Accuracy) still land.
+        // An in-place server restart resets serverTime toward 0 while ackedSeq keeps advancing, so a strictly newer
+        // ackedSeq is always accepted as fresh.
+        bool stale = ClientSnapshotHistory.IsStaleSnapshot(
+            _hasSnapshot, serverTime, LatestServerTime, ackedSeq, _serverAckedSeq);
+
         // owner authoritative state (full precision) — the reconcile seed.
         NVec3 origin = r.ReadVector(NetPrecision.Float);
         NVec3 velocity = r.ReadVector(NetPrecision.Float);
-        // DP cl_movement 0 rides these directly (see UseClientMovement above).
-        _ownerOrigin = origin;
-        _ownerVelocity = velocity;
-        _ownerTime = serverTime;
         bool onGround = r.ReadBool();
-        Health = r.ReadShort();
-        Armor = r.ReadShort();
-        ActiveWeaponId = r.ReadShort(); // owner block — same order as ServerNet.WriteOwnerState (viewmodel selector)
-        RespawnTimeStat = r.ReadFloat(); // QC STAT(RESPAWN_TIME): dead respawn countdown / "press fire" prompt
+        var warpFrame = WarpFrameWire.Read(ref r);
+        short health = (short)r.ReadShort();
+        short armor = (short)r.ReadShort();
+        short activeWeaponId = (short)r.ReadShort(); // owner block — same order as ServerNet.WriteOwnerState (viewmodel selector)
+        float respawnTimeStat = r.ReadFloat(); // QC STAT(RESPAWN_TIME): dead respawn countdown / "press fire" prompt
         int newSpectatee = r.ReadShort(); // QC spectatee_status: 0 playing, own id observing, other id spectating
-        if (newSpectatee != SpectateeStatus)
-            // QC client/main.qc: spectatee_status_changed_time is stamped whenever spectatee_status changes (the
-            // 1s shownames grace window after switching who you follow).
-            SpectateeStatusChangedTime = Api.Services is not null ? Api.Clock.Time : SpectateeStatusChangedTime;
-        SpectateeStatus = newSpectatee;
-        // QC STAT(PRESSED_KEYS) (server GetPressedKeys / SpectateCopy): the view-player's held-key bitset — the
-        // OWN keys while playing, the SPECTATEE's keys while following (the server copies them). Written by
-        // ServerNet.WriteOwnerState right after spectatee; MUST be read here to keep the owner block aligned for
-        // PunchAngle and everything after. Feeds the HUD pressedkeys/strafe cluster on a remote client.
-        OwnerPressedKeys = r.ReadShort();
-        PunchAngle = r.ReadVector(NetPrecision.Float); // QC view punch (recoil kick) — added to the view angles
-        PunchVector = r.ReadVector(NetPrecision.Float); // QC view punch ORIGIN kick — added to the rendered origin
-        LocalSpeedMultiplier = r.ReadFloat(); // QC STAT(MOVEVARS_HIGHSPEED) — mirrored onto the prediction carrier
+        ViewLocationState? viewLocation = ViewLocationWire.Read(ref r);
+        short ownerPressedKeys = (short)r.ReadShort();
+        NVec3 punchAngle = r.ReadVector(NetPrecision.Float); // QC view punch (recoil kick) — added to the view angles
+        NVec3 punchVector = r.ReadVector(NetPrecision.Float); // QC view punch ORIGIN kick — added to the rendered origin
+        float localSpeedMultiplier = r.ReadFloat(); // QC STAT(MOVEVARS_HIGHSPEED) — mirrored onto the prediction carrier
 
-        // [T57 accuracy] — the owner's own per-weapon accuracy bytes (QC ENT_CLIENT_ACCURACY, owner-only), read
-        // in lockstep with ServerNet.WriteOwnerState's append: the change generation, then a bool gate, and —
-        // only when set — a length byte + that many bytes (one QC accuracy_byte per weapon registry id). ALWAYS
-        // consume whatever is present to keep the stream aligned. NetGame polls LocalAccuracyGeneration and
-        // decodes the bytes into the scoreboard + weapons-panel accuracy grids.
+        // [T57 accuracy] — the owner's own per-weapon accuracy bytes (QC ENT_CLIENT_ACCURACY, owner-only).
         int accGen = r.ReadLong();
         if (r.ReadBool())
         {
             int n = r.ReadByte();
             ReadOnlySpan<byte> accBytes = r.ReadBytes(n);
-            if (!r.BadRead)
+            if (!r.BadRead && (!stale || accGen > LocalAccuracyGeneration))
             {
                 LocalAccuracyBytes = accBytes.ToArray();
                 LocalAccuracyGeneration = accGen;
             }
         }
-        else if (!r.BadRead)
+        else if (!r.BadRead && !stale)
         {
             LocalAccuracyGeneration = accGen; // no change this frame; keep the generation current
         }
 
-        // [W-wepent-charges] the owner-only weapon-HUD ring scalars (QC the networked wepent vortex_charge /
-        // vortex_chargepool_ammo / clip_load / clip_size / hagar_load (+max) / minelayer_mines (+limit) /
-        // arc_heat_percent), read in lockstep with ServerNet.WriteOwnerState's OwnerWeaponRings tail. Feeds the
-        // crosshair charge/clip/load/heat rings on a PURE remote / dedicated-server client (the listen host reads
-        // the same values straight off LocalServerPlayer). ALWAYS consumes the 9 floats so the owner block stays
-        // aligned for the movevars/scores/entity sections that follow — the server writes them unconditionally.
-        LocalWeaponRings = VortexArena.Net.OwnerWeaponRings.Read(ref r);
+        var localWeaponRings = VortexArena.Net.OwnerWeaponRings.Read(ref r);
+        var localInventory = VortexArena.Net.OwnerInventory.Read(ref r);
 
-        // Owner inventory (appended after the ring floats — the struct's Write/Read pair owns the layout): ammo
-        // pools + owned-weapon bitset + unlimited-ammo + the STAT_ITEMS flag bits. Feeds the full HUD's
-        // ammo/weapons/powerups panels on a pure remote client via NetGame's HUD mirror player. ALWAYS consumes
-        // the fixed layout so the owner block stays aligned for the movevars/scores/entity sections that follow.
-        LocalInventory = VortexArena.Net.OwnerInventory.Read(ref r);
+        if (!r.BadRead && !stale)
+        {
+            // DP cl_movement 0 rides these directly (see UseClientMovement above).
+            _ownerOrigin = origin;
+            _ownerVelocity = velocity;
+            _ownerTime = serverTime;
+            Health = health;
+            Armor = armor;
+            ActiveWeaponId = activeWeaponId;
+            RespawnTimeStat = respawnTimeStat;
+            OwnerPressedKeys = ownerPressedKeys;
+            PunchAngle = punchAngle;
+            PunchVector = punchVector;
+            LocalSpeedMultiplier = localSpeedMultiplier;
+            LocalWeaponRings = localWeaponRings;
+            LocalInventory = localInventory;
+        }
 
-        // movevars: when the server's physics changed, stamp the replicated values into our cvar store so the
-        // predictor's MovementParameters.FromCvars() matches authority (mid-match physics/mutator changes), then
-        // refresh the PlayerState the reconciler carries from those same live cvars — so prediction reads the
-        // REPLICATED movevars (the server's sv_maxspeed/accel/gravity/…) rather than the hardcoded Defaults the
-        // session seeded with. (PlayerPhysics.Move reads FromCvars() directly each tick, so the cvar Apply is the
-        // load-bearing half; refreshing _vars keeps the carried stat set honest for any consumer of it too.)
+        // movevars: when the server's physics changed, stamp the replicated values into our cvar store.
         if (r.ReadBool())
         {
             float[] mv = MoveVarsBlock.Deserialize(ref r);
-            if (!r.BadRead && Api.Services is not null)
+            if (!r.BadRead && Api.Services is not null && (!stale || serverTime >= _lastMoveVarsTime))
             {
+                _lastMoveVarsTime = serverTime;
                 MoveVarsBlock.Apply(Api.Cvars, mv);
                 _vars = VarsFromCvars();
+                _reconciler.InvalidatePrediction(); // movevars changed: the incremental replay base is stale
             }
         }
 
-        // [v7] per-peer preset-RESOLVED physics (T54): when the server replicates OUR preset-resolved movevar
-        // vector (g_physics_clientselect — `cmd physics cpma` etc.), park it as the predictor's
-        // MovementParameters.PredictionOverride so the prediction replays integrate with the SAME per-player
-        // physics the server simulates us with. A count-0 block clears the override (preset deactivated).
-        // NEVER stamped into the cvar store: on a listen host the shared→server cvar bridge (NetGame) would
-        // leak the local player's preset into the authoritative store and change everyone's physics.
-        // ALWAYS consume the bytes (stream alignment), even with no engine wired.
+        // [v7] per-peer preset-RESOLVED physics (T54).
         if (r.ReadBool())
         {
             float[] resolved = MoveVarsBlock.Deserialize(ref r);
-            if (!r.BadRead)
+            if (!r.BadRead && (!stale || serverTime >= _lastResolvedMoveVarsTime))
             {
+                _lastResolvedMoveVarsTime = serverTime;
                 if (resolved.Length == 0)
                 {
                     MovementParameters.PredictionOverride = null;
                     if (Api.Services is not null)
                         _vars = VarsFromCvars(); // back to the replicated global movevars
+                    _reconciler.InvalidatePrediction(); // movevars changed: the incremental replay base is stale
                 }
                 else
                 {
                     MovementParameters mp = MovementParameters.FromValues(resolved);
                     MovementParameters.PredictionOverride = mp;
                     _vars = ToPlayerVars(mp); // keep the carried stat subset honest for its consumers
+                    _reconciler.InvalidatePrediction(); // movevars changed: the incremental replay base is stale
                 }
             }
         }
 
-        // ScoreInfo (QC ENT_CLIENT_SCORES_INFO): when the per-mode label/flag layout changed, parse + APPLY it
-        // BEFORE the scoreboard block below. This is THE fix for the dropped-scoreboard bug: a remote --connect
-        // client only ran GameScores.RegisterAll (default labels), so its networked-column set differed from the
-        // server's mode-specific set and ScoreboardBlock.Deserialize dropped the whole block on a layout-hash
-        // mismatch. Applying the received labels (GameScores.SetLabel per field) makes the client's NetworkedFields
-        // — and thus the layout hash — match the server, so the scoreboard read below now succeeds. Apply is
-        // idempotent: on a listen server the co-located server already set these on the SHARED GameScores, so this
-        // re-writes the same values (a no-op) and never desyncs the in-process path.
+        // ScoreInfo (QC ENT_CLIENT_SCORES_INFO).
         if (r.ReadBool())
         {
-            // ALWAYS deserialize to consume the bytes (keeps the stream aligned for the scoreboard + entity
-            // sections below) even when there's no engine to apply into — mirrors the movevars block above.
             VortexArena.Net.ScoreInfoBlock.Decoded? si = VortexArena.Net.ScoreInfoBlock.Deserialize(ref r);
-            if (si is not null && Api.Services is not null)
+            if (si is not null && Api.Services is not null && (!stale || serverTime >= _lastScoreInfoTime))
             {
+                _lastScoreInfoTime = serverTime;
                 VortexArena.Net.ScoreInfoBlock.Apply(si);
                 LatestScoreInfo = si;
             }
         }
 
-        // scoreboard: when a score changed, parse the networked per-player columns + team totals (the HUD reads
-        // LatestScoreboard). Sent after the ScoreInfo block (so the layout already matches) and before the entity
-        // section, so it must be read here to stay frame-aligned.
+        // scoreboard: when a score changed, parse the networked per-player columns + team totals.
         if (r.ReadBool())
         {
             VortexArena.Net.ScoreboardWire? sb = VortexArena.Net.ScoreboardBlock.Deserialize(ref r);
-            if (sb is not null)
+            if (sb is not null && (!stale || serverTime >= _lastScoreboardTime))
+            {
+                _lastScoreboardTime = serverTime;
                 LatestScoreboard = sb;
+            }
         }
 
-        // Gametype status (T53): read in lockstep with ServerNet's write order (owner → movevars → scoreinfo →
-        // scoreboard → THIS → entity section). ALWAYS consume the bytes to keep the stream aligned, even with
-        // no consumer wired (the ScoreInfo comment above documents the alignment contract).
+        // Gametype status (T53).
         if (r.ReadBool())
         {
             VortexArena.Net.GametypeStatusBlock.Decoded? ms = VortexArena.Net.GametypeStatusBlock.Deserialize(ref r);
-            if (ms is not null && !r.BadRead)
+            if (ms is not null && !r.BadRead && (!stale || serverTime >= _lastModeStatusTime))
+            {
+                _lastModeStatusTime = serverTime;
                 LatestModeStatus = ms;
+            }
         }
 
-        // [T57 accuracy] — the owner's accuracy array is a PER-OWNER payload; it is read at the END of the owner
-        // block above (next to SpectateeStatus), NOT here in the broadcast region.
-
-        if (r.BadRead)
+        if (r.BadRead || stale)
             return;
 
+        if (newSpectatee != SpectateeStatus)
+            SpectateeStatusChangedTime = serverTime;
+        if (viewLocation != ActiveViewLocation || newSpectatee != SpectateeStatus)
+        {
+            ActiveViewLocation = viewLocation;
+            SpectateeStatus = newSpectatee;
+            _entityMovement?.SetViewLocation(newSpectatee == 0 ? viewLocation : null);
+            _reconciler.InvalidatePrediction();
+        }
+
+        _hasSnapshot = true;
         LatestServerTime = serverTime;
 
         // Fix B — POST-HITCH STALL HOLD (defense-in-depth for the spawn-rubberband; Fix A removes the pre-match-freeze
@@ -1319,7 +1703,8 @@ public sealed class ClientNet : IDisposable
         // server catches up (pending error drops back under the snap threshold) or the player teleports for real.
         float pendingErr = (_reconciler.Predicted.Origin - origin).Length();
         if (RecentHitch) _hitchHoldActive = true;
-        bool holdPlayer = _hitchHoldActive && _hitchSkips < MaxHitchSkips
+        bool holdPlayer = warpFrame == _serverState.WarpFrame && warpFrame == _reconciler.Predicted.WarpFrame
+            && _hitchHoldActive && _hitchSkips < MaxHitchSkips
             && pendingErr > Reconciler.MaxErrorOrigin && pendingErr < Reconciler.MaxForceOrigin;
         if (holdPlayer)
         {
@@ -1332,7 +1717,7 @@ public sealed class ClientNet : IDisposable
             // Stash the previous prediction at the (newly) acked frame for the error measurement, then update the
             // authoritative state the reconciler replays from.
             _previousPredictionAtAck = _reconciler.Predicted;
-            _serverState = new PredictedState { Origin = origin, Velocity = velocity, OnGround = onGround };
+            _serverState = new PredictedState { WarpFrame = warpFrame, Origin = origin, Velocity = velocity, OnGround = onGround };
             _serverAckedSeq = ackedSeq;
 
             // Reconcile immediately so prediction error is measured + smoothing armed the moment the ack lands.
@@ -1363,7 +1748,9 @@ public sealed class ClientNet : IDisposable
         // residual from inputs buffered before the first MatchState arrived (the MatchStartTime-race) would
         // otherwise be smoothed + re-armed each snapshot and take a freeze-length to bleed off — the vibrate the
         // user saw lingering ~5s into live play. Clearing it every frozen snapshot makes go-live instant + clean.
-        if (!MatchWarmup && MatchStartTime > 0f && serverTime < MatchStartTime)
+        // The match-end hold is the same shape (#92): the server stops moving the player at intermission and the
+        // predictor is frozen with it, so clear any residual instead of gliding it across the scoreboard.
+        if ((!MatchWarmup && MatchStartTime > 0f && serverTime < MatchStartTime) || MatchIntermission)
             _reconciler.ResetError();
 
         // delta-decompress the entity section against the baseline the server named.
@@ -1371,9 +1758,17 @@ public sealed class ClientNet : IDisposable
         if (entities is null)
             return; // bad read or missing baseline — wait for a full snapshot
 
+        // Collider poses belong to the accepted snapshot, independently of render interpolation.
+        _brushColliders.Clear();
         foreach (KeyValuePair<int, NetEntityState> kv in entities)
         {
             int netId = kv.Key;
+            if (kv.Value.Kind == NetEntityKind.BrushCollider)
+            {
+                _brushColliders.Add(netId, kv.Value);
+                _remotes.Remove(netId);
+                continue;
+            }
             if (netId == LocalNetId)
             {
                 // Never interpolate our own entity (we predict it) — but keep its decoded slice so the own name tag
@@ -1387,7 +1782,7 @@ public sealed class ClientNet : IDisposable
             re.State = s;
             bool teleported = (s.Flags & NetEntityFlags.Teleported) != 0;
             var snap = new Snapshot { Time = serverTime, Origin = s.Origin, Angles = s.Angles };
-            re.Interp.Note(snap, teleported, re.LastServerTime);
+            re.Interp.Note(snap, teleported, re.LastServerTime, _entityMovement?.MapWarpzones ?? WarpzoneTrace.AmbientManager);
             re.LastServerTime = serverTime;
         }
 
@@ -1419,9 +1814,19 @@ public sealed class ClientNet : IDisposable
     /// <summary>The net ids of all known remote entities (the renderer iterates these to place nodes).</summary>
     public IReadOnlyCollection<int> RemoteIds => _remotes.Keys;
 
+    /// <summary>Replaces <paramref name="into"/> with the remote entity ids in ascending order - a stable
+    /// numbering for a consumer that indexes entities 0..N-1 (the mod sandbox's entity records).</summary>
+    public void CopyRemoteIds(List<int> into)
+    {
+        into.Clear();
+        foreach (int id in _remotes.Keys) into.Add(id);
+        into.Sort();
+    }
+
     /// <summary>
     /// The interpolated render pose of remote entity <paramref name="netId"/> at client time
-    /// <paramref name="now"/> (origin + seam-safe blended angles). Returns false if the entity is unknown.
+    /// <paramref name="now"/> (origin + seam-safe blended angles). Returns false when interpolation is disabled
+    /// or there is no sample.
     /// Interpolate slightly behind the latest server time for smoothness; here <paramref name="now"/> is
     /// typically <see cref="LatestServerTime"/> (a one-snapshot delay falls out of the two-snapshot lerp).
     /// </summary>
@@ -1443,6 +1848,26 @@ public sealed class ClientNet : IDisposable
         }
         origin = default;
         angles = default;
+        return false;
+    }
+
+    /// <summary>Resolve the followed player's view pose, using the latest snapshot if interpolation is unavailable.</summary>
+    internal bool TryGetFollowedPose(out NVec3 origin, out NVec3 angles)
+    {
+        int followId = SpectatingNetId;
+        if (followId != 0)
+        {
+            if (SampleRemote(followId, LatestServerTime, out origin, out angles))
+                return true;
+            if (TryGetViewedState(followId, out var state))
+            {
+                origin = state.Origin;
+                angles = state.Angles;
+                return true;
+            }
+        }
+
+        origin = angles = default;
         return false;
     }
 
@@ -1485,7 +1910,12 @@ public sealed class ClientNet : IDisposable
             ReadOnlySpan<byte> body = r.ReadBytes(bodyLen);
             if (r.BadRead)
                 return;
-            if (effectId == EffectNetProtocol.ByNameSentinelId)
+            if (effectId == AttachedDamageWire.EffectRecordId)
+            {
+                if (Accepted && AttachedDamageWire.Read(body) is { } hit && hit.WeaponId < Weapons.Count)
+                    AttachedDamageReceived?.Invoke(hit);
+            }
+            else if (effectId == EffectNetProtocol.ByNameSentinelId)
                 DecodeEffectByName(body);
             else
                 DecodeEffect(effectId, body);
@@ -1554,7 +1984,9 @@ public sealed class ClientNet : IDisposable
         if (br.BadRead)
             return;
 
-        EffectReceived?.Invoke(new EffectEvent(effect, origin, velocity, count, colorMin, colorMax));
+        bool firstPersonCasing = (flags & EffectNetProtocol.NetFirstPersonCasing) != 0;
+        EffectReceived?.Invoke(new EffectEvent(effect, effect?.Name ?? "", origin, velocity, count,
+            colorMin, colorMax, firstPersonCasing));
     }
 
     // EFF_NET color components are quantized as rint(bound(0,16*c,255)); decode back to the [0,16) float range.
@@ -1649,7 +2081,11 @@ public sealed class ClientNet : IDisposable
         // Drop the per-player physics override this session may have installed — it's session state, and a
         // later session (or a local GameDemo) must not predict with a stale preset.
         MovementParameters.PredictionOverride = null;
+        // The connection is over: the server's mod stops and everything about this connection's offer is forgotten.
+        OwnedModLayer()?.EndServerSession();
+        _modSession = false;
         _transport.Dispose();
+        Identity.Dispose();
     }
 }
 
@@ -1657,7 +2093,7 @@ public sealed class ClientNet : IDisposable
 /// The end-of-match map/gametype-vote ballot as decoded on a remote client (<see cref="ClientNet.HandleMapVote"/>)
 /// — the client-side stand-in for the listen host's in-process <c>MapVoting</c>. NetGame.UpdateMapVotePanel renders
 /// the vote panel from this when there is no server world (a pure --connect client). All indices are the same
-/// abstain-stripped cell indices the server computed, so the panel highlights line up 1:1 with the candidate cells.
+/// candidate indices the server computed; the own choice can also be the appended abstain row.
 /// </summary>
 public sealed class NetMapVote
 {
@@ -1671,11 +2107,13 @@ public sealed class NetMapVote
     public bool Detail;
     /// <summary>QC mv_abstain: the appended "Don't care" abstain slot is present on the ballot.</summary>
     public bool AbstainPresent;
-    /// <summary>Seconds remaining on the vote countdown (the panel's timeout clock).</summary>
-    public float Remaining;
+    /// <summary>Server simulation time when the ballot was sent, on the movement snapshot clock.</summary>
+    public float ServerTime;
+    /// <summary>Absolute server simulation deadline, or -1 for an untimed ballot.</summary>
+    public float Deadline;
     /// <summary>1-based winning cell (abstain-stripped), 0 = none decided yet.</summary>
     public int Winner1Based;
-    /// <summary>This client's own vote as an abstain-stripped cell index, or -1 for none / abstain.</summary>
+    /// <summary>This client's 0-based choice, including the appended abstain row, or -1 for none.</summary>
     public int Own;
     /// <summary>The ballot cells (abstain excluded — see <see cref="AbstainPresent"/>).</summary>
     public readonly List<Cand> Candidates = new();

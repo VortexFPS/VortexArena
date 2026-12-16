@@ -7,6 +7,8 @@ using VortexArena.Common.Services;
 using VortexArena.Engine.Collision;
 using VortexArena.Engine.Particles;
 using VortexArena.Game.Client.Particles;
+using VortexArena.Game.Loaders;
+using VortexArena.Game.Loaders.Models;
 using NVec3 = System.Numerics.Vector3;
 
 namespace VortexArena.Game.Client;
@@ -102,10 +104,19 @@ public partial class EffectSystem : Node3D
     /// <summary>
     /// The parsed effectinfo.txt catalog. When an effect name is present here, the burst is built from the
     /// REAL parameters (type/color/size/alpha/count/velocity/jitter/gravity/blend/light) rather than the
-    /// name-classified heuristic. Loaded lazily on first use; a miss leaves it empty (heuristic fallback).
-    /// Exposed so the host can inject a VFS text loader (<see cref="EffectInfo.TextLoader"/>) before use.
+    /// name-classified heuristic. A miss leaves it empty (heuristic fallback). Exposed so the host can inject
+    /// a VFS text loader (<see cref="EffectInfo.TextLoader"/>) before use.
+    ///
+    /// <para>Filled by <see cref="EnsureInfoLoaded"/>, which is lazy in the sense that any Spawn triggers it —
+    /// but in a real match it never gets that far, because <c>NetGame</c> calls <see cref="Warmup"/> at map
+    /// load. It is a LOAD-time cost, not a first-explosion cost. (The old wording here said "loaded lazily on
+    /// first use", which read as the opposite and cost an investigation.)</para>
+    ///
+    /// <para>Backed by <see cref="EffectInfo.GetShared"/>, so the ~169 KB parse is paid once per PROCESS — by
+    /// the menu warm during menu dwell, or by whichever match loads first — rather than once per match. Starts
+    /// as a private empty catalog so every lookup is safe before the load runs.</para>
     /// </summary>
-    public EffectInfo Info { get; } = new();
+    public EffectInfo Info { get; private set; } = new();
 
     /// <summary>
     /// The DP particle-texture atlas (particles/particlefont.tga + .txt). Built lazily from the host loaders
@@ -125,6 +136,9 @@ public partial class EffectSystem : Node3D
     public Func<string, string?>? VfsTextLoader { get; set; }
 
     private bool _infoLoadAttempted;
+    private bool _usingOriginalAssets;
+    private ParticleFont? _authoredFont;
+    private ParticleFont? _originalFont;
 
     /// <summary>Projected impact decals (bullet holes / scorch / blood stains). Created on first add to the tree.</summary>
     public Decals Decals { get; private set; } = null!;
@@ -178,21 +192,22 @@ public partial class EffectSystem : Node3D
         // every bouncing spark used to box-sweep the live entity broadphase under the server-tick gate — the
         // dominant combat-frame hitch. This tracer runs only on the main thread alongside the splat consumer
         // of the same (client-only) world, so it needs no gate.
-        FaithfulParticles?.SetTrace(new TraceService(world));
+        // (2026-10-08) The simulation's update runs on its own thread (FaithfulParticleBackend.UseWorker), and
+        // a collision world keeps scratch state per query, so the simulation's tracer is over a share of the
+        // world with scratch of its own; main-thread callers that used the simulation's tracer get a second one
+        // over the world itself. Same brushes, same broadphase, same answers.
+        FaithfulParticles?.SetTrace(new TraceService(world.ShareForThread()), new TraceService(world));
 
-        // Give the casing sim a world-only tracer too, so brass does full MOVETYPE_BOUNCE world collision
-        // (reflect off real brush faces at cl_casings_ticrate) instead of the FloorZ ground-plane fallback —
-        // faithful to Base Movetype_Physics_MatchTicrate. Same client-only, gate-free tracer rationale as above
-        // (never the server world, never live entities). The sweep is a near-point box (casings are tiny brass).
+        // Local debris sweeps the same static world on the main thread. Casings and Raptor
+        // fragments are points; ordinary model gibs pass their QC hull to the same tracer.
+        var debrisTrace = new TraceService(world);
+        TraceResult TraceDebris(NVec3 from, NVec3 to, NVec3 halfSize)
+            => debrisTrace.Trace(from, -halfSize, halfSize, to, MoveFilter.WorldOnly, null);
+        DebrisTrace trace = TraceDebris;
         if (Casings is not null)
-        {
-            var casingTrace = new TraceService(world);
-            Casings.TraceHook = (from, to) =>
-            {
-                TraceResult r = casingTrace.Trace(from, NVec3.Zero, NVec3.Zero, to, MoveFilter.WorldOnly, null);
-                return new ShellCasings.CasingTrace(r.Fraction, r.EndPos, r.PlaneNormal, r.StartSolid);
-            };
-        }
+            Casings.WorldTrace = trace;
+        if (Gibs is not null)
+            Gibs.WorldTrace = trace;
     }
 
     /// <summary>
@@ -212,7 +227,7 @@ public partial class EffectSystem : Node3D
     /// the segment with the shared fractional accumulator, so per-frame calls compose into a continuous,
     /// speed-independent trail exactly like DP. Returns false when the faithful path is off (mode 2).
     /// </summary>
-    public bool SpawnTrailSegment(string effectName, NVec3 from, NVec3 to, NVec3 velocity)
+    public bool SpawnTrailSegment(string effectName, NVec3 from, NVec3 to, NVec3 velocity, float opacity = 1f)
     {
         if (!UseFaithfulTrails)
             return false;
@@ -221,7 +236,13 @@ public partial class EffectSystem : Node3D
         IReadOnlyList<EffectInfoEmitter>? blocks = LookupInfo(effectName, effect);
         if (blocks is null || blocks.Count == 0)
             return false;
-        FaithfulParticles.Trail(blocks, from, to, velocity, 1);
+        // QC Projectile_DrawTrail splits projectile opacity evenly between density and particle alpha.
+        if (opacity > 0f)
+        {
+            float fade = MathF.Sqrt(opacity);
+            uint tint = 0xFFFFFF00u | (uint)MathF.Round(fade * 255f);
+            FaithfulParticles.Trail(blocks, from, to, velocity, 1, tint, fade);
+        }
         return true;
     }
 
@@ -254,15 +275,68 @@ public partial class EffectSystem : Node3D
         }
     }
     private Func<string, Node3D?>? _modelLoader;
+    private static readonly StringName FireballOpacity = "fireball_opacity";
+    private Shader? _fireballShader;
+    private readonly List<(Md3Morph Model, ShaderMaterial Material, float FinalScale, float? Age)> _fireballBlasts = new();
+
+    public void Spawn(FireballBlastEffect effect)
+    {
+        if (BuildFireballSphere() is not { } sphere)
+            return;
+
+        var (model, material) = sphere;
+        Aabb bounds = model.MeshInstance.GetAabb();
+        Vector3 extent = (-bounds.Position).Max(bounds.End);
+        float modelExtent = MathF.Max(extent.X, MathF.Max(extent.Y, extent.Z));
+        float finalScale = modelExtent > 0f ? effect.FinalScale(modelExtent) : 0f;
+        if (finalScale <= 0f)
+        {
+            model.Free();
+            return;
+        }
+
+        model.Position = Coords.ToGodot(effect.Origin);
+        model.Visible = false;
+        AddChild(model);
+        _fireballBlasts.Add((model, material, finalScale, null));
+    }
+
+    private (Md3Morph Model, ShaderMaterial Material)? BuildFireballSphere()
+    {
+        Node3D? node = _modelLoader?.Invoke(FireballBlastEffect.ModelPath);
+        if (node is not Md3Morph model)
+        {
+            node?.Free();
+            return null;
+        }
+
+        model.SetFrame(0);
+        // DarkPlaces lights this alias model from the world grid. Use the same native model
+        // shader with alpha enabled only for these spheres, including on Compatibility.
+        _fireballShader ??= new Shader
+        {
+            Code = PlayerSkinShader.Code.Replace("void fragment() {",
+                "uniform float fireball_opacity;\nvoid fragment() {\n    ALPHA = fireball_opacity;"),
+        };
+        var material = new ShaderMaterial { Shader = _fireballShader };
+        if (TextureLoader?.Invoke("models/sphere/sphere") is { } texture)
+            material.SetShaderParameter(PlayerSkinShader.AlbedoUniform, texture);
+        material.SetShaderParameter(FireballOpacity, FireballBlastEffect.PeakAlpha);
+        model.MeshInstance.MaterialOverride = material;
+        ModelTint.EnableGridLight(model, true);
+        model.MeshInstance.CastShadow = GeometryInstance3D.ShadowCastingSetting.Off;
+        return (model, material);
+    }
 
     public override void _Ready()
     {
         // Sub-systems live as children so they share this node's tree lifetime and transform.
         Decals = new Decals { Name = "Decals" };
         AddChild(Decals);
-        Casings = new ShellCasings { Name = "Casings", ModelLoader = _modelLoader };
+        ICvarService clientCvars = VortexArena.Game.Menu.MenuState.Cvars;
+        Casings = new ShellCasings { Name = "Casings", ModelLoader = _modelLoader, Cvars = clientCvars };
         AddChild(Casings);
-        Gibs = new ModelGibs { Name = "Gibs", ModelLoader = _modelLoader };
+        Gibs = new ModelGibs { Name = "Gibs", ModelLoader = _modelLoader, Cvars = clientCvars };
         AddChild(Gibs);
 
         // Dual particle backends + SDF service live as children (shared transform/lifetime). Font/Decals and
@@ -272,19 +346,74 @@ public partial class EffectSystem : Node3D
         // MenuState.Cvars. The faithful sim, renderer, router and SDF service MUST read them from there — NOT
         // the ambient Api.Cvars, which on a listen server is the SERVER store (it lacks the client particle
         // cvars, so cl_particles reads 0 and every spawn is gated off → nothing renders). See SetCvars.
-        ICvarService clientCvars = VortexArena.Game.Menu.MenuState.Cvars;
-
         FaithfulParticles = new FaithfulParticleBackend { Name = "FaithfulParticles" };
         AddChild(FaithfulParticles);
         FaithfulParticles.SetCvars(clientCvars);
         Splats = new DecalSplats { Name = "DecalSplats" };
         AddChild(Splats);
         FaithfulParticles.SetSplats(Splats);
+        // An effectinfo beam block drawn as a trail (tr_bullet's tracer, the TE_TEI_G3 and misc_laser beams):
+        // DarkPlaces draws one quad from the trail's start to its end, 2·size wide, for as long as its alpha
+        // lasts (cl_particles.c:1688-1698, 2842). The faithful pool has no beam form, so the beam renderer
+        // draws it — which is what this effect's blocks got before the particle router took trails over and
+        // left the beam block with nothing drawing it.
+        FaithfulParticles.OnBeam = ev =>
+        {
+            if (Beams is null || ev.Start == ev.End)
+                return;
+            float a = Math.Clamp(ev.Alpha / 256f, 0f, 1f);
+            var color = new Color(ev.ColorR / 255f, ev.ColorG / 255f, ev.ColorB / 255f, a);
+            Beams.Beam(ev.Start, ev.End, color, MathF.Max(ev.Size * 2f, 0.5f),
+                Math.Clamp(ev.VisibleSeconds, 0.03f, 5f));
+        };
         ModernParticles = new ModernParticleBackend { Name = "ModernParticles" };
         AddChild(ModernParticles);
         Sdf = new SdfCollisionService { Name = "SdfCollision", Cvars = clientCvars };
         AddChild(Sdf);
         Router = new ParticleRouter(FaithfulParticles, ModernParticles, Styles, Sdf) { Cvars = clientCvars };
+
+        RegisterDevCommands();
+    }
+
+    /// <summary>
+    /// <c>fx_spawn &lt;effect&gt; &lt;x y z&gt; [vx vy vz] [count]</c> and
+    /// <c>fx_trail &lt;effect&gt; &lt;x y z&gt; &lt;x2 y2 z2&gt;</c>: play one effect at a map position (Quake
+    /// coordinates, as the entity lump and <c>viewpos</c> give them). The console's way to put a named effect
+    /// at a known place — what Xonotic's <c>cmd pointparticles</c> cheat is for — so a capture can hold this
+    /// renderer against DarkPlaces on the same effect, point and delay (<c>+"defer 20 fx_spawn ..."</c>).
+    /// </summary>
+    private void RegisterDevCommands()
+    {
+        var interp = VortexArena.Game.Menu.MenuState.Interp;
+        if (interp is null)
+            return;
+        static bool Vec(IReadOnlyList<string> a, int at, out NVec3 v)
+        {
+            v = default;
+            var ci = System.Globalization.CultureInfo.InvariantCulture;
+            const System.Globalization.NumberStyles ns = System.Globalization.NumberStyles.Float;
+            if (a.Count < at + 3 || !float.TryParse(a[at], ns, ci, out float x) || !float.TryParse(a[at + 1], ns, ci, out float y)
+                || !float.TryParse(a[at + 2], ns, ci, out float z))
+                return false;
+            v = new NVec3(x, y, z);
+            return true;
+        }
+        interp.RegisterCommand("fx_spawn", a =>
+        {
+            if (!IsInsideTree() || a.Count < 5 || !Vec(a, 2, out NVec3 at))
+                return;
+            Vec(a, 5, out NVec3 vel);
+            float count = a.Count >= 9 && float.TryParse(a[8], System.Globalization.NumberStyles.Float,
+                System.Globalization.CultureInfo.InvariantCulture, out float c) ? c : 1f;
+            Spawn(a[1], at, vel, count);
+        }, "play an effect at a map position: fx_spawn <effect> <x y z> [vx vy vz] [count]");
+        interp.RegisterCommand("fx_trail", a =>
+        {
+            if (!IsInsideTree() || a.Count < 8 || !Vec(a, 2, out NVec3 from) || !Vec(a, 5, out NVec3 to))
+                return;
+            if (!SpawnTrailSegment(a[1], from, to, NVec3.Zero))
+                Spawn(a[1], from, to);
+        }, "play a trail effect between two map positions: fx_trail <effect> <x y z> <x2 y2 z2>");
     }
 
     /// <summary>
@@ -374,6 +503,7 @@ public partial class EffectSystem : Node3D
         // ModelLoader, the generated fallback otherwise — via the same BuildMesh factory the live spawn uses.
         if (Gibs is not null) list.AddRange(Gibs.BuildWarmupInstances());
         if (Casings is not null) list.AddRange(Casings.BuildWarmupInstances());
+        if (BuildFireballSphere() is { } fireballSphere) list.Add(fireballSphere.Model);
 
         // One representative effect flash so the warm viewport renders with a clustered OmniLight active.
         // (The live fx-light pool itself is seeded by the BuildFromInfo warm bursts above — their
@@ -386,38 +516,44 @@ public partial class EffectSystem : Node3D
     /// <summary>Lazily load effectinfo.txt the first time we need it (so a TextLoader set after _Ready still applies).</summary>
     private void EnsureInfoLoaded()
     {
-        if (_infoLoadAttempted)
-            return;
-        _infoLoadAttempted = true;
+        int mode = (int)VortexArena.Game.Menu.MenuState.Cvars.GetFloat(ParticleCvars.Modern);
+        bool original = mode == 0;
+        bool firstLoad = !_infoLoadAttempted;
 
-        // Source effectinfo.txt straight from the mounted VFS when the host wired a text loader (so the
-        // override/ precedence applies); otherwise the parser's disk fallback finds the content repo copy.
-        if (VfsTextLoader is not null)
-            Info.TextLoader = VfsTextLoader;
-        try { Info.Load(); }
-        catch { /* leave empty; heuristic fallback covers it */ }
-
-        // Build the particle-texture atlas once. A miss leaves Font not-loaded and callers fall back to the
-        // solid-quad/disc path, so this never blocks rendering.
-        try { Font = ParticleFont.Load(TextureLoader, VfsTextLoader); }
-        catch { Font = null; }
-
-        // Wire the dual particle backends now that the atlas + decal subsystem exist. Idempotent (shares this
-        // method's _infoLoadAttempted guard). The per-effect style overlay (effectinfo_xg.txt) is parsed from
-        // the same VFS text loader; absent => every effect resolves to ParticleStyle.Auto (faithful by default).
-        if (FaithfulParticles is not null)
+        if (firstLoad)
         {
-            FaithfulParticles.SetFont(Font);
-            FaithfulParticles.SetDecals(Decals);
+            _infoLoadAttempted = true;
+            FaithfulParticles?.SetDecals(Decals);
+            try { Styles.LoadShared(VfsTextLoader); }
+            catch { /* Missing overlay defaults to Auto. */ }
         }
+        else if (_usingOriginalAssets == original)
+        {
+            return;
+        }
+
+        _usingOriginalAssets = original;
+        if (original)
+            _originalFont ??= ParticleFont.Load(TextureLoader, VfsTextLoader, EffectInfo.OriginalRoot);
+
+        EffectInfo? pinned = original ? EffectInfo.GetShared(EffectInfo.OriginalVPath, VfsTextLoader) : null;
+        bool usePinnedPair = pinned?.Loaded == true && _originalFont?.Loaded == true;
+        Info = usePinnedPair ? pinned! : EffectInfo.GetShared(EffectInfo.DefaultVPath, VfsTextLoader);
+        Font = usePinnedPair ? _originalFont : (_authoredFont ??= ParticleFont.Load(TextureLoader, VfsTextLoader));
+
+        // Faithful particles and projected splats store cell indices. Reset those pools when the atlas
+        // changes so effects emitted with one UV table never sample the other.
+        if (!firstLoad)
+        {
+            FaithfulParticles?.Clear();
+            Splats?.Clear();
+        }
+        FaithfulParticles?.SetFont(Font);
         if (Splats is not null)
             Splats.Font = Font;
         if (ModernParticles is not null)
-            ModernParticles.Font = Font;
-        try { Styles.Load(VfsTextLoader); }
-        catch { /* no overlay => Auto everywhere */ }
+            ModernParticles.Font = _authoredFont;
 
-        int mode = (int)VortexArena.Game.Menu.MenuState.Cvars.GetFloat(ParticleCvars.Modern);
         string modeName = mode switch { 0 => "original", 2 => "modern", _ => "mixed" };
         GD.Print($"[EffectSystem] effectinfo: {Info.Count} effects, particlefont atlas: " +
                  (Font?.Loaded == true ? "loaded" : "MISSING (solid-quad fallback)") +
@@ -459,6 +595,15 @@ public partial class EffectSystem : Node3D
         if (string.IsNullOrEmpty(effectName))
             return null;
 
+        // (F9 wiring) cl_spawn_event_particles: the Base gate over the spawn-in flash (client/spawnpoints.qc
+        // renders ENT_CLIENT_SPAWNEVENT only when it is set). The port networks that burst as a plain effect,
+        // so the client-side gate belongs here - the funnel BOTH the wire path and the listen-server mirror
+        // come through. Matches the registry name ("SPAWN") and the effectinfo names ("spawn_event_*").
+        if ((effectName == "SPAWN" || effectName.StartsWith("spawn_event", StringComparison.OrdinalIgnoreCase))
+            && !string.IsNullOrWhiteSpace(VortexArena.Game.Menu.MenuState.Cvars.GetString("cl_spawn_event_particles"))
+            && VortexArena.Game.Menu.MenuState.Cvars.GetFloat("cl_spawn_event_particles") == 0f)
+            return null;
+
         // Casing eject (W_*_Attack SpawnCasing): the bullet/shell casing temp-entities aren't pointparticles —
         // they spawn a tumbling, bouncing brass entity. WeaponFiring.EjectCasing emits them as the CASING_BULLET/
         // CASING_SHELL effects (carrying the QC eject velocity in Velocity); route those to the dedicated casing
@@ -469,6 +614,53 @@ public partial class EffectSystem : Node3D
             return SpawnCasing(origin, velocity, shell: false);
         if (effectName == "CASING_SHELL" || effectName == "casing_shell")
             return SpawnCasing(origin, velocity, shell: true);
+
+        if (ModelSpeciesEffects.TryGetGibEvent(effectName, out GibEffectKind gibKind, out ModelSpecies species))
+        {
+            var cvars = VortexArena.Game.Menu.MenuState.Cvars;
+            float gentleGibs = cvars.GetFloat("cl_gentle_gibs");
+            bool gentle = gentleGibs != 0f || cvars.GetFloat("cl_gentle") != 0f;
+            if (!gentle)
+                count *= 1f - cvars.GetFloat("cl_nogibs");
+            if (cvars.GetFloat("ekg") != 0f)
+                count *= 5f;
+            if (!(count > 0f) || !float.IsFinite(count))
+                return null;
+
+            bool particleOnly = !gentle && cvars.GetFloat("cl_particlegibs") != 0f;
+            if (gentle || particleOnly)
+            {
+                if (gibKind == GibEffectKind.Chunk)
+                    return null;
+                string prefix = particleOnly ? "particlegibs_" : gentleGibs switch
+                {
+                    2f => "",
+                    3f => "happy_",
+                    _ => "morphed_"
+                };
+                effectName = prefix + (gibKind == GibEffectKind.Hit ? "damage_hit" : "damage_dissolve");
+                if (gibKind == GibEffectKind.Splash)
+                    count = Math.Min(count, ModelGibs.MaxSplashAmount);
+            }
+            else if (gibKind == GibEffectKind.Splash)
+            {
+                count = Math.Min(count, ModelGibs.MaxSplashAmount);
+                Gibs?.Splash(origin, velocity, count, species: species);
+                SpawnGibShower(species, origin, count);
+                return null;
+            }
+            else if (gibKind == GibEffectKind.Chunk)
+            {
+                Gibs?.ImpactChunk(origin, velocity, count, species);
+                return null;
+            }
+            else
+                effectName = ModelSpeciesEffects.Prefix(species) + "blood";
+
+            // A hit already carries the byte in the type-2 pointparticle units (stock amount × 16).
+            if (GetInfoBlocks(effectName) is not { Count: > 0 })
+                return null;
+        }
 
         // Raptor cluster-bomb burst: the DEATH_VH_RAPT_FRAGMENT FX tosses cosmetic shell-fragment gibs
         // (RaptorCBShellfragToss) carrying the bursting bomb's velocity. The gameplay layer emits this as the
@@ -604,6 +796,19 @@ public partial class EffectSystem : Node3D
         return node;
     }
 
+    internal bool HasCatalogEffect(string name)
+    {
+        EnsureInfoLoaded();
+        return LookupInfo(name, null) is { Count: > 0 };
+    }
+
+    // DamageEffect uses _particleeffectnum, which leaves missing names silent.
+    internal void SpawnCatalogPoint(string name, NVec3 origin)
+    {
+        if (HasCatalogEffect(name))
+            Spawn(name, origin);
+    }
+
     /// <summary>Spawn directly from a structured <see cref="EffectRequest"/> (the net layer's decoded form).</summary>
     public Node3D? Spawn(in EffectRequest request)
     {
@@ -667,6 +872,20 @@ public partial class EffectSystem : Node3D
     /// parsed mode) — public so the persistent map emitters reuse the proven particle-material path.</summary>
     public Mesh BuildEmitterMesh(EffectInfoEmitter info, Color color)
         => BuildInfoMesh(info, color, Font?.CellInRange(info.Tex0, info.Tex1));
+
+    private void SpawnGibShower(ModelSpecies species, NVec3 origin, float amount)
+    {
+        string name = ModelSpeciesEffects.Prefix(species) + "bloodshower";
+        var cvars = VortexArena.Game.Menu.MenuState.Cvars;
+        float quality = cvars.Has(ParticleCvars.Quality) ? cvars.GetFloat(ParticleCvars.Quality) : 1f;
+        if (!(quality > 0f) || !float.IsFinite(quality) || GetInfoBlocks(name) is not { Count: > 0 })
+            return;
+        // new_te_bloodshower issues separate calls. Blocks with countabsolute depend on that count.
+        // The stock settings slider spans 0–3 (0–150 calls). Bound extreme console values.
+        int samples = (int)MathF.Ceiling(MathF.Min(50f * quality, 1024f));
+        for (int i = 0; i < samples; i++)
+            Spawn(name, origin, PointParticleEmitter.RandomVec(System.Random.Shared) * 1200f, amount / 50f);
+    }
 
     // --- decals / casings / model-gibs entry points (T20) -------------------------------------------
     // These are the public hooks the net/client layer calls for the CSQC temp-entities that aren't plain
@@ -1038,19 +1257,47 @@ public partial class EffectSystem : Node3D
         return particles;
     }
 
+    // (2026-08-02) Shared gradient-ramp textures. Every burst/trail used to build a fresh Gradient +
+    // GradientTexture1D — a GPU texture RID + its upload — PER SHOT, mid-combat, for ramps that are pure
+    // functions of a couple of color values (DP's equivalents are shared palette lookups by construction;
+    // Godot Resources are designed to be shared). The textures are never mutated after build, so one cached
+    // instance per distinct ramp serves every ParticleProcessMaterial that wants it. Effects spawn on the
+    // main thread only, so a plain Dictionary suffices. Kind: 0=class ramp, 1=initial c0→c1, 2=alpha fade.
+    private readonly record struct RampKey(byte Kind, uint A, uint B, float F0, float F1);
+    private static readonly Dictionary<RampKey, GradientTexture1D> _rampCache = new();
+
     /// <summary>Fade particles toward transparent over their life; warm classes also cool toward dark.</summary>
     private static void ApplyColorRamp(ParticleProcessMaterial mat, EffectClass kind, Color baseColor)
     {
-        var ramp = new Gradient();
         bool warm = kind is EffectClass.Explosion or EffectClass.Fire or EffectClass.MuzzleFlash;
-        ramp.SetColor(0, warm ? new Color(1f, 1f, 0.85f, 1f) : baseColor);
-        ramp.AddPoint(0.5f, baseColor);
-        // End transparent (and darker for warm classes, like smoke cooling out of a fireball).
-        Color end = warm ? new Color(0.2f, 0.18f, 0.18f, 0f) : new Color(baseColor.R, baseColor.G, baseColor.B, 0f);
-        ramp.SetColor(ramp.GetPointCount() - 1, end);
-
-        var tex = new GradientTexture1D { Gradient = ramp };
+        var key = new RampKey(0, baseColor.ToRgba32(), warm ? 1u : 0u, 0f, 0f);
+        if (!_rampCache.TryGetValue(key, out GradientTexture1D? tex) || !GodotObject.IsInstanceValid(tex))
+        {
+            var ramp = new Gradient();
+            ramp.SetColor(0, warm ? new Color(1f, 1f, 0.85f, 1f) : baseColor);
+            ramp.AddPoint(0.5f, baseColor);
+            // End transparent (and darker for warm classes, like smoke cooling out of a fireball).
+            Color end = warm ? new Color(0.2f, 0.18f, 0.18f, 0f) : new Color(baseColor.R, baseColor.G, baseColor.B, 0f);
+            ramp.SetColor(ramp.GetPointCount() - 1, end);
+            _rampCache[key] = tex = new GradientTexture1D { Gradient = ramp };
+        }
         mat.ColorRamp = tex;
+    }
+
+    /// <summary>The shared c0→c1 per-particle initial-color ramp (see <see cref="_rampCache"/>).</summary>
+    private static GradientTexture1D SharedInitialRamp(uint color0, uint color1)
+    {
+        var key = new RampKey(1, color0, color1, 0f, 0f);
+        if (!_rampCache.TryGetValue(key, out GradientTexture1D? tex) || !GodotObject.IsInstanceValid(tex))
+        {
+            Color c0 = new Color(((color0 >> 16) & 0xFF) / 255f, ((color0 >> 8) & 0xFF) / 255f, (color0 & 0xFF) / 255f);
+            Color c1 = new Color(((color1 >> 16) & 0xFF) / 255f, ((color1 >> 8) & 0xFF) / 255f, (color1 & 0xFF) / 255f);
+            var initGrad = new Gradient();
+            initGrad.SetColor(0, c0);
+            initGrad.SetColor(1, c1);
+            _rampCache[key] = tex = new GradientTexture1D { Gradient = initGrad };
+        }
+        return tex;
     }
 
     // Per-(class, sprite) cache of the heuristic draw mesh+material. The mesh+material is a pure function of
@@ -1560,14 +1807,7 @@ public partial class EffectSystem : Node3D
         // ColorInitialRamp assigns each particle a random tint sampled from the gradient at spawn time. With the
         // base Color White and the ramp white-RGB, this is the SOLE tint when it's set.
         if (perParticleColor)
-        {
-            Color c0 = new Color(((info.Color0 >> 16) & 0xFF) / 255f, ((info.Color0 >> 8) & 0xFF) / 255f, (info.Color0 & 0xFF) / 255f);
-            Color c1 = new Color(((info.Color1 >> 16) & 0xFF) / 255f, ((info.Color1 >> 8) & 0xFF) / 255f, (info.Color1 & 0xFF) / 255f);
-            var initGrad = new Gradient();
-            initGrad.SetColor(0, c0);
-            initGrad.SetColor(1, c1);
-            mat.ColorInitialRamp = new GradientTexture1D { Gradient = initGrad };
-        }
+            mat.ColorInitialRamp = SharedInitialRamp(info.Color0, info.Color1);
 
         // --- rotation (rotate base/spin) --------------------------------------------------------------
         if (info.RotateSpinMin != 0f || info.RotateSpinMax != 0f || info.RotateBaseMax != info.RotateBaseMin)
@@ -1746,14 +1986,7 @@ public partial class EffectSystem : Node3D
         mat.Color = perParticleColor ? Colors.White : baseColor;
         ApplyInfoColorRamp(mat, info);
         if (perParticleColor)
-        {
-            Color c0 = new Color(((info.Color0 >> 16) & 0xFF) / 255f, ((info.Color0 >> 8) & 0xFF) / 255f, (info.Color0 & 0xFF) / 255f);
-            Color c1 = new Color(((info.Color1 >> 16) & 0xFF) / 255f, ((info.Color1 >> 8) & 0xFF) / 255f, (info.Color1 & 0xFF) / 255f);
-            var initGrad = new Gradient();
-            initGrad.SetColor(0, c0);
-            initGrad.SetColor(1, c1);
-            mat.ColorInitialRamp = new GradientTexture1D { Gradient = initGrad };
-        }
+            mat.ColorInitialRamp = SharedInitialRamp(info.Color0, info.Color1);
 
         if (info.RotateSpinMin != 0f || info.RotateSpinMax != 0f || info.RotateBaseMax != info.RotateBaseMin)
         {
@@ -1910,12 +2143,18 @@ public partial class EffectSystem : Node3D
         // alphafade is alpha-units/sec; over `life` seconds it drops a0 by (alphafade/256)*life. Clamp to 0.
         float life = info.Lifetime();
         float a1 = Math.Clamp(a0 - (info.AlphaFade / 256f) * life, 0f, a0);
+        float aEnd = info.AlphaFade > 0f ? 0f : a1;
 
-        var ramp = new Gradient();
-        ramp.SetColor(0, new Color(1f, 1f, 1f, a0));
-        // For additive/blood, fade fully to transparent at the end so the burst dissipates cleanly.
-        ramp.SetColor(1, new Color(1f, 1f, 1f, info.AlphaFade > 0f ? 0f : a1));
-        mat.ColorRamp = new GradientTexture1D { Gradient = ramp };
+        var key = new RampKey(2, 0, 0, a0, aEnd);
+        if (!_rampCache.TryGetValue(key, out GradientTexture1D? tex) || !GodotObject.IsInstanceValid(tex))
+        {
+            var ramp = new Gradient();
+            ramp.SetColor(0, new Color(1f, 1f, 1f, a0));
+            // For additive/blood, fade fully to transparent at the end so the burst dissipates cleanly.
+            ramp.SetColor(1, new Color(1f, 1f, 1f, aEnd));
+            _rampCache[key] = tex = new GradientTexture1D { Gradient = ramp };
+        }
+        mat.ColorRamp = tex;
     }
 
     /// <summary>Composite cache key for <see cref="BuildInfoMesh"/>: everything that determines the mesh+material.</summary>
@@ -1989,7 +2228,7 @@ public partial class EffectSystem : Node3D
                 // the sparks (a 0.15×2 base quad that reads even at scale 1) showed. Keep the scale so they render.
                 BillboardKeepScale = true,
                 VertexColorUseAsAlbedo = true,
-                AlbedoColor = color,
+                AlbedoColor = DisplayFramebuffer.ForEngine(color),   // stored values on a display-value buffer
                 DisableReceiveShadows = true,
             };
             // Sprite-sheet particle animation: each particle starts on a random frame (AnimOffset) so the burst
@@ -2018,7 +2257,7 @@ public partial class EffectSystem : Node3D
     {
         if (sprite is null)
             return;
-        mat.AlbedoTexture = sprite;
+        mat.AlbedoTexture = DisplayFramebuffer.ForEngine(sprite);
         mat.TextureFilter = BaseMaterial3D.TextureFilterEnum.Linear;
     }
 
@@ -2089,6 +2328,8 @@ public partial class EffectSystem : Node3D
         public float Age;
         public float Duration;
         public float Energy0;
+        public float Radius0;
+        public bool Shrinks;
     }
 
     /// <summary>Hard cap on simultaneously-live effect flashes (the oldest is recycled past this).</summary>
@@ -2109,6 +2350,9 @@ public partial class EffectSystem : Node3D
         }
         var node = new OmniLight3D { Name = "fx_light", Visible = false };
         AddChild(node);
+        // (N6) Pool members register once and live for the process; the budget sees a stable roster and the
+        // per-flash on/off rides SetOwnerVisible below.
+        LightBudget.Register(node, LightBudget.Role.Dynamic);
         return new FxLight { Node = node };
     }
 
@@ -2126,41 +2370,67 @@ public partial class EffectSystem : Node3D
         FxLight l = AcquireFxLight();
         l.Node.Position = Coords.ToGodot(atQuake);
         l.Node.OmniRange = Math.Clamp(info.LightRadius, 1f, 2000f);
-        l.Node.LightColor = new Color(lcol.R / maxc, lcol.G / maxc, lcol.B / maxc);
-        l.Energy0 = MathF.Min(8f, maxc);
+        // (A legacy session on display values: the colour as the engine must be given it, and DarkPlaces'
+        // falloff from the session's shaders in place of the engine's - DisplayFramebuffer.)
+        l.Node.LightColor = DisplayFramebuffer.ForEngine(new Color(lcol.R / maxc, lcol.G / maxc, lcol.B / maxc));
+        l.Node.OmniAttenuation = DisplayFramebuffer.Active ? 0f : 1f;
+        // In a legacy session the flash is DarkPlaces' own (cl_main.c CL_AllocLightFlash / CL_DecayLightFlashes
+        // with cl_dlights_decayradius 1 and cl_dlights_decaybrightness 1): one intensity runs from 1 to 0 in
+        // radius / lightradiusfade seconds and scales BOTH the colour and the radius; the colour is not limited.
+        l.Shrinks = DisplayFramebuffer.Active;
+        l.Radius0 = l.Node.OmniRange;
+        l.Energy0 = l.Shrinks ? maxc : MathF.Min(8f, maxc);
         l.Node.LightEnergy = l.Energy0;
-        l.Node.Visible = true;
+        LightBudget.SetOwnerVisible(l.Node, true);
         // Fade the flash: lightradiusfade is radius-units/sec, so the flash lasts ~radius/fade seconds.
         l.Duration = info.LightRadiusFade > 0f
-            ? Math.Clamp(info.LightRadius / info.LightRadiusFade, 0.05f, 1.5f)
+            ? (l.Shrinks ? MathF.Max(0.01f, info.LightRadius / info.LightRadiusFade) : Math.Clamp(info.LightRadius / info.LightRadiusFade, 0.05f, 1.5f))
             : 0.15f;
         l.Age = 0f;
         _liveFxLights.Add(l);
     }
 
-    /// <summary>The one fx-light ager: linear energy fade over each flash's duration, then release to the
-    /// pool. Replaces the per-flash SceneTree Tween + QueueFree.</summary>
+    /// <summary>Advance transient model effects and release expired lights to their pool.</summary>
     public override void _Process(double delta)
     {
-        int count = _liveFxLights.Count;
-        if (count == 0)
+        if (_fireballBlasts.Count == 0 && _liveFxLights.Count == 0)
             return;
-        // #30 slowmo/pause: flash-light fades are CSQC dlight decay in Base (cl.time) — scale with the client
-        // render-time factor so a paused game holds the flashes instead of fading them out on wall clock.
-        float dt = VortexArena.Game.Client.ClientRenderTime.ScaleDelta((float)delta);
-        for (int i = count - 1; i >= 0; i--)
+
+        // The CSQC effect clock follows game time, including slow motion and pause.
+        float dt = ClientRenderTime.ScaleDelta((float)delta);
+        for (int i = _fireballBlasts.Count - 1; i >= 0; i--)
+        {
+            var blast = _fireballBlasts[i];
+            // NetGame polls before this child processes. Its delta includes time before the event arrived.
+            float age = blast.Age is float previousAge ? previousAge + dt : 0f;
+            if (!FireballBlastEffect.Sample(age, out float scaleFraction, out float alpha))
+            {
+                blast.Model.QueueFree();
+                _fireballBlasts.RemoveAt(i);
+                continue;
+            }
+            blast.Age = age;
+            _fireballBlasts[i] = blast;
+            blast.Model.Visible = scaleFraction > 0f;
+            if (scaleFraction > 0f)
+                blast.Model.Scale = Vector3.One * (blast.FinalScale * scaleFraction);
+            blast.Material.SetShaderParameter(FireballOpacity, alpha);
+        }
+
+        for (int i = _liveFxLights.Count - 1; i >= 0; i--)
         {
             FxLight l = _liveFxLights[i];
             l.Age += dt;
             float frac = l.Duration > 0f ? 1f - l.Age / l.Duration : 0f;
             if (frac <= 0f)
             {
-                l.Node.Visible = false;
+                LightBudget.SetOwnerVisible(l.Node, false);
                 _liveFxLights.RemoveAt(i);
                 _freeFxLights.Enqueue(l);
                 continue;
             }
             l.Node.LightEnergy = l.Energy0 * frac;
+            if (l.Shrinks) l.Node.OmniRange = MathF.Max(1f, l.Radius0 * frac);
         }
     }
 

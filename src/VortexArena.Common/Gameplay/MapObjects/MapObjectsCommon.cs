@@ -97,6 +97,7 @@ namespace VortexArena.Common.Framework
 
         // --- teleport bookkeeping (QC .lastteleporttime / .lastteleport_origin) ---
         public float LastTeleportTime;   // QC .lastteleporttime
+        public WarpFrame WarpFrame;
         public Vector3 LastTeleportOrigin; // QC .lastteleport_origin
 
         // --- forced view set (QC .fixangle) ---
@@ -172,8 +173,8 @@ namespace VortexArena.Common.Gameplay
         /// QC threads a third <c>trigger</c> argument to every <c>.use</c> (<c>t.use(t, actor, this)</c> in
         /// SUB_UseTargets) — the entity that fired the target. The port's <see cref="Framework.EntityUse"/>
         /// delegate is 2-arg, so to keep the 78 .use sites unchanged we stash the firing trigger here for the
-        /// duration of the dispatch. Only <c>door_use</c> reads it (the BIDIR rotating-door reverse path); every
-        /// other path leaves it null, matching QC's <c>NULL</c> trigger on touch/damage/blocked opens.
+        /// duration of the dispatch. Rotating doors use it for bidirectional swing and <c>target_kill</c>
+        /// uses it as the damage attacker. A direct use outside the dispatch has no firing trigger.
         /// </summary>
         public static Framework.Entity? CurrentUseTrigger;
 
@@ -185,6 +186,30 @@ namespace VortexArena.Common.Gameplay
         /// </summary>
         public static bool IsCreature(Entity e)
             => (e.Flags & (EntFlags.Client | EntFlags.Monster)) != 0;
+
+        /// <summary>
+        /// QC <c>EXACTTRIGGER_TOUCH</c> = <c>WarpZoneLib_ExactTrigger_Touch(trig, toucher, true)</c>
+        /// (lib/warpzone/common.qc): the engine fires a trigger's <c>.touch</c> whenever the two BOUNDING BOXES
+        /// overlap (DP SV_LinkEdict_TouchAreaGrid), so a touch function whose volume is a non-box brush — a
+        /// wedge, a ramp, an L — must confirm the toucher is really inside the brush. Without it the volume
+        /// reaches every corner of its bbox (boil's diagonal trigger_hurt killed players standing on the floor
+        /// beside it). The toucher box grows by 1 unit on Xonotic maps (not q3compat ones), as in QC. A trigger
+        /// without an inline model, or one marked boxy, is its bbox, so it passes.
+        /// </summary>
+        public static bool ExactTriggerTouch(Entity trig, Entity toucher)
+            => ExactTriggerTouch(trig, toucher.AbsMin, toucher.AbsMax);
+
+        public static bool ExactTriggerTouch(Entity trig, Vector3 emin, Vector3 emax)
+        {
+            if (string.IsNullOrEmpty(trig.Model) || trig.WarpzoneIsBoxy || Api.Services is null)
+                return true;
+            if (!CompatRemaps.IsQ3Compat)
+            {
+                emin -= Vector3.One;
+                emax += Vector3.One;
+            }
+            return Api.Entities.BoxTouchesBrushModel(trig, emin, emax);
+        }
 
         /// <summary>QC IS_DEAD(e).</summary>
         public static bool IsDead(Entity e) => e.DeadState != DeadFlag.No;
@@ -520,7 +545,13 @@ namespace VortexArena.Common.Gameplay
             }
             else
             {
-                e.MoveDir = QMath.Forward(e.Angles);
+                // QuakeEd's special angle values are encoded in yaw by the map parser.
+                e.MoveDir = e.Angles switch
+                {
+                    { X: 0f, Y: -1f, Z: 0f } => Vector3.UnitZ,
+                    { X: 0f, Y: -2f, Z: 0f } => -Vector3.UnitZ,
+                    _ => QMath.Forward(e.Angles),
+                };
             }
             e.Angles = Vector3.Zero;
         }

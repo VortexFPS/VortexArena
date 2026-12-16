@@ -103,15 +103,11 @@ public sealed class Minelayer : Weapon
     {
         if (fire == FireMode.Primary)
         {
-            // QC checks the per-player mine limit before prepareattack, so an over-limit press doesn't burn
-            // the refire timer; then gates the lay on the refire (weapon_prepareattack). The over-limit press
-            // gives feedback (W_MineLayer_Attack, minelayer.qc:299-305): a center-print + the UNAVAILABLE cue.
-            // The refire delay throttles the spam, matching the comment in Base.
-            if (Cvars.Limit > 0 && CountMines(actor) >= Cvars.Limit)
-            {
-                NotifyOverLimit(actor);
-                return;
-            }
+            // QC wr_think (minelayer.qc:475-481): `if (fire & 1) if (weapon_prepareattack(...)) { Attack; thinkf }`.
+            // The mine limit is checked INSIDE W_MineLayer_Attack, i.e. only on a press the refire gate let
+            // through, so the over-limit center-print + UNAVAILABLE cue come at most once per refire. (This
+            // WrThink(Primary) runs every tick whether or not ATK is held; checking the limit up here sent the
+            // notification and the sound every tick while four mines were out — playtest #86.)
             if (PrepareAttack(actor, slot, fire))
                 Attack(actor, slot);
         }
@@ -130,9 +126,13 @@ public sealed class Minelayer : Weapon
     // W_MineLayer_Attack — lay a mine that arms and proximity-detonates. minelayer.qc
     private void Attack(Entity actor, WeaponSlot slot)
     {
-        // QC enforces the per-player mine limit before firing.
+        // QC W_MineLayer_Attack:298-305 — scan how many mines we placed, and refuse (with the center-print and the
+        // UNAVAILABLE cue) if we reached the limit. "The refire delay keeps this message from being spammed."
         if (Cvars.Limit > 0 && CountMines(actor) >= Cvars.Limit)
+        {
+            NotifyOverLimit(actor);
             return;
+        }
 
         actor.TakeResource(AmmoType, Cvars.Ammo);
 
@@ -160,7 +160,7 @@ public sealed class Minelayer : Weapon
             Api.Entities.SetModel(mine, mine.Model);
         }
         // setorigin(mine, w_shotorg - v_forward * 4) so it hits the wall at the right point.
-        Api.Entities.SetOrigin(mine, shot.Origin - shot.Dir * 4f);
+        Api.Entities.SetOrigin(mine, WeaponFiring.ClampBeforeWarpzone(shot.Origin, shot.Origin - shot.Dir * 4f));
 
         mine.TakeDamage = DamageMode.Yes; // shootable
         mine.Health = Cvars.Health;
@@ -174,7 +174,7 @@ public sealed class Minelayer : Weapon
         mine.ProjectileDetonateTime = Cvars.DetonateDelay >= 0f ? Api.Clock.Time + Cvars.DetonateDelay : -1f;
 
         // W_SetupProjVelocity_Basic(mine, speed, 0).
-        mine.Velocity = shot.Dir * Cvars.Speed;
+        mine.Velocity = WeaponFiring.CalculateProjectileVelocity(actor, shot.Dir * Cvars.Speed);
         mine.Angles = QMath.VecToAngles(mine.Velocity);
 
         // QC minelayer.qc:321-322 — flag the mine as a dodgeable hazard; rating = damage * 2 ("* 2 because it can
@@ -535,6 +535,10 @@ public sealed class Minelayer : Weapon
     //   cancel if self-damage would kill the bot (skill>6.5 veto). Suppress primary when detonating.
     // Plugs into BotBrain.BotWantsDetonate (the brain calls this regardless of primary-fire and, when it
     // returns true, suppresses primary + sets ATCK2 — exactly the QC "don't fire at the same time" pattern).
+    // QC wr_aim passes shot_accurate = false to bot_aim (minelayer.qc:385): this weapon fires on a
+    // deliberately WIDE fire-deviation cone (f = 1.6), independent of whether it is hitscan.
+    public override bool? BotAimAccurate() => false;
+
     public override bool BotWantsDetonate(
         Entity actor, WeaponSlot slot, float skill,
         System.Collections.Generic.IEnumerable<Entity> targets,
@@ -684,7 +688,7 @@ public sealed class Minelayer : Weapon
 
     /// <summary>
     /// Over-limit press feedback (QC W_MineLayer_Attack:301-304): a center-print telling the player the cap, plus
-    /// the UNAVAILABLE cue. The refire delay throttles the spam (the press is rejected before prepareattack).
+    /// the UNAVAILABLE cue. The refire delay throttles the spam (the press is refused after prepareattack).
     /// </summary>
     private void NotifyOverLimit(Entity actor)
     {

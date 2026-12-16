@@ -103,6 +103,17 @@ public static class Cvars
         // sim time under overload (sv_main.c:2604 caps the owed backlog at 0.1s and discards the rest) and
         // wall-clock-budgets the catch-up loop (:2676 aborttime) — the game runs briefly, uniformly slow instead
         // of paying its time-debt with burst ticks that spike the already-slow frames (the r16 wobble oscillator).
+        // DP sys_ticrate (sv_main.c:166; the "server physics rate" every DP admin knows): seconds of sim
+        // time per fixed server tick, applied at GameWorld.Boot and re-read LIVE each host frame by
+        // ServerNet.StepWorld -> SimulationLoop.TickSeconds (clamped [0.001, 0.1] like DP's sane band), so a
+        // console change retunes the running server exactly like DP. Lineage: the DP ENGINE default is 1/72 s
+        // (72.2 Hz) — registered here as the sentinel "0" because the decimal string 0.0138889 parses a hair
+        // ABOVE the exact binary 1/72 the sim compares against (an Advance by exactly one tick-quantum then
+        // runs zero ticks — caught by MaxVelocityClampTests); 0/unset maps to the exact constant. Xonotic
+        // SHIPS 0.015625 (64 Hz) in xonotic-common.cfg; the VORTEX config layer sets 0.0166667 (60 Hz) in
+        // vortex-server.cfg (Bryan 2026-08-03) — see the cfg for the reasoning + the one-line reverts.
+        new("sys_ticrate", "0", "seconds of sim time per server tick (DP sys_ticrate). 0 = engine default (exact 1/72 s, DP parity); 0.015625 = 64 Hz (Xonotic\u0027s shipped default, and the Vortex default via vortex-server.cfg)"),
+
         new("sv_overload_timedrop", "1", "1 = DP parity: cap owed sim backlog at 0.1s, shedding the excess (overload = brief uniform slow-motion); 0 = legacy preserve-and-burst catch-up"),
         new("sv_catchup_wallbudget_ms", "0", "wall-clock ms a frame may spend running catch-up ticks before deferring the rest (first owed tick always runs; DP aborttime analogue); 0 = unlimited (default — the 2026-07-11 playtest found no felt benefit; the timedrop + soft cap already bound catch-up)"),
 
@@ -124,6 +135,7 @@ public static class Cvars
         new("leadlimit_and_fraglimit", "0", "both leadlimit AND fraglimit must be reached"),
         new("g_maxplayers", "0", "0 = unlimited player slots"),
         new("minplayers", "0", "fill FFA up to this many with bots"),
+        new("g_mapinfo_settemp_acl", "+*", "ACL for temporary map gameplay settings"),
         new("minplayers_per_team", "0", "fill each team up to this many with bots"),
 
         // ---- warmup / ready-restart (xonotic-server.cfg) ----
@@ -331,7 +343,6 @@ public static class Cvars
         new("bot_god", "0"),
         new("bot_nofire", "0"),
         new("bot_ignore_bots", "0"),
-        new("bot_typefrag", "0"),
         new("bot_wander_enable", "1"),
 
         // ---- bot AI tuning (bot cvars; defaults from xonotic-server.cfg:135-183) ----
@@ -369,9 +380,37 @@ public static class Cvars
         new("bot_ai_bunnyhop_turn_angle_max", "80"),
         new("bot_ai_bunnyhop_turn_angle_reduction", "40"),
         new("bot_ai_custom_weapon_priority_distances", "300 850"),
-        new("bot_ai_custom_weapon_priority_far", ""),
-        new("bot_ai_custom_weapon_priority_mid", ""),
-        new("bot_ai_custom_weapon_priority_close", ""),
+
+        // ---- neural bots (planning/neural-bots-2026-08-07.md) ----
+        // Off by default and staying off until the policy beats the classic steer on HELD-OUT maps. A
+        // learned locomotor that only wins where it trained is a lookup table, and the default is the one
+        // place that distinction has to be enforced rather than argued about.
+        new("bot_neural", "0", "drive bot movement with the learned locomotion policy instead of the waypoint steer"),
+        new("bot_neural_weights", "data/neural/policy.vxpw", "path to the policy weight file"),
+        // The bake is seconds of work (see NavFieldBaker) and runs off the sim thread. Setting this to 0
+        // disables the fallback bake entirely, so a server with no cached field simply keeps the classic
+        // steer rather than spending cores on a map it may be about to rotate away from.
+        new("bot_neural_bake", "1", "bake a navigation field at map load when no cached one is present"),
+        new("bot_neural_tracefan", "1", "spend the per-think box sweeps that see doors, lifts and players"),
+        // The neural think rate, fixed rather than skill-scaled. A policy that decides twice as often is a
+        // different policy: measured 41.6% arrivals at ~34 Hz against 9.6% at 18 Hz on the same network.
+        // This MUST match the rate the policy was trained at (the trainer's ticks-per-step), so changing it
+        // without retraining changes what the network is.
+        new("bot_neural_hz", "18", "decision rate for the learned locomotor; must match the training rate"),
+        new("bot_directed_weapon_movement", "0",
+            "allow a HERE-directed bot's movement policy to spend weapons; combat logic always remains disabled"),
+        // The shipped xonotic-server.cfg values, NOT empty strings. These are the fallbacks used when the cfg
+        // tree is not mounted (headless tests, a bare host), and an empty list makes PickFromPriority return
+        // null so the bot falls through to "highest-impulse owned weapon" — a different weapon choice than
+        // stock at every range. The file's own contract at the top of this section says these must not drift
+        // from stock; they had.
+        new("bot_ai_custom_weapon_priority_far", "vaporizer oknex vortex rifle electro devastator mortar hagar hlac crylink blaster okmachinegun machinegun fireball seeker okshotgun shotgun tuba minelayer"),
+        new("bot_ai_custom_weapon_priority_mid", "vaporizer devastator oknex vortex fireball seeker mortar electro okmachinegun machinegun arc crylink hlac hagar okshotgun shotgun blaster rifle tuba minelayer"),
+        new("bot_ai_custom_weapon_priority_close", "vaporizer oknex vortex okshotgun shotgun okmachinegun machinegun arc hlac tuba seeker hagar crylink mortar electro devastator blaster fireball rifle minelayer"),
+        // QC api.qh:8 / xonotic-server.cfg:373. Was never registered, and Waypoint.cs read it with a hardcoded
+        // fallback of 2 against Base's 0 — so it was both invisible to `search`/apropos and inverted.
+        new("g_waypoints_for_items", "0",
+            "make waypoints out of items; 0 = never, 1 = unless the mapper prevents it, 2 = always"),
         new("bot_navigation_ignoreplayers", "0"),
 
         // ---- idle kick (QC server/client.qc PlayerFrame sv_maxidle block) ----
@@ -397,7 +436,7 @@ public static class Cvars
         // ---- server identity / admin (xonotic-server.cfg) ----
         new("sv_dedicated", "0", CvarFlags.ReadOnly),
         new("sv_spectate", "1"),
-        new("hostname", "Xonotic VortexArena Server", Save),
+        new("hostname", "Vortex Arena Server", Save),
         new("g_maplist", "", Save, "the map rotation"),
         // QC server/client.qh:53 / xonotic-server.cfg:5: max player name length (not counting color codes)
         // enforced by PlayerFrame; a longer name is truncated and the player warned. 0 = no limit.
@@ -406,6 +445,34 @@ public static class Cvars
         // (SendWelcomeMessage, server/client.qc:1130/1132). Both default empty (no extra welcome text).
         new("sv_motd", "", "additional information to show on the welcome screen that greets joining players"),
         new("g_mutatormsg", "", "mutator message shown on the welcome screen"),
+
+        // ---- DS-7: the modern master (Conductor) announce lane ----
+        // Additive to the classic dpmaster heartbeat, which is untouched. sv_public gates BOTH lanes and is
+        // deliberately NOT registered here: DP leaves it unregistered/0, so a listen server that never asked
+        // to be public cannot leak itself to a public directory by upgrading. server.cfg.example ships
+        // `set sv_public 1` for operators who do want listing.
+        new("sv_master_url", "https://conductor.vortexfps.org",
+            "base URL of the master server this host announces to (self-hosters point this at their own)"),
+        // The adoption OFFER, not adoption itself: it only asks Conductor to show this box in its queue.
+        // Accepting there still grants nothing until the runner dials out and proves the private key behind
+        // the fingerprint below, so an operator who flips this on has not handed over control by doing so.
+        new("conductor_control", "0", "1 = offer this server for Conductor orchestration (needs conductor_control_key)"),
+        // Lowercase hex sha256 of the runner's public key. Set by the runner in the instance's server.cfg
+        // rather than read out of the runner's key file, because the game must not know where a launcher
+        // keeps its data directory. Empty (a server with no runner beside it) omits the offer entirely.
+        new("conductor_control_key", "", "sha256 fingerprint of the runner's control key, written by the runner"),
+        // Map catalog (map-catalog-v1 §10): report which .pk3 packages this server carries, so players can
+        // see and download its map pool from the server browser. Default ON — the announce only ever carries
+        // the 64-byte pool hash, and the pool itself moves only when the master has never seen it, from this
+        // server or any other. 0 omits the field entirely, which the master reads as "does not report a
+        // catalog" and NOT as "has no maps".
+        new("sv_master_catalog", "1", "1 = report this server's .pk3 map pool to the master (map catalog v1)"),
+        // Where a player can fetch this server's packages, e.g. https://maps.example.org — the package's file
+        // name is appended. Empty by default: most operators have nowhere to publish, and the master may
+        // mirror packages into its own content store anyway. Advisory in any case (map catalog §5): the
+        // master never follows this URL, and the client verifies the package hash after downloading, so a
+        // wrong one costs a download attempt and nothing else.
+        new("sv_master_catalog_url", "", "base URL where this server's .pk3 packages can be downloaded ('' = none)"),
 
         // ---- voting (server/command/vote.qc) ----
         new("sv_vote_call", "1", "allow players to call votes"),
@@ -431,6 +498,7 @@ public static class Cvars
         new("sv_status_privacy", "1", Save, "hide IP/crypto_id from who/status replies shown to clients"), // commands.cfg:157
 
         // ---- cheats (server/cheats.qc) ----
+        new("sessionid", "", CvarFlags.None, "Native record profile partition selected at map start"),
         new("sv_cheats", "0", Notify, "0=off, 1=cheats, 2=cheats for non-players + wider teleport"),
         new("g_grab_range", "200", "non-cheat object drag range"),
         new("g_max_info_autoscreenshot", "3"), // xonotic-server.cfg:643
@@ -450,6 +518,9 @@ public static class Cvars
         new("g_playban_minigames", "0", "disallow playbanned players (forced to spectate) from minigames"),
 
         // ---- event log + player stats (server/gamelog.qc + common/playerstats.qc) ----
+        new("sv_weaponstats_file", "", "append per-weapon match stats to the first usable local destination (relative user-data path or - for stdout)"),
+        new("g_hitplots", "0", "record local hitplots for every client"),
+        new("g_hitplots_individuals", "", "space-separated client addresses to record in local hitplots"),
         new("sv_eventlog", "0", "enable the event log"),
         new("sv_eventlog_console", "0", "echo the event log to the console"),
         new("sv_eventlog_files", "0", "write the event log to files"),
@@ -547,10 +618,8 @@ public static class Cvars
         new("demo_keyframe_interval", "144", Save, "demo keyframe cadence in ticks (~2s @ 72Hz) — file size vs seek latency"),
 
         // ---- world-item pickups (T35: common/items/* + server/items/items.qc; values from balance-xonotic.cfg
-        //      + _all.cfg). NOTE: the SHIPPED g_pickup_items / g_powerups default is -1 ("use gametype default"),
-        //      which needs a per-gametype computation the headless port doesn't do — so we seed 1 (force-spawn)
-        //      here so stock maps spawn their items + powerups out of the box. A host can set 0 / -1 over the top.
-        new("g_pickup_items", "1", "force item spawning (-1 = gametype default; seeded 1 so items spawn)"),
+        //      + _all.cfg). Gametype item filters and the weapon-arena gate handle the default -1.
+        new("g_pickup_items", "-1", "force item spawning (-1 = gametype default)"),
         new("g_weapon_stay", "0", "1 = ghost weapons (no ammo), 2 = ghost weapons refill ammo"),
         new("g_items_dropped_lifetime", "20", "seconds a dropped loot item survives before despawning"),
         new("g_pickup_weapons_anyway", "0", "always pick up a weapon even if already owned"),
@@ -599,6 +668,8 @@ public static class Cvars
         new("g_pickup_respawntime_powerup", "120"),
         new("g_pickup_respawntime_weapon", "10"),
         new("g_pickup_respawntime_superweapon", "120"),
+        new("g_pickup_respawntimejitter_weapon", "0"),
+        new("g_pickup_respawntimejitter_superweapon", "10"),
 
         // (§12.8) DP-faithful networking entity culling (DP sv_send.c SV_MarkWriteEntityStateToClient): the
         // server stops SENDING a client the entities whose bounds fall outside that client's PVS — the bandwidth
@@ -642,6 +713,18 @@ public static class Cvars
             return;
         foreach (CvarDef d in Defaults)
             Api.Cvars.Register(d.Name, d.DefaultValue, d.Flags);
+
+        // g_vortexversion: this build's version string, the counterpart of upstream's g_xonoticversion.
+        //
+        // Registered HERE, in code, rather than in a .cfg for two reasons. It has to exist BEFORE the config
+        // chain runs so a cfg can interpolate `$g_vortexversion` — and MenuState.Boot calls this immediately
+        // before ConfigLoader.Load, which is what makes that ordering hold. And its value comes from the
+        // binary, not from a file: upstream's g_xonoticversion ships as the literal "git", a placeholder
+        // their release tooling substitutes, so it says nothing about a build made from source. (That cvar
+        // is also simply absent here — it is set only in xonotic-common.cfg, which the port's boot chain
+        // does not exec, so `$g_xonoticversion` expanded to nothing and took the default hostname's version
+        // with it.)
+        Api.Cvars.Register("g_vortexversion", VortexArena.Common.BuildInfo.Version);
     }
 
     /// <summary>Register one extra cvar default (a host/mutator adding its own autocvar at boot).</summary>

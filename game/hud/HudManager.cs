@@ -22,7 +22,7 @@ namespace VortexArena.Game.Hud;
 /// resolved per-frame, NOT a hardcoded anchor table — so a console <c>set</c> or the menu HUD dialogs move/skin
 /// panels live.
 ///
-/// Port extras kept: <see cref="FpsPanel"/>/<see cref="PingPanel"/> (self-managing their own visibility — exempt
+/// Port extras kept: <see cref="PingPanel"/>/<see cref="PositionPanel"/> (self-managing their own visibility — exempt
 /// from the gating loop), <see cref="MinigameRenderer"/>/<see cref="MinigameMenu"/> (click-capturing, added
 /// directly, not panels), the Pong key-drive, and the <c>FrameProfiler</c> scope.
 /// </summary>
@@ -50,7 +50,6 @@ public partial class Hud : CanvasLayer
     public ItemsTimePanel ItemsTime { get; private set; } = null!;
     public PhysicsPanel Physics { get; private set; } = null!;
     public MapVotePanel MapVote { get; private set; } = null!;
-    public FpsPanel Fps { get; private set; } = null!;
     public PingPanel Ping { get; private set; } = null!;
     public PositionPanel Position { get; private set; } = null!;
 
@@ -105,7 +104,9 @@ public partial class Hud : CanvasLayer
 
     // Panels that drive their OWN Visible + redraw in their own _Process (port extras) — the manager only
     // refreshes their cvar layout, it never sets their Visible (else it would fight them frame-to-frame).
-    private static readonly HashSet<Type> SelfManaged = new() { typeof(FpsPanel), typeof(PingPanel), typeof(PositionPanel) };
+    // (FpsPanel used to be here too. It moved to EngineOverlay — DP draws showfps from the engine screen pass,
+    // so it must survive outside a match; see HudRegistry.EngineGlobal.)
+    private static readonly HashSet<Type> SelfManaged = new() { typeof(PingPanel), typeof(PositionPanel) };
 
     // Panels conditionally shown by the net/match layer or by a gameplay event (kept hidden until shown), and
     // the newly-discovered Radar (no data wiring yet). Matches the old manager's `{ Visible = false }` set.
@@ -114,7 +115,7 @@ public partial class Hud : CanvasLayer
     private static readonly HashSet<string> StartHiddenIds = new()
     {
         "racetimer", "checkpoints", "vote", "modicons", "itemstime", "mapvote",
-        "vehicle", "fps", "ping", "position", "radar",
+        "vehicle", "ping", "position", "radar",
     };
 
     private string _skin = "luma";
@@ -145,11 +146,20 @@ public partial class Hud : CanvasLayer
         Powerups     = Get<PowerupsPanel>();
         Scoreboard   = Get<ScoreboardPanel>();
         CenterPrint  = Get<CenterPrintPanel>();
+        ulong centerPrintId = CenterPrint.GetInstanceId();
+        Menu.MenuState.Interp?.RegisterCommand("localprint", args =>
+        {
+            if (args.Count < 2 || string.IsNullOrEmpty(args[1]))
+                VortexArena.Common.Diagnostics.Log.Help("Usage: cl_cmd localprint \"<message>\"");
+            else if (GodotObject.InstanceFromId(centerPrintId) is CenterPrintPanel panel && panel.IsInsideTree())
+                panel.Add(args[1]);
+        }, "show a center-screen message on this client");
         Notify       = Get<NotifyPanel>();
         Crosshair    = Get<CrosshairPanel>();
         Timer        = Get<TimerPanel>();
         InfoMessages = Get<InfoMessagesPanel>();
         Vehicle      = Get<VehicleHud>();
+        Vehicle.CrosshairColors = Crosshair;
         RaceTimer    = Get<RaceTimerPanel>();
         Checkpoints  = Get<CheckpointsPanel>();
         Vote         = Get<VotePanel>();
@@ -157,7 +167,6 @@ public partial class Hud : CanvasLayer
         ItemsTime    = Get<ItemsTimePanel>();
         Physics      = Get<PhysicsPanel>();
         MapVote      = Get<MapVotePanel>();
-        Fps          = Get<FpsPanel>();
         Ping         = Get<PingPanel>();
         Position     = Get<PositionPanel>();
 
@@ -201,6 +210,41 @@ public partial class Hud : CanvasLayer
 
     private int _pongKeys;
     private int _pongKeysOld = -1;
+
+    // ---- the redraw cap (hud_redraw_maxfps) ----
+    private long _redrawInterval;        // Stopwatch ticks between redraws of one panel; 0 = every frame
+    private long _redrawIntervalReadAt;  // when the cvar and the display were last asked
+    private bool _redrawIntervalKnown;
+
+    /// <summary>
+    /// The least time between two redraws of one panel, in <c>Stopwatch</c> ticks; 0 for no cap.
+    /// <c>hud_redraw_maxfps</c>: 0 (the default) follows the display - its refresh rate, and 240 when the
+    /// display reports none; a positive number is that many redraws a second; a negative number is no cap,
+    /// which is what the HUD did before. Read once a second: the refresh-rate query is a round trip to the
+    /// display server on some platforms.
+    /// </summary>
+    private long RedrawIntervalTicks(long now)
+    {
+        if (_redrawIntervalKnown && now - _redrawIntervalReadAt < System.Diagnostics.Stopwatch.Frequency)
+            return _redrawInterval;
+        _redrawIntervalKnown = true;
+        _redrawIntervalReadAt = now;
+        var cvars = global::VortexArena.Game.Menu.MenuState.Cvars;
+        float want = string.IsNullOrWhiteSpace(cvars.GetString("hud_redraw_maxfps")) ? 0f : cvars.GetFloat("hud_redraw_maxfps");
+        double hz;
+        if (want < 0f)
+            return _redrawInterval = 0;
+        if (want > 0f)
+            hz = want;
+        else
+        {
+            hz = DisplayServer.ScreenGetRefreshRate();
+            if (!(hz > 1.0)) hz = 240.0;      // unknown (or NaN): assume a fast monitor rather than a slow one
+            else if (hz < 60.0) hz = 60.0;
+        }
+        // A hair under the period, so a game running AT the cap redraws every frame instead of every other one.
+        return _redrawInterval = (long)(System.Diagnostics.Stopwatch.Frequency / hz * 0.9);
+    }
 
     public override void _Process(double delta)
     {
@@ -291,6 +335,19 @@ public partial class Hud : CanvasLayer
             _configuringPrev = showCtx.Configuring;
         }
 
+        // (perf 2026-08-03, R1) Drive every panel's per-frame clock/state from THIS loop instead of letting
+        // each panel own a Godot `_Process` callback. ~25 HUD panels each cost a native->managed crossing per
+        // frame for what is usually `_localClock += delta`; the manager is already walking the same list, so
+        // the work is free here and the callbacks are switched off in HudPanel._Ready. Panels opt in by
+        // overriding HudPanel.DriveFrame. Runs BEFORE the visibility/redraw gating below so a panel whose
+        // animation drives its own NeedsRedraw sees this frame's clock — and, unlike the old per-node
+        // callback, it keeps ticking on the same schedule whether or not the panel ends up visible.
+        foreach (HudPanel p in _panels)
+            p.DriveFrame(delta);
+
+        long nowTicks = System.Diagnostics.Stopwatch.GetTimestamp();
+        long redrawInterval = RedrawIntervalTicks(nowTicks);
+
         foreach (HudPanel p in _panels)
         {
             // Port extras own their visibility/redraw — just keep their cvar layout fresh (full-viewport).
@@ -347,8 +404,21 @@ public partial class Hud : CanvasLayer
             // Re-record the canvas item only when the panel's displayed content actually changed (3.2-3) — most
             // dynamic panels return true (animate every frame), but the value readouts (timer/race timer/health/
             // armor/ammo/weapons) gate on an actual change so we don't re-run DrawPanel 160×/s for static content.
-            if (p.IsDynamic && p.NeedsRedraw())
+            // (perf 2026-11-19) ...and, above the display's refresh rate, not more often than the display can
+            // show it. Re-recording a panel is the expensive half of the HUD (DrawPanel formats, measures and
+            // wraps its text and issues every canvas command again): a fifth of the main thread's managed time
+            // in a sampled 500 fps capture, spent drawing each panel three or four times per refresh. A panel
+            // that is not re-recorded keeps its last picture at no cost. NeedsRedraw is only asked when the
+            // cap allows a redraw, so a panel's own change-detection always compares against what is on screen.
+            if (!p.IsDynamic)
+                continue;
+            if (redrawInterval > 0 && !p.RedrawEveryFrame && nowTicks - p.RedrawQueuedAt < redrawInterval)
+                continue;
+            if (p.NeedsRedraw())
+            {
+                p.RedrawQueuedAt = nowTicks;
                 p.QueueRedraw();
+            }
         }
 
         // Tick the configure-mode editor (QC HUD_Configure_Frame + HUD_Panel_Mouse + the PostDraw scheduling).
@@ -469,7 +539,8 @@ public partial class Hud : CanvasLayer
 
     private void Add(HudPanel panel)
     {
-        panel.MouseFilter = Control.MouseFilterEnum.Ignore; // HUD never eats input (QC hud_cursormode off)
+        // (MouseFilter.Ignore is asserted by HudPanel._EnterTree — it is a property of being a panel, not of
+        // being added by this manager. See the comment there.)
         AddChild(panel);
         _panels.Add(panel);
     }

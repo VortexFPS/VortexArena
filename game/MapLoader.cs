@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using Godot;
 using VortexArena.Formats.Bsp;
 using VortexArena.Formats.Materials;
+using VortexArena.Formats.Vfs;
 using VortexArena.Engine.Collision;
 using VortexArena.Game.Loaders;
 using NVec3 = System.Numerics.Vector3;
@@ -27,6 +28,27 @@ namespace VortexArena.Game;
 /// </summary>
 public static class MapLoader
 {
+    /// <summary>(F3-A) <c>r_shadow_world_casts</c>: may world geometry cast into dynamic-light shadow
+    /// maps? Read once per map build, not per frame — a change needs a map reload, which is the honest
+    /// cost of flipping every world cell between caster and non-caster.</summary>
+    /// <summary>(F9 wiring) <c>r_subdivisions_tolerance</c>: max allowed curve sag in world units (DP default
+    /// 4; the menu offers 2..16). Read at map build - a change needs a map reload, and both the render and
+    /// collision tessellations read it through here so they can never disagree.</summary>
+    private static float SubdivisionTolerance()
+    {
+        string s = VortexArena.Game.Menu.MenuState.Cvars.GetString("r_subdivisions_tolerance");
+        if (string.IsNullOrWhiteSpace(s))
+            return 4f;
+        float v = VortexArena.Game.Menu.MenuState.Cvars.GetFloat("r_subdivisions_tolerance");
+        return v <= 0f ? 4f : v;
+    }
+
+    private static bool WorldCastsShadows()
+    {
+        string s = VortexArena.Game.Menu.MenuState.Cvars.GetString("r_shadow_world_casts");
+        return !string.IsNullOrWhiteSpace(s) && VortexArena.Game.Menu.MenuState.Cvars.GetFloat("r_shadow_world_casts") != 0f;
+    }
+
     // -------------------------------------------------------------------------------------------------
     //  Render geometry
     // -------------------------------------------------------------------------------------------------
@@ -94,7 +116,10 @@ public static class MapLoader
     }
 
     /// <summary>One spatial cell of the split world mesh, keyed by floor(centroid / cell size).</summary>
-    private readonly record struct CellKey(int X, int Y, int Z);
+    /// <summary>A world cell. <paramref name="Level"/> 0 is the grid the map is split on; a cell of level n
+    /// is 2^n grid cells on a side and holds the surfaces too small to be worth a draw call per grid cell
+    /// (<see cref="CoalesceSmallSurfaces"/>).</summary>
+    private readonly record struct CellKey(int X, int Y, int Z, int Level = 0);
 
     /// <summary>
     /// The packed lightmap (+ deluxe) atlas (§12.5 R5b): one texture holding every USED page in a uniform
@@ -139,8 +164,10 @@ public static class MapLoader
     /// those <c>"*N"</c> brush entities are skipped so a gametype-conditional barrier doesn't render in a
     /// gametype it doesn't belong to. Null/empty → render every face (prior behavior).
     /// </summary>
+    /// <param name="separateSubmodels">Inline models already built as individual presentation nodes.</param>
     public static Node3D BuildMap(BspData bsp, AssetSystem assets, string mapName = "",
-        IReadOnlySet<int>? droppedSubmodels = null)
+        IReadOnlySet<int>? droppedSubmodels = null, IReadOnlySet<int>? separateSubmodels = null,
+        bool includeEmbeddedMonitors = false)
     {
         var root = new Node3D { Name = "Map" };
 
@@ -150,6 +177,8 @@ public static class MapLoader
         // MeshInstance3D nodes (the see-through portal "window" meshes); PortalRenderer turns matched ones into a
         // live SubViewport render. Empty on the vast majority of maps (no portals) → zero overhead.
         var portalFaces = new List<int>();
+        Dictionary<int, int> cameraOwners = CameraFaceOwners(bsp, includeEmbeddedMonitors);
+        var cameraFaces = new Dictionary<int, List<int>>();
 
         // Warpzone POCKET DECOR — the authored backdrop (`warpzone_backdrop`, the dark quad ~64qu behind each
         // window) and the additive rims (`blueedge`/`rededge`). They render normally for the player, but the
@@ -161,6 +190,7 @@ public static class MapLoader
 
         // Faces belonging to a filtered-out "*N" brush model (resolved from the models lump's face ranges).
         bool[]? dropFace = BuildDroppedFaceMask(bsp, droppedSubmodels);
+        bool[]? separateFace = BuildDroppedFaceMask(bsp, separateSubmodels);
 
         // Whether the map's lightmaps are paired with deluxe (light-direction) pages. BspReader can't resolve
         // this for an external-lightmap map (no VFS at parse time), so refine the decision here (see
@@ -168,6 +198,7 @@ public static class MapLoader
         bool deluxe = EffectiveDeluxemapped(bsp, assets, mapName);
 
         // --- bucket polygon/mesh faces ---
+        using (LoadTimeline.Phase("map.faces"))
         for (int fi = 0; fi < bsp.Faces.Length; fi++)
         {
             BspFace face = bsp.Faces[fi];
@@ -176,14 +207,21 @@ public static class MapLoader
                 continue; // patches handled below; flares have no geometry
             if (face.IndexCount <= 0 || face.VertexCount <= 0)
                 continue;
-            if (dropFace is not null && dropFace[fi])
+            if (dropFace?[fi] == true || separateFace?[fi] == true)
                 continue; // gametype-filtered brush entity
             if (ShouldSkip(bsp, assets, face.TextureIndex))
                 continue;
 
             if (IsPortalCameraShader(bsp, assets, face.TextureIndex))
             {
-                portalFaces.Add(fi); // its own MeshInstance3D below; kept OUT of the cell mesh (no double-draw)
+                if (cameraOwners.TryGetValue(fi, out int owner))
+                {
+                    if (!cameraFaces.TryGetValue(owner, out var faces))
+                        cameraFaces.Add(owner, faces = new List<int>());
+                    faces.Add(fi);
+                }
+                else
+                    portalFaces.Add(fi);
                 continue;
             }
             if (IsWarpzoneDecorShader(bsp, assets, face.TextureIndex))
@@ -209,17 +247,25 @@ public static class MapLoader
             BspFace face = bsp.Faces[fi];
             if (face.Type != BspFaceType.Patch)
                 continue;
-            if (dropFace is not null && dropFace[fi])
+            if (dropFace?[fi] == true || separateFace?[fi] == true)
                 continue; // gametype-filtered brush entity
             if (ShouldSkip(bsp, assets, face.TextureIndex))
                 continue;
             patchJobs.Add((fi, face.TextureIndex, LightmapKeyForFace(bsp, assets, face)));
         }
         if (patchJobs.Count > 0)
+        using (LoadTimeline.Phase("map.patches"))
         {
             var tessResults = new BezierPatch.Tessellation?[patchJobs.Count];
+            // (F9 wiring) r_subdivisions_tolerance: per-patch subdivision from the curve's measured flatness
+            // (BezierPatch.SubdivisionsFor) instead of a fixed 8 everywhere. Lower tolerance = smoother
+            // curves; flat patches (most floors/grates) stay cheap at any setting. Read ONCE for the whole
+            // build, and the COLLISION tessellation below uses the same value - render and collision
+            // disagreeing about where a curve is puts players at a visibly wrong height on it.
+            float tessTol = SubdivisionTolerance();
             System.Threading.Tasks.Parallel.For(0, patchJobs.Count, j =>
-                tessResults[j] = BezierPatch.Tessellate(bsp.Faces[patchJobs[j].Fi], bsp.Vertices));
+                tessResults[j] = BezierPatch.Tessellate(bsp.Faces[patchJobs[j].Fi], bsp.Vertices,
+                    BezierPatch.SubdivisionsFor(bsp.Faces[patchJobs[j].Fi], bsp.Vertices, tessTol)));
             for (int j = 0; j < patchJobs.Count; j++)
             {
                 BezierPatch.Tessellation? tess = tessResults[j];
@@ -235,13 +281,17 @@ public static class MapLoader
         // the render mesh, NOT brushes — finalrage alone has ~17.6k bevel-padded solid brushes (hundreds of k
         // of tris) vs ~24k render tris, and the render surface is both lower-poly and guaranteed conservative.
         // Built unconditionally (cheap, load-time only) so the cvar can A/B-toggle without a map reload.
-        Occluder3D? worldOccluder = BuildWorldOccluder(bsp, assets, surfaces);
+        Occluder3D? worldOccluder;
+        using (LoadTimeline.Phase("map.occluder"))
+            worldOccluder = PieceBuild ? null : BuildWorldOccluder(bsp, assets, surfaces);
 
         // --- (§12.5 R5b) lightmap atlas: pack every USED page (+ its deluxe pair) into one gutter-padded
         // texture so lightmapped surfaces no longer split per page — materials (and with the regroup below,
         // draw calls) collapse from textures × pages to just textures. Null when the map has no loadable
         // pages; lit keys then degrade exactly like today's null-lightmap path.
-        LightmapAtlas? atlas = BuildLightmapAtlas(bsp, assets, mapName, deluxe, surfaces.Keys);
+        LightmapAtlas? atlas;
+        using (LoadTimeline.Phase("map.lightmap-atlas"))
+            atlas = BuildLightmapAtlas(bsp, assets, mapName, deluxe, surfaces.Keys);
 
         // --- (§12.5 R5a+b) regroup: split every triangle into a spatial CELL (frustum culling — the old
         // single MeshInstance3D drew the whole map every frame) and merge the per-page lightmap buckets onto
@@ -250,17 +300,66 @@ public static class MapLoader
         // cells the map compiler PROVED can't be seen from the camera's cluster (occlusion the frustum can't).
         // Cluster labels are DP's EXACT per-surface vis — the union of clusters of every leaf that references a
         // face (lump-5 leaffaces) — not a sampled point, so no face is mislabeled into solid (the old bug).
-        var pvs = new VortexArena.Formats.Bsp.BspPvs(bsp);
-        int[][]? faceClusters = pvs.HasVis ? pvs.BuildFaceClusterSets() : null;
-        float cellSize = ResolveCellSize(bsp);
-        var cells = RegroupIntoCells(surfaces, atlas, faceClusters, cellSize,
-            out Dictionary<CellKey, HashSet<int>> cellClusters);
+        // pvs and cellSize are both read again further down (the PVS culler wiring, the cell-size log), so
+        // they are declared out here rather than inside the timing scope.
+        VortexArena.Formats.Bsp.BspPvs pvs;
+        float cellSize;
+        Dictionary<CellKey, HashSet<int>> cellClusters;
+        Dictionary<CellKey, Dictionary<SurfaceKey, SurfaceBuilder>> cells;
+        using (LoadTimeline.Phase("map.pvs+regroup"))
+        {
+            pvs = new VortexArena.Formats.Bsp.BspPvs(bsp);
+            int[][]? faceClusters = pvs.HasVis && !PieceBuild ? pvs.BuildFaceClusterSets() : null;
+            cellSize = ResolveCellSize(bsp);
+            cells = RegroupIntoCells(surfaces, atlas, faceClusters, cellSize, out cellClusters);
+        }
 
         // --- pack each cell into its own ArrayMesh + MeshInstance3D, sharing materials across cells ---
         int nLit = 0, nLitMissing = 0, nVtx = 0, nPlain = 0, nGlow = 0, nTrans = 0, nNormal = 0; // surface-material tally (logged below)
         var materialCache = new Dictionary<SurfaceKey, Material>();
         var pvsCells = new List<(MeshInstance3D Node, int[] Clusters)>();
         int cellCount = 0, drawSurfaces = 0;
+
+        // One material per MERGED key, shared across every cell (same instance → shared GPU state).
+        Material MaterialFor(SurfaceKey key)
+        {
+            if (materialCache.TryGetValue(key, out Material? mat))
+                return mat;
+            bool lightmapped = key.LightmapIndex >= 0 || key.LightmapIndex == AtlasLitKey;
+            bool vertexLit = key.LightmapIndex == VertexLitKey;
+            mat = key.LightmapIndex == AtlasLitKey
+                ? ResolveAtlasSurfaceMaterial(bsp, assets, key.TextureIndex, atlas!)
+                : ResolveSurfaceMaterial(bsp, assets, key, mapName, deluxe);
+            materialCache[key] = mat;
+
+            // Tally ONCE per unique material (the per-page split is gone, so this now counts the
+            // user-meaningful number: distinct lightmapped/vertex-lit/plain material families).
+            bool onLightmapShader = mat is ShaderMaterial sm && LightmapShader.IsLightmapShader(sm.Shader);
+            if (vertexLit) nVtx++;
+            else if (lightmapped) { if (onLightmapShader) nLit++; else nLitMissing++; }
+            else nPlain++;
+            if (onLightmapShader && mat is ShaderMaterial g &&
+                g.GetShaderParameter(LightmapShader.UseGlowUniform).AsBool()) nGlow++;
+            // _norm-mapped surfaces (per-pixel relief under the deluxe light). A regression that drops the
+            // LightmapDiffuse.Normal thread or the companion lookup takes this to 0 on a normal-mapped map.
+            if (onLightmapShader && mat is ShaderMaterial nmm &&
+                nmm.GetShaderParameter(LightmapShader.UseNormalUniform).AsBool()) nNormal++;
+            // Translucent (alpha-blended) lightmap surfaces — glass etc. (Q3 blendFunc blend). A regression
+            // that re-opaques these (e.g. losing the LightmapDiffuse.Translucent thread) drops this to 0.
+            if (mat is ShaderMaterial tr && LightmapShader.IsTranslucentShader(tr.Shader)) nTrans++;
+            return mat;
+        }
+
+        // (perf 2026-11-19) Surfaces too small to be worth a draw call per grid cell move up into coarser
+        // cells. Only surfaces the depth buffer orders: see CoalesceSmallSurfaces.
+        int coalesced = 0;
+        int mergeBelow = PieceBuild ? 0 : ResolveCellMergeTriangles();
+        if (mergeBelow > 0)
+            using (LoadTimeline.Phase("map.cell-coalesce"))
+                coalesced = CoalesceSmallSurfaces(cells, cellClusters, mergeBelow, key => DepthOrdered(MaterialFor(key)));
+        // O5: the mesh-pack + material-resolve loop — ArrayMesh.AddSurfaceFromArrays plus the scene-tree
+        // adds. This is the block T1 would chunk and the one whose off-thread feasibility is untested.
+        using (LoadTimeline.Phase("map.cell-meshes"))
         foreach (var cellKv in cells)
         {
             var cellMesh = new ArrayMesh();
@@ -278,32 +377,11 @@ public static class MapLoader
                 // shader's TANGENT/BINORMAL inputs are always backed by real mesh data; on a non-deluxemapped map
                 // they go unused (use_deluxemap is off) for only a little load-time work. Vertex-lit surfaces carry
                 // a COLOR array instead (their modulation source); lightmapped surfaces carry UV2.
-                PackSurface(cellMesh, sb, lightmapped, withTangents: lightmapped, withColor: vertexLit);
+                // A legacy session's shaders read the vertex colour of every unlightmapped surface (rgbGen vertex
+                // lighting, alphaGen vertex, the terrain blend): DpSurfaceShader.
+                PackSurface(cellMesh, sb, lightmapped, withTangents: lightmapped, withColor: vertexLit || (assets.DarkPlacesRules && !lightmapped));
 
-                // One material per MERGED key, shared across every cell (same instance → shared GPU state).
-                if (!materialCache.TryGetValue(kv.Key, out Material? mat))
-                {
-                    mat = kv.Key.LightmapIndex == AtlasLitKey
-                        ? ResolveAtlasSurfaceMaterial(bsp, assets, kv.Key.TextureIndex, atlas!)
-                        : ResolveSurfaceMaterial(bsp, assets, kv.Key, mapName, deluxe);
-                    materialCache[kv.Key] = mat;
-
-                    // Tally ONCE per unique material (the per-page split is gone, so this now counts the
-                    // user-meaningful number: distinct lightmapped/vertex-lit/plain material families).
-                    bool onLightmapShader = mat is ShaderMaterial sm && LightmapShader.IsLightmapShader(sm.Shader);
-                    if (vertexLit) nVtx++;
-                    else if (lightmapped) { if (onLightmapShader) nLit++; else nLitMissing++; }
-                    else nPlain++;
-                    if (onLightmapShader && mat is ShaderMaterial g &&
-                        g.GetShaderParameter(LightmapShader.UseGlowUniform).AsBool()) nGlow++;
-                    // _norm-mapped surfaces (per-pixel relief under the deluxe light). A regression that drops the
-                    // LightmapDiffuse.Normal thread or the companion lookup takes this to 0 on a normal-mapped map.
-                    if (onLightmapShader && mat is ShaderMaterial nmm &&
-                        nmm.GetShaderParameter(LightmapShader.UseNormalUniform).AsBool()) nNormal++;
-                    // Translucent (alpha-blended) lightmap surfaces — glass etc. (Q3 blendFunc blend). A regression
-                    // that re-opaques these (e.g. losing the LightmapDiffuse.Translucent thread) drops this to 0.
-                    if (mat is ShaderMaterial tr && tr.Shader == LightmapShader.TranslucentShader) nTrans++;
-                }
+                Material mat = MaterialFor(kv.Key);
                 cellMesh.SurfaceSetMaterial(surfaceIndex, mat); // facade never returns null (checkerboard fallback)
                 surfaceIndex++;
                 drawSurfaces++;
@@ -318,10 +396,23 @@ public static class MapLoader
             // (a player indoors keeps a sun shadow — consistent with the sun already lighting models indoors).
             var cellInstance = new MeshInstance3D
             {
-                Name = $"Geometry_{cellKv.Key.X}_{cellKv.Key.Y}_{cellKv.Key.Z}",
+                Name = cellKv.Key.Level == 0
+                    ? $"Geometry_{cellKv.Key.X}_{cellKv.Key.Y}_{cellKv.Key.Z}"
+                    : $"Geometry_L{cellKv.Key.Level}_{cellKv.Key.X}_{cellKv.Key.Y}_{cellKv.Key.Z}",
                 Mesh = cellMesh,
-                CastShadow = GeometryInstance3D.ShadowCastingSetting.Off,
+                // (F3-A) The world casts only when something is actually going to receive it. Off is still
+                // the default: making every world cell a shadow caster is the OTHER half of the dynamic-
+                // shadow cost (the first half is the six cube faces per light), and on 2026-08-02 this was
+                // measured as pure waste while nothing cast. r_shadow_world_casts 1 turns it back on for
+                // the people who enable r_shadow_realtime_dlight_shadows.
+                CastShadow = WorldCastsShadows() || VortexArena.Game.Client.ShadowSettings.WorldCasts
+                    ? GeometryInstance3D.ShadowCastingSetting.On
+                    : GeometryInstance3D.ShadowCastingSetting.Off,
             };
+            // The shadow settings switch the level's casting with the light shadows (ShadowSettings), and the
+            // model-shadow pass (r_shadows) leaves the level out of its shadow map by this layer.
+            VortexArena.Game.Client.ShadowSettings.RegisterWorldCell(cellInstance);
+            if (VortexArena.Game.Client.DisplayFramebuffer.Active) cellInstance.Layers = VortexArena.Game.Client.ShadowSettings.WorldCellLayer;
             root.AddChild(cellInstance);
             cellClusters.TryGetValue(cellKv.Key, out HashSet<int>? clusters);
             pvsCells.Add((cellInstance, clusters is { Count: > 0 } ? System.Linq.Enumerable.ToArray(clusters) : System.Array.Empty<int>()));
@@ -331,7 +422,7 @@ public static class MapLoader
         // (§12.8) PVS-driven cell visibility: the map's own precomputed vis hides cells behind walls — true
         // occlusion culling, conservative by construction (q3map2 vis is a superset of real visibility),
         // exactly the data DP culls with. Only wired when the map actually carries vis.
-        if (pvs.HasVis && pvsCells.Count > 0)
+        if (pvs.HasVis && pvsCells.Count > 0 && !PieceBuild)
             root.AddChild(new WorldPvsCuller(pvs, pvsCells));
 
         // (§12.8 A/B) Godot-native occlusion culling — orthogonal to the PVS culler, off by default
@@ -341,16 +432,63 @@ public static class MapLoader
 
         // Surface-material summary — guards the external-lightmap wiring (lightmapped=0 or a non-zero
         // lightmapMissing on a stock map means lightmaps stopped binding; see LoadLightmap / the map-name thread).
+        if (!PieceBuild)
         GD.Print($"[MapLoader] '{mapName}' materials: lightmapped={nLit} vertexLit={nVtx} plain={nPlain}" +
                  (nLitMissing > 0 ? $" lightmapMissing={nLitMissing}" : string.Empty) +
                  (nTrans > 0 ? $" translucent={nTrans}" : string.Empty) +
                  $" glow={nGlow} normalMapped={nNormal} (deluxe={deluxe}, internalPages={bsp.Lightmaps.Length}" +
-                 $", atlas={(atlas is not null ? $"{atlas.PageCount}p" : "none")}, cellSize={cellSize:0}, cells={cellCount}, surfaces={drawSurfaces})");
+                 $", atlas={(atlas is not null ? $"{atlas.PageCount}p" : "none")}, cellSize={cellSize:0}, cells={cellCount}, surfaces={drawSurfaces}, coalesced={coalesced} below {mergeBelow} tris)");
+
+        // One line when a texture the map references will not render — the port's answer to DP's per-texture
+        // `could not load texture` spam, which loses the count and says nothing about a shader whose stage
+        // image is missing. Silent on a clean map; `r_missingtextures` prints the detail.
+        if (!PieceBuild)
+            MissingTextures.LogLoadSummary(bsp, assets, mapName);
 
         // Build the warpzone/portal "window" meshes (no-op when the map has none).
-        BuildPortalSurfaces(root, bsp, assets, mapName, deluxe, portalFaces, decorFaces);
+        BuildPortalSurfaces(root, bsp, assets, mapName, deluxe, portalFaces, decorFaces, cameraFaces);
 
         return root;
+    }
+
+    /// <summary>Mesh for a scripted inline entity, in the BSP model's local coordinates.</summary>
+    internal static MeshInstance3D? BuildInlineMapModel(BspData bsp, AssetSystem assets, string mapName, int modelIndex)
+    {
+        BspModel model = bsp.Models[modelIndex];
+        var surfaces = new Dictionary<SurfaceKey, SurfaceBuilder>();
+        float tolerance = SubdivisionTolerance();
+        int end = System.Math.Min(bsp.Faces.Length, model.FirstFace + model.FaceCount);
+        for (int i = System.Math.Max(0, model.FirstFace); i < end; i++)
+        {
+            BspFace face = bsp.Faces[i];
+            if (ShouldSkip(bsp, assets, face.TextureIndex))
+                continue;
+            if (face.Type is BspFaceType.Flat or BspFaceType.Mesh && face.IndexCount > 0 && face.VertexCount > 0)
+                AppendPolygonFace(GetSurface(surfaces, face.TextureIndex, LightmapKeyForFace(bsp, assets, face)), bsp, face, i);
+            else if (face.Type == BspFaceType.Patch)
+            {
+                var tessellation = BezierPatch.Tessellate(face, bsp.Vertices, BezierPatch.SubdivisionsFor(face, bsp.Vertices, tolerance));
+                if (tessellation is not null)
+                    AppendTessellation(GetSurface(surfaces, face.TextureIndex, LightmapKeyForFace(bsp, assets, face)), tessellation, i);
+            }
+        }
+
+        bool deluxe = EffectiveDeluxemapped(bsp, assets, mapName);
+        var mesh = new ArrayMesh();
+        foreach (var (key, surface) in surfaces)
+        {
+            if (surface.Indices.Count == 0 || surface.Positions.Count == 0)
+                continue;
+            bool lightmapped = key.LightmapIndex >= 0;
+            PackSurface(mesh, surface, lightmapped, withTangents: lightmapped,
+                withColor: key.LightmapIndex == VertexLitKey || (assets.DarkPlacesRules && !lightmapped));
+            mesh.SurfaceSetMaterial(mesh.GetSurfaceCount() - 1, ResolveSurfaceMaterial(bsp, assets, key, mapName, deluxe));
+        }
+        return mesh.GetSurfaceCount() == 0 ? null : new MeshInstance3D
+        {
+            Mesh = mesh,
+            CastShadow = GeometryInstance3D.ShadowCastingSetting.Off,
+        };
     }
 
     // ---- Warpzone / portal surfaces (the see-through portal "window" meshes) ----------------------------------
@@ -372,7 +510,10 @@ public static class MapLoader
         if (def is not null)
             return def.Dp.Camera; // authoritative: dpcamera == a portal window; rims/backdrops stay normal faces
         string n = name.ToLowerInvariant();
-        return n.Contains("/portals/") || n.StartsWith("portals/", StringComparison.Ordinal)
+        // A single downloaded map can lack the shared pack containing dp_camera.
+        // Match only the window, never its coplanar edge art or backdrop.
+        return n.EndsWith("/effects_warpzone/wavy", StringComparison.Ordinal)
+            || n.Contains("/portals/") || n.StartsWith("portals/", StringComparison.Ordinal)
             || n.Contains("portals_") || n.Contains("mirror");
     }
 
@@ -397,19 +538,47 @@ public static class MapLoader
     /// live see-through render. They carry the existing dark-mirror placeholder material, so a map with no
     /// PortalRenderer (or an unmatched surface) renders EXACTLY as before — this only adds addressable meshes.
     /// </summary>
-    private static void BuildPortalSurfaces(Node3D root, BspData bsp, AssetSystem assets, string mapName, bool deluxe,
-        List<int> portalFaces, List<int> decorFaces)
+    private static Dictionary<int, int> CameraFaceOwners(BspData bsp, bool includeEmbeddedMonitors)
     {
-        if (portalFaces.Count == 0 && decorFaces.Count == 0)
+        var owners = new Dictionary<int, int>();
+        // The server may replace map entities independently. Keep the embedded camera surfaces
+        // addressable on remote clients even when their mounted .ent omits the camera class.
+        var entities = includeEmbeddedMonitors && bsp.EmbeddedEntities is { } embedded
+            ? bsp.Entities.Concat(embedded) : bsp.Entities;
+        foreach (var entity in entities)
+        {
+            if (!entity.TryGetValue("classname", out string? classname)
+                || classname is not ("func_camera" or "func_warpzone_camera")
+                || !entity.TryGetValue("model", out string? model) || !model.StartsWith('*')
+                || !int.TryParse(model.AsSpan(1), out int index) || index <= 0 || index >= bsp.Models.Length)
+                continue;
+
+            BspModel brush = bsp.Models[index];
+            for (int i = brush.FirstFace; i < brush.FirstFace + brush.FaceCount; i++)
+                owners[i] = index;
+        }
+        return owners;
+    }
+
+    private static void BuildPortalSurfaces(Node3D root, BspData bsp, AssetSystem assets, string mapName, bool deluxe,
+        List<int> portalFaces, List<int> decorFaces, Dictionary<int, List<int>> cameraFaces)
+    {
+        if (portalFaces.Count == 0 && decorFaces.Count == 0 && cameraFaces.Count == 0)
             return;
 
         var portalsRoot = new Node3D { Name = "Portals" };
         int built = BuildPortalGroup(portalsRoot, bsp, assets, mapName, deluxe, portalFaces, decor: false, 0);
         int decor = BuildPortalGroup(portalsRoot, bsp, assets, mapName, deluxe, decorFaces, decor: true, built);
-        if (built + decor > 0)
+        int cameras = 0;
+        foreach (var (model, faces) in cameraFaces)
+            cameras += BuildPortalGroup(portalsRoot, bsp, assets, mapName, deluxe, faces, decor: false,
+                built + cameras, cameraModel: model);
+        if (built + decor + cameras > 0)
             root.AddChild(portalsRoot);
-        GD.Print($"[MapLoader] '{mapName}' portal surfaces: {built} (from {portalFaces.Count} faces)"
-            + (decor > 0 ? $", pocket decor: {decor} (from {decorFaces.Count} faces)" : ""));
+        if (!PieceBuild)
+            GD.Print($"[MapLoader] '{mapName}' portal surfaces: {built} (from {portalFaces.Count} faces)"
+                + (decor > 0 ? $", pocket decor: {decor} (from {decorFaces.Count} faces)" : "")
+                + (cameras > 0 ? $", fixed camera surfaces: {cameras}" : ""));
     }
 
     /// <summary>One coplanar-grouped build pass for <see cref="BuildPortalSurfaces"/>: window faces get the
@@ -417,7 +586,7 @@ public static class MapLoader
     /// faces (backdrop/rims) get <c>wz_decor</c> and keep their authored material — PortalRenderer only moves
     /// them onto the portal-excluded render layer. Returns the number of nodes built.</summary>
     private static int BuildPortalGroup(Node3D portalsRoot, BspData bsp, AssetSystem assets, string mapName,
-        bool deluxe, List<int> faces, bool decor, int nameBase)
+        bool deluxe, List<int> faces, bool decor, int nameBase, int cameraModel = 0)
     {
         if (faces.Count == 0)
             return 0;
@@ -425,17 +594,27 @@ public static class MapLoader
         // Coplanar grouping: quantize each face's plane (Quake normal direction + plane distance) so the (often
         // several) faces of one warpzone surface collapse into a single window mesh. Decor also groups by texture
         // (a rim and a backdrop must not merge even if somehow coplanar).
-        var groupFaces = new Dictionary<(long, long, long, long, int), List<int>>();
-        var groupPlane = new Dictionary<(long, long, long, long, int), (NVec3 NSum, NVec3 OSum, int N, int Lm)>();
+        // Two moving windows can be coplanar at load and separate later. Keep each
+        // inline model's mesh independent and retain its identity for late joins.
+        var groupFaces = new Dictionary<(long, long, long, long, int, int Brush), List<int>>();
+        var groupPlane = new Dictionary<(long, long, long, long, int, int), (NVec3 NSum, NVec3 OSum, int N, int Lm)>();
         foreach (int fi in faces)
         {
             BspFace face = bsp.Faces[fi];
             FacePlaneQuake(bsp, face, out NVec3 nq, out NVec3 oq);
             NVec3 nn = nq.LengthSquared() > 1e-9f ? NVec3.Normalize(nq) : new NVec3(0f, 0f, 1f);
+            int brush = 0;
+            for (int m = 1; m < bsp.Models.Length; m++)
+            {
+                var model = bsp.Models[m];
+                if (fi < model.FirstFace || fi >= model.FirstFace + model.FaceCount) continue;
+                brush = m;
+                break;
+            }
             var key = (
                 (long)MathF.Round(nn.X * 32f), (long)MathF.Round(nn.Y * 32f), (long)MathF.Round(nn.Z * 32f),
                 (long)MathF.Round(NVec3.Dot(oq, nn) / 8f), // 8-unit plane-distance buckets
-                decor ? face.TextureIndex : 0);
+                decor ? face.TextureIndex : 0, brush);
             if (!groupFaces.TryGetValue(key, out List<int>? list))
             {
                 list = new List<int>();
@@ -448,7 +627,7 @@ public static class MapLoader
         }
 
         int built = 0;
-        foreach (KeyValuePair<(long, long, long, long, int), List<int>> kv in groupFaces)
+        foreach (var kv in groupFaces)
         {
             var sb = new SurfaceBuilder();
             int tex = bsp.Faces[kv.Value[0]].TextureIndex;
@@ -497,7 +676,36 @@ public static class MapLoader
                 // WarpzoneManager zones (also Quake). NOT Coords-converted — the renderer reads them back as Quake.
                 mi.SetMeta("wz_origin", new Vector3(planeO.X, planeO.Y, planeO.Z));
                 mi.SetMeta("wz_normal", new Vector3(planeN.X, planeN.Y, planeN.Z));
+                // The camera override replaces the whole material. Carry the authored
+                // refraction stage over to it, leaving plain monitors untouched.
+                if (cameraModel == 0 && assets.GetShader(bsp.Textures[tex].ShaderName) is { Dp.Refract: { } refract } def)
+                {
+                    foreach (var stage in def.Stages)
+                    {
+                        if (stage.IsLightmap || string.IsNullOrEmpty(stage.MapTexture)) continue;
+                        var normal = assets.LoadTexture(AssetPaths.StripImageExtension(stage.MapTexture) + "_norm");
+                        // Generic linked windows (Glowplant) have only a transparent
+                        // stage. Use the shared warpzone waves when no normal was authored.
+                        Vector2 scroll = Vector2.Zero;
+                        if (normal is null)
+                        {
+                            normal = assets.LoadTexture("textures/effects_warpzone/wavy_norm");
+                            if (normal is null) continue;
+                            scroll = new Vector2(0.06f, 0.06f);
+                        }
+                        foreach (var mod in stage.TcMods)
+                            if (mod.Type == TcModType.Scroll) scroll += new Vector2(mod.P(0), mod.P(1));
+                        mi.SetMeta("wz_normal_map", normal);
+                        mi.SetMeta("wz_scroll", scroll);
+                        mi.SetMeta("wz_refract", refract.Factor);
+                        break;
+                    }
+                }
             }
+            if (cameraModel != 0)
+                mi.SetMeta("wz_camera_model", cameraModel);
+            else if (kv.Key.Brush > 0)
+                mi.SetMeta("wz_brush", "*" + kv.Key.Brush);
             portalsRoot.AddChild(mi);
             built++;
         }
@@ -659,6 +867,15 @@ public static class MapLoader
         arrays[(int)Mesh.ArrayType.Index] = sb.Indices.ToArray();
 
         mesh.AddSurfaceFromArrays(Mesh.PrimitiveType.Triangles, arrays);
+        // Keep `arrays` reachable until the engine has returned. The binding hands the engine the array's
+        // native handle WITHOUT taking a reference, then allocates its two default arguments (an empty
+        // blend-shape array and an empty LOD dictionary) before making the call. In optimised code `arrays`
+        // is already dead at that point, so a collection started by one of those allocations may finalize
+        // it — which frees the native array — while the engine is about to read it: the intermittent
+        // 'p_arrays.size() != ARRAY_MAX' at map load, after which the surface is missing and every later
+        // surface of that cell is drawn with its neighbour's material. (Never in a Debug build, where a
+        // local lives to the end of its method.)
+        GC.KeepAlive(arrays);
     }
 
     /// <summary>
@@ -745,6 +962,14 @@ public static class MapLoader
             // the per-vertex COLOR, unshaded (DP MODE_VERTEXCOLOR). No shader exists for this name — that is
             // what classified it vertex-lit — so the albedo is the texture of that name; a null albedo falls
             // back to white (pure vertex lighting, the same as a missing diffuse on the lightmap path).
+            if (assets.DarkPlacesRules)
+            {
+                // DarkPlaces adds the texture's _glow companion to a vertex-lit surface as to any other.
+                AssetSystem.LightmapDiffuse plain = assets.ResolveLightmapDiffuse(shaderName);
+                ShaderMaterial lit = LightmapShader.MakeMaterial(plain.Texture, null, glow: plain.Glow);
+                lit.SetShaderParameter(LightmapShader.UseVertexColorUniform, true);
+                return lit;
+            }
             return LightmapShader.MakeVertexLitMaterial(assets.LoadTexture(shaderName));
         }
 
@@ -758,6 +983,9 @@ public static class MapLoader
                 // (untextured). This also carries the diffuse stage's alpha-test cutoff (masked grates/foliage)
                 // and static tcMod scale (DP Q3TCMOD_SCALE). A pure-shader/$lightmap surface yields a null
                 // texture → the lightmap shader falls back to white (lighting only, no diffuse).
+                if (assets.DarkPlacesRules && assets.GetShader(shaderName) is { } def
+                    && DpSurfaceShader.CompileLightmapped(def, assets, lightmapTex) is { } faithful)
+                    return faithful;   // a blended, animated or terrain-blended lit surface, by DarkPlaces' rules
                 AssetSystem.LightmapDiffuse diffuse = assets.ResolveLightmapDiffuse(shaderName);
 
                 // Deluxemapped maps: bind the matching light-direction page so the lightmap shader applies
@@ -768,9 +996,10 @@ public static class MapLoader
                 // Built directly (not via the AssetSystem facade) so the deluxe page / UV scale / alpha cutoff
                 // / glow page / translucency reach the lightmap shader without widening the facade signature.
                 // A blendFunc-blend diffuse (glass) routes to the translucent variant so it renders see-through.
-                return LightmapShader.MakeMaterial(diffuse.Texture, lightmapTex, deluxemap: deluxeTex,
+                return WithDarkPlacesGloss(assets, shaderName, LightmapShader.MakeMaterial(diffuse.Texture, lightmapTex, deluxemap: deluxeTex,
                     albedoUvScale: diffuse.UvScale, alphaCutoff: diffuse.AlphaCutoff, glow: diffuse.Glow,
-                    translucent: diffuse.Translucent, normal: diffuse.Normal, gloss: diffuse.Gloss);
+                    translucent: diffuse.Translucent, normal: diffuse.Normal, gloss: diffuse.Gloss,
+                    reflectMask: diffuse.ReflectMask, reflectCube: diffuse.ReflectCube));
             }
             // No lightmap available — degrade to the plain material rather than dropping the surface.
         }
@@ -790,6 +1019,28 @@ public static class MapLoader
     /// paired light-direction pages into a SECOND atlas with the identical layout) and record each page's
     /// UV2 offset+scale. Returns null when no page loads (the caller then keeps today's degrade path).
     /// </summary>
+    /// <summary>
+    /// Main-thread only, and null by default (every build packs its own atlas; the native game never sets it).
+    /// While an owner has a list here, a build whose surfaces touch only pages that an atlas already in the
+    /// list holds draws from that atlas, and an atlas a build has to pack is added to the list. For a caller
+    /// that builds one map as many pieces - legacy compatibility mode builds the world and then each door and
+    /// platform as its own mesh, and every one of those packed and uploaded its own copy of the two or three
+    /// 2048 x 2048 pages it touches (25 to 110 ms and tens of megabytes of video memory a door). The entries
+    /// are opaque to the owner, which clears the list when the level is over.
+    /// </summary>
+    public static List<object>? SharedLightmapAtlases { get; set; }
+
+    /// <summary>
+    /// Main-thread only, and false by default (the native game never sets it). True while an owner builds one
+    /// PIECE of a map that it will move about as an entity (legacy compatibility mode's doors and platforms,
+    /// each built from a view of the level in which only that piece's faces have geometry): the work that
+    /// belongs to a level as a whole is left out - the occluder, the visibility clusters and their culler
+    /// (the owner removed both nodes again anyway), the audit of every texture the level names, and the
+    /// summary line. Measured on stormkeep, a door cost 12 to 53 ms with them and the shared atlas, most of it
+    /// the per-level work done again for every door.
+    /// </summary>
+    public static bool PieceBuild { get; set; }
+
     private static LightmapAtlas? BuildLightmapAtlas(BspData bsp, AssetSystem assets, string mapName,
         bool deluxe, IEnumerable<SurfaceKey> usedKeys)
     {
@@ -801,6 +1052,20 @@ public static class MapLoader
         if (pages.Count == 0)
             return null;
         pages.Sort();
+
+        if (SharedLightmapAtlases is { } shared)
+        {
+            foreach (object candidate in shared)
+            {
+                if (candidate is not LightmapAtlas held)
+                    continue;
+                bool covers = true;
+                foreach (int k in pages)
+                    if (!held.PageUv.ContainsKey(k)) { covers = false; break; }
+                if (covers)
+                    return held;
+            }
+        }
 
         // Load every page as a CPU Image (internal lump bytes or the external lm_NNNN file).
         var pageImages = new Dictionary<int, Image>();
@@ -865,6 +1130,7 @@ public static class MapLoader
         atlas.Lightmap = ImageTexture.CreateFromImage(atlasImg);
         if (deluxeImg is not null)
             atlas.Deluxe = ImageTexture.CreateFromImage(deluxeImg);
+        SharedLightmapAtlases?.Add(atlas);
         return atlas;
     }
 
@@ -1017,6 +1283,124 @@ public static class MapLoader
         return cells;
     }
 
+    /// <summary>How many grid cells on a side the coarsest coalesced cell spans: 2^<see cref="MaxCellLevel"/>.</summary>
+    private const int MaxCellLevel = 2;
+
+    /// <summary>
+    /// <c>r_world_cell_merge</c>: a surface with fewer triangles than this in its cell is drawn as part of a
+    /// coarser cell instead (0 = off: every material gets a surface in every grid cell it touches, the
+    /// behaviour before 2026-11-19). Read at map load, like the cell size.
+    /// </summary>
+    private static int ResolveCellMergeTriangles()
+    {
+        const int fallback = 96;
+        var cv = VortexArena.Game.Menu.MenuState.Cvars;
+        if (cv is null || string.IsNullOrWhiteSpace(cv.GetString("r_world_cell_merge")))
+            return fallback;
+        return (int)Math.Clamp(cv.GetFloat("r_world_cell_merge"), 0f, 100000f);
+    }
+
+    /// <summary>True for a world material whose pixels the depth buffer puts in order, so that it does not
+    /// matter which object they are drawn as part of: the opaque and alpha-tested lightmap shaders and an
+    /// opaque or alpha-scissored standard material. Everything else - blended, additive, a DarkPlaces-rule
+    /// surface shader - is drawn back to front by the centre of its object, and stays in its grid cell.</summary>
+    private static bool DepthOrdered(Material material) => material switch
+    {
+        ShaderMaterial sm => LightmapShader.IsLightmapShader(sm.Shader) && !LightmapShader.IsTranslucentShader(sm.Shader),
+        BaseMaterial3D bm => bm.Transparency is BaseMaterial3D.TransparencyEnum.Disabled or BaseMaterial3D.TransparencyEnum.AlphaScissor
+                             && bm.BlendMode == BaseMaterial3D.BlendModeEnum.Mix && !bm.NoDepthTest,
+        _ => false,
+    };
+
+    /// <summary>
+    /// (perf 2026-11-19) Moves the small surfaces of the grid up into coarser cells, and returns how many it
+    /// moved.
+    ///
+    /// <para>Why. The render thread's time on a map goes with the number of surfaces it has to draw, not with
+    /// the number of triangles in them: each surface is a material bind and a draw call, about two
+    /// microseconds, and a triangle is nothing. The grid cuts EVERY material at every cell border, so a
+    /// trim texture that crosses four cells with six triangles in each is four draw calls for twenty-four
+    /// triangles. Measured on catharsis: 1,093 surfaces for 119,512 triangles, half of them under a hundred
+    /// triangles. A coarser grid fixes that (2048 qu: 623 surfaces, 6% faster frames on average over eight
+    /// views of four maps) but gives up culling for the big surfaces too, which is where culling pays.</para>
+    ///
+    /// <para>What. A (cell, material) bucket with fewer than <paramref name="minTriangles"/> triangles is
+    /// merged into the same material's bucket in the cell of twice the size that contains it, and what
+    /// collects there is tested again against the next size up, to <see cref="MaxCellLevel"/>. Big surfaces
+    /// stay exactly where they were. Only materials <paramref name="depthOrdered"/> accepts are moved: a
+    /// blended surface is sorted by its object's centre, and merging panes of glass across a room would
+    /// change which is drawn first.</para>
+    ///
+    /// <para>Visibility stays conservative. A coarse cell is shown whenever ANY cell that gave it a surface
+    /// would have been shown: it takes the union of their cluster sets, and has no set at all (always shown)
+    /// if one of them had none. So nothing is ever hidden that was drawn before.</para>
+    /// </summary>
+    private static int CoalesceSmallSurfaces(
+        Dictionary<CellKey, Dictionary<SurfaceKey, SurfaceBuilder>> cells,
+        Dictionary<CellKey, HashSet<int>> cellClusters, int minTriangles, Func<SurfaceKey, bool> depthOrdered)
+    {
+        int moved = 0;
+        var alwaysShown = new HashSet<CellKey>();   // coarse cells that inherited "no cluster set"
+        var movable = new Dictionary<SurfaceKey, bool>();
+        for (int level = 0; level < MaxCellLevel; level++)
+        {
+            var donors = new List<(CellKey Cell, SurfaceKey Key)>();
+            foreach (var cellKv in cells)
+            {
+                if (cellKv.Key.Level != level)
+                    continue;
+                foreach (var kv in cellKv.Value)
+                {
+                    if (kv.Value.Indices.Count >= minTriangles * 3 || kv.Value.Indices.Count == 0)
+                        continue;
+                    if (!movable.TryGetValue(kv.Key, out bool ok))
+                        movable[kv.Key] = ok = depthOrdered(kv.Key);
+                    if (ok)
+                        donors.Add((cellKv.Key, kv.Key));
+                }
+            }
+            foreach ((CellKey cell, SurfaceKey key) in donors)
+            {
+                // ">> 1" and not "/ 2": cell coordinates are negative on half of every map.
+                var parent = new CellKey(cell.X >> 1, cell.Y >> 1, cell.Z >> 1, level + 1);
+                Dictionary<SurfaceKey, SurfaceBuilder> from = cells[cell];
+                SurfaceBuilder src = from[key];
+                if (!cells.TryGetValue(parent, out Dictionary<SurfaceKey, SurfaceBuilder>? into))
+                    cells[parent] = into = new Dictionary<SurfaceKey, SurfaceBuilder>();
+                if (!into.TryGetValue(key, out SurfaceBuilder? dst))
+                    into[key] = dst = new SurfaceBuilder();
+
+                int vertexBase = dst.Positions.Count;
+                dst.Positions.AddRange(src.Positions);
+                dst.Normals.AddRange(src.Normals);
+                dst.Uvs.AddRange(src.Uvs);
+                dst.Uv2.AddRange(src.Uv2);
+                dst.Colors.AddRange(src.Colors);
+                foreach (int index in src.Indices)
+                    dst.Indices.Add(vertexBase + index);
+
+                // The donor cell's whole cluster set, not just this surface's: that is what decided whether
+                // the surface was drawn until now.
+                if (alwaysShown.Contains(cell) || !cellClusters.TryGetValue(cell, out HashSet<int>? donorSet) || donorSet.Count == 0)
+                    alwaysShown.Add(parent);
+                else
+                {
+                    if (!cellClusters.TryGetValue(parent, out HashSet<int>? parentSet))
+                        cellClusters[parent] = parentSet = new HashSet<int>();
+                    parentSet.UnionWith(donorSet);
+                }
+
+                from.Remove(key);
+                if (from.Count == 0)
+                    cells.Remove(cell);
+                moved++;
+            }
+        }
+        foreach (CellKey cell in alwaysShown)
+            cellClusters.Remove(cell);
+        return moved;
+    }
+
     /// <summary>Copy one vertex from a source bucket into a cell's target builder (memoized per
     /// (cell, source index)), remapping UV2 into atlas space on the way.</summary>
     private static int CopyVertex(SurfaceBuilder src, SurfaceBuilder dst, int index, CellKey cell,
@@ -1039,6 +1423,18 @@ public static class MapLoader
         return n;
     }
 
+    /// <summary>A legacy session's gloss takes the shader's dpglossexponentmod and dpglossintensitymod, as
+    /// DarkPlaces does (LightmapShader "dp_exact"); the native highlight is its own and is left alone.</summary>
+    private static ShaderMaterial WithDarkPlacesGloss(AssetSystem assets, string shaderName, ShaderMaterial material)
+    {
+        if (assets.GetShader(shaderName) is not { } def) return material;
+        if (def.PolygonOffset) LightmapShader.ApplyPolygonOffset(material);
+        if (!assets.DarkPlacesRules) return material;
+        if (def.Dp.GlossExponentMod is { } exponent) material.SetShaderParameter(LightmapShader.DpGlossExponentModUniform, exponent);
+        if (def.Dp.GlossIntensityMod is { } intensity) material.SetShaderParameter(LightmapShader.DpGlossIntensityModUniform, intensity);
+        return material;
+    }
+
     /// <summary>The shared material for an atlas-merged lightmapped surface family (one per texture): the
     /// regular lightmap-shader build, but bound to the ATLAS textures instead of a single page.</summary>
     private static Material ResolveAtlasSurfaceMaterial(BspData bsp, AssetSystem assets, int textureIndex,
@@ -1047,10 +1443,14 @@ public static class MapLoader
         string shaderName = (textureIndex >= 0 && textureIndex < bsp.Textures.Length)
             ? bsp.Textures[textureIndex].ShaderName
             : string.Empty;
+        if (assets.DarkPlacesRules && assets.GetShader(shaderName) is { } def
+            && DpSurfaceShader.CompileLightmapped(def, assets, atlas.Lightmap) is { } faithful)
+            return faithful;   // a blended, animated or terrain-blended lit surface, by DarkPlaces' rules
         AssetSystem.LightmapDiffuse diffuse = assets.ResolveLightmapDiffuse(shaderName);
-        return LightmapShader.MakeMaterial(diffuse.Texture, atlas.Lightmap, deluxemap: atlas.Deluxe,
+        return WithDarkPlacesGloss(assets, shaderName, LightmapShader.MakeMaterial(diffuse.Texture, atlas.Lightmap, deluxemap: atlas.Deluxe,
             albedoUvScale: diffuse.UvScale, alphaCutoff: diffuse.AlphaCutoff, glow: diffuse.Glow,
-            translucent: diffuse.Translucent, normal: diffuse.Normal, gloss: diffuse.Gloss);
+            translucent: diffuse.Translucent, normal: diffuse.Normal, gloss: diffuse.Gloss,
+                    reflectMask: diffuse.ReflectMask, reflectCube: diffuse.ReflectCube));
     }
 
     /// <summary>
@@ -1168,6 +1568,31 @@ public static class MapLoader
 
     // Same idea for the de-interleaved deluxe (light-direction) pages on a deluxemapped map.
     private static readonly Dictionary<(BspData, int), Texture2D?> _deluxemapCache = new();
+
+    /// <summary>
+    /// Forgets the lightmap and deluxe pages uploaded for <paramref name="bsp"/> and gives up this cache's
+    /// hold on them and on the parsed map itself. For an owner whose level is over (a legacy session leaving
+    /// its level): both caches are keyed by the map object and are otherwise kept for the life of the
+    /// process. Nothing is destroyed here: a page still bound to a material lives until that material is
+    /// freed, and the rest goes when the collector finds it unreferenced. Returns how many pages were let go. The native game does not call this; its map lifetime is unchanged.
+    /// </summary>
+    public static int ReleaseLightmaps(BspData bsp)
+    {
+        int released = 0;
+        foreach (Dictionary<(BspData, int), Texture2D?> cache in new[] { _lightmapCache, _deluxemapCache })
+        {
+            List<(BspData, int)>? keys = null;
+            foreach (KeyValuePair<(BspData, int), Texture2D?> entry in cache)
+            {
+                if (!ReferenceEquals(entry.Key.Item1, bsp)) continue;
+                (keys ??= new List<(BspData, int)>()).Add(entry.Key);
+                released++;
+            }
+            if (keys is not null)
+                foreach ((BspData, int) key in keys) cache.Remove(key);
+        }
+        return released;
+    }
 
     /// <summary>
     /// The effective "is this map deluxemapped" decision, refined for external-lightmap maps that
@@ -1327,6 +1752,11 @@ public static class MapLoader
             SurfaceFlags.SurfaceInfo info = assets.GetSurfaceInfo(bsp.Textures[face.TextureIndex].ShaderName);
             if (info.NoLightmap)
                 return -1;
+            // A legacy session: a shader DarkPlaces draws full-bright (no stage asks for light, or a blend it
+            // cannot light) ignores the page its faces were given (MATERIALFLAG_FULLBRIGHT, MODE_FLATCOLOR).
+            if (assets.DarkPlacesRules && assets.GetShader(bsp.Textures[face.TextureIndex].ShaderName) is { } def
+                && VortexArena.Formats.Materials.DpMaterialRules.Plan(def).FullBright)
+                return -1;
         }
         return bsp.RealLightmapIndex(face.LightmapIndex);
     }
@@ -1426,7 +1856,8 @@ public static class MapLoader
                 continue;
             if (ShouldSkipCollision(bsp, face.TextureIndex))
                 continue;
-            BezierPatch.Tessellation? tess = BezierPatch.Tessellate(face, bsp.Vertices);
+            BezierPatch.Tessellation? tess = BezierPatch.Tessellate(face, bsp.Vertices,
+                BezierPatch.SubdivisionsFor(face, bsp.Vertices, SubdivisionTolerance()));
             if (tess is null)
                 continue;
             for (int i = 0; i < tess.Indices.Count; i++)
@@ -1547,7 +1978,8 @@ public static class MapLoader
             if (ws.TryGetValue("message", out string? m) && m is not null)
                 message = m;
 
-            sky = FirstNonEmpty(ws, "sky", "_skybox", "skyname", "skybox");
+            // One key list, shared with the skybox loader and the missing-texture audit (SkyboxPaths).
+            sky = SkyboxPaths.WorldspawnSky(bsp);
 
             if (ws.TryGetValue("gravity", out string? g) && g is not null)
             {
@@ -1601,16 +2033,41 @@ public static class MapLoader
         if (bsp is null)
             return;
         Worldspawn ws = BuildWorldspawn(bsp);
-        if (!ws.HasFog || ws.FogDensity <= 0f || ws.FogAlpha <= 0f)
+        if (ws.HasFog)
+            ApplyFogDepth(env, ws.FogDensity, ws.FogColor, ws.FogAlpha, ws.FogStart, ws.FogEnd);
+    }
+
+    public static void ApplyMapFog(Godot.Environment env, VortexArena.Common.Menu.MapFogSettings fog)
+    {
+        env.FogEnabled = false;
+        ApplyFogDepth(env, fog.Density, new Color(fog.Colour.X, fog.Colour.Y, fog.Colour.Z),
+            fog.Alpha, fog.Start, fog.End);
+    }
+
+    public static void ApplyMountedMapFog(Godot.Environment env, BspData bsp, string? authoredFog)
+    {
+        string? worldspawnFog = null;
+        if (bsp.Entities.Count != 0)
+            FindWorldspawn(bsp).TryGetValue("fog", out worldspawnFog);
+        if (VortexArena.Common.Menu.MapFogSettings.TryParse(authoredFog, out var fog)
+            || VortexArena.Common.Menu.MapFogSettings.TryParse(worldspawnFog, out fog))
+            ApplyMapFog(env, fog);
+        else
+            env.FogEnabled = false;
+    }
+
+    private static void ApplyFogDepth(Godot.Environment env, float density, Color colour, float alpha, float start, float end)
+    {
+        if (density <= 0f || alpha <= 0f)
             return;
 
         // DP fogrange (gl_rmain.c R_UpdateFog, linear mode): the distance at which fog saturates and is held.
-        float fogrange = Mathf.Clamp(2048f / ws.FogDensity + ws.FogStart, ws.FogStart, ws.FogEnd);
+        float fogrange = Mathf.Clamp(2048f / density + start, start, end);
         // DP visibility at fogrange: exp(-density * 0.004 * (fogrange - start)); the max fog opacity is then
         // (1 - vis) * fog_alpha (R_BuildFogTexture). This is the haze DP actually shows — typically subtle.
-        float buildup = Mathf.Max(1f, fogrange - ws.FogStart);
-        float maxVis = Mathf.Exp(-ws.FogDensity * 0.004f * buildup);
-        float maxFog = (1f - maxVis) * Mathf.Clamp(ws.FogAlpha, 0f, 1f);
+        float buildup = Mathf.Max(1f, fogrange - start);
+        float maxVis = Mathf.Exp(-density * 0.004f * buildup);
+        float maxFog = (1f - maxVis) * Mathf.Clamp(alpha, 0f, 1f);
         if (maxFog < 0.002f || fogrange <= 0f)
             return;   // negligible fog — leave it off rather than add an invisible cost.
 
@@ -1619,13 +2076,13 @@ public static class MapLoader
         float godotDensity = -Mathf.Log(1f - Mathf.Min(maxFog, 0.98f)) / fogrange;
 
         env.FogEnabled = true;
-        env.FogLightColor = ws.FogColor;
+        env.FogLightColor = colour;
         env.FogDensity = godotDensity;
         // Don't fully drown the skybox in fog — DP fogs the sky only partially; keep the horizon readable.
         env.FogSkyAffect = 0.5f;
-        GD.Print($"[MapLoader] fog: density {ws.FogDensity:0.####} alpha {ws.FogAlpha:0.##} start {ws.FogStart:0} " +
+        GD.Print($"[MapLoader] fog: density {density:0.####} alpha {alpha:0.##} start {start:0} " +
                  $"-> maxFog {maxFog:0.00} @ {fogrange:0}u, godotDensity {godotDensity:0.000000} " +
-                 $"color ({ws.FogColor.R:0.00} {ws.FogColor.G:0.00} {ws.FogColor.B:0.00})");
+                 $"color ({colour.R:0.00} {colour.G:0.00} {colour.B:0.00})");
     }
 
     /// <summary>Find the worldspawn entity (by classname; falls back to the first entity, Quake convention).</summary>
@@ -1637,16 +2094,6 @@ public static class MapLoader
                 return ent;
         }
         return bsp.Entities[0];
-    }
-
-    private static string FirstNonEmpty(IReadOnlyDictionary<string, string> dict, params string[] keys)
-    {
-        foreach (string k in keys)
-        {
-            if (dict.TryGetValue(k, out string? v) && !string.IsNullOrWhiteSpace(v))
-                return v;
-        }
-        return string.Empty;
     }
 
     // -------------------------------------------------------------------------------------------------

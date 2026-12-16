@@ -23,8 +23,11 @@ namespace VortexArena.Game.Net;
 public sealed class EntityMovementStep : IMovementStep
 {
     private readonly Entity _carrier;
+    public WarpzoneManager? MapWarpzones { get; set; }
 
     public EntityMovementStep(Entity carrier) => _carrier = carrier;
+
+    public void SetViewLocation(ViewLocationState? region) => _carrier.PredictedViewLocation = region;
 
     /// <summary>PRE-MATCH FREEZE mirror (set by the host each frame, like the carrier's DeadState). While true the
     /// predictor runs NO movement step — gravity, wishmove, jump, jumppad/teleport are all skipped — so the predicted
@@ -45,9 +48,7 @@ public sealed class EntityMovementStep : IMovementStep
         // local player crosses a teleporter — which is when NetGame snaps the view (one-shot, replay-safe).
         _carrier.FixAngle = false;
 
-        // Key the predictors' one-shot pulses by this command's sequence (see TriggerTouch.PredictionSeq): a
-        // reconcile REPLAY re-runs the same seq, so a seq-keyed pulse fires exactly once per real crossing.
-        VortexArena.Engine.Simulation.TriggerTouch.PredictionSeq = cmd.Seq;
+        _carrier.WarpFrame = state.WarpFrame;
 
         // build the per-tick movement input from the command (the same conversion the server applies).
         InputButtons b = cmd.TypedButtons;
@@ -58,7 +59,7 @@ public sealed class EntityMovementStep : IMovementStep
         // keep this identical to ServerNet.ToMovementInput so predictor and converter stay in lockstep.
         var input = new MovementInput
         {
-            ViewAngles = cmd.ViewAngles,
+            ViewAngles = state.WarpFrame.ToRoom(cmd.ViewAngles),
             MoveValues = WishMoveScaling.Scale(cmd.Forward, cmd.Side, cmd.Up),
             FrameTime = cmd.DeltaTime > 0f ? cmd.DeltaTime : VortexArena.Engine.Simulation.SimulationLoop.TicRate,
             ButtonJump = (b & InputButtons.Jump) != 0,
@@ -85,15 +86,12 @@ public sealed class EntityMovementStep : IMovementStep
             return;
         }
 
-        // run one authoritative movement tick (gravity + friction/accel + slide/step collision).
-        Movement.Move(_carrier, input);
-
-        // Mirror the server (GameWorld: `p.Angles = input.ViewAngles`): the carrier's .Angles MUST carry the
-        // live view angles. The warpzone/teleport predictors below rotate the EXIT facing via
-        // TransformAngles(carrier.Angles); without this the carrier kept a stale/zero angle, so a warpzone snapped
-        // the view to a FIXED wrong facing (the reported "comes out at the wrong angle") instead of the player's
-        // actual view rotated into the exit plane. (Movement.Move already set .ViewAngles, not .Angles.)
+        // Seed the angles before movement so view-location yaw and trigger rotations apply in order.
         _carrier.Angles = input.ViewAngles;
+        Movement.Move(_carrier, input);
+        (MapWarpzones ?? WarpzoneTrace.AmbientManager)?.MovePlayer(_carrier, state.Origin,
+            predicted: true, VortexArena.Common.Services.Api.Services?.Trace);
+        state.WarpFrame = _carrier.WarpFrame;
 
         // Client-side jump-pad prediction (CSQC trigger_push): after the move, apply the launch of any jump-pad
         // the carrier now overlaps — exactly as the server does in its post-move TouchAreaGrid pass
@@ -108,15 +106,6 @@ public sealed class EntityMovementStep : IMovementStep
         // origin error and hard-snap). It also stamps the carrier's .fixangle so the host can snap the local view
         // to the exit facing this tick. Predicted mode = no sound/telefrag/targets (server-authoritative).
         VortexArena.Engine.Simulation.TriggerTouch.PredictTeleportsAmbient(_carrier);
-
-        // Client-side warpzone prediction (CSQC WarpZone_FixPMove): warp the carrier through any linked
-        // trigger_warpzone it now overlaps — origin/velocity/angles rotated by the seam transform — IN LOCKSTEP
-        // with the server's post-move WarpZone_Touch, so a seamless-portal crossing doesn't rubber-band the camera
-        // (the reconcile would otherwise measure a warp-sized origin error and hard-snap). Like the teleporter
-        // predictor it stamps the carrier's .fixangle so the host snaps the local view to the rotated exit facing
-        // this tick. Gate matches the authoritative WarpzoneManager.Teleport plane-side test exactly; predicted
-        // mode = no SUB_UseTargets/projectile/stuck-recovery side effects (server-authoritative).
-        VortexArena.Engine.Simulation.TriggerTouch.PredictWarpzonesAmbient(_carrier);
 
         // read the result back into the predicted state.
         state.Origin = _carrier.Origin;

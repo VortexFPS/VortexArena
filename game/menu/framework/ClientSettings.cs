@@ -2,6 +2,7 @@ using Godot;
 using VortexArena.Common.Services;
 using VortexArena.Engine.Particles;
 using VortexArena.Engine.Simulation;
+using VortexArena.Formats.Vfs;
 
 namespace VortexArena.Game.Menu;
 
@@ -39,7 +40,131 @@ public static class ClientSettings
         RegisterTintDefaults(MenuState.Cvars);
         RegisterStairSmoothDefaults(MenuState.Cvars);
         RegisterEngineClientDefaults(MenuState.Cvars);
+        MenuState.Cvars.Register("cl_spawn_near_teammate", "1", CvarFlags.Save,
+            "Toggle relocation near teammates when the server uses per-client spawn preferences.");
         RegisterParticleDefaults(MenuState.Cvars);
+        Client.AdaptiveQuality.RegisterDefaults(MenuState.Cvars);
+        ApplyTextureCompression();
+    }
+
+    /// <summary>
+    /// Mirror <c>gl_texturecompression</c> and its eleven per-category gates into
+    /// <see cref="Loaders.AssetSystem"/> and keep them in step. The texture path reads those plain fields
+    /// rather than the cvar store because it runs on the asset-streamer's worker threads, where a concurrent
+    /// console write to the store would be a data race.
+    ///
+    /// <para>The <c>Changed</c> hook matches on the <c>gl_texturecompression</c> PREFIX, so the master and all
+    /// eleven categories are covered by one subscription and a category added to
+    /// <see cref="TextureCompressionCategories"/> is wired up automatically.</para>
+    ///
+    /// <para>Changing any of them mid-session only affects textures loaded AFTER the change — everything
+    /// already uploaded stays as it was, since the caches never re-upload. That is the same "applies on next
+    /// load" behaviour DP has, and why the Effects dialog groups it with the other restart-ish video settings.
+    /// Worth knowing that this bites harder here than in DP: with <c>cl_persist_asset_cache 1</c> the menu warm
+    /// has already loaded most of the stock asset set by the time a player reaches the Effects dialog, so
+    /// flipping the slider leaves that set at its original compression for the whole process lifetime.</para>
+    /// </summary>
+    private static void ApplyTextureCompression()
+    {
+        CvarService c = MenuState.Cvars;
+        PushTextureCompression(c);
+        c.Changed += name =>
+        {
+            if (name.StartsWith("gl_texturecompression", StringComparison.OrdinalIgnoreCase)
+                || name.Equals("gl_picmip", StringComparison.OrdinalIgnoreCase)
+                || name.StartsWith("r_texture_dds_", StringComparison.OrdinalIgnoreCase)
+                || name.StartsWith("r_texturecompression_", StringComparison.OrdinalIgnoreCase)
+                || name.StartsWith("r_streamer_", StringComparison.OrdinalIgnoreCase))
+                PushTextureCompression(c);
+        };
+    }
+
+    /// <summary>
+    /// DarkPlaces' per-category compression gates (<c>gl_textures.c:38-48</c>): cvar name, the bucket it
+    /// drives, and DP's REGISTERED default. Xonotic's own overrides are not duplicated here — they arrive the
+    /// normal way, from <c>xonotic-client.cfg:789-794</c> executing over these defaults, exactly as upstream
+    /// does it (that cfg turns <c>_sky</c> on and <c>_lightcubemaps</c> off, among others).
+    ///
+    /// <para>This table is the single place a category is declared: adding one means one row here plus one
+    /// <see cref="TexCategory"/> member, and registration, the mirror and the change hook
+    /// all follow. The previous shape — a hand-written static field plus its own <c>Changed</c> arm per
+    /// setting — is what let the Effects dialog's compression slider sit bound to a cvar that nothing read.</para>
+    /// </summary>
+    private static readonly (string Cvar, TexCategory Category, string DpDefault)[]
+        TextureCompressionCategories =
+    [
+        ("gl_texturecompression_color",           TexCategory.Color,           "1"),
+        ("gl_texturecompression_normal",          TexCategory.Normal,          "0"),
+        ("gl_texturecompression_gloss",           TexCategory.Gloss,           "1"),
+        ("gl_texturecompression_glow",            TexCategory.Glow,            "1"),
+        ("gl_texturecompression_2d",              TexCategory.TwoD,            "0"),
+        ("gl_texturecompression_q3bsplightmaps",  TexCategory.Q3BspLightmaps,  "0"),
+        ("gl_texturecompression_q3bspdeluxemaps", TexCategory.Q3BspDeluxemaps, "0"),
+        ("gl_texturecompression_sky",             TexCategory.Sky,             "0"),
+        ("gl_texturecompression_lightcubemaps",   TexCategory.LightCubemaps,   "1"),
+        ("gl_texturecompression_reflectmask",     TexCategory.ReflectMask,     "1"),
+        ("gl_texturecompression_sprites",         TexCategory.Sprites,         "1"),
+    ];
+
+    /// <summary>Register the eleven per-category gates with DP's defaults (idempotent, keeps any cfg value).</summary>
+    private static void RegisterTextureCompressionCategories(CvarService c)
+    {
+        foreach ((string cvar, _, string def) in TextureCompressionCategories)
+            c.Register(cvar, def, CvarFlags.Save);   // DP registers all twelve CF_ARCHIVE
+    }
+
+    /// <summary>
+    /// Mirror the master plus the eleven category gates into <see cref="Loaders.AssetSystem"/>'s plain static
+    /// fields. Recomputes the whole mask on any change rather than patching one bit, so the field a worker
+    /// reads is always a complete, self-consistent set.
+    /// </summary>
+    /// <summary>A 0/1 cvar where UNSET means ON (the DP "engine cvar the cfg tree never sets" pattern).</summary>
+    private static bool CvarOn(CvarService c, string name)
+    {
+        string s = c.GetString(name);
+        return string.IsNullOrWhiteSpace(s) || c.GetFloat(name) != 0f;
+    }
+
+    private static void PushTextureCompression(CvarService c)
+    {
+        Loaders.AssetSystem.TextureCompression = (int)c.GetFloat("gl_texturecompression");
+        // (F9 wiring) gl_picmip rides the same push: clamp the menu's joke/offset values (1337 = Xonotic's
+        // "Lowest"; negatives meant upscale offsets in Base) into an honest 0..4 halving count.
+        Loaders.AssetSystem.Picmip = Math.Clamp((int)c.GetFloat("gl_picmip"), 0, 4);
+        // (C1) The DDS cache, DarkPlaces' own answer to encode cost. r_texture_dds_load prefers a
+        // pre-compressed dds/<name>.dds over the original (Xonotic SHIPS 3,207 of them); r_texture_dds_save
+        // banks anything we did have to encode so the next launch reads blocks instead. DP defaults both to
+        // 0 because its GL driver compressed for free during upload - Vulkan removed that path, so here the
+        // cache is the difference between a 15 s and a 118 s load and both default ON.
+        Formats.Vfs.VirtualFileSystem.PreferDds = CvarOn(c, "r_texture_dds_load");
+        // (P7) Our own cache lives in a directory named for the mode that produced it, so switching
+        // gl_texturecompression actually changes what gets loaded instead of silently reusing the other
+        // mode's blocks. Empty when compression is off - there is nothing of ours to prefer, and the game's
+        // shipped dds/ tree is still used either way.
+        int texMode = Loaders.AssetSystem.TextureCompression;
+        Formats.Vfs.VirtualFileSystem.DdsCacheDir = texMode > 0 ? $"dds{texMode}" : string.Empty;
+        Loaders.AssetSystem.DdsSave = CvarOn(c, "r_texture_dds_save");
+        Loaders.AssetSystem.DdsDebug = c.GetFloat("r_texture_dds_debug") != 0f;
+        // (C2) How much of the machine encoding may take. Same 0..1 contract as the editor bake's CPU
+        // budget; unset keeps 0.75. Caps the S3TC path (a CPU codec on our own streamer threads); BC7 is
+        // serialised inside Godot's Betsy compressor and is beyond this knob either way.
+        string budget = c.GetString("r_texturecompression_cpubudget");
+        Loaders.AssetSystem.CompressCpuBudget = string.IsNullOrWhiteSpace(budget)
+            ? 0.75f : c.GetFloat("r_texturecompression_cpubudget");
+        // Where the encode RUNS. 0 keeps it on the frame thread inside LoadTexture (where it has always been
+        // for a map load, which is why the CPU budget above could never bite - one thread cannot be capped);
+        // 1 moves it into the streamer's worker phase, where r_streamer_workers decides how wide it goes.
+        Loaders.AssetSystem.CompressOffThread = CvarOn(c, "r_texturecompression_offthread");
+        // The lane those workers live on. 0 = auto (a quarter of the machine, 2..4).
+        Client.BackgroundAssetStreamer.SetWorkerCount((int)c.GetFloat("r_streamer_workers"));
+        // ...and whether the load feeds that lane at all. 0 = no pre-pass (the synchronous main-thread precache
+        // loops, as before); N = pre-pass on, holding at most N decoded images in the handoff.
+        Loaders.AssetSystem.PredecodeParkCap = Math.Max(0, (int)c.GetFloat("r_streamer_prepass"));
+        int mask = 0;
+        foreach ((string cvar, TexCategory category, _) in TextureCompressionCategories)
+            if (c.GetFloat(cvar) != 0f)
+                mask |= 1 << (int)category;
+        Loaders.AssetSystem.TextureCompressionCategories = mask;
     }
 
     /// <summary>
@@ -76,6 +201,40 @@ public static class ClientSettings
         c.Register("cl_showfps", "0", save);
         c.Register("cl_showping", "0", save);
         c.Register("cl_showposition", "0", save);
+
+        // ---- the drop-down console's look (DP cl_screen.c + console.c) ------------------------------------
+        // Xonotic's xonotic-client.cfg assigns most of these, but bare (`scr_conalpha 1`), so with no content
+        // tree mounted — CI, a bare run — the console would render at every-cvar-is-zero: invisible text on an
+        // invisible background. These are DP's own registered defaults, so the console looks right either way,
+        // and the values the cfg tree sets still win (Register keeps an existing value). CvarFlags.Save on the
+        // ones DP declares CF_ARCHIVE.
+        c.Register("scr_conheight", "0.5", save,
+            "fraction of screen height occupied by console");
+        c.Register("scr_conalpha", "1", save,
+            "opacity of console background gfx/conback (when console isn't forced fullscreen)");
+        c.Register("scr_conalphafactor", "1", save,
+            "opacity of console background gfx/conback relative to scr_conalpha; when 0, gfx/conback is not drawn");
+        c.Register("scr_conalpha2factor", "0", save,
+            "opacity of console background gfx/conback2 relative to scr_conalpha; when 0, gfx/conback2 is not drawn");
+        c.Register("scr_conalpha3factor", "0", save,
+            "opacity of console background gfx/conback3 relative to scr_conalpha; when 0, gfx/conback3 is not drawn");
+        c.Register("scr_conbrightness", "1", save,
+            "brightness of console background (0 = black, 1 = image)");
+        c.Register("scr_conscroll_x", "0", save, "scroll speed of gfx/conback in x direction");
+        c.Register("scr_conscroll_y", "0", save, "scroll speed of gfx/conback in y direction");
+        c.Register("scr_conscroll2_x", "0", save, "scroll speed of gfx/conback2 in x direction");
+        c.Register("scr_conscroll2_y", "0", save, "scroll speed of gfx/conback2 in y direction");
+        c.Register("scr_conscroll3_x", "0", save, "scroll speed of gfx/conback3 in x direction");
+        c.Register("scr_conscroll3_y", "0", save, "scroll speed of gfx/conback3 in y direction");
+        c.Register("con_textsize", "8", save, "console text size in virtual 2D pixels");
+        c.Register("con_closeontoggleconsole", "1", save,
+            "allows toggleconsole binds to close the console as well; when set to 2, this even works when not " +
+            "at the start of the line in console input");
+        c.Register("condump_stripcolors", "0", save, "strip color codes from console dumps");
+        // The virtual 2D canvas DP measures con_textsize against (Xonotic ships 800x600). The console scales its
+        // font by viewportHeight / vid_conheight, so a 10px con_textsize reads the same at every resolution.
+        c.Register("vid_conwidth", "800", save, "virtual width of 2D graphics system");
+        c.Register("vid_conheight", "600", save, "virtual height of 2D graphics system");
         // PVS-cull escape hatch. WorldPvsCuller registers this in _Ready — which only runs inside a match — so a
         // menu-only session would leave it "allocated, default unknown"; register it eagerly at boot (idempotent
         // with WorldPvsCuller's own Register) so it's a declared cvar with a known default. The whole r_*/cl_*
@@ -91,10 +250,35 @@ public static class ClientSettings
         // client also skips drawing anything that slips through); margin = the half-extent of the bounds box.
         c.Register("r_pvs_cull_entities", "1");
         c.Register("r_pvs_cull_entities_margin", "64");
+        // (draws 2026-08-02) PVS-gate the map's ambient GpuParticles emitters and dynlights: previously every
+        // func_pointparticles/sparks emitter ran its GPU dispatch + draw every frame regardless of room, and a
+        // 2000qu dynlight two rooms away still entered the light cluster. ON by default (same contract as the
+        // world-cell cull these ride on); 0 restores always-on for A/B.
+        c.Register("r_pvs_cull_emitters", "1");
+        c.Register("r_pvs_cull_dynlights", "1");
+        // (draws 2026-08-02) The sun's shadow pass — output provably unconsumed by both world and model
+        // shaders, so OFF by default; kept as a cvar for A/B or a future shader that reads it.
+        c.Register("r_sun_shadow", "0");
+        // DarkPlaces' view far plane (gl_rmain.c): farclip = r_farclip_base + world radius * r_farclip_world * 2.
+        // Read when the camera is made and when a map binds (NetGame.ApplyFarClip). Not archived, as in DP.
+        c.Register("r_farclip_base", "65536");
+        c.Register("r_farclip_world", "2");
+        // (draws 2026-08-02) Portal render tuning: render every Nth frame (1 = every frame, DP-parity),
+        // inherit the main viewport's MSAA (1 = parity; 0 = portals render MSAA-off — cheaper, and removes
+        // an MSAA-keyed PSO family the warm pass would otherwise have to cover), and skip portals whose
+        // projected size is under N px (0 = off).
+        c.Register("cl_portal_render", "1");
+        c.Register("cl_portal_resolution", "1");
+        c.Register("cl_portal_update_interval", "1");
+        c.Register("cl_portal_msaa", "1");
+        c.Register("cl_portal_min_px", "0");
         // (§12.5) Adaptive world-mesh cell size — scales the spatial split to map size to bound draw calls.
         // adaptive 0 = fixed r_world_cell_size (1024 = today). div ~= cells along the longest axis; min/max clamp.
         c.Register("r_world_cell_adaptive", "0");
         c.Register("r_world_cell_size", "1024");
+        // (perf 2026-11-19) MapLoader.CoalesceSmallSurfaces. Applied at the next map load.
+        c.Register("r_world_cell_merge", "96", CvarFlags.None,
+            "a world surface with fewer triangles than this inside one world cell is drawn as part of a larger cell instead, saving its draw call; 0 gives every material a surface in every cell it touches (takes effect at the next map load)");
         c.Register("r_world_cell_div", "8");
         c.Register("r_world_cell_min", "256");
         c.Register("r_world_cell_max", "4096");
@@ -130,6 +314,15 @@ public static class ClientSettings
         c.Register("in_pitch_max", "90");
         // Server-browser auto-refresh pause toggle (DP default 0).
         c.Register("net_slist_pause", "0");
+        // The bookmarked servers, as a space-separated list of addresses / public-key fingerprints. A cvar in
+        // Base too (commands.cfg's addfav/delfav aliases append to and remove from exactly this one), which is
+        // why the browser keeps its favourites here rather than in a file of its own. Archived, so a bookmark
+        // survives a restart the same way every other menu preference does.
+        c.Register("net_slist_favorites", "", save);
+        // Listbox scroll easing (menu/item/listbox.qc AUTOCVARs — declared in QC, not in any shipped .cfg,
+        // so they have to be registered here for the port's SmoothScroll/MenuListBox to read them).
+        c.Register("menu_scroll_averaging_time", "0.16", save);
+        c.Register("menu_scroll_averaging_time_pressed", "0.06", save);
         // Local-player movement-prediction model (read live by NetGame). DEFAULT 1 = PATH A, the Base-faithful path:
         // predict the local player ONCE per RENDER frame at the real (clamped) frame dt — Xonotic Base's
         // Movetype_Physics_NoMatchTicrate — so the predicted origin lands at the exact render time and moves smoothly
@@ -151,7 +344,10 @@ public static class ClientSettings
         // (intermediate frames coalesce above ~cl_netfps×redundancy fps, exactly like Darkplaces); 1 = send every
         // predicted frame so the server replays the IDENTICAL command sequence and reconcile stays ~0 (more
         // bandwidth, ideal on a listen server). Read live by NetGame so it A/B-toggles in-session.
-        c.Register("cl_netfps", "72", save);
+        // Paired with the 64 Hz server tick (sys_ticrate 0.015625 in vortex-server.cfg) exactly the way
+        // Xonotic pairs cl_netfps 64 with its shipped 64 Hz tick ("should match or be a multiple of
+        // sys_ticrate", xonotic-client.cfg:779). DP's engine default is 72.
+        c.Register("cl_netfps", "64", save);
         c.Register("cl_movement_send_all", "0");
         // cl_netimmediatebuttons (DP-faithful, default ON): send a command IMMEDIATELY (bypassing the cl_netfps rate
         // gate) when it carries an impulse or a button-state change (fire/jump/crouch press/release), so above 72 fps
@@ -262,10 +458,30 @@ public static class ClientSettings
         // Warm the map-independent eager asset set (weapons, stock player models, combat sounds) into the shared
         // cache at GAME LOAD — in the background while the player sits at the menu — instead of at the first map
         // load (default ON). With cl_persist_asset_cache, this makes the first match's precache a cache hit so the
-        // map loads fast; the warm is fully budgeted (heavy IQM parse off-thread, small builds on a per-frame main
-        // budget) so the menu never hitches (Shell.StartMenuAssetWarm → MenuAssetWarmer). No effect when
-        // persistence is off (a per-match loader wouldn't see the warmed cache). `set cl_warm_at_boot 0` disables.
+        // map loads fast. The warm runs off the main thread wherever Godot allows it — model parse and texture
+        // decode go to the streamer's worker lane, and only the GPU upload lands on the main thread, one texture
+        // at a time under an enforced per-frame budget (Shell.StartMenuAssetWarm → MenuAssetWarmer). It is
+        // best-effort: whatever is still cold when a match starts is simply picked up by that match's own
+        // precache. No effect when persistence is off (a per-match loader wouldn't see the warmed cache).
+        // `set cl_warm_at_boot 0` disables it entirely.
         c.Register("cl_warm_at_boot", "1");
+        // GPU texture compression for images this port decodes itself (TGA/PNG/JPG, and any DDS we had to
+        // block-decode). 0 = None (default, current behaviour), 1 = "Fast" (S3TC: DXT1 for opaque, DXT5 with
+        // alpha — ~8×/~4× less VRAM), 2 = "Good" (BPTC/BC7 — same size as DXT5, better quality, much slower to
+        // compress). The Effects settings dialog has had this exact slider bound to this cvar name since it was
+        // ported, but NOTHING READ IT — the menu moved a value that reached no code. It is read by
+        // AssetSystem.MaybeCompress, mirrored into AssetSystem.TextureCompression by ApplyTextureCompression
+        // below (the texture path runs on worker threads, where reading the cvar store concurrently with a
+        // console write is not safe). Default stays 0: compression is lossy on top of already-lossy source art
+        // and costs real CPU per texture, so it is a trade the player opts into rather than a silent default.
+        // DDS files that ship already-compressed are passed through untouched either way.
+        c.Register("gl_texturecompression", "0", save);
+        // The eleven per-category gates DP registers alongside the master (gl_textures.c:38-48). The master
+        // still wins outright — its own description says "a value of 0 disables compression (even if the
+        // individual cvars are 1)" — so with the master at its default 0 these change nothing today; they
+        // decide WHICH textures participate once it is turned on. Notably gl_texturecompression_normal
+        // defaults 0, upstream's own judgement that block-compressing normal maps is not worth it.
+        RegisterTextureCompressionCategories(c);
         // Show the development-release disclaimer over the main menu on a plain launch (default ON). PORT-ONLY:
         // Base ships releases and has no such notice. CvarFlags.Save because it's a genuine user preference —
         // the dialog's "Don't show this again" checkbox writes 0 and OK persists it — not a debug knob. Read
@@ -284,6 +500,9 @@ public static class ClientSettings
         // calls/frame and distant on-screen ones refresh at half rate; the local player is never culled and
         // the locomotion clock always runs (fresh pose on re-entry). `cl_pose_cull 0` restores full-rate.
         c.Register("cl_pose_cull", "1");
+        // (perf 2026-11-19) The HUD's redraw cap - see HudManager.RedrawIntervalTicks.
+        c.Register("hud_redraw_maxfps", "0", CvarFlags.None,
+            "how often a HUD panel may be redrawn per second when the game renders faster than that: 0 follows the display's refresh rate, a negative value redraws every frame; the crosshair is never capped");
         // Quake units: beyond this an ON-SCREEN remote player refreshes at half rate (a per-model phase stagger
         // spreads the work). 0 disables the distance half-rate, keeping only the off-screen skip.
         c.Register("cl_pose_cull_distance", "1500");
@@ -350,8 +569,119 @@ public static class ClientSettings
         // playtest A/B (both keep the full grid shading structure — this only picks the response curve).
         // r_model_light_scale multiplies the grid sample (1 = DP's absolute 1/128 scale). NOT archived,
         // same rationale as the tints: live-tuning knobs.
+        // (Both values belong to the earlier look: with r_darkplaces_colour 1, the default below, every model
+        // takes DarkPlaces' own light-grid arithmetic and this cvar is not consulted.)
         c.Register("r_model_light_gamma", "0");
+        c.Register("r_fullbright", "0");
+        c.Register("r_fakelight", "0");
+        c.Register("r_fakelight_intensity", "0.75");
+        // The colour arithmetic of the 3D picture (game/client/NativeColour.cs). 1 = DarkPlaces' (the default
+        // since October 2026: stored texel times stored lightmap times two, blending on display values), 0 = the
+        // earlier native look (linear-light combine), kept for one release. Read once at start.
+        c.Register("r_darkplaces_colour", "1");
         c.Register("r_model_light_scale", "1");
+        // (F1-B) r_model_lightgrid = DP mod_q3bsp_lightgrid_texture (default 1 there too): 1 samples the
+        // map grid PER PIXEL from a 3-D texture, 0 falls back to the per-entity CPU sample. The A/B lever
+        // for the per-pixel path, and the escape hatch if a driver dislikes the 3-D texture.
+        // (C1) DP r_texture_dds_load / _save - the DDS cache. Default 1 here, unlike DP's 0: DP got its
+        // compression free from the GL driver, this port has to encode, and the cache is what makes that
+        // a one-time cost instead of ~100 s every launch.
+        c.Register("r_texturecompression_cpubudget", "0.75");
+        c.Register("r_texture_dds_load", "1");
+        c.Register("r_texture_dds_save", "1");
+        c.Register("r_texture_dds_debug", "0", CvarFlags.None,
+            "Log every texture that reaches the block encoder, and whether a dds/ cache file for it already "
+            + "exists - tells a cold cache apart from a cache that is not being read back.");
+        // (C2) Where texture encoding runs and how wide the lane under it is. Port-only, both live-tunable so
+        // an A/B is a console line rather than a rebuild. Defaults are set where they are measured, not here -
+        // see AssetSystem.CompressOffThread and BackgroundAssetStreamer.SetWorkerCount for what each costs.
+        c.Register("r_texturecompression_offthread", "1", CvarFlags.None,
+            "Block-compress textures on the asset-streamer's worker lane (1) instead of on the frame thread "
+            + "during load (0). Off-thread encoding is what r_streamer_workers widens.");
+        c.Register("r_streamer_workers", "0", CvarFlags.None,
+            "Asset-streamer worker threads. 0 = auto (a quarter of the machine, 2-4). Higher loads faster and "
+            + "makes GC pauses and per-thread scratch memory scale with it.");
+        c.Register("r_streamer_prepass", "0", CvarFlags.None,
+            "Decode a map load's textures on the streamer workers ahead of the main-thread precache loops. "
+            + "0 = off; N = on, holding at most N decoded images in RAM at once.");
+        c.Register("r_model_lightgrid", "1");
+        // ---- Real-time lights and shadows (N6 budget, F3-A dynamic shadows, F5 fake shadows) ----
+        // DP names where DP has one, and DP/Xonotic defaults where Xonotic ships one. The two that decide
+        // the frame cost default OFF, matching every Xonotic preset below ultimate: an omni shadow is SIX
+        // shadow-map renders of every caster in range, so it is opt-in, budgeted, and never a free-for-all.
+        c.Register("r_shadow_realtime_dlight", "1");          // master gate (Xonotic: 1 at med and above)
+        c.Register("r_shadow_realtime_dlight_shadows", "0");  // Xonotic: 1 only at ultra/ultimate
+        c.Register("r_shadow_dlight_shadow_budget", "4");     // port-only: how many may cast at once
+        c.Register("r_shadow_dlight_max", "0");               // port-only: cap on visible dlights (0 = off)
+        // World geometry casting into those shadows. Separate from the above because it is the OTHER half of
+        // the cost (every world cell becomes a shadow caster) and because it was explicitly retired on
+        // 2026-08-02 as unconsumed; it comes back only when something actually casts.
+        c.Register("r_shadow_world_casts", "0");
+        // (F5) r_fakeshadows = DP r_shadows: cheap projected blob shadows under models, with no shadow map.
+        // Named for what it is rather than DP r_shadows, which reads like the master shadow switch and is not.
+        // 0 = off (DP default too), 1 = throw along the model light direction, 2 = straight down.
+        c.Register("r_fakeshadows", "0");
+        c.Register("r_fakeshadows_darken", "0.5");            // DP r_shadows_darken
+        c.Register("r_fakeshadows_throwdistance", "500");     // DP r_shadows_throwdistance
+        c.Register("r_fakeshadows_size", "1");                // port-only: blob radius scale
+        // ---- (N3) Volumetric fog + light shafts. Port-only; DP has no volumetric anything. OFF by
+        // default and absent from the low/med/normal presets: it is a per-frame froxel volume pass, and
+        // fog that hides players is a gameplay change, not a graphics one.
+        c.Register("r_drawfog", "1", CvarFlags.Save, "Show map depth fog");
+        c.Register(VortexArena.Common.Menu.MapClientVisualSettings.ServerSuggestionsCvar, "0", CvarFlags.Save,
+            "Use native server suggestions for map bloom, sky and depth fog");
+        c.Register("r_volumetricfog", "0");
+        c.Register("r_volumetricfog_density", "0.015");
+        c.Register("r_volumetricfog_shafts", "1");
+        // ---- (N9) Real-time global illumination (SDFGI). Port-only; DP has a bounce grid but no Xonotic
+        // preset ever enables it. Needs no bake, which is what makes it usable on a map pool nobody is
+        // going to re-bake. Far above the frame budget outside an ultra preset.
+        c.Register("r_gi", "0");
+        c.Register("r_gi_cascades", "4");
+        c.Register("r_gi_energy", "1");
+        c.Register("r_gi_bounces", "1");
+        // ---- (F2) Coronas. r_coronas 1 is set in EVERY Xonotic effects preset including low and omg, so
+        // this is default-look parity, not a high-end extra. Only lights that AUTHOR a corona flare, which
+        // in practice means .rtlights world lights; effect lights get none, and that is DP data rather than
+        // a simplification (effectinfo.txt authors no coronas). The occlusion cvar keeps the DP name even
+        // though the mechanism differs - a trace, because Godot exposes no per-object occlusion query.
+        c.Register("r_coronas", "1");
+        c.Register("r_coronas_occlusionquery", "1");
+        // r_warpzone: warpzone portal views, split out of r_water. They are separate features and were only
+        // ever conflated because DP names its portal pass r_water: turning off "Reflections" must not take
+        // warpzones with it, which is what a shared cvar did. ON by default - a warpzone is level geometry a
+        // player has to see THROUGH to navigate, not an ornament. (r_water itself gates the reflective and
+        // refractive water of dp_water shaders: game/client/WaterRenderer.cs.)
+        c.Register("r_warpzone", "1");
+        // vid_restart_resetrenderer: does vid_restart also reset the renderer (reload the map)? DP recreates
+        // the GL context on vid_restart, which re-uploads every texture, so gl_picmip and
+        // gl_texturecompression really are applied by it there. Default 1 keeps that expectation; 0 leaves
+        // vid_restart touching only the window, with r_restart as the explicit way to ask for the reload.
+        c.Register("vid_restart_resetrenderer", "1");
+        // ---- (F4/F7) Realtime WORLD lighting from a map .rtlights file, and its cubemap light filters.
+        // OFF by default, which is where Xonotic leaves it below the ultra preset - and only six stock maps
+        // ship a .rtlights file at all, so this is fidelity for the maps that authored it rather than a
+        // prerequisite for looking like Xonotic.
+        c.Register("r_shadow_realtime_world", "0");
+        // How bright the baked lightmaps stay while the mode is on. DP default 0 = the authored lights fully
+        // replace them; DP own help suggests 0.5 for a tenebrae-like look.
+        c.Register("r_shadow_realtime_world_lightmaps", "0");
+        // Fall back to the map own light entities when no .rtlights exists (DP default 1).
+        c.Register("r_shadow_realtime_world_importlightentitiesfrommap", "1");
+        c.Register("r_editlights_quakelightsizescale", "1");
+        // ---- (N2) Do dynamic lights reach GRID-LIT models? Port-only, and a real gap in DP: a light-grid
+        // entity in DarkPlaces never samples dlights, so an explosion lights the walls and leaves the player
+        // standing in it exactly as dim as before. ON by default because the alternative reads as a bug.
+        c.Register("r_model_dlight", "1");
+        c.Register("r_model_dlight_scale", "1");
+        // ---- (N8) Gameplay rim light. Vortex-original. OFF by default: a rim makes a player easier to see
+        // in the dark and around cover edges, which is a BALANCE decision, not a look one - so it ships off,
+        // every driver toggles independently, and a server that wants it uniform can force these.
+        c.Register("cl_rimlight", "0");
+        c.Register("cl_rimlight_strength", "0.6");
+        c.Register("cl_rimlight_teams", "1");
+        c.Register("cl_rimlight_powerup", "1");
+        c.Register("cl_rimlight_power", "2.5");
     }
 
     /// <summary>
@@ -399,18 +729,28 @@ public static class ClientSettings
         // worst-case sustainable rate is smoother than uncapped, and it bounds the per-frame Godot-interop alloc
         // rate (godot#105750). With vid_vsync 2 (mailbox) leave it at 0 (uncapped).
         int maxFps = (int)c.GetFloat("cl_maxfps");
-        // "Auto" = the DP-shipped default (256) ONLY: not an fps target anyone chose, and it lets the CPU
-        // outrun the swapchain on a fast GPU -> present-jitter hitches, so it gets the engaging ceiling
-        // max(144, refresh). Every EXPLICIT choice is the player's and is honored as-is — including the
-        // menu's "Unlimited" (0 -> Engine.MaxFps 0, truly uncapped). (2026-07-06: 0 was previously folded
-        // into the auto case, silently capping "Unlimited" at 144 — Bryan's uncap request; the perf harness
-        // also captures uncapped now so peak frame time and its dips are measured, not masked by the cap.)
-        int appliedFps = maxFps == 256
-            ? System.Math.Max(144, (int)DisplayServer.ScreenGetRefreshRate())
-            : maxFps;
+        // "Auto" = the player has NOT chosen a cap, so cl_maxfps is still sitting at the value the shipped cfg
+        // tree left there. That is not an fps target anyone picked, and uncapped lets the CPU outrun the
+        // swapchain on a fast GPU -> present-jitter hitches, so it gets the engaging ceiling max(144, refresh).
+        // Every explicit choice is honored as-is — including the menu's "Unlimited" (0 -> truly uncapped).
+        //
+        // (2026-08-03) This used to test `maxfps == 256` — the shipped default's VALUE — as the stand-in for
+        // "nobody picked it". That silently overrode any player who picked 256, which is precisely the number
+        // the settings slider and the stock config both put in front of them: `cl_maxfps 256` reported a cap of
+        // 144 and no amount of setting it again could move it. WasSetByUser answers the actual question (was
+        // this written after the shipped baseline was locked), so choosing the default value now means what it
+        // says. Note the refresh rate itself is unreliable on this platform (Godot under-reports borderless
+        // panels as 60Hz — same root cause as the delta_smooth note in project.godot), which is another reason
+        // not to let the heuristic touch a value the player actually typed.
+        bool chosen = c.WasSetByUser("cl_maxfps");
+        int appliedFps = chosen
+            ? maxFps
+            : System.Math.Max(144, (int)DisplayServer.ScreenGetRefreshRate());
         Godot.Engine.MaxFps = appliedFps;
         VortexArena.Common.Diagnostics.Log.Info(
-            $"[video] cl_maxfps {maxFps} -> Engine.MaxFps {appliedFps} (refresh {DisplayServer.ScreenGetRefreshRate():0}Hz)");
+            $"[video] cl_maxfps {maxFps} -> Engine.MaxFps {appliedFps} "
+            + $"({(chosen ? "your setting" : $"auto: nothing set a cap, using max(144, refresh)")}; "
+            + $"refresh {DisplayServer.ScreenGetRefreshRate():0}Hz)");
     }
 
     /// <summary>
@@ -472,12 +812,40 @@ public static class ClientSettings
     }
 
     /// <summary>
+    /// The video cvars that only take effect on an explicit apply, because applying them resizes or
+    /// recreates the window. Everything else video-ish is LIVE and deliberately absent from this list:
+    /// <c>vid_vsync</c>, <c>cl_maxfps</c> and <c>cl_engine_jitterfix</c> are re-applied the moment they
+    /// change (see <see cref="InstallLiveVideoCvars"/>), so listing them here would light the Apply button
+    /// up for a change that has already happened.
+    /// </summary>
+    public static readonly string[] VideoApplyCvars =
+        { "vid_width", "vid_height", "vid_fullscreen", "vid_borderless", "sys_priority_boost" };
+
+    /// <summary>
+    /// The render cvars consumed while the MAP is built, so only a map reload re-applies them: gl_picmip and
+    /// gl_texturecompression as each texture is decoded, r_subdivisions_tolerance when the bezier patches are
+    /// tessellated, r_shadow_world_casts when the world cells are created. Recorded by the map build (see
+    /// NetGame) so the Effects tab's Apply button knows when one has drifted.
+    /// </summary>
+    public static readonly string[] MapBuildApplyCvars =
+        { "gl_picmip", "gl_texturecompression", "r_subdivisions_tolerance", "r_shadow_world_casts" };
+
+    /// <summary>
+    /// The audio cvars that only take effect on the Audio tab's "Apply immediately": the attenuation method, which
+    /// Xonotic applies through the <c>snd_attenuation_method_N</c> alias the button runs. The volumes are live (see
+    /// <see cref="InstallLiveAudioCvars"/>); <c>snd_speed</c> and <c>snd_channels</c>, which Xonotic also links to
+    /// the button, are not listed because nothing here reads them (the output format is the audio server's).
+    /// </summary>
+    public static readonly string[] AudioApplyCvars = { "menu_snd_attenuation_method" };
+
+    /// <summary>
     /// Resolution + fullscreen + borderless + vsync from the <c>vid_*</c> cvars onto the window (QC vid_restart).
     /// </summary>
     public static void ApplyVideo()
     {
         CvarService c = MenuState.Cvars;
         RegisterEngineVideoDefaults(c);
+        RegisterEngineTextDefaults(c);
 
         // vid_fullscreen is extended to a mode index (like vid_vsync): 0 windowed / 1 fullscreen (Godot's
         // composited borderless — the desktop compositor stays in the present path) / 2 EXCLUSIVE fullscreen.
@@ -554,6 +922,11 @@ public static class ClientSettings
             // but say so (an invisible no-op here would read as "the boost is on" when it isn't).
             VortexArena.Common.Diagnostics.Log.Info($"[video] process priority boost unavailable: {ex.Message}");
         }
+
+        // Record what is now RUNNING, so the settings screen can grey its Apply button until one of these
+        // drifts again (AppliedState / PendingApply). Done here rather than in the menu because this is the
+        // only place that knows an apply actually happened - including a vid_restart typed at the console.
+        AppliedState.Record(VideoApplyCvars);
     }
 
     /// <summary>
@@ -584,6 +957,19 @@ public static class ClientSettings
     }
 
     /// <summary>
+    /// gl_draw.c's text-colour cvars, at Xonotic's values: DrawQ_String draws every string in
+    /// <c>colour * r_textcontrast + r_textbrightness</c>, and xonotic-common.cfg sets them to 0.8 / 0.2 - a file
+    /// the client boot does not run, so they were never there and the native text (and the name colorpicker,
+    /// which simulates the same lift) came out darker than Xonotic's: the server list's ping greens most visibly.
+    /// Idempotent, like the other engine defaults: a value from a cfg or config.cfg wins.
+    /// </summary>
+    private static void RegisterEngineTextDefaults(CvarService c)
+    {
+        c.Register("r_textcontrast", "0.8");    // xonotic-common.cfg (engine default 1)
+        c.Register("r_textbrightness", "0.2");  // xonotic-common.cfg (engine default 0)
+    }
+
+    /// <summary>
     /// The <c>mastervolume</c> / <c>bgmvolume</c> / channel volumes (DP linear 0..1) onto the audio buses
     /// (QC snd_restart + the per-channel volume cvars). Creates per-channel buses (Weapon/Voice/Player/Ambient)
     /// on first call if they don't exist in the project layout.
@@ -597,19 +983,60 @@ public static class ClientSettings
         // All three go through ChannelVol's "unset → full" guard too: these are DP ENGINE cvars (registered in
         // C, not the .cfg tree), so without RegisterEngineAudioDefaults they'd read 0 → SetBusVolume would MUTE
         // the Master/Music/SFX buses (the "all volume defaults are 0" bug). The guard is belt-and-suspenders.
-        SetBusVolume("Master", ChannelVol(c, "mastervolume"));
-        SetBusVolume("Music", ChannelVol(c, "bgmvolume"));
+        // snd_darkplaces 1 (the default): every sound is a channel of DarkPlaces' mixer (game/audio/DpAudio.cs),
+        // which applies mastervolume, volume, bgmvolume and the snd_channelNvolume cvars itself, per channel,
+        // BEFORE its limiter - so the Master bus stays at unity. The few players still on engine nodes
+        // (vehicle engines and alarms) keep their loudness by having mastervolume folded into their buses.
+        VortexArena.Game.Audio.DpNative.Configure(c);
+        ApplyVolumes(c);
+    }
+
+    /// <summary>
+    /// The volume half of <see cref="ApplyAudio"/>: the volume cvars onto the mixer's settings and the buses. Run
+    /// by <see cref="ApplyAudio"/> and, through <see cref="InstallLiveAudioCvars"/>, on every volume-cvar change.
+    /// </summary>
+    private static void ApplyVolumes(CvarService c)
+    {
+        // The mixer's own copy: a match refreshes it every frame (ClientWorld.DpFrame), but nothing does at the menu.
+        VortexArena.Game.Audio.DpNative.ReadSettings();
+        float master = ChannelVol(c, "mastervolume");
+        float fold = VortexArena.Game.Audio.DpNative.Active ? master : 1f;
+        SetBusVolume("Master", VortexArena.Game.Audio.DpNative.Active ? 1f : master);
+        SetBusVolume("Music", ChannelVol(c, "bgmvolume") * fold);
         // The "effects" bus stands in for the weapon/voice/item channels; use the loudest typical channel.
-        SetBusVolume("SFX", ChannelVol(c, "snd_channel0volume"));
+        SetBusVolume("SFX", ChannelVol(c, "snd_channel0volume") * fold);
 
         // Per-channel buses (DP snd_channel<N>volume cvars → dedicated buses).
         // Default to 1.0 (full volume) when the cvar is unset (Xonotic's stock default.cfg sets these to 1).
-        SetBusVolume("Weapon", ChannelVol(c, "snd_channel1volume"));
-        SetBusVolume("Voice", ChannelVol(c, "snd_channel2volume"));
-        SetBusVolume("Player", ChannelVol(c, "snd_channel7volume"));
+        SetBusVolume("Weapon", ChannelVol(c, "snd_channel1volume") * fold);
+        SetBusVolume("Voice", ChannelVol(c, "snd_channel2volume") * fold);
+        SetBusVolume("Player", ChannelVol(c, "snd_channel7volume") * fold);
         // Ambient inherits from the general effects channel (snd_channel0volume).
-        SetBusVolume("Ambient", ChannelVol(c, "snd_channel0volume"));
+        SetBusVolume("Ambient", ChannelVol(c, "snd_channel0volume") * fold);
     }
+
+    /// <summary>
+    /// The volume cvars, live: DarkPlaces reads <c>mastervolume</c>, <c>volume</c>, <c>bgmvolume</c> and every
+    /// <c>snd_*volume</c> each frame (S_Update / SND_Spatialize), so a volume slider is heard while it is dragged
+    /// and Xonotic's audio "Apply immediately" button is not linked to any of them. Here they were applied only by
+    /// <see cref="ApplyAudio"/> (boot and <c>snd_restart</c>), so the sliders did nothing until Apply was pressed
+    /// (playtest #60). Installed once at boot, beside <see cref="InstallLiveVideoCvars"/>.
+    /// </summary>
+    public static void InstallLiveAudioCvars(CvarService c)
+    {
+        c.Changed += name =>
+        {
+            if (IsVolumeCvar(name)) ApplyVolumes(c);
+        };
+    }
+
+    /// <summary>True for a cvar DarkPlaces reads as a volume: mastervolume, volume, bgmvolume, snd_*volume.</summary>
+    public static bool IsVolumeCvar(string name) =>
+        string.Equals(name, "mastervolume", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(name, "volume", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(name, "bgmvolume", StringComparison.OrdinalIgnoreCase)
+        || (name.StartsWith("snd_", StringComparison.OrdinalIgnoreCase)
+            && name.EndsWith("volume", StringComparison.OrdinalIgnoreCase));
 
     /// <summary>
     /// The stock Darkplaces audio-cvar defaults (snd_main.c). These are ENGINE cvars — Darkplaces registers them
@@ -635,6 +1062,20 @@ public static class ClientSettings
         c.Register("snd_swapstereo", "0", save);
         c.Register("snd_spatialization_control", "0", save);
         c.Register("snd_mutewhenidle", "1", save);
+        // The rest of what DarkPlaces' mixer reads (snd_main.c defaults; Xonotic's own values where its
+        // configuration sets an engine cvar by bare name, which a store that has not registered it yet drops).
+        c.Register("snd_darkplaces", "1", save);   // 0 = the previous engine-node audio path (kept for one release)
+        c.Register("snd_softclip", "1", save);                              // xonotic-common.cfg: set snd_softclip 1
+        c.Register("snd_maxchannelvolume", "0", save);                      // xonotic-common.cfg
+        c.Register("snd_identicalsoundrandomization_time", "-0.1", 0);      // xonotic-client.cfg
+        c.Register("snd_identicalsoundrandomization_tics", "1", 0);         // xonotic-client.cfg
+        c.Register("snd_spatialization_occlusion", "1", save);
+        c.Register("snd_spatialization_min", "0.70", save);
+        c.Register("snd_spatialization_max", "0.95", save);
+        c.Register("snd_spatialization_min_radius", "10000", save);
+        c.Register("snd_spatialization_max_radius", "100", save);
+        c.Register("snd_spatialization_power", "0", save);
+        c.Register("snd_waterfx", "1", save);
 
         // Distance-attenuation curve (ClientWorld reads these live to spatialize 3D sounds — see DpDistanceGain).
         // Defaults = Xonotic's shipped "new style" method 1 (binds-xonotic.cfg `snd_attenuation_method_1`:
@@ -646,6 +1087,8 @@ public static class ClientSettings
         c.Register("snd_attenuation_exponent", "4", save);
         c.Register("snd_attenuation_decibel", "0", save);
         c.Register("menu_snd_attenuation_method", "1", save);
+        // xonotic-common.cfg: the volume sliders read 0..10 (0 decibels, 1 linear percent, 3 slider percent).
+        c.Register("menu_snd_sliderscale", "2", save);
     }
 
     /// <summary>

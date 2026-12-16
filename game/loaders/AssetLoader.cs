@@ -56,7 +56,12 @@ public sealed class AssetLoader
     // Node.Duplicate() would not deep-copy correctly, and Godot resources/nodes can't be shared across two
     // tree positions anyway. So each LoadModel/LoadSprite call rebuilds a fresh node from the cached parse —
     // cheap relative to re-reading and re-decoding the file. Null caches a known parse failure.
-    private readonly Dictionary<string, Func<Node3D?>?> _modelCache = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, ModelParse> _modelCache = new(StringComparer.Ordinal);
+    // The model parse cache is written from the streamer's worker lane too (PrepareModel — the menu warm's
+    // off-thread half), so every read/write goes through this gate. Uncontended in the common case; a
+    // double-parse race is harmless (last writer wins, both entries are equivalent), exactly like
+    // _skeletalParseCache below.
+    private readonly object _modelCacheGate = new();
     private readonly Dictionary<string, Func<Node3D?>?> _spriteCache = new(StringComparer.Ordinal);
     // Parsed MD3 data cache for the client's per-entity ModelResolver (world items/gibs/monsters render via the
     // MD3 morph/snapshot path). Keyed by normalized vpath; null caches a miss / non-MD3 model.
@@ -69,7 +74,11 @@ public sealed class AssetLoader
     private readonly Dictionary<string, bool?> _rigBucketCache = new(StringComparer.Ordinal);
     // Resolved sample -> decoded AudioStream (or null when the sample resolves to nothing). The stream is
     // immutable and safe to share across many AudioStreamPlayer3D, so unlike models we cache the built resource.
-    private readonly Dictionary<string, AudioStream?> _soundCache = new(StringComparer.Ordinal);
+    private readonly Dictionary<(string Path, bool Exact), AudioStream?> _soundCache = new();
+    // Written from the streamer's worker lane too (WarmSoundOffThread — the menu warm decodes the whole
+    // registered sound set), so every read/write takes this gate. A double-build race is harmless: the streams
+    // are immutable and last writer wins.
+    private readonly object _soundCacheGate = new();
 
     // (perf 2026-07-03) Grow-only per-thread FILE buffer for model reads — the same pooling AssetSystem's
     // texture path uses (LoadImageFromVpath). Every LoadModel/ParseSkeletalModel/LoadMd3 used to allocate a
@@ -99,11 +108,59 @@ public sealed class AssetLoader
         _skeletalParseCache = new(StringComparer.Ordinal);
     private readonly object _skeletalCacheGate = new();
 
+    // (2026-08-02) Built skinned GEOMETRY cache, keyed "vpath#skin" — the ArrayMesh + rest Skin every wearer
+    // of a model shares (IqmBuilder.SharedSkinnedGeometry; the DP model_t contract). Measured perf-NEUTRAL on
+    // the 6-bot bench (every model there builds once) — kept for N-wearer correctness and VRAM at scale:
+    // forcemodels, high player counts, corpse copies, mid-match joins. Main-thread only (RenderingServer-
+    // backed), so no gate: builds run on the main thread by construction (BuildSkeletalModel's contract).
+    // Lifetime = this loader (same as the material/texture caches); teardown discipline lives in the
+    // IsShared checks at the three mesh-dispose sites.
+    private readonly Dictionary<string, IqmBuilder.SharedSkinnedGeometry> _skeletalGeometryCache =
+        new(StringComparer.Ordinal);
+
+
+    /// <summary>
+    /// When set, <see cref="LoadModel"/> builds skeletal (IQM and DPM) models WITHOUT their animation clip library:
+    /// the node still has its skeleton, mesh and an (empty) AnimationPlayer, but no clips. For a caller that
+    /// poses every bone itself each frame (legacy compatibility mode, where the server's client program owns
+    /// the pose) the library is pure cost - ~100-360 ms and tens of MB per player model, built and never
+    /// played. Default false: the native client's models are unchanged. Set once, before the first load.
+    /// </summary>
+    public bool SkipModelAnimations { get; set; }
+
+    // The one empty library every clip-less model shares (attached verbatim, never mutated).
+    private AnimationLibrary? _noAnimations;
+
     /// <summary>The virtual filesystem this loader reads from (mounted gamedirs/pk3s).</summary>
     public VirtualFileSystem Vfs => _vfs;
 
     /// <summary>The material/texture resolver shared with the model/map builders.</summary>
     public AssetSystem Assets => _assets;
+
+    private VortexArena.Formats.Images.QuakePalette? _quakePalette;
+    // Main thread only (an MDL is never prepared off it).
+    private readonly Dictionary<string, MdlShared> _mdlShared = new(StringComparer.Ordinal);
+
+    /// <summary>
+    /// The Quake palette of this loader's game data, by DarkPlaces' rule (palette.c Palette_Load): the colours
+    /// of <c>gfx/palette.lmp</c> or the built-in Quake palette, and a full-bright range only when
+    /// <c>gfx/colormap.lmp</c> says how long it is. Xonotic's data has neither file, so there the palette is
+    /// the built-in one with no full-brights; a server's packages may add them. Read once, on first use.
+    /// </summary>
+    public VortexArena.Formats.Images.QuakePalette QuakePalette => _quakePalette ??=
+        VortexArena.Formats.Images.QuakePalette.Load(ReadOptional("gfx/palette.lmp"), ReadOptional("gfx/colormap.lmp"));
+
+    private byte[]? ReadOptional(string vpath)
+    {
+        try
+        {
+            return _vfs.Exists(vpath) ? _vfs.ReadBytes(vpath) : null;
+        }
+        catch (Exception ex) when (ex is System.IO.IOException or InvalidOperationException or UnauthorizedAccessException)
+        {
+            return null;
+        }
+    }
 
     /// <summary>The font cache/loader over the same VFS.</summary>
     public FontLoader Fonts => _fonts;
@@ -115,7 +172,9 @@ public sealed class AssetLoader
     public AssetLoader(VirtualFileSystem vfs)
     {
         _vfs = vfs ?? throw new ArgumentNullException(nameof(vfs));
-        _assets = new AssetSystem(_vfs);
+        // A Quake 3 shader script is drawn as DarkPlaces draws it when the native game is on DarkPlaces'
+        // colour arithmetic (NativeColour; a legacy session sets this itself).
+        _assets = new AssetSystem(_vfs) { DarkPlacesRules = VortexArena.Game.Client.NativeColour.Enabled };
         _fonts = new FontLoader(_vfs);
     }
 
@@ -161,12 +220,81 @@ public sealed class AssetLoader
 
         // Cache key includes the skin variant (different skins build different nodes).
         string cacheKey = skinIndex == 0 ? key : $"{key}#skin{skinIndex}";
-        if (!_modelCache.TryGetValue(cacheKey, out Func<Node3D?>? factory))
+        ModelParse? entry;
+        lock (_modelCacheGate)
+            _modelCache.TryGetValue(cacheKey, out entry);
+        if (entry is null)
         {
-            factory = BuildModelFactory(key, skinIndex);
-            _modelCache[cacheKey] = factory;
+            // Parse outside the lock so a slow read never blocks another model's lookup (the
+            // _skeletalParseCache rule). A race just re-parses; both entries are equivalent.
+            entry = BuildModelFactory(key, skinIndex) ?? ModelParse.Failed;
+            lock (_modelCacheGate)
+                _modelCache[cacheKey] = entry;
         }
-        return factory?.Invoke();
+        return entry.Factory?.Invoke();
+    }
+
+    /// <summary>A model's cached parse: the node factory (<c>null</c> when the file is missing or unparsable —
+    /// a cached negative) plus the material names its build will resolve. The material list is the work-list
+    /// the OFF-THREAD texture predecode needs (<see cref="PrepareModel"/>), which is why it is captured here
+    /// at parse time rather than recomputed later.</summary>
+    private sealed record ModelParse(Func<Node3D?>? Factory, IReadOnlyList<string> Materials)
+    {
+        /// <summary>The cached negative: a model that could not be read or parsed.</summary>
+        public static readonly ModelParse Failed = new(null, Array.Empty<string>());
+    }
+
+    /// <summary>
+    /// OFF-THREAD-SAFE: read + parse <paramref name="vpath"/> and publish the result into the shared model
+    /// cache WITHOUT building any Godot node, returning the material names the eventual build will resolve.
+    /// This is the worker half of a cold model load — the read, the format parse and the sidecar parse are
+    /// pure C# over the thread-safe VFS (the same chain <see cref="ParseSkeletalModel"/> already runs on the
+    /// streamer lane). A later main-thread <see cref="LoadModel"/> then finds the parse cached and only pays
+    /// the Godot build.
+    ///
+    /// <para>Pair it with <see cref="AssetSystem.PredecodeMaterialTextures"/> over the returned names to move
+    /// the texture read+decode off the main thread as well, leaving only the GPU upload — the split the menu
+    /// warm and the live player-model stream both rely on.</para>
+    ///
+    /// <para>Returns an EMPTY list for a miss, an unparsable file, or a Quake1 <c>MDL</c>: <c>MdlBuilder.Prepare</c>
+    /// creates an <see cref="ArrayMesh"/> at parse time, which is main-thread-only, so an MDL is deliberately
+    /// left for <see cref="LoadModel"/> to handle synchronously (nothing is cached, so it simply loads cold).</para>
+    /// </summary>
+    public IReadOnlyList<string> PrepareModel(string vpath, int skinIndex = 0)
+    {
+        string key = AssetPaths.Normalize(vpath);
+        // Sprites build through LoadSprite (SpriteBuilder is Godot-backed) — not preparable off-thread.
+        if (key.Length == 0 || key.EndsWith(".spr", StringComparison.OrdinalIgnoreCase))
+            return Array.Empty<string>();
+
+        string cacheKey = skinIndex == 0 ? key : $"{key}#skin{skinIndex}";
+        lock (_modelCacheGate)
+            if (_modelCache.TryGetValue(cacheKey, out ModelParse? hit))
+                return hit.Materials;
+
+        ModelParse? entry = BuildModelFactory(key, skinIndex, offThread: true);
+        if (entry is null)
+            return Array.Empty<string>();   // MDL — main-thread only; leave the cache empty so LoadModel parses it
+        lock (_modelCacheGate)
+            _modelCache[cacheKey] = entry;
+        return entry.Materials;
+    }
+
+    /// <summary>
+    /// True when <paramref name="vpath"/>'s parse is already in the model cache — i.e. a <see cref="LoadModel"/>
+    /// now would skip the read+parse and only pay the Godot build. A cached NEGATIVE (missing/unparsable file)
+    /// also counts as prepared: the load path will degrade to its placeholder immediately, which is not work
+    /// worth deferring. THREAD-SAFE (same gate as the cache). The graceful-load fallback probes this per frame
+    /// for a pending equip, so it must stay a dictionary lookup and nothing more.
+    /// </summary>
+    public bool IsModelPrepared(string vpath, int skinIndex = 0)
+    {
+        string key = AssetPaths.Normalize(vpath);
+        if (key.Length == 0 || key.EndsWith(".spr", StringComparison.OrdinalIgnoreCase))
+            return true;   // sprites/empty: LoadModel handles these synchronously either way
+        string cacheKey = skinIndex == 0 ? key : $"{key}#skin{skinIndex}";
+        lock (_modelCacheGate)
+            return _modelCache.ContainsKey(cacheKey);
     }
 
     /// <summary>
@@ -281,6 +409,55 @@ public sealed class AssetLoader
         return result;
     }
 
+    /// <summary>Read unscaled Quake-space model bounds without loading any render assets.</summary>
+    public (System.Numerics.Vector3 Mins, System.Numerics.Vector3 Maxs)? LoadSandboxModelBounds(string path)
+    {
+        try
+        {
+            ReadOnlySpan<byte> bytes = ReadModelBytes(AssetPaths.Normalize(path));
+            string magic = ReadMagic(bytes);
+            if (magic.StartsWith(MagicDpm, StringComparison.Ordinal))
+            {
+                DpmData model = DpmReader.Read(bytes);
+                return (model.Mins, model.Maxs);
+            }
+
+            var mins = new System.Numerics.Vector3(float.PositiveInfinity);
+            var maxs = new System.Numerics.Vector3(float.NegativeInfinity);
+            if (magic.StartsWith(MagicMd3, StringComparison.Ordinal))
+            {
+                foreach (Md3Frame frame in Md3Reader.Read(bytes).Frames)
+                    Include(frame.Mins, frame.Maxs);
+            }
+            else if (magic.StartsWith(MagicIqm, StringComparison.Ordinal))
+            {
+                IqmData model = IqmReader.Read(bytes);
+                if (model.Bounds is { Length: > 0 } bounds)
+                {
+                    foreach (IqmBounds frame in bounds)
+                        Include(frame.Mins, frame.Maxs);
+                }
+                else
+                {
+                    foreach (System.Numerics.Vector3 position in model.Positions)
+                        Include(position, position);
+                }
+            }
+            return float.IsFinite(mins.X) ? (mins, maxs) : null;
+
+            void Include(System.Numerics.Vector3 lo, System.Numerics.Vector3 hi)
+            {
+                mins = System.Numerics.Vector3.Min(mins, lo);
+                maxs = System.Numerics.Vector3.Max(maxs, hi);
+            }
+        }
+        catch (Exception ex)
+        {
+            GD.PrintErr($"[AssetLoader] sandbox model '{path}' bounds read failed: {ex.Message}");
+            return null;
+        }
+    }
+
     /// <summary>Read+magic-dispatch a single model file into a Godot-free <see cref="VortexArena.Formats.MuzzleTag.Model"/>
     /// (or the empty model on a missing/unknown file). Extensions lie, so dispatch is by on-disk magic.</summary>
     private VortexArena.Formats.MuzzleTag.Model LoadMuzzleModel(string key)
@@ -298,9 +475,15 @@ public sealed class AssetLoader
 
     /// <summary>
     /// Read+parse the model and its sidecars once and return a factory that builds a fresh Godot node from
-    /// the cached parse on each call. Returns null (cached) if the file is missing or not a known model.
+    /// the cached parse on each call, together with the material names that build will resolve. Returns
+    /// <see cref="ModelParse.Failed"/> (a cached negative) if the file is missing or not a known model.
+    ///
+    /// <para>The read + format parse + sidecar parse are pure C# and thread-safe, so this whole method runs on
+    /// the streamer's worker lane via <see cref="PrepareModel"/> — with ONE exception: the Quake1 MDL branch
+    /// builds its <see cref="ArrayMesh"/> eagerly, which is main-thread-only. <paramref name="offThread"/>
+    /// makes that branch return <c>null</c> ("not preparable from here") instead of touching Godot.</para>
     /// </summary>
-    private Func<Node3D?>? BuildModelFactory(string key, int skinIndex)
+    private ModelParse? BuildModelFactory(string key, int skinIndex, bool offThread = false)
     {
         ReadOnlySpan<byte> bytes;
         try
@@ -310,7 +493,7 @@ public sealed class AssetLoader
         catch (Exception ex)
         {
             GD.PrintErr($"[AssetLoader] model '{key}' read failed: {ex.Message}");
-            return null;
+            return ModelParse.Failed;
         }
 
         string magic = ReadMagic(bytes);
@@ -320,38 +503,74 @@ public sealed class AssetLoader
             {
                 IqmData iqm = IqmReader.Read(bytes);
                 IReadOnlyList<FrameGroup>? groups = LoadFrameGroups(key);
-                SkinFile? skin = LoadSkin(key, skinIndex);
-                return () => IqmBuilder.Build(iqm, _assets, groups, skin);
+                SkinFile? skin = _assets.LoadModelSkin(key, skinIndex);
+                // The factory returns a fresh NODE per call (nodes can't share tree positions) but captures one
+                // SharedSkinnedGeometry, so the vertex work + GPU upload happen on the first build only and
+                // every later instance of this (model, skin) binds the same ArrayMesh — 69 of the shipped
+                // weapon models are IQM. Perf-neutral at 1 instance; pays at N (see the geometry-cache note).
+                var shared = new IqmBuilder.SharedSkinnedGeometry();
+                return new ModelParse(
+                    () => IqmBuilder.Build(iqm, _assets, groups, skin,
+                        SkipModelAnimations ? _noAnimations ??= new AnimationLibrary() : null, null, shared),
+                    IqmEffectiveMaterials(iqm, skin));
             }
             if (magic.StartsWith(MagicDpm, StringComparison.Ordinal))
             {
                 DpmData dpm = DpmReader.Read(bytes);
                 IReadOnlyList<FrameGroup>? groups = LoadFrameGroups(key);
-                return () => DpmBuilder.Build(dpm, _assets, groups);
+                return new ModelParse(() => DpmBuilder.Build(dpm, _assets, groups, buildAnimations: !SkipModelAnimations),
+                                      DpmBuilder.EffectiveMaterials(dpm));
             }
             if (magic.StartsWith(MagicMd3, StringComparison.Ordinal))
             {
                 Md3Data md3 = Md3Reader.Read(bytes);
-                SkinFile? skin = LoadSkin(key, skinIndex);
+                SkinFile? skin = _assets.LoadModelSkin(key, skinIndex);
                 IReadOnlyList<FrameGroup>? groups = LoadFrameGroups(key);
-                return () => Md3Builder.Build(md3, _assets, skin, groups);
+                return new ModelParse(() => Md3Builder.Build(md3, _assets, skin, groups),
+                                      Md3Builder.EffectiveMaterials(md3, skin));
             }
             if (magic.StartsWith(MagicMdl, StringComparison.Ordinal))
             {
+                if (offThread)
+                    return null;   // MdlBuilder.Prepare creates an ArrayMesh — main thread only (see remarks)
                 // Quake1 MDL ("IDPO"). The files that actually reach here are static single-frame props
                 // (models/casing_shell.mdl + casing_steel.mdl for the shotgun casing, models/gibs/chunk.mdl for
                 // the fast gib chunk). Build the shared geometry + palette-decoded skin material ONCE, then hand
                 // out cheap MeshInstance3D instances — the same "cache the parse, rebuild the node" contract the
                 // IQM/DPM/MD3 factories use, so a per-casing/per-gib spawn is a node alloc, not a re-decode.
                 MdlData mdl = MdlReader.Read(bytes);
+                // A Quake model proper - several poses or skins, or any MDL of a legacy session (which may be
+                // posed, re-skinned, colormapped and given an external skin): the posable node. Its pose is
+                // the caller's to set; nothing plays by itself.
+                if (_assets.DarkPlacesRules || mdl.Frames.Length > 1 || mdl.Skins.Length > 1)
+                {
+                    // One set of geometry and skin materials per file, whichever skins its entities show.
+                    if (!_mdlShared.TryGetValue(key, out MdlShared? shared))
+                    {
+                        shared = MdlBuilder.Share(mdl, _assets, key, QuakePalette);
+                        _mdlShared[key] = shared;
+                    }
+                    return new ModelParse(() => MdlBuilder.Instantiate(shared, skinIndex), Array.Empty<string>());
+                }
                 MdlBuilder.Prepared prep = MdlBuilder.Prepare(mdl, 0);
-                return () => MdlBuilder.Instantiate(prep);
+                // MDL carries its palette-decoded skin material inside Prepared — no named materials to warm.
+                return new ModelParse(() => MdlBuilder.Instantiate(prep), Array.Empty<string>());
             }
         }
         catch (Exception ex)
         {
             GD.PrintErr($"[AssetLoader] model '{key}' parse failed: {ex.Message}");
-            return null;
+            return ModelParse.Failed;
+        }
+
+        // A sprite under a name that does not end in ".spr" (Xonotic's own are ".spr32", and DarkPlaces picks
+        // the loader by the file's first bytes, not its name).
+        if (magic.StartsWith("IDSP", StringComparison.Ordinal) || magic.StartsWith("IDS2", StringComparison.Ordinal))
+        {
+            if (offThread)
+                return null;    // textures are made on the main thread
+            Func<Node3D?>? sprite = BuildSpriteFactory(key);
+            return sprite is null ? ModelParse.Failed : new ModelParse(sprite, Array.Empty<string>());
         }
 
         // ── Not-yet-implemented importers: MD2 / ZYM / PSK  (TODO T72 — NOT a deliberate cut) ──────────
@@ -367,7 +586,23 @@ public sealed class AssetLoader
         //     mod / custom-map compat only.
         // Implement any of them by mirroring the MDL importer (src/VortexArena.Formats/Mdl + models/MdlBuilder).
         GD.PrintErr($"[AssetLoader] '{key}' is not a known model (magic \"{Printable(magic)}\").");
-        return null;
+        return ModelParse.Failed;
+    }
+
+    /// <summary>The material names an IQM build will resolve, post skin-remap and with <c>nodraw</c> meshes
+    /// dropped — <see cref="IqmBuilder.EffectiveMaterialName"/> over every mesh. Mirrors
+    /// <see cref="EffectiveMaterials(SkeletalModelParse)"/>, which does the same for an already-parsed
+    /// skeletal bundle.</summary>
+    private static List<string> IqmEffectiveMaterials(IqmData iqm, SkinFile? skin)
+    {
+        var mats = new List<string>(4);
+        foreach (VortexArena.Formats.Iqm.IqmMesh sub in iqm.Meshes)
+        {
+            string? name = IqmBuilder.EffectiveMaterialName(sub, skin, out _);
+            if (name is not null && !mats.Contains(name))
+                mats.Add(name);
+        }
+        return mats;
     }
 
     /// <summary>
@@ -410,9 +645,15 @@ public sealed class AssetLoader
     /// and handed to the main thread once, the supported Godot threading pattern; ~130 ms of track-key work a
     /// player-model build no longer pays on the main thread). <see cref="BuildSkeletalModel"/> turns it into
     /// the scene parts on the main thread. This is the parse/build split the background asset streamer drives.</summary>
+
+    /// The built ArrayMesh + Skin are a pure function of it, so <see cref="BuildSkeletalModel"/> uses it to
+    /// share one pair across every wearer (see <see cref="IqmBuilder.SharedSkinnedGeometry"/>).</param>
+    /// <param name="GeometryKey">Identity of the geometry this parse builds — "&lt;normalized vpath&gt;#&lt;skin&gt;".
+    /// The built ArrayMesh + Skin are a pure function of it, so <see cref="BuildSkeletalModel"/> uses it to
+    /// share one pair across every wearer (see <see cref="IqmBuilder.SharedSkinnedGeometry"/>).</param>
     public sealed record SkeletalModelParse(
         IqmData Iqm, IReadOnlyList<FrameGroup>? Groups, ModelInfo? Info, SkinFile? Skin,
-        AnimationLibrary? Anims = null, string? DefaultClip = null);
+        AnimationLibrary? Anims = null, string? DefaultClip = null, string GeometryKey = "");
 
     /// <summary>
     /// OFF-THREAD phase of a skeletal-model load (S1): read + parse the IQM and its <c>_N.txt</c>/skin/frame-group
@@ -434,7 +675,7 @@ public sealed class AssetLoader
             {
                 Prof.Event($"anim cache HIT {key}");
                 return new SkeletalModelParse(hit.Iqm, hit.Groups, LoadModelInfo(vpath, skinIndex),
-                    LoadSkin(key, skinIndex), hit.Anims, hit.DefaultClip);
+                    _assets.LoadModelSkin(key, skinIndex), hit.Anims, hit.DefaultClip, $"{key}#{skinIndex}");
             }
         }
 
@@ -463,10 +704,23 @@ public sealed class AssetLoader
                     _skeletalParseCache[key] = (iqm, groups, anims, defaultClip);
             }
             Prof.Event($"anim cache MISS {key}");
-            return new SkeletalModelParse(iqm, groups, LoadModelInfo(vpath, skinIndex), LoadSkin(key, skinIndex),
-                anims, defaultClip);
+            // A fresh parse is expected under the loading screen and from the warm passes; anywhere else it is
+            // the mid-match model-build stall class (perf 2026-08-02: the deterministic ~600-860 ms t≈23 hitch).
+            // Print who missed on which loader so a cold-cache anomaly names itself in the session stdout.
+            GD.Print($"[AssetLoader] skeletal parse MISS '{key}' ({DescribeSkeletalParseCache()})");
+            return new SkeletalModelParse(iqm, groups, LoadModelInfo(vpath, skinIndex), _assets.LoadModelSkin(key, skinIndex),
+                anims, defaultClip, $"{key}#{skinIndex}");
         }
         catch (Exception ex) { GD.PrintErr($"[AssetLoader] skeletal model '{key}' parse failed: {ex.Message}"); return null; }
+    }
+
+    /// <summary>Debug: identify this loader instance + the skeletal parse cache's current contents, for the
+    /// cold-cache forensics print (a mid-match parse MISS names the loader and what it believed was cached).</summary>
+    public string DescribeSkeletalParseCache()
+    {
+        lock (_skeletalCacheGate)
+            return $"loader#{System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(this):x} "
+                + $"cache n={_skeletalParseCache.Count}: [{string.Join(", ", _skeletalParseCache.Keys)}]";
     }
 
     /// <summary>
@@ -496,8 +750,16 @@ public sealed class AssetLoader
         if (parse is null) return null;
         try
         {
+            // Share the built ArrayMesh + Skin across every wearer of this (model, skin) — the first build
+            // fills the entry, the rest bind it. An empty key (a caller that predates GeometryKey) opts out
+            // and gets the old per-instance build.
+            IqmBuilder.SharedSkinnedGeometry? shared = null;
+            if (parse.GeometryKey.Length != 0
+                && !_skeletalGeometryCache.TryGetValue(parse.GeometryKey, out shared))
+                _skeletalGeometryCache[parse.GeometryKey] = shared = new IqmBuilder.SharedSkinnedGeometry();
+
             Node3D root = IqmBuilder.Build(parse.Iqm, _assets, parse.Groups, parse.Skin,
-                parse.Anims, parse.DefaultClip);
+                parse.Anims, parse.DefaultClip, shared);
             return new SkeletalModelParts(parse.Iqm, root, parse.Groups, parse.Info);
         }
         catch (Exception ex) { GD.PrintErr($"[AssetLoader] skeletal model build failed: {ex.Message}"); return null; }
@@ -543,8 +805,7 @@ public sealed class AssetLoader
             return null;
         try
         {
-            byte[] bytes = _vfs.ReadBytes(key);
-            return BspReader.Read(bytes);
+            return BspMapSource.Read(_vfs, key);
         }
         catch (Exception ex)
         {
@@ -590,7 +851,15 @@ public sealed class AssetLoader
             GD.PrintErr($"[AssetLoader] sprite '{key}' read/parse failed: {ex.Message}");
             return null;
         }
-        return () => SpriteBuilder.Build(spr, _assets, key);
+        // A legacy session draws a sprite as DarkPlaces does: turned to the view by its own type, showing the
+        // frame its entity names (GodotLegacyPresentation drives the SpriteModel). The native game keeps the
+        // self-animating billboard.
+        if (_assets.DarkPlacesRules)
+        {
+            SpriteShared? shared = null;
+            return () => SpriteBuilder.BuildModel(shared ??= SpriteBuilder.Share(spr, _assets, key, QuakePalette));
+        }
+        return () => SpriteBuilder.Build(spr, _assets, key, QuakePalette);
     }
 
     // =============================================================================================
@@ -614,6 +883,10 @@ public sealed class AssetLoader
     /// <summary>Resolve a Q3/DP shader name to a Godot <see cref="Material"/> through the shared compiler.</summary>
     public Material ResolveMaterial(string shaderName) => _assets.ResolveMaterial(shaderName);
 
+    /// <summary>Resolve a material for MODEL geometry (see <see cref="AssetSystem.ResolveModelMaterial"/>):
+    /// the plain-texture fallback compiles to the grid-lightable skin shader instead of a StandardMaterial3D.</summary>
+    public Material ResolveModelMaterial(string shaderName) => _assets.ResolveModelMaterial(shaderName);
+
     /// <summary>Get a UI/HUD font by logical name (e.g. "xolonium"), loaded from the font packs. Null on miss.</summary>
     public FontFile? GetFont(string name) => _fonts.GetFont(name);
 
@@ -629,23 +902,32 @@ public sealed class AssetLoader
     /// <c>.ogg</c> then <c>.wav</c>. Returns a cached stream (shared, immutable) or <c>null</c> when the
     /// sample resolves to no file / fails to decode, so callers can fall back or stay silent.
     /// </summary>
-    public AudioStream? LoadSound(string sample)
+    public AudioStream? LoadSound(string sample) => LoadSound(sample, exactPath: false);
+
+    /// <summary>Load a resolved VFS sound path, preserving the caller's choice of format.</summary>
+    public AudioStream? LoadSoundFile(string path) => LoadSound(path, exactPath: true);
+
+    private AudioStream? LoadSound(string sample, bool exactPath)
     {
         if (string.IsNullOrWhiteSpace(sample))
             return null;
 
-        string cacheKey = AssetPaths.Normalize(sample);
-        if (cacheKey.Length == 0)
+        string path = AssetPaths.Normalize(sample);
+        if (path.Length == 0)
             return null;
-        if (_soundCache.TryGetValue(cacheKey, out AudioStream? cached))
-            return cached;
+
+        var cacheKey = (path, exactPath);
+        lock (_soundCacheGate)
+            if (_soundCache.TryGetValue(cacheKey, out AudioStream? cached))
+                return cached;
 
         AudioStream? stream = null;
-        string? vpath = ResolveSoundVpath(cacheKey);
+        string? vpath = exactPath ? (_vfs.Exists(path) ? path : null) : ResolveSoundVpath(path);
         if (vpath is not null)
         {
             try
             {
+                // Built outside the lock so a slow read never blocks another sample's lookup.
                 stream = BuildAudioStream(_vfs.ReadBytes(vpath), vpath);
             }
             catch (Exception ex)
@@ -654,8 +936,41 @@ public sealed class AssetLoader
             }
         }
 
-        _soundCache[cacheKey] = stream; // cache misses too, to avoid re-probing a known-absent sample
+        lock (_soundCacheGate)
+        {
+            // Re-check before publishing. Two threads can be inside BuildAudioStream for one sample at once —
+            // the menu warm holds the whole registry on a worker while the menu itself plays UI samples on the
+            // main thread — and without this the loser's AudioStream is returned to its caller while a
+            // different instance sits in the cache, which is the same split-identity bug the material cache
+            // had. Publishing the first winner keeps one instance per sample.
+            if (_soundCache.TryGetValue(cacheKey, out AudioStream? raced))
+                return raced;
+            _soundCache[cacheKey] = stream; // cache misses too, to avoid re-probing a known-absent sample
+        }
         return stream;
+    }
+
+    /// <summary>
+    /// OFF-THREAD-SAFE: resolve, read and build one sample into the shared sound cache from a
+    /// <c>BackgroundAssetStreamer</c> worker, so the menu warm can hold the whole registered sound set without
+    /// costing a menu frame.
+    ///
+    /// <para>Safer off-thread than the texture/material warm it sits beside: <see cref="BuildAudioStream"/> is
+    /// <c>AudioStreamOggVorbis.LoadFromBuffer</c> (or a pure-C# WAV decode), which parses the container into a
+    /// plain Resource and touches neither the RenderingServer nor the scene tree. PCM decoding happens later,
+    /// on playback, inside the audio server.</para>
+    ///
+    /// <para>Best-effort like the rest of the warm — an exception is swallowed with a note and the sample is
+    /// simply loaded normally when something first plays it.</para>
+    /// </summary>
+    public void WarmSoundOffThread(string sample)
+    {
+        try { LoadSound(sample); }
+        catch (Exception ex)
+        {
+            GD.Print($"[AssetLoader] off-thread warm of sound '{sample}' failed ({ex.Message}); " +
+                     "it will load normally on first play.");
+        }
     }
 
     /// <summary>The ordered VFS vpaths a sample is probed at: under <c>sound/</c> (DP convention) and verbatim,
@@ -784,26 +1099,6 @@ public sealed class AssetLoader
         }
     }
 
-    /// <summary>
-    /// Load and parse the model's <c>_N.skin</c> sidecar (e.g. <c>player.iqm_0.skin</c>): per-mesh material
-    /// overrides for the requested skin variant. Returns null when there is no matching skin file.
-    /// </summary>
-    private SkinFile? LoadSkin(string modelKey, int skinIndex)
-    {
-        // DP convention: "<modelname>_<index>.skin" (the index after the full filename, including extension).
-        string sidecar = $"{modelKey}_{skinIndex}.skin";
-        if (!_vfs.Exists(sidecar))
-            return null;
-        try
-        {
-            return SkinFile.Parse(_vfs.ReadText(sidecar));
-        }
-        catch (Exception ex)
-        {
-            GD.PrintErr($"[AssetLoader] skin '{sidecar}' failed: {ex.Message}");
-            return null;
-        }
-    }
 
     // =============================================================================================
     //  Enumeration helpers (used by the offline converter)

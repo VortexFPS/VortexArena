@@ -17,13 +17,13 @@ namespace VortexArena.Game.Menu;
 /// <item><see cref="ForStringCvar"/> — colorpicker_string.qc: write the color to a cvar, either as a
 ///   space-separated <c>"r g b"</c> string, or (when the cvar name ends in <c>_</c>) to its
 ///   <c>red</c>/<c>green</c>/<c>blue</c> sub-cvars. Shows the current cvar color's position as a cursor.</item>
-/// <item><see cref="ForNameBox"/> — colorpicker.qc: insert a <c>^xRGB</c> hex color code at the caret of a bound
-///   name input box (via <see cref="CvarLineEdit.InsertAtCaret"/>).</item>
+/// <item><see cref="ForNameBox"/> — colorpicker.qc: apply a <c>^xRGB</c> hex color code at the caret of a bound
+///   name input box (via <see cref="CvarLineEdit.ApplyColorAtCaret"/>).</item>
 /// </list>
 /// Degrades gracefully without the content repo (no image → a generated HSL gradient stand-in), rather than
 /// crashing on a null texture.
 /// </summary>
-public partial class HslColorPicker : Control
+public partial class HslColorPicker : Control, IQcDisableable
 {
     private enum PickerMode { StringCvar, NameBox }
 
@@ -52,7 +52,7 @@ public partial class HslColorPicker : Control
     public static HslColorPicker ForStringCvar(string cvar)
         => new() { _mode = PickerMode.StringCvar, _cvar = cvar };
 
-    /// <summary>colorpicker.qc: build a picker that inserts a ^xRGB code into the given name box.</summary>
+    /// <summary>colorpicker.qc: build a picker that applies a ^xRGB code to the given name box.</summary>
     public static HslColorPicker ForNameBox(CvarLineEdit nameBox)
         => new() { _mode = PickerMode.NameBox, _nameBox = nameBox };
 
@@ -103,14 +103,14 @@ public partial class HslColorPicker : Control
             return;
 
         (float R, float G, float B) rgb = MenuPickerMath.HslImageColor(coords, _margin);
-        if (_mode == PickerMode.StringCvar)
+        if (_mode == PickerMode.StringCvar && !_qcDisabled)
         {
             _cursor = coords;
             SaveStringCvar(rgb);
         }
         else
         {
-            _nameBox?.InsertAtCaret(MenuPickerMath.RgbToHexColor(rgb)); // colorpicker.qc: enterText(^xRGB)
+            _nameBox?.ApplyColorAtCaret(MenuPickerMath.RgbToHexColor(rgb));
         }
         QueueRedraw();
         AcceptEvent();
@@ -137,6 +137,20 @@ public partial class HslColorPicker : Control
 
     // ---- draw (QC draw) --------------------------------------------------------------------------------
 
+    /// <summary>XonoticColorpickerString <c>disabled</c>: drawn at its disabledAlpha 0.3, without the marker.</summary>
+    public bool QcDisabled
+    {
+        get => _qcDisabled;
+        set
+        {
+            _qcDisabled = value;
+            SelfModulate = new Color(1f, 1f, 1f, value ? 0.3f : 1f);
+            MouseFilter = value ? MouseFilterEnum.Ignore : MouseFilterEnum.Stop;
+            QueueRedraw();
+        }
+    }
+    private bool _qcDisabled;
+
     public override void _Draw()
     {
         if (_img is not null)
@@ -144,12 +158,25 @@ public partial class HslColorPicker : Control
         else
             DrawTextureRect(FallbackImage(), new Rect2(Vector2.Zero, Size), false);
 
-        if (_mode == PickerMode.StringCvar)
+        if (_mode == PickerMode.NameBox)
+        {
+            // XonoticColorpicker_draw: the picture is redone the way r_textcontrast / r_textbrightness will show the
+            // colour in a name - darkened by 1 - C/(1-B), then washed with B of white (0 and 0.2 in Xonotic).
+            VortexArena.Legacy.Presentation.LegacyTextLook look = VortexArena.Game.Text.DpText.Look;
+            float b = Mathf.Clamp(look.Brightness, 0f, 1f), c = Mathf.Clamp(look.Contrast, 0f, 1f - b);
+            float darken = b < 1f ? 1f - c / (1f - b) : 0f;
+            var full = new Rect2(Vector2.Zero, Size);
+            if (darken > 0f) DrawRect(full, new Color(0f, 0f, 0f, darken));
+            if (b > 0f) DrawRect(full, new Color(1f, 1f, 1f, b));
+        }
+
+        if (_mode == PickerMode.StringCvar && !_qcDisabled) // "if(!me.disabled) draw_Picture(... _selected ...)"
         {
             Vector2 at = new(_cursor.X * Size.X, _cursor.Y * Size.Y);
             if (_selected is not null)
             {
-                Vector2 sz = _selected.GetSize();
+                // draw_PictureSize: the marker at its own size in menu pixels.
+                Vector2 sz = _selected.GetSize() * MenuMetrics.DesignUnit;
                 DrawTextureRect(_selected, new Rect2(at - sz * 0.5f, sz), false);
             }
             else

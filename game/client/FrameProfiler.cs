@@ -39,10 +39,13 @@ namespace VortexArena.Game.Client;
 ///         a hitch must also exceed <see cref="HitchFactor"/>× the rolling median.</item>
 ///   <item><c>cl_frameprofiler_watchdog</c> — 1 (default) runs the sampling watchdog thread that attributes
 ///         stalls inside un-scoped code; 0 disables it.</item>
+///   <item><c>cl_frameprofiler_rendertime</c> — 0 (default) / 1 measures the <c>rcpu</c> and <c>gpu</c> columns.
+///         Off by default because reading them syncs the main thread against the render thread every frame;
+///         the perf scripts turn it on. See <see cref="RenderTimeEnabled"/>.</item>
 ///   <item><c>cl_frameprofiler_dump</c> — transient: writes the forensic ring to <c>frameprofile_ring.csv</c>.</item>
 /// </list></para>
 ///
-/// <para><b>Hotkey.</b> <c>F11</c> (the one unbound function key) toggles the expanded overlay — top live scopes
+/// <para><b>Hotkey.</b> <c>Ctrl+F11</c> toggles the expanded overlay — top live scopes
 /// with rolling baselines + the call tree. Handled at the <c>_Input</c> stage with <c>ProcessMode.Always</c>, so
 /// it works in the menu, a paused match, anywhere.</para>
 ///
@@ -75,16 +78,32 @@ public partial class FrameProfiler : CanvasLayer
     // The §18 effect nodes (music/weather/decals/vehicles/damagetext) are included so they leave proc:other.
     private static readonly string[] TopLevelNodeScopes =
         { "ng.process", "cw.process", "md3.morph", "entitynode", "hud.mgr", "proj", "viewmodel", "nethud",
-          "stream.build", "particles.cpu", "music", "weather", "decals.splat", "vehicle.vis", "damagetext",
+          "stream.build", "particles.cpu", "particles.join", "casings", "gibs", "music", "dpaudio", "weather", "decals.splat", "vehicle.vis", "damagetext",
           // (perf-investigation 2026-06-14) the previously-unscoped client _Process nodes that leaked into
           // proc:other on big/populated maps — now attributed so the residual is provably Godot-internal.
           "cev.process", "world.pvscull", "emitters", "clientmisc", "hud.trueaim",
           // (P4 2026-07-03) the warpzone portal pass — the _Process side of the per-portal SubViewport drive
           // (the actual exit-view render lands in rcpu/gpu, but the gate/frustum/resize work is process CPU).
-          "portal.render",
+          "portal.render", "cw.warpmodels",
           // (M2/M3) the newer client render nodes: nade-orb followers + dynamic-light spawns — scoped so their
           // per-frame CPU is attributed instead of leaking into proc:other.
           "nadeorbs", "dynlights",
+          // (N6) the light budget: the per-frame rank+grant pass over every registered dynamic/world light.
+          // Scoped because it is the one place that can make lights expensive on the CPU, so if it ever does
+          // it should show as its own line rather than as proc:other.
+          "lightbudget",
+          // (F5) r_fakeshadows: the per-frame trace + blob placement. Inert while the cvar is 0 (it early-
+          // outs before touching anything), but scoped so turning it on shows its own cost.
+          "fakeshadows",
+          // (F2) r_coronas: the per-frame flare placement + occlusion traces.
+          "coronas",
+          // (F9) r_motionblur: the per-frame camera-delta measure that drives the smear shader. Inert
+          // while the cvar is 0 (it early-outs and hides the overlay).
+          "motionblur",
+          // (F4) r_shadow_realtime_world: the per-frame gate + light-style animation over world lights.
+          "worldlights",
+          // r_water: the reflective water pass (one mirrored render per visible water plane).
+          "water",
           // the messagemode chat prompt's caret-blink _Process (only ticks while the prompt is open — it disables
           // its own _Process when closed — but scoped so the open-window cost is attributed, not proc:other).
           "chat",
@@ -95,7 +114,39 @@ public partial class FrameProfiler : CanvasLayer
           // (E3/E5) the map editor's per-frame work: crosshair picking + drag tracking, and the line-overlay
           // rebuild. Both are inert outside an editor session but scoped so an editing session's cost is
           // attributed rather than inflating proc:other.
-          "editor.ctrl", "editor.gizmos", "editor.world" };
+          "editor.ctrl", "editor.gizmos", "editor.world",
+          // The two session-lifetime overlays that tick outside a match as well as inside it: the engine screen
+          // overlay (showfps — DP draws it from SCR_DrawScreen, so it exists at the menu too) and the drop-down
+          // console (which early-outs while closed, but animates its scrolling conback layers while open).
+          "engineoverlay", "console",
+          // The mod sandbox: one call into the guest per frame (specs/modding.md). No-op with no mod loaded,
+          // but a loaded mod may legitimately spend its whole frame budget here, and that must show as its
+          // own line rather than as proc:other.
+          "mods",
+          // Legacy compatibility mode: the whole client frame of a session on a stock Xonotic server -
+          // the DarkPlaces protocol pump plus the server's own client program on the QuakeC VM
+          // (specs/legacy-compat.md). Measured at ~4 ms a frame in the interpreter before anything is
+          // drawn, so it has to be its own line. Absent outside a legacy session.
+          "legacy",
+          // Xonotic's own menu program (menu.dat on the QuakeC VM, game/legacy/LegacyMenu.cs): m_draw runs
+          // every frame while that menu exists, over a session or on its own. Absent unless --legacy-menu
+          // or the legacy_menu command started it.
+          "legacy-menu",
+          // The server half of a LOCAL Xonotic game (Xonotic's progs.dat on the QuakeC VM,
+          // src/VortexArena.Legacy/Local/LegacyLocalServer.cs). By default the server runs on its own thread,
+          // so this line is then a WORKER's time - ticks of about 2 ms at 60 Hz, more with many bots - plus,
+          // on the main thread, draining what the server queued (console lines, level changes). With
+          // legacy_server_thread 0 the whole server frame is main-thread time under this name.
+          "legacy-server",
+          // The unattended-run frame counter (BenchCounter): one timestamp and one array store a frame, and
+          // only present on a --quit-after-seconds run.
+          "bench" };
+          // NOTE (2026-07-31): there is deliberately no "menu.warm" entry. MenuAssetWarmer briefly had one while
+          // it still drained work on the main thread; it now owns none (everything runs on the streamer lane, so
+          // its whole main-thread cost is the drain already counted as stream.build) and has no _Process at all.
+          // A nested scope here would double-count against stream.build. If main-thread work is ever added back
+          // to that node, it needs its own scope AND an entry above — the lack of one is exactly why the menu
+          // freeze hid in proc:other for three weeks.
 
     /// <summary>
     /// Open a named timing scope: <c>using (FrameProfiler.Scope("name")) { ... }</c> (or as a one-statement
@@ -128,6 +179,9 @@ public partial class FrameProfiler : CanvasLayer
     {
         public ulong FrameId;
         public double Ms, ProcMs, RcpuMs, GpuMs, PhysMs;
+        // Whether RcpuMs/GpuMs are MEASURED or merely zero (cl_frameprofiler_rendertime — see RenderTimeEnabled).
+        // Classify must not read an unmeasured zero as evidence of a quiet render thread.
+        public bool RenderTimed;
         public long AllocBytes;
         public int G0, G1, G2;
         public double GcPauseMs;
@@ -229,6 +283,7 @@ public partial class FrameProfiler : CanvasLayer
     // (perf-investigation) per-scope inclusive-ms summed over the snapshot window → a steady-state top-scope
     // breakdown printed each snapshot, so every experiment yields comparable per-frame averages without a hitch.
     private readonly Dictionary<string, double> _windowScopeMs = new();
+    private readonly Dictionary<string, double> _windowScopeAlloc = new();   // bytes per scope this window (GC audit)
     private int _initGc0, _initGc1, _initGc2;
     private double _initGcPauseMs;
     private long _sessionAllocTotal;
@@ -245,14 +300,18 @@ public partial class FrameProfiler : CanvasLayer
     private PhaseWatchdog? _watchdog;
 
     private FrameProfilerGraph _view = null!;
-    private bool _expanded;   // F11 toggle: expanded overlay (top scopes + tree)
+    /// <summary>How often the overlay repaints. The collector still records every frame.</summary>
+    private const int OverlayRedrawHz = 10;
+    private Vector2 _overlaySize;
+    private long _overlayDrawnAt;
+    private bool _expanded;   // Ctrl+F11 toggle: expanded overlay (top scopes + tree)
 
     public override void _Ready()
     {
         Instance = this;
         Layer = 10;                    // a dev overlay above the HUD
         ProcessPriority = 1_000_000;   // run late so most scopes have closed before we snapshot the bucket
-        ProcessMode = ProcessModeEnum.Always; // the F11 hotkey + recording keep working while the tree is paused
+        ProcessMode = ProcessModeEnum.Always; // the Ctrl+F11 hotkey + recording keep working while the tree is paused
 
         Prof.SetMainThread();          // tag this (Godot main) thread for the watchdog's MainPhase
         TryRegisterDefaults();
@@ -262,6 +321,8 @@ public partial class FrameProfiler : CanvasLayer
         _lastGc2 = _initGc2 = GC.CollectionCount(2);
         _lastAllocBytes = GC.GetTotalAllocatedBytes(false);
         _lastGcPauseMs = _initGcPauseMs = GC.GetTotalPauseDuration().TotalMilliseconds;
+
+        ArmCensusSweep();   // first incremental sweep starts now, so the first snapshot has real numbers
         _launchWall = DateTime.Now;
 
         _view = new FrameProfilerGraph { Name = "Graph", Visible = false };
@@ -301,13 +362,13 @@ public partial class FrameProfiler : CanvasLayer
     private const string ColumnsLegend =
         "columns: proc=all _Process CPU | rcpu=render-thread submit | gpu=main viewport GPU | " +
         "rest=present/vsync/stall (ms-proc-rcpu) | late=deferred+present gap | alloc=managed garbage/frame | " +
-        "pipe=shader-pipeline compiles";
+        "pipe=shader-pipeline compiles  [rcpu/gpu read 0 and rest widens to ms-proc unless " +
+        "cl_frameprofiler_rendertime 1 — see the banner's rendertime= flag]";
 
     public override void _Input(InputEvent @event)
     {
-        // (4) F11 toggles the expanded overlay. Direct physical-key intercept (F11 is the one unbound function
-        // key) so it needs no cfg bind; consumed because nothing else uses it.
-        if (@event is InputEventKey { Pressed: true, Echo: false, Keycode: Key.F11 })
+        // (4) Ctrl+F11 toggles the expanded developer overlay without colliding with F11's bot-policy menu bind.
+        if (@event is InputEventKey { Pressed: true, Echo: false, Keycode: Key.F11, CtrlPressed: true })
         {
             _expanded = !_expanded;
             GetViewport().SetInputAsHandled();
@@ -319,10 +380,12 @@ public partial class FrameProfiler : CanvasLayer
         TryRegisterDefaults();
         int mode = Mode();
         Prof.Enabled = mode >= 1;
+        bool wantRenderTime = RenderTimeEnabled();
 
-        // Start/stop recording + watchdog with the active state.
+        // Start/stop recording + watchdog with the active state. The banner records whether rcpu/gpu are live,
+        // so a capture file can never be read as "the GPU was idle" when it really means "nobody looked".
         if (mode >= 1 && !_sessionLog.Active)
-            _sessionLog.Start(_launchWall, _envBanner, ColumnsLegend);
+            _sessionLog.Start(_launchWall, $"{_envBanner} rendertime={(wantRenderTime ? 1 : 0)}", ColumnsLegend);
         if (mode >= 1 && _watchdog is null && WatchdogEnabled())
             _watchdog = new PhaseWatchdog();
 
@@ -350,11 +413,21 @@ public partial class FrameProfiler : CanvasLayer
         double ms = delta * 1000.0;
 
         _physMs = Performance.GetMonitor(Performance.Monitor.TimePhysicsProcess) * 1000.0;
-        if (!_measureArmed && GetViewport() is { } vp)
+
+        // rcpu/gpu are OPT-IN — see RenderTimeEnabled for the cost of reading them. Arm AND disarm off the cvar
+        // so a mid-session toggle takes effect both ways, and zero the pair on the way down so a stale reading
+        // can never be mistaken for a live one.
+        if (wantRenderTime && !_measureArmed && GetViewport() is { } vp)
         {
             _viewportRid = vp.GetViewportRid();
             RenderingServer.ViewportSetMeasureRenderTime(_viewportRid, true);
             _measureArmed = true;
+        }
+        else if (!wantRenderTime && _measureArmed)
+        {
+            RenderingServer.ViewportSetMeasureRenderTime(_viewportRid, false);
+            _measureArmed = false;
+            _renderCpuMs = _renderGpuMs = 0.0;
         }
         if (_measureArmed)
         {
@@ -386,7 +459,7 @@ public partial class FrameProfiler : CanvasLayer
         if (_pending is { } fin)
         {
             fin.Ms = ms;
-            fin.RcpuMs = _renderCpuMs; fin.GpuMs = _renderGpuMs;
+            fin.RcpuMs = _renderCpuMs; fin.GpuMs = _renderGpuMs; fin.RenderTimed = _measureArmed;
             fin.DrawCalls = drawCalls;
             fin.PipeCanvas = dCanvas; fin.PipeMesh = dMesh; fin.PipeSurface = dSurface; fin.PipeDraw = dDraw; fin.PipeSpec = dSpec;
             fin.PipeCompiles = dCanvas + dMesh + dSurface + dDraw + dSpec;
@@ -485,6 +558,13 @@ public partial class FrameProfiler : CanvasLayer
             // (perf-investigation) sum into the snapshot window for the steady-state top-scope dump.
             _windowScopeMs.TryGetValue(kv.Key, out double ws);
             _windowScopeMs[kv.Key] = ws + kv.Value;
+            // (GC audit 2026-08-03) same aggregation for ALLOCATION, so the snapshot can print a
+            // steady-state allocator census (KB/s per scope) instead of only hitch-frame samples.
+            if (bytes > 0)
+            {
+                _windowScopeAlloc.TryGetValue(kv.Key, out double wa);
+                _windowScopeAlloc[kv.Key] = wa + bytes;
+            }
         }
         _eventScratch.Clear();
         Prof.DrainEvents(_eventScratch);
@@ -497,19 +577,39 @@ public partial class FrameProfiler : CanvasLayer
         if (ConsumeDumpRequest())
             DumpRingCsv();
 
+        // Advance the incremental node-census sweep (bounded interop per frame; idle when no sweep armed).
+        CensusStep();
+
         // (11) periodic steady-state snapshot.
         if (_snapshotClock >= SnapshotIntervalMs)
         {
             EmitSnapshot();
             _snapshotClock = 0.0;
+            ArmCensusSweep();   // next window's census completes within ~a second, printed at the NEXT emit
         }
 
-        bool show = true;
-        if (_view.Visible != show)
-            _view.Visible = show;
-        _view.CustomMinimumSize = new Vector2(GraphWidth, _expanded ? GraphHeight + 70f + ExpandedExtraHeight : GraphHeight + 70f);
-        _view.Size = _view.CustomMinimumSize;
-        _view.QueueRedraw();
+        if (!_view.Visible)
+            _view.Visible = true;
+        // The overlay is an INSTRUMENT, so it must not be a cost centre of the frames it reports. Redrawing it
+        // every frame was: a sampled release capture (catharsis, 6 bots, 2026-11-19) put a third of the main
+        // thread's wall time inside DrawInto - ~250 canvas commands plus a text layout a frame, re-submitted at
+        // 300+ fps for a graph nobody can read faster than a few times a second. It now repaints at
+        // OverlayRedrawHz, and at once when its size changes (F11), so every capture taken with the profiler
+        // on stops paying for its own picture. The numbers it shows are the same ones, a few frames older.
+        var wantSize = new Vector2(GraphWidth, _expanded ? GraphHeight + 70f + ExpandedExtraHeight : GraphHeight + 70f);
+        long nowTicks = System.Diagnostics.Stopwatch.GetTimestamp();
+        bool resized = wantSize != _overlaySize;
+        if (resized)
+        {
+            _overlaySize = wantSize;
+            _view.CustomMinimumSize = wantSize;
+            _view.Size = wantSize;
+        }
+        if (resized || nowTicks - _overlayDrawnAt >= System.Diagnostics.Stopwatch.Frequency / OverlayRedrawHz)
+        {
+            _overlayDrawnAt = nowTicks;
+            _view.QueueRedraw();
+        }
 
         Prof.MarkCollectorEnd();   // open the post-process window: the fence measures it, the watchdog labels it
     }
@@ -643,6 +743,13 @@ public partial class FrameProfiler : CanvasLayer
             // attribute this rest-dominated tail to GC, not the compositor.
             if (RecentGcEvent(out double recentPauseMs))
                 return (HitchClass.GcPause, $"gen2/GC-pause tail (prior frame paused {recentPauseMs:0.0}ms; this frame rest-dominated)");
+
+            // EXTERNAL says "the cost is outside this process" — a claim resting on rcpu AND gpu both being
+            // small. With cl_frameprofiler_rendertime off they are not small, they are UNMEASURED, and `rest`
+            // has quietly absorbed the render-thread submit that would have contradicted the verdict. Blaming
+            // the compositor for our own draw submission is exactly the wrong place to send the next hour.
+            if (!rec.RenderTimed)
+                return (HitchClass.Unknown, UnmeasuredReason(restMs));
             return (HitchClass.External,
                 $"rest-dominated (late {rec.LateMs:0.0}ms), game-side quiet — OS/compositor/driver");
         }
@@ -654,10 +761,23 @@ public partial class FrameProfiler : CanvasLayer
             return (HitchClass.GpuBound, $"gpu {rec.GpuMs:0.0}ms, {rec.DrawCalls:0} draws");
 
         if (restMs >= 0.55 * ms)
+        {
+            // Same trap as EXTERNAL above: "present-bound" is only distinguishable from "render-CPU-bound" when
+            // rcpu was actually read out of `rest`.
+            if (!rec.RenderTimed)
+                return (HitchClass.Unknown, UnmeasuredReason(restMs));
             return (HitchClass.VsyncPresent, $"present/vsync-bound (rest {restMs:0.0}ms, gpu {rec.GpuMs:0.0}ms)");
+        }
 
         return (HitchClass.Unknown, $"mixed — {dom} {domMs:0.0}ms");
     }
+
+    /// <summary>The verdict for a frame spent outside <c>_Process</c> while the render-time split is off: it
+    /// could be render-thread submit, the GPU, or present, and there is no evidence here to pick between them.
+    /// Name the cvar that would settle it instead of guessing — see <see cref="RenderTimeEnabled"/>.</summary>
+    private static string UnmeasuredReason(double restMs)
+        => $"{restMs:0.0}ms outside _Process, render/present split unmeasured "
+         + "(set cl_frameprofiler_rendertime 1 and re-run to attribute it)";
 
     /// <summary>(P11) Name the ALLOCATOR on a GC hitch, not just the pause: the scope with the biggest per-scope
     /// allocation this frame, when it is a meaningful share (≥1 MB and ≥25% of the frame's total).</summary>
@@ -794,17 +914,22 @@ public partial class FrameProfiler : CanvasLayer
             hitches += $" (+{_windowRecovery} recovery)";
         // (perf-investigation) scene-graph complexity — the suspected driver of the Godot-internal proc:other
         // floor on entity-heavy maps. nodes = total scene-tree nodes; robj = objects drawn this frame.
+        // (zero-hitch 2026-08-03) The whole periodic block is FILE-ONLY now. At mode>=2 these four lines
+        // used to echo to the console too — under a capture that stdout is a redirected pipe, and the echo
+        // burst (with the old synchronous census walk above it) put a 12-29 ms stall on the exact frame the
+        // snapshot printed, classified VSYNC/PRESENT or EXTERNAL, ~once per window. The session log (async
+        // writer thread) is what perf-report and every analysis read; the console gains nothing here.
         double nodeCount = Performance.GetMonitor(Performance.Monitor.ObjectNodeCount);
         double renderObjs = Performance.GetMonitor(Performance.Monitor.RenderTotalObjectsInFrame);
         Emit($"[frameprofile] scene: nodes {nodeCount:0} objs-drawn {renderObjs:0} draws {RecordAt(1)?.DrawCalls ?? 0:0} " +
              $"vram {Performance.GetMonitor(Performance.Monitor.RenderVideoMemUsed) / (1024.0 * 1024.0):0}MB",
-             toConsole: Mode() >= 2);
-        Emit($"[frameprofile] census: {NodeTypeCensus()}", toConsole: Mode() >= 2);
+             toConsole: false);
+        Emit($"[frameprofile] census: {_censusPublished}", toConsole: false);
         Emit($"[frameprofile] {_windowHist.Count} frames: p50 {_windowHist.Percentile(0.50):0.0} " +
              $"p95 {_windowHist.Percentile(0.95):0.0} p99 {_windowHist.Percentile(0.99):0.0} " +
              $"p99.9 {_windowHist.Percentile(0.999):0.0}ms (max {_windowHist.Max:0.0}) | " +
              $"{hitches} | alloc {_allocRateMbPerSec:0}MB/s heap {Bytes(_heapBytes)} | proc {_procMs:0.0} gpu {_renderGpuMs:0.0}",
-             toConsole: Mode() >= 2);
+             toConsole: false);
 
         // (perf-investigation) steady-state per-scope breakdown: the top scopes by total window-ms, printed as a
         // PER-FRAME AVERAGE (ms/frame) so two experiments are directly comparable without provoking a hitch. File
@@ -821,11 +946,34 @@ public partial class FrameProfiler : CanvasLayer
                 if (i > 0) sb.Append("  ");
                 sb.Append(top[i].Key).Append(' ').Append(perFrame.ToString("0.0"));
             }
-            Emit(sb.ToString(), toConsole: Mode() >= 2);
+            Emit(sb.ToString(), toConsole: false);
+        }
+
+        // (GC audit 2026-08-03) The steady-state ALLOCATOR census: top scopes by bytes over the window,
+        // as KB/s — the evidence line for the 15 MB/s ambient churn (hitch trees only sample the hitch
+        // frames, which biased every earlier read of who allocates). File-only like the rest.
+        if (_windowScopeAlloc.Count > 0 && _windowHist.Count > 0)
+        {
+            double winSeconds = _windowHist.Count * (_windowHist.Mean / 1000.0);
+            if (winSeconds > 0.5)
+            {
+                var topA = new List<KeyValuePair<string, double>>(_windowScopeAlloc);
+                topA.Sort((a, b) => b.Value.CompareTo(a.Value));
+                var sa = new StringBuilder("[frameprofile] alloc/s: ");
+                for (int i = 0; i < topA.Count && i < 10; i++)
+                {
+                    double kbs = topA[i].Value / 1024.0 / winSeconds;
+                    if (kbs < 8.0) break;
+                    if (i > 0) sa.Append("  ");
+                    sa.Append(topA[i].Key).Append(' ').Append(kbs.ToString("0")).Append("KB");
+                }
+                Emit(sa.ToString(), toConsole: false);
+            }
         }
 
         _windowHist.Reset();
         _windowScopeMs.Clear();
+        _windowScopeAlloc.Clear();
         Array.Clear(_windowHitchByClass);
         _windowRecovery = 0;
     }
@@ -868,7 +1016,27 @@ public partial class FrameProfiler : CanvasLayer
                  "(run the release export via tools/perf-run.ps1 for real numbers)", toConsole: true);
         if (_sessionLog.DroppedFrames > 0)
             Emit($"  note: {_sessionLog.DroppedFrames} CSV rows dropped under disk backpressure (log lines unaffected)", toConsole: true);
+
+        // (perf 2026-08-02) One-shot VRAM census at session end: which texture categories own the resident
+        // set, so a "vram 3.4GB" monitor line in the log answers itself. Provider-injected (NetGame wires the
+        // live AssetSystem). It is a plain dictionary walk over facts recorded at upload — it does NOT read
+        // anything back off the GPU (2026-08-03: it used to, one RenderingServer sync per texture) — but it
+        // stays one-shot regardless, since a per-frame inventory of the whole resident set is nobody's idea
+        // of cheap.
+        if (VramCensusProvider is { } census)
+        {
+            try
+            {
+                foreach (string line in census().TrimEnd().Split('\n'))
+                    Emit($"  {line}", toConsole: true);
+            }
+            catch (Exception ex) { Emit($"  vram census failed: {ex.Message}", toConsole: true); }
+        }
     }
+
+    /// <summary>Session-end VRAM census hook (see EmitSummary) — static so Shell can wire it once at boot
+    /// without caring whether the profiler node exists yet; it resolves the LIVE asset system at quit time.</summary>
+    public static Func<string>? VramCensusProvider { get; set; }
 
     public override void _ExitTree()
     {
@@ -977,33 +1145,63 @@ public partial class FrameProfiler : CanvasLayer
     // GpuParticles3D / etc.). Reports the count of nodes with processing actually enabled, where it matters.
     private readonly Dictionary<string, int> _censusScratch = new();
     private readonly Dictionary<string, int> _censusProc = new();
-    private string NodeTypeCensus()
+    // (zero-hitch 2026-08-03) INCREMENTAL node census. The old NodeTypeCensus recursed the whole scene tree
+    // synchronously inside EmitSnapshot — 4+ native interop calls per node × ~3,500 nodes in ONE frame, every
+    // snapshot window. Cross-correlating the release captures showed 44 of the 50 post-load VSYNC/PRESENT +
+    // EXTERNAL "hitches" sitting within 150 ms of a [frameprofile] snapshot block: the profiler was the
+    // second-largest remaining hitch source in the game it was profiling. The walk is now spread across
+    // frames on a visit budget (~0.2 ms/frame while a sweep is active, idle otherwise); EmitSnapshot prints
+    // the last COMPLETED sweep and arms the next one. A sweep sees a mutating tree — freed nodes are skipped
+    // via IsInstanceValid and counts drift by a few nodes, which is nothing for a diagnostics census.
+    private readonly Stack<Node> _censusStack = new();
+    private string _censusPublished = "(census pending)";
+    private const int CensusVisitsPerFrame = 250;
+
+    /// <summary>Start a fresh census sweep (called right after each snapshot emit, so the next window's
+    /// census is complete long before it is printed).</summary>
+    private void ArmCensusSweep()
     {
+        _censusStack.Clear();
         _censusScratch.Clear();
         _censusProc.Clear();
         if (GetTree()?.Root is { } root)
-            CensusWalk(root);
-        var list = new List<KeyValuePair<string, int>>(_censusScratch);
-        list.Sort((a, b) => b.Value.CompareTo(a.Value));
-        var sb = new StringBuilder();
-        for (int i = 0; i < list.Count && i < 10; i++)
-        {
-            if (i > 0) sb.Append("  ");
-            _censusProc.TryGetValue(list[i].Key, out int proc);
-            sb.Append(list[i].Key).Append(' ').Append(list[i].Value);
-            if (proc > 0) sb.Append("(proc").Append(proc).Append(')');
-        }
-        return sb.ToString();
+            _censusStack.Push(root);
     }
-    private void CensusWalk(Node n)
+
+    /// <summary>Advance the active sweep by at most <see cref="CensusVisitsPerFrame"/> node visits. Publishes
+    /// the formatted result when the sweep completes. No-op (one branch) while idle.</summary>
+    private void CensusStep()
     {
-        string t = n.GetType().Name;
-        _censusScratch.TryGetValue(t, out int c); _censusScratch[t] = c + 1;
-        if (n.IsProcessing() || n.IsPhysicsProcessing())
-        { _censusProc.TryGetValue(t, out int p); _censusProc[t] = p + 1; }
-        int kids = n.GetChildCount();
-        for (int i = 0; i < kids; i++)
-            CensusWalk(n.GetChild(i));
+        if (_censusStack.Count == 0)
+            return;
+        int budget = CensusVisitsPerFrame;
+        while (budget-- > 0 && _censusStack.Count > 0)
+        {
+            Node n = _censusStack.Pop();
+            if (!GodotObject.IsInstanceValid(n))
+                continue;   // freed since it was pushed — a sweep spans frames, nodes die mid-sweep
+            string t = n.GetType().Name;
+            _censusScratch.TryGetValue(t, out int c); _censusScratch[t] = c + 1;
+            if (n.IsProcessing() || n.IsPhysicsProcessing())
+            { _censusProc.TryGetValue(t, out int p); _censusProc[t] = p + 1; }
+            int kids = n.GetChildCount();
+            for (int i = 0; i < kids; i++)
+                _censusStack.Push(n.GetChild(i));
+        }
+        if (_censusStack.Count == 0)
+        {
+            var list = new List<KeyValuePair<string, int>>(_censusScratch);
+            list.Sort((a, b) => b.Value.CompareTo(a.Value));
+            var sb = new StringBuilder();
+            for (int i = 0; i < list.Count && i < 10; i++)
+            {
+                if (i > 0) sb.Append("  ");
+                _censusProc.TryGetValue(list[i].Key, out int proc);
+                sb.Append(list[i].Key).Append(' ').Append(list[i].Value);
+                if (proc > 0) sb.Append("(proc").Append(proc).Append(')');
+            }
+            _censusPublished = sb.ToString();
+        }
     }
 
     private FrameRecord? RecordAt(int back)
@@ -1271,7 +1469,7 @@ public partial class FrameProfiler : CanvasLayer
         if (RecordAt(1) is { } latest)
         {
             Color pipeCol = latest.PipeCompiles > 0 ? new Color(1f, 0.55f, 0.3f) : white;
-            c.DrawString(font, new Vector2(2f, ty + 48f), $"draws {latest.DrawCalls:0}  pipe +{latest.PipeCompiles}  pause {latest.GcPauseMs:0.0}ms  [F11 detail]",
+            c.DrawString(font, new Vector2(2f, ty + 48f), $"draws {latest.DrawCalls:0}  pipe +{latest.PipeCompiles}  pause {latest.GcPauseMs:0.0}ms  [Ctrl+F11 detail]",
                 HorizontalAlignment.Left, -1f, 12, pipeCol);
         }
 
@@ -1311,11 +1509,21 @@ public partial class FrameProfiler : CanvasLayer
         }
     }
 
+    // The display's refresh rate, asked for once a second rather than on every use. The query is not a field
+    // read: on X11 it is a round trip to the display server (measured at 12.6% of the main thread's wall time
+    // when the overlay asked every frame), and no monitor changes its mode faster than this notices.
+    private static double _budgetMs;
+    private static long _budgetReadAt;
+
     private static double BudgetMs()
     {
+        long now = System.Diagnostics.Stopwatch.GetTimestamp();
+        if (_budgetMs > 0.0 && now - _budgetReadAt < System.Diagnostics.Stopwatch.Frequency)
+            return _budgetMs;
         double hz = DisplayServer.ScreenGetRefreshRate();
-        if (hz <= 1.0) hz = 60.0;
-        return 1000.0 / hz;
+        if (!(hz > 1.0)) hz = 60.0;   // also catches NaN (a display server that reports no rate, e.g. Xvfb)
+        _budgetReadAt = now;
+        return _budgetMs = 1000.0 / hz;
     }
 
     // ---- cvars -----------------------------------------------------------------------------------------------
@@ -1346,6 +1554,9 @@ public partial class FrameProfiler : CanvasLayer
         // (P7) Opt-in on-screen flash when a ≥2×floor hitch fires (class + ms at the graph) — for feel-testing
         // sessions where the console isn't being watched.
         cvars.Register("cl_frameprofiler_alert", "0");
+        // (threaded-renderer sync 2026-08-03) Opt-in per-frame rcpu/gpu measurement. Default 0 because reading it
+        // stalls the main thread on the render thread every frame; the perf scripts pass 1. See RenderTimeEnabled.
+        cvars.Register("cl_frameprofiler_rendertime", "0");
         // Transient trigger (NOT archived): `set cl_frameprofiler_dump 1` writes the forensic ring CSV + re-arms.
         cvars.Register("cl_frameprofiler_dump", "0");
     }
@@ -1374,6 +1585,29 @@ public partial class FrameProfiler : CanvasLayer
     {
         CvarService? cv = ClientCvars();
         return cv is not null && cv.GetFloat("cl_frameprofiler_alert") != 0f;
+    }
+
+    /// <summary>
+    /// Whether to measure this viewport's render CPU/GPU times (<c>cl_frameprofiler_rendertime</c>, default OFF).
+    ///
+    /// <para><b>Why it is opt-in.</b> Reading them is <c>viewport_get_measured_render_time_cpu/gpu</c>, and under
+    /// the THREADED renderer this project runs (<c>rendering/driver/threads/thread_model=2</c> in project.godot)
+    /// each call blocks the main thread until the render thread drains — twice per frame, every frame the
+    /// profiler was on. A debug build says so, loudly: 6,210 "causing RenderingServer synchronizations on every
+    /// frame" warnings in one 45-second run (2026-08-03). A release build compiles the WARNING out and keeps the
+    /// STALL, which is the worse half — <c>tools/perf-run.ps1</c> captures on the release export, so the
+    /// profiler was perturbing the very frames it existed to measure.</para>
+    ///
+    /// <para><b>What turning it off costs.</b> <c>rcpu</c>/<c>gpu</c> read 0, <c>rest</c> widens to "everything
+    /// outside <c>_Process</c>", and the three verdicts built on the split — GPU-BOUND, VSYNC/PRESENT and
+    /// EXTERNAL — lose their evidence. <see cref="Classify"/> returns UNKNOWN naming this cvar rather than
+    /// guessing; see <see cref="UnmeasuredReason"/>. So: off for playing and ordinary dev, ON for any capture
+    /// that means to attribute draw-side cost, which is why the perf scripts pass it.</para>
+    /// </summary>
+    private static bool RenderTimeEnabled()
+    {
+        CvarService? cv = ClientCvars();
+        return cv is not null && cv.GetFloat("cl_frameprofiler_rendertime") != 0f;
     }
 
     private static double HitchFloorMs()

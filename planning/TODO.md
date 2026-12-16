@@ -28,29 +28,141 @@ Created 2026-06-05 from `REBIRTH_FEATURE_COMPLETENESS.md` Part III (P0–P3), in
 
 ---
 
-## 🚧 Open blockers for a public release
+## ✅ Release blockers — none outstanding (last cleared 2026-07-30)
 
-**TODO-FONTS — two bundled font families ship with no licence notice.** Added 2026-07-29 during the
-repo restructure, when `data/` became committed content (D1/D2) and the licence texts stopped living in
-an upstream checkout that travelled with nothing.
+_This section held the licensing blockers. It is kept, rather than deleted, so the reasoning stays
+findable and so the next blocker has an obvious home. Deferred-but-wanted work is NOT a blocker and
+lives elsewhere: see TODO-CORE-ZIP below._
 
-The four font packs are third-party works. `COPYING.xonotic`'s blanket "GPL v3 or later" grant does not
-cover them, because Team Xonotic redistributes them without owning them and cannot relicense them.
-Verified by reading what each pack actually ships:
+**TODO-FONTS — RESOLVED 2026-07-30. All four bundled font families now ship a licence notice.**
 
-| pack | state |
-|---|---|
-| `font-xolonium.pk3dir` | **OK** — `fonts/README.txt` carries the full GPLv2+ notice, © 2011–2020 Severin Meyer |
-| `font-unifont.pk3dir` | **partial** — names the work + URL, no licence text. Needs the GPL font-embedding exception from unifoundry.com |
-| `font-dejavu.pk3dir` | **missing** — 2 `.ttf` with no notice at all. Bitstream Vera / Arev licence, which is permissive but *specifically requires* the notice in all copies |
-| `font-nimbussansl.pk3dir` | **missing** — URW++ Nimbus Sans L, no notice |
+| pack | licence | where the text came from |
+|---|---|---|
+| `font-xolonium.pk3dir` | GPLv2+ with Font Embedding Exception | already shipped; the binaries carry the full text in name record 13 |
+| `font-dejavu.pk3dir` | Bitstream Vera + Arev | `LICENSE.dejavu`, verbatim from name record 13, both faces |
+| `font-unifont.pk3dir` | GPLv2+ with Font Embedding Exception | `LICENSE.unifont`, verbatim from name record 0 |
+| `font-nimbussansl.pk3dir` | **GPL v2 (not "or later") + font embedding exception** | `LICENSE.nimbussansl`, from the upstream gsfonts package |
 
-**What to do:** fetch the authoritative licence text from each font project and add it as
-`data/licenses/FONTS.<name>`. Do **not** paraphrase or reconstruct from memory — these are legal
-documents and only the real copy is any use. Details and sources: [`data/licenses/FONTS`](../data/licenses/FONTS).
+Nimbus was the hard one and needed a download: its files carry a copyright notice but no grant.
+Three independent sources in the gsfonts/urw-fonts package agree — the COPYING is the GPL-2 text,
+the README states the exception in Valek Filippov's own words (he is the contributor named in our
+font's own `/Notice`), and Debian's copyright file records GPL v2 naming URW++ and Filippov.
+**AFPL was ruled out** — that was the outcome that would have been a genuine problem rather than a
+paperwork one, since it is not a free licence.
 
-Does not block development. Does block a public release that ships these fonts, since two of the four
-currently carry no notice and one of those licences demands one.
+**Compatibility, stated plainly:** our source is GPLv3-or-later and this font is GPLv2-only, which
+are incompatible *for forming a single derived work*. It is fine as shipped because the font is
+redistributed **unmodified as a data file** and loaded at runtime — mere aggregation, not linkage —
+and the embedding exception is broader than we need. What would break it: modifying the font, or
+building it into the program as a derived work. If a font ever needs editing, replace it instead.
+
+**Not achieved:** a byte-identical upstream release. Ours is a 2002-12-31 pfaedit build that
+predates Debian's surviving archive (earliest upload 2005); the 2005 copy carries a `/Notice`
+byte-identical to ours and all three known copies share `/FontName`, `/FullName` and `/version`.
+The licence therefore rests on provenance rather than byte-identity, and `LICENSE.nimbussansl`
+records that limitation rather than implying a stronger result.
+
+This gap was **inherited**: upstream Xonotic ships the identical four packs and the only font
+licence anywhere in its tree is Xolonium's README.
+
+---
+
+## 🧩 Downloaded-code track (opened 2026-10-07) — legacy compatibility mode + the mod sandbox
+
+Two subsystems that run code the engine did not ship with. They sit outside the P0–P3 port backlog below
+and have their own IDs: **`LC-n`** for legacy compatibility mode (join stock Xonotic servers:
+[ADR-0019](decisions/ADR-0019-legacy-compatibility-mode.md), [`specs/legacy-compat.md`](specs/legacy-compat.md))
+and **`MS-n`** for the mod sandbox (C# mods in WebAssembly:
+[ADR-0020](decisions/ADR-0020-wasm-sandbox-csharp-guests.md), [`specs/modding.md`](specs/modding.md)).
+
+The parity protocol at the top of this file applies in full to `LC` tasks: every one is a port of
+`Base/darkplaces/`, and the spec lists the source file for each.
+
+**How progress is measured.** Not by estimate. Two tests print the work queue each time they run:
+`CsqcRealDataProbeTests` (runs the stock client program's start-up against real Xonotic data and lists every
+engine builtin it calls that nothing implements; report in `_scratch/csqc-init-probe-realdata.txt`) and the
+demo-replay test under `tests/VortexArena.Tests/Legacy/` (parses Xonotic's shipped demo recordings and
+counts messages decoded). An `LC` task is done when its rows leave those reports.
+
+### Legacy compatibility mode
+
+| ID | Task | Status | Touches | Blocked-by |
+|---|---|---|---|---|
+| LC-1 | **QuakeC VM core** — progs loader with load-time validation of every instruction, the 66-opcode interpreter, strings (static / temp / zoned / engine), entities, fault unwinding. | ☑ 2026-10-07 — 38 tests in `tests/.../QuakeC/QcVmTests.cs`; loads the stock `csprogs.dat`. | `src/VortexArena.QuakeC/{ProgsFile,QcVm,IQcHost}.cs` | — |
+| LC-2 | **Engine-independent builtins** — 137 builtin numbers: strings, tokenizers, string buffers, `sprintf`, hashing (52); maths, entity management and reflection, cvars, files, searches, misc (85); autocvar binding. | ☑ 2026-10-07 — 257 + 72 tests; the stock program's `CSQC_Init` runs to completion on them, on an empty host and on real Xonotic data. | `src/VortexArena.QuakeC/Builtins/*`, `QcAutocvars.cs` | LC-1 |
+| LC-3 | **DP7 protocol client** — connection handshake, reliable/unreliable channel, every server message for DP7, EntityFrame5, signon, in-band `csprogs.dat` download, input packets, demo reader, UDP transport. | ☑ 2026-10-07 — 250 tests; both shipped demos decode with 0 parse errors; live against `darkplaces-dedicated` (WSL): handshake, signon to stage 2, in-band `csprogs.dat` download byte-identical to the file on disk (`_scratch/dp-probe-live.txt`). LC-6 later took it through `begin` into a live game. **Not yet exercised:** loss recovery on a lossy link, the reject path and the crypto-blob challenge against a real server. | `src/VortexArena.Legacy/Protocol/*`, `tools/dp-probe/` | — |
+| LC-3b | **Send-rate limiting** — port `NetConn_CanSend`/cleartime and `cl_netfps` pacing; Required before pointing this at a public server. | ☑ 2026-10-07 — `cl_netfps` 64 gives 62.5 packets/s at 250 Hz updates (floor 10, ceiling 250); button and impulse changes send immediately; a rate cap chokes input but not resends (`DpClientPacingTests`). 65 packets/s measured live. | `src/VortexArena.Legacy/Protocol/{DpNetChannel,DpClient}.cs` | — |
+| LC-4a | **Host services** — `IQcHost` over the real cvar store, virtual filesystem and a write directory; private-cvar filter; write budget. | ☑ 2026-10-07 — 16 tests (`LegacyQcHostTests`). | `src/VortexArena.Legacy/Csqc/LegacyQcHost.cs` | LC-1 |
+| LC-4b | **CSQC host** — load and verify the server's `csprogs.dat`; call the entry points; set the engine globals each frame; the protocol-backed builtins (`Read*`, `getstat*`, `getplayerkeyvalue`, `getinputstate`, `isdemo`, `registercommand`, precache index tables, `particleeffectnum`); console: `cl_cmd`/`cmd` forwarding, stufftext, `settemp`. | ☑ 2026-10-07 — `CsqcHost`, `CsqcMessageHandler`, `CsqcClientState`, `CsqcConsole`, 46 host-implemented client builtins, 120 forwarded to `ILegacyPresentation`; 37 tests (`CsqcHostTests`). `CsqcEngineCvars` registers 1,380 DarkPlaces engine cvars (must run before `default.cfg`). | `src/VortexArena.Legacy/Csqc/*` | LC-2, LC-3 |
+| LC-5 | **Demo replay through the VM** — feed the shipped demos to the CSQC host so the real `CSQC_Ent_Update` and temp-entity parsers consume real network data; report where and why it stops. | ☑ 2026-10-07 — both demos decode **100%** (10,201 and 35,605 messages; 44,103 and 320,372 entity updates) through the client program each one embeds, 0 faults, 0 desyncs, 0 unimplemented builtins called, and 27,935 `CSQC_UpdateView` frames run without a fault — against a presentation that answers "nothing there" (`NullLegacyPresentation`). Reports: `_scratch/csqc-demo-replay-*.txt`. Adds ~1 m 50 s to the suite. | `tests/VortexArena.Tests/Legacy/*` | LC-4b |
+| LC-6 | **Real answers behind `ILegacyPresentation`** without a renderer (`HeadlessLegacyPresentation`): traces, contents and PVS on `Engine/Collision` with the server's map; model bounds, tags, frame groups and skeleton lookups from `Formats`; image sizes from file headers. Then the first **live join through `begin`** with a headless client. (`setmodel`/`setorigin`/`setsize`/`findradius`/`findbox` landed with LC-4b.) | ☑ 2026-10-07 — `Csqc/Headless/` (`BspLegacyWorld`, `FormatLegacyModels`, `LegacyPictureCatalog`) and `LegacyClientSession`. Real-data checks on stormkeep and stock models pass (`HeadlessRealDataTests`). Both demos still replay 100% with real answers. **Live:** a headless client (`tools/dp-probe`) joined `darkplaces-dedicated`, went observer → player, held 64 entity frames/s for 30 s with 0 faults, walked 894 units at 360 u/s and jumped 42.2 units; the server's own position for it matched to 0.03 units (`_scratch/legacy-live-join.txt`). **Not done:** the nine `getsurface*` queries; traces do not clip engine-networked entities (`trace_networkentity` is always 0); `MOVE_HITMODEL` clips boxes, not triangles. | `src/VortexArena.Legacy/Csqc/*` | LC-4b |
+| LC-7 | **Godot bridge** — scene submission with mark-and-sweep over `ClientWorld`, `setproperty`/`getproperty` view keys, the recorded 2D draw list (shared with MS-5), DarkPlaces font slots, sound, particles by effect number, immediate dynamic lights, `R_*Polygon`. Ships with a registered `FrameProfiler` scope. | ◐ 2026-10-07 — **seen in a window and compared with DarkPlaces screenshots** (`_scratch/legacy-review/`). Correct: world, camera, Xonotic's HUD (health, ammo, weapon list, crosshair, timer, score list, centerprint, kill notifications), scoreboard, chat area, view model with depth hack, player colormap, items, server map change. Built but not yet seen: MD3 frame blending, colormod/glowmod, moving `*N` submodels (movement confirmed by log), fog and orthographic keys, `2XMODULATE`/`SCREEN`, box particles. Not built: extra `renderscene` views (warpzones), sprite effects, beam temp entities. Still differs from DarkPlaces: darker scene and no lava glow, ring-shaped particles (both shared with the native client), ghost items as outlines, no scoreboard accuracy block, 3-5 fps for the first seconds in a match. Sound checked by log only. | `game/legacy/*` (new), `game/client/FrameProfiler.cs` | LC-4b, LC-6 |
+| LC-8 | **Join flow** — route servers the browser flags as Xonotic to a `LegacyGame` node instead of `DialogIncompatibleServer`; loading screen, disconnect, error surfacing. | ◐ 2026-10-07 — console `legacy_connect <addr>`, flags `--legacy-connect` / `--legacy-data`, cvar `legacy_xonotic_data`; the browser routes a Xonotic server to legacy mode when that cvar is set and otherwise shows the (reworded) dialog. Failure paths exercised windowless: no data configured, no server answering. A session has its own cvar store, interpreter and virtual filesystem; nothing it does reaches the player's saved config. Unseen in a window (LC-15). | `game/Shell.cs`, `game/menu/MultiplayerScreen.cs`, `game/menu/dialogs/DialogIncompatibleServer.cs` | LC-7 |
+| LC-9 | **Legacy client identity and encrypted connections.** [Implementation and interop plan](specs/legacy-identity.md). | Planned | — | LC-8 |
+| LC-10 | **HTTP map download** (`curl` commands from the server), restricted to pack files and written only to the download cache. | ☐ | `src/VortexArena.Legacy/*` | LC-8 |
+| LC-11 | **Xonotic 0.9 / current DarkPlaces master** — extended opcodes, any protocol changes. | ⏸ until 0.9 ships | `src/VortexArena.QuakeC/*` | LC-8 |
+| LC-12 | **Menu program (`menu.dat`) and server program (`progs.dat`)** hosting. Needs its own decision. | ◐ 2026-10-07 — split: the **server program** is LC-19 (done headless); the **menu program** is LC-20 (in progress). | — | — |
+| LC-13 | **ZYM model format** — two stock map props render as placeholders (also noted as T72 in `AssetLoader.cs:463`). | ☐ | `src/VortexArena.Formats/`, `game/loaders/` | — |
+| LC-15 | **Windowed check of legacy mode** — the 11-point checklist in [`specs/legacy-compat.md`](specs/legacy-compat.md) §12, on a machine where a game window is acceptable. Gates every remaining LC-7 item. | ◐ 2026-10-07 — done once by an agent with the window rule lifted; 9 of 11 points seen. Remaining: real mouse look and key presses through binds, disconnect-and-reconnect in one process, and anyone listening to the sound. | — | LC-7 |
+| LC-16 | **Loading off the frame** — `CSQC_Init` parses about 250 model files in full on the main thread (14 s); the loading screen freezes and the first seconds in game are slow. Bones-and-bounds-only parse, spread across frames or a worker. | ☑ 2026-10-07 — `CSQC_Init` 8-14 s → 1.3-1.6 s; in the game 10-18 s → 3.6-4.6 s. The cause was not model parsing: the config interpreter did not expand DarkPlaces' nested `${$1}` reference, which blanked every cvar touched by Xonotic's `makesaved` alias. Fixed behind `ConfigInterpreter.NestedReferences` (off by default; legacy turns it on). Still open: the first seconds after the loading screen stutter while models and pipelines build. | `src/VortexArena.Legacy/Csqc/Headless/LegacyModel.cs`, `game/legacy/LegacyGame.cs` | LC-15 |
+| LC-17 | **Trace fidelity** — clip engine-networked entities (`trace_networkentity`), the nine `getsurface*` queries, triangle-accurate `MOVE_HITMODEL`. | ☑ 2026-10-08 (mostly) — triangle-mesh collision for `SOLID_BSP` model entities and `MOVE_HITMODEL` (MD3 and IQM, first frame), `trace_dpstartcontents` as DarkPlaces accumulates it, DarkPlaces' brush-corner construction and arithmetic order. Against a private build of the reference server that answers arbitrary traces: 41,952 traces on 12 maps, 40,963 bit-identical, 987 within 0.01 units, 2 differing (a mover sampled at another time). **Open:** `trace_networkentity`; the nine `getsurface*` queries; animated models collide at their first frame; OBJ/DPM/MDL/ZYM models collide as boxes. | `src/VortexArena.Legacy/Csqc/Headless/*` | — |
+| LC-18 | **Interpreter cost** — about 4.4 ms of QuakeC per frame on a busy recorded match. Profile first (`legacy` scope); candidates are `findkeysforcommand` (walks 44,032 key numbers per call) and per-function translation. | ◐ 2026-10-07 — measured and partly done. The interpreter loop runs at 1.8 ns per statement (3.5 ns in a call-heavy loop), which is C-interpreter speed. QuakeC per frame on the large recorded match: 2.61 ms → about 1.7 ms (Release) after lazy `fopen`, segmented long traces, an array-backed string-constant cache and allocation-free one-character `substring`/`stof`. `QcVm.Profile` splits time into interpreter and per-builtin. Left: `addentities` (largest single builtin), `skel_build`, and - only if still needed - translating functions to .NET bytecode. | `src/VortexArena.QuakeC/QcVm.cs`, `src/VortexArena.Legacy/Csqc/CsqcBuiltins*.cs` | LC-15 |
+| LC-19 | **Xonotic server program (`progs.dat`) hosting** — `src/VortexArena.Legacy/Server/`: `SvqcHost` (server VM host, 105 server builtins, entity-lump spawning), the server frame and movetypes (`sv_phys.c`), world linking and traces, the DP7 server side (handshake, signon, moves, EntityFrame5 encoding, `svc_csqcentities`, in-band `csprogs.dat` download), `tools/legacy-server`. | ☑ 2026-10-07/08 — hardened headless: 245 of 261 map x mode cells clean (0 faults, 0 unimplemented builtins; the other 16 are a Domination warning the reference server also prints, and one map without waypoints); ten level changes with clients carried across; four clients; prediction agrees with the server to 0.000 units at p99; 30-minute soak clean. Entity placement against the reference server on 27 comparable maps: 116,584 of 116,614 origins bit-identical, every earlier residue traced to a root cause and fixed (remaining differences are movers at another game time). A real DarkPlaces client has joined it (LC-21). **Open:** a 0.002-unit `gettaginfo` difference; zoned strings grow about one per frag. Fixed 2026-10-08: the campaign's `map` restart now carries the local client into the next level (`LegacyLocalReconnect`); a box at rest inside a brush trigger and touching the floor now names the trigger, so triggers fire for a walking player; several `defer` commands due in one frame no longer run together as one word. | `src/VortexArena.Legacy/Server/*`, `tools/legacy-server/` | LC-3 |
+| LC-20 | **Xonotic menu program (`menu.dat`) hosting** — `MenuHost` and the menu builtin table (`mvm_cmds.c`), host cache over the master-server client, a persistent legacy `config.cfg`, `--legacy-menu`. | ◐ 2026-10-08 — `menu.dat` (166,523 statements, no opcode above 65) runs on `MenuHost` with all 71 menu builtins; menu → server browser → join → play → leave verified on a private server; settings, video, input, profile and quit dialogs measured under 0.5 mean pixel difference from DarkPlaces (`_scratch/legacy-menu-review/`). Xonotic settings persist to `legacy/data/config.cfg`, separate from the Vortex config. **Open:** `.po` translations, LAN broadcast, kerning, a 4:3 layout check, several tabs unviewed. | `src/VortexArena.Legacy/Menu/*`, `game/legacy/*` | LC-7 |
+| LC-21 | **Listen server inside the game** — start `SvServer` in the game process and connect the Godot legacy client to it, so the Xonotic menu's Create/Singleplayer paths start a local game. | ◐ 2026-10-08 — seen working in the window: `--legacy-map`, console `legacy_map`, and Xonotic's own menu start a local game with the server on its own thread; play, Escape menu, leave, second game, match end → map vote → next level; a real `darkplaces-sdl` client joined and played. Campaign progress now reaches the menu and survives a restart (level 1 won in a window, level 2 unlocked). Level assets are released on leaving (menu working set after a game 2,058 → 1,139 MB, not climbing). Seen 2026-10-08 after the precache change: menu → game → leave → second and third game; match end → vote → next level; campaign level 1 → level 2 without the menu; damage numbers and kill messages; a CTF capture (player teleported between flags); a Clan Arena round. **Not seen:** a mover carrying the player (no stock map has a lift). **Open:** the precache leaves about 0.5 GB more working set at the menu after a game (1,657 MB against 1,139 MB) and 57-72 Godot objects per game; first-second hitches of 139-231 ms; the loading screen names the map being left. The grey rings are Xonotic's own spawn-point particles; their team tint is now applied. | `game/legacy/*`, `game/Shell.cs` | LC-19, LC-20 |
+| LC-22 | **Text rendering as DarkPlaces draws it, native client included** — baked glyph outline and blur instead of a drop shadow, the `r_textcontrast`/`r_textbrightness` colour lift, font slots from `font-xolonium.cfg` (bold slots, Unifont fallback), size snapping; `game/text/` (`DpText`, `DpBitmapFont`) on `src/VortexArena.Legacy/Presentation/LegacyTextLook.cs`. | ◐ 2026-10-08 — applied to the native HUD (bold at 20 of Xonotic's 21 sites), overlays, console, loading screen and native menu. Kerning implemented and equal to DarkPlaces' FreeType in 1,462,050 of 1,462,050 cells. Name-tag sizes fixed. **Open - needs an engine patch:** Godot stores `FT_Get_Advance`'s answer, which for CFF fonts is the unhinted width, where DarkPlaces uses the advance of the hinted glyph; 24,628 of 30,942 glyph cells agree (Unifont all; Xolonium about 70%), so some lines are 3-5% narrow. No Godot API returns the right value. Draft patch (about eight lines in each text server): now `tools/engine-patches/godot-4.6.3-hinted-glyph-advance.patch`. Built locally 2026-10-08 and measured: 30,942 of 30,942 cells equal DarkPlaces. Installed as the local editor (`.godot-bin/`); **not in a published export template yet**, so release exports still have the old widths. The ammo-count size was not a HUD bug: the native player spawns without the Shotgun Xonotic gives (`SpawnSystem.DefaultLoadout`). | `game/text/*`, `game/hud/*`, `game/menu/framework/*`, `game/console/ConsoleOverlay.cs` | — |
+| LC-14 | **Which data and configuration legacy mode mounts** — the player's Xonotic install or a bundled copy. Decision, then implementation (see spec §11). | ⏸ needs a call | `game/DataPaths.cs`, `game/menu/framework/MenuState.cs` | — |
+
+Known gaps carried from LC-1/LC-2, recorded so they are not rediscovered:
+
+- Strings are .NET strings, so byte sequences that are not valid UTF-8 decode to U+FFFD (spec §5).
+- `strtolower`/`strtoupper` use .NET's case tables, not DarkPlaces' Unicode 6.0 tables.
+- `buf_copy` implements the intended copy; this DarkPlaces tree's version has a bug that copies nothing
+  (`prvm_cmds.c:4083`).
+- `objerror` returns after freeing `self`, as DarkPlaces does; it does not abort the call.
+- DarkPlaces' optional garbage collector for leaked zoned strings is not ported; a cap on live zoned
+  strings is the planned guard (the stock program holds about 2,500 after start-up).
+- `whichpack` always answers "" (the virtual filesystem does not expose which pack a file came from).
+- Found while porting, **in the native game**, not fixed: `Engine/Collision/TraceService.cs` grows a
+  `MOVE_MISSILE` box by 15 units against every entity, where DarkPlaces does so only against monsters. Legacy
+  mode works around it; native projectiles are slightly fatter against players than in Xonotic. Needs a play
+  check before changing.
+- `SimulationTickRateTests` has its own repo-root lookup and fails when the test binaries live outside the
+  checkout (`--artifacts-path`); `TestPaths` already has the fix to copy.
+- Changed 2026-10-07 with the owner's approval: `ConfigInterpreter.NestedReferences` defaults to true (two native cvars change,
+  both `""` → `"0"`; pinned by `NestedReferenceDefaultTests`), and `BspCollisionBuilder` computes brush corners in double
+  precision. DarkPlaces does NOT snap brush corners to 1/32 - an earlier note here said it did. Movement feel after the
+  collision change has been checked by test and a scripted run only, not by a person.
+- **Native curved-surface collision default adopted, 2026-11-19.** The recorded Stormkeep walk completed on the former slab profile and on the DarkPlaces profile. Native now selects the original profile by default. The slab override remains available. [Recorded playtest, six brush differences and regression checks](parity/STORMKEEP-COLLISION.md).
+- Found by the server port, **in the native game's collision**, (superseded by the entry above): brush corner points are unsnapped
+  single-precision intersections (a floor at -32 has corners at -31.999998), so a box resting exactly on a floor
+  traces as start-solid where DarkPlaces, which snaps to 1/32, does not. Needs the movement validation suite re-run.
+- The native client runs the same stock configs without `NestedReferences`, so Xonotic's `makesaved` alias blanks
+  cvars there too. Turning it on natively is a behaviour change that needs a look at which cvars change value.
+- `--quit-after-seconds` uses a scene-tree timer, so a multi-second frame stretches it (75 s became about 90 s).
+
+### Mod sandbox
+
+| ID | Task | Status | Touches | Blocked-by |
+|---|---|---|---|---|
+| MS-1 | **Sandbox host** — Wasmtime 48, the `vortex_1` interface, limits, import/export checks, epoch watchdog, command-buffer decoder, WASI stand-ins. | ☑ 2026-10-07 — 34 tests (`ModSandboxTests`, `ModCommandDecoderTests`), Windows x64 only. | `src/VortexArena.Modding/{WasmModSandbox,WasiStubs,ModAbi,ModLimits,IModHost,ModCommandDecoder}.cs` | — |
+| MS-2 | **Manifest and content-addressed cache** — strict manifest parsing, SHA-256-verified store, eviction. | ☑ 2026-10-07 — 25 tests (`ModManifestTests`). | `src/VortexArena.Modding/{ModManifest,ModCache}.cs` | — |
+| MS-3 | **C# guest SDK** — interface reference, `Vortex.Modding` library, `hello-hud` template. | ☑ 2026-10-07 — interface reference, `Vortex.Modding` library, `hello-hud` template; the template compiles to a plain 2.15 MB WebAssembly module (it needs the template's `VortexPlainWasmModule` target: the compiler defaults to a WASI 0.2 component the sandbox cannot load). | `modding-sdk/` | — |
+| MS-4 | **First real C# guest under the sandbox** — build `hello-hud`, record which WASI imports it needs, fix the stand-ins if any must succeed, add it as a test fixture, measure module size and start-up time. | ☑ 2026-10-07 — `hello-hud` runs under the sandbox: 13 WASI imports, all answered; start-up 25 ms; about 6 microseconds a frame over 20,000 frames; 50.5 MiB after start-up and flat. `CSharpGuestTests` runs where the template has been built (the module is not committed). Default memory limit raised 64 → 128 MiB because of the runtime's own 50 MiB. | `modding-sdk/`, `src/VortexArena.Modding/WasiStubs.cs`, `tests/.../Modding/` | MS-3 + WASI SDK |
+| MS-5 | **Godot bridge** — `ModLayer`: records the guest's draw commands and replays them, `mod_load`/`mod_unload`/`mod_status`, `cl_allow_mods`. | ☑ 2026-10-08 — built into the host and **run in a window** (Windows x64, Debug host): `mod_load hello-hud` draws its rectangle and "speed N", and N follows the player (0 standing, 360 running); a test guest showed exact clip rectangles (`ModDrawSegment`), a base-game picture and a base-game sound resolved and started (counted by `mod_status`, not listened to). The state a mod reads is wired from the native game (`NetGame.WireModState`): local player, entities, match, screen; the `flags` fields are 0 (the interface defines no bits). Entity and match records are wired but no guest has read them in the game yet. | `game/modding/{ModLayer,ModDrawSegment}.cs`, `game/net/NetGame.cs`, `game/Shell.cs` | MS-1 |
+| MS-6 | **Per-mod asset scope** — a virtual-filesystem scope so `asset_id` resolves only inside the mod's own packs, and unmounting one pack. Today `ModLayer` resolves pictures and sounds across all mounted game data, and a server-offered mod's packs are downloaded and verified but **not mounted** (`ModLoadPlan.Packs` is where they arrive). Mounting must also cap entry count and expanded size (archive bombs). | ☐ | `src/VortexArena.Formats/Vfs/VirtualFileSystem.cs`, `game/modding/ModLayer.cs` | — |
+| MS-7 | **Offer protocol** — `Offer/Need/Chunk/Ready/Decline/Abort` plus version and interface negotiation, both ends. | ☑ 2026-10-08 — the protocol is a Godot-free library (`ModWire`, `ModOfferClient`, `ModOffer`/`ModOfferPeer`/`ModOfferHub`; `ModWireTests`, `ModOfferFlowTests`, `ModOfferHubTests`) and is **connected to the game**: `NetControl.ModFrame = 25` carries the frames, `ProtocolVersion` is 21, the server offers from the `sv_mod_*` cvars (`ModServerBridge`, attached by `NetGame`), the client answers through `ModLayer`. **Run between two processes** on 127.0.0.1 (spec section 12 lists what was seen). A native server restarts for a map change, so the re-offer is a new connection; `ModServerBridge.LevelChanged` has no caller. Still open: splitting `BuildParity` into a base hash plus content hashes (the manifest's `baseProtocol` carries `BuildParity()` until then); a run across a real network. | `src/VortexArena.Modding/{ModWire,ModOfferClient,ModOfferServer}.cs`, `game/net/{NetProtocol,ClientNet,ServerNet,NetGame}.cs`, `game/modding/ModServerBridge.cs` | MS-2 |
+| MS-8 | **Download pipeline** — in-band, size and time caps, cancellation, into `ModCache`. | ☑ 2026-10-08 for in-band: strictly ordered chunks streamed to disk, per-file and total caps, stall and overall timeouts, cancellation, SHA-256 before a file enters the cache and again at load, server-side upload pacing (`ModCacheWriterTests`, `ModOfferFlowTests`). **Seen in the game**: 2,101 KiB from a native host to a native client in about four seconds, then nothing sent on the next connection (served from the cache). **HTTP is deliberately not built** — a server-chosen URL would make the client send requests wherever the server points (spec section 9.7). | `src/VortexArena.Modding/{ModCache,ModOfferClient,ModOfferServer}.cs` | MS-7 |
+| MS-9 | **Consent and download UI.** | ◐ 2026-10-08 — the rules are built and tested in the library (`ModConsentStore`: allow/deny, once / this server / this mod, always bound to the manifest hash; `ModConsentStoreTests`). The prompt (`ModConsentPrompt`) is built and **was seen**, over the loading screen and over a running match, on a canvas layer of its own above the loading screen (it was hidden under it, and half off the screen, the first time it ran - both fixed). Deny, allow, the remembered answer on a later connection, and the required-mod wording were exercised through `mod_allow` / `mod_deny`. **Still open: nobody has pressed the prompt's function keys (F1-F4); there is no download progress on screen** (one console line and `mod_status`). | `src/VortexArena.Modding/ModConsentStore.cs`, `game/modding/{ModConsentPrompt,ModLayer}.cs` | MS-7 |
+| MS-10 | **Mod channel, both directions** (`send_to_server`, `mod_event`). | ◐ 2026-10-08 — built and tested in the library: needs the manifest's `net` capability, size- and rate-limited at both ends, bounded queues (`ModOfferFlowTests`, `ModClientSessionTests`). The frames now travel over the game connection like the rest of the offer, and the server-side entry points for a mod's server half exist (`ModServerBridge.SendToClient` / `TryReceive`), but **nothing in the game calls them** - there is no server half of any mod yet - so the channel has not carried a message outside the tests. | `src/VortexArena.Modding/{ModOfferClient,ModOfferServer,ModClientSession}.cs`, `game/modding/ModServerBridge.cs` | MS-7 |
+| MS-11 | **Trap smoke test inside Godot** on Windows, Linux and macOS (out-of-bounds, abort, stack overflow, timeout) — checks for signal-handler conflicts between Wasmtime, .NET and Godot. | ◐ 2026-10-08 — **Windows x64 done** (Debug host, the locally built Godot 4.6.3): four guests loaded one after another in one native match - abort, out-of-bounds read, unbounded recursion, endless loop - each disabled with the right reason, the match carried on, and `hello-hud` loaded normally afterwards; a server-offered guest that overran its frame budget was disabled the same way and the host was told (`Faulted`). The guests were WebAssembly text assembled for the run and are not in the repository. **Linux and macOS: not done.** | — | MS-5 |
+| MS-12 | **Packaging** — verify an exported build loads the Wasmtime native library on all six platform/CPU pairs; macOS signing and notarisation; `linux-ppc64le` reports unavailable cleanly. | ☐ | `export_presets.cfg`, `ci/`, `tools/` | MS-5 |
+| MS-13 | **Rust reference guest** and interface conformance tests. | ☐ | `modding-sdk/rust/` | — |
+| MS-14 | **Ship a Wasmtime native library newer than the NuGet package bundles** (48.0.3+ carries the fuel-accounting fix; later ones the WASI advisories). | ☐ | `src/VortexArena.Modding/VortexArena.Modding.csproj` | — |
+| MS-15 | **Compile a server's mod off the main thread and cache the compiled module.** | ☑ 2026-10-08 — `WasmModSandbox.Compile` (any thread) / `Load(compiled, host)`; `ModClientSession.CompileOffThread`; `ModCompileCache` in `<user dir>/modcompiled/` - never the download directory, names computed by the client, a keyed checksum on every entry, anything doubtful deleted and recompiled (spec section 4.1). 22 tests (`ModCompileCacheTests`). Measured with the C# guest: 157-168 ms to compile against 6.5-7.9 ms from the cache; in the game the compile no longer runs on the main thread. | `src/VortexArena.Modding/{WasmModSandbox,ModCompileCache,ModClientSession}.cs`, `game/modding/ModLayer.cs` | MS-1 |
+| MS-16 | **What the first runs in a window left open.** (a) The first mod started in a process costs the main thread 50-75 ms in a Debug host (the guest's own start-up plus the .NET runtime compiling the host's binding code once); measure on a release export and warm the bindings on the worker if it is still visible. (b) A download shows no progress on screen. (c) A pure client stays on the loading screen until it joins the match, so a running mod draws underneath it until then. (d) `mod_load` still compiles inline (a developer command; about 240 ms the first time). (e) A required mod is not enforced against the host's own client by design - say so in the operator documentation when there is some. | ☐ | `game/modding/`, `src/VortexArena.Modding/` | MS-5 |
+
+`cl_allow_mods` stays 0 by default until the checklist in [`specs/modding.md`](specs/modding.md) §11 is complete.
 
 ---
 
@@ -1420,6 +1532,19 @@ Same convention as above: `qcsrc/…` = `Base/data/xonotic-data.pk3dir/qcsrc/…
   - *notes:* Announcer voices currently stomp (no queue/dedup); voice-message/taunt subsystem is registry-only (`PlayVoiceMessage` ignores all VOICETYPE routing and has zero call sites). Mostly gated behind T40 obituary emission existing.
 
 ## TODO-CORE-ZIP — the `-core` split and manifest wiring are still only on a retired branch
+
+> **DEFERRED by decision 2026-07-30.** Wanted eventually, not now. Releases keep shipping the single
+> fat zip until then, which works — it just means a patch release re-pushes the whole ~900 MB to
+> every player instead of only the changed part.
+>
+> **The cost of deferring is not zero, and it is worth knowing which way it runs.** The split is
+> cheapest to introduce BEFORE the launcher serves its first update: once players hold a fat-zip
+> install, moving to core+content pack makes them re-download once during the changeover. So this
+> gets more expensive the longer it waits, not less. The trigger to revisit is "the launcher is about
+> to serve real updates", not a date.
+>
+> Nothing is lost meanwhile: the branch below still has the working implementation, and
+> `make-manifest.py` on `main` already models both zips and can emit the content key.
 
 `feature/launcher-updater` was retired locally on 2026-07-30 (the launcher itself now lives in
 [VortexLauncher](https://github.com/VortexFPS/VortexLauncher)). `tools/make-manifest.py` was recovered

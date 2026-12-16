@@ -41,6 +41,17 @@ _scratch/*
 # (TestResults/) are already covered by the [Tt]est[Rr]esults/ rule above.
 /dist/
 
+# Per-machine ProjectSettings overrides, e.g. `./vx build --no-render-thread`. Godot merges this over
+# project.godot when it RUNS the project and ignores it when the editor exports, so it is a local fallback
+# by construction — and untracked on purpose, because a machine-specific workaround riding along in someone
+# else's commit is precisely what having a separate file avoids.
+/override.cfg
+
+# Repo-local Godot install. tools/lib/find-godot.sh probes this BEFORE PATH, so a clone can pin its own
+# engine without touching the machine and two clones can disagree about the version; `./vx setup` will
+# install here. Never committed — it is a ~100 MB binary, and which one you want is a per-machine choice.
+/.godot-bin/
+
 # Compiled golden-trace generator (the .c source + the generated golden/*.json fixtures ARE tracked)
 /tools/movement-ref/movement_ref
 /tools/movement-ref/movement_ref.exe
@@ -71,3 +82,25 @@ data/maps/
 # Fetched engine export templates (tools/data/fetch-engine-template.py, pinned by
 # tools/engine-patches/engine.lock.json). Build inputs, not source — ~300 MB across three platforms.
 tools/engine-templates/
+
+# ./vx task runner build output (tools/vx/). The shim rebuilds it on demand; never committed.
+/tools/vx/bin/
+/tools/vx/obj/
+
+# Neural-bot training artifacts (planning/neural-bot-lab-migration.md, step 6). A checkpoint is the output
+# of a training run, not source: one stage-6 checkpoint is hundreds of MB and a run writes many of them.
+# Policies are published through releases/object storage with checksums, never committed.
+#
+# `runs/` is deliberately unanchored: train.py --out defaults to a RELATIVE "runs", so it lands wherever
+# the trainer was launched from, and the protective read is the one worth having. Nothing tracked today
+# matches any of these patterns — when the cross-contract schema fixture arrives it will be a small,
+# deliberately tracked .vxpw, and it gets a `!` negation for that exact path rather than loosening these.
+runs/
+*.pt
+*.ckpt
+*.vxpw
+
+# Points the trainer at a built env host (va_neural/env.py, VX_NEURAL_HOST's file equivalent). Untracked for
+# the same reason as /override.cfg above: it holds a path that is true on one machine, and a machine-specific
+# path riding along in someone else's commit is exactly what a separate file exists to prevent.
+neural-host.json

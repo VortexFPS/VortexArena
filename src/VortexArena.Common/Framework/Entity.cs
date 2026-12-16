@@ -41,6 +41,7 @@ public partial class Entity
     // it is the shared engine last-frame velocity snapshot, distinct from OldOrigin the interpolation anchor.)
     public Vector3 Origin, OldOrigin, Velocity, Angles, AVelocity;
     public Vector3 Mins, Maxs, Size, AbsMin, AbsMax, ViewOfs, PunchAngle, PunchVector;
+    public Gameplay.WarpzoneTransformChain? WarpzoneReferenceFrame;
 
     // --- movement / physics ---
     public MoveType MoveType;
@@ -73,6 +74,7 @@ public partial class Entity
 
     // --- scheduling / callbacks ---
     public float NextThink;
+    public long ElectroRubbleOrder;   // zero when absent from Electro’s per-owner orb limit
     public float LTime;               // local time for moving brush entities (PUSH)
     public EntityThink? Think;
     public EntityTouch? Touch;

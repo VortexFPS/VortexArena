@@ -56,6 +56,9 @@ public partial class Entity
     /// </summary>
     public bool DamagedByContents;
 
+    /// <summary>QC <c>.damagedbytriggers</c>: non-creature opt-in for hurt volumes and kill targets.</summary>
+    public bool DamagedByTriggers;
+
     /// <summary>
     /// QC <c>.contents_damagetime</c> (server/main.qc CreatureFrame_hotliquids) — the next sim time this entity
     /// may take liquid content damage (rate-limited by <c>g_balance_contents_damagerate</c>). 0 = ready now.
@@ -139,6 +142,13 @@ public sealed class WeaponSlotState
     /// weapon's refire on every shot (the refire gate). Starts at 0 (ready immediately).
     /// </summary>
     public float AttackFinished;
+
+    /// <summary>
+    /// QC <c>.wframe</c> for the last committed attack: 1 = <c>WFRAME_FIRE1</c>, 2 = <c>WFRAME_FIRE2</c> (0 until
+    /// the first). Set by <c>Weapon.PrepareAttack</c> from <c>Weapon.FireFrameFor</c>; the first-person viewmodel
+    /// plays its <c>fire2</c> clip for FIRE2 — the Shotgun's melee swing is that clip (playtest #84).
+    /// </summary>
+    public int FireAnimFrame;
 
     /// <summary>
     /// QC <c>.weapon_nextthink</c>: server time the scheduled <see cref="WeaponThink"/> fires (the animtime

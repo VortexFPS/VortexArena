@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using Godot;
 using VortexArena.Common.Menu;   // CheckBoxValue (the QC value-pair checkbox math)
+using VortexArena.Common.Services;
 using VortexArena.Engine.Simulation;
 
 namespace VortexArena.Game.Menu;
@@ -24,7 +25,7 @@ public static class Widgets
 
     /// <summary>QC <c>makeXonoticCheckBox(0, cvar, label)</c> — a cvar-bound on/off checkbox.</summary>
     public static CvarCheckBox CheckBox(string cvar, string label, string tooltip = "", string on = "1", string off = "0")
-        => new(cvar, Localization.Tr(label), on, off) { TooltipText = Localization.Tr(tooltip) };
+        => new(CvarUi.EnsureEngine(cvar), Localization.Tr(label), on, off) { TooltipText = Localization.Tr(tooltip) };
 
     /// <summary>
     /// QC <c>makeXonoticCheckBoxEx(yesValue, noValue, cvar, label)</c> — a checkbox that stores one of two
@@ -35,29 +36,29 @@ public static class Widgets
     /// </summary>
     public static CvarValueCheckBox ValueCheckBox(string cvar, float yesValue, float noValue, string label,
         string tooltip = "", params string[] multiCvars)
-        => new(cvar, yesValue, noValue, Localization.Tr(label), multiCvars) { TooltipText = Localization.Tr(tooltip) };
+        => new(CvarUi.EnsureEngine(cvar), yesValue, noValue, Localization.Tr(label), multiCvars) { TooltipText = Localization.Tr(tooltip) };
 
     /// <summary>QC <c>makeXonoticSlider(min, max, step, cvar)</c> — a slider with a live value readout.</summary>
     public static CvarSlider Slider(string cvar, float min, float max, float step, string tooltip = "", Func<float, string>? format = null)
-        => new(cvar, min, max, step, format) { TooltipText = Localization.Tr(tooltip) };
+        => new(CvarUi.EnsureEngine(cvar), min, max, step, format) { TooltipText = Localization.Tr(tooltip) };
 
     /// <summary>QC <c>makeXonoticTextSlider/MixedSlider(cvar)</c> — a labeled discrete chooser bound to a cvar.</summary>
     public static CvarTextSlider TextSlider(string cvar, string tooltip = "")
-        => new(cvar) { TooltipText = Localization.Tr(tooltip) };
+        => new(CvarUi.EnsureEngine(cvar)) { TooltipText = Localization.Tr(tooltip) };
 
     /// <summary>QC <c>makeXonoticRadioButton(group, cvar, value, label)</c> — one option of a cvar-valued radio set.</summary>
     public static CvarRadioButton RadioButton(string cvar, string value, string label, ButtonGroup group, string tooltip = "")
-        => new(cvar, value, Localization.Tr(label), group) { TooltipText = Localization.Tr(tooltip) };
+        => new(CvarUi.EnsureEngine(cvar), value, Localization.Tr(label), group) { TooltipText = Localization.Tr(tooltip) };
 
     /// <summary>QC <c>makeXonoticMixedSlider(cvar)</c> — a DISCRETE slider over labeled values ("Default", a
     /// numeric range, "Infinite") with a live text readout. Chain <see cref="CvarMixedSlider.Add"/> /
     /// <see cref="CvarMixedSlider.AddRange"/> then call <see cref="CvarMixedSlider.Finish"/>.</summary>
     public static CvarMixedSlider MixedSlider(string cvar, string tooltip = "")
-        => new(cvar) { TooltipText = Localization.Tr(tooltip) };
+        => new(CvarUi.EnsureEngine(cvar)) { TooltipText = Localization.Tr(tooltip) };
 
     /// <summary>QC <c>makeXonoticInputBox(cvar)</c> — a text field bound to a string cvar.</summary>
     public static CvarLineEdit InputBox(string cvar, string placeholder = "", string tooltip = "")
-        => new(cvar) { PlaceholderText = Localization.Tr(placeholder), TooltipText = Localization.Tr(tooltip) };
+        => new(CvarUi.EnsureEngine(cvar)) { PlaceholderText = Localization.Tr(placeholder), TooltipText = Localization.Tr(tooltip) };
 
     /// <summary>QC <c>makeXonoticCommandButton(label, command)</c> — a button that runs a console command.</summary>
     public static CommandButton CommandButton(string label, string command, string tooltip = "")
@@ -72,16 +73,57 @@ public static class Widgets
         => new(cvar) { TooltipText = tooltip };
 }
 
+/// <summary>A self-drawn QC item (a picker, a preview) that shows its disabled state itself, at its own
+/// <c>disabledAlpha</c>, rather than being faded by <see cref="CvarUi.SetEnabledRecursive"/>.</summary>
+public interface IQcDisableable
+{
+    bool QcDisabled { get; set; }
+}
+
 /// <summary>Shared helpers for the cvar controls (enable/disable, formatting, store access).</summary>
 internal static class CvarUi
 {
     internal static CvarService Cvars => MenuState.Cvars;
 
+    private static Dictionary<string, string>? s_engineDefaults;
+
+    /// <summary>
+    /// A menu widget bound to one of DarkPlaces' own cvars that this client never declared (v_contrast, r_viewscale,
+    /// snd_channel3volume...) would read 0 where Xonotic's menu reads the engine's default, and show an empty slider
+    /// or a wrong checkbox. Declare it here with DarkPlaces' compiled-in default (<c>CsqcEngineCvars</c>) and its
+    /// archive flag, the way the engine has it before any config runs. Only for cvars the menu binds, so nothing else
+    /// that reads an undeclared cvar as 0 changes behaviour.
+    /// </summary>
+    internal static string EnsureEngine(string? cvar)
+    {
+        if (string.IsNullOrEmpty(cvar) || Cvars.Has(cvar)) return cvar ?? "";
+        s_engineDefaults ??= BuildEngineDefaults();
+        if (s_engineDefaults.TryGetValue(cvar, out string? value))
+        {
+            bool archive = (VortexArena.Legacy.Menu.MenuEngineCvarInfo.Flags(cvar) & VortexArena.Legacy.Menu.MenuEngineCvarInfo.Archive) != 0;
+            Cvars.Register(cvar, value, archive ? CvarFlags.Save : CvarFlags.None, VortexArena.Legacy.Menu.MenuEngineCvarInfo.Description(cvar));
+        }
+        return cvar;
+    }
+
+    private static Dictionary<string, string> BuildEngineDefaults()
+    {
+        var map = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach ((string name, string value) in VortexArena.Legacy.Csqc.CsqcEngineCvars.Defaults) map[name] = value;
+        // DarkPlaces' second names for some (cl_curl_maxdownloads is curl_maxdownloads): the same default.
+        foreach ((string alias, string real) in VortexArena.Legacy.Menu.LegacyConsole.VirtualCvars)
+            if (!map.ContainsKey(alias) && map.TryGetValue(real, out string? value))
+                map[alias] = value;
+        return map;
+    }
+
     /// <summary>Recursively enable/disable a control subtree (buttons/sliders/fields) and dim it when off.</summary>
     internal static void SetEnabledRecursive(Control root, bool enabled)
     {
         Apply(root, enabled);
-        root.Modulate = enabled ? Colors.White : new Color(1, 1, 1, 0.4f);
+        // A control with the QC look draws its own disabled state, faded to SKINALPHA_DISABLED as Xonotic does.
+        bool qcLook = root.HasMeta(QcLook.MetaKey) || root is QcLabel || root is IQcDisableable;
+        root.Modulate = enabled || qcLook ? Colors.White : new Color(1, 1, 1, 0.4f);
     }
 
     private static void Apply(Node node, bool enabled)
@@ -89,6 +131,8 @@ internal static class CvarUi
         switch (node)
         {
             case BaseButton b: b.Disabled = !enabled; break;
+            case QcLabel l: l.Disabled = !enabled; break;
+            case IQcDisableable d: d.QcDisabled = !enabled; break;
             case Slider s: s.Editable = enabled; break;
             case LineEdit le: le.Editable = enabled; break;
             case SpinBox sb: sb.Editable = enabled; break;
@@ -130,7 +174,28 @@ public partial class CvarCheckBox : CheckBox
         _updating = true;
         // "on" by exact string match, or (the common numeric case) any nonzero when on=="1".
         string v = CvarUi.Cvars.GetString(_cvar);
-        ButtonPressed = v == _on || (_on == "1" && v != "" && CvarUi.Cvars.GetFloat(_cvar) != 0f);
+        // An UNSET cvar reads as 0 everywhere else in the port - every reader's fallback, and GetFloat itself.
+        // The widget has to agree, or an INVERTED checkbox (on = "0", e.g. "Use lightmaps" over
+        // mod_q3bsp_nolightmaps) shows unchecked for a cvar whose effective value is exactly its on-value.
+        if (string.IsNullOrEmpty(v))
+            v = "0";
+
+        // "Checked" means NOT the off-value - not "exactly the on-value". The difference matters whenever a
+        // checkbox shares its cvar with a slider (QC makeXonoticSliderCheckBox: "Motion blur" over
+        // r_motionblur, "Extra postprocessing effects" over hud_postprocessing_maxbluralpha). The checkbox
+        // writes one representative on-value, the slider writes a range, and an exact match unticked the box
+        // the moment the slider moved off that one number - which read as the toggle fighting the slider.
+        // Exact string match stays as the fast path so a non-numeric on/off pair still works.
+        if (v == _on)
+        {
+            ButtonPressed = true;
+        }
+        else
+        {
+            float off = float.TryParse(_off, NumberStyles.Float, CultureInfo.InvariantCulture, out float o2) ? o2 : 0f;
+            ButtonPressed = !Mathf.IsEqualApprox(CvarUi.Cvars.GetFloat(_cvar), off);
+        }
+        // (An early return on the exact match used to leave _updating set, so every later click was ignored.)
         _updating = false;
     }
 
@@ -202,21 +267,34 @@ public partial class CvarValueCheckBox : CheckBox
 // ---------------------------------------------------------------------------------------------------------
 
 /// <summary>A cvar-bound slider packing a live value readout, mirroring the QC slider's number display.</summary>
-public partial class CvarSlider : HBoxContainer
+public partial class CvarSlider : HBoxContainer, IQcSlider
 {
     private readonly string _cvar;
     private readonly Func<float, string> _format;
     private readonly HSlider _slider;
     private readonly Label _readout;
+    private readonly int _digits;
+    private float _value;
     private bool _updating;
 
     /// <summary>The inner slider (for callers that need to tweak ticks/size).</summary>
     public HSlider Slider => _slider;
+    /// <summary>The value readout beside it.</summary>
+    public Label Readout => _readout;
+    /// <summary>The cvar this slider edits.</summary>
+    public string Cvar => _cvar;
+    /// <summary>The QC <c>formatString</c> for the default readout ("%sx", "%", "s", ...).</summary>
+    public string FormatString { get; set; } = "";
+    /// <summary>The cvar's own value (QC <c>me.value</c>), unsnapped; null when outside the range, where the QC
+    /// draws no knob and no text.</summary>
+    public double? ShownValue => _value >= _slider.MinValue - 0.0001 && _value <= _slider.MaxValue + 0.0001 ? _value : null;
 
     public CvarSlider(string cvar, float min, float max, float step, Func<float, string>? format = null)
     {
         _cvar = cvar;
-        _format = format ?? CvarUi.Tidy;
+        _digits = QcFormat.Digits(step);
+        // Slider_valueToText: the value to the step's decimals, through the format string.
+        _format = format ?? (v => QcFormat.Special(FormatString, v, _digits));
         SizeFlagsHorizontal = SizeFlags.ExpandFill;
         AddThemeConstantOverride("separation", 8);
 
@@ -244,18 +322,30 @@ public partial class CvarSlider : HBoxContainer
     {
         if (_updating) return;
         _updating = true;
-        _slider.Value = CvarUi.Cvars.GetFloat(_cvar);
-        _readout.Text = _format((float)_slider.Value);
+        _value = CvarUi.Cvars.GetFloat(_cvar);
+        _slider.Value = _value;
+        _readout.Text = ShownValue is null ? "" : _format(_value);
         _updating = false;
     }
 
     private void OnValueChanged(double v)
     {
-        _readout.Text = _format((float)v);
         if (_updating) return;
+        _value = (float)v;
+        _readout.Text = _format((float)v);
         CvarUi.Cvars.Set(_cvar, ((float)v).ToString(CultureInfo.InvariantCulture));
         CvarUi.Cvars.MarkArchived(_cvar);
     }
+}
+
+/// <summary>A slider row: the slider and its value readout (what <see cref="QcLook.Slider{T}"/> draws).</summary>
+public interface IQcSlider
+{
+    HSlider Slider { get; }
+    Label Readout { get; }
+    /// <summary>Where the knob is (QC <c>sliderValue</c>), in the slider's units; null = no knob (out of range, or a
+    /// mixed slider's "Custom").</summary>
+    double? ShownValue => Slider.Value;
 }
 
 // ---------------------------------------------------------------------------------------------------------
@@ -349,13 +439,22 @@ public partial class CvarTextSlider : OptionButton
 /// right (the Create-game Time/Frag/Teams/Bot-skill rows). Reads/writes the cvar like every other bound
 /// widget; the store value snaps to the nearest entry on refresh.
 /// </summary>
-public partial class CvarMixedSlider : HBoxContainer
+public partial class CvarMixedSlider : HBoxContainer, IQcSlider
 {
     private readonly string _cvar;
     private readonly List<(string Label, string Value)> _entries = new();
     private readonly HSlider _slider;
     private readonly Label _readout;
     private bool _updating;
+    private int _digits;
+    private int _index;
+
+    public HSlider Slider => _slider;
+    public Label Readout => _readout;
+    /// <summary>The QC <c>formatString</c> for the stops <see cref="AddRange"/> adds ("%sx", "m", ...); set it first.</summary>
+    public string FormatString { get; set; } = "";
+    /// <summary>The selected stop; null when the cvar holds none of them (QC "Custom": no knob).</summary>
+    public double? ShownValue => _index >= 0 ? _index : null;
 
     public CvarMixedSlider(string cvar)
     {
@@ -384,11 +483,16 @@ public partial class CvarMixedSlider : HBoxContainer
         return this;
     }
 
-    /// <summary>QC <c>e.addRange(min, max, step)</c>: numeric stops labeled by their value.</summary>
+    /// <summary>QC <c>e.addRange(min, max, step)</c>: numeric stops labeled by their value, to the step's decimals
+    /// (MixedSlider_adjustDigitsForStep) and through <see cref="FormatString"/>.</summary>
     public CvarMixedSlider AddRange(float min, float max, float step)
     {
-        for (float v = min; v <= max + 0.001f; v += step)
-            _entries.Add((CvarUi.Tidy(v), v.ToString(CultureInfo.InvariantCulture)));
+        _digits = Math.Max(_digits, QcFormat.Digits(step));
+        for (float v = min; v <= max + step / 2f; v += step)
+        {
+            float id = float.Parse(QcFormat.Decimals(v, _digits), CultureInfo.InvariantCulture);
+            _entries.Add((QcFormat.Special(FormatString, v, _digits), QcFormat.MinDecimals(id)));
+        }
         return this;
     }
 
@@ -409,32 +513,21 @@ public partial class CvarMixedSlider : HBoxContainer
     {
         if (_updating || _entries.Count == 0) return;
         _updating = true;
-        string cur = CvarUi.Cvars.GetString(_cvar);
-        int idx = _entries.FindIndex(e => e.Value == cur);
-        if (idx < 0)
-        {
-            // nearest numeric entry (the store may hold a value between stops)
-            float target = CvarUi.Cvars.GetFloat(_cvar);
-            float best = float.MaxValue;
-            for (int i = 0; i < _entries.Count; i++)
-            {
-                if (float.TryParse(_entries[i].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out float val))
-                {
-                    float d = Math.Abs(val - target);
-                    if (d < best) { best = d; idx = i; }
-                }
-            }
-            if (idx < 0) idx = 0;
-        }
-        _slider.Value = idx;
-        _readout.Text = _entries[idx].Label;
+        // MixedSlider_setValueFromNumberIdentifier: the stop whose number IS the cvar's, else "Custom".
+        float cur = CvarUi.Cvars.GetFloat(_cvar);
+        _index = _entries.FindIndex(e =>
+            float.TryParse(e.Value, NumberStyles.Float, CultureInfo.InvariantCulture, out float val) && val == cur);
+        if (_index >= 0) _slider.Value = _index;
+        _readout.Text = _index >= 0 ? _entries[_index].Label : Localization.Tr("Custom");
         _updating = false;
+        QueueRedraw();
     }
 
     private void OnValueChanged(double v)
     {
         int idx = Mathf.Clamp((int)v, 0, _entries.Count - 1);
-        if (_entries.Count == 0) return;
+        if (_entries.Count == 0 || _updating) return;
+        _index = idx;
         _readout.Text = _entries[idx].Label;
         if (_updating) return;
         CvarUi.Cvars.Set(_cvar, _entries[idx].Value);
@@ -511,8 +604,13 @@ public partial class CvarLineEdit : LineEdit
     private void Refresh()
     {
         if (_updating) return;
+        string value = CvarUi.Cvars.GetString(_cvar);
+        // The box's own edit coming back through the cvar: leave the text and the caret alone.
+        if (value == Text) return;
         _updating = true;
-        Text = CvarUi.Cvars.GetString(_cvar);
+        Text = value;
+        // InputBox_setText: the cursor goes to the end of the new text.
+        CaretColumn = Text.Length;
         _updating = false;
     }
 
@@ -525,8 +623,7 @@ public partial class CvarLineEdit : LineEdit
 
     /// <summary>
     /// QC <c>inputBox.enterText(s)</c>: insert <paramref name="s"/> at the caret (replacing any selection),
-    /// advance the caret past it, and write the cvar — used by the charmap and the name colorpicker to type a
-    /// glyph / a <c>^xRGB</c> color code into this box. Mirrors the engine inputbox's enterText.
+    /// advance the caret past it, and write the cvar. The charmap uses this to type a glyph into the box.
     /// </summary>
     public void InsertAtCaret(string s)
     {
@@ -539,6 +636,39 @@ public partial class CvarLineEdit : LineEdit
         CaretColumn = caret + s.Length;
         CvarUi.Cvars.Set(_cvar, Text);
         CvarUi.Cvars.MarkArchived(_cvar);
+    }
+
+    /// <summary>Apply a picker color using XonoticColorpicker_mouseDrag's caret rules.</summary>
+    public void ApplyColorAtCaret(string code)
+    {
+        string text = Text;
+        int column = CaretColumn;
+        if (HasSelection())
+        {
+            column = GetSelectionFromColumn();
+            int start = Utf16Index(text, column);
+            text = text.Remove(start, Utf16Index(text, GetSelectionToColumn()) - start);
+        }
+
+        int caret = Utf16Index(text, column);
+        string edited = MenuColorCodes.ApplyAtCaret(text, caret, code, out int end);
+        Text = edited;
+        // Removed and inserted color syntax is ASCII, so both index types change by the same amount.
+        CaretColumn = column + end - caret;
+        EmitSignal(SignalName.TextChanged, Text);
+    }
+
+    private static int Utf16Index(string text, int column)
+    {
+        // Godot LineEdit columns count Unicode code points. C# ranges count UTF-16 code units.
+        int index = 0;
+        foreach (var rune in text.EnumerateRunes())
+        {
+            if (column-- == 0)
+                break;
+            index += rune.Utf16SequenceLength;
+        }
+        return index;
     }
 }
 
@@ -641,6 +771,7 @@ public sealed partial class Dependent : Node
     private float _min, _max;
     private bool _negate;
     private string? _stringNotEqual; // non-null → string-compare mode (enabled while cvar != this value)
+    private bool _unsupported;      // true -> permanently disabled, whatever any cvar says
 
     /// <summary>Enable <paramref name="target"/> only while <paramref name="cvar"/> ∈ [min,max] (or ∉, if negate).</summary>
     public static void Bind(Control target, string cvar, float min, float max, bool negate = false)
@@ -663,6 +794,33 @@ public sealed partial class Dependent : Node
         target.AddChild(dep);
     }
 
+    /// <summary>
+    /// Permanently disable <paramref name="target"/> and say why in its tooltip: the control is bound to a
+    /// real cvar that this renderer has no reader for, so toggling it would do nothing.
+    ///
+    /// <para><b>Why disable rather than delete.</b> These cvars are inherited from Xonotic and must keep
+    /// parsing from a config -- a player carrying their Xonotic autoexec should not get "unknown command"
+    /// spam, and a preset that sets one should still apply cleanly. What is wrong is not that the cvar
+    /// exists, it is that the MENU implies the cvar does something here. So the widget stays, shows the
+    /// cvar's real current value, and is greyed with an explanation.</para>
+    ///
+    /// <para>Implemented as an always-false <see cref="Dependent"/> rather than a one-shot
+    /// <c>SetEnabledRecursive</c> call so it re-applies every time the dialog enters the tree, and so it
+    /// cannot be quietly undone by another Dependent on the same control re-enabling it. A control that gets
+    /// this should have its ordinary Bind removed -- two Dependents on one target fight, and which one wins
+    /// depends on which cvar changed last.</para>
+    /// </summary>
+    /// <param name="why">One phrase, user-facing: what is missing, not an internal excuse.</param>
+    public static void Unsupported(Control target, string why)
+    {
+        string tip = target.TooltipText ?? string.Empty;
+        string note = Localization.Tr("Not available in this build:") + " " + Localization.Tr(why);
+        target.TooltipText = tip.Length > 0 ? tip + "\n\n" + note : note;
+
+        var dep = new Dependent { _target = target, _unsupported = true, Name = "Unsupported" };
+        target.AddChild(dep);
+    }
+
     public override void _EnterTree() { CvarUi.Cvars.Changed += OnChanged; Evaluate(); }
     public override void _ExitTree() { CvarUi.Cvars.Changed -= OnChanged; }
 
@@ -670,6 +828,12 @@ public sealed partial class Dependent : Node
 
     private void Evaluate()
     {
+        if (_unsupported)
+        {
+            CvarUi.SetEnabledRecursive(_target, false);
+            return;
+        }
+
         bool enabled;
         if (_stringNotEqual is not null)
         {
@@ -682,5 +846,127 @@ public sealed partial class Dependent : Node
             enabled = _negate ? !inRange : inRange;
         }
         CvarUi.SetEnabledRecursive(_target, enabled);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------
+
+/// <summary>
+/// What the renderer/audio engine is currently RUNNING, as opposed to what the cvars now say. An "Apply"
+/// button is only meaningful when those two have drifted apart, and <see cref="PendingApply"/> uses this to
+/// decide whether the button should be live or greyed.
+///
+/// <para>Recorded by the appliers themselves (<c>ClientSettings.ApplyVideo</c> / <c>ApplyAudio</c>) rather
+/// than by the menu, because they are the only things that know an apply actually happened. That also means a
+/// <c>vid_restart</c> typed at the console updates it, and the boot-time apply seeds it — so opening the
+/// settings screen for the first time correctly shows nothing pending even if a config set an odd value.</para>
+/// </summary>
+public static class AppliedState
+{
+    private static readonly Dictionary<string, string> Applied = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>Event raised after a <see cref="Record"/>, so bound buttons can re-evaluate.</summary>
+    public static event Action? Changed;
+
+    /// <summary>Snapshot the current values of <paramref name="cvars"/> as "this is what is running now".</summary>
+    public static void Record(params string[] cvars)
+    {
+        foreach (string c in cvars)
+            Applied[c] = MenuState.Cvars.GetString(c) ?? string.Empty;
+        Changed?.Invoke();
+    }
+
+    /// <summary>
+    /// True when <paramref name="cvar"/> has been changed since it was last applied. A cvar nobody has ever
+    /// recorded is NOT pending: an un-snapshotted cvar means no applier claims it, and reporting that as
+    /// "needs applying" would light the button up forever.
+    /// </summary>
+    public static bool IsPending(string cvar) =>
+        Applied.TryGetValue(cvar, out string? was)
+        && !string.Equals(was, MenuState.Cvars.GetString(cvar) ?? string.Empty, StringComparison.Ordinal);
+}
+
+/// <summary>
+/// Drives an "Apply immediately" button from the set of cvars its action actually consumes: live while at
+/// least one of them has been changed since it was last applied, greyed otherwise, and greyed permanently
+/// when the set is empty because everything on that tab takes effect the moment it is changed.
+///
+/// <para><b>Why this is worth building rather than leaving the button always-on.</b> An always-live Apply
+/// button teaches the player that settings need applying, which on most of these tabs is false — the great
+/// majority of this port's render cvars are polled every frame and change what you see instantly. The button
+/// then becomes a ritual: people press it after every change, and when it genuinely IS needed there is no
+/// signal to distinguish that case. Greying it turns the button into the answer to "did that take effect?".</para>
+///
+/// <para>The tooltip carries the reasoning, and NAMES the pending cvars when there are some, so the button
+/// can be trusted rather than guessed at.</para>
+/// </summary>
+public sealed partial class PendingApply : Node
+{
+    private Button _target = null!;
+    private string[] _deferred = Array.Empty<string>();
+    private string _liveTip = "";
+
+    /// <summary>
+    /// Bind <paramref name="target"/> to the cvars its command applies. Pass an EMPTY
+    /// <paramref name="deferredCvars"/> when the tab has nothing deferred; <paramref name="nothingDeferredTip"/>
+    /// is then shown permanently and should say why (not merely that the button is off).
+    /// </summary>
+    public static void Bind(Button target, string[] deferredCvars, string nothingDeferredTip)
+    {
+        var pa = new PendingApply
+        {
+            _target = target,
+            _deferred = deferredCvars,
+            _liveTip = nothingDeferredTip,
+            Name = "PendingApply",
+        };
+        target.AddChild(pa);
+    }
+
+    public override void _EnterTree()
+    {
+        CvarUi.Cvars.Changed += OnCvarChanged;
+        AppliedState.Changed += Evaluate;
+        // The button's own Pressed handler runs the command; ours is connected after it, so by the time this
+        // fires the applier has already run and recorded, and the re-evaluate sees the button go grey.
+        _target.Pressed += Evaluate;
+        Evaluate();
+    }
+
+    public override void _ExitTree()
+    {
+        CvarUi.Cvars.Changed -= OnCvarChanged;
+        AppliedState.Changed -= Evaluate;
+        _target.Pressed -= Evaluate;
+    }
+
+    private void OnCvarChanged(string name)
+    {
+        foreach (string c in _deferred)
+            if (string.Equals(c, name, StringComparison.OrdinalIgnoreCase))
+            {
+                Evaluate();
+                return;
+            }
+    }
+
+    private void Evaluate()
+    {
+        if (_deferred.Length == 0)
+        {
+            CvarUi.SetEnabledRecursive(_target, false);
+            _target.TooltipText = Localization.Tr(_liveTip);
+            return;
+        }
+
+        var pending = new List<string>();
+        foreach (string c in _deferred)
+            if (AppliedState.IsPending(c))
+                pending.Add(c);
+
+        CvarUi.SetEnabledRecursive(_target, pending.Count > 0);
+        _target.TooltipText = pending.Count > 0
+            ? Localization.Tr("Apply the changed settings:") + " " + string.Join(", ", pending)
+            : Localization.Tr("Nothing to apply - every setting here already matches what is running.");
     }
 }

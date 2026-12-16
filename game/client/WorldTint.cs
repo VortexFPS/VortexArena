@@ -1,5 +1,6 @@
 using Godot;
 using VortexArena.Formats.Bsp;
+using VortexArena.Formats.Vmap;
 using VortexArena.Game.Menu;
 
 namespace VortexArena.Game;
@@ -70,6 +71,12 @@ public static class WorldTint
     private const string ModelLightGammaCvar = "r_model_light_gamma";
 
     private static bool _registered;
+    private static bool _unlitMap;
+    private static readonly StringName DebugLightingUniform = "native_debug_lighting";
+    private static Vector2 _debugLighting;
+
+    internal static bool FullbrightRequested => MenuState.Cvars.GetFloat("r_fullbright") != 0;
+    internal static int FakelightMode => (int)MenuState.Cvars.GetFloat("r_fakelight");
 
     // Baseline (map/code-driven) effective multipliers, and the value last actually pushed to each global (so a
     // per-frame poll that computes the same value doesn't spam RenderingServer). A separate "cvar active" flag per
@@ -115,8 +122,50 @@ public static class WorldTint
             "editor_bake_range", RenderingServer.GlobalShaderParameterType.Float, 48f);
         RenderingServer.GlobalShaderParameterAdd(
             "editor_deluxe", RenderingServer.GlobalShaderParameterType.Float, 1.0f);
+        // F1-B: the map's baked lightgrid as a GPU 3-D texture, plus its sample scalars. Registered here so
+        // every global the skin shader declares is added in ONE place, before the first shader compiles —
+        // a global a shader declares but nothing registered is a compile error, not a silent default.
+        Client.ModelLighting.EnsureRegistered();
+        // (F4) the realtime-world lightmap dimmer, registered here for the same reason.
+        Client.WorldLightRenderer.EnsureRegistered();
+        // (F9 wiring) the two world-shader toggles the Effects tab always bound: r_glsl_deluxemapping and
+        // mod_q3bsp_nolightmaps. Globals so one call repaints the world, polled below like the tints.
+        RenderingServer.GlobalShaderParameterAdd(
+            "deluxe_enabled", RenderingServer.GlobalShaderParameterType.Float, 1.0f);
+        RenderingServer.GlobalShaderParameterAdd(
+            "world_nolightmaps", RenderingServer.GlobalShaderParameterType.Float, 0.0f);
+        RenderingServer.GlobalShaderParameterAdd(
+            DebugLightingUniform, RenderingServer.GlobalShaderParameterType.Vec2, Vector2.Zero);
+        // A legacy session's frame buffer convention (DisplayFramebuffer); 0 everywhere else.
+        RenderingServer.GlobalShaderParameterAdd(
+            Client.DisplayFramebuffer.Uniform, RenderingServer.GlobalShaderParameterType.Float, 0.0f);
+        // A legacy session's clock for its surface shaders (DpSurfaceShader: cl.time).
+        RenderingServer.GlobalShaderParameterAdd(
+            Loaders.DpSurfaceShader.TimeUniform, RenderingServer.GlobalShaderParameterType.Float, 0.0f);
+        // DarkPlaces' realtime light pass (LightmapShader / PlayerSkinShader light()): r_shadow_usenormalmap, and
+        // the model shadows of r_shadows (their darkening while the pass is on, 0 while it is off).
+        RenderingServer.GlobalShaderParameterAdd(
+            "dp_usenormalmap", RenderingServer.GlobalShaderParameterType.Float, 1.0f);
+        RenderingServer.GlobalShaderParameterAdd(
+            "dp_model_shadow", RenderingServer.GlobalShaderParameterType.Float, 0.0f);
+        // A legacy session's world arithmetic (LightmapShader.GammaSpaceUniform); 0 everywhere else.
+        RenderingServer.GlobalShaderParameterAdd(
+            Loaders.LightmapShader.GammaSpaceUniform, RenderingServer.GlobalShaderParameterType.Float, 0.0f);
         _mapApplied = _entityApplied = Vector3.One;
         _gammaApplied = 0f;
+    }
+
+    /// <summary>
+    /// A legacy session's model lighting: 2 on the model-light global is DarkPlaces' own arithmetic on the stored
+    /// texel values (PlayerSkinShader, "model_light_gamma > 1.5"); leaving puts back what
+    /// <c>r_model_light_gamma</c> last asked for. <paramref name="fullbright"/> is a developer aid (3: every model
+    /// at full light, DarkPlaces' r_fullbright).
+    /// </summary>
+    public static void SetLegacyModelLight(bool legacy, bool fullbright = false)
+    {
+        EnsureRegistered();
+        RenderingServer.GlobalShaderParameterSet(
+            Loaders.PlayerSkinShader.ModelLightGammaUniform, legacy ? (fullbright ? 3f : 2f) : _gammaApplied);
     }
 
     /// <summary>
@@ -178,6 +227,10 @@ public static class WorldTint
     public static void ApplyWorldspawn(BspData? bsp)
     {
         EnsureRegistered();
+        // DP marks Q3 maps lit from assigned lightmaps (including external pages) or non-white vertex RGB.
+        _unlitMap = bsp is not null
+            && !System.Array.Exists(bsp.Faces, face => face.LightmapIndex >= 0)
+            && !System.Array.Exists(bsp.Vertices, vertex => vertex.Color.R != 255 || vertex.Color.G != 255 || vertex.Color.B != 255);
         if (bsp is null || bsp.Entities.Count == 0)
         {
             Reset();
@@ -186,6 +239,26 @@ public static class WorldTint
         System.Collections.Generic.IReadOnlyDictionary<string, string> ws = FindWorldspawn(bsp);
         (Color mapColor, float mapStrength) = ReadTintKeys(ws, "_map_tint", "_map_tint_strength");
         (Color sceneColor, float sceneStrength) = ReadTintKeys(ws, "_scene_tint", "_scene_tint_strength");
+        SetMapTint(mapColor, mapStrength);
+        SetEntityTint(sceneColor, sceneStrength);
+    }
+
+    /// <summary>
+    /// <see cref="VmapDocument"/> counterpart of <see cref="ApplyWorldspawn(BspData?)"/>: applies worldspawn
+    /// <c>_map_tint</c> / <c>_scene_tint</c> keys or resets both tints to identity.
+    /// </summary>
+    public static void ApplyWorldspawn(VmapDocument? doc)
+    {
+        EnsureRegistered();
+        _unlitMap = false;
+        if (doc is null || doc.Entities.Count == 0)
+        {
+            Reset();
+            return;
+        }
+        VmapEntity ws = doc.Worldspawn() ?? doc.Entities[0];
+        (Color mapColor, float mapStrength) = ReadTintKeys(ws.Fields, "_map_tint", "_map_tint_strength");
+        (Color sceneColor, float sceneStrength) = ReadTintKeys(ws.Fields, "_scene_tint", "_scene_tint_strength");
         SetMapTint(mapColor, mapStrength);
         SetEntityTint(sceneColor, sceneStrength);
     }
@@ -247,6 +320,49 @@ public static class WorldTint
             PushEntity(_entityBaseline);
         }
 
+        // r_glsl_deluxemapping (unset = the default 1: deluxe on wherever the map ships the pages) and
+        // mod_q3bsp_nolightmaps (unset = 0: lightmaps on). Change-gated like the gamma toggle below.
+        float dlx = CvarF("r_glsl_deluxemapping", 1f) != 0f ? 1f : 0f;
+        if (dlx != _deluxeApplied)
+        {
+            _deluxeApplied = dlx;
+            RenderingServer.GlobalShaderParameterSet("deluxe_enabled", dlx);
+        }
+        float nolm = CvarF("mod_q3bsp_nolightmaps", 0f) != 0f ? 1f : 0f;
+        if (nolm != _nolmApplied)
+        {
+            _nolmApplied = nolm;
+            RenderingServer.GlobalShaderParameterSet("world_nolightmaps", nolm);
+        }
+
+        int fakelight = FakelightMode;
+        if (FullbrightRequested)
+            SetDebugLighting(new Vector2(1f, 0f));
+        else if (fakelight >= 2 || (fakelight != 0 && _unlitMap))
+            SetDebugLighting(new Vector2(2f, CvarF("r_fakelight_intensity", 0.75f)));
+        else
+            SetDebugLighting(Vector2.Zero);
+
+        // r_shadow_usenormalmap (the Effects tab's "Use normal maps"): a realtime light's N.L and specular.
+        float usenormal = CvarF("r_shadow_usenormalmap", 1f) != 0f ? 1f : 0f;
+        if (usenormal != _useNormalApplied)
+        {
+            _useNormalApplied = usenormal;
+            RenderingServer.GlobalShaderParameterSet("dp_usenormalmap", usenormal);
+        }
+
+        // r_shadow_gloss (the Effects tab's "Gloss"): with DarkPlaces' colour arithmetic the world's specular term
+        // is DarkPlaces' own and 0 removes it, as there (world_gamma_space 3 is the same combine without it).
+        if (Client.NativeColour.Enabled && !Legacy.LegacyColour.Active)
+        {
+            float gloss = CvarF("r_shadow_gloss", 1f) != 0f ? 1f : 3f;
+            if (gloss != _glossApplied)
+            {
+                _glossApplied = gloss;
+                RenderingServer.GlobalShaderParameterSet(Loaders.LightmapShader.GammaSpaceUniform, gloss);
+            }
+        }
+
         // r_model_light_gamma → the grid-lit models' response-curve toggle (unset = the default 0, linear).
         float gamma = CvarF(ModelLightGammaCvar, 0f) > 0.5f ? 1f : 0f;
         if (gamma != _gammaApplied)
@@ -256,7 +372,21 @@ public static class WorldTint
         }
     }
 
+    internal static void ResetDebugLighting() => SetDebugLighting(Vector2.Zero);
+
+    private static void SetDebugLighting(Vector2 state)
+    {
+        if (state == _debugLighting)
+            return;
+        _debugLighting = state;
+        RenderingServer.GlobalShaderParameterSet(DebugLightingUniform, state);
+    }
+
     private static float _gammaApplied;
+    private static float _glossApplied = 1f;
+    private static float _useNormalApplied = 1f;
+    private static float _deluxeApplied = 1f;
+    private static float _nolmApplied;
 
     // ---- internals ----------------------------------------------------------------------------------------
 

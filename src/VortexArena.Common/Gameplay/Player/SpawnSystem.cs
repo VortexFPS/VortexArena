@@ -122,10 +122,37 @@ public static class SpawnSystem
     private const float  DefSuperweaponsTime     = 30f;
 
     /// <summary>
-    /// QC <c>start_weapons</c> for the stock DM loadout: just the Blaster (the always-available sidearm).
-    /// Other weapons are picked up from the map. Kept as NetNames to match <see cref="Player.OwnedWeapons"/>.
+    /// The start weapons when no balance config has been loaded (unit tests, a bare simulation): just the
+    /// Blaster. With a config loaded, <see cref="StartWeaponNames"/> decides. Kept as NetNames to match
+    /// <see cref="Player.OwnedWeapons"/>.
     /// </summary>
     public static readonly string[] DefaultLoadout = { "blaster" };
+
+    /// <summary>
+    /// QC <c>start_weapons</c> without an arena (server/world.qc readlevelcvars, want_weapon): every weapon
+    /// whose <c>g_balance_&lt;weapon&gt;_weaponstart</c> is set, unless a mutator blocks it. Stock Xonotic
+    /// balance sets it for the Blaster and the Shotgun. <c>_weaponstartoverride</c> of 0 or more replaces the
+    /// answer (bit 1 = start with it). Falls back to <see cref="DefaultLoadout"/> when no weapon declares the
+    /// cvar at all, which is the no-config case.
+    /// </summary>
+    public static IReadOnlyList<string> StartWeaponNames()
+    {
+        if (Api.Services is null) return DefaultLoadout;
+        List<string> names = new();
+        bool anyDeclared = false;
+        foreach (Weapon w in Weapons.All)
+        {
+            string start = Api.Cvars.GetString($"g_balance_{w.NetName}_weaponstart");
+            if (string.IsNullOrEmpty(start)) continue;
+            anyDeclared = true;
+            bool want = Api.Cvars.GetFloat($"g_balance_{w.NetName}_weaponstart") != 0f
+                && (w.SpawnFlags & WeaponFlags.MutatorBlocked) == 0;
+            float over = CvarOr($"g_balance_{w.NetName}_weaponstartoverride", -1f);
+            if (over >= 0f) want = ((int)over & 1) != 0;
+            if (want) names.Add(w.NetName);
+        }
+        return anyDeclared ? names : DefaultLoadout;
+    }
 
     /// <summary>Deterministic RNG for spawn selection (QC random()). Seeded so headless sims are reproducible.</summary>
     private static Random _rng = new(0x5EED);
@@ -163,27 +190,13 @@ public static class SpawnSystem
     public static System.Func<Entity, bool>? SpotEvalReject;
 
     /// <summary>
-    /// Port of <c>race_spawns</c> (server/race.qh:16): when true, the Race gametype has registered at least one
-    /// <c>trigger_race_checkpoint</c> that was linked with <c>spawn_evalfunc = trigger_race_checkpoint_spawn_evalfunc</c>
-    /// (server/race.qc:1241 <c>++race_spawns</c>; spawnpoints.qc:246 <c>if(race_spawns) if(!spot.target) return '-1 0 0'</c>).
-    /// A spawnpoint without a target is always rejected on the target-checking path when this is true — only spots
-    /// targeting a checkpoint entity (and passing the checkpoint's spawn_evalfunc) are valid race spawns. Set by
-    /// <see cref="Race.Activate"/> when the map has at least one checkpoint; cleared by
-    /// <see cref="ResetTeamSpawns"/> on map/mode change and by <see cref="Race.Deactivate"/>. Non-race maps leave
-    /// this false, so the gate is a no-op in DM/CTF/etc.
+    /// Set when the map spawns a Race start or checkpoint spot. Such maps require a target even on
+    /// the emergency pass without target evaluation (server/spawnpoints.qc:246).
     /// </summary>
     public static bool RaceSpawnsActive;
 
-    /// <summary>
-    /// Port of the score-rewriting branch of <c>spawn_evalfunc</c> (server/spawnpoints.qc:285:
-    /// <c>spawn_score = targ.spawn_evalfunc(targ, player, spot, spawn_score)</c>): unlike the REJECT path
-    /// (<see cref="SpotEvalReject"/>), this delegate ADDS a priority delta to the spot's score. Race uses it to
-    /// apply <c>SPAWN_PRIO_RACE_PREVIOUS_SPAWN = 50</c> when the spot is the player's last passed checkpoint
-    /// (<c>trigger_race_checkpoint_spawn_evalfunc</c>, server/race.qc:1071). The delegate receives the spot and
-    /// the spawning player; it returns a prio delta (0 = no change, positive = boost). Null = no score adjustment.
-    /// Only consulted on the target-checking spawn path. The active gametype installs this in Activate and clears
-    /// it in Deactivate; <see cref="ResetTeamSpawns"/> also clears it on map/mode change.
-    /// </summary>
+    /// <summary>Race target evaluation for a particular racer. Return a priority bonus or a negative
+    /// value to reject the spot. Only used on the target-checking pass.</summary>
     public static System.Func<Entity, Player, float>? SpotEvalScore;
 
     /// <summary>
@@ -548,17 +561,8 @@ public static class SpawnSystem
         // spawn-control lever Base doesn't have. NoMonsters restores Base's intent (players can't displace spots)
         // while STILL rejecting a spot covered by a closed func_door/plat (Solid.Bsp clips under NoMonsters —
         // WorldOnly would skip those and spawn the player inside the door). Occupied spots are policy (R5), not here.
-        if (Api.Services is not null)
-        {
-            Vector3 place = spot.Origin + new Vector3(0f, 0f, 1f - PlayerMins.Z - 24f);
-            TraceResult bad = Api.Trace.Trace(place, PlayerMins, PlayerMaxs, place, MoveFilter.NoMonsters, forPlayer);
-            if (bad.StartSolid)
-            {
-                if (!CvarBool("g_spawnpoints_auto_move_out_of_solid", true)
-                    || !RelocateSpawnOutOfSolid(spot, forPlayer))
-                    return (-1f, 0f); // couldn't get out of solid (or relocation disabled) — drop the spot
-            }
-        }
+        if (!CanPlaceSpawn(spot, forPlayer))
+            return (-1f, 0f);
 
         // QC seeds 'shortest' with vlen(world.maxs - world.mins); without world bounds here we use a large
         // constant so a spot with no nearby players still gets a high (good) weight.
@@ -597,13 +601,13 @@ public static class SpawnSystem
         // into the same fight" loop and the killer's re-aim camp. Off by default (a pure divergence from Base).
         prio = MathF.Max(0f, prio - DeathAvoidPenalty(forPlayer, spot));
 
-        // QC Spawn_Score spawn_evalfunc score-rewriting branch (server/spawnpoints.qc:285): after computing the base
-        // (prio, weight), pass the score through any installed spawn_evalfunc that can ADD to the priority (rather than
-        // just veto the spot). Race installs trigger_race_checkpoint_spawn_evalfunc (server/race.qc:1055/1071) which
-        // adds SPAWN_PRIO_RACE_PREVIOUS_SPAWN=50 when the spot is the player's last passed checkpoint, biasing the
-        // scorer toward respawning the racer at the checkpoint they most recently crossed. Only on the target-check path.
         if (targetCheck && SpotEvalScore is not null)
-            prio += SpotEvalScore(spot, forPlayer);
+        {
+            float adjustment = SpotEvalScore(spot, forPlayer);
+            if (adjustment < 0f)
+                return (-1f, 0f);
+            prio += adjustment;
+        }
 
         // MUTATOR_CALLHOOK(Spawn_Score, player, spawn_spot, spawn_score) — server/spawnpoints.qc Spawn_Score.
         // Mutators bias a spot's priority here: spawn_unique demotes a repeat spot, spawn_near_teammate
@@ -615,6 +619,17 @@ public static class SpawnSystem
         shortest = ss.Weight;
 
         return (prio, shortest);
+    }
+
+    internal static bool CanPlaceSpawn(Entity spot, Entity? ignore = null)
+    {
+        if (Api.Services is null)
+            return true;
+
+        Vector3 place = spot.Origin + new Vector3(0f, 0f, 1f - PlayerMins.Z - 24f);
+        TraceResult trace = Api.Trace.Trace(place, PlayerMins, PlayerMaxs, place, MoveFilter.NoMonsters, ignore);
+        return !trace.StartSolid || (CvarBool("g_spawnpoints_auto_move_out_of_solid", true)
+            && RelocateSpawnOutOfSolid(spot, ignore));
     }
 
     /// <summary>
@@ -915,7 +930,7 @@ public static class SpawnSystem
     /// The trace is the PutPlayerInServer placement box (player hull at spot.origin + the z-nudge), so a success
     /// here guarantees the player lands clear.
     /// </summary>
-    private static bool RelocateSpawnOutOfSolid(Entity spot, Player forPlayer)
+    private static bool RelocateSpawnOutOfSolid(Entity spot, Entity? forPlayer)
     {
         if (Api.Services is null)
             return false;
@@ -957,7 +972,7 @@ public static class SpawnSystem
     /// state, give the starting loadout, clear the dead state, and place it at <paramref name="sp"/>.
     /// Faithfully mirrors the QC field assignments in order; deferred mechanics flagged inline.
     /// </summary>
-    public static void PutPlayerInServer(Player p, SpawnPoint sp, bool warmup = false)
+    public static void PutPlayerInServer(Player p, SpawnPoint sp, bool warmup = false, bool? restartAfterCountdown = null)
     {
         // --- physics / solidity (QC: set_movetype WALK; solid SLIDEBOX; takedamage AIM; flags FL_CLIENT) ---
         p.MoveType = MoveType.Walk;
@@ -972,6 +987,7 @@ public static class SpawnSystem
         // reset. Without this, after the first death+respawn the player stayed flagged a corpse forever: it could
         // never re-enter PlayerDamage (so it couldn't die again or award a frag) and was bullet-penetrable.
         p.IsCorpse = false;
+        p.CorpseHullPending = false;
         // [W14b Stage 4] QC PutPlayerInServer: animdecide_setstate(this, 0, false) (player.qc:150) clears the death
         // anim state on (re)spawn. The port's upper-action latch carries the DIE1/DIE2 overlay (set on death, never
         // windowed), so it MUST be cleared here or GetUpperAnim would keep returning DEAD priority on the live
@@ -1105,6 +1121,7 @@ public static class SpawnSystem
         // QC client.qc:690 `this.spawn_time = time;` — stamp the player's most-recent spawn time for the CTS
         // trigger_multiple per-client wait buffer ("haven't respawned since triggering" check in multi_trigger).
         p.SpawnTime = now;
+        p.SpawnParity = !p.SpawnParity;
         // Honor an explicit g_spawnshieldtime 0 (disable the shield) — CvarOr distinguishes unset from 0 (SPAWN5).
         p.SpawnShieldExpire = now + CvarOr(CvarSpawnShieldTime, DefSpawnShieldTime);
 
@@ -1122,11 +1139,11 @@ public static class SpawnSystem
         // the pre-match countdown is running and the player is frozen. Without this a player who spawns at the
         // start of a countdown has already burned through their rot-pause by the time the match goes live.
         // StartItem.GameStartTimeProvider is the same host-wired seam DamageSystem/CampcheckMutator etc. use
-        // for game_starttime; sv_ready_restart_after_countdown is read via the cvar facade (default 0).
+        // for game_starttime. The server supplies the effective level restart rule.
         float gameStartTime = StartItem.GameStartTimeProvider?.Invoke() ?? 0f;
         if (gameStartTime > now)
         {
-            bool afterCountdown = CvarOr("sv_ready_restart_after_countdown", 0f) != 0f;
+            bool afterCountdown = restartAfterCountdown ?? (CvarOr("sv_ready_restart_after_countdown", 0f) != 0f);
             if (!afterCountdown)
             {
                 float countdownRemaining = gameStartTime - now;
@@ -1171,27 +1188,22 @@ public static class SpawnSystem
         // aim reset and fixangle/v_angle are client-render / bot-AI concerns handled by the renderer and bot
         // agents; the server-authoritative owned-weapon set + the player model (above) are applied here.
 
-        // QC wr_resetplayer (server/client.qc:800 FOREACH(Weapons, true, it.wr_resetplayer(...))): Base runs
-        // wr_resetplayer for EVERY registered weapon on respawn, not just the held one (e.g. Hagar clears loaded
-        // rockets, porto clears porto_current). The held-weapon dispatch below covers the common case; the porto
-        // latch in particular must be cleared on respawn even when the player isn't holding porto (a placed/queued
-        // porto from a prior life would otherwise keep the single-portal latch set), so dispatch porto's reset
-        // unconditionally for an owned-but-not-held porto.
-        Weapon? current = null;
-        for (int slot = 0; slot < WeaponFireDriver.MaxWeaponSlots; ++slot)
-        {
-            Weapon? wep = null;
-            if (slot == 0)
-                wep = current = Inventory.CurrentWeapon(p); // the active weapon after SwitchToBest above
-            // Slot 0 is populated; higher slots (future dual-wield) are empty. Call WrResetPlayer for all populated slots.
-            if (wep is not null)
-            {
-                var weaponentity = new WeaponSlot(slot);
-                wep.WrResetPlayer(p, weaponentity);
-            }
-        }
-        if (Registry<Weapon>.ByName("porto") is { } porto && porto != current)
-            porto.WrResetPlayer(p, new WeaponSlot(0));
+        // QC wr_resetplayer (server/client.qc:802 FOREACH(Weapons, true, it.wr_resetplayer(it, this))): Base runs
+        // wr_resetplayer for EVERY registered weapon on respawn, not just the held one — the state a weapon parks
+        // on the player outlives the life that created it (Hagar's loaded rockets, porto's single-portal latch,
+        // the Vortex's charge), so resetting only what happens to be in hand leaves the rest carrying over.
+        //
+        // This used to dispatch the HELD weapon only, plus an unconditional porto special-case bolted on for the
+        // one latch that visibly broke. Running the full registry (as Base does) subsumes that special-case and
+        // is what makes Vortex.WrResetPlayer reachable at all: you respawn holding the Blaster, so a held-only
+        // dispatch would never seed the Vortex charge for the life that follows.
+        //
+        // QC's wr_resetplayer takes no weaponentity and loops MAX_WEAPONSLOTS internally; the port's hook is
+        // per-slot, so the slot loop lives here. Higher slots are unpopulated today (future dual-wield) but are
+        // reset anyway — that IS the QC behaviour, and a reset of empty per-slot state is a no-op.
+        foreach (Weapon wep in Registry<Weapon>.All)
+            for (int slot = 0; slot < WeaponFireDriver.MaxWeaponSlots; ++slot)
+                wep.WrResetPlayer(p, new WeaponSlot(slot));
     }
 
     /// <summary>
@@ -1231,9 +1243,7 @@ public static class SpawnSystem
         // QC world.qc:2004-2006: s = cvar_string("g_weaponarena"); MUTATOR_CALLHOOK(SetWeaponArena, s);
         // The arena string defaults to the g_weaponarena cvar; a gametype/mutator overrides it in its hook
         // (CA/LMS force "most", Mayhem "most_available"; instagib/overkill/melee force "off").
-        var arenaArgs = new MutatorHooks.SetWeaponArenaArgs(CvarStr("g_weaponarena"));
-        MutatorHooks.SetWeaponArena.Call(ref arenaArgs);
-        WepSet arena = ExpandWeaponArena(arenaArgs.Arena, out bool arenaActive);
+        WepSet arena = ExpandWeaponArena(ResolveWeaponArena(), out bool arenaActive);
 
         if (arenaActive)
         {
@@ -1249,8 +1259,8 @@ public static class SpawnSystem
         }
         else
         {
-            // No arena: the normal DM start weapons (just the Blaster sidearm; other weapons are map pickups).
-            foreach (string w in DefaultLoadout) l.Weapons.Add(w);
+            // No arena: the balance config's start weapons (stock: Blaster and Shotgun; the rest are pickups).
+            foreach (string w in StartWeaponNames()) l.Weapons.Add(w);
         }
 
         // QC world.qc:2106-2110: g_balance_superweapons_time < 0 ⇒ IT_UNLIMITED_SUPERWEAPONS;
@@ -1269,6 +1279,12 @@ public static class SpawnSystem
         MutatorHooks.SetStartItems.Call(ref args);
         return args.Loadout;
     }
+
+    private static string ResolveWeaponArena() => MutatorHooks.FireSetWeaponArena(CvarStr("g_weaponarena"));
+
+    internal static bool WeaponArenaActive() => IsWeaponArena(ResolveWeaponArena());
+
+    private static bool IsWeaponArena(string arena) => !string.IsNullOrEmpty(arena) && arena is not ("0" or "off");
 
     /// <summary>
     /// Port of the <c>g_weaponarena</c> string → weapon-set expansion in <c>readplayerstartcvars()</c>
@@ -1293,12 +1309,11 @@ public static class SpawnSystem
     /// </summary>
     public static WepSet ExpandWeaponArena(string arena, out bool active)
     {
-        active = false;
+        active = IsWeaponArena(arena);
         var set = new WepSet();
-        if (string.IsNullOrEmpty(arena) || arena == "0" || arena == "off")
+        if (!active)
             return set; // no arena — caller keeps the stock start weapons
 
-        active = true;
         switch (arena)
         {
             case "all":
@@ -1455,9 +1470,7 @@ public static class SpawnSystem
         // QC world.qc:2130: with an active weapon arena, warmup_start_weapons = start_weapons — warmup mirrors
         // the live arena set (CA/LMS/Mayhem keep their full arsenal in warmup). Run the SetWeaponArena seam to
         // see if an arena is in force before the allguns/normal split below.
-        var warmArenaArgs = new MutatorHooks.SetWeaponArenaArgs(CvarStr("g_weaponarena"));
-        MutatorHooks.SetWeaponArena.Call(ref warmArenaArgs);
-        WepSet warmArena = ExpandWeaponArena(warmArenaArgs.Arena, out bool warmArenaActive);
+        WepSet warmArena = ExpandWeaponArena(ResolveWeaponArena(), out bool warmArenaActive);
         var warmFlags = new StartLoadout();
         var warmupLoadout = new StartLoadout();
 
@@ -1487,7 +1500,7 @@ public static class SpawnSystem
         }
         else
         {
-            foreach (string w in DefaultLoadout)
+            foreach (string w in StartWeaponNames())
             {
                 warmupLoadout.Weapons.Add(w);
                 if (Weapons.ByName(w) is { } wep) p.OwnedWeaponSet.Add(wep);

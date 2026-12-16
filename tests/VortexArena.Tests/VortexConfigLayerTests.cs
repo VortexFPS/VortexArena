@@ -53,14 +53,20 @@ public class VortexConfigLayerTests
         var cvars = new CvarService();
         var interp = ConfigLoader.LoadServerConfig(cvars, DiskReader);
 
-        // The whole of the old physicsBryan.cfg: stock physicsX plus one port-added knob. Default is -1
-        // (disabled), so a layer that silently stopped loading would leave this at -1 and simply play
-        // like stock — the exact symptom nobody noticed last time.
-        Assert.Equal(1f, cvars.GetFloat("sv_step_upspeed_max"));
+        // sv_step_upspeed_max was this layer's canary until playtest 2026-07-31 #71 set it back to -1: at 1
+        // it capped the upward velocity carried through a step-up to 1 qu/s, which Xonotic never does (and it
+        // was the port's only shipped physics value that differed from Xonotic). It now matches the
+        // compiled-in default, so it can no longer prove the layer LOADED: -1 is what you get either way.
+        Assert.Equal(-1f, cvars.GetFloat("sv_step_upspeed_max"));
+        Assert.Equal(-1f, cvars.GetFloat("g_physics_bryan_step_upspeed_max"));
 
-        // PhysicsPreset.Resolve reads g_physics_<set>_* first and falls back to the global cvar, so the
-        // per-set value is what makes the client-selectable "bryan" set carry its own value.
-        Assert.Equal(1f, cvars.GetFloat("g_physics_bryan_step_upspeed_max"));
+        // So the canary moves to the one value only this layer can produce: it restates
+        // g_physics_clientselect_options with "warsow bryan" appended (a cvar assignment cannot append,
+        // see vortex-physics.cfg). Upstream's list ends at "xdf". If the layer silently stopped loading,
+        // this reverts to the upstream string — the exact class of failure that went unnoticed last time.
+        string sets = cvars.GetString("g_physics_clientselect_options");
+        Assert.Contains("bryan", sets);
+        Assert.Contains("warsow", sets);
 
         _out.WriteLine($"chain: {interp.CvarsAssigned} cvars, {interp.FilesExecuted} files, "
                        + $"{interp.FilesMissing} missing");
@@ -135,6 +141,104 @@ public class VortexConfigLayerTests
 
         Assert.Equal(2f, cvars.GetFloat("vid_fullscreen"));  // EXCLUSIVE fullscreen, not desktop-fullscreen
         Assert.Equal(0f, cvars.GetFloat("vid_vsync"));       // off; measured -0.5 ms/frame and better lows
+    }
+
+    /// <summary>
+    /// Nades leave down the crosshair. Upstream biases them sideways twice — <c>g_nades_throw_offset</c>
+    /// "0 -25 0" spawns 25qu to the thrower's left (mutators.cfg:198) while the throw velocity carries a
+    /// rightward term — so this loads the REAL server chain, not the layer alone: mutators.cfg ships the
+    /// upstream value and the point is that the layer's later <c>set</c> beats it. A layer that stopped
+    /// loading would leave nades throwing crooked and nothing else would fail.
+    /// </summary>
+    /// <summary>
+    /// The server runs 64 Hz -- Xonotic's SHIPPED default (xonotic-common.cfg sys_ticrate 0.015625, paired
+    /// with cl_netfps 64), which is what Vortex matches (Bryan 2026-08-03). The DP ENGINE default (1/72 s)
+    /// is what the port used to hardcode. Loads the REAL server chain like the nade test, so a layer that
+    /// stopped loading fails here loudly. 1/64 is exactly representable in float, hence the exact Equal.
+    /// </summary>
+    [Fact]
+    public void Layer_Sets_The_64Hz_Tick()
+    {
+        RequireCoreContent();
+        var cvars = new CvarService();
+        ConfigLoader.LoadServerConfig(cvars, DiskReader);
+        Assert.Equal(0.015625f, cvars.GetFloat("sys_ticrate"));
+    }
+
+    /// <summary>
+    /// 32 server slots, not upstream's 16 — the number that decides how many bots a solo host can field
+    /// (slots minus your own). Loads the REAL server chain so the layer's <c>maxplayers 32</c> has to beat
+    /// xonotic-server.cfg:31's <c>maxplayers 16</c>, which is the whole point.
+    ///
+    /// <para>Asserts through <c>ServerSlots</c> rather than the cvar store precisely because there IS no cvar:
+    /// <c>maxplayers</c> is a command. A regression to <c>set maxplayers 32</c> in the layer would leave a
+    /// plausible-looking cvar behind and the real slot count at 16 — the exact failure this port already had
+    /// once — so the cvar must stay absent for this to be right.</para>
+    /// </summary>
+    [Fact]
+    public void Layer_Sets_32_Server_Slots()
+    {
+        RequireCoreContent();
+        ServerSlots.Reset();
+        try
+        {
+            var cvars = new CvarService();
+            ConfigLoader.LoadServerConfig(cvars, DiskReader);
+
+            Assert.Equal(32, ServerSlots.MaxClientsNext);
+            Assert.False(cvars.Has("maxplayers"), "maxplayers is a command — the layer must not `set` it.");
+        }
+        finally
+        {
+            ServerSlots.Reset(); // process-global (DP svs), so don't leak it into the next test
+        }
+    }
+
+    /// <summary>
+    /// The menu's half of the same default. Create Game feeds <c>menu_maxplayers</c> into <c>maxplayers</c>
+    /// (QC menu_loadmap_prepare, commands.cfg:114), so leaving this at upstream's 16 would mean every
+    /// menu-started match quietly re-imposed the old cap over the server default above.
+    /// </summary>
+    [Fact]
+    public void Layer_Sets_The_Menu_Slot_Default_To_Match()
+    {
+        RequireCoreContent();
+        var cvars = new CvarService();
+        // The client entry ships the seta this overrides, so load it too — the real boot ordering.
+        ConfigLoader.Load(cvars, DiskReader, "xonotic-client.cfg", ConfigLoader.VortexCommonEntry);
+        Assert.Equal(32f, cvars.GetFloat("menu_maxplayers"));
+    }
+
+    [Fact]
+    public void Layer_Centers_The_Nade_Throw()
+    {
+        RequireCoreContent();
+        var cvars = new CvarService();
+        ConfigLoader.LoadServerConfig(cvars, DiskReader);
+
+        // Overrides mutators.cfg:198's "0 -25 0".
+        Assert.Equal("0 0 0", cvars.GetString("g_nades_throw_offset"));
+
+        // Port-added: upstream hardcodes these weights in sv_nades.qc with a right component (0.05 on the
+        // weapon_drop path, 0.1 on offhand). "forward right up" — the middle term is the one that matters.
+        Assert.Equal("0.75 0 0.2", cvars.GetString("g_nades_throw_dir"));
+        Assert.Equal("0.7 0 0.2", cvars.GetString("g_nades_throw_dir_offhand"));
+    }
+
+    /// <summary>
+    /// Shots leave the barrel <c>cl_gunalign</c> picks, not the eye line: the layer's <c>g_shootfromeye 0</c>
+    /// has to beat xonotic-server.cfg:201's <c>1</c>, so this loads the REAL server chain (playtest-bugs #62).
+    /// </summary>
+    [Fact]
+    public void Layer_Fires_From_The_Barrel_Not_The_Eye()
+    {
+        RequireCoreContent();
+        var cvars = new CvarService();
+        ConfigLoader.LoadServerConfig(cvars, DiskReader);
+
+        Assert.Equal(0f, cvars.GetFloat("g_shootfromeye"));
+        Assert.Equal(0f, cvars.GetFloat("g_shootfromcenter"));
+        Assert.Equal("", cvars.GetString("g_shootfromfixedorigin"));
     }
 
     /// <summary>

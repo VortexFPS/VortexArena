@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Text;
 using Godot;
 using VortexArena.Common.Config;
@@ -60,6 +61,8 @@ public static class BindInput
         ["togglezoom"] = "togglezoom",
         ["scoreboard"] = "+showscores",
         ["screenshot"] = "screenshot",
+        ["botpolicies"] = "menu_showbotpolicies",
+        ["here_waypoint"] = "waypoint_here_crosshair",
         // communication / misc (one-shots)
         ["chat"] = "messagemode",
         ["chat_team"] = "messagemode2",
@@ -175,6 +178,8 @@ public static class BindInput
     /// </summary>
     public static void WriteBindings(StringBuilder sb)
     {
+        // DarkPlaces clears the default table first so an explicitly unbound key stays unbound on reload.
+        sb.Append("unbindall\n");
         foreach (KeyValuePair<string, string> kv in BindTable.List())
             sb.Append($"bind \"{Escape(kv.Key)}\" \"{Escape(kv.Value)}\"\n");
     }
@@ -213,9 +218,25 @@ public static class BindInput
             case InputEventKey k:
                 if (k.Echo)
                     return;
+                // Ctrl+F11 belongs to the developer frame profiler. Do not also run F11's normal menu bind.
+                if (k.Keycode == Key.F11 && k.CtrlPressed)
+                    return;
                 string? kk = KeyString(k);
                 if (kk != null)
                     BindTable.HandleBind(kk, k.Pressed, runCommand);
+                break;
+            case InputEventMouseButton { ButtonIndex: MouseButton.WheelUp or MouseButton.WheelDown } wheel:
+                // DP vid_sdl.c: one MWHEELUP/MWHEELDOWN press + release per WHOLE notch. Godot's own release
+                // (sent straight after each wheel press) is dropped; the pairs are made here.
+                if (!wheel.Pressed)
+                    return;
+                bool up = wheel.ButtonIndex == MouseButton.WheelUp;
+                string wk = up ? "MWHEELUP" : "MWHEELDOWN";
+                for (int n = Wheel.Clicks(up, wheel.Factor); n > 0; n--)
+                {
+                    BindTable.HandleBind(wk, true, runCommand);
+                    BindTable.HandleBind(wk, false, runCommand);
+                }
                 break;
             case InputEventMouseButton m:
                 string? mk = MouseString(m.ButtonIndex);
@@ -224,6 +245,9 @@ public static class BindInput
                 break;
         }
     }
+
+    /// <summary>Whole wheel notches from Godot's fractional wheel events (see <see cref="WheelAccumulator"/>).</summary>
+    private static readonly WheelAccumulator Wheel = new();
 
     /// <summary>
     /// Resolve a fresh key/mouse PRESS to the console command bound to that key (DP key→bind lookup), or null for
@@ -247,6 +271,30 @@ public static class BindInput
     }
 
     private static string? NullIfEmpty(string s) => string.IsNullOrEmpty(s) ? null : s;
+
+    /// <summary>The bind-table key a key or mouse-button press encodes to (what <see cref="BindTable"/> is keyed
+    /// by), or null for anything else — for the menu's key binder, which binds the next key pressed.</summary>
+    public static string? EventKey(InputEvent ev) => ev switch
+    {
+        InputEventKey k => KeyString(k),
+        InputEventMouseButton m => MouseString(m.ButtonIndex),
+        _ => null,
+    };
+
+    /// <summary>
+    /// The DarkPlaces name of a bind-table key (keys.c keynames: <c>w</c>, <c>UPARROW</c>, <c>MOUSE1</c>), the
+    /// reverse of <see cref="TranslateEngineKey"/> — what the key binder shows, as Xonotic's menu does with
+    /// keynumtostring. A letter is lower case there, as its key number is the lower-case character.
+    /// </summary>
+    public static string EngineKeyName(string key)
+    {
+        if (key.Length == 1)
+            return char.IsLetter(key[0]) ? char.ToLowerInvariant(key[0]).ToString() : key;
+        foreach (KeyValuePair<string, Key> kv in EngineNameToGodotKey)
+            if (string.Equals(OS.GetKeycodeString(kv.Value), key, StringComparison.OrdinalIgnoreCase))
+                return kv.Key;
+        return key;
+    }
 
     // ---- key encoding (canonical strings shared with KeyBindings; edge-independent) ----------------------
 
@@ -278,8 +326,42 @@ public static class BindInput
         MouseButton.Xbutton2 => "MOUSE5",
         MouseButton.WheelUp => "MWHEELUP",
         MouseButton.WheelDown => "MWHEELDOWN",
+        // The horizontal wheel (WheelLeft/WheelRight) stays unbound, as in DP ("TODO support wheel x direction",
+        // vid_sdl.c), and Godot reports no button past XBUTTON2, so DP's MOUSE6..MOUSE16 cannot occur either.
         _ => null,
     };
+
+    /// <summary>
+    /// Every key string the console can meaningfully complete for <c>bind</c>/<c>unbind</c>: the canonical mouse
+    /// names, A–Z and 0–9, and each named key from the engine table in the spelling
+    /// <see cref="TranslateEngineKey"/> produces (which is what <see cref="BindTable"/> is keyed by, so a
+    /// completed name binds rather than silently doing nothing).
+    ///
+    /// <para>A port addition — DP does not complete key names at all; its Tab falls through to matching
+    /// <c>MOUSE1</c> against cvar names and finds nothing. Built once and cached.</para>
+    /// </summary>
+    public static IReadOnlyList<string> CompletionKeyNames => _completionKeyNames ??= BuildKeyNames();
+
+    private static IReadOnlyList<string>? _completionKeyNames;
+
+    private static IReadOnlyList<string> BuildKeyNames()
+    {
+        var names = new SortedSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "MOUSE1", "MOUSE2", "MOUSE3", "MOUSE4", "MOUSE5", "MWHEELUP", "MWHEELDOWN",
+        };
+        for (char c = 'A'; c <= 'Z'; c++)
+            names.Add(c.ToString());
+        for (char c = '0'; c <= '9'; c++)
+            names.Add(c.ToString());
+        foreach (Key godot in EngineNameToGodotKey.Values)
+        {
+            string s = OS.GetKeycodeString(godot);
+            if (!string.IsNullOrEmpty(s))
+                names.Add(s);
+        }
+        return names.ToList();
+    }
 
     // =====================================================================================================
     //  engine key name → canonical key string (keys.c key name table → what a live event encodes to)

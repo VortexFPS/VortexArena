@@ -17,8 +17,9 @@ namespace VortexArena.Game.Client;
 ///
 /// <para>Requests carry a <see cref="Priority"/> (a viewmodel swap the player is waiting on = High, a distant
 /// player's model = Low); the main-thread drain always builds the highest-priority ready job first. The off-
-/// thread phase produces a value of type <c>T</c>; <c>onMain</c> consumes it on the main thread. A null off-
-/// thread result (a missing/failed asset) is dropped silently.</para>
+/// thread phase produces a value of type <c>T</c>; <c>onMain</c> consumes it on the main thread. A null
+/// off-thread result (a missing or failed asset) is STILL DELIVERED — <c>onMain</c> fires exactly once per
+/// request, so a caller chaining work through the callback cannot be stranded by a failure.</para>
 ///
 /// <para>This is the general mechanism; the felt cold-load cases are already covered eagerly (A3 precaches all
 /// weapons/combat-sounds/default models, S3 idle-warms the rest), so today it is wired for the idle player-model
@@ -30,8 +31,29 @@ public partial class BackgroundAssetStreamer : Node
     public enum Priority { High = 0, Low = 1 }
 
     /// <summary>Main-thread build budget per frame (ms). One ready job always runs even if it overshoots, so a
-    /// single heavy build can't deadlock the queue; the loop then stops until next frame.</summary>
+    /// single heavy build can't deadlock the queue; the loop then stops until next frame — and the overshoot is
+    /// then PAID BACK by sitting out the following frames (see <see cref="_debtMs"/>), so the budget bounds the
+    /// AVERAGE cost per frame even though a single job is indivisible.</summary>
     [Export] public double BudgetMs { get; set; } = 2.0;
+
+    /// <summary>
+    /// Unpaid overshoot from previous frames, in ms. "Run at least one job per frame" is what keeps an
+    /// indivisible build from deadlocking the queue, but on its own it also makes the budget a fiction: when
+    /// every ready job costs far more than <see cref="BudgetMs"/>, the drain runs one anyway, EVERY frame, and
+    /// a queue of heavy builds becomes a solid wall of long frames rather than a spread of short ones. (That is
+    /// exactly how the menu asset warm froze the main menu at ~1 fps for its first seconds: a 2 ms budget
+    /// against ~900 ms skeletal builds.) So an overshoot is now recorded here and worked off by skipping whole
+    /// frames — the queue still drains, one job at a time, at an amortised cost of <see cref="BudgetMs"/> per
+    /// frame. Capped at <see cref="MaxDebtFrames"/>×budget so one pathological job can't stall the queue for
+    /// minutes.
+    /// </summary>
+    private double _debtMs;
+
+    /// <summary>Ceiling on accumulated debt, expressed in whole skipped frames — an outlier build pays back for
+    /// at most this many frames before the drain resumes. The cap is the latency side of the trade: pacing
+    /// delays a queued asset by at most this many frames (a live High-priority player model included), which is
+    /// the price of not spiking the frames in between. Deliberately modest for that reason.</summary>
+    private const int MaxDebtFrames = 60;
 
     private readonly object _lock = new();
     private readonly List<(Priority Prio, long Seq, Action Build, string? Label)> _ready = new(); // off-thread done, awaiting main build
@@ -41,11 +63,19 @@ public partial class BackgroundAssetStreamer : Node
     /// <summary>
     /// Queue an asset for streaming: run <paramref name="offThread"/> on the worker lane, then hand its result to
     /// <paramref name="onMain"/> on the main thread within the per-frame budget. <paramref name="offThread"/> must
-    /// be pure C# (no Godot RenderingServer/scene-tree calls); a null result is dropped.
+    /// be pure C# (no Godot RenderingServer/scene-tree calls); a null result is still delivered (see remarks).
     /// <paramref name="label"/> (optional) names the asset in the profiler's forensic event stream, so a hitch
     /// frame can be read as "this is the frame the model build landed on".
     /// </summary>
-    public void Request<T>(Func<T?> offThread, Action<T> onMain, Priority priority = Priority.Low,
+    /// <remarks>
+    /// <paramref name="onMain"/> receives <c>T?</c> and is invoked EXACTLY ONCE per request, including when
+    /// the worker returned null or threw. It used to be skipped in those cases, which reads as a harmless
+    /// drop and is not: MenuAssetWarmer chains its entire queue through these callbacks with one unit in
+    /// flight, so one throwing worker stranded every remaining model, texture and sound — silently, with no
+    /// completion log. The old contract was also already being fought rather than used: three separate
+    /// wrapper types (SkeletalParseBox, ThumbBox, MaterialList) existed only to smuggle a null past it.
+    /// </remarks>
+    public void Request<T>(Func<T?> offThread, Action<T?> onMain, Priority priority = Priority.Low,
         string? label = null) where T : class
     {
         Interlocked.Increment(ref _inFlight);
@@ -56,22 +86,46 @@ public partial class BackgroundAssetStreamer : Node
             try { result = offThread(); }
             catch (Exception ex) { GD.PrintErr($"[Streamer] off-thread phase failed: {ex.Message}"); }
 
-            if (result is not null)
-            {
-                lock (_lock)
-                    _ready.Add((priority, seq, () => onMain(result), label));
-            }
+            // The main phase is enqueued EVEN WHEN the worker produced nothing, so `onMain` is invoked
+            // exactly once per Request no matter what. It used to be skipped on a null result, which reads as
+            // a harmless drop and is not: MenuAssetWarmer chains its whole queue through these callbacks with
+            // one unit in flight, so a single throwing worker stranded every remaining model, texture and
+            // sound with no completion log and no error naming the warm. A caller that cannot use a null
+            // result should check for it; silently never calling back is not a contract anyone can build on.
+            lock (_lock)
+                _ready.Add((priority, seq, () => onMain(result), label));
             Interlocked.Decrement(ref _inFlight);
         });
     }
 
     public override void _Process(double delta)
     {
-        // Fast path: nothing ready and nothing in flight → idle.
+        // Fast path: nothing ready → idle.
+        bool highWaiting;
         lock (_lock)
         {
             if (_ready.Count == 0)
                 return;
+            // Whether anything URGENT is waiting has to be known before the debt gate, not after.
+            highWaiting = false;
+            for (int i = 0; i < _ready.Count; i++)
+                if (_ready[i].Prio == Priority.High) { highWaiting = true; break; }
+        }
+
+        // Work off any overshoot from earlier frames before building anything new, so a heavy job costs one
+        // long frame and then a run of clean ones instead of a wall of long ones. Done before the drain so
+        // idle frames repay the debt too — the overshoot is wall-clock time that has already elapsed.
+        //
+        // HIGH PRIORITY BYPASSES THE DEBT. This gate used to return before the queue was even inspected, so
+        // it was priority-blind: a Low idle-warm or menu-warm build that overshot could bank up to
+        // MaxDebtFrames×budget and then block a High job — a joining player's model — for up to 60
+        // consecutive frames, on frames that were otherwise idle. The whole point of the priority field is
+        // that a player waiting on a viewmodel outranks prefetch, and a pacing mechanism that inverts it
+        // costs more than it saves. Debt is still owed and still repaid; a High job just does not wait for it.
+        if (_debtMs > 0.0 && !highWaiting)
+        {
+            _debtMs -= BudgetMs;
+            return;
         }
 
         using var _scope = FrameProfiler.Scope("stream.build");   // attribute the drain instead of proc:other
@@ -107,7 +161,12 @@ public partial class BackgroundAssetStreamer : Node
             if (label is not null)
                 Prof.Event($"stream: {label} built ({sw.Elapsed.TotalMilliseconds - t0:0.0}ms)");
             if (sw.Elapsed.TotalMilliseconds >= BudgetMs)
-                break; // budget spent — finish the rest next frame
+            {
+                // Budget spent. Bank whatever we ran over by so the next frames sit it out; without this the
+                // "always run one" rule silently converts the budget into "one heavy build EVERY frame".
+                _debtMs = Math.Min(sw.Elapsed.TotalMilliseconds - BudgetMs, MaxDebtFrames * BudgetMs);
+                break; // finish the rest next frame
+            }
         }
     }
 
@@ -126,27 +185,116 @@ public partial class BackgroundAssetStreamer : Node
     // -------------------------------------------------------------------------------------------------
 
     /// <summary>Worker-lane width: enough for a load-time texture wave to overlap the main thread's build
-    /// work without herding a many-core pool (see the lane note above).</summary>
-    public static int WorkerCount { get; } = Math.Clamp(System.Environment.ProcessorCount / 4, 2, 4);
+    /// work without herding a many-core pool (see the lane note above). The default is deliberately narrow —
+    /// see <see cref="SetWorkerCount"/> for what widening it actually costs.</summary>
+    public static int WorkerCount { get; private set; } = DefaultWorkerCount;
+
+    /// <summary>The auto width — a quarter of the machine, floored at 2 and capped at 4.</summary>
+    public static int DefaultWorkerCount => Math.Clamp(System.Environment.ProcessorCount / 4, 2, 4);
+
+    /// <summary>
+    /// Set the lane width (<c>r_streamer_workers</c>; 0 or less restores <see cref="DefaultWorkerCount"/>).
+    /// Grows immediately; shrinks by retiring workers as they go IDLE, so a lowered width never interrupts a
+    /// job in flight and the lane can be narrow again after a load without a restart.
+    ///
+    /// <para><b>What widening costs</b>, since the narrow default is a measured choice and not timidity. Three
+    /// things scale with the width, and only the first is obvious:</para>
+    /// <list type="number">
+    ///   <item><b>GC pauses scale with the number of ALLOCATING threads.</b> A collection suspends every one of
+    ///   them, so N parallel decoders make an N-scaled stop-the-world — 17.4 ms for a gen0+gen1 with four
+    ///   workers busy. That is the mechanism behind the menu warm's four-config capture (window 2 fanned out:
+    ///   3 GC-PAUSE hitches, p95 8.6 ms, 63 MB/s allocated; window 1 chained: no hitches, p95 6.9 ms, 26 MB/s).</item>
+    ///   <item><b>Per-thread scratch is per-thread.</b> The <c>[ThreadStatic]</c> file/decode buffers in
+    ///   AssetSystem are grow-only and sized to the biggest texture a thread has seen (4-16 MB each), so the
+    ///   lane's resident cost is roughly width x that. Sixteen workers is a couple of hundred MB of scratch
+    ///   that never shrinks.</item>
+    ///   <item><b>Cores taken from the frame thread.</b> Mitigated but not removed by the BelowNormal band:
+    ///   the OS preempts workers first, which is the right answer while a frame is being drawn and irrelevant
+    ///   under a loading screen, where the load IS the foreground work.</item>
+    /// </list>
+    /// <para>What it does NOT cost: extra concurrent GPU uploads. Those are serialised by AssetSystem's upload
+    /// gate regardless of how many workers reach it, so the driver-ingest saturation that gate exists to
+    /// prevent is not on the table here.</para>
+    /// </summary>
+    public static void SetWorkerCount(int count)
+    {
+        int want = count <= 0 ? DefaultWorkerCount : Math.Clamp(count, 1, 64);
+        lock (WorkGate)
+        {
+            if (want == WorkerCount)
+                return;
+            WorkerCount = want;
+            if (Workers.Count == 0)
+                return;                        // lane not started; PostWork will create it at the new width
+            while (Workers.Count < want)
+                StartWorker();
+            // Shrinking retires workers as they go idle rather than interrupting them mid-job, so the pulse is
+            // the whole mechanism: a parked worker wakes, sees the lane is over-wide, and leaves.
+            if (Workers.Count > want)
+                Monitor.PulseAll(WorkGate);
+        }
+    }
+
+    /// <summary>Start one lane worker. Caller must hold <see cref="WorkGate"/>.</summary>
+    private static void StartWorker()
+    {
+        var t = new Thread(WorkerLoop)
+        {
+            IsBackground = true,
+            Name = $"AssetStreamer-{_workerSeq++}",
+            // BelowNormal: this lane is PREFETCH. Nothing on it is worth a frame — a late asset shows a
+            // placeholder a moment longer, a late frame is a visible stutter. The client process runs
+            // AboveNormal (sys_priority_boost), so leaving the workers at Normal put them two bands under the
+            // game only by luck of the process boost; saying it explicitly means the OS preempts THEM rather
+            // than the render loop whenever cores are contended. RetuneLanePriority may raise it from here.
+            Priority = _lanePriority,
+        };
+        Workers.Add(t);
+        t.Start();
+    }
 
     private static readonly object WorkGate = new();
     private static readonly List<(Priority Prio, long Seq, Action Work)> WorkQueue = new();
-    private static Thread[]? _workers;
+    /// <summary>The live lane, guarded by <see cref="WorkGate"/>. A worker removes ITSELF from this list when
+    /// it retires, so the list is the set of threads that exist rather than the width that was last asked for
+    /// (those differ while a shrink drains).</summary>
+    private static readonly List<Thread> Workers = new();
+    private static int _workerSeq;   // names only — never reused as an identity
+
+    /// <summary>
+    /// Raise the shared lane to Normal for as long as any High-priority work is queued, and drop it back
+    /// afterwards.
+    ///
+    /// <para>The lane is process-wide and created by whichever caller posts FIRST, so pinning it to
+    /// BelowNormal once meant a plain menu boot (where MenuAssetWarmer posts first) permanently demoted the
+    /// threads that later run NetGame's High-priority player-model parse and texture predecode. The
+    /// BelowNormal rationale is right for prefetch and wrong for a player waiting on a model, and the class
+    /// doc says outright that live cold-load callers share this lane — so the band follows the work rather
+    /// than the accident of who started it.</para>
+    /// </summary>
+    private static void RetuneLanePriority()
+    {
+        ThreadPriority want = _highQueued > 0 ? ThreadPriority.Normal : ThreadPriority.BelowNormal;
+        if (want == _lanePriority) return;
+        _lanePriority = want;
+        foreach (Thread t in Workers)
+        {
+            try { t.Priority = want; }
+            catch (ThreadStateException) { /* thread has exited; it removes itself on the next drain */ }
+        }
+    }
+
+    private static int _highQueued;
+    private static ThreadPriority _lanePriority = ThreadPriority.BelowNormal;
 
     private static void PostWork(Priority priority, long seq, Action work)
     {
         lock (WorkGate)
         {
-            if (_workers is null)
-            {
-                _workers = new Thread[WorkerCount];
-                for (int i = 0; i < _workers.Length; i++)
-                {
-                    _workers[i] = new Thread(WorkerLoop) { IsBackground = true, Name = $"AssetStreamer-{i}" };
-                    _workers[i].Start();
-                }
-            }
+            while (Workers.Count < WorkerCount)
+                StartWorker();
             WorkQueue.Add((priority, seq, work));
+            if (priority == Priority.High) { _highQueued++; RetuneLanePriority(); }
             Monitor.Pulse(WorkGate);
         }
     }
@@ -159,7 +307,17 @@ public partial class BackgroundAssetStreamer : Node
             lock (WorkGate)
             {
                 while (WorkQueue.Count == 0)
+                {
+                    // Retire only while IDLE and only while over-wide: a shrink never interrupts a job, it just
+                    // stops a parked worker from waiting again. Removing itself here is what keeps Workers the
+                    // set of threads that EXIST rather than the width last requested.
+                    if (Workers.Count > WorkerCount)
+                    {
+                        Workers.Remove(Thread.CurrentThread);
+                        return;
+                    }
                     Monitor.Wait(WorkGate);
+                }
                 // Highest priority (lowest enum), then FIFO by sequence — the same order as the main-thread
                 // drain. The queue peaks at a few hundred texture jobs during a warm wave; linear scan.
                 int best = 0;
@@ -171,6 +329,7 @@ public partial class BackgroundAssetStreamer : Node
                         best = i;
                 }
                 work = WorkQueue[best].Work;
+                if (WorkQueue[best].Prio == Priority.High) { _highQueued--; RetuneLanePriority(); }
                 WorkQueue.RemoveAt(best);
             }
             // The posted body handles its own exceptions (Request wraps offThread); this guard only keeps a

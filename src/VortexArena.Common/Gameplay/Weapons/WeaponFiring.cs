@@ -32,8 +32,7 @@ public readonly struct ShotInfo
 /// Spread (deterministic PRNG), solid-penetration multi-hit, exponential distance falloff, knockback force,
 /// railgun multi-pierce and the per-target headshot bbox (<see cref="Headshot"/>) are all implemented here.
 /// Antilag take-back brackets the SetupShot trueaim/muzzle traces and the FireBullet/FireRailgunBullet damage
-/// traces (g_antilag==2, via <see cref="LagComp"/>). Warpzone transforms and accuracy hitplot bookkeeping are the
-/// remaining online/render-only gaps.
+/// traces (g_antilag==2, via <see cref="LagComp"/>). The server can observe shared shot setup for local hitplots.
 /// </summary>
 public static class WeaponFiring
 {
@@ -109,6 +108,91 @@ public static class WeaponFiring
         => actor is not null && MuzzleOffsets.TryGetValue(actor.ActiveWeaponId, out Vector3 o)
             ? o : DefaultMuzzleOffset;
 
+    /// <summary>
+    /// QC <c>CS_CVAR(player).cvar_cl_gunalign</c> (common/weapons/all.qc:804 <c>REPLICATE(cvar_cl_gunalign, int,
+    /// "cl_gunalign")</c>): the firing player's replicated gun alignment — 1/2 = centre, 3 = right, 4 = left. The
+    /// server wires it to its per-client replicated-cvar table; null (tests, a client-side caller) or a non-player
+    /// reads the Base default 3. Consumed by <see cref="ShotOrgAdjust"/> only when the server leaves the shot
+    /// origin to the client (g_shootfromeye 0, g_shootfromcenter 0, g_shootfromfixedorigin "").
+    /// </summary>
+    public static System.Func<Entity, int>? GunAlignProvider;
+
+    /// <summary>The firing actor's preferred gun alignment, clamped as QC <c>W_GunAlign</c> does (out of 1..4 → 3).</summary>
+    public static int GunAlignFor(Entity actor)
+    {
+        int algn = GunAlignProvider?.Invoke(actor) ?? 3;
+        return algn is < 1 or > 4 ? 3 : algn;
+    }
+
+    /// <summary>
+    /// Port of QC <c>shotorg_adjustfromclient</c> (common/weapons/all.qc:241): move a model-local shot offset
+    /// (X fwd, Y +left, Z up) to the requested gun side. 3 = right (authored, unchanged), 4 = left (mirror Y),
+    /// 1/2 = centre (Y = 0, Z drops 2u). This is also Base's VISUAL alignment (<c>movedir_aligned</c>), which the
+    /// first-person view applies in ViewModel.MovedirAligned.
+    /// </summary>
+    public static Vector3 ShotOrgAdjustFromClient(Vector3 vecs, int algn)
+    {
+        switch (algn)
+        {
+            default:
+            case 3: break;                              // right alignment
+            case 4: vecs.Y = -vecs.Y; break;            // left
+            case 1:
+            case 2: vecs.Y = 0f; vecs.Z -= 2f; break;   // center
+        }
+        return vecs;
+    }
+
+    /// <summary>
+    /// Port of QC <c>shotorg_adjust(vecs, y_is_right: false, visual: false, algn)</c> (common/weapons/all.qc:260)
+    /// as <c>CL_WeaponEntity_SetModel</c> applies it to the weapon's <c>movedir</c> — the AUTHORITATIVE shot
+    /// origin W_SetupShot fires from. In priority order: <c>g_shootfromeye</c> (Base ships 1, Vortex 0 — vortex-server.cfg) fires from the eye
+    /// line (Y = Z = 0, only the forward X kept); <c>g_shootfromcenter</c> centres the gun (Y = 0, Z −2);
+    /// <c>g_shootfromfixedorigin "[X] Y Z"</c> forces side/height (and the forward distance when X ≠ 0);
+    /// otherwise the shooter's own <c>cl_gunalign</c> picks the side (<see cref="ShotOrgAdjustFromClient"/>).
+    /// Base skips the adjustment when the authored X is negative (all.qc:476 <c>movedir.x &gt;= 0</c>).
+    /// </summary>
+    public static Vector3 ShotOrgAdjust(Vector3 vecs, int algn)
+    {
+        if (vecs.X < 0f)
+            return vecs;
+        if (Api.Services is null)
+            return ShotOrgAdjustFromClient(vecs, algn);
+        ICvarService cv = Api.Cvars;
+        if (cv.GetFloat("g_shootfromeye") != 0f)
+        {
+            vecs.Y = 0f;
+            vecs.Z = 0f;
+        }
+        else if (cv.GetFloat("g_shootfromcenter") != 0f)
+        {
+            vecs.Y = 0f;
+            vecs.Z -= 2f;
+        }
+        else if (cv.GetString("g_shootfromfixedorigin") is { Length: > 0 } fixedOrigin)
+        {
+            Vector3 v = Stov(fixedOrigin);
+            if (v.X != 0f)
+                vecs.X = v.X;
+            vecs.Y = v.Y;
+            vecs.Z = v.Z;
+        }
+        else
+        {
+            vecs = ShotOrgAdjustFromClient(vecs, algn);
+        }
+        return vecs;
+    }
+
+    /// <summary>QC <c>stov</c> for a plain "x y z" string (missing/unparsable components read 0).</summary>
+    private static Vector3 Stov(string s)
+    {
+        string[] parts = s.Trim().Trim('\'').Split((char[]?)null, System.StringSplitOptions.RemoveEmptyEntries);
+        float C(int i) => i < parts.Length && float.TryParse(parts[i], System.Globalization.NumberStyles.Float,
+            System.Globalization.CultureInfo.InvariantCulture, out float f) ? f : 0f;
+        return new Vector3(C(0), C(1), C(2));
+    }
+
     /// <summary>QC Q3SURFACEFLAG_SKY — a shot hitting this surface stops (no impact/penetration).</summary>
     public const int Q3SurfaceFlagSky = 0x4;
 
@@ -134,12 +218,12 @@ public static class WeaponFiring
     /// them instead of stopping on the wall; we approximate that with a NoMonsters body trace when
     /// <paramref name="penetrateWalls"/> is set. At g_antilag==2 the trueaim + muzzle-nudge traces are
     /// bracketed by <see cref="LagComp"/> (QC tracing.qc:46/85/97), so w_shotend/w_shotorg/w_shotdir are
-    /// computed against rewound enemy positions. Still deferred vs QC: warpzones, the trueaim minrange clamp,
-    /// accuracy/hitplot bookkeeping, and g_antilag modes 1/3.
+    /// computed against rewound enemy positions. The optional server hitplot observer samples the eye trace
+    /// independently of the weapon's gameplay trace.
     /// </summary>
     public static ShotInfo SetupShot(Entity actor, Vector3 forward, Vector3 mins, Vector3 maxs,
         float range = -1f, bool penetrateWalls = false,
-        Weapon? wep = null, float maxDamage = 0f, float recoil = 0f)
+        Weapon? wep = null, float maxDamage = 0f, float recoil = 0f, Vector3? movedir = null)
     {
         // A negative sentinel range means "use the per-map global max_shot_distance" (QC W_SetupShot defaults
         // its range arg to the global max_shot_distance); explicit positive ranges (per-weapon caps) stand.
@@ -150,6 +234,9 @@ public static class WeaponFiring
         // Zero maxDamage (porto/seeker missile) is filtered by accuracy_add's all-zero guard.
         if (wep is not null && (actor.Flags & EntFlags.Client) != 0 && WeaponAccuracyEvents.CanBeGoodDamage(actor))
             WeaponAccuracyEvents.Fired(actor, wep, maxDamage);
+
+        if (actor is Player { HitPlotShot: { } hitPlot } shooter)
+            hitPlot(shooter, wep ?? Inventory.CurrentWeapon(shooter));
 
         // QC W_SetupShot: `if (!autocvar_g_norecoil) ent.punchangle_x = -recoil;` — the view kicks UP on firing
         // (pitch −recoil°), then decays via PM_check_punch (PlayerPhysics.CheckPunch, −10°/s). Players only (a
@@ -188,12 +275,12 @@ public static class WeaponFiring
         else
         {
             // [T45] trueaim through warpzones (QC W_SetupShot uses WarpZone_TraceLine): the centered shot may aim
-            // at a target seen through a portal. If the aim crossed a portal the endpoint lives in the far frame,
-            // so the shot DIRECTION (computed in the firing frame below) keeps the straight aimEnd — the fired
-            // bullet/projectile re-warps through the same portal itself. With no portal crossed this is the plain
-            // trueaim trace exactly as before.
+            // at a target seen through a portal. Map the far-side hit point back into the firing frame so muzzle
+            // parallax converges on the actual target depth instead of infinity.
             WarpzoneTraceResult aim = Api.Trace.TraceLineWarpzone(eye, aimEnd, MoveFilter.NoMonsters, actor);
-            shotEnd = aim.ZonesCrossed > 0 ? aimEnd : aim.Trace.EndPos;
+            shotEnd = aim.ZonesCrossed > 0
+                ? aim.Transform.InverseTransformPoint(aim.Trace.EndPos)
+                : aim.Trace.EndPos;
         }
 
         // Nudge the muzzle origin so it never sits inside a wall (QC tracebox of the projectile size).
@@ -209,14 +296,21 @@ public static class WeaponFiring
         // Z=up) — Base's right*(-md.y) handles Quake +y=left — and the shot DIRECTION is recomputed to the trueaim
         // point below, so the round still lands on the crosshair. Tracebox each leg so the muzzle never ends up
         // inside a wall.
-        Vector3 muzzle = MuzzleOffsetFor(actor);
+        // QC CL_WeaponEntity_SetModel runs the raw tag through shotorg_adjust before storing movedir, so the fired
+        // origin honours g_shootfromeye / g_shootfromcenter / g_shootfromfixedorigin and otherwise the shooter's
+        // replicated cl_gunalign (playtest #62: a centre-aligned gun kept firing from the right-hand muzzle).
+        // A caller-supplied movedir (QC FireGrapplingHook swapping hook_shotorigin[s] into movedir around the call)
+        // is already adjusted and used as is.
+        Vector3 muzzle = movedir ?? ShotOrgAdjust(MuzzleOffsetFor(actor), GunAlignFor(actor));
         if (muzzle != Vector3.Zero && (actor.Flags & EntFlags.Client) != 0)
         {
             QMath.AngleVectors(actor.Angles, out _, out Vector3 right, out Vector3 up);
             Vector3 dv = right * -muzzle.Y + up * muzzle.Z;                         // sideways + vertical
-            shotOrg = Api.Trace.Trace(shotOrg, mins, maxs, shotOrg + dv, MoveFilter.Normal, actor).EndPos;
+            Vector3 dvTarget = ClampBeforeWarpzone(shotOrg, shotOrg + dv);
+            shotOrg = Api.Trace.Trace(shotOrg, mins, maxs, dvTarget, MoveFilter.Normal, actor).EndPos;
             Vector3 fwd = QMath.Normalize(forward) * muzzle.X;                      // forward
-            shotOrg = Api.Trace.Trace(shotOrg, mins, maxs, shotOrg + fwd, MoveFilter.Normal, actor).EndPos;
+            Vector3 fwdTarget = ClampBeforeWarpzone(shotOrg, shotOrg + fwd);
+            shotOrg = Api.Trace.Trace(shotOrg, mins, maxs, fwdTarget, MoveFilter.Normal, actor).EndPos;
         }
 
         }
@@ -237,6 +331,33 @@ public static class WeaponFiring
         if (shotDir == Vector3.Zero) shotDir = QMath.Normalize(forward);
 
         return new ShotInfo(shotOrg, shotDir, shotEnd);
+    }
+
+    /// <summary>
+    /// Keep a short muzzle-offset or spawn-backoff step strictly on the front ("in") side of any crossed
+    /// linked warpzone plane. Prevents large forward weapon offsets (such as Devastator's ~41qu tag_shot)
+    /// from pushing <c>shotOrg</c> un-warped behind a portal plane into the hidden "in" pocket, where
+    /// hitscan rays strike the backdrop wall and projectiles spawn/detonate on the wrong side of the seam.
+    /// </summary>
+    public static Vector3 ClampBeforeWarpzone(Vector3 from, Vector3 to)
+    {
+        WarpzoneManager? zones = WarpzoneTrace.AmbientManager;
+        if (zones is null || zones.Zones.Count == 0 || from == to)
+            return to;
+        Warpzone? wz = WarpzoneTrace.FindCrossedZone(zones, from, to, null, out _);
+        if (wz is null)
+            return to;
+        Vector3 n = wz.Transform.InForward;
+        Vector3 seg = to - from;
+        float denom = Vector3.Dot(n, seg);
+        if (denom >= 0f)
+            return to;
+        float dFrom = Vector3.Dot(n, from - wz.InOrigin);
+        if (dFrom <= 0.001f)
+            return from;
+        float margin = MathF.Min(0.125f, dFrom * 0.5f);
+        float t = QMath.Clamp((dFrom - margin) / -denom, 0f, 1f);
+        return from + seg * t;
     }
 
     /// <summary>W_SetupShot convenience overload (zero projectile size, v_forward direction).</summary>
@@ -304,6 +425,7 @@ public static class WeaponFiring
         Entity? firstHit = null;
         bool headshot = false; // QC fireBullet_falloff: one of the hit targets was a headshot
         Vector3 cur = start;
+        Vector3 originInFrame = actor.Origin; // shooter origin carried across warpzones for true falloff distance
 
         // QC g_ballistics_solidpenetration_exponent (xonotic-server.cfg:474 default 1) and
         // g_ballistics_mindistance (xonotic-server.cfg:470 default 2): the penetration exponent and the
@@ -331,6 +453,7 @@ public static class WeaponFiring
                 // carry the aim direction + the remaining segment end into the frame the trace ended in.
                 dir = QMath.Normalize(wzr.Transform.TransformDirection(dir));
                 end = wzr.Transform.TransformPoint(end);
+                originInFrame = wzr.Transform.TransformPoint(originInFrame);
             }
 
             // [W1-weaponfire-fx] open-air tracer trail (QC fireBullet_trace_callback): sweep the trail from the
@@ -387,7 +510,7 @@ public static class WeaponFiring
                 Vector3 dealtForce = dir * (force * damageFraction);
                 if (falloffHalflife != 0f || falloffForceHalflife != 0f)
                 {
-                    float dist = (hit.Origin - actor.Origin).Length();
+                    float dist = (hit.Origin - originInFrame).Length();
                     if (falloffHalflife != 0f)
                         dealt *= ExponentialFalloff(falloffMinDist, falloffMaxDist, falloffHalflife, dist);
                     if (falloffForceHalflife != 0f)
@@ -486,9 +609,10 @@ public static class WeaponFiring
         {
         Vector3 dir = QMath.Normalize(end - start);
         end += dir; // go a little into the wall so the final trace registers it
+        Vector3 initialStart = start, initialEnd = end, initialDir = dir;
 
         // Walk the beam, collecting hits and temporarily removing each so we can reach the next.
-        var pierced = new List<(Entity ent, Vector3 loc, float dist, Solid solid)>();
+        var pierced = new List<(Entity ent, Vector3 loc, Vector3 hitDir, float dist, Solid solid)>();
         Entity? first = null;
         bool headshot = false; // QC FireRailgunBullet: one of the pierced targets was a headshot
         Vector3 cur = start;
@@ -519,8 +643,9 @@ public static class WeaponFiring
                 headshot = true;
 
             // Record and make non-solid so the next trace passes through. Distance is measured along the beam in
-            // the hit's frame (beamStart), so a far-side pierce gets a sensible falloff distance.
-            pierced.Add((hit, tr.EndPos, (tr.EndPos - beamStart).Length(), hit.Solid));
+            // the hit's frame (beamStart), so a far-side pierce gets a sensible falloff distance; each hit also
+            // keeps the beam direction in its own room so pre- and post-warp knockback both point the right way.
+            pierced.Add((hit, tr.EndPos, dir, (tr.EndPos - beamStart).Length(), hit.Solid));
             first ??= hit;
 
             if (hit.Solid == Solid.Bsp) break; // a world brush ends the beam
@@ -540,19 +665,31 @@ public static class WeaponFiring
         // reproducing the per-recipient effect. Bots/the shooter are skipped (QC IS_REAL_CLIENT && it != this).
         if (Api.Services is not null)
         {
-            // QC `endpoint` / `length` — the beam's effective end is the first world surface (a world-only sweep
-            // mirrors QC's loop terminating at SOLID_BSP); the nearest-point clamp uses the start→end segment.
-            Vector3 beamEndPos = Api.Trace.Trace(start, Vector3.Zero, Vector3.Zero, end,
-                MoveFilter.WorldOnly, actor).EndPos;
-            float length = (beamEndPos - start).Length();
+            // QC `endpoint` / `length` — the beam's effective end is the first world surface (warpzone-aware so
+            // pre-warp start and post-warp end never span two different rooms in one straight segment).
+            WarpzoneTraceResult whooshTr = Api.Trace.TraceLineWarpzone(initialStart, initialEnd,
+                MoveFilter.WorldOnly, actor);
+            Vector3 seg1End = whooshTr.ZonesCrossed > 0 ? whooshTr.FirstCrossPoint : whooshTr.Trace.EndPos;
+            float seg1Len = (seg1End - initialStart).Length();
+            Vector3 seg2Start = whooshTr.FirstExitPoint;
+            Vector3 seg2End = whooshTr.Trace.EndPos;
+            Vector3 seg2Dir = whooshTr.ZonesCrossed > 0 ? QMath.Normalize(seg2End - seg2Start) : Vector3.Zero;
+            float seg2Len = whooshTr.ZonesCrossed > 0 ? (seg2End - seg2Start).Length() : 0f;
             foreach (Entity it in Api.Entities.FindByClass("player"))
             {
                 if (it is null || it.IsFreed || ReferenceEquals(it, actor)) continue;
                 if ((it.Flags & EntFlags.Client) == 0) continue;     // IS_REAL_CLIENT (no spectator-enemy data here)
                 if (it is Player pl && pl.IsBot) continue;            // bots aren't real clients
                 // QC: beampos = start + dir * bound(0, (it.origin - start)·dir, length) — nearest point on beam.
-                float along = QMath.Clamp(Vector3.Dot(it.Origin - start, dir), 0f, length);
-                Vector3 beampos = start + dir * along;
+                float along = QMath.Clamp(Vector3.Dot(it.Origin - initialStart, initialDir), 0f, seg1Len);
+                Vector3 beampos = initialStart + initialDir * along;
+                if (whooshTr.ZonesCrossed > 0 && seg2Len > 0f)
+                {
+                    float along2 = QMath.Clamp(Vector3.Dot(it.Origin - seg2Start, seg2Dir), 0f, seg2Len);
+                    Vector3 beampos2 = seg2Start + seg2Dir * along2;
+                    if (Vector3.DistanceSquared(it.Origin, beampos2) < Vector3.DistanceSquared(it.Origin, beampos))
+                        beampos = beampos2;
+                }
                 Api.Sound.PlayAt(beampos, SoundChannel.ShotsAuto, NexWhooshSample(),
                     SoundLevels.VolBaseVoice, SoundLevels.AttenIdle);
             }
@@ -572,7 +709,7 @@ public static class WeaponFiring
             float ffs = (falloffForceHalflife != 0f)
                 ? ExponentialFalloff(falloffMinDist, falloffMaxDist, falloffForceHalflife, p.dist) : 1f;
             ApplyDamage(p.ent, actor, damage * foff, deathType, inflictor: actor,
-                force: dir * (force * ffs), hitLoc: p.loc);
+                force: p.hitDir * (force * ffs), hitLoc: p.loc);
         }
 
         // [T57] ONE hit credit per shot, capped at one shot's damage (QC tracing.qc:346-348) — a beam through
@@ -699,13 +836,7 @@ public static class WeaponFiring
                     - (Prandom.Float() * 25f + 25f) * forward
                     + (upBase - Prandom.Float() * 5f) * up;
 
-        // Route the casing through the effect sink as a velocity-carrying emission. CASING_BULLET/CASING_SHELL
-        // are registered Effects (EffectsList.cs) so this resolves to a non-null Effect with a stable RegistryId
-        // — it networks live (ServerNet.WriteEffect encodes the origin+velocity instead of dropping a null-Effect
-        // request) and the client routes the name to EffectSystem.SpawnCasing (the real bouncing brass shell, not
-        // a generic particle burst). The casing kind picks the shell vs bullet model client-side.
-        string casingName = type == CasingType.Shell ? "casing_shell" : "casing_bullet";
-        EffectEmitter.EmitByEffectInfoName(casingName, muzzle, vel, 1, except: null);
+        EffectEmitter.EmitCasing(actor, type == CasingType.Shell, muzzle, vel);
     }
 
     /// <summary>
@@ -777,17 +908,20 @@ public static class WeaponFiring
     /// <c>end-start</c>, then intersects the running [a0,a1] parametric interval per axis.
     /// </summary>
     public static bool TraceHitsBox(Vector3 start, Vector3 end, Vector3 thmi, Vector3 thma)
+        => TraceHitsBox(start, end, thmi, thma, out _);
+
+    public static bool TraceHitsBox(Vector3 start, Vector3 end, Vector3 thmi, Vector3 thma, out float entry)
     {
         end -= start;
         thmi -= start;
         thma -= start;
         // now it is a trace from 0 to end
 
-        float a0 = 0f, a1 = 1f;
-        if (!TraceHitsBox1d(end.X, thmi.X, thma.X, ref a0, ref a1)) return false;
-        if (!TraceHitsBox1d(end.Y, thmi.Y, thma.Y, ref a0, ref a1)) return false;
-        if (!TraceHitsBox1d(end.Z, thmi.Z, thma.Z, ref a0, ref a1)) return false;
-        return true;
+        entry = 0f;
+        float exit = 1f;
+        return TraceHitsBox1d(end.X, thmi.X, thma.X, ref entry, ref exit)
+            && TraceHitsBox1d(end.Y, thmi.Y, thma.Y, ref entry, ref exit)
+            && TraceHitsBox1d(end.Z, thmi.Z, thma.Z, ref entry, ref exit);
     }
 
     /// <summary>Port of <c>trace_hits_box_1d</c> (common/util.qc:2197-2217): one-axis slab clip.</summary>
@@ -1024,6 +1158,47 @@ public static class WeaponFiring
         dir = QMath.Normalize(dir);
         dir = CalculateSpread(dir, spread, mustNormalize: false);
         return QMath.Normalize(dir) * speed;
+    }
+
+    public static Vector3 ProjectileVelocity(Entity actor, Vector3 dir, Vector3 up, float speed,
+        float upSpeed = 0f, float zSpeed = 0f, float spread = 0f)
+        => CalculateProjectileVelocity(actor, ProjectileVelocity(dir, up, speed, upSpeed, zSpeed, spread));
+
+    /// <summary>QC W_CalculateProjectileVelocity for a launch which permits Newtonian inheritance.</summary>
+    public static Vector3 CalculateProjectileVelocity(Entity actor, Vector3 launch)
+    {
+        launch *= WeaponSpeedFactor(actor);
+        float style = Api.Services is null ? 0f : Api.Cvars.GetFloat("g_projectiles_newton_style");
+        if (style == 0f) return launch;
+        if (style != 2f) return actor.Velocity + launch;
+
+        float speed = launch.Length();
+        if (speed == 0f) return Vector3.Zero;
+        Vector3 direction = launch / speed;
+        float along = Vector3.Dot(actor.Velocity, direction);
+        float discriminant = along * along - actor.Velocity.LengthSquared() + speed * speed;
+        float result = along + MathF.Sqrt(MathF.Max(0f, discriminant));
+        float min = string.IsNullOrEmpty(Api.Cvars.GetString("g_projectiles_newton_style_2_minfactor"))
+            ? 0.8f : Api.Cvars.GetFloat("g_projectiles_newton_style_2_minfactor");
+        float max = string.IsNullOrEmpty(Api.Cvars.GetString("g_projectiles_newton_style_2_maxfactor"))
+            ? 1.5f : Api.Cvars.GetFloat("g_projectiles_newton_style_2_maxfactor");
+        return direction * QMath.Clamp(result, speed * min, speed * max);
+    }
+
+    /// <summary>QC W_WeaponSpeedFactor. Mutators can adjust the launch speed for the firing actor.</summary>
+    public static float WeaponSpeedFactor(Entity? actor)
+    {
+        if (Api.Services is null)
+            return 1f;
+
+        const string cvar = "g_weaponspeedfactor";
+        float factor = string.IsNullOrEmpty(Api.Cvars.GetString(cvar)) ? 1f : Api.Cvars.GetFloat(cvar);
+        if (actor is null)
+            return factor;
+
+        var args = new MutatorHooks.WeaponSpeedFactorArgs(factor, actor);
+        MutatorHooks.WeaponSpeedFactor.Call(ref args);
+        return args.Factor;
     }
 
     /// <summary>

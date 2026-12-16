@@ -91,6 +91,34 @@ public class ServerInfraTests
         Assert.False(server.Has("cl_local_only"));                  // client-only cvar never leaked into the server
     }
 
+    [Fact]
+    public void PrivateWorldBoot_AppliesLaunchOverridesBeforeMutatorsAndCheatPolicy()
+    {
+        var shared = new CvarService();
+        shared.Register("g_nix", "0");
+        shared.Register("sv_cheats", "0");
+        shared.Set("g_nix", "1");
+        shared.Set("sv_cheats", "1");
+
+        var world = new GameWorld(new CollisionWorld())
+        {
+            ConfigReader = path => path == "xonotic-server.cfg" ? "set g_nix 0\nset sv_cheats 0" : null,
+        };
+        try
+        {
+            world.Boot("dm", applyStartupOverrides: store => CvarService.BackfillModified(shared, store));
+
+            Assert.True(Mutators.ByName("nix")!.Added);
+            Assert.Equal(1, world.Cheats.GameStartCheats);
+            Assert.Equal("0", shared.GetDefault("g_nix"));
+        }
+        finally
+        {
+            world.Shutdown();
+            MutatorActivation.DeactivateAll();
+        }
+    }
+
     // ============================================================== config-save rule (DP Cvar_WriteVariables)
 
     [Fact]
@@ -269,6 +297,26 @@ public class ServerInfraTests
     }
 
     [Fact]
+    public void Bans_PersistSink_Fires_And_RoundTripsAcrossAFreshStore()
+    {
+        // DS-8: file-backed ban persistence. PersistSink gets the serialized list on every change; feeding that
+        // exact string into g_banned_list on a FRESH Bans (a "restart") must restore the ban — the mechanism the
+        // dedicated host uses so bans survive a restart independent of config.cfg.
+        Cvars.Set("g_banned_list", "");
+        string? persisted = null;
+        var bans = new Bans { PersistSink = s => persisted = s };
+        bans.Insert("77.88.99.100", 3600f, "persist");
+        Assert.False(string.IsNullOrEmpty(persisted));       // sink fired with a non-empty serialization
+        Assert.StartsWith("1 77.88.99.100", persisted);       // version-1 token string
+
+        // Simulate a restart: seed the cvar from the persisted string, load a brand-new store, ban still applies.
+        Cvars.Set("g_banned_list", persisted!);
+        var afterRestart = new Bans();
+        afterRestart.Load();
+        Assert.True(afterRestart.IsClientBanned(NewPlayer(ip: "77.88.99.100:5000")));
+    }
+
+    [Fact]
     public void Bans_Delete_RemovesBan()
     {
         var bans = new Bans();
@@ -322,6 +370,27 @@ public class ServerInfraTests
     }
 
     [Fact]
+    public void Cheats_Setpos_RequiresSvCheatsAndMovesPlayer()
+    {
+        var c = new Cheats();
+        Cvars.Set("sv_cheats", "0");
+        c.Init();
+        var p = NewPlayer();
+        p.Origin = new Vector3(10f, 20f, 30f);
+        p.Velocity = new Vector3(100f, 0f, 0f);
+        Assert.False(c.Command(p, new[] { "setpos", "1216", "312", "-7" }));
+        Assert.Equal(new Vector3(10f, 20f, 30f), p.Origin);
+
+        Cvars.Set("sv_cheats", "1");
+        c.Init();
+        Assert.True(c.Command(p, new[] { "setpos", "1216", "312", "-7" }));
+        Assert.Equal(new Vector3(1216f, 312f, -7f), p.Origin);
+        Assert.Equal(Vector3.Zero, p.Velocity);
+        Assert.True(p.AntilagNeedsClear);
+        Assert.Equal(1, c.CheatCountTotal);
+    }
+
+    [Fact]
     public void Cheats_NoclipAndFlyToggle()
     {
         var c = new Cheats();
@@ -345,6 +414,119 @@ public class ServerInfraTests
         Assert.True(c.GiveAll(p));
         Assert.True(p.OwnedWeapons.Count > 0);
         Assert.True(p.GetResource(ResourceType.Health) > 0f);
+    }
+
+    [Fact]
+    public void CloneImpulses_CopyBodyAndUseTheLiveAllowance()
+    {
+        var world = new GameWorld(new CollisionWorld());
+        world.Boot("dm");
+        Cvars.Set("sv_cheats", "0");
+        Cvars.Set("sv_clones", "2");
+        world.Cheats.Init();
+        var p = NewPlayer();
+        p.Origin = new Vector3(32, 16, 48);
+        p.Angles = p.ViewAngles = new Vector3(0, 90, 0);
+        p.Velocity = new Vector3(12, 34, 5);
+        p.Model = "models/player/erebus.iqm";
+        p.ModelIndex = 24;
+        p.ClientColors = 0xB4;
+        p.Solid = Solid.SlideBox;
+        p.MoveType = MoveType.Walk;
+        p.TakeDamage = DamageMode.Aim;
+        p.SetResourceExplicit(ResourceType.Health, 75);
+        p.SetResourceExplicit(ResourceType.Armor, 25);
+        var bodies = new List<Entity>();
+        void CollectBodies()
+        {
+            bodies.Clear();
+            foreach (Entity e in world.Services.EntityTable.All)
+            {
+                if (!e.IsFreed && e.ClassName == PlayerBody.ClassName)
+                    bodies.Add(e);
+            }
+        }
+        void Impulse(int number) => world.Commands.Execute($"impulse {number}", isServerConsole: false, caller: p);
+
+        p.IsObserver = true;
+        Impulse(140);
+        p.IsObserver = false;
+        p.DeadState = DeadFlag.Dead;
+        Impulse(140);
+        p.DeadState = DeadFlag.No;
+        Assert.Equal(0, p.Lip);
+        CollectBodies();
+        Assert.Empty(bodies);
+
+        Impulse(140);
+        Impulse(142);
+        Impulse(140);
+        CollectBodies();
+        Assert.Equal(2, bodies.Count);
+        Entity moving = bodies[0], standing = bodies[1];
+        Assert.Equal(new Vector3(12, 34, 5), p.Velocity);
+        Assert.True(Vector3.Distance(new Vector3(12, 334, 5), moving.Velocity) < 0.001f);
+        Assert.Equal(moving.Velocity, moving.OldVelocity);
+        Assert.Equal(Vector3.Zero, standing.Velocity);
+        Assert.Equal(0, PlayerBody.GetCloneOrdinal(moving));
+        Assert.Equal(1, PlayerBody.GetCloneOrdinal(standing));
+        Assert.Equal(2, p.Lip);
+        Assert.Equal(2, world.Cheats.CheatCountOf(p));
+
+        foreach (Entity body in bodies)
+        {
+            Assert.Same(p, body.Enemy);
+            Assert.Equal(p.Origin, body.Origin);
+            Assert.Equal(p.Angles, body.Angles);
+            Assert.Equal(p.Model, body.Model);
+            Assert.Equal(p.ModelIndex, body.ModelIndex);
+            Assert.Equal(p.ClientColors, body.Colors);
+            Assert.Equal(p.Solid, body.Solid);
+            Assert.Equal(p.MoveType, body.MoveType);
+            Assert.Equal(p.TakeDamage, body.TakeDamage);
+            Assert.Equal(75f, body.GetResource(ResourceType.Health));
+            Assert.Equal(25f, body.GetResource(ResourceType.Armor));
+            body.Reset!(body);
+            Assert.True(body.IsFreed);
+        }
+
+        Cvars.Set("sv_clones", "3");
+        p.Effects |= EffectFlags.NoDraw;
+        Impulse(142);
+        CollectBodies();
+        Assert.Empty(bodies);
+        Assert.Equal(3, p.Lip); // A hidden player still spends the allowance and counts the cheat.
+        Assert.Equal(3, world.Cheats.CheatCountOf(p));
+    }
+
+    [Fact]
+    public void KillCommand_ExpiresTheStandingCloneThroughTheDamageSystem()
+    {
+        var world = new GameWorld(new CollisionWorld());
+        world.Boot("dm");
+        Cvars.Set("sv_clones", "1");
+        Cvars.Set("g_balance_kill_delay", "2");
+        world.Cheats.Init();
+        var player = NewPlayer();
+        player.Model = "models/player/erebus.iqm";
+        player.TakeDamage = DamageMode.Aim;
+        player.SetResourceExplicit(ResourceType.Health, 100);
+        float now = 0f;
+        world.KillCountdown.Now = () => now;
+        world.Commands.Execute("impulse 142", isServerConsole: false, caller: player);
+        Entity body = Assert.Single(world.Services.EntityTable.All, e => e.ClassName == PlayerBody.ClassName);
+        world.Commands.Execute("kill", isServerConsole: false, caller: player);
+        world.KillCountdown.TickClones();
+        Assert.Equal((byte)2, body.CountdownIndicator.Digit);
+        now = 1;
+        world.KillCountdown.TickClones();
+        Assert.Equal((byte)1, body.CountdownIndicator.Digit);
+        now = 2;
+        world.KillCountdown.TickClones();
+        Assert.Equal(default, body.CountdownIndicator);
+        Assert.True(body.IsCorpse);
+        Assert.Equal(DeadFlag.Dead, body.DeadState);
+        Assert.False(player.IsDead);
     }
 
     // ====================================================================================== anticheat
@@ -442,6 +624,67 @@ public class ServerInfraTests
         // 2 no of 3 → yes can't reach the needed 2 → rejected.
         Assert.False(vc.Active);
         Assert.False(ran);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Vote_CallerNoStopsOnlyWhenChangesAreAllowed(bool allowChange)
+    {
+        var caller = NewPlayer("caller");
+        var other = NewPlayer("other");
+        var vote = new VoteController { Roster = () => new[] { caller, other } };
+        Cvars.Set("sv_vote_no_stops_vote", "1");
+        Cvars.Set("sv_vote_change", allowChange ? "1" : "0");
+        Assert.True(vote.Call(caller, "endmatch"));
+
+        var ctx = new CommandContext(new[] { "vote", "no" }, false, caller);
+        vote.Execute(ctx);
+
+        Assert.Equal(!allowChange, vote.Active);
+        if (!allowChange)
+        {
+            Assert.Contains("You have already voted.", ctx.Output);
+            Assert.Equal(1, vote.YesCount);
+            Assert.Equal(0, vote.NoCount);
+        }
+    }
+
+    [Fact]
+    public void Vote_TwoPlayersSplit_RejectsWithoutApplyingTheVote()
+    {
+        var caller = NewPlayer("caller");
+        var other = NewPlayer("other");
+        var vote = new VoteController { Roster = () => new[] { caller, other } };
+        string? applied = null;
+        string? outcome = null;
+        vote.VotePassed = command => applied = command;
+        vote.Broadcast = message => outcome = message;
+        Assert.True(vote.Call(caller, "endmatch"));
+
+        vote.Execute(new CommandContext(new[] { "vote", "no" }, false, other));
+
+        Assert.False(vote.Active);
+        Assert.Contains("was rejected", outcome);
+        Assert.Null(applied);
+    }
+
+    [Fact]
+    public void Vote_RecountsAfterAnUnvotedClientLeaves()
+    {
+        var caller = NewPlayer("caller");
+        var other = NewPlayer("other");
+        var roster = new List<Player> { caller, other };
+        var vote = new VoteController { Roster = () => roster };
+        string? applied = null;
+        vote.VotePassed = command => applied = command;
+        Assert.True(vote.Call(caller, "endmatch"));
+
+        roster.Remove(other);
+        vote.RemoveVoter(other);
+
+        Assert.False(vote.Active);
+        Assert.Equal("endmatch", applied);
     }
 
     [Fact]
@@ -668,6 +911,20 @@ public class ServerInfraTests
     }
 
     [Fact]
+    public void MapRotation_BypassesDoNotWantOnlyWhenNeeded()
+    {
+        Cvars.Set("g_maplist", "boil dance stormkeep");
+        Cvars.Set("g_maplist_shuffle", "0");
+        Cvars.Set("g_maplist_selectrandom", "0");
+        Cvars.Set("g_maplist_mostrecent", "");
+        var rotation = new MapRotation { AvoidInRotation = map => map == "dance" };
+        rotation.Init("boil");
+        Assert.Equal("stormkeep", rotation.GetNextMap());
+        rotation.AvoidInRotation = _ => true;
+        Assert.Equal("boil", rotation.GetNextMap());
+    }
+
+    [Fact]
     public void MapRotation_RecentMapsExcluded()
     {
         Cvars.Set("g_maplist", "boil dance");
@@ -693,6 +950,164 @@ public class ServerInfraTests
         var ballot = r.BuildBallot(3);
         Assert.True(ballot.Count >= 2);
         Assert.Equal(ballot.Count, new HashSet<string>(ballot).Count); // distinct
+    }
+
+    [Fact]
+    public void MapRotation_EmptyMaplist_UsesEveryAllowedMap()
+    {
+        // QC Maplist_Init: an empty g_maplist means "every map that supports the current gametype". Base used
+        // to write those names back into the cvar, which truncated mid-name past 16383 bytes (xonotic-data#3002);
+        // neither side serialises the list any more, so the cvar must stay empty.
+        Cvars.Set("g_maplist", "");
+        Cvars.Set("g_maplist_shuffle", "0");
+        Cvars.Set("g_maplist_selectrandom", "0");
+        Cvars.Set("g_maplist_mostrecent", "");
+        var r = new MapRotation { AllowedMaps = () => new[] { "boil", "dance", "stormkeep" } };
+
+        Assert.Equal(3, r.Init("boil"));
+        Assert.Equal(new[] { "boil", "dance", "stormkeep" }, r.Buffer);
+        Assert.Equal("dance", r.GetNextMap());
+        Assert.Equal("", Cvars.String("g_maplist"));
+    }
+
+    [Fact]
+    public void MapRotation_UnusableMaplist_FallsBackAndClearsTheCvar()
+    {
+        // QC "Maplist contains no usable maps!": drop the list that yielded nothing playable and rotate the
+        // whole catalog instead, rather than keeping a list that costs a scan every intermission.
+        Cvars.Set("g_maplist", "gone_a gone_b");
+        Cvars.Set("g_maplist_shuffle", "0");
+        Cvars.Set("g_maplist_selectrandom", "0");
+        Cvars.Set("g_maplist_mostrecent", "");
+        var r = new MapRotation
+        {
+            MapExists = m => m == "boil" || m == "dance",
+            AllowedMaps = () => new[] { "boil", "dance" },
+        };
+
+        Assert.Equal(2, r.Init("boil"));
+        Assert.Equal(new[] { "boil", "dance" }, r.Buffer);
+        Assert.Equal("", Cvars.String("g_maplist"));
+    }
+
+    [Fact]
+    public void MapRotation_ExplicitMaplistWins_OverTheFullCatalog()
+    {
+        Cvars.Set("g_maplist", "boil dance");
+        Cvars.Set("g_maplist_shuffle", "0");
+        Cvars.Set("g_maplist_mostrecent", "");
+        var r = new MapRotation { AllowedMaps = () => new[] { "boil", "dance", "stormkeep", "solarium" } };
+
+        Assert.Equal(2, r.Init("boil"));
+        Assert.Equal(new[] { "boil", "dance" }, r.Buffer);
+        Assert.Equal("boil dance", Cvars.String("g_maplist"));
+    }
+
+    // ================================================================================ map list store
+
+    private static string NewMaplistFile()
+    {
+        string p = System.IO.Path.Combine(System.IO.Path.GetTempPath(),
+            "vxmaplist-" + System.Guid.NewGuid().ToString("N") + ".txt");
+        MapListStore.FilePath = p;
+        return p;
+    }
+
+    [Fact]
+    public void MapListStore_UnsetList_ResolvesLiveAndIsNeverWritten()
+    {
+        // The regression this guards: writing tier 3 out would freeze the list, and a map installed
+        // afterwards would never enter the rotation until someone deleted the file (xonotic-data#3002).
+        string file = NewMaplistFile();
+        try
+        {
+            Cvars.Set("g_maplist", "");
+            var installed = new List<string> { "boil", "dance" };
+
+            Assert.Equal(new[] { "boil", "dance" }, MapListStore.Resolve(() => installed));
+            Assert.Equal(MapListStore.Source.All, MapListStore.LastSource);
+            Assert.False(System.IO.File.Exists(file), "resolving an unset list must not write the file");
+
+            // a new map turns up on disk: it must appear with no config change and no file to clear
+            installed.Add("stormkeep");
+            Assert.Equal(new[] { "boil", "dance", "stormkeep" }, MapListStore.Resolve(() => installed));
+            Assert.False(System.IO.File.Exists(file));
+        }
+        finally { MapListStore.FilePath = null; Cvars.Set("g_maplist", ""); }
+    }
+
+    [Fact]
+    public void MapListStore_Precedence_CvarThenFileThenInstalled()
+    {
+        string file = NewMaplistFile();
+        try
+        {
+            System.IO.File.WriteAllText(file, "// mine\nboil\nstormkeep # keep this one\n");
+            var installed = new List<string> { "boil", "dance", "stormkeep", "solarium" };
+
+            Cvars.Set("g_maplist", "");
+            Assert.Equal(new[] { "boil", "stormkeep" }, MapListStore.Resolve(() => installed));
+            Assert.Equal(MapListStore.Source.File, MapListStore.LastSource);
+
+            Cvars.Set("g_maplist", "dance solarium"); // the cvar still wins over the file
+            Assert.Equal(new[] { "dance", "solarium" }, MapListStore.Resolve(() => installed));
+            Assert.Equal(MapListStore.Source.Cvar, MapListStore.LastSource);
+
+            Cvars.Set("g_maplist", "");
+            MapListStore.Forget();
+            Assert.Equal(installed, MapListStore.Resolve(() => installed));
+            Assert.Equal(MapListStore.Source.All, MapListStore.LastSource);
+        }
+        finally { MapListStore.FilePath = null; Cvars.Set("g_maplist", ""); }
+    }
+
+    [Fact]
+    public void MapListStore_Save_UsesCvarUntilItDoesNotFit()
+    {
+        string file = NewMaplistFile();
+        try
+        {
+            Cvars.Set("g_maplist", "");
+            Assert.Equal(MapListStore.Source.Cvar, MapListStore.Save(new[] { "boil", "dance" }));
+            Assert.Equal("boil dance", Cvars.String("g_maplist"));
+            Assert.False(System.IO.File.Exists(file));
+
+            var huge = new List<string>();
+            for (int i = 0, len = 0; len < MapListStore.CvarMaxLen + 500; i++)
+            {
+                string name = $"map{i:D6}";
+                huge.Add(name);
+                len += name.Length + 1; // the same measure Save uses
+            }
+            Assert.Equal(MapListStore.Source.File, MapListStore.Save(huge));
+            Assert.Equal("", Cvars.String("g_maplist")); // cvar steps out of the way
+            Assert.True(System.IO.File.Exists(file));
+            Assert.Equal(huge, MapListStore.Resolve(() => new List<string>()));
+        }
+        finally { MapListStore.FilePath = null; Cvars.Set("g_maplist", ""); }
+    }
+
+    [Fact]
+    public void MapRotation_UnusableStoredList_DropsItAndTakesTheCatalog()
+    {
+        string file = NewMaplistFile();
+        try
+        {
+            System.IO.File.WriteAllText(file, "ghost_a\nghost_b\n");
+            Cvars.Set("g_maplist", "");
+            Cvars.Set("g_maplist_shuffle", "0");
+            Cvars.Set("g_maplist_mostrecent", "");
+            var r = new MapRotation
+            {
+                MapExists = m => m == "boil" || m == "dance",
+                AllowedMaps = () => new[] { "boil", "dance" },
+            };
+
+            Assert.Equal(2, r.Init("boil"));
+            Assert.Equal(new[] { "boil", "dance" }, r.Buffer);
+            Assert.False(System.IO.File.Exists(file), "the unusable list is dropped, not rewritten");
+        }
+        finally { MapListStore.FilePath = null; Cvars.Set("g_maplist", ""); }
     }
 
     // ========================================================================================== timeout
@@ -753,6 +1168,36 @@ public class ServerInfraTests
         Assert.Equal("dance", changedTo); // rotated from boil → dance
         Assert.Equal("dance", world.SelectedNextMap);
         Assert.True(MapRotation.IsRecent("dance"));
+    }
+
+    [Theory]
+    [InlineData(true, "ctf", "ctf-map")]
+    [InlineData(false, "dm", "dm-map")]
+    public void GameWorld_GametypeVoteSelectsMapsForTheAcceptedMode(bool hasCtfMaps, string mode, string map)
+    {
+        var world = new GameWorld(new CollisionWorld()) { MapName = "current" };
+        world.Boot("dm");
+        Cvars.Set("sv_vote_gametype", "1");
+        Cvars.Set("sv_vote_gametype_options", "custom");
+        Cvars.Set("sv_vote_gametype_custom_type", "ctf");
+        Cvars.Set("sv_vote_gametype_maplist_reset", "1");
+        Cvars.Set("g_maplist", "dm-map");
+        Cvars.Set("g_maplist_votable", "0");
+        Cvars.Set("sv_mapchange_delay", "0");
+        world.HasMapsForGametype = gt => gt == "ctf" && hasCtfMaps;
+        world.Rotation.AllowedMaps = () => new[] { world.CatalogGametype + "-map" };
+        world.Rotation.MapSupportsGametype = name => name == world.CatalogGametype + "-map";
+        world.Commands.Replies.RecordMapCatalog = gt => new[] { gt + "-map" };
+        world.Clients.ClientConnect(isBot: false, netName: "Voter");
+        world.EndMatch();
+
+        for (int i = 0; i < 150 && world.SelectedNextMap == ""; i++)
+            world.Frame(0.1f);
+
+        Assert.Equal("dm", world.GameType!.NetName);
+        Assert.Equal(mode, world.CatalogGametype);
+        Assert.Equal(map, world.SelectedNextMap);
+        Assert.Contains(map, world.Commands.Execute("lsmaps", isServerConsole: true).Output);
     }
 
     // ====================================================================== console chat / bot host sinks

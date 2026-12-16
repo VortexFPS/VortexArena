@@ -41,12 +41,16 @@ public sealed class ConfigInterpreter
     /// <summary>Host-registered commands (e.g. a <c>bind</c> sink) consulted before alias/cvar fallback.</summary>
     private readonly Dictionary<string, Action<IReadOnlyList<string>>> _commands = new(StringComparer.OrdinalIgnoreCase);
 
+    /// <summary>DP <c>cmd_function_t.description</c>: name → one-line help, for the commands that supplied one.</summary>
+    private readonly Dictionary<string, string> _commandHelp = new(StringComparer.OrdinalIgnoreCase);
+
     /// <summary>Files currently on the <c>exec</c> stack — prevents infinite reentrant include recursion.</summary>
     private readonly HashSet<string> _execStack = new(StringComparer.OrdinalIgnoreCase);
 
     private readonly List<string> _diagnostics = new();
     private int _aliasDepth;
     private long _commandBudget;
+    private bool _forwardUnknownCommands = true;
 
     // Caps (generous; only there to stop a pathological alias/exec loop, never hit by real configs).
     private const int MaxExecDepth = 48;
@@ -66,6 +70,11 @@ public sealed class ConfigInterpreter
         "map", "changelevel", "gotomap", "gametype", "kill", "give", "god", "noclip",
         "say", "say_team", "tell", "name", "color", "playermodel", "playerskin",
         "kick", "ban", "banlist", "status", "quit", "disconnect", "connect", "reconnect",
+        // `maxplayers <n>` (DP host_cmd.c:2517) is a COMMAND, not a cvar — xonotic-server.cfg:31 ships one and
+        // without this entry the bare-assignment path below would mint a phantom `maxplayers` cvar that nothing
+        // reads. ConfigLoader registers the real handler (ServerSlots.RegisterCommand) before any exec, which
+        // pre-empts this list anyway; the entry is what protects a bare interpreter that skipped that wiring.
+        "maxplayers",
         "defer", "wait", "echo", "toggle", "cycle", "inc", "dec", "play", "play2", "playall",
         "cd", "sv_startdownload", "prvm_language", "fpredict", "fdisconnect", "togglemenu",
         "alias", "unalias", "exec", "set", "seta", // builtins (already handled; listed for completeness)
@@ -118,6 +127,9 @@ public sealed class ConfigInterpreter
     /// </summary>
     public Action<string, IReadOnlyList<string>>? UnknownCommandHandler { get; set; }
 
+    /// <summary>Optional host dispatch for an expanded command line, with the original token quoting.</summary>
+    public Func<string, string, bool>? HostCommandHandler { get; set; }
+
     /// <summary>
     /// Optional host callback fired after a <c>seta</c>/<c>seta_temp</c> assignment with the cvar name — the C#
     /// successor to DP's <c>CVAR_SAVE</c> archive flag that <c>seta</c> sets (a plain <c>set</c> does not).
@@ -128,6 +140,15 @@ public sealed class ConfigInterpreter
     /// </summary>
     public Action<string>? CvarArchiveHook { get; set; }
 
+    /// <summary>
+    /// Optional host callback fired with <c>(name, description)</c> for a <c>set name value "description"</c>
+    /// line — DP's third <c>Cvar_Set_f</c> argument, which becomes <c>cvar_t.description</c> and is what
+    /// <c>apropos</c>/<c>search</c> matches keywords against and <c>cvarlist -d</c> prints. The shipped Xonotic
+    /// tree carries ~3000 of these, so wiring this hook at boot is what makes a description search over the real
+    /// cvar corpus possible at all. Null (the default) simply drops the third argument, as before.
+    /// </summary>
+    public Action<string, string>? CvarDescriptionHook { get; set; }
+
     private void Diag(string message)
     {
         if (_diagnostics.Count < MaxDiagnostics)
@@ -137,9 +158,29 @@ public sealed class ConfigInterpreter
     /// <summary>
     /// Register a host command handler (DP <c>Cmd_AddCommand</c>) consulted before the alias/cvar fallback —
     /// e.g. a <c>bind</c> collector, or a test probe. Returning normally consumes the command.
+    /// <paramref name="description"/> is DP's <c>Cmd_AddCommand</c> fourth argument: the one-line help
+    /// <c>search</c>/<c>apropos</c> matches keywords against and Tab completion prints. Optional — a command
+    /// registered without one is still callable, it just has nothing to describe itself with.
     /// </summary>
-    public void RegisterCommand(string name, Action<IReadOnlyList<string>> handler)
-        => _commands[name] = handler;
+    public void RegisterCommand(string name, Action<IReadOnlyList<string>> handler, string? description = null)
+    {
+        _commands[name] = handler;
+        if (!string.IsNullOrWhiteSpace(description))
+            _commandHelp[name] = description!;
+    }
+
+    /// <summary>The one-line help for a registered command (DP <c>cmd_function_t.description</c>), or "".</summary>
+    public string CommandDescription(string name)
+        => _commandHelp.TryGetValue(name, out string? d) ? d : "";
+
+    /// <summary>Run a registered command with arguments the caller has already parsed and expanded.</summary>
+    public bool TryRunRegisteredCommand(IReadOnlyList<string> argv)
+    {
+        if (argv.Count == 0 || !_commands.TryGetValue(argv[0], out var handler))
+            return false;
+        handler(argv);
+        return true;
+    }
 
     /// <summary>Pre-seed an alias (DP engine aliases). Body is stored raw and expanded on invocation.</summary>
     public void DefineAlias(string name, string body) => _aliases[name] = body;
@@ -153,7 +194,9 @@ public sealed class ConfigInterpreter
     /// <c>exec</c>). Guards against reentrant include cycles and a depth blow-out. Returns false (and records a
     /// diagnostic) when the file can't be read; a missing include is never fatal.
     /// </summary>
-    public bool ExecuteFile(string path)
+    /// <param name="path">The mounted config path.</param>
+    /// <param name="forwardUnknownCommands">Whether unresolved commands in this file and its includes may reach the host fallback.</param>
+    public bool ExecuteFile(string path, bool forwardUnknownCommands = true)
     {
         if (_execStack.Count >= MaxExecDepth)
         {
@@ -165,6 +208,8 @@ public sealed class ConfigInterpreter
             Diag($"exec cycle skipped: '{path}'");
             return false;
         }
+        bool wasForwarding = _forwardUnknownCommands;
+        _forwardUnknownCommands &= forwardUnknownCommands;
         try
         {
             string? text;
@@ -183,22 +228,49 @@ public sealed class ConfigInterpreter
         }
         finally
         {
+            _forwardUnknownCommands = wasForwarding;
             _execStack.Remove(path);
         }
     }
 
     /// <summary>Execute a whole config script (a <c>.cfg</c> file's text): split into commands and run each.</summary>
-    public void ExecuteScript(string text)
-    {
-        foreach (string command in SplitIntoCommands(text))
-            ExecuteCommandLine(command, null);
-    }
+    public void ExecuteScript(string text) => RunCommands(SplitIntoCommands(text), null);
 
     /// <summary>Execute a single console line (may contain <c>;</c>-separated commands and a trailing comment).</summary>
-    public void ExecuteLine(string line)
+    public void ExecuteLine(string line) => RunCommands(SplitIntoCommands(line), null);
+
+    /// <summary>
+    /// Execute ONE already-separated command with an alias's argument vector (or null) - how a command buffer
+    /// resumes the rest of an alias body that <see cref="HeldCommandSink"/> handed back to it.
+    /// </summary>
+    public void ExecuteCommand(string command, IReadOnlyList<string>? aliasArguments) => ExecuteCommandLine(command, aliasArguments);
+
+    /// <summary>
+    /// DP <c>wait</c> support for a host that owns a command buffer (cmd.c Cbuf_Execute / Cmd_Wait_f). In
+    /// DarkPlaces an alias's body and an exec'd file are INSERTED at the front of the buffer, so a
+    /// <c>wait</c> in the middle of one holds the rest of it until the next frame. This interpreter runs a
+    /// body in place; with both hooks set it asks <see cref="HoldRequested"/> before every command of a body,
+    /// file or line, and once the answer is true it runs nothing more of it: each remaining command goes to
+    /// <see cref="HeldCommandSink"/> with the alias arguments it has to be expanded with (null outside an
+    /// alias), innermost body first, for the buffer to run next frame through <see cref="ExecuteCommand"/>.
+    /// Both null (the default, and the native game): bodies always run to their end, as before.
+    /// </summary>
+    public Func<bool>? HoldRequested { get; set; }
+
+    /// <summary>See <see cref="HoldRequested"/>.</summary>
+    public Action<string, IReadOnlyList<string>?>? HeldCommandSink { get; set; }
+
+    private void RunCommands(List<string> commands, IReadOnlyList<string>? args)
     {
-        foreach (string command in SplitIntoCommands(line))
-            ExecuteCommandLine(command, null);
+        for (int i = 0; i < commands.Count; i++)
+        {
+            if (HeldCommandSink is { } sink && HoldRequested?.Invoke() == true)
+            {
+                for (; i < commands.Count; i++) sink(commands[i], args);
+                return;
+            }
+            ExecuteCommandLine(commands[i], args);
+        }
     }
 
     // =============================================================================================
@@ -215,11 +287,7 @@ public sealed class ConfigInterpreter
         if (--_commandBudget < 0)
             return; // runaway guard; real configs are nowhere near the budget
 
-        // Peek the raw first token WITHOUT expansion. `alias` must protect its body from $-expansion at
-        // definition time (so `alias if_client "${* asis}"` stores the literal body), whereas every other
-        // command expands its whole line. The command name itself may still need expansion
-        // (e.g. `_sv_dedicated_${sv_dedicated}`), so only treat it as a literal `alias` define when the raw
-        // first token is exactly `alias`.
+        // Peek before expansion so definitions can retain references until invocation.
         List<string> rawArgv = Tokenize(command);
         if (rawArgv.Count == 0)
             return;
@@ -230,18 +298,30 @@ public sealed class ConfigInterpreter
             return;
         }
 
+        // Cmd_ExecuteString's command-buffer entry bypasses expansion for bind definitions.
+        // Alias invocation has its own preprocessing pass before the resulting command is executed.
+        string verb = rawArgv[0];
+        if (args is null && (verb is "bind" or "in_bind") && command.StartsWith(verb, StringComparison.Ordinal)
+            && command.Length > verb.Length && char.IsWhiteSpace(command[verb.Length]))
+        {
+            Dispatch(command, rawArgv, args);
+            return;
+        }
+
         // Normal path: expand the full line (cvar refs, alias args, $$→$), then re-tokenize and dispatch.
         string expanded = Expand(command, args);
         List<string> argv = Tokenize(expanded);
         if (argv.Count == 0)
             return;
 
-        Dispatch(argv, args);
+        Dispatch(expanded, argv, args);
     }
 
-    private void Dispatch(List<string> argv, IReadOnlyList<string>? args)
+    private void Dispatch(string line, List<string> argv, IReadOnlyList<string>? args)
     {
         string cmd = argv[0];
+        if (HostCommandHandler?.Invoke(cmd, line) == true)
+            return;
 
         switch (cmd.ToLowerInvariant())
         {
@@ -249,7 +329,7 @@ public sealed class ConfigInterpreter
             case "seta":
             case "set_temp":
             case "seta_temp":
-            case "setp": // DP "set private" — same store for us
+            case "setp": // DP "set private"
                 CmdSet(argv);
                 return;
             case "alias": // reached only via an expanded alias body that produced an `alias …` line
@@ -270,11 +350,8 @@ public sealed class ConfigInterpreter
         }
 
         // Host-registered command (bind sink, etc.).
-        if (_commands.TryGetValue(cmd, out Action<IReadOnlyList<string>>? handler))
-        {
-            handler(argv);
+        if (TryRunRegisteredCommand(argv))
             return;
-        }
 
         // Alias invocation (DP: aliases shadow cvars but not built-in commands).
         if (_aliases.TryGetValue(cmd, out string? body))
@@ -297,7 +374,7 @@ public sealed class ConfigInterpreter
         // surface (a single bare token like `kill`, or a denylisted multi-token like `say hello`). Hand it to the
         // host's catch-all (the console's router to the live server / remote stringcmd) if one is wired. During
         // config load the hook is null, so this stays the original "count and move on" (the cfg exec is unchanged).
-        if (UnknownCommandHandler is not null)
+        if (_forwardUnknownCommands && UnknownCommandHandler is not null)
         {
             UnknownCommandHandler(cmd, argv);
             return;
@@ -318,9 +395,16 @@ public sealed class ConfigInterpreter
         string value = argv.Count >= 3 ? argv[2] : "";
         SafeSet(name, value);
         CvarsAssigned++;
+        // DP Cvar_Set_f's third argument is the cvar's help string, not part of the value. It used to be
+        // discarded here; the shipped tree spends ~3000 lines writing them, and `search`/Tab completion are
+        // useless without them, so hand it to the host.
+        if (argv.Count >= 4 && argv[3].Length > 0)
+            CvarDescriptionHook?.Invoke(name, argv[3]);
         // `seta`/`seta_temp` carry DP's CVAR_SAVE (archive) bit; let the host persist them (no-op during cfg load).
         if (argv[0].StartsWith("seta", StringComparison.OrdinalIgnoreCase))
             CvarArchiveHook?.Invoke(name);
+        if (argv[0].Equals("setp", StringComparison.OrdinalIgnoreCase))
+            _cvars.MarkPrivate(name);
     }
 
     /// <summary>
@@ -368,8 +452,7 @@ public sealed class ConfigInterpreter
         _aliasDepth++;
         try
         {
-            foreach (string command in SplitIntoCommands(body))
-                ExecuteCommandLine(command, callArgs);
+            RunCommands(SplitIntoCommands(body), callArgs);
         }
         finally
         {
@@ -483,6 +566,19 @@ public sealed class ConfigInterpreter
         return sb.ToString();
     }
 
+    /// <summary>
+    /// When true (the default), <c>${$1}</c> resolves the inner reference first and reads the cvar it names,
+    /// as DarkPlaces does. Xonotic's own configuration relies on it: <c>alias makesaved "seta $1 \"${$1 ?}\""</c>
+    /// otherwise reads a cvar literally named "$1", which is empty, and blanks every cvar it touches.
+    ///
+    /// It began as an opt-in for legacy mode, where that blanking hid the first-person weapon
+    /// (r_drawviewmodel). Made the default on 2026-10-07 after running the native client's whole
+    /// configuration chain both ways: of 6,027 cvars exactly two changed, cl_maxfps_alwayssleep and
+    /// v_kicktime, each from "" to "0" - the same number. NestedReferenceDefaultTests pins that.
+    /// Settable so the old behaviour can still be compared against.
+    /// </summary>
+    public bool NestedReferences { get; set; } = true;
+
     /// <summary>Resolve the inside of a <c>$ref</c> / <c>${ref}</c> to its replacement text.</summary>
     private string ResolveRef(string inner, IReadOnlyList<string>? args)
     {
@@ -496,6 +592,14 @@ public sealed class ConfigInterpreter
             selector = inner.Substring(0, sp);
         if (selector.Length == 0)
             return "";
+
+        // DP Cmd_GetCvarValue "${$1}": the name of the cvar is itself a reference (Xonotic's
+        // `alias makesaved "seta $1 \"${$1 ?}\""`). Opt-in: see NestedReferences.
+        if (NestedReferences && selector.Length > 1 && selector[0] == '$')
+        {
+            string name = ResolveRef(selector.Substring(1), args);
+            return name.Length == 0 ? "" : _cvars.GetString(name);
+        }
 
         // All-arguments: $*  /  ${* asis}
         if (selector == "*")

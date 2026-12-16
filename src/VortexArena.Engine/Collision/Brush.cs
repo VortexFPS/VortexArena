@@ -179,6 +179,25 @@ public sealed class Brush
     /// <summary>True when the brush is axis-aligned and its planes already cover AABB separation (DP hasaabbplanes).</summary>
     public bool IsAabb;
 
+    /// <summary>
+    /// DP <c>hasaabbplanes</c> on a brush that is not itself a box: its planes include the bevels that
+    /// separate it from any axis-aligned box, so a box is swept against its own planes and nothing else
+    /// ("fast case for AABB vs compiled brushes (which begin with AABB planes and also have precomputed
+    /// bevels for AABB collisions)"). DarkPlaces says this of every brush of a compiled Q3 map. Only set
+    /// when the builder is asked to (<see cref="BspCollisionOptions.CompiledBrushesHaveAabbPlanes"/>) and
+    /// only read by a <see cref="TraceService"/> with <see cref="TraceService.DarkPlacesArithmetic"/> on.
+    /// </summary>
+    public bool HasAabbPlanes;
+
+    /// <summary>
+    /// True for a DarkPlaces collision triangle (<see cref="DarkPlacesPatchCollision"/>): three points, no
+    /// thickness. A box is swept against it as against any brush; a line is stopped by it from its front side
+    /// only (Collision_TraceLineTriangleFloat) and a point is never inside it ("skipped because they have no
+    /// volume"), which is what <see cref="TraceService"/> does on seeing this. Never set by the default
+    /// builder, whose patch slabs are ordinary brushes.
+    /// </summary>
+    public bool IsTriangle;
+
     public Brush(BrushPlane[] sides, Vector3[] points, Vector3[] edgeDirs, int contents, int surfaceFlags = 0, bool isAabb = false, string? texture = null)
     {
         Sides = sides;
@@ -374,11 +393,88 @@ public sealed class CollisionWorld
     private float _biasX, _biasY;
     private bool _gridBuilt;
 
+    // The optional DarkPlaces broadphase (see UseBih). Null = the grid above, as always before.
+    private CollisionBih? _bih;
+    private bool _useBih;
+    private readonly CollisionBih.Walker _bihWalker = new();
+    private readonly List<int> _bihLeaves = new();
+
     // Epoch dedup for queries (DP areagrid_marknumber).
     private int[]? _mark;
     private int _markNumber;
 
+    // Optional per-chunk block collision layer (backlog K2): copy-on-write dictionary so updating a single
+    // chunk swaps ONLY that chunk's Brush[] in O(1) without touching static world brushes/grid/BIH and stays
+    // lock-free safe for concurrent readers under sv_threaded.
+    private readonly record struct ChunkBucket(Vector3 Mins, Vector3 Maxs, Brush[] Brushes);
+    private volatile Dictionary<(int Cx, int Cy, int Cz), ChunkBucket>? _chunkBrushes;
+    private float _chunkWorldSize;
+
     public IReadOnlyList<Brush> Brushes => _brushes;
+    public int ChunkCount => _chunkBrushes?.Count ?? 0;
+
+    public int ChunkBrushCount
+    {
+        get
+        {
+            Dictionary<(int Cx, int Cy, int Cz), ChunkBucket>? chunks = _chunkBrushes;
+            if (chunks is null || chunks.Count == 0)
+                return 0;
+            int total = 0;
+            foreach (ChunkBucket bucket in chunks.Values)
+                total += bucket.Brushes.Length;
+            return total;
+        }
+    }
+
+    internal bool DarkPlacesArithmetic { get; init; }
+
+    public CollisionWorld() { }
+
+    private CollisionWorld(CollisionWorld source)
+    {
+        _brushes = new List<Brush>(source._brushes);
+        _cells = source._cells;
+        _outside = new List<int>(source._outside);
+        _worldMins = source._worldMins;
+        _worldMaxs = source._worldMaxs;
+        _scaleX = source._scaleX;
+        _scaleY = source._scaleY;
+        _biasX = source._biasX;
+        _biasY = source._biasY;
+        _gridBuilt = true;
+        _bih = source._bih;
+        _useBih = source._useBih;
+        DarkPlacesArithmetic = source.DarkPlacesArithmetic;
+        _mark = new int[_brushes.Count];
+        Hulls = source.Hulls;   // a Quake 1 format world: its hulls are only read by a query
+        _chunkBrushes = source._chunkBrushes;
+        _chunkWorldSize = source._chunkWorldSize;
+    }
+
+    /// <summary>
+    /// A second world over the same brushes for another thread to query: the brush list, the grid and the
+    /// hierarchy are shared (queries only read them), the per-query scratch (the visit marks, the hierarchy
+    /// walker) is its own, and so are the two lists (copies of references: clearing this world later does not
+    /// pull the brushes from under the share). Two threads can then query the same geometry at once, each
+    /// through its own world.
+    /// Call it once the brush set is final, on the thread that owns this world: the broadphase is built here
+    /// if it was not yet. A brush added to this world afterwards is not in the share:
+    /// make a new share after changing the set.
+    /// </summary>
+    public CollisionWorld ShareForThread()
+    {
+        if (!_gridBuilt) BuildGrid();
+        _ = Bih;
+        return new CollisionWorld(this);
+    }
+
+    /// <summary>
+    /// The clipping hulls of a Quake 1 format map, when this is the world of one: the format has no brushes,
+    /// so <see cref="TraceService"/> clips a move against model 0 of this in addition to (in practice,
+    /// instead of) the brushes above. Null for every other kind of map.
+    /// </summary>
+    public Q1HullCollision? Hulls { get; set; }
 
     public Vector3 WorldMins => _worldMins;
     public Vector3 WorldMaxs => _worldMaxs;
@@ -387,18 +483,187 @@ public sealed class CollisionWorld
     {
         _brushes.Add(b);
         _gridBuilt = false;
+        _bih = null;
     }
 
     public void AddBrushes(IEnumerable<Brush> brushes)
     {
         _brushes.AddRange(brushes);
         _gridBuilt = false;
+        _bih = null;
     }
 
     public void Clear()
     {
         _brushes.Clear();
+        _chunkBrushes = null;
+        _chunkWorldSize = 0f;
         _gridBuilt = false;
+        _bih = null;
+    }
+
+    /// <summary>
+    /// Replace or remove the collision brushes belonging to a single block chunk <c>(cx, cy, cz)</c> in place
+    /// without rebuilding static world brushes, the broadphase grid, or the BIH (backlog K2).
+    /// Copy-on-write dictionary swap keeps concurrent readers safe.
+    /// </summary>
+    public void SetChunkBrushes(int cx, int cy, int cz, float chunkWorldSize, Brush[]? brushes)
+    {
+        var key = (cx, cy, cz);
+        Dictionary<(int Cx, int Cy, int Cz), ChunkBucket>? prev = _chunkBrushes;
+
+        if (brushes is null || brushes.Length == 0)
+        {
+            if (prev is null || !prev.ContainsKey(key))
+                return;
+            var removed = new Dictionary<(int Cx, int Cy, int Cz), ChunkBucket>(prev);
+            removed.Remove(key);
+            _chunkBrushes = removed.Count > 0 ? removed : null;
+            return;
+        }
+
+        Vector3 lo = brushes[0].Mins;
+        Vector3 hi = brushes[0].Maxs;
+        for (int i = 1; i < brushes.Length; i++)
+        {
+            lo = Vector3.Min(lo, brushes[i].Mins);
+            hi = Vector3.Max(hi, brushes[i].Maxs);
+        }
+
+        var next = prev is not null
+            ? new Dictionary<(int Cx, int Cy, int Cz), ChunkBucket>(prev)
+            : new Dictionary<(int Cx, int Cy, int Cz), ChunkBucket>(4);
+        next[key] = new ChunkBucket(lo, hi, brushes);
+        _chunkWorldSize = chunkWorldSize > 0f ? chunkWorldSize : _chunkWorldSize;
+        _chunkBrushes = next;
+
+        if (_brushes.Count == 0 && (prev is null || prev.Count == 0))
+        {
+            _worldMins = lo;
+            _worldMaxs = hi;
+        }
+        else
+        {
+            _worldMins = Vector3.Min(_worldMins, lo);
+            _worldMaxs = Vector3.Max(_worldMaxs, hi);
+        }
+    }
+
+    /// <summary>Remove all per-chunk block collision brushes without disturbing static world brushes.</summary>
+    public void ClearChunkBrushes()
+    {
+        _chunkBrushes = null;
+        _chunkWorldSize = 0f;
+    }
+
+    private void QueryChunkBrushes(Vector3 mins, Vector3 maxs, List<Brush> result)
+    {
+        Dictionary<(int Cx, int Cy, int Cz), ChunkBucket>? chunks = _chunkBrushes;
+        if (chunks is null || chunks.Count == 0)
+            return;
+
+        float cw = _chunkWorldSize;
+        if (cw > 0f)
+        {
+            float inv = 1f / cw;
+            int x0 = (int)MathF.Floor(mins.X * inv);
+            int y0 = (int)MathF.Floor(mins.Y * inv);
+            int z0 = (int)MathF.Floor(mins.Z * inv);
+            int x1 = (int)MathF.Floor(maxs.X * inv);
+            int y1 = (int)MathF.Floor(maxs.Y * inv);
+            int z1 = (int)MathF.Floor(maxs.Z * inv);
+
+            long dx = (long)x1 - x0 + 1;
+            long dy = (long)y1 - y0 + 1;
+            long dz = (long)z1 - z0 + 1;
+
+            if (dx > 0 && dy > 0 && dz > 0
+                && dx <= chunks.Count && dy <= chunks.Count && dz <= chunks.Count
+                && dx * dy <= chunks.Count && dx * dy * dz <= chunks.Count)
+            {
+                for (int cz = z0; cz <= z1; cz++)
+                for (int cy = y0; cy <= y1; cy++)
+                for (int cx = x0; cx <= x1; cx++)
+                {
+                    if (!chunks.TryGetValue((cx, cy, cz), out ChunkBucket bucket))
+                        continue;
+                    if (!BoxesOverlap(mins, maxs, bucket.Mins, bucket.Maxs))
+                        continue;
+                    Brush[] list = bucket.Brushes;
+                    for (int i = 0; i < list.Length; i++)
+                    {
+                        Brush b = list[i];
+                        if (BoxesOverlap(mins, maxs, b.Mins, b.Maxs))
+                            result.Add(b);
+                    }
+                }
+                return;
+            }
+        }
+
+        foreach (ChunkBucket bucket in chunks.Values)
+        {
+            if (!BoxesOverlap(mins, maxs, bucket.Mins, bucket.Maxs))
+                continue;
+            Brush[] list = bucket.Brushes;
+            for (int i = 0; i < list.Length; i++)
+            {
+                Brush b = list[i];
+                if (BoxesOverlap(mins, maxs, b.Mins, b.Maxs))
+                    result.Add(b);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Find candidates the way DarkPlaces does - by walking a bounding interval hierarchy over the brushes
+    /// (<see cref="CollisionBih"/>, Mod_MakeCollisionBIH / Mod_CollisionBIH_TraceBrush) - instead of through
+    /// the 2D grid. Off by default; the grid is what the native game runs and was validated on.
+    ///
+    /// What changes: the candidates of a sweep are the leaves along the path of the box rather than every
+    /// brush under the cells it crosses (a long line costs what it crosses, at any height), and they come in
+    /// DarkPlaces' order, which decides the outcome of exact ties (two impacts at one fraction, two brushes a
+    /// box is equally deep in). The brushes must be in the order Mod_MakeCollisionBIH adds leaves - a model's
+    /// brushes, then its collision triangles - which is the order <see cref="BspCollisionBuilder"/> adds them.
+    /// </summary>
+    public bool UseBih
+    {
+        get => _useBih;
+        set
+        {
+            _useBih = value;
+            if (!value) _bih = null;
+        }
+    }
+
+    /// <summary>The hierarchy <see cref="UseBih"/> walks, built on first use. Null while the option is off.</summary>
+    public CollisionBih? Bih => _useBih ? _bih ??= BuildBih() : null;
+
+    private CollisionBih BuildBih()
+    {
+        int n = _brushes.Count;
+        Vector3[] mins = new Vector3[n], maxs = new Vector3[n];
+        for (int i = 0; i < n; i++)
+        {
+            // A leaf's box is the brush's bounds grown by one unit (Collision_NewBrushFromPlanes'
+            // "brush->mins[0] -= 1", Mod_MakeCollisionBIH's "- 1" / "+ 1" for a triangle, whose
+            // Brush carries its bounds already grown).
+            Vector3 grow = _brushes[i].IsTriangle ? Vector3.Zero : Vector3.One;
+            mins[i] = _brushes[i].Mins - grow;
+            maxs[i] = _brushes[i].Maxs + grow;
+        }
+        return CollisionBih.Build(mins, maxs);
+    }
+
+    // The leaves of a walk, as brushes, in the order walked.
+    private void QueryBih(CollisionBih bih, Vector3 start, Vector3 end, Vector3 boxMins, Vector3 boxMaxs, List<Brush> result)
+    {
+        // "calculate tracebox-like parameters for efficient culling": the walk follows the centre of
+        // the box's bounds.
+        Vector3 centre = (boxMins + boxMaxs) * 0.5f;
+        _bihLeaves.Clear();
+        bih.QuerySwept(_bihWalker, start + centre, end + centre, boxMins - centre, boxMaxs - centre, _bihLeaves);
+        for (int i = 0; i < _bihLeaves.Count; i++) result.Add(_brushes[_bihLeaves[i]]);
     }
 
     /// <summary>
@@ -488,6 +753,14 @@ public sealed class CollisionWorld
     /// </summary>
     public void Query(Vector3 mins, Vector3 maxs, List<Brush> result)
     {
+        if (Bih is { } bih)
+        {
+            // A box at rest, walked as a move of no length. (DarkPlaces' walk pads the box by a unit;
+            // the candidates are a superset of the grid's.)
+            QueryBih(bih, Vector3.Zero, Vector3.Zero, mins, maxs, result);
+            QueryChunkBrushes(mins, maxs, result);
+            return;
+        }
         if (!_gridBuilt) BuildGrid();
 
         if (_cells == null)
@@ -499,6 +772,7 @@ public sealed class CollisionWorld
                 if (BoxesOverlap(mins, maxs, b.Mins, b.Maxs))
                     result.Add(b);
             }
+            QueryChunkBrushes(mins, maxs, result);
             return;
         }
 
@@ -543,6 +817,8 @@ public sealed class CollisionWorld
                 }
             }
         }
+
+        QueryChunkBrushes(mins, maxs, result);
     }
 
     /// <summary>AABB overlap test (DP BoxesOverlap).</summary>
@@ -567,6 +843,20 @@ public sealed class CollisionWorld
     /// </summary>
     public void QuerySwept(Vector3 start, Vector3 end, Vector3 boxMins, Vector3 boxMaxs, List<Brush> result)
     {
+        if (Bih is { } bih)
+        {
+            QueryBih(bih, start, end, boxMins, boxMaxs, result);
+            Vector3 bihMins = new(
+                MathF.Min(start.X, end.X) + boxMins.X - 1f,
+                MathF.Min(start.Y, end.Y) + boxMins.Y - 1f,
+                MathF.Min(start.Z, end.Z) + boxMins.Z - 1f);
+            Vector3 bihMaxs = new(
+                MathF.Max(start.X, end.X) + boxMaxs.X + 1f,
+                MathF.Max(start.Y, end.Y) + boxMaxs.Y + 1f,
+                MathF.Max(start.Z, end.Z) + boxMaxs.Z + 1f);
+            QueryChunkBrushes(bihMins, bihMaxs, result);
+            return;
+        }
         if (!_gridBuilt) BuildGrid();
 
         // DP's world gather pads the sweep box by ±1 (see TraceService.SweptBounds, which the entity
@@ -672,5 +962,7 @@ public sealed class CollisionWorld
             }
             p = q;
         }
+
+        QueryChunkBrushes(fullMins, fullMaxs, result);
     }
 }

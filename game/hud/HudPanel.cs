@@ -1,5 +1,6 @@
 using System.Globalization;
 using Godot;
+using VortexArena.Game.Text;   // DpText — DarkPlaces-accurate text (font slots, baked outline, colour lift)
 using VortexArena.Game.Menu;   // MenuState.Cvars — the shared menu/console store (live console `set` reaches it)
 using NVec3 = System.Numerics.Vector3;
 
@@ -89,7 +90,12 @@ public abstract partial class HudPanel : Control
     /// <summary>The integer value of this panel's master <c>hud_panel_&lt;id&gt;</c> show cvar (0 = off). For the
     /// physics/strafehud panels this is a multi-value show-mode (see <see cref="ResolveShowMode"/>); for the rest
     /// it is a plain 0/1 toggle.</summary>
-    protected int ShowModeCvar() => Mathf.RoundToInt(GlobalF("hud_panel_" + PanelId, 0f));
+    // (perf 2026-08-03) The show-cvar NAME is constant per panel, but this concatenated a fresh string every
+    // call — and ResolveVisible calls it every frame for every CanBeOff panel (~25 panels x fps ≈ 4.5k string
+    // allocations/s at 180 fps, all immediately garbage). Built once, lazily (PanelId is set after ctor).
+    private string? _showCvarName;
+    protected int ShowModeCvar()
+        => Mathf.RoundToInt(GlobalF(_showCvarName ??= "hud_panel_" + PanelId, 0f));
 
     /// <summary>
     /// QC per-panel show gate — does <c>hud_panel_&lt;id&gt;</c> (plus any multi-value show-mode) permit this panel
@@ -156,6 +162,16 @@ public abstract partial class HudPanel : Control
     public bool IsTabSelected { get; set; }
 
     /// <summary>
+    /// (perf 2026-08-03, R1) Per-frame drive, called for every registered panel from
+    /// <see cref="HudManager"/>'s own <c>_Process</c> — the central-drive pattern <c>ClientWorld</c> already
+    /// uses for entity nodes. Override this INSTEAD of <c>_Process</c>: a panel that owns a Godot process
+    /// callback costs a native→managed crossing per frame, and there are ~25 of them, almost all doing
+    /// nothing but advancing a clock. Panels that still override <c>_Process</c> keep working (the manager
+    /// does not disable their callback) — this is opt-in, one panel at a time.
+    /// </summary>
+    public virtual void DriveFrame(double delta) { }
+
+    /// <summary>
     /// Whether this panel's DISPLAYED content actually changed since its last draw (3.2-3). A dynamic panel is
     /// re-recorded (QueueRedraw) every frame by default, which re-runs <see cref="DrawPanel"/> (re-formatting
     /// strings + re-recording canvas commands) even when nothing visible changed — wasteful for readouts whose
@@ -164,6 +180,18 @@ public abstract partial class HudPanel : Control
     /// preserves the every-frame redraw for panels that genuinely animate (health/ammo/crosshair/killfeed).
     /// </summary>
     public virtual bool NeedsRedraw() => true;
+
+    /// <summary>
+    /// Whether this panel must be re-recorded on every rendered frame even when the game renders faster than
+    /// the display refreshes (see <see cref="HudManager"/>'s redraw cap, <c>hud_redraw_maxfps</c>). True for
+    /// what is drawn where the 3D view points - the crosshair - where a picture one refresh old would be
+    /// visibly out of step with the world behind it. False for readouts: a number that changed between two
+    /// refreshes of the monitor was never going to be seen in between.
+    /// </summary>
+    public virtual bool RedrawEveryFrame => false;
+
+    /// <summary>When the manager last queued this panel's redraw (<c>Stopwatch</c> ticks); the cap's clock.</summary>
+    internal long RedrawQueuedAt;
 
     // =================================================================================================
     //  Resolved per-frame config (QC HUD_Panel_LoadCvars → current_panel_*)
@@ -197,6 +225,14 @@ public abstract partial class HudPanel : Control
 
     public override void _EnterTree()
     {
+        // A HUD panel NEVER eats mouse input (QC hud_cursormode is off outside configure mode). This has to live
+        // on the base, not on whoever adds the panel: a panel is laid out in viewport coordinates and the
+        // screen-global ones (FpsPanel) are sized to the WHOLE viewport, so a panel left at Godot's default
+        // MouseFilter.Stop is an invisible full-screen click-blocker. Harmless while every panel sat on the HUD
+        // layer beneath the menu; the moment one is hosted above the menu (EngineOverlay, layer 120) it swallows
+        // every click in the front-end.
+        MouseFilter = MouseFilterEnum.Ignore;
+
         // React to live cvar edits (console `set hud_*` / menu sliders) by marking the snapshot dirty so the
         // next LoadConfig re-resolves immediately. Leak-safe: unsubscribed in _ExitTree.
         if (!_subscribed)
@@ -345,6 +381,34 @@ public abstract partial class HudPanel : Control
     /// <summary>Read <c>hud_panel_&lt;id&gt;_&lt;suffix&gt;</c> as a raw string ("" when unset).</summary>
     protected string CvarStr(string suffix) => MenuState.Cvars.GetString($"hud_panel_{PanelId}_{suffix}");
 
+    /// <summary>
+    /// The mode of a DP-style <c>show*</c> visibility toggle: the menu-bound alias (<c>showfps</c>) when set,
+    /// else DP's native <c>cl_</c> spelling (<c>cl_showfps</c>), else 0.
+    ///
+    /// <para><b>Why this exists rather than each panel reading the cvar itself</b> (2026-08-03). FpsPanel,
+    /// PingPanel and PositionPanel each read <c>Api.Cvars</c> — the AMBIENT SIM store, which a match swaps to
+    /// the server world's services. The client's <c>showfps</c> is simply absent there, so the toggles read 0
+    /// no matter what the player set. Two of the three defaulted on in debug builds, which hid the bug
+    /// completely: the counter a developer saw was the debug default, never their setting, and a release build
+    /// showed nothing at all. (Reproduced with <c>--cvar showfps 2</c>, which drew <c>"82 fps"</c> — mode 1,
+    /// the debug default — instead of mspf.) <c>showping</c> had no debug default and so had never worked in
+    /// any build.</para>
+    ///
+    /// <para>The store below is the CLIENT one — what the video-settings checkbox binds, what <c>config.cfg</c>
+    /// loads into, what <c>--cvar</c> and a console <c>set</c> reach — i.e. the one every other accessor in this
+    /// file already uses. Shared here so a fourth panel cannot reintroduce the split.</para>
+    /// </summary>
+    protected static int ShowToggleMode(string alias, string dpName)
+    {
+        int mode = (int)GlobalF(alias, 0f);
+        return mode != 0 ? mode : (int)GlobalF(dpName, 0f);
+    }
+
+    /// <summary>True when the player has changed NEITHER spelling from its default — the gate a panel uses
+    /// before defaulting itself on in a debug build, so an explicit choice is never overridden.</summary>
+    protected static bool ShowToggleUntouched(string alias, string dpName)
+        => !MenuState.Cvars.IsModified(alias) && !MenuState.Cvars.IsModified(dpName);
+
     /// <summary>Read <c>hud_panel_&lt;id&gt;_&lt;suffix&gt;</c> as a float (unset → <paramref name="fallback"/>).</summary>
     protected float CvarF(string suffix, float fallback)
     {
@@ -433,7 +497,12 @@ public abstract partial class HudPanel : Control
             DrawBackgroundRect(new Rect2(Vector2.Zero, Size2), LiveBgAlpha);
             _configureBgDrawn = true;
         }
+        // QC drawfont: hud_font, or hud_bigfont for a panel whose whole HUD_<Name> body sits between
+        // draw_beginBoldFont() and draw_endBoldFont() (BoldPanel). Reset afterwards so a panel that
+        // returned early from a bold scope cannot leave the next one bold.
+        DrawFont = BoldPanel ? DpText.HudBold : DefaultFont;
         DrawPanel();
+        DrawFont = DpText.Hud;
         _configureBgDrawn = false;
     }
 
@@ -449,10 +518,10 @@ public abstract partial class HudPanel : Control
     /// <summary>Paint the panel chrome: the skin 9-slice border frame (QC <c>HUD_Panel_DrawBg</c>) around the
     /// whole panel. No-op when the resolved bg is "0"/inherit-of-0 — or when the configure-mode pre-pass
     /// (<see cref="_Draw"/>) already painted the full-panel frame this draw.</summary>
-    protected void DrawBackground()
+    protected void DrawBackground(CanvasItem? target = null)
     {
         if (_configureBgDrawn) return;
-        DrawBackgroundRect(new Rect2(Vector2.Zero, Size2), LiveBgAlpha);
+        DrawBackgroundRect(new Rect2(Vector2.Zero, Size2), LiveBgAlpha, null, target);
     }
 
     /// <summary>Paint the skin 9-slice border frame (QC <c>HUD_Panel_DrawBg</c>) around an explicit panel-local
@@ -464,7 +533,7 @@ public abstract partial class HudPanel : Control
     /// <summary>As <see cref="DrawBackgroundRect(Rect2,float)"/>, but with an explicit frame colour — QC's
     /// <c>panel_bg_color</c> override (the scoreboard reassigns it to the TEAM colour around each team's table,
     /// scoreboard.qc:2688-2693, and restores it afterwards). Null keeps the resolved <c>Cfg.BgColor</c>.</summary>
-    protected void DrawBackgroundRect(Rect2 panelRect, float bgAlpha, Color? colorOverride)
+    protected void DrawBackgroundRect(Rect2 panelRect, float bgAlpha, Color? colorOverride, CanvasItem? target = null)
     {
         string bg = Cfg.Bg;
         if (string.IsNullOrEmpty(bg) || bg == "0") return; // luma: no frame for this panel
@@ -477,8 +546,9 @@ public abstract partial class HudPanel : Control
         const float borderMultiplier = 4f;
         var outer = new Rect2(panelRect.Position.X - t, panelRect.Position.Y - t,
                               panelRect.Size.X + 2f * t, panelRect.Size.Y + 2f * t);
-        if (!HudSkin.DrawBorderPicture(this, outer, bg, col, bgAlpha, t * borderMultiplier))
-            DrawRect(panelRect, new Color(col.R, col.G, col.B, bgAlpha * 0.7f));
+        CanvasItem canvas = target ?? this;
+        if (!HudSkin.DrawBorderPicture(canvas, outer, bg, col, bgAlpha, t * borderMultiplier))
+            canvas.DrawRect(panelRect, new Color(col.R, col.G, col.B, bgAlpha * 0.7f));
     }
 
     /// <summary>Paint a flat translucent fill over an arbitrary local rect (inner sub-region backing — the
@@ -635,48 +705,64 @@ public abstract partial class HudPanel : Control
         DrawRect(area, new Color(1f, 1f, 1f, 0.15f), filled: false, width: 1f);
     }
 
-    /// <summary>Godot <c>DrawString</c>'s Y is the BASELINE. These helpers take a TOP-of-text Y (QC drawstring
-    /// semantics: pos = the char box's top-left), so the baseline offset must be the font's ASCENT for the size —
-    /// NOT the full font size. Xolonium's ascent is ~0.75-0.8 × size, so the old <c>pos.Y + size</c> rendered all
-    /// HUD text ~20% of the font size too LOW in its box (playtest #26: health/armor numbers visibly below
-    /// center; systemic to every panel using these helpers).</summary>
-    private float TextBaseline(int size) => Font.GetAscent(size);
+    // ---- text (QC drawstring / stringwidth with drawfont = hud_font, or hud_bigfont between
+    //      draw_beginBoldFont and draw_endBoldFont) ----
 
-    /// <summary>Draw left-aligned text at a panel-local top-left position (with a subtle drop shadow so it
-    /// reads over the world the way Xonotic's outlined HUD font does).</summary>
+    /// <summary>QC <c>drawfont</c>: the font slot the text helpers draw and measure with. <c>hud_font</c>
+    /// (FONT_USER + 1, Xolonium regular) except between <see cref="BeginBoldFont"/> and <see cref="EndBoldFont"/>.
+    /// Static, as the QC global is: <see cref="MeasureText"/> has to agree with what the next draw uses.</summary>
+    public static int DrawFont { get; private set; } = DpText.Hud;
+
+    /// <summary>True for a panel whose QC draw function wraps everything it draws in
+    /// <c>draw_beginBoldFont()</c> ... <c>draw_endBoldFont()</c> (ammo, healtharmor, modicons, physics, powerups,
+    /// timer): the panel is drawn and measured in <see cref="DpText.HudBold"/>.</summary>
+    protected virtual bool BoldPanel => false;
+
+    /// <summary>The font slot a non-bold panel draws with: <c>hud_font</c>, except the chat panel, whose lines
+    /// DarkPlaces itself draws in FONT_CHAT.</summary>
+    protected virtual int DefaultFont => DpText.Hud;
+
+    /// <summary>QC <c>draw_beginBoldFont()</c> (client/draw.qh: <c>drawfont = FONT_USER + 2</c>) - Xolonium bold.</summary>
+    public static void BeginBoldFont() => DrawFont = DpText.HudBold;
+
+    /// <summary>QC <c>draw_endBoldFont()</c> (<c>drawfont = FONT_USER + 1</c>).</summary>
+    public static void EndBoldFont() => DrawFont = DpText.Hud;
+
+    /// <summary>Draw and measure in an engine font slot (<see cref="DpText.Chat"/>, <see cref="DpText.Notify"/>...)
+    /// until <see cref="EndBoldFont"/> or the end of the panel's draw.</summary>
+    public static void SetDrawFont(int slot) => DrawFont = slot;
+
+    /// <summary>Draw left-aligned text with the top-left of its character cell at a panel-local position, as
+    /// DarkPlaces' DrawQ_String does (<see cref="DpText"/>): <paramref name="size"/> is the CELL height in
+    /// pixels (QC's drawstring size times the pixels per virtual unit), the glyphs carry Xonotic's baked
+    /// outline, the colour gets r_textcontrast / r_textbrightness, and there is no drop shadow unless the
+    /// player sets r_textshadow.</summary>
     protected void DrawText(Vector2 pos, string text, Color color, int size = FontSize)
     {
         if (string.IsNullOrEmpty(text)) return;
-        Vector2 at = pos + new Vector2(0f, TextBaseline(size));
-        DrawString(Font, at + new Vector2(1f, 1f), text, HorizontalAlignment.Left, -1f, size, ShadowOf(color));
-        DrawString(Font, at, text, HorizontalAlignment.Left, -1f, size, color);
+        DpText.Draw(this, DrawFont, pos, text, size, color, PanelRect.Position);
     }
 
     /// <summary>Draw text horizontally centered within <paramref name="width"/> (QC align 0.5).</summary>
     protected void DrawTextCentered(Vector2 pos, float width, string text, Color color, int size = FontSize)
     {
         if (string.IsNullOrEmpty(text)) return;
-        Vector2 at = pos + new Vector2(0f, TextBaseline(size));
-        DrawString(Font, at + new Vector2(1f, 1f), text, HorizontalAlignment.Center, width, size, ShadowOf(color));
-        DrawString(Font, at, text, HorizontalAlignment.Center, width, size, color);
+        float w = DpText.Measure(DrawFont, text, size);
+        DpText.Draw(this, DrawFont, new Vector2(pos.X + (width - w) * 0.5f, pos.Y), text, size, color, PanelRect.Position);
     }
 
     /// <summary>Draw text right-aligned to end at <paramref name="rightX"/> (panel-local).</summary>
     protected void DrawTextRight(float rightX, float topY, float width, string text, Color color, int size = FontSize)
     {
         if (string.IsNullOrEmpty(text)) return;
-        Vector2 at = new(rightX - width, topY + TextBaseline(size));
-        DrawString(Font, at + new Vector2(1f, 1f), text, HorizontalAlignment.Right, width, size, ShadowOf(color));
-        DrawString(Font, at, text, HorizontalAlignment.Right, width, size, color);
+        float w = DpText.Measure(DrawFont, text, size);
+        DpText.Draw(this, DrawFont, new Vector2(rightX - w, topY), text, size, color, PanelRect.Position);
     }
 
-    private static Color ShadowOf(Color c) => new(0f, 0f, 0f, c.A * 0.7f);
-
-    /// <summary>Measure a string's pixel width at the given size (QC <c>stringwidth</c>).</summary>
+    /// <summary>Measure a string's pixel width at the given cell size (QC <c>stringwidth</c>) in the current
+    /// <see cref="DrawFont"/> - the same font map and hinted advances <see cref="DrawText"/> uses.</summary>
     protected static float MeasureText(string text, int size = FontSize)
-        => string.IsNullOrEmpty(text)
-            ? 0f
-            : Font.GetStringSize(text, HorizontalAlignment.Left, -1f, size).X;
+        => string.IsNullOrEmpty(text) ? 0f : DpText.Measure(DrawFont, text, size);
 
     // ---- color helpers (QC HUD_Get_Num_Color: tint a value by how low it is) ----
 

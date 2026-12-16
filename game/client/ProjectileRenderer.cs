@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using Godot;
 using VortexArena.Common.Framework;
+using VortexArena.Common.Gameplay;
 using VortexArena.Net;
 using NVec3 = System.Numerics.Vector3;
 using PType = VortexArena.Game.Client.ProjectileCatalog.ProjectileType;
@@ -42,6 +43,7 @@ public partial class ProjectileRenderer : Node3D
         public Vector3 LastPos;               // for velocity-from-motion when Entity.Velocity is unset
         public ProjectilePredictor Predictor; // CSQC Projectile_Draw: snap-to-server + local velocity extrapolation
         public string? SegmentTrail;          // faithful per-segment trail effect (DP CL_ParticleTrail); null = legacy emitters
+        public float FadeAlpha = 1f;
         public NVec3 TrailPos;                // Quake-space tail of the last emitted trail segment
 
         /// <summary>
@@ -83,6 +85,7 @@ public partial class ProjectileRenderer : Node3D
     /// <c>cl_projectile_prediction</c> by <see cref="ClientWorld"/>.
     /// </summary>
     public bool Predict { get; set; } = true;
+    public WarpzoneManager? MapWarpzones { get; set; }
 
     /// <summary>
     /// Resolves a QC sound sample path (e.g. "weapons/rocket_fly") to a Godot audio resource path. Host-set
@@ -94,6 +97,8 @@ public partial class ProjectileRenderer : Node3D
     /// <summary>Loads a sample straight to an <see cref="AudioStream"/> from the mounted VFS (host-set to
     /// <c>AssetLoader.LoadSound</c>). Tried before the <see cref="SoundResolver"/> <c>res://</c> fallback.</summary>
     public Func<string, AudioStream?>? AudioLoader { get; set; }
+    /// <summary>The asset loader's own LoadSound delegate (not a wrapper around it): what the DarkPlaces mixer path finds the sample bank through.</summary>
+    public Func<string, AudioStream?>? DpAudioLoader { get; set; }
 
     /// <summary>
     /// Builds a fully-textured render node for a model VFS path (host-set to <c>AssetLoader.LoadModel</c>), used
@@ -159,6 +164,9 @@ public partial class ProjectileRenderer : Node3D
         }
 
         OmniLight3D? light = (DynamicLights && desc.HasLight) ? BuildLight(desc) : null;
+        // (N6) Projectile glows are the most numerous transient light in a firefight, so they go under the
+        // budget like the effect flashes. Registration is a no-op outside a match (no LightBudget node).
+        LightBudget.Register(light, LightBudget.Role.Dynamic);
         if (light is not null) root.AddChild(light);
 
         Vector3 startPos = Coords.ToGodot(entity.Origin);
@@ -171,7 +179,7 @@ public partial class ProjectileRenderer : Node3D
         var predictor = new ProjectilePredictor();
         predictor.Spawn(entity.Origin, entity.Velocity);
         // Orient after entering the tree (LookAt works on the global transform).
-        OrientToVelocity(root, entity);
+        OrientToVelocity(root, entity, null, type);
 
         // Looping fly sound (QC loopsound): rocket/electro/fireball/seeker/vehicle rockets.
         if (LoopSounds && !string.IsNullOrEmpty(desc.LoopSound))
@@ -227,6 +235,32 @@ public partial class ProjectileRenderer : Node3D
             sprite.Modulate = desc.GlowColor;
         if (v.Light is { } light && GodotObject.IsInstanceValid(light))
             light.LightColor = desc.GlowColor;
+    }
+
+    private static readonly StringName ProjectileOpacity = new("effect_opacity");
+
+    private static void ApplyCrylinkAlpha(Visual visual, float alpha)
+    {
+        if (visual.FadeAlpha == alpha)
+            return;
+
+        visual.FadeAlpha = alpha;
+        if (visual.Body is Sprite3D sprite)
+        {
+            Color color = sprite.Modulate;
+            color.A = alpha;
+            sprite.Modulate = color;
+        }
+
+        else if (visual.Body is MeshInstance3D mesh)
+            mesh.SetInstanceShaderParameter(ProjectileOpacity, alpha);
+
+        float particleFade = Mathf.Sqrt(alpha);
+        foreach (GpuParticles3D trail in visual.Trails)
+        {
+            trail.AmountRatio = particleFade;
+            trail.Transparency = 1f - particleFade;
+        }
     }
 
     /// <summary>Stop rendering a projectile (it hit something / expired). Optionally play an impact effect.</summary>
@@ -305,6 +339,7 @@ public partial class ProjectileRenderer : Node3D
             if (!GodotObject.IsInstanceValid(v.Root))
                 continue;
 
+            var zones = MapWarpzones ?? WarpzoneTrace.AmbientManager;
             if (Predict)
             {
                 // Client-side prediction (CSQC Projectile_Draw): snap to the latest authoritative origin and
@@ -315,9 +350,9 @@ public partial class ProjectileRenderer : Node3D
                 // a gravity-free BOUNCEMISSILE reflects off it (world-only sweep) so the bolt doesn't overrun.
                 ProjectileCatalog.CollisionMode mode = ProjectileCatalog.CollisionFor(v.Type);
                 NVec3 predicted = mode == ProjectileCatalog.CollisionMode.None
-                    ? v.Predictor.Step(v.Entity.Origin, v.Entity.Velocity, delta)
+                    ? v.Predictor.Step(v.Entity.Origin, v.Entity.Velocity, delta, zones: zones)
                     : v.Predictor.Step(v.Entity.Origin, v.Entity.Velocity, delta, TraceWorldDelegate,
-                        bounce: mode == ProjectileCatalog.CollisionMode.Bounce, bounceFactor: 1f);
+                        bounce: mode == ProjectileCatalog.CollisionMode.Bounce, bounceFactor: 1f, zones: zones);
                 v.Root.Position = Coords.ToGodot(predicted);
             }
             else
@@ -326,14 +361,18 @@ public partial class ProjectileRenderer : Node3D
                 // kept for A/B feel-testing. Smooths jitter but trails the true position and eases in at spawn.
                 Vector3 target = Coords.ToGodot(v.Entity.Origin);
                 float dist2 = v.Root.Position.DistanceSquaredTo(target);
-                if (dist2 > 256f * 256f)
+                if (dist2 > 256f * 256f || WarpzoneView.TryUnfold(zones, Coords.ToQuake(v.Root.Position), v.Entity.Origin, out _))
                     v.Root.Position = target;
                 else
                     v.Root.Position = v.Root.Position.Lerp(target, Mathf.Clamp(delta * 30f, 0f, 1f));
             }
 
-            OrientToVelocity(v.Root, v.Entity, v.Root.Position - v.LastPos);
+            var velocity = Predict ? v.Predictor.Velocity : v.Entity.Velocity;
+            OrientToVelocity(v.Root, v.Entity, v.Root.Position - v.LastPos, v.Type, velocity);
             v.LastPos = v.Root.Position;
+
+            if (v.Type is PType.Crylink or PType.CrylinkBouncing)
+                ApplyCrylinkAlpha(v, Mathf.Clamp(v.Entity.Alpha, 0f, 1f));
 
             // Faithful trail segment (DP CL_ParticleTrail): feed this frame's flight segment to the sim —
             // its trailspacing stepping + shared accumulator make the per-frame calls compose into the
@@ -341,10 +380,27 @@ public partial class ProjectileRenderer : Node3D
             if (v.SegmentTrail is not null)
             {
                 NVec3 cur = Coords.ToQuake(v.Root.Position);
+                if (Predict && v.Predictor.EntryPoint is { } entry && v.Predictor.ExitPoint is { } exit)
+                {
+                    Effects?.SpawnTrailSegment(v.SegmentTrail, v.TrailPos, entry, v.Entity.Velocity, v.FadeAlpha);
+                    v.TrailPos = exit;
+                }
+                else if (WarpzoneView.TryUnfold(zones, v.TrailPos, cur, out var t))
+                {
+                    var before = t.Inverse().TransformOrigin(cur);
+                    float d0 = NVec3.Dot(v.TrailPos - t.InOrigin, t.InForward);
+                    float d1 = NVec3.Dot(before - t.InOrigin, t.InForward);
+                    var hit = NVec3.Lerp(v.TrailPos, before, d0 / (d0 - d1));
+                    Effects?.SpawnTrailSegment(v.SegmentTrail, v.TrailPos, hit, t.Inverse().Rotate(velocity), v.FadeAlpha);
+                    v.TrailPos = t.TransformOrigin(hit);
+                }
+                else if (NVec3.DistanceSquared(cur, v.TrailPos) > 256f * 256f
+                    || WarpzoneView.TryUnfold(zones, cur, v.TrailPos, out _))
+                    v.TrailPos = cur;
                 NVec3 seg = cur - v.TrailPos;
                 if (NVec3.Dot(seg, seg) > 0.01f)
                 {
-                    Effects?.SpawnTrailSegment(v.SegmentTrail, v.TrailPos, cur, v.Entity.Velocity);
+                    Effects?.SpawnTrailSegment(v.SegmentTrail, v.TrailPos, cur, velocity, v.FadeAlpha);
                     v.TrailPos = cur;
                 }
             }
@@ -633,7 +689,7 @@ public partial class ProjectileRenderer : Node3D
             };
             if (sprite is not null)
             {
-                meshMat.AlbedoTexture = sprite;
+                meshMat.AlbedoTexture = DisplayFramebuffer.ForEngine(sprite);   // stored values on a display-value buffer
                 meshMat.TextureFilter = BaseMaterial3D.TextureFilterEnum.Linear;
             }
             quad.Material = meshMat;
@@ -725,6 +781,14 @@ public partial class ProjectileRenderer : Node3D
     /// <summary>Attach a looping spatial fly sound to the projectile root (QC <c>loopsound</c>). Graceful miss.</summary>
     private void AttachLoopSound(Node3D root, string sample)
     {
+        // snd_darkplaces 1: QC loopsound(proj, CH_SHOTS_SINGLE, sample, VOL_BASE, ATTEN_NORM) as a looping channel
+        // of DarkPlaces' mixer that rides the projectile (game/audio/DpLoopEmitter.cs).
+        if (VortexArena.Game.Audio.DpNative.Active && VortexArena.Game.Audio.DpNative.Bank(DpAudioLoader ?? AudioLoader) is { } bank)
+        {
+            if (bank.Get(sample, forPlay: true) is { Failed: false } sfx)
+                root.AddChild(new VortexArena.Game.Audio.DpLoopEmitter { Name = "FlySound", Sfx = sfx, Volume = 0.7f, Attenuation = 0.5f });
+            return;
+        }
         AudioStream? stream = LoadLoopStream(sample);
         if (stream is null)
             return;
@@ -782,9 +846,17 @@ public partial class ProjectileRenderer : Node3D
     /// orthonormal basis with +X along velocity and a world-up-stable cross for the other two axes. The body's
     /// accumulated roll lives on the child, so re-setting the root basis here every frame never wipes the spin.
     /// </summary>
-    private static void OrientToVelocity(Node3D root, Entity e, Vector3? motionFallback = null)
+    private static void OrientToVelocity(Node3D root, Entity e, Vector3? motionFallback = null, PType type = PType.None, NVec3? predictedVelocity = null)
     {
-        Vector3 vel = Coords.ToGodot(e.Velocity);
+        // A placed mine (W_MineLayer_Stick: angles = vectoangles(-trace_plane_normal), MOVETYPE_NONE/FOLLOW) and a
+        // latched grappling hook stay networked as projectiles once they stop; at rest they face along their
+        // server ANGLES, not their (zero) velocity or a riding platform's motion.
+        if (type is PType.Mine or PType.GrapplingHook && e.Velocity.LengthSquared() < 1f)
+        {
+            OrientFromAngles(root, e.Angles);
+            return;
+        }
+        Vector3 vel = Coords.ToGodot(predictedVelocity ?? e.Velocity);
         if (vel.LengthSquared() < 1f && motionFallback is { } m && m.LengthSquared() > 1e-4f)
             vel = m;
         if (vel.LengthSquared() < 1e-4f)
@@ -794,6 +866,19 @@ public partial class ProjectileRenderer : Node3D
         Vector3 z = x.Cross(upRef).Normalized();                                         // a transverse axis
         Vector3 y = z.Cross(x).Normalized();                                             // completes RH frame
         root.Basis = new Basis(x, y, z); // columns (X,Y,Z); x×y = z, orthonormal — preserves root.Position
+    }
+
+    /// <summary>
+    /// Orient a model from QC entity angles the way DarkPlaces draws an alias model (cl_main.c: "if model is
+    /// alias ... reverse pitch direction"): QC <c>vectoangles</c> pitch is up-positive, the render matrix is
+    /// down-positive, so the pitch is negated before AngleVectors. Model axes: +X forward, +Y left, +Z up →
+    /// Godot columns ToGodot(forward), ToGodot(up), ToGodot(right) (the FirstPersonView convention).
+    /// </summary>
+    private static void OrientFromAngles(Node3D root, NVec3 angles)
+    {
+        VortexArena.Common.Math.QMath.AngleVectors(new NVec3(-angles.X, angles.Y, angles.Z),
+            out NVec3 fwd, out NVec3 right, out NVec3 up);
+        root.Basis = new Basis(Coords.ToGodot(fwd), Coords.ToGodot(up), Coords.ToGodot(right));
     }
 
     /// <summary>Presence link for a projectile entity (so the sim can reach its node, like EntityNode).</summary>

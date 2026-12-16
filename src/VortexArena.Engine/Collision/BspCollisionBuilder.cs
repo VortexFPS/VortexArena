@@ -4,6 +4,97 @@ using VortexArena.Engine.Simulation;
 
 namespace VortexArena.Engine.Collision;
 
+/// <summary>How <see cref="BspCollisionBuilder"/> makes a map's curved surfaces ("patches") solid.</summary>
+public enum PatchCollisionMode
+{
+    /// <summary>The port's own: each triangle of a fine tessellation becomes a thick convex slab (a 24-unit
+    /// skirt under a walkable triangle, a 2-unit wall otherwise). The former native profile.</summary>
+    Slabs,
+
+    /// <summary>DarkPlaces' own (<see cref="DarkPlacesPatchCollision"/>): the coarse collision tessellation
+    /// (tolerance 15, vertices floored to whole units) as zero-thickness triangles - a box sweeps against
+    /// them, a line is stopped from the front only, a point is never inside one. What a Xonotic server
+    /// collides with; legacy mode always uses it.</summary>
+    DarkPlacesTriangles,
+}
+
+/// <summary>How a built <see cref="CollisionWorld"/> finds the brushes near a move.</summary>
+public enum CollisionBroadphase
+{
+    /// <summary>The 128x128 grid over the map's XY extent.</summary>
+    Grid,
+
+    /// <summary>DarkPlaces' bounding interval hierarchy (<see cref="CollisionBih"/>): candidates along the
+    /// path of the move, in DarkPlaces' order. See <see cref="CollisionWorld.UseBih"/>.</summary>
+    Bih,
+}
+
+/// <summary>
+/// The choices <see cref="BspCollisionBuilder.Build"/> offers. A default-constructed instance
+/// reproduces the former native slab profile. The native map builder uses <see cref="Default"/>.
+/// </summary>
+public sealed class BspCollisionOptions
+{
+    public PatchCollisionMode PatchCollision { get; init; } = PatchCollisionMode.Slabs;
+    public CollisionBroadphase Broadphase { get; init; } = CollisionBroadphase.Grid;
+
+    /// <summary>
+    /// Mark every brush of the map <see cref="Brush.HasAabbPlanes"/>, as DarkPlaces does
+    /// (Mod_Q3BSP_LoadBrushes passes hasaabbplanes = true): a box is then swept against a brush's own planes
+    /// only - the map compiler's bevel planes standing in for the box's faces and the edge cross products -
+    /// which is both what a DarkPlaces server computes and several times cheaper. The slab profile
+    /// sweeps on every separating axis, which is geometrically exact where the bevels are an approximation.
+    /// </summary>
+    public bool CompiledBrushesHaveAabbPlanes { get; init; }
+
+    /// <summary>
+    /// Derive each brush's corner points and edge directions as DarkPlaces does
+    /// (<see cref="DarkPlacesBrushGeometry"/>: Collision_NewBrushFromPlanes) instead of by intersecting every
+    /// three planes. The brush is the same solid either way; the floats that describe it are not, and the
+    /// sweep measures a brush by its corners. Also drops the few brushes DarkPlaces fails to build (256
+    /// planes or more, and so on), which a DarkPlaces server does not collide with.
+    /// </summary>
+    public bool DarkPlacesBrushPoints { get; init; }
+
+    /// <summary>Use DarkPlaces' arithmetic for traces against the built world.</summary>
+    public bool DarkPlacesArithmetic { get; init; }
+
+    /// <summary>
+    /// The native BSP builder uses the DarkPlaces profile. Set <see cref="TrialVariable"/> to <c>slabs</c> to
+    /// use the former native collision or to <c>triangles</c> / <c>triangles+bih</c> to isolate those options.
+    /// </summary>
+    public static BspCollisionOptions Default => NativeProfile;
+
+    /// <summary>The environment variable <see cref="Default"/> reads once, at first use.</summary>
+    public const string TrialVariable = "VORTEX_PATCH_COLLISION";
+
+    private static BspCollisionOptions FromEnvironment()
+    {
+        string? trial;
+        try { trial = Environment.GetEnvironmentVariable(TrialVariable); }
+        catch (System.Security.SecurityException) { trial = null; }
+        return trial?.Trim().ToLowerInvariant() switch
+        {
+            "triangles" => new BspCollisionOptions { PatchCollision = PatchCollisionMode.DarkPlacesTriangles },
+            "triangles+bih" => new BspCollisionOptions { PatchCollision = PatchCollisionMode.DarkPlacesTriangles, Broadphase = CollisionBroadphase.Bih },
+            "slabs" => new BspCollisionOptions(),
+            _ => DarkPlaces,
+        };
+    }
+
+    /// <summary>A map as a DarkPlaces server collides with it: its patch triangles, found through its hierarchy.</summary>
+    public static BspCollisionOptions DarkPlaces { get; } = new()
+    {
+        PatchCollision = PatchCollisionMode.DarkPlacesTriangles,
+        Broadphase = CollisionBroadphase.Bih,
+        CompiledBrushesHaveAabbPlanes = true,
+        DarkPlacesBrushPoints = true,
+        DarkPlacesArithmetic = true,
+    };
+
+    private static readonly BspCollisionOptions NativeProfile = FromEnvironment();
+}
+
 /// <summary>
 /// Builds the engine collision representation from a parsed <see cref="BspData"/> — the C# successor to DP's
 /// <c>Mod_Q3BSP_Load*</c> collision path. Splits the map's brushes into the <strong>static world</strong>
@@ -33,6 +124,21 @@ public static class BspCollisionBuilder
 
         /// <summary>The <c>"*1".."*N"</c> inline brush models, to register on a <see cref="ModelService"/>.</summary>
         public required IReadOnlyList<Submodel> Submodels { get; init; }
+
+        /// <summary>How the curved surfaces in <see cref="World"/> and <see cref="Submodels"/> were made solid.</summary>
+        public PatchCollisionMode PatchCollision { get; init; } = PatchCollisionMode.Slabs;
+
+        /// <summary>Collision triangles in <see cref="World"/> (DarkPlaces' BIH_COLLISIONTRIANGLE leaves of the
+        /// world model); 0 with <see cref="PatchCollisionMode.Slabs"/>.</summary>
+        public int PatchTriangles { get; init; }
+
+        /// <summary>
+        /// With <see cref="PatchCollisionMode.DarkPlacesTriangles"/>: the world model's box as DarkPlaces
+        /// has it (<see cref="DarkPlacesPatchCollision.ModelBounds"/>: the map's model lump enlarged to hold
+        /// everything the model draws) - sv.world.mins / maxs. Null otherwise. The <see cref="Submodels"/>
+        /// carry theirs in <see cref="Submodel.Mins"/> / <see cref="Submodel.Maxs"/>.
+        /// </summary>
+        public (Vector3 Mins, Vector3 Maxs)? DarkPlacesWorldBounds { get; init; }
     }
 
     /// <summary>
@@ -45,34 +151,53 @@ public static class BspCollisionBuilder
     /// gametype filters out (see <see cref="MapEntityFilter.DroppedSubmodels"/>): their brushes are skipped so a
     /// gametype-conditional brush entity (e.g. a Race-only <c>func_wall "*N"</c>) carries no collision in a
     /// gametype it doesn't belong to. Null/empty → keep every submodel (prior behavior).
+    ///
+    /// <paramref name="options"/> (optional) chooses the patch collision and the broadphase; null is
+    /// <see cref="BspCollisionOptions.Default"/>.
     /// </summary>
-    public static Result Build(BspData bsp, IReadOnlySet<int>? droppedSubmodels = null)
+    public static Result Build(BspData bsp, IReadOnlySet<int>? droppedSubmodels = null, BspCollisionOptions? options = null)
     {
         ArgumentNullException.ThrowIfNull(bsp);
-        var world = new CollisionWorld();
+        options ??= BspCollisionOptions.Default;
+        var world = new CollisionWorld { DarkPlacesArithmetic = options.DarkPlacesArithmetic };
         var submodels = new List<Submodel>();
+
+        // DarkPlaces' patch triangles are made for the whole map at once (neighbouring patches settle
+        // their tessellation together), then handed out per model; the slabs are made per model below.
+        bool triangles = options.PatchCollision == PatchCollisionMode.DarkPlacesTriangles;
+        List<Brush>[]? patchTriangles = triangles ? DarkPlacesPatchCollision.Build(bsp) : null;
+        (Vector3 Mins, Vector3 Maxs)[]? modelBounds = triangles && bsp.Models.Length > 0 ? DarkPlacesPatchCollision.ModelBounds(bsp) : null;
+        if (options.Broadphase == CollisionBroadphase.Bih) world.UseBih = true;
 
         if (bsp.Models.Length == 0)
         {
             // No models lump: treat the whole brush array as the static world (legacy fallback).
             for (int bi = 0; bi < bsp.Brushes.Length; bi++)
-                if (BuildBrush(bsp, bi) is { } b)
+                if (BuildBrush(bsp, bi, options.DarkPlacesBrushPoints) is { } b)
                     world.AddBrush(b);
-            AppendPatchBrushes(bsp, 0, bsp.Faces.Length, world.AddBrush);
+            if (options.CompiledBrushesHaveAabbPlanes)
+                foreach (Brush b in world.Brushes) b.HasAabbPlanes = true;
+            if (patchTriangles is not null) world.AddBrushes(patchTriangles[0]);
+            else AppendPatchBrushes(bsp, 0, bsp.Faces.Length, world.AddBrush);
             world.BuildGrid();
-            return new Result { World = world, Submodels = submodels };
+            return new Result { World = world, Submodels = submodels, PatchCollision = options.PatchCollision, PatchTriangles = patchTriangles?[0].Count ?? 0 };
         }
 
         // Model 0 == worldspawn → the static world.
         BspModel worldModel = bsp.Models[0];
         int worldEnd = worldModel.FirstBrush + worldModel.BrushCount;
         for (int bi = worldModel.FirstBrush; bi < worldEnd; bi++)
-            if (bi >= 0 && bi < bsp.Brushes.Length && BuildBrush(bsp, bi) is { } b)
+            if (bi >= 0 && bi < bsp.Brushes.Length && BuildBrush(bsp, bi, options.DarkPlacesBrushPoints) is { } b)
                 world.AddBrush(b);
         // Curved (patch) surfaces have no brushes in the BSP — tessellate worldspawn patches into collision
         // slabs so floors/grates/platforms made of patches are solid. DP collides curve surfaces; without
         // this the brush-only path leaves them intangible (the "grate over lava" / "platform" fall-through).
-        AppendPatchBrushes(bsp, worldModel.FirstFace, worldModel.FaceCount, world.AddBrush);
+        if (options.CompiledBrushesHaveAabbPlanes)
+            foreach (Brush b in world.Brushes) b.HasAabbPlanes = true;   // the compiled brushes, before any patch geometry joins them
+        // (With DarkPlaces' triangles the order matters: Mod_MakeCollisionBIH adds a model's brushes, then
+        // its collision triangles, and the hierarchy built over them tests leaves in an order that follows.)
+        if (patchTriangles is not null) world.AddBrushes(patchTriangles[0]);
+        else AppendPatchBrushes(bsp, worldModel.FirstFace, worldModel.FaceCount, world.AddBrush);
         world.BuildGrid();
 
         // Models 1..N → the "*N" inline brush models (per-entity collision geometry). A model whose entity the
@@ -86,16 +211,29 @@ public static class BspCollisionBuilder
             var brushes = new List<Brush>(m.BrushCount);
             int end = m.FirstBrush + m.BrushCount;
             for (int bi = m.FirstBrush; bi < end; bi++)
-                if (bi >= 0 && bi < bsp.Brushes.Length && BuildBrush(bsp, bi) is { } b)
+                if (bi >= 0 && bi < bsp.Brushes.Length && BuildBrush(bsp, bi, options.DarkPlacesBrushPoints) is { } b)
+                {
+                    b.HasAabbPlanes = options.CompiledBrushesHaveAabbPlanes;
                     brushes.Add(b);
+                }
             // Patch surfaces owned by this inline model (e.g. a curved func_door panel) get the same
             // tessellated-slab collision, in model-local space, so the SOLID_BSP clip path sees them.
-            AppendPatchBrushes(bsp, m.FirstFace, m.FaceCount, brushes.Add);
+            if (patchTriangles is not null)
+            {
+                if (mi < patchTriangles.Length) brushes.AddRange(patchTriangles[mi]);
+            }
+            else AppendPatchBrushes(bsp, m.FirstFace, m.FaceCount, brushes.Add);
 
-            submodels.Add(new Submodel($"*{mi}", m.Mins, m.Maxs, brushes.ToArray()));
+            submodels.Add(modelBounds is not null
+                ? new Submodel($"*{mi}", modelBounds[mi].Mins, modelBounds[mi].Maxs, brushes.ToArray())
+                : new Submodel($"*{mi}", m.Mins, m.Maxs, brushes.ToArray()));
         }
 
-        return new Result { World = world, Submodels = submodels };
+        return new Result
+        {
+            World = world, Submodels = submodels, PatchCollision = options.PatchCollision, PatchTriangles = patchTriangles?[0].Count ?? 0,
+            DarkPlacesWorldBounds = modelBounds is not null ? modelBounds[0] : null,
+        };
     }
 
     /// <summary>
@@ -138,7 +276,7 @@ public static class BspCollisionBuilder
     /// planes (outward normals), derive the corner points and unique edge directions the SAT sweep needs, and
     /// stamp the content flags from the brush's texture entry. Returns null for a degenerate/open brush.
     /// </summary>
-    private static Brush? BuildBrush(BspData bsp, int brushIndex)
+    private static Brush? BuildBrush(BspData bsp, int brushIndex, bool darkPlacesPoints = false)
     {
         BspBrush brush = bsp.Brushes[brushIndex];
 
@@ -184,11 +322,22 @@ public static class BspCollisionBuilder
             return null; // not a closed convex volume
 
         BrushPlane[] sides = planes.ToArray();
-        Vector3[] points = ComputeBrushPoints(sides);
-        if (points.Length < 4)
-            return null; // degenerate / open brush
+        Vector3[] points, edgeDirs;
+        if (darkPlacesPoints)
+        {
+            // (A brush DarkPlaces builds with fewer than four corners is kept there, with a warning, and is
+            // not kept here: it has no volume to collide with.)
+            if (!DarkPlacesBrushGeometry.Build(sides, out points, out edgeDirs) || points.Length < 4)
+                return null;
+        }
+        else
+        {
+            points = ComputeBrushPoints(sides);
+            if (points.Length < 4)
+                return null; // degenerate / open brush
 
-        Vector3[] edgeDirs = ComputeEdgeDirs(sides);
+            edgeDirs = ComputeEdgeDirs(sides);
+        }
 
         int brushSurfaceFlags = 0;
         for (int i = 0; i < sides.Length; i++)
@@ -239,17 +388,28 @@ public static class BspCollisionBuilder
     /// <summary>Solve the intersection point of three planes (Cramer's rule); false if near-parallel.</summary>
     private static bool TryIntersect3(in BrushPlane a, in BrushPlane b, in BrushPlane c, out Vector3 point)
     {
-        Vector3 n1 = a.Normal, n2 = b.Normal, n3 = c.Normal;
-        Vector3 cross23 = Vector3.Cross(n2, n3);
-        float denom = Vector3.Dot(n1, cross23);
-        if (MathF.Abs(denom) < 1e-6f)
+        // In double precision, as DarkPlaces builds brush points (collision.c Collision_NewBrushFromPlanes
+        // clips with the PolygonD_* routines). In single precision the corners of a floor at z = -32 came
+        // out at -31.999998, so a box resting exactly on it traced as starting inside the brush where
+        // DarkPlaces says it does not. DarkPlaces does NOT snap these points to a grid (it snaps only
+        // triangle-mesh collision points); the fix is the precision of the arithmetic, not rounding.
+        double n1x = a.Normal.X, n1y = a.Normal.Y, n1z = a.Normal.Z;
+        double n2x = b.Normal.X, n2y = b.Normal.Y, n2z = b.Normal.Z;
+        double n3x = c.Normal.X, n3y = c.Normal.Y, n3z = c.Normal.Z;
+        double c23x = n2y * n3z - n2z * n3y, c23y = n2z * n3x - n2x * n3z, c23z = n2x * n3y - n2y * n3x;
+        double denom = n1x * c23x + n1y * c23y + n1z * c23z;
+        if (Math.Abs(denom) < 1e-6)
         {
             point = default;
             return false;
         }
-        Vector3 cross31 = Vector3.Cross(n3, n1);
-        Vector3 cross12 = Vector3.Cross(n1, n2);
-        point = (a.Dist * cross23 + b.Dist * cross31 + c.Dist * cross12) * (1f / denom);
+        double c31x = n3y * n1z - n3z * n1y, c31y = n3z * n1x - n3x * n1z, c31z = n3x * n1y - n3y * n1x;
+        double c12x = n1y * n2z - n1z * n2y, c12y = n1z * n2x - n1x * n2z, c12z = n1x * n2y - n1y * n2x;
+        double d1 = a.Dist, d2 = b.Dist, d3 = c.Dist;
+        point = new Vector3(
+            (float)((d1 * c23x + d2 * c31x + d3 * c12x) / denom),
+            (float)((d1 * c23y + d2 * c31y + d3 * c12y) / denom),
+            (float)((d1 * c23z + d2 * c31z + d3 * c12z) / denom));
         return true;
     }
 

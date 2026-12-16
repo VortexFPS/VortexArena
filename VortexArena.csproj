@@ -29,12 +29,36 @@
   <PropertyGroup Condition="'$(Configuration)' == 'ExportRelease'">
     <PublishReadyToRun>true</PublishReadyToRun>
   </PropertyGroup>
+  <!-- ...with ONE documented exception. ReadyToRun compiles IL to native at publish time, which needs a
+       crossgen2 pack FOR THE TARGET RID, and Microsoft publishes none for linux-ppc64le: as of 2026-08-19
+       nuget.org 404s both Microsoft.NETCore.App.Crossgen2.linux-ppc64le and the matching
+       Microsoft.NETCore.App.Runtime.linux-ppc64le, while the linux-x64 pair resolve normally - so the
+       package IDs are right and the packages genuinely are not there (.NET on POWER is delivered by
+       Red Hat/IBM as distro packages, not through the public feed). Left on, a ppc64le export fails at
+       restore with NU1101, which names the package and not the cause. What turning it off costs is what
+       R2R buys - a first-call JIT hitch on a code path that has not run yet - a frame-time concern on a
+       client and close to irrelevant on the dedicated server POWER hardware would realistically run.
+       Revisit if a crossgen2 pack for this RID ever ships. See planning/ppc64le-port-2026-08-19.md. -->
+  <PropertyGroup Condition="$(RuntimeIdentifier.EndsWith('-ppc64le'))">
+    <PublishReadyToRun>false</PublishReadyToRun>
+  </PropertyGroup>
   <!-- Godot.NET.Sdk globs **/*.cs from the project root, which would double-compile the class
        libraries under src/ (and their obj/). The host compiles only its own code (root + game/). -->
   <ItemGroup>
     <Compile Remove="src/**/*.cs" />
     <Compile Remove="tests/**/*.cs" />
     <Compile Remove="planning/**/*.cs" />
+    <!-- The ./vx task runner (tools/vx/) is a standalone console app with its own csproj. Godot.NET.Sdk
+         globs **/*.cs from the project directory, so without this its Program.cs would be compiled INTO the
+         game host — a second Main, and tooling code shipped in the game assembly. -->
+    <Compile Remove="tools/**/*.cs" />
+    <!-- The mod SDK (modding-sdk/) is GUEST code: it targets net10.0 and is compiled to WebAssembly by
+         its own projects. Compiled into the host it would be dead code that does not even build here. -->
+    <Compile Remove="modding-sdk/**/*.cs" />
+    <!-- _scratch/ is where redirected logs and the artifacts of `dotnet test` (its artifacts-path option) go (CLAUDE.md). An
+         artifacts directory there holds obj/**/*.AssemblyInfo.cs for every library, and compiled into the host
+         those are duplicate assembly attributes: the host build then fails on files nobody wrote. -->
+    <Compile Remove="_scratch/**/*.cs" />
     <Compile Remove=".godot/**/*.cs" />
     <Compile Remove="obj/**/*.cs" />
     <Compile Remove="bin/**/*.cs" />
@@ -45,6 +69,13 @@
     <ProjectReference Include="src\VortexArena.Net\VortexArena.Net.csproj" />
     <ProjectReference Include="src\VortexArena.Formats\VortexArena.Formats.csproj" />
     <ProjectReference Include="src\VortexArena.Server\VortexArena.Server.csproj" />
+    <!-- The mod sandbox host (ADR-0020). Brings the Wasmtime NuGet package and its per-RID native library. -->
+    <ProjectReference Include="src\VortexArena.Modding\VortexArena.Modding.csproj" />
+    <!-- Legacy compatibility mode (ADR-0019): the DarkPlaces protocol client and the QuakeC VM that runs a
+         stock Xonotic server's client program. Both are Godot-free; game/legacy/ is their Godot side. -->
+    <ProjectReference Include="src\VortexArena.Legacy\VortexArena.Legacy.csproj" />
+    <ProjectReference Include="src\VortexArena.QuakeC\VortexArena.QuakeC.csproj" />
+    <ProjectReference Include="src\VortexArena.Decor\VortexArena.Decor.csproj" />
   </ItemGroup>
   <!-- C3: run the StringApiAnalyzer over game/ (where all the Godot interop lives). The analyzer is also an
        Analyzer reference from VortexArena.Common; analyzers don't flow transitively through ProjectReference,

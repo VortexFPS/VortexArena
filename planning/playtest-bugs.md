@@ -1417,5 +1417,429 @@ both consumers hoisted out of the host-only block earlier) — likely fixed by t
 
 ---
 
+## 2026-07-31 batch — general playtest (#60–#92)
+
+Reported by the user from a single playtest session on 2026-07-31. **Capture only — untriaged.**
+Nothing below has been reproduced, code-read, or root-caused yet; every "notes" line is a
+hypothesis unless marked otherwise. Numbers follow the user's report order; the grouping index
+below is just for picking work.
+
+- **Audio:** #60 (volume sliders), #65/#66 (secondary fire sounds), #83 (vaporizer)
+- **Input / binds:** #61 (side mouse buttons), #82 (Escape), #87 (double jump bind)
+- **Menu / settings:** #60, #62, #63 (apply button), #91 (serverlist)
+- **Movement / physics:** #68 (strafe power), #71 (step-height velocity clamp)
+- **Netcode:** #72 (campaign desync → crash), #92 (prediction at match end)
+- **Weapons:** #62, #64, #65, #70, #73 (crylink), #84 (shotgun secondary), #85/#86 (minelayer), #88 (hook)
+- **Rendering / assets:** #69 (md3morph spam), #75 (dead-player icons), #76 (item rotation),
+  #78 (skybox seams), #79 (farclip), #80 (flag scale), #88 (hook beam)
+- **HUD:** #67 (typing indicator on countdown), #75
+- **Maps / tooling / cleanup:** #74 (boil hurt trigger), #77 (fs_rescan), #81 (sv_autopause),
+  #89 (`_init`), #90 (editor map validation)
+
+### 60. Volume sliders don't work
+- [x] **Status:** FIXED `dbb0a4d4` (2026-10-31, branch `fix/playtest-0731`). Volumes were applied only at boot and on the Audio Apply button; the DP mixer (Oct) made most live in-match, but the menu, the Godot-bus players and `bgmvolume` on remote clients still waited, and Music at 0 never silenced. Now re-applied on every volume cvar change. Needs an in-game listen.
+- **Symptom:** The volume sliders in the audio settings have no effect on playback.
+- **Expected:** Master/effects/music volume changes apply, matching Base's `volume` /
+  `bgmvolume` / `snd_*` behaviour.
+- **Hypothesis (unverified):** the slider writes a cvar that nothing reads back into the Godot
+  audio buses — or it writes to a *different* cvar than the mixer consumes. Check whether the
+  slider is even bound (see #63: the apply-button flow may be swallowing the change).
+- **First look:** `game/menu/dialogs/DialogSettingsAudio.cs`, `game/menu/MenuSettings.cs`,
+  `game/menu/framework/ClientSettings.cs`, and whatever applies the cvar to the AudioServer buses.
+  Related: #63 (apply flow), #83 (per-sound asset mismatch — different bug).
+
+### 61. Some mouse buttons don't work, inconsistently (side buttons)
+- [x] **Status:** FIXED `1dea082e` (2026-10-31, branch `fix/playtest-0731`) — not reproduced, two likely causes fixed. Side buttons were mapped correctly; a press+release between two input samples was lost (DP latches it — `BindTable.TapLatch`), and fractional wheel events fired several notches (`WheelAccumulator`). Needs a real-mouse check.
+- **Symptom:** Binds on the extra mouse buttons (side/thumb buttons, MOUSE4/MOUSE5) fire
+  inconsistently — sometimes working, sometimes not.
+- **Expected:** Side buttons bind and fire as reliably as MOUSE1/2/3, like DP.
+- **Hypothesis (unverified):** an input-mapping gap between Godot's `MouseButton` enum and the
+  DP key names the bind table uses (`MOUSE4`/`MOUSE5`/`mwheel*`), or the buttons are delivered
+  through a path (`_UnhandledInput` vs `_Input`) that a captured-mouse frame sometimes eats.
+  "Inconsistent" hints at ordering/consumption rather than a missing mapping.
+- **First look:** the bind/input layer (`BindInput`) key-name ↔ Godot event translation; confirm
+  which mouse indices are enumerated at all, then whether the event is being consumed upstream.
+
+### 62. "Shoot from center" doesn't move the shot origin
+- [x] **Status:** FIXED `1157ddea` (2026-10-31, branch `fix/playtest-0731`). `WeaponFiring.SetupShot` ignored `g_shootfromeye`/`g_shootfromcenter`/`g_shootfromfixedorigin` and never received `cl_gunalign`. Ported Base `shotorg_adjust`; `cl_gunalign` now replicates. Vortex ships `g_shootfromeye 0` (Base ships 1; decided 2026-10-31), so shots leave the barrel `cl_gunalign` picks; `g_shootfromeye 1` in server.cfg restores Base.
+- **Symptom:** Toggling the shoot-from-center setting changes the viewmodel/visual, but the
+  actual shot origin doesn't move with it.
+- **Expected:** Base's `cl_gunalign` moves the *real* shot origin (`shotorg`) too — the setting
+  drives both the gun position and where projectiles/traces originate.
+- **Notes:** Base computes the shot origin from the weapon's `shotorg` offset adjusted by the
+  client's gunalign (networked to the server as part of the client's settings), so the server
+  fires from the same place the client draws. If the port only applies gunalign client-side to
+  the viewmodel, the server keeps the default offset → visual/authority mismatch.
+- **First look:** `cl_gunalign` handling — grep `shotorg`/`cl_gunalign` in `game/net/ServerNet.cs`
+  and `src/VortexArena.Net/NetEntity.cs` (both reference it); compare against Base's
+  `W_SetupShot` shotorg/gunalign math and the per-weapon `planning/parity/specs/weapon-*.md`.
+
+### 63. No feedback that the settings Apply button did anything (or works at all)
+- [x] **Status:** FIXED `c1905ef1` (2026-10-31, branch `fix/playtest-0731`). Feedback (greyed until a pending change) was already done by 8b6dc76a + the menu rework. Apply itself ran nothing for non-menu commands (`sendcvar`, `exec effects-*.cfg`, `name`, the attenuation aliases); the menu now hands registered commands/aliases/`exec` to the console.
+- **Symptom:** In the settings dialogs it isn't obvious whether the Apply button worked — no
+  visible confirmation, and it's unclear if it applies at all.
+- **Expected:** Applying is either immediate (Base applies most settings live) or gives clear
+  feedback; the button should visibly disable/enable with pending changes.
+- **Notes:** Two separate questions to answer in triage: (a) does Apply actually commit the
+  pending values, and (b) is the *affordance* missing. #60 may be a symptom of (a) — check
+  whether the volume sliders work when applied a different way before treating them separately.
+- **First look:** `game/menu/MenuSettings.cs` + `game/menu/framework/ClientSettings.cs`
+  apply/commit path; Base applies most settings on change rather than behind an Apply button.
+
+### 64. Muzzle flash is broken on the machine gun
+- [~] **Status:** PARTIAL `21f2f745` (2026-10-31, branch `fix/playtest-0731`). First-person: a fading flash's steps acted on the newest flash, so at MG refire the old fade deleted the new one; and the burst flashed once per hold. Both fixed. Remote players / third person still show only the particle puff (no `uziflash.md3` on the outside weapon).
+- **Symptom:** The machine gun's muzzle flash renders wrong or not at all.
+- **Expected:** Base's machinegun muzzle flash (`muzzleflash` effect + the flash model/dlight)
+  on every shot.
+- **Notes:** Prior muzzle-flash work exists — #24 (phantom flash while guiding) and #49 (remote
+  client's flash looks generic). This is a *different* report (the machinegun specifically);
+  check whether it's asset resolution (flash model/shader), the per-weapon effect name, or the
+  refire-rate gating from #21/#24 suppressing it at machinegun cadence.
+- **First look:** `planning/parity/specs/weapon-machinegun.md` + the muzzle-flash emitter used by
+  the local fire feedback path (`NetGame.UpdateLocalFireFeedback`, per #21).
+
+### 65. No secondary-fire sound on the machine gun
+- [x] **Status:** FIXED `5401e9b9` with #66.
+- **Symptom:** Machine gun secondary fire plays no sound.
+- **Expected:** Base's machinegun secondary (burst) fire sound on every burst.
+- **Notes:** The user separately reports this as general across weapons — see **#66**, which is
+  probably the same root cause. Fix #66 first and re-check this one.
+- **First look:** `planning/parity/specs/weapon-machinegun.md` secondary-fire sound wiring.
+
+### 66. Secondary weapon attacks generally don't make sound
+- [x] **Status:** FIXED `5401e9b9` (2026-10-31, branch `fix/playtest-0731`). Shooter-only: the client dropped the server's echo of any own sound whose FILE matched a predicted primary sound, so secondaries sharing a primary's file (MG, mortar, hagar, HLAC, porto, vaporizer laser, fireball) were silent to the shooter. `PredictedFireSoundLedger` now drops only echoes of actually-predicted copies.
+- **Symptom:** Secondary attacks across weapons appear to be silent (generalizes #65).
+- **Expected:** Each weapon's secondary fire plays its Base sound.
+- **Hypothesis (unverified):** the fire-sound emit is wired only on the primary path — the same
+  shape as #21's finding that "the predict-off + secondary-fire paths had NO gate at all", i.e.
+  the secondary path is a thinner copy of the primary that skips the sound call. Could be
+  server-side (no sound event emitted) or client-side (event emitted, not played).
+- **First look:** the secondary-fire branch of the weapon fire path vs. the primary; confirm with
+  one weapon whether a sound *event* reaches the client at all before chasing per-weapon assets.
+
+### 67. Typing indicator shows during the pre-match countdown
+- [x] **Status:** FIXED `b9a6db34` (2026-10-31, branch `fix/playtest-0731`). `ButtonChat` was updated only inside `PlayerPhysics.Move`, which doesn't run while the countdown holds players, so a prompt open at countdown start stuck. `GameWorld` now sets it from every tick's input.
+- **Symptom:** The "typing" indicator is up above players during the countdown to match start.
+- **Expected:** No typing indicator during the countdown — it should only show while a player
+  actually has the chat prompt open.
+- **Hypothesis (unverified):** BUTTON_CHAT (or the port's equivalent typing flag) is set or
+  never cleared during the warmup/countdown state — plausibly the countdown holds players in a
+  state where inputs are frozen with a stale button mask. Related plumbing: #46 (the chat prompt
+  raises BUTTON_CHAT) and #48 (the `.spr` chatbubble render) — both recent.
+- **First look:** who sets/clears the typing flag around the countdown state transition; the
+  chatbubble draw gate from #48.
+
+### 68. Nowhere near as much strafe power as original Xonotic
+- [x] **Status:** NO PHYSICS BUG (2026-10-31). Golden traces: 5 s strafe-jump end speed equals Base (712.1 / 862.0 u/s); physicsX.cfg byte-identical; input-rate dependence <= 1%. The only real loss was #71 near ledges. Feel still needs a side-by-side check (same sensitivity/m_yaw; try `m_smoothdt 0`).
+- **Symptom:** Strafe acceleration / air-control feels dramatically weaker than real Xonotic.
+- **Expected:** Movement acceleration matches Base exactly (this is the single most load-bearing
+  feel property in the game).
+- **Notes:** Candidates are the air-accel / strafe-turn family — `sv_airaccelerate`,
+  `sv_airstrafeaccelerate`, `sv_airstrafeaccel_qw`, `sv_maxairstrafespeed`, `sv_airaccel_qw`,
+  `sv_airspeedlimit_nonqw`, `sv_aircontrol*` — either a drifted *default*, a missing term in the
+  accel formula, or a frame-rate-dependent application. Likely interacts with **#71** (the step
+  height velocity clamp), which the user reports in the same session — triage them together.
+- **First look:** `planning/parity/specs/physics-player.md` + `planning/parity/registry/physics-player.yaml`;
+  diff the port's air-accel implementation and defaults against Base `PM_Accelerate`/`PM_AirAccelerate`.
+  Then a measured A/B (strafe-jump top speed over N seconds) rather than a feel judgement.
+
+### 69. `md3morph` log line spams the console for no apparent reason
+- [x] **Status:** FIXED `e7099eb3` (2026-10-31, branch `fix/playtest-0731`). The line printed per `ModelAnimator`, which is rebuilt when an entity re-enters PVS; now `Log.Trace` (developer 1). The throwaway frame-0 mesh built per animator is gone.
+- **Symptom:** Lines of the form `md3morph 'models/players/model/model.md3' frames=3 gpu=true
+  mats:null` get spammed frequently. Suspected trigger: **player spawn**.
+- **Expected:** No per-spawn/per-frame diagnostic spam in the console (and, if the underlying
+  work is re-running per spawn rather than being cached, that's the real bug behind the spam).
+- **Notes:** Only one source in the repo. The interesting question is whether the *log* is
+  too chatty or whether the morph target is genuinely being rebuilt repeatedly — the latter is a
+  perf bug, not a logging one. Check the call frequency before just deleting the print.
+- **First look:** `game/client/ModelAnimator.cs` (sole `md3morph` reference) — find the caller and
+  whether it's cached per model or per entity instance.
+
+### 70. Fast weapon switching leaves weapons stuck at the bottom of the screen
+- [x] **Status:** FIXED `95157777` (2026-10-31, branch `fix/playtest-0731`). A switch A->B->A arriving mid-lower was discarded by `EquipNetworkedWeapon` without raising, leaving the gun parked until the holster recovery (~0.55 s+). Now lowers and re-raises, as Base.
+- **Symptom:** Switching weapons quickly leaves a viewmodel visibly parked at the bottom of the
+  screen (the lowered/switch-out pose) instead of raising.
+- **Expected:** The switch animation resolves to the new weapon raised, no matter how fast the
+  inputs come.
+- **Hypothesis (unverified):** the weapon-lower/raise animation state machine is re-entered
+  before the previous switch completes and loses its "raise" callback — a stuck intermediate
+  state rather than a render bug. Adjacent prior work: **#31** ("weapon-switch animation plays
+  when the switch is impossible") touched this machine; re-read that fix first.
+- **First look:** the viewmodel switch state machine (whatever #31 modified) — specifically what
+  happens when a new switch request arrives mid-lower.
+
+### 71. Step-height velocity restriction cancels upward velocity you should have kept
+- [x] **Status:** FIXED `ed7ee3dc` + `620389c3` (2026-10-31, branch `fix/playtest-0731`). `vortex-physics.cfg` shipped `sv_step_upspeed_max 1` (port-only), setting vz to 1 on any step-up incl. airborne (sv_jumpstep 1). Now -1 (also for the `bryan` preset). Also fixed: a rejected step set the step-blocked flag and skipped step-down. Golden traces `step_jump_up`, `wall_scrape_stepdown`.
+- **Symptom:** The step-height handling restricts velocity in a way that kills upward movement
+  the player would otherwise have retained.
+- **Expected:** Behave *exactly* like Xonotic's stepping — Base only steps up under specific
+  conditions and does not clamp pre-existing upward velocity the way the port does.
+- **Notes:** Base's `PM_StepSlideMove` / `sv_stepheight` path only attempts a step when the move
+  is blocked and the player is (effectively) grounded; DP's engine-side stepping likewise skips
+  when moving up fast. The port appears to apply a clamp unconditionally. Likely interacts with
+  **#68** — a step-path velocity clamp would also flatten strafe-jump gains, so measure both
+  before and after.
+- **First look:** `planning/parity/specs/physics-player.md` + `physics-movetypes.md`; grep
+  `sv_stepheight` (`src/VortexArena.Server/Cvars.cs`, `game/net/NetGame.cs`) to find the clamp
+  site, then diff against Base's step conditions line by line.
+
+### 72. Major desync in the campaign on first load — degrades progressively, then crashes
+- [ ] **Status:** NOT REPRODUCED (2026-10-31). Headless campaign runs (4-7 min, level change, warps) show no backlog growth, flat memory, no crash; Aug fixes 13e16bdb/5e59e70c/95ae0f13 target exactly this pattern. The end-of-level jitter was #92. Needs a 10-min windowed campaign run with `net_input_trace 1`.
+- **Symptom:** Loading the campaign produces a major desync; it gets progressively worse over
+  time and eventually crashes.
+- **Expected:** No desync; no crash.
+- **Notes:** "Progressively worse then crashes" reads like an unbounded accumulation — a growing
+  snapshot/ack backlog, an entity slot leak, or prediction error compounding rather than
+  correcting. **Get the crash's stack trace / console tail first** (`_scratch/` per the house
+  rules); it will likely name the subsystem outright and save the guessing.
+- **First look:** capture a repro with `net_input_trace` (see `docs/NET-DEBUGGING.md`) plus the
+  crash log; then whether the campaign load path differs from a normal `--host` (it may skip an
+  init step that the normal path performs). Related: #92 (prediction breaking on match end).
+
+### 73. Crylink primary: fires the client-side animation while held, but doesn't actually fire
+- [x] **Status:** FIXED `01863ea1` (2026-10-31, branch `fix/playtest-0731`) — phantom shots only. Base blocks crylink primary refire until release even after the spikes die; the client prediction didn't know that. The auto-refire proposal is a non-Base gameplay change — NEEDS DECISION.
+- **Symptom:** Holding fire with the Crylink primary keeps playing the local fire animation even
+  though no shot is produced (the weapon is waiting on the release→join mechanic).
+- **Expected (user's proposal):** detect when the projectiles from the previous shot have died —
+  at which point a release→join is impossible — and allow auto-refire from that point on. The
+  animation should not play when no shot occurs.
+- **Notes:** Two halves: (a) suppress the phantom local animation when the shot is refused
+  (same class as #24/#31 — the local fire feedback runs ahead of the authoritative refusal), and
+  (b) the refire rule change itself. Check Base's Crylink first: confirm whether real Xonotic
+  already permits refire once the linked projectiles expire, so (b) is a parity fix rather than a
+  new design.
+- **First look:** `planning/parity/specs/` crylink entry + `NetGame.UpdateLocalFireFeedback` (the
+  #21/#24 phantom-FX gate).
+
+### 74. Instant-death spot in the centre of `boil`
+- [x] **Status:** FIXED `194dd167` (2026-10-31, branch `fix/playtest-0731`). CONFIRMED the user's hypothesis: boil's only trigger_hurt is a diagonal wedge whose bbox reaches the ramp south of centre. The port skipped Base's `EXACTTRIGGER_TOUCH`; now `trigger_hurt`/`trigger_heal`/`trigger_teleport` test the real brush. Also affected glowplant, implosion, afterslime, erbium, diagonal teleporters.
+- **Symptom:** A spot in the middle of the map on **boil** kills the player instantly on touch.
+- **Expected:** No death trigger there — the real hurt trigger is at the bottom of the map.
+- **Hypothesis (user's, unverified):** hurt triggers are being tested against the **centre of
+  their bounding box** (or otherwise mis-bounded), so the bottom-of-map `trigger_hurt` reaches
+  somewhere it shouldn't. If true this is a general trigger-volume bug, not a boil-specific one —
+  which would make it much higher priority than a one-map quirk.
+- **First look:** the `trigger_hurt` touch test and how trigger brush volumes are built from the
+  BSP model (whole-brush vs. bbox); verify with a second map that has a bottom-of-map hurt
+  trigger before assuming it's boil-only.
+
+### 75. Heart + health indicator floats above players' heads (and shows through walls)
+- [x] **Status:** FIXED `4794dd33` (2026-10-31, branch `fix/playtest-0731`). A leftover heart-and-health Label3D (NoDepthTest) from `ClientWorld.TryAttachNameplate`; its dead-check read an unnetworked MaxHealth. Removed; Base-style shownames unaffected.
+- **Symptom:** A heart icon and a health indicator appear above player heads — apparently while
+  **dead** — and are visible through walls.
+- **Expected:** No such indicator (this isn't Base behaviour in normal play).
+- **Hypothesis (unverified):** a waypoint/sprite that should be gated (spectator-only, or a
+  mutator/gametype-specific marker) is drawing unconditionally, plus a depth-test-disabled
+  sprite pass. Strong echoes of **#12** (waypoint sprites attached too broadly, missing the
+  `set_itemstime` gate) and **#55** (names visible through walls) — check both before diagnosing
+  fresh; the see-through-walls half may be a shared sprite-render setting.
+- **First look:** the waypoint-sprite system's visibility gates for player-attached sprites; what
+  a dead player's entity state raises that a living one doesn't.
+
+### 76. Item rotations are swapped/mirrored on the map
+- [x] **Status:** FIXED `96750f25` (2026-10-31, branch `fix/playtest-0731`). `Rotation.Y = -yaw` mirrored every yaw (a Quake yaw is +theta about Godot +Y); alias models also lacked DP's draw-time pitch reversal. One `Coords.EntityBasis` (DP's entity matrix) everywhere; #7's negation in Ctf.cs removed. EYEBALL: players/bots must face the way they run.
+- **Symptom:** Items placed on the map are rotated the wrong way.
+- **Expected:** Items face the angle the mapper set.
+- **Hypothesis (user's, plausible):** the DarkPlaces↔Godot angle/handedness convention gap —
+  i.e. the **same class of bug as #7** (the carried flag's reversed yaw), where `EntityNode`'s
+  yaw-only path applies `−θ` while the full-basis path applies `+θ`.
+- **⚠ Read first:** `planning/COORDINATE_CONVENTIONS.md` before touching this (the file exists
+  specifically because of #7). Check whether #7's fix (pre-negating the networked yaw for the
+  carried flag) papered over a shared bug that should be fixed at the `EntityNode` level instead
+  — if so, fixing it centrally will require unwinding #7's local negate.
+- **First look:** `game/EntityNode.cs` yaw-only path (~line 110) vs. the full-basis path (~104);
+  the item spawn angle plumbing.
+
+### 77. Implement `fs_rescan` so maps can load without restarting
+- [x] **Status:** FIXED 87b16b63 (2026-08-01) + `3c25f611` (2026-10-31, branch `fix/playtest-0731`): the master map catalog and an open Create Game list now refresh after `fs_rescan`.
+- **Request:** A working `fs_rescan` console command that re-scans the filesystem/pk3 set so a
+  newly added map is loadable without restarting the game.
+- **Notes:** No `fs_rescan` in the repo today (grep is clean). Scope: re-enumerate the search
+  path and refresh the map catalog + any cached file index. The map-catalog scan/cache code
+  already exists (`src/VortexArena.Net/MapCatalogScan.cs`, `MapCatalogCache.cs`) — the command
+  probably needs to invalidate those plus the VFS's own directory listing. Watch for cached
+  handles into pk3s that are open at scan time. Related: #90 (editor map validation should use
+  the same refreshed catalog).
+- **First look:** `src/VortexArena.Server/Commands.cs` (command registration),
+  `VirtualFileSystem` search-path construction, `MapCatalogScan`/`MapCatalogCache`.
+
+### 78. Visible lines in the corners of the skybox
+- [x] **Status:** FIXED `d360b855` (2026-10-31, branch `fix/playtest-0731`) — unverified on screen. Sky faces were mipmapped; at face edges the derivative jump picked the smallest mip. Now clamp-to-edge, no mipmaps, as DP `r_sky.c`.
+- **Symptom:** Seam lines are visible at the corners/edges of the skybox.
+- **Expected:** A seamless sky.
+- **Hypothesis (unverified):** the classic skybox seam cause — texture sampling wrapping past
+  the face edge. Usually fixed with clamp-to-edge addressing on the six faces (and/or a
+  half-texel inset, mipmap/aniso disabled on the sky faces). Check the sampler settings before
+  suspecting geometry.
+- **First look:** the skybox material/sampler setup (repeat vs. clamp), and whether the port
+  builds a cubemap or six quads.
+
+### 79. Unusually low farclip — can't see very far
+- [x] **Status:** FIXED `8bb80d06` (2026-10-31, branch `fix/playtest-0731`). The camera ran at Godot's default Far (4000 qu); maps reach ~15,500 qu. Now DP's `r_farclip_base` + world radius x `r_farclip_world` x 2.
+- **Symptom:** The view distance is noticeably shorter than expected; distant geometry is cut off.
+- **Expected:** Base/DP's far clip distance (DP defaults are large; Xonotic maps assume you can
+  see the whole map).
+- **Notes:** No `farclip`/`r_farclip`/`sv_zmax` reference in the repo (grep is clean), so this is
+  most likely the **Godot Camera3D `Far` property** left at or near its default (4096 in engine
+  units — and with the Quake-units mapping in play that may be far too small) rather than a
+  ported cvar. Also check whether it's actually a fog/`r_drawviewmodel`-style distance cull or
+  the BSP PVS/portal culling rather than the camera plane.
+- **First look:** the camera setup in `game/net/NetGame.cs` / `FirstPersonView` — the `Far`
+  (and `Near`) values, and where the unit scale is applied.
+
+### 80. CTF flag model scale is wrong
+- [x] **Status:** FIXED `80442b46` (2026-10-31, branch `fix/playtest-0731`). The port never set FLAG_SCALE (0.5625) and couldn't render any QC `.scale` (unnetworked). New `EntityField.Scale` (DP byte encoding); protocol 21->23.
+- **Symptom:** The CTF flag models render at the wrong size.
+- **Expected:** Base's flag scale.
+- **Notes:** Consistent with an earlier observation in **#7** ("the oversized/blocking placement
+  in the screenshots suggests the FLAG_CARRY_OFFSET magnitude / attach point may also need
+  review"). Also note **#4** established the port has **no `Entity.Scale` visual field** — only
+  the collision bbox is scaled — so if Base sets a flag `scale`, the port currently has no way to
+  express it. That missing field may be the shared root cause of #4(b) and #80; fixing it once
+  would serve both.
+- **First look:** Base's flag setup scale vs. the port's `Ctf.SpawnFlag`; whether an
+  `Entity.Scale` networked field is needed (see #4 root cause part 2).
+
+### 81. Add `sv_autopause` toggling functionality from original Xonotic
+- [x] **Status:** FIXED `c4b15910` (2026-10-31, branch `fix/playtest-0731`). Auto-pause read an unregistered `cl_autopause`; now `sv_autopause` as Base (`cl_autopause 0` still disables). Chat prompt counts; no pause at intermission. Base has no menu checkbox and the dedicated-server empty-pause isn't ported — NEEDS DECISION on both.
+- **Request:** Port Xonotic's `sv_autopause` toggle.
+- **Notes:** The port already has the *mechanism* from **#19** — `Shell.SyncAutoPause()` +
+  the slowmo-based freeze — read behind an unset-means-on `cl_autopause` cvar. #19's own
+  follow-up line already flags "register `cl_autopause` formally". So this item is largely
+  (a) reconcile the port's `cl_autopause` with Base's actual `sv_autopause` name/semantics
+  (prefix = authority: if Base calls it `sv_`, the port's `cl_` is wrong), (b) register it in
+  `docs/reference/CVARS.md`, and (c) expose the toggle in the UI.
+- **First look:** #19's implementation notes above; `game/Shell.cs` `SyncAutoPause`;
+  Base's `sv_autopause` definition and default.
+
+### 82. Escape should close the quickmenu, and close the console
+- [x] **Status:** FIXED `c158a77a` (2026-10-31, branch `fix/playtest-0731`). The quickmenu closed on Escape press and Shell then opened the menu on release; Shell now asks `NetGame.HandleHudEscape` first (quickmenu, maximized radar, minigame menu). Console Escape already worked; Shift+Escape now toggles the console as DP.
+- **Symptom:** Escape doesn't close the quickmenu, and doesn't close the console.
+- **Expected:** Escape dismisses the topmost UI layer (quickmenu → console → pause menu), as in
+  Base/DP.
+- **Notes:** Sounds like a missing/incorrect Escape precedence chain rather than two separate
+  bugs — whoever handles Escape first is probably going straight to the pause menu without
+  consulting the open overlays. Get the ordering right once.
+- **First look:** the Escape handler in `game/Shell.cs` and the console/quickmenu overlay input
+  handling (`ConsoleState.IsOpen` is already consulted by `SyncAutoPause`, per #19).
+
+### 83. Vaporizer sound doesn't match Xonotic's
+- [x] **Status:** FIXED `6f99a9c6` (2026-10-31, branch `fix/playtest-0731`). The file was right; playback wasn't: single weapon channel (each shot cut the 2.4 s tail), atten 1 not ATTN_NORM, shooter copy at 1.0 not VOL_BASE*0.8.
+- **Symptom:** The vaporizer's sound is not the one Xonotic uses.
+- **Expected:** The Base vaporizer fire sound.
+- **Notes:** Probably a wrong sound *path* in the weapon def (vaporizer and vortex share lineage
+  and assets — an easy mix-up) rather than an audio-system bug. Distinct from #60/#66.
+- **First look:** `planning/parity/specs/weapon-vaporizer.md` sound entries vs. the port's
+  vaporizer weapon definition; compare against Base's `.qc` weapon sound registration.
+
+### 84. Shotgun secondary (the melee slap/swing) doesn't work
+- [x] **Status:** FIXED `4969a965` (2026-10-31, branch `fix/playtest-0731`). The melee damage and sound already worked; the viewmodel played the blast recoil because the port had one fire clip. Attacks now carry their WFRAME; secondaries play `fire2`.
+- **Symptom:** The shotgun's secondary melee attack doesn't work — the user suspects it may be
+  only the animation that's missing.
+- **Expected:** Base's shotgun secondary melee (damage + animation + sound).
+- **Triage first:** determine whether the *attack* fires (does it damage a target at melee
+  range?) or only the animation is absent — that splits this into two very different fixes. If
+  the attack works and the sound doesn't, it's **#66**.
+- **First look:** `planning/parity/specs/weapon-shotgun.md` secondary; Base `W_Shotgun_Attack2`.
+
+### 85. Minelayer mine model is incorrect
+- [x] **Status:** FIXED `afc0b223` (2026-10-31, branch `fix/playtest-0731`). Flying mines had no model (procedural grenade); placed mines drew via EntityNode facing out of the surface. Both now `models/mine.md3`, flush. Owner-colour glow still missing.
+- **Symptom:** Mines laid by the minelayer use the wrong model.
+- **Expected:** Base's mine model (`models/mine.md3` or whatever the current Base def names).
+- **First look:** `planning/parity/specs/weapon-minelayer.md` model reference vs. the port's mine
+  projectile spawn.
+
+### 86. Minelayer "can't lay more than 4 mines at a time" — ⚠ report incomplete
+- [x] **Status:** FIXED `a904ac19` (2026-10-31, branch `fix/playtest-0731`). Limit (4), enforcement and text already matched Base; the check ran every tick instead of after the refire gate, so holding the weapon with 4 mines out spammed the unavailable sound/notice.
+- **Symptom (as written):** *"The 'can't lay more than 4 mines at a time'"* — the sentence was
+  cut off in the report. Most likely one of: the limit isn't enforced, the limit message doesn't
+  appear, the message appears when it shouldn't, or the limit value differs from Base's
+  `g_balance_minelayer_limit`.
+- **Action:** ask the reporter what the actual observed behaviour was before investigating.
+- **First look (once clarified):** `planning/parity/specs/weapon-minelayer.md` +
+  `g_balance_minelayer_limit` handling.
+
+### 87. Two buttons bound to jump: releasing one stops jumping even while the other is held
+- [x] **Status:** FIXED `1c708960` (2026-10-31, branch `fix/playtest-0731`). `BindTable` kept each button as one bool; now `KeyButton` (DP `kbutton_t`) tracks every key holding it, for all `+commands`; typed `+jump`/`-jump` are real console commands. Legacy-with-Xonotic-menu path fixed too.
+- **Symptom:** With two binds on `+jump`, holding both and releasing one stops the jump even
+  though the other is still held.
+- **Expected:** DP's `+`/`-` command semantics — a `+cmd` tracks *which* key activated it, and
+  the button stays down until **all** activating keys are released.
+- **Notes:** This is exactly the bug DP's two-key impulse tracking exists to prevent (Quake's
+  `+cmd` stores up to two key numbers and only clears the state when both are up). The port
+  almost certainly treats the bind as a single boolean that the first key-up clears. General to
+  every `+command`, not just jump — fixing it should be done in the bind layer, once.
+- **First look:** the `+`/`-` bind command implementation (`BindInput`); compare to DP's
+  `Key_Event`/`KeyDown`/`KeyUp` two-key state in `keys.c`.
+
+### 88. Hook can grapple the skybox; hook beam rendering is wrong
+- [x] **Status:** FIXED `2e97fb50` (sky) + `afc0b223`/`3d5ec207` (beam) (2026-10-31, branch `fix/playtest-0731`). Touch handlers never saw the impact trace; new `TouchTrace` + `Projectiles.NoImpactCheck` (Base SUB_NoImpactCheck). Beam is now Base's textured `particles/hook_<team>` chain from the gun, pants-tinted; hook head is `models/hook.md3`.
+- **Symptom:** (a) The hook attaches to skybox surfaces; (b) the hook beam renders incorrectly.
+- **Expected:** (a) Use the same collision/surface checks Xonotic uses — sky surfaces are not
+  valid hook targets; (b) the beam renders like Base's.
+- **Notes (a):** Base rejects sky via the trace's surface flags (`SURF_SKY` / the
+  `content/surfaceparm sky` check) in the hook's impact handler. The port has a
+  `game/loaders/SurfaceFlags.cs`, so the flag data likely exists and just isn't consulted here.
+- **First look:** `planning/parity/specs/weapon-hook.md`; the hook impact trace's surface-flag
+  test; the beam's render path (compare to the other beam weapons, which may already be right).
+
+### 89. What is `_init`? Probably not needed in Vortex — consider removing
+- [x] **Status:** FIXED `3434d53b` (2026-10-31, branch `fix/playtest-0731`). Nothing used `_init`; alias and `_sv_init` removed. Map lists now take only `maps/<name>.bsp` and honour .mapinfo `forbidden`/`hidden` (also hides `_hudsetup`).
+- **Answer (already known):** `_init` is inherited DarkPlaces/Xonotic **dedicated-server
+  bootstrap** scaffolding, not gameplay. `data/core.pk3dir/xonotic-server.cfg:332-333` defines
+  `set _sv_init 0` and `alias startmap_dm "set _sv_init 0; map _init/_init; exec $serverconfig;
+  set _sv_init 1"` — real Xonotic loads the tiny `maps/_init/_init.bsp` placeholder map so the
+  server has *a* map loaded while it execs the server config, then switches to the real one.
+  `docs/RUNNING.md:375` notes the placeholder bsp is still shipped inside the maps pk3.
+- **Decision needed:** whether the port's dedicated-server startup still relies on that
+  two-stage config exec. If the port's server init doesn't need a map loaded to exec its config
+  (likely — it's a C# host, not DP), the alias, the `_sv_init` cvar, and the placeholder map can
+  all go. Check the dedicated-server path first (`planning/dedicated-server-v2-plan.md`).
+- **First look:** `data/core.pk3dir/xonotic-server.cfg:332-333`, `docs/RUNNING.md:375`, and
+  whatever the port's dedicated server actually executes at startup.
+
+### 90. Editor doesn't validate map names and will "load" non-existent maps
+- [x] **Status:** FIXED `c4073bbc` (2026-10-31, branch `fix/playtest-0731`). `editor <map>` now validates against the live search path (installed bsp or a saved .vmap) and prints an error otherwise.
+- **Symptom:** The map editor accepts and attempts to load maps that don't exist.
+- **Expected:** Validate against the real map catalog and report a clear error (or only offer
+  maps that exist).
+- **Notes:** Should consume the same catalog as #77's `fs_rescan` — do #77 first if they land
+  together, so the editor picks up newly added maps too.
+- **First look:** `game/vmap/EditorController.cs` map-open path; `MapCatalogScan`/`MapCatalogCache`.
+
+### 91. Remove the existing servers from the server list
+- [x] **Status:** FIXED (2026-10-31, branch `fix/playtest-0731`) per decision D1-B: stock Xonotic servers stay listed (legacy compat mode joins them) but always under their own "Xonotic Servers (legacy mode)" heading, below Vortex servers, even with categories off. Open: Vortex servers announce only to Conductor (not deployed) and the browser does not read it yet.
+- **Request:** Drop the inherited server entries from the in-game server list — they're real
+  Xonotic servers and aren't compatible with Vortex anyway.
+- **Notes:** Touches the master/announce path — `src/VortexArena.Net/MasterAnnounce.cs` and
+  `src/VortexArena.Net/Vendor/Conductor.Protocol/ServerList.cs` (both currently uncommitted in
+  the tree). Decide whether this means "point the master query at Vortex's own list" or "show
+  nothing until Vortex servers exist" — the former is probably what's wanted long-term.
+- **First look:** the server-list source (hardcoded master address / seeded entries) and the
+  menu's server browser.
+
+### 92. Prediction stays broken after the match ends — view jitters
+- [x] **Status:** FIXED `af99cfae` (2026-10-31, branch `fix/playtest-0731`). The server freezes players at MatchEnded/intermission; the predictor only copied the pre-match freeze. Prediction now freezes at intermission; reconcile error 0.00 headless.
+- **Symptom:** When the match ends, player prediction breaks and the view jitters through the
+  end-of-match period.
+- **Expected:** A stable view at match end / intermission.
+- **Hypothesis (unverified):** at match end the server stops advancing the player the way the
+  client's predictor assumes (frozen sim, intermission camera, or inputs no longer applied), so
+  the predictor keeps extrapolating and fighting the corrections. The fix is likely to *disable*
+  prediction on entering intermission rather than to make it agree.
+- **Notes:** Adjacent to **#19/#30** (pause/slowmo freezing the sim in lockstep — the same class
+  of "sim stopped, client didn't" problem, and #19's slowmo approach was chosen precisely because
+  it's replicated). Possibly related to **#72**'s campaign desync; check whether they share a
+  cause before fixing twice.
+- **First look:** the intermission/match-end state transition on both sides; where prediction is
+  gated (`ClientNet` / `PredictionBuffer`); how #19's slowmo pause suppresses prediction and
+  whether match-end can reuse it.
+
+### 93. NVIDIA 2060 (6 GB VRAM) — terse playtest note
+- [ ] **Status:** NEEDS DECISION (2026-10-31). At the playtest textures were uncompressed (catharsis ~3.4 GB VRAM); `gl_texturecompression 1` ships since c7e7b10f (~1.6 GB), but the Normal/High/Ultra/Ultimate Effects presets set it back to 0 (Base-verbatim; Base ships pre-compressed DDS), and nothing evicts textures between native maps.
+- **Options:** make those presets keep compression on; or reuse legacy mode's `ForgetUnreferencedTextures` between native maps. Measure on the card with `r_vram_census` / `cl_frameprofiler 1`.
+
+---
+
 ## Pending
 _More items to be added — playtest in progress._

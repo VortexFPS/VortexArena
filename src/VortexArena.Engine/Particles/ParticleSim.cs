@@ -59,8 +59,33 @@ public readonly struct StainEvent
     }
 }
 
+/// <summary>
+/// One <c>orientation beam</c> particle as CL_NewParticle would store it (cl_particles.c:1697): a quad from
+/// <see cref="Start"/> to <see cref="End"/> of half-width <see cref="Size"/> (R_CalcBeam_Vertex3f), whose size
+/// and alpha then change by <see cref="SizeIncrease"/> and −<see cref="AlphaFade"/> per second until the alpha
+/// reaches zero or <see cref="Lifetime"/> elapses. Quake units; alpha on DP's 0..256 scale.
+/// </summary>
+public readonly struct BeamEvent
+{
+    public readonly Vector3 Start, End;
+    public readonly float Size, SizeIncrease, Alpha, AlphaFade, Lifetime, Stretch;
+    public readonly byte ColorR, ColorG, ColorB;
+    public readonly int TexNum;
+    public readonly ParticleBlend Blend;
+
+    public BeamEvent(Vector3 start, Vector3 end, float size, float sizeIncrease, float alpha, float alphaFade,
+        float lifetime, byte r, byte g, byte b, int texNum, float stretch, ParticleBlend blend)
+    {
+        Start = start; End = end; Size = size; SizeIncrease = sizeIncrease; Alpha = alpha; AlphaFade = alphaFade;
+        Lifetime = lifetime; ColorR = r; ColorG = g; ColorB = b; TexNum = texNum; Stretch = stretch; Blend = blend;
+    }
+
+    /// <summary>Seconds until the beam is gone: the alpha fade or the lifetime, whichever ends first.</summary>
+    public float VisibleSeconds => AlphaFade > 0f ? MathF.Min(Lifetime, Alpha / AlphaFade) : Lifetime;
+}
+
 /// <summary>The faithful CPU particle pool + simulation (DP cl_particles.c). One instance per backend.</summary>
-public sealed class ParticleSim
+public sealed partial class ParticleSim
 {
     private Particle[] _pool;
     private int _highWater;        // scan upper bound — mirrors DP's cl.num_particles
@@ -80,12 +105,15 @@ public sealed class ParticleSim
     /// <summary>The sim's current clock (last value passed to <see cref="Update"/>). Spawns use it for `die`.</summary>
     public float Now => _currentTime;
 
-    // The default pool CEILING (the pool grows ×2 from initialCapacity up to this). 1<<16 = 65,536 keeps the
-    // faithful sim near DP's practical particle count: the old 1<<18 = 262,144 gave BOTH the per-frame
-    // collision-trace loop AND the full-capacity MultiMesh upload ~4× more headroom than DP ever uses, so a
-    // heavy-combat burst could balloon both into the catastrophic particles.cpu hitch. Tests pass an explicit
-    // max, so this only retunes the production backend (FaithfulParticleBackend uses the default).
-    public ParticleSim(IParticleRng rng, int initialCapacity = 8192, int maxParticles = 1 << 16)
+    // The default pool CEILING (the pool grows ×2 from initialCapacity up to this). 1<<14 = 16,384
+    // (2026-08-03, down from 1<<16): the renderer can DRAW at most 16,384 instances (two fixed 8,192
+    // MultiMesh batches), so simulating more than that is work no one can ever see — and at 65k live even
+    // the budgeted integration loop plus its ring laps stayed hitch-class (a full trace-ring lap took 128
+    // frames, stretching the resume segments into map-length sweeps). A burst past the ceiling truncates
+    // exactly like DP's full pool does (spawns drop); with the drawable cap at the same number, the
+    // truncation is invisible by construction. Tests pass an explicit max, so this only retunes the
+    // production backend (FaithfulParticleBackend uses the default).
+    public ParticleSim(IParticleRng rng, int initialCapacity = 8192, int maxParticles = 1 << 14)
     {
         Rng = rng ?? throw new ArgumentNullException(nameof(rng));
         _maxParticles = Math.Max(initialCapacity, maxParticles);
@@ -110,6 +138,10 @@ public sealed class ParticleSim
     /// <summary>Renderer hook for stains/decals raised on surface impact (and immediate blood stains).</summary>
     public Action<StainEvent>? OnStain;
 
+    /// <summary>Host hook for an <c>orientation beam</c> block drawn as a trail (DP's one PARTICLE_HBEAM
+    /// particle, cl_particles.c:1688-1698): the pool holds sprites only, so the host draws the beam.</summary>
+    public Action<BeamEvent>? OnBeam;
+
     /// <summary>
     /// The CLIENT cvar store for the cl_particles* gates/quality. MUST be set to the client store
     /// (game: MenuState.Cvars) — on a listen server the ambient <c>Api.Cvars</c> is the SERVER store, which
@@ -130,6 +162,94 @@ public sealed class ParticleSim
     public ITraceService? Trace { get; set; }
 
     private float Cv(string name) => (Cvars ?? Api.Cvars).GetFloat(name);
+
+    /// <summary>
+    /// Spawn-count multiplier published by the client's adaptive-quality controller (Godot-side
+    /// <c>AdaptiveQuality.Scale</c>; this library stays Godot-free, so the host pushes it here). 1 = full
+    /// fidelity and the default, so the sim is byte-identical until a frame-time target is opted into.
+    /// </summary>
+    public static float QualityScale = 1f;
+
+    // ── per-frame BSP-work budgets (hitch fix 2026-08-03) ────────────────────────────────────────────────
+    // The integration loop used to pay TWO unbounded per-particle world costs every frame: the bounce TRACE
+    // (a full world sweep per bouncing particle) and the CONTENT checks (PointContents for the liquid-friction
+    // branch, plus the Blood/Bubble/Rain/Snow kill-checks). Against the 65,536 pool ceiling a sustained
+    // firefight kept the frame in particles.cpu for 400-840 ms at a stretch (stormkeep, 8 bots: watchdog
+    // 3656/3664 samples there). Budgeting ONLY the traces was not enough — the content checks alone are tens
+    // of thousands of broadphase queries a frame at a full pool.
+    //
+    // Both costs now run under FAIR ROTATING RINGS over live-particle ordinals: each frame the ring covers the
+    // next `budget` live particles (wrapping on last frame's live count), so every particle is served within
+    // ceil(live/budget) frames and none is starved — the first budget cut (spend-counter, first-come) starved
+    // whichever particles sat above the budget in pool order for their whole lifetime. A particle outside the
+    // trace ring flies ballistically for a few frames (DP already resolves bounces at frame granularity, so
+    // this only stretches an existing latency); outside the content ring it reuses its cached InLiquid verdict
+    // and defers its kill-check a few frames (a blood mote inside a wall dies ~ceil(live/budget) frames late —
+    // invisible next to its alpha fade).
+    //
+    // PARITY: when live <= budget the ring covers everything and behaviour is bit-identical to DP/unbudgeted —
+    // the C-reference replays (small pools) never see a skip. int.MaxValue disables a ring outright.
+
+    /// <summary>Bounce-trace ring width (world sweeps per frame). int.MaxValue = unbounded (old behaviour).</summary>
+    public static int TraceBudgetPerFrame = 512;
+
+    /// <summary>
+    /// Max length (Quake units) of one budgeted resume sweep. An out-of-ring particle accumulates movement
+    /// between its trace turns, and with a big pool the accumulated segment can grow into a map-length BVH
+    /// sweep — 1,024 of those a frame was itself a freeze. A particle whose pending segment exceeds this
+    /// forfeits the overflow (its LastTraced jumps forward) — a fast laggard can tunnel a wall in that rare
+    /// case, which the (also budgeted) content kill-checks clean up. int.MaxValue disables the clamp.
+    /// </summary>
+    public static float TraceMaxSegment = 1024f;
+
+    /// <summary>Content-check ring width (particles content-checked per frame; a blood particle spends up to
+    /// two PointContents on its eligible frame — liquid + kill-check — so worst-case calls ≈ 2× this).
+    /// int.MaxValue = unbounded (old behaviour).</summary>
+    public static int ContentBudgetPerFrame = 2048;
+
+    // Ring state. Ordinals count ACTIVE slots in scan order this frame; the cursors advance by one ring width
+    // per frame, wrapping on last frame's active count. Sim is single-threaded (client main) — plain fields.
+    //
+    // The rings alone have a one-frame hole: the wrap modulus is LAST frame's active count, so a mega-burst
+    // that arrives in a single frame is fully eligible on its first Update (n <= budget ⇒ everyone in-ring).
+    // The SPEND CAPS below are the backstop — a hard per-frame ceiling of 2× the ring width on actual world
+    // queries. They only bind on that pathological first frame (the ring covers steady state); a particle
+    // beyond the cap simply waits for its ring turn like any out-of-ring particle.
+    private int _activeOrdinal;     // running ordinal of the active particle being processed this frame
+    private int _lastActiveCount;   // active count from the previous frame (ring wrap modulus)
+    private int _traceCursor;
+    private int _contentCursor;
+    private int _tracesSpent;       // world sweeps issued this frame (cap: 2× TraceBudgetPerFrame)
+    private int _contentsSpent;     // PointContents calls issued this frame (cap: 2× ContentBudgetPerFrame)
+
+    /// <summary>True when ordinal falls in the rotating window [cursor, cursor+budget) mod lastActive.
+    /// A pool at-or-under the budget is always fully covered (the parity case).</summary>
+    private bool InRing(int ordinal, int cursor, int budget)
+    {
+        int n = _lastActiveCount;
+        if (n <= budget) return true;
+        int rel = ordinal - cursor;
+        if (rel < 0) rel += n;
+        return (uint)rel < (uint)budget;   // ordinal can exceed n when the pool grew this frame — treat as out-of-ring until the count catches up
+    }
+
+    /// <summary>Spend one bounce-trace against the per-frame backstop cap. See the ring-state note.</summary>
+    private bool SpendTrace()
+    {
+        if (TraceBudgetPerFrame == int.MaxValue) return true;                 // budgets disabled
+        if (_tracesSpent >= TraceBudgetPerFrame * 2) return false;
+        _tracesSpent++;
+        return true;
+    }
+
+    /// <summary>Spend one PointContents against the per-frame backstop cap. See the ring-state note.</summary>
+    private bool SpendContent()
+    {
+        if (ContentBudgetPerFrame == int.MaxValue) return true;               // budgets disabled
+        if (_contentsSpent >= ContentBudgetPerFrame * 2) return false;
+        _contentsSpent++;
+        return true;
+    }
     private bool CvBool(string name) => (Cvars ?? Api.Cvars).GetFloat(name) != 0f;
 
     /// <summary>The resolved tracer: the injected client world-only tracer, or the ambient fallback (tests).</summary>
@@ -148,18 +268,68 @@ public sealed class ParticleSim
     /// <param name="pcount">DP <c>pcount</c> — the requested count; countmultiplier·quality applied inside.</param>
     /// <param name="tintRgba">Optional per-spawn tint (RGBA bytes, 0xFFFFFFFF = none); multiplies color/alpha.</param>
     /// <param name="fade">DP fade multiplier on the spawn count (distance/quality fade); 1 = none.</param>
+    /// <param name="wantTrail">DP <c>wanttrail</c>: true for CL_ParticleTrail (trailparticles, a projectile's
+    /// per-frame trail segment, boxparticles with flag 128), false for CL_ParticleBox / CL_ParticleEffect
+    /// (pointparticles, te_* effects). It — not the block's trailspacing — decides whether a block is laid
+    /// out along the segment (cl_particles.c:1625, cl_particles_forcetraileffects being 0).</param>
     public void SpawnEffect(
         IReadOnlyList<ParticleEmitterInfo> blocks, float pcount,
         Vector3 originMins, Vector3 originMaxs,
         Vector3 velocityMins, Vector3 velocityMaxs,
-        uint tintRgba = 0xFFFFFFFFu, float fade = 1f)
+        uint tintRgba = 0xFFFFFFFFu, float fade = 1f, bool wantTrail = false)
     {
         if (blocks == null || blocks.Count == 0) return;
-        // cl_particles gate (1697) — also CL_NewParticle's own guard.
-        if (!CvBool(ParticleCvars.Particles)) return;
+        SpawnEffect(blocks, pcount, originMins, originMaxs, velocityMins, velocityMaxs, tintRgba, fade, wantTrail, ReadSpawnSettings());
+    }
+
+    /// <summary>The cvars one <see cref="SpawnEffect(IReadOnlyList{ParticleEmitterInfo}, float, Vector3, Vector3, Vector3, Vector3, uint, float, bool)"/>
+    /// can read: cl_particles, its quality (times <see cref="QualityScale"/>), the six per-type switches,
+    /// cl_decals_newsystem_immediatebloodstain and sv_gravity (800 when unset).</summary>
+    public readonly struct SpawnSettings
+    {
+        public readonly bool Particles, Smoke, Sparks, Bubbles, Blood, Rain, Snow;
+        public readonly float Quality, ImmediateBloodStain, Gravity;
+
+        public SpawnSettings(bool particles, float quality, bool smoke, bool sparks, bool bubbles, bool blood, bool rain, bool snow,
+            float immediateBloodStain, float gravity)
+        {
+            Particles = particles; Quality = quality; Smoke = smoke; Sparks = sparks; Bubbles = bubbles; Blood = blood; Rain = rain; Snow = snow;
+            ImmediateBloodStain = immediateBloodStain; Gravity = gravity;
+        }
+    }
+
+    /// <summary>Reads what a spawn needs from the cvar store, on the thread that owns the store.</summary>
+    public SpawnSettings ReadSpawnSettings() => new(
+        CvBool(ParticleCvars.Particles), Cv(ParticleCvars.Quality) * QualityScale,
+        CvBool(ParticleCvars.Smoke), CvBool(ParticleCvars.Sparks), CvBool(ParticleCvars.Bubbles),
+        CvBool(ParticleCvars.Blood), CvBool(ParticleCvars.Rain), CvBool(ParticleCvars.Snow),
+        Cv(ParticleCvars.DecalsImmediateBloodStain), SvGravity());
+
+    /// <summary>
+    /// The spawn with its cvars read beforehand (<see cref="ReadSpawnSettings"/>), so that it touches no cvar
+    /// store: the form <see cref="ParticleSimRunner"/> applies on its own thread. The same values give the
+    /// same particles as the plain call.
+    /// </summary>
+    public void SpawnEffect(
+        IReadOnlyList<ParticleEmitterInfo> blocks, float pcount,
+        Vector3 originMins, Vector3 originMaxs,
+        Vector3 velocityMins, Vector3 velocityMaxs,
+        uint tintRgba, float fade, bool wantTrail, in SpawnSettings settings)
+    {
+        if (blocks == null || blocks.Count == 0) return;
+        // DP gates cl_particles per block, AFTER the decal and beam branches (1702): a decal still marks the
+        // wall with particles switched off.
+        bool particlesOn = settings.Particles;
+        _spawnParticlesOn = particlesOn;   // CL_NewParticle's own test of the same cvar, read once a call
+        _spawnGravity = settings.Gravity;
 
         float now = _currentTime;   // the sim clock (set by Update), NOT Api.Clock — see _currentTime.
-        float quality = Cv(ParticleCvars.Quality);
+        // (perf 2026-08-03) The adaptive-quality controller scales the spawn count exactly like DP's
+        // cl_minfps quality scalar scales its own particle work: this sim is pure CPU (per-particle
+        // integrate + world traces) and leads ~19% of stormkeep frames, so it is the largest CPU cost that
+        // degrades gracefully. QualityScale is 1 (identity) whenever the controller is disabled, which is
+        // the default — so this multiply changes nothing until a player opts into a frame-time target.
+        float quality = settings.Quality;
 
         // VectorLerp(originmins, 0.5, originmaxs, center) (1600).
         Vector3 center = originMins + (originMaxs - originMins) * 0.5f;
@@ -191,10 +361,11 @@ public sealed class ParticleSim
 
         foreach (ParticleEmitterInfo info in blocks)
         {
+            // (1623-1627) definedastrail = trailspacing > 0; drawastrail = wanttrail. They are two different
+            // things: a trailspacing block asked for as a point effect spawns its count at the centre, and a
+            // plain count block asked for as a trail is spread evenly along the segment.
             bool definedAsTrail = info.TrailSpacing > 0f;
-            bool drawAsTrail = false; // wanttrail: our SpawnEffect spawns a box/point; trail callers set TrailSpacing>0.
-            // A trail block (TrailSpacing>0) draws as a trail from originmins..originmaxs.
-            if (definedAsTrail) drawAsTrail = true;
+            bool drawAsTrail = wantTrail;
 
             // Water gates (1625-1628).
             if (info.Underwater && !underwater) continue;
@@ -215,15 +386,84 @@ public sealed class ParticleSim
                 if (staintex > info.StainTex1 - 1) staintex = info.StainTex1 - 1;
             }
 
-            // pt_decal / HBEAM paths are not modeled here (the box/point spawn path). Type gates (1699-1708):
+            // type decal (1679-1687) — special-cased BEFORE the cl_particles gate and the count path: exactly
+            // ONE surface splat per spawn call (count ignored), searched from the effect centre plus the
+            // relative origin offset (basis from the mean emit velocity) with originjitter[0] as the ray
+            // reach — the jitter is a SEARCH RADIUS, never a position offset. The colour is the raw INVMOD
+            // removal amount (the splat system multiplies wall·(1−tex·color)).
+            if (info.Type == ParticleType.Decal)
+            {
+                Vector3 dvel = velocityMins * 0.5f + velocityMaxs * 0.5f;
+                AngleVectors(AnglesFromVectorsNoUp(dvel), out Vector3 dfwd, out Vector3 dright, out Vector3 dup);
+                Vector3 dpos = center + dfwd * info.RelativeOriginOffset.X
+                                      + dright * info.RelativeOriginOffset.Y
+                                      + dup * info.RelativeOriginOffset.Z;
+                float dsize = (float)ParticleRandom.Lhrandom(Rng, info.SizeMin, info.SizeMax);
+                float dalpha = (float)ParticleRandom.Lhrandom(Rng, info.AlphaMin, info.AlphaMax);
+                if (hasTint)
+                    dalpha *= (tintMin.W + tintMax.W) * 0.5f;   // DP: ·avgtint[3]
+                int dl2 = (int)ParticleRandom.Lhrandom(Rng, 0.5, 256.5);
+                int dl1 = 256 - dl2;
+                byte dr = (byte)((((int)((info.Color0 >> 16) & 0xFF) * dl1 + (int)((info.Color1 >> 16) & 0xFF) * dl2) >> 8) & 0xFF);
+                byte dg = (byte)((((int)((info.Color0 >> 8) & 0xFF) * dl1 + (int)((info.Color1 >> 8) & 0xFF) * dl2) >> 8) & 0xFF);
+                byte db = (byte)((((int)((info.Color0 >> 0) & 0xFF) * dl1 + (int)((info.Color1 >> 0) & 0xFF) * dl2) >> 8) & 0xFF);
+                OnStain?.Invoke(new StainEvent(dpos, default, dr, dg, db, dsize, dalpha, tex,
+                    isBlood: false, projected: true, maxDist: info.OriginJitter.X));
+                continue;
+            }
+
+            // orientation beam (1688-1698): never a count of loose particles. Asked for as a point effect it
+            // draws nothing; asked for as a trail it is ONE beam from originmins (+ the relative origin offset
+            // in the trail's basis) to originmaxs. This pool has no beam form (the renderer draws sprites), so
+            // the beam is handed to the host through OnBeam with the values CL_NewParticle would have stored.
+            if (info.Orientation == ParticleOrientation.Beam)
+            {
+                if (!drawAsTrail) continue;
+                AngleVectors(AnglesFromVectorsNoUp(traildir), out Vector3 bfwd, out Vector3 bright, out Vector3 bup);
+                Vector3 bofs = bfwd * info.RelativeOriginOffset.X
+                             + bright * info.RelativeOriginOffset.Y
+                             + bup * info.RelativeOriginOffset.Z;
+                float bsize = (float)ParticleRandom.Lhrandom(Rng, info.SizeMin, info.SizeMax);
+                float balpha = (float)ParticleRandom.Lhrandom(Rng, info.AlphaMin, info.AlphaMax);
+                float btime = (float)ParticleRandom.Lhrandom(Rng, info.TimeMin, info.TimeMax);
+                ParticleRandom.Lhrandom(Rng, info.StainAlphaMin, info.StainAlphaMax);
+                ParticleRandom.Lhrandom(Rng, info.StainSizeMin, info.StainSizeMax);
+                if (!particlesOn) continue;                    // CL_NewParticle's own cl_particles guard (702)
+                int bl2 = (int)ParticleRandom.Lhrandom(Rng, 0.5, 256.5);
+                int bl1 = 256 - bl2;
+                byte br = (byte)((((int)((info.Color0 >> 16) & 0xFF) * bl1 + (int)((info.Color1 >> 16) & 0xFF) * bl2) >> 8) & 0xFF);
+                byte bg = (byte)((((int)((info.Color0 >> 8) & 0xFF) * bl1 + (int)((info.Color1 >> 8) & 0xFF) * bl2) >> 8) & 0xFF);
+                byte bb = (byte)((((int)((info.Color0 >> 0) & 0xFF) * bl1 + (int)((info.Color1 >> 0) & 0xFF) * bl2) >> 8) & 0xFF);
+                // CL_NewParticle's remaining draws, so the rand() stream stays where DarkPlaces leaves it.
+                if ((int)info.StainColor0 >= 0 && (int)info.StainColor1 >= 0)
+                    ParticleRandom.Lhrandom(Rng, 0.5, 256.5);
+                ParticleRandom.VectorRandom(Rng);
+                float bfade = info.AlphaFade;
+                if (btime == 0f) btime = balpha / MathF.Min(1f, bfade);   // (712-713), before the tint
+                if (hasTint)
+                {
+                    Vector4 avg = (tintMin + tintMax) * 0.5f;  // the beam takes avgtint (1697)
+                    if (info.Blend != ParticleBlend.InvMod)
+                    { br = (byte)(br * avg.X); bg = (byte)(bg * avg.Y); bb = (byte)(bb * avg.Z); }
+                    balpha *= avg.W;
+                    bfade *= avg.W;
+                }
+                OnBeam?.Invoke(new BeamEvent(originMins + bofs, originMaxs, bsize, info.SizeIncrease,
+                    balpha, bfade, btime, br, bg, bb, tex, info.StretchFactor, info.Blend));
+                continue;
+            }
+
+            if (!particlesOn) continue;                        // (1702)
+
+            // Type gates (1704-1713):
             switch (info.Type)
             {
-                case ParticleType.Smoke:  if (!CvBool(ParticleCvars.Smoke))   continue; break;
-                case ParticleType.Spark:  if (!CvBool(ParticleCvars.Sparks))  continue; break;
-                case ParticleType.Bubble: if (!CvBool(ParticleCvars.Bubbles)) continue; break;
-                case ParticleType.Blood:  if (!CvBool(ParticleCvars.Blood))   continue; break;
-                case ParticleType.Rain:   if (!CvBool(ParticleCvars.Rain))    continue; break;
-                case ParticleType.Snow:   if (!CvBool(ParticleCvars.Snow))    continue; break;
+                case ParticleType.Smoke:  if (!settings.Smoke)   continue; break;
+                case ParticleType.Spark:  if (!settings.Sparks)  continue; break;
+                case ParticleType.Bubble: if (!settings.Bubbles) continue; break;
+                case ParticleType.Blood:  if (!settings.Blood)   continue; break;
+                case ParticleType.Rain:   if (!settings.Rain)    continue; break;
+                case ParticleType.Snow:   if (!settings.Snow)    continue; break;
                 default: break;
             }
 
@@ -242,7 +482,7 @@ public sealed class ParticleSim
                 immediateBloodStain = false;
             else
             {
-                int ibs = (int)Cv(ParticleCvars.DecalsImmediateBloodStain);
+                int ibs = (int)settings.ImmediateBloodStain;
                 immediateBloodStain =
                     (ibs >= 1 && info.Type == ParticleType.Blood) ||
                     (ibs >= 2 && staintex != 0);
@@ -283,34 +523,6 @@ public sealed class ParticleSim
             velocity = forward * info.RelativeVelocityOffset.X
                      + right   * info.RelativeVelocityOffset.Y
                      + up      * info.RelativeVelocityOffset.Z;
-
-            // type decal — DP special-cases these BEFORE the count/accumulator path (:1674-1682): exactly
-            // ONE surface splat per spawn call (count ignored), searched from the effect center (+ relative
-            // offset, already folded into trailpos for point effects) with originjitter[0] as the ray reach
-            // — the jitter is a SEARCH RADIUS, never a position offset. Draws in DP order: tex, size,
-            // alpha·avgtint, then the color byte-lerp CL_SpawnDecalParticleForSurface performs (:969-973).
-            // The color is the raw INVMOD removal amount (the splat system multiplies wall·(1−tex·color)).
-            if (info.Type == ParticleType.Decal)
-            {
-                int dtex = info.Tex0;
-                if (info.Tex1 > info.Tex0)
-                {
-                    dtex = (int)ParticleRandom.Lhrandom(Rng, info.Tex0, info.Tex1);
-                    if (dtex > info.Tex1 - 1) dtex = info.Tex1 - 1;
-                }
-                float dsize = (float)ParticleRandom.Lhrandom(Rng, info.SizeMin, info.SizeMax);
-                float dalpha = (float)ParticleRandom.Lhrandom(Rng, info.AlphaMin, info.AlphaMax);
-                if (hasTint)
-                    dalpha *= (tintMin.W + tintMax.W) * 0.5f;   // DP: ·avgtint[3]
-                int dl2 = (int)ParticleRandom.Lhrandom(Rng, 0.5, 256.5);
-                int dl1 = 256 - dl2;
-                byte dr = (byte)((((int)((info.Color0 >> 16) & 0xFF) * dl1 + (int)((info.Color1 >> 16) & 0xFF) * dl2) >> 8) & 0xFF);
-                byte dg = (byte)((((int)((info.Color0 >> 8) & 0xFF) * dl1 + (int)((info.Color1 >> 8) & 0xFF) * dl2) >> 8) & 0xFF);
-                byte db = (byte)((((int)((info.Color0 >> 0) & 0xFF) * dl1 + (int)((info.Color1 >> 0) & 0xFF) * dl2) >> 8) & 0xFF);
-                OnStain?.Invoke(new StainEvent(trailpos, default, dr, dg, db, dsize, dalpha, dtex,
-                    isBlood: false, projected: true, maxDist: info.OriginJitter.X));
-                continue;
-            }
 
             // bound(0, acc, 16384) (1753).
             if (info.ParticleAccumulator < 0) info.ParticleAccumulator = 0;
@@ -402,10 +614,12 @@ public sealed class ParticleSim
         float pairfriction, float pliquidfriction,
         float lifetime, float stretch, ParticleBlend blendmode, ParticleOrientation orientation,
         int staincolor1, int staincolor2, int staintex,
-        float stainalpha, float stainsize, float angle, float spin, Vector4? tint)
+        float stainalpha, float stainsize, float angle, float spin, Vector4? tint,
+        float originJitter = 0f, float velocityJitter = 0f)
     {
-        // cl_particles gate + free-slot scan (702-706).
-        if (!CvBool(ParticleCvars.Particles)) return -1;
+        // cl_particles gate + free-slot scan (702-706). The cvar was read for this effect call (SpawnSettings):
+        // a lookup by name for every particle of a burst was a measurable part of spawning one.
+        if (!_spawnParticlesOn) return -1;
         while (_freeParticle < _maxParticles && _freeParticle < _pool.Length && _pool[_freeParticle].Active)
             _freeParticle++;
         if (_freeParticle >= _maxParticles)
@@ -492,10 +706,12 @@ public sealed class ParticleSim
         // VectorRandom(v) (789): one ball sample. In the effectinfo path originjitter/velocityjitter passed
         // to CL_NewParticle are 0 (the caller folded its own shared rvec into px/pvx already), so this only
         // consumes a draw — but we MUST consume it to stay in lockstep with the C reference.
-        ParticleRandom.VectorRandom(Rng);
-        p.Org = new Vector3(px, py, pz);
-        p.Vel = new Vector3(pvx, pvy, pvz);
+        Vector3 jv = ParticleRandom.VectorRandom(Rng);
+        p.Org = new Vector3(px, py, pz) + jv * originJitter;        // (795-797)
+        p.Vel = new Vector3(pvx, pvy, pvz) + jv * velocityJitter;   // (798-800)
         p.SortOrg = p.Org;   // internal sub-spawns sort by their own org; SpawnEffect overrides to the effect center
+        p.LastTraced = p.Org; // budgeted-trace resume origin (see the trace ring): the next bounce trace sweeps
+                              // from here, so movement on out-of-ring frames is still collision-checked later
 
         p.AirFriction = pairfriction;
         p.LiquidFriction = pliquidfriction;
@@ -509,7 +725,7 @@ public sealed class ParticleSim
         // renderer side if a host wants them; here we faithfully spawn the spark sub-particles DP creates.
         if (p.TypeIndex == ParticleType.Rain)
         {
-            float gravityVar = SvGravity();
+            float gravityVar = _spawnGravity;
             // Re-read by ref because NewParticle calls below may grow/realloc the pool.
             Vector3 org = _pool[idx].Org, vel = _pool[idx].Vel;
             _pool[idx].TypeIndex = ParticleType.Spark;
@@ -519,10 +735,12 @@ public sealed class ParticleSim
                 MoveFilter.NoMonsters, null);
             _pool[idx].Die = now + lifetime * tr.Fraction;
             Vector3 dorg = tr.EndPos + tr.PlaneNormal;
-            int rd = NewParticle(now, ParticleType.RainDecal, pcolor1, pcolor2, 0, _pool[idx].Size, _pool[idx].Size * 20f,
+            // (822) ..., airfriction 0, liquidfriction 0, originjitter 0, velocityjitter 0, quality,
+            // lifetime 0 (so alpha / min(1, alphafade)), stretch 1, tex_rainsplash.
+            int rd = NewParticle(now, ParticleType.RainDecal, pcolor1, pcolor2, TexRainSplash, _pool[idx].Size, _pool[idx].Size * 20f,
                 _pool[idx].Alpha, _pool[idx].Alpha / 0.4f, 0f, 0f,
                 dorg.X, dorg.Y, dorg.Z, tr.PlaneNormal.X, tr.PlaneNormal.Y, tr.PlaneNormal.Z,
-                0f, 0f, 1f, stretch, ParticleBlend.Add, ParticleOrientation.Oriented, -1, -1, -1, 1f, 1f, 0f, 0f, null);
+                0f, 0f, 0f, 1f, ParticleBlend.Add, ParticleOrientation.Oriented, -1, -1, -1, 1f, 1f, 0f, 0f, null);
             if (rd >= 0)
             {
                 float pdie = _pool[idx].Die;
@@ -532,9 +750,12 @@ public sealed class ParticleSim
                 {
                     Vector3 sorg = tr.EndPos + tr.PlaneNormal;
                     Vector3 svel = new(tr.PlaneNormal.X * 16f, tr.PlaneNormal.Y * 16f, tr.PlaneNormal.Z * 16f + gravityVar * 0.04f);
-                    int sp = NewParticle(now, ParticleType.Spark, pcolor1, pcolor2, 0, 0.25f, 0f, _pool[idx].Alpha * 2f, _pool[idx].Alpha * 4f,
+                    // (829) ..., airfriction 0, liquidfriction 0, originjitter 0, velocityjitter 32, quality,
+                    // lifetime 0, stretch 1, tex_particle: each splash drop flies its own way.
+                    int sp = NewParticle(now, ParticleType.Spark, pcolor1, pcolor2, TexParticle, 0.25f, 0f, _pool[idx].Alpha * 2f, _pool[idx].Alpha * 4f,
                         1f, 0.1f, sorg.X, sorg.Y, sorg.Z, svel.X, svel.Y, svel.Z,
-                        0f, 0f, 32f, stretch, ParticleBlend.Add, ParticleOrientation.Spark, -1, -1, -1, 1f, 1f, 0f, 0f, null);
+                        0f, 0f, 0f, 1f, ParticleBlend.Add, ParticleOrientation.Spark, -1, -1, -1, 1f, 1f, 0f, 0f, null,
+                        velocityJitter: 32f);
                     if (sp >= 0)
                     {
                         _pool[sp].DelayedSpawn = pdie;
@@ -557,11 +778,42 @@ public sealed class ParticleSim
     /// it as <see cref="Now"/> so spawns this frame share the clock. In game pass an ACCUMULATING client
     /// render clock (sum of frame deltas) — NOT the server sim clock; in tests pass the scripted step time.
     /// </summary>
-    public void Update(float time)
+    public void Update(float time) => Update(time, ReadUpdateSettings());
+
+    /// <summary>The cvars one <see cref="Update(float)"/> reads: cl_particles_collisions, sv_gravity (800 when
+    /// unset) and cl_decals_newsystem_bloodsmears.</summary>
+    public readonly struct UpdateSettings
+    {
+        public readonly bool Collisions, BloodSmears;
+        public readonly float Gravity;
+
+        public UpdateSettings(bool collisions, float gravity, bool bloodSmears)
+        {
+            Collisions = collisions; Gravity = gravity; BloodSmears = bloodSmears;
+        }
+    }
+
+    /// <summary>Reads what an update needs from the cvar store, on the thread that owns the store.</summary>
+    public UpdateSettings ReadUpdateSettings() =>
+        new(CvBool(ParticleCvars.Collisions), SvGravity(), CvBool(ParticleCvars.DecalsBloodSmears));
+
+    /// <summary>
+    /// <see cref="Update(float)"/> with its cvars read beforehand (<see cref="ReadUpdateSettings"/>), so that it
+    /// touches no cvar store: the form a thread other than the store's owner runs (<see cref="ParticleSimRunner"/>).
+    /// The same values give the same result as the plain call.
+    /// </summary>
+    public void Update(float time, in UpdateSettings settings)
     {
         // frametime = bound(0, time - updatetime, 1); updatetime = bound(time-1, updatetime+frametime, time+1).
         // (cl_particles.c:2921-2922) — _updateTime starts at 0, so the first frametime is `time` clamped to 1.
         _currentTime = time;   // publish the sim clock so spawns this frame read the same `now`
+        // Advance the fairness rings one window per frame (see the budget block above the ctor).
+        _activeOrdinal = 0;
+        _tracesSpent = _contentsSpent = 0;
+        _traceCursor = _lastActiveCount > TraceBudgetPerFrame
+            ? (_traceCursor + TraceBudgetPerFrame) % _lastActiveCount : 0;
+        _contentCursor = _lastActiveCount > ContentBudgetPerFrame
+            ? (_contentCursor + ContentBudgetPerFrame) % _lastActiveCount : 0;
         float frametime = time - _updateTime;
         if (frametime < 0f) frametime = 0f; else if (frametime > 1f) frametime = 1f;
         float lo = time - 1f, hi = time + 1f;
@@ -571,8 +823,9 @@ public sealed class ParticleSim
 
         if (_highWater == 0) return;
 
-        bool collisions = CvBool(ParticleCvars.Collisions);
-        float svGravity = SvGravity();
+        bool collisions = settings.Collisions;
+        float svGravity = settings.Gravity;
+        bool bloodSmears = settings.BloodSmears;
         float gravity = frametime * svGravity;
         bool update = frametime > 0f;
         int live = 0;
@@ -586,6 +839,10 @@ public sealed class ParticleSim
                 continue;
             }
 
+            // Ring eligibility for this particle's budgeted world queries (see the budget block up top).
+            int ordinal = _activeOrdinal++;
+            bool inContentRing = InRing(ordinal, _contentCursor, ContentBudgetPerFrame);
+
             if (update)
             {
                 if (p.DelayedSpawn > time) { live++; continue; }
@@ -598,8 +855,17 @@ public sealed class ParticleSim
                 if (p.Orientation != ParticleOrientation.Beam && frametime > 0f)
                 {
                     float f;
-                    bool inLiquid = p.LiquidFriction != 0f && collisions &&
-                                    (TraceSvc.PointContents(p.Org) & SuperContents.LiquidsMask) != 0;
+                    // Budgeted liquid check: out-of-ring frames reuse the cached verdict (a particle crosses
+                    // a liquid surface at most a few frames before the ring re-checks it).
+                    bool inLiquid;
+                    if (p.LiquidFriction != 0f && collisions)
+                    {
+                        if (inContentRing && SpendContent())
+                            p.InLiquid = (TraceSvc.PointContents(p.Org) & SuperContents.LiquidsMask) != 0;
+                        inLiquid = p.InLiquid;
+                    }
+                    else
+                        inLiquid = false;
                     if (inLiquid)
                     {
                         if (p.TypeIndex == ParticleType.Blood) p.Size += frametime * 8f;
@@ -617,10 +883,14 @@ public sealed class ParticleSim
                         }
                     }
 
-                    Vector3 oldorg = p.Org;
-                    p.Org += p.Vel * frametime;
+                    p.Org += p.Vel * frametime;   // (oldorg gone: the bounce trace resumes from p.LastTraced)
 
-                    if (p.Bounce != 0f && collisions && p.Vel.Length() != 0f)
+                    // Budgeted bounce trace (a full world sweep — see the budget block up top). Out-of-ring
+                    // frames fly ballistically; the ring re-traces this particle within ceil(live/budget)
+                    // frames, and DP already resolves bounces at frame granularity, so the visible signature
+                    // (a spark dying on contact) survives.
+                    if (p.Bounce != 0f && collisions && p.Vel.LengthSquared() != 0f
+                        && InRing(ordinal, _traceCursor, TraceBudgetPerFrame) && SpendTrace())
                     {
                         int hitmask = SuperContents.Solid |
                             ((p.TypeIndex == ParticleType.Rain || p.TypeIndex == ParticleType.Snow) ? SuperContents.LiquidsMask : 0);
@@ -634,7 +904,17 @@ public sealed class ParticleSim
                         // the live SERVER world was the dominant combat-frame hitch: every bouncing spark/ember box-
                         // swept the entire live entity broadphase under the server-tick lock each frame; the static
                         // client tracer removes both the per-trace cost and the cross-thread serialisation.
-                        TraceResult tr = TraceSvc.Trace(oldorg, Vector3.Zero, Vector3.Zero, p.Org, MoveFilter.NoMonsters, null);
+                        // Sweep from the last CHECKED position, not this frame's oldorg: on out-of-ring frames
+                        // the particle moved untraced, and resuming the segment here is what makes the ring a
+                        // true resume (no tunnel-through-wall between eligible frames). In-ring every frame
+                        // (the parity case) LastTraced == oldorg and this is exactly DP's per-frame sweep.
+                        // The segment is length-clamped (TraceMaxSegment) so one sweep stays bounded work.
+                        Vector3 segFrom = p.LastTraced;
+                        Vector3 seg = p.Org - segFrom;
+                        float segLen2 = Vector3.Dot(seg, seg);
+                        if (segLen2 > TraceMaxSegment * TraceMaxSegment)
+                            segFrom = p.Org - seg * (TraceMaxSegment / MathF.Sqrt(segLen2));
+                        TraceResult tr = TraceSvc.Trace(segFrom, Vector3.Zero, Vector3.Zero, p.Org, MoveFilter.NoMonsters, null);
                         // Honor only the requested hitmask: a SOLID-only particle ignores a liquid surface.
                         bool hitWanted = (tr.DpHitContents & hitmask) != 0 || tr.StartSolid;
                         if (tr.Fraction < 1f && !hitWanted)
@@ -657,7 +937,7 @@ public sealed class ParticleSim
                                 p.Org = tr.EndPos;
                                 // Decal projection axis (:3007-3012): the particle's velocity when
                                 // cl_decals_newsystem_bloodsmears is on (smeared marks), else the hit normal.
-                                Vector3 decaldir = CvBool(ParticleCvars.DecalsBloodSmears) && p.Vel.LengthSquared() > 1e-6f
+                                Vector3 decaldir = bloodSmears && p.Vel.LengthSquared() > 1e-6f
                                     ? Vector3.Normalize(p.Vel)
                                     : tr.PlaneNormal;
 
@@ -692,6 +972,7 @@ public sealed class ParticleSim
                                 }
                             }
                         }
+                        p.LastTraced = p.Org;   // segment checked up to here (survivor paths only — kills exited)
                     }
 
                     if (Vector3.Dot(p.Vel, p.Vel) < 0.03f)
@@ -712,20 +993,31 @@ public sealed class ParticleSim
                             break;
                         case ParticleType.Blood:
                         {
-                            int a = TraceSvc.PointContents(p.Org);
-                            if ((a & (SuperContents.Solid | SuperContents.Lava | SuperContents.NoDrop)) != 0) { Kill(ref p, i); continue; }
+                            // Budgeted (content ring): out-of-ring frames defer the kill-check a few frames —
+                            // invisible next to the alpha fade, and the same deal for the three types below.
+                            if (inContentRing && SpendContent())
+                            {
+                                int a = TraceSvc.PointContents(p.Org);
+                                if ((a & (SuperContents.Solid | SuperContents.Lava | SuperContents.NoDrop)) != 0) { Kill(ref p, i); continue; }
+                            }
                             break;
                         }
                         case ParticleType.Bubble:
                         {
-                            int a = TraceSvc.PointContents(p.Org);
-                            if ((a & (SuperContents.Water | SuperContents.Slime)) == 0) { Kill(ref p, i); continue; }
+                            if (inContentRing && SpendContent())
+                            {
+                                int a = TraceSvc.PointContents(p.Org);
+                                if ((a & (SuperContents.Water | SuperContents.Slime)) == 0) { Kill(ref p, i); continue; }
+                            }
                             break;
                         }
                         case ParticleType.Rain:
                         {
-                            int a = TraceSvc.PointContents(p.Org);
-                            if ((a & (SuperContents.Solid | SuperContents.LiquidsMask)) != 0) { Kill(ref p, i); continue; }
+                            if (inContentRing && SpendContent())
+                            {
+                                int a = TraceSvc.PointContents(p.Org);
+                                if ((a & (SuperContents.Solid | SuperContents.LiquidsMask)) != 0) { Kill(ref p, i); continue; }
+                            }
                             break;
                         }
                         case ParticleType.Snow:
@@ -737,8 +1029,11 @@ public sealed class ParticleSim
                                 p.Vel.X = p.Vel.X * 0.9f + (float)ParticleRandom.Lhrandom(Rng, -32, 32);
                                 p.Vel.Y = p.Vel.X * 0.9f + (float)ParticleRandom.Lhrandom(Rng, -32, 32);
                             }
-                            int a = TraceSvc.PointContents(p.Org);
-                            if ((a & (SuperContents.Solid | SuperContents.LiquidsMask)) != 0) { Kill(ref p, i); continue; }
+                            if (inContentRing && SpendContent())
+                            {
+                                int a = TraceSvc.PointContents(p.Org);
+                                if ((a & (SuperContents.Solid | SuperContents.LiquidsMask)) != 0) { Kill(ref p, i); continue; }
+                            }
                             break;
                         }
                         default: break;
@@ -757,7 +1052,15 @@ public sealed class ParticleSim
         // reduce high-water (3170-3172).
         while (_highWater > 0 && !_pool[_highWater - 1].Active) _highWater--;
         LiveCount = live;
+        _lastActiveCount = _activeOrdinal;   // ring wrap modulus for next frame (active slots scanned this frame)
     }
+
+    private bool _spawnParticlesOn;
+    private float _spawnGravity;
+
+    // DP's fixed particlefont cells (cl_particles.c tex_rainsplash / tex_particle).
+    private const int TexRainSplash = 32;
+    private const int TexParticle = 63;
 
     private void Kill(ref Particle p, int i)
     {
@@ -773,7 +1076,10 @@ public sealed class ParticleSim
         _highWater = 0;
         _freeParticle = 0;
         LiveCount = 0;
-        _updateTime = 0f;
+        // Atlas changes can clear a live pool while the render clock keeps running.
+        _updateTime = _currentTime;
+        _lastActiveCount = 0;   // rings fully covered again (parity state)
+        _traceCursor = _contentCursor = 0;
     }
 
     // -----------------------------------------------------------------------------------------------------

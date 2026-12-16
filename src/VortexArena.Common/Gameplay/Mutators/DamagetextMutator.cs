@@ -110,17 +110,31 @@ public sealed class DamagetextMutator : MutatorBase
         if (_onDamaged is not null) MutatorHooks.PlayerDamaged.Remove(_onDamaged);
         if (_onSpawn is not null) MutatorHooks.PlayerSpawn.Remove(_onSpawn);
         if (_onDisconnect is not null) MutatorHooks.ClientDisconnect.Remove(_onDisconnect);
-        _pending.Clear();
-        _prev = null;
+        lock (_pendingLock)
+        {
+            _pending.Clear();
+            ResetPrevLocked();
+        }
     }
 
     // The queued events for the client to draw, plus the QC same-frame accumulation state (static entity
     // net_text_prev / static float net_damagetext_prev_time). _prev points at the last queued event's index.
+    // Guarded by _pendingLock because ServerThread runs OnPlayerDamaged while the main thread drains via DrainPending.
+    private readonly object _pendingLock = new();
     private readonly List<DamageTextEvent> _pending = new();
     private float _prevTime = float.NegativeInfinity;
     private int? _prev; // index into _pending of the event to accumulate onto this frame
     private Entity? _prevAttacker, _prevTarget;
     private string _prevDeathType = "";
+
+    private void ResetPrevLocked()
+    {
+        _prev = null;
+        _prevTime = float.NegativeInfinity;
+        _prevAttacker = null;
+        _prevTarget = null;
+        _prevDeathType = "";
+    }
 
     /// <summary>
     /// Port of the per-viewer visibility gate in QC <c>write_damagetext</c> (sv_damagetext.qc:32-37): may this
@@ -141,13 +155,20 @@ public sealed class DamagetextMutator : MutatorBase
     /// </summary>
     public IReadOnlyList<DamageTextEvent> DrainPending()
     {
-        if (_pending.Count == 0) return System.Array.Empty<DamageTextEvent>();
-        var copy = _pending.ToArray();
-        _pending.Clear();
-        // The accumulation pointer is per-frame; drop it so the next frame starts a fresh group (QC keys
-        // accumulation on net_damagetext_prev_time == time).
-        _prev = null;
-        return copy;
+        lock (_pendingLock)
+        {
+            if (_pending.Count == 0)
+            {
+                ResetPrevLocked();
+                return System.Array.Empty<DamageTextEvent>();
+            }
+            var copy = _pending.ToArray();
+            _pending.Clear();
+            // The accumulation pointer is per-frame; drop it so the next frame (or a subsequent hit after a
+            // mid-tick drain) starts a fresh group without indexing an emptied list.
+            ResetPrevLocked();
+            return copy;
+        }
     }
 
     // MUTATOR_HOOKFUNCTION(damagetext, PlayerDamaged)
@@ -171,48 +192,53 @@ public sealed class DamagetextMutator : MutatorBase
             return false;
 
         float time = Api.Clock.Time;
+        bool sameTeam = attacker is not null && Teams.SameTeam(hit, attacker);
 
-        // QC same-frame accumulation: if the SAME attacker+hit+deathtype already produced an event THIS frame,
-        // add this damage onto it (shotgun pellets / multi-hit accumulate into one number).
-        bool multiple = _prevTime == time && _prev is not null
-            && ReferenceEquals(_prevAttacker, attacker) && ReferenceEquals(_prevTarget, hit)
-            && _prevDeathType == deathType;
-
-        if (multiple)
+        lock (_pendingLock)
         {
-            DamageTextEvent p = _pending[_prev!.Value];
-            health += p.Health;
-            armor += p.Armor;
-            potential += p.Potential;
+            // QC same-frame accumulation: if the SAME attacker+hit+deathtype already produced an event THIS frame,
+            // add this damage onto it (shotgun pellets / multi-hit accumulate into one number).
+            bool multiple = _prevTime == time && _prev is int prevIdx
+                && prevIdx >= 0 && prevIdx < _pending.Count
+                && ReferenceEquals(_prevAttacker, attacker) && ReferenceEquals(_prevTarget, hit)
+                && _prevDeathType == deathType;
+
+            if (multiple)
+            {
+                DamageTextEvent p = _pending[_prev!.Value];
+                health += p.Health;
+                armor += p.Armor;
+                potential += p.Potential;
+            }
+
+            int flags = 0;
+            if (sameTeam) flags |= DamageTextWire.FlagSameTeam;
+            if (health >= DamageTextWire.ShortLimit) flags |= DamageTextWire.FlagBigHealth;
+            if (armor >= DamageTextWire.ShortLimit) flags |= DamageTextWire.FlagBigArmor;
+            if (potential >= DamageTextWire.ShortLimit) flags |= DamageTextWire.FlagBigPotential;
+            if (armor == 0f) flags |= DamageTextWire.FlagNoArmor;
+            if (AlmostEqualsEps(armor + health, potential, 5f)) flags |= DamageTextWire.FlagNoPotential;
+
+            if (multiple)
+            {
+                // Update the previous event in place (QC rewrites net_text_prev's fields and returns).
+                _pending[_prev!.Value] = new DamageTextEvent(attacker!, hit, flags, deathType, health, armor, potential);
+                return false;
+            }
+
+            // First hit from this attacker since the target last respawned → force a fresh client accumulation group.
+            if (attacker is not null && hit.DentAttackers.Add(attacker))
+                flags |= DamageTextWire.FlagStopAccumulation;
+
+            var ev = new DamageTextEvent(attacker ?? hit, hit, flags, deathType, health, armor, potential);
+            _pending.Add(ev);
+
+            _prev = _pending.Count - 1;
+            _prevTime = time;
+            _prevAttacker = attacker;
+            _prevTarget = hit;
+            _prevDeathType = deathType;
         }
-
-        int flags = 0;
-        if (attacker is not null && Teams.SameTeam(hit, attacker)) flags |= DamageTextWire.FlagSameTeam;
-        if (health >= DamageTextWire.ShortLimit) flags |= DamageTextWire.FlagBigHealth;
-        if (armor >= DamageTextWire.ShortLimit) flags |= DamageTextWire.FlagBigArmor;
-        if (potential >= DamageTextWire.ShortLimit) flags |= DamageTextWire.FlagBigPotential;
-        if (armor == 0f) flags |= DamageTextWire.FlagNoArmor;
-        if (AlmostEqualsEps(armor + health, potential, 5f)) flags |= DamageTextWire.FlagNoPotential;
-
-        if (multiple)
-        {
-            // Update the previous event in place (QC rewrites net_text_prev's fields and returns).
-            _pending[_prev!.Value] = new DamageTextEvent(attacker!, hit, flags, deathType, health, armor, potential);
-            return false;
-        }
-
-        // First hit from this attacker since the target last respawned → force a fresh client accumulation group.
-        if (attacker is not null && hit.DentAttackers.Add(attacker))
-            flags |= DamageTextWire.FlagStopAccumulation;
-
-        var ev = new DamageTextEvent(attacker ?? hit, hit, flags, deathType, health, armor, potential);
-        _pending.Add(ev);
-
-        _prev = _pending.Count - 1;
-        _prevTime = time;
-        _prevAttacker = attacker;
-        _prevTarget = hit;
-        _prevDeathType = deathType;
         return false;
     }
 

@@ -54,6 +54,8 @@ public static class CsqcModelEffects
         // rebuilt when the root node changes (a model swap, detected by instance id) or a cached mesh is freed.
         public readonly List<MeshInstance3D> CachedMeshes = new();
         public ulong CachedMeshesRootId;
+        /// <summary>The model node <see cref="CachedMeshes"/> was collected under (the cache key).</summary>
+        public Node3D? CachedMeshesRoot;
 
         // (§11 R8) Last tint pushed by the per-frame appearance pass — ModelTint.ApplyAppearance skips the
         // 4×meshes SetInstanceShaderParameter interop when neither the colors nor the mesh list changed.
@@ -216,6 +218,16 @@ public static class CsqcModelEffects
     /// </summary>
     public static List<MeshInstance3D> GetCachedMeshes(State st, Node3D root) => EnsureMeshCache(st, root);
 
+    /// <summary>Force the cached mesh list to rebuild on the next query (e.g. after attaching or swapping a held
+    /// weapon under an entity's hand tag without changing the entity root or freeing a body mesh).</summary>
+    public static void InvalidateMeshCache(State st)
+    {
+        st.CachedMeshes.Clear();
+        st.CachedMeshesRoot = null;
+        st.CachedMeshesRootId = 0;
+        st.Tint.Valid = false;
+    }
+
     /// <summary>
     /// Override the per-player FORCED glowmod on a cached mesh list — the glow companion to
     /// <see cref="ModelTint.SetColormod"/>, for the Wave-3 presentation layer to tint a player's model glow by
@@ -239,8 +251,13 @@ public static class CsqcModelEffects
     /// GetChildren() marshaling, which is the whole point (3.2-2). Built once and reused otherwise.</summary>
     private static List<MeshInstance3D> EnsureMeshCache(State st, Node3D root)
     {
-        ulong id = root.GetInstanceId();
-        bool stale = st.CachedMeshesRootId != id;
+        // The root is compared by REFERENCE. It used to be compared by GetInstanceId(), a call into the engine
+        // made up to three times per entity per frame (this is reached from the effects pass, the tint pass and
+        // the transparency pass): 8% of the main thread's managed time in a sampled capture, for an answer the
+        // managed wrapper already holds - one wrapper object stands for one engine object for as long as either
+        // lives, so a different node is a different reference. The id is still recorded for the callers that
+        // key their own caches on it.
+        bool stale = !ReferenceEquals(st.CachedMeshesRoot, root);
         if (!stale)
             for (int i = 0; i < st.CachedMeshes.Count; i++)
                 if (!GodotObject.IsInstanceValid(st.CachedMeshes[i])) { stale = true; break; }
@@ -248,7 +265,8 @@ public static class CsqcModelEffects
         {
             st.CachedMeshes.Clear();
             CollectMeshes(root, st.CachedMeshes);
-            st.CachedMeshesRootId = id;
+            st.CachedMeshesRoot = root;
+            st.CachedMeshesRootId = root.GetInstanceId();
         }
         return st.CachedMeshes;
     }
@@ -303,6 +321,8 @@ public static class CsqcModelEffects
             while (st.Lights.Count <= i || !GodotObject.IsInstanceValid(st.Lights[i]))
             {
                 var l = new OmniLight3D { Name = $"csqc_fx_light{st.Lights.Count}" };
+            // (N6) Player aura lights (flames, powerups, speed trails) join the pool the budget ranks.
+            LightBudget.Register(l, LightBudget.Role.Dynamic);
                 root.AddChild(l);
                 if (st.Lights.Count <= i) st.Lights.Add(l);
                 else st.Lights[i] = l;
@@ -311,7 +331,7 @@ public static class CsqcModelEffects
             LightSpec spec = specs[i];
             // DP light colors exceed 1 (e.g. '3 3 3'); split into a unit hue + energy like EffectSystem.SpawnInfoLight.
             float maxc = Mathf.Max(1f, Mathf.Max(spec.Color.R, Mathf.Max(spec.Color.G, spec.Color.B)));
-            light.Visible = true;
+            LightBudget.SetOwnerVisible(light, true);
             light.OmniRange = Mathf.Clamp(spec.Range, 1f, 2000f);
             light.LightColor = new Color(spec.Color.R / maxc, spec.Color.G / maxc, spec.Color.B / maxc);
             light.LightEnergy = Mathf.Min(8f, maxc);
@@ -321,7 +341,7 @@ public static class CsqcModelEffects
         // Hide any pool slots not used this frame (effect bits cleared).
         for (int i = specs.Count; i < st.Lights.Count; i++)
             if (GodotObject.IsInstanceValid(st.Lights[i]))
-                st.Lights[i].Visible = false;
+                LightBudget.SetOwnerVisible(st.Lights[i], false);
     }
 
     /// <summary>Stop any jetpack loop + free the pooled lights when the model is torn down (the caller calls this on remove).</summary>
@@ -334,7 +354,10 @@ public static class CsqcModelEffects
         }
         foreach (OmniLight3D light in st.Lights)
             if (GodotObject.IsInstanceValid(light))
+            {
+                LightBudget.Unregister(light);
                 light.QueueFree();
+            }
         st.Lights.Clear();
     }
 

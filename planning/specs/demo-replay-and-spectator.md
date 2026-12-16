@@ -306,6 +306,52 @@ enum SpectatorMode { FreeFly, Follow, Director }
      a short look-ahead, picking angles that keep the subject and the action in frame and roughly collision-aware.
    - Self-contained: consumes the same data the HUD does; no new netcode.
 
+### Camera core (T77, 2026-12-16)
+
+The shared foundation every camera mode plugs into: the refactored FreeFly/Follow below, camera paths (T75,
+`cinematic-playback-scripts.md`), the action camera (T79), the legacy `.dem` renderer override (T81) and a future
+WASM mod camera API. Pure contracts are Godot-free in `src/VortexArena.Net/Camera/` (tested in
+`tests/VortexArena.Tests/CameraCoreTests.cs`); the Godot shell is `game/client/CameraDirectorHost.cs`, wired by
+`game/net/NetGame.Camera.cs`.
+
+**Poses are Quake space.** `ViewPose` = origin (map units), view angles (pitch, yaw, roll; positive pitch looks
+down, the makevectors convention), and an optional fov in the `fov` cvar's unit (horizontal at 4:3; `0` = use the
+viewer's). The axis swap to Godot happens once, in the host (`GetGodotBasis` = columns right, up, −forward, the
+FirstPersonView construction). Orientation blends as a quaternion slerp, never an Euler lerp.
+
+| Type | Role |
+|---|---|
+| `ICameraDirector` | `Name`, `IsTimePure`, `Enter(ctx, fromPose)`, `Exit()`, `Evaluate(in CameraContext) → ViewPose?` (null = no opinion, host holds), `WantsCut` (this pose is a deliberate discontinuity). |
+| `CameraContext` | `Time` (render clock — the sampler interpolates here; on a replay it follows the playhead), `Dt` (real frame delta, for interactive smoothing only), `Sampler`, `World`, `FollowedId` (host-owned "who we watch"; the live spectatee on a server, the F-cycled player in a replay), `Input`. |
+| `IEntitySampler` | `GetEntities(list)` (ascending ids; kind, team, dead) and `TrySample(id, time) → EntityPose` (origin, body angles, and `ViewAngles` only when truly known — the live spectatee today, every player once format v3 records them). False = "not here now", never "gone for good". |
+| `IWorldQuery` | World-only `TraceLine`/`TraceBox` (warpzone-aware: the result carries `ZonesCrossed` and the start→end portal transform), `PointContents`, and PVS: `HasPvs`, `LeafAt`, `ClusterAt`, `ClustersVisible`, `PointsPotentiallyVisible`. Without PVS (`.vmap`, unvised BSP) leaf/cluster read −1 and visibility reads true, so a room heuristic falls back to traces. |
+| `CameraDirectorCore` | The host's decisions, Godot-free: registry, active director, Cut vs Blend(seconds) transitions (blend = the outgoing pose frozen, cross-faded with smoothstep into the incoming director's live pose; a `WantsCut` cancels it), `SetPose` (external placement: re-enters the director from there; a cut), the shared `FollowedId`, and a `Cut` event the replay core hooks `ClearTransients()` to. |
+| `ChasePlacement` | The traced pull-back (QC `View_EventChase` box `-12 -12 -8`/`12 12 8`, StartSolid line fallback) shared with the live `ChaseCamera`; through a warpzone it lands on the far side with the view carried through the portal transform. |
+| `TraceWorldQuery`, `InterpolatedEntitySampler` | The adapters: collision world + `BspPvs` + warpzones (all providers read per call, so a map change is seen), and the client's interpolated entity table (`ClientNetEntitySource` over `ClientNet`; identical for a replay host, a live connection and a relay viewer). |
+
+**Purity.** `IsTimePure` = `Evaluate` depends only on (`ctx.Time`, sampler, world) — no `Dt`, no input, no state
+carried across frames — so it is seek-safe and deterministic under capture. This is the cinematic spec's
+`EvaluateAt(t_demo, IEntitySampler)` contract; a scripted capture must refuse a director that is not time-pure.
+FreeFly and Follow are interactive and say so.
+
+**Refactored modes.** FreeFly and Follow are now `FreeFlyDirector`/`FollowDirector`; `SpectatorCamera` is only the
+replay's input source and render target (mouse look, movement binds, F cycles `FollowedId`). Behaviour is unchanged
+except: Follow samples at the render clock (it used `LatestServerTime`, a snapshot ahead of the drawn model);
+it places the camera with the traced pull-back (warpzone-aware) instead of floating through walls; a lost target is
+held at its last spot and re-acquired (with a cut) when it returns, instead of dropping to FreeFly for good; and a
+target jump (seek, teleporter) cuts instead of gliding through the level.
+
+**Selection.** `cl_camera_director <name>` (empty = context default) and `camera_director [name|list|none]`.
+Replay default: Follow while a target is picked, else FreeFly. Live (a normal server or a relay): a director drives
+the game camera only while the local client is observing or following someone, never a playing client's own eye,
+never over `--observe` or the editor ortho view; when the director has no opinion the view goes back to
+FirstPersonView. That live path is a seam for T79, not a shipped mode.
+
+**Known gaps.** The live `ChaseCamera` (the player's own death/vehicle cam) still traces without warpzone recursion
+— routed through `ChasePlacement` byte-identically, gap documented on `ChaseCamera.LivePlainWorld`. The replay camera
+keeps the Camera3D default fov (a pose without fov does not touch it), as before; live director poses use the `fov`
+cvar. Host frame cost is the `camhost` profiler line.
+
 ---
 
 ## 9. Time-control UI + input

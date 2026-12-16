@@ -45,7 +45,7 @@ namespace VortexArena.Game.Net;
 /// (<see cref="BeginLagComp"/>/<see cref="EndLagComp"/>). Delta-compression of the snapshot is also in place
 /// (<see cref="ServerSnapshotHistory"/>).
 /// </summary>
-public sealed class ServerNet : IDisposable
+public sealed partial class ServerNet : IDisposable
 {
     private readonly NetTransport.Server _transport;
     private readonly GameWorld _world;
@@ -366,6 +366,14 @@ public sealed class ServerNet : IDisposable
         public byte[]? PendingPublicKey;   // the client's identity key, held until it signs the challenge
         public string PendingName = "";    // the requested name, applied on successful auth
         public string IdentityFingerprint = "";
+
+        /// <summary>[T80] What the client asked for in its handshake, and the join-password proof it sent with its
+        /// auth (empty = none). Judged by <see cref="EnforceJoinAccess"/> once the identity signature verifies.</summary>
+        public JoinIntent Intent;
+        public byte[] PasswordProof = System.Array.Empty<byte>();
+
+        /// <summary>[T80] Admitted as a spectator for the whole connection; counted against sv_maxspectators.</summary>
+        public bool SpectatorOnly;
 
         /// <summary>True for the host's own in-process client (see <see cref="SetLocalClient"/>).</summary>
         public bool IsLocalHost;
@@ -1164,9 +1172,8 @@ public sealed class ServerNet : IDisposable
             NetProtocol: unchecked((int)NetProtocol.BuildParity()),
             Mutators: ActiveMutatorNames(),
             SvPublic: (int)cv.GetFloat("sv_public"),
-            // No join-password cvar exists in this port yet; the identity handshake (SessionAuth) is the
-            // access story. Reported honestly as false rather than guessed from an unrelated cvar.
-            PasswordProtected: false,
+            // [T80] sv_password: the browser shows a lock and the player knows to set `password` first.
+            PasswordProtected: cv.GetString("sv_password").Length > 0,
             AvailableForControl: offerControl,
             ControlKeyFingerprint: offerControl ? fingerprint : null,
             ReportCatalog: reportCatalog,
@@ -2487,6 +2494,7 @@ public sealed class ServerNet : IDisposable
         uint clientParity = r.ReadULong();
         st.PendingName = r.ReadString();
         var publicKey = r.ReadBytes(r.ReadUShort()).ToArray(); // the client's identity public key (SPKI)
+        st.Intent = HandshakeWire.ReadIntent(ref r);           // [T80] tail: play or spectate (absent = play)
         uint serverParity = NetProtocol.BuildParity();
 
         if (clientParity != serverParity)
@@ -2505,6 +2513,7 @@ public sealed class ServerNet : IDisposable
         _scratchWriter.WriteByte((byte)NetControl.HandshakeChallenge);
         _scratchWriter.WriteUShort(st.AuthChallenge.Length);
         _scratchWriter.WriteBytes(st.AuthChallenge);
+        HandshakeWire.WriteChallengeFlags(_scratchWriter, JoinChallengeFlags()); // [T80] tail: password wanted?
         SendPacket(peerId, _scratchWriter.WrittenSpan, reliable: true);
     }
 
@@ -2514,6 +2523,8 @@ public sealed class ServerNet : IDisposable
             return;
 
         var signature = r.ReadBytes(r.ReadUShort()).ToArray();
+        if (!r.BadRead)
+            st.PasswordProof = HandshakeWire.ReadPasswordProof(ref r); // [T80] tail: join-password proof
         if (r.BadRead || !ServerChallenge.Verify(st.PendingPublicKey, st.AuthChallenge, signature))
         {
             Reject(peerId, "identity verification failed");
@@ -2521,8 +2532,11 @@ public sealed class ServerNet : IDisposable
             return;
         }
         st.IdentityFingerprint = PlayerIdentity.ComputeFingerprint(st.PendingPublicKey);
-        st.AuthChallenge = null;
         st.IsLocalHost = _localClientFingerprint is { Length: > 0 } local && local == st.IdentityFingerprint;
+        // [T80] password / allowlist / spectator slots / relay redirect (ServerNet.Access.cs).
+        if (!EnforceJoinAccess(peerId, st))
+            return;
+        st.AuthChallenge = null;
 
         // DP SV_ConnectClient's full-server check. `maxplayers` counts humans AND bots in ONE budget (host_cmd.c
         // :3070 "how many players (or bots) may be connected"), but bots are not ENet peers — so the transport's
@@ -2552,6 +2566,8 @@ public sealed class ServerNet : IDisposable
         st.Player = info.Player;
         st.NetId = NetIdFor(info.Player);
         st.Accepted = true;
+        if (st.SpectatorOnly && _world.Clients.InfoOf(info.Player) is { } spectatorInfo)
+            spectatorInfo.SpectatorOnly = true; // [T80] watch-only: JoinAllowed refuses this client
         if (_world.Services.Cvars.GetString("sv_join_notices").Length > 0)
             st.JoinNoticeAt = _world.Time + 1f;
         _byPlayer[info.Player] = st;

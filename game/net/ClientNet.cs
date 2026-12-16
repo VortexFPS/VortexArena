@@ -37,7 +37,7 @@ namespace VortexArena.Game.Net;
 /// TODO(net): a client-side interpolation delay / jitter buffer tuned to RTT (we interpolate at the latest
 /// received server time, which is correct but minimally buffered). The predict/reconcile/interpolate core is complete.
 /// </summary>
-public sealed class ClientNet : IDisposable
+public sealed partial class ClientNet : IDisposable
 {
     private NetTransport.Client _transport;
     private readonly PredictionBuffer _inputBuffer = new();
@@ -493,6 +493,7 @@ public sealed class ClientNet : IDisposable
         MapStats = default;
         MapWeaponBits = 0;
         RejectReason = null; // fresh session: clear any prior reject so a reconnect isn't born "failed"
+        RedirectAddress = null;
         MapTransitionReceivedAt = 0;
         _remotes.Clear();
         _brushColliders.Clear();
@@ -635,6 +636,7 @@ public sealed class ClientNet : IDisposable
         byte[] pub = Identity.PublicKey;
         _writer.WriteUShort(pub.Length);
         _writer.WriteBytes(pub);
+        HandshakeWire.WriteIntent(_writer, Intent); // [T80] tail: play or spectate
         _transport.SendToServer(_writer.WrittenSpan, reliable: true);
     }
 
@@ -643,11 +645,13 @@ public sealed class ClientNet : IDisposable
     {
         ReadOnlySpan<byte> challenge = r.ReadBytes(r.ReadUShort());
         if (r.BadRead) return;
+        HandshakeWire.ChallengeFlags flags = HandshakeWire.ReadChallengeFlags(ref r); // [T80] tail
         byte[] sig = Identity.Sign(challenge);
         _writer.Reset();
         _writer.WriteByte((byte)NetControl.HandshakeAuth);
         _writer.WriteUShort(sig.Length);
         _writer.WriteBytes(sig);
+        HandshakeWire.WritePasswordProof(_writer, PasswordProofFor(flags, challenge)); // [T80] tail
         _transport.SendToServer(_writer.WrittenSpan, reliable: true);
     }
 
@@ -777,6 +781,7 @@ public sealed class ClientNet : IDisposable
             case NetControl.HandshakeChallenge: HandleChallenge(ref r); break;
             case NetControl.HandshakeAccept: HandleAccept(ref r); break;
             case NetControl.HandshakeReject: HandleReject(ref r); break;
+            case NetControl.HandshakeRedirect: HandleRedirect(ref r); break;
             case NetControl.Snapshot: HandleSnapshot(ref r); break;
             // [zero-hitch 2026-08-03] cn.events/cn.sounds: the ng.poll hitch class showed 10-15ms with
             // cn.snapshot at 0.2ms and the rest UNATTRIBUTED inside the poll — the event/sound bundle

@@ -153,6 +153,14 @@ public partial class Main : Node
             int c = Array.IndexOf(args, "--connect");
             if (c >= 0 && c + 1 < args.Length)
                 shell.ConnectAddress = args[c + 1];
+            // [T80] `--password <text>` answers a passworded server (sv_password) — the `password` cvar for this
+            //   run; `--spectate` connects as a spectator only, which a relay-enabled server answers with a
+            //   redirect to its relay (planning/specs/demo-replay-and-spectator.md §18.2).
+            int pw = Array.IndexOf(args, "--password");
+            if (pw >= 0 && pw + 1 < args.Length)
+                shell.BootPassword = args[pw + 1];
+            if (Array.IndexOf(args, "--spectate") >= 0)
+                shell.BootSpectate = true;
             // Legacy compatibility mode (planning/specs/legacy-compat.md): `--legacy-connect <addr>` joins a
             //   stock Xonotic (DarkPlaces) server, host[:port], default port 26000; `--legacy-data <dir>` names
             //   the Xonotic "data" folder that supplies its game data for this run, in place of the

@@ -850,6 +850,7 @@ public sealed partial class NetGame : Node3D
         if (_client is null) return;
 
         // Immediate, specific failures — no reason to burn the whole timeout on these.
+        if (TryHandleRedirect()) return; // [T80] sent to the match's relay (NetGame.Relay.cs)
         if (_client.RejectReason is { } reject)
         {
             FailConnection(reject);
@@ -2028,6 +2029,7 @@ public sealed partial class NetGame : Node3D
         }
         _client = client;
         _client.LocalPlayerName = _playerName;
+        ConfigureJoinAccess(_client); // [T80] password + spectate intent (NetGame.Relay.cs)
         if (_sharedCvars is { } clientCvars)
             _client.ReplicatedCvarSource = clientCvars.GetString;
         // Relay server console output (clc_stringcmd replies / notices) to the in-game console via the Shell.

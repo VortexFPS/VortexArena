@@ -718,18 +718,8 @@ public sealed partial class NetGame : Node3D
                 SetupCameraAndHud();
         }
 
-        // [T65] Replay spectator camera: a free-roam view (WASD + mouse look, F = follow a player) replaces the
-        // first-person predicted eye during demo playback (UpdateCamera is gated off while this is Current).
-        if (_demoPlayback is not null)
-        {
-            _spectatorCam = new Client.SpectatorCamera
-            {
-                Name = "SpectatorCamera",
-                TargetProvider = CollectSpectatorTargets,
-            };
-            AddChild(_spectatorCam);
-            _spectatorCam.MakeCurrent();
-        }
+        // [T65/T77] Camera-director host (NetGame.Camera.cs): the replay SpectatorCamera, or the live-spectate seam.
+        SetupCameraDirector();
 
         // Dev capture: `--fx-demo [effect]` rides on the live ClientWorld to burst a named effect in front of the
         // player each frame for an effect-parity --screenshot (the survivor of GameDemo's inline dev flags; see
@@ -5576,7 +5566,7 @@ public sealed partial class NetGame : Node3D
         {
             _editorOrtho.Reapply();
         }
-        else if (_cameraReady && _spectatorCam is null)
+        else if (_cameraReady && _spectatorCam is null && !LiveDirectorDrivesCamera) // [T77] director seam
         {
             using (VortexArena.Game.Client.FrameProfiler.Scope("ng.camera"))
                 UpdateCamera(dt);

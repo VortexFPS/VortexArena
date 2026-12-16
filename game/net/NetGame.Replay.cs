@@ -34,7 +34,7 @@ public sealed partial class NetGame : Node3D
     private VortexArena.Net.Demo.DemoRecorder? _demoRecorder;   // active `record` sink on ServerNet.DemoSink
     private VortexArena.Net.Demo.DemoPlayback? _demoPlayback;   // active replay source on ServerNet.ReplaySource
     private string _replayDemoPath = "";        // non-empty → this listen server boots in replay mode
-    private Client.SpectatorCamera? _spectatorCam; // [T65] free-roam replay camera (replaces the predicted eye)
+    private Client.SpectatorCamera? _spectatorCam; // [T65] free-roam replay camera (replaces the predicted eye; T77 host-driven)
 
     /// <summary>[T63] One-shot handoff for <c>playdemo</c> across the Shell's listen-server reboot: the reboot
     /// builds a fresh NetGame (via <see cref="MapChangeRequested"/>, which only carries map/gametype/bots), so
@@ -293,21 +293,6 @@ public sealed partial class NetGame : Node3D
         return System.IO.Path.Combine(OS.GetUserDataDir(), "demos", name);
     }
 
-    /// <summary>[T65] The spectator camera's follow-target feed: every recorded player currently in the client's
-    /// decoded entity stream, at its interpolated pose (the same source the renderer draws from).</summary>
-    private System.Collections.Generic.List<Client.SpectatorCamera.FollowTarget> CollectSpectatorTargets()
-    {
-        var targets = new System.Collections.Generic.List<Client.SpectatorCamera.FollowTarget>();
-        if (_client is null)
-            return targets;
-        foreach (int id in _client.RemoteIds)
-        {
-            if (!_client.TryGetRemoteState(id, out NetEntityState s) || s.Kind != NetEntityKind.Player)
-                continue;
-            if (!_client.SampleRemote(id, _client.LatestServerTime, out NVec3 origin, out _))
-                origin = s.Origin;
-            targets.Add(new Client.SpectatorCamera.FollowTarget(id, origin));
-        }
-        return targets;
-    }
+    // [T77] The spectator camera's follow-target feed (CollectSpectatorTargets) is gone: directors read the client's
+    // entity table through ClientNetEntitySource/InterpolatedEntitySampler at the render clock (NetGame.Camera.cs).
 }

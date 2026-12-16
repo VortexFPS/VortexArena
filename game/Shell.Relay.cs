@@ -43,9 +43,9 @@ public partial class Shell
     {
         if (net != _netGame)
             return; // superseded by a newer match
-        if (!_redirectTrail.TryFollow(target, out string refusal))
+        if (_redirectTrail.OnRedirect(target, reason) is { } failure)
         {
-            HandleConnectionFailed(net, string.IsNullOrWhiteSpace(reason) ? refusal : $"{reason} {refusal}", from);
+            HandleConnectionFailed(net, failure, from);
             return;
         }
         Log.Info($"[Shell] {from} redirected to {target}: {reason}");

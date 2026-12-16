@@ -16,13 +16,17 @@ public sealed partial class NetGame
     /// </summary>
     internal Action<string, string>? OnRedirect { get; set; }
 
+    /// <summary>[T80] This session follows a server's redirect (set by Shell before the connect). It then connects
+    /// as a spectator and never offers the saved password (<see cref="RedirectTrail.JoinSettings"/>).</summary>
+    internal bool FollowingRedirect { get; set; }
+
     /// <summary>[T80] Copy the join settings onto a new client before it handshakes: the <c>password</c> cvar and
-    /// whether to connect as a spectator (<c>cl_connect_spectate</c>).</summary>
+    /// whether to connect as a spectator (<c>cl_connect_spectate</c>), or the redirect-follow settings.</summary>
     private void ConfigureJoinAccess(ClientNet client)
     {
-        if (_sharedCvars is not { } cv) return;
-        client.Password = cv.GetString("password");
-        client.Intent = cv.GetFloat("cl_connect_spectate") != 0f ? JoinIntent.Spectate : JoinIntent.Play;
+        string password = _sharedCvars?.GetString("password") ?? "";
+        bool spectate = _sharedCvars is { } cv && cv.GetFloat("cl_connect_spectate") != 0f;
+        (client.Password, client.Intent) = RedirectTrail.JoinSettings(password, spectate, FollowingRedirect);
     }
 
     /// <summary>[T80] Called from <see cref="CheckConnectionFailure"/> before the reject check. True when the server

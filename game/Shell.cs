@@ -1206,8 +1206,7 @@ public partial class Shell : Node
             Log.Warn("[Shell] connect: empty address.");
             return;
         }
-        if (!followingRedirect)
-            _redirectTrail.Start(address); // [T80] a connect the player asked for begins a fresh trail
+        _redirectTrail.BeginConnect(address, followingRedirect); // [T80] fresh trail unless following a redirect
         Log.Info($"[Shell] connecting to {address}.");
         TeardownGame();
         ShowLoadingScreen(address);
@@ -1228,10 +1227,11 @@ public partial class Shell : Node
         net.DismissLoadingScreen = DismissLoadingScreen;
         net.OnConnectionFailed = reason => HandleConnectionFailed(net, reason, address);
         net.OnRedirect = (target, reason) => HandleRedirect(net, target, reason, address); // [T80] Shell.Relay.cs
+        net.FollowingRedirect = followingRedirect; // [T80] spectate, no password (RedirectTrail.JoinSettings)
         net.OnMapReconnect = () =>
         {
             if (_netGame == net)
-                ConnectToServer(address);
+                ConnectToServer(address, followingRedirect); // [T80] a relay stays a relay connect across maps
         };
         WireConsoleToNet(net);
         _netGame = net;

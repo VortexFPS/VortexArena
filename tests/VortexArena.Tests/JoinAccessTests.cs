@@ -313,10 +313,10 @@ public class JoinAccessTests
     public void RedirectTrail_CapsTheChain()
     {
         var trail = new RedirectTrail();
-        trail.Start("a:1");
-        Assert.True(trail.TryFollow("b:1", out _));
-        Assert.True(trail.TryFollow("c:1", out _));
-        Assert.False(trail.TryFollow("d:1", out string refusal));
+        trail.Start("a:26001");
+        Assert.True(trail.TryFollow("b:26001", out _));
+        Assert.True(trail.TryFollow("c:26001", out _));
+        Assert.False(trail.TryFollow("d:26001", out string refusal));
         Assert.Contains("Too many", refusal);
     }
 
@@ -324,11 +324,11 @@ public class JoinAccessTests
     public void RedirectTrail_StartResets()
     {
         var trail = new RedirectTrail();
-        trail.Start("a:1");
-        Assert.True(trail.TryFollow("b:1", out _));
-        trail.Start("b:1"); // a new connect the player asked for
+        trail.Start("a:26001");
+        Assert.True(trail.TryFollow("b:26001", out _));
+        trail.Start("b:26001"); // a new connect the player asked for
         Assert.Equal(0, trail.Hops);
-        Assert.True(trail.TryFollow("a:1", out _));
+        Assert.True(trail.TryFollow("a:26001", out _));
     }
 
     [Fact]

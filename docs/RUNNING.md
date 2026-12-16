@@ -262,6 +262,47 @@ names the file; docs/PERF-DEBUGGING.md).
   host closes and the UDP port releases (no orphaned-port trap), and connected clients get a shutdown notice.
   Boot-failure exit codes for a supervisor: **2** = UDP port in use, **3** = `--host <map>` not found.
 
+### Private match servers and relays (T80)
+
+A duel server can keep its seats for the two players and send everyone else to a relay. Design and status:
+**planning/specs/demo-replay-and-spectator.md §18**. The join rules work now. The relay process itself
+(`--relay`, the streaming uplink) is not built yet, so `sv_relay_address` can only point at another server
+for the moment.
+
+| Cvar (server) | Default | What it does |
+|---|---|---|
+| `sv_password` | `""` | Password a client needs to join. Spectators need it too, unless `sv_relay_address` redirects them. Never sent over the wire: the client proves it with an HMAC over the session challenge. Use a long one, because a short one can be guessed offline from one captured handshake. Five wrong tries in a minute block that address for a minute. |
+| `sv_allowlist` | `""` | Player ids allowed to **play** (64-character ids, separated by spaces, commas or semicolons). A refused player is shown their own id, so they can send it to you. Spectators are not affected. |
+| `sv_allowlist_file` | `""` | A file in the user data dir (`~/XonData/…`) with more ids, one per line, `#` comments. Picked up on the next connection after you edit it. |
+| `sv_maxspectators` | `-1` | Clients that connect only to watch: `-1` no limit, `0` none at all. |
+| `sv_relay_address` | `""` | `host:port` of the match's relay. Spectators, and players who sent no password or are not on the allowlist, are redirected there. The client reconnects there automatically. |
+| `sv_relay_key` | `""` | Shared secret this server proves to its relay, at least 16 characters (uplink groundwork; nothing streams yet). |
+| `sv_relay_delay` / `sv_relay_delay_min` | `0` / `0` | Seconds the relay holds the match back from viewers, and the minimum the match allows. `0` = live. |
+| `sv_relay_chat` | `0` | `1` = relay spectators' chat reaches the players. |
+
+The server's own local client is never refused. The server browser shows a passworded server as
+password-protected. An admitted spectator stays a spectator for the whole connection (`join` is refused), and
+the normal `sv_spectate 0` spectator kick still applies to them.
+
+```bash
+# a private duel: two listed players, the password, everyone else redirected
+"$GODOT" --headless --path . --dedicated stormkeep --port 26000 \
+    --cvar sv_password 'a long passphrase here' \
+    --cvar sv_allowlist '<player id 1> <player id 2>' \
+    --cvar sv_relay_address relay.example.org:26010
+```
+
+**Client side:** set the `password` cvar in the console (`password "a long passphrase here"`, not saved to
+config), or pass `--password <text>` for one run. `cl_connect_spectate 1`, or `--spectate`, connects as a
+spectator. A relay-enabled server answers that with a redirect, which the client follows on its own, at most 2
+hops and never back to an address it already tried. Refusals ("Incorrect server password.", "This server
+needs a password…", the allowlist message with your id) appear in the connection-failed dialog.
+
+```bash
+"$GODOT" --path . --connect duel.example.org --password 'a long passphrase here'
+"$GODOT" --path . --connect duel.example.org --spectate     # → redirected to the relay
+```
+
 **Port collisions (agents, take note):** `--port <n>` (DP `-port`) binds the hosted listen server off the
 stock 26000. When 26000 is already held by ANOTHER live instance, the new host's `CreateServer` fails but
 its self-client then connects to the *squatter* and prints a plausible-looking `handshake accepted` — with

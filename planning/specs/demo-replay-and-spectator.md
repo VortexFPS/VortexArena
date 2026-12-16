@@ -824,22 +824,29 @@ depends on T76 and T78 (§18.10).
 ### 18.2 The private match server (implemented)
 
 Join access is decided once SessionAuth has verified the client's identity signature, before the full-server
-check (`ServerNet.HandleAuth` → `ServerNet.Access.cs` → `JoinAccess.Evaluate`, which is pure and unit-tested in
-`JoinAccessTests`).
+check (`ServerNet.HandleAuth` → `ServerNet.Access.cs` → `JoinGate.Judge` → `JoinAccess.Evaluate`). `JoinGate`
+owns the order (local-host bypass, password throttle, access rules, then the seat check for everyone but
+watch-only spectators); it and `JoinAccess` are pure and unit-tested in `JoinGateTests` and `JoinAccessTests`.
+`JoinPolicyCache` rebuilds the policy only when a cvar changes and re-stats `sv_allowlist_file` at most every
+2 s, so a reconnect loop costs no disk I/O or log lines on the sim thread.
 
 | Cvar | Default | Meaning |
 |---|---|---|
 | `sv_password` | `""` | Password players need. Private cvar. DarkPlaces and Xonotic have no join password (only `rcon_password`), so this takes the Quake/QW spelling. |
 | `sv_allowlist` | `""` | Player ids (64-char SessionAuth fingerprints) allowed to **play**. Space, comma or semicolon separated. |
-| `sv_allowlist_file` | `""` | A file in the user data dir with more ids, one per line, `#` comments. Re-read when it changes. |
-| `sv_maxspectators` | `-1` | Spectator-intent clients allowed at once: `-1` no limit, `0` none. |
-| `sv_relay_address` | `""` | `host:port` of the relay. Spectators are redirected there. |
+| `sv_allowlist_file` | `""` | A file in the user data dir with more ids, one per line, `#` comments. Re-read when it changes (checked every 2 s). |
+| `sv_maxspectators` | `-1` | Watch-only clients allowed at once, in a pool separate from the `maxplayers` seats: `-1` = one per seat, `N` = N, `0` = no spectators at all (see "Players must play" below). Read at start to size the transport. |
+| `sv_relay_address` | `""` | `host:port` of the relay. Spectators are redirected there. Also implies "no spectators here". |
 | `password` (client) | `""` | What a client answers with. `--password <text>` sets it for one run. Private, not saved. |
 | `cl_connect_spectate` (client) | `0` | Connect as a spectator. `--spectate` sets it for one run. |
 
-**The handshake tails** (protocol v36, `HandshakeWire`): `HandshakeRequest` gains `u8 intent` (Play/Spectate;
-absent = Play), `HandshakeChallenge` gains `u8 flags` (bit 0 = password required), `HandshakeAuth` gains a
-`u16`-prefixed password proof, and the new `HandshakeRedirect = 6` carries `string address, string reason`.
+**The handshake tails** (`HandshakeWire`; protocol version deliberately NOT bumped): `HandshakeRequest` gains
+`u8 intent` (Play/Spectate; absent = Play), `HandshakeChallenge` gains `u8 flags` (bit 0 = password required),
+`HandshakeAuth` gains a `u16`-prefixed password proof, and the new `HandshakeRedirect = 6` carries `string
+address, string reason`. Every tail is optional on read and older readers never look past the fields they know,
+so old and new builds still interoperate. The redirect is followed by a plain `HandshakeReject` naming the relay,
+which a current client never reaches (it acts on the redirect first) and an older client shows instead of
+hanging. A version bump would have changed `BuildParity` and made playdemo refuse every demo recorded before it.
 
 **The password never crosses the wire.** The proof is `HMAC-SHA256(password, "vortex-join-v1" ‖ challenge ‖
 publicKey)`. Binding the single-use challenge stops replay, and binding the key stops it being lifted onto
@@ -861,15 +868,32 @@ is a player who has not set one yet, and counting it would lock out a whole NAT.
    learns the password was wrong.
 3. **Play intent, allowlist.** If the player is not listed, redirect when a relay is set, otherwise refuse with
    the player's own id in the message so they can send it to the operator.
+4. **Players must play** on a server that takes no spectators (`JoinAccessPolicy.SpectatorsRefused`:
+   `sv_maxspectators 0` or a relay set). Without this rule "no spectators" would bind only clients honest enough
+   to announce Spectate; a client sending the default Play intent would be admitted and, since remote clients
+   are not autojoined at `sv_spectate 1`, sit as an observer of the omniscient view for the whole match. So a
+   play-intent client there is admitted only when the match has a free player slot (`FreeSlotsForStatus() > 0`),
+   else redirected (relay) or refused; once admitted it carries `ClientInfo.MustPlay`: the delayed autojoin puts
+   it into the match regardless of `sv_spectate`, and `spectate` is refused (pointing at the relay when set).
+
+**Seats versus the spectator pool.** Watch-only spectators do not count against `maxplayers`
+(`ClientManager.SeatCount` excludes them; so do `FreeSlotsForStatus` and the bot fixcount's slot ceiling). The
+transport is opened with `maxplayers + SpectatorPeerReserve(sv_maxspectators)` connections, and the cap a join
+is judged against is clamped to that reserve, so a watcher never consumes a connection a player needs.
 
 The listen host's own client always passes, so an operator is never locked out by their own password. The master
 announce's `PasswordProtected` now reports `sv_password`.
 
 **The client side.** `ClientNet` exposes `RedirectAddress`, and `NetGame.TryHandleRedirect` hands it to Shell,
 which follows it with a fresh session (new map load, new world). `RedirectTrail` is the loop guard. It starts
-fresh on every connect the player asks for, refuses an address already visited in any spelling (`localhost` =
-`127.0.0.1`, default port filled in, case folded), and caps the chain at 2 hops. A refusal goes to the normal
-connection-failed dialog with both the server's reason and the guard's.
+fresh on every connect the player asks for (`BeginConnect`; a map reconnect on the relay keeps it), refuses an
+address already visited in any spelling (`localhost` = `127.0.0.1`, default port filled in, case folded), and
+caps the chain at 2 hops. Because the client follows without asking, it also refuses targets on a system port
+(below 1024) and local-network literals (loopback, RFC 1918, CGNAT, link-local, IPv6 ULA, multicast) unless the
+server the player chose is itself local; a redirected connect always sends Spectate and no password
+(`RedirectTrail.JoinSettings`), so a hostile redirect target cannot collect a proof of the saved password; and
+the reason is cut to 512 characters. DNS is not consulted: a public name that resolves to a private address is
+not caught. A refusal goes to the normal connection-failed dialog with both the server's reason and the guard's.
 
 ### 18.3 Uplink protocol (codecs implemented, transport F2)
 

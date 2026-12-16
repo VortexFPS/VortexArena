@@ -273,16 +273,16 @@ for the moment.
 |---|---|---|
 | `sv_password` | `""` | Password a client needs to join. Spectators need it too, unless `sv_relay_address` redirects them. Never sent over the wire: the client proves it with an HMAC over the session challenge. Use a long one, because a short one can be guessed offline from one captured handshake. Five wrong tries in a minute block that address for a minute. |
 | `sv_allowlist` | `""` | Player ids allowed to **play** (64-character ids, separated by spaces, commas or semicolons). A refused player is shown their own id, so they can send it to you. Spectators are not affected. |
-| `sv_allowlist_file` | `""` | A file in the user data dir (`~/XonData/…`) with more ids, one per line, `#` comments. Picked up on the next connection after you edit it. |
-| `sv_maxspectators` | `-1` | Clients that connect only to watch: `-1` no limit, `0` none at all. |
-| `sv_relay_address` | `""` | `host:port` of the match's relay. Spectators, and players who sent no password or are not on the allowlist, are redirected there. The client reconnects there automatically. |
+| `sv_allowlist_file` | `""` | A file in the user data dir (`~/XonData/…`) with more ids, one per line, `#` comments. Checked every couple of seconds, so an edit applies within seconds. A missing file is logged once. |
+| `sv_maxspectators` | `-1` | Watch-only clients (`--spectate`). They connect through their own pool, opened **at server start** beside the `maxplayers` seats, so they never take a player's seat. `-1` = one watch-only connection per seat, `N` = up to N (read at start; raising it later cannot go past what was opened), `0` = **no spectators at all**: watch-only clients are refused, and every other client is put into the match as soon as it connects, cannot `spectate`, and is refused when the match has no free player slot. |
+| `sv_relay_address` | `""` | `host:port` of the match's relay. Spectators, players who sent no password or are not on the allowlist, and anyone who arrives when the match is full are redirected there. The client reconnects there automatically. Setting it also means "no spectators here", like `sv_maxspectators 0`. |
 | `sv_relay_key` | `""` | Shared secret this server proves to its relay, at least 16 characters (uplink groundwork; nothing streams yet). |
 | `sv_relay_delay` / `sv_relay_delay_min` | `0` / `0` | Seconds the relay holds the match back from viewers, and the minimum the match allows. `0` = live. |
 | `sv_relay_chat` | `0` | `1` = relay spectators' chat reaches the players. |
 
 The server's own local client is never refused. The server browser shows a passworded server as
-password-protected. An admitted spectator stays a spectator for the whole connection (`join` is refused), and
-the normal `sv_spectate 0` spectator kick still applies to them.
+password-protected. An admitted watch-only spectator stays one for the whole connection: `join` and +jump are
+refused with a message saying so. The normal `sv_spectate 0` spectator kick still applies to them.
 
 ```bash
 # a private duel: two listed players, the password, everyone else redirected
@@ -295,7 +295,9 @@ the normal `sv_spectate 0` spectator kick still applies to them.
 **Client side:** set the `password` cvar in the console (`password "a long passphrase here"`, not saved to
 config), or pass `--password <text>` for one run. `cl_connect_spectate 1`, or `--spectate`, connects as a
 spectator. A relay-enabled server answers that with a redirect, which the client follows on its own, at most 2
-hops and never back to an address it already tried. Refusals ("Incorrect server password.", "This server
+hops and never back to an address it already tried. A followed redirect always connects as a spectator and
+never offers your saved password. The client will not follow a redirect to a port below 1024, or from a public
+server to a local-network address (loopback, 10/8, 172.16/12, 192.168/16, link-local, CGNAT, IPv6 ULA). Refusals ("Incorrect server password.", "This server
 needs a password…", the allowlist message with your id) appear in the connection-failed dialog.
 
 ```bash

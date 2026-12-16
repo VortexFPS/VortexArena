@@ -147,8 +147,11 @@ public class RelayProtocolTests
             Assert.Equal(new RelayChat(dir, "fan", "gg wp"), chat);
         }
 
+        // An oversized line from a peer that did not truncate is refused on read...
         var big = new BitWriter();
-        new RelayChat(RelayMessageId.SpectatorChat, "fan", new string('x', RelayProtocol.MaxChatBytes + 1)).Write(big);
+        big.WriteByte((byte)RelayMessageId.SpectatorChat);
+        big.WriteString("fan");
+        big.WriteString(new string('x', RelayProtocol.MaxChatBytes + 1));
         var rb = Body(big, RelayMessageId.SpectatorChat);
         Assert.False(RelayChat.TryRead(ref rb, RelayMessageId.SpectatorChat, out _));
 
@@ -158,6 +161,59 @@ public class RelayProtocolTests
         Assert.False(RelayChat.TryRead(ref re, RelayMessageId.SpectatorChat, out _));
 
         Assert.Throws<InvalidOperationException>(() => new RelayChat(RelayMessageId.Bye, "a", "b").Write(new BitWriter()));
+    }
+
+    // ---- writers never produce what readers refuse (reviewer finding: long hostname / chat line) ----
+
+    [Fact]
+    public void Chat_Writer_TruncatesALongLine_SoTheUplinkSurvivesIt()
+    {
+        var w = new BitWriter();
+        new RelayChat(RelayMessageId.SpectatorChat, new string('n', 400), new string('x', 600)).Write(w);
+        var r = Body(w, RelayMessageId.SpectatorChat);
+        Assert.True(RelayChat.TryRead(ref r, RelayMessageId.SpectatorChat, out RelayChat? chat));
+        Assert.Equal(RelayProtocol.MaxChatBytes, chat!.Text.Length);
+        Assert.Equal(RelayProtocol.MaxNameBytes, chat.Sender.Length);
+    }
+
+    [Fact]
+    public void Hello_Writer_TruncatesALongColouredHostname()
+    {
+        string name = string.Concat(Enumerable.Repeat("^1Duel ^7Arena ", 25)); // 350 bytes
+        var w = new BitWriter();
+        new RelayHello(RelayProtocol.Version, Parity, Ns, name, new string('m', 300), "duel").Write(w);
+        var r = Body(w, RelayMessageId.Hello);
+        Assert.True(RelayHello.TryRead(ref r, out RelayHello? hello, out _));
+        Assert.StartsWith("^1Duel ^7Arena", hello!.ServerName);
+        Assert.Equal(RelayProtocol.MaxNameBytes, System.Text.Encoding.UTF8.GetByteCount(hello.ServerName));
+        Assert.Equal(RelayProtocol.MaxNameBytes, hello.Map.Length);
+    }
+
+    [Fact]
+    public void Reject_And_Bye_Writers_TruncateTheReason()
+    {
+        var w = new BitWriter();
+        new RelayReject(RelayRejectCode.NotARelayClient, new string('r', 2000)).Write(w);
+        var r = Body(w, RelayMessageId.Reject);
+        Assert.True(RelayReject.TryRead(ref r, out RelayReject? reject));
+        Assert.Equal(RelayProtocol.MaxReasonBytes, reject!.Reason.Length);
+
+        var b = new BitWriter();
+        new RelayBye(new string('b', 2000)).Write(b);
+        var rbye = Body(b, RelayMessageId.Bye);
+        Assert.True(RelayBye.TryRead(ref rbye, out RelayBye? bye));
+        Assert.Equal(RelayProtocol.MaxReasonBytes, bye!.Reason.Length);
+    }
+
+    [Fact]
+    public void Truncate_CutsOnACharacterBoundary()
+    {
+        Assert.Equal("", RelayCodec.Truncate(null, 10));
+        Assert.Equal("abc", RelayCodec.Truncate("abc", 10));
+        Assert.Equal("ab", RelayCodec.Truncate("abc", 2));
+        Assert.Equal("é", RelayCodec.Truncate("éé", 3));            // 2-byte chars: never half of one
+        Assert.Equal("a", RelayCodec.Truncate("a\U0001F600", 4));   // the emoji is 4 bytes: needs 5 in all
+        Assert.Equal("a\U0001F600", RelayCodec.Truncate("a\U0001F600b", 5)); // surrogate pair kept whole
     }
 
     [Fact]

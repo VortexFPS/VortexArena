@@ -18,9 +18,9 @@ public sealed record RelayHello(ushort Version, uint BuildParity, byte[] ServerN
         w.WriteUShort(Version);
         w.WriteULong(BuildParity);
         w.WriteBytes(ServerNonce);
-        w.WriteString(ServerName);
-        w.WriteString(Map);
-        w.WriteString(Gametype);
+        RelayCodec.WriteBounded(w, ServerName, RelayProtocol.MaxNameBytes);
+        RelayCodec.WriteBounded(w, Map, RelayProtocol.MaxNameBytes);
+        RelayCodec.WriteBounded(w, Gametype, RelayProtocol.MaxNameBytes);
     }
 
     /// <summary>Read a Hello. <paramref name="wrongMagic"/> is set when the bytes were readable but not ours, so
@@ -113,7 +113,7 @@ public sealed record RelayReject(RelayRejectCode Code, string Reason)
     {
         w.WriteByte((byte)RelayMessageId.Reject);
         w.WriteByte((byte)Code);
-        w.WriteString(Reason);
+        RelayCodec.WriteBounded(w, Reason, RelayProtocol.MaxReasonBytes);
     }
 
     public static bool TryRead(ref BitReader r, out RelayReject? reject)
@@ -180,8 +180,8 @@ public sealed record RelayChat(RelayMessageId Direction, string Sender, string T
         if (Direction is not (RelayMessageId.PlayerChat or RelayMessageId.SpectatorChat))
             throw new InvalidOperationException($"RelayChat direction must be PlayerChat or SpectatorChat, not {Direction}.");
         w.WriteByte((byte)Direction);
-        w.WriteString(Sender);
-        w.WriteString(Text);
+        RelayCodec.WriteBounded(w, Sender, RelayProtocol.MaxNameBytes);
+        RelayCodec.WriteBounded(w, Text, RelayProtocol.MaxChatBytes);
     }
 
     public static bool TryRead(ref BitReader r, RelayMessageId direction, out RelayChat? chat)
@@ -203,7 +203,7 @@ public sealed record RelayBye(string Reason)
     public void Write(BitWriter w)
     {
         w.WriteByte((byte)RelayMessageId.Bye);
-        w.WriteString(Reason);
+        RelayCodec.WriteBounded(w, Reason, RelayProtocol.MaxReasonBytes);
     }
 
     public static bool TryRead(ref BitReader r, out RelayBye? bye)
@@ -222,6 +222,31 @@ public static class RelayCodec
     /// <summary>The id byte of an uplink datagram, or <see cref="RelayMessageId.None"/> for an empty one.</summary>
     public static RelayMessageId PeekId(ReadOnlySpan<byte> packet) =>
         packet.Length == 0 ? RelayMessageId.None : (RelayMessageId)packet[0];
+
+    /// <summary>
+    /// Write <paramref name="value"/> cut to at most <paramref name="maxBytes"/> of UTF-8, on a character boundary
+    /// (never half a surrogate pair). Every writer goes through this so the sender can never produce what
+    /// <see cref="TryReadBounded"/> refuses: a 300-byte hostname with colour codes would otherwise fail the
+    /// Hello as malformed, and one long chat line would get the whole uplink dropped.
+    /// </summary>
+    public static void WriteBounded(BitWriter w, string? value, int maxBytes) => w.WriteString(Truncate(value, maxBytes));
+
+    /// <summary>The longest prefix of <paramref name="value"/> whose UTF-8 form fits in <paramref name="maxBytes"/>.</summary>
+    public static string Truncate(string? value, int maxBytes)
+    {
+        if (string.IsNullOrEmpty(value) || maxBytes <= 0) return "";
+        if (Encoding.UTF8.GetByteCount(value) <= maxBytes) return value;
+        int bytes = 0, end = 0;
+        while (end < value.Length)
+        {
+            int width = char.IsHighSurrogate(value[end]) && end + 1 < value.Length && char.IsLowSurrogate(value[end + 1]) ? 2 : 1;
+            int size = Encoding.UTF8.GetByteCount(value.AsSpan(end, width));
+            if (bytes + size > maxBytes) break;
+            bytes += size;
+            end += width;
+        }
+        return value[..end];
+    }
 
     /// <summary>Read a length-prefixed string and refuse it when its UTF-8 form exceeds <paramref name="maxBytes"/>.</summary>
     public static bool TryReadBounded(ref BitReader r, int maxBytes, out string value)

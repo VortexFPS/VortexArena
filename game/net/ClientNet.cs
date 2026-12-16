@@ -1779,10 +1779,14 @@ public sealed class ClientNet : IDisposable
 
             NetEntityState s = kv.Value;
             RemoteEntity re = GetOrCreateRemote(netId);
+            // [T76] A SpawnParity flip is a respawn: snap, even if the segment would unfold through a warpzone.
+            bool respawned = re.Interp.HasData
+                && ((re.State.Flags ^ s.Flags) & NetEntityFlags.SpawnParity) != 0;
             re.State = s;
             bool teleported = (s.Flags & NetEntityFlags.Teleported) != 0;
             var snap = new Snapshot { Time = serverTime, Origin = s.Origin, Angles = s.Angles };
-            re.Interp.Note(snap, teleported, re.LastServerTime, _entityMovement?.MapWarpzones ?? WarpzoneTrace.AmbientManager);
+            re.Interp.Note(snap, teleported, re.LastServerTime, _entityMovement?.MapWarpzones ?? WarpzoneTrace.AmbientManager,
+                respawned);
             re.LastServerTime = serverTime;
         }
 

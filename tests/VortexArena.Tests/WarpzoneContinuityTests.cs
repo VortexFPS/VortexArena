@@ -137,6 +137,26 @@ public class WarpzoneContinuityTests
     }
 
     [Fact]
+    public void RespawnThatLooksLikeAWarpTransitStillSnaps()
+    {
+        // [T76] The same death→spawn geometry as above passes the unfold test, but SpawnParity flipped: it is a
+        // respawn (e.g. folded into one update by a replay fast-forward or rewind step), so it must not glide.
+        var zones = Pair();
+        var remote = new InterpolationBuffer();
+        remote.Note(new Snapshot { Time = 1, Origin = new(5, 0, 0), Angles = new(0, 180, 0) }, false, 0);
+        remote.Note(new Snapshot { Time = 1.05f, Origin = new(500, 5, 48), Angles = new(0, 90, 0) }, true, 1, zones,
+            respawned: true);
+        Near(new(500, 5, 48), remote.Sample(1.0125f).Origin);
+        Near(new(500, 5, 48), remote.Sample(1.0375f).Origin);
+
+        // and without a zone in play a respawn snaps even when the flag was lost and the jump is short
+        var plain = new InterpolationBuffer();
+        plain.Note(new Snapshot { Time = 1, Origin = new(0, 0, 0) }, false, 0);
+        plain.Note(new Snapshot { Time = 1.05f, Origin = new(100, 0, 0) }, false, 1, respawned: true);
+        Near(new(100, 0, 0), plain.Sample(1.025f).Origin);
+    }
+
+    [Fact]
     public void SplitBodyUsesComplementaryPlanesAndStopsAtTheRim()
     {
         var zones = Pair();

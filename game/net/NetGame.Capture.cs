@@ -142,9 +142,12 @@ public sealed partial class NetGame : Node3D
             case CaptureViewKind.Script:
             {
                 var request = new CaptureScriptRequest(view.Argument, _demoPlayback,
-                    host.Sampler ?? (IEntitySampler)EmptyEntitySampler.Instance);
+                    host.Sampler ?? (IEntitySampler)EmptyEntitySampler.Instance, _replayDemoPath);
                 if (!CaptureCameraSeam.TryBindScript(request, out CaptureScriptBinding binding, out error))
                     return false;
+                // [T75] A script's Director shots hand their time to this host's time-pure directors.
+                if (binding.Director is VortexArena.Net.Cinematic.ScriptedDirector scripted)
+                    scripted.UseDirectorsOf(host.Core);
                 host.Core.Register(binding.Director);
                 if (binding.Sampler is not null)
                     host.Sampler = binding.Sampler;

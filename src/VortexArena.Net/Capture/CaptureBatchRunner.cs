@@ -110,7 +110,15 @@ public sealed class CaptureBatchRunner
         if (s.View.Kind == CaptureViewKind.Script && CaptureCameraSeam.ScriptDirectorFactory is null)
             return (false, CaptureCameraSeam.ScriptsUnavailable);
         IReadOnlyList<CaptureMarker> markers = job.Bookmark is null ? Array.Empty<CaptureMarker>() : _host.LoadMarkers(job.Demo);
-        if (!CaptureWindow.Resolve(job.Range, job.Bookmark, duration, markers, s.BookmarkPre, s.BookmarkPost,
+        // [T75] A script with no range or bookmark renders the script, not the whole demo (video-capture.md §11.4).
+        CaptureTimeRange? range = job.Range;
+        if (range is null && job.Bookmark is null && s.View.Kind == CaptureViewKind.Script
+            && CaptureCameraSeam.ScriptSpanResolver?.Invoke(s.View.Argument) is { } span)
+        {
+            range = span;
+            _log($"{tag} the script covers {span.Start:0.###}-{span.End:0.###}s; capturing that");
+        }
+        if (!CaptureWindow.Resolve(range, job.Bookmark, duration, markers, s.BookmarkPre, s.BookmarkPost,
                 out CaptureTimeRange window, out string? windowError))
         {
             if (job.Bookmark is not null && markers.Count == 0)

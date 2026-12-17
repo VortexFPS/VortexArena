@@ -213,8 +213,9 @@ public interface ICameraDirector
     ViewPose? Evaluate(in CameraContext ctx);
 
     /// <summary>Set by the last <see cref="Evaluate"/>: the pose it returned is discontinuous on purpose (a new
-    /// shot, a re-acquired target, a teleport). The host drops any blend in progress and raises its Cut event,
-    /// which the replay core uses to clear transient effects.</summary>
+    /// shot, a target re-acquired after its grace, a teleport). The host drops any blend in progress and raises
+    /// its <see cref="CameraDirectorCore.Cut"/> event — a PRESENTATION signal only (see the boundary note on that
+    /// event): a camera cut never clears replay transients.</summary>
     bool WantsCut { get; }
 
     /// <summary>
@@ -226,6 +227,16 @@ public interface ICameraDirector
     /// (<see cref="CameraDirectorCore.DetachedFromEye"/>).
     /// </summary>
     bool IsFirstPerson { get; }
+
+    /// <summary>
+    /// The REPLAY TIMELINE jumped (a seek, a backward step — demo-replay spec §7; raised by the replay core through
+    /// <see cref="CameraDirectorCore.NotifyTimelineDiscontinuity"/>). The world the sampler reports is no longer a
+    /// continuation of the last frame, so a director that carries state across frames must not smooth or grace
+    /// across it: Follow cuts on its next sample instead of gliding or treating the gap as a packet drop.
+    /// Time-pure directors have nothing to reset and implement it as a no-op. This is the INBOUND half of the
+    /// replay/camera boundary; the outbound half (a camera cut) never reaches the replay core.
+    /// </summary>
+    void OnTimelineDiscontinuity();
 }
 
 /// <summary>[T77] A sampler with no entities — what a host uses before a client exists, and a test default.</summary>

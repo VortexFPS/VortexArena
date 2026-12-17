@@ -92,7 +92,7 @@ Legend: **D** = designed in a doc only; **I** = implemented in code; **T** = imp
 - **WT-A `replay-core`** (blocks everything else; owns request 4)
   - Force replay single-threaded, or run `Advance` and the event drain on the sim thread.
   - Remap `SourceNetId` and other entity references in events, by decoding them through a minimal `DemoEventIndex`.
-  - Add the `ClearTransients()` seam (ClientWorld, EffectSystem, decals, gibs, casings, sound pool, HUD feeds), and hook a camera cut to it.
+  - Add the `ClearTransients()` seam (ClientWorld, EffectSystem, decals, gibs, casings, sound pool, HUD feeds), driven by replay timeline discontinuities ONLY. *(Amended 2026-12-16: a camera cut must never call it — the signal is one-way, replay discontinuity → `CameraDirectorHost.TimelineDiscontinuity()`; see spec §8 "Replay/camera boundary".)*
   - Stamp Teleported when multiple ticks are folded, and on spawn/despawn diffs during rewind.
   - Rebase server-time fields.
   - Add a fixed-step playhead option (double or tick-integer) and drive client visual time from the playhead.

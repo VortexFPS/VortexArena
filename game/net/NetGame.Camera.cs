@@ -85,7 +85,11 @@ public sealed partial class NetGame : Node3D
             DesiredDirector = DesiredCameraDirector,
         };
         host.Core.Register(new FreeFlyDirector());
-        host.Core.Register(new FollowDirector());
+        host.Core.Register(new FollowDirector
+        {
+            ReacquireGrace = () => CvarOr(ClientViewCvars, "cl_camera_follow_grace",
+                FollowDirector.DefaultReacquireGraceSeconds),
+        });
 
         if (_demoPlayback is not null)
         {
@@ -184,10 +188,20 @@ public sealed partial class NetGame : Node3D
     {
         const string help = "camera director driving the view: empty = default (replay: freefly/follow with F; "
                             + "live: the normal camera); see camera_director list. Live, only while spectating";
+        const string graceHelp = "seconds a followed player may vanish (PVS edge, packet gap) and still be "
+                                 + "re-attached with a glide instead of a camera cut; 0 = always cut";
+        string graceDefault = FollowDirector.DefaultReacquireGraceSeconds.ToString(
+            System.Globalization.CultureInfo.InvariantCulture);
         if (ClientViewCvars is VortexArena.Engine.Simulation.CvarService cs)
+        {
             cs.Register("cl_camera_director", "", CvarFlags.None, help);
+            cs.Register("cl_camera_follow_grace", graceDefault, CvarFlags.None, graceHelp);
+        }
         else
+        {
             ClientViewCvars.Register("cl_camera_director", "");
+            ClientViewCvars.Register("cl_camera_follow_grace", graceDefault);
+        }
 
         if (Menu.MenuState.Interp is not { } interp)
             return;

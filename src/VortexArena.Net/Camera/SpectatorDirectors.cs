@@ -13,9 +13,12 @@
 //      aware through the IWorldQuery, instead of floating through walls.
 //   3. A follow target that disappears (seek to before its spawn, PVS cull, death gib) is HELD, not dropped: the
 //      camera waits at the last known spot and re-acquires the same id when it returns. The old code fell back
-//      to free fly permanently, so a backward seek silently lost the player you were watching.
-//   4. A target that jumps (a seek, a teleporter, a respawn, the re-acquire above) is a cut, not a glide — the
-//      old glide dragged the camera through the level for a quarter second after every seek (bug list #8).
+//      to free fly permanently, so a backward seek silently lost the player you were watching. A SHORT gap (a
+//      frame or two at a PVS edge, a lost packet) is not a cut: within FollowDirector.ReacquireGrace
+//      (cl_camera_follow_grace, 0.5 s) the same id re-attaches with the ordinary damped glide; only a gap past
+//      the grace, a timeline discontinuity (OnTimelineDiscontinuity) or a far jump re-acquires with a cut.
+//   4. A target that jumps (a seek, a teleporter, a respawn, the late re-acquire above) is a cut, not a glide —
+//      the old glide dragged the camera through the level for a quarter second after every seek (bug list #8).
 //
 // Both are interactive (they integrate input and carry smoothing state), so IsTimePure is false; a scripted
 // capture uses a time-pure director instead (cinematic spec §6).
@@ -71,6 +74,9 @@ public sealed class FreeFlyDirector : ICameraDirector
     public bool IsTimePure => false;
     public bool WantsCut => false;
     public bool IsFirstPerson => false;
+
+    /// <summary>The viewer flies where they like; a timeline jump moves the world, not this camera.</summary>
+    public void OnTimelineDiscontinuity() { }
 
     public void Enter(in CameraContext ctx, ViewPose? from)
     {
@@ -145,12 +151,27 @@ public sealed class FollowDirector : ICameraDirector
     public float TeleportDistance { get; set; } = 256f;
     public float TeleportSpeed { get; set; } = 3000f;
 
+    /// <summary>The <c>cl_camera_follow_grace</c> default, seconds.</summary>
+    public const float DefaultReacquireGraceSeconds = 0.5f;
+
+    /// <summary>
+    /// How long (seconds of real frame time) a lost target may stay away and still re-attach WITHOUT a cut — a
+    /// player blinking out for a frame or two at a PVS edge or across a packet gap. Within it the camera holds
+    /// the last pose and, when the same id returns, glides back onto it with the ordinary damping (still subject
+    /// to the teleport test, its allowance widened by the gap). Past it the return is a cut, as is any return
+    /// after <see cref="OnTimelineDiscontinuity"/>. Read every frame (the game wires <c>cl_camera_follow_grace</c>);
+    /// negative or NaN reads as 0 (every re-acquire cuts).
+    /// </summary>
+    public Func<float> ReacquireGrace { get; set; } = static () => DefaultReacquireGraceSeconds;
+
     private SpectatorLook _look;
     private int _targetId;
     private bool _hasPivot;
     private Vector3 _pivot;          // last known eye of the target (held while it is lost)
     private Vector3 _smoothedGoal;   // the damped, UNTRACED chase goal
     private bool _wantsCut;
+    private float _lostFor;          // real seconds the current target has been without a sample
+    private bool _timelineJumped;    // a replay seek since the last sample: the next sample cuts
 
     public string Name => DirectorName;
     public bool IsTimePure => false;
@@ -159,8 +180,15 @@ public sealed class FollowDirector : ICameraDirector
     /// <summary>A chase camera: it looks at the target from behind, never through its eye.</summary>
     public bool IsFirstPerson => false;
 
+    /// <summary>A replay seek moved the world: the next sample of the target is a cut, whatever the grace says —
+    /// a target that vanished because of the seek did not blink out at a PVS edge.</summary>
+    public void OnTimelineDiscontinuity() => _timelineJumped = true;
+
     /// <summary>True while the followed id has no sample (held at its last known spot, waiting for it to return).</summary>
     public bool TargetLost { get; private set; }
+
+    /// <summary>Real seconds the target has been lost (0 while it is seen).</summary>
+    public float LostSeconds => TargetLost ? _lostFor : 0f;
 
     /// <summary>The id this director is currently tracking (0 = none).</summary>
     public int TargetId => _targetId;
@@ -173,6 +201,8 @@ public sealed class FollowDirector : ICameraDirector
         _targetId = 0;
         _hasPivot = false;
         TargetLost = false;
+        _lostFor = 0f;
+        _timelineJumped = false;
     }
 
     public void Exit() { }
@@ -195,10 +225,13 @@ public sealed class FollowDirector : ICameraDirector
         bool newTarget = id != _targetId;
         if (newTarget)
         {
-            // A different player: snap onto them (the host blends a target switch it initiated).
+            // A different player: snap onto them. Not a WantsCut on purpose — FollowedId only changes through the
+            // host (F in a replay, the server's spectatee live), and the host presents that change as its own
+            // blend from the frozen pose; a WantsCut here would cancel that glide.
             _targetId = id;
             _hasPivot = false;
             TargetLost = false;
+            _lostFor = 0f;
         }
 
         Vector3 angles = _look.Angles;
@@ -209,22 +242,26 @@ public sealed class FollowDirector : ICameraDirector
         if (ctx.Sampler.TrySample(id, ctx.Time, out EntityPose pose))
         {
             Vector3 eye = pose.Origin + new Vector3(0f, 0f, EyeHeight);
-            if (TargetLost)
+            if (_hasPivot)
             {
-                // Re-acquired after an absence: it is almost certainly somewhere else now — cut to it.
-                snap = true;
-                _wantsCut = true;
-                TargetLost = false;
-            }
-            else if (_hasPivot)
-            {
-                float limit = TeleportDistance + TeleportSpeed * dt;
-                if (Vector3.DistanceSquared(eye, _pivot) > limit * limit)
+                // How long the target was away (this frame included) — 0 + dt when it never left.
+                float gap = (TargetLost ? _lostFor : 0f) + dt;
+                float grace = ReacquireGrace();
+                bool lateReturn = TargetLost && !(gap <= grace); // NaN grace → late
+                float limit = TeleportDistance + TeleportSpeed * gap;
+                bool jumped = Vector3.DistanceSquared(eye, _pivot) > limit * limit;
+                if (_timelineJumped || lateReturn || jumped)
                 {
+                    // A seek, an absence past the grace (it is almost certainly somewhere else now), or a jump
+                    // (teleporter, respawn): cut straight to it. A return within the grace and within reach
+                    // re-attaches with the glide below instead — a PVS-edge blink must not cut.
                     snap = true;
                     _wantsCut = true;
                 }
             }
+            _timelineJumped = false;
+            TargetLost = false;
+            _lostFor = 0f;
             _pivot = eye;
             _hasPivot = true;
         }
@@ -232,7 +269,9 @@ public sealed class FollowDirector : ICameraDirector
         {
             if (!_hasPivot)
                 return null; // never seen: nothing to look at yet; the host holds the current pose
-            TargetLost = true;   // hold at the last known eye and keep orbiting with the mouse
+            // Hold at the last known eye and keep orbiting with the mouse; count the absence toward the grace.
+            _lostFor = TargetLost ? _lostFor + dt : dt;
+            TargetLost = true;
         }
 
         Vector3 desired = _pivot - forward * ChaseDistance + new Vector3(0f, 0f, ChaseHeight);

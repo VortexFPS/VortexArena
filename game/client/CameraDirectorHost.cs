@@ -95,6 +95,14 @@ public sealed partial class CameraDirectorHost : Node
     /// first-person eye attachments (viewmodel, reticle, hidden body) on while this holds.</summary>
     public bool PresentingFirstPerson => DrivingCamera && Core.PresentingFirstPerson;
 
+    /// <summary>
+    /// [T76/T77 boundary] The replay timeline jumped (seek / backward step). Called by the replay core's
+    /// discontinuity handler after it has cleared its own transients; forwards to the active director so it does
+    /// not glide or grace across the jump. One-way: nothing here calls back into replay state, and the camera's own
+    /// <see cref="CameraDirectorCore.Cut"/> never triggers ClearTransients.
+    /// </summary>
+    public void TimelineDiscontinuity() => Core.NotifyTimelineDiscontinuity();
+
     /// <summary>Unknown names already reported, so a typo in the cvar warns once instead of every frame.</summary>
     private string? _warnedUnknown;
 

@@ -210,6 +210,8 @@ internal sealed class FakeDirector : ICameraDirector
     public bool IsTimePure => true;
     public bool WantsCut { get; set; }
     public bool IsFirstPerson { get; set; }
+    public int TimelineDiscontinuities;
+    public void OnTimelineDiscontinuity() => TimelineDiscontinuities++;
     public ViewPose? Next;
     public ViewPose? EnteredFrom;
     public int Enters, Exits, Evaluations;
@@ -579,6 +581,29 @@ public class CameraDirectorCoreTests
     }
 
     [Fact]
+    public void TimelineDiscontinuity_Forwards_To_The_Active_Director_Only_And_Does_Not_Cut_By_Itself()
+    {
+        var core = new CameraDirectorCore();
+        var a = new FakeDirector("a") { Next = At(1f) };
+        var b = new FakeDirector("b") { Next = At(2f) };
+        core.Register(a);
+        core.Register(b);
+        core.NotifyTimelineDiscontinuity(); // idle: nothing to tell, nothing breaks
+        Assert.Equal(0, a.TimelineDiscontinuities);
+
+        core.Activate("a", CameraTransition.Cut, Ctx());
+        core.Update(Ctx());
+        int cuts = 0;
+        core.Cut += () => cuts++;
+        core.NotifyTimelineDiscontinuity();
+        Assert.Equal(1, a.TimelineDiscontinuities);
+        Assert.Equal(0, b.TimelineDiscontinuities);
+        core.Update(Ctx());
+        Assert.Equal(0, cuts); // the director decides whether the jump is a cut; the notification alone is not
+        Assert.False(core.CutThisFrame);
+    }
+
+    [Fact]
     public void PresentingFirstPerson_Follows_The_Director_Declaration_Not_An_Assumption()
     {
         var core = new CameraDirectorCore();
@@ -626,6 +651,38 @@ public class CameraDirectorCoreTests
     {
         Assert.False(new FreeFlyDirector().IsFirstPerson);
         Assert.False(new FollowDirector().IsFirstPerson);
+    }
+
+    /// <summary>
+    /// The T76/T77 boundary: a camera cut is a presentation signal and must never trigger the replay core's
+    /// ClearTransients (which belongs to timeline discontinuities only). No source file may both subscribe to a
+    /// camera <c>Cut</c> event and call ClearTransients — a handler that did would erase live effects every time the
+    /// viewer switched seats.
+    /// </summary>
+    [Fact]
+    public void Camera_Cut_Is_Never_Wired_To_Replay_ClearTransients()
+    {
+        Assert.NotEqual(TestPaths.Unresolved, TestPaths.RepoRoot);
+        var cutSubscription = new System.Text.RegularExpressions.Regex(@"\.Cut\s*\+=");
+        var offenders = new List<string>();
+        int scanned = 0;
+        foreach (string dir in new[] { "game", "src" })
+        {
+            foreach (string file in System.IO.Directory.EnumerateFiles(System.IO.Path.Combine(TestPaths.RepoRoot, dir),
+                         "*.cs", System.IO.SearchOption.AllDirectories))
+            {
+                scanned++;
+                string code = CameraSourceScan.StripLineComments(System.IO.File.ReadAllText(file));
+                if (cutSubscription.IsMatch(code) && code.Contains("ClearTransients", StringComparison.Ordinal))
+                    offenders.Add(System.IO.Path.GetRelativePath(TestPaths.RepoRoot, file));
+            }
+        }
+        Assert.True(scanned > 100, $"scanned only {scanned} files: wrong root?");
+        Assert.True(offenders.Count == 0, "camera Cut subscribed next to ClearTransients in: " + string.Join(", ", offenders));
+        // And the camera core itself never reaches for replay state.
+        foreach (string file in System.IO.Directory.EnumerateFiles(
+                     System.IO.Path.Combine(TestPaths.RepoRoot, "src", "VortexArena.Net", "Camera"), "*.cs"))
+            Assert.DoesNotContain("ClearTransients(", CameraSourceScan.StripLineComments(System.IO.File.ReadAllText(file)));
     }
 
     [Fact]
@@ -795,6 +852,155 @@ public class SpectatorDirectorTests
         ViewPose idle = f2.Evaluate(Ctx(s, new FakeWorld(), 0, 0.1f, 0,
             new CameraInput(0f, 0f, 1f, 0f, 0f, true, false)))!.Value;
         Assert.Equal(150f, idle.Origin.X, 1);
+    }
+
+    /// <summary>Follow a target at <paramref name="pos"/>() and take one settled frame.</summary>
+    private static (FollowDirector F, FakeWorld W) Settled(FakeSampler s, float grace = 0.5f)
+    {
+        var w = new FakeWorld();
+        var f = new FollowDirector { ReacquireGrace = () => grace };
+        f.Enter(Ctx(s, w, 0, 0f, 5), new ViewPose(Vector3.Zero, Vector3.Zero));
+        f.Evaluate(Ctx(s, w, 0, 0.016f, 5));
+        return (f, w);
+    }
+
+    [Fact]
+    public void Follow_Short_Gap_Within_Grace_Holds_Then_ReAttaches_With_A_Glide_Not_A_Cut()
+    {
+        var s = new FakeSampler();
+        Vector3 pos = Vector3.Zero;
+        s.Players[5] = _ => pos;
+        var (f, w) = Settled(s);
+        ViewPose before = f.Evaluate(Ctx(s, w, 0.016, 0.016f, 5))!.Value;
+
+        // Two frames at a PVS edge / packet gap: held at the last pose.
+        s.Players.Remove(5);
+        ViewPose held1 = f.Evaluate(Ctx(s, w, 0.032, 0.016f, 5))!.Value;
+        ViewPose held2 = f.Evaluate(Ctx(s, w, 0.048, 0.016f, 5))!.Value;
+        Assert.True(f.TargetLost);
+        Assert.False(f.WantsCut);
+        CamAssert.Near(before.Origin, held1.Origin, 0.01f);
+        CamAssert.Near(before.Origin, held2.Origin, 0.01f);
+        Assert.Equal(0.032f, f.LostSeconds, 4);
+
+        // Back, having run on 40 qu: re-attached, gliding (trails the new spot), no cut.
+        pos = new Vector3(40f, 0f, 0f);
+        s.Players[5] = _ => pos;
+        ViewPose back = f.Evaluate(Ctx(s, w, 0.064, 0.016f, 5))!.Value;
+        Assert.False(f.TargetLost);
+        Assert.False(f.WantsCut);
+        Assert.Equal(0f, f.LostSeconds);
+        Assert.True(back.Origin.X > before.Origin.X && back.Origin.X < 40f - 160f,
+            $"glides from the held spot toward the new one: {back.Origin.X}");
+    }
+
+    [Fact]
+    public void Follow_Gap_Past_The_Grace_ReAcquires_With_A_Cut_Even_Nearby()
+    {
+        var s = new FakeSampler();
+        s.Players[5] = _ => Vector3.Zero;
+        var (f, w) = Settled(s, grace: 0.5f);
+        s.Players.Remove(5);
+        for (int i = 0; i < 40; i++) // 0.64 s away
+            f.Evaluate(Ctx(s, w, 0.016 * i, 0.016f, 5));
+        Assert.True(f.LostSeconds > 0.5f);
+        s.Players[5] = _ => new Vector3(30f, 0f, 0f); // close by, well inside the teleport allowance
+        ViewPose back = f.Evaluate(Ctx(s, w, 1, 0.016f, 5))!.Value;
+        Assert.True(f.WantsCut);
+        CamAssert.Near(new Vector3(30f - 160f, 0f, Eye + 24f), back.Origin);
+    }
+
+    [Theory]
+    [InlineData(0f)]
+    [InlineData(-1f)]
+    [InlineData(float.NaN)]
+    public void Follow_Zero_Or_Invalid_Grace_Cuts_Every_ReAcquire(float grace)
+    {
+        var s = new FakeSampler();
+        s.Players[5] = _ => Vector3.Zero;
+        var (f, w) = Settled(s, grace);
+        s.Players.Remove(5);
+        f.Evaluate(Ctx(s, w, 0.016, 0.016f, 5));
+        s.Players[5] = _ => Vector3.Zero;
+        f.Evaluate(Ctx(s, w, 0.032, 0.016f, 5));
+        Assert.True(f.WantsCut);
+    }
+
+    [Fact]
+    public void Follow_Within_Grace_A_Far_Return_Still_Cuts_With_The_Allowance_Widened_By_The_Gap()
+    {
+        var s = new FakeSampler();
+        Vector3 pos = Vector3.Zero;
+        s.Players[5] = _ => pos;
+        var (f, w) = Settled(s, grace: 0.5f);
+        s.Players.Remove(5);
+        for (int i = 0; i < 5; i++) // 0.08 s lost; + the return frame = 0.096 s → allowance 256 + 288 = 544 qu
+            f.Evaluate(Ctx(s, w, 0.016 * i, 0.016f, 5));
+        pos = new Vector3(500f, 0f, 0f);
+        s.Players[5] = _ => pos;
+        f.Evaluate(Ctx(s, w, 0.1, 0.016f, 5));
+        Assert.False(f.WantsCut); // a fast mover over a short gap: within reach, glide
+
+        s.Players.Remove(5);
+        for (int i = 0; i < 5; i++)
+            f.Evaluate(Ctx(s, w, 0.2 + 0.016 * i, 0.016f, 5));
+        pos = new Vector3(1500f, 0f, 0f); // a teleporter used during the gap
+        s.Players[5] = _ => pos;
+        f.Evaluate(Ctx(s, w, 0.3, 0.016f, 5));
+        Assert.True(f.WantsCut);
+    }
+
+    [Fact]
+    public void Follow_Timeline_Discontinuity_Cuts_On_The_Next_Sample_Grace_Or_Not()
+    {
+        var s = new FakeSampler();
+        s.Players[5] = _ => Vector3.Zero;
+        var (f, w) = Settled(s);
+
+        // Seen straight through the seek (no gap at all, barely moved): still a cut — the seek is not continuity.
+        f.OnTimelineDiscontinuity();
+        s.Players[5] = _ => new Vector3(10f, 0f, 0f);
+        f.Evaluate(Ctx(s, w, 5, 0.016f, 5));
+        Assert.True(f.WantsCut);
+        f.Evaluate(Ctx(s, w, 5.016, 0.016f, 5));
+        Assert.False(f.WantsCut); // consumed
+
+        // Lost because of the seek, back within the grace: a cut, not a grace re-attach.
+        f.OnTimelineDiscontinuity();
+        s.Players.Remove(5);
+        f.Evaluate(Ctx(s, w, 2, 0.016f, 5));
+        Assert.False(f.WantsCut);
+        s.Players[5] = _ => new Vector3(10f, 0f, 0f);
+        f.Evaluate(Ctx(s, w, 2.016, 0.016f, 5));
+        Assert.True(f.WantsCut);
+    }
+
+    [Fact]
+    public void Follow_Different_Target_Snaps_Without_WantsCut_So_The_Host_Blend_Presents_It()
+    {
+        var s = new FakeSampler();
+        s.Players[5] = _ => Vector3.Zero;
+        s.Players[7] = _ => new Vector3(2000f, 0f, 0f);
+        var (f, w) = Settled(s);
+        ViewPose p = f.Evaluate(Ctx(s, w, 0.016, 0.016f, 7))!.Value;
+        Assert.Equal(7, f.TargetId);
+        Assert.False(f.WantsCut);
+        CamAssert.Near(new Vector3(2000f - 160f, 0f, Eye + 24f), p.Origin); // snapped: the host owns the glide
+
+        // Through the core: F (SetFollowTarget → StartBlend) glides there instead of jumping.
+        var core = new CameraDirectorCore();
+        var follow = new FollowDirector();
+        core.Register(follow);
+        core.FollowedId = 5;
+        CameraContext C(double t) => new(t, 0.1f, s, w, core.FollowedId);
+        core.Activate(FollowDirector.DirectorName, CameraTransition.Cut, C(0));
+        ViewPose start = core.Update(C(0))!.Value;
+        core.FollowedId = 7;
+        core.StartBlend(0.3f);
+        ViewPose mid = core.Update(C(0.1))!.Value;
+        Assert.True(core.Blending);
+        Assert.False(core.CutThisFrame);
+        Assert.True(mid.Origin.X > start.Origin.X && mid.Origin.X < 2000f - 160f);
     }
 
     [Fact]

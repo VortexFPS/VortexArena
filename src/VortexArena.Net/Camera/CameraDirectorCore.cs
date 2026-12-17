@@ -59,9 +59,30 @@ public sealed class CameraDirectorCore
     /// WantsCut, or an explicit <see cref="SetPose"/>).</summary>
     public bool CutThisFrame { get; private set; }
 
-    /// <summary>Raised once per cut, after the cut pose is decided. The replay core hooks transient clearing and
-    /// interpolation resets here (a cut must not drag motion blur or a decal trail across the screen).</summary>
+    /// <summary>
+    /// Raised once per cut, after the cut pose is decided. PRESENTATION ONLY: it is for things that smooth the
+    /// picture across frames (a motion-blur history, an auto-exposure or camera-shake state, a HUD crossfade) and
+    /// must restart when the viewpoint jumps.
+    /// <para><b>Boundary (T76/T77).</b> A camera cut must never trigger the replay core's <c>ClearTransients()</c>.
+    /// Particles, decals, sounds and the kill feed belong to the replay TIMELINE: they are cleared only on a
+    /// timeline discontinuity (a seek or backward step, demo-replay spec §7), which the replay core detects from
+    /// its own playhead. A camera cut happens with the timeline running straight on — a director switch, a follow
+    /// target re-acquired after its grace, a teleporting subject, F cycling players — and wiping effects there
+    /// would erase a rocket mid-flight because the viewer changed seats. The signal flows ONE way: the replay core
+    /// tells the camera about a discontinuity (<see cref="NotifyTimelineDiscontinuity"/>), which may produce a cut
+    /// here; nothing subscribed to this event may call back into replay state.
+    /// <c>CameraCoreTests.Camera_Cut_Is_Never_Wired_To_Replay_ClearTransients</c> guards the wiring.</para>
+    /// </summary>
     public event Action? Cut;
+
+    /// <summary>
+    /// The replay timeline jumped (seek / backward step): forward it to the active director
+    /// (<see cref="ICameraDirector.OnTimelineDiscontinuity"/>) so it does not smooth or grace across the jump. The
+    /// replay core calls this from its discontinuity handler AFTER its own <c>ClearTransients()</c>; this method
+    /// never calls back into replay state. Does not itself cut: the director decides on its next evaluation (Follow
+    /// cuts onto the target's new spot; free fly stays where the viewer put it).
+    /// </summary>
+    public void NotifyTimelineDiscontinuity() => _active?.OnTimelineDiscontinuity();
 
     /// <summary>
     /// True when the last <see cref="Update"/> presented a pose that sits at the followed entity's eye: the active

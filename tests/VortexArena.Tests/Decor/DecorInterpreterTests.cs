@@ -1023,6 +1023,148 @@ public sealed class DecorInterpreterTests
     }
 
     [Fact]
+    public void CollapsedControlNetStillSkinsTriangularFloor()
+    {
+        var doc = new VmapDocument();
+        AddRoomShell(doc, default, new(320, 320, 192));
+        doc.Entities.Add(MakePointEntity(1, "info_player_deathmatch", new(160, 160, 96)));
+        var patch = new VmapPatch { Id = 84, Material = "textures/test/stone", Width = 3, Height = 3 };
+        for (int y = 0; y < 3; y++)
+        for (int x = 0; x < 3; x++)
+        {
+            patch.Controls.Add(new(x == 0 ? 144 : 80, x == 2 && y == 2 ? 80 : 144, 16));
+            patch.ControlUvs.Add(new(x*.5f, y*.5f));
+        }
+        doc.Patches.Add(patch);
+        var map = MapInterpreter.Interpret(doc);
+        var run = Assert.Single(map.Surfaces, r => r.IsPatch);
+        Assert.Equal(SurfaceClass.Floor, run.Class);
+        // Integrate 4 * 64² * (1-u) * u² * v over the unit square.
+        Assert.Equal(4096f / 6, run.Area, 2);
+        doc.Decor.Recipe.KeepCustomTextures = false;
+        var solution = DecorSolver.Solve(doc, map, MakeSampleTheme());
+        var surface = Assert.Single(solution.Surfaces, s => s.TargetKey == "patch:84");
+        Assert.Equal(SurfaceRole.Floor, surface.SurfaceRole);
+        var skin = Assert.Single(DecorSkinBatcher.Build(doc, [surface])).Skin;
+        Assert.All(skin.VerticesQuake, v => Assert.Equal(16.25f, v.Z, 3));
+    }
+
+    private static VmapDocument? ImportReviewMap(string name)
+    {
+        string pack = Path.Combine(TestPaths.Data, "maps", name + ".pk3");
+        if (!File.Exists(pack)) return null;
+        using var archive = System.IO.Compression.ZipFile.OpenRead(pack);
+        using var stream = archive.GetEntry($"maps/{name}.bsp")!.Open();
+        using var data = new MemoryStream();
+        stream.CopyTo(data);
+        return BspToVmap.Import(BspReader.Read(data.ToArray()), name);
+    }
+
+    [Fact]
+    public void FuseDoesNotHangVinesFromStairRisers()
+    {
+        if (ImportReviewMap("fuse") is not { } doc) return;
+        var catalog = DecorThemeCatalog.LoadFromDirectories([Path.Combine(TestPaths.RepoRoot, "data", "decor", "themes")]);
+        var jungle = catalog.Packs.Single(t => t.Id == "jungle_ruin");
+        DecorReviewSettings.Configure(doc, jungle);
+        var map = MapInterpreter.Interpret(doc);
+        var flight = Assert.Single(map.Features, f => f.Kind == InterpretedFeatureKind.Stairs && f.Id == 180);
+        var solved = DecorSolver.Solve(doc, map, jungle);
+        Assert.Contains(solved.Pieces, p => p.ProfileOrModuleId == "hanging_vines");
+        Assert.DoesNotContain(solved.Pieces, p => p.ProfileOrModuleId == "hanging_vines" &&
+            p.BoundsMin.X < flight.BoundsMax.X && p.BoundsMax.X > flight.BoundsMin.X &&
+            p.BoundsMin.Y < flight.BoundsMax.Y && p.BoundsMax.Y > flight.BoundsMin.Y &&
+            p.BoundsMin.Z < flight.BoundsMax.Z && p.BoundsMax.Z > flight.BoundsMin.Z);
+    }
+
+    [Fact]
+    public void StormkeepHealthPickupRejectsEntireRound()
+    {
+        if (ImportReviewMap("stormkeep") is not { } doc) return;
+        var catalog = DecorThemeCatalog.LoadFromDirectories([Path.Combine(TestPaths.RepoRoot, "data", "decor", "themes")]);
+        var dojo = catalog.Packs.Single(t => t.Id == "dojo");
+        DecorReviewSettings.Configure(doc, dojo);
+        var solved = DecorSolver.Solve(doc, MapInterpreter.Interpret(doc), dojo);
+        Assert.True(solved.Fairness.Passed);
+        Assert.DoesNotContain(solved.Pieces, p => p.PieceId == "room:12:panel:2233:face:lattice:7");
+        foreach (int id in new[] { 134, 277 })
+        {
+            string key = $":patch:{id}:head:";
+            Assert.Contains(solved.Fairness.Findings, f => f.PieceId.Contains(key) &&
+                f.Rule == DecorFairnessRuleKind.GameplayEntityClearance);
+            Assert.DoesNotContain(solved.Pieces, p => p.PieceId.Contains(key));
+        }
+        Assert.Contains(solved.Pieces, p => p.PieceId.Contains(":patch:"));
+    }
+
+    [Fact]
+    public void FinalRageRoundMeetsBothCornicesAndDojoClearsCanopy()
+    {
+        if (ImportReviewMap("finalrage") is not { } doc) return;
+        var map = MapInterpreter.Interpret(doc);
+        var fields = new DecorFieldSampler(doc, map);
+        var catalog = DecorThemeCatalog.LoadFromDirectories([Path.Combine(TestPaths.RepoRoot, "data", "decor", "themes")]);
+        var canopy = catalog.Packs.Single(t => t.Id == "canopy_lab");
+        var dojo = catalog.Packs.Single(t => t.Id == "dojo");
+        DecorReviewSettings.Configure(doc, canopy);
+        var green = DecorSolver.Solve(doc, map, canopy, fields: fields);
+        Assert.Contains(green.Pieces, p => p.LayerKind == DecorKitRuleKind.FoliageCluster);
+        Assert.Contains(green.Pieces, p => p.PieceId.Contains(":patch:97:head:"));
+        Assert.All(green.Pieces.Where(p => p.TargetClass == DecorTargetClass.FloorMargin), p =>
+        {
+            Assert.True(DecorPieceAnchorId.TryParse(p.PieceId, out var anchor));
+            Assert.True(map.Surfaces.Single(r => r.Id == anchor.AnchorIndex).Height >= 40);
+        });
+        DecorReviewSettings.Configure(doc, dojo);
+        var solved = DecorSolver.SolveRoom(doc, map, 1, dojo, green, fields);
+        Assert.True(solved.Fairness.Passed);
+        Assert.DoesNotContain(solved.Pieces, p => p.LayerKind == DecorKitRuleKind.FoliageCluster);
+        Assert.Equal(DecorSolver.Solve(doc, map, dojo, fields: fields).SolutionFingerprint, solved.SolutionFingerprint);
+        var infill = Assert.Single(solved.Surfaces, s => s.TargetKey == "patch:84");
+        Assert.Equal(SurfaceRole.Floor, infill.SurfaceRole);
+        Assert.True(infill.MaskProjection.IsValid);
+        Assert.Contains(solved.Surfaces, s => s.BrushId != 0 && s.SurfaceRole == SurfaceRole.Floor &&
+            s.MaskProjection.Equals(infill.MaskProjection) && ReferenceEquals(infill.BlendMaskRgba, s.BlendMaskRgba));
+        // Outer return, inner return and a lower balcony merging into a taller wall.
+        foreach (var (patch, from, to) in new[]
+        {
+            (97, "164:head", "218:head"), (90, "218:head", "217:ledge"), (132, "171:head", "173:ledge")
+        })
+        {
+            var chain = solved.Pieces.Where(p => p.PieceId.Contains($":patch:{patch}:head:"))
+                .OrderBy(p => p.PieceId, StringComparer.Ordinal).ToList();
+            Assert.Equal(VmapGeometryBuilder.DefaultPatchSubdivisions, chain.Count);
+            chain.Insert(0, Assert.Single(solved.Pieces, p => p.PieceId.Contains($":wallrun:{from}:")));
+            chain.Add(Assert.Single(solved.Pieces, p => p.PieceId.Contains($":wallrun:{to}:")));
+            for (int i = 1; i < chain.Count; i++)
+            {
+                var left = chain[i-1];
+                var right = chain[i];
+                Assert.True(right.Mesh.ValidateGeometry(out var error), error);
+                Assert.Equal(left.BoundsMin.Z, right.BoundsMin.Z, 3);
+                Assert.Equal(left.BoundsMax.Z, right.BoundsMax.Z, 3);
+                Assert.Equal(left.Mesh.MaterialName, right.Mesh.MaterialName);
+                var shared = left.Mesh.Vertices.Distinct().Count(v =>
+                    right.Mesh.Vertices.Any(w => Vector3.DistanceSquared(v, w) < .00001f));
+                Assert.True(shared >= 8, $"Only {shared} points joined at {right.PieceId}");
+            }
+        }
+        var landing = Assert.Single(solved.Pieces, p => p.PieceId.Contains(":wallrun:217:ledge:"));
+        var ramp = Assert.Single(solved.Pieces, p => p.PieceId.Contains(":wallrun:217:ramp:"));
+        Assert.Equal(320, ramp.BoundsMax.Z, 2);
+        Assert.True(landing.Mesh.Vertices.Distinct().Count(v =>
+            ramp.Mesh.Vertices.Any(w => Vector3.DistanceSquared(v, w) < .00001f)) >= 8);
+        foreach (var result in new[] { green, solved })
+        {
+            var panels = result.Pieces.Where(p => p.TargetClass == DecorTargetClass.Panel &&
+                !p.AnchorKey.Contains(":return:")).ToArray();
+            Assert.NotEmpty(panels);
+            Assert.All(panels, p => Assert.True(Math.Abs(p.AnchorNormal.Z) < .01f));
+            Assert.True(panels.Length < 100);
+        }
+    }
+
+    [Fact]
     public void CurvesUseRealTessellationAndMoversKeepTheirOwnPatches()
     {
         var verts = Enumerable.Range(0, 9).Select(i => new BspVertex
@@ -1200,6 +1342,11 @@ public sealed class DecorInterpreterTests
         Assert.All(cached.Surfaces,s => Assert.Equal(DecorMaterialSet.Cedar,s.Finish.Material));
         string mesh = arcade.Mesh.ComputeGeometryHash();
         Assert.Equal(mesh,DecorSolver.Solve(doc,map,pack).Pieces.Single(p => p.AnchorKey == arcade.AnchorKey).Mesh.ComputeGeometryHash());
+        recipe.PieceOverrides.Add(new DecorPieceOverride { PieceId = arcade.PieceId, Pinned = true });
+        var pinned = Assert.Single(DecorSolver.Solve(doc,map,pack).Pieces, p => p.AnchorKey == arcade.AnchorKey);
+        Assert.True(pinned.IsPinned);
+        Assert.Equal(mesh, pinned.Mesh.ComputeGeometryHash());
+        recipe.PieceOverrides.Clear();
         recipe.Seed += 23;
         Assert.NotEqual(mesh,DecorSolver.Solve(doc,map,pack).Pieces.Single(p => p.AnchorKey == arcade.AnchorKey).Mesh.ComputeGeometryHash());
         recipe.PaintedMasks.Add(new() { Channel = "clear", Center = new(136,0,94), Radius = 40, Strength = 1 });

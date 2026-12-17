@@ -733,6 +733,7 @@ public sealed partial class DecorRenderer : Node3D
         if (!batch.IsGlass && !batch.IsSoft && alphaCutoff <= 0 && finish.Detail > 0)
         {
             BindMaterialMaps(mat, finish.Material);
+            mat.SetShaderParameter(EditorDecorShader.FinishFamilyParam, FinishFamily(finish));
             mat.SetShaderParameter(EditorDecorShader.FinishDetailParam, finish.Detail);
             SetWeatherSeed(mat);
         }
@@ -823,6 +824,14 @@ public sealed partial class DecorRenderer : Node3D
         mat.SetShaderParameter(EditorDecorShader.HasMaterialParam, true);
     }
 
+    private static int FinishFamily(DecorFinish finish) => finish.Profile switch
+    {
+        "heat_sink" or "conduit" => 1,
+        "carapace" when finish.Material == DecorMaterialSet.Porcelain => 2,
+        "lattice" when finish.Material == DecorMaterialSet.Cedar => 5,
+        "lattice" => 3, _ => 4,
+    };
+
     private ShaderMaterial CreateSurfaceMaterial(DecorSolvedSurface surface, AssetSystem? assets, byte[]? mask, int size)
     {
         DecorRoleMaterialSpec spec = surface.ResolvedMaterial;
@@ -868,11 +877,7 @@ public sealed partial class DecorRenderer : Node3D
             ResolveTextures(assets, finish.Texture, out Texture2D? insert, out _, out _, out _, out _);
             if (insert is not null)
             {
-                int family = finish.Profile switch
-                {
-                    "heat_sink" or "conduit" => 1, "carapace" => 2, "lattice" => 3, _ => 4,
-                };
-                mat.SetShaderParameter(EditorDecorShader.FinishFamilyParam, family);
+                mat.SetShaderParameter(EditorDecorShader.FinishFamilyParam, FinishFamily(finish));
                 mat.SetShaderParameter(EditorDecorShader.FinishTexParam, insert);
                 mat.SetShaderParameter(EditorDecorShader.FinishPitchParam, finish.Pitch);
                 mat.SetShaderParameter(EditorDecorShader.FinishDetailParam, finish.Detail);

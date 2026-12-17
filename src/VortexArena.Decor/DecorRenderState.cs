@@ -1063,7 +1063,9 @@ public static class DecorSurfaceSkinBuilder
                         result.VerticesQuake.Add(grid.Positions[i] + grid.Normals[i] * offset);
                         result.NormalsQuake.Add(grid.Normals[i]);
                         result.Uv1.Add(grid.Uvs[i]);
-                        result.Uv2.Add(new Vector2((tile % cols + i % stride / (float)steps) / cols,
+                        result.Uv2.Add(surface.MaskProjection.IsValid
+                            ? Vector2.Clamp(surface.MaskProjection.Evaluate(grid.Positions[i]), Vector2.Zero, Vector2.One)
+                            : new Vector2((tile % cols + i % stride / (float)steps) / cols,
                             (tile / cols + i / stride % stride / (float)steps) / rows));
                     }
                     foreach (int index in grid.Indices) result.Indices.Add(first + index);

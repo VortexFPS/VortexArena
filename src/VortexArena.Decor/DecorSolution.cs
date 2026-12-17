@@ -331,6 +331,9 @@ public readonly record struct DecorPieceAnchorId(
 /// </summary>
 public sealed class DecorSolvedPiece
 {
+    // Solve-time only. A round needs every chord and both supporting straight runs.
+    internal string[]? RoundSupports { get; set; }
+
     public string PieceId { get; init; } = string.Empty;
     public string AnchorKey { get; init; } = string.Empty;
     public int RoomId { get; init; }

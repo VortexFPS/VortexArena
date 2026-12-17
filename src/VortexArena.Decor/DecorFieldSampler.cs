@@ -233,6 +233,9 @@ public sealed partial class DecorFieldSampler
         return true;
     }
 
+    internal bool ClearDrop(Vector3 p, float distance)
+        => !TraceRay(p, -Vector3.UnitZ, distance, out _, out _, out _);
+
     internal bool HasTread(Vector3 p, float tolerance)
         => TraceRay(p + Vector3.UnitZ * tolerance, -Vector3.UnitZ, 2 * tolerance,
             out float distance, out bool sky, out bool glass) && distance > 0 && !sky && !glass;

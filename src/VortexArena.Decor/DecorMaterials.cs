@@ -19,9 +19,11 @@ public sealed record DecorMaterials(int Size, byte[] ColorMetal, byte[] NormalHe
             "deco_tower" or "neon_district" => paving ? DecorMaterialSet.Alloy : DecorMaterialSet.Porcelain,
             "tideglass" or "salt_palace" => paving ? DecorMaterialSet.Travertine : DecorMaterialSet.Ice,
             "frozen_keep" => paving ? DecorMaterialSet.Ice : DecorMaterialSet.Slate,
-            "canopy_lab" or "dojo" => paving ? DecorMaterialSet.Slate : DecorMaterialSet.Cedar,
+            "canopy_lab" => paving ? DecorMaterialSet.Slate : DecorMaterialSet.Porcelain,
+            "dojo" => paving ? DecorMaterialSet.Slate : DecorMaterialSet.Cedar,
             "hive" => DecorMaterialSet.Chitin,
-            "infernal" or "void_platforms" or "elder_runic" => paving ? DecorMaterialSet.Verdigris : DecorMaterialSet.Slate,
+            "void_platforms" => paving ? DecorMaterialSet.Alloy : DecorMaterialSet.Slate,
+            "infernal" or "elder_runic" => paving ? DecorMaterialSet.Verdigris : DecorMaterialSet.Slate,
             "cathedral" or "jungle_ruin" or "sun_temple" or "stone_keep" =>
                 paving ? DecorMaterialSet.Slate : DecorMaterialSet.Travertine,
             _ => DecorMaterialSet.None

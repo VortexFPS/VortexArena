@@ -14,6 +14,7 @@ public enum DecorFairnessRuleKind
     SoftConcealment = 4,
     PlayableLaneObstruction = 5,
     MinimumRoomBrightness = 6,
+    ConnectedTrim = 7,
 }
 
 /// <summary>Remediation action taken by <see cref="DecorFairnessChecker"/> when a piece or room violates a rule.</summary>
@@ -565,13 +566,27 @@ public static class DecorFairnessChecker
             }
         }
 
-        // Update pieces list and remove lights belonging to any dropped piece, syncing adjusted LightPos for kept pieces.
+        // A pickup or doorway can invalidate just one chord of a round. Keep the
+        // straight ends capped and omit the entire connector before reconciling lights.
+        var keptById = new Dictionary<string, DecorSolvedPiece>(keptPieces.Count, StringComparer.Ordinal);
+        foreach (var piece in keptPieces) keptById[piece.PieceId] = piece;
+        keptPieces.RemoveAll(piece =>
+        {
+            if (piece.RoundSupports is not { } supports) return false;
+            piece.RoundSupports = null;
+            foreach (var id in supports)
+            {
+                if (keptById.ContainsKey(id)) continue;
+                droppedPieceIds.Add(piece.PieceId);
+                findings.Add(new DecorFairnessFinding(DecorFairnessRuleKind.ConnectedTrim,
+                    DecorFairnessAction.Dropped, piece.PieceId, piece.RoomId, piece.AnchorPos,
+                    $"Removed incomplete trim because '{id}' was unavailable."));
+                return true;
+            }
+            return false;
+        });
         pieces.Clear();
         pieces.AddRange(keptPieces);
-
-        var keptById = new Dictionary<string, DecorSolvedPiece>(keptPieces.Count, StringComparer.Ordinal);
-        for (int i = 0; i < keptPieces.Count; i++)
-            keptById[keptPieces[i].PieceId] = keptPieces[i];
 
         for (int i = lights.Count - 1; i >= 0; i--)
         {

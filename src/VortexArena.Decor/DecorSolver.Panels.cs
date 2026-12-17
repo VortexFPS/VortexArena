@@ -6,7 +6,7 @@ namespace VortexArena.Decor;
 public static partial class DecorSolver
 {
     private readonly record struct Panel(InterpretedSurfaceRun Run, int Slot, Vector3 Center, Vector3 Right,
-        Vector3 Up, float Width, float Height, float Depth, int Bays = 1, int Winding = 0);
+        Vector3 Up, float Width, float Height, float Depth, int Bays = 1, int Winding = 0, bool Focal = false);
 
     // Intersect a row with both ends of the inset band in the local plane of a convex brush
     // winding. A sloped edge reduces the available width. Never bridge distinct windings or holes.
@@ -135,6 +135,69 @@ public static partial class DecorSolver
         }
     }
 
+    // Composition follows assembly. Reserve whole elevations before the density roll so
+    // Detail can reveal more landmarks without shuffling the ones already present.
+    private static IEnumerable<Panel> ComposeElevations(IEnumerable<Panel> assembled, RoomSolveContext ctx,
+        DecorKitRule rule, DecorFieldSampler sampler, OverrideIndex overrides)
+    {
+        var candidates = new List<(Panel Site, float Priority, bool Explicit)>();
+        var selected = new List<Panel>();
+        var flights = sampler.Map.Features.Where(f => f.Kind == InterpretedFeatureKind.Stairs &&
+            !f.Ignored && f.RoomId == ctx.Room.Id && f.StepCount >= 3).ToArray();
+        foreach (var p in assembled)
+        {
+            var anchor = DecorPieceAnchorId.Create(ctx.Room.Id, "panel", p.Run.Id, rule.ProfileOrModuleId,
+                rule.Kind, subSlot: p.Bays > 1 ? "arcade" : "face", slotIndex: p.Slot);
+            bool edited = overrides.ByAnchor.ContainsKey(anchor.AnchorKey);
+            // Floor plates compete with pickups. Ceiling medallions compete with the light kit.
+            if (!edited && (p.Run.Class != SurfaceClass.Wall || p.Width < 78 || p.Height < 86 ||
+                MathF.Abs(p.Run.Normal.Z) > .01f || p.Width > p.Height * 4.3f)) continue;
+            if (!sampler.Map.Voxels.TryGetCell(p.Center + p.Run.Normal *
+                Math.Max(12, sampler.Map.Voxels.CellSize * .75f), out var air) && !edited) continue;
+            // Leave one player width beside a stair flight clear through the rise.
+            // A screen mounted behind a stair stringer can otherwise look half buried.
+            if (!edited && flights.Length != 0)
+            {
+                var extent = Vector3.Abs(p.Right) * (p.Width * .5f) + Vector3.UnitZ * (p.Height * .5f)
+                    + new Vector3(32, 32, 0);
+                var front = p.Center + p.Run.Normal * p.Depth;
+                Vector3 lo = Vector3.Min(p.Center, front) - extent, hi = Vector3.Max(p.Center, front) + extent;
+                if (flights.Any(f => lo.X < f.BoundsMax.X && lo.Y < f.BoundsMax.Y && lo.Z < f.BoundsMax.Z &&
+                    hi.X > f.BoundsMin.X && hi.Y > f.BoundsMin.Y && hi.Z > f.BoundsMin.Z)) continue;
+            }
+            // Prefer broad upper fields above the local floor, including raised walkways.
+            float score = Math.Min(p.Width, 380) * Math.Min(p.Height, 200);
+            score *= air.FloorHeight < 86 ? .42f : air.FloorHeight > 380 ? .72f : 1;
+            score *= .91f + .18f * DecorDeterministicHash.UnitFloat(ctx.Seed, p.Run.Id, $"field{p.Slot}");
+            // An edit forces eligibility, while the original priority still determines
+            // the motif. Pinning a focal screen must not turn it into a side screen.
+            candidates.Add((p, score, edited));
+        }
+        foreach (var (p, _, edited) in candidates.OrderByDescending(c => c.Priority))
+        {
+            bool Crowds(Panel other)
+            {
+                float dot = Vector3.Dot(other.Run.Normal, p.Run.Normal);
+                if (dot < -.5f) return false;
+                var delta = other.Center - p.Center;
+                if (dot < .99f || Math.Abs(Vector3.Dot(delta, p.Run.Normal)) > 16)
+                    return delta.LengthSquared() < 224 * 224;
+                float gap = Math.Abs(Vector3.Dot(delta, p.Right)) - .5f * (p.Width + other.Width);
+                // Allow independent fields across a doorway-sized break in the source.
+                float separation = p.Run == other.Run ? 160 : 88;
+                return gap < separation && Math.Abs(delta.Z) < 360;
+            }
+            if (!edited && selected.Any(Crowds)) continue;
+            // Keep one signature per neighbourhood. Flanking screens retain the same
+            // proportions and materials, without another glowing badge or medallion.
+            bool focal = (p.Bays > 1 || p.Width > 115) &&
+                !selected.Any(s => s.Focal && Vector3.DistanceSquared(p.Center, s.Center) < 610 * 610);
+            var field = p with { Focal = focal };
+            selected.Add(field);
+            yield return field;
+        }
+    }
+
     private static void ApplyPanels(RoomSolveContext ctx, DecorKitRule rule, List<InterpretedSurfaceRun> surfaces,
         DecorFieldSampler sampler, IReadOnlyList<DecorPaintedMaskChannel> masks, OverrideIndex overrides,
         List<DecorSolvedPiece> pieces, List<DecorSolvedLight> lights)
@@ -150,6 +213,7 @@ public static partial class DecorSolver
         {
             if (ctx.KeepCustomTextures && !string.IsNullOrWhiteSpace(run.DominantMaterial)
                 && !VmapBrush.IsToolMaterial(run.DominantMaterial)) continue;
+            if (run.Class != SurfaceClass.Wall && overrides.ByAnchor.Count == 0) continue;
             foreach (var p in PanelSites(ctx, run, rule))
             {
                 if (!grid.TryGetCell(p.Center + run.Normal * Math.Max(12, grid.CellSize * .75f), out var air) || air.InLiquid) continue;
@@ -196,7 +260,8 @@ public static partial class DecorSolver
             funded.Add(p);
         }
 
-        foreach (var p in AssemblePanels(funded, ctx, rule, sampler, masks, overrides))
+        var assembled = AssemblePanels(funded, ctx, rule, sampler, masks, overrides);
+        foreach (var p in ComposeElevations(assembled, ctx, rule, sampler, overrides))
         {
             var run = p.Run;
             var n = run.Normal;
@@ -212,7 +277,11 @@ public static partial class DecorSolver
             var spec = new DecorModuleSpec(center - p.Up * (.5f * p.Height), p.Right, p.Up, n,
                 p.Width, p.Height, p.Depth, p.Depth, 4, ResolveUvScale(ctx, role),
                 DecorDeterministicHash.DerivePieceSeed(ctx.Seed, ctx.Room.Id, anchor.AnchorKey));
-            var mesh = p.Bays > 1 ? DecorKitGeometry.GenerateArcade(profile, spec, p.Bays, mat, grade)
+            var mesh = run.Class == SurfaceClass.Wall && !swapped &&
+                ((ctx.Theme.Id == "dojo" && profile == "lattice") ||
+                 (ctx.Theme.Id == "canopy_lab" && profile == "carapace"))
+                ? DecorKitGeometry.GenerateFeatureScreen(profile, spec, mat, grade, p.Focal)
+                : p.Bays > 1 ? DecorKitGeometry.GenerateArcade(profile, spec, p.Bays, mat, grade)
                 : DecorKitGeometry.GenerateModule(profile, spec, mat, grade);
             for (int i = 0; i < mesh.Colors.Count; i++)
                 if (mesh.Colors[i].W == 0) mesh.Colors[i] = new(rule.LightColor, 0);

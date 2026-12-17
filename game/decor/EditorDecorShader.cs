@@ -836,96 +836,44 @@ float decor_noise(vec3 p) {
                    mix(decor_hash(i+dz+dy), decor_hash(i+vec3(1.0)), f.x), f.y), f.z);
 }
 
-// Signed distances in map units. Preserve projection and mip derivatives across randomized
-// inserts. The inset mask, patina, relief and metal response all share one antialiased edge.
-void decor_finish(vec2 world, vec3 seed, float macro, float streak, float grain, float splash,
-        vec3 original_finish, inout float coverage, inout vec3 base, inout float relief, inout float alloy, inout vec3 emission) {
-    bool machined = finish_family == 1;
-    bool shell = finish_family == 2;
-    bool timber = finish_family == 3;
-    float pitch = clamp(finish_pitch, 56.0, 212.0);
-    vec2 size = pitch * (machined ? vec2(1.0, 0.67) : (timber ? vec2(1.32, 0.32) : vec2(0.86, 0.54)));
-    vec2 q = world + vec2(0.0, 0.017);
-    float aa = max(0.12, 0.56 * length(fwidth(world)));
-    float fade = 1.0 - smoothstep(1.4, 7.0, aa);
-    if (!machined) q.x += mod(floor(q.y / size.y), 2.0) * size.x * 0.5;
+// Large, world-locked courses. The material owns the field colour and fine relief.
+// Keep stochastic variation below the contrast of a real joint or a gameplay object.
+void decor_finish(vec2 world, vec3 seed, float macro, float grain, float splash,
+        vec3 field, inout float coverage, inout vec3 base, inout float relief, inout float alloy) {
+    bool metal = finish_family == 1;
+    bool wood = finish_family == 3;
+    float pitch = clamp(finish_pitch, 80.0, 212.0);
+    vec2 size = pitch * (metal ? vec2(1.64, 1.04) : (wood ? vec2(2.2, 0.62) : vec2(1.52, 0.87)));
+    vec2 q = world;
+    if (!metal && finish_family != 2) q.x += mod(floor(q.y / size.y), 2.0) * size.x * 0.5;
     vec2 cell = floor(q / size);
-    vec2 local = q - (cell + 0.5) * size;
-    vec2 gap = 0.5 * size - abs(local);
+    vec2 gap = 0.5 * size - abs(q - (cell + 0.5) * size);
     float edge = min(gap.x, gap.y);
-    if (machined) edge = min(edge, (gap.x + gap.y - pitch * 0.085) * 0.707);
-    if (shell) {
-        // Nearest hexagonal cell in a staggered lattice. Shared edges are single joints.
-        vec2 period = pitch * vec2(0.64, 1.1085125);
-        vec2 a = mod(world,period) - period * 0.5;
-        vec2 b = mod(world + period * 0.5, period) - period * 0.5;
-        local = dot(a,a) < dot(b,b) ? a : b;
-        cell = floor(2.0 * (world - local) / period + 0.5);
-        edge = 0.5 * period.x - max(abs(local.x), dot(abs(local),vec2(0.5,0.8660254)));
-    }
+    if (metal) edge = min(edge, (gap.x + gap.y - pitch * 0.054) * 0.707);
+    float aa = max(0.12, 0.56 * length(fwidth(world)));
+    float reveal = smoothstep(0.0, 0.55, finish_detail);
+    float amount = reveal * (1.0 - smoothstep(1.1, 5.5, aa));
+    if (finish_family == 5) amount *= 0.17;
     float id = decor_hash(vec3(cell, 3.84) + seed * 0.03);
-    float patina = clamp(0.55 * macro + 0.28 * streak + 0.17 * grain,0.0,1.0);
-    float abrasion = smoothstep(0.46,0.72,patina + 0.13*splash);
-    float reveal = smoothstep(0.0, 1.0, finish_detail);
-    float chip = (grain - 0.5) * (machined ? 0.45 : 1.85) + (streak - 0.5) * 0.72;
-    float line = edge + chip;
-    float joint = 1.0 - smoothstep(0.37 - aa,0.82 + aa,abs(line));
-    float bevel = 1.0 - smoothstep(0.65 - aa,2.2 + aa,abs(line));
+    float joint = 1.0 - smoothstep(0.22-aa,0.68+aa,edge);
+    float bevel = 1.0 - smoothstep(0.45-aa,1.68+aa,edge);
     float rim = max(0.0, bevel - joint);
-    float key = 1.0 - smoothstep(0.35-aa,0.64+aa,abs(edge-3.8));
-    float recess = smoothstep(3.5-aa,4.2+aa,edge);
-    float inset = smoothstep(0.53,0.75,id + (macro-0.5)*0.56) * recess;
     float bolt = 0.0;
-    float mark = 0.0;
-    if (machined) {
-        float radius = length(gap - vec2(0.096,0.082)*pitch);
-        float socket = 1.0 - smoothstep(1.1-aa,1.53+aa,radius);
-        bolt = socket - 0.75 * (1.0 - smoothstep(0.5-aa,0.96+aa,radius));
-        float stripe = max(abs(local.x + 0.21*pitch)-0.115*pitch,abs(gap.y-7.1)-0.84);
-        mark = (1.0-smoothstep(-aa,aa,stripe))*step(0.55,id);
-        // Short diagonal safety hatching in occasional recessed plates.
-        if (id > 0.83) {
-            float bars = 0.5 + 0.5 * sin((world.x + world.y)*0.69);
-            mark += smoothstep(0.49,0.63,bars) * (1.0 - smoothstep(0.8,2.2,aa))
-                * (1.0-smoothstep(2.6-aa,2.6+aa,abs(gap.x-12.0))) * smoothstep(9.0,11.0,gap.y);
-        }
-    } else if (!timber) {
-        float fillet = abs(abs(local.x) + abs(local.y) - pitch*0.119) * 0.707;
-        mark = (1.0-smoothstep(0.32-aa,0.82+aa,fillet)) * step(0.81,id);
+    if (metal) {
+        float radius = length(gap - vec2(6.0));
+        bolt = (1.0 - smoothstep(0.65-aa,1.32+aa,radius)) * step(0.72,id);
     }
-    vec2 uv = world / pitch;
-    // Two independent scales. Offset only the plate interior. The mortar hides the change
-    // of UV origin so straight brick courses and milled panels remain intact at the border.
-    vec2 delta = vec2(fract(id*41.8),fract(id*23.5));
-    vec3 detail = textureGrad(finish_tex,uv*1.59+delta,dFdx(uv)*1.59,dFdy(uv)*1.59).rgb;
-    vec3 fleck = texture(finish_tex, mat2(vec2(0.8,0.6),vec2(-0.6,0.8))*uv*4.27).rgb;
-    float fine = clamp(dot(fleck, DECOR_LUMA_WEIGHTS)*1.8,0.0,1.0);
-    // Replace whole plate interiors in coherent groups. The procedural finish has
-    // its own response, so a buried grate must lose its legacy gloss and bumps too.
     if (has_material_set) {
-        float cluster = decor_hash(vec3(floor(cell / vec2(2.0, 3.0)), 7.1) + seed*0.01);
-        coverage = reveal * smoothstep(0.30,0.58,cluster*0.57 + id*0.43)
-            * smoothstep(0.0,1.85+aa,edge) * fade;
-        base = mix(base,original_finish,coverage*0.94);
+        coverage = reveal * 0.95;
+        base = mix(base, field, coverage);
     }
-    float intensity = max(0.0,dot(base, DECOR_LUMA_WEIGHTS));
-    float detail_y = dot(detail,DECOR_LUMA_WEIGHTS);
-    vec3 insert_rgb = mix(vec3(detail_y),detail,0.78) *
-        clamp((0.055 + intensity)/(0.065 + detail_y),0.52,1.65);
-    vec3 tint = mix(vec3(0.78,0.84,0.96),vec3(1.13,1.04,0.87),patina);
-    base *= mix(vec3(1.0),tint*(0.66 + id*0.56 + fine*0.29),reveal);
-    base = mix(base,insert_rgb,(0.53*inset + 0.23*abrasion*recess)*reveal);
-    base += vec3(0.058,0.049,0.039) * abrasion * (0.27+fine) * reveal;
-    vec3 enamel = mix(vec3(0.56), finish_accent, 0.82);
-    base = mix(base,base*(0.61+enamel*0.72),step(0.68,id)*reveal*0.86);
-    float frame = key * (shell || machined ? 0.9 : step(0.54,id));
-    float amount = fade * reveal;
-    base *= 1.0 - clamp((0.74*joint+0.55*frame+0.84*bolt)*amount,0.0,0.86);
-    base += (0.029 + 0.085*abrasion) * rim * amount;
-    base = mix(base,enamel*0.51,amount*mark*(1.0-0.63*abrasion));
-    relief = amount * (-0.88*bevel - 0.51*frame + 0.31*rim - 0.39*bolt - 0.18*inset + 0.16*fine);
-    alloy = amount * clamp(rim + mark + (machined ? 0.54 : 0.16)*inset,0.0,1.0);
-    emission += finish_accent * amount * mark * (machined ? 0.32 : 0.11);
+    // Sample the secondary finish as grain, without stamping a second panel layout.
+    float fine = dot(texture(finish_tex, world / pitch * 2.43).rgb, DECOR_LUMA_WEIGHTS);
+    base *= 1.0 + reveal * (0.085*(id-0.5) + 0.06*(fine-0.5) + 0.09*(macro-0.5));
+    base *= 1.0 - (0.41*joint+0.43*bolt)*amount;
+    base += 0.046 * rim * amount;
+    relief = amount * (-0.55*bevel + 0.21*rim - 0.31*bolt + 0.045*grain);
+    alloy = amount * (0.54*rim + 0.17*splash);
 }
 
 // A continuous triangular lattice. Adjacent triangles share both random phases
@@ -1065,7 +1013,7 @@ void vertex() {
         ? fract(decor_box_uv(v_world_pos, v_world_normal, world_mask_scale))
         : {maskUvExpr};
     vec4 mask_val = texture(blend_mask_tex, mask_uv);
-    vec3 original_finish = vec3(0.0);
+    vec3 field_color = vec3(0.0);
     float coverage = 0.0;
     vec2 material_normal = vec2(0.0);
     float material_weight = 0.0;
@@ -1101,8 +1049,14 @@ void vertex() {
                 material_metal = cm.a * material_weight * (1.0 - 0.65 * stain);
                 alloy *= 1.0 - 0.64*stain;
                 occlusion = 1.0 - 0.57*cavity*material_weight;
-                composite *= mix(vec3(1.0),cm.rgb * (0.93 + 0.86*nr.b) *
-                    (1.0 - 0.53*stain) + vec3(0.11*polish),material_weight);
+                vec3 trim = COLOR.rgb * mix(vec3(0.30),cm.rgb,0.32) *
+                    (0.76 + 0.24*nr.b - 0.19*stain + 0.14*polish);
+                if (finish_family == 2) trim *= vec3(0.22,0.47,0.45);
+                if (finish_family == 5) trim *= vec3(1.0,0.61,0.36);
+                if (OUTPUT_IS_SRGB) trim = sqrt(max(trim, vec3(0.0)));
+                coverage = material_weight * 0.90;
+                composite = mix(composite, trim, coverage);
+                material_normal *= 0.45;
             }}
         }}
         if (UV2.y > 0.5) {{
@@ -1134,25 +1088,33 @@ void vertex() {
             material_normal = (nr.rg * 2.0 - 1.0) * material_weight * 1.32;
             material_rough = nr.a;
             material_metal = cm.a * material_weight;
-            vec3 patina = cm.rgb * (1.38 + (nr.b - 0.5) * 0.72);
-            original_finish = patina * (0.060 + 0.077 * macro + 0.031 * grain) *
-                mix(vec3(1.0), tint_rgb, 0.47);
-            vec3 substrate = composite * (0.67 + 0.66 * macro);
-            composite = mix(composite, (substrate * 0.77 + vec3(0.023 + 0.19 * base_luma)) * patina,
-                material_weight * 0.84);
+            // A continuous substrate suppresses baked seams in legacy diffuse maps.
+            // Flat timber screens sit on pale plaster, with cedar reserved for the framing.
+            bool plaster = finish_family == 5 && abs(wn.y) < 0.1;
+            vec3 pigment = mix(cm.rgb, vec3(0.70), 0.24);
+            if (wn.y > 0.65) pigment = mix(pigment, vec3(dot(pigment, DECOR_LUMA_WEIGHTS) * 0.25 + 0.33), 0.34);
+            if (plaster) pigment = vec3(0.94,0.845,0.67) * (0.96 + 0.08*nr.b);
+            float reflectance = wn.y > 0.65 ? 0.33 : (wn.y < -0.65 ? 0.26 : 0.51);
+            if (finish_family == 2) pigment = mix(vec3(0.49,0.64,0.61),pigment,0.40);
+            field_color = pigment * reflectance * mix(vec3(1.0), tint_rgb, 0.55)
+                * (0.94 + 0.12*macro + 0.05*(grain-0.5));
+            field_color = mix(field_color, field_color * finish_accent, 0.08);
+            if (OUTPUT_IS_SRGB) field_color = sqrt(max(field_color, vec3(0.0)));
+            material_normal *= (plaster ? 0.12 : (wn.y > 0.65 ? 0.29 : 0.44)) * (1.0-smoothstep(0.5,3.5,footprint));
+            composite = mix(composite, field_color, 0.60*material_weight);
             base_luma = clamp(dot(composite, DECOR_LUMA_WEIGHTS), 0.0, 1.0);
         }}
         if (finish_family > 0 && finish_detail > 0.001 && overlay_mode == 0) {{
-            decor_finish(decor_box_uv(v_world_pos, wn, 1.0),weather_seed,macro,streak,grain,splash,
-                original_finish,coverage,composite,relief,alloy,layer_glow);
+            decor_finish(decor_box_uv(v_world_pos, wn, 1.0),weather_seed,macro,grain,splash,
+                field_color,coverage,composite,relief,alloy);
         }}
         float breakup = macro * 0.55 + streak * 0.25 + grain * 0.2;
-        mask_val = clamp(mask_val * (0.55 + 2.5 * smoothstep(0.28, 0.76, breakup) + splash), 0.0, 1.0);
+        mask_val = clamp(mask_val * (0.52 + 0.93 * smoothstep(0.38, 0.79, breakup) + 0.5*splash), 0.0, 1.0);
         wet = mask_val.b * smoothstep(0.32, 0.7, breakup) * (0.25 + 0.75 * max(wn.y, 0.0));
         vec4 lighting = texture(decor_lighting_tex, mask_uv);
         occlusion = lighting.a * (1.0 - 0.28 * mask_val.r);
         irradiance = lighting.rgb * (OUTPUT_IS_SRGB ? 1.75 : 2.4);
-        composite *= (0.82 + 0.28 * macro + 0.08 * grain) * (1.0 - mask_val.r * (0.23 + 0.32 * splash));
+        composite *= (0.91 + 0.15 * macro + 0.03 * grain) * (1.0 - mask_val.r * (0.23 + 0.32 * splash));
     }}
 
     if (layer0_enabled) {{

@@ -110,6 +110,7 @@ public static partial class DecorKitGeometry
                 if (flat || (focal && rng.NextFloat() > .5f))
                 {
                     // Window lattice, or a deep V truss with a keyed central coupling.
+                    if (flat && !focal) continue;
                     if (flat)
                     {
                         for (int bar = -2; bar <= 2; bar++)
@@ -159,6 +160,7 @@ public static partial class DecorKitGeometry
                 }
                 Rib(arc, 2.92f, .04f, .71f, patina);
                 Rib(arc, 1.13f, .68f, .88f, polished);
+                if (!focal) continue;
                 float baseY = spring - post;
                 foreach (float sign in new[] { -1f, 1f })
                 {
@@ -169,7 +171,7 @@ public static partial class DecorKitGeometry
                 float radius = Math.Min(span * .37f, h * .146f);
                 float y0 = spring - radius * .5f;
                 Vector2 Pt(float phase, float r) => new(mid + MathF.Cos(phase) * r, y0 + MathF.Sin(phase) * r);
-                int petals = shell ? 6 : focal ? 12 : 8;
+                int petals = shell ? 6 : 12;
                 for (int j = 0; j < petals; j++)
                 {
                     float angle = j * MathF.Tau / petals;

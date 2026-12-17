@@ -1763,18 +1763,24 @@ public static class MapInterpreter
             Vector3 lo = patch.Controls[0], hi = lo, sum = Vector3.Zero;
             var votes = new Dictionary<int, int>();
             float area = 0;
-            for (int i = 0; i < patch.Controls.Count; i++)
+            foreach (var point in patch.Controls)
             {
-                Vector3 p = patch.Controls[i];
-                lo = Vector3.Min(lo, p);
-                hi = Vector3.Max(hi, p);
-                if (i % patch.Width == patch.Width - 1 || i + patch.Width >= patch.Controls.Count) continue;
-                Vector3 dx = patch.Controls[i + 1] - p, dy = patch.Controls[i + patch.Width] - p;
-                Vector3 n = Vector3.Cross(dx, dy);
+                lo = Vector3.Min(lo, point);
+                hi = Vector3.Max(hi, point);
+            }
+            // A triangular infill can collapse whole rows of the control net to a point.
+            // Integrate the actual oriented area with two Gauss nodes per axis per tile.
+            // The derivatives returned by PatchDifferential are in tile coordinates.
+            int cols = patch.Width / 2, rows = patch.Height / 2;
+            for (int y = 0; y < rows * 2; y++)
+            for (int x = 0; x < cols * 2; x++)
+            {
+                static float Node(int i) => i / 2 + ((i & 1) == 0 ? .21132487f : .78867513f);
+                var (p, n) = DecorMaskFrame.PatchDifferential(patch, Node(x) / cols, Node(y) / rows);
                 if (n.LengthSquared() < 1e-6f) continue;
-                area += n.Length();
+                area += n.Length() * .25f;
                 sum += n;
-                int room = voxels.FindRoomIdNear(p + (dx + dy) * 0.5f + Vector3.Normalize(n) * (voxels.CellSize * 0.5f));
+                int room = voxels.FindRoomIdNear(p + Vector3.Normalize(n) * (voxels.CellSize * .5f));
                 if (room > 0) votes[room] = votes.GetValueOrDefault(room) + 1;
             }
             if (votes.Count == 0) continue;

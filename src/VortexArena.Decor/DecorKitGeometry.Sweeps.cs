@@ -24,6 +24,7 @@ public static partial class DecorKitGeometry
     /// <param name="startJoin">Optional adjacent wall normal at a supported start joint.</param>
     /// <param name="endJoin">Optional adjacent wall normal at a supported end joint.</param>
     /// <param name="textureOffset">World distance already covered by adjoining trim.</param>
+    /// <param name="verticalSection">On a ramp fascia, keep the cut plumb to meet level trim.</param>
     public static DecorMeshData GenerateSweep(
         string profileId,
         IReadOnlyList<Vector3> polyline,
@@ -36,7 +37,8 @@ public static partial class DecorKitGeometry
         bool closedLoop = false,
         bool capEnds = true,
         Vector3? profileUpHint = null,
-        Vector3? startJoin = null, Vector3? endJoin = null, float textureOffset = 0)
+        Vector3? startJoin = null, Vector3? endJoin = null, float textureOffset = 0,
+        bool verticalSection = false)
     {
         ArgumentNullException.ThrowIfNull(polyline);
         if (!IsKnownSweepProfile(profileId))
@@ -124,7 +126,7 @@ public static partial class DecorKitGeometry
         var stationUp = new Vector3[stationCount];
         for (int i = 0; i < stationCount; i++)
         {
-            stationUp[i] = upAxis;
+            stationUp[i] = verticalSection ? Vector3.UnitZ : upAxis;
             if (!closedLoop && i == 0)
             {
                 stationOut[i] = startJoin is { } first ? DecorWallLayout.Miter(wallNormal, first, reliefDepth, arcLengths[1]) : segNormals[0];
@@ -206,7 +208,8 @@ public static partial class DecorKitGeometry
                 float u0 = (textureOffset + arcLengths[s]) * uvScale;
                 float u1 = (textureOffset + arcLengths[s + 1]) * uvScale;
                 Vector3 segN = segNormals[s];
-                Vector3 segU = upAxis;
+                // Dual basis for the sheared cross section on a sloped wall.
+                Vector3 segU = verticalSection ? upAxis / Math.Max(.01f, upAxis.Z) : upAxis;
 
                 for (int k = 0; k < pCount; k++)
                 {
@@ -252,8 +255,8 @@ public static partial class DecorKitGeometry
 
                 List<(int A, int B, int C)> capTris = TriangulateSimplePolygon2D(scaled2D);
 
-                Vector3 startNormal = SafeNormalize(Vector3.Cross(upAxis, stationOut[0]) * sideSign, -segDirs[0]);
-                Vector3 endNormal = SafeNormalize(Vector3.Cross(stationOut[^1], upAxis) * sideSign, segDirs[^1]);
+                Vector3 startNormal = SafeNormalize(Vector3.Cross(stationUp[0], stationOut[0]) * sideSign, -segDirs[0]);
+                Vector3 endNormal = SafeNormalize(Vector3.Cross(stationOut[^1], stationUp[^1]) * sideSign, segDirs[^1]);
                 int lastStation = stationCount - 1;
 
                 for (int t = 0; t < capTris.Count; t++)

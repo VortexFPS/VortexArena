@@ -76,6 +76,12 @@ public sealed class DecorMaskFrame
     // Piecewise quadratic Bernstein basis and derivatives in the same tile order as VmapGeometryBuilder.
     internal static (Vector3 Position, Vector3 Normal) SamplePatch(VmapPatch patch, float u, float v)
     {
+        var (p, n) = PatchDifferential(patch, u, v);
+        return (p, DecorKitGeometry.SafeNormalize(n, Vector3.UnitZ));
+    }
+
+    internal static (Vector3 Position, Vector3 AreaNormal) PatchDifferential(VmapPatch patch, float u, float v)
+    {
         float s = u * (patch.Width / 2), t = v * (patch.Height / 2);
         int col = Math.Min((int)s, patch.Width / 2 - 1), row = Math.Min((int)t, patch.Height / 2 - 1);
         s -= col;
@@ -92,6 +98,6 @@ public sealed class DecorMaskFrame
             dx += c * (du[x] * bv[y]);
             dy += c * (bu[x] * dv[y]);
         }
-        return (p, DecorKitGeometry.SafeNormalize(Vector3.Cross(dx, dy), Vector3.UnitZ));
+        return (p, Vector3.Cross(dx, dy));
     }
 }

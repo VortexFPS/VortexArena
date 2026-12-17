@@ -4,7 +4,7 @@ theme "dojo" {
   version 1
   category Ancient
   asset_source ShippedOnly
-  description "Traditional martial-arts courtyard dojo of warm cedar timber framing, ivory shoji plaster, vermilion lacquer accents, paper-screen windows, hanging lanterns, and mossy zen gardens."
+  description "Traditional martial-arts courtyard dojo of warm cedar timber framing, ivory shoji plaster, vermilion lacquer accents, paper-screen windows, hanging lanterns, and inset sun screens."
   tags "dojo" "japanese" "wood" "timber" "shoji" "lantern" "martial" "zen"
 
   gameplay_keep {
@@ -392,7 +392,7 @@ theme "dojo" {
       soft false
       emits_light false
       light_color 1 0.6 0.27
-      reason "A cross-lapped screen of narrow beveled rails."
+      reason "A vermilion sun seal in a timber screen with a brass lip."
     }
     rule "doj_skirting" {
       kind Sweep
@@ -639,46 +639,6 @@ theme "dojo" {
       soft true
       emits_light false
       reason "Hanging vermilion martial scroll accents wide plaster wall bays."
-    }
-    rule "doj_ferns" {
-      kind FoliageCluster
-      target FloorMargin
-      profile "fern_cluster"
-      material_role Detail
-      secondary_role Floor
-      relief_depth 12
-      width 32
-      height 26
-      spacing 224
-      min_span 80
-      max_span 0
-      min_height 0
-      density_weight 0.8
-      dial Greenery
-      dial_sensitivity 1.35
-      soft true
-      emits_light false
-      reason "Courtyard ferns soften zen garden edges without blocking footing."
-    }
-    rule "doj_moss" {
-      kind FoliageCluster
-      target FloorMargin
-      profile "moss_clump"
-      material_role Detail
-      secondary_role Floor
-      relief_depth 10
-      width 24
-      height 12
-      spacing 192
-      min_span 64
-      max_span 0
-      min_height 0
-      density_weight 0.85
-      dial Greenery
-      dial_sensitivity 1.35
-      soft true
-      emits_light false
-      reason "Manicured zen moss pads nestle beside stone ramps and corner posts."
     }
   }
 }

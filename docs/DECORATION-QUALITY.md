@@ -1,0 +1,89 @@
+# Reading an arena at speed
+
+The design target is a player who can pick out a landing, a doorway and the far side of a room at a glance. The generator fits an outline to the existing collision layout, chooses a few walls for identification, and reserves grain, bevels and wear for closer inspection. The two most heavily revised kits are Canopy Lab and Dojo.
+
+## What informed the design
+
+| Production reference | Decision in Vortex Arena |
+|---|---|
+| [Riot on building Ascent](https://playvalorant.com/en-us/news/dev/the-birth-of-ascent/) describes keeping the area behind players quiet. | Score candidate walls against the local floor height, including on raised routes. Prefer higher, broader areas. Reserve floors for pickups and leave the underside of platforms to lighting. These heights are tuned in arena units. |
+| [Bethesda on modular kits for Fallout 4](https://www.gdcvault.com/play/1022930/-Fallout-4-s-Modular) ties reusable kit design to repeated level reviews. | Review a small kit on the real layout from stable cameras. A first pass repeated a seal in almost every panel and put plants on stairs. Replacing the repeated seal with secondary framing and testing the footprint both made a visible difference. |
+| [Epic's shape grammar](https://dev.epicgames.com/documentation/en-us/unreal-engine/using-shape-grammar-with-pcg-in-unreal-engine) fits modules to a span, with selected modules absorbing excess width. [The UE 5.8 City Sample](https://www.unrealengine.com/learning/city-sample-gets-a-major-update-with-pcg-and-unreal-mcp-workflows) uses presets for buildings and roads and reusable assemblies. | Assemble supported bays before placing ornaments. Keep a bounded centrepiece and let the side screens absorb leftover width. This preserves a circular seal on long walls. |
+| [Guerrilla on Horizon Zero Dawn](https://www.guerrilla-games.com/read/gpu-based-procedural-placement-in-horizon-zero-dawn) describes artist-defined placement rules and paint control. | Keep theme rules, masks and overrides. Reject sites without room for the footprint. A seed ranks eligible locations after geometry has ruled out bad fits. |
+| [SideFX's Sweep](https://www.sidefx.com/docs/houdini/nodes/sop/sweep.html) carries a section along a path. | Sample vertical quadratic patches at the skin tessellator's stations. Carry the same cross section, depth, material and cumulative texture distance between compatible wall ends. |
+| [Epic's DetailTexturing function](https://dev.epicgames.com/documentation/unreal-engine/texturing-material-functions-in-unreal-engine?lang=en-US) separates fine surface detail from the broad texture. | Reduce independent plate colours and use the second texture for fine grain. Reduce joint and normal strength as the pixel footprint grows. |
+
+These are adaptations in the existing C# solver and Godot shader. The geometry comparisons use the engine itself so that the imported control nets, solver, fairness adjustments, surface atlas and material response all participate.
+
+### Why select and fit before randomising
+
+The repository's [FacadeLab study](../tools/FacadeLab/README.md) compared a fixed rule sequence with local wave function collapse, a method for selecting compatible neighbours. Its [stair study](../tools/FacadeLab/SECTIONS.md) also treats a climb and its landing as one elevation. A wide variety of tile sequences can still repeat the same silhouette at every slot. For this pass, the production solver first checks support and doors, then composes entire wall sections, then decides where ornament is useful. The existing seed and Detail controls operate within that selection. This keeps the incremental room solve local and predictable. The separate experimental renderer is not a runtime dependency.
+
+## Seven reported views
+
+1. **Atrium.** Repeating lights and emblems competed across adjoining walls. Rank eligible assembled fields by usable area, floor clearance and seeded variation. Reserve space across parallel and perpendicular neighbours. A Canopy Lab feature has bowed mullions and a short light. Quiet side screens have a high cross rail.
+2. **Under the balcony.** The wall generator also covered ceilings. Automatic panels now require a near-vertical wall at least 78 units wide and 86 high. Existing explicit overrides can still address individual slots.
+3. **Upper gallery.** Dojo uses light plaster behind cedar framing, a vermilion disc and a brass lip. An automatic signature screen excludes another within 610 units in the same room and panel rule. Separate rooms can be visible together.
+4. **Deck.** A single merged wall can include several top heights. Find lower horizontal tops, intersect the whole profile with the supporting polygons, and subtract intervals covered by wall immediately above. This recovers the exposed part of wall 173 leading into the foreground balcony. Wall 217 also connects a level landing and a ramp. A four-sided fascia with vertical ends and parallel sloping edges can continue that profile up the ramp. Its end cuts stay vertical so the shared outline matches.
+5. **Curved fascia.** A planar strip ended at the first curve. The solver now bridges two matching open ends. Per-segment support normals keep depth measurements local on inside bends. The Final Rage test checks the outer bend on patch 97, inner bend on 90 and the stepped side on 132. Each has eight segments and nine interfaces including both straight ends.
+6. **Column foot.** Patch 84 has repeated control points. Cross products at the corners of the control net missed a valid triangular floor. Integrating the quadratic derivatives at four interior samples per tile recovers orientation and area. A flat, unpainted infill can share the mask and light projection of a touching floor in its room. Sloping and individually painted surfaces keep separate projections.
+7. **Garden.** A fresh Dojo solve on the prototype placed 41 fern clusters and 66 moss clumps. Dojo now omits those two rules. A separate safeguard rejects reuse of a partial room solution after a global theme, content, seed or variant change. Intentional per-room theme overrides still apply.
+
+## Findings beyond the reported views
+
+* **Stairs.** Short risers were enough to qualify for a plant. A floor-margin cluster now requires a wall at least 40 units tall, backing 32 units up and floor support farther out. The Canopy Lab stair camera is included in the comparison.
+* **Hanging foliage.** Five hanging clusters extended into the treads of flight 180 on Fuse. Three downward traces now check the actual drop of each automatic wall-head cluster. A separate screen check reserves one player width beside a stair through its rise, including the relief of the screen. This cleared the buried screen beside flight 44 on Stormkeep.
+* **Material identity.** Runningman in Void Platforms had high-contrast, speckled oxidation on floors and roofs. Milled alloy replaces verdigris for paving in that theme. The tint and sunset lighting still influence the colour.
+* **Pickup clearance.** Stormkeep in Dojo had two eight-segment bands with one segment each removed for a small health item. The clearance pass now removes the entire affected connector if any of its chords or either supporting strip goes missing. A regression test checks patches 134 and 277, the reason for rejection and the continued presence of other curves.
+* **Author controls.** The solver respects painted exclusions and per-piece overrides. The connector requires two compatible, unmodified ends. Previously baked decoration is invalidated by format version 5. Rebuild a saved cache to keep the faster loading path. Recheck old manual overrides if the new interpretation changes a run ID.
+
+## Reproducing the review
+
+Install the pinned packs and build the debug host as described in the [review guide](PROCEDURAL-DECORATION.md). Use a clean directory for each set of outputs. The debug scene writes into `screenshots/`. Preserve the previous set before rerunning.
+
+```sh
+mkdir -p screenshots
+dotnet test tests/VortexArena.Tests/VortexArena.Tests.csproj --filter 'FullyQualifiedName~Decor'
+./vx decorate --audit-maps --solve --json > screenshots/decoration-audit.json
+godot --path . --render-thread safe --resolution 960x540 --audio-driver Dummy --rendering-method gl_compatibility res://game/decor/DecorReview.tscn -- finalrage canopy_lab,dojo 0 platform survey
+godot --path . --render-thread safe --resolution 672x378 --audio-driver Dummy --rendering-method gl_compatibility res://game/decor/DecorReview.tscn -- runningman,stormkeep,fuse cycle 0 survey
+```
+
+The optional `platform` argument adds the seven reported poses to Final Rage. Camera origins use the rounded coordinates in the reports plus 22 units for eye height, with vertical fields of view of 74° and 17° for the close-up. These approximate the player views. The offline scene has no weapon or HUD. The review uses seed 47, default variants, 92% detail, 72% wear, 36% clutter and 86% greenery, with custom lights and textures off. The comparison baseline uses the prototype at `1dee03a3` plus the camera code alone. The rotation tests one theme per map, so Final Rage also receives an independent Installation solve.
+
+## Measured results
+
+Both rotations checked 30 maps across 20 themes. The audit checks map and skin coverage, mesh validity, finite positions and the fairness outcome after automatic adjustments. The new audit also checks for incomplete groups of curve segments. A single style per map is a sample of the combinations.
+
+| Across the same rotation | Prototype | Revision | Change |
+|---|---:|---:|---:|
+| Generated pieces | 64,320 | 50,398 | -21.6% |
+| Kit triangles | 13,024,373 | 6,703,091 | -48.5% |
+| Skinned surface runs | 114,811 | 115,866 | +0.9% |
+| Surface batches | 4,999 | 5,043 | +0.9% |
+| Generated lights | 4,641 | 4,641 | +0.0% |
+
+The revised solver built 291 curved connectors on 12 maps. Flat floor patches shared a brush projection in 682 cases across 20 maps. Additional coverage increases some surface counts. Segmenting curved bands also costs individual pieces. Kit triangles exclude the original map and the separate surface skins. Frame time requires separate profiling.
+
+| Map and theme | Pieces before | Pieces after | Wall fields after | Curved connectors | Shared floor patches |
+|---|---:|---:|---:|---:|---:|
+| afterslime · canopy_lab | 4,439 | 2,888 | 46 | 0 | 6 |
+| atelier · cathedral | 1,793 | 2,284 | 88 | 110 | 188 |
+| bromine · dojo | 3,042 | 1,915 | 145 | 0 | 0 |
+| catharsis · elder_runic | 4,195 | 3,265 | 78 | 0 | 0 |
+| finalrage · installation | 989 | 1,013 | 49 | 19 | 41 |
+| fuse · jungle_ruin | 2,909 | 2,285 | 81 | 0 | 12 |
+| runningman · void_platforms | 1,229 | 959 | 29 | 0 | 2 |
+| stormkeep · dojo | 1,535 | 996 | 20 | 18 | 65 |
+
+### The two reported styles
+
+On the seven Final Rage cameras, the Canopy Lab solve changed from 1,403 pieces to 986 and Dojo from 956 to 761. The final counts include 57 and 56 wall assemblies respectively. These two passes are separate from the rotation in the table above. Neither the absolute piece count nor the triangle count measures visual quality. Inspect the relative size of landmarks, unbroken edges and amount of open wall from a player's eye height.
+
+### Stress checks
+
+I also ran three seeds (1, 47 and −31415) and two Detail values (0.50 and 0.92) on Final Rage with Dojo and Canopy Lab, and Runningman with Tideglass. Other dials matched the review recipe. Across those 18 solves I checked mesh validity, the fairness result, automatic panel orientation and completeness of curved segment groups. The three Final Rage bends and the ramp persisted across all 12 Final Rage solves. Dojo had zero foliage clusters. Automatic wall fields vary with the seed and detail.
+
+### Boundaries
+
+The section fitter leaves ambiguous T junctions, incompatible or isolated ends, tight turns, twisted patches and unsupported slopes capped. A sightline through several rooms can show more than one focal screen. The algorithm ranks geometry locally and has no understanding of a match objective's narrative significance. The original map can retain visible special materials, props and small wedges along edges. Collision, pickups and source archives are untouched. The comparison uses the compatibility renderer and static cameras. It does not establish live frame rate, motion stability, Forward+ lighting or parity with a hand-authored level.

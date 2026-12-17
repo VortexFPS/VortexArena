@@ -40,7 +40,7 @@ public partial class DecorReview : Node3D
             var sun = new DirectionalLight3D { RotationDegrees = new Vector3(-55, -35, 0) };
             AddChild(sun);
             string[] args = OS.GetCmdlineUserArgs();
-            if (args.Length == 0) throw new ArgumentException("Expected maps [themes] [spawn index] [panel|survey]");
+            if (args.Length == 0) throw new ArgumentException("Expected maps [themes] [spawn index] [panel|survey|platform]");
             string data = DataPaths.Resolve("res://data");
             using var files = new VirtualFileSystem();
             files.MountContentRoot(data);
@@ -102,6 +102,18 @@ public partial class DecorReview : Node3D
                             _camera.LookAt(ToGodot(view.Target));
                             await Capture((cycle ? "cycle-" : "") + map + "-" + pack.Id + "-" + view.Kind);
                         }
+                        if (map == "finalrage" && args.Contains("platform"))
+                        {
+                            foreach (var (name, x, y, z, yaw, pitch, fov) in PlatformViews)
+                            {
+                                float a = Mathf.DegToRad(yaw), b = Mathf.DegToRad(pitch);
+                                _camera.Fov = fov;
+                                _camera.Position = ToGodot(new Vec(x, y, z + 22));
+                                _camera.LookAt(_camera.Position + new Vector3(Mathf.Cos(a), -Mathf.Tan(b), -Mathf.Sin(a)));
+                                await Capture($"{map}-{id}-{name}");
+                            }
+                            _camera.Fov = 76;
+                        }
                         _camera.Transform = spawnTransform;
                         if (cycle)
                         {
@@ -140,6 +152,18 @@ public partial class DecorReview : Node3D
             GetTree().Quit(1);
         }
     }
+
+    // Rounded player origins and aim from the seven Final Rage reports. Approximate eye height and lens.
+    private static readonly (string Name, int X, int Y, int Z, int Yaw, int Pitch, int Fov)[] PlatformViews =
+    [
+        ("atrium", -277, 196, 347, -25, 5, 74),
+        ("soffit", 798, 1092, 187, 118, -20, 74),
+        ("balcony", -475, 317, 481, -30, 22, 74),
+        ("deck", -258, 226, 355, 6, 37, 74),
+        ("radius", -258, 226, 355, -37, 21, 17),
+        ("column", 208, -220, 251, 30, 49, 74),
+        ("garden", -270, -298, -5, 175, 33, 74),
+    ];
 
     private async Task Capture(string name)
     {

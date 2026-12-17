@@ -101,6 +101,11 @@ internal static class DecorAudit
                             issues.Add($"invalid mesh: {error}");
                             break;
                         }
+                        var rounds = solved.Pieces.Where(p => p.PieceId.Contains(":patch:", StringComparison.Ordinal))
+                            .GroupBy(p => p.PieceId[..p.PieceId.LastIndexOf(':')]).ToArray();
+                        foreach (var round in rounds)
+                            if (round.Count() % VmapGeometryBuilder.DefaultPatchSubdivisions != 0)
+                                issues.Add($"incomplete round: {round.Key}");
                         int batches = 0, skins = 0;
                         foreach (var batch in DecorSkinBatcher.Build(doc, solved.Surfaces))
                         {
@@ -116,6 +121,11 @@ internal static class DecorAudit
                             views = DecorReviewViews.Select(fields).Select(v => new { kind = v.Kind, source = v.Source,
                                 eye = new[] { v.Eye.X, v.Eye.Y, v.Eye.Z }, target = new[] { v.Target.X, v.Target.Y, v.Target.Z } }).ToArray(),
                             pieces = solved.Pieces.Count,
+                            wallFields = solved.Pieces.Count(p => p.TargetClass == DecorTargetClass.Panel &&
+                                !p.AnchorKey.Contains(":return:", StringComparison.Ordinal)),
+                            rounds = rounds.Length, curveSegments = rounds.Sum(r => r.Count()),
+                            sharedFloorPatches = solved.Surfaces.Count(s => s.BrushId == 0 && s.SurfaceRole == SurfaceRole.Floor &&
+                                s.MaskProjection.IsValid),
                             arcades = solved.Pieces.Count(p => p.AnchorKey.Contains(":arcade:", StringComparison.Ordinal)),
                             cornerReturns = solved.Pieces.Count(p => p.AnchorKey.Contains(":return:", StringComparison.Ordinal)),
                             materials = Counts(solved.Surfaces.Select(s => s.Finish.Material.ToString())),

@@ -793,6 +793,72 @@ public sealed class DemoPlayback : IReplayEntitySource, IReplayStateSource, IRep
         }
     }
 
+    /// <summary>
+    /// [T75] The demo time (seconds from the first frame, the playhead's clock) of what a viewer draws at
+    /// <paramref name="replayTime"/> on the REPLAY WORLD's clock (<c>ClientNet.RemoteRenderTime</c>, the camera host's
+    /// clock). Every <see cref="CopyEntities"/> keeps the instant it sampled under its snapshot stamp, and this reads
+    /// that history like <see cref="TryGetViewAngles(int, float, out Vector3)"/> does: blended between the two stamps
+    /// around the time, held across a seek (never blended into a cut), clamped at both ends. A camera path is
+    /// authored in demo time, and the bodies on screen trail the playhead by a snapshot (more at 4×, and the old
+    /// instant for a snapshot after a seek), so evaluating a path at the playhead would lead its subjects; this is
+    /// the instant they are actually drawn at. Paused, every stamp maps to the same instant, so the camera holds
+    /// still. With no history yet it answers the playhead.
+    /// </summary>
+    public double DemoSecondsAtReplayTime(float replayTime)
+    {
+        lock (_sync)
+        {
+            if (_clockHistoryCount == 0 || !float.IsFinite(replayTime))
+                return _playhead;
+            int newer = -1;
+            for (int n = _clockHistoryCount - 1; n >= 0; n--)
+            {
+                ClockSample s = ClockHistoryAt(n);
+                if (s.Stamp <= replayTime)
+                {
+                    if (newer < 0)
+                        return s.Seconds;
+                    ClockSample next = ClockHistoryAt(newer);
+                    if (next.Cut || next.Stamp <= s.Stamp)
+                        return s.Seconds;
+                    double f = Math.Clamp((replayTime - s.Stamp) / (double)(next.Stamp - s.Stamp), 0.0, 1.0);
+                    return s.Seconds + f * (next.Seconds - s.Seconds);
+                }
+                newer = n;
+            }
+            return ClockHistoryAt(0).Seconds;
+        }
+    }
+
+    /// <summary>[T75] One snapshot's stamp on the replay world's clock and the demo time it was sampled at.</summary>
+    private readonly record struct ClockSample(float Stamp, double Seconds, bool Cut);
+
+    private const int ClockHistoryCapacity = 128;
+    private readonly ClockSample[] _clockHistory = new ClockSample[ClockHistoryCapacity];
+    private int _clockHistoryStart, _clockHistoryCount;
+
+    private ClockSample ClockHistoryAt(int n) => _clockHistory[(_clockHistoryStart + n) % ClockHistoryCapacity];
+
+    /// <summary>[T75] Keep this snapshot's sampled demo time (lock held, from <see cref="CopyEntities"/>).</summary>
+    private void RecordClockSample(float replayTime, double seconds, bool cut)
+    {
+        if (_clockHistoryCount > 0)
+        {
+            float lastStamp = ClockHistoryAt(_clockHistoryCount - 1).Stamp;
+            if (lastStamp > replayTime)
+                _clockHistoryCount = 0;          // the replay world's clock went back (a new world): start over
+            else if (lastStamp == replayTime)
+                _clockHistoryCount--;            // the same stamp built twice: the newer copy wins
+        }
+        if (_clockHistoryCount == ClockHistoryCapacity)
+        {
+            _clockHistoryStart = (_clockHistoryStart + 1) % ClockHistoryCapacity;
+            _clockHistoryCount--;
+        }
+        _clockHistory[(_clockHistoryStart + _clockHistoryCount) % ClockHistoryCapacity] = new ClockSample(replayTime, seconds, cut);
+        _clockHistoryCount++;
+    }
+
     /// <summary>[T78] One snapshot's view angles under its replay-clock stamp (recorded ids), and whether the snapshot
     /// was a cut (the first after a seek or a teleporting copy).</summary>
     private sealed class ViewSample
@@ -1115,6 +1181,7 @@ public sealed class DemoPlayback : IReplayEntitySource, IReplayStateSource, IRep
             double sampledAt = lerp ? _currentTime + fraction * (_nextTime - _currentTime) : _currentTime;
             UpdateTimeOffset(replayServerTime - sampledAt);
             RecordViewSample(replayServerTime, lerp ? (float)fraction : 0f, cut: _teleportNextCopy || _rebuiltSinceCopy);
+            RecordClockSample(replayServerTime, sampledAt - _origin, cut: _teleportNextCopy || _rebuiltSinceCopy);
 
             foreach (KeyValuePair<int, NetEntityState> kv in _current)
             {

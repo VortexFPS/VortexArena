@@ -101,6 +101,16 @@ public sealed partial class NetGame : Node3D
     private void DisposeCampath()
     {
         AutosaveCampath(); // [T75 part 2] the unsaved-changes guard at replay end
+        // A preview is a write to cl_camera_director, and that store outlives this replay (ClientViewCvars can be the
+        // shared store). "campath" means nothing outside a replay, so leaving it would silently replace the viewer's
+        // own choice live and start the next replay on a script-less director. Put back what preview displaced.
+        if (_campathDirector is not null)
+        {
+            string current = (ClientViewCvars.GetString("cl_camera_director") ?? "").Trim();
+            if (current.Equals(ScriptedDirector.DirectorName, StringComparison.OrdinalIgnoreCase))
+                ClientViewCvars.Set("cl_camera_director", _campathRestoreDirector ?? "");
+            _campathRestoreDirector = null;
+        }
         if (_campathSampler is { IsValueCreated: true } lazy)
             lazy.Value.Dispose();
         _campathSampler = null;

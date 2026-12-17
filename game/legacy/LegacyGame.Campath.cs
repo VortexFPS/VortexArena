@@ -36,6 +36,21 @@ public sealed partial class LegacyGame
         camera.Core.Register(director);
     }
 
+    /// <summary>[T75] Demo teardown: autosave unsaved script edits, and if a preview left cl_camera_director on
+    /// "campath" (meaningless outside a demo), put back what the preview displaced so the next session starts on the
+    /// viewer's own choice.</summary>
+    private void CampathDemoTeardown()
+    {
+        // The unsaved-changes guard, as the native replay has it: edits made over this .dem go to autosave/.
+        string dir = System.IO.Path.Combine(OS.GetUserDataDir(), "demos", "scripts");
+        if (_demoTimeline is not null && CampathCommands.AutosaveIfDirty(_campath, dir) is { } path)
+            GD.Print($"campath: the script had unsaved changes; saved them to {path}");
+        if (_demoTimeline is not null && _cvars is { } cvars
+            && string.Equals(DesiredDirector(), ScriptedDirector.DirectorName, StringComparison.OrdinalIgnoreCase))
+            cvars.Set(CameraDirectorCvar, _campathRestoreDirector ?? "");
+        _campathRestoreDirector = null;
+    }
+
     /// <summary>[T75] Whether <paramref name="argv"/> is a campath command, run if so (end of the node's frame).</summary>
     private bool RunCampathControl(string[] argv, Action<string> print)
     {

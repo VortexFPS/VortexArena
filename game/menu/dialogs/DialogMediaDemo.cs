@@ -48,6 +48,7 @@ public partial class DialogMediaDemo : QcTab
         _list.ItemSelected += _ => GetScripts();
         _scriptList = new QcNameList(skinColor: false);
         _scriptList.ItemActivated += _ => PlayWithScript();
+        _scriptList.ItemSelected += _ => ShowScriptWarning(); // [T75] say why a script is marked "(other recording?)"
 
         GotoRC(0.5f, 0); SetFirstColumn(CurrentColumn);
             TD(1, 0.6f, Qc.Label("Filter:", 1f));
@@ -123,6 +124,12 @@ public partial class DialogMediaDemo : QcTab
     {
         int i = _scriptList.SelectedItem;
         return i >= 0 && i < _scripts.Count ? _scripts[i] : null;
+    }
+
+    private void ShowScriptWarning()
+    {
+        if (SelectedScript() is { Mismatch: true } script)
+            _scriptStatus.Text = "Warning: " + script.Warnings[0];
     }
 
     private void PlayWithScript()

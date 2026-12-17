@@ -923,6 +923,7 @@ public sealed partial class NetGame : Node3D
         }
         if (IsReplay)
             _botCount = 0;
+        TakeMenuReplayScript(); // [T75] the Demos menu's "Play with script", if it names this demo (NetGame.CampathMenu.cs)
 
         // --- collision: load the map's BSP collision (or .vmap when no .bsp exists / .vmap explicitly requested),
         //     else a flat test floor. Keep existing .bsp loading 100% untouched when a .bsp is present. ---

@@ -411,9 +411,17 @@ public static class CampathCommands
         return false;
     }
 
+    /// <summary>The most numbered autosaves tried for one script name before giving up.</summary>
+    public const int MaxAutosaveSlots = 999;
+
     /// <summary>
     /// [T75] The second unsaved-changes guard: when a replay ends with unsaved edits, they are written to
     /// <c>&lt;scripts&gt;/autosave/&lt;name&gt;.xgcs</c> rather than lost. Returns the file written, or null.
+    /// <para>
+    /// Never over an earlier autosave: that file is the only copy of some other session's unsaved work (a session
+    /// that quit without saving take1, then one that loaded the saved take1 and nudged a key). A taken name gets the
+    /// first free <c>&lt;name&gt;-2</c>, <c>-3</c> … up to <see cref="MaxAutosaveSlots"/>; the user deletes autosaves.
+    /// </para>
     /// </summary>
     public static string? AutosaveIfDirty(CampathSession session, string scriptsDirectory)
     {
@@ -423,9 +431,17 @@ public static class CampathCommands
         var safe = new System.Text.StringBuilder();
         foreach (char c in name)
             safe.Append(char.IsAsciiLetterOrDigit(c) || c is '-' or '_' ? c : '_');
-        if (!TryResolvePath(Path.Combine(scriptsDirectory, "autosave"), safe.ToString(), out string path, out _))
-            return null;
-        return CinematicScriptIo.WriteFile(script, path) is null ? path : null;
+        string dir = Path.Combine(scriptsDirectory, "autosave");
+        for (int slot = 1; slot <= MaxAutosaveSlots; slot++)
+        {
+            string candidate = slot == 1 ? safe.ToString() : string.Create(CultureInfo.InvariantCulture, $"{safe}-{slot}");
+            if (!TryResolvePath(dir, candidate, out string path, out _))
+                return null;
+            if (File.Exists(path))
+                continue;
+            return CinematicScriptIo.WriteFile(script, path) is null ? path : null;
+        }
+        return null;
     }
 
     private static void Select(Args a, ICampathHost host, CampathSession session, Action<string> print)

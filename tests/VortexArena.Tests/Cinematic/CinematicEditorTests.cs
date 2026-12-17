@@ -160,6 +160,23 @@ public class CinematicEditorTests : IDisposable
         Assert.True(CinematicScriptIo.ReadFile(path!).Ok);
     }
 
+    [Fact]
+    public void An_Autosave_Never_Overwrites_An_Earlier_Sessions_Autosave()
+    {
+        // [T75 review] Session 1 quits with unsaved edits to take1; session 2 edits take1 too and quits. Both survive.
+        Run("campath_new take1");
+        KeyAt(1, 0);
+        string first = CampathCommands.AutosaveIfDirty(_session, _dir)!;
+        string firstText = File.ReadAllText(first);
+        KeyAt(2, 5);
+        string? second = CampathCommands.AutosaveIfDirty(_session, _dir);
+        Assert.NotNull(second);
+        Assert.NotEqual(first, second);
+        Assert.EndsWith("take1-2.xgcs", second);
+        Assert.Equal(firstText, File.ReadAllText(first));
+        Assert.EndsWith("take1-3.xgcs", CampathCommands.AutosaveIfDirty(_session, _dir));
+    }
+
     // ---- selection ----
 
     [Fact]
@@ -356,6 +373,43 @@ public class CinematicEditorTests : IDisposable
 
 /// <summary>[T75 part 2] The editor's key layer: its own defaults, independent of the replay layer, every default a
 /// real campath line, and none of them taking a movement key (flying the camera is how keys are set).</summary>
+/// <summary>[T75 review] A timeline drag holds the key it grabbed and is dropped by any edit made mid-drag.</summary>
+public class KeyMarkerDragTests
+{
+    private static TimelineMarker Key(int shot, int key) => new(TimelineMarkerKind.Key, shot, key, 1.5, false);
+
+    [Fact]
+    public void A_Drag_Without_Edits_Releases_The_Grabbed_Key()
+    {
+        var d = new KeyMarkerDrag();
+        Assert.True(d.Begin(Key(1, 2), revision: 7));
+        d.Revalidate(7); // a rebuild for a selection change, no edit
+        Assert.Equal(Key(1, 2), d.End(7));
+        Assert.False(d.Active);
+    }
+
+    [Fact]
+    public void An_Edit_During_The_Drag_Cancels_It_Even_If_The_Release_Comes_First()
+    {
+        var d = new KeyMarkerDrag();
+        d.Begin(Key(0, 3), 4);
+        d.Revalidate(5); // a bound key added a key: numbering changed
+        Assert.False(d.Active);
+        Assert.Null(d.End(5));
+
+        d.Begin(Key(0, 3), 4);
+        Assert.Null(d.End(6)); // the edit landed with no rebuild in between
+    }
+
+    [Fact]
+    public void A_Shot_Start_Marker_Is_Not_Draggable()
+    {
+        var d = new KeyMarkerDrag();
+        Assert.False(d.Begin(new TimelineMarker(TimelineMarkerKind.ShotStart, 1, -1, 2, false), 1));
+        Assert.Null(d.End(1));
+    }
+}
+
 public class CampathEditorKeyLayerTests
 {
     [Fact]
@@ -422,6 +476,49 @@ public class DemoScriptCatalogTests : IDisposable
         Assert.Contains("1 shot", list[1].Label);
         Assert.Empty(DemoScriptCatalog.ForDemo(Path.Combine(_dir, "missing"), "duel.xgd"));
         Assert.Empty(DemoScriptCatalog.ForDemo(_dir, ""));
+    }
+
+    [Fact]
+    public void A_Rescan_Of_Unchanged_Scripts_Parses_Nothing_And_An_Edit_Is_Picked_Up()
+    {
+        // [T75 review] The menu rescans on every highlight move: only changed files may be parsed again.
+        Write("one.xgcs", "duel.xgd");
+        Write("two.xgcs", "ctf.xgd");
+        int before = DemoScriptCatalog.ParseCount;
+        Assert.Single(DemoScriptCatalog.ForDemo(_dir, "duel.xgd"));
+        Assert.Equal(before + 2, DemoScriptCatalog.ParseCount);
+        Assert.Single(DemoScriptCatalog.ForDemo(_dir, "duel.xgd"));
+        Assert.Empty(DemoScriptCatalog.ForDemo(_dir, "other.xgd"));
+        Assert.Equal(before + 2, DemoScriptCatalog.ParseCount);
+
+        Write("two.xgcs", "duel.xgd", 2, 9);
+        File.SetLastWriteTimeUtc(Path.Combine(_dir, "two.xgcs"), DateTime.UtcNow.AddMinutes(1));
+        Assert.Equal(2, DemoScriptCatalog.ForDemo(_dir, "duel.xgd").Count);
+        Assert.Equal(before + 3, DemoScriptCatalog.ParseCount);
+    }
+
+    [Fact]
+    public void A_Same_Named_Different_Recording_Is_Marked_And_Sorted_Last()
+    {
+        // [T75 review] The file name is not the whole binding: parity and length say which recording it was.
+        var made = new CinematicScript { Name = "made" };
+        made.Demo.File = "duel.xgd";
+        made.Demo.BuildParity = 0xAAAA0001;
+        made.Demo.DurationSeconds = 60;
+        made.Demo.DurationTicks = 4320;
+        var shot = new CinematicShot { Start = 1, End = 5, Source = ShotSourceNames.Static };
+        shot.Keys.Add(new PoseKey { Time = 1, Position = Vector3.One });
+        made.Shots.Add(shot);
+        Assert.Null(CinematicScriptIo.WriteFile(made, Path.Combine(_dir, "a-other.xgcs")));
+        Write("b-this.xgcs", "duel.xgd");
+
+        var playing = new CinematicDemoBinding { File = "duel.xgd", BuildParity = 0xAAAA0001, DurationSeconds = 90, DurationTicks = 6480 };
+        List<DemoScriptEntry> list = DemoScriptCatalog.ForDemo(_dir, "/d/duel.xgd", playing);
+        Assert.Equal(new[] { "b-this", "a-other" }, list.Select(e => e.Name));
+        Assert.False(list[0].Mismatch);
+        Assert.True(list[1].Mismatch);
+        Assert.Contains("(other recording?)", list[1].Label);
+        Assert.Contains(list[1].Warnings, w => w.Contains("4320"));
     }
 
     [Fact]

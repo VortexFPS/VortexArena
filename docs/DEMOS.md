@@ -217,8 +217,10 @@ campath_play toggle                     // preview, or stop the preview
 ```
 
 `campath_new` or `campath_load` over unsaved edits refuses once and says so; run the same line again to discard
-them (and `campath_undo` still brings them back). A replay that ends with unsaved edits writes them to
-`<user>/demos/scripts/autosave/<name>.xgcs` and says where.
+them (and `campath_undo` still brings them back). A replay (native or `.dem`) that ends with unsaved edits writes
+them to `<user>/demos/scripts/autosave/<name>.xgcs` and says where. An earlier autosave is never overwritten: the
+next one for the same name is `<name>-2.xgcs`, then `-3`, and so on. Delete old autosaves yourself. Leaving a
+replay while a preview runs puts `cl_camera_director` back to what it was before the preview.
 
 ### The editor (`campath_edit`)
 
@@ -252,8 +254,9 @@ Movement keys are left alone on purpose: flying the camera is how keys are set.
 ### From the Demos menu
 
 Highlight a native (`.xgd`) demo in the menu's Demos tab and the scripts bound to it are listed below it (those in
-`demos/scripts/` whose binding names that demo file, autosaves included). **Play with script** replays the demo and
-previews the script. **Export video** queues `capture demo <demo>-<script> script=<file>` with your
+`demos/scripts/` whose binding names that demo file, autosaves included). A script made over a different recording
+with the same file name (its build or length does not match the demo) is listed last and marked
+`(other recording?)`; select it to see why. **Play with script** replays the demo and previews the script. **Export video** queues `capture demo <demo>-<script> script=<file>` with your
 `capturevideo_*` settings and starts the capture runner (the video covers the script's span; output in
 `capturevideo_dir`). Rendering starts a second game client in the background. `.dem` demos have no script list.
 

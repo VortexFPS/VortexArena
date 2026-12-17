@@ -318,6 +318,7 @@ public sealed partial class LegacyGame
     private void DisposeDemoTimeline()
     {
         _demoControl.Clear();
+        CampathDemoTeardown(); // [T75] autosave unsaved edits; a campath preview must not outlive its demo
         _demoTriggerDriver?.Dispose();
         _demoTriggerDriver = null;
         if (_presentation is { } presentation)

@@ -235,7 +235,7 @@ public partial class CampathTimelineStrip : Control
     private const float Height = 16f;
     private const float HitTolerance = 6f;
     private List<TimelineMarker> _markers = new();
-    private int _dragging = -1;
+    private KeyMarkerDrag _drag; // the grabbed key and the revision it was grabbed at (an edit mid-drag cancels it)
     private float _dragX;
     private bool _dragMoved;
 
@@ -248,8 +248,9 @@ public partial class CampathTimelineStrip : Control
     public void Rebuild()
     {
         _markers = CinematicEditing.Markers(Editor.Session.Script, Editor.Session.SelectedKey);
-        if (_dragging >= _markers.Count)
-            _dragging = -1;
+        _drag.Revalidate(Editor.Session.Revision);
+        if (!_drag.Active)
+            _dragMoved = false;
         QueueRedraw();
     }
 
@@ -294,7 +295,7 @@ public partial class CampathTimelineStrip : Control
             Color k = m.Selected ? new Color(1f, 0.85f, 0.2f) : new Color(1f, 0.5f, 0.2f, 0.85f);
             DrawRect(new Rect2(x - 2, 2, 4, Height - 4), k);
         }
-        if (_dragging >= 0 && _dragMoved)
+        if (_drag.Active && _dragMoved)
             DrawRect(new Rect2(_dragX - 2, 0, 4, Height), new Color(1f, 1f, 1f, 0.9f));
     }
 
@@ -311,23 +312,24 @@ public partial class CampathTimelineStrip : Control
                     return;
                 TimelineMarker m = _markers[hit];
                 Editor.RunCommand(press.DoubleClick ? $"campath_goto {m.Shot}.{m.Key}" : $"campath_select {m.Shot}.{m.Key}");
-                _dragging = press.DoubleClick ? -1 : hit;
+                if (press.DoubleClick)
+                    _drag.Cancel();
+                else
+                    _drag.Begin(m, Editor.Session.Revision);
                 _dragX = press.Position.X;
                 _dragMoved = false;
                 AcceptEvent();
                 break;
             }
-            case InputEventMouseMotion motion when _dragging >= 0:
+            case InputEventMouseMotion motion when _drag.Active:
                 _dragMoved |= Math.Abs(motion.Position.X - _dragX) > 2;
                 _dragX = Math.Clamp(motion.Position.X, 0, w);
                 QueueRedraw();
                 AcceptEvent();
                 break;
-            case InputEventMouseButton { ButtonIndex: MouseButton.Left, Pressed: false } when _dragging >= 0:
+            case InputEventMouseButton { ButtonIndex: MouseButton.Left, Pressed: false } when _drag.Active:
             {
-                TimelineMarker m = _markers[_dragging];
-                _dragging = -1;
-                if (_dragMoved)
+                if (_drag.End(Editor.Session.Revision) is { } m && _dragMoved)
                 {
                     double t = CinematicEditing.XToTime(_dragX, duration, w);
                     Editor.RunCommand(string.Create(CultureInfo.InvariantCulture, $"campath_key move {m.Shot}.{m.Key} {t:0.###} fit"));

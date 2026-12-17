@@ -27,6 +27,48 @@ public enum TimelineMarkerKind : byte
 public readonly record struct TimelineMarker(TimelineMarkerKind Kind, int Shot, int Key, double Time, bool Selected,
     ShotTransition Transition = ShotTransition.Cut, double BlendSeconds = 0);
 
+/// <summary>
+/// [T75] A keyframe drag on the timeline strip. It holds the marker it grabbed (shot.key and kind), not an index into
+/// a list that a rebuild replaces, and the script revision at the press: any edit in between (a bound key adding or
+/// undoing a key, a <c>demo_at</c> macro) renumbers keys, so the drag is dropped instead of retiming whatever key now
+/// carries the old number. Only key markers can be dragged.
+/// </summary>
+public struct KeyMarkerDrag
+{
+    private TimelineMarker _marker;
+    private int _revision;
+
+    /// <summary>True between a press on a key marker and its release (or cancellation).</summary>
+    public bool Active { get; private set; }
+
+    /// <summary>Grab <paramref name="marker"/> at script revision <paramref name="revision"/>. False (and inactive)
+    /// for a shot-start marker.</summary>
+    public bool Begin(TimelineMarker marker, int revision)
+    {
+        Active = marker.Kind == TimelineMarkerKind.Key;
+        _marker = marker;
+        _revision = revision;
+        return Active;
+    }
+
+    /// <summary>A rebuild at <paramref name="revision"/>: an edit since the press cancels the drag.</summary>
+    public void Revalidate(int revision)
+    {
+        if (Active && revision != _revision)
+            Active = false;
+    }
+
+    public void Cancel() => Active = false;
+
+    /// <summary>The release: the grabbed key, or null when the drag was cancelled or the script changed since.</summary>
+    public TimelineMarker? End(int revision)
+    {
+        bool ok = Active && revision == _revision;
+        Active = false;
+        return ok ? _marker : null;
+    }
+}
+
 /// <summary>[T75] One row of the editor's shot list.</summary>
 public readonly record struct ShotRow(int Index, string Source, double Start, double End, ShotTransition Transition,
     double BlendSeconds, int Keys, string Subject, bool ContainsScreenTime)

@@ -388,9 +388,13 @@ selection, the preview state or the shot under the playhead changes.
   the panel (`campath_save <name>`, `campath_load`).
 
 **§7b as built (reduced).** `DialogMediaDemo` lists, under the demo list, the scripts bound to the highlighted `.xgd`
-(`DemoScriptCatalog`: binding file name match, `autosave/` included, at most 256 files read, files over 8 MiB skipped).
-**Play with script** hands the script to the next replay (`NetGame.PendingReplayScript`, consumed once after the
-campath director is registered: `campath_load` + `campath_play`). **Export video** builds `capture demo
+(`DemoScriptCatalog`: binding file name match, `autosave/` included, at most 256 files read, files over 8 MiB skipped;
+each file is parsed once per size/write-time change and only its summary is cached, since the list is rebuilt on every
+highlight move; a script whose parity/length binding disagrees with the demo's header is listed last, marked
+"(other recording?)", and selecting it shows the warning). **Play with script** hands the script to the next replay
+(`ReplayScriptHandoff`: the request names its demo, every replay start takes and clears it, and only a replay of that
+demo uses it, after the campath director is registered: `campath_load` + `campath_play`). Leaving the replay while a
+preview runs puts `cl_camera_director` back to what the preview displaced. **Export video** builds `capture demo
 <demo>-<script> script=<file>` through the T65 `CaptureQueue` with the `capturevideo_*` cvars and starts the capture
 runner (no FPS/size sub-dialog: the cvars are the settings). Not built: New/Edit and the numeric keyframe table, and
 `.dem` demos (the legacy viewer's campath is console-only).

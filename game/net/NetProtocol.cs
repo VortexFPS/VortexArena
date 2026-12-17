@@ -381,4 +381,13 @@ public enum NetControl : byte
     /// carries. Layout: <see cref="VortexArena.Net.Replay.ReplayDiscontinuityWire"/> (which mirrors this value).
     /// Only a replay host or relay sends it; unknown to old clients (dispatch falls through harmlessly).</summary>
     ReplayDiscontinuity = 40,
+
+    /// <summary>[T78] Replay host → viewer (reliable): one RECORDED chat line, re-sent by demo playback (a recorded
+    /// <see cref="ServerPrint"/> re-tagged by <c>VortexArena.Net.Demo.DemoEventIndex.RetagChat</c>, which mirrors
+    /// this value). Same layout as ServerPrint (one string). A separate id so the viewer's chat panel can clear and
+    /// rebuild recorded lines on a seek without touching the replay session's own prints. Only a replay host sends
+    /// it; unknown to old clients (dispatch falls through harmlessly), so, like <see cref="ReplayDiscontinuity"/>, it
+    /// does not bump <see cref="NetProtocol.ProtocolVersion"/> (a bump would change BuildParity and orphan every
+    /// recorded demo).</summary>
+    ReplayChat = 41,
 }

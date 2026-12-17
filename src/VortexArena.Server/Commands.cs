@@ -143,6 +143,14 @@ public sealed partial class Commands
     /// </summary>
     public Action<Player, string>? ChatToPlayer { get; set; }
 
+    /// <summary>
+    /// [T78] Optional demo-recording tap for chat: called ONCE per delivered public/team/spectator message (not per
+    /// recipient) with the QC <c>teamsay</c> value (0 public, &gt;0 team, &lt;0 spectator) and the line recipients saw.
+    /// Private <c>tell</c> messages, minigame-session chat and the faked muted/flood lines never reach it. The host
+    /// decides whether the active recording may keep it (VortexArena.Net.Demo.DemoChatPolicy).
+    /// </summary>
+    public Action<int, string>? ChatRecorded { get; set; }
+
     /// <summary>[T46] Optional server-console echo sink — QC <c>dedicated_print(text)</c>. The chat engine echoes
     /// each delivered public/team/private line to the SERVER console through this (distinct from a client print).</summary>
     public Action<string>? ChatConsole { get; set; }

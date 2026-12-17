@@ -1865,6 +1865,8 @@ public sealed partial class ServerNet : IDisposable
     /// second. Reliable + tiny (~18 bytes). Same field order as <see cref="ClientNet.HandleMatchState"/>.</summary>
     private void SendMatchState()
     {
+        if (TrySendReplayMatchState()) // [T78] a replay shows the recorded match clock
+            return;
         float gameStart = _world.GameStartTime;
         // A mode with no match clock reports NO limit, whatever the cvar happens to say — that is what makes
         // the HUD timer count up (TimerPanel: countUp = increment || timelimit <= 0).
@@ -1920,6 +1922,7 @@ public sealed partial class ServerNet : IDisposable
         _scratchWriter.WriteLong(secretsFound);
         _scratchWriter.WriteULong((uint)mapWeapons);
         _scratchWriter.WriteULong((uint)(mapWeapons >> 32));
+        RecordDemoMatchState(_scratchWriter.WrittenSpan); // [T78] the demo keeps the match clock (game start stays first)
 
         foreach (PeerState st in _peers.Values)   // real network peers (matches BroadcastSnapshots; excludes bots)
             if (st.Accepted && st.Player is not null)
@@ -2330,6 +2333,8 @@ public sealed partial class ServerNet : IDisposable
     /// The last empty graph is reliable so a peer can clear its HUD even after packet loss.</summary>
     private void SendRadarLinks()
     {
+        if (TrySendReplayRadarLinks()) // [T78] a replay shows the recorded radar graph
+            return;
         _radarLinkScratch.Clear();
         if (_world.GameType is VortexArena.Common.Gameplay.Onslaught ons)
             ons.CollectRadarLinks(_radarLinkScratch);
@@ -2353,6 +2358,7 @@ public sealed partial class ServerNet : IDisposable
             _scratchWriter.WriteFloat(seg.B.Y);
             _scratchWriter.WriteByte((byte)(seg.TeamB & 0xFF));
         }
+        RecordDemoRadarLinks(_scratchWriter.WrittenSpan); // [T78]
 
         foreach (PeerState st in _peers.Values)
             if (st.Accepted && st.Player is not null)
@@ -3056,6 +3062,7 @@ public sealed partial class ServerNet : IDisposable
         // scoreboard: mirror the authoritative team totals into the score table so its Version reflects team
         // changes too, then snapshot every player's networked columns + the team totals once (same to all).
         BuildScoreboard();
+        DemoTapAfterScoreboard(); // [T78] record angles/scores/edges; in a replay, swap in the recorded score blocks
 
         _snapshotSeq++;
         if (_snapshotSeq == 0) _snapshotSeq = 1; // 0 is the "no baseline" sentinel
@@ -3148,7 +3155,7 @@ public sealed partial class ServerNet : IDisposable
             _snapshotWriter.WriteBool(sendScoreInfo);
             if (sendScoreInfo)
             {
-                VortexArena.Net.ScoreInfoBlock.Serialize(_snapshotWriter);
+                WriteScoreInfoBlock(_snapshotWriter); // [T78] the recorded layout in a replay
                 st.LastScoreInfoHash = _scoreInfoHash;
                 st.SentScoreInfo = true;
             }
@@ -3161,8 +3168,7 @@ public sealed partial class ServerNet : IDisposable
             _snapshotWriter.WriteBool(sendScores);
             if (sendScores)
             {
-                VortexArena.Net.ScoreboardBlock.Serialize(_snapshotWriter, _scoreRows, _scoreTeams, _scoreRankings,
-                    _scoreSpeedAward, _itemStatsScratch);
+                WriteScoreboardBlock(_snapshotWriter); // [T78] the recorded scoreboard in a replay
                 st.LastScoreVersion = _scoreVersion;
                 st.LastItemStatsHash = itemStatsHash;
             }
@@ -4669,6 +4675,7 @@ public sealed partial class ServerNet : IDisposable
             foreach (PeerState peer in _peers.Values)
                 if (peer.Accepted)
                     SendPacket(peer.PeerId, _eventWriter.WrittenSpan, reliable: true);
+            DemoSink?.RecordEventPacket(_eventWriter.WrittenSpan, reliable: true); // [T78] blasts replay like effects
 
             _fireballBlasts[i] = blast with { Published = true };
         }
@@ -4943,6 +4950,7 @@ public sealed partial class ServerNet : IDisposable
                 if (d.Broadcast is not (NotifBroadcast.All or NotifBroadcast.AllExcept))
                     continue;
                 WriteNotification(_scratchWriter, d);
+                RecordDemoMarker(d); // [T78] frags, flag events, round ends → timeline markers
                 dn++;
             }
             PatchCount(_scratchWriter, dpos, dn);

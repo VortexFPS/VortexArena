@@ -26,6 +26,9 @@ public sealed class ClientNetEntitySource : IInterpolatedEntitySource
 
     public ClientNetEntitySource(System.Func<ClientNet?> client) => _client = client;
 
+    /// <summary>The time <see cref="ClientEntityView"/> draws remote models at — the one property both read.</summary>
+    public float RenderTime => _client()?.RemoteRenderTime ?? 0f;
+
     public void CopyIds(List<int> into)
     {
         if (_client() is { } c)

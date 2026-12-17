@@ -53,16 +53,18 @@ public sealed partial class NetGame : Node3D
 
         RegisterCameraCvarsAndCommands();
 
+        var sampler = new InterpolatedEntitySampler(new ClientNetEntitySource(() => _client));
         var host = new CameraDirectorHost
         {
             Name = "CameraDirectorHost",
-            Sampler = new InterpolatedEntitySampler(new ClientNetEntitySource(() => _client)),
+            Sampler = sampler,
             World = new TraceWorldQuery(
                 () => Api.Services is null ? null : Api.Trace,
                 () => _render?.Pvs,
                 () => _view.MapWarpzones ?? WarpzoneTrace.AmbientManager),
-            // The clock remote models are drawn at, not _renderClock (a snapshot behind it): see RemoteRenderTime.
-            Clock = () => _client?.RemoteRenderTime ?? 0f,
+            // The clock remote models are drawn at (ClientNet.RemoteRenderTime, read through the sampler's own
+            // source so camera and renderer share one property), not _renderClock (a snapshot behind it).
+            Clock = () => sampler.RenderTime,
             DesiredDirector = DesiredCameraDirector,
         };
         host.Core.Register(new FreeFlyDirector());

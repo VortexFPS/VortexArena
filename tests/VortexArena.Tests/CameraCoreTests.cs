@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Numerics;
 using VortexArena.Common.Framework;
 using VortexArena.Common.Gameplay;
@@ -568,6 +569,7 @@ public class CameraDirectorCoreTests
 
     private sealed class EmptySource : IInterpolatedEntitySource
     {
+        public float RenderTime => 0f;
         public void CopyIds(List<int> into) => into.Clear();
         public bool TryGetState(int id, out NetEntityState state) { state = default; return false; }
         public bool TrySampleInterpolated(int id, float time, out Vector3 origin, out Vector3 angles)
@@ -1006,6 +1008,7 @@ public class InterpolatedEntitySamplerTests
         public readonly Dictionary<int, Vector3> Interp = new();
         public int ViewAnglesFor;
         public float LastTime;
+        public float RenderTime { get; set; }
 
         public void CopyIds(List<int> into)
         {
@@ -1073,6 +1076,7 @@ public class InterpolatedEntitySamplerTests
     private sealed class BufferSource : IInterpolatedEntitySource
     {
         public readonly InterpolationBuffer Buffer = new();
+        public float RenderTime => Buffer.Current.Time;
         public void CopyIds(List<int> into) { into.Clear(); into.Add(1); }
         public bool TryGetState(int id, out NetEntityState state)
         {
@@ -1119,5 +1123,108 @@ public class InterpolatedEntitySamplerTests
         Assert.Equal(new Vector3(0f, 90f, 0f), p.Angles);
         Assert.Equal(new Vector3(5f, 6f, 0f), p.ViewAngles);
         Assert.False(sampler.TrySample(99, 0.0, out _));
+    }
+}
+
+/// <summary>
+/// [T77] Camera sampling and model drawing must use ONE clock (ClientNet.RemoteRenderTime). The game side is not
+/// compiled into the test assembly, so the behaviour is tested through the Godot-free adapter and the wiring is
+/// pinned by reading the game sources.
+/// </summary>
+public class CameraRenderClockGuardTests
+{
+    private sealed class ClockSource : IInterpolatedEntitySource
+    {
+        public float RenderTime { get; set; }
+        public readonly List<float> AskedTimes = new();
+        public void CopyIds(List<int> into) { into.Clear(); into.Add(5); }
+        public bool TryGetState(int id, out NetEntityState state)
+        {
+            state = new NetEntityState { Kind = NetEntityKind.Player };
+            return id == 5;
+        }
+        public bool TrySampleInterpolated(int id, float time, out Vector3 origin, out Vector3 angles)
+        {
+            AskedTimes.Add(time);
+            origin = new Vector3(time * 100f, 0f, 0f);
+            angles = Vector3.Zero;
+            return true;
+        }
+        public bool TryGetViewAngles(int id, float time, out Vector3 viewAngles) { viewAngles = default; return false; }
+    }
+
+    [Fact]
+    public void Sampler_RenderTime_Is_The_Source_Render_Clock_And_A_Director_Samples_Exactly_It()
+    {
+        var src = new ClockSource { RenderTime = 41.3125f };
+        var sampler = new InterpolatedEntitySampler(src);
+        Assert.Equal(41.3125, sampler.RenderTime);
+
+        // The host builds ctx.Time from sampler.RenderTime (NetGame.Camera); a director asks for ctx.Time, so the
+        // source is asked for the very instant its renderer draws at — frame after frame, as the clock advances.
+        var follow = new FollowDirector();
+        var w = new FakeWorld();
+        follow.Enter(new CameraContext(sampler.RenderTime, 0f, sampler, w, 5), null);
+        for (int i = 0; i < 3; i++)
+        {
+            src.RenderTime += 1f / 30f;
+            follow.Evaluate(new CameraContext(sampler.RenderTime, 0.016f, sampler, w, 5));
+            Assert.Equal(src.RenderTime, src.AskedTimes[^1]);
+        }
+    }
+
+    private static string Code(params string[] rel)
+    {
+        Assert.NotEqual(TestPaths.Unresolved, TestPaths.RepoRoot);
+        string path = System.IO.Path.Combine(new[] { TestPaths.RepoRoot }.Concat(rel).ToArray());
+        Assert.True(System.IO.File.Exists(path), path);
+        return CameraSourceScan.StripLineComments(System.IO.File.ReadAllText(path));
+    }
+
+    [Fact]
+    public void Renderer_And_Camera_Both_Read_RemoteRenderTime()
+    {
+        // ClientNet names the clock once.
+        Assert.Matches(@"public float RemoteRenderTime\s*=>", Code("game", "net", "ClientNet.cs"));
+
+        // The renderer draws remote models at it...
+        string view = Code("game", "net", "ClientEntityView.cs");
+        Assert.Matches(@"float now = _net\.RemoteRenderTime;", view);
+        Assert.Matches(@"_net\.SampleRemote\(id, now,", view);
+        Assert.DoesNotMatch(@"SampleRemote\([^,]+,\s*(_net\.)?LatestServerTime", view);
+
+        // ...the camera's entity source reports the same property as its render clock...
+        Assert.Matches(@"RenderTime\s*=>\s*_client\(\)\?\.RemoteRenderTime", Code("game", "net", "ClientNetEntitySource.cs"));
+
+        // ...and the host's clock is the sampler's, not a separately chosen one.
+        string wiring = Code("game", "net", "NetGame.Camera.cs");
+        Assert.Matches(@"Clock\s*=\s*\(\)\s*=>\s*sampler\.RenderTime", wiring);
+        Assert.Matches(@"Sampler\s*=\s*sampler\b", wiring);
+        foreach (string f in new[] { "NetGame.Camera.cs", "ClientNetEntitySource.cs" })
+        {
+            string c = Code("game", "net", f);
+            Assert.DoesNotContain("_renderClock", c);
+            Assert.DoesNotContain("LatestServerTime", c);
+        }
+        string host = Code("game", "client", "CameraDirectorHost.cs");
+        Assert.DoesNotContain("_renderClock", host);
+        Assert.DoesNotContain("LatestServerTime", host);
+    }
+}
+
+/// <summary>Reads game/engine sources for the wiring guards (the game assembly is not referenced by the tests).</summary>
+internal static class CameraSourceScan
+{
+    public static string StripLineComments(string code)
+    {
+        var sb = new System.Text.StringBuilder(code.Length);
+        foreach (string line in code.Split('\n'))
+        {
+            string t = line.TrimStart();
+            if (t.StartsWith("//", StringComparison.Ordinal) || t.StartsWith("*", StringComparison.Ordinal))
+                continue;
+            sb.Append(line).Append('\n');
+        }
+        return sb.ToString();
     }
 }

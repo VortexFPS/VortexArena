@@ -23,9 +23,17 @@ using System.Numerics;
 
 namespace VortexArena.Net.Camera;
 
-/// <summary>[T77] The three reads the sampler needs from a client entity table.</summary>
+/// <summary>[T77] The reads the sampler needs from a client entity table.</summary>
 public interface IInterpolatedEntitySource
 {
+    /// <summary>
+    /// The ENTITY render clock of this table: the time its renderer draws every remote model at
+    /// (ClientNet.RemoteRenderTime for the game's table). The camera host takes its <c>CameraContext.Time</c> from
+    /// here (through <see cref="InterpolatedEntitySampler.RenderTime"/>), not from a clock of its own, so camera
+    /// sampling and model drawing read ONE property and cannot drift apart.
+    /// </summary>
+    float RenderTime { get; }
+
     /// <summary>Clear and fill <paramref name="into"/> with every known entity id, ascending.</summary>
     void CopyIds(List<int> into);
 
@@ -61,6 +69,15 @@ public sealed class InterpolatedEntitySampler : IEntitySampler
 
     /// <summary>Only the current two-snapshot window answers correctly (see the file note).</summary>
     public bool IsTimeAddressable => false;
+
+    /// <summary>
+    /// "Now" on the entity render clock — the source's <see cref="IInterpolatedEntitySource.RenderTime"/>, i.e. the
+    /// time the renderer draws remote models at this frame. The camera host's clock is THIS value (NetGame.Camera
+    /// wires <c>Clock = () =&gt; sampler.RenderTime</c>), so a director sampling at <c>ctx.Time</c> asks this sampler
+    /// for exactly the instant the models it films are drawn at. Guarded by
+    /// <c>CameraRenderClockGuardTests</c>.
+    /// </summary>
+    public double RenderTime => _source.RenderTime;
 
     public void GetEntities(List<CameraEntity> into)
     {

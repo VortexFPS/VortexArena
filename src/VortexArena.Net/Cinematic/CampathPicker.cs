@@ -144,6 +144,23 @@ public static class CampathPicker
         return first;
     }
 
+    /// <summary>
+    /// The shot the picker's shot targets (subject, shot look-at) act on: the pinned shot (<c>campath_shot select</c>),
+    /// else the selected keyframe's, else the one under the screen time; −1 when none.
+    /// </summary>
+    public static int TargetShot(CinematicScript? script, int pinnedShot, (int Shot, int Key) selectedKey, double screenTime)
+    {
+        if (script is null || script.Shots.Count == 0)
+            return -1;
+        if (pinnedShot >= 0 && pinnedShot < script.Shots.Count)
+            return pinnedShot;
+        if (selectedKey.Shot >= 0 && selectedKey.Shot < script.Shots.Count && selectedKey.Key >= 0
+            && selectedKey.Key < script.Shots[selectedKey.Shot].Keys.Count)
+            return selectedKey.Shot;
+        int at = script.ShotIndexAt(screenTime);
+        return at >= 0 && script.Shots[at].Contains(screenTime) ? at : -1;
+    }
+
     /// <summary>Whether a shot's keys can be aimed (cinematic and static shots have keys; the others have a subject).</summary>
     public static bool HasKeys(CinematicShot shot) => shot.Source is ShotSourceNames.Cinematic or ShotSourceNames.Static;
 

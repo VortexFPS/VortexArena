@@ -341,3 +341,166 @@ public class CampathEditorUxTests : IDisposable
         Assert.Equal("{}", File.ReadAllText(Path.Combine(_dir, "c.xgcs")));
     }
 }
+
+/// <summary>[T75 follow-up] The Save As / Load dialogs' decisions (<see cref="CampathFileDialog"/>).</summary>
+public class CampathFileDialogTests : IDisposable
+{
+    private readonly string _dir = Path.Combine(Path.GetTempPath(), "va-campath-files-" + Guid.NewGuid().ToString("N"));
+
+    public CampathFileDialogTests() => Directory.CreateDirectory(_dir);
+
+    public void Dispose()
+    {
+        try { Directory.Delete(_dir, true); } catch (IOException) { }
+    }
+
+    [Theory]
+    [InlineData("take1", true)]
+    [InlineData("take 1.xgcs", true)]
+    [InlineData("  spaced  ", true)]
+    [InlineData("", false)]
+    [InlineData(".hidden", false)]
+    [InlineData("..", false)]
+    [InlineData("a/b", false)]
+    [InlineData("a\\b", false)]
+    [InlineData("q\"uote", false)]
+    [InlineData("semi;colon", false)]
+    [InlineData("$cvar", false)]
+    [InlineData("tab\tname", false)]
+    public void Names_Are_Plain_File_Names_The_Console_Takes_Whole(string name, bool ok)
+    {
+        Assert.Equal(ok, CampathFileDialog.IsValidName(name, out string? error));
+        Assert.Equal(ok, error is null);
+        Assert.False(CampathFileDialog.IsValidName(new string('x', CampathFileDialog.MaxNameLength + 1), out _));
+    }
+
+    [Fact]
+    public void Save_As_Asks_Before_Overwriting_Another_Script_But_Not_The_Open_One()
+    {
+        string other = Path.Combine(_dir, "other.xgcs");
+        File.WriteAllText(other, "{}");
+        CampathSavePlan fresh = CampathFileDialog.PlanSaveAs(_dir, "new.xgcs", currentPath: null);
+        Assert.True(fresh.Ok);
+        Assert.False(fresh.Overwrites);
+        Assert.Equal(Path.Combine(_dir, "new.xgcs"), fresh.Path);
+        Assert.Equal("campath_save \"new\"", fresh.Command);
+
+        CampathSavePlan over = CampathFileDialog.PlanSaveAs(_dir, "other", currentPath: null);
+        Assert.True(over.Overwrites);
+        Assert.False(CampathFileDialog.PlanSaveAs(_dir, "other", currentPath: other).Overwrites); // it is the open one
+
+        CampathSavePlan bad = CampathFileDialog.PlanSaveAs(_dir, "../x", null);
+        Assert.False(bad.Ok);
+        Assert.Equal("", bad.Command);
+    }
+
+    [Fact]
+    public void Save_As_Command_Writes_What_The_Plan_Said()
+    {
+        var host = new FakeHost(_dir);
+        var session = new CampathSession();
+        var output = new List<string>();
+        CampathCommands.Run(new[] { "campath_key", "add" }, host, session, output.Add);
+        CampathSavePlan plan = CampathFileDialog.PlanSaveAs(_dir, "my take", session.Path);
+        // The console splits on spaces outside quotes: the dialog's line keeps the name whole.
+        var argv = new List<string>();
+        foreach (System.Text.RegularExpressions.Match m in System.Text.RegularExpressions.Regex.Matches(plan.Command, "\"([^\"]*)\"|(\\S+)"))
+            argv.Add(m.Groups[1].Success ? m.Groups[1].Value : m.Groups[2].Value);
+        CampathCommands.Run(argv, host, session, output.Add);
+        Assert.True(File.Exists(plan.Path), string.Join("\n", output));
+        Assert.Equal(plan.Path, session.Path);
+    }
+
+    [Fact]
+    public void Load_Over_Unsaved_Edits_Asks_Then_Runs_The_Guarded_Line_Twice()
+    {
+        var session = new CampathSession();
+        Assert.False(CampathFileDialog.LoadNeedsConfirm(session));
+        session.Script = new CinematicScript();
+        session.Dirty = true;
+        Assert.True(CampathFileDialog.LoadNeedsConfirm(session));
+        Assert.Single(CampathFileDialog.LoadCommands("/s/a.xgcs", dirty: false, discardConfirmed: false)!);
+        Assert.Equal(2, CampathFileDialog.LoadCommands("/s/a.xgcs", dirty: true, discardConfirmed: true)!.Count);
+        Assert.Equal("campath_load \"/s/a.xgcs\"", CampathFileDialog.LoadCommands("/s/a.xgcs", true, false)![0]);
+        Assert.Null(CampathFileDialog.LoadCommands("/s/a\"b.xgcs", false, false));
+
+        // Against the real guard: the doubled line replaces the dirty script.
+        var host = new FakeHost(_dir);
+        var saved = new CinematicScript { Name = "saved", Demo = host.PlayingDemo };
+        saved.Shots.Add(PathShot(0, 2, Key(0, 1, 2, 3)));
+        string path = Path.Combine(_dir, "saved.xgcs");
+        Assert.Null(CinematicScriptIo.WriteFile(saved, path));
+        var output = new List<string>();
+        foreach (string line in CampathFileDialog.LoadCommands(path, session.Dirty, discardConfirmed: true)!)
+            CampathCommands.Run(new[] { "campath_load", path }, host, session, output.Add);
+        Assert.Equal("saved", session.Script!.Name);
+        Assert.False(session.Dirty);
+    }
+
+    [Fact]
+    public void Rename_Refuses_Autosaves_Same_Names_And_Taken_Names()
+    {
+        File.WriteAllText(Path.Combine(_dir, "taken.xgcs"), "{}");
+        var entry = new DemoScriptEntry("take1", Path.Combine(_dir, "take1.xgcs"), 1, 0, 1, Autosave: false);
+        Assert.Equal("campath_rename \"take1\" \"final\"", CampathFileDialog.RenameCommand(_dir, entry, "final.xgcs", out string? e));
+        Assert.Null(e);
+        Assert.Null(CampathFileDialog.RenameCommand(_dir, entry, "take1", out e));
+        Assert.Contains("already", e);
+        Assert.Null(CampathFileDialog.RenameCommand(_dir, entry, "taken", out e));
+        Assert.Contains("exists", e);
+        Assert.Null(CampathFileDialog.RenameCommand(_dir, entry, "bad/name", out e));
+        Assert.Null(CampathFileDialog.RenameCommand(_dir, entry with { Autosave = true }, "x", out e));
+        Assert.Contains("autosave", e);
+    }
+
+    [Fact]
+    public void Suggested_Name_And_The_Listed_Scripts_Follow_The_Playing_Demo()
+    {
+        var session = new CampathSession();
+        var playing = new CinematicDemoBinding { File = "duel.dem", Kind = "dem" };
+        Assert.Equal("duel", CampathFileDialog.SuggestedName(session, playing));
+        session.Script = new CinematicScript { Name = "take2" };
+        Assert.Equal("take2", CampathFileDialog.SuggestedName(session, playing));
+        session.Path = Path.Combine(_dir, "file3.xgcs");
+        Assert.Equal("file3", CampathFileDialog.SuggestedName(session, playing));
+
+        var mine = new CinematicScript { Name = "mine", Demo = playing.Clone() };
+        mine.Shots.Add(PathShot(0, 2, Key(0, 1, 2, 3)));
+        var theirs = new CinematicScript { Name = "theirs", Demo = new CinematicDemoBinding { File = "other.dem", Kind = "dem" } };
+        theirs.Shots.Add(PathShot(0, 2, Key(0, 1, 2, 3)));
+        Assert.Null(CinematicScriptIo.WriteFile(mine, Path.Combine(_dir, "mine.xgcs")));
+        Assert.Null(CinematicScriptIo.WriteFile(theirs, Path.Combine(_dir, "theirs.xgcs")));
+        DemoScriptEntry listed = Assert.Single(CampathFileDialog.List(_dir, playing));
+        Assert.Equal("mine", listed.Name);
+        Assert.False(listed.Mismatch);
+        Assert.Empty(CampathFileDialog.List(_dir, new CinematicDemoBinding()));
+    }
+
+    [Fact]
+    public void Picker_Target_Shot_Prefers_The_Pin_Then_The_Selected_Key_Then_The_Playhead()
+    {
+        var s = new CinematicScript();
+        s.Shots.Add(PathShot(0, 2, Key(0, 0, 0, 0), Key(1, 1, 0, 0)));
+        s.Shots.Add(Follow(2, 4, 1));
+        Assert.Equal(1, CampathPicker.TargetShot(s, -1, (-1, -1), 3));
+        Assert.Equal(0, CampathPicker.TargetShot(s, -1, (0, 1), 3));
+        Assert.Equal(1, CampathPicker.TargetShot(s, 1, (0, 1), 0.5));
+        Assert.Equal(-1, CampathPicker.TargetShot(s, -1, (-1, -1), 10)); // after the last shot: none
+        Assert.Equal(-1, CampathPicker.TargetShot(null, -1, (-1, -1), 0));
+    }
+
+    [Fact]
+    public void Roster_Players_Are_Present_When_The_Sampler_Has_Them()
+    {
+        var sampler = new FnSampler();
+        sampler.Entities[8193] = _ => new EntityPose(Vector3.Zero, Vector3.Zero);
+        List<CampathPlayer> list = CampathPicker.FromRoster(new[] { (1, "a", 3), (2, "b", 4), (0, "nobody", 0) }, sampler,
+            VortexArena.Net.Demo.DemoPlayback.RemapId);
+        Assert.Equal(2, list.Count);
+        Assert.True(list[0].Present);
+        Assert.False(list[1].Present);
+        Assert.All(CampathPicker.FromRoster(new[] { (1, "a", 3) }, null, id => id), p => Assert.True(p.Present));
+        Assert.Equal(1, VortexArena.Net.Demo.DemoPlayback.RecordedPlayerId(VortexArena.Net.Demo.DemoPlayback.RemapId(1)));
+        Assert.Equal(0, VortexArena.Net.Demo.DemoPlayback.RecordedPlayerId(5));
+    }
+}

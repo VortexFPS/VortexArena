@@ -35,6 +35,20 @@ public partial class CinematicEditor : Control
     /// <summary>The in-world path (owned by the host's 3D scene; this panel feeds and shows it).</summary>
     public CinematicPathGizmo? Gizmo { get; init; }
 
+    /// <summary>[T75] The demo's players for the picker (the host's <c>ICampathHost.ListPlayers</c>).</summary>
+    public required Func<IReadOnlyList<CampathPlayer>> Players { get; init; }
+
+    /// <summary>[T75] The playing demo, as a script binds to it (the Load dialog lists that demo's scripts).</summary>
+    public required Func<CinematicDemoBinding> PlayingDemo { get; init; }
+
+    /// <summary>[T75] Where bare script names are read and written (demos/scripts/).</summary>
+    public required string ScriptsDirectory { get; init; }
+
+    private CinematicEditorPopup _popup = null!;
+    private Button _keyLookAt = null!;
+    private Button _shotLookAt = null!;
+    private Button _subject = null!;
+
     /// <summary>True while the cursor is free for the panel (the host gives the cursor to the UI then).</summary>
     public bool Pointing { get; set; } = true;
 
@@ -93,6 +107,18 @@ public partial class CinematicEditor : Control
             Btn("+ Static", "campath_shot add static", "Add a fixed shot at the camera"),
             Btn("Fly / point", "campath_edit cursor", "Capture the mouse to fly the camera, or free it for this panel"),
             Btn("Close", "campath_edit 0", "Close the editor")));
+        // [T75 follow-up] The player picker and the look-at toggles: each pick runs one campath line.
+        _subject = UiBtn("Subject…", "Who the shot watches (a follow, action or director shot): pick a player", () => OpenPicker(CampathPickTarget.ShotSubject));
+        col.AddChild(Row(
+            UiBtn("+ Follow…", "Add a shot following a player from the playhead (chase or first person)", () => OpenPicker(CampathPickTarget.FollowShot)),
+            UiBtn("+ Action…", "Add an action-camera shot on a player from the playhead", () => OpenPicker(CampathPickTarget.ActionShot)),
+            _subject));
+        _keyLookAt = UiBtn("Key look-at…", "Aim the selected keyframe at a player (again: back to its stored angles)", () => ToggleLookAt(CampathPickTarget.KeyLookAt));
+        _shotLookAt = UiBtn("Shot look-at…", "Aim every keyframe of the shot at a player (again: back to the stored angles)", () => ToggleLookAt(CampathPickTarget.ShotLookAt));
+        col.AddChild(Row(_keyLookAt, _shotLookAt));
+        col.AddChild(Row(
+            UiBtn("Save As…", "Save the script under a name (asks before overwriting another script)", () => _popup.OpenSaveAs()),
+            UiBtn("Load…", "Open a script made for this demo; rename one", () => _popup.OpenLoad())));
 
         _selected = new Label { AutowrapMode = TextServer.AutowrapMode.WordSmart };
         col.AddChild(_selected);
@@ -107,6 +133,71 @@ public partial class CinematicEditor : Control
 
         _strip = new CampathTimelineStrip { Name = "CampathTimelineStrip", Editor = this };
         AddChild(_strip);
+        _popup = new CinematicEditorPopup { Name = "CinematicEditorPopup", Editor = this };
+        AddChild(_popup);
+    }
+
+    /// <summary>[T75] A panel button that opens a dialog (no console line of its own).</summary>
+    private static Button UiBtn(string text, string tooltip, Action pressed)
+    {
+        var b = new Button { Text = text, FocusMode = FocusModeEnum.None, ClipText = true, TooltipText = tooltip };
+        b.Pressed += pressed;
+        return b;
+    }
+
+    /// <summary>[T75] The shot the picker's shot targets act on (pinned, the selected key's, or at the playhead).</summary>
+    private int TargetShot() => CampathPicker.TargetShot(Session.Script, Session.SelectedShot, Session.SelectedKey, ScreenTime());
+
+    private void OpenPicker(CampathPickTarget target)
+    {
+        int shot = target is CampathPickTarget.ShotSubject or CampathPickTarget.ShotLookAt ? TargetShot() : -1;
+        CinematicScript? s = Session.Script;
+        int current = 0;
+        switch (target)
+        {
+            case CampathPickTarget.ShotSubject:
+                if (s is null || shot < 0 || !CampathPicker.TakesSubject(s.Shots[shot]))
+                {
+                    Hint("select a follow, action or director shot first (click it in the list)");
+                    return;
+                }
+                current = s.Shots[shot].SubjectId;
+                break;
+            case CampathPickTarget.ShotLookAt:
+                if (s is null || shot < 0 || !CampathPicker.HasKeys(s.Shots[shot]))
+                {
+                    Hint("select a cinematic or static shot first");
+                    return;
+                }
+                current = Math.Max(0, CampathPicker.ShotLookAt(s.Shots[shot]));
+                break;
+            case CampathPickTarget.KeyLookAt:
+                current = CampathPicker.SelectedKeyLookAt(s, Session.SelectedKey);
+                break;
+        }
+        _popup.OpenPicker(target, shot, current);
+    }
+
+    /// <summary>[T75] A one-line note in the panel (in place of the undo line until the next redraw).</summary>
+    private void Hint(string text)
+    {
+        _history.Text = text;
+        _history.Modulate = new Color(1f, 0.8f, 0.5f);
+    }
+
+    /// <summary>[T75] The look-at toggles: set → clear it; unset → pick who.</summary>
+    private void ToggleLookAt(CampathPickTarget target)
+    {
+        if (target == CampathPickTarget.KeyLookAt && CampathPicker.SelectedKeyLookAt(Session.Script, Session.SelectedKey) == 0
+            && (Session.SelectedKey.Shot < 0 || Session.Script is null))
+        {
+            Hint("select a keyframe first (click it on the timeline)");
+            return;
+        }
+        if (CampathPicker.ToggleLookAt(Session.Script, target, Session.SelectedKey, TargetShot()) is { } clear)
+            RunCommand(clear);
+        else
+            OpenPicker(target);
     }
 
     private static HBoxContainer Row(params Control[] items)
@@ -167,11 +258,19 @@ public partial class CinematicEditor : Control
             PoseKey k = s.Shots[si].Keys[ki];
             _selected.Text = string.Create(CultureInfo.InvariantCulture,
                 $"Key {si}.{ki} at {ReplayCommandParsing.FormatTime(k.Time)}  ({k.Position.X:0}, {k.Position.Y:0}, {k.Position.Z:0})"
-                + $"{(k.Fov > 0 ? $"  fov {k.Fov:0}" : "")}{(k.Ease != KeyEase.Linear ? $"  {k.Ease.ToString().ToLowerInvariant()}" : "")}");
+                + $"{(k.Fov > 0 ? $"  fov {k.Fov:0}" : "")}{(k.Ease != KeyEase.Linear ? $"  {k.Ease.ToString().ToLowerInvariant()}" : "")}"
+                + $"{(k.LookAtId != 0 ? $"  looks at {DescribeSubject(k.LookAtId)}" : "")}");
         }
         else
             _selected.Text = "No keyframe selected (click one on the timeline)";
         _history.Text = Session.History.NextUndo is { } u ? $"Undo: {u}" : "Nothing to undo";
+        _history.Modulate = new Color(1, 1, 1, 0.7f);
+        int keyLook = CampathPicker.SelectedKeyLookAt(s, Session.SelectedKey);
+        _keyLookAt.Text = keyLook != 0 ? $"Key looks at {keyLook} ×" : "Key look-at…";
+        int target = TargetShot();
+        int shotLook = s is not null && target >= 0 ? CampathPicker.ShotLookAt(s.Shots[target]) : 0;
+        _shotLookAt.Text = shotLook > 0 ? $"Shot looks at {shotLook} ×" : shotLook < 0 ? "Shot look-at (mixed) ×" : "Shot look-at…";
+        _subject.Text = s is not null && target >= 0 && s.Shots[target].SubjectId > 0 ? $"Subject {s.Shots[target].SubjectId}…" : "Subject…";
 
         foreach (Button b in _keyedButtons)
         {

@@ -190,6 +190,24 @@ public class CinematicEditorTests : IDisposable
         Assert.Equal((-1, -1), _session.SelectedKey);
     }
 
+    [Fact]
+    public void The_Selection_Follows_Its_Key_Through_Renumbering_Edits()
+    {
+        KeyAt(2, 0);
+        KeyAt(4, 10);
+        Run("campath_select 0.1");                              // the key at 4
+        KeyAt(3, 5);                                            // a key before it: it becomes 0.2
+        Assert.Equal((0, 2), _session.SelectedKey);
+        Run("campath_key move 0.0 5 fit");                      // a key moved past it: 0.1 again
+        Assert.Equal((0, 1), _session.SelectedKey);
+        Assert.Equal(4.0, Script.Shots[0].Keys[1].Time);
+        Run("campath_key move sel 1 fit");                      // the selected key itself, to the front
+        Assert.Equal((0, 0), _session.SelectedKey);
+        Run("campath_new other");                               // the script replaced: no selection
+        Run("campath_new other");
+        Assert.Equal((-1, -1), _session.SelectedKey);
+    }
+
     // ---- the timeline drag ----
 
     [Fact]

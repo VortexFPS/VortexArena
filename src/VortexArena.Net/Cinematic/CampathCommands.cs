@@ -318,10 +318,35 @@ public static class CampathCommands
         CampathHistory.Snapshot? before = Editing.Contains(name) ? CampathHistory.Capture(session, JoinArgs(argv)) : null;
         int revision = session.Revision;
         CinematicScript? script = session.Script;
+        PoseKey? selected = before is not null ? SelectedKeyOf(session) : null;
         RunCore(name, a, host, session, print);
         if (before is not null && (session.Revision != revision || !ReferenceEquals(script, session.Script)))
+        {
             session.History.Push(before);
+            // The selection follows its keyframe through edits that renumber keys (an add before it, a move past
+            // it, a shot split) and clears when the key is gone or the script was replaced.
+            session.SelectedKey = selected is not null && ReferenceEquals(script, session.Script) ? Locate(session.Script!, selected) : (-1, -1);
+        }
         return true;
+    }
+
+    private static PoseKey? SelectedKeyOf(CampathSession session)
+    {
+        (int si, int ki) = session.SelectedKey;
+        return session.Script is { } s && si >= 0 && si < s.Shots.Count && ki >= 0 && ki < s.Shots[si].Keys.Count
+            ? s.Shots[si].Keys[ki]
+            : null;
+    }
+
+    private static (int, int) Locate(CinematicScript s, PoseKey key)
+    {
+        for (int si = 0; si < s.Shots.Count; si++)
+        {
+            int ki = s.Shots[si].Keys.IndexOf(key);
+            if (ki >= 0)
+                return (si, ki);
+        }
+        return (-1, -1);
     }
 
     private static string JoinArgs(IReadOnlyList<string> argv)
@@ -945,13 +970,9 @@ public static class CampathCommands
         CinematicShot shot = s.Shots[si];
         shot.Keys.RemoveAt(ki);
         session.Dirty = true;
-        if (session.SelectedKey.Shot == si)
-            session.SelectedKey = session.SelectedKey.Key == ki ? (-1, -1)
-                : session.SelectedKey.Key > ki ? (si, session.SelectedKey.Key - 1) : session.SelectedKey;
         if (shot.Keys.Count == 0 && shot.Source is ShotSourceNames.Cinematic or ShotSourceNames.Static)
         {
             s.Shots.RemoveAt(si);
-            session.SelectedKey = (-1, -1);
             if (session.SelectedShot >= s.Shots.Count)
                 session.SelectedShot = -1;
             print($"campath: deleted key {si}.{ki}, the shot's last; shot {si} removed");
@@ -986,8 +1007,6 @@ public static class CampathCommands
         shot.SortKeys();
         session.Dirty = true;
         int now = shot.Keys.IndexOf(key);
-        if (session.SelectedKey == (si, ki))
-            session.SelectedKey = (si, now);
         if (fit)
             CinematicEditing.FitShotToKeys(s, si, wrapStart, wrapEnd);
         string outside = shot.Contains(t) ? "" : $" (outside the shot's {ReplayCommandParsing.FormatTime(shot.Start)}-{ReplayCommandParsing.FormatTime(shot.End)}: it shapes the curve but is never reached; campath_shot range)";

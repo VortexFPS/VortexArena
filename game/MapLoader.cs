@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using Godot;
 using VortexArena.Formats.Bsp;
 using VortexArena.Formats.Materials;
+using VortexArena.Formats.Vfs;
 using VortexArena.Engine.Collision;
 using VortexArena.Game.Loaders;
 using NVec3 = System.Numerics.Vector3;
@@ -509,7 +510,10 @@ public static class MapLoader
         if (def is not null)
             return def.Dp.Camera; // authoritative: dpcamera == a portal window; rims/backdrops stay normal faces
         string n = name.ToLowerInvariant();
-        return n.Contains("/portals/") || n.StartsWith("portals/", StringComparison.Ordinal)
+        // A single downloaded map can lack the shared pack containing dp_camera.
+        // Match only the window, never its coplanar edge art or backdrop.
+        return n.EndsWith("/effects_warpzone/wavy", StringComparison.Ordinal)
+            || n.Contains("/portals/") || n.StartsWith("portals/", StringComparison.Ordinal)
             || n.Contains("portals_") || n.Contains("mirror");
     }
 
@@ -590,17 +594,27 @@ public static class MapLoader
         // Coplanar grouping: quantize each face's plane (Quake normal direction + plane distance) so the (often
         // several) faces of one warpzone surface collapse into a single window mesh. Decor also groups by texture
         // (a rim and a backdrop must not merge even if somehow coplanar).
-        var groupFaces = new Dictionary<(long, long, long, long, int), List<int>>();
-        var groupPlane = new Dictionary<(long, long, long, long, int), (NVec3 NSum, NVec3 OSum, int N, int Lm)>();
+        // Two moving windows can be coplanar at load and separate later. Keep each
+        // inline model's mesh independent and retain its identity for late joins.
+        var groupFaces = new Dictionary<(long, long, long, long, int, int Brush), List<int>>();
+        var groupPlane = new Dictionary<(long, long, long, long, int, int), (NVec3 NSum, NVec3 OSum, int N, int Lm)>();
         foreach (int fi in faces)
         {
             BspFace face = bsp.Faces[fi];
             FacePlaneQuake(bsp, face, out NVec3 nq, out NVec3 oq);
             NVec3 nn = nq.LengthSquared() > 1e-9f ? NVec3.Normalize(nq) : new NVec3(0f, 0f, 1f);
+            int brush = 0;
+            for (int m = 1; m < bsp.Models.Length; m++)
+            {
+                var model = bsp.Models[m];
+                if (fi < model.FirstFace || fi >= model.FirstFace + model.FaceCount) continue;
+                brush = m;
+                break;
+            }
             var key = (
                 (long)MathF.Round(nn.X * 32f), (long)MathF.Round(nn.Y * 32f), (long)MathF.Round(nn.Z * 32f),
                 (long)MathF.Round(NVec3.Dot(oq, nn) / 8f), // 8-unit plane-distance buckets
-                decor ? face.TextureIndex : 0);
+                decor ? face.TextureIndex : 0, brush);
             if (!groupFaces.TryGetValue(key, out List<int>? list))
             {
                 list = new List<int>();
@@ -613,7 +627,7 @@ public static class MapLoader
         }
 
         int built = 0;
-        foreach (KeyValuePair<(long, long, long, long, int), List<int>> kv in groupFaces)
+        foreach (var kv in groupFaces)
         {
             var sb = new SurfaceBuilder();
             int tex = bsp.Faces[kv.Value[0]].TextureIndex;
@@ -662,9 +676,36 @@ public static class MapLoader
                 // WarpzoneManager zones (also Quake). NOT Coords-converted — the renderer reads them back as Quake.
                 mi.SetMeta("wz_origin", new Vector3(planeO.X, planeO.Y, planeO.Z));
                 mi.SetMeta("wz_normal", new Vector3(planeN.X, planeN.Y, planeN.Z));
+                // The camera override replaces the whole material. Carry the authored
+                // refraction stage over to it, leaving plain monitors untouched.
+                if (cameraModel == 0 && assets.GetShader(bsp.Textures[tex].ShaderName) is { Dp.Refract: { } refract } def)
+                {
+                    foreach (var stage in def.Stages)
+                    {
+                        if (stage.IsLightmap || string.IsNullOrEmpty(stage.MapTexture)) continue;
+                        var normal = assets.LoadTexture(AssetPaths.StripImageExtension(stage.MapTexture) + "_norm");
+                        // Generic linked windows (Glowplant) have only a transparent
+                        // stage. Use the shared warpzone waves when no normal was authored.
+                        Vector2 scroll = Vector2.Zero;
+                        if (normal is null)
+                        {
+                            normal = assets.LoadTexture("textures/effects_warpzone/wavy_norm");
+                            if (normal is null) continue;
+                            scroll = new Vector2(0.06f, 0.06f);
+                        }
+                        foreach (var mod in stage.TcMods)
+                            if (mod.Type == TcModType.Scroll) scroll += new Vector2(mod.P(0), mod.P(1));
+                        mi.SetMeta("wz_normal_map", normal);
+                        mi.SetMeta("wz_scroll", scroll);
+                        mi.SetMeta("wz_refract", refract.Factor);
+                        break;
+                    }
+                }
             }
             if (cameraModel != 0)
                 mi.SetMeta("wz_camera_model", cameraModel);
+            else if (kv.Key.Brush > 0)
+                mi.SetMeta("wz_brush", "*" + kv.Key.Brush);
             portalsRoot.AddChild(mi);
             built++;
         }

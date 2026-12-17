@@ -32,8 +32,8 @@ namespace VortexArena.Game.Client;
 ///
 /// <para><b>What differs from DarkPlaces:</b> the reflection's texels are spread over the visible water rather
 /// than over the screen, so a distant shore is sharper and the water at one's feet softer than there; the
-/// reflection's distortion is in that texture's units; the refraction can pick up something in front of the
-/// surface near its silhouette (DarkPlaces clips it away); the local player's own body is not in a reflection
+/// reflection's distortion uses screen derivatives. A foreground depth check protects refraction at silhouettes.
+/// The local player's own body is not in a reflection
 /// (the native client does not draw it at all); water on a brush model (a moving pool) keeps the plain look.</para>
 /// </summary>
 public sealed partial class WaterRenderer : Node
@@ -86,7 +86,6 @@ public sealed partial class WaterRenderer : Node
         public Vector3 Normal;       // unit, towards the side the water is seen from
         public float Dist;           // dot(Normal, p) on the plane
         public Aabb Bounds;
-        public Vector3 NormalSum;
         public readonly List<(ShaderMaterial Material, WaterMaterial Source)> Materials = new();
         public SubViewport? Viewport;
         public Camera3D? Camera;
@@ -97,7 +96,6 @@ public sealed partial class WaterRenderer : Node
     private readonly List<Plane> _planes = new();
     private int _scannedGeneration = -1, _seenGeneration = -1;
     private bool _applied;
-    private Vector2I _size;
 
     public override void _Process(double delta)
     {
@@ -170,7 +168,6 @@ public sealed partial class WaterRenderer : Node
                 material.SetShaderParameter("reflection_vp", _matrix);
             }
         }
-        _size = size;
     }
 
     private Projection _matrix;
@@ -241,7 +238,8 @@ public sealed partial class WaterRenderer : Node
             plane.Viewport.AddChild(plane.Camera);
             AddChild(plane.Viewport);
         }
-        if (plane.Viewport.Size != size && size != _size) plane.Viewport.Size = size;   // a setting changed: rare
+        // A previously hidden plane may have missed the frame the setting changed.
+        if (plane.Viewport.Size != size) plane.Viewport.Size = size;
         Camera3D camera = plane.Camera!;
         // A water render draws neither water (its shader tests the bit) nor the first-person weapon.
         camera.CullMask = eye.CullMask & ~(DpSurfaceShaderGen.WaterRenderSkipBit | ViewModelRenderFx.RenderLayerBit);
@@ -252,6 +250,8 @@ public sealed partial class WaterRenderer : Node
         if (!plane.Rendering)
         {
             plane.Rendering = true;
+            if (Net.CameraTrace.Active)
+                GD.Print($"[water] reflection {size} at {plane.Bounds.GetCenter()}");
             plane.Viewport.RenderTargetUpdateMode = SubViewport.UpdateMode.Always;
         }
         return true;

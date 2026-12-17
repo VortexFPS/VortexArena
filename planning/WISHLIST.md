@@ -1,4 +1,4 @@
-# XonoticGodot — Wishlist / shelved items
+# VortexArena — Wishlist / shelved items
 
 Deferred, non-blocking polish. Each entry: what it is, why it's shelved, and a sketch of how to do it.
 
@@ -13,7 +13,7 @@ guide lists).
 
 **Why shelved:** Godot's `Label` only offers clip / ellipsis (`TextOverrunBehavior`) / autowrap — there is no
 horizontal-scale ("condense") mode. Our labels currently fit, ellipsize, or wrap instead of condensing, which is
-visually close in almost all cases (XonoticGodot labels rarely overflow). Implementing a true squeeze is disproportionate
+visually close in almost all cases (VortexArena labels rarely overflow). Implementing a true squeeze is disproportionate
 to the payoff right now.
 
 **How to do it later:** replace the affected `Label`s with a custom `Control` that draws text via

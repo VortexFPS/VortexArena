@@ -1,4 +1,6 @@
-# Rebranding: Xonotic → Vortex Arena
+# Rebranding: Xonotic → Vortex Arena *(Archived — July 2026)*
+
+> **Archived document:** This checklist tracked the July 2026 Tier-0/Tier-1 rebrand from `XonoticGodot` to `VortexArena` (which landed on `main` on 2026-07-30). Some table cells were mechanically rewritten during that rename sweep. Kept for historical provenance; current UI/branding work is tracked on the **[Roadmap](../../ROADMAP.md)**.
 
 An inventory of **every piece of media and game-facing reference** that carries the
 Xonotic identity, and what each one needs to become for the rebrand to *Vortex Arena*

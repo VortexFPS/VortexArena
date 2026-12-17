@@ -358,10 +358,12 @@ public sealed class Electro : Weapon
         if (Api.Services is null) return false;
         bool found = false;
         // Snapshot first: we mutate orbs (rename to electro_orb_chain + schedule) as we go.
-        var orbs = Api.Entities.FindInRadius(org, rad)
-            .Where(e => e.ClassName == "electro_orb" && !e.IsFreed).ToList();
-        foreach (Entity e in orbs)
+        var radiusHits = new List<WarpzoneRadiusHit>();
+        WarpzoneRadiusQuery.FindRadiusWarpzone(WarpzoneTrace.AmbientManager, org, rad, radiusHits);
+        var orbs = radiusHits.Where(h => h.Entity.ClassName == "electro_orb" && !h.Entity.IsFreed).ToList();
+        foreach (WarpzoneRadiusHit hit in orbs)
         {
+            Entity e = hit.Entity;
             // QC: skip an orb owned by an independent player who isn't the firer (no independent players in the
             // default modes — dead-OFF-equivalent, but ported for faithfulness).
             if (e.Owner is { IsIndependentPlayer: true } && !ReferenceEquals(own, e.Owner))
@@ -386,7 +388,8 @@ public sealed class Electro : Weapon
 
             // Only the first orb uses midaircombo_speed (delay = dist/speed, 0 = instant); the recursive ripple
             // (ExplodeCombo -> TriggerCombo) then uses the normal combo_speed for the rest (electro.qc:290-298).
-            float delay = (Primary.MidairComboSpeed > 0f) ? (e.Origin - org).Length() / Primary.MidairComboSpeed : 0f;
+            float delay = (Primary.MidairComboSpeed > 0f)
+                ? (e.Origin - hit.LocalBlastOrigin).Length() / Primary.MidairComboSpeed : 0f;
             e.Think = self => ExplodeCombo(self);
             e.NextThink = Api.Clock.Time + delay;
             if (delay <= 0f) ExplodeCombo(e);
@@ -708,18 +711,23 @@ public sealed class Electro : Weapon
     {
         if (Api.Services is null) return;
         // Snapshot first: we mutate orbs while RadiusDamage re-enumerates the world.
-        var orbs = Api.Entities.FindInRadius(org, rad)
-            .Where(e => e.ClassName == "electro_orb" && !e.IsFreed).ToList();
-        foreach (Entity e in orbs)
+        var radiusHits = new List<WarpzoneRadiusHit>();
+        WarpzoneRadiusQuery.FindRadiusWarpzone(WarpzoneTrace.AmbientManager, org, rad, radiusHits);
+        var orbs = radiusHits.Where(h => h.Entity.ClassName == "electro_orb" && !h.Entity.IsFreed).ToList();
+        foreach (WarpzoneRadiusHit hit in orbs)
         {
+            Entity e = hit.Entity;
+            float dist = (e.Origin - hit.LocalBlastOrigin).Length();
             // QC W_Electro_TriggerCombo:85-96 thruwall test: an orb farther than combo_comboradius_thruwall must
             // pass a LOS trace from the blast, or the chain aborts to it (combos don't reach orbs around corners
             // beyond the thruwall distance). Within thruwall distance the chain always reaches (the default WarpZone
             // find is non-thruwall, but the explicit thruwall cvar re-enables near-range thru-wall chaining).
-            if (ComboComboRadiusThruwall > 0f
-                && (e.Origin - org).Length() > ComboComboRadiusThruwall)
+            if (ComboComboRadiusThruwall > 0f && dist > ComboComboRadiusThruwall)
             {
-                TraceResult tr = Api.Trace.Trace(org, Vector3.Zero, Vector3.Zero, e.Origin, MoveFilter.NoMonsters, e);
+                Vector3 targetInBlastFrame = hit.ToBlastFrame.HasTransform
+                    ? hit.ToBlastFrame.InverseTransformPoint(e.Origin)
+                    : e.Origin;
+                TraceResult tr = Api.Trace.TraceLineWarpzone(org, targetInBlastFrame, MoveFilter.NoMonsters, e).Trace;
                 if (tr.Fraction < 1f)
                     continue; // through a wall and outside thruwall range — abort
             }
@@ -730,7 +738,7 @@ public sealed class Electro : Weapon
             e.TakeDamage = DamageMode.No;
             e.ProjectileDamage = null;
 
-            float delay = (ComboSpeed > 0f) ? (e.Origin - org).Length() / ComboSpeed : 0f;
+            float delay = (ComboSpeed > 0f) ? dist / ComboSpeed : 0f;
             e.Think = self => ExplodeCombo(self);
             e.NextThink = Api.Clock.Time + delay;
             if (delay <= 0f) ExplodeCombo(e);

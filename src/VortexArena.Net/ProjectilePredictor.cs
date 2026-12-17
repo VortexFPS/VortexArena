@@ -1,4 +1,5 @@
 using System.Numerics;
+using VortexArena.Common.Gameplay;
 
 namespace VortexArena.Net;
 
@@ -50,6 +51,8 @@ public struct ProjectilePredictor
     /// update).</summary>
     public Vector3 Velocity;
 
+    public Vector3? EntryPoint, ExitPoint;
+
     private Vector3 _lastNetOrigin; // the authoritative origin we last snapped to — detects a fresh snapshot
     private bool _init;
 
@@ -91,8 +94,10 @@ public struct ProjectilePredictor
     /// traces — snapping to server truth is unconditional.</para>
     /// </summary>
     public Vector3 Step(Vector3 netOrigin, Vector3 netVelocity, float dt,
-        ProjectileWorldTrace? trace = null, bool bounce = false, float bounceFactor = 0.5f)
+        ProjectileWorldTrace? trace = null, bool bounce = false, float bounceFactor = 0.5f,
+        WarpzoneManager? zones = null)
     {
+        EntryPoint = ExitPoint = null;
         if (!_init)
         {
             Spawn(netOrigin, netVelocity);
@@ -111,9 +116,20 @@ public struct ProjectilePredictor
         // No new data this frame: extrapolate locally by the held velocity.
         Vector3 next = Position + Velocity * dt;
 
-        if (trace is not null && next != Position)
+        for (int depth = 0; next != Position; depth++)
         {
-            ProjectileTraceHit h = trace(Position, next);
+            ProjectileTraceHit h = trace?.Invoke(Position, next) ?? default;
+            if (depth < WarpzoneTrace.MaxZoneDepth && zones is { Zones.Count: > 0 }
+                && WarpzoneTrace.FindCrossedZone(zones, Position, h.Hit ? h.Point : next,
+                    null, out var hit, mapMovement: true) is { } zone)
+            {
+                EntryPoint ??= hit;
+                Position = zone.Transform.TransformOrigin(hit);
+                ExitPoint = Position;
+                Velocity = zone.Transform.Rotate(Velocity);
+                next = zone.Transform.TransformOrigin(next);
+                continue;
+            }
             if (h.Hit)
             {
                 Position = h.Point;
@@ -125,6 +141,7 @@ public struct ProjectilePredictor
                     Velocity = Vector3.Zero;
                 return Position;
             }
+            break;
         }
 
         Position = next;

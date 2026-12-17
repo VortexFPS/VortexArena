@@ -404,9 +404,11 @@ public sealed class Shotgun : Weapon
                 float swingFactor = (1f - (i / Secondary.MeleeTraces)) * 2f - 1f;
                 Vector3 targPos = eye + meleePath * swingFactor + forward * Secondary.MeleeRange;
 
-                TraceResult tr = Api.Trace.Trace(eye, Vector3.Zero, Vector3.Zero, targPos, MoveFilter.Normal, actor);
+                WarpzoneTraceResult wzr = Api.Trace.TraceLineWarpzone(eye, targPos, MoveFilter.Normal, actor);
+                TraceResult tr = wzr.Trace;
+                Vector3 wooshDir = wzr.ZonesCrossed > 0 ? wzr.Transform.TransformDirection(meleePath) : meleePath;
                 // QC Send_Effect(EFFECT_SHOTGUN_WOOSH, trace_endpos, -melee_path, 1) per swing trace.
-                WeaponFiring.MeleeWoosh(actor, tr.EndPos, -meleePath, "SHOTGUN_WOOSH", swingSound: null);
+                WeaponFiring.MeleeWoosh(actor, tr.EndPos, -wooshDir, "SHOTGUN_WOOSH", swingSound: null);
 
                 Entity? victim = tr.Ent;
                 if (tr.Fraction < 1f && victim is not null && victim.TakeDamage != DamageMode.No
@@ -420,8 +422,10 @@ public sealed class Shotgun : Weapon
                     if (!isPlayer && Secondary.MeleeNonplayerDamage == 0f) continue; // QC nonplayer gate
                     float swingDamage = baseDmg * MathF.Min(1f, swingFactor + 1f);
 
-                    Vector3 force = forward * Secondary.Force;
-                    Combat.Damage(victim, actor, actor, swingDamage, slapDeathType, eye, force);
+                    Vector3 hitEye = wzr.ZonesCrossed > 0 ? wzr.Transform.TransformPoint(eye) : eye;
+                    Vector3 force = (wzr.ZonesCrossed > 0 ? wzr.Transform.TransformDirection(forward) : forward)
+                        * Secondary.Force;
+                    Combat.Damage(victim, actor, actor, swingDamage, slapDeathType, hitEye, force);
 
                     if (Secondary.MeleeMultihit != 0f)
                     {

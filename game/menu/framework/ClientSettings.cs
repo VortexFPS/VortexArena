@@ -267,6 +267,8 @@ public static class ClientSettings
         // inherit the main viewport's MSAA (1 = parity; 0 = portals render MSAA-off — cheaper, and removes
         // an MSAA-keyed PSO family the warm pass would otherwise have to cover), and skip portals whose
         // projected size is under N px (0 = off).
+        c.Register("cl_portal_render", "1");
+        c.Register("cl_portal_resolution", "1");
         c.Register("cl_portal_update_interval", "1");
         c.Register("cl_portal_msaa", "1");
         c.Register("cl_portal_min_px", "0");

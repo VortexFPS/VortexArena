@@ -160,7 +160,7 @@ public sealed class Minelayer : Weapon
             Api.Entities.SetModel(mine, mine.Model);
         }
         // setorigin(mine, w_shotorg - v_forward * 4) so it hits the wall at the right point.
-        Api.Entities.SetOrigin(mine, shot.Origin - shot.Dir * 4f);
+        Api.Entities.SetOrigin(mine, WeaponFiring.ClampBeforeWarpzone(shot.Origin, shot.Origin - shot.Dir * 4f));
 
         mine.TakeDamage = DamageMode.Yes; // shootable
         mine.Health = Cvars.Health;

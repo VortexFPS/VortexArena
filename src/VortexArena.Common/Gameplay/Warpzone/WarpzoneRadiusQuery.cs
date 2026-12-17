@@ -9,6 +9,7 @@
 // (see TraceServiceWarpzoneExt header).
 using System.Numerics;
 using VortexArena.Common.Framework;
+using VortexArena.Common.Math;
 using VortexArena.Common.Services;
 
 // NOTE: deliberately placed in the existing warpzone namespace (VortexArena.Common.Gameplay), NOT a nested
@@ -243,8 +244,8 @@ public static class WarpzoneTrace
     /// re-enter the zone it just left (QC: the <c>trace_ent == wz</c> guard + the step-back). Returns null when
     /// the segment crosses no portal; <paramref name="crossPoint"/> is the crossing point on the IN plane.
     /// </summary>
-    private static Warpzone? FindCrossedZone(WarpzoneManager manager, Vector3 from, Vector3 to,
-        Warpzone? ignoreZone, out Vector3 crossPoint)
+    public static Warpzone? FindCrossedZone(WarpzoneManager manager, Vector3 from, Vector3 to,
+        Warpzone? ignoreZone, out Vector3 crossPoint, bool mapMovement = false)
     {
         crossPoint = to;
         Warpzone? best = null;
@@ -256,14 +257,15 @@ public static class WarpzoneTrace
         {
             Warpzone wz = zones[z];
             if (!wz.Linked) continue;
-            if (ReferenceEquals(wz, ignoreZone)) continue;
+            if (ReferenceEquals(wz, ignoreZone) || wz.Trigger is { IsFreed: true }) continue;
+            if (mapMovement && (wz.Owner is not null || wz.Trigger is null)) continue;
 
             Vector3 n = wz.Transform.InForward;             // plane normal, faces the approaching side
             float denom = Vector3.Dot(n, seg);
             if (denom >= 0f) continue;                       // not moving INTO the plane (QC: must enter the front)
 
             float t = Vector3.Dot(n, wz.InOrigin - from) / denom;
-            if (t < 0f || t > 1f) continue;                  // crossing is outside this segment
+            if (t < 0f || t > 1f || (mapMovement && t == 1f)) continue;                  // crossing is outside this segment
             if (t >= bestT) continue;                        // a nearer portal already wins
 
             // The crossing must land within the portal's trigger volume, else the ray merely passes the infinite
@@ -281,15 +283,30 @@ public static class WarpzoneTrace
     /// <summary>True if <paramref name="p"/> is inside the portal's trigger volume (its world AABB, padded 1qu to
     /// match QC's adjacent-trigger touch slack). Falls back to a generous slab around the plane center for a POJO
     /// zone with no trigger entity (headless tests).</summary>
-    private static bool WithinTriggerBounds(Warpzone wz, Vector3 p)
+    public static bool WithinTriggerBounds(Warpzone wz, Vector3 p)
     {
         if (wz.Trigger is { } t)
         {
-            Vector3 lo = t.Origin + t.Mins - Vector3.One;
-            Vector3 hi = t.Origin + t.Maxs + Vector3.One;
-            return p.X >= lo.X && p.X <= hi.X
-                && p.Y >= lo.Y && p.Y <= hi.Y
-                && p.Z >= lo.Z && p.Z <= hi.Z;
+            Vector3 lo, hi, q;
+            if (t.Angles == Vector3.Zero)
+            {
+                lo = t.Origin + t.Mins - Vector3.One;
+                hi = t.Origin + t.Maxs + Vector3.One;
+                q = p;
+            }
+            else
+            {
+                // Exact inverse of SurfaceService.ToWorld (Quake FLU entity basis: world = Origin + F*lx + L*ly + U*lz).
+                QMath.AngleVectors(t.Angles, out Vector3 f, out Vector3 r, out Vector3 u);
+                Vector3 l = -r;
+                Vector3 rel = p - t.Origin;
+                q = new Vector3(Vector3.Dot(rel, f), Vector3.Dot(rel, l), Vector3.Dot(rel, u));
+                lo = t.Mins - Vector3.One;
+                hi = t.Maxs + Vector3.One;
+            }
+            return q.X >= lo.X && q.X <= hi.X
+                && q.Y >= lo.Y && q.Y <= hi.Y
+                && q.Z >= lo.Z && q.Z <= hi.Z;
         }
         // No trigger entity (pure transform test): accept any crossing near the plane center within a generous
         // 256qu box so the headless-test portals (constructed without a trigger) still drive the recursion.
@@ -432,22 +449,35 @@ public static class WarpzoneRadiusQuery
             Warpzone wz = zones[z];
             if (!wz.Linked || path.Contains(wz)) continue;
 
+            Entity? trigger = wz.Trigger;
+            if (trigger is not null && IsBadEntity(trigger)) continue;
+
+            // Measure distance to the portal's trigger world bounds when a trigger exists (so corner/floor
+            // blasts on wide doorways like Stormkeep 128x128 or Glowplant 272x144 still cross the seam),
+            // falling back to the mouth center for triggerless POJO test portals.
+            Vector3 nearest;
+            if (trigger is not null)
+            {
+                WarpzoneView.TriggerWorldBounds(trigger, out Vector3 lo, out Vector3 hi);
+                nearest = Vector3.Clamp(org, lo, hi);
+            }
+            else
+            {
+                nearest = wz.InOrigin;
+            }
+
             if (tracePortalExits)
             {
-                // QC admits the trigger through findradius, which measures to its world-space bounding box.
-                // A triggerless test portal falls back to its mouth origin.
-                Entity? trigger = wz.Trigger;
-                if (trigger is not null && IsBadEntity(trigger)) continue;
-                Vector3 nearest = trigger is not null
-                    ? Vector3.Clamp(org, trigger.Origin + trigger.Mins, trigger.Origin + trigger.Maxs)
-                    : wz.InOrigin;
                 if (Vector3.DistanceSquared(org, nearest) > rad * rad) continue;
             }
             else
             {
-                // The splash and Fireball callers retain their directional mouth-center search.
-                if (Vector3.DistanceSquared(org, wz.InOrigin) >= rad * rad) continue;
-                if (Vector3.Dot(org - wz.InOrigin, wz.Transform.InForward) < 0f) continue;
+                if (Vector3.DistanceSquared(org, nearest) >= rad * rad) continue;
+                // Admit blasts on the front side (with 1qu threshold slack) or inside the trigger volume,
+                // while still rejecting blasts behind solid walls outside the portal trigger.
+                float planeDist = Vector3.Dot(org - wz.InOrigin, wz.Transform.InForward);
+                if (planeDist < -1f && !(trigger is not null && WarpzoneTrace.WithinTriggerBounds(wz, org)))
+                    continue;
             }
 
             Vector3 nominalOriginNew = wz.Transform.TransformOrigin(org);

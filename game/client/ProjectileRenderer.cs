@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using Godot;
 using VortexArena.Common.Framework;
+using VortexArena.Common.Gameplay;
 using VortexArena.Net;
 using NVec3 = System.Numerics.Vector3;
 using PType = VortexArena.Game.Client.ProjectileCatalog.ProjectileType;
@@ -84,6 +85,7 @@ public partial class ProjectileRenderer : Node3D
     /// <c>cl_projectile_prediction</c> by <see cref="ClientWorld"/>.
     /// </summary>
     public bool Predict { get; set; } = true;
+    public WarpzoneManager? MapWarpzones { get; set; }
 
     /// <summary>
     /// Resolves a QC sound sample path (e.g. "weapons/rocket_fly") to a Godot audio resource path. Host-set
@@ -337,6 +339,7 @@ public partial class ProjectileRenderer : Node3D
             if (!GodotObject.IsInstanceValid(v.Root))
                 continue;
 
+            var zones = MapWarpzones ?? WarpzoneTrace.AmbientManager;
             if (Predict)
             {
                 // Client-side prediction (CSQC Projectile_Draw): snap to the latest authoritative origin and
@@ -347,9 +350,9 @@ public partial class ProjectileRenderer : Node3D
                 // a gravity-free BOUNCEMISSILE reflects off it (world-only sweep) so the bolt doesn't overrun.
                 ProjectileCatalog.CollisionMode mode = ProjectileCatalog.CollisionFor(v.Type);
                 NVec3 predicted = mode == ProjectileCatalog.CollisionMode.None
-                    ? v.Predictor.Step(v.Entity.Origin, v.Entity.Velocity, delta)
+                    ? v.Predictor.Step(v.Entity.Origin, v.Entity.Velocity, delta, zones: zones)
                     : v.Predictor.Step(v.Entity.Origin, v.Entity.Velocity, delta, TraceWorldDelegate,
-                        bounce: mode == ProjectileCatalog.CollisionMode.Bounce, bounceFactor: 1f);
+                        bounce: mode == ProjectileCatalog.CollisionMode.Bounce, bounceFactor: 1f, zones: zones);
                 v.Root.Position = Coords.ToGodot(predicted);
             }
             else
@@ -358,13 +361,14 @@ public partial class ProjectileRenderer : Node3D
                 // kept for A/B feel-testing. Smooths jitter but trails the true position and eases in at spawn.
                 Vector3 target = Coords.ToGodot(v.Entity.Origin);
                 float dist2 = v.Root.Position.DistanceSquaredTo(target);
-                if (dist2 > 256f * 256f)
+                if (dist2 > 256f * 256f || WarpzoneView.TryUnfold(zones, Coords.ToQuake(v.Root.Position), v.Entity.Origin, out _))
                     v.Root.Position = target;
                 else
                     v.Root.Position = v.Root.Position.Lerp(target, Mathf.Clamp(delta * 30f, 0f, 1f));
             }
 
-            OrientToVelocity(v.Root, v.Entity, v.Root.Position - v.LastPos, v.Type);
+            var velocity = Predict ? v.Predictor.Velocity : v.Entity.Velocity;
+            OrientToVelocity(v.Root, v.Entity, v.Root.Position - v.LastPos, v.Type, velocity);
             v.LastPos = v.Root.Position;
 
             if (v.Type is PType.Crylink or PType.CrylinkBouncing)
@@ -376,10 +380,27 @@ public partial class ProjectileRenderer : Node3D
             if (v.SegmentTrail is not null)
             {
                 NVec3 cur = Coords.ToQuake(v.Root.Position);
+                if (Predict && v.Predictor.EntryPoint is { } entry && v.Predictor.ExitPoint is { } exit)
+                {
+                    Effects?.SpawnTrailSegment(v.SegmentTrail, v.TrailPos, entry, v.Entity.Velocity, v.FadeAlpha);
+                    v.TrailPos = exit;
+                }
+                else if (WarpzoneView.TryUnfold(zones, v.TrailPos, cur, out var t))
+                {
+                    var before = t.Inverse().TransformOrigin(cur);
+                    float d0 = NVec3.Dot(v.TrailPos - t.InOrigin, t.InForward);
+                    float d1 = NVec3.Dot(before - t.InOrigin, t.InForward);
+                    var hit = NVec3.Lerp(v.TrailPos, before, d0 / (d0 - d1));
+                    Effects?.SpawnTrailSegment(v.SegmentTrail, v.TrailPos, hit, t.Inverse().Rotate(velocity), v.FadeAlpha);
+                    v.TrailPos = t.TransformOrigin(hit);
+                }
+                else if (NVec3.DistanceSquared(cur, v.TrailPos) > 256f * 256f
+                    || WarpzoneView.TryUnfold(zones, cur, v.TrailPos, out _))
+                    v.TrailPos = cur;
                 NVec3 seg = cur - v.TrailPos;
                 if (NVec3.Dot(seg, seg) > 0.01f)
                 {
-                    Effects?.SpawnTrailSegment(v.SegmentTrail, v.TrailPos, cur, v.Entity.Velocity, v.FadeAlpha);
+                    Effects?.SpawnTrailSegment(v.SegmentTrail, v.TrailPos, cur, velocity, v.FadeAlpha);
                     v.TrailPos = cur;
                 }
             }
@@ -825,7 +846,7 @@ public partial class ProjectileRenderer : Node3D
     /// orthonormal basis with +X along velocity and a world-up-stable cross for the other two axes. The body's
     /// accumulated roll lives on the child, so re-setting the root basis here every frame never wipes the spin.
     /// </summary>
-    private static void OrientToVelocity(Node3D root, Entity e, Vector3? motionFallback = null, PType type = PType.None)
+    private static void OrientToVelocity(Node3D root, Entity e, Vector3? motionFallback = null, PType type = PType.None, NVec3? predictedVelocity = null)
     {
         // A placed mine (W_MineLayer_Stick: angles = vectoangles(-trace_plane_normal), MOVETYPE_NONE/FOLLOW) and a
         // latched grappling hook stay networked as projectiles once they stop; at rest they face along their
@@ -835,7 +856,7 @@ public partial class ProjectileRenderer : Node3D
             OrientFromAngles(root, e.Angles);
             return;
         }
-        Vector3 vel = Coords.ToGodot(e.Velocity);
+        Vector3 vel = Coords.ToGodot(predictedVelocity ?? e.Velocity);
         if (vel.LengthSquared() < 1f && motionFallback is { } m && m.LengthSquared() > 1e-4f)
             vel = m;
         if (vel.LengthSquared() < 1e-4f)

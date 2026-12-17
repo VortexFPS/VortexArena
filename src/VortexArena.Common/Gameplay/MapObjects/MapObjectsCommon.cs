@@ -97,6 +97,7 @@ namespace VortexArena.Common.Framework
 
         // --- teleport bookkeeping (QC .lastteleporttime / .lastteleport_origin) ---
         public float LastTeleportTime;   // QC .lastteleporttime
+        public WarpFrame WarpFrame;
         public Vector3 LastTeleportOrigin; // QC .lastteleport_origin
 
         // --- forced view set (QC .fixangle) ---

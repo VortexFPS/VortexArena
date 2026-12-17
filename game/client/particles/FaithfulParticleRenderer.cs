@@ -522,9 +522,10 @@ public sealed partial class FaithfulParticleRenderer : Node3D
     /// DP's premultiplied vertex colors. <paramref name="viewOrigin"/>/<paramref name="viewForward"/> are
     /// QUAKE space; <paramref name="time"/> is the SIM clock (drives draw-time spin + the delayed gate).
     /// </summary>
-    public void Sync(Particle[] pool, int highWater, NVec3 viewOrigin, NVec3 viewForward, float time)
+    public void Sync(Particle[] pool, int highWater, NVec3 viewOrigin, NVec3 viewForward, float time,
+        ReadOnlySpan<ParticleView> extraViews = default)
     {
-        Pack(pool, highWater, viewOrigin, viewForward, time, ReadSyncSettings());
+        Pack(pool, highWater, viewOrigin, viewForward, time, ReadSyncSettings(), extraViews);
         Upload();
     }
 
@@ -552,7 +553,8 @@ public sealed partial class FaithfulParticleRenderer : Node3D
     /// set up, so the particle worker runs it (FaithfulParticleBackend); <see cref="Upload"/> then hands the
     /// result to the engine on the main thread. One Pack at a time, and no Upload during one.
     /// </summary>
-    public void Pack(Particle[] pool, int highWater, NVec3 viewOrigin, NVec3 viewForward, float time, in SyncSettings settings)
+    public void Pack(Particle[] pool, int highWater, NVec3 viewOrigin, NVec3 viewForward, float time,
+        in SyncSettings settings, ReadOnlySpan<ParticleView> extraViews = default)
     {
         Batch? premul = _premul, invmod = _invmod;
         if (premul is null || invmod is null) return;
@@ -594,17 +596,10 @@ public sealed partial class FaithfulParticleRenderer : Node3D
             if (p.Orientation == ParticleOrientation.Beam)
                 continue;
 
-            float along = NVec3.Dot(p.Org, fwd);
-            if (along < planeStart)             // hard near cull (:3158, dot(org,fwd) >= start)
+            float scaledSize = MathF.Max(p.Size * sizeScale, 0.0001f);
+            if (!ParticleGeometry.IsVisible(p.Org, scaledSize, viewOrigin, fwd, planeStart, drawDistSq,
+                    extraViews, nearMin))
                 continue;
-            if (drawDistSq > 0f)
-            {
-                // DP: VectorDistance2(org, vieworg) < drawdist² · size² — big sprites stay visible farther.
-                NVec3 d = p.Org - viewOrigin;
-                float size = MathF.Max(p.Size * sizeScale, 0.0001f);
-                if (NVec3.Dot(d, d) >= drawDistSq * size * size)
-                    continue;
-            }
 
             if (p.BlendMode == ParticleBlend.InvMod)
                 invmod.Add(i);
@@ -618,8 +613,10 @@ public sealed partial class FaithfulParticleRenderer : Node3D
         SortDepth(invmod.Indices, invmod.IndexCount, pool, viewOrigin);
 
         // 3) Pack.
-        PackBatch(premul, pool, sizeScale, alphaScale, viewOrigin, fwd, time, planeStart, planeEnd, doFade, invmod: false, settings.Display);
-        PackBatch(invmod, pool, sizeScale, alphaScale, viewOrigin, fwd, time, planeStart, planeEnd, doFade, invmod: true, settings.Display);
+        PackBatch(premul, pool, sizeScale, alphaScale, viewOrigin, fwd, time, planeStart, planeEnd, drawDistSq,
+            nearMin, nearMax, extraViews, doFade, invmod: false, settings.Display);
+        PackBatch(invmod, pool, sizeScale, alphaScale, viewOrigin, fwd, time, planeStart, planeEnd, drawDistSq,
+            nearMin, nearMax, extraViews, doFade, invmod: true, settings.Display);
     }
 
     /// <summary>The second half of <see cref="Sync"/>: shows what the last <see cref="Pack"/> wrote. Main thread.</summary>
@@ -630,7 +627,8 @@ public sealed partial class FaithfulParticleRenderer : Node3D
     }
 
     private void PackBatch(Batch b, Particle[] pool, float sizeScale, float alphaScale, NVec3 viewOrigin, NVec3 viewFwd,
-        float time, float planeStart, float planeEnd, bool doFade, bool invmod, bool display)
+        float time, float planeStart, float planeEnd, float drawDistSq, float nearMin, float nearMax,
+        ReadOnlySpan<ParticleView> extraViews, bool doFade, bool invmod, bool display)
     {
         int n = b.IndexCount;
         if (n == 0)
@@ -684,8 +682,9 @@ public sealed partial class FaithfulParticleRenderer : Node3D
             float alphaNorm = p.Alpha * alphaScale * (1f / 256f);
             if (doFade)
             {
-                float along = NVec3.Dot(p.Org, viewFwd);
-                alphaNorm *= MathF.Min(1f, (along - planeStart) / (planeEnd - planeStart));
+                float scaledSize = MathF.Max(p.Size * sizeScale, 0.0001f);
+                alphaNorm *= ParticleGeometry.NearFade(p.Org, scaledSize, viewOrigin, viewFwd, planeStart, planeEnd,
+                    drawDistSq, extraViews, nearMin, nearMax);
             }
             if (alphaNorm > 1f) alphaNorm = 1f;
 
@@ -721,7 +720,8 @@ public sealed partial class FaithfulParticleRenderer : Node3D
                 // (V = 0, t1) on the −across side. Cell 41 (the bar the laser/electro sparks use) is drawn
                 // lengthwise; with the axes the other way round it lay across the streak.
                 Vector3 xAxis, yAxis, zAxis;
-                if (ParticleGeometry.SparkAxes(p.Org, p.Vel, p.Size * sizeScale, p.Stretch, viewOrigin,
+                NVec3 sparkEye = ParticleGeometry.NearestViewOrigin(p.Org, viewOrigin, extraViews);
+                if (ParticleGeometry.SparkAxes(p.Org, p.Vel, p.Size * sizeScale, p.Stretch, sparkEye,
                         out NVec3 along, out NVec3 across))
                 {
                     xAxis = Coords.ToGodot(along) * 2f;

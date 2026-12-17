@@ -90,7 +90,8 @@ public sealed partial class ClientEntityView : Node
 
     internal Func<int, bool>? LocalBgmModel { get; set; }
     internal bool ShowLocalBody { get; set; }
-    internal Func<NVec3>? LocalViewLocationAim { get; set; }
+    internal NVec3? LocalBodyOrigin { get; set; }
+    internal NVec3 LocalBodyAngles { get; set; }
     private float? _attachedDamageMatchStart;
 
     public ClientEntityView(ClientNet net, ClientWorld render)
@@ -155,11 +156,10 @@ public sealed partial class ClientEntityView : Node
             && (ShowLocalBody || _net.ActiveViewLocation is not null || _render.HasAttachedDamage(_net.LocalNetId)))
         {
             _seen.Add(_net.LocalNetId);
-            // The owner's body uses the current cursor aim while the server catches up.
-            NVec3 angles = _net.ActiveViewLocation is { SideScroll: true, FreeAim: true }
-                ? LocalViewLocationAim?.Invoke() ?? local.Angles
-                : local.Angles;
-            DriveEntity(_net.LocalNetId, local, _net.PredictedOrigin, angles, animationDelta);
+            // Body and camera must use the same sub-tick position and room.
+            // Snapshot aim can still belong to the previous side of the portal.
+            DriveEntity(_net.LocalNetId, local, LocalBodyOrigin ?? _net.PredictedOrigin,
+                LocalBodyOrigin.HasValue ? LocalBodyAngles : local.Angles, animationDelta);
         }
 
         using (FrameProfiler.Scope("cev.cull"))
@@ -198,7 +198,7 @@ public sealed partial class ClientEntityView : Node
             e.Angles = angles;
             e.ViewPitch = 0f;
         }
-        e.Velocity = s.Velocity;
+        e.Velocity = id == _net.LocalNetId && LocalBodyOrigin.HasValue ? _net.PredictedVelocity : s.Velocity;
         e.Frame = s.Frame;
         float oldSkin = e.Skin;
         e.Skin = s.Skin;

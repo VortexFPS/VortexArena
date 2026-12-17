@@ -1,4 +1,6 @@
-# Migrating a pre-restructure branch
+# Migrating a pre-restructure branch *(Archived — July 2026)*
+
+> **Archived document:** This playbook covered migrating pre-restructure `XonoticGodot` branches onto the July 2026 `VortexArena` repository layout. Kept for historical reference if an old archive branch ever needs migrating via `tools/migrate-branch.sh`.
 
 How to bring a branch that was cut before the repo restructure onto the new structure without
 resolving the same conflict a hundred times.

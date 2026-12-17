@@ -92,7 +92,7 @@ public static class BspWarpzoneViews
     }
 
     /// <summary>Fingerprint the inputs to movement prediction on both peers. Moving and map-relinked
-    /// zones remain server-controlled until their changes can be replicated.</summary>
+    /// zones use the authoritative WarpzoneState control message instead.</summary>
     public static string PredictionKey(BspData? bsp, WarpzoneManager manager)
     {
         if (bsp is null || bsp.Entities.Any(entity => Field(entity, "classname")

@@ -40,6 +40,8 @@ public partial class ClientWorld : Node3D
 
     /// <summary>Networked projectile visual renderer.</summary>
     public ProjectileRenderer Projectiles { get; private set; } = null!;
+    public WarpzoneManager? MapWarpzones { get; set; }
+    private readonly WarpzoneModels _warpModels = new();
 
     /// <summary>Networked nade-orb (heal/ammo/entrap/veil/darkness) effect renderer. Created and owned by
     /// <see cref="VortexArena.Game.Net.NetGame"/> (next to the ProjectileRenderer) and assigned here, so the
@@ -809,6 +811,19 @@ public partial class ClientWorld : Node3D
         return null;
     }
 
+    /// <summary>Invalidate the cached mesh list for <paramref name="entityIndex"/> so newly attached or swapped
+    /// child models (such as a third-person held weapon under <c>tag_weapon</c>) join the lighting, tint, and
+    /// warpzone-split mesh passes on the next frame.</summary>
+    public void InvalidateEntityMeshCache(int entityIndex)
+    {
+        if (_csqc.TryGetValue(entityIndex, out CsqcState? st))
+        {
+            CsqcModelEffects.InvalidateMeshCache(st.Effects);
+            st.LightProbe.Valid = false;
+            st.Rim.Valid = false;
+        }
+    }
+
     /// <summary>
     /// Dispose an entity's per-entity dark-ghost flat material DETERMINISTICALLY. Dropping the CsqcState
     /// without this leaves the material to the .NET finalizer thread, whose RenderingServer::free races the
@@ -925,6 +940,9 @@ public partial class ClientWorld : Node3D
         }
     }
 
+    internal NVec3 WarpzoneSoundOrigin(NVec3 origin, NVec3 listenerQuake)
+        => WarpzoneView.ClosestSoundOrigin(MapWarpzones ?? WarpzoneTrace.AmbientManager, listenerQuake, origin);
+
     /// <summary>Rent, configure and play a one-shot positional player and register it in <see cref="_activeOneShots"/>
     /// so it is re-spatialized each frame (<see cref="DriveOneShots"/>): it FOLLOWS its emitter when the record has
     /// a valid net id — DP attaches a sound to the entity so it tracks the moving emitter instead of being stranded
@@ -936,8 +954,12 @@ public partial class ClientWorld : Node3D
         AudioStreamPlayer3D player = RentAudioPlayer();
         player.Stream = stream;
         player.Bus = bus;
-        // ATTEN_NONE: play centered on the listener (DP plays these non-spatialized); else at the emit point.
-        player.GlobalPosition = attenuation <= 0f ? listener : Coords.ToGodot(origin);
+        // ATTEN_NONE: play centered on the listener (DP plays these non-spatialized); else at the emit point
+        // (mapped through any linked map warpzone when the portal path is shorter than world distance).
+        NVec3 soundOrigin = attenuation > 0f && _dpSceneOrigins is null
+            ? WarpzoneSoundOrigin(origin, Coords.ToQuake(listener))
+            : origin;
+        player.GlobalPosition = attenuation <= 0f ? listener : Coords.ToGodot(soundOrigin);
         player.PitchScale = pitch;
         SetSpatialVolume(player, volume, attenuation, listener); // initial DP-attenuated volume (no 1-frame blast)
         player.Play();
@@ -1383,6 +1405,35 @@ public partial class ClientWorld : Node3D
         // one call replaces the old separate ApplyEntityPvsCull. See DriveEntityNodes.
         using (FrameProfiler.Scope("entitynode")) DriveEntityNodes(localId);
         using (FrameProfiler.Scope("cw.csqc")) DriveCsqcModelHooks(dtAnim);
+        var zones = MapWarpzones ?? WarpzoneTrace.AmbientManager;
+        Projectiles.MapWarpzones = zones;
+        if (zones is { Zones.Count: > 0 } || _warpModels.Active)
+        {
+            using var scope = FrameProfiler.Scope("cw.warpmodels");
+            if (zones is not null)
+            {
+                foreach ((EntityNode node, Entity e) in _liveEntityScratch)
+                {
+                    if (e.Index == _viewedFirstPersonNetId || _graceHidden.Contains(e.Index)
+                        || !_csqc.TryGetValue(e.Index, out var state) || !state.IsPlayerModel) continue;
+                    // Include the head, extended limbs and the held model in the broad phase.
+                    var zone = WarpzoneView.Straddling(zones, e.Origin + new NVec3(0, 0, 12), new NVec3(48, 48, 52));
+                    if (zone is null) continue;
+                    var halves = _warpModels.Draw(this, CsqcModelEffects.GetCachedMeshes(state.Effects, node), zone.Transform);
+                    if (halves.Count == 0) continue;
+                    // Read the original tint from the CPU cache. Reading instance parameters
+                    // from the rendering server stalls the render thread on every draw.
+                    var tint = state.Effects.Tint;
+                    ModelTint.Apply(halves, HasStatusEffect(e, StatusEffectsCatalog.Frozen) ? FrozenColormod : tint.Colormod,
+                        tint.Glowmod, tint.Shirt, tint.Pants);
+                    RimLight.RimCache rim = default;
+                    RimLight.Apply(halves, ResolveForcedColormap(e), CarriesPowerup(e), Now(), ref rim);
+                    ModelLightProbe.ProbeCache light = default;
+                    ModelLightProbe.Apply(halves, Coords.ToGodot(zone.Transform.TransformOrigin(e.Origin)), ref light);
+                }
+            }
+            _warpModels.EndFrame();
+        }
         using (FrameProfiler.Scope("cw.vehicles")) DriveVehicles(dtAnim);
         _attachedDamage.Advance(this, dtAnim, serverNow, localId, _viewedFirstPersonNetId);
         // Live-poll the dynamic map/scene tint cvars so a console `set r_map_tint*` re-tints instantly (the
@@ -1468,7 +1519,7 @@ public partial class ClientWorld : Node3D
         // visible while that portal renders — union its cluster in, exactly like WorldPvsCuller's cell pass.
         _entityPvsExtraClusters.Clear();
         var portalViews = VortexArena.Game.Client.PortalRenderer.ActiveExitViewsQuake;
-        for (int i = 0; i < portalViews.Count; i++)
+        for (int i = 0; pvsEnabled && i < portalViews.Count; i++)
         {
             int pc = Pvs!.LeafCluster(Pvs.FindLeaf(portalViews[i]));
             if (pc >= 0 && !_entityPvsExtraClusters.Contains(pc))
@@ -1525,6 +1576,11 @@ public partial class ClientWorld : Node3D
                 }
             }
             bool firstPerson = e.Index == _viewedFirstPersonNetId;
+            // A straddling player's other half can be visible even if their origin is outside the PVS.
+            if (!pvsVis && _csqc.TryGetValue(e.Index, out var state) && state.IsPlayerModel
+                && (MapWarpzones ?? WarpzoneTrace.AmbientManager) is { } zones
+                && WarpzoneView.Straddling(zones, e.Origin + new NVec3(0, 0, 12), new NVec3(48, 48, 52)) != null)
+                pvsVis = true;
             node.SetPvsVisible(pvsVis && !firstPerson);
 
             // R1/R2: only an effectively-visible node pays the transform sync; a hidden one re-syncs on regain.
@@ -2324,7 +2380,9 @@ public partial class ClientWorld : Node3D
         // First active frame (or after a clear): start the segment at the current origin so we don't streak across
         // the whole map from a stale tail (DP seeds trail_pos at the first emission too).
         NVec3 from = st.HasTrailTail ? st.TrailTail : cur;
-        Effects.SpawnTrailSegment(tref!, from, cur, e.Velocity);
+        // A jetpack plume must never bridge the two rooms on a crossing.
+        if (!WarpzoneView.TryUnfold(MapWarpzones ?? WarpzoneTrace.AmbientManager, from, cur, out _))
+            Effects.SpawnTrailSegment(tref!, from, cur, e.Velocity);
         st.TrailTail = cur;
         st.HasTrailTail = true;
     }

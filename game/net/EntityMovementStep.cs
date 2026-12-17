@@ -23,10 +23,9 @@ namespace VortexArena.Game.Net;
 public sealed class EntityMovementStep : IMovementStep
 {
     private readonly Entity _carrier;
+    public WarpzoneManager? MapWarpzones { get; set; }
 
     public EntityMovementStep(Entity carrier) => _carrier = carrier;
-
-    public WarpzoneManager? Warpzones { get; set; }
 
     public void SetViewLocation(ViewLocationState? region) => _carrier.PredictedViewLocation = region;
 
@@ -49,9 +48,7 @@ public sealed class EntityMovementStep : IMovementStep
         // local player crosses a teleporter — which is when NetGame snaps the view (one-shot, replay-safe).
         _carrier.FixAngle = false;
 
-        // Key the predictors' one-shot pulses by this command's sequence (see TriggerTouch.PredictionSeq): a
-        // reconcile REPLAY re-runs the same seq, so a seq-keyed pulse fires exactly once per real crossing.
-        VortexArena.Engine.Simulation.TriggerTouch.PredictionSeq = cmd.Seq;
+        _carrier.WarpFrame = state.WarpFrame;
 
         // build the per-tick movement input from the command (the same conversion the server applies).
         InputButtons b = cmd.TypedButtons;
@@ -62,7 +59,7 @@ public sealed class EntityMovementStep : IMovementStep
         // keep this identical to ServerNet.ToMovementInput so predictor and converter stay in lockstep.
         var input = new MovementInput
         {
-            ViewAngles = cmd.ViewAngles,
+            ViewAngles = state.WarpFrame.ToRoom(cmd.ViewAngles),
             MoveValues = WishMoveScaling.Scale(cmd.Forward, cmd.Side, cmd.Up),
             FrameTime = cmd.DeltaTime > 0f ? cmd.DeltaTime : VortexArena.Engine.Simulation.SimulationLoop.TicRate,
             ButtonJump = (b & InputButtons.Jump) != 0,
@@ -92,6 +89,9 @@ public sealed class EntityMovementStep : IMovementStep
         // Seed the angles before movement so view-location yaw and trigger rotations apply in order.
         _carrier.Angles = input.ViewAngles;
         Movement.Move(_carrier, input);
+        (MapWarpzones ?? WarpzoneTrace.AmbientManager)?.MovePlayer(_carrier, state.Origin,
+            predicted: true, VortexArena.Common.Services.Api.Services?.Trace);
+        state.WarpFrame = _carrier.WarpFrame;
 
         // Client-side jump-pad prediction (CSQC trigger_push): after the move, apply the launch of any jump-pad
         // the carrier now overlaps — exactly as the server does in its post-move TouchAreaGrid pass
@@ -106,9 +106,6 @@ public sealed class EntityMovementStep : IMovementStep
         // origin error and hard-snap). It also stamps the carrier's .fixangle so the host can snap the local view
         // to the exit facing this tick. Predicted mode = no sound/telefrag/targets (server-authoritative).
         VortexArena.Engine.Simulation.TriggerTouch.PredictTeleportsAmbient(_carrier);
-
-        // Predict position and momentum through verified pairs. The server still owns the exit-facing stamp.
-        VortexArena.Engine.Simulation.TriggerTouch.PredictWarpzones(_carrier, Warpzones);
 
         // read the result back into the predicted state.
         state.Origin = _carrier.Origin;

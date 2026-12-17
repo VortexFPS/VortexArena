@@ -250,6 +250,10 @@ vec3 skin_to_display(vec3 c) {
 #endif
 }
 
+// Zero plane disables clipping for ordinary draws. Evaluate after skinning/morphing.
+instance uniform vec4 warp_plane : instance_index(10) = vec4(0.0);
+varying float warp_distance;
+
 void vertex() {
     // GPU MD3 vertex-morph (see morph_amount above): frameA is the mesh's own streams, frameB rides
     // CUSTOM0/1 — identical math to Md3MorphShader.vertex(). Branch-gated on the uniform (dynamically
@@ -267,6 +271,7 @@ void vertex() {
     // remap (morph aside), so view-space lighting in fragment() is unaffected. Viewmodel meshes cast no
     // shadows (the C# side sets CastShadow=Off), so the light-projection shadow pass never sees a
     // compressed depth. Computed from the (possibly morphed) VERTEX.
+    warp_distance = dot(warp_plane, MODEL_MATRIX * vec4(VERTEX, 1.0));
     POSITION = PROJECTION_MATRIX * MODELVIEW_MATRIX * vec4(VERTEX, 1.0);
     POSITION.z = mix(POSITION.z, POSITION.w, 1.0 - viewmodel_depth_range);
     // Lightgrid texture coordinate, from the (possibly morphed) WORLD position — DP computes the same thing
@@ -276,6 +281,7 @@ void vertex() {
 }
 
 void fragment() {
+    if (warp_distance < 0.0) { discard; }
     v_shadowable = vec3(0.0);
     vec4 base = texture(albedo_tex, UV);
     // DP _shirt/_pants: greyscale mask, additively (Screen-ish) blended with the team color tint.

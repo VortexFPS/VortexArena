@@ -3103,12 +3103,26 @@ public sealed class GameWorld
                 for (int i = 0; i < batch.Count; i++)
                     total += batch[i].FrameTime > 0f ? batch[i].FrameTime : Simulation.FrameTime;
                 float acc = 0f;
+                var initialFrame = p.WarpFrame;
                 for (int i = 0; i < batch.Count; i++)
                 {
-                    Movement.Move(p, batch[i]);
+                    IMovementInput command = batch[i];
+                    if (Warpzones.Zones.Count != 0)
+                    {
+                        // The batch was decoded before any of its commands moved the player.
+                        if (command is MovementInput move && p.WarpFrame != initialFrame)
+                        {
+                            move.ViewAngles = p.WarpFrame.ConvertFrom(initialFrame, move.ViewAngles);
+                            command = move;
+                        }
+                        p.ViewAngles = p.Angles = command.ViewAngles;
+                    }
+                    var start = p.Origin;
+                    Movement.Move(p, command);
+                    Warpzones.MovePlayer(p, start, predicted: false, Services.Trace);
                     float ft = batch[i].FrameTime > 0f ? batch[i].FrameTime : Simulation.FrameTime;
                     acc += ft;
-                    AntiCheat.Physics(p, batch[i], Time - total + acc, ft, ft, Simulation.TimeScale);
+                    AntiCheat.Physics(p, command, Time - total + acc, ft, ft, Simulation.TimeScale);
                 }
             }
             else
@@ -3116,7 +3130,9 @@ public sealed class GameWorld
                 // Legacy fixed-tick (or bot, or no net layer): one merged command at the sim FrameTime. sysFrametime
                 // mirrors frametime; slowmo arg carries the live time scale (1 = real time) so the speed detectors
                 // stay correct under slowmo.
+                var start = p.Origin;
                 Movement.Move(p, input);
+                Warpzones.MovePlayer(p, start, predicted: false, Services.Trace);
                 if (!p.IsBot)
                     AntiCheat.Physics(p, input, Time, Simulation.FrameTime, Simulation.FrameTime, Simulation.TimeScale);
             }

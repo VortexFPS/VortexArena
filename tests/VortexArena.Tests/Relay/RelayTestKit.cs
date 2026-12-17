@@ -124,6 +124,21 @@ internal sealed class LoopbackUplink : IRelayLinkFactory, IRelayListenerTranspor
     /// <summary>Datagrams relay → server, by type, for assertions.</summary>
     public readonly List<byte[]> ToServer = new();
 
+    /// <summary>Datagrams server → relay as delivered, with the connection they came on, for assertions.</summary>
+    public readonly List<(int Peer, byte[] Data)> ToRelay = new();
+
+    /// <summary>Connections the relay aborted (closed at once, no event).</summary>
+    public int Aborts { get; private set; }
+
+    /// <summary>Open a connection from <paramref name="address"/> that never says anything (a slot squatter).</summary>
+    public Link ConnectSilent(string address)
+    {
+        var link = new Link(this, _nextPeer++);
+        _links[link.Peer] = link;
+        Relay?.OnConnected(link.Peer, address, Now);
+        return link;
+    }
+
     public IRelayLink? Connect(string address)
     {
         Connects++;
@@ -151,6 +166,16 @@ internal sealed class LoopbackUplink : IRelayLinkFactory, IRelayListenerTranspor
             l.PendingClose = true;
     }
 
+    public void Abort(int peerId)
+    {
+        Aborts++;
+        if (_links.TryGetValue(peerId, out Link? l))
+            l.State = RelayLinkState.Closed; // like ENet's disconnect-now: no event back to the relay
+    }
+
+    /// <summary>A peer that ignores a graceful close (never acknowledges it): the relay must abort it.</summary>
+    public bool IgnoreGracefulClose;
+
     /// <summary>Drop every link without a goodbye (a network failure).</summary>
     public void Sever()
     {
@@ -171,7 +196,10 @@ internal sealed class LoopbackUplink : IRelayLinkFactory, IRelayListenerTranspor
             l.Outbox.Clear();
             foreach (byte[] d in outbox)
                 if (l.State != RelayLinkState.Closed)
+                {
+                    ToRelay.Add((l.Peer, d));
                     Relay?.OnPacket(l.Peer, d, Now);
+                }
         }
     }
 
@@ -203,7 +231,7 @@ internal sealed class LoopbackUplink : IRelayLinkFactory, IRelayListenerTranspor
         {
             into.AddRange(Inbox);
             Inbox.Clear();
-            if (PendingClose && State != RelayLinkState.Closed)
+            if (PendingClose && State != RelayLinkState.Closed && !_owner.IgnoreGracefulClose)
             {
                 State = RelayLinkState.Closed;
                 _owner.Relay?.OnDisconnected(Peer, _owner.Now);

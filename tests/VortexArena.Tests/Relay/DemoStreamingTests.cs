@@ -145,17 +145,29 @@ public class DemoStreamingTests
     }
 
     [Fact]
-    public void The_Recorder_Writes_Exactly_The_Shared_Encoders_Frames()
+    public void The_Relay_Sink_Carries_Exactly_The_Recorders_Frames()
     {
-        // The relay uplink and a .xgd file must carry the same bytes, frame for frame.
+        // The relay uplink and a .xgd file must carry the same bytes, frame for frame. Compared through the real uplink
+        // sink (its own state resend and keyframe gating included), not the bare encoder the recorder also uses; that
+        // the recorder's bytes did not change in the split is DemoGoldenBytesTests' job.
         var file = new MemoryStream();
         var rec = new DemoRecorder(file, Header(), keyframeIntervalSeconds: 1f, leaveOpen: true);
         Script(rec, 200);
         rec.Stop();
 
+        var uplink = new RelayUplinkSink(TickRate, 1f) { Enabled = true };
+        Script(uplink, 200);
+        var staged = new List<byte[]>();
+        uplink.Drain(staged);
         var encoded = new FrameList();
-        var sink = new EncoderSink(new DemoFrameEncoder(encoded, TickRate, 1f));
-        Script(sink, 200);
+        foreach (byte[] d in staged)
+        {
+            if (RelayCodec.PeekId(d) != RelayMessageId.Frame)
+                continue;
+            var r = new BitReader(d.AsSpan(1));
+            Assert.True(RelayFeed.TryReadFrame(ref r, out DemoFrameType type, out uint tick, out float time, out byte[] payload));
+            ((IDemoFrameOutput)encoded).WriteFrame(type, tick, time, payload);
+        }
 
         file.Position = 0;
         using var reader = new DemoFormat.Reader(file);
@@ -210,16 +222,5 @@ public class DemoStreamingTests
         public int Events;
         public void RecordTick(float serverTime, IReadOnlyDictionary<int, NetEntityState> entities) { }
         public void RecordEventPacket(ReadOnlySpan<byte> packet, bool reliable) => Events++;
-    }
-
-    /// <summary>The bare encoder as a sink, to compare with the recorder.</summary>
-    private sealed class EncoderSink : IDemoSink
-    {
-        private readonly DemoFrameEncoder _e;
-        public EncoderSink(DemoFrameEncoder e) => _e = e;
-        public void RecordTick(float serverTime, IReadOnlyDictionary<int, NetEntityState> entities) => _e.RecordTick(serverTime, entities);
-        public void RecordEventPacket(ReadOnlySpan<byte> packet, bool reliable) => _e.RecordEventPacket(packet, reliable);
-        public void RecordViewAngles(IReadOnlyList<DemoViewAngle> angles) => _e.RecordViewAngles(angles);
-        public void RecordState(DemoStateChannel channel, ReadOnlySpan<byte> block) => _e.RecordState(channel, block);
     }
 }

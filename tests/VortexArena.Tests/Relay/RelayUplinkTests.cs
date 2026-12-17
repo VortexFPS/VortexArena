@@ -14,7 +14,7 @@ namespace VortexArena.Tests.Relay;
 /// feed, acks and back-pressure, reconnect with backoff, the relay's ingest rules (busy, throttle, configured upstream,
 /// handshake timeout, resume), the chat policy both ways, and recording at the relay.
 /// </summary>
-public class RelayUplinkTests
+public partial class RelayUplinkTests
 {
     /// <summary>A match server with an uplink, a relay ingest, and the loopback between them.</summary>
     private sealed class Rig
@@ -29,9 +29,9 @@ public class RelayUplinkTests
         public int Tick;
         public double Now;
 
-        public Rig(int seed = 1)
+        public Rig(int seed = 1, float keyframeIntervalSeconds = 1f)
         {
-            Uplink = new RelayUplink(Host, Net, Parity, TickRate, 1f, jitterSeed: seed) { Log = Logs.Add };
+            Uplink = new RelayUplink(Host, Net, Parity, TickRate, keyframeIntervalSeconds, jitterSeed: seed) { Log = Logs.Add };
             Uplink.SpectatorChat = (s, t) => ChatToPlayers.Add((s, t));
             Ingest = new RelayIngest(Net, () => RelayKey, Parity) { Log = Logs.Add };
             Net.Relay = Ingest;
@@ -155,6 +155,22 @@ public class RelayUplinkTests
         }
     }
 
+    /// <summary>The first Frame message delivered to the relay at or after index <paramref name="from"/> of the delivery
+    /// log, decoded.</summary>
+    private static (DemoFrameType Type, uint Tick, float Time) FirstFrameAfter(LoopbackUplink net, int from)
+    {
+        for (int i = from; i < net.ToRelay.Count; i++)
+        {
+            byte[] d = net.ToRelay[i].Data;
+            if (RelayCodec.PeekId(d) != RelayMessageId.Frame)
+                continue;
+            var r = new BitReader(d.AsSpan(1));
+            Assert.True(RelayFeed.TryReadFrame(ref r, out DemoFrameType type, out uint tick, out float time, out _));
+            return (type, tick, time);
+        }
+        throw new Xunit.Sdk.XunitException("no frame was delivered");
+    }
+
     private static IEnumerable<LoopbackUplink.Link> LinksOf(LoopbackUplink net)
     {
         var f = typeof(LoopbackUplink).GetField("_links", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
@@ -164,12 +180,14 @@ public class RelayUplinkTests
     [Fact]
     public void Reconnect_Backs_Off_And_The_Stream_Resumes_After_A_Blip()
     {
-        var rig = new Rig();
+        // A keyframe interval far longer than the test, so the only keyframe after the blip is the one the relink forces.
+        var rig = new Rig(keyframeIntervalSeconds: 600f);
         rig.Connect();
         rig.Frames(20);
         RelayStream first = rig.Ingest.Stream!;
         int countBefore = first.Buffer.Count;
 
+        int deliveredBefore = rig.Net.ToRelay.Count;
         rig.Net.Sever();
         rig.Frames(1);
         Assert.Equal(RelayUplinkPhase.Waiting, rig.Uplink.Phase);
@@ -179,7 +197,9 @@ public class RelayUplinkTests
         Assert.Same(first, rig.Ingest.Stream);  // same buffer, same recording
         Assert.True(first.Connected);
         Assert.True(first.Buffer.Count > countBefore);
-        Assert.Equal(0, first.Buffer.Refused);  // the new link started on a keyframe
+        Assert.Equal(0, first.Buffer.Refused);
+        // The buffer would accept a delta after the gap, so look at the wire: the new link's first frame is a keyframe.
+        Assert.Equal(DemoFrameType.Keyframe, FirstFrameAfter(rig.Net, deliveredBefore).Type);
     }
 
     [Fact]
@@ -249,8 +269,10 @@ public class RelayUplinkTests
         rig.Uplink.WindowBytes = 4u * 1024 * 1024;
         rig.Ingest.Pump(rig.Now); // re-ack
         int refusedBefore = rig.Ingest.Stream!.Buffer.Refused;
+        int deliveredBefore = rig.Net.ToRelay.Count;
         rig.Frames(10);
         Assert.Equal(refusedBefore, rig.Ingest.Stream!.Buffer.Refused);
+        Assert.Equal(DemoFrameType.Keyframe, FirstFrameAfter(rig.Net, deliveredBefore).Type);
     }
 
     [Fact]

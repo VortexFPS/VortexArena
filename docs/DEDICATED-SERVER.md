@@ -120,9 +120,8 @@ If you are moving an existing Xonotic server to Vortex Arena, use the offline ve
 ## Private match servers and relays (T80)
 
 A duel server can keep its seats for the two players and send everyone else to a relay. Design and status:
-**planning/specs/demo-replay-and-spectator.md §18**. The join rules work now. The relay process itself
-(`--relay`, the streaming uplink) is not built yet, so `sv_relay_address` can only point at another server
-for the moment.
+**planning/specs/demo-replay-and-spectator.md §18**. The join rules and the relay itself (`--relay`, the
+streaming uplink, the delay, per-viewer rewind, recording, chat) are built; see "Running a relay" below.
 
 | Cvar (server) | Default | What it does |
 |---|---|---|
@@ -131,9 +130,11 @@ for the moment.
 | `sv_allowlist_file` | `""` | A file in the user data dir (`~/XonData/…`) with more ids, one per line, `#` comments. Checked every couple of seconds, so an edit applies within seconds. A missing file is logged once. |
 | `sv_maxspectators` | `-1` | Watch-only clients (`--spectate`). They connect through their own pool, opened **at server start** beside the `maxplayers` seats, so they never take a player's seat. `-1` = automatic: a quarter of `maxplayers`, at least 2 and never more than the seats (a duel gets 2, 16 seats get 4, 64 get 16), `N` = up to N (may exceed the seats), `0` = **no spectators at all**: watch-only clients are refused, and every other client is put into the match as soon as it connects, cannot `spectate`, and is refused when the match has no free player slot. |
 | `sv_relay_address` | `""` | `host:port` of the match's relay. Spectators, players who sent no password or are not on the allowlist, and anyone who arrives when the match is full are redirected there. The client reconnects there automatically. Setting it also means "no spectators here", like `sv_maxspectators 0`. |
-| `sv_relay_key` | `""` | Shared secret this server proves to its relay, at least 16 characters (uplink groundwork; nothing streams yet). |
-| `sv_relay_delay` / `sv_relay_delay_min` | `0` / `0` | Seconds the relay holds the match back from viewers, and the minimum the match allows. `0` = live. |
-| `sv_relay_chat` | `0` | `1` = relay spectators' chat reaches the players. |
+| `sv_relay_uplink` | `""` | `host:port` of the relay's **uplink** port (default port 26010), which this server pushes the match to. Not the same address as `sv_relay_address`: viewers connect to the relay's game port, the match server to its uplink port. Empty = no uplink. |
+| `sv_relay_key` | `""` | Shared secret, at least 16 characters, set to the same value on the match server and the relay. Each side proves it to the other, so nobody else can push a match into the relay, and the server never streams to an impostor. |
+| `sv_relay_delay` / `sv_relay_delay_min` | `0` / `0` | Seconds the relay holds the match back from viewers, and the minimum the match allows. `0` = live. Changeable mid-match (see below). |
+| `sv_relay_chat` | `0` | `1` = relay spectators' chat reaches the players, marked `[relay]`. |
+| `sv_relay_chat_rate` / `sv_relay_chat_burst` | `1` / `5` | How much relay chat the players get, all spectators together: lines per second, and lines at once. Applied by the match server, so a misbehaving relay cannot flood the players. |
 
 **The spectator pool is fixed at start.** ENet sizes its peer table once, when the server opens its port, to
 `maxplayers` + the watch-only pool, and that is the most connections the server will ever hold at once. So
@@ -174,6 +175,65 @@ needs a password…", the allowlist message with your id) appear in the connecti
 "$GODOT" --path . --connect duel.example.org --password 'a long passphrase here'
 "$GODOT" --path . --connect duel.example.org --spectate     # → redirected to the relay
 ```
+
+### Running a relay
+
+A relay is a separate process, normally next to the match server. The match server **pushes** the match to
+it (the relay never joins as a client); viewers connect to the relay like to any server and watch with the
+match's delay. Each viewer can pause, rewind and seek on their own, and go back to live; nobody else's picture
+moves. The relay records every match it receives.
+
+```bash
+# the relay: viewers on 26000, the match server's uplink on 26010, only that server may push
+"$GODOT" --headless --path . --relay duel.example.org --relay-listen 26010 --port 26000 \
+    --cvar sv_relay_key 'the same long secret on both ends'
+
+# the match server: push to the relay's uplink port, send spectators to its game port, 30 s delay
+"$GODOT" --headless --path . --dedicated stormkeep --port 26000 \
+    --cvar sv_relay_uplink relay.example.org:26010 \
+    --cvar sv_relay_address relay.example.org:26000 \
+    --cvar sv_relay_key 'the same long secret on both ends' \
+    --cvar sv_relay_delay 30 --cvar sv_relay_delay_min 30
+```
+
+`--relay` implies `--dedicated` (no local client). Until a match arrives the relay hosts nothing; when one
+arrives it boots its viewer server on the match's **map**, which must be installed on the relay (the same
+packages as the match server). A map change on the match server is a new stream: the relay reboots its viewer
+server on the new map and viewers reconnect, as on any map change. If the uplink drops, viewers keep the
+buffered picture and the stream resumes, with the same buffer and recording, when the server is back within 60 s.
+
+| Cvar (relay) | Default | What it does |
+|---|---|---|
+| `sv_relay_key` | `""` | The shared secret (same value as on the match server). Failed handshakes are throttled per network like wrong join passwords. |
+| `sv_relay_listen_port` | `26010` | The uplink port. `--relay-listen <port>` overrides. |
+| `sv_relay_upstream` | `""` | The only address allowed to push. `--relay <address>` sets it. Empty = any server that proves the key. |
+| `sv_relay_dvr_seconds` | `600` | How far behind the live picture a viewer can rewind. |
+| `sv_relay_dvr_viewers` | `16` | How many viewers may be paused or rewound at once. Each one costs a playback of its own; the rest stay live (and are told why). |
+| `sv_relay_buffer_mb` | `256` | Memory cap for the buffered match. The delay is always kept: the rewind window shrinks first. |
+| `sv_relay_catchup` | `1` | Playback rate (1 to 1.25) while the relay catches up after the delay was shortened. `1` = the built-in 2 % drift correction only. |
+| `sv_relay_record` | `1` | Record each match to `demos/relay_<date>_<map>.xgd` (the **undelayed** stream; play it like any demo). |
+
+**The delay.** The match server sets it (`sv_relay_delay`, never below `sv_relay_delay_min`; `0` is live).
+Making it longer mid-match pauses the relay's picture until the buffer covers it. Making it shorter never
+jumps ahead: the picture plays on (at `sv_relay_catchup` speed) until it reaches the new delay, so viewers
+never see a cut or a burst of what happened in between. Kill markers and frag messages are held back with the
+picture.
+
+**Viewers.** On the relay a viewer uses the usual replay commands in the console, and they move only their
+own picture: `demo_pause`, `demo_seek 1:30` (or `-10`, `+30`, `50%`), `demo_speed -1` (rewind), `demo_step`,
+`demo_time`, `demo_markers`, `demo_bookmark_next`/`_prev`, and `demo_live` to go back to the live picture.
+Nobody can see past the delay: seeking ahead, or playing fast up to the live picture, puts you back on live.
+`demo_at` is the relay operator's only. Viewers' chat stays among viewers unless the match server sets
+`sv_relay_chat 1`.
+
+**Status.** `relay_status` on the relay shows the stream, the delay and what it records; on the match server
+it shows the uplink (connected, in flight, resyncs). The server browser shows a relay's name as
+"<match> (relay) - 30 s delay".
+
+**Security.** The uplink is authenticated in both directions but **not encrypted**: someone on the path between
+match server and relay can read the undelayed match. Run the relay next to the match server, or over a VPN or
+tunnel. Whoever runs the relay sees the undelayed match; the delay protects against spectators, not against the
+relay's operator. Firewall the uplink port to the match server's address as well as setting `sv_relay_upstream`.
 
 **Port collisions (agents, take note):** `--port <n>` (DP `-port`) binds the hosted listen server off the
 stock 26000. When 26000 is already held by ANOTHER live instance, the new host's `CreateServer` fails but

@@ -83,14 +83,40 @@ public static class DemoBookmarkJump
     {
         ArgumentNullException.ThrowIfNull(markers);
         ArgumentNullException.ThrowIfNull(timeline);
+        // [T80] On a relay the reachable span is the buffer, not [0, end]: a mark the buffer has forgotten cannot be
+        // jumped to, and one whose pre-roll reaches past the buffer's start lands at the start instead (the moment
+        // itself is still there to see).
+        IReplayLiveWindow? window = timeline is IReplayLiveWindow { WindowKnown: true } w ? w : null;
         var marks = new List<(double, double)>();
         foreach (DemoMarker m in markers.Markers)
-            if (all || m.Source == DemoMarkerSource.User)
-                marks.Add((markers.MarkerSeconds(m), m.PreSeconds > 0f ? m.PreSeconds : defaultPreSeconds));
+        {
+            if (!all && m.Source != DemoMarkerSource.User)
+                continue;
+            double at = markers.MarkerSeconds(m);
+            double pre = m.PreSeconds > 0f ? m.PreSeconds : defaultPreSeconds;
+            if (window is not null)
+            {
+                if (at < window.EarliestTime)
+                    continue;
+                pre = Math.Min(pre, at - window.EarliestTime);
+            }
+            marks.Add((at, pre));
+        }
         if (DemoMarkerNavigation.Target(marks, timeline.Time, direction) is not { } target)
-            return direction > 0 ? "no later bookmark" : "no earlier bookmark";
+        {
+            string none = direction > 0 ? "no later bookmark" : "no earlier bookmark";
+            return window is null ? none : $"{none} in the relay's buffer ({ReplayLiveWindowText.Span(window)})";
+        }
         if (!timeline.Seek(target))
-            return seekRefusal?.Invoke() is { Length: > 0 } why ? why : "demo_bookmark: this demo has no seekable frame";
+        {
+            if (seekRefusal?.Invoke() is { Length: > 0 } why)
+                return why;
+            // [T80] A relay refused with no reason of its own: say where the viewer is and what the relay holds. "No
+            // seekable frame" is a file replay's answer and is never the reason on a relay.
+            return timeline is IReplayLiveWindow live
+                ? ReplayLiveWindowText.SeekRefused("demo_bookmark", timeline, live, target)
+                : "demo_bookmark: this demo has no seekable frame";
+        }
         return $"demo at {ReplayTimelineCommands.Clock(timeline)}";
     }
 }

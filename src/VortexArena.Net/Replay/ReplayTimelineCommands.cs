@@ -66,7 +66,9 @@ public static class ReplayTimelineCommands
                     return true;
                 }
                 if (!tl.Seek(target))
-                    print("demo_seek: this demo has no seekable frame");
+                    print(tl is IReplayLiveWindow window // [T80] a relay viewer: where they are and what the relay holds
+                        ? ReplayLiveWindowText.SeekRefused("demo_seek", tl, window, target)
+                        : "demo_seek: this demo has no seekable frame");
                 print($"demo at {Clock(tl)}");
                 return true;
             }

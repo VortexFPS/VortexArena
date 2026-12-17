@@ -749,6 +749,37 @@ public class VideoCaptureFileTests : IDisposable
     }
 
     [Fact]
+    public void Runner_Renders_A_Scripts_Own_Span_When_No_Range_Is_Given()
+    {
+        // [T75] `--capture-script cam.xgcs` with no range: the window is the script's first shot start to its last
+        // shot end (video-capture.md §11.4), not the whole demo; an explicit range still wins.
+        Func<CaptureScriptRequest, CaptureScriptBinding?>? saved = CaptureCameraSeam.ScriptDirectorFactory;
+        Func<string, CaptureTimeRange?>? savedSpan = CaptureCameraSeam.ScriptSpanResolver;
+        try
+        {
+            VortexArena.Net.Cinematic.CinematicCapture.Install(_ => { });
+            var script = new VortexArena.Net.Cinematic.CinematicScript();
+            script.Shots.Add(new VortexArena.Net.Cinematic.CinematicShot { Start = 12, End = 15.5, Source = "follow", SubjectId = 1 });
+            string path = Path.Combine(_dir, "cam.xgcs");
+            Assert.Null(VortexArena.Net.Cinematic.CinematicScriptIo.WriteFile(script, path));
+            var jobs = new List<CaptureRenderJob>();
+            var host = new FakeHost { Child = j => { jobs.Add(j); return null; } };
+            var (runner, log) = Runner(host);
+            var settings = new CaptureSettings { Fps = 30, View = new CaptureView(CaptureViewKind.Script, path) };
+            Assert.Equal(0, runner.Run(new[] { Job("s.avi", s: settings) }));
+            Assert.Equal((12.0, 15.5), (jobs[0].Start, jobs[0].End));
+            Assert.Contains(log, l => l.Contains("the script covers"));
+            Assert.Equal(0, runner.Run(new[] { Job("r.avi", new CaptureTimeRange(1, 2), s: settings) }));
+            Assert.Equal((1.0, 2.0), (jobs[1].Start, jobs[1].End));
+        }
+        finally
+        {
+            CaptureCameraSeam.ScriptDirectorFactory = saved;
+            CaptureCameraSeam.ScriptSpanResolver = savedSpan;
+        }
+    }
+
+    [Fact]
     public void Runner_Bounds_The_Child_And_Reports_A_Timeout()
     {
         var host = new FakeHost();

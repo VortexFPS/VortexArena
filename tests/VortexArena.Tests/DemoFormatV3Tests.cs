@@ -17,7 +17,7 @@ namespace VortexArena.Tests;
 /// index, asset manifest), the v2 reader kept by owner decision, and the replay side that consumes them — the
 /// scoreboard from score blocks, loops and chat rebuilt by a seek, view angles at the playhead.
 /// </summary>
-public class DemoFormatV3Tests
+public partial class DemoFormatV3Tests
 {
     private const float TickRate = 72f;
     private const float TickDt = 1f / TickRate;
@@ -435,10 +435,52 @@ public class DemoFormatV3Tests
         Assert.Equal("(team) Bob^7: go", DemoEventIndex.ReadChatLine(lines[1].Packet));
         Assert.Equal(2.0f, lines[1].AgeSeconds, 2);
 
-        // Older than the 5 s rebuild window: gone (Alice's line is 5.2 s old here, Bob's 4.7 s).
+        // Chat rebuilds over con_chattime (ChatRebuildSeconds, 30 s by default), not the 5 s notification window: a
+        // line 5.2 s old is still on screen on first playback, so it is after the seek too.
+        pb.Seek(136 * TickDt + 4.7);
+        Assert.Equal(2, LastMarker(pb).Rebuild.Count(r => r.Packet[0] == DemoEventIndex.ControlReplayChat));
+
+        // A shorter con_chattime: Alice's line (5.2 s old) has faded out; Bob's (4.7 s) has not.
+        pb.ChatRebuildSeconds = 5.0;
         pb.Seek(136 * TickDt + 4.7);
         ReplayRebuildRecord only = Assert.Single(LastMarker(pb).Rebuild, r => r.Packet[0] == DemoEventIndex.ControlReplayChat);
         Assert.Equal("(team) Bob^7: go", DemoEventIndex.ReadChatLine(only.Packet));
+    }
+
+    [Fact]
+    public void Chat_Rebuild_Reaches_Back_Con_Chattime_While_Notifications_Keep_Their_Window()
+    {
+        byte[] notification = { DemoEventIndex.ControlReliableBundle, 0, 0 };
+        using MemoryStream ms = Record(2500, (t, rec) =>
+        {
+            if (t == 100)
+            {
+                rec.RecordEventPacket(DemoEventIndex.EncodeChat("Alice^7: early"), reliable: true);
+                rec.RecordEventPacket(notification, reliable: true);
+            }
+        });
+        using var pb = new DemoPlayback(ms, leaveOpen: true);
+        Assert.Equal(30.0, pb.ChatRebuildSeconds);
+
+        // 20 s later: the chat line is still inside con_chattime (age 20 s); the kill-feed bundle is not inside 5 s.
+        pb.Seek(100 * TickDt + 20.0);
+        ReplayDiscontinuityMarker m = LastMarker(pb);
+        ReplayRebuildRecord chat = Assert.Single(m.Rebuild, r => r.Packet[0] == DemoEventIndex.ControlReplayChat);
+        Assert.Equal(20f, chat.AgeSeconds, 2);
+        Assert.DoesNotContain(m.Rebuild, r => r.Packet[0] == DemoEventIndex.ControlReliableBundle);
+
+        // Past con_chattime: gone.
+        pb.Seek(100 * TickDt + 31.0);
+        Assert.DoesNotContain(LastMarker(pb).Rebuild, r => r.Packet[0] == DemoEventIndex.ControlReplayChat);
+
+        // con_chattime 0 ("forever") is capped, never unbounded; a disabled rebuild window disables chat too.
+        pb.ChatRebuildSeconds = 0.0;
+        Assert.Equal(DemoPlayback.MaxChatRebuildSeconds, pb.ChatRebuildSeconds);
+        pb.Seek(100 * TickDt + 31.0);
+        Assert.Single(LastMarker(pb).Rebuild, r => r.Packet[0] == DemoEventIndex.ControlReplayChat);
+        pb.RebuildWindowSeconds = 0.0;
+        pb.Seek(100 * TickDt + 20.0);
+        Assert.DoesNotContain(LastMarker(pb).Rebuild, r => r.Packet[0] == DemoEventIndex.ControlReplayChat);
     }
 
     [Theory]
@@ -540,14 +582,23 @@ public class DemoFormatV3Tests
         Assert.Equal(1, states);
     }
 
-    [Fact]
-    public void Match_State_Game_Start_Is_Rebased_Onto_The_Replay_Clock()
+    /// <summary>A MatchState packet as ServerNet.SendMatchState builds it (control byte + MatchStateWire).</summary>
+    private static byte[] MatchStatePacket(float gameStart, bool warmup = false)
     {
         var w = new BitWriter();
         w.WriteByte(DemoStateIndex.ControlMatchState);
-        w.WriteFloat(12.5f);          // game start, recording clock
-        w.WriteFloat(600f);           // time limit (a duration: never rebased)
-        byte[] packet = w.ToArray();
+        new MatchStateWire
+        {
+            GameStart = gameStart, TimeLimitSeconds = 600f, Warmup = warmup, WarmupLimit = 0f, NextMap = "dance",
+            Overtimes = 1 << 24, RandomSeed = 4242, MonstersTotal = 3, SecretsFound = 1, MapWeaponBits = 0x1_0000_0003UL,
+        }.Write(w);
+        return w.ToArray();
+    }
+
+    [Fact]
+    public void Match_State_Game_Start_Is_Rebased_Onto_The_Replay_Clock()
+    {
+        byte[] packet = MatchStatePacket(12.5f);  // game start on the recording clock; the time limit is a duration
 
         using MemoryStream ms = Record(50, (t, rec) => rec.RecordState(DemoStateChannel.MatchState, packet));
         using var pb = new DemoPlayback(ms, leaveOpen: true);

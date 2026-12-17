@@ -19,13 +19,17 @@ back after a seek, and timeline markers. A v2 demo still plays, without those; t
 and says when the installed map differs from the one the demo was recorded on.
 
 Demos recorded since 2026-12-17 also carry what a live spectator sees on the HUD: the gametype status panel (CTF
-flags, Clan Arena / Freeze Tag alive counts, Onslaught, Assault, Domination, Race and the others), item respawn
-timers (when the `itemstime` mutator is on), objective waypoints, the intermission map vote, damage numbers on
-players, and **each player's HUD**: when you follow a player (F, or `camera_follow`), the health, armor, ammo,
-weapons and pressed-keys panels show theirs, as when spectating them live. All of it follows the playhead,
-including after a seek. It is recorded as a spectator sees it: no team's private waypoints, no Survival hunter
-list before the round ends, nobody's own ballot. Older v3 demos and v2 demos play as before, without these
-panels. Not recorded yet: weapon accuracy and view punch of the followed player.
+flags, Clan Arena / Freeze Tag alive counts, Key Hunt keys, Domination points per second, Keepaway / Team
+Keepaway / Nexball carriers, Last Man Standing leaders, Survival roles), item respawn timers (when the `itemstime`
+mutator is on), objective waypoints (which is how Onslaught control points and Assault objectives show), the
+intermission map vote, the damage effects that stick to players' models, and **each player's HUD**: when you
+follow a player (F, or `camera_follow`), the health, armor, ammo, weapons and pressed-keys panels show theirs, as
+when spectating them live. All of it follows the playhead, including after a seek; seeking to before something
+was recorded takes its panel down. It is recorded as a spectator sees it: no team's private waypoints, no
+Survival hunter list before the round ends, nobody's own ballot. Older v3 demos and v2 demos play as before,
+without these panels. Not recorded yet: weapon accuracy and view punch of the followed player, the Race / CTS
+timer and checkpoint panels (a spectator does not get them live either), and Onslaught's generator destruction
+camera. A build older than 2026-12-17 plays a new demo without these panels.
 
 | Command | What it does |
 |---|---|

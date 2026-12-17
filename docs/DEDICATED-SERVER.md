@@ -236,7 +236,8 @@ Nobody can see past the delay: seeking ahead, or playing fast up to the live pic
 `sv_relay_chat 1`.
 
 A relay viewer sees the same HUD as a spectator on the match server: the gametype status panel, item timers,
-objective waypoints, damage numbers, the map vote, and the followed player's health, armor, ammo and weapons.
+objective waypoints, the damage effects on players' models, the map vote, and the followed player's health,
+armor, ammo and weapons.
 `+attack` follows the next player, `+attack2` goes back to free flight, and `camera_follow prev` or
 `camera_follow <id>` picks one directly. A match server older than 2026-12-17 does not send these panels, so
 its relay shows them empty.

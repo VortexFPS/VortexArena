@@ -253,14 +253,41 @@ recorded effect bundles are remapped into the replay id space; absolute times (i
 time, the ballot's sample time and deadline, the attached-damage stamp, the followed player's respawn time) are
 rebased by the same offset the entities use (`IReplayStateSource.ReplayClockOffset`). The replay host sends each
 viewer the state at its own playhead (the shared playback, or a relay viewer's DVR), gated per viewer on the
-playback's identity and the block's version, so a seek or a DVR jump resends. Before any recorded ballot or
-sprite set, a viewer who was shown one gets a hidden ballot / an empty set. **Following:** the owner block of a
-replay viewer carries the followed recorded player's HUD and that player's replay id as the spectatee, so the
-client's HUD and relay camera follow it. The viewer picks with `NetControl.ReplayFollow` (42, 3 bytes: ushort
-replay id or 0, flags bit0 "owned"; no ProtocolVersion bump, like ReplayChat 41): a local replay sends its
-camera's choice as owned; a relay viewer sends `camera_follow prev|<id>`, and +attack / +attack2 cycle / stop on
-the host, as live. Attached damage is recorded on the omniscient set and is a transient: a seek clears it, never
-replays it.
+playback's identity and the block's version, so a seek or a DVR jump resends (rules: `ReplayLiveSend`, tested in
+`DemoRecorderGapsHostTests`). In a replay the inert replay world's own item table, sprites, ballot and mode block
+never go out (its items are never picked up, its flags sit at base): a demo without the channels shows none. Before
+the first recorded block, a viewer who was shown one gets the packet that takes it down, once: an empty item table
+(tier 0), an empty sprite set, a hidden ballot, and for the mode HUD the one-byte `Kind.None` block
+(`GametypeStatusBlock.WriteCleared`; every client has always read exactly that byte and returned null, so older
+clients stay aligned and keep their last block, while this build's clears it). **Following:** the owner block of a
+replay viewer carries the followed recorded player's HUD (`ReplayFollowView.Select`). The viewer picks with
+`NetControl.ReplayFollow` (42, 3 bytes: ushort replay id or 0, flags bit0 "owned"; no ProtocolVersion bump, like
+ReplayChat 41). A relay or remote viewer's follow is the host's (`camera_follow prev|<id>`, +attack / +attack2
+cycle / stop on the host, as live): its owner block also names the player as the spectatee, so the client renders
+it as a live spectator would. A local replay's spectator camera owns its follow (sent as owned): the spectatee field
+stays "observing", so the crosshair, name tags and movement keep treating the camera as the free observer it is, and
+the client binds its HUD to the networked owner stats while the camera follows (`NetGame.LocalReplayHudFollowId`; a
+local replay is a listen host, whose HUD otherwise reads the replay world's own observer `Player`). Attached damage is
+recorded on the omniscient set and is a transient: a seek clears it, never replays it.
+
+**Size of the per-player HUD** (channel 9): a block is 85 bytes plus the frame header. A held Vortex charge, Arc heat,
+jetpack fuel and pressed keys change on almost every tick, so `DemoPlayerViewRecorder` writes a block whose only
+changes are in those fields at most every 50 ms (20 Hz, smooth for a bar and a key cluster); any other change
+(health, armor, weapon, ammo, owned weapons, respawn, clip, Hagar load, mines) is written on its tick, and the
+settled value always lands. Worst case about 2 KB/s per constantly charging player, a few hundred bytes per minute
+for one who is not. Who left is tracked across sink changes (a recorder starting beside the relay uplink builds a
+new fan-out object), so a leave on that tick is still tombstoned in the uplink.
+
+**Older readers meeting a new recording** (pre-2026-12-17 builds, a demo player or a relay): their
+`DemoStateIndex.IsWellFormed` has no case for channels 5–9, so they drop those blocks and play on without the panels.
+Attached damage is the one addition they do not drop: it rides the effect bundle they already forward, so they pass
+it through unpatched, with the target in the recording's id space and the stamp on the recording's clock. The record
+stays well formed; the viewer's client holds such a hit until its own server time reaches the stamp or the hit's
+lifetime runs out (`cl_damageeffect_lifetime_max`, 6 s by default), and drops it when the id names no player model
+in its world (`AttachedDamageEffects`). The recording's player ids sit below the replay id range, where a replay
+world has only its own observers, which draw no model, so the expected result on an older reader is no damage
+effects at all, not misattributed ones. This is reasoned from the older client code, not run: the test suite has no
+older build to play a new file through.
 
 **Replay match clock.** The rebased game start follows the clock offset, which slides every tick while paused or
 slowed. `ReplayMatchClockGate` decides the resends: while frozen (paused, rewinding, at the end) one every 0.4 s
@@ -1596,6 +1623,14 @@ stream id (format v3, T78).
   view location; each needs a channel or event of its own, added to the recorder rather than to the uplink. The relay host
   sends its own `ClientInit` and warpzone state from the map it loaded, which covers the static half of those
   two. Id 18 is now `Marker`; no `MatchBlock` message is planned.
+  **Mode panels the owner listed that are not closed**, because no remote client receives them live either, so a
+  spectator has nothing to record: `GametypeStatusBlock` has no Onslaught, Assault or Race kind. What a live
+  spectator does see of those modes is recorded: Onslaught's control points and generators and Assault's objectives
+  as waypoint sprites (channel 7) and entity health, Onslaught's power lines (channel 4); Onslaught's generator
+  destruction camera is the open `OnslaughtDestruction` above. The Race / CTS timer and checkpoint panels
+  (`NetGame.UpdateRacePanels`) and the Race mod icon are fed only on a listen host from its own racing
+  `LocalServerPlayer` and are hidden for observers, so they need a networked per-player race state first (a
+  `GametypeStatusBlock` kind or an owner-block tail), which the recorder would then pick up like the others.
 
 ### 18.11 Testing
 
@@ -1620,7 +1655,9 @@ stream id (format v3, T78).
   window, a dead stream finalized, a return after it, taps held across a relink, an overflow inside the keyframe
   write, recording names that never collide), `RelayGapAndRosterTests` (the gap skip, roster gating),
   `RelayLiveStateTests` (the recorder-gap channels and every player's HUD through uplink → buffer → live and DVR
-  viewers; a player who left while the link was down absent from the next link's first keyframe) and
+  viewers; a player who left while the link was down, or before the first link, absent from the next link's first
+  keyframe; attached damage through the relay, remapped and rebased; a leave on the tick the sink changes still
+  tombstoned in the uplink) and
   `DemoGoldenBytesTests` (a recording byte-identical to the pre-split recorder's, by SHA-256). The harness drives
   the Godot-free half; `ServerNet`'s per-viewer routing and the ENet
   adapters are exercised only in a real run (manual checklist in the F2 report).
@@ -1637,7 +1674,8 @@ stream id (format v3, T78).
 - **Viewer UI:** a remote relay viewer has the console commands only; the replay control bar is local-replay
   only (it reads the host's playback). A client-side bar over the server timeline needs a small state message.
 - **Untapped messages** (§18.10): the same gaps as demos; the recorder-gaps pass (2026-12-17) closed all but
-  `ClientInit`, warpzone state, `OnslaughtDestruction` and the targeted notifications. A relay viewer now follows
+  `ClientInit`, warpzone state, `OnslaughtDestruction` and the targeted notifications, plus the Race / CTS panels
+  and Onslaught / Assault mode icons that no remote client receives live yet. A relay viewer now follows
   a player with that player's HUD (`camera_follow`, +attack / +attack2).
 - **Encryption** of the uplink (§18.8): unchanged, still not encrypted.
 

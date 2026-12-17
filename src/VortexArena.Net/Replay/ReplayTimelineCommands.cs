@@ -37,6 +37,17 @@ public static class ReplayTimelineCommands
     /// </summary>
     public static bool Run(IReadOnlyList<string> argv, Func<int, string> tail, IReplayTimeline? timeline,
         ReplayTriggerSchedule triggers, Action<string> print)
+        => Run(argv, tail, timeline, triggers, print, seekRefusal: null);
+
+    /// <summary>
+    /// The same, with <paramref name="seekRefusal"/>: [T80] why the timeline's owner refused the last seek (a relay's
+    /// own reason: its DVR is full, the delay has not elapsed), taken once and printed in place of the generic
+    /// refused-seek line, as <see cref="VortexArena.Net.Demo.DemoBookmarkJump"/> does. Only when it has no reason does a
+    /// relay viewer get the buffer-bounds line: printing both put a "the relay holds …" line, which reads as "your
+    /// target is out of range", in front of a reason that says otherwise.
+    /// </summary>
+    public static bool Run(IReadOnlyList<string> argv, Func<int, string> tail, IReplayTimeline? timeline,
+        ReplayTriggerSchedule triggers, Action<string> print, Func<string?>? seekRefusal)
     {
         ArgumentNullException.ThrowIfNull(argv);
         ArgumentNullException.ThrowIfNull(tail);
@@ -66,9 +77,11 @@ public static class ReplayTimelineCommands
                     return true;
                 }
                 if (!tl.Seek(target))
-                    print(tl is IReplayLiveWindow window // [T80] a relay viewer: where they are and what the relay holds
-                        ? ReplayLiveWindowText.SeekRefused("demo_seek", tl, window, target)
-                        : "demo_seek: this demo has no seekable frame");
+                    print(seekRefusal?.Invoke() is { Length: > 0 } why
+                        ? why // [T80] the relay's own reason, alone
+                        : tl is IReplayLiveWindow window // [T80] a relay viewer: where they are and what the relay holds
+                            ? ReplayLiveWindowText.SeekRefused("demo_seek", tl, window, target)
+                            : "demo_seek: this demo has no seekable frame");
                 print($"demo at {Clock(tl)}");
                 return true;
             }

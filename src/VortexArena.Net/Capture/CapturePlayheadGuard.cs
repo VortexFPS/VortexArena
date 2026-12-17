@@ -66,6 +66,13 @@ public static class CapturePlayheadGuard
     /// </summary>
     public static void RunTimelineCommand(bool captureActive, string name, IReadOnlyList<string> argv, Func<int, string> tail,
         IReplayTimeline? timeline, string? timelineRefusal, bool hostConsole, ReplayTriggerSchedule triggers, Action<string> print)
+        => RunTimelineCommand(captureActive, name, argv, tail, timeline, timelineRefusal, hostConsole, triggers, print, seekRefusal: null);
+
+    /// <summary>[T80] The same, passing <paramref name="seekRefusal"/> (the relay's reason for a refused seek) to the
+    /// runner, which prints it instead of its own refused-seek line.</summary>
+    public static void RunTimelineCommand(bool captureActive, string name, IReadOnlyList<string> argv, Func<int, string> tail,
+        IReplayTimeline? timeline, string? timelineRefusal, bool hostConsole, ReplayTriggerSchedule triggers, Action<string> print,
+        Func<string?>? seekRefusal)
     {
         if (Refuse(captureActive, name, print))
             return;
@@ -80,7 +87,7 @@ public static class CapturePlayheadGuard
             print(timelineRefusal);
             return;
         }
-        ReplayTimelineCommands.Run(argv, tail, timeline, triggers, print);
+        ReplayTimelineCommands.Run(argv, tail, timeline, triggers, print, seekRefusal);
     }
 
     /// <summary>

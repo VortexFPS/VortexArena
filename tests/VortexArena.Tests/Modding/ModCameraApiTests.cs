@@ -335,6 +335,16 @@ public class ModCameraApiTests
         yield return new object[] { "live, observing", live with { Observing = true }, ModViewContext.Spectating };
         yield return new object[] { "relay viewer, observing", live with { Observing = true, RelayViewer = true }, ModViewContext.RelayViewer };
         yield return new object[] { "relay viewer before the flag (a live observer)", live with { Observing = true, ConnectedPeers = 0 }, ModViewContext.Spectating };
+        // [T80 F2] The fact as NetGame derives it from the accept's replay flag (ModViewContextRules.IsRelayViewer).
+        var remote = new ModViewFacts { HasCameraHost = true, ClientReady = true, Observing = true };
+        yield return new object[] { "relay viewer, from the handshake flag",
+            remote with { RelayViewer = ModViewContextRules.IsRelayViewer(serverAnnouncedReplay: true, hostsReplay: false, observing: true) }, ModViewContext.RelayViewer };
+        yield return new object[] { "a server that claims a replay to a PLAYING client (hostile flag)",
+            remote with { Observing = false, RelayViewer = ModViewContextRules.IsRelayViewer(true, false, observing: false) }, ModViewContext.Playing };
+        yield return new object[] { "live server, no flag",
+            remote with { RelayViewer = ModViewContextRules.IsRelayViewer(false, false, true) }, ModViewContext.Spectating };
+        yield return new object[] { "local replay, its own server announces too",
+            replayAlone with { RelayViewer = ModViewContextRules.IsRelayViewer(true, hostsReplay: true, observing: true) }, ModViewContext.LocalReplay };
         yield return new object[] { "live, --observe camera", live with { Observing = true, ToolCamera = true }, ModViewContext.None };
         yield return new object[] { "live, not ready", live with { ClientReady = false, Observing = true }, ModViewContext.None };
         yield return new object[] { "no camera host", replayAlone with { HasCameraHost = false }, ModViewContext.None };
@@ -360,6 +370,19 @@ public class ModCameraApiTests
             Assert.DoesNotContain(backend.Calls, c => c.StartsWith("seek") || c.StartsWith("speed") || c.StartsWith("pause")
                                                       || c.StartsWith("step") || c.StartsWith("at "));
         }
+    }
+
+    [Fact]
+    public void ARelayViewerFromTheHandshakeFlag_MayMoveTheCamera_ButNotTheSharedTimeline() // [T75 x T80 F2]
+    {
+        ModViewContext context = ModViewContextRules.Classify(new ModViewFacts
+        {
+            HasCameraHost = true, ClientReady = true, Observing = true, ConnectedPeers = 0,
+            RelayViewer = ModViewContextRules.IsRelayViewer(serverAnnouncedReplay: true, hostsReplay: false, observing: true),
+        });
+        Assert.Equal(ModViewContext.RelayViewer, context);
+        Assert.True(ModPresentationControl.CameraAllowedIn(context));
+        Assert.False(ModPresentationControl.ReplayAllowedIn(context));
     }
 
     [Fact]

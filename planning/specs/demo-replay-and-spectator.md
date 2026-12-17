@@ -652,8 +652,13 @@ console/command surface). Pose reads for entities keep using `ReadState(Entity)`
   seek + step 4/s burst 8; speed + pause 10/s; triggers 16/s, at most 64 held; step clamped ±720 ticks; speed ±4.
 - **Blend.** `blendMs` > 0 while the `mod` director is already active = a host blend from the pose on screen; taking
   the view over from another director uses the host's switch transition (0.3 s), or a cut when `blendMs` is 0.
-- **Relay.** There is no relay-viewer flag on the client yet (T80 F2), so a relay viewer is classified as a live
-  observer (`Spectating`): camera allowed, time control refused — the same answer `RelayViewer` gives.
+- **Relay.** *(Integrated 2026-12-17, feature-demo-merge.)* The fact is the relay's handshake flag (T80 F2, the
+  accept's replay bit, `ClientNet.ServerAnnouncedReplay`): `ModViewContextRules.IsRelayViewer(announced,
+  hostsReplay, observing)` is true when the server announced a replay, this process hosts none (a local replay's
+  own client is announced to as well and stays `LocalReplay`), and the client is observing (the flag comes from the
+  server, so a modified live server claiming a replay cannot lift a PLAYING client into a camera-allowed context).
+  A remote viewer of another process's demo replay host gets the same `RelayViewer` answer, which is the right
+  one: its timeline is shared too. Camera allowed, time control refused.
 - **Developer mods** (`mod_load`, the player's own file) have both capabilities, like `sound`.
 - **Not done:** the `ReadState(Entity)` clock move to `RemoteRenderTime` noted above (a mod aiming at a player still
   aims about a snapshot behind where it is drawn).

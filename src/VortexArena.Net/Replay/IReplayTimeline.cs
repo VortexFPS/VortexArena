@@ -105,8 +105,9 @@ public static class ReplayDiscontinuityPolicy
     /// of backdated notifications, so accepting it from any server would hand every live-play server a way to blank
     /// a player's HUD every tick. It is accepted only when this process is hosting the replay it is watching
     /// (<paramref name="hostsReplay"/>), or when the server has announced a replay/relay session
-    /// (<paramref name="serverAnnouncedReplay"/>). Nothing announces one yet: the relay DVR (T80) adds that
-    /// handshake flag, and with it remote viewers start honouring markers. Until then a remote client drops them.
+    /// (<paramref name="serverAnnouncedReplay"/>: the accept's replay flag, T80 F2, which a demo replay host or a relay
+    /// sets and a live-play server never does). The same flag classifies a mod's viewer as a relay viewer
+    /// (ModViewContextRules.IsRelayViewer).
     /// </summary>
     public static bool ViewerAcceptsMarkers(bool hostsReplay, bool serverAnnouncedReplay)
         => hostsReplay || serverAnnouncedReplay;

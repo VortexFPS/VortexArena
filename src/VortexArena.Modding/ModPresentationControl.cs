@@ -51,8 +51,9 @@ public readonly record struct ModViewFacts
     /// <summary>ENet peers connected to this process's server, the local client included (a listen server counts
     /// its own client as one peer, so more than one = somebody else is watching the same timeline).</summary>
     public int ConnectedPeers { get; init; }
-    /// <summary>The stream comes through a relay (T80). Nothing announces this yet; a relay viewer is otherwise a
-    /// live observer, which the gate treats the same for time control (refused).</summary>
+    /// <summary>The stream comes through a relay (T80), or from a replay another process hosts: the server announced a
+    /// replay in its accept (T80 F2, <c>ClientNet.ServerAnnouncedReplay</c>) and this process hosts none itself
+    /// (<see cref="ModViewContextRules.IsRelayViewer"/>). Either way the timeline is someone else's and shared.</summary>
     public bool RelayViewer { get; init; }
     /// <summary>A client is connected and its camera is set up.</summary>
     public bool ClientReady { get; init; }
@@ -70,6 +71,18 @@ public static class ModViewContextRules
     /// <see cref="ModViewContext.LocalReplay"/> even when it also hosts a replay; a hosted replay is local only while
     /// nobody but the local client is connected.
     /// </summary>
+    /// <summary>
+    /// [T80 F2] The <see cref="ModViewFacts.RelayViewer"/> fact from the handshake: the server's accept announced a
+    /// replay (<paramref name="serverAnnouncedReplay"/>: a relay, or a demo replay host) and this process does not host
+    /// the replay it watches. The second half matters: a local replay's own client is accepted by its own replay
+    /// server, which announces too, and must stay <see cref="ModViewContext.LocalReplay"/> (time control allowed).
+    /// <paramref name="observing"/> is required too: the flag comes from the SERVER, so a modified live server could
+    /// set it, and Classify ranks RelayViewer above Playing. Everyone on a relay is a spectator; a client that is not
+    /// observing stays Playing (everything refused) whatever the server claims.
+    /// </summary>
+    public static bool IsRelayViewer(bool serverAnnouncedReplay, bool hostsReplay, bool observing)
+        => serverAnnouncedReplay && !hostsReplay && observing;
+
     public static ModViewContext Classify(in ModViewFacts f)
     {
         if (f.CaptureActive)

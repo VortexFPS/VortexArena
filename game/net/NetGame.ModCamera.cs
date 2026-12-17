@@ -54,8 +54,9 @@ public sealed partial class NetGame : Node3D
     /// <summary>
     /// [T75] Where the viewer is, for the mod gate. Mirrors <see cref="DesiredCameraDirector"/>'s live rule (observing or
     /// following, never over --observe or the editor) so a mod can never get a camera the player's own
-    /// cl_camera_director could not. A relay viewer is a live observer here (the T80 stream does not announce itself
-    /// yet), which gets the same answer a RelayViewer would: camera yes, time control no. The rule itself is
+    /// cl_camera_director could not. A relay viewer is classified from the relay's handshake flag (T80 F2,
+    /// ClientNet.ServerAnnouncedReplay, through <see cref="ModViewContextRules.IsRelayViewer"/>): camera yes, time
+    /// control no. The rule itself is
     /// <see cref="ModViewContextRules.Classify"/> (Godot-free, tested); this only gathers the facts.
     /// </summary>
     private ModViewContext ModViewContextNow() => ModViewContextRules.Classify(new ModViewFacts
@@ -64,7 +65,8 @@ public sealed partial class NetGame : Node3D
         HasCameraHost = _cameraHost is not null,
         HostsReplay = _demoPlayback is not null,
         ConnectedPeers = _server?.ConnectedPeerCount ?? 0,
-        RelayViewer = false, // T80: the relay's handshake flag goes here (ClientNet's serverAnnouncedReplay)
+        RelayViewer = ModViewContextRules.IsRelayViewer(_client?.ServerAnnouncedReplay ?? false, _demoPlayback is not null, // [T80 F2]
+            IsLocalObserving || _client is { SpectatingNetId: not 0 }),
         ClientReady = _client is not null && _cameraReady,
         ToolCamera = ObserverCamera.Active || _editorOrtho is { IsOpen: true },
         Observing = IsLocalObserving || _client is { SpectatingNetId: not 0 },

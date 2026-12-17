@@ -33,6 +33,11 @@ public sealed class RelayUplinkSink : IDemoSink, IDemoFrameOutput
     private uint _nextMarkerId = 1;
     private readonly Dictionary<int, float> _lastBookmark = new();
 
+    // The newest block on each sticky state channel, kept while disabled too: ServerNet's tap hands a block over only
+    // when it CHANGES, so a link that comes up mid-match would otherwise show no scoreboard until the next frag.
+    private readonly Dictionary<DemoStateChannel, byte[]> _latestStates = new();
+    private bool _resendStates;
+
     public RelayUplinkSink(float tickRate, float keyframeIntervalSeconds)
     {
         _encoder = new DemoFrameEncoder(this, tickRate, keyframeIntervalSeconds);
@@ -41,7 +46,7 @@ public sealed class RelayUplinkSink : IDemoSink, IDemoFrameOutput
     /// <summary>Most staged bytes before a drop-and-resync (default 8 MiB: several seconds of a busy match).</summary>
     public long MaxStagedBytes { get; set; } = 8L * 1024 * 1024;
 
-    /// <summary>How many times the staged queue overflowed and was dropped (diagnostics, <c>sv_relay_status</c>).</summary>
+    /// <summary>How many times the staged queue overflowed and was dropped (diagnostics, <c>relay_status</c>).</summary>
     public int Drops { get; private set; }
 
     public DemoKind Kind => DemoKind.Relay;
@@ -67,6 +72,7 @@ public sealed class RelayUplinkSink : IDemoSink, IDemoFrameOutput
                     _staged.Clear();
                     _stagedBytes = 0;
                     _encoder.ForceKeyframe();
+                    _resendStates = true;
                 }
                 _enabled = value;
             }
@@ -102,6 +108,7 @@ public sealed class RelayUplinkSink : IDemoSink, IDemoFrameOutput
         foreach (byte[] m in _staged)
             _stagedBytes += m.Length;
         _encoder.ForceKeyframe();
+        _resendStates = true;
         Drops++;
     }
 
@@ -123,8 +130,18 @@ public sealed class RelayUplinkSink : IDemoSink, IDemoFrameOutput
     public void RecordTick(float serverTime, IReadOnlyDictionary<int, NetEntityState> entities)
     {
         lock (_sync)
-            if (_enabled)
-                _encoder.RecordTick(serverTime, entities);
+        {
+            if (!_enabled)
+                return;
+            _encoder.RecordTick(serverTime, entities);
+            if (_resendStates)
+            {
+                // Right behind the (forced) keyframe: every sticky block the feed has not carried yet.
+                _resendStates = false;
+                foreach (KeyValuePair<DemoStateChannel, byte[]> kv in _latestStates)
+                    _encoder.RecordState(kv.Key, kv.Value);
+            }
+        }
     }
 
     public void RecordEventPacket(ReadOnlySpan<byte> packet, bool reliable)
@@ -144,8 +161,12 @@ public sealed class RelayUplinkSink : IDemoSink, IDemoFrameOutput
     public void RecordState(DemoStateChannel channel, ReadOnlySpan<byte> block)
     {
         lock (_sync)
+        {
+            if (!_latestStates.TryGetValue(channel, out byte[]? last) || !block.SequenceEqual(last))
+                _latestStates[channel] = block.ToArray();
             if (_enabled)
                 _encoder.RecordState(channel, block);
+        }
     }
 
     public DemoMarker? AddMarker(DemoMarkerKind kind, string label, int authorNetId, double minIntervalSeconds = 0)

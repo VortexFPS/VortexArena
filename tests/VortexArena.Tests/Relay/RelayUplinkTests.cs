@@ -307,6 +307,31 @@ public class RelayUplinkTests
     }
 
     [Fact]
+    public void A_Link_That_Comes_Up_Mid_Match_Carries_The_Current_Scoreboard_Behind_Its_First_Keyframe()
+    {
+        // ServerNet hands a state block over only when it changes; a relay connecting later must not wait for a frag.
+        var rig = new Rig();
+        rig.Uplink.Sink.RecordState(DemoStateChannel.Scoreboard, new byte[] { 7, 7, 7 });
+        rig.Connect();
+        rig.Frames(2);
+        IDemoFrameSource view = rig.Ingest.Stream!.Buffer.View;
+        rig.Ingest.Stream.Buffer.Horizon = double.PositiveInfinity;
+        long o = view.FirstFrameOffset;
+        Assert.True(view.ReadFrameAt(ref o, out DemoFrame first));
+        Assert.Equal(DemoFrameType.Keyframe, first.Type);
+        Assert.True(view.ReadFrameAt(ref o, out DemoFrame second));
+        Assert.Equal(DemoFrameType.State, second.Type);
+        Assert.Equal(new byte[] { (byte)DemoStateChannel.Scoreboard, 7, 7, 7 }, second.Payload);
+    }
+
+    [Theory]
+    [InlineData("\x01^3alice^7: gg wp\n", "^3alice", "gg wp")]
+    [InlineData("\x01\x0d^5(^3bob^5) ^7nice shot\n", "^3bob^5", "nice shot")]
+    [InlineData("server notice", "", "server notice")]
+    public void Delivered_Chat_Lines_Split_Into_Sender_And_Text(string line, string sender, string text)
+        => Assert.Equal((sender, text), RelaySpectatorChatFormat.Split(line));
+
+    [Fact]
     public void Team_Chat_Never_Enters_The_Feed()
     {
         var rig = new Rig();

@@ -4,7 +4,7 @@ using VortexArena.Net.Demo;
 
 namespace VortexArena.Net.Relay;
 
-/// <summary>Where the match server's uplink stands (<c>sv_relay_status</c>).</summary>
+/// <summary>Where the match server's uplink stands (<c>relay_status</c>).</summary>
 public enum RelayUplinkPhase : byte
 {
     /// <summary>No relay configured (<c>sv_relay_uplink</c> empty or the key unusable).</summary>
@@ -402,6 +402,24 @@ public static class RelaySpectatorChatFormat
         if (who.Length == 0)
             who = "spectator";
         return $"{Prefix}{who}^7: {what}";
+    }
+
+    /// <summary>
+    /// Split a delivered chat line (what <c>Chat.Say</c> prints: <c>\x01name^7: text</c> for public chat,
+    /// <c>\x01\x0d(name) ^7text</c> for spectator chat) back into sender and text. A line of another shape goes up
+    /// whole, with no sender: it is still marked as from the relay.
+    /// </summary>
+    public static (string Sender, string Text) Split(string line)
+    {
+        string s = (line ?? "").TrimStart('\x01', '\x0d').TrimEnd('\n', '\r');
+        int pub = s.IndexOf("^7: ", StringComparison.Ordinal);
+        if (pub > 0)
+            return (s[..pub], s[(pub + 4)..]);
+        int spec = s.IndexOf(") ^7", StringComparison.Ordinal);
+        int open = s.IndexOf('(');
+        if (spec > 0 && open >= 0 && open < spec)
+            return (s[(open + 1)..spec], s[(spec + 4)..]);
+        return ("", s);
     }
 
     /// <summary>Drop DarkPlaces colour codes (<c>^0</c>-<c>^9</c>, <c>^xRGB</c>), control characters and line breaks,

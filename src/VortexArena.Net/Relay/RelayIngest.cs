@@ -90,6 +90,7 @@ public sealed class RelayIngest
         public uint AckedBytes;
         public bool Closing;
         public RelayStreamConfig? PendingConfig;
+        public DemoHeaderInfo? Header;
     }
 
     /// <param name="transport">Sends and disconnects.</param>
@@ -301,7 +302,8 @@ public sealed class RelayIngest
                 if (header!.BuildParity != _buildParity)
                     return false; // the Hello already matched; a header that disagrees is a broken server
                 c.HeaderSeen = true;
-                OpenStream(c, header, now);
+                c.Header = header;
+                OpenStream(c, DemoFormat.CloneHeader(header), now);
                 return true;
             }
             case RelayMessageId.Frame:
@@ -316,7 +318,7 @@ public sealed class RelayIngest
                     c.FirstFrameSeen = true;
                     // A resumed stream whose clock went backwards (the server restarted the map) is a new stream.
                     if (s.Buffer.HasKeyframe && time < s.Buffer.NewestServerTime)
-                        s = NewStream(c, DemoFormat.CloneHeader(s.Header), now);
+                        s = NewStream(c, DemoFormat.CloneHeader(c.Header!), now);
                 }
                 if (s.Buffer.Append(type, tick, time, payload))
                     s.Recorder?.WriteFrame(type, tick, time, payload);

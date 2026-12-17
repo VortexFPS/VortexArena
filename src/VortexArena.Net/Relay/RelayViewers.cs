@@ -206,6 +206,16 @@ namespace VortexArena.Net.Relay
         /// <summary>The last refusal message for this viewer (DVR cap reached, not live yet), or "".</summary>
         public string LastRefusal(int peerId) => _viewers.TryGetValue(peerId, out Viewer? v) ? v.Refusal : "";
 
+        /// <summary>The last refusal message, cleared: what the host echoes to the viewer once after a command.</summary>
+        public string TakeRefusal(int peerId)
+        {
+            if (!_viewers.TryGetValue(peerId, out Viewer? v))
+                return "";
+            string why = v.Refusal;
+            v.Refusal = "";
+            return why;
+        }
+
         private bool Detach(Viewer v)
         {
             v.Refusal = "";

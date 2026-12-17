@@ -23,15 +23,34 @@ public partial class IdleWarmer : Node
 
     private readonly Queue<Action> _work = new();
 
+    // [T65] Items queued over every warmer in the process.
+    private static int s_queued;
+
+    /// <summary>[T65] True while any idle warmer still has work queued. A video capture waits for this before its
+    /// seek, so nothing warms (and hitches, or lands an asset) in the middle of a clip.</summary>
+    public static bool AnyPending => System.Threading.Volatile.Read(ref s_queued) > 0;
+
     /// <summary>Append a unit of warm work (typically a cached loader call). Cheap to over-queue: the loaders
     /// cache, so re-warming an already-hot asset is a no-op.</summary>
     public void Enqueue(Action work)
     {
         if (work is not null)
+        {
             _work.Enqueue(work);
+            System.Threading.Interlocked.Increment(ref s_queued);
+        }
     }
 
     public int Pending => _work.Count;
+
+    public override void _Notification(int what)
+    {
+        // [T65] A freed warmer's queue never runs; stop counting it (see AnyPending).
+        if (what != NotificationPredelete)
+            return;
+        System.Threading.Interlocked.Add(ref s_queued, -_work.Count);
+        _work.Clear();
+    }
 
     public override void _Process(double delta)
     {
@@ -46,9 +65,12 @@ public partial class IdleWarmer : Node
         do
         {
             Action work = _work.Dequeue();
+            System.Threading.Interlocked.Decrement(ref s_queued);
             try { work(); }
             catch (Exception ex) { GD.PrintErr($"[IdleWarmer] warm item failed: {ex.Message}"); }
         }
+        // (A video capture keeps the budget: its seek waits for AnyPending to clear, so when each item ran before
+        // the clip does not matter, and draining everything in one frame could outlast the capture's stall watchdog.)
         while (_work.Count > 0 && sw.Elapsed.TotalMilliseconds < BudgetMs);
 
         if (_work.Count == 0)

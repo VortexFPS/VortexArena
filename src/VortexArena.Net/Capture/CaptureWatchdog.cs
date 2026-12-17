@@ -52,7 +52,9 @@ public static class CaptureWatchdog
     {
         int clip = FixedStepClock.FramesIn(window.Length, fps);
         int preroll = FixedStepClock.PrerollFrames(window.Start, prerollSeconds, fps);
-        long frames = (long)Math.Max(0, warmupFrames) + preroll + clip + CaptureDrivePlan.TailFrames + fps + Math.Max(8, fps / 4);
+        // [T65] The seek waits for the pinned frame and, at worst, for the asset queues (CaptureDrivePlan).
+        long frames = (long)Math.Max(0, warmupFrames) + preroll + clip + CaptureDrivePlan.TailFrames + fps + Math.Max(8, fps / 4)
+                      + (long)CaptureDrivePlan.PinnedSeekSeconds * fps + (long)CaptureDrivePlan.MaxAssetWaitSeconds * fps;
         return ReadyTimeoutSeconds + StallTimeoutSeconds + frames * SecondsPerFrameBudget;
     }
 }

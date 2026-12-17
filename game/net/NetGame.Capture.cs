@@ -26,10 +26,6 @@ public sealed partial class NetGame : Node3D
     private static System.Diagnostics.Process? s_captureRunnerProcess;
     private static string? s_captureRunnerLog;
 
-    /// <summary>The fixed seed the capture gives Godot's global random generator at its seek: the effect code that
-    /// draws from <c>GD.Randi</c>/<c>GD.Randf</c> (gib fragments, decal variants, particle textures) then draws the
-    /// same numbers in every render of the clip.</summary>
-    private const ulong CaptureRandomSeed = 0x7665_7874_6361_7074UL;
 
     /// <summary>
     /// [T65] One frame of the capture drive, called from <see cref="DriveReplay"/> in place of the wall-clock
@@ -56,8 +52,13 @@ public sealed partial class NetGame : Node3D
                 VideoCaptureHook.AfterStep(_capturePlan, GetTree());
                 return true;
             }
-            _capturePlan = new CaptureDrivePlan(window, job.Fps, job.WarmupFrames, job.PrerollSeconds, _demoPlayback.TickSeconds);
-            GD.Print($"[capture] plan: seek to {_capturePlan.SeekTarget:0.###}s after {job.WarmupFrames} warm-up frames, "
+            // [T65] Seek on a pinned absolute frame: the replay world's clock and tick phase are then the same at the
+            // seek in every render (CaptureDrivePlan.PinnedSeekFrame).
+            _capturePlan = new CaptureDrivePlan(window, job.Fps, job.WarmupFrames, job.PrerollSeconds, _demoPlayback.TickSeconds,
+                CaptureDrivePlan.PinnedSeekFrame(job.Fps, _demoPlayback.TickSeconds));
+            _visualSeeding.BeginCapture(job); // [T65] the visual streams' seed: this demo + this job (VisualSeed)
+            GD.Print($"[capture] plan: seek to {_capturePlan.SeekTarget:0.###}s after {job.WarmupFrames} warm-up frames "
+                     + $"(not before drive frame {CaptureDrivePlan.PinnedSeekFrame(job.Fps, _demoPlayback.TickSeconds)}), "
                      + $"settle {_capturePlan.SettleFrames}, pre-roll {_capturePlan.PrerollFrameCount}, clip "
                      + $"{_capturePlan.WindowFrames} frames (tick phase period {_capturePlan.PhasePeriod})");
         }
@@ -77,12 +78,32 @@ public sealed partial class NetGame : Node3D
         }
         ApplyPendingCapturePose();
 
-        _capturePlan.Step(_captureTimeline!, ready);
+        _capturePlan.Step(_captureTimeline!, ready, CaptureAssetsSettled);
         if (_capturePlan.SeekedThisStep)
-            GD.Seed(CaptureRandomSeed);
+        {
+            // [T65] Everything drawn from here on is a function of the demo and the job: the visual streams, and
+            // Godot's global generator for anything that still draws from it (engine internals, legacy paths).
+            _visualSeeding.CaptureSeeked();
+            GD.Seed(_visualSeeding.CaptureSeed ?? 0UL);
+            if (_capturePlan.SeekLate)
+                GD.PrintErr($"[capture] the replay took longer than {CaptureDrivePlan.PinnedSeekSeconds}s to load and warm up; "
+                            + $"seeked on frame {_capturePlan.SeekDriveFrame} instead of the pinned one (world-clock visuals such "
+                            + "as item spin may differ from another render)");
+            if (_capturePlan.AssetsUnsettledAtSeek)
+                GD.PrintErr($"[capture] assets were still streaming after {CaptureDrivePlan.MaxAssetWaitSeconds}s of "
+                            + "warm-up; seeking anyway (an asset may land on a different frame in another render)");
+        }
         VideoCaptureHook.AfterStep(_capturePlan, GetTree());
         return true;
     }
+
+    /// <summary>[T65] Nothing is streaming, warming or compiling: no asset can land on a frame chosen by the disk or
+    /// the CPU once the clip plays (the streamers and warmers also run without wall-clock budgets under capture,
+    /// PresentationDeterminism).</summary>
+    private static bool CaptureAssetsSettled
+        => !VortexArena.Game.Client.BackgroundAssetStreamer.AnyPending
+           && !VortexArena.Game.Client.IdleWarmer.AnyPending
+           && !VortexArena.Game.Client.GpuWarmPass.AnyRunning;
 
     /// <summary>The replay is on screen: the demo is open, the viewer has its first snapshot, the loading curtain is
     /// gone and the camera host exists. Warm-up frames are counted from here.</summary>
@@ -191,7 +212,7 @@ public sealed partial class NetGame : Node3D
         {
             // A render child never queues or starts captures: `capture run` there would start a runner, which
             // would start another render child (another 2.5-4 GB game client), and so on.
-            if (CaptureOwnsPlayhead(ctx))
+            if (CaptureOwnsPlayhead(ctx, "capture"))
                 return true;
             var args = new List<string>(ctx.ArgCount);
             for (int i = 0; i < ctx.ArgCount; i++)
@@ -219,18 +240,13 @@ public sealed partial class NetGame : Node3D
     }
 
     /// <summary>
-    /// [T65] True (with a console note) in a render child, where the capture drive owns the playhead: every replay
-    /// time command (<c>demo_seek</c>, <c>demo_speed</c>, <c>demo_pause</c>, <c>demo_step</c>, the speed ladder; a stray key in
-    /// the capture window can reach them through a bind) and <c>playdemo</c> are refused there. A seek would make
-    /// the clip nondeterministic and a speed change would break the exact frame steps.
+    /// [T65] True (with a console note) in a render child, where the capture drive owns the playhead and
+    /// <paramref name="command"/> (the name the caller registered) is one the capture refuses: every replay time
+    /// command except <c>demo_at</c>/<c>demo_at_clear</c>, the bookmark jumps, <c>playdemo</c> and <c>capture</c>
+    /// (<see cref="CapturePlayheadGuard"/>, which holds the list and is what the tests run).
     /// </summary>
-    private static bool CaptureOwnsPlayhead(CommandContext ctx)
-    {
-        if (!VideoCaptureHook.Active)
-            return false;
-        ctx.Print("refused: this process is rendering a video capture, which owns the demo playhead");
-        return true;
-    }
+    private static bool CaptureOwnsPlayhead(CommandContext ctx, string command)
+        => CapturePlayheadGuard.Refuse(VideoCaptureHook.Active, command, ctx.Print);
 
     /// <summary><c>capturevideo_dir</c>, under the user data folder unless absolute (default <c>videos</c>).</summary>
     private static string CaptureOutputDir()

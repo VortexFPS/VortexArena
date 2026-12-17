@@ -1,6 +1,7 @@
 using System;
 using Godot;
 using VortexArena.Common.Diagnostics;
+using VortexArena.Common.Presentation;
 using VortexArena.Net.Capture;
 
 namespace VortexArena.Game;
@@ -40,7 +41,17 @@ public partial class VideoCaptureHook : Node
     private static long s_windowStartFrame = -1;
     private static bool s_finished;
 
-    /// <summary>Called by Main before the Shell boots, so every consumer sees <see cref="Active"/> from the start.</summary>
+    /// <summary>The environment variable that keeps ENet over UDP in a render child (a fallback should the in-process
+    /// link misbehave on some platform; the capture is then not guaranteed bit-identical).</summary>
+    public const string UdpEnvVar = "VORTEX_CAPTURE_UDP";
+
+    /// <summary>
+    /// Called by Main before the Shell boots, so every consumer sees <see cref="Active"/> from the start. Also turns
+    /// on the process-wide determinism switches before anything they govern exists (video-capture.md §11.7): the
+    /// presentation clock and asset pacing (<see cref="PresentationDeterminism"/>; the clock reads the drive plan's
+    /// <see cref="CaptureDrivePlan.PresentationSeconds"/>, published by <see cref="AfterStep"/>), and the in-process
+    /// transport for the replay host and its viewer (<see cref="Net.NetTransport.InProcessOnly"/>).
+    /// </summary>
     public static void Configure(CaptureRenderJob job)
     {
         Job = job;
@@ -49,7 +60,13 @@ public partial class VideoCaptureHook : Node
         s_finished = false;
         s_replayReady = false;
         s_lastStepMsec = 0;
+        s_presentationSeconds = 0;
+        PresentationDeterminism.Enable(static () => s_presentationSeconds);
+        Net.NetTransport.InProcessOnly = System.Environment.GetEnvironmentVariable(UdpEnvVar) is not ("1" or "true");
     }
+
+    // [T65] The capture's presentation clock, as the drive plan last stepped it (main thread only).
+    private static double s_presentationSeconds;
 
     private static bool s_replayReady;
     private static ulong s_lastStepMsec;
@@ -73,7 +90,8 @@ public partial class VideoCaptureHook : Node
         DisplayServer.WindowSetVsyncMode(DisplayServer.VSyncMode.Disabled);
         Godot.Engine.MaxFps = 0;
         Log.Info($"[capture] rendering {Job.Demo} {Job.Start:0.###}-{Job.End:0.###}s at {Job.Fps} fps, view {Job.View} "
-                 + $"-> {Godot.Engine.GetWriteMoviePath()}");
+                 + $"-> {Godot.Engine.GetWriteMoviePath()} (replay link: "
+                 + (Net.NetTransport.InProcessOnly ? "in-process" : $"UDP, {UdpEnvVar} set: frames may differ between renders") + ")");
     }
 
     public override void _Process(double delta)
@@ -101,6 +119,7 @@ public partial class VideoCaptureHook : Node
     {
         if (s_finished || Job is null)
             return;
+        s_presentationSeconds = plan.PresentationSeconds;
         // The ready watchdog ends when the plan leaves WaitingForReplay; from then on every phase is a bounded
         // number of steps, and the stall watchdog only checks that steps keep coming.
         if (plan.Phase != CapturePhase.WaitingForReplay)

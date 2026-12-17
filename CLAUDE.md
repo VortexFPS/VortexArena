@@ -1,9 +1,8 @@
 # Vortex Arena — agent notes
 
-**Vortex Arena** is a fork of Xonotic, ported from QuakeC/DarkPlaces to Godot 4 (.NET). (The solution,
-`.csproj`, and C# namespaces still carry the original `VortexArena` codename — kept stable for now.)
-Game host under `game/`, engine/gameplay libraries under `src/`, tests under `tests/`, design docs +
-postmortems + trackers under `planning/`.
+**Vortex Arena** is a fork of Xonotic, ported from QuakeC/DarkPlaces to Godot 4 (.NET) and C#.
+Game host under `game/`, Godot-free engine/gameplay libraries under `src/`, tests under `tests/`,
+user/developer guides under `docs/`, design docs + postmortems + trackers under `planning/`.
 
 ## Build & test
 
@@ -41,26 +40,29 @@ smoke: **docs/RUNNING.md**.
 
 ## Where to look first
 
+- **Documentation index & roadmap** → **docs/README.md**, **ROADMAP.md** (generated from `docs/roadmap.yaml`
+  via `python tools/render-roadmap.py`; `--check` verifies sync), **CONTRIBUTING.md**.
+- **Dedicated server hosting** → **docs/DEDICATED-SERVER.md** (`--dedicated`, `server.cfg`, stdin console, `rcon`, bans).
 - **Performance / hitching** → **docs/PERF-DEBUGGING.md** (profiler, hitch classes, `tools/perf-run.ps1`,
   `tools/perf-report.py`). Measure before theorizing; capture on the release export, not Debug.
 - **Movement / netcode** → **docs/TROUBLESHOOTING.md** + **docs/NET-DEBUGGING.md** (`net_input_trace`).
 - **Cvars** → **docs/reference/CVARS.md** (regen: `python tools/find-cvars.py`). Prefix = authority, not reader.
   Cvar/command **help strings** back `search`/`apropos` and Tab completion; the engine half is generated
   (`python tools/extract-engine-cvar-help.py` → `data/core.pk3dir/engine-cvar-help.txt`, needs `../Base`).
-- **The developer console** (keys, completion, `search`, styling cvars) → **docs/RUNNING.md → "The developer
-  console"**. `+<command>` on the command line runs console commands at boot.
-- **A second CPU architecture** (ppc64le / IBM POWER) → **planning/ppc64le-port-2026-08-19.md**.
+- **The developer console** (keys, completion, `search`, styling cvars) → **docs/CONSOLE.md**.
+  `+<command>` on the command line runs console commands at boot.
+- **A second CPU architecture** (ppc64le / IBM POWER) → **planning/ppc64le-port-2026-08-19.md** & **docs/RUNNING.md**.
   Two spellings for one target, and both are load-bearing: the engine build, the template filename and a
   preset's `binary_format/architecture` say `ppc64`; uname, .NET's RID, the zip names and the launcher
   manifest say `ppc64le`. `Env.HostArch` returns the second, `Env.GodotArch` converts to the first.
 - **Joining stock Xonotic servers** (legacy compatibility mode: the DarkPlaces protocol plus a QuakeC VM
-  that runs the server's own `csprogs.dat`) → **planning/specs/legacy-compat.md**. Code:
+  that runs the server's own `csprogs.dat`) → **docs/LEGACY-MODE.md** & **planning/specs/legacy-compat.md**. Code:
   `src/VortexArena.QuakeC` (the VM and builtins), `src/VortexArena.Legacy` (protocol, hosting). It is a
   second client stack beside `game/net/`, not a mode inside it. Progress is measured by
   `CsqcRealDataProbeTests`, which prints every engine builtin the real client program calls that nothing
   implements; it needs the `../Base` checkout. To run it: `--legacy-data <Xonotic data dir> --legacy-connect
   <host>` (spec §12, which also holds the checklist of what nobody has yet looked at in a window).
-- **Client mods in the WebAssembly sandbox** → **planning/specs/modding.md** and `modding-sdk/ABI.md`.
+- **Client mods in the WebAssembly sandbox** → **docs/MODDING.md**, **planning/specs/modding.md**, and `modding-sdk/ABI.md`.
   Code: `src/VortexArena.Modding` (host; Wasmtime), `game/modding/` (Godot side), `modding-sdk/` (what a
   mod author uses — guest code, excluded from the host build). `IModHost` is the complete list of what a
   mod can reach: adding a member widens what a stranger's code can do, so treat it like a new network

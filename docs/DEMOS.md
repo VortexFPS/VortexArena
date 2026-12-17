@@ -18,6 +18,15 @@ recorded chat (public; team and spectator chat in server demos; never private me
 back after a seek, and timeline markers. A v2 demo still plays, without those; the console says so when it opens,
 and says when the installed map differs from the one the demo was recorded on.
 
+Demos recorded since 2026-12-17 also carry what a live spectator sees on the HUD: the gametype status panel (CTF
+flags, Clan Arena / Freeze Tag alive counts, Onslaught, Assault, Domination, Race and the others), item respawn
+timers (when the `itemstime` mutator is on), objective waypoints, the intermission map vote, damage numbers on
+players, and **each player's HUD**: when you follow a player (F, or `camera_follow`), the health, armor, ammo,
+weapons and pressed-keys panels show theirs, as when spectating them live. All of it follows the playhead,
+including after a seek. It is recorded as a spectator sees it: no team's private waypoints, no Survival hunter
+list before the round ends, nobody's own ballot. Older v3 demos and v2 demos play as before, without these
+panels. Not recorded yet: weapon accuracy and view punch of the followed player.
+
 | Command | What it does |
 |---|---|
 | `demo_bookmark [label]` | While recording: mark this moment (a User marker in the demo). Debounced by `demo_bookmark_min_interval`; `sv_demo_bookmark 0` refuses requests from clients. Not available during playback yet (needs the `.xgb` sidecar). |

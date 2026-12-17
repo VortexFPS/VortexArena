@@ -164,8 +164,8 @@ public sealed class LegacyWorldQuery : IWorldQuery
 /// calls <see cref="Frame"/> from the renderer's choke point (GodotLegacyPresentation's RenderScene) with the view
 /// the program set, and draws whatever comes back.
 ///
-/// Registered: free fly and follow (T77). The action camera (T79) and camera paths (T75) register through
-/// <see cref="Core"/> when they land; nothing here assumes which directors exist. The follow target starts on the
+/// Registered: free fly and follow (T77); camera paths (T75, the "campath" ScriptedDirector) are registered by the
+/// game through <see cref="Core"/>, as the action camera (T79) will be; nothing here assumes which directors exist. The follow target starts on the
 /// recorded player and can be cycled (<see cref="CycleFollow"/>). A timeline discontinuity (a seek) is passed on
 /// one way (<see cref="TimelineDiscontinuity"/>), as on the native replay.
 /// </summary>
@@ -215,6 +215,14 @@ public sealed class LegacyCameraOverride
             Core.FollowedId = s.State.PlayerEntity;
         CameraContext ctx = new(time, dt, Sampler, World, Core.FollowedId, input);
         ViewPose? pose = Core.HostFrame(director, ctx, _driving, () => programView, releaseWhenIdle: true, SwitchBlendSeconds);
+        if (_pendingPlace is { } place && Core.Active is FreeFlyDirector)
+        {
+            // [T75] campath_goto: free fly continues from the key (set once free fly is the one driving, or the
+            // take-over seed from the program's view would replace it).
+            Core.SetPose(place, ctx);
+            pose = place;
+            _pendingPlace = null;
+        }
         _driving = pose is not null;
         _declined = pose is null ? director : null;
         return pose;
@@ -236,6 +244,12 @@ public sealed class LegacyCameraOverride
         string? director = Core.ResolveDirector(desired, null, out _);
         return director is not null && !string.Equals(director, _declined, StringComparison.OrdinalIgnoreCase);
     }
+
+    private ViewPose? _pendingPlace;
+
+    /// <summary>[T75] Put the free-fly camera at <paramref name="pose"/> (a camera-path key): applied on the first
+    /// frame free fly drives. The caller selects free fly (<c>cl_camera_director freefly</c>).</summary>
+    public void PlaceFreeFly(ViewPose pose) => _pendingPlace = pose;
 
     /// <summary>The replay timeline jumped: tell the active director (it must not glide across the jump).</summary>
     public void TimelineDiscontinuity() => Core.NotifyTimelineDiscontinuity();

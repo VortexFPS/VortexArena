@@ -1,0 +1,135 @@
+// [T75] Camera paths over a legacy .dem playback: the same campath_* commands and the same "campath" scripted director
+// as the native replay (VortexArena.Net.Cinematic), on the legacy camera override (owner decision 2026-12-16: camera
+// paths override the client program's view at the renderer).
+//
+// Design notes:
+//   * Clocks: the legacy override already evaluates directors at the timeline's demo time, so the director needs no
+//     clock map, and entity ids are the recording's entity numbers (no remap). The legacy sampler holds one instant
+//     (a DarkPlaces playback is not time-addressable), so chase smoothing and blends that look back see "now"; a
+//     legacy script plays, but video capture of .dem playback does not exist (capture is native .xgd only).
+//   * The commands are queued like the other playback controls (QueueDemoControl) and are refused from the
+//     recording's own text: a crafted .dem must not be able to stuff `campath_save` or `campath_play`.
+using System;
+using System.Collections.Generic;
+using Godot;
+using VortexArena.Legacy;
+using VortexArena.Legacy.Csqc;
+using VortexArena.Legacy.Replay;
+using VortexArena.Net.Camera;
+using VortexArena.Net.Cinematic;
+using VortexArena.Net.Replay;
+
+namespace VortexArena.Game.Legacy;
+
+public sealed partial class LegacyGame
+{
+    private readonly CampathSession _campath = new();
+    private LegacyCampathHost? _campathHost;
+    private ViewPose? _campathLastView;
+    private string? _campathRestoreDirector;
+
+    /// <summary>[T75] Register the scripted director on the legacy camera override.</summary>
+    private void SetupDemoCampath(LegacyCameraOverride camera)
+    {
+        var director = new ScriptedDirector(() => _campath.Script);
+        director.UseDirectorsOf(camera.Core);
+        camera.Core.Register(director);
+    }
+
+    /// <summary>[T75] Whether <paramref name="argv"/> is a campath command, run if so (end of the node's frame).</summary>
+    private bool RunCampathControl(string[] argv, Action<string> print)
+    {
+        if (!CampathCommands.IsCampathCommand(argv[0]))
+            return false;
+        if (_demoTimeline is null || _demoCamera is null)
+        {
+            print("not playing a demo");
+            return true;
+        }
+        _campathHost ??= new LegacyCampathHost(this);
+        CampathCommands.Run(argv, _campathHost, _campath, print);
+        return true;
+    }
+
+    /// <summary>[T75] After the camera override decided this frame's view: what is on screen, for the recorder and
+    /// for keys added "now".</summary>
+    private void CampathAfterFrame(ViewPose shown)
+    {
+        _campathLastView = shown;
+        if (_campath.Recording && _demoTimeline is { } timeline)
+            _campath.Tick(timeline.Time, shown);
+    }
+
+    private sealed class LegacyCampathHost : ICampathHost
+    {
+        private readonly LegacyGame _g;
+        public LegacyCampathHost(LegacyGame game) => _g = game;
+
+        public IReplayTimeline? Timeline => _g._demoTimeline;
+
+        public double ScreenTime => _g._demoTimeline?.Time ?? 0;
+
+        public ViewPose? CameraPose => _g._campathLastView;
+
+        public bool PlaceCamera(ViewPose pose, out string? error)
+        {
+            error = null;
+            if (_g._demoCamera is not { } camera || _g._cvars is not { } cvars)
+            {
+                error = "no camera";
+                return false;
+            }
+            cvars.Set(CameraDirectorCvar, FreeFlyDirector.DirectorName);
+            camera.PlaceFreeFly(pose);
+            return true;
+        }
+
+        public CinematicDemoBinding PlayingDemo => new()
+        {
+            File = System.IO.Path.GetFileName(_g.DemoPath ?? ""),
+            Kind = "dem",
+            DurationSeconds = _g._demoTimeline?.Duration ?? 0,
+        };
+
+        private List<(int Id, string Name)> Players()
+        {
+            var list = new List<(int, string)>();
+            if (_g._session is not { } s)
+                return list;
+            CsqcClientState st = s.State;
+            int max = Math.Min(st.MaxClients, st.Scores.Length);
+            for (int i = 0; i < max; i++)
+                if (!string.IsNullOrEmpty(st.Scores[i].Name))
+                    list.Add((i + 1, st.Scores[i].Name));
+            return list;
+        }
+
+        public bool TryResolveSubject(string who, out int recordedId, out string? error)
+            => CampathSubjects.TryResolve(who, Players(), out recordedId, out error);
+
+        public string DescribeSubject(int recordedId) => CampathSubjects.Describe(recordedId, Players());
+
+        public string ScriptsDirectory => System.IO.Path.Combine(OS.GetUserDataDir(), "demos", "scripts");
+
+        public bool Previewing => string.Equals(_g.DesiredDirector(), ScriptedDirector.DirectorName, StringComparison.OrdinalIgnoreCase);
+
+        public void SetPreview(bool on)
+        {
+            if (_g._cvars is not { } cvars)
+                return;
+            if (on)
+            {
+                if (!Previewing)
+                    _g._campathRestoreDirector = _g.DesiredDirector();
+                cvars.Set(CameraDirectorCvar, ScriptedDirector.DirectorName);
+            }
+            else if (Previewing)
+            {
+                cvars.Set(CameraDirectorCvar, _g._campathRestoreDirector ?? "");
+                _g._campathRestoreDirector = null;
+            }
+        }
+
+        public ShotSourceRegistry Sources => ShotSourceRegistry.Default;
+    }
+}

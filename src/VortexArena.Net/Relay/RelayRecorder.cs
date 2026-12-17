@@ -46,8 +46,26 @@ public sealed class RelayRecorder : IDisposable
         string? dir = System.IO.Path.GetDirectoryName(path);
         if (!string.IsNullOrEmpty(dir))
             Directory.CreateDirectory(dir);
-        return new RelayRecorder(new FileStream(path, FileMode.Create, FileAccess.ReadWrite, FileShare.Read), header, path);
+        // Never over an existing file: two streams on one map in the same second (a map restart right after a resume)
+        // would otherwise truncate the recording the first one just finalized. The next free "_2", "_3", ... instead.
+        string stem = System.IO.Path.ChangeExtension(path, null);
+        string ext = System.IO.Path.GetExtension(path);
+        for (int i = 1; ; i++)
+        {
+            string candidate = i == 1 ? path : $"{stem}_{i}{ext}";
+            try
+            {
+                return new RelayRecorder(new FileStream(candidate, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.Read), header, candidate);
+            }
+            catch (IOException) when (i < MaxNameAttempts && File.Exists(candidate))
+            {
+            }
+        }
     }
+
+    /// <summary>[T80 F2] How many "_n" suffixes <see cref="CreateFile"/> tries before giving up (the IOException then
+    /// reaches the caller, which runs the stream unrecorded).</summary>
+    public const int MaxNameAttempts = 1000;
 
     public string Path { get; }
 

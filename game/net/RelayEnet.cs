@@ -90,9 +90,11 @@ internal sealed class RelayEnetLink : IRelayLink
 /// </summary>
 internal sealed class RelayEnetListener : IRelayListenerTransport, IDisposable
 {
-    /// <summary>Uplink connections at once: the one stream, plus room for a reconnect racing the old link's timeout
-    /// and for refusing strangers politely.</summary>
-    public const int MaxConnections = 4;
+    /// <summary>Uplink connections at once: the one stream, a reconnect racing the old link's timeout, and headroom so
+    /// strangers cannot fill the port. RelayIngest refuses an unwanted address on connect, caps open handshakes per
+    /// network and throttles networks whose connections stay silent, so each stranger holds a slot only briefly; the
+    /// headroom means it takes many networks at once, not one, to crowd the real match server out.</summary>
+    public const int MaxConnections = 32;
 
     private readonly NetTransport.Server _server;
     private RelayIngest? _ingest;
@@ -127,6 +129,8 @@ internal sealed class RelayEnetListener : IRelayListenerTransport, IDisposable
     public void Send(int peerId, ReadOnlySpan<byte> datagram) => _server.Send(peerId, datagram, reliable: true);
 
     public void Disconnect(int peerId) => _server.Disconnect(peerId);
+
+    public void Abort(int peerId) => _server.Disconnect(peerId, now: true);
 
     public void Dispose()
     {

@@ -53,6 +53,7 @@ public sealed partial class RelayService : Node
             Log = msg => GD.Print(msg),
             StreamStarted = OnStreamStarted,
             LinkLost = (s, why) => GD.Print($"[relay] stream {s.Id}: {why}; viewers keep the buffered picture and the stream resumes if the server comes back within {RelayIngest.ResumeWindow:0} s"),
+            StreamEnded = s => GD.Print($"[relay] stream {s.Id}: recording finalized; viewers keep the buffered match until a new stream starts"),
             OpenRecorder = OpenRecorder,
             ConfigChanged = OnConfigChanged,
         };

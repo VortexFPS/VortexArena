@@ -12,6 +12,10 @@ public interface IRelayListenerTransport
 
     /// <summary>Close <paramref name="peerId"/> after what was queued to it is flushed.</summary>
     void Disconnect(int peerId);
+
+    /// <summary>Drop <paramref name="peerId"/> at once, nothing flushed and no disconnect event raised (a peer that never
+    /// handshook, or one that would not finish closing). Frees its transport slot now rather than after a timeout.</summary>
+    void Abort(int peerId) => Disconnect(peerId);
 }
 
 /// <summary>
@@ -49,6 +53,14 @@ public sealed class RelayStream
 
     /// <summary>When the feeding link dropped (relay clock), for the resume window.</summary>
     public double DisconnectedAt { get; internal set; }
+
+    /// <summary>The resume window passed with no server back: the recording is finalized and nothing will resume this
+    /// stream (a server that comes back later starts a new one). Viewers keep the buffer.</summary>
+    public bool Ended { get; internal set; }
+
+    /// <summary>The connection feeding this stream, or -1. Only that connection's frames go into the buffer, and only
+    /// its loss marks the stream disconnected.</summary>
+    internal int FeederPeerId { get; set; } = -1;
 }
 
 /// <summary>
@@ -66,6 +78,14 @@ public sealed class RelayIngest
 
     /// <summary>How long a dropped stream waits for its server to come back and resume it (seconds).</summary>
     public const double ResumeWindow = 60.0;
+
+    /// <summary>Connections that have not finished the handshake, per network (<see cref="JoinFailureThrottle.KeyFor"/>).
+    /// A further one from that network is dropped on connect, so one address cannot hold the uplink port's slots.</summary>
+    public const int MaxPendingPerNetwork = 2;
+
+    /// <summary>How long a refused or dropped connection may take to finish closing before it is aborted (seconds). A
+    /// peer that never acknowledges the disconnect would otherwise hold its slot until the transport times it out.</summary>
+    public const double CloseGrace = 2.0;
 
     private readonly IRelayListenerTransport _transport;
     private readonly Func<string> _key;
@@ -89,6 +109,8 @@ public sealed class RelayIngest
         public uint ReceivedBytes;
         public uint AckedBytes;
         public bool Closing;
+        public double ClosingAt;
+        public RelayStream? Fed; // the stream this connection opened or resumed
         public RelayStreamConfig? PendingConfig;
         public DemoHeaderInfo? Header;
     }
@@ -116,6 +138,9 @@ public sealed class RelayIngest
     /// <summary>Called when the link feeding a stream drops (it may still resume within <see cref="ResumeWindow"/>).</summary>
     public Action<RelayStream, string>? LinkLost { get; set; }
 
+    /// <summary>Called when a dropped stream's resume window passes (<see cref="RelayStream.Ended"/>).</summary>
+    public Action<RelayStream>? StreamEnded { get; set; }
+
     /// <summary>Called on every valid StreamConfig (the delay or chat policy may have changed).</summary>
     public Action<RelayStream>? ConfigChanged { get; set; }
 
@@ -127,16 +152,46 @@ public sealed class RelayIngest
     /// <summary>Handshakes refused, by reason (diagnostics and tests).</summary>
     public int Refusals { get; private set; }
 
-    /// <summary>A transport connection opened.</summary>
+    /// <summary>Connections the ingest is tracking, closing ones included (diagnostics and tests).</summary>
+    public int ConnectionCount => _conns.Count;
+
+    /// <summary>
+    /// A transport connection opened. Refused on the spot, before it can hold a slot for the handshake timeout, when it
+    /// is not from the configured upstream, its network is throttled, or its network already has
+    /// <see cref="MaxPendingPerNetwork"/> handshakes open (spec §18.3: the uplink port's slots are few, and a stranger
+    /// who connects and stays silent must not be able to keep the real match server out).
+    /// </summary>
     public void OnConnected(int peerId, string address, double now)
     {
-        _conns[peerId] = new Conn
+        var c = new Conn
         {
             PeerId = peerId,
             Address = address ?? "",
             ThrottleKey = JoinFailureThrottle.KeyFor(address ?? ""),
             ConnectedAt = now,
         };
+        _conns[peerId] = c;
+        if (AllowedUpstreams.Count > 0 && !AllowedUpstreams.Contains(c.ThrottleKey))
+        {
+            Refuse(c, RelayRejectCode.Unspecified, "this relay only accepts its configured match server", now);
+            return;
+        }
+        double wait = _throttle.RetryAfter(c.ThrottleKey, now);
+        if (wait > 0)
+        {
+            Refuse(c, RelayRejectCode.RateLimited, $"too many failed attempts; retry in {Math.Ceiling(wait):0} s", now);
+            return;
+        }
+        int pending = 0;
+        foreach (Conn o in _conns.Values)
+            if (!o.Established && !o.Closing && o.ThrottleKey == c.ThrottleKey)
+                pending++;
+        if (pending > MaxPendingPerNetwork)
+        {
+            Refusals++;
+            Log?.Invoke($"[relay] refused uplink from {c.Address}: too many open handshakes from its network");
+            Abort(c);
+        }
     }
 
     /// <summary>A transport connection closed.</summary>
@@ -144,12 +199,27 @@ public sealed class RelayIngest
     {
         if (!_conns.Remove(peerId, out Conn? c))
             return;
-        if (c.Established && Stream is { Connected: true } s)
+        LoseFeed(c, now);
+    }
+
+    /// <summary>If <paramref name="c"/> was feeding its stream, the stream now waits for its server to come back.</summary>
+    private void LoseFeed(Conn c, double now)
+    {
+        if (c.Established && c.Fed is { Connected: true } s && s.FeederPeerId == c.PeerId)
         {
             s.Connected = false;
+            s.FeederPeerId = -1;
             s.DisconnectedAt = now;
             LinkLost?.Invoke(s, "the match server's link dropped");
         }
+    }
+
+    /// <summary>Close at once (no flush, no transport event): forget the connection here too.</summary>
+    private void Abort(Conn c)
+    {
+        _conns.Remove(c.PeerId);
+        c.Closing = true;
+        _transport.Abort(c.PeerId);
     }
 
     /// <summary>One datagram from a connection.</summary>
@@ -166,19 +236,33 @@ public sealed class RelayIngest
             Drop(c, "malformed or unexpected uplink message", now);
     }
 
-    /// <summary>Per frame: time out stalled handshakes, ack what arrived, end a stream whose resume window passed.</summary>
+    /// <summary>Per frame: time out stalled handshakes, abort connections that will not finish closing, ack what
+    /// arrived, end a stream whose resume window passed.</summary>
     public void Pump(double now)
     {
         _scratch.Clear();
         _scratch.AddRange(_conns.Keys);
         foreach (int id in _scratch)
         {
-            Conn c = _conns[id];
-            if (c.Closing)
+            if (!_conns.TryGetValue(id, out Conn? c))
                 continue;
+            if (c.Closing)
+            {
+                if (now - c.ClosingAt > CloseGrace)
+                {
+                    LoseFeed(c, now);
+                    Abort(c);
+                }
+                continue;
+            }
             if (!c.Established && now - c.ConnectedAt > HandshakeTimeout)
             {
-                Drop(c, "no handshake", now);
+                // Counted like a wrong key: a network that keeps opening silent connections soon waits before each
+                // new one is even looked at, so it cannot cycle through the slots every timeout.
+                _throttle.RecordFailure(c.ThrottleKey, now);
+                Refusals++;
+                Log?.Invoke($"[relay] dropping uplink from {c.Address}: no handshake within {HandshakeTimeout:0} s");
+                Abort(c);
                 continue;
             }
             if (c.Established && c.ReceivedBytes != c.AckedBytes)
@@ -189,6 +273,18 @@ public sealed class RelayIngest
                 c.AckedBytes = c.ReceivedBytes;
             }
         }
+        if (Stream is { Connected: false, Ended: false } s && now - s.DisconnectedAt > ResumeWindow)
+            EndStream(s, "its match server did not come back");
+    }
+
+    /// <summary>Finalize a stream nobody will resume: close its recording (index and trailer written, so a later crash
+    /// of the relay cannot truncate it) and tell the host.</summary>
+    private void EndStream(RelayStream s, string why)
+    {
+        s.Ended = true;
+        s.Recorder?.Stop();
+        Log?.Invoke($"[relay] stream {s.Id} ended: {why}");
+        StreamEnded?.Invoke(s);
     }
 
     /// <summary>Send a relay viewer's chat line to the match server, when the stream's policy lets it. The relay applies
@@ -198,16 +294,13 @@ public sealed class RelayIngest
         if (Stream is not { Connected: true } s || s.Config.Chat != RelayChatPolicy.SpectatorsToPlayers
             || string.IsNullOrWhiteSpace(text))
             return false;
-        foreach (Conn c in _conns.Values)
-        {
-            if (!c.Established || c.Closing)
-                continue;
-            _w.Reset();
-            new RelayChat(RelayMessageId.SpectatorChat, sender ?? "", text).Write(_w);
-            _transport.Send(c.PeerId, _w.WrittenSpan);
-            return true;
-        }
-        return false;
+        // Only to the server feeding the stream the viewers watch, never to another connection.
+        if (!_conns.TryGetValue(s.FeederPeerId, out Conn? c) || !c.Established || c.Closing)
+            return false;
+        _w.Reset();
+        new RelayChat(RelayMessageId.SpectatorChat, sender ?? "", text).Write(_w);
+        _transport.Send(c.PeerId, _w.WrittenSpan);
+        return true;
     }
 
     /// <summary>Stop the current stream's recording (shutdown).</summary>
@@ -230,11 +323,6 @@ public sealed class RelayIngest
                 Refuse(c, RelayRejectCode.RateLimited, $"too many failed attempts; retry in {Math.Ceiling(wait):0} s", now);
                 return;
             }
-            if (AllowedUpstreams.Count > 0 && !AllowedUpstreams.Contains(c.ThrottleKey))
-            {
-                Refuse(c, RelayRejectCode.Unspecified, "this relay only accepts its configured match server", now);
-                return;
-            }
             if (Stream is { Connected: true })
             {
                 Refuse(c, RelayRejectCode.Busy, "this relay already carries a match", now);
@@ -253,12 +341,18 @@ public sealed class RelayIngest
                     _throttle.RecordFailure(c.ThrottleKey, now);
                 Refusals++;
                 Log?.Invoke($"[relay] refused uplink from {c.Address}: {c.Handshake.FailureReason}");
-                c.Closing = true;
-                _transport.Disconnect(c.PeerId);
+                BeginClose(c, now);
                 break;
             case RelayHandshakeState.Established:
                 _throttle.RecordSuccess(c.ThrottleKey);
                 c.Established = true;
+                // Checked again here: another connection may have taken the stream while this one handshook (two
+                // servers racing during a resume window, or a reconnect racing a half-open old link).
+                if (Stream is { Connected: true })
+                {
+                    Drop(c, "this relay already carries a match", now);
+                    return;
+                }
                 Log?.Invoke($"[relay] uplink from {c.Address} authenticated ('{c.Handshake.Hello!.ServerName}', map {c.Handshake.Hello.Map})");
                 break;
         }
@@ -271,7 +365,13 @@ public sealed class RelayIngest
         _transport.Send(c.PeerId, _w.WrittenSpan);
         Refusals++;
         Log?.Invoke($"[relay] refused uplink from {c.Address}: {reason}");
+        BeginClose(c, now);
+    }
+
+    private void BeginClose(Conn c, double now)
+    {
         c.Closing = true;
+        c.ClosingAt = now;
         _transport.Disconnect(c.PeerId);
     }
 
@@ -288,7 +388,7 @@ public sealed class RelayIngest
                 if (!RelayStreamConfig.TryRead(ref r, out RelayStreamConfig? config))
                     return false;
                 c.PendingConfig = config;
-                if (c.HeaderSeen && Stream is { } s)
+                if (c.HeaderSeen && FedStream(c) is { } s)
                 {
                     s.Config = config!;
                     ConfigChanged?.Invoke(s);
@@ -301,6 +401,8 @@ public sealed class RelayIngest
                     return false;
                 if (header!.BuildParity != _buildParity)
                     return false; // the Hello already matched; a header that disagrees is a broken server
+                if (Stream is { Connected: true })
+                    return false; // someone else's stream is flowing (see the Established check)
                 c.HeaderSeen = true;
                 c.Header = header;
                 OpenStream(c, DemoFormat.CloneHeader(header), now);
@@ -308,7 +410,7 @@ public sealed class RelayIngest
             }
             case RelayMessageId.Frame:
             {
-                if (!c.HeaderSeen || Stream is not { } s)
+                if (!c.HeaderSeen || FedStream(c) is not { } s)
                     return false;
                 if (!RelayFeed.TryReadFrame(ref r, out DemoFrameType type, out uint tick, out float time, out byte[] payload))
                     return false;
@@ -326,7 +428,7 @@ public sealed class RelayIngest
             }
             case RelayMessageId.Marker:
             {
-                if (!c.HeaderSeen || Stream is not { } s || !RelayFeed.TryReadMarker(ref r, out DemoMarker marker))
+                if (!c.HeaderSeen || FedStream(c) is not { } s || !RelayFeed.TryReadMarker(ref r, out DemoMarker marker))
                     return false;
                 c.ReceivedBytes = unchecked(c.ReceivedBytes + (uint)data.Length);
                 s.Buffer.AddMarker(marker);
@@ -335,7 +437,7 @@ public sealed class RelayIngest
             }
             case RelayMessageId.RosterEntry:
             {
-                if (!c.HeaderSeen || Stream is not { } s || !RelayFeed.TryReadRosterEntry(ref r, out DemoRosterEntry entry))
+                if (!c.HeaderSeen || FedStream(c) is not { } s || !RelayFeed.TryReadRosterEntry(ref r, out DemoRosterEntry entry))
                     return false;
                 c.ReceivedBytes = unchecked(c.ReceivedBytes + (uint)data.Length);
                 s.Buffer.AddRosterEntry(entry);
@@ -347,19 +449,23 @@ public sealed class RelayIngest
             case RelayMessageId.Bye:
                 RelayBye.TryRead(ref r, out RelayBye? bye);
                 Log?.Invoke($"[relay] match server closed the uplink: {bye?.Reason ?? "(no reason)"}");
-                c.Closing = true;
-                _transport.Disconnect(c.PeerId);
-                OnDisconnected(c.PeerId, now);
+                LoseFeed(c, now);
+                BeginClose(c, now);
                 return true;
             default:
                 return false;
         }
     }
 
+    /// <summary>The stream <paramref name="c"/> feeds, or null when it feeds none or was superseded (a frame from a
+    /// connection that no longer owns the current stream must never land in another match's buffer).</summary>
+    private RelayStream? FedStream(Conn c)
+        => c.Fed is { } s && ReferenceEquals(s, Stream) && s.FeederPeerId == c.PeerId ? s : null;
+
     private void OpenStream(Conn c, DemoHeaderInfo header, double now)
     {
         RelayHello hello = c.Handshake!.Hello!;
-        if (Stream is { Connected: false } old && now - old.DisconnectedAt <= ResumeWindow
+        if (Stream is { Connected: false, Ended: false } old && now - old.DisconnectedAt <= ResumeWindow
             && string.Equals(old.Header.MapName, header.MapName, StringComparison.OrdinalIgnoreCase)
             && string.Equals(old.Header.Gametype, header.Gametype, StringComparison.OrdinalIgnoreCase)
             && old.Hello.ServerName == hello.ServerName)
@@ -368,6 +474,8 @@ public sealed class RelayIngest
             // on every new link), so nothing decodes against a frame the blip lost.
             old.Hello = hello;
             old.Connected = true;
+            old.FeederPeerId = c.PeerId;
+            c.Fed = old;
             if (c.PendingConfig is { } cfg)
             {
                 old.Config = cfg;
@@ -382,7 +490,8 @@ public sealed class RelayIngest
     private RelayStream NewStream(Conn c, DemoHeaderInfo header, double now)
     {
         Stream?.Recorder?.Stop();
-        var stream = new RelayStream(_nextStreamId++, c.Handshake!.Hello!, header) { Connected = true };
+        var stream = new RelayStream(_nextStreamId++, c.Handshake!.Hello!, header) { Connected = true, FeederPeerId = c.PeerId };
+        c.Fed = stream;
         if (c.PendingConfig is { } cfg)
             stream.Config = cfg;
         Stream = stream;
@@ -409,8 +518,7 @@ public sealed class RelayIngest
             new RelayBye(reason).Write(_w);
             _transport.Send(c.PeerId, _w.WrittenSpan);
         }
-        c.Closing = true;
-        _transport.Disconnect(c.PeerId);
-        OnDisconnected(c.PeerId, now);
+        LoseFeed(c, now);
+        BeginClose(c, now);
     }
 }

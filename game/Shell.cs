@@ -1262,7 +1262,8 @@ public partial class Shell : Node
     /// <summary>
     /// [T75] A demo the Demos tab lists, as an OS file for the capture runner: a <c>.xgd</c> is one already; a
     /// <c>.dem</c> comes from the game's file system and is copied to <c>&lt;user&gt;/capture/demos/</c>
-    /// (<see cref="VortexArena.Net.Capture.CaptureDemoStaging"/>).
+    /// (<see cref="VortexArena.Net.Capture.CaptureDemoStaging"/>), hashed while it is copied, once per process
+    /// (<see cref="s_stagedDemos"/>). Blocking: the Demos tab calls it off the main thread.
     /// </summary>
     private static (string? Path, string? Error) StageDemoForCapture(string demo)
     {
@@ -1270,16 +1271,25 @@ public partial class Shell : Node
             return (demo, null);
         if (MenuState.Vfs is not { } files)
             return (null, "the game's files are not mounted");
-        byte[] bytes;
-        try { bytes = files.ReadBytes(demo); }
-        catch (Exception ex) when (ex is VortexArena.Formats.AssetParseException or System.IO.IOException)
-        {
-            return (null, $"cannot read {demo}: {ex.Message}");
-        }
         string dir = System.IO.Path.Combine(OS.GetUserDataDir(), "capture", "demos");
-        string? path = VortexArena.Net.Capture.CaptureDemoStaging.Stage(bytes, System.IO.Path.GetFileName(demo), dir, out string? error);
+        string? path = s_stagedDemos.GetOrStage(demo, () =>
+        {
+            try
+            {
+                using System.IO.Stream source = files.Open(demo);
+                string? staged = VortexArena.Net.Capture.CaptureDemoStaging.Stage(source, System.IO.Path.GetFileName(demo), dir, out string? stageError);
+                return (staged, stageError);
+            }
+            catch (Exception ex) when (ex is VortexArena.Formats.AssetParseException or System.IO.IOException)
+            {
+                return (null, $"cannot read {demo}: {ex.Message}");
+            }
+        }, out string? error);
         return (path, error);
     }
+
+    // [T75] The .dem copies staged in this process (StageDemoForCapture).
+    private static readonly VortexArena.Net.Capture.CaptureDemoStagingCache s_stagedDemos = new();
 
     /// <summary>
     /// [T63] Boot a DEMO REPLAY: a <see cref="VortexArena.Server.GameWorld.ReplayMode"/> listen server playing back

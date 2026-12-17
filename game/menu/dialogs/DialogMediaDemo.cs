@@ -140,22 +140,60 @@ public partial class DialogMediaDemo : QcTab
             Confirm(timing: false, () => MenuCommand.PlayDemoWithScript?.Invoke(demo, script.Path));
     }
 
-    /// <summary>[T65 x T75] Open the export settings for the highlighted demo (and script, when one is highlighted).</summary>
+    // [T65 x T75] A .dem being copied out of the game's file system for an export (ExportVideo); null when none.
+    private string? _staging;
+
+    /// <summary>
+    /// [T65 x T75] Open the export settings for the highlighted demo (and script, when one is highlighted). A
+    /// <c>.dem</c> is staged first (read from the game's file system, perhaps out of a package, hashed and copied),
+    /// which takes seconds for a large recording: that runs on a worker thread, the tab says so meanwhile, and the
+    /// dialog opens when it is done, if the same demo is still highlighted. The Shell keeps the copy for the process,
+    /// so opening the dialog again does not read the recording again.
+    /// </summary>
     private void ExportVideo()
     {
-        if (SelectedDemo() is not { } demo || MenuCommand.CaptureDefaults is not { } defaults || MenuCommand.StageDemoForCapture is not { } stage)
+        if (_staging is not null || SelectedDemo() is not { } demo || MenuCommand.CaptureDefaults is null
+            || MenuCommand.StageDemoForCapture is not { } stage)
             return;
-        (string? path, string? error) = stage(demo);
-        if (path is null)
+        string? scriptPath = SelectedScript()?.Path;
+        string? scriptName = SelectedScript()?.Name;
+        _staging = demo;
+        string status = _scriptStatus.Text;
+        _scriptStatus.Text = "Preparing " + System.IO.Path.GetFileName(demo) + " for export…";
+        _ = System.Threading.Tasks.Task.Run(() =>
         {
-            _scriptStatus.Text = "Cannot export: " + error;
+            (string? path, string? error) result;
+            try { result = stage(demo); }
+            catch (Exception ex) when (ex is System.IO.IOException or UnauthorizedAccessException or InvalidOperationException)
+            {
+                result = (null, ex.Message);
+            }
+            Callable.From(() =>
+            {
+                if (!IsInstanceValid(this))
+                    return;
+                _staging = null;
+                // Another demo highlighted meanwhile: its own selection already redrew the status line.
+                if (!IsInsideTree() || SelectedDemo() != demo)
+                    return;
+                _scriptStatus.Text = status;
+                OpenExportDialog(demo, result.path, result.error, scriptPath, scriptName);
+            }).CallDeferred();
+        });
+    }
+
+    private void OpenExportDialog(string demo, string? path, string? error, string? scriptPath, string? scriptName)
+    {
+        if (path is null || MenuCommand.CaptureDefaults is not { } defaults)
+        {
+            _scriptStatus.Text = "Cannot export: " + (error ?? "the demo could not be prepared");
             return;
         }
         (VortexArena.Net.Capture.CaptureSettings settings, string outputDir) = defaults();
-        var form = VortexArena.Net.Capture.CaptureExportForm.FromDefaults(path, settings, outputDir, SelectedScript()?.Path);
+        var form = VortexArena.Net.Capture.CaptureExportForm.FromDefaults(path, settings, outputDir, scriptPath);
         // The output is named after the demo as listed, not the staged copy's content-hashed name.
         form.OutputName = VortexArena.Net.Capture.CaptureExportForm.SafeName(System.IO.Path.GetFileNameWithoutExtension(demo))
-                          + (SelectedScript() is { } script ? "-" + VortexArena.Net.Capture.CaptureExportForm.SafeName(script.Name) : "");
+                          + (scriptName is { } name ? "-" + VortexArena.Net.Capture.CaptureExportForm.SafeName(name) : "");
         IReadOnlyList<VortexArena.Net.Capture.CaptureMarker> bookmarks = demo.EndsWith(".xgd", StringComparison.OrdinalIgnoreCase)
             ? VortexArena.Net.Capture.DemoTrailerCaptureMarkers.Instance.Load(path)
             : Array.Empty<VortexArena.Net.Capture.CaptureMarker>();

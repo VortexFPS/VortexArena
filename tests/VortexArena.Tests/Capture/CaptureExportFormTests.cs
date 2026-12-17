@@ -163,6 +163,44 @@ public class CaptureDemoStagingTests : IDisposable
         Assert.Null(CaptureDemoStaging.Stage(ReadOnlySpan<byte>.Empty, "e.dem", _dir, out string? empty));
         Assert.NotNull(empty);
     }
+
+    [Fact]
+    public void A_Stream_Is_Staged_Like_Bytes_And_A_Too_Large_One_Leaves_Nothing_Behind()
+    {
+        byte[] demo = new byte[200_000];
+        new Random(7).NextBytes(demo);
+        string? fromBytes = CaptureDemoStaging.Stage(demo, "big.dem", _dir, out _);
+        using (var stream = new MemoryStream(demo))
+            Assert.Equal(fromBytes, CaptureDemoStaging.Stage(stream, "big.dem", _dir, out string? e));
+        Assert.Equal(demo, File.ReadAllBytes(fromBytes!));
+
+        using (var stream = new MemoryStream(demo))
+            Assert.Null(CaptureDemoStaging.Stage(stream, "big.dem", _dir, out string? tooLarge, maxBytes: 100_000));
+        // The size check can trigger (it could not with a span of at most 2^31 - 1 bytes against 2^31).
+        Assert.True(CaptureDemoStaging.MaxBytes < int.MaxValue);
+        Assert.Empty(Directory.GetFiles(_dir, "*.tmp", SearchOption.AllDirectories));
+        Assert.Single(Directory.GetFiles(_dir, "*.dem", SearchOption.AllDirectories));
+    }
+
+    [Fact]
+    public void Opening_The_Export_Again_Reuses_The_Staged_Copy_Without_Reading_The_Demo()
+    {
+        var cache = new CaptureDemoStagingCache();
+        int staged = 0;
+        (string?, string?) Stage()
+        {
+            staged++;
+            return (CaptureDemoStaging.Stage(new byte[] { 1, 2, 3 }, "duel.dem", _dir, out string? error), error);
+        }
+        string? first = cache.GetOrStage("demos/duel.dem", Stage, out _);
+        Assert.Equal(first, cache.GetOrStage("DEMOS/duel.dem", Stage, out _));
+        Assert.Equal(1, staged);
+        File.Delete(first!);                                 // the copy went away: staged again
+        Assert.Equal(first, cache.GetOrStage("demos/duel.dem", Stage, out _));
+        Assert.Equal(2, staged);
+        Assert.Null(cache.GetOrStage("demos/other.dem", () => (null, "cannot read"), out string? failure));
+        Assert.Equal("cannot read", failure);
+    }
 }
 
 /// <summary>[T75] A .dem render child: launched on the legacy client, with the Xonotic data and nothing of the

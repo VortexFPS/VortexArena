@@ -488,6 +488,33 @@ public sealed class VirtualFileSystem : IDisposable
     }
 
     /// <summary>
+    /// [T78] A cheap identity of the bytes <paramref name="vpath"/> resolves to — which file or pack provides it, with
+    /// that file's size and modification time — or null when absent. Two equal stamps mean the same bytes for any
+    /// practical purpose (the same rule <see cref="Rescan"/> uses to carry a pack over), so a cache of something
+    /// derived from a large asset (a map's content hash) can be checked without reading the asset.
+    /// </summary>
+    public string? TryGetContentStamp(string vpath)
+    {
+        string key = AssetPaths.Normalize(vpath);
+        if (key.Length == 0)
+            return null;
+        foreach (IMount m in _mounts)
+        {
+            if (!m.Contains(key))
+                continue;
+            try
+            {
+                return m.ContentStamp(key);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                return null;
+            }
+        }
+        return null;
+    }
+
+    /// <summary>
     /// Reads the highest-priority occurrence of <paramref name="vpath"/> as raw bytes.
     /// Throws <see cref="AssetParseException"/> if no mount contains the path, or if the underlying
     /// archive/file read fails (so callers can skip a bad asset instead of crashing).
@@ -904,6 +931,9 @@ public sealed class VirtualFileSystem : IDisposable
 
         /// <summary>Absolute on-disk path for <paramref name="key"/> if backed by a loose file, else null.</summary>
         string? TryGetDiskPath(string key) => null;
+
+        /// <summary>[T78] See <see cref="VirtualFileSystem.TryGetContentStamp"/>. Null = no cheap identity.</summary>
+        string? ContentStamp(string key) => null;
     }
 
     /// <summary>A loose directory mount (<c>.pk3dir</c> or a plain gamedir). Files read straight off disk.</summary>
@@ -936,6 +966,14 @@ public sealed class VirtualFileSystem : IDisposable
         public IEnumerable<string> Keys => _index.Keys;
         public bool Contains(string key) => _index.ContainsKey(key);
         public string? TryGetDiskPath(string key) => _index.TryGetValue(key, out string? full) ? full : null;
+
+        public string? ContentStamp(string key)
+        {
+            if (!_index.TryGetValue(key, out string? full))
+                return null;
+            var info = new FileInfo(full);
+            return info.Exists ? $"{full}|{info.Length}|{info.LastWriteTimeUtc.Ticks}" : null;
+        }
 
         public byte[] ReadBytes(string key)
         {
@@ -1073,6 +1111,11 @@ public sealed class VirtualFileSystem : IDisposable
         public string SourcePath => _path;
         public IEnumerable<string> Keys => _index.Keys;
         public bool Contains(string key) => _index.ContainsKey(key);
+
+        /// <summary>The pack's stamp from when it was opened (a rewritten pack is a different mount after a rescan),
+        /// plus the entry the key resolves to through any link.</summary>
+        public string? ContentStamp(string key)
+            => _index.ContainsKey(key) ? $"{_path}|{_stampLength}|{_stampWriteUtc.Ticks}|{FollowLinks(key)}" : null;
 
         /// <summary>Still the same archive we indexed? A disposed mount, a deleted file, or one whose size or
         /// mtime moved answers false and gets rebuilt by the rescan.</summary>

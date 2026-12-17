@@ -462,4 +462,34 @@ public class ChatEngineTests
         Assert.Contains("cleared", ctx.Output);
         Assert.False(Chat.IgnorePlayerInList(a, b));
     }
+
+    // ============================================================================== [T78] demo recording tap
+
+    [Fact]
+    public void DemoTap_Sees_Each_Public_Team_And_Spectator_Message_Once_And_Never_A_Tell()
+    {
+        var world = NewWorld("tdm");
+        Player red1 = AddPlayer(world, "red1", Teams.Red);
+        Player red2 = AddPlayer(world, "red2", Teams.Red);
+        Player blue = AddPlayer(world, "blue", Teams.Blue);
+        Player spec = AddSpectator(world, "spec");
+        var inbox = CaptureDelivery(world);
+        var recorded = new List<(int Scope, string Line)>();
+        world.Commands.ChatRecorded = (scope, line) => recorded.Add((scope, line));
+
+        world.Commands.Chat.Say(red1, 0, null, "hello all", false);
+        world.Commands.Chat.Say(red1, 1, null, "push mid", false);
+        world.Commands.Chat.Say(spec, 1, null, "nice", false);      // a spectator's team say → spectator chat
+        world.Commands.Chat.Say(red1, 0, blue, "psst", false);      // private: never recorded
+
+        Assert.Equal(3, recorded.Count);                             // once per message, not per recipient
+        Assert.Equal(0, recorded[0].Scope);
+        Assert.Contains("hello all", recorded[0].Line);
+        Assert.True(recorded[1].Scope > 0);
+        Assert.Contains("push mid", recorded[1].Line);
+        Assert.True(recorded[2].Scope < 0);
+        Assert.DoesNotContain(recorded, r => r.Line.Contains("psst"));
+        Assert.True(Received(inbox, blue) > 0);                      // the tell itself was still delivered
+        Assert.True(Received(inbox, red2) > 0);
+    }
 }

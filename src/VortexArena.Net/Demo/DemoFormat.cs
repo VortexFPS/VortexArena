@@ -25,6 +25,15 @@ public enum DemoFrameType : byte
     /// <summary>Reserved: a recorded client input command (not written by the server recorder; the format slot
     /// exists so a client-side input recording can share the container without a version bump).</summary>
     Input = 4,
+
+    /// <summary>[T78, v3] One sticky state block (<see cref="DemoStateChannel"/>): byte channel + the block bytes.
+    /// Written when the block changes and re-emitted right after every keyframe, so the latest one at or before a
+    /// time is that channel's state there and a seek needs no backward scan.</summary>
+    State = 5,
+
+    /// <summary>[T78, v3] Per-player VIEW angles (<see cref="DemoFormat.EncodeViewAngles"/>): every player right
+    /// after a keyframe, then only the players whose quantized angles changed.</summary>
+    ViewAngles = 6,
 }
 
 /// <summary>One roster entry in the demo header — a player present when recording started (the spectate
@@ -63,6 +72,21 @@ public sealed class DemoHeaderInfo
     public float KeyframeIntervalSeconds = DemoRecorder.DefaultKeyframeIntervalSeconds;
     public List<DemoRosterEntry> Roster { get; } = new();
 
+    /// <summary>The container version the file was written with (set by the reader; the writer always writes
+    /// <see cref="DemoFormat.FormatVersion"/>). A v2 file plays with reduced features: no scoreboard, view angles,
+    /// markers, loop index or asset manifest.</summary>
+    public ushort FormatVersion = DemoFormat.FormatVersion;
+
+    /// <summary>[T78, v3] Server (omniscient) or client (PVS-limited) recording. v2 files were all server demos.</summary>
+    public DemoKind Kind = DemoKind.Server;
+
+    /// <summary>[T78, v3] The net id of the player whose view a client demo recorded; -1 for a server demo.</summary>
+    public int RecorderNetId = -1;
+
+    /// <summary>[T78, v3] Lower-case hex SHA-256 of the map file the recording ran on, known at record start (the
+    /// full asset manifest, which grows during the match, is a trailer). "" = unknown.</summary>
+    public string MapHash = "";
+
     // Patched at Finish (0 while recording / after a crash — the reader then scans the frame stream).
     public uint FrameCount;
     public float DurationSeconds;
@@ -87,7 +111,7 @@ public struct DemoFrame
 /// <code>
 /// Header (fixed part at offset 0 — the patch fields sit BEFORE the variable strings so Finish can seek them):
 ///   0  magic "XGDM"
-///   4  ushort formatVersion        (= FormatVersion)
+///   4  ushort formatVersion        (= FormatVersion; the reader also takes 2)
 ///   6  uint   buildParity          (NetProtocol.BuildParity at record time; playback rejects a mismatch)
 ///  10  float  tickRate             (72)
 ///  14  float  keyframeInterval     (seconds)
@@ -97,11 +121,15 @@ public struct DemoFrame
 ///  34  long   startWallclockUnixMs
 ///  42  ushort blobLength, then: string mapName, string gametype,
 ///        byte rosterCount × (ushort netId, string name, sbyte team, string model, byte colormap)
+///        v3: byte demoKind, int recorderNetId, string mapHash
 /// Frame stream (one record per entry):
 ///   byte frameType, uint tick, float serverTime, int payloadLength, payload…
-///     Keyframe: ushort count × (ushort entnum + EntityStateCodec delta vs Empty)
-///     Snapshot: ushort removed × ushort id; ushort changed × (ushort entnum + delta vs the previous frame)
-///     Event:    byte flags (bit0 = reliable channel) + the raw wire packet (leading NetControl byte included)
+///     Keyframe:   ushort count × (ushort entnum + EntityStateCodec delta vs Empty)
+///     Snapshot:   ushort removed × ushort id; ushort changed × (ushort entnum + delta vs the previous frame)
+///     Event:      byte flags (bit0 = reliable channel) + the raw wire packet (leading NetControl byte included)
+///     State (v3): byte channel + the block bytes (DemoStateChannel; re-emitted after every keyframe)
+///     ViewAngles (v3): byte flags (bit0 = full set), ushort count × (ushort netId, ushort pitch16, ushort yaw16)
+///   Per tick the order is: entity frame, view angles, state blocks, events.
 /// Keyframe index (at indexOffset):
 ///   magic "XGDX", uint count × (float serverTime, uint tick, long frameOffset)
 ///   then the FINAL roster (v2): byte count × the header's roster-entry codec. The header roster is only
@@ -109,6 +137,14 @@ public struct DemoFrame
 ///   clients who join mid-recording are appended to the recorder's roster and land here at Finish. The
 ///   reader prefers this block when the index is intact; a crash-truncated file falls back to the header
 ///   roster, exactly like the index falls back to a frame scan.
+///   then (v3) the section trailer: magic "XGDT", ushort sectionCount × (ushort id, uint length, bytes):
+///     1 Markers:   uint count × (uint id, uint tick, byte source, byte kind, string label, int authorNetId,
+///                  float preSeconds, float postSeconds)
+///     2 LoopIndex: uint count × (ushort sourceNetId, sbyte channel, string sample, float volume,
+///                  float attenuation, float originX, originY, originZ, float start, float end)
+///     3 Assets:    string mapName, string mapHash, ushort count × string model, ushort count × string sound
+///   Unknown section ids are skipped by length, so a later minor addition does not break this reader. All of it
+///   is plain container data (spec §16 rule 1): no wire codec, no registry order.
 /// </code>
 ///
 /// Strings are the <see cref="BitWriter.WriteString"/> convention (ushort UTF-8 byte length + bytes); all
@@ -118,7 +154,21 @@ public static class DemoFormat
 {
     public const uint Magic = 0x4D444758;      // "XGDM" little-endian
     public const uint IndexMagic = 0x58444758; // "XGDX" little-endian
-    public const ushort FormatVersion = 2;     // v2: Finish appends the FINAL roster after the keyframe index
+    public const uint TrailerMagic = 0x54444758; // "XGDT" little-endian — the v3 section trailer
+
+    /// <summary>v2: Finish appends the FINAL roster after the keyframe index. v3 ([T78], the one batched bump of
+    /// spec §15): DemoKind + recorder net id + map hash in the header, State and ViewAngles frames, and the section
+    /// trailer (markers, loop-sound index, asset manifest).</summary>
+    public const ushort FormatVersion = 3;
+
+    /// <summary>The oldest version this build still reads (owner decision 2026-12-16: keep a v2 reader; old demos
+    /// play with reduced features).</summary>
+    public const ushort MinReadableVersion = 2;
+
+    /// <summary>Trailer section ids (see the layout above).</summary>
+    public const ushort SectionMarkers = 1;
+    public const ushort SectionLoopIndex = 2;
+    public const ushort SectionAssets = 3;
 
     // Fixed header offsets of the fields Finish patches (see the layout above).
     private const long FrameCountOffset = 18;
@@ -340,6 +390,179 @@ public static class DemoFormat
     }
 
     // =====================================================================================
+    //  [T78] v3 frame payload codecs
+    // =====================================================================================
+
+    /// <summary>Degrees → the 16-bit wire angle (360/65536° steps, about 0.0055°).</summary>
+    public static ushort QuantizeAngle(float degrees)
+        => float.IsFinite(degrees) ? (ushort)((int)MathF.Round(degrees * (65536f / 360f)) & 0xFFFF) : (ushort)0;
+
+    /// <summary>The 16-bit wire angle → degrees in (-180, 180].</summary>
+    public static float DequantizeAngle(ushort q)
+    {
+        float d = q * (360f / 65536f);
+        return d > 180f ? d - 360f : d;
+    }
+
+    /// <summary>Encode a ViewAngles frame payload (pitch and yaw; view roll is a client effect, not recorded).</summary>
+    public static void EncodeViewAngles(BitWriter w, IReadOnlyList<DemoViewAngle> angles, bool fullSet)
+    {
+        w.WriteByte(fullSet ? 1 : 0);
+        int n = Math.Min(angles.Count, ushort.MaxValue);
+        w.WriteUShort(n);
+        for (int i = 0; i < n; i++)
+        {
+            w.WriteUShort(angles[i].NetId);
+            w.WriteUShort(QuantizeAngle(angles[i].Angles.X));
+            w.WriteUShort(QuantizeAngle(angles[i].Angles.Y));
+        }
+    }
+
+    /// <summary>Apply a ViewAngles payload onto <paramref name="into"/> (keyed by recorded net id). A full set
+    /// replaces the table (players that left drop out); a partial one updates the listed players. Returns false on
+    /// a truncated payload (entries before the cut are applied).</summary>
+    public static bool ApplyViewAngles(ReadOnlySpan<byte> payload, Dictionary<int, System.Numerics.Vector3> into)
+    {
+        var r = new BitReader(payload);
+        bool full = (r.ReadByte() & 1) != 0;
+        int n = r.ReadUShort();
+        if (r.BadRead)
+            return false;
+        if (full)
+            into.Clear();
+        for (int i = 0; i < n; i++)
+        {
+            int id = r.ReadUShort();
+            ushort pitch = (ushort)r.ReadUShort();
+            ushort yaw = (ushort)r.ReadUShort();
+            if (r.BadRead)
+                return false;
+            into[id] = new System.Numerics.Vector3(DequantizeAngle(pitch), DequantizeAngle(yaw), 0f);
+        }
+        return true;
+    }
+
+    /// <summary>Split a State frame payload into its channel and block bytes (block empty when malformed).</summary>
+    public static (DemoStateChannel Channel, byte[] Block) DecodeStateFrame(byte[] payload)
+    {
+        if (payload.Length == 0)
+            return (0, Array.Empty<byte>());
+        byte[] block = new byte[payload.Length - 1];
+        Array.Copy(payload, 1, block, 0, block.Length);
+        return ((DemoStateChannel)payload[0], block);
+    }
+
+    // =====================================================================================
+    //  [T78] v3 trailer sections
+    // =====================================================================================
+
+    private static void WriteMarkers(BinaryWriter w, IReadOnlyList<DemoMarker> markers)
+    {
+        w.Write((uint)markers.Count);
+        foreach (DemoMarker m in markers)
+        {
+            w.Write(m.Id);
+            w.Write(m.Tick);
+            w.Write((byte)m.Source);
+            w.Write((byte)m.Kind);
+            WriteString(w, m.Label);
+            w.Write(m.AuthorNetId);
+            w.Write(m.PreSeconds);
+            w.Write(m.PostSeconds);
+        }
+    }
+
+    private static List<DemoMarker> ReadMarkers(BinaryReader r)
+    {
+        uint count = r.ReadUInt32();
+        var list = new List<DemoMarker>((int)Math.Min(count, 4096u));
+        for (uint i = 0; i < count; i++)
+        {
+            uint id = r.ReadUInt32();
+            uint tick = r.ReadUInt32();
+            var source = (DemoMarkerSource)r.ReadByte();
+            var kind = (DemoMarkerKind)r.ReadByte();
+            string label = ReadString(r);
+            int author = r.ReadInt32();
+            float pre = r.ReadSingle();
+            float post = r.ReadSingle();
+            list.Add(new DemoMarker(id, tick, source, kind, label, author,
+                float.IsFinite(pre) ? Math.Max(0f, pre) : 0f, float.IsFinite(post) ? Math.Max(0f, post) : 0f));
+        }
+        return list;
+    }
+
+    private static void WriteLoops(BinaryWriter w, IReadOnlyList<DemoLoopInterval> loops)
+    {
+        w.Write((uint)loops.Count);
+        foreach (DemoLoopInterval l in loops)
+        {
+            w.Write((ushort)l.SourceNetId);
+            w.Write((sbyte)l.Channel);
+            WriteString(w, l.Sample);
+            w.Write(l.Volume);
+            w.Write(l.Attenuation);
+            w.Write(l.Origin.X);
+            w.Write(l.Origin.Y);
+            w.Write(l.Origin.Z);
+            w.Write(l.Start);
+            w.Write(l.End);
+        }
+    }
+
+    private static List<DemoLoopInterval> ReadLoops(BinaryReader r)
+    {
+        uint count = r.ReadUInt32();
+        var list = new List<DemoLoopInterval>((int)Math.Min(count, 4096u));
+        for (uint i = 0; i < count; i++)
+        {
+            int source = r.ReadUInt16();
+            int channel = r.ReadSByte();
+            string sample = ReadString(r);
+            float volume = r.ReadSingle();
+            float atten = r.ReadSingle();
+            var origin = new System.Numerics.Vector3(r.ReadSingle(), r.ReadSingle(), r.ReadSingle());
+            float start = r.ReadSingle();
+            float end = r.ReadSingle();
+            list.Add(new DemoLoopInterval(source, channel, sample, volume, atten, origin, start, end));
+        }
+        return list;
+    }
+
+    private static void WriteAssets(BinaryWriter w, DemoAssetManifest a)
+    {
+        WriteString(w, a.MapName);
+        WriteString(w, a.MapHash);
+        w.Write((ushort)Math.Min(a.Models.Count, ushort.MaxValue));
+        for (int i = 0; i < a.Models.Count && i < ushort.MaxValue; i++)
+            WriteString(w, a.Models[i]);
+        w.Write((ushort)Math.Min(a.Sounds.Count, ushort.MaxValue));
+        for (int i = 0; i < a.Sounds.Count && i < ushort.MaxValue; i++)
+            WriteString(w, a.Sounds[i]);
+    }
+
+    private static DemoAssetManifest ReadAssets(BinaryReader r)
+    {
+        var a = new DemoAssetManifest { MapName = ReadString(r), MapHash = ReadString(r) };
+        int models = r.ReadUInt16();
+        for (int i = 0; i < models; i++)
+            a.Models.Add(ReadString(r));
+        int sounds = r.ReadUInt16();
+        for (int i = 0; i < sounds; i++)
+            a.Sounds.Add(ReadString(r));
+        return a;
+    }
+
+    /// <summary>[T78] What a v3 writer appends at Finish beyond the index and roster. The recorder fills it while
+    /// recording (markers as they happen, loop intervals as they close, assets as they are first seen).</summary>
+    public sealed class TrailerData
+    {
+        public List<DemoMarker> Markers { get; } = new();
+        public List<DemoLoopInterval> Loops { get; } = new();
+        public DemoAssetManifest Assets { get; } = new();
+    }
+
+    // =====================================================================================
     //  Writer
     // =====================================================================================
 
@@ -393,6 +616,10 @@ public static class DemoFormat
                 blob.Write((byte)Math.Min(h.Roster.Count, byte.MaxValue));
                 for (int i = 0; i < h.Roster.Count && i < byte.MaxValue; i++)
                     WriteRosterEntry(blob, h.Roster[i]);
+                // v3 tail ([T78]): who recorded it, and the map's content hash (spec §15 items 4 and 6).
+                blob.Write((byte)h.Kind);
+                blob.Write(h.RecorderNetId);
+                WriteString(blob, h.MapHash);
             }
             _out.Write((ushort)blobMs.Length);
             blobMs.WriteTo(_stream);
@@ -415,6 +642,26 @@ public static class DemoFormat
             EncodeSnapshotDelta(_payload, current, previous);
             WriteFrame(DemoFrameType.Snapshot, tick, serverTime, _payload.WrittenSpan);
         }
+
+        /// <summary>[T78] Write one sticky state block (<see cref="DemoFrameType.State"/>).</summary>
+        public void WriteState(uint tick, float serverTime, DemoStateChannel channel, ReadOnlySpan<byte> block)
+        {
+            _payload.Reset();
+            _payload.WriteByte((byte)channel);
+            _payload.WriteBytes(block);
+            WriteFrame(DemoFrameType.State, tick, serverTime, _payload.WrittenSpan);
+        }
+
+        /// <summary>[T78] Write a ViewAngles frame (every player when <paramref name="fullSet"/>).</summary>
+        public void WriteViewAngles(uint tick, float serverTime, IReadOnlyList<DemoViewAngle> angles, bool fullSet)
+        {
+            _payload.Reset();
+            EncodeViewAngles(_payload, angles, fullSet);
+            WriteFrame(DemoFrameType.ViewAngles, tick, serverTime, _payload.WrittenSpan);
+        }
+
+        /// <summary>[T78] The v3 trailer content, serialized at <see cref="Finish"/>.</summary>
+        public TrailerData Trailer { get; } = new();
 
         /// <summary>Write a verbatim server→client event packet (effect/sound/notification bundle).</summary>
         public void WriteEventPacket(uint tick, float serverTime, ReadOnlySpan<byte> packet, bool reliable)
@@ -476,6 +723,14 @@ public static class DemoFormat
             for (int i = 0; i < _header.Roster.Count && i < byte.MaxValue; i++)
                 WriteRosterEntry(_out, _header.Roster[i]);
 
+            // v3 ([T78]): the section trailer. Each section is length-prefixed so a reader skips what it does not
+            // know and a torn section costs only itself.
+            _out.Write(TrailerMagic);
+            _out.Write((ushort)3);
+            WriteSection(SectionMarkers, w => WriteMarkers(w, Trailer.Markers));
+            WriteSection(SectionLoopIndex, w => WriteLoops(w, Trailer.Loops));
+            WriteSection(SectionAssets, w => WriteAssets(w, Trailer.Assets));
+
             _stream.Position = FrameCountOffset;
             _out.Write(_frameCount);
             _stream.Position = DurationOffset;
@@ -483,6 +738,17 @@ public static class DemoFormat
             _stream.Position = IndexOffsetOffset;
             _out.Write(indexOffset);
             _out.Flush();
+        }
+
+        private void WriteSection(ushort id, Action<BinaryWriter> body)
+        {
+            using var ms = new MemoryStream();
+            using (var w = new BinaryWriter(ms, Encoding.UTF8, leaveOpen: true))
+                body(w);
+            _out.Write(id);
+            _out.Write((uint)ms.Length);
+            _out.Flush();
+            ms.WriteTo(_stream);
         }
 
         public void Dispose()
@@ -517,6 +783,18 @@ public static class DemoFormat
         /// <summary>The keyframe seek index (ascending server time).</summary>
         public IReadOnlyList<KeyframeIndexEntry> Keyframes => _keyframes;
 
+        /// <summary>[T78] The marker trailer (empty for v2 or a crash-truncated file).</summary>
+        public IReadOnlyList<DemoMarker> Markers => _markers;
+        private List<DemoMarker> _markers = new();
+
+        /// <summary>[T78] The loop-sound index, or null when the file has none (v2, crash-truncated): playback then
+        /// folds the keepalive window instead (<see cref="DemoLoopIndex.Fold"/>).</summary>
+        public DemoLoopIndex? LoopIndex { get; private set; }
+
+        /// <summary>[T78] The asset manifest trailer, or null when the file has none. The header's
+        /// <see cref="DemoHeaderInfo.MapHash"/> survives a crash; this does not.</summary>
+        public DemoAssetManifest? Assets { get; private set; }
+
         /// <summary>Byte offset of the first frame record.</summary>
         public long FirstFrameOffset => _framesStart;
 
@@ -540,8 +818,11 @@ public static class DemoFormat
             if (_in.ReadUInt32() != Magic)
                 throw new InvalidDataException("not an XGDM demo file");
             ushort version = _in.ReadUInt16();
-            if (version != FormatVersion)
-                throw new InvalidDataException($"unsupported demo format version {version} (this build reads {FormatVersion})");
+            if (version < MinReadableVersion || version > FormatVersion)
+                throw new InvalidDataException(version > FormatVersion
+                    ? $"demo format version {version} needs a newer build (this build reads {MinReadableVersion}-{FormatVersion})"
+                    : $"unsupported demo format version {version} (this build reads {MinReadableVersion}-{FormatVersion})");
+            Header.FormatVersion = version;
 
             Header.BuildParity = _in.ReadUInt32();
             Header.TickRate = _in.ReadSingle();
@@ -558,6 +839,13 @@ public static class DemoFormat
             int rosterCount = _in.ReadByte();
             for (int i = 0; i < rosterCount; i++)
                 Header.Roster.Add(ReadRosterEntry(_in));
+            if (version >= 3 && _stream.Position < blobEnd)
+            {
+                // [T78] v3 tail. A v2 file simply has none (Kind Server, no recorder, unknown map hash).
+                Header.Kind = (DemoKind)_in.ReadByte();
+                Header.RecorderNetId = _in.ReadInt32();
+                Header.MapHash = ReadString(_in);
+            }
             _stream.Position = blobEnd; // tolerate a future-minor header tail
             _framesStart = blobEnd;
 
@@ -606,9 +894,68 @@ public static class DemoFormat
             catch (EndOfStreamException)
             {
                 // trailer roster truncated — the header (record-start) roster stands.
+                return true;
             }
+            if (Header.FormatVersion >= 3)
+                TryReadSections();
             return true;
         }
+
+        /// <summary>[T78] Read the v3 section trailer after the final roster. Degrade, never fail: a torn or corrupt
+        /// section is dropped (the demo still plays; its markers or loop index are just missing), the same stance as
+        /// the index scan fallback.</summary>
+        private void TryReadSections()
+        {
+            try
+            {
+                if (_stream.Position + 6 > _stream.Length || _in.ReadUInt32() != TrailerMagic)
+                    return;
+                int sections = _in.ReadUInt16();
+                for (int i = 0; i < sections; i++)
+                {
+                    if (_stream.Position + 6 > _stream.Length)
+                        return;
+                    ushort id = _in.ReadUInt16();
+                    uint length = _in.ReadUInt32();
+                    long start = _stream.Position;
+                    long end = start + length;
+                    if (end > _stream.Length)
+                        return;
+                    if (length > MaxSectionBytes)
+                    {
+                        // Far beyond anything a recorder writes: skipped by length, never allocated (an untrusted
+                        // file must not make a menu peek allocate up to its own size, or overflow an int cast).
+                        _stream.Position = end;
+                        continue;
+                    }
+                    byte[] body = _in.ReadBytes((int)length);
+                    try
+                    {
+                        using var r = new BinaryReader(new MemoryStream(body), Encoding.UTF8);
+                        switch (id)
+                        {
+                            case SectionMarkers: _markers = ReadMarkers(r); break;
+                            case SectionLoopIndex: LoopIndex = new DemoLoopIndex(ReadLoops(r)); break;
+                            case SectionAssets: Assets = ReadAssets(r); break;
+                            // unknown section: skipped by length
+                        }
+                    }
+                    catch (Exception ex) when (ex is EndOfStreamException or IOException or ArgumentException)
+                    {
+                        // a corrupt section: that section is missing, the rest still read
+                    }
+                    _stream.Position = end;
+                }
+            }
+            catch (Exception ex) when (ex is EndOfStreamException or IOException or ArgumentException)
+            {
+                // truncated or unreadable trailer: what was read stands
+            }
+        }
+
+        /// <summary>[T78] The largest trailer section a reader loads (64 MiB). A multi-hour recording's loop index or
+        /// marker list is a few MB at most; a larger declared length is skipped as if unknown.</summary>
+        public const uint MaxSectionBytes = 64u * 1024 * 1024;
 
         private void RebuildIndexByScan()
         {

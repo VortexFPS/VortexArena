@@ -393,6 +393,7 @@ public sealed class Chat
                         CenterPrint(it, cmsgstr);
                 }
                 eventLogMsg = $":chat_team:{source!.PlayerId}:{(int)source.Team}:{msgin.Replace("\n", " ")}";
+                _world.Commands.ChatRecorded?.Invoke(teamsay, msgstr); // [T78] demo tap (server recordings only)
             }
             else if (teamsay < 0) // spectator message — spectators only
             {
@@ -407,6 +408,7 @@ public sealed class Chat
                     Sprint(it, msgstr);
                 }
                 eventLogMsg = $":chat_spec:{source!.PlayerId}:{msgin.Replace("\n", " ")}";
+                _world.Commands.ChatRecorded?.Invoke(teamsay, msgstr); // [T78] demo tap (server recordings only)
             }
             else // public message — everyone
             {
@@ -434,6 +436,7 @@ public sealed class Chat
                 eventLogMsg = source is not null
                     ? $":chat:{source.PlayerId}:{msgin.Replace("\n", " ")}"
                     : "";
+                _world.Commands.ChatRecorded?.Invoke(0, msgstr); // [T78] demo tap: public chat
             }
         }
 

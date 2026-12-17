@@ -2943,6 +2943,7 @@ public sealed partial class NetGame : Node3D
         {
             _client.ReplayDiscontinuityReceived += OnReplayDiscontinuity; // [T76] seek → clear/cut/rebuild (NetGame.Replay.cs)
             _client.HostsReplay = () => IsReplay;                         // [T76] markers only from our own replay
+            _client.ReplayChatReceived += OnReplayChat;                    // [T78] recorded chat (NetGame.Replay.cs)
         }
 
         // Minigames (QC cl_minigames.qc): the client-side coordinator drives the minigame board overlay + the
@@ -4561,6 +4562,7 @@ public sealed partial class NetGame : Node3D
         // #30: same guard for the published client render-time scale — a teardown mid-pause/slowmo must not
         // leave the menu / the next match's visuals frozen at the old factor.
         VortexArena.Game.Client.ClientRenderTime.Scale = 1f;
+        VortexArena.Game.Client.ClientRenderTime.LoopKeepaliveScale = 1f;
 
         // [T62/T63] Release the playback reader's file handle. (The in-flight recording is finalized AFTER the
         // sim worker is joined below — [T76]: stopping it here raced the worker's last RecordTick.)
@@ -4841,6 +4843,7 @@ public sealed partial class NetGame : Node3D
         // (which ALL CSQC animation reads) by movevars_timescale, so a slowmo/paused sim slows/freezes the
         // client visuals in lockstep instead of leaving them running on wall clock.
         VortexArena.Game.Client.ClientRenderTime.Scale = slowmo * ReplayVisualTimeScale(); // [T76] visuals follow the demo playhead
+        VortexArena.Game.Client.ClientRenderTime.LoopKeepaliveScale = _demoPlayback?.LoopKeepaliveScale ?? 1f; // [T78]
 
         DriveReplay(dt); // [T63/T76] advance the demo playhead; crossed events go out after the snapshot (NetGame.Replay.cs)
 

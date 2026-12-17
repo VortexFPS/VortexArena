@@ -196,6 +196,55 @@ Trailer / index
   marker index (v3): automatic moments + user bookmarks  (see §15 and §17)
 ```
 
+**As implemented — format v3 (T78, 2026-12-16).** The authoritative layout is the comment on
+`src/VortexArena.Net/Demo/DemoFormat.cs`; this is its summary. `DemoFormat.FormatVersion = 3`; the reader also
+takes **v2** (`MinReadableVersion = 2`, owner decision 2026-12-16), which plays with reduced features: no
+scoreboard, timer, view angles, markers or recorded chat, and loops are rebuilt from the keepalive window instead
+of the index (below). A version above 3 is refused with "needs a newer build".
+
+```
+Header (fixed part unchanged from v2: magic, version, buildParity, tickRate, keyframeInterval, the three Finish
+        patch fields, startWallclock), then ushort blobLength + blob:
+  string mapName, string gametype, byte rosterCount × roster entry
+  v3: byte demoKind (0 Server, 1 Client), int recorderNetId (-1 = server demo), string mapHash (hex SHA-256)
+Frame stream: byte type, uint tick, float serverTime, int length, payload — per tick in this order:
+  1 Keyframe / 2 Snapshot   entity set (unchanged)
+  6 ViewAngles (v3)         byte flags (bit0 full set), ushort n × (ushort netId, ushort pitch16, ushort yaw16)
+                            full set after every keyframe, then only players whose 16-bit angles changed
+  5 State (v3)              byte channel + block bytes; channels: 1 ScoreInfo, 2 Scoreboard (no per-viewer
+                            item tally), 3 MatchState (the packet; game start at byte 1, rebased on playback),
+                            4 RadarLinks (body after the sequence). Written on change, re-emitted after every
+                            keyframe, so "latest at or before T" is the state at T and a seek needs no backward scan
+  3 Event                   raw wire packet (unchanged); v3 adds FireballBlast (28) and chat as ServerPrint (16)
+Trailer (at indexOffset): "XGDX" keyframe index, then the v2 final roster, then (v3) "XGDT" ushort sectionCount ×
+  (ushort id, uint length, bytes) — unknown ids skipped by length, a torn section dropped, a section longer than
+  64 MiB (DemoFormat.MaxSectionBytes) skipped unread, never an error:
+  1 Markers    uint n × (uint id, uint tick, byte source, byte kind, string label, int authorNetId,
+               float pre, float post)                                        — §17.3's DemoMarker record
+  2 LoopIndex  uint n × (ushort sourceNetId, sbyte channel, string sample, float volume, float attenuation,
+               float originXYZ, float start, float end)                       — §7
+  3 Assets     string mapName, string mapHash, ushort n × string model, ushort n × string sound   — §15 item 6
+```
+
+**Recorded state blocks are untrusted input** (review, 2026-12-16): the score blocks are spliced into every snapshot
+and the clock and radar blocks are sent as whole packets, so playback checks each block against its channel's exact
+structure (`DemoStateIndex.IsWellFormed`: the shared `ScoreInfoBlock`/`ScoreboardBlock`/`MatchStateWire` layouts,
+the radar graph's count × 18 bytes, a MatchState that starts with its own control byte) and drops a block that fails
+(the previous one stands). The MatchState and RadarLinks layouts are shared types (`MatchStateWire`,
+`DemoStateIndex.WriteRadarLinksHeader`) used by the live send, the client and the demo alike, so the game-start
+offset the rebase patches and the header the recording slices off are tested, not commented.
+
+**Replay match clock.** The rebased game start follows the clock offset, which slides every tick while paused or
+slowed. `ReplayMatchClockGate` decides the resends: while frozen (paused, rewinding, at the end) one every 0.4 s
+with the game start biased so the viewer's elapsed time sits mid-second (the displayed seconds stay right between
+resends, and never flicker at a boundary); while running, changes and jumps at once, slow-motion drift at most every
+0.25 s, and the 1 s heartbeat.
+
+Everything in the header and the trailer is plain container data (§16 rule 1): ids, ticks, names, hashes. The
+wire-dependent payloads (entity deltas, event packets, state blocks) stay in the frame stream. Size: view angles
+cost about 6 bytes per player per tick in which a player turns, roughly 0.4 MB per player per 10 minutes of
+constant aiming; score and clock blocks are a few hundred bytes per change.
+
 Notes:
 - **ID namespacing.** Recorded entity ids live in their original match's id space. The replay assigns *its own*
   small ids to live spectators (1..N). Offset recorded ids into a high range (mirroring `EntityNetBase`) at
@@ -267,8 +316,23 @@ The marker carries the notification packets of `(target − demo_seek_rebuild_wi
 their ages; the viewer (`ReplayPresentationReset` → `NetGame.Replay.cs`) clears transients (`ClientWorld`,
 `EffectSystem` + decals/gibs/casings/particles, beams, both sound paths, kill feed, centerprints, announcer queue,
 damage numbers), cuts the spectator camera on seek/step, then re-applies the notifications silently and
-backdated. Loops are stopped and restart from the recorded keepalives; reconstructing them on a paused frame
-waits for the v3 loop-sound index (T78, `RebuildFinished` hook).
+backdated.
+
+**Loops and chat (T78, 2026-12-16).** The loops active at the new playhead ride the same marker as its LAST rebuild
+record: one SoundBundle of loop records (ids remapped), from the v3 loop-sound index (`DemoLoopIndex`, intervals per
+(source, channel); a loop ends at its stop record, at a different sample on its key, or 0.5 s after its last
+keepalive — the viewer's own auto-stop). A v2 or crash-truncated demo has no index, and playback folds the sound
+records of `(T − 0.5 s, T]` instead, which gives the same set because a live server re-emits an active loop every
+tick. The viewer dispatches only the loop records of that bundle, so a paused frame after a seek has its loops, and
+keeps them: a loop's keepalive clock ages at `DemoPlayback.LoopKeepaliveScale` (`ClientRenderTime.LoopKeepaliveScale`,
+0 while paused or rewinding, the speed in forward play, 1 at the end of the recording) instead of wall-clock time,
+because a paused replay sends no recorded keepalives. Live play (slowmo included) keeps the real-time 0.5 s timeout.
+Recorded chat (format v3) also rides the rebuild, over its own window — `con_chattime` (30 s by default;
+`DemoPlayback.ChatRebuildSeconds`, 0 = "forever" capped at 120 s), the time a line stays on screen, not the 5 s
+notification window — re-tagged
+`NetControl.ReplayChat` (41) so the chat panel clears and rebuilds only recorded lines (`ChatPanel.ClearRecorded`,
+`AddLine(text, age, recorded)`, store in the Godot-free `ChatLineLog`); the replay session's own prints survive a
+seek.
 
 ---
 
@@ -336,7 +400,7 @@ FirstPersonView construction). Orientation blends as a quaternion slerp, never a
 |---|---|
 | `ICameraDirector` | `Name`, `IsTimePure`, `IsFirstPerson` (explicit per director: its poses sit at the followed entity's eye, so the viewmodel/reticle stay attached and that body stays hidden; FreeFly and Follow say false), `Enter(ctx, fromPose)`, `Exit()`, `Evaluate(in CameraContext) → ViewPose?` (null = no opinion, host holds), `WantsCut` (this pose is a deliberate discontinuity), `OnTimelineDiscontinuity()` (the replay timeline jumped; do not smooth or grace across it — no-op for a time-pure director). |
 | `CameraContext` | `Time` (the ENTITY render clock, `ClientNet.RemoteRenderTime` — the time remote models are drawn at and the sampler interpolates at; not NetGame's `_renderClock`, which runs about a snapshot behind it; on a replay it follows the playhead), `Dt` (real frame delta, for interactive smoothing only), `Sampler`, `World`, `FollowedId` (host-owned "who we watch"; the live spectatee on a server, the F-cycled player in a replay), `Input`. |
-| `IEntitySampler` | `GetEntities(list)` (ascending ids; kind, team, dead) and `TrySample(id, time) → EntityPose` (origin, body angles, and `ViewAngles` only when truly known — the live spectatee today, every player once format v3 records them). False = "not here now", never "gone for good". `IsTimeAddressable`: true only when any time answers correctly (a demo-frame sampler, test fakes); the live `InterpolatedEntitySampler` is false — it holds two snapshots per entity and clamps a time outside them to the nearest. |
+| `IEntitySampler` | `GetEntities(list)` (ascending ids; kind, team, dead) and `TrySample(id, time) → EntityPose` (origin, body angles, and `ViewAngles` only when truly known — the live spectatee, and since T78 every recorded player of a v3 replay: `ClientNetEntitySource.RecordedViewAngles` → `DemoPlayback.TryGetViewAngles`, blended between ticks). False = "not here now", never "gone for good". `IsTimeAddressable`: true only when any time answers correctly (a demo-frame sampler, test fakes); the live `InterpolatedEntitySampler` is false — it holds two snapshots per entity and clamps a time outside them to the nearest. |
 | `IWorldQuery` | World-only `TraceLine`/`TraceBox` (warpzone-aware: the result carries `ZonesCrossed` and the start→end portal transform), `PointContents`, and PVS: `HasPvs`, `LeafAt`, `ClusterAt`, `ClustersVisible`, `PointsPotentiallyVisible`. Without PVS (`.vmap`, unvised BSP) leaf/cluster read −1 and visibility reads true, so a room heuristic falls back to traces. |
 | `CameraDirectorCore` | The host's decisions, Godot-free: registry, active director, Cut vs Blend(seconds) transitions (blend = the outgoing pose frozen, cross-faded with smoothstep into the incoming director's live pose; a `WantsCut` cancels it), `HostFrame` (one host frame: take-over seed + cut, switch blend, release-when-idle), `ResolveDirector` (an unknown name falls back to the context default, warned once), `ApplyExternalFollow` (the live spectatee; a drop to 0 clears it), `SetPose` (external placement: re-enters the director from there; a cut), the shared `FollowedId`, `PresentingFirstPerson` / `DetachedFromEye` (the live seam's eye attachments), `NotifyTimelineDiscontinuity()` (inbound from the replay core) and a presentation-only `Cut` event — **never** wired to `ClearTransients()` (see the boundary below). |
 | `ChasePlacement` | The traced pull-back (QC `View_EventChase` box `-12 -12 -8`/`12 12 8`, StartSolid line fallback) shared with the live `ChaseCamera`; through a warpzone it lands on the far side with the view carried through the portal transform. |
@@ -589,6 +653,22 @@ packet storage as the source of truth + a typed MARKER SIDECAR** — a small tra
 
 ### Format v3 — ONE batched bump when the track resumes (do these together, not dribbled)
 
+**Status: implemented (T78, 2026-12-16)** — layout in §5 "As implemented"; all six items below, with a v2 reader
+kept. What each consumer got: the replay scoreboard and timer (the replay host sends the recorded `ScoreInfo`/
+`Scoreboard` blocks in its snapshots and the recorded `MatchState` rebased onto its own clock, so the timer freezes
+with pause; `ServerNet.Demo.cs`); view angles to the camera core, on the render clock (`DemoPlayback` keeps each
+snapshot's angles under its replay-clock stamp and `TryGetViewAngles(id, time)` blends them like the client blends
+bodies, so the aim matches the drawn body at any speed and right after a seek); loop and chat rebuild on seek (§7); `DemoKind` +
+recorder net id in the header (written `Server`/-1 until T62b records client demos); the marker trailer with
+automatic kill / flag-event / round-start / round-end / match-start markers and `demo_bookmark` (§17); the map
+hash in the header (checked at replay open: an honest console message for a missing or different map) and the
+model/sound name manifest in a trailer. Also recorded now (plan doc §1 "untapped"): public chat, plus team and
+spectator chat in server demos only (never private messages — `DemoChatPolicy`), Fireball blasts, and the
+Onslaught radar graph. Deliberately not recorded: `OnslaughtRadar` (one player's spawn-picker prompt), `ModFrame`
+(mod offers are code provisioning, §16's later bump), and the per-recipient waypoint / items-time / gametype-status
+blocks (a later pass can record their unfiltered sets). Not yet consumed: per-player HUD stats for first-person
+follow (health/armor/ammo of the followed player beyond what the entity state carries).
+
 Each pending gap below needs a format addition; each bump orphans older demos, so they land as a single
 version:
 
@@ -746,6 +826,17 @@ before encoding. A bookmark is the same record with `source = User` instead of `
 the menu preview, and the seek machinery get written once. It also inherits §15's **v3 boundary rule**: a marker
 is a tick, a source, a short label, and a net id, with no wire-format or registry dependency, so the menu can
 list and preview a demo's bookmarks without game code and without a `buildParity` match.
+
+**Status (T78, 2026-12-16).** Landed with format v3: the `DemoMarker` record and the marker trailer (one record type
+with `source` and a `kind` byte — UserBookmark, Kill, FlagEvent, RoundStart, RoundEnd, MatchStart); automatic
+markers from typed notifications (`DemoMarkerClassifier`: `INFO_DEATH_MURDER_*`, `INFO_CTF_CAPTURE/PICKUP/LOST/
+FLAGRETURN*`, `INFO_ROUND_*`) and from round/warmup edges; `demo_bookmark [label]` on the recording server (the
+author's net id, `demo_bookmark_min_interval` debounce per author, `sv_demo_bookmark 0` refuses requests from
+clients, `demo_bookmark_notify`); `demo_markers [all]` and `demo_bookmark_next/_prev [all]` in a replay (seek to
+`mark − demo_bookmark_pre`, `DemoMarkerNavigation`); all five §17.4 cvars. Not yet: the F11 default bind and the
+KeyBindings entry, the client-demo half (T62b), marks taken during playback (they need the `.xgb` sidecar, §17.3 —
+the command says so instead of pretending), the timeline drawing and the list panel (T63), `--capture-bookmark`
+(T65).
 
 ### 17.1 Taking one during a match
 
@@ -1177,7 +1268,9 @@ stream id (format v3, T78).
   Without those, every relay viewer sees the torn entity sets and mis-keyed loop sounds that replay has today.
   Per-viewer DVR also needs T76's `IReplayTimeline`, `ClearTransients` and Teleported fixes.
 - **T78 (format v3)** supplies the score blocks and per-player view angles, which the relay HUD and first-person
-  follow need. Until then a relay shows entities and events but no scoreboard, timer or followed-player HUD.
+  follow need. Landed 2026-12-16: `IDemoSink` gained `RecordViewAngles`, `RecordState` (score info, scoreboard,
+  match clock, radar links), `AddMarker` and `Kind` (default no-ops, so a fan-out sink compiles before it forwards
+  them), and the playback side is `IReplayStateSource`; a relay buffer should implement the same two seams.
 - **Untapped messages.** The `IDemoSink` tap today records only the per-tick entity set
   (`ServerNet.BroadcastSnapshots` → `RecordTick`), the unfiltered effect bundle (`FlushEffects`), broadcast
   sound bundles (`FlushSounds`), and broadcast notifications (`FlushNotifications`, NOTIF_ALL/ALL_EXCEPT only).
@@ -1186,18 +1279,18 @@ stream id (format v3, T78).
 
   | Message | Where | Relay needs it? |
   |---|---|---|
-  | `MatchState` (match clock, warmup, overtime) | `SendMatchState` | **Yes**: timer panel (T78) |
-  | `ScoreboardBlock` / `ScoreInfoBlock` (in-snapshot) | `BroadcastSnapshots` | **Yes**: scoreboard (T78 score blocks) |
+  | `MatchState` (match clock, warmup, overtime) | `SendMatchState` | **Yes**: timer panel — **tapped (T78 State)** |
+  | `ScoreboardBlock` / `ScoreInfoBlock` (in-snapshot) | `BroadcastSnapshots` | **Yes**: scoreboard — **tapped (T78 State)** |
   | `GametypeStatusBlock` (in-snapshot, per-peer) | `BroadcastSnapshots` | **Yes**: mode HUD (T78) |
   | Owner block: stats, inventory, accuracy, view location, weapon rings, pressed keys | `WriteOwnerBlock` | **Yes** for first-person follow (T78 view angles + per-player stats) |
   | `MoveVarsBlock` (in-snapshot) | `BroadcastSnapshots` | No (spectators do not predict) |
-  | `ServerPrint` (chat, `bprint`, vote/ban notices) | `BroadcastPrint`, `SendChatToPlayer` | **Yes**: the chat path (§18.7) taps it separately |
-  | `FireballBlast` (reliable BFG sphere) | `FlushFireballBlasts`, `SendActiveFireballBlasts` | **Yes**: visual |
+  | `ServerPrint` (chat, `bprint`, vote/ban notices) | `BroadcastPrint`, `SendChatToPlayer` | **Yes**: the chat path (§18.7) taps it separately — **player chat tapped (T78, `Commands.ChatRecorded`)**; `bprint` notices are not |
+  | `FireballBlast` (reliable BFG sphere) | `FlushFireballBlasts`, `SendActiveFireballBlasts` | **Yes**: visual — **tapped (T78 event)** |
   | `EventBundle` attached-damage hits (per-peer, visibility-filtered) | `SendAttachedDamage` | **Yes**: visual |
   | `SoundBundle` to one player (`SendSoundToPlayer`) | targeted | No (personal) |
   | Targeted notifications (NOTIF_ONE, team) | `FlushNotifications` | No (personal), except team-wide ones a caster may want |
   | `Waypoints` (per-peer, team-filtered) | `SendWaypoints` | **Yes**: objective sprites (spectator rule set) |
-  | `RadarLinks` (Onslaught) | `SendRadarLinks` | Yes, for Onslaught |
+  | `RadarLinks` (Onslaught) | `SendRadarLinks` | Yes, for Onslaught — **tapped (T78 State)** |
   | `ItemsTime` | `SendItemsTime` | **Yes**: spectators get item timers |
   | `MapVote` | `SendMapVote` | Yes: intermission ballot (view-only) |
   | `ClientInit` constants | `SendClientInit` | **Yes**: once per stream (hook/arc origins, fog, serverflags) |

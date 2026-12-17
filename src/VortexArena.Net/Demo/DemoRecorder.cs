@@ -21,6 +21,25 @@ public interface IDemoSink
     /// including its leading NetControl byte. <paramref name="reliable"/> mirrors the channel it went out on
     /// so playback re-broadcasts it identically.</summary>
     void RecordEventPacket(ReadOnlySpan<byte> packet, bool reliable);
+
+    // [T78] Format v3 taps. Default no-ops so a sink that only forwards entities and events (a relay fan-out, a test
+    // double) keeps compiling; DemoRecorder implements all of them.
+
+    /// <summary>[T78] What this sink records: an omniscient server demo, or one viewer's stream. The chat privacy
+    /// rule (<see cref="DemoChatPolicy"/>) keys on it.</summary>
+    DemoKind Kind => DemoKind.Server;
+
+    /// <summary>[T78] Every player's true view angles this tick (call right after <see cref="RecordTick"/>).</summary>
+    void RecordViewAngles(IReadOnlyList<DemoViewAngle> angles) { }
+
+    /// <summary>[T78] The current value of one sticky state block. Cheap to call every tick: the recorder writes it
+    /// only when it differs from the last one it wrote (and re-emits it after every keyframe on its own).</summary>
+    void RecordState(DemoStateChannel channel, ReadOnlySpan<byte> block) { }
+
+    /// <summary>[T78] Drop a timeline marker at the last recorded tick (spec §15 marker sidecar, §17 bookmarks).
+    /// Returns the marker, or null when it was refused (not recording, or a user bookmark inside
+    /// <paramref name="minIntervalSeconds"/> of the same author's previous one — spec §17.1 debounce).</summary>
+    DemoMarker? AddMarker(DemoMarkerKind kind, string label, int authorNetId, double minIntervalSeconds = 0) => null;
 }
 
 /// <summary>
@@ -56,6 +75,20 @@ public sealed class DemoRecorder : IDemoSink, IDisposable
     private uint _lastTick;
     private bool _stopped;
 
+    // [T78] v3 state. Sticky blocks: the last bytes written per channel (re-emitted after each keyframe so a seek
+    // rebuilds them from the keyframe forward). View angles: the last quantized pair written per player, and
+    // whether the next RecordViewAngles must write the full set (true right after a keyframe).
+    private readonly Dictionary<DemoStateChannel, byte[]> _states = new();
+    private readonly Dictionary<int, (ushort Pitch, ushort Yaw)> _viewAngles = new();
+    private readonly List<DemoViewAngle> _angleScratch = new();
+    private bool _fullAnglesPending = true;
+    private readonly DemoLoopIndex _loops = new();
+    private readonly List<SoundWire> _soundScratch = new();
+    private readonly HashSet<string> _models = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _sounds = new(StringComparer.Ordinal);
+    private readonly Dictionary<int, float> _lastBookmark = new();
+    private uint _nextMarkerId = 1;
+
     /// <summary>Where this demo is being written (diagnostics/console feedback); "" for a bare stream.</summary>
     public string Path { get; }
 
@@ -64,6 +97,19 @@ public sealed class DemoRecorder : IDemoSink, IDisposable
 
     /// <summary>Frames written so far.</summary>
     public uint FrameCount => _writer.FrameCount;
+
+    /// <inheritdoc />
+    public DemoKind Kind => _header.Kind;
+
+    /// <summary>[T78] Markers taken so far (a copy, for the console's feedback).</summary>
+    public int MarkerCount
+    {
+        get
+        {
+            lock (_sync)
+                return _writer.Trailer.Markers.Count;
+        }
+    }
 
     /// <summary>Seconds of match time captured so far.</summary>
     public float DurationSeconds => _writer.DurationSeconds;
@@ -132,15 +178,32 @@ public sealed class DemoRecorder : IDemoSink, IDisposable
         {
             _writer.WriteKeyframe(tick, serverTime, entities);
             _lastKeyframeTime = serverTime;
+            // [T78] Make the keyframe a complete seek anchor for the v3 state too: every sticky block right behind
+            // it, and the next view-angle frame a full set. Playback then rebuilds them from the keyframe forward.
+            foreach (KeyValuePair<DemoStateChannel, byte[]> kv in _states)
+                _writer.WriteState(tick, serverTime, kv.Key, kv.Value);
+            _fullAnglesPending = true;
         }
         else
         {
             _writer.WriteSnapshotDelta(tick, serverTime, entities, _previous);
         }
 
+        // [T78] Asset manifest (names only): look at an entity's model only when it is new or its model string is
+        // not the same instance as last tick's — an int lookup per entity instead of hashing every model string of
+        // every entity at the tick rate for the whole recording. Different text is always a different reference, so
+        // nothing is missed; the same text in a new instance just costs one redundant Add.
+        foreach (KeyValuePair<int, NetEntityState> kv in entities)
+        {
+            string? model = kv.Value.Model;
+            if (!string.IsNullOrEmpty(model)
+                && (!_previous.TryGetValue(kv.Key, out NetEntityState before) || !ReferenceEquals(before.Model, model)))
+                _models.Add(model);
+        }
         _previous.Clear();
         foreach (KeyValuePair<int, NetEntityState> kv in entities)
             _previous[kv.Key] = kv.Value;
+        _loops.Expire(serverTime);
 
         _hasFrame = true;
         _lastServerTime = serverTime;
@@ -158,6 +221,81 @@ public sealed class DemoRecorder : IDemoSink, IDisposable
             if (_stopped || !_hasFrame || packet.IsEmpty)
                 return;
             _writer.WriteEventPacket(_lastTick, _lastServerTime, packet, reliable);
+
+            // [T78] The loop-sound index and the sound half of the asset manifest read the typed sound records.
+            _soundScratch.Clear();
+            if (DemoEventIndex.ReadSounds(packet, _soundScratch))
+                foreach (SoundWire s in _soundScratch)
+                {
+                    _loops.Observe(_lastServerTime, s);
+                    if (!s.Stop && !string.IsNullOrEmpty(s.Sample))
+                        _sounds.Add(s.Sample);
+                }
+        }
+    }
+
+    /// <inheritdoc />
+    public void RecordViewAngles(IReadOnlyList<DemoViewAngle> angles)
+    {
+        lock (_sync)
+        {
+            if (_stopped || !_hasFrame)
+                return;
+            bool full = _fullAnglesPending;
+            _angleScratch.Clear();
+            for (int i = 0; i < angles.Count; i++)
+            {
+                DemoViewAngle a = angles[i];
+                var q = (DemoFormat.QuantizeAngle(a.Angles.X), DemoFormat.QuantizeAngle(a.Angles.Y));
+                if (!full && _viewAngles.TryGetValue(a.NetId, out var last) && last == q)
+                    continue; // unchanged at wire precision: costs nothing
+                _angleScratch.Add(a);
+            }
+            if (full)
+                _viewAngles.Clear();
+            foreach (DemoViewAngle a in _angleScratch)
+                _viewAngles[a.NetId] = (DemoFormat.QuantizeAngle(a.Angles.X), DemoFormat.QuantizeAngle(a.Angles.Y));
+            if (full || _angleScratch.Count > 0)
+                _writer.WriteViewAngles(_lastTick, _lastServerTime, _angleScratch, full);
+            _fullAnglesPending = false;
+        }
+    }
+
+    /// <inheritdoc />
+    public void RecordState(DemoStateChannel channel, ReadOnlySpan<byte> block)
+    {
+        lock (_sync)
+        {
+            if (_stopped || !_hasFrame)
+                return;
+            if (_states.TryGetValue(channel, out byte[]? last) && block.SequenceEqual(last))
+                return;
+            byte[] copy = block.ToArray();
+            _states[channel] = copy;
+            _writer.WriteState(_lastTick, _lastServerTime, channel, copy);
+        }
+    }
+
+    /// <inheritdoc />
+    public DemoMarker? AddMarker(DemoMarkerKind kind, string label, int authorNetId, double minIntervalSeconds = 0)
+    {
+        lock (_sync)
+        {
+            if (_stopped)
+                return null;
+            DemoMarkerSource source = kind == DemoMarkerKind.UserBookmark ? DemoMarkerSource.User : DemoMarkerSource.Auto;
+            if (source == DemoMarkerSource.User)
+            {
+                // Spec §17.1: a held or mashed key is one bookmark, per author.
+                if (_lastBookmark.TryGetValue(authorNetId, out float at) && minIntervalSeconds > 0
+                    && _lastServerTime - at < minIntervalSeconds)
+                    return null;
+                _lastBookmark[authorNetId] = _lastServerTime;
+            }
+            var marker = new DemoMarker(_nextMarkerId++, _lastTick, source, kind, label ?? "",
+                source == DemoMarkerSource.User ? authorNetId : -1);
+            _writer.Trailer.Markers.Add(marker);
+            return marker;
         }
     }
 
@@ -170,9 +308,24 @@ public sealed class DemoRecorder : IDemoSink, IDisposable
             if (_stopped)
                 return;
             _stopped = true;
+            // [T78] Close the open loops and hand the trailer its index and manifest before Finish writes it.
+            _loops.Close();
+            _writer.Trailer.Loops.AddRange(_loops.Intervals);
+            DemoAssetManifest assets = _writer.Trailer.Assets;
+            assets.MapName = _header.MapName;
+            assets.MapHash = _header.MapHash;
+            assets.Models.AddRange(Sorted(_models));
+            assets.Sounds.AddRange(Sorted(_sounds));
             _writer.Dispose();
         }
     }
 
     public void Dispose() => Stop();
+
+    private static List<string> Sorted(HashSet<string> set)
+    {
+        var list = new List<string>(set);
+        list.Sort(StringComparer.Ordinal);
+        return list;
+    }
 }

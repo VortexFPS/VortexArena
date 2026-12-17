@@ -41,8 +41,7 @@ public sealed partial class NetGame : Node3D
     // consults (demo_bind), and the viewer-side discontinuity applier (dedupes markers by generation).
     private readonly ReplayTriggerSchedule _replayTriggers = new();
     private readonly List<string> _replayTriggerFire = new();
-    private double _replayTriggerPrev;
-    private int _replayTriggerGeneration;
+    private ReplayTriggerDriver? _replayTriggerDriver;
     private readonly ReplayKeyLayer _replayKeys =
         new(name => VortexArena.Game.Console.BindInput.TranslateEngineKey(name));
     private readonly ReplayPresentationReset _replayPresentation = new();
@@ -100,7 +99,7 @@ public sealed partial class NetGame : Node3D
         {
             _demoPlayback.RebuildWindowSeconds = SeekRebuildWindow();
             _demoPlayback.Advance(dt);
-            RunReplayTriggers(_demoPlayback);
+            RunReplayTriggers();
         }
     }
 
@@ -121,15 +120,14 @@ public sealed partial class NetGame : Node3D
     /// console after the schedule update, so a command that seeks (a loop: <c>demo_at 30 "demo_seek 10"</c>) is seen
     /// as a jump on the next frame instead of re-entering the schedule mid-walk.
     /// </summary>
-    private void RunReplayTriggers(IReplayTimeline timeline)
+    private void RunReplayTriggers()
     {
-        double now = timeline.Time;
-        int generation = timeline.DiscontinuityGeneration;
-        bool jumped = generation != _replayTriggerGeneration;
-        _replayTriggerGeneration = generation;
+        if (_replayTriggerDriver is null)
+            return;
         _replayTriggerFire.Clear();
-        _replayTriggers.Update(_replayTriggerPrev, now, jumped, _replayTriggerFire);
-        _replayTriggerPrev = now;
+        // The driver measures a jump from its TARGET, not from the already-advanced playhead (a trigger at the
+        // seek target fires on this frame) — see ReplayTriggerDriver.
+        _replayTriggerDriver.Poll(_replayTriggerFire);
         for (int i = 0; i < _replayTriggerFire.Count; i++)
             RunCommand?.Invoke(_replayTriggerFire[i]);
     }
@@ -245,8 +243,7 @@ public sealed partial class NetGame : Node3D
                     playback.Log = msg => GD.Print(msg);
                     playback.RebuildWindowSeconds = SeekRebuildWindow();
                     _demoPlayback = playback;
-                    _replayTriggerPrev = 0;
-                    _replayTriggerGeneration = playback.DiscontinuityGeneration;
+                    _replayTriggerDriver = new ReplayTriggerDriver(_replayTriggers, playback);
                     _server.ReplaySource = playback;
                     GD.Print($"[NetGame] replaying demo '{_replayDemoPath}' "
                              + $"(map '{playback.Header.MapName}', {playback.DurationSeconds:0.0}s, "

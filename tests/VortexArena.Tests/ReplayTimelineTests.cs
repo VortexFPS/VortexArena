@@ -836,21 +836,19 @@ public class ReplayTimelineTests
     [Fact]
     public void Triggers_Follow_The_Playhead_Clock_Of_A_Real_Playback()
     {
-        // The NetGame.RunReplayTriggers loop, against a real DemoPlayback: pause/slow-motion/seek/rewind.
+        // The NetGame.RunReplayTriggers loop, against a real DemoPlayback, in the game's order: a console command
+        // (seek/speed) lands BETWEEN frames, then every frame is Advance(dt) followed by the driver poll — never a
+        // zero-length frame that would consume a jump with the playhead still on the target.
         using MemoryStream ms = Record(720);
         using var pb = new DemoPlayback(ms, leaveOpen: true);
         var s = new ReplayTriggerSchedule();
         s.Add(2.0, "hit");
-        double prev = pb.Time;
-        int gen = pb.DiscontinuityGeneration;
+        using var driver = new ReplayTriggerDriver(s, pb);
         var fired = new List<string>();
         void Frame(double dt)
         {
             pb.Advance(dt);
-            bool jumped = pb.DiscontinuityGeneration != gen;
-            gen = pb.DiscontinuityGeneration;
-            s.Update(prev, pb.Time, jumped, fired);
-            prev = pb.Time;
+            driver.Poll(fired);
         }
 
         pb.Speed = 0.5f;
@@ -863,7 +861,7 @@ public class ReplayTimelineTests
         for (int i = 0; i < 60; i++) Frame(1.0 / 60);
         Assert.Equal(new[] { "hit" }, fired);
 
-        pb.Seek(1.0); Frame(0);                          // back before it: re-armed
+        pb.Seek(1.0);                                    // back before it: re-armed
         pb.Speed = 1f;
         for (int i = 0; i < 120; i++) Frame(1.0 / 60);
         Assert.Equal(2, fired.Count);
@@ -874,6 +872,100 @@ public class ReplayTimelineTests
         pb.SetSpeed(1f);
         for (int i = 0; i < 120; i++) Frame(1.0 / 60);
         Assert.Equal(3, fired.Count);                    // and forward again fires once more
+    }
+
+    [Theory]
+    [InlineData(0.0)]   // HOME (demo_seek 0) with demo_at 0
+    [InlineData(1.0)]   // a trigger exactly on the seek target
+    [InlineData(1.01)]  // a trigger inside the first frame of play after the target
+    public void Trigger_At_Or_Just_After_The_Seek_Target_Fires_Again_On_The_First_Real_Frame(double at)
+    {
+        // Reviewer repro: seek, then Advance(1/60) — the poll first sees the jump with the playhead already past
+        // the target. Measuring from the playhead left a trigger in [target, target + dt] disarmed forever.
+        using MemoryStream ms = Record(720);
+        using var pb = new DemoPlayback(ms, leaveOpen: true);
+        var s = new ReplayTriggerSchedule();
+        s.Add(at, "t");
+        using var driver = new ReplayTriggerDriver(s, pb);
+        var fired = new List<string>();
+
+        for (int i = 0; i < 150; i++) { pb.Advance(1.0 / 60); driver.Poll(fired); }   // to 2.5 s
+        Assert.Single(fired);
+
+        pb.Seek(Math.Floor(at));
+        pb.Advance(1.0 / 60);
+        driver.Poll(fired);
+        Assert.Equal(2, fired.Count);                       // fired on the jump frame itself…
+        for (int i = 0; i < 60; i++) { pb.Advance(1.0 / 60); driver.Poll(fired); }
+        Assert.Equal(2, fired.Count);                       // …and exactly once
+    }
+
+    [Fact]
+    public void Scripted_Loop_Fires_Its_Start_Trigger_On_Every_Pass()
+    {
+        // demo_at 1 "echo start"; demo_at 3 "demo_seek 1" — the loop the feature exists for. Commands run after the
+        // poll, exactly as NetGame.RunReplayTriggers does; the seek is seen by the next frame's poll.
+        using MemoryStream ms = Record(720);
+        using var pb = new DemoPlayback(ms, leaveOpen: true);
+        var s = new ReplayTriggerSchedule();
+        s.Add(1, "echo start");
+        s.Add(3, "demo_seek 1");
+        using var driver = new ReplayTriggerDriver(s, pb);
+        var fire = new List<string>();
+        int starts = 0, loops = 0;
+        for (int frame = 0; frame < 60 * 10; frame++)    // 10 s: the first pass is 3 s, every later pass 2 s
+        {
+            pb.Advance(1.0 / 60);
+            fire.Clear();
+            driver.Poll(fire);
+            foreach (string c in fire)
+            {
+                if (c == "echo start") starts++;
+                else { loops++; pb.Seek(1); }
+            }
+        }
+        Assert.Equal(4, loops);    // seeks at about 3, 5, 7, 9 s of host time
+        Assert.Equal(5, starts);   // the start fired on the first pass and on the frame after every loop
+    }
+
+    [Fact]
+    public void Seek_While_Paused_Fires_The_Target_Trigger_On_Resume_Only()
+    {
+        using MemoryStream ms = Record(720);
+        using var pb = new DemoPlayback(ms, leaveOpen: true);
+        var s = new ReplayTriggerSchedule();
+        s.Add(1, "t");
+        using var driver = new ReplayTriggerDriver(s, pb);
+        var fired = new List<string>();
+        for (int i = 0; i < 120; i++) { pb.Advance(1.0 / 60); driver.Poll(fired); }
+        Assert.Single(fired);
+
+        pb.Paused = true;
+        pb.Seek(1);
+        for (int i = 0; i < 30; i++) { pb.Advance(1.0 / 60); driver.Poll(fired); }
+        Assert.Single(fired);                           // paused on it: nothing yet
+        pb.Paused = false;
+        pb.Advance(1.0 / 60); driver.Poll(fired);
+        Assert.Equal(2, fired.Count);                   // first played frame fires it
+    }
+
+    [Fact]
+    public void Several_Jumps_In_One_Frame_Rearm_From_The_Lowest_And_Resume_From_The_Last()
+    {
+        var s = new ReplayTriggerSchedule();
+        s.Add(10, "a");
+        s.Add(20, "b");
+        Assert.Equal(new[] { "a", "b" }, Run(s, 0, 25));
+        var fire = new List<string>();
+        // seek 10, then seek 20, then one frame of play: "b" (on the last target) fires; "a" is re-armed but behind.
+        s.UpdateAfterJump(rearmFrom: 10, resumeFrom: 20, now: 20.016, fire);
+        Assert.Equal(new[] { "b" }, fire);
+        Assert.True(s.List().Single(x => x.Command == "a").Armed);
+        // A jump followed by backward motion (rewind started): re-arm from where it ended, fire nothing.
+        fire.Clear();
+        s.UpdateAfterJump(rearmFrom: 15, resumeFrom: 15, now: 14.9, fire);
+        Assert.Empty(fire);
+        Assert.True(s.List().All(x => x.Armed));
     }
 
     // ---------------------------------------------------------------------------------------------

@@ -98,4 +98,16 @@ public static class ReplayDiscontinuityPolicy
     /// Not at the start of a rewind: the playhead is still moving and anything rebuilt would be wrong a frame later.</summary>
     public static bool RebuildsPresentation(ReplayDiscontinuityKind kind) => kind is ReplayDiscontinuityKind.Seek
         or ReplayDiscontinuityKind.Step or ReplayDiscontinuityKind.RewindSettle;
+
+    /// <summary>
+    /// Whether a client acts on a received discontinuity marker at all. A marker wipes the viewer's particles,
+    /// decals, sounds, kill feed and centerprints and may carry up to <see cref="ReplayDiscontinuityWire.MaxRecordBytes"/>
+    /// of backdated notifications, so accepting it from any server would hand every live-play server a way to blank
+    /// a player's HUD every tick. It is accepted only when this process is hosting the replay it is watching
+    /// (<paramref name="hostsReplay"/>), or when the server has announced a replay/relay session
+    /// (<paramref name="serverAnnouncedReplay"/>). Nothing announces one yet: the relay DVR (T80) adds that
+    /// handshake flag, and with it remote viewers start honouring markers. Until then a remote client drops them.
+    /// </summary>
+    public static bool ViewerAcceptsMarkers(bool hostsReplay, bool serverAnnouncedReplay)
+        => hostsReplay || serverAnnouncedReplay;
 }

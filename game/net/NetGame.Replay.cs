@@ -141,8 +141,10 @@ public sealed partial class NetGame : Node3D
     /// it into the recorded event stream and every viewer receives it like any other reliable event — rather than
     /// the host poking the in-process ClientWorld directly. The listen-server viewer of a local replay is in-process
     /// today, but a relay viewer (T80) is not, and the same code path must serve both; the marker's generation
-    /// number lets a viewer drop a duplicate. Subscribed for every session, not only replay hosts: a remote viewer
-    /// does not know it is watching a replay.
+    /// number lets a viewer drop a duplicate. Subscribed for every session, but ClientNet only lets a marker through
+    /// when this process hosts the replay (ReplayDiscontinuityPolicy.ViewerAcceptsMarkers): otherwise any live-play
+    /// server could blank a player's effects and HUD every tick. The relay DVR (T80) adds the server-announced
+    /// replay flag that opens the gate for remote viewers.
     /// </summary>
     private void OnReplayDiscontinuity(ReplayDiscontinuityMarker marker)
     {

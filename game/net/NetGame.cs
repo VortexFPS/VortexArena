@@ -2948,7 +2948,10 @@ public sealed partial class NetGame : Node3D
         if (_client is not null)
             _client.NotificationReceived += OnNotificationReceived;
         if (_client is not null)
+        {
             _client.ReplayDiscontinuityReceived += OnReplayDiscontinuity; // [T76] seek → clear/cut/rebuild (NetGame.Replay.cs)
+            _client.HostsReplay = () => IsReplay;                         // [T76] markers only from our own replay
+        }
 
         // Minigames (QC cl_minigames.qc): the client-side coordinator drives the minigame board overlay + the
         // in-game menu off the S2C session snapshot and forwards board clicks / menu actions back as

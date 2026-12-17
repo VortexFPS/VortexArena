@@ -580,6 +580,14 @@ public class ReplayTimelineTests
             Assert.True(ReplayDiscontinuityPolicy.ClearsTransients(kind), $"{kind} must clear transients");
     }
 
+    [Theory]
+    [InlineData(false, false, false)]   // a live-play server: markers are dropped, the HUD cannot be blanked remotely
+    [InlineData(true, false, true)]     // this process hosts the replay it is watching
+    [InlineData(false, true, true)]     // a server that announced a replay/relay session (T80)
+    [InlineData(true, true, true)]
+    public void Only_A_Replay_Viewer_Acts_On_Markers(bool hostsReplay, bool announced, bool accepts)
+        => Assert.Equal(accepts, ReplayDiscontinuityPolicy.ViewerAcceptsMarkers(hostsReplay, announced));
+
     [Fact]
     public void Duplicate_Or_Old_Markers_Are_Ignored()
     {

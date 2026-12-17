@@ -312,6 +312,12 @@ public sealed class ClientNet : IDisposable
     /// feeds the marker's rebuild packets back through <see cref="ApplyReplayRebuildPacket"/>.</summary>
     public event Action<VortexArena.Net.Replay.ReplayDiscontinuityMarker>? ReplayDiscontinuityReceived;
 
+    /// <summary>[T76] Whether this client is watching a replay its own process hosts. Markers are dropped unread
+    /// otherwise (<see cref="VortexArena.Net.Replay.ReplayDiscontinuityPolicy.ViewerAcceptsMarkers"/>): a live-play
+    /// server must not be able to wipe this client's effects and HUD. Evaluated per marker because the replay can
+    /// fail to open after the client exists.</summary>
+    public Func<bool>? HostsReplay { get; set; }
+
     // ≥ 0 while a replay rebuild packet is being dispatched: the age stamped on the notifications it raises.
     private float _rebuildAge = -1f;
 
@@ -810,7 +816,10 @@ public sealed class ClientNet : IDisposable
                 break;
             case NetControl.ReliableBundle: HandleReliableBundle(ref r); break;
             case NetControl.ReplayDiscontinuity:
-                if (Accepted && VortexArena.Net.Replay.ReplayDiscontinuityWire.Decode(data) is { } marker)
+                if (Accepted
+                    && VortexArena.Net.Replay.ReplayDiscontinuityPolicy.ViewerAcceptsMarkers(HostsReplay?.Invoke() == true,
+                        serverAnnouncedReplay: false) // T80: the relay's handshake flag goes here
+                    && VortexArena.Net.Replay.ReplayDiscontinuityWire.Decode(data) is { } marker)
                     ReplayDiscontinuityReceived?.Invoke(marker);
                 break;
             case NetControl.ServerPrint: HandleServerPrint(ref r); break;

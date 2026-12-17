@@ -16,7 +16,7 @@ namespace VortexArena.Decor;
 /// </summary>
 public static class DecorCacheCodec
 {
-    public const int FormatVersion = 5; // Reinterpret collapsed patches and regenerate composed elevations and curved trim.
+    public const int FormatVersion = 10; // Bark UVs, carved facade profiles and service assemblies.
 
     private static readonly byte[] Magic = "VDEC1"u8.ToArray();
     private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
@@ -386,6 +386,10 @@ public static class DecorCacheCodec
         WriteFloat(w, s.Finish.Pitch);
         WriteFloat(w, s.Finish.Detail);
         w.Write((byte)s.Finish.Material);
+        WriteString(w, s.Finish.Palette ?? string.Empty);
+        WriteVec3(w, s.Finish.Levels);
+        WriteFloat(w, s.Finish.Wear);
+        w.Write(s.Finish.PipeAxis);
 
         w.Write(s.MaskRes);
         int maskLen = s.BlendMaskRgba?.Length ?? 0;
@@ -443,7 +447,9 @@ public static class DecorCacheCodec
         if (p.IsPinned) flags |= 1 << 2;
         if (p.IsUserSwapped) flags |= 1 << 3;
         if (p.EmitsLight) flags |= 1 << 4;
+        if (p.PortalReveal.Z > 0) flags |= 1 << 5;
         w.Write(flags);
+        if (p.PortalReveal.Z > 0) WriteVec3(w, p.PortalReveal);
 
         WriteVec3(w, p.LightPos);
         WriteVec3(w, p.LightColor);
@@ -595,6 +601,11 @@ public static class DecorCacheCodec
         DecorColorGrade effGrade = ReadGrade(r);
         if (!TryReadString(r, out var profile) || !TryReadString(r, out var texture)) return false;
         var finish = new DecorFinish(profile, texture, ReadVec3(r), ReadFloat(r), ReadFloat(r), (DecorMaterialSet)r.ReadByte());
+        if (!TryReadString(r, out var palette)) return false;
+        finish = finish with { Palette = palette, Levels = ReadVec3(r), Wear = ReadFloat(r), PipeAxis = r.ReadByte() };
+        if (finish.PipeAxis > 3) return false;
+        if (!(finish.Wear >= 0 && finish.Wear <= 1)) return false;
+        if (!float.IsFinite(finish.Levels.LengthSquared())) return false;
         if (!Enum.IsDefined(finish.Material)) throw new InvalidDataException("Unknown decoration material set.");
         int maskRes = r.ReadInt32();
         int maskLen = r.ReadInt32();
@@ -704,6 +715,13 @@ public static class DecorCacheCodec
         Vector3 boundsMin = ReadVec3(r);
         Vector3 boundsMax = ReadVec3(r);
         byte flags = r.ReadByte();
+        Vector3 reveal = default;
+        if ((flags & (1 << 5)) != 0)
+        {
+            reveal = ReadVec3(r);
+            if (targetClass != DecorTargetClass.Doorway || !(reveal.X is >= 32 and <= 160 &&
+                reveal.Y is > 0 and <= 256 && reveal.Z is >= 8 and <= 20)) return false;
+        }
         Vector3 lightPos = ReadVec3(r);
         Vector3 lightColor = ReadVec3(r);
         float lightIntensity = ReadFloat(r);
@@ -737,6 +755,7 @@ public static class DecorCacheCodec
             LightColor = lightColor,
             LightIntensity = lightIntensity,
             LightRadius = lightRadius,
+            PortalReveal = reveal,
             PlainReason = plainReason,
         };
         return true;

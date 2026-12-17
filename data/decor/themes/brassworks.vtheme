@@ -337,8 +337,8 @@ theme "brassworks" {
     greenery_bias 0.1
     light_warmth 0.7
     brightness 1.04
-    sun_color 1.14 0.88 0.54
-    sun_direction 0.6 -0.26 0.76
+    sun_color 1.02 1.1 1.23
+    sun_direction 0.49 -0.39 0.78
     ambient_color 0.28 0.231 0.183
     fog_color 0.14 0.1 0.06
     fog_density 0.00045
@@ -659,7 +659,7 @@ theme "brassworks" {
       dial_sensitivity 0.85
       soft false
       emits_light true
-      light_color 1.22 0.86 0.44
+      light_color 1.18 0.86 0.58
       light_intensity 1.45
       light_radius 310
       reason "Filigree Victorian gaslight lanterns bathe brass bays in golden warmth."
@@ -766,6 +766,26 @@ theme "brassworks" {
       soft false
       emits_light false
       reason "Brass-cornered timber crate stages parts out of player traffic."
+    }
+    rule "brassworks_scatter" {
+      kind Prop
+      target FloorMargin
+      profile "workshop_spill"
+      material_role Detail
+      secondary_role Floor
+      relief_depth 7
+      width 95
+      height 7
+      spacing 208
+      min_span 80
+      max_span 0
+      min_height 0
+      density_weight 0.86
+      dial Clutter
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Dropped fasteners, washers and grit collect outside the traffic lanes."
     }
   }
 }

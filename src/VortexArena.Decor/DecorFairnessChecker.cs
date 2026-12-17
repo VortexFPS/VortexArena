@@ -181,6 +181,8 @@ public static class DecorFairnessChecker
     private static readonly HashSet<string> LiftableHangingProps = new(StringComparer.OrdinalIgnoreCase)
     {
         "hanging_vines",
+        "alien_tendrils",
+        "spider_web",
         "wall_banner",
         "ceiling_pendant",
     };
@@ -428,9 +430,13 @@ public static class DecorFairnessChecker
                     {
                         float neededLift = headZ - piece.BoundsMin.Z;
                         float ceilLimit = room is not null ? room.CeilingZ - 2f : piece.BoundsMax.Z + neededLift;
+                        // A wall-rooted curtain cannot be translated to the ceiling of
+                        // a multilevel room. Shorten it from the tip or omit it entirely.
+                        bool rooted = DecorKitGeometry.IsOrganicProp(piece.ProfileOrModuleId);
+                        if (rooted) ceilLimit = piece.BoundsMax.Z;
                         float availHeadroom = ceilLimit - piece.BoundsMax.Z;
 
-                        if (availHeadroom >= neededLift - 0.5f)
+                        if (!rooted && availHeadroom >= neededLift - 0.5f)
                         {
                             TranslatePieceZ(piece, neededLift);
                             findings.Add(new DecorFairnessFinding(
@@ -1088,10 +1094,35 @@ public static class DecorFairnessChecker
             mesh.Normals[i] = DecorKitGeometry.SafeNormalize(new Vector3(n.X, n.Y, n.Z * invScaleZ), n);
         }
 
+        bool rooted = DecorKitGeometry.IsOrganicProp(piece.ProfileOrModuleId);
+        if (rooted)
+        {
+            // A smooth leaf normal can cross the tangent plane when a folded
+            // blade is compressed in Z. Split only the affected triangle so
+            // correcting its shading leaves its neighbours' shared normals intact.
+            for (int i = 0; i < mesh.Indices.Count; i += 3)
+            {
+                int a = mesh.Indices[i], b = mesh.Indices[i+1], c = mesh.Indices[i+2];
+                var face = Vector3.Cross(mesh.Vertices[c]-mesh.Vertices[a], mesh.Vertices[b]-mesh.Vertices[a]);
+                var shade = mesh.Normals[a] + mesh.Normals[b] + mesh.Normals[c];
+                if (Vector3.Dot(face,shade) > 0) continue;
+                var n = DecorKitGeometry.SafeNormalize(face, mesh.Normals[a]);
+                for (int j = i; j < i + 3; j++)
+                {
+                    int src = mesh.Indices[j];
+                    mesh.Indices[j] = mesh.Vertices.Count;
+                    mesh.Vertices.Add(mesh.Vertices[src]);
+                    mesh.Normals.Add(n);
+                    mesh.Colors.Add(mesh.Colors[src]);
+                    mesh.Uvs.Add(mesh.Uvs[src]);
+                }
+            }
+        }
         mesh.RecalculateBounds();
         piece.BoundsMin = mesh.BoundsMin;
         piece.BoundsMax = mesh.BoundsMax;
-        piece.AnchorPos = new Vector3(piece.AnchorPos.X, piece.AnchorPos.Y, Math.Clamp(piece.AnchorPos.Z, targetMinZ, targetMaxZ));
+        if (!rooted)
+            piece.AnchorPos = new Vector3(piece.AnchorPos.X, piece.AnchorPos.Y, Math.Clamp(piece.AnchorPos.Z, targetMinZ, targetMaxZ));
         if (piece.EmitsLight)
             piece.LightPos = new Vector3(piece.LightPos.X, piece.LightPos.Y, Math.Clamp(piece.LightPos.Z, targetMinZ, targetMaxZ));
     }

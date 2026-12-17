@@ -1008,7 +1008,7 @@ public sealed partial class EditorDecorateWorkspace : Control
 
     private static IEnumerable<string> GetDefaultThemeDirectories()
     {
-        string shipped = Path.Combine(DataPaths.Resolve("res://data"), "decor", "themes");
+        string shipped = Path.Combine(DataPaths.ContentRoot, "decor", "themes");
         string user = Path.Combine(UserPaths.GameDir, "decor", "themes");
         return new[] { shipped, user };
     }

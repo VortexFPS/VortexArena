@@ -667,7 +667,7 @@ theme "hive" {
       dial_sensitivity 0.85
       soft false
       emits_light true
-      light_color 0.45 1.15 0.78
+      light_color 1.13 0.48 0.36
       light_intensity 1.4
       light_radius 310
       reason "Bioluminescent pod sacks glow softly along hive corridors."
@@ -690,7 +690,7 @@ theme "hive" {
       dial_sensitivity 0.85
       soft false
       emits_light true
-      light_color 0.5 1.2 0.82
+      light_color 1.32 0.63 0.53
       light_intensity 1.55
       light_radius 360
       reason "Suspended overhead spore pod lights large brood chambers."
@@ -698,17 +698,17 @@ theme "hive" {
     rule "hive_tendril_vines" {
       kind FoliageCluster
       target WallHead
-      profile "hanging_vines"
+      profile "alien_tendrils"
       material_role Detail
       secondary_role WallUpper
       relief_depth 8
-      width 36
-      height 72
+      width 207
+      height 130
       spacing 192
       min_span 80
       max_span 0
       min_height 112
-      density_weight 0.9
+      density_weight 0.51
       dial Greenery
       dial_sensitivity 1.35
       soft true
@@ -718,7 +718,7 @@ theme "hive" {
     rule "hive_spore_clump" {
       kind FoliageCluster
       target FloorMargin
-      profile "moss_clump"
+      profile "spore_cluster"
       material_role Detail
       secondary_role Floor
       relief_depth 10
@@ -728,7 +728,7 @@ theme "hive" {
       min_span 64
       max_span 0
       min_height 0
-      density_weight 0.85
+      density_weight 0.55
       dial Greenery
       dial_sensitivity 1.35
       soft true
@@ -738,7 +738,7 @@ theme "hive" {
     rule "hive_fronds" {
       kind FoliageCluster
       target Alcove
-      profile "fern_cluster"
+      profile "spore_cluster"
       material_role Detail
       secondary_role Floor
       relief_depth 14
@@ -753,7 +753,27 @@ theme "hive" {
       dial_sensitivity 1.35
       soft true
       emits_light false
-      reason "Alien frond clusters colonize tucked-away hive alcoves."
+      reason "Clusters of smaller spore sacs colonize sheltered alcoves."
+    }
+    rule "hive_scatter" {
+      kind Prop
+      target FloorMargin
+      profile "spore_litter"
+      material_role Detail
+      secondary_role Floor
+      relief_depth 7
+      width 104
+      height 7
+      spacing 208
+      min_span 80
+      max_span 0
+      min_height 0
+      density_weight 1.08
+      dial Clutter
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Small shed spore sacs gather against the wall."
     }
   }
 }

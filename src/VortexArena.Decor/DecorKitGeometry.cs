@@ -33,7 +33,7 @@ public readonly record struct DecorModuleSpec(
 /// Pure Godot-free parametric kit geometry generator (backlog D12):
 /// 12 extruded 2D profile sweeps with mitered corners and end caps,
 /// 18 architectural modules sized dynamically to measured openings/bays/pillars, and
-/// 21 procedural low-poly stylized props and soft foliage clusters.
+/// procedural props and soft foliage clusters.
 ///
 /// All geometry is 100% deterministic, strictly finite (zero NaN/Infinity), outward-wound in Quake Z-up
 /// clockwise convention, and honours requested span and relief bounds.
@@ -91,6 +91,8 @@ public static partial class DecorKitGeometry
     /// <summary>All supported procedural prop, lighting fixture, and foliage IDs, sorted deterministically.</summary>
     public static IReadOnlyList<string> PropIds { get; } = new[]
     {
+        "alien_tendrils",
+        "autumn_drift",
         "barrel_cyl",
         "bio_pod_lamp",
         "brazier",
@@ -99,19 +101,26 @@ public static partial class DecorKitGeometry
         "crate_box",
         "crate_stack",
         "fern_cluster",
+        "forest_litter",
         "glow_rune",
+        "grass_tuft",
         "hanging_vines",
         "ivy_patch",
         "moss_clump",
         "neon_strip",
         "pipe_valve",
+        "rubble_fan",
         "rune_tablet",
+        "spider_web",
+        "spore_cluster",
+        "spore_litter",
         "steam_gauge",
         "steampunk_lantern",
         "torch_sconce",
         "vent_grate",
         "wall_banner",
         "wall_lamp_tech",
+        "workshop_spill",
     };
 
     private static readonly HashSet<string> SweepSet = new(SweepProfileIds, StringComparer.OrdinalIgnoreCase);

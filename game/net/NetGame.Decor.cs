@@ -43,7 +43,7 @@ public partial class NetGame
     {
         string[] candidates =
         {
-            Path.Combine(DataPaths.Resolve("res://data"), "decor", "themes"),
+            Path.Combine(DataPaths.ContentRoot, "decor", "themes"),
             Path.Combine(Directory.GetCurrentDirectory(), "data", "decor", "themes"),
             Path.Combine(AppContext.BaseDirectory, "data", "decor", "themes"),
         };

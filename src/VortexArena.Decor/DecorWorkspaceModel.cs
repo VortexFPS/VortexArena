@@ -328,12 +328,10 @@ public static class DecorWorkspaceModel
     };
 
     private static readonly string[] FoliageKitIds =
-    {
-        "fern_cluster",
-        "hanging_vines",
-        "ivy_patch",
-        "moss_clump",
-    };
+        DecorKitGeometry.PropIds.Where(DecorKitGeometry.IsOrganicProp).ToArray();
+
+    private static readonly string[] ScatterKitIds =
+        DecorKitGeometry.PropIds.Where(DecorKitGeometry.IsScatterProp).ToArray();
 
     private static readonly string[] GeneralPropKitIds =
     {
@@ -656,6 +654,7 @@ public static class DecorWorkspaceModel
             DecorKitRuleKind.Module => DecorKitGeometry.ModuleIds,
             DecorKitRuleKind.LightFixture => LightFixtureKitIds,
             DecorKitRuleKind.FoliageCluster => FoliageKitIds,
+            DecorKitRuleKind.Prop when DecorKitGeometry.IsScatterProp(currentProfileId) => ScatterKitIds,
             DecorKitRuleKind.Prop => GeneralPropKitIds,
             _ => DecorKitGeometry.PropIds,
         };

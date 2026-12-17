@@ -406,7 +406,7 @@ theme "cathedral" {
     light_warmth 0.7
     brightness 1.06
     sun_color 1.1 0.94 0.72
-    sun_direction 0.72 -0.18 0.67
+    sun_direction -0.36 0.53 0.77
     ambient_color 0.24 0.208 0.175
     fog_color 0.12 0.09 0.06
     fog_density 0.00045
@@ -518,6 +518,29 @@ theme "cathedral" {
   }
 
   kit {
+    rule "cathedral_downlight" {
+      kind LightFixture
+      target CeilingCenter
+      profile "ceiling_pendant"
+      material_role Detail
+      secondary_role MetalAccent
+      relief_depth 14
+      width 22
+      height 32
+      spacing 288
+      min_span 128
+      max_span 0
+      min_height 144
+      density_weight 0.8
+      dial Detail
+      dial_sensitivity 0.8
+      soft true
+      emits_light true
+      light_color 1.34 0.72 0.34
+      light_intensity 1.52
+      light_radius 373
+      reason "Pendant lights pool under the deep overhangs between routes."
+    }
     rule "cathedral_panels" {
       kind Module
       target Panel
@@ -808,22 +831,22 @@ theme "cathedral" {
     rule "cath_vines" {
       kind FoliageCluster
       target WallHead
-      profile "hanging_vines"
+      profile "spider_web"
       material_role Detail
       secondary_role WallUpper
       relief_depth 8
-      width 36
-      height 76
+      width 125
+      height 112
       spacing 224
       min_span 96
       max_span 0
       min_height 112
-      density_weight 0.75
+      density_weight 0.29
       dial Greenery
       dial_sensitivity 1.5
       soft true
       emits_light false
-      reason "Hanging sanctuary vines drape softly down from high tracery cornices."
+      reason "Dusty silk spans a sheltered section of high tracery."
     }
     rule "cath_moss" {
       kind FoliageCluster
@@ -844,6 +867,26 @@ theme "cathedral" {
       soft true
       emits_light false
       reason "Soft moss clumps settle in damp corners of ruined nave floors."
+    }
+    rule "cathedral_scatter" {
+      kind Prop
+      target FloorMargin
+      profile "rubble_fan"
+      material_role Detail
+      secondary_role Floor
+      relief_depth 7
+      width 116
+      height 7
+      spacing 208
+      min_span 80
+      max_span 0
+      min_height 0
+      density_weight 1.18
+      dial Clutter
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Broken stone and fine chips gather at the foot of weathered masonry."
     }
   }
 }

@@ -639,9 +639,10 @@ public sealed class DecorThemeKitTests
     [Fact]
     public void KitGeometry_AllPropsAndFoliage_ProduceValidDeterministicMeshes()
     {
-        Assert.Equal(21, DecorKitGeometry.PropIds.Count);
+        Assert.Equal(30, DecorKitGeometry.PropIds.Count);
 
-        string[] greeneryIds = { "hanging_vines", "moss_clump", "ivy_patch", "fern_cluster" };
+        string[] greeneryIds = { "hanging_vines", "moss_clump", "ivy_patch", "fern_cluster",
+            "grass_tuft", "spider_web", "alien_tendrils", "spore_cluster" };
 
         foreach (string propId in DecorKitGeometry.PropIds)
         {

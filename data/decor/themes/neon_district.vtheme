@@ -767,5 +767,25 @@ theme "neon_district" {
       emits_light false
       reason "Utility drum placed along curb edges adds urban street detail."
     }
+    rule "neon_district_scatter" {
+      kind Prop
+      target FloorMargin
+      profile "workshop_spill"
+      material_role Detail
+      secondary_role Floor
+      relief_depth 7
+      width 95
+      height 7
+      spacing 208
+      min_span 80
+      max_span 0
+      min_height 0
+      density_weight 0.86
+      dial Clutter
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Dropped fasteners, washers and grit collect outside the traffic lanes."
+    }
   }
 }

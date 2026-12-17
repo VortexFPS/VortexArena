@@ -26,9 +26,11 @@ public sealed class LightTrace
         }
     }
 
+    public const int PatchSteps = 6;
+
     public static IEnumerable<Triangle> World(VmapDocument doc)
     {
-        var surfaces = VmapGeometryBuilder.BuildSurfaces(doc, new VmapSurfaceOptions { PatchSubdivisions = 6 }, trace: true);
+        var surfaces = VmapGeometryBuilder.BuildSurfaces(doc, new VmapSurfaceOptions { PatchSubdivisions = PatchSteps }, trace: true);
         foreach (var s in surfaces.Concat(doc.Blocks.Chunks.Keys.SelectMany(
             c => VmapBlockMesher.MeshChunk(doc.Blocks, c).Surfaces)))
         {

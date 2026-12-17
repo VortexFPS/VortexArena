@@ -4,7 +4,10 @@ using VortexArena.Formats.Vmap;
 namespace VortexArena.Decor;
 
 /// <summary>One material, one weather atlas and one mesh for a spatially coherent set of skins.</summary>
-public sealed record DecorSkinBatch(DecorSolvedSurface[] Runs, DecorSurfaceSkinMesh Skin, byte[]? Atlas, byte[]? LightingRgba, int Size);
+public sealed record DecorSkinBatch(DecorSolvedSurface[] Runs, DecorSurfaceSkinMesh Skin, byte[]? Atlas, byte[]? LightingRgba, int Size)
+{
+    public IReadOnlyList<DecorRampEnd> RampEnds { get; init; } = [];
+}
 
 public static class DecorSkinBatcher
 {
@@ -23,12 +26,13 @@ public static class DecorSkinBatcher
     {
         var brushes = DecorSurfaceSkinBuilder.IndexBrushes(doc);
         var patches = doc.Patches.ToDictionary(p => p.Id);
+        var fixtures = new Dictionary<int,int>();
         var groups = surfaces.Where(s => !s.PreservedCustomTexture).GroupBy(s =>
         {
             var m = s.ResolvedMaterial;
             int res = s.MaskRes is >= 2 and <= 256 && s.BlendMaskRgba?.Length == s.MaskRes * s.MaskRes * 4
                 ? s.MaskRes : 0;
-            return (s.RoomId, res, s.Finish, m.Role, m.BaseTexture, m.BaseGrade, m.TexScale, Key(m, 0), Key(m, 1), Key(m, 2));
+            return (s.RoomId, res, s.Finish with { PipeAxis=0 }, m.Role, m.BaseTexture, m.BaseGrade, m.TexScale, Key(m, 0), Key(m, 1), Key(m, 2));
         });
         foreach (var group in groups)
         {
@@ -37,6 +41,7 @@ public static class DecorSkinBatcher
             foreach (var runs in group.Chunk(limit * limit))
             {
                 var included = new List<DecorSolvedSurface>(runs.Length);
+                var ends = new List<DecorRampEnd>();
                 var mesh = new DecorSurfaceSkinMesh { RoomId = group.Key.RoomId, SurfaceRunId = runs[0].SurfaceRunId };
                 int columns = (int)Math.Ceiling(Math.Sqrt(runs.Length));
                 int size = res > 0 ? columns * (res + 2) : 0;
@@ -51,6 +56,29 @@ public static class DecorSkinBatcher
                     mesh.VerticesQuake.AddRange(source.VerticesQuake);
                     mesh.NormalsQuake.AddRange(source.NormalsQuake);
                     mesh.Uv1.AddRange(source.Uv1);
+                    if (runs[i].Finish.Material != DecorMaterialSet.None)
+                    {
+                        var support = DecorElevation.Support(runs[i]);
+                        Vector4[]? local = null;
+                        if (runs[i].SourceFaces.Count == 1)
+                        {
+                            var (id, face) = runs[i].SourceFaces[0];
+                            if (brushes.TryGetValue(id, out var brush))
+                            {
+                                if (!fixtures.TryGetValue(id, out int lens))
+                                    fixtures[id] = lens = DecorElevation.GuideLens(brush);
+                                if (lens >= 0) local = DecorElevation.GuideCoordinates(source, face == lens);
+                            }
+                        }
+                        if (local == null && runs[i].SurfaceRole == SurfaceRole.Ramp && support == DecorSupport.Field)
+                            local = DecorRamp.Coordinates(source, ends);
+                        if (local is null)
+                        {
+                            var tag = new Vector4((int)support/8f,runs[i].Finish.PipeAxis/4f,0,0);
+                            for (int k=0; k<source.VerticesQuake.Count; k++) mesh.SurfaceAttributes.Add(tag);
+                        }
+                        else mesh.SurfaceAttributes.AddRange(local);
+                    }
                     foreach (int j in source.Indices) mesh.Indices.Add(start + j);
                     if (atlas is null)
                     {
@@ -73,7 +101,7 @@ public static class DecorSkinBatcher
                     foreach (var uv in source.Uv2)
                         mesh.Uv2.Add((new Vector2(left, top) + uv * res) / size);
                 }
-                if (!mesh.IsEmpty) yield return new(included.ToArray(), mesh, atlas, lighting, size);
+                if (!mesh.IsEmpty) yield return new(included.ToArray(), mesh, atlas, lighting, size) { RampEnds = ends };
             }
         }
     }

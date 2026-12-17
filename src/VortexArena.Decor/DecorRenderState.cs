@@ -986,6 +986,9 @@ public sealed class DecorSurfaceSkinMesh
     public List<Vector3> NormalsQuake { get; } = new();
     public List<Vector2> Uv1 { get; } = new();
     public List<Vector2> Uv2 { get; } = new();
+    // UNorm8 colours on procedural skins only. A=1 holds local ramp stationing,
+    // otherwise R/G carry the support and the pipe axis. Never shared across faces.
+    public List<Vector4> SurfaceAttributes { get; } = new();
     public List<int> Indices { get; } = new();
 
     public bool IsEmpty => VerticesQuake.Count == 0 || Indices.Count < 3;

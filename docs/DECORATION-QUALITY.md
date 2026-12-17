@@ -1,5 +1,7 @@
 # Reading an arena at speed
 
+See the [ten concept studies and rendering notes](ARENA-ART-STUDIES.md) for the newer architecture, colour, floor inlays, weathering and lighting pass. The counts below describe the earlier reduction of clutter.
+
 The design target is a player who can pick out a landing, a doorway and the far side of a room at a glance. The generator fits an outline to the existing collision layout, chooses a few walls for identification, and reserves grain, bevels and wear for closer inspection. The two most heavily revised kits are Canopy Lab and Dojo.
 
 ## What informed the design
@@ -35,7 +37,7 @@ The repository's [FacadeLab study](../tools/FacadeLab/README.md) compared a fixe
 * **Hanging foliage.** Five hanging clusters extended into the treads of flight 180 on Fuse. Three downward traces now check the actual drop of each automatic wall-head cluster. A separate screen check reserves one player width beside a stair through its rise, including the relief of the screen. This cleared the buried screen beside flight 44 on Stormkeep.
 * **Material identity.** Runningman in Void Platforms had high-contrast, speckled oxidation on floors and roofs. Milled alloy replaces verdigris for paving in that theme. The tint and sunset lighting still influence the colour.
 * **Pickup clearance.** Stormkeep in Dojo had two eight-segment bands with one segment each removed for a small health item. The clearance pass now removes the entire affected connector if any of its chords or either supporting strip goes missing. A regression test checks patches 134 and 277, the reason for rejection and the continued presence of other curves.
-* **Author controls.** The solver respects painted exclusions and per-piece overrides. The connector requires two compatible, unmodified ends. Previously baked decoration is invalidated by format version 5. Rebuild a saved cache to keep the faster loading path. Recheck old manual overrides if the new interpretation changes a run ID.
+* **Author controls.** The solver respects painted exclusions and per-piece overrides. The connector requires two compatible, unmodified ends. Previously baked decoration is invalidated by format version 6. Rebuild a saved cache to keep the faster loading path. Recheck old manual overrides if the new interpretation changes a run ID.
 
 ## Reproducing the review
 
@@ -49,9 +51,9 @@ godot --path . --render-thread safe --resolution 960x540 --audio-driver Dummy --
 godot --path . --render-thread safe --resolution 672x378 --audio-driver Dummy --rendering-method gl_compatibility res://game/decor/DecorReview.tscn -- runningman,stormkeep,fuse cycle 0 survey
 ```
 
-The optional `platform` argument adds the seven reported poses to Final Rage. Camera origins use the rounded coordinates in the reports plus 22 units for eye height, with vertical fields of view of 74° and 17° for the close-up. These approximate the player views. The offline scene has no weapon or HUD. The review uses seed 47, default variants, 92% detail, 72% wear, 36% clutter and 86% greenery, with custom lights and textures off. The comparison baseline uses the prototype at `1dee03a3` plus the camera code alone. The rotation tests one theme per map, so Final Rage also receives an independent Installation solve.
+The optional `platform` argument adds the seven reported poses and two Vortex hallway views to Final Rage. Camera origins use the rounded coordinates in the reports plus 22 units for eye height, with vertical fields of view of 74° and 17° for the close-up. These approximate the player views. The offline scene has no weapon or HUD. The review uses seed 47, default variants, 92% detail, 72% wear, 36% clutter and 86% greenery, with custom lights and textures off. The comparison baseline uses the prototype at `1dee03a3` plus the camera code alone. The rotation tests one theme per map, so Final Rage also receives an independent Installation solve.
 
-## Measured results
+## Earlier clutter reduction measurements
 
 Both rotations checked 30 maps across 20 themes. The audit checks map and skin coverage, mesh validity, finite positions and the fairness outcome after automatic adjustments. The new audit also checks for incomplete groups of curve segments. A single style per map is a sample of the combinations.
 

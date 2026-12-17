@@ -75,7 +75,7 @@ public sealed class DecorInterpreterTests
         return b;
     }
 
-    private static VmapEntity MakePointEntity(int id, string className, Vector3 origin)
+    internal static VmapEntity MakePointEntity(int id, string className, Vector3 origin)
     {
         var e = new VmapEntity { Id = id, ClassName = className };
         e.Fields["classname"] = className;
@@ -87,7 +87,7 @@ public sealed class DecorInterpreterTests
     /// Build a sealed rectangular room with interior spanning [min, max], walls of thickness <paramref name="wall"/>,
     /// optionally omitting the ceiling (open courtyard) or capping with a sky brush.
     /// </summary>
-    private static void AddRoomShell(
+    internal static void AddRoomShell(
         VmapDocument doc,
         Vector3 min,
         Vector3 max,
@@ -1071,6 +1071,13 @@ public sealed class DecorInterpreterTests
         var flight = Assert.Single(map.Features, f => f.Kind == InterpretedFeatureKind.Stairs && f.Id == 180);
         var solved = DecorSolver.Solve(doc, map, jungle);
         Assert.Contains(solved.Pieces, p => p.ProfileOrModuleId == "hanging_vines");
+        // On the spawn ramp the pile belongs on the flat landing, beside the
+        // short curb, without spreading onto the inclined running surface.
+        var toe = Assert.Single(solved.Pieces, p => p.PieceId.Contains(":2597:toe:0:forest_litter:0"));
+        Assert.Equal(-128f, toe.BoundsMin.Z, 2);
+        Assert.True(toe.BoundsMin.Y > -128 && toe.BoundsMax.X <= -1648);
+        foreach (var vine in solved.Pieces.Where(p => p.ProfileOrModuleId == "hanging_vines"))
+            Assert.True(vine.Mesh.ValidateGeometry(out var error), $"{vine.PieceId} {error}");
         Assert.DoesNotContain(solved.Pieces, p => p.ProfileOrModuleId == "hanging_vines" &&
             p.BoundsMin.X < flight.BoundsMax.X && p.BoundsMax.X > flight.BoundsMin.X &&
             p.BoundsMin.Y < flight.BoundsMax.Y && p.BoundsMax.Y > flight.BoundsMin.Y &&
@@ -1098,6 +1105,37 @@ public sealed class DecorInterpreterTests
     }
 
     [Fact]
+    public void AfterSlimeFoldedLeavesKeepOutwardNormalsAfterCompression()
+    {
+        if (ImportReviewMap("afterslime") is not { } doc) return;
+        var catalog = DecorThemeCatalog.LoadFromDirectories([Path.Combine(TestPaths.RepoRoot, "data", "decor", "themes")]);
+        var theme = catalog.Packs.Single(t => t.Id == "canopy_lab");
+        DecorReviewSettings.Configure(doc, theme);
+        var solved = DecorSolver.Solve(doc, MapInterpreter.Interpret(doc), theme);
+        var vines = solved.Pieces.Where(p => p.ProfileOrModuleId == "hanging_vines").ToArray();
+        Assert.NotEmpty(vines);
+        foreach (var vine in vines)
+            Assert.True(vine.Mesh.ValidateGeometry(out var error), $"{vine.PieceId} {error}");
+    }
+
+    [Fact]
+    public void FinalRageConcaveReturnsReceiveAmbientLight()
+    {
+        if (ImportReviewMap("finalrage") is not { } doc) return;
+        var catalog = DecorThemeCatalog.LoadFromDirectories([Path.Combine(TestPaths.RepoRoot, "data", "decor", "themes")]);
+        var dojo = catalog.Packs.Single(t => t.Id == "dojo");
+        DecorReviewSettings.Configure(doc, dojo);
+        doc.Worldspawn()!.Fields[Formats.Lighting.MapLighting.Key] = "enhanced 24 8 6 2";
+        var solved = DecorSolver.Solve(doc, MapInterpreter.Interpret(doc), dojo);
+        foreach (int patch in new[] { 27, 90 })
+        {
+            var skin = Assert.Single(solved.Surfaces, s => s.TargetKey == $"patch:{patch}");
+            var light = Assert.IsType<byte[]>(skin.LightingRgba);
+            Assert.True(light.Where((_,i) => i%4 == 3).Average(v => (double)v) > 96);
+        }
+    }
+
+    [Fact]
     public void FinalRageRoundMeetsBothCornicesAndDojoClearsCanopy()
     {
         if (ImportReviewMap("finalrage") is not { } doc) return;
@@ -1109,7 +1147,31 @@ public sealed class DecorInterpreterTests
         DecorReviewSettings.Configure(doc, canopy);
         var green = DecorSolver.Solve(doc, map, canopy, fields: fields);
         Assert.Contains(green.Pieces, p => p.LayerKind == DecorKitRuleKind.FoliageCluster);
+        var beds = green.Pieces.Where(p => p.PieceId.Contains(":growth:")).ToArray();
+        Assert.True(beds.Select(p => p.AnchorPos.Z).Distinct().Count() > 2);
+        foreach (var bed in beds)
+        {
+            Assert.True(bed.IsSoft && bed.Mesh.ValidateGeometry(out _));
+            Assert.InRange(bed.BoundsMax.Z - bed.AnchorPos.Z, 0, 36);
+            Assert.InRange(bed.BoundsMin.Z - bed.AnchorPos.Z, -.05f, .05f);
+        }
         Assert.Contains(green.Pieces, p => p.PieceId.Contains(":patch:97:head:"));
+        // Fairness used to lift a rooted vine on the front gallery over 80 units
+        // off the ledge. Every crown must stay on its original wall header.
+        var vines = green.Pieces.Where(p => p.ProfileOrModuleId == "hanging_vines").ToList();
+        Assert.NotEmpty(vines);
+        // Sky brushes close the level at the parapet itself. Only the
+        // unwalkable skyline may carry a full-height flowering thicket.
+        Assert.Contains(vines, v => v.AnchorPos.Z > 779 && v.BoundsMax.Z > 840 &&
+            v.Mesh.Colors.Any(c => c.X > .7f && c.Y < .12f));
+        Assert.All(vines.Where(v => v.AnchorPos.Z < 340), v =>
+            Assert.True(v.BoundsMax.Z <= v.AnchorPos.Z + 36));
+        foreach (var vine in vines)
+        {
+            Assert.True(DecorPieceAnchorId.TryParse(vine.PieceId, out var key));
+            var wall = map.Surfaces.Single(w => w.Id == key.AnchorIndex);
+            Assert.Equal(wall.HeadStart.Z - 4, vine.AnchorPos.Z, 2);
+        }
         Assert.All(green.Pieces.Where(p => p.TargetClass == DecorTargetClass.FloorMargin), p =>
         {
             Assert.True(DecorPieceAnchorId.TryParse(p.PieceId, out var anchor));
@@ -1118,6 +1180,8 @@ public sealed class DecorInterpreterTests
         DecorReviewSettings.Configure(doc, dojo);
         var solved = DecorSolver.SolveRoom(doc, map, 1, dojo, green, fields);
         Assert.True(solved.Fairness.Passed);
+        Assert.Contains(solved.Pieces, p => p.ProfileOrModuleId == "autumn_drift" &&
+            p.PieceId.Contains(":drift:") && p.BoundsMax.Z - p.AnchorPos.Z is > 0 and < 7);
         Assert.DoesNotContain(solved.Pieces, p => p.LayerKind == DecorKitRuleKind.FoliageCluster);
         Assert.Equal(DecorSolver.Solve(doc, map, dojo, fields: fields).SolutionFingerprint, solved.SolutionFingerprint);
         var infill = Assert.Single(solved.Surfaces, s => s.TargetKey == "patch:84");
@@ -1200,6 +1264,32 @@ public sealed class DecorInterpreterTests
         Assert.True(skin.VerticesQuake.Count > 9);
         Assert.Contains(skin.VerticesQuake, p => p.Z > 30 && p.Z < 40);
         Assert.All(skin.Uv2, uv => Assert.True(uv.X > 0 && uv.X < 1 && uv.Y > 0 && uv.Y < 1));
+    }
+
+    [Fact]
+    public void BatchedPipeAxesAndFlatWallRemainDistinctWithinOneDraw()
+    {
+        var doc = new VmapDocument();
+        doc.Brushes.Add(MakeBox(1, default, new(128,128,128)));
+        DecorSolvedSurface Face(int index, byte axis) => new()
+        {
+            RoomId = 1, SurfaceRunId = index+1, SourceFaces = [(1,index)], SurfaceRole = SurfaceRole.WallMain,
+            Finish = new DecorFinish("conduit","",Vector3.One,100,1,DecorMaterialSet.Alloy) with {PipeAxis=axis},
+            OriginalMaterial="textures/walls/paint", ResolvedMaterial = new() { BaseTexture = "stone" }
+        };
+        var skin = Assert.Single(DecorSkinBatcher.Build(doc,[Face(0,0),Face(1,1),Face(2,3)])).Skin;
+        Assert.Equal(skin.VerticesQuake.Count,skin.SurfaceAttributes.Count);
+        var tags = skin.SurfaceAttributes.Distinct().ToArray();
+        Assert.Equal(3,tags.Length);
+        Assert.Contains(Vector4.Zero,tags);
+        Assert.Contains(new Vector4(.125f,.25f,0,0),tags);
+        Assert.Contains(new Vector4(.125f,.75f,0,0),tags);
+        foreach (var tri in skin.Indices.Chunk(3))
+        {
+            var a = skin.SurfaceAttributes[tri[0]];
+            Assert.Equal(a,skin.SurfaceAttributes[tri[1]]);
+            Assert.Equal(a,skin.SurfaceAttributes[tri[2]]);
+        }
     }
 
     [Fact]

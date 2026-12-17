@@ -6,6 +6,24 @@ namespace VortexArena.Decor;
 
 public sealed partial class DecorMaskFrame
 {
+    // Place the emitter-side sample on the actual shadow triangle. On
+    // concave patches, the tessellated chord sits in front of the smooth
+    // surface, sometimes by more than the ray bias. Reproduce the diagonal
+    // split of VmapGeometryBuilder.TessellateBiquadratic, keeping its smooth
+    // normal for the hemisphere. A larger global bias would leak at thin walls.
+    internal static Vector3 ShadowSample(VmapPatch patch, float u, float v)
+    {
+        int nx = patch.Width / 2 * LightTrace.PatchSteps;
+        int ny = patch.Height / 2 * LightTrace.PatchSteps;
+        int i = Math.Min(nx-1, (int)(u*nx)), j = Math.Min(ny-1, (int)(v*ny));
+        float s = u*nx-i, t = v*ny-j;
+        Vector3 At(int x, int y) => SamplePatch(patch, x/(float)nx, y/(float)ny).Position;
+        Vector3 b = At(i+1,j), c = At(i,j+1);
+        return s+t <= 1
+            ? At(i,j)*(1-s-t) + b*s + c*t
+            : At(i+1,j+1)*(s+t-1) + b*(1-t) + c*(1-s);
+    }
+
     // Evaluate after fairness, so removed pieces cannot cast shadows. The same
     // deterministic budget selection is used by the renderer and by this bake.
     internal static void BakeLighting(VmapDocument doc, DecorRecipeState recipe, DecorVariantSpec variant,
@@ -21,9 +39,14 @@ public sealed partial class DecorMaskFrame
 
         var config = DecorLightingPreviewConfig.Build(new() { EffectiveVariant = variant, Lights = lights },
             recipe.KeepCustomLights, settings.Lights);
-        var live = config.DynamicPreviewLights.Take(settings.Shadows).Select(l => l.LightId).ToHashSet();
-        var sources = lights.Where(l => l.SourceKind != DecorLightSourceKind.FairnessFill &&
-            l.Intensity > 0 && l.Radius > 1 && !recipe.KeepCustomLights).ToArray();
+        var window = DecorRoomLight.Window(pieces, settings, config.DynamicPreviewLights.Count, recipe.KeepCustomLights);
+        var taskLight = DecorRoomLight.Machinery(pieces, settings, config.DynamicPreviewLights.Count, recipe.KeepCustomLights);
+        int slots = Math.Min(settings.Shadows, config.DynamicPreviewLights.Count)
+            - (window.HasValue ? 1 : 0) - (taskLight.HasValue ? 1 : 0);
+        var live = config.DynamicPreviewLights.Take(slots).Select(l => l.LightId).ToHashSet();
+        var sources = recipe.KeepCustomLights ? [] :
+            lights.Where(l => l.SourceKind != DecorLightSourceKind.FairnessFill && l.Intensity > 0 && l.Radius > 1)
+                .Concat(DecorRoomLight.Spill(pieces)).ToArray();
         var authored = recipe.KeepCustomLights ? MapEmitter.Read(doc).ToArray() : [];
         var trace = new LightTrace(LightTrace.World(doc).Concat(Props()));
         Vector3 sun = config.SunDirectionToSunQuake;
@@ -96,9 +119,13 @@ public sealed partial class DecorMaskFrame
         {
             if (surface.Probes is not { } frame) return;
             surface.Probes = null;
+            var patch = frame.Run.IsPatch ? fields.Patches.GetValueOrDefault(frame.Run.SourceFaces[0].FaceIndex) : null;
+            int size = surface.MaskRes;
             for (int i = 0; i < frame._samples.Length; i++)
             {
                 var (p, normal) = frame._samples[i];
+                if (patch != null)
+                    p = ShadowSample(patch, (i%size+.5f)/size, (i/size+.5f)/size);
                 p += normal * .4f;
                 var direct = Direct(p, normal, true);
                 if (settings.Shadows == 0) direct += Sunlight(p, normal, settings.AreaSamples);

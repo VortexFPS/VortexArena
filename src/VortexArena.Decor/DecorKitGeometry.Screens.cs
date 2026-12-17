@@ -4,107 +4,333 @@ namespace VortexArena.Decor;
 
 public static partial class DecorKitGeometry
 {
-    // One composition per fitted wall field. Reserve the width of the centrepiece
-    // first. Only the unadorned side screens stretch to fit the remaining span.
+    internal static float PierStock(float width, float height) =>
+        Math.Min(18, 9.2f * Math.Min(width, height) / 140);
+
+    // Work in the local plane of the entire elevation. Real cuts in the source
+    // wall stop the sill and head. There is no stamp pitch inside a field.
     internal static DecorMeshData GenerateFeatureScreen(string profile, DecorModuleSpec s,
-        string material, DecorColorGrade grade, bool focal)
+        string material, DecorColorGrade grade, bool focal, int silhouette, Vector3 color, Vector2 pierDrops = default,
+        string theme = "", bool principalRoom = false,int portalSide = 0)
     {
         var mesh = new DecorMeshData { MaterialName = material, ColorGrade = grade };
         var rng = new DecorRng(s.Seed);
-        float w = s.Width / 2, h = s.Height, d = s.ReliefDepth;
-        float unit = Math.Clamp(Math.Min(w * 2, h) / 130, .6f, 1.45f);
+        float w = s.Width * .5f, h = s.Height, d = s.ReliefDepth;
+        float unit = Math.Min(2.4f, Math.Min(w * 2, h) / 140);
         bool timber = profile == "lattice";
-        var frame = timber ? new Vector4(.52f,.27f,.15f,1) : new Vector4(.24f,.45f,.46f,1);
-        var glint = timber ? new Vector4(1,.73f,.35f,1) : new Vector4(.77f,.99f,.93f,1);
-        var accent = timber ? new Vector4(1,.21f,.07f,1) : new Vector4(1,1,1,0);
-        var shadow = new Vector4(.15f,.16f,.18f,1);
+        bool botanical = profile == "carapace";
+        bool machine = profile is "heat_sink" or "conduit";
+        var frame = timber ? new Vector4(.56f,.24f,.11f,1) : botanical ? new Vector4(.22f,.52f,.49f,1)
+            : machine ? new Vector4(.41f,.53f,.62f,1) : new Vector4(.58f,.48f,.39f,1);
+        var glint = timber ? new Vector4(1,.79f,.39f,1) : new Vector4(.89f,.95f,.93f,1);
+        var pigment = Vector3.Clamp(color * color, new(.055f), Vector3.One);
+        var lacquer = timber ? new Vector4(1,.12f,.033f,1) : new Vector4(pigment,1);
+        if (theme == "dojo" && timber)
+        {
+            frame = new(.205f,.059f,.021f,.75f);
+            glint = Brass;
+        }
+        if (theme == "cathedral" && profile == "lancet")
+        {
+            frame = new(.128f,.098f,.162f,.75f);
+            glint = Brass;
+        }
+        var shadow = new Vector4(.10f,.13f,.17f,1);
+        var lens = new Vector4(1,1,1,0);
         void Beam(float a, float b, float low, float high, float back, float front, Vector4 tint) =>
             AddDressedBox(mesh, s.Origin, s.Right, s.Normal, s.Up, a, b, back*d, front*d,
                 low, high, s.UvScale, tint);
-        void Edge(Vector2[] path, float width, float back, float front, Vector4 tint) =>
-            RaisedRib(mesh, s, path, width * unit, back*d, front*d, tint);
-
-        float rail = 5 * unit;
-        Beam(-w,w,0,rail,.02f,.92f,frame);
-        Beam(-w,w,h-rail,h,.02f,.92f,frame);
-        Beam(-w,w,h-rail,h-rail+unit,.91f,1,glint);
-        float r = Math.Min(w * .70f, h * .37f);
-        float offset = w > h ? (w - r) * rng.Range(.12f,.46f) * (rng.NextFloat() < .5f ? 1 : -1) : 0;
-        foreach (int side in new[] { -1, 1 })
+        void Rib(Vector2[] path, float radius, float back, float front, Vector4 tint) =>
+            RaisedRib(mesh, s, path, radius * unit, back*d, front*d, tint);
+        void Disc(float x, float y, float r, float back, float front, Vector4 tint) =>
+            AddPrism(mesh, s.Origin + s.Up*y + s.Right*x + s.Normal*(back*d), s.Right, s.Up, s.Normal,
+                r, r*.966f, (front-back)*d, 40, s.UvScale, tint, capBottom:false);
+        // Ruled surface between two cross-sections. Keep the grain continuous
+        // around the curved head and give the exposed lower edge a dark return.
+        void Fascia(Vector2[] path, float top, float depth, Vector4 tint)
         {
-            float x = side * (w - rail);
-            Beam(x-rail*.5f,x+rail*.5f,rail,h-rail,.04f,.76f,frame);
-            if (!focal) continue;
-            float edge = offset + side * r;
-            if (Math.Abs(x - edge) > rail * 3)
+            Vector3 P(Vector2 v, float z) => s.Origin + s.Right*v.X + s.Up*v.Y + s.Normal*(z*d);
+            for (int i = 1; i < path.Length; i++)
             {
-                Beam(edge-unit,edge+unit,rail,h-rail,.04f,.64f,glint);
-                // Short transoms define the shoulders without filling them with bars.
-                float y = h * (timber ? .76f : .27f);
-                Beam(Math.Min(x,edge),Math.Max(x,edge),y-unit,y+unit,.08f,.57f,frame);
+                var a = path[i-1];
+                var b = path[i];
+                var c = new Vector2(b.X,top);
+                var e = new Vector2(a.X,top);
+                AddFlatQuad(mesh, P(a,depth), P(b,depth), P(c,depth), P(e,depth), s.Normal,
+                    a*s.UvScale,b*s.UvScale,c*s.UvScale,e*s.UvScale,tint);
+                AddFlatQuad(mesh, P(a,0), P(b,0), P(b,depth), P(a,depth), top > a.Y ? -s.Up : s.Up,
+                    a*s.UvScale,b*s.UvScale,(b+new Vector2(0,d))*s.UvScale,(a+new Vector2(0,d))*s.UvScale,shadow);
             }
         }
-        if (!focal)
+
+        var relief = new Relief(mesh,s);
+        if (portalSide!=0) relief.ReceivingPost(theme,portalSide);
+        bool crane = focal && principalRoom && timber && theme == "dojo";
+        bool shoji = !crane && timber && theme=="dojo" && w>124 && h>=121 && w>.94f*h;
+        bool greenhouse = botanical && theme == "canopy_lab";
+        bool gothic = profile == "lancet" && theme is "cathedral" or "infernal" or "stone_keep";
+        if (focal && ((machine && theme is "installation" or "foundry" or "tideglass" or "undercity" or "brassworks")
+            || (theme == "infernal" && silhouette != 1) || theme is "hive" or "deco_tower"))
         {
-            // Side lights have a single high transom. An offset stile and a cluster
-            // of fine battens give direction to the broad, unmarked lower field.
-            float y = h * rng.Range(.65f, .79f);
-            Beam(-w+rail,w-rail,y-unit*1.8f,y+unit*1.8f,.06f,.67f,frame);
-            int sign = rng.NextFloat() < .5f ? -1 : 1;
-            float post = sign * w * rng.Range(.26f,.49f);
-            Beam(post-2*unit,post+2*unit,rail,h-rail,.04f,.78f,frame);
-            if (timber)
+            relief.Manifold(theme,silhouette);
+            mesh.RecalculateBounds();
+            return mesh;
+        }
+        if (gothic && focal)
+        {
+            relief.Tracery(theme=="infernal",silhouette);
+            mesh.RecalculateBounds();
+            return mesh;
+        }
+        if (greenhouse && (focal || (w > 118 && h >= 122)))
+        {
+            relief.Greenhouse(focal && principalRoom,silhouette);
+            mesh.RecalculateBounds();
+            return mesh;
+        }
+        float rise = Math.Min(h * .22f, w * .39f);
+        float edge = w - 6*unit;
+        if (!focal || crane || shoji)
+        {
+            // Let the edges carry the structure. A short retaining wall takes
+            // just the plinth, a narrow bay one support, a gallery two. Leave
+            // an open field of plaster between them without an enclosed panel.
+            int handed = rng.NextFloat() < .5f ? -1 : 1;
+            float stock = PierStock(s.Width,h);
+            bool shallow = !crane && h < 115 && w > 105;
+            if (shallow)
             {
-                int count = Math.Clamp((int)(w / 12), 3, 12);
-                for (int i = 1; i < count; i++)
-                {
-                    float x = (w-rail) * (2f*i/count-1);
-                    if (Math.Abs(x-post) < 4*unit) continue;
-                    Beam(x-unit,x+unit,y+unit,h-rail,.02f,.49f,frame);
-                }
+                float z = 4*stock;
+                float gap = Math.Min(w*.28f,stock*4);
+                float x = handed*w*.35f;
+                Vector2[] step = [new(-edge,z),new(x-gap,z),new(x+gap,z*.52f),new(edge,z*.52f)];
+                if (handed < 0) for (int i=0;i<step.Length;i++) step[i].Y = z*1.52f - step[i].Y;
+                Fascia(step,stock*.88f,.38f,frame);
+                Rib(step,2.15f,.36f,.84f,glint);
+                Beam(-w,w,0,stock,.01f,.91f,shadow);
             }
             else
             {
-                for (int i = 1; i <= 3; i++)
+                bool gallery = crane || w > 132 || w > h*.83f;
+                float radius = Math.Min(w*.49f,Math.Min(72,h*.34f));
+                float head = h-1.95f*stock;
+                Beam(-w,w,head,h,.01f,.53f,frame);
+                Beam(-w,w,head+.91f*stock,head+1.26f*stock,.52f,.82f,lacquer);
+                if (timber && theme=="dojo") relief.TimberHead(head,stock);
+                // Twin quarter-turns use the same radius and station as the
+                // receiving beam. Square knees suit the machinery kit.
+                foreach (int side in new[] { -1, 1 })
                 {
-                    float x = post + sign * i * unit * 4;
-                    if (Math.Abs(x) + unit >= w-rail) break;
-                    Beam(x-unit,x+unit,rail,y-unit,.04f,.60f,glint);
+                    if (!gallery && side != handed) continue;
+                    float x = side*(w-1.6f*stock);
+                    float y = head-radius;
+                    float drop = side < 0 ? pierDrops.X : pierDrops.Y;
+                    bool shaft = theme is "dojo" or "cathedral" && drop>=0 && y+drop>7.26f*stock;
+                    var arm = new List<Vector2> { new(x,shaft ? y-.26f*stock : drop >= 0 ? -drop : y-1.35f*stock) };
+                    int steps = machine ? 1 : 9;
+                    for (int i=0;i<=steps;i++)
+                    {
+                        float t = MathF.PI*.5f*i/steps;
+                        arm.Add(new(x-side*radius*(1-MathF.Cos(t)), y+radius*MathF.Sin(t)));
+                    }
+                    arm.Add(new(gallery ? 0 : -side*edge,head));
+                    var path = arm.ToArray();
+                    Rib(path,11.8f,.015f,.69f,frame);
+                    Rib(path,6.4f,.67f,.89f,botanical ? glint : frame);
+                    Rib(path,1,.87f,.96f,timber ? lacquer : glint);
+                    if (shaft) relief.Column(x,stock*1.41f,-drop,y,gothic);
+                    else if (drop >= 0)
+                    {
+                        Beam(x-1.37f*stock,x+1.37f*stock,-drop,2.45f*stock-drop,.04f,.99f,shadow);
+                        Beam(x-1.42f*stock,x+1.42f*stock,1.93f*stock-drop,2.34f*stock-drop,.98f,1,glint);
+                    }
+                    if ((timber && theme == "dojo") || gothic)
+                        relief.Capital(x,y,side,stock,head,gothic);
+                    if (theme is "hive" or "canopy_lab" or "installation" or "brassworks" or "foundry" or "tideglass")
+                        relief.Knee(theme,x,y,side,stock,head,drop >= 0);
+                    if (timber)
+                    {
+                        Beam(x-stock,x+stock,y-1.01f*stock,head+stock,.04f,.97f,frame);
+                        Beam(x-1.24f*stock,x+1.24f*stock,y-.78f*stock,y-.13f*stock,.95f,1,glint);
+                    }
+                }
+                // Tall, single-bay timber piers sometimes carry a split indigo
+                // hanging. The cloth sits flat against the wall, away from play.
+                if (crane) relief.Crane();
+                if (shoji) relief.Shoji(head,stock,handed);
+                bool arcade = theme=="cathedral" && gothic && w>132 && h>=121 && w>.94f*h;
+                if (arcade) relief.BlindArcade(head,stock);
+                if ((shoji || arcade || crane && h>=264) && w > 172 && h >= 121)
+                    relief.GalleryRail(stock,arcade);
+                if (gothic && !gallery && h > 164 && h > 2.1f*w)
+                    relief.Pennant(-handed*w*.31f,w*.41f,head-2*stock,theme == "infernal");
+                bool longGallery = theme == "dojo" && w > 186 && h > 190 && h < w*1.26f;
+                if (!crane && !shoji && timber && ((h > 190 && h > 2.36f*w && w > 50) || longGallery))
+                {
+                    float x = -handed*w*(longGallery ? .48f : .25f);
+                    float b = longGallery ? Math.Min(w*.18f,h*.156f) : w*.56f;
+                    relief.Hanging(x,b,head-1.06f*stock,h*.625f);
                 }
             }
+            mesh.RecalculateBounds();
+            return mesh;
         }
-        else if (timber)
+
+        float spring = h - rise;
+        Vector2[] Crown()
         {
-            // A round vermilion seal in a timber reveal, with a narrow brass rim.
-            var center = s.Origin + s.Up * (h*.54f) + s.Right * offset;
-            float size = r * rng.Range(.58f,.81f);
-            AddPrism(mesh, center, s.Right, s.Up, s.Normal, size, size*.96f, d*.41f, 40, s.UvScale, glint, capBottom:false);
-            AddPrism(mesh, center+s.Normal*(d*.41f), s.Right, s.Up, s.Normal, size*.90f, size*.87f, d*.22f,
-                40, s.UvScale, accent, capBottom:false);
-            for (int i = 0; i < 3; i++)
+            if (machine)
             {
-                float y = h * .17f + i * unit * 3;
-                Beam(offset-r,offset+r,y,y+unit,.03f,.48f,i == 0 ? glint : frame);
+                float cut = Math.Min(.42f * edge, rise * .64f);
+                float run = silhouette == 2 ? edge * .54f : cut;
+                return [new(-edge,spring), new(-edge+cut,spring+.43f*rise),
+                    new(edge-run,spring+.43f*rise), new(edge,spring)];
+            }
+            var path = new Vector2[17];
+            for (int i = 0; i < path.Length; i++)
+            {
+                float t = i / 8f - 1;
+                float v = timber ? t*t*t*t : profile == "lancet" ? 1-Math.Abs(t) : 1-t*t;
+                path[i] = new(t*edge, spring + (.07f + .47f*v) * rise);
+            }
+            return path;
+        }
+        var crown = Crown();
+        Fascia(crown, h - 3*unit, .26f, shadow);
+        Rib(crown, 4.25f, .16f, .75f, timber ? lacquer : frame);
+        Rib(crown, 1.1f, .73f, .91f, glint);
+        Beam(-w,w,h-5*unit,h,.015f,.90f,frame);
+        Beam(-w,w,0,7*unit,.01f,.78f,frame);
+        Beam(-w,w,6*unit,7.4f*unit,.72f,.89f,glint);
+
+        // Flared shoes, tapering shafts and spring blocks terminate at the
+        // same stations as the head. The room controls the pier rake.
+        foreach (int side in new[] { -1, 1 })
+        {
+            float x = side * (edge - 3*unit);
+            float a = x - side*unit*(silhouette == 1 ? 9 : 3);
+            float b = x - side*unit*(silhouette == 2 ? 10 : 0);
+            float y = side == 1 ? crown[^1].Y : crown[0].Y;
+            Vector2[] shaft = [new(a,7*unit),new(a,h*.28f),new(b,y-9*unit),new(x,y)];
+            Rib(shaft,5.6f,.015f,.67f,frame);
+            Rib(shaft,1.35f,.66f,.84f,timber ? lacquer : glint);
+            Beam(a-7*unit,a+7*unit,7*unit,17*unit,.02f,.98f,shadow);
+            Beam(a-7*unit,a+7*unit,15*unit,17*unit,.95f,1,glint);
+            Beam(x-8*unit,x+8*unit,y-6*unit,y+3*unit,.02f,.97f,frame);
+        }
+
+        float r = Math.Min(w * .52f, h * .31f);
+        float axis = (w-r) * rng.Range(.04f,w > h ? .32f : .15f) * (rng.NextFloat() < .5f ? 1 : -1);
+        float shoulder = edge - 20*unit;
+        if (timber)
+        {
+            // One relief landscape spans the long wall. Two ridges in different
+            // depth planes overlap the moon or the gate, like cut lacquer panels.
+            float drift = rng.Range(-.18f,.18f);
+            float y = h * .52f;
+            if (silhouette == 0)
+            {
+                Disc(axis,y,r*.79f,.02f,.24f,glint);
+                Disc(axis,y,r*.733f,.24f,.38f,lacquer);
+            }
+            if (silhouette == 1)
+            {
+                var arch = new Vector2[25];
+                for (int i = 0; i < arch.Length; i++)
+                {
+                    float angle = MathF.PI * (1.5f - 2f*i/(arch.Length-1));
+                    arch[i] = new(axis + MathF.Cos(angle)*r*.92f, y + MathF.Sin(angle)*r*.92f);
+                }
+                Rib(arch,4,.02f,.39f,lacquer);
+                Rib(arch,1,.38f,.49f,glint);
+            }
+            if (silhouette == 2)
+            {
+                float rail = y+r*.56f;
+                foreach (int side in new[] { -1, 1 })
+                {
+                    float x = axis + side * r * .73f;
+                    Beam(x-3*unit,x+3*unit,h*.22f,rail,.015f,.39f,lacquer);
+                }
+                Beam(axis-r,axis+r,rail-.28f*r,rail-.18f*r,.02f,.42f,frame);
+                Rib([new(axis-r,rail),new(axis-r*.64f,rail-3*unit),
+                    new(axis+r*.64f,rail-3*unit),new(axis+r,rail)],3,.04f,.48f,lacquer);
+            }
+            Vector2[] ridge = [new(-shoulder,h*.17f), new(shoulder*(-.77f+drift), h*.27f),
+                new(shoulder*(-.67f+drift),h*.29f),new(shoulder*(-.48f+drift),h*.44f),
+                new(shoulder*(-.38f+drift),h*.40f),new(shoulder*(-.25f+drift),h*.32f),
+                new(shoulder*.07f,h*.21f),new(shoulder*.36f,h*.30f),
+                new(shoulder*.52f,h*.29f),new(shoulder*.72f,h*.37f),new(shoulder,h*.19f)];
+            Fascia(ridge,7*unit,.51f,frame);
+            Rib(ridge,1.25f,.50f,.63f,glint);
+            Fascia([new(-shoulder,h*.23f),new(shoulder*drift,h*.124f),
+                new(shoulder*.73f,h*.265f), new(shoulder,h*.16f)],7*unit,.69f,shadow);
+        }
+        else if (machine)
+        {
+            // Two load paths lead from the plinth to the overhead crane rail.
+            // Keep one coloured return, with the intake on the principal wall.
+            float y = h * .36f;
+            float neck = Math.Min(shoulder*.63f,r*.9f);
+            foreach (int side in new[] { -1, 1 })
+            {
+                float x = side * shoulder;
+                float a = axis + side * neck;
+                if (silhouette == 1) (a,x) = (x,a);
+                Vector2[] spar = [new(a,7*unit),new(a,y),new(x,h*.65f),new(x,spring)];
+                Rib(spar,6,.015f,.60f,shadow);
+                Rib(spar,3.7f,.58f,.86f,side == 1 ? lacquer : frame);
+            }
+            float z = h * (silhouette == 2 ? .33f : .55f);
+            float left = axis-neck*.81f, right = axis+neck*.81f;
+            Beam(left,right,z-14*unit,z+14*unit,.01f,.47f,shadow);
+            for (int i = -2; i <= 2; i++)
+            {
+                float cy = z + i*5*unit;
+                Beam(left+unit,right-unit,cy-unit,cy+unit,.46f,.79f,i == 2 ? lens : glint);
             }
         }
         else
         {
-            // Botanical window. Two bowed mullions meet the same crown and shoe.
-            float mid = h * rng.Range(.42f,.58f);
+            // Connect every branch to the actual underside of the crown,
+            // interpolating along the same facets as the raised head moulding.
+            Vector2 Socket(float x)
+            {
+                float t = (x/edge+1)*8;
+                int i = Math.Clamp((int)t,0,crown.Length-2);
+                return Vector2.Lerp(crown[i],crown[i+1],t-i);
+            }
+            var key = Socket(axis);
             foreach (int side in new[] { -1, 1 })
             {
-                var arc = new Vector2[17];
-                for (int i = 0; i < arc.Length; i++)
+                var curve = new Vector2[15];
+                for (int i = 0; i < curve.Length; i++)
                 {
-                    float t = i / 16f;
-                    arc[i] = new(offset + side * r * .84f * 4*t*(1-t),
-                        rail + (h-2*rail)*t + (mid - h*.5f)*4*t*(1-t));
+                    float t = i / (curve.Length - 1f);
+                    float v = botanical ? t*t*(3-2*t) : t*t*t;
+                    float foot = side * shoulder;
+                    float x = foot + (key.X-foot)*v;
+                    float y = 7*unit + t*(key.Y-7*unit);
+                    curve[i] = new(x,y);
                 }
-                Edge(arc,3,.02f,.59f,shadow);
-                Edge(arc,1.24f,.58f,.74f,glint);
+                Rib(curve,5.25f,.015f,.54f,frame);
+                Rib(curve,1.6f,.53f,.72f,lacquer);
+                // The secondary ribs spring from the same shoe. One crown forks
+                // like a leaf, another follows a pointed or radial fan.
+                float x0 = side * shoulder;
+                float x1 = axis + side * r * .88f;
+                Vector2[] branch = silhouette switch
+                {
+                    1 => [new(x0,8*unit),new(axis,h*.54f),Socket(x1)],
+                    2 => [new(axis,8*unit),new(x1,h*.46f),key],
+                    _ => [new(x0,8*unit),new(axis,h*.54f)]
+                };
+                Rib(branch,2.1f,.03f,.81f,glint);
             }
-            Beam(offset-2*unit,offset+2*unit,rail,h-rail,.03f,.81f,frame);
-            Beam(offset-unit,offset+unit,mid-h*.12f,mid+h*.12f,.8f,.97f,accent);
+            if (silhouette == 0) Rib([new(axis,h*.54f),key],2.1f,.03f,.81f,glint);
+            float mid = h * (silhouette == 2 ? .46f : .54f);
+            Disc(axis,mid,r*.27f,.03f,.86f,shadow);
+            Disc(axis,mid,r*.18f,.86f,1,lens);
         }
         mesh.RecalculateBounds();
         return mesh;

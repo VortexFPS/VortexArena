@@ -28,6 +28,7 @@ public static partial class DecorSolver
         public required DecorVariantSpec BaseVariant { get; init; }
         public required DecorVariantSpec EffectiveVariant { get; init; }
         public required int Seed { get; init; }
+        public required int MapSeed { get; init; }
         public required float Detail { get; init; }
         public required float Wear { get; init; }
         public required float Clutter { get; init; }
@@ -359,9 +360,10 @@ public static partial class DecorSolver
 
         FitWallEnds(ctx, wallRuns, sampler);
 
-        // 3. Evaluate kit rules in deterministic order.
+        // 3. Settle loose fragments after the larger props that displace them.
         DecorKitRule[] sortedRules = ctx.Theme.KitRules
-            .OrderBy(static r => r.TargetClass)
+            .OrderBy(static r => IsScatterRule(r))
+            .ThenBy(static r => r.TargetClass)
             .ThenBy(static r => r.Kind)
             .ThenBy(static r => r.RuleId, StringComparer.Ordinal)
             .ToArray();
@@ -376,6 +378,7 @@ public static partial class DecorSolver
             {
                 case DecorTargetClass.Panel:
                     ApplyPanels(ctx, rule, roomSurfaces, sampler, paintedMasks, overrides, outPieces, outLights);
+                    ApplyServiceDetails(ctx, rule, roomSurfaces, sampler, paintedMasks, overrides, outPieces, outLights);
                     break;
                 case DecorTargetClass.WallFoot:
                     ApplyWallSweeps(ctx, rule, wallRuns, roomSurfaces, doorways, sampler, paintedMasks, overrides, outPieces, outLights);
@@ -403,6 +406,7 @@ public static partial class DecorSolver
                     break;
                 case DecorTargetClass.Doorway:
                     ApplyDoorwayRule(ctx, sampler, rule, roomFeatures, paintedMasks, overrides, outPieces, outLights);
+                    ApplyPortalFrames(ctx, rule, wallRuns, roomFeatures, sampler, paintedMasks, overrides, outPieces, outLights);
                     break;
                 case DecorTargetClass.Window:
                     ApplyWindowRule(ctx, rule, roomFeatures, sampler, paintedMasks, overrides, outPieces, outLights);
@@ -411,7 +415,11 @@ public static partial class DecorSolver
                     ApplyStairEdgeRule(ctx, sampler, rule, roomFeatures, paintedMasks, overrides, outPieces, outLights);
                     break;
                 case DecorTargetClass.FloorMargin:
-                    ApplyFloorMarginRule(map, ctx, rule, wallRuns, sampler, paintedMasks, overrides, outPieces, outLights);
+                    if (IsScatterRule(rule) || rule.ProfileOrModuleId == "moss_clump" &&
+                        rule.Kind == DecorKitRuleKind.FoliageCluster && ctx.Theme.Id is "canopy_lab" or "jungle_ruin")
+                        ApplyScatter(map, ctx, rule, wallRuns, roomSurfaces, roomFeatures, sampler, paintedMasks, overrides, outPieces, outLights);
+                    else
+                        ApplyFloorMarginRule(map, ctx, rule, wallRuns, sampler, paintedMasks, overrides, outPieces, outLights);
                     break;
                 case DecorTargetClass.Alcove:
                     ApplyAlcoveRule(ctx, rule, roomFeatures, wallRuns, sampler, paintedMasks, overrides, outPieces, outLights);
@@ -439,7 +447,8 @@ public static partial class DecorSolver
             && r.Kind == DecorKitRuleKind.Module && DecorKitGeometry.IsPanel(r.ProfileOrModuleId));
         var finish = panel == null ? default : new DecorFinish(panel.ProfileOrModuleId,
             ctx.Theme.ResolveMaterial(panel.SecondaryRole, ctx.BaseVariant)?.BaseTexture ?? string.Empty,
-            panel.LightColor, panel.Width, ctx.Detail);
+            panel.LightColor, panel.Width, ctx.Detail, Palette: ctx.Theme.Id,
+            Levels: DecorElevation.Levels(ctx.Room.FloorZ, roomSurfaces), Wear: ctx.Wear);
 
         for (int i = 0; i < roomSurfaces.Count; i++)
         {
@@ -526,7 +535,11 @@ public static partial class DecorSolver
                 SourceFaces = run.SourceFaces,
                 SurfaceRole = role,
                 ResolvedMaterial = matSpec,
-                Finish = panel == null ? default : finish with { Material = DecorMaterials.Select(ctx.Theme.Id, role) },
+                Finish = panel == null ? default : finish with
+                {
+                    Material = DecorMaterials.Select(ctx.Theme.Id, role),
+                    PipeAxis = DecorElevation.PipeAxis(run)
+                },
                 EffectiveGrade = effectiveGrade,
                 BlendMaskRgba = blendMask,
                 MaskProjection = host?.MaskProjection ?? frame?.Projection ?? default,
@@ -756,39 +769,72 @@ public static partial class DecorSolver
     {
         if (rule.Kind != DecorKitRuleKind.Sweep) return;
         bool head = rule.TargetClass == DecorTargetClass.WallHead;
+        var floors = head ? [] : surfaces.Where(static s => s.Class == SurfaceClass.Floor).ToArray();
+        var soffits = head ? [] : surfaces.Where(static s => s.Class == SurfaceClass.Ceiling).ToArray();
+        var decks = head ? new DeckSupport(sampler, surfaces) : null;
+        var mounts = sampler.FitFascias(ctx.Room.Id, head, ref walls);
         // A narrow fascia and a tall wall can share a coping. Fit one standard
         // section to a 32-unit course, leaving space below for the sill.
         float BandHeight(float height) => head ? Math.Min(rule.Height, Math.Min(18, height * .57f))
             : Math.Min(rule.Height, height * .40f);
         var strips = new List<WallStrip>();
+        var shortReturns = new HashSet<WallStrip>();
         var joints = new Dictionary<(int, int, int), List<WallStrip>>();
         static (int, int, int) Key(Vector3 p) =>
             ((int)MathF.Round(p.X * 4), (int)MathF.Round(p.Y * 4), (int)MathF.Round(p.Z * 4));
 
         foreach (var run in walls)
         {
-            if (!SpanFits(run.SpanLength, rule) || run.Height < 12f) continue;
-            if (head && run.HeadStart.Z - ctx.Room.FloorZ < MathF.Max(rule.MinHeightAboveFloor, 72)) continue;
-            if (!head && run.FootStart.Z > ctx.Room.FloorZ + 48 && run.Height < 48) continue;
-            float height = BandHeight(run.Height);
+            // At either end of a broad rounded deck, only a short straight
+            // may separate the bend from the next corner. Keep it provisionally
+            // and check the full length of the connected molding below.
+            bool shortReturn = head && run.SpanLength < rule.MinSpan &&
+                run.SpanLength >= Math.Max(16, rule.MinSpan * .5f) && run.Height >= 28 &&
+                decks!.Under((run.HeadStart + run.HeadEnd)*.5f - run.Normal * 5);
+            if ((!shortReturn && !SpanFits(run.SpanLength, rule)) || run.Height < 12f) continue;
+            bool mounted = mounts.TryGetValue(run.Id, out var mount);
+            bool CopingHeight(Vector3 p)
+            {
+                float min = Math.Max(rule.MinHeightAboveFloor, 72);
+                return p.Z - ctx.Room.FloorZ >= min ||
+                    (decks!.Under(p - run.Normal * 4) && sampler.ClearDrop(p + run.Normal * 12, min));
+            }
+            if (head && !CopingHeight((run.HeadStart + run.HeadEnd)*.5f)) continue;
+            bool highSill = !head && (mounted || (run.FootStart.Z > ctx.Room.FloorZ + 48 && run.Height < 48));
+            // A low plinth under a sloping tunnel wall can carry the same full
+            // section as the doorway. Require a floor below and wall above.
+            float height = highSill ? Math.Min(rule.Height, run.Height * .75f) : BandHeight(run.Height);
             float z = head ? run.HeadStart.Z - height : run.FootStart.Z;
             float relief = MathF.Min(rule.ReliefDepth, 8);
             var segments = new List<(Vector3 A, Vector3 B)>();
-            foreach (var strip in FittedStrips(ctx, run, z, height))
-                segments.AddRange(ClipPolylineAroundDoorways(strip.A, strip.B, run.Normal, relief, height, doorways));
+            if (!highSill)
+                foreach (var strip in FittedStrips(ctx, run, z, height))
+                    segments.AddRange(ClipPolylineAroundDoorways(strip.A, strip.B, run.Normal, relief, height, doorways));
             int mainCount = segments.Count;
             if (head)
             {
                 foreach (var strip in DecorWallLayout.LowerLedges(run, height))
-                    if (strip.A.Z + height - ctx.Room.FloorZ >= Math.Max(rule.MinHeightAboveFloor, 72))
+                    if (CopingHeight((strip.A + strip.B)*.5f + Vector3.UnitZ * height))
                         segments.AddRange(ClipPolylineAroundDoorways(strip.A, strip.B, run.Normal, relief, height, doorways));
+            }
+            else
+            {
+                foreach (var strip in DecorWallLayout.LandingStrips(run, floors, height, highSill))
+                    segments.AddRange(ClipPolylineAroundDoorways(strip.A, strip.B, run.Normal, relief, height, doorways));
             }
 
             int levelCount = segments.Count;
+            // A high, short wall can be the lowest course of a balcony.
+            // Restore its bottom trim only where a real underside meets it.
+            if (highSill && levelCount == 0 && mounted)
+                segments.AddRange(ClipPolylineAroundDoorways(mount.A, mount.B, run.Normal, relief, height, doorways));
+            else if (highSill && levelCount == 0)
+                foreach (var strip in DecorWallLayout.LandingStrips(run, soffits, height, true, underside: true))
+                    segments.AddRange(ClipPolylineAroundDoorways(strip.A, strip.B, run.Normal, relief, height, doorways));
             if (head)
                 DecorWallLayout.AppendRampReturns(run, height, segments, (start, end) =>
                 {
-                    if (Math.Min(start.Z, end.Z) + height - ctx.Room.FloorZ < Math.Max(rule.MinHeightAboveFloor, 72))
+                    if (!CopingHeight((start.Z < end.Z ? start : end) + Vector3.UnitZ * height))
                         return false;
                     var cut = ClipPolylineAroundDoorways(start, end, run.Normal, relief, height, doorways);
                     return cut.Count == 1 && Vector3.Distance(cut[0].A, cut[0].B) >= Vector3.Distance(start, end) - .01f;
@@ -799,17 +845,37 @@ public static partial class DecorSolver
                 if (Vector3.Distance(a, b) < MathF.Max(16, rule.MinSpan * 0.5f)) continue;
                 Vector3 mid = (a + b) * 0.5f;
                 if (!sampler.HasBacking(mid + Vector3.UnitZ * (height * 0.5f), run.Normal)) continue;
-                var anchor = DecorPieceAnchorId.Create(ctx.Room.Id, "wallrun", run.Id, rule.ProfileOrModuleId,
-                    rule.Kind, subSlot: i >= levelCount ? "ramp" : i >= mainCount ? "ledge" : head ? "head" : "foot",
+                bool landing = !head && i >= mainCount && i < levelCount;
+                if (landing)
+                {
+                    if (!sampler.HasTread(mid + run.Normal * (relief + 4), 2)) continue;
+                    if (highSill && !sampler.HasBacking(mid with { Z = run.HeadStart.Z + 2 }, run.Normal)) continue;
+                }
+                bool underside = !head && i >= levelCount;
+                // Even a heavy stone skirt must fit below the coping on a
+                // 32-unit deck. Carry that height onto its taller returns.
+                bool suspended = underside || (!head && !landing && mid.Z > ctx.Room.FloorZ + 48 &&
+                    !sampler.HasTread(mid + run.Normal * (relief + 4), 2));
+                float section = suspended ? Math.Min(height, 14) : height;
+                if (underside)
+                {
+                    bool Open(Vector3 p) => sampler.HasBacking(p - run.Normal * 6, -Vector3.UnitZ);
+                    if (!Open(mid) && !Open(Vector3.Lerp(a,b,.2f)) && !Open(Vector3.Lerp(a,b,.8f))) continue;
+                    if (run.Height < section + 18 && !sampler.HasBacking(mid with { Z = run.HeadStart.Z + 2 }, run.Normal)) continue;
+                }
+                string slot = i >= levelCount ? (head ? "ramp" : "soffit") : i >= mainCount ? (landing ? "landing" : "ledge") :
+                    head ? "head" : "foot";
+                var anchor = DecorPieceAnchorId.Create(ctx.Room.Id, "wallrun", run.Id, rule.ProfileOrModuleId, rule.Kind, slot,
                     slotIndex: i >= levelCount ? i - levelCount : i >= mainCount ? i - mainCount : mainCount > 1 ? i : null);
                 if (!EvaluateCandidateDecision(ctx, rule, anchor, mid, masks, overrides, out var ov,
                     out string profile, out bool pinned, out bool swapped)) continue;
                 if (!DecorKitGeometry.IsKnownSweepProfile(profile)) profile = rule.ProfileOrModuleId;
                 // Material boundaries on a continuous wall are not ledges.
-                if (ov == null && sampler.HasBacking(mid + Vector3.UnitZ * (head ? height + 2 : -2), run.Normal))
+                if (!landing && !underside && ov == null && sampler.HasBacking(mid + Vector3.UnitZ * (head ? height + 2 : -2), run.Normal))
                     continue;
-                var segment = new WallStrip(a, b, run.Normal, height, relief, anchor, ov, profile, pinned, swapped);
+                var segment = new WallStrip(a, b, run.Normal, section, relief, anchor, ov, profile, pinned, swapped);
                 strips.Add(segment);
+                if (shortReturn) shortReturns.Add(segment);
                 foreach (var point in new[] { a, b })
                 {
                     if (!joints.TryGetValue(Key(point), out var at)) joints[Key(point)] = at = new();
@@ -818,9 +884,10 @@ public static partial class DecorSolver
             }
         }
 
-        foreach (var run in surfaces)
+        foreach (var run in sampler.Map.Surfaces)
         {
-            if (!run.IsPatch || run.Class != SurfaceClass.Wall || ctx.KeepCustomTextures) continue;
+            if (!run.IsPatch || run.Class != SurfaceClass.Wall || ctx.KeepCustomTextures || run.Ignored) continue;
+            if (run.RoomId != ctx.Room.Id && (run.Height > 64.05f || sampler.Map.FindRoom(run.RoomId)?.Ignored != false)) continue;
             if (!sampler.Patches.TryGetValue(run.SourceFaces[0].FaceIndex, out var patch)) continue;
             var path = VerticalRound(patch, run, head);
             if (path == null) continue;
@@ -832,6 +899,9 @@ public static partial class DecorSolver
                 !joints.TryGetValue(Key(path[^1]), out var right) || right.Count != 1) continue;
             var l = left[0];
             var r = right[0];
+            // A 32-unit patch is often only the lowest of several stacked
+            // courses. The adjoining sills define the section at this joint.
+            if (!head && l.Height <= run.Height * .75f) h = l.Height;
             if (l.Override != null || r.Override != null ||
                 l.Height != h || r.Height != h || l.Relief != r.Relief || l.Profile != r.Profile ||
                 Key(l.B) != Key(path[0]) || Key(r.A) != Key(path[^1])) continue;
@@ -892,6 +962,7 @@ public static partial class DecorSolver
                 chain.Add((current,a,b,distance));
                 distance += Vector3.Distance(a,b);
             }
+            if (distance < rule.MinSpan && chain.All(part => shortReturns.Contains(part.Strip))) continue;
             float scale = ResolveUvScale(ctx, rule.MaterialRole);
             if (ReferenceEquals(next,start)) scale = Math.Max(1, MathF.Round(distance*scale)) / distance;
             foreach (var (s,a,b,offset) in chain)
@@ -900,10 +971,13 @@ public static partial class DecorSolver
                 var mesh = DecorKitGeometry.GenerateSweep(s.Profile, [a,b], s.Normal, s.Relief, s.Height,
                     material, grade, uvScale: scale, profileUpHint: Vector3.UnitZ,
                     startJoin: Join(s,s.A)?.Normal, endJoin: Join(s,s.B)?.Normal, textureOffset: offset,
-                    verticalSection: s.Anchor.SubSlot == "ramp");
+                    verticalSection: Math.Abs(a.Z - b.Z) > .01f);
                 var piece = FinalizeAndAddPiece(ctx, rule, s.Anchor, s.Profile, s.Override, s.Pinned, s.Swapped, mesh,
                     (a+b)*.5f, s.Normal, pieces, lights);
                 if (piece != null) piece.RoundSupports = s.RoundSupports;
+                if (piece != null && decks != null && s.Override == null)
+                    AddDeckInlay(ctx, rule, s, a, b, Join(s, s.A), Join(s, s.B), offset, scale, decks,
+                        material, grade, masks, overrides, pieces, lights);
             }
         }
     }
@@ -930,7 +1004,10 @@ public static partial class DecorSolver
 
             if (rule.Kind is DecorKitRuleKind.LightFixture or DecorKitRuleKind.FoliageCluster or DecorKitRuleKind.Prop)
             {
-                float spacing = rule.Spacing > 0f ? rule.Spacing : 192f;
+                // A zero spacing on hanging growth explicitly requests the whole measured ledge.
+                float spacing = rule.Spacing > 0f ? rule.Spacing :
+                    rule.Kind == DecorKitRuleKind.FoliageCluster ? Math.Max(1, run.SpanLength) : 192f;
+                if (rule.ProfileOrModuleId == "alien_tendrils") spacing *= 1.95f;
                 int count = Math.Clamp((int)MathF.Floor(run.SpanLength / spacing), 1, 12);
                 for (int slot = 0; slot < count; slot++)
                 {
@@ -957,12 +1034,24 @@ public static partial class DecorSolver
                     int pieceSeed = DecorDeterministicHash.DerivePieceSeed(ctx.Seed, ctx.Room.Id, anchor.AnchorKey);
                     ResolvePieceMaterial(ctx, rule.MaterialRole, out string matName, out DecorColorGrade grade);
 
+                    Vector2? hangingSize = null;
+                    float crest = 0;
+                    if (effProfile is "hanging_vines" or "alien_tendrils" or "spider_web")
+                    {
+                        if (!FitHangingGrowth(ctx, rule, sampler, paintedMasks, run.Normal, run.SpanLength / count,
+                            scale, pieceSeed, effProfile == "spider_web", isPinned, ref mountPos, out var measured))
+                            continue;
+                        hangingSize = measured;
+                        if (effProfile == "hanging_vines")
+                            crest = CrestClearance(ctx, sampler, paintedMasks, mountPos, run.Normal, measured.X, isPinned);
+                    }
                     DecorMeshData mesh = DecorKitGeometry.GenerateProp(
-                        effProfile, mountPos, run.Normal, Vector3.UnitZ, scale, pieceSeed, matName, grade);
+                        effProfile, mountPos, run.Normal, Vector3.UnitZ, scale, pieceSeed, matName, grade, hangingSize,
+                        splitLeaves: ctx.Theme.Id == "jungle_ruin", crestClearance: crest);
 
                     // A riser can have backing at its top but only a few units of air
                     // below. Check the generated drop, including the two outer strands.
-                    if (rule.Kind == DecorKitRuleKind.FoliageCluster && ov == null && !mesh.IsEmpty)
+                    if (rule.Kind == DecorKitRuleKind.FoliageCluster && hangingSize == null && ov == null && !mesh.IsEmpty)
                     {
                         var edge = Vector3.Cross(Vector3.UnitZ, run.Normal);
                         float half = Vector3.Dot(mesh.BoundsMax - mesh.BoundsMin, Vector3.Abs(edge)) * .4f;
@@ -1343,11 +1432,32 @@ public static partial class DecorSolver
                 Vector3 up = isPendant ? Vector3.UnitZ : Vector3.UnitX;
 
                 DecorMeshData mesh = DecorKitGeometry.GenerateProp(
-                    effProfile, pos, fwd, up, scale, pieceSeed, matName, grade);
+                    effProfile, pos, fwd, up, scale, pieceSeed, matName, grade, fixtureTheme: ctx.Theme.Id);
 
                 FinalizeAndAddPiece(ctx, rule, anchor, effProfile, ov, isPinned, isSwapped, mesh, pos, -Vector3.UnitZ, outPieces, outLights);
             }
         }
+    }
+
+    // Voxel neighbours can belong to a nearby passage on the far side of a
+    // wall. A wrap needs exposed, backed faces along the actual shaft. A
+    // concealed pier otherwise leaves two detached gold blocks near the roof.
+    private static bool CanWrapPillar(InterpretedFeature p, DecorFieldSampler sampler, float depth)
+    {
+        if (p.FromBlockLayer) return true;
+        var right = p.TangentRight;
+        var forward = p.FacingNormal;
+        int supported = 0;
+        float offset = Math.Clamp(depth + 1, 3, 10);
+        foreach (var side in new[] { right, -right, forward, -forward })
+        {
+            float half = .5f * (Math.Abs(Vector3.Dot(side,right)) > .5f ? p.Width : p.Depth);
+            var center = p.Center + half*side;
+            var rise = Vector3.UnitZ * (.5f*p.Height - Math.Min(10, p.Height*.1f));
+            if (sampler.HasBacking(center,side,offset) && sampler.HasBacking(center+rise,side,offset)
+                && sampler.HasBacking(center-rise,side,offset)) supported++;
+        }
+        return supported >= 3;
     }
 
     private static void ApplyPillarRule(
@@ -1388,6 +1498,7 @@ public static partial class DecorSolver
 
                 ResolvePieceMaterial(ctx, rule.MaterialRole, out string matName, out DecorColorGrade grade);
                 float relief = MathF.Min(rule.ReliefDepth, 8f);
+                if (!isPinned && !CanWrapPillar(pillar, sampler, relief)) continue;
                 var spec = new DecorModuleSpec(
                     Origin: baseCenter,
                     Right: pillar.TangentRight.LengthSquared() > 0.1f ? pillar.TangentRight : Vector3.UnitX,
@@ -1624,37 +1735,55 @@ public static partial class DecorSolver
             InterpretedFeature stair = roomFeatures[i];
             if (stair.Kind != InterpretedFeatureKind.Stairs)
                 continue;
-            if (!SpanFits(stair.Depth, rule))
+            if (!SpanFits(stair.Depth, rule) || stair.StepCount < 2)
                 continue;
 
             Vector3 fwd = DecorKitGeometry.SafeNormalize(stair.FacingNormal, Vector3.UnitX);
             Vector3 right = DecorKitGeometry.SafeNormalize(stair.TangentRight, Vector3.UnitY);
             float halfW = stair.Width * 0.5f;
             float halfD = stair.Depth * 0.5f;
-            float railZOffset = 1f;
+            float rise = stair.Height / stair.StepCount;
+            float run = stair.Depth / stair.StepCount;
+            float relief = MathF.Min(rule.ReliefDepth, 6f);
+            float height = MathF.Min(rule.Height > 0f ? rule.Height : 6f, 10f);
 
             for (int side = 0; side < 2; side++)
             {
                 float sgn = side == 0 ? -1f : 1f;
                 string sideName = side == 0 ? "left" : "right";
-                Vector3 edgeCenter = new(stair.Center.X, stair.Center.Y, stair.BoundsMin.Z);
-                Vector3 p0 = edgeCenter + right * (sgn * halfW) - fwd * halfD + new Vector3(0f, 0f, railZOffset);
-                Vector3 p1 = edgeCenter + right * (sgn * halfW) + fwd * halfD + new Vector3(0f, 0f, stair.Height + railZOffset);
-                Vector3 mid = (p0 + p1) * 0.5f;
                 Vector3 inwardNormal = -right * sgn;
-
-                // Step clusters can include parallel flights and gaps. Require real treads
-                // just inside this edge along the entire run before placing a sloping trim.
-                float step = stair.Height / Math.Max(1, stair.StepCount);
-                float tolerance = Math.Clamp(step + 3f, 8f, 24f);
-                int count = Math.Clamp((int)MathF.Ceiling(stair.Depth / 16f), 3, 128);
+                // The lowest detected tread is already one rise above the floor.
+                // Seat the rail on the noses, from the first riser to the last.
+                var advance = fwd * run + Vector3.UnitZ * rise;
+                var p1 = stair.Center with { Z = stair.BoundsMax.Z };
+                p1 += right * (sgn * halfW) + fwd * (halfD - run);
+                var p0 = p1 - advance * (stair.StepCount - 1);
                 bool supported = true;
-                for (int sample = 0; sample < count; sample++)
+                for (int sample = 0; sample < stair.StepCount; sample++)
                 {
-                    Vector3 at = Vector3.Lerp(p0, p1, (sample + 0.5f) / count) + inwardNormal * 4f;
-                    if (!sampler.HasTread(at, tolerance)) { supported = false; break; }
+                    var nose = p0 + advance * sample + inwardNormal * 3;
+                    if (!sampler.HasTread(nose + fwd * Math.Min(2, run * .25f), 1.5f))
+                    {
+                        supported = false;
+                        break;
+                    }
                 }
                 if (!supported) continue;
+                // Some builders already enclose the steps in a continuous
+                // inclined stone stringer. Place the bar flush on that slope.
+                var basePoint = p0 - advance;
+                bool stringer = true;
+                for (int j = 0; j < stair.StepCount * 2; j++)
+                {
+                    var point = basePoint + advance * ((j+.5f) * .5f) - inwardNormal * (relief * .5f);
+                    if (!sampler.HasBacking(point, Vector3.UnitZ, 5)) { stringer = false; break; }
+                }
+                if (stringer)
+                {
+                    p0 = basePoint - inwardNormal * relief;
+                    p1 -= inwardNormal * relief;
+                }
+                Vector3 mid = (p0 + p1) * .5f;
                 var anchor = DecorPieceAnchorId.Create(ctx.Room.Id, "stair", stair.Id, rule.ProfileOrModuleId, rule.Kind, subSlot: sideName);
                 if (!EvaluateCandidateDecision(ctx, rule, anchor, mid, paintedMasks, overrides,
                         out DecorPieceOverride? ov, out string effProfile, out bool isPinned, out bool isSwapped))
@@ -1664,17 +1793,19 @@ public static partial class DecorSolver
                     effProfile = rule.ProfileOrModuleId;
 
                 ResolvePieceMaterial(ctx, rule.MaterialRole, out string matName, out DecorColorGrade grade);
-                float relief = MathF.Min(rule.ReliefDepth, 6f);
+                // The rail_bar section begins at 20% of its nominal height.
+                float lift = effProfile == "rail_bar" ? height * .2f : 0;
+                var inset = Vector3.UnitZ * (lift + .1f);
                 DecorMeshData mesh = DecorKitGeometry.GenerateSweep(
                     effProfile,
-                    new[] { p0, p1 },
+                    new[] { p0 - inset, p1 - inset },
                     inwardNormal,
                     relief,
-                    MathF.Min(rule.Height > 0f ? rule.Height : 6f, 10f),
+                    height,
                     matName,
                     grade,
                     uvScale: ResolveUvScale(ctx, rule.MaterialRole),
-                    profileUpHint: Vector3.UnitZ);
+                    profileUpHint: Vector3.UnitZ, verticalSection: true);
 
                 FinalizeAndAddPiece(ctx, rule, anchor, effProfile, ov, isPinned, isSwapped, mesh, mid, inwardNormal, outPieces, outLights);
             }
@@ -1712,7 +1843,17 @@ public static partial class DecorSolver
             int slots = Math.Clamp((int)MathF.Floor(run.SpanLength / spacing), 1, 8);
             for (int slot = 0; slot < slots; slot++)
             {
-                float frac = (slot + 0.5f) / slots;
+                var anchor = DecorPieceAnchorId.Create(ctx.Room.Id, "floormargin", run.Id, rule.ProfileOrModuleId, rule.Kind, slotIndex: slot);
+                // Vary the root sites by rule and structural anchor. Position stays
+                // stable when a tuft is pinned, moved or survives a seed reroll.
+                float shift = 0;
+                if (rule.Kind == DecorKitRuleKind.FoliageCluster && run.SpanLength > 0)
+                {
+                    float room = MathF.Max(0, .5f - 24 * slots / run.SpanLength);
+                    float jitter = DecorDeterministicHash.UnitFloat(0, ctx.Room.Id, anchor.AnchorKey + ":" + rule.RuleId) - .5f;
+                    shift = jitter * MathF.Min(.72f, room * 2);
+                }
+                float frac = (slot + .5f + shift) / slots;
                 Vector3 wallPt = Vector3.Lerp(run.FootStart, run.FootEnd, frac);
                 float wallOffset = isHeavySolid ? 16f : 10f;
                 Vector3 pos = wallPt + run.Normal * wallOffset;
@@ -1722,12 +1863,16 @@ public static partial class DecorSolver
                     continue;
 
                 if (!sampler.HasBacking(pos, Vector3.UnitZ)) continue;
-                // A stair riser is a vertical polygon too. Require a full-height
-                // backing and a level footprint, including the outer edge of the pot.
-                if (rule.Kind == DecorKitRuleKind.FoliageCluster &&
-                    (run.Height < 40 || !sampler.HasBacking(wallPt + Vector3.UnitZ * 32, run.Normal) ||
-                     !sampler.HasBacking(pos + run.Normal * 8, Vector3.UnitZ))) continue;
-                var anchor = DecorPieceAnchorId.Create(ctx.Room.Id, "floormargin", run.Id, rule.ProfileOrModuleId, rule.Kind, slotIndex: slot);
+                // Reject risers and narrow steps, including ground missing beneath
+                // either end of the moss pad or grass roots.
+                if (rule.Kind == DecorKitRuleKind.FoliageCluster)
+                {
+                    var side = Vector3.Cross(Vector3.UnitZ, run.Normal) * 16;
+                    if (run.Height < 40 || !sampler.HasBacking(wallPt + Vector3.UnitZ * 32, run.Normal)
+                        || !sampler.HasBacking(pos + run.Normal * 8, Vector3.UnitZ)
+                        || !sampler.HasBacking(pos + side, Vector3.UnitZ) || !sampler.HasBacking(pos - side, Vector3.UnitZ))
+                        continue;
+                }
                 float boost = rule.ScaleDial == DecorDialKind.Greenery
                     ? ComputeGreenerySiteBoost(sampler, pos, Vector3.UnitZ, paintedMasks, ctx.Room.Key)
                     : 1f;
@@ -2103,7 +2248,7 @@ public static partial class DecorSolver
     {
         return profileId.ToLowerInvariant() switch
         {
-            "ceiling_pendant" => anchorPos - Vector3.UnitZ * 34f,
+            "ceiling_pendant" => new Vector3(anchorPos.X,anchorPos.Y,mesh.BoundsMin.Z-1.75f),
             "brazier" => anchorPos + Vector3.UnitZ * 38f,
             "torch_sconce" => anchorPos + normal * 14f + Vector3.UnitZ * 14f,
             "steampunk_lantern" => anchorPos + normal * 14f,
@@ -2362,6 +2507,7 @@ public static partial class DecorSolver
             BaseVariant = baseVariant,
             EffectiveVariant = effVariant,
             Seed = roomOv?.Seed ?? recipe.Seed,
+            MapSeed = recipe.Seed,
             Detail = detail,
             Wear = wear,
             Clutter = clutter,

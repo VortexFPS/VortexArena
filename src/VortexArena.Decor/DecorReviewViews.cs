@@ -8,6 +8,46 @@ public readonly record struct DecorReviewView(string Kind, string Source, Vector
 
 public static class DecorReviewViews
 {
+    /// <summary>Find a grounded camera looking at one of the larger debris
+    /// clusters so reviewers can check contact, scale and material response.</summary>
+    public static DecorReviewView? Scatter(DecorFieldSampler fields, DecorSolution solved)
+    {
+        var surfaces = fields.Map.Surfaces.ToDictionary(s => s.Id);
+        var curves = PatchIndex(fields);
+        foreach (var piece in solved.Pieces.Where(p => DecorKitGeometry.IsScatterProp(p.ProfileOrModuleId))
+                     .OrderByDescending(p => p.Mesh.Indices.Count).ThenBy(p => p.PieceId,StringComparer.Ordinal))
+        {
+            if (!DecorPieceAnchorId.TryParse(piece.PieceId,out var id) ||
+                !surfaces.TryGetValue(id.AnchorIndex,out var wall)) continue;
+            var target = (piece.BoundsMin + piece.BoundsMax)*.5f + Vector3.UnitZ;
+            var probe = target + wall.Normal * 46 + Vector3.UnitZ * 52;
+            if (!fields.TryCameraEye(probe,out var eye) || eye.Z - target.Z < 24) continue;
+            Vector3 side = Vector3.Cross(wall.Normal, Vector3.UnitZ);
+            bool Clear(Vector3 point)
+            {
+                var delta = point - eye;
+                return fields.ClearCamera(eye, Vector3.Normalize(delta), delta.Length())
+                    && !VmapPicking.IsOccluded(curves, eye, point);
+            }
+            // A single centre ray can slip through a hairline gap between pipes.
+            if (Clear(target) && Clear(target - side * 26) && Clear(target + side * 26) &&
+                !VmapPicking.IsOccluded(curves, eye - side * 20, eye + side * 20))
+                return new DecorReviewView("litter",piece.PieceId,eye,target);
+        }
+        return null;
+    }
+
+    private static VmapPickIndex PatchIndex(DecorFieldSampler fields)
+    {
+        // Patches (e.g. the pipes in Nexball Arena) can obscure a view without blocking
+        // movement. Reuse the editor's tessellated picking geometry for these rays only.
+        var curves = new VmapPickIndex();
+        var patchDoc = new VmapDocument();
+        patchDoc.Patches.AddRange(fields.Patches.Values);
+        curves.EnsureBuilt(patchDoc, 0);
+        return curves;
+    }
+
     // Search on both sides of a feature. Validate the eye and the ray against the original brush
     // planes as well as the adaptive grid. A large grid cell can straddle a wall or a stair riser.
     public static IReadOnlyList<DecorReviewView> Select(DecorFieldSampler fields)
@@ -16,12 +56,7 @@ public static class DecorReviewViews
         var grid = map.Voxels;
         var result = new List<DecorReviewView>(4);
         var up = Vector3.UnitZ;
-        // Patches (e.g. the pipes in Nexball Arena) can obscure a view without blocking
-        // movement. Reuse the editor's tessellated picking geometry for these rays only.
-        var curves = new VmapPickIndex();
-        var patchDoc = new VmapDocument();
-        patchDoc.Patches.AddRange(fields.Patches.Values);
-        curves.EnsureBuilt(patchDoc, 0);
+        var curves = PatchIndex(fields);
         Vector3[] clearance = [Vector3.UnitX, Vector3.UnitY, up];
 
         bool Valid(Vector3 p, Vector3 target)

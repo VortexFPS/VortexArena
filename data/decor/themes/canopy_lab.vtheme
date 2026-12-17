@@ -388,10 +388,10 @@ theme "canopy_lab" {
     greenery_bias 1.4
     light_warmth 0
     brightness 1
-    sun_color 1.12 1.08 0.99
-    sun_direction 0.58 -0.42 0.7
-    ambient_color 0.375 0.41 0.43
-    fog_color 0.35 0.48 0.29
+    sun_color 1.17 1.02 0.83
+    sun_direction -0.51 0.21 0.85
+    ambient_color 0.2 0.245 0.31
+    fog_color 0.19 0.32 0.31
     fog_density 0.00035
     sky "textures/skies/exosystem"
   }
@@ -640,7 +640,7 @@ theme "canopy_lab" {
       dial_sensitivity 0.8
       soft true
       emits_light true
-      light_color 0.94 1 1.1
+      light_color 1.43 0.79 0.42
       light_intensity 1.6
       light_radius 380
       reason "A pendant grow light hangs below the ceiling."
@@ -698,18 +698,18 @@ theme "canopy_lab" {
       material_role Detail
       secondary_role WallUpper
       relief_depth 10
-      width 40
-      height 88
-      spacing 160
-      min_span 64
+      width 520
+      height 211
+      spacing 320
+      min_span 96
       max_span 0
       min_height 108
-      density_weight 0.42
+      density_weight 0.55
       dial Greenery
       dial_sensitivity 1.4
       soft true
       emits_light false
-      reason "Vines hang from the top of the wall."
+      reason "A creeping runner anchors uneven vines along the supported lip of this wall."
     }
     rule "canopy_lab_ivy" {
       kind FoliageCluster
@@ -734,7 +734,7 @@ theme "canopy_lab" {
     rule "canopy_lab_ferns" {
       kind FoliageCluster
       target FloorMargin
-      profile "fern_cluster"
+      profile "grass_tuft"
       material_role Detail
       secondary_role Floor
       relief_depth 14
@@ -749,7 +749,7 @@ theme "canopy_lab" {
       dial_sensitivity 1.35
       soft true
       emits_light false
-      reason "A cluster of ferns grows beside the wall."
+      reason "Short grass grows in the floor seam."
     }
     rule "canopy_lab_moss" {
       kind FoliageCluster
@@ -770,6 +770,26 @@ theme "canopy_lab" {
       soft true
       emits_light false
       reason "Moss gathers along the floor seam."
+    }
+    rule "canopy_lab_scatter" {
+      kind Prop
+      target FloorMargin
+      profile "forest_litter"
+      material_role Detail
+      secondary_role Floor
+      relief_depth 7
+      width 128
+      height 7
+      spacing 208
+      min_span 80
+      max_span 0
+      min_height 0
+      density_weight 1.42
+      dial Clutter
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Tufts of moss and fallen leaves gather at the base of the wall."
     }
   }
 }

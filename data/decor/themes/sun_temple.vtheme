@@ -454,6 +454,29 @@ theme "sun_temple" {
   }
 
   kit {
+    rule "sun_temple_downlight" {
+      kind LightFixture
+      target CeilingCenter
+      profile "ceiling_pendant"
+      material_role Detail
+      secondary_role MetalAccent
+      relief_depth 14
+      width 22
+      height 32
+      spacing 288
+      min_span 128
+      max_span 0
+      min_height 144
+      density_weight 0.8
+      dial Detail
+      dial_sensitivity 0.8
+      soft true
+      emits_light true
+      light_color 1.18 0.89 0.5
+      light_intensity 1.26
+      light_radius 350
+      reason "Pendant lights pool under the deep overhangs between routes."
+    }
     rule "sun_temple_panels" {
       kind Module
       target Panel
@@ -723,6 +746,26 @@ theme "sun_temple" {
       soft true
       emits_light false
       reason "Lapis-and-gold ceremonial pennant hangs gracefully beside sun pillars."
+    }
+    rule "sun_temple_scatter" {
+      kind Prop
+      target FloorMargin
+      profile "rubble_fan"
+      material_role Detail
+      secondary_role Floor
+      relief_depth 7
+      width 116
+      height 7
+      spacing 208
+      min_span 80
+      max_span 0
+      min_height 0
+      density_weight 1.18
+      dial Clutter
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Broken stone and fine chips gather at the foot of weathered masonry."
     }
   }
 }

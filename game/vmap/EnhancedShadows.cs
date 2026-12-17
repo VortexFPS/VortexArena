@@ -11,7 +11,7 @@ internal static class EnhancedShadows
 
     public static void Sun(DirectionalLight3D sun, MapLighting settings)
     {
-        bool high = settings.Quality == 2 && Forward;
+        bool high = settings.Quality > 0 && Forward;
         sun.DirectionalShadowMode = high ? DirectionalLight3D.ShadowMode.Parallel4Splits
             : DirectionalLight3D.ShadowMode.Parallel2Splits;
         sun.DirectionalShadowMaxDistance = high ? 2560 : 2048;
@@ -23,13 +23,16 @@ internal static class EnhancedShadows
             sun.DirectionalShadowSplit2 = .4f;
             sun.DirectionalShadowSplit3 = .68f;
         }
-        sun.DirectionalShadowBlendSplits = high;
+        // Arena units are substantially smaller than metres. Let distant
+        // overhead casters reach the narrow frustum of a zoomed weapon.
+        sun.DirectionalShadowPancakeSize = 640;
+        sun.DirectionalShadowBlendSplits = Forward;
         sun.ShadowNormalBias = .65f;
         sun.ShadowBias = .025f;
         sun.LightEnergy *= 1.95f;
         // A finite angular diameter enables Godot's contact-hardening filter.
         sun.LightAngularDistance = settings.Quality > 0 && Forward ? .53f : 0;
-        sun.ShadowBlur = 1.15f;
+        sun.ShadowBlur = high ? 1.62f : 1.15f;
     }
 
     public static void Local(OmniLight3D light, MapLighting settings)

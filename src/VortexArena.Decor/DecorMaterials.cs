@@ -32,7 +32,7 @@ public sealed record DecorMaterials(int Size, byte[] ColorMetal, byte[] NormalHe
 
     private static float Unit(float x) => Math.Clamp(x, 0, 1);
     private static byte Encode(float x) => (byte)(Unit(x) * 255 + .5f);
-    private static float Hash(int x, int y)
+    internal static float Hash(int x, int y)
     {
         uint v = unchecked((uint)x * 0x9e3779b1 ^ (uint)y * 0x85ebca77);
         v ^= v >> 16;
@@ -42,7 +42,7 @@ public sealed record DecorMaterials(int Size, byte[] ColorMetal, byte[] NormalHe
     }
 
     // Integer frequencies make the warped coordinates periodic in both directions.
-    private static float Noise(float u, float v, int nx, int ny)
+    internal static float Noise(float u, float v, int nx, int ny)
     {
         float x = u * nx, y = v * ny;
         int i = (int)MathF.Floor(x), j = (int)MathF.Floor(y);

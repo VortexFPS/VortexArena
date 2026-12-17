@@ -4,18 +4,12 @@ namespace VortexArena.Decor;
 
 public static partial class DecorKitGeometry
 {
-    /// <summary>True when a procedural prop/foliage id is classified as a non-blocking soft piece.</summary>
-    public static bool IsSoftProp(string? propId)
-    {
-        if (string.IsNullOrEmpty(propId))
-            return false;
-        return propId.ToLowerInvariant() switch
-        {
-            "hanging_vines" or "moss_clump" or "ivy_patch" or "fern_cluster"
-                or "wall_banner" or "ceiling_pendant" => true,
-            _ => false,
-        };
-    }
+    public static bool IsOrganicProp(string? id) => id?.ToLowerInvariant() is
+        "hanging_vines" or "ivy_patch" or "moss_clump" or "fern_cluster"
+        or "alien_tendrils" or "spider_web" or "grass_tuft" or "spore_cluster";
+
+    public static bool IsSoftProp(string? propId) => IsOrganicProp(propId)
+        || propId?.ToLowerInvariant() is "wall_banner" or "ceiling_pendant";
 
     /// <summary>
     /// Generate a stylized low-poly procedural prop, lighting fixture, or soft foliage cluster mesh
@@ -29,6 +23,10 @@ public static partial class DecorKitGeometry
     /// <param name="seed">Deterministic PRNG seed for subtle organic variation in foliage and stacks.</param>
     /// <param name="materialName">Material assigned to the returned mesh.</param>
     /// <param name="colorGrade">Optional colour grading attached to the mesh.</param>
+    /// <param name="hangingSize">Optional measured width and available drop in world units for hanging growth.</param>
+    /// <param name="splitLeaves">Grow a tropical split-leaf vine instead of a heart-leaf vine.</param>
+    /// <param name="crestClearance">Measured free height above an exposed planted ledge.</param>
+    /// <param name="fixtureTheme">Fitted lantern family for a themed ceiling fixture.</param>
     public static DecorMeshData GenerateProp(
         string propId,
         Vector3 origin,
@@ -37,7 +35,11 @@ public static partial class DecorKitGeometry
         float scale = 1f,
         int seed = 0,
         string materialName = "",
-        DecorColorGrade? colorGrade = null)
+        DecorColorGrade? colorGrade = null,
+        Vector2? hangingSize = null,
+        bool splitLeaves = false,
+        float crestClearance = 0,
+        string fixtureTheme = "")
     {
         if (!IsKnownProp(propId))
             throw new ArgumentException($"Unknown prop id '{propId}'.", nameof(propId));
@@ -71,7 +73,8 @@ public static partial class DecorKitGeometry
                 BuildWallLampTech(mesh, origin, r, f, u, s, uv);
                 break;
             case "ceiling_pendant":
-                BuildCeilingPendant(mesh, origin, r, f, u, s, uv);
+                if (!BuildCagedLantern(mesh, origin, r, f, u, s, uv, fixtureTheme))
+                    BuildCeilingPendant(mesh, origin, r, f, u, s, uv);
                 break;
             case "neon_strip":
                 BuildNeonStrip(mesh, origin, r, f, u, s, uv);
@@ -118,9 +121,29 @@ public static partial class DecorKitGeometry
                 BuildRuneTablet(mesh, origin, r, f, u, s, uv);
                 break;
 
-            // Greenery / plant growth (4 — all IsSoft = true)
+            case string id when IsScatterProp(id):
+                BuildScatter(mesh, id, origin, r, f, u, s, 112 * s, null, ref rng, fixtureTheme);
+                break;
+
             case "hanging_vines":
-                BuildHangingVines(mesh, origin, r, f, u, s, uv, ref rng);
+            case "alien_tendrils":
+            case "spider_web":
+                Vector2 extent = hangingSize ?? new Vector2(96, 112) * s;
+                if (!float.IsFinite(extent.X) || !float.IsFinite(extent.Y) || extent.X < 18 * s || extent.Y < 14 * s)
+                    return mesh;
+                if (propId.Equals("spider_web", StringComparison.OrdinalIgnoreCase))
+                    BuildWeb(mesh, origin, r, f, u, s, extent, ref rng);
+                else if (propId.Equals("alien_tendrils", StringComparison.OrdinalIgnoreCase))
+                    BuildBroodNest(mesh, origin, r, f, u, s, extent, ref rng);
+                else
+                    BuildCurtain(mesh, origin, r, f, u, s, extent, splitLeaves,
+                        float.IsFinite(crestClearance) ? Math.Clamp(crestClearance, 0, 96) : 0, ref rng);
+                break;
+            case "spore_cluster":
+                BuildSporeCluster(mesh, origin, r, f, u, s, uv, ref rng);
+                break;
+            case "grass_tuft":
+                BuildGrass(mesh, origin, r, f, u, s, ref rng);
                 break;
             case "moss_clump":
                 BuildMossClump(mesh, origin, r, f, u, s, uv, ref rng);
@@ -587,98 +610,112 @@ public static partial class DecorKitGeometry
     //  Greenery / Plant Growth (ALL tagged IsSoft = true, scaled cleanly by Greenery dial)
     // =============================================================================================
 
-    // A raised central rib, drooping tip and separate normals across the fold catch
-    // moving light. Only the soft, two-sided material is used for this geometry.
+    // Leaf blades occupy their own UV tile so the batcher can distinguish them
+    // from stems without allocating a second material or draw call.
+    public const float LeafUvOffset = 2f;
+
     private static void AddLeaf(DecorMeshData mesh, Vector3 root, Vector3 length, Vector3 width,
-        Vector3 normal, Vector4 color)
+        Vector3 normal, Vector4 color, bool split = false, float twist = 0, bool juvenile = false)
     {
-        Vector3 arch = normal * (width.Length() * 0.42f);
-        Vector4 ridge = color * new Vector4(1.26f, 1.16f, 1.12f, 1);
-        Vector4 edge = color * new Vector4(0.66f, 0.78f, 0.64f, 1);
+        float half = width.Length();
+        var along = SafeNormalize(length, Vector3.UnitX);
+        var across = SafeNormalize(width - along * Vector3.Dot(width, along), Vector3.UnitY);
+        var face = Vector3.Cross(across, along);
+        if (Vector3.Dot(face, normal) < 0) face = -face;
+        var arch = face * (half * (.31f + .1f * twist));
+        var rib = Vector4.Lerp(color, new(.88f, .94f, .46f, 1), split ? .19f : .33f);
+        var border = color * new Vector4(.55f, .69f, .67f, 1);
+        var baseTint = color * new Vector4(.42f, .56f, .46f, 1);
+
+        // Share the raised midrib and rim vertices across a fan. The slightly
+        // uneven lobes fold along different axes on either side of the petiole.
+        int start = Point(root, face - along * .25f, 0, 0, baseTint);
+        int heart = Point(root + length * .4f + arch, face, .4f, 0, rib);
+        int tip = Point(root + length - arch * .42f, face + along * .48f, 1, 0,
+            Vector4.Lerp(color, new(.85f, .75f, .19f, 1), .28f));
         for (int side = -1; side <= 1; side += 2)
         {
-            Vector3 half = width * side;
-            Vector3 n = SafeNormalize(normal + Vector3.Normalize(half) * 0.39f, normal);
-            Vector3 mid = root + length * 0.42f + arch;
-            Vector3 tip = root + length - arch * 0.55f;
-            Vector3 shoulder = root + length * 0.29f + half;
-            Vector3 end = root + length * 0.7f + half * 0.62f - arch * 0.24f;
-            Vector2 uvL = new(0.29f, (1 + side) * 0.5f);
-            Vector2 uvR = new(0.7f, 0.5f + 0.31f * side);
-            Vector2 uvM = new(0.42f, 0.5f);
-            AddTriangle(mesh, root, shoulder, mid, n, n, n, new(0, 0.5f), uvL, uvM, color, edge, ridge);
-            AddTriangle(mesh, mid, shoulder, end, n, n, n, uvM, uvL, uvR, ridge, edge, edge);
-            AddTriangle(mesh, mid, end, tip, n, n, n, uvM, uvR, new(1, 0.5f), ridge, edge, color);
-        }
-    }
-
-    private static void BuildHangingVines(
-        DecorMeshData mesh, Vector3 o, Vector3 r, Vector3 f, Vector3 u, float s, float uv, ref DecorRng rng)
-    {
-        int strands = 4 + (int)(rng.NextUInt() % 3); // 4..6 deterministic draping strands
-        Vector4 stemColor = new(0.24f, 0.42f, 0.18f, 1f);
-
-        for (int i = 0; i < strands; i++)
-        {
-            float frac = strands == 1 ? 0f : ((float)i / (strands - 1)) * 2f - 1f;
-            float xBase = (frac * 18f + rng.Range(-3f, 3f)) * s;
-            float totalLen = rng.Range(32f, 68f) * s;
-            float phase = rng.Range(0f, MathF.PI * 2f);
-            float fBase = rng.Range(1.5f, 4.5f) * s;
-
-            const int segs = 6;
-            Vector3 prev = o + r * xBase + f * fBase;
-            for (int k = 1; k <= segs; k++)
+            int last = start;
+            float bend = side * twist;
+            if (split)
             {
-                float t = (float)k / segs;
-                float swayX = xBase + MathF.Sin(t * MathF.PI * 2f + phase) * (4.5f * s * t);
-                float swayF = fBase + MathF.Cos(t * MathF.PI * 1.5f + phase) * (2.2f * s * t);
-                Vector3 next = o + r * swayX + f * MathF.Max(0.8f * s, swayF) - u * (totalLen * t);
-
-                Vector3 segDir = next - prev;
-                float segLen = segDir.Length();
-                if (segLen > 1e-4f)
-                {
-                    Vector3 axis = segDir / segLen;
-                    Vector3 rx = SafeNormalize(Vector3.Cross(axis, f), r);
-                    Vector3 ry = SafeNormalize(Vector3.Cross(axis, rx), f);
-                    AddPrism(mesh, prev, rx, ry, axis, 0.7f * s, 0.55f * s, segLen, 4, uv, stemColor, capBottom: false, capTop: false);
-
-                    // Alternate folded leaves along the vine
-                    float leafSide = (k % 2 == 0) ? 1f : -1f;
-                    float leafLen = rng.Range(5.5f, 9.5f) * s;
-                    float leafW = leafLen * 0.46f;
-                    Vector3 leafDir = SafeNormalize(r * (0.75f * leafSide) - u * 0.55f + f * 0.35f, r * leafSide);
-                    Vector3 leafPerp = SafeNormalize(Vector3.Cross(leafDir, f), u);
-                    Vector3 leafNormal = SafeNormalize(Vector3.Cross(leafPerp, leafDir), f);
-
-                    Vector3 mid = (prev + next) * 0.5f;
-                    Vector4 leafCol = new(rng.Range(0.22f, 0.34f), rng.Range(0.48f, 0.68f), rng.Range(0.16f, 0.26f), 1f);
-                    AddLeaf(mesh, mid, leafDir * leafLen, leafPerp * leafW, leafNormal, leafCol);
-                }
-
-                prev = next;
+                Rim(.12f, .64f);
+                Rim(.29f, 1);
+                Rim(.395f, .29f);
+                Rim(juvenile ? .55f : .49f, .94f);
+                if (!juvenile) Rim(.73f, .55f);
             }
+            else
+            {
+                Rim(.015f, .57f);
+                Rim(.22f, 1);
+                Rim(.52f, juvenile ? .79f : .86f);
+                if (!juvenile) Rim(.76f, .43f);
+            }
+            Triangle(heart, last, tip);
+
+            void Rim(float t, float w)
+            {
+                t += bend * t * .06f;
+                w *= .92f + bend * .08f;
+                var p = root + length * t + across * (half * w * side) + arch * (bend * w * .42f - t * .22f);
+                var n = face + across * (side * (.54f - .22f * bend)) + along * (t - .4f);
+                var tint = !split && bend > .34f && t < .45f
+                    ? Vector4.Lerp(color, new(.85f, .87f, .42f, 1), .5f) : border;
+                int next = Point(p, n, t, side * w, tint);
+                Triangle(heart, last, next);
+                last = next;
+            }
+        }
+
+        int Point(Vector3 p, Vector3 n, float t, float side, Vector4 c)
+        {
+            int i = mesh.Vertices.Count;
+            mesh.Vertices.Add(p);
+            mesh.Uvs.Add(new Vector2(LeafUvOffset + t, .5f + side * .5f));
+            mesh.Normals.Add(SafeNormalize(n, normal));
+            mesh.Colors.Add(c);
+            return i;
+        }
+
+        void Triangle(int a, int b, int c)
+        {
+            var geo = Vector3.Cross(mesh.Vertices[c] - mesh.Vertices[a], mesh.Vertices[b] - mesh.Vertices[a]);
+            if (geo.LengthSquared() < 1e-10f) return;
+            if (Vector3.Dot(geo, mesh.Normals[a] + mesh.Normals[b] + mesh.Normals[c]) < 0)
+                (b, c) = (c, b);
+            mesh.Indices.Add(a);
+            mesh.Indices.Add(b);
+            mesh.Indices.Add(c);
         }
     }
 
     private static void BuildMossClump(
         DecorMeshData mesh, Vector3 o, Vector3 r, Vector3 f, Vector3 u, float s, float uv, ref DecorRng rng)
     {
-        // Overlapping low-poly domed organic moss cushions hugging the surface along +u
-        int mounds = 4 + (int)(rng.NextUInt() % 3); // 4..6 mounds
+        // Low scalloped cushions spread along the seam. Vary the footprint and the
+        // density of upright fruiting stalks instead of placing a ring of identical domes.
+        int mounds = (int)rng.Range(3, 9);
+        float length = rng.Range(7, 17) * s;
+        float tuft = rng.Range(.4f, 1);
         for (int i = 0; i < mounds; i++)
         {
-            float angle = (2f * MathF.PI * i) / mounds + rng.Range(-0.35f, 0.35f);
-            float dist = (i == 0 ? 0f : rng.Range(5f, 12f)) * s;
-            float rad = rng.Range(6.5f, 11.5f) * s;
-            float h = rng.Range(3.2f, 6.2f) * s;
-            Vector3 center = o + (r * MathF.Cos(angle) + f * MathF.Sin(angle)) * dist;
-            Vector4 mossCol = new(rng.Range(0.24f, 0.36f), rng.Range(0.46f, 0.62f), rng.Range(0.16f, 0.24f), 1f);
-
-            // Two-tier rounded pillowy dome
-            AddPrism(mesh, center, r, f, u, rad, rad * 0.72f, h * 0.55f, 7, uv, mossCol, smoothNormals: true, capBottom: false, capTop: false);
-            AddPrism(mesh, center + u * (h * 0.55f), r, f, u, rad * 0.72f, 0f, h * 0.45f, 7, uv, mossCol, smoothNormals: true, capBottom: false, capTop: false);
+            float x = 2f * (i + rng.Range(.24f, .76f)) / mounds - 1;
+            float rad = rng.Range(5, 9) * s * (1 - .35f * MathF.Abs(x));
+            float h = rad * tuft * rng.Range(.46f, .76f);
+            Vector3 center = o + r * (x * length) + f * (rng.Range(-2, 2) * s);
+            Vector4 mossCol = Vector4.Lerp(new(.13f, .27f, .08f, 1), new(.38f, .56f, .13f, 1), rng.NextFloat());
+            AddPrism(mesh, center, r, f, u, rad, rad * .7f, h * .6f, 7, uv, mossCol,
+                smoothNormals: true, capBottom: false, capTop: false);
+            AddPrism(mesh, center + u * (h * .6f), r, f, u, rad * .7f, 0, h * .4f, 7, uv, mossCol,
+                smoothNormals: true, capBottom: false, capTop: false);
+            int sprouts = (int)rng.Range(2, 7);
+            for (int j = 0; j < sprouts; j++)
+            {
+                var basePt = center + r * (rng.Range(-.4f, .4f) * rad) + u * (.68f * h);
+                AddGrowthStrip(mesh, basePt, basePt + (r * rng.Range(-1, 1) + u * rng.Range(1, 4)) * s,
+                    f, .35f * s, .16f * s, new(.52f, .66f, .18f, 1));
+            }
         }
     }
 

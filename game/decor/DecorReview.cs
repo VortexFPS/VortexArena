@@ -29,7 +29,7 @@ public partial class DecorReview : Node3D
         GlowBlendMode = Godot.Environment.GlowBlendModeEnum.Screen,
     };
 
-    private bool _measure;
+    private bool _measure, _reel, _mist;
 
     public override async void _Ready()
     {
@@ -42,7 +42,12 @@ public partial class DecorReview : Node3D
             var sun = new DirectionalLight3D { RotationDegrees = new Vector3(-55, -35, 0) };
             AddChild(sun);
             string[] args = OS.GetCmdlineUserArgs();
-            _measure = args.Contains("measure");
+            _mist = args.Contains("mist") && EnhancedShadows.Forward;
+            if (_mist)
+                Client.SceneLightingSettings.ConfigureVolume(_env, true, .000012f, 1);
+            _reel = args.Contains("reel");
+            bool travel = args.Contains("travel") || _reel;
+            _measure = args.Contains("measure") || travel;
             if (_measure)
             {
                 Godot.Engine.MaxFps = 0;
@@ -114,13 +119,16 @@ public partial class DecorReview : Node3D
                         GD.Print($"{map} {id} {solved.Pieces.Count} pieces, {solved.Fairness.SummaryBadge}");
                         renderer.ApplySolution(solved, doc, assets.Assets, _env, sun);
                         await Capture((cycle ? "cycle-" : "") + map + "-" + pack.Id);
+                        if (!cycle && args.Contains("check-models"))
+                            CheckModelLight(output,map,pack.Id);
+                        if (travel && map != "finalrage") await Traverse($"{map}-{id}");
                         foreach (var view in views)
                         {
                             _camera.Position = ToGodot(view.Eye);
                             _camera.LookAt(ToGodot(view.Target));
                             await Capture((cycle ? "cycle-" : "") + map + "-" + pack.Id + "-" + view.Kind);
                         }
-                        if (map == "finalrage" && args.Contains("platform"))
+                        if (map == "finalrage" && (args.Contains("platform") || travel || args.Contains("atrium")))
                         {
                             foreach (var (name, x, y, z, yaw, pitch, fov) in PlatformViews)
                             {
@@ -129,7 +137,43 @@ public partial class DecorReview : Node3D
                                 _camera.Position = ToGodot(new Vec(x, y, z + 22));
                                 _camera.LookAt(_camera.Position + new Vector3(Mathf.Cos(a), -Mathf.Tan(b), -Mathf.Sin(a)));
                                 await Capture($"{map}-{id}-{name}");
+                                if (travel && name == "atrium") await Traverse($"{map}-{id}");
+                                if (!args.Contains("platform")) break;
                             }
+                            _camera.Fov = 76;
+                        }
+                        if (args.Contains("hearth"))
+                        {
+                            var grate = solved.Pieces.First(p => p.AnchorKey.Contains(":hearth:", StringComparison.Ordinal));
+                            var centre = ToGodot((grate.BoundsMin+grate.BoundsMax)*.5f);
+                            var outward = (centre-ToGodot(grate.AnchorPos)).Normalized();
+                            _camera.Position = centre+outward*99+Vector3.Up*64;
+                            _camera.LookAt(centre+Vector3.Up*19);
+                            await Capture($"{map}-{id}-hearth");
+                            if (_reel) await Traverse($"{map}-{id}-hearth");
+                        }
+                        if (args.Contains("threshold"))
+                        {
+                            // Sight back down the nearest ramp at the seam the
+                            // spawn view sees almost edge-on.
+                            var entries = DecorSkinBatcher.Build(doc, solved.Surfaces)
+                                .SelectMany(page => page.RampEnds).ToArray();
+                            if (entries.Length == 0) throw new InvalidDataException($"No sloping deck in {map}");
+                            var end = entries.MinBy(e => ToGodot(e.Centre).DistanceSquaredTo(spawnTransform.Origin));
+                            var centre = ToGodot(end.Centre);
+                            var axis = ToGodot(end.Outward);
+                            _camera.Position = centre - axis*76 + Vector3.Up*100;
+                            _camera.LookAt(centre + axis*26);
+                            GD.Print($"[Review] {map} threshold {centre}, axis {axis}, width {end.Width}");
+                            await Capture($"{map}-{id}-threshold");
+                        }
+                        if (args.Contains("litter") && DecorReviewViews.Scatter(fields,solved) is { } close)
+                        {
+                            _camera.Fov = 46;
+                            _camera.Position = ToGodot(close.Eye);
+                            _camera.LookAt(ToGodot(close.Target));
+                            GD.Print($"[Review] detail {close.Source}");
+                            await Capture($"{map}-{id}-{close.Kind}");
                             _camera.Fov = 76;
                         }
                         _camera.Transform = spawnTransform;
@@ -151,17 +195,30 @@ public partial class DecorReview : Node3D
                             panel.Free();
                         }
                     }
+                    // Capture completes inside FramePostDraw. Unload on the
+                    // scene thread's next tick, outside the rendering callback.
+                    await ToSignal(GetTree(), SceneTree.SignalName.ProcessFrame);
+                    GD.Print("[Review] Releasing scene");
                     renderer.Clear();
-                    renderer.Free();
-                    world.Free();
-                    VmapMapBuilder.ClearLiveWorld();
-                    // Flush queued frees before the next large level enters the tree.
+                    renderer.QueueFree();
+                    world.QueueFree();
+                    VmapMapBuilder.ClearMaterialCache();
+                    // Drain the deletion queue and present the empty viewport
+                    // before starting the next import or shutting down the host.
+                    await ToSignal(GetTree(), SceneTree.SignalName.ProcessFrame);
+                    await ToSignal(RenderingServer.Singleton, RenderingServer.SignalName.FramePostDraw);
                     await ToSignal(GetTree(), SceneTree.SignalName.ProcessFrame);
                 }
             }
             if (cycle)
                 File.WriteAllText(Path.Combine(output, fullRun ? "decor-cycle.json" : "decor-cycle-partial.json"),
                     System.Text.Json.JsonSerializer.Serialize(captures));
+            // Release deferred Godot wrappers while the main loop still drains
+            // rendering commands. Never make timing measurements during cleanup.
+            GC.Collect();
+            await ToSignal(GetTree(), SceneTree.SignalName.ProcessFrame);
+            await ToSignal(GetTree(), SceneTree.SignalName.ProcessFrame);
+            GD.Print("[Review] Finished");
             GetTree().Quit();
         }
         catch (Exception e)
@@ -169,6 +226,32 @@ public partial class DecorReview : Node3D
             GD.PushError(e.ToString());
             GetTree().Quit(1);
         }
+    }
+
+    // A submodel (for example, a mode-specific wall) is excluded from the
+    // static decoration solver. It still has to survive the themed environment.
+    // Identify these pixels from the compiled face labels so this check does
+    // not depend on a hard-coded rectangle or on a specific map.
+    private static void CheckModelLight(string output,string map,string style)
+    {
+        using var mask = Image.LoadFromFile(Path.Combine(output,map+"-labels.png"));
+        using var source = Image.LoadFromFile(Path.Combine(output,map+"-original.png"));
+        using var themed = Image.LoadFromFile(Path.Combine(output,map+"-"+style+".png"));
+        if (mask.IsEmpty() || mask.GetSize() != source.GetSize() || source.GetSize() != themed.GetSize())
+            throw new InvalidDataException($"Invalid comparison frames for {map}");
+        int reference = 0, crushed = 0;
+        for (int y=1;y<mask.GetHeight();y+=3)
+        for (int x=1;x<mask.GetWidth();x+=3)
+        {
+            var c = mask.GetPixel(x,y);
+            if (c.R < .62f || c.R < c.G*1.55f || c.B < c.G || c.B > c.R*.82f) continue;
+            if (source.GetPixel(x,y).Luminance < .115f) continue;
+            ++reference;
+            if (themed.GetPixel(x,y).Luminance < .025f) ++crushed;
+        }
+        GD.Print($"[ModelLight] {map}-{style} dark={crushed} of {reference} lit submodel samples");
+        if (reference >= 500 && crushed > reference*.6f)
+            throw new InvalidDataException($"Lighting lost on the original brush models in {map}-{style}.");
     }
 
     // Rounded player origins and aim from the seven Final Rage reports. Approximate eye height and lens.
@@ -179,13 +262,50 @@ public partial class DecorReview : Node3D
         ("balcony", -475, 317, 481, -30, 22, 74),
         ("deck", -258, 226, 355, 6, 37, 74),
         ("radius", -258, 226, 355, -37, 21, 17),
+        ("guides", 154, -94, 203, 136, 22, 35),
         ("column", 208, -220, 251, 30, 49, 74),
         ("garden", -270, -298, -5, 175, 33, 74),
+        ("vortex-entry", -276, 214, 312, 93, -2, 74),
+        ("vortex-return", -288, 622, 312, -86, 4, 74),
     ];
+
+    // Repeatable local strafe and pan. Time stamp reads are delayed by a few
+    // frames. Warm through an entire pass and keep readback outside the sample.
+    private async Task Traverse(string name)
+    {
+        var origin = _camera.Transform;
+        var viewport = GetViewport().GetViewportRid();
+        const int frames = 180;
+        var samples = new double[frames];
+        var timer = new System.Diagnostics.Stopwatch();
+        for (int i = -frames; i < (_reel ? frames*2 : frames); i++)
+        {
+            float t = i * Mathf.Tau / frames;
+            Vector3 strafe = new(30 * Mathf.Sin(t), 6 * Mathf.Sin(2 * t), 22 * (Mathf.Cos(t) - 1));
+            _camera.Transform = origin * new Transform3D(Basis.FromEuler(
+                new Vector3(.11f * Mathf.Sin(t * 2), .33f * Mathf.Sin(t), 0)), strafe);
+            if (i == 0) timer.Start();
+            await ToSignal(RenderingServer.Singleton, RenderingServer.SignalName.FramePostDraw);
+            if (i == frames-1) timer.Stop();
+            if (i >= 0 && i < frames) samples[i] = RenderingServer.ViewportGetMeasuredRenderTimeGpu(viewport);
+            if (i >= frames && i % 2 == 0)
+            {
+                // Record a separate pass at 30 fps for visual inspection. Camera and
+                // materials run at the same fixed step as in the benchmark.
+                using Image frame = GetViewport().GetTexture().GetImage();
+                var path = ProjectSettings.GlobalizePath($"res://screenshots/{name}-{(i-frames)/2:D3}.webp");
+                if (frame.SaveWebp(path,true,.89f) != Error.Ok) throw new IOException(path);
+            }
+        }
+        double mean = timer.Elapsed.TotalMilliseconds / frames;
+        _camera.Transform = origin;
+        Array.Sort(samples);
+        GD.Print(FormattableString.Invariant($"[Travel] {name} frames={frames} gpuMedian={samples[89]:F3} gpuP95={samples[170]:F3} intervalMean={mean:F3}"));
+    }
 
     private async Task Capture(string name)
     {
-        for (int i = 0; i < 2; i++) await ToSignal(RenderingServer.Singleton, RenderingServer.SignalName.FramePostDraw);
+        for (int i = 0; i < (_mist ? 18 : 3); i++) await ToSignal(RenderingServer.Singleton, RenderingServer.SignalName.FramePostDraw);
         if (_measure && !name.EndsWith("-original") && !name.EndsWith("-labels"))
         {
             // Discard camera cuts, lazy shader compilation and GPU timestamp latency.

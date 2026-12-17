@@ -300,7 +300,7 @@ public readonly record struct DecorPieceAnchorId(
         {
             "torch_sconce" or "wall_lamp_tech" or "ceiling_pendant" or "neon_strip"
                 or "brazier" or "glow_rune" or "steampunk_lantern" or "bio_pod_lamp" => "lightfixture",
-            "hanging_vines" or "moss_clump" or "ivy_patch" or "fern_cluster" => "foliage",
+            _ when DecorKitGeometry.IsOrganicProp(profile) => "foliage",
             "wall_banner" => "softprop",
             _ => "prop",
         };
@@ -356,12 +356,15 @@ public sealed class DecorSolvedPiece
     public Vector3 LightColor { get; set; }
     public float LightIntensity { get; set; }
     public float LightRadius { get; set; }
+    // Half width, drop from the crown and usable depth of the actual jambs.
+    // Zero if a return is masked, too thin or missing on any facet.
+    public Vector3 PortalReveal { get; set; }
     public string PlainReason { get; init; } = string.Empty;
 }
 
 /// <summary>Surface insets share their rhythm and enamel colour with the room's architectural kit.</summary>
 public readonly record struct DecorFinish(string Profile, string Texture, Vector3 Accent, float Pitch, float Detail,
-    DecorMaterialSet Material = DecorMaterialSet.None);
+    DecorMaterialSet Material = DecorMaterialSet.None, string Palette = "", Vector3 Levels = default, float Wear = 0, byte PipeAxis = 0);
 
 /// <summary>
 /// Resolved surface re-texturing, colour grading, and 4-channel procedural weathering/overgrowth blend mask
@@ -508,6 +511,10 @@ public sealed class DecorSolution
             DecorDeterministicHash.WriteFloat(hasher, s.Finish.Pitch);
             DecorDeterministicHash.WriteFloat(hasher, s.Finish.Detail);
             DecorDeterministicHash.WriteInt(hasher, (int)s.Finish.Material);
+            DecorDeterministicHash.WriteString(hasher, s.Finish.Palette ?? string.Empty);
+            DecorDeterministicHash.WriteVec3(hasher, s.Finish.Levels);
+            DecorDeterministicHash.WriteFloat(hasher, s.Finish.Wear);
+            DecorDeterministicHash.WriteInt(hasher, s.Finish.PipeAxis);
             DecorDeterministicHash.WriteString(hasher, s.ResolvedMaterial.BaseTexture);
             DecorDeterministicHash.WriteGrade(hasher, s.ResolvedMaterial.BaseGrade);
             DecorDeterministicHash.WriteFloat(hasher, s.ResolvedMaterial.TexScale);
@@ -571,6 +578,7 @@ public sealed class DecorSolution
             DecorDeterministicHash.WriteVec3(hasher, p.LightColor);
             DecorDeterministicHash.WriteFloat(hasher, p.LightIntensity);
             DecorDeterministicHash.WriteFloat(hasher, p.LightRadius);
+            DecorDeterministicHash.WriteVec3(hasher, p.PortalReveal);
             DecorDeterministicHash.WriteString(hasher, p.PlainReason);
 
             // Full mesh buffer hash

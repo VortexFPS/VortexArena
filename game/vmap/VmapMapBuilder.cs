@@ -1376,7 +1376,9 @@ public static class VmapMapBuilder
         if (EditorMaterials.TryGetValue(key, out Material? cached) && GodotObject.IsInstanceValid(cached))
             return cached;
 
-        if (enhanced && UnlitOverlay(assets, shaderName) is { } overlay)
+        // The legacy lit preview has the same unlit effect surfaces. Keep
+        // offline compiler materials and the fullbright editor path separate.
+        if ((enhanced || (Lit && !_mapLighting)) && UnlitOverlay(assets, shaderName) is { } overlay)
             return EditorMaterials[key] = overlay;
         AssetSystem.LightmapDiffuse diffuse = assets.ResolveLightmapDiffuse(shaderName);
         Texture2D? albedo = diffuse.Texture ?? assets.LoadTexture(shaderName);

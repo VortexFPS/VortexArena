@@ -1,0 +1,171 @@
+using System.Numerics;
+using VortexArena.Decor;
+using VortexArena.Formats.Bsp;
+using VortexArena.Formats.Vmap;
+using Xunit;
+
+namespace VortexArena.Tests.Decor;
+
+public sealed class DecorServiceTests
+{
+    [Fact]
+    public void FuseFurnaceNeedsARealHousingAndASupportedFloor()
+    {
+        string path = Path.Combine(TestPaths.Data, "maps", "fuse.pk3");
+        if (!File.Exists(path)) return;
+        using var archive = System.IO.Compression.ZipFile.OpenRead(path);
+        using var stream = archive.GetEntry("maps/fuse.bsp")!.Open();
+        using var data = new MemoryStream();
+        stream.CopyTo(data);
+        var doc = BspToVmap.Import(BspReader.Read(data.ToArray()), "fuse");
+        var map = MapInterpreter.Interpret(doc);
+        var fields = new DecorFieldSampler(doc,map);
+        var catalog = DecorThemeCatalog.LoadFromDirectories([Path.Combine(TestPaths.RepoRoot, "data", "decor", "themes")]);
+        var theme = catalog.Packs.Single(t => t.Id == "stone_keep");
+        DecorReviewSettings.Configure(doc,theme);
+        var solved = DecorSolver.Solve(doc,map,theme,fields: fields);
+        Assert.True(solved.Fairness.Passed);
+        var hearth = Assert.Single(solved.Pieces,p => p.AnchorKey.Contains(":hearth:"));
+        var ferrule = Assert.Single(solved.Pieces,p => p.AnchorKey.Contains(":ferrule:"));
+        Assert.True(ferrule.Mesh.ValidateGeometry(out var issue),issue);
+        Assert.InRange(ferrule.BoundsMin.Z,-240,-239);
+        Assert.InRange(ferrule.BoundsMax.Z,-185,-184);
+        Assert.True(hearth.Mesh.ValidateGeometry(out var error),error);
+        Assert.InRange(hearth.Mesh.TriangleCount, 120, 500);
+        Assert.InRange(hearth.BoundsMin.Z,-256,-255.6f);
+        Assert.InRange(hearth.BoundsMax.Z,-254,-253);
+        Assert.True(hearth.BoundsMin.X < -1130 && hearth.BoundsMax.X < -1090);
+        Assert.All(hearth.Mesh.Colors.Select((c,i) => (c,i)).Where(a => a.c.W == 0),
+            a => Assert.True(hearth.Mesh.Normals[a.i].Z > .99f));
+        var spill = DecorRoomLight.Spill([hearth]);
+        Assert.NotEmpty(spill);
+        Assert.All(spill, light => Assert.True(light.Position.Z > hearth.BoundsMax.Z));
+        Assert.True(DecorCacheCodec.TryDecode(DecorCacheCodec.Encode(solved),out var loaded,out var reason),reason);
+        var cached = Assert.Single(loaded!.Pieces,p => p.AnchorKey == hearth.AnchorKey);
+        Assert.True(cached.Mesh.Vertices.SequenceEqual(hearth.Mesh.Vertices));
+        var pump = Assert.Single(solved.Pieces,p => p.AnchorKey.Contains(":housing:2803:pump:"));
+        doc.Decor.Recipe.PieceOverrides.Add(new(){ PieceId = pump.PieceId, Removed = true });
+        var cleared = DecorSolver.Solve(doc,map,theme,fields: fields);
+        Assert.DoesNotContain(cleared.Pieces,p => p.AnchorKey.Contains(":hearth:"));
+    }
+
+    [Fact]
+    public void FuseHardwareFollowsTheHostAndWorldPaintAcrossRoomRerolls()
+    {
+        string path = Path.Combine(TestPaths.Data, "maps", "fuse.pk3");
+        if (!File.Exists(path)) return;
+        using var archive = System.IO.Compression.ZipFile.OpenRead(path);
+        using var stream = archive.GetEntry("maps/fuse.bsp")!.Open();
+        using var data = new MemoryStream();
+        stream.CopyTo(data);
+        var doc = BspToVmap.Import(BspReader.Read(data.ToArray()), "fuse");
+        var map = MapInterpreter.Interpret(doc);
+        var fields = new DecorFieldSampler(doc,map);
+        var catalog = DecorThemeCatalog.LoadFromDirectories([Path.Combine(TestPaths.RepoRoot, "data", "decor", "themes")]);
+        var theme = catalog.Packs.Single(t => t.Id == "brassworks");
+        DecorReviewSettings.Configure(doc,theme);
+        var recipe = doc.Decor.Recipe;
+        var solved = DecorSolver.Solve(doc,map,theme,fields: fields);
+        Assert.True(solved.Fairness.Passed);
+        DecorSolvedPiece Piece(string key) => Assert.Single(solved.Pieces,p => p.PieceId.Contains(key));
+
+        // A coupling on the curved host must sit over the shader's painted
+        // shoulder. Use the renderer's Godot coordinates and mask phase.
+        void CheckTube(int id, int axis)
+        {
+            var piece = Piece($":fitting:{id}:sleeve:");
+            Assert.True(piece.Mesh.ValidateGeometry(out var error),error);
+            var patch = doc.Patches.Single(p => p.Id == id);
+            var ring = patch.Controls.Take(9).ToArray();
+            float lo = patch.Controls.Min(v => v[axis]), hi = patch.Controls.Max(v => v[axis]);
+            var vertices = piece.Mesh.Vertices;
+            Assert.InRange(piece.BoundsMin[axis],lo-.02f,hi);
+            Assert.InRange(piece.BoundsMax[axis],lo,hi+.02f);
+            Assert.Contains(piece.Mesh.Colors,c => c.W == .25f);
+            // Real quadratic tubes bulge beyond the nominal radius along the
+            // diagonal. Measure to the same tessellated skin used by the BSP.
+            int subdivisions = VmapGeometryBuilder.DefaultPatchSubdivisions;
+            var rim = Enumerable.Range(0,4*subdivisions).Select(k =>
+            {
+                int i = 2*(k/subdivisions);
+                float u = k%subdivisions/(float)subdivisions;
+                return (1-u)*(1-u)*ring[i] + 2*u*(1-u)*ring[i+1] + u*u*ring[i+2];
+            }).ToArray();
+            foreach (var point in vertices.Distinct())
+            {
+                var p = point;
+                p[axis] = rim[0][axis];
+                float nearest = float.PositiveInfinity;
+                for (int i=0; i<rim.Length; ++i)
+                {
+                    var a = rim[i];
+                    var edge = rim[(i+1)%rim.Length]-a;
+                    float k = Math.Clamp(Vector3.Dot(edge,p-a)/edge.LengthSquared(),0,1);
+                    nearest = Math.Min(nearest,Vector3.Distance(p,a+k*edge));
+                }
+                Assert.InRange(nearest,0,7.51f);
+            }
+            int seed = solved.Seed;
+            var weather = new Vector3(seed & 1023,(seed>>10)&1023,(seed>>20)&1023)*3.73f;
+            float offset = axis == 0 ? weather.X : axis == 1 ? -weather.Z : weather.Y;
+            int checks = 0;
+            for (int i=(int)MathF.Floor((lo+offset)/139)-1; i<=(int)MathF.Ceiling((hi+offset)/139); i++)
+            {
+                float at = 139*i+69.5f-11-offset;
+                if (at<lo+14 || at>=hi-14) continue;
+                foreach (float lip in new[]{-.65f,.65f})
+                    Assert.Contains(vertices,p => Math.Abs(p[axis]-(at+lip)) < .01f);
+                checks++;
+            }
+            Assert.True(checks>0);
+        }
+        CheckTube(138,2);
+        CheckTube(429,0);
+        CheckTube(295,1);
+        // Real elbow (427), liquid (202) and capped end discs stay untouched.
+        Assert.DoesNotContain(solved.Pieces,p => p.PieceId.Contains(":fitting:427:") || p.PieceId.Contains(":fitting:202:"));
+        var top = Piece(":fitting:201:");
+        var bottom = Piece(":fitting:237:");
+        Assert.True(top.BoundsMin.Z >= 72 && bottom.BoundsMax.Z <= 28);
+        Assert.Contains(top.Mesh.Colors,c => c.W == 0);
+        Assert.Contains(bottom.Mesh.Colors,c => c.W == 0);
+        Assert.True(Piece(":housing:201:right:").BoundsMax.Z < Piece(":housing:201:left:").BoundsMax.Z);
+        Assert.DoesNotContain(solved.Pieces,p => p.AnchorKey.Contains(":hearth:"));
+        var pump = Piece(":housing:2803:pump:");
+        Assert.InRange(pump.BoundsMin.X,-1095.5f,-1094);
+        // The first 24 units of the beam are obstructed by the ramp.
+        var beam = Piece(":housing:2366:beam:");
+        Assert.InRange(beam.BoundsMin.X,-1640,-1628);
+        Assert.InRange(beam.BoundsMax.X,-950,-944);
+        Assert.InRange(beam.BoundsMax.Y,-496,-488.5f);
+        var curb = Piece(":kerb:2598:runner:");
+        var shoe = Piece(":kerb:2598:shoe:");
+        foreach (var point in curb.Mesh.Vertices)
+        {
+            Assert.InRange(point.X,-1666.1f,-1637.9f);
+            var slope = Vector3.Normalize(new Vector3(0,.5f,1));
+            Assert.InRange(Vector3.Dot(point-new Vector3(-1652,-144,-112),slope),-6.1f,2.7f);
+        }
+        Assert.InRange(shoe.BoundsMax.Y,-126,-124);
+        Assert.InRange(shoe.BoundsMin.Z,-126.1f,-125.9f);
+        Assert.Contains(solved.Pieces,p => p.PieceId.Contains(":grille:") && p.Mesh.ValidateGeometry(out _));
+
+        var old = Piece(":fitting:138:").Mesh.Vertices;
+        recipe.RoomOverrides.Add(new(){ RoomKey = map.Rooms.Single(r => r.Id==5).Key, Seed = 987654 });
+        recipe.PieceOverrides.Add(new(){ PieceId = shoe.PieceId, Removed = true });
+        recipe.PaintedMasks.Add(new(){ Channel="clear", TargetKey="world", Center=curb.Mesh.Vertices[^1], Radius=4, Strength=1 });
+        solved = DecorSolver.SolveRoom(doc,map,5,theme,solved,fields);
+        Assert.DoesNotContain(solved.Pieces,p => p.PieceId == shoe.PieceId || p.PieceId == curb.PieceId);
+        Assert.True(old.SequenceEqual(Piece(":fitting:138:").Mesh.Vertices));
+        CheckTube(429,0);
+
+        // Exercise positive and negative components of a non-trivial world phase.
+        recipe.Seed = 0x3e45575;
+        recipe.Wear = 0;
+        solved = DecorSolver.Solve(doc,map,theme,fields: fields);
+        Assert.True(Piece(":housing:2803:pump:").Mesh.TriangleCount < pump.Mesh.TriangleCount);
+        CheckTube(138,2);
+        CheckTube(429,0);
+        CheckTube(295,1);
+    }
+}

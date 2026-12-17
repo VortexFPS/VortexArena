@@ -95,6 +95,7 @@ public static partial class DecorSolver
                 walls.Add(p);
             else yield return p;
         }
+        var rows = new List<Panel>();
         static int Snap(float x) => (int)MathF.Round(x * 32);
         foreach (var row in walls.GroupBy(p => (Snap(p.Center.Z), Snap(p.Height), Snap(p.Run.Normal.X * 1024),
             Snap(p.Run.Normal.Y * 1024), Snap(Vector3.Dot(p.Run.Normal, p.Center)), p.Run.DominantMaterial)))
@@ -106,14 +107,12 @@ public static partial class DecorSolver
                 var last = first;
                 int j = i + 1;
                 float span = first.Width;
-                int limit = 2 + (int)(DecorDeterministicHash.UnitFloat(ctx.Room.Id, first.Run.Id, $"span{first.Slot}") * 3);
-                if (sorted.Length - i == 3) limit = 3;
-                while (j < sorted.Length && j - i < limit)
+                while (j < sorted.Length)
                 {
                     var next = sorted[j];
                     float gap = Vector3.Dot(next.Center - last.Center, first.Right) - (last.Width + next.Width) * .5f;
                     float allowance = last.Run == next.Run && last.Winding == next.Winding ? 3 : 15;
-                    if (gap < 0 || gap > allowance + .015f || span + gap + next.Width > 680
+                    if (gap < 0 || gap > allowance + .015f
                         || (rule.MaxSpan > 0 && span + gap + next.Width > rule.MaxSpan)) break;
                     var joint = last.Center + first.Right * ((last.Width + gap) * .5f);
                     bool Valid(Vector3 point) => sampler.HasBacking(point, first.Run.Normal, first.Depth + 2)
@@ -124,15 +123,81 @@ public static partial class DecorSolver
                     last = next;
                     j++;
                 }
-                yield return first with
+                rows.Add(first with
                 {
                     Center = first.Center + first.Right * ((span - first.Width) * .5f),
                     Width = span,
                     Bays = j - i
-                };
+                });
                 i = j;
             }
         }
+
+        // Remove the horizontal seam between identical courses on one winding.
+        // A break, setback, masked joint or edited upper course ends the elevation.
+        foreach (var column in rows.GroupBy(p => (p.Run.Id, p.Winding, Snap(p.Center.X), Snap(p.Center.Y), Snap(p.Width))))
+        {
+            var stack = column.OrderBy(p => p.Center.Z).ToArray();
+            var field = stack[0];
+            foreach (var next in stack.Skip(1))
+            {
+                float gap = next.Center.Z - field.Center.Z - (next.Height + field.Height) * .5f;
+                var joint = field.Center + field.Up * ((field.Height + gap) * .5f);
+                var key = DecorPieceAnchorId.Create(ctx.Room.Id, "panel", next.Run.Id, rule.ProfileOrModuleId,
+                    rule.Kind, subSlot: "arcade", slotIndex: next.Slot);
+                bool Supported()
+                {
+                    int probes = Math.Max(2, (int)MathF.Ceiling(field.Width / 64));
+                    for (int i = 0; i <= probes; i++)
+                    {
+                        var point = joint + field.Right * (field.Width * ((float)i / probes - .5f));
+                        if (!sampler.HasBacking(point, field.Run.Normal, field.Depth + 2) ||
+                            EvaluateNoDecorationMask(masks, point, ctx.Room.Key) >= .35f) return false;
+                    }
+                    return true;
+                }
+                if (gap >= 0 && gap <= 2.02f && !overrides.ByAnchor.ContainsKey(key.AnchorKey) && Supported())
+                    field = field with
+                    {
+                        Center = field.Center + field.Up * ((next.Height + gap) * .5f),
+                        Height = field.Height + next.Height + gap,
+                        Bays = Math.Max(2, field.Bays)
+                    };
+                else
+                {
+                    yield return field;
+                    field = next;
+                }
+            }
+            yield return field;
+        }
+    }
+
+    // Cut each mounting interval against a stair flight BEFORE joining bays.
+    // A stair ending a few units inside one end of a gallery must not clear
+    // the entire wall. Use the conservative lane bounds, including a player
+    // width of free space on both ends and the full depth of the relief.
+    private static Panel? CutStairs(Panel p,InterpretedFeature[] flights)
+    {
+        foreach (var stair in flights)
+        {
+            var d = (stair.BoundsMin+stair.BoundsMax)*.5f-p.Center;
+            var half = (stair.BoundsMax-stair.BoundsMin)*.5f+new Vector3(32,32,0);
+            if (Math.Abs(d.Z)>=half.Z+p.Height*.5f) continue;
+            var n = p.Run.Normal;
+            float depth=Vector3.Dot(n,d);
+            float across=Vector3.Dot(Vector3.Abs(n),half);
+            if (depth+across<=0 || depth-across>=p.Depth) continue;
+            float u=Vector3.Dot(d,p.Right);
+            float radius=Vector3.Dot(Vector3.Abs(p.Right),half);
+            float start=-p.Width*.5f, end=-start;
+            if (u+radius<=start || u-radius>=end) continue;
+            if (u>0) end=u-radius-.125f;
+            else start=u+radius+.125f;
+            if (end-start<58) return null;
+            p=p with { Center=p.Center+p.Right*((end+start)*.5f), Width=end-start };
+        }
+        return p;
     }
 
     // Composition follows assembly. Reserve whole elevations before the density roll so
@@ -140,7 +205,7 @@ public static partial class DecorSolver
     private static IEnumerable<Panel> ComposeElevations(IEnumerable<Panel> assembled, RoomSolveContext ctx,
         DecorKitRule rule, DecorFieldSampler sampler, OverrideIndex overrides)
     {
-        var candidates = new List<(Panel Site, float Priority, bool Explicit)>();
+        var candidates = new List<(Panel Site, float Priority, bool Explicit, bool Visible)>();
         var selected = new List<Panel>();
         var flights = sampler.Map.Features.Where(f => f.Kind == InterpretedFeatureKind.Stairs &&
             !f.Ignored && f.RoomId == ctx.Room.Id && f.StepCount >= 3).ToArray();
@@ -151,7 +216,7 @@ public static partial class DecorSolver
             bool edited = overrides.ByAnchor.ContainsKey(anchor.AnchorKey);
             // Floor plates compete with pickups. Ceiling medallions compete with the light kit.
             if (!edited && (p.Run.Class != SurfaceClass.Wall || p.Width < 78 || p.Height < 86 ||
-                MathF.Abs(p.Run.Normal.Z) > .01f || p.Width > p.Height * 4.3f)) continue;
+                MathF.Abs(p.Run.Normal.Z) > .01f)) continue;
             if (!sampler.Map.Voxels.TryGetCell(p.Center + p.Run.Normal *
                 Math.Max(12, sampler.Map.Voxels.CellSize * .75f), out var air) && !edited) continue;
             // Leave one player width beside a stair flight clear through the rise.
@@ -166,14 +231,15 @@ public static partial class DecorSolver
                     hi.X > f.BoundsMin.X && hi.Y > f.BoundsMin.Y && hi.Z > f.BoundsMin.Z)) continue;
             }
             // Prefer broad upper fields above the local floor, including raised walkways.
-            float score = Math.Min(p.Width, 380) * Math.Min(p.Height, 200);
+            float exposure = sampler.Landmarks.Exposure(p.Center, p.Run.Normal, p.Right, p.Width);
+            float score = Math.Min(p.Width, 480) * Math.Min(p.Height, 280) * (.22f + exposure);
             score *= air.FloorHeight < 86 ? .42f : air.FloorHeight > 380 ? .72f : 1;
             score *= .91f + .18f * DecorDeterministicHash.UnitFloat(ctx.Seed, p.Run.Id, $"field{p.Slot}");
             // An edit forces eligibility, while the original priority still determines
             // the motif. Pinning a focal screen must not turn it into a side screen.
-            candidates.Add((p, score, edited));
+            candidates.Add((p, score, edited, exposure > .1f));
         }
-        foreach (var (p, _, edited) in candidates.OrderByDescending(c => c.Priority))
+        foreach (var (p, _, edited, visible) in candidates.OrderByDescending(c => c.Priority))
         {
             bool Crowds(Panel other)
             {
@@ -188,13 +254,155 @@ public static partial class DecorSolver
                 return gap < separation && Math.Abs(delta.Z) < 360;
             }
             if (!edited && selected.Any(Crowds)) continue;
-            // Keep one signature per neighbourhood. Flanking screens retain the same
-            // proportions and materials, without another glowing badge or medallion.
-            bool focal = (p.Bays > 1 || p.Width > 115) &&
-                !selected.Any(s => s.Focal && Vector3.DistanceSquared(p.Center, s.Center) < 610 * 610);
+            // One landmark per room. Secondary walls use the same structure, with
+            // a quieter crown. Blind or narrow fragments never get the main motif.
+            bool focal = visible && p.Width >= 150 && p.Height >= 100 && !selected.Any(s => s.Focal);
             var field = p with { Focal = focal };
             selected.Add(field);
             yield return field;
+        }
+    }
+
+    // A high wall can terminate above several different platform heights.
+    // Seat each pier on the skirting directly beneath it. Where no supported
+    // path exists, return -1 for a cantilever knee with no dangling plinth.
+    private static Vector2 FitPierDrops(Panel p, RoomSolveContext ctx, DecorFieldSampler sampler,
+        IReadOnlyList<DecorPaintedMaskChannel> masks, DecorSolvedPiece[] skirts, DecorSolvedPiece[] fixtures)
+    {
+        if (p.Focal || p.Height < 86 || p.Width < 78 || p.Run.Normal.Z != 0 || skirts.Length == 0 ||
+            (p.Height < 115 && p.Width > 210)) return default;
+        float stock = DecorKitGeometry.PierStock(p.Width,p.Height);
+        float Fit(int side)
+        {
+            var foot = p.Center - p.Up * (.5f*p.Height) + side * p.Right * (p.Width*.5f - stock*1.6f);
+            float drop = float.PositiveInfinity;
+            foreach (var strip in skirts)
+            {
+                if (Vector3.Dot(strip.AnchorNormal,p.Run.Normal) < .999f ||
+                    Math.Abs(Vector3.Dot(strip.AnchorPos - foot,p.Run.Normal)) > 1 ||
+                    foot.X < strip.BoundsMin.X-1 || foot.X > strip.BoundsMax.X+1 ||
+                    foot.Y < strip.BoundsMin.Y-1 || foot.Y > strip.BoundsMax.Y+1) continue;
+                float gap = foot.Z - strip.BoundsMax.Z;
+                if (gap >= 0 && gap <= 224) drop = Math.Min(drop,gap);
+            }
+            if (!float.IsFinite(drop)) return foot.Z - p.Run.BoundsMin.Z < 22 ? 0 : -1;
+            var radius = Vector3.Abs(p.Right) * (1.42f*stock) + Vector3.Abs(p.Run.Normal)*p.Depth;
+            var lo = foot - radius - p.Up*drop;
+            var hi = foot + radius;
+            bool Overlaps(Vector3 a, Vector3 b) => lo.X < b.X && lo.Y < b.Y && lo.Z < b.Z
+                && hi.X > a.X && hi.Y > a.Y && hi.Z > a.Z;
+            if (fixtures.Any(f => Overlaps(f.BoundsMin,f.BoundsMax)) ||
+                sampler.Map.Features.Any(f => f.Kind == InterpretedFeatureKind.Stairs && !f.Ignored
+                    && f.StepCount >= 3 && Overlaps(f.BoundsMin - new Vector3(32,32,0),f.BoundsMax + new Vector3(32,32,0))))
+                return -1;
+            int intervals = Math.Max(1,(int)MathF.Ceiling(drop/8));
+            for (int i=0; i<=intervals; i++)
+            for (int j=-1; j<=1; j++)
+            {
+                var probe = foot - p.Up*(drop*i/intervals) + p.Right*(1.42f*stock*j);
+                if (!sampler.HasBacking(probe,p.Run.Normal,p.Depth+2) ||
+                    EvaluateNoDecorationMask(masks,probe,ctx.Room.Key) >= .35f) return -1;
+            }
+            return drop;
+        }
+        return new(Fit(-1),Fit(1));
+    }
+
+    // The deep projecting courses sit above the touch zone. Keep them separate
+    // from the wall field so a post down at floor level never licenses an
+    // oversized projection. Fit every seat to an existing upper sweep.
+    private static void ApplyEaves(RoomSolveContext ctx, DecorKitRule rule, List<InterpretedSurfaceRun> surfaces,
+        DecorFieldSampler sampler, IReadOnlyList<DecorPaintedMaskChannel> masks, OverrideIndex overrides,
+        List<DecorSolvedPiece> pieces, List<DecorSolvedLight> lights)
+    {
+        if (ctx.Theme.Id is not ("dojo" or "cathedral" or "canopy_lab")) return;
+        const float projection=21;
+        var seats = new List<(Vector3 A,Vector3 B,DecorModuleSpec Spec,DecorPieceAnchorId Anchor,
+            DecorPieceOverride? Edit,bool Pinned)>();
+        var heads = new HashSet<int>();
+        foreach(var p in pieces)
+            if (p.RoomId==ctx.Room.Id && p.TargetClass==DecorTargetClass.WallHead &&
+                p.LayerKind==DecorKitRuleKind.Sweep && DecorPieceAnchorId.TryParse(p.PieceId,out var key) &&
+                key.SubSlot=="head") heads.Add(key.AnchorIndex);
+        foreach (var wall in surfaces)
+        {
+            // Short service walls already have a cornice. Reserve the projecting
+            // roof silhouette for tall elevations or broad gallery overhangs.
+            if (!heads.Contains(wall.Id) || wall.Class!=SurfaceClass.Wall || wall.Height<224 ||
+                (wall.Height<288 && wall.SpanLength<440) ||
+                wall.SpanLength<155 || wall.IsPatch || Math.Abs(wall.Normal.Z)>.0001f) continue;
+            var n = wall.Normal;
+            // Tall elevations have a deeper entablature terminating at the
+            // display head. Refit the entire seat, including the lower edge.
+            float height = wall.Height >= 300 && ctx.Theme.Id is "dojo" or "cathedral" ? 50 : 26;
+            var z = wall.HeadStart.Z-height-1;
+            var strips = height>26 ? DecorWallLayout.StackedStrips(wall,z,height) : DecorWallLayout.Strips(wall,z,height);
+            for(int i=0;i<strips.Count;i++)
+            {
+                var (a,b)=strips[i];
+                float length=Vector3.Distance(a,b);
+                if (length<155) continue;
+                var right=(b-a)/length;
+                var root=(a+b)*.5f;
+                var center=root+Vector3.UnitZ*(height*.5f);
+                var anchor=DecorPieceAnchorId.Create(ctx.Room.Id,"wallrun",wall.Id,rule.ProfileOrModuleId,
+                    rule.Kind,"eave",i);
+                if (!EvaluateCandidateDecision(ctx,rule,anchor,center,masks,overrides,
+                    out var ov,out _,out bool pinned,out bool swapped,connected:true) || swapped) continue;
+                if (!pinned && ComputeMonotonicKeepProbability(ctx,rule,1)<=0) continue;
+                // Hold each end clear of the perpendicular cornice and check
+                // the full projection above platform landings and doorways.
+                float width=length-2*(projection+1);
+                int count=(int)MathF.Ceiling(width/18);
+                bool Backed()
+                {
+                    for(int j=0;j<=count;j++)
+                    {
+                        var foot=root+right*(width*((float)j/count-.5f));
+                        if (!sampler.ClearDrop(foot+n*(projection+1),104) ||
+                            !sampler.ClearDrop(foot+n*4,104)) return false;
+                        for(int k=0;k<=2;k++)
+                        {
+                            var p=foot+Vector3.UnitZ*(height*.5f*k);
+                            if (!sampler.HasBacking(p,n,projection+2) ||
+                                (!pinned && EvaluateNoDecorationMask(masks,p,ctx.Room.Key)>=.35f)) return false;
+                        }
+                    }
+                    return true;
+                }
+                if (!Backed()) continue;
+                var spec=new DecorModuleSpec(root,right,Vector3.UnitZ,n,width,height,projection,projection,
+                    UvScale:ResolveUvScale(ctx,rule.MaterialRole));
+                seats.Add((a,b,spec,anchor,ov,pinned));
+            }
+        }
+        if (seats.Count == 0) return;
+        ResolvePieceMaterial(ctx,rule.MaterialRole,out var mat,out var grade);
+        foreach(var (a,b,spec,anchor,edit,pinned) in seats)
+        {
+            // Meet neighbouring sweeps at the intersection of their offset
+            // planes. Only the long courses turn. Tiles and tails stop short.
+            float? Join(Vector3 joint,int side)
+            {
+                if (edit!=null) return null;
+                foreach(var other in seats)
+                {
+                    var end=side<0 ? other.B : other.A;
+                    if (other.Edit!=null || other.Spec.Height!=spec.Height || Vector3.DistanceSquared(joint,end)>.01f) continue;
+                    float cos=Vector3.Dot(spec.Normal,other.Spec.Normal);
+                    if (cos<-.005f) continue;
+                    var tangent=(spec.Normal+other.Spec.Normal)/(1+cos);
+                    var outer=joint+tangent*projection-spec.Right*side;
+                    if (!sampler.ClearDrop(outer,104) ||
+                        EvaluateNoDecorationMask(masks,joint,ctx.Room.Key)>=.35f) continue;
+                    return Vector3.Dot(tangent,spec.Right);
+                }
+                return null;
+            }
+            var mesh=DecorKitGeometry.GenerateEaves(ctx.Theme.Id,spec,mat,grade,Join(a,-1),Join(b,1));
+            var center=spec.Origin+spec.Up*spec.Height*.5f;
+            FinalizeAndAddPiece(ctx,rule,anchor,rule.ProfileOrModuleId,edit,pinned,false,mesh,
+                center,spec.Normal,pieces,lights);
         }
     }
 
@@ -204,30 +412,30 @@ public static partial class DecorSolver
     {
         if (rule.Kind != DecorKitRuleKind.Module || !DecorKitGeometry.IsPanel(rule.ProfileOrModuleId)) return;
         ApplyWallReturns(ctx, rule, surfaces, sampler, masks, overrides, pieces, lights);
-        // Stable per-room quotas keep incremental solves identical to a full solve. Prioritize
-        // locations near playable air over distant scenery, then interleave rows and surfaces.
-        int budget = 2 + 3200 * surfaces.Count / Math.Max(1, sampler.Map.Surfaces.Count);
-        var candidates = new List<(float Score, Panel Site)>();
+        ApplyEaves(ctx, rule, surfaces, sampler, masks, overrides, pieces, lights);
         var grid = sampler.Map.Voxels;
-        foreach (var run in surfaces)
+        IEnumerable<Panel> Candidates()
         {
-            if (ctx.KeepCustomTextures && !string.IsNullOrWhiteSpace(run.DominantMaterial)
-                && !VmapBrush.IsToolMaterial(run.DominantMaterial)) continue;
-            if (run.Class != SurfaceClass.Wall && overrides.ByAnchor.Count == 0) continue;
-            foreach (var p in PanelSites(ctx, run, rule))
+            foreach (var run in surfaces)
             {
-                if (!grid.TryGetCell(p.Center + run.Normal * Math.Max(12, grid.CellSize * .75f), out var air) || air.InLiquid) continue;
-                float cost = Math.Min(500, air.FloorHeight) * .003f + (run.Normal.Z > .45f ? .7f : 0)
-                    + DecorDeterministicHash.UnitFloat(ctx.Seed, run.Id, $"panel{p.Slot}");
-                candidates.Add((cost, p));
+                if (ctx.KeepCustomTextures && !string.IsNullOrWhiteSpace(run.DominantMaterial)
+                    && !VmapBrush.IsToolMaterial(run.DominantMaterial)) continue;
+                if (run.Class != SurfaceClass.Wall && overrides.ByAnchor.Count == 0) continue;
+                foreach (var p in PanelSites(ctx, run, rule))
+                    if (grid.TryGetCell(p.Center + run.Normal * Math.Max(12, grid.CellSize * .75f), out var air) && !air.InLiquid)
+                        yield return p;
             }
         }
 
         var fixtures = pieces.Where(p => p.RoomId == ctx.Room.Id && p.TargetClass is
             DecorTargetClass.WallBay or DecorTargetClass.Doorway or DecorTargetClass.Window
             && !p.IsSoft).ToArray();
-        var funded = new List<Panel>();
-        foreach (var (_, p) in candidates.OrderBy(c => c.Score))
+        var skirts = pieces.Where(p => p.RoomId == ctx.Room.Id && p.TargetClass == DecorTargetClass.WallFoot
+            && p.LayerKind == DecorKitRuleKind.Sweep).ToArray();
+        var supported = new List<Panel>();
+        var flights = sampler.Map.Features.Where(f => f.Kind==InterpretedFeatureKind.Stairs &&
+            !f.Ignored && f.RoomId==ctx.Room.Id && f.StepCount>=3).ToArray();
+        foreach (var p in Candidates())
         {
             var run = p.Run;
             var n = run.Normal;
@@ -253,14 +461,20 @@ public static partial class DecorSolver
                     return Overlaps(n, p.Depth) && Overlaps(p.Right, p.Width * .5f) && Overlaps(p.Up, p.Height * .5f);
                 }
                 if (fixtures.Any(Conflicts)) continue;
+                if (flights.Length>0)
+                {
+                    if (CutStairs(p,flights) is { } seat) supported.Add(seat);
+                    continue;
+                }
             }
-            // Reserve the slot before the density roll so raising Detail never evicts another panel.
-            if (--budget < 0 && !overrides.ByAnchor.ContainsKey(anchor.AnchorKey)
-                && !overrides.ByAnchor.ContainsKey((anchor with { SubSlot = "arcade" }).AnchorKey)) continue;
-            funded.Add(p);
+            supported.Add(p);
         }
 
-        var assembled = AssemblePanels(funded, ctx, rule, sampler, masks, overrides);
+        // Budget whole elevations in sightline order. Cutting individual slots at
+        // random first left holes in the most prominent gallery on dense maps.
+        int budget = 2 + 3200 * surfaces.Count / Math.Max(1, sampler.Map.Surfaces.Count);
+        var installed = new List<Panel>();
+        var assembled = AssemblePanels(supported, ctx, rule, sampler, masks, overrides);
         foreach (var p in ComposeElevations(assembled, ctx, rule, sampler, overrides))
         {
             var run = p.Run;
@@ -268,7 +482,9 @@ public static partial class DecorSolver
             var center = p.Center;
             var anchor = DecorPieceAnchorId.Create(ctx.Room.Id, "panel", run.Id, rule.ProfileOrModuleId, rule.Kind,
                 subSlot: p.Bays > 1 ? "arcade" : "face", slotIndex: p.Slot);
-            float density = n.Z > .45f ? .44f : n.Z < -.45f ? .82f : 1;
+            if (budget <= 0 && !overrides.ByAnchor.ContainsKey(anchor.AnchorKey)) continue;
+            budget -= p.Bays;
+            float density = p.Focal ? 2.6f : n.Z > .45f ? .44f : n.Z < -.45f ? .82f : 1;
             if (!EvaluateCandidateDecision(ctx, rule, anchor, center, masks, overrides, out var ov,
                 out string profile, out bool pinned, out bool swapped, density)) continue;
             if (!DecorKitGeometry.IsPanel(profile)) profile = rule.ProfileOrModuleId;
@@ -277,15 +493,172 @@ public static partial class DecorSolver
             var spec = new DecorModuleSpec(center - p.Up * (.5f * p.Height), p.Right, p.Up, n,
                 p.Width, p.Height, p.Depth, p.Depth, 4, ResolveUvScale(ctx, role),
                 DecorDeterministicHash.DerivePieceSeed(ctx.Seed, ctx.Room.Id, anchor.AnchorKey));
-            var mesh = run.Class == SurfaceClass.Wall && !swapped &&
-                ((ctx.Theme.Id == "dojo" && profile == "lattice") ||
-                 (ctx.Theme.Id == "canopy_lab" && profile == "carapace"))
-                ? DecorKitGeometry.GenerateFeatureScreen(profile, spec, mat, grade, p.Focal)
-                : p.Bays > 1 ? DecorKitGeometry.GenerateArcade(profile, spec, p.Bays, mat, grade)
+            int portalSide=0;
+            if (p.Focal && ctx.Theme.Id is "dojo" or "canopy_lab" or "cathedral")
+                foreach(var opening in fixtures)
+                {
+                    if (opening.TargetClass!=DecorTargetClass.Doorway ||
+                        !DecorPieceAnchorId.TryParse(opening.PieceId,out var key) ||
+                        key.AnchorType!="wallrun" || key.AnchorIndex!=run.Id) continue;
+                    float lateral=Vector3.Dot(opening.AnchorPos-center,p.Right);
+                    float reach=Vector3.Dot(Vector3.Abs(p.Right),opening.BoundsMax-opening.BoundsMin)*.5f;
+                    if (Math.Abs(lateral)-reach-p.Width*.5f>44 || opening.BoundsMax.Z>center.Z+p.Height*.5f-64)
+                        continue;
+                    portalSide=Math.Sign(lateral);
+                    break;
+                }
+            var mesh = run.Class == SurfaceClass.Wall && !swapped && p.Height >= 86 && p.Width >= 78
+                ? DecorKitGeometry.GenerateFeatureScreen(profile, spec, mat, grade, p.Focal,
+                    sampler.Landmarks.Silhouette(ctx.Room.Id), rule.LightColor,
+                    FitPierDrops(p,ctx,sampler,masks,skirts,fixtures), ctx.Theme.Id,
+                    sampler.Landmarks.PrincipalRoom == ctx.Room.Id,portalSide)
+                : p.Bays > 1 ? DecorKitGeometry.GenerateArcade(profile, spec, Math.Min(4, p.Bays), mat, grade)
                 : DecorKitGeometry.GenerateModule(profile, spec, mat, grade);
             for (int i = 0; i < mesh.Colors.Count; i++)
                 if (mesh.Colors[i].W == 0) mesh.Colors[i] = new(rule.LightColor, 0);
-            FinalizeAndAddPiece(ctx, rule, anchor, profile, ov, pinned, swapped, mesh, center, n, pieces, lights);
+            if (FinalizeAndAddPiece(ctx,rule,anchor,profile,ov,pinned,swapped,mesh,center,n,pieces,lights)!=null)
+                installed.Add(p);
+        }
+        if (ctx.Theme.Id is "dojo" or "canopy_lab" or "cathedral")
+            CompleteElevation(ctx,rule,surfaces,sampler,masks,overrides,pieces,lights,skirts,fixtures,flights,installed);
+    }
+
+    // Secondary courses depend on measured, installed architecture. A continuous
+    // strip carries the beam over a portal. A narrow line of support from cornice
+    // to skirting licenses a pier. A short rail stays flush against a blind wall.
+    private static void CompleteElevation(RoomSolveContext ctx,DecorKitRule rule,List<InterpretedSurfaceRun> surfaces,
+        DecorFieldSampler sampler,IReadOnlyList<DecorPaintedMaskChannel> masks,OverrideIndex overrides,
+        List<DecorSolvedPiece> pieces,List<DecorSolvedLight> lights,DecorSolvedPiece[] skirts,
+        DecorSolvedPiece[] fixtures,InterpretedFeature[] flights,List<Panel> installed)
+    {
+        var seats = new Dictionary<int,List<DecorSolvedPiece>>();
+        foreach(var piece in skirts.Concat(fixtures))
+        {
+            if (!DecorPieceAnchorId.TryParse(piece.PieceId,out var key) || key.AnchorType!="wallrun") continue;
+            if (!seats.TryGetValue(key.AnchorIndex,out var list)) seats.Add(key.AnchorIndex,list=[]);
+            list.Add(piece);
+        }
+        foreach(var wall in surfaces)
+        {
+            if (wall.Class!=SurfaceClass.Wall || wall.IsPatch || Math.Abs(wall.Normal.Z)>.0001f ||
+                wall.Height<151 || wall.SpanLength<114 || !seats.TryGetValue(wall.Id,out var mounts)) continue;
+            if (ctx.KeepCustomTextures && !string.IsNullOrWhiteSpace(wall.DominantMaterial)
+                && !VmapBrush.IsToolMaterial(wall.DominantMaterial)) continue;
+            var r=Vector3.Normalize(Vector3.Cross(Vector3.UnitZ,wall.Normal));
+            var n=wall.Normal;
+            float depth=Math.Min(7.5f,rule.ReliefDepth);
+            bool Place(string kind,int slot,Vector3 basePoint,float width,float height,int hand=1)
+            {
+                float minWidth=kind=="jamb" ? 20 : 48;
+                if (width<minWidth || height<36) return false;
+                var center=basePoint+Vector3.UnitZ*(height*.5f);
+                var candidate=new Panel(wall,slot,center,r,Vector3.UnitZ,width,height,depth);
+                if (CutStairs(candidate,flights) is not { } safe || safe.Width<minWidth) return false;
+                if (kind is "dado" or "pocket")
+                {
+                    // Keep the longest fully supported interval along a skirting
+                    // when a stair return or a buttress buries the far end.
+                    int columns=(int)MathF.Ceiling(safe.Width/8);
+                    int start=0, best=0, span=0;
+                    for(int j=0;j<=columns;j++)
+                    {
+                        var root=safe.Center+r*(safe.Width*((float)j/columns-.5f));
+                        bool valid=true;
+                        for(int k=0;k<=8;k++)
+                            if (!sampler.HasBacking(root+Vector3.UnitZ*(height*(k*.125f-.5f)),n,depth+1))
+                            { valid=false; break; }
+                        if (!valid) start=j+1;
+                        if (j-start>span) { span=j-start; best=start; }
+                    }
+                    float step=safe.Width/columns;
+                    hand=best>columns-best-span ? 1 : -1;
+                    safe=safe with { Center=safe.Center+r*((best+span*.5f)*step-safe.Width*.5f),Width=span*step };
+                    if (safe.Width<(kind=="pocket"?136:112)) return false;
+                }
+                else if (safe.Width!=width) return false;
+                center=safe.Center;
+                width=safe.Width;
+                bool Overlap(Vector3 c,Vector3 half)
+                {
+                    var delta=Vector3.Abs(center-c);
+                    var extent=half+Vector3.Abs(r)*(width*.5f)+Vector3.UnitZ*(height*.5f)+Vector3.Abs(n)*depth;
+                    return delta.X<extent.X-.1f && delta.Y<extent.Y-.1f && delta.Z<extent.Z-.1f;
+                }
+                if (fixtures.Any(f=>Overlap((f.BoundsMin+f.BoundsMax)*.5f,(f.BoundsMax-f.BoundsMin)*.5f)) ||
+                    installed.Any(p=>Overlap(p.Center,Vector3.Abs(p.Right)*(p.Width*.5f)+p.Up*(p.Height*.5f)
+                        +Vector3.Abs(p.Run.Normal)*p.Depth))) return false;
+                var anchor=DecorPieceAnchorId.Create(ctx.Room.Id,"wallrun",wall.Id,rule.ProfileOrModuleId,
+                    rule.Kind,kind,slot);
+                if(!EvaluateCandidateDecision(ctx,rule,anchor,center,masks,overrides,
+                    out var ov,out var profile,out bool pinned,out bool swapped,connected:true) || swapped) return false;
+                if (!pinned && ComputeMonotonicKeepProbability(ctx,rule,1)<=0) return false;
+                int dx=(int)MathF.Ceiling(width/14),dy=(int)MathF.Ceiling(height/14);
+                for(int j=0;j<=dx;j++)
+                for(int k=0;k<=dy;k++)
+                {
+                    var point=center+r*(width*((float)j/dx-.5f))+Vector3.UnitZ*(height*((float)k/dy-.5f));
+                    if (!sampler.HasBacking(point,n,depth+1) ||
+                        (!pinned && EvaluateNoDecorationMask(masks,point,ctx.Room.Key)>=.35f)) return false;
+                }
+                ResolvePieceMaterial(ctx,rule.MaterialRole,out var mat,out var grade);
+                var spec=new DecorModuleSpec(center-Vector3.UnitZ*(height*.5f),r,Vector3.UnitZ,n,width,
+                    height,depth,depth,UvScale:ResolveUvScale(ctx,rule.MaterialRole));
+                var mesh=DecorKitGeometry.GenerateWallSupport(ctx.Theme.Id,kind,spec,mat,grade,hand);
+                if (FinalizeAndAddPiece(ctx,rule,anchor,profile,ov,pinned,false,mesh,center,n,pieces,lights)==null)
+                    return false;
+                installed.Add(safe);
+                return true;
+            }
+
+            var main=installed.FirstOrDefault(p=>p.Run==wall && p.Focal);
+            if (main.Run!=null)
+            {
+                int index=0;
+                foreach(var opening in mounts.Where(p=>p.TargetClass==DecorTargetClass.Doorway))
+                {
+                    int side=Vector3.Dot(opening.AnchorPos-main.Center,r)>0 ? 1 : -1;
+                    float top=main.Center.Z+main.Height*.5f;
+                    float high=Math.Min(94,top-opening.BoundsMax.Z-14);
+                    if(high<50) continue;
+                    var begin=(main.Center+r*(side*(main.Width*.5f+.2f))) with {Z=top-high};
+                    foreach(var (a,b) in DecorWallLayout.Strips(wall,top-high,high))
+                    {
+                        float u=side*Vector3.Dot(a-begin,r),v=side*Vector3.Dot(b-begin,r);
+                        float length=Math.Max(u,v)-8;
+                        if(Math.Min(u,v)>0 || length<high*1.85f || length>580) continue;
+                        int slot=index++;
+                        if (!Place("lintel",slot,begin+r*(side*length*.5f),length,high,side)) continue;
+                        float radius=high*.21f;
+                        var foot=begin+r*(side*(length-1.18f*radius));
+                        foreach(var trim in mounts.Where(p=>p.TargetClass==DecorTargetClass.WallFoot))
+                        {
+                            var pos=foot with {Z=trim.BoundsMax.Z};
+                            if (Vector3.Distance(pos,Vector3.Clamp(pos,trim.BoundsMin,trim.BoundsMax))>1) continue;
+                            if (Place("jamb",slot,pos,radius*2,foot.Z-pos.Z)) break;
+                        }
+                    }
+                }
+            }
+            if (installed.Any(p=>p.Run==wall)) continue;
+            int footIndex=0;
+            foreach(var foot in mounts.Where(p=>p.TargetClass==DecorTargetClass.WallFoot))
+            {
+                int slot=footIndex++;
+                var c=(foot.BoundsMin+foot.BoundsMax)*.5f;
+                float width=Vector3.Dot(Vector3.Abs(r),foot.BoundsMax-foot.BoundsMin);
+                float z=foot.BoundsMax.Z;
+                float height=wall.HeadStart.Z-18-z;
+                var basePoint=(c-n*Vector3.Dot(n,c-wall.FootStart)) with {Z=z};
+                if (height>320 && width>=88 && width<=206)
+                {
+                    float available=Math.Min(123,width-19);
+                    if (Place("pier",slot,basePoint,available,height)) break;
+                }
+                if (height<126 || width<244 || width>700 || wall.Height>357) continue;
+                if (ctx.Theme.Id=="canopy_lab" && height>=160 && width>=212 &&
+                    Place("pocket",slot,basePoint,width-16,Math.Min(height*.9f,205))) break;
+                if (Place("dado",slot,basePoint,width-16,Math.Min(height*.41f,78))) break;
+            }
         }
     }
 }

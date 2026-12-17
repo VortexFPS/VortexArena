@@ -98,7 +98,7 @@ internal static class DecorAudit
                         foreach (var piece in solved.Pieces)
                         {
                             if (piece.Mesh.ValidateGeometry(out string? error)) continue;
-                            issues.Add($"invalid mesh: {error}");
+                            issues.Add($"invalid mesh {piece.PieceId} ({piece.ProfileOrModuleId}): {error}");
                             break;
                         }
                         var rounds = solved.Pieces.Where(p => p.PieceId.Contains(":patch:", StringComparison.Ordinal))

@@ -22,6 +22,13 @@ generated from original mathematical functions in
 src/VortexArena.Decor/DecorMaterials.cs. They use no external image assets.
 The theme's base texture, overlays and skybox still use the sources below.
 
+The renderer can add four detail maps and four window backgrounds from
+data/decor/surfaces. These eight PNGs were generated for Vortex Arena with
+OpenAI image generation. See data/decor/surfaces/README.md for the original
+prompts and the use of each source. These files are separate from the shipped
+pack assets and from any user-supplied CC0 overrides. The renderer derives
+additional gradients and porosity from the detail maps in DecorRelief.cs.
+
 1. Shipped Texture & Skybox Provenance (`AssetSource: ShippedOnly`)
 -------------------------------------------------------------------
 Every diffuse base texture, weathering/overgrowth overlay texture, and skybox

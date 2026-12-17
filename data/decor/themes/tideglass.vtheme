@@ -717,5 +717,25 @@ theme "tideglass" {
       emits_light false
       reason "Moss gathers at the damp edge of the deck."
     }
+    rule "tideglass_scatter" {
+      kind Prop
+      target FloorMargin
+      profile "forest_litter"
+      material_role Detail
+      secondary_role Floor
+      relief_depth 7
+      width 128
+      height 7
+      spacing 208
+      min_span 80
+      max_span 0
+      min_height 0
+      density_weight 1.42
+      dial Clutter
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Tufts of moss and fallen leaves gather at the base of the wall."
+    }
   }
 }

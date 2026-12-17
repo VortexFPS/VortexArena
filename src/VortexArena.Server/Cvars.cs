@@ -645,6 +645,10 @@ public static class Cvars
         // [T76] spec §7: after a demo seek/rewind the viewer silently re-applies the notifications of this many
         // seconds before the new playhead, so the kill feed and centerprints match first playback.
         new("demo_seek_rebuild_window", "5", Save, "seconds of recorded kill feed/centerprints a demo seek rebuilds (0 = none)"),
+        // [T65] spec §17.4: a bookmark is an interval, [mark - pre, mark + post]; read by clip export (--capture-bookmark,
+        // `capture bookmark`) now and by the bookmark seek when bookmarks land (T63/T78).
+        new("demo_bookmark_pre", "10", Save, "seconds of demo before a bookmark that a bookmark seek or clip export includes"),
+        new("demo_bookmark_post", "5", Save, "seconds of demo after a bookmark that a clip export includes"),
 
         // ---- world-item pickups (T35: common/items/* + server/items/items.qc; values from balance-xonotic.cfg
         //      + _all.cfg). Gametype item filters and the weapon-arena gate handle the default -1.

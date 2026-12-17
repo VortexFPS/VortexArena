@@ -17,7 +17,7 @@ public sealed partial class DecorRenderer
             "dojo" => (new(.091f,.112f,.14f), new(.51f,.029f,.012f), new(.97f,.56f,.13f)),
             "canopy_lab" => (new(.09f,.114f,.121f), new(.56f,.218f,.091f), new(.97f,.76f,.45f)),
             "jungle_ruin" => (new(.13f,.16f,.095f), new(.023f,.23f,.18f), new(.83f,.51f,.14f)),
-            "brassworks" or "deco_tower" => (new(.11f,.12f,.15f), new(.025f,.153f,.182f), new(.95f,.49f,.11f)),
+            "brassworks" or "deco_tower" => (new(.071f,.089f,.122f), new(.025f,.153f,.182f), new(.95f,.49f,.11f)),
             "foundry" or "undercity" => (new(.105f,.125f,.15f), new(.08f,.122f,.17f), new(1,.23f,.029f)),
             "installation" => (new(.06f,.076f,.097f), new(.61f,.025f,.023f), new(.83f,.93f,1)),
             "orbital_station" => (new(.19f,.25f,.32f), new(.013f,.072f,.32f), new(1,.36f,.03f)),
@@ -26,7 +26,7 @@ public sealed partial class DecorRenderer
             "cathedral" => (new(.213f,.115f,.064f), new(.21f,.02f,.06f), new(.72f,.4f,.13f)),
             "hive" => (new(.117f,.093f,.15f), new(.23f,.051f,.079f), new(.89f,.31f,.13f)),
             "frozen_keep" => (new(.25f,.39f,.49f), new(.054f,.098f,.21f), new(.49f,.79f,.97f)),
-            "sun_temple" => (new(.31f,.22f,.126f), new(.037f,.185f,.195f), new(.91f,.53f,.091f)),
+            "sun_temple" => (new(.258f,.208f,.165f), new(.027f,.124f,.139f), new(.768f,.412f,.099f)),
             "infernal" => (new(.095f,.082f,.084f), new(.34f,.053f,.014f), new(.97f,.33f,.049f)),
             _ => (new(.075f,.092f,.145f), new(.084f,.042f,.206f), new(.27f,.87f,.97f)),
         };

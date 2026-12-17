@@ -604,25 +604,72 @@ public static partial class DecorKitGeometry
         float phase = rng.NextFloat();
         float direction = rng.NextFloat() < .5f ? 1 : -1;
         int steps = Math.Clamp((int)Math.Ceiling(turns * ring.Length * 2), 10, 90);
-        for (int i = 0; i <= steps; i++)
+        float branch = rng.Range(.14f,.41f);
+        float end = rng.Range(.69f,.94f);
+        // Unroll the actual polygonal ring. Root, branching filaments and
+        // clutches follow every seam. Their reach is limited by the same
+        // relief envelope as the original band, including on horizontal runs.
+        (Vector3 Shell,Vector3 Out) Surface(float turn)
         {
-            float t = i / (float)steps;
-            float h = width + (length - 2 * width) * t;
-            float angle = phase + t * direction * turns;
-            float idx = (angle - MathF.Floor(angle)) * ring.Length;
+            float idx = (turn - MathF.Floor(turn))*ring.Length;
             int j = (int)idx % ring.Length;
-            var p = Vector3.Lerp(ring[j], ring[(j + 1) % ring.Length], idx - (int)idx);
-            var radial = SafeNormalize(p - start, Vector3.UnitY);
-            float girth = width * (MathF.Pow(MathF.Max(0, MathF.Sin(t * MathF.PI)), .4f) * .83f + .11f);
-            float bulge = Math.Min(6.5f, .65f * girth + 1);
-            var ivory = Vector4.Lerp(new(.53f, .30f, .18f, 1), new(.92f, .72f, .53f, 1), rng.Range(.1f, .76f));
-            for (int k = -2; k <= 2; k++)
+            var p = Vector3.Lerp(ring[j],ring[(j+1)%ring.Length],idx-(int)idx);
+            return (p,SafeNormalize(p-start,Vector3.UnitY));
+        }
+
+        float Turn(float t) => phase + direction*(turns*t+.041f*MathF.Sin(10*t+phase*6));
+        var shell = new Vector4(.77f,.51f,.34f,.75f);
+        var root = new Vector4(.25f,.043f,.055f,.75f);
+        float run = length-2*width;
+        for (int i=0;i<=steps;i++)
+        {
+            float t=i/(float)steps;
+            float h=width+run*t;
+            var (p,radial)=Surface(Turn(t));
+            float girth=width*(MathF.Pow(MathF.Max(0,MathF.Sin(t*MathF.PI)),.4f)*.83f+.11f);
+            float bulge=Math.Min(6.2f,.65f*girth+1);
+            float fluting=.86f+.14f*MathF.Cos(62*t+phase);
+            for (int k=-3;k<=3;k++)
             {
-                float y = k * .5f;
-                var pos = p + axis * (h + y * girth) + radial * (bulge * (1 - y * y));
-                var shade = k == 0 ? ivory : Math.Abs(k) == 1 ? ivory * new Vector4(.76f, .72f, .7f, 1) : new(.28f,.1f,.07f,1);
-                int a = GrowthPoint(mesh, pos, radial + axis * y, shade, t, .5f + .5f * y);
-                if (i > 0 && k > -2) GrowthQuad(mesh, a - 6, a - 5, a, a - 1);
+                float y=k/3f;
+                float lift=k==0 ? .79f : Math.Abs(k)==1 ? 1 : Math.Abs(k)==2 ? .51f : .025f;
+                var pos=p+axis*(h+y*girth)+radial*(bulge*lift*fluting);
+                var shade=Vector4.Lerp(root,shell,lift*(k==0?.58f:1));
+                int a=GrowthPoint(mesh,pos,radial+axis*y,shade,MembraneUvOffset+t,lift);
+                if (i>0 && k>-3) GrowthQuad(mesh,a-8,a-7,a,a-1);
+            }
+        }
+        if (greenery < .3f || length < 88 || radius < 13) return;
+        int count=Math.Clamp((int)(turns*19),14,38);
+        for(int side=-1;side<=1;side+=2)
+        {
+            float arc=side*rng.Range(.10f,.21f);
+            float lo=side<0 ? branch*.47f : branch;
+            float hi=side<0 ? end-.13f : end;
+            for(int i=0;i<=count;i++)
+            {
+                float u=i/(float)count;
+                float t=lo+(hi-lo)*u;
+                float reach=MathF.Max(0,MathF.Sin(u*MathF.PI));
+                var (p,radial)=Surface(Turn(t)+reach*arc);
+                var point=p+axis*(width+t*run);
+                float g=width*(.09f+.31f*reach*reach);
+                for(int j=-1;j<=1;j++)
+                {
+                    var v=point+radial*(j==0?Math.Min(g,3.9f):.25f)+axis*(g*j);
+                    int a=GrowthPoint(mesh,v,radial+axis*j,j==0?shell:root,MembraneUvOffset+t,j==0?.78f:.16f);
+                    if (i>0 && j>-1) GrowthQuad(mesh,a-4,a-3,a,a-1);
+                }
+                if(i==count/2 && greenery>.55f && radius>=23 && length>=147)
+                {
+                    var tangent=Vector3.Cross(radial,axis);
+                    for(int j=-1;j<=1;j++)
+                    {
+                        float size=j==0 ? 3.17f : rng.Range(1.54f,2.27f);
+                        var seat=point+tangent*(j*4.3f)+axis*(side*(g+size*.4f))+radial*.38f;
+                        AddPod(mesh,seat,tangent,axis,radial,size,size*1.48f,new(.99f,.16f,.03f,1),6);
+                    }
+                }
             }
         }
     }

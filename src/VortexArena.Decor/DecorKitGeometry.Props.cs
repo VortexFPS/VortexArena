@@ -323,16 +323,31 @@ public static partial class DecorKitGeometry
     private static void BuildBioPodLamp(
         DecorMeshData mesh, Vector3 o, Vector3 r, Vector3 f, Vector3 u, float s, float uv)
     {
-        Vector4 chitin = new(0.32f, 0.28f, 0.36f, 1f);
-        Vector4 bioGlow = new(0.55f, 1.00f, 0.62f, 1f);
-
-        // Organic 6-sided chitin wall cradle
-        AddPrism(mesh, o, r, u, f, 8f * s, 6.5f * s, 3.2f * s, 6, uv, chitin, smoothNormals: true);
-
-        // Multi-ring lathed bulbous bioluminescent sac protruding along +f
-        AddPrism(mesh, o + f * (2.5f * s), r, u, f, 5.2f * s, 6.8f * s, 4.5f * s, 8, uv, bioGlow, smoothNormals: true, capBottom: false, capTop: false);
-        AddPrism(mesh, o + f * (7.0f * s), r, u, f, 6.8f * s, 4.4f * s, 4.0f * s, 8, uv, bioGlow, smoothNormals: true, capBottom: false, capTop: false);
-        AddPrism(mesh, o + f * (11.0f * s), r, u, f, 4.4f * s, 0f, 2.5f * s, 8, uv, bioGlow, smoothNormals: true, capBottom: false, capTop: false);
+        // A tapered sac held by six curved chitin claws. Only the living
+        // core emits. The dark seat remains visible against a bright roof.
+        Vector4 chitin = new(.136f,.047f,.058f,.75f);
+        AddPrism(mesh,o,r,u,f,8*s,6.5f*s,3.2f*s,12,uv,chitin,smoothNormals:true);
+        AddPod(mesh,o+f*(1.8f*s),r,u,f,5.64f*s,11.7f*s,new(.95f,.139f,.046f,1),10);
+        for (int i=0;i<6;i++)
+        {
+            float angle=i*(MathF.Tau/6);
+            var outward=r*MathF.Cos(angle)+u*MathF.Sin(angle);
+            var tangent=Vector3.Cross(f,outward);
+            for (int k=0;k<=5;k++)
+            {
+                float t=k*.2f;
+                float radius=6.56f+1.42f*MathF.Sin(t*MathF.PI)-3.75f*t*t;
+                var centre=o+s*(outward*radius+f*(.88f+t*(i%2==0?11.1f:8.88f)));
+                for(int j=-1;j<=1;j++)
+                {
+                    float half=(1.77f-1.64f*t)*s;
+                    var point=centre+tangent*(j*half)-outward*(Math.Abs(j)*half*.67f);
+                    int index=GrowthPoint(mesh,point,outward+tangent*j+f*t,
+                        j==0?new(.42f,.178f,.124f,.75f):chitin,t,j*.5f+.5f);
+                    if (k>0 && j>-1) GrowthQuad(mesh,index-4,index-3,index,index-1);
+                }
+            }
+        }
     }
 
     // =============================================================================================

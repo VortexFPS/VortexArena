@@ -687,6 +687,7 @@ public sealed partial class DecorRenderer : Node3D
                 // Sub-half values mark rigid parts. Carry the finish through every
                 // miter, ramp and round, including a change of support polygon.
                 bool hearth = piece.AnchorKey.Contains(":hearth:",StringComparison.Ordinal);
+                bool clutch = _solution?.ThemeId == "hive" && piece.AnchorKey.Contains(":sleeve:",StringComparison.Ordinal);
                 float trim = piece.TargetClass switch
                 {
                     DecorTargetClass.WallHead => -.25f,
@@ -705,6 +706,13 @@ public sealed partial class DecorRenderer : Node3D
                 // Keep fixture, lens and foliage semantics distinct in the same batch.
                 for (int i = range.VertexStart; i < range.VertexStart + range.VertexCount; i++)
                 {
+                    if (clutch && gUv[i].X >= DecorKitGeometry.PodUvOffset)
+                    {
+                        bool skin = gUv[i].X >= DecorKitGeometry.MembraneUvOffset;
+                        gUv[i].X -= skin ? DecorKitGeometry.MembraneUvOffset : DecorKitGeometry.PodUvOffset;
+                        gUv2[i] = new Vector2(0,skin ? 4 : 3);
+                        continue;
+                    }
                     float depth = NVec3.Dot(batch.MergedMesh.Vertices[i]-piece.AnchorPos, piece.AnchorNormal);
                     if (piece.TargetClass == DecorTargetClass.Panel && Math.Abs(cols[i].W-.4375f)<.001f)
                     {
@@ -721,6 +729,15 @@ public sealed partial class DecorRenderer : Node3D
                 for (int i = range.VertexStart; i < range.VertexStart + range.VertexCount; i++)
                 {
                     var c = cols[i];
+                    if (piece.ProfileOrModuleId=="bio_pod_lamp")
+                    {
+                        if (gUv[i].X>=DecorKitGeometry.PodUvOffset)
+                        {
+                            gUv[i].X-=DecorKitGeometry.PodUvOffset;
+                            gUv2[i]=new Vector2(0,3);
+                        }
+                        continue;
+                    }
                     if (MathF.Max(c.X, MathF.Max(c.Y, c.Z)) < 0.76f) continue;
                     var hue = piece.LightColor;
                     if (piece.ProfileOrModuleId == "ceiling_pendant" && _solution?.ThemeId is
@@ -1164,13 +1181,16 @@ public sealed partial class DecorRenderer : Node3D
             _lightsRoot!.AddChild(sun);
             ConfigureSun(sun, config);
             EnhancedShadows.Sun(sun, _mapLighting);
-            FilterSkylights();
-            sun.LightSpecular = .34f;
+            FilterSkylights(config.SunTravelDirectionGodot);
+            bool factory = _solution?.ThemeId is "brassworks" or "foundry" or "installation";
+            sun.LightSpecular = factory ? .22f : .34f;
+            if (factory) sun.LightColor = sun.LightColor.Lerp(new Color(.82f,.91f,1),.32f);
             sun.LightEnergy *= _solution?.ThemeId switch
             {
                 "cathedral" => .65f,
                 "hive" or "stone_keep" => .81f,
-                "foundry" or "brassworks" or "installation" or "sun_temple" => .93f,
+                "foundry" or "brassworks" or "installation" => .68f,
+                "sun_temple" => .82f,
                 "canopy_lab" or "dojo" => 1.27f,
                 _ => .87f,
             };
@@ -1178,7 +1198,7 @@ public sealed partial class DecorRenderer : Node3D
             {
                 sun.LightAngularDistance = .29f;
                 sun.ShadowBlur = 1.18f;
-                sun.DirectionalShadowPancakeSize = 1152;
+                sun.DirectionalShadowPancakeSize = 2048;
                 sun.LightVolumetricFogEnergy = 2.8f;
             }
         }

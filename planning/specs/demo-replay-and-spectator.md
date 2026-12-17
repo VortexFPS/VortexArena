@@ -1463,6 +1463,48 @@ the client sees the same call sequence (clear, cut, the same rebuild records, fi
 streams on a marker (`NetGame.OnReplayDiscontinuity` reseeds only when it hosts the replay: it has no demo header
 to seed from), so effects after a relay seek are not repeatable the way a local replay's are.
 
+**Viewer control bar (owner decision 2026-12-17: yes; implemented 2026-12-17, branch `demo/relay-bar`).** A remote
+viewer's client drives the ordinary `ReplayControlBar` over `RelayTimelineProxy` (`src/VortexArena.Net/Relay/`), an
+`IReplayTimeline` whose reads come from a new relay-to-viewer message and whose writes are the viewer's own `demo_*`
+client commands, so the bar can do nothing the console could not.
+
+- **The message** (`NetControl.RelayTimeline` = 42, defined as `RelayTimelineWire.Control`). Kind 1, state: `u16
+  sequence, u8 flags (paused, detached), u32 playhead ms, u32 live edge ms, u32 buffer start ms, f32 speed, f32
+  delay, f32 tick, u32 marker digest` (36 bytes with the control byte). Kind 2, markers: `u32 digest, u16 count
+  (≤ 256, the newest kept), count × (u32 ms, u8 source, u8 kind)`, only markers the delay has reached and still inside
+  the buffer (`RelayViewers.TimelineMarks`). Times are whole milliseconds (cannot carry NaN; 30-day cap). Decoding
+  refuses truncation, unknown kinds, non-finite or out-of-range floats, a buffer start past the live edge and an
+  oversized marker count (before allocating); a stray playhead is clamped into the buffer; trailing bytes are
+  ignored so a field can be appended.
+- **Feature flag, no protocol bump.** The client appends `u8 client features` to its `HandshakeRequest` after the
+  intent (`HandshakeWire.ClientFeatures.RelayTimeline`); a relay answers with bit 1 of the accept's flag byte
+  (`HandshakeWire.AcceptFlags.RelayTimeline`) and sends the message to that client only. An older client sends no
+  byte (none) and reads only bit 0; an older relay never reads the byte and never sets bit 1, so the client builds
+  no bar. Non-relay hosts have no publisher and never send it.
+- **Rate** (`RelayTimelinePublisher`, Godot-free): a periodic state at `sv_relay_timeline_rate` Hz (default 4, 1 to
+  20, 0 = off) on the unreliable channel; a change (pause, speed, detach or re-attach, a playhead more than 0.5 s
+  from where the last message predicted, a new marker digest) reliably at once but at most every 0.1 s per viewer.
+  The client drops a state older than the last one by sequence (the channels reorder). The marker list is rebuilt at
+  most once a second, shared by all viewers, and sent reliably to each viewer whose last list differs. Sent after the
+  per-viewer events of the same broadcast, so a jump's marker reaches the client before the state that shows it.
+- **The proxy.** Extrapolates playhead and live edge at the viewer's speed between messages, at most 1.5 s past the
+  last one (a silent relay freezes the bar). Scrubbing is clamped to the buffer (`IReplayLiveWindow`: earliest
+  instant to live edge); a target at the live edge sends `demo_live`. Seeks are coalesced to one per 0.25 s, newest
+  target winning, so a drag stays under the relay's client-command flood limit (8 per second by default); the bar
+  shows the target until the relay's answer arrives (or 1 s). It raises no discontinuities of its own: the relay's
+  markers already reach the client through the accept-flag gate.
+- **The bar** (`game/hud/ReplayControlBar.cs`, layout and text in `ReplayBarLayout`): scrub range = the window, a
+  LIVE button (`demo_live`, lit while live), "LIVE (30 s delay)" or "9:12 (-1:36)", marker ticks drawn over the
+  slider (bookmarks tall and gold, automatic marks short). Hidden until the first state; keys inactive while hidden.
+  Built by `NetGame.PumpRelayViewerBar` (`relay.viewerbar`, nested in `ng.process`; the bar's own scope stays
+  `replay.bar`).
+- **Refused seeks name the buffer.** `IReplayLiveWindow` is implemented by the relay's per-viewer timeline as well:
+  a `demo_seek` or bookmark jump the relay refuses with no reason of its own (the cap, the delay) prints
+  `cannot move to T; the relay holds A to B (you are at C, D behind live)` (`ReplayLiveWindowText.SeekRefused`)
+  instead of a file replay's "no seekable frame"; a bookmark the buffer has forgotten is skipped ("no earlier
+  bookmark in the relay's buffer (A to B)"), and one whose pre-roll reaches before the buffer lands on its start. A
+  viewer's seek before the relay shows anything now carries the "not showing the match yet" reason.
+
 ### 18.6 Recording at the relay (F2, implemented)
 
 The relay records the stream it receives to `.xgd` with the same `DemoRecorder` frame codec. That is the
@@ -1593,7 +1635,11 @@ stream id (format v3, T78).
   throttled and aborted, the close grace, the upstream getting in under a flood, two servers racing a resume
   window, a dead stream finalized, a return after it, taps held across a relink, an overflow inside the keyframe
   write, recording names that never collide), `RelayGapAndRosterTests` (the gap skip, roster gating) and
-  `DemoGoldenBytesTests` (a recording byte-identical to the pre-split recorder's, by SHA-256). The harness drives
+  `DemoGoldenBytesTests` (a recording byte-identical to the pre-split recorder's, by SHA-256), and
+  `RelayTimelineBarTests` (the control-bar message: round trip, clamping, every truncation, hostile floats and
+  counts, unknown kinds, sequence wraparound; the handshake feature tail; the send schedule; the proxy against a
+  real relay's viewers: live edge, scrub clamped to the buffer, go-live, coalesced drags, pause and speed, stale
+  messages, extrapolation cap; the refused-seek and forgotten-bookmark replies). The harness drives
   the Godot-free half; `ServerNet`'s per-viewer routing and the ENet
   adapters are exercised only in a real run (manual checklist in the F2 report).
 
@@ -1606,8 +1652,9 @@ stream id (format v3, T78).
 - **Catch-up default.** `sv_relay_catchup` defaults to 1 (drift correction only); the spec allowed up to 1.25×
   opt-in. An owner call whether to default higher.
 - **Shared decoded-keyframe cache** (§15) between DVR viewers: not built; each detached viewer decodes alone.
-- **Viewer UI:** a remote relay viewer has the console commands only; the replay control bar is local-replay
-  only (it reads the host's playback). A client-side bar over the server timeline needs a small state message.
+- **Viewer UI:** done 2026-12-17 (§18.5 "Viewer control bar"). Still open there: `demo_bind` cannot edit a relay
+  viewer's replay keys (it is a replay-host command; the shipped keys apply), and a local replay's bar draws no
+  marker ticks (`DemoPlayback` does not implement `IReplayTimelineMarks`; a one-adapter follow-up).
 - **Untapped messages** (§18.10): the same gaps as demos.
 - **Encryption** of the uplink (§18.8): unchanged, still not encrypted.
 

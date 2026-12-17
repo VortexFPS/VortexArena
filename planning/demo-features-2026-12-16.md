@@ -145,6 +145,10 @@ Legend: **D** = designed in a doc only; **I** = implemented in code; **T** = imp
   - The HUD needs the score blocks from C. It depends on A's threading and id-remap fixes.
   - Files: `ServerNet.cs` (taps, handshake), `NetProtocol.cs`, new files under `src/VortexArena.Net/Relay/`, `Shell.cs`/`Main.cs`.
   - Overlap: `ServerNet.cs` with A.
+  - **Status (2026-12-17, branch `demo/relay-bar`):** the viewer control bar (owner decision row above) is
+    implemented: relay-to-viewer `RelayTimeline` message behind a handshake feature flag, `RelayTimelineProxy` driving
+    `ReplayControlBar` (scrub limited to the buffer, LIVE, time behind live, marker ticks), `sv_relay_timeline_rate`;
+    refused relay seeks name the buffer. Spec §18.5 "Viewer control bar".
 - **WT-G `legacy-timeline`** (request 6)
   - An `IReplayTimeline` implementation for `.dem`: restart, then step headless to the target, with an optional snapshot just after signon.
   - Seed CSQC RNG and DirtyTime from the demo.

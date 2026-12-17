@@ -32,7 +32,7 @@ public static class CaptureJobFile
 
     private static readonly HashSet<string> SettingKeys = new(StringComparer.Ordinal)
     {
-        "fps", "size", "format", "view", "script", "quality", "ffmpeg", "keepAvi", "hashes", "warmupFrames",
+        "fps", "size", "format", "view", "script", "quality", "ffmpeg", "keepAvi", "hashes", "rehearse", "warmupFrames",
         "preroll", "pre", "post",
     };
 
@@ -172,6 +172,7 @@ public static class CaptureJobFile
                 w.WriteString("ffmpeg", s.Ffmpeg);
                 w.WriteBoolean("keepAvi", s.KeepAvi);
                 w.WriteBoolean("hashes", s.Hashes);
+                w.WriteBoolean("rehearse", s.Rehearse);
                 w.WriteNumber("warmupFrames", s.WarmupFrames);
                 w.WriteNumber("preroll", s.PrerollSeconds);
                 w.WriteNumber("pre", s.BookmarkPre);
@@ -278,6 +279,12 @@ public static class CaptureJobFile
                     else
                         errors.Add($"{at} must be true or false");
                     break;
+                case "rehearse":
+                    if (v.ValueKind is JsonValueKind.True or JsonValueKind.False)
+                        s = s with { Rehearse = v.GetBoolean() };
+                    else
+                        errors.Add($"{at} must be true or false");
+                    break;
                 case "warmupFrames":
                     if (v.ValueKind == JsonValueKind.Number && v.TryGetInt32(out int warm))
                         s = s with { WarmupFrames = warm };
@@ -331,6 +338,8 @@ public sealed record CaptureRenderJob
     public CaptureView View { get; init; } = CaptureView.Auto;
     public int WarmupFrames { get; init; } = 90;
     public double PrerollSeconds { get; init; } = 1.0;
+    /// <summary>[T65] <see cref="CaptureSettings.Rehearse"/>. Optional in the file (absent = false).</summary>
+    public bool Rehearse { get; init; }
     public string ResultPath { get; init; } = "";
 
     public string ToJson()
@@ -347,6 +356,7 @@ public sealed record CaptureRenderJob
             w.WriteString("view", View.ToString());
             w.WriteNumber("warmupFrames", WarmupFrames);
             w.WriteNumber("preroll", PrerollSeconds);
+            w.WriteBoolean("rehearse", Rehearse);
             w.WriteString("result", ResultPath);
             w.WriteEndObject();
         }
@@ -377,6 +387,7 @@ public sealed record CaptureRenderJob
                 View = view,
                 WarmupFrames = r.GetProperty("warmupFrames").GetInt32(),
                 PrerollSeconds = r.GetProperty("preroll").GetDouble(),
+                Rehearse = r.TryGetProperty("rehearse", out JsonElement rehearse) && rehearse.ValueKind == JsonValueKind.True,
                 ResultPath = r.GetProperty("result").GetString() ?? "",
             };
         }

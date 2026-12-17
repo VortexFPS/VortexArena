@@ -377,7 +377,7 @@ public sealed partial class WorldLightRenderer : Node3D
 
         // Light styles animate a world light's brightness exactly as they animate a dynlight's radius
         // (DP: currentcolor = color x d_lightstylevalue).
-        float t = (float)Time.GetTicksMsec() / 1000f;
+        float t = (float)VisualClock.Seconds; // [T65] the capture clock under video capture
         foreach (Built b in _lights)
         {
             if (b.Src.Style == 0 || !GodotObject.IsInstanceValid(b.Node))

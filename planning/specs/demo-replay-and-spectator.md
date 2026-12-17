@@ -337,6 +337,12 @@ notification window — re-tagged
 `AddLine(text, age, recorded)`, store in the Godot-free `ChatLineLog`); the replay session's own prints survive a
 seek.
 
+**Seeded visuals (T65, 2026-12-17).** After the clear, the viewer reseeds the client's visual random streams from
+the demo and the instant landed on (`ReplayVisualSeeding`, `VisualSeed.ForDiscontinuity`; `demo_visual_seed`,
+default 1), so the gibs, sparks, casings and decals spawned after a seek are the same every time that instant is
+sought. What was already on screen is cleared, not reproduced. Details and the capture's own seeding:
+[`video-capture.md`](video-capture.md) §11.7.
+
 ---
 
 ## 8. Spectator camera modes (client-side)

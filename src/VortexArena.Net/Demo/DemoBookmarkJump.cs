@@ -1,0 +1,72 @@
+using VortexArena.Net.Capture;
+using VortexArena.Net.Replay;
+
+namespace VortexArena.Net.Demo;
+
+/// <summary>
+/// [T78] <c>demo_bookmark_next</c> / <c>demo_bookmark_prev</c> (spec §17), the whole command after the capture guard:
+/// pick the next or previous mark from the playhead (user marks, or every mark with <c>all</c>), and seek to its
+/// window start (the marker's own pre-roll override, else <c>demo_bookmark_pre</c>). Moved out of NetGame.Replay.cs
+/// [T65] so the path the console runs is the path the tests run.
+/// </summary>
+public static class DemoBookmarkJump
+{
+    /// <summary>[T65] The two jump commands as NetGame registers them: name, direction, help.</summary>
+    public static readonly IReadOnlyList<(string Name, int Direction, string Help)> Commands = new[]
+    {
+        ("demo_bookmark_next", +1, "demo_bookmark_next [all] — jump to the next bookmark, demo_bookmark_pre seconds before it"),
+        ("demo_bookmark_prev", -1, "demo_bookmark_prev [all] — jump to the previous bookmark, demo_bookmark_pre seconds before it"),
+    };
+
+    /// <summary>The default for <c>demo_bookmark_pre</c> when the cvar store lacks it.</summary>
+    public const double DefaultPreSeconds = 10.0;
+
+    /// <summary>
+    /// [T65] The whole console command, as NetGame's registration runs it: the capture guard under the registered
+    /// <paramref name="name"/> (a render child refuses it before anything moves), the "not playing" reply, the
+    /// <c>all</c> argument, the <c>demo_bookmark_pre</c> cvar (<paramref name="cvar"/>; null when unset), and
+    /// <see cref="Jump"/>. Kept here so the tests run the registered path, not a copy of it.
+    /// </summary>
+    public static void RunCommand(string name, IReadOnlyList<string> argv, bool captureActive, DemoPlayback? playback,
+        Func<string, double?> cvar, Action<string> print)
+    {
+        ArgumentNullException.ThrowIfNull(argv);
+        ArgumentNullException.ThrowIfNull(cvar);
+        ArgumentNullException.ThrowIfNull(print);
+        int direction = 0;
+        foreach ((string n, int d, _) in Commands)
+            if (n == name)
+                direction = d;
+        if (direction == 0)
+            throw new ArgumentException($"'{name}' is not a bookmark jump command", nameof(name));
+        if (CapturePlayheadGuard.Refuse(captureActive, name, print))
+            return;
+        if (playback is null)
+        {
+            print("not playing a demo");
+            return;
+        }
+        bool all = argv.Count > 1 && string.Equals(argv[1], "all", StringComparison.OrdinalIgnoreCase);
+        print(Jump(playback, direction, all, cvar("demo_bookmark_pre") ?? DefaultPreSeconds));
+    }
+
+    /// <summary>
+    /// Jump <paramref name="direction"/> (+1 next, −1 previous) on <paramref name="playback"/> and return the console
+    /// reply. The jump is an ordinary timeline seek, so it raises the same Seek discontinuity (transient clear, v3
+    /// loop/chat/notification rebuild, demo_at re-arm, camera cut, visual reseed) as demo_seek and the scrub bar.
+    /// </summary>
+    public static string Jump(DemoPlayback playback, int direction, bool all, double defaultPreSeconds)
+    {
+        ArgumentNullException.ThrowIfNull(playback);
+        var marks = new List<(double, double)>();
+        foreach (DemoMarker m in playback.Markers)
+            if (all || m.Source == DemoMarkerSource.User)
+                marks.Add((playback.MarkerSeconds(m), m.PreSeconds > 0f ? m.PreSeconds : defaultPreSeconds));
+        if (DemoMarkerNavigation.Target(marks, playback.Time, direction) is not { } target)
+            return direction > 0 ? "no later bookmark" : "no earlier bookmark";
+        IReplayTimeline timeline = playback;
+        if (!timeline.Seek(target))
+            return "demo_bookmark: this demo has no seekable frame";
+        return $"demo at {ReplayTimelineCommands.Clock(timeline)}";
+    }
+}

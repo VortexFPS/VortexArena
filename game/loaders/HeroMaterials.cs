@@ -127,7 +127,7 @@ internal static class HeroMaterials
             scrollY = 0.03f * ws[1];
         }
 
-        var shader = new Shader { Code = WaterShaderCode };
+        var shader = new Shader { Code = VortexArena.Common.Presentation.CaptureShaderTime.Apply(WaterShaderCode) }; // [T65]
         var mat = new ShaderMaterial { Shader = shader, ResourceName = Combine(def.Name, Marker, "water") };
         mat.SetShaderParameter("albedo_tex", albedo ?? ctx.WhiteTexture());
         mat.SetShaderParameter("has_albedo", albedo != null);

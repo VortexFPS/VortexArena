@@ -358,6 +358,6 @@ public partial class DamageTextLayer : Control
     private float Now()
     {
         if (Api.Services is not null) return Api.Clock.Time;
-        return (float)Time.GetTicksMsec() / 1000f;
+        return (float)VisualClock.Seconds; // [T65] the capture clock under video capture
     }
 }

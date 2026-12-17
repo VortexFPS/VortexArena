@@ -225,6 +225,10 @@ public partial class Hud : CanvasLayer
     /// </summary>
     private long RedrawIntervalTicks(long now)
     {
+        // [T65] Under video capture every panel redraws every frame: a wall-clock cap would decide per render
+        // which frames show a panel's new state.
+        if (VortexArena.Common.Presentation.PresentationDeterminism.Active)
+            return _redrawInterval = 0;
         if (_redrawIntervalKnown && now - _redrawIntervalReadAt < System.Diagnostics.Stopwatch.Frequency)
             return _redrawInterval;
         _redrawIntervalKnown = true;

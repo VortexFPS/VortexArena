@@ -4,6 +4,7 @@ using Godot;
 using VortexArena.Common.Framework;
 using VortexArena.Common.Gameplay.Nades;
 using NVec3 = System.Numerics.Vector3;
+using VortexArena.Common.Presentation;
 
 namespace VortexArena.Game.Client;
 
@@ -90,7 +91,7 @@ public partial class NadeOrbRenderer : Node3D
             foreach (var mesh in meshes)
                 mesh.MaterialOverride = material;
         }
-        float angle = GD.Randf() * Mathf.Tau;
+        float angle = VisualRandom.World.NextSingle() * Mathf.Tau;
         body.Name = "Body";
         // Start fully collapsed; Process scales it up over the first ~0.25s (QC orb spawns at scale 0).
         body.Scale = Vector3.Zero;

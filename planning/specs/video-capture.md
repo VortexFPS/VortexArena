@@ -7,8 +7,10 @@ Companion to [`demo-replay-and-spectator.md`](demo-replay-and-spectator.md). Ref
 `.ogv` pipeline).
 
 > **Status:** ◐ V0, V1, V2b implemented (T65, 2026-12-16) — CLI capture, batch capture, console clip dumps, AVI trim,
-> optional ffmpeg transcode, fixed-step drive. **Not yet run on a real engine** (written where no game client may
-> start): see §11.6 for the manual checklist. V2 (the menu dialog) and V3 (live capture) are not done. What was
+> optional ffmpeg transcode, fixed-step drive; bit-identical-capture work (2026-12-17: seeded visual streams,
+> capture clock, asset settling, pinned seek frame, in-process link, headless determinism harness), **§11.7**.
+> **Not yet run on a real engine** (written where no game client may start): see §11.6 for the manual checklist.
+> V2 (the menu dialog) is not done; V3 (live capture) is out of scope (owner, 2026-12-17: demos only). What was
 > built and where it deviates from the sections below: **§11**.
 
 ---
@@ -288,8 +290,8 @@ user starts is a **runner**:
   without Movie Maker (`Engine.GetWriteMoviePath()` empty), runs with `VORTEX_AUDIO_NOIDLEMUTE=1` (an unfocused
   capture window would otherwise record silence through `snd_mutewhenidle`), never saves `config.cfg` (the
   `--capture-job` flag suppresses it in `MenuState`, like `--quit-after-seconds`; the runner flags do the same),
-  and hides the replay control bar. Inside it the capture owns the playhead: the replay time commands, `demo_at`
-  triggers, `playdemo` and `capture` are refused (a bind in the capture window must not seek, change the rate, or
+  and hides the replay control bar. Inside it the capture owns the playhead: the replay time commands, the bookmark
+  jumps, `demo_at` triggers, `playdemo` and `capture` are refused (`CapturePlayheadGuard` holds the list) (a bind in the capture window must not seek, change the rate, or
   start another runner and so another game client).
 - The child inherits only an allow-list of the parent's arguments (`--data`, `--main-pack`, `--cvar`,
   `+set`/`+seta`, renderer choice): never `--headless` (renders blank), `--port`, `--quit-after-seconds`,
@@ -342,15 +344,13 @@ the capture. Hold a 3-frame tail, quit. What was done for the owner's bar (bit-i
   already single-threaded since T76).
 - The playhead is stepped by exact frames and is independent of when the replay became ready (tested over a real
   `DemoPlayback`: two captures with different load timing give bit-identical playheads and sampled entity state).
-- Godot's global RNG (`GD.Seed`) is seeded at the seek, so effect code drawing from `GD.Randi/Randf` (gib fragments,
-  decal variants, particle textures) repeats.
+- The visual random streams are seeded at the seek (§11.7); Godot's global RNG (`GD.Seed`) gets the same seed, for
+  whatever still draws from it.
 - The camera is fixed for the clip and gets no input (`CameraInput.None`); Follow's damping runs on the fixed delta.
 
-**Known remaining sources of difference** (not fixed here; each needs its owner's code): `System.Random.Shared` in
-`ClientEntityView` (hit lift, punch angle), `EffectSystem` (one burst velocity) and `CosmeticModelLayer` (ice
-frame); GPU particle systems' own random seeds; async resource streaming and shader compilation finishing on a
-different frame (the warm-up only makes it unlikely); the in-process ENet loopback (real UDP sockets, wall-clock
-timers inside ENet). `--capture-hashes` is the tool to measure what is left: capture the same clip twice and diff.
+The sources of difference this section originally listed as remaining (unseeded `Random.Shared` and GPU particle
+seeds, asynchronous streaming, ENet over UDP, wall-clock reads) are handled in §11.7, which also lists what is
+still open. `--capture-hashes` remains the tool to measure what is left: capture the same clip twice and diff.
 
 ### 11.4 Camera views and the T75 seam (amends §3a `--capture-view`)
 
@@ -394,3 +394,172 @@ the conversion `DemoPlayback.MarkerSeconds` uses, so a bookmark clip and `demo_b
 10. In the capture window, a key bound to `demo_seek` or `capture run` prints the refusal and the clip is unaffected.
 11. A render child that hangs before the replay is ready fails after 300 s with exit 3 (try a demo whose map is
     missing from the data folder) and the batch goes on to the next clip.
+
+### 11.7 Bit-identical frames: what is deterministic, and what is not (2026-12-17)
+
+The owner's bar (decisions 2026-12-16): **bit-identical frames under video capture**. The fixed-step drive (§11.3)
+makes the playhead exact; this section is everything else a frame depends on. Code:
+`src/VortexArena.Common/Presentation/` (`VisualRandom`, `PresentationDeterminism`), `src/VortexArena.Net/Capture/VisualSeed.cs`
+(`VisualSeed`, `ReplayVisualSeeding`), `src/VortexArena.Common/Presentation/CaptureShaderTime.cs`,
+`src/VortexArena.Engine/Particles/VisualParticleRng.cs`, `src/VortexArena.Net/InProcessLink.cs`, the plan's gates in
+`CaptureDrivePlan`; game side `game/client/VisualClock.cs`, `game/client/DeterministicParticles.cs`, `NetTransport`'s
+in-process mode, `NetGame.Capture.cs` / `NetGame.Replay.cs`, `VideoCaptureHook`. Tests: `VisualRandomTests`,
+`InProcessLinkTests`, `VideoCaptureDeterminismTests` (the harness, `CaptureDeterminismHarness`),
+`CaptureDeterminismFollowUpTests`, `CaptureDeterminismAuditTests` (source audits).
+
+**Seeded visual randomness, one stream per system.** Client visual code no longer draws from `Random.Shared`,
+private `new Random()` instances or Godot's `GD.Randi/Randf/RandRange`: it draws from `VisualRandom`'s streams
+(`Particles` for the faithful particle simulation's `lhrandom`, `Effects`, `GpuParticleSeeds`, `Gibs`, `Casings`,
+`Decals`, `EntityView`, `Beams`, `Muzzle`, `Sounds`, `MapEmitters`, `World`, `Hud`, `Music`). Each stream is
+SplitMix64 seeded from `StreamSeed(master, index)`, so a change in how much one system draws never shifts another.
+Unseeded (live play) the streams start from entropy, exactly as random as before. Seeds (`VisualSeed`, all pure
+functions of recorded data and the request):
+
+| When | Seed | Where |
+|---|---|---|
+| A replay opens | `ForDiscontinuity(ForDemo(header), 0)` | `NetGame.BeginReplayVisuals` |
+| The viewer applies a discontinuity (seek, backward step, rewind start/settle) | `ForDiscontinuity(base, toSeconds)`; base = capture seed in a render child, else the demo seed; skipped with `demo_visual_seed 0` outside a capture | `NetGame.OnReplayDiscontinuity`, after the transient clear |
+| The capture seeks | `ForCapture(demoSeed, job)`: window, fps, pre-roll, view; not the warm-up or paths | `NetGame.DriveCapture` (also `GD.Seed`) |
+| The replay ends | entropy again | `NetGame.EndReplayVisuals` |
+
+`ForDemo` hashes header fields (map, gametype, map hash, start wall clock, duration, tick rate, frame count, kind,
+recorder, roster), not the file. The discontinuity seed ignores where the seek came from, which is what gives an
+ordinary replay "same effects after any seek" for everything spawned after the seek.
+
+**Threads.** Every stream is drawn from on the main thread only (the sound system's identical-sound offset included:
+every `StartSound` caller is main-thread code, the mixer thread only mixes). The one system that draws off the main
+thread, the faithful particle simulation on its worker (`ParticleSimRunner`), does not draw from the shared
+`Particles` stream: `VisualParticleRng` keeps a private generator and adopts the shared stream's seed at a sync point
+(`ParticleSimRunner.SyncRng`: `Begin`, `Flush`, an in-place spawn, the backend's in-place update), always on the main
+thread with no worker run in flight. A reseed issued while a run is in flight (the capture's seek, a teardown's
+`Unseed`) therefore reaches the particles at the next `Begin`, a point fixed by the call order, never by thread
+timing. The legacy presentation shares `EffectSystem` and the faithful particle backend with the native one, so its
+effects draw from these streams too (legacy `.dem` capture is still not offered).
+
+**What a discontinuity resets** (beyond the transient clear of §7, so nothing drawn or counted before the capture's
+seek reaches the clip): the cosmetic ice blocks and their cached frame choice (`CosmeticModelLayer.ClearTransients`),
+the intermission music pick (`MusicPlayer.ClearTransients`), the control-point icon punch/lift animations and the icon
+bob clock (`ClientEntityView.ClearTransients`), the map emitters' rescan cadence (`MapParticleEmitters.ClearTransients`),
+the faithful particle clock (`FaithfulParticleBackend.ClearAndRestartClock` → `ParticleSim.RestartClock`; a running
+float sum whose rounding at a clip frame depended on the frames before the seek), and the particle-count carry-over of
+every effect block (DarkPlaces' `particleaccumulator`, per block across spawns: `ParticleEmitterInfo.AccumulatorEpoch`
+and `EffectInfoEmitter.AccumulatorEpoch` start a new epoch, so the next spawn starts from zero). The harness found the
+last one: a replay that had played effects before the capture's seek spawned its first post-seek particle one spawn
+earlier.
+
+**Presentation clock.** `PresentationDeterminism.Enable(clock)` (render child only, from `VideoCaptureHook.Configure`)
+routes the wall-clock reads in visual code through `VisualClock`: light styles (`WorldLightRenderer`,
+`DynamicLightRenderer`), damage numbers, the announcer queue, info messages, the nade rainbow, warpzone camera
+resize hysteresis and trace throttle, waypoint sprites (fallback), hit-sound antispam, the entity cull grace, the
+fake-shadow drop cache, and `IModHost.Time`. The clock is `CaptureDrivePlan.PresentationSeconds`: drive frames / fps
+before the seek, then `10000 + (frames since the seek) / fps` (a product, monotonic across the seek). Timing that
+only measures cost (profilers, budgets in logs) keeps the real clock. While enabled the HUD redraw cap is off (every
+panel redraws every frame) and the server's wall-clock catch-up budget (`sv_catchup_wallbudget_ms`) is ignored.
+`CaptureDeterminismAuditTests` scans the client's visual code (`game/client`, `game/hud`, the entity view, the player
+sound resolver, the shader generators, the mod layer, `DpAudio`) and fails on any unseeded draw (`Random.Shared`,
+`new Random()`, `GD.Rand*`) and on any wall-clock read beyond a reviewed per-file allowlist (each entry says why it
+cannot change a frame).
+
+**Shader clocks.** Godot's built-in `TIME` counts every engine frame since the process started; under Movie Maker
+that is (frames so far) × step, and the frames before the drive starts (boot, the loading curtain, frame-yielding
+loads) differ between renders, so Q3 surface animation (`tcMod scroll/turb/rotate/stretch/page`, `animMap`,
+`deformVertexes`, all in `ShaderCompiler`), the hero water, the warp-zone ripple and the modern particle process
+shader would be out of phase at the clip. While determinism is on, every generated shader is rewritten when it is
+created (`CaptureShaderTime.Apply`, at `ShaderCompiler.SharedShader`, `HeroMaterials`, `PortalRenderer`,
+`ModernParticleShaders`): each `TIME` token becomes the global uniform `va_capture_time`, declared after the shader's
+header. `VideoCaptureHook` registers the global at `Configure` (before any shader exists) and publishes
+`CaptureDrivePlan.ShaderSeconds` into it after every drive step: drive frames / fps before the seek, frames since the
+seek / fps from it on (small, so float32 shader arithmetic keeps its precision; wrapped at 3600 s like `TIME`).
+DarkPlaces' `dp_time` (`NativeColour.Frame`, a running sum since the world first processed) follows the same clock in
+a render child. Outside a capture the sources are untouched and `TIME` is Godot's.
+
+**Assets.** While enabled, `BackgroundAssetStreamer` runs a request's off-thread phase on the caller's thread and
+builds everything ready each frame (no budget, no debt), so an asset asked for mid-clip lands on the next frame in
+every render. `IdleWarmer` runs a fixed count of items per frame (`CaptureItemsPerFrame`, 4) instead of a millisecond
+budget, so warm work queued at any point, the clip included, runs on a frame fixed by when it was queued. The drive's
+warm-up waits for `BackgroundAssetStreamer.AnyPending`, `IdleWarmer.AnyPending` and `GpuWarmPass.AnyRunning`
+to clear (`CaptureDrivePlan.Step(..., assetsSettled)`), up to `MaxAssetWaitSeconds` (120 s), then seeks anyway and
+logs it (`AssetsUnsettledAtSeek`). The streamer's pending count is kept per streamer, so a streamer freed with
+requests still queued on the shared worker lane takes all of them out of the process-wide count (it used to subtract
+only the built-but-unrun ones, leaving `AnyPending` true for the rest of the process). An asset first needed
+mid-clip still loads, synchronously, on the frame that asks for it, which is the same frame in every render.
+
+**Rehearsal** (`--capture-rehearse`, `capturevideo_rehearse`, job key `rehearse`; off by default because it about
+doubles the render time). The waits above only drain what was already queued; nothing knows in advance which models,
+sounds, textures and shader pipelines the clip will show. With a rehearsal the plan, once the warm-up has settled,
+seeks to the pre-roll start and plays the pre-roll and the clip once at the fixed step (`CapturePhase.Rehearsal`;
+every frame is trimmed away, like the warm-up), then returns to the warm-up and waits for everything the rehearsal
+asked for to settle before the real seek. That also covers what C# cannot wait for: the driver's asynchronous
+pipeline compilation (Godot draws with its generic shader until a pipeline is ready) happens during the rehearsal.
+The pin (below) moves by the rehearsal's length (`RehearsalFrames`: its seek frame, the pre-roll and the clip, and its
+last frame), so a rehearsed render repeats other rehearsed renders of the clip, not an unrehearsed one (its world clock
+at the seek differs).
+
+**Pinned seek frame.** The replay world's clock (`SimulationLoop.Time`, which item spin/bob, waypoint sprites and
+other world-time visuals read through `Api.Clock`) and the server's float tick accumulator both advance from the
+first drive frame at the fixed delta, so at the seek they depend on WHICH frame the seek happens on. Seeking "after
+the warm-up once ready" made that depend on load time. The capture now seeks on `PinnedSeekFrame` (30 s of frames,
+whole tick-phase periods) unless the replay, the warm-up or the assets are later (`SeekLate`, logged). The pin does
+not depend on the warm-up, so a different `--capture-warmup` renders the same clip. This relies on the replay
+server and the drive starting on the same frame (both run from `NetGame._Process`, `DriveReplay` just before
+`_server.Tick`).
+
+**In-process link.** `NetTransport.InProcessOnly` (set by `VideoCaptureHook.Configure` unless `VORTEX_CAPTURE_UDP=1`)
+makes the replay host's server and its viewer's client exchange packets through `InProcessLink`: copied into the
+other side's inbox, delivered in send order on its next poll, never dropped; RTT 0, loss 0, address 127.0.0.1. No
+socket, no ENet timers. The capture child cannot connect anywhere else (the switch is process-wide on purpose and
+only a render child sets it). Both ends see ENet's events: the server gets Connected/Disconnected with the client's
+id, the client gets them with the server's id (1), and the client counts as connected once its poll has handed out
+the Connected event (ENet's status). A drop (a reject, a kick, the server closing) marks the client dropped at once
+(`IsActive` false, so `ClientNet.ConnectionLost` fires) and queues its Disconnected event behind whatever was sent
+before it. `NetTransport.Poll`'s in-process branch is `InProcessLink.Dispatch`, which the tests run.
+
+**GPU particles.** `DeterministicParticles.Apply` sets `UseFixedSeed` and a `Seed` from the `GpuParticleSeeds`
+stream on every `GpuParticles3D` the code creates or restarts (EffectSystem bursts, pooled bursts, effectinfo
+bursts and trails, projectile trails, modern backend bursts, weather); `DeterministicParticles.Install` (from
+`VideoCaptureHook._Ready`) hooks `SceneTree.NodeAdded` and seeds every `GpuParticles3D`/`CpuParticles3D` that enters
+the tree without a fixed seed (scene-authored and engine-made ones). The step is pinned too: under Movie Maker every
+frame has the same delta, so a node's `fixed_fps` steps, its interpolation fraction and its `preprocess` steps (run at
+1/`fixed_fps`) repeat in every render; a node with `fixed_fps` 0 (which would step by the frame delta and preprocess
+at an engine default) is given the capture's frame rate and no interpolation, so it steps once per captured frame and
+preprocesses at that fixed step. Limits that cannot be removed from C#: the particle shader runs on the GPU, so
+another GPU, driver or Godot version may round differently, and a long `preprocess` or a sub-emitter chain amplifies
+any difference; a node seeded by the hook gets its seed on entering the tree, and a scene that restarts its own
+particles later keeps that one seed.
+
+**The harness** (`CaptureDeterminismHarness`) runs the capture drive headless with the shipped pieces in NetGame's
+order (plan over a real `DemoPlayback`, real `ReplayVisualSeeding`, a real `SimulationLoop` at the fixed delta whose
+ticks copy entities and drain events into an `InProcessLink`, a viewer that applies discontinuity markers through
+`ReplayPresentationReset` and frames a real `FollowDirector`). The viewer runs the shipped Godot-free client code: the
+faithful `ParticleSim` on its worker thread through `ParticleSimRunner` and `VisualParticleRng` (with the backend's
+clock restart on a discontinuity), and `DpSoundSystem` starting sounds whose identical-sound offset draws from the
+sound stream; a lazily loaded model stands in for streaming and pipeline compilation. It hashes every clip frame:
+playhead, world, presentation and shader clocks, entity poses and whether their model is loaded, effect spawns with
+their draws, sound starts with variant and start offset, the particle pool byte for byte, the camera pose, per-stream
+draw counts. Two renders that differ in load time, warm-up length, asset timing, prior playback or the particle
+worker's schedule (a random spin on the worker, with the seek's reseed landing mid-run) hash identically; unseeded
+streams, no pin with a different warm-up, or a model whose load time differs without a rehearsal, do not (the
+negative controls). What the Godot node classes add on top (EffectSystem's scene nodes, gibs, casings, decals) cannot
+run headless; the source audit covers them instead.
+
+**Watchdogs.** The runner's backstop budgets the frames the plan only waits on (the pinned seek and the asset
+allowance) at `HeldFrameSecondsBudget` (0.25 s) instead of the 2 s of a rendered frame, which had added about five
+hours at 60 fps. A render child also prints a heartbeat every `HeartbeatSeconds` (20 s), and the runner stops a child
+that prints nothing for `SilenceLimitSeconds` (180 s, exit `SilentExit`): a frozen main loop now holds its 2.5-4 GB
+for minutes, not until the backstop. Movie Maker still writes the pre-seek frames (about 30 s of them, plus the
+rehearsal when asked for) into the raw AVI, which the trim drops; budget that disk space per clip.
+
+**Still open** (each needs a real engine run, or an owner call):
+
+- Client interpolation and animation state that persists across the seek (snapshot baselines, per-entity animation
+  timers keyed to receipt), as far as a Teleported snapshot and `ClearTransients` do not reset it. The harness
+  models the snapshot path and the Godot-free client systems; the Godot node classes are covered by the source audit
+  (no unseeded draws, no unlisted wall clock), not by a run.
+- Without `--capture-rehearse`: a shader pipeline first compiled during the clip lands on a frame the driver chooses
+  (Godot's generic-shader fallback is meant to look the same; unverified). Whether rehearsal should be the default is
+  an owner call (it about doubles the render time).
+- Mods: a mod's per-call CPU budget is wall time (`cl_allow_mods 0` for captures is the safe setting).
+- Audio: the identical-sound start offset is seeded; the mix itself is Movie Maker's lockstep, not compared yet.
+- Legacy `.dem` capture is not offered (capture is native demos only). Its presentation already draws from the
+  seeded streams through the shared `EffectSystem`, but its own clocks were not audited.
+

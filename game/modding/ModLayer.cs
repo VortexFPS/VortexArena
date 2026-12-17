@@ -628,7 +628,7 @@ public partial class ModLayer : Control, IModHost
 
     int IModHost.EntityCount => Math.Max(0, EntityCountProvider?.Invoke() ?? 0);
 
-    double IModHost.Time => TimeProvider?.Invoke() ?? Time.GetTicksMsec() / 1000.0;
+    double IModHost.Time => TimeProvider?.Invoke() ?? VortexArena.Game.Client.VisualClock.Seconds; // [T65] capture clock under capture
 
     int IModHost.ReadState(ModStateKind kind, int index, Span<byte> destination)
     {

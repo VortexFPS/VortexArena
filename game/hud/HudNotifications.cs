@@ -361,7 +361,7 @@ public sealed class HudNotifications
         if (string.IsNullOrWhiteSpace(soundName) || AnnouncerVolume <= 0f)
             return;
 
-        double now = Time.GetTicksMsec() / 1000.0;
+        double now = VortexArena.Game.Client.VisualClock.Seconds; // [T65] capture clock under video capture
 
         // QC: if (queue_time == 0) queue_time = soundlength(AnnouncerFilename(notif.nent_snd)).
         double spacing = queueTime;
@@ -395,7 +395,7 @@ public sealed class HudNotifications
     {
         if (_announcerQueue.Count == 0)
             return;
-        double now = Time.GetTicksMsec() / 1000.0;
+        double now = VortexArena.Game.Client.VisualClock.Seconds; // [T65] capture clock under video capture
         // QC: if (!notif_queue_length || notif_queue_time[0] > time) return;
         if (_announcerQueue[0].ScheduledTime > now)
             return;

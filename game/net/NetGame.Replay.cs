@@ -45,6 +45,11 @@ public sealed partial class NetGame : Node3D
     private readonly ReplayKeyLayer _replayKeys =
         new(name => VortexArena.Game.Console.BindInput.TranslateEngineKey(name));
     private readonly ReplayPresentationReset _replayPresentation = new();
+
+    // [T65] When the client's visual random streams are reseeded (VisualSeed): replay open, every applied
+    // discontinuity, the capture's seek; back to entropy when the replay ends.
+    private readonly VortexArena.Net.Capture.ReplayVisualSeeding _visualSeeding =
+        new(VortexArena.Common.Presentation.VisualRandom.Current);
     private ReplayPresentationSink? _replayPresentationSink;
 
     /// <summary>[T76] Default for <c>demo_seek_rebuild_window</c> when the cvar store lacks it.</summary>
@@ -153,7 +158,34 @@ public sealed partial class NetGame : Node3D
     private void OnReplayDiscontinuity(ReplayDiscontinuityMarker marker)
     {
         _replayPresentationSink ??= new ReplayPresentationSink(this);
-        _replayPresentation.Apply(marker, _replayPresentationSink);
+        // [T65] Reseed after the clear: what spawns from here on is a function of the demo and the new instant.
+        // Only when this process hosts the replay (a relay viewer has no demo header to seed from).
+        if (_replayPresentation.Apply(marker, _replayPresentationSink) && _demoPlayback is not null)
+        {
+            _visualSeeding.Enabled = DemoVisualSeedEnabled();
+            _visualSeeding.Discontinuity(marker.Discontinuity);
+        }
+    }
+
+    /// <summary>[T65] <c>demo_visual_seed</c> (default on), read live from the replay host's cvars.</summary>
+    private bool DemoVisualSeedEnabled()
+    {
+        var cvars = _serverWorld?.Services.Cvars;
+        return cvars is null || !cvars.Has("demo_visual_seed") || cvars.GetFloat("demo_visual_seed") != 0f;
+    }
+
+    /// <summary>[T65] A replay opened: seed the visual streams from its header (first playback is repeatable too).</summary>
+    private void BeginReplayVisuals(VortexArena.Net.Demo.DemoPlayback playback)
+    {
+        _visualSeeding.Enabled = DemoVisualSeedEnabled();
+        _visualSeeding.BeginReplay(playback.Header);
+    }
+
+    /// <summary>[T65] The replay is going away: live play draws from entropy again.</summary>
+    private void EndReplayVisuals()
+    {
+        if (_visualSeeding.DemoSeed is not null)
+            _visualSeeding.EndReplay();
     }
 
     /// <summary>[T76] Route a notification that a discontinuity marker is re-applying: shown backdated by its age,
@@ -194,6 +226,11 @@ public sealed partial class NetGame : Node3D
             }
             if (_g._viewEffects is { } fx && GodotObject.IsInstanceValid(fx))
                 fx.ClearDamageFlash();
+            // [T65] Per-entity animation state and choices drawn from the visual streams (see each ClearTransients).
+            if (_g._entityView is { } view && GodotObject.IsInstanceValid(view))
+                view.ClearTransients();
+            if (_g._musicPlayer is { } music && GodotObject.IsInstanceValid(music))
+                music.ClearTransients();
             _g._prevHealth = -1; // a seek's health change is not a pain edge (it would re-flash the screen)
         }
 
@@ -295,6 +332,7 @@ public sealed partial class NetGame : Node3D
                     playback.RebuildWindowSeconds = SeekRebuildWindow();
                     playback.ChatRebuildSeconds = ChatPanel.CurrentChatTime;
                     _demoPlayback = playback;
+                    BeginReplayVisuals(playback); // [T65]
                     _replayTriggerDriver = new ReplayTriggerDriver(_replayTriggers, playback);
                     _server.ReplaySource = playback;
                     GD.Print($"[NetGame] replaying demo '{_replayDemoPath}' "
@@ -360,7 +398,7 @@ public sealed partial class NetGame : Node3D
 
         cmd.Register("playdemo", "playdemo <filename> — play back a recorded demo (.xgd)", ctx =>
         {
-            if (CaptureOwnsPlayhead(ctx)) return true; // [T65] a render child replays its job's demo only
+            if (CaptureOwnsPlayhead(ctx, "playdemo")) return true; // [T65] a render child replays its job's demo only
             string arg = ctx.Arg(1);
             if (string.IsNullOrWhiteSpace(arg)) { ctx.Print("usage: playdemo <filename>"); return true; }
             string path = ResolveDemoPath(arg);
@@ -494,33 +532,15 @@ public sealed partial class NetGame : Node3D
             return true;
         });
 
-        cmd.Register("demo_bookmark_next", "demo_bookmark_next [all] — jump to the next bookmark, demo_bookmark_pre seconds before it", ctx => JumpToMarker(ctx, +1));
-        cmd.Register("demo_bookmark_prev", "demo_bookmark_prev [all] — jump to the previous bookmark, demo_bookmark_pre seconds before it", ctx => JumpToMarker(ctx, -1));
-
-        bool JumpToMarker(CommandContext ctx, int direction)
-        {
-            if (CaptureOwnsPlayhead(ctx)) return true; // [T65] a render child: only the capture drive moves the playhead
-            if (_demoPlayback is not { } pb) { ctx.Print("not playing a demo"); return true; }
-            bool all = string.Equals(ctx.Arg(1), "all", StringComparison.OrdinalIgnoreCase);
-            var cv = _serverWorld?.Services.Cvars;
-            double pre = cv is not null && cv.Has("demo_bookmark_pre") ? cv.GetFloat("demo_bookmark_pre") : 10.0;
-            var marks = new List<(double, double)>();
-            foreach (VortexArena.Net.Demo.DemoMarker m in pb.Markers)
-                if (all || m.Source == VortexArena.Net.Demo.DemoMarkerSource.User)
-                    marks.Add((pb.MarkerSeconds(m), m.PreSeconds > 0f ? m.PreSeconds : pre));
-            if (VortexArena.Net.Demo.DemoMarkerNavigation.Target(marks, pb.Time, direction) is not { } target)
+        // [T65] The whole command (capture guard, argument, cvar, jump) is DemoBookmarkJump.RunCommand: the tested path.
+        foreach ((string name, _, string help) in VortexArena.Net.Demo.DemoBookmarkJump.Commands)
+            cmd.Register(name, help, ctx =>
             {
-                ctx.Print(direction > 0 ? "no later bookmark" : "no earlier bookmark");
+                var cv = _serverWorld?.Services.Cvars;
+                VortexArena.Net.Demo.DemoBookmarkJump.RunCommand(name, ctx.Argv, VideoCaptureHook.Active, _demoPlayback,
+                    n => cv is not null && cv.Has(n) ? cv.GetFloat(n) : (double?)null, ctx.Print);
                 return true;
-            }
-            // The markers are the native demo's; the jump is an ordinary timeline seek, so it raises the same
-            // Seek discontinuity (transient clear, v3 loop/chat/notification rebuild, demo_at re-arm, camera cut) as
-            // demo_seek and the scrub bar.
-            IReplayTimeline timeline = pb;
-            timeline.Seek(target);
-            ctx.Print($"demo at {ReplayTimelineCommands.Clock(timeline)}");
-            return true;
-        }
+            });
     }
 
     /// <summary>
@@ -537,10 +557,10 @@ public sealed partial class NetGame : Node3D
             cmd.Register(name, help, ctx =>
             {
                 // [T65] a render child: binds and cfgs must not move the capture's playhead. demo_at/demo_at_clear only
-                // edit the trigger list (anything they later run is refused here in turn), as before the merge.
-                if (name is not ("demo_at" or "demo_at_clear") && CaptureOwnsPlayhead(ctx))
-                    return true;
-                ReplayTimelineCommands.Run(ctx.Argv, ctx.ArgTail, _demoPlayback, _replayTriggers, ctx.Print);
+                // edit the trigger list (anything they later run is refused here in turn), as before the merge. The
+                // guard and the runner are one tested call (CapturePlayheadGuard.RunTimelineCommand).
+                VortexArena.Net.Capture.CapturePlayheadGuard.RunTimelineCommand(VideoCaptureHook.Active, name, ctx.Argv,
+                    ctx.ArgTail, _demoPlayback, _replayTriggers, ctx.Print);
                 return true;
             });
 

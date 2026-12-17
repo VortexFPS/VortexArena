@@ -4568,6 +4568,7 @@ public sealed partial class NetGame : Node3D
         // [T62/T63] Release the playback reader's file handle. (The in-flight recording is finalized AFTER the
         // sim worker is joined below — [T76]: stopping it here raced the worker's last RecordTick.)
         _replayTriggerDriver?.Dispose(); _replayTriggerDriver = null;
+        EndReplayVisuals(); // [T65] NetGame.Replay.cs
         _demoPlayback?.Dispose();
         _demoPlayback = null;
 

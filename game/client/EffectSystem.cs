@@ -11,6 +11,7 @@ using VortexArena.Game.Client.Particles;
 using VortexArena.Game.Loaders;
 using VortexArena.Game.Loaders.Models;
 using NVec3 = System.Numerics.Vector3;
+using VortexArena.Common.Presentation;
 
 namespace VortexArena.Game.Client;
 
@@ -889,7 +890,7 @@ public partial class EffectSystem : Node3D
         // The stock settings slider spans 0–3 (0–150 calls). Bound extreme console values.
         int samples = (int)MathF.Ceiling(MathF.Min(50f * quality, 1024f));
         for (int i = 0; i < samples; i++)
-            Spawn(name, origin, PointParticleEmitter.RandomVec(System.Random.Shared) * 1200f, amount / 50f);
+            Spawn(name, origin, PointParticleEmitter.RandomVec(VisualRandom.Effects) * 1200f, amount / 50f);
     }
 
     // --- decals / casings / model-gibs entry points (T20) -------------------------------------------
@@ -1151,6 +1152,7 @@ public partial class EffectSystem : Node3D
         particles.DrawPass1 = BuildParticleMesh(kind, tint.Color);
         // Clear any still-live particles from a prior burst (GPU buffer) AFTER mat/mesh are assigned and BEFORE
         // re-arming emission, so a reused node never spits leftover particles from its previous direction.
+        DeterministicParticles.Apply(particles); // [T65] fixed GPU seed under capture
         particles.Restart();
         particles.Emitting = true; // arm LAST
 
@@ -1235,6 +1237,7 @@ public partial class EffectSystem : Node3D
             Position = start,
             VisibilityAabb = new Aabb(new Vector3(-len - 32f, -len - 32f, -len - 32f), new Vector3(2f * len + 64f, 2f * len + 64f, 2f * len + 64f)),
         };
+        DeterministicParticles.Apply(particles); // [T65]
 
         var mat = new ParticleProcessMaterial
         {
@@ -1254,7 +1257,7 @@ public partial class EffectSystem : Node3D
         {
             float t = (i + 0.5f) / n;
             Vector3 p = seg * t + new Vector3(
-                (float)GD.RandRange(-1.0, 1.0), (float)GD.RandRange(-1.0, 1.0), (float)GD.RandRange(-1.0, 1.0));
+                (float)VisualRandom.Effects.Range(-1.0, 1.0), (float)VisualRandom.Effects.Range(-1.0, 1.0), (float)VisualRandom.Effects.Range(-1.0, 1.0));
             pointImg.SetPixel(i, 0, new Color(p.X, p.Y, p.Z));
         }
         mat.EmissionShape = ParticleProcessMaterial.EmissionShapeEnum.Points;
@@ -1575,8 +1578,8 @@ public partial class EffectSystem : Node3D
             : MathF.Max(0.4f, info.MidAlpha01());
         // Atlas cell: the declared staintex band, else DP's blood-decal band 16..23 (cl_particles.c:3033).
         int tex = info.HasStain && info.StainTex0 >= 0
-            ? info.StainTex0 + (info.StainTex1 > info.StainTex0 ? (int)(GD.Randi() % (uint)(info.StainTex1 - info.StainTex0)) : 0)
-            : 16 + (int)(GD.Randi() & 7);
+            ? info.StainTex0 + (info.StainTex1 > info.StainTex0 ? (int)(VisualRandom.Effects.NextUInt() % (uint)(info.StainTex1 - info.StainTex0)) : 0)
+            : 16 + (int)(VisualRandom.Effects.NextUInt() & 7);
         // Maxdist: a small surface-search radius so the stain stays local to the hit.
         Splats.SplatPoint(center, 32f, halfSize, removal, alpha, tex);
     }
@@ -1602,6 +1605,11 @@ public partial class EffectSystem : Node3D
             return null;
 
         // Persistent fractional accumulator (DP particleeffectinfo_t.particleaccumulator), bounded as DP does.
+        if (info.AccumulatorEpoch != _accumulatorEpoch)
+        {
+            info.ParticleAccumulator = 0; // [T65] first burst since a discontinuity (ClearTransients)
+            info.AccumulatorEpoch = _accumulatorEpoch;
+        }
         info.ParticleAccumulator = Math.Clamp(info.ParticleAccumulator + cnt, 0.0, 16384.0);
         int n = (int)info.ParticleAccumulator; // integer particles to spawn this call
         info.ParticleAccumulator -= n;         // keep the remainder for next time
@@ -1635,6 +1643,7 @@ public partial class EffectSystem : Node3D
             // AABB tracks only the emitter origin). Defensive — cheap for a short-lived one-shot.
             VisibilityAabb = new Aabb(new Vector3(-384f, -384f, -384f), new Vector3(768f, 768f, 768f)),
         };
+        DeterministicParticles.Apply(particles); // [T65]
 
         var mat = new ParticleProcessMaterial();
 
@@ -1659,7 +1668,7 @@ public partial class EffectSystem : Node3D
             NVec3 segStart = originMin + relOrigin + info.OriginOffset;
             NVec3 segEnd = originMax + relOrigin + info.OriginOffset;
             NVec3[] ptsQ = VortexArena.Engine.Effects.TrailGeometry.PointsAlongSegment(
-                segStart, segEnd, n, info.OriginJitter, () => (float)GD.RandRange(-1.0, 1.0));
+                segStart, segEnd, n, info.OriginJitter, () => (float)VisualRandom.Effects.Range(-1.0, 1.0));
             var pointImg = Image.CreateEmpty(n, 1, false, Image.Format.Rgbf);
             for (int i = 0; i < n; i++)
             {
@@ -1918,6 +1927,7 @@ public partial class EffectSystem : Node3D
             Explosiveness = 0f,  // continuous stream
             VisibilityAabb = new Aabb(new Vector3(-256f, -256f, -256f), new Vector3(512f, 512f, 512f)),
         };
+        DeterministicParticles.Apply(p); // [T65]
 
         var mat = new ParticleProcessMaterial();
         Color baseColor = InfoTintColor(info, tint);
@@ -2443,6 +2453,10 @@ public partial class EffectSystem : Node3D
         }
     }
 
+    // [T65] The particle-accumulator epoch (EffectInfoEmitter.AccumulatorEpoch); unique over every EffectSystem.
+    private int _accumulatorEpoch;
+    private static int s_nextAccumulatorEpoch;
+
     /// <summary>
     /// [T76] Drop every transient this system owns (replay ClearTransients, spec §7): live particle bursts (both
     /// backends and the heuristic path), effect lights, fireball spheres, decals of both kinds, casings and gibs.
@@ -2451,6 +2465,7 @@ public partial class EffectSystem : Node3D
     /// </summary>
     public void ClearTransients()
     {
+        _accumulatorEpoch = System.Threading.Interlocked.Increment(ref s_nextAccumulatorEpoch); // [T65] see EffectInfoEmitter
         while (_live.TryDequeue(out Node3D? node))
         {
             if (!GodotObject.IsInstanceValid(node))
@@ -2470,7 +2485,9 @@ public partial class EffectSystem : Node3D
             _freeFxLights.Enqueue(l);
         }
         _liveFxLights.Clear();
-        FaithfulParticles?.Clear();
+        // [T65] Also restarts the particle clock, so its value at a frame after the discontinuity does not depend on
+        // how many frames ran before it (a capture's warm-up length).
+        FaithfulParticles?.ClearAndRestartClock();
         ModernParticles?.Clear();
         Splats?.Clear();
         Decals?.Clear();

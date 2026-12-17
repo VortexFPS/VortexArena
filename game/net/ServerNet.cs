@@ -896,8 +896,10 @@ public sealed partial class ServerNet : IDisposable
             (string.IsNullOrWhiteSpace(cv.GetString("sv_overload_timedrop")) || cv.GetFloat("sv_overload_timedrop") != 0f)
                 ? 0.1f : 0f;
         string budgetMs = cv.GetString("sv_catchup_wallbudget_ms");
-        _world.Simulation.CatchupWallBudgetSeconds =
-            (string.IsNullOrWhiteSpace(budgetMs) ? 0f : MathF.Max(0f, cv.GetFloat("sv_catchup_wallbudget_ms"))) / 1000f;
+        // [T65] Never under video capture: a wall-clock cap on catch-up ticks would make how many ticks a frame runs
+        // depend on the machine's speed (PresentationDeterminism).
+        _world.Simulation.CatchupWallBudgetSeconds = VortexArena.Common.Presentation.PresentationDeterminism.Active ? 0f
+            : (string.IsNullOrWhiteSpace(budgetMs) ? 0f : MathF.Max(0f, cv.GetFloat("sv_catchup_wallbudget_ms"))) / 1000f;
 
         // The world runs its fixed ticks, pulling each client's queued input via ProvideInput and firing
         // effect/notification emissions into our sinks. ticksRan == 0 when the host renders faster than 72 Hz.

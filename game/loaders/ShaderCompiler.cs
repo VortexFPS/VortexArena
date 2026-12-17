@@ -46,6 +46,9 @@ public static class ShaderCompiler
     /// <summary>One <see cref="Shader"/> per distinct generated source — see the field note above.</summary>
     internal static Shader SharedShader(string code)
     {
+        // [T65] Under a video capture, TIME becomes the capture's shader clock (CaptureShaderTime): Godot's TIME counts
+        // the engine frames since boot, which differ between two renders of one clip. A no-op outside a capture.
+        code = VortexArena.Common.Presentation.CaptureShaderTime.Apply(code);
         lock (_sharedShaderGate)
         {
             if (!_sharedShadersByCode.TryGetValue(code, out Shader? s) || !GodotObject.IsInstanceValid(s))

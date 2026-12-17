@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.Threading;
 using Godot;
 using VortexArena.Common.Diagnostics;
+using VortexArena.Common.Presentation;
 
 namespace VortexArena.Game.Client;
 
@@ -60,6 +61,17 @@ public partial class BackgroundAssetStreamer : Node
     private long _seq;
     private int _inFlight; // off-thread phases still running (diagnostics)
 
+    // [T65] Requests not yet built, over every streamer in the process (the menu warm has its own instance), and
+    // this streamer's share of them: a freed streamer takes its share back out, whichever phase its requests were in.
+    private static int s_pending;
+    private int _pending;
+    private volatile bool _freed;
+
+    /// <summary>[T65] True while any streamer in the process has a request whose main-thread build has not run yet.
+    /// A video capture waits for this to clear before its seek (CaptureDrivePlan's assetsSettled): an asset that
+    /// lands mid-clip lands on a frame that depends on the disk and the CPU.</summary>
+    public static bool AnyPending => Volatile.Read(ref s_pending) > 0;
+
     /// <summary>
     /// Queue an asset for streaming: run <paramref name="offThread"/> on the worker lane, then hand its result to
     /// <paramref name="onMain"/> on the main thread within the per-frame budget. <paramref name="offThread"/> must
@@ -79,8 +91,26 @@ public partial class BackgroundAssetStreamer : Node
         string? label = null) where T : class
     {
         Interlocked.Increment(ref _inFlight);
+        Interlocked.Increment(ref _pending);
+        Interlocked.Increment(ref s_pending);
         long seq = Interlocked.Increment(ref _seq);
-        PostWork(priority, seq, () =>
+        Action<T?> main = onMain;
+        onMain = r =>
+        {
+            if (!_freed)
+            {
+                Interlocked.Decrement(ref _pending);
+                Interlocked.Decrement(ref s_pending);
+            }
+            main(r);
+        };
+        // [T65] Under a video capture the off-thread phase runs HERE, on the caller's thread, so the build is ready
+        // for this streamer's next _Process whatever the machine's speed: the frame an asset lands on is then a
+        // function of the frame it was asked for. (Slower to render, which a capture does not mind.)
+        Action<Action> post = PresentationDeterminism.Active
+            ? static work => work()
+            : work => PostWork(priority, seq, work);
+        post(() =>
         {
             T? result = null;
             try { result = offThread(); }
@@ -96,6 +126,23 @@ public partial class BackgroundAssetStreamer : Node
                 _ready.Add((priority, seq, () => onMain(result), label));
             Interlocked.Decrement(ref _inFlight);
         });
+    }
+
+    public override void _Notification(int what)
+    {
+        // [T65] A freed streamer's unbuilt requests never run; stop counting them as pending (AnyPending would
+        // otherwise stay true for the rest of the process).
+        // Counted per streamer, not from _ready: a request whose worker phase is still queued on the shared lane is
+        // in neither list here, and would otherwise be counted forever (every later capture would then wait out
+        // the whole asset allowance).
+        if (what != NotificationPredelete)
+            return;
+        lock (_lock)
+        {
+            _freed = true;
+            Interlocked.Add(ref s_pending, -Interlocked.Exchange(ref _pending, 0));
+            _ready.Clear();
+        }
     }
 
     public override void _Process(double delta)
@@ -122,7 +169,10 @@ public partial class BackgroundAssetStreamer : Node
         // consecutive frames, on frames that were otherwise idle. The whole point of the priority field is
         // that a player waiting on a viewmodel outranks prefetch, and a pacing mechanism that inverts it
         // costs more than it saves. Debt is still owed and still repaid; a High job just does not wait for it.
-        if (_debtMs > 0.0 && !highWaiting)
+        // [T65] A capture builds everything ready, every frame: a wall-clock budget would decide which frame each
+        // asset lands on (PresentationDeterminism).
+        bool deterministic = PresentationDeterminism.Active;
+        if (_debtMs > 0.0 && !highWaiting && !deterministic)
         {
             _debtMs -= BudgetMs;
             return;
@@ -160,7 +210,7 @@ public partial class BackgroundAssetStreamer : Node
             catch (Exception ex) { GD.PrintErr($"[Streamer] main-thread build failed: {ex.Message}"); }
             if (label is not null)
                 Prof.Event($"stream: {label} built ({sw.Elapsed.TotalMilliseconds - t0:0.0}ms)");
-            if (sw.Elapsed.TotalMilliseconds >= BudgetMs)
+            if (!deterministic && sw.Elapsed.TotalMilliseconds >= BudgetMs)
             {
                 // Budget spent. Bank whatever we ran over by so the next frames sit it out; without this the
                 // "always run one" rule silently converts the budget into "one heavy build EVERY frame".

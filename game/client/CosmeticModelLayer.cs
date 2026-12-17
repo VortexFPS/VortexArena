@@ -16,6 +16,7 @@ using Godot;
 using VortexArena.Common.Framework;
 using VortexArena.Common.Gameplay;
 using VortexArena.Game.Loaders;
+using VortexArena.Common.Presentation;
 
 namespace VortexArena.Game.Client;
 
@@ -140,7 +141,7 @@ public sealed class CosmeticModelLayer
             if (!exists || ice is null || !ice.IsValid)
             {
                 if (!_iceFrame.TryGetValue(idx, out int frame))
-                    _iceFrame[idx] = frame = Random.Shared.Next(IceFrameCount);
+                    _iceFrame[idx] = frame = VisualRandom.EntityView.Next(IceFrameCount);
                 ice = AttachedCosmeticModel.Create(
                     _assets(), IceModel, skin: 0, rawFrame: frame,
                     colormod: teamColor,
@@ -250,6 +251,20 @@ public sealed class CosmeticModelLayer
         }
         _iceFrame.Remove(entityIndex);
         _iceColor.Remove(entityIndex);
+    }
+
+    /// <summary>
+    /// [T65] A replay discontinuity: drop the ice blocks and their cached random frame choice. The frame was drawn
+    /// when the entity first froze and kept for as long as it stays frozen, so a freeze shown BEFORE a capture's seek
+    /// would carry a frame that depends on how many numbers the stream had given out by then. Rebuilt on the next
+    /// frame from the stream as it stands after the reseed.
+    /// </summary>
+    public void ClearTransients()
+    {
+        foreach (var ice in _ice.Values) ice?.QueueFree();
+        _ice.Clear();
+        _iceFrame.Clear();
+        _iceColor.Clear();
     }
 
     /// <summary>Free every cosmetic attachment and reset all per-entity state (map reset / disconnect).</summary>

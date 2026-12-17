@@ -18,7 +18,8 @@ public interface ICaptureRunnerHost
 
     /// <summary>Run the game binary with <paramref name="args"/> and wait at most <paramref name="timeout"/>; the exit
     /// code (−1 when it could not start, <see cref="CaptureBatchRunner.TimedOutExit"/> when it was stopped for
-    /// running over the timeout).</summary>
+    /// running over the timeout, <see cref="CaptureBatchRunner.SilentExit"/> when it was stopped for printing nothing
+    /// for <see cref="CaptureWatchdog.SilenceLimitSeconds"/>).</summary>
     int RunRenderChild(IReadOnlyList<string> args, IReadOnlyDictionary<string, string> environment, TimeSpan timeout,
         Action<string> log);
 
@@ -40,6 +41,10 @@ public sealed class CaptureBatchRunner
     /// <summary>The exit code a host reports for a render child it stopped at the runner's backstop limit
     /// (<see cref="CaptureWatchdog.ChildWallLimitSeconds"/>).</summary>
     public const int TimedOutExit = -2;
+
+    /// <summary>[T65] The exit code a host reports for a render child it stopped because it went silent (no output,
+    /// not even its heartbeat, for <see cref="CaptureWatchdog.SilenceLimitSeconds"/>: a frozen main loop).</summary>
+    public const int SilentExit = -3;
 
     private readonly ICaptureRunnerHost _host;
     private readonly Action<string> _log;
@@ -134,19 +139,23 @@ public sealed class CaptureBatchRunner
             View = s.View,
             WarmupFrames = s.WarmupFrames,
             PrerollSeconds = s.PrerollSeconds,
+            Rehearse = s.Rehearse,
             ResultPath = files.Result,
         };
         File.WriteAllText(files.Job, renderJob.ToJson());
         _log($"{tag} {Path.GetFileName(job.Demo)} {CaptureTrim.Describe(window, s.Fps)} view {s.View} -> {files.Final}");
 
         List<string> args = CaptureLaunch.RenderChildArgs(ParentArgs, ProjectPath, job.Demo, files.RawAvi, s.Fps, s.Size, files.Job);
-        var limit = TimeSpan.FromSeconds(CaptureWatchdog.ChildWallLimitSeconds(window, s.Fps, s.WarmupFrames, s.PrerollSeconds));
+        var limit = TimeSpan.FromSeconds(CaptureWatchdog.ChildWallLimitSeconds(window, s.Fps, s.WarmupFrames, s.PrerollSeconds, s.Rehearse));
         var watch = Stopwatch.StartNew();
         int exit = _host.RunRenderChild(args, CaptureLaunch.ChildEnvironment, limit, line => _log($"{tag}   {line}"));
         watch.Stop();
         if (exit == TimedOutExit)
             return (false, $"the render child ran past the {limit.TotalMinutes:0.#} min limit and was stopped "
                            + $"(raw movie kept: {files.RawAvi}; job: {files.Job})");
+        if (exit == SilentExit)
+            return (false, $"the render child printed nothing for {CaptureWatchdog.SilenceLimitSeconds:0} s (a frozen main "
+                           + $"loop?) and was stopped (raw movie kept: {files.RawAvi}; job: {files.Job})");
 
         string? resultJson = File.Exists(files.Result) ? File.ReadAllText(files.Result) : null;
         if (resultJson is null || !CaptureRenderResult.TryParse(resultJson, out CaptureRenderResult result))
@@ -241,16 +250,16 @@ public sealed class ProcessCaptureRunnerHost : ICaptureRunnerHost
 
     public int RunRenderChild(IReadOnlyList<string> args, IReadOnlyDictionary<string, string> environment, TimeSpan timeout,
         Action<string> log)
-        => Run(_executable, args, environment, timeout, log);
+        => Run(_executable, args, environment, timeout, log, watchSilence: true);
 
     public int RunFfmpeg(string executable, IReadOnlyList<string> args, Action<string> log)
-        => Run(executable, args, null, Timeout.InfiniteTimeSpan, log);
+        => Run(executable, args, null, Timeout.InfiniteTimeSpan, log, watchSilence: false);
 
     public string? LocateFfmpeg(string configured)
         => FfmpegCommand.Locate(configured, Environment.GetEnvironmentVariable("PATH"), OperatingSystem.IsWindows(), File.Exists);
 
     private int Run(string exe, IReadOnlyList<string> args, IReadOnlyDictionary<string, string>? env, TimeSpan timeout,
-        Action<string> log)
+        Action<string> log, bool watchSilence)
     {
         var psi = new ProcessStartInfo(exe)
         {
@@ -267,18 +276,39 @@ public sealed class ProcessCaptureRunnerHost : ICaptureRunnerHost
         try
         {
             using Process p = new() { StartInfo = psi };
-            p.OutputDataReceived += (_, e) => { if (e.Data is { Length: > 0 } line) log(line); };
-            p.ErrorDataReceived += (_, e) => { if (e.Data is { Length: > 0 } line) log(line); };
+            // [T65] The last output, for the silence watchdog (the render child prints a heartbeat).
+            var clock = Stopwatch.StartNew();
+            long lastOutputTicks = 0;
+            void Heard() => Interlocked.Exchange(ref lastOutputTicks, clock.ElapsedTicks);
+            p.OutputDataReceived += (_, e) => { if (e.Data is { Length: > 0 } line) { Heard(); log(line); } };
+            p.ErrorDataReceived += (_, e) => { if (e.Data is { Length: > 0 } line) { Heard(); log(line); } };
             if (!p.Start())
                 return -1;
             Current = p;
             p.BeginOutputReadLine();
             p.BeginErrorReadLine();
-            if (!p.WaitForExit(timeout))
+            bool exited = false, silent = false;
+            while (!exited)
             {
-                // The backstop: a child whose own watchdog could not fire (a frozen main loop). Stop it and its
-                // children rather than let Movie Maker keep writing, and leave the runner free for the next job.
-                log($"{Path.GetFileName(exe)} ran past {timeout.TotalSeconds:0} s; stopping it");
+                TimeSpan left = timeout == Timeout.InfiniteTimeSpan ? TimeSpan.FromSeconds(1) : timeout - clock.Elapsed;
+                if (left <= TimeSpan.Zero)
+                    break;
+                exited = p.WaitForExit(left < TimeSpan.FromSeconds(1) ? left : TimeSpan.FromSeconds(1));
+                double last = Interlocked.Read(ref lastOutputTicks) / (double)Stopwatch.Frequency;
+                if (!exited && watchSilence && CaptureWatchdog.IsSilent(clock.Elapsed.TotalSeconds, last))
+                {
+                    silent = true;
+                    break;
+                }
+            }
+            if (!exited)
+            {
+                // The backstops: a child whose own watchdog could not fire (a frozen main loop goes silent; anything
+                // else runs out the wall limit). Stop it and its children rather than let Movie Maker keep writing,
+                // and leave the runner free for the next job.
+                log(silent
+                    ? $"{Path.GetFileName(exe)} printed nothing for {CaptureWatchdog.SilenceLimitSeconds:0} s; stopping it"
+                    : $"{Path.GetFileName(exe)} ran past {timeout.TotalSeconds:0} s; stopping it");
                 try
                 {
                     p.Kill(entireProcessTree: true);
@@ -289,7 +319,7 @@ public sealed class ProcessCaptureRunnerHost : ICaptureRunnerHost
                 }
                 p.WaitForExit();
                 Current = null;
-                return CaptureBatchRunner.TimedOutExit;
+                return silent ? CaptureBatchRunner.SilentExit : CaptureBatchRunner.TimedOutExit;
             }
             p.WaitForExit(); // flush the redirected output
             Current = null;

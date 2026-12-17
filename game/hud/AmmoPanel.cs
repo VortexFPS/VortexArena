@@ -483,7 +483,7 @@ public partial class AmmoPanel : HudPanel
     private float NadeTime()
     {
         if (Api.Services is not null) return Api.Clock.Time;
-        return (float)(Time.GetTicksMsec() / 1000.0);
+        return (float)VortexArena.Game.Client.VisualClock.Seconds; // [T65]
     }
 
     /// <summary>

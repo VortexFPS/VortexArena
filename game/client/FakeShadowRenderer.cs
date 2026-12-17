@@ -112,7 +112,11 @@ public sealed partial class FakeShadowRenderer : Node3D
         float sizeScale = MathF.Max(0.05f, Cvar("r_fakeshadows_size", 1f));
 
         int used = 0;
-        long now = System.Diagnostics.Stopwatch.GetTimestamp();
+        // [T65] The drop cache's lifetime runs on the capture clock under video capture (which frame re-traces a
+        // shadow must not depend on render speed).
+        long now = VortexArena.Common.Presentation.PresentationDeterminism.Active
+            ? (long)(VisualClock.Seconds * System.Diagnostics.Stopwatch.Frequency)
+            : System.Diagnostics.Stopwatch.GetTimestamp();
         foreach (Caster c in _casters)
         {
             if (used >= MaxShadows)

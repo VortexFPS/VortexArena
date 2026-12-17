@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using Godot;
 using NVec3 = System.Numerics.Vector3;
+using VortexArena.Common.Presentation;
 
 namespace VortexArena.Game.Client;
 
@@ -34,9 +35,9 @@ public partial class BeamRenderer : Node3D
     /// <summary>Default electric tint (blue-white), the Xonotic lightning look.</summary>
     private static readonly Color DefaultArcColor = new(0.6f, 0.8f, 1.0f);
 
-    // Deterministic-enough jitter source; a single shared instance avoids per-arc allocation. (Plain game
-    // code — not a workflow script — so System.Random is fine here.)
-    private static readonly Random Rng = new();
+    // [T65] Jitter from the beam visual stream: shared (no per-arc allocation) and reseeded by replay seeks and the
+    // video capture, so an arc flickers the same way in every render of a clip.
+    private static VisualRng Rng => VisualRandom.Beams;
 
     private Texture2D? _beamTex; // shared glow gradient (built once)
 

@@ -246,5 +246,5 @@ public partial class WaypointSpriteLayer : Control
     }
 
     private static float NowSec()
-        => Api.Services is not null ? Api.Clock.Time : Time.GetTicksMsec() / 1000f;
+        => Api.Services is not null ? Api.Clock.Time : (float)VisualClock.Seconds;
 }

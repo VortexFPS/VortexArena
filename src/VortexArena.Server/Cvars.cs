@@ -645,6 +645,9 @@ public static class Cvars
         // [T76] spec §7: after a demo seek/rewind the viewer silently re-applies the notifications of this many
         // seconds before the new playhead, so the kill feed and centerprints match first playback.
         new("demo_seek_rebuild_window", "5", Save, "seconds of recorded kill feed/centerprints a demo seek rebuilds (0 = none)"),
+        // [T65] video-capture.md §11.7: reseed the client's visual random streams (gibs, particles, casings, decals)
+        // from the demo at every seek, so a seek to the same instant shows the same effects. A capture always seeds.
+        new("demo_visual_seed", "1", Save, "seed effect randomness (gibs, particles, casings) from the demo at each seek, so a seek repeats them (0 = unseeded)"),
         // [T78] spec §17 bookmarks: demo_bookmark marks the recording; a jump lands `pre` seconds before the mark.
         new("sv_demo_bookmark", "1", Save, "accept clients' demo_bookmark requests into the server demo (0 = refuse)"),
         new("demo_bookmark_min_interval", "1", Save, "minimum seconds between accepted bookmarks from one player (debounce)"),

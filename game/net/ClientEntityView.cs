@@ -6,6 +6,7 @@ using VortexArena.Common.Gameplay;
 using VortexArena.Game.Client;
 using VortexArena.Net;
 using NVec3 = System.Numerics.Vector3;
+using VortexArena.Common.Presentation;
 
 namespace VortexArena.Game.Net;
 
@@ -99,6 +100,18 @@ public sealed partial class ClientEntityView : Node
         _net = net ?? throw new ArgumentNullException(nameof(net));
         _render = render ?? throw new ArgumentNullException(nameof(render));
         _viewEntities = new ViewEntityRenderer(render);
+    }
+
+    /// <summary>
+    /// [T65] A replay discontinuity: forget the control-point icon animations (their hit punch and lift were drawn
+    /// from a visual stream and decay over frames) and restart the icon bob clock (a running sum of frame steps since
+    /// this view was made). Both would otherwise carry how many frames and draws came before a capture's seek into
+    /// the clip.
+    /// </summary>
+    public void ClearTransients()
+    {
+        _controlPointIcons.Clear();
+        _iconTime = 0f;
     }
 
     public override void _Process(double delta)
@@ -402,7 +415,7 @@ public sealed partial class ClientEntityView : Node
             if (animation.Captured && state.ObjHealthByte < animation.Health)
             {
                 animation.Punch = new NVec3(RandomPunchAngle(), RandomPunchAngle(), RandomPunchAngle());
-                animation.HitLift = (Random.Shared.NextSingle() * 2f - 1f) * 15f;
+                animation.HitLift = VisualRandom.EntityView.Signed() * 15f;
             }
 
             animation.HitLift = MathF.Max(0f, animation.HitLift - 3f * delta);
@@ -430,8 +443,8 @@ public sealed partial class ClientEntityView : Node
 
     private static float RandomPunchAngle()
     {
-        float angle = 8f + 17f * Random.Shared.NextSingle();
-        return Random.Shared.Next(2) == 0 ? angle : -angle;
+        float angle = 8f + 17f * VisualRandom.EntityView.NextSingle();
+        return VisualRandom.EntityView.Next(2) == 0 ? angle : -angle;
     }
 
     /// <summary>Set the proxy's classname/model from the precache resolver, or a kind-derived default.</summary>
@@ -528,7 +541,7 @@ public sealed partial class ClientEntityView : Node
     /// <summary>Remove proxies (and their render nodes) for ids the server stopped sending this frame.</summary>
     private void CullDeparted()
     {
-        ulong now = Time.GetTicksMsec();
+        ulong now = VortexArena.Game.Client.VisualClock.Msec; // [T65] the hide-then-cull grace on the capture clock under video capture
 
         // Ids that came BACK inside the grace window: unhide, forget the absence.
         _returned.Clear();

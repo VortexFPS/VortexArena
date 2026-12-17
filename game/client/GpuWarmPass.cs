@@ -23,6 +23,16 @@ public partial class GpuWarmPass : Node
     // Frames to keep the warm viewport alive: one for the one-shot particles to emit + first-draw (compile), the
     // rest to flush. Counted down in _Process (robust whether the load was synchronous or frame-yielding).
     private int _framesLeft = 4;
+
+    // [T65] Warm passes in the tree, process-wide.
+    private static int s_live;
+
+    /// <summary>[T65] True while a warm pass is rendering. A video capture waits for this before its seek.</summary>
+    public static bool AnyRunning => s_live > 0;
+
+    public override void _EnterTree() => s_live++;
+
+    public override void _ExitTree() => s_live--;
     private List<Node3D> _instances = new();
 
     /// <summary>

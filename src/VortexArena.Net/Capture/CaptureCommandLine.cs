@@ -23,7 +23,7 @@ public enum CaptureLaunchMode
 ///     [--capture-fps N] [--capture-size WxH] [--capture-format avi|mp4|ogv]
 ///     [--capture-view auto|follow:&lt;who&gt;|freefly[:x y z pitch yaw]|director:&lt;name&gt;] [--capture-script &lt;path.xgcs&gt;]
 ///     [--capture-quality 0..1] [--capture-ffmpeg &lt;path&gt;] [--capture-keep-avi] [--capture-hashes]
-///     [--capture-warmup N] [--capture-preroll S]
+///     [--capture-warmup N] [--capture-preroll S] [--capture-rehearse]
 /// --capture-batch &lt;jobs.json&gt;   (many clips; the same flags become the batch's base settings)
 /// </code>
 /// Precedence: cvars (<c>capturevideo_*</c>, <c>demo_bookmark_pre/post</c>) &lt; these flags &lt; a job file's
@@ -44,7 +44,7 @@ public sealed class CaptureCommandLine
         "--capture-ffmpeg", "--capture-warmup", "--capture-preroll",
     };
 
-    private static readonly HashSet<string> SwitchFlags = new(StringComparer.Ordinal) { "--capture-keep-avi", "--capture-hashes" };
+    private static readonly HashSet<string> SwitchFlags = new(StringComparer.Ordinal) { "--capture-keep-avi", "--capture-hashes", "--capture-rehearse" };
 
     public CaptureLaunchMode Mode { get; private set; }
     public List<CaptureJob> Jobs { get; } = new();
@@ -255,6 +255,8 @@ public sealed class CaptureCommandLine
             s = s with { KeepAvi = true };
         if (switches.Contains("--capture-hashes"))
             s = s with { Hashes = true };
+        if (switches.Contains("--capture-rehearse"))
+            s = s with { Rehearse = true };
         return s;
     }
 
@@ -300,6 +302,7 @@ public static class CaptureCvars
     public const string Ffmpeg = "capturevideo_ffmpeg";
     public const string Quality = "capturevideo_quality";
     public const string Dir = "capturevideo_dir";
+    public const string Rehearse = "capturevideo_rehearse";
     public const string BookmarkPre = "demo_bookmark_pre";
     public const string BookmarkPost = "demo_bookmark_post";
 
@@ -314,6 +317,7 @@ public static class CaptureCvars
         (Ffmpeg, "ffmpeg", "video capture: ffmpeg binary (a name on PATH, or a path) for mp4/ogv"),
         (Quality, "0.75", "video capture: 0-1; the mp4 CRF / ogv quality derive from it"),
         (Dir, "videos", "video capture: folder for relative output names (under the user data folder unless absolute)"),
+        (Rehearse, "0", "video capture: 1 = play each clip once uncaptured first, so everything it loads is ready before its first frame (about doubles render time)"),
     };
 
     /// <summary>Capture settings from cvars; a missing or malformed value keeps the built-in default.</summary>
@@ -333,6 +337,8 @@ public static class CaptureCvars
             s = s with { Ffmpeg = ff };
         if (Num(cvar(Quality)) is { } q && q >= 0 && q <= 1)
             s = s with { Quality = (float)q };
+        if (Int(cvar(Rehearse)) is { } rehearse)
+            s = s with { Rehearse = rehearse != 0 };
         if (Num(cvar(BookmarkPre)) is { } pre && pre >= 0)
             s = s with { BookmarkPre = pre };
         if (Num(cvar(BookmarkPost)) is { } post && post >= 0)

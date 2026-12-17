@@ -409,15 +409,17 @@ public sealed class CollisionWorld
     private readonly record struct ChunkBucket(Vector3 Mins, Vector3 Maxs, Brush[] Brushes);
     private volatile Dictionary<(int Cx, int Cy, int Cz), ChunkBucket>? _chunkBrushes;
     private float _chunkWorldSize;
+    private readonly CollisionWorld? _chunkSource;
+    private CollisionWorld ChunkOwner => _chunkSource ?? this;
 
     public IReadOnlyList<Brush> Brushes => _brushes;
-    public int ChunkCount => _chunkBrushes?.Count ?? 0;
+    public int ChunkCount => ChunkOwner._chunkBrushes?.Count ?? 0;
 
     public int ChunkBrushCount
     {
         get
         {
-            Dictionary<(int Cx, int Cy, int Cz), ChunkBucket>? chunks = _chunkBrushes;
+            Dictionary<(int Cx, int Cy, int Cz), ChunkBucket>? chunks = ChunkOwner._chunkBrushes;
             if (chunks is null || chunks.Count == 0)
                 return 0;
             int total = 0;
@@ -431,7 +433,7 @@ public sealed class CollisionWorld
 
     public CollisionWorld() { }
 
-    private CollisionWorld(CollisionWorld source)
+    private CollisionWorld(CollisionWorld source, bool followChunkUpdates)
     {
         _brushes = new List<Brush>(source._brushes);
         _cells = source._cells;
@@ -448,8 +450,13 @@ public sealed class CollisionWorld
         DarkPlacesArithmetic = source.DarkPlacesArithmetic;
         _mark = new int[_brushes.Count];
         Hulls = source.Hulls;   // a Quake 1 format world: its hulls are only read by a query
-        _chunkBrushes = source._chunkBrushes;
-        _chunkWorldSize = source._chunkWorldSize;
+        if (followChunkUpdates)
+            _chunkSource = source.ChunkOwner;
+        else
+        {
+            _chunkBrushes = source.ChunkOwner._chunkBrushes;
+            _chunkWorldSize = source.ChunkOwner._chunkWorldSize;
+        }
     }
 
     /// <summary>
@@ -462,11 +469,15 @@ public sealed class CollisionWorld
     /// if it was not yet. A brush added to this world afterwards is not in the share:
     /// make a new share after changing the set.
     /// </summary>
-    public CollisionWorld ShareForThread()
+    public CollisionWorld ShareForThread() => ShareForThread(followChunkUpdates: false);
+
+    // Prediction follows the editor's published block chunks even as the server replaces them.
+    // Ordinary particle-worker shares keep their own snapshot, including on level teardown.
+    internal CollisionWorld ShareForThread(bool followChunkUpdates)
     {
         if (!_gridBuilt) BuildGrid();
         _ = Bih;
-        return new CollisionWorld(this);
+        return new CollisionWorld(this, followChunkUpdates);
     }
 
     /// <summary>
@@ -558,11 +569,12 @@ public sealed class CollisionWorld
 
     private void QueryChunkBrushes(Vector3 mins, Vector3 maxs, List<Brush> result)
     {
-        Dictionary<(int Cx, int Cy, int Cz), ChunkBucket>? chunks = _chunkBrushes;
+        CollisionWorld owner = ChunkOwner;
+        Dictionary<(int Cx, int Cy, int Cz), ChunkBucket>? chunks = owner._chunkBrushes;
         if (chunks is null || chunks.Count == 0)
             return;
 
-        float cw = _chunkWorldSize;
+        float cw = owner._chunkWorldSize;
         if (cw > 0f)
         {
             float inv = 1f / cw;

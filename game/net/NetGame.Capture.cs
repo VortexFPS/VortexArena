@@ -289,7 +289,7 @@ public sealed partial class NetGame : Node3D
             ctx.Print(reply);
             if (run)
             {
-                ctx.Print(StartCaptureRunner(_captureQueue.Jobs));
+                ctx.Print(StartCaptureRunner(_captureQueue.Jobs, CaptureCameraPins()));
                 _captureQueue.Clear();
             }
             return true;
@@ -321,7 +321,14 @@ public sealed partial class NetGame : Node3D
     /// runner then starts one windowed render child per clip. Note the memory: while it renders, that child is a
     /// second game client beside this one.
     /// </summary>
-    private static string StartCaptureRunner(IReadOnlyList<CaptureJob> jobs)
+    /// <summary>[T65] The session's current camera tunables (cl_actioncam_*, the follow grace, fov, chase offsets) as
+    /// pins for the capture runner, so a render child frames the clip as the preview here did, saved config or not
+    /// (<see cref="CaptureLaunch.CameraTunablePins"/>). Read from the shared client store, which the Demos menu's
+    /// export reaches without a session.</summary>
+    private static List<(string Name, string Value)> CaptureCameraPins()
+        => CaptureLaunch.CameraTunablePins(name => Menu.MenuState.Cvars is { } cv && cv.Has(name) ? cv.GetString(name) : null);
+
+    private static string StartCaptureRunner(IReadOnlyList<CaptureJob> jobs, IReadOnlyList<(string Name, string Value)> cameraPins)
     {
         if (s_captureRunnerProcess is { HasExited: false })
             return "a capture runner is already rendering (capture status); queue again when it is done";
@@ -333,7 +340,7 @@ public sealed partial class NetGame : Node3D
             string jobsPath = System.IO.Path.Combine(dir, $"jobs-{stamp}.json");
             System.IO.File.WriteAllText(jobsPath, CaptureJobFile.Write(jobs));
             var psi = new System.Diagnostics.ProcessStartInfo(OS.GetExecutablePath()) { UseShellExecute = false };
-            foreach (string a in CaptureLaunch.RunnerArgs(OS.GetCmdlineArgs(), CaptureRunner.ProjectPathForChildren(), jobsPath))
+            foreach (string a in CaptureLaunch.RunnerArgs(OS.GetCmdlineArgs(), CaptureRunner.ProjectPathForChildren(), jobsPath, cameraPins))
                 psi.ArgumentList.Add(a);
             s_captureRunnerProcess = System.Diagnostics.Process.Start(psi);
             s_captureRunnerLog = jobsPath + ".log";

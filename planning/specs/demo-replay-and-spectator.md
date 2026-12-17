@@ -217,13 +217,28 @@ Frame stream: byte type, uint tick, float serverTime, int length, payload — pe
                             keyframe, so "latest at or before T" is the state at T and a seek needs no backward scan
   3 Event                   raw wire packet (unchanged); v3 adds FireballBlast (28) and chat as ServerPrint (16)
 Trailer (at indexOffset): "XGDX" keyframe index, then the v2 final roster, then (v3) "XGDT" ushort sectionCount ×
-  (ushort id, uint length, bytes) — unknown ids skipped by length, a torn section dropped, never an error:
+  (ushort id, uint length, bytes) — unknown ids skipped by length, a torn section dropped, a section longer than
+  64 MiB (DemoFormat.MaxSectionBytes) skipped unread, never an error:
   1 Markers    uint n × (uint id, uint tick, byte source, byte kind, string label, int authorNetId,
                float pre, float post)                                        — §17.3's DemoMarker record
   2 LoopIndex  uint n × (ushort sourceNetId, sbyte channel, string sample, float volume, float attenuation,
                float originXYZ, float start, float end)                       — §7
   3 Assets     string mapName, string mapHash, ushort n × string model, ushort n × string sound   — §15 item 6
 ```
+
+**Recorded state blocks are untrusted input** (review, 2026-12-16): the score blocks are spliced into every snapshot
+and the clock and radar blocks are sent as whole packets, so playback checks each block against its channel's exact
+structure (`DemoStateIndex.IsWellFormed`: the shared `ScoreInfoBlock`/`ScoreboardBlock`/`MatchStateWire` layouts,
+the radar graph's count × 18 bytes, a MatchState that starts with its own control byte) and drops a block that fails
+(the previous one stands). The MatchState and RadarLinks layouts are shared types (`MatchStateWire`,
+`DemoStateIndex.WriteRadarLinksHeader`) used by the live send, the client and the demo alike, so the game-start
+offset the rebase patches and the header the recording slices off are tested, not commented.
+
+**Replay match clock.** The rebased game start follows the clock offset, which slides every tick while paused or
+slowed. `ReplayMatchClockGate` decides the resends: while frozen (paused, rewinding, at the end) one every 0.4 s
+with the game start biased so the viewer's elapsed time sits mid-second (the displayed seconds stay right between
+resends, and never flicker at a boundary); while running, changes and jumps at once, slow-motion drift at most every
+0.25 s, and the 1 s heartbeat.
 
 Everything in the header and the trailer is plain container data (§16 rule 1): ids, ticks, names, hashes. The
 wire-dependent payloads (entity deltas, event packets, state blocks) stay in the frame stream. Size: view angles
@@ -308,10 +323,16 @@ record: one SoundBundle of loop records (ids remapped), from the v3 loop-sound i
 (source, channel); a loop ends at its stop record, at a different sample on its key, or 0.5 s after its last
 keepalive — the viewer's own auto-stop). A v2 or crash-truncated demo has no index, and playback folds the sound
 records of `(T − 0.5 s, T]` instead, which gives the same set because a live server re-emits an active loop every
-tick. The viewer dispatches only the loop records of that bundle, so a paused frame after a seek has its loops.
-Recorded chat (format v3) also rides the rebuild window beside the notifications, re-tagged
+tick. The viewer dispatches only the loop records of that bundle, so a paused frame after a seek has its loops, and
+keeps them: a loop's keepalive clock ages at `DemoPlayback.LoopKeepaliveScale` (`ClientRenderTime.LoopKeepaliveScale`,
+0 while paused or rewinding, the speed in forward play, 1 at the end of the recording) instead of wall-clock time,
+because a paused replay sends no recorded keepalives. Live play (slowmo included) keeps the real-time 0.5 s timeout.
+Recorded chat (format v3) also rides the rebuild, over its own window — `con_chattime` (30 s by default;
+`DemoPlayback.ChatRebuildSeconds`, 0 = "forever" capped at 120 s), the time a line stays on screen, not the 5 s
+notification window — re-tagged
 `NetControl.ReplayChat` (41) so the chat panel clears and rebuilds only recorded lines (`ChatPanel.ClearRecorded`,
-`AddLine(text, age, recorded)`); the replay session's own prints survive a seek.
+`AddLine(text, age, recorded)`, store in the Godot-free `ChatLineLog`); the replay session's own prints survive a
+seek.
 
 ---
 
@@ -635,7 +656,9 @@ packet storage as the source of truth + a typed MARKER SIDECAR** — a small tra
 **Status: implemented (T78, 2026-12-16)** — layout in §5 "As implemented"; all six items below, with a v2 reader
 kept. What each consumer got: the replay scoreboard and timer (the replay host sends the recorded `ScoreInfo`/
 `Scoreboard` blocks in its snapshots and the recorded `MatchState` rebased onto its own clock, so the timer freezes
-with pause; `ServerNet.Demo.cs`); view angles to the camera core; loop and chat rebuild on seek (§7); `DemoKind` +
+with pause; `ServerNet.Demo.cs`); view angles to the camera core, on the render clock (`DemoPlayback` keeps each
+snapshot's angles under its replay-clock stamp and `TryGetViewAngles(id, time)` blends them like the client blends
+bodies, so the aim matches the drawn body at any speed and right after a seek); loop and chat rebuild on seek (§7); `DemoKind` +
 recorder net id in the header (written `Server`/-1 until T62b records client demos); the marker trailer with
 automatic kill / flag-event / round-start / round-end / match-start markers and `demo_bookmark` (§17); the map
 hash in the header (checked at replay open: an honest console message for a missing or different map) and the

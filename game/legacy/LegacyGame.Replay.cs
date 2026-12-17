@@ -38,6 +38,7 @@ public sealed partial class LegacyGame
     private readonly List<string> _demoTriggerFire = new();
     private readonly Queue<Action> _demoControl = new();
     private LegacyCameraOverride? _demoCamera;
+    private readonly ActionCamSettingsCache _actionCamSettings = new();
     private LegacyDemoCvarJournal? _demoCvarJournal;
     private double _demoFrameDelta;
 
@@ -94,6 +95,8 @@ public sealed partial class LegacyGame
         if (_cvars is { } cvars && !cvars.Has(CameraDirectorCvar))
             cvars.Register(CameraDirectorCvar, "", VortexArena.Common.Services.CvarFlags.None,
                 "camera director that replaces the recording's view (empty: the recording's own; see camera_director list)");
+        // [T79] The action camera reads the same cl_actioncam_* cvars as the native client.
+        _demoCamera.ActionCam.Settings = () => _actionCamSettings.Get(ReadActionCamCvar);
         _presentation!.CameraOverride = EvaluateDemoCamera;
         _demoTimeline.Start();
         return true;
@@ -143,7 +146,7 @@ public sealed partial class LegacyGame
         _commands.Register(interpreter, "camera_director", argv => QueueDemoControl(argv),
             "camera_director [name|list|none] — show, list or pick the camera director over the recording (sets cl_camera_director)");
         _commands.Register(interpreter, "camera_follow", argv => QueueDemoControl(argv),
-            "camera_follow [next|prev|<entity>] — the player the follow camera watches");
+            "camera_follow [next|prev|<entity>] — the player the follow and action cameras watch");
     }
 
     // The command ran inside the session's frame: what it does happens at the end of that frame.
@@ -221,6 +224,17 @@ public sealed partial class LegacyGame
         else
             camera.CycleFollow(arg.Equals("prev", StringComparison.OrdinalIgnoreCase) ? -1 : 1);
         print($"camera_follow: entity {camera.Core.FollowedId}");
+    }
+
+    // [T79] A cl_actioncam_* value as cl_camera_director is read: this session's store first (typed into the
+    // session's console), then the player's own; null (the default) when neither has one.
+    private float? ReadActionCamCvar(string name)
+    {
+        if (_cvars is { } cvars && cvars.Has(name) && (cvars.GetString(name) ?? "").Length > 0)
+            return cvars.GetFloat(name);
+        if (PlayerCvars is { } player && player.Has(name) && (player.GetString(name) ?? "").Length > 0)
+            return player.GetFloat(name);
+        return null;
     }
 
     // cl_camera_director: this session's store first (typed into the session's console), then the player's own.

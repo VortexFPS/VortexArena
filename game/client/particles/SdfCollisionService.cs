@@ -681,5 +681,5 @@ public sealed partial class SdfCollisionService : Node3D
 
     /// <summary>Wall-clock milliseconds for the "T ms" build-time stat. Uses Godot's engine clock (not the
     /// sim clock) so the figure reflects real load latency including the async generation gap.</summary>
-    private static long NowMs() => (long)Time.GetTicksMsec();
+    private static long NowMs() => (long)Time.GetTicksMsec(); // capture-audit: build-time measurement for the log
 }

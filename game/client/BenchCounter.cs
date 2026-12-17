@@ -1,3 +1,4 @@
+// capture-audit-file: benchmark counters: they measure cost, never decide content
 using System;
 using System.Diagnostics;
 using System.Globalization;

@@ -1,3 +1,4 @@
+// capture-audit-file: the --bake-sdf command-line tool; never runs in a game
 using System;
 using System.IO;
 using VortexArena.Engine.Collision;

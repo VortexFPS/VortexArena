@@ -282,7 +282,7 @@ public sealed class VisualRandomSet
         return z ^ (z >> 31);
     }
 
-    private static ulong EntropySeed() => (ulong)Random.Shared.NextInt64() ^ ((ulong)Random.Shared.NextInt64() << 1);
+    private static ulong EntropySeed() => (ulong)Random.Shared.NextInt64() ^ ((ulong)Random.Shared.NextInt64() << 1); // capture-audit: live play only: the entropy an unseeded stream starts from
 }
 
 /// <summary>

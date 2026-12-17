@@ -97,7 +97,7 @@ public partial class ModLayer : Control, IModHost
     /// developer-loaded one). Its rate limits use real time, not the game clock a replay can pause. Detached whenever
     /// a mod stops, so the camera and the playhead go back to the player.
     /// </summary>
-    private readonly ModPresentationControl _presentation = new(() => Time.GetTicksMsec() / 1000.0);
+    private readonly ModPresentationControl _presentation = new(static () => VortexArena.Game.Client.VisualClock.Seconds); // [T65] rate limits on the capture clock under capture
 
     /// <summary>
     /// [T75] The game's side of mod camera and replay requests (NetGame.ModCamera.cs), or null outside a session —
@@ -190,7 +190,7 @@ public partial class ModLayer : Control, IModHost
     /// </summary>
     private ModCompileCache CompileCache() => _compileCache ??= new ModCompileCache(Path.Combine(UserPaths.BaseDir, "modcompiled"));
 
-    private static double Clock => Time.GetTicksMsec() / 1000.0;
+    private static double Clock => Time.GetTicksMsec() / 1000.0; // capture-audit: the mod offer's consent timeouts (mods: cl_allow_mods 0 for captures, video-capture.md 11.7)
 
     /// <summary>
     /// Called by the net layer when the game connection to a Vortex server is accepted.
@@ -474,7 +474,7 @@ public partial class ModLayer : Control, IModHost
             ModCompiledModule compiled = WasmModSandbox.Compile(name, wasm, limits, CompileCache());
             compileMs = compiled.Milliseconds;
             fromCache = compiled.FromCache;
-            started = System.Diagnostics.Stopwatch.GetTimestamp();
+            started = System.Diagnostics.Stopwatch.GetTimestamp(); // capture-audit: a mod call's CPU budget (mods are not capture-deterministic; cl_allow_mods 0)
             _sandbox = WasmModSandbox.Load(compiled, this);
         }
         catch (ModLoadException e)
@@ -489,7 +489,7 @@ public partial class ModLayer : Control, IModHost
             Unload(null);
             return false;
         }
-        double startMs = System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds;
+        double startMs = System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds; // capture-audit: a mod call's CPU budget (mods are not capture-deterministic; cl_allow_mods 0)
         _print($"mod '{name}' running ({(fromCache ? "machine code from the compile cache" : "compiled")} in {compileMs:0} ms, started in {startMs:0} ms)");
         return true;
     }

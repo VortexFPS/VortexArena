@@ -115,8 +115,8 @@ public sealed partial class FakeShadowRenderer : Node3D
         // [T65] The drop cache's lifetime runs on the capture clock under video capture (which frame re-traces a
         // shadow must not depend on render speed).
         long now = VortexArena.Common.Presentation.PresentationDeterminism.Active
-            ? (long)(VisualClock.Seconds * System.Diagnostics.Stopwatch.Frequency)
-            : System.Diagnostics.Stopwatch.GetTimestamp();
+            ? (long)(VisualClock.Seconds * System.Diagnostics.Stopwatch.Frequency) // capture-audit: ticks scale for the capture clock (VisualClock) under capture
+            : System.Diagnostics.Stopwatch.GetTimestamp(); // capture-audit: live play only: the drop cache clock
         foreach (Caster c in _casters)
         {
             if (used >= MaxShadows)
@@ -162,7 +162,7 @@ public sealed partial class FakeShadowRenderer : Node3D
     }
 
     private readonly Dictionary<int, Drop> _drops = new();
-    private static readonly long DropLifetime = System.Diagnostics.Stopwatch.Frequency / 2;
+    private static readonly long DropLifetime = System.Diagnostics.Stopwatch.Frequency / 2; // capture-audit: a duration constant (ticks per half second), not a read
 
     private Drop DropFor(int index, NVec3 start, NVec3 dir, float throwDist, long now)
     {

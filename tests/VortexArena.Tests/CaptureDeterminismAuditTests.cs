@@ -17,29 +17,79 @@ namespace VortexArena.Tests;
 /// capture work removed.
 /// <list type="bullet">
 ///   <item>Client visual code draws no unseeded random numbers (<c>Random.Shared</c>, <c>new Random()</c>,
-///   <c>GD.Rand*</c>) and reads no wall clock outside a reviewed allowlist. A new <c>GD.Randf()</c> in an impact
+///   <c>GD.Rand*</c>) and reads no wall clock, except on a line that says why it cannot change a frame
+///   (<see cref="Annotation"/>: <c>// capture-audit: &lt;reason&gt;</c>). A new <c>GD.Randf()</c> in an impact
 ///   effect, or one call site reverted to <c>Random.Shared</c>, fails here even though every harness hash still
 ///   matches.</item>
 ///   <item>Every console command NetGame registers that can move the replay playhead goes through the capture
 ///   guard under its own name, and every <c>demo_*</c> command is either guarded or listed as harmless.</item>
 /// </list>
-/// Skipped (passes vacuously) when the game sources are not next to the tests.
+/// [T65 hardening] The scan covers the Godot-free visual code in <c>src/</c> too (particles, audio, effects, rendering,
+/// the presentation switches, the material generators, decoration), and the sources must be there: a checkout without
+/// them FAILS (<see cref="RequireSources"/>) instead of passing with nothing scanned.
 /// </summary>
 public sealed class CaptureDeterminismAuditTests
 {
     private static string GameDir => Path.Combine(TestPaths.RepoRoot, "game");
+    private static string SrcDir => Path.Combine(TestPaths.RepoRoot, "src");
 
-    private static bool HaveSources => Directory.Exists(Path.Combine(GameDir, "client"));
+    /// <summary>game/ folders whose code draws or sounds a frame of a replay.</summary>
+    private static readonly string[] GameVisualDirs = { "client", "hud", "audio", "loaders", "decor", "text" };
+
+    /// <summary>Single game/ files outside those folders that do.</summary>
+    private static readonly string[] GameVisualFiles = { "net/ClientEntityView.cs", "modding/ModLayer.cs" };
+
+    /// <summary>src/ folders of Godot-free code that decides what a frame shows or what is mixed.</summary>
+    private static readonly string[] SrcVisualDirs =
+    {
+        "VortexArena.Engine/Particles", "VortexArena.Engine/Audio", "VortexArena.Engine/Effects", "VortexArena.Engine/Rendering",
+        "VortexArena.Common/Presentation", "VortexArena.Formats/Materials", "VortexArena.Decor",
+    };
+
+    /// <summary>
+    /// Visual code deliberately NOT scanned yet, each with the reason. Anything listed here is a known hole in the
+    /// bit-identical promise, named in video-capture.md §11.7 "Still open".
+    /// </summary>
+    private static readonly (string Path, string Why)[] NotYetAudited =
+    {
+        ("game/legacy", "legacy .dem capture is not offered (owner decision 2026-12-17 asks for it); its presentation reads "
+                        + "the wall clock for perf logs and also for visuals (the r_showtoggle phase, the read grace, the "
+                        + "precache budget). Audit and annotate before .dem capture is enabled."),
+    };
+
+    /// <summary>The source folders this audit reads; missing ones fail the test rather than let it pass vacuously.</summary>
+    private static void RequireSources()
+    {
+        Assert.True(TestPaths.RepoRoot != TestPaths.Unresolved, "the capture audit cannot find the repository root");
+        var missing = GameVisualDirs.Select(d => Path.Combine(GameDir, d))
+            .Concat(SrcVisualDirs.Select(d => Path.Combine(SrcDir, d)))
+            .Concat(new[] { Path.Combine(GameDir, "net") })
+            .Where(d => !Directory.Exists(d))
+            .Concat(GameVisualFiles.Select(f => Path.Combine(GameDir, f)).Where(f => !File.Exists(f)))
+            .ToList();
+        Assert.True(missing.Count == 0, "the capture audit's sources are missing (run the tests from a full checkout, "
+                                        + "or update the audit's lists): " + string.Join(", ", missing));
+    }
 
     /// <summary>The client's visual code: what a captured frame is drawn from.</summary>
     private static IEnumerable<string> VisualSources()
     {
-        foreach (string dir in new[] { "client", "hud" })
+        RequireSources();
+        foreach (string dir in GameVisualDirs)
             foreach (string f in Directory.EnumerateFiles(Path.Combine(GameDir, dir), "*.cs", SearchOption.AllDirectories))
                 yield return f;
-        foreach (string f in new[] { "net/ClientEntityView.cs", "loaders/PlayerSoundResolver.cs", "loaders/ShaderCompiler.cs",
-                     "loaders/HeroMaterials.cs", "modding/ModLayer.cs", "audio/DpAudio.cs" })
+        foreach (string f in GameVisualFiles)
             yield return Path.Combine(GameDir, f);
+        foreach (string dir in SrcVisualDirs)
+            foreach (string f in Directory.EnumerateFiles(Path.Combine(SrcDir, dir), "*.cs", SearchOption.AllDirectories))
+                if (!IsBuildOutput(f))
+                    yield return f;
+    }
+
+    private static bool IsBuildOutput(string path)
+    {
+        string p = path.Replace('\\', '/');
+        return p.Contains("/obj/", StringComparison.Ordinal) || p.Contains("/bin/", StringComparison.Ordinal);
     }
 
     private static readonly Regex UnseededRandom =
@@ -50,41 +100,31 @@ public sealed class CaptureDeterminismAuditTests
             RegexOptions.CultureInvariant);
 
     /// <summary>
-    /// Wall-clock reads in visual code that were reviewed and do not decide what a captured frame shows, with the
-    /// most each file may hold. A new read in one of these files, or any read in another file, fails the audit: route
-    /// it through <c>VisualClock</c> (the capture clock under capture), or add it here with the reason it is harmless.
+    /// [T65 hardening] The reviewed exception, on the line itself (or alone on the line above it):
+    /// <c>// capture-audit: &lt;why this cannot change a captured frame&gt;</c>, at least a few characters of reason. It
+    /// replaced a per-file count allowlist, which let a new read slip in wherever an old one was removed and said
+    /// nothing at the call site. A file that is only a profiler or a benchmark may say so once, in its first lines:
+    /// <c>// capture-audit-file: &lt;why&gt;</c> (wall clock only; randomness is always per line).
     /// </summary>
-    private static readonly Dictionary<string, (int Max, string Why)> WallClockAllowed = new()
-    {
-        ["client/VisualClock.cs"] = (2, "the capture clock's own wall-clock fallback outside a capture"),
-        ["client/FrameProfiler.cs"] = (8, "profiler timing; off in a render child"),
-        ["client/BenchCounter.cs"] = (5, "benchmark counters"),
-        ["client/TextureCompressBench.cs"] = (3, "a dev benchmark command"),
-        ["client/RenderDevCommands.cs"] = (2, "a dev command that waits wall seconds"),
-        ["client/ModelAnimator.cs"] = (4, "build-time probes for the load log"),
-        ["client/MenuAssetWarmer.cs"] = (2, "the menu warm's elapsed-time log line"),
-        ["client/ScreenshotService.cs"] = (1, "the screenshot file name's timestamp"),
-        ["client/BackgroundAssetStreamer.cs"] = (1, "the frame budget, ignored under capture (PresentationDeterminism)"),
-        ["client/IdleWarmer.cs"] = (1, "the frame budget, replaced by a fixed count under capture"),
-        ["client/FakeShadowRenderer.cs"] = (3, "the drop cache clock, the capture clock under capture"),
-        ["client/particles/SdfCollisionService.cs"] = (1, "build-time measurement for the log"),
-        ["hud/HudManager.cs"] = (3, "the redraw cap, off under capture (every panel redraws every frame)"),
-        ["hud/HudConfigEditor.cs"] = (1, "the HUD editor (not in a replay)"),
-        ["modding/ModLayer.cs"] = (4, "the mod offer's consent timeouts, the per-call CPU budget and (T75) the camera API's rate limits; IModHost.Time is VisualClock"),
-        ["audio/DpAudio.cs"] = (19, "mixer latency measurement and the output path's fallback timer; never what is mixed"),
-    };
+    public static readonly Regex Annotation = new(@"//\s*capture-audit:\s*\S.{2,}", RegexOptions.CultureInvariant);
+
+    private static readonly Regex FileAnnotation = new(@"//\s*capture-audit-file:\s*\S.{2,}", RegexOptions.CultureInvariant);
 
     /// <summary>The source with comments and plain string contents removed (a name in a comment or a log line is not a
-    /// call). Interpolated strings are kept whole: their holes are code.</summary>
-    private static string Code(string path)
+    /// call). Interpolated strings are kept whole: their holes are code. Newlines are kept everywhere, so line N of the
+    /// result is line N of the file.</summary>
+    private static string Code(string path) => StripCode(File.ReadAllText(path));
+
+    private static string StripCode(string text)
     {
-        string text = File.ReadAllText(path);
         var sb = new StringBuilder(text.Length);
         bool inString = false, inChar = false, lineComment = false, blockComment = false, verbatim = false, keep = false;
         for (int i = 0; i < text.Length; i++)
         {
             char c = text[i];
             char next = i + 1 < text.Length ? text[i + 1] : '\0';
+            if (c == '\n' && !lineComment)
+                sb.Append(c); // keep the line structure inside block comments, strings and code alike
             if (lineComment)
             {
                 if (c == '\n') { lineComment = false; sb.Append(c); }
@@ -100,7 +140,7 @@ public sealed class CaptureDeterminismAuditTests
                 if (verbatim && c == '"' && next == '"') { i++; continue; }
                 if (!verbatim && c == '\\') { i++; continue; }
                 if (c == '"') { inString = false; sb.Append(c); }
-                else if (keep) sb.Append(c);
+                else if (keep && c != '\n') sb.Append(c);
                 continue;
             }
             if (inChar)
@@ -109,6 +149,8 @@ public sealed class CaptureDeterminismAuditTests
                 if (c == '\'') { inChar = false; sb.Append(c); }
                 continue;
             }
+            if (c == '\n')
+                continue; // already appended
             if (c == '/' && next == '/') { lineComment = true; i++; continue; }
             if (c == '/' && next == '*') { blockComment = true; i++; continue; }
             if (c == '"')
@@ -126,42 +168,126 @@ public sealed class CaptureDeterminismAuditTests
         return sb.ToString();
     }
 
-    private static string Rel(string path) => Path.GetRelativePath(GameDir, path).Replace('\\', '/');
+    /// <summary>Lines (1-based) of <paramref name="path"/> where <paramref name="banned"/> matches real code and no
+    /// annotation covers it.</summary>
+    private static List<int> Unannotated(string path, Regex banned, bool fileAnnotationCounts)
+        => UnannotatedLines(File.ReadAllText(path), banned, fileAnnotationCounts);
+
+    private static List<int> UnannotatedLines(string text, Regex banned, bool fileAnnotationCounts)
+    {
+        string[] raw = text.Split('\n');
+        string[] code = StripCode(text).Split('\n');
+        var lines = new List<int>();
+        if (fileAnnotationCounts && raw.Take(40).Any(l => FileAnnotation.IsMatch(l)))
+            return lines;
+        for (int i = 0; i < raw.Length && i < code.Length; i++)
+        {
+            if (!banned.IsMatch(code[i]) || Annotation.IsMatch(raw[i]))
+                continue;
+            if (i > 0 && Annotation.IsMatch(raw[i - 1]) && raw[i - 1].TrimStart().StartsWith("//", StringComparison.Ordinal))
+                continue;
+            lines.Add(i + 1);
+        }
+        return lines;
+    }
+
+    private static string Rel(string path) => Path.GetRelativePath(TestPaths.RepoRoot, path).Replace('\\', '/');
 
     [Fact]
     public void Client_Visual_Code_Draws_No_Unseeded_Random_Numbers()
     {
-        if (!HaveSources)
-            return;
         var offenders = new List<string>();
-        foreach (string f in VisualSources().Where(File.Exists))
+        foreach (string f in VisualSources())
         {
-            int n = UnseededRandom.Matches(Code(f)).Count;
-            if (n > 0)
-                offenders.Add($"{Rel(f)}: {n}");
+            List<int> lines = Unannotated(f, UnseededRandom, fileAnnotationCounts: false);
+            if (lines.Count > 0)
+                offenders.Add($"{Rel(f)}:{string.Join(",", lines)}");
         }
         Assert.True(offenders.Count == 0,
-            "unseeded randomness in client visual code (draw from a VisualRandom stream instead, "
-            + "video-capture.md §11.7): " + string.Join(", ", offenders));
+            "unseeded randomness in client visual code (draw from a VisualRandom stream instead, video-capture.md "
+            + "§11.7, or say on the line why it cannot reach a frame: // capture-audit: <reason>): " + string.Join("; ", offenders));
     }
 
     [Fact]
-    public void Client_Visual_Code_Reads_No_Wall_Clock_Outside_The_Allowlist()
+    public void Client_Visual_Code_Reads_No_Wall_Clock_Without_A_Reason_On_The_Line()
     {
-        if (!HaveSources)
-            return;
         var offenders = new List<string>();
-        foreach (string f in VisualSources().Where(File.Exists))
+        foreach (string f in VisualSources())
         {
-            int n = WallClock.Matches(Code(f)).Count;
-            string rel = Rel(f);
-            int allowed = WallClockAllowed.TryGetValue(rel, out var entry) ? entry.Max : 0;
-            if (n > allowed)
-                offenders.Add($"{rel}: {n} (allowed {allowed})");
+            List<int> lines = Unannotated(f, WallClock, fileAnnotationCounts: true);
+            if (lines.Count > 0)
+                offenders.Add($"{Rel(f)}:{string.Join(",", lines)}");
         }
         Assert.True(offenders.Count == 0,
-            "wall-clock reads in client visual code (use VisualClock, the capture clock under capture, or review and "
-            + "allowlist them): " + string.Join(", ", offenders));
+            "wall-clock reads in client visual code (use VisualClock, the capture clock under capture, or review the read "
+            + "and say on the line why it cannot change a frame: // capture-audit: <reason>): " + string.Join("; ", offenders));
+    }
+
+    [Fact]
+    public void Every_Capture_Audit_Annotation_Covers_A_Read()
+    {
+        // An exception that no longer excuses anything is removed, so the annotations stay a list of real reads.
+        var stale = new List<string>();
+        foreach (string f in VisualSources())
+        {
+            string[] raw = File.ReadAllText(f).Split('\n');
+            string[] code = StripCode(string.Join('\n', raw)).Split('\n');
+            for (int i = 0; i < raw.Length; i++)
+            {
+                if (!Annotation.IsMatch(raw[i]))
+                    continue;
+                bool alone = raw[i].TrimStart().StartsWith("//", StringComparison.Ordinal);
+                int target = alone ? i + 1 : i;
+                bool covers = target < code.Length && (WallClock.IsMatch(code[target]) || UnseededRandom.IsMatch(code[target]));
+                if (!covers)
+                    stale.Add($"{Rel(f)}:{i + 1}");
+            }
+        }
+        Assert.True(stale.Count == 0, "capture-audit annotations with no wall-clock read or random draw to excuse: "
+                                      + string.Join(", ", stale));
+    }
+
+    /// <summary>
+    /// [T65 hardening] Every game file that builds a shader reading the <c>TIME</c> builtin routes its source through
+    /// <c>CaptureShaderTime.Apply</c> (TIME counts every frame since boot, which differs between two renders), and the
+    /// Q3 stage generator's output reaches the GPU only through <c>ShaderCompiler</c>, which applies it. A new animated
+    /// shader that forgets the rewrite fails here.
+    /// </summary>
+    [Fact]
+    public void Every_Shader_That_Reads_Time_Goes_Through_The_Capture_Clock_Rewrite()
+    {
+        RequireSources();
+        var time = new Regex(@"\bTIME\b", RegexOptions.CultureInvariant);
+        var offenders = new List<string>();
+        int builders = 0;
+        foreach (string f in Directory.EnumerateFiles(GameDir, "*.cs", SearchOption.AllDirectories))
+        {
+            string text = File.ReadAllText(f);
+            if (!text.Contains("shader_type", StringComparison.Ordinal))
+                continue;
+            // TIME outside C# line comments (shader sources are C# string literals, so they count).
+            bool readsTime = text.Split('\n').Any(l => !l.TrimStart().StartsWith("//", StringComparison.Ordinal)
+                                                       && time.IsMatch(l.Split("//")[0]));
+            if (!readsTime)
+                continue;
+            builders++;
+            if (!text.Contains("CaptureShaderTime.Apply(", StringComparison.Ordinal))
+                offenders.Add(Path.GetRelativePath(TestPaths.RepoRoot, f).Replace('\\', '/'));
+        }
+        Assert.True(builders >= 3, $"only {builders} shader builders that read TIME were found; is the scan still looking at game/?");
+        Assert.True(offenders.Count == 0, "shaders that read TIME without CaptureShaderTime.Apply: " + string.Join(", ", offenders));
+        Assert.Contains("TIME", File.ReadAllText(Path.Combine(SrcDir, "VortexArena.Formats/Materials/Q3StageGlsl.cs")));
+        Assert.Contains("CaptureShaderTime.Apply(", File.ReadAllText(Path.Combine(GameDir, "loaders/ShaderCompiler.cs")));
+    }
+
+    [Fact]
+    public void The_Not_Yet_Audited_List_Names_Real_Folders()
+    {
+        foreach ((string path, string why) in NotYetAudited)
+        {
+            Assert.True(Directory.Exists(Path.Combine(TestPaths.RepoRoot, path)), $"{path} is listed as not yet audited but is gone");
+            Assert.False(string.IsNullOrWhiteSpace(why));
+        }
     }
 
     /// <summary>
@@ -177,9 +303,8 @@ public sealed class CaptureDeterminismAuditTests
     [Fact]
     public void Camera_Directors_And_Camera_Paths_Read_No_Randomness_And_No_Wall_Clock()
     {
-        string src = Path.Combine(TestPaths.RepoRoot, "src");
-        if (!HaveSources || !Directory.Exists(src))
-            return;
+        RequireSources();
+        string src = SrcDir;
         var files = new List<string>();
         foreach (string dir in new[] { "VortexArena.Net/Camera", "VortexArena.Net/Cinematic" })
             files.AddRange(Directory.EnumerateFiles(Path.Combine(src, dir), "*.cs", SearchOption.AllDirectories));
@@ -225,6 +350,28 @@ public sealed class CaptureDeterminismAuditTests
         }
     }
 
+    [Fact]
+    public void Annotations_Excuse_Their_Own_Line_Only_And_Line_Numbers_Survive_Comments_And_Strings()
+    {
+        const string text = "class X {\n"
+                            + "  /* a block comment\n     over two lines */ ulong a = Time.GetTicksMsec();\n"      // line 3
+                            + "  string s = @\"verbatim\nstring\"; ulong b = Time.GetTicksMsec(); // capture-audit: log line\n" // 5
+                            + "  // capture-audit: the profiler's own timer\n"
+                            + "  long c = System.Diagnostics.Stopwatch.GetTimestamp();\n"                         // 7: excused above
+                            + "  long d = System.Diagnostics.Stopwatch.GetTimestamp();\n"                         // 8
+                            + "  ulong e = Time.GetTicksMsec(); // capture-audit:\n"                              // 9: no reason
+                            + "  double f = Random.Shared.NextDouble(); // capture-audit: default, replaced by the host\n"
+                            + "}\n";
+        Assert.Equal(new[] { 3, 8, 9 }, UnannotatedLines(text, WallClock, fileAnnotationCounts: true));
+        Assert.Empty(UnannotatedLines(text, UnseededRandom, fileAnnotationCounts: false));
+        Assert.Equal(text.Split('\n').Length, StripCode(text).Split('\n').Length);
+        // A file-level note covers wall clock, never randomness.
+        string profiler = "// capture-audit-file: a profiler; its numbers never reach a frame\n" + text;
+        Assert.Empty(UnannotatedLines(profiler, WallClock, fileAnnotationCounts: true));
+        Assert.Equal(new[] { 11 }, UnannotatedLines(profiler.Replace("// capture-audit: default, replaced by the host", ""),
+            UnseededRandom, fileAnnotationCounts: false));
+    }
+
     // ---------------------------------------------------------------------------------------------
     //  The render child's playhead guard, at NetGame's registration sites
     // ---------------------------------------------------------------------------------------------
@@ -242,8 +389,7 @@ public sealed class CaptureDeterminismAuditTests
     [Fact]
     public void Every_Playhead_Command_Registration_Runs_The_Guard_Under_Its_Own_Name()
     {
-        if (!HaveSources)
-            return;
+        RequireSources();
         string src = NetGameSources();
 
         // Literal registrations: a guarded name must call the guard with that same name; any demo_/play name must be

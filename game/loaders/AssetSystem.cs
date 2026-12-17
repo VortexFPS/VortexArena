@@ -1756,12 +1756,12 @@ public sealed class AssetSystem
         System.Threading.SemaphoreSlim gate =
             _compressGate ??= new System.Threading.SemaphoreSlim(BudgetWidth, BudgetWidth);
         gate.Wait();
-        long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
+        long t0 = System.Diagnostics.Stopwatch.GetTimestamp(); // capture-audit: texture-encode timing for the load report
         try { MaybeCompressCore(vpath, image, cacheRoot); }
         finally
         {
-            long t1 = System.Diagnostics.Stopwatch.GetTimestamp();
-            long micros = (t1 - t0) * 1_000_000L / System.Diagnostics.Stopwatch.Frequency;
+            long t1 = System.Diagnostics.Stopwatch.GetTimestamp(); // capture-audit: texture-encode timing for the load report
+            long micros = (t1 - t0) * 1_000_000L / System.Diagnostics.Stopwatch.Frequency; // capture-audit: texture-encode timing for the load report
             System.Threading.Interlocked.Add(ref _compressMicros, micros);
             if (VortexArena.Common.Diagnostics.Prof.IsMainThread)
                 System.Threading.Interlocked.Add(ref _compressMicrosMain, micros);
@@ -1801,7 +1801,7 @@ public sealed class AssetSystem
         long first, last;
         lock (_compressWallGate) { first = _compressWallFirst; last = _compressWallLast; }
         double wallMs = first == 0 ? 0.0
-            : (last - first) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+            : (last - first) * 1000.0 / System.Diagnostics.Stopwatch.Frequency; // capture-audit: texture-encode timing for the load report
         string what = TextureCompression >= 2 ? "BC7/BPTC, high quality" : "S3TC/DXT, fast";
         string cache = _ddsSaved > 0
             ? $"; cached {_ddsSaved} to {Formats.Vfs.VirtualFileSystem.DdsCacheDir}/ - next launch skips this"

@@ -105,7 +105,7 @@ public partial class HudConfigEditor : Control
     private bool _wasConfiguring;
     private float _menuAlphaPrev;
 
-    private float Time => Godot.Time.GetTicksMsec() / 1000f;
+    private float Time => Godot.Time.GetTicksMsec() / 1000f; // capture-audit: the HUD editor (never open in a replay or a capture)
 
     public HudConfigEditor(Hud hud)
     {

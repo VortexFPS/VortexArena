@@ -1,3 +1,4 @@
+// capture-audit-file: the frame profiler: its timings are what it measures, and its graph is off in a render child
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;

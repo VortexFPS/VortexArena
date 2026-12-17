@@ -1427,6 +1427,15 @@ public sealed class DemoPlayback : IReplayEntitySource, IReplayStateSource, IRep
     public static int RemapId(int recordedId)
         => recordedId < DemoFormat.LiveEntityIdBase ? recordedId + DemoFormat.ReplayPlayerIdOffset : recordedId;
 
+    /// <summary>[T75] The inverse of <see cref="RemapId"/> for a recorded player: the recorded id a replay entity
+    /// id stands for, or 0 when it is not a remapped recorded player (the camera-path editor names the followed
+    /// player by the id a script stores).</summary>
+    public static int RecordedPlayerId(int replayId)
+        => replayId >= DemoFormat.ReplayPlayerIdOffset && replayId < DemoFormat.ReplayPlayerIdOffset + DemoFormat.ReplayPlayerIdOffset
+           && replayId - DemoFormat.ReplayPlayerIdOffset < DemoFormat.LiveEntityIdBase
+            ? replayId - DemoFormat.ReplayPlayerIdOffset
+            : 0;
+
     public void Dispose()
     {
         lock (_sync)

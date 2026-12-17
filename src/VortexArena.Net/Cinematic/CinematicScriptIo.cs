@@ -498,6 +498,8 @@ public static class CinematicScriptIo
             }
             if (source.Validate(s) is { } problem)
                 errors.Add($"{where}: {problem}");
+            else if (source.Advise(s, sources) is { } advice)
+                warnings.Add($"{where}: {advice}");
         }
     }
 

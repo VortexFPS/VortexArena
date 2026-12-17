@@ -179,5 +179,18 @@ internal static class CinematicTestKit
         public bool Previewing => Preview;
         public void SetPreview(bool on) => Preview = on;
         public ShotSourceRegistry Sources { get; set; } = ShotSourceRegistry.Default;
+
+        /// <summary>[T75] The followed player (recorded id) and who is in view, for the picker and director defaults.</summary>
+        public int Followed;
+        public readonly HashSet<int> Absent = new();
+        public int FollowedSubject => Followed;
+
+        public IReadOnlyList<CampathPlayer> ListPlayers()
+        {
+            var list = new List<CampathPlayer>();
+            foreach ((int id, string name) in Players)
+                list.Add(new CampathPlayer(id, name, id * 17, !Absent.Contains(id)));
+            return list;
+        }
     }
 }

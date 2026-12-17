@@ -5,8 +5,9 @@
 // Design notes:
 //   * Clocks: the legacy override already evaluates directors at the timeline's demo time, so the director needs no
 //     clock map, and entity ids are the recording's entity numbers (no remap). The legacy sampler holds one instant
-//     (a DarkPlaces playback is not time-addressable), so chase smoothing and blends that look back see "now"; a
-//     legacy script plays, but video capture of .dem playback does not exist (capture is native .xgd only).
+//     (a DarkPlaces playback is not time-addressable), so chase smoothing and blends that look back see "now", and
+//     "action" shots use the interactive action camera stepped at the playhead (LiveActionShots). A .dem capture
+//     (LegacyGame.Capture.cs) drives the same director frame by frame from a seek, so it repeats.
 //   * The commands are queued like the other playback controls (QueueDemoControl) and are refused from the
 //     recording's own text: a crafted .dem must not be able to stuff `campath_save` or `campath_play`.
 using System;
@@ -33,6 +34,10 @@ public sealed partial class LegacyGame
     {
         var director = new ScriptedDirector(() => _campath.Script);
         director.UseDirectorsOf(camera.Core);
+        // [T75] "action" shots: the interactive action camera stepped at the playhead (the legacy sampler answers only
+        // "now", so the time-pure one has no opinion), with the same cl_actioncam_* tunables as camera_director action.
+        director.Environment = director.Environment.WithLiveActions(camera.ScriptActions)
+            .WithActionCamSettings(() => _actionCamSettings.Get(ReadActionCamCvar));
         camera.Core.Register(director);
     }
 
@@ -146,5 +151,22 @@ public sealed partial class LegacyGame
         }
 
         public ShotSourceRegistry Sources => ShotSourceRegistry.Default;
+
+        /// <summary>[T75] The scoreboard's players (entity numbers 1..maxclients, DarkPlaces colours), each marked
+        /// present when the legacy sampler can place them now.</summary>
+        public IReadOnlyList<CampathPlayer> ListPlayers()
+        {
+            if (_g._session is not { } s)
+                return Array.Empty<CampathPlayer>();
+            CsqcClientState st = s.State;
+            var roster = new List<(int, string, int)>();
+            int max = Math.Min(st.MaxClients, st.Scores.Length);
+            for (int i = 0; i < max; i++)
+                if (!string.IsNullOrEmpty(st.Scores[i].Name))
+                    roster.Add((i + 1, st.Scores[i].Name, st.Scores[i].Colors));
+            return CampathPicker.FromRoster(roster, _g._demoCamera?.Sampler, static id => id);
+        }
+
+        public int FollowedSubject => _g._demoCamera?.Core.FollowedId ?? 0;
     }
 }

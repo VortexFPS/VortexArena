@@ -201,5 +201,18 @@ public sealed partial class NetGame : Node3D
         }
 
         public ShotSourceRegistry Sources => ShotSourceRegistry.Default;
+
+        /// <summary>[T75] The roster, each marked present when the replay's sampler has them now.</summary>
+        public IReadOnlyList<CampathPlayer> ListPlayers()
+        {
+            if (_g._demoPlayback is not { } pb)
+                return Array.Empty<CampathPlayer>();
+            var roster = new List<(int, string, int)>();
+            foreach (DemoRosterEntry e in pb.Header.Roster)
+                roster.Add((e.NetId, e.Name, e.Colormap));
+            return CampathPicker.FromRoster(roster, _g._cameraHost?.Sampler, DemoPlayback.RemapId);
+        }
+
+        public int FollowedSubject => _g._cameraHost is { } host ? DemoPlayback.RecordedPlayerId(host.Core.FollowedId) : 0;
     }
 }

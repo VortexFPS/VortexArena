@@ -57,6 +57,14 @@ public interface ICampathHost
 
     /// <summary>The shot sources this host knows (for validation and <c>campath_shot add</c>).</summary>
     ShotSourceRegistry Sources { get; }
+
+    /// <summary>[T75] The demo's players for the editor's picker and <c>campath_players</c>: recorded ids, names,
+    /// colours, and whether the sampler has them at the screen time. Empty when the host cannot tell.</summary>
+    IReadOnlyList<CampathPlayer> ListPlayers() => Array.Empty<CampathPlayer>();
+
+    /// <summary>[T75] The recorded id of the player the camera follows now (0 = nobody): the subject a
+    /// <c>campath_shot add director</c> with no player gets.</summary>
+    int FollowedSubject => 0;
 }
 
 /// <summary>
@@ -271,12 +279,14 @@ public static class CampathCommands
         ("campath_list", "campath_list — list the camera-path scripts in demos/scripts/"),
         ("campath_info", "campath_info [shot] — the script's shots, or one shot's keyframes"),
         ("campath_key", "campath_key add [t x y z pitch yaw [roll] [fov]] | insert <key> | delete <key> | move <key> <time> | set <key> [here|pos x y z|ang p y [r]|fov f|ease e|lookat who|none|time t]… — edit keyframes (key = n in the current shot, or shot.n)"),
-        ("campath_shot", "campath_shot add <cinematic|static|follow <who> [chase|firstperson]|action <who>|director [name] [who]> [from t] [to t] | delete <n> | cut [n] | blend <seconds> [n] | toggle [n] | range <n> <from> <to> | set <n> <subject|view|fov|distance|height|smoothing|director> <value> | select <n|auto> — edit shots"),
+        ("campath_shot", "campath_shot add <cinematic|static|follow <who> [chase|firstperson]|action <who>|director [name] [who]> [from t] [to t] | delete <n> | cut [n] | blend <seconds> [n] | toggle [n] | range <n> <from> <to> | set <n> <subject|view|fov|distance|height|smoothing|director|lookat> <value> | select <n|auto> — edit shots"),
         ("campath_play", "campath_play [start|<time>] — preview the script (from its start, or a time); campath_stop ends the preview"),
         ("campath_stop", "campath_stop — stop previewing: back to the camera chosen before campath_play"),
         ("campath_record", "campath_record [hz] | stop [posTolerance] [angleTolerance] | cancel — record the camera while you fly, then bake it into keyframes"),
         ("campath_goto", "campath_goto <key>|shot <n> — pause, seek to a keyframe (or shot start) and put the camera at its pose"),
         ("campath_select", "campath_select <key>|next|prev|none — select a keyframe (then 'sel' names it: campath_key delete sel)"),
+        ("campath_players", "campath_players — the demo's players (recorded id, name; * = in view at the playhead), for follow/action shots and look-at"),
+        ("campath_rename", "campath_rename <name> <newname> — rename a camera-path script file in demos/scripts/ (never over another file)"),
         ("campath_undo", "campath_undo — undo the last camera-path edit"),
         ("campath_redo", "campath_redo — redo the last undone camera-path edit"),
     };
@@ -379,6 +389,8 @@ public static class CampathCommands
             case "campath_record": Record(a, host, session, print); break;
             case "campath_goto": Goto(a, host, session, print); break;
             case "campath_select": Select(a, host, session, print); break;
+            case "campath_players": Players(host, print); break;
+            case "campath_rename": Rename(a, host, session, print); break;
             case "campath_undo":
                 print(session.History.Undo(session) is { } undone ? $"campath: undid '{undone}'" : "campath: nothing to undo");
                 break;
@@ -643,6 +655,103 @@ public static class CampathCommands
         session.Dirty = false;
         session.History.MarkAllDirty(); // every other state in the history now differs from the file
         print($"campath: saved {path} ({script.Shots.Count} shot(s), {Span(script)})");
+        foreach (string w in warnings)
+            print($"  warning: {w}");
+    }
+
+    // =====================================================================================
+    //  [T75] Players and file management (the editor's picker and Save As / Load dialogs use these too)
+    // =====================================================================================
+
+    private static void Players(ICampathHost host, Action<string> print)
+    {
+        IReadOnlyList<CampathPlayer> players = host.ListPlayers();
+        if (players.Count == 0)
+        {
+            print("campath_players: no players known for this demo");
+            return;
+        }
+        int followed = host.FollowedSubject;
+        foreach (CampathPickerRow row in CampathPicker.Rows(players, followed))
+            print($"  {(row.Present ? "*" : " ")}{(row.Current ? ">" : " ")} {row.Label}");
+        if (players.Count > CampathPicker.MaxRows)
+            print($"  …and {players.Count - CampathPicker.MaxRows} more (name them by id)");
+        print($"{players.Count} player(s); * = in view at the playhead{(followed > 0 ? ", > = followed" : "")}");
+    }
+
+    /// <summary>
+    /// [T75] <c>campath_rename &lt;name&gt; &lt;newname&gt;</c>: a script file under the scripts folder gets a new name (the
+    /// script's own <c>name</c> inside follows). Never over an existing file — the Save As dialog asks before an
+    /// overwrite; a rename has no such step, so it refuses. The session follows a rename of the file it has loaded.
+    /// </summary>
+    private static void Rename(Args a, ICampathHost host, CampathSession session, Action<string> print)
+    {
+        if (a.Count < 3)
+        {
+            print("usage: campath_rename <name> <newname>");
+            return;
+        }
+        if (!TryResolvePath(host.ScriptsDirectory, a[1], out string from, out string? error)
+            || !TryResolvePath(host.ScriptsDirectory, a[2], out string to, out error))
+        {
+            print($"campath_rename: {error}");
+            return;
+        }
+        if (!File.Exists(from))
+        {
+            print($"campath_rename: no script {from}");
+            return;
+        }
+        if (string.Equals(from, to, StringComparison.Ordinal))
+        {
+            print("campath_rename: that is its name already");
+            return;
+        }
+        bool caseOnly = string.Equals(from, to, StringComparison.OrdinalIgnoreCase);
+        if (File.Exists(to) && !caseOnly)
+        {
+            print($"campath_rename: {to} exists; pick another name (or delete that file first)");
+            return;
+        }
+        string newName = System.IO.Path.GetFileNameWithoutExtension(to);
+        CinematicLoadResult r = CinematicScriptIo.ReadFile(from, host.Sources);
+        try
+        {
+            if (r.Ok)
+            {
+                // Rewrite under the new name (atomic), then drop the old file: the name inside matches the file.
+                r.Script!.Name = newName.Length > CinematicScriptIo.MaxStringLength ? newName[..CinematicScriptIo.MaxStringLength] : newName;
+                if (caseOnly)
+                {
+                    // A case-only rename on a case-insensitive file system: through a temporary name.
+                    string temp = from + ".renaming";
+                    File.Move(from, temp);
+                    from = temp;
+                }
+                if (CinematicScriptIo.WriteFile(r.Script, to) is { } failure)
+                {
+                    print($"campath_rename: could not write {to}: {failure}");
+                    return;
+                }
+                File.Delete(from);
+            }
+            else
+                File.Move(from, to); // unreadable: moved as it is (its errors are campath_load's to report)
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            print($"campath_rename: {ex.Message}");
+            return;
+        }
+        string resolvedFrom = caseOnly ? from[..^".renaming".Length] : from;
+        if (session.Path is { } loaded && string.Equals(System.IO.Path.GetFullPath(loaded), resolvedFrom, StringComparison.Ordinal))
+        {
+            session.Path = to;
+            if (session.Script is { } open)
+                open.Name = newName;
+            session.Touch();
+        }
+        print($"campath: renamed to {to}");
     }
 
     private static void List(ICampathHost host, Action<string> print)
@@ -1100,10 +1209,18 @@ public static class CampathCommands
             print($"campath_key: shot {si} already has a key at {ReplayCommandParsing.FormatTime(edited.Time)}");
             return;
         }
-        shot.Keys[ki] = edited;
+        // [T75] Into the key object itself, not a replacement: the selection (and a drag in progress) hold the key by
+        // reference, and `campath_key set sel …` (the editor's Set here and look-at) must leave it selected.
+        PoseKey key = shot.Keys[ki];
+        key.Time = edited.Time;
+        key.Position = edited.Position;
+        key.Angles = edited.Angles;
+        key.Fov = edited.Fov;
+        key.Ease = edited.Ease;
+        key.LookAtId = edited.LookAtId;
         shot.SortKeys();
         session.Dirty = true;
-        print($"campath: key {si}.{shot.Keys.IndexOf(edited)} {KeyLine(host, edited)}");
+        print($"campath: key {si}.{shot.Keys.IndexOf(key)} {KeyLine(host, key)}");
     }
 
     private static bool SetHere(PoseKey k, ICampathHost host, Action<string> print)
@@ -1326,6 +1443,21 @@ public static class CampathCommands
                     }
                     shot.SubjectId = id;
                 }
+                else if (host.Sources.TryGet(DirectorShotSource.EffectiveDirector(shot), out IShotSource ds) && ds is IDirectorShotSource
+                         && ds.Validate(shot) is not null)
+                {
+                    // [T75] The action camera (the default director) watches somebody: no player named = the one the
+                    // camera follows now; with nobody followed, refuse rather than add a shot that shows nothing.
+                    int followed = host.FollowedSubject;
+                    if (followed <= 0)
+                    {
+                        print($"campath_shot: the '{DirectorShotSource.EffectiveDirector(shot)}' director needs a player: "
+                              + $"campath_shot add director {DirectorShotSource.EffectiveDirector(shot)} <who> (campath_players lists them)");
+                        return;
+                    }
+                    shot.SubjectId = followed;
+                    print($"campath_shot: no player named; watching {host.DescribeSubject(followed)} (the followed player)");
+                }
                 break;
             }
             default:
@@ -1430,12 +1562,28 @@ public static class CampathCommands
                 if (!ShotSourceRegistry.IsValidName(value.ToLowerInvariant())) { print("campath_shot: bad director name"); return; }
                 shot.Director = value.ToLowerInvariant();
                 break;
+            case "lookat":
+            {
+                // [T75] The whole shot's look-at: every key of a cinematic or static shot aims at the player (or none).
+                if (!CampathPicker.HasKeys(shot)) { print("campath_shot: lookat is for cinematic and static shots (a follow, action or director shot has a subject)"); return; }
+                int lookAt = 0;
+                if (!value.Equals("none", StringComparison.OrdinalIgnoreCase) && !host.TryResolveSubject(value, out lookAt, out string? lookErr))
+                {
+                    print($"campath_shot: {lookErr}");
+                    return;
+                }
+                foreach (PoseKey k in shot.Keys)
+                    k.LookAtId = lookAt;
+                break;
+            }
             default:
                 print($"campath_shot: unknown field '{CinematicScriptIo.Printable(field)}'");
                 return;
         }
         session.Dirty = true;
         print($"campath: shot {n} {ShotLine(host, shot)}");
+        if (host.Sources.TryGet(shot.Source, out IShotSource src) && src.Advise(shot, host.Sources) is { } advice)
+            print($"  warning: {advice}");
     }
 
     // =====================================================================================

@@ -197,6 +197,11 @@ public sealed class LegacyCameraOverride
     /// <c>cl_actioncam_*</c> cvars.</summary>
     public ActionCamDirector ActionCam { get; }
 
+    /// <summary>[T75] The interactive action cameras a camera-path script's "action" shots use over this playback
+    /// (the sampler holds one instant, so the time-pure variant cannot answer; see ActionShotSource.cs). Reset with
+    /// the world, like <see cref="ActionCam"/>.</summary>
+    public VortexArena.Net.Cinematic.LiveActionShots ScriptActions { get; } = new();
+
     // The collision world the action camera's memo (flooded rooms) was built against.
     private object? _actionCamWorld;
 
@@ -230,6 +235,7 @@ public sealed class LegacyCameraOverride
         {
             _actionCamWorld = world;
             ActionCam.InvalidateWorld();
+            ScriptActions.Reset();
         }
         CameraContext ctx = new(time, dt, Sampler, World, Core.FollowedId, input);
         ViewPose? pose = Core.HostFrame(director, ctx, _driving, () => programView, releaseWhenIdle: true, SwitchBlendSeconds);

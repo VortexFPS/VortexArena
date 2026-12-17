@@ -193,17 +193,41 @@ public sealed class CinematicEnvironment
     /// as for the interactive director, so preview and capture agree). Null = <see cref="Camera.ActionCamSettings.Default"/>.</summary>
     public Func<ActionCamSettings>? ActionCamSettings { get; init; }
 
+    /// <summary>[T75] The interactive action camera a "now"-only host (legacy <c>.dem</c> playback) answers "action"
+    /// shots with, since the time-pure one needs a time-addressable sampler (<see cref="LiveActionShots"/>). Null =
+    /// none: over a "now" sampler an action shot then has no opinion and the script holds the shot before it.
+    /// Native hosts leave it null — their sampler is time-addressable and the time-pure answer is the one that
+    /// matches a capture.</summary>
+    public LiveActionShots? LiveActions { get; init; }
+
+    // Every With* lists every member: an environment is immutable once built (init-only), and a member left out of
+    // one of these would silently drop it for the frames that environment is used for.
+
     public CinematicEnvironment With(IWorldQuery? world) => new()
     {
         Sources = Sources, World = world, MapId = MapId, Directors = Directors, TickSeconds = TickSeconds,
-        EyeHeight = EyeHeight, ActionCamSettings = ActionCamSettings,
+        EyeHeight = EyeHeight, ActionCamSettings = ActionCamSettings, LiveActions = LiveActions,
     };
 
     /// <summary>[T79] This environment with <paramref name="settings"/> as the action camera's tunables.</summary>
     public CinematicEnvironment WithActionCamSettings(Func<ActionCamSettings>? settings) => new()
     {
         Sources = Sources, World = World, MapId = MapId, Directors = Directors, TickSeconds = TickSeconds,
-        EyeHeight = EyeHeight, ActionCamSettings = settings,
+        EyeHeight = EyeHeight, ActionCamSettings = settings, LiveActions = LiveActions,
+    };
+
+    /// <summary>[T75] This environment with <paramref name="directors"/> as the time-pure directors a Director shot may use.</summary>
+    public CinematicEnvironment WithDirectors(Func<string, ICameraDirector?>? directors) => new()
+    {
+        Sources = Sources, World = World, MapId = MapId, Directors = directors, TickSeconds = TickSeconds,
+        EyeHeight = EyeHeight, ActionCamSettings = ActionCamSettings, LiveActions = LiveActions,
+    };
+
+    /// <summary>[T75] This environment with <paramref name="live"/> as the interactive action fallback.</summary>
+    public CinematicEnvironment WithLiveActions(LiveActionShots? live) => new()
+    {
+        Sources = Sources, World = World, MapId = MapId, Directors = Directors, TickSeconds = TickSeconds,
+        EyeHeight = EyeHeight, ActionCamSettings = ActionCamSettings, LiveActions = live,
     };
 }
 

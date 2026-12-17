@@ -289,12 +289,22 @@ public partial class Main : Node
         RegisterShutdownSignals();
     }
 
-    // Kept alive for the process lifetime — a collected PosixSignalRegistration removes its handler.
+    // Keep registrations with the scene. A process can still receive SIGTERM
+    // while the renderer drains, after the native Main node has been freed.
     private PosixSignalRegistration? _sigTerm, _sigInt;
     private int _shuttingDown; // 0/1 latch so a repeated signal (impatient Ctrl+C) doesn't re-enter the quit
 
+    public override void _ExitTree()
+    {
+        System.Threading.Interlocked.Exchange(ref _shuttingDown, 1);
+        _sigTerm?.Dispose();
+        _sigInt?.Dispose();
+        _sigTerm = _sigInt = null;
+    }
+
     private void RegisterShutdownSignals()
     {
+        System.Threading.Interlocked.Exchange(ref _shuttingDown, 0);
         void Handle(PosixSignalContext ctx)
         {
             // ESCALATION PATH: only the FIRST signal is cancelled+handled gracefully. A second one is left
@@ -305,7 +315,7 @@ public partial class Main : Node
             // until TimeoutStopSec expired, and Ctrl+C forever, leaving only kill -9.
             if (System.Threading.Interlocked.Exchange(ref _shuttingDown, 1) != 0)
             {
-                GD.Print($"[Main] received {ctx.Signal} again; letting the runtime terminate.");
+                // The engine may already be tearing down its logging singleton.
                 return; // ctx.Cancel stays false → the OS default action runs
             }
             ctx.Cancel = true; // first signal: quit gracefully below

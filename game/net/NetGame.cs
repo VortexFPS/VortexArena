@@ -14645,6 +14645,7 @@ public sealed partial class NetGame : Node3D
         }
         else
             _tapLatch.Skip(); // a press the menu/console owned is not a tap when play resumes
+        buttons |= TakeCameraFollowPulse(); // [T79] camera_follow while observing live (NetGame.Camera)
 
         // While FOLLOWING a player (spectatee_status > 0), the server keeps us MOVETYPE_NONE and glues us to the
         // spectatee — so suppress local movement (don't predict our own walk, which would fight the follow-cam),

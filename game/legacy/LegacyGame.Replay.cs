@@ -95,7 +95,17 @@ public sealed partial class LegacyGame
         if (_cvars is { } cvars && !cvars.Has(CameraDirectorCvar))
             cvars.Register(CameraDirectorCvar, "", VortexArena.Common.Services.CvarFlags.None,
                 "camera director that replaces the recording's view (empty: the recording's own; see camera_director list)");
-        // [T79] The action camera reads the same cl_actioncam_* cvars as the native client.
+        // [T79] The action camera reads the same cl_actioncam_* cvars as the native client. They are registered here
+        // too: a run that goes straight to a legacy .dem never builds a native session, which is what registers them
+        // otherwise. In the player's store (saved, as natively) and in this session's console, seeded with the
+        // player's value, so `cl_actioncam_distance 400` typed in either is found and completes with Tab.
+        if (PlayerCvars is { } player)
+            VortexArena.Game.Net.NetGame.RegisterActionCamCvars(player);
+        if (_cvars is { } session)
+            foreach (ActionCamSettings.CvarInfo cvar in ActionCamSettings.Cvars)
+                if (!session.Has(cvar.Name))
+                    session.Register(cvar.Name, PlayerCvars is { } p && p.Has(cvar.Name) ? p.GetString(cvar.Name) ?? cvar.DefaultValue : cvar.DefaultValue,
+                        VortexArena.Common.Services.CvarFlags.None, cvar.Help);
         _demoCamera.ActionCam.Settings = () => _actionCamSettings.Get(ReadActionCamCvar);
         _presentation!.CameraOverride = EvaluateDemoCamera;
         _demoTimeline.Start();

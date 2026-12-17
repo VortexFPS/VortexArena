@@ -161,12 +161,47 @@ public sealed partial class NetGame : Node3D
         return chosen;
     }
 
-    /// <summary>[T79] <c>camera_follow</c>: pick or cycle the replay's follow target; live, explain who decides.</summary>
+    // [T79] A spectate press camera_follow queued for the next input command (live; see TakeCameraFollowPulse).
+    private VortexArena.Net.InputButtons _cameraFollowPulse;
+
+    /// <summary>
+    /// [T79] The button <c>camera_follow</c> queued, for exactly one input command (SampleInput ORs it in; the next
+    /// command, without it, is the release the server's edge detector needs). Live, the SERVER decides who an
+    /// observer follows (QC ObserverOrSpectatorThink: +attack = SpectateNext, +attack2 = free flight), so cycling the
+    /// target is that press, not a client-side pick. Dropped unless the local client is observing or spectating:
+    /// for a player in the match +attack is a shot.
+    /// </summary>
+    private VortexArena.Net.InputButtons TakeCameraFollowPulse()
+    {
+        VortexArena.Net.InputButtons pulse = _cameraFollowPulse;
+        _cameraFollowPulse = VortexArena.Net.InputButtons.None;
+        return _client is { SpectateeStatus: not 0 } ? pulse : VortexArena.Net.InputButtons.None;
+    }
+
+    /// <summary>[T79] <c>camera_follow</c> live (a server or a relay): the server's own spectate controls.</summary>
+    private string LiveCameraFollow(string arg)
+    {
+        if (_client is not { SpectateeStatus: not 0 })
+            return "camera_follow: you are playing — spectate first (the follow and action cameras watch the player you spectate)";
+        if (arg.Length == 0 || arg.Equals("next", StringComparison.OrdinalIgnoreCase))
+        {
+            _cameraFollowPulse = VortexArena.Net.InputButtons.Attack;
+            return "camera_follow: asked the server for the next player";
+        }
+        if (arg.Equals("none", StringComparison.OrdinalIgnoreCase) || arg == "0")
+        {
+            _cameraFollowPulse = VortexArena.Net.InputButtons.Attack2;
+            return "camera_follow: back to free flight";
+        }
+        return "camera_follow: live, the server cycles forward only — camera_follow next (or +attack), or none for "
+               + "free flight; prev and a player number work in a replay";
+    }
+
+    /// <summary>[T79] <c>camera_follow</c>: pick or cycle the replay's follow target; live, ask the server to cycle.</summary>
     private string CameraFollowCommand(CameraDirectorHost host, string arg)
     {
         if (_spectatorCam is null)
-            return "camera_follow: live, the server picks who you follow — +attack for the next player, +attack2 to fly free"
-                   + $" (following {host.Core.FollowedId})";
+            return LiveCameraFollow(arg);
         if (arg.Equals("none", StringComparison.OrdinalIgnoreCase) || arg == "0")
         {
             host.SetFollowTarget(0);
@@ -193,6 +228,18 @@ public sealed partial class NetGame : Node3D
             target = CameraDirectorCore.NextFollowId(ids, host.Core.FollowedId);
         host.SetFollowTarget(target);
         return target == 0 ? "camera_follow: nobody" : $"camera_follow: player {target}";
+    }
+
+    /// <summary>
+    /// [T79] Register every <c>cl_actioncam_*</c> cvar in <paramref name="store"/> (saved, with its help text, so Tab
+    /// completion and <c>search</c> know it) unless it is there already. Shared by the native session and the legacy
+    /// .dem host (LegacyGame.Replay), which may run without a native session ever having registered them.
+    /// </summary>
+    internal static void RegisterActionCamCvars(VortexArena.Engine.Simulation.CvarService store)
+    {
+        foreach (ActionCamSettings.CvarInfo cvar in ActionCamSettings.Cvars)
+            if (!store.Has(cvar.Name))
+                store.Register(cvar.Name, cvar.DefaultValue, CvarFlags.Save, cvar.Help);
     }
 
     /// <summary>[T79] A cl_actioncam_* value, or null when unset (the default applies).</summary>
@@ -268,9 +315,7 @@ public sealed partial class NetGame : Node3D
         {
             cs.Register("cl_camera_director", "", CvarFlags.None, help);
             cs.Register("cl_camera_follow_grace", graceDefault, CvarFlags.None, graceHelp);
-            foreach (ActionCamSettings.CvarInfo cvar in ActionCamSettings.Cvars) // [T79]
-                if (!cs.Has(cvar.Name))
-                    cs.Register(cvar.Name, cvar.DefaultValue, CvarFlags.Save, cvar.Help);
+            RegisterActionCamCvars(cs); // [T79]
         }
         else
         {
@@ -327,7 +372,8 @@ public sealed partial class NetGame : Node3D
         }, "camera_director [name|list|none] — show, list or pick the camera director (sets cl_camera_director)");
 
         // [T79] Cycle the subject of the follow and action cameras from the console or a bind (F does the same in a
-        // replay). Live, the SERVER picks who an observer follows (QC SpectateNext on +attack): this only says so.
+        // replay). Live, the SERVER picks who an observer follows (QC SpectateNext on +attack): `next` sends that
+        // press for one input command, `none` the +attack2 that drops to free flight.
         interp.RegisterCommand("camera_follow", args =>
         {
             if (!IsInstanceValid(this) || !IsInsideTree() || _cameraHost is not { } host)
@@ -336,6 +382,6 @@ public sealed partial class NetGame : Node3D
                 return;
             }
             GD.Print(CameraFollowCommand(host, args.Count > 1 ? args[1].Trim() : "next"));
-        }, "camera_follow [next|prev|<id>|none] — the player the follow and action cameras watch (replay; live, +attack cycles)");
+        }, "camera_follow [next|prev|<id>|none] — the player the follow and action cameras watch (live: next and none only)");
     }
 }

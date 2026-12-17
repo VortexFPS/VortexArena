@@ -27,6 +27,22 @@ public sealed partial class ClientNet
     /// <summary>The server's explanation that came with <see cref="RedirectAddress"/>.</summary>
     public string RedirectReason { get; private set; } = "";
 
+    /// <summary>[T80 F2] The server said, in its accept, that it serves a replay (a demo replay host or a relay). It
+    /// opens the discontinuity-marker gate for a REMOTE viewer, whose process does not host the replay itself
+    /// (<see cref="VortexArena.Net.Replay.ReplayDiscontinuityPolicy.ViewerAcceptsMarkers"/>).</summary>
+    public bool ServerAnnouncedReplay { get; private set; }
+
+    /// <summary>[T80 F2] Read the accept's replay flag: a byte after the warpzone key (bit 0 = replay). Absent on a
+    /// live-play server, which writes nothing after the key.</summary>
+    private void ReadAcceptReplayTail(ref BitReader r)
+    {
+        ServerAnnouncedReplay = false;
+        if (r.Remaining <= 0)
+            return;
+        int flags = r.ReadByte();
+        ServerAnnouncedReplay = !r.BadRead && (flags & 1) != 0;
+    }
+
     /// <summary>The proof for the auth tail: empty unless the server asked AND we have a password. Sending an
     /// empty proof to a server that asked is how the server learns "no password set" and can say so.</summary>
     private byte[] PasswordProofFor(HandshakeWire.ChallengeFlags flags, ReadOnlySpan<byte> challenge)

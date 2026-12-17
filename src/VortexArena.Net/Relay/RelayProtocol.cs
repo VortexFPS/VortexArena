@@ -8,10 +8,9 @@ namespace VortexArena.Net.Relay;
 /// opens OUTWARD to a separate headless relay process and pushes its omniscient feed down. Spectators never
 /// talk this protocol; they connect to the relay with the ordinary native client protocol.
 ///
-/// <para>This file is the groundwork part (F1): versioning, message ids, the mutual-authentication handshake,
-/// the delay and chat settings, and their codecs. The streaming frames themselves (F2) have reserved ids and
-/// no codec yet, because their payload is the demo frame encoding and that has to be split out of
-/// <c>DemoFormat.Writer</c>'s seek-and-patch file logic first.</para>
+/// <para>F1 built versioning, message ids, the mutual-authentication handshake, the delay and chat settings and their
+/// codecs. F2 adds the feed (<see cref="RelayFeed"/>: frames, the stream header, markers, roster, acks), whose
+/// payload is the demo frame encoding split out of <c>DemoFormat.Writer</c>'s seek-and-patch file logic.</para>
 ///
 /// <para>Every message is one datagram on the uplink's reliable channel: <c>u8 RelayMessageId</c>, then the
 /// body. Integers are little-endian (<see cref="BitWriter"/>).</para>
@@ -71,16 +70,28 @@ public enum RelayMessageId : byte
     /// <summary>The delay and the chat policy the relay must apply.</summary>
     StreamConfig = 6,
 
-    // ---- the feed (F2: reserved, no codec yet) ----
-    /// <summary>Reserved: one entity frame (a keyframe or a delta), the demo frame encoding.</summary>
+    /// <summary>[T80 F2] Relay → server: cumulative feed bytes received (<see cref="RelayAck"/>), the uplink's
+    /// back-pressure signal. The server keeps at most a window of unacknowledged bytes in flight.</summary>
+    Ack = 7,
+
+    // ---- the feed (F2, server → relay) ----
+    /// <summary>One demo frame record of any <c>DemoFrameType</c> (keyframe, delta, event, state block, view angles),
+    /// encoded by the same <c>DemoFrameEncoder</c> a <c>.xgd</c> recording uses (<see cref="RelayFeed"/>). Broadcast
+    /// event packets ride here as <c>Event</c> frames, so a relay viewer gets exactly what a demo viewer gets.</summary>
     Frame = 16,
-    /// <summary>Reserved: one broadcast event packet, verbatim (<c>IDemoSink.RecordEventPacket</c>).</summary>
-    EventPacket = 17,
-    /// <summary>Reserved: score/match-state blocks once format v3 (T78) defines them.</summary>
-    MatchBlock = 18,
+    /// <summary>The stream's demo header (map, gametype, tick rate, roster, kind): sent once, before the first frame.
+    /// (Was reserved as "EventPacket" in F1; events ride <see cref="Frame"/>.)</summary>
+    StreamHeader = 17,
+    /// <summary>A timeline marker (kill, flag event, round edge, bookmark) at its tick.
+    /// (Was reserved as "MatchBlock" in F1; the v3 state blocks ride <see cref="Frame"/> as <c>State</c> frames.)</summary>
+    Marker = 18,
+    /// <summary>A player who joined after the stream started (roster catch-up for the relay's recording).</summary>
+    RosterEntry = 19,
 
     // ---- chat ----
-    /// <summary>Server → relay: a public chat line said on the match server.</summary>
+    /// <summary>Reserved, not sent: players' public chat rides the feed as recorded chat events (an <c>Event</c>
+    /// frame), so it reaches viewers in step with the DELAYED picture and lands in the relay's recording. A separate
+    /// live message would show a line before the frag it reacts to.</summary>
     PlayerChat = 32,
     /// <summary>Relay → server: a chat line from a relay viewer. Only valid when the stream's
     /// <see cref="RelayChatPolicy"/> allows it; the server drops it otherwise.</summary>

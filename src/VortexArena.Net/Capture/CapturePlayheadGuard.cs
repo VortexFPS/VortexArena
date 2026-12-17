@@ -25,6 +25,7 @@ public static class CapturePlayheadGuard
         "capture",
         "demo_bookmark_next",
         "demo_bookmark_prev",
+        "demo_live", // [T80] a relay viewer's jump back to the live picture (a render child is never a relay host)
     };
 
     /// <summary>True when a render child refuses <paramref name="command"/> (a registered command name).</summary>
@@ -54,9 +55,31 @@ public static class CapturePlayheadGuard
     /// </summary>
     public static void RunTimelineCommand(bool captureActive, string name, IReadOnlyList<string> argv, Func<int, string> tail,
         IReplayTimeline? timeline, ReplayTriggerSchedule triggers, Action<string> print)
+        => RunTimelineCommand(captureActive, name, argv, tail, timeline, timelineRefusal: null, hostConsole: true, triggers, print);
+
+    /// <summary>
+    /// [T65 x T80] The same, with the caller's routing: <paramref name="timeline"/> is the CALLER's timeline (the
+    /// host's replay, or on a relay the calling viewer's own DVR) and <paramref name="timelineRefusal"/> why there is
+    /// none for this caller. <c>demo_at</c>/<c>demo_at_clear</c> schedule a console line run with the host's
+    /// privilege, so they are for the host console only (<paramref name="hostConsole"/>). Order: the capture guard,
+    /// the demo_at privilege check, the refusal, then the shared runner.
+    /// </summary>
+    public static void RunTimelineCommand(bool captureActive, string name, IReadOnlyList<string> argv, Func<int, string> tail,
+        IReplayTimeline? timeline, string? timelineRefusal, bool hostConsole, ReplayTriggerSchedule triggers, Action<string> print)
     {
         if (Refuse(captureActive, name, print))
             return;
+        bool trigger = name is "demo_at" or "demo_at_clear";
+        if (trigger && !hostConsole)
+        {
+            print($"{name} is for the host console");
+            return;
+        }
+        if (timeline is null && timelineRefusal is not null && !trigger)
+        {
+            print(timelineRefusal);
+            return;
+        }
         ReplayTimelineCommands.Run(argv, tail, timeline, triggers, print);
     }
 

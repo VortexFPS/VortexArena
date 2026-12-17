@@ -524,6 +524,97 @@ public sealed class VideoCaptureDeterminismTests
         Assert.Empty(Discontinuities(pb));
     }
 
+    /// <summary>[T65 x T80] A timeline that is not the marker playback (a relay viewer's DVR), optionally refusing every
+    /// seek the way the relay's DVR cap or delay does.</summary>
+    private sealed class SeparateTimeline : IReplayTimeline
+    {
+        public double Time { get; set; } = 1.0;
+        public bool RefuseSeeks;
+        public readonly List<double> Seeks = new();
+        public double Duration => 100;
+        public float Speed => 1f;
+        public bool Paused { get; set; }
+        public bool EndReached => false;
+        public double TickSeconds => 1.0 / 72;
+        public int DiscontinuityGeneration => Seeks.Count;
+        public event Action<ReplayDiscontinuity>? Discontinuity { add { } remove { } }
+        public bool Seek(double seconds)
+        {
+            if (RefuseSeeks)
+                return false;
+            Seeks.Add(seconds);
+            Time = seconds;
+            return true;
+        }
+        public bool Step(int ticks) => false;
+        public void SetSpeed(float speed) { }
+    }
+
+    [Fact]
+    public void Bookmark_Command_On_A_Relay_Viewer_Moves_Their_Timeline_Over_The_Shared_Markers()
+    {
+        using var pb = new DemoPlayback(new MemoryStream(MarkedDemo()));
+        double nice = pb.MarkerSeconds(pb.Markers.Single(m => m.Label == "nice"));
+        var viewer = new SeparateTimeline();
+        var printed = new List<string>();
+
+        // The viewer's own timeline seeks; the marker source (the shared live playback) does not move.
+        DemoBookmarkJump.RunCommand("demo_bookmark_next", new[] { "demo_bookmark_next" }, false, viewer, null, pb, _ => 10.0,
+            printed.Add, seekRefusal: () => "unused");
+        Assert.Equal(new[] { nice - 10 }, viewer.Seeks);
+        Assert.Equal(0.0, pb.Time);
+        Assert.Empty(Discontinuities(pb));
+        Assert.StartsWith("demo at ", printed[^1]);
+
+        // A seek the relay refuses prints the relay's reason, not the native "no seekable frame" line.
+        viewer.Time = 1.0;
+        viewer.RefuseSeeks = true;
+        DemoBookmarkJump.RunCommand("demo_bookmark_next", new[] { "demo_bookmark_next" }, false, viewer, null, pb, _ => 10.0,
+            printed.Add, seekRefusal: () => "too many viewers are rewound");
+        Assert.Equal("too many viewers are rewound", printed[^1]);
+
+        // No timeline for this caller (the relay's own console): its refusal line, nothing moves.
+        DemoBookmarkJump.RunCommand("demo_bookmark_next", new[] { "demo_bookmark_next" }, false, null, "each viewer controls their own",
+            pb, _ => 10.0, printed.Add, seekRefusal: null);
+        Assert.Equal("each viewer controls their own", printed[^1]);
+
+        // The capture guard still runs first.
+        DemoBookmarkJump.RunCommand("demo_bookmark_prev", new[] { "demo_bookmark_prev" }, true, viewer, null, pb, _ => 10.0,
+            printed.Add, seekRefusal: null);
+        Assert.Equal(CapturePlayheadGuard.Refusal, printed[^1]);
+    }
+
+    [Fact]
+    public void Timeline_Command_Routing_Guards_First_Then_Host_Only_Triggers_Then_The_Callers_Refusal()
+    {
+        var viewer = new SeparateTimeline();
+        var triggers = new ReplayTriggerSchedule();
+        var printed = new List<string>();
+        void Run(string line, bool capturing, IReplayTimeline? tl, string? refusal, bool host)
+        {
+            string[] argv = line.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+            string tail(int first) => string.Join(' ', argv.Skip(first));
+            CapturePlayheadGuard.RunTimelineCommand(capturing, argv[0], argv, tail, tl, refusal, host, triggers, printed.Add);
+        }
+
+        Run("demo_seek 30", true, viewer, null, host: false);
+        Assert.Equal(CapturePlayheadGuard.Refusal, printed[^1]);
+        Assert.Empty(viewer.Seeks);
+
+        Run("demo_at 5 say hi", false, viewer, null, host: false); // a viewer may not schedule host-privileged lines
+        Assert.Equal("demo_at is for the host console", printed[^1]);
+        Assert.Equal(0, triggers.Count);
+
+        Run("demo_seek 30", false, null, "only the host controls this replay's time", host: false);
+        Assert.Equal("only the host controls this replay's time", printed[^1]);
+
+        Run("demo_seek 30", false, viewer, null, host: false); // a relay viewer's own DVR
+        Assert.Equal(new[] { 30.0 }, viewer.Seeks);
+
+        Run("demo_at 5 say hi", false, null, "ignored for triggers", host: true);
+        Assert.Equal(1, triggers.Count);
+    }
+
     [Fact]
     public void Bookmark_Command_Reads_All_And_The_Pre_Cvar_And_Maps_The_Name_To_The_Direction()
     {

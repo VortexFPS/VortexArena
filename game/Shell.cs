@@ -491,7 +491,9 @@ public partial class Shell : Node
             GD.Print("[bot-player] --bot-player: the local player will be driven by a bot brain.");
 #endif
 
-        if (!string.IsNullOrWhiteSpace(PlayDemoPath))
+        if (BootRelay)
+            StartRelay();                                   // [T80] --relay: wait for a match server, host its viewers
+        else if (!string.IsNullOrWhiteSpace(PlayDemoPath))
             StartReplay(PlayDemoPath!);                     // --playdemo <path>: demo replay (ReplayMode + free-fly)
         else if (!string.IsNullOrWhiteSpace(ConnectAddress))
             ConnectToServer(ConnectAddress!);               // --connect <addr>: join a real server

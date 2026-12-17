@@ -237,7 +237,7 @@ public sealed partial class NetGame : Node3D
     /// <summary>DS-1: true when this process was launched as a real dedicated server (<c>--dedicated</c> or the
     /// dedicated-server export). Read by <see cref="Shell"/> for the boot path.</summary>
     public static bool DedicatedRequested =>
-        Array.IndexOf(OS.GetCmdlineArgs(), "--dedicated") >= 0 || OS.HasFeature("dedicated_server");
+        Array.IndexOf(OS.GetCmdlineArgs(), "--dedicated") >= 0 || OS.HasFeature("dedicated_server") || RelayRequested; // [T80]
 
     private bool _readyComplete;                // _Ready finished — _Process can run its full body (before this, fields are half-built)
     private bool _captureMarked;                // one-shot guard: CaptureGate.MarkReady() fired at first spawn (--screenshot)
@@ -4616,6 +4616,7 @@ public sealed partial class NetGame : Node3D
         // [T62/T76] Finalize any in-flight demo recording (seek index + patched duration, so a quit mid-match
         // still leaves a playable file) — now that no worker tick can be inside DemoSink.RecordTick.
         StopDemoRecording();
+        ShutdownRelayUplink(); // [T80] Bye to the relay, also after the worker join
         if (_server is not null)
             _server.SimGate = null;
         if (_musicPlayer is not null && Godot.GodotObject.IsInstanceValid(_musicPlayer))
@@ -4868,6 +4869,7 @@ public sealed partial class NetGame : Node3D
         if (_serverThread is null)
             using (VortexArena.Game.Client.FrameProfiler.Scope("server.tick"))
                 _server?.Tick(rawDt); // RAW wall time: the tick accumulator integrates variance harmlessly
+        PumpRelayUplink(); // [T80] push the staged feed to the relay (NetGame.Relay.cs)
 
         // WS1 stage 3 (2026-07-11): the S5 whole-remainder gate span is GONE. It serialised the worker's ticks
         // against the entire rest of _Process — a long tick stalled the render thread at the Enter, and a long

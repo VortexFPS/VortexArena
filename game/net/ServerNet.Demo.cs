@@ -59,6 +59,7 @@ public sealed partial class ServerNet
     private void DemoTapAfterScoreboard()
     {
         ApplyReplayScores();
+        RelayCaptureSharedScores(); // [T80] the relay's per-viewer snapshots swap these and put them back
         if (DemoSink is not { } sink)
         {
             _demoTapSink = null;
@@ -141,9 +142,11 @@ public sealed partial class ServerNet
     /// </summary>
     public void RecordDemoChat(DemoChatScope scope, string line)
     {
-        if (string.IsNullOrEmpty(line) || DemoSink is not { } sink || !DemoChatPolicy.ShouldRecord(scope, sink.Kind))
+        if (string.IsNullOrEmpty(line) || DemoSink is not { } sink)
             return;
-        sink.RecordEventPacket(DemoEventIndex.EncodeChat(line), reliable: true);
+        // [T80] Through IDemoSink.RecordChat, so a fan-out (a recording + the relay uplink) applies each sink's own
+        // policy: team chat may go into the server's file, never up to the relay.
+        sink.RecordChat(scope, DemoEventIndex.EncodeChat(line));
     }
 
     /// <summary>
@@ -202,6 +205,8 @@ public sealed partial class ServerNet
     /// </summary>
     private bool TrySendReplayMatchState()
     {
+        if (TrySendRoutedMatchState()) // [T80] a relay: each DVR viewer's own clock
+            return true;
         if (ReplaySource is not IReplayStateSource rs || rs.RebasedMatchState() is not { } rebased)
             return false;
         if (_replayMatchClock.Next(rebased, _world.Time, rs.MatchClockFrozen) is not { } packet)
@@ -219,6 +224,8 @@ public sealed partial class ServerNet
     /// </summary>
     private bool TrySendReplayRadarLinks()
     {
+        if (TrySendRoutedRadarLinks(out bool handled)) // [T80] a relay: each viewer's graph from their own instant
+            return handled;
         if (ReplaySource is not IReplayStateSource rs || !rs.TryGetState(DemoStateChannel.RadarLinks, out byte[] body, out int version))
             return false;
         bool empty = DemoStateIndex.RadarLinksEmpty(body);

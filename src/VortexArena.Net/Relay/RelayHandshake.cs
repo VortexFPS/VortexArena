@@ -73,9 +73,13 @@ public sealed class RelayUplinkHandshake
     /// <summary>Feed one datagram from the relay. Returns true when <paramref name="reply"/> got bytes to send.</summary>
     public bool Receive(ReadOnlySpan<byte> packet, BitWriter reply)
     {
-        if (State is RelayHandshakeState.Established or RelayHandshakeState.Failed or RelayHandshakeState.Idle)
+        if (State is RelayHandshakeState.Established or RelayHandshakeState.Failed)
             return false;
         var id = RelayCodec.PeekId(packet);
+        // [T80 F2] A refusal may arrive before our Hello went out: the relay refuses an unwanted address the moment it
+        // connects, so the operator still reads why. Anything else this early is ignored.
+        if (State == RelayHandshakeState.Idle && id != RelayMessageId.Reject)
+            return false;
         var r = new BitReader(packet.Length > 0 ? packet[1..] : packet);
 
         if (id == RelayMessageId.Reject)

@@ -25,10 +25,23 @@ public static class DemoBookmarkJump
     /// [T65] The whole console command, as NetGame's registration runs it: the capture guard under the registered
     /// <paramref name="name"/> (a render child refuses it before anything moves), the "not playing" reply, the
     /// <c>all</c> argument, the <c>demo_bookmark_pre</c> cvar (<paramref name="cvar"/>; null when unset), and
-    /// <see cref="Jump"/>. Kept here so the tests run the registered path, not a copy of it.
+    /// <see cref="Jump"/>. Kept here so the tests run the registered path, not a copy of it. The host's own replay:
+    /// the playback is both the marker list and the timeline that seeks.
     /// </summary>
     public static void RunCommand(string name, IReadOnlyList<string> argv, bool captureActive, DemoPlayback? playback,
         Func<string, double?> cvar, Action<string> print)
+        => RunCommand(name, argv, captureActive, playback, timelineRefusal: null, playback, cvar, print, seekRefusal: null);
+
+    /// <summary>
+    /// [T65 x T80] The same command where the timeline that seeks and the markers browsed can differ: on a relay host
+    /// a viewer jumps on THEIR OWN DVR timeline (never another viewer's), over the markers the delay has reached.
+    /// <paramref name="timeline"/> null prints <paramref name="timelineRefusal"/> (why this caller moves nothing), else
+    /// "not playing a demo". A refused seek prints <paramref name="seekRefusal"/>'s reason when it has one (the relay's
+    /// DVR cap or delay), else the native "no seekable frame" line.
+    /// </summary>
+    public static void RunCommand(string name, IReadOnlyList<string> argv, bool captureActive, IReplayTimeline? timeline,
+        string? timelineRefusal, DemoPlayback? markers, Func<string, double?> cvar, Action<string> print,
+        Func<string?>? seekRefusal)
     {
         ArgumentNullException.ThrowIfNull(argv);
         ArgumentNullException.ThrowIfNull(cvar);
@@ -41,13 +54,18 @@ public static class DemoBookmarkJump
             throw new ArgumentException($"'{name}' is not a bookmark jump command", nameof(name));
         if (CapturePlayheadGuard.Refuse(captureActive, name, print))
             return;
-        if (playback is null)
+        if (timeline is null)
+        {
+            print(timelineRefusal ?? "not playing a demo");
+            return;
+        }
+        if (markers is null)
         {
             print("not playing a demo");
             return;
         }
         bool all = argv.Count > 1 && string.Equals(argv[1], "all", StringComparison.OrdinalIgnoreCase);
-        print(Jump(playback, direction, all, cvar("demo_bookmark_pre") ?? DefaultPreSeconds));
+        print(Jump(markers, timeline, direction, all, cvar("demo_bookmark_pre") ?? DefaultPreSeconds, seekRefusal));
     }
 
     /// <summary>
@@ -56,17 +74,23 @@ public static class DemoBookmarkJump
     /// loop/chat/notification rebuild, demo_at re-arm, camera cut, visual reseed) as demo_seek and the scrub bar.
     /// </summary>
     public static string Jump(DemoPlayback playback, int direction, bool all, double defaultPreSeconds)
+        => Jump(playback, playback, direction, all, defaultPreSeconds, seekRefusal: null);
+
+    /// <summary>[T80] <see cref="Jump(DemoPlayback, int, bool, double)"/> over <paramref name="markers"/>, measured from
+    /// and seeking <paramref name="timeline"/> (a relay viewer's DVR; the same object as the markers natively).</summary>
+    public static string Jump(DemoPlayback markers, IReplayTimeline timeline, int direction, bool all, double defaultPreSeconds,
+        Func<string?>? seekRefusal)
     {
-        ArgumentNullException.ThrowIfNull(playback);
+        ArgumentNullException.ThrowIfNull(markers);
+        ArgumentNullException.ThrowIfNull(timeline);
         var marks = new List<(double, double)>();
-        foreach (DemoMarker m in playback.Markers)
+        foreach (DemoMarker m in markers.Markers)
             if (all || m.Source == DemoMarkerSource.User)
-                marks.Add((playback.MarkerSeconds(m), m.PreSeconds > 0f ? m.PreSeconds : defaultPreSeconds));
-        if (DemoMarkerNavigation.Target(marks, playback.Time, direction) is not { } target)
+                marks.Add((markers.MarkerSeconds(m), m.PreSeconds > 0f ? m.PreSeconds : defaultPreSeconds));
+        if (DemoMarkerNavigation.Target(marks, timeline.Time, direction) is not { } target)
             return direction > 0 ? "no later bookmark" : "no earlier bookmark";
-        IReplayTimeline timeline = playback;
         if (!timeline.Seek(target))
-            return "demo_bookmark: this demo has no seekable frame";
+            return seekRefusal?.Invoke() is { Length: > 0 } why ? why : "demo_bookmark: this demo has no seekable frame";
         return $"demo at {ReplayTimelineCommands.Clock(timeline)}";
     }
 }

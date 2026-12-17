@@ -129,6 +129,14 @@ public static class ClientCommandRegistry
         //      one client interfering with another's drag. ----
         "editor_op",
         "editor_playtest",
+
+        // ---- [T80 F2] relay viewer DVR (planning/specs/demo-replay-and-spectator.md §18.5). A relay viewer's own
+        //      timeline lives on the relay host, so its time controls arrive as client commands. Inert on every
+        //      other host: NetGame refuses a remote caller's time control unless the host is a relay, and on a relay
+        //      it moves only the caller's own timeline (RelayViewers.TimelineFor). demo_at / demo_at_clear are
+        //      deliberately NOT here: a trigger runs a console command with the host's privilege. ----
+        "demo_pause", "demo_seek", "demo_speed", "demo_slower", "demo_faster", "demo_step", "demo_time",
+        "demo_live", "demo_markers", "demo_bookmark_next", "demo_bookmark_prev",
     };
 
     /// <summary>

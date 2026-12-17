@@ -20,6 +20,11 @@ public enum DemoKind : byte
 
     /// <summary>A client's recording of the stream it received (T62b, not written by any recorder yet).</summary>
     Client = 1,
+
+    /// <summary>[T80] The match server's feed as a relay received it (the uplink sink, and the relay's own recording,
+    /// spec §18.6). Omniscient like a server demo, but it leaves the match server for an audience, so it keeps only
+    /// PUBLIC chat: team chat and private messages never leave the match server (§18.7).</summary>
+    Relay = 2,
 }
 
 /// <summary>
@@ -159,7 +164,8 @@ public enum DemoChatScope : byte
     Private = 3,
 }
 
-/// <summary>[T78] The chat privacy rule (plan doc T78 note, owner decision 2026-12-16).</summary>
+/// <summary>[T78] The chat privacy rule (plan doc T78 note, owner decision 2026-12-16). [T80] A relay feed is
+/// public-only: <see cref="DemoKind.Relay"/> falls in the "not a server demo" arm.</summary>
 public static class DemoChatPolicy
 {
     public static bool ShouldRecord(DemoChatScope scope, DemoKind kind) => scope switch

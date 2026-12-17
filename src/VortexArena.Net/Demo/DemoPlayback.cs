@@ -115,7 +115,8 @@ public sealed class DemoPlayback : IReplayEntitySource, IReplayStateSource, IRep
     private const float MaxLerpDistance = 1000f;
 
     private readonly object _sync = new();
-    private readonly DemoFormat.Reader _reader;
+    private readonly IDemoFrameSource _reader; // [T80] a file, or the relay's live buffer
+    private readonly bool _ownsSource;
     private readonly double _origin;      // recorded server time of the first frame (the playhead's zero)
     private readonly double _epsilon;     // frame-selection slack: float ULP of the recorded clock, not a half tick
     private readonly double _tickPeriod;  // recorded seconds per tick
@@ -188,8 +189,20 @@ public sealed class DemoPlayback : IReplayEntitySource, IReplayStateSource, IRep
     }
 
     public DemoPlayback(Stream stream, bool leaveOpen = false)
+        : this(new DemoFormat.Reader(stream, leaveOpen), ownsSource: true)
     {
-        _reader = new DemoFormat.Reader(stream, leaveOpen);
+    }
+
+    /// <summary>
+    /// [T80] Play any frame source: a file reader, or the relay's live ring buffer (where many playbacks share one
+    /// source, so <paramref name="ownsSource"/> is false and disposing a playback leaves the buffer alone). A live
+    /// source must already hold a keyframe; the playhead's zero is the source's <see cref="IDemoFrameSource.FirstServerTime"/>,
+    /// so every playback on one source agrees on what a time means.
+    /// </summary>
+    public DemoPlayback(IDemoFrameSource source, bool ownsSource = false)
+    {
+        _reader = source ?? throw new ArgumentNullException(nameof(source));
+        _ownsSource = ownsSource;
         float tickRate = _reader.Header.TickRate > 0f ? _reader.Header.TickRate : 72f;
         _tickPeriod = 1.0 / tickRate;
         _origin = _reader.FirstServerTime;
@@ -448,6 +461,7 @@ public sealed class DemoPlayback : IReplayEntitySource, IReplayStateSource, IRep
     {
         lock (_sync)
         {
+            RefreshEndReached();
             if (_paused || _speed < 0f || EndReached || !double.IsFinite(seconds) || seconds <= _playhead)
                 return;
             _playhead = Math.Min(seconds, DurationSeconds);
@@ -470,14 +484,14 @@ public sealed class DemoPlayback : IReplayEntitySource, IReplayStateSource, IRep
         // still snaps). Crossed events are skipped (they belong to forward time).
         if (_speed < 0f)
         {
-            if (_playhead <= 0.0)
+            if (_playhead <= MinPlayhead)
             {
                 HoldAtStart();
                 return;
             }
             double from = _origin + _playhead;
             double fromSeconds = _playhead;
-            if (RebuildAt(Math.Max(0.0, _playhead + realDelta * _speed), teleport: false))
+            if (RebuildAt(Math.Max(MinPlayhead, _playhead + realDelta * _speed), teleport: false))
             {
                 FoldCrossedSpan(from);
                 if (!_rewinding)
@@ -487,12 +501,13 @@ public sealed class DemoPlayback : IReplayEntitySource, IReplayStateSource, IRep
                     _rewinding = true;
                     Emit(ReplayDiscontinuityKind.RewindStart, fromSeconds);
                 }
-                if (_playhead <= 0.0)
+                if (_playhead <= MinPlayhead)
                     HoldAtStart();
             }
             return;
         }
 
+        RefreshEndReached();
         if (EndReached)
             return;
         _playhead = Math.Min(_playhead + realDelta * _speed, DurationSeconds);
@@ -563,7 +578,7 @@ public sealed class DemoPlayback : IReplayEntitySource, IReplayStateSource, IRep
             if (ticks != 0)
             {
                 double baseTick = Math.Round(_playhead / _tickPeriod);
-                double target = Math.Clamp((baseTick + ticks) * _tickPeriod, 0.0, DurationSeconds);
+                double target = Math.Clamp((baseTick + ticks) * _tickPeriod, MinPlayhead, Math.Max(MinPlayhead, DurationSeconds));
                 double from = _playhead;
                 if (ticks > 0)
                 {
@@ -593,7 +608,7 @@ public sealed class DemoPlayback : IReplayEntitySource, IReplayStateSource, IRep
     /// is known to exist, so a corrupt demo cannot leave the playhead and the entity state disagreeing.</summary>
     private bool RebuildAt(double seconds, bool teleport)
     {
-        double clamped = Math.Clamp(seconds, 0.0, DurationSeconds);
+        double clamped = Math.Clamp(seconds, MinPlayhead, Math.Max(MinPlayhead, DurationSeconds));
         double target = _origin + clamped;
 
         if (!_reader.TryFindKeyframeAtOrBefore((float)(target + _epsilon), out DemoFormat.KeyframeIndexEntry key))
@@ -1415,6 +1430,78 @@ public sealed class DemoPlayback : IReplayEntitySource, IReplayStateSource, IRep
     public void Dispose()
     {
         lock (_sync)
-            _reader.Dispose();
+            if (_ownsSource)
+                _reader.Dispose();
+    }
+
+    // =====================================================================================
+    //  [T80] Live sources (the relay's ring buffer)
+    // =====================================================================================
+
+    /// <summary>[T80] The earliest playhead a seek or rewind can land on: 0 for a file, later once a live buffer has
+    /// forgotten its beginning.</summary>
+    public double MinPlayhead => Math.Max(0.0, _reader.EarliestServerTime - _origin);
+
+    /// <summary>[T80] A live source grows: the playhead held at the end resumes once newer frames exist. A file's
+    /// length never changes, so this never clears it there.</summary>
+    private void RefreshEndReached()
+    {
+        if (EndReached && _playhead < DurationSeconds)
+            EndReached = false;
+    }
+
+    /// <summary>
+    /// [T80] Put the playhead at <paramref name="seconds"/> WITHOUT a discontinuity: no marker, no Teleported stamp,
+    /// no event. For a relay viewer leaving the shared live timeline (pause, rewind, seek): the new per-viewer
+    /// playback starts on exactly the instant the viewer was already watching, so nothing on screen jumped and a
+    /// marker would only wipe their particles and kill feed for no reason. Returns false when no keyframe is reachable.
+    /// </summary>
+    public bool AlignTo(double seconds)
+    {
+        if (!double.IsFinite(seconds))
+            return false;
+        lock (_sync)
+        {
+            if (!RebuildAt(seconds, teleport: false))
+                return false;
+            _pendingEvents.Clear();
+            _hasDeferredMarker = false;
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// [T80] Never number a discontinuity at or below <paramref name="generation"/>. A relay viewer's markers come from
+    /// several playbacks over one connection (the shared live one, then a DVR playback per detach), and the viewer drops
+    /// any marker whose generation is not newer than the last it applied (<see cref="ReplayPresentationReset"/>), so a
+    /// fresh playback must continue that viewer's count instead of restarting at 1.
+    /// </summary>
+    public void RaiseGenerationFloor(int generation)
+    {
+        int seen;
+        while ((seen = Volatile.Read(ref _generation)) < generation)
+            if (Interlocked.CompareExchange(ref _generation, generation, seen) == seen)
+                return;
+    }
+
+    /// <summary>
+    /// [T80] Encode a <see cref="ReplayDiscontinuityKind.Seek"/> marker for the CURRENT playhead, with its rebuild
+    /// window, without queuing it into this playback's own event stream. A relay viewer re-joining the shared live
+    /// timeline jumps from their DVR instant to the live one; the live playback did not jump, so it must not emit
+    /// the marker to everyone, and this hands the relay the one packet for that viewer alone.
+    /// </summary>
+    public byte[] EncodeJumpMarker(int generation, double fromSeconds)
+    {
+        lock (_sync)
+        {
+            var d = new ReplayDiscontinuity(ReplayDiscontinuityKind.Seek, generation, fromSeconds, _playhead);
+            _rebuildScratch.Clear();
+            CollectRebuildWindow(_origin + _playhead, _rebuildScratch);
+            if (RebuildLoops && CollectLoopRebuild(_origin + _playhead) is { } loops)
+                _rebuildScratch.Add(new ReplayRebuildRecord(0f, loops));
+            byte[] packet = ReplayDiscontinuityWire.Encode(d, _rebuildScratch);
+            _rebuildScratch.Clear();
+            return packet;
+        }
     }
 }

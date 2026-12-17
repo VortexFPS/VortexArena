@@ -150,7 +150,7 @@ public struct DemoFrame
 /// Strings are the <see cref="BitWriter.WriteString"/> convention (ushort UTF-8 byte length + bytes); all
 /// integers are little-endian.
 /// </summary>
-public static class DemoFormat
+public static partial class DemoFormat
 {
     public const uint Magic = 0x4D444758;      // "XGDM" little-endian
     public const uint IndexMagic = 0x58444758; // "XGDX" little-endian
@@ -207,7 +207,7 @@ public static class DemoFormat
     //  Shared string codec (the BitWriter/BitReader convention, over a raw stream)
     // =====================================================================================
 
-    private static void WriteString(BinaryWriter w, string? s)
+    internal static void WriteString(BinaryWriter w, string? s)
     {
         if (string.IsNullOrEmpty(s))
         {
@@ -219,14 +219,14 @@ public static class DemoFormat
         w.Write(bytes);
     }
 
-    private static string ReadString(BinaryReader r)
+    internal static string ReadString(BinaryReader r)
     {
         int n = r.ReadUInt16();
         return n == 0 ? string.Empty : Encoding.UTF8.GetString(r.ReadBytes(n));
     }
 
     // One roster entry on disk (shared by the header blob and the v2 final-roster trailer).
-    private static void WriteRosterEntry(BinaryWriter w, in DemoRosterEntry e)
+    internal static void WriteRosterEntry(BinaryWriter w, in DemoRosterEntry e)
     {
         w.Write((ushort)e.NetId);
         WriteString(w, e.Name);
@@ -235,7 +235,7 @@ public static class DemoFormat
         w.Write((byte)e.Colormap);
     }
 
-    private static DemoRosterEntry ReadRosterEntry(BinaryReader r)
+    internal static DemoRosterEntry ReadRosterEntry(BinaryReader r)
     {
         int netId = r.ReadUInt16();
         string name = ReadString(r);
@@ -571,7 +571,7 @@ public static class DemoFormat
     /// duration/frame-count on <see cref="Finish"/>. Owns nothing above the stream — cadence (when a keyframe
     /// happens) is the <see cref="DemoRecorder"/>'s job.
     /// </summary>
-    public sealed class Writer : IDisposable
+    public sealed class Writer : IDemoFrameOutput, IDisposable
     {
         private readonly Stream _stream;
         private readonly BinaryWriter _out;
@@ -597,32 +597,10 @@ public static class DemoFormat
 
         private void WriteHeader(DemoHeaderInfo h)
         {
-            _out.Write(Magic);
-            _out.Write(FormatVersion);
-            _out.Write(h.BuildParity);
-            _out.Write(h.TickRate);
-            _out.Write(h.KeyframeIntervalSeconds);
-            _out.Write(0u);   // frameCount — patched at Finish
-            _out.Write(0f);   // durationSeconds — patched at Finish
-            _out.Write(0L);   // indexOffset — patched at Finish
-            _out.Write(h.StartWallclockUnixMs);
-
-            // variable-length tail behind a ushort byte-length so a reader can skip straight to the frames.
-            using var blobMs = new MemoryStream();
-            using (var blob = new BinaryWriter(blobMs, Encoding.UTF8, leaveOpen: true))
-            {
-                WriteString(blob, h.MapName);
-                WriteString(blob, h.Gametype);
-                blob.Write((byte)Math.Min(h.Roster.Count, byte.MaxValue));
-                for (int i = 0; i < h.Roster.Count && i < byte.MaxValue; i++)
-                    WriteRosterEntry(blob, h.Roster[i]);
-                // v3 tail ([T78]): who recorded it, and the map's content hash (spec §15 items 4 and 6).
-                blob.Write((byte)h.Kind);
-                blob.Write(h.RecorderNetId);
-                WriteString(blob, h.MapHash);
-            }
-            _out.Write((ushort)blobMs.Length);
-            blobMs.WriteTo(_stream);
+            // [T80] Shared with the streaming writer and the relay uplink (DemoFormat.Streaming.cs): one header codec,
+            // so a stream and a file can never disagree on the layout. The patch fields go out as 0 and Finish fills
+            // them in.
+            WriteHeaderTo(_out, h, frameCount: 0, durationSeconds: 0f, indexOffset: 0);
         }
 
         /// <summary>Write a full-state keyframe (also records it in the seek index).</summary>
@@ -630,8 +608,7 @@ public static class DemoFormat
         {
             _payload.Reset();
             EncodeKeyframe(_payload, entities);
-            _keyframes.Add(new KeyframeIndexEntry(serverTime, tick, _stream.Position));
-            WriteFrame(DemoFrameType.Keyframe, tick, serverTime, _payload.WrittenSpan);
+            WriteRawFrame(DemoFrameType.Keyframe, tick, serverTime, _payload.WrittenSpan);
         }
 
         /// <summary>Write a delta snapshot against the previous frame's entity set.</summary>
@@ -672,21 +649,30 @@ public static class DemoFormat
             WriteFrame(DemoFrameType.Event, tick, serverTime, _payload.WrittenSpan);
         }
 
-        private void WriteFrame(DemoFrameType type, uint tick, float serverTime, ReadOnlySpan<byte> payload)
+        /// <summary>
+        /// [T80] Append one already-encoded frame record (any <see cref="DemoFrameType"/>), indexing it when it is a
+        /// keyframe. The encode-and-write helpers above end here, and so does the relay's recorder, which receives
+        /// frames already encoded by the match server's <see cref="DemoFrameEncoder"/> and must not re-encode them
+        /// (a re-encode against a different baseline would not be the same file the stream describes).
+        /// </summary>
+        public void WriteRawFrame(DemoFrameType type, uint tick, float serverTime, ReadOnlySpan<byte> payload)
         {
             if (_finished)
                 throw new InvalidOperationException("demo writer already finished");
+            if (type == DemoFrameType.Keyframe)
+                _keyframes.Add(new KeyframeIndexEntry(serverTime, tick, _stream.Position));
             if (float.IsNaN(_firstServerTime))
                 _firstServerTime = serverTime;
             _lastServerTime = serverTime;
             _frameCount++;
-
-            _out.Write((byte)type);
-            _out.Write(tick);
-            _out.Write(serverTime);
-            _out.Write(payload.Length);
-            _out.Write(payload);
+            WriteFrameRecord(_out, type, tick, serverTime, payload);
         }
+
+        private void WriteFrame(DemoFrameType type, uint tick, float serverTime, ReadOnlySpan<byte> payload)
+            => WriteRawFrame(type, tick, serverTime, payload);
+
+        void IDemoFrameOutput.WriteFrame(DemoFrameType type, uint tick, float serverTime, ReadOnlySpan<byte> payload)
+            => WriteRawFrame(type, tick, serverTime, payload);
 
         /// <summary>Frames written so far (diagnostics / the recorder's console feedback).</summary>
         public uint FrameCount => _frameCount;
@@ -769,7 +755,7 @@ public static class DemoFormat
     /// (a 10-minute 72 Hz match is ~43k frames — never all-in-RAM). Rebuilds the index by scanning when the
     /// trailer is missing (a crash-truncated recording).
     /// </summary>
-    public sealed class Reader : IDisposable
+    public sealed class Reader : IDemoFrameSource
     {
         private readonly Stream _stream;
         private readonly BinaryReader _in;
@@ -807,6 +793,9 @@ public static class DemoFormat
         /// <summary>Demo length in seconds.</summary>
         public float DurationSeconds => LastServerTime - FirstServerTime;
 
+        /// <summary>[T80] A file keeps every frame, so the earliest seekable instant is the first frame.</summary>
+        public float EarliestServerTime => FirstServerTime;
+
         public Reader(Stream stream, bool leaveOpen = false)
         {
             _stream = stream ?? throw new ArgumentNullException(nameof(stream));
@@ -815,39 +804,9 @@ public static class DemoFormat
             _leaveOpen = leaveOpen;
             _in = new BinaryReader(stream, Encoding.UTF8, leaveOpen: true);
 
-            if (_in.ReadUInt32() != Magic)
-                throw new InvalidDataException("not an XGDM demo file");
-            ushort version = _in.ReadUInt16();
-            if (version < MinReadableVersion || version > FormatVersion)
-                throw new InvalidDataException(version > FormatVersion
-                    ? $"demo format version {version} needs a newer build (this build reads {MinReadableVersion}-{FormatVersion})"
-                    : $"unsupported demo format version {version} (this build reads {MinReadableVersion}-{FormatVersion})");
-            Header.FormatVersion = version;
-
-            Header.BuildParity = _in.ReadUInt32();
-            Header.TickRate = _in.ReadSingle();
-            Header.KeyframeIntervalSeconds = _in.ReadSingle();
-            Header.FrameCount = _in.ReadUInt32();
-            Header.DurationSeconds = _in.ReadSingle();
-            long indexOffset = _in.ReadInt64();
-            Header.StartWallclockUnixMs = _in.ReadInt64();
-
-            int blobLength = _in.ReadUInt16();
-            long blobEnd = _stream.Position + blobLength;
-            Header.MapName = ReadString(_in);
-            Header.Gametype = ReadString(_in);
-            int rosterCount = _in.ReadByte();
-            for (int i = 0; i < rosterCount; i++)
-                Header.Roster.Add(ReadRosterEntry(_in));
-            if (version >= 3 && _stream.Position < blobEnd)
-            {
-                // [T78] v3 tail. A v2 file simply has none (Kind Server, no recorder, unknown map hash).
-                Header.Kind = (DemoKind)_in.ReadByte();
-                Header.RecorderNetId = _in.ReadInt32();
-                Header.MapHash = ReadString(_in);
-            }
-            _stream.Position = blobEnd; // tolerate a future-minor header tail
-            _framesStart = blobEnd;
+            // [T80] The header codec is shared with the streaming reader (DemoFormat.Streaming.cs).
+            long indexOffset = ReadHeaderFrom(_in, Header);
+            _framesStart = _stream.Position;
 
             if (indexOffset > 0 && TryReadIndex(indexOffset))
             {

@@ -61,7 +61,7 @@ public sealed partial class NetGame : Node3D
     internal static string? PendingReplayDemo;
 
     /// <summary>This listen server is a demo replay host (entities injected from a recording).</summary>
-    private bool IsReplay => !string.IsNullOrEmpty(_replayDemoPath);
+    private bool IsReplay => !string.IsNullOrEmpty(_replayDemoPath) || _relayHost is not null; // [T80] a relay host replays its stream
 
     /// <summary>
     /// [T63] Configure this node as a DEMO REPLAY host (planning/specs/demo-replay-and-spectator.md §10): a
@@ -98,6 +98,7 @@ public sealed partial class NetGame : Node3D
     // (StartListenServer), so this, the copy and the drain all run on the main thread in that order.
     private void DriveReplay(float dt)
     {
+        DriveRelayHost(dt); // [T80] a relay host's live playhead and DVR viewers (NetGame.Relay.cs)
         if (_demoPlayback is null || _server is null)
             return;
         using (VortexArena.Common.Diagnostics.Prof.Sample("replay.drive"))
@@ -313,7 +314,7 @@ public sealed partial class NetGame : Node3D
         if (_serverWorld is null || _server is null)
             return;
 
-        if (IsReplay)
+        if (!SetupRelayHost() && IsReplay) // [T80] a relay host's source is its stream, not a file
         {
             try
             {
@@ -357,8 +358,9 @@ public sealed partial class NetGame : Node3D
         // serialized as the file's FINAL roster at Finish.
         _serverWorld.Demo.ClientJoined = p =>
         {
-            if (_demoRecorder is not null && _server is not null)
-                _demoRecorder.AddRosterEntry(RosterEntryFor(p));
+            // [T80] through the tap, so the relay uplink's roster grows too (DemoSinkFanOut)
+            if (_server?.DemoSink is { } sink)
+                sink.AddRosterEntry(RosterEntryFor(p));
         };
 
         // [T78] Chat into the recording: Chat.Say reports each delivered public/team/spectator message once; the
@@ -367,15 +369,17 @@ public sealed partial class NetGame : Node3D
             teamsay == 0 ? VortexArena.Net.Demo.DemoChatScope.Public
             : teamsay > 0 ? VortexArena.Net.Demo.DemoChatScope.Team
             : VortexArena.Net.Demo.DemoChatScope.Spectator, line);
+        HookRelayHostChat(); // [T80] on a relay host, viewers' lines go up to the players instead (NetGame.Relay.cs)
 
         // GameWorld.Boot already ran this map's OnMatchStart (map-init happens inside Boot, BEFORE these hooks
         // exist), so an sv_autodemo match is flagged Recording with no writer attached — catch up now.
         if (_serverWorld.Demo.Recording && _demoRecorder is null && !IsReplay)
             StartDemoRecording(_serverWorld.Demo.CurrentDemoName);
+        SetupRelayUplink(); // [T80] push the match to sv_relay_uplink (NetGame.Relay.cs)
 
         cmd.Register("record", "record <filename> — record a server-side demo to demos/<filename>.xgd", ctx =>
         {
-            if (_demoPlayback is not null) { ctx.Print("cannot record while playing back a demo"); return true; }
+            if (IsReplay) { ctx.Print("cannot record while playing back a demo"); return true; } // [T80] a relay records by itself (sv_relay_record)
             if (_demoRecorder is not null) { ctx.Print($"already recording to {_demoRecorder.Path} — `stop` it first"); return true; }
             string name = ctx.Arg(1);
             if (string.IsNullOrWhiteSpace(name)) { ctx.Print("usage: record <filename>"); return true; }
@@ -419,6 +423,8 @@ public sealed partial class NetGame : Node3D
         });
 
         RegisterReplayTimeCommands(cmd);
+        RegisterRelayViewerCommands(cmd); // [T80] demo_live
+        RegisterRelayCommands(cmd);       // [T80] relay_status
         RegisterDemoBookmarkCommands(cmd);
         RegisterCaptureCommands(cmd); // [T65] capture clip/here/bookmark/demo/run (NetGame.Capture.cs)
         RegisterCampathCommands(cmd); // [T75] campath_* camera-path scripting (NetGame.Campath.cs)
@@ -518,7 +524,8 @@ public sealed partial class NetGame : Node3D
 
         cmd.Register("demo_markers", "demo_markers [all] — list the demo's bookmarks (all: also kills, flag events, rounds)", ctx =>
         {
-            if (_demoPlayback is not { } pb) { ctx.Print("not playing a demo"); return true; }
+            if (!ctx.IsServerConsole && _relayHost is null) { ctx.Print("only the host browses this replay's markers"); return true; }
+            if (MarkerPlaybackFor(ctx) is not { } pb) { ctx.Print("not playing a demo"); return true; } // [T80] a relay viewer's own
             bool all = string.Equals(ctx.Arg(1), "all", StringComparison.OrdinalIgnoreCase);
             int n = 0;
             foreach (VortexArena.Net.Demo.DemoMarker m in pb.Markers)
@@ -534,12 +541,16 @@ public sealed partial class NetGame : Node3D
         });
 
         // [T65] The whole command (capture guard, argument, cvar, jump) is DemoBookmarkJump.RunCommand: the tested path.
+        // [T80] It moves the caller's own timeline (the host's replay, or a relay viewer's DVR, never another
+        // viewer's) over the markers that caller may browse; the jump is an ordinary seek, so it raises the same Seek
+        // discontinuity (transient clear, v3 rebuild, demo_at re-arm, camera cut, visual reseed) as demo_seek.
         foreach ((string name, _, string help) in VortexArena.Net.Demo.DemoBookmarkJump.Commands)
             cmd.Register(name, help, ctx =>
             {
                 var cv = _serverWorld?.Services.Cvars;
-                VortexArena.Net.Demo.DemoBookmarkJump.RunCommand(name, ctx.Argv, VideoCaptureHook.Active, _demoPlayback,
-                    n => cv is not null && cv.Has(n) ? cv.GetFloat(n) : (double?)null, ctx.Print);
+                VortexArena.Net.Demo.DemoBookmarkJump.RunCommand(name, ctx.Argv, VideoCaptureHook.Active, TimelineFor(ctx, out string? refusal),
+                    refusal, MarkerPlaybackFor(ctx), n => cv is not null && cv.Has(n) ? cv.GetFloat(n) : (double?)null, ctx.Print,
+                    () => TakeRelayRefusal(ctx));
                 return true;
             });
     }
@@ -559,9 +570,12 @@ public sealed partial class NetGame : Node3D
             {
                 // [T65] a render child: binds and cfgs must not move the capture's playhead. demo_at/demo_at_clear only
                 // edit the trigger list (anything they later run is refused here in turn), as before the merge. The
-                // guard and the runner are one tested call (CapturePlayheadGuard.RunTimelineCommand).
+                // guard and the runner are one tested call (CapturePlayheadGuard.RunTimelineCommand). [T80] Whose
+                // timeline: the host's replay, or on a relay the calling viewer's own; demo_at/demo_at_clear run a
+                // console line with the host's privilege, so only the host console may schedule one.
                 VortexArena.Net.Capture.CapturePlayheadGuard.RunTimelineCommand(VideoCaptureHook.Active, name, ctx.Argv,
-                    ctx.ArgTail, _demoPlayback, _replayTriggers, ctx.Print);
+                    ctx.ArgTail, TimelineFor(ctx, out string? refusal), refusal, ctx.IsServerConsole, _replayTriggers, ctx.Print);
+                ReportRelayRefusal(ctx);
                 return true;
             });
 
@@ -606,21 +620,7 @@ public sealed partial class NetGame : Node3D
         try
         {
             string path = ResolveDemoPath(name);
-            var header = new VortexArena.Net.Demo.DemoHeaderInfo
-            {
-                BuildParity = NetProtocol.BuildParity(),
-                TickRate = 1f / VortexArena.Engine.Simulation.SimulationLoop.TicRate,
-                MapName = _map,
-                Gametype = _gametype,
-                StartWallclockUnixMs = System.DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
-                // [T78] v3: the server's omniscient tap, recorded by nobody's eye, on this exact map file.
-                Kind = VortexArena.Net.Demo.DemoKind.Server,
-                RecorderNetId = -1,
-                MapHash = MapContentHash(_map) ?? "",
-            };
-            foreach (Player p in _serverWorld.Clients.Players)
-                if (!p.IsObserver)
-                    header.Roster.Add(RosterEntryFor(p));
+            VortexArena.Net.Demo.DemoHeaderInfo header = BuildDemoHeader(VortexArena.Net.Demo.DemoKind.Server);
             // demo_keyframe_interval (spec §4: ticks, default 144 ≈ 2s @ 72Hz) tunes file size vs seek latency;
             // the recorder takes seconds, so convert via the sim tick PERIOD.
             float intervalTicks = _serverWorld.Services.Cvars.GetFloat("demo_keyframe_interval");
@@ -628,7 +628,7 @@ public sealed partial class NetGame : Node3D
                 ? intervalTicks * VortexArena.Engine.Simulation.SimulationLoop.TicRate
                 : VortexArena.Net.Demo.DemoRecorder.DefaultKeyframeIntervalSeconds;
             _demoRecorder = VortexArena.Net.Demo.DemoRecorder.CreateFile(path, header, intervalSeconds);
-            _server.DemoSink = _demoRecorder;
+            RefreshDemoSink(); // [T80] beside the relay uplink, if any
             GD.Print($"[NetGame] demo recording started: {path}");
         }
         catch (System.Exception ex)
@@ -637,6 +637,29 @@ public sealed partial class NetGame : Node3D
             _demoRecorder?.Dispose();
             _demoRecorder = null;
         }
+    }
+
+    /// <summary>[T78/T80] The header of a recording or a relay stream: the server's omniscient tap, recorded by nobody's
+    /// eye, on this exact map file, with every in-game player. Reads the roster from the copy-on-write snapshot, so the
+    /// relay uplink may build it on the main thread while the sim worker runs.</summary>
+    private VortexArena.Net.Demo.DemoHeaderInfo BuildDemoHeader(VortexArena.Net.Demo.DemoKind kind)
+    {
+        var header = new VortexArena.Net.Demo.DemoHeaderInfo
+        {
+            BuildParity = NetProtocol.BuildParity(),
+            TickRate = 1f / VortexArena.Engine.Simulation.SimulationLoop.TicRate,
+            MapName = _map,
+            Gametype = _gametype,
+            StartWallclockUnixMs = System.DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+            Kind = kind,
+            RecorderNetId = -1,
+            MapHash = MapContentHash(_map) ?? "",
+        };
+        if (_serverWorld is not null && _server is not null)
+            foreach (Player p in _serverWorld.Clients.PlayersSnapshot)
+                if (!p.IsObserver)
+                    header.Roster.Add(RosterEntryFor(p));
+        return header;
     }
 
     /// <summary>One demo roster entry for a live player — shared by the record-start roster snapshot and the
@@ -650,14 +673,13 @@ public sealed partial class NetGame : Node3D
     /// action and part of <see cref="Shutdown"/>, so a quit mid-match still saves the demo.</summary>
     private void StopDemoRecording()
     {
-        if (_demoRecorder is null)
+        if (_demoRecorder is not { } recorder)
             return;
-        if (_server is not null)
-            _server.DemoSink = null;
-        GD.Print($"[NetGame] demo recording finished: {_demoRecorder.Path} "
-                 + $"({_demoRecorder.DurationSeconds:0.0}s, {_demoRecorder.FrameCount} frames)");
-        _demoRecorder.Stop();
         _demoRecorder = null;
+        RefreshDemoSink(); // [T80] the relay uplink (if any) keeps streaming
+        GD.Print($"[NetGame] demo recording finished: {recorder.Path} "
+                 + $"({recorder.DurationSeconds:0.0}s, {recorder.FrameCount} frames)");
+        recorder.Stop();
     }
 
     /// <summary>Resolve a user-typed demo name to a full path: absolute paths pass through; anything else lands

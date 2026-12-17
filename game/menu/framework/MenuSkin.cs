@@ -720,7 +720,7 @@ public static class MenuSkin
         _theme = null;
         _skin = null;
         _valuesLoaded = false;
-        _font = _fontBold = _fontTitle = _fontRawBold = null;
+        _font = _fontBold = _fontTitle = _fontRawBody = _fontRawBold = null;
         _texCache.Clear();
     }
 
@@ -859,11 +859,15 @@ public static class MenuSkin
         }
     }
 
+    /// <summary>Xolonium regular as a plain scalable font, for screen-pixel UI outside the 1080p menu canvas
+    /// (such as the map editor HUD, which applies its own <c>cl_editor_hud_scale</c> and per-widget font sizes).</summary>
+    public static FontFile? RawBodyFont => _fontRawBody ??= RawFont(bold: false);
+
     /// <summary>Xolonium bold as a plain scalable font, for text that is not Xonotic menu text and is drawn at
-    /// sizes no font map exists for (the fallback "XONOTIC" wordmark).</summary>
+    /// sizes no font map exists for (the fallback "XONOTIC" wordmark and the map editor HUD).</summary>
     public static FontFile? RawBoldFont => _fontRawBold ??= RawFont(bold: true);
 
-    private static FontFile? _fontTitle, _fontRawBold;
+    private static FontFile? _fontTitle, _fontRawBody, _fontRawBold;
 
     /// <summary>gl_draw.c DrawQ_GetTextColor: "colour * r_textcontrast + r_textbrightness" on every text colour
     /// (0.8 and 0.2 in Xonotic), alpha untouched.</summary>

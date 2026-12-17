@@ -3,6 +3,7 @@
 Operational reference for building, launching, and testing Vortex Arena from a source checkout.
 
 For specialized topics, see:
+- **[RENDER-SCALE.md](RENDER-SCALE.md)** — in-game 3D render scaling, FSR upscaling, Compatibility fallback, and live renderer checks
 - **[DEDICATED-SERVER.md](DEDICATED-SERVER.md)** — hosting `--dedicated` servers, `server.cfg`, `rcon`, and bans
 - **[CONSOLE.md](CONSOLE.md)** — developer console commands, search, shortcuts, and `+command` boot flags
 - **[MODDING.md](MODDING.md)** — WebAssembly client mod sandbox
@@ -102,12 +103,14 @@ ci/ci.sh                # add --no-smoke without Godot, or --export to also test
 ./vx build --render-thread       # removes the override
 ```
 
-The setting is sticky across `./vx run` and `./vx export` (`./vx doctor` and `./vx run` remind you when active), and cannot leak into release exports because Godot ignores `override.cfg` during `--export-release`. Players on packaged builds can apply the same workaround by placing an `override.cfg` file next to the game executable containing:
+The setting is sticky across `./vx run` and `./vx export` (`./vx doctor` and `./vx run` remind you when active), and cannot leak into release exports because Godot ignores `override.cfg` during `--export-release`. Players on packaged builds can pass `--render-thread safe` on the command line or place an `override.cfg` file next to the game executable containing:
 
 ```ini
 [rendering]
 driver/threads/thread_model=1
 ```
+
+`./vx run` automatically passes `--render-thread safe` whenever `--rendering-method gl_compatibility` or `--rendering-driver opengl3*` is requested (without writing a sticky `override.cfg`), protecting stock unpatched Godot 4.6.3 binaries from aborting during OpenGL Compatibility loading.
 
 ---
 

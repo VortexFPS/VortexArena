@@ -952,6 +952,10 @@ public static class ClientSettings
         // player can still pick 1 / 2 (mailbox: no tearing, the pre-07-06 default) / 3 from console or menu.
         c.Register("vid_vsync", "0", save);
         c.Register("vid_borderless", "0", save);
+        c.Register("r_viewscale", "1", save,
+            "Live game 3D resolution per axis (0.5 to 1, native 1). HUD and editor stay native.");
+        c.Register("r_upscaler", "2", save,
+            "Below native: 0 bilinear, 1 FSR 1 spatial, 2 FSR 2.2 temporal. FSR requires Forward+, otherwise bilinear.");
         // (§12.7) AboveNormal process priority by default — see ApplyVideo's priority block. 0 = stock priority.
         c.Register("sys_priority_boost", "1", save);
     }

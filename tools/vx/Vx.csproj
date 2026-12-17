@@ -48,6 +48,10 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <InternalsVisibleTo Include="VortexArena.Tests" />
+  </ItemGroup>
+
+  <ItemGroup>
     <ProjectReference Include="..\..\src\VortexArena.Formats\VortexArena.Formats.csproj" />
     <ProjectReference Include="..\..\src\VortexArena.Decor\VortexArena.Decor.csproj" />
   </ItemGroup>

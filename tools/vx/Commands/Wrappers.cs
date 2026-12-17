@@ -98,14 +98,10 @@ internal static class Wrappers
         // gigabyte (the maps), and starting either without being asked would be worse than the error it
         // replaced.
         bool assumeYes = args.Contains("--yes") || args.Contains("-y");
-        string[] gameArgs = args
-            .Where(a => a is not ("debug" or "--debug" or "--release" or "--no-build-check" or "-n"
-                                  or "--yes" or "-y"
-                                  or "--no-render-thread" or "--render-thread"))
-            .ToArray();
+        RenderThread.LaunchArgsPlan plan = RenderThread.PrepareLaunchArgs(args);
 
         // Accepted here as well as on `build` because this is where someone chasing a crash actually is.
-        if (RenderThreadFlag(args) is { } separate)
+        if (plan.StickySeparate is { } separate)
         {
             int rc = RenderThread.Apply(separate);
             if (rc != 0) return rc;
@@ -118,7 +114,13 @@ internal static class Wrappers
                             + "to a default build");
         }
 
-        return debug ? RunProject(gameArgs, skipCheck, assumeYes) : RunRelease(gameArgs, skipCheck, assumeYes);
+        if (plan.ForcedCompatibilitySafe)
+        {
+            Console.WriteLine("→ OpenGL Compatibility requested: passing --render-thread safe (thread_model=1) "
+                            + "to avoid Godot 4.6.3's separate-thread loading crash");
+        }
+
+        return debug ? RunProject(plan.GameArgs, skipCheck, assumeYes) : RunRelease(plan.GameArgs, skipCheck, assumeYes);
     }
 
     // ---- preflight ------------------------------------------------------------------------------------

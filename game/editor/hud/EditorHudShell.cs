@@ -1198,7 +1198,8 @@ public sealed partial class EditorHudShell : CanvasLayer
 
         Cursor.HoldToFree = holdToFree;
 
-        float clampedScale = EditorHudStyle.ClampScale(hudScale);
+        Vector2 vpSize = GetViewport()?.GetVisibleRect().Size ?? Vector2.Zero;
+        float clampedScale = EditorHudStyle.FitScaleForViewport(hudScale, vpSize);
         bool highContrast = Menu.MenuState.Cvars is { } ac && ac.Has(EditorCvarRegistry.CvarHighContrast)
             && ac.GetFloat(EditorCvarRegistry.CvarHighContrast) != 0f;
         bool altAxis = Menu.MenuState.Cvars is { } ax && ax.Has(EditorCvarRegistry.CvarAltAxisColors)
@@ -1358,6 +1359,7 @@ public sealed partial class EditorHudShell : CanvasLayer
         }
 
         _toastStack.Tick(Time.GetTicksMsec(), Visible);
+        _tourCard.UpdateLayout(vpSize, IsBlocksActive);
         _tourCard.SyncVisibility(active, _suppressCursorPill, PointerVisible);
 
         if (_browserDialog.IsOpen)

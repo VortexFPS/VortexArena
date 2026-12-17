@@ -39,11 +39,14 @@ public sealed partial class GodotLegacyPresentation
     private void ApplyDisplayBuffer(Godot.Environment env, bool levelHasLightGrid)
     {
         if (!DisplayFramebuffer.Active) return;
-        env.AdjustmentEnabled = true;
-        env.AdjustmentBrightness = 1f;
-        env.AdjustmentContrast = 1f;
-        env.AdjustmentSaturation = 1f;
-        env.AdjustmentColorCorrection = DisplayFramebuffer.InverseOutputTable();
+        if (DisplayFramebuffer.RendererUsesLinearFramebuffer)
+        {
+            env.AdjustmentEnabled = true;
+            env.AdjustmentBrightness = 1f;
+            env.AdjustmentContrast = 1f;
+            env.AdjustmentSaturation = 1f;
+            env.AdjustmentColorCorrection = DisplayFramebuffer.InverseOutputTable();
+        }
         env.AmbientLightSource = Godot.Environment.AmbientSource.Disabled;
         env.AmbientLightEnergy = 0f;
         if (env.FogEnabled) env.FogLightColor = DisplayFramebuffer.ForEngine(env.FogLightColor);

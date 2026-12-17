@@ -48,6 +48,147 @@ internal static class RenderThread
     internal sealed record Site(string Path, string Label, bool Exists, bool Overridden);
 
     /// <summary>
+    /// Normalized launch arguments for <c>./vx run</c>: sticky vx render-thread toggle (if any),
+    /// filtered arguments forwarded to Godot/game, and whether the OpenGL Compatibility safeguard
+    /// injected <c>--render-thread safe</c>.
+    /// </summary>
+    internal sealed record LaunchArgsPlan(
+        bool? StickySeparate,
+        string[] GameArgs,
+        bool ForcedCompatibilitySafe);
+
+    /// <summary>
+    /// Separate vx's own wrapper flags from Godot/game flags and enforce <c>--render-thread safe</c>
+    /// whenever OpenGL Compatibility (<c>--rendering-method gl_compatibility</c> or
+    /// <c>--rendering-driver opengl3*</c>) is requested without an explicit Godot
+    /// <c>--render-thread &lt;mode&gt;</c> flag.
+    ///
+    /// <para>Godot 4.6.3's experimental separate render thread (<c>driver/threads/thread_model=2</c>
+    /// in <c>project.godot</c>) aborts during Compatibility loading (<c>CowData::get(0)</c> on an
+    /// empty font-atlas upload). Injecting <c>--render-thread safe</c> keeps the safeguard non-sticky
+    /// so Forward+ launches keep pipelined rendering.</para>
+    /// </summary>
+    internal static LaunchArgsPlan PrepareLaunchArgs(string[] rawArgs)
+    {
+        bool? stickySeparate = null;
+        bool usesCompatibility = false;
+        bool explicitGodotRenderThread = false;
+        bool afterDoubleDash = false;
+        int doubleDashIndex = -1;
+        var forwarded = new List<string>(rawArgs.Length + 2);
+
+        for (int i = 0; i < rawArgs.Length; i++)
+        {
+            string arg = rawArgs[i];
+            if (afterDoubleDash)
+            {
+                forwarded.Add(arg);
+                continue;
+            }
+
+            if (arg == "--")
+            {
+                afterDoubleDash = true;
+                doubleDashIndex = forwarded.Count;
+                forwarded.Add(arg);
+                continue;
+            }
+
+            if (arg is "debug" or "--debug" or "--release" or "--no-build-check" or "-n" or "--yes" or "-y")
+                continue;
+
+            if (arg == "--no-render-thread")
+            {
+                stickySeparate = false;
+                continue;
+            }
+
+            if (arg == "--render-thread")
+            {
+                // Godot's `--render-thread <safe|separate|unsafe>` takes a mode value; vx's own
+                // sticky toggle is bare `--render-thread`. Pass the Godot pair straight through.
+                if (i + 1 < rawArgs.Length && IsGodotRenderThreadMode(rawArgs[i + 1]))
+                {
+                    explicitGodotRenderThread = true;
+                    forwarded.Add(arg);
+                    forwarded.Add(rawArgs[++i]);
+                }
+                else if (stickySeparate != false)
+                {
+                    stickySeparate = true;
+                }
+                continue;
+            }
+
+            if (arg.StartsWith("--render-thread=", StringComparison.Ordinal))
+            {
+                explicitGodotRenderThread = true;
+                forwarded.Add(arg);
+                continue;
+            }
+
+            if (arg == "--rendering-method" && i + 1 < rawArgs.Length)
+            {
+                string val = rawArgs[++i];
+                if (IsCompatibilityMethod(val))
+                    usesCompatibility = true;
+                forwarded.Add(arg);
+                forwarded.Add(val);
+                continue;
+            }
+
+            if (arg.StartsWith("--rendering-method=", StringComparison.Ordinal))
+            {
+                if (IsCompatibilityMethod(arg["--rendering-method=".Length..]))
+                    usesCompatibility = true;
+                forwarded.Add(arg);
+                continue;
+            }
+
+            if (arg == "--rendering-driver" && i + 1 < rawArgs.Length)
+            {
+                string val = rawArgs[++i];
+                if (IsCompatibilityDriver(val))
+                    usesCompatibility = true;
+                forwarded.Add(arg);
+                forwarded.Add(val);
+                continue;
+            }
+
+            if (arg.StartsWith("--rendering-driver=", StringComparison.Ordinal))
+            {
+                if (IsCompatibilityDriver(arg["--rendering-driver=".Length..]))
+                    usesCompatibility = true;
+                forwarded.Add(arg);
+                continue;
+            }
+
+            forwarded.Add(arg);
+        }
+
+        bool forcedSafe = usesCompatibility && !explicitGodotRenderThread;
+        if (forcedSafe)
+        {
+            int insertAt = doubleDashIndex >= 0 ? doubleDashIndex : forwarded.Count;
+            forwarded.Insert(insertAt, "--render-thread");
+            forwarded.Insert(insertAt + 1, "safe");
+        }
+
+        return new LaunchArgsPlan(stickySeparate, forwarded.ToArray(), forcedSafe);
+    }
+
+    private static bool IsGodotRenderThreadMode(string value)
+        => value.Equals("safe", StringComparison.OrdinalIgnoreCase)
+        || value.Equals("separate", StringComparison.OrdinalIgnoreCase)
+        || value.Equals("unsafe", StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsCompatibilityMethod(string value)
+        => value.Equals("gl_compatibility", StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsCompatibilityDriver(string value)
+        => value.StartsWith("opengl3", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
     /// Every place Godot would look, for the ways this repo starts the game. Only locations whose artifact
     /// exists are returned: seeding <c>dist/</c> for a preset nobody has exported would leave a stray file
     /// that outlives the reason for it.

@@ -278,10 +278,18 @@ vec3 dp_display(vec3 c) {
 }
 vec3 dp_fb(vec3 display) {
     vec3 clamped = clamp(display, vec3(0.0), vec3(1.0));   // an 8-bit frame buffer clamps what is written
+#if CURRENT_RENDERER == RENDERER_COMPATIBILITY
+    return clamped;
+#else
     return dp_framebuffer > 0.5 ? clamped : dp_linear(clamped);
+#endif
 }
 vec3 dp_fb_factor(vec3 display) {
+#if CURRENT_RENDERER == RENDERER_COMPATIBILITY
+    return max(display, vec3(0.0));
+#else
     return dp_framebuffer > 0.5 ? max(display, vec3(0.0)) : dp_linear(display);
+#endif
 }
 ";
 

@@ -29,6 +29,21 @@ public static class DisplayFramebuffer
     /// generated or a colour is handed to the engine; never true in the native game.</summary>
     public static bool Active { get; private set; }
 
+    private static bool? s_linearFramebuffer;
+
+    /// <summary>
+    /// True when the active Godot renderer runs 3D in linear light and applies a linear→sRGB output transform
+    /// (Forward+ / Mobile). False on the OpenGL Compatibility renderer (<c>gl_compatibility</c>), whose 3D
+    /// framebuffer already stores display (sRGB) values directly — so installing <see cref="InverseOutputTable"/>
+    /// or pre-encoding engine colours/textures would double-darken the picture. Cached per process because the
+    /// active Godot rendering method cannot change at runtime (avoids native string marshaling on hot effect paths).
+    /// </summary>
+    public static bool RendererUsesLinearFramebuffer
+        => s_linearFramebuffer ??= !string.Equals(
+            RenderingServer.GetCurrentRenderingMethod(),
+            "gl_compatibility",
+            StringComparison.Ordinal);
+
     public static void Set(bool on)
     {
         Active = on;
@@ -66,7 +81,7 @@ public static class DisplayFramebuffer
     /// </summary>
     public static Color ForEngine(Color display)
     {
-        if (!Active) return display;
+        if (!Active || !RendererUsesLinearFramebuffer) return display;
         return new Color(Encode(display.R), Encode(display.G), Encode(display.B), display.A);
     }
 
@@ -81,7 +96,7 @@ public static class DisplayFramebuffer
     /// </summary>
     public static Texture2D? ForEngine(Texture2D? texture)
     {
-        if (!Active || texture is null) return texture;
+        if (!Active || !RendererUsesLinearFramebuffer || texture is null) return texture;
         if (s_encoded.TryGetValue(texture, out ImageTexture? done)) return done;
         Image? image = texture.GetImage();
         if (image is null || image.IsEmpty()) return texture;

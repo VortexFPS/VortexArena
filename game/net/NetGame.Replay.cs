@@ -98,6 +98,7 @@ public sealed partial class NetGame : Node3D
         using (VortexArena.Common.Diagnostics.Prof.Sample("replay.drive"))
         {
             _demoPlayback.RebuildWindowSeconds = SeekRebuildWindow();
+            _demoPlayback.ChatRebuildSeconds = ChatPanel.CurrentChatTime; // [T78] recorded chat lives con_chattime
             _demoPlayback.Advance(dt);
             RunReplayTriggers();
         }
@@ -210,8 +211,9 @@ public sealed partial class NetGame : Node3D
             // [T78] Nothing left to do here: the looping sounds active at the new playhead arrived as the marker's
             // last rebuild record (a SoundBundle of loop records from the v3 loop-sound index, or the keepalive-window
             // fold for a v2 demo — DemoPlayback.CollectLoopRebuild) and ClientNet.ApplyReplayRebuildPacket restarted
-            // them through the ordinary loop path, so a paused frame after a seek is no longer silent. Each loop's
-            // keepalive clock starts there; forward play's recorded keepalives take over within a tick.
+            // them through the ordinary loop path. Each loop's keepalive clock starts there and ages at the playhead's
+            // pace (ClientRenderTime.LoopKeepaliveScale), so a paused frame after a seek stays audible for as long as
+            // the pause lasts; forward play's recorded keepalives take over within a tick of resuming.
         }
     }
 
@@ -227,12 +229,14 @@ public sealed partial class NetGame : Node3D
             ConsolePrint?.Invoke(line);
     }
 
-    /// <summary>[T78] The recorded VIEW angles of a replayed player at the playhead (format v3), for the camera core's
-    /// <c>EntityPose.ViewAngles</c>. False outside a replay, for non-players and for v2 demos.</summary>
-    internal bool TryGetReplayViewAngles(int netId, out NVec3 viewAngles)
+    /// <summary>[T78] The recorded VIEW angles of a replayed player at <paramref name="renderTime"/> on the client's
+    /// entity render clock (format v3), for the camera core's <c>EntityPose.ViewAngles</c>. The replay is a listen
+    /// server, so that clock is the replay world's snapshot clock DemoPlayback stamps its angle history with. False
+    /// outside a replay, for non-players and for v2 demos.</summary>
+    internal bool TryGetReplayViewAngles(int netId, float renderTime, out NVec3 viewAngles)
     {
         viewAngles = default;
-        return _demoPlayback is { } pb && pb.TryGetViewAngles(netId, out viewAngles);
+        return _demoPlayback is { } pb && pb.TryGetViewAngles(netId, renderTime, out viewAngles);
     }
 
     /// <summary>[T76] The factor the client's visual clocks run at on top of slowmo: the playhead's
@@ -286,6 +290,7 @@ public sealed partial class NetGame : Node3D
                         GD.PrintErr("[NetGame] DemoEventIndex control bytes no longer match NetControl — replayed sound loops will not follow their entities. Update DemoEventIndex.");
                     playback.Log = msg => GD.Print(msg);
                     playback.RebuildWindowSeconds = SeekRebuildWindow();
+                    playback.ChatRebuildSeconds = ChatPanel.CurrentChatTime;
                     _demoPlayback = playback;
                     _replayTriggerDriver = new ReplayTriggerDriver(_replayTriggers, playback);
                     _server.ReplaySource = playback;
@@ -395,8 +400,11 @@ public sealed partial class NetGame : Node3D
     private static readonly Dictionary<string, string> MapHashCache = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>[T78] Lower-case hex SHA-256 of the mounted map file (<c>.bsp</c>, else <c>.vmap</c>), or null when it
-    /// is not mounted. Cached per path and size: sv_autodemo starts a recording at every match start, and the map
-    /// does not change under a running server (an editor save changes the size, or the next load re-hashes).</summary>
+    /// is not mounted. Cached per VFS content stamp (the providing file or pack, its size and mtime —
+    /// <see cref="VirtualFileSystem.TryGetContentStamp"/>), checked BEFORE the map is read: sv_autodemo starts a
+    /// recording at every match start and a replay hashes on open, and re-reading tens of MB of BSP on the thread that
+    /// starts the recording each time would cost a hitch for an answer that has not changed. A mount with no stamp is
+    /// read and hashed every time (correct, just not cached).</summary>
     private string? MapContentHash(string map)
     {
         if (_vfs is null || string.IsNullOrEmpty(map))
@@ -405,16 +413,25 @@ public sealed partial class NetGame : Node3D
         {
             if (!_vfs.Exists(vpath))
                 continue;
-            byte[] bytes = _vfs.ReadBytes(vpath);
-            string key = $"{vpath}#{bytes.Length}";
-            lock (MapHashCache)
+            string? stamp = _vfs.TryGetContentStamp(vpath);
+            if (stamp is not null)
+                lock (MapHashCache)
+                    if (MapHashCache.TryGetValue(stamp, out string? cached))
+                        return cached;
+            byte[] bytes;
+            try
             {
-                if (MapHashCache.TryGetValue(key, out string? cached))
-                    return cached;
-                string hash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes)).ToLowerInvariant();
-                MapHashCache[key] = hash;
-                return hash;
+                bytes = _vfs.ReadBytes(vpath);
             }
+            catch (VortexArena.Formats.AssetParseException)
+            {
+                return null;
+            }
+            string hash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes)).ToLowerInvariant();
+            if (stamp is not null)
+                lock (MapHashCache)
+                    MapHashCache[stamp] = hash;
+            return hash;
         }
         return null;
     }

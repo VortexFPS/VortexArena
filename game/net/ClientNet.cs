@@ -981,32 +981,20 @@ public sealed partial class ClientNet : IDisposable
 
     private void HandleMatchState(ref BitReader r)
     {
-        float gameStart = r.ReadFloat();
-        float timeLimit = r.ReadFloat();
-        bool warmup = r.ReadBool();
-        float warmupLimit = r.ReadFloat();
-        bool intermission = r.ReadBool();
-        string nextMap = r.ReadString();
-        int overtimes = r.ReadLong();
-        // [W14a] QC randomseed.cnt — read in the SAME trailing position ServerNet.SendMatchState appended it (after
-        // overtimes). A truncated old-server packet leaves BadRead set; we guard below so a missing seed is harmless.
-        int randomSeed = r.ReadUShort();
-        if (r.BadRead)
+        // [T78] One layout for server, client and demo: MatchStateWire. A truncated packet (an old server's, or a
+        // malformed one) leaves the clock as it was; the map stats and weapon bits are an optional suffix.
+        if (!MatchStateWire.TryRead(ref r, out MatchStateWire m))
             return;
-        // Older native builds end MatchState after the seed. The four map stats are an optional suffix.
-        MapStats = r.Remaining >= 4 * sizeof(int)
-            ? (r.ReadLong(), r.ReadLong(), r.ReadLong(), r.ReadLong())
-            : default;
-        MapWeaponBits = r.Remaining >= 2 * sizeof(uint)
-            ? r.ReadULong() | ((ulong)r.ReadULong() << 32)
-            : 0;
-        MatchStartTime = gameStart;
-        MatchTimeLimit = timeLimit;
-        MatchWarmup = warmup;
-        MatchWarmupLimit = warmupLimit;
-        MatchIntermission = intermission;
-        NextMap = nextMap ?? "";
-        MatchOvertimes = overtimes;
+        MapStats = m.HasMapStats ? (m.MonstersTotal, m.MonstersKilled, m.SecretsTotal, m.SecretsFound) : default;
+        MapWeaponBits = m.HasMapWeapons ? m.MapWeaponBits : 0;
+        MatchStartTime = m.GameStart;
+        MatchTimeLimit = m.TimeLimitSeconds;
+        MatchWarmup = m.Warmup;
+        MatchWarmupLimit = m.WarmupLimit;
+        MatchIntermission = m.Intermission;
+        NextMap = m.NextMap ?? "";
+        MatchOvertimes = m.Overtimes;
+        int randomSeed = m.RandomSeed;
         // [W14a] reseed the per-instance deterministic RNG only when the seed actually changes (every 5s server-side),
         // so a steady ~1×/s match-state heartbeat doesn't keep resetting the stream mid-window.
         if (randomSeed != RandomSeed)

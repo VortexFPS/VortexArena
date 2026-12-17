@@ -202,7 +202,7 @@ public partial class ClientWorld
             _dpLoopScratch.Clear();
             foreach (var kv in _dpLoops)
             {
-                kv.Value.SilentTime += delta;
+                kv.Value.SilentTime += delta * ClientRenderTime.LoopKeepaliveScale; // [T78] see ClientRenderTime
                 if (kv.Value.SilentTime > LoopKeepaliveTimeout) _dpLoopScratch.Add(kv.Key);
             }
             foreach (var key in _dpLoopScratch) DpStopSound(key.netId, key.channel);

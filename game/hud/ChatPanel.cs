@@ -1,5 +1,6 @@
 using System.Collections.Generic;
 using Godot;
+using VortexArena.Common.Hud;
 using VortexArena.Common.Services;
 using VortexArena.Engine.Simulation;
 
@@ -55,19 +56,16 @@ public partial class ChatPanel : HudPanel
     /// bounds the transient allocation/scan for one call.</summary>
     private const int MaxLinesPerAdd = 128;
 
-    private sealed class Line
-    {
-        public string Text = "";
-        public double Time; // _now when added
-        public bool Recorded; // [T78] a demo's recorded chat (cleared and rebuilt by a replay seek)
-    }
-
-    // Oldest first, newest last (we render bottom-up so the newest sits at the panel's bottom edge).
-    private readonly List<Line> _lines = new();
-    private double _now;
+    // Oldest first, newest last (we render bottom-up so the newest sits at the panel's bottom edge). [T78] The store
+    // (ordering of backdated replay lines, the recorded tag, expiry) is the Godot-free ChatLineLog.
+    private readonly ChatLineLog _lines = new(MaxStored);
 
     /// <summary>QC <c>con_chattime</c> (engine cvar): seconds before a line fades; 0 = infinite. Read live.</summary>
-    private float ChatTime => GlobalF("con_chattime", DefaultChatTime);
+    private float ChatTime => CurrentChatTime;
+
+    /// <summary>[T78] <c>con_chattime</c> as the panel reads it, for the replay host: a demo seek rebuilds recorded
+    /// chat over this many seconds (DemoPlayback.ChatRebuildSeconds), the span a line stays on screen.</summary>
+    public static float CurrentChatTime => GlobalF("con_chattime", DefaultChatTime);
 
     /// <summary>QC <c>con_chatsize</c> (engine cvar): per-line font size in luma units. Read live.</summary>
     private float ChatSize => GlobalF("con_chatsize", DefaultChatSize);
@@ -114,8 +112,7 @@ public partial class ChatPanel : HudPanel
 
         if (!added) return; // every row was blank → nothing to show, don't redraw
 
-        if (_lines.Count > MaxStored)
-            _lines.RemoveRange(0, _lines.Count - MaxStored);
+        _lines.Trim();
 
         QueueRedraw();
     }
@@ -130,12 +127,9 @@ public partial class ChatPanel : HudPanel
         if (row.Length == 0) return false;          // blank line: skip (engine collapses these too)
         if (row.Length > MaxLineChars)
             row = row.Substring(0, MaxLineChars);    // clip unbounded network text out of the draw path
-        // Keep the ring time-ordered (the expiry below drops a contiguous head): a backdated rebuild line goes in
-        // after the last line that is not newer than it, which for an ordinary line (age 0) is the end.
-        var line = new Line { Text = row, Time = _now - _addAge, Recorded = _addRecorded };
-        int at = _lines.Count;
-        while (at > 0 && _lines[at - 1].Time > line.Time) at--;
-        _lines.Insert(at, line);
+        // Kept time-ordered by the log (the expiry drops a contiguous head): a backdated rebuild line goes in after
+        // the last line that is not newer than it, which for an ordinary line (age 0) is the end.
+        _lines.Add(row, _addAge, _addRecorded);
         return true;
     }
 
@@ -147,35 +141,28 @@ public partial class ChatPanel : HudPanel
     /// the replay session's own prints — someone typing in the replay, join notices — do not).</summary>
     public void ClearRecorded()
     {
-        if (_lines.RemoveAll(static l => l.Recorded) > 0)
+        if (_lines.ClearRecorded())
             QueueRedraw();
     }
 
     /// <summary>Drop every chat line (e.g. on disconnect / map change). The panel then draws nothing.</summary>
     public void ClearAll()
     {
-        if (_lines.Count == 0) return;
-        _lines.Clear();
-        QueueRedraw();
+        if (_lines.Clear())
+            QueueRedraw();
     }
 
     public override void _Process(double delta)
     {
-        _now += delta;
+        _lines.Advance(delta);
 
         // Expire faded-out lines (skip entirely when con_chattime is 0 = infinite).
         float life = ChatTime;
         if (life > 0f && _lines.Count > 0)
         {
-            double cutoff = _now - (life + FadeTime);
-            int drop = 0;
-            // Lines are time-ordered oldest-first, so we can drop a contiguous head.
-            while (drop < _lines.Count && _lines[drop].Time <= cutoff) drop++;
-            if (drop > 0)
-            {
-                _lines.RemoveRange(0, drop);
+            // Lines are time-ordered oldest-first, so the log drops a contiguous head.
+            if (_lines.ExpireBefore(_lines.Now - (life + FadeTime)))
                 QueueRedraw();
-            }
         }
     }
 
@@ -208,7 +195,7 @@ public partial class ChatPanel : HudPanel
 
         for (int i = _lines.Count - 1; i >= 0 && shown < maxRows; i--)
         {
-            Line ln = _lines[i];
+            ChatLineLog.Line ln = _lines[i];
             float alpha = LineAlpha(ln, life);
             if (alpha <= 0.01f) continue;
 
@@ -225,12 +212,12 @@ public partial class ChatPanel : HudPanel
     /// seconds, then gone. An infinite lifetime (<c>con_chattime</c> 0) keeps every line fully opaque.
     /// The opacity is further scaled by the panel's live fg alpha (hud_panel_fg_alpha × HUD fade).
     /// </summary>
-    private float LineAlpha(Line ln, float life)
+    private float LineAlpha(in ChatLineLog.Line ln, float life)
     {
         float a = 1f;
         if (life > 0f)
         {
-            double age = _now - ln.Time;
+            double age = _lines.Now - ln.Time;
             if (age >= life)
                 a = Mathf.Clamp(1f - (float)(age - life) / FadeTime, 0f, 1f);
         }

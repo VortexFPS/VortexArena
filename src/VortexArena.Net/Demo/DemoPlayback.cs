@@ -46,6 +46,10 @@ public interface IReplayStateSource
     /// <summary>The recorded match-clock packet with its game-start time moved onto the replay world's clock (so the
     /// HUD timer shows the recorded match time, frozen while paused), or null when the demo has none.</summary>
     byte[]? RebasedMatchState();
+
+    /// <summary>The recorded clock is standing still (paused, rewinding, held at the end): the match timer must show a
+    /// frozen time although the replay world's clock runs on (<see cref="ReplayMatchClockGate"/>).</summary>
+    bool MatchClockFrozen { get; }
 }
 
 /// <summary>One recorded event packet due for re-broadcast (raw wire bytes + the channel it was sent on).</summary>
@@ -173,6 +177,7 @@ public sealed class DemoPlayback : IReplayEntitySource, IReplayStateSource, IRep
     private readonly Dictionary<int, Vector3> _viewAngles = new();
     private readonly Dictionary<int, Vector3> _nextViewAngles = new();
     private bool _nextViewValid;
+    private readonly HashSet<DemoStateChannel> _malformedStateLogged = new();
     private readonly List<DemoLoopInterval> _loopScratch = new();
     private readonly List<SoundWire> _soundScratch = new();
 
@@ -232,6 +237,23 @@ public sealed class DemoPlayback : IReplayEntitySource, IReplayStateSource, IRep
         set => _rebuildWindow = double.IsFinite(value) ? Math.Clamp(value, 0.0, 120.0) : _rebuildWindow;
     }
     private double _rebuildWindow = 5.0;
+
+    /// <summary>[T78] How far back a seek's rebuild reaches for recorded CHAT (the host sets it from
+    /// <c>con_chattime</c>, 30 s by default): a chat line stays on screen that long, so the notification window is too
+    /// short for the "same picture after seek" rule. 0 (con_chattime's "forever") is capped at
+    /// <see cref="MaxChatRebuildSeconds"/>, which bounds the file scan a seek does. Never shorter than
+    /// <see cref="RebuildWindowSeconds"/> in effect; a disabled rebuild window (0) disables this too.</summary>
+    public double ChatRebuildSeconds
+    {
+        get => _chatRebuildWindow;
+        set => _chatRebuildWindow = !double.IsFinite(value) ? _chatRebuildWindow
+            : value <= 0.0 ? MaxChatRebuildSeconds
+            : Math.Min(value, MaxChatRebuildSeconds);
+    }
+    private double _chatRebuildWindow = 30.0;
+
+    /// <summary>[T78] The longest chat rebuild (and so the longest stretch a seek reads back through the file).</summary>
+    public const double MaxChatRebuildSeconds = 120.0;
 
     /// <summary>[T76] Queue a <see cref="ReplayDiscontinuityWire"/> marker into <see cref="DrainEvents"/> on every
     /// discontinuity (default on: that is how a viewer learns to clear and rebuild). Off for hosts with no viewers.</summary>
@@ -343,6 +365,26 @@ public sealed class DemoPlayback : IReplayEntitySource, IReplayStateSource, IRep
         get
         {
             if (_paused || _speed < 0f || EndReached)
+                return 0f;
+            return _speed;
+        }
+    }
+
+    /// <summary>
+    /// [T78] The rate a viewer's looping-sound keepalive clocks (ClientWorld's 0.5 s auto-stop) should age at. A loop
+    /// stays alive only while its recorded keepalives keep arriving, and those arrive at the playhead's pace: none while
+    /// paused, twice as often at 2×. Aging the keepalive on real time instead would stop every loop a seek's rebuild
+    /// just restarted half a second into a pause. So: 0 while paused or rewinding (the loops a pause or seek left
+    /// playing hold; a rewind's own markers clear and rebuild them), the speed in forward play, and 1 at the end of the
+    /// recording, where no keepalive will ever come again and the loops should lapse as they would live.
+    /// </summary>
+    public float LoopKeepaliveScale
+    {
+        get
+        {
+            if (EndReached)
+                return 1f;
+            if (_paused || _speed < 0f)
                 return 0f;
             return _speed;
         }
@@ -605,6 +647,14 @@ public sealed class DemoPlayback : IReplayEntitySource, IReplayStateSource, IRep
         (DemoStateChannel channel, byte[] block) = DemoFormat.DecodeStateFrame(payload);
         if (channel == 0)
             return;
+        // An untrusted file's block goes to every viewer (spliced into snapshots, or sent as a packet): drop anything
+        // that is not exactly its channel's structure, and the previous block stands.
+        if (!DemoStateIndex.IsWellFormed(channel, block))
+        {
+            if (_malformedStateLogged.Add(channel))
+                Log?.Invoke($"[DemoPlayback] dropping a malformed recorded {channel} block ({block.Length} bytes)");
+            return;
+        }
         if (channel == DemoStateChannel.Scoreboard)
             DemoStateIndex.RemapScoreboardIds(block, RemapEventEntityId);
         if (_states.TryGetValue(channel, out (byte[] Block, int Version) have) && have.Block.AsSpan().SequenceEqual(block))
@@ -645,6 +695,9 @@ public sealed class DemoPlayback : IReplayEntitySource, IReplayStateSource, IRep
         }
     }
 
+    /// <inheritdoc />
+    public bool MatchClockFrozen => VisualTimeScale == 0f;
+
     /// <summary>
     /// [T78] The recorded VIEW angles (pitch, yaw) of the player the replay shows as <paramref name="replayId"/>, at
     /// the playhead, blended toward the next tick like the entity origins. False for non-players and for v2 demos
@@ -670,6 +723,106 @@ public sealed class DemoPlayback : IReplayEntitySource, IReplayStateSource, IRep
             float f = (float)Math.Clamp((target - _currentTime) / (_nextTime - _currentTime), 0.0, 1.0);
             angles = new Vector3(LerpAngle(angles.X, next.X, f), LerpAngle(angles.Y, next.Y, f), 0f);
             return true;
+        }
+    }
+
+    /// <summary>
+    /// [T78] The recorded view angles of <paramref name="replayId"/> at <paramref name="replayTime"/> on the REPLAY
+    /// WORLD's clock — the snapshot clock the client interpolates the drawn bodies on (<c>ClientNet.RemoteRenderTime</c>).
+    /// The camera core samples a subject's body pose and its view angles at one time (IInterpolatedEntitySource), and
+    /// the body the client draws runs about one snapshot behind the playhead (further at 4×, and still on the old
+    /// instant for a snapshot after a seek), so the playhead's angles would lead it. Every <see cref="CopyEntities"/>
+    /// keeps the angles it sampled under the snapshot's own stamp; this reads that history the way the client reads its
+    /// snapshot buffer: blended between the two stamps around <paramref name="replayTime"/>, held across a seek or
+    /// teleport (a cut sample is snapped to, never blended toward), clamped at both ends. With no history yet (no
+    /// snapshot built, e.g. a tool or a test driving the playback directly) it answers at the playhead.
+    /// </summary>
+    public bool TryGetViewAngles(int replayId, float replayTime, out Vector3 angles)
+    {
+        angles = default;
+        int recorded = replayId - DemoFormat.ReplayPlayerIdOffset;
+        if (recorded <= 0 || replayId >= DemoFormat.LiveEntityIdBase)
+            return false;
+        lock (_sync)
+        {
+            if (_viewHistoryCount == 0 || !float.IsFinite(replayTime))
+                return TryGetViewAngles(replayId, out angles);
+            // Newest first: the render clock sits a snapshot or two behind the newest stamp.
+            int newer = -1;
+            for (int n = _viewHistoryCount - 1; n >= 0; n--)
+            {
+                ViewSample s = ViewHistoryAt(n);
+                if (s.Time <= replayTime)
+                {
+                    bool have = s.Angles.TryGetValue(recorded, out angles);
+                    if (newer < 0)
+                        return have;
+                    ViewSample next = ViewHistoryAt(newer);
+                    if (next.Cut || !next.Angles.TryGetValue(recorded, out Vector3 b) || next.Time <= s.Time)
+                        return have;
+                    if (!have)
+                        return false;
+                    float f = Math.Clamp((replayTime - s.Time) / (next.Time - s.Time), 0f, 1f);
+                    angles = new Vector3(LerpAngle(angles.X, b.X, f), LerpAngle(angles.Y, b.Y, f), 0f);
+                    return true;
+                }
+                newer = n;
+            }
+            return ViewHistoryAt(0).Angles.TryGetValue(recorded, out angles); // older than the history: its oldest
+        }
+    }
+
+    /// <summary>[T78] One snapshot's view angles under its replay-clock stamp (recorded ids), and whether the snapshot
+    /// was a cut (the first after a seek or a teleporting copy).</summary>
+    private sealed class ViewSample
+    {
+        public float Time;
+        public bool Cut;
+        public readonly Dictionary<int, Vector3> Angles = new();
+    }
+
+    // About 1.8 s of 72 Hz snapshots: the render clock trails the newest stamp by one interpolation interval.
+    private const int ViewHistoryCapacity = 128;
+    private readonly ViewSample[] _viewHistory = new ViewSample[ViewHistoryCapacity];
+    private int _viewHistoryStart, _viewHistoryCount;
+
+    private ViewSample ViewHistoryAt(int n) => _viewHistory[(_viewHistoryStart + n) % ViewHistoryCapacity];
+
+    /// <summary>[T78] Keep this snapshot's view angles (lock held, from <see cref="CopyEntities"/>): the angles at the
+    /// sampled instant, blended by the same sub-tick <paramref name="fraction"/> the entity origins were.</summary>
+    private void RecordViewSample(float replayTime, float fraction, bool cut)
+    {
+        if (_viewAngles.Count == 0)
+        {
+            _viewHistoryCount = 0; // v2, or no player yet: no history (and no stale one after a seek)
+            return;
+        }
+        ViewSample sample;
+        if (_viewHistoryCount > 0 && ViewHistoryAt(_viewHistoryCount - 1).Time >= replayTime)
+        {
+            if (ViewHistoryAt(_viewHistoryCount - 1).Time > replayTime)
+                _viewHistoryCount = 0;           // the replay world's clock went back (a new world): start over
+            else
+                _viewHistoryCount--;             // the same stamp built twice: the newer copy wins
+        }
+        if (_viewHistoryCount == ViewHistoryCapacity)
+        {
+            _viewHistoryStart = (_viewHistoryStart + 1) % ViewHistoryCapacity;
+            _viewHistoryCount--;
+        }
+        int slot = (_viewHistoryStart + _viewHistoryCount) % ViewHistoryCapacity;
+        sample = _viewHistory[slot] ??= new ViewSample();
+        _viewHistoryCount++;
+        sample.Time = replayTime;
+        sample.Cut = cut;
+        sample.Angles.Clear();
+        bool blend = fraction > 0f && _nextViewValid;
+        foreach (KeyValuePair<int, Vector3> kv in _viewAngles)
+        {
+            Vector3 a = kv.Value;
+            if (blend && _nextViewAngles.TryGetValue(kv.Key, out Vector3 next))
+                a = new Vector3(LerpAngle(a.X, next.X, fraction), LerpAngle(a.Y, next.Y, fraction), 0f);
+            sample.Angles[kv.Key] = a;
         }
     }
 
@@ -799,7 +952,9 @@ public sealed class DemoPlayback : IReplayEntitySource, IReplayStateSource, IRep
 
     /// <summary>
     /// The notification packets (ReliableBundle: kill feed, centerprints, announcements) recorded in
-    /// (target − <see cref="RebuildWindowSeconds"/>, target], oldest first, each with its age at the target — exactly
+    /// (target − <see cref="RebuildWindowSeconds"/>, target], and the recorded chat in
+    /// (target − <see cref="ChatRebuildSeconds"/>, target] (a chat line outlives a kill-feed line on screen), oldest
+    /// first, each with its age at the target — exactly
     /// the notifications linear playback would have delivered over that span. Effect and sound bundles are left out:
     /// they are the transients a seek clears, and re-firing them is what §7 forbids. Reads the file directly from the
     /// keyframe before the window; the live cursor and entity state are untouched.
@@ -812,14 +967,16 @@ public sealed class DemoPlayback : IReplayEntitySource, IReplayStateSource, IRep
         // the state the replay boots into, before any viewer is connected), so linear play never delivers events
         // stamped on it and a rebuild must not invent them.
         double windowStart = Math.Max(targetTime - _rebuildWindow, _origin);
-        long c = _reader.TryFindKeyframeAtOrBefore((float)windowStart, out DemoFormat.KeyframeIndexEntry key)
+        double chatStart = Math.Max(targetTime - Math.Max(_rebuildWindow, _chatRebuildWindow), _origin);
+        double scanStart = Math.Min(windowStart, chatStart);
+        long c = _reader.TryFindKeyframeAtOrBefore((float)scanStart, out DemoFormat.KeyframeIndexEntry key)
             ? key.Offset
             : _reader.FirstFrameOffset;
         while (_reader.TryPeekFrameHead(c, out DemoFrameType type, out _, out float t, out long next))
         {
             if (t > targetTime + _epsilon)
                 break;
-            if (type != DemoFrameType.Event || t <= windowStart)
+            if (type != DemoFrameType.Event || t <= scanStart)
             {
                 c = next;
                 continue;
@@ -828,9 +985,10 @@ public sealed class DemoPlayback : IReplayEntitySource, IReplayStateSource, IRep
                 break;
             (byte[] packet, _) = DemoFormat.DecodeEventFrame(frame.Payload);
             DemoEventKind kind = DemoEventIndex.Classify(packet);
-            // [T78] Chat rides the rebuild beside the notifications: a line said 4 s before the target is on screen
-            // 4 s into its fade after the seek, as on first playback.
-            if (kind is not (DemoEventKind.ReliableBundle or DemoEventKind.ChatPrint))
+            // [T78] Chat rides the rebuild beside the notifications, over its own longer window: a line said 20 s
+            // before the target is on screen 20 s into its con_chattime after the seek, as on first playback.
+            if (kind == DemoEventKind.ChatPrint ? t <= chatStart
+                : kind != DemoEventKind.ReliableBundle || t <= windowStart)
                 continue;
             DemoEventIndex.RemapEntityIds(packet, RemapEventEntityId); // none today; keeps future types honest
             DemoEventIndex.RetagChat(packet);
@@ -935,6 +1093,7 @@ public sealed class DemoPlayback : IReplayEntitySource, IReplayStateSource, IRep
             bool lerp = fraction > 0.0;
             double sampledAt = lerp ? _currentTime + fraction * (_nextTime - _currentTime) : _currentTime;
             UpdateTimeOffset(replayServerTime - sampledAt);
+            RecordViewSample(replayServerTime, lerp ? (float)fraction : 0f, cut: _teleportNextCopy || _rebuiltSinceCopy);
 
             foreach (KeyValuePair<int, NetEntityState> kv in _current)
             {

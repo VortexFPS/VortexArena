@@ -43,8 +43,7 @@ public sealed partial class ServerNet
     // Replay: the recorded score blocks this snapshot sends (null = no recorded state, the live world's is used).
     private byte[]? _replayScoreInfo;
     private byte[]? _replayScoreboard;
-    private byte[]? _lastReplayMatchState;
-    private float _nextReplayMatchStateSend;
+    private readonly ReplayMatchClockGate _replayMatchClock = new();
     private int _lastReplayRadarVersion = -1;
 
     /// <summary>Distinct gate values for recorded blocks, so a peer's "last sent" from the live world can never equal
@@ -131,8 +130,8 @@ public sealed partial class ServerNet
     /// <summary>The current recording's radar graph (the RadarLinks packet without its control byte and sequence).</summary>
     private void RecordDemoRadarLinks(ReadOnlySpan<byte> packet)
     {
-        if (DemoSink is { } sink && packet.Length >= 5)
-            sink.RecordState(DemoStateChannel.RadarLinks, packet[5..]);
+        if (DemoSink is { } sink && packet.Length > DemoStateIndex.RadarLinksHeaderBytes)
+            sink.RecordState(DemoStateChannel.RadarLinks, DemoStateIndex.RadarLinksBody(packet));
     }
 
     /// <summary>
@@ -197,21 +196,16 @@ public sealed partial class ServerNet
 
     /// <summary>
     /// In a v3 replay, send the recorded match clock (rebased onto this world's clock) instead of the replay world's.
-    /// Returns false when there is none (not a replay, or a v2 demo), and the live path runs. Re-sent on any change of
-    /// the recorded block or a move of the rebased start of 50 ms or more (a pause or slow motion slides it), plus a
-    /// 1 s heartbeat for late joiners, like the live send.
+    /// Returns false when there is none (not a replay, or a v2 demo), and the live path runs. When it goes out, and
+    /// with which game start while paused, is <see cref="ReplayMatchClockGate"/>'s call: about 2.5 resends a second
+    /// while paused (not one every few ticks as the offset slides), changes at once, a 1 s heartbeat otherwise.
     /// </summary>
     private bool TrySendReplayMatchState()
     {
-        if (ReplaySource is not IReplayStateSource rs || rs.RebasedMatchState() is not { } packet)
+        if (ReplaySource is not IReplayStateSource rs || rs.RebasedMatchState() is not { } rebased)
             return false;
-        bool due = _world.Time >= _nextReplayMatchStateSend;
-        if (!due && _lastReplayMatchState is { } last && last.Length == packet.Length
-            && last.AsSpan(DemoStateIndex.MatchStateGameStartOffset + 4).SequenceEqual(packet.AsSpan(DemoStateIndex.MatchStateGameStartOffset + 4))
-            && MathF.Abs(DemoStateIndex.MatchStateGameStart(last) - DemoStateIndex.MatchStateGameStart(packet)) < 0.05f)
+        if (_replayMatchClock.Next(rebased, _world.Time, rs.MatchClockFrozen) is not { } packet)
             return true;
-        _lastReplayMatchState = packet;
-        _nextReplayMatchStateSend = _world.Time + 1f;
         foreach (PeerState st in _peers.Values)
             if (st.Accepted && st.Player is not null)
                 SendPacket(st.PeerId, packet, reliable: true);

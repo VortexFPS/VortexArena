@@ -921,6 +921,13 @@ public static class DemoFormat
                     long end = start + length;
                     if (end > _stream.Length)
                         return;
+                    if (length > MaxSectionBytes)
+                    {
+                        // Far beyond anything a recorder writes: skipped by length, never allocated (an untrusted
+                        // file must not make a menu peek allocate up to its own size, or overflow an int cast).
+                        _stream.Position = end;
+                        continue;
+                    }
                     byte[] body = _in.ReadBytes((int)length);
                     try
                     {
@@ -940,11 +947,15 @@ public static class DemoFormat
                     _stream.Position = end;
                 }
             }
-            catch (EndOfStreamException)
+            catch (Exception ex) when (ex is EndOfStreamException or IOException or ArgumentException)
             {
-                // truncated trailer: what was read stands
+                // truncated or unreadable trailer: what was read stands
             }
         }
+
+        /// <summary>[T78] The largest trailer section a reader loads (64 MiB). A multi-hour recording's loop index or
+        /// marker list is a few MB at most; a larger declared length is skipped as if unknown.</summary>
+        public const uint MaxSectionBytes = 64u * 1024 * 1024;
 
         private void RebuildIndexByScan()
         {

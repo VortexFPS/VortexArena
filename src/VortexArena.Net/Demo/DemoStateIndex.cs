@@ -17,9 +17,93 @@ public static class DemoStateIndex
     public const byte ControlMatchState = 18;
     public const byte ControlRadarLinks = 23;
 
-    /// <summary>Byte offset of the game-start time in a MatchState packet (control byte, then the float).
-    /// <c>ServerNet.SendMatchState</c> writes it first; keep it first.</summary>
-    public const int MatchStateGameStartOffset = 1;
+    /// <summary>Byte offset of the game-start time in a MatchState packet (control byte, then the float) — the
+    /// shared layout's (<see cref="MatchStateWire.GameStartPacketOffset"/>).</summary>
+    public const int MatchStateGameStartOffset = MatchStateWire.GameStartPacketOffset;
+
+    /// <summary>A RadarLinks packet's header: the control byte and the sender's 32-bit sequence. The demo records
+    /// the graph without it (<see cref="RadarLinksBody"/>) and a replay re-heads it under its own sequence.</summary>
+    public const int RadarLinksHeaderBytes = 1 + 4;
+
+    /// <summary>One radar link on the wire: two (x, y, team) endpoints, floats and a byte each.</summary>
+    private const int RadarLinkBytes = 2 * (4 + 4 + 1);
+
+    /// <summary>Write a RadarLinks header (the live send and <see cref="EncodeRadarLinks"/> share it, so
+    /// <see cref="RadarLinksHeaderBytes"/> is what both write).</summary>
+    public static void WriteRadarLinksHeader(BitWriter w, byte control, uint sequence)
+    {
+        w.WriteByte(control);
+        w.WriteLong(unchecked((int)sequence));
+    }
+
+    /// <summary>The graph of a RadarLinks packet without its header — what a recording stores. Empty when short.</summary>
+    public static ReadOnlySpan<byte> RadarLinksBody(ReadOnlySpan<byte> packet)
+        => packet.Length > RadarLinksHeaderBytes ? packet[RadarLinksHeaderBytes..] : ReadOnlySpan<byte>.Empty;
+
+    /// <summary>
+    /// Whether a recorded state block has exactly the structure its channel's reader expects, no more and no less.
+    /// A demo is an untrusted file and these blocks go to every viewer: the score blocks are spliced into the middle
+    /// of each snapshot (a block one byte long or short shifts every field after it — the entity section included),
+    /// and the match clock and radar graph are sent as whole packets (a MatchState block that does not start with its
+    /// own control byte would let a file send viewers any packet type, reliably). Playback drops a block that fails;
+    /// the viewer keeps the previous one. Walks the layout without needing this build's score columns to match the
+    /// recording's (the column count is in the block).
+    /// </summary>
+    public static bool IsWellFormed(DemoStateChannel channel, ReadOnlySpan<byte> block)
+    {
+        var r = new BitReader(block);
+        switch (channel)
+        {
+            case DemoStateChannel.ScoreInfo:
+                return ScoreInfoBlock.Deserialize(ref r) is not null && r.Remaining == 0;
+            case DemoStateChannel.Scoreboard:
+                return WalkScoreboard(ref r) && r.Remaining == 0;
+            case DemoStateChannel.MatchState:
+                if (block.Length == 0 || r.ReadByte() != ControlMatchState)
+                    return false;
+                return MatchStateWire.TryRead(ref r, out _) && r.Remaining == 0;
+            case DemoStateChannel.RadarLinks:
+                return block.Length >= 1 && block.Length == 1 + block[0] * RadarLinkBytes;
+            default:
+                return false;
+        }
+    }
+
+    /// <summary>The scoreboard block's structure (<see cref="ScoreboardBlock.Serialize"/>), fields skipped.</summary>
+    private static bool WalkScoreboard(ref BitReader r)
+    {
+        int columns = r.ReadByte();
+        r.ReadULong();                       // layout hash
+        if (columns > 64)
+            return false;
+        int rows = r.ReadByte();
+        for (int i = 0; i < rows && !r.BadRead; i++)
+        {
+            r.ReadUShort(); r.ReadString(); r.ReadByte(); r.ReadBool(); r.ReadByte(); r.ReadByte(); r.ReadUShort();
+            for (int c = 0; c < columns; c++)
+                r.ReadInt24();
+        }
+        int teams = r.ReadByte();
+        for (int i = 0; i < teams && !r.BadRead; i++)
+        {
+            r.ReadByte();
+            r.ReadInt24();
+        }
+        int rankings = r.ReadByte();
+        for (int i = 0; i < rankings && !r.BadRead; i++)
+        {
+            r.ReadInt24();
+            r.ReadString();
+        }
+        r.ReadInt24(); r.ReadString(); r.ReadInt24(); r.ReadString(); // speed award
+        int items = r.ReadByte();
+        for (int i = 0; i < items && !r.BadRead; i++)
+        {
+            r.ReadString();
+            r.ReadUShort();
+        }
+        return !r.BadRead;
+    }
 
     /// <summary>
     /// Rewrite every row's player net id in a <see cref="ScoreboardBlock"/> payload through <paramref name="remap"/>,
@@ -54,12 +138,13 @@ public static class DemoStateIndex
     }
 
     /// <summary>A copy of a recorded MatchState packet with its game-start time moved by <paramref name="offset"/>
-    /// seconds. A zero game start ("not started") stays zero, the same rule as every other rebased time.</summary>
-    public static byte[] RebaseMatchState(ReadOnlySpan<byte> packet, double offset)
+    /// seconds, or null when the bytes are not a MatchState packet at all (never pass anything else through as a
+    /// "match clock"). A zero game start ("not started") stays zero, the same rule as every other rebased time.</summary>
+    public static byte[]? RebaseMatchState(ReadOnlySpan<byte> packet, double offset)
     {
+        if (packet.Length < MatchStateGameStartOffset + 4 || packet[0] != ControlMatchState)
+            return null;
         byte[] copy = packet.ToArray();
-        if (copy.Length < MatchStateGameStartOffset + 4 || copy[0] != ControlMatchState)
-            return copy;
         Span<byte> at = copy.AsSpan(MatchStateGameStartOffset, 4);
         float start = BinaryPrimitives.ReadSingleLittleEndian(at);
         if (start != 0f && float.IsFinite(start))
@@ -77,9 +162,8 @@ public static class DemoStateIndex
     /// <paramref name="sequence"/> (the viewer drops anything not newer than what it has).</summary>
     public static byte[] EncodeRadarLinks(ReadOnlySpan<byte> body, uint sequence)
     {
-        var w = new BitWriter(8 + body.Length);
-        w.WriteByte(ControlRadarLinks);
-        w.WriteLong(unchecked((int)sequence));
+        var w = new BitWriter(RadarLinksHeaderBytes + body.Length);
+        WriteRadarLinksHeader(w, ControlRadarLinks, sequence);
         w.WriteBytes(body);
         return w.ToArray();
     }

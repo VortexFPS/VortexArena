@@ -1905,23 +1905,25 @@ public sealed partial class ServerNet : IDisposable
 
         _scratchWriter.Reset();
         _scratchWriter.WriteByte((byte)NetControl.MatchState);
-        _scratchWriter.WriteFloat(gameStart);
-        _scratchWriter.WriteFloat(timeLimitSec);
-        _scratchWriter.WriteBool(warmup);
-        _scratchWriter.WriteFloat(warmupLimit);
-        _scratchWriter.WriteBool(intermission);
-        _scratchWriter.WriteString(nextMap);
-        _scratchWriter.WriteLong(overtimes); // 32-bit: OVERTIME_SUDDENDEATH (1<<24) exceeds the 24-bit range
-        // [W14a] QC randomseed.cnt (0..65535) — APPENDED at the END (an old client stops reading before this and is
-        // unaffected; ClientNet.HandleMatchState reads it in this same trailing position). Reserve a comment for any
-        // future trailing match-state field: it MUST go AFTER this and be read in the same order.
-        _scratchWriter.WriteUShort(randomSeed);
-        _scratchWriter.WriteLong(monstersTotal);
-        _scratchWriter.WriteLong(monstersKilled);
-        _scratchWriter.WriteLong(secretsTotal);
-        _scratchWriter.WriteLong(secretsFound);
-        _scratchWriter.WriteULong((uint)mapWeapons);
-        _scratchWriter.WriteULong((uint)(mapWeapons >> 32));
+        // [T78] The body layout is MatchStateWire (shared with ClientNet.HandleMatchState and the demo's rebase of
+        // the game start, which must stay the first field). [W14a] randomSeed and everything after it are trailing
+        // fields an old client stops reading before; any future field goes after them, in MatchStateWire.
+        new MatchStateWire
+        {
+            GameStart = gameStart,
+            TimeLimitSeconds = timeLimitSec,
+            Warmup = warmup,
+            WarmupLimit = warmupLimit,
+            Intermission = intermission,
+            NextMap = nextMap,
+            Overtimes = overtimes,
+            RandomSeed = randomSeed,
+            MonstersTotal = monstersTotal,
+            MonstersKilled = monstersKilled,
+            SecretsTotal = secretsTotal,
+            SecretsFound = secretsFound,
+            MapWeaponBits = mapWeapons,
+        }.Write(_scratchWriter);
         RecordDemoMatchState(_scratchWriter.WrittenSpan); // [T78] the demo keeps the match clock (game start stays first)
 
         foreach (PeerState st in _peers.Values)   // real network peers (matches BroadcastSnapshots; excludes bots)
@@ -2345,8 +2347,8 @@ public sealed partial class ServerNet : IDisposable
 
         int count = System.Math.Min(_radarLinkScratch.Count, 255);
         _scratchWriter.Reset();
-        _scratchWriter.WriteByte((byte)NetControl.RadarLinks);
-        _scratchWriter.WriteLong(unchecked((int)++_radarLinkSequence));
+        // [T78] The header layout is shared with the demo's recorded graph (DemoStateIndex.RadarLinksHeaderBytes).
+        VortexArena.Net.Demo.DemoStateIndex.WriteRadarLinksHeader(_scratchWriter, (byte)NetControl.RadarLinks, ++_radarLinkSequence);
         _scratchWriter.WriteByte((byte)count);
         for (int i = 0; i < count; i++)
         {

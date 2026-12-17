@@ -1185,7 +1185,7 @@ public partial class ClientWorld : Node3D
                 _loopScratch.Add(kv.Key);
                 continue;
             }
-            ls.SilentTime += delta;
+            ls.SilentTime += delta * ClientRenderTime.LoopKeepaliveScale; // [T78] a paused replay holds its loops
             if (ls.SilentTime > LoopKeepaliveTimeout)
             {
                 _loopScratch.Add(kv.Key);

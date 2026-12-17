@@ -1,5 +1,6 @@
 using Godot;
 using VortexArena.Formats.Bsp;
+using VortexArena.Formats.Vmap;
 using VortexArena.Game.Menu;
 
 namespace VortexArena.Game;
@@ -238,6 +239,26 @@ public static class WorldTint
         System.Collections.Generic.IReadOnlyDictionary<string, string> ws = FindWorldspawn(bsp);
         (Color mapColor, float mapStrength) = ReadTintKeys(ws, "_map_tint", "_map_tint_strength");
         (Color sceneColor, float sceneStrength) = ReadTintKeys(ws, "_scene_tint", "_scene_tint_strength");
+        SetMapTint(mapColor, mapStrength);
+        SetEntityTint(sceneColor, sceneStrength);
+    }
+
+    /// <summary>
+    /// <see cref="VmapDocument"/> counterpart of <see cref="ApplyWorldspawn(BspData?)"/>: applies worldspawn
+    /// <c>_map_tint</c> / <c>_scene_tint</c> keys or resets both tints to identity.
+    /// </summary>
+    public static void ApplyWorldspawn(VmapDocument? doc)
+    {
+        EnsureRegistered();
+        _unlitMap = false;
+        if (doc is null || doc.Entities.Count == 0)
+        {
+            Reset();
+            return;
+        }
+        VmapEntity ws = doc.Worldspawn() ?? doc.Entities[0];
+        (Color mapColor, float mapStrength) = ReadTintKeys(ws.Fields, "_map_tint", "_map_tint_strength");
+        (Color sceneColor, float sceneStrength) = ReadTintKeys(ws.Fields, "_scene_tint", "_scene_tint_strength");
         SetMapTint(mapColor, mapStrength);
         SetEntityTint(sceneColor, sceneStrength);
     }

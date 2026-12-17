@@ -503,7 +503,7 @@ public sealed class AssetLoader
             {
                 IqmData iqm = IqmReader.Read(bytes);
                 IReadOnlyList<FrameGroup>? groups = LoadFrameGroups(key);
-                SkinFile? skin = LoadSkin(key, skinIndex);
+                SkinFile? skin = _assets.LoadModelSkin(key, skinIndex);
                 // The factory returns a fresh NODE per call (nodes can't share tree positions) but captures one
                 // SharedSkinnedGeometry, so the vertex work + GPU upload happen on the first build only and
                 // every later instance of this (model, skin) binds the same ArrayMesh — 69 of the shipped
@@ -524,7 +524,7 @@ public sealed class AssetLoader
             if (magic.StartsWith(MagicMd3, StringComparison.Ordinal))
             {
                 Md3Data md3 = Md3Reader.Read(bytes);
-                SkinFile? skin = LoadSkin(key, skinIndex);
+                SkinFile? skin = _assets.LoadModelSkin(key, skinIndex);
                 IReadOnlyList<FrameGroup>? groups = LoadFrameGroups(key);
                 return new ModelParse(() => Md3Builder.Build(md3, _assets, skin, groups),
                                       Md3Builder.EffectiveMaterials(md3, skin));
@@ -675,7 +675,7 @@ public sealed class AssetLoader
             {
                 Prof.Event($"anim cache HIT {key}");
                 return new SkeletalModelParse(hit.Iqm, hit.Groups, LoadModelInfo(vpath, skinIndex),
-                    LoadSkin(key, skinIndex), hit.Anims, hit.DefaultClip, $"{key}#{skinIndex}");
+                    _assets.LoadModelSkin(key, skinIndex), hit.Anims, hit.DefaultClip, $"{key}#{skinIndex}");
             }
         }
 
@@ -708,7 +708,7 @@ public sealed class AssetLoader
             // the mid-match model-build stall class (perf 2026-08-02: the deterministic ~600-860 ms t≈23 hitch).
             // Print who missed on which loader so a cold-cache anomaly names itself in the session stdout.
             GD.Print($"[AssetLoader] skeletal parse MISS '{key}' ({DescribeSkeletalParseCache()})");
-            return new SkeletalModelParse(iqm, groups, LoadModelInfo(vpath, skinIndex), LoadSkin(key, skinIndex),
+            return new SkeletalModelParse(iqm, groups, LoadModelInfo(vpath, skinIndex), _assets.LoadModelSkin(key, skinIndex),
                 anims, defaultClip, $"{key}#{skinIndex}");
         }
         catch (Exception ex) { GD.PrintErr($"[AssetLoader] skeletal model '{key}' parse failed: {ex.Message}"); return null; }
@@ -1099,26 +1099,6 @@ public sealed class AssetLoader
         }
     }
 
-    /// <summary>
-    /// Load and parse the model's <c>_N.skin</c> sidecar (e.g. <c>player.iqm_0.skin</c>): per-mesh material
-    /// overrides for the requested skin variant. Returns null when there is no matching skin file.
-    /// </summary>
-    private SkinFile? LoadSkin(string modelKey, int skinIndex)
-    {
-        // DP convention: "<modelname>_<index>.skin" (the index after the full filename, including extension).
-        string sidecar = $"{modelKey}_{skinIndex}.skin";
-        if (!_vfs.Exists(sidecar))
-            return null;
-        try
-        {
-            return SkinFile.Parse(_vfs.ReadText(sidecar));
-        }
-        catch (Exception ex)
-        {
-            GD.PrintErr($"[AssetLoader] skin '{sidecar}' failed: {ex.Message}");
-            return null;
-        }
-    }
 
     // =============================================================================================
     //  Enumeration helpers (used by the offline converter)

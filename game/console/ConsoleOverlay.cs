@@ -147,7 +147,9 @@ public partial class ConsoleOverlay : CanvasLayer
         _localRouter = localRouter;
         _remoteSender = remoteSender;
         _commands = new ConsoleCommands(interp, cvars, Print, Clear, localRouter, remoteSender);
-        _commands.MapExists = map => MenuState.Vfs?.Exists($"maps/{map}.bsp") == true;
+        _commands.BindKeyName = BindInput.TranslateEngineKey;
+        _commands.MapExists = map => VortexArena.Formats.Vmap.VmapMapSource.MapExists(
+            map, MenuState.Vfs, VortexArena.Game.Vmap.VmapService.FindPackage);
         _commands.MapSupportsGametype = map =>
         {
             string mode = Common.Menu.MapInfoBackend.ConfiguredGametype(cvars);

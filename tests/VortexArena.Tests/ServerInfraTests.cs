@@ -370,6 +370,27 @@ public class ServerInfraTests
     }
 
     [Fact]
+    public void Cheats_Setpos_RequiresSvCheatsAndMovesPlayer()
+    {
+        var c = new Cheats();
+        Cvars.Set("sv_cheats", "0");
+        c.Init();
+        var p = NewPlayer();
+        p.Origin = new Vector3(10f, 20f, 30f);
+        p.Velocity = new Vector3(100f, 0f, 0f);
+        Assert.False(c.Command(p, new[] { "setpos", "1216", "312", "-7" }));
+        Assert.Equal(new Vector3(10f, 20f, 30f), p.Origin);
+
+        Cvars.Set("sv_cheats", "1");
+        c.Init();
+        Assert.True(c.Command(p, new[] { "setpos", "1216", "312", "-7" }));
+        Assert.Equal(new Vector3(1216f, 312f, -7f), p.Origin);
+        Assert.Equal(Vector3.Zero, p.Velocity);
+        Assert.True(p.AntilagNeedsClear);
+        Assert.Equal(1, c.CheatCountTotal);
+    }
+
+    [Fact]
     public void Cheats_NoclipAndFlyToggle()
     {
         var c = new Cheats();

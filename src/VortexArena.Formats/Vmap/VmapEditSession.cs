@@ -77,6 +77,14 @@ public readonly struct VmapSelection
     public bool IsEmpty => Kind == VmapSelectionKind.None;
 }
 
+/// <summary>Which history track an integrated undo/redo step acted upon (backlog T9).</summary>
+public enum VmapUndoStepKind
+{
+    None,
+    Edit,
+    Selection,
+}
+
 /// <summary>
 /// An editing session over one document: the op journal with undo/redo, and the current selection.
 ///
@@ -92,9 +100,17 @@ public sealed class VmapEditSession
 {
     private readonly List<Entry> _undo = new();
     private readonly List<Entry> _redo = new();
+    private readonly List<SelectionEntry> _selUndo = new();
+    private readonly List<SelectionEntry> _selRedo = new();
+    private VmapSelection[] _selBaseline = Array.Empty<VmapSelection>();
+    private long _timelineSeq;
+    private readonly VmapIncrementalTracker _incremental = new();
 
     /// <summary>Maximum retained undo steps; older entries are dropped from the bottom.</summary>
     public int UndoLimit { get; set; } = 256;
+
+    /// <summary>Maximum retained selection undo steps (backlog T9); older entries are dropped from the bottom.</summary>
+    public int SelectionUndoLimit { get; set; } = 256;
 
     public VmapEditSession(VmapDocument document)
         => Document = document ?? throw new ArgumentNullException(nameof(document));
@@ -107,14 +123,75 @@ public sealed class VmapEditSession
     /// <summary>True when the document has changes not yet written to disk.</summary>
     public bool IsDirty { get; private set; }
 
+    /// <summary>
+    /// Monotonic counter incremented ONLY when brushes, patches, entities, groups, or blend layouts mutate —
+    /// NEVER when a pure block-layer op runs. Lets hosts and tests verify that placing/breaking blocks does not
+    /// trigger an 880 ms brush world rebuild.
+    /// </summary>
+    public uint GeometryVersion { get; private set; }
+
+    /// <summary>True when the most recent <see cref="Apply"/>, <see cref="Undo"/>, or <see cref="Redo"/> mutated brush/patch/entity/group/blend geometry.</summary>
+    public bool LastTransitionTouchedBrushes { get; private set; }
+
+    /// <summary>True when the most recent <see cref="Apply"/>, <see cref="Undo"/>, or <see cref="Redo"/> mutated <see cref="VmapDocument.Blocks"/>.</summary>
+    public bool LastTransitionTouchedBlocks { get; private set; }
+
+    /// <summary>True when the most recent <see cref="Apply"/>, <see cref="Undo"/>, or <see cref="Redo"/> mutated <see cref="VmapDocument.Decor"/>.</summary>
+    public bool LastTransitionTouchedDecor { get; private set; }
+
     public bool CanUndo => _undo.Count > 0;
     public bool CanRedo => _redo.Count > 0;
+
+    /// <summary>True when at least one selection change can be undone (backlog T9).</summary>
+    public bool CanUndoSelection => _selUndo.Count > 0;
+
+    /// <summary>True when at least one undone selection change can be redone (backlog T9).</summary>
+    public bool CanRedoSelection => _selRedo.Count > 0;
+
+    /// <summary>Number of recorded selection undo entries currently retained.</summary>
+    public int SelectionUndoCount => _selUndo.Count;
+
+    /// <summary>Number of selection redo entries currently retained.</summary>
+    public int SelectionRedoCount => _selRedo.Count;
+
+    /// <summary>True when either an edit or a selection change can be undone on the integrated timeline.</summary>
+    public bool CanUndoWithSelection => CanUndo || CanUndoSelection;
+
+    /// <summary>True when either an edit or a selection change can be redone on the integrated timeline.</summary>
+    public bool CanRedoWithSelection => CanRedo || CanRedoSelection;
 
     /// <summary>Label of the next undo step, for the HUD ("Undo: Push face...").</summary>
     public string? UndoLabel => _undo.Count > 0 ? _undo[^1].Label : null;
 
     /// <summary>Label of the next redo step.</summary>
     public string? RedoLabel => _redo.Count > 0 ? _redo[^1].Label : null;
+
+    /// <summary>Label of the next selection undo step (backlog T9).</summary>
+    public string? SelectionUndoLabel => _selUndo.Count > 0 ? _selUndo[^1].Label : null;
+
+    /// <summary>Label of the next selection redo step (backlog T9).</summary>
+    public string? SelectionRedoLabel => _selRedo.Count > 0 ? _selRedo[^1].Label : null;
+
+    /// <summary>Label of the next step on the integrated edit + selection undo timeline.</summary>
+    public string? UndoWithSelectionLabel => NextUndoIsSelection() ? SelectionUndoLabel : UndoLabel;
+
+    /// <summary>Label of the next step on the integrated edit + selection redo timeline.</summary>
+    public string? RedoWithSelectionLabel => NextRedoIsSelection() ? SelectionRedoLabel : RedoLabel;
+
+    /// <summary>True when pending changes since the last drain require a full world rebuild (backlog P7).</summary>
+    public bool FullRebuildRequired => _incremental.FullRebuildRequired;
+
+    /// <summary>Flag that the next world refresh must perform a full rebuild.</summary>
+    public void MarkFullRebuildRequired() => _incremental.MarkFullRebuildRequired();
+
+    /// <summary>
+    /// Drain all spatial cells dirtied since the last call (backlog P7).
+    /// Returns the dirty cell set at <paramref name="cellSize"/> (padded by
+    /// <see cref="VmapIncrementalTracker.BoundaryPadding"/>) and sets <paramref name="fullRebuild"/> when global
+    /// state changed or dirty cells exceed 50% of occupied cells.
+    /// </summary>
+    public HashSet<(int X, int Y, int Z)> ConsumeDirtyCells(float cellSize, out bool fullRebuild)
+        => _incremental.ConsumeDirtyCells(Document, cellSize, out fullRebuild);
 
     /// <summary>
     /// Apply an op. On success it is journalled and the redo stack is cleared (the standard linear-history
@@ -149,9 +226,21 @@ public sealed class VmapEditSession
         var idsBefore = new HashSet<int>(Document.Brushes.Select(b => b.Id));
         var patchIdsBefore = new HashSet<int>(Document.Patches.Select(p => p.Id));
         var entityIdsBefore = new HashSet<int>(Document.Entities.Select(e => e.Id));
+        List<(int Id, int Width, int Height)>? blendLayoutBefore = CaptureBlendLayout(Document);
+        List<(int Id, string Name, bool Hidden)>? groupLayoutBefore = CaptureGroupLayout(Document);
 
+        uint blockVersionBefore = Document.Blocks.BlockVersion;
+        uint decorVersionBefore = Document.Decor.DecorVersion;
         if (!op.Apply(Document))
             return false;
+
+        VmapBlockDelta? blockDelta = (op as IVmapBlockOp)?.LastBlockDelta;
+        bool touchedBlocks = (blockDelta is { IsEmpty: false }) || Document.Blocks.BlockVersion != blockVersionBefore;
+
+        VmapDecorDelta? decorDelta = (op as IVmapDecorOp)?.LastDecorDelta;
+        bool touchedDecor = (decorDelta is { IsEmpty: false }) || Document.Decor.DecorVersion != decorVersionBefore;
+
+        bool unsnapshottedRemoval = false;
 
         // Fold in anything the op created or removed that its declared set did not cover.
         foreach (VmapBrush b in Document.Brushes)
@@ -159,14 +248,20 @@ public sealed class VmapEditSession
                 before[b.Id] = null;                       // created: undo removes it
         foreach (int id in idsBefore)
             if (Document.FindBrush(id) is null && !before.ContainsKey(id))
+            {
                 before[id] = null;                          // removed but unsnapshotted: cannot restore
+                unsnapshottedRemoval = true;
+            }
 
         foreach (VmapPatch p in Document.Patches)
             if (!patchIdsBefore.Contains(p.Id))
                 patchBefore[p.Id] = null;
         foreach (int id in patchIdsBefore)
             if (Document.FindPatch(id) is null && !patchBefore.ContainsKey(id))
+            {
                 patchBefore[id] = null;
+                unsnapshottedRemoval = true;
+            }
 
         foreach (VmapEntity e in Document.Entities)
             if (!entityIdsBefore.Contains(e.Id))
@@ -175,10 +270,39 @@ public sealed class VmapEditSession
             if (Document.FindEntity(id) is null && !entityBefore.ContainsKey(id))
                 entityBefore[id] = null;
 
-        _undo.Add(new Entry(op.Describe(), before, Snapshot(before.Keys.ToList()),
-            patchBefore, SnapshotPatches(patchBefore.Keys.ToList()),
-            entityBefore, SnapshotEntities(entityBefore.Keys.ToList()),
-            blendBefore, SnapshotBlend(op.TouchedBlendRegions)));
+        Dictionary<int, VmapBrush?> after = Snapshot(before.Keys.ToList());
+        Dictionary<int, VmapPatch?> patchAfter = SnapshotPatches(patchBefore.Keys.ToList());
+        Dictionary<int, VmapEntity?> entityAfter = SnapshotEntities(entityBefore.Keys.ToList());
+        List<BlendPatch> blendAfter = SnapshotBlend(op.TouchedBlendRegions);
+
+        bool requiresFullRebuild = unsnapshottedRemoval
+            || !BlendLayoutsEqual(blendLayoutBefore, Document)
+            || !GroupLayoutsEqual(groupLayoutBefore, Document)
+            || EntitiesChangedMetadata(entityBefore, entityAfter);
+
+        bool touchedBrushes = requiresFullRebuild
+            || before.Count > 0 || after.Count > 0
+            || patchBefore.Count > 0 || patchAfter.Count > 0
+            || entityBefore.Count > 0 || entityAfter.Count > 0;
+
+        if (touchedBrushes)
+        {
+            RecordDirtyTransition(before, after, patchBefore, patchAfter, requiresFullRebuild);
+            GeometryVersion++;
+        }
+
+        LastTransitionTouchedBrushes = touchedBrushes;
+        LastTransitionTouchedBlocks = touchedBlocks;
+        LastTransitionTouchedDecor = touchedDecor;
+
+        _undo.Add(new Entry(op.Describe(), before, after,
+            patchBefore, patchAfter,
+            entityBefore, entityAfter,
+            blendBefore, blendAfter,
+            requiresFullRebuild,
+            ++_timelineSeq,
+            blockDelta,
+            decorDelta));
         if (_undo.Count > UndoLimit)
             _undo.RemoveAt(0);
 
@@ -193,6 +317,7 @@ public sealed class VmapEditSession
                 _branches.RemoveAt(0);
             _redo.Clear();
         }
+        _selRedo.Clear();
 
         IsDirty = true;
         Applied?.Invoke(op);
@@ -308,6 +433,17 @@ public sealed class VmapEditSession
     public event Action<IReadOnlyList<int>, IReadOnlyList<int>, IReadOnlyList<int>,
         IReadOnlyList<VmapBlendRegion>>? Restored;
 
+    /// <summary>
+    /// Raised after an undo, redo, or history jump restored block-layer changes (backlog K1 co-editing).
+    /// Separate from <see cref="Restored"/> so existing brush/patch/entity subscribers stay unchanged.
+    /// </summary>
+    public event Action<VmapBlockDelta>? BlocksRestored;
+
+    /// <summary>
+    /// Raised after an undo, redo, or history jump restored procedural decoration state (backlog D9 / D13).
+    /// </summary>
+    public event Action<VmapDecorDelta>? DecorRestored;
+
     /// <summary>Roll back the most recent op.</summary>
     public bool Undo()
     {
@@ -319,9 +455,38 @@ public sealed class VmapEditSession
         RestorePatches(e.PatchesBefore);
         RestoreEntities(e.EntitiesBefore);
         RestoreBlend(e.BlendBefore);
+        bool touchedBlocks = e.BlockDelta is { IsEmpty: false };
+        if (touchedBlocks)
+            e.BlockDelta!.ApplyUndo(Document.Blocks);
+
+        bool touchedDecor = e.DecorDelta is { IsEmpty: false };
+        if (touchedDecor)
+            e.DecorDelta!.ApplyUndo(Document.Decor);
+
+        bool requiresFull = e.RequiresFullRebuild
+            || e.BlendBefore.Count > 0 || e.BlendAfter.Count > 0
+            || EntitiesChangedMetadata(e.EntitiesAfter, e.EntitiesBefore);
+        bool touchedBrushes = requiresFull
+            || e.Before.Count > 0 || e.After.Count > 0
+            || e.PatchesBefore.Count > 0 || e.PatchesAfter.Count > 0
+            || e.EntitiesBefore.Count > 0 || e.EntitiesAfter.Count > 0;
+        if (touchedBrushes)
+        {
+            RecordDirtyTransition(e.After, e.Before, e.PatchesAfter, e.PatchesBefore, requiresFull);
+            GeometryVersion++;
+        }
+
+        LastTransitionTouchedBrushes = touchedBrushes;
+        LastTransitionTouchedBlocks = touchedBlocks;
+        LastTransitionTouchedDecor = touchedDecor;
+
         _redo.Add(e);
         IsDirty = true;
         RaiseRestored(e);
+        if (touchedBlocks)
+            BlocksRestored?.Invoke(e.BlockDelta!);
+        if (touchedDecor)
+            DecorRestored?.Invoke(e.DecorDelta!);
         return true;
     }
 
@@ -336,9 +501,38 @@ public sealed class VmapEditSession
         RestorePatches(e.PatchesAfter);
         RestoreEntities(e.EntitiesAfter);
         RestoreBlend(e.BlendAfter);
+        bool touchedBlocks = e.BlockDelta is { IsEmpty: false };
+        if (touchedBlocks)
+            e.BlockDelta!.ApplyRedo(Document.Blocks);
+
+        bool touchedDecor = e.DecorDelta is { IsEmpty: false };
+        if (touchedDecor)
+            e.DecorDelta!.ApplyRedo(Document.Decor);
+
+        bool requiresFull = e.RequiresFullRebuild
+            || e.BlendBefore.Count > 0 || e.BlendAfter.Count > 0
+            || EntitiesChangedMetadata(e.EntitiesBefore, e.EntitiesAfter);
+        bool touchedBrushes = requiresFull
+            || e.Before.Count > 0 || e.After.Count > 0
+            || e.PatchesBefore.Count > 0 || e.PatchesAfter.Count > 0
+            || e.EntitiesBefore.Count > 0 || e.EntitiesAfter.Count > 0;
+        if (touchedBrushes)
+        {
+            RecordDirtyTransition(e.Before, e.After, e.PatchesBefore, e.PatchesAfter, requiresFull);
+            GeometryVersion++;
+        }
+
+        LastTransitionTouchedBrushes = touchedBrushes;
+        LastTransitionTouchedBlocks = touchedBlocks;
+        LastTransitionTouchedDecor = touchedDecor;
+
         _undo.Add(e);
         IsDirty = true;
         RaiseRestored(e);
+        if (touchedBlocks)
+            BlocksRestored?.Invoke(e.BlockDelta!);
+        if (touchedDecor)
+            DecorRestored?.Invoke(e.DecorDelta!);
         return true;
     }
 
@@ -386,15 +580,16 @@ public sealed class VmapEditSession
         return ids;
     }
 
-    /// <summary>Replace the selection with a single item (a plain click).</summary>
+    /// <summary>Replace the selection with a single item (a plain click) and record it in selection history.</summary>
     public void Select(VmapSelection selection)
     {
         Selection.Clear();
         if (!selection.IsEmpty)
             Selection.Add(selection);
+        RecordSelectionSnapshot();
     }
 
-    /// <summary>Add to / remove from the selection (a shift-click).</summary>
+    /// <summary>Add to / remove from the selection (a shift-click) and record it in selection history.</summary>
     public void ToggleSelect(VmapSelection selection)
     {
         if (selection.IsEmpty)
@@ -404,6 +599,248 @@ public sealed class VmapEditSession
             Selection.RemoveAt(existing);
         else
             Selection.Add(selection);
+        RecordSelectionSnapshot();
+    }
+
+    /// <summary>Replace the selection with <paramref name="items"/> and record a single selection undo step.</summary>
+    public bool SetSelection(IEnumerable<VmapSelection> items, string? label = null)
+    {
+        ArgumentNullException.ThrowIfNull(items);
+        Selection.Clear();
+        foreach (VmapSelection item in items)
+        {
+            if (!item.IsEmpty)
+                Selection.Add(item);
+        }
+        return RecordSelectionSnapshot(label);
+    }
+
+    /// <summary>Clear the current selection and record a single selection undo step.</summary>
+    public bool ClearSelection(string? label = null)
+    {
+        if (Selection.Count == 0)
+            return false;
+        Selection.Clear();
+        return RecordSelectionSnapshot(label ?? "Clear selection");
+    }
+
+    /// <summary>
+    /// Snapshot the current <see cref="Selection"/> onto the bounded selection undo stack (backlog T9).
+    /// Consecutive identical selections are deduplicated. Returns true when a new step was recorded.
+    /// </summary>
+    public bool RecordSelectionSnapshot(string? label = null)
+    {
+        VmapSelection[] current = CloneSelectionArray(Selection);
+        if (SelectionsEqual(_selBaseline, current))
+            return false;
+
+        string desc = string.IsNullOrWhiteSpace(label) ? DescribeSelectionSnapshot(current) : label.Trim();
+        _selUndo.Add(new SelectionEntry(desc, _selBaseline, current, ++_timelineSeq));
+
+        int limit = Math.Max(1, SelectionUndoLimit);
+        while (_selUndo.Count > limit)
+            _selUndo.RemoveAt(0);
+
+        _selRedo.Clear();
+        _selBaseline = current;
+        return true;
+    }
+
+    /// <summary>Undo the most recent selection change without modifying map geometry (backlog T9).</summary>
+    public bool UndoSelection()
+    {
+        if (_selUndo.Count == 0)
+            return false;
+
+        // If the caller mutated Selection directly since the last snapshot, treat that unrecorded delta
+        // as the most recent change so a mis-click clearing Selection directly is still recoverable.
+        VmapSelection[] live = CloneSelectionArray(Selection);
+        if (!SelectionsEqual(live, _selBaseline))
+        {
+            var implicitEntry = new SelectionEntry(
+                DescribeSelectionSnapshot(live), _selBaseline, live, ++_timelineSeq);
+            ApplySelectionArray(_selBaseline);
+            _selRedo.Add(implicitEntry);
+            return true;
+        }
+
+        SelectionEntry entry = _selUndo[^1];
+        _selUndo.RemoveAt(_selUndo.Count - 1);
+        ApplySelectionArray(entry.Before);
+        _selBaseline = entry.Before;
+        _selRedo.Add(entry);
+        return true;
+    }
+
+    /// <summary>Redo the most recently undone selection change without modifying map geometry (backlog T9).</summary>
+    public bool RedoSelection()
+    {
+        if (_selRedo.Count == 0)
+            return false;
+
+        SelectionEntry entry = _selRedo[^1];
+        _selRedo.RemoveAt(_selRedo.Count - 1);
+        ApplySelectionArray(entry.After);
+        _selBaseline = entry.After;
+        _selUndo.Add(entry);
+
+        int limit = Math.Max(1, SelectionUndoLimit);
+        while (_selUndo.Count > limit)
+            _selUndo.RemoveAt(0);
+
+        return true;
+    }
+
+    /// <summary>
+    /// Undo whichever happened more recently on the integrated timeline: a selection change or a document op
+    /// (backlog T9, controlled by <c>cl_editor_selection_undo</c>).
+    /// </summary>
+    public bool UndoWithSelection(out VmapUndoStepKind kind)
+    {
+        if (NextUndoIsSelection())
+        {
+            if (UndoSelection())
+            {
+                kind = VmapUndoStepKind.Selection;
+                return true;
+            }
+        }
+
+        if (Undo())
+        {
+            kind = VmapUndoStepKind.Edit;
+            return true;
+        }
+
+        if (UndoSelection())
+        {
+            kind = VmapUndoStepKind.Selection;
+            return true;
+        }
+
+        kind = VmapUndoStepKind.None;
+        return false;
+    }
+
+    /// <inheritdoc cref="UndoWithSelection(out VmapUndoStepKind)"/>
+    public bool UndoWithSelection() => UndoWithSelection(out _);
+
+    /// <summary>
+    /// Redo the next step in chronological order on the integrated edit + selection timeline (backlog T9).
+    /// </summary>
+    public bool RedoWithSelection(out VmapUndoStepKind kind)
+    {
+        if (NextRedoIsSelection())
+        {
+            if (RedoSelection())
+            {
+                kind = VmapUndoStepKind.Selection;
+                return true;
+            }
+        }
+
+        if (Redo())
+        {
+            kind = VmapUndoStepKind.Edit;
+            return true;
+        }
+
+        if (RedoSelection())
+        {
+            kind = VmapUndoStepKind.Selection;
+            return true;
+        }
+
+        kind = VmapUndoStepKind.None;
+        return false;
+    }
+
+    /// <inheritdoc cref="RedoWithSelection(out VmapUndoStepKind)"/>
+    public bool RedoWithSelection() => RedoWithSelection(out _);
+
+    /// <summary>Clear the selection undo/redo history and re-anchor the baseline to the current selection.</summary>
+    public void ClearSelectionHistory()
+    {
+        _selUndo.Clear();
+        _selRedo.Clear();
+        _selBaseline = CloneSelectionArray(Selection);
+    }
+
+    private bool NextUndoIsSelection()
+    {
+        if (_selUndo.Count == 0)
+            return false;
+        if (_undo.Count == 0)
+            return true;
+        return _selUndo[^1].Sequence > _undo[^1].Sequence;
+    }
+
+    private bool NextRedoIsSelection()
+    {
+        if (_selRedo.Count == 0)
+            return false;
+        if (_redo.Count == 0)
+            return true;
+        // Chronological replay: smaller sequence number occurred earlier, so redo it first.
+        return _selRedo[^1].Sequence < _redo[^1].Sequence;
+    }
+
+    private void ApplySelectionArray(VmapSelection[] items)
+    {
+        Selection.Clear();
+        for (int i = 0; i < items.Length; i++)
+            Selection.Add(CloneSelectionItem(items[i]));
+    }
+
+    private static VmapSelection[] CloneSelectionArray(IReadOnlyList<VmapSelection> items)
+    {
+        if (items.Count == 0)
+            return Array.Empty<VmapSelection>();
+        var copy = new VmapSelection[items.Count];
+        for (int i = 0; i < items.Count; i++)
+            copy[i] = CloneSelectionItem(items[i]);
+        return copy;
+    }
+
+    private static VmapSelection CloneSelectionItem(VmapSelection s) => new()
+    {
+        Kind = s.Kind,
+        BrushId = s.BrushId,
+        FaceIndex = s.FaceIndex,
+        PatchId = s.PatchId,
+        EntityId = s.EntityId,
+        Vertices = s.Vertices is { Count: > 0 } ? s.Vertices.ToArray() : Array.Empty<Vector3>(),
+    };
+
+    private static bool SelectionsEqual(VmapSelection[] a, VmapSelection[] b)
+    {
+        if (a.Length != b.Length)
+            return false;
+        for (int i = 0; i < a.Length; i++)
+            if (!SameTarget(a[i], b[i]))
+                return false;
+        return true;
+    }
+
+    private static string DescribeSelectionSnapshot(VmapSelection[] items)
+    {
+        if (items.Length == 0)
+            return "Clear selection";
+        if (items.Length == 1)
+        {
+            VmapSelection s = items[0];
+            return s.Kind switch
+            {
+                VmapSelectionKind.Brush => $"Select brush #{s.BrushId}",
+                VmapSelectionKind.Face => $"Select face {s.FaceIndex} of brush #{s.BrushId}",
+                VmapSelectionKind.Edge => $"Select edge of brush #{s.BrushId}",
+                VmapSelectionKind.Vertex => $"Select vertex of brush #{s.BrushId}",
+                VmapSelectionKind.Patch => $"Select patch #{s.PatchId}",
+                VmapSelectionKind.Entity => $"Select entity #{s.EntityId}",
+                _ => "Selection change",
+            };
+        }
+        return $"Select {items.Length} items";
     }
 
     /// <summary>
@@ -446,13 +883,156 @@ public sealed class VmapEditSession
 
     // ---- snapshot plumbing -------------------------------------------------------------------
 
-    /// <summary>A journal entry: the label plus the touched brushes and patches before and after the op.</summary>
+    /// <summary>A journal entry: the label plus the touched brushes, patches, entities, blends, block delta, and decor delta.</summary>
     private readonly record struct Entry(
         string Label,
         Dictionary<int, VmapBrush?> Before, Dictionary<int, VmapBrush?> After,
         Dictionary<int, VmapPatch?> PatchesBefore, Dictionary<int, VmapPatch?> PatchesAfter,
         Dictionary<int, VmapEntity?> EntitiesBefore, Dictionary<int, VmapEntity?> EntitiesAfter,
-        List<BlendPatch> BlendBefore, List<BlendPatch> BlendAfter);
+        List<BlendPatch> BlendBefore, List<BlendPatch> BlendAfter,
+        bool RequiresFullRebuild,
+        long Sequence = 0,
+        VmapBlockDelta? BlockDelta = null,
+        VmapDecorDelta? DecorDelta = null);
+
+    /// <summary>A recorded selection-history transition (backlog T9).</summary>
+    private readonly record struct SelectionEntry(
+        string Label,
+        VmapSelection[] Before,
+        VmapSelection[] After,
+        long Sequence);
+
+    private void RecordDirtyTransition(
+        Dictionary<int, VmapBrush?> brushesBefore,
+        Dictionary<int, VmapBrush?> brushesAfter,
+        Dictionary<int, VmapPatch?> patchesBefore,
+        Dictionary<int, VmapPatch?> patchesAfter,
+        bool requiresFullRebuild)
+    {
+        if (requiresFullRebuild)
+        {
+            _incremental.MarkFullRebuildRequired();
+            return;
+        }
+
+        if (brushesBefore.Count == 0 && brushesAfter.Count == 0
+            && patchesBefore.Count == 0 && patchesAfter.Count == 0)
+            return;
+
+        var directRegions = new List<VmapDirtyRegion>(
+            brushesBefore.Count + brushesAfter.Count + patchesBefore.Count + patchesAfter.Count);
+
+        foreach (VmapBrush? b in brushesBefore.Values)
+            if (_incremental.TryRecordBrush(b, out VmapDirtyRegion r))
+                directRegions.Add(r);
+        foreach (VmapBrush? b in brushesAfter.Values)
+            if (_incremental.TryRecordBrush(b, out VmapDirtyRegion r))
+                directRegions.Add(r);
+
+        foreach (VmapPatch? p in patchesBefore.Values)
+            if (_incremental.TryRecordPatch(p, out VmapDirtyRegion r))
+                directRegions.Add(r);
+        foreach (VmapPatch? p in patchesAfter.Values)
+            if (_incremental.TryRecordPatch(p, out VmapDirtyRegion r))
+                directRegions.Add(r);
+
+        if (directRegions.Count > 0 && !_incremental.FullRebuildRequired)
+        {
+            HashSet<int>? skipIds = brushesBefore.Count > 0 ? new HashSet<int>(brushesBefore.Keys) : null;
+            _incremental.RecordOverlappingNeighbors(Document, directRegions, skipIds);
+        }
+    }
+
+    private static List<(int Id, int Width, int Height)>? CaptureBlendLayout(VmapDocument doc)
+    {
+        if (doc.BlendMaps.Count == 0)
+            return null;
+        var list = new List<(int Id, int Width, int Height)>(doc.BlendMaps.Count);
+        for (int i = 0; i < doc.BlendMaps.Count; i++)
+        {
+            VmapBlendMap bm = doc.BlendMaps[i];
+            if (bm.IsValid)
+                list.Add((bm.Id, bm.Width, bm.Height));
+        }
+        return list;
+    }
+
+    private static bool BlendLayoutsEqual(List<(int Id, int Width, int Height)>? before, VmapDocument doc)
+    {
+        int beforeCount = before?.Count ?? 0;
+        if (beforeCount == 0 && doc.BlendMaps.Count == 0)
+            return true;
+
+        int validAfter = 0;
+        for (int i = 0; i < doc.BlendMaps.Count; i++)
+        {
+            VmapBlendMap bm = doc.BlendMaps[i];
+            if (!bm.IsValid)
+                continue;
+            if (validAfter >= beforeCount)
+                return false;
+            (int id, int w, int h) = before![validAfter];
+            if (bm.Id != id || bm.Width != w || bm.Height != h)
+                return false;
+            validAfter++;
+        }
+        return validAfter == beforeCount;
+    }
+
+    private static List<(int Id, string Name, bool Hidden)>? CaptureGroupLayout(VmapDocument doc)
+    {
+        if (doc.Groups.Count == 0)
+            return null;
+        var list = new List<(int Id, string Name, bool Hidden)>(doc.Groups.Count);
+        for (int i = 0; i < doc.Groups.Count; i++)
+        {
+            VmapGroup g = doc.Groups[i];
+            list.Add((g.Id, g.Name, g.Hidden));
+        }
+        return list;
+    }
+
+    private static bool GroupLayoutsEqual(List<(int Id, string Name, bool Hidden)>? before, VmapDocument doc)
+    {
+        int beforeCount = before?.Count ?? 0;
+        if (beforeCount != doc.Groups.Count)
+            return false;
+        for (int i = 0; i < beforeCount; i++)
+        {
+            VmapGroup g = doc.Groups[i];
+            (int id, string name, bool hidden) = before![i];
+            if (g.Id != id || g.Hidden != hidden || !string.Equals(g.Name, name, StringComparison.Ordinal))
+                return false;
+        }
+        return true;
+    }
+
+    private static bool EntitiesChangedMetadata(
+        Dictionary<int, VmapEntity?> before,
+        Dictionary<int, VmapEntity?> after)
+    {
+        foreach ((int id, VmapEntity? a) in before)
+        {
+            after.TryGetValue(id, out VmapEntity? b);
+            if (a is null && b is null)
+                continue;
+            if (a is null || b is null)
+                return true;
+            if (!string.Equals(a.ClassName, b.ClassName, StringComparison.OrdinalIgnoreCase))
+                return true;
+            if (a.Fields.Count != b.Fields.Count)
+                return true;
+            foreach ((string k, string v) in a.Fields)
+                if (!b.Fields.TryGetValue(k, out string? bv) || !string.Equals(v, bv, StringComparison.Ordinal))
+                    return true;
+        }
+
+        foreach ((int id, VmapEntity? b) in after)
+            if (b is not null && !before.ContainsKey(id))
+                return true;
+
+        return false;
+    }
 
     /// <summary>
     /// A rectangle of one blend map's texels, before or after an op (backlog F2).

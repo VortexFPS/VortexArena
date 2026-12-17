@@ -91,22 +91,110 @@ public sealed class VmapFaceCulling
             if (!VmapWinding.TryGetBounds(brush, out Vector3 min, out Vector3 max))
                 continue;
 
-            var planes = new VmapPlane[brush.Faces.Count];
-            for (int i = 0; i < brush.Faces.Count; i++)
-                planes[i] = brush.Faces[i].Plane;
+            AddOccluder(brush, min, max);
+        }
+    }
 
-            int index = _occluders.Count;
-            _occluders.Add(new Occluder(brush, planes, min, max));
+    /// <summary>
+    /// Index only opaque solid brushes in <paramref name="doc"/> that can overlap any of
+    /// <paramref name="regions"/> (expanded by <see cref="BoundsSlack"/> + margin), skipping untouched parts
+    /// of the map during incremental cell rebuilds (backlog P7).
+    ///
+    /// Occluders are still indexed in exact <see cref="VmapDocument.Brushes"/> order so <see cref="Subtract"/>
+    /// produces bit-identical face fragments for every face inside <paramref name="regions"/> compared to a
+    /// full-map culler.
+    /// </summary>
+    public VmapFaceCulling(
+        VmapDocument doc,
+        Func<VmapBrush, bool>? isVisible,
+        IReadOnlyList<VmapDirtyRegion> regions)
+    {
+        ArgumentNullException.ThrowIfNull(doc);
+        ArgumentNullException.ThrowIfNull(regions);
+        if (regions.Count == 0)
+            return;
 
-            foreach ((int, int, int) cell in CellsFor(min, max))
+        // Pad past BoundsSlack (1f) by an extra unit so a face flush against a neighbour outside the region
+        // always indexes that neighbour identically to a full-map culler.
+        const float regionPad = BoundsSlack + 1f;
+        var padded = new VmapDirtyRegion[regions.Count];
+        VmapDirtyRegion union = regions[0].Expanded(regionPad);
+        padded[0] = union;
+        for (int i = 1; i < regions.Count; i++)
+        {
+            VmapDirtyRegion pr = regions[i].Expanded(regionPad);
+            padded[i] = pr;
+            union = VmapDirtyRegion.Union(union, pr);
+        }
+
+        Vector3 unionCenter = (union.Min + union.Max) * 0.5f;
+        Vector3 unionExtent = (union.Max - union.Min) * 0.5f;
+
+        foreach (VmapBrush brush in doc.Brushes)
+        {
+            if (brush.IsToolBrush || !IsOpaqueSolid(brush))
+                continue;
+            if (isVisible is not null && !isVisible(brush))
+                continue;
+
+            // Zero-allocation plane test against the padded union skips untouched brushes without evaluating windings.
+            if (VmapIncrementalTracker.BoxIsOutsideBrush(brush, unionCenter, unionExtent, tolerance: 0.5f))
+                continue;
+
+            if (padded.Length > 1)
             {
-                if (!_grid.TryGetValue(cell, out List<int>? bucket))
+                bool hitAny = false;
+                for (int r = 0; r < padded.Length; r++)
                 {
-                    bucket = new List<int>();
-                    _grid[cell] = bucket;
+                    VmapDirtyRegion pr = padded[r];
+                    Vector3 rc = (pr.Min + pr.Max) * 0.5f;
+                    Vector3 re = (pr.Max - pr.Min) * 0.5f;
+                    if (!VmapIncrementalTracker.BoxIsOutsideBrush(brush, rc, re, tolerance: 0.5f))
+                    {
+                        hitAny = true;
+                        break;
+                    }
                 }
-                bucket.Add(index);
+                if (!hitAny)
+                    continue;
             }
+
+            if (!VmapWinding.TryGetBounds(brush, out Vector3 min, out Vector3 max))
+                continue;
+
+            bool overlaps = false;
+            for (int r = 0; r < padded.Length; r++)
+            {
+                if (padded[r].Overlaps(min, max))
+                {
+                    overlaps = true;
+                    break;
+                }
+            }
+            if (!overlaps)
+                continue;
+
+            AddOccluder(brush, min, max);
+        }
+    }
+
+    private void AddOccluder(VmapBrush brush, Vector3 min, Vector3 max)
+    {
+        var planes = new VmapPlane[brush.Faces.Count];
+        for (int i = 0; i < brush.Faces.Count; i++)
+            planes[i] = brush.Faces[i].Plane;
+
+        int index = _occluders.Count;
+        _occluders.Add(new Occluder(brush, planes, min, max));
+
+        foreach ((int, int, int) cell in CellsFor(min, max))
+        {
+            if (!_grid.TryGetValue(cell, out List<int>? bucket))
+            {
+                bucket = new List<int>();
+                _grid[cell] = bucket;
+            }
+            bucket.Add(index);
         }
     }
 

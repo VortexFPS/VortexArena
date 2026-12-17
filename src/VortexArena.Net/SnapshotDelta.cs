@@ -131,6 +131,23 @@ public sealed class ClientSnapshotHistory
     /// <summary>The newest snapshot sequence successfully decoded (0 = none); the client acks this to the server.</summary>
     public ushort LastDecodedSeq { get; private set; }
 
+    /// <summary>
+    /// True when an incoming snapshot is strictly older than the latest already-applied snapshot
+    /// (for example a retransmitted reliable baseline/scoreboard snapshot arriving after newer unreliable
+    /// snapshots under packet loss). An in-place server restart resets <paramref name="serverTime"/> while
+    /// <paramref name="ackedSeq"/> keeps advancing, so a strictly newer <paramref name="ackedSeq"/> is
+    /// always treated as fresh.
+    /// </summary>
+    public static bool IsStaleSnapshot(
+        bool hasSnapshot, float serverTime, float latestServerTime, uint ackedSeq, uint lastAckedSeq)
+    {
+        if (!hasSnapshot)
+            return false;
+        int ackDelta = unchecked((int)(ackedSeq - lastAckedSeq));
+        return (serverTime < latestServerTime && ackDelta <= 0)
+            || (serverTime == latestServerTime && ackDelta < 0);
+    }
+
     private Dictionary<int, NetEntityState>? Lookup(ushort seq)
     {
         if (seq == 0) return null;

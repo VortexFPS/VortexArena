@@ -1,0 +1,9 @@
+{
+  "map": "stormkeep",
+  "gametype": "dm",
+  "startOrigin": [1216, 312, -7],
+  "relativeAim": true,
+  "frames": 144,
+  "input": { "f": 1, "yaw": -90 },
+  "cvars": { "sv_warpzone_trace": 1, "sv_autopause": 0 }
+}

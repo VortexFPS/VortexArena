@@ -173,6 +173,31 @@ public class WarpzoneTests
     }
 
     [Fact]
+    public void GuidedRocketTracksTheShooterAndProjectileFramesIndependently()
+    {
+        var manager = new WarpzoneManager();
+        var entrance = manager.Spawn(Vector3.Zero, Vector3.Zero, "a", "b",
+            new Vector3(-8, -64, -64), new Vector3(8, 64, 64));
+        manager.Spawn(new Vector3(400, 100, 40), new Vector3(0, 90, 0), "b", "a",
+            new Vector3(-64, -8, -64), new Vector3(64, 8, 64));
+        manager.Link();
+        var rocket = new Entity { Origin = new Vector3(-1, 0, 0), WarpzoneReferenceFrame = WarpzoneTransformChain.Identity };
+        var shooter = new Entity { Origin = new Vector3(-1, 0, 0), Flags = EntFlags.Client };
+        var aimPoint = new Vector3(20, 8, 3);
+        var aimDirection = Vector3.UnitX;
+
+        Assert.True(manager.Teleport(rocket, entrance));
+        var rocketFrame = Assert.IsType<WarpzoneTransformChain>(rocket.WarpzoneReferenceFrame);
+        Assert.True(Vector3.Distance(entrance.Transform.TransformOrigin(aimPoint), rocketFrame.TransformPoint(aimPoint)) < 0.001f);
+        Assert.True(Vector3.Distance(entrance.Transform.TransformVelocity(aimDirection), rocketFrame.TransformDirection(aimDirection)) < 0.001f);
+
+        Assert.True(manager.Teleport(shooter, entrance));
+        var shooterFrame = Assert.IsType<WarpzoneTransformChain>(shooter.WarpzoneReferenceFrame);
+        Vector3 aimAfterCrossing = entrance.Transform.TransformOrigin(aimPoint);
+        Assert.True(Vector3.Distance(aimAfterCrossing, rocketFrame.TransformPoint(shooterFrame.InverseTransformPoint(aimAfterCrossing))) < 0.001f);
+    }
+
+    [Fact]
     public void Teleport_SkipsWhenMovingOutOfZone()
     {
         var mgr = new WarpzoneManager();

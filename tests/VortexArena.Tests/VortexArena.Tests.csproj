@@ -28,5 +28,6 @@
     <ProjectReference Include="..\..\src\VortexArena.Modding\VortexArena.Modding.csproj" />
     <ProjectReference Include="..\..\src\VortexArena.QuakeC\VortexArena.QuakeC.csproj" />
     <ProjectReference Include="..\..\src\VortexArena.Legacy\VortexArena.Legacy.csproj" />
+    <ProjectReference Include="..\..\src\VortexArena.Decor\VortexArena.Decor.csproj" />
   </ItemGroup>
 </Project>

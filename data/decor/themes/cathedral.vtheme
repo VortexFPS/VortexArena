@@ -1,0 +1,808 @@
+// vtheme 1
+theme "cathedral" {
+  display_name "Cathedral"
+  version 1
+  category Gothic
+  asset_source ShippedOnly
+  description "Gothic stone cathedral with warm carved limestone ashlar, soaring pointed arches, window tracery, jewel-toned stained glass, vaulted ribs, and candlelight."
+  tags "gothic" "cathedral" "church" "stone" "stained-glass" "arches" "candles"
+
+  gameplay_keep {
+    keep_collision true
+    keep_items true
+    keep_custom_textures false
+    keep_custom_lights false
+  }
+
+  materials {
+    role Floor {
+      base_texture "textures/stein1x/floor/floor_tile01"
+      tex_scale 1.25
+      grade {
+        tint 0.92 0.87 0.78
+        hue_shift 2
+        saturation 0.9
+        contrast 1.12
+        brightness 0.92
+      }
+      layer {
+        texture "textures/terrain01x/ground/mud01"
+        channel Dirt
+        blend Vertex
+        strength 0.34
+        contrast 1.25
+        scale 1.6
+        height_min 0
+        height_max 0
+        grade {
+          tint 0.76 0.68 0.56
+          hue_shift 0
+          saturation 0.85
+          contrast 1.1
+          brightness 0.86
+        }
+      }
+      layer {
+        texture "textures/stein1x/terrain/terrain_mossystone01"
+        channel Moss
+        blend Vertex
+        strength 0.28
+        contrast 1.35
+        scale 1.5
+        height_min 0
+        height_max 0
+        grade {
+          tint 0.7 0.96 0.62
+          hue_shift -4
+          saturation 1.12
+          contrast 1.06
+          brightness 0.88
+        }
+      }
+    }
+    role FloorTrim {
+      base_texture "textures/stein1x/base/base_marble"
+      tex_scale 1
+      grade {
+        tint 0.96 0.9 0.8
+        hue_shift 0
+        saturation 0.86
+        contrast 1.12
+        brightness 0.94
+      }
+    }
+    role WallLower {
+      base_texture "textures/stein1x/wall/wall_cement03"
+      tex_scale 1
+      grade {
+        tint 0.98 0.91 0.8
+        hue_shift 3
+        saturation 0.92
+        contrast 1.14
+        brightness 0.92
+      }
+      layer {
+        texture "textures/terrain01x/ground/mud01"
+        channel Dirt
+        blend Vertex
+        strength 0.44
+        contrast 1.3
+        scale 1.5
+        height_min 0
+        height_max 48
+        grade {
+          tint 0.72 0.64 0.54
+          hue_shift 0
+          saturation 0.86
+          contrast 1.1
+          brightness 0.84
+        }
+      }
+      layer {
+        texture "textures/stein1x/terrain/terrain_mossystone02"
+        channel Moss
+        blend Vertex
+        strength 0.34
+        contrast 1.4
+        scale 1.4
+        height_min 0
+        height_max 96
+        grade {
+          tint 0.68 0.94 0.6
+          hue_shift -4
+          saturation 1.14
+          contrast 1.08
+          brightness 0.88
+        }
+      }
+    }
+    role WallMain {
+      base_texture "textures/stein1x/wall/wall_cement01"
+      tex_scale 1
+      grade {
+        tint 1.08 0.99 0.86
+        hue_shift 4
+        saturation 0.94
+        contrast 1.1
+        brightness 0.98
+      }
+      layer {
+        texture "textures/stein1x/base/base_cracks"
+        channel Wear
+        blend Vertex
+        strength 0.36
+        contrast 1.3
+        scale 1.4
+        height_min 0
+        height_max 0
+        grade {
+          tint 0.88 0.82 0.72
+          hue_shift 0
+          saturation 0.85
+          contrast 1.16
+          brightness 0.9
+        }
+      }
+      layer {
+        texture "textures/stein1x/terrain/terrain_mossystone01"
+        channel Moss
+        blend Vertex
+        strength 0.32
+        contrast 1.4
+        scale 1.4
+        height_min 0
+        height_max 160
+        grade {
+          tint 0.68 0.94 0.6
+          hue_shift -6
+          saturation 1.16
+          contrast 1.06
+          brightness 0.88
+        }
+      }
+      layer {
+        texture "textures/decals/scorch01"
+        channel Soot
+        blend Multiply
+        strength 0.22
+        contrast 1.25
+        scale 1.5
+        height_min 72
+        height_max 224
+        grade {
+          tint 0.74 0.7 0.64
+          hue_shift 0
+          saturation 0.65
+          contrast 1.12
+          brightness 0.86
+        }
+      }
+    }
+    role WallUpper {
+      base_texture "textures/stein1x/wall/wall_cement05"
+      tex_scale 1
+      grade {
+        tint 1.04 0.96 0.84
+        hue_shift 3
+        saturation 0.9
+        contrast 1.1
+        brightness 0.96
+      }
+      layer {
+        texture "textures/stein1x/terrain/terrain_mossystone03"
+        channel Vines
+        blend Vertex
+        strength 0.28
+        contrast 1.35
+        scale 1.3
+        height_min 96
+        height_max 288
+        grade {
+          tint 0.66 0.94 0.56
+          hue_shift -4
+          saturation 1.18
+          contrast 1.06
+          brightness 0.88
+        }
+      }
+    }
+    role Ceiling {
+      base_texture "textures/stein1x/base/base_crete01"
+      tex_scale 1
+      grade {
+        tint 0.92 0.86 0.78
+        hue_shift 2
+        saturation 0.84
+        contrast 1.14
+        brightness 0.86
+      }
+      layer {
+        texture "textures/decals/scorch02"
+        channel Soot
+        blend Multiply
+        strength 0.3
+        contrast 1.2
+        scale 1.4
+        height_min 0
+        height_max 0
+        grade {
+          tint 0.68 0.64 0.6
+          hue_shift 0
+          saturation 0.6
+          contrast 1.14
+          brightness 0.82
+        }
+      }
+    }
+    role Pillar {
+      base_texture "textures/stein1x/wall/wall_cement06"
+      tex_scale 1
+      grade {
+        tint 1.06 0.98 0.86
+        hue_shift 3
+        saturation 0.92
+        contrast 1.14
+        brightness 0.96
+      }
+      layer {
+        texture "textures/stein1x/base/base_cracks"
+        channel Wear
+        blend Vertex
+        strength 0.3
+        contrast 1.3
+        scale 1.5
+        height_min 0
+        height_max 128
+        grade {
+          tint 0.86 0.8 0.72
+          hue_shift 0
+          saturation 0.85
+          contrast 1.14
+          brightness 0.9
+        }
+      }
+    }
+    role Arch {
+      base_texture "textures/stein1x/trim/trim_cement01"
+      tex_scale 1
+      grade {
+        tint 1.08 1 0.88
+        hue_shift 3
+        saturation 0.92
+        contrast 1.14
+        brightness 0.98
+      }
+    }
+    role StairTread {
+      base_texture "textures/stein1x/base/base_marble"
+      tex_scale 1.15
+      grade {
+        tint 0.94 0.88 0.78
+        hue_shift 2
+        saturation 0.88
+        contrast 1.12
+        brightness 0.92
+      }
+    }
+    role StairRiser {
+      base_texture "textures/stein1x/base/base_cement01"
+      tex_scale 1
+      grade {
+        tint 0.88 0.82 0.74
+        hue_shift 2
+        saturation 0.86
+        contrast 1.14
+        brightness 0.88
+      }
+    }
+    role Ramp {
+      base_texture "textures/narmorx/floor/pavement"
+      tex_scale 1
+      grade {
+        tint 0.96 0.9 0.8
+        hue_shift 2
+        saturation 0.88
+        contrast 1.12
+        brightness 0.94
+      }
+    }
+    role DoorFrame {
+      base_texture "textures/stein1x/trim/trim_cement01"
+      tex_scale 1
+      grade {
+        tint 1.04 0.96 0.84
+        hue_shift 3
+        saturation 0.92
+        contrast 1.15
+        brightness 0.96
+      }
+    }
+    role WindowFrame {
+      base_texture "textures/stein1x/trim/trim_cement01"
+      tex_scale 1
+      grade {
+        tint 1.02 0.94 0.84
+        hue_shift 3
+        saturation 0.9
+        contrast 1.15
+        brightness 0.96
+      }
+    }
+    role WindowGlass {
+      base_texture "textures/glassx/base/hexglass"
+      tex_scale 1
+      grade {
+        tint 1.35 0.76 0.56
+        hue_shift 12
+        saturation 1.48
+        contrast 1.18
+        brightness 1.1
+      }
+    }
+    role Trim {
+      base_texture "textures/stein1x/trim/trim_cement01"
+      tex_scale 1
+      grade {
+        tint 1.06 0.98 0.86
+        hue_shift 3
+        saturation 0.92
+        contrast 1.14
+        brightness 0.96
+      }
+    }
+    role MetalAccent {
+      base_texture "textures/exx/base/base_metal04"
+      tex_scale 1
+      grade {
+        tint 0.82 0.76 0.68
+        hue_shift 4
+        saturation 0.85
+        contrast 1.18
+        brightness 0.82
+      }
+      layer {
+        texture "textures/exx/base/base_metal05rust"
+        channel Rust
+        blend Vertex
+        strength 0.26
+        contrast 1.3
+        scale 1.5
+        height_min 0
+        height_max 0
+        grade {
+          tint 0.96 0.74 0.54
+          hue_shift 0
+          saturation 1.05
+          contrast 1.12
+          brightness 0.86
+        }
+      }
+    }
+    role Detail {
+      base_texture "textures/narmorx/wall/brick01_red"
+      tex_scale 1
+      grade {
+        tint 1.12 0.66 0.58
+        hue_shift 0
+        saturation 1.25
+        contrast 1.14
+        brightness 0.9
+      }
+    }
+  }
+
+  variant "sanctified" {
+    display_name "Sanctified"
+    grade {
+      tint 1.04 0.98 0.9
+      hue_shift 2
+      saturation 1.04
+      contrast 1.06
+      brightness 1.02
+    }
+    dirt_bias 0.4
+    wear_bias 0.35
+    greenery_bias 0.15
+    light_warmth 0.7
+    brightness 1.06
+    sun_color 1.1 0.94 0.72
+    sun_direction 0.72 -0.18 0.67
+    ambient_color 0.12 0.1 0.08
+    fog_color 0.12 0.09 0.06
+    fog_density 0.00045
+    sky "textures/skies/heaven"
+  }
+
+  variant "ruined" {
+    display_name "Ruined"
+    grade {
+      tint 0.86 0.92 0.96
+      hue_shift -8
+      saturation 0.86
+      contrast 1.12
+      brightness 0.92
+    }
+    dirt_bias 1.65
+    wear_bias 1.85
+    greenery_bias 2.25
+    light_warmth -0.3
+    brightness 0.9
+    sun_color 0.68 0.78 0.94
+    sun_direction 0.5 0.24 0.83
+    ambient_color 0.08 0.1 0.12
+    fog_color 0.07 0.09 0.11
+    fog_density 0.00075
+    sky "textures/skies/calm_sea"
+    overrides {
+      role Floor {
+        base_texture "textures/stein1x/terrain/terrain_mossystone01"
+        tex_scale 1.2
+        grade {
+          tint 0.84 0.98 0.78
+          hue_shift -4
+          saturation 1.1
+          contrast 1.12
+          brightness 0.9
+        }
+        layer {
+          texture "textures/terrain01x/ground/mud01"
+          channel Dirt
+          blend Vertex
+          strength 0.45
+          contrast 1.3
+          scale 1.6
+          height_min 0
+          height_max 0
+          grade {
+            tint 0.72 0.66 0.56
+            hue_shift 0
+            saturation 0.85
+            contrast 1.1
+            brightness 0.84
+          }
+        }
+      }
+    }
+  }
+
+  variant "crypt" {
+    display_name "Crypt"
+    grade {
+      tint 0.74 0.8 0.88
+      hue_shift -12
+      saturation 0.72
+      contrast 1.22
+      brightness 0.8
+    }
+    dirt_bias 1.85
+    wear_bias 1.55
+    greenery_bias 0.65
+    light_warmth -0.55
+    brightness 0.78
+    sun_color 0.36 0.46 0.64
+    sun_direction 0.35 -0.4 0.85
+    ambient_color 0.05 0.07 0.1
+    fog_color 0.04 0.06 0.09
+    fog_density 0.0011
+    sky "textures/skies/purple_nebulae"
+    overrides {
+      role WallMain {
+        base_texture "textures/stein1x/base/base_crete02"
+        tex_scale 1
+        grade {
+          tint 0.72 0.78 0.84
+          hue_shift -8
+          saturation 0.72
+          contrast 1.22
+          brightness 0.82
+        }
+        layer {
+          texture "textures/terrain01x/ground/mud02"
+          channel Damp
+          blend Vertex
+          strength 0.55
+          contrast 1.3
+          scale 1.5
+          height_min 0
+          height_max 96
+          grade {
+            tint 0.58 0.66 0.7
+            hue_shift 0
+            saturation 0.8
+            contrast 1.15
+            brightness 0.78
+          }
+        }
+      }
+    }
+  }
+
+  kit {
+    rule "cath_skirting" {
+      kind Sweep
+      target WallFoot
+      profile "skirting_heavy"
+      material_role Trim
+      secondary_role WallLower
+      relief_depth 7
+      width 18
+      height 22
+      spacing 0
+      min_span 32
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Moulded limestone plinth grounds nave walls cleanly along the flagstones."
+    }
+    rule "cath_gothic_cornice" {
+      kind Sweep
+      target WallHead
+      profile "trim_gothic"
+      material_role Trim
+      secondary_role WallUpper
+      relief_depth 14
+      width 20
+      height 22
+      spacing 0
+      min_span 48
+      max_span 0
+      min_height 96
+      density_weight 1
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Gothic ogee stringcourse crowns high sanctuary walls."
+    }
+    rule "cath_pointed_arch" {
+      kind Module
+      target Doorway
+      profile "pointed_arch"
+      material_role Arch
+      secondary_role DoorFrame
+      relief_depth 8
+      width 96
+      height 128
+      spacing 0
+      min_span 48
+      max_span 320
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.85
+      soft false
+      emits_light false
+      reason "Pointed Gothic arch frames nave doorways while preserving full clear passage."
+    }
+    rule "cath_window_tracery" {
+      kind Module
+      target Window
+      profile "window_tracery"
+      material_role WindowFrame
+      secondary_role Arch
+      relief_depth 7
+      width 96
+      height 128
+      spacing 0
+      min_span 48
+      max_span 320
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.9
+      soft false
+      emits_light false
+      reason "Carved stone tracery creates classic lancet and rose divisions inside windows."
+    }
+    rule "cath_stained_glass" {
+      kind Module
+      target Window
+      profile "stained_glass_pane"
+      material_role WindowGlass
+      secondary_role WindowFrame
+      relief_depth 3
+      width 96
+      height 128
+      spacing 0
+      min_span 48
+      max_span 320
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.9
+      soft false
+      emits_light false
+      reason "Jewel-toned leaded glass pane filters warm sanctuary light through tracery."
+    }
+    rule "cath_pillar_collar" {
+      kind Module
+      target Pillar
+      profile "pillar_fluted_collar"
+      material_role Trim
+      secondary_role Pillar
+      relief_depth 8
+      width 48
+      height 192
+      spacing 0
+      min_span 24
+      max_span 192
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Fluted Gothic shaft rings and capitals finish nave piers."
+    }
+    rule "cath_buttress" {
+      kind Module
+      target WallBay
+      profile "buttress_rib"
+      material_role Pillar
+      secondary_role Trim
+      relief_depth 8
+      width 36
+      height 192
+      spacing 224
+      min_span 128
+      max_span 0
+      min_height 0
+      density_weight 0.95
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Vertical limestone buttress ribs subdivide cathedral wall bays."
+    }
+    rule "cath_vault_rib" {
+      kind Module
+      target CeilingRib
+      profile "vault_rib"
+      material_role Arch
+      secondary_role Ceiling
+      relief_depth 20
+      width 192
+      height 30
+      spacing 192
+      min_span 128
+      max_span 0
+      min_height 128
+      density_weight 1
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Pointed ceiling vault ribs arch overhead across tall nave spans."
+    }
+    rule "cath_pillar_torches" {
+      kind LightFixture
+      target Pillar
+      profile "torch_sconce"
+      material_role MetalAccent
+      secondary_role Detail
+      relief_depth 10
+      width 12
+      height 24
+      spacing 192
+      min_span 64
+      max_span 0
+      min_height 80
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.8
+      soft false
+      emits_light true
+      light_color 1.2 0.78 0.38
+      light_intensity 1.35
+      light_radius 310
+      reason "Wrought-iron candle sconces on cathedral piers bathe the nave in warm amber glow."
+    }
+    rule "cath_brazier" {
+      kind LightFixture
+      target Alcove
+      profile "brazier"
+      material_role MetalAccent
+      secondary_role Detail
+      relief_depth 24
+      width 28
+      height 36
+      spacing 0
+      min_span 64
+      max_span 192
+      min_height 0
+      density_weight 0.85
+      dial Clutter
+      dial_sensitivity 0.9
+      soft false
+      emits_light true
+      light_color 1.24 0.74 0.34
+      light_intensity 1.6
+      light_radius 340
+      reason "Standing sanctuary brazier lights recessed side chapels and alcoves."
+    }
+    rule "cath_tapestry" {
+      kind Prop
+      target WallBay
+      profile "wall_banner"
+      material_role Detail
+      secondary_role MetalAccent
+      relief_depth 6
+      width 36
+      height 80
+      spacing 256
+      min_span 128
+      max_span 0
+      min_height 64
+      density_weight 0.85
+      dial Clutter
+      dial_sensitivity 1
+      soft true
+      emits_light false
+      reason "Crimson sanctuary tapestry hangs along tall limestone bays."
+    }
+    rule "cath_ivy" {
+      kind FoliageCluster
+      target WallBay
+      profile "ivy_patch"
+      material_role Detail
+      secondary_role WallMain
+      relief_depth 6
+      width 48
+      height 64
+      spacing 192
+      min_span 96
+      max_span 0
+      min_height 28
+      density_weight 0.8
+      dial Greenery
+      dial_sensitivity 1.45
+      soft true
+      emits_light false
+      reason "Creeping ivy climbs ruined masonry bays when Greenery is elevated."
+    }
+    rule "cath_vines" {
+      kind FoliageCluster
+      target WallHead
+      profile "hanging_vines"
+      material_role Detail
+      secondary_role WallUpper
+      relief_depth 8
+      width 36
+      height 76
+      spacing 224
+      min_span 96
+      max_span 0
+      min_height 112
+      density_weight 0.75
+      dial Greenery
+      dial_sensitivity 1.5
+      soft true
+      emits_light false
+      reason "Hanging sanctuary vines drape softly down from high tracery cornices."
+    }
+    rule "cath_moss" {
+      kind FoliageCluster
+      target FloorMargin
+      profile "moss_clump"
+      material_role Detail
+      secondary_role Floor
+      relief_depth 10
+      width 26
+      height 12
+      spacing 192
+      min_span 64
+      max_span 0
+      min_height 0
+      density_weight 0.75
+      dial Greenery
+      dial_sensitivity 1.4
+      soft true
+      emits_light false
+      reason "Soft moss clumps settle in damp corners of ruined nave floors."
+    }
+  }
+}

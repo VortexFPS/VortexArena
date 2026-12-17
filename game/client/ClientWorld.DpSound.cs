@@ -36,7 +36,8 @@ public partial class ClientWorld
         public DpEntityOrigin EntityOrigin(int entnum, ref NVec3 origin)
         {
             if (W._dpSceneOrigins is { } scripted) return scripted.TryGetValue(entnum, out NVec3 at) ? Set(ref origin, at) : DpEntityOrigin.Keep;
-            if (W.EntityOriginResolver?.Invoke(entnum) is { } pos) return Set(ref origin, pos);
+            if (W.EntityOriginResolver?.Invoke(entnum) is { } pos)
+                return Set(ref origin, W.WarpzoneSoundOrigin(pos, W._dpLastListener.Origin));
             return DpEntityOrigin.Keep;   // gone from the snapshot: the sound stays where it last was
         }
 
@@ -101,7 +102,10 @@ public partial class ClientWorld
         int entnum = sourceNetId > 0 ? sourceNetId : 0;
         if (entnum == 0 && channel > 0) channel = 0;
         if (!float.IsFinite(pitch) || pitch <= 0) pitch = 1f;
-        sound.StartSound(entnum, channel, sfx, origin, Math.Clamp(volume, 0f, 1f), Math.Clamp(attenuation, 0f, 4f), 0f, 0, pitch);
+        NVec3 soundOrigin = attenuation > 0f && _dpSceneOrigins is null
+            ? WarpzoneSoundOrigin(origin, DpListenerNow().Origin)
+            : origin;
+        sound.StartSound(entnum, channel, sfx, soundOrigin, Math.Clamp(volume, 0f, 1f), Math.Clamp(attenuation, 0f, 4f), 0f, 0, pitch);
         return true;
     }
 
@@ -113,14 +117,17 @@ public partial class ClientWorld
         DpSoundSystem sound = DpSound();
         var key = (netId, channel);
         int engineChannel = channel > 0 ? channel : 1;   // a loop is stopped by its key, so it is always a single channel
+        NVec3 soundOrigin = attenuation > 0f && _dpSceneOrigins is null
+            ? WarpzoneSoundOrigin(origin, DpListenerNow().Origin)
+            : origin;
         if (_dpLoops.TryGetValue(key, out DpLoop? loop) && loop.Sample == bare && sound.IsChannelPlaying(loop.Channel, loop.Sfx, netId, engineChannel))
         {
             loop.SilentTime = 0f;
-            sound.StartSound(netId, engineChannel, DpSoundSystem.ChangeVolume, origin, Math.Clamp(volume, 0f, 1f), Math.Clamp(attenuation, 0f, 4f), 0f, DpSoundSystem.ChannelFlagForceLoop, 1f);
+            sound.StartSound(netId, engineChannel, DpSoundSystem.ChangeVolume, soundOrigin, Math.Clamp(volume, 0f, 1f), Math.Clamp(attenuation, 0f, 4f), 0f, DpSoundSystem.ChannelFlagForceLoop, 1f);
             return true;
         }
         if (bank.Get(bare, forPlay: true) is not { Failed: false } sfx) return false;
-        int index = sound.StartSound(netId, engineChannel, sfx, origin, Math.Clamp(volume, 0f, 1f), Math.Clamp(attenuation, 0f, 4f), 0f, DpSoundSystem.ChannelFlagForceLoop, 1f);
+        int index = sound.StartSound(netId, engineChannel, sfx, soundOrigin, Math.Clamp(volume, 0f, 1f), Math.Clamp(attenuation, 0f, 4f), 0f, DpSoundSystem.ChannelFlagForceLoop, 1f);
         if (index >= 0) _dpLoops[key] = new DpLoop { Sfx = sfx, Sample = bare, Channel = index };
         return true;
     }

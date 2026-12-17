@@ -322,6 +322,7 @@ public sealed partial class GodotLegacyPresentation : ILegacyPresentation, ILega
         {
             // A map from a server's download directory is as untrusted as anything else it sends.
             _note($"map \"{map}\" failed to build ({e.GetType().Name}: {e.Message}); falling back to collision only");
+            LegacyLog.Write(e.ToString());
             Map.LoadMap(map);
             _worldError = $"map \"{map}\" could not be built for drawing ({e.GetType().Name}: {e.Message})";
             return false;

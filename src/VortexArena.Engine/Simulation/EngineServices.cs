@@ -44,6 +44,9 @@ public sealed class EngineServices : IEngineServices
     /// </summary>
     public void SetCollisionWorld(CollisionWorld world) => TraceImpl.SetCollisionWorld(world);
 
+    /// <summary>The active static collision world traced by <see cref="TraceImpl"/>.</summary>
+    public CollisionWorld CollisionWorld => TraceImpl.World;
+
     /// <param name="world">The collision world this facade traces against.</param>
     /// <param name="sharedCvars">
     /// An optional process-wide cvar store to reuse instead of a fresh one. The menu front-end creates the

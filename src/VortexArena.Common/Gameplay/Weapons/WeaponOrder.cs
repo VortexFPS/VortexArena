@@ -325,4 +325,14 @@ public static class WeaponOrder
         IReadOnlyList<Weapon> order = ByIdOrder();
         return idx >= 0 && idx < order.Count ? order[idx] : null;
     }
+
+    /// <summary>Resolve a named weapon bind to the same impulse as its numeric by-id bind.</summary>
+    public static int NamedWeaponImpulse(ReadOnlySpan<char> name)
+    {
+        IReadOnlyList<Weapon> order = ByIdOrder();
+        for (int i = 0; i < order.Count; i++)
+            if (name.Equals(order[i].NetName, StringComparison.OrdinalIgnoreCase))
+                return 230 + i;
+        return 0;
+    }
 }

@@ -1,4 +1,5 @@
 using System;
+using System.Globalization;
 using System.Linq;
 using System.Numerics;
 using VortexArena.Common;
@@ -12,6 +13,8 @@ using VortexArena.Common.Physics;
 using VortexArena.Common.Services;
 using VortexArena.Engine.Collision;
 using VortexArena.Engine.Simulation;
+using VmapDocument = VortexArena.Formats.Vmap.VmapDocument;
+using VmapEntity = VortexArena.Formats.Vmap.VmapEntity;
 using GameScores = VortexArena.Common.Gameplay.Scoring.GameScores;
 
 namespace VortexArena.Server;
@@ -36,6 +39,41 @@ public sealed class EntityDict
         ClassName = className;
         Origin = origin;
         Angles = angles;
+    }
+
+    /// <summary>
+    /// Convert a <see cref="VmapDocument"/>'s entities into the spawn dictionaries <see cref="GameWorld"/>
+    /// feeds to <c>SpawnFuncs</c> — identical contract to the BSP entity lump and editor playtest reconcile.
+    /// </summary>
+    public static List<EntityDict> FromVmapDocument(VmapDocument doc)
+    {
+        ArgumentNullException.ThrowIfNull(doc);
+        var dicts = new List<EntityDict>(doc.Entities.Count);
+        foreach (VmapEntity e in doc.Entities)
+        {
+            if (string.IsNullOrEmpty(e.ClassName))
+                continue;
+
+            var dict = new EntityDict { ClassName = e.ClassName };
+            foreach (KeyValuePair<string, string> kv in e.Fields)
+                dict.Fields[kv.Key] = kv.Value;
+            dict.Fields["classname"] = e.ClassName;
+
+            dict.Origin = e.Origin();
+            if (e.Fields.TryGetValue("angles", out string? angles)
+                && VmapEntity.TryParseVector(angles, out Vector3 pyr))
+            {
+                dict.Angles = pyr;
+            }
+            else if (e.Fields.TryGetValue("angle", out string? angle)
+                     && float.TryParse(angle, NumberStyles.Float, CultureInfo.InvariantCulture, out float yaw))
+            {
+                dict.Angles = new Vector3(0f, yaw, 0f);
+            }
+
+            dicts.Add(dict);
+        }
+        return dicts;
     }
 }
 
@@ -335,9 +373,10 @@ public sealed class GameWorld
             raceMode.MapLapLimit = null;
         MapMatchDefaults limits = default;
         bool hasDeclaredDefaults = false;
-        string map = MapName.EndsWith(".bsp", StringComparison.OrdinalIgnoreCase) ? MapName[..^4] : MapName;
-        if (map.StartsWith("maps/", StringComparison.OrdinalIgnoreCase))
-            map = map["maps/".Length..];
+        string map = InstalledMaps.Stem(MapName);
+        int lastSlash = map.LastIndexOf('/');
+        if (lastSlash >= 0)
+            map = map[(lastSlash + 1)..];
         if (map.Length != 0 && ConfigReader is not null)
         {
             // Only the authored sidecar supplies native map-local settings.
@@ -3064,12 +3103,26 @@ public sealed class GameWorld
                 for (int i = 0; i < batch.Count; i++)
                     total += batch[i].FrameTime > 0f ? batch[i].FrameTime : Simulation.FrameTime;
                 float acc = 0f;
+                var initialFrame = p.WarpFrame;
                 for (int i = 0; i < batch.Count; i++)
                 {
-                    Movement.Move(p, batch[i]);
+                    IMovementInput command = batch[i];
+                    if (Warpzones.Zones.Count != 0)
+                    {
+                        // The batch was decoded before any of its commands moved the player.
+                        if (command is MovementInput move && p.WarpFrame != initialFrame)
+                        {
+                            move.ViewAngles = p.WarpFrame.ConvertFrom(initialFrame, move.ViewAngles);
+                            command = move;
+                        }
+                        p.ViewAngles = p.Angles = command.ViewAngles;
+                    }
+                    var start = p.Origin;
+                    Movement.Move(p, command);
+                    Warpzones.MovePlayer(p, start, predicted: false, Services.Trace);
                     float ft = batch[i].FrameTime > 0f ? batch[i].FrameTime : Simulation.FrameTime;
                     acc += ft;
-                    AntiCheat.Physics(p, batch[i], Time - total + acc, ft, ft, Simulation.TimeScale);
+                    AntiCheat.Physics(p, command, Time - total + acc, ft, ft, Simulation.TimeScale);
                 }
             }
             else
@@ -3077,7 +3130,9 @@ public sealed class GameWorld
                 // Legacy fixed-tick (or bot, or no net layer): one merged command at the sim FrameTime. sysFrametime
                 // mirrors frametime; slowmo arg carries the live time scale (1 = real time) so the speed detectors
                 // stay correct under slowmo.
+                var start = p.Origin;
                 Movement.Move(p, input);
+                Warpzones.MovePlayer(p, start, predicted: false, Services.Trace);
                 if (!p.IsBot)
                     AntiCheat.Physics(p, input, Time, Simulation.FrameTime, Simulation.FrameTime, Simulation.TimeScale);
             }

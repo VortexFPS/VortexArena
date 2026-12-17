@@ -104,6 +104,8 @@ public static class DpSurfaceShaderGen
             sb.Append("uniform bool water_norm_rg = false;  // a two-channel (BC5) normal map: z is reconstructed\n");
             sb.Append("uniform float water_on = 0.0;        // 1 while this plane's reflection is being rendered\n");
             sb.Append("uniform vec2 water_distort = vec2(0.0);   // r_water_refractdistort * refractfactor, r_water_reflectdistort * reflectfactor\n");
+            sb.AppendLine(DpWaterModel.SafeDistortion);
+            sb.Append("uniform sampler2D water_depth : hint_depth_texture, filter_nearest, repeat_disable;\n");
             sb.Append("varying vec3 dp_world;\n");
         }
         sb.Append('\n');
@@ -144,6 +146,8 @@ public static class DpSurfaceShaderGen
             sb.Append("    lightgrid_tc = (lightgrid_matrix * vec4((MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz, 1.0)).xyz;\n");
         sb.Append("    POSITION = PROJECTION_MATRIX * MODELVIEW_MATRIX * vec4(VERTEX, 1.0);\n");
         sb.Append("    POSITION.z = mix(POSITION.z, POSITION.w, 1.0 - viewmodel_depth_range);\n");
+        if (def.PolygonOffset)
+            sb.Append("    POSITION.z = min(POSITION.w, POSITION.z + 0.000001 * POSITION.w);\n");
         sb.Append("}\n\n");
 
         // ---- fragment ----
@@ -263,13 +267,17 @@ public static class DpSurfaceShaderGen
         sb.Append("        vec2 wn = normalize(wt - vec3(0.5)).xy;\n");
         sb.Append("        vec2 distort = water_distort * va;\n");
         // DarkPlaces' screen coordinates have y up; SCREEN_UV has y down.
-        sb.Append("        vec3 refraction = texture(screen_tex, SCREEN_UV + vec2(wn.x, -wn.y) * distort.x).rgb;\n");
+        sb.Append("        vec2 refract_uv = dp_distort(SCREEN_UV, vec2(wn.x, -wn.y) * distort.x, vec2(textureSize(screen_tex, 0)));\n");
+        // Reverse Z. A shifted ray hitting foreground geometry would pull that
+        // geometry across the shoreline. Fall back to the unshifted scene there.
+        sb.Append("        float scene_depth = textureLod(water_depth, refract_uv, 0.0).r;\n");
+        sb.Append("        vec3 refraction = scene_depth > FRAGCOORD.z ? bg : texture(screen_tex, refract_uv).rgb;\n");
         sb.Append("        vec4 rc = reflection_vp * vec4(dp_world, 1.0);\n");
         // DarkPlaces shifts the lookup on the SCREEN; the reflection here is a texture spread over the water, so
         // the same shift is taken through the lookup's screen-space derivatives.
         sb.Append("        vec2 rbase = rc.xy / max(rc.w, 1e-5) * vec2(0.5, -0.5) + 0.5;\n");
         sb.Append("        vec2 rshift = dFdx(rbase) * (wn.x * distort.y * VIEWPORT_SIZE.x) - dFdy(rbase) * (wn.y * distort.y * VIEWPORT_SIZE.y);\n");
-        sb.Append("        vec2 ruv = clamp(rbase + rshift, vec2(0.002), vec2(0.998));\n");
+        sb.Append("        vec2 ruv = dp_distort(rbase, rshift, vec2(textureSize(reflection_tex, 0)));\n");
         sb.Append("        vec3 reflection = texture(reflection_tex, ruv).rgb;\n");
         sb.Append("        float fresnel = pow(min(1.0, 1.0 - abs(dot(normalize(VIEW), normalize(NORMAL)))), 2.0) * ").Append(F(water.ReflectMax - water.ReflectMin))
           .Append(" * va + ").Append(F(water.ReflectMin)).Append(" * va;\n");

@@ -1,6 +1,7 @@
 using System;
 using Godot;
 using VortexArena.Formats.Md3;
+using VortexArena.Game.Loaders;
 using NVec3 = System.Numerics.Vector3;
 
 namespace VortexArena.Game.Client;
@@ -726,13 +727,6 @@ public partial class ViewModel : Node3D
         flashNode.Scale = Vector3.One * 0.75f;
         flashNode.RotationDegrees = new Vector3(0f, 0f, (float)GD.RandRange(0, 360));
 
-        // EF_ADDITIVE | EF_FULLBRIGHT: make every surface on the model unshaded + additive blend.
-        ApplyFlashMaterialFx(flashNode);
-        // Viewmodel render state for the flash too (inherited RENDER_VIEWMODEL in DP): the dedicated render
-        // layer (hidden from portal cameras), no shadow casting, no occlusion cull, and the short-depth-range
-        // uniform on GPU-morph flash materials (the additive BaseMaterial3D surfaces got NoDepthTest above).
-        ViewModelRenderFx.Apply(flashNode);
-
         _muzzleMarker.AddChild(flashNode);
         _muzzleFlashNode = flashNode;
 
@@ -745,6 +739,8 @@ public partial class ViewModel : Node3D
         // flickered tiny or vanished on sustained fire). The previous tween is also killed above.
         if (flashNode is ModelAnimator seedAnim)
             seedAnim.SetRawFrame(2);
+        ApplyFlashMaterialFx(flashNode);
+        ViewModelRenderFx.Apply(flashNode);
         SetFlashAlpha(flashNode, 0.75f);
 
         Tween tween = CreateTween();
@@ -760,10 +756,14 @@ public partial class ViewModel : Node3D
             {
                 if (!GodotObject.IsInstanceValid(flashNode)) return;
                 flashNode.Scale = Vector3.One * targetScale;
-                SetFlashAlpha(flashNode, targetAlpha);
                 // Advance MD3 flash frame: flash.md3=30 frames, uziflash.md3=14; SetRawFrame clamps safely.
                 if (flashNode is ModelAnimator flashAnim)
+                {
                     flashAnim.SetRawFrame(targetFrame);
+                    // The animator can rebuild the mesh surfaces when switching frames.
+                    ApplyFlashMaterialFx(flashNode);
+                }
+                SetFlashAlpha(flashNode, targetAlpha);
                 if (last)
                 {
                     flashNode.QueueFree();
@@ -789,9 +789,14 @@ public partial class ViewModel : Node3D
                 var ov = mi.GetSurfaceOverrideMaterial(i) as BaseMaterial3D;
                 if (ov is null)
                 {
-                    if (mesh.SurfaceGetMaterial(i) is not BaseMaterial3D bm)
+                    Material source = mi.GetSurfaceOverrideMaterial(i) ?? mesh.SurfaceGetMaterial(i);
+                    if (source is BaseMaterial3D bm)
+                        ov = (BaseMaterial3D)bm.Duplicate();
+                    else if (source is ShaderMaterial sm
+                        && sm.GetShaderParameter(PlayerSkinShader.AlbedoUniform).AsGodotObject() is Texture2D albedo)
+                        ov = new StandardMaterial3D { AlbedoTexture = albedo };
+                    else
                         continue;
-                    ov = (BaseMaterial3D)bm.Duplicate();
                     mi.SetSurfaceOverrideMaterial(i, ov);
                 }
                 ov.ShadingMode = BaseMaterial3D.ShadingModeEnum.Unshaded;  // EF_FULLBRIGHT

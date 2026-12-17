@@ -1,6 +1,7 @@
 using Godot;
 using VortexArena.Formats.Bsp;
 using VortexArena.Formats.Materials;
+using VortexArena.Formats.Vmap;
 
 namespace VortexArena.Game.Loaders;
 
@@ -47,6 +48,41 @@ public static class SkyboxLoader
     }
 
     /// <summary>
+    /// <see cref="VmapDocument"/> counterpart of <see cref="TryBuild(BspData?, AssetSystem?)"/>: resolves the
+    /// skybox from worldspawn keys or sky-flagged faces/patches and builds a Godot <see cref="Sky"/>.
+    /// </summary>
+    public static Sky? TryBuild(VmapDocument? doc, AssetSystem? assets)
+    {
+        if (doc is null || assets is null)
+            return null;
+        string name = SkyboxPaths.ResolveName(doc, assets.GetShader);
+        if (string.IsNullOrWhiteSpace(name))
+            return null;
+        return Build(name, assets);
+    }
+
+    /// <summary>
+    /// Build a Godot <see cref="Sky"/> directly from a theme variant's <c>SkyId</c> (backlog D17) — either a
+    /// Q3 sky shader name (e.g. <c>textures/skies/calm_sea</c>, resolved through its <c>skyParms</c> far box)
+    /// or a direct skybox base path (e.g. <c>env/calm_sea/calm_sea</c>). Returns null if empty or not found.
+    /// </summary>
+    public static Sky? TryBuildByName(string? skyIdOrShader, AssetSystem? assets)
+    {
+        if (string.IsNullOrWhiteSpace(skyIdOrShader) || assets is null)
+            return null;
+
+        string normalized = skyIdOrShader.Trim().Replace('\\', '/');
+        string boxName = normalized;
+        if (assets.GetShader(normalized) is { IsSky: true, SkyParms.FarBox: { Length: > 0 } farBox }
+            && farBox != "-")
+        {
+            boxName = farBox.Trim();
+        }
+
+        return Build(boxName, assets);
+    }
+
+    /// <summary>
     /// The skybox base name for this map: a worldspawn <c>sky</c>/<c>skyname</c> key if present (DP override),
     /// otherwise the first sky shader's <c>skyParms</c> far box (DP default). Empty when neither exists.
     /// </summary>
@@ -87,7 +123,9 @@ public static class SkyboxLoader
                 Image? img = LoadFace(name, SkyboxPaths.Suffixes[conv][side], assets);
                 if (img is null) { all = false; break; }
                 var (fx, fy, diag) = SkyboxPaths.Flips[conv][side];
-                faces[side] = ApplyMux(img, fx, fy, diag);
+                Image? oriented = ApplyMux(img, fx, fy, diag);
+                if (oriented is null) { all = false; break; }
+                faces[side] = oriented;
             }
             if (all)
                 return faces;
@@ -109,16 +147,24 @@ public static class SkyboxLoader
     /// Reorient a face exactly as DP's <c>Image_CopyMux</c> does (image.c): <paramref name="diag"/> transposes
     /// (swapping width/height), then <paramref name="fx"/>/<paramref name="fy"/> mirror. Operates on raw RGBA8.
     /// </summary>
-    private static Image ApplyMux(Image src, bool fx, bool fy, bool diag)
+    private static Image? ApplyMux(Image src, bool fx, bool fy, bool diag)
     {
+        // The image loader can preserve DDS blocks or return a runtime-compressed image. Convert
+        // only operates on decoded pixels, and the mux needs four bytes per pixel for every face.
+        if (src.IsEmpty() || (src.IsCompressed() && src.Decompress() != Error.Ok))
+            return null;
+        if (src.HasMipmaps())
+            src.ClearMipmaps();
         if (src.GetFormat() != Image.Format.Rgba8)
             src.Convert(Image.Format.Rgba8);
 
-        int w = src.GetWidth(), h = src.GetHeight();
-        byte[] inb = src.GetData();
-
         if (!fx && !fy && !diag)
             return src; // identity (px/nx and posx/negx conventions)
+
+        int w = src.GetWidth(), h = src.GetHeight();
+        byte[] inb = src.GetData();
+        if (inb.LongLength != (long)w * h * 4)
+            return null;
 
         int ow = diag ? h : w;
         int oh = diag ? w : h;

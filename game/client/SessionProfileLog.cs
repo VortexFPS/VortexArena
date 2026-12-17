@@ -39,8 +39,10 @@ public readonly struct FrameSample
 }
 
 /// <summary>
-/// The recorded session log: a per-launch <c>session-YYYYMMDD-HHMMSS.log</c> (human-readable hitch/snapshot/
-/// summary lines) plus a parallel <c>.csv</c> (the per-frame numeric timeline) under <c>&lt;userdir&gt;/logs/</c>.
+/// The recorded session log: a per-launch <c>session-YYYYMMDD-HHMMSS-p&lt;pid&gt;.log</c> (human-readable
+/// hitch/snapshot/summary lines) plus a parallel <c>.csv</c> (the per-frame numeric timeline) under
+/// <c>&lt;userdir&gt;/logs/</c>. The process ID suffix keeps simultaneous clients launched within the same second
+/// from colliding on the same file.
 ///
 /// <para><b>Zero main-thread cost.</b> The game thread only ever <see cref="WriteLine"/>s a (rare) text line or
 /// <see cref="WriteFrame"/>s a value-type <see cref="FrameSample"/> — both are a lock-free
@@ -83,11 +85,12 @@ public sealed class SessionProfileLog
         if (_thread is not null)
             return;
         _launchWall = launchWall;
-        string stamp = launchWall.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture);
+        int pid = Environment.ProcessId;
+        string stem = SessionLogNaming.BuildStem(launchWall, pid);
         try
         {
-            _logPath = UserPaths.Resolve($"logs/session-{stamp}.log");
-            _csvPath = UserPaths.Resolve($"logs/session-{stamp}.csv");
+            _logPath = UserPaths.Resolve($"logs/{stem}.log");
+            _csvPath = UserPaths.Resolve($"logs/{stem}.csv");
             _log = new StreamWriter(new FileStream(_logPath, FileMode.Create, FileAccess.Write, FileShare.Read),
                                     new UTF8Encoding(false));
             _csv = new StreamWriter(new FileStream(_csvPath, FileMode.Create, FileAccess.Write, FileShare.Read),
@@ -96,12 +99,14 @@ public sealed class SessionProfileLog
         catch (Exception ex)
         {
             Log.Warn($"[frameprofiler] session log disabled (couldn't open {_logPath}): {ex.Message}");
+            try { _log?.Dispose(); } catch { /* best-effort cleanup */ }
+            try { _csv?.Dispose(); } catch { /* best-effort cleanup */ }
             _log = null; _csv = null;
             return;
         }
 
         // Header block (synchronous — runs once at start before the thread, so it's always first in the file).
-        _log.WriteLine($"# VortexArena session profile — launched {launchWall:yyyy-MM-dd HH:mm:ss}");
+        _log.WriteLine($"# VortexArena session profile — launched {launchWall:yyyy-MM-dd HH:mm:ss} (pid {pid})");
         _log.WriteLine($"# {envBanner}");
         _log.WriteLine($"# {columnsLegend}");
         _log.WriteLine($"# columns key: t=SECONDS = session seconds; the HH:MM:SS stamp is wall-clock.");
@@ -184,20 +189,13 @@ public sealed class SessionProfileLog
             string? dir = Path.GetDirectoryName(_logPath);
             if (string.IsNullOrEmpty(dir))
                 return;
-            var stems = new SortedSet<string>(StringComparer.Ordinal);
-            foreach (string f in Directory.EnumerateFiles(dir, "session-*.*"))
-            {
-                string ext = Path.GetExtension(f);
-                if (ext is ".log" or ".csv")
-                    stems.Add(Path.GetFileNameWithoutExtension(f));
-            }
-            if (stems.Count <= KeepSessions)
+            IReadOnlyList<string> staleStems = SessionLogNaming.SelectStemsToPrune(
+                Directory.EnumerateFiles(dir, "session-*.*"), KeepSessions);
+            if (staleStems.Count == 0)
                 return;
-            int toDelete = stems.Count - KeepSessions, deleted = 0;
-            foreach (string stem in stems)   // ascending = oldest first
+            int deleted = 0;
+            foreach (string stem in staleStems)   // ascending = oldest first
             {
-                if (deleted >= toDelete)
-                    break;
                 try { File.Delete(Path.Combine(dir, stem + ".log")); } catch { /* best-effort */ }
                 try { File.Delete(Path.Combine(dir, stem + ".csv")); } catch { /* best-effort */ }
                 deleted++;

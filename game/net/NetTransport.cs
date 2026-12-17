@@ -399,6 +399,12 @@ public abstract class NetTransport : IDisposable
             return (int)System.Math.Round(rtt);
         }
 
+        public void PingServer()
+        {
+            Peer.GetPeer(ServerPeerId)?.Ping();
+            Flush();
+        }
+
         private Client() { }
 
         /// <summary>

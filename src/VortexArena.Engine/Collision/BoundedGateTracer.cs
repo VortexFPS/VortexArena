@@ -81,11 +81,29 @@ public sealed class BoundedGateTracer : ITraceService
     {
         _live = live;
         _staticOnly = new TraceService(staticWorld);   // entities=null, gate=null — the particle-tracer shape
+        // The twin must answer a world trace exactly as the live tracer would, now that world-only traces
+        // go to it as a matter of course (below) and not only under contention.
+        if (live is TraceService liveService)
+        {
+            _staticOnly.DarkPlacesArithmetic = liveService.DarkPlacesArithmetic;
+            _staticOnly.MissileGrowsOnlyAgainstMonsters = liveService.MissileGrowsOnlyAgainstMonsters;
+            _worldOnlyIsStatic = true;
+        }
         _gate = gate;
     }
 
+    // True when the live tracer is known to stop a MOVE_WORLDONLY trace at the static world (TraceService
+    // does: "MOVE_WORLDONLY stops at the world"), so the twin's answer is the live answer.
+    private readonly bool _worldOnlyIsStatic;
+
     public TraceResult Trace(Vector3 start, Vector3 mins, Vector3 maxs, Vector3 end, MoveFilter filter, Entity? ignore)
     {
+        // (perf 2026-11-19) A world-only trace reads nothing the sim worker writes: the static world is
+        // immutable and the twin has its own scratch. It never needed the gate, yet it queued for it like
+        // any other trace - the ground-shadow blobs, the sound occlusion and the corona tests each waited
+        // out part of a server tick, most frames, for an answer the twin gives at once and identically.
+        if (filter == MoveFilter.WorldOnly && _worldOnlyIsStatic)
+            return _staticOnly.Trace(start, mins, maxs, end, filter, ignore);
         if (TryGate())
         {
             try { return _live.Trace(start, mins, maxs, end, filter, ignore); }
@@ -111,9 +129,14 @@ public sealed class BoundedGateTracer : ITraceService
     /// calls use a zero timeout — free-gate and reentrant-owner acquisitions still succeed instantly.</summary>
     private bool TryGate()
     {
+        // The free gate and the reentrant owner are the common cases and cost no wait: take them without
+        // reading the clock twice around a call that returns at once.
+        if (Monitor.TryEnter(_gate))
+            return true;
         int wait = BudgetBlown ? 0 : TimeoutMs;
-        if (wait > 0)
-            BudgetedWaitsSinceReset++;
+        if (wait <= 0)
+            return false;
+        BudgetedWaitsSinceReset++;
         long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
         bool got = Monitor.TryEnter(_gate, wait);
         _waitTicksThisFrame += System.Diagnostics.Stopwatch.GetTimestamp() - t0;

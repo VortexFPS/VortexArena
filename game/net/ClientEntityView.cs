@@ -90,7 +90,8 @@ public sealed partial class ClientEntityView : Node
 
     internal Func<int, bool>? LocalBgmModel { get; set; }
     internal bool ShowLocalBody { get; set; }
-    internal Func<NVec3>? LocalViewLocationAim { get; set; }
+    internal NVec3? LocalBodyOrigin { get; set; }
+    internal NVec3 LocalBodyAngles { get; set; }
     private float? _attachedDamageMatchStart;
 
     public ClientEntityView(ClientNet net, ClientWorld render)
@@ -127,6 +128,12 @@ public sealed partial class ClientEntityView : Node
         // the profiler shows how many entities catharsis carries at the spawn (estimates diverged 20x).
         VortexArena.Common.Diagnostics.Prof.Mark("remote.ents", _net.RemoteIds.Count);
 
+        // (GC audit 2026-08-03) cev.drive: the per-entity proxy fill + render handoff, as a line of its own in
+        // the allocator census. (perf 2026-11-19) ONE scope around the loop, where it was one per entity:
+        // a scope is two clock reads and two allocation-counter reads, and ~170 of them a frame made this
+        // loop the profiler's own largest cost - 6% of the main thread's wall time on a machine with a slow
+        // clock, charged to the very line it was measuring. The interpolation sample is now inside the line.
+        using (FrameProfiler.Scope("cev.drive"))
         foreach (int id in _net.RemoteIds)
         {
             if (id == _net.LocalNetId)
@@ -142,21 +149,17 @@ public sealed partial class ClientEntityView : Node
             }
 
             _seen.Add(id);
-            // (GC audit 2026-08-03) cev.drive: the per-entity proxy fill + render handoff — split from the
-            // parent so the allocator census can tell the loop/interp half from the drive/render half.
-            using (FrameProfiler.Scope("cev.drive"))
-                DriveEntity(id, s, origin, angles, animationDelta);
+            DriveEntity(id, s, origin, angles, animationDelta);
         }
 
         if (!_net.IsObserving && _net.SpectatingNetId == 0 && _net.LocalState is { Kind: NetEntityKind.Player } local
             && (ShowLocalBody || _net.ActiveViewLocation is not null || _render.HasAttachedDamage(_net.LocalNetId)))
         {
             _seen.Add(_net.LocalNetId);
-            // The owner's body uses the current cursor aim while the server catches up.
-            NVec3 angles = _net.ActiveViewLocation is { SideScroll: true, FreeAim: true }
-                ? LocalViewLocationAim?.Invoke() ?? local.Angles
-                : local.Angles;
-            DriveEntity(_net.LocalNetId, local, _net.PredictedOrigin, angles, animationDelta);
+            // Body and camera must use the same sub-tick position and room.
+            // Snapshot aim can still belong to the previous side of the portal.
+            DriveEntity(_net.LocalNetId, local, LocalBodyOrigin ?? _net.PredictedOrigin,
+                LocalBodyOrigin.HasValue ? LocalBodyAngles : local.Angles, animationDelta);
         }
 
         using (FrameProfiler.Scope("cev.cull"))
@@ -195,7 +198,7 @@ public sealed partial class ClientEntityView : Node
             e.Angles = angles;
             e.ViewPitch = 0f;
         }
-        e.Velocity = s.Velocity;
+        e.Velocity = id == _net.LocalNetId && LocalBodyOrigin.HasValue ? _net.PredictedVelocity : s.Velocity;
         e.Frame = s.Frame;
         float oldSkin = e.Skin;
         e.Skin = s.Skin;

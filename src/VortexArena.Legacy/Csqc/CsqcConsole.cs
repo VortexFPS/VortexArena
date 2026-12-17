@@ -49,12 +49,33 @@ public sealed class CsqcConsole
             _commands.Register(interpreter, "defer", defer, DpCommandBuffer.DeferHelp);
         }
 
-        _commands.Register(interpreter, "cl_cmd", argv =>
+        const string gameCommandHelp = "calls the client QC function GameCommand with the supplied string as argument";
+        _commands.Register(interpreter, "cl_cmd", RunGameCommand, gameCommandHelp);
+        // Xonotic binds vyes and vno to qc_cmd_cl so the CSQC program can handle voting and consent.
+        _commands.Register(interpreter, "qc_cmd_cl", RunGameCommand, gameCommandHelp);
+
+        // Some Xonotic data sets leave these aliases undefined. The key bindings still name them.
+        const string consent = "cl_allow_uid2name";
+        if (_services.CvarExists(consent))
         {
-            // PRVM_GameCommand passes Cmd_Args: everything after the command word.
-            GameCommands++;
-            Host?.GameCommand(JoinArguments(argv, 1));
-        }, "calls the client QC function GameCommand with the supplied string as argument");
+            if (!interpreter.Aliases.ContainsKey("vyes"))
+                interpreter.DefineAlias("vyes", "qc_cmd_cl handlevote yes");
+            if (!interpreter.Aliases.ContainsKey("vno"))
+                interpreter.DefineAlias("vno", "qc_cmd_cl handlevote no");
+        }
+
+        _commands.Register(interpreter, "sendcvar", argv =>
+        {
+            // Xonotic's setreport reports the consent choice in the sentcvar format. Only expose that
+            // known, numeric setting: a request for an arbitrary local setting must not disclose it.
+            if (argv.Count != 2 || !argv[1].Equals(consent, StringComparison.OrdinalIgnoreCase))
+                return;
+            string value = _services.CvarString(consent);
+            if (value is not ("0" or "1"))
+                return;
+            ForwardedToServer++;
+            SendToServer?.Invoke($"sentcvar {consent} \"{value}\"");
+        }, "report the legacy player-name consent choice to the server");
 
         _commands.Register(interpreter, "cmd", argv =>
         {
@@ -77,6 +98,13 @@ public sealed class CsqcConsole
     }
 
     public ConfigInterpreter Interpreter { get; }
+
+    private void RunGameCommand(IReadOnlyList<string> argv)
+    {
+        // PRVM_GameCommand passes Cmd_Args: everything after the command word.
+        GameCommands++;
+        Host?.GameCommand(JoinArguments(argv, 1));
+    }
 
     /// <summary>
     /// The session is over: the commands this console put on the interpreter stay known but lead nowhere

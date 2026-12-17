@@ -170,7 +170,8 @@ public partial class FrameProfiler : CanvasLayer
           // received frames into the relay's buffer and recording, acks. Its own node for the whole run of a relay
           // and absent everywhere else. (The match server's side, "relay.uplink", and the relay host's viewer drive,
           // "relay.drive", are NESTED in ng.process / replay.drive and deliberately not listed: they would count
-          // twice.)
+          // twice. Likewise [T80] the relay host's per-viewer control-bar state, "relay.timeline", nested in
+          // server.tick, and a relay viewer's client-side bar pump, "relay.viewerbar", nested in ng.process.)
           "relay" };
           // NOTE (2026-07-31): there is deliberately no "menu.warm" entry. MenuAssetWarmer briefly had one while
           // it still drained work on the main thread; it now owns none (everything runs on the streamer lane, so

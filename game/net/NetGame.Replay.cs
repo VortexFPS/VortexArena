@@ -629,8 +629,9 @@ public sealed partial class NetGame : Node3D
                 // timeline: the host's replay, or on a relay the calling viewer's own; demo_at/demo_at_clear run a
                 // console line with the host's privilege, so only the host console may schedule one.
                 VortexArena.Net.Capture.CapturePlayheadGuard.RunTimelineCommand(VideoCaptureHook.Active, name, ctx.Argv,
-                    ctx.ArgTail, TimelineFor(ctx, out string? refusal), refusal, ctx.IsServerConsole, _replayTriggers, ctx.Print);
-                ReportRelayRefusal(ctx);
+                    ctx.ArgTail, TimelineFor(ctx, out string? refusal), refusal, ctx.IsServerConsole, _replayTriggers, ctx.Print,
+                    () => TakeRelayRefusal(ctx));
+                ReportRelayRefusal(ctx); // a refusal the seek line did not take (demo_pause, demo_speed, …)
                 return true;
             });
 

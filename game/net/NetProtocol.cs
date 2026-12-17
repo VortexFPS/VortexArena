@@ -397,4 +397,11 @@ public enum NetControl : byte
     /// only to a server whose accept carried the replay flag; a host not serving a replay ignores it, and an older one
     /// drops the unknown id. No <see cref="NetProtocol.ProtocolVersion"/> bump (BuildParity would orphan every demo).</summary>
     ReplayFollow = 42,
+
+    /// <summary>[T80] Relay → viewer: the viewer's own DVR timeline (playhead, live edge, buffer start, speed, pause) or
+    /// the marker ticks, for the replay control bar of a remote relay viewer. Layout and bounds:
+    /// <see cref="VortexArena.Net.Relay.RelayTimelineWire"/>, whose constant this IS (so the two cannot drift). Sent only
+    /// by a relay, only to a client that asked in its handshake (<c>HandshakeWire.ClientFeatures.RelayTimeline</c>);
+    /// no protocol bump, for the same reason as <see cref="ReplayChat"/>.</summary>
+    RelayTimeline = VortexArena.Net.Relay.RelayTimelineWire.Control,
 }

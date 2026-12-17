@@ -664,6 +664,7 @@ public sealed partial class ClientNet : IDisposable
         _writer.WriteUShort(pub.Length);
         _writer.WriteBytes(pub);
         HandshakeWire.WriteIntent(_writer, Intent); // [T80] tail: play or spectate
+        HandshakeWire.WriteClientFeatures(_writer, HandshakeWire.ClientFeatures.RelayTimeline); // [T80] tail: the relay control bar
         _transport.SendToServer(_writer.WrittenSpan, reliable: true);
     }
 
@@ -837,6 +838,7 @@ public sealed partial class ClientNet : IDisposable
                     ReplayDiscontinuityReceived?.Invoke(marker);
                 break;
             case NetControl.ServerPrint: HandleServerPrint(ref r); break;
+            case NetControl.RelayTimeline: HandleRelayTimeline(data); break; // [T80] ClientNet.Access.cs
             case NetControl.ReplayChat: HandleReplayChat(ref r, ageSeconds: 0f, rebuild: false); break;
             case NetControl.MapTransition:
                 if (Accepted && r.Remaining == 0 && MapTransitionReceivedAt == 0)

@@ -222,6 +222,48 @@ namespace VortexArena.Net.Relay
             return why;
         }
 
+        /// <summary>
+        /// [T80] One viewer's timeline as the control-bar message carries it (<see cref="RelayTimelineWire"/>), or false
+        /// while the relay shows nothing yet (no live playback: the stream is younger than the delay). A viewer the
+        /// relay has not seen yet is live, and is not created by asking.
+        /// </summary>
+        public bool TryGetTimelineState(int peerId, uint markerDigest, out RelayTimelineState state)
+        {
+            state = default;
+            if (Live is not { } live)
+                return false;
+            DemoPlayback? dvr = _viewers.TryGetValue(peerId, out Viewer? v) ? v.Dvr : null;
+            double edge = live.Time;
+            double start = Math.Min(live.MinPlayhead, edge);
+            double play = dvr?.Time ?? edge;
+            float speed = dvr is null ? 1f : ((IReplayTimeline)dvr).Speed;
+            state = new RelayTimelineState(play, edge, start, speed, dvr?.Paused ?? false, dvr is not null,
+                (float)_clock.EffectiveDelay(_buffer.NewestServerTime), (float)live.TickSeconds, markerDigest);
+            return true;
+        }
+
+        /// <summary>
+        /// [T80] The marker ticks every viewer's bar shows, oldest first: the markers the delay has reached (the
+        /// buffer's view never lists one past the live instant) that are still inside the buffer, as timeline seconds.
+        /// The same for every viewer: nobody sees past the live edge, and the buffer is shared. Allocates; the caller
+        /// rate-limits.
+        /// </summary>
+        public List<RelayTimelineMark> TimelineMarks()
+        {
+            var list = new List<RelayTimelineMark>();
+            if (Live is not { } live)
+                return list;
+            double start = live.MinPlayhead, edge = live.Time + live.TickSeconds;
+            foreach (DemoMarker m in live.Markers)
+            {
+                double at = live.MarkerSeconds(m);
+                if (at >= start && at <= edge)
+                    list.Add(new RelayTimelineMark(at, m.Source, m.Kind));
+            }
+            list.Sort(static (a, b) => a.Seconds.CompareTo(b.Seconds));
+            return list;
+        }
+
         private bool Detach(Viewer v)
         {
             v.Refusal = "";
@@ -340,7 +382,7 @@ namespace VortexArena.Net.Relay
 
         /// <summary>One viewer's <see cref="IReplayTimeline"/>: live (the shared playback, read-only) until they touch
         /// time, then their own DVR playback until they go live again.</summary>
-        private sealed class Viewer : IReplayTimeline
+        private sealed class Viewer : IReplayTimeline, IReplayLiveWindow
         {
             private readonly RelayViewers _owner;
 
@@ -388,6 +430,19 @@ namespace VortexArena.Net.Relay
 
             public double TickSeconds => Live?.TickSeconds ?? 1.0 / 72.0;
 
+            // ---- IReplayLiveWindow [T80]: what the relay holds for this viewer --------------------------------------
+
+            public bool WindowKnown => Live is not null;
+
+            /// <summary>The oldest retained keyframe: a seek further back lands here (DemoPlayback clamps to it).</summary>
+            public double EarliestTime => Live?.MinPlayhead ?? 0.0;
+
+            public double LiveEdge => Live?.Time ?? 0.0;
+
+            public bool AtLiveEdge => Dvr is null;
+
+            public double DelaySeconds => _owner._clock.EffectiveDelay(_owner._buffer.NewestServerTime);
+
             public int DiscontinuityGeneration => Math.Max(Generation, Dvr?.DiscontinuityGeneration ?? 0);
 
             // Host-side discontinuity events are for local consumers (triggers, camera scripts); a relay viewer's
@@ -400,8 +455,13 @@ namespace VortexArena.Net.Relay
 
             public bool Seek(double seconds)
             {
-                if (!double.IsFinite(seconds) || Live is null)
+                if (!double.IsFinite(seconds))
                     return false;
+                if (Live is null)
+                {
+                    Refusal = "the relay is not showing the match yet (the delay has not elapsed)";
+                    return false;
+                }
                 if (seconds >= Live.Time - Live.TickSeconds)
                     return Dvr is null || _owner.Reattach(this); // at or past the edge: go live
                 if (!_owner.Detach(this))

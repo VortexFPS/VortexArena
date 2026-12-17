@@ -220,6 +220,7 @@ skipped, not played). If the server is not back within 60 s the stream ends: its
 | `sv_relay_dvr_viewers` | `16` | How many viewers may be paused or rewound at once. Each one costs a playback of its own; the rest stay live (and are told why). |
 | `sv_relay_buffer_mb` | `256` | Memory cap for the buffered match. The delay is always kept: the rewind window shrinks first. |
 | `sv_relay_catchup` | `1` | Playback rate (1 to 1.25) while the relay catches up after the delay was shortened. `1` = the built-in 2 % drift correction only. |
+| `sv_relay_timeline_rate` | `4` | Timeline updates per second sent to each viewer's control bar (1 to 20). Changes (pause, a jump, going live) go out at once regardless. `0` = none: viewers get no control bar, only the console commands. |
 | `sv_relay_record` | `1` | Record each match to `demos/relay_<date>_<map>.xgd` (the **undelayed** stream; play it like any demo). An existing file is never overwritten: a second recording with the same name gets `_2`, `_3`, ... |
 
 **The delay.** The match server sets it (`sv_relay_delay`, never below `sv_relay_delay_min`; `0` is live).
@@ -228,7 +229,11 @@ jumps ahead: the picture plays on (at `sv_relay_catchup` speed) until it reaches
 never see a cut or a burst of what happened in between. Kill markers and frag messages are held back with the
 picture.
 
-**Viewers.** On the relay a viewer uses the usual replay commands in the console, and they move only their
+**Viewers.** A viewer gets the replay control bar (scrub over what the relay holds, LIVE button, time behind
+live, marker ticks; see [Demos](DEMOS.md#watching-through-a-relay-the-control-bar-t80)). The relay sends each
+viewer a small timeline message for it, 33 bytes four times a second (`sv_relay_timeline_rate`, 1 to 20; 0 turns it off,
+and a bar already on screen hides a few seconds later), only to clients that asked for it when they connected. Every control on the bar is one of the console commands below,
+and they move only the viewer's
 own picture: `demo_pause`, `demo_seek 1:30` (or `-10`, `+30`, `50%`), `demo_speed -1` (rewind), `demo_step`,
 `demo_time`, `demo_markers`, `demo_bookmark_next`/`_prev`, and `demo_live` to go back to the live picture.
 Nobody can see past the delay: seeking ahead, or playing fast up to the live picture, puts you back on live.

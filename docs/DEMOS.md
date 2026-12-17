@@ -37,6 +37,32 @@ camera. A build older than 2026-12-17 plays a new demo without these panels.
 | `demo_markers [all]` | In a replay: list the bookmarks (`all` adds the automatic kill / flag / round markers). |
 | `demo_bookmark_next [all]`, `demo_bookmark_prev [all]` | In a replay: jump to the next / previous mark, `demo_bookmark_pre` (10) seconds before it. |
 
+### Watching through a relay: the control bar (T80)
+
+A spectator connected to a relay (see [Dedicated Servers](DEDICATED-SERVER.md#running-a-relay)) gets the same
+control bar along the bottom of the screen as a local replay. It drives the viewer's **own** rewind on the relay,
+never anyone else's picture:
+
+- **The scrub bar spans what the relay still holds**: from the oldest buffered instant (`sv_relay_dvr_seconds`
+  behind the live picture, at most) to the live picture. Dragging past either end stops there; dragging to the
+  right end (or anywhere within a quarter second of live) goes back to live.
+- **LIVE** (the button at the right) runs `demo_live`. It is lit red while you follow the live picture and dimmed
+  while you are behind it.
+- **The time readout** shows `LIVE (30 s delay)` while you follow it, else where you are and how far behind live,
+  for example `9:12 (-1:36)`.
+- **Marker ticks** over the scrub bar: tall gold ticks are bookmarks, short pale ones are kills, flag events and
+  round edges. Only moments the delay has already shown appear.
+- The buttons, the replay keys (P, [ ], comma/period, R, PgUp/PgDn, Home) and the console commands are the same
+  `demo_*` commands, sent to the relay; the relay refuses what it must (the DVR is full, the delay has not
+  elapsed) and the console says why. A bookmark jump or `demo_seek` the relay cannot do now names the span it
+  holds and where you are, for example `cannot move to 0:30.0; the relay holds 1:00.0 to 11:00.0 (you are at
+  10:00.0, 1:00.0 behind live)`; a bookmark older than the relay's buffer is skipped.
+
+The bar needs a relay and a client from this build or later: the client asks for it when it connects, and the relay
+says in its accept that it will send it. Against an older relay, or as an older client, there is no bar and the
+console commands work as before. `demo_bind` cannot edit the replay keys on a relay viewer (it is a replay host
+command); the shipped keys apply.
+
 ### Camera directors and the action camera (T79)
 
 A replay's camera is a **camera director**: `freefly` (WASD + mouse), `follow` (F cycles the recorded players)

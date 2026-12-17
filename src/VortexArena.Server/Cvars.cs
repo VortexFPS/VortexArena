@@ -509,6 +509,8 @@ public static class Cvars
         new("sv_relay_buffer_mb", "256", "on a relay: memory cap for the buffered stream in MiB (the delay is always kept; the rewind window shrinks first)"),
         new("sv_relay_catchup", "1", "on a relay: playback rate (1 to 1.25) used to catch up after the delay is shortened; 1 = drift correction only"),
         new("sv_relay_record", "1", "on a relay: 1 = record every received match to demos/relay_*.xgd (the undelayed stream)"),
+        // [T80] the relay viewers' control bar: how often each viewer is told where their timeline stands
+        new("sv_relay_timeline_rate", "4", "on a relay: timeline updates per second sent to each viewer's replay control bar (1-20; 0 = none: the bar stays hidden, or hides within 3 s if already shown)"),
         // Client side: the password a client answers a passworded server with (`password` in DP/QW), and
         // whether it connects only to watch (JoinIntent.Spectate). Not saved, like DP's password.
         new("password", "", CvarFlags.Private, "password sent to a server that asks for one (sv_password)"),

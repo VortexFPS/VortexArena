@@ -237,6 +237,10 @@ public sealed partial class NetGame
         host.Viewers.RebuildWindowSeconds = SeekRebuildWindow();
         _server.ReplaySource = host.Viewers;
         _server.ReplayRouter = host.Viewers;
+        // [T80] The viewers' control bars. Fresh per viewer server: peer ids restart with it, and a stale schedule
+        // would skip a new viewer's first marker list.
+        _relayTimeline = new RelayTimelinePublisher(host.Viewers);
+        _server.RelayTimeline = _relayTimeline;
         _server.RelayInfo = host.AddServerInfo;
         GD.Print($"[relay] serving stream {host.Stream.Id} ('{host.Stream.Hello.ServerName}', map {host.Stream.Header.MapName}) "
                  + $"with a {host.Stream.Config.DelaySeconds:0.#} s delay");
@@ -254,6 +258,38 @@ public sealed partial class NetGame
         host.Viewers.RebuildWindowSeconds = SeekRebuildWindow();
         host.Viewers.ChatRebuildSeconds = VortexArena.Game.Hud.ChatPanel.CurrentChatTime; // as the file replay host does (con_chattime)
         host.Viewers.Tick(dt);
+        if (_relayTimeline is not null && _serverWorld?.Services.Cvars is { } cv && cv.Has("sv_relay_timeline_rate"))
+            _relayTimeline.SetRate(cv.GetFloat("sv_relay_timeline_rate"));
+    }
+
+    // =====================================================================================
+    //  [T80] A remote relay viewer's control bar
+    // =====================================================================================
+
+    private RelayTimelinePublisher? _relayTimeline; // relay host: schedules each viewer's timeline message
+
+    /// <summary>
+    /// [T80] Per frame on a client watching a relay that sends its timeline (<see cref="ClientNet.RelayTimeline"/>):
+    /// send a coalesced scrub, and the first time, build the same replay control bar a local replay has, over the
+    /// proxy. Every button and key is a <c>demo_*</c> line through the console, which a pure client forwards to the
+    /// relay as a client command; the scrub goes through the proxy (clamped to the buffer, rate-limited). Nested
+    /// under <c>ng.process</c>; the bar's own per-frame work is its registered <c>replay.bar</c> scope.
+    /// </summary>
+    private void PumpRelayViewerBar()
+    {
+        if (_client?.RelayTimeline is not { } proxy || IsReplay)
+            return;
+        using var _ = VortexArena.Common.Diagnostics.Prof.Sample("relay.viewerbar");
+        proxy.Pump();
+        if (_replayBar is not null)
+            return;
+        var layer = new CanvasLayer { Name = "RelayViewerUi", Layer = 6 };
+        AddChild(layer);
+        _replayBar = new VortexArena.Game.Hud.ReplayControlBar
+        {
+            Name = "ReplayControlBar", Timeline = proxy, Keys = _replayKeys, RunCommand = line => RunCommand?.Invoke(line),
+        };
+        layer.AddChild(_replayBar);
     }
 
     /// <summary>[T80 F2] On a relay host, a viewer's public (or spectator) line goes on to the players when the match

@@ -4870,6 +4870,7 @@ public sealed partial class NetGame : Node3D
             using (VortexArena.Game.Client.FrameProfiler.Scope("server.tick"))
                 _server?.Tick(rawDt); // RAW wall time: the tick accumulator integrates variance harmlessly
         PumpRelayUplink(); // [T80] push the staged feed to the relay (NetGame.Relay.cs)
+        PumpRelayViewerBar(); // [T80] a remote relay viewer's control bar (NetGame.Relay.cs)
 
         // WS1 stage 3 (2026-07-11): the S5 whole-remainder gate span is GONE. It serialised the worker's ticks
         // against the entire rest of _Process — a long tick stalled the render thread at the Enter, and a long

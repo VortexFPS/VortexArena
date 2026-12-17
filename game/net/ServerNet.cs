@@ -369,6 +369,7 @@ public sealed partial class ServerNet : IDisposable
         /// <summary>[T80] What the client asked for in its handshake, and the join-password proof it sent with its
         /// auth (empty = none). Judged by <see cref="EnforceJoinAccess"/> once the identity signature verifies.</summary>
         public JoinIntent Intent;
+        public HandshakeWire.ClientFeatures Features; // [T80] e.g. the relay control bar's timeline message
         public byte[] PasswordProof = System.Array.Empty<byte>();
 
         /// <summary>[T80] Admitted as a spectator for the whole connection; counted against sv_maxspectators and
@@ -2545,6 +2546,7 @@ public sealed partial class ServerNet : IDisposable
         st.PendingName = r.ReadString();
         var publicKey = r.ReadBytes(r.ReadUShort()).ToArray(); // the client's identity public key (SPKI)
         st.Intent = HandshakeWire.ReadIntent(ref r);           // [T80] tail: play or spectate (absent = play)
+        st.Features = HandshakeWire.ReadClientFeatures(ref r);  // [T80] tail: what the client understands (absent = none)
         uint serverParity = NetProtocol.BuildParity();
 
         if (clientParity != serverParity)
@@ -2630,7 +2632,7 @@ public sealed partial class ServerNet : IDisposable
         WelcomeBriefing.Write(_scratchWriter, _world.BuildJoinWelcomeDetails());
         string warpzoneKey = _world.GameType is EditorMode ? ""
             : VortexArena.Engine.Collision.BspWarpzoneViews.PredictionKey(_world.MapBsp, _world.Warpzones);
-        WriteAcceptReplayTail(_scratchWriter, warpzoneKey); // the optional warpzone key, then [T80] the replay flag
+        WriteAcceptReplayTail(_scratchWriter, warpzoneKey, st); // the optional warpzone key, then [T80] the replay flag
         SendPacket(peerId, _scratchWriter.WrittenSpan, reliable: true);
         if (_mapTransitionAnnounced)
             SendPacket(peerId, stackalloc byte[] { (byte)NetControl.MapTransition }, reliable: true);

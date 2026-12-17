@@ -2580,7 +2580,8 @@ public sealed partial class NetGame : Node3D
         using (LoadTimeline.Phase("map.build"))
             _mapRoot = Vmap.VmapMapBuilder.BuildMap(
                 _vmapDoc, _assets.Assets, surfaceOptions, lit: authored,
-                cacheDir: cacheDir, bakedCache: baked, documentHash: docHash, lightmapAtlas: atlas);
+                cacheDir: cacheDir, bakedCache: baked, documentHash: docHash, lightmapAtlas: atlas,
+                runtime: !IsEditorGametype);
         AddLiveLights(_mapRoot, _vmapDoc, settings);
         if (_vmapDoc.Blocks.TotalBlockCount > 0)
         {

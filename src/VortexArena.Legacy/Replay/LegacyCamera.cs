@@ -176,6 +176,9 @@ public sealed class LegacyCameraOverride
 
     private readonly List<CameraEntity> _entities = new();
     private bool _driving;
+    // The director the last Frame resolved and that returned no pose (null when it drove, or none resolved): the
+    // next frame is not expected to be driven by it, so the renderer keeps the program's own view settings.
+    private string? _declined;
 
     public LegacyCameraOverride(Func<LegacyClientSession?> session, IWorldQuery world)
     {
@@ -213,7 +216,25 @@ public sealed class LegacyCameraOverride
         CameraContext ctx = new(time, dt, Sampler, World, Core.FollowedId, input);
         ViewPose? pose = Core.HostFrame(director, ctx, _driving, () => programView, releaseWhenIdle: true, SwitchBlendSeconds);
         _driving = pose is not null;
+        _declined = pose is null ? director : null;
         return pose;
+    }
+
+    /// <summary>
+    /// Asked BEFORE the program draws (its entities are added before <see cref="Frame"/> runs, and whether the
+    /// viewmodel or the recorded player's body is hidden, and whether to cull from the program's view, has to be
+    /// decided for them): will a director drive this frame? True while one drives; true when
+    /// <paramref name="desired"/> names a REGISTERED director that has not just declined (it is about to take
+    /// over); false for an unknown name (a director only the native client has, a typo) and for a director that
+    /// returned no pose last frame (follow with nobody to follow) - the program's own first-person view is drawn
+    /// then, and it must keep its own settings. A director that declined is asked again every frame and takes
+    /// over one frame late when it has a pose.
+    /// </summary>
+    public bool ExpectsToDrive(string? desired)
+    {
+        if (_driving) return true;
+        string? director = Core.ResolveDirector(desired, null, out _);
+        return director is not null && !string.Equals(director, _declined, StringComparison.OrdinalIgnoreCase);
     }
 
     /// <summary>The replay timeline jumped: tell the active director (it must not glide across the jump).</summary>
@@ -233,5 +254,41 @@ public sealed class LegacyCameraOverride
         Core.FollowedId = _entities[next].Id;
         Core.StartBlend(SwitchBlendSeconds);
         return Core.FollowedId;
+    }
+}
+
+/// <summary>
+/// [T81] What the legacy renderer does differently while a camera director drives (owner decision 2026-12-16): the
+/// decisions GodotLegacyPresentation applies, Godot-free so they can be tested. A director's camera is not the
+/// recorded player's eye, so the HUD (drawn for that eye) is cleared, the viewmodel (RF_VIEWMODEL) is hidden and the
+/// recorded player's own body (RF_EXTERNALMODEL, hidden in first person) is shown; the program's PVS is not used to
+/// cull, since it was computed for the wrong place; and the listener is at the drawn camera.
+/// </summary>
+public static class LegacyCameraView
+{
+    /// <summary>DarkPlaces RF_VIEWMODEL and RF_EXTERNALMODEL (csprogs renderflags).</summary>
+    public const int RfViewModel = 1, RfExternalModel = 2;
+
+    /// <summary>The render flag that hides an entity from the drawn view.</summary>
+    public static int HiddenInViewFlag(bool cameraDriven) => cameraDriven ? RfViewModel : RfExternalModel;
+
+    /// <summary>Whether an entity with <paramref name="renderFlags"/> is hidden from the drawn view.</summary>
+    public static bool HiddenInView(int renderFlags, bool cameraDriven) => (renderFlags & HiddenInViewFlag(cameraDriven)) != 0;
+
+    /// <summary>Whether entities may be culled by the program's PVS this frame.</summary>
+    public static bool CullsFromProgramView(bool cameraDriven) => !cameraDriven;
+
+    /// <summary>Whether the program's 2D drawing (the HUD) is shown over this frame.</summary>
+    public static bool ShowsHud(bool cameraOverridden) => !cameraOverridden;
+
+    /// <summary>Whether the listener follows the drawn camera even where the program put it elsewhere.</summary>
+    public static bool ListenerAtCamera(bool listenerOverriddenByProgram, bool cameraOverridden) => !listenerOverriddenByProgram || cameraOverridden;
+
+    /// <summary>Free fly's movement from DarkPlaces' held buttons (Xonotic's own bindings, as the legacy menu's
+    /// console runs them): forward, side and up axes in [-1, 1]; opposite keys cancel.</summary>
+    public static (float Forward, float Side, float Up) MoveAxes(in VortexArena.Legacy.Presentation.LegacyHeldButtons held)
+    {
+        static float Axis(bool plus, bool minus) => (plus ? 1f : 0f) - (minus ? 1f : 0f);
+        return (Axis(held.Forward, held.Back), Axis(held.MoveRight, held.MoveLeft), Axis(held.MoveUp || held.Jump, held.MoveDown || held.Button5));
     }
 }

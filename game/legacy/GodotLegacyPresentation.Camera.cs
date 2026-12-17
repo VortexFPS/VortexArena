@@ -6,6 +6,7 @@
 // shown, since the camera is no longer inside it.
 using System;
 using Godot;
+using VortexArena.Legacy.Replay;
 using VortexArena.Net.Camera;
 using VortexArena.QuakeC;
 using NVec3 = System.Numerics.Vector3;
@@ -77,5 +78,5 @@ public sealed partial class GodotLegacyPresentation
 
     // Which render flag hides an entity in the drawn view: the viewmodel while a director drives, else the
     // first-person body (RF_EXTERNALMODEL: "in mirrors but not in the normal view").
-    private int HiddenInViewFlag => CameraDriven ? RfViewModel : RfExternalModel;
+    private int HiddenInViewFlag => LegacyCameraView.HiddenInViewFlag(CameraDriven);
 }

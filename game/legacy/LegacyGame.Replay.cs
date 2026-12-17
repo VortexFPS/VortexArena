@@ -38,6 +38,7 @@ public sealed partial class LegacyGame
     private readonly List<string> _demoTriggerFire = new();
     private readonly Queue<Action> _demoControl = new();
     private LegacyCameraOverride? _demoCamera;
+    private LegacyDemoCvarJournal? _demoCvarJournal;
     private double _demoFrameDelta;
 
     /// <summary>[T81] The time controls of the recording being played; null for a server, a local game or a timedemo.</summary>
@@ -71,6 +72,8 @@ public sealed partial class LegacyGame
             $"demo timeline: {index.Duration:0.0} s in {index.Messages} messages, {index.Segments.Count} level(s), scanned in {System.Diagnostics.Stopwatch.GetElapsedTime(began).TotalSeconds:0.000} s"));
 
         bool first = true;
+        // What the recording does to the cvar store is taken back by a backward seek (the store outlives sessions).
+        _demoCvarJournal = _cvars is { } store ? new LegacyDemoCvarJournal(store) : null;
         _demoTimeline = new LegacyDemoTimeline(index, () =>
         {
             if (!first) return CreateSession(services);
@@ -81,6 +84,7 @@ public sealed partial class LegacyGame
             // A recording chosen in the menu holds on its last frame (it can be sought back from there); one named on
             // the command line ends the connection as before, which is what scripts and the headless smoke wait for.
             HoldAtEnd = DemoFiles is not null,
+            CvarJournal = _demoCvarJournal,
         };
         _demoTimeline.SessionStarted += OnDemoSessionStarted;
         _demoTimeline.Discontinuity += OnDemoDiscontinuity;
@@ -101,6 +105,10 @@ public sealed partial class LegacyGame
         foreach ((string name, _) in ReplayTimelineCommands.All) session.DemoRefusedCommands.Add(name);
         foreach (string name in DemoOnlyCommands) session.DemoRefusedCommands.Add(name);
         if (ReferenceEquals(session, _session)) return;
+        // A backward seek: the recording begins the level it is already showing again. The presentation keeps the
+        // map, the models it has built and the parsed model data instead of rebuilding them (seconds of a frozen
+        // frame); only what belonged to the old program's entities goes.
+        _presentation?.KeepLoadedWorldForNextLevel();
         _session = session;
         // What this node tracks of a session starts over with it; the level itself is still the one being shown.
         _lastState = VortexArena.Legacy.Protocol.DpClientState.Connecting;
@@ -141,6 +149,9 @@ public sealed partial class LegacyGame
     // The command ran inside the session's frame: what it does happens at the end of that frame.
     private void QueueDemoControl(IReadOnlyList<string> argv)
     {
+        // The recording's own text or program may not drive its playback, however it spells the command (a quoted
+        // name, a $cvar, an alias): the session knows where the running command came from.
+        if (argv.Count == 0 || _session?.RefusesPlaybackCommand(argv[0]) == true) return;
         string[] copy = new string[argv.Count];
         for (int i = 0; i < copy.Length; i++) copy[i] = argv[i];
         if (_demoControl.Count < 64) _demoControl.Enqueue(() => RunDemoControl(copy));
@@ -226,7 +237,10 @@ public sealed partial class LegacyGame
     private void BeginDemoCameraFrame(GodotLegacyPresentation presentation, double delta)
     {
         _demoFrameDelta = delta;
-        presentation.CameraDriven = _demoCamera is { } camera && _inGame && (camera.Driving || DesiredDirector().Length > 0);
+        // Only a director that will actually drive: an unknown name (a director only the native client has, a typo)
+        // or one with no pose (follow with nobody to follow) leaves the program's first-person view with its own
+        // settings - viewmodel shown, own body hidden, PVS culling on.
+        presentation.CameraDriven = _demoCamera is { } camera && _inGame && camera.ExpectsToDrive(DesiredDirector());
         // The mouse moves nothing while the recording's own view is shown: what it did then does not jolt a director
         // that takes over later.
         if (!presentation.CameraDriven) _mouseDelta = Vector2.Zero;
@@ -236,6 +250,8 @@ public sealed partial class LegacyGame
     private ViewPose? EvaluateDemoCamera(ViewPose programView)
     {
         if (_demoCamera is not { } camera || _demoTimeline is not { } timeline || !_inGame) return null;
+        // [T81] A director may trace the world every frame: its own line in the profiler (nested in "legacy").
+        using var _scope = FrameProfiler.Scope("legacy.camera");
         string desired = DesiredDirector();
         if (desired.Length == 0 && !camera.Driving) return null;
         return camera.Frame(desired, programView, timeline.Time, (float)Math.Clamp(_demoFrameDelta, 0, 0.25), DemoCameraInput());
@@ -247,16 +263,27 @@ public sealed partial class LegacyGame
     {
         Vector2 delta = _mouseDelta;
         _mouseDelta = Vector2.Zero;
-        bool focus = GameHasKeyFocus && _shared is null;
-        if (!focus || _cvars is not { } cvars) return CameraInput.None;
+        if (!GameHasKeyFocus || _cvars is not { } cvars) return CameraInput.None;
         float sensitivity = cvars.Has("sensitivity") && cvars.GetFloat("sensitivity") > 0 ? cvars.GetFloat("sensitivity") : 3f;
         float yawScale = cvars.Has("m_yaw") ? cvars.GetFloat("m_yaw") : 0.022f;
         float pitchScale = cvars.Has("m_pitch") ? cvars.GetFloat("m_pitch") : 0.022f;
-        float up = Math.Clamp(BindTable.Up, -1f, 1f);
-        if (BindTable.JumpHeld) up = 1f;
-        return new CameraInput(delta.Y * sensitivity * pitchScale, -delta.X * sensitivity * yawScale,
-            Math.Clamp(BindTable.Forward, -1f, 1f), Math.Clamp(BindTable.Side, -1f, 1f), up,
-            Input.IsPhysicalKeyPressed(Key.Shift), true);
+        float forward, side, up;
+        bool fast;
+        if (_shared is not null)
+        {
+            // Started from Xonotic's own menu: the keys go through Xonotic's bindings, and every held movement
+            // button arrived as a "+command" on the console (_scriptHeld), as for play.
+            (forward, side, up) = LegacyCameraView.MoveAxes(_scriptHeld);
+            fast = _scriptHeld.Speed;
+        }
+        else
+        {
+            forward = Math.Clamp(BindTable.Forward, -1f, 1f);
+            side = Math.Clamp(BindTable.Side, -1f, 1f);
+            up = BindTable.JumpHeld ? 1f : Math.Clamp(BindTable.Up, -1f, 1f);
+            fast = Input.IsPhysicalKeyPressed(Key.Shift);
+        }
+        return new CameraInput(delta.Y * sensitivity * pitchScale, -delta.X * sensitivity * yawScale, forward, side, up, fast, true);
     }
 
     /// <summary>[T81] The end of the node's frame: the time-control commands of this frame, then the demo_at triggers
@@ -286,6 +313,8 @@ public sealed partial class LegacyGame
             presentation.CameraDriven = false;
         }
         _demoCamera = null;
+        _demoCvarJournal?.Dispose();
+        _demoCvarJournal = null;
         if (_demoTimeline is { } timeline)
         {
             timeline.SessionStarted -= OnDemoSessionStarted;

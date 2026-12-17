@@ -240,7 +240,7 @@ public sealed partial class GodotLegacyPresentation
         using var _prof = VortexArena.Common.Diagnostics.Prof.Sample("dpaudio");
         DpAudio audio = _dpAudio!;
         long t0 = LegacyPerfLog.Stamp();
-        if (!_listenerOverridden || CameraOverridden) _listenerTransform = _camera.Transform;   // [T81] a director's camera hears
+        if (VortexArena.Legacy.Replay.LegacyCameraView.ListenerAtCamera(_listenerOverridden, CameraOverridden)) _listenerTransform = _camera.Transform;   // [T81] a director's camera hears
         ReadDpSettings();
         bool paused = _state?.Paused ?? false;
         if (paused != _dpPaused)

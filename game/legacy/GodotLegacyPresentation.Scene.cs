@@ -507,7 +507,7 @@ public sealed partial class GodotLegacyPresentation
         // [T81] A director's camera is not where the program's view is, and the entities are added before its pose is
         // known: no culling from the wrong room while one drives (the recording holds only what the recorded player's
         // PVS let through anyway).
-        if (!_cullOn || CameraDriven || proxy.IsSubmodel || proxy.Node is not { } node || _cullPvs is not { } pvs) return ClearCull(proxy);
+        if (!_cullOn || !VortexArena.Legacy.Replay.LegacyCameraView.CullsFromProgramView(CameraDriven) || proxy.IsSubmodel || proxy.Node is not { } node || _cullPvs is not { } pvs) return ClearCull(proxy);
         if (proxy.CullRadius == 0) proxy.CullRadius = MeasureCullRadius(proxy);
         if (proxy.CullRadius < 0 || !Finite(origin)) return ClearCull(proxy);
         if (!_cullNowKnown)

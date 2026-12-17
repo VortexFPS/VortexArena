@@ -106,6 +106,89 @@ public class LegacyCameraTests
         Assert.False(camera.Driving);
     }
 
+    /// <summary>
+    /// The renderer decides before the program draws whether a director drives (the viewmodel, the recorded player's
+    /// body and PVS culling depend on it). A name nobody registered here - a director only the native client has, a
+    /// typo - and a director with nothing to show must leave the program's first-person view with its own settings.
+    /// </summary>
+    [Fact]
+    public void ExpectsToDrive_OnlyForADirectorThatWillShowSomething()
+    {
+        using LegacyDemoRig rig = PlayingRig(20);
+        LegacyCameraOverride camera = new(() => rig.Session, new LegacyWorldQuery(() => null));
+        ViewPose program = new(new Vector3(10, 20, 30), new Vector3(5, 90, 0));
+        Assert.False(camera.ExpectsToDrive(""));
+        Assert.False(camera.ExpectsToDrive("actioncam"));       // not registered in legacy playback
+        Assert.False(camera.ExpectsToDrive("no-such-director"));
+        for (int i = 0; i < 5; i++)
+        {
+            Assert.Null(camera.Frame("no-such-director", program, 20, 1f / 60, CameraInput.None));
+            Assert.False(camera.ExpectsToDrive("no-such-director"));
+        }
+
+        // A registered director is expected to take over, and does.
+        Assert.True(camera.ExpectsToDrive("freefly"));
+        Assert.NotNull(camera.Frame("freefly", program, 20, 1f / 60, CameraInput.None));
+        Assert.True(camera.ExpectsToDrive("freefly"));
+        Assert.Null(camera.Frame("", program, 20, 1f / 60, CameraInput.None));
+        Assert.False(camera.ExpectsToDrive(""));
+
+        // Follow with nobody to follow declines; from then on it is not expected to drive until it has a pose.
+        camera.Core.FollowedId = 99999;
+        Assert.True(camera.ExpectsToDrive("follow"));
+        Assert.Null(camera.Frame("follow", program, 20, 1f / 60, CameraInput.None));
+        Assert.False(camera.ExpectsToDrive("follow"));
+        Assert.Null(camera.Frame("follow", program, 20, 1f / 60, CameraInput.None));
+        Assert.False(camera.ExpectsToDrive("follow"));
+        // Someone to follow again: it takes over (one frame late) and is expected to drive from then on.
+        camera.Core.FollowedId = rig.Session.State.PlayerEntity;
+        ViewPose? pose = null;
+        for (int i = 0; i < 30 && pose is null; i++) pose = camera.Frame("follow", program, 20 + i / 60.0, 1f / 60, CameraInput.None);
+        Assert.NotNull(pose);
+        Assert.True(camera.ExpectsToDrive("follow"));
+        // Another name than the one that declined is expected to take over.
+        camera.Core.FollowedId = 99999;
+        for (int i = 0; i < 60 && camera.Driving; i++) camera.Frame("follow", program, 21, 1f / 60, CameraInput.None);
+        Assert.False(camera.ExpectsToDrive("follow"));
+        Assert.True(camera.ExpectsToDrive("freefly"));
+    }
+
+    /// <summary>What the renderer does while a director drives, and while one does not (owner decision 2026-12-16).</summary>
+    [Fact]
+    public void View_HidesTheViewmodelAndHudOnlyWhileADirectorDrives()
+    {
+        const int viewModel = LegacyCameraView.RfViewModel, body = LegacyCameraView.RfExternalModel;
+        // The program's own first-person view: its viewmodel shows, its own body does not, the HUD is drawn, PVS culls.
+        Assert.False(LegacyCameraView.HiddenInView(viewModel, cameraDriven: false));
+        Assert.True(LegacyCameraView.HiddenInView(body, cameraDriven: false));
+        Assert.False(LegacyCameraView.HiddenInView(0, cameraDriven: false));
+        Assert.True(LegacyCameraView.ShowsHud(cameraOverridden: false));
+        Assert.True(LegacyCameraView.CullsFromProgramView(cameraDriven: false));
+        // A director's camera: the viewmodel and the HUD go, the recorded player's body is seen, no culling from the
+        // program's eye, and the listener moves to the camera even where the program put it elsewhere.
+        Assert.True(LegacyCameraView.HiddenInView(viewModel, cameraDriven: true));
+        Assert.False(LegacyCameraView.HiddenInView(body, cameraDriven: true));
+        Assert.False(LegacyCameraView.ShowsHud(cameraOverridden: true));
+        Assert.False(LegacyCameraView.CullsFromProgramView(cameraDriven: true));
+        Assert.True(LegacyCameraView.ListenerAtCamera(listenerOverriddenByProgram: true, cameraOverridden: true));
+        Assert.False(LegacyCameraView.ListenerAtCamera(listenerOverriddenByProgram: true, cameraOverridden: false));
+        Assert.True(LegacyCameraView.ListenerAtCamera(listenerOverriddenByProgram: false, cameraOverridden: false));
+    }
+
+    [Fact]
+    public void View_MoveAxesFromXonoticsOwnButtons()
+    {
+        VortexArena.Legacy.Presentation.LegacyHeldButtons held = default;
+        Assert.Equal((0f, 0f, 0f), LegacyCameraView.MoveAxes(held));
+        held.Forward = true;
+        held.MoveLeft = true;
+        held.Jump = true;
+        Assert.Equal((1f, -1f, 1f), LegacyCameraView.MoveAxes(held));
+        held.Back = true;          // opposite keys cancel
+        held.Button5 = true;       // crouch: down
+        Assert.Equal((0f, -1f, 0f), LegacyCameraView.MoveAxes(held));
+    }
+
     [Fact]
     public void Override_CyclesThroughTheRecordingsPlayers()
     {

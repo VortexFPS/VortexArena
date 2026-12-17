@@ -1,4 +1,4 @@
-// Camera core (T77) — the replay spectator's two interactive modes, as directors.
+﻿// Camera core (T77) — the replay spectator's two interactive modes, as directors.
 //
 // Design note. These are the FreeFly and Follow modes that used to live inline in game/client/SpectatorCamera.cs
 // ([T65], demo-replay spec §8), moved behind ICameraDirector so the host can swap them for camera paths (T75), the
@@ -288,6 +288,12 @@ public sealed class FollowDirector : ICameraDirector
                     if (Vector3.DistanceSquared(eye, _pivot) > TeleportDistance * TeleportDistance)
                         _wantsCut = true;
                 }
+            }
+            else if (_timelineJumped)
+            {
+                // A seek landed before this target's first sample (e.g. F then HOME in the same frame): the host is
+                // still blending from the pre-seek pose, and that glide would drag the view through the level.
+                _wantsCut = true;
             }
             _timelineJumped = false;
             TargetLost = false;

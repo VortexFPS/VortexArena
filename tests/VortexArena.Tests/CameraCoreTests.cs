@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Numerics;
@@ -1007,6 +1007,39 @@ public class SpectatorDirectorTests
         p = f.Evaluate(Ctx(s, w, 6, 0.016f, 5))!.Value;
         Assert.False(f.WantsCut);
         Assert.True(p.Origin.X < 1300f - 160f - 1f, $"expected a glide, got {p.Origin.X}");
+    }
+
+    [Fact]
+    public void Follow_Hold_Cuts_A_Mid_Range_Jump_On_A_Hitch_Frame()
+    {
+        // A heavy seek rebuild can hitch: at dt 0.2 s the teleport test allows 256 + 3000*0.2 = 856 qu, so a late
+        // post-seek pose 500 qu away is only caught by the hold branch.
+        var s = new FakeSampler();
+        Vector3 pos = Vector3.Zero;
+        s.Players[5] = _ => pos;
+        var (f, w) = Settled(s);
+
+        f.OnTimelineDiscontinuity();
+        f.Evaluate(Ctx(s, w, 5, 0.016f, 5)); // the seek's own cut, still on the old spot
+        pos = new Vector3(500f, 0f, 0f);
+        ViewPose p = f.Evaluate(Ctx(s, w, 5.2, 0.2f, 5))!.Value;
+        CamAssert.Near(new Vector3(500f - 160f, 0f, Eye + 24f), p.Origin);
+        Assert.True(f.WantsCut);
+    }
+
+    [Fact]
+    public void Follow_Seek_Before_A_New_Targets_First_Sample_Still_Cuts()
+    {
+        // F (new target) and a seek in the same frame: the first sample of the new target must announce a cut so
+        // the host drops its switch blend instead of gliding from the pre-seek pose.
+        var s = new FakeSampler();
+        s.Players[5] = _ => Vector3.Zero;
+        s.Players[7] = _ => new Vector3(2000f, 0f, 0f);
+        var (f, w) = Settled(s);
+
+        f.OnTimelineDiscontinuity();
+        f.Evaluate(Ctx(s, w, 5, 0.016f, 7));
+        Assert.True(f.WantsCut);
     }
 
     [Fact]

@@ -20,7 +20,7 @@ namespace VortexArena.Net.Relay;
 /// not jump back under the mouse.</para>
 ///
 /// <para><b>Scrubbing</b> is clamped to the buffer the relay holds (<see cref="EarliestTime"/> to
-/// <see cref="LiveEdge"/>); reaching the live edge sends <c>demo_live</c>. A drag produces a seek per mouse event, and
+/// <see cref="LiveEdge"/>); reaching the live edge (within <see cref="LiveSnapSeconds"/>) sends <c>demo_live</c>. A drag produces a seek per mouse event, and
 /// the relay's client-command flood limit (<c>sv_clientcommand_antispam_*</c>, 8 per second by default) would drop
 /// most of them, so seeks are coalesced: at most one per <see cref="MinSeekIntervalSeconds"/>, the newest target
 /// winning, the last one sent by <see cref="Pump"/> when the gap has passed.</para>
@@ -40,6 +40,19 @@ public sealed class RelayTimelineProxy : IReplayTimeline, IReplayLiveWindow, IRe
     /// <summary>How long a scrub's target is shown before the relay's answer must have come.</summary>
     public const double PendingSeekHoldSeconds = 1.0;
 
+    /// <summary>A scrub target this close to the live edge goes live (<c>demo_live</c>) rather than seeking. Not one
+    /// tick: the bar's slider maximum is the previous frame's edge, the slider rounds to its step, and this client's
+    /// view of the edge trails the relay's by the one-way latency, so "dragged to the right end" lands tens of
+    /// milliseconds short. A seek that short of live would only take a DVR slot (<c>sv_relay_dvr_viewers</c>) to
+    /// show a picture indistinguishable from live.</summary>
+    public const double LiveSnapSeconds = 0.25;
+
+    /// <summary>No state for this long and the window counts as unknown again (<see cref="WindowKnown"/> false, so the
+    /// bar hides): the relay stopped sending, because the operator set <c>sv_relay_timeline_rate 0</c> or the live
+    /// picture went away (a stream gap, the stream's end). Three periods of the slowest rate the relay allows (1 Hz),
+    /// so one or two lost unreliable states do not flicker the bar.</summary>
+    public const double StaleAfterSeconds = 3.0;
+
     private readonly Action<string> _send;
     private readonly Func<double> _clock;
     private RelayTimelineState _state;
@@ -50,6 +63,7 @@ public sealed class RelayTimelineProxy : IReplayTimeline, IReplayLiveWindow, IRe
     private double? _queuedSeek;
     private double _lastSeekSentAt = double.NegativeInfinity;
     private double? _shownSeek;
+    private bool _shownLive;      // a go-live scrub awaiting the relay's answer: show the (moving) live edge
     private double _shownSeekUntil;
     private IReadOnlyList<(double Seconds, DemoMarkerSource Source)> _marks = Array.Empty<(double, DemoMarkerSource)>();
 
@@ -81,9 +95,12 @@ public sealed class RelayTimelineProxy : IReplayTimeline, IReplayLiveWindow, IRe
         _state = state;
         _stateAt = _clock();
         _hasState = true;
-        // The relay has answered the scrub (it shows the target, or went live): stop showing the local target.
+        // The relay has answered the scrub (it shows the target, or went live): stop showing the local target. A live
+        // state answers a go-live whatever its edge says (that edge has moved on by the latency since the drag).
+        if (!state.Detached)
+            _shownLive = false;
         if (_shownSeek is { } shown && _queuedSeek is null
-            && (Math.Abs(state.Playhead - shown) <= RelayTimelinePublisher.JumpToleranceSeconds || !state.Detached && shown >= state.LiveEdge - state.TickSeconds))
+            && (Math.Abs(state.Playhead - shown) <= RelayTimelinePublisher.JumpToleranceSeconds || !state.Detached && shown >= state.LiveEdge - LiveSnapSeconds))
             _shownSeek = null;
         return true;
     }
@@ -119,14 +136,17 @@ public sealed class RelayTimelineProxy : IReplayTimeline, IReplayLiveWindow, IRe
 
     // ---- IReplayLiveWindow -------------------------------------------------------------------------------------
 
-    public bool WindowKnown => _hasState;
+    /// <summary>A state has arrived, and recently (<see cref="StaleAfterSeconds"/>): a relay that went quiet hides the
+    /// bar instead of leaving it frozen on its last state with live-looking controls.</summary>
+    public bool WindowKnown => _hasState && _clock() - _stateAt <= StaleAfterSeconds;
 
     public double EarliestTime => _state.BufferStart;
 
     /// <summary>The live edge, moved on at real time since the last message (the live picture plays at 1×).</summary>
     public double LiveEdge => _hasState ? _state.LiveEdge + Elapsed() : 0.0;
 
-    public bool AtLiveEdge => _hasState && !_state.Detached;
+    /// <summary>Following the live picture, or about to (a go-live scrub the relay has not answered yet).</summary>
+    public bool AtLiveEdge => _hasState && (!_state.Detached || PendingLive);
 
     public double DelaySeconds => _state.DelaySeconds;
 
@@ -149,7 +169,7 @@ public sealed class RelayTimelineProxy : IReplayTimeline, IReplayLiveWindow, IRe
                 return 0.0;
             if (_shownSeek is { } shown && _clock() < _shownSeekUntil)
                 return shown;
-            if (!_state.Detached)
+            if (!_state.Detached || PendingLive)
                 return LiveEdge;
             double t = _state.Paused ? _state.Playhead : _state.Playhead + _state.Speed * Elapsed();
             return Math.Clamp(t, _state.BufferStart, LiveEdge);
@@ -195,14 +215,17 @@ public sealed class RelayTimelineProxy : IReplayTimeline, IReplayLiveWindow, IRe
             return false;
         double edge = LiveEdge;
         double target = Math.Clamp(seconds, _state.BufferStart, edge);
-        _shownSeek = target;
         _shownSeekUntil = _clock() + PendingSeekHoldSeconds;
-        if (target >= edge - TickSeconds)
+        if (target >= edge - Math.Max(LiveSnapSeconds, TickSeconds))
         {
-            _queuedSeek = null;
+            // Show the live edge (moving), not this instant's estimate of it, until the relay says live.
+            _shownSeek = null;
+            _shownLive = true;
             GoLive();
             return true;
         }
+        _shownSeek = target;
+        _shownLive = false;
         if (_clock() - _lastSeekSentAt >= MinSeekIntervalSeconds)
             SendSeek(target);
         else
@@ -238,6 +261,8 @@ public sealed class RelayTimelineProxy : IReplayTimeline, IReplayLiveWindow, IRe
         _lastSeekSentAt = _clock();
         _send(string.Create(CultureInfo.InvariantCulture, $"demo_seek {target:0.###}"));
     }
+
+    private bool PendingLive => _shownLive && _clock() < _shownSeekUntil;
 
     private double Elapsed() => Math.Clamp(_clock() - _stateAt, 0.0, MaxExtrapolationSeconds);
 }

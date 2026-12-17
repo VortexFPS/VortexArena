@@ -25,6 +25,20 @@ public static class ReplayBarLayout
         return (lo, hi);
     }
 
+    /// <summary>[T80] What a scrub to slider <paramref name="value"/> seeks. A live window's slider at its right end
+    /// (within <paramref name="snapSeconds"/> of <paramref name="sliderMax"/>, the span the slider was given, which is
+    /// the previous frame's live edge) asks for the live edge as it is NOW, so the timeline goes live rather than
+    /// seeking a frame short of it. Anything else seeks the value as is.</summary>
+    /// <param name="snapSeconds">How close to the end counts as the end: at least the slider's step, and a pixel or
+    /// two of its span (a long buffer makes a pixel worth seconds).</param>
+    public static double ScrubTarget(IReplayTimeline timeline, double value, double sliderMax, double snapSeconds)
+    {
+        ArgumentNullException.ThrowIfNull(timeline);
+        if (timeline is IReplayLiveWindow w && value >= sliderMax - Math.Max(0.0, snapSeconds))
+            return Math.Max(value, w.LiveEdge);
+        return value;
+    }
+
     /// <summary>"1:05 / 3:20" for a replay. On a relay: "LIVE" (with the delay when there is one) while following the
     /// live picture, else the playhead and how far behind live it is, "9:12 (-1:36)".</summary>
     public static string TimeText(IReplayTimeline timeline)

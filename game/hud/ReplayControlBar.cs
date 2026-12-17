@@ -88,7 +88,8 @@ public partial class ReplayControlBar : Control
         _scrub.ValueChanged += OnScrubChanged;
         row.AddChild(_scrub);
         // [T80] Marker ticks over the slider: drawn by a click-through child, so the slider still gets every drag.
-        _ticks = new MarkTicks { MouseFilter = MouseFilterEnum.Ignore };
+        // Behind the slider (ShowBehindParent), so the grabber is drawn over a tick rather than under it.
+        _ticks = new MarkTicks { MouseFilter = MouseFilterEnum.Ignore, ShowBehindParent = true };
         _ticks.SetAnchorsPreset(LayoutPreset.FullRect);
         _scrub.AddChild(_ticks);
 
@@ -148,13 +149,22 @@ public partial class ReplayControlBar : Control
             _live.Modulate = window.AtLiveEdge ? new Color(1f, 0.35f, 0.3f) : new Color(0.75f, 0.75f, 0.75f, 0.8f);
         }
         if (timeline is IReplayTimelineMarks marks)
-            _ticks.SetMarks(marks, lo, hi);
+            _ticks.SetMarks(marks, lo, hi, GrabberInset());
     }
+
+    /// <summary>[T80] Where on the slider the grabber's centre can go: Godot moves it over [w/2, width - w/2] for a
+    /// grabber icon w wide (unless the theme centres it on the ends), so a tick drawn on the full width would sit up to
+    /// half a grabber away from the grabber showing the same instant.</summary>
+    private float GrabberInset()
+        => _scrub.GetThemeConstant("center_grabber") != 0 ? 0f : (_scrub.GetThemeIcon("grabber")?.GetWidth() ?? 0) * 0.5f;
 
     private void OnScrubChanged(double value)
     {
         if (_syncing || Timeline is null) return; // ignore our own _Process writes — only react to user drags
-        Timeline.Seek(value);
+        // [T80] On a relay the right end is "live": the slider's max is last frame's edge and its value is rounded
+        // to the step, so compare against the slider itself, with a couple of pixels' slack.
+        double pixel = (_scrub.MaxValue - _scrub.MinValue) / Math.Max(1f, _scrub.Size.X);
+        Timeline.Seek(ReplayBarLayout.ScrubTarget(Timeline, value, _scrub.MaxValue, Math.Max(_scrub.Step, 2 * pixel)));
     }
 
     public override void _UnhandledInput(InputEvent @event)
@@ -187,28 +197,30 @@ public partial class ReplayControlBar : Control
         private IReplayTimelineMarks? _marks;
         private int _version = -1;
         private double _lo, _hi;
+        private float _inset;
 
-        public void SetMarks(IReplayTimelineMarks marks, double lo, double hi)
+        public void SetMarks(IReplayTimelineMarks marks, double lo, double hi, float inset)
         {
             double pixel = (hi - lo) / Math.Max(1f, Size.X);
             if (ReferenceEquals(marks, _marks) && marks.MarksVersion == _version
-                && Math.Abs(lo - _lo) < pixel && Math.Abs(hi - _hi) < pixel)
+                && Math.Abs(lo - _lo) < pixel && Math.Abs(hi - _hi) < pixel && inset == _inset)
                 return;
             _marks = marks;
             _version = marks.MarksVersion;
             _lo = lo;
             _hi = hi;
+            _inset = inset;
             QueueRedraw();
         }
 
         public override void _Draw()
         {
             if (_marks is null || !(_hi > _lo)) return;
-            float w = Size.X, h = Size.Y;
+            float h = Size.Y, span = Math.Max(0f, Size.X - 2f * _inset);
             foreach ((double seconds, VortexArena.Net.Demo.DemoMarkerSource source) in _marks.Marks)
             {
                 if (seconds < _lo || seconds > _hi) continue;
-                float x = (float)((seconds - _lo) / (_hi - _lo) * w);
+                float x = _inset + (float)((seconds - _lo) / (_hi - _lo) * span);
                 bool user = source == VortexArena.Net.Demo.DemoMarkerSource.User;
                 float len = user ? h : h * 0.5f;
                 DrawLine(new Vector2(x, (h - len) * 0.5f), new Vector2(x, (h + len) * 0.5f),

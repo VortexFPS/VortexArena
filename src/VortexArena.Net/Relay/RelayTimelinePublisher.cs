@@ -55,7 +55,9 @@ public sealed class RelayTimelinePublisher
     public bool Enabled { get; private set; } = true;
 
     /// <summary>Apply <c>sv_relay_timeline_rate</c>: messages per second, clamped to [1, 20]; 0, negative or NaN turns the
-    /// message off (the bar then stays hidden on every viewer: it shows only once a state has arrived).</summary>
+    /// message off. The bar then stays hidden on a viewer who has had no state, and hides on one already showing it
+    /// once the states stop (<see cref="RelayTimelineProxy.StaleAfterSeconds"/>); the same happens while the relay shows
+    /// no live picture (<see cref="Collect"/> sends nothing then).</summary>
     public void SetRate(double hz)
     {
         Enabled = double.IsFinite(hz) && hz > 0;

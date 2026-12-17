@@ -252,13 +252,26 @@ public class JoinGateTests
     // ---- the watch-only connection reserve ----
 
     [Theory]
-    [InlineData(-1, 16, 16)]   // "no limit": one extra connection per seat
+    [InlineData(-1, 16, 4)]    // automatic: a quarter of the seats...
+    [InlineData(-1, 64, 16)]
+    [InlineData(-1, 2, 2)]     // ...at least 2 (a duel can still be watched)...
+    [InlineData(-1, 1, 1)]     // ...but never more than the seats
+    [InlineData(-1, 0, 0)]
     [InlineData(0, 16, 0)]
     [InlineData(4, 16, 4)]
+    [InlineData(40, 16, 40)]   // an explicit number may exceed the seats: the operator asked for it
     [InlineData(5000, 16, JoinAccessPolicy.MaxSpectatorReserve)]
-    [InlineData(-1, 4000, JoinAccessPolicy.MaxSpectatorReserve)]
+    [InlineData(-1, 8000, JoinAccessPolicy.MaxSpectatorReserve)]
     public void SpectatorPeerReserve(int cvar, int slots, int expected) =>
         Assert.Equal(expected, JoinAccessPolicy.SpectatorPeerReserve(cvar, slots));
+
+    [Fact]
+    public void DefaultSpectatorReserve_NeverDoublesTheConnectionsOfAServerWithMoreThanTwoSeats()
+    {
+        for (int slots = 3; slots <= 256; slots++)
+            Assert.True(slots + JoinAccessPolicy.DefaultSpectatorReserve(slots) < 2 * slots,
+                $"{slots} seats → {JoinAccessPolicy.DefaultSpectatorReserve(slots)} watch-only connections");
+    }
 
     [Theory]
     [InlineData(-1, 16, 16)]

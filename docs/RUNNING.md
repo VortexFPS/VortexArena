@@ -274,11 +274,19 @@ for the moment.
 | `sv_password` | `""` | Password a client needs to join. Spectators need it too, unless `sv_relay_address` redirects them. Never sent over the wire: the client proves it with an HMAC over the session challenge. Use a long one, because a short one can be guessed offline from one captured handshake. Wrong tries slow password checks down rather than locking anyone out: after three wrong ones from a network (an IPv4 address, or an IPv6 /64) its next check waits 2 s, doubling to at most 30 s, and the answer to a wrong password takes 1 s. Players on the allowlist have their own budget, so a stranger guessing from the same NAT never delays them. |
 | `sv_allowlist` | `""` | Player ids allowed to **play** (64-character ids, separated by spaces, commas or semicolons). A refused player is shown their own id, so they can send it to you. Spectators are not affected. |
 | `sv_allowlist_file` | `""` | A file in the user data dir (`~/XonData/…`) with more ids, one per line, `#` comments. Checked every couple of seconds, so an edit applies within seconds. A missing file is logged once. |
-| `sv_maxspectators` | `-1` | Watch-only clients (`--spectate`). They connect through their own pool, opened **at server start** beside the `maxplayers` seats, so they never take a player's seat. `-1` = one watch-only connection per seat, `N` = up to N (read at start; raising it later cannot go past what was opened), `0` = **no spectators at all**: watch-only clients are refused, and every other client is put into the match as soon as it connects, cannot `spectate`, and is refused when the match has no free player slot. |
+| `sv_maxspectators` | `-1` | Watch-only clients (`--spectate`). They connect through their own pool, opened **at server start** beside the `maxplayers` seats, so they never take a player's seat. `-1` = automatic: a quarter of `maxplayers`, at least 2 and never more than the seats (a duel gets 2, 16 seats get 4, 64 get 16), `N` = up to N (may exceed the seats), `0` = **no spectators at all**: watch-only clients are refused, and every other client is put into the match as soon as it connects, cannot `spectate`, and is refused when the match has no free player slot. |
 | `sv_relay_address` | `""` | `host:port` of the match's relay. Spectators, players who sent no password or are not on the allowlist, and anyone who arrives when the match is full are redirected there. The client reconnects there automatically. Setting it also means "no spectators here", like `sv_maxspectators 0`. |
 | `sv_relay_key` | `""` | Shared secret this server proves to its relay, at least 16 characters (uplink groundwork; nothing streams yet). |
 | `sv_relay_delay` / `sv_relay_delay_min` | `0` / `0` | Seconds the relay holds the match back from viewers, and the minimum the match allows. `0` = live. |
 | `sv_relay_chat` | `0` | `1` = relay spectators' chat reaches the players. |
+
+**The spectator pool is fixed at start.** ENet sizes its peer table once, when the server opens its port, to
+`maxplayers` + the watch-only pool, and that is the most connections the server will ever hold at once. So
+`sv_maxspectators` is read **at server start**: lowering it later applies to the next connection, raising it
+later is clamped to the pool that was opened, and a bigger pool takes effect at the next map
+change (which reopens the server, the same moment a new `maxplayers` is adopted) or restart. Players who came to play never use the pool, and watch-only spectators never use a seat. The
+automatic size is deliberately small, because every watcher is one more client the server sends full
+snapshots to; set a number to open more.
 
 The server's own local client is never refused. The server browser shows a passworded server as
 password-protected. An admitted watch-only spectator stays one for the whole connection: `join` and +jump are

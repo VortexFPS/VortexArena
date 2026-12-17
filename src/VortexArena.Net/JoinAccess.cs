@@ -86,12 +86,24 @@ public sealed record JoinAccessPolicy(string Password, IReadOnlySet<string> Allo
 
     /// <summary>
     /// How many connections the server opens ON TOP of its <c>maxplayers</c> seats for watch-only spectators,
-    /// from <c>sv_maxspectators</c> as it stands at server start: the cvar itself when it is 0 or more, and one
-    /// extra per seat when it is negative ("no limit" still needs a number, because the transport's peer table
-    /// is sized once). Watch-only spectators live in this separate pool, so they never take a player's seat.
+    /// from <c>sv_maxspectators</c> as it stands at server start: the cvar itself when it is 0 or more, and
+    /// <see cref="DefaultSpectatorReserve"/> when it is negative (the default: the transport's peer table is
+    /// sized once, so "automatic" still needs a number). Watch-only spectators live in this separate pool, so
+    /// they never take a player's seat. The pool cannot grow later: raising the cvar at runtime is clamped to
+    /// it (<see cref="EffectiveSpectatorCap"/>); a restart applies a bigger one.
     /// </summary>
     public static int SpectatorPeerReserve(int maxSpectatorsCvar, int playerSlots) =>
-        Math.Clamp(maxSpectatorsCvar >= 0 ? maxSpectatorsCvar : Math.Max(0, playerSlots), 0, MaxSpectatorReserve);
+        Math.Clamp(maxSpectatorsCvar >= 0 ? maxSpectatorsCvar : DefaultSpectatorReserve(playerSlots), 0, MaxSpectatorReserve);
+
+    /// <summary>
+    /// The automatic (<c>sv_maxspectators -1</c>) watch-only pool for <paramref name="playerSlots"/> seats: a
+    /// quarter of the seats, at least 2, never more than the seats. A duel (2 seats) gets 2 watchers, a 16-seat
+    /// server 4, a 64-seat one 16. It used to be one per seat, which silently doubled every public server's
+    /// connection count, and with it the snapshot bandwidth it could be asked to send, on a default it never
+    /// opted into; an operator who wants that sets the number explicitly.
+    /// </summary>
+    public static int DefaultSpectatorReserve(int playerSlots) =>
+        playerSlots <= 0 ? 0 : Math.Min(playerSlots, Math.Max(2, (playerSlots + 3) / 4));
 
     /// <summary>
     /// The spectator cap a join is judged against: <c>sv_maxspectators</c>, but never more than the reserve the

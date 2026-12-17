@@ -835,7 +835,7 @@ watch-only spectators); it and `JoinAccess` are pure and unit-tested in `JoinGat
 | `sv_password` | `""` | Password players need. Private cvar. DarkPlaces and Xonotic have no join password (only `rcon_password`), so this takes the Quake/QW spelling. |
 | `sv_allowlist` | `""` | Player ids (64-char SessionAuth fingerprints) allowed to **play**. Space, comma or semicolon separated. |
 | `sv_allowlist_file` | `""` | A file in the user data dir with more ids, one per line, `#` comments. Re-read when it changes (checked every 2 s). |
-| `sv_maxspectators` | `-1` | Watch-only clients allowed at once, in a pool separate from the `maxplayers` seats: `-1` = one per seat, `N` = N, `0` = no spectators at all (see "Players must play" below). Read at start to size the transport. |
+| `sv_maxspectators` | `-1` | Watch-only clients allowed at once, in a pool separate from the `maxplayers` seats: `-1` = automatic (a quarter of `maxplayers`, at least 2, at most `maxplayers`), `N` = N, `0` = no spectators at all (see "Players must play" below). Read at start to size the transport. |
 | `sv_relay_address` | `""` | `host:port` of the relay. Spectators are redirected there. Also implies "no spectators here". |
 | `password` (client) | `""` | What a client answers with. `--password <text>` sets it for one run. Private, not saved. |
 | `cl_connect_spectate` (client) | `0` | Connect as a spectator. `--spectate` sets it for one run. |
@@ -888,7 +888,11 @@ player retrying by hand; the wait is bounded, the race is not.
 **Seats versus the spectator pool.** Watch-only spectators do not count against `maxplayers`
 (`ClientManager.SeatCount` excludes them; so do `FreeSlotsForStatus` and the bot fixcount's slot ceiling). The
 transport is opened with `maxplayers + SpectatorPeerReserve(sv_maxspectators)` connections, and the cap a join
-is judged against is clamped to that reserve, so a watcher never consumes a connection a player needs.
+is judged against is clamped to that reserve, so a watcher never consumes a connection a player needs. The
+reserve is fixed when the port opens (ENet sizes its peer table once): raising `sv_maxspectators` at runtime is
+clamped to it. The automatic size (`-1`) was one per seat, which doubled the connection count, and so the
+possible snapshot load, of every server that left the default alone; it is now a quarter of the seats, at least
+2 (`JoinAccessPolicy.DefaultSpectatorReserve`).
 
 The listen host's own client always passes, so an operator is never locked out by their own password. The master
 announce's `PasswordProtected` now reports `sv_password`.

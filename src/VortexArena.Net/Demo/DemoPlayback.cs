@@ -271,7 +271,7 @@ public sealed class DemoPlayback : IReplayEntitySource, IReplayStateSource, IRep
 
     /// <summary>[T78] The demo-seconds position of a marker (its tick on the playhead's clock).</summary>
     public double MarkerSeconds(in DemoMarker marker)
-        => Math.Clamp(marker.ServerTime(_reader.Header.TickRate) - _origin, 0.0, DurationSeconds);
+        => marker.DemoSeconds(_reader.Header.TickRate, _origin, DurationSeconds);
 
     /// <inheritdoc />
     public event Action<ReplayDiscontinuity>? Discontinuity;

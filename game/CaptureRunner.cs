@@ -39,7 +39,8 @@ public partial class CaptureRunner : Node
         if (DisplayServer.GetName() != "headless")
             DisplayServer.WindowSetMode(DisplayServer.WindowMode.Minimized);
 
-        _host = new ProcessCaptureRunnerHost(OS.GetExecutablePath(), ReadDemo);
+        // [T65/T78] --capture-bookmark / `capture bookmark` resolve against the demo's v3 marker trailer.
+        _host = new ProcessCaptureRunnerHost(OS.GetExecutablePath(), ReadDemo, DemoTrailerCaptureMarkers.Instance);
         _runner = new CaptureBatchRunner(_host, Write)
         {
             ParentArgs = OS.GetCmdlineArgs(),

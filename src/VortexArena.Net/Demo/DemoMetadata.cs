@@ -88,6 +88,14 @@ public readonly record struct DemoMarker(
     public double ServerTime(float tickRate) => tickRate > 0f ? Tick / (double)tickRate : 0.0;
 
     /// <summary>
+    /// The marker's position on the playhead's clock: its server time less the demo's first frame time, clamped to
+    /// <c>[0, duration]</c>. The one conversion both <c>DemoPlayback.MarkerSeconds</c> (seek targets) and the video
+    /// capture's marker source (clip windows) use, so a bookmark jump and a bookmark clip land on the same instant.
+    /// </summary>
+    public double DemoSeconds(float tickRate, double firstServerTime, double durationSeconds)
+        => Math.Clamp(ServerTime(tickRate) - firstServerTime, 0.0, Math.Max(0.0, durationSeconds));
+
+    /// <summary>
     /// Spec §17.4: a marker is an interval, not a point — <c>[tick − pre, tick + post]</c> in demo seconds, clamped
     /// to <c>[0, duration]</c>. A per-marker override (non-zero <see cref="PreSeconds"/>/<see cref="PostSeconds"/>)
     /// wins over the cvar defaults.

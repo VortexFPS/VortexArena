@@ -368,9 +368,10 @@ runner refuses it before launching a child (so T75 must assign the factory at pr
 `CaptureWindow.Resolve` implements §3b / demo-replay §17.4: `[mark − pre, mark + post]`, the marker's own override
 first, clamped to the demo, an unknown id an error. Keys: an integer is the marker id, `#n` the n-th mark in time,
 anything else a unique label. `demo_bookmark_pre` / `_post` are registered by the bookmark work (T78, `Cvars.cs` on demo/format-v3), not here, so the two branches merge without a duplicate definition; until then the capture reads them when a cfg sets them and falls back to 10 / 5. The markers come through
-`ICaptureMarkerSource`; **no source exists yet** (the v3 marker trailer is T78, the `.xgb` sidecar T63), so every
-bookmark capture currently fails with a message naming what is missing. Wiring a source is one constructor
-argument of `ProcessCaptureRunnerHost`.
+`ICaptureMarkerSource`. **Wired (feature-demo-merge, 2026-12-17):** `DemoTrailerCaptureMarkers` reads the v3 marker
+trailer (user marks; `IncludeAutomatic` adds kills/flags/rounds) and converts ticks with `DemoMarker.DemoSeconds`,
+the conversion `DemoPlayback.MarkerSeconds` uses, so a bookmark clip and `demo_bookmark_next` agree on the instant.
+`CaptureRunner` passes it to `ProcessCaptureRunnerHost`. The `.xgb` sidecar (T63) is still missing.
 
 ### 11.6 Manual checklist (nothing here has run on a real engine)
 

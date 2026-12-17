@@ -13,7 +13,7 @@ public interface ICaptureRunnerHost
     /// <summary>Length of a demo in seconds, or an error (unreadable, an incompatible build).</summary>
     bool TryReadDemo(string demoPath, out double durationSeconds, out string? error);
 
-    /// <summary>The demo's bookmarks (<see cref="NoCaptureMarkers"/> until the marker trailer / sidecar exist).</summary>
+    /// <summary>The demo's bookmarks (<see cref="DemoTrailerCaptureMarkers"/> in the game; the .xgb sidecar is T63).</summary>
     IReadOnlyList<CaptureMarker> LoadMarkers(string demoPath);
 
     /// <summary>Run the game binary with <paramref name="args"/> and wait at most <paramref name="timeout"/>; the exit
@@ -114,7 +114,8 @@ public sealed class CaptureBatchRunner
                 out CaptureTimeRange window, out string? windowError))
         {
             if (job.Bookmark is not null && markers.Count == 0)
-                windowError += " (bookmarks are stored by the format v3 marker trailer and the .xgb sidecar, which this build does not have yet)";
+                windowError += " (bookmarks come from the demo's format v3 marker trailer: demo_bookmark while recording; "
+                               + "a v2 or crash-truncated demo has none, and the .xgb sidecar is not implemented yet)";
             return (false, windowError!);
         }
 

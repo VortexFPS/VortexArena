@@ -682,10 +682,11 @@ Cvars (saved): `capturevideo_fps` (60), `capturevideo_width`/`_height` (0 = wind
 those defaults until then). The command-line runner has no cvar store: it reads these
 from the saved `config.cfg` and from `--cvar` pins.
 
-**Bookmarks.** `--capture-bookmark` and `capture bookmark` resolve against the demo's bookmarks, which come from
-the format-v3 marker trailer (T78) and the `.xgb` sidecar (T63). Neither exists yet, so today every bookmark
-request fails with "this demo has no bookmarks"; the window rule and the resolver are in place
-(`ICaptureMarkerSource` in `src/VortexArena.Net/Capture/CaptureWindow.cs`).
+**Bookmarks.** `--capture-bookmark` and `capture bookmark` resolve against the demo's bookmarks: the `demo_bookmark`
+marks in its format-v3 marker trailer (`DemoTrailerCaptureMarkers`; user marks only, so `#1` is the first thing
+someone marked, not the first kill). The ids are the ones `demo_markers` lists and `demo_bookmark` printed. A v2 or
+crash-truncated demo has no trailer, so a bookmark request on one fails with "this demo has no bookmarks". The
+`.xgb` sidecar (T63, marks taken during playback) does not exist yet.
 
 **Not verified on a real engine yet** (written on a machine where no game client may run). Before relying on
 it, check by hand: a clip's first and last frames against `--capture-range` (the trim calibrates from the quit

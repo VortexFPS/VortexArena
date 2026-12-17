@@ -67,9 +67,9 @@ public readonly record struct CaptureTimeRange(double Start, double End)
 public readonly record struct CaptureMarker(uint Id, double Seconds, string Label, double PreSeconds = 0, double PostSeconds = 0);
 
 /// <summary>
-/// [T65] Where bookmarks come from. The seam exists because the storage does not yet: the v3 marker trailer and
-/// the <c>.xgb</c> sidecar are later work (spec §17.7), and the capture must resolve <c>--capture-bookmark</c>
-/// against whatever they produce without a second implementation of the §17.4 window rule.
+/// [T65] Where bookmarks come from: the v3 marker trailer (<see cref="DemoTrailerCaptureMarkers"/>, T78) today, the
+/// <c>.xgb</c> sidecar (T63) later. The capture resolves <c>--capture-bookmark</c> against whatever they produce
+/// without a second implementation of the §17.4 window rule.
 /// </summary>
 public interface ICaptureMarkerSource
 {
@@ -77,7 +77,8 @@ public interface ICaptureMarkerSource
     IReadOnlyList<CaptureMarker> Load(string demoPath);
 }
 
-/// <summary>[T65] The source used until the marker trailer / sidecar exist: no demo has bookmarks.</summary>
+/// <summary>[T65] A source with no bookmarks (tests; a host with no demo to read). The game uses
+/// <see cref="DemoTrailerCaptureMarkers"/>.</summary>
 public sealed class NoCaptureMarkers : ICaptureMarkerSource
 {
     public static readonly NoCaptureMarkers Instance = new();

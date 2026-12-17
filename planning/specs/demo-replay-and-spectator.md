@@ -965,8 +965,8 @@ seek target, which is most of the value.
 
 > **T65 (2026-12-16):** the capture half is built: `--capture-bookmark <id|#n|label>`, the `capture bookmark`
 > console command and batch-file `"bookmark"` keys resolve through `CaptureWindow` with this section's rule, and
-> `demo_bookmark_pre` / `_post` are registered. They wait only for a marker source (the v3 trailer, the `.xgb`
-> sidecar): today every bookmark capture reports that the demo has no bookmarks. See `video-capture.md` §11.5.
+> `demo_bookmark_pre` / `_post` are registered. On feature-demo-merge (2026-12-17) the v3 trailer is
+> that source (`DemoTrailerCaptureMarkers`); the `.xgb` sidecar is still to come. See `video-capture.md` §11.5.
 
 ### 17.7 Sequencing against the confirmed roadmap
 

@@ -3,316 +3,164 @@
 [![Tests](https://github.com/VortexFPS/VortexArena/actions/workflows/ci.yml/badge.svg)](https://github.com/VortexFPS/VortexArena/actions/workflows/ci.yml)
 [![Release](https://github.com/VortexFPS/VortexArena/actions/workflows/release.yml/badge.svg)](https://github.com/VortexFPS/VortexArena/actions/workflows/release.yml)
 
-**Vortex Arena** is a fast, free, open-source arena shooter — a **fork of [Xonotic](https://xonotic.org)**
-rebuilt on **C# and Godot 4 (.NET)**. It began as a faithful reimplementation of Xonotic's game logic,
-physics, and feel — porting the original QuakeC/DarkPlaces codebase to a modern, maintainable engine — and
-is now its own named project that will continue to evolve.
+**Vortex Arena** is a fast, free, open-source arena shooter forked from [Xonotic](https://xonotic.org) and rebuilt on **Godot 4 (.NET)** and **C#**. It started as a faithful port of Xonotic's movement, weapons, and game modes off QuakeC/DarkPlaces onto a modern engine, and is evolving into its own game with an in-game map editor, sandboxed WebAssembly modding, dedicated server orchestration, and a modern front-end.
 
-> Vortex Arena is under active development. The core game is playable end-to-end, but expect rough edges,
-> missing polish, and breaking changes.
+**[Website](https://vortexfps.org)** · **[Roadmap](ROADMAP.md)** ([Web](https://vortexfps.org/roadmap/)) · **[Launcher](https://github.com/VortexFPS/VortexLauncher)** · **[Releases](https://github.com/VortexFPS/VortexArena/releases)** · **[Docs](docs/README.md)** · **[Contributing](CONTRIBUTING.md)** · **[Discord](https://discord.gg/BVHvsefBqp)**
 
-> **A note on naming.** The project is *Vortex Arena*, but the solution, `.csproj`, and C# namespaces still
-> carry the original `VortexArena` name from the port's origins. Those internal identifiers are being kept
-> stable for now; the rename to Vortex Arena is proceeding at the product/branding level first.
+> **Alpha notice:** Vortex Arena is playable end-to-end against bots and over the network, but it is still in early development. Expect rough edges, ongoing UI/art overhauls, and breaking changes between builds.
 
-## Current state
+---
 
-The game is **playable end-to-end**: you can launch from the menu, host or join a match, move, shoot, pick
-up items, and finish a game against bots or other players. Roughly **123,000 lines of production C#** back it
-(≈168k including the test suite), covered by **~2,950 automated tests**.
+## Play Vortex Arena
 
-What works today:
+Pick whichever install path fits you best. Nearly all of the disk footprint (~1.8 GB installed) is game content rather than executables, so every option lands at roughly the same size.
 
-- **Play paths** — host a listen server, run a headless dedicated server, or connect to a remote host over
-  the network (`--host`, `--connect`, and menu Create-Game / server-browser flows).
-- **Movement** — DarkPlaces-faithful physics: bunnyhopping, air control, strafe acceleration, crouch,
-  ramps, and client-side prediction + reconciliation.
-- **Weapons & combat** — the full fire-driver (primary/secondary, refire timing, reload, weapon switch),
-  hitscan + projectiles, splash/radius damage, headshots, powerups, and the nade subsystem.
-- **Items** — health/armor/ammo/weapon/powerup pickups spawn and are collectable on stock maps.
-- **Game types** — DM, TDM, CTF, Domination, Key Hunt, Race/CTS, Onslaught, Assault, Nexball, Invasion,
-  with working objectives, scoring, spawn logic, and win/overtime/sudden-death conditions.
-- **Bots** — HavocBot AI navigates waypoint graphs, fights, and honors `--bots N`.
-- **Menus, HUD & feedback** — the Xonotic-style menu system, in-game console, and a full HUD (weapon bar,
-  ammo, kill feed, centerprints, announcer, scoreboard, radar), plus hit sounds, footsteps, and combat sounds.
-- **Maps & rendering** — Q3-style `.bsp` loading (lightmaps, patches, Q3 shaders), skeletal player models,
-  team colors, warpzones/portals (including combat traversal), and map-entity content (movers, hazards,
-  ambient particles, weather, triggered sound/music).
-- **Modes & extras** — mutators (Instagib, NIX, dodging, nades, and more), the single-player campaign,
-  minigames, server chat (team/private/ignore/flood control), and a hardened client command bus.
-- **Engineering** — a frame profiler with hitch classification, a performance-debugging playbook, and a
-  local CI gate (build + tests + headless boot smoke).
+### 1. Vortex Launcher *(recommended for players)*
 
-Additional systems are in progress on feature branches (networked spectating & demo replay, ragdoll physics,
-a packaging/auto-update launcher, and further visual-parity and performance passes). The remaining tracked
-work is mostly breadth, polish, and the long tail of parity fidelity — see
-[`planning/TODO.md`](planning/TODO.md) for the detailed, per-item status.
+Download **[VortexLauncher](https://github.com/VortexFPS/VortexLauncher/releases)** (~31 MB) to install, verify, and automatically update Vortex Arena on Windows, Linux, or macOS.
 
-## Project structure
+- Installs verified release builds and keeps them up to date with one-click rollback.
+- Can also clone and compile the latest `main` branch (or any fork) from source without manual toolchain setup.
 
-```
-VortexArena/
-├── project.godot            Godot 4.6 (.NET) project
-├── VortexArena.csproj      Godot host (game client + headless dedicated server)
-├── VortexArena.sln         Full solution
-├── src/
-│   ├── VortexArena.Common       Gameplay, physics, protocol defs, framework (NO Godot dependency)
-│   ├── VortexArena.Engine       Deterministic simulation core + collision/trace (NO Godot)
-│   ├── VortexArena.Net          Wire serialization, prediction, reconciliation (NO Godot)
-│   ├── VortexArena.Formats      Binary asset parsers — IBSP, MD3, IQM, DPM (NO Godot)
-│   ├── VortexArena.Server       Dedicated server logic
-│   └── VortexArena.SourceGen    Roslyn source generators (registries, hooks, net)
-├── game/                    Godot-side game code (rendering, UI, input, menus, netcode host)
-├── tests/VortexArena.Tests       xUnit test suite
-├── docs/                    Operational guides — running, releasing, debugging, cvar reference
-└── planning/               Architecture decision records (ADRs), specs, design docs, trackers
-```
+### 2. Standalone Release Archive
 
-(The `VortexArena.*` project/assembly names are historical — the port's original codename. See the naming
-note above.)
+Download a complete `.zip` for your platform from **[GitHub Releases](https://github.com/VortexFPS/VortexArena/releases)**, extract it, and run the binary (`VortexArena.exe`, `./run-client.sh`, or `VortexArena.app`).
 
-A core design rule: **`VortexArena.Common` has no Godot dependency.** This keeps the gameplay simulation
-headless-testable and enables a dedicated server that runs without the Godot renderer.
+- Includes the game binary, Godot runtime, and all game content—keep the extracted folder together.
+- Dedicated server archives (`windows-dedicated`, `linux-dedicated`) are published alongside client builds.
 
-## Getting the game
+### 3. Build and Run from Source with `./vx`
 
-There are three ways in. Pick by what you want to do, not by what looks smallest — the download sizes are
-much closer together than they look, because the game's *content* dominates all three.
-
-| | For | Download | On disk |
-|---|---|---|---|
-| **[Launcher](https://github.com/VortexFPS/VortexLauncher)** *(recommended for players)* | Playing, and staying current | **~31 MB** (then it fetches the game) | ~1.8 GB |
-| **Release build** | Playing without installing anything extra | **~1.5 GB** | ~1.8 GB |
-| **`./vx`** *(recommended for developers)* | Building, modifying, contributing | **~1.7 GB** | **~5.3 GB** after a first editor run |
-
-### 1. The launcher — recommended if you just want to play
-
-[**VortexFPS/VortexLauncher**](https://github.com/VortexFPS/VortexLauncher) installs and updates the game
-for you. It keeps release builds current automatically, and it can also build from source on your machine if
-you'd rather run the tip of `main` — without you setting up a toolchain by hand.
-
-The launcher itself is a **~31 MB** download; it then pulls the same content everything else uses, landing at
-**~1.8 GB** installed.
-
-### 2. A release build — manual install
-
-Grab a `.zip` from [**Releases**](https://github.com/VortexFPS/VortexArena/releases) and unpack it. No
-toolchain, no build step; you update it by downloading the next one.
-
-**~1.5 GB** to download (macOS ~1.6 GB), **~1.8 GB** unpacked. Nearly all of that is content — the game
-binaries are only ~170 MB of it. A `linux-dedicated` zip is published too, at the same size for the same
-reason: a server needs the maps.
-
-### 3. The development environment — recommended for contributors
-
-Everything below is driven by **`./vx`** (`vx.cmd` on Windows), which is the front door for the whole
-toolchain. From a fresh clone:
+If you want to run the latest code or build on an unsupported architecture (such as `ppc64le`), the repository includes **`./vx`** (`vx.cmd` on Windows) to set everything up for you. You only need Git and the **[.NET 8+ SDK](https://dotnet.microsoft.com/download)** installed first.
 
 ```bash
 git clone --filter=blob:none https://github.com/VortexFPS/VortexArena.git
 cd VortexArena
-./vx setup          # installs what's missing, asks first, and prints every command it runs
-./vx ci             # the authoritative gate: build + tests + headless boot smoke
+
+./vx setup      # downloads pinned Godot into .godot-bin/ and fetches compiled maps
+./vx run        # exports (if needed) and launches the release build
 ```
 
-`vx setup` has profiles for the different jobs — `--profile play`, `dev`, `server`, `ci` — and everything it
-installs on its own authority goes into **`.godot-bin/` inside the clone**, never system-wide. Uninstalling is
-`rm -rf`, and two clones can pin two different engine versions.
+On Windows PowerShell or Command Prompt, use `.\vx.cmd setup` and `.\vx.cmd run`.
 
-System packages are a separate, opt-in step. By default `vx setup` prints the exact command for **your**
-package manager — it detects `apt`, `dnf`, `pacman`, `zypper`, `apk`, `emerge`, `xbps`, `eopkg`, `brew`,
-`port`, `winget`, `choco` and `scoop` from `/etc/os-release` plus what's actually on `PATH` — and changes
-nothing. Add `--install-deps` and those become numbered steps in the plan, each showing the literal command
-line, run only after you confirm it:
+- `./vx setup` shows its plan and asks before changing anything. Pass `--install-deps` if you also want it to install missing system tools (`python3`, `git`, `curl`, `unzip`) through your system package manager.
+- `./vx run` checks what is missing and offers to fetch or build it automatically. Use `./vx run debug` for a faster edit-compile-run loop via the Godot editor binary (no export step needed).
+- `./vx update` pulls the latest changes fast-forward only and tells you whether maps, engine templates, or C# builds need refreshing.
 
-```bash
-./vx setup --install-deps
-```
+---
 
-That path will run `sudo`, having shown you what it is about to run. The `ci` and `launcher` profiles refuse
-system installs outright, since both run unattended. When a package name isn't known for your manager, vx
-prints its *search* command rather than guessing a name.
+## What Works Today
 
-`./vx doctor` reports what's installed and what's missing without changing anything, which is the right first
-command when something won't build. Its suggestions are resolved against the detected package manager too,
-so they're commands you can run rather than a menu of three distros to pick from.
+- **Core arena gameplay** — DarkPlaces-faithful movement physics (bunnyhopping, air control, strafe acceleration, ramps, crouch) with client-side movement prediction, reconciliation, and hitscan lag compensation.
+- **Weapons, items & combat** — Full arsenal with primary/secondary fire, reloads, splash damage, headshots, powerups, pickups, and nades.
+- **Game modes & mutators** — DM, TDM, CTF, Duel, Domination, Key Hunt, Race/CTS, Clan Arena, Onslaught, Assault, Nexball, Invasion, mutators (Instagib, NIX, Dodging, Nades, and more), single-player campaign, and HavocBot AI.
+- **Maps & rendering** — Quake 3 `.bsp` loading (lightmaps, deluxemaps, Bezier patches, `.shader` material compilation), skeletal IQM/MD3/DPM models, warpzones/portals, and DarkPlaces-faithful software audio mixing.
+- **In-game map editor & procedural decoration** — Native `.vmap` text map format, brush/patch/entity editing, CSG tools, blend-map painting, light baking, and theme-driven procedural decoration (`./vx decorate`).
+- **Dedicated server hosting** — Client-less `--dedicated` mode with slim asset loading, interactive stdin console, `server.cfg`, DP-compatible `rcon`/`srcon`, persistent bans, and event logs.
+- **Downloaded-code subsystems** — A deny-by-default WebAssembly client mod sandbox (Wasmtime + C# guest SDK, opt-in via `cl_allow_mods 1`) and a legacy compatibility mode for joining stock Xonotic servers.
+- **Engineering & diagnostics** — Built-in frame profiler with hitch classification, network input tracer (`net_input_trace`), automated test suite, and local CI gate (`./vx ci`).
 
-#### Keeping a clone current
+---
 
-```bash
-./vx update         # git pull (fast-forward only), then tell you what the pull implies
-```
+## Roadmap
 
-A pull can change three things a clone won't notice on its own — the map lockfile, the engine-template
-lockfile, and the C# sources — so `vx update` diffs what moved and names the follow-up (`./vx maps`,
-`./vx engine`, `./vx build`) rather than leaving you with a half-updated tree.
+Development is organized into three major milestones—**Alpha**, **Beta**, and **1.0**:
 
-If you have uncommitted work it stops and asks, showing the file list first:
-
-| | what happens |
+| Milestone | Focus |
 |---|---|
-| **stash** | set aside, pull, leave them stashed — `git stash pop` when you want them |
-| **keep** | set aside, pull, re-apply on top; a conflict leaves the stash intact and the markers to resolve |
-| **discard** | throw them away — a labelled stash is still kept, so `git stash pop` undoes even this |
+| **Alpha** *(in progress)* | Full menu/HUD/branding redesign, client-side weapon/projectile prediction and enhanced netcode, in-game map editor, desktop launcher, Conductor server master, matchmaking & server orchestration, and sandboxed WebAssembly client mods |
+| **Beta** | Full procedural map decoration, visually updated maps, original player and weapon models, fleshed-out weapon & ammo design, legacy hardware optimization, voice chat, Vortex user accounts, in-game tournament brackets & friends, integrated pickup queue (game + launcher), and community event calendar |
+| **1.0** | Steam support, server-side anti-cheat & fair play, new-player onboarding & interactive tutorials, spectator/replay/broadcast tools & leaderboards, built-in community map & mod hub, localization & accessibility, and security/operations readiness |
 
-`--stash` / `--keep` / `--discard` state the intent up front for scripts; without one, a non-interactive run
-refuses rather than guessing. It never authors a merge commit for you: on a diverged branch it stops and
-shows you the `--rebase` / `--no-ff` choice instead.
+See **[ROADMAP.md](ROADMAP.md)** or the live web view at **[vortexfps.org/roadmap](https://vortexfps.org/roadmap/)** for full feature checklists and current progress.
 
-#### Storage for a dev clone
+---
 
-Budget **~5.3 GB** for a working setup. The parts:
+## Ecosystem
 
-| Item | Size | Notes |
-|---|---|---|
-| Clone (history + working tree) | ~1.7 GB | ~0.7 GB of that is the download; `--filter=blob:none` trims it further |
-| Compiled maps (`data/maps/`) | ~0.7 GB | fetched, not cloned — see [Content](#content) |
-| Pinned engine + export template | ~0.3 GB | into `.godot-bin/`; the template is 64 MB (Windows) / 83 MB (Linux) / 143 MB (macOS) |
-| Godot import cache (`.godot/`) | **~2.4 GB** | generated on first editor run, not downloaded |
-| Build output (`bin/`, `obj/`) | ~0.2 GB | |
+Vortex Arena spans a small set of focused repositories under **[github.com/VortexFPS](https://github.com/VortexFPS)**:
 
-That import cache is the one that surprises people: it is bigger than everything you downloaded, it appears
-the first time you open the project in the editor, and it is safe to delete (Godot rebuilds it). Headless
-runs and `./vx ci` don't need it.
+| Repository | Role |
+|---|---|
+| **[VortexArena](https://github.com/VortexFPS/VortexArena)** | Game client, dedicated server, simulation libraries, map editor, and core content |
+| **[VortexLauncher](https://github.com/VortexFPS/VortexLauncher)** | Desktop installer/updater (Avalonia), `vortex` CLI, and dedicated server host runner |
+| **[Conductor](https://github.com/VortexFPS/Conductor)** | Public server directory (master), fleet orchestrator, and matchmaking backend |
+| **[VortexMaps](https://github.com/VortexFPS/VortexMaps)** | Map sources (`.map`/`.vmap`) and map compilation pipeline |
+| **[VortexWebsite](https://github.com/VortexFPS/VortexWebsite)** | Source for [vortexfps.org](https://vortexfps.org) |
 
-**Options that cost more:**
+---
 
-- **Map sources** (`git submodule update --init maps-src`) — **+~1.3 GB**. Only map authors need this; the
-  submodule is `update = none` so a normal clone skips it entirely.
-- **Exported builds** (`./vx ci --export`, `dist/`) — **+~0.2 GB** of binaries per platform.
-- **Godot's own full export-template set**, if you install it from the editor rather than using the pinned
-  one — **+~1.9 GB**. You don't need it: `vx` installs only the single template the project is pinned to.
+## Project Structure
 
-### Prerequisites
-
-`./vx setup` handles these, but if you'd rather install them yourself:
-
-- [.NET SDK 8.0+](https://dotnet.microsoft.com/download)
-- [Godot 4.6.3 (.NET / mono build)](https://godotengine.org/download) — the standard build won't
-  run C# projects; you need the .NET variant
-
-### Content
-
-Core content — textures, models, sounds, fonts, music and the config tree — is **committed to this
-repository** under `data/` and arrives with the clone (~0.9 GB of it). Only compiled maps are fetched
-(~0.7 GB), because they are build output rather than source. `./vx setup` does this for you; to drive it
-directly:
-
-```bash
-python tools/data/fetch-maps.py                 # install the pinned map set into data/maps/
-python tools/data/fetch-maps.py --verify-only    # report drift, change nothing
-python tools/data/fetch-maps.py --only stormkeep # just one map (a smoke test needs no more)
+```text
+VortexArena/
+├── project.godot               Godot 4.6.3 (.NET) project
+├── VortexArena.csproj          Godot host (client + dedicated server)
+├── VortexArena.sln             Full .NET solution
+├── vx / vx.cmd                 Cross-platform task runner shim (tools/vx/)
+├── src/                        Godot-free .NET libraries
+│   ├── VortexArena.Common      Gameplay, physics, weapons, gametypes, mutators, framework
+│   ├── VortexArena.Engine      Deterministic 72 Hz simulation, collision/traces, audio mixer
+│   ├── VortexArena.Net         Wire protocol, prediction, reconciliation, rcon, Conductor DTOs
+│   ├── VortexArena.Formats     Asset parsers (IBSP, MD3, IQM, DPM, VMap, Q3 shaders, pk3 VFS)
+│   ├── VortexArena.Server      Dedicated server logic, commands, bans, eventlog
+│   ├── VortexArena.Decor       Procedural map analysis, theme solver, fairness checks
+│   ├── VortexArena.Modding     Wasmtime client mod sandbox, manifest, cache, offer protocol
+│   ├── VortexArena.QuakeC      QuakeC VM and builtins (legacy compatibility mode)
+│   ├── VortexArena.Legacy      DarkPlaces protocol client/server hosting (legacy mode)
+│   └── VortexArena.SourceGen   Roslyn source generators and allocation analyzers
+├── game/                       Godot host code (rendering, HUD, menus, editor, audio, net host)
+├── modding-sdk/                Guest SDK and templates for WebAssembly client mods
+├── data/                       Committed core content (textures, models, sounds, configs, licenses)
+├── tests/VortexArena.Tests     xUnit test suite
+├── tools/                      Build, packaging, profiling, QA, and roadmap tooling
+├── docs/                       Player, developer, and server operator guides
+└── planning/                   ADRs, subsystem specs, parity audits, and historical trackers
 ```
 
-The set is pinned by [`data/maps.lock.json`](data/maps.lock.json) and published from
-[VortexMaps](https://github.com/VortexFPS/VortexMaps). The game's VFS mounts `data/` at runtime — see
-`Shell.DataPath` and the `--data` flag, default `res://data`. Without the map fetch the game runs but has
-no maps to load; everything else works.
+A core architectural invariant: **`src/` libraries have no Godot dependency.** Keeping gameplay, physics, formats, networking, and modding pure .NET makes them fast to unit-test and decouples simulation from the renderer.
 
-Map *sources* are a submodule, deliberately **not** cloned by default (`update = none`) — VortexMaps is
-~1.3 GB and the game never reads it. Map authors opt in:
+---
 
-```bash
-git submodule update --init maps-src
-```
+## Developing & Contributing
 
-With that in place `python tools/data/fetch-maps.py --rebuild` recompiles the set from source rather
-than downloading it — the backstop for the release ever going away. It needs a Linux q3map2
-toolchain and tells you how to use CI if you have not got one. It regenerates a *working* map set,
-not a byte-identical one; `--dry-run` shows what it would compile without needing the toolchain.
-
-### Build
+Contributions are welcome—whether you are fixing a bug, tuning performance, improving the map editor, building a theme, or working on a roadmap milestone.
 
 ```bash
-./vx doctor         # what's installed, what's missing, what to do about it (changes nothing)
-./vx setup          # bring a fresh clone to runnable: engine, maps, export templates
-./vx build          # the Godot host
-./vx test           # the suite
-./vx ci             # the authoritative local gate
+./vx doctor         # check toolchain, engine, and content status without changing anything
+./vx setup          # install pinned Godot editor, export templates, and compiled maps
+./vx build          # build the Godot host (Release by default; pass `debug` for Debug)
+./vx test           # run the xUnit test suite
+./vx run debug      # fast iteration loop using the Godot editor binary
+./vx ci             # full local pre-push gate (build + tests + headless smokes)
 ```
 
-`vx` is a thin dispatcher; the underlying commands still work and are still the reference:
+Read **[CONTRIBUTING.md](CONTRIBUTING.md)** for the full contributor guide, coding conventions, architectural boundaries, and pull request checklist.
 
-```bash
-# Build and test the engine/gameplay libraries (no Godot needed)
-dotnet build tests/VortexArena.Tests/VortexArena.Tests.csproj
-dotnet test  tests/VortexArena.Tests/VortexArena.Tests.csproj
+---
 
-# Build the full Godot project
-dotnet build VortexArena.csproj
+## Documentation
 
-# The whole local CI gate (build + tests + host + headless boot smoke)
-ci/ci.sh
-```
+Browse the full index in **[docs/README.md](docs/README.md)**, or jump directly to a guide:
 
-CI (GitHub Actions) runs the test suite and the host build on every push/PR; note that the
-asset-dependent tests self-skip there, so `ci/ci.sh` with assets downloaded is the stronger check.
+- **[Running & Building](docs/RUNNING.md)** — `./vx` workflows, Godot editor setup, launch flags, engine builds, and user data paths
+- **[Dedicated Servers](docs/DEDICATED-SERVER.md)** — hosting `--dedicated` servers, `server.cfg`, stdin console, `rcon`, persistent bans, and `fs_rescan`
+- **[Developer Console](docs/CONSOLE.md)** — `search`/`apropos`, `cvar_changes`, Tab completion, shortcuts, and `+command` flags
+- **[Client Mods (WebAssembly)](docs/MODDING.md)** — running, hosting, and authoring sandboxed mods (`modding-sdk/`)
+- **[Legacy Xonotic Mode](docs/LEGACY-MODE.md)** — joining stock DarkPlaces/Xonotic servers
+- **[Performance Debugging](docs/PERF-DEBUGGING.md)** — FrameProfiler, hitch classification, and A/B benchmarking
+- **[Networking & Movement](docs/TROUBLESHOOTING.md)** & **[`net_input_trace`](docs/NET-DEBUGGING.md)** — prediction/reconciliation knobs and packet-pipeline tracing
+- **[Releasing](docs/RELEASING.md)** — release pipeline, pinned engine templates, and packaging
+- **[Record Migration](docs/RECORD-MIGRATION.md)** — migrating Race, CTS, and CTF records from a Xonotic server
+- **[Cvar Reference](docs/reference/CVARS.md)** — auto-generated inventory of console variables and prefix conventions
+- **[Architecture & ADRs](planning/README.md)** — design decisions (`planning/decisions/`) and subsystem specifications (`planning/specs/`)
 
-### Run
-
-**In the editor:** Open `project.godot` in the Godot 4.6.3 .NET editor and press Play.
-
-**Headless smoke test** (no window — useful for CI or quick verification):
-
-```bash
-# The engine is discovered automatically (PATH, the platform's install location, or .godot-bin/).
-# Set GODOT only to pin a specific build — see docs/RUNNING.md.
-. tools/lib/find-godot.sh
-GODOT="$(find_godot "$PWD")" || { godot_not_found "$PWD"; exit 1; }
-
-"$GODOT" --headless --path . --quit-after 200
-```
-
-See [`docs/RUNNING.md`](docs/RUNNING.md) for full details on toolchain paths, visual runs, hosting a match,
-and debugging tips. For diagnosing frame hitches / FPS problems see
-[`docs/PERF-DEBUGGING.md`](docs/PERF-DEBUGGING.md); for movement/netcode issues see
-[`docs/TROUBLESHOOTING.md`](docs/TROUBLESHOOTING.md) and [`docs/NET-DEBUGGING.md`](docs/NET-DEBUGGING.md).
-Building and publishing packaged releases is covered in [`docs/RELEASING.md`](docs/RELEASING.md).
-
-## Documentation map
-
-- **[`docs/`](docs/)** — operational how-to: [running & testing](docs/RUNNING.md),
-  [releasing](docs/RELEASING.md), [performance debugging](docs/PERF-DEBUGGING.md),
-  [movement/netcode troubleshooting](docs/TROUBLESHOOTING.md),
-  [net tracing](docs/NET-DEBUGGING.md), and the [cvar reference](docs/reference/CVARS.md).
-- **[`planning/`](planning/)** — architecture (ADRs, subsystem specs, glossary), the design rationale,
-  and the project trackers ([`TODO.md`](planning/TODO.md), [`FIXME.md`](planning/FIXME.md),
-  [`WISHLIST.md`](planning/WISHLIST.md)).
-
-## Contributing
-
-Contributions are welcome. A few guidelines:
-
-- **Match the original behavior first.** Vortex Arena is a fork, but the gameplay core is a faithful port:
-  ported features should mirror the original QuakeC/DarkPlaces logic — same constants, defaults, and branch
-  order. The canonical reference lives in `Base/data/xonotic-data.pk3dir/qcsrc/`. Intentional deviations
-  should be commented.
-- **Keep `VortexArena.Common` Godot-free.** Gameplay and simulation code must not reference the Godot API.
-  This is enforced architecturally (it's a plain .NET class library) and is non-negotiable.
-- **Don't commit compiled maps.** Core content IS committed under `data/`, deliberately — it is the
-  fork's own content now, and the licence texts travel with it. Compiled maps are build output, fetched
-  per `data/maps.lock.json`; `data/maps/` is gitignored. Map *sources* live in
-  [VortexMaps](https://github.com/VortexFPS/VortexMaps).
-
-See [`planning/`](planning/) for architecture decision records and design context.
+---
 
 ## License
 
-Vortex Arena is free software. It is a fork of the upstream Xonotic **game** source (`qcsrc/`),
-which Xonotic licenses under the
-[GNU General Public License v3.0 or later](https://www.gnu.org/licenses/gpl-3.0.html) (GPLv3+).
-Because this is a derivative of GPLv3+ code, all source code in this repository is released under
-**GPLv3 or later** as well. See [`COPYING`](COPYING) and [`GPL-3`](GPL-3).
+Vortex Arena is free software licensed under the **[GNU General Public License v3.0 or later](GPL-3)** (GPLv3+), derived from the upstream Xonotic game codebase (`qcsrc/`). See **[COPYING](COPYING)** and **[GPL-3](GPL-3)** for full details.
 
-> Upstream's *engine* (DarkPlaces) is GPLv2+, but this project runs on Godot and does not include or
-> redistribute DarkPlaces, so GPLv2 does not govern this repository.
-
-Game assets (derived from the upstream Xonotic repositories and committed under `data/`) are
-distributed under their original licenses as established by the Xonotic project — primarily GPLv2+ for
-code-adjacent assets, with various Creative Commons and other free-content licenses for art, music,
-and sounds. See the Xonotic project's licensing documentation for specifics.
-
-The [Godot Engine](https://godotengine.org/license/) is licensed under the MIT License, which is
-GPL-compatible. Godot is not vendored here; exported builds that bundle the Godot runtime must include
-Godot's copyright notice and MIT license text.
-</content>
+- **Game content** under `data/` originates from Xonotic and is distributed under its upstream free-software/free-content licenses (see `data/licenses/`).
+- **Godot Engine** is licensed under the MIT License (GPL-compatible); exported builds bundling the Godot runtime include Godot's copyright notice and MIT license text.
+- The **Vortex Arena** name, emblem, and wordmark are project marks (not covered by an open license).

@@ -16,7 +16,7 @@ public enum CaptureLaunchMode
 }
 
 /// <summary>
-/// [T65] The capture flags (docs/RUNNING.md "Video capture"; video-capture.md §3):
+/// [T65] The capture flags (docs/DEMOS.md "Video capture"; video-capture.md §3):
 /// <code>
 /// --playdemo &lt;demo&gt; --capture &lt;out.mp4|.ogv|.avi&gt;      (alias --capture-video)
 ///     [--capture-range &lt;a&gt;-&lt;b&gt; | --capture-bookmark &lt;id|#n|label&gt;]

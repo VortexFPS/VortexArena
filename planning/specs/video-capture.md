@@ -271,7 +271,7 @@ V0/V1 can be prototyped against the live `--host` session in the meantime.
 The sections above are the design; this is what landed, and where it differs. Code: `src/VortexArena.Net/Capture/`
 (all logic, Godot-free, tested in `tests/VortexArena.Tests/VideoCaptureTests.cs` and `VideoCaptureFileTests.cs`),
 `game/VideoCaptureHook.cs` (render child), `game/CaptureRunner.cs` (runner), `game/net/NetGame.Capture.cs` (replay
-drive, camera, console), flag parsing in `Main.cs`. User docs: `docs/RUNNING.md` "Video capture".
+drive, camera, console), flag parsing in `Main.cs`. User docs: `docs/DEMOS.md` "Video capture".
 
 ### 11.1 Processes: runner and render child (amends §3a, replaces §3c)
 

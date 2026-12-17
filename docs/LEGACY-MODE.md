@@ -1,0 +1,98 @@
+# Legacy Xonotic Mode & DarkPlaces Audio Mixer
+
+Vortex Arena includes a separate **legacy compatibility stack** (`src/VortexArena.QuakeC` + `src/VortexArena.Legacy` + `game/legacy/`) that speaks the DarkPlaces DP7 protocol and runs server-supplied QuakeC bytecode (`csprogs.dat`, `menu.dat`, `progs.dat`) in a validated VM. This lets a Vortex Arena client join unmodified stock Xonotic servers without changing the native Vortex Arena protocol ([ADR-0019](../planning/decisions/ADR-0019-legacy-compatibility-mode.md)).
+
+---
+
+## Joining a Stock Xonotic Server
+
+Legacy mode requires a stock Xonotic `data` directory (so it can mount Xonotic's assets and default configs):
+
+```bash
+# Command line
+./vx run -- --legacy-data /path/to/xonotic/data --legacy-connect <host[:port]>
+
+# Or inside the Vortex Arena console
+legacy_xonotic_data "/path/to/xonotic/data"
+legacy_connect <host[:port]>
+```
+
+Once `legacy_xonotic_data` is set, the multiplayer server browser automatically routes stock Xonotic servers through legacy mode instead of showing the incompatible-server dialog.
+
+Other legacy launch flags and commands:
+
+- `--legacy-menu` — launch directly into Xonotic's `menu.dat` front-end
+- `--legacy-map <map>` / console `legacy_map <map>` — host a local `progs.dat` listen server inside the game process
+- `legacy_status 1` — print a one-second status line in the console
+
+### Configuration isolation & HTTP map downloads
+
+- Legacy sessions use their own cvar store, VFS, and config (`~/XonData/legacy/data/config.cfg`), completely isolated from your native Vortex Arena `config.cfg`.
+- When a stock server requires a map or package missing locally, the client downloads it via the server's `curl --pak` flow into `~/XonData/legacy/dlcache/` (controlled by `legacy_curl_*` cvars).
+- Session logs write to `~/XonData/logs/legacy-<stamp>.log`.
+- **WSL2 local server note:** Windows UDP traffic to `127.0.0.1` is not forwarded into WSL2; bind a WSL `darkplaces-dedicated` test server to the WSL interface (`wsl hostname -I`) with `sv_public 0`.
+
+Full technical specification and remaining checklist: **[`planning/specs/legacy-compat.md`](../planning/specs/legacy-compat.md)**.
+
+---
+
+## Playing a DarkPlaces recording (`.dem`), with time controls (T81)
+
+```bash
+"$GODOT" --path . --legacy-data <Xonotic data dir> --legacy-demo <file.dem>
+```
+
+A recording chosen in Xonotic's own menu (or named with `--legacy-demo`) gets the native replay's time controls
+in the console, over a timeline of its own: `demo_pause`, `demo_seek <seconds|m:ss|+rel|-rel|pct%>`,
+`demo_speed <0.25..4>` (0 pauses; `host_timescale` multiplies in), `demo_slower` / `demo_faster`,
+`demo_step [ticks]`, `demo_time`, `demo_at <time> <command…>` / `demo_at_clear`, and `demo_restart`. A seek
+forward reads ahead silently; a seek back starts the playback again and reads forward to the target (no smooth
+rewind: a negative speed is refused). Either way the last second before the target is played with the client
+program drawing unseen, so the first frame after a seek is the picture linear play shows there. `demo_step` moves
+one recorded frame at a time. A menu-started recording holds on its last frame; a `--legacy-demo` run still ends
+when the recording does. With `VORTEX_LEGACY_TIMEDEMO` set (a timedemo) there are no time controls. A recording
+cannot run these commands itself (stuffed text or its client program, however spelled), and the cvars it sets are
+taken back when a seek restarts it.
+
+`camera_director freefly` (or `follow`; `camera_director none` gives the view back) replaces the recorded player's
+view with a camera director's: no HUD, no viewmodel, the listener at the camera. A name that is not registered
+in legacy playback (`camera_director list`) leaves the recording's own view untouched. `camera_follow [next|prev|<n>]`
+picks who `follow` watches. Spec: `planning/specs/demo-replay-and-spectator.md` §19.
+
+The same time controls and camera directors work on native `.xgd` demos; see [Demos & Video Capture](DEMOS.md).
+
+## DarkPlaces Software Audio Mixer
+
+Both native Vortex Arena and legacy compatibility mode route audio through a Godot-free port of DarkPlaces' software mixer (`src/VortexArena.Engine/Audio/DpSoundSystem.cs` + `game/audio/DpAudio.cs`), mixing 512-frame blocks at 48 kHz directly on the audio thread (`DpMixerStream`) for faithful attenuation, panning, looping, underwater filtering, soft clipping, and channel stealing.
+
+### Key audio cvars
+
+- Volumes: `mastervolume`, `volume`, `bgmvolume`, `snd_staticvolume`, `snd_channel0volume`..`snd_channel7volume`
+- Spatialization & quality: `snd_soundradius`, `snd_attenuation_exponent`, `snd_attenuation_decibel`, `snd_spatialization_occlusion`, `snd_softclip`, `snd_maxchannelvolume`, `snd_swapstereo`, `snd_mutewhenidle`
+- Fallback toggle: `snd_darkplaces 0` restores the earlier Godot audio-node path (read when audio settings are applied).
+
+### Audio diagnostics & offline capture
+
+Useful environment variables when testing audio parity or latency without speakers:
+
+- `VORTEX_AUDIO_TRACE=1` — logs active path (`direct` vs `queue`), channel counts, latency stats, underruns, and mixer cost once per second
+- `VORTEX_AUDIO_QUEUE=1` — force the queued generator thread fallback (or pass a frame count >= 256)
+- `VORTEX_AUDIO_CAPTURE=<file.wav>` — record the Master bus to a WAV file
+- `VORTEX_AUDIO_MIXDUMP=<file.f32>` — dump raw float32 stereo 48 kHz mixer output
+- `VORTEX_AUDIO_OFFLINE=750` — mix fixed frame counts per server tick offline (for deterministic comparison against DarkPlaces `-simsound`)
+- `VORTEX_AUDIO_NOIDLEMUTE=1` — keep audio active when the window is unfocused or headless
+- `VORTEX_AUDIO_SILENT=1` — run the mixer normally while outputting silence
+
+---
+
+## Renderer Comparison Dev Commands
+
+When comparing native rendering frames side-by-side against DarkPlaces (typically paired with `--observe` and `+defer`), these console commands (`game/client/RenderDevCommands.cs`) are available:
+
+- `r_observe x y z [yaw pitch]` — reposition the observer camera at runtime
+- `r_shot <absolute-path.png>` — save the next drawn frame
+- `r_hud 0` — hide all 2D match overlays (including vignette) for clean color comparisons
+- `r_effect <effectinfo-name> x y z` — spawn a named particle effect at a point
+- `r_frametimes <seconds> <path>` — write frame-time statistics to disk
+- `r_dumpmaterials` — list material types currently in view
+- `r_darkplaces_colour` *(default `1`, read at boot)* — use DarkPlaces color/lighting arithmetic (`0` selects the earlier linear-light combine)

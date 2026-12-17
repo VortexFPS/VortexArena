@@ -2,6 +2,7 @@ name: Deploy docs to Pages
 
 # Publishes the GitHub Pages site:
 #   /                -> planning/site/index.html (landing page / directory)
+#   /roadmap.json    -> docs/roadmap.json (verified against docs/roadmap.yaml)
 #   /ledger.html     -> planning/upstream-watch/LEDGER.html (regenerated from LEDGER.yaml)
 #   /balance.html    -> planning/reference/xonotic-balance-history.html
 #   /physics.html    -> planning/reference/xonotic-physics-history.html
@@ -12,6 +13,9 @@ on:
     branches: [main]
     paths:
       - planning/site/index.html
+      - docs/roadmap.yaml
+      - docs/roadmap.json
+      - tools/render-roadmap.py
       - planning/upstream-watch/LEDGER.yaml
       - planning/reference/xonotic-balance-history.html
       - planning/reference/xonotic-physics-history.html
@@ -40,12 +44,15 @@ jobs:
           python-version: '3.12'
       - name: Install deps
         run: pip install pyyaml
+      - name: Verify roadmap outputs
+        run: python tools/render-roadmap.py --check
       - name: Generate LEDGER.html from LEDGER.yaml
         run: python tools/upstream-ledger-html.py
       - name: Assemble site
         run: |
           mkdir -p _site
           cp planning/site/index.html _site/index.html
+          cp docs/roadmap.json _site/roadmap.json
           cp planning/upstream-watch/LEDGER.html _site/ledger.html
           cp planning/reference/xonotic-balance-history.html _site/balance.html
           cp planning/reference/xonotic-physics-history.html _site/physics.html

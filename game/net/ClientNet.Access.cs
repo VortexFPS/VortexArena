@@ -32,15 +32,36 @@ public sealed partial class ClientNet
     /// (<see cref="VortexArena.Net.Replay.ReplayDiscontinuityPolicy.ViewerAcceptsMarkers"/>).</summary>
     public bool ServerAnnouncedReplay { get; private set; }
 
-    /// <summary>[T80 F2] Read the accept's replay flag: a byte after the warpzone key (bit 0 = replay). Absent on a
-    /// live-play server, which writes nothing after the key.</summary>
+    /// <summary>[T80] This client is a relay viewer whose relay sends its timeline (the accept's bit 1, which a relay
+    /// sets only because this client asked in its handshake): the replay control bar drives this proxy. Null on every
+    /// other server, and until the accept.</summary>
+    public VortexArena.Net.Relay.RelayTimelineProxy? RelayTimeline { get; private set; }
+
+    /// <summary>[T80 F2] Read the accept's replay flag: a byte after the warpzone key (bit 0 = replay, [T80] bit 1 = the
+    /// relay timeline follows). Absent on a live-play server, which writes nothing after the key.</summary>
     private void ReadAcceptReplayTail(ref BitReader r)
     {
         ServerAnnouncedReplay = false;
+        RelayTimeline = null;
         if (r.Remaining <= 0)
             return;
-        int flags = r.ReadByte();
-        ServerAnnouncedReplay = !r.BadRead && (flags & 1) != 0;
+        var flags = (HandshakeWire.AcceptFlags)r.ReadByte();
+        if (r.BadRead)
+            return;
+        ServerAnnouncedReplay = (flags & HandshakeWire.AcceptFlags.Replay) != 0;
+        if (ServerAnnouncedReplay && (flags & HandshakeWire.AcceptFlags.RelayTimeline) != 0)
+            RelayTimeline = new VortexArena.Net.Relay.RelayTimelineProxy(SendStringCommand,
+                static () => Time.GetTicksUsec() / 1_000_000.0);
+    }
+
+    /// <summary>[T80] A relay timeline message: applied to <see cref="RelayTimeline"/> when the relay announced it,
+    /// ignored otherwise (any other server sending this byte is ignored, as an older client would). The proxy refuses
+    /// malformed and stale packets itself.</summary>
+    private void HandleRelayTimeline(byte[] data)
+    {
+        if (!Accepted || RelayTimeline is not { } proxy)
+            return;
+        proxy.ApplyPacket(data);
     }
 
     /// <summary>The proof for the auth tail: empty unless the server asked AND we have a password. Sending an

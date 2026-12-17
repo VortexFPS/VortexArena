@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using VortexArena.Common.Gameplay;
 using VortexArena.Net;
 using VortexArena.Net.Demo;
+using VortexArena.Net.Relay;
 using BitWriter = VortexArena.Net.BitWriter;
 
 namespace VortexArena.Game.Net;
@@ -46,9 +47,21 @@ public sealed partial class ServerNet
     /// A live-play server never sets it, so it can never make a player's client blank its effects.</summary>
     private bool AnnouncesReplay => ReplaySource is not null;
 
+    /// <summary>[T80] The relay's timeline messages for its viewers' control bars (<see cref="RelayTimelineWire"/>). Null
+    /// on every other host, which then never sends one.</summary>
+    public RelayTimelinePublisher? RelayTimeline { get; set; }
+
+    private readonly List<RelayTimelinePacket> _relayTimelinePackets = new();
+
+    /// <summary>[T80] This peer gets the relay timeline message: this host is a relay AND the client asked for it in its
+    /// handshake. An older client (no features byte) never does, so it never receives a control byte it does not know.</summary>
+    private bool SendsRelayTimeline(PeerState st)
+        => RelayTimeline is not null && (st.Features & HandshakeWire.ClientFeatures.RelayTimeline) != 0;
+
     /// <summary>[T80 F2] The accept's replay flag (after the optional warpzone key, which must then be written even when
-    /// empty so the reader can tell the two apart). Bit 0: this host serves a replay.</summary>
-    private void WriteAcceptReplayTail(BitWriter w, string warpzoneKey)
+    /// empty so the reader can tell the two apart). Bit 0: this host serves a replay. [T80] Bit 1: it will send this
+    /// client the relay timeline message (<see cref="HandshakeWire.AcceptFlags"/>); an older client reads bit 0 only.</summary>
+    private void WriteAcceptReplayTail(BitWriter w, string warpzoneKey, PeerState st)
     {
         if (!AnnouncesReplay)
         {
@@ -57,7 +70,29 @@ public sealed partial class ServerNet
             return;
         }
         w.WriteString(warpzoneKey);
-        w.WriteByte(1);
+        HandshakeWire.AcceptFlags flags = HandshakeWire.AcceptFlags.Replay;
+        if (SendsRelayTimeline(st))
+            flags |= HandshakeWire.AcceptFlags.RelayTimeline;
+        w.WriteByte((byte)flags);
+    }
+
+    /// <summary>[T80] Each control-bar viewer's timeline state and marker ticks, as <see cref="RelayTimelinePublisher"/>
+    /// schedules them (periodic unreliable, changes reliable, rate-capped per viewer). After the per-viewer events of
+    /// the same broadcast, so a jump's marker reaches the client before the state that shows the new playhead.</summary>
+    private void SendRelayTimelines()
+    {
+        if (RelayTimeline is not { } publisher)
+            return;
+        double now = WallSeconds;
+        foreach (PeerState st in _peers.Values)
+        {
+            if (!st.Accepted || st.Player is null || !SendsRelayTimeline(st))
+                continue;
+            publisher.Collect(st.PeerId, now, _relayTimelinePackets);
+            for (int i = 0; i < _relayTimelinePackets.Count; i++)
+                SendPacket(st.PeerId, _relayTimelinePackets[i].Data, _relayTimelinePackets[i].Reliable);
+            _relayTimelinePackets.Clear();
+        }
     }
 
     /// <summary>[T80 F2] The relay keys of the getinfo reply: <c>vx_relay</c> on a match server that has a relay (the
@@ -196,6 +231,7 @@ public sealed partial class ServerNet
             _relayPeerEvents.Clear();
         }
         _replayEvents.Clear();
+        SendRelayTimelines(); // [T80] the control bars' timeline state
         return true;
     }
 
@@ -282,6 +318,7 @@ public sealed partial class ServerNet
         if (ReplayRouter is null)
             return;
         ReplayRouter.PeerLeft(peerId);
+        RelayTimeline?.PeerLeft(peerId);
         _relayPeerSource.Remove(peerId);
         _relayPeerClock.Remove(peerId);
         _relayPeerRadar.Remove(peerId);

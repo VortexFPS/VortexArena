@@ -17,6 +17,13 @@ namespace VortexArena.Game.Hud;
 /// line per pixel). The old bar's defects are gone with it: its controls no longer take keyboard focus (a clicked
 /// slider used to eat the arrow keys and step 0.001 s per press), and its own speed index no longer disagrees with
 /// a speed set from the console.</para>
+///
+/// <para>[T80] A remote relay viewer gets the same bar over a <see cref="VortexArena.Net.Relay.RelayTimelineProxy"/>:
+/// a timeline that is a moving window (<see cref="IReplayLiveWindow"/>) rather than <c>[0, Duration]</c>. The scrub then
+/// spans what the relay holds (buffer start to live edge), a LIVE button runs <c>demo_live</c> and lights while the
+/// viewer follows the live picture, the time readout says how far behind live the viewer is, and the marker ticks
+/// (<see cref="IReplayTimelineMarks"/>) are drawn over the slider. The bar stays hidden until the relay has sent the
+/// window. A local replay's timeline implements neither interface and its bar is unchanged.</para>
 /// </summary>
 public partial class ReplayControlBar : Control
 {
@@ -42,6 +49,8 @@ public partial class ReplayControlBar : Control
     private Label _time = null!;
     private Label _speed = null!;
     private Button _playPause = null!;
+    private Button _live = null!;
+    private MarkTicks _ticks = null!;
     private bool _syncing;        // guard: distinguish our programmatic slider writes from a user drag
 
     public override void _Ready()
@@ -78,6 +87,10 @@ public partial class ReplayControlBar : Control
         };
         _scrub.ValueChanged += OnScrubChanged;
         row.AddChild(_scrub);
+        // [T80] Marker ticks over the slider: drawn by a click-through child, so the slider still gets every drag.
+        _ticks = new MarkTicks { MouseFilter = MouseFilterEnum.Ignore };
+        _ticks.SetAnchorsPreset(LayoutPreset.FullRect);
+        _scrub.AddChild(_ticks);
 
         row.AddChild(MakeButton("◀◀", "demo_speed -1", "Rewind"));
         _playPause = MakeButton("❚❚", "demo_pause", "Play / Pause");
@@ -86,9 +99,17 @@ public partial class ReplayControlBar : Control
         _speed = new Label { Text = "1×", CustomMinimumSize = new Vector2(56, 0), HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
         row.AddChild(_speed);
         row.AddChild(MakeButton("»", "demo_faster", "Faster"));
+        // [T80] Back to the live picture: a relay viewer's only (a local replay has no live edge).
+        _live = MakeButton("LIVE", "demo_live", "Go live");
+        _live.CustomMinimumSize = new Vector2(64, 36);
+        _live.Visible = Timeline is IReplayLiveWindow;
+        row.AddChild(_live);
 
-        Visible = Timeline is not null;
+        Visible = Timeline is not null && WindowReady(Timeline);
     }
+
+    /// <summary>[T80] A live window shows nothing until its bounds are known (a relay viewer before the first state).</summary>
+    private static bool WindowReady(IReplayTimeline timeline) => timeline is not IReplayLiveWindow w || w.WindowKnown;
 
     private Button MakeButton(string text, string command, string tooltip)
     {
@@ -106,16 +127,28 @@ public partial class ReplayControlBar : Control
         if (Timeline is not { } timeline) return;
         using var _scope = VortexArena.Game.Client.FrameProfiler.Scope("replay.bar"); // house rule: per-frame node → scoped
 
-        double dur = Math.Max(0.001, timeline.Duration);
+        bool ready = WindowReady(timeline);
+        if (Visible != ready) Visible = ready;
+        if (!ready) return;
+
         double now = timeline.Time;
+        (double lo, double hi) = ReplayBarLayout.ScrubRange(timeline);
         _syncing = true;
-        if (Math.Abs(_scrub.MaxValue - dur) > 1e-6) _scrub.MaxValue = dur;
-        _scrub.Value = Math.Clamp(now, 0, dur);
+        if (Math.Abs(_scrub.MinValue - lo) > 1e-6) _scrub.MinValue = lo;
+        if (Math.Abs(_scrub.MaxValue - hi) > 1e-6) _scrub.MaxValue = hi;
+        _scrub.Value = Math.Clamp(now, lo, hi);
         _syncing = false;
 
-        _time.Text = $"{Fmt(now)} / {Fmt(timeline.Duration)}";
+        _time.Text = ReplayBarLayout.TimeText(timeline);
         _speed.Text = SpeedText(timeline);
         _playPause.Text = timeline.Paused ? "▶" : "❚❚";
+        if (timeline is IReplayLiveWindow window)
+        {
+            // Lit while following the live picture; dimmed (and clickable) while behind it.
+            _live.Modulate = window.AtLiveEdge ? new Color(1f, 0.35f, 0.3f) : new Color(0.75f, 0.75f, 0.75f, 0.8f);
+        }
+        if (timeline is IReplayTimelineMarks marks)
+            _ticks.SetMarks(marks, lo, hi);
     }
 
     private void OnScrubChanged(double value)
@@ -126,7 +159,7 @@ public partial class ReplayControlBar : Control
 
     public override void _UnhandledInput(InputEvent @event)
     {
-        if (Timeline is null || Keys is null || RunCommand is null) return;
+        if (Timeline is null || Keys is null || RunCommand is null || !Visible) return; // [T80] hidden = no keys
         if (@event is not InputEventKey { Pressed: true, Echo: false } k) return;
         if (VortexArena.Game.Console.ConsoleState.IsOpen || ChatPrompt.IsOpen) return;
         string? typed = k.Unicode > 32 ? char.ConvertFromUtf32((int)k.Unicode) : null;
@@ -147,10 +180,40 @@ public partial class ReplayControlBar : Control
         return $"{speed:0.##}×";
     }
 
-    private static string Fmt(double seconds)
+    /// <summary>[T80] Marker ticks over the scrub slider: bookmarks tall and gold, automatic marks (kills, flag events,
+    /// rounds) short and pale. Redrawn only when the list or the slider's span moved by a pixel's worth.</summary>
+    private sealed partial class MarkTicks : Control
     {
-        if (!(seconds > 0)) seconds = 0;
-        int total = (int)seconds;
-        return $"{total / 60}:{total % 60:00}";
+        private IReplayTimelineMarks? _marks;
+        private int _version = -1;
+        private double _lo, _hi;
+
+        public void SetMarks(IReplayTimelineMarks marks, double lo, double hi)
+        {
+            double pixel = (hi - lo) / Math.Max(1f, Size.X);
+            if (ReferenceEquals(marks, _marks) && marks.MarksVersion == _version
+                && Math.Abs(lo - _lo) < pixel && Math.Abs(hi - _hi) < pixel)
+                return;
+            _marks = marks;
+            _version = marks.MarksVersion;
+            _lo = lo;
+            _hi = hi;
+            QueueRedraw();
+        }
+
+        public override void _Draw()
+        {
+            if (_marks is null || !(_hi > _lo)) return;
+            float w = Size.X, h = Size.Y;
+            foreach ((double seconds, VortexArena.Net.Demo.DemoMarkerSource source) in _marks.Marks)
+            {
+                if (seconds < _lo || seconds > _hi) continue;
+                float x = (float)((seconds - _lo) / (_hi - _lo) * w);
+                bool user = source == VortexArena.Net.Demo.DemoMarkerSource.User;
+                float len = user ? h : h * 0.5f;
+                DrawLine(new Vector2(x, (h - len) * 0.5f), new Vector2(x, (h + len) * 0.5f),
+                    user ? new Color(1f, 0.82f, 0.3f) : new Color(1f, 1f, 1f, 0.45f), user ? 2f : 1f);
+            }
+        }
     }
 }

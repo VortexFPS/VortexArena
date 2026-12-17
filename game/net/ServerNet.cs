@@ -2482,6 +2482,7 @@ public sealed partial class ServerNet : IDisposable
     /// <summary>Once per host step: close the links of peers whose reason has had time to arrive. Only peers waiting for rejection are queued.</summary>
     private void PumpPendingDrops()
     {
+        PumpDelayedRejects(); // [T80] wrong-password answers held back (ServerNet.Access.cs)
         if (_pendingDrops.Count == 0) return;
         double now = WallSeconds;
         for (int i = _pendingDrops.Count - 1; i >= 0; i--)

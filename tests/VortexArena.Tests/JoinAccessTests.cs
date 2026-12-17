@@ -341,38 +341,94 @@ public class JoinAccessTests
         Assert.Equal("", RedirectTrail.Normalize("  ", 26000));
     }
 
-    // ---- wrong-password throttle ----
+    // ---- wrong-password throttle: per network, exponential backoff, never a lockout ----
+
+    [Theory]
+    [InlineData("203.0.113.5", "203.0.113.5")]
+    [InlineData(" 203.0.113.5 ", "203.0.113.5")]
+    [InlineData("203.0.113.5:26000", "203.0.113.5")]
+    [InlineData("::ffff:203.0.113.5", "203.0.113.5")]          // IPv4-mapped: same key as the IPv4 address
+    [InlineData("2001:db8:1:2:aaaa:bbbb:cccc:dddd", "2001:db8:1:2::/64")]
+    [InlineData("2001:db8:1:2::1", "2001:db8:1:2::/64")]
+    [InlineData("[2001:db8:1:2::77]:26000", "2001:db8:1:2::/64")]
+    [InlineData("2001:db8:1:3::1", "2001:db8:1:3::/64")]       // the next /64 is another network
+    [InlineData("Not-An-IP", "not-an-ip")]
+    public void Throttle_KeyFor_GroupsIPv6ByPrefix(string address, string expected) =>
+        Assert.Equal(expected, JoinFailureThrottle.KeyFor(address));
 
     [Fact]
-    public void Throttle_BlocksAfterRepeatedWrongPasswords_ThenExpires()
+    public void Throttle_FreeFailuresThenDoublingBackoff_Capped()
     {
-        var t = new JoinFailureThrottle();
-        for (int i = 0; i < JoinFailureThrottle.MaxFailures - 1; i++)
-            Assert.False(t.RecordFailure("10.0.0.1", i));
-        Assert.False(t.IsBlocked("10.0.0.1", 4));
-        Assert.True(t.RecordFailure("10.0.0.1", 4));
-        Assert.True(t.IsBlocked("10.0.0.1", 5));
-        Assert.False(t.IsBlocked("10.0.0.2", 5));
-        Assert.False(t.IsBlocked("10.0.0.1", 4 + JoinFailureThrottle.BlockSeconds + 0.1));
+        for (int f = 1; f <= JoinFailureThrottle.FreeFailures; f++)
+            Assert.Equal(0, JoinFailureThrottle.DelayAfter(f));
+        Assert.Equal(JoinFailureThrottle.BaseDelaySeconds, JoinFailureThrottle.DelayAfter(JoinFailureThrottle.FreeFailures + 1));
+        Assert.Equal(JoinFailureThrottle.BaseDelaySeconds * 2, JoinFailureThrottle.DelayAfter(JoinFailureThrottle.FreeFailures + 2));
+        Assert.Equal(JoinFailureThrottle.BaseDelaySeconds * 4, JoinFailureThrottle.DelayAfter(JoinFailureThrottle.FreeFailures + 3));
+        Assert.Equal(JoinFailureThrottle.MaxDelaySeconds, JoinFailureThrottle.DelayAfter(JoinFailureThrottle.FreeFailures + 40));
+        Assert.Equal(JoinFailureThrottle.MaxDelaySeconds, JoinFailureThrottle.DelayAfter(int.MaxValue));
     }
 
     [Fact]
-    public void Throttle_FailuresSpacedBeyondTheWindowNeverBlock()
+    public void Throttle_IsARateLimit_NeverALockout()
     {
+        // A guesser who retries the instant it may: the key is never closed longer than MaxDelaySeconds at a
+        // time, so anyone else behind the same address gets a turn within that.
         var t = new JoinFailureThrottle();
         double now = 0;
-        for (int i = 0; i < 20; i++, now += JoinFailureThrottle.WindowSeconds + 1)
-            Assert.False(t.RecordFailure("10.0.0.1", now));
-        Assert.False(t.IsBlocked("10.0.0.1", now));
+        int checks = 0;
+        while (now < 3600)
+        {
+            double wait = t.RetryAfter("198.51.100.1", now);
+            Assert.InRange(wait, 0, JoinFailureThrottle.MaxDelaySeconds);
+            if (wait > 0) { now += wait; continue; }
+            t.RecordFailure("198.51.100.1", now);
+            checks++;
+        }
+        // ...and the guesser is held to about two checks a minute once the backoff saturates.
+        Assert.InRange(checks, 100, 140);
+        Assert.False(t.IsBlocked("198.51.100.2", now), "another network is untouched");
     }
 
     [Fact]
-    public void Throttle_SuccessClearsTheCount()
+    public void Throttle_EarlyAttemptsDoNotExtendTheWait()
+    {
+        // Only a password that was actually checked counts; refusals for arriving early cost nothing more.
+        var t = new JoinFailureThrottle();
+        for (int i = 0; i <= JoinFailureThrottle.FreeFailures; i++) t.RecordFailure("k", 0);
+        Assert.Equal(JoinFailureThrottle.BaseDelaySeconds, t.RetryAfter("k", 0));
+        for (int i = 0; i < 50; i++) Assert.True(t.IsBlocked("k", 0.01 * i));
+        Assert.False(t.IsBlocked("k", JoinFailureThrottle.BaseDelaySeconds));
+    }
+
+    [Fact]
+    public void Throttle_CountFadesAfterQuiet_AndSuccessClearsIt()
     {
         var t = new JoinFailureThrottle();
-        for (int i = 0; i < JoinFailureThrottle.MaxFailures - 1; i++) t.RecordFailure("10.0.0.1", i);
-        t.RecordSuccess("10.0.0.1");
-        for (int i = 0; i < JoinFailureThrottle.MaxFailures - 1; i++) Assert.False(t.RecordFailure("10.0.0.1", 10 + i));
-        Assert.False(t.IsBlocked("10.0.0.1", 20));
+        for (int i = 0; i < JoinFailureThrottle.FreeFailures + 3; i++) t.RecordFailure("k", i * 100);
+        Assert.Equal(0, t.RecordFailure("k", 10_000), 3); // long quiet: starts from zero, a free failure again
+        Assert.Equal(1, t.FailuresOf("k", 10_000));
+
+        for (int i = 0; i < JoinFailureThrottle.FreeFailures + 2; i++) t.RecordFailure("k", 10_000 + i * 60);
+        Assert.True(t.FailuresOf("k", 10_300) > JoinFailureThrottle.FreeFailures);
+        t.RecordSuccess("k");
+        Assert.False(t.IsBlocked("k", 10_300));
+        Assert.Equal(0, t.FailuresOf("k", 10_300));
+    }
+
+    [Fact]
+    public void Throttle_MemoryIsBounded()
+    {
+        var t = new JoinFailureThrottle();
+        for (int i = 0; i < JoinFailureThrottle.MaxTracked + 50; i++)
+            t.RecordFailure("net" + i, 0);
+        // The newest key is tracked; the bound held (the oldest got dropped rather than the table growing).
+        Assert.Equal(1, t.FailuresOf("net" + (JoinFailureThrottle.MaxTracked + 49), 0));
+    }
+
+    [Fact]
+    public void Throttle_ReasonNamesTheWait()
+    {
+        Assert.Contains("Try again in 3 s", JoinFailureThrottle.ReasonBlocked(2.2));
+        Assert.Contains("Try again in 1 s", JoinFailureThrottle.ReasonBlocked(0.001));
     }
 }

@@ -73,17 +73,26 @@ public sealed partial class ServerNet
 
             case JoinRefusal.Throttled:
                 RejectAndDropLater(peerId, outcome.Decision.Reason);
-                GD.Print($"[ServerNet] peer {peerId} REJECTED: join throttled after repeated wrong passwords ({st.Address}).");
+                GD.Print($"[ServerNet] peer {peerId} REJECTED: password checks from {outcome.ThrottleKey} are backing off " +
+                         $"after repeated wrong passwords ({st.Address}).");
                 return false;
 
             default:
-                if (outcome.ThrottleStarted)
-                    GD.Print($"[ServerNet] {st.Address}: {JoinFailureThrottle.MaxFailures} wrong passwords, " +
-                             $"blocking joins from it for {JoinFailureThrottle.BlockSeconds:0}s.");
+                if (outcome.ThrottleDelay > 0)
+                    GD.Print($"[ServerNet] {outcome.ThrottleKey}: " +
+                             $"{_joinGate.Throttle.FailuresOf(outcome.ThrottleKey, WallSeconds)} wrong passwords, " +
+                             $"next password check from it in {outcome.ThrottleDelay:0}s.");
                 if (outcome.Decision.Verdict == JoinVerdict.Redirect)
                 {
                     RedirectAndDropLater(peerId, outcome.Decision.RedirectAddress, outcome.Decision.Reason);
                     GD.Print($"[ServerNet] peer {peerId} REDIRECTED to relay {outcome.Decision.RedirectAddress} " +
+                             $"({st.Intent}, id {Short(st.IdentityFingerprint)}).");
+                }
+                else if (outcome.Decision.WrongPassword)
+                {
+                    // A per-attempt cost on top of the network's backoff: the answer waits a moment.
+                    RejectAfterDelay(peerId, outcome.Decision.Reason, JoinFailureThrottle.ReplyDelaySeconds);
+                    GD.Print($"[ServerNet] peer {peerId} REJECTED: {outcome.Decision.Reason} " +
                              $"({st.Intent}, id {Short(st.IdentityFingerprint)}).");
                 }
                 else
@@ -93,6 +102,37 @@ public sealed partial class ServerNet
                              $"({st.Intent}, id {Short(st.IdentityFingerprint)}).");
                 }
                 return false;
+        }
+    }
+
+    // Owned by the thread that owns _peers, like _pendingDrops.
+    private readonly List<(int Peer, string Reason, double At)> _delayedRejects = new();
+
+    /// <summary>Like <see cref="RejectAndDropLater"/>, but the reason is sent only after <paramref name="delay"/>
+    /// seconds. The peer is marked rejected at once, so nothing it sends meanwhile is acted on.</summary>
+    private void RejectAfterDelay(int peerId, string reason, double delay)
+    {
+        if (!_peers.TryGetValue(peerId, out PeerState? st) || st.Rejected) return;
+        st.Rejected = true;
+        _delayedRejects.Add((peerId, reason, WallSeconds + delay));
+    }
+
+    /// <summary>Send the held-back rejections that are due (from <see cref="PumpPendingDrops"/>).</summary>
+    private void PumpDelayedRejects()
+    {
+        if (_delayedRejects.Count == 0) return;
+        double now = WallSeconds;
+        for (int i = _delayedRejects.Count - 1; i >= 0; i--)
+        {
+            (int peerId, string reason, double at) = _delayedRejects[i];
+            if (now < at) continue;
+            _delayedRejects.RemoveAt(i);
+            if (!_peers.ContainsKey(peerId)) continue; // it left by itself meanwhile
+            _scratchWriter.Reset();
+            _scratchWriter.WriteByte((byte)NetControl.HandshakeReject);
+            _scratchWriter.WriteString(reason);
+            SendPacket(peerId, _scratchWriter.WrittenSpan, reliable: true);
+            _pendingDrops.Add((peerId, now + RejectLingerSeconds));
         }
     }
 

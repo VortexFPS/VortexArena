@@ -7,7 +7,8 @@ public enum JoinRefusal : byte
     /// <summary>Admitted.</summary>
     None,
 
-    /// <summary>The address is blocked after repeated wrong passwords (<see cref="JoinFailureThrottle"/>).</summary>
+    /// <summary>The peer's network (or allowlisted identity) must wait before another password check after
+    /// repeated wrong passwords (<see cref="JoinFailureThrottle"/>).</summary>
     Throttled,
 
     /// <summary>The access rules said no (<see cref="JoinAccess.Evaluate"/>), or redirected.</summary>
@@ -19,7 +20,8 @@ public enum JoinRefusal : byte
 
 /// <summary>Everything the server knows about one verified join attempt at the moment it is judged.</summary>
 /// <param name="IsLocalHost">The listen host's own client: never subject to the access rules.</param>
-/// <param name="Address">The peer's address, the key of the password-guessing throttle.</param>
+/// <param name="Address">The peer's address; its network (<see cref="JoinFailureThrottle.KeyFor"/>) keys the
+/// password-guessing throttle.</param>
 /// <param name="Now">Wall-clock seconds, for the throttle.</param>
 /// <param name="Policy">The server's join rules (<see cref="JoinPolicyCache"/>).</param>
 /// <param name="Attempt">The verified attempt.</param>
@@ -32,9 +34,11 @@ public readonly record struct JoinGateInput(bool IsLocalHost, string Address, do
     JoinAttempt Attempt, int ConnectedSpectators, int SeatsTaken, int MaxSeats, bool PlayerSlotFree);
 
 /// <summary>The gate's answer. <see cref="Decision"/> carries the verdict, reason and redirect target;
-/// <see cref="Refusal"/> says which check stopped the peer; <see cref="ThrottleStarted"/> is true when this
-/// attempt's wrong password is the one that blocked its address (worth a log line).</summary>
-public readonly record struct JoinGateOutcome(JoinDecision Decision, JoinRefusal Refusal, bool ThrottleStarted = false)
+/// <see cref="Refusal"/> says which check stopped the peer; <see cref="ThrottleDelay"/> is the wait this attempt's
+/// wrong password imposed on its throttle key before the next check (0 = none; worth a log line when not), and
+/// <see cref="ThrottleKey"/> names that key.</summary>
+public readonly record struct JoinGateOutcome(JoinDecision Decision, JoinRefusal Refusal, double ThrottleDelay = 0,
+    string ThrottleKey = "")
 {
     public bool Admitted => Refusal == JoinRefusal.None;
     public bool SpectatorOnly => Admitted && Decision.Verdict == JoinVerdict.AdmitSpectator;
@@ -47,8 +51,9 @@ public readonly record struct JoinGateOutcome(JoinDecision Decision, JoinRefusal
 /// <list type="number">
 ///   <item>The listen host's own client skips the access rules: an operator is never locked out of their own
 ///   server by a password they set, and on a dedicated host that client is the loopback observer.</item>
-///   <item>An address blocked for guessing passwords is refused before its proof is looked at.</item>
-///   <item>The access rules (<see cref="JoinAccess.Evaluate"/>). A wrong password counts toward the block.</item>
+///   <item>A network (or allowlisted identity) still waiting out its backoff after wrong passwords is refused,
+///   with the seconds left, before its proof is looked at (<see cref="JoinFailureThrottle"/>).</item>
+///   <item>The access rules (<see cref="JoinAccess.Evaluate"/>). A wrong password counts toward the backoff.</item>
 ///   <item>The seat check, for everyone but watch-only spectators: those live in their own pool, capped by
 ///   <c>sv_maxspectators</c> inside the rules, so a stranger who came to watch can never fill the seat an
 ///   allowlisted duelist needs. Run AFTER the rules so a refused stranger hears why, not "server is full".</item>
@@ -70,22 +75,37 @@ public sealed class JoinGate
         }
         else
         {
-            if (Throttle.IsBlocked(input.Address, input.Now))
-                return new(new JoinDecision(JoinVerdict.Reject, JoinFailureThrottle.ReasonBlocked), JoinRefusal.Throttled);
+            string key = ThrottleKey(input);
+            double wait = Throttle.RetryAfter(key, input.Now);
+            if (wait > 0)
+                return new(new JoinDecision(JoinVerdict.Reject, JoinFailureThrottle.ReasonBlocked(wait)),
+                    JoinRefusal.Throttled, ThrottleKey: key);
 
             decision = JoinAccess.Evaluate(input.Policy, input.Attempt, input.ConnectedSpectators, input.PlayerSlotFree);
             if (!decision.Admitted)
             {
-                bool blocked = decision.WrongPassword && Throttle.RecordFailure(input.Address, input.Now);
-                return new(decision, JoinRefusal.Access, blocked);
+                double delay = decision.WrongPassword ? Throttle.RecordFailure(key, input.Now) : 0;
+                return new(decision, JoinRefusal.Access, delay, key);
             }
             if (input.Policy.PasswordRequired)
-                Throttle.RecordSuccess(input.Address);
+                Throttle.RecordSuccess(key);
         }
 
         if (decision.Verdict != JoinVerdict.AdmitSpectator && input.SeatsTaken >= input.MaxSeats)
             return new(new JoinDecision(JoinVerdict.Reject, ReasonServerFull), JoinRefusal.ServerFull);
         return new(decision, JoinRefusal.None);
+    }
+
+    /// <summary>
+    /// Whose budget a password check spends: an allowlisted identity's own (its signature has already verified,
+    /// so nobody else can spend it), otherwise the peer's network (<see cref="JoinFailureThrottle.KeyFor"/>).
+    /// </summary>
+    public static string ThrottleKey(in JoinGateInput input)
+    {
+        string fingerprint = (input.Attempt.Fingerprint ?? "").ToLowerInvariant();
+        return fingerprint.Length > 0 && input.Policy.Allowlist.Contains(fingerprint)
+            ? JoinFailureThrottle.IdentityKey(fingerprint)
+            : JoinFailureThrottle.KeyFor(input.Address);
     }
 }
 

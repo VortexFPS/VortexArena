@@ -99,31 +99,85 @@ public class JoinGateTests
     // ---- throttle wiring (counted by flag, not by comparing reason strings) ----
 
     [Fact]
-    public void WrongPasswords_BlockTheAddress_EvenForTheRightPasswordAfterwards()
+    public void WrongPasswords_BackOffTheNetwork_ThenTheRightPasswordGetsIn()
     {
         var gate = new JoinGate();
         JoinAccessPolicy policy = Policy("the-real-password");
-        for (int i = 0; i < JoinFailureThrottle.MaxFailures; i++)
+        int guesses = JoinFailureThrottle.FreeFailures + 1;
+        for (int i = 0; i < guesses; i++)
         {
-            JoinGateOutcome o = gate.Judge(Input(policy, Attempt(Stranger, password: "guess" + i), now: i));
+            JoinGateOutcome o = gate.Judge(Input(policy, Attempt(Stranger, password: "guess" + i), now: 0));
             Assert.True(o.Decision.WrongPassword);
-            Assert.Equal(i == JoinFailureThrottle.MaxFailures - 1, o.ThrottleStarted);
+            Assert.Equal(JoinFailureThrottle.DelayAfter(i + 1), o.ThrottleDelay);
         }
-        JoinGateOutcome blocked = gate.Judge(Input(policy, Attempt(DuelistA, password: "the-real-password"), now: 10));
-        Assert.Equal(JoinRefusal.Throttled, blocked.Refusal);
-        Assert.Equal(JoinFailureThrottle.ReasonBlocked, blocked.Decision.Reason);
+        // During the wait, even the right password is not looked at, and the refusal says how long to wait.
+        JoinGateOutcome early = gate.Judge(Input(policy, Attempt(DuelistA, password: "the-real-password"), now: 0.5));
+        Assert.Equal(JoinRefusal.Throttled, early.Refusal);
+        Assert.Equal(JoinFailureThrottle.ReasonBlocked(JoinFailureThrottle.BaseDelaySeconds - 0.5), early.Decision.Reason);
 
-        // Another address is unaffected, and the block expires.
-        Assert.True(gate.Judge(Input(policy, Attempt(DuelistA, password: "the-real-password"), address: "198.51.100.7", now: 10)).Admitted);
+        // Another network is unaffected, and once the (short, bounded) wait is over the right password works.
+        Assert.True(gate.Judge(Input(policy, Attempt(DuelistA, password: "the-real-password"), address: "198.51.100.7", now: 0.5)).Admitted);
         Assert.True(gate.Judge(Input(policy, Attempt(DuelistA, password: "the-real-password"),
-            now: JoinFailureThrottle.MaxFailures + JoinFailureThrottle.BlockSeconds + 1)).Admitted);
+            now: JoinFailureThrottle.BaseDelaySeconds)).Admitted);
+    }
+
+    [Fact]
+    public void WrongPasswords_FromAnIPv6Host_HoppingAddressesInItsSlash64_ShareOneBudget()
+    {
+        var gate = new JoinGate();
+        JoinAccessPolicy policy = Policy("the-real-password");
+        for (int i = 0; i <= JoinFailureThrottle.FreeFailures; i++)
+            gate.Judge(Input(policy, Attempt(Stranger, password: "guess" + i), address: $"2001:db8:5:6::{i + 1:x}", now: 0));
+        JoinGateOutcome hop = gate.Judge(Input(policy, Attempt(Stranger, password: "another"), address: "2001:db8:5:6:ffff::9", now: 0.1));
+        Assert.Equal(JoinRefusal.Throttled, hop.Refusal);
+        Assert.Equal("2001:db8:5:6::/64", hop.ThrottleKey);
+        // A different /64 (another customer) is not slowed.
+        Assert.Equal(JoinRefusal.Access, gate.Judge(Input(policy, Attempt(Stranger, password: "x"), address: "2001:db8:5:7::1", now: 0.1)).Refusal);
+    }
+
+    [Fact]
+    public void SharedNat_GuesserNeverStarvesAnAllowlistedDuelist()
+    {
+        // A stranger hammering wrong passwords from the same carrier NAT as the duelist: the duelist's checks
+        // are spent from their own verified identity's budget, so they get straight in.
+        var gate = new JoinGate();
+        JoinAccessPolicy policy = Policy("the-real-password", allow: new[] { DuelistA, DuelistB });
+        const string nat = "100.64.7.7";
+        for (int i = 0; i < 20; i++)
+            gate.Judge(Input(policy, Attempt(Stranger, password: "guess" + i), address: nat, now: i * 0.01));
+        Assert.Equal(JoinRefusal.Throttled, gate.Judge(Input(policy, Attempt(Stranger, password: "x"), address: nat, now: 1)).Refusal);
+
+        JoinGateOutcome duelist = gate.Judge(Input(policy, Attempt(DuelistA, password: "the-real-password"), address: nat, now: 1));
+        Assert.True(duelist.Admitted, duelist.Decision.Reason);
+        Assert.Equal(JoinFailureThrottle.IdentityKey(DuelistA), JoinGate.ThrottleKey(
+            Input(policy, Attempt(DuelistA.ToUpperInvariant()), address: nat)));
+    }
+
+    [Fact]
+    public void SharedNat_WithoutAnAllowlist_APlayerWaitsAtMostTheCap()
+    {
+        var gate = new JoinGate();
+        JoinAccessPolicy policy = Policy("the-real-password");
+        const string nat = "100.64.7.7";
+        double now = 0;
+        // The guesser retries the moment it may, for ten minutes.
+        while (now < 600)
+        {
+            JoinGateOutcome g = gate.Judge(Input(policy, Attempt(Stranger, password: "guess"), address: nat, now: now));
+            now += g.Refusal == JoinRefusal.Throttled ? 0.05 : 0.001;
+        }
+        // A real player arriving now is in within MaxDelaySeconds, retrying once a second.
+        double start = now;
+        while (!gate.Judge(Input(policy, Attempt(DuelistA, password: "the-real-password"), address: nat, now: now)).Admitted)
+            now += 1;
+        Assert.InRange(now - start, 0, JoinFailureThrottle.MaxDelaySeconds);
     }
 
     [Fact]
     public void MissingPasswords_AreNeverCountedAsGuesses()
     {
         var gate = new JoinGate();
-        for (int i = 0; i < JoinFailureThrottle.MaxFailures * 3; i++)
+        for (int i = 0; i < JoinFailureThrottle.FreeFailures * 5; i++)
         {
             JoinGateOutcome o = gate.Judge(Input(Policy("the-real-password"), Attempt(Stranger), now: i));
             Assert.False(o.Decision.WrongPassword);

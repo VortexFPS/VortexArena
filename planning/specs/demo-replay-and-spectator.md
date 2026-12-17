@@ -852,9 +852,18 @@ hanging. A version bump would have changed `BuildParity` and made playdemo refus
 publicKey)`. Binding the single-use challenge stops replay, and binding the key stops it being lifted onto
 another identity. The server only asks for a proof when it has a password, so a client does not give every
 server it visits a proof of its saved password to guess at offline. A weak password can still be guessed
-offline from one captured handshake, so the docs ask for a long one. Wrong passwords are throttled per address
-(`JoinFailureThrottle`: 5 in 60 s blocks the address for 60 s). A missing password is not counted, because that
-is a player who has not set one yet, and counting it would lock out a whole NAT.
+offline from one captured handshake, so the docs ask for a long one. Wrong passwords slow down the RATE of
+password checks, never lock anyone out (`JoinFailureThrottle`). The key is the network: an IPv4 address, or an
+IPv6 /64 (one host can hop addresses inside its /64). Three wrong passwords are free; each further one makes the
+key wait 2 s, then 4, 8, 16, capped at 30 s, before its next password is checked, and an early attempt is
+refused with the seconds left, its proof unread. Ten quiet minutes or a right password clear the count. So a
+guesser gets about two checks a minute, and a real player behind the same carrier NAT waits at most 30 s for a
+turn instead of being shut out. An allowlisted player spends from a budget keyed by their verified identity
+rather than their network, so a NAT-mate's guessing never delays a listed duelist. The answer to a wrong
+password is also held back 1 s (a per-attempt cost). A missing password is not counted, because that is a
+player who has not set one yet, and counting it would slow down a whole NAT. Residual risk: with no allowlist, a
+guesser on the same NAT who retries the instant the wait ends wins most races for the next check against a
+player retrying by hand; the wait is bounded, the race is not.
 
 **Rules, in order** (`JoinAccess`):
 
@@ -997,7 +1006,7 @@ stream id (format v3, T78).
   acceptable.
 - **The relay holds the undelayed stream.** Whoever operates the relay can ghost. The delay protects against
   spectators, not against the relay operator. The match operator chooses the relay by giving it the key.
-- **Rate limits.** The match server throttles wrong join passwords per address (§18.2). The relay should
+- **Rate limits.** The match server rate-limits wrong join passwords per network, IPv6 by /64 (§18.2). The relay should
   throttle failed uplink handshakes per address in the same way (`RelayRejectCode.RateLimited`; the handshake
   classes report `BadKey` so the host can count it). It should cap viewers, and enforce chat flood limits
   (§18.7).

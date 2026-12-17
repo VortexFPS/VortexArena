@@ -290,73 +290,148 @@ public static class JoinAccess
 }
 
 /// <summary>
-/// Slows down password guessing against <c>sv_password</c> [T80]: after <see cref="MaxFailures"/> wrong
-/// passwords from one address inside <see cref="WindowSeconds"/>, that address is refused outright for
-/// <see cref="BlockSeconds"/> without its proof being looked at. Same idea as the rcon failure limit.
+/// Slows down password guessing against <c>sv_password</c> [T80] by limiting the RATE of password checks from one
+/// network, never by locking it out:
+/// <list type="bullet">
+///   <item><b>Keyed by network, not by address.</b> IPv4 by the full address (one NAT = one key), IPv6 by its /64
+///   prefix (<see cref="KeyFor"/>): one IPv6 host normally owns a whole /64 and can pick a fresh address in it
+///   for every attempt, so keying the bare address would not slow it at all.</item>
+///   <item><b>Exponential backoff, not a hard block.</b> The first <see cref="FreeFailures"/> wrong passwords
+///   cost nothing (typos). Every further one makes the network wait before its NEXT password is looked at:
+///   <see cref="BaseDelaySeconds"/>, doubling per failure, capped at <see cref="MaxDelaySeconds"/>. An attempt
+///   that arrives early is refused with the number of seconds to wait, its proof unread. So a guesser gets a
+///   couple of tries a minute at most, while a real player behind the same carrier NAT as the guesser waits at
+///   most <see cref="MaxDelaySeconds"/> for a turn rather than being shut out for as long as the guessing goes on.</item>
+///   <item><b>Allowlisted players have a key of their own</b> (<see cref="IdentityKey"/>, chosen by
+///   <see cref="JoinGate"/>): the identity signature has verified before the password is judged, and a stranger
+///   cannot sign as a listed player, so whatever their NAT-mates do, a listed duelist is never delayed by it.</item>
+///   <item><b>The count fades.</b> <see cref="ForgetSeconds"/> without a wrong password, or a right one, clears it.</item>
+/// </list>
+/// The proof itself is checked in constant time (<see cref="JoinPassword.Verify"/>); the server also holds the
+/// answer to a wrong password back <see cref="ReplyDelaySeconds"/>, so a client trying one guess after another
+/// on a single connection pays that per attempt.
 ///
 /// <para>Only a WRONG password counts. A missing one is a player who has not set it yet, and counting those would
-/// lock out everyone behind one NAT who clicked the server in the browser. Not thread-safe: the server calls it
+/// slow down everyone behind one NAT who clicked the server in the browser. Not thread-safe: the server calls it
 /// from the one thread that owns its peers.</para>
 /// </summary>
 public sealed class JoinFailureThrottle
 {
-    public const int MaxFailures = 5;
-    public const double WindowSeconds = 60.0;
-    public const double BlockSeconds = 60.0;
+    /// <summary>Wrong passwords a key may make before any wait is imposed.</summary>
+    public const int FreeFailures = 3;
 
-    /// <summary>Addresses remembered at once; the oldest entries are forgotten first. Bounds memory under a
-    /// spoofed-address flood (ENet needs a round trip to connect, so spoofing is hard, but the bound is cheap).</summary>
+    /// <summary>The wait after the first failure past <see cref="FreeFailures"/>; doubles with each further one.</summary>
+    public const double BaseDelaySeconds = 2.0;
+
+    /// <summary>The longest a key ever waits between two password checks.</summary>
+    public const double MaxDelaySeconds = 30.0;
+
+    /// <summary>A key with no wrong password for this long starts again from zero.</summary>
+    public const double ForgetSeconds = 600.0;
+
+    /// <summary>How long the server holds back its answer to a wrong password (a per-attempt cost).</summary>
+    public const double ReplyDelaySeconds = 1.0;
+
+    /// <summary>Keys remembered at once; the stalest are forgotten first. Bounds memory under a flood of
+    /// networks (ENet needs a round trip to connect, so spoofing is hard, but the bound is cheap).</summary>
     public const int MaxTracked = 4096;
 
     private readonly Dictionary<string, Entry> _entries = new(StringComparer.Ordinal);
 
     private sealed class Entry
     {
-        public double WindowStart;
         public int Failures;
-        public double BlockedUntil;
+        public double LastFailure;
+        public double NextAllowed;
     }
 
-    public const string ReasonBlocked = "Too many wrong passwords from your address. Wait a minute and try again.";
+    /// <summary>The refusal for an attempt that came before its network's wait ran out.</summary>
+    public static string ReasonBlocked(double retryAfterSeconds) =>
+        $"Too many wrong passwords from your network. Try again in {Math.Max(1, (int)Math.Ceiling(retryAfterSeconds))} s.";
 
-    /// <summary>True while <paramref name="address"/> is refused.</summary>
-    public bool IsBlocked(string address, double now) =>
-        _entries.TryGetValue(address, out Entry? e) && now < e.BlockedUntil;
-
-    /// <summary>Count one wrong password. Returns true when this failure started a block.</summary>
-    public bool RecordFailure(string address, double now)
+    /// <summary>
+    /// The throttle key for a peer address: an IPv4 address (or an IPv4-mapped IPv6 one) as itself, an IPv6
+    /// address as its /64 prefix (<c>2001:db8:1:2::/64</c>). A port or brackets around the address are tolerated;
+    /// text that is not an IP address is used as it is, trimmed and lowercased.
+    /// </summary>
+    public static string KeyFor(string address)
     {
-        if (!_entries.TryGetValue(address, out Entry? e))
+        string a = (address ?? "").Trim();
+        if (!System.Net.IPAddress.TryParse(a, out System.Net.IPAddress? ip))
+        {
+            RedirectTrail.Split(a, 0, out string host, out _);
+            if (!System.Net.IPAddress.TryParse(host, out ip))
+                return a.ToLowerInvariant();
+        }
+        if (ip.IsIPv4MappedToIPv6) ip = ip.MapToIPv4();
+        if (ip.AddressFamily != System.Net.Sockets.AddressFamily.InterNetworkV6)
+            return ip.ToString();
+        byte[] b = ip.GetAddressBytes();
+        Array.Clear(b, 8, 8);
+        return new System.Net.IPAddress(b).ToString() + "/64";
+    }
+
+    /// <summary>The key for a verified, allowlisted identity (kept apart from every network key).</summary>
+    public static string IdentityKey(string fingerprint) => "id:" + (fingerprint ?? "").ToLowerInvariant();
+
+    /// <summary>Seconds until <paramref name="key"/> may have a password checked again; 0 = now.</summary>
+    public double RetryAfter(string key, double now) =>
+        _entries.TryGetValue(key, out Entry? e) && now < e.NextAllowed ? e.NextAllowed - now : 0;
+
+    /// <summary>True while <paramref name="key"/> must wait (<see cref="RetryAfter"/> above zero).</summary>
+    public bool IsBlocked(string key, double now) => RetryAfter(key, now) > 0;
+
+    /// <summary>Wrong passwords counted against <paramref name="key"/> right now (tests and logs).</summary>
+    public int FailuresOf(string key, double now) =>
+        _entries.TryGetValue(key, out Entry? e) && now - e.LastFailure <= ForgetSeconds ? e.Failures : 0;
+
+    /// <summary>The wait imposed after <paramref name="failures"/> consecutive wrong passwords.</summary>
+    public static double DelayAfter(int failures)
+    {
+        if (failures <= FreeFailures) return 0;
+        int doublings = Math.Min(failures - FreeFailures - 1, 30);
+        return Math.Min(BaseDelaySeconds * Math.Pow(2, doublings), MaxDelaySeconds);
+    }
+
+    /// <summary>Count one wrong password against <paramref name="key"/>. Returns the wait it imposed before the
+    /// key's next password check (0 while still within <see cref="FreeFailures"/>).</summary>
+    public double RecordFailure(string key, double now)
+    {
+        if (!_entries.TryGetValue(key, out Entry? e))
         {
             if (_entries.Count >= MaxTracked) Prune(now);
-            e = new Entry { WindowStart = now };
-            _entries[address] = e;
+            e = new Entry();
+            _entries[key] = e;
         }
-        if (now - e.WindowStart > WindowSeconds)
+        else if (now - e.LastFailure > ForgetSeconds)
         {
-            e.WindowStart = now;
             e.Failures = 0;
         }
         e.Failures++;
-        if (e.Failures < MaxFailures) return false;
-        e.BlockedUntil = now + BlockSeconds;
-        e.Failures = 0;
-        e.WindowStart = now;
-        return true;
+        e.LastFailure = now;
+        double delay = DelayAfter(e.Failures);
+        e.NextAllowed = now + delay;
+        return delay;
     }
 
-    /// <summary>A correct password clears the address's count.</summary>
-    public void RecordSuccess(string address) => _entries.Remove(address);
+    /// <summary>A correct password clears the key's count.</summary>
+    public void RecordSuccess(string key) => _entries.Remove(key);
 
     private void Prune(double now)
     {
         var stale = new List<string>();
         foreach (var (key, e) in _entries)
-            if (now >= e.BlockedUntil && now - e.WindowStart > WindowSeconds)
+            if (now >= e.NextAllowed && now - e.LastFailure > ForgetSeconds)
                 stale.Add(key);
         foreach (string key in stale) _entries.Remove(key);
-        // Still full of live entries: drop an arbitrary one rather than grow without bound.
+        // Still full of live entries: drop the one whose last failure is oldest rather than grow without bound.
         if (_entries.Count >= MaxTracked)
-            foreach (string key in _entries.Keys) { _entries.Remove(key); break; }
+        {
+            string? oldest = null;
+            double oldestAt = double.PositiveInfinity;
+            foreach (var (key, e) in _entries)
+                if (e.LastFailure < oldestAt) { oldestAt = e.LastFailure; oldest = key; }
+            if (oldest is not null) _entries.Remove(oldest);
+        }
     }
 }

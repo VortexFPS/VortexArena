@@ -51,7 +51,9 @@ cuts the clip out of the raw movie, and transcodes it. One clip renders at a tim
 runner itself may be `--headless` (recommended: it has nothing to show). Exit code: 0 every clip written,
 1 some failed, 2 bad arguments. The render child replays the demo single-threaded (as every replay) with its
 own fixed-step drive: it holds the demo paused while the map loads, renders `--capture-warmup` frames (default
-90) for streaming and shaders, seeks to `--capture-preroll` seconds (default 1) before the clip, then plays at
+90) for streaming and shaders, waits until nothing is streaming or warming any more and until 30 s of frames
+have passed since the replay started (the **pinned seek frame**, see "Repeatable renders" below), seeks to
+`--capture-preroll` seconds (default 1) before the clip, then plays at
 exact frame steps (frame *n* shows demo time `start + n/fps`), and quits a few frames after the clip, which
 finalizes the movie. The runner then keeps only the clip's frames: the loading screen, warm-up and pre-roll
 are trimmed off by copying AVI chunks (no re-encode).
@@ -65,9 +67,13 @@ What a render child is given, and refuses:
   readouts would be burned into the movie and differ in every render; the debug build's default-on is off too).
 - **Your `+commands`**: only `+set`/`+seta` of other cvars travel to it. `+connect`, `+map`, `+exec` and the rest
   are dropped: a child replays its demo and nothing else.
-- **Its playhead**: `demo_seek`, `demo_speed`, `demo_pause`, `demo_step`, the speed ladder, `demo_at` triggers,
-  `playdemo` and `capture` are all refused in a render child, so a stray key in the capture window cannot move
-  the clip or start another capture.
+- **Its playhead**: `demo_seek`, `demo_speed`, `demo_pause`, `demo_step`, `demo_time`, the speed ladder,
+  `demo_bookmark_next`/`_prev`, `playdemo` and `capture` are all refused in a render child (`demo_at` may still
+  edit its list, but no trigger ever fires there), so a stray key in the capture window cannot move the clip or
+  start another capture.
+- **Its network**: the replay host and the window watching it talk in-process, not over UDP (set
+  `VORTEX_CAPTURE_UDP=1` in the environment to go back to ENet if the in-process link misbehaves; renders are
+  then not guaranteed identical).
 - **Saving**: a runner (`--capture`, `--capture-batch`) and a render child (`--capture-job`) never write
   `config.cfg`.
 - **Time limits** (failure only; they never change a frame): 300 s for the replay to become ready, 60 s without
@@ -148,7 +154,37 @@ crash-truncated demo has no trailer, so a bookmark request on one fails with "th
 it, check by hand: a clip's first and last frames against `--capture-range` (the trim calibrates from the quit
 frame; the runner logs a note if the engine's frame numbering is offset); audio present and in sync (the child
 runs with `VORTEX_AUDIO_NOIDLEMUTE=1` so an unfocused window still records sound); `--capture-size` honored;
-two `--capture-hashes` runs of the same clip identical (see the spec's determinism notes for what can still
-differ); ffmpeg's mp4/ogv play in a browser / VLC.
+two `--capture-hashes` runs of the same clip identical (see "Repeatable renders" below); ffmpeg's mp4/ogv play in
+a browser / VLC.
+
+### Repeatable renders (bit-identical frames)
+
+The goal: rendering the same clip twice gives the same movie, frame for frame, on the same machine and build.
+What the capture does for it (spec `video-capture.md` §11.7):
+
+- **Seeded randomness.** Gibs, casings, decals, particle bursts, beam jitter, sound variants and the other visual
+  random draws come from seeded per-system streams. A capture seeds them from the demo and the clip (window, fps,
+  view) at its seek, so the same clip draws the same numbers, and two different clips of one demo do not repeat
+  each other. GPU particle systems get fixed seeds from the same streams.
+- **Seeks show the same effects in an ordinary replay too.** Every seek, backward step or rewind reseeds the
+  streams from the demo and the instant landed on, so seeking to the same moment twice spawns the same gibs and
+  sparks. `demo_visual_seed 0` turns that off (a capture always seeds).
+- **One clock.** Light styles, HUD fades, damage numbers, announcer queues and similar visual timers read a capture
+  clock (frames since the seek) instead of the wall clock while capturing.
+- **No asset lands at a machine-dependent moment.** The seek waits until the streaming and warm-up queues are empty
+  (at most 120 s, then it seeks anyway and logs a warning), and an asset first needed mid-clip loads on the frame
+  that asks for it (no time budgets during a capture).
+- **Pinned seek frame.** The replay world's clock runs from the moment the replay starts, and things such as item
+  spin follow it. The capture therefore seeks on a fixed frame, 30 s of frames after the start, so that clock reads
+  the same at the clip in every render. A replay that needs longer than that to load and warm up still renders
+  correctly, but the log says "took longer than 30s"; such a render may differ from another one in world-clock
+  visuals.
+- **In-process link** between the replay host and its viewer (above), and no wall-clock limit on how many server
+  ticks a frame may run.
+
+What is still not promised: identical movies across different GPUs, drivers, operating systems or builds (the GPU
+computes particles and shading in its own floating point); mods (`cl_allow_mods 1`; a mod's CPU budget is measured
+in wall time); and the sources the spec lists as unverified until someone compares two real renders with
+`--capture-hashes`.
 
 ---

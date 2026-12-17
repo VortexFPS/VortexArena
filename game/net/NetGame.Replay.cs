@@ -109,6 +109,26 @@ public sealed partial class NetGame : Node3D
                 _demoPlayback.Advance(dt);
             RunReplayTriggers();
         }
+        SyncReplayFollow();
+    }
+
+    // [T78 recorder gaps] The follow target last reported to the replay host (-1 = never sent).
+    private int _replayFollowSent = -1;
+
+    /// <summary>
+    /// [T78 recorder gaps] A local replay's spectator camera owns the follow (F, <c>camera_follow</c>): report each change
+    /// to the replay host, which then sends the followed player's recorded HUD in our owner block (health, armor, ammo,
+    /// weapons, keys — what a live spectator sees). Sent as owned, so the host leaves the choice alone on +attack.
+    /// </summary>
+    private void SyncReplayFollow()
+    {
+        if (_spectatorCam is null || _cameraHost is null || _client is not { Accepted: true } client)
+            return;
+        int followed = _cameraHost.Core.FollowedId;
+        if (followed == _replayFollowSent)
+            return;
+        _replayFollowSent = followed;
+        client.SendReplayFollow(followed, owned: true);
     }
 
     /// <summary>[T76] <c>demo_seek_rebuild_window</c> (seconds of recorded notifications a seek re-applies), read
@@ -297,7 +317,11 @@ public sealed partial class NetGame : Node3D
            && VortexArena.Net.Demo.DemoEventIndex.ControlReplayChat == (byte)NetControl.ReplayChat
            && VortexArena.Net.Demo.DemoStateIndex.ControlMatchState == (byte)NetControl.MatchState
            && VortexArena.Net.Demo.DemoStateIndex.ControlRadarLinks == (byte)NetControl.RadarLinks
-           && ReplayDiscontinuityWire.ControlReplayDiscontinuity == (byte)NetControl.ReplayDiscontinuity;
+           && ReplayDiscontinuityWire.ControlReplayDiscontinuity == (byte)NetControl.ReplayDiscontinuity
+           && VortexArena.Net.Demo.DemoLiveState.ControlWaypoints == (byte)NetControl.Waypoints // [T78 recorder gaps]
+           && VortexArena.Net.Demo.DemoLiveState.ControlItemsTime == (byte)NetControl.ItemsTime
+           && VortexArena.Net.Demo.DemoLiveState.ControlMapVote == (byte)NetControl.MapVote
+           && ReplayFollowWire.ControlReplayFollow == (byte)NetControl.ReplayFollow;
 
     // =====================================================================================
     //  Demo record/replay wiring (T62/T63 — planning/specs/demo-replay-and-spectator.md)

@@ -24,8 +24,9 @@ namespace VortexArena.Game.Net;
 ///   <item>NOT recorded: <c>OnslaughtRadar</c> (one player's "open the spawn picker" prompt — UI for that player, not
 ///   match content); <c>ModFrame</c> (a per-connection mod-offer negotiation; a demo carrying mod offers would make
 ///   playback fetch and run code, which belongs to the §16 embedded-module bump with its hash pinning, not here);
-///   the waypoint sprites, items-time table and gametype status block (per-recipient filtered — a later pass can
-///   record the unfiltered set); map votes and minigames (not part of the match picture).</item>
+///   minigames (not part of the match picture). [T78 recorder gaps, 2026-12-17] The waypoint sprites, items-time
+///   table, gametype status block, map vote, attached damage and each player's HUD are now recorded with the
+///   spectator's view: ServerNet.DemoLive.cs.</item>
 /// </list>
 /// </summary>
 public sealed partial class ServerNet
@@ -68,7 +69,8 @@ public sealed partial class ServerNet
         // Nested under net.send (not a node-level system, so no TopLevelNodeScopes entry): the recording's share of
         // the broadcast — view angles, score-block encodes, edge checks — visible on its own in a capture.
         using var _ = VortexArena.Common.Diagnostics.Prof.Sample("net.demo");
-        if (!ReferenceEquals(sink, _demoTapSink))
+        bool newSink = !ReferenceEquals(sink, _demoTapSink);
+        if (newSink)
         {
             _demoTapSink = sink;
             _demoScoreVersion = int.MinValue;
@@ -105,6 +107,8 @@ public sealed partial class ServerNet
             ScoreboardBlock.Serialize(_demoBlockWriter, _scoreRows, _scoreTeams, _scoreRankings, _scoreSpeedAward);
             sink.RecordState(DemoStateChannel.Scoreboard, _demoBlockWriter.WrittenSpan);
         }
+
+        RecordDemoLiveState(sink, newSink); // [T78 recorder gaps] mode status + per-player HUDs (ServerNet.DemoLive.cs)
 
         // Round and match edges: they have no broadcast notification of their own to classify.
         bool roundStarted = _world.Rounds is { IsRoundStarted: true };

@@ -390,4 +390,11 @@ public enum NetControl : byte
     /// does not bump <see cref="NetProtocol.ProtocolVersion"/> (a bump would change BuildParity and orphan every
     /// recorded demo).</summary>
     ReplayChat = 41,
+
+    /// <summary>[T78 recorder gaps] Viewer → replay host (reliable): the recorded player this viewer follows, so the
+    /// host sends that player's recorded HUD in the viewer's owner block, as a live server does for a spectator.
+    /// Layout and validation: <see cref="VortexArena.Net.Replay.ReplayFollowWire"/> (which mirrors this value). Sent
+    /// only to a server whose accept carried the replay flag; a host not serving a replay ignores it, and an older one
+    /// drops the unknown id. No <see cref="NetProtocol.ProtocolVersion"/> bump (BuildParity would orphan every demo).</summary>
+    ReplayFollow = 42,
 }

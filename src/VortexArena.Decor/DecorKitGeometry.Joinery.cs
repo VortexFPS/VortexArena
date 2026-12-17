@@ -104,23 +104,34 @@ public static partial class DecorKitGeometry
             Box(-W,W,b*.75f,b*.88f,.718f,.875f,Brass);
             Box(-W,W,top,H,.012f,.697f,body);
             Box(-W,W,top,top+.26f*r,.61f,.92f,Brass);
-            float shoulder=top-Math.Min(H*.185f,4.79f*r);
+            // On a tall timber return a hollow, round-topped recess reads
+            // as yet another entrance. Run the two posts through to a
+            // shared header over a recessed cedar back instead.
+            float shoulder=chapel ? top-Math.Min(H*.185f,4.79f*r) : top;
+            if (!chapel)
+            {
+                Box(-x,x,b,top,.01f,.28f,Cedar);
+                Box(-x+.73f*r,x-.73f*r,b,top,.26f,.37f,Heartwood);
+                Box(-W,W,top-.61f*r,top,.55f,.92f,Heartwood);
+                Box(-W,W,top-.53f*r,top-.43f*r,.88f,.97f,Brass);
+            }
             foreach(int side in new[]{-1,1})
             {
                 float px=side*x;
                 Column(px,r,b,shoulder,chapel);
-                Box(px-.673f*r,px+.673f*r,shoulder,top,.01f,.574f,body);
-                Vector2 start = new(px,shoulder);
-                Vector2 control = new(px,top-r*(chapel ? 2.67f : .22f));
-                Vector2 end = new(0,top-.14f*r);
-                Stroke(start,control,end,.8f*r,.49f*r,.38f*r,.11f,.86f,face,12);
-                Stroke(start,control,end,.21f*r,.23f*r,.12f*r,.717f,.942f,chapel ? Brass : Cedar,12);
                 if (!chapel)
                 {
                     Box(side*W,px-side*1.34f*r,top-1.02f*r,top-.42f*r,.21f,.878f,Heartwood);
                     Box(px-.39f*r,px+.39f*r,top-1.54f*r,top+.59f*r,.69f,.965f,Cedar);
                     Stud(new(px,top-.746f*r),.221f*r,.94f,1,Gold);
+                    continue;
                 }
+                Box(px-.673f*r,px+.673f*r,shoulder,top,.01f,.574f,body);
+                Vector2 start = new(px,shoulder);
+                Vector2 control = new(px,top-r*2.67f);
+                Vector2 end = new(0,top-.14f*r);
+                Stroke(start,control,end,.8f*r,.49f*r,.38f*r,.11f,.86f,face,12);
+                Stroke(start,control,end,.21f*r,.23f*r,.12f*r,.717f,.942f,Brass,12);
             }
 
             float span=x-.75f*r;

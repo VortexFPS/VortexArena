@@ -16,7 +16,7 @@ namespace VortexArena.Decor;
 /// </summary>
 public static class DecorCacheCodec
 {
-    public const int FormatVersion = 10; // Bark UVs, carved facade profiles and service assemblies.
+    public const int FormatVersion = 11; // Seated bearings, clear wall fields and fitted machinery.
 
     private static readonly byte[] Magic = "VDEC1"u8.ToArray();
     private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);

@@ -15,7 +15,7 @@ public static partial class DecorKitGeometry
 
     private sealed partial class Relief
     {
-        private static readonly Vector4 Cedar = new(.18f,.052f,.018f,.75f);
+        internal static readonly Vector4 Cedar = new(.18f,.052f,.018f,.75f);
         private static readonly Vector4 Slate = new(.049f,.048f,.068f,.25f);
         private static readonly Vector4 Onyx = new(.069f,.052f,.086f,.75f);
 
@@ -144,7 +144,7 @@ public static partial class DecorKitGeometry
 
         private void StoneCorbels()
         {
-            int count=Math.Clamp((int)(2*W/145),1,7);
+            int count=Math.Clamp((int)(2*W/236),1,5);
             float step=2*W/count;
             for(int i=0;i<count;i++)
             {
@@ -153,9 +153,9 @@ public static partial class DecorKitGeometry
                 Plate([new(x-span,H*.54f),new(x-span*.6f,H*.15f),new(x,0),
                     new(x+span*.6f,H*.15f),new(x+span,H*.54f)],.31f,.908f,Onyx);
                 foreach(int side in new[]{-1,1})
-                    Stroke(new(x,H*.086f),new(x+side*span*.19f,H*.36f),new(x+side*span*.89f,H*.47f),
-                        .1f,span*.178f,.1f,.86f,.991f,Brass,5);
-                Stud(new(x,H*.406f),span*.184f,.898f,.985f,Gold,6);
+                    Stroke(new(x,H*.086f),new(x+side*span*.19f,H*.36f),new(x+side*step*.497f,H*.47f),
+                        .1f,span*.097f,.05f,.871f,.976f,Brass,6);
+                Stud(new(x,H*.368f),span*.159f,.898f,.985f,Brass,6);
             }
         }
 

@@ -514,6 +514,10 @@ public static partial class DecorSolver
                     sampler.Landmarks.PrincipalRoom == ctx.Room.Id,portalSide)
                 : p.Bays > 1 ? DecorKitGeometry.GenerateArcade(profile, spec, Math.Min(4, p.Bays), mat, grade)
                 : DecorKitGeometry.GenerateModule(profile, spec, mat, grade);
+            // A deliberately quiet wall has no structural piece to reserve.
+            // Respect an explicitly pinned panel even at that scale.
+            if (mesh.IsEmpty && pinned) mesh = DecorKitGeometry.GenerateModule(profile,spec,mat,grade);
+            if (mesh.IsEmpty) continue;
             for (int i = 0; i < mesh.Colors.Count; i++)
                 if (mesh.Colors[i].W == 0) mesh.Colors[i] = new(rule.LightColor, 0);
             if (FinalizeAndAddPiece(ctx,rule,anchor,profile,ov,pinned,swapped,mesh,center,n,pieces,lights)!=null)
@@ -532,7 +536,9 @@ public static partial class DecorSolver
         DecorSolvedPiece[] fixtures,InterpretedFeature[] flights,List<Panel> installed)
     {
         var seats = new Dictionary<int,List<DecorSolvedPiece>>();
-        foreach(var piece in skirts.Concat(fixtures))
+        var cornices=pieces.Where(p=>p.RoomId==ctx.Room.Id && p.TargetClass==DecorTargetClass.Panel &&
+            DecorPieceAnchorId.TryParse(p.PieceId,out var key) && key.SubSlot=="eave" && !p.IsPinned);
+        foreach(var piece in skirts.Concat(fixtures).Concat(cornices))
         {
             if (!DecorPieceAnchorId.TryParse(piece.PieceId,out var key) || key.AnchorType!="wallrun") continue;
             if (!seats.TryGetValue(key.AnchorIndex,out var list)) seats.Add(key.AnchorIndex,list=[]);
@@ -547,7 +553,7 @@ public static partial class DecorSolver
             var r=Vector3.Normalize(Vector3.Cross(Vector3.UnitZ,wall.Normal));
             var n=wall.Normal;
             float depth=Math.Min(7.5f,rule.ReliefDepth);
-            bool Place(string kind,int slot,Vector3 basePoint,float width,float height,int hand=1)
+            bool Place(string kind,int slot,Vector3 basePoint,float width,float height,int hand=1,Vector3? opening=null)
             {
                 float minWidth=kind=="jamb" ? 20 : 48;
                 if (width<minWidth || height<36) return false;
@@ -603,7 +609,8 @@ public static partial class DecorSolver
                 ResolvePieceMaterial(ctx,rule.MaterialRole,out var mat,out var grade);
                 var spec=new DecorModuleSpec(center-Vector3.UnitZ*(height*.5f),r,Vector3.UnitZ,n,width,
                     height,depth,depth,UvScale:ResolveUvScale(ctx,rule.MaterialRole));
-                var mesh=DecorKitGeometry.GenerateWallSupport(ctx.Theme.Id,kind,spec,mat,grade,hand);
+                float axis=opening is Vector3 pointOnAxis ? Vector3.Dot(pointOnAxis-center,r) : 0;
+                var mesh=DecorKitGeometry.GenerateWallSupport(ctx.Theme.Id,kind,spec,mat,grade,hand,axis);
                 if (FinalizeAndAddPiece(ctx,rule,anchor,profile,ov,pinned,false,mesh,center,n,pieces,lights)==null)
                     return false;
                 installed.Add(safe);
@@ -618,17 +625,18 @@ public static partial class DecorSolver
                 {
                     int side=Vector3.Dot(opening.AnchorPos-main.Center,r)>0 ? 1 : -1;
                     float top=main.Center.Z+main.Height*.5f;
-                    float high=Math.Min(94,top-opening.BoundsMax.Z-14);
+                    float high=Math.Min(ctx.Theme.Id=="cathedral" ? 152 : ctx.Theme.Id=="dojo" ? 124 : 94,
+                        top-opening.BoundsMax.Z-14);
                     if(high<50) continue;
                     var begin=(main.Center+r*(side*(main.Width*.5f+.2f))) with {Z=top-high};
-                    foreach(var (a,b) in DecorWallLayout.Strips(wall,top-high,high))
+                    foreach(var (a,b) in DecorWallLayout.StackedStrips(wall,top-high,high))
                     {
                         float u=side*Vector3.Dot(a-begin,r),v=side*Vector3.Dot(b-begin,r);
                         float length=Math.Max(u,v)-8;
                         if(Math.Min(u,v)>0 || length<high*1.85f || length>580) continue;
                         int slot=index++;
-                        if (!Place("lintel",slot,begin+r*(side*length*.5f),length,high,side)) continue;
-                        float radius=high*.21f;
+                        if (!Place("lintel",slot,begin+r*(side*length*.5f),length,high,side,opening.AnchorPos)) continue;
+                        float radius=Math.Min(high,94)*.21f;
                         var foot=begin+r*(side*(length-1.18f*radius));
                         foreach(var trim in mounts.Where(p=>p.TargetClass==DecorTargetClass.WallFoot))
                         {
@@ -640,6 +648,33 @@ public static partial class DecorSolver
                 }
             }
             if (installed.Any(p=>p.Run==wall)) continue;
+            // A suspended gallery can have a single solid cheek, with an
+            // open passage across the remainder. Use only the solid interval
+            // beneath its fitted cornice, from the base to the underside.
+            if (ctx.Theme.Id is "dojo" or "cathedral" && wall.Height<300 && wall.SpanLength>420 &&
+                mounts.All(m=>m.TargetClass==DecorTargetClass.Panel))
+            {
+                var cornice=mounts[0];
+                float z=wall.BoundsMin.Z+.5f;
+                float rise=cornice.BoundsMin.Z-z;
+                foreach (var (a,b) in DecorWallLayout.StackedStrips(wall,z,rise))
+                {
+                    float span=Vector3.Distance(a,b);
+                    if (span<84 || span>166 || rise<span*1.25f) continue;
+                    var c=(a+b)*.5f;
+                    float margin=Vector3.Dot(Vector3.Abs(r),cornice.BoundsMax-cornice.BoundsMin)*.5f
+                        -Math.Abs(Vector3.Dot(c-cornice.AnchorPos,r));
+                    float width=Math.Min(span-16,Math.Min(2*margin,rise*.60f));
+                    if (width<73) continue;
+                    // A projecting lower plinth can occlude the very base of
+                    // this wall. Find its top and seat the post on that tread.
+                    int step=0;
+                    while (step<24 && !sampler.HasBacking(c+Vector3.UnitZ*step,n,depth+1)) step++;
+                    var bed=c+Vector3.UnitZ*step;
+                    if (step>0 && !sampler.HasTread(bed+n*(depth*.5f),1.5f)) continue;
+                    if (Place("carrier",0,bed,width,rise-step)) break;
+                }
+            }
             int footIndex=0;
             foreach(var foot in mounts.Where(p=>p.TargetClass==DecorTargetClass.WallFoot))
             {

@@ -92,9 +92,9 @@ public static partial class DecorKitGeometry
         float edge = w - 6*unit;
         if (!focal || crane || shoji)
         {
-            // Let the edges carry the structure. A short retaining wall takes
-            // just the plinth, a narrow bay one support, a gallery two. Leave
-            // an open field of plaster between them without an enclosed panel.
+            // A short retaining wall takes a plinth. A blind wall is not
+            // a doorway. Reserve full bays for wide fields with two seats,
+            // and never choose the bearing side of an arch at random.
             int handed = rng.NextFloat() < .5f ? -1 : 1;
             float stock = PierStock(s.Width,h);
             bool shallow = !crane && h < 115 && w > 105;
@@ -111,8 +111,50 @@ public static partial class DecorKitGeometry
             }
             else
             {
-                bool gallery = crane || w > 132 || w > h*.83f;
-                float radius = Math.Min(w*.49f,Math.Min(72,h*.34f));
+                bool carved = timber && theme=="dojo" || gothic;
+                bool pair = pierDrops.X>=0 && pierDrops.Y>=0;
+                bool wide = w>102 && 2*w>h*.86f;
+                if (!crane && !shoji && (!pair || !wide))
+                {
+                    // A suspended fabric has its own two pegged wall sockets.
+                    // A single knee with no bearing on the other side reads
+                    // as a broken doorway on narrow sections of plaster.
+                    if (timber && theme=="dojo" && h>148 && w>46)
+                    {
+                        float b = Math.Min(w*.62f,h*.213f);
+                        float top = h-3.17f*stock;
+                        relief.Hanging(0,b,top,Math.Min(h*.63f,3.11f*b));
+                        foreach (int side in new[]{-1,1})
+                        {
+                            float x=side*(b+.13f*stock);
+                            Beam(x-.47f*stock,x+.47f*stock,top-stock,top+stock,.02f,.62f,Relief.Cedar);
+                            Beam(x-.55f*stock,x+.55f*stock,top+.28f*stock,top+.61f*stock,.48f,.85f,Brass);
+                        }
+                    }
+                    else if (gothic && h>186 && w>50)
+                        relief.Pennant(0,w*.44f,h-2*stock,theme=="infernal");
+                    else if (theme=="hive" && botanical)
+                    {
+                        // A tapered fan grows out of a low seam. It has no
+                        // springing beam and no implication of a passage.
+                        float root = handed*(w-1.65f*stock);
+                        float height = h-1.5f*stock;
+                        relief.Knee(theme,root,height-w*.75f,handed,stock,height,true);
+                    }
+                    else if (!carved && pair && h>2.4f*w && w>=45)
+                    {
+                        // Carry a narrow vertical rib between the two seats.
+                        // Its finish comes from the host panel's palette.
+                        float span=Math.Min(w*.36f,stock*2.3f);
+                        Beam(-span,span,stock,h-stock,.01f,.46f,shadow);
+                        Beam(-span*.54f,span*.54f,stock,h-stock,.41f,.72f,frame);
+                        foreach (float z in new[]{stock,h-2*stock})
+                            Beam(-span*1.3f,span*1.3f,z,z+stock,.02f,.92f,lacquer);
+                    }
+                    mesh.RecalculateBounds();
+                    return mesh;
+                }
+                float radius = Math.Min(w*(carved ? .327f : .49f),Math.Min(72,h*.34f));
                 float head = h-1.95f*stock;
                 Beam(-w,w,head,h,.01f,.53f,frame);
                 Beam(-w,w,head+.91f*stock,head+1.26f*stock,.52f,.82f,lacquer);
@@ -121,7 +163,6 @@ public static partial class DecorKitGeometry
                 // receiving beam. Square knees suit the machinery kit.
                 foreach (int side in new[] { -1, 1 })
                 {
-                    if (!gallery && side != handed) continue;
                     float x = side*(w-1.6f*stock);
                     float y = head-radius;
                     float drop = side < 0 ? pierDrops.X : pierDrops.Y;
@@ -133,7 +174,7 @@ public static partial class DecorKitGeometry
                         float t = MathF.PI*.5f*i/steps;
                         arm.Add(new(x-side*radius*(1-MathF.Cos(t)), y+radius*MathF.Sin(t)));
                     }
-                    arm.Add(new(gallery ? 0 : -side*edge,head));
+                    arm.Add(new(0,head));
                     var path = arm.ToArray();
                     Rib(path,11.8f,.015f,.69f,frame);
                     Rib(path,6.4f,.67f,.89f,botanical ? glint : frame);
@@ -162,15 +203,9 @@ public static partial class DecorKitGeometry
                 if (arcade) relief.BlindArcade(head,stock);
                 if ((shoji || arcade || crane && h>=264) && w > 172 && h >= 121)
                     relief.GalleryRail(stock,arcade);
-                if (gothic && !gallery && h > 164 && h > 2.1f*w)
-                    relief.Pennant(-handed*w*.31f,w*.41f,head-2*stock,theme == "infernal");
                 bool longGallery = theme == "dojo" && w > 186 && h > 190 && h < w*1.26f;
-                if (!crane && !shoji && timber && ((h > 190 && h > 2.36f*w && w > 50) || longGallery))
-                {
-                    float x = -handed*w*(longGallery ? .48f : .25f);
-                    float b = longGallery ? Math.Min(w*.18f,h*.156f) : w*.56f;
-                    relief.Hanging(x,b,head-1.06f*stock,h*.625f);
-                }
+                if (!crane && !shoji && timber && longGallery)
+                    relief.Hanging(-handed*w*.48f,Math.Min(w*.18f,h*.156f),head-1.06f*stock,h*.625f);
             }
             mesh.RecalculateBounds();
             return mesh;

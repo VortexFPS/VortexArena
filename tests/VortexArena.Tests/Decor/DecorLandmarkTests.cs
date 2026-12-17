@@ -124,6 +124,19 @@ public sealed class DecorLandmarkTests
         Assert.Equal(Piece(274,"foot").BoundsMax.Z,pier.BoundsMin.Z,2);
         Assert.Equal(Piece(274,"head").BoundsMin.Z,pier.BoundsMax.Z,2);
         Assert.InRange(pier.BoundsMax.X-pier.BoundsMin.X,5,8);
+        // Two adjacent returns sit in different rooms. They have the
+        // same local rise, regardless of the room's nominal floor.
+        foreach (var (id, z) in new[] { (273, 224), (277, 224), (340, 256), (342, 256) })
+        {
+            var rim=Piece(id,"head");
+            Assert.Equal(z-5f,rim.BoundsMin.Z,2);
+            Assert.Equal(z,rim.BoundsMax.Z,2);
+            var inlay=Piece(id,"inlay_head");
+            Assert.Equal(z+.02f,inlay.BoundsMin.Z,2);
+            Assert.Equal(z+.88f,inlay.BoundsMax.Z,2);
+        }
+        var cornice=Piece(274,"head");
+        Assert.Equal(18f,cornice.BoundsMax.Z-cornice.BoundsMin.Z,2);
         var left=Piece(443,"eave");
         var right=Piece(444,"eave");
         Assert.InRange(right.BoundsMax.X-right.BoundsMin.X,16,24);
@@ -142,8 +155,67 @@ public sealed class DecorLandmarkTests
         Assert.NotEmpty(glazing);
         Assert.Equal(Vector2.Zero,glazing.Aggregate(Vector2.Min));
         Assert.Equal(Vector2.One,glazing.Aggregate(Vector2.Max));
-        Assert.Contains(result.Pieces,p=>p.AnchorKey.Contains(":panel:272:") &&
-            p.BoundsMin.X>=-48 && p.BoundsMax.X>100);
+        // No half-arch at either of the small marked walls. The cloth
+        // clears the staircase. Only the true outer jamb descends to
+        // the bottom of the lintel. Its other end sits on the crane post.
+        var hanging=Assert.Single(result.Pieces,p=>p.AnchorKey.Contains(":panel:272:"));
+        Assert.InRange(hanging.BoundsMin.X,-48,0);
+        Assert.InRange(hanging.BoundsMax.X,90,135);
+        Assert.True(hanging.BoundsMin.Z>245);
+        Assert.DoesNotContain(result.Pieces,p=>p.AnchorKey.Contains(":panel:2096:"));
+        var lower=beam.Mesh.Vertices.Where(v=>v.Z<beam.BoundsMin.Z+2);
+        Assert.All(lower,v=>Assert.InRange(v.Y,jamb.BoundsMin.Y-1,jamb.BoundsMax.Y+1));
+        var carrier=Piece(129,"carrier");
+        var lateral=Vector3.Cross(carrier.AnchorNormal,Vector3.UnitZ);
+        var extent=Vector3.Dot(Vector3.Abs(lateral),carrier.BoundsMax-carrier.BoundsMin);
+        Assert.True(carrier.Mesh.ValidateGeometry(out var reason),reason);
+        var baseVertices = carrier.Mesh.Vertices.Where(v=>v.Z<carrier.BoundsMin.Z+1).ToList();
+        Assert.NotEmpty(baseVertices);
+        Assert.All(baseVertices,v=>Assert.True(Math.Abs(Vector3.Dot(v-carrier.AnchorPos,lateral))<extent*.33f));
+
+        // A different kit on the same opening should centre the quatrefoil
+        // on the door, even when its neighbouring window is much wider.
+        var chapel=themes.Packs.Single(p=>p.Id=="cathedral");
+        DecorReviewSettings.Configure(doc,chapel);
+        result=DecorSolver.Solve(doc,map,chapel);
+        var lintel=Piece(444,"lintel");
+        var passage=Piece(444,"portal");
+        Assert.True(lintel.Mesh.ValidateGeometry(out reason),reason);
+        // The red stone alone uses lacquer here. Match its pigment
+        // independently of the baked contact shadow on each vertex.
+        var stone=lintel.Mesh.Vertices.Where((_,i)=>
+        {
+            var c=lintel.Mesh.Colors[i];
+            return c.W==.25f && c.X>0 && Math.Abs(c.Y/c.X-.042f/.68f)<.0001f;
+        }).ToList();
+        Assert.NotEmpty(stone);
+        float middle=(stone.Min(v=>v.Y)+stone.Max(v=>v.Y))*.5f;
+        Assert.Equal(passage.AnchorPos.Y,middle,2);
+        Assert.InRange(stone.Min(v=>v.Z),passage.BoundsMax.Z+24,lintel.BoundsMax.Z);
+    }
+
+    [Theory]
+    [InlineData("dojo","lattice")]
+    [InlineData("cathedral","lancet")]
+    [InlineData("brassworks","conduit")]
+    [InlineData("canopy_lab","carapace")]
+    public void BlindBayNeverInventsAnUnpairedDoorJamb(string theme,string profile)
+    {
+        var (doc,source) = Gallery(true,GameplayEntityKind.Spawn);
+        var map = new InterpretedMap
+        {
+            Voxels = source.Voxels, Rooms = source.Rooms, Entities = source.Entities,
+            Surfaces = [source.Surfaces[1],new()
+            {
+                Id = 3, RoomId = 1, Class = SurfaceClass.Wall, Normal = Vector3.UnitY,
+                BoundsMin = new(513,0,0), BoundsMax = new(638,0,159),
+                SpanLength = 125, Height = 159, Area = 125*159,
+                Polygons = [[new(513,0,0),new(638,0,0),new(638,0,159),new(513,0,159)]],
+            }]
+        };
+        var pieces=DecorSolver.Solve(doc,map,Pack(profile,theme)).Pieces;
+        Assert.Contains(pieces,p=>p.AnchorKey.Contains(":panel:2:"));
+        Assert.DoesNotContain(pieces,p=>p.AnchorKey.Contains(":panel:3:"));
     }
 
     [Fact]

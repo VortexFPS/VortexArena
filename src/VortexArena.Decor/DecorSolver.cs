@@ -965,18 +965,35 @@ public static partial class DecorSolver
             if (distance < rule.MinSpan && chain.All(part => shortReturns.Contains(part.Strip))) continue;
             float scale = ResolveUvScale(ctx, rule.MaterialRole);
             if (ReferenceEquals(next,start)) scale = Math.Max(1, MathF.Round(distance*scale)) / distance;
-            foreach (var (s,a,b,offset) in chain)
+            // A 32-unit stair block can be split across rooms, so the room's
+            // nominal floor height is a poor measure of its exposed face.
+            // Size the entire connected return from the actual drop outside
+            // the lip. Preserve full mouldings on long decks and round joins.
+            bool step = head && distance <= 264 && chain.All(part =>
+                part.Strip.Override == null && part.Strip.RoundSupports == null &&
+                Math.Abs(part.A.Z-part.B.Z) < .02f && Vector3.Distance(part.A,part.B) <= 98) &&
+                chain.Any(part =>
+                {
+                    var tread=(part.A+part.B)*.5f+Vector3.UnitZ*part.Strip.Height;
+                    return decks!.Under(tread-part.Strip.Normal*5) &&
+                        sampler.HasTread(tread+part.Strip.Normal*10-Vector3.UnitZ*24,14);
+                });
+            foreach (var (original,left,right,offset) in chain)
             {
+                var s = step ? original with {Height=Math.Min(5,original.Height),Relief=Math.Min(2,original.Relief)} : original;
+                var lift=Vector3.UnitZ*(original.Height-s.Height);
+                var a=left+lift;
+                var b=right+lift;
                 // Keep each strip watertight. The fairness pass can still remove its neighbour.
                 var mesh = DecorKitGeometry.GenerateSweep(s.Profile, [a,b], s.Normal, s.Relief, s.Height,
                     material, grade, uvScale: scale, profileUpHint: Vector3.UnitZ,
-                    startJoin: Join(s,s.A)?.Normal, endJoin: Join(s,s.B)?.Normal, textureOffset: offset,
+                    startJoin: Join(original,original.A)?.Normal, endJoin: Join(original,original.B)?.Normal, textureOffset: offset,
                     verticalSection: Math.Abs(a.Z - b.Z) > .01f);
                 var piece = FinalizeAndAddPiece(ctx, rule, s.Anchor, s.Profile, s.Override, s.Pinned, s.Swapped, mesh,
                     (a+b)*.5f, s.Normal, pieces, lights);
                 if (piece != null) piece.RoundSupports = s.RoundSupports;
                 if (piece != null && decks != null && s.Override == null)
-                    AddDeckInlay(ctx, rule, s, a, b, Join(s, s.A), Join(s, s.B), offset, scale, decks,
+                    AddDeckInlay(ctx, rule, s, a, b, Join(original,original.A), Join(original,original.B), offset, scale, decks,
                         material, grade, masks, overrides, pieces, lights);
             }
         }

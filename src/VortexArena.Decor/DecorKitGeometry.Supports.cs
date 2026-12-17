@@ -5,12 +5,13 @@ namespace VortexArena.Decor;
 public static partial class DecorKitGeometry
 {
     internal static DecorMeshData GenerateWallSupport(string theme,string type,DecorModuleSpec spec,
-        string material, DecorColorGrade grade,int hand)
+        string material, DecorColorGrade grade,int hand,float axis=0)
     {
         var mesh = new DecorMeshData { MaterialName=material,ColorGrade=grade };
         var relief=new Relief(mesh,spec);
-        if (type=="pier") relief.Pier(theme);
-        else if (type=="lintel") relief.Lintel(theme,hand);
+        if (type=="carrier") relief.Carrier(theme);
+        else if (type=="pier") relief.Pier(theme);
+        else if (type=="lintel") relief.Lintel(theme,hand,axis);
         else if (type=="jamb") relief.Jamb(theme);
         else if (type=="pocket") relief.CopperPocket(hand);
         else relief.Dado(theme);
@@ -44,21 +45,67 @@ public static partial class DecorKitGeometry
             Box(outer,inner,z+width*.48f,z+width*.59f,front+.06f,front+.15f,Brass);
         }
 
-        internal void Lintel(string theme,int hand)
+        // A solid gallery cheek only needs one shaft. A miniature arcade
+        // here suggests an opening where there is no passage.
+        internal void Carrier(string theme)
+        {
+            float r=Math.Min(W*.46f,H*.108f);
+            float top=H-1.34f*r;
+            Column(0,r,0,top,theme=="cathedral");
+            Box(-1.29f*r,1.29f*r,top,top+.67f*r,.01f,.76f,Stock(theme));
+            Box(-W,W,top+.67f*r,H,.01f,.86f,Stock(theme));
+            Box(-W,W,top+.75f*r,top+.92f*r,.75f,.94f,Brass);
+        }
+
+        internal void Lintel(string theme,int hand,float axis)
         {
             var core=Stock(theme);
             var paint=theme=="dojo" ? Heartwood : theme=="cathedral" ? Porphyry : Facing(theme);
-            float r=H*.21f;
+            float r=Math.Min(H,94)*.21f;
             float z=H-r*1.52f;
             Box(-W,W,z,H,.025f,.65f,core);
             Box(-W,W,H-r*.54f,H,.60f,.86f,paint);
             Box(-W,W,z,z+r*.18f,.62f,.87f,Brass);
+            if (theme=="dojo")
+            {
+                // The adjacent mural already supplies a full-height post.
+                // Seat the beam directly on it. Only the far end drops to
+                // the new jamb. This also leaves the real portal as the
+                // sole arch, even when it is offset beneath the eaves.
+                float y = z-1.05f*r;
+                Box(-W,W,y,z,.01f,.49f,Cedar);
+                Box(-W,W,y,y+.22f*r,.47f,.71f,Heartwood);
+                foreach(int side in new[]{-1,1})
+                {
+                    if (side!=hand)
+                    {
+                        Box(side*W,side*(W-1.45f*r),y-.41f*r,H,.01f,.82f,Cedar);
+                        Box(side*W,side*(W-2.05f*r),y-.21f*r,y+.23f*r,.53f,.93f,Heartwood);
+                        Box(side*W,side*(W-2.05f*r),y+.14f*r,y+.25f*r,.89f,.98f,Brass);
+                        continue;
+                    }
+                    float x=side*(W-1.18f*r);
+                    Box(x-r*.79f,x+r*.79f,.0f,H,.02f,.81f,Cedar);
+                    Box(x-r*.91f,x+r*.91f,0,.49f*r,.72f,.93f,Brass);
+                    Box(x-r,x+r,.49f*r,.82f*r,.51f,.95f,Heartwood);
+                    Box(x-.68f*r,x+.68f*r,.78f*r,y,.72f,.882f,Heartwood);
+                    float to=x-side*r*2.09f;
+                    Box(x+side*.96f*r,to,y-.17f*r,y+.69f*r,.55f,.91f,Cedar);
+                    Box(x+side*.96f*r,to,y+.51f*r,y+.67f*r,.88f,.99f,Brass);
+                    Box(x+side*.99f*r,x-side*r*1.52f,y-.54f*r,y-.14f*r,.39f,.88f,Heartwood);
+                    Box(x-.55f*r,x+.55f*r,y-.25f*r,z+.71f*r,.88f,.93f,Lacquer);
+                    Stud(new(x,y+.24f*r),.217f*r,.92f,.999f,Gold,8);
+                }
+                return;
+            }
             foreach(int side in new[]{-1,1})
             {
                 bool returnToPanel=side!=hand;
                 float x=side*(W-(returnToPanel ? 1.01f : 1.18f)*r);
-                float reach=Math.Min(W*.72f,H*1.04f);
-                var start=new Vector2(x,r*.75f);
+                // Keep these braces local to their bearing, even on a very
+                // deep spandrel. Joining them fabricates a second arch.
+                float reach=Math.Min(W*.32f,r*2.83f);
+                var start=new Vector2(x,Math.Max(r*.75f,z-3.02f*r));
                 var end=new Vector2(x-side*reach,z);
                 Stroke(start,new(x,z),end,r*.46f,r*.87f,r*.36f,.12f,.69f,core,16);
                 Stroke(start,new(x,z),end,r*.25f,r*.55f,r*.16f,.66f,.92f,paint,16);
@@ -67,18 +114,6 @@ public static partial class DecorKitGeometry
                 Box(x-r,x+r,0,r*.52f,.39f,.88f,paint);
                 Box(x-r,x+r,H-r*1.41f,H-r*.71f,.61f,.92f,Bronze);
                 Stud(new(x,H-r*1.04f),.246f*r,.9f,.99f,Gold);
-                if (theme=="dojo")
-                {
-                    // A pegged shoulder catches each upturned end of the
-                    // brace. The central part of the beam remains uninterrupted.
-                    float t=x-side*1.31f*r;
-                    Box(x+side*.77f*r,t,z-.572f*r,z+.102f*r,.8f,.921f,Heartwood);
-                    Box(x+side*.42f*r,x-side*.42f*r,r*.447f,H-.092f*r,.827f,.956f,Cedar);
-                    Box(x-.39f*r,x+.39f*r,H-r*.91f,H-.28f*r,.935f,.976f,Brass);
-                    Stud(new(x,H-r*.558f),.16f*r,.969f,1,Gold);
-                    Stroke(new(x,r*.778f),new(x,z-.41f*r),new(x-side*reach*.842f,z-.087f*r),
-                        .05f*r,.29f*r,.02f*r,.729f,.96f,Bronze,9);
-                }
                 if (returnToPanel)
                 {
                     Box(side*W,x,0,H,.01f,.81f,core);
@@ -89,19 +124,26 @@ public static partial class DecorKitGeometry
             }
             if(theme=="cathedral")
             {
-                // Gilded ribs rise from opposite jambs and share one boss at
-                // the crown, set in front of the dark stone voussoirs.
-                var apex=new Vector2(0,z);
-                foreach(int side in new[]{-1,1})
+                // Centre a small quatrefoil on the real portal, independently
+                // of the unequal spans either side of it. Omit it if the
+                // opening is too close to a bracket to seat the carving.
+                float dia = Math.Min(H*.55f,W*.38f);
+                if (Math.Abs(axis)+dia*.6f > W*.61f) return;
+                var centre=new Vector2(axis,z-dia*.53f);
+                Stud(centre,dia*.53f,.015f,.64f,Onyx,16);
+                Stud(centre,dia*.488f,.624f,.76f,Brass,16);
+                Stud(centre,dia*.448f,.748f,.81f,Porphyry,16);
+                for (int i=0;i<4;i++)
                 {
-                    var end=new Vector2(side*(W-r),r*.54f);
-                    Stroke(end,new(end.X*.68f,z-.94f*r),apex,r*.57f,r*.58f,r*.36f,.17f,.85f,Porphyry);
-                    Stroke(end,new(end.X*.68f,z-.94f*r),apex,.88f*U,2.3f*U,1.54f*U,.79f,.954f,Gold);
-                    Stroke(end,new(end.X*.58f,z-1.66f*r),new(0,z-.37f*r),
-                        .15f*r,.22f*r,.08f*r,.24f,.77f,Brass);
+                    float a = MathF.PI*.5f*i;
+                    var d = new Vector2(MathF.Cos(a),MathF.Sin(a));
+                    var t = new Vector2(-d.Y,d.X);
+                    foreach (int side in new[]{-1,1})
+                        Stroke(centre+d*(dia*.07f),centre+(d*.34f+side*t*.21f)*dia,
+                            centre+d*(dia*.39f),dia*.018f,dia*.046f,dia*.009f,.808f,.963f,Gold,7);
                 }
-                Stud(apex,.63f*r,.87f,.993f,Bronze,10);
-                Stud(apex,.39f*r,.976f,1,Gold,8);
+                Stud(centre,dia*.10f,.82f,.98f,Gold,8);
+                Stud(centre,dia*.072f,.968f,1,Lacquer,8);
             }
         }
 

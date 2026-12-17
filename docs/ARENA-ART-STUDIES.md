@@ -108,6 +108,12 @@ An 18-unit moulding could consume over half of a 32-unit step if the neighbourin
 * A closed cylinder and a quarter patch have different relationships between width and radius. The skin carries a radius for each vessel. The shader refracts the viewing ray into the cylinder, estimates its exit and samples a moving current at three depths. The contrast changes with distance inside the liquid. This approximates a filled vessel over solid collision geometry. A player cannot see an enemy through it.
 * Sun Temple's recessed bronze seam runs down the ramp and onto the floor. A darker lower course uses the same measured elevation across room boundaries. The pressed industrial tread separates the polished shoulders from the worn grooves.
 
+### Ground planting
+
+The Afterslime staircase exposed a row of equally tall and wide rosettes. The floor solver now starts a runner off centre and grows two to five potential plants with unequal crown heights and spread. Roots without a valid seat are discarded. Each blade rolls around its central rib as it bends. Mature leaves take six segments and shoots take five. Fewer blades per plant and variable spacing keep the overall cost down. The ledge plants have a separate shape so this change leaves their clearances and wind response intact.
+
+The new plants still require a floor underneath the entire footprint. The solver checks individual vertices after building the mesh and applies pickup clearance and painted exclusions before accepting it. Fixed-seed tests on both Canopy Lab and Jungle Ruin check varying populations, height, floor contact, mesh validity and the triangle budget. Version 12 of the decoration cache invalidates the previous layout.
+
 ### Research applied
 
 [Mikkelsen, Practical Real-Time Hex-Tiling](https://jcgt.org/published/0011/03/05/) describes stochastic tiling for detail textures. The renderer keeps a shared phase for colour and relief, with a separate world-scale wear pass. [Adobe's Metal Edge Wear generator](https://experienceleague.adobe.com/en/docs/substance-3d-designer/using/substance-graphs/nodes-reference-for-substance-graphs/node-library/mesh-based-generators/mask-generators/metal-edge-wear) combines convex wear and occlusion. Here the fitted trim cross-section, mounting depth and exposure provide cues for polished metal and recessed dirt. [Epic's procedural generation node reference](https://dev.epicgames.com/documentation/en-us/unreal-engine/procedural-content-generation-framework-node-reference-in-unreal-engine) separates spline and surface sampling from filtering and point selection. In an arena the final filters also need support, item clearance and player movement checks.
@@ -133,14 +139,14 @@ For a close review, add `platform` on Final Rage to inspect the curve, floor lig
 
 The current `./vx decorate --audit-maps --solve --json` rotation checked one theme on each of 30 maps, using 20 themes overall. It returned zero errors and zero map issues after the fairness pass. A report of zero issues covers the geometry and clearance checks described in [the baseline](DECORATION-QUALITY.md). It cannot rule out bad sightlines, visual repetition or gaps at untested viewpoints.
 
-| Measure across 30 maps | Prototype | Sparse pass | First art pass | Depth pass | Fitted supports |
-|---|---:|---:|---:|---:|---:|
-| Decoration pieces | 64,320 | 50,398 | 65,091 | 65,983 | 65,167 |
-| Generated kit triangles | 13,024,373 | 6,703,091 | 6,803,902 | 8,114,862 | 8,265,362 |
-| Surface runs | 114,811 | 115,866 | 115,866 | 115,866 | 115,866 |
-| Surface batches | 4,999 | 5,043 | 6,186 | 5,043 | 5,043 |
+| Measure across 30 maps | Prototype | Sparse pass | First art pass | Depth pass | Fitted supports | Ground planting |
+|---|---:|---:|---:|---:|---:|---:|
+| Decoration pieces | 64,320 | 50,398 | 65,091 | 65,983 | 65,167 | 65,246 |
+| Generated kit triangles | 13,024,373 | 6,703,091 | 6,803,902 | 8,114,862 | 8,265,362 | 8,158,756 |
+| Surface runs | 114,811 | 115,866 | 115,866 | 115,866 | 115,866 | 115,866 |
+| Surface batches | 4,999 | 5,043 | 6,186 | 5,043 | 5,043 | 5,043 |
 
-The fitted pass has 36.5% fewer kit triangles than the prototype. Relative to the depth pass it uses 816 fewer pieces and 150,500 more triangles across the rotation. The largest kit is Afterslime with Canopy Lab at 1,035,337 triangles. Fuse with Jungle Ruin has 897,766. These counts cover all generated kit geometry for the measured seeds. They exclude the original map, surface skins, shadow filters and contact tiles. Batches describe grouping of the skins. A frame can use many more draw calls.
+The latest pass uses 37.4% fewer kit triangles than the prototype. Ground planting lowered the cost by 106,606 triangles over the fitted pass even though 79 additional pieces fit their seats. Afterslime with Canopy Lab fell from 1,035,337 to 983,690 triangles. The same sweep brought Fuse with Jungle Ruin to 869,956 and Silentsiege with Canopy Lab to 481,384. These counts cover all generated kit geometry for the measured seeds. They exclude the original map, surface skins, shadow filters and contact tiles. Batches describe grouping of the skins. A frame can use many more draw calls.
 
 The most revealing visual checks were the seam in the middle of the curved plaster face, the bottom of the ramp from below, and the floor contacts viewed close up. The first pass clipped the crease of each fallen leaf against the raised skin. It also classified some hardware pixels as foliage because the interpolated material tag differed slightly from 0.5. The current upload and shader use the visible skin height and disjoint tag ranges. The detail camera also tests both sides of the shot against curved pipe patches.
 
@@ -151,7 +157,7 @@ The debug review scene ran on an NVIDIA GeForce RTX 3080 at 1600 × 900 with God
 | Map | Style | Median GPU (ms) | 95th percentile GPU (ms) | Mean interval (ms) |
 |---|---|---:|---:|---:|
 | Final Rage | Dojo | 5.793 | 6.211 | 10.939 |
-| Final Rage | Canopy Lab | 6.970 | 7.338 | 15.907 |
+| Final Rage | Canopy Lab | 6.808 | 7.168 | 11.559 |
 | Final Rage | Cathedral | 5.934 | 6.336 | 10.989 |
 | Fuse | Brassworks | 5.903 | 6.073 | 14.082 |
 | Fuse | Hive | 4.877 | 5.090 | 12.092 |
@@ -160,6 +166,19 @@ The debug review scene ran on an NVIDIA GeForce RTX 3080 at 1600 × 900 with God
 | Fuse | Stone Keep | 5.546 | 5.799 | 14.657 |
 
 The full 30-map audit measures generated geometry. The timing sample measures only two views and short moves around them. These results cannot establish a maximum across maps or graphics hardware. Likewise, the concepts are painted stills. Check the window edges during a strafe, the size of bright patches on the ramp, the curve at the edge of the landing and both sides of the passage. A route obscured by overgrowth or a glint that flickers in motion is a defect even if one frame looks persuasive.
+
+### Checking motion locally
+
+The two 3-second review clips contain 90 distinct 1024 × 576 WebP frames each, taken at 30 frames per second. The largest change between adjacent frames in mean brightness was 0.31 percentage points for Canopy Lab and 0.27 for Brassworks. A whole-frame average can hide a flickering texture.
+
+For a local check, sample points every 16 pixels in each interior frame. Estimate motion between the previous and next frames by matching the outer ring of a 13 × 13 pixel square against the current frame. Only retain matches with a mean absolute difference at or below 8 of 255. Look at the independent centre 7 × 7 pixels. Count a brightness outlier when the centre sample differs by more than 32 of 255 from the range of both motion-compensated 3 × 3 neighbourhoods.
+
+| Clip | Matched regions of 163,328 | Outlying pixels | Largest cluster in one region |
+|---|---:|---:|---:|
+| Canopy Lab | 121,502 | 1,203 of 5,953,598 | 30 of 49 |
+| Brassworks | 143,361 | 948 of 7,024,689 | 19 of 49 |
+
+The largest changes were at the lamp stem on the right, near (944, 128) in Canopy Lab frame 35, and the grille above the left pipe at (256, 32) in Brassworks frame 47. Those frame numbers start at one. In both sequences the object stays visible as the edge travels across the sample. Disocclusion, sampling and moving highlights can all cause outliers. The method excludes unmatched regions. This check helps select frames to inspect and cannot certify a scene free of flicker.
 
 ### Earlier six-bot matches before profiling
 
@@ -183,7 +202,7 @@ These runs include player simulation, particles and changing viewpoints. Bots fo
 
 ### Follow-up checks on the release client
 
-The Linux client used Godot 4.6.3, Vulkan Forward+, an RTX 3080, a 1600 × 900 window and six deathmatch bots. A spectator camera followed a bot. The server ran on its own thread. Frame profiling, vertical synchronisation and portal rendering were off. All six processes returned zero. The two controls used undecorated imports with the same Enhanced lighting setting. The first run for each case had a new profile. A repeat reused the corresponding profile. The maps report a baked decoration cache hit when a theme is active.
+The Linux client used Godot 4.6.3, Vulkan Forward+, an RTX 3080, a 1600 × 900 window and six deathmatch bots. A spectator camera followed a bot. The server ran on its own thread. Frame profiling, vertical synchronisation and portal rendering were off. All nine processes returned zero. The last three runs used the revised floor plants and a fresh export. Fuse regenerated an identical decoration fingerprint. On both maps the saved map file was byte-identical to its previous decorated version. The new generated meshes live in the separate cache. The two controls used undecorated imports with the same Enhanced lighting setting. The first run for each case had a new profile. A repeat reused the corresponding profile. The maps report a baked decoration cache hit when a theme is active.
 
 The table uses the same 28-second cutoff for each sample. The last column covers the longer interval beginning immediately after the client reached the spawned state, including first effects and asset streaming. It is possible for the worst early frame to be absent from the fixed interval. Bots choose different fights, so the times include differences in movement and visibility.
 
@@ -195,6 +214,9 @@ The table uses the same 28-second cutoff for each sample. The last column covers
 | Final Rage control | 22.525 | 3253 | 8.829 | 13.228 | 14.792 | 22.363 | 24.142 |
 | Final Rage Canopy Lab | 23.919 | 2380 | 13.534 | 16.379 | 20.187 | 45.097 | 45.097 |
 | Final Rage Canopy Lab repeat | 11.792 | 1922 | 13.323 | 15.570 | 16.883 | 23.372 | 27.577 |
+| Fuse Brassworks, last build | 21.158 | 2278 | 16.305 | 19.277 | 21.601 | 24.966 | 34.630 |
+| Final Rage Canopy Lab, last build | 25.370 | 3072 | 13.174 | 15.981 | 17.564 | 47.405 | 47.405 |
+| Final Rage Canopy Lab, last build repeat | 12.102 | 2433 | 13.632 | 16.106 | 17.794 | 25.099 | 27.111 |
 
 The decoration has a measurable cost. The fixed interval alone misses early spikes and these measurements cannot establish a locked 60 or 144 frames per second. The original brush, patch, material and entity records matched the control exports line for line after excluding source metadata and the decoration section. Fuse had 2,666 brushes, 494 patches and 73 entities. Final Rage had 16,985 brushes, 134 patches and 226 entities.
 
@@ -214,8 +236,8 @@ For a movement comparison, set `VA_ROUTE=script`, `VA_BOTS=6`, `VA_TICKS=1280`, 
 
 ### Regression checks
 
-The combined decoration, lighting, collision, bot and profiling selection passed 321 tests. With `VX_LIGHTING_PACKS=1`, four additional runs exercised saving, loading and resolving Enhanced lighting in gameplay on Fuse, Final Rage, Runningman and Catharsis. The performance smoke test also passed. These runs cover a subset of the repository tests.
+The combined decoration, lighting, collision, bot and profiling selection passed 323 tests. The default test selection skips the installed-pack theory. With `VX_LIGHTING_PACKS=1`, four additional runs exercised saving, loading and resolving Enhanced lighting in gameplay on Fuse, Final Rage, Runningman and Catharsis. The performance smoke test also passed. These runs cover a subset of the repository tests.
 
 A separate stock Fuse match completed on Vulkan with server threading disabled. A software OpenGL match with the server on its own thread timed out at 1600 × 900. At 544 × 306 it reached combat, recorded 22 playable frames and exited normally. The software renderer is useful for checking compatibility. Its frame times are unsuitable for comparison with hardware Vulkan.
 
-The six doorway studies and two main comparisons use direct renders from the Godot review scene. It has no weapon or interface. The release matches above exercise the game separately. Across 15 isolated review runs including OpenGL on Fuse and the largest audit case on Afterslime, the final draw drained with zero remaining child nodes. Cleanup took 46–114 ms.
+The six doorway views and two map galleries use direct renders from the Godot review scene, which hides the weapon and interface. The release matches above exercise the game separately. Across 18 isolated review runs including OpenGL on Fuse and the largest audit case on Afterslime, the final draw drained with zero remaining child nodes. Cleanup took 46–114 ms.

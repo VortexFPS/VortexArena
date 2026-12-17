@@ -25,6 +25,12 @@ public readonly record struct InProcessEvent(InProcessEventKind Kind, int PeerId
 /// (<see cref="Connect"/>). Peer ids count up from 2 (ENet hands out positive ids and the server is 1). All members
 /// take one lock, so a stray call from another thread is safe, though the capture path is single-threaded.</para>
 ///
+/// <para>The events follow ENet's shape on both ends: the server drains <see cref="InProcessEventKind.Connected"/> /
+/// <see cref="InProcessEventKind.Disconnected"/> with the client's id, the client drains them with
+/// <see cref="ServerPeerId"/> (ENet's client sees the server connect and go, as peer 1). Like ENet's connection status,
+/// a client counts as connected once its drain has handed out the Connected event, and is disconnected at once when
+/// dropped (a reject, a kick, the server closing).</para>
+///
 /// <para>Godot-free so the delivery contract is unit-tested; <c>game/net/NetTransport.cs</c> adapts it when
 /// <c>NetTransport.InProcessOnly</c> is set.</para>
 /// </summary>
@@ -102,6 +108,7 @@ public sealed class InProcessLink
             link._clients[id] = client;
             link._order.Add(id);
             link._serverInbox.Enqueue(new InProcessEvent(InProcessEventKind.Connected, id, 0, null));
+            client.Deliver(new InProcessEvent(InProcessEventKind.Connected, ServerPeerId, 0, null));
             return client;
         }
     }
@@ -165,7 +172,31 @@ public sealed class InProcessLink
             return;
         _order.Remove(peerId);
         c.MarkDisconnected();
+        c.Deliver(new InProcessEvent(InProcessEventKind.Disconnected, ServerPeerId, 0, null));
         _serverInbox.Enqueue(new InProcessEvent(InProcessEventKind.Disconnected, peerId, 0, null));
+    }
+
+    /// <summary>
+    /// [T65] Hand drained events to a transport's handlers, in order: the dispatch <c>NetTransport.Poll</c> runs for an
+    /// in-process end (kept here, Godot-free, so it is the tested one). A packet with no payload is not delivered.
+    /// </summary>
+    public static void Dispatch(IReadOnlyList<InProcessEvent> events, Action<int>? connected, Action<int>? disconnected,
+        Action<int, int, byte[]>? packet)
+    {
+        ArgumentNullException.ThrowIfNull(events);
+        for (int i = 0; i < events.Count; i++)
+        {
+            InProcessEvent e = events[i];
+            switch (e.Kind)
+            {
+                case InProcessEventKind.Connected: connected?.Invoke(e.PeerId); break;
+                case InProcessEventKind.Disconnected: disconnected?.Invoke(e.PeerId); break;
+                default:
+                    if (e.Payload is { Length: > 0 } data)
+                        packet?.Invoke(e.PeerId, e.Channel, data);
+                    break;
+            }
+        }
     }
 
     private void FromClient(int peerId, ReadOnlySpan<byte> payload, int channel)
@@ -180,7 +211,8 @@ public sealed class InProcessLink
     {
         private readonly InProcessLink _link;
         private readonly Queue<InProcessEvent> _inbox = new();
-        private bool _connected = true;
+        private bool _connected;     // set when a drain hands out the Connected event (ENet: status Connected)
+        private bool _dropped;       // set at once when the server drops this client or it leaves
 
         internal Client(InProcessLink link, int peerId)
         {
@@ -191,34 +223,53 @@ public sealed class InProcessLink
         /// <summary>This client's id on the server.</summary>
         public int PeerId { get; }
 
+        /// <summary>True from the drain that handed out the Connected event until this client is dropped.</summary>
         public bool IsConnected
         {
             get
             {
                 lock (_link._lock)
-                    return _connected;
+                    return _connected && !_dropped;
             }
         }
 
-        /// <summary>Send to the server. Ignored once disconnected. The payload is copied.</summary>
+        /// <summary>True once the server dropped this client or it left (at once, before any drain).</summary>
+        public bool IsDropped
+        {
+            get
+            {
+                lock (_link._lock)
+                    return _dropped;
+            }
+        }
+
+        /// <summary>Send to the server. Ignored once dropped. The payload is copied. (Unlike ENet, a send before the
+        /// connect event was drained is still delivered: the server's Connected event is already ahead of it in the
+        /// server's inbox, so the order the server sees is the same either way.)</summary>
         public void Send(ReadOnlySpan<byte> payload, int channel)
         {
             if (payload.IsEmpty)
                 return;
-            bool connected;
+            bool dropped;
             lock (_link._lock)
-                connected = _connected;
-            if (connected)
+                dropped = _dropped;
+            if (!dropped)
                 _link.FromClient(PeerId, payload, channel);
         }
 
-        /// <summary>Move every packet the server sent since the last drain into <paramref name="into"/>, in order.
-        /// Packets sent before a disconnect are still delivered.</summary>
+        /// <summary>Move every event queued for this client since the last drain into <paramref name="into"/>, in
+        /// order: the server's Connected first, then packets, then Disconnected if it was dropped. Packets sent before
+        /// a disconnect are still delivered.</summary>
         public void Drain(List<InProcessEvent> into)
         {
             lock (_link._lock)
                 while (_inbox.Count > 0)
-                    into.Add(_inbox.Dequeue());
+                {
+                    InProcessEvent e = _inbox.Dequeue();
+                    if (e.Kind == InProcessEventKind.Connected)
+                        _connected = true;
+                    into.Add(e);
+                }
         }
 
         /// <summary>Leave: the server sees <see cref="InProcessEventKind.Disconnected"/> on its next drain.</summary>
@@ -230,6 +281,6 @@ public sealed class InProcessLink
 
         internal void Deliver(InProcessEvent e) => _inbox.Enqueue(e); // under the link lock
 
-        internal void MarkDisconnected() => _connected = false;     // under the link lock
+        internal void MarkDisconnected() => _dropped = true;        // under the link lock
     }
 }

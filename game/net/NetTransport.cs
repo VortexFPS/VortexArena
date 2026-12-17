@@ -37,6 +37,8 @@ public abstract class NetTransport : IDisposable
     /// and over ENet the moment a packet reaches the viewer depends on sockets and ENet's wall-clock timers, which
     /// two renders of one clip do not share. In-process, delivery depends only on the order of the calls. A client
     /// can then reach only a server in this process.
+    /// <para>Process-global on purpose, and set only there: a render child is one replay host and its one viewer, and
+    /// nothing else in it may open a socket. Nothing turns it off again in that process.</para>
     /// </summary>
     public static bool InProcessOnly { get; set; }
 
@@ -57,7 +59,7 @@ public abstract class NetTransport : IDisposable
     public event Action<int, int, byte[]>? PacketReceived;
 
     /// <summary>True once the underlying ENet host is up.</summary>
-    public bool IsActive => _hub is not null || _pipe is { IsConnected: true }
+    public bool IsActive => _hub is not null || _pipe is { IsDropped: false }
                             || (Peer is not null && Peer.GetConnectionStatus() != MultiplayerPeer.ConnectionStatus.Disconnected);
 
     // =====================================================================================
@@ -236,8 +238,9 @@ public abstract class NetTransport : IDisposable
     public void Broadcast(ReadOnlySpan<byte> payload, bool reliable)
         => Send((int)MultiplayerPeer.TargetPeerBroadcast, payload, reliable);
 
-    /// <summary>[T65] <see cref="Poll"/> for the in-process ends: connect/disconnect then packets, in the order they
-    /// were queued, like the ENet path's ordering (connection events first, then the packet drain).</summary>
+    /// <summary>[T65] <see cref="Poll"/> for the in-process ends: every event in the order it was queued, through the
+    /// tested dispatch (<see cref="InProcessLink.Dispatch"/>). Both ends see connect and disconnect events like ENet's
+    /// (the client with the server's id, 1).</summary>
     private void PollInProcess()
     {
         _inProcessEvents.Clear();
@@ -245,19 +248,7 @@ public abstract class NetTransport : IDisposable
             _hub.Drain(_inProcessEvents);
         else
             _pipe!.Drain(_inProcessEvents);
-        for (int i = 0; i < _inProcessEvents.Count; i++)
-        {
-            InProcessEvent e = _inProcessEvents[i];
-            switch (e.Kind)
-            {
-                case InProcessEventKind.Connected: PeerConnected?.Invoke(e.PeerId); break;
-                case InProcessEventKind.Disconnected: PeerDisconnected?.Invoke(e.PeerId); break;
-                default:
-                    if (e.Payload is { Length: > 0 } data)
-                        PacketReceived?.Invoke(e.PeerId, e.Channel, data);
-                    break;
-            }
-        }
+        InProcessLink.Dispatch(_inProcessEvents, PeerConnected, PeerDisconnected, PacketReceived);
         _inProcessEvents.Clear();
     }
 
@@ -461,7 +452,8 @@ public abstract class NetTransport : IDisposable
                                    || (Peer is not null && Peer.GetConnectionStatus() == MultiplayerPeer.ConnectionStatus.Connected);
 
         /// <summary>True while still negotiating the ENet connection (status == Connecting).</summary>
-        public bool IsConnecting => _pipe is null && Peer is not null && Peer.GetConnectionStatus() == MultiplayerPeer.ConnectionStatus.Connecting;
+        public bool IsConnecting => _pipe is { IsConnected: false, IsDropped: false }
+                                   || (_pipe is null && Peer is not null && Peer.GetConnectionStatus() == MultiplayerPeer.ConnectionStatus.Connecting);
 
         /// <summary>
         /// The round-trip time to the server in milliseconds — ENet's own smoothed mean RTT estimate for the

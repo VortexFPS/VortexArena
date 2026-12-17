@@ -41,6 +41,11 @@ public class RelayTimelineBarTests
         public readonly List<string> Replies = new();
         public readonly List<RelayTimelinePacket> Packets = new();
         public double Now = 100.0;
+        /// <summary>One-way latency each way: a command reaches the relay, and a packet the client, this much later.
+        /// Zero delivers at once (the commands run inside the proxy's call).</summary>
+        public double Latency;
+        private readonly Queue<(double At, string Line)> _toRelay = new();
+        private readonly Queue<(double At, byte[] Data)> _toClient = new();
         private readonly DemoFrameEncoder _encoder;
         private readonly ReplayTriggerSchedule _triggers = new();
         private int _next;
@@ -54,7 +59,10 @@ public class RelayTimelineBarTests
             Proxy = new RelayTimelineProxy(line =>
             {
                 Sent.Add(line);
-                RunOnRelay(line);
+                if (Latency > 0)
+                    _toRelay.Enqueue((Now + Latency, line));
+                else
+                    RunOnRelay(line);
             }, () => Now);
         }
 
@@ -67,7 +75,11 @@ public class RelayTimelineBarTests
                 Replies.Add(Viewers.GoLive(Peer) ? "back to live" : "already live");
                 return;
             }
-            ReplayTimelineCommands.Run(argv, n => string.Join(' ', argv[n..]), Viewers.TimelineFor(Peer), _triggers, Replies.Add);
+            // As NetGame.RegisterReplayTimeCommands: the relay's reason goes to the seek line, anything left after.
+            ReplayTimelineCommands.Run(argv, n => string.Join(' ', argv[n..]), Viewers.TimelineFor(Peer), _triggers, Replies.Add,
+                () => Viewers.TakeRefusal(Peer) is { Length: > 0 } why ? why : null);
+            if (Viewers.TakeRefusal(Peer) is { Length: > 0 } rest)
+                Replies.Add(rest);
         }
 
         /// <summary>Feed and tick for <paramref name="seconds"/> of real time, one 72 Hz frame at a time, delivering
@@ -91,10 +103,19 @@ public class RelayTimelineBarTests
 
         public void Deliver()
         {
+            while (_toRelay.Count > 0 && _toRelay.Peek().At <= Now)
+                RunOnRelay(_toRelay.Dequeue().Line);
             Packets.Clear();
             Publisher.Collect(Peer, Now, Packets);
             foreach (RelayTimelinePacket p in Packets)
-                Proxy.ApplyPacket(p.Data);
+            {
+                if (Latency > 0)
+                    _toClient.Enqueue((Now + Latency, p.Data));
+                else
+                    Proxy.ApplyPacket(p.Data);
+            }
+            while (_toClient.Count > 0 && _toClient.Peek().At <= Now)
+                Proxy.ApplyPacket(_toClient.Dequeue().Data);
         }
 
         /// <summary>Add a marker at <paramref name="seconds"/> of stream time (the buffer shows it once the delay
@@ -496,6 +517,133 @@ public class RelayTimelineBarTests
         rig.Run(0.3);
         Assert.True(rig.Proxy.AtLiveEdge);
         Assert.Equal(rig.Proxy.LiveEdge, rig.Proxy.Time, 6);
+    }
+
+    /// <summary>The review's case: 60 fps, 30 ms each way, rewound two minutes, grabber dragged to the right end. The
+    /// slider's maximum is the previous frame's edge and its value is rounded to the step, so the target lands short
+    /// of the edge Seek reads now; it must still go live, not detach onto a DVR a few frames behind.</summary>
+    [Fact]
+    public void Dragging_To_The_Right_End_Goes_Live_Under_Latency_And_A_Frame_Old_Slider()
+    {
+        var rig = new Rig(delay: 0, dvrSeconds: 600) { Latency = 0.03 };
+        rig.Run(150.0);
+        RelayTimelineProxy p = rig.Proxy;
+        p.Seek(p.LiveEdge - 120.0);
+        rig.Run(1.0);
+        Assert.True(rig.Viewers.IsDetached(Rig.Peer));
+        Assert.False(p.AtLiveEdge);
+
+        (double lo, double hi) = ReplayBarLayout.ScrubRange(p); // set in last frame's _Process
+        rig.Now += 1.0 / 60;                                     // the drag event arrives a frame later
+        double value = hi - 0.005;                               // the slider's step rounding
+        Assert.True(value >= lo);
+
+        // The bar's own snap (its right end is "live now") and the proxy's (a quarter second) each go live alone.
+        Assert.True(ReplayBarLayout.ScrubTarget(p, value, hi, 0.01) >= p.LiveEdge);
+        rig.Sent.Clear();
+        Assert.True(p.Seek(value));
+        Assert.Equal(new[] { "demo_live" }, rig.Sent);
+        Assert.True(p.AtLiveEdge); // the readout says LIVE at once
+
+        rig.Run(0.5);
+        Assert.False(rig.Viewers.IsDetached(Rig.Peer));
+        Assert.Equal(0, rig.Viewers.DetachedCount); // no DVR slot taken
+        Assert.True(p.AtLiveEdge);
+        Assert.False(p.LastState.Detached);
+        Assert.Equal(p.LiveEdge, p.Time, 6);
+        Assert.Equal("LIVE", ReplayBarLayout.TimeText(p));
+    }
+
+    /// <summary>After a go-live scrub the bar shows the live edge moving on, never the instant the drag estimated, and
+    /// the relay's first live state settles it even though that state's edge has moved on by the latency.</summary>
+    [Fact]
+    public void After_A_Go_Live_Scrub_The_Bar_Follows_The_Live_Edge_At_Once()
+    {
+        var rig = new Rig(delay: 0) { Latency = 0.04 };
+        rig.Run(30.0);
+        RelayTimelineProxy p = rig.Proxy;
+        p.Seek(p.LiveEdge - 10.0);
+        rig.Run(1.0);
+        Assert.False(p.AtLiveEdge);
+
+        p.Seek(p.LiveEdge);
+        double shown = p.Time;
+        rig.Now += 0.1; // no answer yet
+        Assert.Equal(shown + 0.1, p.Time, 3);
+        Assert.Equal(p.LiveEdge, p.Time, 6);
+
+        // A state that says live, with an edge well past the drag's estimate, clears the go-live at once.
+        RelayTimelineState s = p.LastState;
+        Assert.True(p.ApplyState((ushort)(ushort.MaxValue / 4), s with { Detached = false, Playhead = s.LiveEdge + 0.5, LiveEdge = s.LiveEdge + 0.5 }));
+        Assert.Equal(p.LiveEdge, p.Time, 6);
+        rig.Now += 2 * RelayTimelineProxy.PendingSeekHoldSeconds;
+        Assert.True(p.AtLiveEdge);
+    }
+
+    [Fact]
+    public void The_Bar_s_Right_End_Asks_For_The_Live_Edge_Only_On_A_Live_Window()
+    {
+        var w = new FakeWindow(time: 600, earliest: 60, live: 660.02);
+        Assert.Equal(660.02, ReplayBarLayout.ScrubTarget(w, 659.995, 660.0, 0.01), 6); // the right end: live now
+        Assert.Equal(650.0, ReplayBarLayout.ScrubTarget(w, 650.0, 660.0, 0.01), 6);   // anywhere else as is
+        var file = new FakeTimeline { Time = 5, Duration = 100 };
+        Assert.Equal(99.995, ReplayBarLayout.ScrubTarget(file, 99.995, 100.0, 0.01), 6); // a file replay: unchanged
+    }
+
+    /// <summary>A relay that stops sending (the operator set <c>sv_relay_timeline_rate 0</c>, the stream went away) hides
+    /// the bar after <see cref="RelayTimelineProxy.StaleAfterSeconds"/> instead of freezing it on its last state; the
+    /// next state shows it again.</summary>
+    [Fact]
+    public void A_Relay_That_Stops_Sending_Hides_The_Bar_And_The_Next_State_Shows_It()
+    {
+        var rig = new Rig(delay: 0);
+        rig.Run(20.0);
+        Assert.True(rig.Proxy.WindowKnown);
+        rig.Publisher.SetRate(0);
+        rig.Run(RelayTimelineProxy.StaleAfterSeconds - 0.5);
+        Assert.True(rig.Proxy.WindowKnown); // a lost state or two does not flicker it
+        rig.Run(1.0);
+        Assert.False(rig.Proxy.WindowKnown);
+        rig.Publisher.SetRate(4);
+        rig.Run(0.1);
+        Assert.True(rig.Proxy.WindowKnown);
+
+        // At the slowest rate the relay allows (1 Hz), the bar stays up.
+        rig.Publisher.SetRate(0.01);
+        Assert.Equal(1.0, rig.Publisher.StateIntervalSeconds, 6);
+        for (int i = 0; i < 20; i++)
+        {
+            rig.Run(0.25);
+            Assert.True(rig.Proxy.WindowKnown);
+        }
+    }
+
+    [Fact]
+    public void A_Refused_Demo_Seek_With_A_Relay_Reason_Prints_Only_That_Reason()
+    {
+        var rig = new Rig(delay: 0);
+        rig.Viewers.MaxDvrViewers = 0;
+        rig.Run(30.0);
+        rig.Replies.Clear();
+        rig.Proxy.Seek(rig.Proxy.LiveEdge - 5.0); // the scrub, or PgDn's demo_seek -5: the same line on the relay
+        Assert.Equal("this relay's DVR is full (0 viewers); you stay live", rig.Replies[0]);
+        Assert.DoesNotContain(rig.Replies, r => r.Contains("the relay holds"));
+        Assert.Single(rig.Replies, r => r.Contains("DVR is full")); // not echoed a second time after the seek line
+
+        // Through the capture guard (the host's real path) the reason is taken the same way.
+        var replies = new List<string>();
+        string[] argv = { "demo_seek", "-5" };
+        VortexArena.Net.Capture.CapturePlayheadGuard.RunTimelineCommand(false, "demo_seek", argv, n => string.Join(' ', argv[n..]),
+            rig.Timeline, null, hostConsole: false, new ReplayTriggerSchedule(), replies.Add,
+            () => rig.Viewers.TakeRefusal(Rig.Peer) is { Length: > 0 } why ? why : null);
+        Assert.Equal("this relay's DVR is full (0 viewers); you stay live", replies[0]);
+        Assert.DoesNotContain(replies, r => r.Contains("the relay holds"));
+
+        // No reason from the relay: the bounds line, as before.
+        var w = new FakeWindow(time: 600, earliest: 60, live: 660);
+        replies.Clear();
+        ReplayTimelineCommands.Run(new[] { "demo_seek", "0:30" }, _ => "", w, new ReplayTriggerSchedule(), replies.Add, () => null);
+        Assert.StartsWith("demo_seek: cannot move to 0:30.0; the relay holds", replies[0]);
     }
 
     [Fact]

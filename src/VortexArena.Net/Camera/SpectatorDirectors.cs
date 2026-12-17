@@ -70,6 +70,7 @@ public sealed class FreeFlyDirector : ICameraDirector
     public string Name => DirectorName;
     public bool IsTimePure => false;
     public bool WantsCut => false;
+    public bool IsFirstPerson => false;
 
     public void Enter(in CameraContext ctx, ViewPose? from)
     {
@@ -154,6 +155,9 @@ public sealed class FollowDirector : ICameraDirector
     public string Name => DirectorName;
     public bool IsTimePure => false;
     public bool WantsCut => _wantsCut;
+
+    /// <summary>A chase camera: it looks at the target from behind, never through its eye.</summary>
+    public bool IsFirstPerson => false;
 
     /// <summary>True while the followed id has no sample (held at its last known spot, waiting for it to return).</summary>
     public bool TargetLost { get; private set; }

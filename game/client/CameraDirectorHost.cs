@@ -90,6 +90,11 @@ public sealed partial class CameraDirectorHost : Node
     /// <summary>Raised when <see cref="DrivingCamera"/> flips (the live seam re-shows the spectatee's body).</summary>
     public event Action<bool>? DrivingChanged;
 
+    /// <summary>True when the last frame's director pose sits at the followed entity's own eye
+    /// (<see cref="CameraDirectorCore.PresentingFirstPerson"/>, and the host is driving). NetGame keeps the
+    /// first-person eye attachments (viewmodel, reticle, hidden body) on while this holds.</summary>
+    public bool PresentingFirstPerson => DrivingCamera && Core.PresentingFirstPerson;
+
     /// <summary>Unknown names already reported, so a typo in the cvar warns once instead of every frame.</summary>
     private string? _warnedUnknown;
 

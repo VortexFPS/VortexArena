@@ -209,6 +209,7 @@ internal sealed class FakeDirector : ICameraDirector
     public string Name { get; }
     public bool IsTimePure => true;
     public bool WantsCut { get; set; }
+    public bool IsFirstPerson { get; set; }
     public ViewPose? Next;
     public ViewPose? EnteredFrom;
     public int Enters, Exits, Evaluations;
@@ -575,6 +576,56 @@ public class CameraDirectorCoreTests
         public bool TrySampleInterpolated(int id, float time, out Vector3 origin, out Vector3 angles)
         { origin = angles = default; return false; }
         public bool TryGetViewAngles(int id, float time, out Vector3 viewAngles) { viewAngles = default; return false; }
+    }
+
+    [Fact]
+    public void PresentingFirstPerson_Follows_The_Director_Declaration_Not_An_Assumption()
+    {
+        var core = new CameraDirectorCore();
+        var chase = new FakeDirector("chase") { Next = At(1f) };
+        var eye = new FakeDirector("eye") { Next = At(2f), IsFirstPerson = true };
+        core.Register(chase);
+        core.Register(eye);
+        Assert.False(core.PresentingFirstPerson); // idle
+
+        core.Activate("eye", CameraTransition.Cut, Ctx());
+        core.Update(Ctx());
+        Assert.True(core.PresentingFirstPerson);
+
+        eye.Next = null; // no opinion: the held pose is not known to be at the eye
+        core.Update(Ctx());
+        Assert.False(core.PresentingFirstPerson);
+
+        eye.Next = At(2f);
+        core.Activate("chase", CameraTransition.Cut, Ctx());
+        core.Update(Ctx());
+        Assert.False(core.PresentingFirstPerson); // a third-person director says so
+
+        core.Activate("eye", CameraTransition.Blend(1f), Ctx());
+        core.Update(Ctx(dt: 0.25f));
+        Assert.True(core.Blending);
+        Assert.False(core.PresentingFirstPerson); // mid-blend the camera is between the two: still detached
+        core.Update(Ctx(dt: 1f));
+        Assert.False(core.Blending);
+        Assert.True(core.PresentingFirstPerson);
+    }
+
+    [Theory]
+    // driving, director first person, game chase → detached
+    [InlineData(false, false, false, false)] // game first person
+    [InlineData(false, false, true, true)]   // game chase / death cam
+    [InlineData(true, false, false, true)]   // third-person director, stale game flag says first person
+    [InlineData(true, true, true, false)]    // first-person director wins over a stale game chase flag
+    [InlineData(true, true, false, false)]
+    [InlineData(false, true, false, false)]  // not driving: a first-person flag from a director is irrelevant
+    public void DetachedFromEye_Lets_A_Driving_Director_Decide(bool driving, bool fp, bool gameChase, bool detached)
+        => Assert.Equal(detached, CameraDirectorCore.DetachedFromEye(driving, fp, gameChase));
+
+    [Fact]
+    public void Spectator_Directors_Declare_Third_Person()
+    {
+        Assert.False(new FreeFlyDirector().IsFirstPerson);
+        Assert.False(new FollowDirector().IsFirstPerson);
     }
 
     [Fact]

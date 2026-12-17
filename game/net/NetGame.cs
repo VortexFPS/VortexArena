@@ -5571,6 +5571,10 @@ public sealed partial class NetGame : Node3D
             using (VortexArena.Game.Client.FrameProfiler.Scope("ng.camera"))
                 UpdateCamera(dt);
         }
+        else if (LiveDirectorDrivesCamera)
+        {
+            SyncLiveDirectorViewedBody(); // [T77] UpdateCamera is skipped: the director's IsFirstPerson decides
+        }
 
         UpdateLocalDebugLabels(_renderClock, slowmo > 0f);
 

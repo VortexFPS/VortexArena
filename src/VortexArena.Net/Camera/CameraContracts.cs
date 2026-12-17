@@ -216,6 +216,16 @@ public interface ICameraDirector
     /// shot, a re-acquired target, a teleport). The host drops any blend in progress and raises its Cut event,
     /// which the replay core uses to clear transient effects.</summary>
     bool WantsCut { get; }
+
+    /// <summary>
+    /// True when the poses this director produces sit AT the followed entity's own eye (a first-person follow, a
+    /// demo's recorded view), so everything that belongs to that eye — the weapon viewmodel, the zoom reticle, the
+    /// hook rope's gun origin — stays attached and the subject's own body stays hidden. False for every camera
+    /// that looks at the scene from elsewhere (free fly, chase, action camera, camera paths). Declared explicitly
+    /// by each director rather than assumed: the live seam keys <c>NetGame.CameraDetachedFromEye</c> on it
+    /// (<see cref="CameraDirectorCore.DetachedFromEye"/>).
+    /// </summary>
+    bool IsFirstPerson { get; }
 }
 
 /// <summary>[T77] A sampler with no entities — what a host uses before a client exists, and a test default.</summary>

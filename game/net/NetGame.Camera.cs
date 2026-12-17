@@ -33,13 +33,30 @@ public sealed partial class NetGame : Node3D
 
     /// <summary>
     /// [T77] True when the game camera is NOT at the viewed player's own eye: FirstPersonView's chase (death cam,
-    /// event chase, chase_active) or a live camera director. Everything that belongs to the first-person eye — the
-    /// weapon viewmodel (a child of the camera), the porto preview, the zoom reticle, the hook rope's gun origin,
-    /// shownames' chase handling — keys on this instead of FirstPersonView.ChaseActive, which a director-driven
-    /// frame never updates (UpdateCamera is skipped), so following a player first-person and switching to a
-    /// director would otherwise leave the spectatee's gun floating in front of a chase camera.
+    /// event chase, chase_active) or a live camera director that is not first person. Everything that belongs to
+    /// the first-person eye — the weapon viewmodel (a child of the camera), the porto preview, the zoom reticle,
+    /// the hook rope's gun origin, shownames' chase handling — keys on this instead of FirstPersonView.ChaseActive,
+    /// which a director-driven frame never updates (UpdateCamera is skipped), so following a player first-person
+    /// and switching to a director would otherwise leave the spectatee's gun floating in front of a chase camera.
+    /// While a director drives, ITS declaration decides (<see cref="ICameraDirector.IsFirstPerson"/>, via
+    /// <see cref="CameraDirectorCore.DetachedFromEye"/>) — no director is assumed to be third person.
     /// </summary>
-    private bool CameraDetachedFromEye => _view.ChaseActive || LiveDirectorDrivesCamera;
+    private bool CameraDetachedFromEye => CameraDirectorCore.DetachedFromEye(
+        LiveDirectorDrivesCamera, _cameraHost?.PresentingFirstPerson == true, _view.ChaseActive);
+
+    /// <summary>
+    /// [T77] The body half of <see cref="CameraDetachedFromEye"/> for a director frame (UpdateCamera, which normally
+    /// decides it, is skipped): a first-person director sits inside the followed player, so that body is hidden
+    /// exactly like FirstPersonView's own first-person follow; any other director looks AT the spectatee and
+    /// shows it. Called every frame the live director drives, so a switch between a first-person and a chase
+    /// director while driving is picked up too (DrivingChanged only fires on the driving edge).
+    /// </summary>
+    private void SyncLiveDirectorViewedBody()
+    {
+        if (_cameraHost is not { } host)
+            return;
+        _render?.SetViewedFirstPerson(host.PresentingFirstPerson ? host.Core.FollowedId : 0);
+    }
 
     /// <summary>
     /// [T77] Build the camera-director host and its directors. In a demo replay also build the SpectatorCamera

@@ -63,6 +63,24 @@ public sealed class CameraDirectorCore
     /// interpolation resets here (a cut must not drag motion blur or a decal trail across the screen).</summary>
     public event Action? Cut;
 
+    /// <summary>
+    /// True when the last <see cref="Update"/> presented a pose that sits at the followed entity's eye: the active
+    /// director is first person (<see cref="ICameraDirector.IsFirstPerson"/>), produced this frame's pose, and no
+    /// blend is mixing in a pose from somewhere else. During a blend from a chase into a first-person director
+    /// the camera is still between the two, so the eye stays detached until the blend lands.
+    /// </summary>
+    public bool PresentingFirstPerson => _active is { IsFirstPerson: true } && LastProduced && !Blending;
+
+    /// <summary>
+    /// Whether the game camera is away from the viewed player's own eye this frame (the live seam's
+    /// <c>NetGame.CameraDetachedFromEye</c>). While a director drives, its declaration decides
+    /// (<paramref name="directorFirstPerson"/> = <see cref="PresentingFirstPerson"/>) and the game's own chase flag
+    /// is ignored — it is stale, because the game's camera update is skipped on director frames. Otherwise the
+    /// game's chase state (death cam, event chase, chase_active) decides, as before.
+    /// </summary>
+    public static bool DetachedFromEye(bool directorDriving, bool directorFirstPerson, bool gameChaseActive)
+        => directorDriving ? !directorFirstPerson : gameChaseActive;
+
     private bool _pendingCut;
 
     /// <summary>True when the active director returned a pose in the last <see cref="Update"/> (false = it had no

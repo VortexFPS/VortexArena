@@ -30,6 +30,8 @@ Decisions (2026-12-16):
 | Legacy `.dem` | Rewind = **restart + headless fast-forward** (later: a post-signon checkpoint). Camera paths / action cam **override the CSQC view at the renderer** (HUD/viewmodel hidden). Amend `demo-replay-and-spectator.md` §1's non-goal: no `.dem` *format* compatibility, but playback features apply. |
 | Path API | **All of:** console commands + aliases (`campath_*`, `demo_at <t> <cmd>`, `demo_seek/speed/step`), JSON `.xgcs` files, CLI batch flags (`--capture-script/-range/-bookmark`), **and a WASM mod API** (`IModHost` camera members — reviewed like a new network message, per CLAUDE.md). |
 | Video export | **In scope this round** (T65), in parallel with camera paths. |
+| Mod camera API (2026-12-17) | **Approved, plus demo time control**: the four members proposed in `demo-replay-and-spectator.md` §8 (camera state read, request director, set pose, release), behind a `camera` capability, presentation-only, never over a playing client's eye. **Plus** mods may drive `demo_seek/speed/pause/step/demo_at` in a **local replay only**, never on a relay or shared timeline. |
+| Capture scope (2026-12-17) | **Demos only.** No live-play capture. |
 | Action cam | **Everywhere**: replay, relay viewers, **and live spectating** on normal servers. |
 
 New TODO ids: T76 replay-core, T77 camera-core, T78 format v3, T79 action cam, T80 relay, T81 legacy timeline.

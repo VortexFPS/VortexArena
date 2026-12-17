@@ -738,7 +738,7 @@ runner, the job file, the trim, the transcode and the watchdogs are unchanged; w
   input cut, `camera_director`/`camera_follow`/`demo_restart`/`campath_*` refused by
   `CapturePlayheadGuard`). `auto` = the recording's own view; `follow:<name|n>` resolves on the scoreboard at the
   clip's start; `director:<name>` and a script watch the lowest-numbered player; a script loads through
-  `campath_load` and fails the job if it has no shots. On the seek's step `LegacyCameraOverride.BeginCapture`
+  `campath_load` and fails the job if it has no shots. On the seek's step (the clip's, also the rehearsal's) `LegacyCameraOverride.BeginCapture`
   deactivates whatever director ran and forgets the action cameras' rooms and trajectories: the pinned camera takes
   over with a **cut** (not the 0.3 s switch blend, which a short pre-roll would let into the clip), and the action
   camera's per-evaluation flood budget starts from the same empty room cache in every render.
@@ -763,7 +763,13 @@ runner, the job file, the trim, the transcode and the watchdogs are unchanged; w
 - **With the hardening (§11.7)** (merge of T65 hardening and T75, 2026-12-17): a `.dem` render child rehearses like
   every other (`CaptureRenderJob.Rehearse` is always true; `LegacyCaptureRehearsalTests` drives the plan with the
   rehearsal over a bundled recording and finds the clip's first frame independent of the rehearsal and of the frames
-  before it, because every seek restarts the recording). At its seek, after reseeding the visual streams, it restarts
+  before it, because every seek restarts the recording). The rehearsal plays the clip through, so it can end in the
+  next level of a recording that changes level inside the window; when it ends the recording is **positioned again**
+  on the clip's start (`LegacyCaptureDrive.AfterStep`, merge review fix), so the clip's level loads there, the plan's
+  warm-up waits for it to settle, and the real seek's restart keeps it (without this the seek loaded the clip's
+  level inside the seek and the clip began on unbuilt models). The camera is set up at the first seek, the
+  rehearsal's, and **started cold again at the clip's own seek** (`LegacyCaptureDrive.CameraStep`): the action
+  cameras' rooms flooded during the rehearsal and the warm-up after it do not reach the clip. At its seek, after reseeding the visual streams, it restarts
   the watched particle nodes and sweeps the scene shaders onto the capture clock as the native replay's discontinuity
   does (`DeterministicParticles.ResetAtDiscontinuity`, `DeterministicShaders.SweepAtDiscontinuity`; the audit's
   `Every_Capture_Seek_Restarts_The_Particles_And_Sweeps_The_Shaders` holds both drives to it). The particle hook,

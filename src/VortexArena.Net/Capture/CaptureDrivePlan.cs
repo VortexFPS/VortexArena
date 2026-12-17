@@ -206,6 +206,11 @@ public sealed class CaptureDrivePlan
     /// <summary>[T65] True on the step that started the rehearsal with its own seek.</summary>
     public bool RehearsalStartedThisStep { get; private set; }
 
+    /// <summary>[T65 x T75] True on the step the rehearsal ended on (back to <see cref="CapturePhase.Warmup"/>): a host
+    /// whose rehearsal can leave the replay somewhere the clip does not start (a <c>.dem</c> that changes level inside
+    /// the window) puts it back on the clip's start here, before the warm-up waits for the assets again.</summary>
+    public bool RehearsalEndedThisStep { get; private set; }
+
     /// <summary>
     /// [T65] Seconds for the surface shaders' clock under capture (Godot's <c>TIME</c> and DarkPlaces' <c>dp_time</c>
     /// are replaced by it, see CaptureShaderTime): drive frames / fps before the seek, frames since the seek / fps
@@ -238,6 +243,7 @@ public sealed class CaptureDrivePlan
         WindowIndex = -1;
         SeekedThisStep = false;
         RehearsalStartedThisStep = false;
+        RehearsalEndedThisStep = false;
         QuitThisStep = false;
 
         switch (Phase)
@@ -298,6 +304,7 @@ public sealed class CaptureDrivePlan
                 {
                     Hold(timeline);
                     Rehearsed = true;
+                    RehearsalEndedThisStep = true;
                     Phase = CapturePhase.Warmup; // the warm-up count is already met: wait for the pin and the assets
                     break;
                 }

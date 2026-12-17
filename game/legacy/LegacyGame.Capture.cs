@@ -17,10 +17,14 @@
 //   * The seek always restarts the recording (LegacyCaptureTimeline.Seek): what the client program holds at the clip's
 //     start is the recording's alone. The visual streams and Godot's global generator are seeded there too, from the
 //     recording and the job.
-//   * The camera is fixed for the whole capture: the recording's own view until the seek (the viewer's
+//   * The camera is fixed for the whole capture: the recording's own view until the first seek (the viewer's
 //     cl_camera_director never runs), then the pinned director, taken over with a cut and with cold action cameras
-//     (LegacyCameraOverride.BeginCapture). Input is cut off, and the playback commands that would move the playhead
-//     are refused (CapturePlayheadGuard).
+//     (LegacyCameraOverride.BeginCapture). Every capture rehearses, so the first seek is the rehearsal's: the camera
+//     is started cold again on the clip's own seek (LegacyCaptureDrive.CameraStep). Input is cut off, and the
+//     playback commands that would move the playhead are refused (CapturePlayheadGuard).
+//   * After the rehearsal the recording is positioned on the clip's start again (LegacyCaptureDrive.AfterStep): a
+//     rehearsal that played on into the next level would otherwise leave that level shown at the seek, and the
+//     seek's restart would build the clip's level on the clip's first frames.
 using System;
 using System.Collections.Generic;
 using Godot;
@@ -39,6 +43,7 @@ public sealed partial class LegacyGame
     private LegacyCaptureTimeline? _captureTimeline;
     private string? _captureDirectorPin;
     private bool _captureViewApplied;
+    private LegacyCaptureViewPlan? _captureViewPlan;
 
     /// <summary>[T75] The frame clock of a render child: one movie frame per process frame, from 1 s.</summary>
     private static double CaptureNow
@@ -83,20 +88,23 @@ public sealed partial class LegacyGame
                 + $"clip {_capturePlan.WindowFrames} frames at {job.Fps} fps, camera {job.View}");
         }
         if (_capturePlan.Phase is CapturePhase.Done or CapturePhase.Failed) return;
-        bool ready = _inGame && _presentation is { Loading: false } presentation && _session is { DemoPlaying: true };
-        if (ready && !_captureTimeline!.Positioned && !_captureTimeline.Engaged && _capturePlan.Phase == CapturePhase.WaitingForReplay)
-        {
-            // [T65] The first level is up: put the recording on the clip's level and hold it there, so the warm-up and
-            // the asset wait below are spent on THAT level's models (a recording that changes level would otherwise
-            // reach it only inside the seek). Not ready on this step: the level it lands in may be loading.
-            if (_captureTimeline.Position(_capturePlan.SeekTarget))
-                Log($"capture: positioned on {_capturePlan.SeekTarget:0.###} s to load the clip's level before the seek");
-            ready = false;
-        }
+        bool ready = _inGame && _presentation is { Loading: false } && _session is { DemoPlaying: true };
+        // [T65] The first level is up: put the recording on the clip's level and hold it there, so the warm-up and the
+        // asset wait below are spent on THAT level's models (a recording that changes level would otherwise reach it
+        // only inside the seek). Not ready on this step: the level it lands in may be loading.
+        bool wasPositioned = _captureTimeline!.Positioned;
+        ready = LegacyCaptureDrive.BeforeStep(_capturePlan, _captureTimeline, ready);
+        if (!wasPositioned && _captureTimeline.Positioned)
+            Log($"capture: positioned on {_capturePlan.SeekTarget:0.###} s to load the clip's level before the seek");
         bool settled = _presentation is { SceneSettled: true };
         _capturePlan.Step(_captureTimeline!, ready, settled);
         if (_capturePlan.RehearsalStartedThisStep) // [T65 hardening] every capture rehearses, a .dem's too
             Log("capture: rehearsing the clip (uncaptured) so everything it loads is ready before its first frame");
+        // [T65 x T75] The rehearsal played the clip through, into the next level if the clip crosses one: back on the
+        // clip's start, so its level is the one loaded again and settled before the seek (the plan's warm-up waits for
+        // SceneSettled), and the seek's restart keeps it instead of building it on the clip's first frames.
+        if (LegacyCaptureDrive.AfterStep(_capturePlan, _captureTimeline))
+            Log($"capture: rehearsed; positioned on {_capturePlan.SeekTarget:0.###} s again for the seek");
         if (_capturePlan.SeekedThisStep)
         {
             // The visual streams (the shared EffectSystem and particle backend draw from them) and Godot's generator,
@@ -115,12 +123,19 @@ public sealed partial class LegacyGame
             if (_capturePlan.AssetsUnsettledAtSeek)
                 GD.PrintErr($"[capture] the scene was still loading after {CaptureDrivePlan.MaxAssetWaitSeconds}s of warm-up; seeking anyway");
         }
-        // The camera is set once, on the recording as it is at the clip's start (its scoreboard names the players).
-        if (_captureTimeline!.Engaged && !_captureViewApplied)
+        // The camera is set up once, on the recording as it is at the first seek (its scoreboard names the players), so the
+        // rehearsal looks through it; and started cold again on the clip's seek, so nothing the action cameras did in
+        // the rehearsal or the machine-dependent warm-up after it reaches the clip.
+        switch (LegacyCaptureDrive.CameraStep(_capturePlan, _captureTimeline, _captureViewApplied))
         {
-            _captureViewApplied = true;
-            if (!ApplyLegacyCaptureView(job.View, out string? error))
-                _capturePlan.Fail(error ?? "the capture camera could not be set up");
+            case LegacyCaptureCameraStep.Apply:
+                _captureViewApplied = true;
+                if (!ApplyLegacyCaptureView(job.View, out string? error))
+                    _capturePlan.Fail(error ?? "the capture camera could not be set up");
+                break;
+            case LegacyCaptureCameraStep.ColdStart:
+                StartLegacyCaptureCameraCold();
+                break;
         }
         VideoCaptureHook.AfterStep(_capturePlan, GetTree());
     }
@@ -156,12 +171,21 @@ public sealed partial class LegacyGame
                 return false;
             }
         }
-        if (plan.FollowId != 0) camera.Core.FollowedId = plan.FollowId;
-        if (plan.FreeFlyPose is { } pose) camera.PlaceFreeFly(pose);
         _captureDirectorPin = plan.Director;
-        camera.BeginCapture(); // [T65] a cut to the pinned camera, and action cameras that start cold (LegacyCameraOverride)
+        _captureViewPlan = plan;
+        StartLegacyCaptureCameraCold();
         Log($"capture: camera {view} -> {(plan.Director.Length == 0 ? "the recording's own view" : $"director '{plan.Director}'")}"
             + (plan.FollowId != 0 ? $", following entity {plan.FollowId}" : ""));
         return true;
+    }
+
+    /// <summary>[T65] A cut to the pinned camera, from its start pose, with action cameras that start cold
+    /// (LegacyCameraOverride.BeginCapture): on the step the view is set up, and again on the clip's seek.</summary>
+    private void StartLegacyCaptureCameraCold()
+    {
+        if (_demoCamera is not { } camera || _captureViewPlan is not { } plan) return;
+        if (plan.FollowId != 0) camera.Core.FollowedId = plan.FollowId;
+        if (plan.FreeFlyPose is { } pose) camera.PlaceFreeFly(pose);
+        camera.BeginCapture();
     }
 }

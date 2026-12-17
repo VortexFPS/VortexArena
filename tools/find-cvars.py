@@ -65,6 +65,9 @@ CVAR_PREFIXES = [
     "crosshair_", "hud_panel_", "hud_", "cl_", "sv_", "g_", "r_", "snd_",
     "vid_", "menu_", "con_", "net_", "bot_", "sys_", "music_", "prvm_",
     "gl_", "scr_", "in_", "joy_", "m_",
+    # [T65] video capture (planning/specs/video-capture.md §5): registered from a name table, so only the prefix
+    # finds them.
+    "capturevideo_",
 ]
 
 # Leading-underscore (private/internal) cvar prefixes we trust. A bare leading

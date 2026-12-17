@@ -6,7 +6,10 @@ Companion to [`demo-replay-and-spectator.md`](demo-replay-and-spectator.md). Ref
 [ADR-0011](../decisions/ADR-0011-protocol-ecosystem-boundary.md) (own ecosystem — we are not bound to DP's
 `.ogv` pipeline).
 
-> **Status:** ☐ not started — design approved (2026-06-10), implementation phased below.
+> **Status:** ◐ V0, V1, V2b implemented (T65, 2026-12-16) — CLI capture, batch capture, console clip dumps, AVI trim,
+> optional ffmpeg transcode, fixed-step drive. **Not yet run on a real engine** (written where no game client may
+> start): see §11.6 for the manual checklist. V2 (the menu dialog) and V3 (live capture) are not done. What was
+> built and where it deviates from the sections below: **§11**.
 
 ---
 
@@ -260,3 +263,109 @@ V0/V1 can be prototyped against the live `--host` session in the meantime.
   formally accepted.
 
 [`MovieWriter`]: https://docs.godotengine.org/en/stable/classes/class_moviewriter.html
+
+---
+
+## 11. Implementation (T65, 2026-12-16)
+
+The sections above are the design; this is what landed, and where it differs. Code: `src/VortexArena.Net/Capture/`
+(all logic, Godot-free, tested in `tests/VortexArena.Tests/VideoCaptureTests.cs` and `VideoCaptureFileTests.cs`),
+`game/VideoCaptureHook.cs` (render child), `game/CaptureRunner.cs` (runner), `game/net/NetGame.Capture.cs` (replay
+drive, camera, console), flag parsing in `Main.cs`. User docs: `docs/RUNNING.md` "Video capture".
+
+### 11.1 Processes: runner and render child (amends §3a, replaces §3c)
+
+There is no `Engine.SetWriteMoviePath` in Godot 4.6 (only the getter); Movie Maker is switched on by
+`--write-movie` at launch and nothing else. So **every clip is rendered by a fresh process**, and the process the
+user starts is a **runner**:
+
+- `--capture <out>` / `--capture-batch <jobs.json>` → `Main` adds only `CaptureRunner` (no Shell, no menu). It runs
+  `CaptureBatchRunner` on a worker thread: per job, resolve the window (range, bookmark, or whole demo) against
+  the demo header, write a `CaptureRenderJob` JSON, start the game as a render child with `--playdemo <demo>
+  --write-movie <out>.capture-raw.avi --fixed-fps N [--resolution WxH] --capture-job <job>`, wait, read the
+  child's `CaptureRenderResult`, trim, transcode. Jobs run one at a time. Exit 0 / 1 (some failed) / 2 (arguments).
+- `--capture-job` → `Main` attaches `VideoCaptureHook` and boots the replay as usual. The child refuses to run
+  without Movie Maker (`Engine.GetWriteMoviePath()` empty), runs with `VORTEX_AUDIO_NOIDLEMUTE=1` (an unfocused
+  capture window would otherwise record silence through `snd_mutewhenidle`), does not save `config.cfg` on exit
+  (it may finish while the game that asked for it is still running), and hides the replay control bar.
+- The child inherits only an allow-list of the parent's arguments (`--data`, `--main-pack`, `--cvar`, `+commands`,
+  renderer choice): never `--headless` (renders blank), `--port`, `--quit-after-seconds`, `--screenshot`.
+- **Console clip dumps (§3c replacement).** In a running replay the `capture` command set (`clip`, `here`,
+  `bookmark`, `demo`, `list`, `remove`, `clear`, `run`, `status`; `CaptureQueue`) queues clips of the watched demo;
+  `capture run` writes `<user>/capture/jobs-<time>.json` and starts a **headless runner** on it. The game keeps
+  running. Runtime-enabled capture of live play is not possible on this engine version and is not offered.
+- **Flag names.** `--capture` is the primary name, `--capture-video` (this spec's name) an alias.
+  `--capture-range` takes `a-b`, `a,b` or `a..b`, each side seconds or `m:ss` (the replay console's parser).
+  Extra flags: `--capture-quality`, `--capture-ffmpeg`, `--capture-keep-avi`, `--capture-hashes`,
+  `--capture-warmup`, `--capture-preroll`, `--capture-script` (T75 seam, §11.4).
+
+### 11.2 Trimming the movie (new)
+
+Launch-time Movie Maker records from the first drawn frame: loading curtain, warm-up and pre-roll land in the
+file before the clip. `AviClip` cuts the clip out by **copying chunks** of the AVI (no re-encode), patching
+`avih`/`strh`/`dmlh` totals and rebuilding `idx1`; audio chunks go with the picture they follow. This keeps "AVI
+always, no dependencies" true for clips. Frame mapping: the child reports the engine process-frame number of the
+first clip frame and of the quit frame; Movie Maker writes one picture per main-loop iteration including the one
+that quits, so the file's last frame is the quit frame and `first = windowStart + (aviFrames − 1 − quitFrame)`
+(`CaptureTrim.Locate`). The calibration is from the file, so a constant offset in how the engine numbers its
+first frames does not shift the clip; the runner logs when the offset is non-zero. Limit: AVI 1.0 only (no
+OpenDML `AVIX`), so a raw movie past ~4 GB (a long demo at high resolution) is not handled.
+
+### 11.3 The fixed-step drive and determinism (amends §2)
+
+`CaptureDrivePlan` replaces the wall-clock playhead advance in `NetGame.DriveReplay` (one line; the drive is
+`NetGame.DriveCapture`). Per frame: hold paused until the replay is ready (demo open, first snapshot, loading
+curtain gone, camera host up), render `WarmupFrames`, then **seek to `start − preroll`** (whole frames, so frame 0
+of the clip lands exactly on `start`) on a frame aligned to the server tick phase (`TickPhasePeriod`: 72 Hz under
+60 fps repeats every 5 frames, counted from the replay's first frame), hold a whole number of phase periods while
+the seek marker reaches the viewer, then play pre-roll and clip with the playhead stepped to
+`FixedStepClock.TimeAt(n) = origin + n/fps` (a product, never a running sum of `1/fps`), speed forced to 1, hold
+a 3-frame tail, quit. What was done for the owner's bar (bit-identical frames under capture):
+
+- `sv_threaded` is forced off for a capture (`wantThreaded` gains `!VideoCaptureHook.Active`; replay hosts were
+  already single-threaded since T76).
+- The playhead is stepped by exact frames and is independent of when the replay became ready (tested over a real
+  `DemoPlayback`: two captures with different load timing give bit-identical playheads and sampled entity state).
+- Godot's global RNG (`GD.Seed`) is seeded at the seek, so effect code drawing from `GD.Randi/Randf` (gib fragments,
+  decal variants, particle textures) repeats.
+- The camera is fixed for the clip and gets no input (`CameraInput.None`); Follow's damping runs on the fixed delta.
+
+**Known remaining sources of difference** (not fixed here; each needs its owner's code): `System.Random.Shared` in
+`ClientEntityView` (hit lift, punch angle), `EffectSystem` (one burst velocity) and `CosmeticModelLayer` (ice
+frame); GPU particle systems' own random seeds; async resource streaming and shader compilation finishing on a
+different frame (the warm-up only makes it unlikely); the in-process ENet loopback (real UDP sockets, wall-clock
+timers inside ENet). `--capture-hashes` is the tool to measure what is left: capture the same clip twice and diff.
+
+### 11.4 Camera views and the T75 seam (amends §3a `--capture-view`)
+
+`auto` (default; the spec's `director` default does not exist yet: follow the lowest recorded id, else free-fly),
+`follow:<id|name>` (roster id or name, remapped into the replay id range; `firstperson:` is accepted as Follow until
+format v3 records view angles), `freefly[:x y z pitch yaw]`, `director:<name>` (any registered director, so the
+action camera T79 needs no capture change), `script:<path.xgcs>` / `--capture-script`. The script view is a seam:
+`CaptureCameraSeam.ScriptDirectorFactory` (T75 assigns it) returns a `CaptureScriptBinding(director, sampler?)`, and
+the capture refuses a binding that is not `CameraDirectorCore.CanEvaluateDeterministically` (time-pure director
+over a time-addressable sampler). Unset, a script capture fails with "not implemented in this build".
+
+### 11.5 Bookmarks (V2b)
+
+`CaptureWindow.Resolve` implements §3b / demo-replay §17.4: `[mark − pre, mark + post]`, the marker's own override
+first, clamped to the demo, an unknown id an error. Keys: an integer is the marker id, `#n` the n-th mark in time,
+anything else a unique label. `demo_bookmark_pre` / `_post` are registered (`Cvars.cs`). The markers come through
+`ICaptureMarkerSource`; **no source exists yet** (the v3 marker trailer is T78, the `.xgb` sidecar T63), so every
+bookmark capture currently fails with a message naming what is missing. Wiring a source is one constructor
+argument of `ProcessCaptureRunnerHost`.
+
+### 11.6 Manual checklist (nothing here has run on a real engine)
+
+1. `--playdemo <bot match> --capture out.avi --capture-range 10-20 --capture-fps 60 --capture-size 1280x720`:
+   the AVI has 600 frames, opens in a player, shows the replay (not the loading screen) from its first frame,
+   and the runner did not log a frame-offset note (if it did, check that the first frame is the clip's).
+2. Audio is present and in sync (a rocket's sound with its explosion), with the capture window unfocused.
+3. `--fixed-fps` really sets the movie rate (the AVI header says 60 fps) and the window is 1280x720.
+4. `--capture-hashes` twice: the two `.frames.txt` files are identical (if not, see §11.3's remaining sources).
+5. With ffmpeg on PATH, `.mp4` and `.ogv` play in a browser / VLC; without it the AVI is kept with the note.
+6. `capture here clip 5 2; capture run` in a windowed replay starts a headless runner and writes the clip into
+   `<user>/videos/`; the game stays responsive (two clients: mind the memory, CLAUDE.md).
+7. `--capture-view follow:<name>`, `freefly:x y z pitch yaw` and `director:follow` frame what they say for the
+   whole clip; no control bar or cursor appears in the movie.
+8. Closing the runner window mid-batch stops the child instead of leaving it rendering.

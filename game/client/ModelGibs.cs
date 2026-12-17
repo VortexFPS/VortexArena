@@ -98,6 +98,14 @@ public sealed partial class ModelGibs : Node3D
     private readonly RubblePool<Gib> _shellfrags = new();
     private const int ShellfragLimit = 64;
 
+    /// <summary>[T76] Remove every live gib and shell fragment (replay ClearTransients, spec §7). The next frame
+    /// hides the batches.</summary>
+    public void Clear()
+    {
+        _pool.Clear();
+        _shellfrags.Clear();
+    }
+
     /// <summary>One MultiMesh batch per distinct gib model (mesh/material resolved once via SharedMeshCache).</summary>
     private sealed class Batch
     {

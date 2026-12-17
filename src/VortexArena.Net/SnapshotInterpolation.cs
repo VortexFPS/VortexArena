@@ -100,9 +100,12 @@ public sealed class InterpolationBuffer
     /// Port of <c>InterpolateOrigin_Note</c>. <paramref name="teleported"/> is the entity's teleport bit
     /// (<c>IFLAG_TELEPORTED</c> / <c>CSQCMODEL_PROPERTY_TELEPORTED</c>) for this update;
     /// <paramref name="serverPrevTime"/> is the previous server frame time (QC <c>serverprevtime</c>) used
-    /// as the lerp start when interpolating normally.
+    /// as the lerp start when interpolating normally. <paramref name="respawned"/> marks an update across a
+    /// respawn (the entity's SpawnParity flipped): it always snaps, even when the jump happens to look like a
+    /// warpzone transit (see the unfold below).
     /// </summary>
-    public void Note(in Snapshot snap, bool teleported, float serverPrevTime, WarpzoneManager? zones = null)
+    public void Note(in Snapshot snap, bool teleported, float serverPrevTime, WarpzoneManager? zones = null,
+        bool respawned = false)
     {
         _crossing = default;
         float dt = _haveCur ? snap.Time - _cur.Time : 0f;
@@ -118,7 +121,11 @@ public sealed class InterpolationBuffer
 
         // Interpolate in exit coordinates, returning the entry-side pose until the
         // interpolated center actually reaches the plane. Never lerp across the map.
-        if (_havePrev && dt > 0f && dt < MaxInterval
+        // A warpzone transit raises Teleported on the server (AntilagNeedsClear), which the unfold deliberately
+        // overrides. A respawn raises it too, and must NOT be overridden: when a replay folds several recorded
+        // ticks into one update ([T76]), or a respawn lands near a zone's exit, the death→spawn segment can pass
+        // the unfold test and the body would glide from the death spot to the spawn point.
+        if (_havePrev && dt > 0f && dt < MaxInterval && !respawned
             && WarpzoneView.TryUnfold(zones, _prev.Origin, _cur.Origin, out _crossing))
         {
             _prev.Origin = _crossing.TransformOrigin(_prev.Origin);
@@ -143,7 +150,7 @@ public sealed class InterpolationBuffer
         float originJump = (_cur.Origin - _prev.Origin).Length();
         float velocityJump = (_cur.Velocity - _prev.Velocity).Length();
 
-        if (teleported || originJump > TeleportDistance
+        if (teleported || respawned || originJump > TeleportDistance
             || (!_crossing.Valid && AutoVelocity && velocityJump > TeleportDistance) || dt >= MaxInterval)
         {
             // IFLAG_TELEPORTED, a big origin/velocity jump, or a long stall: collapse the interval (snap).

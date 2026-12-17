@@ -1078,7 +1078,8 @@ public sealed partial class NetGame : Node3D
         bool wantThreaded =
             _sharedCvars is not null
             && (!_sharedCvars.Has("sv_threaded") || _sharedCvars.GetFloat("sv_threaded") != 0f)
-            && DisplayServer.GetName() != "headless";
+            && DisplayServer.GetName() != "headless"
+            && !IsReplay; // [T76] replay = one thread: playhead advance, entity copy and event drain stay ordered (NetGame.Replay.cs)
         bool unifyStore = _sharedCvars is not null && !wantThreaded;
 
         _serverWorld = new GameWorld(collision, mapEntities,
@@ -2946,6 +2947,11 @@ public sealed partial class NetGame : Node3D
         }
         if (_client is not null)
             _client.NotificationReceived += OnNotificationReceived;
+        if (_client is not null)
+        {
+            _client.ReplayDiscontinuityReceived += OnReplayDiscontinuity; // [T76] seek → clear/cut/rebuild (NetGame.Replay.cs)
+            _client.HostsReplay = () => IsReplay;                         // [T76] markers only from our own replay
+        }
 
         // Minigames (QC cl_minigames.qc): the client-side coordinator drives the minigame board overlay + the
         // in-game menu off the S2C session snapshot and forwards board clicks / menu actions back as
@@ -3092,12 +3098,15 @@ public sealed partial class NetGame : Node3D
 
         // [T63·P2] Demo replay time-control bar: a scrub slider + play/pause + speed selector along the bottom,
         // driving the demo playhead directly (local single-viewer case, demo-replay §9). Replay only; on its own
-        // CanvasLayer above the HUD so the controls sit on top. Keybinds (space/←→/[ ]/,.) are handled in the bar.
+        // CanvasLayer above the HUD so the controls sit on top. Keys come from the replay key layer (demo_bind).
         if (IsReplay && _demoPlayback is not null)
         {
             var replayLayer = new CanvasLayer { Name = "ReplayUi", Layer = 6 };
             AddChild(replayLayer);
-            _replayBar = new VortexArena.Game.Hud.ReplayControlBar { Name = "ReplayControlBar", Playback = _demoPlayback };
+            _replayBar = new VortexArena.Game.Hud.ReplayControlBar
+            {
+                Name = "ReplayControlBar", Timeline = _demoPlayback, Keys = _replayKeys, RunCommand = line => RunCommand?.Invoke(line),
+            }; // [T76] keys/buttons run demo_* commands (NetGame.Replay.cs)
             replayLayer.AddChild(_replayBar);
         }
 
@@ -4561,9 +4570,9 @@ public sealed partial class NetGame : Node3D
         // leave the menu / the next match's visuals frozen at the old factor.
         VortexArena.Game.Client.ClientRenderTime.Scale = 1f;
 
-        // [T62/T63] Finalize any in-flight demo recording (writes the seek index + patches the duration, so a
-        // quit mid-match still leaves a playable file) and release the playback reader's file handle.
-        StopDemoRecording();
+        // [T62/T63] Release the playback reader's file handle. (The in-flight recording is finalized AFTER the
+        // sim worker is joined below — [T76]: stopping it here raced the worker's last RecordTick.)
+        _replayTriggerDriver?.Dispose(); _replayTriggerDriver = null;
         _demoPlayback?.Dispose();
         _demoPlayback = null;
 
@@ -4604,6 +4613,9 @@ public sealed partial class NetGame : Node3D
         // late main-thread _Process this frame takes no lock. No-op when not threaded (both null).
         _serverThread?.Dispose();
         _serverThread = null;
+        // [T62/T76] Finalize any in-flight demo recording (seek index + patched duration, so a quit mid-match
+        // still leaves a playable file) — now that no worker tick can be inside DemoSink.RecordTick.
+        StopDemoRecording();
         if (_server is not null)
             _server.SimGate = null;
         if (_musicPlayer is not null && Godot.GodotObject.IsInstanceValid(_musicPlayer))
@@ -4836,9 +4848,9 @@ public sealed partial class NetGame : Node3D
         // gibs, entity/player animators, ambient emitters, faithful particles) — the port of DP scaling cl.time
         // (which ALL CSQC animation reads) by movevars_timescale, so a slowmo/paused sim slows/freezes the
         // client visuals in lockstep instead of leaving them running on wall clock.
-        VortexArena.Game.Client.ClientRenderTime.Scale = slowmo;
+        VortexArena.Game.Client.ClientRenderTime.Scale = slowmo * ReplayVisualTimeScale(); // [T76] visuals follow the demo playhead
 
-        DriveReplay(dt); // [T63] advance the demo playhead + re-broadcast crossed events (NetGame.Replay.cs)
+        DriveReplay(dt); // [T63/T76] advance the demo playhead; crossed events go out after the snapshot (NetGame.Replay.cs)
 
         // Drive the listen server (if any) by real elapsed time — it runs its fixed ticks, pulls each client's
         // queued input, simulates, and broadcasts snapshots.
@@ -15141,7 +15153,7 @@ public sealed partial class NetGame : Node3D
     /// render center/info text too. HudNotifications routes by type internally.</summary>
     private void OnNotificationReceived(ClientNet.NotificationEvent e)
     {
-        if (_notifications is null)
+        if (_notifications is null || RouteReplayRebuildNotification(e)) // [T76] silent, backdated replay rebuild
             return;
         _notifications.OnNotification(e.Notification, e.Type, e.Text, e.StringArgs, e.FloatArgs);
     }

@@ -1265,6 +1265,38 @@ public partial class ClientWorld : Node3D
         }
     }
 
+    /// <summary>
+    /// [T76] The replay ClearTransients seam (planning/specs/demo-replay-and-spectator.md §7): drop every transient
+    /// that belongs to the instant a replay just jumped away from — particles, decals, gibs, casings, effect lights,
+    /// beams, burning/attached damage effects, one-shot sounds and entity loops (both audio paths). Entities, map
+    /// emitters, weather and static map sounds are untouched: they belong to every instant.
+    ///
+    /// Loops are stopped rather than kept because nothing on the viewer knows which of them are still active at the
+    /// new instant; a live server re-emits a loop every tick, so the recorded keepalives restart the right ones
+    /// within a tick of forward play. While paused after a seek they stay silent until play resumes — the gap format
+    /// v3's loop-sound index (T78) closes (see NetGame.Replay's RebuildFinished hook).
+    /// </summary>
+    public void ClearTransients()
+    {
+        Effects?.ClearTransients();
+        Beams?.Clear();
+        _attachedDamage.Clear();
+
+        if (VortexArena.Game.Audio.DpNative.Active)
+            DpClearTransients();
+        for (int i = 0; i < _activeOneShots.Count; i++)
+            if (GodotObject.IsInstanceValid(_activeOneShots[i].Player))
+                _activeOneShots[i].Player.Stop();
+        _activeOneShots.Clear();
+        foreach (AudioStreamPlayer3D p in _singleChannelPlayers.Values)
+            if (GodotObject.IsInstanceValid(p))
+                p.Stop();
+        _singleChannelPlayers.Clear();
+        foreach (LoopingSound ls in _loopingSounds.Values)
+            DestroyLoop(ls);
+        _loopingSounds.Clear();
+    }
+
     /// <summary>The local player fired — drive the view-model muzzle flash (CSQC W_MuzzleFlash).</summary>
     public void OnMuzzleFlash(string? effectOverride = null) => ViewModel?.Fire(effectOverride);
 

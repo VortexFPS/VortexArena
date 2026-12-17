@@ -1,6 +1,12 @@
 using System;
+using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.IO;
+using System.Numerics;
+using System.Runtime.InteropServices;
+using System.Threading;
+using VortexArena.Common.Gameplay;
+using VortexArena.Net.Replay;
 
 namespace VortexArena.Net.Demo;
 
@@ -13,8 +19,16 @@ namespace VortexArena.Net.Demo;
 public interface IReplayEntitySource
 {
     /// <summary>Copy the entity set at the current playhead into <paramref name="into"/> (already cleared by
-    /// the caller), remapped into the replay id space so recorded ids never collide with live viewer ids.</summary>
-    void CopyEntities(Dictionary<int, NetEntityState> into);
+    /// the caller), remapped into the replay id space so recorded ids never collide with live viewer ids.
+    /// <paramref name="replayServerTime"/> is the replay world's own clock (the snapshot's time): recorded
+    /// absolute-time fields are rebased onto it so the client's <c>now − t</c> phases come out right ([T76]).</summary>
+    void CopyEntities(Dictionary<int, NetEntityState> into, float replayServerTime);
+
+    /// <summary>Move every recorded event packet the playhead crossed since the last drain into
+    /// <paramref name="into"/>, in recorded order, entity ids already remapped. The server calls this right
+    /// after the snapshot that carries the matching entity state, on the same thread and in the same encode, so
+    /// a viewer receives snapshot then events in the order the live match sent them ([T76]).</summary>
+    void DrainEvents(List<DemoEventPacket> into);
 }
 
 /// <summary>One recorded event packet due for re-broadcast (raw wire bytes + the channel it was sent on).</summary>
@@ -41,9 +55,33 @@ public readonly struct DemoEventPacket
 /// while the replay server's own sim clock keeps running at real time — pause freezes the recorded entities
 /// but snapshots keep flowing, so spectators keep moving smoothly through a frozen scene.
 ///
+/// [T76] correctness at the data/timing layer:
+/// <list type="bullet">
+///   <item>The playhead is a <c>double</c>, so a long run of tiny frame deltas lands on the same recorded frames
+///   as one large step. Frame selection uses a small epsilon (float ULP of the recorded clock), not half a
+///   tick, because sub-tick interpolation now covers the gap between two recorded frames.</item>
+///   <item>Sub-tick interpolation: between recorded frame t0 and the next frame t1, origin, velocity and
+///   angles are blended by the playhead's fraction, so 0.25× slow motion is smooth instead of repeating each
+///   recorded tick four times.</item>
+///   <item>Discontinuities survive folding: when several recorded frames collapse into one injected set
+///   (fast-forward, a host hitch, every rewind step), any entity that teleported, spawned or despawned in the
+///   folded span is stamped Teleported. Rewind folds the span it crossed backwards the same way.</item>
+///   <item>Recorded absolute server times (<c>AnimActionTime</c>, <c>OrbExpire</c>, <c>NadeDarknessTime</c>,
+///   status-effect expiries, hit/kill times) are rebased from the recording's clock to the replay world's.</item>
+///   <item>Event packets have their entity ids remapped like the snapshot (<see cref="DemoEventIndex"/>).</item>
+///   <item>All public members are serialized by one lock. NetGame keeps replay hosts single-threaded (see
+///   <c>NetGame.StartListenServer</c>), so the lock is uncontended; it is there so a future threaded or relay
+///   host cannot tear the entity set mid-copy ("Collection was modified").</item>
+///   <item>It is an <see cref="IReplayTimeline"/>: every jump (seek, backward step, start and end of a smooth
+///   rewind) is a numbered <see cref="ReplayDiscontinuity"/>, raised as an event for host-side consumers and
+///   queued into the event stream as a <see cref="ReplayDiscontinuityWire"/> marker for viewers, carrying the
+///   notification packets of the rebuild window (<see cref="RebuildWindowSeconds"/>) so a viewer's kill feed and
+///   centerprints come back as they were on first playback (spec §7).</item>
+/// </list>
+///
 /// Pure C# — no Godot types; the Godot host opens the stream and drives <see cref="Advance"/> per frame.
 /// </summary>
-public sealed class DemoPlayback : IReplayEntitySource, IDisposable
+public sealed class DemoPlayback : IReplayEntitySource, IReplayTimeline, IDisposable
 {
     /// <summary>The supported speed magnitude range (0.25×/0.5×/1×/2×/4× per T63; the clamp admits anything
     /// between). Negative = smooth rewind (§3): the playhead decreases and each frame's state is re-derived
@@ -51,32 +89,86 @@ public sealed class DemoPlayback : IReplayEntitySource, IDisposable
     public const float MinSpeed = 0.25f;
     public const float MaxSpeed = 4f;
 
-    private readonly DemoFormat.Reader _reader;
+    /// <summary>Two consecutive recorded frames further apart than this are never blended (the client's own
+    /// <c>InterpolationBuffer.TeleportDistance</c>): a jump that big is a teleport the recorder missed.</summary>
+    private const float MaxLerpDistance = 1000f;
 
-    // The reconstructed entity set at the playhead + the sequential read cursor into the frame stream.
+    private readonly object _sync = new();
+    private readonly DemoFormat.Reader _reader;
+    private readonly double _origin;      // recorded server time of the first frame (the playhead's zero)
+    private readonly double _epsilon;     // frame-selection slack: float ULP of the recorded clock, not a half tick
+    private readonly double _tickPeriod;  // recorded seconds per tick
+
+    // The reconstructed entity set at the last applied entity frame + the sequential read cursor.
     private readonly Dictionary<int, NetEntityState> _current = new();
+    private double _currentTime;          // recorded server time of the frame _current reflects
     private long _cursor;
-    private bool _primed;              // the first frame (a keyframe) has been applied
+    private bool _primed;                 // the first frame (a keyframe) has been applied
+
+    // Look-ahead for sub-tick interpolation: the entities the NEXT entity frame changes, decoded against _current.
+    private readonly Dictionary<int, NetEntityState> _nextChanged = new();
+    private readonly HashSet<int> _nextRemoved = new();
+    private double _nextTime;
+    private bool _nextValid;
+    private long _nextComputedFor = -1;   // the cursor _next was decoded at (-1 = stale)
+
+    // Discontinuity fold: ids that teleported/spawned/despawned in recorded frames applied since the last copy.
+    private readonly HashSet<int> _fold = new();
+    private readonly Dictionary<int, NetEntityState> _scratch = new();
+    private readonly HashSet<int> _keyScratch = new();
+    private bool _copiedSinceApply;       // the current frame's own Teleported stamp was already delivered once
+    private bool _teleportNextCopy;       // set on seek: flag everything Teleported on the next inject
+    private bool _rebuiltSinceCopy;       // a seek/rewind step happened since the last copy (holds edge times)
 
     private readonly List<DemoEventPacket> _pendingEvents = new();
-    private bool _teleportNextCopy;    // set on seek: flag everything Teleported on the next inject
-    private float _playhead;           // seconds since the demo's first frame
+    private readonly HashSet<byte> _unknownEventLogged = new();
+    private double _playhead;             // seconds since the demo's first frame
     private float _speed = 1f;
+    private volatile bool _paused;
 
-    // Frames are quantized to ticks, so the nearest frame within HALF a tick of the playhead is the correct
-    // one to show — and the slack absorbs the float drift between an accumulated playhead (sum of render
-    // deltas) and the recorded per-tick timestamps, which would otherwise leave playback a frame behind at
-    // ULP boundaries. Shared by forward play and seek (both go through ApplyForwardTo), so the two stay
-    // deterministic against each other.
-    private readonly float _frameSlack;
+    // Discontinuities ([T76] spec §7): numbered, raised after the lock is released, and mirrored into the event
+    // stream as markers. _rewinding spans RewindStart → RewindSettle.
+    private int _generation;
+    private bool _rewinding;
+    private readonly List<ReplayDiscontinuity> _toRaise = new();
+    private readonly List<ReplayRebuildRecord> _rebuildScratch = new();
+
+    // [T76] Marker coalescing. The newest undrained marker is held unencoded behind a placeholder packet in
+    // _pendingEvents (found by reference), so a later discontinuity before the drain can fold into it instead of
+    // queueing a second reliable packet of up to MaxRecordBytes. Encoded (rebuild window and all) only at the
+    // drain, for the final target. See QueueMarker.
+    private static readonly byte[] DeferredMarkerSlot = { ReplayDiscontinuityWire.ControlReplayDiscontinuity };
+    private ReplayDiscontinuity _deferredMarker;
+    private bool _deferredWindowed;       // the deferred marker carries a rebuild window
+    private bool _hasDeferredMarker;
+
+    // Recording clock → replay clock rebase (see RebaseTimes).
+    private double _timeOffset;
+    private bool _haveTimeOffset;
+    private readonly Dictionary<int, EdgeTimes> _edgeTimes = new();
+    private readonly Dictionary<int, (byte[] Source, double Offset, byte[] Rebased)> _statusBlobs = new();
+
+    private struct EdgeTimes
+    {
+        public float RecHit, RecTypeHit, RecKill;   // last recorded value seen
+        public float OutHit, OutTypeHit, OutKill;   // value last handed to the snapshot
+    }
 
     public DemoPlayback(Stream stream, bool leaveOpen = false)
     {
         _reader = new DemoFormat.Reader(stream, leaveOpen);
-        _frameSlack = 0.5f / (_reader.Header.TickRate > 0f ? _reader.Header.TickRate : 72f);
+        float tickRate = _reader.Header.TickRate > 0f ? _reader.Header.TickRate : 72f;
+        _tickPeriod = 1.0 / tickRate;
+        _origin = _reader.FirstServerTime;
+        // The recorded clock is float32: two frames one tick apart can be off from origin + n/72 by up to an ULP
+        // of their magnitude. Slack below a quarter tick keeps neighbouring frames distinct; the 18 h float
+        // precision limit (plan §3.9) is the format's, not this class's.
+        float magnitude = Math.Max(Math.Abs(_reader.FirstServerTime), Math.Abs(_reader.LastServerTime));
+        double ulp = MathF.BitIncrement(magnitude) - magnitude;
+        _epsilon = Math.Min(Math.Max(1e-4, 2.0 * ulp), _tickPeriod * 0.25);
         _cursor = _reader.FirstFrameOffset;
         // Prime the state at time 0 so the first snapshot already carries the recorded world.
-        ApplyForwardTo(_reader.FirstServerTime, emitEvents: false);
+        ApplyForwardTo(_origin, emitEvents: false, track: null);
     }
 
     /// <summary>Open a demo file for playback. Throws <see cref="InvalidDataException"/> on a non-demo /
@@ -90,143 +182,765 @@ public sealed class DemoPlayback : IReplayEntitySource, IDisposable
     /// <summary>Demo length in seconds.</summary>
     public float DurationSeconds => _reader.DurationSeconds;
 
-    /// <summary>The playhead position in seconds from the start of the recording.</summary>
-    public float PlayheadSeconds => _playhead;
+    /// <summary>The playhead position in seconds from the start of the recording (float view for UI).</summary>
+    public float PlayheadSeconds => (float)_playhead;
 
-    /// <summary>Playhead frozen (recorded entities hold still; the live snapshot stream keeps flowing).</summary>
-    public bool Paused { get; set; }
+    /// <summary>The exact playhead. Timeline consumers that compare times (triggers, capture) read this one.</summary>
+    public double Playhead => _playhead;
+
+    /// <summary>Optional diagnostics sink (the host wires its logger). Used once per unknown event type.</summary>
+    public Action<string>? Log { get; set; }
+
+    /// <summary>Blend positions between recorded ticks by the playhead's sub-tick fraction (default on). Off
+    /// reproduces the recorded ticks exactly, stair-stepping in slow motion.</summary>
+    public bool Interpolate { get; set; } = true;
+
+    /// <summary>[T76] How far back a discontinuity's rebuild reaches (the host sets it from
+    /// <c>demo_seek_rebuild_window</c>): notification packets recorded in (target − window, target] ride the marker
+    /// so the viewer can re-apply them silently. 0 disables the rebuild (the marker still clears transients).</summary>
+    public double RebuildWindowSeconds
+    {
+        get => _rebuildWindow;
+        set => _rebuildWindow = double.IsFinite(value) ? Math.Clamp(value, 0.0, 120.0) : _rebuildWindow;
+    }
+    private double _rebuildWindow = 5.0;
+
+    /// <summary>[T76] Queue a <see cref="ReplayDiscontinuityWire"/> marker into <see cref="DrainEvents"/> on every
+    /// discontinuity (default on: that is how a viewer learns to clear and rebuild). Off for hosts with no viewers.</summary>
+    public bool DiscontinuityMarkers { get; set; } = true;
+
+    /// <inheritdoc />
+    public event Action<ReplayDiscontinuity>? Discontinuity;
+
+    /// <inheritdoc />
+    public int DiscontinuityGeneration => Volatile.Read(ref _generation);
+
+    /// <inheritdoc />
+    public double Time => _playhead;
+
+    /// <inheritdoc />
+    public double Duration => DurationSeconds;
+
+    /// <inheritdoc />
+    public double TickSeconds => _tickPeriod;
+
+    /// <inheritdoc />
+    float IReplayTimeline.Speed => _speed;
+
+    /// <summary>Playhead frozen (recorded entities hold still; the live snapshot stream keeps flowing). Pausing
+    /// during a smooth rewind settles it ([T76]: a <see cref="ReplayDiscontinuityKind.RewindSettle"/>).</summary>
+    public bool Paused
+    {
+        get => _paused;
+        set
+        {
+            lock (_sync)
+            {
+                _paused = value;
+                if (value)
+                    SettleRewind();
+            }
+            RaisePending();
+        }
+    }
 
     /// <summary>Playhead rate multiplier: magnitude clamped to [<see cref="MinSpeed"/>, <see cref="MaxSpeed"/>];
-    /// negative = smooth rewind. Use <see cref="Paused"/> to stop, not 0.</summary>
+    /// negative = smooth rewind. Use <see cref="Paused"/> to stop, not 0. NaN is ignored. Going from negative to
+    /// positive settles a rewind in progress ([T76]). Does not touch <see cref="Paused"/>; <see cref="SetSpeed"/>
+    /// is the "play at this rate" verb.</summary>
     public float Speed
     {
         get => _speed;
-        set => _speed = Math.Sign(value) switch
+        set
         {
-            < 0 => -Math.Clamp(-value, MinSpeed, MaxSpeed),
-            _ => Math.Clamp(value, MinSpeed, MaxSpeed),
-        };
+            if (float.IsNaN(value))
+                return; // a typo'd `demo_speed nan` must not poison the playhead (Math.Sign throws on NaN)
+            lock (_sync)
+            {
+                _speed = value < 0f ? -Math.Clamp(-value, MinSpeed, MaxSpeed) : Math.Clamp(value, MinSpeed, MaxSpeed);
+                if (_speed > 0f)
+                    SettleRewind();
+            }
+            RaisePending();
+        }
+    }
+
+    /// <summary>[T76] <see cref="IReplayTimeline.SetSpeed"/>: 0 pauses (keeping the rate), any other finite value sets
+    /// the rate AND unpauses — <c>demo_speed 1</c> means "play at 1×" whether or not playback was paused, which is
+    /// what a key bound to <c>demo_speed -1</c> (rewind) needs to do from a paused frame.</summary>
+    public void SetSpeed(float speed)
+    {
+        if (float.IsNaN(speed))
+            return;
+        if (speed == 0f)
+        {
+            Paused = true;
+            return;
+        }
+        lock (_sync)
+        {
+            _speed = speed < 0f ? -Math.Clamp(-speed, MinSpeed, MaxSpeed) : Math.Clamp(speed, MinSpeed, MaxSpeed);
+            if (_speed > 0f)
+                SettleRewind();
+            _paused = false;
+        }
+        RaisePending();
     }
 
     /// <summary>The playhead reached the end of the recording (it holds on the final state; seek back to resume).</summary>
     public bool EndReached { get; private set; }
 
-    /// <summary>Recorded event packets whose timestamps the playhead crossed since the last drain — the host
-    /// re-broadcasts each via the replay server. Cleared by <see cref="ClearPendingEvents"/>.</summary>
-    public IReadOnlyList<DemoEventPacket> PendingEvents => _pendingEvents;
+    /// <summary>
+    /// [T76] The rate the CLIENT's visual clocks (particles, gibs, casings, animators — <c>ClientRenderTime.Scale</c>)
+    /// should run at so they follow the playhead: 0 while paused or held at the end, the speed in forward play,
+    /// and 0 during rewind. Rewind freezes rather than reverses: particles and decals cannot run backwards, and
+    /// legs cycling forward while the body slides backward (the "moonwalk") is the more surprising picture.
+    /// </summary>
+    public float VisualTimeScale
+    {
+        get
+        {
+            if (_paused || _speed < 0f || EndReached)
+                return 0f;
+            return _speed;
+        }
+    }
 
-    public void ClearPendingEvents() => _pendingEvents.Clear();
+    /// <summary>Recorded event packets whose timestamps the playhead crossed since the last drain (test/diagnostic
+    /// view; the server uses <see cref="DrainEvents"/>). Cleared by <see cref="ClearPendingEvents"/>.</summary>
+    public IReadOnlyList<DemoEventPacket> PendingEvents
+    {
+        get
+        {
+            lock (_sync)
+            {
+                EncodeDeferredMarker();
+                return _pendingEvents;
+            }
+        }
+    }
+
+    public void ClearPendingEvents()
+    {
+        lock (_sync)
+        {
+            _pendingEvents.Clear();
+            _hasDeferredMarker = false;
+        }
+    }
+
+    /// <inheritdoc />
+    public void DrainEvents(List<DemoEventPacket> into)
+    {
+        lock (_sync)
+        {
+            EncodeDeferredMarker();
+            into.AddRange(_pendingEvents);
+            _pendingEvents.Clear();
+        }
+    }
 
     /// <summary>
-    /// Advance the playhead by <paramref name="realDelta"/> × <see cref="Speed"/> (no-op while paused), applying
-    /// every recorded frame the playhead crossed: entity frames update the current set, event frames queue for
-    /// re-broadcast. Call once per host frame BEFORE the replay server's tick so the injected set is fresh.
+    /// Advance the playhead by <paramref name="realDelta"/> × <see cref="Speed"/> (no-op while paused, or for a
+    /// non-positive / non-finite delta), applying every recorded frame the playhead crossed: entity frames update
+    /// the current set, event frames queue for re-broadcast. Call once per host frame BEFORE the replay server's
+    /// tick so the injected set is fresh.
     /// </summary>
-    public void Advance(float realDelta)
+    public void Advance(double realDelta)
     {
-        if (Paused || realDelta <= 0f)
+        lock (_sync)
+            AdvanceLocked(realDelta);
+        RaisePending();
+    }
+
+    private void AdvanceLocked(double realDelta)
+    {
+        if (_paused || !double.IsFinite(realDelta) || realDelta <= 0.0)
             return;
 
         // Smooth rewind (§3): a decreasing playhead can't be reached by the forward-only cursor, so each step
         // re-derives the state seek-style (keyframe at-or-before the target, deltas re-applied forward) — but
-        // WITHOUT the Teleported stamp: successive rewound frames are small per-tick deltas the client should
-        // interpolate backward through, not snap across. Crossed events are skipped (they belong to forward time).
+        // WITHOUT the blanket Teleported stamp: successive rewound frames are small per-tick deltas the client
+        // should interpolate backward through. What the step crossed IS folded (a respawn in the crossed span
+        // still snaps). Crossed events are skipped (they belong to forward time).
         if (_speed < 0f)
         {
-            if (_playhead <= 0f)
+            if (_playhead <= 0.0)
+            {
+                HoldAtStart();
                 return;
-            RebuildAt(Math.Max(0f, _playhead + realDelta * _speed), teleport: false);
+            }
+            double from = _origin + _playhead;
+            double fromSeconds = _playhead;
+            if (RebuildAt(Math.Max(0.0, _playhead + realDelta * _speed), teleport: false))
+            {
+                FoldCrossedSpan(from);
+                if (!_rewinding)
+                {
+                    // [T76] Clear "future" transients once, when the reverse motion begins (queued AFTER the
+                    // rebuild so its event-queue reset cannot drop it).
+                    _rewinding = true;
+                    Emit(ReplayDiscontinuityKind.RewindStart, fromSeconds);
+                }
+                if (_playhead <= 0.0)
+                    HoldAtStart();
+            }
             return;
         }
 
         if (EndReached)
             return;
         _playhead = Math.Min(_playhead + realDelta * _speed, DurationSeconds);
-        ApplyForwardTo(_reader.FirstServerTime + _playhead, emitEvents: true);
+        ApplyForwardTo(_origin + _playhead, emitEvents: true, track: _fold);
         if (_playhead >= DurationSeconds)
             EndReached = true;
+    }
+
+    /// <summary>[T76] Rewind reached the start: hold there PAUSED with the rate flipped to forward, and settle. The
+    /// old behaviour left the speed negative, so the bar kept showing "◀1×" over a frozen frame and it took two
+    /// presses of pause (pause, then resume-forward) to play again; now one resume plays forward.</summary>
+    private void HoldAtStart()
+    {
+        _paused = true;
+        if (_speed < 0f)
+            _speed = -_speed;
+        SettleRewind();
+    }
+
+    /// <summary>End a smooth rewind in progress: the playhead has come to rest, so rebuild presentation for it.</summary>
+    private void SettleRewind()
+    {
+        if (!_rewinding)
+            return;
+        _rewinding = false;
+        Emit(ReplayDiscontinuityKind.RewindSettle, _playhead);
     }
 
     /// <summary>
     /// Instant seek (T63 acceptance): clamp to [0, duration], jump to the nearest keyframe AT OR BEFORE the
     /// target and re-apply the delta frames forward to the target timestamp. Crossed events are NOT re-fired
     /// (they belong to the skipped-over time), and the next injected set is flagged Teleported so every client
-    /// snaps across the discontinuity instead of interpolating.
+    /// snaps across the discontinuity instead of interpolating. Returns false (playhead untouched) for a
+    /// non-finite target or a demo with no keyframe.
     /// </summary>
-    public void Seek(float seconds) => RebuildAt(seconds, teleport: true);
+    public bool Seek(double seconds)
+    {
+        if (!double.IsFinite(seconds))
+            return false; // `demo_seek nan` used to freeze the playhead at NaN for good
+        bool ok;
+        lock (_sync)
+        {
+            double from = _playhead;
+            ok = RebuildAt(seconds, teleport: true);
+            if (ok)
+            {
+                _rewinding = false; // a seek supersedes a rewind in progress (its own marker rebuilds)
+                Emit(ReplayDiscontinuityKind.Seek, from);
+            }
+        }
+        RaisePending();
+        return ok;
+    }
+
+    /// <summary>
+    /// [T76] <see cref="IReplayTimeline.Step"/>: pause, then move <paramref name="ticks"/> recorded ticks from the
+    /// nearest tick boundary, so repeated steps land exactly on recorded frames whatever sub-tick phase playback
+    /// stopped at. A forward step plays through like forward play (crossed events fire, discontinuities fold);
+    /// a backward step is a rebuild like a seek (everything snaps, the camera cuts, presentation is rebuilt).
+    /// </summary>
+    public bool Step(int ticks)
+    {
+        bool moved = false;
+        lock (_sync)
+        {
+            _paused = true;
+            SettleRewind();
+            if (ticks != 0)
+            {
+                double baseTick = Math.Round(_playhead / _tickPeriod);
+                double target = Math.Clamp((baseTick + ticks) * _tickPeriod, 0.0, DurationSeconds);
+                double from = _playhead;
+                if (ticks > 0)
+                {
+                    if (target > _playhead)
+                    {
+                        _playhead = target;
+                        ApplyForwardTo(_origin + _playhead, emitEvents: true, track: _fold);
+                        EndReached = _playhead >= DurationSeconds;
+                        moved = true;
+                    }
+                }
+                else if (target < _playhead && RebuildAt(target, teleport: true))
+                {
+                    FoldCrossedSpan(_origin + from);
+                    Emit(ReplayDiscontinuityKind.Step, from);
+                    moved = true;
+                }
+            }
+        }
+        RaisePending();
+        return moved;
+    }
 
     /// <summary>Reposition the playhead to an arbitrary time by rebuilding the state from the keyframe
     /// at-or-before it — the shared engine under <see cref="Seek"/> (teleport: clients snap) and smooth
-    /// rewind (no teleport: clients interpolate the backward motion).</summary>
-    private void RebuildAt(float seconds, bool teleport)
+    /// rewind (no teleport: clients interpolate the backward motion). The playhead moves only once a keyframe
+    /// is known to exist, so a corrupt demo cannot leave the playhead and the entity state disagreeing.</summary>
+    private bool RebuildAt(double seconds, bool teleport)
     {
-        _playhead = Math.Clamp(seconds, 0f, DurationSeconds);
-        float target = _reader.FirstServerTime + _playhead;
+        double clamped = Math.Clamp(seconds, 0.0, DurationSeconds);
+        double target = _origin + clamped;
 
-        if (!_reader.TryFindKeyframeAtOrBefore(target, out DemoFormat.KeyframeIndexEntry key))
-            return; // no keyframe at all — an empty/corrupt demo; hold the current state
+        if (!_reader.TryFindKeyframeAtOrBefore((float)(target + _epsilon), out DemoFormat.KeyframeIndexEntry key))
+            return false; // no keyframe at all — an empty/corrupt demo; hold the current state AND playhead
 
+        _playhead = clamped;
         _cursor = key.Offset;
         _current.Clear();
         _primed = false;
-        _pendingEvents.Clear();
-        ApplyForwardTo(target, emitEvents: false);
-        if (teleport)
-            _teleportNextCopy = true;
+        // Recorded events queued before the jump belong to skipped time; discontinuity markers are kept — a viewer
+        // that has not drained the RewindStart marker yet must still get it on the next rewind step.
+        _pendingEvents.RemoveAll(static e => !IsMarker(e));
+        ApplyForwardTo(target, emitEvents: false, track: null);
+        _teleportNextCopy |= teleport;
+        _rebuiltSinceCopy = true;
+        _nextComputedFor = -1;
         EndReached = _playhead >= DurationSeconds;
+        return true;
     }
 
-    /// <summary>Apply every frame with serverTime ≤ <paramref name="targetTime"/> from the cursor forward.</summary>
-    private void ApplyForwardTo(float targetTime, bool emitEvents)
+    /// <summary>Apply every frame with serverTime ≤ <paramref name="targetTime"/> (+ε) from the cursor forward,
+    /// folding discontinuities into <paramref name="track"/> when given.</summary>
+    private void ApplyForwardTo(double targetTime, bool emitEvents, ISet<int>? track)
     {
-        while (_reader.TryPeekFrameHead(_cursor, out DemoFrameType type, out _, out float frameTime, out _))
+        while (_reader.TryPeekFrameHead(_cursor, out _, out _, out float frameTime, out _))
         {
             // The priming frame (the seek anchor keyframe / the very first frame) always applies, whatever its
-            // stamp; after that, stop at the first frame beyond the playhead (+ the half-tick slack above).
-            if (_primed && frameTime > targetTime + _frameSlack)
+            // stamp; after that, stop at the first frame beyond the playhead.
+            if (_primed && frameTime > targetTime + _epsilon)
                 break;
 
             if (!_reader.ReadFrameAt(ref _cursor, out DemoFrame frame))
-                break;
+                break; // truncated mid-frame (a crash cut): hold what decoded cleanly
 
             switch (frame.Type)
             {
                 case DemoFrameType.Keyframe:
-                    DemoFormat.DecodeKeyframe(frame.Payload, _current);
-                    _primed = true;
-                    break;
                 case DemoFrameType.Snapshot:
-                    DemoFormat.ApplySnapshotDelta(frame.Payload, _current);
+                    ApplyEntityFrame(frame, _current, _primed ? track : null);
                     _primed = true;
+                    _currentTime = frameTime;
+                    _copiedSinceApply = false;
                     break;
                 case DemoFrameType.Event:
                     if (emitEvents)
-                    {
-                        (byte[] packet, bool reliable) = DemoFormat.DecodeEventFrame(frame.Payload);
-                        if (packet.Length > 0)
-                            _pendingEvents.Add(new DemoEventPacket(packet, reliable));
-                    }
+                        QueueEvent(frame.Payload);
                     break;
                 // DemoFrameType.Input (a client-side recording's frames) carries nothing a replay host injects.
             }
         }
     }
 
-    /// <inheritdoc />
-    public void CopyEntities(Dictionary<int, NetEntityState> into)
+    /// <summary>Apply one entity frame onto <paramref name="set"/>, reporting discontinuous ids to
+    /// <paramref name="track"/>. A keyframe replaces the whole set, so its discontinuities are the key-set diff.</summary>
+    private void ApplyEntityFrame(in DemoFrame frame, Dictionary<int, NetEntityState> set, ISet<int>? track)
     {
-        foreach (KeyValuePair<int, NetEntityState> kv in _current)
+        if (frame.Type == DemoFrameType.Snapshot)
         {
-            int id = RemapId(kv.Key);
-            NetEntityState s = kv.Value;
-            s.EntNum = id;
-            if (s.Owner > 0)
-                s.Owner = RemapId(s.Owner); // owner references live in the same recorded id space
-            if (_teleportNextCopy)
-                s.Flags |= NetEntityFlags.Teleported;
-            into[id] = s;
+            DemoFormat.ApplySnapshotDelta(frame.Payload, set, track);
+            return;
         }
-        _teleportNextCopy = false;
+        if (track is null)
+        {
+            DemoFormat.DecodeKeyframe(frame.Payload, set);
+            return;
+        }
+        _keyScratch.Clear();
+        foreach (int id in set.Keys)
+            _keyScratch.Add(id);
+        DemoFormat.DecodeKeyframe(frame.Payload, set);
+        foreach (int id in _keyScratch)
+            if (!set.ContainsKey(id))
+                track.Add(id);
+        foreach (KeyValuePair<int, NetEntityState> kv in set)
+            if (!_keyScratch.Contains(kv.Key) || (kv.Value.Flags & NetEntityFlags.Teleported) != 0)
+                track.Add(kv.Key);
+    }
+
+    /// <summary>Rewind step: decode the span (new playhead, <paramref name="fromTime"/>] the step jumped back
+    /// over on a scratch copy and fold its discontinuities, so rewinding across a respawn snaps instead of
+    /// lerping the body across the map. The real cursor is untouched (forward play resumes from the new
+    /// playhead).</summary>
+    private void FoldCrossedSpan(double fromTime)
+    {
+        _scratch.Clear();
+        foreach (KeyValuePair<int, NetEntityState> kv in _current)
+            _scratch[kv.Key] = kv.Value;
+        long c = _cursor;
+        while (_reader.TryPeekFrameHead(c, out DemoFrameType type, out _, out float t, out long next)
+               && t <= fromTime + _epsilon)
+        {
+            if (type is DemoFrameType.Keyframe or DemoFrameType.Snapshot)
+            {
+                if (!_reader.ReadFrameAt(ref c, out DemoFrame frame))
+                    break;
+                ApplyEntityFrame(frame, _scratch, _fold);
+            }
+            else
+            {
+                c = next;
+            }
+        }
+    }
+
+    private static bool IsMarker(in DemoEventPacket e)
+        => e.Data.Length > 0 && e.Data[0] == ReplayDiscontinuityWire.ControlReplayDiscontinuity;
+
+    /// <summary>Number a discontinuity, queue its marker (with the rebuild window when the kind rebuilds), and
+    /// schedule the <see cref="Discontinuity"/> event for after the lock. Call with the lock held, AFTER the rebuild
+    /// that moved the playhead.</summary>
+    private void Emit(ReplayDiscontinuityKind kind, double fromSeconds)
+    {
+        int generation = Interlocked.Increment(ref _generation);
+        var d = new ReplayDiscontinuity(kind, generation, fromSeconds, _playhead);
+        if (DiscontinuityMarkers)
+            QueueMarker(d);
+        _toRaise.Add(d);
+    }
+
+    /// <summary>
+    /// [T76] Queue the viewer marker for <paramref name="d"/>, coalescing with the previous one while it is still
+    /// undrained and nothing has been queued after it. A scrub-bar drag seeks every render frame but the server
+    /// drains once per tick; without this each seek queued its own reliable marker with a full rebuild window
+    /// (up to <see cref="ReplayDiscontinuityWire.MaxRecordBytes"/>), dozens per drag.
+    ///
+    /// Folding is exact for the viewer: every kind clears transients, so the earlier marker's rebuild would be
+    /// wiped by the later one's clear anyway. What the merged marker keeps: the latest generation and target, the
+    /// earliest "from", a rebuild window only when the LATEST kind rebuilds (computed at the drain for the final
+    /// target), and a camera cut if either one cut. The one pair no single kind expresses, a seek/step followed by
+    /// a rewind start, goes out as a Seek with an empty window: it clears and cuts, and rebuilds nothing.
+    /// Host-side <see cref="Discontinuity"/> events are never coalesced.
+    /// </summary>
+    private void QueueMarker(in ReplayDiscontinuity d)
+    {
+        ReplayDiscontinuityKind kind = d.Kind;
+        double from = d.FromSeconds;
+        int last = _pendingEvents.Count - 1;
+        if (_hasDeferredMarker && last >= 0 && ReferenceEquals(_pendingEvents[last].Data, DeferredMarkerSlot))
+        {
+            if (ReplayDiscontinuityPolicy.CutsCamera(_deferredMarker.Kind) && !ReplayDiscontinuityPolicy.CutsCamera(kind))
+                kind = ReplayDiscontinuityKind.Seek;
+            from = _deferredMarker.FromSeconds;
+            _pendingEvents.RemoveAt(last);
+        }
+        else
+        {
+            EncodeDeferredMarker(); // recorded events follow it: it must go out on its own, in place
+        }
+        _deferredMarker = new ReplayDiscontinuity(kind, d.Generation, from, d.ToSeconds);
+        _deferredWindowed = ReplayDiscontinuityPolicy.RebuildsPresentation(d.Kind);
+        _hasDeferredMarker = true;
+        _pendingEvents.Add(new DemoEventPacket(DeferredMarkerSlot, reliable: true));
+    }
+
+    /// <summary>Encode the deferred marker into its placeholder slot (lock held). The rebuild window is collected
+    /// here, once, for the marker's final target.</summary>
+    private void EncodeDeferredMarker()
+    {
+        if (!_hasDeferredMarker)
+            return;
+        _hasDeferredMarker = false;
+        int slot = _pendingEvents.FindLastIndex(static e => ReferenceEquals(e.Data, DeferredMarkerSlot));
+        if (slot < 0)
+            return;
+        _rebuildScratch.Clear();
+        if (_deferredWindowed)
+            CollectRebuildWindow(_origin + _deferredMarker.ToSeconds, _rebuildScratch);
+        _pendingEvents[slot] = new DemoEventPacket(ReplayDiscontinuityWire.Encode(_deferredMarker, _rebuildScratch), reliable: true);
+        _rebuildScratch.Clear();
+    }
+
+    /// <summary>
+    /// The notification packets (ReliableBundle: kill feed, centerprints, announcements) recorded in
+    /// (target − <see cref="RebuildWindowSeconds"/>, target], oldest first, each with its age at the target — exactly
+    /// the notifications linear playback would have delivered over that span. Effect and sound bundles are left out:
+    /// they are the transients a seek clears, and re-firing them is what §7 forbids. Reads the file directly from the
+    /// keyframe before the window; the live cursor and entity state are untouched.
+    /// </summary>
+    private void CollectRebuildWindow(double targetTime, List<ReplayRebuildRecord> into)
+    {
+        if (_rebuildWindow <= 0.0)
+            return;
+        // Never reach back to the priming frame: playback applies the first frame with events suppressed (it is
+        // the state the replay boots into, before any viewer is connected), so linear play never delivers events
+        // stamped on it and a rebuild must not invent them.
+        double windowStart = Math.Max(targetTime - _rebuildWindow, _origin);
+        long c = _reader.TryFindKeyframeAtOrBefore((float)windowStart, out DemoFormat.KeyframeIndexEntry key)
+            ? key.Offset
+            : _reader.FirstFrameOffset;
+        while (_reader.TryPeekFrameHead(c, out DemoFrameType type, out _, out float t, out long next))
+        {
+            if (t > targetTime + _epsilon)
+                break;
+            if (type != DemoFrameType.Event || t <= windowStart)
+            {
+                c = next;
+                continue;
+            }
+            if (!_reader.ReadFrameAt(ref c, out DemoFrame frame))
+                break;
+            (byte[] packet, _) = DemoFormat.DecodeEventFrame(frame.Payload);
+            if (DemoEventIndex.Classify(packet) != DemoEventKind.ReliableBundle)
+                continue;
+            DemoEventIndex.RemapEntityIds(packet, RemapEventEntityId); // none today; keeps future types honest
+            into.Add(new ReplayRebuildRecord((float)Math.Max(0.0, targetTime - t), packet));
+        }
+    }
+
+    /// <summary>Raise the discontinuities queued under the lock, outside it (a handler may call back in).</summary>
+    private void RaisePending()
+    {
+        ReplayDiscontinuity[] batch;
+        lock (_sync)
+        {
+            if (_toRaise.Count == 0)
+                return;
+            batch = _toRaise.ToArray();
+            _toRaise.Clear();
+        }
+        Action<ReplayDiscontinuity>? handler = Discontinuity;
+        if (handler is null)
+            return;
+        foreach (ReplayDiscontinuity d in batch)
+            handler(d);
+    }
+
+    private void QueueEvent(byte[] payload)
+    {
+        (byte[] packet, bool reliable) = DemoFormat.DecodeEventFrame(payload);
+        if (packet.Length == 0)
+            return;
+        // DecodeEventFrame hands back a fresh array, so the remap may patch it in place.
+        if (DemoEventIndex.RemapEntityIds(packet, RemapEventEntityId) == DemoEventKind.Unknown
+            && _unknownEventLogged.Add(packet[0]))
+            Log?.Invoke($"[DemoPlayback] event packet type {packet[0]} has no decoder; replaying it with recorded entity ids");
+        _pendingEvents.Add(new DemoEventPacket(packet, reliable));
+    }
+
+    private static readonly Func<int, int> RemapEventEntityId = RemapId;
+
+    /// <inheritdoc />
+    public void CopyEntities(Dictionary<int, NetEntityState> into, float replayServerTime)
+    {
+        lock (_sync)
+        {
+            double target = _origin + _playhead;
+            double fraction = 0.0;
+            if (Interpolate && target > _currentTime + _epsilon)
+            {
+                EnsureNext();
+                if (_nextValid && _nextTime > _currentTime)
+                    fraction = Math.Clamp((target - _currentTime) / (_nextTime - _currentTime), 0.0, 1.0);
+            }
+            bool lerp = fraction > 0.0;
+            double sampledAt = lerp ? _currentTime + fraction * (_nextTime - _currentTime) : _currentTime;
+            UpdateTimeOffset(replayServerTime - sampledAt);
+
+            foreach (KeyValuePair<int, NetEntityState> kv in _current)
+            {
+                NetEntityState s = kv.Value;
+                if (lerp && _nextChanged.TryGetValue(kv.Key, out NetEntityState n) && !_nextRemoved.Contains(kv.Key)
+                    && CanBlend(s, n))
+                    s = Blend(s, n, (float)fraction);
+
+                // A recorded one-tick Teleported is delivered once, not on every repeat of the same frame (slow
+                // motion repeats it), or the client would snap through what should be a smooth interpolation.
+                bool teleported = _teleportNextCopy || _fold.Contains(kv.Key)
+                    || (!_copiedSinceApply && (s.Flags & NetEntityFlags.Teleported) != 0);
+                s.Flags = teleported ? s.Flags | NetEntityFlags.Teleported : s.Flags & ~NetEntityFlags.Teleported;
+
+                RebaseTimes(kv.Key, ref s);
+
+                int id = RemapId(kv.Key);
+                s.EntNum = id;
+                if (s.Owner > 0)
+                    s.Owner = RemapId(s.Owner); // owner references live in the same recorded id space
+                into[id] = s;
+            }
+            _teleportNextCopy = false;
+            _fold.Clear();
+            _copiedSinceApply = true;
+            _rebuiltSinceCopy = false;
+        }
+    }
+
+    /// <summary>Decode the next entity frame after the cursor against <see cref="_current"/> (changed entities
+    /// only). Cached per cursor position; a rebuild invalidates it.</summary>
+    private void EnsureNext()
+    {
+        if (_nextComputedFor == _cursor)
+            return;
+        _nextComputedFor = _cursor;
+        _nextValid = false;
+        long c = _cursor;
+        while (_reader.TryPeekFrameHead(c, out DemoFrameType type, out _, out float t, out long next))
+        {
+            if (type is DemoFrameType.Keyframe or DemoFrameType.Snapshot)
+            {
+                if (!_reader.ReadFrameAt(ref c, out DemoFrame frame))
+                    return;
+                if (type == DemoFrameType.Snapshot)
+                {
+                    DemoFormat.ReadSnapshotDelta(frame.Payload, _current, _nextChanged, _nextRemoved);
+                }
+                else
+                {
+                    DemoFormat.DecodeKeyframe(frame.Payload, _nextChanged);
+                    _nextRemoved.Clear();
+                }
+                _nextTime = t;
+                _nextValid = true;
+                return;
+            }
+            c = next;
+        }
+    }
+
+    private static bool CanBlend(in NetEntityState a, in NetEntityState b)
+        => (b.Flags & NetEntityFlags.Teleported) == 0
+           && a.Kind == b.Kind
+           && ((a.Flags ^ b.Flags) & NetEntityFlags.SpawnParity) == 0   // a respawn between the two ticks
+           && Vector3.DistanceSquared(a.Origin, b.Origin) < MaxLerpDistance * MaxLerpDistance;
+
+    /// <summary>Blend the continuous motion fields; everything discrete (frame, model, flags, health) stays at the
+    /// earlier tick until the playhead reaches the later one, exactly as forward play would show it.</summary>
+    private static NetEntityState Blend(NetEntityState a, in NetEntityState b, float f)
+    {
+        a.Origin = Vector3.Lerp(a.Origin, b.Origin, f);
+        a.Velocity = Vector3.Lerp(a.Velocity, b.Velocity, f);
+        a.Angles = new Vector3(LerpAngle(a.Angles.X, b.Angles.X, f), LerpAngle(a.Angles.Y, b.Angles.Y, f),
+            LerpAngle(a.Angles.Z, b.Angles.Z, f));
+        return a;
+    }
+
+    /// <summary>Shortest-arc degree lerp (so 350° → 10° turns 20°, not 340°).</summary>
+    public static float LerpAngle(float a, float b, float f)
+    {
+        float d = ((b - a) % 360f + 540f) % 360f - 180f;
+        return a + d * f;
+    }
+
+    // =====================================================================================
+    //  Recording clock → replay clock ([T76], plan §3.5)
+    // =====================================================================================
+
+    /// <summary>
+    /// The offset from recorded server time to replay-world time is <c>replayNow − recordedNow</c>. It is
+    /// "sticky": updated only when it drifts by about a tick. At 1× the playhead and the replay sim clock advance
+    /// together and the offset only jitters by the sub-tick phase between them; re-deriving it every snapshot
+    /// would change every rebased field (and the status-effect blob bytes) every tick for no visible gain. While
+    /// paused or slowed the offset grows each tick and IS re-derived, which is what freezes or slows the phases.
+    /// </summary>
+    private void UpdateTimeOffset(double candidate)
+    {
+        if (!_haveTimeOffset || Math.Abs(candidate - _timeOffset) >= _tickPeriod * 0.99)
+        {
+            _timeOffset = candidate;
+            _haveTimeOffset = true;
+        }
+    }
+
+    /// <summary>0 means "none" in every time field (no action, no orb, never hit), so it stays 0.</summary>
+    private float RebasePhase(float recorded) => recorded == 0f ? 0f : (float)(recorded + _timeOffset);
+
+    /// <summary>
+    /// Two classes of absolute-time field, rebased differently:
+    /// <list type="bullet">
+    ///   <item>Phase/countdown fields the client compares against its clock (<c>now − AnimActionTime</c>,
+    ///   <c>OrbExpire − now</c>, <c>NadeDarknessTime − now</c>, status-effect expiries) follow the live offset,
+    ///   so the phase the client computes equals the recorded phase at the playhead (frozen while paused).</item>
+    ///   <item>Edge-triggered fields (<c>HitTime</c>, <c>TypeHitTime</c>, <c>KillTime</c>) are compared only for
+    ///   CHANGE by <c>HitSoundLogic</c>. A moving offset would make them change every tick (a hit sound per
+    ///   frame), so their output is latched: it moves only when the recorded value changes during forward play,
+    ///   and holds across seeks and rewind steps (events fire forward only, spec §7 — a rewind across a frag does
+    ///   not play the kill sound backwards).</item>
+    /// </list>
+    /// </summary>
+    private void RebaseTimes(int recordedId, ref NetEntityState s)
+    {
+        s.AnimActionTime = RebasePhase(s.AnimActionTime);
+        s.OrbExpire = RebasePhase(s.OrbExpire);
+        s.NadeDarknessTime = RebasePhase(s.NadeDarknessTime);
+        if (s.StatusEffects is { Length: > 0 } blob)
+            s.StatusEffects = RebaseStatusBlob(recordedId, blob);
+
+        if (s.HitTime == 0f && s.TypeHitTime == 0f && s.KillTime == 0f && !_edgeTimes.ContainsKey(recordedId))
+            return;
+        ref EdgeTimes e = ref CollectionsMarshal.GetValueRefOrAddDefault(_edgeTimes, recordedId, out bool existed);
+        if (!existed)
+        {
+            e.RecHit = s.HitTime; e.OutHit = RebasePhase(s.HitTime);
+            e.RecTypeHit = s.TypeHitTime; e.OutTypeHit = RebasePhase(s.TypeHitTime);
+            e.RecKill = s.KillTime; e.OutKill = RebasePhase(s.KillTime);
+        }
+        else
+        {
+            LatchEdge(ref e.RecHit, ref e.OutHit, s.HitTime);
+            LatchEdge(ref e.RecTypeHit, ref e.OutTypeHit, s.TypeHitTime);
+            LatchEdge(ref e.RecKill, ref e.OutKill, s.KillTime);
+        }
+        s.HitTime = e.OutHit;
+        s.TypeHitTime = e.OutTypeHit;
+        s.KillTime = e.OutKill;
+    }
+
+    private void LatchEdge(ref float rec, ref float output, float recorded)
+    {
+        if (recorded == rec)
+            return;
+        rec = recorded;
+        if (!_rebuiltSinceCopy)
+            output = RebasePhase(recorded);
+    }
+
+    private byte[] RebaseStatusBlob(int recordedId, byte[] blob)
+    {
+        if (_statusBlobs.TryGetValue(recordedId, out (byte[] Source, double Offset, byte[] Rebased) cached)
+            && ReferenceEquals(cached.Source, blob) && cached.Offset == _timeOffset)
+            return cached.Rebased;
+        byte[] rebased = RebaseStatusEffectTimes(blob, _timeOffset);
+        _statusBlobs[recordedId] = (blob, _timeOffset, rebased);
+        return rebased;
+    }
+
+    /// <summary>
+    /// Shift every positive expiry time in a <c>StatusEffectsCatalog.Write</c> blob by <paramref name="offset"/>
+    /// (≤ 0 is the port's "permanent" convention and stays). Walks the same major/minor bitmap layout as
+    /// <c>StatusEffectsCatalog.Read</c>; a truncated blob is shifted as far as it decodes. Returns a copy.
+    /// </summary>
+    public static byte[] RebaseStatusEffectTimes(byte[] blob, double offset)
+    {
+        byte[] result = (byte[])blob.Clone();
+        if (result.Length == 0)
+            return result;
+        int p = 0;
+        int majorBits = result[p++];
+        for (int i = 0; i < StatusEffectsCatalog.GroupsMajor; i++)
+        {
+            if ((majorBits & (1 << i)) == 0) continue;
+            if (p >= result.Length) break;
+            int minorBits = result[p++];
+            for (int j = 0; j < StatusEffectsCatalog.GroupsMinor; j++)
+            {
+                if ((minorBits & (1 << j)) == 0) continue;
+                if (p + 5 > result.Length) return result;
+                float t = BinaryPrimitives.ReadSingleLittleEndian(result.AsSpan(p, 4));
+                if (t > 0f)
+                    BinaryPrimitives.WriteSingleLittleEndian(result.AsSpan(p, 4), (float)(t + offset));
+                p += 5; // float time + byte flags
+            }
+        }
+        return result;
     }
 
     /// <summary>Recorded → replay id: recorded player ids (below the non-player entity base) are offset into
@@ -234,5 +948,9 @@ public sealed class DemoPlayback : IReplayEntitySource, IDisposable
     public static int RemapId(int recordedId)
         => recordedId < DemoFormat.LiveEntityIdBase ? recordedId + DemoFormat.ReplayPlayerIdOffset : recordedId;
 
-    public void Dispose() => _reader.Dispose();
+    public void Dispose()
+    {
+        lock (_sync)
+            _reader.Dispose();
+    }
 }

@@ -261,6 +261,17 @@ public static class DemoFormat
 
     /// <summary>Apply a delta-snapshot payload onto <paramref name="state"/> (mutated in place).</summary>
     public static void ApplySnapshotDelta(ReadOnlySpan<byte> payload, Dictionary<int, NetEntityState> state)
+        => ApplySnapshotDelta(payload, state, discontinuous: null);
+
+    /// <summary>
+    /// Apply a delta-snapshot payload onto <paramref name="state"/>, also reporting every id whose motion is
+    /// DISCONTINUOUS across this frame into <paramref name="discontinuous"/>: removed, spawned (no baseline),
+    /// or carrying <see cref="NetEntityFlags.Teleported"/> afterwards. Playback folds several recorded frames
+    /// into one injected set on fast-forward, hitches and every rewind step ([T76]); without this the one-tick
+    /// Teleported stamp of a skipped frame (a respawn) is lost and the client lerps the model across the map.
+    /// </summary>
+    public static void ApplySnapshotDelta(ReadOnlySpan<byte> payload, Dictionary<int, NetEntityState> state,
+        ISet<int>? discontinuous)
     {
         var r = new BitReader(payload);
         int removed = r.ReadUShort();
@@ -269,17 +280,53 @@ public static class DemoFormat
             int id = r.ReadUShort();
             if (r.BadRead) return;
             state.Remove(id);
+            discontinuous?.Add(id);
         }
         int changed = r.ReadUShort();
         for (int i = 0; i < changed; i++)
         {
             int entNum = r.ReadUShort();
-            NetEntityState baseline = state.TryGetValue(entNum, out NetEntityState b)
-                ? b : NetEntityState.Empty(entNum);
+            bool had = state.TryGetValue(entNum, out NetEntityState b);
+            NetEntityState baseline = had ? b : NetEntityState.Empty(entNum);
             NetEntityState s = EntityStateCodec.ReadDelta(ref r, baseline);
             if (r.BadRead) return;
             s.EntNum = entNum;
             state[entNum] = s;
+            if (discontinuous is not null && (!had || (s.Flags & NetEntityFlags.Teleported) != 0))
+                discontinuous.Add(entNum);
+        }
+    }
+
+    /// <summary>
+    /// Decode a delta-snapshot payload WITHOUT mutating its baseline: the entities it changes or spawns land in
+    /// <paramref name="changed"/> (cleared first, full post-delta states) and the ids it removes in
+    /// <paramref name="removed"/>. Playback uses this to peek the NEXT recorded frame for sub-tick
+    /// interpolation ([T76]) — only the entities that actually move between two ticks are decoded, so the
+    /// look-ahead costs one delta decode, not a copy of the whole entity set.
+    /// </summary>
+    public static void ReadSnapshotDelta(ReadOnlySpan<byte> payload, IReadOnlyDictionary<int, NetEntityState> baseline,
+        Dictionary<int, NetEntityState> changed, ISet<int> removed)
+    {
+        changed.Clear();
+        removed.Clear();
+        var r = new BitReader(payload);
+        int removedCount = r.ReadUShort();
+        for (int i = 0; i < removedCount; i++)
+        {
+            int id = r.ReadUShort();
+            if (r.BadRead) return;
+            removed.Add(id);
+        }
+        int changedCount = r.ReadUShort();
+        for (int i = 0; i < changedCount; i++)
+        {
+            int entNum = r.ReadUShort();
+            NetEntityState b = baseline.TryGetValue(entNum, out NetEntityState have)
+                ? have : NetEntityState.Empty(entNum);
+            NetEntityState s = EntityStateCodec.ReadDelta(ref r, b);
+            if (r.BadRead) return;
+            s.EntNum = entNum;
+            changed[entNum] = s;
         }
     }
 

@@ -69,6 +69,16 @@ public partial class DamageTextLayer : Control
         MouseFilter = MouseFilterEnum.Ignore;
     }
 
+    /// <summary>[T76] Drop every floating damage number (replay ClearTransients, spec §7).</summary>
+    public void Clear()
+    {
+        if (_items.Count == 0)
+            return;
+        _items.Clear();
+        _screenCount = 0;
+        QueueRedraw();
+    }
+
     public override void _Process(double delta)
     {
         using var _scope = FrameProfiler.Scope("damagetext"); // [profiling] §18: out of proc:other

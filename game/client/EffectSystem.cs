@@ -5,6 +5,7 @@ using VortexArena.Common.Framework;
 using VortexArena.Common.Gameplay;
 using VortexArena.Common.Services;
 using VortexArena.Engine.Collision;
+using VortexArena.Engine.Effects;
 using VortexArena.Engine.Particles;
 using VortexArena.Game.Client.Particles;
 using VortexArena.Game.Loaders;
@@ -95,6 +96,10 @@ public partial class EffectSystem : Node3D
     // no-op) and Track's cull consults it to release rather than free an early-culled burst.
     private readonly Dictionary<GpuParticles3D, (EffectClass, int)> _burstKey = new();
     private const int MaxPooledPerKey = 24; // cap idle nodes retained per (class,tint) bucket
+    // [T76] One lease per rent of a pooled burst. ScheduleRelease's timer captures the lease and releases only
+    // while it is still current: a burst returned early (Track's cull, ClearTransients on a replay seek) and
+    // re-rented by a new effect must not be parked by the stale timer from its previous life.
+    private readonly PoolLeases<GpuParticles3D> _burstLease = new();
 
     // =================================================================================================
     //  effectinfo.txt-driven path (T20): the real parsed catalog and the decal/casing sub-systems.
@@ -1150,7 +1155,10 @@ public partial class EffectSystem : Node3D
         particles.Emitting = true; // arm LAST
 
         if (pool)
+        {
             _burstKey[particles] = (kind, ColorKey5(tint.Color));
+            _burstLease.Rent(particles);
+        }
     }
 
     /// <summary>(3.2-1) Pop an idle burst node for (class, 5-bit tint) from the free-list, or build a fresh one
@@ -1181,6 +1189,7 @@ public partial class EffectSystem : Node3D
         // Not currently a live tracked burst (already pooled / never pooled) -> nothing to do.
         if (!_burstKey.Remove(p, out (EffectClass, int) key))
             return;
+        _burstLease.End(p); // any release timer still armed for this rent is now stale
 
         p.Emitting = false;
         p.Visible = false;
@@ -2434,6 +2443,41 @@ public partial class EffectSystem : Node3D
         }
     }
 
+    /// <summary>
+    /// [T76] Drop every transient this system owns (replay ClearTransients, spec §7): live particle bursts (both
+    /// backends and the heuristic path), effect lights, fireball spheres, decals of both kinds, casings and gibs.
+    /// Persistent map emitters are not owned here and keep running. Pooled bursts go back to their pool (ending their
+    /// lease, so their armed release timers turn into no-ops even after the node is re-rented); non-pooled nodes are freed (their free timers check validity).
+    /// </summary>
+    public void ClearTransients()
+    {
+        while (_live.TryDequeue(out Node3D? node))
+        {
+            if (!GodotObject.IsInstanceValid(node))
+                continue;
+            if (node is GpuParticles3D burst && _burstKey.ContainsKey(burst))
+                ReleaseBurst(burst);
+            else
+                node.QueueFree();
+        }
+        foreach (var blast in _fireballBlasts)
+            if (GodotObject.IsInstanceValid(blast.Model))
+                blast.Model.QueueFree();
+        _fireballBlasts.Clear();
+        foreach (FxLight l in _liveFxLights)
+        {
+            LightBudget.SetOwnerVisible(l.Node, false);
+            _freeFxLights.Enqueue(l);
+        }
+        _liveFxLights.Clear();
+        FaithfulParticles?.Clear();
+        ModernParticles?.Clear();
+        Splats?.Clear();
+        Decals?.Clear();
+        Casings?.Clear();
+        Gibs?.Clear();
+    }
+
     /// <summary>The parent node's linger time: the longest particle life across its blocks plus a fade margin.</summary>
     private static float InfoParentLinger(IReadOnlyList<EffectInfoEmitter> blocks)
     {
@@ -2491,8 +2535,9 @@ public partial class EffectSystem : Node3D
     }
 
     /// <summary>(3.2-1) Like <see cref="ScheduleFree"/> but returns the finished burst to the pool instead of
-    /// freeing it. Mirrors ScheduleFree's SceneTreeTimer mechanism; the timeout calls <see cref="ReleaseBurst"/>,
-    /// which is idempotent so a node already released by the Track-cull is handled harmlessly.</summary>
+    /// freeing it. Mirrors ScheduleFree's SceneTreeTimer mechanism; the timeout calls <see cref="ReleaseBurst"/>
+    /// only while the rent it was armed for is still current (<see cref="_burstLease"/>), so a node released
+    /// early (Track-cull, ClearTransients) and re-rented is not parked by this stale timer.</summary>
     private void ScheduleRelease(GpuParticles3D node, float seconds)
     {
         SceneTree? tree = IsInsideTree() ? GetTree() : node.GetTree();
@@ -2502,8 +2547,15 @@ public partial class EffectSystem : Node3D
             ReleaseBurst(node);
             return;
         }
+        // [T76] Generation-checked: if the node was released some other way and re-rented before this fires,
+        // the lease has moved on and this timer must leave the new effect alone.
+        ulong lease = _burstLease.Current(node);
         SceneTreeTimer timer = tree.CreateTimer(seconds);
-        timer.Timeout += () => ReleaseBurst(node);
+        timer.Timeout += () =>
+        {
+            if (_burstLease.IsCurrent(node, lease))
+                ReleaseBurst(node);
+        };
     }
 
     /// <summary>(3.2-1) On teardown, free every idle node still parked in the burst pool. Pooled idle nodes are
@@ -2522,5 +2574,6 @@ public partial class EffectSystem : Node3D
         }
         _burstPool.Clear();
         _burstKey.Clear();
+        _burstLease.Clear();
     }
 }

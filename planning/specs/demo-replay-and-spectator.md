@@ -257,6 +257,17 @@ Effects, sounds, and notifications are fire-and-forget — there is no "un-fire.
 
 Client side, `ClientWorld`/`EffectSystem`/sound pools gain a `ClearTransients()` entry the replay host calls on seek.
 
+**Implemented (T76, 2026-12-16).** Every discontinuity (seek, backward `demo_step`, smooth-rewind start and
+settle) is a numbered `ReplayDiscontinuity` on `IReplayTimeline` (`src/VortexArena.Net/Replay/`). `DemoPlayback`
+queues it into the recorded event stream as a reliable `NetControl.ReplayDiscontinuity` marker
+(`ReplayDiscontinuityWire`), so a remote relay viewer gets it exactly like the in-process listen-server viewer.
+The marker carries the notification packets of `(target − demo_seek_rebuild_window, target]` (default 5 s) with
+their ages; the viewer (`ReplayPresentationReset` → `NetGame.Replay.cs`) clears transients (`ClientWorld`,
+`EffectSystem` + decals/gibs/casings/particles, beams, both sound paths, kill feed, centerprints, announcer queue,
+damage numbers), cuts the spectator camera on seek/step, then re-applies the notifications silently and
+backdated. Loops are stopped and restart from the recorded keepalives; reconstructing them on a paused frame
+waits for the v3 loop-sound index (T78, `RebuildFinished` hook).
+
 ---
 
 ## 8. Spectator camera modes (client-side)
@@ -319,6 +330,11 @@ enum SpectatorMode { FreeFly, Follow, Director }
   `DemoPlayback` directly. For a **shared replay** (multiple viewers, one timeline), time control is a server-side
   admin action over the existing `ClientCommand` channel (`demo_*` commands); camera mode stays per-viewer. Build
   the local case first.
+- **Implemented (T76, 2026-12-16):** every bar action is a console command over `IReplayTimeline` —
+  `demo_pause`, `demo_seek <s|m:ss|±rel|pct%>`, `demo_speed <f>` (negative = rewind, 0 = pause), `demo_slower`/
+  `demo_faster`, `demo_step [±n]`, `demo_time`, and `demo_at <t> <cmd…>` / `demo_at_clear` (playhead-clock
+  triggers). Keys come from a replay-only layer edited with `demo_bind <key> <cmd>` / `demo_unbind`
+  (defaults: P, [ ], comma/period, R, PgUp/PgDn, Home; the arrows stay free-fly movement).
 
 ---
 

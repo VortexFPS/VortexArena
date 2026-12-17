@@ -81,7 +81,7 @@ public class DemoFormatTests
     private static Dictionary<int, NetEntityState> Sample(DemoPlayback pb)
     {
         var into = new Dictionary<int, NetEntityState>();
-        pb.CopyEntities(into);
+        pb.CopyEntities(into, replayServerTime: 0f);
         return into;
     }
 
@@ -112,38 +112,34 @@ public class DemoFormatTests
         using var ms = new MemoryStream();
         List<Dictionary<int, NetEntityState>> expected = RecordScene(ms, seconds: 4f);
 
-        // forward play to an arbitrary mid-demo target…
-        float target = 2.5f;
+        // An arbitrary mid-demo target that lies on a recorded tick (2.5 s × 72 = tick 180), reached three ways:
+        // an instant seek, forward play in render-sized steps, and one big Advance. All three must show the
+        // recorded tick-180 set exactly ([T76]: this test used to build `expected` and never look at it).
+        const double target = 2.5;
+        const int targetTick = 180;
+
         ms.Position = 0;
-        using (var forward = new DemoPlayback(ms, leaveOpen: true))
-        {
-            forward.Advance(target);
-            // …and an instant seek to the same target on a fresh playback…
-            ms.Position = 0;
-            using var seeker = new DemoPlayback(ms, leaveOpen: true);
-            seeker.Seek(target);
+        using var seeker = new DemoPlayback(ms, leaveOpen: true);
+        Assert.True(seeker.Seek(target));
+        Dictionary<int, NetEntityState> seeked = Sample(seeker);
+        AssertSetsEqual(expected[targetTick], seeked, DemoFormat.ReplayPlayerIdOffset);
+        // every entity in the first post-seek sample snaps (Teleported) instead of lerping the jump
+        foreach (NetEntityState s in seeked.Values)
+            Assert.True((s.Flags & NetEntityFlags.Teleported) != 0, "post-seek entity not flagged Teleported");
+        // the flag is one-shot: the next sample interpolates normally again
+        foreach (NetEntityState s in Sample(seeker).Values)
+            Assert.True((s.Flags & NetEntityFlags.Teleported) == 0);
 
-            Dictionary<int, NetEntityState> seeked = Sample(seeker);
-            // seek determinism (spec §12): identical state to forward play at the same playhead
-            Dictionary<int, NetEntityState> played = Sample(forward);
-            Assert.Equal(played.Count, seeked.Count);
-            foreach (KeyValuePair<int, NetEntityState> kv in played)
-            {
-                Assert.True(seeked.ContainsKey(kv.Key));
-                NetEntityState s = seeked[kv.Key];
-                // every entity in the first post-seek sample snaps (Teleported) instead of lerping the jump
-                Assert.True((s.Flags & NetEntityFlags.Teleported) != 0, "post-seek entity not flagged Teleported");
-                s.Flags &= ~NetEntityFlags.Teleported;
-                NetEntityState p = kv.Value;
-                p.Flags &= ~NetEntityFlags.Teleported;
-                Assert.Equal(EntityField.None, NetEntityState.Diff(p, s));
-            }
+        ms.Position = 0;
+        using var stepped = new DemoPlayback(ms, leaveOpen: true);
+        for (int i = 0; i < 250; i++)
+            stepped.Advance(0.01); // 100 fps render deltas
+        AssertSetsEqual(expected[targetTick], Sample(stepped), DemoFormat.ReplayPlayerIdOffset);
 
-            // the flag is one-shot: the next sample interpolates normally again
-            foreach (NetEntityState s in Sample(seeker).Values)
-                Assert.True((s.Flags & NetEntityFlags.Teleported) == 0);
-        }
-        _ = expected;
+        ms.Position = 0;
+        using var jumped = new DemoPlayback(ms, leaveOpen: true);
+        jumped.Advance(target);
+        AssertSetsEqual(expected[targetTick], Sample(jumped), DemoFormat.ReplayPlayerIdOffset);
     }
 
     [Fact]
@@ -196,7 +192,9 @@ public class DemoFormatTests
         rec.Stop();
 
         ms.Position = 0;
-        using var pb = new DemoPlayback(ms, leaveOpen: true);
+        // Recorded-event windowing only; the [T76] discontinuity markers a seek also queues are covered in
+        // ReplayTimelineTests.
+        using var pb = new DemoPlayback(ms, leaveOpen: true) { DiscontinuityMarkers = false };
 
         // crossing the first event's timestamp emits exactly it, on the channel it was recorded from
         pb.Advance(0.75f);

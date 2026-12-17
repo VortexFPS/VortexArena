@@ -109,6 +109,31 @@ public sealed class HudNotifications
     /// and the countdown count).
     /// </summary>
     public void OnNotification(Notification? notif, MsgType type, string text, string[] strs, float[] flts)
+        => Route(notif, type, text, strs, flts, ageSeconds: 0, silent: false);
+
+    /// <summary>
+    /// [T76] Re-apply a recorded notification after a replay seek (spec §7, "same picture after any seek"): the
+    /// visible state (kill-feed line, centerprint, title) is restored <paramref name="ageSeconds"/> into its
+    /// lifetime, and nothing audible happens — the announcer line of a frag 3 s ago must not play again on every
+    /// scrub. Everything else routes exactly like a live notification, so the rebuilt feed is the live one.
+    /// </summary>
+    public void OnNotificationRebuild(Notification? notif, MsgType type, string text, string[] strs, float[] flts,
+        float ageSeconds)
+        => Route(notif, type, text, strs, flts, ageSeconds, silent: true);
+
+    /// <summary>[T76] Drop the transient notification state of the instant a replay jumped away from: kill-feed
+    /// lines, centerprint messages and queued announcer plays. The centerprint TITLE stays — it is set once at match
+    /// start, long before any rebuild window, and belongs to the match rather than to an instant.</summary>
+    public void ClearTransients()
+    {
+        _hud.Notify.Clear();
+        _hud.CenterPrint.ClearAll();
+        _announcerQueue.Clear();
+        _queueNextTime = 0;
+    }
+
+    private void Route(Notification? notif, MsgType type, string text, string[] strs, float[] flts,
+        float ageSeconds, bool silent)
     {
         // QC ARG_CS key-bind tokens (pass_key/nade_key/join_key): the server formatted these to a sentinel
         // because only the client knows its binds (Base resolves them CSQC-side via getcommandkey). Swap each
@@ -119,12 +144,14 @@ public sealed class HudNotifications
         switch (type)
         {
             case MsgType.Center:
-                ShowCenter(notif, text, flts);
+                ShowCenter(notif, text, flts, ageSeconds);
                 break;
             case MsgType.Info:
-                ShowInfo(notif, text, strs);
+                ShowInfo(notif, text, strs, ageSeconds);
                 break;
             case MsgType.Annce:
+                if (silent)
+                    break; // a rebuild restores what is SEEN; the voice belonged to the moment, which has passed
                 // The announcer "text" is the sound name (the server sent notif.Sound as the text). The
                 // notification's queuetime governs the queue spacing (QC notif.nent_queuetime).
                 PlayAnnouncer(!string.IsNullOrEmpty(text) ? text : notif?.Sound ?? "", notif?.Queuetime ?? 0f);
@@ -135,7 +162,7 @@ public sealed class HudNotifications
                 if (string.IsNullOrEmpty(text))
                     _hud.CenterPrint.ClearAll();
                 else
-                    _hud.CenterPrint.Kill(text);
+                    _hud.CenterPrint.Kill(text, ageSeconds); // [T76] a rebuilt kill is backdated like the push it retracts
                 break;
             case MsgType.CenterTitle:
                 // QC centerprint_SetTitle/_ClearTitle (announcer.qc Announcer_Gamestart): the gametype-name title
@@ -153,7 +180,7 @@ public sealed class HudNotifications
                 // QC raw centerprint() builtin (chat /tell, map/trigger .message, target_print, MOTD): push the
                 // literal text via centerprint_AddStandard (no cpid group).
                 if (!string.IsNullOrEmpty(text))
-                    _hud.CenterPrint.Add(text);
+                    _hud.CenterPrint.Add(text, ageSeconds);
                 break;
             default:
                 // MSG_MULTI/MSG_CHOICE are fanned out server-side into INFO/CENTER/ANNCE before the wire, so
@@ -216,7 +243,7 @@ public sealed class HudNotifications
     //  MSG_CENTER
     // =====================================================================================
 
-    private void ShowCenter(Notification? notif, string text, float[] flts)
+    private void ShowCenter(Notification? notif, string text, float[] flts, float ageSeconds = 0)
     {
         if (string.IsNullOrWhiteSpace(text))
             return;
@@ -239,7 +266,7 @@ public sealed class HudNotifications
                   : (flts.Length > 0 ? Math.Max(0, (int)flts[0]) : -1);
         }
 
-        _hud.CenterPrint.Push(text, duration, cpid, count);
+        _hud.CenterPrint.Push(text, duration, cpid, count, ageSeconds);
     }
 
     /// <summary>QC notification_item_centerprinttime (common/notifications/all.qh:310). The display time of
@@ -296,7 +323,7 @@ public sealed class HudNotifications
     //  MSG_INFO  (kill feed + info lines)
     // =====================================================================================
 
-    private void ShowInfo(Notification? notif, string text, string[] strs)
+    private void ShowInfo(Notification? notif, string text, string[] strs, float ageSeconds = 0)
     {
         // A kill-notify icon marks an obituary (QC: MSG_INFO entries with an icon go to HUD_Notify with the
         // weapon/death pic). Murders carry s1=victim, s2=attacker (notifications/all.inc DEATH_MURDER args);
@@ -307,14 +334,14 @@ public sealed class HudNotifications
             bool murder = strs.Length >= 2 && !string.IsNullOrEmpty(strs[1]);
             string victim = strs[0];
             string? attacker = murder ? strs[1] : null;
-            _hud.Notify.Push(attacker, victim, icon);
+            _hud.Notify.Push(attacker, victim, icon, ageSeconds);
             return;
         }
 
         // Non-kill info (connects, scores, item lines): show as a plain right-aligned line (attacker-less),
         // which NotifyPanel renders as the victim slot alone. Color codes in the text are honored.
         if (!string.IsNullOrWhiteSpace(text))
-            _hud.Notify.Push(null, text, "");
+            _hud.Notify.Push(null, text, "", ageSeconds);
     }
 
     // =====================================================================================

@@ -114,6 +114,15 @@ public partial class BeamRenderer : Node3D
     //  Mesh build + lifetime
     // =================================================================================================
 
+    /// <summary>[T76] Free every live beam/bolt now (replay ClearTransients, spec §7). Each beam is a child
+    /// MeshInstance3D whose fade tween is bound to it, so freeing the node ends the tween too.</summary>
+    public void Clear()
+    {
+        foreach (Node child in GetChildren())
+            if (child is MeshInstance3D beam && !beam.IsQueuedForDeletion())
+                beam.QueueFree();
+    }
+
     private Node3D? Spawn(List<NVec3> pathQuake, Color color, float width, float lifetime, bool flicker)
     {
         if (pathQuake.Count < 2)

@@ -61,6 +61,9 @@ public partial class CenterPrintPanel : HudPanel
     /// <summary>Show a standard message for the configured hud_panel_centerprint_time.</summary>
     public void Add(string text) => AddTimed(text, TimeCvar);
 
+    /// <summary>[T76] <see cref="Add(string)"/> backdated by <paramref name="ageSeconds"/> (a replay rebuild).</summary>
+    public void Add(string text, double ageSeconds) => Push(text, TimeCvar, "", -1, ageSeconds);
+
     /// <summary>
     /// Push a fully-formed centerprint line — the entry point the notification/net layer calls for a
     /// MSG_CENTER notification (after it has localized + arg-expanded the format string). Supports the
@@ -68,9 +71,15 @@ public partial class CenterPrintPanel : HudPanel
     /// replace/kill semantics: a new push with the same non-empty id replaces the existing one. A
     /// non-positive <paramref name="duration"/> makes the message sticky/forced (QC duration &lt; 0).
     /// </summary>
-    public void Push(string text, float duration = DefaultDuration, string id = "", int count = -1)
+    /// <para>[T76] <paramref name="ageSeconds"/> backdates the message: a replay seek rebuilds centerprints from
+    /// the recorded notifications of the last few seconds, and one that started 2 s before the target instant must
+    /// be 2 s into its lifetime (or countdown) — the next <see cref="_Process"/> applies the expiry/countdown rules
+    /// to the backdated times exactly as if it had been on screen all along.</para>
+    public void Push(string text, float duration = DefaultDuration, string id = "", int count = -1,
+        double ageSeconds = 0)
     {
         if (string.IsNullOrWhiteSpace(text)) return;
+        double start = _now - (double.IsFinite(ageSeconds) && ageSeconds > 0 ? ageSeconds : 0);
 
         // QC cpid: an id of an existing message replaces it in place (used by countdowns/announcements).
         if (!string.IsNullOrEmpty(id))
@@ -92,10 +101,10 @@ public partial class CenterPrintPanel : HudPanel
         {
             Text = StripEdgeNewlines(text),
             Id = id ?? "",
-            StartTime = _now,
+            StartTime = start,
             Duration = dur,
             // QC defers expire_time to the draw loop; sticky/forced (duration<0) never expires by time.
-            ExpireTime = dur > 0f ? _now + dur : double.PositiveInfinity,
+            ExpireTime = dur > 0f ? start + dur : double.PositiveInfinity,
             Count = count,
         };
         if (string.IsNullOrEmpty(msg.Text) && string.IsNullOrEmpty(msg.Id)) return;

@@ -249,6 +249,15 @@ public sealed partial class Decals : Node3D
         }));
     }
 
+    /// <summary>[T76] Free every live decal now (replay ClearTransients, spec §7): scorch marks from the instant a
+    /// replay jumped away from must not sit on the walls of the new one. Their fade tweens die with the nodes.</summary>
+    public void Clear()
+    {
+        while (_live.TryDequeue(out Decal? d))
+            if (GodotObject.IsInstanceValid(d))
+                d.QueueFree();
+    }
+
     private void Track(Decal decal)
     {
         _live.Enqueue(decal);

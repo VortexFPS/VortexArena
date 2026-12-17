@@ -132,6 +132,14 @@ public partial class ClientWorld
         return true;
     }
 
+    /// <summary>[T76] Replay ClearTransients on DarkPlaces' mixer: stop the world's dynamic sounds (one-shots and
+    /// entity loops) and forget the loop keys; static map speakers and local (HUD) sounds keep playing.</summary>
+    private void DpClearTransients()
+    {
+        DpSound().StopGameSounds();
+        _dpLoops.Clear();
+    }
+
     private void DpStopSound(int netId, int channel)
     {
         DpSound().StopSound(netId, channel > 0 ? channel : 1);

@@ -99,6 +99,9 @@ public sealed partial class ShellCasings : Node3D
 
     private readonly RubblePool<Casing> _pool = new();
 
+    /// <summary>[T76] Remove every live casing (replay ClearTransients, spec §7). The next frame hides the batches.</summary>
+    public void Clear() => _pool.Clear();
+
     // An opaque and a fading MultiMesh per kind. Each buffer can hold the shared pool's full live cap
     // without resizing. A casing occupies one slot in one batch, and VisibleInstanceCount limits draw work.
     private sealed class Batch

@@ -76,15 +76,19 @@ public partial class NotifyPanel : HudPanel
     /// on the victim side (the QC swaps attacker→victim in that case; here we simply leave attacker empty and
     /// only draw the victim). Names may contain <c>^N</c>/<c>^xRGB</c> codes.
     /// </summary>
-    public void Push(string? attacker, string victim, string icon = "")
+    /// <param name="ageSeconds">[T76] How long ago the line originally appeared: a replay seek rebuilds the feed
+    /// from the recorded notifications of the last few seconds, and a line that was 4 s old at the target instant
+    /// must be 4 s into its hold/fade, exactly as first playback showed it. 0 for a live line.</param>
+    public void Push(string? attacker, string victim, string icon = "", double ageSeconds = 0)
     {
         if (string.IsNullOrEmpty(victim)) return;
+        double age = double.IsFinite(ageSeconds) && ageSeconds > 0 ? ageSeconds : 0;
         _entries.Insert(0, new Entry
         {
             Attacker = attacker ?? "",
             Victim = victim,
             Icon = icon,
-            Time = _now,
+            Time = _now - age,
         });
         if (_entries.Count > MaxEntries)
             _entries.RemoveRange(MaxEntries, _entries.Count - MaxEntries);
@@ -98,6 +102,14 @@ public partial class NotifyPanel : HudPanel
     /// </summary>
     public void PushDeath(Notification death, string? attacker, string victim)
         => Push(attacker, victim, death?.Icon ?? "");
+
+    /// <summary>[T76] Drop every line (a replay seek: the feed is rebuilt for the new instant right after).</summary>
+    public void Clear()
+    {
+        if (_entries.Count == 0) return;
+        _entries.Clear();
+        QueueRedraw();
+    }
 
     public override void _Process(double delta)
     {

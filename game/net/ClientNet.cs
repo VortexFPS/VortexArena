@@ -308,6 +308,13 @@ public sealed class ClientNet : IDisposable
     /// <summary>Raised for each received notification (the client HUD shows the kill-feed / centerprint / announce).</summary>
     public event Action<NotificationEvent>? NotificationReceived;
 
+    /// <summary>[T76] Raised for each decoded replay-discontinuity marker (spec §7). The host clears transients and
+    /// feeds the marker's rebuild packets back through <see cref="ApplyReplayRebuildPacket"/>.</summary>
+    public event Action<VortexArena.Net.Replay.ReplayDiscontinuityMarker>? ReplayDiscontinuityReceived;
+
+    // ≥ 0 while a replay rebuild packet is being dispatched: the age stamped on the notifications it raises.
+    private float _rebuildAge = -1f;
+
     /// <summary>A decoded effect event (the client-side counterpart of <see cref="EffectRequest"/>).</summary>
     public readonly struct EffectEvent
     {
@@ -367,8 +374,13 @@ public sealed class ClientNet : IDisposable
         public readonly string Text;                 // pre-formatted message / announcer sound name
         public readonly string[] StringArgs;
         public readonly float[] FloatArgs;
-        public NotificationEvent(Notification? n, MsgType type, string text, string[] s, float[] f)
-        { Notification = n; Type = type; Text = text; StringArgs = s; FloatArgs = f; }
+        /// <summary>[T76] ≥ 0: a replay REBUILD of a notification that originally fired this many seconds before the
+        /// new playhead — show it that far into its lifetime and play nothing. −1: a live notification.</summary>
+        public readonly float RebuildAge;
+        public NotificationEvent(Notification? n, MsgType type, string text, string[] s, float[] f, float rebuildAge = -1f)
+        { Notification = n; Type = type; Text = text; StringArgs = s; FloatArgs = f; RebuildAge = rebuildAge; }
+
+        public bool IsRebuild => RebuildAge >= 0f;
     }
 
     public ClientNet(NetTransport.Client transport, IMovementStep movement, Func<InputCommand> sampleInput,
@@ -797,6 +809,10 @@ public sealed class ClientNet : IDisposable
                 }
                 break;
             case NetControl.ReliableBundle: HandleReliableBundle(ref r); break;
+            case NetControl.ReplayDiscontinuity:
+                if (Accepted && VortexArena.Net.Replay.ReplayDiscontinuityWire.Decode(data) is { } marker)
+                    ReplayDiscontinuityReceived?.Invoke(marker);
+                break;
             case NetControl.ServerPrint: HandleServerPrint(ref r); break;
             case NetControl.MapTransition:
                 if (Accepted && r.Remaining == 0 && MapTransitionReceivedAt == 0)
@@ -2021,6 +2037,29 @@ public sealed class ClientNet : IDisposable
         }
     }
 
+    /// <summary>
+    /// [T76] Dispatch one packet from a replay-discontinuity marker's rebuild window. Only notification bundles are
+    /// accepted (the replay host never puts anything else there; anything else from a misbehaving server is dropped
+    /// rather than dispatched, so a marker cannot smuggle a handshake or a snapshot). The notifications it raises
+    /// carry <see cref="NotificationEvent.RebuildAge"/> = <paramref name="ageSeconds"/>.
+    /// </summary>
+    public void ApplyReplayRebuildPacket(byte[] packet, float ageSeconds)
+    {
+        if (packet.Length == 0 || packet[0] != (byte)NetControl.ReliableBundle || !float.IsFinite(ageSeconds))
+            return;
+        var r = new BitReader(packet);
+        r.ReadByte();
+        _rebuildAge = Math.Max(0f, ageSeconds);
+        try
+        {
+            HandleReliableBundle(ref r);
+        }
+        finally
+        {
+            _rebuildAge = -1f;
+        }
+    }
+
     private void HandleReliableBundle(ref BitReader r)
     {
         int count = r.ReadUShort();
@@ -2039,7 +2078,7 @@ public sealed class ClientNet : IDisposable
                 return;
 
             Notification? notif = (notifId >= 0 && notifId < Notifications.Count) ? Notifications.ById(notifId) : null;
-            NotificationReceived?.Invoke(new NotificationEvent(notif, type, text, strs, flts));
+            NotificationReceived?.Invoke(new NotificationEvent(notif, type, text, strs, flts, _rebuildAge));
         }
     }
 

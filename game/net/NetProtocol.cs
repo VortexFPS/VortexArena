@@ -368,4 +368,10 @@ public enum NetControl : byte
 
     /// <summary>Server to client, reliable replacement of dynamic map portals.</summary>
     WarpzoneState = 39,
+
+    /// <summary>[T76] Replay host → viewer (reliable): the demo playhead jumped (seek, backward step, smooth rewind
+    /// start/settle). Clear transients, maybe cut the camera, then silently re-apply the notification packets it
+    /// carries. Layout: <see cref="VortexArena.Net.Replay.ReplayDiscontinuityWire"/> (which mirrors this value).
+    /// Only a replay host or relay sends it; unknown to old clients (dispatch falls through harmlessly).</summary>
+    ReplayDiscontinuity = 40,
 }

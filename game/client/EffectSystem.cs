@@ -2434,6 +2434,41 @@ public partial class EffectSystem : Node3D
         }
     }
 
+    /// <summary>
+    /// [T76] Drop every transient this system owns (replay ClearTransients, spec §7): live particle bursts (both
+    /// backends and the heuristic path), effect lights, fireball spheres, decals of both kinds, casings and gibs.
+    /// Persistent map emitters are not owned here and keep running. Pooled bursts go back to their pool (their
+    /// release timers are idempotent); non-pooled nodes are freed (their free timers check validity).
+    /// </summary>
+    public void ClearTransients()
+    {
+        while (_live.TryDequeue(out Node3D? node))
+        {
+            if (!GodotObject.IsInstanceValid(node))
+                continue;
+            if (node is GpuParticles3D burst && _burstKey.ContainsKey(burst))
+                ReleaseBurst(burst);
+            else
+                node.QueueFree();
+        }
+        foreach (var blast in _fireballBlasts)
+            if (GodotObject.IsInstanceValid(blast.Model))
+                blast.Model.QueueFree();
+        _fireballBlasts.Clear();
+        foreach (FxLight l in _liveFxLights)
+        {
+            LightBudget.SetOwnerVisible(l.Node, false);
+            _freeFxLights.Enqueue(l);
+        }
+        _liveFxLights.Clear();
+        FaithfulParticles?.Clear();
+        ModernParticles?.Clear();
+        Splats?.Clear();
+        Decals?.Clear();
+        Casings?.Clear();
+        Gibs?.Clear();
+    }
+
     /// <summary>The parent node's linger time: the longest particle life across its blocks plus a fade margin.</summary>
     private static float InfoParentLinger(IReadOnlyList<EffectInfoEmitter> blocks)
     {

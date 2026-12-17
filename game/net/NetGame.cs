@@ -2947,6 +2947,8 @@ public sealed partial class NetGame : Node3D
         }
         if (_client is not null)
             _client.NotificationReceived += OnNotificationReceived;
+        if (_client is not null)
+            _client.ReplayDiscontinuityReceived += OnReplayDiscontinuity; // [T76] seek → clear/cut/rebuild (NetGame.Replay.cs)
 
         // Minigames (QC cl_minigames.qc): the client-side coordinator drives the minigame board overlay + the
         // in-game menu off the S2C session snapshot and forwards board clicks / menu actions back as
@@ -3093,12 +3095,15 @@ public sealed partial class NetGame : Node3D
 
         // [T63·P2] Demo replay time-control bar: a scrub slider + play/pause + speed selector along the bottom,
         // driving the demo playhead directly (local single-viewer case, demo-replay §9). Replay only; on its own
-        // CanvasLayer above the HUD so the controls sit on top. Keybinds (space/←→/[ ]/,.) are handled in the bar.
+        // CanvasLayer above the HUD so the controls sit on top. Keys come from the replay key layer (demo_bind).
         if (IsReplay && _demoPlayback is not null)
         {
             var replayLayer = new CanvasLayer { Name = "ReplayUi", Layer = 6 };
             AddChild(replayLayer);
-            _replayBar = new VortexArena.Game.Hud.ReplayControlBar { Name = "ReplayControlBar", Playback = _demoPlayback };
+            _replayBar = new VortexArena.Game.Hud.ReplayControlBar
+            {
+                Name = "ReplayControlBar", Timeline = _demoPlayback, Keys = _replayKeys, RunCommand = line => RunCommand?.Invoke(line),
+            }; // [T76] keys/buttons run demo_* commands (NetGame.Replay.cs)
             replayLayer.AddChild(_replayBar);
         }
 
@@ -15144,7 +15149,7 @@ public sealed partial class NetGame : Node3D
     /// render center/info text too. HudNotifications routes by type internally.</summary>
     private void OnNotificationReceived(ClientNet.NotificationEvent e)
     {
-        if (_notifications is null)
+        if (_notifications is null || RouteReplayRebuildNotification(e)) // [T76] silent, backdated replay rebuild
             return;
         _notifications.OnNotification(e.Notification, e.Type, e.Text, e.StringArgs, e.FloatArgs);
     }

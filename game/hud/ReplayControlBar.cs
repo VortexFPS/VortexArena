@@ -1,33 +1,38 @@
 using System;
 using Godot;
-using VortexArena.Net.Demo;
+using VortexArena.Net.Replay;
 
 namespace VortexArena.Game.Hud;
 
 /// <summary>
 /// [T63·P2] Demo-replay time-control bar (demo-replay-and-spectator.md §9): a bottom-of-screen strip with a
-/// draggable scrub slider, play/pause, a speed selector, and a time readout, driving the demo
-/// <see cref="DemoPlayback"/> playhead directly (the local single-viewer case). Visible only in a replay.
+/// draggable scrub slider, rewind, play/pause, a speed selector, and a time readout over an
+/// <see cref="IReplayTimeline"/> (the local single-viewer case). Visible only in a replay.
 ///
-/// <para>Keybinds (handled here, chosen NOT to collide with the free-fly observer's WASD+mouse): <c>P</c> =
-/// pause/play, <c>←</c>/<c>→</c> = seek ∓5 s, <c>[</c>/<c>]</c> = slower/faster, <c>,</c>/<c>.</c> = step one frame,
-/// <c>R</c> = smooth rewind. The mouse slider/buttons work whenever the cursor is free (e.g. the in-game menu/console
-/// is open); a dedicated "free cursor for replay controls" toggle is a later polish item.</para>
+/// <para>[T76] Everything it does is a console command. Keys come from the replay key layer
+/// (<see cref="ReplayKeyLayer"/>, edited with <c>demo_bind</c>/<c>demo_unbind</c>: P pause, [ ] slower/faster,
+/// comma/period step one tick, R rewind, PgUp/PgDn ±5 s, Home to the start) and the buttons run the same
+/// commands, so anything the bar can do a cfg, an alias or a <c>demo_at</c> script can do too. Only the scrub
+/// slider talks to the timeline directly (one seek per drag event; routing that through the console would print a
+/// line per pixel). The old bar's defects are gone with it: its controls no longer take keyboard focus (a clicked
+/// slider used to eat the arrow keys and step 0.001 s per press), and its own speed index no longer disagrees with
+/// a speed set from the console.</para>
 /// </summary>
 public partial class ReplayControlBar : Control
 {
-    /// <summary>The demo playhead this bar drives. Set by the host before the node enters the tree.</summary>
-    public DemoPlayback? Playback { get; set; }
+    /// <summary>The timeline this bar shows and scrubs. Set by the host before the node enters the tree.</summary>
+    public IReplayTimeline? Timeline { get; set; }
 
-    private static readonly float[] SpeedLadder = { 0.25f, 0.5f, 1f, 2f, 4f };
-    private const float SeekStep = 5f;        // arrow-key seek, seconds
-    private const float FrameStep = 1f / 72f; // comma/period single-frame step (one 72 Hz tick)
+    /// <summary>The replay key layer (host-owned so <c>demo_bind</c> edits the same table). Null = no keys.</summary>
+    public ReplayKeyLayer? Keys { get; set; }
+
+    /// <summary>Runs a console command line (host: the shared interpreter's ExecuteLine, so aliases work).</summary>
+    public Action<string>? RunCommand { get; set; }
 
     private HSlider _scrub = null!;
     private Label _time = null!;
     private Label _speed = null!;
     private Button _playPause = null!;
-    private int _ladderIndex = 2; // 1×
     private bool _syncing;        // guard: distinguish our programmatic slider writes from a user drag
 
     public override void _Ready()
@@ -55,120 +60,86 @@ public partial class ReplayControlBar : Control
         _time = new Label { Text = "0:00 / 0:00", CustomMinimumSize = new Vector2(120, 0), VerticalAlignment = VerticalAlignment.Center };
         row.AddChild(_time);
 
-        _scrub = new HSlider { MinValue = 0, MaxValue = 1, Step = 0.001, SizeFlagsHorizontal = SizeFlags.ExpandFill, SizeFlagsVertical = SizeFlags.ShrinkCenter };
+        // FocusMode None: a clicked slider used to keep keyboard focus, so the arrow keys moved it by its Step
+        // (0.001 s) instead of reaching the binds — the "slider steals the arrows" defect.
+        _scrub = new HSlider
+        {
+            MinValue = 0, MaxValue = 1, Step = 0.01, SizeFlagsHorizontal = SizeFlags.ExpandFill,
+            SizeFlagsVertical = SizeFlags.ShrinkCenter, FocusMode = FocusModeEnum.None,
+        };
         _scrub.ValueChanged += OnScrubChanged;
         row.AddChild(_scrub);
 
-        row.AddChild(MakeButton("◀◀", Rewind, "Rewind (R)"));
-        _playPause = MakeButton("❚❚", TogglePause, "Play / Pause (P)");
+        row.AddChild(MakeButton("◀◀", "demo_speed -1", "Rewind"));
+        _playPause = MakeButton("❚❚", "demo_pause", "Play / Pause");
         row.AddChild(_playPause);
-        row.AddChild(MakeButton("«", Slower, "Slower ([)"));
+        row.AddChild(MakeButton("«", "demo_slower", "Slower"));
         _speed = new Label { Text = "1×", CustomMinimumSize = new Vector2(56, 0), HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
         row.AddChild(_speed);
-        row.AddChild(MakeButton("»", Faster, "Faster (])"));
+        row.AddChild(MakeButton("»", "demo_faster", "Faster"));
 
-        Visible = Playback is not null;
+        Visible = Timeline is not null;
     }
 
-    private static Button MakeButton(string text, Action onPressed, string tooltip)
+    private Button MakeButton(string text, string command, string tooltip)
     {
-        var b = new Button { Text = text, TooltipText = tooltip, CustomMinimumSize = new Vector2(44, 36) };
-        b.Pressed += onPressed;
+        var b = new Button
+        {
+            Text = text, TooltipText = $"{tooltip} ({command})", CustomMinimumSize = new Vector2(44, 36),
+            FocusMode = FocusModeEnum.None, // never hold keyboard focus (Space/Enter would re-press it)
+        };
+        b.Pressed += () => RunCommand?.Invoke(command);
         return b;
     }
 
     public override void _Process(double delta)
     {
-        if (Playback is null) return;
+        if (Timeline is not { } timeline) return;
+        using var _scope = VortexArena.Game.Client.FrameProfiler.Scope("replay.bar"); // house rule: per-frame node → scoped
 
-        double dur = Math.Max(0.001, Playback.DurationSeconds);
+        double dur = Math.Max(0.001, timeline.Duration);
+        double now = timeline.Time;
         _syncing = true;
         if (Math.Abs(_scrub.MaxValue - dur) > 1e-6) _scrub.MaxValue = dur;
-        _scrub.Value = Math.Clamp(Playback.PlayheadSeconds, 0, dur);
+        _scrub.Value = Math.Clamp(now, 0, dur);
         _syncing = false;
 
-        _time.Text = $"{Fmt(Playback.PlayheadSeconds)} / {Fmt(Playback.DurationSeconds)}";
-        _speed.Text = SpeedText(Playback);
-        _playPause.Text = Playback.Paused ? "▶" : "❚❚";
+        _time.Text = $"{Fmt(now)} / {Fmt(timeline.Duration)}";
+        _speed.Text = SpeedText(timeline);
+        _playPause.Text = timeline.Paused ? "▶" : "❚❚";
     }
 
     private void OnScrubChanged(double value)
     {
-        if (_syncing || Playback is null) return; // ignore our own _Process writes — only react to user drags
-        Playback.Seek((float)value);
+        if (_syncing || Timeline is null) return; // ignore our own _Process writes — only react to user drags
+        Timeline.Seek(value);
     }
 
     public override void _UnhandledInput(InputEvent @event)
     {
-        if (Playback is null || @event is not InputEventKey k || !k.Pressed || k.Echo) return;
-        bool handled = true;
-        switch (k.Keycode)
-        {
-            case Key.P: TogglePause(); break;
-            case Key.Left: Seek(-SeekStep); break;
-            case Key.Right: Seek(SeekStep); break;
-            case Key.Bracketleft: Slower(); break;
-            case Key.Bracketright: Faster(); break;
-            case Key.R: Rewind(); break;
-            case Key.Comma: StepFrame(-FrameStep); break;
-            case Key.Period: StepFrame(FrameStep); break;
-            default: handled = false; break;
-        }
-        if (handled) GetViewport().SetInputAsHandled();
+        if (Timeline is null || Keys is null || RunCommand is null) return;
+        if (@event is not InputEventKey { Pressed: true, Echo: false } k) return;
+        if (VortexArena.Game.Console.ConsoleState.IsOpen || ChatPrompt.IsOpen) return;
+        string? typed = k.Unicode > 32 ? char.ConvertFromUtf32((int)k.Unicode) : null;
+        string? command = Keys.Lookup(VortexArena.Game.Console.BindInput.EventKey(k), typed);
+        if (command is null) return; // not a replay key: the normal binds get it (free-fly WASD, arrows, F…)
+        RunCommand(command);
+        GetViewport().SetInputAsHandled();
     }
 
-    private void TogglePause()
+    /// <summary>"❚❚" paused, "◀1×" rewinding, "2×" forward. [T76] The timeline flips a rewind that reaches the
+    /// start to paused-forward, so this no longer sticks on "◀1×" over a frozen first frame.</summary>
+    internal static string SpeedText(IReplayTimeline timeline)
     {
-        if (Playback is null) return;
-        Playback.Paused = !Playback.Paused;
-        if (!Playback.Paused && Playback.Speed < 0f)
-            Playback.Speed = SpeedLadder[_ladderIndex]; // resuming from a rewind resumes FORWARD play
-    }
-
-    private void Slower()
-    {
-        if (Playback is null) return;
-        _ladderIndex = Math.Max(0, _ladderIndex - 1);
-        Playback.Speed = SpeedLadder[_ladderIndex];
-    }
-
-    private void Faster()
-    {
-        if (Playback is null) return;
-        _ladderIndex = Math.Min(SpeedLadder.Length - 1, _ladderIndex + 1);
-        Playback.Speed = SpeedLadder[_ladderIndex];
-    }
-
-    private void Rewind()
-    {
-        if (Playback is null) return;
-        Playback.Speed = -1f;   // smooth rewind (§3): the playhead runs backward, clients lerp the reverse motion
-        Playback.Paused = false;
-    }
-
-    private void Seek(float deltaSeconds)
-    {
-        if (Playback is not null) Playback.Seek(Playback.PlayheadSeconds + deltaSeconds);
-    }
-
-    private void StepFrame(float deltaSeconds)
-    {
-        if (Playback is null) return;
-        Playback.Paused = true; // frame-stepping implies paused
-        Playback.Seek(Playback.PlayheadSeconds + deltaSeconds);
-    }
-
-    private static string SpeedText(DemoPlayback playback)
-    {
-        if (playback.Paused) return "❚❚";
-        float speed = playback.Speed;
+        if (timeline.Paused) return "❚❚";
+        float speed = timeline.Speed;
         if (speed < 0f) return $"◀{(-speed):0.##}×";
         return $"{speed:0.##}×";
     }
 
-    private static string Fmt(float seconds)
+    private static string Fmt(double seconds)
     {
-        if (seconds < 0f) seconds = 0f;
+        if (!(seconds > 0)) seconds = 0;
         int total = (int)seconds;
         return $"{total / 60}:{total % 60:00}";
     }

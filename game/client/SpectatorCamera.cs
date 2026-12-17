@@ -21,8 +21,9 @@ namespace VortexArena.Game.Client;
 /// </list>
 ///
 /// The camera position is critically-damped toward its goal (<see cref="SmoothingRate"/>) so switching targets
-/// or snapping onto a respawned player glides instead of cutting; a demo SEEK teleports the followed entity,
-/// and the same damping absorbs that jump.
+/// or snapping onto a respawned player glides instead of cutting. A demo SEEK is the exception ([T76]): the
+/// replay's discontinuity marker calls <see cref="Cut"/>, and for <see cref="CutHoldSeconds"/> the camera sits
+/// exactly on its goal instead of gliding — the glide across a seek used to fly through walls to the target.
 /// </summary>
 public sealed partial class SpectatorCamera : Camera3D
 {
@@ -62,6 +63,21 @@ public sealed partial class SpectatorCamera : Camera3D
     private int _followNetId; // 0 = FreeFly
     private Vector3 _goalPos;
     private bool _seeded;
+    private double _cutUntil;  // Time.GetTicksMsec seconds; until then the camera snaps to its goal (no glide)
+
+    /// <summary>[T76] How long a <see cref="Cut"/> holds the camera on its goal. Long enough to cover the marker
+    /// arriving a snapshot or two before the teleported entity poses do (both are in flight together), short
+    /// enough that it never reads as the camera "locking up".</summary>
+    public const double CutHoldSeconds = 0.25;
+
+    /// <summary>[T76] Camera cut for a replay discontinuity (seek / backward step): stop gliding and sit on the
+    /// goal for <see cref="CutHoldSeconds"/>, so the view lands at the new instant in one frame. The follow target
+    /// is kept: the same player is still the subject after the jump.</summary>
+    public void Cut()
+    {
+        _seeded = false;
+        _cutUntil = Time.GetTicksMsec() / 1000.0 + CutHoldSeconds;
+    }
 
     public override void _Ready()
     {
@@ -127,6 +143,7 @@ public sealed partial class SpectatorCamera : Camera3D
     {
         if (!Current)
             return;
+        using var _scope = FrameProfiler.Scope("spectator.cam"); // house rule: per-frame node → scoped
         float dt = (float)delta;
 
         RotationDegrees = new Vector3(_pitchDeg, _yawDeg, 0f);
@@ -165,7 +182,7 @@ public sealed partial class SpectatorCamera : Camera3D
             }
         }
 
-        if (!_seeded)
+        if (!_seeded || Time.GetTicksMsec() / 1000.0 < _cutUntil)
         {
             GlobalPosition = _goalPos;
             _seeded = true;

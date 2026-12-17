@@ -140,7 +140,10 @@ public partial class FrameProfiler : CanvasLayer
           "legacy-server",
           // The unattended-run frame counter (BenchCounter): one timestamp and one array store a frame, and
           // only present on a --quit-after-seconds run.
-          "bench" };
+          "bench",
+          // [T76] Demo replay: the free-roam/follow spectator camera and the time-control bar. Both tick every
+          // frame of a replay and nowhere else.
+          "spectator.cam", "replay.bar" };
           // NOTE (2026-07-31): there is deliberately no "menu.warm" entry. MenuAssetWarmer briefly had one while
           // it still drained work on the main thread; it now owns none (everything runs on the streamer lane, so
           // its whole main-thread cost is the drain already counted as stream.build) and has no _Process at all.

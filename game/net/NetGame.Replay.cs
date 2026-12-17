@@ -19,6 +19,7 @@ using VortexArena.Game.Hud;
 using VortexArena.Game.Menu;
 using VortexArena.Modding;
 using VortexArena.Net;
+using VortexArena.Net.Replay;
 using VortexArena.Server;
 using EngineServices = VortexArena.Engine.Simulation.EngineServices;
 using GVec3 = Godot.Vector3;
@@ -35,6 +36,20 @@ public sealed partial class NetGame : Node3D
     private VortexArena.Net.Demo.DemoPlayback? _demoPlayback;   // active replay source on ServerNet.ReplaySource
     private string _replayDemoPath = "";        // non-empty → this listen server boots in replay mode
     private Client.SpectatorCamera? _spectatorCam; // [T65] free-roam replay camera (replaces the predicted eye)
+
+    // [T76] Replay time control: the demo_at triggers (playhead clock), the replay-only key layer the control bar
+    // consults (demo_bind), and the viewer-side discontinuity applier (dedupes markers by generation).
+    private readonly ReplayTriggerSchedule _replayTriggers = new();
+    private readonly List<string> _replayTriggerFire = new();
+    private double _replayTriggerPrev;
+    private int _replayTriggerGeneration;
+    private readonly ReplayKeyLayer _replayKeys =
+        new(name => VortexArena.Game.Console.BindInput.TranslateEngineKey(name));
+    private readonly ReplayPresentationReset _replayPresentation = new();
+    private ReplayPresentationSink? _replayPresentationSink;
+
+    /// <summary>[T76] Default for <c>demo_seek_rebuild_window</c> when the cvar store lacks it.</summary>
+    private const double DefaultSeekRebuildWindow = 5.0;
 
     /// <summary>[T63] One-shot handoff for <c>playdemo</c> across the Shell's listen-server reboot: the reboot
     /// builds a fresh NetGame (via <see cref="MapChangeRequested"/>, which only carries map/gametype/bots), so
@@ -82,7 +97,105 @@ public sealed partial class NetGame : Node3D
         if (_demoPlayback is null || _server is null)
             return;
         using (VortexArena.Common.Diagnostics.Prof.Sample("replay.drive"))
+        {
+            _demoPlayback.RebuildWindowSeconds = SeekRebuildWindow();
             _demoPlayback.Advance(dt);
+            RunReplayTriggers(_demoPlayback);
+        }
+    }
+
+    /// <summary>[T76] <c>demo_seek_rebuild_window</c> (seconds of recorded notifications a seek re-applies), read
+    /// live from the replay host's cvars so it can be tuned mid-replay.</summary>
+    private double SeekRebuildWindow()
+    {
+        var cvars = _serverWorld?.Services.Cvars;
+        if (cvars is null || !cvars.Has("demo_seek_rebuild_window"))
+            return DefaultSeekRebuildWindow;
+        float v = cvars.GetFloat("demo_seek_rebuild_window");
+        return float.IsFinite(v) && v >= 0f ? v : DefaultSeekRebuildWindow;
+    }
+
+    /// <summary>
+    /// [T76] Fire the <c>demo_at</c> triggers the playhead crossed this frame, on the PLAYHEAD clock (paused = no
+    /// triggers, 0.5× = half as fast, a seek re-arms rather than fires). A trigger's command runs through the
+    /// console after the schedule update, so a command that seeks (a loop: <c>demo_at 30 "demo_seek 10"</c>) is seen
+    /// as a jump on the next frame instead of re-entering the schedule mid-walk.
+    /// </summary>
+    private void RunReplayTriggers(IReplayTimeline timeline)
+    {
+        double now = timeline.Time;
+        int generation = timeline.DiscontinuityGeneration;
+        bool jumped = generation != _replayTriggerGeneration;
+        _replayTriggerGeneration = generation;
+        _replayTriggerFire.Clear();
+        _replayTriggers.Update(_replayTriggerPrev, now, jumped, _replayTriggerFire);
+        _replayTriggerPrev = now;
+        for (int i = 0; i < _replayTriggerFire.Count; i++)
+            RunCommand?.Invoke(_replayTriggerFire[i]);
+    }
+
+    // =====================================================================================
+    //  [T76] Viewer side: discontinuity markers → ClearTransients / camera cut / silent rebuild
+    // =====================================================================================
+
+    /// <summary>
+    /// [T76] A replay-discontinuity marker arrived (spec §7). Design: the marker is NETWORKED — the replay host queues
+    /// it into the recorded event stream and every viewer receives it like any other reliable event — rather than
+    /// the host poking the in-process ClientWorld directly. The listen-server viewer of a local replay is in-process
+    /// today, but a relay viewer (T80) is not, and the same code path must serve both; the marker's generation
+    /// number lets a viewer drop a duplicate. Subscribed for every session, not only replay hosts: a remote viewer
+    /// does not know it is watching a replay.
+    /// </summary>
+    private void OnReplayDiscontinuity(ReplayDiscontinuityMarker marker)
+    {
+        _replayPresentationSink ??= new ReplayPresentationSink(this);
+        _replayPresentation.Apply(marker, _replayPresentationSink);
+    }
+
+    /// <summary>[T76] Route a notification that a discontinuity marker is re-applying: shown backdated by its age,
+    /// with the announcer silenced. Returns false for a live notification (the caller handles it as before).</summary>
+    private bool RouteReplayRebuildNotification(in ClientNet.NotificationEvent e)
+    {
+        if (!e.IsRebuild)
+            return false;
+        _notifications?.OnNotificationRebuild(e.Notification, e.Type, e.Text, e.StringArgs, e.FloatArgs, e.RebuildAge);
+        return true;
+    }
+
+    /// <summary>The Godot client's <see cref="IReplayPresentationSink"/>: the one place that knows which client
+    /// systems hold transients. Each target is null-checked because a marker can arrive while the HUD/render tree is
+    /// still being built (a viewer joining a relay mid-seek).</summary>
+    private sealed class ReplayPresentationSink : IReplayPresentationSink
+    {
+        private readonly NetGame _g;
+
+        public ReplayPresentationSink(NetGame game) => _g = game;
+
+        public void ClearTransients(ReplayDiscontinuityKind kind)
+        {
+            if (_g._render is { } render && GodotObject.IsInstanceValid(render))
+                render.ClearTransients();
+            _g._notifications?.ClearTransients();
+            if (_g._damageText is { } dt && GodotObject.IsInstanceValid(dt))
+                dt.Clear();
+        }
+
+        public void CameraCut()
+        {
+            if (_g._spectatorCam is { } cam && GodotObject.IsInstanceValid(cam))
+                cam.Cut();
+        }
+
+        public void RebuildPacket(byte[] packet, float ageSeconds) => _g._client?.ApplyReplayRebuildPacket(packet, ageSeconds);
+
+        public void RebuildFinished(in ReplayDiscontinuity discontinuity)
+        {
+            // TODO(T78): restart the looping sounds active at discontinuity.ToSeconds. ClearTransients stopped every
+            // loop; forward play restarts them from the recorded keepalives within a tick, but a paused frame after
+            // a seek stays silent until then. Format v3's loop-sound index gives the active set at any instant
+            // (spec §7: active iff last start ≤ T with no stop in (start, T]); it should ride this marker as
+            // rebuild records and be re-applied here through ClientWorld.OnLoopingSound.
+        }
     }
 
     /// <summary>[T76] The factor the client's visual clocks run at on top of slowmo: the playhead's
@@ -96,14 +209,8 @@ public sealed partial class NetGame : Node3D
     private static bool DemoEventControlBytesMatch()
         => VortexArena.Net.Demo.DemoEventIndex.ControlEventBundle == (byte)NetControl.EventBundle
            && VortexArena.Net.Demo.DemoEventIndex.ControlReliableBundle == (byte)NetControl.ReliableBundle
-           && VortexArena.Net.Demo.DemoEventIndex.ControlSoundBundle == (byte)NetControl.SoundBundle;
-
-    /// <summary>[T76] Parse a demo time/speed console argument, refusing NaN/∞ (and junk, which ArgFloat would
-    /// read as 0) so a typo cannot freeze the playhead.</summary>
-    private static bool TryParseDemoNumber(string arg, out double value)
-        => double.TryParse(arg, System.Globalization.NumberStyles.Float,
-               System.Globalization.CultureInfo.InvariantCulture, out value)
-           && double.IsFinite(value);
+           && VortexArena.Net.Demo.DemoEventIndex.ControlSoundBundle == (byte)NetControl.SoundBundle
+           && ReplayDiscontinuityWire.ControlReplayDiscontinuity == (byte)NetControl.ReplayDiscontinuity;
 
     // =====================================================================================
     //  Demo record/replay wiring (T62/T63 — planning/specs/demo-replay-and-spectator.md)
@@ -136,7 +243,10 @@ public sealed partial class NetGame : Node3D
                     if (!DemoEventControlBytesMatch())
                         GD.PrintErr("[NetGame] DemoEventIndex control bytes no longer match NetControl — replayed sound loops will not follow their entities. Update DemoEventIndex.");
                     playback.Log = msg => GD.Print(msg);
+                    playback.RebuildWindowSeconds = SeekRebuildWindow();
                     _demoPlayback = playback;
+                    _replayTriggerPrev = 0;
+                    _replayTriggerGeneration = playback.DiscontinuityGeneration;
                     _server.ReplaySource = playback;
                     GD.Print($"[NetGame] replaying demo '{_replayDemoPath}' "
                              + $"(map '{playback.Header.MapName}', {playback.DurationSeconds:0.0}s, "
@@ -212,42 +322,169 @@ public sealed partial class NetGame : Node3D
             return true;
         });
 
-        cmd.Register("demo_pause", "demo_pause — toggle demo playback pause", ctx =>
-        {
-            if (_demoPlayback is null) { ctx.Print("not playing a demo"); return true; }
-            _demoPlayback.Paused = !_demoPlayback.Paused;
-            ctx.Print(_demoPlayback.Paused ? "demo paused" : "demo resumed");
-            return true;
-        });
-
-        cmd.Register("demo_seek", "demo_seek <seconds> — seek demo playback to an absolute time", ctx =>
-        {
-            if (_demoPlayback is null) { ctx.Print("not playing a demo"); return true; }
-            if (!TryParseDemoNumber(ctx.Arg(1), out double seconds))
-            {
-                ctx.Print($"usage: demo_seek <seconds> (demo at {_demoPlayback.PlayheadSeconds:0.0}s / {_demoPlayback.DurationSeconds:0.0}s)");
-                return true;
-            }
-            _demoPlayback.Seek(seconds);
-            ctx.Print($"demo at {_demoPlayback.PlayheadSeconds:0.0}s / {_demoPlayback.DurationSeconds:0.0}s");
-            return true;
-        });
-
-        cmd.Register("demo_speed", "demo_speed <factor> — set demo playback speed (0.25×–4×; negative rewinds)", ctx =>
-        {
-            if (_demoPlayback is null) { ctx.Print("not playing a demo"); return true; }
-            // [T76] Negative = smooth rewind (it was only reachable from the control bar's R key). 0, NaN and ∞
-            // print the current speed instead of reaching the playhead.
-            if (!TryParseDemoNumber(ctx.Arg(1), out double factor) || factor == 0.0)
-            {
-                ctx.Print($"demo speed is {_demoPlayback.Speed:0.##}×");
-                return true;
-            }
-            _demoPlayback.Speed = (float)factor;
-            ctx.Print($"demo speed {_demoPlayback.Speed:0.##}×");
-            return true;
-        });
+        RegisterReplayTimeCommands(cmd);
     }
+
+    /// <summary>
+    /// [T76] The replay time-control console commands. Every one works through <see cref="IReplayTimeline"/> only, so
+    /// they will drive the relay DVR (T80) and the legacy <c>.dem</c> timeline (T81) unchanged, and every one is a
+    /// plain command — bindable, aliasable, scriptable with <c>demo_at</c>. Argument parsing lives in
+    /// <see cref="ReplayCommandParsing"/> (unit-tested).
+    /// </summary>
+    private void RegisterReplayTimeCommands(Commands cmd)
+    {
+        cmd.Register("demo_pause", "demo_pause — toggle demo playback pause (resuming from a rewind plays forward)", ctx =>
+        {
+            if (ReplayTimelineOr(ctx) is not { } tl) return true;
+            if (tl.Paused)
+            {
+                // Resume FORWARD: pausing a rewind and pressing pause again means "play", never "keep rewinding".
+                tl.SetSpeed(Math.Abs(tl.Speed));
+            }
+            else
+            {
+                tl.Paused = true;
+            }
+            ctx.Print(tl.Paused ? $"demo paused at {ReplayCommandParsing.FormatTime(tl.Time)}" : "demo resumed");
+            return true;
+        });
+
+        cmd.Register("demo_seek", "demo_seek <seconds|m:ss|+rel|-rel|pct%> — jump the demo playhead (e.g. 90, 1:30, -5, +10, 50%)", ctx =>
+        {
+            if (ReplayTimelineOr(ctx) is not { } tl) return true;
+            if (!ReplayCommandParsing.TryParseSeek(ctx.Arg(1), tl.Time, tl.Duration, out double target))
+            {
+                ctx.Print($"usage: demo_seek <seconds|m:ss|+rel|-rel|pct%> (demo at {DemoClock(tl)})");
+                return true;
+            }
+            if (!tl.Seek(target))
+                ctx.Print("demo_seek: this demo has no seekable frame");
+            ctx.Print($"demo at {DemoClock(tl)}");
+            return true;
+        });
+
+        cmd.Register("demo_speed", "demo_speed <factor> — play at a rate (0.25–4; negative rewinds smoothly; 0 pauses)", ctx =>
+        {
+            if (ReplayTimelineOr(ctx) is not { } tl) return true;
+            if (ctx.ArgCount < 2 || !ReplayCommandParsing.TryParseSpeed(ctx.Arg(1), out float factor))
+            {
+                ctx.Print($"demo speed is {tl.Speed:0.##}×{(tl.Paused ? " (paused)" : "")} — usage: demo_speed <factor>");
+                return true;
+            }
+            tl.SetSpeed(factor);
+            ctx.Print(factor == 0f ? "demo paused" : $"demo speed {tl.Speed:0.##}×");
+            return true;
+        });
+
+        cmd.Register("demo_slower", "demo_slower — one rung down the 0.25/0.5/1/2/4× speed ladder (forward)", ctx => StepLadder(ctx, -1));
+        cmd.Register("demo_faster", "demo_faster — one rung up the 0.25/0.5/1/2/4× speed ladder (forward)", ctx => StepLadder(ctx, +1));
+
+        cmd.Register("demo_step", "demo_step [ticks] — pause and step the demo by recorded ticks (default 1; negative steps back)", ctx =>
+        {
+            if (ReplayTimelineOr(ctx) is not { } tl) return true;
+            if (!ReplayCommandParsing.TryParseStep(ctx.ArgCount > 1 ? ctx.Arg(1) : null, out int ticks))
+            {
+                ctx.Print("usage: demo_step [ticks] (integer; negative steps back)");
+                return true;
+            }
+            tl.Step(ticks);
+            ctx.Print($"demo at {DemoClock(tl)} (paused)");
+            return true;
+        });
+
+        cmd.Register("demo_time", "demo_time — print the demo playhead, length, speed and state", ctx =>
+        {
+            if (ReplayTimelineOr(ctx) is not { } tl) return true;
+            string state = tl.Paused ? "paused" : tl.EndReached ? "at end" : tl.Speed < 0f ? "rewinding" : "playing";
+            ctx.Print(string.Create(System.Globalization.CultureInfo.InvariantCulture,
+                $"demo at {tl.Time:0.000}s ({DemoClock(tl)}), speed {tl.Speed:0.##}×, {state}"));
+            return true;
+        });
+
+        cmd.Register("demo_at", "demo_at <seconds|m:ss> <command…> — run a command when the demo playhead crosses that time going forward", ctx =>
+        {
+            if (ctx.ArgCount == 1)
+            {
+                int n = 0;
+                foreach ((double t, string command, bool armed) in _replayTriggers.List())
+                {
+                    ctx.Print($"  {ReplayCommandParsing.FormatTime(t)}  {(armed ? " " : "*")} {command}");
+                    n++;
+                }
+                ctx.Print(n == 0 ? "no demo_at triggers" : $"{n} demo_at trigger(s) (* = already fired; re-arms on seeking back)");
+                return true;
+            }
+            if (!ReplayCommandParsing.TryParseTriggerTime(ctx.Arg(1), out double at) || ctx.ArgCount < 3
+                || !_replayTriggers.Add(at, ctx.ArgTail(2)))
+            {
+                ctx.Print("usage: demo_at <seconds|m:ss> <command…>   (demo_at alone lists, demo_at_clear removes all)");
+                return true;
+            }
+            return true;
+        });
+
+        cmd.Register("demo_at_clear", "demo_at_clear [seconds] — remove every demo_at trigger, or those at one time", ctx =>
+        {
+            if (ctx.ArgCount > 1 && ReplayCommandParsing.TryParseTriggerTime(ctx.Arg(1), out double at))
+                ctx.Print($"removed {_replayTriggers.RemoveAt(at)} trigger(s)");
+            else
+                _replayTriggers.Clear();
+            return true;
+        });
+
+        cmd.Register("demo_bind", "demo_bind <key> <command…> — bind a key in the replay-only key layer (demo_bind alone lists it)", ctx =>
+        {
+            if (ctx.ArgCount == 1)
+            {
+                foreach (KeyValuePair<string, string> kv in _replayKeys.List())
+                    ctx.Print($"  {kv.Key,-12} {kv.Value}");
+                return true;
+            }
+            if (ctx.ArgCount < 3)
+            {
+                string? existing = _replayKeys.Lookup(VortexArena.Game.Console.BindInput.TranslateEngineKey(ctx.Arg(1)) ?? ctx.Arg(1), ctx.Arg(1));
+                ctx.Print(existing is null ? $"\"{ctx.Arg(1)}\" is not bound in the replay layer" : $"\"{ctx.Arg(1)}\" = \"{existing}\"");
+                return true;
+            }
+            _replayKeys.Bind(ctx.Arg(1), ctx.ArgTail(2));
+            return true;
+        });
+
+        cmd.Register("demo_unbind", "demo_unbind <key>|all|defaults — remove a replay-layer key (all: every key; defaults: restore the shipped layer)", ctx =>
+        {
+            string key = ctx.Arg(1);
+            if (string.Equals(key, "all", StringComparison.OrdinalIgnoreCase))
+                _replayKeys.UnbindAll();
+            else if (string.Equals(key, "defaults", StringComparison.OrdinalIgnoreCase))
+                _replayKeys.ResetToDefaults();
+            else if (!_replayKeys.Unbind(key))
+                ctx.Print($"\"{key}\" is not bound in the replay layer");
+            return true;
+        });
+
+        bool StepLadder(CommandContext ctx, int direction)
+        {
+            if (ReplayTimelineOr(ctx) is not { } tl) return true;
+            bool wasPaused = tl.Paused;
+            tl.SetSpeed(ReplaySpeedLadder.Next(tl.Speed, direction));
+            if (wasPaused)
+                tl.Paused = true; // the ladder changes the rate, not the pause state
+            ctx.Print($"demo speed {tl.Speed:0.##}×");
+            return true;
+        }
+    }
+
+    /// <summary>The active replay timeline, or null after printing "not playing a demo".</summary>
+    private IReplayTimeline? ReplayTimelineOr(CommandContext ctx)
+    {
+        if (_demoPlayback is not null)
+            return _demoPlayback;
+        ctx.Print("not playing a demo");
+        return null;
+    }
+
+    private static string DemoClock(IReplayTimeline tl)
+        => $"{ReplayCommandParsing.FormatTime(tl.Time)} / {ReplayCommandParsing.FormatTime(tl.Duration)}";
 
     /// <summary>Start recording the live match to <c>demos/&lt;name&gt;.xgd</c>: build the header (map/gametype/
     /// build-parity/roster) and attach a <see cref="VortexArena.Net.Demo.DemoRecorder"/> as the server's

@@ -189,13 +189,20 @@ public sealed class DemoRecorder : IDemoSink, IDisposable
             _writer.WriteSnapshotDelta(tick, serverTime, entities, _previous);
         }
 
-        _previous.Clear();
+        // [T78] Asset manifest (names only): look at an entity's model only when it is new or its model string is
+        // not the same instance as last tick's — an int lookup per entity instead of hashing every model string of
+        // every entity at the tick rate for the whole recording. Different text is always a different reference, so
+        // nothing is missed; the same text in a new instance just costs one redundant Add.
         foreach (KeyValuePair<int, NetEntityState> kv in entities)
         {
-            _previous[kv.Key] = kv.Value;
-            if (!string.IsNullOrEmpty(kv.Value.Model))
-                _models.Add(kv.Value.Model); // [T78] asset manifest: names only, first sighting wins
+            string? model = kv.Value.Model;
+            if (!string.IsNullOrEmpty(model)
+                && (!_previous.TryGetValue(kv.Key, out NetEntityState before) || !ReferenceEquals(before.Model, model)))
+                _models.Add(model);
         }
+        _previous.Clear();
+        foreach (KeyValuePair<int, NetEntityState> kv in entities)
+            _previous[kv.Key] = kv.Value;
         _loops.Expire(serverTime);
 
         _hasFrame = true;

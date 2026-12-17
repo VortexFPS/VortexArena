@@ -23,9 +23,10 @@ namespace VortexArena.Common.Presentation;
 /// <c>s.TIME</c> is not the builtin, and the header it anchors the declaration to is the first real
 /// <c>shader_type</c> statement, not one mentioned in a comment. The declaration is preprocessor-guarded
 /// (<see cref="Declaration"/>), so a shader and the <c>ShaderInclude</c> bodies it pulls in may each declare it.
-/// Include bodies (no <c>shader_type</c>) get the guarded declaration at their top (<see cref="RewriteInclude"/>), and
-/// resource text (<c>.tres</c>/<c>.tscn</c>, where a shader's code is an escaped string property) is handled by
-/// <see cref="RewriteResourceText"/>. A shader compiled before the global exists would fail to compile, so
+/// Include bodies (no <c>shader_type</c>) get the guarded declaration at their top (<see cref="RewriteInclude"/>).
+/// Resource shaders (a <c>.gdshader</c>, a shader embedded in a <c>.tres</c>/<c>.tscn</c>, a model's material) are
+/// rewritten after Godot loaded them, on the <c>Shader</c> object's code (<c>DeterministicShaders</c> in the game),
+/// not as file text: Godot parses the resource file itself, and its <c>code</c> property is the same source either way. A shader compiled before the global exists would fail to compile, so
 /// <see cref="Apply"/> only rewrites once the host has called <see cref="MarkUniformRegistered"/> (the render child
 /// registers the global before it switches determinism on); anything asked for earlier is left on <c>TIME</c> and
 /// counted in <see cref="UnregisteredRequests"/> for the log.</para>
@@ -39,8 +40,10 @@ public static class CaptureShaderTime
     public const string Guard = "VA_CAPTURE_TIME_DECLARED";
 
     /// <summary>The (guarded) declaration a rewritten source gains: once per compiled shader however many of its
-    /// include bodies also carry it.</summary>
-    public const string Declaration = "#ifndef " + Guard + "\n#define " + Guard + "\nglobal uniform float " + Uniform + ";\n#endif";
+    /// include bodies also carry it. It ends in a newline: Godot's preprocessor rejects anything after
+    /// <c>#endif</c> on its line, and the declaration is spliced in mid-line (right after the header's <c>;</c>), so
+    /// whatever followed the header on that line must start a line of its own.</summary>
+    public const string Declaration = "#ifndef " + Guard + "\n#define " + Guard + "\nglobal uniform float " + Uniform + ";\n#endif\n";
 
     /// <summary>Godot's default <c>rendering/limits/time/time_rollover_secs</c>: <c>TIME</c> wraps here, and so does the
     /// capture clock (float32 seconds keep their precision).</summary>
@@ -82,6 +85,15 @@ public static class CaptureShaderTime
         return Rewrite(code!);
     }
 
+    /// <summary><see cref="Apply"/> for a shader one of whose includes was rewritten: the declaration goes in even when
+    /// the shader's own code reads no <c>TIME</c> (<see cref="Rewrite(string, bool)"/>).</summary>
+    public static string ApplyDeclaring(string code)
+    {
+        if (!PresentationDeterminism.Active || !UniformRegistered)
+            return code;
+        return Rewrite(code, declare: true);
+    }
+
     /// <summary>The include-body twin of <see cref="Apply"/> (<see cref="RewriteInclude"/>).</summary>
     public static string ApplyInclude(string code)
     {
@@ -103,14 +115,26 @@ public static class CaptureShaderTime
     /// <c>TIME</c> builtin, or without a <c>shader_type</c> statement to anchor the declaration to, is returned
     /// unchanged (the same instance). A source that already carries the declaration does not get a second one.
     /// </summary>
-    public static string Rewrite(string code)
+    public static string Rewrite(string code) => Rewrite(code, declare: false);
+
+    /// <summary>
+    /// <see cref="Rewrite(string)"/>, and with <paramref name="declare"/> the declaration is added even when the
+    /// shader's own code reads no <c>TIME</c>: for a shader whose <c>ShaderInclude</c> was rewritten
+    /// (<see cref="RewriteInclude"/>). The include declares the global itself, but an include pulled in inside a
+    /// function body would put that declaration inside the function, which does not compile; declared first at the
+    /// including shader's top level, the include's guarded copy is skipped. Unchanged (same instance) when there is
+    /// nothing to replace or declare, or no <c>shader_type</c> header to anchor to.
+    /// </summary>
+    public static string Rewrite(string code, bool declare)
     {
         ArgumentNullException.ThrowIfNull(code);
         List<Token> tokens = Tokenize(code);
-        if (!tokens.Exists(IsTimeBuiltin))
+        if (!declare && !tokens.Exists(IsTimeBuiltin))
             return code;
         int headerEnd = HeaderEnd(tokens, code);
         if (headerEnd < 0)
+            return code;
+        if (Declares(tokens) && !tokens.Exists(IsTimeBuiltin))
             return code;
         return Splice(code, tokens, Declares(tokens) ? -1 : headerEnd + 1, "\n" + Declaration);
     }
@@ -155,7 +179,7 @@ public static class CaptureShaderTime
         List<Token> tokens = Tokenize(code);
         if (!tokens.Exists(IsTimeBuiltin))
             return code;
-        return Splice(code, tokens, Declares(tokens) ? -1 : 0, Declaration + "\n");
+        return Splice(code, tokens, Declares(tokens) ? -1 : 0, Declaration);
     }
 
     /// <summary>True when <paramref name="code"/> reads the <c>TIME</c> builtin (comments and strings ignored).</summary>
@@ -187,130 +211,6 @@ public static class CaptureShaderTime
 
     public const int MaxIncludes = 64;
     public const int MaxIncludePathLength = 1024;
-
-    /// <summary>
-    /// Rewrite the shader code held in Godot resource text (a <c>.tres</c> or <c>.tscn</c>): every
-    /// <c>code = "…"</c> property of a <c>Shader</c> resource (main or sub-resource) through <see cref="Rewrite"/> and of
-    /// a <c>ShaderInclude</c> through <see cref="RewriteInclude"/>, unescaped and escaped again with Godot's string
-    /// rules (<c>\"</c>, <c>\\</c>, <c>\n</c>, <c>\t</c>). Every other byte is kept. Unchanged (same instance) when no
-    /// shader in it reads <c>TIME</c>.
-    /// </summary>
-    public static string RewriteResourceText(string text)
-    {
-        ArgumentNullException.ThrowIfNull(text);
-        var sb = new StringBuilder(text.Length + 256);
-        string? section = null;  // the type of the resource the current lines belong to
-        string? fileType = null; // the [gd_resource type=…] the trailing [resource] section is
-        int at = 0, lineStart = 0;
-        bool changed = false;
-        while (lineStart < text.Length)
-        {
-            int lineEnd = text.IndexOf('\n', lineStart);
-            if (lineEnd < 0)
-                lineEnd = text.Length;
-            ReadOnlySpan<char> line = text.AsSpan(lineStart, lineEnd - lineStart).TrimStart();
-            if (line.StartsWith("["))
-            {
-                if (line.StartsWith("[gd_resource"))
-                    fileType = SectionType(line.ToString());
-                section = line.StartsWith("[resource]") ? fileType
-                    : line.StartsWith("[sub_resource") ? SectionType(line.ToString())
-                    : null;
-            }
-            else if (section is "Shader" or "ShaderInclude" && IsCodeProperty(line) && QuotedValue(text, lineStart, out int open, out int close))
-            {
-                string code = Unescape(text.AsSpan(open + 1, close - open - 1));
-                string rewritten = section == "Shader" ? Rewrite(code) : RewriteInclude(code);
-                if (!ReferenceEquals(rewritten, code))
-                {
-                    sb.Append(text, at, open + 1 - at).Append(Escape(rewritten));
-                    at = close;
-                    changed = true;
-                }
-                lineEnd = System.Math.Max(lineEnd, text.IndexOf('\n', close) is var n && n >= 0 ? n : text.Length);
-            }
-            lineStart = lineEnd + 1;
-        }
-        if (!changed)
-            return text;
-        sb.Append(text, at, text.Length - at);
-        return sb.ToString();
-    }
-
-    private static bool IsCodeProperty(ReadOnlySpan<char> line)
-        => line.StartsWith("code") && line[4..].TrimStart().StartsWith("=");
-
-    // [gd_resource type="Shader" …] / [sub_resource type="ShaderInclude" id=…] → the type.
-    private static string? SectionType(string header)
-    {
-        int t = header.IndexOf("type=\"", StringComparison.Ordinal);
-        if (t < 0)
-            return null;
-        int end = header.IndexOf('"', t + 6);
-        return end < 0 ? null : header.Substring(t + 6, end - t - 6);
-    }
-
-    // The quoted value of "code = "…"" starting at lineStart; the string may span lines and holds \" escapes.
-    private static bool QuotedValue(string text, int lineStart, out int open, out int close)
-    {
-        open = close = -1;
-        int eq = text.IndexOf('=', lineStart);
-        int nl = text.IndexOf('\n', lineStart);
-        if (eq < 0 || (nl >= 0 && eq > nl))
-            return false;
-        int q = eq + 1;
-        while (q < text.Length && text[q] is ' ' or '\t')
-            q++;
-        if (q >= text.Length || text[q] != '"')
-            return false;
-        open = q;
-        for (int i = q + 1; i < text.Length; i++)
-        {
-            if (text[i] == '\\')
-            {
-                i++;
-                continue;
-            }
-            if (text[i] == '"')
-            {
-                close = i;
-                return true;
-            }
-        }
-        return false;
-    }
-
-    private static string Unescape(ReadOnlySpan<char> s)
-    {
-        var sb = new StringBuilder(s.Length);
-        for (int i = 0; i < s.Length; i++)
-        {
-            char c = s[i];
-            if (c != '\\' || i + 1 >= s.Length)
-            {
-                sb.Append(c);
-                continue;
-            }
-            char e = s[++i];
-            sb.Append(e switch { 'n' => '\n', 't' => '\t', 'r' => '\r', _ => e });
-        }
-        return sb.ToString();
-    }
-
-    private static string Escape(string s)
-    {
-        var sb = new StringBuilder(s.Length + 16);
-        foreach (char c in s)
-        {
-            switch (c)
-            {
-                case '\\': sb.Append("\\\\"); break;
-                case '"': sb.Append("\\\""); break;
-                default: sb.Append(c); break; // Godot writes real newlines and tabs inside the quoted code
-            }
-        }
-        return sb.ToString();
-    }
 
     /// <summary>The value published for a capture clock of <paramref name="seconds"/> (wrapped like <c>TIME</c>).</summary>
     public static float Publish(double seconds)

@@ -166,6 +166,7 @@ public sealed partial class NetGame : Node3D
             _visualSeeding.Enabled = DemoVisualSeedEnabled();
             _visualSeeding.Discontinuity(marker.Discontinuity);
             VortexArena.Game.Client.DeterministicParticles.ResetAtDiscontinuity(); // [T65] scene particles restart from here (capture only)
+            VortexArena.Game.Client.DeterministicShaders.SweepAtDiscontinuity(GetTree()); // [T65] late-assigned materials onto the capture clock (capture only)
         }
     }
 

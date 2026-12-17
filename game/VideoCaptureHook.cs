@@ -190,7 +190,8 @@ public partial class VideoCaptureHook : Node
                 GD.PrintErr($"[capture] {CaptureShaderTime.UnregisteredRequests} shader(s) were built before the capture "
                             + "clock existed and keep Godot's TIME (their animation may differ between renders)");
             if (Client.DeterministicShaders.Adopted > 0)
-                Log.Info($"[capture] {Client.DeterministicShaders.Adopted} scene/file shader(s) moved onto the capture clock");
+                Log.Info($"[capture] {Client.DeterministicShaders.Adopted} scene/file shader(s) moved onto the capture clock"
+                         + $" ({Client.DeterministicShaders.AdoptedLate} found only after their node entered the tree)");
         }
         else if (plan.WindowIndex > 0 && plan.WindowIndex % (Job.Fps * 10) == 0)
         {

@@ -58,7 +58,7 @@ public sealed partial class CaptureHardeningTests
     {
         const string include = "float pulse() { return sin(TIME); }\n";
         string inc = CaptureShaderTime.RewriteInclude(include);
-        Assert.StartsWith(CaptureShaderTime.Declaration + "\n", inc);
+        Assert.StartsWith(CaptureShaderTime.Declaration + "float pulse()", inc);
         Assert.Contains("sin(va_capture_time)", inc);
         string plain = include.Replace("TIME", "t", StringComparison.Ordinal);
         Assert.Same(plain, CaptureShaderTime.RewriteInclude(plain));
@@ -83,26 +83,50 @@ public sealed partial class CaptureHardeningTests
     }
 
     [Fact]
-    public void Shader_Resource_Text_Is_Rewritten_Inside_Its_Escaped_Code_Property()
+    public void Shader_Time_Declaration_Never_Shares_A_Line_With_What_Followed_The_Header()
     {
-        const string tres = "[gd_resource type=\"Shader\" format=3 uid=\"uid://x\"]\n\n"
-                            + "[ext_resource type=\"Texture2D\" path=\"res://t.png\" id=\"1\"]\n\n"
-                            + "[resource]\ncode = \"shader_type spatial;\n// a \\\"quoted\\\" TIME\nvoid fragment() { ALBEDO = vec3(fract(TIME)); }\n\"\n";
-        string r = CaptureShaderTime.RewriteResourceText(tres);
-        Assert.Contains("vec3(fract(va_capture_time))", r);
-        Assert.Contains("// a \\\"quoted\\\" TIME", r);                   // escapes survive, the comment is untouched
-        Assert.StartsWith("[gd_resource type=\"Shader\" format=3 uid=\"uid://x\"]\n\n[ext_resource", r);
-        Assert.EndsWith("\"\n", r);
+        // A one-line header: whatever followed the last mode statement on its line must not end up after #endif,
+        // which Godot's preprocessor rejects ("Invalid endif directive").
+        const string code = "shader_type spatial; render_mode unshaded; uniform float k; void fragment() { ALBEDO = vec3(TIME * k); }";
+        string r = CaptureShaderTime.Rewrite(code);
+        string[] lines = r.Split('\n');
+        string endif = Assert.Single(lines, l => l.TrimStart().StartsWith("#endif", StringComparison.Ordinal));
+        Assert.Equal("#endif", endif.Trim());
+        Assert.Contains(lines, l => l.TrimStart().StartsWith("uniform float k;", StringComparison.Ordinal));
+        Assert.EndsWith("\n", CaptureShaderTime.Declaration);
+        // The include body: its first line of code starts on a line of its own too.
+        Assert.Contains("#endif\nfloat f()", CaptureShaderTime.RewriteInclude("float f() { return TIME; }"));
+    }
 
-        const string scene = "[gd_scene format=3]\n\n[sub_resource type=\"ShaderInclude\" id=\"i\"]\ncode = \"float f() { return TIME; }\"\n\n"
-                             + "[sub_resource type=\"Shader\" id=\"s\"]\ncode = \"shader_type canvas_item;\nvoid fragment() { COLOR.a = TIME; }\"\n\n"
-                             + "[sub_resource type=\"StandardMaterial3D\" id=\"m\"]\ncode = \"TIME\"\n";
-        string rs = CaptureShaderTime.RewriteResourceText(scene);
-        Assert.Contains("float f() { return va_capture_time; }", rs);
-        Assert.Contains("COLOR.a = va_capture_time;", rs);
-        Assert.Contains("[sub_resource type=\"StandardMaterial3D\" id=\"m\"]\ncode = \"TIME\"", rs); // not a shader
-        string still = scene.Replace("TIME", "X", StringComparison.Ordinal);
-        Assert.Same(still, CaptureShaderTime.RewriteResourceText(still));
+    [Fact]
+    public void A_Shader_Whose_Include_Was_Rewritten_Declares_The_Global_At_Its_Own_Top_Level()
+    {
+        // The include is pulled in inside fragment(): its guarded declaration would land in the function body. The
+        // including shader declares first, at top level, so the include's copy is skipped by the guard.
+        const string code = "shader_type spatial;\nvoid fragment() {\n#include \"res://wave.gdshaderinc\"\n}\n";
+        Assert.Same(code, CaptureShaderTime.Rewrite(code));                 // no TIME of its own: nothing by default
+        string r = CaptureShaderTime.Rewrite(code, declare: true);
+        int decl = r.IndexOf("global uniform float " + CaptureShaderTime.Uniform, StringComparison.Ordinal);
+        Assert.True(decl > 0 && decl < r.IndexOf("void fragment()", StringComparison.Ordinal));
+        Assert.Same(r, CaptureShaderTime.Rewrite(r, declare: true));        // already declared: unchanged
+        Assert.Same("float f();", CaptureShaderTime.Rewrite("float f();", declare: true)); // no header to anchor to
+        lock (VisualRandomStaticGate.Lock)
+        {
+            try
+            {
+                CaptureShaderTime.ResetRegistrationForTests();
+                Assert.Same(code, CaptureShaderTime.ApplyDeclaring(code)); // outside a capture: untouched
+                PresentationDeterminism.Enable(() => 0);
+                Assert.Same(code, CaptureShaderTime.ApplyDeclaring(code)); // not registered yet: untouched
+                CaptureShaderTime.MarkUniformRegistered();
+                Assert.Equal(r, CaptureShaderTime.ApplyDeclaring(code));
+            }
+            finally
+            {
+                PresentationDeterminism.Disable();
+                CaptureShaderTime.ResetRegistrationForTests();
+            }
+        }
     }
 
     [Fact]

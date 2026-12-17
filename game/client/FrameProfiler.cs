@@ -122,8 +122,9 @@ public partial class FrameProfiler : CanvasLayer
           "engineoverlay", "console",
           // [T65] Video capture: the render child's hook (ready watchdog; the drive itself runs inside replay.drive)
           // and the capture runner's poll of its worker. Both near zero, both absent outside a capture. Plus the
-          // render child's particle restart watch (DeterministicParticles), run from frame_pre_draw.
-          "capture", "capture.runner", "capture.particles",
+          // render child's particle restart watch (DeterministicParticles) and the same-frame second look at the
+          // materials of nodes that entered the tree (DeterministicShaders), both run from frame_pre_draw.
+          "capture", "capture.runner", "capture.particles", "capture.shaders",
           // The mod sandbox: one call into the guest per frame (specs/modding.md). No-op with no mod loaded,
           // but a loaded mod may legitimately spend its whole frame budget here, and that must show as its
           // own line rather than as proc:other.

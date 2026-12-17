@@ -53,13 +53,28 @@ public sealed class CaptureDeterminismAuditTests
     /// </summary>
     private static readonly (string Path, string Why)[] NotYetAudited =
     {
-        ("game/legacy", "not yet: legacy .dem capture is not offered (owner decision 2026-12-17 asks for it); its presentation "
-                        + "reads the wall clock for perf logs and also for visuals (the r_showtoggle phase, the read grace, "
-                        + "the precache budget). Audit and annotate before .dem capture is enabled."),
+        ("game/legacy", "not yet, apart from the .dem capture drive (LegacyCaptureDriveFiles, scanned): .dem capture is offered "
+                        + "since T65 x T75 (2026-12-17), but the legacy presentation reads the wall clock for perf logs and also "
+                        + "for visuals (the r_showtoggle phase, the read grace, the precache budget), and LegacyGame's frame clock "
+                        + "is the movie's only under capture. video-capture.md 11.8 promises no bit-identical .dem frames; audit "
+                        + "and annotate the presentation before it does."),
         ("game/menu", "never drawn in a render child: the child boots straight into the replay with input cut off, and no "
                       + "menu screen opens during a capture (the Demos menu's Export starts a runner, which starts the child)."),
         ("game/editor", "the map editor's HUD: an editor session is a different game mode, never a replay or a capture."),
         ("game/vmap", "the map editor's world builder and services: editor-only, never a replay or a capture."),
+    };
+
+    /// <summary>
+    /// [merge seam: T65 hardening x T75] The <c>.dem</c> capture drive, scanned although game/legacy is not yet: the render
+    /// child's plan step, the timeline adapter it drives, the timeline underneath (its seek and step) and the restart's
+    /// level keeper. What they read decides which recording instant each clip frame shows.
+    /// </summary>
+    private static readonly string[] LegacyCaptureDriveFiles =
+    {
+        "game/legacy/LegacyGame.Capture.cs",
+        "src/VortexArena.Legacy/Replay/LegacyCaptureTimeline.cs",
+        "src/VortexArena.Legacy/Replay/LegacyDemoTimeline.cs",
+        "src/VortexArena.Legacy/Replay/LegacyRestartWorldKeeper.cs",
     };
 
     /// <summary>The source folders this audit reads; missing ones fail the test rather than let it pass vacuously.</summary>
@@ -69,6 +84,7 @@ public sealed class CaptureDeterminismAuditTests
         var missing = GameVisualDirs.Select(d => Path.Combine(GameDir, d))
             .Concat(SrcVisualDirs.Select(d => Path.Combine(SrcDir, d)))
             .Where(d => !Directory.Exists(d))
+            .Concat(LegacyCaptureDriveFiles.Select(f => Path.Combine(TestPaths.RepoRoot, f)).Where(f => !File.Exists(f)))
             .ToList();
         Assert.True(missing.Count == 0, "the capture audit's sources are missing (run the tests from a full checkout, "
                                         + "or update the audit's lists): " + string.Join(", ", missing));
@@ -83,6 +99,8 @@ public sealed class CaptureDeterminismAuditTests
                 yield return f;
         foreach (string f in Directory.EnumerateFiles(GameDir, "*.cs", SearchOption.TopDirectoryOnly))
             yield return f;
+        foreach (string f in LegacyCaptureDriveFiles)
+            yield return Path.Combine(TestPaths.RepoRoot, f);
         foreach (string dir in SrcVisualDirs)
             foreach (string f in Directory.EnumerateFiles(Path.Combine(SrcDir, dir), "*.cs", SearchOption.AllDirectories))
                 if (!IsBuildOutput(f))
@@ -389,6 +407,7 @@ public sealed class CaptureDeterminismAuditTests
         foreach (string dir in new[] { "VortexArena.Net/Camera", "VortexArena.Net/Cinematic" })
             files.AddRange(Directory.EnumerateFiles(Path.Combine(src, dir), "*.cs", SearchOption.AllDirectories));
         files.Add(Path.Combine(src, "VortexArena.Legacy/Replay/LegacyCamera.cs"));
+        files.Add(Path.Combine(src, "VortexArena.Legacy/Replay/LegacyCaptureView.cs")); // [T75] a .dem capture's camera plan
         foreach (string f in new[] { "client/CameraDirectorHost.cs", "client/CampathDriver.cs", "client/SpectatorCamera.cs",
                      "hud/CinematicEditor.cs", "net/NetGame.Camera.cs", "net/NetGame.Campath.cs", "net/NetGame.CampathEditor.cs",
                      "net/NetGame.CampathMenu.cs", "legacy/LegacyGame.Campath.cs" })
@@ -407,6 +426,26 @@ public sealed class CaptureDeterminismAuditTests
         }
         Assert.True(scanned > 20, $"only {scanned} camera files scanned");
         Assert.True(offenders.Count == 0, "camera code must be a function of the time it is handed: " + string.Join(", ", offenders));
+    }
+
+    /// <summary>
+    /// [merge seam: T65 hardening x T75] Every capture drive does at its seek what the hardening added to the native
+    /// replay's discontinuity: the watched particle nodes restart with seeds from the reseeded stream, and materials
+    /// assigned during the warm-up or the rehearsal move onto the capture clock. The <c>.dem</c> drive seeks without a
+    /// replay-discontinuity marker, so it must call both itself.
+    /// </summary>
+    [Fact]
+    public void Every_Capture_Seek_Restarts_The_Particles_And_Sweeps_The_Shaders()
+    {
+        RequireSources();
+        foreach (string f in new[] { "net/NetGame.Replay.cs", "legacy/LegacyGame.Capture.cs" })
+        {
+            string code = Code(Path.Combine(GameDir, f));
+            Assert.True(code.Contains("DeterministicParticles.ResetAtDiscontinuity()", StringComparison.Ordinal),
+                $"game/{f} seeks a capture without DeterministicParticles.ResetAtDiscontinuity()");
+            Assert.True(code.Contains("DeterministicShaders.SweepAtDiscontinuity(", StringComparison.Ordinal),
+                $"game/{f} seeks a capture without DeterministicShaders.SweepAtDiscontinuity()");
+        }
     }
 
     [Fact]

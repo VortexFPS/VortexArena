@@ -218,11 +218,12 @@ public sealed class LegacyDemoTimeline : IReplayTimeline, IDisposable
         double from = Time;
         if (ticks > 0)
         {
-            long began = System.Diagnostics.Stopwatch.GetTimestamp();
+            long began = System.Diagnostics.Stopwatch.GetTimestamp(); // capture-audit: the seek report's duration, a log line only
             int before = session.DemoMessages, stepped = 0;
             while (stepped < ticks && session.StepDemoFrame()) stepped++;
             session.DemoPaused = true;
             session.ResumeFrameClock(_clock());
+            // capture-audit: the step's duration for the seek report (logged), never the playhead
             LastSeek = new LegacySeekReport(Time, false, session.DemoMessages - before, System.Diagnostics.Stopwatch.GetElapsedTime(began).TotalSeconds);
             return stepped > 0;
         }
@@ -272,7 +273,7 @@ public sealed class LegacyDemoTimeline : IReplayTimeline, IDisposable
     // Put the playback on timeline instant `target`: read forward from here, or restart first when it lies behind.
     private bool MoveTo(double target, bool quiet, bool forceRestart = false)
     {
-        long began = System.Diagnostics.Stopwatch.GetTimestamp();
+        long began = System.Diagnostics.Stopwatch.GetTimestamp(); // capture-audit: the seek report's duration, a log line only
         double now = Time;
         _paused = Paused;
         bool restart = forceRestart || Session is not { } current || !current.DemoPlaying || target < now - 1e-6
@@ -303,6 +304,7 @@ public sealed class LegacyDemoTimeline : IReplayTimeline, IDisposable
         read += s.FastForwardDemo(serverTime, through, quiet);
         s.DemoPaused = _paused;
         s.ResumeFrameClock(_clock());
+        // capture-audit: the seek's duration for the seek report (logged), never the playhead
         LastSeek = new LegacySeekReport(target, restart, read, System.Diagnostics.Stopwatch.GetElapsedTime(began).TotalSeconds);
         return true;
     }

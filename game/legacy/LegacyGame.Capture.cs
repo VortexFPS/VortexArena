@@ -95,6 +95,8 @@ public sealed partial class LegacyGame
         }
         bool settled = _presentation is { SceneSettled: true };
         _capturePlan.Step(_captureTimeline!, ready, settled);
+        if (_capturePlan.RehearsalStartedThisStep) // [T65 hardening] every capture rehearses, a .dem's too
+            Log("capture: rehearsing the clip (uncaptured) so everything it loads is ready before its first frame");
         if (_capturePlan.SeekedThisStep)
         {
             // The visual streams (the shared EffectSystem and particle backend draw from them) and Godot's generator,
@@ -102,6 +104,11 @@ public sealed partial class LegacyGame
             ulong seed = CaptureSeed(timeline, job);
             VortexArena.Common.Presentation.VisualRandom.Current.Reseed(seed);
             GD.Seed(seed);
+            // [T65 hardening x T75] As the native replay does at every discontinuity (NetGame.OnReplayDiscontinuity):
+            // the scene particles restart with seeds from the stream just reseeded, and materials assigned during the
+            // warm-up or the rehearsal move onto the capture clock before the clip's first frame.
+            DeterministicParticles.ResetAtDiscontinuity();
+            DeterministicShaders.SweepAtDiscontinuity(GetTree());
             if (_capturePlan.SeekLate)
                 GD.PrintErr($"[capture] the level took longer than {CaptureDrivePlan.PinnedSeekSeconds}s to load and warm up; "
                             + $"seeked on frame {_capturePlan.SeekDriveFrame} instead of the pinned one");

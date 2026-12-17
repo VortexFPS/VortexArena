@@ -231,8 +231,8 @@ picture.
 
 **Viewers.** A viewer gets the replay control bar (scrub over what the relay holds, LIVE button, time behind
 live, marker ticks; see [Demos](DEMOS.md#watching-through-a-relay-the-control-bar-t80)). The relay sends each
-viewer a small timeline message for it, about 40 bytes four times a second (`sv_relay_timeline_rate`), only to
-clients that asked for it when they connected. Every control on the bar is one of the console commands below,
+viewer a small timeline message for it, 33 bytes four times a second (`sv_relay_timeline_rate`, 1 to 20; 0 turns it off,
+and a bar already on screen hides a few seconds later), only to clients that asked for it when they connected. Every control on the bar is one of the console commands below,
 and they move only the viewer's
 own picture: `demo_pause`, `demo_seek 1:30` (or `-10`, `+30`, `50%`), `demo_speed -1` (rewind), `demo_step`,
 `demo_time`, `demo_markers`, `demo_bookmark_next`/`_prev`, and `demo_live` to go back to the live picture.

@@ -1470,7 +1470,7 @@ client commands, so the bar can do nothing the console could not.
 
 - **The message** (`NetControl.RelayTimeline` = 42, defined as `RelayTimelineWire.Control`). Kind 1, state: `u16
   sequence, u8 flags (paused, detached), u32 playhead ms, u32 live edge ms, u32 buffer start ms, f32 speed, f32
-  delay, f32 tick, u32 marker digest` (36 bytes with the control byte). Kind 2, markers: `u32 digest, u16 count
+  delay, f32 tick, u32 marker digest` (33 bytes with the control byte: `RelayTimelineWire.StateBytes`). Kind 2, markers: `u32 digest, u16 count
   (≤ 256, the newest kept), count × (u32 ms, u8 source, u8 kind)`, only markers the delay has reached and still inside
   the buffer (`RelayViewers.TimelineMarks`). Times are whole milliseconds (cannot carry NaN; 30-day cap). Decoding
   refuses truncation, unknown kinds, non-finite or out-of-range floats, a buffer start past the live edge and an
@@ -1488,22 +1488,32 @@ client commands, so the bar can do nothing the console could not.
   most once a second, shared by all viewers, and sent reliably to each viewer whose last list differs. Sent after the
   per-viewer events of the same broadcast, so a jump's marker reaches the client before the state that shows it.
 - **The proxy.** Extrapolates playhead and live edge at the viewer's speed between messages, at most 1.5 s past the
-  last one (a silent relay freezes the bar). Scrubbing is clamped to the buffer (`IReplayLiveWindow`: earliest
-  instant to live edge); a target at the live edge sends `demo_live`. Seeks are coalesced to one per 0.25 s, newest
+  last one (a silent relay freezes the bar), and after 3 s with no state the window counts as unknown again and the
+  bar hides (`StaleAfterSeconds`: `sv_relay_timeline_rate 0` set while viewers watch, a stream gap, the stream's
+  end). Scrubbing is clamped to the buffer (`IReplayLiveWindow`: earliest instant to live edge); a target within
+  0.25 s of the live edge (`LiveSnapSeconds`, not one tick: the slider's maximum is the previous frame's edge, it
+  rounds to its step, and the client's edge trails the relay's by the latency) sends `demo_live`, and the bar itself
+  treats its right end (within two pixels) as the live edge now (`ReplayBarLayout.ScrubTarget`). While a go-live is
+  unanswered the bar shows the moving live edge, and the first live state clears it whatever edge it carries. Seeks are coalesced to one per 0.25 s, newest
   target winning, so a drag stays under the relay's client-command flood limit (8 per second by default); the bar
   shows the target until the relay's answer arrives (or 1 s). It raises no discontinuities of its own: the relay's
   markers already reach the client through the accept-flag gate.
 - **The bar** (`game/hud/ReplayControlBar.cs`, layout and text in `ReplayBarLayout`): scrub range = the window, a
   LIVE button (`demo_live`, lit while live), "LIVE (30 s delay)" or "9:12 (-1:36)", marker ticks drawn over the
-  slider (bookmarks tall and gold, automatic marks short). Hidden until the first state; keys inactive while hidden.
-  Built by `NetGame.PumpRelayViewerBar` (`relay.viewerbar`, nested in `ng.process`; the bar's own scope stays
-  `replay.bar`).
+  slider (bookmarks tall and gold, automatic marks short; inset by half the grabber's width, so a tick sits under
+  the grabber showing the same instant, and drawn behind it). Hidden until the first state and again when states
+  stop; keys inactive while hidden. Built by `NetGame.PumpRelayViewerBar` (`relay.viewerbar`, nested in
+  `ng.process`; the bar's own scope stays `replay.bar`). The relay side's per-broadcast work (`SendRelayTimelines`
+  and the publisher) is `relay.timeline`, nested in `server.tick`.
 - **Refused seeks name the buffer.** `IReplayLiveWindow` is implemented by the relay's per-viewer timeline as well:
-  a `demo_seek` or bookmark jump the relay refuses with no reason of its own (the cap, the delay) prints
+  a `demo_seek` or bookmark jump the relay refuses with no reason of its own prints
   `cannot move to T; the relay holds A to B (you are at C, D behind live)` (`ReplayLiveWindowText.SeekRefused`)
   instead of a file replay's "no seekable frame"; a bookmark the buffer has forgotten is skipped ("no earlier
   bookmark in the relay's buffer (A to B)"), and one whose pre-roll reaches before the buffer lands on its start. A
-  viewer's seek before the relay shows anything now carries the "not showing the match yet" reason.
+  viewer's seek before the relay shows anything now carries the "not showing the match yet" reason. When the relay
+  has a reason (the DVR is full, the delay has not elapsed), that reason is the only line: `demo_seek` (and so the
+  scrub and the PgUp/PgDn/Home keys) takes it through `ReplayTimelineCommands.Run(..., seekRefusal)` as the bookmark
+  jump does, instead of printing the bounds line before it.
 
 ### 18.6 Recording at the relay (F2, implemented)
 

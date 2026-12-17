@@ -32,7 +32,7 @@ never anyone else's picture:
 
 - **The scrub bar spans what the relay still holds**: from the oldest buffered instant (`sv_relay_dvr_seconds`
   behind the live picture, at most) to the live picture. Dragging past either end stops there; dragging to the
-  right end goes back to live.
+  right end (or anywhere within a quarter second of live) goes back to live.
 - **LIVE** (the button at the right) runs `demo_live`. It is lit red while you follow the live picture and dimmed
   while you are behind it.
 - **The time readout** shows `LIVE (30 s delay)` while you follow it, else where you are and how far behind live,

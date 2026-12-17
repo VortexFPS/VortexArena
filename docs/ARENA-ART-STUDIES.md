@@ -194,15 +194,52 @@ Linux release exports hosted six deathmatch bots with a spectator camera on the 
 | Fuse, Stone Keep repeat | 1,294 | 15.057 | 44.388 | 71.740 | 11.063 |
 | Fuse, Brassworks repeat | 1,607 | 15.493 | 21.892 | 51.707 | 19.819 |
 
-The first Canopy Lab and Brassworks comparisons used previously loaded maps. Stone Keep used a fresh map package in the existing Fuse profile and then the same package again. The last Brassworks test used the final executable with a fresh profile. All seven entries exited successfully using safe rendering. The two Stone Keep runs still show a large spread between the typical frame and the slowest 5%.
+The control measurements here also predate the lighting fix. The first Canopy Lab and Brassworks comparisons used previously loaded maps. Stone Keep used a fresh map package in the existing Fuse profile and then the same package again. The last Brassworks test used the final executable with a fresh profile. All seven entries exited successfully using safe rendering. The two Stone Keep runs still show a large spread between the typical frame and the slowest 5%.
 
 In a separate Stone Keep match I enabled the frame profiler and render timings, which can change performance. The CSV records 1,687 samples with a positive viewport time from 30 seconds into the session. The median graphics processor time was 5.59 ms and its 95th percentile was 7.99 ms. Of 81 total frame intervals of 33 ms or more, 79 had the player and bot movement scope (`sim.move`) as the largest measured task. That scope includes callbacks, physics and trigger checks. On those 81 frames the median graphics time was 8.05 ms. Only one recorded a pipeline compilation. This identifies an area to instrument and does not isolate the cause of every slow frame. The profiling run used a longer session and a different timing window from the table.
 
 These runs include player simulation, particles and changing viewpoints. Bots follow different paths and fire different weapons, so the differences do not isolate a shader cost. The long tail matters. On earlier first-use runs starting the counter after 20 seconds, the worst themed frame took 1,432 ms on Final Rage and 908 ms on Fuse. The corresponding control peaks were 504 and 66 ms. The follow-up runs below separated loading, shader compilation and asset streaming from time spent in combat.
 
-### Follow-up checks on the release client
+### What a player actually sees
 
-The Linux client used Godot 4.6.3, Vulkan Forward+, an RTX 3080, a 1600 × 900 window and six deathmatch bots. A spectator camera followed a bot. The server ran on its own thread. Frame profiling, vertical synchronisation and portal rendering were off. All nine processes returned zero. The last three runs used the revised floor plants and a fresh export. Fuse regenerated an identical decoration fingerprint. On both maps the saved map file was byte-identical to its previous decorated version. The new generated meshes live in the separate cache. The two controls used undecorated imports with the same Enhanced lighting setting. The first run for each case had a new profile. A repeat reused the corresponding profile. The maps report a baked decoration cache hit when a theme is active.
+The camera study and the match use different game paths. In a Linux release match the native colour pipeline removes ambient and directional light because the original maps normally have precomputed lighting. The undecorated Enhanced imports exceeded the on-load bake budget. The exposed original faces in the themed maps also had no lightmap on the sides of shallow steps. In the release client those surfaces could go black, although the review renderer showed their shape.
+
+In play the fallback now shades only base world surfaces that lack baked light. It samples the display colours once, uses the world normal to blend between a warm ground and cooler sky, and keeps fixture glow, cutouts and local lights. The player, pickups, decoration lightmaps, editor and compiled maps keep their own lighting. This inexpensive fallback lacks the cast shadows and local bounce from a full bake.
+
+I compared 1600 × 900 release renders with the same Final Rage spawn, weapon and sightline. In the 380 × 60 rectangle starting at pixel (830, 514) below the pickup ledge, I counted pixels with **all three channels below 6** out of 255. The region crosses the exposed risers and contains 22,800 pixels.
+
+| Final Rage | Earlier near-black pixels | With fill |
+|---|---:|---:|
+| Undecorated import | 22,800 | 0 |
+| Dojo | 3,670 | 0 |
+| Canopy Lab | 2,158 | 0 |
+
+For a repeat, use the exported client with the freshly imported map and then the two decorated copies, all on Enhanced. Pass `--host <map.vmap> --gametype dm --bots 6 --resolution 1600x900 --rendering-method forward_plus --cvar cl_welcome 0 --cvar cl_portal_render 0 --screenshot <output.png> --screenshot-frames 1500`. Verify that the spawn faces the shallow steps next to the jump pad before comparing pixels. The bots move independently. A different spawn needs a different sample. For the gallery views use `--observe "-277 196 369 -25 5"` on Final Rage and `--observe "-1804 12 -74 -45 4.57392"` on Fuse. The release field of view is wider than the review view. The client uses the regular game colour pipeline and includes the spectator interface.
+
+### Corrected release measurements
+
+These are the comparable measurements with the repaired lighting. Earlier undecorated timings below are kept for diagnosis only. Both maps use the same import records as the corresponding decorated runs. Each fresh profile had its own texture cache. Some fresh runs overlapped CPU tests. The warm pairs ran without those tests. The second pass reused those caches and reversed the order. The Linux export ran six deathmatch bots on a threaded server with the default safe renderer, Vulkan Forward+, an RTX 3080 and 1600 × 900. The spectator followed a bot, with profiling, vertical synchronisation and portal rendering off.
+
+| Scene | Ready (s) | Frames | Median (ms) | 95th (ms) | 99th (ms) | Worst (ms) | Worst from spawn (ms) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Final Rage control, fresh | 20.584 | 2741 | 12.320 | 20.554 | 28.502 | 43.139 | 67.998 |
+| Final Rage Canopy Lab, fresh | 20.765 | 2674 | 13.235 | 15.772 | 17.641 | 26.177 | 45.940 |
+| Final Rage control, warm | 10.685 | 3144 | 10.435 | 13.951 | 15.093 | 18.264 | 25.241 |
+| Final Rage Canopy Lab, warm | 12.439 | 2434 | 13.581 | 15.876 | 17.157 | 48.463 | 48.463 |
+| Fuse control, fresh | 15.629 | 2369 | 12.560 | 16.111 | 18.570 | 22.912 | 68.205 |
+| Fuse Brassworks, fresh | 20.498 | 2298 | 15.526 | 20.573 | 25.808 | 48.920 | 48.920 |
+| Fuse control, warm | 5.747 | 2070 | 12.624 | 16.033 | 18.353 | 50.275 | 50.275 |
+| Fuse Brassworks, warm | 11.765 | 2140 | 15.332 | 18.389 | 19.590 | 22.969 | 33.314 |
+
+With warm caches, the 95th percentile rose by 1.925 ms for Canopy Lab and 2.356 ms for Brassworks. The largest single frame after spawn in the themed runs took 48.920 ms. These are whole-client measurements, including game simulation.
+
+All eight processes returned zero. The fixed window starts 28 seconds after launch. It covers 19,870 frames. The longer sample from spawn covers 27,359 frames and **overlaps** the first one. Combat, bot paths, cache activity and system load vary across matches. Compare the two pairs for each map. A faster single fight does not establish a rendering speedup.
+
+During separate image checks, one early Fuse launch stopped during loading with exit 143. The retry and the subsequent player and observer checks succeeded. The cause of the first stop remains unknown. A nondefault linear-colour Final Rage trial saved its image but took longer than 105 seconds to exit. Its timeout hit a stale signal handler (`ObjectDisposedException` on `VortexArena.Main`). The handler now unregisters when the main scene leaves the tree. Separate headless servers responded to SIGTERM and SIGINT and both exited zero. This addresses the secondary exception. The same linear-colour capture returned zero on retry. The original delay has not been isolated. Neither diagnostic supplies a frame time in this table.
+
+### Earlier release measurements
+
+**These runs predate the unlit world fix.** Use the corrected measurements above for comparisons. The Linux client used Godot 4.6.3, Vulkan Forward+, an RTX 3080, a 1600 × 900 window and six deathmatch bots. A spectator camera followed a bot. The server ran on its own thread. Frame profiling, vertical synchronisation and portal rendering were off. All nine processes returned zero. The last three runs used the revised floor plants and a fresh export. Fuse regenerated an identical decoration fingerprint. On both maps the saved map file was byte-identical to its previous decorated version. The new generated meshes live in the separate cache. The two controls used undecorated imports with the same Enhanced lighting setting. The first run for each case had a new profile. A repeat reused the corresponding profile. The maps report a baked decoration cache hit when a theme is active.
 
 The table uses the same 28-second cutoff for each sample. The last column covers the longer interval beginning immediately after the client reached the spawned state, including first effects and asset streaming. It is possible for the worst early frame to be absent from the fixed interval. Bots choose different fights, so the times include differences in movement and visibility.
 

@@ -47,7 +47,7 @@ public class CampathCommandTests : IDisposable
     [Fact]
     public void Every_Command_Is_Known_And_Others_Are_Not_Ours()
     {
-        Assert.Equal(11, CampathCommands.All.Count);
+        Assert.Equal(14, CampathCommands.All.Count);
         Assert.All(CampathCommands.All, c => Assert.StartsWith("campath_", c.Name));
         Assert.True(CampathCommands.IsCampathCommand("CAMPATH_KEY"));
         Assert.False(CampathCommands.Run(new[] { "demo_seek", "1" }, _host, _session, _out.Add));

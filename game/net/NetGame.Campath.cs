@@ -68,6 +68,7 @@ public sealed partial class NetGame : Node3D
                 CampathCommands.Run(ctx.Argv, _campathHost, _campath, ctx.Print);
                 return true;
             });
+        RegisterCampathEditorCommands(cmd); // [T75 part 2] campath_edit / campath_bind (NetGame.CampathEditor.cs)
     }
 
     /// <summary>[T75] The demo time of what is on screen: the instant the drawn snapshot was sampled at.</summary>
@@ -98,6 +99,7 @@ public sealed partial class NetGame : Node3D
     /// <summary>[T75] Release the private demo reader (replay teardown).</summary>
     private void DisposeCampath()
     {
+        AutosaveCampath(); // [T75 part 2] the unsaved-changes guard at replay end
         if (_campathSampler is { IsValueCreated: true } lazy)
             lazy.Value.Dispose();
         _campathSampler = null;

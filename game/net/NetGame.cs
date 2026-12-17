@@ -14037,7 +14037,8 @@ public sealed partial class NetGame : Node3D
                                  || (_editorOrtho?.IsOpen ?? false) || EditorMenuOpen || EditorDialogOpen
                                  || EditorSettingsOpen
                                  || (_editorHudShell?.PointerVisible ?? false)
-                                 || (_editorHudShell?.IsAnyOverlayOpen ?? false);
+                                 || (_editorHudShell?.IsAnyOverlayOpen ?? false)
+                                 || CampathEditorPointing; // [T75] the camera-path editor panel (NetGame.CampathEditor.cs)
 
     /// <summary>True while the unified Map Editor Settings dialog is open (backlog S1).</summary>
     private bool EditorSettingsOpen

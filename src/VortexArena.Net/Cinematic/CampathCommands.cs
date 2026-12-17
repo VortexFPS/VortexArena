@@ -73,11 +73,40 @@ public sealed class CampathSession
     /// <summary>The file the script was loaded from or last saved to (null = never saved).</summary>
     public string? Path { get; set; }
 
-    /// <summary>Unsaved edits.</summary>
-    public bool Dirty { get; set; }
+    private bool _dirty;
+
+    /// <summary>Unsaved edits. Setting it true counts an edit (<see cref="Revision"/>).</summary>
+    public bool Dirty
+    {
+        get => _dirty;
+        set
+        {
+            _dirty = value;
+            if (value)
+                Revision++;
+        }
+    }
+
+    /// <summary>[T75] Counts edits (every <c>Dirty = true</c>) and undo/redo steps: the editor overlay and the path
+    /// gizmo rebuild what they draw when it changes instead of diffing the script every frame.</summary>
+    public int Revision { get; private set; }
+
+    /// <summary>Bump <see cref="Revision"/> without an edit (undo, redo, a load).</summary>
+    public void Touch() => Revision++;
 
     /// <summary>A shot pinned with <c>campath_shot select</c> (−1 = the shot at the playhead).</summary>
     public int SelectedShot { get; set; } = -1;
+
+    /// <summary>[T75] The keyframe the editor has selected (<c>campath_select</c>; the <c>sel</c> key reference), or
+    /// (−1, −1). Checked against the script whenever it is used, so a stale selection is simply "none".</summary>
+    public (int Shot, int Key) SelectedKey { get; set; } = (-1, -1);
+
+    /// <summary>[T75] Undo/redo of every edit a campath command made (<c>campath_undo</c>, <c>campath_redo</c>).</summary>
+    public CampathHistory History { get; } = new();
+
+    /// <summary>[T75] The <c>campath_new</c>/<c>campath_load</c> line that was refused because it would drop unsaved
+    /// edits; running the same line again goes ahead. Any other command forgets it.</summary>
+    internal string? PendingDiscard { get; set; }
 
     private readonly List<PathSample> _samples = new();
 
@@ -132,6 +161,102 @@ public sealed class CampathSession
     private static bool Finite(Vector3 v) => float.IsFinite(v.X) && float.IsFinite(v.Y) && float.IsFinite(v.Z);
 }
 
+/// <summary>
+/// [T75] Undo and redo for camera-path edits. Every campath command that changed the script (or replaced it: new,
+/// load) pushes the state from before it, so an edit made from the console, a bind, a <c>demo_at</c> macro or the
+/// editor overlay undoes the same way. Snapshots are deep clones; the history is bounded by step count and by the
+/// keyframes it holds (a baked flight recording can be 100 000 keys).
+/// </summary>
+public sealed class CampathHistory
+{
+    public const int MaxSteps = 100;
+    public const int MaxHeldKeys = 1_000_000;
+
+    internal sealed record Snapshot(CinematicScript? Script, string? Path, bool Dirty, int SelectedShot, string Label)
+    {
+        public int Keys => Script is null ? 0 : CountKeys(Script);
+    }
+
+    private readonly List<Snapshot> _undo = new();
+    private readonly List<Snapshot> _redo = new();
+
+    public int UndoCount => _undo.Count;
+    public int RedoCount => _redo.Count;
+
+    /// <summary>What <c>campath_undo</c> would undo (the label of the command), or null.</summary>
+    public string? NextUndo => _undo.Count > 0 ? _undo[^1].Label : null;
+    public string? NextRedo => _redo.Count > 0 ? _redo[^1].Label : null;
+
+    internal static Snapshot Capture(CampathSession session, string label)
+        => new(session.Script?.Clone(), session.Path, session.Dirty, session.SelectedShot, label);
+
+    internal void Push(Snapshot before)
+    {
+        _undo.Add(before);
+        _redo.Clear();
+        Trim(_undo);
+    }
+
+    public void Clear()
+    {
+        _undo.Clear();
+        _redo.Clear();
+    }
+
+    /// <summary>The script was saved: every other state in the history now differs from the file.</summary>
+    public void MarkAllDirty()
+    {
+        for (int i = 0; i < _undo.Count; i++)
+            _undo[i] = _undo[i] with { Dirty = true };
+        for (int i = 0; i < _redo.Count; i++)
+            _redo[i] = _redo[i] with { Dirty = true };
+    }
+
+    /// <summary>Restore the state before the last edit. Returns the undone command's label, or null.</summary>
+    public string? Undo(CampathSession session) => Step(session, _undo, _redo);
+
+    public string? Redo(CampathSession session) => Step(session, _redo, _undo);
+
+    private static string? Step(CampathSession session, List<Snapshot> from, List<Snapshot> to)
+    {
+        if (from.Count == 0)
+            return null;
+        Snapshot target = from[^1];
+        from.RemoveAt(from.Count - 1);
+        to.Add(Capture(session, target.Label));
+        Trim(to);
+        session.Script = target.Script?.Clone();
+        session.Path = target.Path;
+        session.Dirty = target.Dirty;
+        session.SelectedShot = target.SelectedShot;
+        session.SelectedKey = (-1, -1);
+        session.Touch();
+        return target.Label;
+    }
+
+    private static void Trim(List<Snapshot> list)
+    {
+        while (list.Count > MaxSteps)
+            list.RemoveAt(0);
+        long keys = 0;
+        foreach (Snapshot s in list)
+            keys += s.Keys;
+        while (list.Count > 1 && keys > MaxHeldKeys)
+        {
+            keys -= list[0].Keys;
+            list.RemoveAt(0);
+        }
+    }
+
+    private static int CountKeys(CinematicScript s)
+    {
+        int n = 0;
+        foreach (CinematicShot shot in s.Shots)
+            n += shot.Keys.Count;
+        return n;
+    }
+}
+
 /// <summary>[T75] The campath_* console commands (shared by every host). Godot-free, so every reply is tested.</summary>
 public static class CampathCommands
 {
@@ -146,11 +271,20 @@ public static class CampathCommands
         ("campath_list", "campath_list — list the camera-path scripts in demos/scripts/"),
         ("campath_info", "campath_info [shot] — the script's shots, or one shot's keyframes"),
         ("campath_key", "campath_key add [t x y z pitch yaw [roll] [fov]] | insert <key> | delete <key> | move <key> <time> | set <key> [here|pos x y z|ang p y [r]|fov f|ease e|lookat who|none|time t]… — edit keyframes (key = n in the current shot, or shot.n)"),
-        ("campath_shot", "campath_shot add <cinematic|static|follow <who> [chase|firstperson]|director [name] [who]> [from t] [to t] | delete <n> | cut [n] | blend <seconds> [n] | range <n> <from> <to> | set <n> <subject|view|fov|distance|height|smoothing|director> <value> | select <n|auto> — edit shots"),
+        ("campath_shot", "campath_shot add <cinematic|static|follow <who> [chase|firstperson]|director [name] [who]> [from t] [to t] | delete <n> | cut [n] | blend <seconds> [n] | toggle [n] | range <n> <from> <to> | set <n> <subject|view|fov|distance|height|smoothing|director> <value> | select <n|auto> — edit shots"),
         ("campath_play", "campath_play [start|<time>] — preview the script (from its start, or a time); campath_stop ends the preview"),
         ("campath_stop", "campath_stop — stop previewing: back to the camera chosen before campath_play"),
         ("campath_record", "campath_record [hz] | stop [posTolerance] [angleTolerance] | cancel — record the camera while you fly, then bake it into keyframes"),
         ("campath_goto", "campath_goto <key>|shot <n> — pause, seek to a keyframe (or shot start) and put the camera at its pose"),
+        ("campath_select", "campath_select <key>|next|prev|none — select a keyframe (then 'sel' names it: campath_key delete sel)"),
+        ("campath_undo", "campath_undo — undo the last camera-path edit"),
+        ("campath_redo", "campath_redo — redo the last undone camera-path edit"),
+    };
+
+    /// <summary>[T75] Commands that may change the script: the state before them goes on the undo history.</summary>
+    private static readonly HashSet<string> Editing = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "campath_new", "campath_load", "campath_key", "campath_shot", "campath_record",
     };
 
     private static readonly HashSet<string> Names = BuildNames();
@@ -176,7 +310,29 @@ public static class CampathCommands
         if (argv.Count == 0 || !IsCampathCommand(argv[0]))
             return false;
         var a = new Args(argv);
-        switch (argv[0].ToLowerInvariant())
+        string name = argv[0].ToLowerInvariant();
+        if (name is not ("campath_new" or "campath_load"))
+            session.PendingDiscard = null;
+        // [T75] Undo: the state before any command that may edit. Pushed only when it did edit (Dirty was set, or the
+        // script was replaced), so a refused or read-only command leaves the history alone.
+        CampathHistory.Snapshot? before = Editing.Contains(name) ? CampathHistory.Capture(session, JoinArgs(argv)) : null;
+        int revision = session.Revision;
+        CinematicScript? script = session.Script;
+        RunCore(name, a, host, session, print);
+        if (before is not null && (session.Revision != revision || !ReferenceEquals(script, session.Script)))
+            session.History.Push(before);
+        return true;
+    }
+
+    private static string JoinArgs(IReadOnlyList<string> argv)
+    {
+        string line = string.Join(' ', argv);
+        return line.Length > 80 ? line[..80] + "…" : line;
+    }
+
+    private static void RunCore(string name, Args a, ICampathHost host, CampathSession session, Action<string> print)
+    {
+        switch (name)
         {
             case "campath_new": New(a, host, session, print); break;
             case "campath_load": Load(a, host, session, print); break;
@@ -197,8 +353,105 @@ public static class CampathCommands
                 break;
             case "campath_record": Record(a, host, session, print); break;
             case "campath_goto": Goto(a, host, session, print); break;
+            case "campath_select": Select(a, host, session, print); break;
+            case "campath_undo":
+                print(session.History.Undo(session) is { } undone ? $"campath: undid '{undone}'" : "campath: nothing to undo");
+                break;
+            case "campath_redo":
+                print(session.History.Redo(session) is { } redone ? $"campath: redid '{redone}'" : "campath: nothing to redo");
+                break;
         }
-        return true;
+    }
+
+    /// <summary>
+    /// [T75] The unsaved-changes guard: replacing a script that has unsaved edits needs the same command twice in a row
+    /// (a bind or macro cannot drop an afternoon's keyframes by accident). Returns true when the command may go ahead.
+    /// </summary>
+    private static bool ConfirmDiscard(Args a, CampathSession session, Action<string> print)
+    {
+        if (!session.Dirty || session.Script is not { } current)
+        {
+            session.PendingDiscard = null;
+            return true;
+        }
+        string line = a.Line;
+        if (session.PendingDiscard == line)
+        {
+            session.PendingDiscard = null;
+            return true;
+        }
+        session.PendingDiscard = line;
+        print($"campath: '{CinematicScriptIo.Printable(current.Name)}' has unsaved changes — campath_save first, or run "
+              + "the same command again to discard them (campath_undo brings them back)");
+        return false;
+    }
+
+    /// <summary>
+    /// [T75] The second unsaved-changes guard: when a replay ends with unsaved edits, they are written to
+    /// <c>&lt;scripts&gt;/autosave/&lt;name&gt;.xgcs</c> rather than lost. Returns the file written, or null.
+    /// </summary>
+    public static string? AutosaveIfDirty(CampathSession session, string scriptsDirectory)
+    {
+        if (!session.Dirty || session.Script is not { } script)
+            return null;
+        string name = script.Name.Length > 0 ? script.Name : "campath";
+        var safe = new System.Text.StringBuilder();
+        foreach (char c in name)
+            safe.Append(char.IsAsciiLetterOrDigit(c) || c is '-' or '_' ? c : '_');
+        if (!TryResolvePath(Path.Combine(scriptsDirectory, "autosave"), safe.ToString(), out string path, out _))
+            return null;
+        return CinematicScriptIo.WriteFile(script, path) is null ? path : null;
+    }
+
+    private static void Select(Args a, ICampathHost host, CampathSession session, Action<string> print)
+    {
+        if (session.Script is not { } s)
+        {
+            print("campath_select: no script");
+            return;
+        }
+        string what = a.Count > 1 ? a[1].Trim().ToLowerInvariant() : "";
+        if (what is "" or "none")
+        {
+            session.SelectedKey = (-1, -1);
+            print("campath: no keyframe selected");
+            return;
+        }
+        if (what is "next" or "prev")
+        {
+            var all = new List<(int Shot, int Key, double Time)>();
+            for (int si = 0; si < s.Shots.Count; si++)
+                for (int ki = 0; ki < s.Shots[si].Keys.Count; ki++)
+                    all.Add((si, ki, s.Shots[si].Keys[ki].Time));
+            if (all.Count == 0)
+            {
+                print("campath_select: the script has no keyframes");
+                return;
+            }
+            all.Sort(static (x, y) => x.Time != y.Time ? x.Time.CompareTo(y.Time) : x.Shot.CompareTo(y.Shot));
+            int current = all.FindIndex(e => (e.Shot, e.Key) == session.SelectedKey);
+            int next;
+            if (current < 0)
+            {
+                // From the screen time: the first key after it (next) or before it (prev).
+                double now = host.ScreenTime;
+                next = what == "next" ? all.FindIndex(e => e.Time > now + 1e-6) : all.FindLastIndex(e => e.Time < now - 1e-6);
+                if (next < 0)
+                    next = what == "next" ? 0 : all.Count - 1;
+            }
+            else
+                next = (current + (what == "next" ? 1 : all.Count - 1)) % all.Count;
+            session.SelectedKey = (all[next].Shot, all[next].Key);
+        }
+        else if (TryKeyRef(a[1], s, session, host, out int shot, out int key, out string? error))
+            session.SelectedKey = (shot, key);
+        else
+        {
+            print($"campath_select: {error}");
+            return;
+        }
+        (int fs, int fk) = session.SelectedKey;
+        print($"campath: selected key {fs}.{fk} {KeyLine(host, s.Shots[fs].Keys[fk])}");
     }
 
     // =====================================================================================
@@ -207,6 +460,8 @@ public static class CampathCommands
 
     private static void New(Args a, ICampathHost host, CampathSession session, Action<string> print)
     {
+        if (!ConfirmDiscard(a, session, print))
+            return;
         string name = a.Count > 1 ? a[1] : "";
         session.Script = NewScript(host, name);
         session.Path = null;
@@ -292,6 +547,8 @@ public static class CampathCommands
                 print($"  …and {r.Errors.Count - 10} more");
             return;
         }
+        if (!ConfirmDiscard(a, session, print))
+            return;
         session.Script = r.Script;
         session.Path = path;
         session.Dirty = false;
@@ -343,6 +600,7 @@ public static class CampathCommands
         }
         session.Path = path;
         session.Dirty = false;
+        session.History.MarkAllDirty(); // every other state in the history now differs from the file
         print($"campath: saved {path} ({script.Shots.Count} shot(s), {Span(script)})");
     }
 
@@ -471,6 +729,16 @@ public static class CampathCommands
         shot = key = -1;
         error = null;
         string t = text.Trim();
+        if (t.Equals("sel", StringComparison.OrdinalIgnoreCase))
+        {
+            (shot, key) = session.SelectedKey;
+            if (shot < 0 || shot >= s.Shots.Count || key < 0 || key >= s.Shots[shot].Keys.Count)
+            {
+                error = "no keyframe selected (campath_select)";
+                return false;
+            }
+            return true;
+        }
         int dot = t.IndexOf('.');
         if (dot >= 0)
         {
@@ -677,9 +945,13 @@ public static class CampathCommands
         CinematicShot shot = s.Shots[si];
         shot.Keys.RemoveAt(ki);
         session.Dirty = true;
+        if (session.SelectedKey.Shot == si)
+            session.SelectedKey = session.SelectedKey.Key == ki ? (-1, -1)
+                : session.SelectedKey.Key > ki ? (si, session.SelectedKey.Key - 1) : session.SelectedKey;
         if (shot.Keys.Count == 0 && shot.Source is ShotSourceNames.Cinematic or ShotSourceNames.Static)
         {
             s.Shots.RemoveAt(si);
+            session.SelectedKey = (-1, -1);
             if (session.SelectedShot >= s.Shots.Count)
                 session.SelectedShot = -1;
             print($"campath: deleted key {si}.{ki}, the shot's last; shot {si} removed");
@@ -690,7 +962,7 @@ public static class CampathCommands
 
     private static void KeyMove(Args a, ICampathHost host, CampathSession session, Action<string> print)
     {
-        if (!TryKeyArg(a, 2, 4, "usage: campath_key move <key> <time|+rel|-rel>", host, session, print, out CinematicScript s, out int si, out int ki))
+        if (!TryKeyArg(a, 2, 4, "usage: campath_key move <key> <time|+rel|-rel> [fit]", host, session, print, out CinematicScript s, out int si, out int ki))
             return;
         CinematicShot shot = s.Shots[si];
         PoseKey key = shot.Keys[ki];
@@ -699,6 +971,12 @@ public static class CampathCommands
             print($"campath_key: bad time '{a[3]}'");
             return;
         }
+        // [T75] "fit" (the editor's timeline drag): keep the key between the neighbouring shots and re-span a cinematic
+        // shot from its first to its last key, so dragging an end key retimes the shot instead of falling outside it.
+        bool fit = a.Count > 4 && a[4].Equals("fit", StringComparison.OrdinalIgnoreCase);
+        (bool wrapStart, bool wrapEnd) = CinematicEditing.WrapsKeys(shot);
+        if (fit)
+            t = CinematicEditing.ClampKeyTime(s, si, ki, t);
         if (shot.Keys.Exists(k => !ReferenceEquals(k, key) && Math.Abs(k.Time - t) < 1e-4))
         {
             print($"campath_key: shot {si} already has a key at {ReplayCommandParsing.FormatTime(t)}");
@@ -708,6 +986,10 @@ public static class CampathCommands
         shot.SortKeys();
         session.Dirty = true;
         int now = shot.Keys.IndexOf(key);
+        if (session.SelectedKey == (si, ki))
+            session.SelectedKey = (si, now);
+        if (fit)
+            CinematicEditing.FitShotToKeys(s, si, wrapStart, wrapEnd);
         string outside = shot.Contains(t) ? "" : $" (outside the shot's {ReplayCommandParsing.FormatTime(shot.Start)}-{ReplayCommandParsing.FormatTime(shot.End)}: it shapes the curve but is never reached; campath_shot range)";
         print($"campath: key {si}.{ki} -> {si}.{now} at {ReplayCommandParsing.FormatTime(t)}{outside}");
     }
@@ -840,6 +1122,27 @@ public static class CampathCommands
                 s.Shots[n].BlendSeconds = 0;
                 session.Dirty = true;
                 print($"campath: shot {n} cuts in");
+                return;
+            }
+            case "toggle":
+            {
+                // [T75] The shot list's cut/blend switch as one bindable command: a cut becomes a blend over the
+                // shot's previous blend time (else 0.5 s), a blend becomes a cut.
+                if (!ShotArg(a, 2, s, session, host, required: false, out int n, print)) return;
+                CinematicShot shot = s.Shots[n];
+                if (shot.Transition == ShotTransition.Blend)
+                {
+                    shot.Transition = ShotTransition.Cut;
+                    print($"campath: shot {n} cuts in");
+                }
+                else
+                {
+                    shot.Transition = ShotTransition.Blend;
+                    if (!(shot.BlendSeconds > 0))
+                        shot.BlendSeconds = 0.5;
+                    print($"campath: shot {n} blends in over {shot.BlendSeconds:0.##}s");
+                }
+                session.Dirty = true;
                 return;
             }
             case "blend":
@@ -1090,6 +1393,17 @@ public static class CampathCommands
 
     private static void Play(Args a, ICampathHost host, CampathSession session, Action<string> print)
     {
+        // [T75] "toggle": one bindable key for the editor's Preview / Stop.
+        if (a.Count > 1 && a[1].Equals("toggle", StringComparison.OrdinalIgnoreCase))
+        {
+            if (host.Previewing)
+            {
+                host.SetPreview(false);
+                print("campath: preview stopped");
+                return;
+            }
+            a = new Args(new[] { "campath_play" });
+        }
         if (session.Script is not { Shots.Count: > 0 } s)
         {
             print("campath_play: the script has no shots");
@@ -1229,6 +1543,8 @@ public static class CampathCommands
         public Args(IReadOnlyList<string> argv) => _argv = argv;
         public int Count => _argv.Count;
         public string this[int i] => i < _argv.Count ? _argv[i] : "";
+        /// <summary>The command line, normalised (the unsaved-changes guard compares lines).</summary>
+        public string Line => string.Join(' ', _argv).ToLowerInvariant();
 
         public bool TryFloat(int i, out float v)
         {

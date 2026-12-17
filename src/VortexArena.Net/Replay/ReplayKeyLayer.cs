@@ -22,15 +22,41 @@ public sealed class ReplayKeyLayer
 {
     private readonly Dictionary<string, string> _map = new(StringComparer.OrdinalIgnoreCase);
     private readonly Func<string, string?>? _normalize;
+    private readonly IReadOnlyList<(string Key, string Command)> _defaults;
 
     /// <param name="normalizeKey">Maps a typed key name to the spelling a live key press encodes to (the host passes
     /// the bind table's engine-name translation, so <c>PGUP</c> matches the Page Up key). Null result or no
     /// normalizer = use the name as typed.</param>
-    public ReplayKeyLayer(Func<string, string?>? normalizeKey = null)
+    /// <param name="defaults">[T75] The shipped keys of this layer (null = the replay layer's
+    /// <see cref="Defaults"/>). The camera-path editor keeps its own layer, active only while it is open
+    /// (<see cref="EditorDefaults"/>).</param>
+    public ReplayKeyLayer(Func<string, string?>? normalizeKey = null, IReadOnlyList<(string Key, string Command)>? defaults = null)
     {
         _normalize = normalizeKey;
+        _defaults = defaults ?? Defaults;
         ResetToDefaults();
     }
+
+    /// <summary>
+    /// [T75] The camera-path editor's layer (<c>campath_bind</c>), consulted before the replay layer while the editor is
+    /// open and never otherwise, so its letters keep their normal meaning in every other moment of a replay.
+    /// Movement (WASD, space, the arrows) is left alone: flying the camera is how keys are set.
+    /// </summary>
+    public static IReadOnlyList<(string Key, string Command)> EditorDefaults { get; } = new[]
+    {
+        ("k", "campath_key add"),
+        ("h", "campath_key set sel here"),
+        ("DEL", "campath_key delete sel"),
+        ("g", "campath_goto sel"),
+        ("n", "campath_select next"),
+        ("b", "campath_select prev"),
+        ("z", "campath_undo"),
+        ("x", "campath_redo"),
+        ("o", "campath_play toggle"),
+        ("v", "campath_shot toggle"),
+        ("F5", "campath_save"),
+        ("c", "campath_edit cursor"),
+    };
 
     private string Key(string name)
     {
@@ -55,7 +81,7 @@ public sealed class ReplayKeyLayer
     public void ResetToDefaults()
     {
         _map.Clear();
-        foreach ((string key, string command) in Defaults)
+        foreach ((string key, string command) in _defaults)
             _map[Key(key)] = command;
     }
 

@@ -157,7 +157,10 @@ public partial class FrameProfiler : CanvasLayer
           "camhost",
           // [T75] Camera-path authoring in a replay (CampathDriver): the flight recorder's sample and the first-person
           // body hide, after the camera host. Near zero; present only in a native replay.
-          "campath" };
+          "campath",
+          // [T75 part 2] The camera-path editor overlay (CinematicEditor): its panel refresh and the in-world path
+          // gizmo rebuild, both only when the script changed. Ticks only while the editor is open in a replay.
+          "campath.editor" };
           // NOTE (2026-07-31): there is deliberately no "menu.warm" entry. MenuAssetWarmer briefly had one while
           // it still drained work on the main thread; it now owns none (everything runs on the streamer lane, so
           // its whole main-thread cost is the drain already counted as stream.build) and has no _Process at all.

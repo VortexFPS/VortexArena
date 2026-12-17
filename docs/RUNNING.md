@@ -637,6 +637,26 @@ ToS/welcome/team-select, tools, confirms). Architecture:
 
 ---
 
+## Demos: record, replay, bookmarks
+
+A server records an omniscient `.xgd` demo of every match by default (`sv_autodemo 1`) into `<user://>/demos/`;
+`record <name>` / `stop` do it by hand and `playdemo <name>` boots a replay host on the demo's map
+(planning/specs/demo-replay-and-spectator.md). Time control in a replay: `demo_pause`, `demo_seek <s|m:ss|±rel|pct%>`,
+`demo_speed <factor>` (negative rewinds, 0 pauses), `demo_step [ticks]`, `demo_time`, `demo_at <t> <command>`.
+
+Format v3 (T78) demos also carry the scoreboard, the match timer, every player's view angles (first-person follow),
+recorded chat (public; team and spectator chat in server demos; never private messages), looping sounds that come
+back after a seek, and timeline markers. A v2 demo still plays, without those; the console says so when it opens,
+and says when the installed map differs from the one the demo was recorded on.
+
+| Command | What it does |
+|---|---|
+| `demo_bookmark [label]` | While recording: mark this moment (a User marker in the demo). Debounced by `demo_bookmark_min_interval`; `sv_demo_bookmark 0` refuses requests from clients. Not available during playback yet (needs the `.xgb` sidecar). |
+| `demo_markers [all]` | In a replay: list the bookmarks (`all` adds the automatic kill / flag / round markers). |
+| `demo_bookmark_next [all]`, `demo_bookmark_prev [all]` | In a replay: jump to the next / previous mark, `demo_bookmark_pre` (10) seconds before it. |
+
+---
+
 ## Configuration knobs
 
 - **`Main.cs`** parses the boot flags (above) and constructs the `Shell`, which owns the menu↔match lifecycle.

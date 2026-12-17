@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using Godot;
+using VortexArena.Net;
 
 namespace VortexArena.Game.Net;
 
@@ -29,6 +30,22 @@ public abstract class NetTransport : IDisposable
 
     protected ENetMultiplayerPeer Peer = null!;
 
+    /// <summary>
+    /// [T65] Every transport this process creates from now on is in-process (<see cref="InProcessLink"/>) instead of
+    /// ENet over UDP. Set by a video capture's render child before its replay host starts
+    /// (<see cref="VortexArena.Game.VideoCaptureHook.Configure"/>): its server and its viewer live in the same process,
+    /// and over ENet the moment a packet reaches the viewer depends on sockets and ENet's wall-clock timers, which
+    /// two renders of one clip do not share. In-process, delivery depends only on the order of the calls. A client
+    /// can then reach only a server in this process.
+    /// </summary>
+    public static bool InProcessOnly { get; set; }
+
+    // [T65] The in-process ends (InProcessOnly): the server's hub or the client's pipe. Exactly one of Peer / Hub /
+    // Pipe is set on a live transport.
+    private InProcessLink? _hub;
+    private InProcessLink.Client? _pipe;
+    private readonly List<InProcessEvent> _inProcessEvents = new();
+
     /// <summary>Raised (on <see cref="Poll"/>) when a peer connects. Arg is the Godot peer id.</summary>
     public event Action<int>? PeerConnected;
 
@@ -40,7 +57,8 @@ public abstract class NetTransport : IDisposable
     public event Action<int, int, byte[]>? PacketReceived;
 
     /// <summary>True once the underlying ENet host is up.</summary>
-    public bool IsActive => Peer is not null && Peer.GetConnectionStatus() != MultiplayerPeer.ConnectionStatus.Disconnected;
+    public bool IsActive => _hub is not null || _pipe is { IsConnected: true }
+                            || (Peer is not null && Peer.GetConnectionStatus() != MultiplayerPeer.ConnectionStatus.Disconnected);
 
     // =====================================================================================
     //  DEBUG-only cross-thread guard  (regression cover for the 2026-07-27 listen-server crash)
@@ -114,6 +132,11 @@ public abstract class NetTransport : IDisposable
     /// </summary>
     public virtual void Poll()
     {
+        if (_hub is not null || _pipe is not null)
+        {
+            PollInProcess();
+            return;
+        }
         if (Peer is null)
             return;
 
@@ -163,7 +186,7 @@ public abstract class NetTransport : IDisposable
     public void Flush()
     {
         if (Peer is null)
-            return;
+            return; // in-process: a sent packet is already in the other side's inbox
         EnterTransport(nameof(Flush));
         try { Peer.Host?.Flush(); }
         finally { ExitTransport(); }
@@ -178,7 +201,20 @@ public abstract class NetTransport : IDisposable
     /// </summary>
     public void Send(int targetPeerId, ReadOnlySpan<byte> payload, bool reliable)
     {
-        if (Peer is null || payload.IsEmpty)
+        if (payload.IsEmpty)
+            return;
+        int inProcessChannel = reliable ? NetProtocol.ReliableChannel : NetProtocol.UnreliableChannel;
+        if (_hub is not null)
+        {
+            _hub.Send(targetPeerId, payload, inProcessChannel);
+            return;
+        }
+        if (_pipe is not null)
+        {
+            _pipe.Send(payload, inProcessChannel);
+            return;
+        }
+        if (Peer is null)
             return;
 
         EnterTransport(nameof(Send));
@@ -199,6 +235,31 @@ public abstract class NetTransport : IDisposable
     /// <summary>Broadcast to every connected peer (server-side convenience).</summary>
     public void Broadcast(ReadOnlySpan<byte> payload, bool reliable)
         => Send((int)MultiplayerPeer.TargetPeerBroadcast, payload, reliable);
+
+    /// <summary>[T65] <see cref="Poll"/> for the in-process ends: connect/disconnect then packets, in the order they
+    /// were queued, like the ENet path's ordering (connection events first, then the packet drain).</summary>
+    private void PollInProcess()
+    {
+        _inProcessEvents.Clear();
+        if (_hub is not null)
+            _hub.Drain(_inProcessEvents);
+        else
+            _pipe!.Drain(_inProcessEvents);
+        for (int i = 0; i < _inProcessEvents.Count; i++)
+        {
+            InProcessEvent e = _inProcessEvents[i];
+            switch (e.Kind)
+            {
+                case InProcessEventKind.Connected: PeerConnected?.Invoke(e.PeerId); break;
+                case InProcessEventKind.Disconnected: PeerDisconnected?.Invoke(e.PeerId); break;
+                default:
+                    if (e.Payload is { Length: > 0 } data)
+                        PacketReceived?.Invoke(e.PeerId, e.Channel, data);
+                    break;
+            }
+        }
+        _inProcessEvents.Clear();
+    }
 
     // --- connect/disconnect: ENetMultiplayerPeer raises Godot signals; we bridge them to C# events. ---
     private readonly List<int> _pendingConnects = new();
@@ -254,6 +315,10 @@ public abstract class NetTransport : IDisposable
                         "first CROSS-THREAD ACCESS report above for the offending call site.");
         _depth.Dispose();
 #endif
+        _hub?.Close();
+        _hub = null;
+        _pipe?.Disconnect();
+        _pipe = null;
         if (Peer is not null)
         {
             Peer.Close();
@@ -299,6 +364,21 @@ public abstract class NetTransport : IDisposable
         /// </summary>
         public static Server? Start(int port, int maxClients = 32)
         {
+            if (InProcessOnly)
+            {
+                // [T65] A capture's replay host: no socket at all (see InProcessOnly).
+                InProcessLink? hub = InProcessLink.Listen(port, maxClients);
+                if (hub is null)
+                {
+                    GD.PrintErr($"[NetTransport.Server] in-process port {port} is already in use in this process.");
+                    return null;
+                }
+                var local = new Server { _hub = hub };
+                local.PeerConnected += id => { if (!local._peers.Contains(id)) local._peers.Add(id); };
+                local.PeerDisconnected += id => local._peers.Remove(id);
+                GD.Print($"[NetTransport.Server] listening IN-PROCESS on {port} (max {maxClients}; no UDP socket).");
+                return local;
+            }
             var s = new Server();
             s.Peer = new ENetMultiplayerPeer();
             Error err = s.Peer.CreateServer(port, maxClients, NetProtocol.ChannelCount);
@@ -318,6 +398,7 @@ public abstract class NetTransport : IDisposable
         /// <summary>Forcibly drop a client (e.g. after a build-parity reject).</summary>
         public void Disconnect(int peerId, bool now = false)
         {
+            if (_hub is not null) { _hub.Disconnect(peerId); return; }
             if (Peer is null) return;
             EnterTransport(nameof(Disconnect));
             try { Peer.DisconnectPeer(peerId, now); }
@@ -325,7 +406,8 @@ public abstract class NetTransport : IDisposable
         }
 
         /// <summary>The connected peer's IP as seen by ENet. Call on the transport thread.</summary>
-        public string RemoteAddress(int peerId) => Peer.GetPeer(peerId)?.GetRemoteAddress() ?? "";
+        public string RemoteAddress(int peerId)
+            => _hub is not null ? "127.0.0.1" : Peer.GetPeer(peerId)?.GetRemoteAddress() ?? "";
 
         /// <summary>QC <c>CS(e).ping</c> (server/sv_main.qc bot_think / scoreboard.qc SP_PING): a connected
         /// peer's round-trip time in milliseconds — ENet's own smoothed mean RTT estimate for the peer
@@ -334,6 +416,7 @@ public abstract class NetTransport : IDisposable
         /// <see cref="Client.RoundTripMs"/> so the server can network each human's ping on the score row.</summary>
         public int RoundTripMs(int peerId)
         {
+            if (_hub is not null) return _hub.Peers.Contains(peerId) ? 0 : -1; // [T65] in-process: no network, no ping
             if (Peer is null) return -1;
             EnterTransport(nameof(RoundTripMs));
             try
@@ -351,7 +434,7 @@ public abstract class NetTransport : IDisposable
         /// scale (ENET_PEER_PACKET_LOSS_SCALE); we normalize it. Returns 0 for an unknown/disconnected peer.</summary>
         public float PacketLoss(int peerId)
         {
-            if (Peer is null) return 0f;
+            if (_hub is not null || Peer is null) return 0f;
             EnterTransport(nameof(PacketLoss));
             try
             {
@@ -374,10 +457,11 @@ public abstract class NetTransport : IDisposable
     public sealed class Client : NetTransport
     {
         /// <summary>True once the ENet connection handshake has completed (status == Connected).</summary>
-        public bool IsConnected => Peer is not null && Peer.GetConnectionStatus() == MultiplayerPeer.ConnectionStatus.Connected;
+        public bool IsConnected => _pipe is { IsConnected: true }
+                                   || (Peer is not null && Peer.GetConnectionStatus() == MultiplayerPeer.ConnectionStatus.Connected);
 
         /// <summary>True while still negotiating the ENet connection (status == Connecting).</summary>
-        public bool IsConnecting => Peer is not null && Peer.GetConnectionStatus() == MultiplayerPeer.ConnectionStatus.Connecting;
+        public bool IsConnecting => _pipe is null && Peer is not null && Peer.GetConnectionStatus() == MultiplayerPeer.ConnectionStatus.Connecting;
 
         /// <summary>
         /// The round-trip time to the server in milliseconds — ENet's own smoothed mean RTT estimate for the
@@ -392,6 +476,8 @@ public abstract class NetTransport : IDisposable
         {
             if (!IsConnected)
                 return -1;
+            if (_pipe is not null)
+                return 0; // [T65] in-process
             ENetPacketPeer p = Peer.GetPeer(ServerPeerId);
             if (p is null)
                 return -1;
@@ -401,6 +487,8 @@ public abstract class NetTransport : IDisposable
 
         public void PingServer()
         {
+            if (_pipe is not null)
+                return;
             Peer.GetPeer(ServerPeerId)?.Ping();
             Flush();
         }
@@ -414,6 +502,19 @@ public abstract class NetTransport : IDisposable
         /// </summary>
         public static Client? Connect(string host, int port)
         {
+            if (InProcessOnly)
+            {
+                // [T65] A capture's viewer reaches only the replay host in this process (see InProcessOnly).
+                InProcessLink.Client? pipe = InProcessLink.Connect(port);
+                if (pipe is null)
+                {
+                    GD.PrintErr($"[NetTransport.Client] no in-process server on port {port} ({host}); this process "
+                                + "connects in-process only.");
+                    return null;
+                }
+                GD.Print($"[NetTransport.Client] connected IN-PROCESS to port {port} as peer {pipe.PeerId}.");
+                return new Client { _pipe = pipe };
+            }
             var c = new Client();
             c.Peer = new ENetMultiplayerPeer();
             Error err = c.Peer.CreateClient(host, port, NetProtocol.ChannelCount);
@@ -439,6 +540,7 @@ public abstract class NetTransport : IDisposable
         public (double Throttle, double ThrottleLimit, double Loss, double Rtt) DbgEnetStats()
         {
             if (!IsConnected) return (-1, -1, -1, -1);
+            if (_pipe is not null) return (32, 32, 0, 0); // [T65] in-process: full throttle, no loss, no RTT
             ENetPacketPeer p = Peer.GetPeer(ServerPeerId);
             if (p is null) return (-1, -1, -1, -1);
             return (p.GetStatistic(ENetPacketPeer.PeerStatistic.PacketThrottle),

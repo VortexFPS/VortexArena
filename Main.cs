@@ -51,6 +51,9 @@ public partial class Main : Node
         // MUST happen before any world/skin shader that declares them compiles (i.e. before the first map loads),
         // else Godot rejects the unknown global and the surface fails to render — so it's done here, up front.
         WorldTint.EnsureRegistered();
+        // [T65] The video capture's shader clock global (CaptureShaderTime), registered for the same reason: a render
+        // child's rewritten shaders read it, and none may compile before it exists.
+        VideoCaptureHook.EnsureShaderClockRegistered();
 
         // Always-on frame-time + GC hitch monitor (session-wide: menu + match). Self-driving; the on-screen
         // graph + hitch logging are gated by cl_frameprofiler (debug-default-on). Added early so it spans boot.

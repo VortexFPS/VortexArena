@@ -37,9 +37,10 @@ public sealed class CaptureDeterminismFollowUpTests
         Assert.StartsWith("// TIME in a comment", rewritten);
         // The declaration follows render_mode (never between shader_type and render_mode), exactly once.
         int mode = rewritten.IndexOf("render_mode", StringComparison.Ordinal);
-        int decl = rewritten.IndexOf("global uniform float va_capture_time;", StringComparison.Ordinal);
+        int decl = rewritten.IndexOf(CaptureShaderTime.Declaration, StringComparison.Ordinal);
         Assert.True(decl > mode);
-        Assert.Equal(decl, rewritten.LastIndexOf("global uniform float va_capture_time;", StringComparison.Ordinal));
+        Assert.Equal(decl, rewritten.LastIndexOf("global uniform float va_capture_time;", StringComparison.Ordinal)
+                           - CaptureShaderTime.Declaration.IndexOf("global", StringComparison.Ordinal));
         Assert.True(decl < rewritten.IndexOf("void fragment", StringComparison.Ordinal));
     }
 
@@ -53,7 +54,7 @@ public sealed class CaptureDeterminismFollowUpTests
     public void Shader_Time_Rewrite_Works_Without_A_Render_Mode_And_For_Particle_Shaders()
     {
         string spatial = CaptureShaderTime.Rewrite("shader_type spatial;\nvoid vertex() { VERTEX.y += TIME; }\n");
-        Assert.Equal("shader_type spatial;\nglobal uniform float va_capture_time;\nvoid vertex() { VERTEX.y += va_capture_time; }\n", spatial);
+        Assert.Equal("shader_type spatial;\n" + CaptureShaderTime.Declaration + "\nvoid vertex() { VERTEX.y += va_capture_time; }\n", spatial);
         string particles = CaptureShaderTime.Rewrite("shader_type particles;\nvoid process() { VELOCITY.x = TIME; }\n");
         Assert.Contains("global uniform float va_capture_time;", particles);
         Assert.Contains("VELOCITY.x = va_capture_time;", particles);
@@ -68,6 +69,7 @@ public sealed class CaptureDeterminismFollowUpTests
             try
             {
                 PresentationDeterminism.Disable();
+                CaptureShaderTime.MarkUniformRegistered();
                 Assert.Same(code, CaptureShaderTime.Apply(code)); // live play: Godot's TIME, untouched
                 PresentationDeterminism.Enable(() => 0);
                 Assert.Contains(CaptureShaderTime.Uniform, CaptureShaderTime.Apply(code));
@@ -75,6 +77,7 @@ public sealed class CaptureDeterminismFollowUpTests
             finally
             {
                 PresentationDeterminism.Disable();
+                CaptureShaderTime.ResetRegistrationForTests();
             }
         }
         Assert.Equal(0f, CaptureShaderTime.Publish(0));

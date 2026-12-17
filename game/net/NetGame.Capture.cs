@@ -72,13 +72,13 @@ public sealed partial class NetGame : Node3D
         if (ready && !_captureViewApplied)
         {
             _captureViewApplied = true;
-            PreloadCaptureAssets(job, _capturePlan.SeekTarget); // [T65] the clip's models and sounds, before the rehearsal
             if (!ApplyCaptureView(job, out string? viewError))
             {
                 _capturePlan.Fail(viewError ?? "the capture view could not be set up");
                 VideoCaptureHook.AfterStep(_capturePlan, GetTree());
                 return true;
             }
+            PreloadCaptureAssets(job, _capturePlan.SeekTarget); // [T65] the clip's models and sounds, before the rehearsal
         }
         ApplyPendingCapturePose();
 
@@ -119,6 +119,19 @@ public sealed partial class NetGame : Node3D
         try
         {
             using var scan = VortexArena.Net.Demo.DemoPlayback.OpenFile(_replayDemoPath);
+    {
+        try
+        {
+            PreloadCaptureAssetsCore(job, fromSeconds);
+        }
+        catch (Exception ex) // best effort by design (see above): a preload failure must never cost the capture its view
+        {
+            GD.PrintErr($"[capture] preloading the clip's assets failed ({ex.GetType().Name}: {ex.Message}); "
+                        + "the rehearsal loads them instead");
+        }
+    }
+
+    private void PreloadCaptureAssetsCore(CaptureRenderJob job, double fromSeconds)
             list = CaptureAssetScan.Scan(scan, fromSeconds, job.End);
         }
         catch (Exception ex) when (ex is System.IO.IOException or System.IO.InvalidDataException or UnauthorizedAccessException

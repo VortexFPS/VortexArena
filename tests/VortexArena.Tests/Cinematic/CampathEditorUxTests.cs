@@ -340,6 +340,39 @@ public class CampathEditorUxTests : IDisposable
         Assert.Contains("renamed", Run("campath_rename a c"));
         Assert.Equal("{}", File.ReadAllText(Path.Combine(_dir, "c.xgcs")));
     }
+
+    [Fact]
+    public void Case_Only_Rename_Never_Overwrites_A_Different_File_On_A_Case_Sensitive_File_System()
+    {
+        string lower = Path.Combine(_dir, "take.xgcs"), upper = Path.Combine(_dir, "Take.xgcs");
+        File.WriteAllText(lower, "lower");
+        if (File.Exists(upper))
+            return; // case-insensitive file system: this test is about the other kind
+        File.WriteAllText(upper, "upper");
+        Assert.Contains("exists", Run("campath_rename take Take"));
+        Assert.Equal("lower", File.ReadAllText(lower));
+        Assert.Equal("upper", File.ReadAllText(upper));
+        Assert.False(File.Exists(lower + ".renaming"));
+    }
+
+    [Fact]
+    public void Case_Only_Rename_Of_A_Lone_File_Goes_Ahead()
+    {
+        File.WriteAllText(Path.Combine(_dir, "solo.xgcs"), "{}");
+        Assert.Contains("renamed", Run("campath_rename solo Solo"));
+        Assert.True(CampathCommands.FileExistsExactCase(Path.Combine(_dir, "Solo.xgcs")));
+        Assert.False(CampathCommands.FileExistsExactCase(Path.Combine(_dir, "solo.xgcs")));
+        Assert.Empty(Directory.GetFiles(_dir, "*.renaming"));
+    }
+
+    [Fact]
+    public void Exact_Case_Probe_Counts_Only_The_Stored_Name()
+    {
+        File.WriteAllText(Path.Combine(_dir, "Mixed.xgcs"), "{}");
+        Assert.True(CampathCommands.FileExistsExactCase(Path.Combine(_dir, "Mixed.xgcs")));
+        Assert.False(CampathCommands.FileExistsExactCase(Path.Combine(_dir, "mixed.xgcs")));
+        Assert.False(CampathCommands.FileExistsExactCase(Path.Combine(_dir, "absent.xgcs")));
+    }
 }
 
 /// <summary>[T75 follow-up] The Save As / Load dialogs' decisions (<see cref="CampathFileDialog"/>).</summary>
@@ -451,6 +484,29 @@ public class CampathFileDialogTests : IDisposable
         Assert.Null(CampathFileDialog.RenameCommand(_dir, entry, "bad/name", out e));
         Assert.Null(CampathFileDialog.RenameCommand(_dir, entry with { Autosave = true }, "x", out e));
         Assert.Contains("autosave", e);
+    }
+
+    [Theory]
+    [InlineData("x\";disconnect;echo \"")]
+    [InlineData("a;quit")]
+    [InlineData("$rcon_password")]
+    public void Rename_Refuses_A_Listed_Script_Whose_File_Name_The_Console_Would_Split(string fileName)
+    {
+        // A script pack's file name reaches the console line: it must pass the same check as a typed name.
+        var entry = new DemoScriptEntry(fileName, Path.Combine(_dir, fileName + ".xgcs"), 1, 0, 1, Autosave: false);
+        Assert.Null(CampathFileDialog.RenameCommand(_dir, entry, "clean", out string? e, _ => false));
+        Assert.Contains("rename the file itself", e);
+    }
+
+    [Fact]
+    public void Rename_To_A_Different_File_Differing_Only_In_Case_Is_Refused()
+    {
+        var entry = new DemoScriptEntry("take", Path.Combine(_dir, "take.xgcs"), 1, 0, 1, Autosave: false);
+        // The probe says a file is stored under exactly "Take.xgcs" (a case-sensitive file system with both).
+        Assert.Null(CampathFileDialog.RenameCommand(_dir, entry, "Take", out string? e, p => p.EndsWith("Take.xgcs", StringComparison.Ordinal)));
+        Assert.Contains("exists", e);
+        // Only the source under another case (a case-insensitive file system): a rename.
+        Assert.Equal("campath_rename \"take\" \"Take\"", CampathFileDialog.RenameCommand(_dir, entry, "Take", out e, _ => false));
     }
 
     [Fact]

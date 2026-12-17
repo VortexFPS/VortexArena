@@ -708,7 +708,9 @@ public static class CampathCommands
             return;
         }
         bool caseOnly = string.Equals(from, to, StringComparison.OrdinalIgnoreCase);
-        if (File.Exists(to) && !caseOnly)
+        // A case-only rename: on a case-insensitive file system File.Exists(to) is the source itself, but on a
+        // case-sensitive one it may be a different script — only a file stored under exactly that name counts.
+        if (caseOnly ? FileExistsExactCase(to) : File.Exists(to))
         {
             print($"campath_rename: {to} exists; pick another name (or delete that file first)");
             return;
@@ -730,6 +732,7 @@ public static class CampathCommands
                 }
                 if (CinematicScriptIo.WriteFile(r.Script, to) is { } failure)
                 {
+                    RestoreTemp(from, caseOnly);
                     print($"campath_rename: could not write {to}: {failure}");
                     return;
                 }
@@ -740,6 +743,7 @@ public static class CampathCommands
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
+            RestoreTemp(from, caseOnly);
             print($"campath_rename: {ex.Message}");
             return;
         }
@@ -752,6 +756,49 @@ public static class CampathCommands
             session.Touch();
         }
         print($"campath: renamed to {to}");
+    }
+
+    /// <summary>A failed case-only rename puts the script back under its own name (never leaves a <c>.renaming</c>).</summary>
+    private static void RestoreTemp(string from, bool caseOnly)
+    {
+        if (!caseOnly || !from.EndsWith(".renaming", StringComparison.Ordinal) || !File.Exists(from))
+            return;
+        try
+        {
+            File.Move(from, from[..^".renaming".Length]);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // Left as <name>.xgcs.renaming; the error above is what the user sees.
+        }
+    }
+
+    /// <summary>
+    /// [T75] Whether a file is stored under exactly <paramref name="path"/>'s name, letter case included. On a
+    /// case-insensitive file system <see cref="File.Exists(string)"/> also answers for <c>Take.xgcs</c> when only
+    /// <c>take.xgcs</c> is there; a case-only rename must not mistake its own source for a different file, and on a
+    /// case-sensitive file system must not miss a different file that differs only in case.
+    /// </summary>
+    public static bool FileExistsExactCase(string path)
+    {
+        if (!File.Exists(path))
+            return false;
+        string? dir = System.IO.Path.GetDirectoryName(path);
+        string file = System.IO.Path.GetFileName(path);
+        if (string.IsNullOrEmpty(dir))
+            return true;
+        try
+        {
+            var options = new EnumerationOptions { MatchCasing = MatchCasing.CaseInsensitive, RecurseSubdirectories = false };
+            foreach (string f in Directory.EnumerateFiles(dir, file, options))
+                if (string.Equals(System.IO.Path.GetFileName(f), file, StringComparison.Ordinal))
+                    return true;
+            return false;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return true; // cannot tell: assume taken (a rename refuses rather than overwrites)
+        }
     }
 
     private static void List(ICampathHost host, Action<string> print)

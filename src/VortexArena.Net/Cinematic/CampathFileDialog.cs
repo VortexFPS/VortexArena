@@ -110,6 +110,13 @@ public static class CampathFileDialog
             error = "an autosave is renamed by loading it and saving it under a name";
             return null;
         }
+        // The entry's name comes from a file name on disk (a shared script pack may carry anything a file system
+        // allows): it goes into the console line too, so it must pass the same check as a typed name.
+        if (!IsValidName(entry.Name, out string? sourceError))
+        {
+            error = $"this script's file name cannot be renamed here ({sourceError}); rename the file itself";
+            return null;
+        }
         if (!IsValidName(newName, out error))
             return null;
         string n = NormalizeName(newName);
@@ -120,7 +127,10 @@ public static class CampathFileDialog
             error = "that is its name already";
             return null;
         }
-        if ((exists ?? File.Exists)(path) && !string.Equals(path, Path.GetFullPath(entry.Path), StringComparison.OrdinalIgnoreCase))
+        // A name differing only in letter case: the same file on a case-insensitive file system, but maybe a
+        // different script on a case-sensitive one. The default probe counts only a file stored under exactly that
+        // name (as campath_rename does), so neither case is mistaken for the other.
+        if ((exists ?? CampathCommands.FileExistsExactCase)(path))
         {
             error = $"'{n}' exists already";
             return null;

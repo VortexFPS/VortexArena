@@ -253,7 +253,7 @@ public sealed partial class ServerNet : IDisposable
         public bool Accepted;
         public bool SentVisibleWaypoints;
         public uint WaypointSequence;
-        public ReplayPeerLive? ReplayLive; // [T78 recorder gaps] replay send gates (ServerNet.DemoLive.cs)
+        public VortexArena.Net.Replay.ReplayViewerLive? ReplayLive; // [T78 recorder gaps] replay send gates (ServerNet.DemoLive.cs)
         // Session-owned and naturally ordered by effect index. Reused after each send.
         public List<CasingDelivery>? CasingDeliveries;
         public int LastServerFlags;
@@ -4366,8 +4366,9 @@ public sealed partial class ServerNet : IDisposable
     private void WriteOwnerState(BitWriter w, Player p, PeerState st)
     {
         // [T78 recorder gaps] A replay viewer following a recorded player gets that player's recorded HUD in the fields
-        // a live spectator's SpectateCopy fills (health, armor, weapon, respawn, keys, rings, ammo), and the follow in
-        // the spectatee field. Null everywhere else (ServerNet.DemoLive.cs).
+        // a live spectator's SpectateCopy fills (health, armor, weapon, respawn, keys, rings, ammo), and, when the host
+        // owns the follow (relay / remote viewer), the follow in the spectatee field; a local replay's own camera keeps
+        // "observing" there (followedId 0). Null everywhere else (ServerNet.DemoLive.cs, ReplayFollowView.Select).
         VortexArena.Net.Demo.DemoPlayerView? followed = ReplayFollowedView(st, out int followedId);
         w.WriteVector(p.Origin, VortexArena.Net.NetPrecision.Float);
         w.WriteVector(p.Velocity, VortexArena.Net.NetPrecision.Float);

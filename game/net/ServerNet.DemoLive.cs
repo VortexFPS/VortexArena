@@ -26,8 +26,10 @@ namespace VortexArena.Game.Net;
 ///
 /// <para><b>Replay</b> sends the recorded state at each viewer's own playhead (the shared one, or a relay viewer's DVR),
 /// rebased onto this world's clock where it carries absolute times, in place of the inert replay world's own. A seek
-/// needs nothing special: every block is sticky and re-emitted after each keyframe, so the playback holds the state at
-/// the new instant and the version change resends it.</para>
+/// needs little: every block is sticky and re-emitted after each keyframe, so the playback holds the state at the new
+/// instant and the version change resends it; a seek to before the first block takes the panel down
+/// (<see cref="ReplayLiveSend"/>). The send rules and the follow selection are Godot-free and tested
+/// (VortexArena.Net.Replay.ReplayLiveSend / ReplayFollowView, DemoRecorderGapsHostTests).</para>
 /// </summary>
 public sealed partial class ServerNet
 {
@@ -37,42 +39,25 @@ public sealed partial class ServerNet
     /// nobody. Never added to the world.</summary>
     private readonly Player _demoSpectatorView = new() { IsObserver = true };
     private readonly BitWriter _demoLiveWriter = new(2048);
-    private readonly HashSet<int> _demoViewIds = new();
-    private readonly HashSet<int> _demoViewIdsNow = new();
-    private readonly List<int> _demoViewGone = new();
+    private readonly DemoPlayerViewRecorder _demoViews = new();
     private readonly List<WaypointSprite> _demoWaypoints = new();
 
     /// <summary>Called from <see cref="DemoTapAfterScoreboard"/> with the active sink: the mode status block and every
-    /// in-game player's HUD, written only when they change (the sink dedups), tombstones for players who left.</summary>
+    /// in-game player's HUD, written only when they change (the sink dedups; <see cref="DemoPlayerViewRecorder"/> also
+    /// rate-limits the fast-changing fields), tombstones for players who left. The known players are kept across a
+    /// sink change, so a leave on that tick still reaches the relay uplink inside the new fan-out.</summary>
     private void RecordDemoLiveState(IDemoSink sink, bool newSink)
     {
-        if (newSink)
-            _demoViewIds.Clear(); // a new recording starts with no players written
-
         _demoLiveWriter.Reset();
         if (GametypeStatusBlock.Capture(_demoLiveWriter, _world.GameType, _demoSpectatorView, _world.Clients.Players,
                 NetIdFor, roundStarted: _world.Rounds is { IsRoundStarted: true }))
             sink.RecordState(DemoStateChannel.GametypeStatus, _demoLiveWriter.WrittenSpan);
 
-        _demoViewIdsNow.Clear();
+        _demoViews.Begin(newSink);
         foreach (Player p in _world.Clients.Players)
-        {
-            if (p.IsObserver)
-                continue;
-            int id = NetIdFor(p);
-            _demoViewIdsNow.Add(id);
-            _demoLiveWriter.Reset();
-            CapturePlayerView(p).Write(_demoLiveWriter, id);
-            sink.RecordState(DemoStateChannel.PlayerView, _demoLiveWriter.WrittenSpan);
-        }
-        _demoViewGone.Clear();
-        foreach (int id in _demoViewIds)
-            if (!_demoViewIdsNow.Contains(id))
-                _demoViewGone.Add(id);
-        foreach (int id in _demoViewGone)
-            sink.RecordState(DemoStateChannel.PlayerView, DemoLiveState.Tombstone(id));
-        _demoViewIds.Clear();
-        _demoViewIds.UnionWith(_demoViewIdsNow);
+            if (!p.IsObserver)
+                _demoViews.Player(sink, NetIdFor(p), CapturePlayerView(p), _world.Time);
+        _demoViews.End(sink);
     }
 
     /// <summary>The HUD fields <see cref="WriteOwnerState"/> sends a player about themselves, from the same sources.</summary>
@@ -174,22 +159,6 @@ public sealed partial class ServerNet
 
     // ---- replay: the recorded state per viewer ----------------------------------------------------------------
 
-    /// <summary>Per-viewer send gates for the recorded live state (on <c>PeerState.ReplayLive</c>, so they leave with the
-    /// peer). Each gate remembers the source identity and the version last sent, because a DVR viewer's playback and
-    /// a relinked relay's numbers start over.</summary>
-    private sealed class ReplayPeerLive
-    {
-        public (object? Source, int Version) ItemsTime;
-        public double ItemsTimeOffset;
-        public (object? Source, int Version) Waypoints;
-        public (object? Source, int Version) MapVote;
-        public float MapVoteNextSend;
-    }
-
-    /// <summary>Resend a rebased timer table at most this often while the clock offset slides (paused or slowed
-    /// replay): a countdown off by up to this much is invisible at the HUD's one-second resolution.</summary>
-    private const double ReplayItemsTimeDrift = 0.25;
-
     private readonly ReplayFollowTracker _replayFollow = new();
     private readonly List<int> _replayFollowCandidates = new();
 
@@ -199,125 +168,71 @@ public sealed partial class ServerNet
         => ReplayRouter?.PrivateSourceFor(st.PeerId) as IReplayStateSource ?? ReplaySource as IReplayStateSource;
 
     /// <summary>In a replay, this viewer's recorded mode status block replaces the inert replay world's (whose flags sit
-    /// at base and whose counts are empty). With nothing recorded (a v2 or older v3 demo, an untracked mode), the
-    /// replay sends none rather than the replay world's misleading one.</summary>
+    /// at base and whose counts are empty); with nothing recorded at its playhead, the cleared block, so the panel does
+    /// not keep a later state after a seek back (<see cref="ReplayLiveSend.ModeStatus"/>).</summary>
     private bool ReplayModeStatus(PeerState st, bool haveLive)
     {
         if (ReplaySource is null)
             return haveLive;
-        _modeStatusScratch.Reset();
-        if (ReplayStateFor(st) is not { } rs || !rs.TryGetState(DemoStateChannel.GametypeStatus, out byte[] block, out _))
-            return false;
-        _modeStatusScratch.WriteBytes(block);
+        ReplayLiveSend.ModeStatus(ReplayStateFor(st), _modeStatusScratch);
         return true;
     }
 
-    /// <summary>In a replay, send each viewer the recorded item-time table at its playhead, rebased onto this clock.
-    /// Returns false when nothing recorded one (the replay world's own table goes out, as before).</summary>
+    /// <summary>In a replay, send each viewer the recorded item-time table at its playhead, rebased onto this clock
+    /// (<see cref="ReplayLiveSend.ItemsTime"/>). True whenever this host replays: the replay world's own table is never
+    /// sent then.</summary>
     private bool TrySendReplayItemsTime()
     {
-        if (ReplaySource is not IReplayStateSource shared)
+        if (ReplaySource is null)
             return false;
-        bool any = shared.TryGetState(DemoStateChannel.ItemsTime, out _, out _);
         foreach (PeerState st in _peers.Values)
         {
-            if (!st.Accepted || st.Player is null || ReplayStateFor(st) is not { } rs
-                || !rs.TryGetState(DemoStateChannel.ItemsTime, out byte[] block, out int version))
+            if (!st.Accepted || st.Player is null || ReplayStateFor(st) is not { } rs)
                 continue;
-            any = true;
-            ReplayPeerLive live = st.ReplayLive ??= new ReplayPeerLive();
-            double offset = rs.ReplayClockOffset;
-            bool same = ReferenceEquals(live.ItemsTime.Source, rs.StateIdentity) && live.ItemsTime.Version == version;
-            if (same && Math.Abs(offset - live.ItemsTimeOffset) < ReplayItemsTimeDrift)
+            if (ReplayLiveSend.ItemsTime(st.ReplayLive ??= new ReplayViewerLive(), rs, _scratchWriter) == ReplayLiveAction.None)
                 continue;
-            if (DemoLiveState.RebaseItemsTime(block, offset) is not { } packet)
-                continue;
-            live.ItemsTime = (rs.StateIdentity, version);
-            live.ItemsTimeOffset = offset;
             st.ItemsTimeKey = ""; // the live path resends in full if it ever takes over again
-            SendPacket(st.PeerId, packet, reliable: true);
+            SendPacket(st.PeerId, _scratchWriter.WrittenSpan, reliable: true);
         }
-        return any;
+        return true;
     }
-
-    /// <summary>A waypoint body with no sprites: time 0, count 0.</summary>
-    private static readonly byte[] EmptyWaypointsBody = new byte[4 + 1];
 
     /// <summary>In a replay, send each viewer the recorded waypoint sprites at its playhead under this host's sequence,
-    /// with the live cadence: every broadcast while any are shown (moving carriers), the empty set once, reliably.</summary>
+    /// with the live cadence (<see cref="ReplayLiveSend.Waypoints"/>). True whenever this host replays.</summary>
     private bool TrySendReplayWaypoints()
     {
-        if (ReplaySource is not IReplayStateSource shared)
+        if (ReplaySource is null)
             return false;
-        bool any = shared.TryGetState(DemoStateChannel.Waypoints, out _, out _);
         foreach (PeerState st in _peers.Values)
         {
             if (!st.Accepted || st.Player is null || ReplayStateFor(st) is not { } rs)
                 continue;
-            ReplayPeerLive live = st.ReplayLive ??= new ReplayPeerLive();
-            if (!rs.TryGetState(DemoStateChannel.Waypoints, out byte[] body, out int version))
-            {
-                // The playhead is before any recorded sprite set (a seek back to the warmup): clear what this viewer
-                // was shown, once.
-                if (live.Waypoints.Source is not null && st.SentVisibleWaypoints
-                    && DemoLiveState.EncodeWaypoints(EmptyWaypointsBody, st.WaypointSequence + 1, 0.0) is { } clear)
-                {
-                    st.WaypointSequence++;
-                    st.SentVisibleWaypoints = false;
-                    SendPacket(st.PeerId, clear, reliable: true);
-                }
-                live.Waypoints = (null, 0);
-                continue;
-            }
-            any = true;
-            bool empty = DemoLiveState.WaypointsEmpty(body);
-            bool same = ReferenceEquals(live.Waypoints.Source, rs.StateIdentity) && live.Waypoints.Version == version;
-            if (empty && same)
-                continue;
-            if (DemoLiveState.EncodeWaypoints(body, st.WaypointSequence + 1, rs.ReplayClockOffset) is not { } packet)
+            ReplayViewerLive live = st.ReplayLive ??= new ReplayViewerLive();
+            ReplayLiveAction act = ReplayLiveSend.Waypoints(live, rs, st.WaypointSequence + 1, _scratchWriter, out bool reliable);
+            if (act == ReplayLiveAction.None)
                 continue;
             st.WaypointSequence++;
-            live.Waypoints = (rs.StateIdentity, version);
-            st.SentVisibleWaypoints = !empty;
-            SendPacket(st.PeerId, packet, reliable: empty);
+            st.SentVisibleWaypoints = act == ReplayLiveAction.Send && !reliable;
+            SendPacket(st.PeerId, _scratchWriter.WrittenSpan, reliable);
         }
-        return any;
+        return true;
     }
 
-    /// <summary>In a replay, send each viewer the recorded ballot at its playhead: at once on a change, then about twice
-    /// a second while it shows (the live cadence, which also re-stamps the rebased deadline as the clock offset slides).</summary>
+    /// <summary>In a replay, send each viewer the recorded ballot at its playhead (<see cref="ReplayLiveSend.MapVote"/>).
+    /// True whenever this host replays.</summary>
     private bool TrySendReplayMapVote()
     {
-        if (ReplaySource is not IReplayStateSource shared)
+        if (ReplaySource is null)
             return false;
-        bool any = shared.TryGetState(DemoStateChannel.MapVote, out _, out _);
         foreach (PeerState st in _peers.Values)
         {
             if (!st.Accepted || st.Player is null || ReplayStateFor(st) is not { } rs)
                 continue;
-            ReplayPeerLive live = st.ReplayLive ??= new ReplayPeerLive();
-            if (!rs.TryGetState(DemoStateChannel.MapVote, out byte[] block, out int version))
-            {
-                // The playhead is before any recorded ballot (a seek back from the intermission): take down the one
-                // this viewer was shown, once.
-                if (live.MapVote.Source is not null)
-                {
-                    live.MapVote = (null, 0);
-                    SendPacket(st.PeerId, DemoLiveState.HiddenMapVote(), reliable: true);
-                }
-                continue;
-            }
-            any = true;
-            bool same = ReferenceEquals(live.MapVote.Source, rs.StateIdentity) && live.MapVote.Version == version;
-            if (same && (DemoLiveState.MapVoteHidden(block) || _world.Time < live.MapVoteNextSend))
-                continue;
-            if (DemoLiveState.RebaseMapVote(block, rs.ReplayClockOffset) is not { } packet)
-                continue;
-            live.MapVote = (rs.StateIdentity, version);
-            live.MapVoteNextSend = _world.Time + 0.5f;
-            SendPacket(st.PeerId, packet, reliable: true);
+            if (ReplayLiveSend.MapVote(st.ReplayLive ??= new ReplayViewerLive(), rs, _world.Time, _scratchWriter)
+                != ReplayLiveAction.None)
+                SendPacket(st.PeerId, _scratchWriter.WrittenSpan, reliable: true);
         }
-        return any;
+        return true;
     }
 
     // ---- replay: following a recorded player -----------------------------------------------------------------
@@ -338,37 +253,31 @@ public sealed partial class ServerNet
     /// </summary>
     private void DriveReplayFollowButtons()
     {
+        // Nested under the host frame (not a node-level system, so no TopLevelNodeScopes entry), like net.demo: the
+        // per-viewer button edges, and the candidate list only on a +attack press.
+        using var _ = VortexArena.Common.Diagnostics.Prof.Sample("net.replayfollow");
         foreach (PeerState st in _peers.Values)
         {
             if (!st.Accepted || st.Player is null || !st.HasLast)
                 continue;
             InputButtons b = st.Last.TypedButtons;
+            if (!_replayFollow.OnButtons(st.PeerId, (b & InputButtons.Attack) != 0, (b & InputButtons.Attack2) != 0))
+                continue;
             _replayFollowCandidates.Clear();
             ReplayStateFor(st)?.CollectPlayerStateIds(DemoStateChannel.PlayerView, _replayFollowCandidates);
-            _replayFollow.OnButtons(st.PeerId, (b & InputButtons.Attack) != 0, (b & InputButtons.Attack2) != 0,
-                _replayFollowCandidates);
+            _replayFollow.Cycle(st.PeerId, _replayFollowCandidates);
         }
     }
 
     /// <summary>
-    /// The recorded HUD of the player this viewer follows, at its playhead, and that player's replay id for the owner
-    /// block's spectatee field — or null and 0 (not replaying, following nobody, or the player has no HUD right now).
+    /// The recorded HUD of the player this viewer follows, at its playhead, and the owner block's spectatee override
+    /// (0 = none: a local replay's own camera owns the follow) — or null (not replaying, following nobody, or the
+    /// player has no HUD right now). Rules: <see cref="ReplayFollowView.Select"/>.
     /// </summary>
-    private DemoPlayerView? ReplayFollowedView(PeerState st, out int followedId)
+    private DemoPlayerView? ReplayFollowedView(PeerState st, out int spectatee)
     {
-        followedId = 0;
-        if (ReplaySource is null || ReplayStateFor(st) is not { } rs)
-            return null;
-        // The choice stands while the player is absent (a seek before their spawn, a DVR jump): the owner block says
-        // "observing" until they are back (ReplayFollowTracker.Resolve's rule, without its per-call closure).
-        int id = _replayFollow.Chosen(st.PeerId);
-        if (id == 0 || !rs.TryGetPlayerState(DemoStateChannel.PlayerView, id, out byte[] block, out _)
-            || !DemoPlayerView.TryRead(block, out _, out DemoPlayerView view))
-            return null;
-        // Recorded respawn countdown onto this world's clock (the client counts it down against its server time).
-        view.RespawnTime = DemoLiveState.RebaseSigned(view.RespawnTime, rs.ReplayClockOffset);
-        followedId = id;
-        return view;
+        spectatee = 0;
+        return ReplaySource is null ? null : ReplayFollowView.Select(ReplayStateFor(st), _replayFollow, st.PeerId, out spectatee);
     }
 
     /// <summary>A viewer left: forget whom it followed (the per-peer send gates leave with its PeerState).</summary>

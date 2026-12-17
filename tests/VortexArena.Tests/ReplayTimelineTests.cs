@@ -535,13 +535,104 @@ public class ReplayTimelineTests
         pb.Advance(10.0);
         pb.DrainEvents(new List<DemoEventPacket>());
         pb.Speed = -1f;
-        pb.Advance(3.0);           // playhead 7.0
+        pb.Advance(2.0);           // playhead 8.0
+        Assert.Equal(ReplayDiscontinuityKind.RewindStart, Assert.Single(DrainMarkers(pb)).Discontinuity.Kind);
+        pb.Advance(1.0);           // playhead 7.0
         pb.Paused = true;          // settle
-        List<ReplayDiscontinuityMarker> markers = DrainMarkers(pb);
-        Assert.Equal(new[] { ReplayDiscontinuityKind.RewindStart, ReplayDiscontinuityKind.RewindSettle },
-            markers.Select(m => m.Discontinuity.Kind));
+        ReplayDiscontinuityMarker settle = Assert.Single(DrainMarkers(pb));
+        Assert.Equal(ReplayDiscontinuityKind.RewindSettle, settle.Discontinuity.Kind);
         // (5.0, 7.0]: n11 … n14
-        Assert.Equal(new[] { "n11", "n12", "n13", "n14" }, markers[1].Rebuild.Select(r => NotificationText(r.Packet)));
+        Assert.Equal(new[] { "n11", "n12", "n13", "n14" }, settle.Rebuild.Select(r => NotificationText(r.Packet)));
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    //  Marker coalescing: one pending marker per drain
+    // ---------------------------------------------------------------------------------------------
+
+    [Fact]
+    public void Scrub_Drag_Queues_One_Marker_Per_Drain_With_The_Final_Targets_Window()
+    {
+        using MemoryStream ms = Feed();
+        using var pb = new DemoPlayback(ms, leaveOpen: true) { RebuildWindowSeconds = 2.0 };
+        int raised = 0;
+        pb.Discontinuity += _ => raised++;
+        for (int i = 0; i < 40; i++)
+            pb.Seek(3.0 + i * 0.2);           // a drag: 40 seeks between two server drains, ends at 10.8
+        var recorded = new List<DemoEventPacket>();
+        ReplayDiscontinuityMarker m = Assert.Single(DrainMarkers(pb, recorded));
+        Assert.Empty(recorded);
+        Assert.Equal(40, raised);                         // host-side events are not coalesced
+        Assert.Equal(ReplayDiscontinuityKind.Seek, m.Discontinuity.Kind);
+        Assert.Equal(40, m.Discontinuity.Generation);     // the latest wins
+        Assert.Equal(0.0, m.Discontinuity.FromSeconds, 4); // where the drag started from
+        Assert.Equal(10.8, m.Discontinuity.ToSeconds, 4);
+        // (8.8, 10.8]: n18 … n21, for the final target only
+        Assert.Equal(new[] { "n18", "n19", "n20", "n21" }, m.Rebuild.Select(r => NotificationText(r.Packet)));
+    }
+
+    [Fact]
+    public void A_Drained_Marker_Is_Not_Coalesced_With_The_Next()
+    {
+        using MemoryStream ms = Record(720);
+        using var pb = new DemoPlayback(ms, leaveOpen: true);
+        pb.Seek(2.0);
+        Assert.Single(DrainMarkers(pb));
+        pb.Seek(4.0);
+        ReplayDiscontinuityMarker m = Assert.Single(DrainMarkers(pb));
+        Assert.Equal(2, m.Discontinuity.Generation);
+        Assert.Equal(2.0, m.Discontinuity.FromSeconds, 4);
+    }
+
+    [Fact]
+    public void Marker_Followed_By_Recorded_Events_Is_Kept_In_Order()
+    {
+        // A settle, then forward play queues events after it, then a pause/settle-free step: the first marker must
+        // stay ahead of those events rather than being folded into a later marker queued behind them.
+        using MemoryStream ms = Feed();
+        using var pb = new DemoPlayback(ms, leaveOpen: true) { RebuildWindowSeconds = 2.0 };
+        pb.Seek(5.0);
+        pb.Advance(1.0);                    // crosses n11, n12 after the Seek marker
+        var all = new List<DemoEventPacket>();
+        pb.DrainEvents(all);
+        Assert.Equal(ReplayDiscontinuityWire.ControlReplayDiscontinuity, all[0].Data[0]);
+        Assert.Contains(all.Skip(1), e => DemoEventIndex.Classify(e.Data) == DemoEventKind.ReliableBundle);
+        Assert.Single(all, e => e.Data[0] == ReplayDiscontinuityWire.ControlReplayDiscontinuity);
+    }
+
+    [Fact]
+    public void Seek_Then_RewindStart_Coalesces_Into_A_Cut_Without_A_Rebuild()
+    {
+        using MemoryStream ms = Feed();
+        using var pb = new DemoPlayback(ms, leaveOpen: true) { RebuildWindowSeconds = 2.0 };
+        pb.Seek(8.0);
+        pb.SetSpeed(-1f);
+        pb.Advance(0.5);                    // RewindStart before the drain
+        ReplayDiscontinuityMarker m = Assert.Single(DrainMarkers(pb));
+        var sink = new RecordingSink();
+        new ReplayPresentationReset().Apply(m, sink);
+        Assert.Equal(new[] { "clear:Seek", "cut", "done" }, sink.Calls); // the seek's cut survives; nothing rebuilt
+        Assert.Equal(7.5, m.Discontinuity.ToSeconds, 4);
+
+        pb.SetSpeed(1f);                    // settle, drained separately: rebuilds for 7.5
+        ReplayDiscontinuityMarker settle = Assert.Single(DrainMarkers(pb));
+        Assert.Equal(ReplayDiscontinuityKind.RewindSettle, settle.Discontinuity.Kind);
+        Assert.NotEmpty(settle.Rebuild);
+    }
+
+    [Fact]
+    public void RewindStart_Then_Settle_Before_A_Drain_Is_One_Settle()
+    {
+        using MemoryStream ms = Feed();
+        using var pb = new DemoPlayback(ms, leaveOpen: true) { RebuildWindowSeconds = 2.0 };
+        pb.Advance(10.0);
+        pb.DrainEvents(new List<DemoEventPacket>());
+        pb.Speed = -1f;
+        pb.Advance(3.0);
+        pb.Paused = true;
+        ReplayDiscontinuityMarker m = Assert.Single(DrainMarkers(pb));
+        Assert.Equal(ReplayDiscontinuityKind.RewindSettle, m.Discontinuity.Kind);
+        Assert.Equal(10.0, m.Discontinuity.FromSeconds, 4);
+        Assert.Equal(new[] { "n11", "n12", "n13", "n14" }, m.Rebuild.Select(r => NotificationText(r.Packet)));
     }
 
     // ---------------------------------------------------------------------------------------------

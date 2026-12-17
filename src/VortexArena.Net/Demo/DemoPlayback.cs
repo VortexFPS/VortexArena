@@ -133,6 +133,15 @@ public sealed class DemoPlayback : IReplayEntitySource, IReplayTimeline, IDispos
     private readonly List<ReplayDiscontinuity> _toRaise = new();
     private readonly List<ReplayRebuildRecord> _rebuildScratch = new();
 
+    // [T76] Marker coalescing. The newest undrained marker is held unencoded behind a placeholder packet in
+    // _pendingEvents (found by reference), so a later discontinuity before the drain can fold into it instead of
+    // queueing a second reliable packet of up to MaxRecordBytes. Encoded (rebuild window and all) only at the
+    // drain, for the final target. See QueueMarker.
+    private static readonly byte[] DeferredMarkerSlot = { ReplayDiscontinuityWire.ControlReplayDiscontinuity };
+    private ReplayDiscontinuity _deferredMarker;
+    private bool _deferredWindowed;       // the deferred marker carries a rebuild window
+    private bool _hasDeferredMarker;
+
     // Recording clock → replay clock rebase (see RebaseTimes).
     private double _timeOffset;
     private bool _haveTimeOffset;
@@ -299,12 +308,25 @@ public sealed class DemoPlayback : IReplayEntitySource, IReplayTimeline, IDispos
 
     /// <summary>Recorded event packets whose timestamps the playhead crossed since the last drain (test/diagnostic
     /// view; the server uses <see cref="DrainEvents"/>). Cleared by <see cref="ClearPendingEvents"/>.</summary>
-    public IReadOnlyList<DemoEventPacket> PendingEvents => _pendingEvents;
+    public IReadOnlyList<DemoEventPacket> PendingEvents
+    {
+        get
+        {
+            lock (_sync)
+            {
+                EncodeDeferredMarker();
+                return _pendingEvents;
+            }
+        }
+    }
 
     public void ClearPendingEvents()
     {
         lock (_sync)
+        {
             _pendingEvents.Clear();
+            _hasDeferredMarker = false;
+        }
     }
 
     /// <inheritdoc />
@@ -312,6 +334,7 @@ public sealed class DemoPlayback : IReplayEntitySource, IReplayTimeline, IDispos
     {
         lock (_sync)
         {
+            EncodeDeferredMarker();
             into.AddRange(_pendingEvents);
             _pendingEvents.Clear();
         }
@@ -581,14 +604,60 @@ public sealed class DemoPlayback : IReplayEntitySource, IReplayTimeline, IDispos
         int generation = Interlocked.Increment(ref _generation);
         var d = new ReplayDiscontinuity(kind, generation, fromSeconds, _playhead);
         if (DiscontinuityMarkers)
-        {
-            _rebuildScratch.Clear();
-            if (ReplayDiscontinuityPolicy.RebuildsPresentation(kind))
-                CollectRebuildWindow(_origin + _playhead, _rebuildScratch);
-            _pendingEvents.Add(new DemoEventPacket(ReplayDiscontinuityWire.Encode(d, _rebuildScratch), reliable: true));
-            _rebuildScratch.Clear();
-        }
+            QueueMarker(d);
         _toRaise.Add(d);
+    }
+
+    /// <summary>
+    /// [T76] Queue the viewer marker for <paramref name="d"/>, coalescing with the previous one while it is still
+    /// undrained and nothing has been queued after it. A scrub-bar drag seeks every render frame but the server
+    /// drains once per tick; without this each seek queued its own reliable marker with a full rebuild window
+    /// (up to <see cref="ReplayDiscontinuityWire.MaxRecordBytes"/>), dozens per drag.
+    ///
+    /// Folding is exact for the viewer: every kind clears transients, so the earlier marker's rebuild would be
+    /// wiped by the later one's clear anyway. What the merged marker keeps: the latest generation and target, the
+    /// earliest "from", a rebuild window only when the LATEST kind rebuilds (computed at the drain for the final
+    /// target), and a camera cut if either one cut. The one pair no single kind expresses, a seek/step followed by
+    /// a rewind start, goes out as a Seek with an empty window: it clears and cuts, and rebuilds nothing.
+    /// Host-side <see cref="Discontinuity"/> events are never coalesced.
+    /// </summary>
+    private void QueueMarker(in ReplayDiscontinuity d)
+    {
+        ReplayDiscontinuityKind kind = d.Kind;
+        double from = d.FromSeconds;
+        int last = _pendingEvents.Count - 1;
+        if (_hasDeferredMarker && last >= 0 && ReferenceEquals(_pendingEvents[last].Data, DeferredMarkerSlot))
+        {
+            if (ReplayDiscontinuityPolicy.CutsCamera(_deferredMarker.Kind) && !ReplayDiscontinuityPolicy.CutsCamera(kind))
+                kind = ReplayDiscontinuityKind.Seek;
+            from = _deferredMarker.FromSeconds;
+            _pendingEvents.RemoveAt(last);
+        }
+        else
+        {
+            EncodeDeferredMarker(); // recorded events follow it: it must go out on its own, in place
+        }
+        _deferredMarker = new ReplayDiscontinuity(kind, d.Generation, from, d.ToSeconds);
+        _deferredWindowed = ReplayDiscontinuityPolicy.RebuildsPresentation(d.Kind);
+        _hasDeferredMarker = true;
+        _pendingEvents.Add(new DemoEventPacket(DeferredMarkerSlot, reliable: true));
+    }
+
+    /// <summary>Encode the deferred marker into its placeholder slot (lock held). The rebuild window is collected
+    /// here, once, for the marker's final target.</summary>
+    private void EncodeDeferredMarker()
+    {
+        if (!_hasDeferredMarker)
+            return;
+        _hasDeferredMarker = false;
+        int slot = _pendingEvents.FindLastIndex(static e => ReferenceEquals(e.Data, DeferredMarkerSlot));
+        if (slot < 0)
+            return;
+        _rebuildScratch.Clear();
+        if (_deferredWindowed)
+            CollectRebuildWindow(_origin + _deferredMarker.ToSeconds, _rebuildScratch);
+        _pendingEvents[slot] = new DemoEventPacket(ReplayDiscontinuityWire.Encode(_deferredMarker, _rebuildScratch), reliable: true);
+        _rebuildScratch.Clear();
     }
 
     /// <summary>

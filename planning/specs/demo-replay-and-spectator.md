@@ -321,11 +321,11 @@ FirstPersonView construction). Orientation blends as a quaternion slerp, never a
 
 | Type | Role |
 |---|---|
-| `ICameraDirector` | `Name`, `IsTimePure`, `Enter(ctx, fromPose)`, `Exit()`, `Evaluate(in CameraContext) → ViewPose?` (null = no opinion, host holds), `WantsCut` (this pose is a deliberate discontinuity). |
+| `ICameraDirector` | `Name`, `IsTimePure`, `IsFirstPerson` (explicit per director: its poses sit at the followed entity's eye, so the viewmodel/reticle stay attached and that body stays hidden; FreeFly and Follow say false), `Enter(ctx, fromPose)`, `Exit()`, `Evaluate(in CameraContext) → ViewPose?` (null = no opinion, host holds), `WantsCut` (this pose is a deliberate discontinuity), `OnTimelineDiscontinuity()` (the replay timeline jumped; do not smooth or grace across it — no-op for a time-pure director). |
 | `CameraContext` | `Time` (the ENTITY render clock, `ClientNet.RemoteRenderTime` — the time remote models are drawn at and the sampler interpolates at; not NetGame's `_renderClock`, which runs about a snapshot behind it; on a replay it follows the playhead), `Dt` (real frame delta, for interactive smoothing only), `Sampler`, `World`, `FollowedId` (host-owned "who we watch"; the live spectatee on a server, the F-cycled player in a replay), `Input`. |
 | `IEntitySampler` | `GetEntities(list)` (ascending ids; kind, team, dead) and `TrySample(id, time) → EntityPose` (origin, body angles, and `ViewAngles` only when truly known — the live spectatee today, every player once format v3 records them). False = "not here now", never "gone for good". `IsTimeAddressable`: true only when any time answers correctly (a demo-frame sampler, test fakes); the live `InterpolatedEntitySampler` is false — it holds two snapshots per entity and clamps a time outside them to the nearest. |
 | `IWorldQuery` | World-only `TraceLine`/`TraceBox` (warpzone-aware: the result carries `ZonesCrossed` and the start→end portal transform), `PointContents`, and PVS: `HasPvs`, `LeafAt`, `ClusterAt`, `ClustersVisible`, `PointsPotentiallyVisible`. Without PVS (`.vmap`, unvised BSP) leaf/cluster read −1 and visibility reads true, so a room heuristic falls back to traces. |
-| `CameraDirectorCore` | The host's decisions, Godot-free: registry, active director, Cut vs Blend(seconds) transitions (blend = the outgoing pose frozen, cross-faded with smoothstep into the incoming director's live pose; a `WantsCut` cancels it), `HostFrame` (one host frame: take-over seed + cut, switch blend, release-when-idle), `ResolveDirector` (an unknown name falls back to the context default, warned once), `ApplyExternalFollow` (the live spectatee; a drop to 0 clears it), `SetPose` (external placement: re-enters the director from there; a cut), the shared `FollowedId`, and a `Cut` event the replay core hooks `ClearTransients()` to. |
+| `CameraDirectorCore` | The host's decisions, Godot-free: registry, active director, Cut vs Blend(seconds) transitions (blend = the outgoing pose frozen, cross-faded with smoothstep into the incoming director's live pose; a `WantsCut` cancels it), `HostFrame` (one host frame: take-over seed + cut, switch blend, release-when-idle), `ResolveDirector` (an unknown name falls back to the context default, warned once), `ApplyExternalFollow` (the live spectatee; a drop to 0 clears it), `SetPose` (external placement: re-enters the director from there; a cut), the shared `FollowedId`, `PresentingFirstPerson` / `DetachedFromEye` (the live seam's eye attachments), `NotifyTimelineDiscontinuity()` (inbound from the replay core) and a presentation-only `Cut` event — **never** wired to `ClearTransients()` (see the boundary below). |
 | `ChasePlacement` | The traced pull-back (QC `View_EventChase` box `-12 -12 -8`/`12 12 8`, StartSolid line fallback) shared with the live `ChaseCamera`; through a warpzone it lands on the far side with the view carried through the portal transform. |
 | `TraceWorldQuery`, `InterpolatedEntitySampler` | The adapters: collision world + `BspPvs` + warpzones (all providers read per call, so a map change is seen), and the client's interpolated entity table (`ClientNetEntitySource` over `ClientNet`; identical for a replay host, a live connection and a relay viewer). |
 
@@ -342,22 +342,85 @@ except: Follow samples at `ctx.Time`, the entity render clock the renderer draws
 `LatestServerTime` the old code hard-coded — the director no longer hard-codes a clock, and `ClientEntityView` reads
 the same `RemoteRenderTime` property);
 it places the camera with the traced pull-back (warpzone-aware) instead of floating through walls; a lost target is
-held at its last spot and re-acquired (with a cut) when it returns, instead of dropping to FreeFly for good; and a
-target jump (seek, teleporter) cuts instead of gliding through the level.
+held at its last spot and re-acquired when it returns, instead of dropping to FreeFly for good; and a target jump
+(seek, teleporter) cuts instead of gliding through the level.
+
+**Follow re-acquire grace.** A target that drops out for a frame or two (a PVS edge, a packet gap) must not cut.
+While it is missing the camera holds the last pose (mouse orbit still works). If the SAME id returns within
+`cl_camera_follow_grace` seconds (default 0.5, real frame time, `FollowDirector.ReacquireGrace`), Follow re-attaches
+with its ordinary damped glide and no cut. It cuts only when the gap exceeded the grace, when a replay timeline
+discontinuity happened since the last sample (`OnTimelineDiscontinuity`: a target that vanished because of a seek
+did not blink out), or when the return is out of reach (the teleport test, its allowance widened by the gap:
+`256 + 3000·gap` qu). A DIFFERENT target (F, or the server changing the spectatee) is snapped onto by the director
+without `WantsCut`, because `FollowedId` only changes through the host, which presents the change as its own 0.3 s
+blend; a `WantsCut` there would cancel that glide. `0` = every re-acquire cuts (the previous behaviour).
+
+**Replay/camera boundary (T76 ↔ T77).** Two different discontinuities, two signals, one direction:
+
+| Signal | Raised by | Means | Consumers |
+|---|---|---|---|
+| Replay timeline discontinuity (seek, backward step) | the replay core (T76, its discontinuity marker) | the WORLD jumped: effects, sounds and feeds from the old instant are wrong | replay `ClearTransients()` + rebuild window; then `CameraDirectorHost.TimelineDiscontinuity()` → `CameraDirectorCore.NotifyTimelineDiscontinuity()` → the active director |
+| Camera cut (`CameraDirectorCore.Cut`, `CutThisFrame`) | the camera core: director switch from the game camera, `WantsCut`, `SetPose` | the VIEWPOINT jumped; the timeline runs straight on | presentation state only (motion-blur history, exposure, shake, HUD crossfades) |
+
+A camera cut **never** triggers `ClearTransients()`: wiping effects because the viewer changed seats would erase a
+rocket mid-flight and desynchronise "same picture after any seek". The replay core may cause a camera cut (through
+the director it notifies), never the reverse. `CameraCoreTests.Camera_Cut_Is_Never_Wired_To_Replay_ClearTransients`
+fails the build if a source file subscribes a camera `Cut` and calls `ClearTransients` together. Merge note:
+`demo/replay-core`'s `ReplayPresentationSink.CameraCut()` calls `SpectatorCamera.Cut()`, which this branch's
+host-driven `SpectatorCamera` no longer has; on merge it should call `_cameraHost?.TimelineDiscontinuity()`.
+
+**One render clock.** `CameraContext.Time` is not chosen by the host: NetGame wires `Clock = () => sampler.RenderTime`,
+which is `IInterpolatedEntitySource.RenderTime` = `ClientNet.RemoteRenderTime`, the property `ClientEntityView`
+draws remote models at. `CameraRenderClockGuardTests` pins both halves (the adapter behaviour, and the game sources
+reading that one property with no `_renderClock`/`LatestServerTime` in the camera path).
 
 **Selection.** `cl_camera_director <name>` (empty = context default) and `camera_director [name|list|none]`.
 Replay default: Follow while a target is picked, else FreeFly. Live (a normal server or a relay): a director drives
 the game camera only while the local client is observing or following someone, never a playing client's own eye,
 never over `--observe` or the editor ortho view; when the director has no opinion the view goes back to
-FirstPersonView. While a director drives, everything tied to the first-person eye (viewmodel, porto preview,
-reticle, hook-rope gun origin, shownames' chase arm) treats the view as detached (`NetGame.CameraDetachedFromEye`).
+FirstPersonView. While a director drives, its `IsFirstPerson` declaration decides whether everything tied to the
+first-person eye (viewmodel, porto preview, reticle, hook-rope gun origin, shownames' chase arm, the hidden spectatee
+body) stays attached (`NetGame.CameraDetachedFromEye` = `CameraDirectorCore.DetachedFromEye`); a third-person
+director, or any director mid-blend, detaches it. No director is assumed to be third person.
 When the server stops the follow (spectatee back to 0) the host clears the follow target it was given. That live
 path is a seam for T79, not a shipped mode.
 
 **Known gaps.** The live `ChaseCamera` (the player's own death/vehicle cam) still traces without warpzone recursion
 — routed through `ChasePlacement` byte-identically, gap documented on `ChaseCamera.LivePlainWorld`. The replay camera
 keeps the Camera3D default fov (a pose without fov does not touch it), as before; live director poses use the `fov`
-cvar. Host frame cost is the `camhost` profiler line.
+cvar. Host frame cost is the `camhost` profiler line. The mod entity record (`NetGame.ModEntity`, read by
+`ReadState(Entity)`) still samples remote entities at `_renderClock`, not `RemoteRenderTime`, so a mod sees players
+about a snapshot behind where they are drawn — outside the camera path, left for the mod API review below.
+
+#### WASM mod camera API — PENDING OWNER REVIEW (not implemented)
+
+The owner's decision (plan doc §0, "Path API") includes a WASM mod camera API. Per CLAUDE.md, `IModHost` is the
+complete list of what a stranger's code can reach, so every member below is a proposal for the owner to approve,
+amend or reject; **nothing here is in `IModHost`, `ModAbi` or `modding-sdk/ABI.md` yet**. Design constraints:
+
+- **Presentation only.** A mod camera moves the local viewer's view and nothing else: no input, no simulation, no
+  server traffic, no effect on what the server or a recording sees (the viewer camera is never part of the demo, §3).
+- **Never over a playing client's own eye.** The same gate as `cl_camera_director` live: replay, relay viewing, or
+  observing/following on a server. A request while playing is refused, not queued.
+- **Behind a capability.** A new `camera` capability in the mod manifest (as `net` gates `send_to_server`), off
+  unless the user allowed mods (`cl_allow_mods`) and the server's mod offer does not forbid it.
+- **Rate limited, fail-soft.** Like `send_to_server`: a refused call returns 0, never traps.
+
+Proposed members (C# host side; guest imports follow `ABI.md` naming):
+
+| Member | Guest import | Semantics | Limits |
+|---|---|---|---|
+| `int ReadState(ModStateKind.Camera, 0, dst)` (new record kind, no new method) | `read_state(5, 0, ptr, len)` | Read-only: the presented pose (`ViewPose`, Quake space: origin, pitch/yaw/roll, fov), active director name id, `FollowedId`, `CutThisFrame`, `IsFirstPerson`. Same record rules as the others (append-only, little-endian). | none (a read of state the HUD already shows) |
+| `int CameraRequestDirector(string name)` | `camera_request_director(ptr, len) -> i32` | Ask the host to run a REGISTERED director (`freefly`, `follow`, later `action`, a campath). Equivalent to the user typing `camera_director <name>`, scoped to the mod's lifetime: unloading the mod restores the user's choice. 1 = accepted, 0 = refused (gate, unknown name, rate). | 2 per second, burst 4 |
+| `int CameraSetPose(in ModCameraPose pose, int blendMs)` | `camera_set_pose(ptr, blend_ms) -> i32` | Drive the view directly through a host-owned `mod` director (time-pure from the host's view: it presents the last pose the mod set). `blendMs` 0 = cut (raises the camera `Cut`, presentation only), else a host blend clamped to 0–2000 ms. Origin clamped to the map bounds, fov to 10–130, NaN refused. | 1 per rendered frame (a second call in the same frame replaces the first) |
+| `int CameraRelease()` | `camera_release() -> i32` | Give the view back to the user's director / the game camera. Also implicit on mod unload, map change and the gate closing. | none |
+
+Deliberately NOT proposed: setting `FollowedId` live (on a server the spectatee is the server's decision — a mod may
+request `follow` and read who is followed, not pick a player server-side), reading other entities' true view
+angles (that is format v3 data and a wallhack-adjacent leak live), PVS/trace queries (a mod could map hidden
+geometry or players; `IWorldQuery` stays host-internal), and any hook into replay time control (`demo_*` stays a
+console/command surface). Pose reads for entities keep using `ReadState(Entity)` — which should move to
+`RemoteRenderTime` first (see the known gap above) so a mod camera aiming at a player aims where it is drawn.
 
 ---
 

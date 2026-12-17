@@ -1577,11 +1577,12 @@ public partial class FrameProfiler : CanvasLayer
     {
         CvarService? cv = ClientCvars();
         if (cv is null)
-            return OS.IsDebugBuild() ? 1 : 0;
+            return OS.IsDebugBuild() && !VideoCaptureHook.Active ? 1 : 0;
         int m = (int)cv.GetFloat("cl_frameprofiler");
         if (m != 0)
             return m;
-        if (OS.IsDebugBuild() && !cv.IsModified("cl_frameprofiler"))
+        // [T65] Not in a capture render child: the graph is wall-clock frame times, different in every render.
+        if (OS.IsDebugBuild() && !VideoCaptureHook.Active && !cv.IsModified("cl_frameprofiler"))
             return 1;
         return 0;
     }

@@ -809,10 +809,7 @@ public partial class Shell : Node
     {
         // DP saves config.cfg at engine shutdown (Host_SaveConfig) — persist the archived cvars here so
         // settings edits survive a quit even without passing through a Back button.
-        // [T65] Not from a capture render child: it may finish while the game that asked for the clip is still
-        // running, and its stale copy of the settings would overwrite whatever the player changed meanwhile.
-        if (!VideoCaptureHook.Active)
-            MenuState.SaveUserConfig();
+        MenuState.SaveUserConfig();
 
         // Detach the static menu callbacks so a re-created shell (or test) doesn't double-fire.
         CreateGameScreen.StartGameRequested -= OnStartGame;

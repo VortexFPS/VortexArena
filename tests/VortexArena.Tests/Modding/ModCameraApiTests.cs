@@ -347,6 +347,11 @@ public class ModCameraApiTests
             replayAlone with { RelayViewer = ModViewContextRules.IsRelayViewer(true, hostsReplay: true, observing: true) }, ModViewContext.LocalReplay };
         yield return new object[] { "live, --observe camera", live with { Observing = true, ToolCamera = true }, ModViewContext.None };
         yield return new object[] { "live, not ready", live with { ClientReady = false, Observing = true }, ModViewContext.None };
+        // [T75 x T80 F2] The relay fact must not open the gate over a tool camera or before the camera is ready.
+        yield return new object[] { "relay viewer, --observe camera",
+            remote with { ToolCamera = true, RelayViewer = ModViewContextRules.IsRelayViewer(true, false, true) }, ModViewContext.None };
+        yield return new object[] { "relay viewer, not ready",
+            remote with { ClientReady = false, RelayViewer = ModViewContextRules.IsRelayViewer(true, false, true) }, ModViewContext.None };
         yield return new object[] { "no camera host", replayAlone with { HasCameraHost = false }, ModViewContext.None };
     }
 

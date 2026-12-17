@@ -67,11 +67,6 @@ public readonly record struct ModViewFacts
 public static class ModViewContextRules
 {
     /// <summary>
-    /// Where the viewer is. Order matters: a capture beats everything; a relay viewer never gets
-    /// <see cref="ModViewContext.LocalReplay"/> even when it also hosts a replay; a hosted replay is local only while
-    /// nobody but the local client is connected.
-    /// </summary>
-    /// <summary>
     /// [T80 F2] The <see cref="ModViewFacts.RelayViewer"/> fact from the handshake: the server's accept announced a
     /// replay (<paramref name="serverAnnouncedReplay"/>: a relay, or a demo replay host) and this process does not host
     /// the replay it watches. The second half matters: a local replay's own client is accepted by its own replay
@@ -83,14 +78,23 @@ public static class ModViewContextRules
     public static bool IsRelayViewer(bool serverAnnouncedReplay, bool hostsReplay, bool observing)
         => serverAnnouncedReplay && !hostsReplay && observing;
 
+    /// <summary>
+    /// Where the viewer is. Order matters: a capture beats everything; a relay viewer never gets
+    /// <see cref="ModViewContext.LocalReplay"/> even when it also hosts a replay; a hosted replay is local only while
+    /// nobody but the local client is connected; a relay viewer, like a live client, gets nothing before its camera is
+    /// ready or while a tool (--observe, the editor) owns the camera.
+    /// </summary>
     public static ModViewContext Classify(in ModViewFacts f)
     {
         if (f.CaptureActive)
             return ModViewContext.CaptureRender;
         if (!f.HasCameraHost)
             return ModViewContext.None;
+        // [T75 x T80 F2] A relay viewer has no replay SpectatorCamera: its camera is the live client's, so the live rule
+        // applies (DesiredCameraDirector: camera ready, never over the --observe pin or the editor's ortho view). Checked
+        // here rather than by moving the live check up, so a relay viewer still outranks a hosted replay.
         if (f.RelayViewer)
-            return ModViewContext.RelayViewer;
+            return !f.ClientReady || f.ToolCamera ? ModViewContext.None : ModViewContext.RelayViewer;
         if (f.HostsReplay)
             return f.ConnectedPeers > 1 ? ModViewContext.SharedReplay : ModViewContext.LocalReplay;
         if (!f.ClientReady || f.ToolCamera)

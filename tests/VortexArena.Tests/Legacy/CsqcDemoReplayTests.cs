@@ -33,16 +33,21 @@ public class CsqcDemoReplayTests
     private static string RepoRoot([CallerFilePath] string here = "") =>
         Path.GetFullPath(Path.Combine(Path.GetDirectoryName(here)!, "..", "..", ".."));
 
-    // [T81] The recordings this repository ships (data/core.pk3dir/demos), mounted with the data beside them: these
-    // tests run on every machine, not only where the ../Base reference checkout is.
+    // [T81] The recordings this repository ships (data/core.pk3dir/demos): these tests run on every machine, not only
+    // where the ../Base reference checkout is.
     private static string DemoPath(string name) => Path.Combine(TestPaths.RepoRoot, "data", "core.pk3dir", "demos", name);
+
+    // [T81] The data the recordings are played against: the reference checkout's where there is one (it has the
+    // recordings' maps, so the map-dependent checks run there as they always did), else this repository's (no maps).
+    private static bool HaveReferenceData => TestPaths.BaseData != TestPaths.Unresolved && Directory.Exists(TestPaths.BaseData);
+    private static string DataRoot => HaveReferenceData ? TestPaths.BaseData : Path.Combine(TestPaths.RepoRoot, "data");
 
     /// <param name="headless">Receives the headless presentation when the replay is to run on one
     /// (real map, models and picture sizes) instead of the null presentation; called after the replay.</param>
     internal static CsqcDemoReplayResult Replay(string demoPath, bool callUpdateView, int maxMessages = int.MaxValue,
         Action<HeadlessLegacyPresentation>? headless = null)
     {
-        string baseData = Path.GetFullPath(Path.Combine(Path.GetDirectoryName(demoPath)!, "..", ".."));
+        string baseData = DataRoot;
         using VirtualFileSystem vfs = new();
         Assert.True(vfs.MountGameDir(baseData));
 
@@ -179,8 +184,10 @@ public class CsqcDemoReplayTests
         Assert.True(r.InitRan && r.InitCompleted, "CSQC_Init completed: " + r.FaultSamples.FirstOrDefault()?.Message);
         // The recordings' maps are not shipped with this repository: where one is missing, the program's traces hit
         // nothing and the map-dependent half of this test has nothing to check.
+        // With the reference checkout mounted the map must load, as before the recordings moved here.
         bool mapPresent = !world.Contains("NOT LOADED", StringComparison.Ordinal);
-        if (!mapPresent) _output.WriteLine("the recording's map is not in the data here: map-dependent checks skipped");
+        if (HaveReferenceData) Assert.True(mapPresent, "the reference data has the recording's map: " + world);
+        else if (!mapPresent) _output.WriteLine("no reference data (../Base) and the recording's map is not in this repository: map-dependent checks skipped");
         // Every message decodes, as with the null presentation, and nothing faults.
         Assert.True(r.Stopped == 0, r.FirstStop?.ToString());
         Assert.Equal(r.Messages, r.FullyDecoded);

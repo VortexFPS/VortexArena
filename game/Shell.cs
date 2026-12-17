@@ -684,13 +684,19 @@ public partial class Shell : Node
             else if (MenuState.Vfs is { } files)
                 StartLegacySession(path, null, path, files, timedemo);
         };
-        // [T75] The Demos menu's camera-path scripts (native .xgd replays only; NetGame.CampathMenu.cs).
+        // [T75] The Demos menu's camera-path scripts (NetGame.CampathMenu.cs; a .dem through LegacyGame.Campath.cs).
         MenuCommand.PlayDemoWithScript = (demo, script) =>
         {
             VortexArena.Net.Cinematic.ReplayScriptHandoff.Shared.Set(demo, script);
-            StartReplay(demo);
+            if (demo.EndsWith(".xgd", StringComparison.OrdinalIgnoreCase))
+                StartReplay(demo);
+            else if (MenuState.Vfs is { } files)
+                StartLegacySession(demo, null, demo, files);
         };
-        MenuCommand.ExportDemoScript = VortexArena.Game.Net.NetGame.ExportScriptCapture;
+        // [T65 x T75] The Demos menu's Export video dialog: one job with its own settings.
+        MenuCommand.ExportDemo = VortexArena.Game.Net.NetGame.ExportCapture;
+        MenuCommand.CaptureDefaults = VortexArena.Game.Net.NetGame.CaptureExportDefaults;
+        MenuCommand.StageDemoForCapture = StageDemoForCapture;
 
         // --- T50: the menu nav verbs + the live-match gameplay-command channel ---
         // The menu→match channel: route through the SAME path the console uses — the in-process listen-server
@@ -1252,6 +1258,38 @@ public partial class Shell : Node
 
         AddChild(net);
     }
+
+    /// <summary>
+    /// [T75] A demo the Demos tab lists, as an OS file for the capture runner: a <c>.xgd</c> is one already; a
+    /// <c>.dem</c> comes from the game's file system and is copied to <c>&lt;user&gt;/capture/demos/</c>
+    /// (<see cref="VortexArena.Net.Capture.CaptureDemoStaging"/>), hashed while it is copied, once per process
+    /// (<see cref="s_stagedDemos"/>). Blocking: the Demos tab calls it off the main thread.
+    /// </summary>
+    private static (string? Path, string? Error) StageDemoForCapture(string demo)
+    {
+        if (demo.EndsWith(".xgd", StringComparison.OrdinalIgnoreCase) || System.IO.Path.IsPathRooted(demo) && System.IO.File.Exists(demo))
+            return (demo, null);
+        if (MenuState.Vfs is not { } files)
+            return (null, "the game's files are not mounted");
+        string dir = System.IO.Path.Combine(OS.GetUserDataDir(), "capture", "demos");
+        string? path = s_stagedDemos.GetOrStage(demo, () =>
+        {
+            try
+            {
+                using System.IO.Stream source = files.Open(demo);
+                string? staged = VortexArena.Net.Capture.CaptureDemoStaging.Stage(source, System.IO.Path.GetFileName(demo), dir, out string? stageError);
+                return (staged, stageError);
+            }
+            catch (Exception ex) when (ex is VortexArena.Formats.AssetParseException or System.IO.IOException)
+            {
+                return (null, $"cannot read {demo}: {ex.Message}");
+            }
+        }, out string? error);
+        return (path, error);
+    }
+
+    // [T75] The .dem copies staged in this process (StageDemoForCapture).
+    private static readonly VortexArena.Net.Capture.CaptureDemoStagingCache s_stagedDemos = new();
 
     /// <summary>
     /// [T63] Boot a DEMO REPLAY: a <see cref="VortexArena.Server.GameWorld.ReplayMode"/> listen server playing back

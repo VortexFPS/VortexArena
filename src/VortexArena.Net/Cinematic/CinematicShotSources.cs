@@ -84,6 +84,11 @@ public interface IShotSource
 
     /// <summary>Structural problems with a shot of this kind (a path with no keys), or null when it is usable.</summary>
     string? Validate(CinematicShot shot);
+
+    /// <summary>[T75] A shot that loads but will show nothing (a director shot on the action camera with nobody to
+    /// watch): a WARNING on load and save, so an existing file still opens, but the author is told why the camera
+    /// holds the previous shot there. Null = nothing to say.</summary>
+    string? Advise(CinematicShot shot, ShotSourceRegistry sources) => null;
 }
 
 /// <summary>[T75] Shot sources by name. <see cref="Default"/> holds the four built-ins; hosts and features add more.</summary>
@@ -352,9 +357,28 @@ public sealed class DirectorShotSource : IShotSource
     public string? Validate(CinematicShot shot)
         => shot.Director.Length == 0 || ShotSourceRegistry.IsValidName(shot.Director) ? null : $"bad director name '{shot.Director}'";
 
+    /// <summary>The director a shot hands its time to (<see cref="ShotSourceNames.DefaultDirector"/> when it names none).</summary>
+    public static string EffectiveDirector(CinematicShot shot)
+        => shot.Director.Length > 0 ? shot.Director : ShotSourceNames.DefaultDirector;
+
+    /// <summary>
+    /// [T75] A director shot that reaches a director shot source (the action camera, the default) with no subject:
+    /// that source has nobody to watch, so the shot shows nothing and the script holds the shot before it. Reported
+    /// instead of silently holding (integration review, 2026-12-17).
+    /// </summary>
+    public string? Advise(CinematicShot shot, ShotSourceRegistry sources)
+    {
+        string name = EffectiveDirector(shot);
+        if (shot.SubjectId > 0 || !sources.TryGet(name, out IShotSource source) || source is not IDirectorShotSource)
+            return null;
+        return source.Validate(shot) is null ? null
+            : $"the '{name}' director needs a player to watch and this shot has none, so it shows nothing "
+              + "(campath_shot set <n> subject <who>)";
+    }
+
     public ShotPose? Evaluate(CinematicShot shot, in ShotContext ctx)
     {
-        string name = shot.Director.Length > 0 ? shot.Director : ShotSourceNames.DefaultDirector;
+        string name = EffectiveDirector(shot);
         if (ctx.Environment.Directors?.Invoke(name) is not { IsTimePure: true } director)
         {
             // [T79] The host's director of that name is interactive (the registered "action" is) or absent: a source

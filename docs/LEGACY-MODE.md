@@ -67,9 +67,18 @@ console even when no native game ran first). Live connections to stock servers d
 [Demos & Video Capture → Camera paths](DEMOS.md#camera-paths-t75-scripted-cameras-over-a-demo)) build and preview a
 script against the recording's timeline, and `camera_director campath` (or `campath_play`) plays it. Player ids are
 the recording's entity numbers (1 to maxclients; names come from the scoreboard). Two differences from `.xgd`: a
-DarkPlaces playback only knows "now", so chase smoothing is off and a blend looks back at the present; and video
-capture (`--capture-script`) renders native `.xgd` demos only. A script saved over a `.dem` records `"kind": "dem"`
-and warns when loaded over an `.xgd` (and the other way round). The recording itself cannot run campath commands.
+DarkPlaces playback only knows "now", so chase smoothing is off, a blend looks back at the present, and an `action`
+shot is the interactive action camera stepped at the playhead (its cuts depend on where you started playing). A
+script saved over a `.dem` records `"kind": "dem"` and warns when loaded over an `.xgd` (and the other way round).
+The recording itself cannot run campath commands. `campath_players` lists who a shot can follow or look at.
+`campath_edit` opens a smaller panel over a `.dem`: the player picker, look-at toggles and Save As / Load (no
+keyframe strip). The Demos menu lists a `.dem`'s scripts and plays it with one.
+
+**Video capture of a `.dem`** works through the same capture runner as native demos (the Demos menu's
+**Export video…**, or `--playdemo path/to/x.dem --capture out.mp4`): the render child plays the recording in this
+mode at exact frame steps, with a camera script, a camera director or the recording's own view. It needs the Xonotic
+data (`--legacy-data`, passed on, or the saved `legacy_xonotic_data`). What differs from native capture, and what
+cannot be promised bit-identical: [Demos & Video Capture → Capturing a `.dem`](DEMOS.md#capturing-a-dem-legacy-recordings).
 
 The same time controls and camera directors work on native `.xgd` demos; see [Demos & Video Capture](DEMOS.md).
 

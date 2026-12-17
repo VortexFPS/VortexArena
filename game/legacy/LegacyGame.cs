@@ -180,7 +180,7 @@ public partial class LegacyGame : Node
     /// <summary>Levels entered in this session: 1 in the first, one more after each level change.</summary>
     public int LevelsEntered => _levelsEntered;
 
-    private static double Now => Time.GetTicksUsec() / 1_000_000.0;
+    private static double Now => VideoCaptureHook.Active ? CaptureNow : Time.GetTicksUsec() / 1_000_000.0;   // [T75] LegacyGame.Capture.cs
     private static bool Headless => DisplayServer.GetName() == "headless";
 
     // To the process's output, and to the session's own log file (LegacyLog): a game started the ordinary
@@ -1134,7 +1134,11 @@ public partial class LegacyGame : Node
         // Everything below is the session's own work: the server's console text runs in it and its client
         // program sets cvars in it. On the menu's console that has to be told apart from the player's.
         _shared?.EnterSession();
-        try { Frame(session, transport, presentation, delta); }
+        try
+        {
+            DriveLegacyCapture();   // [T75] a .dem video capture's fixed step (LegacyGame.Capture.cs)
+            Frame(session, transport, presentation, delta);
+        }
         finally { _shared?.LeaveSession(); }
         if (_inGame) _clientMeter.Add(System.Diagnostics.Stopwatch.GetElapsedTime(began).TotalMilliseconds);
     }
@@ -1283,7 +1287,7 @@ public partial class LegacyGame : Node
             // CL_ReadDemoMessage: the recorded messages whose time has come.
             session.ReadDemo();
             // "pausedemo": DarkPlaces' particles and lights run on cl.time and stand still with it.
-            presentation.FreezeEffects(session.DemoPaused || session.DemoAtEnd);
+            presentation.FreezeEffects(DemoEffectsFrozen(session));
             if (_traceInstalled) CloseTracedCommand(-1);
             if (_shutDown || _failed) return;
         }
@@ -2087,7 +2091,7 @@ public partial class LegacyGame : Node
     private void UpdateCursor(LegacyClientSession session)
     {
         if (Headless) return;
-        MouseCapture.SetWantCapture(GameHasKeyFocus && !session.State.WantsMouseMove);
+        MouseCapture.SetWantCapture(GameHasKeyFocus && !session.State.WantsMouseMove && !CampathPanelPointing);
     }
 
     /// <summary>

@@ -116,6 +116,9 @@ public sealed partial class NetGame : Node3D
                 Previewing = () => host.Previewing,
                 Keys = _campathKeys,
                 Gizmo = _campathGizmo,
+                Players = host.ListPlayers,                    // [T75] the picker
+                PlayingDemo = () => host.PlayingDemo,          // [T75] Save As / Load
+                ScriptsDirectory = host.ScriptsDirectory,
             };
             _replayBar.GetParent().AddChild(_campathEditor);
             _replayBar.EditorKeys = _campathKeys;

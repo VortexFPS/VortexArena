@@ -135,6 +135,7 @@ public partial class FrameProfiler : CanvasLayer
           // controls ("legacy.timeline": the seeks, which restart, fast-forward and warm up the playback) and its
           // camera director ("legacy.camera": evaluated inside RenderScene) have scopes of their own that are
           // NESTED in this one, and are deliberately not listed here: a top-level entry would count them twice.
+          // So has [T65 x T75] a .dem video capture's drive ("legacy.capture": the fixed step and its seek).
           "legacy",
           // Xonotic's own menu program (menu.dat on the QuakeC VM, game/legacy/LegacyMenu.cs): m_draw runs
           // every frame while that menu exists, over a session or on its own. Absent unless --legacy-menu
@@ -166,6 +167,10 @@ public partial class FrameProfiler : CanvasLayer
           // [T75 part 2] The camera-path editor overlay (CinematicEditor): its panel refresh and the in-world path
           // gizmo rebuild, both only when the script changed. Ticks only while the editor is open in a replay.
           "campath.editor",
+          // [T75 follow-up] The camera-path panel over a legacy .dem playback (CampathPickerPanel): the player picker,
+          // Save As / Load. Redraws only when the script, the selection or the shot at the playhead changed; ticks
+          // only while the panel is open.
+          "campath.panel",
           // [T80 F2] The relay process's uplink listener (RelayService): polls the match server's link, files the
           // received frames into the relay's buffer and recording, acks. Its own node for the whole run of a relay
           // and absent everywhere else. (The match server's side, "relay.uplink", and the relay host's viewer drive,

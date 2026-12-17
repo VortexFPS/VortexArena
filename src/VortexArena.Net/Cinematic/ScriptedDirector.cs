@@ -11,6 +11,10 @@
 //     deterministic and lets chase smoothing look back. Without one the host's own sampler is used through a
 //     constant clock shift, so a question about "demo time t" reaches it as "render time now" — right for "now",
 //     clamped for anything else (the legacy session holds one instant).
+//   * The shifted view is a different sampler for every distinct (inner, offset): the action shot source and the
+//     time-pure action camera memoize by SAMPLER REFERENCE, so one reused wrapper whose offset changed underneath
+//     them would serve trajectories computed through the old offset. A new wrapper is made whenever the inner
+//     sampler or the offset changes (and reused while neither does, so the memo survives frame to frame).
 //
 // The pose is a pure function of (script, demo time, sampler, world). The only state is presentational: which shot
 // the last frame showed, to report a Cut when a Cut shot begins, and a pending cut after a timeline jump.
@@ -25,7 +29,7 @@ public sealed class ScriptedDirector : ICameraDirector
 {
     public const string DirectorName = "campath";
 
-    private readonly ClockShiftSampler _shift = new();
+    private ClockShiftSampler? _shift;
     private int _lastShot = -1;
     private bool _pendingCut;
     private int _firstPersonId;
@@ -73,16 +77,7 @@ public sealed class ScriptedDirector : ICameraDirector
     public void UseDirectorsOf(CameraDirectorCore core)
     {
         ArgumentNullException.ThrowIfNull(core);
-        Environment = new CinematicEnvironment
-        {
-            Sources = Environment.Sources,
-            World = Environment.World,
-            MapId = Environment.MapId,
-            TickSeconds = Environment.TickSeconds,
-            EyeHeight = Environment.EyeHeight,
-            ActionCamSettings = Environment.ActionCamSettings,
-            Directors = name => core.TryGet(name, out ICameraDirector d) && d.IsTimePure && !ReferenceEquals(d, this) ? d : null,
-        };
+        Environment = Environment.WithDirectors(name => core.TryGet(name, out ICameraDirector d) && d.IsTimePure && !ReferenceEquals(d, this) ? d : null);
     }
 
     public void Enter(in CameraContext ctx, ViewPose? from)
@@ -96,8 +91,14 @@ public sealed class ScriptedDirector : ICameraDirector
         _firstPersonId = 0;
     }
 
-    /// <summary>A seek: the next pose is a cut (the pose itself needs no reset — it is pure).</summary>
-    public void OnTimelineDiscontinuity() => _pendingCut = true;
+    /// <summary>A seek: the next pose is a cut (the pose itself needs no reset — it is pure). [T75] The interactive
+    /// action fallback of a "now"-only host (<see cref="CinematicEnvironment.LiveActions"/>) does keep state: it
+    /// restarts from a cold pick, like the interactive action camera after a seek.</summary>
+    public void OnTimelineDiscontinuity()
+    {
+        _pendingCut = true;
+        Environment.LiveActions?.OnTimelineDiscontinuity();
+    }
 
     /// <summary>The demo time this director evaluates for host time <paramref name="hostTime"/>.</summary>
     public double DemoTime(double hostTime) => DemoTimeOf is { } map ? map(hostTime) : hostTime;
@@ -113,7 +114,7 @@ public sealed class ScriptedDirector : ICameraDirector
         }
         double t = DemoTime(ctx.Time);
         LastDemoTime = t;
-        IEntitySampler sampler = DemoSampler ?? _shift.Bind(ctx.Sampler, ctx.Time - t);
+        IEntitySampler sampler = DemoSampler ?? ShiftedView(ctx.Sampler, ctx.Time - t);
         CinematicEnvironment env = ReferenceEquals(Environment.World, ctx.World) ? Environment : Environment.With(ctx.World);
         if (script.EvaluateAt(t, sampler, env) is not { } sample)
         {
@@ -130,18 +131,32 @@ public sealed class ScriptedDirector : ICameraDirector
         return sample.Pose;
     }
 
-    /// <summary>A sampler seen through a constant clock offset: a question about time t is asked at t + offset.</summary>
+    /// <summary>[T75] The host sampler through a clock offset: the same instance while (inner, offset) is unchanged, a
+    /// new one when either changes, so a memo keyed by sampler reference never outlives the offset it was made with
+    /// (see the file note). Internal for the regression test.</summary>
+    internal IEntitySampler ShiftedView(IEntitySampler inner, double offset)
+    {
+        offset = double.IsFinite(offset) ? offset : 0;
+        if (_shift is not { } s || !ReferenceEquals(s.Inner, inner) || s.Offset != offset)
+            _shift = s = new ClockShiftSampler(inner, offset);
+        return s;
+    }
+
+    /// <summary>A sampler seen through a constant clock offset: a question about time t is asked at t + offset.
+    /// Immutable: a different offset is a different sampler.</summary>
     private sealed class ClockShiftSampler : IEntitySampler
     {
-        private IEntitySampler _inner = EmptyEntitySampler.Instance;
-        private double _offset;
+        private readonly IEntitySampler _inner;
+        private readonly double _offset;
 
-        public ClockShiftSampler Bind(IEntitySampler inner, double offset)
+        public ClockShiftSampler(IEntitySampler inner, double offset)
         {
             _inner = inner;
-            _offset = double.IsFinite(offset) ? offset : 0;
-            return this;
+            _offset = offset;
         }
+
+        public IEntitySampler Inner => _inner;
+        public double Offset => _offset;
 
         public bool IsTimeAddressable => _inner.IsTimeAddressable;
 

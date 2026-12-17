@@ -40,7 +40,7 @@ public partial class CaptureRunner : Node
             DisplayServer.WindowSetMode(DisplayServer.WindowMode.Minimized);
 
         // [T65/T78] --capture-bookmark / `capture bookmark` resolve against the demo's v3 marker trailer.
-        _host = new ProcessCaptureRunnerHost(OS.GetExecutablePath(), ReadDemo, DemoTrailerCaptureMarkers.Instance);
+        _host = new ProcessCaptureRunnerHost(OS.GetExecutablePath(), ReadDemo, new LegacyAwareMarkers(DemoTrailerCaptureMarkers.Instance));
         _runner = new CaptureBatchRunner(_host, Write)
         {
             ParentArgs = OS.GetCmdlineArgs(),
@@ -92,6 +92,8 @@ public partial class CaptureRunner : Node
     /// <summary>Demo length plus the build-parity gate the replay host applies, checked BEFORE a window opens.</summary>
     private static (bool Ok, double Duration, string? Error) ReadDemo(string path)
     {
+        if (CaptureLaunch.IsLegacyDemo(path))
+            return ReadLegacyDemo(path);
         try
         {
             VortexArena.Net.Demo.DemoHeaderInfo header = VortexArena.Net.Demo.DemoFormat.ReadHeader(path);
@@ -101,6 +103,23 @@ public partial class CaptureRunner : Node
         }
         catch (Exception ex) when (ex is System.IO.IOException or System.IO.InvalidDataException or UnauthorizedAccessException
                                        or ArgumentException or System.IO.EndOfStreamException)
+        {
+            return (false, 0, $"cannot read demo '{path}': {ex.Message}");
+        }
+    }
+
+    /// <summary>[T75] A DarkPlaces recording: its length is the scan's (the timeline the render child seeks on). It has
+    /// no build gate (the legacy client plays any protocol it knows) and no bookmarks (no marker trailer).</summary>
+    private static (bool Ok, double Duration, string? Error) ReadLegacyDemo(string path)
+    {
+        try
+        {
+            VortexArena.Legacy.Replay.DpDemoIndex index = VortexArena.Legacy.Replay.DpDemoIndex.Scan(path);
+            if (index.Stamps.Count == 0 || !(index.Duration > 0))
+                return (false, 0, $"demo '{path}' has no timed messages" + (index.Error is { } e ? $" ({e})" : ""));
+            return (true, index.Duration, null);
+        }
+        catch (Exception ex) when (ex is System.IO.IOException or UnauthorizedAccessException or ArgumentException)
         {
             return (false, 0, $"cannot read demo '{path}': {ex.Message}");
         }
@@ -124,4 +143,14 @@ public partial class CaptureRunner : Node
             }
         }
     }
+}
+
+/// <summary>[T75] A .dem has no marker trailer: no bookmarks, rather than a parse of a file in another format.</summary>
+internal sealed class LegacyAwareMarkers : ICaptureMarkerSource
+{
+    private readonly ICaptureMarkerSource _native;
+    public LegacyAwareMarkers(ICaptureMarkerSource native) => _native = native;
+
+    public IReadOnlyList<CaptureMarker> Load(string demoPath)
+        => CaptureLaunch.IsLegacyDemo(demoPath) ? Array.Empty<CaptureMarker>() : _native.Load(demoPath);
 }

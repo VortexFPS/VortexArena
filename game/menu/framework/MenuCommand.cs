@@ -56,9 +56,16 @@ public static class MenuCommand
     /// <summary>[T75] Play a native demo (<c>.xgd</c>) and preview a camera-path script (<c>.xgcs</c>) over it.</summary>
     public static Action<string, string>? PlayDemoWithScript;
 
-    /// <summary>[T75] Queue a capture of a demo through a camera-path script and start the capture runner; returns the
-    /// line to show.</summary>
-    public static Func<string, VortexArena.Net.Cinematic.DemoScriptEntry, string>? ExportDemoScript;
+    /// <summary>[T65 x T75] Render one export job (the Demos tab's Export video dialog) through the capture runner;
+    /// returns the line to show. The job carries its own settings (the cvars are not changed).</summary>
+    public static Func<VortexArena.Net.Capture.CaptureJob, string>? ExportDemo;
+
+    /// <summary>[T65 x T75] The export dialog's defaults: the <c>capturevideo_*</c> cvars and the output folder.</summary>
+    public static Func<(VortexArena.Net.Capture.CaptureSettings Defaults, string OutputDir)>? CaptureDefaults;
+
+    /// <summary>[T75] A demo the Demos tab lists, as an OS file the capture runner can open (a <c>.dem</c> from the game's
+    /// file system is copied out first; a <c>.xgd</c> already is one). Null with the reason when it cannot be.</summary>
+    public static Func<string, (string? Path, string? Error)>? StageDemoForCapture;
 
     /// <summary>
     /// QC <c>menu_restart</c> — rebuild the menu (re-runs <c>m_init_delayed</c>: re-apply the skin + rebuild the

@@ -122,7 +122,8 @@ dozen seconds earlier; in one unbroken shot longer than 20 s it may cut once whe
 
 ## Video capture (T65): demo clips to AVI / mp4 / ogv
 
-Spec: `planning/specs/video-capture.md`. A capture renders a **demo** (`.xgd`) to a movie with Godot's Movie
+Spec: `planning/specs/video-capture.md`. A capture renders a **demo** (`.xgd`, or a DarkPlaces `.dem`: see
+[Capturing a `.dem`](#capturing-a-dem-legacy-recordings) below) to a movie with Godot's Movie
 Maker: every frame is one fixed step of `1/fps`, the audio is mixed in lockstep with the pictures, and a slow
 machine only takes longer, never drops frames. Live play is not captured: record it (`record`, `sv_autodemo`),
 then capture the demo.
@@ -319,6 +320,45 @@ What the capture does for it (spec `video-capture.md` §11.7):
 Nothing here has been checked against two real renders yet: compare two runs with `--capture-hashes` before
 relying on it (the spec keeps the list of what was only reasoned about).
 
+### Capturing a `.dem` (legacy recordings)
+
+A DarkPlaces recording renders through the same runner: name the `.dem` file where a demo goes
+(`--playdemo path/to/duel.dem --capture duel.mp4`, a job's `"demo": "path/to/duel.dem"`, or the Demos menu's
+**Export video…**). Give it as a path to the file: the bare-name rule (`<user>/demos/<name>.xgd`) is for native demos.
+The `capture` console command is a native replay's and does not run in `.dem` playback. The render child then plays it in legacy compatibility mode, so it needs the Xonotic data:
+the runner passes its own `--legacy-data <dir>` on to the child, otherwise the child uses the saved
+`legacy_xonotic_data` cvar. Your `--legacy-menu`, `--legacy-connect`, `--legacy-map` and `--legacy-demo` do not
+travel (the child plays its one recording).
+
+What differs from a native demo:
+
+- **Views.** `auto` is the recording's own first-person view (what the recorder saw). `follow:<name|n>` names a
+  player on the scoreboard at the clip's start, by name or entity number (as `campath_players` lists them).
+  `director:<name>` is any `camera_director list` entry of the legacy viewer; `director:action` and
+  `director:follow` watch the lowest-numbered player. A script (`--capture-script`) works as over a native demo.
+- **No bookmarks.** A `.dem` has no marker trailer: `--capture-bookmark` fails, the export dialog offers none.
+- **The seek starts the recording again.** Every capture seek replays the recording from its start to the clip
+  (with the timeline's warm-up), so what the client program holds at the clip is the recording's alone, not
+  something the loading frames before the seek did. Long recordings take a moment longer to seek.
+- **Level changes.** For a recording that changes map, the render first jumps to the clip's map and waits there
+  for its models to load before the clip's seek, and the seek reads the earlier maps through without loading them.
+  So a clip on the second map starts on a loaded scene, as one on the first does. (While the seek reads an earlier
+  map through, that map's client program traces against the clip's map; it is replaced at the next map change.)
+- **The camera from the first frame.** Until the clip's seek the render shows the recording's own view, whatever
+  your `cl_camera_director` is; at the seek the chosen camera takes over with a cut (no blend into the clip) and
+  the action camera starts with nothing remembered, so its picks repeat between renders.
+- **Action shots.** A script's `action` shots over a `.dem` (and `director:action`) use the interactive action
+  camera stepped at each frame's demo time, not the time-pure one a native replay has: a `.dem` can only be asked
+  about "now". Within one render that is still a function of the frames, so two renders of a clip agree; but a clip
+  that starts at a different time may cut differently around its start (the camera has less history), and the
+  shots can differ slightly from what a preview showed if the preview was sought into the middle of a shot.
+- **What can't be bit-identical** (beyond what "Repeatable renders" says for every capture): the client program
+  (`csprogs.dat`) runs on the QuakeC VM, seeded from the recording (its random numbers and `gettime` repeat), and
+  reads the clip's frames at exact steps; but its own effects of timing (anything it does with the real frame time
+  before the clip's seek) are thrown away by the seek's restart, not audited one by one. The legacy presentation's
+  own clocks (sky scroll, its model animation lerp) were not audited the way the native ones were; check with
+  `--capture-hashes` before relying on two renders matching.
+
 A render child that stops responding is stopped by the runner within about three minutes (it prints a heartbeat
 line every 20 s; the runner stops a child that prints nothing for 180 s), so a hung render does not hold its
 memory for hours.
@@ -335,8 +375,8 @@ over demo time, each with its own camera:
 | `cinematic` | Keyframes: position on a time-aware Catmull-Rom spline, orientation slerped, per-key ease (`linear`, `in` = slow start, `out` = slow end, `inout`). A key may **look at** a player (it aims at their eye, wherever they are). A key without a fov keeps the last one set. |
 | `static` | One fixed pose (look-at honoured). |
 | `follow` | A player: `firstperson` (their eye and their recorded view angles on a v3 demo, body yaw on a v2 one) or `chase` (behind and above, smoothed over `chaseSmoothing` seconds, pulled in by walls). |
-| `action` | The action camera (T79) on one player, time-pure: the same shots and cuts at a given demo time however the script is played or rendered. Needs a native `.xgd` replay (or a `--capture-script` render); over a `.dem` it shows nothing and the shot before is held. Its tunables are the `cl_actioncam_*` cvars. |
-| `director` | A time-pure camera director by name (default `action`: the action camera above, with the shot's player as its subject). |
+| `action` | The action camera (T79) on one player, time-pure: the same shots and cuts at a given demo time however the script is played or rendered. Over a `.dem` (which can only be asked about "now") it is the interactive action camera stepped at the playhead instead: the same camera, but its cuts depend on where you started playing (see [Capturing a `.dem`](#capturing-a-dem-legacy-recordings)). Its tunables are the `cl_actioncam_*` cvars. |
+| `director` | A time-pure camera director by name (default `action`: the action camera above, with the shot's player as its subject). The action camera needs a player: `campath_shot add director` with nobody named watches the player the camera follows now, and with nobody followed it is refused. A script that has such a shot anyway (hand-written, older) loads with a warning naming the shot. |
 
 Each shot **cuts** in, or **blends** in over `blendSeconds` from the previous shot. Where a shot cannot be shown
 (its player is not in the demo at that time, an unknown source), the previous shot is held; gaps between shots and
@@ -357,7 +397,9 @@ campath_key move 2 1:05                 // campath_key delete 2
 campath_shot add follow Pika firstperson from 1:10 to 1:18
 campath_shot add static from now to +4  // the camera's current pose, held
 campath_shot add action Pika to +8      // the action camera on Pika, from the playhead
-campath_shot add director action        // from the playhead
+campath_shot add director action        // from the playhead, on the followed player (or: director action Pika)
+campath_shot set 2 lookat Pika          // every key of shot 2 aims at Pika (lookat none: stop aiming)
+campath_players                         // the demo's players: id, name, * = in view now, > = followed
 campath_shot blend 0.5 3                // shot 3 crossfades in over 0.5 s; campath_shot cut 3
 campath_shot range 3 1:10 1:20          // campath_shot set 3 view chase | distance 200 | smoothing 0.5
 campath_play start                      // preview from the script's start (campath_play 1:00 from a time)
@@ -366,6 +408,7 @@ campath_goto 2.1                        // pause, seek to shot 2's key 1, put th
 campath_record 30                       // record your flying at 30 Hz of demo time while the demo plays…
 campath_record stop                     // …and bake it into keys (±4 units, ±1.5 degrees; `stop 2 0.5` for tighter)
 campath_save                            // <user>/demos/scripts/intro.xgcs; campath_load intro; campath_list
+campath_rename intro intro-final        // rename a script file (never over another one)
 campath_info [shot]                     // the shots, or one shot's keys
 ```
 
@@ -404,8 +447,19 @@ capture.
 - **Timeline strip.** A tick per key, a line per shot start (blue with a bar for a blend). Click a key to select
   it, drag it to retime it (one `campath_key move … fit` on release, so one undo step), double-click it to go to it.
 - **Panel.** The script name (`*` = unsaved), + Key / Set here / Delete, previous and next key, Go to, Undo / Redo
-  (with what the next undo would undo), Preview / Stop, Save, + Static, and the shot list: each row goes to its
-  shot, switches it between Cut and Blend, or deletes it. Every button runs a console line (hover it to see which).
+  (with what the next undo would undo), Preview / Stop, Save, Save As…, Load…, + Static, + Follow, + Action, and the
+  shot list: each row goes to its shot, switches it between Cut and Blend, or deletes it. Every button runs a
+  console line (hover it to see which).
+- **Picking a player.** + Follow, + Action and Subject (the selected shot's player) open a list of the demo's
+  players with their names in their colours; a player not in view at the playhead is dimmed ("not in view now"),
+  the followed one is marked ▶. + Follow has a "First person" box (else chase). The list is the same one
+  `campath_players` prints.
+- **Look-at.** Key look-at and Shot look-at aim the selected key, or every key of the selected shot (cinematic and
+  static shots), at a player: when it is set the button clears it (`lookat none`), when it is not it opens the
+  player list.
+- **Save As… / Load….** Save As suggests a name (the script's, or the demo's), shows the folder, and asks before
+  overwriting a file. Load lists the scripts made for this demo (autosaves included; a script made over another
+  recording with the same name is marked), can rename the highlighted one, and asks before discarding unsaved edits.
 - **Flying and pointing.** The editor opens with the cursor free for the panel. **C** (`campath_edit cursor`)
   swaps to flying the camera with the mouse and back; the editor's keys work in both.
 
@@ -425,12 +479,31 @@ Movement keys are left alone on purpose: flying the camera is how keys are set.
 
 ### From the Demos menu
 
-Highlight a native (`.xgd`) demo in the menu's Demos tab and the scripts bound to it are listed below it (those in
-`demos/scripts/` whose binding names that demo file, autosaves included). A script made over a different recording
-with the same file name (its build or length does not match the demo) is listed last and marked
-`(other recording?)`; select it to see why. **Play with script** replays the demo and previews the script. **Export video** queues `capture demo <demo>-<script> script=<file>` with your
-`capturevideo_*` settings and starts the capture runner (the video covers the script's span; output in
-`capturevideo_dir`). Rendering starts a second game client in the background. `.dem` demos have no script list.
+Highlight a demo (`.xgd` or `.dem`) in the menu's Demos tab and the scripts bound to it are listed below it (those
+in `demos/scripts/` whose binding names that demo file, autosaves included). A script made over a different
+recording with the same file name (its build or length does not match the demo) is listed last and marked
+`(other recording?)`; select it to see why. **Play with script** plays the demo (the native replay, or the legacy
+viewer for a `.dem`) and previews the script.
 
-Not in this build: an "Add cut" picker in the panel (use `campath_shot add follow <who>` or a bind), a
-numeric keyframe table in the menu, and scripts for `.dem` demos from the menu.
+**Export video…** opens the export settings for that one video, seeded from your `capturevideo_*` cvars and the
+highlighted script; changing them here never changes the cvars:
+
+| Setting | Choices |
+|---|---|
+| Name | The output file name (default `<demo>-<script>`), written to `capturevideo_dir`. |
+| Size, FPS | The window's size or 720p…2160p; 24, 30, 60 or 120 fps. |
+| Format, Quality | mp4, avi or ogv; quality 0..1 (mp4/ogv). |
+| Part | The script's span, the whole demo, from–to (seconds or `m:ss`), or a bookmark (`.xgd` with bookmarks only). |
+| Camera | The script, the action camera, or auto (the first player on an `.xgd`, the recording's own view on a `.dem`). |
+
+Export renders it through the capture runner in the background (a second game client while it renders); the
+runner's log is under `<user>/capture/`. A `.dem` inside a package is first copied to
+`<user>/capture/demos/<hash>/<name>.dem` (by content, so the same demo is copied once; its file name is kept, so
+the script's binding still matches). Delete that folder to reclaim the space.
+
+Over a `.dem`, `campath_edit` opens a smaller panel: the player picker (+ Follow…, + Action…, Subject…), the
+look-at toggles, + Key and key selection, Save As… / Load… (with rename), Preview, Undo / Redo. It has no keyframe
+strip and no editor keys (those need the native replay bar); `campath_edit cursor` swaps between pointing at the
+panel and flying the camera.
+
+Not in this build: a numeric keyframe table in the menu.

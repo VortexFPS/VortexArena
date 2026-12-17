@@ -125,6 +125,12 @@ Legend: **D** = designed in a doc only; **I** = implemented in code; **T** = imp
   - `CinematicScript` with `EvaluateAt`, `.xgcs` IO and tests.
   - Scripted mode, `campath_*` commands, record-by-flying, and keyframe markers in the bar.
   - `CinematicEditor`, then the menu dialog.
+  - **Status (2026-12-17, branch `demo/editor-ux`, editor UX follow-up):** the four approved items are built: the
+    player picker and look-at toggles in the editor, Save As / Load dialogs, the per-export settings dialog, and
+    `.dem` script lists + export (the capture runner renders a `.dem` through a legacy render child). Integration
+    review fixes: director shots name a subject (or the followed player), shifted samplers keep memo identity, `.dem`
+    action shots fall back to the interactive action camera. Cinematic spec §15, video-capture spec §11.8. Not
+    built: the in-replay editor over a `.dem` (console only there).
   - Main files: new files under `src/VortexArena.Net/Demo/`, `game/hud/`, and the partial.
   - Overlap: low, limited to `ReplayControlBar`.
 - **WT-E `action-cam`** (request 3)

@@ -369,7 +369,7 @@ factory and `CaptureCameraSeam.ScriptSpanResolver`. The binding is a `ScriptedDi
 playhead), with the render clock mapped to demo time through `DemoPlayback.DemoSecondsAtReplayTime`. **Decision on
 the open question:** a script job with neither `range` nor `bookmark` captures the script's span (first shot start
 to last shot end, clamped to the demo as any range), not the whole demo; the runner logs "the script covers a-b".
-An explicit range or bookmark still wins. Legacy `.dem` capture does not exist, so a script capture is `.xgd` only.
+An explicit range or bookmark still wins. Legacy `.dem` capture came later (§11.8); a script capture over a `.dem` loads the script through `campath_load` in the legacy render child.
 
 ### 11.5 Bookmarks (V2b)
 
@@ -450,7 +450,7 @@ thread, the faithful particle simulation on its worker (`ParticleSimRunner`), do
 thread with no worker run in flight. A reseed issued while a run is in flight (the capture's seek, a teardown's
 `Unseed`) therefore reaches the particles at the next `Begin`, a point fixed by the call order, never by thread
 timing. The legacy presentation shares `EffectSystem` and the faithful particle backend with the native one, so its
-effects draw from these streams too (legacy `.dem` capture is still not offered).
+effects draw from these streams too (legacy `.dem` capture, §11.8, seeds them at its seek).
 
 **What a discontinuity resets** (beyond the transient clear of §7, so nothing drawn or counted before the capture's
 seek reaches the clip): the cosmetic ice blocks and their cached frame choice (`CosmeticModelLayer.ClearTransients`),
@@ -696,6 +696,69 @@ rehearsal when asked for) into the raw AVI, which the trim drops; budget that di
   budget. All three must move to the capture clock before `.dem` capture is offered.
 - Mods: a mod's per-call CPU budget is wall time (`cl_allow_mods 0` for captures is the safe setting).
 - Audio: the identical-sound start offset is seeded; the mix itself is Movie Maker's lockstep, not compared yet.
-- Legacy `.dem` capture is not offered (capture is native demos only). Its presentation already draws from the
-  seeded streams through the shared `EffectSystem`, but its own clocks were not audited.
+- Legacy `.dem` capture: offered since §11.8; its presentation's own clocks were not audited (see there).
+
+### 11.8 Capturing a legacy `.dem` (T65 x T75, 2026-12-17)
+
+Owner decision 2026-12-17 ("Camera-path editor UX": `.dem` script list + export, which needs `.dem` capture). The
+runner, the job file, the trim, the transcode and the watchdogs are unchanged; what differs is the render child.
+
+- **Launch** (`CaptureLaunch`): a demo ending in `.dem` goes to the child as `--legacy-demo <path>` instead of
+  `--playdemo`. `--legacy-data` travels (the child needs the Xonotic data; else the saved `legacy_xonotic_data`);
+  `--legacy-menu`, `--legacy-connect/-map/-gametype/-bots` and `--legacy-demo` itself are dropped. The runner reads a
+  `.dem`'s length from `DpDemoIndex.Scan` (no build gate) and gives it no bookmarks (`LegacyAwareMarkers`).
+- **Drive** (`game/legacy/LegacyGame.Capture.cs`, profiler scope `legacy.capture`, nested in `legacy`): the same
+  `CaptureDrivePlan` as the native replay, stepped before the session's frame, over `LegacyCaptureTimeline`
+  (`src/VortexArena.Legacy/Replay/`). Until the first level is up the recording plays on the frame clock (a held
+  DarkPlaces playback would never read its signon); then it is **positioned** (`LegacyCaptureTimeline.Position`: a
+  restart to the plan's seek target, then held), so the plan's warm-up and asset wait (`SceneSettled`) are spent on
+  the level the clip is in, and the recording cannot play on into another level before the seek. The seek always
+  **restarts** the recording
+  (`LegacyDemoTimeline.Seek(t, restart: true)`, with the warm-up), so the client program's state at the clip is a
+  function of the recording alone; from then on the session stays paused and only `LegacyDemoTimeline.AdvanceTo`
+  moves it, landing on each frame's demo time exactly (`FastForwardDemo`, not quiet, then the frame clock resumes).
+  The frame clock itself (`LegacyGame.Now`) is the movie's in a render child: one 1/fps step per process frame.
+- **Level changes** (review fix, 2026-12-17): a restart reads a multi-level recording from its first level, and
+  every level it began used to load its map, tearing down the shown one, so a clip past a level change began on
+  models still being built (after the seek, on frames that depend on the machine). `LegacyDemoTimeline` now names
+  the level a seek lands in before the new session starts (`RestartTargetSegment`), and the presentation
+  (`LegacyRestartWorldKeeper`) lets the levels before it **pass through** without touching the shown world, then
+  keeps the shown map when the target level names it (it does, after positioning). What a passed-through level
+  gives up: its client program runs to the next serverinfo with the shown map's collision for its traces; nothing of
+  it survives the next level's program start except cvars it wrote. A seek that stops in a level it read through
+  (the index saw fewer levels than there are) loads that level afterwards (`EndRestart`). The same applies to an
+  interactive backward seek across a level change, which no longer rebuilds every map on the way.
+- **Seeds**: the client program's RNG and `gettime` are seeded from the recording as in any legacy timeline
+  (`DpDemoIndex.Seed`, `LegacyDemoTimeline.Deterministic`); at the seek the visual streams and Godot's generator
+  are reseeded from `VisualSeed.ForCapture(recording seed, job)`, after the seek's transient clear.
+- **Camera** (`LegacyCaptureView`, Godot-free): the recording's own view until the seek (the viewer's
+  `cl_camera_director` never runs in a render child), then pinned for the rest (`cl_camera_director` overridden,
+  input cut, `camera_director`/`camera_follow`/`demo_restart`/`campath_*` refused by
+  `CapturePlayheadGuard`). `auto` = the recording's own view; `follow:<name|n>` resolves on the scoreboard at the
+  clip's start; `director:<name>` and a script watch the lowest-numbered player; a script loads through
+  `campath_load` and fails the job if it has no shots. On the seek's step `LegacyCameraOverride.BeginCapture`
+  deactivates whatever director ran and forgets the action cameras' rooms and trajectories: the pinned camera takes
+  over with a **cut** (not the 0.3 s switch blend, which a short pre-roll would let into the clip), and the action
+  camera's per-evaluation flood budget starts from the same empty room cache in every render.
+- **Action shots** over a `.dem` cannot be time-pure (`LegacyEntitySampler` answers "now" only); the capture uses
+  `LiveActionShots` (the interactive action camera stepped at the playhead, cinematic §15). Under the fixed step
+  it is a function of the frames from the seek on (reset at the seek, see Camera), so two renders of one job agree
+  (`CampathEditorUxTests.Live_Action_Shots_Repeat_Frame_For_Frame_From_A_Seek`: two runs, a used-then-reset
+  fallback, and extra same-instant lookups all give the same poses); a different clip start (or
+  a preview sought into a shot) can cut differently. Making the legacy sampler time-addressable within a rebuild
+  window was not done: the DarkPlaces session holds one state, and a second session per lookup would double the
+  memory of a render child.
+- **What is not promised bit-identical for a `.dem`** (beyond §11.7's list): the legacy presentation's own clocks
+  (sky scroll, model lerp, its light styles) and the QuakeC VM's float paths have not been audited the way the
+  native ones were; the `.dem` capture inherits `PresentationDeterminism` (process-wide) and the shared
+  `EffectSystem`/particle streams, but no harness compares two legacy renders. `LegacyCaptureTimelineTests` shows
+  that the recording's state (entities, stats, program memory) at each clip frame does not depend on the frames
+  before the seek or on the frame length; the picture needs `--capture-hashes` on a real engine.
+- **Staging** a `.dem` from the game's file system for the runner (`CaptureDemoStaging`) runs on a worker thread
+  (the Demos tab says "Preparing …" meanwhile), hashes while it copies (one pass, no second copy in memory), refuses
+  recordings over 1 GiB, and is remembered for the process (`CaptureDemoStagingCache`), so reopening the dialog
+  does not read the recording again.
+- Tests: `LegacyCaptureTimelineTests`, `LegacyCaptureLevelTests` (positioning, the level keeper, the restart's
+  target level, the capture camera's clean start), `LegacyCaptureViewTests`, `LegacyDemoCaptureLaunchTests`,
+  `CaptureDemoStagingTests`.
 

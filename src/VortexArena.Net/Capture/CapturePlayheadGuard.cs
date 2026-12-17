@@ -26,6 +26,11 @@ public static class CapturePlayheadGuard
         "demo_bookmark_next",
         "demo_bookmark_prev",
         "demo_live", // [T80] a relay viewer's jump back to the live picture (a render child is never a relay host)
+        // [T75] A .dem render child (LegacyGame.Capture.cs): its restart moves the playhead, and the director and
+        // the followed player are the capture's for the whole clip.
+        "demo_restart",
+        "camera_director",
+        "camera_follow",
     };
 
     /// <summary>True when a render child refuses <paramref name="command"/> (a registered command name).</summary>

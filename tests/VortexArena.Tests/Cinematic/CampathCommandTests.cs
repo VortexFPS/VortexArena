@@ -60,7 +60,7 @@ public class CampathCommandTests : IDisposable
     [Fact]
     public void Every_Command_Is_Known_And_Others_Are_Not_Ours()
     {
-        Assert.Equal(14, CampathCommands.All.Count);
+        Assert.Equal(16, CampathCommands.All.Count);
         Assert.All(CampathCommands.All, c => Assert.StartsWith("campath_", c.Name));
         Assert.True(CampathCommands.IsCampathCommand("CAMPATH_KEY"));
         Assert.False(CampathCommands.Run(new[] { "demo_seek", "1" }, _host, _session, _out.Add));
@@ -162,7 +162,7 @@ public class CampathCommandTests : IDisposable
         At(12, 1, 2, 3);
         Run("campath_shot add static from 12 to 14");    // a static shot takes the camera's pose
         Assert.Equal(new Vector3(1, 2, 3), Script.Shots[3].Keys[0].Position);
-        Run("campath_shot add director to 20");           // from the playhead (12)... carves the static out
+        Run("campath_shot add director action Bot to 20"); // from the playhead (12)... carves the static out
         Assert.Equal(ShotSourceNames.Director, Script.Shots.Last().Source);
         Assert.Contains("unknown shot source", Run("campath_shot add teleporter from 30 to 31"));
 

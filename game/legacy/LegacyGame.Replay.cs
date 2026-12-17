@@ -85,7 +85,7 @@ public sealed partial class LegacyGame
         {
             // A recording chosen in the menu holds on its last frame (it can be sought back from there); one named on
             // the command line ends the connection as before, which is what scripts and the headless smoke wait for.
-            HoldAtEnd = DemoFiles is not null,
+            HoldAtEnd = DemoFiles is not null || VideoCaptureHook.Active,   // [T75] a capture holds for its tail frames
             CvarJournal = _demoCvarJournal,
         };
         _demoTimeline.SessionStarted += OnDemoSessionStarted;
@@ -124,7 +124,8 @@ public sealed partial class LegacyGame
         // A backward seek: the recording begins the level it is already showing again. The presentation keeps the
         // map, the models it has built and the parsed model data instead of rebuilding them (seconds of a frozen
         // frame); only what belonged to the old program's entities goes.
-        _presentation?.KeepLoadedWorldForNextLevel();
+        // [T65] A recording that changes level reads its earlier levels through on the way (LegacyRestartWorldKeeper).
+        _presentation?.KeepLoadedWorldForNextLevel(_demoTimeline?.RestartTargetSegment ?? 0);
         _session = session;
         // What this node tracks of a session starts over with it; the level itself is still the one being shown.
         _lastState = VortexArena.Legacy.Protocol.DpClientState.Connecting;
@@ -136,6 +137,9 @@ public sealed partial class LegacyGame
     // director cuts instead of gliding across the jump.
     private void OnDemoDiscontinuity(ReplayDiscontinuity jump)
     {
+        // [T65] A restart that stopped in a level it only read through loads that level now.
+        if (_presentation?.EndRestart() == true)
+            Log("demo: the seek ended in a level the restart read through; loading it now");
         _presentation?.ClearTransients();
         // A restarted playback began its level again; the scene is already up, and the loading screen is not.
         if (_presentation is { } presentation) presentation.Loading = false;
@@ -145,7 +149,7 @@ public sealed partial class LegacyGame
                 $"demo {jump.Kind}: {jump.FromSeconds:0.00} s -> {jump.ToSeconds:0.00} s ({(seek.Restarted ? "restarted, " : "")}{seek.MessagesRead} messages read in {seek.Seconds:0.000} s)"));
     }
 
-    private static readonly string[] DemoOnlyCommands = { "demo_restart", "camera_director", "camera_follow" };
+    private static readonly string[] DemoOnlyCommands = { "demo_restart", "camera_director", "camera_follow", "campath_edit" };
 
     /// <summary>[T81] The time controls on the session's console, for a recording only (a server's session keeps
     /// forwarding these words as DarkPlaces would).</summary>
@@ -163,6 +167,7 @@ public sealed partial class LegacyGame
         // [T75] Camera-path scripting, the same commands as the native replay (LegacyGame.Campath.cs).
         foreach ((string name, string help) in CampathCommands.All)
             _commands.Register(interpreter, name, argv => QueueDemoControl(argv), help);
+        _commands.Register(interpreter, "campath_edit", argv => QueueDemoControl(argv), CampathPanelHelp);
     }
 
     // The command ran inside the session's frame: what it does happens at the end of that frame.
@@ -180,6 +185,8 @@ public sealed partial class LegacyGame
     {
         if (argv.Length == 0) return;
         Action<string> print = text => ConsolePrint?.Invoke(text);
+        // [T75] A render child's capture owns the playhead and the camera.
+        if (VortexArena.Net.Capture.CapturePlayheadGuard.Refuse(VideoCaptureHook.Active, argv[0].ToLowerInvariant(), print)) return;
         switch (argv[0].ToLowerInvariant())
         {
             case "demo_restart":
@@ -191,6 +198,9 @@ public sealed partial class LegacyGame
                 return;
             case "camera_follow":
                 CameraFollowCommand(argv, print);
+                return;
+            case "campath_edit":
+                print(CampathPanelCommand(argv)); // [T75] the picker / Save As / Load panel (LegacyGame.Campath.cs)
                 return;
         }
         if (RunCampathControl(argv, print)) return; // [T75]
@@ -257,6 +267,7 @@ public sealed partial class LegacyGame
     // cl_camera_director: this session's store first (typed into the session's console), then the player's own.
     private string DesiredDirector()
     {
+        if (_captureDirectorPin is { } pinned) return pinned;   // [T75] a capture's camera (LegacyGame.Capture.cs)
         string chosen = _cvars is { } cvars && cvars.Has(CameraDirectorCvar) ? (cvars.GetString(CameraDirectorCvar) ?? "").Trim() : "";
         if (chosen.Length == 0 && PlayerCvars is { } player && player.Has(CameraDirectorCvar))
             chosen = (player.GetString(CameraDirectorCvar) ?? "").Trim();
@@ -300,7 +311,7 @@ public sealed partial class LegacyGame
     {
         Vector2 delta = _mouseDelta;
         _mouseDelta = Vector2.Zero;
-        if (!GameHasKeyFocus || _cvars is not { } cvars) return CameraInput.None;
+        if (!GameHasKeyFocus || _cvars is not { } cvars || _captureDirectorPin is not null || CampathPanelPointing) return CameraInput.None;
         float sensitivity = cvars.Has("sensitivity") && cvars.GetFloat("sensitivity") > 0 ? cvars.GetFloat("sensitivity") : 3f;
         float yawScale = cvars.Has("m_yaw") ? cvars.GetFloat("m_yaw") : 0.022f;
         float pitchScale = cvars.Has("m_pitch") ? cvars.GetFloat("m_pitch") : 0.022f;
@@ -342,7 +353,7 @@ public sealed partial class LegacyGame
     private void DisposeDemoTimeline()
     {
         _demoControl.Clear();
-        CampathDemoTeardown(); // [T75] autosave unsaved edits; a campath preview must not outlive its demo
+        CampathDemoTeardown(); // [T75] autosave unsaved edits; a campath preview must not outlive its demo; the panel goes
         _demoTriggerDriver?.Dispose();
         _demoTriggerDriver = null;
         if (_presentation is { } presentation)

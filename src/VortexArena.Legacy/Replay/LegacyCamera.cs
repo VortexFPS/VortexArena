@@ -197,6 +197,11 @@ public sealed class LegacyCameraOverride
     /// <c>cl_actioncam_*</c> cvars.</summary>
     public ActionCamDirector ActionCam { get; }
 
+    /// <summary>[T75] The interactive action cameras a camera-path script's "action" shots use over this playback
+    /// (the sampler holds one instant, so the time-pure variant cannot answer; see ActionShotSource.cs). Reset with
+    /// the world, like <see cref="ActionCam"/>.</summary>
+    public VortexArena.Net.Cinematic.LiveActionShots ScriptActions { get; } = new();
+
     // The collision world the action camera's memo (flooded rooms) was built against.
     private object? _actionCamWorld;
 
@@ -230,6 +235,7 @@ public sealed class LegacyCameraOverride
         {
             _actionCamWorld = world;
             ActionCam.InvalidateWorld();
+            ScriptActions.Reset();
         }
         CameraContext ctx = new(time, dt, Sampler, World, Core.FollowedId, input);
         ViewPose? pose = Core.HostFrame(director, ctx, _driving, () => programView, releaseWhenIdle: true, SwitchBlendSeconds);
@@ -271,6 +277,29 @@ public sealed class LegacyCameraOverride
 
     /// <summary>The replay timeline jumped: tell the active director (it must not glide across the jump).</summary>
     public void TimelineDiscontinuity() => Core.NotifyTimelineDiscontinuity();
+
+    /// <summary>
+    /// [T65 x T75] A video capture pins its camera from here on (called on the seek's step, before the first frame
+    /// after it draws). Whatever ran before the seek leaves nothing behind that the clip could depend on:
+    /// <list type="bullet">
+    ///   <item>no director is active, and none counts as driving: the pinned one takes over with a CUT on the next
+    ///   frame, not the 0.3 s switch blend from whatever the viewer's <c>cl_camera_director</c> showed — with a short
+    ///   pre-roll that blend would reach the clip's first frames;</item>
+    ///   <item>the interactive action cameras (the director and a script's action shots) forget their rooms and
+    ///   trajectories: a flood is budgeted per evaluation (ActionCamDirector.InteractiveFloodBudget), so rooms flooded
+    ///   on the machine-dependent number of frames before the seek would change the picks in the clip. From a cold
+    ///   start, one evaluation per fixed-step frame floods the same rooms in every render.</item>
+    /// </list>
+    /// A free-fly start pose (<see cref="PlaceFreeFly"/>) is kept.
+    /// </summary>
+    public void BeginCapture()
+    {
+        Core.Deactivate();
+        _driving = false;
+        _declined = null;
+        ActionCam.InvalidateWorld();
+        ScriptActions.Reset();
+    }
 
     /// <summary>Follow the next (<paramref name="direction"/> &gt; 0) or previous player of the recording, in
     /// entity order, wrapping. Returns the new target, or 0 when nobody is there.</summary>

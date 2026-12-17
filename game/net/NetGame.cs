@@ -16163,6 +16163,16 @@ public sealed partial class NetGame : Node3D
         string a = (address ?? "").Trim();
         if (a.Length == 0)
             return ("127.0.0.1", defaultPort);
+        // [host]:port / [v6] (the form RedirectTrail hands over for an IPv6 relay): the brackets are not part of
+        // the host ENet resolves.
+        if (a.StartsWith('[') && a.IndexOf(']') is int close and > 0)
+        {
+            string rest = a[(close + 1)..];
+            int p6 = defaultPort;
+            if (rest.StartsWith(':') && int.TryParse(rest[1..], out int parsed) && parsed is > 0 and <= 65535)
+                p6 = parsed;
+            return (a[1..close], p6);
+        }
         int colon = a.LastIndexOf(':');
         if (colon > 0 && colon < a.Length - 1
             && int.TryParse(a[(colon + 1)..], out int port) && port is > 0 and <= 65535)

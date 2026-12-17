@@ -15,8 +15,13 @@ public partial class Shell
     /// <summary>CLI <c>--spectate</c>: connect as a spectator only (<c>cl_connect_spectate 1</c>) for this run.</summary>
     public bool BootSpectate { get; set; }
 
-    /// <summary>The loop guard for server redirects, one trail per connect the player asked for.</summary>
-    private readonly RedirectTrail _redirectTrail = new(VortexArena.Game.Net.NetGame.DefaultPort);
+    /// <summary>The loop guard for server redirects, one trail per connect the player asked for. A redirect to a
+    /// host NAME is resolved (bounded by <see cref="RedirectTrail.DefaultResolveTimeout"/>) and checked against
+    /// the local-network rule before it is followed, and the connect goes to the checked address.</summary>
+    private readonly RedirectTrail _redirectTrail = new(VortexArena.Game.Net.NetGame.DefaultPort)
+    {
+        Resolver = RedirectTrail.DnsResolver(RedirectTrail.DefaultResolveTimeout),
+    };
 
     /// <summary>Apply <see cref="BootPassword"/> / <see cref="BootSpectate"/> after the <c>--cvar</c> pins, so the
     /// dedicated flag wins over a generic pin of the same cvar, like every other dedicated flag.</summary>
@@ -43,12 +48,14 @@ public partial class Shell
     {
         if (net != _netGame)
             return; // superseded by a newer match
-        if (_redirectTrail.OnRedirect(target, reason) is { } failure)
+        if (_redirectTrail.OnRedirect(target, reason, out string connectTo) is { } failure)
         {
             HandleConnectionFailed(net, failure, from);
             return;
         }
-        Log.Info($"[Shell] {from} redirected to {target}: {reason}");
-        ConnectToServer(target, followingRedirect: true);
+        Log.Info(connectTo == target
+            ? $"[Shell] {from} redirected to {target}: {reason}"
+            : $"[Shell] {from} redirected to {target} ({connectTo}): {reason}");
+        ConnectToServer(connectTo, followingRedirect: true);
     }
 }

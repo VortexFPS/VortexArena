@@ -21,6 +21,39 @@ public sealed class RedirectTrail
 
     public RedirectTrail(int defaultPort = 26000) => _defaultPort = defaultPort;
 
+    /// <summary>
+    /// Looks a host name up for the local-network check: its addresses, or null when the lookup failed or took
+    /// too long. Null (the default) = names are not resolved and only literal addresses are checked; the game
+    /// sets <see cref="DnsResolver"/>. With a resolver, a redirect to a NAME is checked against every address the
+    /// name resolves to, and the client then connects to the address that was checked, not to the name, so a
+    /// second lookup (DNS rebinding: public answer for the check, private one for the connect) cannot slip a
+    /// local address past it.
+    /// </summary>
+    public Func<string, IReadOnlyList<System.Net.IPAddress>?>? Resolver { get; init; }
+
+    /// <summary>How long <see cref="DnsResolver"/> waits for an answer before giving up.</summary>
+    public static readonly TimeSpan DefaultResolveTimeout = TimeSpan.FromSeconds(1.5);
+
+    /// <summary>A <see cref="Resolver"/> over the system's DNS that gives up after <paramref name="timeout"/>.
+    /// It blocks the caller for at most that long, once per redirect (redirects happen behind the loading
+    /// screen, where the connect that follows blocks too).</summary>
+    public static Func<string, IReadOnlyList<System.Net.IPAddress>?> DnsResolver(TimeSpan timeout) => host =>
+    {
+        try
+        {
+            using var cts = new CancellationTokenSource(timeout);
+            Task<System.Net.IPAddress[]> lookup = System.Net.Dns.GetHostAddressesAsync(host, cts.Token);
+            return lookup.Wait(timeout) ? lookup.Result : null;
+        }
+        catch (Exception e) when (e is AggregateException or System.Net.Sockets.SocketException
+                                      or OperationCanceledException or ArgumentException)
+        {
+            return null;
+        }
+    };
+
+    private bool? _originLocal;
+
     /// <summary>Redirects followed so far.</summary>
     public int Hops { get; private set; }
 
@@ -38,8 +71,15 @@ public sealed class RedirectTrail
         get
         {
             if (_visited.Count == 0) return false;
+            if (_originLocal is { } known) return known;
             Split(_visited[0], _defaultPort, out string host, out _);
-            return IsLocalScope(host);
+            bool local = IsLocalScope(host);
+            // A LAN name the player typed ("lanbox.lan") counts when it resolves to a local address. Only when
+            // EVERY address is local: a public server with one private record should not unlock local targets.
+            if (!local && !IsLiteral(host) && Resolver?.Invoke(host) is { Count: > 0 } addrs)
+                local = addrs.All(a => IsLocalScope(a.ToString()));
+            _originLocal = local;
+            return local;
         }
     }
 
@@ -59,9 +99,13 @@ public sealed class RedirectTrail
     /// Null = follow it (the target is recorded; connect there with <c>followingRedirect: true</c>). Otherwise the
     /// message for the connection-failed dialog: the server's reason and why the client stopped.
     /// </summary>
-    public string? OnRedirect(string target, string serverReason)
+    public string? OnRedirect(string target, string serverReason) => OnRedirect(target, serverReason, out _);
+
+    /// <inheritdoc cref="OnRedirect(string, string)"/>
+    /// <param name="connectTo">When following: the address to connect to (<see cref="TryFollow(string, out string, out string)"/>).</param>
+    public string? OnRedirect(string target, string serverReason, out string connectTo)
     {
-        if (TryFollow(target, out string refusal))
+        if (TryFollow(target, out string refusal, out connectTo))
             return null;
         return string.IsNullOrWhiteSpace(serverReason) ? refusal : $"{serverReason} {refusal}";
     }
@@ -82,6 +126,7 @@ public sealed class RedirectTrail
     public void Start(string address)
     {
         _visited.Clear();
+        _originLocal = null;
         Hops = 0;
         _visited.Add(Normalize(address, _defaultPort));
     }
@@ -90,8 +135,14 @@ public sealed class RedirectTrail
     /// Decide whether to follow a redirect to <paramref name="target"/>. On true the target is recorded and the
     /// caller connects to it; on false <paramref name="refusal"/> is a sentence for the connection-failed dialog.
     /// </summary>
-    public bool TryFollow(string target, out string refusal)
+    public bool TryFollow(string target, out string refusal) => TryFollow(target, out refusal, out _);
+
+    /// <inheritdoc cref="TryFollow(string, out string)"/>
+    /// <param name="connectTo">On true, the address to connect to: <paramref name="target"/> itself, or, when a
+    /// <see cref="Resolver"/> turned a name into addresses, the checked address as <c>ip:port</c> (IPv4 preferred).</param>
+    public bool TryFollow(string target, out string refusal, out string connectTo)
     {
+        connectTo = "";
         string key = Normalize(target, _defaultPort);
         if (key.Length == 0)
         {
@@ -106,12 +157,35 @@ public sealed class RedirectTrail
             refusal = $"The server redirected to {target}, a system port this client will not follow a redirect to.";
             return false;
         }
-        if (IsLocalScope(host) && !OriginIsLocalScope)
+        string connectHost = host;
+        bool local;
+        if (Resolver is not null && !IsLiteral(host))
+        {
+            IReadOnlyList<System.Net.IPAddress>? addrs = Resolver(host);
+            if (addrs is not { Count: > 0 })
+            {
+                refusal = $"The server redirected to {target}, a name this client could not look up in time.";
+                return false;
+            }
+            // Any local answer refuses: the connect below uses one address, but a name that also points into the
+            // player's network is not one to follow without asking.
+            local = addrs.Any(a => IsLocalScope(a.ToString()));
+            System.Net.IPAddress pick = addrs.FirstOrDefault(a => a.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork)
+                ?? addrs[0];
+            if (pick.IsIPv4MappedToIPv6) pick = pick.MapToIPv4();
+            connectHost = pick.ToString();
+        }
+        else
+        {
+            local = IsLocalScope(host);
+        }
+        if (local && !OriginIsLocalScope)
         {
             refusal = $"The server redirected to {target}, a local-network address, which this client only follows from a server on the local network.";
             return false;
         }
-        if (_visited.Contains(key))
+        string resolvedKey = $"{connectHost}:{port}";
+        if (_visited.Contains(key) || _visited.Contains(resolvedKey))
         {
             refusal = $"The server redirected back to {target}, which this connection already tried (a redirect loop). Ask its operator to check sv_relay_address.";
             return false;
@@ -123,7 +197,11 @@ public sealed class RedirectTrail
         }
         Hops++;
         _visited.Add(key);
+        if (resolvedKey != key) _visited.Add(resolvedKey);
         refusal = "";
+        connectTo = connectHost == host ? target
+            : connectHost.Contains(':') ? $"[{connectHost}]:{port}" // IPv6: brackets keep the port unambiguous
+            : resolvedKey;
         return true;
     }
 
@@ -172,12 +250,16 @@ public sealed class RedirectTrail
         if (host == "localhost") host = "127.0.0.1";
     }
 
+    /// <summary>True when <paramref name="host"/> is already an address (or <c>localhost</c>), so there is nothing to resolve.</summary>
+    private static bool IsLiteral(string host) =>
+        host is "localhost" || System.Net.IPAddress.TryParse(host, out _);
+
     /// <summary>
     /// True for a host that names this machine or its own network rather than the internet: loopback, the RFC
     /// 1918 / carrier-grade NAT / link-local IPv4 ranges, "this network", IPv6 loopback, link-local and
-    /// unique-local, and multicast/broadcast. Only literal addresses (and <c>localhost</c>) are recognised; DNS
-    /// is not consulted, so a public name that resolves to a private address is not caught (see the spec's
-    /// open risks).
+    /// unique-local, and multicast/broadcast. Only literal addresses (and <c>localhost</c>) are recognised here;
+    /// names are resolved first by <see cref="TryFollow(string, out string, out string)"/> when a
+    /// <see cref="Resolver"/> is set.
     /// </summary>
     public static bool IsLocalScope(string host)
     {

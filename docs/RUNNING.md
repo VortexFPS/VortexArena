@@ -310,7 +310,9 @@ config), or pass `--password <text>` for one run. `cl_connect_spectate 1`, or `-
 spectator. A relay-enabled server answers that with a redirect, which the client follows on its own, at most 2
 hops and never back to an address it already tried. A followed redirect always connects as a spectator and
 never offers your saved password. The client will not follow a redirect to a port below 1024, or from a public
-server to a local-network address (loopback, 10/8, 172.16/12, 192.168/16, link-local, CGNAT, IPv6 ULA). Refusals ("Incorrect server password.", "This server
+server to a local-network address (loopback, 10/8, 172.16/12, 192.168/16, link-local, CGNAT, IPv6 ULA). A
+redirect that names a host is looked up first (giving up after 1.5 s): it is refused if the lookup fails or any
+answer is a local-network address, and otherwise the client connects to the address it checked, not the name. Refusals ("Incorrect server password.", "This server
 needs a password…", the allowlist message with your id) appear in the connection-failed dialog.
 
 ```bash

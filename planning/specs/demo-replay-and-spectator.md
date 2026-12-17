@@ -905,8 +905,13 @@ caps the chain at 2 hops. Because the client follows without asking, it also ref
 (below 1024) and local-network literals (loopback, RFC 1918, CGNAT, link-local, IPv6 ULA, multicast) unless the
 server the player chose is itself local; a redirected connect always sends Spectate and no password
 (`RedirectTrail.JoinSettings`), so a hostile redirect target cannot collect a proof of the saved password; and
-the reason is cut to 512 characters. DNS is not consulted: a public name that resolves to a private address is
-not caught. A refusal goes to the normal connection-failed dialog with both the server's reason and the guard's.
+the reason is cut to 512 characters. A target given as a NAME is resolved once, with a 1.5 s timeout
+(`RedirectTrail.Resolver`, `DnsResolver`), before the local-network check: if any answer is local the redirect is
+refused, if the lookup fails or times out it is refused, and otherwise the client connects to the checked
+address (IPv4 preferred), not to the name, so a second lookup cannot rebind it to a private address. A LAN name
+typed by the player counts as a local origin when all its answers are local. The lookup blocks Shell for at most
+the timeout, once per redirect, behind the loading screen. A loop through a name back to an address already
+visited is caught by address too. A refusal goes to the normal connection-failed dialog with both the server's reason and the guard's.
 
 ### 18.3 Uplink protocol (codecs implemented, transport F2)
 

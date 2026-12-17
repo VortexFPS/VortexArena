@@ -341,6 +341,101 @@ public class JoinAccessTests
         Assert.Equal("", RedirectTrail.Normalize("  ", 26000));
     }
 
+    // ---- redirect targets given as names: resolved once, checked, then connected to by address ----
+
+    private static RedirectTrail ResolvingTrail(Dictionary<string, string[]> dns, List<string>? lookups = null) => new()
+    {
+        Resolver = host =>
+        {
+            lookups?.Add(host);
+            return dns.TryGetValue(host, out string[]? ips)
+                ? ips.Select(System.Net.IPAddress.Parse).ToArray()
+                : null;
+        },
+    };
+
+    [Fact]
+    public void RedirectTrail_NameResolvingToAPrivateAddress_IsRefusedFromAPublicServer()
+    {
+        var trail = ResolvingTrail(new() { ["relay.evil.example"] = new[] { "192.168.1.1" } });
+        trail.Start("203.0.113.9:26000");
+        Assert.False(trail.TryFollow("relay.evil.example:26010", out string refusal, out _));
+        Assert.Contains("local-network", refusal);
+    }
+
+    [Fact]
+    public void RedirectTrail_NameWithAnyPrivateAnswer_IsRefused()
+    {
+        var trail = ResolvingTrail(new() { ["relay.mixed.example"] = new[] { "198.51.100.4", "10.0.0.1" } });
+        trail.Start("203.0.113.9");
+        Assert.False(trail.TryFollow("relay.mixed.example:26010", out _, out _));
+    }
+
+    [Fact]
+    public void RedirectTrail_PublicName_ConnectsToTheCheckedAddress()
+    {
+        var lookups = new List<string>();
+        var trail = ResolvingTrail(new() { ["relay.example.org"] = new[] { "2001:db8::7", "198.51.100.4" } }, lookups);
+        trail.Start("203.0.113.9");
+        Assert.True(trail.TryFollow("relay.example.org:26010", out _, out string connectTo));
+        Assert.Equal("198.51.100.4:26010", connectTo); // IPv4 preferred; never the name, so no second lookup
+        Assert.Equal(new[] { "relay.example.org" }, lookups); // resolved once
+
+        var v6 = ResolvingTrail(new() { ["relay6.example.org"] = new[] { "2001:db8::7" } });
+        v6.Start("203.0.113.9");
+        Assert.True(v6.TryFollow("relay6.example.org:26010", out _, out string connectTo6));
+        Assert.Equal("[2001:db8::7]:26010", connectTo6);
+        Assert.Equal("2001:db8::7:26010", RedirectTrail.Normalize(connectTo6, 26000));
+    }
+
+    [Fact]
+    public void RedirectTrail_UnresolvableName_IsRefused_LiteralsNeedNoLookup()
+    {
+        var lookups = new List<string>();
+        var trail = ResolvingTrail(new(), lookups);
+        trail.Start("203.0.113.9");
+        Assert.False(trail.TryFollow("nowhere.example:26010", out string refusal, out _));
+        Assert.Contains("could not look up", refusal);
+
+        Assert.True(trail.TryFollow("198.51.100.4:26010", out _, out string connectTo));
+        Assert.Equal("198.51.100.4:26010", connectTo);
+        Assert.Equal(new[] { "nowhere.example" }, lookups);
+    }
+
+    [Fact]
+    public void RedirectTrail_LoopThroughAName_IsCaughtByAddress()
+    {
+        var trail = ResolvingTrail(new() { ["back.example"] = new[] { "203.0.113.9" } });
+        trail.Start("203.0.113.9:26000");
+        Assert.False(trail.TryFollow("back.example:26000", out string refusal, out _));
+        Assert.Contains("redirect loop", refusal);
+    }
+
+    [Fact]
+    public void RedirectTrail_LanNameOrigin_MayRedirectToALanRelay()
+    {
+        var trail = ResolvingTrail(new()
+        {
+            ["lanbox.lan"] = new[] { "192.168.0.10" },
+            ["lanrelay.lan"] = new[] { "192.168.0.11" },
+        });
+        trail.Start("lanbox.lan");
+        Assert.True(trail.OriginIsLocalScope);
+        Assert.True(trail.TryFollow("lanrelay.lan:26010", out _, out string connectTo));
+        Assert.Equal("192.168.0.11:26010", connectTo);
+    }
+
+    [Fact]
+    public void RedirectTrail_WithoutAResolver_KeepsTheTargetAsGiven()
+    {
+        var trail = new RedirectTrail();
+        trail.Start("203.0.113.9");
+        Assert.True(trail.TryFollow("relay.example.org:26010", out _, out string connectTo));
+        Assert.Equal("relay.example.org:26010", connectTo);
+        Assert.Null(trail.OnRedirect("relay2.example.org:26011", "", out string next));
+        Assert.Equal("relay2.example.org:26011", next);
+    }
+
     // ---- wrong-password throttle: per network, exponential backoff, never a lockout ----
 
     [Theory]

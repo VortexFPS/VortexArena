@@ -155,8 +155,12 @@ public sealed partial class ServerNet
         foreach (WaypointSprite wp in objectives)
             if (WaypointVisible(wp, _demoSpectatorView) && _demoWaypoints.Count < 255)
                 _demoWaypoints.Add(wp);
+        bool anyPinging = false;
+        foreach (WaypointSprite wp in _demoWaypoints)
+            anyPinging |= VortexArena.Common.Gameplay.Waypoints.WaypointSprites.IsPinging(wp);
         _demoLiveWriter.Reset();
-        _demoLiveWriter.WriteFloat(now);
+        // Not `now` unconditionally: a static sprite set must stay byte-identical so the sink dedups it.
+        _demoLiveWriter.WriteFloat(DemoLiveState.WaypointsRecordTime(now, anyPinging));
         _demoLiveWriter.WriteByte((byte)_demoWaypoints.Count);
         foreach (WaypointSprite wp in _demoWaypoints)
             WriteWaypointEntry(_demoLiveWriter, wp, _demoSpectatorView, now);

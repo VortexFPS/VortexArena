@@ -220,7 +220,8 @@ Frame stream: byte type, uint tick, float serverTime, int length, payload — pe
                             keyframe, so "latest at or before T" is the state at T and a seek needs no backward scan.
                             Added within v3 (recorder gaps, 2026-12-17; an older v3 reader drops them as unknown):
                             5 GametypeStatus (the mode HUD block, spectator's view), 6 ItemsTime (the packet),
-                            7 Waypoints (the packet body after control + sequence, spectator rule set), 8 MapVote
+                            7 Waypoints (the packet body after control + sequence, spectator rule set; its sample
+                            time is 0 unless a sprite pings, so a static set dedups), 8 MapVote
                             (the packet, own vote -1), 9 PlayerView — KEYED: ushort recorded netId + the HUD a
                             follower sees (health, armor, weapon, respawn time, pressed keys, `OwnerWeaponRings`,
                             `OwnerInventory`); one block per player, sticky per key, a 2-byte id alone = left

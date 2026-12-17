@@ -201,6 +201,15 @@ public static class DemoLiveState
     /// <summary>Whether a recorded waypoint body lists no sprite (sent reliably once, like live).</summary>
     public static bool WaypointsEmpty(ReadOnlySpan<byte> body) => body.Length < 5 || body[4] == 0;
 
+    /// <summary>
+    /// [T78 recorder gaps] The sample time the recorder writes at the head of a Waypoints body. The client reads that
+    /// time only to stamp a radar ping it has not seen before (<c>ClientNet.HandleWaypoints</c>), so it matters only
+    /// while some sprite pings. The live sender writes the current time every tick; recording it that way would make
+    /// every block differ from the last, defeating the sink's change dedup and writing a state frame per tick for
+    /// sprites that never move (flags at base, Domination points) or for no sprites at all. Zero when nothing pings.
+    /// </summary>
+    public static float WaypointsRecordTime(float now, bool anyPinging) => anyPinging ? now : 0f;
+
     /// <summary>A copy of a recorded MapVote packet with its sample time and deadline rebased, or null when malformed.</summary>
     public static byte[]? RebaseMapVote(ReadOnlySpan<byte> packet, double offset)
     {

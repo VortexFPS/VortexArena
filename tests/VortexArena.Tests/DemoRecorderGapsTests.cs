@@ -300,6 +300,35 @@ public partial class DemoFormatV3Tests
     }
 
     [Fact]
+    public void A_Static_Sprite_Set_Is_Recorded_Once_Per_Keyframe_And_A_Ping_Keeps_Its_Time()
+    {
+        // The recorder's time rule: the sample time rides only while a sprite pings (the client reads it for nothing
+        // else), so sprites that never move dedup in the sink instead of writing a state frame every tick.
+        Assert.Equal(0f, DemoLiveState.WaypointsRecordTime(12.5f, anyPinging: false));
+        Assert.Equal(12.5f, DemoLiveState.WaypointsRecordTime(12.5f, anyPinging: true));
+
+        using MemoryStream ms = Record(100, (t, rec) =>
+        {
+            bool ping = t is >= 50 and < 53;
+            rec.RecordState(DemoStateChannel.Waypoints, WaypointsBody(DemoLiveState.WaypointsRecordTime(TimeOf(t), ping),
+                (7, new Vector3(1, 2, 3), "flag-red", ping)));
+        }, keyframeInterval: 10f);
+        using var reader = new DemoFormat.Reader(ms, leaveOpen: true);
+        long off = reader.FirstFrameOffset;
+        var times = new List<float>();
+        while (reader.ReadFrameAt(ref off, out DemoFrame f))
+        {
+            if (f.Type != DemoFrameType.State)
+                continue;
+            (DemoStateChannel ch, byte[] block) = DemoFormat.DecodeStateFrame(f.Payload);
+            if (ch == DemoStateChannel.Waypoints)
+                times.Add(BitConverter.ToSingle(block, 0));
+        }
+        // The first static block, three pinging ticks (each its own time), and the static block once more.
+        Assert.Equal(new[] { 0f, TimeOf(50), TimeOf(51), TimeOf(52), 0f }, times);
+    }
+
+    [Fact]
     public void Gametype_Status_Player_Ids_Are_Remapped_Into_The_Replay_Space()
     {
         // Clan Arena eliminated list.

@@ -144,7 +144,7 @@ public static class DemoLiveState
                 return GametypeStatusBlock.Deserialize(ref r) is not null && r.Remaining == 0;
             }
             case DemoStateChannel.ItemsTime:
-                return WalkItemsTime(block, Span<byte>.Empty, 0.0);
+                return WalkItemsTime(block, null, 0, 0.0);
             case DemoStateChannel.Waypoints:
                 return WalkWaypoints(block);
             case DemoStateChannel.MapVote:
@@ -177,8 +177,30 @@ public static class DemoLiveState
     /// <summary>A copy of a recorded ItemsTime packet with every time rebased, or null when malformed.</summary>
     public static byte[]? RebaseItemsTime(ReadOnlySpan<byte> packet, double offset)
     {
-        byte[] copy = packet.ToArray();
-        return WalkItemsTime(packet, copy, offset) ? copy : null;
+        var w = new BitWriter(packet.Length);
+        return TryWriteItemsTime(w, packet, offset) ? w.ToArray() : null;
+    }
+
+    /// <summary>[T78 recorder gaps] Append a recorded ItemsTime packet to <paramref name="into"/> with every time rebased
+    /// (the replay host's reused writer: no copy per viewer). False, with <paramref name="into"/> unchanged in length,
+    /// when malformed.</summary>
+    public static bool TryWriteItemsTime(BitWriter into, ReadOnlySpan<byte> packet, double offset)
+    {
+        int start = into.Length;
+        if (!WalkItemsTime(packet, null, 0, 0.0))
+            return false;
+        into.WriteBytes(packet);
+        return WalkItemsTime(packet, into, start, offset);
+    }
+
+    /// <summary>[T78 recorder gaps] The ItemsTime packet that takes the panel down (tier 0, no table: what a live server
+    /// with the mutator off sends). A replay sends it once to a viewer who was shown a recorded table when the playhead
+    /// moves to before the first one, so the viewer does not keep timers from later in the match.</summary>
+    public static void WriteClearedItemsTime(BitWriter into)
+    {
+        into.WriteByte(ControlItemsTime);
+        into.WriteByte(0);
+        into.WriteByte(0);
     }
 
     /// <summary>A Waypoints packet for the recorded body under this host's <paramref name="sequence"/>, its sample time
@@ -188,14 +210,27 @@ public static class DemoLiveState
         if (!WalkWaypoints(body))
             return null;
         var w = new BitWriter(WaypointsHeaderBytes + body.Length);
-        w.WriteByte(ControlWaypoints);
-        w.WriteLong(unchecked((int)sequence));
-        w.WriteBytes(body);
-        byte[] packet = w.ToArray();
-        Span<byte> time = packet.AsSpan(WaypointsHeaderBytes, 4);
-        BinaryPrimitives.WriteSingleLittleEndian(time,
-            (float)(BinaryPrimitives.ReadSingleLittleEndian(time) + offset));
-        return packet;
+        return TryWriteWaypoints(w, body, sequence, offset) ? w.ToArray() : null;
+    }
+
+    /// <summary>
+    /// [T78 recorder gaps] Append the Waypoints packet for a recorded body to <paramref name="into"/>, under this host's
+    /// <paramref name="sequence"/> and with its sample time rebased. The per-viewer, per-broadcast path: it does not walk
+    /// the sprites again, because every block an <see cref="IReplayStateSource"/> hands out was checked whole when the
+    /// playback took it (<c>DemoPlayback.ApplyState</c> → <see cref="IsWellFormed"/>); only the head is checked here.
+    /// </summary>
+    public static bool TryWriteWaypoints(BitWriter into, ReadOnlySpan<byte> body, uint sequence, double offset)
+    {
+        if (body.Length < 5)
+            return false;
+        float time = BinaryPrimitives.ReadSingleLittleEndian(body);
+        if (!float.IsFinite(time))
+            return false;
+        into.WriteByte(ControlWaypoints);
+        into.WriteLong(unchecked((int)sequence));
+        into.WriteFloat((float)(time + offset));
+        into.WriteBytes(body[4..]);
+        return true;
     }
 
     /// <summary>Whether a recorded waypoint body lists no sprite (sent reliably once, like live).</summary>
@@ -215,14 +250,24 @@ public static class DemoLiveState
     {
         if (!WalkMapVote(packet))
             return null;
-        byte[] copy = packet.ToArray();
-        Span<byte> sample = copy.AsSpan(MapVoteTimeOffset, 4);
-        BinaryPrimitives.WriteSingleLittleEndian(sample, (float)(BinaryPrimitives.ReadSingleLittleEndian(sample) + offset));
-        Span<byte> deadline = copy.AsSpan(MapVoteDeadlineOffset, 4);
-        float d = BinaryPrimitives.ReadSingleLittleEndian(deadline);
+        var w = new BitWriter(packet.Length);
+        return TryWriteMapVote(w, packet, offset) ? w.ToArray() : null;
+    }
+
+    /// <summary>[T78 recorder gaps] Append a recorded MapVote packet to <paramref name="into"/> with its sample time and
+    /// deadline rebased. Fixed offsets, no walk: the block was checked whole when the playback took it.</summary>
+    public static bool TryWriteMapVote(BitWriter into, ReadOnlySpan<byte> packet, double offset)
+    {
+        if (packet.Length < MapVoteOwnVoteOffset + 2 || packet[0] != ControlMapVote)
+            return false;
+        int start = into.Length;
+        into.WriteBytes(packet);
+        float sample = BinaryPrimitives.ReadSingleLittleEndian(packet[MapVoteTimeOffset..]);
+        into.PatchFloatAt(start + MapVoteTimeOffset, (float)(sample + offset));
+        float d = BinaryPrimitives.ReadSingleLittleEndian(packet[MapVoteDeadlineOffset..]);
         if (d > 0f)
-            BinaryPrimitives.WriteSingleLittleEndian(deadline, (float)(d + offset));
-        return copy;
+            into.PatchFloatAt(start + MapVoteDeadlineOffset, (float)(d + offset));
+        return true;
     }
 
     /// <summary>A MapVote packet that hides the ballot: what a replay sends a viewer who saw one when the playhead moves
@@ -230,6 +275,13 @@ public static class DemoLiveState
     public static byte[] HiddenMapVote()
     {
         var w = new BitWriter(24);
+        WriteHiddenMapVote(w);
+        return w.ToArray();
+    }
+
+    /// <summary>Append <see cref="HiddenMapVote"/>'s bytes to <paramref name="w"/>.</summary>
+    public static void WriteHiddenMapVote(BitWriter w)
+    {
         w.WriteByte(ControlMapVote);
         w.WriteBool(false);   // showing
         w.WriteBool(false);   // finished
@@ -241,7 +293,6 @@ public static class DemoLiveState
         w.WriteShort(-1);     // own vote
         w.WriteBool(false);   // abstain
         w.WriteByte(0);       // candidates
-        return w.ToArray();
     }
 
     /// <summary>Whether a recorded MapVote packet hides the ballot (its "showing" flag is off).</summary>
@@ -309,9 +360,9 @@ public static class DemoLiveState
     //  Structure walks
     // =====================================================================================
 
-    /// <summary>Walk an ItemsTime packet; when <paramref name="rebaseInto"/> (a same-length copy) is given, write every
-    /// time into it rebased by <paramref name="offset"/>.</summary>
-    private static bool WalkItemsTime(ReadOnlySpan<byte> packet, Span<byte> rebaseInto, double offset)
+    /// <summary>Walk an ItemsTime packet; when <paramref name="rebaseInto"/> (holding a copy of the packet from byte
+    /// <paramref name="at0"/>) is given, patch every time in it rebased by <paramref name="offset"/>.</summary>
+    private static bool WalkItemsTime(ReadOnlySpan<byte> packet, BitWriter? rebaseInto, int at0, double offset)
     {
         var r = new BitReader(packet);
         if (packet.Length < 3 || r.ReadByte() != ControlItemsTime || r.ReadByte() > 2)
@@ -324,8 +375,7 @@ public static class DemoLiveState
             float t = r.ReadFloat();
             if (r.BadRead || !float.IsFinite(t))
                 return false;
-            if (!rebaseInto.IsEmpty)
-                BinaryPrimitives.WriteSingleLittleEndian(rebaseInto.Slice(at, 4), RebaseSigned(t, offset));
+            rebaseInto?.PatchFloatAt(at0 + at, RebaseSigned(t, offset));
         }
         return !r.BadRead && r.Remaining == 0;
     }

@@ -102,18 +102,48 @@ public sealed class ReplayFollowTracker
     /// </summary>
     public void OnButtons(int peerId, bool attack, bool attack2, IReadOnlyList<int> candidates)
     {
-        Viewer v = Get(peerId);
+        if (OnButtons(peerId, attack, attack2))
+            Cycle(peerId, candidates);
+    }
+
+    /// <summary>
+    /// The per-frame half of <see cref="OnButtons(int, bool, bool, IReadOnlyList{int})"/>, which needs no candidate
+    /// list: records the buttons, applies a +attack2 press (free flight), and returns true on a +attack press, when the
+    /// caller collects the candidates and calls <see cref="Cycle"/>. The replay host collects them only then, not for
+    /// every viewer on every frame.
+    /// </summary>
+    public bool OnButtons(int peerId, bool attack, bool attack2)
+    {
+        if (!_viewers.TryGetValue(peerId, out Viewer? v))
+        {
+            if (!attack && !attack2)
+                return false; // nothing pressed by a viewer never seen: no entry needed yet
+            v = Get(peerId);
+        }
         bool attackPressed = attack && !v.Attack;
         bool attack2Pressed = attack2 && !v.Attack2;
         v.Attack = attack;
         v.Attack2 = attack2;
         if (v.Owned)
-            return;
+            return false;
         if (attack2Pressed)
+        {
             v.Followed = 0;
-        else if (attackPressed)
-            v.Followed = Next(candidates, v.Followed);
+            return false;
+        }
+        return attackPressed;
     }
+
+    /// <summary>Move the viewer's follow to the next of the ascending <paramref name="candidates"/> (wrapping; the first
+    /// when following nobody; 0 when there is nobody).</summary>
+    public void Cycle(int peerId, IReadOnlyList<int> candidates)
+    {
+        Viewer v = Get(peerId);
+        v.Followed = Next(candidates, v.Followed);
+    }
+
+    /// <summary>Whether the viewer's own camera owns its follow (<see cref="ReplayFollowWire.FlagOwned"/>).</summary>
+    public bool IsOwned(int peerId) => _viewers.TryGetValue(peerId, out Viewer? v) && v.Owned;
 
     /// <summary>The id the viewer follows if that player is present now (<paramref name="present"/>), else 0. The choice
     /// itself is kept, so the follow resumes when the player comes back.</summary>

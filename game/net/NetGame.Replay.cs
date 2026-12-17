@@ -383,6 +383,7 @@ public sealed partial class NetGame : Node3D
         RegisterReplayTimeCommands(cmd);
         RegisterDemoBookmarkCommands(cmd);
         RegisterCaptureCommands(cmd); // [T65] capture clip/here/bookmark/demo/run (NetGame.Capture.cs)
+        RegisterCampathCommands(cmd); // [T75] campath_* camera-path scripting (NetGame.Campath.cs)
     }
 
     /// <summary>

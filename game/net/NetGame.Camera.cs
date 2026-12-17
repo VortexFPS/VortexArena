@@ -127,6 +127,7 @@ public sealed partial class NetGame : Node3D
 
         _cameraHost = host;
         AddChild(host);
+        SetupCampath(host); // [T75] the "campath" scripted director + its per-frame driver (NetGame.Campath.cs)
     }
 
     /// <summary>

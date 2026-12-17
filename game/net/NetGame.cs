@@ -4570,6 +4570,7 @@ public sealed partial class NetGame : Node3D
         _replayTriggerDriver?.Dispose(); _replayTriggerDriver = null;
         _demoPlayback?.Dispose();
         _demoPlayback = null;
+        DisposeCampath(); // [T75] the camera-path sampler's private reader of the same demo
 
         if (_client is not null)
         {

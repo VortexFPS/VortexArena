@@ -1,5 +1,8 @@
 # Demo, relay and camera features — plan (2026-12-16)
 
+> **In-game verification:** the consolidated manual checklist for this round (what to run, what to expect,
+> PRIORITY items first) is [`demo-features-verification-2026-12-17.md`](demo-features-verification-2026-12-17.md).
+
 Branch: `feature-demo-merge` (local; main is merged in regularly). Work happens in one git worktree per
 feature, branched from this branch, and merges back here. This doc is the shared brief for every worktree:
 read it first, then the specs it cites. Sections 1–4 come from a read-only mapping pass over the docs and code

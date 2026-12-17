@@ -77,7 +77,7 @@ Two moving noise fields wind through the vertical vessels. The stepped metal sle
 
 * **Stormkeep.** The geometry audit passed, but the left wall at spawn was black. The face diagnostic showed an original brush model, which is outside the static decoration solver. In a 290 × 112 sample at pixel (40, 102) on a 960 × 540 image, mean RGB fell to 1.11% with screen-space ambient occlusion and returned to 12.01% without it. Disabling reflections made no further difference. None of six kernel, power and intensity combinations fixed the issue. The visibility atlas, contact volume and debris footprints handle static contacts. The added short-range pass limits its contribution to preserve the original light. The baked sky contribution also reduces the separate environment fill on the themed surfaces. The original brush model retains its fill.
 * **Automated check.** Run the scene with `stormkeep installation 0 survey check-models "lighting=enhanced 24 8 6 2 1"`. At spawn, the compiled red submodel mask and original frame identify samples with enough original light. The test fails if over 60% fall below 2.5% brightness, provided there are at least 500 eligible samples. The corrected frame lost 0 of 13,097 samples. The check measures a specific failure. It cannot assess whether a composition or colour scheme works.
-* **Local atmosphere.** At most one window and one machine use bounded scattering volumes. Nine rays test each site and shorten the volume near solid obstructions. The shader takes sixteen samples between the visible bounds and the depth buffer. The stained glass filters the beam. Rising, advected noise moves the valve plume. The shader fades when the player gets close. The greenhouse test was initially too yellow, so its density was more than halved. Global volumetric fog stays optional.
+* **Local atmosphere.** One window and one machine can cast light through dust. The machine can also release a separate plume of vapour. A central ray and eight outer rays test each volume and shorten it near solid obstructions. The shader takes sixteen samples between the visible bounds and the depth buffer. The stained glass filters the beam. Rising, advected noise moves the valve plume. The shader fades when the player gets close. The greenhouse test was initially too yellow, so its density was more than halved. Global volumetric fog stays optional.
 * **Runtime content.** Both the loose sources and the theme catalogue use the content root mounted by the game. An explicit `--data` path must work even when the executable is in another directory. Missing source files fall back to generated surfaces with a warning.
 
 * **Lighting under small pieces.** A short-range contact pass in Forward+ reads the opaque depth buffer and reconstructs the surface normal from the nearest adjacent depth on each axis. This avoids haloing along the edges of the fine geometry and ignores painted bumps. Twenty-four taps run in a fixed spiral, limited to 48 map units and 86 screen pixels. The maximum attenuation is 55% in linear light. The pass fades near the camera and vanishes at distance. It uses one transparent draw before glass and steam, with no camera script or history buffer. It stays out of the low-quality, compatibility, custom-light, diagnostic and split views.
@@ -86,6 +86,28 @@ Two moving noise fields wind through the vertical vessels. The stepped metal sle
 * **Ramp landings.** Sun Temple and Deco Tower register both ends of a large planar ramp from the actual slope and span. The shoulder lines turn onto the flat surface at that height and meet at a stepped brass cap. Each floor batch keeps up to eight nearby ends, prioritising the widest. Slivers, missing corners and thin curbs cannot start a new stripe. Use the `threshold` review view to look downhill into the joint on Fuse.
 
 
+
+### Where the beam ends
+
+Three variations were rendered from the same Final Rage camera before choosing the layout.
+
+| Study | What the player saw | Decision |
+|---|---|---|
+| Tall arch | The wide high curve was offset from the small passage. An isolated corner brace stopped halfway along a blank wall. | Keep the segmented arch only at the passage. |
+| Paired posts | A level beam made the entrance clear. Paired posts against plaster still looked like a second way through. | Keep the beam and let the adjacent mural supply one support. |
+| Independent hanging | The fabric hung convincingly from its own brackets. A second large medallion competed with the crane. | Keep the fabric and give the crane the uninterrupted wall. |
+
+The solver measures the solid interval between the mural and the outside jamb. It checks the available height above the actual opening and looks for a matching skirting below the jamb. A narrow gallery cheek can carry one post. A lower passage without backing receives no frame. The two sockets supporting the cloth are part of its mesh. Cathedral uses short brackets and centres a small quatrefoil on the door. The beam midpoint would put that detail off centre. The real-map test checks the support heights, opening, hanging, corner and the skirting on the two levels.
+
+An 18-unit moulding could consume over half of a 32-unit step if the neighbouring room floor was lower. The solver probes below a short, backed run and scales a connected return together. On the measured steps the fascia is five units high, the relief is two units deep and the top inlay starts 0.02 units above the walking surface. Full-size returns still meet the wide landings. Explicit overrides and fitted round corners keep their profiles.
+
+### What follows the surface
+
+* Industrial light passes through a world-aligned grille at the original sky apertures. Projecting the same station along the sun direction prevents double shadows across adjacent sky faces. A caged task light shares one small filtered aperture between its surface projection and the air in its cone. A central ray and eight surrounding probes limit the scattering volume. Brassworks, Installation, Sun Temple and Deco Tower use this aperture. It uses the existing shadow slot.
+* Hive grows tapered fluted sleeves and secondary strands around a closed pipe ring. Pods sit inside curved claws. Differentiating sac, supporting skin and mineral shell in the shader preserves their silhouettes when the core is bright.
+* A closed cylinder and a quarter patch have different relationships between width and radius. The skin carries a radius for each vessel. The shader refracts the viewing ray into the cylinder, estimates its exit and samples a moving current at three depths. The contrast changes with distance inside the liquid. This approximates a filled vessel over solid collision geometry. A player cannot see an enemy through it.
+* Sun Temple's recessed bronze seam runs down the ramp and onto the floor. A darker lower course uses the same measured elevation across room boundaries. The pressed industrial tread separates the polished shoulders from the worn grooves.
+
 ### Research applied
 
 [Mikkelsen, Practical Real-Time Hex-Tiling](https://jcgt.org/published/0011/03/05/) describes stochastic tiling for detail textures. The renderer keeps a shared phase for colour and relief, with a separate world-scale wear pass. [Adobe's Metal Edge Wear generator](https://experienceleague.adobe.com/en/docs/substance-3d-designer/using/substance-graphs/nodes-reference-for-substance-graphs/node-library/mesh-based-generators/mask-generators/metal-edge-wear) combines convex wear and occlusion. Here the fitted trim cross-section, mounting depth and exposure provide cues for polished metal and recessed dirt. [Epic's procedural generation node reference](https://dev.epicgames.com/documentation/en-us/unreal-engine/procedural-content-generation-framework-node-reference-in-unreal-engine) separates spline and surface sampling from filtering and point selection. In an arena the final filters also need support, item clearance and player movement checks.
@@ -93,6 +115,8 @@ Two moving noise fields wind through the vertical vessels. The stepped metal sle
 [Epic’s light functions](https://dev.epicgames.com/documentation/en-us/unreal-engine/using-light-functions-in-unreal-engine) demonstrate filtering a light over receivers. The [Godot projector](https://docs.godotengine.org/en/4.6/classes/class_light3d.html#class-light3d-property-light-projector) uses the spot shadow map to clip the painted glass pattern. [Epic’s reflection capture guide](https://dev.epicgames.com/documentation/en-us/unreal-engine/reflections-captures-in-unreal-engine) explains small local captures and roughness filtering. A trial with real-time reflection probes left resources alive on renderer shutdown. The bounded CPU traces use the static lighting geometry and avoid the probe lifecycle. [Filament’s material guide](https://google.github.io/filament/main/materials.html#materialdefinitions/anti-aliasing:specularantialiasing) informed the filtering of normal changes under hard highlights.
 
 [McGuire, Mara and Luebke's Scalable Ambient Obscurance](https://casual-effects.com/research/McGuire2012SAO/index.html) motivates the fixed depth-sampling budget and reconstruction of normals. [Godot's full-screen shader instructions](https://docs.godotengine.org/en/4.5/tutorials/shaders/advanced_postprocessing.html) explain the reversed depth convention. The local pass uses the projection supplied by each viewport and has no dependency on a fixed resolution.
+
+[Joost van Dongen’s Interior Mapping](https://www.proun-game.com/Oogst3D/CODING/InteriorMapping/InteriorMapping.pdf) describes the relationship between a view ray and an apparent room behind a facade. The window layers here are deliberately shallow, and the tank calculation uses a cylindrical exit surface. [Danny Chan’s Material Advances in Call of Duty WWII](https://www.activision.com/cdn/research/siggraph_2018_opt.pdf) discusses how gloss and normal filtering affect moving highlights. Inspect the tread and the narrow bright inlay while panning, especially where the ramp turns away from the eye.
 
 ### Repeat the two comparisons
 
@@ -109,14 +133,14 @@ For a close review, add `platform` on Final Rage to inspect the curve, floor lig
 
 The current `./vx decorate --audit-maps --solve --json` rotation checked one theme on each of 30 maps, using 20 themes overall. It returned zero errors and zero map issues after the fairness pass. A report of zero issues covers the geometry and clearance checks described in [the baseline](DECORATION-QUALITY.md). It cannot rule out bad sightlines, visual repetition or gaps at untested viewpoints.
 
-| Measure across 30 maps | Prototype | Sparse pass | First art pass | Depth pass |
-|---|---:|---:|---:|---:|
-| Decoration pieces | 64,320 | 50,398 | 65,091 | 65,983 |
-| Generated kit triangles | 13,024,373 | 6,703,091 | 6,803,902 | 8,114,862 |
-| Surface runs | 114,811 | 115,866 | 115,866 | 115,866 |
-| Surface batches | 4,999 | 5,043 | 6,186 | 5,043 |
+| Measure across 30 maps | Prototype | Sparse pass | First art pass | Depth pass | Fitted supports |
+|---|---:|---:|---:|---:|---:|
+| Decoration pieces | 64,320 | 50,398 | 65,091 | 65,983 | 65,167 |
+| Generated kit triangles | 13,024,373 | 6,703,091 | 6,803,902 | 8,114,862 | 8,265,362 |
+| Surface runs | 114,811 | 115,866 | 115,866 | 115,866 | 115,866 |
+| Surface batches | 4,999 | 5,043 | 6,186 | 5,043 | 5,043 |
 
-Fitted machinery, branching plants and deeper architectural profiles raised kit geometry 19.3% over the first art pass. The total is 37.7% below the prototype. Moving the type of fitting and pipe axis into vertex data reclaimed 1,143 surface batches (18.5%). Batches describe grouping of the surface skins, not total draw calls. Kit counts exclude original map geometry, the separate surface skins, shadow filters and contact tiles. The largest sampled kit was Fuse with Jungle Ruin at 893,529 triangles. Afterslime with Canopy Lab reached 870,597. These are whole-map counts for the measured seeds.
+The fitted pass has 36.5% fewer kit triangles than the prototype. Relative to the depth pass it uses 816 fewer pieces and 150,500 more triangles across the rotation. The largest kit is Afterslime with Canopy Lab at 1,035,337 triangles. Fuse with Jungle Ruin has 897,766. These counts cover all generated kit geometry for the measured seeds. They exclude the original map, surface skins, shadow filters and contact tiles. Batches describe grouping of the skins. A frame can use many more draw calls.
 
 The most revealing visual checks were the seam in the middle of the curved plaster face, the bottom of the ramp from below, and the floor contacts viewed close up. The first pass clipped the crease of each fallen leaf against the raised skin. It also classified some hardware pixels as foliage because the interpolated material tag differed slightly from 0.5. The current upload and shader use the visible skin height and disjoint tag ranges. The detail camera also tests both sides of the shot against curved pipe patches.
 
@@ -126,18 +150,18 @@ The debug review scene ran on an NVIDIA GeForce RTX 3080 at 1600 × 900 with God
 
 | Map | Style | Median GPU (ms) | 95th percentile GPU (ms) | Mean interval (ms) |
 |---|---|---:|---:|---:|
-| Final Rage | Dojo | 5.504 | 5.875 | 10.517 |
-| Final Rage | Canopy Lab | 6.345 | 6.489 | 11.287 |
-| Final Rage | Cathedral | 5.664 | 5.832 | 10.624 |
-| Fuse | Brassworks | 5.418 | 6.086 | 17.776 |
-| Fuse | Hive | 4.494 | 4.666 | 11.523 |
-| Fuse | Installation | 5.228 | 5.404 | 12.089 |
-| Fuse | Sun Temple | 5.137 | 5.302 | 12.888 |
-| Fuse | Stone Keep | 5.069 | 5.244 | 12.149 |
+| Final Rage | Dojo | 5.793 | 6.211 | 10.939 |
+| Final Rage | Canopy Lab | 6.970 | 7.338 | 15.907 |
+| Final Rage | Cathedral | 5.934 | 6.336 | 10.989 |
+| Fuse | Brassworks | 5.903 | 6.073 | 14.082 |
+| Fuse | Hive | 4.877 | 5.090 | 12.092 |
+| Fuse | Installation | 5.762 | 5.972 | 13.495 |
+| Fuse | Sun Temple | 5.627 | 5.830 | 13.589 |
+| Fuse | Stone Keep | 5.546 | 5.799 | 14.657 |
 
 The full 30-map audit measures generated geometry. The timing sample measures only two views and short moves around them. These results cannot establish a maximum across maps or graphics hardware. Likewise, the concepts are painted stills. Check the window edges during a strafe, the size of bright patches on the ramp, the curve at the edge of the landing and both sides of the passage. A route obscured by overgrowth or a glint that flickers in motion is a defect even if one frame looks persuasive.
 
-### Six-bot matches
+### Earlier six-bot matches before profiling
 
 Linux release exports hosted six deathmatch bots with a spectator camera on the same GPU and requested 1600 × 900. The client read content through an explicit `--data` path outside the build. The themed runs hit the baked decoration cache and reported six active local lights, two local shadow maps and a shadowed sun. The controls use the same imported map geometry and light settings without the decoration recipe. Those controls fell back to the native bake. Each measurement used `--render-thread safe --bench-after 30 --quit-after-seconds 45`. Map loads are measured separately from frame intervals.
 
@@ -155,6 +179,43 @@ The first Canopy Lab and Brassworks comparisons used previously loaded maps. Sto
 
 In a separate Stone Keep match I enabled the frame profiler and render timings, which can change performance. The CSV records 1,687 samples with a positive viewport time from 30 seconds into the session. The median graphics processor time was 5.59 ms and its 95th percentile was 7.99 ms. Of 81 total frame intervals of 33 ms or more, 79 had the player and bot movement scope (`sim.move`) as the largest measured task. That scope includes callbacks, physics and trigger checks. On those 81 frames the median graphics time was 8.05 ms. Only one recorded a pipeline compilation. This identifies an area to instrument and does not isolate the cause of every slow frame. The profiling run used a longer session and a different timing window from the table.
 
-These runs include player simulation, particles and changing viewpoints. Bots follow different paths and fire different weapons, so the differences do not isolate a shader cost. The long tail matters. On earlier first-use runs starting the counter after 20 seconds, the worst themed frame took 1,432 ms on Final Rage and 908 ms on Fuse. The corresponding control peaks were 504 and 66 ms. Loading, shader compilation and asset streaming need separate instrumentation before assigning a cause.
+These runs include player simulation, particles and changing viewpoints. Bots follow different paths and fire different weapons, so the differences do not isolate a shader cost. The long tail matters. On earlier first-use runs starting the counter after 20 seconds, the worst themed frame took 1,432 ms on Final Rage and 908 ms on Fuse. The corresponding control peaks were 504 and 66 ms. The follow-up runs below separated loading, shader compilation and asset streaming from time spent in combat.
 
-The default separate rendering thread needs independent verification. Both Fuse imports and a stock Fuse session finished the benchmark, logged a render-device finalisation error and then exited with code 139 on this host. The stock run also logged two errors in the collision query used by particle marks. Exclude those three failed runs from timing comparisons. The controls reproduced the shutdown fault, and its origin remains undetermined. The project-wide rendering setting is unchanged.
+### Follow-up checks on the release client
+
+The Linux client used Godot 4.6.3, Vulkan Forward+, an RTX 3080, a 1600 × 900 window and six deathmatch bots. A spectator camera followed a bot. The server ran on its own thread. Frame profiling, vertical synchronisation and portal rendering were off. All six processes returned zero. The two controls used undecorated imports with the same Enhanced lighting setting. The first run for each case had a new profile. A repeat reused the corresponding profile. The maps report a baked decoration cache hit when a theme is active.
+
+The table uses the same 28-second cutoff for each sample. The last column covers the longer interval beginning immediately after the client reached the spawned state, including first effects and asset streaming. It is possible for the worst early frame to be absent from the fixed interval. Bots choose different fights, so the times include differences in movement and visibility.
+
+| Scene | Ready (s) | Frames | Median (ms) | 95th (ms) | 99th (ms) | Worst (ms) | Worst from spawn (ms) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Fuse control | 13.587 | 2156 | 10.115 | 14.020 | 15.194 | 19.178 | 35.328 |
+| Fuse Brassworks | 20.219 | 2027 | 13.974 | 18.013 | 19.518 | 22.477 | 60.590 |
+| Fuse Brassworks repeat | 11.877 | 1668 | 15.781 | 18.374 | 19.740 | 24.200 | 53.419 |
+| Final Rage control | 22.525 | 3253 | 8.829 | 13.228 | 14.792 | 22.363 | 24.142 |
+| Final Rage Canopy Lab | 23.919 | 2380 | 13.534 | 16.379 | 20.187 | 45.097 | 45.097 |
+| Final Rage Canopy Lab repeat | 11.792 | 1922 | 13.323 | 15.570 | 16.883 | 23.372 | 27.577 |
+
+The decoration has a measurable cost. The fixed interval alone misses early spikes and these measurements cannot establish a locked 60 or 144 frames per second. The original brush, patch, material and entity records matched the control exports line for line after excluding source metadata and the decoration section. Fuse had 2,666 brushes, 494 patches and 73 entities. Final Rage had 16,985 brushes, 134 patches and 226 entities.
+
+### Why the earlier runs failed
+
+**Linux shutdown.** The stock map and both themed configurations could produce a benchmark file and still exit 139. A device ownership error also appeared in a minimal scene. The separate rendering thread exits before device finalisation on this runtime. [Godot’s device ownership fix](https://github.com/godotengine/godot/pull/126350) and the [candidate backport](../planning/engine-next/README.md) explain the native path. Linux defaults to safe rendering with the existing runtime. The threaded game server remains independent. The candidate is outside the pinned engine and has only been checked for patch compatibility.
+
+**Collision queries.** A simulation fallback could traverse the same mutable collision scratch lists as prediction. The controller now reads the current immutable blocks through a thread-private query view. On stock Fuse, a concurrent probe previously returned 2,679 wrong answers in 6,064 rays before throwing an index error. The repaired path returned the reference answer on 50,000 rays and 50,000 swept boxes during 37,664 simultaneous simulation sweeps. The normal particle snapshot remains in place.
+
+**Movement.** The dodge visibility test had put the target position in the box minimum and used an end point at the world origin. The corrected segment goes from the bot to the target. Compare the [original movement logic](https://xonotic.org/doxygen/qcsrc/havocbot_8qc_source.html#l01193). Alternating old and corrected queries in the same fights gave the same player-hit decision in 1,980 control pairs and 1,922 Stone Keep pairs. The 99th percentile fell from 17,485 to 67 microseconds in the control and from 3,614 to 62 in Stone Keep. Stone Keep's median rose from 4.5 to 6.3 microseconds. These are timings of the individual query.
+
+For a movement comparison, set `VA_ROUTE=script`, `VA_BOTS=6`, `VA_TICKS=1280`, `VA_SEED=24301` and point `VA_VMAP` at each Fuse import in turn. Run `dotnet test tests/VortexArena.Tests --filter BotTickPerfBench -l "console;verbosity=detailed"`. Both runs produced path hash `d0a9ef0584386464` and zero ticks over 15.625 ms. Set `VA_EXPECT_PATH` to the first result for the second run. This checks equivalent movement. The separate combat probe exercises dodge decisions. The frame CSV has inclusive timing for navigation, aim, input, physics, linking and touches. Child timings overlap their parents.
+
+**Loading.** Two earlier fresh-profile runs started sampling 16 seconds after launch. They included model loading. Fuse took 20.02 s to reach ready, including 5.48 s of decoration upload and 732 ms for the Ignis model. Final Rage took 20.55 s, including 3.79 s of upload and 738 ms for Ignis. Their fixed-window peaks were 746 and 754 ms. The second measurement from spawn peaked at 34 and 54 ms respectively. Pipeline compilation, presentation and garbage collection also occurred in play. This separates startup from play without dropping the older benchmark output or claiming to eliminate loading time.
+
+**Automated review.** The isolated debug scene drains callbacks and releases shared textures and shaders at shutdown. In the measured review exports the final draw completed with zero child nodes. This only clears shared libraries when the isolated process exits. Two simultaneous game worlds can share the libraries during a map handoff.
+
+### Regression checks
+
+The combined decoration, lighting, collision, bot and profiling selection passed 321 tests. With `VX_LIGHTING_PACKS=1`, four additional runs exercised saving, loading and resolving Enhanced lighting in gameplay on Fuse, Final Rage, Runningman and Catharsis. The performance smoke test also passed. These runs cover a subset of the repository tests.
+
+A separate stock Fuse match completed on Vulkan with server threading disabled. A software OpenGL match with the server on its own thread timed out at 1600 × 900. At 544 × 306 it reached combat, recorded 22 playable frames and exited normally. The software renderer is useful for checking compatibility. Its frame times are unsuitable for comparison with hardware Vulkan.
+
+The six doorway studies and two main comparisons use direct renders from the Godot review scene. It has no weapon or interface. The release matches above exercise the game separately. Across 15 isolated review runs including OpenGL on Fuse and the largest audit case on Afterslime, the final draw drained with zero remaining child nodes. Cleanup took 46–114 ms.

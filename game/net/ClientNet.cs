@@ -837,6 +837,7 @@ public sealed partial class ClientNet : IDisposable
                     ReplayDiscontinuityReceived?.Invoke(marker);
                 break;
             case NetControl.ServerPrint: HandleServerPrint(ref r); break;
+            case NetControl.ReplayChat: HandleReplayChat(ref r, ageSeconds: 0f, rebuild: false); break;
             case NetControl.MapTransition:
                 if (Accepted && r.Remaining == 0 && MapTransitionReceivedAt == 0)
                     MapTransitionReceivedAt = Math.Max(1UL, Time.GetTicksMsec());
@@ -1342,6 +1343,19 @@ public sealed partial class ClientNet : IDisposable
         if (r.BadRead)
             return;
         PrintReceived?.Invoke(text);
+    }
+
+    /// <summary>[T78] A recorded chat line from a replay host: forward playback (<c>rebuild</c> false, age 0) or a
+    /// seek's rebuild window (backdated by its age). Kept apart from <see cref="PrintReceived"/> so the chat panel can
+    /// clear and rebuild recorded lines on a seek without touching the replay session's own prints.</summary>
+    public event Action<string, float, bool>? ReplayChatReceived;
+
+    private void HandleReplayChat(ref BitReader r, float ageSeconds, bool rebuild)
+    {
+        string text = r.ReadString();
+        if (r.BadRead || string.IsNullOrEmpty(text))
+            return;
+        ReplayChatReceived?.Invoke(text, ageSeconds, rebuild);
     }
 
     /// <summary>
@@ -2061,14 +2075,31 @@ public sealed partial class ClientNet : IDisposable
     }
 
     /// <summary>
-    /// [T76] Dispatch one packet from a replay-discontinuity marker's rebuild window. Only notification bundles are
-    /// accepted (the replay host never puts anything else there; anything else from a misbehaving server is dropped
-    /// rather than dispatched, so a marker cannot smuggle a handshake or a snapshot). The notifications it raises
-    /// carry <see cref="NotificationEvent.RebuildAge"/> = <paramref name="ageSeconds"/>.
+    /// [T76] Dispatch one packet from a replay-discontinuity marker's rebuild window. Only three kinds are accepted
+    /// (anything else from a misbehaving server is dropped rather than dispatched, so a marker cannot smuggle a
+    /// handshake or a snapshot): notification bundles, whose notifications carry
+    /// <see cref="NotificationEvent.RebuildAge"/> = <paramref name="ageSeconds"/>; [T78] recorded chat lines, raised
+    /// on <see cref="ReplayChatReceived"/> backdated by the age; and [T78] the loop-sound bundle (spec §7), of which
+    /// only LOOP records are dispatched — a rebuild restarts what was looping at the new instant and must never
+    /// re-fire a one-shot.
     /// </summary>
     public void ApplyReplayRebuildPacket(byte[] packet, float ageSeconds)
     {
-        if (packet.Length == 0 || packet[0] != (byte)NetControl.ReliableBundle || !float.IsFinite(ageSeconds))
+        if (packet.Length == 0 || !float.IsFinite(ageSeconds))
+            return;
+        if (packet[0] == (byte)NetControl.ReplayChat)
+        {
+            var cr = new BitReader(packet);
+            cr.ReadByte();
+            HandleReplayChat(ref cr, Math.Max(0f, ageSeconds), rebuild: true);
+            return;
+        }
+        if (packet[0] == (byte)NetControl.SoundBundle)
+        {
+            ApplyRebuildLoops(packet);
+            return;
+        }
+        if (packet[0] != (byte)NetControl.ReliableBundle)
             return;
         var r = new BitReader(packet);
         r.ReadByte();
@@ -2080,6 +2111,23 @@ public sealed partial class ClientNet : IDisposable
         finally
         {
             _rebuildAge = -1f;
+        }
+    }
+
+    private void ApplyRebuildLoops(byte[] packet)
+    {
+        var r = new BitReader(packet);
+        r.ReadByte();
+        int count = r.ReadUShort();
+        for (int i = 0; i < count; i++)
+        {
+            VortexArena.Net.SoundWire rec = VortexArena.Net.SoundWire.Read(ref r);
+            if (r.BadRead)
+                return;
+            if (!rec.Loop || rec.Stop)
+                continue;
+            SoundReceived?.Invoke(new SoundEvent(rec.Sample, rec.Origin, rec.Volume, rec.Attenuation,
+                rec.Channel, rec.SourceNetId, loop: true, stop: false, rec.Pitch));
         }
     }
 

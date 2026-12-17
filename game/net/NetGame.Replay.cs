@@ -178,12 +178,13 @@ public sealed partial class NetGame : Node3D
             _g._notifications?.ClearTransients();
             if (_g._damageText is { } dt && GodotObject.IsInstanceValid(dt))
                 dt.Clear();
-            // The other HUD feeds with a per-instant lifetime: chat lines (con_chattime), the pickup slot, the
-            // crosshair hit/pickup pulses and the damage red-flash. Chat is cleared but not rebuilt: it travels on
-            // the print stream, which the rebuild window (ReliableBundle notifications only) does not collect.
+            // The other HUD feeds with a per-instant lifetime: the recorded chat lines (con_chattime), the pickup
+            // slot, the crosshair hit/pickup pulses and the damage red-flash. [T78] Only RECORDED chat is cleared —
+            // the rebuild window brings back the lines of the last seconds before the new playhead — and the replay
+            // session's own prints (someone typing in the replay, join notices) stay.
             if (_g._fullHud is { } hud && GodotObject.IsInstanceValid(hud))
             {
-                hud.GetPanel<ChatPanel>()?.ClearAll();
+                hud.GetPanel<ChatPanel>()?.ClearRecorded();
                 hud.GetPanel<PickupPanel>()?.Clear();
                 hud.Crosshair?.ClearTransients();
             }
@@ -206,12 +207,32 @@ public sealed partial class NetGame : Node3D
 
         public void RebuildFinished(in ReplayDiscontinuity discontinuity)
         {
-            // TODO(T78): restart the looping sounds active at discontinuity.ToSeconds. ClearTransients stopped every
-            // loop; forward play restarts them from the recorded keepalives within a tick, but a paused frame after
-            // a seek stays silent until then. Format v3's loop-sound index gives the active set at any instant
-            // (spec §7: active iff last start ≤ T with no stop in (start, T]); it should ride this marker as
-            // rebuild records and be re-applied here through ClientWorld.OnLoopingSound.
+            // [T78] Nothing left to do here: the looping sounds active at the new playhead arrived as the marker's
+            // last rebuild record (a SoundBundle of loop records from the v3 loop-sound index, or the keepalive-window
+            // fold for a v2 demo — DemoPlayback.CollectLoopRebuild) and ClientNet.ApplyReplayRebuildPacket restarted
+            // them through the ordinary loop path, so a paused frame after a seek is no longer silent. Each loop's
+            // keepalive clock starts there; forward play's recorded keepalives take over within a tick.
         }
+    }
+
+    /// <summary>[T78] A recorded chat line from the replay (forward play, or a seek's rebuild backdated by its age):
+    /// into the chat panel tagged as recorded so the next seek can clear exactly these lines, and, on forward play
+    /// only, into the console like any print (a rebuild must not print the same lines again).</summary>
+    private void OnReplayChat(string line, float ageSeconds, bool rebuild)
+    {
+        if (string.IsNullOrWhiteSpace(line))
+            return;
+        _fullHud?.GetPanel<ChatPanel>()?.AddLine(line, ageSeconds, recorded: true);
+        if (!rebuild)
+            ConsolePrint?.Invoke(line);
+    }
+
+    /// <summary>[T78] The recorded VIEW angles of a replayed player at the playhead (format v3), for the camera core's
+    /// <c>EntityPose.ViewAngles</c>. False outside a replay, for non-players and for v2 demos.</summary>
+    internal bool TryGetReplayViewAngles(int netId, out NVec3 viewAngles)
+    {
+        viewAngles = default;
+        return _demoPlayback is { } pb && pb.TryGetViewAngles(netId, out viewAngles);
     }
 
     /// <summary>[T76] The factor the client's visual clocks run at on top of slowmo: the playhead's
@@ -226,6 +247,11 @@ public sealed partial class NetGame : Node3D
         => VortexArena.Net.Demo.DemoEventIndex.ControlEventBundle == (byte)NetControl.EventBundle
            && VortexArena.Net.Demo.DemoEventIndex.ControlReliableBundle == (byte)NetControl.ReliableBundle
            && VortexArena.Net.Demo.DemoEventIndex.ControlSoundBundle == (byte)NetControl.SoundBundle
+           && VortexArena.Net.Demo.DemoEventIndex.ControlServerPrint == (byte)NetControl.ServerPrint
+           && VortexArena.Net.Demo.DemoEventIndex.ControlFireballBlast == (byte)NetControl.FireballBlast
+           && VortexArena.Net.Demo.DemoEventIndex.ControlReplayChat == (byte)NetControl.ReplayChat
+           && VortexArena.Net.Demo.DemoStateIndex.ControlMatchState == (byte)NetControl.MatchState
+           && VortexArena.Net.Demo.DemoStateIndex.ControlRadarLinks == (byte)NetControl.RadarLinks
            && ReplayDiscontinuityWire.ControlReplayDiscontinuity == (byte)NetControl.ReplayDiscontinuity;
 
     // =====================================================================================
@@ -266,6 +292,7 @@ public sealed partial class NetGame : Node3D
                     GD.Print($"[NetGame] replaying demo '{_replayDemoPath}' "
                              + $"(map '{playback.Header.MapName}', {playback.DurationSeconds:0.0}s, "
                              + $"{playback.Header.Roster.Count} recorded players).");
+                    ReportReplayLimits(playback);
                 }
             }
             catch (System.Exception ex)
@@ -287,6 +314,13 @@ public sealed partial class NetGame : Node3D
             if (_demoRecorder is not null && _server is not null)
                 _demoRecorder.AddRosterEntry(RosterEntryFor(p));
         };
+
+        // [T78] Chat into the recording: Chat.Say reports each delivered public/team/spectator message once; the
+        // recorder's kind decides what it may keep (DemoChatPolicy — never a private tell).
+        _serverWorld.Commands.ChatRecorded = (teamsay, line) => _server?.RecordDemoChat(
+            teamsay == 0 ? VortexArena.Net.Demo.DemoChatScope.Public
+            : teamsay > 0 ? VortexArena.Net.Demo.DemoChatScope.Team
+            : VortexArena.Net.Demo.DemoChatScope.Spectator, line);
 
         // GameWorld.Boot already ran this map's OnMatchStart (map-init happens inside Boot, BEFORE these hooks
         // exist), so an sv_autodemo match is flagged Recording with no writer attached — catch up now.
@@ -338,6 +372,128 @@ public sealed partial class NetGame : Node3D
         });
 
         RegisterReplayTimeCommands(cmd);
+        RegisterDemoBookmarkCommands(cmd);
+    }
+
+    /// <summary>
+    /// [T78] Tell the viewer, once, what this demo cannot do and whether its map matches (spec §16 rule 2: an honest
+    /// message, never a silent misrender). A v2 demo plays with reduced features; a client demo is PVS-limited.
+    /// </summary>
+    private void ReportReplayLimits(VortexArena.Net.Demo.DemoPlayback playback)
+    {
+        VortexArena.Net.Demo.DemoHeaderInfo h = playback.Header;
+        if (h.FormatVersion < VortexArena.Net.Demo.DemoFormat.FormatVersion)
+            GD.Print($"[NetGame] demo format v{h.FormatVersion}: no scoreboard, timer, view angles, markers or recorded "
+                     + "chat (recorded before format v3).");
+        if (h.Kind == VortexArena.Net.Demo.DemoKind.Client)
+            GD.Print("[NetGame] client demo: only what that player's client received was recorded (PVS-limited).");
+        string? local = MapContentHash(h.MapName);
+        if (VortexArena.Net.Demo.DemoMarkerNavigation.MapProblem(h.MapName, h.MapHash, local) is { } problem)
+            GD.PrintErr($"[NetGame] {problem}.");
+    }
+
+    private static readonly Dictionary<string, string> MapHashCache = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>[T78] Lower-case hex SHA-256 of the mounted map file (<c>.bsp</c>, else <c>.vmap</c>), or null when it
+    /// is not mounted. Cached per path and size: sv_autodemo starts a recording at every match start, and the map
+    /// does not change under a running server (an editor save changes the size, or the next load re-hashes).</summary>
+    private string? MapContentHash(string map)
+    {
+        if (_vfs is null || string.IsNullOrEmpty(map))
+            return null;
+        foreach (string vpath in new[] { $"maps/{map}.bsp", $"maps/{map}.vmap" })
+        {
+            if (!_vfs.Exists(vpath))
+                continue;
+            byte[] bytes = _vfs.ReadBytes(vpath);
+            string key = $"{vpath}#{bytes.Length}";
+            lock (MapHashCache)
+            {
+                if (MapHashCache.TryGetValue(key, out string? cached))
+                    return cached;
+                string hash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes)).ToLowerInvariant();
+                MapHashCache[key] = hash;
+                return hash;
+            }
+        }
+        return null;
+    }
+
+    /// <summary>
+    /// [T78] Bookmarks (spec §17): <c>demo_bookmark</c> marks the recording being made (a User marker in the v3
+    /// marker trailer); during playback <c>demo_bookmark_next</c>/<c>_prev</c> jump to a mark's window start and
+    /// <c>demo_markers</c> lists them. Marks taken DURING playback need the T63 <c>.xgb</c> sidecar and are refused
+    /// with a message until it exists.
+    /// </summary>
+    private void RegisterDemoBookmarkCommands(Commands cmd)
+    {
+        cmd.Register("demo_bookmark", "demo_bookmark [label] — mark this moment in the demo being recorded (jump to it later with demo_bookmark_next)", ctx =>
+        {
+            if (_demoPlayback is not null)
+            {
+                ctx.Print("bookmarks taken during playback need the .xgb sidecar (T63), which is not implemented yet");
+                return true;
+            }
+            if (_demoRecorder is null || _server is null)
+            {
+                ctx.Print("not recording a demo (sv_autodemo 1 or `record <name>` starts one)");
+                return true;
+            }
+            var cv = _serverWorld?.Services.Cvars;
+            if (ctx.Caller is not null && cv is not null && cv.Has("sv_demo_bookmark") && cv.GetFloat("sv_demo_bookmark") == 0f)
+            {
+                ctx.Print("this server does not accept demo bookmarks (sv_demo_bookmark 0)");
+                return true;
+            }
+            double minInterval = cv is not null && cv.Has("demo_bookmark_min_interval")
+                ? Math.Max(0f, cv.GetFloat("demo_bookmark_min_interval")) : 1.0;
+            string label = VortexArena.Net.Demo.DemoMarkerClassifier.PlainLabel(ctx.ArgTail(1));
+            VortexArena.Net.Demo.DemoMarker? mark = _server.AddDemoBookmark(ctx.Caller, label, minInterval);
+            if (mark is { } m && (cv is null || !cv.Has("demo_bookmark_notify") || cv.GetFloat("demo_bookmark_notify") != 0f))
+                ctx.Print($"Bookmark {m.Id} — {ReplayCommandParsing.FormatTime(_demoRecorder.DurationSeconds)}"
+                          + (m.Label.Length > 0 ? $" ({m.Label})" : ""));
+            return true;
+        });
+
+        cmd.Register("demo_markers", "demo_markers [all] — list the demo's bookmarks (all: also kills, flag events, rounds)", ctx =>
+        {
+            if (_demoPlayback is not { } pb) { ctx.Print("not playing a demo"); return true; }
+            bool all = string.Equals(ctx.Arg(1), "all", StringComparison.OrdinalIgnoreCase);
+            int n = 0;
+            foreach (VortexArena.Net.Demo.DemoMarker m in pb.Markers)
+            {
+                if (!all && m.Source != VortexArena.Net.Demo.DemoMarkerSource.User)
+                    continue;
+                ctx.Print($"  {m.Id,4}  {ReplayCommandParsing.FormatTime(pb.MarkerSeconds(m))}  {m.Kind,-12} {m.Label}");
+                n++;
+            }
+            ctx.Print(n == 0 ? (pb.Header.FormatVersion < 3 ? "no markers (recorded before demo format v3)" : "no markers")
+                             : $"{n} marker(s)");
+            return true;
+        });
+
+        cmd.Register("demo_bookmark_next", "demo_bookmark_next [all] — jump to the next bookmark, demo_bookmark_pre seconds before it", ctx => JumpToMarker(ctx, +1));
+        cmd.Register("demo_bookmark_prev", "demo_bookmark_prev [all] — jump to the previous bookmark, demo_bookmark_pre seconds before it", ctx => JumpToMarker(ctx, -1));
+
+        bool JumpToMarker(CommandContext ctx, int direction)
+        {
+            if (_demoPlayback is not { } pb) { ctx.Print("not playing a demo"); return true; }
+            bool all = string.Equals(ctx.Arg(1), "all", StringComparison.OrdinalIgnoreCase);
+            var cv = _serverWorld?.Services.Cvars;
+            double pre = cv is not null && cv.Has("demo_bookmark_pre") ? cv.GetFloat("demo_bookmark_pre") : 10.0;
+            var marks = new List<(double, double)>();
+            foreach (VortexArena.Net.Demo.DemoMarker m in pb.Markers)
+                if (all || m.Source == VortexArena.Net.Demo.DemoMarkerSource.User)
+                    marks.Add((pb.MarkerSeconds(m), m.PreSeconds > 0f ? m.PreSeconds : pre));
+            if (VortexArena.Net.Demo.DemoMarkerNavigation.Target(marks, pb.Time, direction) is not { } target)
+            {
+                ctx.Print(direction > 0 ? "no later bookmark" : "no earlier bookmark");
+                return true;
+            }
+            pb.Seek(target);
+            ctx.Print($"demo at {DemoClock(pb)}");
+            return true;
+        }
     }
 
     /// <summary>
@@ -518,6 +674,10 @@ public sealed partial class NetGame : Node3D
                 MapName = _map,
                 Gametype = _gametype,
                 StartWallclockUnixMs = System.DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+                // [T78] v3: the server's omniscient tap, recorded by nobody's eye, on this exact map file.
+                Kind = VortexArena.Net.Demo.DemoKind.Server,
+                RecorderNetId = -1,
+                MapHash = MapContentHash(_map) ?? "",
             };
             foreach (Player p in _serverWorld.Clients.Players)
                 if (!p.IsObserver)

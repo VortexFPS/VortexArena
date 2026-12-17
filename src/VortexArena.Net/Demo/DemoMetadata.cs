@@ -211,3 +211,50 @@ public static class DemoMarkerClassifier
         return sb.ToString().Trim();
     }
 }
+
+/// <summary>[T78] Bookmark navigation and the asset gate, kept pure for the console commands that use them.</summary>
+public static class DemoMarkerNavigation
+{
+    /// <summary>Slack that keeps "next" from landing on the window start the playhead already sits at.</summary>
+    public const double NextSlack = 0.05;
+
+    /// <summary>"Previous" skips a window start less than this far behind the playhead, so pressing it repeatedly
+    /// walks back through the marks instead of re-seeking to the one just jumped to (spec §17.5 PageUp).</summary>
+    public const double PrevGrace = 0.5;
+
+    /// <summary>
+    /// The seek target for the next (<paramref name="direction"/> &gt; 0) or previous marker from
+    /// <paramref name="playhead"/>: the marker's window start, <c>marker − pre</c> clamped to 0 (spec §17.5: a jump
+    /// lands before the moment, never on it). <paramref name="markerSeconds"/> are demo seconds, any order. Null when
+    /// there is none that way.
+    /// </summary>
+    public static double? Target(IReadOnlyList<(double Seconds, double PreSeconds)> markerSeconds, double playhead,
+        int direction)
+    {
+        double? best = null;
+        foreach ((double seconds, double pre) in markerSeconds)
+        {
+            double start = Math.Max(0.0, seconds - Math.Max(0.0, pre));
+            if (direction > 0 ? start > playhead + NextSlack && (best is null || start < best)
+                              : start < playhead - PrevGrace && (best is null || start > best))
+                best = start;
+        }
+        return best;
+    }
+
+    /// <summary>
+    /// Spec §16 rule 2 for the map: an honest message instead of a silent misrender. Null when the demo's map is
+    /// present and identical (or the demo did not record a hash, v2); otherwise what is wrong, for the console.
+    /// </summary>
+    public static string? MapProblem(string mapName, string recordedHash, string? localHash)
+    {
+        if (localHash is null)
+            return $"this demo needs the map '{mapName}', which is not installed";
+        if (string.IsNullOrEmpty(recordedHash) || string.Equals(recordedHash, localHash, StringComparison.OrdinalIgnoreCase))
+            return null;
+        return $"this demo was recorded on a different version of '{mapName}' (map hash {Short(recordedHash)}, installed "
+               + $"{Short(localHash)}); entities may float or clip through walls";
+    }
+
+    private static string Short(string hash) => hash.Length > 12 ? hash[..12] : hash;
+}

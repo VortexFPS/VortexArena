@@ -2943,6 +2943,7 @@ public sealed partial class NetGame : Node3D
         {
             _client.ReplayDiscontinuityReceived += OnReplayDiscontinuity; // [T76] seek → clear/cut/rebuild (NetGame.Replay.cs)
             _client.HostsReplay = () => IsReplay;                         // [T76] markers only from our own replay
+            _client.ReplayChatReceived += OnReplayChat;                    // [T78] recorded chat (NetGame.Replay.cs)
         }
 
         // Minigames (QC cl_minigames.qc): the client-side coordinator drives the minigame board overlay + the

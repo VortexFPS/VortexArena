@@ -706,4 +706,27 @@ public class DemoFormatV3Tests
     [InlineData("100^^", "100^")]
     public void Marker_Labels_Are_Plain_Text(string input, string expected)
         => Assert.Equal(expected, DemoMarkerClassifier.PlainLabel(input));
+
+    [Fact]
+    public void Bookmark_Navigation_Lands_Before_The_Moment_And_Walks_Both_Ways()
+    {
+        var marks = new List<(double, double)> { (30, 10), (100, 10), (5, 10), (200, 3) };
+        Assert.Equal(20.0, DemoMarkerNavigation.Target(marks, 10, +1));          // 30 − 10
+        Assert.Equal(90.0, DemoMarkerNavigation.Target(marks, 20, +1));          // not the window it sits on
+        Assert.Equal(197.0, DemoMarkerNavigation.Target(marks, 90, +1));         // its own pre
+        Assert.Null(DemoMarkerNavigation.Target(marks, 197, +1));
+        Assert.Equal(90.0, DemoMarkerNavigation.Target(marks, 197, -1));
+        Assert.Equal(20.0, DemoMarkerNavigation.Target(marks, 90.2, -1));        // just jumped to 90: go further back
+        Assert.Equal(0.0, DemoMarkerNavigation.Target(marks, 20, -1));           // a mark 5 s in clamps to 0
+        Assert.Null(DemoMarkerNavigation.Target(marks, 0.2, -1));
+    }
+
+    [Fact]
+    public void Map_Gate_Messages_Are_Honest()
+    {
+        Assert.Null(DemoMarkerNavigation.MapProblem("dance", "ABCD", "abcd"));
+        Assert.Null(DemoMarkerNavigation.MapProblem("dance", "", "abcd"));        // v2: nothing recorded to compare
+        Assert.Contains("not installed", DemoMarkerNavigation.MapProblem("dance", "abcd", null));
+        Assert.Contains("different version", DemoMarkerNavigation.MapProblem("dance", "abcd", "ef01"));
+    }
 }

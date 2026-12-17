@@ -59,6 +59,7 @@ public partial class ChatPanel : HudPanel
     {
         public string Text = "";
         public double Time; // _now when added
+        public bool Recorded; // [T78] a demo's recorded chat (cleared and rebuilt by a replay seek)
     }
 
     // Oldest first, newest last (we render bottom-up so the newest sits at the panel's bottom edge).
@@ -81,9 +82,19 @@ public partial class ChatPanel : HudPanel
     /// team-colored sender name, the spectator channel prefix). Empty input is ignored. The line fades out
     /// after <c>con_chattime</c> and is dropped; the panel self-blanks once the ring is empty.
     /// </summary>
-    public void AddLine(string text)
+    public void AddLine(string text) => AddLine(text, 0.0, recorded: false);
+
+    /// <summary>
+    /// [T78] Push a line that was said <paramref name="ageSeconds"/> ago (a demo seek's rebuild window re-adds the
+    /// recorded chat of the last seconds, each line as far into its fade as it was on first playback), optionally
+    /// tagged as <paramref name="recorded"/> demo chat so <see cref="ClearRecorded"/> can drop exactly those.
+    /// Lines stay in arrival order; a rebuild arrives oldest first, after the seek cleared the recorded ones.
+    /// </summary>
+    public void AddLine(string text, double ageSeconds, bool recorded)
     {
         if (string.IsNullOrEmpty(text)) return;
+        _addAge = double.IsFinite(ageSeconds) ? System.Math.Max(0.0, ageSeconds) : 0.0;
+        _addRecorded = recorded;
 
         bool added = false;
 
@@ -119,8 +130,25 @@ public partial class ChatPanel : HudPanel
         if (row.Length == 0) return false;          // blank line: skip (engine collapses these too)
         if (row.Length > MaxLineChars)
             row = row.Substring(0, MaxLineChars);    // clip unbounded network text out of the draw path
-        _lines.Add(new Line { Text = row, Time = _now });
+        // Keep the ring time-ordered (the expiry below drops a contiguous head): a backdated rebuild line goes in
+        // after the last line that is not newer than it, which for an ordinary line (age 0) is the end.
+        var line = new Line { Text = row, Time = _now - _addAge, Recorded = _addRecorded };
+        int at = _lines.Count;
+        while (at > 0 && _lines[at - 1].Time > line.Time) at--;
+        _lines.Insert(at, line);
         return true;
+    }
+
+    // [T78] The age / recorded tag of the AddLine call in progress (TryAddRow stamps every row it splits off).
+    private double _addAge;
+    private bool _addRecorded;
+
+    /// <summary>[T78] Drop only the recorded demo chat (a replay seek: the recorded lines belong to the old instant;
+    /// the replay session's own prints — someone typing in the replay, join notices — do not).</summary>
+    public void ClearRecorded()
+    {
+        if (_lines.RemoveAll(static l => l.Recorded) > 0)
+            QueueRedraw();
     }
 
     /// <summary>Drop every chat line (e.g. on disconnect / map change). The panel then draws nothing.</summary>

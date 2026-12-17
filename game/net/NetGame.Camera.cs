@@ -70,7 +70,8 @@ public sealed partial class NetGame : Node3D
 
         RegisterCameraCvarsAndCommands();
 
-        var sampler = new InterpolatedEntitySampler(new ClientNetEntitySource(() => _client));
+        var sampler = new InterpolatedEntitySampler(new ClientNetEntitySource(() => _client)
+            { RecordedViewAngles = TryGetReplayViewAngles }); // [T78] v3 demos: every recorded player's view
         var host = new CameraDirectorHost
         {
             Name = "CameraDirectorHost",

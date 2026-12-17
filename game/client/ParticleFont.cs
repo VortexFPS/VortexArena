@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using Godot;
+using VortexArena.Common.Presentation;
 
 namespace VortexArena.Game.Client;
 
@@ -297,7 +298,7 @@ public sealed class ParticleFont
         if (hi <= lo)
             hi = lo + 1;
         int span = hi - lo;
-        int idx = span <= 1 ? lo : lo + (int)(GD.Randi() % (uint)span);
+        int idx = span <= 1 ? lo : lo + (int)(VisualRandom.World.NextUInt() % (uint)span);
         return decal ? (DecalCell(idx) ?? DecalCell(lo)) : (Cell(idx) ?? Cell(lo));
     }
 }

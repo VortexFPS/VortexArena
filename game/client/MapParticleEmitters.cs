@@ -30,6 +30,7 @@ using VortexArena.Common.Services;
 using VortexArena.Engine.Collision;
 using VortexArena.Engine.Particles;
 using NVec3 = System.Numerics.Vector3;
+using VortexArena.Common.Presentation;
 
 namespace VortexArena.Game.Client;
 
@@ -71,7 +72,8 @@ public partial class MapParticleEmitters : Node3D
 
     private readonly Dictionary<Entity, MapEmitter> _emitters = new();
     private readonly List<NVec3> _points = new();
-    private readonly Random _rng = new();
+    // [T65] The map-emitter visual stream (reseeded by replay seeks and the capture), not a private generator.
+    private static Random _rng => VisualRandom.MapEmitters;
     private float _rescanIn;
 
     public override void _Process(double delta)

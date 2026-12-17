@@ -143,6 +143,7 @@ public partial class WeatherSystem : Node3D
             ProcessMaterial = mat,
             DrawPass1 = isRain ? RainMesh() : SnowMesh(),
         };
+        DeterministicParticles.Apply(particles); // [T65] fixed GPU seed under capture
         AddChild(particles);
 
         return new WeatherVolume { Entity = e, Particles = particles, IsRain = isRain, Lifetime = life };

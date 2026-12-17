@@ -92,7 +92,9 @@ public sealed partial class DpAudio : Node
         if (s_capturePath is not null) _ = Instance;
     }
 
-    public DpSoundSystem Sound { get; } = new();
+    // [T65] The identical-sound start offset draws from the sound visual stream (seeded by replay seeks and the video
+    // capture) instead of Random.Shared; locked, because a mixer thread could start a sound too.
+    public DpSoundSystem Sound { get; } = new() { Random = static () => VortexArena.Common.Presentation.VisualRandom.Sounds.NextDoubleLocked() };
     /// <summary>The audio server's rate: what the mixer paints at ("snd_speed").</summary>
     public int MixRate { get; private set; } = 48000;
     /// <summary>

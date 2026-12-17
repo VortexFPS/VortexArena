@@ -6,6 +6,7 @@ using VortexArena.Common.Math;
 using VortexArena.Common.Services;
 using VortexArena.Game.Client;
 using NVec3 = System.Numerics.Vector3;
+using VortexArena.Common.Presentation;
 
 namespace VortexArena.Game.Hud;
 
@@ -866,9 +867,9 @@ public partial class CrosshairPanel : HudPanel
 
     /// <summary>QC <c>randomvec()</c>: a random vector with each component uniform in [-1,1].</summary>
     private static Vector3 RandomVec() => new(
-        (float)GD.RandRange(-1.0, 1.0),
-        (float)GD.RandRange(-1.0, 1.0),
-        (float)GD.RandRange(-1.0, 1.0));
+        (float)VisualRandom.Hud.Range(-1.0, 1.0),
+        (float)VisualRandom.Hud.Range(-1.0, 1.0),
+        (float)VisualRandom.Hud.Range(-1.0, 1.0));
 
     // -------------------------------------------------------------------------------------------------
     //  Goal-based smooth scale/alpha (QC wcross_changedonetime block)

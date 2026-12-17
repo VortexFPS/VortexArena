@@ -582,7 +582,7 @@ public partial class PortalRenderer : Node3D
         bool trace = false;
         if (Api.Services is not null && Api.Cvars.GetFloat("sv_warpzone_trace") != 0f)
         {
-            float nowS = Time.GetTicksMsec() * 0.001f;
+            float nowS = (float)VisualClock.Seconds;
             if (nowS - _lastTrace >= 1f) { _lastTrace = nowS; trace = true; }
         }
         bool force = Api.Services is not null && Api.Cvars.GetFloat("wz_portal_force") != 0f;
@@ -771,7 +771,7 @@ public partial class PortalRenderer : Node3D
                 float portalFwdLen = portalFwd.Length();
                 if (portalFwdLen > 1e-6f)
                     ActivePortalViewsQuake.Add(new ParticleView(proj.PortalCamPos, portalFwd / portalFwdLen));
-                p.NextShrinkOk = Time.GetTicksMsec() * 0.001f + 0.75f;
+                p.NextShrinkOk = (float)VisualClock.Seconds + 0.75f;
                 p.SizeInitialized = true;
                 continue;
             }
@@ -781,7 +781,7 @@ public partial class PortalRenderer : Node3D
             // grow promptly as the viewer approaches or pans obliquely, and shrink lazily so strafing near
             // a bucket boundary never causes rapid SubViewport reallocations.
             Vector2I curSize = p.Viewport.Size;
-            float nowR = Time.GetTicksMsec() * 0.001f;
+            float nowR = (float)VisualClock.Seconds;
             if (WarpzoneProjection.ShouldResize(
                     curSize.X, curSize.Y, proj.TargetWidth, proj.TargetHeight,
                     proj.WantWidth, proj.WantHeight, nowR,

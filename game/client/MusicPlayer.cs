@@ -17,6 +17,7 @@ using System.Collections.Generic;
 using Godot;
 using VortexArena.Common.Framework;
 using VortexArena.Common.Gameplay;
+using VortexArena.Common.Presentation;
 
 namespace VortexArena.Game.Client;
 
@@ -67,7 +68,7 @@ public sealed partial class MusicPlayer : Node
     // frame). Reset when intermission ends so a fresh match re-rolls.
     private string _chosenIntermissionTrack = "";
     private bool _intermissionLatched;
-    private readonly System.Random _intermissionRng = new();
+    private static System.Random _intermissionRng => VisualRandom.Music; // [T65] seeded in replay/capture
 
     // ---- live state — per-source model (QC TargetMusic_Advance .state per entity) ----
     // QC maintains a .state (0..1 ramp) PER listed entity: the "best" source ramps UP by frametime/fade_time,

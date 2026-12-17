@@ -680,7 +680,7 @@ public partial class InfoMessagesPanel : HudPanel
     {
         if (Now >= 0.0 && !double.IsNaN(Now) && !double.IsInfinity(Now))
             return (float)Now;
-        return (float)(Time.GetTicksMsec() / 1000.0);
+        return (float)VortexArena.Game.Client.VisualClock.Seconds; // [T65]
     }
 
     private float _lastNow = -1f;

@@ -73,7 +73,7 @@ public sealed class HitSound
         float minPitch = CvarOr("cl_hitsound_min_pitch", HitSoundLogic.DefaultMinPitch);
         float nomDamage = CvarOr("cl_hitsound_nom_damage", HitSoundLogic.DefaultNomDamage);
 
-        float now = Time.GetTicksMsec() / 1000f;
+        float now = (float)VisualClock.Seconds; // [T65] antispam on the capture clock under video capture
         HitSoundCues cues = _logic.Update(now, mode, antispam, maxPitch, minPitch, nomDamage,
             haveArc, spectatee, hitTime, damageTotal, typeHitTime, killTime);
 

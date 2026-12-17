@@ -181,7 +181,7 @@ public partial class DynamicLightRenderer : Node3D
         // modulates its radius by that brightness. Style 0 / an out-of-table index samples 1.0 (steady). Time
         // base is the engine clock so the animation is wall-clock-paced like Base's engine-driven lightmap anim.
         float styleBrightness = VortexArena.Common.Gameplay.LightStyles.Sample(
-            e.LightStyle, (float)Time.GetTicksMsec() / 1000f);
+            e.LightStyle, (float)VisualClock.Seconds); // [T65] capture clock under video capture
         ln.Light.OmniRange = Math.Clamp(e.LightLev * styleBrightness, 0f, MaxRange);
         if (ln.Light.OmniRange <= 0f)
         {

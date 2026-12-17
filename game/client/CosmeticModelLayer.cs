@@ -16,6 +16,7 @@ using Godot;
 using VortexArena.Common.Framework;
 using VortexArena.Common.Gameplay;
 using VortexArena.Game.Loaders;
+using VortexArena.Common.Presentation;
 
 namespace VortexArena.Game.Client;
 
@@ -140,7 +141,7 @@ public sealed class CosmeticModelLayer
             if (!exists || ice is null || !ice.IsValid)
             {
                 if (!_iceFrame.TryGetValue(idx, out int frame))
-                    _iceFrame[idx] = frame = Random.Shared.Next(IceFrameCount);
+                    _iceFrame[idx] = frame = VisualRandom.EntityView.Next(IceFrameCount);
                 ice = AttachedCosmeticModel.Create(
                     _assets(), IceModel, skin: 0, rawFrame: frame,
                     colormod: teamColor,

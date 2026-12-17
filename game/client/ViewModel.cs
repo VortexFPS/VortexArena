@@ -3,6 +3,7 @@ using Godot;
 using VortexArena.Formats.Md3;
 using VortexArena.Game.Loaders;
 using NVec3 = System.Numerics.Vector3;
+using VortexArena.Common.Presentation;
 
 namespace VortexArena.Game.Client;
 
@@ -725,7 +726,7 @@ public partial class ViewModel : Node3D
         // overwrites the roll in W_MuzzleFlash_Model_AttachToShotorg with `angles.z = random()*360` (the muzzle
         // marker is the viewmodel-side analog), so the effective roll is a full 0-360°.
         flashNode.Scale = Vector3.One * 0.75f;
-        flashNode.RotationDegrees = new Vector3(0f, 0f, (float)GD.RandRange(0, 360));
+        flashNode.RotationDegrees = new Vector3(0f, 0f, (float)VisualRandom.Muzzle.RangeInclusive(0, 360));
 
         _muzzleMarker.AddChild(flashNode);
         _muzzleFlashNode = flashNode;

@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using Godot;
 using VortexArena.Common.Gameplay;
 using NVec3 = System.Numerics.Vector3;
+using VortexArena.Common.Presentation;
 
 namespace VortexArena.Game.Client;
 
@@ -65,12 +66,12 @@ internal sealed class OnslaughtGeneratorEffects
             world.OnSound("ONS_SHOCKWAVE", origin, attenuation: 1f);
             world.Effects.Spawn("ONS_SHOCKWAVE", origin, count: 6f);
         }
-        if (GD.Randf() > 0.25f && world.Projectiles.ModelFactory is { } factory
+        if (VisualRandom.World.NextSingle() > 0.25f && world.Projectiles.ModelFactory is { } factory
             && SharedMeshCache.Instantiate(RayModel, () => factory(RayModel)) is { } mesh)
         {
             mesh.Position = Coords.ToGodot(origin);
-            mesh.RotationDegrees = new Vector3((float)GD.RandRange(-360f, 360f), (float)GD.RandRange(-360f, 360f), (float)GD.RandRange(-360f, 360f));
-            float scale = 8f + 5f * GD.Randf();
+            mesh.RotationDegrees = new Vector3((float)VisualRandom.World.Range(-360f, 360f), (float)VisualRandom.World.Range(-360f, 360f), (float)VisualRandom.World.Range(-360f, 360f));
+            float scale = 8f + 5f * VisualRandom.World.NextSingle();
             mesh.Scale = Vector3.One * scale;
             mesh.SetInstanceShaderParameter(EffectOpacity, 0f);
             world.AddChild(mesh);
@@ -83,7 +84,7 @@ internal sealed class OnslaughtGeneratorEffects
             world.Effects.Spawn("ONS_GENERATOR_GIB", origin + RandomPosition(-range - new NVec3(0, 0, 20),
                 range + new NVec3(0, 0, 20)));
         }
-        if (GD.Randf() < 0.25f)
+        if (VisualRandom.World.NextSingle() < 0.25f)
         {
             world.Effects.Explosion(origin);
             world.OnSound("ONS_GENERATOR_EXPLODE", origin, attenuation: 1f);
@@ -109,5 +110,5 @@ internal sealed class OnslaughtGeneratorEffects
     }
 
     private static NVec3 RandomPosition(NVec3 min, NVec3 max) =>
-        new((float)GD.RandRange(min.X, max.X), (float)GD.RandRange(min.Y, max.Y), (float)GD.RandRange(min.Z, max.Z));
+        new((float)VisualRandom.World.Range(min.X, max.X), (float)VisualRandom.World.Range(min.Y, max.Y), (float)VisualRandom.World.Range(min.Z, max.Z));
 }

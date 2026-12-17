@@ -5,6 +5,7 @@ using Godot;
 using VortexArena.Common.Services;
 using VortexArena.Engine.Particles;
 using NVec3 = System.Numerics.Vector3;
+using VortexArena.Common.Presentation;
 
 namespace VortexArena.Game.Client.Particles;
 
@@ -80,7 +81,8 @@ public readonly struct ParticleStainEvent
 /// <summary>The faithful CPU particle backend: ParticleSim + MultiMesh renderer behind a spawn facade.</summary>
 public sealed partial class FaithfulParticleBackend : Node3D
 {
-    private readonly ParticleSim _sim = new(new XorShiftParticleRng());
+    // [T65] Draws from the particle visual stream, so a replay seek or a capture reseeds the simulation too.
+    private readonly ParticleSim _sim = new(new VisualParticleRng());
     private readonly ParticleSimRunner _runner;
     private FaithfulParticleRenderer _renderer = null!;
 
@@ -442,8 +444,8 @@ public sealed partial class FaithfulParticleBackend : Node3D
             // DP :3033: tex_blooddecal[rand()&7], size · lhrandom(scalemin 1.5, scalemax 2), alpha
             // cl_particles_blood_decal_alpha·768 (saturates). Visual-only rolls — GD randomness keeps the
             // sim's RNG stream untouched (golden-trace parity).
-            tex = 16 + (int)(GD.Randi() & 7);
-            size *= (float)GD.RandRange(1.5, 2.0);
+            tex = 16 + (int)(VisualRandom.Effects.NextUInt() & 7);
+            size *= (float)VisualRandom.Effects.Range(1.5, 2.0);
             alpha = 1f;
         }
 

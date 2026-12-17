@@ -40,6 +40,19 @@ public interface IDemoSink
     /// Returns the marker, or null when it was refused (not recording, or a user bookmark inside
     /// <paramref name="minIntervalSeconds"/> of the same author's previous one — spec §17.1 debounce).</summary>
     DemoMarker? AddMarker(DemoMarkerKind kind, string label, int authorNetId, double minIntervalSeconds = 0) => null;
+
+    /// <summary>[T80] Record one chat line (the ServerPrint packet a client received) if this sink's
+    /// <see cref="Kind"/> may keep its <paramref name="scope"/> (<see cref="DemoChatPolicy"/>). The default applies the
+    /// rule and records the packet; <see cref="DemoSinkFanOut"/> forwards to each child so a server recording keeps team
+    /// chat while the relay uplink beside it does not.</summary>
+    void RecordChat(DemoChatScope scope, ReadOnlySpan<byte> packet)
+    {
+        if (DemoChatPolicy.ShouldRecord(scope, Kind))
+            RecordEventPacket(packet, reliable: true);
+    }
+
+    /// <summary>[T80] A client joined after the recording started (roster catch-up). Default: nothing.</summary>
+    void AddRosterEntry(DemoRosterEntry entry) { }
 }
 
 /// <summary>
@@ -62,26 +75,10 @@ public sealed class DemoRecorder : IDemoSink, IDisposable
     // ObjectDisposedException on the worker). Uncontended in the common case: one Monitor enter per tick.
     private readonly object _sync = new();
     private readonly DemoFormat.Writer _writer;
+    private readonly DemoFrameEncoder _encoder; // [T80] the frame codec shared with the relay uplink
     private readonly DemoHeaderInfo _header; // live: roster catch-up appends here, serialized in the Finish trailer
-    private readonly float _keyframeInterval;
-    private readonly float _tickRate;
-
-    // The previous frame's entity set — the delta baseline (reused; RecordTick copies into it after encoding).
-    private readonly Dictionary<int, NetEntityState> _previous = new();
-
-    private bool _hasFrame;               // a first (key)frame was written — event packets need a time anchor
-    private float _lastKeyframeTime;
-    private float _lastServerTime;
-    private uint _lastTick;
     private bool _stopped;
 
-    // [T78] v3 state. Sticky blocks: the last bytes written per channel (re-emitted after each keyframe so a seek
-    // rebuilds them from the keyframe forward). View angles: the last quantized pair written per player, and
-    // whether the next RecordViewAngles must write the full set (true right after a keyframe).
-    private readonly Dictionary<DemoStateChannel, byte[]> _states = new();
-    private readonly Dictionary<int, (ushort Pitch, ushort Yaw)> _viewAngles = new();
-    private readonly List<DemoViewAngle> _angleScratch = new();
-    private bool _fullAnglesPending = true;
     private readonly DemoLoopIndex _loops = new();
     private readonly List<SoundWire> _soundScratch = new();
     private readonly HashSet<string> _models = new(StringComparer.Ordinal);
@@ -118,11 +115,11 @@ public sealed class DemoRecorder : IDemoSink, IDisposable
         float keyframeIntervalSeconds = DefaultKeyframeIntervalSeconds, bool leaveOpen = false, string path = "")
     {
         if (header is null) throw new ArgumentNullException(nameof(header));
-        _keyframeInterval = keyframeIntervalSeconds > 0f ? keyframeIntervalSeconds : DefaultKeyframeIntervalSeconds;
-        header.KeyframeIntervalSeconds = _keyframeInterval;
-        _tickRate = header.TickRate > 0f ? header.TickRate : 72f;
+        float keyframeInterval = keyframeIntervalSeconds > 0f ? keyframeIntervalSeconds : DefaultKeyframeIntervalSeconds;
+        header.KeyframeIntervalSeconds = keyframeInterval;
         _header = header;
         _writer = new DemoFormat.Writer(stream, header, leaveOpen);
+        _encoder = new DemoFrameEncoder(_writer, header.TickRate, keyframeInterval);
         Path = path;
     }
 
@@ -168,46 +165,22 @@ public sealed class DemoRecorder : IDemoSink, IDisposable
         if (_stopped)
             return;
 
-        // Tick number derived from the recorded server clock (BroadcastSnapshots runs once per advanced host
-        // frame, which may span several 72 Hz sim ticks on a catch-up frame — the timestamp, not a frame
-        // counter, is the authoritative timeline).
-        uint tick = (uint)Math.Max(0, (long)MathF.Round(serverTime * _tickRate));
-
-        bool keyframe = !_hasFrame || serverTime - _lastKeyframeTime >= _keyframeInterval;
-        if (keyframe)
-        {
-            _writer.WriteKeyframe(tick, serverTime, entities);
-            _lastKeyframeTime = serverTime;
-            // [T78] Make the keyframe a complete seek anchor for the v3 state too: every sticky block right behind
-            // it, and the next view-angle frame a full set. Playback then rebuilds them from the keyframe forward.
-            foreach (KeyValuePair<DemoStateChannel, byte[]> kv in _states)
-                _writer.WriteState(tick, serverTime, kv.Key, kv.Value);
-            _fullAnglesPending = true;
-        }
-        else
-        {
-            _writer.WriteSnapshotDelta(tick, serverTime, entities, _previous);
-        }
-
         // [T78] Asset manifest (names only): look at an entity's model only when it is new or its model string is
         // not the same instance as last tick's — an int lookup per entity instead of hashing every model string of
         // every entity at the tick rate for the whole recording. Different text is always a different reference, so
-        // nothing is missed; the same text in a new instance just costs one redundant Add.
+        // nothing is missed; the same text in a new instance just costs one redundant Add. Read before the encoder
+        // moves its baseline on to this tick.
+        IReadOnlyDictionary<int, NetEntityState> previous = _encoder.Previous;
         foreach (KeyValuePair<int, NetEntityState> kv in entities)
         {
             string? model = kv.Value.Model;
             if (!string.IsNullOrEmpty(model)
-                && (!_previous.TryGetValue(kv.Key, out NetEntityState before) || !ReferenceEquals(before.Model, model)))
+                && (!previous.TryGetValue(kv.Key, out NetEntityState before) || !ReferenceEquals(before.Model, model)))
                 _models.Add(model);
         }
-        _previous.Clear();
-        foreach (KeyValuePair<int, NetEntityState> kv in entities)
-            _previous[kv.Key] = kv.Value;
-        _loops.Expire(serverTime);
 
-        _hasFrame = true;
-        _lastServerTime = serverTime;
-        _lastTick = tick;
+        _encoder.RecordTick(serverTime, entities);
+        _loops.Expire(serverTime);
     }
 
     /// <inheritdoc />
@@ -218,16 +191,15 @@ public sealed class DemoRecorder : IDemoSink, IDisposable
         // possible in the sub-tick window between attaching the sink and the first broadcast).
         lock (_sync)
         {
-            if (_stopped || !_hasFrame || packet.IsEmpty)
+            if (_stopped || !_encoder.RecordEventPacket(packet, reliable))
                 return;
-            _writer.WriteEventPacket(_lastTick, _lastServerTime, packet, reliable);
 
             // [T78] The loop-sound index and the sound half of the asset manifest read the typed sound records.
             _soundScratch.Clear();
             if (DemoEventIndex.ReadSounds(packet, _soundScratch))
                 foreach (SoundWire s in _soundScratch)
                 {
-                    _loops.Observe(_lastServerTime, s);
+                    _loops.Observe(_encoder.LastServerTime, s);
                     if (!s.Stop && !string.IsNullOrEmpty(s.Sample))
                         _sounds.Add(s.Sample);
                 }
@@ -239,25 +211,8 @@ public sealed class DemoRecorder : IDemoSink, IDisposable
     {
         lock (_sync)
         {
-            if (_stopped || !_hasFrame)
-                return;
-            bool full = _fullAnglesPending;
-            _angleScratch.Clear();
-            for (int i = 0; i < angles.Count; i++)
-            {
-                DemoViewAngle a = angles[i];
-                var q = (DemoFormat.QuantizeAngle(a.Angles.X), DemoFormat.QuantizeAngle(a.Angles.Y));
-                if (!full && _viewAngles.TryGetValue(a.NetId, out var last) && last == q)
-                    continue; // unchanged at wire precision: costs nothing
-                _angleScratch.Add(a);
-            }
-            if (full)
-                _viewAngles.Clear();
-            foreach (DemoViewAngle a in _angleScratch)
-                _viewAngles[a.NetId] = (DemoFormat.QuantizeAngle(a.Angles.X), DemoFormat.QuantizeAngle(a.Angles.Y));
-            if (full || _angleScratch.Count > 0)
-                _writer.WriteViewAngles(_lastTick, _lastServerTime, _angleScratch, full);
-            _fullAnglesPending = false;
+            if (!_stopped)
+                _encoder.RecordViewAngles(angles);
         }
     }
 
@@ -266,13 +221,8 @@ public sealed class DemoRecorder : IDemoSink, IDisposable
     {
         lock (_sync)
         {
-            if (_stopped || !_hasFrame)
-                return;
-            if (_states.TryGetValue(channel, out byte[]? last) && block.SequenceEqual(last))
-                return;
-            byte[] copy = block.ToArray();
-            _states[channel] = copy;
-            _writer.WriteState(_lastTick, _lastServerTime, channel, copy);
+            if (!_stopped)
+                _encoder.RecordState(channel, block);
         }
     }
 
@@ -288,11 +238,11 @@ public sealed class DemoRecorder : IDemoSink, IDisposable
             {
                 // Spec §17.1: a held or mashed key is one bookmark, per author.
                 if (_lastBookmark.TryGetValue(authorNetId, out float at) && minIntervalSeconds > 0
-                    && _lastServerTime - at < minIntervalSeconds)
+                    && _encoder.LastServerTime - at < minIntervalSeconds)
                     return null;
-                _lastBookmark[authorNetId] = _lastServerTime;
+                _lastBookmark[authorNetId] = _encoder.LastServerTime;
             }
-            var marker = new DemoMarker(_nextMarkerId++, _lastTick, source, kind, label ?? "",
+            var marker = new DemoMarker(_nextMarkerId++, _encoder.LastTick, source, kind, label ?? "",
                 source == DemoMarkerSource.User ? authorNetId : -1);
             _writer.Trailer.Markers.Add(marker);
             return marker;

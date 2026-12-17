@@ -81,13 +81,21 @@ public static class ParticleCapturePolicy
 /// seed forever, unlike live play. Each frame the host reports every tracked node's <c>emitting</c>; a rising edge
 /// is a restart and gets a fresh seed from the stream before the frame is drawn.
 ///
-/// Tracking order is the order nodes entered the tree, which is the same in every render, so the seeds drawn on one
-/// frame come off the stream in a fixed order. Godot-free (ids are instance ids) so the edge logic is tested.
+/// The lists it fills are in tracking order, the order nodes entered the tree. That order is NOT promised to repeat:
+/// a node instanced by content that finishes loading on a wall-clock-dependent frame can enter before or after
+/// another. So the host puts every list in a render-independent order (<see cref="OrderStable"/>, keyed by node
+/// path) before it draws seeds for it, and the seed each node gets does not depend on which arrived first.
+///
+/// [T65 hardening] A node that leaves the tree is forgotten, but remembered as once tracked
+/// (<see cref="WasTracked"/>): a reparent is a removal then an addition, and the re-entering node already has the
+/// fixed seed the hook gave it, so without this the host would no longer recognise it as one of its own and stop
+/// watching it. Godot-free (ids are instance ids) so the edge logic is tested.
 /// </summary>
 public sealed class ParticleRestartWatch
 {
     private readonly List<Entry> _entries = new();
     private readonly Dictionary<ulong, int> _index = new();
+    private readonly HashSet<ulong> _known = new();
     private int _forgotten;
 
     private struct Entry
@@ -115,9 +123,48 @@ public sealed class ParticleRestartWatch
         }
         _index[id] = _entries.Count;
         _entries.Add(new Entry { Id = id, Emitting = emitting, OneShot = oneShot });
+        _known.Add(id);
     }
 
-    /// <summary>Stop watching <paramref name="id"/> (it left the tree).</summary>
+    /// <summary>True when <paramref name="id"/> was tracked at some point and has not been freed since (it may have
+    /// left the tree): a node re-entering after a reparent is tracked again.</summary>
+    public bool WasTracked(ulong id) => _known.Contains(id);
+
+    /// <summary>Drop remembered ids whose node no longer exists (<paramref name="alive"/> false), so the memory of
+    /// left-the-tree nodes stays bounded by the nodes still alive.</summary>
+    public void PruneFreed(Func<ulong, bool> alive)
+    {
+        ArgumentNullException.ThrowIfNull(alive);
+        _known.RemoveWhere(id => !_index.ContainsKey(id) && !alive(id));
+    }
+
+    /// <summary>Nodes remembered by <see cref="WasTracked"/> (tracked or not).</summary>
+    public int KnownCount => _known.Count;
+
+    /// <summary>
+    /// Sort <paramref name="ids"/> by <paramref name="key"/> (ordinal), keeping the current order among equal keys:
+    /// the render-independent order a host draws seeds in. The key is the node's path in the tree, which a scene's
+    /// authored names make the same in every render.
+    /// </summary>
+    public static void OrderStable(List<ulong> ids, Func<ulong, string> key)
+    {
+        ArgumentNullException.ThrowIfNull(ids);
+        ArgumentNullException.ThrowIfNull(key);
+        if (ids.Count < 2)
+            return;
+        var keyed = new List<(string Key, int At, ulong Id)>(ids.Count);
+        for (int i = 0; i < ids.Count; i++)
+            keyed.Add((key(ids[i]) ?? "", i, ids[i]));
+        keyed.Sort(static (a, b) =>
+        {
+            int c = string.CompareOrdinal(a.Key, b.Key);
+            return c != 0 ? c : a.At.CompareTo(b.At);
+        });
+        for (int i = 0; i < ids.Count; i++)
+            ids[i] = keyed[i].Id;
+    }
+
+    /// <summary>Stop watching <paramref name="id"/> (it left the tree; it stays <see cref="WasTracked"/>).</summary>
     public void Forget(ulong id)
     {
         if (!_index.Remove(id, out int i))
@@ -147,6 +194,7 @@ public sealed class ParticleRestartWatch
             if (now is not { } emitting)
             {
                 Forget(e.Id);
+                _known.Remove(e.Id); // freed, not reparented
                 continue;
             }
             if (emitting && !e.Emitting)

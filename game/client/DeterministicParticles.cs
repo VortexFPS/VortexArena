@@ -17,13 +17,15 @@ namespace VortexArena.Game.Client;
 ///   call <see cref="Apply(GpuParticles3D)"/> themselves, right before they start emitting; anything else that enters
 ///   the tree (a scene's own particles, engine-made ones) is caught by <see cref="Install"/>'s node-added hook;</item>
 ///   <item>the simulation step and the preprocess are pinned (<see cref="ParticleCapturePolicy.Pin"/>): one step per
-///   captured frame for a node whose <c>fixed_fps</c> is 0 or does not divide the capture rate, and a
+///   captured frame for a node whose <c>fixed_fps</c> is 0 or does not divide the capture rate (a rate that divides
+///   it, 30 in a 60 fps capture, is kept and steps on a fixed frame pattern), and a
 ///   <c>preprocess</c> that runs a whole, rounding-proof number of steps;</item>
 ///   <item>[T65 hardening] the nodes the hook caught are watched (<see cref="ParticleRestartWatch"/>): when a scene
 ///   restarts one (its <c>emitting</c> rises again) it is reseeded before that frame is drawn, and at every replay
 ///   discontinuity (the capture's seek among them, <see cref="ResetAtDiscontinuity"/>) the looping ones restart with a
 ///   fresh seed, so their emission phase at a clip frame counts from the seek rather than from a load-time-dependent
-///   number of frames before it.</item>
+///   number of frames before it. Seeds are drawn in node-path order, not in the order nodes entered the tree (which
+///   asynchronous loads can change), and a watched node that is reparented is watched again when it re-enters.</item>
 /// </list>
 /// Outside a capture nothing changes.
 ///
@@ -100,12 +102,20 @@ public static class DeterministicParticles
     {
         switch (node)
         {
-            case GpuParticles3D gpu when !gpu.UseFixedSeed:
-                Apply(gpu);
+            case GpuParticles3D gpu:
+                if (!gpu.UseFixedSeed)
+                    Apply(gpu);
+                else if (!s_watch.WasTracked(gpu.GetInstanceId()))
+                    break; // the game seeded it itself (Apply), or the scene fixed its seed: not ours to watch
+                // [T65 hardening] A node the hook seeded that comes back after a reparent keeps its seed and is
+                // watched again (it left the watch when it left the tree).
                 s_watch.Track(gpu.GetInstanceId(), gpu.Emitting, gpu.OneShot);
                 break;
-            case CpuParticles3D cpu when !cpu.UseFixedSeed:
-                Apply(cpu);
+            case CpuParticles3D cpu:
+                if (!cpu.UseFixedSeed)
+                    Apply(cpu);
+                else if (!s_watch.WasTracked(cpu.GetInstanceId()))
+                    break;
                 s_watch.Track(cpu.GetInstanceId(), cpu.Emitting, cpu.OneShot);
                 break;
         }
@@ -124,6 +134,7 @@ public static class DeterministicParticles
         using var _ = Prof.Sample(ProfScope);
         s_restarted.Clear();
         s_watch.Poll(ReadEmitting, s_restarted);
+        ParticleRestartWatch.OrderStable(s_restarted, PathKey);
         foreach (ulong id in s_restarted)
             Reseed(id);
     }
@@ -141,6 +152,12 @@ public static class DeterministicParticles
         s_restarted.Clear();
         s_reseed.Clear();
         s_watch.AtDiscontinuity(s_restarted, s_reseed);
+        // [T65 hardening] Seeds come off one stream, so the order they are drawn in decides which node gets which.
+        // Tracking order is the order nodes entered the tree, which content that loads asynchronously can change
+        // between renders; the node path does not.
+        ParticleRestartWatch.OrderStable(s_restarted, PathKey);
+        ParticleRestartWatch.OrderStable(s_reseed, PathKey);
+        s_watch.PruneFreed(static id => GodotObject.InstanceFromId(id) is { } o && GodotObject.IsInstanceValid(o));
         foreach (ulong id in s_restarted)
         {
             switch (GodotObject.InstanceFromId(id))
@@ -171,6 +188,13 @@ public static class DeterministicParticles
                 break;
         }
     }
+
+    // The render-independent order key: the node's path in the tree (empty for a node that is gone or not in it,
+    // which then keeps its tracking order among the other empties).
+    private static string PathKey(ulong id)
+        => GodotObject.InstanceFromId(id) is Node node && GodotObject.IsInstanceValid(node) && node.IsInsideTree()
+            ? node.GetPath().ToString()
+            : "";
 
     private static bool? ReadEmitting(ulong id) => GodotObject.InstanceFromId(id) switch
     {

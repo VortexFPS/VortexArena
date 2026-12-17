@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using VortexArena.Common.Presentation;
 using Xunit;
 
@@ -134,5 +135,62 @@ public sealed partial class CaptureHardeningTests
         Assert.Equal(new ulong[] { 1 }, restart);
         Assert.Equal(new ulong[] { 2, 3 }, reseed);
         Assert.Throws<ArgumentNullException>(() => watch.Poll(null!, restart));
+    }
+
+    [Fact]
+    public void Seeds_Are_Drawn_In_Node_Path_Order_Whatever_Order_The_Nodes_Entered()
+    {
+        // Two renders: the same two scene emitters enter the tree in opposite orders (an async load finished on a
+        // different frame). After the stable ordering both draw their seeds for the same paths in the same order.
+        var paths = new Dictionary<ulong, string> { [10] = "/root/Map/Torch2/Fire", [11] = "/root/Map/Torch1/Fire",
+                                                    [20] = "/root/Map/Torch1/Fire", [21] = "/root/Map/Torch2/Fire" };
+        List<ulong> renderA = Discontinuity(new ulong[] { 10, 11 });
+        List<ulong> renderB = Discontinuity(new ulong[] { 21, 20 });
+        ParticleRestartWatch.OrderStable(renderA, id => paths[id]);
+        ParticleRestartWatch.OrderStable(renderB, id => paths[id]);
+        Assert.Equal(renderA.Select(id => paths[id]), renderB.Select(id => paths[id]));
+        Assert.Equal(new ulong[] { 11, 10 }, renderA);
+
+        // Equal keys (nodes that are gone report "") keep their tracking order; null keys are treated as "".
+        var ties = new List<ulong> { 5, 3, 4 };
+        ParticleRestartWatch.OrderStable(ties, id => id == 4 ? "/a" : null!);
+        Assert.Equal(new ulong[] { 5, 3, 4 }, ties);
+
+        static List<ulong> Discontinuity(ulong[] entered)
+        {
+            var watch = new ParticleRestartWatch();
+            foreach (ulong id in entered)
+                watch.Track(id, emitting: true, oneShot: false);
+            var restart = new List<ulong>();
+            watch.AtDiscontinuity(restart, new List<ulong>());
+            return restart;
+        }
+    }
+
+    [Fact]
+    public void A_Reparented_Node_Is_Recognised_And_Watched_Again()
+    {
+        // A reparent is NodeRemoved then NodeAdded. The node already carries the hook's fixed seed when it re-enters,
+        // so the hook recognises it by WasTracked, not by "has no fixed seed".
+        var watch = new ParticleRestartWatch();
+        watch.Track(7, emitting: true, oneShot: false);
+        watch.Forget(7);                                  // left the tree
+        Assert.Equal(0, watch.Count);
+        Assert.True(watch.WasTracked(7));
+        Assert.False(watch.WasTracked(8));                // never ours (the game seeded it itself)
+        watch.Track(7, emitting: true, oneShot: false);   // came back under its new parent
+        var restart = new List<ulong>();
+        watch.AtDiscontinuity(restart, new List<ulong>());
+        Assert.Equal(new ulong[] { 7 }, restart);         // restarted at the seek like any other watched emitter
+
+        // A node the poll finds freed is forgotten for good; one that left the tree is kept until it is freed.
+        watch.Track(9, emitting: false, oneShot: false);
+        watch.Forget(9);
+        watch.Poll(id => id == 7 ? null : true, new List<ulong>());
+        Assert.False(watch.WasTracked(7));
+        Assert.True(watch.WasTracked(9));
+        watch.PruneFreed(id => id != 9);
+        Assert.False(watch.WasTracked(9));
+        Assert.Equal(0, watch.KnownCount);
     }
 }

@@ -35,7 +35,7 @@ public sealed partial class NetGame : Node3D
     private VortexArena.Net.Demo.DemoRecorder? _demoRecorder;   // active `record` sink on ServerNet.DemoSink
     private VortexArena.Net.Demo.DemoPlayback? _demoPlayback;   // active replay source on ServerNet.ReplaySource
     private string _replayDemoPath = "";        // non-empty → this listen server boots in replay mode
-    private Client.SpectatorCamera? _spectatorCam; // [T65] free-roam replay camera (replaces the predicted eye)
+    private Client.SpectatorCamera? _spectatorCam; // [T65] free-roam replay camera (replaces the predicted eye; T77 host-driven)
 
     // [T76] Replay time control: the demo_at triggers (playhead clock), the replay-only key layer the control bar
     // consults (demo_bind), and the viewer-side discontinuity applier (dedupes markers by generation).
@@ -194,8 +194,12 @@ public sealed partial class NetGame : Node3D
 
         public void CameraCut()
         {
-            if (_g._spectatorCam is { } cam && GodotObject.IsInstanceValid(cam))
-                cam.Cut();
+            // [T76/T77 boundary] The camera host owns the replay camera's FreeFly/Follow now. Tell it the timeline
+            // jumped (one way: the director decides whether that is a cut, e.g. Follow re-acquires its target at the
+            // new instant with a cut and holds the snap for FollowDirector.CutHoldSeconds). Nothing on the camera
+            // side calls back into ClearTransients.
+            if (_g._cameraHost is { } host && GodotObject.IsInstanceValid(host))
+                host.TimelineDiscontinuity();
         }
 
         public void RebuildPacket(byte[] packet, float ageSeconds) => _g._client?.ApplyReplayRebuildPacket(packet, ageSeconds);
@@ -572,21 +576,6 @@ public sealed partial class NetGame : Node3D
         return System.IO.Path.Combine(OS.GetUserDataDir(), "demos", name);
     }
 
-    /// <summary>[T65] The spectator camera's follow-target feed: every recorded player currently in the client's
-    /// decoded entity stream, at its interpolated pose (the same source the renderer draws from).</summary>
-    private System.Collections.Generic.List<Client.SpectatorCamera.FollowTarget> CollectSpectatorTargets()
-    {
-        var targets = new System.Collections.Generic.List<Client.SpectatorCamera.FollowTarget>();
-        if (_client is null)
-            return targets;
-        foreach (int id in _client.RemoteIds)
-        {
-            if (!_client.TryGetRemoteState(id, out NetEntityState s) || s.Kind != NetEntityKind.Player)
-                continue;
-            if (!_client.SampleRemote(id, _client.LatestServerTime, out NVec3 origin, out _))
-                origin = s.Origin;
-            targets.Add(new Client.SpectatorCamera.FollowTarget(id, origin));
-        }
-        return targets;
-    }
+    // [T77] The spectator camera's follow-target feed (CollectSpectatorTargets) is gone: directors read the client's
+    // entity table through ClientNetEntitySource/InterpolatedEntitySampler at the render clock (NetGame.Camera.cs).
 }

@@ -718,18 +718,8 @@ public sealed partial class NetGame : Node3D
                 SetupCameraAndHud();
         }
 
-        // [T65] Replay spectator camera: a free-roam view (WASD + mouse look, F = follow a player) replaces the
-        // first-person predicted eye during demo playback (UpdateCamera is gated off while this is Current).
-        if (_demoPlayback is not null)
-        {
-            _spectatorCam = new Client.SpectatorCamera
-            {
-                Name = "SpectatorCamera",
-                TargetProvider = CollectSpectatorTargets,
-            };
-            AddChild(_spectatorCam);
-            _spectatorCam.MakeCurrent();
-        }
+        // [T65/T77] Camera-director host (NetGame.Camera.cs): the replay SpectatorCamera, or the live-spectate seam.
+        SetupCameraDirector();
 
         // Dev capture: `--fx-demo [effect]` rides on the live ClientWorld to burst a named effect in front of the
         // player each frame for an effect-parity --screenshot (the survivor of GameDemo's inline dev flags; see
@@ -2812,7 +2802,7 @@ public sealed partial class NetGame : Node3D
             _render.PortoPreview.ActiveWeaponProvider = () => _client?.ActiveWeaponId ?? -1;
             _render.PortoPreview.SuppressedProvider = () =>
                 _client is not { Accepted: true } || _client.Health <= 0
-                || _view.ChaseActive || _client.MatchIntermission;
+                || CameraDetachedFromEye || _client.MatchIntermission;
         }
 
         // Draw_GrapplingHook: the local player's chain starts at the rendered view's gun (view_origin + the
@@ -2820,7 +2810,7 @@ public sealed partial class NetGame : Node3D
         if (_render.HookRope is not null)
         {
             _render.HookRope.LocalPlayerProvider = () => LocalServerPlayer;
-            _render.HookRope.ChaseActiveProvider = () => _view.ChaseActive;
+            _render.HookRope.ChaseActiveProvider = () => CameraDetachedFromEye;
         }
 
         // Bridge the HUD's texture cache to the mounted game data so weapon icons / crosshairs / kill-notify
@@ -3249,7 +3239,7 @@ public sealed partial class NetGame : Node3D
         // ALSO hidden at intermission: QC FixIntermissionClient sets each weapon entity's effects = EF_NODRAW so the
         // viewmodel disappears once the match ends and the scoreboard takes over.
         bool hidden = id < 0 || id >= VortexArena.Common.Gameplay.Weapons.Count
-            || _client.Health <= 0 || _view.ChaseActive || _client.MatchIntermission;
+            || _client.Health <= 0 || CameraDetachedFromEye || _client.MatchIntermission;
 
         // [#43] Push the local profile color (_cl_color) to the server: listen host applies it directly
         // (QC SV_ChangeTeam — FFA-only recolor), a pure client sends the `color` command. Change-gated.
@@ -5590,10 +5580,14 @@ public sealed partial class NetGame : Node3D
         {
             _editorOrtho.Reapply();
         }
-        else if (_cameraReady && _spectatorCam is null)
+        else if (_cameraReady && _spectatorCam is null && !LiveDirectorDrivesCamera) // [T77] director seam
         {
             using (VortexArena.Game.Client.FrameProfiler.Scope("ng.camera"))
                 UpdateCamera(dt);
+        }
+        else if (LiveDirectorDrivesCamera)
+        {
+            SyncLiveDirectorViewedBody(); // [T77] UpdateCamera is skipped: the director's IsFirstPerson decides
         }
 
         UpdateLocalDebugLabels(_renderClock, slowmo > 0f);
@@ -5650,7 +5644,7 @@ public sealed partial class NetGame : Node3D
         // Vortex's gfx/reticle_nex) while zooming with it. Fed after UpdateCamera so ZoomFraction is this frame's
         // value; reuses the active weapon resolved for the zoom above. Suppressed while dead / spectating / chase.
         _reticle?.UpdateReticle(activeWep, BindTable.ZoomHeld, BindTable.Attack2Held,
-            _view.ZoomFraction, LocalDeadNow(), _client.SpectatingNetId != 0, _view.ChaseActive,
+            _view.ZoomFraction, LocalDeadNow(), _client.SpectatingNetId != 0, CameraDetachedFromEye,
             _view.ZoomScriptCaught);
 
         // Feed the full HUD's player-bound panels (health/ammo/weapons/crosshair) the local server Player on a
@@ -5754,7 +5748,7 @@ public sealed partial class NetGame : Node3D
             // player's PRIVATE entcs slice, so the shownames m_entcs_private flag is forced true for all of them.
             // spectatee_status != 0 ⇔ the local client is not a live in-game player (free-fly observe OR follow).
             _shownamesLayer.LocalIsSpectating = _client.SpectateeStatus != 0;
-            _shownamesLayer.ChaseActive = _view.ChaseActive;
+            _shownamesLayer.ChaseActive = CameraDetachedFromEye;
             _shownamesLayer.LocalTeam = LocalShownamesTeam();
             // [#55] The REAL teamplay flag (networked ScoreInfo → GameScores.Teamplay; the in-process server
             // shares the same static on a listen host). The layer previously derived teamplay from

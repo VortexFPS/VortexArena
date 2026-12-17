@@ -13,7 +13,10 @@ public interface IReplayPresentationSink
     /// sounds, the kill feed, centerprints, queued announcements, damage numbers.</summary>
     void ClearTransients(ReplayDiscontinuityKind kind);
 
-    /// <summary>Snap the spectator camera to its target instead of gliding (the glide crosses walls).</summary>
+    /// <summary>Tell the spectator camera the timeline jumped, so it snaps to its target instead of gliding (the glide
+    /// crosses walls). The Godot client forwards this to <c>CameraDirectorHost.TimelineDiscontinuity()</c>; it is a
+    /// replay-to-camera signal only, and a camera cut never comes back the other way into
+    /// <see cref="ClearTransients"/>.</summary>
     void CameraCut();
 
     /// <summary>Re-apply one recorded notification packet silently (no announcer, no sound, no particles),

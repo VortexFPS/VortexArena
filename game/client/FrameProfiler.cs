@@ -141,9 +141,14 @@ public partial class FrameProfiler : CanvasLayer
           // The unattended-run frame counter (BenchCounter): one timestamp and one array store a frame, and
           // only present on a --quit-after-seconds run.
           "bench",
-          // [T76] Demo replay: the free-roam/follow spectator camera and the time-control bar. Both tick every
-          // frame of a replay and nowhere else.
-          "spectator.cam", "replay.bar" };
+          // [T76] Demo replay: the time-control bar. Ticks every frame of a replay and nowhere else. (The replay
+          // spectator camera's own "spectator.cam" scope went away with T77: SpectatorCamera has no per-frame work
+          // now; its FreeFly/Follow evaluation is the camera host's, counted under "camhost".)
+          "replay.bar",
+          // [T77] The camera-director host (CameraDirectorHost): evaluates the active camera director (replay
+          // free fly / follow, and the live-spectate seam) and writes its pose onto the camera. Its own node,
+          // so its own line; idle (an early-out) outside a replay unless cl_camera_director is set.
+          "camhost" };
           // NOTE (2026-07-31): there is deliberately no "menu.warm" entry. MenuAssetWarmer briefly had one while
           // it still drained work on the main thread; it now owns none (everything runs on the streamer lane, so
           // its whole main-thread cost is the drain already counted as stream.build) and has no _Process at all.

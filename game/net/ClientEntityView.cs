@@ -118,8 +118,9 @@ public sealed partial class ClientEntityView : Node
             _attachedDamageMatchStart = _net.MatchStartTime;
         }
 
-        // Interpolate remote entities at the latest server time (a one-snapshot delay falls out of the lerp).
-        float now = _net.LatestServerTime;
+        // Interpolate remote entities at the entity render clock (= the latest server time; a one-snapshot delay
+        // falls out of the lerp). Camera directors sample their subject at the same clock (T77).
+        float now = _net.RemoteRenderTime;
         _seen.Clear();
         float animationDelta = ClientRenderTime.ScaleDelta((float)delta);
         _iconTime += animationDelta;

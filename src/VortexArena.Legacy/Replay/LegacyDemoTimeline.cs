@@ -35,6 +35,8 @@ public sealed class LegacyDemoTimeline : IReplayTimeline, IDisposable
     private float _speed = 1f;
     private bool _paused;
     private double _observedEnd;
+    // The last playhead read while signed on: a level change (signon starts over) does not show as a jump to 0.
+    private double _lastTime;
     private int _generation;
     private bool _disposed;
 
@@ -64,6 +66,25 @@ public sealed class LegacyDemoTimeline : IReplayTimeline, IDisposable
     /// <summary>Seed the client program from the recording (<see cref="LegacyClientSession.DemoSeed"/>). On by
     /// default: without it a backward seek does not reproduce the program's random choices.</summary>
     public bool Deterministic { get; init; } = true;
+
+    /// <summary>
+    /// The undo log of the cvars the recording changes (<see cref="LegacyDemoCvarJournal"/>), restored before a
+    /// backward seek's new session starts so it sees the store linear play saw there. Null: cvars are left as they
+    /// are (a store nothing else shares). The timeline does not dispose it.
+    /// </summary>
+    public LegacyDemoCvarJournal? CvarJournal { get; init; }
+
+    /// <summary>
+    /// Seconds before a seek's target played with the client program DRAWING (unseen and unheard:
+    /// <see cref="LegacyClientSession.DrawUnseen"/>), one frame per recorded tick. A fast-forward reads every message
+    /// but draws nothing, and what the program keeps between frames - Xonotic's zoom smoothing (a seek otherwise
+    /// landed zoomed in for half a second), HUD fades, the entities it spawns to draw name tags - is only run by its
+    /// frames. One second of them brings that state to where play has it, so the first frame drawn after a seek is
+    /// the picture linear play draws there (LegacyDemoTimelineTests.Seek_DrawsThePictureOfLinearPlay). 0: none (a
+    /// seek then reproduces exactly what linear play READ, which is what the program-memory tests compare). Costs
+    /// one CSQC_UpdateView per tick of it (about 30 at the bundled recordings' tick).
+    /// </summary>
+    public double WarmupSeconds { get; init; } = 1.0;
 
     /// <summary>
     /// A new session has started playing the recording - the first one, or the replacement a backward seek made.
@@ -96,12 +117,18 @@ public sealed class LegacyDemoTimeline : IReplayTimeline, IDisposable
     {
         get
         {
-            if (Session is not { } s || s.State.Signon < DpProtocol.Signons || s.DemoMessages == 0) return 0;
-            int segment = Index.SegmentOfMessage(s.DemoMessages - 1);
+            if (Session is not { } s || s.DemoMessages == 0) return 0;
+            // Between a level's serverinfo and its signon the clock has started over and means nothing yet: the
+            // playhead stays where the last level left it.
+            if (s.State.Signon < DpProtocol.Signons) return _lastTime;
+            // The level is the session's own count (each serverinfo), not only the index's: the index knows a level
+            // by its first stamp-first message, which can come a few messages after the level's first update.
+            int segment = Math.Max(Index.SegmentOfMessage(s.DemoMessages - 1), s.LevelsBegun - 1);
+            if (Index.Segments.Count > 0) segment = Math.Min(segment, Index.Segments.Count - 1);
             double t = Index.ToTimeline(segment, s.Clock.Time);
-            if (!double.IsFinite(t)) return 0;
+            if (!double.IsFinite(t)) return _lastTime;
             if (s.DemoAtEnd || !s.DemoPlaying) _observedEnd = Math.Max(_observedEnd, t);
-            return Math.Clamp(t, 0, Duration);
+            return _lastTime = Math.Clamp(t, 0, Duration);
         }
     }
 
@@ -162,22 +189,29 @@ public sealed class LegacyDemoTimeline : IReplayTimeline, IDisposable
     }
 
     /// <summary>
-    /// <see cref="IReplayTimeline.Step"/>: pause, then move <paramref name="ticks"/> recorded frames from the frame
-    /// nearest the playhead (<see cref="DpDemoIndex.StepFrom"/>). A forward step plays its frames through with their
-    /// sounds and effects, like forward play; a backward step restarts and is a
+    /// <see cref="IReplayTimeline.Step"/>: pause, then move <paramref name="ticks"/> recorded frames. A forward step
+    /// goes by the session's own parse (<see cref="LegacyClientSession.StepDemoFrame"/>: every frame the recording
+    /// holds, also one whose stamp the index could not see) and plays its frames through with their sounds and
+    /// effects, like forward play. A backward step goes to the frame the index puts <paramref name="ticks"/> before
+    /// the one nearest the playhead (<see cref="DpDemoIndex.StepFrom"/>), restarts, and is a
     /// <see cref="ReplayDiscontinuityKind.Step"/> discontinuity.
     /// </summary>
     public bool Step(int ticks)
     {
         Paused = true;
-        if (ticks == 0 || Session is null) return false;
+        if (ticks == 0 || Session is not { } session) return false;
         double from = Time;
-        double target = Index.StepFrom(from, ticks);
         if (ticks > 0)
         {
-            if (target <= from) return false;
-            return MoveTo(target, quiet: false);
+            long began = System.Diagnostics.Stopwatch.GetTimestamp();
+            int before = session.DemoMessages, stepped = 0;
+            while (stepped < ticks && session.StepDemoFrame()) stepped++;
+            session.DemoPaused = true;
+            session.ResumeFrameClock(_clock());
+            LastSeek = new LegacySeekReport(Time, false, session.DemoMessages - before, System.Diagnostics.Stopwatch.GetElapsedTime(began).TotalSeconds);
+            return stepped > 0;
         }
+        double target = Index.StepFrom(from, ticks);
         if (target >= from || !MoveTo(target, quiet: true)) return false;
         Raise(ReplayDiscontinuityKind.Step, from);
         return true;
@@ -212,8 +246,25 @@ public sealed class LegacyDemoTimeline : IReplayTimeline, IDisposable
         LegacyClientSession s = Session!;
         double serverTime = Index.ToServerTime(target, out int segment);
         int through = Index.Segments.Count > 0 ? Index.Segments[segment].FirstMessage : 0;
-        int read = s.FastForwardDemo(serverTime, through, quiet);
+        int read = 0;
+        double tick = Index.TickSeconds > 0 ? Index.TickSeconds : 1.0 / 30;
+        if (quiet && WarmupSeconds > 0)
+        {
+            // The warm-up: read up to its start, then on to the target a tick at a time with the program drawing.
+            // A forward seek shorter than the warm-up draws only the span it skips.
+            double warmFrom = serverTime - WarmupSeconds;
+            if (Index.Segments.Count > 0) warmFrom = Math.Max(warmFrom, Index.Segments[segment].StartServerTime);
+            if (!restart && s.LevelsBegun - 1 >= segment && s.State.Signon >= DpProtocol.Signons) warmFrom = Math.Max(warmFrom, s.Clock.Time);
+            read += s.FastForwardDemo(warmFrom, through, quiet: true);
+            for (double t = warmFrom + tick; t < serverTime - 1e-9 && s.DemoPlaying && !s.DemoAtEnd; t += tick)
+            {
+                read += s.FastForwardDemo(t, through, quiet: true);
+                s.DrawUnseen(tick);
+            }
+        }
+        read += s.FastForwardDemo(serverTime, through, quiet);
         s.DemoPaused = _paused;
+        s.ResumeFrameClock(_clock());
         LastSeek = new LegacySeekReport(target, restart, read, System.Diagnostics.Stopwatch.GetElapsedTime(began).TotalSeconds);
         return true;
     }
@@ -225,9 +276,16 @@ public sealed class LegacyDemoTimeline : IReplayTimeline, IDisposable
             SessionEnding?.Invoke(old);
             // Disposed BEFORE the next is made: both run on one console interpreter, and the old one's command
             // registrations must be released before the new one registers its own.
-            old.Dispose();
+            if (CvarJournal is { } journal) journal.AttributeAllToRecording = true;
+            try { old.Dispose(); }
+            finally { if (CvarJournal is { } journal2) journal2.AttributeAllToRecording = false; }
             Session = null;
+            // The cvars the recording changed go back to what they were before it did: the new session starts on the
+            // store linear play started on.
+            CvarJournal?.Track(null);
+            CvarJournal?.Restore();
         }
+        _lastTime = 0;
         LegacyClientSession s = _createSession();
         s.HoldDemoAtEnd = HoldAtEnd;
         s.DemoSpeed = _speed;
@@ -235,6 +293,7 @@ public sealed class LegacyDemoTimeline : IReplayTimeline, IDisposable
         s.PlayDemo(_openDemo(), _clock());
         s.DemoPaused = _paused;
         Session = s;
+        CvarJournal?.Track(s);
         SessionStarted?.Invoke(s);
         return s;
     }

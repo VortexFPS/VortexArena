@@ -31,12 +31,13 @@ internal sealed class LegacyDemoRig : IDisposable
     public readonly LegacyQcHost Services;
     public readonly LegacyDemoTimeline Timeline;
     public readonly NullLegacyPresentation Presentation;
+    public readonly LegacyDemoCvarJournal Journal;
     public readonly string WriteRoot = Path.Combine(Path.GetTempPath(), "va-legacytl-" + Guid.NewGuid().ToString("N"));
     public double Now = 1000;
     public int SessionsStarted;
     public readonly List<string> Events = new();
 
-    public LegacyDemoRig(string demoPath, DpDemoIndex? index = null, bool deterministic = true, bool holdAtEnd = true)
+    public LegacyDemoRig(string demoPath, DpDemoIndex? index = null, bool deterministic = true, bool holdAtEnd = true, double warmupSeconds = 1.0)
     {
         Assert.True(Vfs.MountGameDir(Path.Combine(TestPaths.RepoRoot, "data")));
         Interpreter = new ConfigInterpreter(Cvars, path => Vfs.Exists(path) ? Vfs.ReadText(path) : null);
@@ -48,6 +49,7 @@ internal sealed class LegacyDemoRig : IDisposable
         Services = new LegacyQcHost(Cvars, Vfs) { WriteRoot = WriteRoot, PrintSink = _ => { }, WarningSink = _ => { } };
         Presentation = new NullLegacyPresentation { FileExists = Services.FileExists };
         index ??= DpDemoIndex.Scan(demoPath);
+        Journal = new LegacyDemoCvarJournal(Cvars);
         Timeline = new LegacyDemoTimeline(index, () =>
             {
                 SessionsStarted++;
@@ -56,7 +58,7 @@ internal sealed class LegacyDemoRig : IDisposable
                 return s;
             },
             () => File.OpenRead(demoPath), () => Now)
-        { Deterministic = deterministic, HoldAtEnd = holdAtEnd };
+        { Deterministic = deterministic, HoldAtEnd = holdAtEnd, WarmupSeconds = warmupSeconds, CvarJournal = Journal };
         Timeline.Start();
     }
 
@@ -84,6 +86,7 @@ internal sealed class LegacyDemoRig : IDisposable
     public void Dispose()
     {
         Timeline.Dispose();
+        Journal.Dispose();
         Vfs.Dispose();
         if (Directory.Exists(WriteRoot)) Directory.Delete(WriteRoot, recursive: true);
     }
@@ -96,7 +99,7 @@ internal sealed class LegacyDemoRig : IDisposable
     /// clock, view, scores, precache tables) and the client program's memory - every named global and every field
     /// of every live entity, strings by their text.
     /// </summary>
-    public static List<string> Fingerprint(LegacyClientSession s, bool programMemory = true)
+    public static List<string> Fingerprint(LegacyClientSession s, bool programMemory = true, CvarService? cvars = null)
     {
         CultureInfo inv = CultureInfo.InvariantCulture;
         List<string> lines = new();
@@ -116,6 +119,14 @@ internal sealed class LegacyDemoRig : IDisposable
         for (int i = 0; i < st.ModelNames.Length; i++) if (st.ModelNames[i] is { } m) lines.Add($"model {i} {m}");
         for (int i = 0; i < st.SoundNames.Length; i++) if (st.SoundNames[i] is { } m) lines.Add($"sound {i} {m}");
         lines.Add($"messages {s.DemoMessages} frames {s.EntityFrames}");
+        if (cvars is not null)
+        {
+            // The cvar store the program reads (cvar, cvar_string, autocvars): what the recording set must be undone
+            // by a backward seek, and nothing else may differ.
+            List<string> names = new(cvars.Names);
+            names.Sort(StringComparer.Ordinal);
+            foreach (string name in names) lines.Add("cvar " + name + " \"" + cvars.GetString(name) + "\"");
+        }
         if (programMemory && s.Host is { } host)
         {
             QcVm vm = host.Vm;

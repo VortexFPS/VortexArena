@@ -196,7 +196,7 @@ public sealed class CsqcMessageHandler : IDpClientHandler
         if (Host is { } host) host.ParseStuffCmd(text);
         // "if(!prog->loaded) Cbuf_AddText": the csqc_* special case needs no mention here, because
         // without a program nothing is protected from being set.
-        else Console.AddText(text);
+        else Console.AddUntrustedText(text);   // [T81] the server's (or recording's) text, not the player's
     }
 
     // ---- payloads only the program can measure -----------------------------------------------------

@@ -95,7 +95,7 @@ public sealed class LegacyClientSession : IDisposable
         Presentation = presentation ?? throw new ArgumentNullException(nameof(presentation));
         // [T81] The program and the message handler see the presentation through a gate that drops what a demo seek
         // skips over (sounds, effects) and still answers what the program asks (LegacyQuietPresentation).
-        _programPresentation = new VortexArena.Legacy.Replay.LegacyQuietPresentation(presentation, () => FastForwarding);
+        _programPresentation = new VortexArena.Legacy.Replay.LegacyQuietPresentation(presentation, () => FastForwarding, () => _drawingUnseen);
         _options = options ?? new LegacyClientOptions();
         _sink = new Sink(this);
 
@@ -182,6 +182,19 @@ public sealed class LegacyClientSession : IDisposable
 
     private void Note(string text) => Event?.Invoke(text);
 
+    /// <summary>
+    /// [T81] The frame clock goes on from <paramref name="now"/>: the next <see cref="BeginFrame"/> advances by the
+    /// time since then. A demo timeline calls it after a seek, so the frame after a restart moves the clock as any
+    /// frame does (a new session's first frame otherwise counts as none, and the playback stalled a frame behind
+    /// where linear play would be) and the seconds a long seek took are not added to the next frame.
+    /// </summary>
+    public void ResumeFrameClock(double now)
+    {
+        if (!double.IsFinite(now)) return;
+        _lastFrame = now;
+        _clockStarted = true;
+    }
+
     /// <summary>CL_EstablishConnection.</summary>
     public void Connect(double now)
     {
@@ -266,7 +279,13 @@ public sealed class LegacyClientSession : IDisposable
             // [T81] The program's "real time" (cltime, gettime, and the one-second delay before a freed entity number
             // is handed out again) runs on the recording's clock: on the stopwatch, which entity number a new entity
             // got depended on how fast the machine played the recording, and a seek could not reproduce it.
-            _demoRealTime = () => State.Time;
+            // The clock stands still while the playback is paused or held at its end, but DarkPlaces' realtime does not:
+            // what the program does each drawn frame (entities it spawns and frees, HUD animations) needs a clock that
+            // runs while a frame is drawn. So the frames that do not move the recording add their wall time on top
+            // (_demoRealOffset) - a constant shift for everything after them, which leaves an unpaused playback's
+            // numbers as they were.
+            _demoRealOffset = 0;
+            _demoRealTime = () => State.Time + _demoRealOffset;
             _services.RealTimeSource = _demoRealTime;
         }
         Client.BeginDemo(now);
@@ -380,7 +399,9 @@ public sealed class LegacyClientSession : IDisposable
         DemoMessages++;
         _demoAngles1 = _demoAngles0;
         _demoAngles0 = message.ViewAngles;
-        Client.ReceiveDemoMessage(message.Data);
+        _recordingDepth++;
+        try { Client.ReceiveDemoMessage(message.Data); }
+        finally { _recordingDepth--; }
         return true;
     }
 
@@ -404,8 +425,82 @@ public sealed class LegacyClientSession : IDisposable
     // [T81] The recording's clock as the program's real time, while this session has it installed.
     private Func<double>? _demoRealTime;
 
+    // [T81] Wall seconds of the frames that drew without moving the recording (paused, held at the end).
+    private double _demoRealOffset;
+
+    // [T81] Depth of the calls that run the recording's code: a recorded message's parse (its stuffed text and the
+    // program's entry points) and the program's frames and start.
+    private int _recordingDepth;
+
+    /// <summary>
+    /// [T81] The program's "real time" in a seeded playback: the recording's clock, plus the wall time of every frame
+    /// drawn while it stood still. Null when the session does not set it (a live connection, an unseeded playback).
+    /// </summary>
+    public double? DemoRealTime => _demoRealTime?.Invoke();
+
+    /// <summary>
+    /// [T81] True while code that came with the recording is running and the player's own text is not: a recorded
+    /// message is being parsed (its stuffed text, the client program's entry points), the program is drawing or
+    /// starting, or a command from untrusted text (a stuffed line, the program's localcmd, or what either left
+    /// behind: an alias's rest, a deferred command) is running at any time. The demo time controls refuse to run
+    /// then; the cvars a recording sets then are undone by a backward seek (<see cref="Replay.LegacyDemoCvarJournal"/>).
+    /// </summary>
+    public bool RunningRecordingCode => _demo is not null
+        && (Console.ExecutingUntrustedText || (_recordingDepth > 0 && !Console.ExecutingPlayerText));
+
     // [T81] The newest svc_time of the recording read so far (NaN before the first of a level).
     private double _demoStamp = double.NaN;
+
+    /// <summary>[T81] Levels this session has begun (svc_serverinfo messages): the level of a recording it is in is
+    /// <c>LevelsBegun - 1</c>, which a timeline needs to read the clock (each level's server time starts over).</summary>
+    public int LevelsBegun { get; private set; }
+
+    // [T81] True while DrawUnseen runs: the program draws, nothing reaches the screen or the speakers.
+    private bool _drawingUnseen;
+
+    /// <summary>
+    /// [T81] One frame of the program drawing (<see cref="Draw"/>) with nothing of it seen or heard: the scene and 2D
+    /// drawing, the sounds and the effects are dropped (<see cref="Replay.LegacyQuietPresentation"/>). A demo seek's
+    /// warm-up: the last moment before the target is played with the program drawing, so what it keeps from frame to
+    /// frame (zoom and fade smoothing, the entities it spawns to draw names and tags) has run in as in play.
+    /// </summary>
+    public bool DrawUnseen(double frameTime)
+    {
+        bool fastForwarding = FastForwarding;
+        FastForwarding = true;
+        _drawingUnseen = true;
+        try { return Draw(frameTime); }
+        finally
+        {
+            _drawingUnseen = false;
+            FastForwarding = fastForwarding;
+        }
+    }
+
+    /// <summary>
+    /// [T81] One recorded frame further, exactly: the clock is put on the next stamp the recording holds (the one
+    /// linear play has read ahead) and the message after it is read ahead in turn, with the sounds and effects
+    /// played. Goes by the session's own parse, not by an index of the file, so a frame whose stamp is not the
+    /// first byte of its message is not skipped. False when there is no next frame (the end, or not signed on).
+    /// </summary>
+    public bool StepDemoFrame()
+    {
+        if (_demo is null || DemoAtEnd || Clock.TimeDemo || State.Signon < DpProtocol.Signons || Client.State != DpClientState.Connected) return false;
+        int level = LevelsBegun;
+        // The clock may stand on the newest stamp (a step before, or the end of a seek): then the next one has to be
+        // read first. A few reads at most: a message may carry no new stamp.
+        for (int attempt = 0; attempt < 64; attempt++)
+        {
+            if (Clock.ServerTime > Clock.Time)
+            {
+                FastForwardDemo(Clock.ServerTime, quiet: false);
+                return true;
+            }
+            if (FastForwardDemo(Clock.Time + 1e-6, quiet: false) == 0) return false;
+            if (LevelsBegun != level || DemoAtEnd || Client.State != DpClientState.Connected || State.Signon < DpProtocol.Signons) return true;
+        }
+        return false;
+    }
 
     /// <summary>
     /// [T81] The <c>time</c> the client program is told while it parses a recorded message, in a seeded playback
@@ -422,11 +517,26 @@ public sealed class LegacyClientSession : IDisposable
 
     /// <summary>
     /// [T81] Commands a recording's stuffed text may not run while it plays: the time controls (demo_seek and its
-    /// relatives, registered by the game on the same console). A text that names one is dropped whole. Without this,
-    /// a crafted recording could stuff <c>demo_seek 0</c> and replay itself forever - the reason DarkPlaces' own
-    /// <c>playdemo</c> is refused from a server's text too. Empty by default; the owner fills it.
+    /// relatives, registered by the game on the same console). A text that names one plainly is dropped whole and
+    /// noted. Without a refusal, a crafted recording could stuff <c>demo_seek 0</c> and replay itself forever - the
+    /// reason DarkPlaces' own <c>playdemo</c> is refused from a server's text too. Empty by default; the owner fills
+    /// it. This word filter is only the first line: the interpreter takes quoted names, <c>$cvar</c> expansion and
+    /// aliases, so the commands themselves must also ask <see cref="RefusesPlaybackCommand"/>, which goes by where
+    /// the command came from rather than how it is spelled.
     /// </summary>
     public ISet<string> DemoRefusedCommands { get; } = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// [T81] For a playback command's handler: true (and noted) when the command is being run by the recording -
+    /// its stuffed text or its client program, however spelled (<see cref="RunningRecordingCode"/>) - and must not
+    /// run. False for the player's own: typed, bound, a demo_at trigger, or called by the owner directly.
+    /// </summary>
+    public bool RefusesPlaybackCommand(string name)
+    {
+        if (!RunningRecordingCode) return false;
+        Note($"the recording ran the playback command \"{name}\" and it was refused");
+        return true;
+    }
 
     private bool AcceptStuffedText(string text)
     {
@@ -487,7 +597,10 @@ public sealed class LegacyClientSession : IDisposable
             double hostScale = _services.TryCvarFloat("host_timescale", out float h) && float.IsFinite(h) && h > 0 ? h : 1;
             Clock.ClientTimeScale = hostScale * (double.IsFinite(DemoSpeed) && DemoSpeed > 0 ? DemoSpeed : 1);
         }
-        Clock.Advance(frameTime, State.Paused || DemoPaused || DemoAtEnd);
+        bool frozen = State.Paused || DemoPaused || DemoAtEnd;
+        // [T81] A frame that does not move the recording still passes for the program's real time (see PlayDemo).
+        if (frozen && _demoRealTime is not null && double.IsFinite(frameTime)) _demoRealOffset += Math.Min(frameTime, 1.0);
+        Clock.Advance(frameTime, frozen);
         if (State.Signon >= DpProtocol.Signons) State.Time = Clock.Time;
     }
 
@@ -562,6 +675,13 @@ public sealed class LegacyClientSession : IDisposable
     public bool Draw(double frameTime)
     {
         if (Host is not { Initialized: true } host || State.Signon < DpProtocol.Signons) return true;
+        _recordingDepth++;
+        try { return DrawProgram(host, frameTime); }
+        finally { _recordingDepth--; }
+    }
+
+    private bool DrawProgram(CsqcHost host, double frameTime)
+    {
         // CL_Frame begins with CL_VM_PreventInformationLeaks.
         host.PreventInformationLeaks();
         Console.Execute();
@@ -667,6 +787,7 @@ public sealed class LegacyClientSession : IDisposable
             WorldError = null;
             Clock.Reset();
             _demoStamp = double.NaN;
+            LevelsBegun++;
             _lastSentMoveTime = 0;
             _mountsAtLevelStart = _options.Packages?.MountedCount ?? 0;
             Note($"level {State.WorldModel} (\"{State.WorldMessage}\"), {State.MaxClients} player slots");
@@ -754,14 +875,19 @@ public sealed class LegacyClientSession : IDisposable
                 // [T81] CSQC_Init's random numbers and every gettime the program reads come from the recording, so a
                 // restarted playback (a backward seek) starts the program exactly as the first one did.
                 host.SeedRandom(MixSeed(seed, DemoMessages, -1));
-                host.SetDirtyTime(() => State.Time);
+                host.SetDirtyTime(_demoRealTime ?? (() => State.Time));
             }
             long started = System.Diagnostics.Stopwatch.GetTimestamp();
-            bool ok = host.Init();
+            bool ok;
+            _recordingDepth++;
+            try { ok = host.Init(); }
+            finally { _recordingDepth--; }
             double seconds = System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalSeconds;
             Host = host;
             Handler.Host = host;
-            Console.Execute();
+            _recordingDepth++;
+            try { Console.Execute(); }
+            finally { _recordingDepth--; }
             ProgramSource = signon.CsprogsData is null ? _localSource : "downloaded";
             // CL_ParseDownload's "save to disk": a verified download goes to the owner's cache, once.
             if (signon.CsprogsData is not null && signon.CsprogsVerified)

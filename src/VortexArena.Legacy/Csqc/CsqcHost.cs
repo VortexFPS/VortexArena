@@ -558,7 +558,12 @@ public sealed partial class CsqcHost : IDisposable
     /// to draw before it got there. That is what makes "seek to t" and "play to t" agree (spec §8, owner bar "same
     /// picture after seek").
     /// </summary>
-    public void SeedRandom(int seed) => _core.Random = new Random(seed);
+    public void SeedRandom(int seed)
+    {
+        // In place: a seek reseeds once per recorded message, and a new Random each time was an allocation each.
+        if (_core.Random is VortexArena.Legacy.Replay.ReseedableRandom random) random.Reseed(seed);
+        else _core.Random = new VortexArena.Legacy.Replay.ReseedableRandom(seed);
+    }
 
     /// <summary>[T81] Replace the clock behind gettime(GETTIME_REALTIME / GETTIME_HIRES) and the frame start, as
     /// <see cref="CsqcHostOptions.DirtyTime"/> does at load: a demo timeline points it at the recording's clock so a
@@ -640,7 +645,7 @@ public sealed partial class CsqcHost : IDisposable
         }
         if (_fnParseStuffCmd == 0 || !CanRun)
         {
-            Console.AddText(text);
+            Console.AddUntrustedText(text);   // [T81] the server's (or recording's) text
             return;
         }
         EnterAsPlayer();

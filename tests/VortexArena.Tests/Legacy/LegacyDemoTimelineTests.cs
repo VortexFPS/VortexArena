@@ -76,8 +76,10 @@ public class LegacyDemoTimelineTests
 
     /// <summary>
     /// The heart of it: the state after seeking BACK to t (a restart and a silent read forward) is the state linear
-    /// play reaches at t - the engine's entity frames, the client state, and every global and entity field of the
-    /// client program, which ran its CSQC_Init and parsed every message again on the way.
+    /// play reaches at t - the engine's entity frames, the client state, the cvar store, and every global and entity
+    /// field of the client program, which ran its CSQC_Init and parsed every message again on the way. Without
+    /// warm-up frames and without drawing on either side: this is the READ half of the bar, exact to the bit. (The
+    /// drawn half - the picture - is <see cref="Seek_DrawsThePictureOfLinearPlay"/>.)
     /// </summary>
     [Theory]
     [InlineData(Orchestra, 20.0)]
@@ -88,9 +90,9 @@ public class LegacyDemoTimelineTests
         DpDemoIndex index = DpDemoIndex.Scan(path);
         using LegacyDemoRig linear = new(path, index);
         double reached = linear.PlayTo(target);
-        List<string> expected = LegacyDemoRig.Fingerprint(linear.Session);
+        List<string> expected = LegacyDemoRig.Fingerprint(linear.Session, cvars: linear.Cvars);
 
-        using LegacyDemoRig seeking = new(path, index);
+        using LegacyDemoRig seeking = new(path, index, warmupSeconds: 0);
         seeking.PlayTo(target * 2);
         Stopwatch sw = Stopwatch.StartNew();
         Assert.True(seeking.Timeline.Seek(reached));
@@ -98,7 +100,7 @@ public class LegacyDemoTimelineTests
         Assert.True(seeking.Timeline.LastSeek.Restarted);
         Assert.Equal(2, seeking.SessionsStarted);
         Assert.Equal(reached, seeking.Timeline.Time, 6);
-        List<string> actual = LegacyDemoRig.Fingerprint(seeking.Session);
+        List<string> actual = LegacyDemoRig.Fingerprint(seeking.Session, cvars: seeking.Cvars);
         Assert.True(expected.SequenceEqual(actual), LegacyDemoRig.Diff(expected, actual));
         Assert.True(expected.Count > 1000, $"the fingerprint holds the program's memory ({expected.Count} lines)");
     }
@@ -111,37 +113,79 @@ public class LegacyDemoTimelineTests
         using LegacyDemoRig linear = new(path, index);
         double reached = linear.PlayTo(45);
 
-        using LegacyDemoRig seeking = new(path, index);
+        using LegacyDemoRig seeking = new(path, index, warmupSeconds: 0);
         seeking.PlayTo(5);
         Assert.True(seeking.Timeline.Seek(reached));
         Assert.False(seeking.Timeline.LastSeek.Restarted);
         Assert.Equal(1, seeking.SessionsStarted);
-        List<string> expected = LegacyDemoRig.Fingerprint(linear.Session), actual = LegacyDemoRig.Fingerprint(seeking.Session);
+        List<string> expected = LegacyDemoRig.Fingerprint(linear.Session, cvars: linear.Cvars), actual = LegacyDemoRig.Fingerprint(seeking.Session, cvars: seeking.Cvars);
         Assert.True(expected.SequenceEqual(actual), LegacyDemoRig.Diff(expected, actual));
     }
 
     /// <summary>
-    /// With the program drawing every frame, a seek (which does not draw the frames it skips) reproduces everything
-    /// the recording networked - entity frames and the client state - but not the program's own per-frame scratch
-    /// (the entity numbers its drawing allocated, its fps counters): what the program does between messages is a
-    /// function of how many frames were drawn. What is drawn after the seek starts from the recording's state.
+    /// The owner's bar as the game meets it - both sides DRAWING every frame, as the game always does: the first
+    /// frame drawn after a seek (back, and forward) puts on screen what linear play puts on screen at that instant -
+    /// every entity the program submits (model, place, pose, frame, look), every view property, every HUD text,
+    /// picture and fill - and the networked state and the cvar store agree. The program's memory is NOT compared
+    /// here: which entity NUMBERS its drawing allocated depends on how many frames it drew (a seek draws only its
+    /// warm-up), so the one thing normalised in the picture is the number of the entity a model is tagged to.
+    /// Without the warm-up the picture differed: Xonotic's zoom smoothing starts from "zoomed in" in a program that
+    /// never drew, and the first half second after a seek had a different field of view.
     /// </summary>
+    [Theory]
+    [InlineData(15.0, 30.0)]   // back: a restart
+    [InlineData(100.0, 30.0)]  // forward, from 30 s
+    [InlineData(200.0, 230.0)] // back, longer
+    public void Seek_DrawsThePictureOfLinearPlay(double target, double from)
+    {
+        string path = LegacyDemoRig.BundledDemo(Orchestra);
+        DpDemoIndex index = DpDemoIndex.Scan(path);
+        using LegacyDemoRig linear = new(path, index);
+        double reached = linear.PlayTo(target, draw: true);
+        using LegacyDemoRig seeking = new(path, index);
+        seeking.PlayTo(from, draw: true);
+        Assert.True(seeking.Timeline.Seek(reached));
+        Assert.Equal(target < from, seeking.Timeline.LastSeek.Restarted);
+        Assert.Equal(reached, seeking.Timeline.Time, 6);
+
+        List<string> expectedState = LegacyDemoRig.Fingerprint(linear.Session, programMemory: false, cvars: linear.Cvars);
+        List<string> actualState = LegacyDemoRig.Fingerprint(seeking.Session, programMemory: false, cvars: seeking.Cvars);
+        Assert.True(expectedState.SequenceEqual(actualState), "networked state and cvars:\n" + LegacyDemoRig.Diff(expectedState, actualState));
+
+        // The next frame, drawn on both: the picture.
+        linear.Presentation.PictureLog = new();
+        seeking.Presentation.PictureLog = new();
+        linear.Frame(draw: true);
+        seeking.Frame(draw: true);
+        Assert.Equal(linear.Timeline.Time, seeking.Timeline.Time, 9);
+        List<string> expected = Normalise(linear.Presentation.PictureLog), actual = Normalise(seeking.Presentation.PictureLog);
+        _output.WriteLine($"{expected.Count} picture lines; seek {seeking.Timeline.LastSeek}");
+        Assert.True(expected.Count > 20, "the frame draws something: " + string.Join(" | ", expected));
+        Assert.True(expected.SequenceEqual(actual), "the picture:\n" + LegacyDemoRig.Diff(expected, actual));
+        Assert.Equal(0, seeking.Session.FramesFaulted);
+
+        static List<string> Normalise(List<string> picture) =>
+            picture.Select(line => System.Text.RegularExpressions.Regex.Replace(line, @" t\d+/", " t#/")).ToList();
+    }
+
+    /// <summary>The same seek without the warm-up lands on a different field of view: what the warm-up is for.</summary>
     [Fact]
-    public void SeekBack_WhileDrawing_ReachesTheNetworkedStateOfLinearPlay()
+    public void Seek_WithoutWarmup_StartsTheProgramsSmoothingOver()
     {
         string path = LegacyDemoRig.BundledDemo(Orchestra);
         DpDemoIndex index = DpDemoIndex.Scan(path);
         using LegacyDemoRig linear = new(path, index);
         double reached = linear.PlayTo(15, draw: true);
-        using LegacyDemoRig seeking = new(path, index);
+        using LegacyDemoRig seeking = new(path, index, warmupSeconds: 0);
         seeking.PlayTo(30, draw: true);
         Assert.True(seeking.Timeline.Seek(reached));
-        List<string> expected = LegacyDemoRig.Fingerprint(linear.Session, programMemory: false);
-        List<string> actual = LegacyDemoRig.Fingerprint(seeking.Session, programMemory: false);
-        Assert.True(expected.SequenceEqual(actual), LegacyDemoRig.Diff(expected, actual));
-        // And it plays on from there, drawing.
+        linear.Presentation.PictureLog = new();
+        seeking.Presentation.PictureLog = new();
+        linear.Frame(draw: true);
         seeking.Frame(draw: true);
-        Assert.Equal(0, seeking.Session.FramesFaulted);
+        static string? Fov(List<string> picture) => picture.LastOrDefault(l => l.StartsWith("view 8 ", StringComparison.Ordinal));
+        Assert.NotNull(Fov(linear.Presentation.PictureLog));
+        Assert.NotEqual(Fov(linear.Presentation.PictureLog), Fov(seeking.Presentation.PictureLog));
     }
 
     [Fact]
@@ -231,17 +275,28 @@ public class LegacyDemoTimelineTests
     [Fact]
     public void Step_MovesByRecordedFramesAndPauses()
     {
-        using LegacyDemoRig rig = new(LegacyDemoRig.BundledDemo(Orchestra));
+        string path = LegacyDemoRig.BundledDemo(Orchestra);
+        DpDemoIndex index = DpDemoIndex.Scan(path);
+        using LegacyDemoRig rig = new(path, index);
         rig.PlayTo(8);
         List<ReplayDiscontinuity> seen = new();
         rig.Timeline.Discontinuity += seen.Add;
         double from = rig.Timeline.Time;
-        double expected = rig.Timeline.Index.StepFrom(from, 3);
         Assert.True(rig.Timeline.Step(3));
         Assert.True(rig.Timeline.Paused);
-        Assert.Equal(expected, rig.Timeline.Time, 4);
+        double stepped = rig.Timeline.Time;
+        // The first step finishes the frame the playhead is in, the next two are whole recorded frames.
+        Assert.InRange(stepped - from, 2 * index.TickSeconds + 1e-6, 3 * index.TickSeconds + 1e-6);
         Assert.Empty(seen);                    // forward steps play through: no jump
         Assert.Equal(1, rig.SessionsStarted);
+
+        // A step lands where a seek to the same instant does: the same frames read, the same program state.
+        using LegacyDemoRig seeking = new(path, index, warmupSeconds: 0);
+        seeking.PlayTo(2);
+        Assert.True(seeking.Timeline.Seek(stepped));
+        List<string> expected = LegacyDemoRig.Fingerprint(seeking.Session), actual = LegacyDemoRig.Fingerprint(rig.Session);
+        Assert.True(expected.SequenceEqual(actual), LegacyDemoRig.Diff(expected, actual));
+
         double back = rig.Timeline.Index.StepFrom(rig.Timeline.Time, -1);
         Assert.True(rig.Timeline.Step(-1));
         Assert.Equal(back, rig.Timeline.Time, 4);
@@ -250,6 +305,50 @@ public class LegacyDemoTimelineTests
         Assert.Equal(ReplayDiscontinuityKind.Step, Assert.Single(seen).Kind);
         for (int i = 0; i < 10; i++) rig.Frame();
         Assert.Equal(back, rig.Timeline.Time, 4);
+    }
+
+    /// <summary>
+    /// On the larger recording only about half the messages begin with their stamp, so the index sees only every
+    /// other frame in places. A forward step goes by the session's own parse and moves exactly one recorded frame.
+    /// </summary>
+    [Fact]
+    public void Step_OnKeybench_NeverSkipsARecordedFrame()
+    {
+        using LegacyDemoRig rig = new(LegacyDemoRig.BundledDemo(Keybench));
+        rig.PlayTo(20);
+        double tick = rig.Timeline.TickSeconds;
+        double last = rig.Timeline.Time;
+        for (int i = 0; i < 60; i++)
+        {
+            Assert.True(rig.Timeline.Step(1));
+            double now = rig.Timeline.Time;
+            Assert.InRange(now - last, 1e-6, 1.5 * tick);
+            Assert.Equal(rig.Session.Clock.Time, rig.Session.Clock.ServerPrevTime, 6);   // on a recorded stamp
+            last = now;
+        }
+    }
+
+    /// <summary>
+    /// Paused, or held on the last frame, the recording's clock stands still but the program keeps drawing; its
+    /// "real time" (gettime, and the one-second wait before a freed entity number is used again) keeps running, as
+    /// DarkPlaces' realtime does. On the recording's clock alone, every frame's freed entities stayed too young to
+    /// reuse and the program's entity count grew every frame.
+    /// </summary>
+    [Fact]
+    public void Paused_TheProgramsRealTimeRunsAndItsEntitiesDoNotGrow()
+    {
+        using LegacyDemoRig rig = new(LegacyDemoRig.BundledDemo(Orchestra));
+        rig.PlayTo(20, draw: true);
+        rig.Timeline.Paused = true;
+        double clock = rig.Timeline.Time;
+        double real = rig.Session.DemoRealTime!.Value;
+        for (int i = 0; i < 120; i++) rig.Frame(draw: true);
+        int edicts = rig.Session.Host!.Vm.NumEdicts;
+        for (int i = 0; i < 600; i++) rig.Frame(draw: true);
+        Assert.Equal(clock, rig.Timeline.Time);
+        Assert.InRange(rig.Session.DemoRealTime!.Value - real, 11.9, 12.1);   // 720 frames of 1/60 s
+        Assert.InRange(rig.Session.Host!.Vm.NumEdicts, 0, edicts + 8);
+        Assert.Equal(0, rig.Session.FramesFaulted);
     }
 
     [Fact]

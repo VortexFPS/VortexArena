@@ -315,7 +315,7 @@ What the capture does for it (spec `video-capture.md` §11.7):
 | Animated surfaces, lighting, shading | identical | may differ (GPU rounding) |
 | The sound mix | Movie Maker's lockstep mix; expected identical, not yet compared | may differ |
 | A clip with client mods on (`cl_allow_mods 1`) | not promised (a mod's CPU budget is wall time) | not promised |
-| Legacy `.dem` playback | capture not offered yet | |
+| Legacy `.dem` playback | not promised: the recording's state at each frame repeats; the legacy presentation's own clocks are not audited (see [Capturing a `.dem`](#capturing-a-dem-legacy-recordings)) | not promised |
 
 Nothing here has been checked against two real renders yet: compare two runs with `--capture-hashes` before
 relying on it (the spec keeps the list of what was only reasoned about).
@@ -358,6 +358,12 @@ What differs from a native demo:
   before the clip's seek) are thrown away by the seek's restart, not audited one by one. The legacy presentation's
   own clocks (sky scroll, its model animation lerp) were not audited the way the native ones were; check with
   `--capture-hashes` before relying on two renders matching.
+- **What it shares with every capture.** It rehearses (plays the pre-roll and the clip once, uncaptured, first), its
+  particles are seeded and restart at the seek, and animated shaders run on the capture clock, as for a native demo.
+  Instead of the native demo's asset scan it loads the level's whole DarkPlaces precache list (every model and sound
+  the level names) before the clip. The Export dialog passes your current `cl_actioncam_*` values on to the render,
+  as `capture run` does; the view settings (`fov`, `chase_*`, `cl_bob*`, ...) of a `.dem` are the legacy session's
+  own, so the render uses your saved legacy configuration for them.
 
 A render child that stops responding is stopped by the runner within about three minutes (it prints a heartbeat
 line every 20 s; the runner stops a child that prints nothing for 180 s), so a hung render does not hold its

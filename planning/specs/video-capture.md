@@ -630,8 +630,9 @@ the pin). The console's `capture run` and the Demos menu's Export both pass them
 partials build the replay's visuals), `game/modding`, `game/console` and the files directly in `game/`, and in `src/`
 the Godot-free visual code (`VortexArena.Engine/Particles`, `/Audio`, `/Effects`, `/Rendering`,
 `VortexArena.Common/Presentation`, `VortexArena.Formats/Materials`, `VortexArena.Decor`). Every `game/` folder is
-either scanned or listed with a reason (`game/legacy`: not yet; `game/menu`, `game/editor`, `game/vmap`: never drawn
-in a render child), and a test fails on a new folder that is neither. Missing folders fail the tests
+either scanned or listed with a reason (`game/legacy`: not yet, apart from the `.dem` capture drive, see §11.8;
+`game/menu`, `game/editor`, `game/vmap`: never drawn in a render child), and a test fails on a new folder that is
+neither. Missing folders fail the tests
 (`RequireSources`) instead of passing with nothing scanned. Exceptions are annotations on the line that reads the
 clock or draws the number, `// capture-audit: <reason>` (or alone on the line above), replacing the per-file count
 allowlist, which let a new read slip in wherever an old one went. There is no file-wide exception (an earlier
@@ -650,7 +651,7 @@ annotate each read. An annotation that excuses nothing fails as stale.
 | Assets on screen | bit-identical on one machine/build | scan + preload + rehearsal + asset gate; a pipeline compiled mid-clip would still land on a driver-chosen frame |
 | Sound mix | expected identical, not compared yet | Movie Maker lockstep |
 | Mods (`cl_allow_mods 1`) | not promised | a mod call's CPU budget is wall time |
-| Legacy `.dem` | capture not offered | presentation not audited |
+| Legacy `.dem` | not promised (offered since §11.8) | the drive is audited and repeats the recording's state; the presentation is not audited |
 
 **The harness** (`CaptureDeterminismHarness`) runs the capture drive headless with the shipped pieces in NetGame's
 order (plan over a real `DemoPlayback`, real `ReplayVisualSeeding`, a real `SimulationLoop` at the fixed delta whose
@@ -693,7 +694,8 @@ rehearsal when asked for) into the raw AVI, which the trim drops; budget that di
   `ParticleCapturePolicy`, `CaptureAssetScan`) have. The manual checks in the owner's checklist cover the rest.
 - `game/legacy` is not audited: `GodotLegacyPresentation.cs` derives the `r_showtoggle` phase from `Time.GetTicksMsec`,
   `GodotLegacyPresentation.Scene.cs` holds scene builds for a wall-clock read grace, the precache has a wall-clock
-  budget. All three must move to the capture clock before `.dem` capture is offered.
+  budget. `.dem` capture is offered anyway (§11.8, owner decision): all three must move to the capture clock before
+  its frames can be promised bit-identical. The `.dem` capture drive itself is scanned (`LegacyCaptureDriveFiles`).
 - Mods: a mod's per-call CPU budget is wall time (`cl_allow_mods 0` for captures is the safe setting).
 - Audio: the identical-sound start offset is seeded; the mix itself is Movie Maker's lockstep, not compared yet.
 - Legacy `.dem` capture: offered since §11.8; its presentation's own clocks were not audited (see there).
@@ -758,7 +760,27 @@ runner, the job file, the trim, the transcode and the watchdogs are unchanged; w
   (the Demos tab says "Preparing …" meanwhile), hashes while it copies (one pass, no second copy in memory), refuses
   recordings over 1 GiB, and is remembered for the process (`CaptureDemoStagingCache`), so reopening the dialog
   does not read the recording again.
+- **With the hardening (§11.7)** (merge of T65 hardening and T75, 2026-12-17): a `.dem` render child rehearses like
+  every other (`CaptureRenderJob.Rehearse` is always true; `LegacyCaptureRehearsalTests` drives the plan with the
+  rehearsal over a bundled recording and finds the clip's first frame independent of the rehearsal and of the frames
+  before it, because every seek restarts the recording). At its seek, after reseeding the visual streams, it restarts
+  the watched particle nodes and sweeps the scene shaders onto the capture clock as the native replay's discontinuity
+  does (`DeterministicParticles.ResetAtDiscontinuity`, `DeterministicShaders.SweepAtDiscontinuity`; the audit's
+  `Every_Capture_Seek_Restarts_The_Particles_And_Sweeps_The_Shaders` holds both drives to it). The particle hook,
+  the shader hook and the shader clock are installed by `VideoCaptureHook` in any render child, so they apply as is.
+  **Preload**: `CaptureAssetScan` reads the native format only; a `.dem` gets DarkPlaces' own equivalent instead, the
+  level's precache lists (every model and sound the server and client program named) loaded and pipeline-warmed
+  before the level begins (`GodotLegacyPresentation.Precache.cs`), which the positioning puts on the clip's level and
+  the plan's asset gate (`SceneSettled`) waits for. **Camera pins**: the Demos menu's Export passes the session's
+  camera tunables for a `.dem` too; the legacy session reads `cl_actioncam_*` from its own store, seeded from the
+  player's store that the pins set, so those reach the camera. The view tunables a native replay pins (`fov`,
+  `chase_*`, `cl_bob*`, `v_kick*`, ...) are DarkPlaces cvars in the legacy session's own store, which the pins do not
+  set: a `.dem` render frames the view with the saved legacy configuration, and `cl_camera_follow_grace` is not read
+  by the legacy follow director. **Audit**: the drive (`LegacyGame.Capture.cs`, `LegacyCaptureTimeline`,
+  `LegacyDemoTimeline`, `LegacyRestartWorldKeeper`) is scanned for unseeded randomness and wall-clock reads like the
+  native visual code (the timeline's seek report times itself, annotated), and `LegacyCaptureView` joins the camera
+  audit; the rest of `game/legacy` stays "not yet" with its reason.
 - Tests: `LegacyCaptureTimelineTests`, `LegacyCaptureLevelTests` (positioning, the level keeper, the restart's
   target level, the capture camera's clean start), `LegacyCaptureViewTests`, `LegacyDemoCaptureLaunchTests`,
-  `CaptureDemoStagingTests`.
+  `CaptureDemoStagingTests`, `LegacyCaptureRehearsalTests`.
 

@@ -76,7 +76,8 @@ public sealed class CaptureExportForm
     /// <summary>The camera-path script (a <c>.xgcs</c> path), or empty.</summary>
     public string ScriptPath { get; set; } = "";
 
-    /// <summary>Everything else (ffmpeg, warm-up, pre-roll, rehearsal, bookmark pre/post) from the cvars.</summary>
+    /// <summary>Everything else (ffmpeg, warm-up, pre-roll, bookmark pre/post) from the cvars. Every capture rehearses
+    /// (CaptureRenderJob.Rehearse); it is not a setting.</summary>
     public CaptureSettings Base { get; set; } = new();
 
     /// <summary>

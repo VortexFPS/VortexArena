@@ -75,6 +75,7 @@ public sealed partial class ServerNet
             _demoScoreInfoHash = 0;
             _demoRoundStarted = _world.Rounds is { IsRoundStarted: true };
             _demoWarmup = _world.Warmup.WarmupStage;
+            _lastMatchStateKey = ""; // send (and so record) the match clock this tick, not at the next heartbeat
         }
 
         // View angles (QC v_angle): where every in-game player LOOKS — the body's networked angles carry no pitch.

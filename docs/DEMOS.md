@@ -144,7 +144,7 @@ What a render child is given, and refuses:
 | `--capture-size <W>x<H>` | Window/movie size; `0` = the default window size. mp4/ogv are padded to even sizes. |
 | `--capture-format avi\|mp4\|ogv` | When the output has no extension (must not contradict it). |
 | `--capture-view <view>` | Fixed for the whole clip: `auto` (default: follow the recorded player with the lowest id, else free-fly), `follow:<id\|name>` (an id or name in the demo's roster; anything else fails and lists the roster), `freefly[:x y z pitch yaw]`, `director:<name>` (any `camera_director list` entry; `director:action` is the action camera). |
-| `--capture-script <path.xgcs>` | A camera-path script as the view (T75). **Reserved:** the flag is validated and wired, but this build has no script player yet, so such a clip fails with a message saying so. |
+| `--capture-script <path.xgcs>` | A camera-path script as the view (T75; see [Camera paths](#camera-paths-t75-scripted-cameras-over-a-demo) below). With no `--capture-range` or `--capture-bookmark`, the clip is the script's own span (first shot start to last shot end), not the whole demo. The script is evaluated over a private reader of the demo file at each frame's demo time, so two renders are identical. A script that does not load is an error, with the reasons in the log; a script made for another demo (name, build parity, length) renders with a warning. |
 | `--capture-quality <0..1>` | mp4 CRF (1 → 12, 0.75 → 18, 0 → 36) / ogv quality. The AVI's own MJPEG quality is the project's Movie Maker setting (`editor/movie_writer/*` in `project.godot`; not set per clip). |
 | `--capture-ffmpeg <path>` | ffmpeg to use (default `capturevideo_ffmpeg`, `ffmpeg` on PATH). |
 | `--capture-keep-avi` | Keep the trimmed AVI after a transcode. |
@@ -258,3 +258,111 @@ line every 20 s; the runner stops a child that prints nothing for 180 s), so a h
 memory for hours.
 
 ---
+
+## Camera paths (T75): scripted cameras over a demo
+
+Spec: `planning/specs/cinematic-playback-scripts.md`. A camera-path script (`.xgcs`, JSON) is a list of **shots**
+over demo time, each with its own camera:
+
+| Source | Camera |
+|---|---|
+| `cinematic` | Keyframes: position on a time-aware Catmull-Rom spline, orientation slerped, per-key ease (`linear`, `in` = slow start, `out` = slow end, `inout`). A key may **look at** a player (it aims at their eye, wherever they are). A key without a fov keeps the last one set. |
+| `static` | One fixed pose (look-at honoured). |
+| `follow` | A player: `firstperson` (their eye and their recorded view angles on a v3 demo, body yaw on a v2 one) or `chase` (behind and above, smoothed over `chaseSmoothing` seconds, pulled in by walls). |
+| `director` | A time-pure camera director by name (default `action`, the T79 action camera, once it ships). |
+
+Each shot **cuts** in, or **blends** in over `blendSeconds` from the previous shot. Where a shot cannot be shown
+(its player is not in the demo at that time, an unknown source), the previous shot is held; gaps between shots and
+the time after the script hold the shot before. Script ids are the demo's recorded player ids (`campath_info`
+names them).
+
+**Editing in a replay (console, cfg, aliases).** Everything is a console command, so it binds, aliases and runs
+from `demo_at` macros. Times are seconds, `m:ss`, `±rel` or `now`. A key is `n` (in the shot at the playhead, or
+the one `campath_shot select` picked) or `shot.n`.
+
+```
+campath_new intro                       // a new script bound to the playing demo (file, build parity, length)
+campath_key add                         // key the camera's current pose at the time on screen
+campath_key add 1:02.5 0 0 128 10 90    // or explicit: t x y z pitch yaw [roll] [fov]
+campath_key insert 2                    // a key half way between key 2 and the next, on the curve
+campath_key set 2 here | pos x y z | ang p y [r] | fov 90 | ease inout | lookat Pika | lookat none | time 64
+campath_key move 2 1:05                 // campath_key delete 2
+campath_shot add follow Pika firstperson from 1:10 to 1:18
+campath_shot add static from now to +4  // the camera's current pose, held
+campath_shot add director action        // from the playhead
+campath_shot blend 0.5 3                // shot 3 crossfades in over 0.5 s; campath_shot cut 3
+campath_shot range 3 1:10 1:20          // campath_shot set 3 view chase | distance 200 | smoothing 0.5
+campath_play start                      // preview from the script's start (campath_play 1:00 from a time)
+campath_stop                            // back to the camera you had before campath_play
+campath_goto 2.1                        // pause, seek to shot 2's key 1, put the camera there to adjust it
+campath_record 30                       // record your flying at 30 Hz of demo time while the demo plays…
+campath_record stop                     // …and bake it into keys (±4 units, ±1.5 degrees; `stop 2 0.5` for tighter)
+campath_save                            // <user>/demos/scripts/intro.xgcs; campath_load intro; campath_list
+campath_info [shot]                     // the shots, or one shot's keys
+```
+
+`campath_save` always writes a `.xgcs` file and refuses `..` in a relative name. A recording cannot run campath
+commands itself (in `.dem` playback they are refused from stuffed text). Load warnings name a demo, build or length
+mismatch; the script still loads (a renamed demo is the same demo).
+
+Preview and capture see the same frames: the preview evaluates the script at the demo time of the picture on
+screen, over the same private reader of the demo file that a `--capture-script` render uses. Pausing holds the
+camera still.
+
+### Undo, selection and the unsaved-changes guard
+
+```
+campath_undo / campath_redo             // every campath edit (keys, shots, a recording bake, new, load) undoes
+campath_select 0.2 | next | prev | none // select a key; then 'sel' names it: campath_key delete sel
+campath_key move sel +0.5 fit           // retime; 'fit' keeps it between the neighbouring shots and re-spans
+                                        //   a keyed shot that started/ended on that key (what a timeline drag runs)
+campath_shot toggle 2                   // shot 2: cut <-> blend (0.5 s, or the blend time it had)
+campath_play toggle                     // preview, or stop the preview
+```
+
+`campath_new` or `campath_load` over unsaved edits refuses once and says so; run the same line again to discard
+them (and `campath_undo` still brings them back). A replay (native or `.dem`) that ends with unsaved edits writes
+them to `<user>/demos/scripts/autosave/<name>.xgcs` and says where. An earlier autosave is never overwritten: the
+next one for the same name is `<name>-2.xgcs`, then `-3`, and so on. Delete old autosaves yourself. Leaving a
+replay while a preview runs puts `cl_camera_director` back to what it was before the preview.
+
+### The editor (`campath_edit`)
+
+`campath_edit` (again, or `campath_edit 0`, to close) opens the camera-path editor in a native replay: a panel on
+the right, a keyframe strip over the replay bar's timeline, and the path drawn in the world (the spline in orange,
+a cross and a view ray per key, the selected key in yellow, drawn through walls). Nothing of it appears in a video
+capture.
+
+- **Timeline strip.** A tick per key, a line per shot start (blue with a bar for a blend). Click a key to select
+  it, drag it to retime it (one `campath_key move … fit` on release, so one undo step), double-click it to go to it.
+- **Panel.** The script name (`*` = unsaved), + Key / Set here / Delete, previous and next key, Go to, Undo / Redo
+  (with what the next undo would undo), Preview / Stop, Save, + Static, and the shot list: each row goes to its
+  shot, switches it between Cut and Blend, or deletes it. Every button runs a console line (hover it to see which).
+- **Flying and pointing.** The editor opens with the cursor free for the panel. **C** (`campath_edit cursor`)
+  swaps to flying the camera with the mouse and back; the editor's keys work in both.
+
+The editor has its own key layer, active only while it is open and checked before the replay layer:
+
+| Key | Command | | Key | Command |
+|---|---|---|---|---|
+| K | `campath_key add` | | Z | `campath_undo` |
+| H | `campath_key set sel here` | | X | `campath_redo` |
+| Del | `campath_key delete sel` | | O | `campath_play toggle` |
+| G | `campath_goto sel` | | V | `campath_shot toggle` |
+| N / B | `campath_select next` / `prev` | | F5 | `campath_save` |
+| C | `campath_edit cursor` | | | |
+
+`campath_bind <key> <command…>` changes it (`campath_bind` alone lists it), `campath_unbind <key>|all|defaults`.
+Movement keys are left alone on purpose: flying the camera is how keys are set.
+
+### From the Demos menu
+
+Highlight a native (`.xgd`) demo in the menu's Demos tab and the scripts bound to it are listed below it (those in
+`demos/scripts/` whose binding names that demo file, autosaves included). A script made over a different recording
+with the same file name (its build or length does not match the demo) is listed last and marked
+`(other recording?)`; select it to see why. **Play with script** replays the demo and previews the script. **Export video** queues `capture demo <demo>-<script> script=<file>` with your
+`capturevideo_*` settings and starts the capture runner (the video covers the script's span; output in
+`capturevideo_dir`). Rendering starts a second game client in the background. `.dem` demos have no script list.
+
+Not in this build: an "Add cut" picker in the panel (use `campath_shot add follow <who>` or a bind), a
+numeric keyframe table in the menu, and scripts for `.dem` demos from the menu.

@@ -63,6 +63,14 @@ player's own view angles for what they look at (other players: their body's faci
 `cl_actioncam_*` cvars (registered by the playback itself, so they can be set and Tab-completed in the session
 console even when no native game ran first). Live connections to stock servers do not offer it yet. Spec: `planning/specs/demo-replay-and-spectator.md` §19.
 
+**Camera paths (T75)** work over a `.dem` too: the `campath_*` commands (see
+[Demos & Video Capture → Camera paths](DEMOS.md#camera-paths-t75-scripted-cameras-over-a-demo)) build and preview a
+script against the recording's timeline, and `camera_director campath` (or `campath_play`) plays it. Player ids are
+the recording's entity numbers (1 to maxclients; names come from the scoreboard). Two differences from `.xgd`: a
+DarkPlaces playback only knows "now", so chase smoothing is off and a blend looks back at the present; and video
+capture (`--capture-script`) renders native `.xgd` demos only. A script saved over a `.dem` records `"kind": "dem"`
+and warns when loaded over an `.xgd` (and the other way round). The recording itself cannot run campath commands.
+
 The same time controls and camera directors work on native `.xgd` demos; see [Demos & Video Capture](DEMOS.md).
 
 ## DarkPlaces Software Audio Mixer

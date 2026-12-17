@@ -923,6 +923,7 @@ public sealed partial class NetGame : Node3D
         }
         if (IsReplay)
             _botCount = 0;
+        TakeMenuReplayScript(); // [T75] the Demos menu's "Play with script", if it names this demo (NetGame.CampathMenu.cs)
 
         // --- collision: load the map's BSP collision (or .vmap when no .bsp exists / .vmap explicitly requested),
         //     else a flat test floor. Keep existing .bsp loading 100% untouched when a .bsp is present. ---
@@ -2070,6 +2071,7 @@ public sealed partial class NetGame : Node3D
         mods.MatchProvider = ModMatch;
         mods.TimeProvider = () => _client?.LatestServerTime ?? 0.0;
         mods.SoundLoader = path => _assets?.LoadSound(path);
+        WireModPresentation(mods); // [T75] mod camera + local replay control (NetGame.ModCamera.cs)
     }
 
     /// <summary>Takes this match's state away from the mod layer again - unless a newer match has already installed its own.</summary>
@@ -2083,6 +2085,7 @@ public sealed partial class NetGame : Node3D
         mods.MatchProvider = null;
         mods.TimeProvider = null;
         mods.SoundLoader = null;
+        UnwireModPresentation(mods); // [T75]
     }
 
     private ModLocalPlayerState? ModLocalPlayer()
@@ -4571,6 +4574,7 @@ public sealed partial class NetGame : Node3D
         EndReplayVisuals(); // [T65] NetGame.Replay.cs
         _demoPlayback?.Dispose();
         _demoPlayback = null;
+        DisposeCampath(); // [T75] the camera-path sampler's private reader of the same demo
 
         if (_client is not null)
         {
@@ -14035,7 +14039,8 @@ public sealed partial class NetGame : Node3D
                                  || (_editorOrtho?.IsOpen ?? false) || EditorMenuOpen || EditorDialogOpen
                                  || EditorSettingsOpen
                                  || (_editorHudShell?.PointerVisible ?? false)
-                                 || (_editorHudShell?.IsAnyOverlayOpen ?? false);
+                                 || (_editorHudShell?.IsAnyOverlayOpen ?? false)
+                                 || CampathEditorPointing; // [T75] the camera-path editor panel (NetGame.CampathEditor.cs)
 
     /// <summary>True while the unified Map Editor Settings dialog is open (backlog S1).</summary>
     private bool EditorSettingsOpen

@@ -70,7 +70,7 @@ public sealed class CaptureDeterminismAuditTests
         ["client/particles/SdfCollisionService.cs"] = (1, "build-time measurement for the log"),
         ["hud/HudManager.cs"] = (3, "the redraw cap, off under capture (every panel redraws every frame)"),
         ["hud/HudConfigEditor.cs"] = (1, "the HUD editor (not in a replay)"),
-        ["modding/ModLayer.cs"] = (3, "the mod offer's consent timeouts and the per-call CPU budget; IModHost.Time is VisualClock"),
+        ["modding/ModLayer.cs"] = (4, "the mod offer's consent timeouts, the per-call CPU budget and (T75) the camera API's rate limits; IModHost.Time is VisualClock"),
         ["audio/DpAudio.cs"] = (19, "mixer latency measurement and the output path's fallback timer; never what is mixed"),
     };
 

@@ -53,6 +53,13 @@ public static class MenuCommand
     /// <summary>Play a demo selected from the mounted native game data. The second argument enables timedemo.</summary>
     public static Action<string, bool>? PlayDemo;
 
+    /// <summary>[T75] Play a native demo (<c>.xgd</c>) and preview a camera-path script (<c>.xgcs</c>) over it.</summary>
+    public static Action<string, string>? PlayDemoWithScript;
+
+    /// <summary>[T75] Queue a capture of a demo through a camera-path script and start the capture runner; returns the
+    /// line to show.</summary>
+    public static Func<string, VortexArena.Net.Cinematic.DemoScriptEntry, string>? ExportDemoScript;
+
     /// <summary>
     /// QC <c>menu_restart</c> — rebuild the menu (re-runs <c>m_init_delayed</c>: re-apply the skin + rebuild the
     /// window). The faithful effect of a skin or language change: re-translate / re-style the live front-end.

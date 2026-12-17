@@ -53,8 +53,20 @@ public static class ModCapabilities
     public const string Net = "net";
     /// <summary>The mod plays sounds from its own packs.</summary>
     public const string Sound = "sound";
+    /// <summary>
+    /// [T75] The mod may move the local viewer's camera (<c>camera_request_director</c>, <c>camera_set_pose</c>,
+    /// <c>camera_release</c>) and read where it is (<c>state_read</c> Camera). Presentation only, and never over the
+    /// player's own eye while playing: only in a replay, while viewing a relay, or while spectating.
+    /// </summary>
+    public const string Camera = "camera";
+    /// <summary>
+    /// [T75] The mod may drive the demo playhead (<c>demo_seek</c>, <c>demo_speed</c>, <c>demo_pause</c>,
+    /// <c>demo_step</c>, <c>demo_at</c>) and read it (<c>state_read</c> Replay) - in a LOCAL replay only, never on a
+    /// relay, a shared timeline or a live match.
+    /// </summary>
+    public const string ReplayControl = "replay_control";
 
-    public static bool IsKnown(string? name) => name is Net or Sound;
+    public static bool IsKnown(string? name) => name is Net or Sound or Camera or ReplayControl;
 }
 
 /// <summary>

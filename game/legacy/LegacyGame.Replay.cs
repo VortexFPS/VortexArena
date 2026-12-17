@@ -23,6 +23,7 @@ using VortexArena.Legacy.Csqc;
 using VortexArena.Common.Config;
 using VortexArena.Legacy.Replay;
 using VortexArena.Net.Camera;
+using VortexArena.Net.Cinematic;
 using VortexArena.Net.Replay;
 
 namespace VortexArena.Game.Legacy;
@@ -107,6 +108,7 @@ public sealed partial class LegacyGame
                     session.Register(cvar.Name, PlayerCvars is { } p && p.Has(cvar.Name) ? p.GetString(cvar.Name) ?? cvar.DefaultValue : cvar.DefaultValue,
                         VortexArena.Common.Services.CvarFlags.None, cvar.Help);
         _demoCamera.ActionCam.Settings = () => _actionCamSettings.Get(ReadActionCamCvar);
+        SetupDemoCampath(_demoCamera); // [T75] the "campath" scripted director (LegacyGame.Campath.cs)
         _presentation!.CameraOverride = EvaluateDemoCamera;
         _demoTimeline.Start();
         return true;
@@ -117,6 +119,7 @@ public sealed partial class LegacyGame
     {
         foreach ((string name, _) in ReplayTimelineCommands.All) session.DemoRefusedCommands.Add(name);
         foreach (string name in DemoOnlyCommands) session.DemoRefusedCommands.Add(name);
+        foreach ((string name, _) in CampathCommands.All) session.DemoRefusedCommands.Add(name); // [T75]
         if (ReferenceEquals(session, _session)) return;
         // A backward seek: the recording begins the level it is already showing again. The presentation keeps the
         // map, the models it has built and the parsed model data instead of rebuilding them (seconds of a frozen
@@ -157,6 +160,9 @@ public sealed partial class LegacyGame
             "camera_director [name|list|none] — show, list or pick the camera director over the recording (sets cl_camera_director)");
         _commands.Register(interpreter, "camera_follow", argv => QueueDemoControl(argv),
             "camera_follow [next|prev|<entity>] — the player the follow and action cameras watch");
+        // [T75] Camera-path scripting, the same commands as the native replay (LegacyGame.Campath.cs).
+        foreach ((string name, string help) in CampathCommands.All)
+            _commands.Register(interpreter, name, argv => QueueDemoControl(argv), help);
     }
 
     // The command ran inside the session's frame: what it does happens at the end of that frame.
@@ -187,6 +193,7 @@ public sealed partial class LegacyGame
                 CameraFollowCommand(argv, print);
                 return;
         }
+        if (RunCampathControl(argv, print)) return; // [T75]
         ReplayTimelineCommands.Run(argv, first => ReplayTimelineCommands.JoinTail(argv, first), _demoTimeline, _demoTriggers, print);
     }
 
@@ -277,8 +284,14 @@ public sealed partial class LegacyGame
         // [T81] A director may trace the world every frame: its own line in the profiler (nested in "legacy").
         using var _scope = FrameProfiler.Scope("legacy.camera");
         string desired = DesiredDirector();
-        if (desired.Length == 0 && !camera.Driving) return null;
-        return camera.Frame(desired, programView, timeline.Time, (float)Math.Clamp(_demoFrameDelta, 0, 0.25), DemoCameraInput());
+        if (desired.Length == 0 && !camera.Driving)
+        {
+            CampathAfterFrame(programView); // [T75] the recorder and "key the camera now" see the recording's own view
+            return null;
+        }
+        ViewPose? pose = camera.Frame(desired, programView, timeline.Time, (float)Math.Clamp(_demoFrameDelta, 0, 0.25), DemoCameraInput());
+        CampathAfterFrame(pose ?? programView);
+        return pose;
     }
 
     // Free fly over a recording: the mouse turns it (sensitivity and m_yaw/m_pitch as for play) and the player's own
@@ -329,6 +342,7 @@ public sealed partial class LegacyGame
     private void DisposeDemoTimeline()
     {
         _demoControl.Clear();
+        CampathDemoTeardown(); // [T75] autosave unsaved edits; a campath preview must not outlive its demo
         _demoTriggerDriver?.Dispose();
         _demoTriggerDriver = null;
         if (_presentation is { } presentation)

@@ -424,7 +424,10 @@ carried across frames — so it is seek-safe and deterministic under capture. Th
 `EvaluateAt(t_demo, IEntitySampler)` contract; a scripted capture must refuse a director that is not time-pure
 AND a sampler that is not time-addressable (`CameraDirectorCore.CanEvaluateDeterministically`). FreeFly and Follow
 are interactive and say so. **T75 therefore needs a demo-time-addressable sampler** (one that seeks the replay's
-recorded frames); the live interpolation adapter only answers for "now".
+recorded frames); the live interpolation adapter only answers for "now". *(Done 2026-12-17, T75:
+`DemoTimeEntitySampler` reads a private `DemoPlayback` over the same file, caches per recorded tick, blends between
+ticks as the replay host does, and carries the v3 view angles; `DemoPlayback.DemoSecondsAtReplayTime` maps the
+render clock back to demo time. See cinematic-playback-scripts.md §13.)*
 
 **Refactored modes.** FreeFly and Follow are now `FreeFlyDirector`/`FollowDirector`; `SpectatorCamera` is only the
 replay's input source and render target (mouse look, movement binds, F cycles `FollowedId`). Behaviour is unchanged
@@ -593,11 +596,13 @@ nested under `camhost` (not a top-level node scope, so not in `TopLevelNodeScope
 **Not done.** No multi-subject "director" (picking WHO to watch from kills and flag carriers) — the owner scoped
 T79 to the followed player. Not tuned on real maps in a window yet (the manual checklist in the T79 report).
 
-#### WASM mod camera API — PENDING OWNER REVIEW (not implemented)
+#### WASM mod camera API — APPROVED 2026-12-17, implemented (T75 part 2)
 
 The owner's decision (plan doc §0, "Path API") includes a WASM mod camera API. Per CLAUDE.md, `IModHost` is the
-complete list of what a stranger's code can reach, so every member below is a proposal for the owner to approve,
-amend or reject; **nothing here is in `IModHost`, `ModAbi` or `modding-sdk/ABI.md` yet**. Design constraints:
+complete list of what a stranger's code can reach, so every member below was a proposal for the owner to approve,
+amend or reject. **Approved 2026-12-17 as proposed, plus demo time control in a local replay only** (plan doc §0).
+What was built is summarised under "Implementation" after the table; the proposal text is kept as the record of
+what was approved. Design constraints:
 
 - **Presentation only.** A mod camera moves the local viewer's view and nothing else: no input, no simulation, no
   server traffic, no effect on what the server or a recording sees (the viewer camera is never part of the demo, §3).
@@ -613,7 +618,7 @@ Proposed members (C# host side; guest imports follow `ABI.md` naming):
 |---|---|---|---|
 | `int ReadState(ModStateKind.Camera, 0, dst)` (new record kind, no new method) | `read_state(5, 0, ptr, len)` | Read-only: the presented pose (`ViewPose`, Quake space: origin, pitch/yaw/roll, fov), active director name id, `FollowedId`, `CutThisFrame`, `IsFirstPerson`. Same record rules as the others (append-only, little-endian). | none (a read of state the HUD already shows) |
 | `int CameraRequestDirector(string name)` | `camera_request_director(ptr, len) -> i32` | Ask the host to run a REGISTERED director (`freefly`, `follow`, `action` (T79), a campath). Equivalent to the user typing `camera_director <name>`, scoped to the mod's lifetime: unloading the mod restores the user's choice. 1 = accepted, 0 = refused (gate, unknown name, rate). | 2 per second, burst 4 |
-| `int CameraSetPose(in ModCameraPose pose, int blendMs)` | `camera_set_pose(ptr, blend_ms) -> i32` | Drive the view directly through a host-owned `mod` director (time-pure from the host's view: it presents the last pose the mod set). `blendMs` 0 = cut (raises the camera `Cut`, presentation only), else a host blend clamped to 0–2000 ms. Origin clamped to the map bounds, fov to 10–130, NaN refused. | 1 per rendered frame (a second call in the same frame replaces the first) |
+| `int CameraSetPose(in ModCameraPose pose, int blendMs)` | `camera_set_pose(ptr, blend_ms) -> i32` | Drive the view directly through a host-owned `mod` director (it presents the last pose the mod set, so it is NOT time-pure: a script's Director shot and a deterministic capture refuse it). `blendMs` 0 = cut (raises the camera `Cut`, presentation only), else a host blend clamped to 0–2000 ms. Origin clamped to the map bounds, fov to 10–130, NaN refused. | 1 per rendered frame (a second call in the same frame replaces the first) |
 | `int CameraRelease()` | `camera_release() -> i32` | Give the view back to the user's director / the game camera. Also implicit on mod unload, map change and the gate closing. | none |
 
 Deliberately NOT proposed: setting `FollowedId` live (on a server the spectatee is the server's decision — a mod may
@@ -622,6 +627,36 @@ angles (that is format v3 data and a wallhack-adjacent leak live), PVS/trace que
 geometry or players; `IWorldQuery` stays host-internal), and any hook into replay time control (`demo_*` stays a
 console/command surface). Pose reads for entities keep using `ReadState(Entity)` — which should move to
 `RemoteRenderTime` first (see the known gap above) so a mod camera aiming at a player aims where it is drawn.
+
+**Implementation (T75 part 2, 2026-12-17).** As proposed, with these details:
+
+- **Members.** `IModHost.CameraRequestDirector/CameraSetPose/CameraRelease` and `ReadState(Camera)` (kind 5,
+  `ModCameraState`, 40 bytes: pose, fov, a numeric director id — 0 none, 1 freefly, 2 follow, 3 campath, 4 action,
+  5 mod, 255 other — `FollowedId` and flags cut/first-person/driving/controllable/mod-controlled). The guest import
+  is `state_read` (the existing name; the table above says `read_state`). New `IModHost` members have default
+  bodies that refuse, so a host without a camera grants nothing.
+- **Demo time control (the 2026-12-17 addition).** `ReplaySeek/SetSpeed/SetPaused/Step/At/AtClear` and
+  `ReadState(Replay)` (kind 6, `ModReplayState`), imports `demo_seek/speed/pause/step/at/at_clear`, behind a separate
+  `replay_control` capability. Allowed only in `ModViewContext.LocalReplay`: a replay this process hosts with no
+  other peer connected and no capture render; the game backend reaches only the local `DemoPlayback`, so a relay
+  viewer or a live client has no timeline to move even past the gate. `demo_at` triggers are the mod's own
+  (a separate `ReplayTriggerSchedule`), carry a numeric tag, and arrive as client event `mod_event(-1, …)` (the first
+  client event id); they never run console commands and a mod cannot see the player's `demo_at` list.
+- **Where.** Policy, Godot-free: `src/VortexArena.Modding/ModPresentationControl.cs` (gate per `ModViewContext`,
+  token buckets, NaN/clamp, one pose per frame, release on detach). Capability gate: `ModClientSession.GatedHost`.
+  Imports: `WasmModSandbox`. The `mod` director: `src/VortexArena.Net/Camera/ModPoseDirector.cs`. Game backend:
+  `game/net/NetGame.ModCamera.cs` (context classification, the director override ahead of `cl_camera_director` —
+  never a cvar write — and the trigger schedule). `game/modding/ModLayer.cs` brackets each mod frame. Tests:
+  `tests/VortexArena.Tests/Modding/ModCameraApiTests.cs`, `ModPoseDirectorTests.cs`.
+- **Rates.** Director requests 2/s burst 4 (a refused name still costs a token, so names cannot be probed faster);
+  seek + step 4/s burst 8; speed + pause 10/s; triggers 16/s, at most 64 held; step clamped ±720 ticks; speed ±4.
+- **Blend.** `blendMs` > 0 while the `mod` director is already active = a host blend from the pose on screen; taking
+  the view over from another director uses the host's switch transition (0.3 s), or a cut when `blendMs` is 0.
+- **Relay.** There is no relay-viewer flag on the client yet (T80 F2), so a relay viewer is classified as a live
+  observer (`Spectating`): camera allowed, time control refused — the same answer `RelayViewer` gives.
+- **Developer mods** (`mod_load`, the player's own file) have both capabilities, like `sound`.
+- **Not done:** the `ReadState(Entity)` clock move to `RemoteRenderTime` noted above (a mod aiming at a player still
+  aims about a snapshot behind where it is drawn).
 
 ---
 
@@ -1565,7 +1600,8 @@ recording's) text, as before.
 recording's players (server entities 1..maxclients with a scoreboard name) and samples the client program's entity
 for each (else the engine's entity frames, interpolated as `CL_LerpPoint`); `LegacyWorldQuery` traces the
 DarkPlaces-exact collision world (world only, solid and player clip) and reads the map's PVS. Free fly and follow
-are registered; the action camera (T79) and camera paths (T75) register into `Core` when they land. Follow starts
+are registered, and camera paths (T75, the `campath` ScriptedDirector, evaluated at the timeline's demo time) since
+2026-12-17; the action camera (T79) registers into `Core` when it lands. Follow starts
 on the recorded player.
 
 The renderer asks for a pose at its one camera choke point (`GodotLegacyPresentation.RenderScene`) with the view

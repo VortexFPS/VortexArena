@@ -40,7 +40,7 @@ public sealed class ModServerBridge : IDisposable
         cvars.Register("sv_mod_title", "", none, "title shown to players when they are asked to accept the mod");
         cvars.Register("sv_mod_description", "", none, "description shown to players when they are asked to accept the mod");
         cvars.Register("sv_mod_author", "", none, "author shown to players when they are asked to accept the mod");
-        cvars.Register("sv_mod_capabilities", "", none, "what the mod uses beyond drawing: any of \"net\" (messages to and from this server) and \"sound\", space-separated");
+        cvars.Register("sv_mod_capabilities", "", none, "what the mod uses beyond drawing: any of \"net\" (messages to and from this server), \"sound\", \"camera\" (move the viewer's camera while spectating or in a replay) and \"replay_control\" (seek/pause a demo the player plays alone), space-separated");
         cvars.Register("sv_mod_required", "0", none, "1 = disconnect players who do not end up running the mod; 0 = they play without it");
     }
 

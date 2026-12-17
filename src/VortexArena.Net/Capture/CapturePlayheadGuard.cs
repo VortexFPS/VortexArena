@@ -11,7 +11,8 @@ namespace VortexArena.Net.Capture;
 /// (NetGame.RunReplayTriggers), so whatever they would run is never run.
 ///
 /// <para>NetGame's command registrations ask this class with the name they registered, so the refused set is one
-/// list, tested in VideoCaptureDeterminismTests over the real command runners.</para>
+/// list, tested in VideoCaptureDeterminismTests over the real command runners. The camera-path commands (T75) are
+/// guarded as a whole: in a render child the capture drive owns the camera as well as the playhead.</para>
 /// </summary>
 public static class CapturePlayheadGuard
 {
@@ -33,6 +34,13 @@ public static class CapturePlayheadGuard
             return true;
         if (command is "demo_at" or "demo_at_clear")
             return false;
+        // [T75] A render child pins its camera too: the campath_* commands (and opening the editor) would edit or
+        // preview a script, move the playhead (campath_goto, campath_play) or take the view from the capture drive.
+        if (command == "campath_edit")
+            return true;
+        foreach ((string name, _) in VortexArena.Net.Cinematic.CampathCommands.All)
+            if (name == command)
+                return true;
         foreach ((string name, _) in ReplayTimelineCommands.All)
             if (name == command)
                 return true;

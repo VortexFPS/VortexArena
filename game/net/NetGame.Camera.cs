@@ -136,8 +136,10 @@ public sealed partial class NetGame : Node3D
             };
         }
 
+        RegisterModCameraDirector(host); // [T75] the host-owned "mod" director (NetGame.ModCamera.cs)
         _cameraHost = host;
         AddChild(host);
+        SetupCampath(host); // [T75] the "campath" scripted director + its per-frame driver (NetGame.Campath.cs)
     }
 
     /// <summary>
@@ -149,6 +151,10 @@ public sealed partial class NetGame : Node3D
     private string? DesiredCameraDirector()
     {
         TrackActionCamWorld();
+        // [T75] A mod's request outranks the cvar while the mod gate is open (replay, relay, spectating); it is an
+        // override, not a cvar write, so the player's own choice comes back when the mod lets go or stops.
+        if (ModCameraOverride() is { } mod)
+            return mod;
         string chosen = (ClientViewCvars.GetString("cl_camera_director") ?? "").Trim();
         if (_spectatorCam is not null)
             return chosen.Length > 0 ? chosen : _spectatorCam.DefaultDirector;

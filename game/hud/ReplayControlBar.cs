@@ -29,6 +29,15 @@ public partial class ReplayControlBar : Control
     /// <summary>Runs a console command line (host: the shared interpreter's ExecuteLine, so aliases work).</summary>
     public Action<string>? RunCommand { get; set; }
 
+    /// <summary>[T75] The camera-path editor's key layer (<c>campath_bind</c>), consulted before <see cref="Keys"/> while
+    /// <see cref="EditorOpen"/> says the editor is open, and never otherwise.</summary>
+    public ReplayKeyLayer? EditorKeys { get; set; }
+
+    public Func<bool>? EditorOpen { get; set; }
+
+    /// <summary>[T75] Where the scrub slider is on screen: the editor's keyframe strip sits on it.</summary>
+    public Rect2 ScrubGlobalRect => _scrub is not null && IsInsideTree() && Visible ? _scrub.GetGlobalRect() : default;
+
     private HSlider _scrub = null!;
     private Label _time = null!;
     private Label _speed = null!;
@@ -121,7 +130,8 @@ public partial class ReplayControlBar : Control
         if (@event is not InputEventKey { Pressed: true, Echo: false } k) return;
         if (VortexArena.Game.Console.ConsoleState.IsOpen || ChatPrompt.IsOpen) return;
         string? typed = k.Unicode > 32 ? char.ConvertFromUtf32((int)k.Unicode) : null;
-        string? command = Keys.Lookup(VortexArena.Game.Console.BindInput.EventKey(k), typed);
+        string? key = VortexArena.Game.Console.BindInput.EventKey(k);
+        string? command = (EditorOpen?.Invoke() == true ? EditorKeys?.Lookup(key, typed) : null) ?? Keys.Lookup(key, typed);
         if (command is null) return; // not a replay key: the normal binds get it (free-fly WASD, arrows, F…)
         RunCommand(command);
         GetViewport().SetInputAsHandled();

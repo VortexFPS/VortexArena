@@ -6,8 +6,11 @@ using VortexArena.Net.Replay;
 namespace VortexArena.Net.Capture;
 
 /// <summary>[T65] What a camera-path script factory gets: the script, the replay timeline, and the camera host's
-/// live sampler (which answers only for "now"; see <see cref="IEntitySampler.IsTimeAddressable"/>).</summary>
-public readonly record struct CaptureScriptRequest(string ScriptPath, IReplayTimeline Timeline, IEntitySampler LiveSampler);
+/// live sampler (which answers only for "now"; see <see cref="IEntitySampler.IsTimeAddressable"/>). [T75]
+/// <paramref name="DemoPath"/> is the demo file being replayed, so the factory can open its own time-addressable
+/// view of it (empty = unknown: the factory must then make do with the live sampler, and the capture refuses it).</summary>
+public readonly record struct CaptureScriptRequest(string ScriptPath, IReplayTimeline Timeline, IEntitySampler LiveSampler,
+    string DemoPath = "");
 
 /// <summary>[T65] A bound camera-path script: the director to run, and the sampler it must be evaluated over
 /// (null = the host's live one). A script that needs a demo-time-addressable sampler supplies it here.</summary>
@@ -15,9 +18,10 @@ public readonly record struct CaptureScriptBinding(ICameraDirector Director, IEn
 
 /// <summary>
 /// [T65] How a capture picks its camera, Godot-free. Most views map onto directors that already exist (Follow,
-/// FreeFly, any registered name). Camera-path scripts (T75) do not exist yet, so the script view is a SEAM:
-/// T75 assigns <see cref="ScriptDirectorFactory"/> and the capture runs its director with no capture change.
-/// Until then a <c>--capture-script</c> run fails with a clear message instead of capturing the wrong camera.
+/// FreeFly, any registered name). Camera-path scripts are a SEAM: T75 assigns <see cref="ScriptDirectorFactory"/>
+/// (VortexArena.Net.Cinematic.CinematicCapture.Install, at process start) and the capture runs its director with no
+/// capture change. A build without it fails a <c>--capture-script</c> run with a clear message instead of capturing
+/// the wrong camera.
 /// </summary>
 public static class CaptureCameraSeam
 {
@@ -30,6 +34,14 @@ public static class CaptureCameraSeam
     /// <remarks>Assign it at process start (Main), not from a match: the capture runner, which has no match, reads it
     /// too, to refuse a script job before launching a render child for it.</remarks>
     public static Func<CaptureScriptRequest, CaptureScriptBinding?>? ScriptDirectorFactory { get; set; }
+
+    /// <summary>
+    /// [T75] The demo-time span a camera-path script covers (its first shot's start to its last shot's end), or null
+    /// when the script is unreadable or empty. A script capture with neither <c>--capture-range</c> nor a bookmark
+    /// renders this span instead of the whole demo (video-capture.md §11.4). Set with
+    /// <see cref="ScriptDirectorFactory"/>; the runner reads it before launching a render child.
+    /// </summary>
+    public static Func<string, CaptureTimeRange?>? ScriptSpanResolver { get; set; }
 
     /// <summary>The refusal while <see cref="ScriptDirectorFactory"/> is unset.</summary>
     public const string ScriptsUnavailable =

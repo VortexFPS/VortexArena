@@ -84,6 +84,8 @@ public partial class Main : Node
         // `--capture-batch` make this process the capture RUNNER (no menu, no match: it relaunches the game once per
         // clip with Movie Maker on, then trims and transcodes); `--capture-job` marks such a relaunched RENDER CHILD,
         // which boots the replay as usual with the capture hook attached.
+        // [T75] Camera-path scripts for --capture-script (runner and render child alike; see CinematicCapture).
+        VortexArena.Net.Cinematic.CinematicCapture.Install(msg => GD.Print(msg));
         if (MaybeStartCapture(args))
             return;
 

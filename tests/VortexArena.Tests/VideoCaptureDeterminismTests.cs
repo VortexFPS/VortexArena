@@ -367,6 +367,10 @@ public sealed class VideoCaptureDeterminismTests
         Assert.False(CapturePlayheadGuard.Guards("demo_markers"));
         Assert.False(CapturePlayheadGuard.Guards("demo_bind"));
         Assert.False(CapturePlayheadGuard.Guards("say"));
+        // [T75 x T65] The render child owns the camera too: every campath_* command and the editor are refused.
+        foreach ((string name, _) in VortexArena.Net.Cinematic.CampathCommands.All)
+            Assert.True(CapturePlayheadGuard.Guards(name), name);
+        Assert.True(CapturePlayheadGuard.Guards("campath_edit"));
 
         var printed = new List<string>();
         Assert.False(CapturePlayheadGuard.Refuse(false, "demo_seek", printed.Add)); // not capturing: no refusal

@@ -23,11 +23,12 @@ namespace VortexArena.Game.Menu;
 /// either kind to <see cref="MenuCommand.PlayDemo"/>, and the Shell routes by extension: <c>.xgd</c> to the native
 /// replay host, <c>.dem</c> to the legacy viewer.
 ///
-/// <para>[T75] Under the demo list, the camera-path scripts (<c>.xgcs</c>) bound to the highlighted native demo
-/// (<see cref="DemoScriptCatalog"/>: <c>demos/scripts/</c> and its <c>autosave/</c>): "Play with script" replays the demo
-/// previewing the script, "Export video" queues a capture of the script's span through the T65 capture path
-/// (<c>capture demo &lt;out&gt; script=&lt;file&gt;</c>, the <c>capturevideo_*</c> settings) and starts the capture runner. A
-/// <c>.dem</c> has no scripts here: the legacy viewer's camera paths are console-only for now.</para>
+/// <para>[T75] Under the demo list, the camera-path scripts (<c>.xgcs</c>) bound to the highlighted demo, native or
+/// <c>.dem</c> (<see cref="DemoScriptCatalog"/>: <c>demos/scripts/</c> and its <c>autosave/</c>): "Play with script"
+/// plays the demo previewing the script (the native replay or the legacy viewer), "Export video…" opens
+/// <see cref="DialogDemoExport"/>, the per-export settings (resolution, fps, format, quality, span or bookmark, camera),
+/// seeded from the <c>capturevideo_*</c> cvars and the highlighted script, and renders that one job through the T65
+/// capture runner. A <c>.dem</c> is copied out of the game's file system first (the runner opens demos by path).</para>
 /// </summary>
 public partial class DialogMediaDemo : QcTab
 {
@@ -70,8 +71,8 @@ public partial class DialogMediaDemo : QcTab
             TD(2.5f, Columns * 0.62f, _scriptList);
             TD(1, Columns * 0.38f, Qc.Button("Play with script", PlayWithScript, "Replay the highlighted demo through the highlighted camera-path script"));
         GotoRC(Rows - 3.5f, Columns * 0.62f);
-            TD(1, Columns * 0.38f, Qc.Button("Export video", ExportScript,
-                "Render the script's span of the demo to a video (capturevideo_* settings; output in capturevideo_dir). "
+            TD(1, Columns * 0.38f, Qc.Button("Export video…", ExportVideo,
+                "Render the demo to a video: pick the size, frame rate, format, part and camera (the highlighted script by default). "
                 + "Starts a second game client in the background to render it"));
 
         GotoRC(Rows - 1, 0);
@@ -108,13 +109,14 @@ public partial class DialogMediaDemo : QcTab
         if (demo == _scriptsFor)
             return;
         _scriptsFor = demo;
-        _scripts = demo is not null && demo.EndsWith(".xgd", StringComparison.OrdinalIgnoreCase)
-            ? DemoScriptCatalog.ForDemo(ScriptsDirectory, demo)
-            : new List<DemoScriptEntry>();
+        // [T75] Both kinds: a .dem script binds by file name and kind, as a native one does (its header has no parity).
+        _scripts = demo is not null ? DemoScriptCatalog.ForDemo(ScriptsDirectory, demo) : new List<DemoScriptEntry>();
         _scriptList.SetNames(_scripts.Select(e => e.Label).ToList());
         _scriptStatus.Text = demo is null ? "Camera scripts:"
-            : !demo.EndsWith(".xgd", StringComparison.OrdinalIgnoreCase) ? "Camera scripts: (native .xgd demos only)"
-            : _scripts.Count == 0 ? "Camera scripts: none for this demo (make one in the replay: campath_edit)"
+            : _scripts.Count == 0
+                ? demo.EndsWith(".xgd", StringComparison.OrdinalIgnoreCase)
+                    ? "Camera scripts: none for this demo (make one in the replay: campath_edit)"
+                    : "Camera scripts: none for this demo (make one while it plays: campath_new, campath_key add, campath_save)"
             : $"Camera scripts for {System.IO.Path.GetFileName(demo)}:";
     }
 
@@ -138,10 +140,26 @@ public partial class DialogMediaDemo : QcTab
             Confirm(timing: false, () => MenuCommand.PlayDemoWithScript?.Invoke(demo, script.Path));
     }
 
-    private void ExportScript()
+    /// <summary>[T65 x T75] Open the export settings for the highlighted demo (and script, when one is highlighted).</summary>
+    private void ExportVideo()
     {
-        if (SelectedDemo() is { } demo && SelectedScript() is { } script && MenuCommand.ExportDemoScript is { } export)
-            _scriptStatus.Text = export(demo, script);
+        if (SelectedDemo() is not { } demo || MenuCommand.CaptureDefaults is not { } defaults || MenuCommand.StageDemoForCapture is not { } stage)
+            return;
+        (string? path, string? error) = stage(demo);
+        if (path is null)
+        {
+            _scriptStatus.Text = "Cannot export: " + error;
+            return;
+        }
+        (VortexArena.Net.Capture.CaptureSettings settings, string outputDir) = defaults();
+        var form = VortexArena.Net.Capture.CaptureExportForm.FromDefaults(path, settings, outputDir, SelectedScript()?.Path);
+        // The output is named after the demo as listed, not the staged copy's content-hashed name.
+        form.OutputName = VortexArena.Net.Capture.CaptureExportForm.SafeName(System.IO.Path.GetFileNameWithoutExtension(demo))
+                          + (SelectedScript() is { } script ? "-" + VortexArena.Net.Capture.CaptureExportForm.SafeName(script.Name) : "");
+        IReadOnlyList<VortexArena.Net.Capture.CaptureMarker> bookmarks = demo.EndsWith(".xgd", StringComparison.OrdinalIgnoreCase)
+            ? VortexArena.Net.Capture.DemoTrailerCaptureMarkers.Instance.Load(path)
+            : Array.Empty<VortexArena.Net.Capture.CaptureMarker>();
+        Menu?.Push(new DialogDemoExport(form, _scripts, bookmarks));
     }
 
     /// <summary>

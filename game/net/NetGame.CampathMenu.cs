@@ -42,19 +42,19 @@ public sealed partial class NetGame : Node3D
     }
 
     /// <summary>
-    /// [T75] The Demos menu's Export: render <paramref name="script"/> over <paramref name="demoPath"/> with the
-    /// <c>capturevideo_*</c> settings. Returns the line to show (queued and started, or why not). Starts a capture runner,
-    /// which starts a second game client to render: the menu says so before calling this.
+    /// [T65 x T75] The Demos menu's Export video dialog: render <paramref name="job"/> (its own settings, built by
+    /// CaptureExportForm) through the capture runner. Returns the line to show. Starts a capture runner, which starts a
+    /// second game client to render: the dialog says so before calling this.
     /// </summary>
-    internal static string ExportScriptCapture(string demoPath, DemoScriptEntry script)
+    internal static string ExportCapture(CaptureJob job)
     {
-        var queue = new CaptureQueue();
-        var context = new CaptureConsoleContext(demoPath, 0, 0,
-            CaptureCvars.FromLookup(name => Menu.MenuState.Cvars.Has(name) ? Menu.MenuState.Cvars.GetString(name) : null),
-            CaptureOutputDir());
-        string reply = queue.Execute(DemoScriptCatalog.ExportCaptureArgs(demoPath, script), context, out _);
-        if (queue.Jobs.Count == 0)
-            return reply;
-        return StartCaptureRunner(queue.Jobs);
+        if (job.Validate() is { } problem)
+            return problem;
+        return StartCaptureRunner(new[] { job });
     }
+
+    /// <summary>[T65 x T75] The export dialog's defaults: the capturevideo_* cvars and the output folder.</summary>
+    internal static (CaptureSettings Defaults, string OutputDir) CaptureExportDefaults()
+        => (CaptureCvars.FromLookup(name => Menu.MenuState.Cvars.Has(name) ? Menu.MenuState.Cvars.GetString(name) : null),
+            CaptureOutputDir());
 }

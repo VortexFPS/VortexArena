@@ -39,6 +39,16 @@ public sealed partial class LegacyGame
         director.Environment = director.Environment.WithLiveActions(camera.ScriptActions)
             .WithActionCamSettings(() => _actionCamSettings.Get(ReadActionCamCvar));
         camera.Core.Register(director);
+        // [T75] The Demos menu's "Play with script" for a .dem: load and preview it at the end of the first frame (the
+        // commands run where every playback control runs). Taking the request always clears it.
+        if (ReplayScriptHandoff.Shared.Take(DemoPath ?? "") is { } script)
+            _demoControl.Enqueue(() =>
+            {
+                Action<string> print = text => ConsolePrint?.Invoke(text);
+                RunCampathControl(new[] { "campath_load", script }, print);
+                if (_campath.Script is { Shots.Count: > 0 })
+                    RunCampathControl(new[] { "campath_play" }, print);
+            });
     }
 
     /// <summary>[T75] Demo teardown: autosave unsaved script edits, and if a preview left cl_camera_director on

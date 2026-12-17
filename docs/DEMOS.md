@@ -205,5 +205,57 @@ Preview and capture see the same frames: the preview evaluates the script at the
 screen, over the same private reader of the demo file that a `--capture-script` render uses. Pausing holds the
 camera still.
 
-Not in this build: the timeline editor UI and keyframe markers on the demo bar (T75 part 2), and the mod camera
-API.
+### Undo, selection and the unsaved-changes guard
+
+```
+campath_undo / campath_redo             // every campath edit (keys, shots, a recording bake, new, load) undoes
+campath_select 0.2 | next | prev | none // select a key; then 'sel' names it: campath_key delete sel
+campath_key move sel +0.5 fit           // retime; 'fit' keeps it between the neighbouring shots and re-spans
+                                        //   a keyed shot that started/ended on that key (what a timeline drag runs)
+campath_shot toggle 2                   // shot 2: cut <-> blend (0.5 s, or the blend time it had)
+campath_play toggle                     // preview, or stop the preview
+```
+
+`campath_new` or `campath_load` over unsaved edits refuses once and says so; run the same line again to discard
+them (and `campath_undo` still brings them back). A replay that ends with unsaved edits writes them to
+`<user>/demos/scripts/autosave/<name>.xgcs` and says where.
+
+### The editor (`campath_edit`)
+
+`campath_edit` (again, or `campath_edit 0`, to close) opens the camera-path editor in a native replay: a panel on
+the right, a keyframe strip over the replay bar's timeline, and the path drawn in the world (the spline in orange,
+a cross and a view ray per key, the selected key in yellow, drawn through walls). Nothing of it appears in a video
+capture.
+
+- **Timeline strip.** A tick per key, a line per shot start (blue with a bar for a blend). Click a key to select
+  it, drag it to retime it (one `campath_key move … fit` on release, so one undo step), double-click it to go to it.
+- **Panel.** The script name (`*` = unsaved), + Key / Set here / Delete, previous and next key, Go to, Undo / Redo
+  (with what the next undo would undo), Preview / Stop, Save, + Static, and the shot list: each row goes to its
+  shot, switches it between Cut and Blend, or deletes it. Every button runs a console line (hover it to see which).
+- **Flying and pointing.** The editor opens with the cursor free for the panel. **C** (`campath_edit cursor`)
+  swaps to flying the camera with the mouse and back; the editor's keys work in both.
+
+The editor has its own key layer, active only while it is open and checked before the replay layer:
+
+| Key | Command | | Key | Command |
+|---|---|---|---|---|
+| K | `campath_key add` | | Z | `campath_undo` |
+| H | `campath_key set sel here` | | X | `campath_redo` |
+| Del | `campath_key delete sel` | | O | `campath_play toggle` |
+| G | `campath_goto sel` | | V | `campath_shot toggle` |
+| N / B | `campath_select next` / `prev` | | F5 | `campath_save` |
+| C | `campath_edit cursor` | | | |
+
+`campath_bind <key> <command…>` changes it (`campath_bind` alone lists it), `campath_unbind <key>|all|defaults`.
+Movement keys are left alone on purpose: flying the camera is how keys are set.
+
+### From the Demos menu
+
+Highlight a native (`.xgd`) demo in the menu's Demos tab and the scripts bound to it are listed below it (those in
+`demos/scripts/` whose binding names that demo file, autosaves included). **Play with script** replays the demo and
+previews the script. **Export video** queues `capture demo <demo>-<script> script=<file>` with your
+`capturevideo_*` settings and starts the capture runner (the video covers the script's span; output in
+`capturevideo_dir`). Rendering starts a second game client in the background. `.dem` demos have no script list.
+
+Not in this build: an "Add cut" picker in the panel (use `campath_shot add follow <who>` or a bind), a
+numeric keyframe table in the menu, and scripts for `.dem` demos from the menu.

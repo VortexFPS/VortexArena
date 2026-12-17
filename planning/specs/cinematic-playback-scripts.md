@@ -361,3 +361,40 @@ A `.dem` recording cannot run them (they are on the stuffed-text refusal list).
 
 **Not in part 1.** The `CinematicEditor` overlay, keyframe markers on the replay bar and the menu dialog (C3–C4,
 part 2). A mod camera API (`IModHost`) is not part of this work. Video capture of `.dem` playback does not exist.
+
+## 14. Implementation (T75 part 2, 2026-12-17): the editor, the menu, the mod API
+
+**§7a as built.** `game/hud/CinematicEditor.cs` (the panel, `CampathTimelineStrip` over the replay bar's slider,
+`CinematicPathGizmo` in the world) is wiring: every action runs a campath console line, and everything with a decision
+in it is Godot-free in `src/VortexArena.Net/Cinematic/CinematicEditorModel.cs` (`CinematicEditing`: markers,
+time↔pixel, hit test, drag clamp, shot re-span, shot rows, the path polylines and key gizmos, bounded at 2048 points a
+shot / 16 384 in all). Opened with `campath_edit` (`game/net/NetGame.CampathEditor.cs`); created on first open; never
+in a capture render child; `Prof.Sample("campath.editor")`, and it rebuilds only when `CampathSession.Revision`, the
+selection, the preview state or the shot under the playhead changes.
+- **Undo** is in the command layer (`CampathHistory`), not the overlay: every campath command that changed the
+  script (or replaced it) pushes a deep-cloned snapshot, so a console line, a bind or a `demo_at` macro undoes like
+  a click. Bounded at 100 steps and 1 000 000 held keys. Saving marks the other states unsaved.
+- **Selection** (`campath_select`, the `sel` key reference) is session state, so the strip, the panel, the gizmo and
+  binds agree on it.
+- **Drag to retime** is `campath_key move <key> <t> fit`: clamped between the neighbouring shots, and a cinematic shot
+  whose start/end sat on its first/last key follows it (an author-widened range is only ever widened).
+- **Unsaved changes:** `campath_new`/`campath_load` over unsaved edits need the same line twice; a replay that ends
+  dirty autosaves to `demos/scripts/autosave/`.
+- **Keys** are an editor-only `ReplayKeyLayer` (`ReplayKeyLayer.EditorDefaults`, `campath_bind`/`campath_unbind`),
+  consulted by the replay bar before the replay layer only while the editor is open. No movement key is taken.
+- **Cursor:** the editor opens pointing (UiOwnsCursor); `campath_edit cursor` swaps to flying.
+- **Not built:** the "Add Cut" roster picker and the look-at toggle as panel controls (both are console lines:
+  `campath_shot add follow <who> [firstperson]`, `campath_key set sel lookat <who>|none`), and Save As / Load in
+  the panel (`campath_save <name>`, `campath_load`).
+
+**§7b as built (reduced).** `DialogMediaDemo` lists, under the demo list, the scripts bound to the highlighted `.xgd`
+(`DemoScriptCatalog`: binding file name match, `autosave/` included, at most 256 files read, files over 8 MiB skipped).
+**Play with script** hands the script to the next replay (`NetGame.PendingReplayScript`, consumed once after the
+campath director is registered: `campath_load` + `campath_play`). **Export video** builds `capture demo
+<demo>-<script> script=<file>` through the T65 `CaptureQueue` with the `capturevideo_*` cvars and starts the capture
+runner (no FPS/size sub-dialog: the cvars are the settings). Not built: New/Edit and the numeric keyframe table, and
+`.dem` demos (the legacy viewer's campath is console-only).
+
+**Mod camera API.** §8 of `demo-replay-and-spectator.md` (approved 2026-12-17) is implemented: the `camera` and
+`replay_control` capabilities, `ModPresentationControl` (policy, Godot-free) and `game/net/NetGame.ModCamera.cs`
+(the backend). See `modding-sdk/ABI.md` → "Camera and replay control".

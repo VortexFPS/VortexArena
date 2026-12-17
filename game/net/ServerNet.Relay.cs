@@ -83,6 +83,8 @@ public sealed partial class ServerNet
     {
         if (RelayTimeline is not { } publisher)
             return;
+        // House rule: new per-broadcast work gets a scope. Nested in server.tick (not listed in TopLevelNodeScopes).
+        using var _ = VortexArena.Common.Diagnostics.Prof.Sample("relay.timeline");
         double now = WallSeconds;
         foreach (PeerState st in _peers.Values)
         {

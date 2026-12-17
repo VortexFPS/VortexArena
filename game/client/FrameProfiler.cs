@@ -119,6 +119,9 @@ public partial class FrameProfiler : CanvasLayer
           // overlay (showfps — DP draws it from SCR_DrawScreen, so it exists at the menu too) and the drop-down
           // console (which early-outs while closed, but animates its scrolling conback layers while open).
           "engineoverlay", "console",
+          // [T65] Video capture: the render child's hook (ready watchdog; the drive itself runs inside replay.drive)
+          // and the capture runner's poll of its worker. Both near zero, both absent outside a capture.
+          "capture", "capture.runner",
           // The mod sandbox: one call into the guest per frame (specs/modding.md). No-op with no mod loaded,
           // but a loaded mod may legitimately spend its whole frame budget here, and that must show as its
           // own line rather than as proc:other.

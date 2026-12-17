@@ -1,0 +1,284 @@
+using System;
+using System.Collections.Generic;
+using Godot;
+using VortexArena.Common.Services;
+using VortexArena.Game.Client;
+using VortexArena.Net.Camera;
+using VortexArena.Net.Capture;
+using VortexArena.Server;
+
+namespace VortexArena.Game.Net;
+
+// Video capture (T65, planning/specs/video-capture.md): the NetGame side. Two halves, both replay-only:
+//   * In a RENDER CHILD (VideoCaptureHook.Active, launched by the capture runner with Movie Maker on) the capture
+//     drive replaces the wall-clock playhead advance with CaptureDrivePlan's exact frame steps and fixes the camera.
+//   * In an ordinary replay the console `capture` command set queues clips of the demo being watched and starts a
+//     headless capture runner on them (Movie Maker cannot be switched on in this already-running process).
+// Kept in its own partial so NetGame.cs and NetGame.Replay.cs carry only one-line call sites.
+public sealed partial class NetGame : Node3D
+{
+    private CaptureDrivePlan? _capturePlan;
+    private DemoCaptureTimeline? _captureTimeline;
+    private bool _captureViewApplied;
+    private ViewPose? _capturePendingPose;
+    private string _captureDirector = "";
+    private readonly CaptureQueue _captureQueue = new();
+    private static System.Diagnostics.Process? s_captureRunnerProcess;
+    private static string? s_captureRunnerLog;
+
+    /// <summary>The fixed seed the capture gives Godot's global random generator at its seek: the effect code that
+    /// draws from <c>GD.Randi</c>/<c>GD.Randf</c> (gib fragments, decal variants, particle textures) then draws the
+    /// same numbers in every render of the clip.</summary>
+    private const ulong CaptureRandomSeed = 0x7665_7874_6361_7074UL;
+
+    /// <summary>
+    /// [T65] One frame of the capture drive, called from <see cref="DriveReplay"/> in place of the wall-clock
+    /// advance. Returns false when this process is not capturing (the replay then drives as usual). The replay
+    /// host is single-threaded (StartListenServer), so the plan, the playhead, the entity copy and the event drain
+    /// all run on the main thread in that order, every frame.
+    /// </summary>
+    private bool DriveCapture()
+    {
+        if (!VideoCaptureHook.Active || VideoCaptureHook.Job is not { } job || _demoPlayback is null)
+            return false;
+        VideoCaptureHook.ReplayDriving = true;
+
+        if (_capturePlan is null)
+        {
+            double duration = _demoPlayback.Duration;
+            var window = new CaptureTimeRange(Math.Min(job.Start, duration), Math.Min(job.End, duration));
+            _captureTimeline = new DemoCaptureTimeline(_demoPlayback);
+            if (!(window.End > window.Start))
+            {
+                // The runner resolved the window against the same header; only a demo changed underneath gets here.
+                _capturePlan = new CaptureDrivePlan(new CaptureTimeRange(0, Math.Max(duration, 1.0 / job.Fps)), job.Fps, 0, 0,
+                    _demoPlayback.TickSeconds);
+                _capturePlan.Fail($"the window {job.Start:0.###}-{job.End:0.###}s is outside the {duration:0.###}s demo");
+                VideoCaptureHook.AfterStep(_capturePlan, GetTree());
+                return true;
+            }
+            _capturePlan = new CaptureDrivePlan(window, job.Fps, job.WarmupFrames, job.PrerollSeconds, _demoPlayback.TickSeconds);
+            GD.Print($"[capture] plan: seek to {_capturePlan.SeekTarget:0.###}s after {job.WarmupFrames} warm-up frames, "
+                     + $"settle {_capturePlan.SettleFrames}, pre-roll {_capturePlan.PrerollFrameCount}, clip "
+                     + $"{_capturePlan.WindowFrames} frames (tick phase period {_capturePlan.PhasePeriod})");
+        }
+        if (_capturePlan.Phase is CapturePhase.Done or CapturePhase.Failed)
+            return true;
+
+        bool ready = CaptureReplayReady;
+        if (ready && !_captureViewApplied)
+        {
+            _captureViewApplied = true;
+            if (!ApplyCaptureView(job, out string? viewError))
+            {
+                _capturePlan.Fail(viewError ?? "the capture view could not be set up");
+                VideoCaptureHook.AfterStep(_capturePlan, GetTree());
+                return true;
+            }
+        }
+        ApplyPendingCapturePose();
+
+        _capturePlan.Step(_captureTimeline!, ready);
+        if (_capturePlan.SeekedThisStep)
+            GD.Seed(CaptureRandomSeed);
+        VideoCaptureHook.AfterStep(_capturePlan, GetTree());
+        return true;
+    }
+
+    /// <summary>The replay is on screen: the demo is open, the viewer has its first snapshot, the loading curtain is
+    /// gone and the camera host exists. Warm-up frames are counted from here.</summary>
+    private bool CaptureReplayReady
+        => _demoPlayback is not null && _cameraReady && _client is { Accepted: true } && LoadingScreen is null
+           && _cameraHost is not null;
+
+    /// <summary>
+    /// [T65] Fix the camera for the whole capture (spec §3a: no mid-capture switching). The host's input is cut off
+    /// (a capture has no live input, and a stray key must not move the camera), and its director choice is pinned.
+    /// </summary>
+    private bool ApplyCaptureView(CaptureRenderJob job, out string? error)
+    {
+        error = null;
+        if (_cameraHost is not { } host || _demoPlayback is null)
+        {
+            error = "no camera host in this replay";
+            return false;
+        }
+        host.InputSource = static () => CameraInput.None;
+        if (_spectatorCam is { } spectator && IsInstanceValid(spectator))
+        {
+            spectator.SetProcessUnhandledInput(false);
+            spectator.SetProcessInput(false);
+        }
+
+        IReadOnlyList<VortexArena.Net.Demo.DemoRosterEntry> roster = _demoPlayback.Header.Roster;
+        CaptureView view = job.View;
+        switch (view.Kind)
+        {
+            case CaptureViewKind.Auto:
+            {
+                int id = CaptureCameraSeam.AutoFollowId(roster);
+                host.Core.FollowedId = id;
+                _captureDirector = id != 0 ? FollowDirector.DirectorName : FreeFlyDirector.DirectorName;
+                break;
+            }
+            case CaptureViewKind.Follow:
+                if (!CaptureCameraSeam.TryResolveFollow(view.Argument, roster, out int followId, out error))
+                    return false;
+                host.Core.FollowedId = followId;
+                _captureDirector = FollowDirector.DirectorName;
+                break;
+            case CaptureViewKind.FreeFly:
+                host.Core.FollowedId = 0;
+                _captureDirector = FreeFlyDirector.DirectorName;
+                _capturePendingPose = CaptureCameraSeam.FreeFlyPose(view);
+                break;
+            case CaptureViewKind.Director:
+                if (!host.Core.TryGet(view.Argument, out _))
+                {
+                    error = $"unknown camera director '{view.Argument}' (registered: {string.Join(", ", host.Core.Names)})";
+                    return false;
+                }
+                _captureDirector = view.Argument;
+                break;
+            case CaptureViewKind.Script:
+            {
+                var request = new CaptureScriptRequest(view.Argument, _demoPlayback,
+                    host.Sampler ?? (IEntitySampler)EmptyEntitySampler.Instance);
+                if (!CaptureCameraSeam.TryBindScript(request, out CaptureScriptBinding binding, out error))
+                    return false;
+                host.Core.Register(binding.Director);
+                if (binding.Sampler is not null)
+                    host.Sampler = binding.Sampler;
+                _captureDirector = binding.Director.Name;
+                break;
+            }
+        }
+        string pinned = _captureDirector;
+        host.DesiredDirector = () => pinned;
+        host.FallbackDirector = () => pinned;
+        GD.Print($"[capture] camera: {view} -> director '{pinned}'"
+                 + (host.Core.FollowedId != 0 ? $", following {host.Core.FollowedId}" : ""));
+        return true;
+    }
+
+    /// <summary>A <c>freefly:x y z pitch yaw</c> pose is placed once the free-fly director is the active one (setting
+    /// the pose re-enters the ACTIVE director from it, so it has to wait for the host's switch).</summary>
+    private void ApplyPendingCapturePose()
+    {
+        if (_capturePendingPose is not { } pose || _cameraHost is not { } host)
+            return;
+        if (host.Core.Active?.Name != FreeFlyDirector.DirectorName)
+            return;
+        host.PoseQuake = pose;
+        _capturePendingPose = null;
+    }
+
+    // =====================================================================================
+    //  [T65] Console clip dumps: `capture …` (an ordinary replay; renders through a headless runner)
+    // =====================================================================================
+
+    /// <summary>
+    /// [T65] Register the <c>capturevideo_*</c> cvars and the <c>capture</c> command. The cvars live in the shared
+    /// client store (saved), so a cfg can set them before any replay; the command answers only in a replay.
+    /// </summary>
+    private void RegisterCaptureCommands(Commands cmd)
+    {
+        if (Menu.MenuState.Cvars is VortexArena.Engine.Simulation.CvarService store)
+            foreach (var (name, value, help) in CaptureCvars.All)
+                if (!store.Has(name))
+                    store.Register(name, value, CvarFlags.Save, help);
+
+        cmd.Register("capture", "capture clip <out> <a>-<b> | here <out> [before] [after] | bookmark <out> <id> | demo <out> | list | clear | run — queue clips of this demo and render them to video", ctx =>
+        {
+            var args = new List<string>(ctx.ArgCount);
+            for (int i = 0; i < ctx.ArgCount; i++)
+                args.Add(ctx.Arg(i));
+            if (args.Count > 1 && args[1].Equals("status", StringComparison.OrdinalIgnoreCase))
+            {
+                ctx.Print(CaptureRunnerStatus());
+                return true;
+            }
+            var context = new CaptureConsoleContext(
+                _demoPlayback is null ? "" : _replayDemoPath,
+                _demoPlayback?.Time ?? 0,
+                _demoPlayback?.Duration ?? 0,
+                CaptureCvars.FromLookup(name => Menu.MenuState.Cvars.Has(name) ? Menu.MenuState.Cvars.GetString(name) : null),
+                CaptureOutputDir());
+            string reply = _captureQueue.Execute(args, context, out bool run);
+            ctx.Print(reply);
+            if (run)
+            {
+                ctx.Print(StartCaptureRunner(_captureQueue.Jobs));
+                _captureQueue.Clear();
+            }
+            return true;
+        });
+    }
+
+    /// <summary><c>capturevideo_dir</c>, under the user data folder unless absolute (default <c>videos</c>).</summary>
+    private static string CaptureOutputDir()
+    {
+        string dir = Menu.MenuState.Cvars.Has(CaptureCvars.Dir) ? Menu.MenuState.Cvars.GetString(CaptureCvars.Dir) : "videos";
+        if (string.IsNullOrWhiteSpace(dir))
+            dir = "videos";
+        if (dir.StartsWith("user://", StringComparison.Ordinal))
+            return ProjectSettings.GlobalizePath(dir);
+        return System.IO.Path.IsPathRooted(dir) ? dir : System.IO.Path.Combine(OS.GetUserDataDir(), dir);
+    }
+
+    /// <summary>
+    /// Write the queue as a job file under <c>&lt;user&gt;/capture/</c> and start a HEADLESS capture runner on it. The
+    /// runner then starts one windowed render child per clip. Note the memory: while it renders, that child is a
+    /// second game client beside this one.
+    /// </summary>
+    private static string StartCaptureRunner(IReadOnlyList<CaptureJob> jobs)
+    {
+        if (s_captureRunnerProcess is { HasExited: false })
+            return "a capture runner is already rendering (capture status); queue again when it is done";
+        try
+        {
+            string dir = System.IO.Path.Combine(OS.GetUserDataDir(), "capture");
+            System.IO.Directory.CreateDirectory(dir);
+            string stamp = DateTime.Now.ToString("yyyyMMdd-HHmmss", System.Globalization.CultureInfo.InvariantCulture);
+            string jobsPath = System.IO.Path.Combine(dir, $"jobs-{stamp}.json");
+            System.IO.File.WriteAllText(jobsPath, CaptureJobFile.Write(jobs));
+            var psi = new System.Diagnostics.ProcessStartInfo(OS.GetExecutablePath()) { UseShellExecute = false };
+            foreach (string a in CaptureLaunch.RunnerArgs(OS.GetCmdlineArgs(), CaptureRunner.ProjectPathForChildren(), jobsPath))
+                psi.ArgumentList.Add(a);
+            s_captureRunnerProcess = System.Diagnostics.Process.Start(psi);
+            s_captureRunnerLog = jobsPath + ".log";
+            return s_captureRunnerProcess is null
+                ? "could not start the capture runner"
+                : $"capture runner started (pid {s_captureRunnerProcess.Id}); log: {s_captureRunnerLog}";
+        }
+        catch (Exception ex) when (ex is System.IO.IOException or UnauthorizedAccessException
+                                       or System.ComponentModel.Win32Exception or InvalidOperationException)
+        {
+            return $"could not start the capture runner: {ex.Message}";
+        }
+    }
+
+    private static string CaptureRunnerStatus()
+    {
+        if (s_captureRunnerProcess is null)
+            return "no capture runner started in this session";
+        string state = s_captureRunnerProcess.HasExited
+            ? $"finished (exit {s_captureRunnerProcess.ExitCode})"
+            : "rendering";
+        string last = "";
+        try
+        {
+            if (s_captureRunnerLog is not null && System.IO.File.Exists(s_captureRunnerLog))
+            {
+                string[] lines = System.IO.File.ReadAllLines(s_captureRunnerLog);
+                if (lines.Length > 0)
+                    last = "\n  " + lines[^1];
+            }
+        }
+        catch (System.IO.IOException)
+        {
+            // The runner is writing it right now; the state line is enough.
+        }
+        return $"capture runner: {state}; log {s_captureRunnerLog}{last}";
+    }
+}

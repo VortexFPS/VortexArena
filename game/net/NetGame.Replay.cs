@@ -98,7 +98,8 @@ public sealed partial class NetGame : Node3D
         using (VortexArena.Common.Diagnostics.Prof.Sample("replay.drive"))
         {
             _demoPlayback.RebuildWindowSeconds = SeekRebuildWindow();
-            _demoPlayback.Advance(dt);
+            if (!DriveCapture()) // [T65] a render child steps the playhead by exact frames instead (NetGame.Capture.cs)
+                _demoPlayback.Advance(dt);
             RunReplayTriggers();
         }
     }
@@ -338,6 +339,7 @@ public sealed partial class NetGame : Node3D
         });
 
         RegisterReplayTimeCommands(cmd);
+        RegisterCaptureCommands(cmd); // [T65] capture clip/here/bookmark/demo/run (NetGame.Capture.cs)
     }
 
     /// <summary>

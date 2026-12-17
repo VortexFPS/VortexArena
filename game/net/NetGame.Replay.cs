@@ -99,7 +99,8 @@ public sealed partial class NetGame : Node3D
         {
             _demoPlayback.RebuildWindowSeconds = SeekRebuildWindow();
             _demoPlayback.ChatRebuildSeconds = ChatPanel.CurrentChatTime; // [T78] recorded chat lives con_chattime
-            _demoPlayback.Advance(dt);
+            if (!DriveCapture()) // [T65] a render child steps the playhead by exact frames instead (NetGame.Capture.cs)
+                _demoPlayback.Advance(dt);
             RunReplayTriggers();
         }
     }
@@ -123,7 +124,9 @@ public sealed partial class NetGame : Node3D
     /// </summary>
     private void RunReplayTriggers()
     {
-        if (_replayTriggerDriver is null)
+        // [T65] Not in a capture render child: the capture owns the playhead, and a cfg's demo_at could seek it or
+        // run `capture run` (a second runner, then a second render child).
+        if (_replayTriggerDriver is null || VideoCaptureHook.Active)
             return;
         _replayTriggerFire.Clear();
         // The driver measures a jump from its TARGET, not from the already-advanced playhead (a trigger at the
@@ -357,6 +360,7 @@ public sealed partial class NetGame : Node3D
 
         cmd.Register("playdemo", "playdemo <filename> — play back a recorded demo (.xgd)", ctx =>
         {
+            if (CaptureOwnsPlayhead(ctx)) return true; // [T65] a render child replays its job's demo only
             string arg = ctx.Arg(1);
             if (string.IsNullOrWhiteSpace(arg)) { ctx.Print("usage: playdemo <filename>"); return true; }
             string path = ResolveDemoPath(arg);
@@ -378,6 +382,7 @@ public sealed partial class NetGame : Node3D
 
         RegisterReplayTimeCommands(cmd);
         RegisterDemoBookmarkCommands(cmd);
+        RegisterCaptureCommands(cmd); // [T65] capture clip/here/bookmark/demo/run (NetGame.Capture.cs)
     }
 
     /// <summary>
@@ -494,6 +499,7 @@ public sealed partial class NetGame : Node3D
 
         bool JumpToMarker(CommandContext ctx, int direction)
         {
+            if (CaptureOwnsPlayhead(ctx)) return true; // [T65] a render child: only the capture drive moves the playhead
             if (_demoPlayback is not { } pb) { ctx.Print("not playing a demo"); return true; }
             bool all = string.Equals(ctx.Arg(1), "all", StringComparison.OrdinalIgnoreCase);
             var cv = _serverWorld?.Services.Cvars;
@@ -526,6 +532,10 @@ public sealed partial class NetGame : Node3D
         foreach ((string name, string help) in ReplayTimelineCommands.All)
             cmd.Register(name, help, ctx =>
             {
+                // [T65] a render child: binds and cfgs must not move the capture's playhead. demo_at/demo_at_clear only
+                // edit the trigger list (anything they later run is refused here in turn), as before the merge.
+                if (name is not ("demo_at" or "demo_at_clear") && CaptureOwnsPlayhead(ctx))
+                    return true;
                 ReplayTimelineCommands.Run(ctx.Argv, ctx.ArgTail, _demoPlayback, _replayTriggers, ctx.Print);
                 return true;
             });

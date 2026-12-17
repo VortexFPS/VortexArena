@@ -437,6 +437,27 @@ public sealed class DemoPlayback : IReplayEntitySource, IReplayStateSource, IRep
         RaisePending();
     }
 
+    /// <summary>
+    /// [T65] Play FORWARD to the absolute playhead <paramref name="seconds"/> (clamped to the length), exactly as
+    /// <see cref="Advance"/> would at speed 1: crossed entity frames apply, crossed events queue. The video capture
+    /// steps the playhead by exact frames (<c>CaptureDrivePlan</c>), and <c>Advance(target − Time)</c> can miss the
+    /// target by an ulp (<c>a + (b − a) ≠ b</c> in floating point); this lands on it. No-op while paused, during a
+    /// rewind, at the end, or for a target at or before the playhead (it never moves backward: that is a seek).
+    /// </summary>
+    public void AdvanceTo(double seconds)
+    {
+        lock (_sync)
+        {
+            if (_paused || _speed < 0f || EndReached || !double.IsFinite(seconds) || seconds <= _playhead)
+                return;
+            _playhead = Math.Min(seconds, DurationSeconds);
+            ApplyForwardTo(_origin + _playhead, emitEvents: true, track: _fold);
+            if (_playhead >= DurationSeconds)
+                EndReached = true;
+        }
+        RaisePending();
+    }
+
     private void AdvanceLocked(double realDelta)
     {
         if (_paused || !double.IsFinite(realDelta) || realDelta <= 0.0)

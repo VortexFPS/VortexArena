@@ -181,6 +181,13 @@ The script plugs into the existing relaunch-to-capture path (`video-capture.md` 
 evaluator is deterministic, the exported camera move is bit-reproducible and audio-synced — the same guarantee
 as a fixed-perspective capture.
 
+> **T65 seam (2026-12-16):** `--capture-script` and `script:<path>` are parsed and validated (a `.xgcs` path that
+> exists) and reach the render child, which asks `CaptureCameraSeam.ScriptDirectorFactory` for a
+> `CaptureScriptBinding(director, sampler?)`. T75 assigns that factory; the capture already refuses a binding that
+> is not deterministic (time-pure director AND time-addressable sampler), seeks before the clip and quits after
+> it. One thing T75 must still decide: a script capture with no `--capture-range` currently covers the whole demo,
+> not the script's first-shot start to last-shot end. See `video-capture.md` §11.4.
+
 ---
 
 ## 7. The editor (hybrid: in-replay WYSIWYG + menu dialog)

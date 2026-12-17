@@ -131,7 +131,11 @@ public static class MenuState
         // self-quit through the normal Shell teardown), --no-save-config = the explicit opt-out.
         foreach (string a in OS.GetCmdlineArgs())
         {
-            if (a is "--no-save-config" or "--quit-after-seconds" or "--camera-trace" or "--screenshot")
+            // [T65] --capture/--capture-video/--capture-batch (a capture runner) and --capture-job (a render
+            // child): they may finish while the game that asked for the clip still runs, and the child carries
+            // --cvar pins (window size, no vsync, overlays off) that are not the player's settings.
+            if (a is "--no-save-config" or "--quit-after-seconds" or "--camera-trace" or "--screenshot"
+                  or "--capture" or "--capture-video" or "--capture-batch" or "--capture-job")
             {
                 ConfigSaveSuppressedBy = a;
                 VortexArena.Common.Diagnostics.Log.Info(

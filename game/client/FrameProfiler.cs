@@ -119,6 +119,9 @@ public partial class FrameProfiler : CanvasLayer
           // overlay (showfps — DP draws it from SCR_DrawScreen, so it exists at the menu too) and the drop-down
           // console (which early-outs while closed, but animates its scrolling conback layers while open).
           "engineoverlay", "console",
+          // [T65] Video capture: the render child's hook (ready watchdog; the drive itself runs inside replay.drive)
+          // and the capture runner's poll of its worker. Both near zero, both absent outside a capture.
+          "capture", "capture.runner",
           // The mod sandbox: one call into the guest per frame (specs/modding.md). No-op with no mod loaded,
           // but a loaded mod may legitimately spend its whole frame budget here, and that must show as its
           // own line rather than as proc:other.
@@ -1577,11 +1580,12 @@ public partial class FrameProfiler : CanvasLayer
     {
         CvarService? cv = ClientCvars();
         if (cv is null)
-            return OS.IsDebugBuild() ? 1 : 0;
+            return OS.IsDebugBuild() && !VideoCaptureHook.Active ? 1 : 0;
         int m = (int)cv.GetFloat("cl_frameprofiler");
         if (m != 0)
             return m;
-        if (OS.IsDebugBuild() && !cv.IsModified("cl_frameprofiler"))
+        // [T65] Not in a capture render child: the graph is wall-clock frame times, different in every render.
+        if (OS.IsDebugBuild() && !VideoCaptureHook.Active && !cv.IsModified("cl_frameprofiler"))
             return 1;
         return 0;
     }

@@ -1070,7 +1070,8 @@ public sealed partial class NetGame : Node3D
             _sharedCvars is not null
             && (!_sharedCvars.Has("sv_threaded") || _sharedCvars.GetFloat("sv_threaded") != 0f)
             && DisplayServer.GetName() != "headless"
-            && !IsReplay; // [T76] replay = one thread: playhead advance, entity copy and event drain stay ordered (NetGame.Replay.cs)
+            && !IsReplay // [T76] replay = one thread: playhead advance, entity copy and event drain stay ordered (NetGame.Replay.cs)
+            && !VideoCaptureHook.Active; // [T65] a capture is sv_threaded 0 whatever it plays: frames must be bit-identical
         bool unifyStore = _sharedCvars is not null && !wantThreaded;
 
         _serverWorld = new GameWorld(collision, mapEntities,
@@ -3094,7 +3095,7 @@ public sealed partial class NetGame : Node3D
         // CanvasLayer above the HUD so the controls sit on top. Keys come from the replay key layer (demo_bind).
         if (IsReplay && _demoPlayback is not null)
         {
-            var replayLayer = new CanvasLayer { Name = "ReplayUi", Layer = 6 };
+            var replayLayer = new CanvasLayer { Name = "ReplayUi", Layer = 6, Visible = !VideoCaptureHook.Active }; // [T65] no control bar in a movie
             AddChild(replayLayer);
             _replayBar = new VortexArena.Game.Hud.ReplayControlBar
             {

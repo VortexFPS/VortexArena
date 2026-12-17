@@ -1,0 +1,137 @@
+using System.Globalization;
+using VortexArena.Net.Camera;
+using VortexArena.Net.Demo;
+using VortexArena.Net.Replay;
+
+namespace VortexArena.Net.Capture;
+
+/// <summary>[T65] What a camera-path script factory gets: the script, the replay timeline, and the camera host's
+/// live sampler (which answers only for "now"; see <see cref="IEntitySampler.IsTimeAddressable"/>).</summary>
+public readonly record struct CaptureScriptRequest(string ScriptPath, IReplayTimeline Timeline, IEntitySampler LiveSampler);
+
+/// <summary>[T65] A bound camera-path script: the director to run, and the sampler it must be evaluated over
+/// (null = the host's live one). A script that needs a demo-time-addressable sampler supplies it here.</summary>
+public readonly record struct CaptureScriptBinding(ICameraDirector Director, IEntitySampler? Sampler);
+
+/// <summary>
+/// [T65] How a capture picks its camera, Godot-free. Most views map onto directors that already exist (Follow,
+/// FreeFly, any registered name). Camera-path scripts (T75) do not exist yet, so the script view is a SEAM:
+/// T75 assigns <see cref="ScriptDirectorFactory"/> and the capture runs its director with no capture change.
+/// Until then a <c>--capture-script</c> run fails with a clear message instead of capturing the wrong camera.
+/// </summary>
+public static class CaptureCameraSeam
+{
+    /// <summary>
+    /// Set by the camera-path work (T75): build the director for a <c>.xgcs</c> script, or return null when the
+    /// script is unusable (the factory logs why). The capture refuses a binding that cannot be evaluated
+    /// deterministically (<see cref="CameraDirectorCore.CanEvaluateDeterministically"/>): a scripted capture must be
+    /// a pure function of demo time, or two renders of one script would differ.
+    /// </summary>
+    /// <remarks>Assign it at process start (Main), not from a match: the capture runner, which has no match, reads it
+    /// too, to refuse a script job before launching a render child for it.</remarks>
+    public static Func<CaptureScriptRequest, CaptureScriptBinding?>? ScriptDirectorFactory { get; set; }
+
+    /// <summary>The refusal while <see cref="ScriptDirectorFactory"/> is unset.</summary>
+    public const string ScriptsUnavailable =
+        "camera-path scripts (.xgcs, T75) are not implemented in this build; capture with --capture-view instead";
+
+    /// <summary>Bind a script view through the factory and check it is deterministic.</summary>
+    public static bool TryBindScript(in CaptureScriptRequest request, out CaptureScriptBinding binding, out string? error)
+    {
+        binding = default;
+        error = null;
+        if (ScriptDirectorFactory is not { } factory)
+        {
+            error = ScriptsUnavailable;
+            return false;
+        }
+        if (factory(request) is not { } bound)
+        {
+            error = $"camera-path script '{request.ScriptPath}' could not be loaded";
+            return false;
+        }
+        IEntitySampler sampler = bound.Sampler ?? request.LiveSampler;
+        if (!CameraDirectorCore.CanEvaluateDeterministically(bound.Director, sampler))
+        {
+            error = $"camera director '{bound.Director.Name}' is not deterministic under capture "
+                    + $"(time-pure: {bound.Director.IsTimePure}, time-addressable sampler: {sampler.IsTimeAddressable})";
+            return false;
+        }
+        binding = bound;
+        return true;
+    }
+
+    /// <summary>
+    /// The replay-side net id to follow for <c>follow:&lt;who&gt;</c>: a net id in the recorded roster, or a roster name
+    /// (case-insensitive, colour codes ignored). Recorded ids are remapped into the replay range
+    /// (<see cref="DemoPlayback.RemapId"/>), which is what the camera's sampler sees.
+    /// </summary>
+    public static bool TryResolveFollow(string who, IReadOnlyList<DemoRosterEntry> roster, out int replayId, out string? error)
+    {
+        replayId = 0;
+        error = null;
+        string w = who.Trim();
+        if (int.TryParse(w, NumberStyles.None, CultureInfo.InvariantCulture, out int id) && id > 0)
+        {
+            // Only a recorded player: an id that is not in the roster would pin the Follow director (and the
+            // fallback) on an entity that never appears, and the capture would "succeed" with a lost camera.
+            if (!roster.Any(e => e.NetId == id))
+            {
+                error = $"no recorded player with net id {id} (roster: {RosterList(roster)})";
+                return false;
+            }
+            replayId = DemoPlayback.RemapId(id);
+            return true;
+        }
+        var matches = roster.Where(e => string.Equals(StripColors(e.Name), StripColors(w), StringComparison.OrdinalIgnoreCase)).ToList();
+        if (matches.Count == 1)
+        {
+            replayId = DemoPlayback.RemapId(matches[0].NetId);
+            return true;
+        }
+        error = matches.Count == 0
+            ? $"no recorded player '{w}' (roster: {RosterList(roster)})"
+            : $"player name '{w}' is ambiguous; use the net id ({string.Join(", ", matches.Select(e => e.NetId))})";
+        return false;
+    }
+
+    /// <summary>The <c>auto</c> view's subject: the recorded player with the lowest net id (stable across runs), or
+    /// 0 when the roster is empty (then the capture free-flies).</summary>
+    public static int AutoFollowId(IReadOnlyList<DemoRosterEntry> roster)
+        => roster.Count == 0 ? 0 : DemoPlayback.RemapId(roster.Min(e => e.NetId));
+
+    /// <summary>The <c>freefly:x y z pitch yaw</c> pose in Quake space, or null for a bare <c>freefly</c>.</summary>
+    public static ViewPose? FreeFlyPose(in CaptureView view)
+    {
+        if (view.Kind != CaptureViewKind.FreeFly || view.Argument.Length == 0
+            || !CaptureView.TryParsePose(view.Argument, out var p))
+            return null;
+        return new ViewPose(new System.Numerics.Vector3(p.X, p.Y, p.Z), new System.Numerics.Vector3(p.Pitch, p.Yaw, 0f));
+    }
+
+    private static string RosterList(IReadOnlyList<DemoRosterEntry> roster)
+        => roster.Count == 0 ? "empty" : string.Join(", ", roster.Select(e => $"{e.NetId}={StripColors(e.Name)}"));
+
+    private static string StripColors(string s)
+    {
+        var sb = new System.Text.StringBuilder(s.Length);
+        for (int i = 0; i < s.Length; i++)
+        {
+            if (s[i] == '^' && i + 1 < s.Length)
+            {
+                if (char.IsAsciiDigit(s[i + 1]))
+                {
+                    i++;
+                    continue;
+                }
+                if (s[i + 1] == 'x' && i + 4 < s.Length)
+                {
+                    i += 4;
+                    continue;
+                }
+            }
+            sb.Append(s[i]);
+        }
+        return sb.ToString().Trim();
+    }
+}

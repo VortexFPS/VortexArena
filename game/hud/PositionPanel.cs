@@ -99,7 +99,8 @@ public partial class PositionPanel : HudPanel
         if (mode != 0)
             return mode;
 
-        if (OS.IsDebugBuild() && ShowToggleUntouched("showposition", "cl_showposition"))
+        // [T65] Not in a capture render child (a debug readout has no place in a movie).
+        if (OS.IsDebugBuild() && !VideoCaptureHook.Active && ShowToggleUntouched("showposition", "cl_showposition"))
             return 1;
         return 0;
     }

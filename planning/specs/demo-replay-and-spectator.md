@@ -963,6 +963,11 @@ size, and format work unchanged. "Export all bookmarks" runs the same relaunch o
 naming files from the labels. This half depends on **T64/T65 video capture**; until then a bookmark is still a
 seek target, which is most of the value.
 
+> **T65 (2026-12-16):** the capture half is built: `--capture-bookmark <id|#n|label>`, the `capture bookmark`
+> console command and batch-file `"bookmark"` keys resolve through `CaptureWindow` with this section's rule, and
+> `demo_bookmark_pre` / `_post` are registered. They wait only for a marker source (the v3 trailer, the `.xgb`
+> sidecar): today every bookmark capture reports that the demo has no bookmarks. See `video-capture.md` §11.5.
+
 ### 17.7 Sequencing against the confirmed roadmap
 
 Bookmarks deliberately do **not** open a new track; each half attaches to work §15 already scheduled:

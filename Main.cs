@@ -80,6 +80,13 @@ public partial class Main : Node
             return;
         }
 
+        // [T65] Video capture (planning/specs/video-capture.md, docs/RUNNING.md "Video capture"): `--capture` /
+        // `--capture-batch` make this process the capture RUNNER (no menu, no match: it relaunches the game once per
+        // clip with Movie Maker on, then trims and transcodes); `--capture-job` marks such a relaunched RENDER CHILD,
+        // which boots the replay as usual with the capture hook attached.
+        if (MaybeStartCapture(args))
+            return;
+
         // `--net-loopback` runs the whole networked stack in-process (server+bot+client+render) — an
         // end-to-end exercise of the §2 netcode (auth handshake, delta snapshots, entity rendering, radar).
         if (Array.IndexOf(args, "--net-loopback") >= 0)
@@ -339,6 +346,89 @@ public partial class Main : Node
         // tree in between. Throwing here would leave the shutdown latch set with the process still alive and
         // (before the escalation path above) deaf to every further signal.
         GetTree()?.Quit(0);
+    }
+
+    /// <summary>
+    /// [T65] Handle the capture flags. Returns true when this process is a capture runner (or the flags were wrong):
+    /// the caller then boots nothing else. A render child returns false after attaching <see cref="VideoCaptureHook"/>,
+    /// so the Shell boots the <c>--playdemo</c> replay the hook drives.
+    /// </summary>
+    private bool MaybeStartCapture(string[] args)
+    {
+        if (!Array.Exists(args, a => a.StartsWith("--capture", StringComparison.Ordinal)))
+            return false;
+
+        // The runner boots no cvar store, so its defaults come from the saved configuration plus any --cvar pins
+        // (the same precedence the game itself applies: config.cfg, then the command line).
+        var names = new System.Collections.Generic.List<string> { VortexArena.Net.Capture.CaptureCvars.BookmarkPre,
+            VortexArena.Net.Capture.CaptureCvars.BookmarkPost };
+        foreach (var c in VortexArena.Net.Capture.CaptureCvars.All)
+            names.Add(c.Name);
+        string? cfgText = null;
+        try
+        {
+            string cfg = UserPaths.Resolve("config.cfg");
+            if (System.IO.File.Exists(cfg))
+                cfgText = System.IO.File.ReadAllText(cfg);
+        }
+        catch (Exception ex) when (ex is System.IO.IOException or UnauthorizedAccessException)
+        {
+            Log.Warn($"[capture] could not read config.cfg for the capture defaults: {ex.Message}");
+        }
+        var saved = VortexArena.Net.Capture.CaptureCvars.ReadSavedCvars(cfgText, names);
+        foreach (var (name, value) in VortexArena.Net.Capture.CaptureCvars.ReadCvarPins(args))
+            saved[name] = value;
+        var baseSettings = VortexArena.Net.Capture.CaptureCvars.FromLookup(n => saved.TryGetValue(n, out string? v) ? v : null);
+
+        string cwd = System.IO.Directory.GetCurrentDirectory();
+        var cl = VortexArena.Net.Capture.CaptureCommandLine.Parse(args, baseSettings,
+            demo =>
+            {
+                // A path that exists as typed (relative to where the command ran) wins; otherwise the game's own
+                // rule (a bare name lives in <user>/demos/, .xgd appended) — what --playdemo does.
+                string asTyped = System.IO.Path.GetFullPath(System.IO.Path.Combine(cwd, demo));
+                return System.IO.File.Exists(asTyped) ? asTyped : NetGame.ResolveDemoPath(demo);
+            },
+            path => System.IO.File.Exists(path) ? System.IO.File.ReadAllText(path) : null,
+            cwd);
+        if (cl.Errors.Count > 0)
+        {
+            foreach (string e in cl.Errors)
+                GD.PrintErr($"[capture] {e}");
+            GetTree().Quit(2);
+            return true;
+        }
+
+        switch (cl.Mode)
+        {
+            case VortexArena.Net.Capture.CaptureLaunchMode.Runner:
+            {
+                int b = Array.IndexOf(args, VortexArena.Net.Capture.CaptureCommandLine.FlagBatch);
+                string? log = b >= 0 && b + 1 < args.Length
+                    ? System.IO.Path.GetFullPath(System.IO.Path.Combine(cwd, args[b + 1])) + ".log"
+                    : null;
+                AddChild(new CaptureRunner { Name = "CaptureRunner", Jobs = cl.Jobs, LogPath = log });
+                return true;
+            }
+            case VortexArena.Net.Capture.CaptureLaunchMode.RenderChild:
+            {
+                string jobPath = cl.RenderJobPath!;
+                string? json = System.IO.File.Exists(jobPath) ? System.IO.File.ReadAllText(jobPath) : null;
+                VortexArena.Net.Capture.CaptureRenderJob job = new();
+                string? error = "not found";
+                if (json is null || !VortexArena.Net.Capture.CaptureRenderJob.TryParse(json, out job, out error))
+                {
+                    GD.PrintErr($"[capture] render job '{jobPath}': {error}");
+                    GetTree().Quit(2);
+                    return true;
+                }
+                VideoCaptureHook.Configure(job);
+                AddChild(new VideoCaptureHook { Name = "VideoCaptureHook" });
+                return false;
+            }
+            default:
+                return false;
+        }
     }
 
     /// <summary>

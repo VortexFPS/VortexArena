@@ -112,7 +112,8 @@ public partial class FpsPanel : HudPanel
         // Debug default-on, but never override an explicit player choice. IsModified is false when the cvar is
         // absent OR still at its default, so a fresh/default store enables it in debug while a player who turned
         // it on (mode != 0 above) or to a non-default value gets their setting honoured.
-        if (OS.IsDebugBuild() && ShowToggleUntouched("showfps", "cl_showfps"))
+        // [T65] Not in a capture render child: the counter is wall-clock speed and would differ in every render.
+        if (OS.IsDebugBuild() && !VideoCaptureHook.Active && ShowToggleUntouched("showfps", "cl_showfps"))
             return 1;
         return 0;
     }

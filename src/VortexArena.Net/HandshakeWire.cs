@@ -11,10 +11,13 @@ namespace VortexArena.Net;
 ///
 /// <para>Message shapes after the control byte:</para>
 /// <list type="bullet">
-///   <item><c>HandshakeRequest</c>: parity, name, public key, then <b><c>u8 intent</c></b> (<see cref="JoinIntent"/>).</item>
+///   <item><c>HandshakeRequest</c>: parity, name, public key, then <b><c>u8 intent</c></b> (<see cref="JoinIntent"/>),
+///   then <b><c>u8 client features</c></b> (<see cref="ClientFeatures"/>, [T80] relay control bar).</item>
 ///   <item><c>HandshakeChallenge</c>: challenge, then <b><c>u8 flags</c></b> (<see cref="ChallengeFlags"/>).</item>
 ///   <item><c>HandshakeAuth</c>: signature, then <b><c>u16 len + password proof</c></b> (0 = none sent).</item>
 ///   <item><c>HandshakeRedirect</c> (new): <c>string address, string reason</c>.</item>
+///   <item><c>HandshakeAccept</c>: ..., the optional warpzone key, then <b><c>u8 flags</c></b> (<see cref="AcceptFlags"/>;
+///   written by replay hosts and relays only, read and written in game/net, ClientNet.Access / ServerNet.Relay).</item>
 /// </list>
 /// </summary>
 public static class HandshakeWire
@@ -27,6 +30,46 @@ public static class HandshakeWire
 
         /// <summary>The server has <c>sv_password</c> set: answer with a <see cref="JoinPassword"/> proof.</summary>
         PasswordRequired = 1,
+    }
+
+    /// <summary>[T80] What a client can do beyond the base protocol, sent after its intent. A server sends a feature's
+    /// messages only to a client that listed it, so a client that predates a feature (and so writes no byte here, or
+    /// a zero) never receives them. Unknown bits are ignored: a newer client asking for more costs an older server
+    /// nothing.</summary>
+    [Flags]
+    public enum ClientFeatures : byte
+    {
+        None = 0,
+
+        /// <summary>The client understands <c>NetControl.RelayTimeline</c> and drives a relay viewer's control bar
+        /// from it (<see cref="VortexArena.Net.Relay.RelayTimelineWire"/>).</summary>
+        RelayTimeline = 1,
+    }
+
+    /// <summary>[T80] The accept's flag byte (after the warpzone key). Only a replay host or relay writes it.</summary>
+    [Flags]
+    public enum AcceptFlags : byte
+    {
+        None = 0,
+
+        /// <summary>This host serves a replay (a demo replay host or a relay): the client's discontinuity-marker gate
+        /// opens (<c>ReplayDiscontinuityPolicy.ViewerAcceptsMarkers</c>).</summary>
+        Replay = 1,
+
+        /// <summary>This host will send <c>NetControl.RelayTimeline</c> to this client (a relay, and the client asked
+        /// for it with <see cref="ClientFeatures.RelayTimeline"/>). An older client reads bit 0 only.</summary>
+        RelayTimeline = 2,
+    }
+
+    public static void WriteClientFeatures(BitWriter w, ClientFeatures features) => w.WriteByte((byte)features);
+
+    /// <summary>Read the features tail. Absent (an older client) means <see cref="ClientFeatures.None"/>; bits this
+    /// build does not know are dropped.</summary>
+    public static ClientFeatures ReadClientFeatures(ref BitReader r)
+    {
+        if (r.BadRead || r.Remaining < 1) return ClientFeatures.None;
+        int v = r.ReadByte();
+        return r.BadRead ? ClientFeatures.None : (ClientFeatures)(v & (int)ClientFeatures.RelayTimeline);
     }
 
     /// <summary>Longest redirect address accepted from a server. A host:port is far shorter; the cap only keeps a

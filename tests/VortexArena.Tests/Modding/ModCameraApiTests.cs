@@ -70,6 +70,7 @@ public class ModCameraApiTests
         public bool Step(int ticks) { Calls.Add($"step {ticks}"); return true; }
         public void AddTrigger(double seconds, int tag) { Calls.Add($"at {seconds} {tag}"); Triggers.Add((seconds, tag)); }
         public void ClearTriggers() { Calls.Add("at_clear"); Triggers.Clear(); }
+        public int TriggerCount => Triggers.Count;
         public void PollTriggers(List<(int Tag, double Seconds)> fired) { fired.AddRange(ToFire); ToFire.Clear(); }
     }
 
@@ -318,6 +319,49 @@ public class ModCameraApiTests
             Assert.DoesNotContain(backend.Calls, c => c.StartsWith("speed", StringComparison.Ordinal));
     }
 
+    // [T75 review] The classification NetGame actually uses (ModViewContextRules.Classify over the facts it gathers),
+    // not just the gate table: a relay viewer, a replay someone else is watching, a capture and a live player must never
+    // come out as LocalReplay.
+    public static IEnumerable<object[]> ViewerFacts()
+    {
+        var replayAlone = new ModViewFacts { HasCameraHost = true, HostsReplay = true, ConnectedPeers = 1, ClientReady = true, Observing = true };
+        yield return new object[] { "replay, alone", replayAlone, ModViewContext.LocalReplay };
+        yield return new object[] { "replay, no server yet", replayAlone with { ConnectedPeers = 0 }, ModViewContext.LocalReplay };
+        yield return new object[] { "replay, a remote viewer", replayAlone with { ConnectedPeers = 2 }, ModViewContext.SharedReplay };
+        yield return new object[] { "replay, through a relay", replayAlone with { RelayViewer = true }, ModViewContext.RelayViewer };
+        yield return new object[] { "replay, capture render", replayAlone with { CaptureActive = true }, ModViewContext.CaptureRender };
+        var live = new ModViewFacts { HasCameraHost = true, ClientReady = true, ConnectedPeers = 3 };
+        yield return new object[] { "live, playing", live, ModViewContext.Playing };
+        yield return new object[] { "live, observing", live with { Observing = true }, ModViewContext.Spectating };
+        yield return new object[] { "relay viewer, observing", live with { Observing = true, RelayViewer = true }, ModViewContext.RelayViewer };
+        yield return new object[] { "relay viewer before the flag (a live observer)", live with { Observing = true, ConnectedPeers = 0 }, ModViewContext.Spectating };
+        yield return new object[] { "live, --observe camera", live with { Observing = true, ToolCamera = true }, ModViewContext.None };
+        yield return new object[] { "live, not ready", live with { ClientReady = false, Observing = true }, ModViewContext.None };
+        yield return new object[] { "no camera host", replayAlone with { HasCameraHost = false }, ModViewContext.None };
+    }
+
+    [Theory]
+    [MemberData(nameof(ViewerFacts))]
+    public void TheViewerClassification_GivesTimeControlOnlyToALocalReplayWithNobodyElseWatching(string what, ModViewFacts facts, ModViewContext expected)
+    {
+        ModViewContext context = ModViewContextRules.Classify(facts);
+        Assert.True(expected == context, $"{what}: {context}, expected {expected}");
+
+        // And through the control, as a hostile mod would drive it: no seek/speed/pause/step/at unless LocalReplay.
+        FakeBackend backend = new() { Context = context };
+        double now = 0;
+        ModPresentationControl control = new(() => now) { Backend = backend };
+        int granted = control.Seek(5) + control.SetSpeed(2) + control.SetPaused(true) + control.Step(1) + control.At(3, 1);
+        if (expected == ModViewContext.LocalReplay)
+            Assert.Equal(5, granted);
+        else
+        {
+            Assert.Equal(0, granted);
+            Assert.DoesNotContain(backend.Calls, c => c.StartsWith("seek") || c.StartsWith("speed") || c.StartsWith("pause")
+                                                      || c.StartsWith("step") || c.StartsWith("at "));
+        }
+    }
+
     [Fact]
     public void WhenThePlayerStartsPlaying_TheModLosesTheCamera_AndItsTriggers()
     {
@@ -416,6 +460,28 @@ public class ModCameraApiTests
         Assert.Equal(ModPresentationControl.MaxTriggers, control.AtClear());
         Assert.Equal(0, control.TriggerCount);
         Assert.Equal(1, control.At(1, 1));
+    }
+
+    [Fact]
+    public void TheTriggerCap_FollowsWhatTheBackendHolds_WhenItsTimelineIsReplaced()
+    {
+        // [T75 review] The backend drops the mod's schedule when the local timeline changes; the cap and mod_status
+        // must see that, not a count the control kept on its own.
+        FakeBackend backend = new();
+        double now = 0;
+        ModPresentationControl control = new(() => now) { Backend = backend };
+        for (int i = 0; i < ModPresentationControl.MaxTriggers; i++)
+        {
+            now += 1;
+            Assert.Equal(1, control.At(i, i));
+        }
+        now += 1;
+        Assert.Equal(0, control.At(1, 1));
+        backend.Triggers.Clear(); // what NetGame's backend does on a new timeline, without the mod asking
+        Assert.Equal(0, control.TriggerCount);
+        now += 1;
+        Assert.Equal(1, control.At(2, 2));
+        Assert.Equal(1, control.TriggerCount);
     }
 
     [Fact]

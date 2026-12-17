@@ -218,7 +218,9 @@ infinite arguments are refused.
 `demo_at(seconds, tag)` registers a trigger: when forward play crosses `seconds` you receive a client event (below)
 with your `tag` (zero or above). It fires once; seeking back before it re-arms it, as the `demo_at` console command
 does. At most 64 triggers at once, added at up to 16 a second. Your triggers are yours alone: you cannot see or
-remove the player's `demo_at` triggers, and yours never run console commands.
+remove the player's `demo_at` triggers, and yours never run console commands. They belong to the demo they were set
+on: when the player starts another demo (or the timeline otherwise changes), they are gone and the 64 are free
+again, so set them again when the replay state's `duration` or discontinuity count says you are somewhere new.
 
 ## Client events
 

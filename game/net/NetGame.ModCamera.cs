@@ -55,20 +55,20 @@ public sealed partial class NetGame : Node3D
     /// [T75] Where the viewer is, for the mod gate. Mirrors <see cref="DesiredCameraDirector"/>'s live rule (observing or
     /// following, never over --observe or the editor) so a mod can never get a camera the player's own
     /// cl_camera_director could not. A relay viewer is a live observer here (the T80 stream does not announce itself
-    /// yet), which gets the same answer a RelayViewer would: camera yes, time control no.
+    /// yet), which gets the same answer a RelayViewer would: camera yes, time control no. The rule itself is
+    /// <see cref="ModViewContextRules.Classify"/> (Godot-free, tested); this only gathers the facts.
     /// </summary>
-    private ModViewContext ModViewContextNow()
+    private ModViewContext ModViewContextNow() => ModViewContextRules.Classify(new ModViewFacts
     {
-        if (VideoCaptureHook.Active)
-            return ModViewContext.CaptureRender;
-        if (_cameraHost is null)
-            return ModViewContext.None;
-        if (_demoPlayback is not null)
-            return _server is { ConnectedPeerCount: > 1 } ? ModViewContext.SharedReplay : ModViewContext.LocalReplay;
-        if (_client is null || !_cameraReady || ObserverCamera.Active || _editorOrtho is { IsOpen: true })
-            return ModViewContext.None;
-        return IsLocalObserving || _client.SpectatingNetId != 0 ? ModViewContext.Spectating : ModViewContext.Playing;
-    }
+        CaptureActive = VideoCaptureHook.Active,
+        HasCameraHost = _cameraHost is not null,
+        HostsReplay = _demoPlayback is not null,
+        ConnectedPeers = _server?.ConnectedPeerCount ?? 0,
+        RelayViewer = false, // T80: the relay's handshake flag goes here (ClientNet's serverAnnouncedReplay)
+        ClientReady = _client is not null && _cameraReady,
+        ToolCamera = ObserverCamera.Active || _editorOrtho is { IsOpen: true },
+        Observing = IsLocalObserving || _client is { SpectatingNetId: not 0 },
+    });
 
     /// <summary>[T75] <see cref="IModPresentationBackend"/> over this session's camera host and replay timeline.</summary>
     private sealed class ModPresentationBackend : IModPresentationBackend
@@ -228,6 +228,8 @@ public sealed partial class NetGame : Node3D
         }
 
         public void ClearTriggers() => _schedule?.Clear();
+
+        public int TriggerCount => _schedule is { } schedule && ReferenceEquals(Timeline, _driverTimeline) ? schedule.Count : 0;
 
         public void PollTriggers(List<(int Tag, double Seconds)> fired)
         {

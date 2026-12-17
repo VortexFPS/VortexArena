@@ -36,6 +36,57 @@ public enum ModViewContext
 }
 
 /// <summary>
+/// [T75] What the game knows about the viewer, reduced to the facts the mod gate turns on. Filled by NetGame each
+/// request (NetGame.ModCamera.cs); classified here so the rule that decides "may a mod move the shared playhead" is
+/// the code the hostile-module tests run, not a copy of it.
+/// </summary>
+public readonly record struct ModViewFacts
+{
+    /// <summary>A video-capture render owns the camera and playhead.</summary>
+    public bool CaptureActive { get; init; }
+    /// <summary>The session has a camera host (no host = nothing a mod could drive).</summary>
+    public bool HasCameraHost { get; init; }
+    /// <summary>This process hosts a replay (has a local timeline).</summary>
+    public bool HostsReplay { get; init; }
+    /// <summary>ENet peers connected to this process's server, the local client included (a listen server counts
+    /// its own client as one peer, so more than one = somebody else is watching the same timeline).</summary>
+    public int ConnectedPeers { get; init; }
+    /// <summary>The stream comes through a relay (T80). Nothing announces this yet; a relay viewer is otherwise a
+    /// live observer, which the gate treats the same for time control (refused).</summary>
+    public bool RelayViewer { get; init; }
+    /// <summary>A client is connected and its camera is set up.</summary>
+    public bool ClientReady { get; init; }
+    /// <summary>A tool owns the camera (the --observe camera, the map editor's ortho view).</summary>
+    public bool ToolCamera { get; init; }
+    /// <summary>Observing, or following another player.</summary>
+    public bool Observing { get; init; }
+}
+
+/// <summary>[T75] The mod gate's classification of <see cref="ModViewFacts"/>.</summary>
+public static class ModViewContextRules
+{
+    /// <summary>
+    /// Where the viewer is. Order matters: a capture beats everything; a relay viewer never gets
+    /// <see cref="ModViewContext.LocalReplay"/> even when it also hosts a replay; a hosted replay is local only while
+    /// nobody but the local client is connected.
+    /// </summary>
+    public static ModViewContext Classify(in ModViewFacts f)
+    {
+        if (f.CaptureActive)
+            return ModViewContext.CaptureRender;
+        if (!f.HasCameraHost)
+            return ModViewContext.None;
+        if (f.RelayViewer)
+            return ModViewContext.RelayViewer;
+        if (f.HostsReplay)
+            return f.ConnectedPeers > 1 ? ModViewContext.SharedReplay : ModViewContext.LocalReplay;
+        if (!f.ClientReady || f.ToolCamera)
+            return ModViewContext.None;
+        return f.Observing ? ModViewContext.Spectating : ModViewContext.Playing;
+    }
+}
+
+/// <summary>
 /// [T75] What the game provides to carry out mod camera and replay requests that <see cref="ModPresentationControl"/>
 /// has already allowed. Implementations must not block and must not call back into the sandbox.
 /// </summary>
@@ -78,6 +129,11 @@ public interface IModPresentationBackend
     void AddTrigger(double seconds, int tag);
     void ClearTriggers();
 
+    /// <summary>The mod's triggers the backend holds for the CURRENT timeline (fired ones stay until cleared: a jump
+    /// back re-arms them). 0 when there is no timeline or it was replaced (the old schedule went with it). The control
+    /// reads this rather than keeping its own count, so the cap and <c>mod_status</c> cannot drift from what is held.</summary>
+    int TriggerCount { get; }
+
     /// <summary>Append the mod's triggers the playhead crossed since the last poll, in order.</summary>
     void PollTriggers(List<(int Tag, double Seconds)> fired);
 }
@@ -119,7 +175,6 @@ public sealed class ModPresentationControl
     private string? _heldDirector;
     private ModCameraPose? _pendingPose;
     private int _pendingBlendMs;
-    private int _triggers;
 
     /// <param name="clock">Real seconds, any origin, for the rate limits (not the game clock, which a replay may pause).</param>
     public ModPresentationControl(Func<double> clock) => _clock = clock ?? throw new ArgumentNullException(nameof(clock));
@@ -143,8 +198,8 @@ public sealed class ModPresentationControl
     /// <summary>True while the mod has the camera (a requested director or its own pose).</summary>
     public bool CameraHeld => _cameraHeld;
 
-    /// <summary>Triggers the mod has registered and not cleared.</summary>
-    public int TriggerCount => _triggers;
+    /// <summary>Triggers the mod has registered and not cleared, as the backend holds them on the current timeline.</summary>
+    public int TriggerCount => _backend?.TriggerCount ?? 0;
 
     /// <summary>Requests refused since the mod started (shown by <c>mod_status</c>).</summary>
     public int Refusals { get; private set; }
@@ -174,14 +229,11 @@ public sealed class ModPresentationControl
             return;
         if (!ReplayAllowedIn(context))
         {
-            if (_triggers > 0)
-            {
+            if (_backend.TriggerCount > 0)
                 _backend.ClearTriggers();
-                _triggers = 0;
-            }
             return;
         }
-        if (_triggers == 0)
+        if (_backend.TriggerCount == 0)
             return;
         _fired.Clear();
         _backend.PollTriggers(_fired);
@@ -234,9 +286,8 @@ public sealed class ModPresentationControl
     {
         _pendingPose = null;
         ReleaseCamera();
-        if (_triggers > 0)
-            _backend?.ClearTriggers();
-        _triggers = 0;
+        if (_backend is { TriggerCount: > 0 } backend)
+            backend.ClearTriggers();
     }
 
     private void ReleaseCamera()
@@ -406,19 +457,18 @@ public sealed class ModPresentationControl
     public int At(double seconds, int tag)
     {
         if (ReplayBackend() is not { } backend || !double.IsFinite(seconds) || seconds < 0 || seconds > MaxTriggerSeconds
-            || tag < 0 || _triggers >= MaxTriggers || !_triggerRate.TryConsume(0, _clock()))
+            || tag < 0 || backend.TriggerCount >= MaxTriggers || !_triggerRate.TryConsume(0, _clock()))
             return Refuse();
+        int before = backend.TriggerCount;
         backend.AddTrigger(seconds, tag);
-        _triggers++;
-        return 1;
+        return backend.TriggerCount > before ? 1 : 0;
     }
 
     public int AtClear()
     {
-        int n = _triggers;
+        int n = TriggerCount;
         if (n > 0)
-            _backend?.ClearTriggers();
-        _triggers = 0;
+            _backend!.ClearTriggers();
         return n;
     }
 

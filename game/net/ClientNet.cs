@@ -1710,8 +1710,10 @@ public sealed partial class ClientNet : IDisposable
         // Gametype status (T53).
         if (r.ReadBool())
         {
-            VortexArena.Net.GametypeStatusBlock.Decoded? ms = VortexArena.Net.GametypeStatusBlock.Deserialize(ref r);
-            if (ms is not null && !r.BadRead && (!stale || serverTime >= _lastModeStatusTime))
+            VortexArena.Net.GametypeStatusBlock.Decoded? ms = VortexArena.Net.GametypeStatusBlock.Deserialize(ref r,
+                out bool modeStatusCleared);
+            // [T78 recorder gaps] A cleared block (a replay seeked to before the first recorded one) takes it down.
+            if ((ms is not null || modeStatusCleared) && !r.BadRead && (!stale || serverTime >= _lastModeStatusTime))
             {
                 _lastModeStatusTime = serverTime;
                 LatestModeStatus = ms;

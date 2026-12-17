@@ -199,6 +199,19 @@ public sealed partial class NetGame : Node3D
             _cameraFollowPulse = VortexArena.Net.InputButtons.Attack2;
             return "camera_follow: back to free flight";
         }
+        // [T78 recorder gaps] A relay (or a remote replay host): the recorded players are ours to name, like a local
+        // replay; the host echoes the choice back as our spectatee, with that player's recorded HUD.
+        if (_client is { ServerAnnouncedReplay: true } replayClient && _cameraHost is { } host)
+        {
+            int current = replayClient.SpectatingNetId;
+            int target = PickReplayFollow(host, arg, current, out string? error);
+            if (error is not null)
+                return error;
+            if (target == 0)
+                return "camera_follow: no recorded player in view to follow";
+            replayClient.SendReplayFollow(target, owned: false);
+            return $"camera_follow: asked the replay for player {target}";
+        }
         return "camera_follow: live, the server cycles forward only — camera_follow next (or +attack), or none for "
                + "free flight; prev and a player number work in a replay";
     }
@@ -213,27 +226,34 @@ public sealed partial class NetGame : Node3D
             host.SetFollowTarget(0);
             return "camera_follow: nobody";
         }
+        int target = PickReplayFollow(host, arg, host.Core.FollowedId, out string? error);
+        if (error is not null)
+            return error;
+        host.SetFollowTarget(target);
+        return target == 0 ? "camera_follow: nobody" : $"camera_follow: player {target}";
+    }
+
+    /// <summary>[T79] The player <c>camera_follow next|prev|&lt;id&gt;</c> names among the players the camera can see, from
+    /// <paramref name="current"/>. <paramref name="error"/> is the console reply when the id is not a player there.
+    /// [T78 recorder gaps] Shared by the local replay and a relay viewer (who sends the pick to the host).</summary>
+    private static int PickReplayFollow(CameraDirectorHost host, string arg, int current, out string? error)
+    {
+        error = null;
         var entities = new System.Collections.Generic.List<CameraEntity>();
         var ids = new System.Collections.Generic.List<int>();
         InterpolatedEntitySampler.CollectIds(host.Sampler ?? EmptyEntitySampler.Instance, CameraEntityKind.Player,
             entities, ids);
-        int target;
         if (int.TryParse(arg, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture,
                 out int id) && id > 0)
         {
-            if (!ids.Contains(id))
-                return $"camera_follow: no player {id} (players: {string.Join(", ", ids)})";
-            target = id;
+            if (ids.Contains(id))
+                return id;
+            error = $"camera_follow: no player {id} (players: {string.Join(", ", ids)})";
+            return 0;
         }
-        else if (arg.Equals("prev", StringComparison.OrdinalIgnoreCase))
-        {
+        if (arg.Equals("prev", StringComparison.OrdinalIgnoreCase))
             ids.Reverse(); // NextFollowId walks the list in order: reversed, it walks backward
-            target = CameraDirectorCore.NextFollowId(ids, host.Core.FollowedId);
-        }
-        else
-            target = CameraDirectorCore.NextFollowId(ids, host.Core.FollowedId);
-        host.SetFollowTarget(target);
-        return target == 0 ? "camera_follow: nobody" : $"camera_follow: player {target}";
+        return CameraDirectorCore.NextFollowId(ids, current);
     }
 
     /// <summary>

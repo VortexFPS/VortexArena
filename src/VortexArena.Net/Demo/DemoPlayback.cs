@@ -50,6 +50,31 @@ public interface IReplayStateSource
     /// <summary>The recorded clock is standing still (paused, rewinding, held at the end): the match timer must show a
     /// frozen time although the replay world's clock runs on (<see cref="ReplayMatchClockGate"/>).</summary>
     bool MatchClockFrozen { get; }
+
+    // [T78 recorder gaps] Defaults so a source without the 2026-12-17 channels (a test double) keeps compiling and
+    // simply has none of them; DemoPlayback and the relay's RelayViewers implement them.
+
+    /// <summary>The latest block of a KEYED channel (<see cref="DemoStateChannel.PlayerView"/>) for the player the
+    /// replay shows as <paramref name="replayId"/>, at the playhead. False when that player has none (left, not yet
+    /// recorded, a v2 or an older v3 demo).</summary>
+    bool TryGetPlayerState(DemoStateChannel channel, int replayId, out byte[] block, out int version)
+    {
+        block = Array.Empty<byte>();
+        version = 0;
+        return false;
+    }
+
+    /// <summary>The replay ids (ascending) that have a block on keyed <paramref name="channel"/> at the playhead: the
+    /// players a viewer can follow with a HUD.</summary>
+    void CollectPlayerStateIds(DemoStateChannel channel, List<int> into) { }
+
+    /// <summary>Seconds to add to a recorded absolute time (the recording's clock) to put it on the replay world's
+    /// clock — the same offset the entity time fields are rebased by. 0 before the first copy.</summary>
+    double ReplayClockOffset => 0.0;
+
+    /// <summary>What a block's version number belongs to: a send gate compares versions only within one identity
+    /// (a relay's shared playback is replaced on a relink, and the new one numbers its versions from 1 again).</summary>
+    object StateIdentity => this;
 }
 
 /// <summary>One recorded event packet due for re-broadcast (raw wire bytes + the channel it was sent on).</summary>
@@ -172,8 +197,10 @@ public sealed class DemoPlayback : IReplayEntitySource, IReplayStateSource, IRep
 
     // [T78] v3 recorded state at the current entity frame: sticky blocks (with change versions — see ApplyState) and
     // the per-player view angles (recorded ids), plus the next tick's angles for sub-tick interpolation.
-    private readonly Dictionary<DemoStateChannel, (byte[] Block, int Version)> _states = new();
-    private readonly Dictionary<DemoStateChannel, (byte[] Block, int Version)> _statesBefore = new();
+    // [T78 recorder gaps] Keyed by (channel, key): key 0 for the one-per-channel blocks, the RECORDED player id for the
+    // per-player PlayerView channel (DemoLiveState.KeyOf).
+    private readonly Dictionary<(DemoStateChannel Channel, int Key), (byte[] Block, int Version)> _states = new();
+    private readonly Dictionary<(DemoStateChannel Channel, int Key), (byte[] Block, int Version)> _statesBefore = new();
     private int _stateVersion;
     private readonly Dictionary<int, Vector3> _viewAngles = new();
     private readonly Dictionary<int, Vector3> _nextViewAngles = new();
@@ -621,7 +648,7 @@ public sealed class DemoPlayback : IReplayEntitySource, IReplayStateSource, IRep
         // [T78] The keyframe re-emits every sticky block and a full view-angle set right behind it, so both rebuild
         // from here. Remember the old blocks so an unchanged one keeps its version (no needless scoreboard resend).
         _statesBefore.Clear();
-        foreach (KeyValuePair<DemoStateChannel, (byte[] Block, int Version)> kv in _states)
+        foreach (KeyValuePair<(DemoStateChannel Channel, int Key), (byte[] Block, int Version)> kv in _states)
             _statesBefore[kv.Key] = kv.Value;
         _states.Clear();
         _viewAngles.Clear();
@@ -683,6 +710,14 @@ public sealed class DemoPlayback : IReplayEntitySource, IReplayStateSource, IRep
         (DemoStateChannel channel, byte[] block) = DemoFormat.DecodeStateFrame(payload);
         if (channel == 0)
             return;
+        // [T78 recorder gaps] A channel this build does not know comes from a newer recorder: skip it (the format's
+        // additive rule), and say so once rather than calling the file malformed.
+        if (channel > DemoStateChannel.PlayerView)
+        {
+            if (_malformedStateLogged.Add(channel))
+                Log?.Invoke($"[DemoPlayback] skipping recorded state channel {(byte)channel} (a newer build's; this one does not show it)");
+            return;
+        }
         // An untrusted file's block goes to every viewer (spliced into snapshots, or sent as a packet): drop anything
         // that is not exactly its channel's structure, and the previous block stands.
         if (!DemoStateIndex.IsWellFormed(channel, block))
@@ -691,24 +726,68 @@ public sealed class DemoPlayback : IReplayEntitySource, IReplayStateSource, IRep
                 Log?.Invoke($"[DemoPlayback] dropping a malformed recorded {channel} block ({block.Length} bytes)");
             return;
         }
-        if (channel == DemoStateChannel.Scoreboard)
-            DemoStateIndex.RemapScoreboardIds(block, RemapEventEntityId);
-        if (_states.TryGetValue(channel, out (byte[] Block, int Version) have) && have.Block.AsSpan().SequenceEqual(block))
-            return;
-        if (_statesBefore.TryGetValue(channel, out (byte[] Block, int Version) before) && before.Block.AsSpan().SequenceEqual(block))
+        var key = (channel, DemoLiveState.KeyOf(channel, block));
+        if (DemoLiveState.IsTombstone(channel, block))
         {
-            _states[channel] = before;
+            _states.Remove(key); // that player left; their HUD goes with them
             return;
         }
-        _states[channel] = (block, ++_stateVersion);
+        if (channel == DemoStateChannel.Scoreboard)
+            DemoStateIndex.RemapScoreboardIds(block, RemapEventEntityId);
+        else if (channel == DemoStateChannel.GametypeStatus)
+            DemoLiveState.RemapGametypeStatusIds(block, RemapEventEntityId);
+        if (_states.TryGetValue(key, out (byte[] Block, int Version) have) && have.Block.AsSpan().SequenceEqual(block))
+            return;
+        if (_statesBefore.TryGetValue(key, out (byte[] Block, int Version) before) && before.Block.AsSpan().SequenceEqual(block))
+        {
+            _states[key] = before;
+            return;
+        }
+        _states[key] = (block, ++_stateVersion);
     }
 
     /// <inheritdoc />
     public bool TryGetState(DemoStateChannel channel, out byte[] block, out int version)
+        => TryGetKeyed(channel, 0, out block, out version);
+
+    /// <inheritdoc />
+    public bool TryGetPlayerState(DemoStateChannel channel, int replayId, out byte[] block, out int version)
+    {
+        int recorded = replayId - DemoFormat.ReplayPlayerIdOffset;
+        if (!DemoLiveState.IsKeyed(channel) || recorded <= 0 || replayId >= DemoFormat.LiveEntityIdBase)
+        {
+            block = Array.Empty<byte>();
+            version = 0;
+            return false;
+        }
+        return TryGetKeyed(channel, recorded, out block, out version);
+    }
+
+    /// <inheritdoc />
+    public void CollectPlayerStateIds(DemoStateChannel channel, List<int> into)
+    {
+        lock (_sync)
+            foreach (KeyValuePair<(DemoStateChannel Channel, int Key), (byte[] Block, int Version)> kv in _states)
+                if (kv.Key.Channel == channel && kv.Key.Key != 0)
+                    into.Add(RemapId(kv.Key.Key));
+        into.Sort();
+    }
+
+    /// <inheritdoc />
+    public double ReplayClockOffset
+    {
+        get
+        {
+            lock (_sync)
+                return _haveTimeOffset ? _timeOffset : 0.0;
+        }
+    }
+
+    private bool TryGetKeyed(DemoStateChannel channel, int key, out byte[] block, out int version)
     {
         lock (_sync)
         {
-            if (_states.TryGetValue(channel, out (byte[] Block, int Version) s))
+            if (_states.TryGetValue((channel, key), out (byte[] Block, int Version) s))
             {
                 block = s.Block;
                 version = s.Version;
@@ -725,7 +804,7 @@ public sealed class DemoPlayback : IReplayEntitySource, IReplayStateSource, IRep
     {
         lock (_sync)
         {
-            if (!_states.TryGetValue(DemoStateChannel.MatchState, out (byte[] Block, int Version) s))
+            if (!_states.TryGetValue((DemoStateChannel.MatchState, 0), out (byte[] Block, int Version) s))
                 return null;
             return DemoStateIndex.RebaseMatchState(s.Block, _haveTimeOffset ? _timeOffset : 0.0);
         }
@@ -1174,6 +1253,10 @@ public sealed class DemoPlayback : IReplayEntitySource, IReplayStateSource, IRep
         // [T78] Recorded chat goes out tagged as recorded, so the viewer can keep it apart from the replay session's
         // own prints (a seek clears and rebuilds the first, never the second).
         DemoEventIndex.RetagChat(packet);
+        // [T78 recorder gaps] An attached-damage hit's snapshot stamp onto the replay clock (the offset of the last
+        // copy: at most a tick behind the snapshot that carries this event, well inside the hit's own window).
+        if (_haveTimeOffset)
+            DemoEventIndex.RebaseEventTimes(packet, _timeOffset);
         _pendingEvents.Add(new DemoEventPacket(packet, reliable));
     }
 

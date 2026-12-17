@@ -43,6 +43,21 @@ public sealed partial class ClientNet
         ServerAnnouncedReplay = !r.BadRead && (flags & 1) != 0;
     }
 
+    /// <summary>
+    /// [T78 recorder gaps] Tell a replay host or relay which recorded player this viewer follows (0 = nobody), so it
+    /// sends that player's recorded HUD in our owner block. <paramref name="owned"/>: our own camera picks the target (a
+    /// local replay), so the host must not cycle it on +attack. Sent only to a server that announced a replay in its
+    /// accept: a live server has no recorded players, and an older one would not know the message.
+    /// </summary>
+    public void SendReplayFollow(int replayId, bool owned)
+    {
+        if (!Accepted || !ServerAnnouncedReplay)
+            return;
+        _writer.Reset();
+        VortexArena.Net.Replay.ReplayFollowWire.Write(_writer, replayId, owned);
+        _transport.SendToServer(_writer.WrittenSpan, reliable: true);
+    }
+
     /// <summary>The proof for the auth tail: empty unless the server asked AND we have a password. Sending an
     /// empty proof to a server that asked is how the server learns "no password set" and can say so.</summary>
     private byte[] PasswordProofFor(HandshakeWire.ChallengeFlags flags, ReadOnlySpan<byte> challenge)

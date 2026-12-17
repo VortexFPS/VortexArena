@@ -217,7 +217,14 @@ Frame stream: byte type, uint tick, float serverTime, int length, payload — pe
   5 State (v3)              byte channel + block bytes; channels: 1 ScoreInfo, 2 Scoreboard (no per-viewer
                             item tally), 3 MatchState (the packet; game start at byte 1, rebased on playback),
                             4 RadarLinks (body after the sequence). Written on change, re-emitted after every
-                            keyframe, so "latest at or before T" is the state at T and a seek needs no backward scan
+                            keyframe, so "latest at or before T" is the state at T and a seek needs no backward scan.
+                            Added within v3 (recorder gaps, 2026-12-17; an older v3 reader drops them as unknown):
+                            5 GametypeStatus (the mode HUD block, spectator's view), 6 ItemsTime (the packet),
+                            7 Waypoints (the packet body after control + sequence, spectator rule set; its sample
+                            time is 0 unless a sprite pings, so a static set dedups), 8 MapVote
+                            (the packet, own vote -1), 9 PlayerView — KEYED: ushort recorded netId + the HUD a
+                            follower sees (health, armor, weapon, respawn time, pressed keys, `OwnerWeaponRings`,
+                            `OwnerInventory`); one block per player, sticky per key, a 2-byte id alone = left
   3 Event                   raw wire packet (unchanged); v3 adds FireballBlast (28) and chat as ServerPrint (16)
 Trailer (at indexOffset): "XGDX" keyframe index, then the v2 final roster, then (v3) "XGDT" ushort sectionCount ×
   (ushort id, uint length, bytes) — unknown ids skipped by length, a torn section dropped, a section longer than
@@ -236,6 +243,51 @@ the radar graph's count × 18 bytes, a MatchState that starts with its own contr
 (the previous one stands). The MatchState and RadarLinks layouts are shared types (`MatchStateWire`,
 `DemoStateIndex.WriteRadarLinksHeader`) used by the live send, the client and the demo alike, so the game-start
 offset the rebase patches and the header the recording slices off are tested, not commented.
+The recorder-gap channels follow the same rule (`DemoLiveState.IsWellFormed`: exact layouts, finite floats, the
+packet's own control byte, item tier ≤ 2, a PlayerView of exactly its fixed length with a nonzero id), and a
+channel above 9 (a newer build's) is skipped with one log line.
+
+**Recorder-gap state on playback** (2026-12-17, `ServerNet.DemoLive.cs`). Player ids inside GametypeStatus
+(CA/FT eliminated, Survival hunters/eliminated, Keepaway/NexBall carrier) and the attached-damage target inside
+recorded effect bundles are remapped into the replay id space; absolute times (item respawns, the waypoint sample
+time, the ballot's sample time and deadline, the attached-damage stamp, the followed player's respawn time) are
+rebased by the same offset the entities use (`IReplayStateSource.ReplayClockOffset`). The replay host sends each
+viewer the state at its own playhead (the shared playback, or a relay viewer's DVR), gated per viewer on the
+playback's identity and the block's version, so a seek or a DVR jump resends (rules: `ReplayLiveSend`, tested in
+`DemoRecorderGapsHostTests`). In a replay the inert replay world's own item table, sprites, ballot and mode block
+never go out (its items are never picked up, its flags sit at base): a demo without the channels shows none. Before
+the first recorded block, a viewer who was shown one gets the packet that takes it down, once: an empty item table
+(tier 0), an empty sprite set, a hidden ballot, and for the mode HUD the one-byte `Kind.None` block
+(`GametypeStatusBlock.WriteCleared`; every client has always read exactly that byte and returned null, so older
+clients stay aligned and keep their last block, while this build's clears it). **Following:** the owner block of a
+replay viewer carries the followed recorded player's HUD (`ReplayFollowView.Select`). The viewer picks with
+`NetControl.ReplayFollow` (42, 3 bytes: ushort replay id or 0, flags bit0 "owned"; no ProtocolVersion bump, like
+ReplayChat 41). A relay or remote viewer's follow is the host's (`camera_follow prev|<id>`, +attack / +attack2
+cycle / stop on the host, as live): its owner block also names the player as the spectatee, so the client renders
+it as a live spectator would. A local replay's spectator camera owns its follow (sent as owned): the spectatee field
+stays "observing", so the crosshair, name tags and movement keep treating the camera as the free observer it is, and
+the client binds its HUD to the networked owner stats while the camera follows (`NetGame.LocalReplayHudFollowId`; a
+local replay is a listen host, whose HUD otherwise reads the replay world's own observer `Player`). Attached damage is
+recorded on the omniscient set and is a transient: a seek clears it, never replays it.
+
+**Size of the per-player HUD** (channel 9): a block is 85 bytes plus the frame header. A held Vortex charge, Arc heat,
+jetpack fuel and pressed keys change on almost every tick, so `DemoPlayerViewRecorder` writes a block whose only
+changes are in those fields at most every 50 ms (20 Hz, smooth for a bar and a key cluster); any other change
+(health, armor, weapon, ammo, owned weapons, respawn, clip, Hagar load, mines) is written on its tick, and the
+settled value always lands. Worst case about 2 KB/s per constantly charging player, a few hundred bytes per minute
+for one who is not. Who left is tracked across sink changes (a recorder starting beside the relay uplink builds a
+new fan-out object), so a leave on that tick is still tombstoned in the uplink.
+
+**Older readers meeting a new recording** (pre-2026-12-17 builds, a demo player or a relay): their
+`DemoStateIndex.IsWellFormed` has no case for channels 5–9, so they drop those blocks and play on without the panels.
+Attached damage is the one addition they do not drop: it rides the effect bundle they already forward, so they pass
+it through unpatched, with the target in the recording's id space and the stamp on the recording's clock. The record
+stays well formed; the viewer's client holds such a hit until its own server time reaches the stamp or the hit's
+lifetime runs out (`cl_damageeffect_lifetime_max`, 6 s by default), and drops it when the id names no player model
+in its world (`AttachedDamageEffects`). The recording's player ids sit below the replay id range, where a replay
+world has only its own observers, which draw no model, so the expected result on an older reader is no damage
+effects at all, not misattributed ones. This is reasoned from the older client code, not run: the test suite has no
+older build to play a new file through.
 
 **Replay match clock.** The rebased game start follows the clock offset, which slides every tick while paused or
 slowed. `ReplayMatchClockGate` decides the resends: while frozen (paused, rewinding, at the end) one every 0.4 s
@@ -824,10 +876,10 @@ automatic kill / flag-event / round-start / round-end / match-start markers and 
 hash in the header (checked at replay open: an honest console message for a missing or different map) and the
 model/sound name manifest in a trailer. Also recorded now (plan doc §1 "untapped"): public chat, plus team and
 spectator chat in server demos only (never private messages — `DemoChatPolicy`), Fireball blasts, and the
-Onslaught radar graph. Deliberately not recorded: `OnslaughtRadar` (one player's spawn-picker prompt), `ModFrame`
-(mod offers are code provisioning, §16's later bump), and the per-recipient waypoint / items-time / gametype-status
-blocks (a later pass can record their unfiltered sets). Not yet consumed: per-player HUD stats for first-person
-follow (health/armor/ammo of the followed player beyond what the entity state carries).
+Onslaught radar graph. Deliberately not recorded: `OnslaughtRadar` (one player's spawn-picker prompt) and `ModFrame`
+(mod offers are code provisioning, §16's later bump). **Recorder gaps closed (2026-12-17, owner: "record all"):**
+the gametype status block, item timers, waypoints and map vote (all with the spectator's view), attached damage,
+and every player's first-person HUD for follow — additive channels 5–9 within v3 (§5), no version bump.
 
 Each pending gap below needs a format addition; each bump orphans older demos, so they land as a single
 version:
@@ -1542,18 +1594,18 @@ stream id (format v3, T78).
   |---|---|---|
   | `MatchState` (match clock, warmup, overtime) | `SendMatchState` | **Yes**: timer panel — **tapped (T78 State)** |
   | `ScoreboardBlock` / `ScoreInfoBlock` (in-snapshot) | `BroadcastSnapshots` | **Yes**: scoreboard — **tapped (T78 State)** |
-  | `GametypeStatusBlock` (in-snapshot, per-peer) | `BroadcastSnapshots` | **Yes**: mode HUD (T78) |
-  | Owner block: stats, inventory, accuracy, view location, weapon rings, pressed keys | `WriteOwnerBlock` | **Yes** for first-person follow (T78 view angles + per-player stats) |
+  | `GametypeStatusBlock` (in-snapshot, per-peer) | `BroadcastSnapshots` | **Yes**: mode HUD — **tapped (State 5, spectator's view)** |
+  | Owner block: stats, inventory, accuracy, view location, weapon rings, pressed keys | `WriteOwnerBlock` | **Yes** for first-person follow — **tapped (State 9, per player: health, armor, weapon, respawn, keys, rings, inventory; not accuracy, punch or view location)** |
   | `MoveVarsBlock` (in-snapshot) | `BroadcastSnapshots` | No (spectators do not predict) |
   | `ServerPrint` (chat, `bprint`, vote/ban notices) | `BroadcastPrint`, `SendChatToPlayer` | **Yes**: the chat path (§18.7) taps it separately — **player chat tapped (T78, `Commands.ChatRecorded`)**; `bprint` notices are not |
   | `FireballBlast` (reliable BFG sphere) | `FlushFireballBlasts`, `SendActiveFireballBlasts` | **Yes**: visual — **tapped (T78 event)** |
-  | `EventBundle` attached-damage hits (per-peer, visibility-filtered) | `SendAttachedDamage` | **Yes**: visual |
+  | `EventBundle` attached-damage hits (per-peer, visibility-filtered) | `SendAttachedDamage` | **Yes**: visual — **tapped (event, omniscient set)** |
   | `SoundBundle` to one player (`SendSoundToPlayer`) | targeted | No (personal) |
   | Targeted notifications (NOTIF_ONE, team) | `FlushNotifications` | No (personal), except team-wide ones a caster may want |
-  | `Waypoints` (per-peer, team-filtered) | `SendWaypoints` | **Yes**: objective sprites (spectator rule set) |
+  | `Waypoints` (per-peer, team-filtered) | `SendWaypoints` | **Yes**: objective sprites — **tapped (State 7, spectator rule set)** |
   | `RadarLinks` (Onslaught) | `SendRadarLinks` | Yes, for Onslaught — **tapped (T78 State)** |
-  | `ItemsTime` | `SendItemsTime` | **Yes**: spectators get item timers |
-  | `MapVote` | `SendMapVote` | Yes: intermission ballot (view-only) |
+  | `ItemsTime` | `SendItemsTime` | **Yes**: spectators get item timers — **tapped (State 6)** |
+  | `MapVote` | `SendMapVote` | Yes: intermission ballot (view-only) — **tapped (State 8, no own vote)** |
   | `ClientInit` constants | `SendClientInit` | **Yes**: once per stream (hook/arc origins, fog, serverflags) |
   | `WarpzoneState`, `WarpzoneCameraPoses` | `SendMapPortals`, `SendWarpzoneCameraPoses` | **Yes**: rendering through portals |
   | `OnslaughtDestruction` | `SendOnslaughtDestruction` | Yes, for Onslaught |
@@ -1563,13 +1615,22 @@ stream id (format v3, T78).
   | `SoundPrecache`, `MapTransition` | per-peer / announce | Yes: the relay forwards a map change as a new stream segment |
 
   F2 carries exactly the demo frames, so a relay viewer gets exactly what a demo viewer gets: everything marked
-  tapped above, plus the entity set, effects, broadcast sounds and notifications. The rows still marked **Yes**
-  and not tapped (the per-peer `GametypeStatusBlock`, the owner block for first-person follow, `ItemsTime`,
-  `Waypoints`, attached-damage hits, `ClientInit` constants, warpzone state, `OnslaughtDestruction`,
-  `MapVote`) are missing from demos and relay alike; each needs a v3 state channel or event of its own, added
-  to the recorder (and so to the feed) rather than to the uplink, so the two cannot drift apart. The relay host
+  tapped above, plus the entity set, effects, broadcast sounds and notifications. The recorder-gaps pass
+  (2026-12-17) closed the mode HUD, the followed player's HUD, item timers, waypoints, attached damage and the
+  map vote, in the recorder, so the relay carries them with no relay code (`RelayLiveStateTests`). **Still open**
+  (not in the owner's list for that pass): `ClientInit` constants, warpzone state, `OnslaughtDestruction`, the
+  team-wide targeted notifications, `bprint` notices, and in the followed HUD the accuracy table, view punch and
+  view location; each needs a channel or event of its own, added to the recorder rather than to the uplink. The relay host
   sends its own `ClientInit` and warpzone state from the map it loaded, which covers the static half of those
   two. Id 18 is now `Marker`; no `MatchBlock` message is planned.
+  **Mode panels the owner listed that are not closed**, because no remote client receives them live either, so a
+  spectator has nothing to record: `GametypeStatusBlock` has no Onslaught, Assault or Race kind. What a live
+  spectator does see of those modes is recorded: Onslaught's control points and generators and Assault's objectives
+  as waypoint sprites (channel 7) and entity health, Onslaught's power lines (channel 4); Onslaught's generator
+  destruction camera is the open `OnslaughtDestruction` above. The Race / CTS timer and checkpoint panels
+  (`NetGame.UpdateRacePanels`) and the Race mod icon are fed only on a listen host from its own racing
+  `LocalServerPlayer` and are hidden for observers, so they need a networked per-player race state first (a
+  `GametypeStatusBlock` kind or an owner-block tail), which the recorder would then pick up like the others.
 
 ### 18.11 Testing
 
@@ -1592,7 +1653,11 @@ stream id (format v3, T78).
   round's `RelayIngestHardeningTests` (refusal on connect, the per-network handshake cap, silent connections
   throttled and aborted, the close grace, the upstream getting in under a flood, two servers racing a resume
   window, a dead stream finalized, a return after it, taps held across a relink, an overflow inside the keyframe
-  write, recording names that never collide), `RelayGapAndRosterTests` (the gap skip, roster gating) and
+  write, recording names that never collide), `RelayGapAndRosterTests` (the gap skip, roster gating),
+  `RelayLiveStateTests` (the recorder-gap channels and every player's HUD through uplink → buffer → live and DVR
+  viewers; a player who left while the link was down, or before the first link, absent from the next link's first
+  keyframe; attached damage through the relay, remapped and rebased; a leave on the tick the sink changes still
+  tombstoned in the uplink) and
   `DemoGoldenBytesTests` (a recording byte-identical to the pre-split recorder's, by SHA-256). The harness drives
   the Godot-free half; `ServerNet`'s per-viewer routing and the ENet
   adapters are exercised only in a real run (manual checklist in the F2 report).
@@ -1608,7 +1673,10 @@ stream id (format v3, T78).
 - **Shared decoded-keyframe cache** (§15) between DVR viewers: not built; each detached viewer decodes alone.
 - **Viewer UI:** a remote relay viewer has the console commands only; the replay control bar is local-replay
   only (it reads the host's playback). A client-side bar over the server timeline needs a small state message.
-- **Untapped messages** (§18.10): the same gaps as demos.
+- **Untapped messages** (§18.10): the same gaps as demos; the recorder-gaps pass (2026-12-17) closed all but
+  `ClientInit`, warpzone state, `OnslaughtDestruction` and the targeted notifications, plus the Race / CTS panels
+  and Onslaught / Assault mode icons that no remote client receives live yet. A relay viewer now follows
+  a player with that player's HUD (`camera_follow`, +attack / +attack2).
 - **Encryption** of the uplink (§18.8): unchanged, still not encrypted.
 
 ---

@@ -109,7 +109,56 @@ public sealed partial class NetGame : Node3D
                 _demoPlayback.Advance(dt);
             RunReplayTriggers();
         }
+        SyncReplayFollow();
     }
+
+    // [T78 recorder gaps] The follow target last reported to the replay host (-1 = never sent), to which client, and
+    // the server time it was sent at.
+    private int _replayFollowSent = -1;
+    private ClientNet? _replayFollowClient;
+    private float _replayFollowSentAt;
+
+    /// <summary>[T78 recorder gaps] Server seconds after a follow change before the HUD trusts the owner block to carry
+    /// the new player's recorded HUD: the reliable report and the next snapshot back, a few ticks on loopback. Until
+    /// then the panels keep the previous binding instead of flashing the observer's own (empty) stats.</summary>
+    private const float ReplayFollowSettleSeconds = 0.05f;
+
+    /// <summary>
+    /// [T78 recorder gaps] A local replay's spectator camera owns the follow (F, <c>camera_follow</c>): report each change
+    /// to the replay host, which then sends the followed player's recorded HUD in our owner block (health, armor, ammo,
+    /// weapons, keys — what a live spectator sees). Sent as owned, so the host leaves the choice alone on +attack and
+    /// keeps our spectatee field at "observing" (the spectator camera stays a free observer for every other gate).
+    /// </summary>
+    private void SyncReplayFollow()
+    {
+        if (_spectatorCam is null || _cameraHost is null || _client is not { Accepted: true } client)
+            return;
+        if (!ReferenceEquals(client, _replayFollowClient))
+        {
+            _replayFollowClient = client; // a new connection knows nothing of an earlier report
+            _replayFollowSent = -1;
+        }
+        int followed = _cameraHost.Core.FollowedId;
+        if (followed == _replayFollowSent)
+            return;
+        _replayFollowSent = followed;
+        _replayFollowSentAt = client.LatestServerTime;
+        client.SendReplayFollow(followed, owned: true);
+    }
+
+    /// <summary>
+    /// [T78 recorder gaps] The recorded player whose HUD our owner block carries in a LOCAL replay, or 0. A local replay is
+    /// a listen host, whose HUD normally reads the replay world's own observer Player (<see cref="LocalServerPlayer"/>),
+    /// and nothing copies a recorded HUD onto that Player (a replay world runs no SpectateCopy). While the spectator
+    /// camera follows someone the HUD binds to the networked-stats mirror instead, which reads the owner block, exactly
+    /// as on a pure client spectating live (UpdateHudMirror / UpdateFullHudPlayer).
+    /// </summary>
+    private int LocalReplayHudFollowId
+        => _demoPlayback is not null && _replayFollowSent > 0 && _client is { } c
+           && ReferenceEquals(c, _replayFollowClient) && _cameraHost?.Core.FollowedId == _replayFollowSent
+           && c.LatestServerTime - _replayFollowSentAt >= ReplayFollowSettleSeconds
+            ? _replayFollowSent
+            : 0;
 
     /// <summary>[T76] <c>demo_seek_rebuild_window</c> (seconds of recorded notifications a seek re-applies), read
     /// live from the replay host's cvars so it can be tuned mid-replay.</summary>
@@ -299,7 +348,11 @@ public sealed partial class NetGame : Node3D
            && VortexArena.Net.Demo.DemoEventIndex.ControlReplayChat == (byte)NetControl.ReplayChat
            && VortexArena.Net.Demo.DemoStateIndex.ControlMatchState == (byte)NetControl.MatchState
            && VortexArena.Net.Demo.DemoStateIndex.ControlRadarLinks == (byte)NetControl.RadarLinks
-           && ReplayDiscontinuityWire.ControlReplayDiscontinuity == (byte)NetControl.ReplayDiscontinuity;
+           && ReplayDiscontinuityWire.ControlReplayDiscontinuity == (byte)NetControl.ReplayDiscontinuity
+           && VortexArena.Net.Demo.DemoLiveState.ControlWaypoints == (byte)NetControl.Waypoints // [T78 recorder gaps]
+           && VortexArena.Net.Demo.DemoLiveState.ControlItemsTime == (byte)NetControl.ItemsTime
+           && VortexArena.Net.Demo.DemoLiveState.ControlMapVote == (byte)NetControl.MapVote
+           && ReplayFollowWire.ControlReplayFollow == (byte)NetControl.ReplayFollow;
 
     // =====================================================================================
     //  Demo record/replay wiring (T62/T63 — planning/specs/demo-replay-and-spectator.md)

@@ -7323,7 +7323,7 @@ public sealed partial class NetGame : Node3D
     /// </summary>
     private void UpdateHudMirror()
     {
-        if (_isListenServer || _client is not { Accepted: true })
+        if ((_isListenServer && LocalReplayHudFollowId == 0) || _client is not { Accepted: true }) // [T78 recorder gaps]
             return;
         _hudMirror ??= new Player { NetName = _playerName };
         Player m = _hudMirror;
@@ -7352,7 +7352,7 @@ public sealed partial class NetGame : Node3D
         m.Origin = _client.PredictedOrigin;
         m.Velocity = _client.PredictedVelocity;
         m.Angles = _viewAngles;
-        m.DeadState = _client.Health <= 0 && _everAlive ? DeadFlag.Dead : DeadFlag.No;
+        m.DeadState = _client.Health <= 0 && (_everAlive || LocalReplayHudFollowId != 0) ? DeadFlag.Dead : DeadFlag.No;
 
         // Predicted ground state for the physics/strafehud panels' slick / accel-max branches (else they read a
         // permanently-airborne mirror). The reconciler seeds OnGround from the owner block's onground bool.
@@ -7373,7 +7373,11 @@ public sealed partial class NetGame : Node3D
             return;
         // The local server Player on a listen host; the networked-stats mirror on a pure client (fed each frame
         // by UpdateHudMirror — null until the handshake accepts). Either way the full skinned HUD renders.
-        Player? p = LocalServerPlayer ?? _hudMirror;
+        // [T78 recorder gaps] A local replay following a recorded player: the mirror, which reads the owner block the
+        // replay host fills with that player's recorded HUD (NetGame.Replay.cs LocalReplayHudFollowId).
+        int replayFollow = LocalReplayHudFollowId;
+        Player? p = replayFollow != 0 ? _hudMirror : LocalServerPlayer ?? _hudMirror;
+        FeedPressedKeysPanel(replayFollow); // every frame: the keys change while the bound Player does not
         if (ReferenceEquals(p, _lastHudPlayer))
             return;
         _lastHudPlayer = p;
@@ -7392,27 +7396,37 @@ public sealed partial class NetGame : Node3D
         // Editor status panel (E2). It stays blank in every non-editor session, so gate it on the gametype and
         // let it read the local observer state: EDIT *is* the observer state, so free-flying means editing.
 
-        // QC HUD_PressedKeys spectatee gate: a free-fly observer never shows the cluster, and while merely
-        // playing it shows only at enable 2. Feed the live spectatee_status (translated into the QC convention:
-        // ClientNet encodes free-fly as SpectateeStatus==LocalNetId, QC uses -1; following a player is >0).
-        if (_fullHud.GetPanel<VortexArena.Game.Hud.PressedKeysPanel>() is { } pressed)
+    }
+
+    /// <summary>QC HUD_PressedKeys spectatee gate and feed, every frame (it used to run only when the bound Player
+    /// changed, so a followed player's keys froze at the moment the follow began). [T78 recorder gaps]
+    /// <paramref name="replayFollow"/>: the recorded player a local replay follows (its camera stays an observer, but
+    /// the panel shows that player's recorded keys from the owner block, as when following live).</summary>
+    private void FeedPressedKeysPanel(int replayFollow)
+    {
+        if (_fullHud is null)
+            return;
+        // Resolved once (GetPanel walks the panel list); the full HUD is built once per NetGame.
+        if ((_pressedKeysPanel ??= _fullHud.GetPanel<VortexArena.Game.Hud.PressedKeysPanel>()) is not { } pressed)
+            return;
+        // A free-fly observer never shows the cluster, and while merely playing it shows only at enable 2. Feed the
+        // live spectatee_status (translated into the QC convention: ClientNet encodes free-fly as
+        // SpectateeStatus==LocalNetId, QC uses -1; following a player is >0).
+        int qcSpectatee = 0;
+        if (replayFollow != 0) qcSpectatee = replayFollow;
+        else if (_client is not null)
         {
-            int qcSpectatee = 0;
-            if (_client is not null)
-            {
-                if (_client.IsObserving) qcSpectatee = -1;            // free-fly observer
-                else if (_client.SpectatingNetId > 0) qcSpectatee = _client.SpectatingNetId; // following a player
-            }
-            pressed.SpectateeStatus = qcSpectatee;
-            // When FOLLOWING another player, show THEIR keys (the networked STAT(PRESSED_KEYS), which the server
-            // copies from the spectatee); when playing/observing yourself, leave the override null so the panel
-            // reads your own live input (lower latency, and on a listen host LocalServerPlayer carries it anyway).
-            pressed.PressedKeysOverride = (_client is not null && _client.SpectatingNetId > 0)
-                ? _client.OwnerPressedKeys
-                : null;
+            if (_client.IsObserving) qcSpectatee = -1;            // free-fly observer
+            else if (_client.SpectatingNetId > 0) qcSpectatee = _client.SpectatingNetId; // following a player
         }
+        pressed.SpectateeStatus = qcSpectatee;
+        // When FOLLOWING another player, show THEIR keys (the networked STAT(PRESSED_KEYS), which the server
+        // copies from the spectatee); when playing/observing yourself, leave the override null so the panel
+        // reads your own live input (lower latency, and on a listen host LocalServerPlayer carries it anyway).
+        pressed.PressedKeysOverride = _client is not null && qcSpectatee > 0 ? _client.OwnerPressedKeys : null;
     }
     private Player? _lastHudPlayer;
+    private VortexArena.Game.Hud.PressedKeysPanel? _pressedKeysPanel;
 
     private void UpdateCrosshairGate()
     {

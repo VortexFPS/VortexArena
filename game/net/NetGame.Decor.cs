@@ -205,6 +205,7 @@ public partial class NetGame
             !DecorRuntimePolicy.ShouldRenderDecoration(doc))
             return;
 
+        using var decor = LoadTimeline.Phase("decor.resolve+upload");
         DecorThemeCatalog catalog = GetOrLoadRuntimeDecorCatalog();
         DecorSolution? solution = DecorRuntimePolicy.ResolveForRuntime(
             doc,
@@ -229,6 +230,7 @@ public partial class NetGame
             return;
         }
 
+        using var upload = LoadTimeline.Phase("decor.upload");
         var renderer = new DecorRenderer { Name = "VmapRuntimeDecorRenderer" };
         _mapRoot.AddChild(renderer);
         renderer.ApplySolution(

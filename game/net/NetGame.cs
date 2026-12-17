@@ -4002,6 +4002,7 @@ public sealed partial class NetGame : Node3D
             {
                 // Build once to fill the parse + material/texture caches; keep the node to render it for pipeline
                 // warm below (instead of freeing it unrendered). A miss just caches the failure.
+                using var weaponBuild = LoadTimeline.Phase("equip " + vModel);
                 if (_assets.LoadModel(vModel) is { } vRoot)
                     weaponWarmRoots.Add(vRoot);
                 // (hitch-fix 2026-08-03) ALSO warm the node a first-person equip actually RENDERS. Since the r9
@@ -4125,7 +4126,9 @@ public sealed partial class NetGame : Node3D
         var warmRoots = new System.Collections.Generic.List<Node3D>();
         foreach (string m in models)
         {
-            AssetLoader.SkeletalModelParts? parts = _assets.LoadSkeletalModel(m, 0);
+            AssetLoader.SkeletalModelParts? parts;
+            using (LoadTimeline.Phase("roster " + m))
+                parts = _assets.LoadSkeletalModel(m, 0);
             if (parts is not null)
             {
                 // (hitch-fix §3, 2026-06-15) Keep the built node to RENDER it below instead of freeing it
@@ -5470,6 +5473,7 @@ public sealed partial class NetGame : Node3D
                         LoadingScreen?.BeginStage("Joining game…", 0.99f, 0.5f);
                         break;
                     case HandshakeStage.Spawned:
+                        BenchCounter.MarkPlayable();
                         LoadingScreen?.UpdateProgress(1f, "");
                         DismissLoadingScreen?.Invoke();
                         LoadingScreen = null;

@@ -504,7 +504,10 @@ public sealed partial class GodotLegacyPresentation
     /// has been hidden and the caller does nothing more for it this frame.</summary>
     private bool PvsCulled(Proxy proxy, NVec3 origin, float scale)
     {
-        if (!_cullOn || proxy.IsSubmodel || proxy.Node is not { } node || _cullPvs is not { } pvs) return ClearCull(proxy);
+        // [T81] A director's camera is not where the program's view is, and the entities are added before its pose is
+        // known: no culling from the wrong room while one drives (the recording holds only what the recorded player's
+        // PVS let through anyway).
+        if (!_cullOn || CameraDriven || proxy.IsSubmodel || proxy.Node is not { } node || _cullPvs is not { } pvs) return ClearCull(proxy);
         if (proxy.CullRadius == 0) proxy.CullRadius = MeasureCullRadius(proxy);
         if (proxy.CullRadius < 0 || !Finite(origin)) return ClearCull(proxy);
         if (!_cullNowKnown)
@@ -1027,7 +1030,7 @@ public sealed partial class GodotLegacyPresentation
     private void ApplyRenderState(Proxy proxy, float alpha, int effects, int renderFlags)
     {
         if (proxy.Node is not { } node) return;
-        bool hidden = (renderFlags & RfExternalModel) != 0 || (effects & EfNoDraw) != 0 || !(alpha > 0);
+        bool hidden = (renderFlags & HiddenInViewFlag) != 0 || (effects & EfNoDraw) != 0 || !(alpha > 0);
         long step = SceneProfile is null ? 0 : System.Diagnostics.Stopwatch.GetTimestamp();
         if (proxy.Shown == hidden)
         {
@@ -1304,17 +1307,19 @@ public sealed partial class GodotLegacyPresentation
             return;
         }
         _mainRendered = true;
-        NoteCullView(View.Origin);
+        // [T81] A camera director's pose takes the program's view's place here, and only here.
+        ResolveView(out QcVector viewOrigin, out QcVector viewAngles, out float verticalFov);
+        NoteCullView(viewOrigin);
 
-        if (Finite(View.Origin) && Finite(View.Angles))
+        if (Finite(viewOrigin) && Finite(viewAngles))
         {
             // r_refdef.view.matrix. A Godot camera looks along -Z with +Y up: columns right, up, -forward.
-            QcCoreBuiltins.AngleVectors(View.Angles, out QcVector forward, out QcVector right, out QcVector up);
+            QcCoreBuiltins.AngleVectors(viewAngles, out QcVector forward, out QcVector right, out QcVector up);
             // (perf 2026-11-19) The camera is told what changed, not everything every frame: the projection
             // was read back from the engine to be compared, and the field of view and the level's
             // visibility were written whether or not they had moved - five calls into the engine a frame
             // where a still spectator needs none and a player turning needs one.
-            Transform3D cameraTransform = new(new Basis(G(right), G(up), -G(forward)), G(View.Origin));
+            Transform3D cameraTransform = new(new Basis(G(right), G(up), -G(forward)), G(viewOrigin));
             if (!_cameraSent || cameraTransform != _cameraTransform)
             {
                 _cameraTransform = cameraTransform;
@@ -1324,7 +1329,7 @@ public sealed partial class GodotLegacyPresentation
             // For a perspective view the vertical field of view; otherwise the height of the box.
             // VF_PERSPECTIVE 0: the two "field of view" numbers are the half-width and half-height of the box in
             // world units (gl_rmain.c R_View_SetFrustum, "ortho_x abused as angle by VM_CL_R_SetView").
-            float lens = perspective ? Math.Clamp(View.VerticalFovDegrees, 1f, 179f) : Math.Clamp(View.FovY * 2f, 1f, 131072f);
+            float lens = perspective ? Math.Clamp(verticalFov, 1f, 179f) : Math.Clamp(View.FovY * 2f, 1f, 131072f);
             if (!_cameraSent || perspective != _cameraPerspective)
             {
                 _cameraPerspective = perspective;

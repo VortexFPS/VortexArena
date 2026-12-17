@@ -401,7 +401,8 @@ public sealed partial class GodotLegacyPresentation : ILegacyPresentation, ILega
         EndSceneFrame();
         LastDrawCommands = DrawList.Count;
         ApplyAblation();
-        if (s_noHud) DrawList.Clear();
+        // [T81] A camera director's view is not the recorded player's eye: no HUD over it.
+        if (s_noHud || CameraOverridden) DrawList.Clear();
         _drawLayer.Present(Canvas);
         UpdateSounds();
     }

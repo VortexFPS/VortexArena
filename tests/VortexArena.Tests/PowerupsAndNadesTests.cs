@@ -23,6 +23,20 @@ namespace VortexArena.Tests;
 [Collection("GlobalState")]
 public class PowerupsAndNadesTests
 {
+    [Fact]
+    public void PowerupRelicsResolveTheSameModelForWarmupAndSpawnWithDistinctSkins()
+    {
+        var speed = new SpeedItem();
+        var invisible = new InvisibilityItem();
+        Assert.Equal("models/relics/relic.md3", StartItem.ResolveModelPath(speed));
+        Assert.Equal("models/relics/relic.md3", StartItem.ResolveModelPath(invisible));
+        var item = new Entity();
+        speed.ItemInit(item);
+        Assert.Equal(9, item.Skin);
+        invisible.ItemInit(item);
+        Assert.Equal(12, item.Skin);
+    }
+
     /// <summary>
     /// A test facade that reuses the real <see cref="EngineServices"/> (entity table / trace / cvar store /
     /// sound) but swaps in a settable <see cref="MutableClock"/> — the engine's GameClock has an internal

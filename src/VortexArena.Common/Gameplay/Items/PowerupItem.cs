@@ -131,20 +131,19 @@ public sealed class SpeedItem : PowerupPickup
     {
         NetName = "speed";
         DisplayName = "Speed";
-        ItemModel = "buff.md3"; // QC m_model = MDL_BUFF, m_skin 9 (no dedicated speed model yet)
-        Model = ItemModel;
+        Model = "models/relics/relic.md3"; // MDL_BUFF, shared with buff pickups
         ItemDef.ItemId = ItemFlag.Speed;
         ItemDef.Color = new Vector3(0.1f, 1f, 0.84f);
         ItemDef.Glow = true;           // QC SpeedItem m_glow = true
         ItemDef.PickupSound = "Speed"; // SND_Speed
         ItemDef.RespawnSound = "SHIELD_RESPAWN";
     }
-    private string? ItemModel;
 
     /// <summary>QC powerup_speed_init: block when disabled; seed speed_finished from the balance cvar.</summary>
     public override void ItemInit(Entity item)
     {
         ApplyMutatorBlock();
+        item.Skin = 9;
         if (item.SpeedFinished == 0f)
             item.SpeedFinished = item.Count != 0 ? item.Count
                 : ItemPickupRules.CvarOr("g_balance_powerup_speed_time", 30f);
@@ -163,20 +162,19 @@ public sealed class InvisibilityItem : PowerupPickup
     {
         NetName = "invisibility";
         DisplayName = "Invisibility";
-        ItemModel = "buff.md3"; // QC m_model = MDL_BUFF, m_skin 12 (no dedicated model yet)
-        Model = ItemModel;
+        Model = "models/relics/relic.md3"; // MDL_BUFF, shared with buff pickups
         ItemDef.ItemId = ItemFlag.Invisibility;
         ItemDef.Color = new Vector3(0.5f, 0.5f, 1f);
         ItemDef.Glow = true;                  // QC InvisibilityItem m_glow = true
         ItemDef.PickupSound = "Invisibility"; // SND_Invisibility ("powerup")
         ItemDef.RespawnSound = "STRENGTH_RESPAWN";
     }
-    private string? ItemModel;
 
     /// <summary>QC powerup_invisibility_init: block when disabled; seed invisibility_finished from the cvar.</summary>
     public override void ItemInit(Entity item)
     {
         ApplyMutatorBlock();
+        item.Skin = 12;
         if (item.InvisibilityFinished == 0f)
             item.InvisibilityFinished = item.Count != 0 ? item.Count
                 : ItemPickupRules.CvarOr("g_balance_powerup_invisibility_time", 30f);

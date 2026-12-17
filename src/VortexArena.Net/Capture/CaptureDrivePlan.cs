@@ -41,6 +41,9 @@ public enum CapturePhase
     WaitingForReplay,
     /// <summary>Ready; rendering warm-up frames (asset streaming, shaders, the loading curtain), still paused.</summary>
     Warmup,
+    /// <summary>[T65] Playing the pre-roll and the clip once, uncaptured (every frame is trimmed), so whatever the clip
+    /// loads, streams or compiles is loaded before the real seek. Back to <see cref="Warmup"/> after it.</summary>
+    Rehearsal,
     /// <summary>Seeked to the pre-roll start; held paused while the seek's marker and snapshot reach the viewer.</summary>
     Settle,
     /// <summary>Playing at exact frame steps; these frames are rendered but trimmed from the clip.</summary>
@@ -84,6 +87,8 @@ public sealed class CaptureDrivePlan
     private long _seekDriveFrame = -1;
     private int _counter;
     private long _playFrame;
+    private readonly bool _rehearse;
+    private long _rehearsalFrame;
 
     /// <summary>
     /// [T65] Seconds of drive frames before which the capture never seeks, when pinned (<see cref="PinnedSeekFrame"/>):
@@ -100,18 +105,32 @@ public sealed class CaptureDrivePlan
     /// the server ticks on then repeat too. Independent of the warm-up on purpose, so a different
     /// <c>--capture-warmup</c> renders the same clip.
     /// </summary>
-    public static int PinnedSeekFrame(int fps, double tickSeconds)
+    /// <param name="extraFrames">[T65] Frames the plan spends before the seek on top of the usual allowance: the
+    /// rehearsal (<see cref="RehearsalFrames"/>) when there is one.</param>
+    public static int PinnedSeekFrame(int fps, double tickSeconds, long extraFrames = 0)
     {
         int period = FixedStepClock.TickPhasePeriod(fps, tickSeconds);
-        long frames = (long)PinnedSeekSeconds * fps;
-        return (int)((frames + period - 1) / period * period);
+        long frames = (long)PinnedSeekSeconds * fps + Math.Max(0, extraFrames);
+        return (int)Math.Min(int.MaxValue, (frames + period - 1) / period * period);
     }
+
+    /// <summary>
+    /// [T65] Drive frames a rehearsal takes (<see cref="CapturePhase.Rehearsal"/>): its seek frame, the pre-roll
+    /// and the clip at one frame each, and the frame that ends it.
+    /// </summary>
+    public static long RehearsalFrames(CaptureTimeRange window, int fps, double prerollSeconds)
+        => 2L + FixedStepClock.PrerollFrames(window.Start, prerollSeconds, fps) + FixedStepClock.FramesIn(window.Length, fps);
 
     /// <param name="seekNotBeforeFrame">[T65] The earliest drive frame the seek may happen on (0: as soon as the
     /// warm-up allows). The render child passes <see cref="PinnedSeekFrame"/>.</param>
+    /// <param name="rehearse">[T65] Play the pre-roll and the clip once, uncaptured, before the real seek
+    /// (<see cref="CapturePhase.Rehearsal"/>): every model, sound, texture and shader pipeline the clip shows is then
+    /// loaded and compiled before its first captured frame, instead of whenever the disk and the driver finish.
+    /// About doubles the render time of a clip.</param>
     public CaptureDrivePlan(CaptureTimeRange window, int fps, int warmupFrames, double prerollSeconds, double tickSeconds,
-        int seekNotBeforeFrame = 0)
+        int seekNotBeforeFrame = 0, bool rehearse = false)
     {
+        _rehearse = rehearse;
         if (!(window.End > window.Start) || window.Start < 0)
             throw new ArgumentException("empty capture window", nameof(window));
         _window = window;
@@ -181,6 +200,22 @@ public sealed class CaptureDrivePlan
     /// <summary>[T65] The drive frame the seek happened on (−1 before it).</summary>
     public long SeekDriveFrame => _seekDriveFrame;
 
+    /// <summary>[T65] True once the rehearsal (if asked for) has played through.</summary>
+    public bool Rehearsed { get; private set; }
+
+    /// <summary>[T65] True on the step that started the rehearsal with its own seek.</summary>
+    public bool RehearsalStartedThisStep { get; private set; }
+
+    /// <summary>
+    /// [T65] Seconds for the surface shaders' clock under capture (Godot's <c>TIME</c> and DarkPlaces' <c>dp_time</c>
+    /// are replaced by it, see CaptureShaderTime): drive frames / fps before the seek, frames since the seek / fps
+    /// from it on. Like <see cref="PresentationSeconds"/> a product of the frame number, but small, so float32
+    /// shader arithmetic keeps its precision (the presentation clock is 10 000 s at the seek).
+    /// </summary>
+    public double ShaderSeconds => _seekDriveFrame < 0
+        ? Math.Max(0, _driveFrame) / (double)_fps
+        : (_driveFrame - _seekDriveFrame) / (double)_fps;
+
     /// <summary>[T65] True when a pinned seek (<see cref="PinnedSeekFrame"/>) could not happen on its frame because the
     /// replay, its warm-up or the asset queues took longer: the clip is still exact on the playhead, but the replay
     /// world's clock at the seek, and with it world-clock visuals, may differ from another render. Logged by the host.</summary>
@@ -202,6 +237,7 @@ public sealed class CaptureDrivePlan
         _driveFrame++;
         WindowIndex = -1;
         SeekedThisStep = false;
+        RehearsalStartedThisStep = false;
         QuitThisStep = false;
 
         switch (Phase)
@@ -219,6 +255,22 @@ public sealed class CaptureDrivePlan
                 Hold(timeline);
                 _counter++;
                 bool waitedTooLong = _counter >= _warmup + (long)MaxAssetWaitSeconds * _fps;
+                if (_rehearse && !Rehearsed && _counter >= _warmup && (assetsSettled || waitedTooLong))
+                {
+                    // [T65] The rehearsal: what is already queued has settled; now play the clip once so whatever
+                    // it needs gets asked for, then come back here and wait for THAT to settle before the real seek.
+                    timeline.SetSpeed(1f);
+                    timeline.Paused = true;
+                    if (!timeline.Seek(SeekTarget))
+                    {
+                        Fail($"the replay could not seek to {SeekTarget:0.###}s (no keyframe)");
+                        break;
+                    }
+                    RehearsalStartedThisStep = true;
+                    Phase = CapturePhase.Rehearsal;
+                    _rehearsalFrame = 0;
+                    break;
+                }
                 if (_counter >= _warmup && (assetsSettled || waitedTooLong) && _driveFrame >= _seekNotBefore
                     && _driveFrame % _period == 0)
                 {
@@ -238,6 +290,21 @@ public sealed class CaptureDrivePlan
                     _counter = 0;
                 }
                 break;
+
+            case CapturePhase.Rehearsal:
+            {
+                long n = _rehearsalFrame++ - _prerollFrames;
+                if (n >= WindowFrames)
+                {
+                    Hold(timeline);
+                    Rehearsed = true;
+                    Phase = CapturePhase.Warmup; // the warm-up count is already met: wait for the pin and the assets
+                    break;
+                }
+                timeline.Paused = false;
+                timeline.AdvanceTo(_clock.TimeAt(n));
+                break;
+            }
 
             case CapturePhase.Settle:
                 Hold(timeline);

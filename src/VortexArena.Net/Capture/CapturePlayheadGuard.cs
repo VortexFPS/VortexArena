@@ -40,6 +40,19 @@ public static class CapturePlayheadGuard
     }
 
     /// <summary>
+    /// [T65] One replay time command as NetGame's registration loop runs it (RegisterReplayTimeCommands): the guard
+    /// under the REGISTERED <paramref name="name"/>, then the shared runner. Kept here so the tests run the
+    /// registered path, not a copy of it.
+    /// </summary>
+    public static void RunTimelineCommand(bool captureActive, string name, IReadOnlyList<string> argv, Func<int, string> tail,
+        IReplayTimeline? timeline, ReplayTriggerSchedule triggers, Action<string> print)
+    {
+        if (Refuse(captureActive, name, print))
+            return;
+        ReplayTimelineCommands.Run(argv, tail, timeline, triggers, print);
+    }
+
+    /// <summary>
     /// The guard every call site runs first: when <paramref name="captureActive"/> and <paramref name="command"/> is
     /// guarded, print <see cref="Refusal"/> and return true (the caller then does nothing). Otherwise false.
     /// </summary>

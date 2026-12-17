@@ -176,10 +176,16 @@ public partial class PortalRenderer : Node3D
     // back to linear light. Using `: source_color` always decoded the texture even when `dp_framebuffer = 1`,
     // applying an unwanted sRGB-to-linear darkening curve across every portal plane.
     private static Shader? _sharedPortalShader;
-    private static Shader SharedPortalShader => _sharedPortalShader ??= new Shader { Code = PortalShader };
+    private static Shader SharedPortalShader => _sharedPortalShader ??= new Shader
+    {
+        Code = VortexArena.Common.Presentation.CaptureShaderTime.Apply(PortalShader), // [T65] TIME → capture clock
+    };
 
     private static Shader? _fixedCameraShader;
-    private static Shader FixedCameraShader => _fixedCameraShader ??= new Shader { Code = FixedCameraShaderCode };
+    private static Shader FixedCameraShader => _fixedCameraShader ??= new Shader
+    {
+        Code = VortexArena.Common.Presentation.CaptureShaderTime.Apply(FixedCameraShaderCode), // [T65]
+    };
 
     private const string FixedCameraShaderCode =
         "shader_type spatial;\n" +

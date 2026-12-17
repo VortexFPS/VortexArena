@@ -108,7 +108,7 @@ public static class VisualSeed
 ///   <item>A replay opening reseeds from the demo (first playback from 0 is repeatable).</item>
 ///   <item>Every discontinuity the viewer applies (seek, backward step, rewind start/settle) reseeds from the base
 ///   seed and the instant landed on, right after the transients are cleared: what spawns next is a function of
-///   the demo and that instant. <c>cl_demo_visual_seed 0</c> turns this off for an ordinary replay.</item>
+///   the demo and that instant. <c>demo_visual_seed 0</c> turns this off for an ordinary replay (a replay-host cvar, read live, like the other <c>demo_*</c> cvars).</item>
 ///   <item>A capture reseeds from the capture job at its seek (always, whatever the cvar), and its discontinuities
 ///   reseed from the capture seed.</item>
 ///   <item>Leaving the replay goes back to entropy, so live play never repeats a replay's numbers.</item>
@@ -120,7 +120,7 @@ public sealed class ReplayVisualSeeding
 
     public ReplayVisualSeeding(VisualRandomSet set) => _set = set ?? throw new ArgumentNullException(nameof(set));
 
-    /// <summary><c>cl_demo_visual_seed</c>: reseed an ordinary replay at its discontinuities. A capture ignores it.</summary>
+    /// <summary><c>demo_visual_seed</c>: reseed an ordinary replay at its discontinuities. A capture ignores it.</summary>
     public bool Enabled { get; set; } = true;
 
     public ulong? DemoSeed { get; private set; }

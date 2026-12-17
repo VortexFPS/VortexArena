@@ -226,6 +226,11 @@ public sealed partial class NetGame : Node3D
             }
             if (_g._viewEffects is { } fx && GodotObject.IsInstanceValid(fx))
                 fx.ClearDamageFlash();
+            // [T65] Per-entity animation state and choices drawn from the visual streams (see each ClearTransients).
+            if (_g._entityView is { } view && GodotObject.IsInstanceValid(view))
+                view.ClearTransients();
+            if (_g._musicPlayer is { } music && GodotObject.IsInstanceValid(music))
+                music.ClearTransients();
             _g._prevHealth = -1; // a seek's health change is not a pain edge (it would re-flash the screen)
         }
 
@@ -527,20 +532,15 @@ public sealed partial class NetGame : Node3D
             return true;
         });
 
-        cmd.Register("demo_bookmark_next", "demo_bookmark_next [all] — jump to the next bookmark, demo_bookmark_pre seconds before it", ctx => JumpToMarker(ctx, +1));
-        cmd.Register("demo_bookmark_prev", "demo_bookmark_prev [all] — jump to the previous bookmark, demo_bookmark_pre seconds before it", ctx => JumpToMarker(ctx, -1));
-
-        bool JumpToMarker(CommandContext ctx, int direction)
-        {
-            // [T65] a render child: only the capture drive moves the playhead
-            if (CaptureOwnsPlayhead(ctx, direction > 0 ? "demo_bookmark_next" : "demo_bookmark_prev")) return true;
-            if (_demoPlayback is not { } pb) { ctx.Print("not playing a demo"); return true; }
-            bool all = string.Equals(ctx.Arg(1), "all", StringComparison.OrdinalIgnoreCase);
-            var cv = _serverWorld?.Services.Cvars;
-            double pre = cv is not null && cv.Has("demo_bookmark_pre") ? cv.GetFloat("demo_bookmark_pre") : 10.0;
-            ctx.Print(VortexArena.Net.Demo.DemoBookmarkJump.Jump(pb, direction, all, pre)); // [T65] tested path
-            return true;
-        }
+        // [T65] The whole command (capture guard, argument, cvar, jump) is DemoBookmarkJump.RunCommand: the tested path.
+        foreach ((string name, _, string help) in VortexArena.Net.Demo.DemoBookmarkJump.Commands)
+            cmd.Register(name, help, ctx =>
+            {
+                var cv = _serverWorld?.Services.Cvars;
+                VortexArena.Net.Demo.DemoBookmarkJump.RunCommand(name, ctx.Argv, VideoCaptureHook.Active, _demoPlayback,
+                    n => cv is not null && cv.Has(n) ? cv.GetFloat(n) : (double?)null, ctx.Print);
+                return true;
+            });
     }
 
     /// <summary>
@@ -557,10 +557,10 @@ public sealed partial class NetGame : Node3D
             cmd.Register(name, help, ctx =>
             {
                 // [T65] a render child: binds and cfgs must not move the capture's playhead. demo_at/demo_at_clear only
-                // edit the trigger list (anything they later run is refused here in turn), as before the merge.
-                if (CaptureOwnsPlayhead(ctx, name))
-                    return true;
-                ReplayTimelineCommands.Run(ctx.Argv, ctx.ArgTail, _demoPlayback, _replayTriggers, ctx.Print);
+                // edit the trigger list (anything they later run is refused here in turn), as before the merge. The
+                // guard and the runner are one tested call (CapturePlayheadGuard.RunTimelineCommand).
+                VortexArena.Net.Capture.CapturePlayheadGuard.RunTimelineCommand(VideoCaptureHook.Active, name, ctx.Argv,
+                    ctx.ArgTail, _demoPlayback, _replayTriggers, ctx.Print);
                 return true;
             });
 

@@ -53,12 +53,15 @@ public sealed partial class NetGame : Node3D
                 return true;
             }
             // [T65] Seek on a pinned absolute frame: the replay world's clock and tick phase are then the same at the
-            // seek in every render (CaptureDrivePlan.PinnedSeekFrame).
+            // seek in every render (CaptureDrivePlan.PinnedSeekFrame). A rehearsal moves the pin by its own length.
+            long rehearsal = job.Rehearse ? CaptureDrivePlan.RehearsalFrames(window, job.Fps, job.PrerollSeconds) : 0;
+            int pin = CaptureDrivePlan.PinnedSeekFrame(job.Fps, _demoPlayback.TickSeconds, rehearsal);
             _capturePlan = new CaptureDrivePlan(window, job.Fps, job.WarmupFrames, job.PrerollSeconds, _demoPlayback.TickSeconds,
-                CaptureDrivePlan.PinnedSeekFrame(job.Fps, _demoPlayback.TickSeconds));
+                pin, job.Rehearse);
             _visualSeeding.BeginCapture(job); // [T65] the visual streams' seed: this demo + this job (VisualSeed)
             GD.Print($"[capture] plan: seek to {_capturePlan.SeekTarget:0.###}s after {job.WarmupFrames} warm-up frames "
-                     + $"(not before drive frame {CaptureDrivePlan.PinnedSeekFrame(job.Fps, _demoPlayback.TickSeconds)}), "
+                     + (job.Rehearse ? $"and a {rehearsal}-frame rehearsal of the clip " : "")
+                     + $"(not before drive frame {pin}), "
                      + $"settle {_capturePlan.SettleFrames}, pre-roll {_capturePlan.PrerollFrameCount}, clip "
                      + $"{_capturePlan.WindowFrames} frames (tick phase period {_capturePlan.PhasePeriod})");
         }
@@ -79,6 +82,8 @@ public sealed partial class NetGame : Node3D
         ApplyPendingCapturePose();
 
         _capturePlan.Step(_captureTimeline!, ready, CaptureAssetsSettled);
+        if (_capturePlan.RehearsalStartedThisStep)
+            GD.Print("[capture] rehearsing the clip (uncaptured) so everything it loads is ready before its first frame");
         if (_capturePlan.SeekedThisStep)
         {
             // [T65] Everything drawn from here on is a function of the demo and the job: the visual streams, and

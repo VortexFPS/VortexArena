@@ -61,12 +61,27 @@ public partial class VideoCaptureHook : Node
         s_replayReady = false;
         s_lastStepMsec = 0;
         s_presentationSeconds = 0;
+        s_shaderSeconds = 0;
         PresentationDeterminism.Enable(static () => s_presentationSeconds);
+        // [T65] The surface shaders' clock (CaptureShaderTime): every generated shader created from here on reads this
+        // global in place of TIME, so it must exist before the first one compiles.
+        RenderingServer.GlobalShaderParameterAdd(CaptureShaderTime.Uniform, RenderingServer.GlobalShaderParameterType.Float, 0f);
         Net.NetTransport.InProcessOnly = System.Environment.GetEnvironmentVariable(UdpEnvVar) is not ("1" or "true");
     }
 
     // [T65] The capture's presentation clock, as the drive plan last stepped it (main thread only).
     private static double s_presentationSeconds;
+
+    // [T65] The capture's shader clock (CaptureDrivePlan.ShaderSeconds), as last stepped (main thread only).
+    private static double s_shaderSeconds;
+
+    /// <summary>[T65] The surface shaders' clock in a render child: what the generated shaders read in place of
+    /// <c>TIME</c> and what <c>dp_time</c> follows (NativeColour.Frame). 0 until the drive steps.</summary>
+    public static double ShaderSeconds => s_shaderSeconds;
+
+    private ulong _nextHeartbeatMsec;
+    private static CapturePhase s_lastPhase = CapturePhase.WaitingForReplay;
+    private static int s_lastWindowIndex = -1;
 
     private static bool s_replayReady;
     private static ulong s_lastStepMsec;
@@ -87,6 +102,7 @@ public partial class VideoCaptureHook : Node
             Finish(GetTree(), false, "the render child was started without --write-movie (Movie Maker is off)", -1);
             return;
         }
+        Client.DeterministicParticles.Install(GetTree()); // [T65] seed the particle nodes no code seeds itself
         DisplayServer.WindowSetVsyncMode(DisplayServer.VSyncMode.Disabled);
         Godot.Engine.MaxFps = 0;
         Log.Info($"[capture] rendering {Job.Demo} {Job.Start:0.###}-{Job.End:0.###}s at {Job.Fps} fps, view {Job.View} "
@@ -102,6 +118,17 @@ public partial class VideoCaptureHook : Node
         // Real seconds: under Movie Maker the delta is the fixed step, not time, so a replay that never becomes ready
         // or a drive that stops being called would otherwise spin frames (and fill the disk) forever.
         ulong now = Time.GetTicksMsec();
+        // [T65] The heartbeat the runner's silence watchdog listens for (CaptureWatchdog.SilenceLimitSeconds): a main
+        // loop that stops running stops printing, and the runner stops this child within minutes. Wall clock on
+        // purpose; it only writes a log line, never anything a frame shows.
+        if (now >= _nextHeartbeatMsec)
+        {
+            if (_nextHeartbeatMsec != 0)
+                Log.Info($"[capture] alive: {s_lastPhase}"
+                         + (s_lastWindowIndex >= 0 ? $" (clip frame {s_lastWindowIndex})" : "")
+                         + $", process frame {Godot.Engine.GetProcessFrames()}");
+            _nextHeartbeatMsec = now + (ulong)(CaptureWatchdog.HeartbeatSeconds * 1000);
+        }
         double? lastStep = s_lastStepMsec == 0 ? null : (s_lastStepMsec - _startTicks) / 1000.0;
         if (CaptureWatchdog.Check((now - _startTicks) / 1000.0, s_replayReady, lastStep) is { } error)
             Finish(GetTree(), false, error, (long)Godot.Engine.GetProcessFrames());
@@ -120,6 +147,10 @@ public partial class VideoCaptureHook : Node
         if (s_finished || Job is null)
             return;
         s_presentationSeconds = plan.PresentationSeconds;
+        s_shaderSeconds = plan.ShaderSeconds;
+        RenderingServer.GlobalShaderParameterSet(CaptureShaderTime.Uniform, CaptureShaderTime.Publish(s_shaderSeconds));
+        s_lastPhase = plan.Phase;
+        s_lastWindowIndex = plan.WindowIndex;
         // The ready watchdog ends when the plan leaves WaitingForReplay; from then on every phase is a bounded
         // number of steps, and the stall watchdog only checks that steps keep coming.
         if (plan.Phase != CapturePhase.WaitingForReplay)

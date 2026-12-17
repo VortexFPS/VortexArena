@@ -1,3 +1,4 @@
+using VortexArena.Net.Capture;
 using VortexArena.Net.Replay;
 
 namespace VortexArena.Net.Demo;
@@ -10,6 +11,45 @@ namespace VortexArena.Net.Demo;
 /// </summary>
 public static class DemoBookmarkJump
 {
+    /// <summary>[T65] The two jump commands as NetGame registers them: name, direction, help.</summary>
+    public static readonly IReadOnlyList<(string Name, int Direction, string Help)> Commands = new[]
+    {
+        ("demo_bookmark_next", +1, "demo_bookmark_next [all] — jump to the next bookmark, demo_bookmark_pre seconds before it"),
+        ("demo_bookmark_prev", -1, "demo_bookmark_prev [all] — jump to the previous bookmark, demo_bookmark_pre seconds before it"),
+    };
+
+    /// <summary>The default for <c>demo_bookmark_pre</c> when the cvar store lacks it.</summary>
+    public const double DefaultPreSeconds = 10.0;
+
+    /// <summary>
+    /// [T65] The whole console command, as NetGame's registration runs it: the capture guard under the registered
+    /// <paramref name="name"/> (a render child refuses it before anything moves), the "not playing" reply, the
+    /// <c>all</c> argument, the <c>demo_bookmark_pre</c> cvar (<paramref name="cvar"/>; null when unset), and
+    /// <see cref="Jump"/>. Kept here so the tests run the registered path, not a copy of it.
+    /// </summary>
+    public static void RunCommand(string name, IReadOnlyList<string> argv, bool captureActive, DemoPlayback? playback,
+        Func<string, double?> cvar, Action<string> print)
+    {
+        ArgumentNullException.ThrowIfNull(argv);
+        ArgumentNullException.ThrowIfNull(cvar);
+        ArgumentNullException.ThrowIfNull(print);
+        int direction = 0;
+        foreach ((string n, int d, _) in Commands)
+            if (n == name)
+                direction = d;
+        if (direction == 0)
+            throw new ArgumentException($"'{name}' is not a bookmark jump command", nameof(name));
+        if (CapturePlayheadGuard.Refuse(captureActive, name, print))
+            return;
+        if (playback is null)
+        {
+            print("not playing a demo");
+            return;
+        }
+        bool all = argv.Count > 1 && string.Equals(argv[1], "all", StringComparison.OrdinalIgnoreCase);
+        print(Jump(playback, direction, all, cvar("demo_bookmark_pre") ?? DefaultPreSeconds));
+    }
+
     /// <summary>
     /// Jump <paramref name="direction"/> (+1 next, −1 previous) on <paramref name="playback"/> and return the console
     /// reply. The jump is an ordinary timeline seek, so it raises the same Seek discontinuity (transient clear, v3

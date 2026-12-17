@@ -286,10 +286,23 @@ user starts is a **runner**:
   child's `CaptureRenderResult`, trim, transcode. Jobs run one at a time. Exit 0 / 1 (some failed) / 2 (arguments).
 - `--capture-job` → `Main` attaches `VideoCaptureHook` and boots the replay as usual. The child refuses to run
   without Movie Maker (`Engine.GetWriteMoviePath()` empty), runs with `VORTEX_AUDIO_NOIDLEMUTE=1` (an unfocused
-  capture window would otherwise record silence through `snd_mutewhenidle`), does not save `config.cfg` on exit
-  (it may finish while the game that asked for it is still running), and hides the replay control bar.
-- The child inherits only an allow-list of the parent's arguments (`--data`, `--main-pack`, `--cvar`, `+commands`,
-  renderer choice): never `--headless` (renders blank), `--port`, `--quit-after-seconds`, `--screenshot`.
+  capture window would otherwise record silence through `snd_mutewhenidle`), never saves `config.cfg` (the
+  `--capture-job` flag suppresses it in `MenuState`, like `--quit-after-seconds`; the runner flags do the same),
+  and hides the replay control bar. Inside it the capture owns the playhead: the replay time commands, `demo_at`
+  triggers, `playdemo` and `capture` are refused (a bind in the capture window must not seek, change the rate, or
+  start another runner and so another game client).
+- The child inherits only an allow-list of the parent's arguments (`--data`, `--main-pack`, `--cvar`,
+  `+set`/`+seta`, renderer choice): never `--headless` (renders blank), `--port`, `--quit-after-seconds`,
+  `--screenshot`, nor any other `+command` (`+connect`, `+map`, `+exec` would run one frame after the replay
+  started). Then it gets `CaptureLaunch.ChildCvarPins`, after the passthrough so they win: `vid_fullscreen 0`
+  and `vid_width`/`vid_height` at the capture size (ClientSettings.ApplyVideo sizes the window from them after
+  `--resolution`), `vid_vsync 0`, `cl_maxfps 0`, `cl_frame_governor 0`, and the wall-clock overlays off
+  (`showfps`, `showposition`, `cl_frameprofiler`, both spellings; their debug-build default-on is also skipped
+  while `VideoCaptureHook.Active`).
+- **Watchdogs** (`CaptureWatchdog`; they only decide failure): the child fails after 300 s without the replay
+  becoming ready, and after 60 s without a drive step once it is (every later phase is a bounded number of
+  steps). The runner waits for a child at most `ChildWallLimitSeconds` (both limits plus 2 s per frame the plan
+  can render) and then kills its process tree.
 - **Console clip dumps (§3c replacement).** In a running replay the `capture` command set (`clip`, `here`,
   `bookmark`, `demo`, `list`, `remove`, `clear`, `run`, `status`; `CaptureQueue`) queues clips of the watched demo;
   `capture run` writes `<user>/capture/jobs-<time>.json` and starts a **headless runner** on it. The game keeps
@@ -318,9 +331,12 @@ OpenDML `AVIX`), so a raw movie past ~4 GB (a long demo at high resolution) is n
 curtain gone, camera host up), render `WarmupFrames`, then **seek to `start − preroll`** (whole frames, so frame 0
 of the clip lands exactly on `start`) on a frame aligned to the server tick phase (`TickPhasePeriod`: 72 Hz under
 60 fps repeats every 5 frames, counted from the replay's first frame), hold a whole number of phase periods while
-the seek marker reaches the viewer, then play pre-roll and clip with the playhead stepped to
-`FixedStepClock.TimeAt(n) = origin + n/fps` (a product, never a running sum of `1/fps`), speed forced to 1, hold
-a 3-frame tail, quit. What was done for the owner's bar (bit-identical frames under capture):
+the seek marker reaches the viewer, then play pre-roll and clip with the playhead set to
+`FixedStepClock.TimeAt(n) = start + n/fps` (n negative in the pre-roll; a product, never a running sum of `1/fps`,
+and anchored at the clip start so window frames do not depend on the pre-roll) through `DemoPlayback.AdvanceTo`,
+an absolute forward move: `Advance(target − Time)` can miss by an ulp (`a + (b − a) ≠ b`), and an absolute target
+cannot be scaled by a playback rate. A playhead found past the frame's target (something else moved it) fails
+the capture. Hold a 3-frame tail, quit. What was done for the owner's bar (bit-identical frames under capture):
 
 - `sv_threaded` is forced off for a capture (`wantThreaded` gains `!VideoCaptureHook.Active`; replay hosts were
   already single-threaded since T76).
@@ -339,18 +355,19 @@ timers inside ENet). `--capture-hashes` is the tool to measure what is left: cap
 ### 11.4 Camera views and the T75 seam (amends §3a `--capture-view`)
 
 `auto` (default; the spec's `director` default does not exist yet: follow the lowest recorded id, else free-fly),
-`follow:<id|name>` (roster id or name, remapped into the replay id range; `firstperson:` is accepted as Follow until
+`follow:<id|name>` (a roster id or name, an id outside the roster refused with the roster list; remapped into the replay id range; `firstperson:` is accepted as Follow until
 format v3 records view angles), `freefly[:x y z pitch yaw]`, `director:<name>` (any registered director, so the
 action camera T79 needs no capture change), `script:<path.xgcs>` / `--capture-script`. The script view is a seam:
 `CaptureCameraSeam.ScriptDirectorFactory` (T75 assigns it) returns a `CaptureScriptBinding(director, sampler?)`, and
 the capture refuses a binding that is not `CameraDirectorCore.CanEvaluateDeterministically` (time-pure director
-over a time-addressable sampler). Unset, a script capture fails with "not implemented in this build".
+over a time-addressable sampler). Unset, a script capture fails with "not implemented in this build", and the
+runner refuses it before launching a child (so T75 must assign the factory at process start, not from a match).
 
 ### 11.5 Bookmarks (V2b)
 
 `CaptureWindow.Resolve` implements §3b / demo-replay §17.4: `[mark − pre, mark + post]`, the marker's own override
 first, clamped to the demo, an unknown id an error. Keys: an integer is the marker id, `#n` the n-th mark in time,
-anything else a unique label. `demo_bookmark_pre` / `_post` are registered (`Cvars.cs`). The markers come through
+anything else a unique label. `demo_bookmark_pre` / `_post` are registered by the bookmark work (T78, `Cvars.cs` on demo/format-v3), not here, so the two branches merge without a duplicate definition; until then the capture reads them when a cfg sets them and falls back to 10 / 5. The markers come through
 `ICaptureMarkerSource`; **no source exists yet** (the v3 marker trailer is T78, the `.xgb` sidecar T63), so every
 bookmark capture currently fails with a message naming what is missing. Wiring a source is one constructor
 argument of `ProcessCaptureRunnerHost`.
@@ -361,7 +378,9 @@ argument of `ProcessCaptureRunnerHost`.
    the AVI has 600 frames, opens in a player, shows the replay (not the loading screen) from its first frame,
    and the runner did not log a frame-offset note (if it did, check that the first frame is the clip's).
 2. Audio is present and in sync (a rocket's sound with its explosion), with the capture window unfocused.
-3. `--fixed-fps` really sets the movie rate (the AVI header says 60 fps) and the window is 1280x720.
+3. `--fixed-fps` really sets the movie rate (the AVI header says 60 fps) and the window is 1280x720, also with
+   `vid_fullscreen 1` and another `vid_width`/`vid_height` in `config.cfg` (the child's `--cvar` pins).
+   With a debug (editor) build and `showfps 1` in the config, no fps counter or profiler graph is in the movie.
 4. `--capture-hashes` twice: the two `.frames.txt` files are identical (if not, see §11.3's remaining sources).
 5. With ffmpeg on PATH, `.mp4` and `.ogv` play in a browser / VLC; without it the AVI is kept with the note.
 6. `capture here clip 5 2; capture run` in a windowed replay starts a headless runner and writes the clip into
@@ -369,3 +388,8 @@ argument of `ProcessCaptureRunnerHost`.
 7. `--capture-view follow:<name>`, `freefly:x y z pitch yaw` and `director:follow` frame what they say for the
    whole clip; no control bar or cursor appears in the movie.
 8. Closing the runner window mid-batch stops the child instead of leaving it rendering.
+9. A player's `config.cfg` is unchanged after a capture (runner and child both started), including after a child
+   that failed back to the menu.
+10. In the capture window, a key bound to `demo_seek` or `capture run` prints the refusal and the clip is unaffected.
+11. A render child that hangs before the replay is ready fails after 300 s with exit 3 (try a demo whose map is
+    missing from the data folder) and the batch goes on to the next clip.

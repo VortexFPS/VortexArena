@@ -600,6 +600,24 @@ exact frame steps (frame *n* shows demo time `start + n/fps`), and quits a few f
 finalizes the movie. The runner then keeps only the clip's frames: the loading screen, warm-up and pre-roll
 are trimmed off by copying AVI chunks (no re-encode).
 
+What a render child is given, and refuses:
+
+- **Pinned cvars** (`--cvar`, after any of yours, so they win): `vid_fullscreen 0`, and `vid_width`/`vid_height`
+  at `--capture-size` when one is given (the config's video settings would otherwise resize the window after
+  Movie Maker started); `vid_vsync 0`, `cl_maxfps 0`, `cl_frame_governor 0` (a capture renders as fast as the
+  machine allows); `showfps`, `cl_showfps`, `showposition`, `cl_showposition`, `cl_frameprofiler` 0 (wall-clock
+  readouts would be burned into the movie and differ in every render; the debug build's default-on is off too).
+- **Your `+commands`**: only `+set`/`+seta` of other cvars travel to it. `+connect`, `+map`, `+exec` and the rest
+  are dropped: a child replays its demo and nothing else.
+- **Its playhead**: `demo_seek`, `demo_speed`, `demo_pause`, `demo_step`, the speed ladder, `demo_at` triggers,
+  `playdemo` and `capture` are all refused in a render child, so a stray key in the capture window cannot move
+  the clip or start another capture.
+- **Saving**: a runner (`--capture`, `--capture-batch`) and a render child (`--capture-job`) never write
+  `config.cfg`.
+- **Time limits** (failure only; they never change a frame): 300 s for the replay to become ready, 60 s without
+  a frame step once it is, and a runner backstop per clip (those two plus 2 s per frame the clip can render)
+  that stops a child whose own checks could not fire. A failed clip does not stop the batch.
+
 | Flag | Meaning |
 |---|---|
 | `--capture <out>` (alias `--capture-video`) | Output file. The extension picks the format: `.avi` (always works), `.mp4`, `.ogv` (need ffmpeg; without it the AVI is kept and the log says so). No extension: `capturevideo_format`. Needs `--playdemo <demo>`. |
@@ -608,7 +626,7 @@ are trimmed off by copying AVI chunks (no re-encode).
 | `--capture-fps <n>` | 1–240 (default `capturevideo_fps`, 60). |
 | `--capture-size <W>x<H>` | Window/movie size; `0` = the default window size. mp4/ogv are padded to even sizes. |
 | `--capture-format avi\|mp4\|ogv` | When the output has no extension (must not contradict it). |
-| `--capture-view <view>` | Fixed for the whole clip: `auto` (default: follow the recorded player with the lowest id, else free-fly), `follow:<id\|name>`, `freefly[:x y z pitch yaw]`, `director:<name>` (any `camera_director list` entry). |
+| `--capture-view <view>` | Fixed for the whole clip: `auto` (default: follow the recorded player with the lowest id, else free-fly), `follow:<id\|name>` (an id or name in the demo's roster; anything else fails and lists the roster), `freefly[:x y z pitch yaw]`, `director:<name>` (any `camera_director list` entry). |
 | `--capture-script <path.xgcs>` | A camera-path script as the view (T75). **Reserved:** the flag is validated and wired, but this build has no script player yet, so such a clip fails with a message saying so. |
 | `--capture-quality <0..1>` | mp4 CRF (1 → 12, 0.75 → 18, 0 → 36) / ogv quality. The AVI's own MJPEG quality is the project's Movie Maker setting (`editor/movie_writer/*` in `project.godot`; not set per clip). |
 | `--capture-ffmpeg <path>` | ffmpeg to use (default `capturevideo_ffmpeg`, `ffmpeg` on PATH). |
@@ -660,7 +678,8 @@ alias clipit "capture here clip 10 4; capture run"
 Cvars (saved): `capturevideo_fps` (60), `capturevideo_width`/`_height` (0 = window), `capturevideo_format`
 (mp4), `capturevideo_view` (auto), `capturevideo_ffmpeg` (ffmpeg), `capturevideo_quality` (0.75),
 `capturevideo_dir` (`videos`, under the user data folder; relative console outputs go there),
-`demo_bookmark_pre` (10) / `demo_bookmark_post` (5). The command-line runner has no cvar store: it reads these
+`demo_bookmark_pre` (10) / `demo_bookmark_post` (5; both registered by the bookmark work, T78, and read with
+those defaults until then). The command-line runner has no cvar store: it reads these
 from the saved `config.cfg` and from `--cvar` pins.
 
 **Bookmarks.** `--capture-bookmark` and `capture bookmark` resolve against the demo's bookmarks, which come from

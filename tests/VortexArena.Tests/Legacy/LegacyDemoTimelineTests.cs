@@ -1,0 +1,381 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Linq;
+using VortexArena.Legacy;
+using VortexArena.Legacy.Protocol;
+using VortexArena.Legacy.Replay;
+using VortexArena.Net.Replay;
+using Xunit;
+using Xunit.Abstractions;
+
+namespace VortexArena.Tests.Legacy;
+
+/// <summary>
+/// [T81] The legacy <c>.dem</c> timeline over the two bundled recordings (data/core.pk3dir/demos): the scan, seeking
+/// both ways against linear play, the rate, pause and step, holding at the end, and what a seek costs. The maps of
+/// the recordings are not part of the repository; nothing here needs them (the program runs, its traces hit nothing).
+/// </summary>
+public class LegacyDemoTimelineTests
+{
+    private const string Orchestra = "little-bot-orchestra.dem";
+    private const string Keybench = "the-big-keybench.dem";
+
+    private readonly ITestOutputHelper _output;
+    public LegacyDemoTimelineTests(ITestOutputHelper output) => _output = output;
+
+    // ---- the scan ---------------------------------------------------------------------------------------------
+
+    [Theory]
+    [InlineData(Orchestra, 10201, 338.8)]
+    [InlineData(Keybench, 35605, 592.5)]
+    public void Scan_MeasuresTheBundledDemos(string name, int messages, double seconds)
+    {
+        string path = LegacyDemoRig.BundledDemo(name);
+        Stopwatch sw = Stopwatch.StartNew();
+        DpDemoIndex index = DpDemoIndex.Scan(path);
+        _output.WriteLine($"{name}: scanned in {sw.Elapsed.TotalSeconds:0.000} s - {index.Messages} messages, {index.Stamps.Count} stamps, {index.Duration:0.000} s, tick {index.TickSeconds:0.0000} s");
+        Assert.Null(index.Error);
+        Assert.Equal(messages, index.Messages);
+        Assert.Equal(seconds, index.Duration, 1);
+        Assert.Single(index.Segments);
+        Assert.InRange(index.TickSeconds, 1.0 / 31, 1.0 / 29);
+        // The seed is the file's: a second scan agrees, so two playbacks of one recording make the same choices.
+        Assert.Equal(index.Seed, DpDemoIndex.Scan(path).Seed);
+        // Timeline seconds rise with the messages.
+        for (int i = 1; i < index.Stamps.Count; i++)
+            Assert.True(index.Stamps[i].Message > index.Stamps[i - 1].Message);
+    }
+
+    [Fact]
+    public void Scan_JoinsTheLevelsOfARecordingIntoOneTimeline()
+    {
+        // Level 1: server time 10.0 .. 12.0; level 2 (the server restarted its clock): 1.0 .. 4.0; then a damaged tail.
+        MemoryStream demo = SyntheticDemo(new[] { 10.0, 10.5, 11.0, 12.0, 1.0, 2.0, 3.0, 4.0 }, truncatedTail: true);
+        DpDemoIndex index = DpDemoIndex.Scan(demo);
+        Assert.NotNull(index.Error);   // the cut-off tail is reported; what came before is kept
+        Assert.Equal(2, index.Segments.Count);
+        Assert.Equal(5.0, index.Duration, 6);
+        Assert.Equal(0, index.SegmentAt(1.9));
+        Assert.Equal(1, index.SegmentAt(2.5));
+        Assert.Equal(2.5, index.ToServerTime(3.5, out int segment), 6);
+        Assert.Equal(1, segment);
+        Assert.Equal(3.5, index.ToTimeline(1, 2.5), 6);
+        Assert.Equal(4, index.Segments[1].FirstMessage);
+        Assert.Equal(1, index.SegmentOfMessage(6));
+        // Stepping lands on recorded frames, across the level boundary too.
+        Assert.Equal(2.0, index.StepFrom(1.9, 0), 6);
+        Assert.Equal(3.0, index.StepFrom(2.0, 2), 6);
+        Assert.Equal(0.0, index.StepFrom(0.6, -5), 6);
+        // A different file seeds differently.
+        Assert.NotEqual(index.Seed, DpDemoIndex.Scan(SyntheticDemo(new[] { 10.0, 10.5 }, false)).Seed);
+    }
+
+    // ---- seeking lands where linear play does -------------------------------------------------------------------
+
+    /// <summary>
+    /// The heart of it: the state after seeking BACK to t (a restart and a silent read forward) is the state linear
+    /// play reaches at t - the engine's entity frames, the client state, and every global and entity field of the
+    /// client program, which ran its CSQC_Init and parsed every message again on the way.
+    /// </summary>
+    [Theory]
+    [InlineData(Orchestra, 20.0)]
+    [InlineData(Keybench, 20.0)]
+    public void SeekBack_ReachesTheStateOfLinearPlay(string name, double target)
+    {
+        string path = LegacyDemoRig.BundledDemo(name);
+        DpDemoIndex index = DpDemoIndex.Scan(path);
+        using LegacyDemoRig linear = new(path, index);
+        double reached = linear.PlayTo(target);
+        List<string> expected = LegacyDemoRig.Fingerprint(linear.Session);
+
+        using LegacyDemoRig seeking = new(path, index);
+        seeking.PlayTo(target * 2);
+        Stopwatch sw = Stopwatch.StartNew();
+        Assert.True(seeking.Timeline.Seek(reached));
+        _output.WriteLine($"{name}: back to {reached:0.000} s in {sw.Elapsed.TotalSeconds:0.000} s ({seeking.Timeline.LastSeek})");
+        Assert.True(seeking.Timeline.LastSeek.Restarted);
+        Assert.Equal(2, seeking.SessionsStarted);
+        Assert.Equal(reached, seeking.Timeline.Time, 6);
+        List<string> actual = LegacyDemoRig.Fingerprint(seeking.Session);
+        Assert.True(expected.SequenceEqual(actual), LegacyDemoRig.Diff(expected, actual));
+        Assert.True(expected.Count > 1000, $"the fingerprint holds the program's memory ({expected.Count} lines)");
+    }
+
+    [Fact]
+    public void SeekForward_ReachesTheStateOfLinearPlay()
+    {
+        string path = LegacyDemoRig.BundledDemo(Orchestra);
+        DpDemoIndex index = DpDemoIndex.Scan(path);
+        using LegacyDemoRig linear = new(path, index);
+        double reached = linear.PlayTo(45);
+
+        using LegacyDemoRig seeking = new(path, index);
+        seeking.PlayTo(5);
+        Assert.True(seeking.Timeline.Seek(reached));
+        Assert.False(seeking.Timeline.LastSeek.Restarted);
+        Assert.Equal(1, seeking.SessionsStarted);
+        List<string> expected = LegacyDemoRig.Fingerprint(linear.Session), actual = LegacyDemoRig.Fingerprint(seeking.Session);
+        Assert.True(expected.SequenceEqual(actual), LegacyDemoRig.Diff(expected, actual));
+    }
+
+    /// <summary>
+    /// With the program drawing every frame, a seek (which does not draw the frames it skips) reproduces everything
+    /// the recording networked - entity frames and the client state - but not the program's own per-frame scratch
+    /// (the entity numbers its drawing allocated, its fps counters): what the program does between messages is a
+    /// function of how many frames were drawn. What is drawn after the seek starts from the recording's state.
+    /// </summary>
+    [Fact]
+    public void SeekBack_WhileDrawing_ReachesTheNetworkedStateOfLinearPlay()
+    {
+        string path = LegacyDemoRig.BundledDemo(Orchestra);
+        DpDemoIndex index = DpDemoIndex.Scan(path);
+        using LegacyDemoRig linear = new(path, index);
+        double reached = linear.PlayTo(15, draw: true);
+        using LegacyDemoRig seeking = new(path, index);
+        seeking.PlayTo(30, draw: true);
+        Assert.True(seeking.Timeline.Seek(reached));
+        List<string> expected = LegacyDemoRig.Fingerprint(linear.Session, programMemory: false);
+        List<string> actual = LegacyDemoRig.Fingerprint(seeking.Session, programMemory: false);
+        Assert.True(expected.SequenceEqual(actual), LegacyDemoRig.Diff(expected, actual));
+        // And it plays on from there, drawing.
+        seeking.Frame(draw: true);
+        Assert.Equal(0, seeking.Session.FramesFaulted);
+    }
+
+    [Fact]
+    public void Seek_RaisesOneDiscontinuityAndSilencesTheSkippedSpan()
+    {
+        using LegacyDemoRig rig = new(LegacyDemoRig.BundledDemo(Orchestra));
+        rig.PlayTo(2);
+        List<ReplayDiscontinuity> seen = new();
+        rig.Timeline.Discontinuity += seen.Add;
+        int generation = rig.Timeline.DiscontinuityGeneration;
+        rig.Presentation.ResetCounts();
+        Assert.True(rig.Timeline.Seek(120));
+        Dictionary<string, long> quiet = new(rig.Presentation.Calls);
+        rig.Presentation.ResetCounts();
+        Assert.True(rig.Timeline.Seek(10));
+        rig.Presentation.ResetCounts();
+        rig.PlayTo(120);
+        Dictionary<string, long> heard = new(rig.Presentation.Calls);
+        static long Sounds(Dictionary<string, long> calls) => calls.Where(c => c.Key.EndsWith("Start", StringComparison.Ordinal) || c.Key.Contains("Particle", StringComparison.Ordinal)).Sum(c => c.Value);
+        _output.WriteLine($"one-shot sounds and effects: seeking {Sounds(quiet)}, playing the same span {Sounds(heard)}");
+        Assert.Equal(0, Sounds(quiet));
+        Assert.True(Sounds(heard) > 0, "linear play over the same span starts sounds or effects: " + string.Join(", ", heard.Keys));
+
+        Assert.Equal(2, seen.Count);
+        Assert.Equal(ReplayDiscontinuityKind.Seek, seen[0].Kind);
+        Assert.Equal(generation + 1, seen[0].Generation);
+        Assert.Equal(120, seen[0].ToSeconds, 3);
+        Assert.Equal(10, seen[1].ToSeconds, 3);
+        Assert.Equal(generation + 2, rig.Timeline.DiscontinuityGeneration);
+    }
+
+    // ---- rate, pause, step, the end -----------------------------------------------------------------------------
+
+    [Fact]
+    public void Speed_ScalesThePlayheadWithTheViewersTimescale()
+    {
+        using LegacyDemoRig rig = new(LegacyDemoRig.BundledDemo(Orchestra));
+        rig.PlayTo(10);
+        double Advance(int frames)
+        {
+            double from = rig.Timeline.Time;
+            for (int i = 0; i < frames; i++) rig.Frame();
+            return rig.Timeline.Time - from;
+        }
+        Assert.InRange(Advance(120), 1.9, 2.1);   // 2 s of frames at 1x
+        rig.Timeline.SetSpeed(2);
+        Assert.Equal(2f, rig.Timeline.Speed);
+        Assert.InRange(Advance(120), 3.9, 4.1);
+        rig.Timeline.SetSpeed(0.25f);
+        Assert.InRange(Advance(120), 0.45, 0.55);
+        rig.Timeline.SetSpeed(1);
+        // host_timescale (slowmo) is the viewer's too: DarkPlaces scales a demo's client frame by it.
+        rig.Cvars.Set("host_timescale", "0.5");
+        Assert.InRange(Advance(120), 0.95, 1.05);
+        rig.Timeline.SetSpeed(2);
+        Assert.InRange(Advance(120), 1.9, 2.1);
+        rig.Cvars.Set("host_timescale", "1");
+    }
+
+    [Fact]
+    public void SetSpeed_PausesAtZeroClampsAndRefusesRewind()
+    {
+        using LegacyDemoRig rig = new(LegacyDemoRig.BundledDemo(Orchestra));
+        rig.PlayTo(5);
+        rig.Timeline.SetSpeed(10);
+        Assert.Equal(LegacyDemoTimeline.MaxSpeed, rig.Timeline.Speed);
+        rig.Timeline.SetSpeed(0.01f);
+        Assert.Equal(LegacyDemoTimeline.MinSpeed, rig.Timeline.Speed);
+        rig.Timeline.SetSpeed(float.NaN);
+        Assert.Equal(LegacyDemoTimeline.MinSpeed, rig.Timeline.Speed);
+        // Smooth rewind would restart the playback every frame: refused, rate and state kept.
+        rig.Timeline.SetSpeed(-1);
+        Assert.Equal(LegacyDemoTimeline.MinSpeed, rig.Timeline.Speed);
+        Assert.False(rig.Timeline.Paused);
+        rig.Timeline.SetSpeed(0);
+        Assert.True(rig.Timeline.Paused);
+        Assert.Equal(LegacyDemoTimeline.MinSpeed, rig.Timeline.Speed);
+        double held = rig.Timeline.Time;
+        for (int i = 0; i < 30; i++) rig.Frame();
+        Assert.Equal(held, rig.Timeline.Time);
+        rig.Timeline.SetSpeed(1);
+        Assert.False(rig.Timeline.Paused);
+        for (int i = 0; i < 30; i++) rig.Frame();
+        Assert.True(rig.Timeline.Time > held);
+    }
+
+    [Fact]
+    public void Step_MovesByRecordedFramesAndPauses()
+    {
+        using LegacyDemoRig rig = new(LegacyDemoRig.BundledDemo(Orchestra));
+        rig.PlayTo(8);
+        List<ReplayDiscontinuity> seen = new();
+        rig.Timeline.Discontinuity += seen.Add;
+        double from = rig.Timeline.Time;
+        double expected = rig.Timeline.Index.StepFrom(from, 3);
+        Assert.True(rig.Timeline.Step(3));
+        Assert.True(rig.Timeline.Paused);
+        Assert.Equal(expected, rig.Timeline.Time, 4);
+        Assert.Empty(seen);                    // forward steps play through: no jump
+        Assert.Equal(1, rig.SessionsStarted);
+        double back = rig.Timeline.Index.StepFrom(rig.Timeline.Time, -1);
+        Assert.True(rig.Timeline.Step(-1));
+        Assert.Equal(back, rig.Timeline.Time, 4);
+        Assert.True(rig.Timeline.Paused);      // the restart keeps the pause
+        Assert.Equal(2, rig.SessionsStarted);
+        Assert.Equal(ReplayDiscontinuityKind.Step, Assert.Single(seen).Kind);
+        for (int i = 0; i < 10; i++) rig.Frame();
+        Assert.Equal(back, rig.Timeline.Time, 4);
+    }
+
+    [Fact]
+    public void End_HoldsTheLastFrameAndCanBeSoughtBackFrom()
+    {
+        using LegacyDemoRig rig = new(LegacyDemoRig.BundledDemo(Orchestra));
+        rig.PlayTo(1);
+        Assert.True(rig.Timeline.Seek(rig.Timeline.Duration));
+        for (int i = 0; i < 10; i++) rig.Frame();
+        Assert.True(rig.Timeline.EndReached, $"time {rig.Timeline.Time} of {rig.Timeline.Duration} {rig.Timeline.LastSeek} msgs {rig.Session.DemoMessages} of {rig.Timeline.Index.Messages} playing {rig.Session.DemoPlaying} clock {rig.Session.Clock.Time} server {rig.Session.Clock.ServerTime}");
+        Assert.True(rig.Session.DemoAtEnd);
+        Assert.Equal(DpClientState.Connected, rig.Session.Client.State);
+        Assert.Equal(rig.Timeline.Duration, rig.Timeline.Time, 2);
+        Assert.True(rig.Timeline.Seek(30));
+        Assert.False(rig.Timeline.EndReached);
+        Assert.Equal(30, rig.Timeline.Time, 3);
+        for (int i = 0; i < 10; i++) rig.Frame();
+        Assert.True(rig.Timeline.Time > 30, $"time {rig.Timeline.Time} paused {rig.Timeline.Paused} end {rig.Session.DemoAtEnd} speed {rig.Timeline.Speed} clock {rig.Session.Clock.Time} server {rig.Session.Clock.ServerTime} scale {rig.Session.Clock.ClientTimeScale} msgs {rig.Session.DemoMessages} sessions {rig.SessionsStarted}");
+    }
+
+    [Fact]
+    public void End_WithoutHold_EndsTheConnectionAsBefore()
+    {
+        using LegacyDemoRig rig = new(LegacyDemoRig.BundledDemo(Orchestra), holdAtEnd: false);
+        rig.Timeline.SetSpeed(4);
+        rig.PlayTo(double.MaxValue, dt: 0.05);
+        Assert.False(rig.Session.DemoPlaying);
+        Assert.True(rig.Timeline.EndReached);
+    }
+
+    // ---- what a seek costs --------------------------------------------------------------------------------------
+
+    /// <summary>
+    /// Measured, not asserted beyond a generous ceiling (machines differ): a backward seek is a restart plus a silent
+    /// read up to the target, so its cost grows with the target. The spec (§19) budgets 2 s for the worst case, a
+    /// seek to the end of the longer recording; past that, a snapshot after signon is the follow-up.
+    /// </summary>
+    [Fact]
+    public void SeekCost_IsLogged()
+    {
+        foreach (string name in new[] { Orchestra, Keybench })
+        {
+            using LegacyDemoRig rig = new(LegacyDemoRig.BundledDemo(name));
+            rig.PlayTo(1);
+            Assert.True(rig.Timeline.Seek(rig.Timeline.Duration));
+            LegacySeekReport toEnd = rig.Timeline.LastSeek;
+            Assert.True(rig.Timeline.Seek(rig.Timeline.Duration / 2));
+            LegacySeekReport toMiddle = rig.Timeline.LastSeek;
+            _output.WriteLine($"{name}: to the end {toEnd.Seconds:0.000} s ({toEnd.MessagesRead} messages, {toEnd.MessagesRead / Math.Max(toEnd.Seconds, 1e-9):0} a second); " +
+                $"back to the middle {toMiddle.Seconds:0.000} s (restarted {toMiddle.Restarted}, {toMiddle.MessagesRead} messages)" +
+                (toEnd.Seconds > 2 ? " - OVER the 2 s budget: checkpointing after signon is the follow-up" : ""));
+            Assert.True(toMiddle.Restarted);
+            Assert.InRange(toEnd.Seconds, 0, 60);
+        }
+    }
+
+    // ---- the pieces underneath ----------------------------------------------------------------------------------
+
+    [Fact]
+    public void Clock_ClientTimeScaleScalesAfterTheFrameClamp()
+    {
+        DpClientClock clock = new() { Demo = true };
+        clock.ClientTimeScale = 0.5;
+        double before = clock.Time;
+        clock.Advance(0.05);
+        Assert.Equal(before + 0.025, clock.Time, 9);
+        clock.Advance(1.0);                       // clamped to 0.1, then scaled
+        Assert.Equal(before + 0.075, clock.Time, 9);
+        clock.ClientTimeScale = double.NaN;       // nonsense counts as 1
+        clock.Advance(0.01);
+        Assert.Equal(before + 0.085, clock.Time, 9);
+        clock.JumpTo(42);
+        Assert.Equal(42, clock.Time);
+        Assert.Equal(42, clock.OldTime);
+        clock.JumpTo(double.PositiveInfinity);
+        Assert.Equal(42, clock.Time);
+    }
+
+    [Theory]
+    [InlineData(double.NaN, 5.0, 5.0)]   // the first stamp of a level
+    [InlineData(5.0, 5.0333, 5.0)]      // within a frame: the parse sees the previous stamp, as DarkPlaces' cl.time
+    [InlineData(5.0, 5.5, 5.5)]         // a gap: the clock jumped
+    [InlineData(5.0, 4.0, 4.0)]         // backwards
+    public void DeterministicDemoTime_DependsOnTheRecordingOnly(double previous, double stamp, double expected)
+        => Assert.Equal(expected, LegacyClientSession.DeterministicDemoTime(previous, stamp));
+
+    [Theory]
+    [InlineData("demo_seek 0\n", true)]
+    [InlineData("echo hi; DEMO_SPEED 4\n", true)]
+    [InlineData("echo \"demo_seek 0; ok\"\n", false)]
+    [InlineData("set demo_seek 1\n", false)]
+    [InlineData("cl_cmd foo\nseta x 1\n", false)]
+    [InlineData("   ;;  demo_restart", true)]
+    public void StuffedText_NamingAPlaybackCommandIsRecognised(string text, bool refused)
+    {
+        HashSet<string> names = new(StringComparer.OrdinalIgnoreCase) { "demo_seek", "demo_speed", "demo_restart" };
+        Assert.Equal(refused, LegacyClientSession.NamesRefusedCommand(text, names));
+    }
+
+    [Fact]
+    public void MixSeed_SpreadsEveryInput()
+    {
+        HashSet<int> seen = new();
+        for (int m = 0; m < 50; m++)
+            for (long t = -1; t < 4; t++)
+                Assert.True(seen.Add(LegacyClientSession.MixSeed(1234, m, t)));
+        Assert.Equal(LegacyClientSession.MixSeed(7, 8, 9), LegacyClientSession.MixSeed(7, 8, 9));
+    }
+
+    // A DarkPlaces .dem: a track line, then blocks of (length, three view angles, message). Each message here is one
+    // svc_time and nothing else; with truncatedTail the file ends inside a block.
+    internal static MemoryStream SyntheticDemo(IReadOnlyList<double> stamps, bool truncatedTail)
+    {
+        MemoryStream ms = new();
+        BinaryWriter w = new(ms);
+        w.Write("-1\n"u8.ToArray());
+        foreach (double t in stamps)
+        {
+            w.Write(5);
+            w.Write(0f); w.Write(0f); w.Write(0f);
+            w.Write((byte)Svc.Time);
+            w.Write((float)t);
+        }
+        if (truncatedTail) w.Write(new byte[] { 9, 0 });
+        w.Flush();
+        ms.Position = 0;
+        return ms;
+    }
+}

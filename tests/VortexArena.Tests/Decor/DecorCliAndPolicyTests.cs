@@ -7,6 +7,7 @@ using System.Text;
 using VortexArena.Decor;
 using VortexArena.Engine.Collision;
 using VortexArena.Formats.Vmap;
+using VortexArena.Formats.Lighting;
 using Xunit;
 
 namespace VortexArena.Tests.Decor;
@@ -111,6 +112,99 @@ public sealed class DecorCliAndPolicyTests
         doc.Entities.Add(MakePointEntity(doc.NextEntityId(), "info_player_deathmatch", new Vector3(608f, 192f, 24f)));
 
         return doc;
+    }
+
+    [Fact]
+    public void MapLighting_SealedWallStopsDirectAndIndirectButDoorwayTransmits()
+    {
+        var doc = BuildTwoRoomArena();
+        var light = MakePointEntity(doc.NextEntityId(), "light", new(320, 192, 72));
+        light.Fields["_color"] = "1 0 0";
+        doc.Entities.Add(light);
+        var fields = doc.Worldspawn()!.Fields;
+        fields[MapLighting.Key] = "q3map2";
+        Assert.Throws<ArgumentException>(() => new MapBake(doc));
+        var emitter = MapEmitter.Read(doc).Single();
+        Vector3 Direct(Vector3 point, Vector3 normal)
+        {
+            Vector3 direction = default;
+            return emitter.Sample(point + normal * .4f, normal, new LightTrace(LightTrace.World(doc)), ref direction);
+        }
+        Assert.True(Direct(new(480, 192, 0), Vector3.UnitZ).X > .1f);
+        doc.Brushes.Add(MakeBox(doc.NextBrushId(), new(384, 128, 0), new(416, 256, 128)));
+        Assert.Equal(Vector3.Zero, Direct(new(480, 192, 0), Vector3.UnitZ));
+        fields[MapLighting.Key] = "enhanced 32 32 0 0";
+        var closed = new MapBake(doc);
+        var dark = closed.Sample(new(480, 192, 0), Vector3.UnitZ).Light;
+        Assert.Equal(dark.X, dark.Y);
+        Assert.InRange(dark.X, .01f, .06f);
+        // The pillar hides the red source from this wall, but the ceiling can relay light.
+        Vector3 behind = new(0, 192, 96);
+        Assert.Equal(Vector3.Zero, Direct(behind, Vector3.UnitX));
+        var indirect = closed.Sample(behind, Vector3.UnitX).Light;
+        Assert.True(indirect.X > indirect.Y);
+    }
+
+    [Fact]
+    public void MapLighting_CacheRejectsLightGeometrySettingsAndOldBlobChanges()
+    {
+        var doc = BuildTwoRoomArena();
+        var fields = doc.Worldspawn()!.Fields;
+        fields[MapLighting.Key] = "enhanced 32 3 2 1";
+        var light = MakePointEntity(doc.NextEntityId(), "light", new(320, 192, 72));
+        doc.Entities.Add(light);
+        string hash = VmapBuildCache.ComputeDocumentHash(doc);
+        var atlas = new MapBake(doc).Bake(doc);
+        var cache = new VmapBakedCache { DocumentHash = hash };
+        var bytes = atlas.Serialize();
+        cache.SetBlob(VmapBakedCache.LightmapsBlob, bytes);
+        VmapLightmapAtlas? Load() => MapBake.Cached(cache, VmapBuildCache.ComputeDocumentHash(doc), MapLighting.Read(doc));
+        Assert.Null(Load());
+        cache.SetBlob(VmapBakedCache.LightmapsBlob, bytes, MapBake.BlobVersion);
+        Assert.Equal(bytes, Load()!.Serialize());
+        Assert.Equal(bytes, new MapBake(doc).Bake(doc).Serialize());
+        cache.SetBlob(VmapBakedCache.LightmapsBlob, bytes, 3);
+        Assert.Null(Load()); // retired compiler projections are never accepted
+        cache.SetBlob(VmapBakedCache.LightmapsBlob, [1, 2, 3], MapBake.BlobVersion);
+        Assert.Null(Load());
+        cache.SetBlob(VmapBakedCache.LightmapsBlob, bytes, MapBake.BlobVersion);
+        fields["_vx_light_source"] = "another-bsp";
+        Assert.Null(Load());
+        fields.Remove("_vx_light_source");
+        light.Fields["light"] = "450";
+        Assert.Null(Load());
+        light.Fields.Remove("light");
+        fields[MapLighting.Key] = "enhanced 32 3 2 1 2";
+        Assert.Null(Load());
+        fields[MapLighting.Key] = "enhanced 32 3 2 0";
+        Assert.Null(Load());
+        fields[MapLighting.Key] = "enhanced 32 3 2 1";
+        doc.Brushes.RemoveAt(0);
+        Assert.Null(Load());
+    }
+
+    [Fact]
+    public void MapLighting_ThemeCacheRebuildsAfterBudgetChange()
+    {
+        var doc = BuildTwoRoomArena();
+        var catalog = LoadShippedCatalog();
+        Assert.True(catalog.TryGetById("jungle_ruin", out var theme));
+        DecorReviewSettings.Configure(doc, theme);
+        var fields = doc.Worldspawn()!.Fields;
+        fields[MapLighting.Key] = "enhanced 24 8 4 1";
+        var cache = new VmapBakedCache();
+        var first = DecorRuntimePolicy.ResolveForRuntime(doc, catalog, out var cold, cache);
+        Assert.NotNull(first);
+        Assert.False(cold.CacheHit);
+        var second = DecorRuntimePolicy.ResolveForRuntime(doc, catalog, out var warm, cache);
+        Assert.True(warm.CacheHit);
+        Assert.Equal(first.SolutionFingerprint, second!.SolutionFingerprint);
+        cache.SetBlob(VmapBakedCache.LightmapsBlob, [1, 2, 3], MapBake.BlobVersion);
+        fields[MapLighting.Key] = "enhanced 24 0 0 0";
+        var third = DecorRuntimePolicy.ResolveForRuntime(doc, catalog, out var changed, cache);
+        Assert.False(changed.CacheHit);
+        Assert.False(cache.TryGetBlob(VmapBakedCache.LightmapsBlob, out _));
+        Assert.NotEqual(first.SolutionFingerprint, third!.SolutionFingerprint);
     }
 
     private static string BuildMinimalQuakeMapText()

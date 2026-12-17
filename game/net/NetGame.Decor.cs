@@ -4,6 +4,7 @@ using Godot;
 using VortexArena.Common.Diagnostics;
 using VortexArena.Decor;
 using VortexArena.Engine.Simulation;
+using VortexArena.Formats.Lighting;
 using VortexArena.Formats.Vmap;
 using VortexArena.Game.Decor;
 using VortexArena.Game.Editor.Hud;
@@ -19,6 +20,7 @@ namespace VortexArena.Game.Net;
 public partial class NetGame
 {
     private DecorRenderer? _editorDecorRenderer;
+    private DecorSolution? _openingDecor;
     private EditorDecorUnderstandOverlay? _decorUnderstandOverlay;
     private DecorCompareOverlay? _decorCompareOverlay;
     private bool _decorWorkspaceEventsWired;
@@ -70,7 +72,21 @@ public partial class NetGame
             WireDecorateWorkspaceEvents(_editorHudShell.DecorateWorkspace);
         }
 
+        var workspace = _editorHudShell.DecorateWorkspace;
+        workspace.MaintainLighting = IsEditorGametype && _lighting.Path == LightingPath.Enhanced &&
+            DecorRuntimePolicy.ShouldRenderDecoration(_editor?.Document);
+        if (_openingDecor is { } saved && _editor?.Document is { } doc)
+        {
+            _openingDecor = null;
+            if (workspace.MaintainLighting && ReferenceEquals(doc, _preloadedEditorDoc) &&
+                VmapBuildCache.ComputeDocumentHash(doc) == _afterCollisionHash)
+            {
+                workspace.OpenSavedLighting(_editor, saved);
+                Log.Info($"[MapLighting] editor applied {saved.ThemeId}/{saved.VariantId} ({saved.Pieces.Count} pieces)");
+            }
+        }
         _editorHudShell.SyncDecorateWorkspace(_editor, Menu.MenuState.Cvars, _camera);
+        CaptureGate.DecorPending = workspace.MaintainLighting && workspace.LightingPending;
 
         if (_decorCompareOverlay is not null && GodotObject.IsInstanceValid(_decorCompareOverlay))
         {
@@ -117,6 +133,12 @@ public partial class NetGame
             return;
 
         VmapDocument? doc = _editor?.Document;
+        if (solution != null && MapLighting.Read(doc).Path == LightingPath.Q3Map2)
+        {
+            _editorHudShell?.ShowStatusToast("Generated decoration requires Enhanced or Original lighting.",
+                EditorTone.Warn, 7);
+            solution = null;
+        }
         bool keepCustomLights = doc?.Decor.Recipe.KeepCustomLights ?? false;
         _editorDecorRenderer.ApplySolution(
             solution,
@@ -179,7 +201,8 @@ public partial class NetGame
     /// </summary>
     private void AttachVmapRuntimeDecoration(VmapDocument doc, VmapBakedCache? baked, string? cacheDir, string documentHash)
     {
-        if (_mapRoot is null || _assets?.Assets is null || !DecorRuntimePolicy.ShouldRenderDecoration(doc))
+        if (_mapRoot is null || _assets?.Assets is null || MapLighting.Read(doc).Path == LightingPath.Q3Map2 ||
+            !DecorRuntimePolicy.ShouldRenderDecoration(doc))
             return;
 
         DecorThemeCatalog catalog = GetOrLoadRuntimeDecorCatalog();
@@ -196,6 +219,15 @@ public partial class NetGame
 
         if (solution is null)
             return;
+
+        if (IsEditorGametype && MapLighting.Read(doc).Path != LightingPath.Legacy)
+        {
+            // The editor hides the runtime world. Give its renderer the saved
+            // lighting instead of running a second sun and fixture rig underneath.
+            _openingDecor = solution;
+            Log.Info($"[MapLighting] editor decor {(info.CacheHit ? "cache HIT" : "solved live")}");
+            return;
+        }
 
         var renderer = new DecorRenderer { Name = "VmapRuntimeDecorRenderer" };
         _mapRoot.AddChild(renderer);

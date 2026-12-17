@@ -4,6 +4,7 @@ using System.Globalization;
 using Godot;
 using VortexArena.Decor;
 using VortexArena.Formats.Vmap;
+using VortexArena.Formats.Lighting;
 using VortexArena.Game.Editor.Hud;
 using NVec3 = System.Numerics.Vector3;
 
@@ -74,6 +75,11 @@ public sealed partial class EditorDecorStylePanel : Control
     private readonly DialSliderRow _warmthSlider;
     private readonly DialSliderRow _brightnessSlider;
 
+    private readonly Label _lightingHeader;
+    private readonly EditorHudButton[] _pathButtons = new EditorHudButton[3];
+    private readonly EditorHudButton[] _qualityButtons = new EditorHudButton[3];
+    private HFlowContainer _qualityRow = null!;
+    private string? _builtLighting;
     private readonly Label _keepHeader;
     private readonly CheckBox _keepCollisionCheck;
     private readonly CheckBox _keepItemsCheck;
@@ -370,6 +376,48 @@ public sealed partial class EditorDecorStylePanel : Control
 
         _inspectorContent.AddChild(new HSeparator { MouseFilter = MouseFilterEnum.Ignore });
 
+        _lightingHeader = MakeSectionHeader("MAP LIGHTING", EditorHudPalette.DimText);
+        _inspectorContent.AddChild(_lightingHeader);
+        var paths = new HFlowContainer();
+        _inspectorContent.AddChild(paths);
+        AddPath(LightingPath.Legacy, "Original", "Use the existing editor and map lighting settings.");
+        AddPath(LightingPath.Q3Map2, "q3map2", "Show the exact offline compiler result. Save and bake with vx light after edits. Generated decoration requires Enhanced or Original.");
+        AddPath(LightingPath.Enhanced, "Enhanced", "Trace contact shadows and bounced light. Use editor_lighting to set budgets.");
+
+        _qualityRow = new HFlowContainer { Visible = false };
+        _inspectorContent.AddChild(_qualityRow);
+        AddQuality(0, "Fast", "Point visibility and two sun cascades. Keeps the selected diffuse ray budget.");
+        AddQuality(1, "Balanced", "Four area samples and two sun cascades. Soft shadows on Forward+.");
+        AddQuality(2, "High", "Eight area samples, traced architectural trim and four sun cascades on Forward+.");
+
+        void AddQuality(int quality, string label, string hint)
+        {
+            var button = new EditorHudButton(label, icon: null, compact: true, scale: _hudScale) { TooltipText = hint };
+            button.Pressed += () =>
+            {
+                if (_document?.Worldspawn() is not { } world) return;
+                var current = MapLighting.Read(_document);
+                if (current.Path != LightingPath.Enhanced || current.Quality == quality) return;
+                var value = FormattableString.Invariant(
+                    $"enhanced {current.Luxel} {current.Rays} {current.Lights} {current.Shadows} {quality}");
+                OpSubmitted?.Invoke(new SetEntityKeyOp(world.Id, MapLighting.Key, value));
+            };
+            _qualityRow.AddChild(button);
+            _qualityButtons[quality] = button;
+        }
+
+        void AddPath(LightingPath mode, string label, string hint)
+        {
+            var button = new EditorHudButton(label, icon: null, compact: true, scale: _hudScale) { TooltipText = hint };
+            button.Pressed += () =>
+            {
+                if (_document?.Worldspawn() is not { } world || MapLighting.Read(_document).Path == mode) return;
+                OpSubmitted?.Invoke(new SetEntityKeyOp(world.Id, MapLighting.Key, mode.ToString().ToLowerInvariant()));
+            };
+            paths.AddChild(button);
+            _pathButtons[(int)mode] = button;
+        }
+
         // ---- Keep from Original Map Switches ----
         _keepHeader = MakeSectionHeader("KEEP FROM ORIGINAL MAP", EditorHudPalette.DimText);
         _inspectorContent.AddChild(_keepHeader);
@@ -514,6 +562,17 @@ public sealed partial class EditorDecorStylePanel : Control
             || _categoryFilter != _builtCategory
             || !string.Equals(activeThemeId, _builtActiveThemeId, StringComparison.OrdinalIgnoreCase)
             || !string.Equals(activeVariantId, _builtActiveVariantId, StringComparison.OrdinalIgnoreCase);
+
+        string? lighting = doc?.Worldspawn()?.Fields.GetValueOrDefault(MapLighting.Key);
+        if (lighting != _builtLighting || catalogChanged)
+        {
+            _builtLighting = lighting;
+            var settings = MapLighting.Read(doc);
+            int mode = (int)settings.Path;
+            _qualityRow.Visible = settings.Path == LightingPath.Enhanced;
+            for (int i = 0; i < _qualityButtons.Length; i++) _qualityButtons[i].IsActive = i == settings.Quality;
+            for (int i = 0; i < _pathButtons.Length; i++) _pathButtons[i].IsActive = i == mode;
+        }
 
         bool inspectorChanged = catalogChanged
             || decorVer != _builtDecorVersion
@@ -891,6 +950,9 @@ public sealed partial class EditorDecorStylePanel : Control
         ApplySectionFont(_variantTitleLabel, s);
         ApplySectionFont(_rollsHeader, s);
         ApplySectionFont(_dialsHeader, s);
+        ApplySectionFont(_lightingHeader, s);
+        foreach (var button in _pathButtons) button.HudScale = s;
+        foreach (var button in _qualityButtons) button.HudScale = s;
         ApplySectionFont(_keepHeader, s);
 
         _prevVariantBtn.HudScale = s;

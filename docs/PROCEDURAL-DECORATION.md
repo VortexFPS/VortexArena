@@ -6,6 +6,8 @@ See the [decoration quality study](DECORATION-QUALITY.md) for the Final Rage cam
 
 ## Getting a reproducible look
 
+**Style → Map lighting** selects the saved light model. Use Enhanced or Original for generated decoration. The q3map2 path draws the exact offline compiler scene, which excludes generated overlays. See [Lighting paths](LIGHTING-PATHS.md) for compiler bakes, enhanced shadows, quality controls and measured differences.
+
 1. Choose a card in the gallery. It contains 20 themes with three variants apiece and a separate **None (Greybox)** option. The [theme inventory](../data/licenses/decor-themes.txt) lists their IDs, variants and texture sets.
 2. Enter a signed integer in **Seed** and click **Pristine** or **Reclaimed**. Both choose a variant and all six controls in one undoable edit. Pristine favours clean, sparsely furnished spaces. Reclaimed adds wear, vegetation and clutter where the theme has rules for them. An empty seed field generates a new number. Copy the displayed seed to repeat a roll with the same generator, theme and map.
 3. Press Enter in the seed field to change placement, material phase and ornamental variation without resetting the dials. **Shuffle** and the numbered rolls also preserve the current dials. The slider readout follows a drag and the editor regenerates on release.

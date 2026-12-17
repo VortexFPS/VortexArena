@@ -82,6 +82,22 @@ public sealed partial class EditorDecorateWorkspace : Control
     private float _solvedReliefLimit = -1f;
     private int? _pendingRoomSolveId;
     private bool _forceResolve;
+    internal bool MaintainLighting { get; set; }
+    internal bool LightingPending => _preview?.Pending == true || _hiddenRefreshAt != 0;
+    private ulong _hiddenRefreshAt;
+    private (int Geometry, uint Blocks, uint Decor) _hiddenRequest;
+    private bool _wasMaintained;
+
+    internal void OpenSavedLighting(EditorController controller, DecorSolution solution)
+    {
+        if (controller.Document is not { } doc) return;
+        _solvedDoc = doc;
+        _interpretedGeomVer = controller.GeometryVersion;
+        _interpretedBlockVer = doc.Blocks.BlockVersion;
+        _solvedDecorVer = doc.Decor.DecorVersion;
+        _solution = solution;
+        SolutionChanged?.Invoke(solution);
+    }
 
     private bool _lastUnderstandVisible;
     private float _lastUnderstandCutaway = float.NaN;
@@ -640,7 +656,10 @@ public sealed partial class EditorDecorateWorkspace : Control
     {
         _ = camera; // Reserved for future room-under-camera auto-focus without breaking signature.
 
-        if (!visible || controller is not { Document: { } doc })
+        var doc = controller?.Document;
+        bool clearLighting = _wasMaintained && !MaintainLighting;
+        _wasMaintained = MaintainLighting;
+        if (!visible || controller == null || doc == null)
         {
             if (StyleEditorPanel.IsOpen)
                 CloseStyleEditor();
@@ -664,6 +683,13 @@ public sealed partial class EditorDecorateWorkspace : Control
             EmitUnderstandStateIfChanged();
             // A mapper can switch to Play while a large map is still generating. Publish
             // only to the original, unchanged document, never to its replacement.
+            if (clearLighting)
+            {
+                _preview = null;
+                _solution = null;
+                _forceReinterpret = true;
+                SolutionChanged?.Invoke(null);
+            }
             if (_preview?.Pending == true)
             {
                 if (controller?.Document is { } current && ReferenceEquals(current, _solvedDoc)
@@ -679,10 +705,30 @@ public sealed partial class EditorDecorateWorkspace : Control
                     SolutionChanged?.Invoke(null);
                 }
             }
-            return;
+            if (!MaintainLighting || controller == null || doc == null)
+            {
+                _hiddenRefreshAt = 0;
+                return;
+            }
+            // A saved lighting rig stays visible in Fly and Play. Debounce edits
+            // outside F8 before re-interpreting or starting a background solve.
+            var key = (controller.GeometryVersion, doc.Blocks.BlockVersion, doc.Decor.DecorVersion);
+            if (ReferenceEquals(doc, _solvedDoc) &&
+                key == (_interpretedGeomVer, _interpretedBlockVer, _solvedDecorVer) && !_forceReinterpret)
+            {
+                _hiddenRefreshAt = 0;
+                return;
+            }
+            if (_hiddenRefreshAt == 0 || _hiddenRequest != key)
+            {
+                _hiddenRequest = key;
+                _hiddenRefreshAt = Godot.Time.GetTicksMsec() + 240;
+            }
+            if (Godot.Time.GetTicksMsec() < _hiddenRefreshAt) return;
         }
 
-        if (!Visible)
+        _hiddenRefreshAt = 0;
+        if (visible && !Visible)
             Visible = true;
 
         _controller = controller;

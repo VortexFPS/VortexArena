@@ -1,4 +1,6 @@
 using Godot;
+using VortexArena.Formats.Lighting;
+using VortexArena.Formats.Materials;
 using VortexArena.Formats.Vmap;
 using VortexArena.Game.Loaders;
 using NVec2 = System.Numerics.Vector2;
@@ -68,8 +70,11 @@ public static class VmapMapBuilder
         ArgumentNullException.ThrowIfNull(doc);
         ArgumentNullException.ThrowIfNull(assets);
 
+        var path = MapLighting.Read(doc).Path;
+        _mapLighting = path != LightingPath.Legacy;
+        _enhancedLighting = path == LightingPath.Enhanced;
         VmapLightmapAtlas? bakedBlobAtlas = null;
-        if (lit && lightmapAtlas is null && options?.LightmapAtlas is null
+        if (lit && !_mapLighting && lightmapAtlas is null && options?.LightmapAtlas is null
             && bakedCache is not null
             && bakedCache.TryGetBlob(VmapBakedCache.LightmapsBlob, out byte[]? lmBlob)
             && lmBlob is { Length: > 0 })
@@ -909,6 +914,9 @@ public static class VmapMapBuilder
     private static byte[]? _blendScratch;
 
     // ---- lightmap-atlas GPU textures (backlog P3) --------------------------------------------------
+    private static readonly StringName MapLightingParam = "map_lighting";
+    private static bool _mapLighting;
+    private static bool _enhancedLighting;
     private static VmapLightmapAtlas? _activeLightmapAtlas;
     private static readonly List<ImageTexture> _lightmapPages = new();
     private static readonly List<ImageTexture> _deluxemapPages = new();
@@ -1211,7 +1219,7 @@ public static class VmapMapBuilder
             return baseMat;
 
         bool useLightmapAtlas = HasUploadedLightmapPage(lightmapAtlasPage);
-        string cacheKey = ModePrefixFor(lightmapAtlasPage) + stackKey;
+        string cacheKey = (Lit && _enhancedLighting ? "enhanced:" : "") + ModePrefixFor(lightmapAtlasPage) + stackKey;
         if (EditorMaterials.TryGetValue(cacheKey, out Material? cached) && GodotObject.IsInstanceValid(cached))
             return cached;
 
@@ -1302,6 +1310,7 @@ public static class VmapMapBuilder
             if (hasDeluxe)
                 mat.SetShaderParameter(EditorBlendShader.DeluxemapTexParam, _deluxemapPages[lightmapAtlasPage]);
             mat.SetShaderParameter(EditorBlendShader.HasDeluxemapParam, hasDeluxe);
+            mat.SetShaderParameter(MapLightingParam, _mapLighting);
             mat.SetShaderParameter(EditorBlendShader.AtlasEncodeRangeParam, _lightmapAtlasEncodeRange);
         }
 
@@ -1327,6 +1336,29 @@ public static class VmapMapBuilder
         return mat;
     }
 
+    // The editable world normally replaces the original shader with a lit
+    // albedo. Doing this to a scorch mark or a scrolling glow paints an opaque
+    // rectangle. These single-stage overlays composite over the lit surface.
+    private static Material? UnlitOverlay(AssetSystem assets, string name)
+    {
+        if (assets.GetShader(name) is not { Stages.Count: 1 } def ||
+            !def.SurfaceParms.Contains("trans") || !def.SurfaceParms.Contains("nolightmap")) return null;
+        var stage = def.Stages[0];
+        if (stage.BlendMode == BlendMode.Filter) return assets.ResolveMaterial(name);
+        if (stage.BlendSrc != BlendFactor.SrcAlpha || stage.BlendDst != BlendFactor.One ||
+            string.IsNullOrEmpty(stage.MapTexture) || stage.AnimMap != null ||
+            assets.LoadTexture(stage.MapTexture) is not { } texture) return null;
+        var code = new System.Text.StringBuilder("shader_type spatial;\nrender_mode unshaded, blend_add, depth_draw_never, ");
+        code.Append(def.Cull == CullMode.None ? "cull_disabled" : "cull_back");
+        code.Append(";\nuniform sampler2D albedo_tex : source_color, filter_linear_mipmap_anisotropic;\n")
+            .Append("void fragment() {\n    vec2 uv = UV;\n");
+        foreach (var mod in stage.TcMods) Q3StageGlsl.EmitTcMod(code, mod);
+        code.Append("    vec4 texel = texture(albedo_tex, uv);\n    ALBEDO = texel.rgb;\n    ALPHA = texel.a;\n}\n");
+        var mat = new ShaderMaterial { Shader = ShaderCompiler.SharedShader(code.ToString()) };
+        mat.SetShaderParameter(EditorWorldShader.AlbedoTexParam, texture);
+        return mat;
+    }
+
     /// <summary>
     /// FULLBRIGHT, lit, baked-vertex, or lightmap-atlas textured material for a single editor world shader.
     ///
@@ -1339,10 +1371,13 @@ public static class VmapMapBuilder
     private static Material EditorMaterial(AssetSystem assets, string shaderName, int lightmapAtlasPage = -1)
     {
         bool useLightmapAtlas = HasUploadedLightmapPage(lightmapAtlasPage);
-        string key = ModePrefixFor(lightmapAtlasPage) + shaderName;
+        bool enhanced = Lit && _enhancedLighting;
+        string key = (enhanced ? "enhanced:" : "") + ModePrefixFor(lightmapAtlasPage) + shaderName;
         if (EditorMaterials.TryGetValue(key, out Material? cached) && GodotObject.IsInstanceValid(cached))
             return cached;
 
+        if (enhanced && UnlitOverlay(assets, shaderName) is { } overlay)
+            return EditorMaterials[key] = overlay;
         AssetSystem.LightmapDiffuse diffuse = assets.ResolveLightmapDiffuse(shaderName);
         Texture2D? albedo = diffuse.Texture ?? assets.LoadTexture(shaderName);
 
@@ -1380,6 +1415,7 @@ public static class VmapMapBuilder
             if (hasDeluxe)
                 atlasMat.SetShaderParameter(EditorWorldShader.DeluxemapTexParam, _deluxemapPages[lightmapAtlasPage]);
             atlasMat.SetShaderParameter(EditorWorldShader.HasDeluxemapParam, hasDeluxe);
+            atlasMat.SetShaderParameter(MapLightingParam, _mapLighting);
             atlasMat.SetShaderParameter(EditorWorldShader.AtlasEncodeRangeParam, _lightmapAtlasEncodeRange);
 
             EditorMaterials[key] = atlasMat;

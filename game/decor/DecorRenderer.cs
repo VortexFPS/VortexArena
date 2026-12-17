@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using Godot;
 using VortexArena.Decor;
 using VortexArena.Formats.Vmap;
+using VortexArena.Formats.Lighting;
 using VortexArena.Game.Editor.Hud;
 using VortexArena.Game.Loaders;
 using VortexArena.Game.Vmap;
@@ -141,12 +142,15 @@ public sealed partial class DecorRenderer : Node3D
     private VmapDocument? _document;
     private AssetSystem? _assets;
     private DecorMeshBatchResult _batchResult = DecorMeshBatchResult.Empty;
+    private MapLighting _mapLighting;
+    private bool Enhanced => _mapLighting.Path == LightingPath.Enhanced;
     private DecorLightingPreviewConfig _lightingConfig = DecorLightingPreviewConfig.Empty;
 
     private Godot.Environment? _targetEnv;
     private DirectionalLight3D? _targetSun;
     private SavedEnvironmentState? _savedEnv;
     private SavedSunState? _savedSun;
+    private uint? _sceneSunLayers;
     private bool _atmosphereApplied;
     public bool ControlsSceneLighting => _atmosphereApplied && !_lightingConfig.PreserveOriginalMapLights;
     private bool _solidDiagnosticBuilt;
@@ -247,14 +251,21 @@ public sealed partial class DecorRenderer : Node3D
         else
             TryAutoDiscoverAtmosphere();
 
-        if (solution is null)
+        if (solution is null || MapLighting.Read(doc).Path == LightingPath.Q3Map2)
         {
             Clear();
             return;
         }
 
+        if (Enhanced || MapLighting.Read(doc).Path == LightingPath.Enhanced)
+            RestoreAtmosphere();
         ClearGeneratedNodesOnly();
 
+        // Standalone review scenes skip Main's registration of dp_framebuffer.
+        WorldTint.EnsureRegistered();
+        _mapLighting = MapLighting.Read(doc);
+        if (Enhanced)
+            maxDynamicPreviewLights = keepCustomLights ? 0 : Math.Min(maxDynamicPreviewLights, _mapLighting.Lights);
         _solution = solution;
         _document = doc;
         _assets = assets;
@@ -615,6 +626,10 @@ public sealed partial class DecorRenderer : Node3D
                 CastShadow = GeometryInstance3D.ShadowCastingSetting.Off,
                 GIMode = GeometryInstance3D.GIModeEnum.Disabled,
             };
+            if (Enhanced && !batch.IsGlass)
+                instance.CastShadow = batch.IsSoft ? GeometryInstance3D.ShadowCastingSetting.DoubleSided
+                    : GeometryInstance3D.ShadowCastingSetting.On;
+            if (Enhanced) instance.Layers = EditorLighting.WorldLayerMask;
             roomNode.AddChild(instance);
         }
     }
@@ -776,6 +791,7 @@ public sealed partial class DecorRenderer : Node3D
                 CastShadow = GeometryInstance3D.ShadowCastingSetting.Off,
                 GIMode = GeometryInstance3D.GIModeEnum.Disabled,
             };
+            if (Enhanced) inst.Layers = EditorLighting.WorldLayerMask;
             _surfacesRoot!.AddChild(inst);
         }
     }
@@ -794,11 +810,13 @@ public sealed partial class DecorRenderer : Node3D
 
     private void SetIndirectLight(ShaderMaterial mat)
     {
+        if (Enhanced)
+            mat.SetShaderParameter(EditorDecorShader.MapLightingParam, true);
         if (_lightingConfig.PreserveOriginalMapLights) return;
         // A small diffuse contribution retains the colour of materials in deep alcoves.
         var ambient = _lightingConfig.AmbientColorRgb;
         var tint = new Vector3(ambient.X, ambient.Y, ambient.Z).Lerp(Vector3.One, .76f);
-        mat.SetShaderParameter(EditorDecorShader.BounceParam, tint * (.15f * MathF.Sqrt(_lightingConfig.AmbientEnergy)));
+        mat.SetShaderParameter(EditorDecorShader.BounceParam, tint * ((Enhanced ? .051f : .15f) * MathF.Sqrt(_lightingConfig.AmbientEnergy)));
     }
 
     // Lazily built on the render host's main thread. A theme switch reuses the GPU pair
@@ -949,24 +967,59 @@ public sealed partial class DecorRenderer : Node3D
     private void BuildDynamicPreviewLights(DecorLightingPreviewConfig config)
     {
         IReadOnlyList<DecorPreviewLight> previewLights = config.DynamicPreviewLights;
+        // NativeColour and r_shadows own the scene's Sun. They can hide or reorient
+        // it after level load. The theme needs a stable light in its own compare group.
+        bool directSun = Enhanced && config.HasSun && !config.PreserveOriginalMapLights && _mapLighting.Shadows > 0;
+        if (directSun)
+        {
+            var sun = new DirectionalLight3D
+            {
+                Name = "DecorSun",
+                LightCullMask = EditorLighting.WorldLayerMask,
+            };
+            _lightsRoot!.AddChild(sun);
+            ConfigureSun(sun, config);
+            EnhancedShadows.Sun(sun, _mapLighting);
+        }
         for (int i = 0; i < previewLights.Count; i++)
         {
             DecorPreviewLight pl = previewLights[i];
+            bool shadow = Enhanced && i < _mapLighting.Shadows;
             var omni = new OmniLight3D
             {
                 Name = $"DecorLight_{i}_{pl.SourceKind}",
                 Position = new Vector3(pl.PositionGodot.X, pl.PositionGodot.Y, pl.PositionGodot.Z),
                 LightColor = new Color(pl.ColorRgb.X, pl.ColorRgb.Y, pl.ColorRgb.Z),
-                LightEnergy = pl.Energy * 0.6f,
+                LightEnergy = pl.Energy * (Enhanced ? .32f : .6f),
                 OmniRange = pl.RangeQuake,
                 OmniAttenuation = pl.Attenuation,
-                ShadowEnabled = false,
+                ShadowEnabled = shadow,
+                LightCullMask = Enhanced && !shadow ? 0xFFFFFu & ~EditorLighting.WorldLayerMask : 0xFFFFFu,
                 LightSpecular = pl.SourceKind == DecorLightSourceKind.FairnessFill ? 0.05f : 0.25f,
                 DistanceFadeEnabled = true,
                 DistanceFadeBegin = 2400f,
                 DistanceFadeLength = 1200f,
             };
+            if (Enhanced && shadow) EnhancedShadows.Local(omni, _mapLighting);
             _lightsRoot!.AddChild(omni);
+        }
+        if (Enhanced)
+            GD.Print($"[MapLighting] {previewLights.Count} live theme lights, " +
+                $"{Math.Min(previewLights.Count, _mapLighting.Shadows)} local shadow maps, shadowed sun={directSun}");
+    }
+
+    private static void ConfigureSun(DirectionalLight3D sun, DecorLightingPreviewConfig config)
+    {
+        sun.LightColor = new Color(config.SunColorRgb.X, config.SunColorRgb.Y, config.SunColorRgb.Z).Lerp(Colors.White, 0.22f);
+        sun.LightEnergy = config.SunEnergy * .57f;
+        sun.ShadowEnabled = true;
+        sun.DirectionalShadowMaxDistance = MathF.Max(2048, sun.DirectionalShadowMaxDistance);
+        var travel = new Vector3(config.SunTravelDirectionGodot.X, config.SunTravelDirectionGodot.Y,
+            config.SunTravelDirectionGodot.Z).Normalized();
+        if (travel.LengthSquared() > 1e-4f)
+        {
+            Vector3 up = Mathf.Abs(travel.Y) > 0.99f ? Vector3.Right : Vector3.Up;
+            sun.LookAtFromPosition(sun.Position, sun.Position + travel, up);
         }
     }
 
@@ -1102,8 +1155,8 @@ public sealed partial class DecorRenderer : Node3D
             }
 
             _targetEnv.TonemapMode = Godot.Environment.ToneMapper.Filmic;
-            // Layered skins already carry visibility in the light atlas. Screen-space AO
-            // can black out adjacent unskinned faces, even at its minimum intensity.
+            // The world atlas already accounts for local visibility. A second
+            // screen-space pass crushes indirect detail on unskinned surfaces.
             if (!config.PreserveOriginalMapLights)
                 _targetEnv.SsaoEnabled = false;
 
@@ -1111,11 +1164,10 @@ public sealed partial class DecorRenderer : Node3D
             if (!config.PreserveOriginalMapLights && config.AmbientEnergy > 0f)
             {
                 _targetEnv.AmbientLightSource = Godot.Environment.AmbientSource.Color;
-                // The skin atlas bakes local emitters and visibility but has no indirect
-                // colour bounce. Recover a neutral component in dim, colour-cast shadows.
+                // Enhanced already integrates sky and diffuse light into the skin atlas.
                 // Keep the response monotonic, even when the brightness dial is very low.
                 float energy = config.AmbientEnergy;
-                float indirect = MathF.Sqrt(energy * 0.62f);
+                float indirect = MathF.Sqrt(energy * (Enhanced ? .116f : .62f));
                 _targetEnv.AmbientLightColor = new Color(
                     config.AmbientColorRgb.X,
                     config.AmbientColorRgb.Y,
@@ -1137,31 +1189,18 @@ public sealed partial class DecorRenderer : Node3D
             }
         }
 
-        if (_targetSun is not null && GodotObject.IsInstanceValid(_targetSun))
+        if (_targetSun is not null && GodotObject.IsInstanceValid(_targetSun) && !config.PreserveOriginalMapLights)
         {
-            if (!_savedSun.HasValue || !ReferenceEquals(_savedSun.Value.Sun, _targetSun))
-                _savedSun = new SavedSunState(_targetSun);
-
-            if (!config.PreserveOriginalMapLights)
+            if (Enhanced)
             {
+                _sceneSunLayers ??= _targetSun.LightCullMask;
+                _targetSun.LightCullMask &= ~EditorLighting.WorldLayerMask;
+            }
+            else
+            {
+                _savedSun ??= new SavedSunState(_targetSun);
                 _targetSun.Visible = config.HasSun;
-                if (config.HasSun)
-                {
-                    _targetSun.LightColor = new Color(config.SunColorRgb.X, config.SunColorRgb.Y, config.SunColorRgb.Z).Lerp(Colors.White, 0.22f);
-                    _targetSun.LightEnergy = config.SunEnergy * 0.57f;
-                    _targetSun.ShadowEnabled = true;
-                    _targetSun.DirectionalShadowMaxDistance = MathF.Max(2048, _targetSun.DirectionalShadowMaxDistance);
-
-                    Vector3 travel = new Vector3(
-                        config.SunTravelDirectionGodot.X,
-                        config.SunTravelDirectionGodot.Y,
-                        config.SunTravelDirectionGodot.Z).Normalized();
-                    if (travel.LengthSquared() > 1e-4f)
-                    {
-                        Vector3 up = Mathf.Abs(travel.Y) > 0.99f ? Vector3.Right : Vector3.Up;
-                        _targetSun.LookAtFromPosition(_targetSun.Position, _targetSun.Position + travel, up);
-                    }
-                }
+                if (_targetSun.Visible) ConfigureSun(_targetSun, config);
             }
         }
 
@@ -1170,6 +1209,9 @@ public sealed partial class DecorRenderer : Node3D
 
     private void RestoreAtmosphere()
     {
+        if (_sceneSunLayers is { } mask && _targetSun is not null && GodotObject.IsInstanceValid(_targetSun))
+            _targetSun.LightCullMask = mask;
+        _sceneSunLayers = null;
         if (!_atmosphereApplied && !_savedEnv.HasValue && !_savedSun.HasValue)
             return;
 

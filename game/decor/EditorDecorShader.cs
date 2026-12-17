@@ -69,6 +69,7 @@ public static class EditorDecorShader
 
     // ---- Base material & grading parameters --------------------------------------------------
 
+    public static readonly StringName MapLightingParam = "decor_map_lighting";
     public static readonly StringName LightingTexParam = "decor_lighting_tex";
     public static readonly StringName GlossTexParam = "gloss_tex";
     public static readonly StringName ColorMetalParam = "color_metal";
@@ -465,11 +466,24 @@ public static class EditorDecorShader
     //  GDShader Source Generation
     // =============================================================================================
 
+    // The authored theme's mask and material response are linear in Forward+.
+    // Convert only when the game uses its display-valued 3D buffer. Do not change
+    // the whole environment's colour correction (shared with sky, effects and models).
+    private const string LitOutput = @"
+    if (decor_map_lighting && overlay_mode == 0 && dp_framebuffer > 0.5 && !OUTPUT_IS_SRGB) {
+        ALBEDO = dp_display(ALBEDO);
+        glow = dp_display(glow);
+    }
+    EMISSION = glow + diag_emission;
+}
+";
+
     public static string LitCode =>
         "// Vortex Arena D1 colour-graded multi-layer decoration shader (real-time lit). Generated in C#.\n"
         + "shader_type spatial;\n"
         + "render_mode cull_back, depth_draw_opaque;\n"
         + CommonUniforms
+        + Client.DisplayFramebuffer.ShaderFunctions
         + CommonFunctions
         + StandardVertexStage
         + "\nvoid fragment() {\n"
@@ -480,7 +494,7 @@ public static class EditorDecorShader
     ROUGHNESS = mix(clamp(finish_rough - alloy * 0.39 + (grain - 0.5) * 0.17, 0.18, 0.96), 0.18, wet);
     METALLIC = max(max(metallic_value, material_metal), alloy * 0.54) * (1.0 - wet);
     AO = occlusion;
-    AO_LIGHT_AFFECT = 0.48;
+    AO_LIGHT_AFFECT = decor_map_lighting ? 0.08 : 0.48;
     if (overlay_mode == 0) {
         NORMAL = decor_bump(VERTEX, NORMAL, base_uv, mix(texture(normal_tex, base_uv).rgb, vec3(0.5,0.5,1.0), coverage), material_normal,
             (dot(final_albedo, DECOR_LUMA_WEIGHTS) * 0.46 + grain * 0.19 + relief) * (1.0 - wet));
@@ -497,15 +511,14 @@ public static class EditorDecorShader
         glow += final_albedo * irradiance + reflected * sky_fill * decor_bounce * indirect + layer_glow;
         if (vertex_tint && UV2.y < -0.5) glow += COLOR.rgb * (0.9 + UV2.x * 0.58);
     }
-    EMISSION = glow + diag_emission;
-}
-";
+" + LitOutput;
 
     public static string DoubleSidedLitCode =>
         "// Vortex Arena D1 colour-graded multi-layer decoration shader (double-sided lit foliage/banners). Generated in C#.\n"
         + "shader_type spatial;\n"
         + "render_mode cull_disabled, depth_draw_opaque;\n"
         + CommonUniforms
+        + Client.DisplayFramebuffer.ShaderFunctions
         + CommonFunctions
         + StandardVertexStage
         + "\nvoid fragment() {\n"
@@ -516,7 +529,7 @@ public static class EditorDecorShader
     ROUGHNESS = mix(clamp(finish_rough - alloy * 0.39 + (grain - 0.5) * 0.17, 0.18, 0.96), 0.18, wet);
     METALLIC = max(max(metallic_value, material_metal), alloy * 0.54) * (1.0 - wet);
     AO = occlusion;
-    AO_LIGHT_AFFECT = 0.48;
+    AO_LIGHT_AFFECT = decor_map_lighting ? 0.08 : 0.48;
     if (overlay_mode == 0) {
         NORMAL = decor_bump(VERTEX, NORMAL, base_uv, mix(texture(normal_tex, base_uv).rgb, vec3(0.5,0.5,1.0), coverage), material_normal,
             (dot(final_albedo, DECOR_LUMA_WEIGHTS) * 0.46 + grain * 0.19 + relief) * (1.0 - wet));
@@ -538,9 +551,16 @@ public static class EditorDecorShader
         glow += final_albedo * irradiance + reflected * sky_fill * decor_bounce * indirect + layer_glow;
         if (vertex_tint && UV2.y < -0.5) glow += COLOR.rgb * (0.9 + UV2.x * 0.58);
     }
-    EMISSION = glow + diag_emission;
-}
-";
+    // A moving leaf receives the local light. Do not add a self-lit silhouette.
+    if (decor_map_lighting && vertex_tint && UV2.y > 0.5 && overlay_mode == 0) {
+        // The foliage uses the same low-frequency light as the surrounding stone.
+        // Keep both sides diffuse and avoid wet metal highlights on leaf blades.
+        METALLIC = 0.0;
+        ROUGHNESS = max(ROUGHNESS, 0.68);
+        glow = final_albedo * (irradiance * 0.76 + decor_bounce * occlusion * 0.12);
+        SPECULAR = 0.16;
+    }
+" + LitOutput;
 
     public static string TranslucentGlassCode =>
         "// Vortex Arena D17 colour-graded translucent stained-glass decoration shader. Generated in C#.\n"
@@ -647,6 +667,7 @@ uniform int finish_family = 0;
 uniform float finish_pitch = 128.0;
 uniform float finish_detail = 0.0;
 uniform vec3 finish_accent = vec3(1.0);
+uniform bool decor_map_lighting = false;
 uniform vec3 decor_bounce = vec3(0.0);
 uniform vec3 weather_seed = vec3(0.0);
 uniform bool vertex_tint = false;
@@ -1113,7 +1134,9 @@ void vertex() {
         wet = mask_val.b * smoothstep(0.32, 0.7, breakup) * (0.25 + 0.75 * max(wn.y, 0.0));
         vec4 lighting = texture(decor_lighting_tex, mask_uv);
         occlusion = lighting.a * (1.0 - 0.28 * mask_val.r);
-        irradiance = lighting.rgb * (OUTPUT_IS_SRGB ? 1.75 : 2.4);
+        irradiance = decor_map_lighting
+            ? (OUTPUT_IS_SRGB ? sqrt(lighting.rgb) : lighting.rgb)
+            : lighting.rgb * (OUTPUT_IS_SRGB ? 1.75 : 2.4);
         composite *= (0.91 + 0.15 * macro + 0.03 * grain) * (1.0 - mask_val.r * (0.23 + 0.32 * splash));
     }}
 

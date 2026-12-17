@@ -6,6 +6,7 @@ using VortexArena.Common.Diagnostics;
 using VortexArena.Formats;
 using VortexArena.Formats.Bsp;
 using VortexArena.Formats.Vmap;
+using VortexArena.Formats.Lighting;
 
 namespace VortexArena.Decor;
 
@@ -179,7 +180,8 @@ public static class DecorRuntimePolicy
         DecorThemePack theme,
         DecorThemeCatalog? catalog = null,
         string? precomputedRecipeFingerprint = null,
-        string? precomputedThemeContentHash = null)
+        string? precomputedThemeContentHash = null,
+        LightingPath lighting = LightingPath.Legacy)
     {
         ArgumentNullException.ThrowIfNull(decor);
         ArgumentNullException.ThrowIfNull(theme);
@@ -192,7 +194,10 @@ public static class DecorRuntimePolicy
             : precomputedThemeContentHash;
 
         using var hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-        DecorDeterministicHash.WriteString(hasher, "decor-cache-v1");
+        // Settings are already in the document hash. Version the transport
+        // separately so a solver change cannot reuse an obsolete lighting mask.
+        DecorDeterministicHash.WriteString(hasher, lighting == LightingPath.Legacy
+            ? "decor-cache-v1" : "decor-transport-v2");
         DecorDeterministicHash.WriteString(hasher, recipeFp);
         DecorDeterministicHash.WriteString(hasher, themeHash);
 
@@ -332,14 +337,14 @@ public static class DecorRuntimePolicy
         string mapHash = documentHashBeforeCollision ?? VmapBuildCache.ComputeDocumentHash(doc);
         string recipeFp = ComputeRecipeFingerprint(doc.Decor);
         string themeHash = theme.ComputeContentHash();
-        string cacheRecipeHash = ComputeRecipeThemeHash(doc.Decor, theme, catalog, recipeFp, themeHash);
-        bool hasRoomThemeOverrides = recipe.RoomOverrides.Any(static ro => ro is not null && !string.IsNullOrWhiteSpace(ro.ThemeId));
+        string cacheRecipeHash = ComputeRecipeThemeHash(doc.Decor, theme, catalog, recipeFp, themeHash, MapLighting.Read(doc).Path);
+        bool requireCompositeHash = MapLighting.Read(doc).Path != LightingPath.Legacy || recipe.RoomOverrides.Any(static ro => ro is not null && !string.IsNullOrWhiteSpace(ro.ThemeId));
 
         // 4. Fast P6 VmapBakedCache.DecorBlob lookup (in-memory first, then on-disk baked.vcache).
         if (bakedCache is not null
             && TryReadValidatedCachedSolution(
                 bakedCache, mapHash, cacheRecipeHash, theme.Id, expectedVariantId, recipe.Seed, themeHash,
-                hasRoomThemeOverrides, out DecorSolution? memHit, out _))
+                requireCompositeHash, out DecorSolution? memHit, out _))
         {
             sw.Stop();
             info = new DecorRuntimeResolveInfo
@@ -365,14 +370,12 @@ public static class DecorRuntimePolicy
         {
             if (TryReadValidatedCachedSolution(
                 diskBaked, mapHash, cacheRecipeHash, theme.Id, expectedVariantId, recipe.Seed, themeHash,
-                hasRoomThemeOverrides, out DecorSolution? diskHit, out _))
+                requireCompositeHash, out DecorSolution? diskHit, out _))
             {
                 bool mirrored = false;
                 if (populateCache && bakedCache is not null)
                 {
-                    bakedCache.DocumentHash = mapHash;
-                    bakedCache.RecipeHash = cacheRecipeHash;
-                    DecorCacheCodec.WriteToBakedCache(bakedCache, diskHit);
+                    UpdateMemoryCache(bakedCache, diskHit, mapHash, cacheRecipeHash);
                     mirrored = true;
                 }
 
@@ -413,9 +416,7 @@ public static class DecorRuntimePolicy
             {
                 try
                 {
-                    DecorCacheCodec.WriteToBakedCache(bakedCache, solved);
-                    bakedCache.DocumentHash = mapHash;
-                    bakedCache.RecipeHash = cacheRecipeHash;
+                    UpdateMemoryCache(bakedCache, solved, mapHash, cacheRecipeHash);
                     populated = true;
                 }
                 catch (IOException ex)
@@ -463,6 +464,21 @@ public static class DecorRuntimePolicy
         return solved;
     }
 
+    private static void UpdateMemoryCache(VmapBakedCache cache, DecorSolution solution, string hash, string recipe)
+    {
+        // Encode before changing the previous good entry. Never re-label lightmaps
+        // or occluders from a different document with a fresh decoration hash.
+        byte[] bytes = DecorCacheCodec.Encode(solution);
+        if (cache.DocumentHash != hash)
+        {
+            cache.Blobs.Clear();
+            cache.BlobVersions.Clear();
+        }
+        cache.SetBlob(VmapBakedCache.DecorBlob, bytes, DecorCacheCodec.FormatVersion);
+        cache.DocumentHash = hash;
+        cache.RecipeHash = recipe;
+    }
+
     internal static VmapBakedCache BuildUpdatedBakedCache(
         VmapBakedCache? existingSameDoc,
         string mapHash,
@@ -497,7 +513,7 @@ public static class DecorRuntimePolicy
         string expectedVariantId,
         int expectedSeed,
         string expectedThemeContentHash,
-        bool hasRoomThemeOverrides,
+        bool requireCompositeHash,
         [NotNullWhen(true)] out DecorSolution? solution,
         out string? rejectReason)
     {
@@ -510,7 +526,7 @@ public static class DecorRuntimePolicy
         }
 
         bool recipeHashMatches = string.Equals(cache.RecipeHash, expectedCacheRecipeHash, StringComparison.Ordinal)
-            || (!hasRoomThemeOverrides && string.Equals(cache.RecipeHash, expectedThemeContentHash, StringComparison.Ordinal));
+            || (!requireCompositeHash && string.Equals(cache.RecipeHash, expectedThemeContentHash, StringComparison.Ordinal));
         if (!recipeHashMatches)
         {
             rejectReason = "RecipeHash mismatch.";
@@ -584,9 +600,11 @@ public sealed class DecorHeadlessOptions
     public bool? KeepItems { get; set; }
     public bool? KeepCustomTextures { get; set; }
     public bool? KeepCustomLights { get; set; }
+    public string? Lighting { get; set; }
     public bool BakeMaterialsToFaces { get; set; }
     public bool WriteBakedCache { get; set; }
     public string? BakedCacheDir { get; set; }
+    public string? DataRoot { get; set; }
     public string? ThemesDir { get; set; }
     public string? UserThemesDir { get; set; }
     public string? OutPath { get; set; }
@@ -719,7 +737,8 @@ public static class DecorHeadlessRunner
         string inputKind;
         try
         {
-            doc = LoadDocument(options.InputPath, out inputKind, warnings);
+            doc = LoadDocument(options.InputPath, out inputKind, warnings,
+                dataRoot: options.DataRoot);
         }
         catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException or IOException or UnauthorizedAccessException or AssetParseException or InvalidDataException)
         {
@@ -805,6 +824,16 @@ public static class DecorHeadlessRunner
             resolvedVariantId = theme.DefaultVariant?.Id ?? string.Empty;
         }
 
+        if (options.Lighting is { } lighting)
+        {
+            if (!MapLighting.TryParse(lighting, out _) || doc.Worldspawn() is not { } world)
+                return Fail(2, $"Expected worldspawn and --lighting {MapLighting.Usage}", sw.Elapsed.TotalMilliseconds, warnings);
+            world.Fields[MapLighting.Key] = lighting;
+        }
+
+        if (MapLighting.Read(doc).Path == LightingPath.Q3Map2)
+            return Fail(2, "Generated decoration requires --lighting enhanced or legacy.", sw.Elapsed.TotalMilliseconds, warnings);
+
         // Update doc.Decor.Recipe deterministically.
         DecorRecipeState recipe = doc.Decor.Recipe;
         recipe.ThemeId = theme.Id;
@@ -856,7 +885,7 @@ public static class DecorHeadlessRunner
         string docHash = VmapBuildCache.ComputeDocumentHash(doc);
         string recipeFp = DecorRuntimePolicy.ComputeRecipeFingerprint(doc.Decor);
         string themeHash = theme.ComputeContentHash();
-        string cacheRecipeHash = DecorRuntimePolicy.ComputeRecipeThemeHash(doc.Decor, theme, catalog, recipeFp, themeHash);
+        string cacheRecipeHash = DecorRuntimePolicy.ComputeRecipeThemeHash(doc.Decor, theme, catalog, recipeFp, themeHash, MapLighting.Read(doc).Path);
 
         var writtenFiles = new List<string>(2);
         string? writtenVmapPath = null;
@@ -962,7 +991,8 @@ public static class DecorHeadlessRunner
     /// Load a <see cref="VmapDocument"/> from a <c>.vmap</c> (text file or legacy package directory/zip),
     /// compiled <c>.bsp</c> (<see cref="BspToVmap"/>), or NetRadiant <c>.map</c> (<see cref="MapSourceReader"/>).
     /// </summary>
-    public static VmapDocument LoadDocument(string inputPath, out string inputKind, IList<string>? warnings = null)
+    public static VmapDocument LoadDocument(string inputPath, out string inputKind, IList<string>? warnings = null,
+        bool preserveCompilerSource = false, string? dataRoot = null)
     {
         ArgumentException.ThrowIfNullOrEmpty(inputPath);
 
@@ -997,12 +1027,17 @@ public static class DecorHeadlessRunner
             inputKind = "map";
             string text = File.ReadAllText(inputPath, Encoding.UTF8);
             byte[] utf8 = Encoding.UTF8.GetBytes(text);
+            using var files = new VortexArena.Formats.Vfs.VirtualFileSystem();
+            MapTextureSizes? sizes = dataRoot != null && files.MountContentRoot(dataRoot)
+                ? new MapTextureSizes(files, warnings: warnings) : null;
             return MapSourceReader.Read(
                 text,
                 mapName: mapName,
                 sourcePath: inputPath,
                 sourceHash: VmapPackage.HashBytes(utf8),
-                warnings: warnings);
+                textureSize: sizes == null ? null : sizes.Resolve,
+                warnings: warnings,
+                preserveCompilerSource: preserveCompilerSource);
         }
 
         // Extension-agnostic content sniff fallback.

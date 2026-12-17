@@ -234,7 +234,28 @@ shader_type spatial;
 // ambient_light_disabled: the baked lightmap atlas already accounts for direct + indirect bounce lighting.
 ";
 
-    private const string AtlasShaderBody = @"
+    // Match LightmapShader's combine for normalized brush atlases. Both colour textures
+    // here have source_color and the atlas contains *linear* samples. Recover display
+    // values before the DarkPlaces multiply, including the 2x lightmap factor.
+    internal const string MapLightFunctions = Client.DisplayFramebuffer.ShaderFunctions + @"
+global uniform float world_gamma_space;
+global uniform float world_lightmap_scale;
+global uniform vec3 map_tint;
+
+vec3 map_light(inout vec3 base, vec3 irradiance, vec3 glow) {
+    float gain = 2.0 * world_lightmap_scale;
+    if (world_gamma_space > 0.5 || OUTPUT_IS_SRGB) {
+        vec3 raw = OUTPUT_IS_SRGB ? base : dp_display(base);
+        vec3 lit = raw * dp_display(irradiance) * gain + (OUTPUT_IS_SRGB ? glow : dp_display(glow));
+        base = (dp_framebuffer > 0.5 ? raw : base) * map_tint;
+        return OUTPUT_IS_SRGB ? lit * map_tint : dp_fb(lit * map_tint);
+    }
+    base *= map_tint;
+    return base * irradiance * gain + glow * map_tint;
+}
+";
+
+    private const string AtlasShaderBody = MapLightFunctions + @"
 uniform sampler2D albedo_tex : source_color, filter_linear_mipmap_anisotropic;
 uniform vec3 albedo_tint = vec3(1.0);
 uniform vec2 uv_scale = vec2(1.0, 1.0);
@@ -252,6 +273,7 @@ uniform sampler2D lightmap_tex : hint_default_black, filter_linear, repeat_disab
 uniform sampler2D deluxemap_tex : hint_default_black, filter_linear, repeat_disable;
 uniform bool has_deluxemap = false;
 // Per-atlas HDR decode ceiling; falls back to global editor_bake_range when <= 0.
+uniform bool map_lighting = false;
 uniform float atlas_encode_range = 0.0;
 
 global uniform float editor_bake_scale;
@@ -271,13 +293,13 @@ void fragment() {
     }
 
     vec3 base = t.rgb * albedo_tint;
-    ALBEDO = base;
     ROUGHNESS = 0.9;
     METALLIC = 0.0;
 
     vec3 stored = max(texture(lightmap_tex, UV2).rgb, vec3(0.0));
     float decode_range = atlas_encode_range > 0.0 ? atlas_encode_range : editor_bake_range;
-    vec3 baked = pow(stored * stored * decode_range, vec3(editor_bake_gamma)) * editor_bake_scale;
+    vec3 irradiance = stored * stored * decode_range;
+    vec3 baked = map_lighting ? irradiance : pow(irradiance, vec3(editor_bake_gamma)) * editor_bake_scale;
 
     if (has_deluxemap && normal_strength > 0.0 && editor_deluxe > 0.0) {
         vec3 nm = texture(normal_tex, UV * uv_scale).xyz * 2.0 - 1.0;
@@ -298,8 +320,13 @@ void fragment() {
         baked *= mix(1.0, k, editor_deluxe);
     }
 
-    EMISSION = base * (baked + vec3(editor_bake_ambient))
-        + texture(glow_tex, UV * uv_scale).rgb * glow_energy;
+    vec3 glow = texture(glow_tex, UV * uv_scale).rgb * glow_energy;
+    if (map_lighting) {
+        EMISSION = map_light(base, baked, glow);
+    } else {
+        EMISSION = base * (baked + vec3(editor_bake_ambient)) + glow;
+    }
+    ALBEDO = base;
 ";
 
     public const string LightmapAtlasCode =

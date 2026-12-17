@@ -29,6 +29,8 @@ public partial class DecorReview : Node3D
         GlowBlendMode = Godot.Environment.GlowBlendModeEnum.Screen,
     };
 
+    private bool _measure;
+
     public override async void _Ready()
     {
         try
@@ -40,6 +42,12 @@ public partial class DecorReview : Node3D
             var sun = new DirectionalLight3D { RotationDegrees = new Vector3(-55, -35, 0) };
             AddChild(sun);
             string[] args = OS.GetCmdlineUserArgs();
+            _measure = args.Contains("measure");
+            if (_measure)
+            {
+                Godot.Engine.MaxFps = 0;
+                RenderingServer.ViewportSetMeasureRenderTime(GetViewport().GetViewportRid(), true);
+            }
             if (args.Length == 0) throw new ArgumentException("Expected maps [themes] [spawn index] [panel|survey|platform]");
             string data = DataPaths.Resolve("res://data");
             using var files = new VirtualFileSystem();
@@ -76,6 +84,14 @@ public partial class DecorReview : Node3D
                 if (args.Length > 1 && args[1] != "labels")
                 {
                     var doc = BspToVmap.Import(bsp, map);
+                    string? lighting = args.FirstOrDefault(a => a.StartsWith("lighting="));
+                    if (lighting != null)
+                    {
+                        string mode = lighting["lighting=".Length..];
+                        if (!Formats.Lighting.MapLighting.TryParse(mode, out _))
+                            throw new ArgumentException(Formats.Lighting.MapLighting.Usage);
+                        doc.Worldspawn()!.Fields[Formats.Lighting.MapLighting.Key] = mode;
+                    }
                     var interpreted = MapInterpreter.Interpret(doc);
                     var fields = new DecorFieldSampler(doc, interpreted);
                     var views = args.Contains("survey") ? DecorReviewViews.Select(fields) : [];
@@ -92,7 +108,9 @@ public partial class DecorReview : Node3D
                     {
                         if (!catalog.TryGetById(id, out var pack)) throw new InvalidDataException(id);
                         DecorReviewSettings.Configure(doc, pack);
+                        var timer = System.Diagnostics.Stopwatch.StartNew();
                         var solved = DecorSolver.Solve(doc, interpreted, pack, fields: fields);
+                        if (_measure) GD.Print($"[Review] solveMs={timer.Elapsed.TotalMilliseconds:F2}");
                         GD.Print($"{map} {id} {solved.Pieces.Count} pieces, {solved.Fairness.SummaryBadge}");
                         renderer.ApplySolution(solved, doc, assets.Assets, _env, sun);
                         await Capture((cycle ? "cycle-" : "") + map + "-" + pack.Id);
@@ -168,6 +186,22 @@ public partial class DecorReview : Node3D
     private async Task Capture(string name)
     {
         for (int i = 0; i < 2; i++) await ToSignal(RenderingServer.Singleton, RenderingServer.SignalName.FramePostDraw);
+        if (_measure && !name.EndsWith("-original") && !name.EndsWith("-labels"))
+        {
+            // Discard camera cuts, lazy shader compilation and GPU timestamp latency.
+            var viewport = GetViewport().GetViewportRid();
+            for (int i = 0; i < 60; i++) await ToSignal(RenderingServer.Singleton, RenderingServer.SignalName.FramePostDraw);
+            var times = new double[120];
+            var timer = System.Diagnostics.Stopwatch.StartNew();
+            for (int i = 0; i < times.Length; i++)
+            {
+                await ToSignal(RenderingServer.Singleton, RenderingServer.SignalName.FramePostDraw);
+                times[i] = RenderingServer.ViewportGetMeasuredRenderTimeGpu(viewport);
+            }
+            double mean = timer.Elapsed.TotalMilliseconds / times.Length;
+            Array.Sort(times);
+            GD.Print(FormattableString.Invariant($"[Review] {name} frames={times.Length} gpuMedian={times[59]:F3} gpuP95={times[113]:F3} intervalMean={mean:F3}"));
+        }
         using Image frame = GetViewport().GetTexture().GetImage();
         string path = ProjectSettings.GlobalizePath($"res://screenshots/{name}.png");
         if (frame.SavePng(path) != Error.Ok) throw new IOException(path);

@@ -2091,7 +2091,7 @@ public partial class LegacyGame : Node
     private void UpdateCursor(LegacyClientSession session)
     {
         if (Headless) return;
-        MouseCapture.SetWantCapture(GameHasKeyFocus && !session.State.WantsMouseMove);
+        MouseCapture.SetWantCapture(GameHasKeyFocus && !session.State.WantsMouseMove && !CampathPanelPointing);
     }
 
     /// <summary>

@@ -7,9 +7,13 @@
 //     clock map, and entity ids are the recording's entity numbers (no remap). The legacy sampler holds one instant
 //     (a DarkPlaces playback is not time-addressable), so chase smoothing and blends that look back see "now", and
 //     "action" shots use the interactive action camera stepped at the playhead (LiveActionShots). A .dem capture
-//     (LegacyGame.Capture.cs) drives the same director frame by frame from a seek, so it repeats.
+//     (LegacyGame.Capture.cs) drives the same director frame by frame from a seek, with the action cameras reset
+//     there (LegacyCameraOverride.BeginCapture), so it repeats (CampathEditorUxTests.Live_Action_Shots_Repeat_*).
 //   * The commands are queued like the other playback controls (QueueDemoControl) and are refused from the
 //     recording's own text: a crafted .dem must not be able to stuff `campath_save` or `campath_play`.
+//   * [T75 follow-up] campath_edit opens a compact panel (game/hud/CampathPickerPanel.cs): the player picker, the
+//     look-at toggles and the Save As / Load dialogs of the native editor, minus what needs the native replay bar (the
+//     keyframe strip, the editor key layer). Its buttons type campath lines into the session's console.
 using System;
 using System.Collections.Generic;
 using Godot;
@@ -64,6 +68,72 @@ public sealed partial class LegacyGame
             && string.Equals(DesiredDirector(), ScriptedDirector.DirectorName, StringComparison.OrdinalIgnoreCase))
             cvars.Set(CameraDirectorCvar, _campathRestoreDirector ?? "");
         _campathRestoreDirector = null;
+        // The panel belongs to the demo.
+        if (_campathPanel is { } panel)
+        {
+            panel.QueueFree();
+            _campathPanel = null;
+        }
+    }
+
+    // =====================================================================================
+    //  [T75 follow-up] The panel: player picker, look-at toggles, Save As / Load
+    // =====================================================================================
+
+    private VortexArena.Game.Hud.CampathPickerPanel? _campathPanel;
+    private bool _campathPanelPointing = true;
+
+    private const string CampathPanelHelp =
+        "campath_edit [1|0|toggle|cursor] — open/close the camera-path panel over the demo: player picker, look-at, Save As / Load (cursor: swap between flying the camera and pointing at the panel)";
+
+    /// <summary>[T75] The panel is open and has the cursor: the mouse is free for it, and moves no camera.</summary>
+    private bool CampathPanelPointing => _campathPanel is { Visible: true } && _campathPanelPointing;
+
+    /// <summary>[T75] campath_edit over a .dem: the compact panel (CampathPickerPanel), not the native editor (that one
+    /// hangs off the native replay bar). Never in a capture render (CapturePlayheadGuard refuses it before this).</summary>
+    private string CampathPanelCommand(string[] argv)
+    {
+        string arg = argv.Length > 1 ? argv[1].Trim().ToLowerInvariant() : "toggle";
+        bool open = _campathPanel is { Visible: true };
+        if (arg == "cursor")
+        {
+            if (!open) return "campath_edit: the panel is not open";
+            _campathPanelPointing = !_campathPanelPointing;
+            return _campathPanelPointing ? "campath: pointing at the panel" : "campath: flying the camera (campath_edit cursor to point again)";
+        }
+        bool want = arg switch { "1" or "on" => true, "0" or "off" => false, _ => !open };
+        if (!want)
+        {
+            if (!open) return "campath: the panel is not open";
+            _campathPanel!.CloseAll();
+            return "campath: panel closed" + (_campath.Dirty ? " (the script has unsaved changes: campath_save)" : "");
+        }
+        if (_demoTimeline is null || _demoCamera is null)
+            return "campath_edit: not playing a demo";
+        if (_campathPanel is null)
+        {
+            if (GetNodeOrNull<CanvasLayer>("LegacyHud") is not { } hud)
+                return "campath_edit: no HUD layer";
+            _campathHost ??= new LegacyCampathHost(this);
+            LegacyCampathHost host = _campathHost;
+            _campathPanel = new VortexArena.Game.Hud.CampathPickerPanel
+            {
+                Name = "CampathPanel",
+                Session = _campath,
+                // Through the session's console, as a bind runs: it prints, and the recording cannot forge it.
+                RunCommand = line => _session?.Console.AddText(line + "\n"),
+                ScreenTime = () => host.ScreenTime,
+                Players = host.ListPlayers,
+                PlayingDemo = () => host.PlayingDemo,
+                ScriptsDirectory = host.ScriptsDirectory,
+                DescribeSubject = host.DescribeSubject,
+            };
+            hud.AddChild(_campathPanel);
+        }
+        _campathPanel.Visible = true;
+        _campathPanel.Invalidate();
+        _campathPanelPointing = true;
+        return "campath: panel open — campath_edit cursor swaps pointing and flying; campath_edit 0 closes it";
     }
 
     /// <summary>[T75] Whether <paramref name="argv"/> is a campath command, run if so (end of the node's frame).</summary>

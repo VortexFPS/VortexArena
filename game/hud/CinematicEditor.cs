@@ -22,7 +22,7 @@ namespace VortexArena.Game.Hud;
 /// the editor frees the cursor; <c>campath_edit cursor</c> (editor key C by default) swaps between pointing and flying,
 /// and the editor's keys work in both.</para>
 /// </summary>
-public partial class CinematicEditor : Control
+public partial class CinematicEditor : Control, ICampathPanel
 {
     public CampathSession Session { get; init; } = null!;
     public ReplayControlBar Bar { get; init; } = null!;
@@ -146,59 +146,19 @@ public partial class CinematicEditor : Control
     }
 
     /// <summary>[T75] The shot the picker's shot targets act on (pinned, the selected key's, or at the playhead).</summary>
-    private int TargetShot() => CampathPicker.TargetShot(Session.Script, Session.SelectedShot, Session.SelectedKey, ScreenTime());
+    private int TargetShot() => _popup.TargetShot();
 
-    private void OpenPicker(CampathPickTarget target)
-    {
-        int shot = target is CampathPickTarget.ShotSubject or CampathPickTarget.ShotLookAt ? TargetShot() : -1;
-        CinematicScript? s = Session.Script;
-        int current = 0;
-        switch (target)
-        {
-            case CampathPickTarget.ShotSubject:
-                if (s is null || shot < 0 || !CampathPicker.TakesSubject(s.Shots[shot]))
-                {
-                    Hint("select a follow, action or director shot first (click it in the list)");
-                    return;
-                }
-                current = s.Shots[shot].SubjectId;
-                break;
-            case CampathPickTarget.ShotLookAt:
-                if (s is null || shot < 0 || !CampathPicker.HasKeys(s.Shots[shot]))
-                {
-                    Hint("select a cinematic or static shot first");
-                    return;
-                }
-                current = Math.Max(0, CampathPicker.ShotLookAt(s.Shots[shot]));
-                break;
-            case CampathPickTarget.KeyLookAt:
-                current = CampathPicker.SelectedKeyLookAt(s, Session.SelectedKey);
-                break;
-        }
-        _popup.OpenPicker(target, shot, current);
-    }
+    private void OpenPicker(CampathPickTarget target) => _popup.Pick(target);
 
     /// <summary>[T75] A one-line note in the panel (in place of the undo line until the next redraw).</summary>
-    private void Hint(string text)
+    public void Hint(string text)
     {
         _history.Text = text;
         _history.Modulate = new Color(1f, 0.8f, 0.5f);
     }
 
     /// <summary>[T75] The look-at toggles: set → clear it; unset → pick who.</summary>
-    private void ToggleLookAt(CampathPickTarget target)
-    {
-        if (target == CampathPickTarget.KeyLookAt && CampathPicker.SelectedKeyLookAt(Session.Script, Session.SelectedKey) == 0
-            && (Session.SelectedKey.Shot < 0 || Session.Script is null))
-        {
-            Hint("select a keyframe first (click it on the timeline)");
-            return;
-        }
-        if (CampathPicker.ToggleLookAt(Session.Script, target, Session.SelectedKey, TargetShot()) is { } clear)
-            RunCommand(clear);
-        else
-            OpenPicker(target);
-    }
+    private void ToggleLookAt(CampathPickTarget target) => _popup.ToggleLookAt(target);
 
     private static HBoxContainer Row(params Control[] items)
     {

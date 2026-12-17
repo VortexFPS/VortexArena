@@ -6,6 +6,24 @@ using VortexArena.Net.Cinematic;
 namespace VortexArena.Game.Hud;
 
 /// <summary>
+/// [T75 follow-up] What the camera-path popups need from the panel that opens them: the native replay's full editor
+/// (<see cref="CinematicEditor"/>) or the legacy <c>.dem</c> playback's compact one (<see cref="CampathPickerPanel"/>).
+/// </summary>
+public interface ICampathPanel
+{
+    CampathSession Session { get; }
+    /// <summary>Runs one campath console line (it undoes, prints and binds like one typed).</summary>
+    Action<string> RunCommand { get; }
+    /// <summary>The playhead the shot targets are taken at.</summary>
+    Func<double> ScreenTime { get; }
+    Func<IReadOnlyList<CampathPlayer>> Players { get; }
+    Func<CinematicDemoBinding> PlayingDemo { get; }
+    string ScriptsDirectory { get; }
+    /// <summary>A one-line note in the panel (why a button did nothing).</summary>
+    void Hint(string text);
+}
+
+/// <summary>
 /// [T75 follow-up] The camera-path editor's popups (owner decision 2026-12-17 "Camera-path editor UX"): the player
 /// picker (Follow / Action shots, a shot's subject, key and shot look-at) and the Save As / Load dialogs. Wiring only,
 /// like the panel: what a row says, what a pick or a save runs and when to ask first come from
@@ -14,7 +32,7 @@ namespace VortexArena.Game.Hud;
 /// </summary>
 public partial class CinematicEditorPopup : PanelContainer
 {
-    public CinematicEditor Editor { get; init; } = null!;
+    public ICampathPanel Editor { get; init; } = null!;
 
     private VBoxContainer _body = null!;
     private Label _title = null!;
@@ -80,6 +98,58 @@ public partial class CinematicEditorPopup : PanelContainer
     // =====================================================================================
     //  Player picker
     // =====================================================================================
+
+    /// <summary>[T75] The shot the picker's shot targets act on (pinned, the selected key's, or at the playhead).</summary>
+    public int TargetShot()
+        => CampathPicker.TargetShot(Editor.Session.Script, Editor.Session.SelectedShot, Editor.Session.SelectedKey, Editor.ScreenTime());
+
+    /// <summary>[T75] A picker button: check there is something to pick for, then open the picker on it.</summary>
+    public void Pick(CampathPickTarget target)
+    {
+        CampathSession session = Editor.Session;
+        int shot = target is CampathPickTarget.ShotSubject or CampathPickTarget.ShotLookAt ? TargetShot() : -1;
+        CinematicScript? s = session.Script;
+        int current = 0;
+        switch (target)
+        {
+            case CampathPickTarget.ShotSubject:
+                if (s is null || shot < 0 || !CampathPicker.TakesSubject(s.Shots[shot]))
+                {
+                    Editor.Hint("select a follow, action or director shot first");
+                    return;
+                }
+                current = s.Shots[shot].SubjectId;
+                break;
+            case CampathPickTarget.ShotLookAt:
+                if (s is null || shot < 0 || !CampathPicker.HasKeys(s.Shots[shot]))
+                {
+                    Editor.Hint("select a cinematic or static shot first");
+                    return;
+                }
+                current = Math.Max(0, CampathPicker.ShotLookAt(s.Shots[shot]));
+                break;
+            case CampathPickTarget.KeyLookAt:
+                current = CampathPicker.SelectedKeyLookAt(s, session.SelectedKey);
+                break;
+        }
+        OpenPicker(target, shot, current);
+    }
+
+    /// <summary>[T75] The look-at toggles: set → clear it; unset → pick who.</summary>
+    public void ToggleLookAt(CampathPickTarget target)
+    {
+        CampathSession session = Editor.Session;
+        if (target == CampathPickTarget.KeyLookAt && CampathPicker.SelectedKeyLookAt(session.Script, session.SelectedKey) == 0
+            && (session.SelectedKey.Shot < 0 || session.Script is null))
+        {
+            Editor.Hint("select a keyframe first (campath_select)");
+            return;
+        }
+        if (CampathPicker.ToggleLookAt(session.Script, target, session.SelectedKey, TargetShot()) is { } clear)
+            Editor.RunCommand(clear);
+        else
+            Pick(target);
+    }
 
     /// <summary>Open the picker for <paramref name="target"/> on shot <paramref name="shot"/> (−1 for the targets
     /// that need none). <paramref name="current"/> is the player set now (marked).</summary>

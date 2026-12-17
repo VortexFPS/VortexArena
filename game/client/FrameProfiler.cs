@@ -165,6 +165,10 @@ public partial class FrameProfiler : CanvasLayer
           // [T75 part 2] The camera-path editor overlay (CinematicEditor): its panel refresh and the in-world path
           // gizmo rebuild, both only when the script changed. Ticks only while the editor is open in a replay.
           "campath.editor",
+          // [T75 follow-up] The camera-path panel over a legacy .dem playback (CampathPickerPanel): the player picker,
+          // Save As / Load. Redraws only when the script, the selection or the shot at the playhead changed; ticks
+          // only while the panel is open.
+          "campath.panel",
           // [T80 F2] The relay process's uplink listener (RelayService): polls the match server's link, files the
           // received frames into the relay's buffer and recording, acks. Its own node for the whole run of a relay
           // and absent everywhere else. (The match server's side, "relay.uplink", and the relay host's viewer drive,

@@ -161,6 +161,9 @@ public static class NetProtocol
     /// v33: entity scale uses its own delta bit alongside countdown indicators.
     /// v34: owner warp rotation with each position ack, input aim in the original room frame.
     /// v35: reliable map warpzone geometry and link changes.
+    /// (not bumped for [T80] join access: its handshake tails are optional on read and HandshakeRedirect is backed
+    /// by a plain HandshakeReject, so old and new builds still understand each other; a bump would only have
+    /// changed BuildParity and orphaned every recorded demo — see VortexArena.Net.HandshakeWire.)
     public const uint ProtocolVersion = 35;
 
     /// <summary>Ordered, reliable ENet channel — handshake, spawns/removes, notifications, scores.</summary>
@@ -237,6 +240,10 @@ public enum NetControl : byte
     HandshakeChallenge = 4,
     /// <summary>Client → server: the signature over the challenge (proves ownership of the public key). SessionAuth.</summary>
     HandshakeAuth = 5,
+    /// <summary>Server → client: not admitted here, connect to this address instead (the match's relay) [T80]. Carries
+    /// <c>string address, string reason</c> (<see cref="VortexArena.Net.HandshakeWire.WriteRedirect"/>). The client
+    /// follows it by itself, guarded against loops by <see cref="VortexArena.Net.RedirectTrail"/>.</summary>
+    HandshakeRedirect = 6,
 
     // ---- gameplay frames ----
     /// <summary>Client → server (unreliable): a redundant tail of recent <see cref="InputCommand"/>s.</summary>

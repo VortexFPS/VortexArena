@@ -45,7 +45,7 @@ namespace VortexArena.Game.Net;
 /// (<see cref="BeginLagComp"/>/<see cref="EndLagComp"/>). Delta-compression of the snapshot is also in place
 /// (<see cref="ServerSnapshotHistory"/>).
 /// </summary>
-public sealed class ServerNet : IDisposable
+public sealed partial class ServerNet : IDisposable
 {
     private readonly NetTransport.Server _transport;
     private readonly GameWorld _world;
@@ -365,6 +365,19 @@ public sealed class ServerNet : IDisposable
         public string PendingName = "";    // the requested name, applied on successful auth
         public string IdentityFingerprint = "";
 
+        /// <summary>[T80] What the client asked for in its handshake, and the join-password proof it sent with its
+        /// auth (empty = none). Judged by <see cref="EnforceJoinAccess"/> once the identity signature verifies.</summary>
+        public JoinIntent Intent;
+        public byte[] PasswordProof = System.Array.Empty<byte>();
+
+        /// <summary>[T80] Admitted as a spectator for the whole connection; counted against sv_maxspectators and
+        /// never against the maxplayers seats.</summary>
+        public bool SpectatorOnly;
+
+        /// <summary>[T80] Admitted on a server that takes no spectators: put into the match at once, may not
+        /// `spectate` (ClientManager.ClientInfo.MustPlay).</summary>
+        public bool MustPlay;
+
         /// <summary>True for the host's own in-process client (see <see cref="SetLocalClient"/>).</summary>
         public bool IsLocalHost;
 
@@ -463,8 +476,15 @@ public sealed class ServerNet : IDisposable
     /// <summary>Convenience: start a server on <paramref name="port"/> and drive <paramref name="world"/>.</summary>
     public static ServerNet? Start(GameWorld world, int port, int maxClients = 32, string serverName = "VortexArena Server")
     {
-        NetTransport.Server? t = NetTransport.Server.Start(port, maxClients);
-        return t is null ? null : new ServerNet(t, world, serverName) { _maxClients = maxClients };
+        // [T80] Watch-only spectators get connections of their own beyond the maxplayers seats
+        // (ServerNet.Access.cs), so the transport opens seats + that reserve; the seat budget stays maxClients.
+        int spectatorReserve = SpectatorReserveFor(world, maxClients);
+        NetTransport.Server? t = NetTransport.Server.Start(port, maxClients + spectatorReserve);
+        return t is null ? null : new ServerNet(t, world, serverName)
+        {
+            _maxClients = maxClients,
+            _spectatorReserve = spectatorReserve,
+        };
     }
 
     // =====================================================================================
@@ -1162,9 +1182,8 @@ public sealed class ServerNet : IDisposable
             NetProtocol: unchecked((int)NetProtocol.BuildParity()),
             Mutators: ActiveMutatorNames(),
             SvPublic: (int)cv.GetFloat("sv_public"),
-            // No join-password cvar exists in this port yet; the identity handshake (SessionAuth) is the
-            // access story. Reported honestly as false rather than guessed from an unrelated cvar.
-            PasswordProtected: false,
+            // [T80] sv_password: the browser shows a lock and the player knows to set `password` first.
+            PasswordProtected: cv.GetString("sv_password").Length > 0,
             AvailableForControl: offerControl,
             ControlKeyFingerprint: offerControl ? fingerprint : null,
             ReportCatalog: reportCatalog,
@@ -2461,6 +2480,7 @@ public sealed class ServerNet : IDisposable
     /// <summary>Once per host step: close the links of peers whose reason has had time to arrive. Only peers waiting for rejection are queued.</summary>
     private void PumpPendingDrops()
     {
+        PumpDelayedRejects(); // [T80] wrong-password answers held back (ServerNet.Access.cs)
         if (_pendingDrops.Count == 0) return;
         double now = WallSeconds;
         for (int i = _pendingDrops.Count - 1; i >= 0; i--)
@@ -2485,6 +2505,7 @@ public sealed class ServerNet : IDisposable
         uint clientParity = r.ReadULong();
         st.PendingName = r.ReadString();
         var publicKey = r.ReadBytes(r.ReadUShort()).ToArray(); // the client's identity public key (SPKI)
+        st.Intent = HandshakeWire.ReadIntent(ref r);           // [T80] tail: play or spectate (absent = play)
         uint serverParity = NetProtocol.BuildParity();
 
         if (clientParity != serverParity)
@@ -2503,6 +2524,7 @@ public sealed class ServerNet : IDisposable
         _scratchWriter.WriteByte((byte)NetControl.HandshakeChallenge);
         _scratchWriter.WriteUShort(st.AuthChallenge.Length);
         _scratchWriter.WriteBytes(st.AuthChallenge);
+        HandshakeWire.WriteChallengeFlags(_scratchWriter, JoinChallengeFlags()); // [T80] tail: password wanted?
         SendPacket(peerId, _scratchWriter.WrittenSpan, reliable: true);
     }
 
@@ -2512,6 +2534,8 @@ public sealed class ServerNet : IDisposable
             return;
 
         var signature = r.ReadBytes(r.ReadUShort()).ToArray();
+        if (!r.BadRead)
+            st.PasswordProof = HandshakeWire.ReadPasswordProof(ref r); // [T80] tail: join-password proof
         if (r.BadRead || !ServerChallenge.Verify(st.PendingPublicKey, st.AuthChallenge, signature))
         {
             Reject(peerId, "identity verification failed");
@@ -2519,20 +2543,12 @@ public sealed class ServerNet : IDisposable
             return;
         }
         st.IdentityFingerprint = PlayerIdentity.ComputeFingerprint(st.PendingPublicKey);
-        st.AuthChallenge = null;
         st.IsLocalHost = _localClientFingerprint is { Length: > 0 } local && local == st.IdentityFingerprint;
-
-        // DP SV_ConnectClient's full-server check. `maxplayers` counts humans AND bots in ONE budget (host_cmd.c
-        // :3070 "how many players (or bots) may be connected"), but bots are not ENet peers — so the transport's
-        // peer cap alone would let maxplayers humans in ON TOP OF a full bot roster, and a "16 slot" server would
-        // quietly hold 31. The roster is the authority, so the gate belongs here.
-        if (_world.Clients.PlayerCount >= _maxClients)
-        {
-            Reject(peerId, "server is full");
-            GD.Print($"[ServerNet] peer {peerId} REJECTED: server full " +
-                     $"({_world.Clients.PlayerCount}/{_maxClients}: {_world.Clients.HumanCount} human, {_world.Clients.BotCount} bot).");
+        // [T80] password / allowlist / spectator pool / relay redirect, then DP SV_ConnectClient's full-server
+        // check against the maxplayers seats (watch-only spectators excluded). JoinGate owns the order.
+        if (!AdmitThroughJoinGate(peerId, st))
             return;
-        }
+        st.AuthChallenge = null;
 
         // admit: create the player on the world's client roster (spawns it via PutClientInServer).
         ClientManager.ClientInfo info = _world.Clients.ClientConnect(isBot: false,
@@ -2550,6 +2566,11 @@ public sealed class ServerNet : IDisposable
         st.Player = info.Player;
         st.NetId = NetIdFor(info.Player);
         st.Accepted = true;
+        if ((st.SpectatorOnly || st.MustPlay) && _world.Clients.InfoOf(info.Player) is { } accessInfo)
+        {
+            accessInfo.SpectatorOnly = st.SpectatorOnly; // [T80] watch-only: JoinAllowed refuses this client
+            accessInfo.MustPlay = st.MustPlay;           // [T80] no-spectator server: autojoin, no `spectate`
+        }
         if (_world.Services.Cvars.GetString("sv_join_notices").Length > 0)
             st.JoinNoticeAt = _world.Time + 1f;
         _byPlayer[info.Player] = st;

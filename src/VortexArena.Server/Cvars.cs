@@ -474,6 +474,32 @@ public static class Cvars
         // wrong one costs a download attempt and nothing else.
         new("sv_master_catalog_url", "", "base URL where this server's .pk3 packages can be downloaded ('' = none)"),
 
+        // ---- [T80] join access: the private duel server (planning/specs/demo-replay-and-spectator.md §18) ----
+        // DarkPlaces and Xonotic have no join password (only rcon_password), so there is no compatible name to
+        // reuse; sv_password on the server and `password` on the client follow the Quake/QW spelling players
+        // already know. Private: never shown by cvarlist/apropos values or copied into a QC VM. The password
+        // itself never crosses the wire (JoinPassword: an HMAC over the session challenge).
+        new("sv_password", "", CvarFlags.Private, "password players need to join this server ('' = none); spectators need it too unless sv_relay_address sends them to a relay"),
+        // Ids are SessionAuth fingerprints (64 lowercase hex chars; a refused player is told theirs). Space,
+        // comma or semicolon separated. The file is relative to the user data dir, one id per line, # comments.
+        new("sv_allowlist", "", "player ids allowed to PLAY here ('' = anyone with the password); spectators are not affected"),
+        new("sv_allowlist_file", "", "file (in the user data dir) listing more player ids for sv_allowlist, one per line"),
+        // Watch-only clients get their own pool beside the maxplayers seats, sized at server start
+        // (JoinAccessPolicy.SpectatorPeerReserve). 0 also forces every admitted client to play (JoinDecision.MustPlay).
+        new("sv_maxspectators", "-1", "watch-only clients allowed, outside the player seats; sized at server start, raising it later is clamped to that (-1 = a quarter of maxplayers, at least 2, 0 = no spectators at all: everyone admitted must play)"),
+        // A redirect, not a proxy: the match server refuses the spectator with this address and the client
+        // reconnects there by itself (ClientNet.RedirectAddress, RedirectTrail's loop guard).
+        new("sv_relay_address", "", "host:port of this match's relay; spectators (and anyone arriving to a full match) are sent there, and nobody may spectate here ('' = no relay)"),
+        // ---- [T80] relay uplink settings (protocol groundwork: VortexArena.Net.Relay; streaming is F2) ----
+        new("sv_relay_key", "", CvarFlags.Private, "shared secret this server proves to its relay (at least 16 characters; same value on the relay)"),
+        new("sv_relay_delay", "0", "seconds the relay holds the match back from its viewers (0 = live; never below sv_relay_delay_min)"),
+        new("sv_relay_delay_min", "0", "the smallest relay delay this match allows, whatever sv_relay_delay says"),
+        new("sv_relay_chat", "0", "1 = chat from relay spectators reaches the players; 0 = it stays on the relay"),
+        // Client side: the password a client answers a passworded server with (`password` in DP/QW), and
+        // whether it connects only to watch (JoinIntent.Spectate). Not saved, like DP's password.
+        new("password", "", CvarFlags.Private, "password sent to a server that asks for one (sv_password)"),
+        new("cl_connect_spectate", "0", "1 = connect to servers as a spectator only (a relay-enabled server redirects you to its relay)"),
+
         // ---- voting (server/command/vote.qc) ----
         new("sv_vote_call", "1", "allow players to call votes"),
         new("sv_vote_change", "0", "allow changing a vote after casting"),

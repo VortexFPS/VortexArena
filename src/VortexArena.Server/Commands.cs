@@ -1746,7 +1746,13 @@ public sealed partial class Commands
         // and the editor's "EDIT is where you live" gate — while the auto-join path honored all of them.
         // An already-live (dead) player is a respawn, not a join, and QC lets that through unchecked.
         if (p.IsObserver && !_world.Clients.JoinAllowed(p, _world.Time))
+        {
+            // [T80] A watch-only connection is the one refusal with nothing to wait for, so it is the one that
+            // says why (the gametype gates stay silent, as in QC).
+            if (_world.Clients.InfoOf(p)?.SpectatorOnly == true)
+                ctx.Print(ClientManager.SpectatorOnlyJoinRefusal);
             return true;
+        }
         if (!p.IsObserver && _world.Clients.ClanArenaRoundInProgress)
             return true;
         // QC Join_Try (client.qc:2274): a non-INGAME client in g_playban_list cannot (re)join — the play-ban's
@@ -1865,6 +1871,16 @@ public sealed partial class Commands
     private bool CmdSpectate(CommandContext ctx)
     {
         if (ctx.Caller is null) { ctx.Print("spectate is a client command"); return true; }
+        // [T80] Admitted to a server that takes no spectators (sv_maxspectators 0 / a relay): staying in the match
+        // was the condition of getting in. Point at the relay, where watching is allowed, when there is one.
+        if (_world.Clients.InfoOf(ctx.Caller)?.MustPlay == true)
+        {
+            string relay = Cvars.String("sv_relay_address").Trim();
+            ctx.Print(relay.Length > 0
+                ? $"{ClientManager.MustPlaySpectateRefusal} Watch through its relay: connect {relay}"
+                : ClientManager.MustPlaySpectateRefusal);
+            return true;
+        }
         if (!Cvars.Bool("sv_spectate")) { ctx.Print("Spectating is not allowed."); return true; }
         Player p = ctx.Caller;
         if (_world.GameType is ClanArena && ctx.ArgCount >= 2)

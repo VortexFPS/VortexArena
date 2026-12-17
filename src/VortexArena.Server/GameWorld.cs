@@ -1803,6 +1803,8 @@ public sealed class GameWorld
         IReadOnlyList<ClientManager.ClientInfo> roster = Clients.Clients;
         for (int i = 0; i < roster.Count; i++)
         {
+            if (!roster[i].TakesSeat)
+                continue; // [T80] watch-only spectators connect through their own reserve, not a seat
             totalClients++; // QC counts every client, bots included
             if (!roster[i].Player.IsObserver) // QC IS_PLAYER(it) || INGAME(it)
                 currentlyPlaying++;
@@ -2564,7 +2566,11 @@ public sealed class GameWorld
                 if (svSpectateOff)
                 {
                     ClientManager.ClientInfo? info = Clients.InfoOf(p);
-                    if (info is not null)
+                    // [T80] A must-play client (admitted to a server that takes no spectators) can still end up
+                    // an observer through a game path: sv_maxidle_playertospectator, an LMS elimination, a forced
+                    // spec. The join gate decided its admission once, at connect; this spectator-policy kick must
+                    // not undo it by disconnecting a player the server let in to play. It can rejoin with +jump.
+                    if (info is not null && !info.MustPlay)
                     {
                         float spectatorTime = info.JoinTime; // QC spectatortime = jointime on PutObserverInServer
                         float cutoff = spectatorTime + blockTime;

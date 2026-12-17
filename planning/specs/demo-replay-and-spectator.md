@@ -11,7 +11,9 @@ record/playback), `qcsrc/server/demo` glue, `qcsrc/client/main.qc` + `view.qc` (
 > both client and server; menu = playback + video export). **Bookmarks** (press a key mid-match, review and clip
 > that moment later) are designed in **§17**, added 2026-08-01, sequenced onto the §15 roadmap rather than as a
 > new track. **Video capture** (the fixed-FPS "perfect" render-to-file) is a companion spec:
-> [`video-capture.md`](video-capture.md).
+> [`video-capture.md`](video-capture.md). **Relay servers** (a private match server pushes its feed to a
+> separate relay that spectators join) are designed in **§18**, added 2026-12-16 [T80]; the private-server half
+> (join password, allowlist, spectator slots, redirect) and the uplink handshake codecs are implemented.
 
 ---
 
@@ -780,3 +782,323 @@ Bookmarks deliberately do **not** open a new track; each half attaches to work �
   than raising the interval. `sv_demo_bookmark 0` is the blunt opt-out.
 - **Sidecar drift.** A `.xgb` beside a renamed or moved `.xgd` is orphaned. Key the sidecar by demo filename and
   treat a mismatch as "no sidecar" (the trailer marks still show), never as an error.
+
+---
+
+## 18. Relay servers (T80) (added 2026-12-16)
+
+**Goal (owner request 1).** A duel's two players get a private match server. Everyone else watches through a
+separate **relay**: a headless process the match server pushes its feed to, which spectators connect to with the
+ordinary client. The match server then carries two players, not two players and a crowd, and a spectator on it
+cannot ghost (see where a player is and tell the other) when the relay runs a delay.
+
+**Decisions (owner, 2026-12-16).**
+
+| Topic | Decision |
+|---|---|
+| Topology | The game server **pushes** to a separate headless relay process (`--relay`). The relay never connects to the match server as a client. |
+| Delay | **Programmable, zero allowed.** The server sets a floor (`sv_relay_delay_min`) the relay cannot go under. |
+| Viewers | A **shared live timeline**, plus **per-viewer DVR** rewind. The **relay records `.xgd`**. |
+| Chat | Spectator chat **may** reach the players; configurable (`sv_relay_chat`). |
+
+**Status.** Part **F1** is implemented: join access control and the spectator redirect (§18.2), and the uplink
+protocol's versioning, messages, mutual-auth handshake, delay rule and chat flag as Godot-free codecs
+(`src/VortexArena.Net/Relay/`, §18.3). Part **F2** (the uplink transport, the streaming frame codec, the
+relay's ring buffer and fan-out, DVR, recording, chat forwarding, `--relay`) is designed here and not built. F2
+depends on T76 and T78 (§18.10).
+
+### 18.1 Topology
+
+```
+            players (2)                                   spectators (N)
+               │  native protocol                             │  native protocol, unchanged client
+               ▼                                              ▼
+   ┌───────────────────────┐   uplink (push, ENet)   ┌───────────────────────┐
+   │  match server          │ ─────────────────────► │  relay (--relay)       │──► <demo>.xgd (recording)
+   │  sv_password/allowlist │  Hello/Challenge/Auth/ │  ring buffer + delay   │
+   │  sv_relay_address  ────┼─ redirect spectators ─►│  fan-out, per-viewer   │
+   │  sv_relay_key/_delay   │  Accept, StreamConfig, │  DVR timelines         │
+   │                        │  Frame/Event (F2),     │                        │
+   │                        │  chat both ways        │                        │
+   └───────────────────────┘                         └───────────────────────┘
+```
+
+- **Push, not pull.** The match server dials out to the relay. That works when the match server is behind NAT,
+  lets the operator opt in per match, and means the relay needs no credentials for the match server at all:
+  the match server proves `sv_relay_key` to the relay, and the relay proves it back (§18.3).
+- **One match per relay in v1.** A relay accepts one uplink at a time (`RelayRejectCode.Busy` otherwise). A
+  relay that carries several matches, or relays that chain, can come later; nothing in the handshake prevents
+  it (`RelayAccept.StreamId` is already there).
+- **The relay is a replay host.** It reuses the §2 shape: a `GameWorld` in `ReplayMode` (match logic off,
+  observer movement on) whose entities come from an `IReplayEntitySource`, here a live ring buffer instead of a
+  file. Spectators are the same free-flying observers a replay has, and the client stack does not change.
+- **Same build on both ends.** The stream carries game-protocol payloads (entity frames, raw event packets),
+  so the relay refuses a match server whose `NetProtocol.BuildParity()` differs
+  (`RelayRejectCode.BuildMismatch`). The relay's own uplink version (`RelayProtocol.Version`) is separate, so the
+  handshake can evolve without a client protocol bump.
+
+### 18.2 The private match server (implemented)
+
+Join access is decided once SessionAuth has verified the client's identity signature, before the full-server
+check (`ServerNet.HandleAuth` → `ServerNet.Access.cs` → `JoinGate.Judge` → `JoinAccess.Evaluate`). `JoinGate`
+owns the order (local-host bypass, password throttle, access rules, then the seat check for everyone but
+watch-only spectators); it and `JoinAccess` are pure and unit-tested in `JoinGateTests` and `JoinAccessTests`.
+`JoinPolicyCache` rebuilds the policy only when a cvar changes and re-stats `sv_allowlist_file` at most every
+2 s, so a reconnect loop costs no disk I/O or log lines on the sim thread.
+
+| Cvar | Default | Meaning |
+|---|---|---|
+| `sv_password` | `""` | Password players need. Private cvar. DarkPlaces and Xonotic have no join password (only `rcon_password`), so this takes the Quake/QW spelling. |
+| `sv_allowlist` | `""` | Player ids (64-char SessionAuth fingerprints) allowed to **play**. Space, comma or semicolon separated. |
+| `sv_allowlist_file` | `""` | A file in the user data dir with more ids, one per line, `#` comments. Re-read when it changes (checked every 2 s). |
+| `sv_maxspectators` | `-1` | Watch-only clients allowed at once, in a pool separate from the `maxplayers` seats: `-1` = automatic (a quarter of `maxplayers`, at least 2, at most `maxplayers`), `N` = N, `0` = no spectators at all (see "Players must play" below). Read at start to size the transport. |
+| `sv_relay_address` | `""` | `host:port` of the relay. Spectators are redirected there. Also implies "no spectators here". |
+| `password` (client) | `""` | What a client answers with. `--password <text>` sets it for one run. Private, not saved. |
+| `cl_connect_spectate` (client) | `0` | Connect as a spectator. `--spectate` sets it for one run. |
+
+**The handshake tails** (`HandshakeWire`; protocol version deliberately NOT bumped): `HandshakeRequest` gains
+`u8 intent` (Play/Spectate; absent = Play), `HandshakeChallenge` gains `u8 flags` (bit 0 = password required),
+`HandshakeAuth` gains a `u16`-prefixed password proof, and the new `HandshakeRedirect = 6` carries `string
+address, string reason`. Every tail is optional on read and older readers never look past the fields they know,
+so old and new builds still interoperate. The redirect is followed by a plain `HandshakeReject` naming the relay,
+which a current client never reaches (it acts on the redirect first) and an older client shows instead of
+hanging. A version bump would have changed `BuildParity` and made playdemo refuse every demo recorded before it.
+
+**The password never crosses the wire.** The proof is `HMAC-SHA256(password, "vortex-join-v1" ‖ challenge ‖
+publicKey)`. Binding the single-use challenge stops replay, and binding the key stops it being lifted onto
+another identity. The server only asks for a proof when it has a password, so a client does not give every
+server it visits a proof of its saved password to guess at offline. A weak password can still be guessed
+offline from one captured handshake, so the docs ask for a long one. Wrong passwords slow down the RATE of
+password checks, never lock anyone out (`JoinFailureThrottle`). The key is the network: an IPv4 address, or an
+IPv6 /64 (one host can hop addresses inside its /64). Three wrong passwords are free; each further one makes the
+key wait 2 s, then 4, 8, 16, capped at 30 s, before its next password is checked, and an early attempt is
+refused with the seconds left, its proof unread. Ten quiet minutes or a right password clear the count. So a
+guesser gets about two checks a minute, and a real player behind the same carrier NAT waits at most 30 s for a
+turn instead of being shut out. An allowlisted player spends from a budget keyed by their verified identity
+rather than their network, so a NAT-mate's guessing never delays a listed duelist. The answer to a wrong
+password is also held back 1 s (a per-attempt cost). A missing password is not counted, because that is a
+player who has not set one yet, and counting it would slow down a whole NAT. Residual risk: with no allowlist, a
+guesser on the same NAT who retries the instant the wait ends wins most races for the next check against a
+player retrying by hand; the wait is bounded, the race is not.
+
+**Rules, in order** (`JoinAccess`):
+
+1. **Spectate intent.** If a relay is set, redirect, before any password check, so a fan never needs the
+   players' password. If no relay is set, `sv_maxspectators 0` refuses, a full count refuses, and the password
+   applies. An admitted spectator is **watch-only for the whole connection**
+   (`ClientManager.ClientInfo.SpectatorOnly`): `join` and the autojoin both refuse it, because it never passed the
+   player allowlist.
+2. **Play intent, password.** If no password was sent and a relay is set, redirect: this is most likely someone
+   who clicked the server in the browser. If a wrong password was sent, refuse (never redirect), so the player
+   learns the password was wrong.
+3. **Play intent, allowlist.** If the player is not listed, redirect when a relay is set, otherwise refuse with
+   the player's own id in the message so they can send it to the operator.
+4. **Players must play** on a server that takes no spectators (`JoinAccessPolicy.SpectatorsRefused`:
+   `sv_maxspectators 0` or a relay set). Without this rule "no spectators" would bind only clients honest enough
+   to announce Spectate; a client sending the default Play intent would be admitted and, since remote clients
+   are not autojoined at `sv_spectate 1`, sit as an observer of the omniscient view for the whole match. So a
+   play-intent client there is admitted only when the match has a free player slot (`FreeSlotsForStatus() > 0`),
+   else redirected (relay) or refused; once admitted it carries `ClientInfo.MustPlay`: the delayed autojoin puts
+   it into the match regardless of `sv_spectate`, and `spectate` is refused (pointing at the relay when set).
+
+**Seats versus the spectator pool.** Watch-only spectators do not count against `maxplayers`
+(`ClientManager.SeatCount` excludes them; so do `FreeSlotsForStatus` and the bot fixcount's slot ceiling). The
+transport is opened with `maxplayers + SpectatorPeerReserve(sv_maxspectators)` connections, and the cap a join
+is judged against is clamped to that reserve, so a watcher never consumes a connection a player needs. The
+reserve is fixed when the port opens (ENet sizes its peer table once): raising `sv_maxspectators` at runtime is
+clamped to it. The automatic size (`-1`) was one per seat, which doubled the connection count, and so the
+possible snapshot load, of every server that left the default alone; it is now a quarter of the seats, at least
+2 (`JoinAccessPolicy.DefaultSpectatorReserve`).
+
+The listen host's own client always passes, so an operator is never locked out by their own password. The master
+announce's `PasswordProtected` now reports `sv_password`.
+
+**The client side.** `ClientNet` exposes `RedirectAddress`, and `NetGame.TryHandleRedirect` hands it to Shell,
+which follows it with a fresh session (new map load, new world). `RedirectTrail` is the loop guard. It starts
+fresh on every connect the player asks for (`BeginConnect`; a map reconnect on the relay keeps it), refuses an
+address already visited in any spelling (`localhost` = `127.0.0.1`, default port filled in, case folded), and
+caps the chain at 2 hops. Because the client follows without asking, it also refuses targets on a system port
+(below 1024) and local-network literals (loopback, RFC 1918, CGNAT, link-local, IPv6 ULA, multicast) unless the
+server the player chose is itself local; a redirected connect always sends Spectate and no password
+(`RedirectTrail.JoinSettings`), so a hostile redirect target cannot collect a proof of the saved password; and
+the reason is cut to 512 characters. A target given as a NAME is resolved once, with a 1.5 s timeout
+(`RedirectTrail.Resolver`, `DnsResolver`), before the local-network check: if any answer is local the redirect is
+refused, if the lookup fails or times out it is refused, and otherwise the client connects to the checked
+address (IPv4 preferred), not to the name, so a second lookup cannot rebind it to a private address. A LAN name
+typed by the player counts as a local origin when all its answers are local. The lookup blocks Shell for at most
+the timeout, once per redirect, behind the loading screen. A loop through a name back to an address already
+visited is caught by address too. A refusal goes to the normal connection-failed dialog with both the server's reason and the guard's.
+
+### 18.3 Uplink protocol (codecs implemented, transport F2)
+
+Every uplink message is one reliable ENet datagram, `u8 RelayMessageId` followed by the body
+(`RelayMessages.cs`). Each `TryRead` refuses truncated input, trailing bytes, oversized strings, wrong-length
+nonces or proofs, and non-finite or out-of-range floats. The relay faces the internet, so a refusal drops the
+link. It never yields a half-filled message.
+
+```
+server                                           relay
+  Hello(magic "VXRL", ver, parity, Ns, name, map, gametype) →
+                                               ← Challenge(ver, Nr)            | Reject(code, reason)
+  Auth(HMAC_k("…server" ‖ Ns ‖ Nr ‖ parity)) →
+                                               ← Accept(stream, HMAC_k("…relay" ‖ Ns ‖ Nr ‖ parity ‖ stream))
+                                                 | Reject(BadKey, …)
+  StreamConfig(delay, min, chat) →     (after Accept, and again on any change of the three cvars)
+  Frame / EventPacket / MatchBlock →   (F2: reserved ids 16–18, no codec yet)
+  PlayerChat →                       ← SpectatorChat (only when chat policy allows)
+  Bye(reason)                        ↔ Bye(reason)
+```
+
+- **Mutual authentication** (`RelayAuth`, `RelayUplinkHandshake`, `RelayListenerHandshake`). The server proves
+  the key so nobody else can push a fake match into the relay. The relay proves it back so the server never
+  streams an omniscient, possibly zero-delay feed to an impostor answering on the relay's address. The proofs
+  are directional, and bound to both nonces, the build parity and (for Accept) the stream id. The key never
+  crosses the wire. Both ends refuse a key shorter than 16 bytes, because a short shared secret can be guessed
+  offline from one captured handshake.
+- **The magic** lets the relay tell a stray native client or a port scanner (`NotARelayClient`) from a real
+  server at the first packet.
+- **Reject codes:** `NotARelayClient`, `VersionMismatch`, `BuildMismatch`, `BadKey`, `Busy`, `NotConfigured`,
+  `RateLimited`.
+
+### 18.4 Delay and the ring buffer (F2)
+
+- **Rule** (`RelayDelay.Effective`, `RelayStreamConfig.FromCvars`): the delay is `max(sv_relay_delay,
+  sv_relay_delay_min)`, each first made finite and clamped to `[0, 3600]`. NaN and negative values read as 0, so
+  a broken cvar can never go below the floor. **Zero is legal.** The relay re-checks `delay ≥ min` on read
+  (`RelayStreamConfig.IsValid`), so a server bug cannot lower the floor.
+- **Changing the delay mid-match.** Making it longer is immediate: the live playhead pauses until the buffer
+  covers it. Making it shorter **never jumps ahead**. The relay plays at normal speed (or up to 1.25× if the
+  operator opts in) until it reaches the new delay. A jump would show viewers a cut and would leak, all at once,
+  everything that happened in the skipped span.
+- **The buffer holds encoded frames, not decoded sets** (the §15 rule): keyframes plus deltas exactly as
+  `DemoRecorder` writes them, plus the raw event packets with their timestamps. Its length is `delay + DVR
+  window` (default DVR window 10 min), bounded in bytes as well as seconds. The oldest whole keyframe group is
+  evicted first.
+- **The relay-side source** is a new `IReplayEntitySource` over the buffer. Its playhead is `upstream time −
+  delay` on the relay's own real-time clock (the two-clock model of §3, with "speed" fixed at 1 for the shared
+  timeline). Events fire forward-only in the `(t_prev, t_now]` window (§7).
+- **Streaming codec prerequisite.** `DemoFormat.Writer` and `Reader` need seekable streams (they patch the
+  header in `Finish`). F2 first splits the frame encoder away from the file Finish/index logic, so the uplink
+  and the relay's recorder share one frame codec. A late-joining relay viewer starts at the newest keyframe at
+  or before the playhead.
+
+### 18.5 Per-viewer DVR (F2)
+
+Every relay viewer has their own **`IReplayTimeline`** (the interface T76 defines for replay control: seek,
+speed including negative, pause, step) over the relay's shared buffer. By default it is locked to the live
+delayed playhead. A viewer who rewinds or pauses detaches onto their own playhead, which can never pass the
+shared live playhead (they cannot see further ahead than the delay allows), and "go live" re-attaches them.
+
+Viewer timelines are server-side on the relay, because the relay builds each viewer's snapshot. Detached viewers
+cost one decode-from-keyframe per seek. The §15 decoded-keyframe cache is shared between viewers, keyed by
+keyframe, so a crowd that rewinds to the same moment pays for one decode. Viewer time control never touches
+other viewers, and it keeps the §9 rule that shared multi-viewer time control stays deferred. Viewer count and
+DVR depth are capped by cvar (`relay_maxviewers`, `relay_dvr_seconds`).
+
+The per-viewer seek has the same correctness needs as replay (`ClearTransients` on a cut, Teleported on folded
+ticks, the event id remap), which is why F2 waits for T76.
+
+### 18.6 Recording at the relay (F2)
+
+The relay records the stream it receives to `.xgd` with the same `DemoRecorder` frame codec. That is the
+**undelayed** stream (the delay is a presentation rule, and the file is for afterwards), and it is written as
+frames arrive. A match server with `sv_autodemo` keeps its own recording. The relay copy is the one spectators
+and casters can get at, without access to the match server. The recording stamps `DemoKind = Relay` and the
+stream id (format v3, T78).
+
+### 18.7 Chat path (F2)
+
+- **Players to the relay:** public chat said on the match server goes up the uplink as `PlayerChat`
+  (`RelayChat`, 512-byte cap). The relay shows it to every viewer when that viewer's playhead passes the line's
+  timestamp, so chat stays in step with the delayed picture and does not spoil it. Team chat and private messages
+  never leave the match server.
+- **Spectators to the players** (`sv_relay_chat 1`, `RelayChatPolicy.SpectatorsToPlayers`): the relay forwards a
+  viewer's public line as `SpectatorChat`, and the match server shows it marked as coming from the relay (a
+  `[relay]` prefix; the sender name is display text, never an identity). With `sv_relay_chat 0` (the default),
+  spectator chat stays on the relay, and the match server drops any `SpectatorChat` it receives.
+- **Rate limits:** the relay applies the game's own chat flood rules per viewer, and the match server applies a
+  second, aggregate limit to `SpectatorChat` (for example 1 line/s with a burst of 5). A crowd cannot flood the
+  players even through a compromised relay. A spectator's line reaches players live, not delayed, so it carries
+  no game information the spectator could not already see in their delayed view.
+
+### 18.8 Security
+
+- **The relay key** is a private cvar on both ends, at least 16 bytes. It authenticates in both directions
+  (§18.3). The uplink is **not encrypted** after the handshake (ENet has no confidentiality), so someone on
+  the path between match server and relay can read the feed. That feed is the omniscient, undelayed stream.
+  Run the relay next to the match server, or over a VPN or tunnel, when the delay matters competitively. An
+  encrypted uplink (DTLS, or a session key derived from the handshake HMACs) is the follow-up if that is not
+  acceptable.
+- **The relay holds the undelayed stream.** Whoever operates the relay can ghost. The delay protects against
+  spectators, not against the relay operator. The match operator chooses the relay by giving it the key.
+- **Rate limits.** The match server rate-limits wrong join passwords per network, IPv6 by /64 (§18.2). The relay should
+  throttle failed uplink handshakes per address in the same way (`RelayRejectCode.RateLimited`; the handshake
+  classes report `BadKey` so the host can count it). It should cap viewers, and enforce chat flood limits
+  (§18.7).
+- **Untrusted input.** Every uplink codec refuses malformed input instead of throwing. Redirect addresses from a
+  server are length- and character-checked before the client resolves them (`HandshakeWire.TryReadRedirect`),
+  and `RedirectTrail` stops redirect loops.
+
+### 18.9 What legacy and DarkPlaces clients cannot do
+
+- A **stock Xonotic / DarkPlaces client** cannot join a native match server or relay at all. ADR-0011 rules out
+  DP interop on the native wire, so it gets no redirect, no password prompt and no relay viewing.
+- A **Vortex client in legacy mode** (joining stock servers) has no relay concept. A stock server has no
+  `sv_relay_address`, and DP's protocol has no redirect message (DP's `reject` carries only text).
+  `SvServer` (the in-repo DP-protocol server) has no demo sink, so a relay for legacy matches would need a
+  separate DP svc-stream fan-out. That is out of scope for v1.
+- **Legacy `.dem` recordings** made on a stock server are not relay streams and cannot be re-broadcast through a
+  relay.
+
+### 18.10 Dependencies and what the stream does not carry yet
+
+- **T76 (replay-core)** is a prerequisite for F2. The relay's buffer source must run `Advance` and its event
+  drain on the sim thread (bug #1 in the 2026-12-16 plan), and remap entity ids inside event packets (bug #2).
+  Without those, every relay viewer sees the torn entity sets and mis-keyed loop sounds that replay has today.
+  Per-viewer DVR also needs T76's `IReplayTimeline`, `ClearTransients` and Teleported fixes.
+- **T78 (format v3)** supplies the score blocks and per-player view angles, which the relay HUD and first-person
+  follow need. Until then a relay shows entities and events but no scoreboard, timer or followed-player HUD.
+- **Untapped messages.** The `IDemoSink` tap today records only the per-tick entity set
+  (`ServerNet.BroadcastSnapshots` → `RecordTick`), the unfiltered effect bundle (`FlushEffects`), broadcast
+  sound bundles (`FlushSounds`), and broadcast notifications (`FlushNotifications`, NOTIF_ALL/ALL_EXCEPT only).
+  Everything below goes out only through per-peer `SendPacket` or embedded snapshot blocks, so the relay would
+  not have it (from `game/net/ServerNet.cs`, 2026-12-16):
+
+  | Message | Where | Relay needs it? |
+  |---|---|---|
+  | `MatchState` (match clock, warmup, overtime) | `SendMatchState` | **Yes**: timer panel (T78) |
+  | `ScoreboardBlock` / `ScoreInfoBlock` (in-snapshot) | `BroadcastSnapshots` | **Yes**: scoreboard (T78 score blocks) |
+  | `GametypeStatusBlock` (in-snapshot, per-peer) | `BroadcastSnapshots` | **Yes**: mode HUD (T78) |
+  | Owner block: stats, inventory, accuracy, view location, weapon rings, pressed keys | `WriteOwnerBlock` | **Yes** for first-person follow (T78 view angles + per-player stats) |
+  | `MoveVarsBlock` (in-snapshot) | `BroadcastSnapshots` | No (spectators do not predict) |
+  | `ServerPrint` (chat, `bprint`, vote/ban notices) | `BroadcastPrint`, `SendChatToPlayer` | **Yes**: the chat path (§18.7) taps it separately |
+  | `FireballBlast` (reliable BFG sphere) | `FlushFireballBlasts`, `SendActiveFireballBlasts` | **Yes**: visual |
+  | `EventBundle` attached-damage hits (per-peer, visibility-filtered) | `SendAttachedDamage` | **Yes**: visual |
+  | `SoundBundle` to one player (`SendSoundToPlayer`) | targeted | No (personal) |
+  | Targeted notifications (NOTIF_ONE, team) | `FlushNotifications` | No (personal), except team-wide ones a caster may want |
+  | `Waypoints` (per-peer, team-filtered) | `SendWaypoints` | **Yes**: objective sprites (spectator rule set) |
+  | `RadarLinks` (Onslaught) | `SendRadarLinks` | Yes, for Onslaught |
+  | `ItemsTime` | `SendItemsTime` | **Yes**: spectators get item timers |
+  | `MapVote` | `SendMapVote` | Yes: intermission ballot (view-only) |
+  | `ClientInit` constants | `SendClientInit` | **Yes**: once per stream (hook/arc origins, fog, serverflags) |
+  | `WarpzoneState`, `WarpzoneCameraPoses` | `SendMapPortals`, `SendWarpzoneCameraPoses` | **Yes**: rendering through portals |
+  | `OnslaughtDestruction` | `SendOnslaughtDestruction` | Yes, for Onslaught |
+  | `MinigameState` | per participant | No |
+  | `EditorOp` | editor gametype | No |
+  | `ScoreboardIgnores`, `QuickMenuFile`, `OnslaughtRadar`, `FixAngle`, `JoinNotice`, `ModFrame` | per-peer | No |
+  | `SoundPrecache`, `MapTransition` | per-peer / announce | Yes: the relay forwards a map change as a new stream segment |
+
+  F2 should add these as `MatchBlock` (id 18) payloads alongside T78's v3 frame types, so the relay stream and
+  the `.xgd` format do not drift apart.
+
+### 18.11 Testing
+
+- **Implemented:** `JoinAccessTests` (password right, wrong and missing; allowlist; spectator slots, including
+  0; redirect issued; the handshake tails; the redirect loop guard; the wrong-password throttle),
+  `SpectatorOnlyJoinTests` (a watch-only client cannot `join` and is never autojoined), and `RelayProtocolTests`
+  (every message round trip, malformed-input refusal, the mutual handshake end to end including wrong key,
+  build mismatch, unconfigured relay and an impostor relay, and the delay rule).
+- **F2:** a headless loopback harness (no game client, per CLAUDE.md) that runs a `ServerNet` with a scripted
+  world, an in-process relay, and a fake viewer transport, and asserts the frames and events the viewer gets
+  match the server's tap after the delay. Also: DVR seek and go-live; the shortened-delay drain; the recorded
+  `.xgd` playing back identically to the stream.

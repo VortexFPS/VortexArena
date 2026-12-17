@@ -290,6 +290,7 @@ public partial class Shell : Node
         // test/automation/A-B run can force e.g. `--cvar vid_vsync 2 --cvar cl_frameprofiler 2` without editing a
         // config. Overrides the loaded config.cfg value (last writer wins), exactly like a console `set` would.
         ApplyCvarOverrides();
+        ApplyJoinAccessFlags(); // [T80] --password / --spectate (Shell.Relay.cs)
         ClientSettings.ApplyAll();
         // The colour arithmetic of the 3D picture (r_darkplaces_colour): fixed here, once the cvar store holds
         // the configuration and the --cvar pins and before anything of a level is loaded.
@@ -1195,14 +1196,17 @@ public partial class Shell : Node
     /// </summary>
     private void OnConnect(string address) => ConnectToServer(address);
 
-    /// <summary>Tear down any match and spin up a client NetGame connected to <paramref name="address"/>.</summary>
-    public async void ConnectToServer(string address)
+    /// <summary>Tear down any match and spin up a client NetGame connected to <paramref name="address"/>.
+    /// <paramref name="followingRedirect"/> is set only by <see cref="HandleRedirect"/> [T80]: it keeps the
+    /// current redirect trail instead of starting a new one, which is what makes the loop guard work.</summary>
+    public async void ConnectToServer(string address, bool followingRedirect = false)
     {
         if (string.IsNullOrWhiteSpace(address))
         {
             Log.Warn("[Shell] connect: empty address.");
             return;
         }
+        _redirectTrail.BeginConnect(address, followingRedirect); // [T80] fresh trail unless following a redirect
         Log.Info($"[Shell] connecting to {address}.");
         TeardownGame();
         ShowLoadingScreen(address);
@@ -1222,10 +1226,12 @@ public partial class Shell : Node
         net.LoadingScreen = _loadingScreen;
         net.DismissLoadingScreen = DismissLoadingScreen;
         net.OnConnectionFailed = reason => HandleConnectionFailed(net, reason, address);
+        net.OnRedirect = (target, reason) => HandleRedirect(net, target, reason, address); // [T80] Shell.Relay.cs
+        net.FollowingRedirect = followingRedirect; // [T80] spectate, no password (RedirectTrail.JoinSettings)
         net.OnMapReconnect = () =>
         {
             if (_netGame == net)
-                ConnectToServer(address);
+                ConnectToServer(address, followingRedirect); // [T80] a relay stays a relay connect across maps
         };
         WireConsoleToNet(net);
         _netGame = net;

@@ -262,6 +262,64 @@ names the file; docs/PERF-DEBUGGING.md).
   host closes and the UDP port releases (no orphaned-port trap), and connected clients get a shutdown notice.
   Boot-failure exit codes for a supervisor: **2** = UDP port in use, **3** = `--host <map>` not found.
 
+### Private match servers and relays (T80)
+
+A duel server can keep its seats for the two players and send everyone else to a relay. Design and status:
+**planning/specs/demo-replay-and-spectator.md §18**. The join rules work now. The relay process itself
+(`--relay`, the streaming uplink) is not built yet, so `sv_relay_address` can only point at another server
+for the moment.
+
+| Cvar (server) | Default | What it does |
+|---|---|---|
+| `sv_password` | `""` | Password a client needs to join. Spectators need it too, unless `sv_relay_address` redirects them. Never sent over the wire: the client proves it with an HMAC over the session challenge. Use a long one, because a short one can be guessed offline from one captured handshake. Wrong tries slow password checks down rather than locking anyone out: after three wrong ones from a network (an IPv4 address, or an IPv6 /64) its next check waits 2 s, doubling to at most 30 s, and the answer to a wrong password takes 1 s. Players on the allowlist have their own budget, so a stranger guessing from the same NAT never delays them. |
+| `sv_allowlist` | `""` | Player ids allowed to **play** (64-character ids, separated by spaces, commas or semicolons). A refused player is shown their own id, so they can send it to you. Spectators are not affected. |
+| `sv_allowlist_file` | `""` | A file in the user data dir (`~/XonData/…`) with more ids, one per line, `#` comments. Checked every couple of seconds, so an edit applies within seconds. A missing file is logged once. |
+| `sv_maxspectators` | `-1` | Watch-only clients (`--spectate`). They connect through their own pool, opened **at server start** beside the `maxplayers` seats, so they never take a player's seat. `-1` = automatic: a quarter of `maxplayers`, at least 2 and never more than the seats (a duel gets 2, 16 seats get 4, 64 get 16), `N` = up to N (may exceed the seats), `0` = **no spectators at all**: watch-only clients are refused, and every other client is put into the match as soon as it connects, cannot `spectate`, and is refused when the match has no free player slot. |
+| `sv_relay_address` | `""` | `host:port` of the match's relay. Spectators, players who sent no password or are not on the allowlist, and anyone who arrives when the match is full are redirected there. The client reconnects there automatically. Setting it also means "no spectators here", like `sv_maxspectators 0`. |
+| `sv_relay_key` | `""` | Shared secret this server proves to its relay, at least 16 characters (uplink groundwork; nothing streams yet). |
+| `sv_relay_delay` / `sv_relay_delay_min` | `0` / `0` | Seconds the relay holds the match back from viewers, and the minimum the match allows. `0` = live. |
+| `sv_relay_chat` | `0` | `1` = relay spectators' chat reaches the players. |
+
+**The spectator pool is fixed at start.** ENet sizes its peer table once, when the server opens its port, to
+`maxplayers` + the watch-only pool, and that is the most connections the server will ever hold at once. So
+`sv_maxspectators` is read **at server start**: lowering it later applies to the next connection, raising it
+later is clamped to the pool that was opened, and a bigger pool takes effect at the next map
+change (which reopens the server, the same moment a new `maxplayers` is adopted) or restart. Players who came to play never use the pool, and watch-only spectators never use a seat. The
+automatic size is deliberately small, because every watcher is one more client the server sends full
+snapshots to; set a number to open more.
+
+The server's own local client is never refused. The server browser shows a passworded server as
+password-protected. An admitted watch-only spectator stays one for the whole connection: `join` and +jump are
+refused with a message saying so. The normal `sv_spectate 0` spectator kick still applies to them. The join
+rules (password, allowlist, spectator pool, relay redirect) are judged **once, at connect**: nothing later
+redirects or disconnects a client because of them. A client admitted to play on a server with no spectators can
+still end up an observer through the game (an `sv_maxidle_playertospectator` move, an LMS elimination; a Clan
+Arena elimination keeps them a dead player). They stay connected, are exempt from the `sv_spectate 0` spectator
+kick, and can rejoin with +jump. The `sv_maxidle` idle kick, votes and admin kicks/bans still apply to them.
+
+```bash
+# a private duel: two listed players, the password, everyone else redirected
+"$GODOT" --headless --path . --dedicated stormkeep --port 26000 \
+    --cvar sv_password 'a long passphrase here' \
+    --cvar sv_allowlist '<player id 1> <player id 2>' \
+    --cvar sv_relay_address relay.example.org:26010
+```
+
+**Client side:** set the `password` cvar in the console (`password "a long passphrase here"`, not saved to
+config), or pass `--password <text>` for one run. `cl_connect_spectate 1`, or `--spectate`, connects as a
+spectator. A relay-enabled server answers that with a redirect, which the client follows on its own, at most 2
+hops and never back to an address it already tried. A followed redirect always connects as a spectator and
+never offers your saved password. The client will not follow a redirect to a port below 1024, or from a public
+server to a local-network address (loopback, 10/8, 172.16/12, 192.168/16, link-local, CGNAT, IPv6 ULA). A
+redirect that names a host is looked up first (giving up after 1.5 s): it is refused if the lookup fails or any
+answer is a local-network address, and otherwise the client connects to the address it checked, not the name. Refusals ("Incorrect server password.", "This server
+needs a password…", the allowlist message with your id) appear in the connection-failed dialog.
+
+```bash
+"$GODOT" --path . --connect duel.example.org --password 'a long passphrase here'
+"$GODOT" --path . --connect duel.example.org --spectate     # → redirected to the relay
+```
+
 **Port collisions (agents, take note):** `--port <n>` (DP `-port`) binds the hosted listen server off the
 stock 26000. When 26000 is already held by ANOTHER live instance, the new host's `CreateServer` fails but
 its self-client then connects to the *squatter* and prints a plausible-looking `handshake accepted` — with

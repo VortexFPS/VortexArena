@@ -127,8 +127,11 @@ Legend: **D** = designed in a doc only; **I** = implemented in code; **T** = imp
   - Evaluable at an arbitrary demo time so it can serve as a Director shot source for D.
   - **Status (2026-12-17, branch `demo/action-cam`):** implemented — `ActionCamDirector` registered as `action` on
     the native host (replay, live spectate, relay) and the legacy override; time-pure shot source for T75
-    (`TryCreateShotSource`); `cl_actioncam_*`, `camera_follow`. Spec §8 "Action camera (T79)". Not yet tuned on
-    real maps in a window.
+    (`TryCreateShotSource`); `cl_actioncam_*`, `camera_follow` (live: one +attack / +attack2 press). Spec §8
+    "Action camera (T79)". Review round 2026-12-17: split halls and open ground no longer cut, bounded flood cost,
+    time-pure hand-over between trajectories, rewind holds the shot. Not yet tuned on real maps in a window. Open:
+    legacy LIVE connections have no action camera (owner: does "normal servers" include stock servers?); the
+    nested `actioncam` profiler scope is not in `TopLevelNodeScopes` (owner OK needed, see the T79 report).
   - Overlap: medium with D, through the mode enum in `SpectatorCamera`.
 - **WT-F `relay`** (request 1)
   - Two parts can start **immediately**: a join password or allowlist, and spectator redirect.

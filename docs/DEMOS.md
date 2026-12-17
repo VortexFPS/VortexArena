@@ -34,14 +34,19 @@ follow once F picked someone) and `camera_follow [next|prev|<id>|none]` picks wh
 player and what they are looking at in frame, turns smoothly to track them, and cuts to a new spot when they
 move into another room. With nobody followed in a replay it watches the lowest-id player. It works everywhere:
 native replays, legacy `.dem` playback ([Legacy Xonotic Mode](LEGACY-MODE.md)), a relay, and live spectating
-on a normal server (set `cl_camera_director action` and follow someone; the server decides who, `+attack`
-cycles). It never replaces a playing client's own view.
+on a normal server (set `cl_camera_director action` and follow someone; the server decides who:
+`camera_follow next` or `+attack` asks it for the next player, `camera_follow none` or `+attack2` goes back to
+free flight; `prev` and a player number only work in a replay). It never replaces a playing client's own view.
+Legacy *live* connections to stock Xonotic servers do not have it yet (only legacy `.dem` playback does).
 
 How it chooses (spec: `planning/specs/demo-replay-and-spectator.md` §8 "Action camera"):
 
 - A **room** is a PVS cluster of the map. Maps without PVS (`.vmap`, unvised BSPs) are cut into rooms by traces:
   space joined by openings wider than about 115 units is one room, so a normal door separates two rooms and a
-  wide archway does not.
+  wide archway does not. Big open areas are cut into fixed 1024-unit blocks instead.
+- Walking across a line the map compiler drew through one open hall (two clusters), or across a block line in
+  the open, is **not** a room change: when the camera still sees the player through wide-open space the shot
+  just carries on.
 - The camera is a **fixed spot** for each shot, picked among points around the player (several bearings,
   distances and heights) and points just under the ceiling near the walls, and scored on: in the player's room,
   player and aim point both in view, distance, height, room around the camera, and staying on the same side as
@@ -49,7 +54,8 @@ How it chooses (spec: `planning/specs/demo-replay-and-spectator.md` §8 "Action 
 - It **cuts** when the player has been in another room for `cl_actioncam_room_dwell` and the shot is older than
   `cl_actioncam_min_shot`, when it has lost sight of the player for `cl_actioncam_occlusion`, when the player
   teleports, or when a clearly better spot exists after `cl_actioncam_max_shot`. A doorway the player hovers in
-  does not make it flicker. A seek starts a fresh shot.
+  does not make it flicker. A seek starts a fresh shot. Playing **backward** (`demo_speed` below 0) holds the
+  shot across room changes; it moves only when it loses sight of the player or they jump.
 - It stays on the player's side of a **warpzone**: it never films through one, and a player looking into one
   is framed as if looking a short way ahead.
 - What the player looks at is their recorded view (format v3 demos, the live spectatee, the recording player of
@@ -70,7 +76,8 @@ How it chooses (spec: `planning/specs/demo-replay-and-spectator.md` §8 "Action 
 
 In a capture, `--capture-view director:action` films with it (the lowest-id player unless the job follows
 someone). Camera paths (T75) can use it as an `action` shot: that form is a pure function of demo time, so it
-renders the same picture whatever was played before.
+renders the same picture whatever was played before. To be that, it re-plays the camera's decisions from a few
+dozen seconds earlier; in one unbroken shot longer than 20 s it may cut once where the live camera would not.
 
 ---
 

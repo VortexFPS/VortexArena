@@ -175,7 +175,8 @@ needs a password…", the allowlist message with your id) appear in the connecti
 "$GODOT" --path . --connect duel.example.org --spectate     # → redirected to the relay
 ```
 
-**Watching (any server or relay):** a spectator who follows a player (`+attack` cycles) can hand the view to a
+**Watching (any server or relay):** a spectator who follows a player (`+attack` or `camera_follow next` cycles,
+`+attack2` or `camera_follow none` flies free) can hand the view to a
 camera director: `cl_camera_director action` is the third-person action camera (T79; it frames the followed
 player from their room and cuts as they move, see [Demos](DEMOS.md#camera-directors-and-the-action-camera-t79)).
 It is client-side only — nothing changes on the server — and it never replaces a playing client's own view.

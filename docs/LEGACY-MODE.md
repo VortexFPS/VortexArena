@@ -60,7 +60,8 @@ not registered in legacy playback (`camera_director list`) leaves the recording'
 `camera_follow [next|prev|<n>]` picks who `follow` and `action` watch. `action` is the action camera (T79, see
 [Demos](DEMOS.md#camera-directors-and-the-action-camera-t79)): it uses the map's PVS for rooms, the recording
 player's own view angles for what they look at (other players: their body's facing), and the same
-`cl_actioncam_*` cvars. Spec: `planning/specs/demo-replay-and-spectator.md` §19.
+`cl_actioncam_*` cvars (registered by the playback itself, so they can be set and Tab-completed in the session
+console even when no native game ran first). Live connections to stock servers do not offer it yet. Spec: `planning/specs/demo-replay-and-spectator.md` §19.
 
 The same time controls and camera directors work on native `.xgd` demos; see [Demos & Video Capture](DEMOS.md).
 

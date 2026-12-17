@@ -5,8 +5,10 @@ namespace VortexArena.Net.Capture;
 /// <summary>
 /// [T65 x T75] A <c>.dem</c> the Demos menu lists lives in the game's file system (a loose file or inside a package),
 /// but the capture runner and its render child open demos by OS path: the menu copies the recording into the user
-/// folder's <c>capture/demos/</c> first. Named by content (the first 16 hex digits of its SHA-256), so exporting the
-/// same demo twice reuses one file and two demos with one name never overwrite each other's copy.
+/// folder's <c>capture/demos/&lt;content&gt;/&lt;name&gt;</c> first. The folder is named by content (the first 16 hex digits
+/// of its SHA-256), so exporting the same demo twice reuses one file and two demos with one name never overwrite each
+/// other's copy; the file keeps its name, which is what a camera-path script binds to (a staged copy under another
+/// name would make every script for it warn "made for another demo").
 /// </summary>
 public static class CaptureDemoStaging
 {
@@ -28,12 +30,13 @@ public static class CaptureDemoStaging
         if (ext.Length == 0 || ext.Length > 8)
             ext = ".dem";
         string hash = Convert.ToHexString(SHA256.HashData(bytes))[..16].ToLowerInvariant();
-        string path = Path.Combine(directory, $"{stem}-{hash}{CaptureExportForm.SafeName(ext)}");
+        string folder = Path.Combine(directory, hash);
+        string path = Path.Combine(folder, stem + CaptureExportForm.SafeName(ext));
         try
         {
             if (File.Exists(path) && new FileInfo(path).Length == bytes.Length)
                 return path;
-            Directory.CreateDirectory(directory);
+            Directory.CreateDirectory(folder);
             string temp = path + ".tmp";
             File.WriteAllBytes(temp, bytes.ToArray());
             File.Move(temp, path, overwrite: true);

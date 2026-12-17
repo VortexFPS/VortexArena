@@ -85,7 +85,7 @@ public sealed partial class LegacyGame
         {
             // A recording chosen in the menu holds on its last frame (it can be sought back from there); one named on
             // the command line ends the connection as before, which is what scripts and the headless smoke wait for.
-            HoldAtEnd = DemoFiles is not null,
+            HoldAtEnd = DemoFiles is not null || VideoCaptureHook.Active,   // [T75] a capture holds for its tail frames
             CvarJournal = _demoCvarJournal,
         };
         _demoTimeline.SessionStarted += OnDemoSessionStarted;
@@ -180,6 +180,8 @@ public sealed partial class LegacyGame
     {
         if (argv.Length == 0) return;
         Action<string> print = text => ConsolePrint?.Invoke(text);
+        // [T75] A render child's capture owns the playhead and the camera.
+        if (VortexArena.Net.Capture.CapturePlayheadGuard.Refuse(VideoCaptureHook.Active, argv[0].ToLowerInvariant(), print)) return;
         switch (argv[0].ToLowerInvariant())
         {
             case "demo_restart":
@@ -257,6 +259,7 @@ public sealed partial class LegacyGame
     // cl_camera_director: this session's store first (typed into the session's console), then the player's own.
     private string DesiredDirector()
     {
+        if (_captureDirectorPin is { } pinned) return pinned;   // [T75] a capture's camera (LegacyGame.Capture.cs)
         string chosen = _cvars is { } cvars && cvars.Has(CameraDirectorCvar) ? (cvars.GetString(CameraDirectorCvar) ?? "").Trim() : "";
         if (chosen.Length == 0 && PlayerCvars is { } player && player.Has(CameraDirectorCvar))
             chosen = (player.GetString(CameraDirectorCvar) ?? "").Trim();
@@ -300,7 +303,7 @@ public sealed partial class LegacyGame
     {
         Vector2 delta = _mouseDelta;
         _mouseDelta = Vector2.Zero;
-        if (!GameHasKeyFocus || _cvars is not { } cvars) return CameraInput.None;
+        if (!GameHasKeyFocus || _cvars is not { } cvars || _captureDirectorPin is not null) return CameraInput.None;
         float sensitivity = cvars.Has("sensitivity") && cvars.GetFloat("sensitivity") > 0 ? cvars.GetFloat("sensitivity") : 3f;
         float yawScale = cvars.Has("m_yaw") ? cvars.GetFloat("m_yaw") : 0.022f;
         float pitchScale = cvars.Has("m_pitch") ? cvars.GetFloat("m_pitch") : 0.022f;

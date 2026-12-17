@@ -178,12 +178,20 @@ public sealed class LegacyDemoTimeline : IReplayTimeline, IDisposable
     }
 
     /// <inheritdoc />
-    public bool Seek(double seconds)
+    public bool Seek(double seconds) => Seek(seconds, restart: false);
+
+    /// <summary>
+    /// [T65 x T75] <see cref="Seek(double)"/>, and with <paramref name="restart"/> a seek that starts the recording
+    /// again even when the target lies ahead: the state at the target is then a function of the recording alone,
+    /// not of what this playback did before (how many frames it ran while a level loaded). A video capture seeks
+    /// this way.
+    /// </summary>
+    public bool Seek(double seconds, bool restart)
     {
         if (!double.IsFinite(seconds) || Session is null) return false;
         double from = Time;
         double target = Math.Clamp(seconds, 0, Duration);
-        if (!MoveTo(target, quiet: true)) return false;
+        if (!MoveTo(target, quiet: true, forceRestart: restart)) return false;
         Raise(ReplayDiscontinuityKind.Seek, from);
         return true;
     }
@@ -232,15 +240,35 @@ public sealed class LegacyDemoTimeline : IReplayTimeline, IDisposable
         if (draw) s.Draw(frameTime);
     }
 
+    /// <summary>
+    /// [T65 x T75] Play forward to the timeline instant <paramref name="seconds"/>, landing on it exactly, with the
+    /// recording's sounds and effects (not quiet): what a video capture's fixed step does instead of the frame clock.
+    /// The messages read are the ones linear play reads by then (<see cref="LegacyClientSession.FastForwardDemo"/>
+    /// reads up to the first message stamped past the target and puts the clock on it), so a render reads the same
+    /// recording on the same frames every time whatever the machine's speed. No-op at or before the playhead, at the
+    /// end, or with nothing playing. The frame clock is resumed afterwards, so the next frame does not count the
+    /// time spent here.
+    /// </summary>
+    public void AdvanceTo(double seconds)
+    {
+        if (Session is not { } s || !double.IsFinite(seconds) || EndReached) return;
+        double target = Math.Min(seconds, Duration);
+        if (target <= Time + 1e-9) return;
+        double serverTime = Index.ToServerTime(target, out int segment);
+        int through = Index.Segments.Count > 0 ? Index.Segments[segment].FirstMessage : 0;
+        s.FastForwardDemo(serverTime, through, quiet: false);
+        s.ResumeFrameClock(_clock());
+    }
+
     // ---- the machinery ---------------------------------------------------------------------------------
 
     // Put the playback on timeline instant `target`: read forward from here, or restart first when it lies behind.
-    private bool MoveTo(double target, bool quiet)
+    private bool MoveTo(double target, bool quiet, bool forceRestart = false)
     {
         long began = System.Diagnostics.Stopwatch.GetTimestamp();
         double now = Time;
         _paused = Paused;
-        bool restart = Session is not { } current || !current.DemoPlaying || target < now - 1e-6
+        bool restart = forceRestart || Session is not { } current || !current.DemoPlaying || target < now - 1e-6
             || current.State.Signon < DpProtocol.Signons && target < now;
         if (restart) NewSession();
         LegacyClientSession s = Session!;

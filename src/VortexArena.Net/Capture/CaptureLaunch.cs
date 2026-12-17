@@ -28,6 +28,8 @@ public static class CaptureLaunch
     private static readonly HashSet<string> PassOneValue = new(StringComparer.Ordinal)
     {
         "--data", "--main-pack", "--rendering-driver", "--rendering-method", "--gpu-index", "--display-driver", "--audio-output-latency",
+        // [T75] Where the Xonotic data lives: a .dem render child plays the recording on it (legacy compatibility mode).
+        "--legacy-data",
     };
 
     /// <summary>
@@ -83,6 +85,10 @@ public static class CaptureLaunch
                 kept.Add(parentArgs[++i]);
                 kept.Add(parentArgs[++i]);
             }
+            else if (a == "--legacy-menu")
+            {
+                // [T75] a flag with no value: the child must not boot Xonotic's menu over the recording
+            }
             else if (a.Length > 1 && a[0] == '+')
             {
                 // A +command and its arguments, up to the next +command or --flag (Shell.RunBootCommands' rule).
@@ -96,7 +102,9 @@ public static class CaptureLaunch
             }
             else if (CaptureCommandLine.TakesValue(a) || a is "--playdemo" or "--port" or "--write-movie" or "--fixed-fps"
                          or "--resolution" or "--quit-after-seconds" or "--screenshot" or "--screenshot-frames" or "--path"
-                         or "--connect" or "--map" or "--gametype" or "--bots")
+                         or "--connect" or "--map" or "--gametype" or "--bots"
+                         // [T75] The parent's own legacy session: a render child plays its one demo, nothing else.
+                         or "--legacy-demo" or "--legacy-connect" or "--legacy-map" or "--legacy-gametype" or "--legacy-bots")
             {
                 i++; // drop the flag and its value
             }
@@ -110,7 +118,9 @@ public static class CaptureLaunch
 
     /// <summary>
     /// A render child: <c>[--path project] &lt;passthrough&gt; &lt;--cvar pins&gt; --playdemo &lt;demo&gt; --write-movie &lt;raw.avi&gt; --fixed-fps
-    /// &lt;fps&gt; [--resolution WxH] --capture-job &lt;job.json&gt;</c>. <paramref name="projectPath"/> is null for an exported
+    /// &lt;fps&gt; [--resolution WxH] --capture-job &lt;job.json&gt;</c>. [T75] A DarkPlaces recording (<see cref="IsLegacyDemo"/>)
+    /// goes as <c>--legacy-demo</c> instead: the child plays it in legacy compatibility mode, which needs the Xonotic data
+    /// (the parent's <c>--legacy-data</c>, which travels, or the saved <c>legacy_xonotic_data</c> cvar). <paramref name="projectPath"/> is null for an exported
     /// build (the binary finds its own pack) and the project folder when running from the editor binary.
     /// </summary>
     public static List<string> RenderChildArgs(IReadOnlyList<string> parentArgs, string? projectPath, string demo,
@@ -129,7 +139,7 @@ public static class CaptureLaunch
             a.Add(name);
             a.Add(value);
         }
-        a.Add("--playdemo");
+        a.Add(IsLegacyDemo(demo) ? "--legacy-demo" : "--playdemo");
         a.Add(demo);
         a.Add("--write-movie");
         a.Add(rawAviPath);
@@ -146,6 +156,9 @@ public static class CaptureLaunch
         a.Add(jobPath);
         return a;
     }
+
+    /// <summary>[T75] A DarkPlaces recording (<c>.dem</c>), played by the legacy client rather than the native replay.</summary>
+    public static bool IsLegacyDemo(string demo) => demo.EndsWith(".dem", StringComparison.OrdinalIgnoreCase);
 
     /// <summary>A headless capture runner over a job file (what the console's <c>capture run</c> starts).</summary>
     public static List<string> RunnerArgs(IReadOnlyList<string> parentArgs, string? projectPath, string jobsPath)

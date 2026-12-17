@@ -157,10 +157,45 @@ public class CaptureDemoStagingTests : IDisposable
         string? other = CaptureDemoStaging.Stage(b, "duel.dem", _dir, out _);
         Assert.NotEqual(first, other);
         Assert.Equal(b, File.ReadAllBytes(other!));
-        Assert.EndsWith(".dem", other);
-        Assert.StartsWith("duel-", Path.GetFileName(other));
-        Assert.StartsWith("x_y-", Path.GetFileName(CaptureDemoStaging.Stage(a, "../x y.dem", _dir, out _)!));
+        Assert.Equal("duel.dem", Path.GetFileName(other));   // the name a script binds to is kept
+        Assert.Equal("duel.dem", Path.GetFileName(first));
+        Assert.Equal("x_y.dem", Path.GetFileName(CaptureDemoStaging.Stage(a, "../x y.dem", _dir, out _)!));
         Assert.Null(CaptureDemoStaging.Stage(ReadOnlySpan<byte>.Empty, "e.dem", _dir, out string? empty));
         Assert.NotNull(empty);
+    }
+}
+
+/// <summary>[T75] A .dem render child: launched on the legacy client, with the Xonotic data and nothing of the
+/// parent's own legacy session.</summary>
+public class LegacyDemoCaptureLaunchTests
+{
+    [Fact]
+    public void A_Dem_Goes_To_The_Legacy_Client_And_The_Parents_Legacy_Session_Does_Not_Travel()
+    {
+        string[] parent =
+        {
+            "--legacy-data", "/xon/data", "--legacy-demo", "old.dem", "--legacy-menu", "--legacy-map", "dance",
+            "--legacy-gametype", "dm", "--legacy-bots", "4", "--legacy-connect", "10.0.0.1", "--data", "/d",
+        };
+        Assert.Equal(new[] { "--legacy-data", "/xon/data", "--data", "/d" }, CaptureLaunch.Passthrough(parent));
+
+        List<string> dem = CaptureLaunch.RenderChildArgs(parent, null, "/v/duel.DEM", "/v/x.capture-raw.avi", 60, default, "/v/j.json");
+        int at = dem.IndexOf("--legacy-demo");
+        Assert.True(at >= 0);
+        Assert.Equal("/v/duel.DEM", dem[at + 1]);
+        Assert.DoesNotContain("--playdemo", dem);
+        Assert.Single(dem, a => a == "--legacy-demo");
+
+        List<string> xgd = CaptureLaunch.RenderChildArgs(parent, null, "/v/duel.xgd", "/v/x.capture-raw.avi", 60, default, "/v/j.json");
+        Assert.Contains("--playdemo", xgd);
+        Assert.DoesNotContain("--legacy-demo", xgd);
+    }
+
+    [Fact]
+    public void The_Capture_Owns_The_Legacy_Restart_And_Camera_Commands()
+    {
+        foreach (string c in new[] { "demo_restart", "camera_director", "camera_follow", "demo_seek", "campath_play" })
+            Assert.True(CapturePlayheadGuard.Guards(c), c);
+        Assert.False(CapturePlayheadGuard.Guards("demo_at"));
     }
 }

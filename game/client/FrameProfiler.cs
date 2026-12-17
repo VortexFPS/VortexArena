@@ -133,6 +133,7 @@ public partial class FrameProfiler : CanvasLayer
           // controls ("legacy.timeline": the seeks, which restart, fast-forward and warm up the playback) and its
           // camera director ("legacy.camera": evaluated inside RenderScene) have scopes of their own that are
           // NESTED in this one, and are deliberately not listed here: a top-level entry would count them twice.
+          // So has [T65 x T75] a .dem video capture's drive ("legacy.capture": the fixed step and its seek).
           "legacy",
           // Xonotic's own menu program (menu.dat on the QuakeC VM, game/legacy/LegacyMenu.cs): m_draw runs
           // every frame while that menu exists, over a session or on its own. Absent unless --legacy-menu

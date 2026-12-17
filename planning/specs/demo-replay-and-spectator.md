@@ -483,11 +483,13 @@ cvar. Host frame cost is the `camhost` profiler line. The mod entity record (`Ne
 `ReadState(Entity)`) still samples remote entities at `_renderClock`, not `RemoteRenderTime`, so a mod sees players
 about a snapshot behind where they are drawn — outside the camera path, left for the mod API review below.
 
-#### WASM mod camera API — PENDING OWNER REVIEW (not implemented)
+#### WASM mod camera API — APPROVED 2026-12-17, implemented (T75 part 2)
 
 The owner's decision (plan doc §0, "Path API") includes a WASM mod camera API. Per CLAUDE.md, `IModHost` is the
-complete list of what a stranger's code can reach, so every member below is a proposal for the owner to approve,
-amend or reject; **nothing here is in `IModHost`, `ModAbi` or `modding-sdk/ABI.md` yet**. Design constraints:
+complete list of what a stranger's code can reach, so every member below was a proposal for the owner to approve,
+amend or reject. **Approved 2026-12-17 as proposed, plus demo time control in a local replay only** (plan doc §0).
+What was built is summarised under "Implementation" after the table; the proposal text is kept as the record of
+what was approved. Design constraints:
 
 - **Presentation only.** A mod camera moves the local viewer's view and nothing else: no input, no simulation, no
   server traffic, no effect on what the server or a recording sees (the viewer camera is never part of the demo, §3).
@@ -512,6 +514,36 @@ angles (that is format v3 data and a wallhack-adjacent leak live), PVS/trace que
 geometry or players; `IWorldQuery` stays host-internal), and any hook into replay time control (`demo_*` stays a
 console/command surface). Pose reads for entities keep using `ReadState(Entity)` — which should move to
 `RemoteRenderTime` first (see the known gap above) so a mod camera aiming at a player aims where it is drawn.
+
+**Implementation (T75 part 2, 2026-12-17).** As proposed, with these details:
+
+- **Members.** `IModHost.CameraRequestDirector/CameraSetPose/CameraRelease` and `ReadState(Camera)` (kind 5,
+  `ModCameraState`, 40 bytes: pose, fov, a numeric director id — 0 none, 1 freefly, 2 follow, 3 campath, 4 action,
+  5 mod, 255 other — `FollowedId` and flags cut/first-person/driving/controllable/mod-controlled). The guest import
+  is `state_read` (the existing name; the table above says `read_state`). New `IModHost` members have default
+  bodies that refuse, so a host without a camera grants nothing.
+- **Demo time control (the 2026-12-17 addition).** `ReplaySeek/SetSpeed/SetPaused/Step/At/AtClear` and
+  `ReadState(Replay)` (kind 6, `ModReplayState`), imports `demo_seek/speed/pause/step/at/at_clear`, behind a separate
+  `replay_control` capability. Allowed only in `ModViewContext.LocalReplay`: a replay this process hosts with no
+  other peer connected and no capture render; the game backend reaches only the local `DemoPlayback`, so a relay
+  viewer or a live client has no timeline to move even past the gate. `demo_at` triggers are the mod's own
+  (a separate `ReplayTriggerSchedule`), carry a numeric tag, and arrive as client event `mod_event(-1, …)` (the first
+  client event id); they never run console commands and a mod cannot see the player's `demo_at` list.
+- **Where.** Policy, Godot-free: `src/VortexArena.Modding/ModPresentationControl.cs` (gate per `ModViewContext`,
+  token buckets, NaN/clamp, one pose per frame, release on detach). Capability gate: `ModClientSession.GatedHost`.
+  Imports: `WasmModSandbox`. The `mod` director: `src/VortexArena.Net/Camera/ModPoseDirector.cs`. Game backend:
+  `game/net/NetGame.ModCamera.cs` (context classification, the director override ahead of `cl_camera_director` —
+  never a cvar write — and the trigger schedule). `game/modding/ModLayer.cs` brackets each mod frame. Tests:
+  `tests/VortexArena.Tests/Modding/ModCameraApiTests.cs`, `ModPoseDirectorTests.cs`.
+- **Rates.** Director requests 2/s burst 4 (a refused name still costs a token, so names cannot be probed faster);
+  seek + step 4/s burst 8; speed + pause 10/s; triggers 16/s, at most 64 held; step clamped ±720 ticks; speed ±4.
+- **Blend.** `blendMs` > 0 while the `mod` director is already active = a host blend from the pose on screen; taking
+  the view over from another director uses the host's switch transition (0.3 s), or a cut when `blendMs` is 0.
+- **Relay.** There is no relay-viewer flag on the client yet (T80 F2), so a relay viewer is classified as a live
+  observer (`Spectating`): camera allowed, time control refused — the same answer `RelayViewer` gives.
+- **Developer mods** (`mod_load`, the player's own file) have both capabilities, like `sound`.
+- **Not done:** the `ReadState(Entity)` clock move to `RemoteRenderTime` noted above (a mod aiming at a player still
+  aims about a snapshot behind where it is drawn).
 
 ---
 

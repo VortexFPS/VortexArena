@@ -1,4 +1,5 @@
 // The C# guest library for the Vortex mod interface, version 1. Reference: ../../ABI.md.
+// [T75] Camera and Replay: the camera / replay_control capabilities (2026-12-17).
 // This code runs INSIDE the sandbox, compiled to WebAssembly by NativeAOT-LLVM. It is not part of the
 // game's own build (the host project excludes modding-sdk/ from compilation).
 using System.Runtime.InteropServices;
@@ -37,6 +38,166 @@ public static unsafe partial class Native
 
     [DllImport(Module, EntryPoint = "send_to_server"), WasmImportLinkage]
     public static extern int SendToServer(byte* ptr, int len);
+
+    // Camera ("camera" capability) and local replay control ("replay_control"). See ABI.md, "Camera and replay
+    // control". A module that imports these loads on any client that provides them; without the capability they
+    // answer 0.
+
+    [DllImport(Module, EntryPoint = "camera_request_director"), WasmImportLinkage]
+    public static extern int CameraRequestDirector(byte* ptr, int len);
+
+    [DllImport(Module, EntryPoint = "camera_set_pose"), WasmImportLinkage]
+    public static extern int CameraSetPose(CameraPose* pose, int blendMs);
+
+    [DllImport(Module, EntryPoint = "camera_release"), WasmImportLinkage]
+    public static extern int CameraRelease();
+
+    [DllImport(Module, EntryPoint = "demo_seek"), WasmImportLinkage]
+    public static extern int DemoSeek(double seconds);
+
+    [DllImport(Module, EntryPoint = "demo_speed"), WasmImportLinkage]
+    public static extern int DemoSpeed(float speed);
+
+    [DllImport(Module, EntryPoint = "demo_pause"), WasmImportLinkage]
+    public static extern int DemoPause(int paused);
+
+    [DllImport(Module, EntryPoint = "demo_step"), WasmImportLinkage]
+    public static extern int DemoStep(int ticks);
+
+    [DllImport(Module, EntryPoint = "demo_at"), WasmImportLinkage]
+    public static extern int DemoAt(double seconds, int tag);
+
+    [DllImport(Module, EntryPoint = "demo_at_clear"), WasmImportLinkage]
+    public static extern int DemoAtClear();
+}
+
+/// <summary>The view as presented this frame (state_read kind 5). Quake axes; positive pitch looks down.</summary>
+[StructLayout(LayoutKind.Sequential, Pack = 4)]
+public struct CameraState
+{
+    public float OriginX, OriginY, OriginZ;
+    public float Pitch, Yaw, Roll;
+    /// <summary>The fov cvar's unit (horizontal at 4:3); 0 = unknown.</summary>
+    public float Fov;
+    /// <summary>A <see cref="CameraDirector"/>.</summary>
+    public int Director;
+    public int FollowedId;
+    /// <summary><see cref="CameraFlags"/>.</summary>
+    public int Flags;
+
+    public readonly bool Controllable => (Flags & (int)CameraFlags.Controllable) != 0;
+    public readonly bool Mine => (Flags & (int)CameraFlags.ModControlled) != 0;
+}
+
+/// <summary>The argument of <see cref="Camera.SetPose"/>.</summary>
+[StructLayout(LayoutKind.Sequential, Pack = 4)]
+public struct CameraPose
+{
+    public float OriginX, OriginY, OriginZ;
+    public float Pitch, Yaw, Roll;
+    /// <summary>0 = the player's own fov; otherwise 10..130.</summary>
+    public float Fov;
+}
+
+public enum CameraDirector { None = 0, FreeFly = 1, Follow = 2, Campath = 3, Action = 4, Mod = 5, Other = 255 }
+
+[Flags]
+public enum CameraFlags { None = 0, CutThisFrame = 1, FirstPerson = 2, DirectorDriving = 4, Controllable = 8, ModControlled = 16 }
+
+/// <summary>The local demo playhead (state_read kind 6). Seconds from the start of the demo.</summary>
+[StructLayout(LayoutKind.Sequential, Pack = 4)]
+public struct ReplayState
+{
+    public double Time, Duration;
+    public float Speed, TickSeconds;
+    public int Flags, DiscontinuityGeneration;
+
+    public readonly bool Paused => (Flags & 1) != 0;
+    public readonly bool EndReached => (Flags & 2) != 0;
+    public readonly bool Controllable => (Flags & 4) != 0;
+}
+
+/// <summary>The payload of client event -1 (<see cref="ClientEvents.ReplayTrigger"/>).</summary>
+[StructLayout(LayoutKind.Sequential, Pack = 4)]
+public struct ReplayTriggerEvent
+{
+    public int Tag, Reserved;
+    public double Seconds;
+}
+
+/// <summary>Event ids the client raises through mod_event (below zero; a server half's ids are zero or above).</summary>
+public static class ClientEvents
+{
+    public const int ReplayTrigger = -1;
+}
+
+/// <summary>
+/// The viewer's camera ("camera" capability). Works while the player spectates, watches a relay or plays a demo -
+/// never while they play. Every method returns false when refused; a refusal is never fatal.
+/// </summary>
+public static unsafe class Camera
+{
+    /// <summary>The view this frame, or false without the capability.</summary>
+    public static bool TryGet(out CameraState state)
+    {
+        CameraState value = default;
+        int written = Native.StateRead(5, 0, &value, sizeof(CameraState));
+        state = value;
+        return written > 0;
+    }
+
+    /// <summary>Run a registered director: "freefly", "follow", "campath" (2 a second at most).</summary>
+    public static bool RequestDirector(string name)
+    {
+        Span<byte> utf8 = stackalloc byte[64];
+        int length = Mod.Encode(name, utf8);
+        fixed (byte* p = utf8) return Native.CameraRequestDirector(p, length) != 0;
+    }
+
+    /// <summary>Show this pose; <paramref name="blendMs"/> 0 cuts, else glides (at most 2000 ms). Once a frame.</summary>
+    public static bool SetPose(in CameraPose pose, int blendMs = 0)
+    {
+        CameraPose copy = pose;
+        return Native.CameraSetPose(&copy, blendMs) != 0;
+    }
+
+    /// <summary>Give the view back to the player.</summary>
+    public static bool Release() => Native.CameraRelease() != 0;
+}
+
+/// <summary>
+/// The demo playhead ("replay_control" capability), only while the player watches a demo on their own: never on a
+/// relay, a shared replay or a live match. Every method returns false when refused.
+/// </summary>
+public static unsafe class Replay
+{
+    public static bool TryGet(out ReplayState state)
+    {
+        ReplayState value = default;
+        int written = Native.StateRead(6, 0, &value, sizeof(ReplayState));
+        state = value;
+        return written > 0;
+    }
+
+    public static bool Seek(double seconds) => Native.DemoSeek(seconds) != 0;
+    public static bool SetSpeed(float speed) => Native.DemoSpeed(speed) != 0;
+    public static bool Pause(bool paused = true) => Native.DemoPause(paused ? 1 : 0) != 0;
+    public static bool Step(int ticks = 1) => Native.DemoStep(ticks) != 0;
+
+    /// <summary>Get <see cref="ClientEvents.ReplayTrigger"/> with <paramref name="tag"/> when play crosses <paramref name="seconds"/>.</summary>
+    public static bool At(double seconds, int tag) => Native.DemoAt(seconds, tag) != 0;
+
+    /// <summary>Remove this mod's triggers; returns how many there were.</summary>
+    public static int ClearTriggers() => Native.DemoAtClear();
+
+    /// <summary>Decode a <see cref="ClientEvents.ReplayTrigger"/> payload.</summary>
+    public static bool TryReadTrigger(int id, byte* payload, int length, out ReplayTriggerEvent trigger)
+    {
+        trigger = default;
+        if (id != ClientEvents.ReplayTrigger || length < sizeof(ReplayTriggerEvent)) return false;
+        trigger = *(ReplayTriggerEvent*)payload;
+        return true;
+    }
 }
 
 [StructLayout(LayoutKind.Sequential, Pack = 4)]

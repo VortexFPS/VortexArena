@@ -8,6 +8,9 @@ player's machine.
   budgets. Language-neutral; read this first.
 - [`csharp/Vortex.Modding/`](csharp/Vortex.Modding/) — the C# library over that interface.
 - [`csharp/templates/hello-hud/`](csharp/templates/hello-hud/) — a minimal working mod (a speedometer).
+- [`csharp/templates/orbit-cam/`](csharp/templates/orbit-cam/) — a camera mod (T75): orbits the followed player,
+  and slows a demo down at a moment it marked. Uses the `camera` and `replay_control` capabilities. Not yet
+  built or run in a game: the host side is unit-tested against WebAssembly-text modules only.
 
 Design and security model: [`planning/specs/modding.md`](../planning/specs/modding.md).
 

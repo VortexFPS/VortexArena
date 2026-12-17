@@ -60,6 +60,14 @@ public sealed class ModClientSession : IDisposable
     /// </summary>
     public bool CompileOffThread { get; init; }
 
+    /// <summary>
+    /// [T75] The camera / replay-control policy for this session's mod, or null when the host offers neither (every
+    /// such request is then refused by <see cref="IModHost"/>'s defaults). The session brackets each mod frame with
+    /// it, delivers its client events, and detaches it whenever the mod stops - for every reason, faults included -
+    /// so a mod's hold on the camera or the playhead never outlives the mod.
+    /// </summary>
+    public ModPresentationControl? Presentation { get; init; }
+
     /// <summary>True while a worker thread is compiling the module of the current offer.</summary>
     public bool IsPreparing => _pending is not null;
 
@@ -107,7 +115,16 @@ public sealed class ModClientSession : IDisposable
             // False without being disabled only means the mod exports no mod_event: the message is dropped.
             if (!Sandbox.Event(id, payload) && Sandbox.State == ModSandboxState.Disabled) break;
         }
+        if (Presentation is { } presentation)
+        {
+            // [T75] Client events (replay triggers) need no "net" capability: they come from this client, not a server.
+            presentation.BeginFrame();
+            for (int i = 0; i < MaxEventsPerFrame && Sandbox.State == ModSandboxState.Running
+                            && presentation.TryDequeueEvent(out int id, out byte[] payload); i++)
+                Sandbox.Event(id, payload);
+        }
         if (Sandbox.State == ModSandboxState.Running) Sandbox.Frame(deltaSeconds);
+        if (Sandbox.State == ModSandboxState.Running) Presentation?.EndFrame();
 
         if (Sandbox.State == ModSandboxState.Disabled)
         {
@@ -290,6 +307,8 @@ public sealed class ModClientSession : IDisposable
             sandbox.Shutdown();
             sandbox.Dispose();
         }
+        // [T75] After mod_shutdown, which may still have asked for the camera: whatever it holds goes back now.
+        Presentation?.Detach();
         if (plan is not null) Unloaded?.Invoke(plan);
     }
 
@@ -339,7 +358,25 @@ public sealed class ModClientSession : IDisposable
         }
 
         public void Log(ModLogLevel level, string message) => Host.Log(level, message);
-        public int ReadState(ModStateKind kind, int index, Span<byte> destination) => Host.ReadState(kind, index, destination);
+        public int ReadState(ModStateKind kind, int index, Span<byte> destination) => kind switch
+        {
+            ModStateKind.Camera when !Has(ModCapabilities.Camera) => -1,
+            ModStateKind.Replay when !Has(ModCapabilities.ReplayControl) => -1,
+            _ => Host.ReadState(kind, index, destination),
+        };
+
+        // [T75] Camera and replay control: refused (0) unless the manifest declared the capability. The player was
+        // shown that capability in the consent prompt; an undeclared one is simply absent.
+        private bool Has(string capability) => Manifest is { } manifest && manifest.HasCapability(capability);
+        public int CameraRequestDirector(string name) => Has(ModCapabilities.Camera) ? Host.CameraRequestDirector(name) : 0;
+        public int CameraSetPose(in ModCameraPose pose, int blendMs) => Has(ModCapabilities.Camera) ? Host.CameraSetPose(pose, blendMs) : 0;
+        public int CameraRelease() => Has(ModCapabilities.Camera) ? Host.CameraRelease() : 0;
+        public int ReplaySeek(double seconds) => Has(ModCapabilities.ReplayControl) ? Host.ReplaySeek(seconds) : 0;
+        public int ReplaySetSpeed(float speed) => Has(ModCapabilities.ReplayControl) ? Host.ReplaySetSpeed(speed) : 0;
+        public int ReplaySetPaused(bool paused) => Has(ModCapabilities.ReplayControl) ? Host.ReplaySetPaused(paused) : 0;
+        public int ReplayStep(int ticks) => Has(ModCapabilities.ReplayControl) ? Host.ReplayStep(ticks) : 0;
+        public int ReplayAt(double seconds, int tag) => Has(ModCapabilities.ReplayControl) ? Host.ReplayAt(seconds, tag) : 0;
+        public int ReplayAtClear() => Has(ModCapabilities.ReplayControl) ? Host.ReplayAtClear() : 0;
         public int EntityCount => Host.EntityCount;
         public bool TryGetCvar(string name, out string value) => Host.TryGetCvar(name, out value);
         public int ResolveAsset(ModAssetKind kind, string path) =>

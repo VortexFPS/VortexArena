@@ -88,6 +88,9 @@ public partial class ModConsentPrompt : PanelContainer
         body.Append("\nIt runs in a sandbox. It can draw on your screen");
         if (manifest.HasCapability(ModCapabilities.Sound)) body.Append(", play sounds");
         if (manifest.HasCapability(ModCapabilities.Net)) body.Append(", exchange messages with this server");
+        // [T75] Presentation only, and the prompt says where: never the player's own view while playing.
+        if (manifest.HasCapability(ModCapabilities.Camera)) body.Append(", move your camera while you spectate or watch a replay");
+        if (manifest.HasCapability(ModCapabilities.ReplayControl)) body.Append(", seek and pause demos you play on your own");
         body.Append(" and read the game state your HUD shows. It cannot read or write files, open network connections or run programs.\n");
 
         body.Append(request.DownloadBytes > 0

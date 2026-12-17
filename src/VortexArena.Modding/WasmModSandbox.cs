@@ -490,6 +490,16 @@ public sealed class WasmModSandbox : IDisposable
         ["text_width"] = "(i32,f32,i32,i32)->f32",
         ["time_now"] = "()->f64",
         ["send_to_server"] = "(i32,i32)->i32",
+        // [T75] camera (capability "camera") and local replay time control (capability "replay_control").
+        ["camera_request_director"] = "(i32,i32)->i32",
+        ["camera_set_pose"] = "(i32,i32)->i32",
+        ["camera_release"] = "()->i32",
+        ["demo_seek"] = "(f64)->i32",
+        ["demo_speed"] = "(f32)->i32",
+        ["demo_pause"] = "(i32)->i32",
+        ["demo_step"] = "(i32)->i32",
+        ["demo_at"] = "(f64,i32)->i32",
+        ["demo_at_clear"] = "()->i32",
     };
 
     private void DefineVortexImports()
@@ -536,6 +546,27 @@ public sealed class WasmModSandbox : IDisposable
 
         _linker.DefineFunction(m, "send_to_server", (Caller caller, int ptr, int len) =>
             _host.SendToServer(GuestBytes(caller, ptr, len, Limits.MaxCommandBytes)) ? 1 : 0);
+
+        // [T75] Camera and replay control. The pointers are checked like every other one (a bad one is an ABI
+        // violation and disables the mod); every VALUE problem - a NaN, a name that is not a director, the wrong
+        // moment - is the host's plain 0, because the guest may legitimately not know the client's state yet.
+        _linker.DefineFunction(m, "camera_request_director", (Caller caller, int ptr, int len) =>
+            _host.CameraRequestDirector(GuestString(caller, ptr, len)));
+
+        _linker.DefineFunction(m, "camera_set_pose", (Caller caller, int ptr, int blendMs) =>
+        {
+            ReadOnlySpan<byte> bytes = GuestBytes(caller, ptr, Marshal.SizeOf<ModCameraPose>(), Limits.MaxCommandBytes);
+            ModCameraPose pose = MemoryMarshal.Read<ModCameraPose>(bytes);
+            return _host.CameraSetPose(pose, blendMs);
+        });
+
+        _linker.DefineFunction(m, "camera_release", () => _host.CameraRelease());
+        _linker.DefineFunction(m, "demo_seek", (double seconds) => _host.ReplaySeek(seconds));
+        _linker.DefineFunction(m, "demo_speed", (float speed) => _host.ReplaySetSpeed(speed));
+        _linker.DefineFunction(m, "demo_pause", (int paused) => _host.ReplaySetPaused(paused != 0));
+        _linker.DefineFunction(m, "demo_step", (int ticks) => _host.ReplayStep(ticks));
+        _linker.DefineFunction(m, "demo_at", (double seconds, int tag) => _host.ReplayAt(seconds, tag));
+        _linker.DefineFunction(m, "demo_at_clear", () => _host.ReplayAtClear());
     }
 
     private void Instantiate()

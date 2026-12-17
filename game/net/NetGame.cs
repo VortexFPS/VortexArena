@@ -2070,6 +2070,7 @@ public sealed partial class NetGame : Node3D
         mods.MatchProvider = ModMatch;
         mods.TimeProvider = () => _client?.LatestServerTime ?? 0.0;
         mods.SoundLoader = path => _assets?.LoadSound(path);
+        WireModPresentation(mods); // [T75] mod camera + local replay control (NetGame.ModCamera.cs)
     }
 
     /// <summary>Takes this match's state away from the mod layer again - unless a newer match has already installed its own.</summary>
@@ -2083,6 +2084,7 @@ public sealed partial class NetGame : Node3D
         mods.MatchProvider = null;
         mods.TimeProvider = null;
         mods.SoundLoader = null;
+        UnwireModPresentation(mods); // [T75]
     }
 
     private ModLocalPlayerState? ModLocalPlayer()

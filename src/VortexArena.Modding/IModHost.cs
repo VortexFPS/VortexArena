@@ -37,6 +37,52 @@ public interface IModHost : IModCommandSink
 
     /// <summary>Queues a message for the server half of the mod. Returns false when it was dropped (rate limit).</summary>
     bool SendToServer(ReadOnlySpan<byte> payload);
+
+    // ---- [T75] camera (capability "camera"; owner approval 2026-12-17, demo-replay-and-spectator.md §8) ----------
+    //
+    // Presentation only: these move the local viewer's view and nothing else - no input, no simulation, no server
+    // traffic, nothing a recording sees. Refused (0), never queued, while the player is playing; every refusal is a
+    // plain 0 and never disables the mod. The defaults refuse, so a host that has no camera grants nothing.
+    // The policy (gate, rate limits, value checks, release on unload) is ModPresentationControl.
+
+    /// <summary>Ask for a REGISTERED camera director by name (<c>freefly</c>, <c>follow</c>, <c>campath</c>, ...), as if
+    /// the user had typed <c>camera_director</c>, for as long as the mod runs. 1 = accepted, 0 = refused (gate, unknown
+    /// name, rate: 2 a second, burst 4).</summary>
+    int CameraRequestDirector(string name) => 0;
+
+    /// <summary>Present <paramref name="pose"/> through the host's own <c>mod</c> director. <paramref name="blendMs"/>
+    /// 0 = cut, else a blend clamped to 2000 ms. NaN or infinite values are refused; the origin is clamped to the map,
+    /// the fov to 10..130 (0 = the viewer's). The last call in a rendered frame wins. 1 = accepted, 0 = refused.</summary>
+    int CameraSetPose(in ModCameraPose pose, int blendMs) => 0;
+
+    /// <summary>Give the view back to the user's own director or the game camera. Also implicit when the mod stops,
+    /// on a map change and when the gate closes. 1 = the mod had the camera, 0 = it did not.</summary>
+    int CameraRelease() => 0;
+
+    // ---- [T75] local replay time control (capability "replay_control"; owner approval 2026-12-17) ----------------
+    //
+    // Only while the client is playing a demo on its own: never on a relay, a shared replay, a live match, or in a
+    // video-capture render (which owns the playhead). Rate limited; refusals are 0.
+
+    /// <summary>Jump the playhead to <paramref name="seconds"/> (clamped to the demo). 1 = done, 0 = refused.</summary>
+    int ReplaySeek(double seconds) => 0;
+
+    /// <summary>Set the playhead rate (negative rewinds; 0 pauses; clamped to ±4). 1 = done, 0 = refused.</summary>
+    int ReplaySetSpeed(float speed) => 0;
+
+    /// <summary>Pause (non-zero) or resume forward play (0). 1 = done, 0 = refused.</summary>
+    int ReplaySetPaused(bool paused) => 0;
+
+    /// <summary>Pause and step by recorded ticks (clamped to ±720). 1 = moved, 0 = refused or nothing moved.</summary>
+    int ReplayStep(int ticks) => 0;
+
+    /// <summary>Deliver <see cref="ModClientEvent.ReplayTrigger"/> with <paramref name="tag"/> when forward play crosses
+    /// <paramref name="seconds"/> (re-armed by seeking back before it, like <c>demo_at</c>). At most 64 at once.
+    /// 1 = registered, 0 = refused.</summary>
+    int ReplayAt(double seconds, int tag) => 0;
+
+    /// <summary>Remove every trigger this mod registered. Returns how many there were.</summary>
+    int ReplayAtClear() => 0;
 }
 
 /// <summary>Receives the decoded per-frame command buffer. Coordinates are in the virtual 2D space.</summary>

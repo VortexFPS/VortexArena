@@ -223,6 +223,8 @@ with the client offering both for as long as mods built against the old one exis
 | `text_width` | `(font, size: f32, ptr, len) → f32` | Measure a string. |
 | `time_now` | `() → f64` | Game time in seconds. The only clock. |
 | `send_to_server` | `(ptr, len) → i32` | Queue a message to the server half of the mod; 0 if dropped (not running under a server's offer, no `net` capability, over 1,024 bytes, or over the rate limit - §9.5). |
+| `camera_request_director`, `camera_set_pose`, `camera_release` | see ABI.md | [T75, 2026-12-17] The mod camera API (`camera` capability), as approved in `demo-replay-and-spectator.md` §8. |
+| `demo_seek`, `demo_speed`, `demo_pause`, `demo_step`, `demo_at`, `demo_at_clear` | see ABI.md | [T75, 2026-12-17] Local replay time control (`replay_control` capability): only in a replay this client plays alone. |
 
 There is no filesystem, socket, process, environment or wall-clock import, and none can be added without
 changing `IModHost` — the interface *is* the capability list.
@@ -391,7 +393,7 @@ ModManifest {
   limits       : { maxMemoryBytes?, frameBudgetMs? }   // requests; the client clamps them (ModLimits.ClampTo)
   consent      : { title, description, author, url? }  // shown to the player before any download
   required     : bool          // true = the server will not let a client play without the mod
-  capabilities : string[]      // what the mod uses beyond drawing: "net", "sound"
+  capabilities : string[]      // what the mod uses beyond drawing: "net", "sound", "camera", "replay_control"
 }
 Artifact { name, sizeBytes, sha256, url? }
 ```
@@ -403,7 +405,10 @@ Artifact { name, sizeBytes, sha256, url? }
   declared is not available: `send_to_server` answers 0, sound ids resolve to 0, `PlaySound` commands are
   dropped. A manifest naming a capability this client does not know is refused, because the client could
   not show the player what they would be agreeing to. The capabilities never add anything to `IModHost`
-  — they can only switch members of it off.
+  — they can only switch members of it off. [T75, 2026-12-17] `camera` (move the viewer's camera while spectating or in a
+  replay) and `replay_control` (drive the playhead of a demo the player plays alone) gate the camera and demo
+  members the owner approved on 2026-12-17; the policy behind both is `ModPresentationControl` (gate by viewing
+  context, rate limits, value checks, release when the mod stops). A developer-loaded mod (`mod_load`) has both.
 - **`required`** is acted on by the server, not the client (§9.4).
 - A server builds its manifest from the files themselves (`ModOffer.FromFiles`): it hashes each one and
   then runs the result through the same strict parser clients use, so a mod no client would accept is
@@ -644,6 +649,9 @@ Added when the flow was connected and first run (2026-10-08, later the same day)
 | Client requests files to exhaust the server | Only the manifest's files, each once per offer, at a capped upload rate | yes |
 | Archive bomb inside an asset pack | Entry-count and expanded-size limits at mount time | **not built** (packs are not mounted yet, MS-6) |
 | State bleed between matches | Fresh sandbox per match; a level change stops the mod | yes |
+| A mod takes the player's own eye, or keeps the camera after it should not | `camera` capability; refused while playing and in a capture render; released when the gate closes, the session ends or the mod stops for any reason (`ModPresentationControl`) | yes (`ModCameraApiTests`) |
+| A mod moves a shared timeline (relay, multi-viewer replay, live) | `replay_control` capability; only `ModViewContext.LocalReplay`, and the backend reaches only the local `DemoPlayback` | yes (gate); the context classification is game code, not unit-tested |
+| Camera / replay request floods, NaN or absurd values | Per-call token buckets (directors 2/s, seeks+steps 4/s, speed+pause 10/s, triggers 16/s and 64 at once); one pose per frame; non-finite values refused, the rest clamped | yes |
 | A planted or altered compiled module in the compile cache | Separate directory no download reaches; names computed by the client; a keyed checksum on every entry; Wasmtime's own version and settings check; anything doubtful is deleted and recompiled (§4.1) | yes |
 | A required mod used to lock the operator out of their own server, or to take a dedicated server down | Never enforced against the host's own client (§9.7, item 13) | seen in a two-process run; no unit test (the code is in `game/net`) |
 | Signal-handler conflict between Wasmtime, .NET and Godot | Mach ports off on macOS | **Windows x64: tested inside Godot 2026-10-08** - abort, out-of-bounds read, unbounded recursion and an endless loop each disabled the mod and the match carried on. Linux and macOS: not tested |

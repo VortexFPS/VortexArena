@@ -175,6 +175,18 @@ public static class EditorDecorShader
     private static Shader? _doubleSidedLitShader;
     private static Shader? _translucentGlassShader;
 
+#if DEBUG
+    internal static void ReleaseReviewShaders()
+    {
+        _litShader?.Dispose();
+        _atlasShader?.Dispose();
+        _flatShader?.Dispose();
+        _doubleSidedLitShader?.Dispose();
+        _translucentGlassShader?.Dispose();
+        _litShader = _atlasShader = _flatShader = _doubleSidedLitShader = _translucentGlassShader = null;
+    }
+#endif
+
     /// <summary>Cached real-time PBR/Lambert lit decoration shader (UV2 = blend mask).</summary>
     public static Shader LitInstance => _litShader ??= new Shader { Code = LitCode };
 

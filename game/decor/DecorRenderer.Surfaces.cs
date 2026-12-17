@@ -10,6 +10,27 @@ public sealed partial class DecorRenderer
     // Fixed library, loaded once per application and shared by all rooms and LODs.
     private static readonly Dictionary<string,ImageTexture?> SurfaceLibrary = new();
 
+#if DEBUG
+    // Only the isolated review process may drain these shared caches. Normal
+    // map switches can have two live worlds sharing a library during handoff.
+    internal static void ReleaseReviewLibrary()
+    {
+        foreach (var image in SurfaceLibrary.Values) image?.Dispose();
+        SurfaceLibrary.Clear();
+        foreach (var pair in MaterialMaps.Values)
+        {
+            pair.Color.Dispose();
+            pair.Relief.Dispose();
+        }
+        MaterialMaps.Clear();
+        _weatherAtlas?.Dispose();
+        _weatherAtlas = null;
+        _airShader?.Dispose();
+        _airShader = null;
+        EditorDecorShader.ReleaseReviewShaders();
+    }
+#endif
+
     private static ImageTexture? LoadSurface(string id)
     {
         string path = Path.Combine(DataPaths.ContentRoot, "decor", "surfaces", id + ".png");

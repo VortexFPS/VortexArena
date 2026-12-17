@@ -31,9 +31,38 @@ public partial class DecorReview : Node3D
 
     private bool _measure, _reel, _mist;
 
+    private readonly System.Diagnostics.Stopwatch _shutdown = new();
+
     public override async void _Ready()
     {
+        int result = 0;
         try
+        {
+            await RunReview();
+        }
+        catch (Exception e)
+        {
+            GD.PushError(e.ToString());
+            result = 1;
+        }
+        try
+        {
+            // Return from the capture task first. Its state machine holds the
+            // loader and last map alive for the entire duration of RunReview.
+            await ShutdownReview();
+        }
+        catch (Exception e)
+        {
+            GD.PushError(e.ToString());
+            result = 1;
+        }
+        GD.Print($"[Review] Finished result={result} cleanupMs={_shutdown.ElapsedMilliseconds}");
+        GetTree().Quit(result);
+    }
+
+    private async Task RunReview()
+    {
+        using (var files = new VirtualFileSystem())
         {
             string output = ProjectSettings.GlobalizePath("res://screenshots");
             Directory.CreateDirectory(output);
@@ -55,7 +84,6 @@ public partial class DecorReview : Node3D
             }
             if (args.Length == 0) throw new ArgumentException("Expected maps [themes] [spawn index] [panel|survey|platform]");
             string data = DataPaths.Resolve("res://data");
-            using var files = new VirtualFileSystem();
             files.MountContentRoot(data);
             var assets = new AssetLoader(files);
             var catalog = DecorThemeCatalog.LoadFromDirectories([Path.Combine(data, "decor", "themes")]);
@@ -198,7 +226,8 @@ public partial class DecorReview : Node3D
                     // Capture completes inside FramePostDraw. Unload on the
                     // scene thread's next tick, outside the rendering callback.
                     await ToSignal(GetTree(), SceneTree.SignalName.ProcessFrame);
-                    GD.Print("[Review] Releasing scene");
+                    var release = System.Diagnostics.Stopwatch.StartNew();
+                    GD.Print($"[Review] Releasing scene map={map} children={GetChildCount()}");
                     renderer.Clear();
                     renderer.QueueFree();
                     world.QueueFree();
@@ -208,24 +237,52 @@ public partial class DecorReview : Node3D
                     await ToSignal(GetTree(), SceneTree.SignalName.ProcessFrame);
                     await ToSignal(RenderingServer.Singleton, RenderingServer.SignalName.FramePostDraw);
                     await ToSignal(GetTree(), SceneTree.SignalName.ProcessFrame);
+                    if (IsInstanceValid(renderer) || IsInstanceValid(world))
+                        throw new InvalidOperationException($"Review nodes still alive after releasing {map}.");
+                    GD.Print($"[Review] Map released map={map} children={GetChildCount()} ms={release.ElapsedMilliseconds}");
                 }
             }
             if (cycle)
                 File.WriteAllText(Path.Combine(output, fullRun ? "decor-cycle.json" : "decor-cycle-partial.json"),
                     System.Text.Json.JsonSerializer.Serialize(captures));
-            // Release deferred Godot wrappers while the main loop still drains
-            // rendering commands. Never make timing measurements during cleanup.
-            GC.Collect();
-            await ToSignal(GetTree(), SceneTree.SignalName.ProcessFrame);
-            await ToSignal(GetTree(), SceneTree.SignalName.ProcessFrame);
-            GD.Print("[Review] Finished");
-            GetTree().Quit();
         }
-        catch (Exception e)
+    }
+
+    private async Task ShutdownReview()
+    {
+        _shutdown.Restart();
+        var tree = GetTree();
+        await ToSignal(tree, SceneTree.SignalName.ProcessFrame);
+        if (_measure) RenderingServer.ViewportSetMeasureRenderTime(GetViewport().GetViewportRid(), false);
+        foreach (var node in GetChildren()) node.QueueFree();
+        await ToSignal(tree, SceneTree.SignalName.ProcessFrame);
+        await ToSignal(RenderingServer.Singleton, RenderingServer.SignalName.FramePostDraw);
+        await ToSignal(tree, SceneTree.SignalName.ProcessFrame);
+        if (GetChildCount() != 0) throw new InvalidOperationException("Review scene did not drain.");
+        _env.Dispose();
+        DecorRenderer.ReleaseReviewLibrary();
+        GD.Print($"[Review] Released camera, materials and render targets ms={_shutdown.ElapsedMilliseconds}");
+
+        // A synchronous wait here can deadlock when a Godot wrapper finalizer
+        // needs to queue a render command. Keep pumping frames until the
+        // already unreachable resources have gone through the finalizer queue.
+        GC.Collect();
+        var drain = Task.Run(GC.WaitForPendingFinalizers);
+        while (!drain.IsCompleted)
         {
-            GD.PushError(e.ToString());
-            GetTree().Quit(1);
+            if (_shutdown.Elapsed.TotalSeconds > 20)
+                throw new TimeoutException("Review finalizer queue did not drain.");
+            await ToSignal(tree, SceneTree.SignalName.ProcessFrame);
         }
+        await drain;
+        await ToSignal(RenderingServer.Singleton, RenderingServer.SignalName.FramePostDraw);
+        await ToSignal(tree, SceneTree.SignalName.ProcessFrame);
+        GD.Print($"[Review] Finalizers and final draw drained ms={_shutdown.ElapsedMilliseconds} children={GetChildCount()}");
+    }
+
+    public override void _ExitTree()
+    {
+        GD.Print($"[Review] Exit tree ms={_shutdown.ElapsedMilliseconds}");
     }
 
     // A submodel (for example, a mode-specific wall) is excluded from the

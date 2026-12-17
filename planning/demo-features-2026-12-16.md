@@ -156,12 +156,17 @@ Legend: **D** = designed in a doc only; **I** = implemented in code; **T** = imp
 - **WT-H `video-capture`** (T65; prerequisite for frag movies and clip dumps): `VideoCaptureHook`, the `--capture-*` flags, and fixed-step drive with sv_threaded forced to 0. It can run in parallel with D after A.
   - **Status (2026-12-17, branch `demo/capture-hardening`):** capture hardening toward bit-identical frames done in
     code (video-capture.md §11.7 "Hardening"): shader `TIME` rewrite is a tokenizer (comments, strings, members,
-    includes, `.tres`), registered at boot before any shader; scene/file shaders adopted at runtime; particle
+    includes), registered at boot before any shader; scene/file shaders adopted at runtime; particle
     preprocess pinned to whole steps and scene particles reseeded on restart and restarted at the seek; rehearsal
     always on (owner default, the only kind) plus a clip asset scan that preloads models/sounds from the demo; audit
     extended to `src/` visual code with per-line `// capture-audit:` reasons and no vacuous pass; the session's
-    camera tunables pinned onto the render child. Open: `game/legacy` presentation not audited (needed before `.dem`
-    capture), nothing verified on a real engine yet.
+    camera tunables pinned onto the render child. Review round (same day): no `.tres` text rewrite (dead code; resource
+    shaders are rewritten on the loaded `Shader`), declaration on its own lines, include-only shaders declare at top
+    level, materials re-checked in the same frame and swept at every seek, particle seeds drawn in node-path order and
+    reparented emitters re-watched, preload after the view setup and fully guarded, view tunables (`chase_active`, bob,
+    smoothing, zoom, weapon model) pinned too, audit covers `game/net` + every game folder (scanned or listed with a
+    reason), per-site shader check, no file-wide audit notes. Open: `game/legacy` presentation not audited (needed
+    before `.dem` capture), nothing verified on a real engine yet.
 
 **Suggested order:** A ∥ B ∥ F (the private-server part) → C → D ∥ E ∥ G ∥ H → F (relay streaming and HUD) → bookmarks and clip-dump integration. Rebase each worktree onto main often. Keep shared interfaces (`IReplayTimeline`, `ICameraDirector`) frozen after A and B merge.
 

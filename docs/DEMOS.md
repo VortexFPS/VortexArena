@@ -229,15 +229,20 @@ What the capture does for it (spec `video-capture.md` §11.7):
   clock (frames since the seek) instead of the wall clock while capturing. So do animated surfaces: scrolling and
   rotating textures, animated (flipbook) textures, waving and bulging surfaces, water and warp-zone ripples, which
   normally run on the engine's own clock (the frames since the game started, which differ between two renders).
-  That includes shaders that come with a scene or a model file rather than from the game's code.
-- **Particles.** Every particle system gets a fixed seed, steps exactly once per captured frame, and pre-warms
-  (`preprocess`) for a fixed number of steps. A particle effect that is part of a scene restarts with a new seed at
+  That includes shaders that come with a scene or a model file rather than from the game's code, as long as the
+  material is on its node when the node appears, is set in the same frame, or is set before the capture's seek; a
+  material a scene script swaps in on a later frame during the clip itself keeps the engine clock until the next
+  seek.
+- **Particles.** Every particle system gets a fixed seed, steps on a fixed pattern of captured frames (once per
+  frame, or every other frame for a 30 fps system in a 60 fps capture: a system whose own rate divides the capture
+  rate keeps it), and pre-warms (`preprocess`) for a fixed number of steps. A particle effect that is part of a scene restarts with a new seed at
   the capture's seek and whenever the scene restarts it, so it looks the same at a given clip frame in every
   render.
 - **The camera you previewed.** The capture runs in a fresh game process that reads only your saved settings, so
-  the session that starts it passes its current camera settings along (the action camera's `cl_actioncam_*`, the
-  follow camera's re-acquire grace, `fov`, the chase offsets): a capture frames the clip the way the preview did,
-  saved or not.
+  the session that starts it passes its current camera and view settings along (the action camera's
+  `cl_actioncam_*`, the follow camera's re-acquire grace, `fov`, first or third person (`chase_active`) and the chase
+  offsets, spectator angle smoothing, view bob, roll and kick, zoom, and the weapon model's settings): a capture
+  frames the clip the way the preview did, saved or not.
 - **What a seek resets.** Besides the effects themselves, a seek drops the choices that were drawn once and kept
   (a frozen player's ice look, the intermission music pick, control-point icon wobble) and restarts the particle
   clock and the particle count carry-over, so what was on screen before the capture's seek leaves no trace.

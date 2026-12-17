@@ -501,18 +501,32 @@ a render child. Outside a capture the sources are untouched and `TIME` is Godot'
 `#include` path) and member names (`s.TIME`) are left alone, the declaration anchors after the first real
 `shader_type` statement and any `render_mode`/`stencil_mode` after it, and it is preprocessor-guarded
 (`CaptureShaderTime.Declaration`, `#ifndef VA_CAPTURE_TIME_DECLARED`) so a shader and its include bodies may each
-carry it. `RewriteInclude` handles `ShaderInclude` bodies (declaration on top), `IncludePaths` lists a source's
-`#include` targets (bounded), `RewriteResourceText` rewrites the escaped `code` property of `Shader`/`ShaderInclude`
-resources in `.tres`/`.tscn` text. Shaders this game does not generate (a scene's or a model file's
-`ShaderMaterial`, a sky material) are adopted at runtime by `DeterministicShaders` (render child only): on
-`SceneTree.NodeAdded` it walks a node's materials (overrides, overlays, mesh surfaces, next passes, particle process
-and draw passes, canvas and sky materials), rewrites each include body that reads `TIME`, then the shader's own code,
-once per shader. Registration: `Main` registers the global at boot beside `WorldTint`
+carry it. The declaration ends in a newline, so code that shared a line with the header (`shader_type spatial;
+render_mode unshaded; uniform float k;`) never lands after `#endif`, which Godot's preprocessor rejects.
+`RewriteInclude` handles `ShaderInclude` bodies (declaration on top), `IncludePaths` lists a source's `#include`
+targets (bounded). Shaders this game does not generate (a `.gdshader`, a shader embedded in a `.tres`/`.tscn`, a
+model file's `ShaderMaterial`, a sky material) are rewritten after Godot loaded them, on the `Shader` object's code,
+by `DeterministicShaders` (render child only); there is no file-text rewrite (Godot parses the resource file itself,
+and the `code` property it yields is the same source; a `.tres` text rewriter written in the first hardening pass
+had no load path to hook into and was removed on review). It walks a node's materials (overrides, overlays, mesh
+surfaces, multimesh meshes, next passes, particle process and draw passes, CPU particle meshes, fog volumes, canvas
+materials, a world environment's or a camera's sky), rewrites each include body that reads `TIME`, then the
+shader's own code, once per shader. A shader whose only `TIME` is in an include also gets the declaration at its own
+top level (`Rewrite(code, declare: true)` / `ApplyDeclaring`): an include pulled in inside a function body would
+otherwise declare the global inside the function, which does not compile; with the shader declaring first, the
+include's guarded copy is skipped. It looks three times, because a node's materials are not all there when it
+enters the tree: at `NodeAdded` (before `_Ready`), again in `frame_pre_draw` of the same frame for every node that
+entered during it (a material set in `_Ready` or the same frame's `_Process`; scope `capture.shaders`), and over the
+whole tree at every replay discontinuity, the capture's seek among them (`SweepAtDiscontinuity`), which catches
+anything assigned later in the warm-up or the rehearsal. The clip-start log line counts what each pass adopted. Registration: `Main` registers the global at boot beside `WorldTint`
 (`VideoCaptureHook.EnsureShaderClockRegistered`, every process, one unused float outside a capture) and `Configure`
 calls it again BEFORE switching determinism on; `CaptureShaderTime.Apply` only rewrites after
 `MarkUniformRegistered`, and counts any request made earlier (`UnregisteredRequests`, logged at the clip start), so a
-rewritten shader can never compile against a missing global. `CaptureDeterminismAuditTests` also requires every game
-file that builds a shader reading `TIME` to call `CaptureShaderTime.Apply`.
+rewritten shader can never compile against a missing global. `CaptureDeterminismAuditTests` also checks the game's
+own shader builders per construction site: in every game file whose shader text reads `TIME` (or that uses a `src/`
+generator whose text does, found by the scan and followed through the generators that call it: `Q3StageGlsl`,
+`DpSurfaceShaderGen`, `AutospriteShaderGen`), every `Code = …` applies `CaptureShaderTime.Apply` on its line (or
+the next) or carries `// capture-shader-time: <reason>`, so a second shader added beside a rewritten one fails.
 
 **Assets.** While enabled, `BackgroundAssetStreamer` runs a request's off-thread phase on the caller's thread and
 builds everything ready each frame (no budget, no debt), so an asset asked for mid-clip lands on the next frame in
@@ -532,7 +546,11 @@ time): every entity model with its skin (players flagged, so they go through the
 characters per name, an hour of ticks) and safe on truncated or hostile event records. `NetGame.PreloadCaptureAssets`
 loads the models and sounds and renders the models offscreen (`GpuWarmPass.WarmNodes`), so their pipelines compile
 in the warm-up; the plan's asset gate holds the rehearsal and the seek until that pass is done. Effects are listed
-(logged) but not warmed individually: the map-load warm pass and the rehearsal cover them.
+(logged) but not warmed individually: NetGame's map-load `GpuWarmPass.Run` renders one instance of every effect and
+projectile material family (the asset gate waits for it), and the rehearsal covers the rest. Textures load with the
+models whose skins use them. The preload runs after the capture view is applied and catches everything it throws
+(logged; the rehearsal still loads what the clip draws): an exception escaping it once skipped the view setup, which
+a latch had already marked done, and the clip rendered from the default camera.
 
 **Rehearsal** (always on since the hardening round, 2026-12-17: the owner's default was "on under capture", and since a
 rehearsed render repeats only other rehearsed renders, it is the only kind. `CaptureRenderJob.Rehearse` is always
@@ -583,32 +601,42 @@ interpolation) for `fixed_fps` 0 or a rate that does not divide the capture rate
 a dividing rate is kept. `preprocess` becomes (n − ½) steps, n = the steps Godot's `while (todo >= 0)` loop ran for
 the authored value: the loop then runs exactly n times with half a step of margin, so the count no longer hinges on
 float rounding (capped at a minute of steps). Emission-time `randomness`, the explosiveness spread and
-`lifetime_randomness` all derive from the fixed seed. `ParticleRestartWatch` tracks the nodes the hook seeded, in
-tree-entry order: a rising `emitting` edge (a scene re-firing a one-shot, or switching a node back on) is a restart
+`lifetime_randomness` all derive from the fixed seed. `ParticleRestartWatch` tracks the nodes the hook seeded: a rising `emitting` edge (a scene re-firing a one-shot, or switching a node back on) is a restart
 and gets a fresh seed from `RenderingServer.frame_pre_draw` (after every `_Process`, before the GPU steps it; scope
 `capture.particles`). At every replay discontinuity, after the reseed (`DeterministicParticles.ResetAtDiscontinuity`
 from `NetGame.OnReplayDiscontinuity`), looping emitting nodes restart with a fresh seed and the rest are reseeded:
 their emission phase at a clip frame then counts from the capture's seek, not from a load-time-dependent number of
-frames before it. Left: a `Restart()` on a node that is already emitting raises no edge and keeps its seed (still
-the same in every render).
+frames before it. Seeds come off one stream, so the order they are drawn in decides which node gets which; the watch
+lists nodes in tree-entry order, which an asynchronously loaded scene can change between renders, so every list is
+put in node-path order first (`ParticleRestartWatch.OrderStable`, ties keep entry order). A watched node that is
+reparented (NodeRemoved, then NodeAdded with the hook's fixed seed already on it) is recognised by `WasTracked` and
+watched again; ids of freed nodes are pruned at each discontinuity. A node whose `fixed_fps` divides the capture rate
+keeps it (30 in a 60 fps capture steps every other frame, on a fixed pattern). Left: a `Restart()` on a node that is
+already emitting raises no edge and keeps its seed (still the same in every render); two scene particle nodes with
+the same path (auto-generated names) order by entry.
 
 **Camera tunables** *(hardening, 2026-12-17)*. A render child is a fresh process that reads only the saved config,
 so a preview with unsaved camera settings (or `cl_camera_follow_grace`, which is never saved) framed differently from
 its capture. `CaptureLaunch.CameraTunables` (every `cl_actioncam_*`, the follow grace, `fov`, `chase_back/up/front/
-overhead/pitchangle`) are read from the starting session (`CameraTunablePins`: finite numbers of at most 32
+overhead/pitchangle`, and `ViewTunables`: `chase_active`, `cl_spectate_smoothangles`, view-height and stair smoothing,
+bob, roll, kick, idle sway, death tilt, event chase, zoom, and the weapon model's presence, scale and
+follow/lean/bob motion; an explicit, reviewed list, each name checked against the source by a test) are read from the starting session (`CameraTunablePins`: finite numbers of at most 32
 characters only), put on the runner as `--cvar` pins (`RunnerArgs`), and carried to every render child by
 `Passthrough`, which drops the parent's own `--cvar`/`+set` of the same cvar (a `+set` runs after boot and would undo
 the pin). The console's `capture run` and the Demos menu's Export both pass them.
 
-**Audit** *(hardening, 2026-12-17)*. `CaptureDeterminismAuditTests` scans `game/client`, `game/hud`, `game/audio`,
-`game/loaders`, `game/decor`, `game/text`, the entity view and the mod layer, and in `src/` the Godot-free visual code
-(`VortexArena.Engine/Particles`, `/Audio`, `/Effects`, `/Rendering`, `VortexArena.Common/Presentation`,
-`VortexArena.Formats/Materials`, `VortexArena.Decor`). Missing folders fail the tests (`RequireSources`) instead of
-passing with nothing scanned. Exceptions are annotations on the line that reads the clock or draws the number,
-`// capture-audit: <reason>` (or alone on the line above), replacing the per-file count allowlist, which let a new read
-slip in wherever an old one went; a pure profiler or benchmark file says `// capture-audit-file: <reason>` once (wall
-clock only). An annotation that excuses nothing fails as stale. `game/legacy` is listed as not yet audited, with the
-reason (its presentation reads the wall clock for visuals too; see "Still open").
+**Audit** *(hardening, 2026-12-17; widened on review the same day)*. `CaptureDeterminismAuditTests` scans
+`game/client`, `game/hud`, `game/audio`, `game/loaders`, `game/decor`, `game/text`, `game/net` (NetGame and its
+partials build the replay's visuals), `game/modding`, `game/console` and the files directly in `game/`, and in `src/`
+the Godot-free visual code (`VortexArena.Engine/Particles`, `/Audio`, `/Effects`, `/Rendering`,
+`VortexArena.Common/Presentation`, `VortexArena.Formats/Materials`, `VortexArena.Decor`). Every `game/` folder is
+either scanned or listed with a reason (`game/legacy`: not yet; `game/menu`, `game/editor`, `game/vmap`: never drawn
+in a render child), and a test fails on a new folder that is neither. Missing folders fail the tests
+(`RequireSources`) instead of passing with nothing scanned. Exceptions are annotations on the line that reads the
+clock or draws the number, `// capture-audit: <reason>` (or alone on the line above), replacing the per-file count
+allowlist, which let a new read slip in wherever an old one went. There is no file-wide exception (an earlier
+`capture-audit-file` note was dropped on review: it excused every future read in the file); profilers and benchmarks
+annotate each read. An annotation that excuses nothing fails as stale.
 
 **What is and is not bit-identical** (same machine and build unless said otherwise):
 
@@ -655,8 +683,14 @@ rehearsal when asked for) into the raw AVI, which the trim drops; budget that di
 - A shader pipeline the scan, the preload and the rehearsal all missed and that is first compiled during the clip
   lands on a frame the driver chooses (Godot's generic-shader fallback is meant to look the same; unverified).
   Rehearsal is always on (owner default 2026-12-17).
-- Scene particles: a `Restart()` on an already-emitting node keeps its seed (repeatable, but unlike live play); a
-  shader include pulled in inside a function body cannot carry the declaration (`RewriteInclude`'s limit).
+- Scene particles: a `Restart()` on an already-emitting node keeps its seed (repeatable, but unlike live play).
+- Scene shaders: a material assigned to a node already in the tree, on a later frame, during the clip itself keeps
+  Godot's `TIME` until the next discontinuity's sweep (the NodeAdded, same-frame and seek passes catch the rest).
+- `NetGame`'s listen-host auto-join retry reads the wall clock (annotated); whether that path can run in a replay
+  host was not verified.
+- None of the Godot-bound paths (`DeterministicShaders`, `DeterministicParticles.ResetAtDiscontinuity`,
+  `PreloadCaptureAssets`) has run in a test; their Godot-free parts (`CaptureShaderTime`, `ParticleRestartWatch`,
+  `ParticleCapturePolicy`, `CaptureAssetScan`) have. The manual checks in the owner's checklist cover the rest.
 - `game/legacy` is not audited: `GodotLegacyPresentation.cs` derives the `r_showtoggle` phase from `Time.GetTicksMsec`,
   `GodotLegacyPresentation.Scene.cs` holds scene builds for a wall-clock read grace, the precache has a wall-clock
   budget. All three must move to the capture clock before `.dem` capture is offered.

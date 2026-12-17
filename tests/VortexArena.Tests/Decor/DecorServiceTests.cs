@@ -61,6 +61,16 @@ public sealed class DecorServiceTests
         {
             Assert.DoesNotContain(solved.Pieces,p => p.AnchorKey.Contains(":well:"));
             Assert.Contains(cabinet.Colors,c => c.W==.5f && c.Y>.4f);
+            var radii = DecorSkinBatcher.Build(doc,solved.Surfaces)
+                .SelectMany(batch=>batch.Skin.SurfaceAttributes)
+                .Where(v=>v.X==.125f && v.Y==.75f && v.W==0)
+                .Select(v=>v.Z*128f).ToArray();
+            // The pump's closed nine-point ring spans Y = -24..32.
+            // Its skin sits one normal offset beyond the 28-unit radius.
+            float offset=DecorSurfaceSkinBuilder.DefaultNormalOffset;
+            foreach (float r in new[] { 8f, 16f, 28f })
+                Assert.Contains(radii,v=>Math.Abs(v-r-offset)<.01f);
+            Assert.All(radii,r=>Assert.InRange(r,4f,30f));
             // The original 16-unit ferrule belongs to a different room than
             // the riser. Its front edge still needs an uninterrupted hoop.
             Assert.Contains(vessel.Vertices,p => p.X < -1087 && Math.Abs(p.Z+32)<7);

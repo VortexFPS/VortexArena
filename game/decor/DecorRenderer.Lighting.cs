@@ -74,6 +74,32 @@ public sealed partial class DecorRenderer
         return best;
     }
 
+    // A caged work light has a few deep vanes and two crossbars.
+    // Use the same aperture for the projected light and for suspended
+    // dust, including its half-angle. No additional shadow slot is needed.
+    private static ImageTexture WorkLightMask()
+    {
+        const string key = "generated:work-light";
+        if (SurfaceLibrary.TryGetValue(key,out var cached) && cached != null) return cached;
+        const int size = 128;
+        var pixels = new byte[size*size*4];
+        for (int y=0;y<size;y++)
+        for (int x=0;x<size;x++)
+        {
+            float u=(x+.5f)/size-.5f, v=(y+.5f)/size-.5f;
+            float slot=Math.Abs(MathF.Cos((u+.14f*v)*6*MathF.PI));
+            float bar=Math.Abs(Math.Abs(v)-.163f);
+            float open=Mathf.SmoothStep(.08f,.37f,slot)*Mathf.SmoothStep(.006f,.021f,bar);
+            byte value=(byte)(131+124*open);
+            int i=(y*size+x)*4;
+            pixels[i]=pixels[i+1]=pixels[i+2]=value;
+            pixels[i+3]=255;
+        }
+        using var image=Image.CreateFromData(size,size,false,Image.Format.Rgba8,pixels);
+        image.GenerateMipmaps();
+        return SurfaceLibrary[key]=ImageTexture.CreateFromImage(image);
+    }
+
     private void LightMachinery(DecorRoomLight.TaskLight lamp)
     {
         Color tint = _solution?.ThemeId switch
@@ -94,6 +120,17 @@ public sealed partial class DecorRenderer
             ShadowEnabled = true, ShadowNormalBias = .6f, ShadowBias = .037f,
             ShadowBlur = 1.37f, LightSize = 3
         };
+        if (EnhancedShadows.Forward && _mapLighting.Quality >= 1 &&
+            _solution?.ThemeId is "brassworks" or "installation" or "sun_temple" or "deco_tower")
+        {
+            var aperture=WorkLightMask();
+            light.LightProjector=aperture;
+            light.LightEnergy*=1.48f;
+            var axis=(target-origin).Normalized();
+            float length=origin.DistanceTo(target);
+            LocalAir(origin,axis,length*.33f,length,new(tint.R,tint.G,tint.B),.00058f,
+                aperture,Mathf.Tan(Mathf.DegToRad(light.SpotAngle)));
+        }
         _lightsRoot!.AddChild(light);
         light.LookAt(target,Vector3.Up);
         if (_solution?.ThemeId is "brassworks" or "stone_keep" or "infernal")
@@ -142,7 +179,7 @@ public sealed partial class DecorRenderer
         var tint = cast.Foliage ? new Vector3(1.24f,1.03f,.57f)
             : volcanic ? new Vector3(1.16f,.57f,.21f) : new Vector3(.89f,.52f,1.26f);
         LocalAir(spot.Position,direction, Math.Clamp(cast.Radius*.116f,52,120),cast.Radius*.49f,
-            tint, cast.Foliage ? .00149f : .0028f, image);
+            tint, cast.Foliage ? .00091f : .0024f, image);
         GD.Print($"[MapLighting] Projected window at {cast.Origin} facing {direction} (Y up)");
         return true;
     }

@@ -19,6 +19,7 @@ public sealed partial class DecorRenderer
         uniform vec3 tint;
         uniform bool jet;
         uniform float strength;
+        uniform float cone_tangent = 0.;
 
         // Four channels of inexpensive value noise, continuous in 3D, so a
         // tilted camera never sees a bank of rotating particle cards.
@@ -76,9 +77,11 @@ public sealed partial class DecorRenderer
                 } else {
                     // The same pane illuminates the ground and filters the air.
                     // Let only a few shafts reach the limit of the traced span.
-                    vec2 q = uv/(.69+.25*h);
+                    bool lamp = cone_tangent > 0.;
+                    vec2 q = lamp ? p.xy/max(1.,2.*h*extent.z*cone_tangent) : uv/(.69+.25*h);
                     float edge = 1.-smoothstep(.38,1.,dot(q,q));
-                    vec3 glass = textureLod(aperture,.5+q*vec2(.47,-.47),3.1).rgb;
+                    vec3 glass = textureLod(aperture,.5+q*vec2(.5,-.5),lamp ? 1.15 : 3.1).rgb;
+                    if (lamp) edge *= 1.-smoothstep(.72,1.,dot(uv,uv));
                     float lum = dot(glass,vec3(.24,.62,.14));
                     float dust = density(p*.025-vec3(0.,TIME*.13,0.));
                     float air = (.04+1.64*lum)*edge*tail*(.58+.72*dust);
@@ -93,7 +96,7 @@ public sealed partial class DecorRenderer
         """;
 
     private void LocalAir(Vector3 start, Vector3 axis, float radius, float length,
-        Vector3 tint, float strength, Texture2D? glass = null)
+        Vector3 tint, float strength, Texture2D? glass = null, float coneTangent = 0)
     {
         if (!EnhancedShadows.Forward || _mapLighting.Quality < 1 || _document == null) return;
         Vector3 up = Math.Abs(axis.Y) < .93f ? Vector3.Up : Vector3.Forward;
@@ -112,7 +115,12 @@ public sealed partial class DecorRenderer
             for (int k=1;k<=16;k++)
             {
                 if (!trace.Blocked(origin,q,step*k)) continue;
-                length *= (k-1)/16f;
+                float fraction=(k-1)/16f;
+                length *= fraction;
+                // A cone keeps its angle when a side ray strikes the
+                // ceiling. A constant radius would fan the remaining
+                // probes farther out after every hit.
+                if (coneTangent > 0) radius *= fraction;
                 break;
             }
             if (length < 42) return;
@@ -120,13 +128,15 @@ public sealed partial class DecorRenderer
         var half = new Vector3(radius,radius,length*.5f);
         var mat = new ShaderMaterial { Shader = _airShader ??= new Shader { Code = AirCode } };
         mat.SetShaderParameter("jet",glass==null);
+        mat.SetShaderParameter("cone_tangent",coneTangent);
         mat.SetShaderParameter("extent",half);
         mat.SetShaderParameter("tint",tint);
         mat.SetShaderParameter("strength",strength);
         if (glass != null) mat.SetShaderParameter("aperture",glass);
+        string name = glass == null ? "Valve vapour" : coneTangent > 0 ? "Work light dust" : "Window dust";
         _lightsRoot!.AddChild(new MeshInstance3D
         {
-            Name = glass == null ? "ValveVapour" : "WindowDust",
+            Name = name.Replace(" ",string.Empty),
             Transform = new Transform3D(basis,start+axis*half.Z),
             Mesh = new BoxMesh { Size = half*2 },
             MaterialOverride = mat,
@@ -134,7 +144,7 @@ public sealed partial class DecorRenderer
             CastShadow = GeometryInstance3D.ShadowCastingSetting.Off,
             GIMode = GeometryInstance3D.GIModeEnum.Disabled
         });
-        GD.Print($"[MapLighting] {(glass == null ? "Valve vapour" : "Window dust")} span {length:F1}");
+        GD.Print($"[MapLighting] {name} span {length:F1}");
     }
 
     private LightTrace? _airTrace;

@@ -74,7 +74,27 @@ public static class DecorSkinBatcher
                             local = DecorRamp.Coordinates(source, ends);
                         if (local is null)
                         {
-                            var tag = new Vector4((int)support/8f,runs[i].Finish.PipeAxis/4f,0,0);
+                            // A complete vessel returns to its first control
+                            // point and spans two radii. Separate quarter
+                            // patches span one radius. Keep both in one draw.
+                            float radius = 0;
+                            if (runs[i].Finish.PipeAxis == 3 && runs[i].SourceFaces.Count == 1 &&
+                                runs[i].SourceFaces[0].BrushId == 0 && source.VerticesQuake.Count > 0)
+                            {
+                                var low = source.VerticesQuake[0];
+                                var high = low;
+                                foreach (var v in source.VerticesQuake)
+                                {
+                                    low = Vector3.Min(low,v);
+                                    high = Vector3.Max(high,v);
+                                }
+                                radius = Math.Clamp(Math.Min(high.X-low.X, high.Y-low.Y),0,96);
+                                if (patches.TryGetValue(runs[i].SourceFaces[0].FaceIndex,out var patch) &&
+                                    ((patch.Width>=5 && Vector3.DistanceSquared(patch.Controls[0],patch.Controls[patch.Width-1])<.0001f) ||
+                                     (patch.Height>=5 && Vector3.DistanceSquared(patch.Controls[0],patch.Controls[^patch.Width])<.0001f)))
+                                    radius *= .5f;
+                            }
+                            var tag = new Vector4((int)support/8f,runs[i].Finish.PipeAxis/4f,radius/128f,0);
                             for (int k=0; k<source.VerticesQuake.Count; k++) mesh.SurfaceAttributes.Add(tag);
                         }
                         else mesh.SurfaceAttributes.AddRange(local);

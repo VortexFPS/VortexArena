@@ -1011,7 +1011,7 @@ float decor_wall_mix(vec3 n) {
 // Large, world-locked courses. The material owns the field colour and fine relief.
 // The mask atlas uses one field for fracture, chipped paint, drips and grain.
 // Two unequal projections break repetition. Keep vertical tails gravity-aligned.
-void decor_weather(vec3 p, vec3 n, vec4 masks, float macro, float grain,
+void decor_weather(vec3 p, vec3 n, vec3 eye, float radius, vec4 masks, float macro, float grain,
         inout vec3 field, inout float rough, inout float metallic,
         inout float relief, inout float water, inout vec3 emitted) {
     vec2 st = decor_box_uv(p,n,1.0);
@@ -1079,17 +1079,44 @@ void decor_weather(vec3 p, vec3 n, vec4 masks, float macro, float grain,
             emitted += vec3(.48,.061,.014)*edge*max(0.0,w.g-.27);
         }
         if (paint_style == 8 && support_kind == 1 && pipe_axis == 3) {
-            shell = vec3(.013,.32,.24);
-            // Layer two slowly advected flow fields around the volume.
-            // The 3D coordinates meet across the quarter-patch boundaries.
-            vec3 flow = vec3(p.x*.043,p.y*.021-TIME*.14,p.z*.043);
-            float vapour = decor_noise(flow+vec3(.0,macro,.0));
-            float filament = decor_noise(2.61*flow + vec3(vapour*1.34,TIME*.33,.0));
-            float caustic = smoothstep(.47,.74,vapour*.55 + filament*.30 + macro*.25);
-            float vein = 1.0-smoothstep(.012,.108,abs(filament-.58));
-            vec3 charge = mix(vec3(.003,.29,.267),vec3(.29,1.05,.25),caustic);
-            emitted += charge * (.036+.79*caustic+.38*vein*vein+.42*w.r) * (1.0-collar);
-            shell *= .30+.45*caustic;
+            // Intersect the transmitted ray with the opposite cylinder
+            // wall. The interpolated outward normal gives the offset from
+            // its axis, so even separately batched quarters agree.
+            vec3 glass = normalize(vec3(n.x,.00001,n.z));
+            vec3 incident = refract(-eye,glass,.744);
+            float r = max(radius,6.);
+            float path = clamp(-2.*r*dot(incident.xz,glass.xz) /
+                max(.16,dot(incident.xz,incident.xz)),0.,3.6*r);
+            float rim = pow(1.-clamp(dot(eye,glass),0.,1.),3.);
+            float t = TIME*.17;
+            vec3 beam = vec3(.0);
+            // Sample three depths of a slowly rising current. Slender
+            // caustics sit in front of the smoky, absorbing rear layer.
+            for (int i=0;i<3;i++) {
+                float depth = .125+.361*float(i);
+                vec3 q = p+incident*(path*depth);
+                vec3 flow = q*vec3(.059,.027,.059)-vec3(0.,t,0.);
+                float roll = decor_noise(flow);
+                float spray = decor_noise(flow*2.83+vec3(1.87*roll,t*.34,roll));
+                float vapour = smoothstep(.48,.90,roll*.64+.57*spray);
+                float caustic = 1.-smoothstep(.005,.062,abs(.55*roll+.45*spray-.61));
+                vec3 juice = mix(vec3(.003,.038,.052),vec3(.037,.382,.174),vapour);
+                juice += vec3(.46,.69,.136)*(caustic*caustic*.55+vapour*vapour*.11);
+                beam += juice * exp(-depth*path*vec3(.017,.006,.013));
+            }
+            // Thin polished shell over the liquid. No extra translucent
+            // draw, sorting dependency, or screen-space history.
+            vec3 reflection = reflect(-eye,glass);
+            float gleam = pow(max(.0,dot(reflection,vec3(.68,.23,-.696))),24.);
+            float horizon = 1.-smoothstep(.023,.092,abs(reflection.y-.19));
+            shell = vec3(.006,.056,.053)+.19*rim;
+            float core = smoothstep(.19,.84,dot(eye,glass));
+            float power = mix(.08,.49,smoothstep(12.,30.,radius));
+            emitted += (beam*(.26+.74*core)*power+vec3(.29,.69,.72)*(.25*rim+gleam+.07*horizon))
+                *(1.-collar);
+            groove *= .57;
+            wear *= .05;
+            crack *= .05;
         }
         if (support_kind == 5) {
             field = mix(deck_pigment*.36,edge_pigment,paint_style == 6 ? .33 : .72);
@@ -1122,6 +1149,10 @@ void decor_weather(vec3 p, vec3 n, vec4 masks, float macro, float grain,
         }
         metallic = support_kind == 5 ? .57 : (paint_style == 5 ? .03 : .37);
         rough = .36 + grain_mix;
+        if (paint_style == 8 && support_kind == 1 && pipe_axis == 3) {
+            rough = mix(.155+.12*grain_mix,rough,collar);
+            metallic = mix(.025,.68,collar);
+        }
     } else if (support_kind == 4) {
         float edge = abs(mod(p.y,14.0)-7.0);
         float louvre = smoothstep(1.5,3.6,edge);
@@ -1157,6 +1188,18 @@ void decor_weather(vec3 p, vec3 n, vec4 masks, float macro, float grain,
         rough -= .17*vertical*band;
         relief += .054*vertical*band;
     }
+    if (paint_style == 8 && support_kind == 0 && vertical > 0.) {
+        // A cool lower course contrasts with the iron-rich limestone.
+        // Adjacent wall pieces use the same floor datum.
+        vec3 dy = abs(vec3(p.y-weather_seed.y-26.)-paint_levels);
+        float h = min(dy.x,min(dy.y,dy.z));
+        float ivory = smoothstep(23.,24.45,h+micro*.87);
+        float edge = 1.-smoothstep(.31,1.04,abs(h-20.6));
+        field = mix(field,mix(apron_pigment*.52,edge_pigment*.73,edge)*(.76+.55*macro),
+            (1.-ivory)*vertical*.9);
+        relief += .18*edge*vertical;
+        metallic += edge*.52*vertical;
+    }
     if (paint_style == 2) {
         // Mixed moss colonies concentrated at damp, sheltered drip lines.
         float moss = smoothstep(.52,.81, .31*w.a + .21*fine.a + .84*damp + .48*runoff);
@@ -1190,9 +1233,10 @@ void decor_weather(vec3 p, vec3 n, vec4 masks, float macro, float grain,
         land *= smoothstep(3.,6.,deck);
         float thread = fade*land*(1.0-smoothstep(.034,.16,d));
         float shoulder = fade*land*smoothstep(.06,.14,d)*(1.0-smoothstep(.14,.245,d));
-        field *= 1.0-.65*thread+.18*shoulder;
-        rough += .32*thread-.074*shoulder;
-        relief += .042*shoulder-.106*thread;
+        float polish = smoothstep(.14,.91,macro+.26*w.g-.21*fine.a);
+        field *= (1.0-.53*thread+.14*shoulder)*vec3(.78,.87,.96);
+        rough += .27*thread-.092*shoulder+.079-.14*polish;
+        relief += .055*shoulder-.114*thread;
         metallic = mix(.26,metallic,1.-shoulder);
     }
     field = mix(field, metal, chip);
@@ -1815,7 +1859,7 @@ void vertex() {
                 material_metal *= .18;
                 material_rough = .54 + .27*nr.a;
             }}
-            decor_weather(p,wn,mask_val,macro,grain,field_color,material_rough,material_metal,relief,wet,layer_glow);
+            decor_weather(p,wn,view_world,COLOR.b*128.,mask_val,macro,grain,field_color,material_rough,material_metal,relief,wet,layer_glow);
             if (surface_relief) {{
                 float variation = paint_style == 6 ? .51 : (paint_style == 1 && wn.y < .58 ? .65 : 1.0);
                 float value = clamp(1.0+variation*(1.25*detail.b-.29*detail.a),.43,1.58);
@@ -1838,9 +1882,16 @@ void vertex() {
                     field_color = mix(field_color,mix(edge_pigment,apron_pigment,stripe),blade*.96);
                 }} else if (paint_style == 8 || paint_style == 3) {{
                     float d = min(x,(1.0-COLOR.r)*COLOR.b*1024.0);
-                    float inlay = 1.0-smoothstep(.84-aa,1.26+aa,abs(d-9.0));
-                    field_color = mix(field_color,edge_pigment,inlay);
-                    material_metal = mix(material_metal,.65,inlay);
+                    float line = abs(d-9.0);
+                    float inlay = 1.0-smoothstep(.84-aa,1.26+aa,line);
+                    float joint = 1.-smoothstep(1.49-aa,1.82+aa,line);
+                    float lip = 1.-smoothstep(.04,.36+aa,abs(line-.87));
+                    vec3 bronze = edge_pigment*(.26+.32*macro+.35*lip);
+                    field_color = mix(field_color,vec3(.014,.013,.019),joint);
+                    field_color = mix(field_color,bronze,inlay);
+                    material_metal = mix(material_metal,.83,inlay);
+                    material_rough = mix(material_rough,.22+.08*macro,inlay);
+                    relief -= .41*joint-.32*inlay;
                 }}
             }}
             if (OUTPUT_IS_SRGB) field_color = sqrt(max(field_color, vec3(0.0)));
@@ -1885,10 +1936,12 @@ void vertex() {
             float inset = 1.-smoothstep(.84-aa,1.26+aa,line);
             float kerf = 1.-smoothstep(1.4-aa,1.88+aa,line);
             composite = mix(composite,vec3(.024),kerf);
-            composite = mix(composite,OUTPUT_IS_SRGB?sqrt(edge_pigment):edge_pigment,inset);
-            material_metal = mix(material_metal,.65,inset);
-            material_rough = mix(material_rough,.27,inset);
-            relief -= .21*kerf-.14*inset;
+            float lip = 1.-smoothstep(.04,.36+aa,abs(line-.87));
+            vec3 bronze = edge_pigment*(.26+.32*macro+.35*lip);
+            composite = mix(composite,OUTPUT_IS_SRGB?sqrt(bronze):bronze,inset);
+            material_metal = mix(material_metal,.83,inset);
+            material_rough = mix(material_rough,.22+.08*macro,inset);
+            relief -= .41*kerf-.32*inset;
         }}
         if (has_material_set && (support_kind == 6 || support_kind == 7)) {{
             // Inset light, bronze lip and through screws on the original

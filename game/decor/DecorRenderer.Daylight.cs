@@ -15,6 +15,7 @@ public sealed partial class DecorRenderer
         render_mode cull_disabled, unshaded;
         uniform int roof;
         uniform float phase;
+        uniform vec2 ray_slope;
         varying vec2 station;
         float hash(vec2 a) {
             vec3 p = fract(vec3(a.xyx)*vec3(.1031,.103,.0973));
@@ -27,7 +28,11 @@ public sealed partial class DecorRenderer
                        mix(hash(p+vec2(0,1)),hash(p+vec2(1)),u.x),u.y);
         }
         void vertex() {
-            station = (MODEL_MATRIX*vec4(VERTEX,1.0)).xz;
+            // All faces of an irregular sky aperture must agree along a
+            // light ray. This also aligns stacked roof brushes without
+            // doubling the frequency or density of the grille.
+            vec3 world = (MODEL_MATRIX*vec4(VERTEX,1.0)).xyz;
+            station = world.xz - ray_slope*world.y;
         }
         void fragment() {
             vec2 p = station;
@@ -72,20 +77,21 @@ public sealed partial class DecorRenderer
             } else {
                 // A truss and intermittent banks of slats. Full openings in
                 // alternate bays keep the shadow legible at eye height.
-                vec2 span = vec2(267.,348.);
+                p += vec2(.31,.77)*phase;
+                vec2 span = vec2(241.,318.);
                 vec2 grid = p/span;
                 vec2 edge = abs(fract(grid+.5)-.5)*span;
                 float distance_to_beam = min(edge.x,edge.y);
-                bool rail = distance_to_beam < 5.6;
-                float slat = abs(fract((p.x+.32*p.y)/43.+.5)-.5)*43.;
-                bool louvre = hash(floor(grid)) > .37 && slat<4.1 && edge.y>16.;
+                bool rail = distance_to_beam < 7.5;
+                float slat = abs(fract((p.x+.39*p.y)/44.+.5)-.5)*44.;
+                bool louvre = hash(floor(grid)) > .24 && slat<6.5 && edge.y>9.;
                 if (!(rail || louvre)) discard;
             }
             ALBEDO = vec3(.04);
         }
         """;
 
-    private void FilterSkylights()
+    private void FilterSkylights(System.Numerics.Vector3 travel)
     {
         if (_document == null || _mapLighting.Quality == 0 || !EnhancedShadows.Forward) return;
         var roof = _solution?.ThemeId switch
@@ -96,6 +102,7 @@ public sealed partial class DecorRenderer
             _ => 0
         };
         if (roof == 0 || _document.Decor.Recipe.KeepCustomTextures) return;
+        bool project = roof == 3 && Mathf.Abs(travel.Y) > .14f;
         var points = new List<Vector3>();
         var indices = new List<int>();
         foreach (var b in _document.Brushes)
@@ -104,7 +111,13 @@ public sealed partial class DecorRenderer
             for (int i=0; i<b.Faces.Count; i++)
             {
                 var side = b.Faces[i];
-                if ((side.SurfaceFlags & VmapGeometryBuilder.SurfaceSky) == 0 || side.Plane.Normal.Z > -.72f) continue;
+                if ((side.SurfaceFlags & VmapGeometryBuilder.SurfaceSky) == 0) continue;
+                if (project)
+                {
+                    var normal = Coords.ToGodot(side.Plane.Normal);
+                    if (normal.Dot(new Vector3(travel.X,travel.Y,travel.Z)) < .025f) continue;
+                }
+                else if (side.Plane.Normal.Z > -.72f) continue;
                 var winding = VmapWinding.BuildFaceWinding(b,i);
                 if (winding.Length < 3) continue;
                 int first = points.Count;
@@ -126,6 +139,7 @@ public sealed partial class DecorRenderer
         mesh.AddSurfaceFromArrays(Mesh.PrimitiveType.Triangles,arrays);
         var mat = new ShaderMaterial { Shader = new Shader { Code = Skylight } };
         mat.SetShaderParameter("roof",roof);
+        mat.SetShaderParameter("ray_slope",project ? new Vector2(travel.X,travel.Z)/travel.Y : Vector2.Zero);
         mat.SetShaderParameter("phase",(float)(_solution!.Seed & 1023));
         _lightsRoot!.AddChild(new MeshInstance3D
         {

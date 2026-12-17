@@ -134,6 +134,10 @@ input is a sampler for `lookAtNetId` target origins (the same interpolated set t
      angles** (first-person) or pulled back via the existing chase cam
      ([`FirstPersonView`](../../game/client/FirstPersonView.cs) chase) (Chase).
    - **FreeStatic / Director:** the single pose / the auto-cam pose.
+     *(T79, 2026-12-17)* The auto-cam is `ActionCamDirector`: build the time-pure form with
+     `ActionCamDirector.TryCreateShotSource("action", settings, out director)` and evaluate it with
+     `ctx.WithFollowedId(subject)`; it is pure in (t, sampler, world) — see demo-replay-and-spectator.md §8
+     "Action camera (T79)".
    - **Cinematic:** find the bracketing pose keyframes `k_i ≤ t < k_{i+1}`; segment parameter
      `u = (t − k_i.time) / (k_{i+1}.time − k_i.time)`; apply `ease` to `u`.
      - **Position:** Catmull-Rom spline through `{k_{i-1}, k_i, k_{i+1}, k_{i+2}}` (endpoints duplicated, or

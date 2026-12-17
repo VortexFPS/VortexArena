@@ -24,6 +24,54 @@ and says when the installed map differs from the one the demo was recorded on.
 | `demo_markers [all]` | In a replay: list the bookmarks (`all` adds the automatic kill / flag / round markers). |
 | `demo_bookmark_next [all]`, `demo_bookmark_prev [all]` | In a replay: jump to the next / previous mark, `demo_bookmark_pre` (10) seconds before it. |
 
+### Camera directors and the action camera (T79)
+
+A replay's camera is a **camera director**: `freefly` (WASD + mouse), `follow` (F cycles the recorded players)
+or `action`. `camera_director [name|list|none]` picks one (it sets `cl_camera_director`; empty = free fly, or
+follow once F picked someone) and `camera_follow [next|prev|<id>|none]` picks who `follow` and `action` watch.
+
+**`camera_director action`** is a third-person camera that sets up in the followed player's room, keeps the
+player and what they are looking at in frame, turns smoothly to track them, and cuts to a new spot when they
+move into another room. With nobody followed in a replay it watches the lowest-id player. It works everywhere:
+native replays, legacy `.dem` playback ([Legacy Xonotic Mode](LEGACY-MODE.md)), a relay, and live spectating
+on a normal server (set `cl_camera_director action` and follow someone; the server decides who, `+attack`
+cycles). It never replaces a playing client's own view.
+
+How it chooses (spec: `planning/specs/demo-replay-and-spectator.md` §8 "Action camera"):
+
+- A **room** is a PVS cluster of the map. Maps without PVS (`.vmap`, unvised BSPs) are cut into rooms by traces:
+  space joined by openings wider than about 115 units is one room, so a normal door separates two rooms and a
+  wide archway does not.
+- The camera is a **fixed spot** for each shot, picked among points around the player (several bearings,
+  distances and heights) and points just under the ceiling near the walls, and scored on: in the player's room,
+  player and aim point both in view, distance, height, room around the camera, and staying on the same side as
+  the last shot. Every spot is reached by sweeping the camera's box from the player, so it is never inside a wall.
+- It **cuts** when the player has been in another room for `cl_actioncam_room_dwell` and the shot is older than
+  `cl_actioncam_min_shot`, when it has lost sight of the player for `cl_actioncam_occlusion`, when the player
+  teleports, or when a clearly better spot exists after `cl_actioncam_max_shot`. A doorway the player hovers in
+  does not make it flicker. A seek starts a fresh shot.
+- It stays on the player's side of a **warpzone**: it never films through one, and a player looking into one
+  is framed as if looking a short way ahead.
+- What the player looks at is their recorded view (format v3 demos, the live spectatee, the recording player of
+  a legacy demo); otherwise their body's facing.
+
+| Cvar | Default | Meaning |
+|---|---|---|
+| `cl_actioncam_distance` | `256` | Preferred distance from the player's eye. |
+| `cl_actioncam_min_distance`, `cl_actioncam_max_distance` | `96`, `768` | Never closer; re-frame when farther. |
+| `cl_actioncam_height` | `64` | Preferred height above the eye. |
+| `cl_actioncam_min_shot` | `1.5` | Shortest shot (s) before a room change may cut (losing sight cuts sooner). |
+| `cl_actioncam_room_dwell` | `0.4` | Seconds in a new room before the camera follows. |
+| `cl_actioncam_occlusion` | `0.3` | Seconds the player may be hidden before the camera moves. |
+| `cl_actioncam_max_shot` | `12` | Re-score the shot after this long (kept if still good); `0` = never. |
+| `cl_actioncam_look_rate` | `5` | How tightly the view tracks (critically damped, 1/s). |
+| `cl_actioncam_aim_bias` | `0.35` | `0` = aim at the player, `1` = at what they look at. |
+| `cl_actioncam_fov` | `0` | Its own fov; `0` = yours. |
+
+In a capture, `--capture-view director:action` films with it (the lowest-id player unless the job follows
+someone). Camera paths (T75) can use it as an `action` shot: that form is a pure function of demo time, so it
+renders the same picture whatever was played before.
+
 ---
 
 ## Video capture (T65): demo clips to AVI / mp4 / ogv
@@ -82,7 +130,7 @@ What a render child is given, and refuses:
 | `--capture-fps <n>` | 1–240 (default `capturevideo_fps`, 60). |
 | `--capture-size <W>x<H>` | Window/movie size; `0` = the default window size. mp4/ogv are padded to even sizes. |
 | `--capture-format avi\|mp4\|ogv` | When the output has no extension (must not contradict it). |
-| `--capture-view <view>` | Fixed for the whole clip: `auto` (default: follow the recorded player with the lowest id, else free-fly), `follow:<id\|name>` (an id or name in the demo's roster; anything else fails and lists the roster), `freefly[:x y z pitch yaw]`, `director:<name>` (any `camera_director list` entry). |
+| `--capture-view <view>` | Fixed for the whole clip: `auto` (default: follow the recorded player with the lowest id, else free-fly), `follow:<id\|name>` (an id or name in the demo's roster; anything else fails and lists the roster), `freefly[:x y z pitch yaw]`, `director:<name>` (any `camera_director list` entry; `director:action` is the action camera). |
 | `--capture-script <path.xgcs>` | A camera-path script as the view (T75). **Reserved:** the flag is validated and wired, but this build has no script player yet, so such a clip fails with a message saying so. |
 | `--capture-quality <0..1>` | mp4 CRF (1 → 12, 0.75 → 18, 0 → 36) / ogv quality. The AVI's own MJPEG quality is the project's Movie Maker setting (`editor/movie_writer/*` in `project.godot`; not set per clip). |
 | `--capture-ffmpeg <path>` | ffmpeg to use (default `capturevideo_ffmpeg`, `ffmpeg` on PATH). |

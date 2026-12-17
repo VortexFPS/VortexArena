@@ -470,8 +470,8 @@ FirstPersonView. While a director drives, its `IsFirstPerson` declaration decide
 first-person eye (viewmodel, porto preview, reticle, hook-rope gun origin, shownames' chase arm, the hidden spectatee
 body) stays attached (`NetGame.CameraDetachedFromEye` = `CameraDirectorCore.DetachedFromEye`); a third-person
 director, or any director mid-blend, detaches it. No director is assumed to be third person.
-When the server stops the follow (spectatee back to 0) the host clears the follow target it was given. That live
-path is a seam for T79, not a shipped mode.
+When the server stops the follow (spectatee back to 0) the host clears the follow target it was given. The
+action camera (T79, below) is the first shipped director on that live path.
 
 **Known gaps.** The live `ChaseCamera` (the player's own death/vehicle cam) still traces without warpzone recursion
 — routed through `ChasePlacement` byte-identically, gap documented on `ChaseCamera.LivePlainWorld`. The replay camera
@@ -479,6 +479,83 @@ keeps the Camera3D default fov (a pose without fov does not touch it), as before
 cvar. Host frame cost is the `camhost` profiler line. The mod entity record (`NetGame.ModEntity`, read by
 `ReadState(Entity)`) still samples remote entities at `_renderClock`, not `RemoteRenderTime`, so a mod sees players
 about a snapshot behind where they are drawn — outside the camera path, left for the mod API review below.
+
+### Action camera (T79, 2026-12-17)
+
+`ActionCamDirector` (`src/VortexArena.Net/Camera/ActionCamDirector.cs`, rooms in `ActionCamRooms.cs`, tunables in
+`ActionCamSettings.cs`; tests `tests/VortexArena.Tests/Camera/ActionCamTests.cs` over an exact box world) is the
+"Director / action cam" of the list above, scoped by the owner to ONE subject: a third-person camera that sets up
+in the followed player's room, aims at them and at what they look at, and moves room to room with them.
+Registered as `action` on every host: the native replay, live spectating on a normal server and a relay (the
+live seam: only over a followed spectatee, never a playing client's eye), and legacy `.dem` playback
+(`LegacyCameraOverride.ActionCam`). The subject is `CameraContext.FollowedId`; with nobody followed the replay,
+capture and legacy hosts frame the lowest-id living player (`AutoSubject`, sticky while that player is listed),
+live has no opinion and the normal camera keeps the view. `camera_follow [next|prev|<id>|none]` cycles the
+subject in a replay (F does too); live the server owns the spectatee and the command says so.
+
+**Shots.** A shot is a FIXED anchor; only the view turns inside it, toward a look point
+`eye + clamp((aim − eye)·cl_actioncam_aim_bias, 320 qu)` through a critically-damped spring
+(`Spring.Advance`, solved exactly, so frame-rate independent), roll always 0. The aim point is a trace along the
+subject's view angles — v3 recorded angles in a replay, the live spectatee's, the legacy recording player's —
+falling back to the body yaw, level.
+
+**Rooms.** With PVS, a room is the PVS cluster (`IWorldQuery.ClusterAt`). Without (`.vmap`, unvised BSP), rooms
+are flooded from traces: a 128-unit lattice, one open probe per cell, two neighbour cells joined when the centre
+ray and four rays offset 0.45 cell across the shared face are clear (an opening of roughly 115 × 115 units or
+more); room ID = smallest packed cell index in the component, flood capped at 256 cells. Deterministic whatever
+the query order (a complete flood labels its whole component; a truncated one only its start).
+
+**Anchors.** Candidates: a ring around the eye (8 bearings relative to the aim yaw, radii 1× and 1.6×
+`cl_actioncam_distance`, heights 0.4/1.2/2.4× `cl_actioncam_height`) plus room-geometry points (from just under
+the ceiling, 8 level rays, 40 qu short of the wall hit: high points and corners). Each is PLACED by sweeping the
+camera box (the ChasePlacement box) from the eye or the ceiling point, so an anchor is reachable from the
+subject without crossing a wall — never inside one (also checked: point contents, a zero-length box trace).
+Rejected: no clear sight of the eye, closer than `min_distance`, beyond `max_distance`, a PVS-invisible cluster.
+Score = 1.0·room (same room 1, a visible neighbour with sight 0.6) + 1.2·framing (angle between eye and aim point
+from the anchor ≤ 50° scores 1→0.5, beyond that negative) + 0.6·distance + 0.3·elevation (prefers ~20° above) +
+0.2·clearance (a 48 × 48 × 32 box fits) + 0.2·aim point visible + 0.15 same side of the line of action as the
+last shot. The current anchor competes with a +0.25 margin. No valid candidate (a cupboard): the traced Follow
+pull-back.
+
+**Cuts (hysteresis).** Decisions run on a global 0.1 s tick of the entity render clock, from samples AT tick
+times. A re-pick happens when: the anchor lost sight of the eye for `cl_actioncam_occlusion` (any shot age); the
+eye jumped > 384 qu in a tick (teleport, respawn); the shot is older than `cl_actioncam_min_shot` AND the subject
+has been `cl_actioncam_room_dwell` in another room or outside the distance band; or the shot is older than
+`cl_actioncam_max_shot` (0 = never). A re-pick that keeps the current anchor is invisible; a new anchor is a cut
+(`WantsCut`, except when the subject itself changed, which the host glides). Doorway handling = the dwell (a
+player hovering across a cluster line never cuts) + the continuity margin (an anchor that still frames the
+player through a wide opening stays until it loses them). Between ticks the pose is the tick's state with the
+spring advanced analytically to the exact time toward a fresh sample, so it is continuous and equals the next
+tick's state when the time gets there.
+
+**Time.** Two variants of one simulation. The registered (interactive) director steps from where it was entered,
+tick by tick, backward too under a smooth rewind (the shot holds); a seek (`OnTimelineDiscontinuity`) or a gap
+over 3 s restarts it cold. The time-pure variant (`ActionCamDirector.CreateShotSource`,
+`TryCreateShotSource("action", …)` — T75 registers it as the `action` shot source) runs the same simulation from
+a cold start at the beginning of the 10 s block before the asked time's block, memoized per block start (cost,
+never results): a pure function of (time, sampler, world), `IsTimePure` true, `CanEvaluateDeterministically`
+with a time-addressable sampler. At a block boundary it switches to a trajectory started 10 s later, which shows
+as a cut only if the two disagree (no cut synchronised them in the 10 s before): at most one extra cut per 10 s in
+a long stay in one room. The interactive variant entered on a block's cold-start tick reproduces the time-pure
+poses exactly (pinned by `Live_Adapter_Entered_At_A_Block_Start_Reproduces_The_Replay_Poses`). Under video
+capture `--capture-view director:action` drives the interactive variant at fixed steps from a fixed start, which
+is deterministic too.
+
+**Warpzones.** Not filmed through: a placement sweep or sight line that crosses one is rejected, a flood edge
+through one is closed, and a subject aiming into one gets an aim point 256 qu along their view.
+
+**Cost.** Steady state ≈ 2–3 traces a frame (the fresh sample's aim trace; per tick the aim trace, the room, the
+sight check). A re-pick is a burst of ≈ 60 candidates × ≈ 6 traces. Maps without PVS add a one-off flood per new
+area (≤ 256 cells × ≤ 5 traces per edge, memoized per map; `InvalidateWorld()` on a map change — NetGame.Camera
+watches the map name and the PVS object, the legacy override the collision world). Profiler scope `actioncam`,
+nested under `camhost` (not a top-level node scope, so not in `TopLevelNodeScopes`).
+
+**Tunables** (`cl_actioncam_*`, saved; `ActionCamSettings.Cvars`; sanitized, NaN = default): `distance` 256,
+`min_distance` 96, `max_distance` 768, `height` 64, `min_shot` 1.5, `room_dwell` 0.4, `occlusion` 0.3,
+`max_shot` 12, `look_rate` 5, `aim_bias` 0.35, `fov` 0 (the viewer's).
+
+**Not done.** No multi-subject "director" (picking WHO to watch from kills and flag carriers) — the owner scoped
+T79 to the followed player. Not tuned on real maps in a window yet (the manual checklist in the T79 report).
 
 #### WASM mod camera API — PENDING OWNER REVIEW (not implemented)
 
@@ -499,7 +576,7 @@ Proposed members (C# host side; guest imports follow `ABI.md` naming):
 | Member | Guest import | Semantics | Limits |
 |---|---|---|---|
 | `int ReadState(ModStateKind.Camera, 0, dst)` (new record kind, no new method) | `read_state(5, 0, ptr, len)` | Read-only: the presented pose (`ViewPose`, Quake space: origin, pitch/yaw/roll, fov), active director name id, `FollowedId`, `CutThisFrame`, `IsFirstPerson`. Same record rules as the others (append-only, little-endian). | none (a read of state the HUD already shows) |
-| `int CameraRequestDirector(string name)` | `camera_request_director(ptr, len) -> i32` | Ask the host to run a REGISTERED director (`freefly`, `follow`, later `action`, a campath). Equivalent to the user typing `camera_director <name>`, scoped to the mod's lifetime: unloading the mod restores the user's choice. 1 = accepted, 0 = refused (gate, unknown name, rate). | 2 per second, burst 4 |
+| `int CameraRequestDirector(string name)` | `camera_request_director(ptr, len) -> i32` | Ask the host to run a REGISTERED director (`freefly`, `follow`, `action` (T79), a campath). Equivalent to the user typing `camera_director <name>`, scoped to the mod's lifetime: unloading the mod restores the user's choice. 1 = accepted, 0 = refused (gate, unknown name, rate). | 2 per second, burst 4 |
 | `int CameraSetPose(in ModCameraPose pose, int blendMs)` | `camera_set_pose(ptr, blend_ms) -> i32` | Drive the view directly through a host-owned `mod` director (time-pure from the host's view: it presents the last pose the mod set). `blendMs` 0 = cut (raises the camera `Cut`, presentation only), else a host blend clamped to 0–2000 ms. Origin clamped to the map bounds, fov to 10–130, NaN refused. | 1 per rendered frame (a second call in the same frame replaces the first) |
 | `int CameraRelease()` | `camera_release() -> i32` | Give the view back to the user's director / the game camera. Also implicit on mod unload, map change and the gate closing. | none |
 

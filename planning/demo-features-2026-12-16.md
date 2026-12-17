@@ -125,6 +125,10 @@ Legend: **D** = designed in a doc only; **I** = implemented in code; **T** = imp
 - **WT-E `action-cam`** (request 3)
   - A pure `ActionCamDirector` with a room heuristic (PVS cluster plus line of sight, with a trace fallback for `.vmap`), anchor scoring, and cut-with-hysteresis.
   - Evaluable at an arbitrary demo time so it can serve as a Director shot source for D.
+  - **Status (2026-12-17, branch `demo/action-cam`):** implemented — `ActionCamDirector` registered as `action` on
+    the native host (replay, live spectate, relay) and the legacy override; time-pure shot source for T75
+    (`TryCreateShotSource`); `cl_actioncam_*`, `camera_follow`. Spec §8 "Action camera (T79)". Not yet tuned on
+    real maps in a window.
   - Overlap: medium with D, through the mode enum in `SpectatorCamera`.
 - **WT-F `relay`** (request 1)
   - Two parts can start **immediately**: a join password or allowlist, and spectator redirect.

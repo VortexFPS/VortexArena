@@ -149,6 +149,11 @@ RE_TRUSTED_RECEIVER = re.compile(
     r'Float|Bool|Int|String|FloatOr|Bound)\(\s*"(' + _NAME + r')"')
 
 # TRUSTED: the CvarDef table in Cvars.cs is `new("name", ...)`.
+# Other files whose `new("prefixed_name", default, help)` rows are a table some host REGISTERS in a loop (so no
+# `Register("name"` literal ever appears). Prefix-gated like any other capture.
+REGISTERED_NAME_TABLES = {
+    "ActionCamSettings.cs",  # [T79] cl_actioncam_* (NetGame.Camera / LegacyGame.Replay register them in a loop)
+}
 RE_NEW_CTOR = re.compile(r'\bnew\(\s*"(' + _NAME + r')"')
 
 # A registration call (any receiver) — used both to capture prefixed names and
@@ -281,6 +286,7 @@ def scan(root: str, scan_dirs: list[str]):
                 full = os.path.join(dirpath, fn)
                 relpath = os.path.relpath(full, root).replace("\\", "/")
                 is_cvars_table = fn == "Cvars.cs"
+                is_name_table = fn in REGISTERED_NAME_TABLES
                 try:
                     with open(full, encoding="utf-8", errors="replace") as fh:
                         lines = fh.readlines()
@@ -303,6 +309,12 @@ def scan(root: str, scan_dirs: list[str]):
                             if name in NAME_DENYLIST:
                                 continue
                             add(name, relpath, lineno, registered=True)
+                    # 2b) new("prefixed",...) rows of a registered name table.
+                    if is_name_table:
+                        for m in RE_NEW_CTOR.finditer(line):
+                            name = m.group(1)
+                            if name not in NAME_DENYLIST and has_cvar_prefix(name):
+                                add(name, relpath, lineno, registered=True)
                     # 3) Register(...) (any receiver): prefix/bare gated.
                     for m in RE_REGISTER.finditer(line):
                         name = m.group(1)

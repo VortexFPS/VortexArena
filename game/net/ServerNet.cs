@@ -4719,7 +4719,7 @@ public sealed partial class ServerNet : IDisposable
 
         // [T62] Demo tap: the demo is omniscient, so record EVERY effect unfiltered (the per-recipient "except"
         // routing below is a live-shooter courtesy that doesn't apply to a replay viewer).
-        if (DemoSink is not null)
+        if (DemoSink is { } demoSink) // [T80] read once: the host may swap the tap between ticks
         {
             _scratchWriter.Reset();
             _scratchWriter.WriteByte((byte)NetControl.EventBundle);
@@ -4729,7 +4729,7 @@ public sealed partial class ServerNet : IDisposable
                 if (WriteEffect(_scratchWriter, _effectQueue[i])) dn++;
             PatchCount(_scratchWriter, dpos, dn);
             if (dn > 0)
-                DemoSink.RecordEventPacket(_scratchWriter.WrittenSpan, reliable: false);
+                demoSink.RecordEventPacket(_scratchWriter.WrittenSpan, reliable: false);
         }
 
         if (_effectQueue.Exists(static request => request.Except is not null || request.CasingOwner is not null))
@@ -4943,7 +4943,7 @@ public sealed partial class ServerNet : IDisposable
         // [T62] Demo tap: record the BROADCAST notifications (kill-feed / captures — NOTIF_ALL/ALL_EXCEPT; a
         // replay viewer is never the excluded player). Targeted per-player notifications (pickup messages,
         // private centerprints) are personal to the original recipient and stay out of the demo.
-        if (DemoSink is not null)
+        if (DemoSink is { } demoSink) // [T80] read once: the host may swap the tap between ticks
         {
             _scratchWriter.Reset();
             _scratchWriter.WriteByte((byte)NetControl.ReliableBundle);
@@ -4960,7 +4960,7 @@ public sealed partial class ServerNet : IDisposable
             }
             PatchCount(_scratchWriter, dpos, dn);
             if (dn > 0)
-                DemoSink.RecordEventPacket(_scratchWriter.WrittenSpan, reliable: true);
+                demoSink.RecordEventPacket(_scratchWriter.WrittenSpan, reliable: true);
         }
 
         foreach (PeerState st in _peers.Values)

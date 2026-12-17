@@ -63,7 +63,9 @@ public sealed partial class NetGame
     // =====================================================================================
 
     private RelayUplink? _relayUplink;
-    private bool _relaySinkAttached; // the uplink's sink is in the server's tap (only while sv_relay_uplink is set)
+    // The uplink's sink is in the server's tap (only while sv_relay_uplink is set). Written on main, read by
+    // RefreshDemoSink on the sim thread (posted through RunOnSimThread), hence volatile.
+    private volatile bool _relaySinkAttached;
     private readonly System.Diagnostics.Stopwatch _relayWall = System.Diagnostics.Stopwatch.StartNew();
 
     /// <summary>[T80 F2] <c>--relay</c> on the command line: this process is a relay, a dedicated host with no local
@@ -117,7 +119,11 @@ public sealed partial class NetGame
 
     /// <summary>[T80 F2] The server's demo tap: the recording (if any) and the relay uplink (while
     /// <c>sv_relay_uplink</c> is set), each with its own chat policy (<see cref="DemoSinkFanOut"/>). With neither, the
-    /// tap is null and the broadcast skips every demo encode, as before relays existed.</summary>
+    /// tap is null and the broadcast skips every demo encode, as before relays existed.
+    /// <para>Only ever on the thread that owns the tap: the sim thread (sv_autodemo hooks), under the sim gate (a
+    /// console <c>record</c>), single-threaded, or after the worker join. The main-thread pump goes through
+    /// <see cref="ServerNet.RunOnSimThread"/> instead: a bare main-thread write could null the tap between a
+    /// worker's null check and its call, or overwrite a recorder the worker just installed (lost update).</para></summary>
     private void RefreshDemoSink()
     {
         if (_server is null)
@@ -147,7 +153,9 @@ public sealed partial class NetGame
         if (attach != _relaySinkAttached)
         {
             _relaySinkAttached = attach;
-            RefreshDemoSink();
+            // Recomputed on the sim thread from the fields as they stand THEN (so a recorder the worker installed in
+            // between is kept); inline when single-threaded.
+            _server?.RunOnSimThread(RefreshDemoSink);
         }
     }
 
@@ -244,6 +252,7 @@ public sealed partial class NetGame
         using var _ = VortexArena.Common.Diagnostics.Prof.Sample("relay.drive");
         host.ApplySettings();
         host.Viewers.RebuildWindowSeconds = SeekRebuildWindow();
+        host.Viewers.ChatRebuildSeconds = VortexArena.Game.Hud.ChatPanel.CurrentChatTime; // as the file replay host does (con_chattime)
         host.Viewers.Tick(dt);
     }
 
@@ -377,7 +386,7 @@ internal sealed class RelayHostContext
     public IEnumerable<string> Describe()
     {
         yield return $"relay stream {Stream.Id}: '{Stream.Hello.ServerName}', map {Stream.Header.MapName} ({Stream.Header.Gametype}), "
-                     + (Stream.Connected ? "receiving" : "link down");
+                     + (Stream.Ended ? "ended (its match server did not come back)" : Stream.Connected ? "receiving" : "link down");
         yield return $"  delay {Stream.Config.DelaySeconds:0.#} s (effective {Viewers.Clock.EffectiveDelay(Stream.Buffer.NewestServerTime):0.#} s), "
                      + $"chat {(Stream.Config.Chat == RelayChatPolicy.SpectatorsToPlayers ? "to players" : "relay only")}";
         yield return $"  buffer {Stream.Buffer.Count} frames, {Stream.Buffer.RetainedBytes / (1024 * 1024)} MiB, "

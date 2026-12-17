@@ -154,6 +154,9 @@ public partial class FrameProfiler : CanvasLayer
           // [T77] The camera-director host (CameraDirectorHost): evaluates the active camera director (replay
           // free fly / follow, and the live-spectate seam) and writes its pose onto the camera. Its own node,
           // so its own line; idle (an early-out) outside a replay unless cl_camera_director is set.
+          // [T79] The action camera's evaluation is the nested scope "actioncam" (ActionCamDirector.ProfScope),
+          // deliberately NOT listed here: it runs inside camhost (or inside the legacy renderer's frame), so
+          // listing it would count its time twice when proc:other is computed. It shows as its own line in the tree.
           "camhost" };
           // NOTE (2026-07-31): there is deliberately no "menu.warm" entry. MenuAssetWarmer briefly had one while
           // it still drained work on the main thread; it now owns none (everything runs on the streamer lane, so

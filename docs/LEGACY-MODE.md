@@ -54,10 +54,14 @@ when the recording does. With `VORTEX_LEGACY_TIMEDEMO` set (a timedemo) there ar
 cannot run these commands itself (stuffed text or its client program, however spelled), and the cvars it sets are
 taken back when a seek restarts it.
 
-`camera_director freefly` (or `follow`; `camera_director none` gives the view back) replaces the recorded player's
-view with a camera director's: no HUD, no viewmodel, the listener at the camera. A name that is not registered
-in legacy playback (`camera_director list`) leaves the recording's own view untouched. `camera_follow [next|prev|<n>]`
-picks who `follow` watches. Spec: `planning/specs/demo-replay-and-spectator.md` §19.
+`camera_director freefly` (or `follow`, or `action`; `camera_director none` gives the view back) replaces the
+recorded player's view with a camera director's: no HUD, no viewmodel, the listener at the camera. A name that is
+not registered in legacy playback (`camera_director list`) leaves the recording's own view untouched.
+`camera_follow [next|prev|<n>]` picks who `follow` and `action` watch. `action` is the action camera (T79, see
+[Demos](DEMOS.md#camera-directors-and-the-action-camera-t79)): it uses the map's PVS for rooms, the recording
+player's own view angles for what they look at (other players: their body's facing), and the same
+`cl_actioncam_*` cvars (registered by the playback itself, so they can be set and Tab-completed in the session
+console even when no native game ran first). Live connections to stock servers do not offer it yet. Spec: `planning/specs/demo-replay-and-spectator.md` §19.
 
 The same time controls and camera directors work on native `.xgd` demos; see [Demos & Video Capture](DEMOS.md).
 

@@ -204,4 +204,26 @@ public class LegacyCameraTests
         camera.CycleFollow(+1);
         Assert.Equal(last, camera.CycleFollow(-1));
     }
+
+    /// <summary>[T79] The action camera is registered for legacy playback and frames the recorded player (here with no
+    /// map loaded: every trace misses, so it exercises the trace-flood fallback and the scoring, not the BSP).</summary>
+    [Fact]
+    public void Override_ActionCameraFramesTheRecordedPlayer()
+    {
+        using LegacyDemoRig rig = PlayingRig(20);
+        LegacyCameraOverride camera = new(() => rig.Session, new LegacyWorldQuery(() => null));
+        Assert.True(camera.Core.TryGet(ActionCamDirector.DirectorName, out _));
+        ViewPose program = new(new Vector3(10, 20, 30), new Vector3(5, 90, 0));
+        Assert.True(camera.ExpectsToDrive(ActionCamDirector.DirectorName));
+        ViewPose? pose = null;
+        for (int i = 0; i < 30; i++)
+            pose = camera.Frame(ActionCamDirector.DirectorName, program, 20 + i / 60.0, 1f / 60, CameraInput.None);
+        Assert.NotNull(pose);
+        Assert.True(camera.Driving);
+        Assert.False(camera.PresentingFirstPerson);
+        Assert.True(camera.Sampler.TrySample(camera.Core.FollowedId, 20.5, out EntityPose subject));
+        float distance = Vector3.Distance(pose!.Value.Origin, subject.Origin + new Vector3(0, 0, ActionCamDirector.EyeHeight));
+        Assert.InRange(distance, ActionCamSettings.Default.MinDistance - 1f, ActionCamSettings.Default.MaxDistance + 1f);
+        Assert.Equal(0f, pose.Value.Angles.Z);
+    }
 }

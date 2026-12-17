@@ -164,8 +164,8 @@ public sealed class LegacyWorldQuery : IWorldQuery
 /// calls <see cref="Frame"/> from the renderer's choke point (GodotLegacyPresentation's RenderScene) with the view
 /// the program set, and draws whatever comes back.
 ///
-/// Registered: free fly and follow (T77). The action camera (T79) and camera paths (T75) register through
-/// <see cref="Core"/> when they land; nothing here assumes which directors exist. The follow target starts on the
+/// Registered: free fly and follow (T77) and the action camera (T79, <see cref="ActionCam"/>). Camera paths (T75)
+/// register through <see cref="Core"/> when they land; nothing here assumes which directors exist. The follow target starts on the
 /// recorded player and can be cycled (<see cref="CycleFollow"/>). A timeline discontinuity (a seek) is passed on
 /// one way (<see cref="TimelineDiscontinuity"/>), as on the native replay.
 /// </summary>
@@ -187,7 +187,18 @@ public sealed class LegacyCameraOverride
         World = world ?? throw new ArgumentNullException(nameof(world));
         Core.Register(new FreeFlyDirector());
         Core.Register(new FollowDirector());
+        // [T79] The recorded player is followed from the start (Frame), so AutoSubject only matters for a recording
+        // whose player entity is not known yet; the legacy view angles reach it through LegacyEntitySampler.
+        ActionCam = new ActionCamDirector { AutoSubject = true };
+        Core.Register(ActionCam);
     }
+
+    /// <summary>[T79] The action camera; the game sets its <see cref="ActionCamDirector.Settings"/> from the
+    /// <c>cl_actioncam_*</c> cvars.</summary>
+    public ActionCamDirector ActionCam { get; }
+
+    // The collision world the action camera's memo (flooded rooms) was built against.
+    private object? _actionCamWorld;
 
     public CameraDirectorCore Core { get; } = new();
     public LegacyEntitySampler Sampler { get; }
@@ -213,6 +224,13 @@ public sealed class LegacyCameraOverride
         string? director = Core.ResolveDirector(desired, null, out _);
         if (Core.FollowedId == 0 && Session() is { } s && s.State.PlayerEntity > 0)
             Core.FollowedId = s.State.PlayerEntity;
+        // A level change (or a restarted playback that rebuilt the world) makes the action camera's rooms stale.
+        object? world = Session()?.Presentation.World;
+        if (!ReferenceEquals(world, _actionCamWorld))
+        {
+            _actionCamWorld = world;
+            ActionCam.InvalidateWorld();
+        }
         CameraContext ctx = new(time, dt, Sampler, World, Core.FollowedId, input);
         ViewPose? pose = Core.HostFrame(director, ctx, _driving, () => programView, releaseWhenIdle: true, SwitchBlendSeconds);
         _driving = pose is not null;

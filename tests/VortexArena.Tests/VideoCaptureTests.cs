@@ -19,6 +19,7 @@ namespace VortexArena.Tests;
 /// steps the replay by exact frames, the console clip queue, the cvar defaults and the camera seam. The engine
 /// half (Movie Maker, the window, audio) cannot run here; see the spec's manual checklist.
 /// </summary>
+[Collection("CaptureScriptFactory")] // both classes set CaptureCameraSeam.ScriptDirectorFactory (a static)
 public class VideoCaptureTests
 {
     private static readonly string Cwd = Path.GetFullPath(Path.Combine(Path.GetTempPath(), "va-capture-cwd"));
@@ -380,11 +381,11 @@ public class VideoCaptureTests
             Paused = false;
         }
 
-        public void Advance(double seconds)
+        public void AdvanceTo(double seconds)
         {
             Assert.False(Paused, "advanced while paused");
-            Assert.Equal(1f, Speed);
-            Time = Math.Min(Time + seconds * Speed, Duration);
+            if (seconds > Time)
+                Time = Math.Min(seconds, Duration);
         }
     }
 
@@ -428,14 +429,43 @@ public class VideoCaptureTests
         Assert.Equal(Enumerable.Range(0, 120), window.Select(e => e.Index));
         var clock = new FixedStepClock(10, 60);
         foreach (var e in window)
-            Assert.Equal(clock.TimeAt(e.Index), e.Time, 12);
-        Assert.Equal(10.0, window[0].Time, 12); // the clip starts ON the asked instant
+            Assert.Equal(clock.TimeAt(e.Index), e.Time); // exact, not to a tolerance
+        Assert.Equal(10.0, window[0].Time); // the clip starts ON the asked instant
 
         // After the last clip frame: a held tail, then the quit.
         int last = log.FindLastIndex(e => e.Index >= 0);
         Assert.Equal(CaptureDrivePlan.TailFrames + 1, log.Count - 1 - last);
         Assert.All(log.Skip(last + 1), e => Assert.Equal(window[^1].Time, e.Time));
         Assert.True(tl.Paused);
+    }
+
+    [Fact]
+    public void Plan_Window_Frames_Do_Not_Depend_On_The_Preroll()
+    {
+        List<double> Window(double preroll)
+        {
+            var plan = new CaptureDrivePlan(new CaptureTimeRange(7.3, 8.1), 60, 3, preroll, 1.0 / 72);
+            return RunPlan(plan, new FakeTimeline(), 0).Where(e => e.Index >= 0).Select(e => e.Time).ToList();
+        }
+        List<double> a = Window(0), b = Window(0.5), c = Window(2.25);
+        Assert.Equal(a, b);
+        Assert.Equal(a, c);
+        Assert.Equal(7.3, a[0]);
+    }
+
+    [Fact]
+    public void Plan_Fails_When_Something_Else_Moves_The_Playhead()
+    {
+        var tl = new FakeTimeline();
+        var plan = new CaptureDrivePlan(new CaptureTimeRange(10, 12), 60, 0, 0.5, 1.0 / 72);
+        for (int f = 0; f < 10_000 && plan.WindowIndex < 5; f++)
+            plan.Step(tl, true);
+        Assert.Equal(CapturePhase.Window, plan.Phase);
+        tl.Time += 3; // a stray demo_seek
+        plan.Step(tl, true);
+        Assert.Equal(CapturePhase.Failed, plan.Phase);
+        Assert.True(plan.QuitThisStep);
+        Assert.Contains("outside the capture's control", plan.Error);
     }
 
     [Fact]
@@ -511,7 +541,7 @@ public class VideoCaptureTests
     {
         byte[] demo = RecordWalker(72 * 8).ToArray();
 
-        List<(double Time, float X)> Capture(int notReady, double preJunk)
+        List<(double Time, float X)> Capture(int notReady, double preJunk, float straySpeed = 0f)
         {
             using var pb = new DemoPlayback(new MemoryStream(demo));
             pb.Advance(preJunk); // whatever the replay did before the capture took the playhead
@@ -522,6 +552,8 @@ public class VideoCaptureTests
             for (int f = 0; f < 10_000 && !plan.QuitThisStep; f++)
             {
                 plan.Step(tl, f >= notReady);
+                if (straySpeed != 0f && plan.WindowIndex == 10)
+                    pb.Speed = straySpeed; // a rate change from outside must not scale the frame steps
                 if (plan.WindowIndex < 0)
                     continue;
                 into.Clear();
@@ -534,12 +566,46 @@ public class VideoCaptureTests
 
         var a = Capture(0, 0.0);
         var b = Capture(13, 4.321);
+        var c = Capture(2, 0.0, straySpeed: 2f);
         Assert.Equal(60, a.Count);
         var clock = new FixedStepClock(2.0, 60);
         for (int n = 0; n < a.Count; n++)
-            Assert.Equal(clock.TimeAt(n), a[n].Time, 12);
+            Assert.Equal(clock.TimeAt(n), a[n].Time); // exact: DemoPlayback.AdvanceTo lands on the target
         Assert.Equal(a, b); // playhead AND sampled entity state, bit for bit
+        Assert.Equal(a, c);
         Assert.True(a[^1].X > a[0].X); // it actually played
+    }
+
+    [Fact]
+    public void AdvanceTo_Lands_Exactly_Where_A_Relative_Advance_Misses_By_An_Ulp()
+    {
+        // a + (b - a) != b for these two doubles (found by search); the capture's frame steps rely on landing on b.
+        const double from = 0.0002902957931201211, to = 2.5255073834596264;
+        Assert.NotEqual(to, from + (to - from));
+
+        byte[] demo = RecordWalker(72 * 4).ToArray();
+        using var relative = new DemoPlayback(new MemoryStream(demo));
+        relative.Advance(from);
+        Assert.Equal(from, relative.Time);
+        relative.Advance(to - relative.Time);
+        Assert.NotEqual(to, relative.Time);
+
+        using var absolute = new DemoPlayback(new MemoryStream(demo));
+        absolute.Advance(from);
+        absolute.Speed = 0.25f; // the rate does not scale an absolute target
+        absolute.AdvanceTo(to);
+        Assert.Equal(to, absolute.Time);
+
+        // Never backward, never while paused, clamped to the length.
+        absolute.AdvanceTo(1.0);
+        Assert.Equal(to, absolute.Time);
+        absolute.Paused = true;
+        absolute.AdvanceTo(3.0);
+        Assert.Equal(to, absolute.Time);
+        absolute.Paused = false;
+        absolute.AdvanceTo(1e9);
+        Assert.Equal(absolute.Duration, absolute.Time);
+        Assert.True(absolute.EndReached);
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -693,6 +759,12 @@ public class VideoCaptureTests
         Assert.Contains("ambiguous", amb);
         Assert.False(CaptureCameraSeam.TryResolveFollow("zed", Roster, out _, out string? none));
         Assert.Contains("no recorded player", none);
+        // A number not in the roster is refused with the roster, not followed into nothing.
+        Assert.False(CaptureCameraSeam.TryResolveFollow("12", Roster, out _, out string? missing));
+        Assert.Contains("net id 12", missing);
+        Assert.Contains("5=", missing);
+        Assert.False(CaptureCameraSeam.TryResolveFollow("1", Array.Empty<DemoRosterEntry>(), out _, out string? empty));
+        Assert.Contains("roster: empty", empty);
     }
 
     [Fact]

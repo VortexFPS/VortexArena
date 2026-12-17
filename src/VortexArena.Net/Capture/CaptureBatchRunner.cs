@@ -16,8 +16,11 @@ public interface ICaptureRunnerHost
     /// <summary>The demo's bookmarks (<see cref="NoCaptureMarkers"/> until the marker trailer / sidecar exist).</summary>
     IReadOnlyList<CaptureMarker> LoadMarkers(string demoPath);
 
-    /// <summary>Run the game binary with <paramref name="args"/> and wait; the exit code (−1 when it could not start).</summary>
-    int RunRenderChild(IReadOnlyList<string> args, IReadOnlyDictionary<string, string> environment, Action<string> log);
+    /// <summary>Run the game binary with <paramref name="args"/> and wait at most <paramref name="timeout"/>; the exit
+    /// code (−1 when it could not start, <see cref="CaptureBatchRunner.TimedOutExit"/> when it was stopped for
+    /// running over the timeout).</summary>
+    int RunRenderChild(IReadOnlyList<string> args, IReadOnlyDictionary<string, string> environment, TimeSpan timeout,
+        Action<string> log);
 
     /// <summary>Run ffmpeg and wait; the exit code (−1 when it could not start).</summary>
     int RunFfmpeg(string executable, IReadOnlyList<string> args, Action<string> log);
@@ -34,6 +37,10 @@ public interface ICaptureRunnerHost
 /// </summary>
 public sealed class CaptureBatchRunner
 {
+    /// <summary>The exit code a host reports for a render child it stopped at the runner's backstop limit
+    /// (<see cref="CaptureWatchdog.ChildWallLimitSeconds"/>).</summary>
+    public const int TimedOutExit = -2;
+
     private readonly ICaptureRunnerHost _host;
     private readonly Action<string> _log;
 
@@ -98,6 +105,10 @@ public sealed class CaptureBatchRunner
         CaptureSettings s = job.Settings;
         if (s.View.Kind == CaptureViewKind.Script && !File.Exists(s.View.Argument))
             return (false, $"capture script '{s.View.Argument}' not found");
+        // Refuse here rather than in the child: the child would cost a full game-client launch and a map load
+        // before ApplyCaptureView reached the same answer.
+        if (s.View.Kind == CaptureViewKind.Script && CaptureCameraSeam.ScriptDirectorFactory is null)
+            return (false, CaptureCameraSeam.ScriptsUnavailable);
         IReadOnlyList<CaptureMarker> markers = job.Bookmark is null ? Array.Empty<CaptureMarker>() : _host.LoadMarkers(job.Demo);
         if (!CaptureWindow.Resolve(job.Range, job.Bookmark, duration, markers, s.BookmarkPre, s.BookmarkPost,
                 out CaptureTimeRange window, out string? windowError))
@@ -128,9 +139,13 @@ public sealed class CaptureBatchRunner
         _log($"{tag} {Path.GetFileName(job.Demo)} {CaptureTrim.Describe(window, s.Fps)} view {s.View} -> {files.Final}");
 
         List<string> args = CaptureLaunch.RenderChildArgs(ParentArgs, ProjectPath, job.Demo, files.RawAvi, s.Fps, s.Size, files.Job);
+        var limit = TimeSpan.FromSeconds(CaptureWatchdog.ChildWallLimitSeconds(window, s.Fps, s.WarmupFrames, s.PrerollSeconds));
         var watch = Stopwatch.StartNew();
-        int exit = _host.RunRenderChild(args, CaptureLaunch.ChildEnvironment, line => _log($"{tag}   {line}"));
+        int exit = _host.RunRenderChild(args, CaptureLaunch.ChildEnvironment, limit, line => _log($"{tag}   {line}"));
         watch.Stop();
+        if (exit == TimedOutExit)
+            return (false, $"the render child ran past the {limit.TotalMinutes:0.#} min limit and was stopped "
+                           + $"(raw movie kept: {files.RawAvi}; job: {files.Job})");
 
         string? resultJson = File.Exists(files.Result) ? File.ReadAllText(files.Result) : null;
         if (resultJson is null || !CaptureRenderResult.TryParse(resultJson, out CaptureRenderResult result))
@@ -223,16 +238,18 @@ public sealed class ProcessCaptureRunnerHost : ICaptureRunnerHost
 
     public IReadOnlyList<CaptureMarker> LoadMarkers(string demoPath) => _markers.Load(demoPath);
 
-    public int RunRenderChild(IReadOnlyList<string> args, IReadOnlyDictionary<string, string> environment, Action<string> log)
-        => Run(_executable, args, environment, log);
+    public int RunRenderChild(IReadOnlyList<string> args, IReadOnlyDictionary<string, string> environment, TimeSpan timeout,
+        Action<string> log)
+        => Run(_executable, args, environment, timeout, log);
 
     public int RunFfmpeg(string executable, IReadOnlyList<string> args, Action<string> log)
-        => Run(executable, args, null, log);
+        => Run(executable, args, null, Timeout.InfiniteTimeSpan, log);
 
     public string? LocateFfmpeg(string configured)
         => FfmpegCommand.Locate(configured, Environment.GetEnvironmentVariable("PATH"), OperatingSystem.IsWindows(), File.Exists);
 
-    private int Run(string exe, IReadOnlyList<string> args, IReadOnlyDictionary<string, string>? env, Action<string> log)
+    private int Run(string exe, IReadOnlyList<string> args, IReadOnlyDictionary<string, string>? env, TimeSpan timeout,
+        Action<string> log)
     {
         var psi = new ProcessStartInfo(exe)
         {
@@ -256,7 +273,24 @@ public sealed class ProcessCaptureRunnerHost : ICaptureRunnerHost
             Current = p;
             p.BeginOutputReadLine();
             p.BeginErrorReadLine();
-            p.WaitForExit();
+            if (!p.WaitForExit(timeout))
+            {
+                // The backstop: a child whose own watchdog could not fire (a frozen main loop). Stop it and its
+                // children rather than let Movie Maker keep writing, and leave the runner free for the next job.
+                log($"{Path.GetFileName(exe)} ran past {timeout.TotalSeconds:0} s; stopping it");
+                try
+                {
+                    p.Kill(entireProcessTree: true);
+                }
+                catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception)
+                {
+                    // It exited between the timeout and the kill.
+                }
+                p.WaitForExit();
+                Current = null;
+                return CaptureBatchRunner.TimedOutExit;
+            }
+            p.WaitForExit(); // flush the redirected output
             Current = null;
             return p.ExitCode;
         }

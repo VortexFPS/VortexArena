@@ -41,7 +41,6 @@ public sealed partial class NetGame : Node3D
     {
         if (!VideoCaptureHook.Active || VideoCaptureHook.Job is not { } job || _demoPlayback is null)
             return false;
-        VideoCaptureHook.ReplayDriving = true;
 
         if (_capturePlan is null)
         {
@@ -190,6 +189,10 @@ public sealed partial class NetGame : Node3D
 
         cmd.Register("capture", "capture clip <out> <a>-<b> | here <out> [before] [after] | bookmark <out> <id> | demo <out> | list | clear | run — queue clips of this demo and render them to video", ctx =>
         {
+            // A render child never queues or starts captures: `capture run` there would start a runner, which
+            // would start another render child (another 2.5-4 GB game client), and so on.
+            if (CaptureOwnsPlayhead(ctx))
+                return true;
             var args = new List<string>(ctx.ArgCount);
             for (int i = 0; i < ctx.ArgCount; i++)
                 args.Add(ctx.Arg(i));
@@ -213,6 +216,20 @@ public sealed partial class NetGame : Node3D
             }
             return true;
         });
+    }
+
+    /// <summary>
+    /// [T65] True (with a console note) in a render child, where the capture drive owns the playhead: every replay
+    /// time command (<c>demo_seek</c>, <c>demo_speed</c>, <c>demo_pause</c>, <c>demo_step</c>, the speed ladder; a stray key in
+    /// the capture window can reach them through a bind) and <c>playdemo</c> are refused there. A seek would make
+    /// the clip nondeterministic and a speed change would break the exact frame steps.
+    /// </summary>
+    private static bool CaptureOwnsPlayhead(CommandContext ctx)
+    {
+        if (!VideoCaptureHook.Active)
+            return false;
+        ctx.Print("refused: this process is rendering a video capture, which owns the demo playhead");
+        return true;
     }
 
     /// <summary><c>capturevideo_dir</c>, under the user data folder unless absolute (default <c>videos</c>).</summary>

@@ -17,9 +17,10 @@ namespace VortexArena.Game;
 ///   <item>The replay drive (<c>NetGame.Capture.cs</c>) steps a <see cref="CaptureDrivePlan"/> once per frame in place
 ///   of the wall-clock playhead advance: exact frame steps, seek before the clip, quit after it.</item>
 ///   <item>This node owns the process-level parts: it refuses to run without Movie Maker, turns vsync off (only a
-///   wall-clock cost under Movie Maker, never a content change), writes the result file the runner reads, quits,
-///   and fails the run when the replay never becomes ready (the only wall clock in the capture, and it only decides
-///   failure, never what a frame shows).</item>
+///   wall-clock cost under Movie Maker, never a content change; the runner's <c>--cvar</c> pins keep the config
+///   from turning it back on), writes the result file the runner reads, quits, and fails the run when the replay
+///   never becomes ready or stops driving the capture (<see cref="CaptureWatchdog"/>: the only wall clock in the
+///   capture, and it only decides failure, never what a frame shows).</item>
 /// </list>
 /// </summary>
 public partial class VideoCaptureHook : Node
@@ -27,11 +28,10 @@ public partial class VideoCaptureHook : Node
     /// <summary>Profiler scope of this node's per-frame work (registered in FrameProfiler.TopLevelNodeScopes).</summary>
     public const string ProfScope = "capture";
 
-    /// <summary>Wall seconds the replay may take to come up before the capture gives up (a refused demo never does).</summary>
-    public const double ReadyTimeoutSeconds = 300;
-
-    /// <summary>True in a render child: read by NetGame (single-threaded server, the capture drive, no replay UI) and
-    /// by the Shell (no config save on exit: a child must not overwrite the settings of the game that asked for it).</summary>
+    /// <summary>True in a render child: read by NetGame (single-threaded server, the capture drive, no replay UI, the
+    /// playhead commands and <c>capture run</c> refused) and by the debug overlays that default on in debug builds
+    /// (showfps, showposition, the frame profiler graph: their numbers are wall-clock and would differ per render).
+    /// Config saving is off by the <c>--capture-job</c> flag itself (MenuState.ConfigSaveSuppressedBy).</summary>
     public static bool Active { get; private set; }
 
     /// <summary>The clip this child renders.</summary>
@@ -47,11 +47,12 @@ public partial class VideoCaptureHook : Node
         Active = true;
         s_windowStartFrame = -1;
         s_finished = false;
-        ReplayDriving = false;
+        s_replayReady = false;
+        s_lastStepMsec = 0;
     }
 
-    /// <summary>The drive reports that the replay has started driving the capture (it has a playback).</summary>
-    public static bool ReplayDriving { get; set; }
+    private static bool s_replayReady;
+    private static ulong s_lastStepMsec;
 
     public override void _Ready()
     {
@@ -78,14 +79,14 @@ public partial class VideoCaptureHook : Node
     public override void _Process(double delta)
     {
         using var _ = Prof.Sample(ProfScope);
-        if (s_finished || Job is null || ReplayDriving)
+        if (s_finished || Job is null)
             return;
-        // Waiting for the replay to exist at all (map load, or a demo the replay host refused). Real seconds: under
-        // Movie Maker the delta is the fixed step, not time, and a refused demo would otherwise spin frames forever.
-        if ((Time.GetTicksMsec() - _startTicks) / 1000.0 > ReadyTimeoutSeconds)
-            Finish(GetTree(), false,
-                $"the replay did not start within {ReadyTimeoutSeconds:0} s (unreadable or incompatible demo? see the log)",
-                (long)Godot.Engine.GetProcessFrames());
+        // Real seconds: under Movie Maker the delta is the fixed step, not time, so a replay that never becomes ready
+        // or a drive that stops being called would otherwise spin frames (and fill the disk) forever.
+        ulong now = Time.GetTicksMsec();
+        double? lastStep = s_lastStepMsec == 0 ? null : (s_lastStepMsec - _startTicks) / 1000.0;
+        if (CaptureWatchdog.Check((now - _startTicks) / 1000.0, s_replayReady, lastStep) is { } error)
+            Finish(GetTree(), false, error, (long)Godot.Engine.GetProcessFrames());
     }
 
     private readonly ulong _startTicks = Time.GetTicksMsec();
@@ -100,6 +101,13 @@ public partial class VideoCaptureHook : Node
     {
         if (s_finished || Job is null)
             return;
+        // The ready watchdog ends when the plan leaves WaitingForReplay; from then on every phase is a bounded
+        // number of steps, and the stall watchdog only checks that steps keep coming.
+        if (plan.Phase != CapturePhase.WaitingForReplay)
+        {
+            s_replayReady = true;
+            s_lastStepMsec = Math.Max(1UL, Time.GetTicksMsec());
+        }
         ulong frame = Godot.Engine.GetProcessFrames();
         if (plan.WindowIndex == 0)
         {

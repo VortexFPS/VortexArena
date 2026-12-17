@@ -15,8 +15,9 @@ public interface ICaptureTimeline
     bool Seek(double seconds);
     void SetSpeed(float speed);
 
-    /// <summary>Move the playhead forward by <paramref name="seconds"/> at speed 1 (crossed events fire).</summary>
-    void Advance(double seconds);
+    /// <summary>Play forward to the absolute playhead <paramref name="seconds"/>, landing on it exactly and whatever
+    /// the playback rate is (crossed events fire). No-op for a target at or before the playhead.</summary>
+    void AdvanceTo(double seconds);
 }
 
 /// <summary>[T65] <see cref="ICaptureTimeline"/> over the native replay's <see cref="DemoPlayback"/>.</summary>
@@ -31,7 +32,7 @@ public sealed class DemoCaptureTimeline : ICaptureTimeline
     public bool Paused { get => _playback.Paused; set => _playback.Paused = value; }
     public bool Seek(double seconds) => _playback.Seek(seconds);
     public void SetSpeed(float speed) => _playback.SetSpeed(speed);
-    public void Advance(double seconds) => _playback.Advance(seconds);
+    public void AdvanceTo(double seconds) => _playback.AdvanceTo(seconds);
 }
 
 public enum CapturePhase
@@ -95,7 +96,9 @@ public sealed class CaptureDrivePlan
         int settle = Math.Max(8, fps / 4);
         _settleFrames = (settle + _period - 1) / _period * _period;
         _prerollFrames = FixedStepClock.PrerollFrames(window.Start, prerollSeconds, fps);
-        _clock = new FixedStepClock(window.Start - _prerollFrames / (double)fps, fps);
+        // Anchored at the clip start, not at the pre-roll start: window frame n is then start + n/fps to the bit,
+        // whatever the pre-roll (origin + (P + n)/fps would differ from it in the last place).
+        _clock = new FixedStepClock(window.Start, fps);
         WindowFrames = FixedStepClock.FramesIn(window.Length, fps);
     }
 
@@ -109,7 +112,7 @@ public sealed class CaptureDrivePlan
     public int PhasePeriod => _period;
 
     /// <summary>Where the pre-roll starts (the seek target).</summary>
-    public double SeekTarget => _clock.Origin;
+    public double SeekTarget => _clock.TimeAt(-_prerollFrames);
 
     /// <summary>The window frame this step rendered (0-based), or −1 when this frame is not part of the clip.</summary>
     public int WindowIndex { get; private set; } = -1;
@@ -155,13 +158,13 @@ public sealed class CaptureDrivePlan
                 {
                     timeline.SetSpeed(1f);
                     timeline.Paused = true;
-                    if (!timeline.Seek(_clock.Origin))
+                    if (!timeline.Seek(SeekTarget))
                     {
-                        Fail($"the replay could not seek to {_clock.Origin:0.###}s (no keyframe)");
+                        Fail($"the replay could not seek to {SeekTarget:0.###}s (no keyframe)");
                         break;
                     }
                     SeekedThisStep = true;
-                    TargetTime = _clock.Origin;
+                    TargetTime = SeekTarget;
                     Phase = CapturePhase.Settle;
                     _counter = 0;
                 }
@@ -213,8 +216,12 @@ public sealed class CaptureDrivePlan
             timeline.Paused = true;
     }
 
-    // Play frame _playFrame of the pre-roll + window run: playhead = origin + n/fps exactly (the step is computed
-    // from where the playhead IS, so it lands on the product instead of accumulating 1/fps).
+    /// <summary>How far past this frame's target the playhead may be before the plan concludes that something else
+    /// moved it (a stray seek): far below one frame, far above rounding.</summary>
+    private const double PlayheadSlack = 1e-6;
+
+    // Play frame _playFrame of the pre-roll + window run: playhead = start + n/fps exactly (an absolute target, so
+    // it lands on the product instead of accumulating 1/fps, and a stray demo_speed cannot scale it).
     private void PlayFrame(ICaptureTimeline timeline)
     {
         long n = _playFrame - _prerollFrames;
@@ -226,12 +233,17 @@ public sealed class CaptureDrivePlan
             return;
         }
 
-        double target = _clock.TimeAt(_playFrame);
+        double target = _clock.TimeAt(n); // n < 0 in the pre-roll: start − k/fps
         TargetTime = target;
+        // The render child refuses the playhead commands, but should anything still move the playhead past where
+        // the plan put it, the clip is no longer the asked one: fail rather than write it.
+        if (timeline.Time > target + PlayheadSlack)
+        {
+            Fail($"the playhead moved outside the capture's control ({timeline.Time:0.######}s, expected {target:0.######}s)");
+            return;
+        }
         timeline.Paused = false;
-        double step = target - timeline.Time;
-        if (step > 0)
-            timeline.Advance(step);
+        timeline.AdvanceTo(target);
         if (n >= 0)
         {
             Phase = CapturePhase.Window;

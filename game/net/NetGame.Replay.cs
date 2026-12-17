@@ -123,7 +123,9 @@ public sealed partial class NetGame : Node3D
     /// </summary>
     private void RunReplayTriggers()
     {
-        if (_replayTriggerDriver is null)
+        // [T65] Not in a capture render child: the capture owns the playhead, and a cfg's demo_at could seek it or
+        // run `capture run` (a second runner, then a second render child).
+        if (_replayTriggerDriver is null || VideoCaptureHook.Active)
             return;
         _replayTriggerFire.Clear();
         // The driver measures a jump from its TARGET, not from the already-advanced playhead (a trigger at the
@@ -319,6 +321,7 @@ public sealed partial class NetGame : Node3D
 
         cmd.Register("playdemo", "playdemo <filename> — play back a recorded demo (.xgd)", ctx =>
         {
+            if (CaptureOwnsPlayhead(ctx)) return true; // [T65] a render child replays its job's demo only
             string arg = ctx.Arg(1);
             if (string.IsNullOrWhiteSpace(arg)) { ctx.Print("usage: playdemo <filename>"); return true; }
             string path = ResolveDemoPath(arg);
@@ -494,6 +497,8 @@ public sealed partial class NetGame : Node3D
     /// <summary>The active replay timeline, or null after printing "not playing a demo".</summary>
     private IReplayTimeline? ReplayTimelineOr(CommandContext ctx)
     {
+        if (CaptureOwnsPlayhead(ctx)) // [T65] a render child: binds and cfgs must not move the capture's playhead
+            return null;
         if (_demoPlayback is not null)
             return _demoPlayback;
         ctx.Print("not playing a demo");

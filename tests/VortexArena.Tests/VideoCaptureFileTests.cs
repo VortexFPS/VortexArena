@@ -16,6 +16,7 @@ namespace VortexArena.Tests;
 /// calibration, the ffmpeg command and lookup (no real encode), the relaunch command lines, the job-file schema,
 /// and the whole runner flow over a fake process host and real temporary files.
 /// </summary>
+[Collection("CaptureScriptFactory")] // both classes set CaptureCameraSeam.ScriptDirectorFactory (a static)
 public class VideoCaptureFileTests : IDisposable
 {
     private readonly string _dir = Path.Combine(Path.GetTempPath(), "va-capture-" + Guid.NewGuid().ToString("N"));
@@ -322,14 +323,53 @@ public class VideoCaptureFileTests : IDisposable
     {
         "--path", "/old", "--headless", "--data", "/d", "--playdemo", "m.xgd", "--capture", "o.mp4", "--capture-hashes",
         "--capture-range", "1-2", "--port", "26001", "--cvar", "r_shadows", "0", "+exec", "movie.cfg", "--host", "map1",
-        "--quit-after-seconds", "5", "--rendering-method", "forward_plus", "--screenshot", "s.png",
+        "--quit-after-seconds", "5", "--rendering-method", "forward_plus", "--screenshot", "s.png", "+set", "cl_gibs", "1",
+        "+connect", "10.0.0.4", "+map", "dm_x", "+seta", "vid_width", "640", "+set", "showfps", "1",
     };
 
     [Fact]
     public void Launch_Passthrough_Is_An_Allow_List()
     {
-        Assert.Equal(new[] { "--data", "/d", "--cvar", "r_shadows", "0", "+exec", "movie.cfg", "--rendering-method", "forward_plus" },
+        // +exec/+connect/+map are dropped (they would run in the child one frame after its replay started), and a
+        // +set of a cvar the child pins itself is dropped too; a plain +set travels.
+        Assert.Equal(new[] { "--data", "/d", "--cvar", "r_shadows", "0", "--rendering-method", "forward_plus", "+set", "cl_gibs", "1" },
             CaptureLaunch.Passthrough(ParentArgs));
+    }
+
+    private static List<(string Name, string Value)> Pins(IReadOnlyList<string> args)
+    {
+        var pins = new List<(string, string)>();
+        for (int i = 0; i + 2 < args.Count; i++)
+            if (args[i] == "--cvar")
+            {
+                pins.Add((args[i + 1], args[i + 2]));
+                i += 2;
+            }
+        return pins;
+    }
+
+    [Fact]
+    public void Launch_Render_Child_Pins_The_Window_Pacing_And_Overlays_After_The_Parent()
+    {
+        List<string> a = CaptureLaunch.RenderChildArgs(new[] { "--cvar", "vid_width", "800", "--cvar", "showfps", "1" }, null,
+            "d", "r.avi", 60, new CaptureSize(1280, 720), "j");
+        List<(string Name, string Value)> pins = Pins(a);
+        // Shell.ApplyCvarOverrides is last writer wins: the child's own pins must come after the parent's.
+        string Last(string name) => pins.FindLast(p => p.Name == name).Value;
+        Assert.Equal("0", Last("vid_fullscreen"));
+        Assert.Equal("1280", Last("vid_width"));
+        Assert.Equal("720", Last("vid_height"));
+        Assert.Equal("0", Last("vid_vsync"));
+        Assert.Equal("0", Last("cl_maxfps"));
+        Assert.Equal("0", Last("cl_frame_governor"));
+        foreach (string overlay in new[] { "showfps", "cl_showfps", "showposition", "cl_showposition", "cl_frameprofiler" })
+            Assert.Equal("0", Last(overlay));
+        Assert.True(a.IndexOf("--playdemo") > a.LastIndexOf("--cvar"));
+
+        // The window size: not fullscreen, but the size stays the player's.
+        List<(string Name, string Value)> window = Pins(CaptureLaunch.RenderChildArgs(Array.Empty<string>(), null, "d", "r.avi", 30, default, "j"));
+        Assert.Contains(("vid_fullscreen", "0"), window);
+        Assert.DoesNotContain(window, p => p.Name is "vid_width" or "vid_height");
     }
 
     [Fact]
@@ -359,6 +399,8 @@ public class VideoCaptureFileTests : IDisposable
         Assert.Equal(new[] { "--path", "/proj", "--headless" }, a.Take(3));
         Assert.Equal(new[] { "--capture-batch", "/u/capture/jobs.json" }, a.Skip(a.Count - 2));
         Assert.Equal(1, a.Count(x => x == "--headless"));
+        Assert.DoesNotContain("+connect", a);
+        Assert.DoesNotContain("+map", a);
     }
 
     [Fact]
@@ -487,6 +529,8 @@ public class VideoCaptureFileTests : IDisposable
         public readonly List<IReadOnlyList<string>> ChildRuns = new();
         public readonly List<IReadOnlyList<string>> FfmpegRuns = new();
         public IReadOnlyDictionary<string, string>? Env;
+        public TimeSpan Timeout;
+        public bool TimeOut;
 
         public bool TryReadDemo(string demoPath, out double durationSeconds, out string? error)
         {
@@ -497,10 +541,13 @@ public class VideoCaptureFileTests : IDisposable
 
         public IReadOnlyList<CaptureMarker> LoadMarkers(string demoPath) => Markers;
 
-        public int RunRenderChild(IReadOnlyList<string> args, IReadOnlyDictionary<string, string> environment, Action<string> log)
+        public int RunRenderChild(IReadOnlyList<string> args, IReadOnlyDictionary<string, string> environment, TimeSpan timeout, Action<string> log)
         {
             ChildRuns.Add(args);
             Env = environment;
+            Timeout = timeout;
+            if (TimeOut)
+                return CaptureBatchRunner.TimedOutExit;
             string Arg(string flag) => args[args.ToList().IndexOf(flag) + 1];
             Assert.True(CaptureRenderJob.TryParse(File.ReadAllText(Arg("--capture-job")), out CaptureRenderJob job, out _));
             CaptureRenderResult? result = Child?.Invoke(job);
@@ -655,7 +702,7 @@ public class VideoCaptureFileTests : IDisposable
         }
 
         public IReadOnlyList<CaptureMarker> LoadMarkers(string demoPath) => Array.Empty<CaptureMarker>();
-        public int RunRenderChild(IReadOnlyList<string> args, IReadOnlyDictionary<string, string> environment, Action<string> log) => -1;
+        public int RunRenderChild(IReadOnlyList<string> args, IReadOnlyDictionary<string, string> environment, TimeSpan timeout, Action<string> log) => -1;
         public int RunFfmpeg(string executable, IReadOnlyList<string> args, Action<string> log) => -1;
         public string? LocateFfmpeg(string configured) => null;
     }
@@ -677,6 +724,68 @@ public class VideoCaptureFileTests : IDisposable
         var (runner3, _) = Runner(bad);
         Assert.Equal(1, runner3.Run(new[] { Job("l.avi") }));
         Assert.Contains("incompatible", runner3.Outcomes[0].Message);
+    }
+
+    [Fact]
+    public void Runner_Refuses_A_Script_Job_Before_Launching_A_Child_Until_T75()
+    {
+        Func<CaptureScriptRequest, CaptureScriptBinding?>? saved = CaptureCameraSeam.ScriptDirectorFactory;
+        try
+        {
+            CaptureCameraSeam.ScriptDirectorFactory = null;
+            string script = Path.Combine(_dir, "cam.xgcs");
+            File.WriteAllText(script, "path");
+            var host = new FakeHost();
+            var (runner, _) = Runner(host);
+            Assert.Equal(1, runner.Run(new[] { Job("s.avi", new CaptureTimeRange(0, 1),
+                s: new CaptureSettings { View = new CaptureView(CaptureViewKind.Script, script) }) }));
+            Assert.Equal(CaptureCameraSeam.ScriptsUnavailable, runner.Outcomes[0].Message);
+            Assert.Empty(host.ChildRuns); // no game client was started for it
+        }
+        finally
+        {
+            CaptureCameraSeam.ScriptDirectorFactory = saved;
+        }
+    }
+
+    [Fact]
+    public void Runner_Bounds_The_Child_And_Reports_A_Timeout()
+    {
+        var host = new FakeHost();
+        var (runner, _) = Runner(host);
+        CaptureJob job = Job("t.avi", new CaptureTimeRange(10, 12));
+        Assert.Equal(0, runner.Run(new[] { job }));
+        double expected = CaptureWatchdog.ChildWallLimitSeconds(new CaptureTimeRange(10, 12), 30, job.Settings.WarmupFrames,
+            job.Settings.PrerollSeconds);
+        Assert.Equal(expected, host.Timeout.TotalSeconds, 6);
+
+        var stuck = new FakeHost { TimeOut = true };
+        var (runner2, _) = Runner(stuck);
+        Assert.Equal(1, runner2.Run(new[] { Job("u.avi", new CaptureTimeRange(10, 12)) }));
+        Assert.Contains("limit and was stopped", runner2.Outcomes[0].Message);
+    }
+
+    [Fact]
+    public void Watchdog_Fails_A_Replay_That_Never_Gets_Ready_Or_Stops_Stepping()
+    {
+        // Before ready: only the ready limit counts.
+        Assert.Null(CaptureWatchdog.Check(10, replayReady: false, lastStepSeconds: null));
+        Assert.Null(CaptureWatchdog.Check(CaptureWatchdog.ReadyTimeoutSeconds, false, null));
+        Assert.Contains("did not become ready", CaptureWatchdog.Check(CaptureWatchdog.ReadyTimeoutSeconds + 1, false, null));
+        // After ready: a slow start is fine; a minute without a step is not, however long the render has run.
+        Assert.Null(CaptureWatchdog.Check(CaptureWatchdog.ReadyTimeoutSeconds + 1000, true, CaptureWatchdog.ReadyTimeoutSeconds + 999));
+        Assert.Null(CaptureWatchdog.Check(100 + CaptureWatchdog.StallTimeoutSeconds, true, 100));
+        Assert.Contains("stopped driving", CaptureWatchdog.Check(101 + CaptureWatchdog.StallTimeoutSeconds, true, 100));
+    }
+
+    [Fact]
+    public void Watchdog_Child_Limit_Grows_With_The_Clip_And_Covers_The_Child_Limits()
+    {
+        double shortClip = CaptureWatchdog.ChildWallLimitSeconds(new CaptureTimeRange(10, 11), 60, 30, 1);
+        double longClip = CaptureWatchdog.ChildWallLimitSeconds(new CaptureTimeRange(10, 70), 60, 30, 1);
+        Assert.True(shortClip > CaptureWatchdog.ReadyTimeoutSeconds + CaptureWatchdog.StallTimeoutSeconds);
+        // 59 more seconds at 60 fps = 3540 more frames, each with the per-frame budget.
+        Assert.Equal(3540 * CaptureWatchdog.SecondsPerFrameBudget, longClip - shortClip, 6);
     }
 
     [Fact]

@@ -27,7 +27,13 @@ public static class CaptureCameraSeam
     /// deterministically (<see cref="CameraDirectorCore.CanEvaluateDeterministically"/>): a scripted capture must be
     /// a pure function of demo time, or two renders of one script would differ.
     /// </summary>
+    /// <remarks>Assign it at process start (Main), not from a match: the capture runner, which has no match, reads it
+    /// too, to refuse a script job before launching a render child for it.</remarks>
     public static Func<CaptureScriptRequest, CaptureScriptBinding?>? ScriptDirectorFactory { get; set; }
+
+    /// <summary>The refusal while <see cref="ScriptDirectorFactory"/> is unset.</summary>
+    public const string ScriptsUnavailable =
+        "camera-path scripts (.xgcs, T75) are not implemented in this build; capture with --capture-view instead";
 
     /// <summary>Bind a script view through the factory and check it is deterministic.</summary>
     public static bool TryBindScript(in CaptureScriptRequest request, out CaptureScriptBinding binding, out string? error)
@@ -36,7 +42,7 @@ public static class CaptureCameraSeam
         error = null;
         if (ScriptDirectorFactory is not { } factory)
         {
-            error = "camera-path scripts (.xgcs, T75) are not implemented in this build; capture with --capture-view instead";
+            error = ScriptsUnavailable;
             return false;
         }
         if (factory(request) is not { } bound)
@@ -56,7 +62,7 @@ public static class CaptureCameraSeam
     }
 
     /// <summary>
-    /// The replay-side net id to follow for <c>follow:&lt;who&gt;</c>: a recorded roster net id, or a roster name
+    /// The replay-side net id to follow for <c>follow:&lt;who&gt;</c>: a net id in the recorded roster, or a roster name
     /// (case-insensitive, colour codes ignored). Recorded ids are remapped into the replay range
     /// (<see cref="DemoPlayback.RemapId"/>), which is what the camera's sampler sees.
     /// </summary>
@@ -67,6 +73,13 @@ public static class CaptureCameraSeam
         string w = who.Trim();
         if (int.TryParse(w, NumberStyles.None, CultureInfo.InvariantCulture, out int id) && id > 0)
         {
+            // Only a recorded player: an id that is not in the roster would pin the Follow director (and the
+            // fallback) on an entity that never appears, and the capture would "succeed" with a lost camera.
+            if (!roster.Any(e => e.NetId == id))
+            {
+                error = $"no recorded player with net id {id} (roster: {RosterList(roster)})";
+                return false;
+            }
             replayId = DemoPlayback.RemapId(id);
             return true;
         }
@@ -77,7 +90,7 @@ public static class CaptureCameraSeam
             return true;
         }
         error = matches.Count == 0
-            ? $"no recorded player '{w}' (roster: {string.Join(", ", roster.Select(e => $"{e.NetId}={StripColors(e.Name)}"))})"
+            ? $"no recorded player '{w}' (roster: {RosterList(roster)})"
             : $"player name '{w}' is ambiguous; use the net id ({string.Join(", ", matches.Select(e => e.NetId))})";
         return false;
     }
@@ -95,6 +108,9 @@ public static class CaptureCameraSeam
             return null;
         return new ViewPose(new System.Numerics.Vector3(p.X, p.Y, p.Z), new System.Numerics.Vector3(p.Pitch, p.Yaw, 0f));
     }
+
+    private static string RosterList(IReadOnlyList<DemoRosterEntry> roster)
+        => roster.Count == 0 ? "empty" : string.Join(", ", roster.Select(e => $"{e.NetId}={StripColors(e.Name)}"));
 
     private static string StripColors(string s)
     {

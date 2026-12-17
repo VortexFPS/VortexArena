@@ -18,7 +18,8 @@
 // short of the walls they hit: high points and, in a boxy room, its corners) — then PLACED by sweeping the
 // camera's box from the player's eye (or from the ceiling point) toward them, so an anchor is always somewhere a
 // box can reach from the player without crossing a wall: never inside a wall, never in the next room through
-// one. Each is scored on room (same room, or a PVS-visible neighbour with clear sight), framing (the angle
+// one. Each is scored on room (same room, or seen through wide open space — one room in all but name, a hall split
+// into clusters — else, at a discount, through a doorway into a PVS-visible neighbour), framing (the angle
 // between the player and the aim point as seen from the anchor must fit the view), distance, height, wall
 // clearance, line of sight to the aim point, and continuity (the current anchor, the current side of the
 // player's line of action). ActionCamRooms says what a room is (PVS cluster, or a trace flood on .vmap).
@@ -31,17 +32,22 @@
 // Two variants, one simulation:
 //   - Interactive (IsTimePure false; the registered "action" director in a replay, on a live server, on a relay
 //     and over a legacy .dem): runs the simulation forward from where it was entered, one tick at a time as the
-//     clock advances (backward too, under a smooth rewind: the shot holds). A seek (OnTimelineDiscontinuity) or a
-//     jump of more than MaxCatchUpTicks starts it again from a cold pick — a cut.
-//   - Time-pure (CreateShotSource; camera paths T75 and capture): the pose at time t is the simulation run from a
-//     COLD START at the beginning of the block before t's block (blocks of BlockTicks = 10 s on the global tick
-//     grid) up to t. That is a function of t, the sampler and the world only, so it can be evaluated in any order
-//     at any time (with a time-addressable sampler). Trajectories are memoized per block start, which changes
-//     cost, never results. Within a block successive times share one trajectory; at a block boundary the
-//     trajectory switches to one with a later cold start, which shows as a cut only when the two disagree (no cut
-//     or room change synchronised them in the 10 s before) — at most one extra cut per 10 s, in a long stay in
-//     one room. The interactive variant entered exactly at a block start reproduces the time-pure poses
-//     (ActionCamTests pins that).
+//     clock advances. Under a smooth rewind it steps backward the same way and the shot HOLDS: no room-change,
+//     range or max-shot re-pick; only losing sight of the player (occlusion) or a jump re-places it. A seek
+//     (OnTimelineDiscontinuity) or a jump of more than MaxCatchUpTicks starts it again from a cold pick — a cut.
+//     Live, a tick is decided on the first frame at or after its time, so its sample is at most one frame old:
+//     inside the interpolation table's two-snapshot window at any normal frame rate.
+//   - Time-pure (CreateShotSource; camera paths T75 and capture): every trajectory is the simulation run from a
+//     COLD START at a block boundary (blocks of BlockTicks = 20 s on the global tick grid). In block m two are
+//     candidates: the OLDER, cold at the start of block m−2, and the NEWER, cold at the start of block m−1. The
+//     older one is shown from the block's start until the first tick at which the two agree on the anchor, or the
+//     older one cuts anyway; from then on the newer one. So a trajectory hands over to its successor without a
+//     cut of its own whenever they converge or a real cut happens within the block; they converge for good at a
+//     respawn or a teleporter (a pick after a jump depends on that tick's sample alone). An extra cut remains only
+//     when both hold different anchors, uncut, for a whole block — at most one per 20 s of an unbroken hold. That choice is a function of t, the sampler and the world, so
+//     the pose can be evaluated in any order at any time (with a time-addressable sampler). Trajectories (three
+//     blocks at most) and the hand-over scan are memoized, which changes cost, never results. The interactive
+//     variant entered at a trajectory's cold start reproduces that trajectory's poses (ActionCamTests pins it).
 //
 // Warpzones. The action camera stays on the player's side of any warpzone: a placement sweep or a sight line
 // that crosses one is rejected, and the aim point of a player looking through one is taken a short way along
@@ -72,11 +78,17 @@ public sealed class ActionCamDirector : ICameraDirector
     /// <summary>Decision tick length, seconds of the entity render clock.</summary>
     public const double TickSeconds = 0.1;
 
-    /// <summary>Time-pure block length in ticks (10 s): the cold start is one to two blocks before the time asked.</summary>
-    public const int BlockTicks = 100;
+    /// <summary>Time-pure block length in ticks (20 s): a trajectory is cold-started one to three blocks before the time
+    /// asked. Longer blocks mean rarer forced hand-overs in an unbroken hold, and a dearer cold seek (up to three
+    /// blocks of decision ticks simulated).</summary>
+    public const int BlockTicks = 200;
 
-    /// <summary>A gap in the interactive variant's clock longer than this (ticks) restarts it cold.</summary>
-    public const int MaxCatchUpTicks = 30;
+    /// <summary>A gap in the interactive variant's clock longer than this (ticks, 1 s) restarts it cold: it bounds the
+    /// ticks one frame simulates (fast forward, a hitch) — each may be a full re-pick.</summary>
+    public const int MaxCatchUpTicks = 10;
+
+    /// <summary>New room floods (maps without PVS) one interactive evaluation may start; see ActionCamRooms "Cost".</summary>
+    public const int InteractiveFloodBudget = 2;
 
     /// <summary>Xonotic PL_VIEW_OFS z, as FollowDirector: the eye above the sampled origin.</summary>
     public const float EyeHeight = 35f;
@@ -113,6 +125,8 @@ public sealed class ActionCamDirector : ICameraDirector
 
     // Time-pure variant: trajectories by cold-start tick, and what they were computed for.
     private readonly Dictionary<long, List<ActionCamState>> _trajectories = new();
+    // Per block start: the last tick scanned for the old-to-new switch, and the switch tick (MaxValue: not yet).
+    private readonly Dictionary<long, (long Scanned, long Switch)> _switchScan = new();
     private (int Subject, ActionCamSettings? Settings, IEntitySampler? Sampler, IWorldQuery? World) _memoKey;
 
     // Presentation-only bookkeeping for WantsCut (never feeds the pose).
@@ -127,6 +141,10 @@ public sealed class ActionCamDirector : ICameraDirector
     /// [T79] A time-pure action camera for camera paths (T75's "Director"/"action" shot source) and deterministic
     /// capture. Evaluate it with <see cref="CameraContext.FollowedId"/> set to the subject and a time-addressable
     /// sampler (<see cref="CameraDirectorCore.CanEvaluateDeterministically"/>).
+    /// <para>Pass the SAME sampler and world instances (and the same settings instance, or equal values) on every
+    /// evaluation. The memo of trajectories and samples is keyed by those references, because a different sampler
+    /// may be different data: a new wrapper per frame throws the memo away every frame, and each evaluation then
+    /// re-simulates up to three blocks (300 decision ticks) from cold — correct, but a per-frame hitch.</para>
     /// </summary>
     public static ActionCamDirector CreateShotSource(Func<ActionCamSettings>? settings = null)
         => new(timePure: true) { Settings = settings ?? (static () => ActionCamSettings.Default) };
@@ -170,6 +188,7 @@ public sealed class ActionCamDirector : ICameraDirector
     {
         _sim.Reset();
         _trajectories.Clear();
+        _switchScan.Clear();
         _has = false;
     }
 
@@ -203,6 +222,8 @@ public sealed class ActionCamDirector : ICameraDirector
             return null;
         }
 
+        // A frame floods at most a couple of new rooms live; the time-pure answer must not depend on frame timing.
+        _sim.Rooms.FloodBudget = IsTimePure ? int.MaxValue : InteractiveFloodBudget;
         long k = ActionCamSimulation.FloorTick(ctx.Time);
         ActionCamState state = IsTimePure
             ? PureStateAt(ctx, subject, settings, k)
@@ -274,11 +295,12 @@ public sealed class ActionCamDirector : ICameraDirector
             _has = true;
             return _state;
         }
-        // Forward one tick at a time; under a smooth rewind, backward the same way (the shot holds and re-checks).
+        // Forward one tick at a time; under a smooth rewind, backward the same way: the shot HOLDS (no room-change,
+        // range or max-shot re-pick), and only losing sight of the player or a jump re-places it (Step, backward).
         while (_state.Tick < k)
             _state = _sim.Step(_state, ctx.Sampler, ctx.World, settings, _state.Tick + 1);
         while (_state.Tick > k)
-            _state = _sim.Step(_state, ctx.Sampler, ctx.World, settings, _state.Tick - 1);
+            _state = _sim.Step(_state, ctx.Sampler, ctx.World, settings, _state.Tick - 1, backward: true);
         return _state;
     }
 
@@ -288,16 +310,48 @@ public sealed class ActionCamDirector : ICameraDirector
             || !ReferenceEquals(ctx.Sampler, _memoKey.Sampler) || !ReferenceEquals(ctx.World, _memoKey.World))
         {
             _trajectories.Clear();
+            _switchScan.Clear();
             _sim.ClearSamples();
             _memoKey = (subject, settings, ctx.Sampler, ctx.World);
         }
 
-        long start = ColdStartTick(k);
+        // Block m (k in [S, S + BlockTicks)): the OLD trajectory (cold at S − 2 blocks) is shown until the first tick
+        // j in the block at which the NEW one (cold at S − 1 block) agrees with it on the anchor, or at which the old
+        // one cuts anyway; from j on, the new one. Both are functions of t, so the choice is too.
+        long blockStart = FloorDiv(k, BlockTicks) * BlockTicks;
+        List<ActionCamState> older = Trajectory(ctx, subject, settings, blockStart - 2 * BlockTicks, k);
+        List<ActionCamState> newer = Trajectory(ctx, subject, settings, blockStart - BlockTicks, k);
+        long oldStart = blockStart - 2 * BlockTicks, newStart = blockStart - BlockTicks;
+
+        if (!_switchScan.TryGetValue(blockStart, out (long Scanned, long Switch) scan))
+            scan = (blockStart - 1, long.MaxValue);
+        while (scan.Switch == long.MaxValue && scan.Scanned < k)
+        {
+            long j = scan.Scanned + 1;
+            ActionCamState o = older[(int)(j - oldStart)], n = newer[(int)(j - newStart)];
+            ActionCamState oPrev = older[(int)(j - 1 - oldStart)];
+            if (SameShot(o, n) || !SameShot(o, oPrev))
+                scan.Switch = j;
+            scan.Scanned = j;
+        }
+        if (_switchScan.Count >= 64)
+            _switchScan.Clear(); // a memo: rescanning gives the same answer
+        _switchScan[blockStart] = scan;
+        return k >= scan.Switch ? newer[(int)(k - newStart)] : older[(int)(k - oldStart)];
+    }
+
+    // The same anchor (or both without one): showing one instead of the other is not a cut.
+    private static bool SameShot(in ActionCamState a, in ActionCamState b)
+        => a.HasAnchor == b.HasAnchor && (!a.HasAnchor || a.Anchor == b.Anchor);
+
+    /// <summary>The trajectory cold-started at <paramref name="start"/>, run at least to tick <paramref name="k"/>.</summary>
+    private List<ActionCamState> Trajectory(in CameraContext ctx, int subject, ActionCamSettings settings, long start, long k)
+    {
         if (!_trajectories.TryGetValue(start, out List<ActionCamState>? trajectory))
         {
             if (_trajectories.Count >= 4)
                 EvictFarthest(start);
-            trajectory = new List<ActionCamState>(2 * BlockTicks)
+            trajectory = new List<ActionCamState>(3 * BlockTicks)
             {
                 _sim.Step(ActionCamState.Cold(subject, start), ctx.Sampler, ctx.World, settings, start),
             };
@@ -308,7 +362,7 @@ public sealed class ActionCamDirector : ICameraDirector
             ActionCamState last = trajectory[^1];
             trajectory.Add(_sim.Step(last, ctx.Sampler, ctx.World, settings, last.Tick + 1));
         }
-        return trajectory[(int)(k - start)];
+        return trajectory;
     }
 
     /// <summary>The decision tick at or before <paramref name="time"/> (tick j is at j·<see cref="TickSeconds"/>).</summary>
@@ -318,8 +372,9 @@ public sealed class ActionCamDirector : ICameraDirector
     /// test every anchor must pass against the player's eye.</summary>
     public static bool HasSight(IWorldQuery world, Vector3 from, Vector3 to) => ActionCamSimulation.Visible(world, from, to);
 
-    /// <summary>The time-pure cold-start tick for decision tick <paramref name="k"/>: the start of the block before
-    /// k's block (floor division, so negative times work too).</summary>
+    /// <summary>The time-pure cold-start tick of the NEWER trajectory for decision tick <paramref name="k"/>: the start
+    /// of the block before k's block (floor division, so negative times work too). The older one starts a block
+    /// earlier; which of the two is shown at k is decided in the file note.</summary>
     public static long ColdStartTick(long k) => (FloorDiv(k, BlockTicks) - 1) * BlockTicks;
 
     private static long FloorDiv(long a, long b) => a >= 0 ? a / b : -((-a + b - 1) / b);
@@ -398,8 +453,10 @@ internal sealed class ActionCamSimulation
 
     private static int Ticks(float seconds) => (int)Math.Ceiling(seconds / ActionCamDirector.TickSeconds - 1e-6);
 
-    /// <summary>The subject at an exact time (not cached: used between ticks).</summary>
-    public ActionCamSample Sample(IEntitySampler sampler, IWorldQuery world, int subject, ActionCamSettings s, double time)
+    /// <summary>The subject at an exact time (not cached: used between ticks). <paramref name="withRoom"/> false skips
+    /// the room (the pose between ticks needs only the look: no flood is ever started for it).</summary>
+    public ActionCamSample Sample(IEntitySampler sampler, IWorldQuery world, int subject, ActionCamSettings s, double time,
+        bool withRoom = true)
     {
         if (!sampler.TrySample(subject, time, out EntityPose pose) || !Finite(pose.Origin))
             return default;
@@ -417,7 +474,7 @@ internal sealed class ActionCamSimulation
         float leadLength = lead.Length();
         if (leadLength > ActionCamDirector.MaxLookLead)
             lead *= ActionCamDirector.MaxLookLead / leadLength;
-        return new ActionCamSample(true, eye, forward, aim, eye + lead, Rooms.RoomAt(world, eye));
+        return new ActionCamSample(true, eye, forward, aim, eye + lead, withRoom ? Rooms.RoomAt(world, eye) : ActionCamRooms.Unknown);
     }
 
     private ActionCamSample SampleTick(IEntitySampler sampler, IWorldQuery world, int subject, ActionCamSettings s, long tick)
@@ -429,12 +486,18 @@ internal sealed class ActionCamSimulation
         if (_samples.Count >= SampleCacheCap)
             _samples.Clear();
         ActionCamSample sample = Sample(sampler, world, subject, s, TickTime(tick));
-        _samples[tick] = sample;
+        if (!Rooms.LastDeferred) // a room deferred by the flood budget is not this tick's answer
+            _samples[tick] = sample;
         return sample;
     }
 
-    /// <summary>Advance <paramref name="state"/> to decision tick <paramref name="tick"/> (one step, either way).</summary>
-    public ActionCamState Step(ActionCamState state, IEntitySampler sampler, IWorldQuery world, ActionCamSettings s, long tick)
+    /// <summary>
+    /// Advance <paramref name="state"/> to decision tick <paramref name="tick"/> (one step, either way).
+    /// <paramref name="backward"/> (a smooth rewind): the shot holds — no room-change, range or max-shot re-pick —
+    /// and only losing sight of the player or a jump re-places the camera (it must never stare at a wall).
+    /// </summary>
+    public ActionCamState Step(ActionCamState state, IEntitySampler sampler, IWorldQuery world, ActionCamSettings s, long tick,
+        bool backward = false)
     {
         ActionCamSample sample = SampleTick(sampler, world, state.Subject, s, tick);
         state = state with { Tick = tick, ShotTicks = state.ShotTicks + 1 };
@@ -454,10 +517,10 @@ internal sealed class ActionCamSimulation
         bool jumped = state.HasEye && Vector3.Distance(state.Eye, sample.Eye) > ActionCamDirector.TeleportDistance;
         state = state with { HasEye = true, Eye = sample.Eye };
         if (!state.HasAnchor || jumped)
-            return Cut(state, sample, world, s, forced: true);
+            return Cut(state, sample, world, s, forced: true, fresh: true);
 
-        // Room hysteresis: count consecutive ticks in a room other than the shot's.
-        if (!ActionCamRooms.Known(sample.Room) || sample.Room == state.Room)
+        // Room hysteresis: count consecutive ticks in a room other than the shot's (not while rewinding: it holds).
+        if (backward || !ActionCamRooms.Known(sample.Room) || sample.Room == state.Room)
             state = state with { PendingRoom = ActionCamRooms.Unknown, PendingRun = 0 };
         else if (sample.Room == state.PendingRoom)
             state = state with { PendingRun = state.PendingRun + 1 };
@@ -468,12 +531,16 @@ internal sealed class ActionCamSimulation
         state = state with { OccludedRun = seen ? 0 : state.OccludedRun + 1 };
         float distance = Vector3.Distance(state.Anchor, sample.Eye);
         bool inBand = distance >= s.MinDistance * 0.5f && distance <= s.MaxDistance;
-        state = state with { RangeRun = inBand ? 0 : state.RangeRun + 1 };
+        state = state with { RangeRun = inBand || backward ? 0 : state.RangeRun + 1 };
 
         int dwell = Math.Max(1, Ticks(s.RoomDwellSeconds));
-        bool matured = state.ShotTicks >= Ticks(s.MinShotSeconds);
+        bool matured = !backward && state.ShotTicks >= Ticks(s.MinShotSeconds);
         if (state.OccludedRun >= Math.Max(1, Ticks(s.OcclusionSeconds)))
             return Cut(state, sample, world, s, forced: true);
+        // A "room change" the anchor sees across wide-open space is no room change: a hall the map compiler split
+        // into clusters, a block line on open ground. The shot simply adopts the new room ID — no re-pick, no cut.
+        if (state.PendingRun >= dwell && seen && ActionCamRooms.WideSight(world, state.Anchor, sample.Eye))
+            state = state with { Room = sample.Room, PendingRoom = ActionCamRooms.Unknown, PendingRun = 0 };
         if (matured && (state.PendingRun >= dwell || state.RangeRun >= dwell))
             return Cut(state, sample, world, s, forced: false);
         if (matured && s.MaxShotSeconds > 0f && state.ShotTicks >= Ticks(s.MaxShotSeconds))
@@ -489,10 +556,14 @@ internal sealed class ActionCamSimulation
     /// unless another beats it by <see cref="ActionCamDirector.SwitchMargin"/> — then nothing visible happens, the
     /// shot just starts its clock again in the player's current room.
     /// </summary>
-    private ActionCamState Cut(ActionCamState state, in ActionCamSample sample, IWorldQuery world, ActionCamSettings s, bool forced)
+    private ActionCamState Cut(ActionCamState state, in ActionCamSample sample, IWorldQuery world, ActionCamSettings s, bool forced,
+        bool fresh = false)
     {
+        // fresh (no anchor yet, or the subject jumped): nothing on screen to stay continuous with, so the pick is a
+        // function of this tick's sample alone. That is also what lets two time-pure trajectories with different
+        // pasts converge at a respawn or a teleporter (ActionCamDirector, "Two variants").
         Vector3? current = state.HasAnchor && !forced ? state.Anchor : null;
-        Vector3 anchor = PickAnchor(world, sample, s, current, state.HasAnchor ? state.Anchor : null);
+        Vector3 anchor = PickAnchor(world, sample, s, current, state.HasAnchor && !fresh ? state.Anchor : null);
         bool moved = !state.HasAnchor || anchor != state.Anchor;
         state = state with
         {
@@ -549,7 +620,20 @@ internal sealed class ActionCamSimulation
         Vector3 flat = new(sample.Forward.X, sample.Forward.Y, 0f);
         flat = flat.LengthSquared() > 1e-6f ? Vector3.Normalize(flat) : Vector3.UnitX;
         Vector3 desired = sample.Eye - flat * s.PreferredDistance + new Vector3(0f, 0f, s.PreferredHeight * 0.5f);
-        return ChasePlacement.PullBack(world, sample.Eye, desired, flat) is { ZonesCrossed: 0 } tr ? tr.EndPos : sample.Eye;
+        if (ChasePlacement.PullBack(world, sample.Eye, desired, flat) is { ZonesCrossed: 0, StartSolid: false } tr)
+            return tr.EndPos;
+        // The pull-back went through a warpzone (a cupboard beside a portal): rise above the head instead, then try
+        // the sides — anything on this side of the portal beats a camera inside the player's head.
+        Vector3 across = new(-flat.Y, flat.X, 0f);
+        ReadOnlySpan<Vector3> outs = stackalloc Vector3[] { Vector3.UnitZ, across, -across, flat };
+        foreach (Vector3 dir in outs)
+        {
+            CameraTraceResult up = world.TraceBox(sample.Eye, ActionCamDirector.BoxMins, ActionCamDirector.BoxMaxs,
+                sample.Eye + dir * Math.Max(s.MinDistance, 64f));
+            if (!up.StartSolid && up.ZonesCrossed == 0 && Vector3.DistanceSquared(up.EndPos, sample.Eye) >= 16f * 16f)
+                return up.EndPos;
+        }
+        return sample.Eye;
     }
 
     private void GenerateCandidates(IWorldQuery world, in ActionCamSample sample, ActionCamSettings s)
@@ -626,16 +710,26 @@ internal sealed class ActionCamSimulation
         if (!Visible(world, at, eye))
             return false;
 
-        // Room: the player's own room, else a neighbour the PVS calls visible (a big hall split into clusters, a
-        // wide opening between flooded rooms). Sight of the eye is already required.
-        long room = Rooms.RoomAt(world, at);
+        // Room. Sight of the eye is already required. In the player's room: full marks. Else, seen through WIDE open
+        // space (ActionCamRooms.WideSight — the flood's own width rule): also full marks, because that is the same
+        // room by any useful definition — a hall the map compiler split into clusters, an open area the flood cut
+        // into blocks — and a kept anchor across such a line must not lose to a fresh one by more than the switch
+        // margin (it would cut every time the player crossed one). Seen only through a narrow opening (a doorway):
+        // the relaxed tier, 0.6. On a PVS map a cluster the PVS calls invisible is out. Without PVS the candidate's
+        // room is never flooded (cost): wide or narrow sight is all that is asked.
         float roomScore;
-        if (ActionCamRooms.Known(room) && room == sample.Room)
-            roomScore = 1f;
-        else if (world.HasPvs && !world.ClustersVisible(world.ClusterAt(at), world.ClusterAt(eye)))
-            return false;
+        if (world.HasPvs)
+        {
+            int cluster = world.ClusterAt(at);
+            if (cluster >= 0 && cluster == sample.Room)
+                roomScore = 1f;
+            else if (!world.ClustersVisible(cluster, world.ClusterAt(eye)))
+                return false;
+            else
+                roomScore = ActionCamRooms.WideSight(world, at, eye) ? 1f : 0.6f;
+        }
         else
-            roomScore = 0.6f;
+            roomScore = ActionCamRooms.WideSight(world, at, eye) ? 1f : 0.6f;
 
         // Framing: the player and the aim point both in view — the angle between them as seen from here.
         Vector3 toEye = eye - at;
@@ -695,7 +789,7 @@ internal sealed class ActionCamSimulation
         float tau = (float)Math.Clamp(time - TickTime(state.Tick), 0.0, ActionCamDirector.TickSeconds);
         if (state.HasLook && tau > 0f)
         {
-            ActionCamSample now = Sample(sampler, world, subject, s, time);
+            ActionCamSample now = Sample(sampler, world, subject, s, time, withRoom: false);
             Vector3 target = now.Valid && Vector3.Distance(now.Eye, state.Eye) <= ActionCamDirector.TeleportDistance
                 ? now.Look
                 : state.LookPos;

@@ -149,6 +149,21 @@ internal sealed class BoxWorld : IWorldQuery
             .Add(new Vector3(500f, 256f - half, 0f), new Vector3(612f, 256f + half, doorHeight), 2);
     }
 
+    /// <summary>
+    /// One open 1024×1024×256 hall the "map compiler" split into two PVS clusters at x = 512 (0 west, 3 east), as
+    /// q3map2 splits most large rooms. The last box is the whole hall (no cluster), so traces cross the line.
+    /// </summary>
+    public static BoxWorld SplitHall()
+        => new BoxWorld { Pvs = true }
+            .Add(new Vector3(0f, 0f, 0f), new Vector3(512f, 1024f, 256f), 0)
+            .Add(new Vector3(512f, 0f, 0f), new Vector3(1024f, 1024f, 256f), 3)
+            .Add(new Vector3(0f, 0f, 0f), new Vector3(1024f, 1024f, 256f));
+
+    /// <summary>An open box <paramref name="size"/> wide and <paramref name="height"/> high with no PVS (an outdoor
+    /// .vmap): one component far larger than <see cref="ActionCamRooms.MaxFloodCells"/>.</summary>
+    public static BoxWorld OpenField(float size, float height = 512f)
+        => new BoxWorld().Add(Vector3.Zero, new Vector3(size, size, height));
+
     /// <summary>A 1024×1024×256 room with a 256×256 solid pillar in its middle (four open slabs around it).</summary>
     public static BoxWorld PillarRoom(bool pvs = true)
         => new BoxWorld { Pvs = pvs }
@@ -222,8 +237,10 @@ internal sealed class NowOnlySampler : IEntitySampler
 
     public double Now { get; set; }
 
-    /// <summary>How far back the window reaches (two snapshots).</summary>
-    public double Window { get; set; } = 0.25;
+    /// <summary>How far back the window reaches: the previous and the current snapshot, as the real
+    /// InterpolatedEntitySampler (a 30 Hz snapshot interval). A decision tick is taken on the first frame at or after
+    /// its time, so at 60 fps its sample is at most one frame (17 ms) old: inside this window.</summary>
+    public double Window { get; set; } = 1.0 / 30.0;
 
     public bool IsTimeAddressable => false;
 
@@ -231,4 +248,38 @@ internal sealed class NowOnlySampler : IEntitySampler
 
     public bool TrySample(int id, double time, out EntityPose pose)
         => _inner.TrySample(id, Math.Clamp(time, Now - Window, Now), out pose);
+}
+
+/// <summary>
+/// [T79] A world wrapper with a warpzone: any trace that crosses the plane x = <see cref="PlaneX"/> reports a zone
+/// crossed (and ends on the far side, as a real warpzone trace does after the transform).
+/// </summary>
+internal sealed class WarpPlaneWorld : IWorldQuery
+{
+    private readonly BoxWorld _inner;
+
+    public WarpPlaneWorld(BoxWorld inner, float planeX)
+    {
+        _inner = inner;
+        PlaneX = planeX;
+    }
+
+    public float PlaneX { get; }
+
+    private bool Crosses(Vector3 a, Vector3 b) => (a.X - PlaneX) * (b.X - PlaneX) < 0f;
+
+    public CameraTraceResult TraceLine(Vector3 start, Vector3 end)
+        => Crosses(start, end) ? new CameraTraceResult(1f, end, Vector3.Zero, false, false, 1, WarpzoneTransformChain.Identity)
+            : _inner.TraceLine(start, end);
+
+    public CameraTraceResult TraceBox(Vector3 start, Vector3 mins, Vector3 maxs, Vector3 end)
+        => Crosses(start, end) ? new CameraTraceResult(1f, end, Vector3.Zero, false, false, 1, WarpzoneTransformChain.Identity)
+            : _inner.TraceBox(start, mins, maxs, end);
+
+    public int PointContents(Vector3 point) => _inner.PointContents(point);
+    public bool HasPvs => _inner.HasPvs;
+    public int LeafAt(Vector3 point) => _inner.LeafAt(point);
+    public int ClusterAt(Vector3 point) => _inner.ClusterAt(point);
+    public bool ClustersVisible(int from, int to) => _inner.ClustersVisible(from, to);
+    public bool PointsPotentiallyVisible(Vector3 a, Vector3 b) => _inner.PointsPotentiallyVisible(a, b);
 }

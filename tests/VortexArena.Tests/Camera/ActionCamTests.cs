@@ -385,17 +385,18 @@ public class ActionCamTests
     public void Live_Adapter_Entered_At_A_Block_Start_Reproduces_The_Replay_Poses()
     {
         // The interactive camera over a now-only sampler (the live/relay/replay interpolation table) vs the time-pure
-        // one over the addressable recording: entered on the cold-start tick of block 1 (t = 0), both run the same
-        // simulation, so every pose in block 1 (t in [10, 20)) is the same.
+        // one over the addressable recording: entered on the cold-start tick of block 1's newer trajectory (t = 0), both
+        // run the same simulation, so every pose in block 1 (t in [20, 40)) after the hand-over is the same (here
+        // both trajectories saw the same standing start, so they agree from the block's first tick).
         BoxWorld world = BoxWorld.TwoRooms();
         PathSampler recording = Crossing();
         var live = new NowOnlySampler(Crossing(addressable: false));
         var interactive = new ActionCamDirector();
         var pure = ActionCamDirector.CreateShotSource();
 
-        var livePoses = Run(interactive, live, world, 0.0, 20.0, t => live.Now = t);
-        Assert.Equal(0, ActionCamDirector.ColdStartTick(ActionCamDirector.FloorTick(10.0)));
-        foreach (var (t, pose, _, _) in livePoses.Where(p => p.T >= 10.0))
+        var livePoses = Run(interactive, live, world, 0.0, 40.0, t => live.Now = t);
+        Assert.Equal(0, ActionCamDirector.ColdStartTick(ActionCamDirector.FloorTick(20.0)));
+        foreach (var (t, pose, _, _) in livePoses.Where(p => p.T >= 20.0))
         {
             ViewPose expected = pure.Evaluate(Ctx(t, recording, world))!.Value;
             Assert.True(Vector3.Distance(expected.Origin, pose.Origin) < 1e-3f, $"t={t:0.000}: {pose.Origin} vs {expected.Origin}");
@@ -469,6 +470,236 @@ public class ActionCamTests
         Assert.True(poses.All(p => !p.Cut));
         double perFrame = (world.Traces - before) / (double)poses.Count;
         Assert.True(perFrame < 4.0, $"{perFrame:0.00} traces per frame while nothing happens");
+    }
+
+    // ---- review round (2026-12-17): split halls, open ground, cost, hand-over, rewind, warpzones ----------------
+
+    [Fact]
+    public void Walking_Across_A_Cluster_Line_In_One_Hall_And_Staying_Does_Not_Cut()
+    {
+        // One open hall split into clusters 0 and 3 at x = 512. The player walks from x = 400 to x = 620 and stays,
+        // looking +Y, in plain sight throughout: the room-change re-pick (after dwell + min shot) keeps the anchor,
+        // which still sees them through wide-open space.
+        BoxWorld world = BoxWorld.SplitHall();
+        var sampler = new PathSampler(t => (PathSampler.Walk(t, (2.0, At(400f, 300f)), (3.0, At(620f, 300f))),
+            new Vector3(0f, 90f, 0f)));
+        var d = new ActionCamDirector();
+        var poses = Run(d, sampler, world, 0.0, 10.0);
+        Assert.Equal(3, world.ClusterAt(Eye(sampler, 5.0)));
+        Assert.Single(poses.Select(p => p.Pose.Origin).Distinct());
+        Assert.DoesNotContain(poses, p => p.Cut);
+        Assert.Equal(1, poses[^1].State.Cuts);
+    }
+
+    [Fact]
+    public void A_Doorway_Into_Another_Cluster_Still_Cuts_After_The_Dwell()
+    {
+        // The counterpart: a narrow door is not wide-open space, so the room change still moves the camera.
+        BoxWorld world = BoxWorld.TwoRooms(doorWidth: 64f);
+        PathSampler sampler = Crossing();
+        var poses = Run(new ActionCamDirector(), sampler, world, 0.0, 12.0);
+        Assert.Equal(1, world.ClusterAt(poses[^1].Pose.Origin));
+    }
+
+    [Fact]
+    public void Open_Ground_Without_Pvs_Keeps_One_Shot_And_Stable_Rooms()
+    {
+        // A 4096² open field (no PVS, far beyond one flood): three steps with 2 s pauses, in plain sight.
+        BoxWorld world = BoxWorld.OpenField(4096f);
+        // (Three 150 qu steps: the walk stays inside the camera's distance band, so nothing but a room change could
+        // re-place it, and it crosses the x = 2048 block line.)
+        var sampler = new PathSampler(t => (PathSampler.Walk(t,
+            (1.0, At(2000f, 2000f)), (1.5, At(2150f, 2000f)), (3.5, At(2150f, 2000f)), (4.0, At(2300f, 2000f)),
+            (6.0, At(2300f, 2000f)), (6.5, At(2450f, 2000f))), LookPlusX));
+        var d = new ActionCamDirector();
+        var poses = Run(d, sampler, world, 0.0, 10.0);
+        Assert.DoesNotContain(poses, p => p.Cut);
+
+        // Rooms on open ground are fixed blocks: the same answer from any start, in any order.
+        var a = new ActionCamRooms();
+        var b = new ActionCamRooms();
+        var points = Enumerable.Range(0, 12).Select(i => new Vector3(1900f + i * 70f, 1900f + i * 9f, 60f)).ToArray();
+        long[] ra = points.Select(p => a.RoomAt(world, p)).ToArray();
+        long[] rb = points.Reverse().Select(p => b.RoomAt(world, p)).Reverse().ToArray();
+        Assert.Equal(ra, rb);
+        Assert.All(ra, r => Assert.True(ActionCamRooms.IsFlooded(r)));
+        Assert.True(ra.Distinct().Count() <= 2, "a 770 qu walk crosses at most one 1024 qu block line");
+    }
+
+    [Theory]
+    [InlineData(1024f)]
+    [InlineData(2048f)]
+    [InlineData(4096f)]
+    public void Flood_Cost_On_Open_Ground_Is_Bounded(float size)
+    {
+        BoxWorld world = BoxWorld.OpenField(size);
+        float mid = size / 2f;
+        // The player runs at 300 qu/s for 8 s (2,400 qu: well into unexplored space on the big fields).
+        var sampler = new PathSampler(t => (PathSampler.Walk(t, (0.0, At(mid - 1200f * (size / 4096f), mid)),
+            (8.0, At(mid + 1200f * (size / 4096f), mid))), LookPlusX));
+        var d = new ActionCamDirector();
+        d.Enter(Ctx(0.0, sampler, world), null);
+        int worst = 0, first = 0;
+        for (int i = 0; i < 8 * 60; i++)
+        {
+            int before = world.Traces;
+            d.Evaluate(Ctx(i / 60.0, sampler, world));
+            int cost = world.Traces - before;
+            if (i == 0) first = cost;
+            else worst = Math.Max(worst, cost);
+        }
+        // One cold pick + at most InteractiveFloodBudget floods of at most MaxFloodCells cells. (Measured 2026-12-17:
+        // about 1,230 first and 660 worst after on every size; before the fix 1,878 / 12,047 / 17,208 first.)
+        Assert.True(first < 3000, $"first evaluation: {first} traces");
+        Assert.True(worst < 3000, $"worst later frame: {worst} traces");
+    }
+
+    [Fact]
+    public void A_Recording_That_Teleports_Every_Tick_Cannot_Flood_The_Map_In_One_Frame()
+    {
+        BoxWorld world = BoxWorld.OpenField(8192f);
+        // Hostile data: a new far-away spot every decision tick.
+        var sampler = new PathSampler(t =>
+        {
+            long k = (long)Math.Floor(t * 10.0 + 1e-9);
+            float x = 300f + (k * 1543L % 7600L), y = 300f + (k * 2741L % 7600L);
+            return (At(x, y), LookPlusX);
+        });
+        var d = new ActionCamDirector();
+        d.Enter(Ctx(0.0, sampler, world), null);
+        int worst = 0;
+        for (int i = 0; i < 120; i++)
+        {
+            int before = world.Traces;
+            d.Evaluate(Ctx(i * 0.5, sampler, world)); // fast forward: five ticks a frame
+            worst = Math.Max(worst, world.Traces - before);
+        }
+        // Measured 2026-12-17: about 3,800 (five forced re-picks and two floods); 88,525 before the flood budget.
+        Assert.True(worst < 6000, $"worst frame: {worst} traces");
+    }
+
+    [Fact]
+    public void Rooms_Flood_Answer_Does_Not_Depend_On_Query_Order_With_Asymmetric_Traces()
+    {
+        // A BSP whose traces are not symmetric: a ray going -X across x = 560 starts solid (a brush edge), the same
+        // ray going +X is clear. Faces are traced in one canonical direction, so the order of queries cannot matter.
+        BoxWorld Make()
+        {
+            BoxWorld w = BoxWorld.TwoRooms(doorWidth: 384f, doorHeight: 224f, pvs: false);
+            w.BlockLine = (s, e) => s.X > 560f && e.X < 560f;
+            return w;
+        }
+        // Forward starts in room B (its flood reaches the arch from the east), backward in room A (from the west).
+        var points = new[]
+        {
+            new Vector3(900f, 100f, 60f), new Vector3(1000f, 480f, 200f), new Vector3(556f, 256f, 60f),
+            new Vector3(450f, 400f, 200f), new Vector3(100f, 100f, 60f),
+        };
+        BoxWorld w1 = Make(), w2 = Make();
+        var forward = new ActionCamRooms();
+        long[] a = points.Select(p => forward.RoomAt(w1, p)).ToArray();
+        var backward = new ActionCamRooms();
+        long[] b = points.Reverse().Select(p => backward.RoomAt(w2, p)).Reverse().ToArray();
+        Assert.Equal(a, b);
+    }
+
+    [Fact]
+    public void TimePure_Hands_Over_Between_Trajectories_Without_Cutting_On_The_Block_Beat()
+    {
+        // The player sways slowly in one area of the pillar room while turning: cold picks at different moments
+        // disagree, which is what used to make the time-pure camera cut on every 10 s block boundary.
+        BoxWorld world = BoxWorld.PillarRoom();
+        var sampler = new PathSampler(t => (At(200f + 60f * MathF.Sin((float)t * 0.3f), 200f + 60f * MathF.Cos((float)t * 0.23f)),
+            new Vector3(0f, (float)(t * 30.0 % 360.0), 0f)));
+        var pure = ActionCamDirector.CreateShotSource();
+        var interactive = new ActionCamDirector();
+        interactive.Enter(Ctx(0.0, sampler, world), null);
+        int pureChanges = 0, interactiveChanges = 0, onBeat = 0;
+        Vector3? lastPure = null, lastInteractive = null;
+        for (int i = 0; i < 60 * 60; i++)
+        {
+            double t = i / 60.0;
+            Vector3 p = pure.Evaluate(Ctx(t, sampler, world))!.Value.Origin;
+            Vector3 q = interactive.Evaluate(Ctx(t, sampler, world))!.Value.Origin;
+            if (lastPure is { } lp && lp != p)
+            {
+                pureChanges++;
+                if (i % 600 == 0) onBeat++;
+            }
+            if (lastInteractive is { } li && li != q) interactiveChanges++;
+            lastPure = p;
+            lastInteractive = q;
+        }
+        Assert.True(onBeat <= 1, $"{onBeat} anchor changes on block boundaries ({pureChanges} in all, interactive {interactiveChanges})");
+        Assert.True(pureChanges <= interactiveChanges + 2, $"time-pure {pureChanges} vs interactive {interactiveChanges}");
+    }
+
+    [Fact]
+    public void TimePure_Shows_One_Of_Its_Two_Trajectories_And_Hands_Over_Once_Per_Block()
+    {
+        // Block 1 (t in [20, 40)): the poses are those of the interactive camera entered at t = -20 (the older
+        // trajectory) up to a hand-over, and of the one entered at t = 0 (the newer) after it; never back. The player
+        // sways and turns, so the two pasts differ.
+        BoxWorld world = BoxWorld.PillarRoom();
+        var sampler = new PathSampler(t => (At(200f + 60f * MathF.Sin((float)t * 0.3f), 200f + 60f * MathF.Cos((float)t * 0.23f)),
+            new Vector3(0f, (float)(t * 30.0 % 360.0), 0f)));
+        var older = Run(new ActionCamDirector(), sampler, world, -20.0, 40.0).Where(p => p.T >= 20.0 - 1e-9).ToList();
+        var newer = Run(new ActionCamDirector(), sampler, world, 0.0, 40.0).Where(p => p.T >= 20.0 - 1e-9).ToList();
+        Assert.Equal(older.Count, newer.Count);
+        var pure = ActionCamDirector.CreateShotSource();
+        bool handedOver = false;
+        for (int i = 0; i < newer.Count; i++)
+        {
+            ViewPose p = pure.Evaluate(Ctx(newer[i].T, sampler, world))!.Value;
+            bool isNew = Vector3.Distance(p.Origin, newer[i].Pose.Origin) < 1e-3f && Angle(p.Forward, newer[i].Pose.Forward) < 0.05f;
+            bool isOld = Vector3.Distance(p.Origin, older[i].Pose.Origin) < 1e-3f && Angle(p.Forward, older[i].Pose.Forward) < 0.05f;
+            Assert.True(isNew || isOld, $"t={newer[i].T:0.000}: neither trajectory");
+            if (handedOver)
+                Assert.True(isNew, $"t={newer[i].T:0.000}: went back to the older trajectory");
+            handedOver |= isNew && !isOld;
+        }
+    }
+
+    [Fact]
+    public void Rewind_Across_Rooms_Holds_The_Shot_And_Cuts_Only_When_Sight_Is_Lost()
+    {
+        // Forward across the doorway into room B, then -1x back into room A. Rewinding never counts a room change
+        // (the shot holds); a re-placement happens only when the anchor can no longer see the player.
+        BoxWorld world = BoxWorld.TwoRooms(doorWidth: 64f);
+        PathSampler sampler = Crossing();
+        var d = new ActionCamDirector();
+        Run(d, sampler, world, 0.0, 10.0);
+        Vector3 anchor = d.LastState.Anchor;
+        for (int i = 0; i < 6 * 60; i++)
+        {
+            double t = 10.0 - i / 60.0;
+            d.Evaluate(Ctx(t, sampler, world));
+            ActionCamState st = d.LastState;
+            Assert.Equal(0, st.PendingRun);
+            Assert.Equal(0, st.RangeRun);
+            if (st.Anchor != anchor)
+            {
+                // Only a lost line of sight (for the occlusion time) re-places it.
+                Assert.False(ActionCamDirector.HasSight(world, anchor, Eye(sampler, ActionCamDirector.FloorTick(t) * ActionCamDirector.TickSeconds)),
+                    $"t={t:0.00}: cut while the old anchor still saw the player");
+                anchor = st.Anchor;
+            }
+        }
+    }
+
+    [Fact]
+    public void A_Cupboard_Beside_A_Warpzone_Puts_The_Camera_Outside_The_Players_Head()
+    {
+        // A 120 qu cupboard: no ring or geometry candidate is far enough away, so the chase fallback runs — and the
+        // pull-back behind the player crosses a warpzone at x = 40. The camera must stay on this side, not at the eye.
+        var inner = new BoxWorld().Add(new Vector3(0f, 0f, 0f), new Vector3(120f, 120f, 160f));
+        var world = new WarpPlaneWorld(inner, 40f);
+        var sampler = new PathSampler(_ => (At(60f, 60f), LookPlusX));
+        ViewPose pose = new ActionCamDirector().Evaluate(Ctx(1.0, sampler, world))!.Value;
+        Vector3 eye = Eye(sampler, 1.0);
+        Assert.True(Vector3.Distance(pose.Origin, eye) >= 16f, $"camera at {pose.Origin}, eye {eye}");
+        Assert.True(pose.Origin.X >= 40f, "the camera crossed the warpzone");
+        AssertNotInWall(inner, pose.Origin);
     }
 
     // ---- settings ------------------------------------------------------------------------------------------

@@ -84,7 +84,8 @@ public sealed record ActionCamSettings
     /// <summary>One <c>cl_actioncam_*</c> cvar: its name, default (invariant text) and help string.</summary>
     public readonly record struct CvarInfo(string Name, string DefaultValue, string Help);
 
-    /// <summary>Every <c>cl_actioncam_*</c> cvar, for registration (client-side, not saved by default).</summary>
+    /// <summary>Every <c>cl_actioncam_*</c> cvar, for registration. Client-side; the hosts register them SAVED
+    /// (<c>CvarFlags.Save</c>), so tuning persists in config.cfg like the other camera preferences.</summary>
     public static IReadOnlyList<CvarInfo> Cvars { get; } = new CvarInfo[]
     {
         new("cl_actioncam_distance", F(Default.PreferredDistance), "action camera: preferred distance from the followed player's eye (qu)"),

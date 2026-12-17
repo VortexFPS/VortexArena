@@ -7,22 +7,40 @@
 //   - A BSP with vis data: the room is the PVS CLUSTER of the point (IWorldQuery.ClusterAt). Clusters are what
 //     the map compiler already split the level into along its structural walls, so they are rooms or slices of
 //     a room. A large hall split into several clusters is handled by the director, not here: a camera in a
-//     neighbouring cluster that the PVS says is visible AND that has a clear line of sight still frames the
-//     player (the "relaxed" tier of ActionCamDirector's scoring), so walking across a cluster line does not cut.
+//     neighbouring cluster that the PVS says is visible AND that sees the player through a WIDE opening
+//     (WideSight, the same width rule as the flood below) scores as if it were in the player's room, so a re-pick
+//     after the player walks across a cluster line keeps it (ActionCamTests pins the walk across a split hall).
 //   - No PVS (.vmap maps, unvised BSPs, where ClusterAt is -1 everywhere): rooms are FLOODED from traces. Space
 //     is cut into a lattice of Cell-sized cubes; each cube has a probe point in open space; two neighbouring
 //     probes are in the same room when the opening between them is WIDE — the centre ray and four rays offset by
 //     0.45·Cell across the shared face are all clear. A doorway narrower than about 115 units, or lower, blocks
 //     some of the offset rays and separates the rooms; an archway as wide as the cell does not. The room ID is
 //     the smallest packed cell index in the flooded component, so every point of a room gets the same ID however
-//     it is reached. A flood stops at MaxFloodCells; a component larger than that (open outdoor maps) gets the
-//     smallest index among the cells it reached, which varies with the start — such a space is then several
-//     overlapping "rooms" whose borders the director's dwell hysteresis absorbs.
+//     it is reached.
+//   - Open space. A flood stops as soon as it has found more than MaxFloodCells cells: the component is LARGE (an
+//     outdoor area, a big arena). Whether a component is large does not depend on where the flood started (every
+//     start inside it finds more than the cap), so every cell the flood reached is remembered as large, and a large
+//     area's room is the fixed BLOCK (LargeBlockCells cells a side, 1024 qu) its cell lies in — a pure function of
+//     the cell. The director needs no single ID for an open area: a camera that sees the player through wide-open
+//     space scores as being in their room anyway (above), so crossing a block line re-scores the shot and keeps
+//     it. (Before 2026-12-17 a truncated flood took the smallest cell IDs it reached, which depended on the start:
+//     every step across open ground was a "new room" and, after the dwell, a cut.)
+//
+// Cost. A flood is bounded by the cap (MaxFloodCells cells, each a probe of up to six traces and up to three new
+// faces of five rays: about 2,000 traces at worst, typically a few hundred) and the memo keeps every cell it
+// reached, so a flood runs once per room, or once per cap-sized patch of open ground, per map. The director asks
+// for the PLAYER's room only (candidate anchors are judged by WideSight, never flooded), and the interactive
+// director allows FloodBudget new floods per frame (a teleport-every-tick recording cannot flood the whole map in
+// one frame); the time-pure one has no budget, because an answer must not depend on frame timing.
 //
 // Determinism. Every answer is a pure function of the world: the memo below only stores what a fresh flood
-// would compute (a COMPLETE flood gives every cell of its component the same ID, which any other start inside
-// the component also finds), so query order never changes a result. That is what lets the time-pure action
-// camera (camera paths, capture) ask for rooms at arbitrary times in any order.
+// would compute (a complete flood gives every cell of its component the same ID, which any other start inside
+// the component also finds; a truncated one only marks cells large, which is true from any start), so query order
+// never changes a result. Each face is traced in one canonical direction (from the cell with the smaller packed
+// index), so a BSP whose traces are not symmetric (a ray that starts on a brush edge) still answers the same
+// whichever side a flood reached the face from. That is what lets the time-pure action camera (camera paths,
+// capture) ask for rooms at arbitrary times in any order. A deferred answer (FloodBudget spent) is Unknown and is
+// not memoized.
 //
 // Warpzones are not rooms: a flood edge whose ray crosses a warpzone is closed (the far side is another place).
 using System;
@@ -44,8 +62,12 @@ public sealed class ActionCamRooms
     /// corridor is its own run of cells, large enough that a room is a few dozen cells (flood cost).</summary>
     public const float Cell = 128f;
 
-    /// <summary>The most cells one flood visits (see the file note on open maps).</summary>
-    public const int MaxFloodCells = 256;
+    /// <summary>A component with more cells than this is LARGE (open space): its room is a fixed block, not a flooded
+    /// ID (see the file note). Also the bound on one flood's cost.</summary>
+    public const int MaxFloodCells = 128;
+
+    /// <summary>A large area's room: blocks of this many cells a side (1024 qu).</summary>
+    public const int LargeBlockCells = 8;
 
     /// <summary>Offset of the four side rays that test an opening's width, as a fraction of <see cref="Cell"/>.</summary>
     public const float OpeningOffset = 0.45f;
@@ -55,6 +77,12 @@ public sealed class ActionCamRooms
 
     /// <summary>Flood room IDs carry this bit so they never collide with a PVS cluster number.</summary>
     private const long FloodTag = 1L << 62;
+
+    /// <summary>A large area's block IDs carry this bit as well (they never collide with a flooded room's cell).</summary>
+    private const long LargeTag = 1L << 61;
+
+    // _cellRoom value for a cell of a large component: its room is its block (LargeRoom).
+    private const long LargeMark = -2;
 
     private const int AxisBias = 1 << 19;  // cell coordinates are packed as 20-bit unsigned after this bias
     private const int MemoCap = 200_000;    // entries per cache before it is dropped wholesale (bounded memory)
@@ -70,6 +98,17 @@ public sealed class ActionCamRooms
 
     /// <summary>Number of trace-flood traces issued since the last <see cref="Reset"/> (a test and profiling aid).</summary>
     public long FloodTraces { get; private set; }
+
+    /// <summary>
+    /// New floods still allowed before <see cref="RoomAt"/> answers <see cref="Unknown"/> for a point whose room is
+    /// not memoized yet (it does not flood, and remembers nothing, so a later call with budget floods it). The
+    /// interactive director sets a small value per frame; unlimited by default (the time-pure director, tests).
+    /// </summary>
+    public int FloodBudget { get; set; } = int.MaxValue;
+
+    /// <summary>True when the last <see cref="RoomAt"/> answered <see cref="Unknown"/> only because
+    /// <see cref="FloodBudget"/> was spent (the answer must not be cached as the point's room).</summary>
+    public bool LastDeferred { get; private set; }
 
     /// <summary>Forget every flooded room (the map changed: the memo describes the previous level).</summary>
     public void Reset()
@@ -89,6 +128,7 @@ public sealed class ActionCamRooms
     /// <summary>The room containing <paramref name="point"/>, or <see cref="Unknown"/>.</summary>
     public long RoomAt(IWorldQuery world, Vector3 point)
     {
+        LastDeferred = false;
         if (!IsFinite(point))
             return Unknown;
         if (world.HasPvs)
@@ -106,16 +146,24 @@ public sealed class ActionCamRooms
         if (start == Unknown)
             return Unknown;
         if (_cellRoom.TryGetValue(start, out long known))
-            return known;
+            return known == LargeMark ? LargeRoom(start) : known;
+        if (FloodBudget <= 0)
+        {
+            LastDeferred = true;
+            return Unknown;
+        }
+        if (FloodBudget != int.MaxValue)
+            FloodBudget--;
 
-        // Breadth-first over open edges, six-connected, in a fixed neighbour order: deterministic.
+        // Breadth-first over open edges, six-connected, in a fixed neighbour order: deterministic. It stops at the
+        // first cell beyond the cap: the component is large, whatever else it holds.
         _queue.Clear();
         _seen.Clear();
         _queue.Enqueue(start);
         _seen.Add(start);
         long min = start;
         bool complete = true;
-        while (_queue.Count > 0)
+        while (complete && _queue.Count > 0)
         {
             long cell = _queue.Dequeue();
             if (cell < min)
@@ -130,22 +178,61 @@ public sealed class ActionCamRooms
                 if (_seen.Count >= MaxFloodCells)
                 {
                     complete = false;
-                    continue;
+                    break;
                 }
                 _seen.Add(next);
                 _queue.Enqueue(next);
             }
         }
 
-        long room = FloodTag | min;
-        if (complete)
+        if (!complete)
         {
+            // Large: true of every cell reached, from any start (see the file note).
             foreach (long cell in _seen)
-                _cellRoom[cell] = room;
+                _cellRoom[cell] = LargeMark;
+            return LargeRoom(start);
         }
-        else
-            _cellRoom[start] = room; // a truncated flood depends on where it started: memo the start only
+        long room = FloodTag | min;
+        foreach (long cell in _seen)
+            _cellRoom[cell] = room;
         return room;
+    }
+
+    /// <summary>The room of a cell in a large component: its fixed block.</summary>
+    private static long LargeRoom(long cell)
+    {
+        Unpack(cell, out int x, out int y, out int z);
+        return FloodTag | LargeTag | Pack(FloorDiv(x, LargeBlockCells), FloorDiv(y, LargeBlockCells), FloorDiv(z, LargeBlockCells));
+    }
+
+    private static int FloorDiv(int a, int b) => a >= 0 ? a / b : -((-a + b - 1) / b);
+
+    /// <summary>
+    /// True when <paramref name="from"/> sees <paramref name="to"/> through a WIDE opening, by the flood's width
+    /// rule: the centre ray, one ray raised by 0.45·<see cref="Cell"/>, and at least one of two rays shifted
+    /// sideways by as much, all parallel, all clear (one side may be a wall the player runs along). Through a
+    /// doorway narrower than about 115 units, or lower, it is false; across open floor, or across a cluster line in
+    /// a hall, it is true. Four or five traces.
+    /// </summary>
+    public static bool WideSight(IWorldQuery world, Vector3 from, Vector3 to)
+    {
+        if (!ClearRay(world, from, to))
+            return false;
+        Vector3 d = to - from;
+        var flat = new Vector3(d.X, d.Y, 0f);
+        if (flat.LengthSquared() < 1f)
+            return true; // straight above or below: no opening to be narrow
+        flat = Vector3.Normalize(flat);
+        var side = new Vector3(-flat.Y, flat.X, 0f) * (OpeningOffset * Cell);
+        var up = new Vector3(0f, 0f, OpeningOffset * Cell);
+        return ClearRay(world, from + up, to + up)
+               && (ClearRay(world, from + side, to + side) || ClearRay(world, from - side, to - side));
+    }
+
+    private static bool ClearRay(IWorldQuery world, Vector3 a, Vector3 b)
+    {
+        CameraTraceResult tr = world.TraceLine(a, b);
+        return !tr.StartSolid && !tr.Hit && tr.ZonesCrossed == 0;
     }
 
     /// <summary>The cell to flood from: the point's own cell when its probe is open and visible from the point,
@@ -197,7 +284,10 @@ public sealed class ActionCamRooms
     /// <summary>Whether the face between <paramref name="a"/> and neighbour <paramref name="b"/> is a wide opening.</summary>
     private bool Open(IWorldQuery world, long a, long b, int neighbour)
     {
-        var key = a < b ? (a, b) : (b, a);
+        // Canonical direction: always from the smaller packed index, whichever side the flood came from.
+        if (b < a)
+            (a, b) = (b, a);
+        var key = (a, b);
         if (_open.TryGetValue(key, out bool cached))
             return cached;
         bool open = false;

@@ -253,6 +253,20 @@ public sealed class CosmeticModelLayer
         _iceColor.Remove(entityIndex);
     }
 
+    /// <summary>
+    /// [T65] A replay discontinuity: drop the ice blocks and their cached random frame choice. The frame was drawn
+    /// when the entity first froze and kept for as long as it stays frozen, so a freeze shown BEFORE a capture's seek
+    /// would carry a frame that depends on how many numbers the stream had given out by then. Rebuilt on the next
+    /// frame from the stream as it stands after the reseed.
+    /// </summary>
+    public void ClearTransients()
+    {
+        foreach (var ice in _ice.Values) ice?.QueueFree();
+        _ice.Clear();
+        _iceFrame.Clear();
+        _iceColor.Clear();
+    }
+
     /// <summary>Free every cosmetic attachment and reset all per-entity state (map reset / disconnect).</summary>
     public void Clear()
     {

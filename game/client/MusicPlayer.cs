@@ -70,6 +70,17 @@ public sealed partial class MusicPlayer : Node
     private bool _intermissionLatched;
     private static System.Random _intermissionRng => VisualRandom.Music; // [T65] seeded in replay/capture
 
+    /// <summary>
+    /// [T65] A replay discontinuity: forget the intermission track choice, so a seek into an intermission picks it
+    /// from the stream as reseeded for the new instant (otherwise a pick made before a capture's seek, from however
+    /// many draws the stream had made by then, would persist into the clip).
+    /// </summary>
+    public void ClearTransients()
+    {
+        _intermissionLatched = false;
+        _chosenIntermissionTrack = "";
+    }
+
     // ---- live state — per-source model (QC TargetMusic_Advance .state per entity) ----
     // QC maintains a .state (0..1 ramp) PER listed entity: the "best" source ramps UP by frametime/fade_time,
     // ALL others ramp DOWN by frametime/fade_rate, and every source plays simultaneously at state*volume*bgm.

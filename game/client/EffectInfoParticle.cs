@@ -144,6 +144,11 @@ public sealed class EffectInfoEmitter
     /// </summary>
     public double ParticleAccumulator;
 
+    /// <summary>[T65] The EffectSystem epoch <see cref="ParticleAccumulator"/> belongs to: a replay discontinuity
+    /// (EffectSystem.ClearTransients) starts a new one, and the next burst of this block starts from zero, so the
+    /// fraction left by what played before a capture's seek does not decide which burst after it emits.</summary>
+    public int AccumulatorEpoch;
+
     /// <summary>This block describes a trail emitter (trailspacing &gt; 0) or a beam (only valid as a trail).</summary>
     public bool IsTrailEmitter => TrailSpacing > 0f || Orientation == EiOrientation.Beam;
 

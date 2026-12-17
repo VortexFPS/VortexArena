@@ -1605,6 +1605,11 @@ public partial class EffectSystem : Node3D
             return null;
 
         // Persistent fractional accumulator (DP particleeffectinfo_t.particleaccumulator), bounded as DP does.
+        if (info.AccumulatorEpoch != _accumulatorEpoch)
+        {
+            info.ParticleAccumulator = 0; // [T65] first burst since a discontinuity (ClearTransients)
+            info.AccumulatorEpoch = _accumulatorEpoch;
+        }
         info.ParticleAccumulator = Math.Clamp(info.ParticleAccumulator + cnt, 0.0, 16384.0);
         int n = (int)info.ParticleAccumulator; // integer particles to spawn this call
         info.ParticleAccumulator -= n;         // keep the remainder for next time
@@ -2448,6 +2453,10 @@ public partial class EffectSystem : Node3D
         }
     }
 
+    // [T65] The particle-accumulator epoch (EffectInfoEmitter.AccumulatorEpoch); unique over every EffectSystem.
+    private int _accumulatorEpoch;
+    private static int s_nextAccumulatorEpoch;
+
     /// <summary>
     /// [T76] Drop every transient this system owns (replay ClearTransients, spec §7): live particle bursts (both
     /// backends and the heuristic path), effect lights, fireball spheres, decals of both kinds, casings and gibs.
@@ -2456,6 +2465,7 @@ public partial class EffectSystem : Node3D
     /// </summary>
     public void ClearTransients()
     {
+        _accumulatorEpoch = System.Threading.Interlocked.Increment(ref s_nextAccumulatorEpoch); // [T65] see EffectInfoEmitter
         while (_live.TryDequeue(out Node3D? node))
         {
             if (!GodotObject.IsInstanceValid(node))
@@ -2475,7 +2485,9 @@ public partial class EffectSystem : Node3D
             _freeFxLights.Enqueue(l);
         }
         _liveFxLights.Clear();
-        FaithfulParticles?.Clear();
+        // [T65] Also restarts the particle clock, so its value at a frame after the discontinuity does not depend on
+        // how many frames ran before it (a capture's warm-up length).
+        FaithfulParticles?.ClearAndRestartClock();
         ModernParticles?.Clear();
         Splats?.Clear();
         Decals?.Clear();

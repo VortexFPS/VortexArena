@@ -76,6 +76,10 @@ public partial class MapParticleEmitters : Node3D
     private static Random _rng => VisualRandom.MapEmitters;
     private float _rescanIn;
 
+    /// <summary>[T65] A replay discontinuity: rescan on the next frame, so the rescan cadence counts from the
+    /// discontinuity rather than from when this node was made (the capture's warm-up length).</summary>
+    public void ClearTransients() => _rescanIn = 0f;
+
     public override void _Process(double delta)
     {
         if (Api.Services is null)

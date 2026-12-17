@@ -102,6 +102,18 @@ public sealed partial class ClientEntityView : Node
         _viewEntities = new ViewEntityRenderer(render);
     }
 
+    /// <summary>
+    /// [T65] A replay discontinuity: forget the control-point icon animations (their hit punch and lift were drawn
+    /// from a visual stream and decay over frames) and restart the icon bob clock (a running sum of frame steps since
+    /// this view was made). Both would otherwise carry how many frames and draws came before a capture's seek into
+    /// the clip.
+    /// </summary>
+    public void ClearTransients()
+    {
+        _controlPointIcons.Clear();
+        _iconTime = 0f;
+    }
+
     public override void _Process(double delta)
     {
         if (!_net.Accepted)

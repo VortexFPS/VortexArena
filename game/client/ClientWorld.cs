@@ -1281,6 +1281,10 @@ public partial class ClientWorld : Node3D
         Effects?.ClearTransients();
         Beams?.Clear();
         _attachedDamage.Clear();
+        // [T65] State drawn from a visual stream and kept across frames, or paced by a running timer: reset so what
+        // follows the discontinuity depends on the new instant and the reseed, not on the frames before it.
+        _cosmetics?.ClearTransients();
+        MapEmitters?.ClearTransients();
 
         if (VortexArena.Game.Audio.DpNative.Active)
             DpClearTransients();

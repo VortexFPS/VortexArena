@@ -61,8 +61,11 @@ public partial class BackgroundAssetStreamer : Node
     private long _seq;
     private int _inFlight; // off-thread phases still running (diagnostics)
 
-    // [T65] Requests not yet built, over every streamer in the process (the menu warm has its own instance).
+    // [T65] Requests not yet built, over every streamer in the process (the menu warm has its own instance), and
+    // this streamer's share of them: a freed streamer takes its share back out, whichever phase its requests were in.
     private static int s_pending;
+    private int _pending;
+    private volatile bool _freed;
 
     /// <summary>[T65] True while any streamer in the process has a request whose main-thread build has not run yet.
     /// A video capture waits for this to clear before its seek (CaptureDrivePlan's assetsSettled): an asset that
@@ -88,12 +91,17 @@ public partial class BackgroundAssetStreamer : Node
         string? label = null) where T : class
     {
         Interlocked.Increment(ref _inFlight);
+        Interlocked.Increment(ref _pending);
         Interlocked.Increment(ref s_pending);
         long seq = Interlocked.Increment(ref _seq);
         Action<T?> main = onMain;
         onMain = r =>
         {
-            Interlocked.Decrement(ref s_pending);
+            if (!_freed)
+            {
+                Interlocked.Decrement(ref _pending);
+                Interlocked.Decrement(ref s_pending);
+            }
             main(r);
         };
         // [T65] Under a video capture the off-thread phase runs HERE, on the caller's thread, so the build is ready
@@ -124,11 +132,15 @@ public partial class BackgroundAssetStreamer : Node
     {
         // [T65] A freed streamer's unbuilt requests never run; stop counting them as pending (AnyPending would
         // otherwise stay true for the rest of the process).
+        // Counted per streamer, not from _ready: a request whose worker phase is still queued on the shared lane is
+        // in neither list here, and would otherwise be counted forever (every later capture would then wait out
+        // the whole asset allowance).
         if (what != NotificationPredelete)
             return;
         lock (_lock)
         {
-            Interlocked.Add(ref s_pending, -_ready.Count);
+            _freed = true;
+            Interlocked.Add(ref s_pending, -Interlocked.Exchange(ref _pending, 0));
             _ready.Clear();
         }
     }

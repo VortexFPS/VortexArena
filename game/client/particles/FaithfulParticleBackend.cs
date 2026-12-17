@@ -317,6 +317,20 @@ public sealed partial class FaithfulParticleBackend : Node3D
         _sim.Clear();
     }
 
+    /// <summary>
+    /// [T65] <see cref="Clear"/>, and the simulation clock back to zero: a replay discontinuity. The clock is a running
+    /// float sum of frame steps since this backend was made, so its value at a given clip frame (and with it the
+    /// rounding of every particle's spawn and death times) depended on how many frames ran before the capture's seek.
+    /// With no particle alive nothing refers to the old clock, so it can restart from zero, and from the seek on the
+    /// clock is a function of the frames since it.
+    /// </summary>
+    public void ClearAndRestartClock()
+    {
+        Clear();
+        _clientTime = 0f;
+        _sim.RestartClock();
+    }
+
     // ---------------------------------------------------------------------------------------------
     //  EffectInfoEmitter -> ParticleEmitterInfo conversion (field-by-field; enums are cast-compatible
     //  because they share order, ParticleTypes.cs / EffectInfoParticle.cs). Cached per source list.
@@ -536,6 +550,7 @@ public sealed partial class FaithfulParticleBackend : Node3D
         if (!UseWorker)
         {
             long began = VortexArena.Game.Legacy.LegacyPerfLog.Stamp();
+            _runner.SyncRng(); // [T65] a reseed reaches the simulation here, in call order (VisualParticleRng)
             using (VortexArena.Common.Diagnostics.Prof.Sample("particles.sim"))
                 _sim.Update(_clientTime, updateSettings);
             VortexArena.Game.Legacy.LegacyPerfLog.Extra(VortexArena.Game.Legacy.LegacyPerfLog.XParticleSim, began);

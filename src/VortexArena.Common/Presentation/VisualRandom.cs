@@ -17,8 +17,12 @@ namespace VortexArena.Common.Presentation;
 //  (VortexArena.Net.Capture.VisualSeed), which makes everything drawn after that point a function of the demo
 //  and the instant alone.
 //
-//  Main thread only, like the visual code that draws from it (no locks on the hot path). The one exception, the
-//  sound system's start-offset draw, takes the stream's lock itself (VisualRng.NextDoubleLocked).
+//  Main thread only, like the visual code that draws from it (no locks on the hot path). Every draw site is on the
+//  main thread, the sound system's included (DpSoundSystem.StartSound is only called from main-thread code; the
+//  mixer thread mixes, it never starts a sound). The one system that draws off the main thread, the faithful
+//  particle simulation on its worker, does NOT draw from the shared Particles stream: it owns a private copy
+//  (VortexArena.Engine.Particles.VisualParticleRng) that adopts the shared stream's seed only at a main-thread
+//  sync point where no worker run is in flight, so a reseed can never land in the middle of a worker run.
 // =====================================================================================================
 
 /// <summary>
@@ -27,7 +31,8 @@ namespace VortexArena.Common.Presentation;
 /// </summary>
 public enum VisualStream : byte
 {
-    /// <summary>The faithful CPU particle simulation (effectinfo blocks, trails): its lhrandom draws.</summary>
+    /// <summary>The faithful CPU particle simulation (effectinfo blocks, trails): its lhrandom draws. The simulation
+    /// draws from a private copy seeded from this stream (it runs on a worker), see <c>VisualParticleRng</c>.</summary>
     Particles = 0,
     /// <summary>Effect bursts outside the particle sim (blood shower vectors, stain textures, impact jitter).</summary>
     Effects = 1,
@@ -75,11 +80,16 @@ public sealed class VisualRng : Random
     /// number of values have diverged even if the pictures happen to match).</summary>
     public long Draws { get; private set; }
 
+    /// <summary>[T65] Counts reseeds. A private copy of this stream (the particle worker's,
+    /// <c>VisualParticleRng</c>) compares it at its sync points to notice that it must adopt <see cref="Seed"/>.</summary>
+    public int Generation { get; private set; }
+
     public void Reseed(ulong seed)
     {
         Seed = seed;
         _state = seed;
         Draws = 0;
+        Generation++;
     }
 
     /// <summary>The next raw 64 bits (SplitMix64, Steele/Lea/Flood 2014).</summary>
@@ -187,14 +197,6 @@ public sealed class VisualRng : Random
 
     /// <summary>Uniform in [−1, 1): QC <c>crandom()</c>.</summary>
     public float Signed() => NextSingle() * 2f - 1f;
-
-    /// <summary><see cref="NextDouble"/> under this stream's lock, for the one caller that may run off the main
-    /// thread (the sound system's start offset).</summary>
-    public double NextDoubleLocked()
-    {
-        lock (this)
-            return NextDouble();
-    }
 
     // Lemire's nearly-divisionless bounded draw would be faster; plain rejection keeps it obviously unbiased.
     private ulong NextBelow(ulong bound)

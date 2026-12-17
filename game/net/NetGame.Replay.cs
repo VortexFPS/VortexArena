@@ -348,104 +348,14 @@ public sealed partial class NetGame : Node3D
     /// </summary>
     private void RegisterReplayTimeCommands(Commands cmd)
     {
-        cmd.Register("demo_pause", "demo_pause — toggle demo playback pause (resuming from a rewind plays forward)", ctx =>
-        {
-            if (ReplayTimelineOr(ctx) is not { } tl) return true;
-            if (tl.Paused)
+        // [T81] The time controls themselves are shared with the legacy .dem playback (ReplayTimelineCommands): the
+        // same names, replies and parsing over whichever timeline plays.
+        foreach ((string name, string help) in ReplayTimelineCommands.All)
+            cmd.Register(name, help, ctx =>
             {
-                // Resume FORWARD: pausing a rewind and pressing pause again means "play", never "keep rewinding".
-                tl.SetSpeed(Math.Abs(tl.Speed));
-            }
-            else
-            {
-                tl.Paused = true;
-            }
-            ctx.Print(tl.Paused ? $"demo paused at {ReplayCommandParsing.FormatTime(tl.Time)}" : "demo resumed");
-            return true;
-        });
-
-        cmd.Register("demo_seek", "demo_seek <seconds|m:ss|+rel|-rel|pct%> — jump the demo playhead (e.g. 90, 1:30, -5, +10, 50%)", ctx =>
-        {
-            if (ReplayTimelineOr(ctx) is not { } tl) return true;
-            if (!ReplayCommandParsing.TryParseSeek(ctx.Arg(1), tl.Time, tl.Duration, out double target))
-            {
-                ctx.Print($"usage: demo_seek <seconds|m:ss|+rel|-rel|pct%> (demo at {DemoClock(tl)})");
+                ReplayTimelineCommands.Run(ctx.Argv, ctx.ArgTail, _demoPlayback, _replayTriggers, ctx.Print);
                 return true;
-            }
-            if (!tl.Seek(target))
-                ctx.Print("demo_seek: this demo has no seekable frame");
-            ctx.Print($"demo at {DemoClock(tl)}");
-            return true;
-        });
-
-        cmd.Register("demo_speed", "demo_speed <factor> — play at a rate (0.25–4; negative rewinds smoothly; 0 pauses)", ctx =>
-        {
-            if (ReplayTimelineOr(ctx) is not { } tl) return true;
-            if (ctx.ArgCount < 2 || !ReplayCommandParsing.TryParseSpeed(ctx.Arg(1), out float factor))
-            {
-                ctx.Print($"demo speed is {tl.Speed:0.##}×{(tl.Paused ? " (paused)" : "")} — usage: demo_speed <factor>");
-                return true;
-            }
-            tl.SetSpeed(factor);
-            ctx.Print(factor == 0f ? "demo paused" : $"demo speed {tl.Speed:0.##}×");
-            return true;
-        });
-
-        cmd.Register("demo_slower", "demo_slower — one rung down the 0.25/0.5/1/2/4× speed ladder (forward)", ctx => StepLadder(ctx, -1));
-        cmd.Register("demo_faster", "demo_faster — one rung up the 0.25/0.5/1/2/4× speed ladder (forward)", ctx => StepLadder(ctx, +1));
-
-        cmd.Register("demo_step", "demo_step [ticks] — pause and step the demo by recorded ticks (default 1; negative steps back)", ctx =>
-        {
-            if (ReplayTimelineOr(ctx) is not { } tl) return true;
-            if (!ReplayCommandParsing.TryParseStep(ctx.ArgCount > 1 ? ctx.Arg(1) : null, out int ticks))
-            {
-                ctx.Print("usage: demo_step [ticks] (integer; negative steps back)");
-                return true;
-            }
-            tl.Step(ticks);
-            ctx.Print($"demo at {DemoClock(tl)} (paused)");
-            return true;
-        });
-
-        cmd.Register("demo_time", "demo_time — print the demo playhead, length, speed and state", ctx =>
-        {
-            if (ReplayTimelineOr(ctx) is not { } tl) return true;
-            string state = tl.Paused ? "paused" : tl.EndReached ? "at end" : tl.Speed < 0f ? "rewinding" : "playing";
-            ctx.Print(string.Create(System.Globalization.CultureInfo.InvariantCulture,
-                $"demo at {tl.Time:0.000}s ({DemoClock(tl)}), speed {tl.Speed:0.##}×, {state}"));
-            return true;
-        });
-
-        cmd.Register("demo_at", "demo_at <seconds|m:ss> <command…> — run a command when the demo playhead crosses that time going forward", ctx =>
-        {
-            if (ctx.ArgCount == 1)
-            {
-                int n = 0;
-                foreach ((double t, string command, bool armed) in _replayTriggers.List())
-                {
-                    ctx.Print($"  {ReplayCommandParsing.FormatTime(t)}  {(armed ? " " : "*")} {command}");
-                    n++;
-                }
-                ctx.Print(n == 0 ? "no demo_at triggers" : $"{n} demo_at trigger(s) (* = already fired; re-arms on seeking back)");
-                return true;
-            }
-            if (!ReplayCommandParsing.TryParseTriggerTime(ctx.Arg(1), out double at) || ctx.ArgCount < 3
-                || !_replayTriggers.Add(at, ctx.ArgTail(2)))
-            {
-                ctx.Print("usage: demo_at <seconds|m:ss> <command…>   (demo_at alone lists, demo_at_clear removes all)");
-                return true;
-            }
-            return true;
-        });
-
-        cmd.Register("demo_at_clear", "demo_at_clear [seconds] — remove every demo_at trigger, or those at one time", ctx =>
-        {
-            if (ctx.ArgCount > 1 && ReplayCommandParsing.TryParseTriggerTime(ctx.Arg(1), out double at))
-                ctx.Print($"removed {_replayTriggers.RemoveAt(at)} trigger(s)");
-            else
-                _replayTriggers.Clear();
-            return true;
-        });
+            });
 
         cmd.Register("demo_bind", "demo_bind <key> <command…> — bind a key in the replay-only key layer (demo_bind alone lists it)", ctx =>
         {
@@ -476,30 +386,7 @@ public sealed partial class NetGame : Node3D
                 ctx.Print($"\"{key}\" is not bound in the replay layer");
             return true;
         });
-
-        bool StepLadder(CommandContext ctx, int direction)
-        {
-            if (ReplayTimelineOr(ctx) is not { } tl) return true;
-            bool wasPaused = tl.Paused;
-            tl.SetSpeed(ReplaySpeedLadder.Next(tl.Speed, direction));
-            if (wasPaused)
-                tl.Paused = true; // the ladder changes the rate, not the pause state
-            ctx.Print($"demo speed {tl.Speed:0.##}×");
-            return true;
-        }
     }
-
-    /// <summary>The active replay timeline, or null after printing "not playing a demo".</summary>
-    private IReplayTimeline? ReplayTimelineOr(CommandContext ctx)
-    {
-        if (_demoPlayback is not null)
-            return _demoPlayback;
-        ctx.Print("not playing a demo");
-        return null;
-    }
-
-    private static string DemoClock(IReplayTimeline tl)
-        => $"{ReplayCommandParsing.FormatTime(tl.Time)} / {ReplayCommandParsing.FormatTime(tl.Duration)}";
 
     /// <summary>Start recording the live match to <c>demos/&lt;name&gt;.xgd</c>: build the header (map/gametype/
     /// build-parity/roster) and attach a <see cref="VortexArena.Net.Demo.DemoRecorder"/> as the server's

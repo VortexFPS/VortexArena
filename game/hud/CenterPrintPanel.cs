@@ -137,21 +137,30 @@ public partial class CenterPrintPanel : HudPanel
 
     /// <summary>Fade out the message(s) with the given id (QC <c>centerprint_Kill</c> → <c>centerprint_Add(id, "",
     /// 0, 0)</c>, which doesn't delete the line but re-arms it to fade out over <c>fade_out</c> seconds so the
-    /// kill is graceful; the faded-out entry is then reaped by <see cref="_Process"/>).</summary>
-    public void Kill(string id)
+    /// kill is graceful; the faded-out entry is then reaped by <see cref="_Process"/>).
+    /// <para>[T76] <paramref name="ageSeconds"/> backdates the kill for a replay seek's silent rebuild: a line killed
+    /// 3 s before the target instant has finished fading by then and is dropped, rather than fading out again after
+    /// the seek (<see cref="VortexArena.Common.Gameplay.CenterPrintKillTiming"/>).</para></summary>
+    public void Kill(string id, double ageSeconds = 0)
     {
         if (string.IsNullOrEmpty(id)) return;
+        var timing = VortexArena.Common.Gameplay.CenterPrintKillTiming.Compute(_now, FadeOutTime, ageSeconds);
         bool changed = false;
-        foreach (Message m in _messages)
+        if (timing.Gone)
         {
-            if (m.Id != id) continue;
-            // QC: start_time=0, time=min(5,fade_out), expire_time set so it fades from full → 0 over fade_out.
-            double fade = System.Math.Min(5.0, System.Math.Max(0.0, FadeOutTime));
-            m.Count = -1;                       // stop any countdown so it actually fades
-            m.Duration = fade;
-            m.StartTime = _now - fade;          // QC start_time=0 → past fade-in, so 'a' is driven by fade-out only
-            m.ExpireTime = _now + fade;
-            changed = true;
+            changed = _messages.RemoveAll(m => m.Id == id) > 0;
+        }
+        else
+        {
+            foreach (Message m in _messages)
+            {
+                if (m.Id != id) continue;
+                m.Count = -1;                       // stop any countdown so it actually fades
+                m.Duration = timing.Fade;
+                m.StartTime = timing.StartTime;
+                m.ExpireTime = timing.ExpireTime;
+                changed = true;
+            }
         }
         if (changed) QueueRedraw();
     }

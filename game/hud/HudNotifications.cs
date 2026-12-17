@@ -162,7 +162,7 @@ public sealed class HudNotifications
                 if (string.IsNullOrEmpty(text))
                     _hud.CenterPrint.ClearAll();
                 else
-                    _hud.CenterPrint.Kill(text);
+                    _hud.CenterPrint.Kill(text, ageSeconds); // [T76] a rebuilt kill is backdated like the push it retracts
                 break;
             case MsgType.CenterTitle:
                 // QC centerprint_SetTitle/_ClearTitle (announcer.qc Announcer_Gamestart): the gametype-name title

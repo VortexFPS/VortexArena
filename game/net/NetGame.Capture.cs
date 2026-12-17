@@ -72,6 +72,7 @@ public sealed partial class NetGame : Node3D
         if (ready && !_captureViewApplied)
         {
             _captureViewApplied = true;
+            PreloadCaptureAssets(job, _capturePlan.SeekTarget); // [T65] the clip's models and sounds, before the rehearsal
             if (!ApplyCaptureView(job, out string? viewError))
             {
                 _capturePlan.Fail(viewError ?? "the capture view could not be set up");
@@ -100,6 +101,50 @@ public sealed partial class NetGame : Node3D
         }
         VideoCaptureHook.AfterStep(_capturePlan, GetTree());
         return true;
+    }
+
+    /// <summary>
+    /// [T65 hardening] Load, and render offscreen for pipeline compilation, every model and sound the clip shows, read
+    /// from the demo itself (<see cref="CaptureAssetScan"/>: a second playback of the file from the pre-roll start to
+    /// the clip end). Runs once, when the replay is ready, so the work lands in the warm-up: the plan waits for the warm
+    /// pass (<see cref="CaptureAssetsSettled"/> includes <c>GpuWarmPass.AnyRunning</c>) before the rehearsal and again
+    /// before the seek. A player model goes through the skeletal loader, so the streamed player path finds its parse
+    /// and textures cached. A failed scan only costs the head start; the rehearsal still loads what the clip draws.
+    /// </summary>
+    private void PreloadCaptureAssets(CaptureRenderJob job, double fromSeconds)
+    {
+        if (_assets is not { } assets || string.IsNullOrEmpty(_replayDemoPath))
+            return;
+        CaptureAssetList list;
+        try
+        {
+            using var scan = VortexArena.Net.Demo.DemoPlayback.OpenFile(_replayDemoPath);
+            list = CaptureAssetScan.Scan(scan, fromSeconds, job.End);
+        }
+        catch (Exception ex) when (ex is System.IO.IOException or System.IO.InvalidDataException or UnauthorizedAccessException
+                                       or ArgumentException or System.IO.EndOfStreamException)
+        {
+            GD.PrintErr($"[capture] could not scan the clip's assets ({ex.Message}); the rehearsal loads them instead");
+            return;
+        }
+        var warm = new List<Node3D>();
+        foreach (CaptureModelUse use in list.Models)
+        {
+            Node3D? node = use.Player ? assets.LoadSkeletalModel(use.Model, use.Skin)?.Root : null;
+            node ??= assets.LoadModel(use.Model, use.Skin);
+            if (node is not null)
+                warm.Add(node);
+        }
+        foreach (string sample in list.Sounds)
+            assets.LoadSound(sample);
+        if (warm.Count > 0)
+            GpuWarmPass.WarmNodes(this, warm, () =>
+            {
+                foreach (Node3D n in warm)
+                    if (IsInstanceValid(n))
+                        n.QueueFree();
+            });
+        GD.Print($"[capture] preloaded the clip's assets: {list} ({warm.Count} model node(s) rendered for pipeline warm)");
     }
 
     /// <summary>[T65] Nothing is streaming, warming or compiling: no asset can land on a frame chosen by the disk or

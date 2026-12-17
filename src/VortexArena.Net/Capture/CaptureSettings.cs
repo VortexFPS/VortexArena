@@ -241,11 +241,6 @@ public sealed record CaptureSettings
     /// the loading curtain settle outside the clip.</summary>
     public int WarmupFrames { get; init; } = 90;
 
-    /// <summary>[T65] Play the clip once, uncaptured, before rendering it (CaptureDrivePlan's rehearsal), so every
-    /// model, sound, texture and shader pipeline it shows is loaded and compiled before its first frame. About
-    /// doubles the render time; off by default.</summary>
-    public bool Rehearse { get; init; }
-
     /// <summary>Seconds played (captured but trimmed away) before the window starts, so effects already in flight at
     /// the window start (a rocket fired 0.4 s earlier) are on screen in the first frame.</summary>
     public double PrerollSeconds { get; init; } = 1.0;

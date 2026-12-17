@@ -1,18 +1,12 @@
 namespace Vx.Commands;
 
 /// <summary>
-/// The separate-render-thread switch — <c>./vx build --no-render-thread</c> and its <c>--render-thread</c>
-/// inverse.
+/// Persistent local selection of safe or separate rendering. Godot 4.6.3 can crash on Linux at exit
+/// with a separate render thread (godotengine/godot#126350). Linux uses the platform-specific default
+/// of safe while other systems still pipeline drawing. Changing rendering does not change sv_threaded.
 ///
-/// <para><b>Why this exists.</b> <c>project.godot</c> ships
-/// <c>rendering/driver/threads/thread_model=2</c> (RENDER_SEPARATE_THREAD): the render pass is pipelined
-/// onto its own thread, the frame becomes <c>max(proc, draw)</c> instead of <c>proc + draw</c>, and that
-/// bought +13% fps on the dev box (see the long note beside the key). Upstream still labels the mode
-/// experimental, and it does not fail uniformly — resize paths, particle systems and CommandQueueMT
-/// contention with background loading (godot#112452, which is directly relevant to
-/// BackgroundAssetStreamer/IdleWarmer) all have open reports. So a contributor hitting one of those needs a
-/// way to fall back to Godot's default WITHOUT hand-editing a tracked file and then accidentally committing
-/// it.</para>
+/// A Godot feature override takes priority over the generic key even when the generic key loads later
+/// (project_settings.cpp:410). On Linux overwrite the same feature key as project.godot.
 ///
 /// <para><b>Why override.cfg and not project.godot.</b> Three properties, all of which were checked against
 /// the pinned 4.6.3 source rather than assumed:</para>
@@ -41,11 +35,19 @@ namespace Vx.Commands;
 internal static class RenderThread
 {
     private const string Key = "driver/threads/thread_model";
-    private const string Begin = "; >>> vx: managed block — ./vx build --render-thread removes it";
+    private const string Begin = "; >>> vx: render thread";
+    private const string LegacyBegin = "; >>> vx: managed block — ./vx build --render-thread removes it";
     private const string End = "; <<< vx";
 
     /// <summary>What a single override.cfg location currently says.</summary>
-    internal sealed record Site(string Path, string Label, bool Exists, bool Overridden);
+    internal sealed record Site(string Path, string Label, bool Exists, bool Linux, bool? Choice)
+    {
+        internal string Setting => Linux ? Key + ".linux" : Key;
+        internal bool Separate => Choice ?? DefaultSeparate;
+        internal bool DefaultSeparate => !Linux;
+        internal bool NonDefault => Separate != DefaultSeparate;
+        internal string Mode => Separate ? "separate" : "safe";
+    }
 
     /// <summary>
     /// Every place Godot would look, for the ways this repo starts the game. Only locations whose artifact
@@ -54,9 +56,9 @@ internal static class RenderThread
     /// </summary>
     internal static List<Site> Sites()
     {
-        var sites = new List<Site> { Read(Env.RepoRoot, "project (vx run debug)") };
+        var sites = new List<Site> { Read(Env.RepoRoot, "project (vx run debug)", OperatingSystem.IsLinux()) };
 
-        foreach ((string preset, string outRel) in Wrappers.Presets)
+        foreach ((string preset, string outRel) in Wrappers.AllPresets)
         {
             string artifact = Path.Combine(Env.RepoRoot, outRel.Replace('/', Path.DirectorySeparatorChar));
             // macOS exports a .app BUNDLE and the executable lives inside it, so the directory Godot derives
@@ -66,29 +68,53 @@ internal static class RenderThread
                 ? Path.Combine(artifact, "Contents", "MacOS")
                 : Path.GetDirectoryName(artifact)!;
             if (File.Exists(artifact) || Directory.Exists(artifact))
-                sites.Add(Read(dir, $"export ({preset})"));
+                sites.Add(Read(dir, $"export ({preset})", preset.StartsWith("linux-", StringComparison.Ordinal)));
         }
         return sites;
     }
 
-    private static Site Read(string dir, string label)
+    private static Site Read(string dir, string label, bool linux)
     {
         string path = Path.Combine(dir, "override.cfg");
-        if (!File.Exists(path)) return new Site(path, label, false, false);
-        string text = File.ReadAllText(path);
-        return new Site(path, label, true, text.Contains(Key, StringComparison.Ordinal));
+        bool exists = File.Exists(path);
+        var site = new Site(path, label, exists, linux, null);
+        if (!exists) return site;
+
+        bool rendering = false;
+        bool? mode = null;
+        foreach (var raw in File.ReadLines(path))
+        {
+            string line = raw.Split(';', 2)[0].Trim();
+            if (line.StartsWith('[')) rendering = line == "[rendering]";
+            if (!rendering) continue;
+            var parts = line.Split('=', 2, StringSplitOptions.TrimEntries);
+            if (parts.Length != 2) continue;
+            if (parts[0] == site.Setting && parts[1] is "1" or "2") mode = parts[1] == "2";
+            // vx previously wrote only the generic =1. Keep syncing that opt-out on old clones.
+            if (linux && mode is null && parts[0] == Key && parts[1] == "1") mode = false;
+        }
+        return site with { Choice = mode };
     }
 
-    /// <summary>
-    /// True when the separate render thread is currently switched OFF for the PROJECT — the root site, which
-    /// is the one that exists on every clone and so is the honest answer to "what is this tree set to".
-    /// </summary>
-    internal static bool DisabledAtRoot() => Read(Env.RepoRoot, "").Overridden;
+    internal static string Description(Site site) => site.Mode +
+        (site.Choice != null ? " (override.cfg)" : site.Linux ? " (Linux 4.6.3 fallback)" : " (project default)") +
+        (site.Linux && site.Separate ? " — this engine can crash during shutdown" : "");
 
-    /// <summary>
-    /// Turn the separate render thread off (<paramref name="separate"/> false) or restore the project
-    /// default. Idempotent, and safe to call when nothing changes — it prints only what it actually did.
-    /// </summary>
+    internal static string? LaunchMode(string[] args)
+    {
+        int index = Array.IndexOf(args, "--render-thread");
+        return index >= 0 && index + 1 < args.Length && args[index + 1] is "safe" or "separate"
+            ? args[index + 1] : null;
+    }
+
+    internal static void Announce(string directory, string[] args)
+    {
+        string mode = LaunchMode(args) is { } oneShot ? oneShot + " (this launch only)"
+            : Description(Read(directory, "", OperatingSystem.IsLinux()));
+        Console.WriteLine($"→ render thread: {mode}");
+    }
+
+    /// <summary>Apply an explicit choice without editing the project's defaults.</summary>
     internal static int Apply(bool separate)
     {
         int failures = 0;
@@ -106,15 +132,8 @@ internal static class RenderThread
         if (failures > 0)
             return 1;
 
-        Console.WriteLine(separate
-            ? changed.Count > 0
-                ? $"→ separate render thread RESTORED to the project default ({string.Join(", ", changed)})"
-                : "→ separate render thread already at the project default (thread_model=2)"
-            : changed.Count > 0
-                ? $"→ separate render thread OFF ({string.Join(", ", changed)}) — Godot's default thread_model=1;\n"
-                  + "  the whole render pass runs inline on the main thread, so frame times are NOT comparable\n"
-                  + "  to a default build. `./vx build --render-thread` puts it back."
-                : "→ separate render thread already off (thread_model=1)");
+        string where = changed.Count == 0 ? "unchanged" : string.Join(", ", changed);
+        Console.WriteLine($"→ render thread: {Description(Sites()[0])} — {where}");
         return 0;
     }
 
@@ -124,10 +143,11 @@ internal static class RenderThread
     /// </summary>
     internal static void Sync()
     {
-        if (!DisabledAtRoot()) return;
-        foreach (Site site in Sites())
-            if (!site.Overridden)
-                Write(site, separate: false);
+        var sites = Sites();
+        if (sites[0].Choice is not { } separate) return;
+        foreach (Site site in sites.Skip(1))
+            if (site.Separate != separate)
+                Write(site, separate);
     }
 
     private enum Result { Unchanged, Changed, Refused }
@@ -135,30 +155,24 @@ internal static class RenderThread
     private static Result Write(Site site, bool separate)
     {
         string[] lines = site.Exists ? File.ReadAllLines(site.Path) : [];
-        int begin = Array.FindIndex(lines, l => l.StartsWith(Begin, StringComparison.Ordinal));
+        int begin = Array.FindIndex(lines, l => l == Begin || l == LegacyBegin);
         int end = begin < 0 ? -1 : Array.FindIndex(lines, begin, l => l.StartsWith(End, StringComparison.Ordinal));
 
         // Someone else's file. Refusing beats merging: a stray `[rendering]` header appended below their
         // unsectioned keys would silently re-home them, and this is not vx's file to gamble with.
-        if (site.Exists && begin < 0 && lines.Any(l => l.Trim() is { Length: > 0 } t && !t.StartsWith(';')))
+        if ((begin >= 0 && end < begin) ||
+            (begin < 0 && lines.Any(l => l.Trim() is { Length: > 0 } t && !t.StartsWith(';'))))
         {
-            Console.Error.WriteLine($"vx: {site.Path} exists and was not written by vx — leaving it alone.");
-            Console.Error.WriteLine(separate
-                ? $"    Remove the '{Key}' line yourself to restore the project default."
-                : "    Add these two lines at the END of it (the section header applies to everything below it):");
-            if (!separate)
-            {
-                Console.Error.WriteLine("        [rendering]");
-                Console.Error.WriteLine($"        {Key}=1");
-            }
+            Console.Error.WriteLine($"vx: cannot safely edit {site.Path} — leaving it alone.");
+            Console.Error.WriteLine($"    Under [rendering], set {site.Setting}={(separate ? 2 : 1)}.");
             return Result.Refused;
         }
 
         var kept = new List<string>(lines);
         if (begin >= 0)
-            kept.RemoveRange(begin, (end < 0 ? lines.Length : end + 1) - begin);
+            kept.RemoveRange(begin, end + 1 - begin);
 
-        if (!separate)
+        if (!separate || site.Linux)
         {
             // APPENDED, always. `[rendering]` is section-scoped to everything that follows it, so a block
             // inserted anywhere but the end would capture whatever came after. (project.godot carries the
@@ -166,11 +180,9 @@ internal static class RenderThread
             // and did nothing at all, which cost a wrong conclusion once already.)
             if (kept.Count > 0 && kept[^1].Trim().Length > 0) kept.Add("");
             kept.Add(Begin);
-            kept.Add("; Godot's DEFAULT render threading (RENDER_THREAD_SAFE). project.godot ships 2");
-            kept.Add("; (RENDER_SEPARATE_THREAD) for the frame-time win; this backs it out for a machine");
-            kept.Add("; that hits one of the upstream experimental-mode bugs. Not read by --export-release.");
+            kept.Add("; Local rendering choice from vx. Ignored by --export-release.");
             kept.Add("[rendering]");
-            kept.Add($"{Key}=1");
+            kept.Add($"{site.Setting}={(separate ? 2 : 1)}");
             kept.Add(End);
         }
 

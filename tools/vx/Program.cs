@@ -139,16 +139,14 @@ internal static class Program
                                             debug` loads); --config also accepted
                             --clean         full rebuild (dotnet clean first)
                             --no-render-thread
-                                            fall back to Godot's default single-
-                                            threaded rendering, for a machine that
-                                            hits one of the upstream experimental-
-                                            mode bugs. STICKY (writes override.cfg)
-                                            and it costs frame time — `vx doctor`
-                                            reports it, `vx run` says so on launch.
-                            --render-thread put it back
+                                            persist safe rendering (Linux default)
+                            --render-thread persist separate rendering. Godot 4.6.3
+                                            may crash on Linux at shutdown.
               test        Run the suite.               --filter <expr>
               run         Launch the client — the RELEASE export from dist/ (what a
                           player runs). Extra args go to the game.
+                            --render-thread safe|separate
+                                            override rendering for one run only
 
                           Safe to type in ANY state of the tree: it checks what the
                           launch needs — engine, export templates, an export,

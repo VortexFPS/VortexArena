@@ -137,34 +137,34 @@ dotnet build VortexArena.csproj -c Debug
 
 The SourceGen analyzer: `dotnet build src/VortexArena.SourceGen/VortexArena.SourceGen.csproj`.
 
-### `--no-render-thread` — when the separate render thread is the problem
+### Choosing a render thread mode
 
-`project.godot` ships `rendering/driver/threads/thread_model=2` (separate render thread): the render pass is
-pipelined onto its own thread, so the frame costs `max(proc, draw)` instead of `proc + draw`. That was worth
-+13% fps on the dev box — and upstream still labels the mode **experimental**, with open reports around
-resize, particles, and `CommandQueueMT` contention with background loading
-([godot#112452](https://github.com/godotengine/godot/issues/112452), directly relevant to
-`BackgroundAssetStreamer`/`IdleWarmer`). If a machine hits one of those, back it out:
+**Linux uses safe rendering with the pinned Godot 4.6.3 builds.** Other platforms keep the
+separate render thread. Linux clients can crash at shutdown because the rendering device still
+belongs to the worker after it exits. [Godot PR 126350](https://github.com/godotengine/godot/pull/126350)
+fixes that handoff upstream. Our [candidate backport](../planning/engine-next/README.md) is outside
+the active patch set. The fallback affects rendering only. The `sv_threaded` simulation setting is independent.
+
+Safe mode submits rendering work on the main thread. Separate mode can improve throughput
+by overlapping drawing and game processing, at the cost of possible instability. Compare frame
+times only between runs using the same mode. Use `./vx doctor` to see local selections.
 
 ```bash
-./vx build --no-render-thread     # Godot's default (thread_model=1); ./vx build --render-thread undoes it
+./vx run --render-thread safe      # one launch
+./vx run --render-thread separate  # one launch, shutdown risk on Linux
+./vx build --no-render-thread      # persist safe mode locally
+./vx build --render-thread         # persist separate mode locally
 ```
 
-- **It is sticky.** The flag writes an `override.cfg` — a Godot mechanism, merged over `project.godot` at
-  startup — and it stays until you pass `--render-thread`. `./vx doctor` reports the state and `./vx run`
-  says so on every launch, because it changes frame times and is otherwise invisible from inside the game.
-- **It is written in two places**, because Godot resolves `override.cfg` relative to whatever is running:
-  the repo root (for `./vx run debug`, which runs the project directory) and `dist/<preset>/` next to each
-  exported binary (for `./vx run`). `./vx export` re-applies it, so a fresh export doesn't silently come
-  back with the render thread on.
-- **It cannot leak into a release.** `--export-release` puts the engine in editor mode, and editor mode
-  passes `p_ignore_override = true` — so the exporter serialises project settings that never saw the file.
-  A clone with the override on still produces a stock export. (Verified against the pinned 4.6.3 source:
-  `project_settings.cpp:749-750`, `main.cpp:1637-1640` and `main.cpp:2056`.)
-- `override.cfg` is gitignored, so the workaround can't ride along in an unrelated commit.
-
-**A player** hitting the same bug doesn't need vx: drop a file called `override.cfg` next to the game
-executable containing `[rendering]` and `driver/threads/thread_model=1`, on their own two lines.
+- The bare flags also work on `vx run`. Giving an explicit mode on `vx run` leaves the saved choice intact.
+- Persistent selections apply to the project and existing exports. The local `override.cfg` files stay
+  outside the embedded project settings. The exporter ignores them, and `vx export` syncs the local choice
+  beside the new executable. Existing personal override files are protected.
+- With a standalone client, put `--render-thread safe` or `--render-thread separate` before the
+  engine argument separator `--`. To keep the choice, set `driver/threads/thread_model.linux` on
+  Linux or `driver/threads/thread_model` elsewhere under `[rendering]` in `override.cfg` beside
+  the executable. Use `1` for safe mode or `2` for separate mode. The Linux feature key takes
+  precedence over the generic setting.
 
 ---
 

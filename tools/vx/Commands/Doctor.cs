@@ -335,12 +335,12 @@ internal static class Doctor
         // and is invisible from inside the game, so the state this tree is in has to be sayable out loud —
         // otherwise it becomes the thing that quietly explains a frame-time result nobody can reproduce.
         List<RenderThread.Site> sites = RenderThread.Sites();
-        RenderThread.Site[] off = sites.Where(s => s.Overridden).ToArray();
-        yield return off.Length == 0
-            ? new Check("render thread", Status.Ok, "separate (project.godot thread_model=2)")
+        var changed = sites.Where(s => s.NonDefault).ToList();
+        yield return changed.Count == 0
+            ? new Check("render thread", Status.Ok, RenderThread.Description(sites[0]))
             : new Check("render thread", Status.Warn,
-                $"DISABLED for {off.Length} of {sites.Count} target(s): {string.Join(", ", off.Select(s => s.Label))}",
-                Fix: "frame times are not comparable to a default build — './vx build --render-thread' restores it");
+                string.Join(", ", changed.Select(s => $"{s.Label}: {RenderThread.Description(s)}")),
+                Fix: "Compare runs in the same mode. Use './vx build --no-render-thread' for safe rendering.");
     }
 
     // ---------------------------------------------------------------------------------------------------

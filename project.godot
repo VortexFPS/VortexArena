@@ -87,21 +87,15 @@ common/physics_jitter_fix=0.0
 ; Watch: godot#112452 (CommandQueueMT contention with background resource loading) is directly relevant to
 ; BackgroundAssetStreamer/IdleWarmer - if streaming stalls appear, that is the suspect.
 ;
-; TO BACK IT OUT ON ONE MACHINE, DO NOT EDIT THIS LINE: `./vx build --no-render-thread` writes an
-; override.cfg (gitignored, and ignored by --export-release, so it cannot ride along in a commit or leak
-; into a release), `--render-thread` removes it, and `./vx doctor` reports which state a tree is in.
-; docs/RUNNING.md -> "--no-render-thread". Editing the value here changes it for EVERYONE.
-;
-; KNOWN, BENIGN, NOT OURS - every exit under this setting ends with:
-;     ERROR: This function (finalize) can only be called from the render thread.  (rendering_device.cpp)
-;     WARNING: ObjectDB instances leaked at exit  (2 raw `Object`s; --verbose names no class)
-; A/B-verified 2026-08-03 on identical 20s stormkeep runs: thread_model=1 exits with 0 of each, =2 with 1 of
-; each. It is upstream's C#-plus-separate-thread teardown order (godot#104263: GodotObject.Dispose() finalizes
-; RD resources off the render thread; godot#96931 is the deadlock sibling), and this codebase constructs no
-; raw GodotObject at all - grep says so. It fires AFTER the profiler summary and the VRAM census, after the
-; session log is flushed and the config is saved, and the process still exits 0. Do NOT spend an afternoon on
-; it; if it ever becomes a nonzero exit or eats the config save, THAT is the regression worth chasing.
+; Local selection persists in override.cfg via ./vx build --no-render-thread or --render-thread.
+; The engine accepts --render-thread safe or --render-thread separate for one launch.
 driver/threads/thread_model=2
+; Temporary Linux fallback for the pinned 4.6.3 editor and template. The separate renderer can
+; crash at exit even in an empty scene. After joining the worker, RenderingServerDefault::finish()
+; leaves the RenderingDevice owned by that dead thread (godotengine/godot#126350). Restore the
+; default here and in tools/vx/Commands/RenderThread.cs after verifying both updated binaries.
+; Affects only rendering, independently of the listen server's simulation thread.
+driver/threads/thread_model.linux=1
 ; (perf 2026-08-03) DEPTH PREPASS OFF. It re-records the ENTIRE opaque render list a second time
 ; (render_forward_clustered.cpp runs _render_list_with_draw_list over RENDER_LIST_OPAQUE for PASS_MODE_DEPTH,
 ; then again for colour), i.e. it doubles opaque draw SUBMISSION - CPU work - to save overdraw, which is GPU

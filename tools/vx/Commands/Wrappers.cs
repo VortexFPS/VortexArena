@@ -98,24 +98,20 @@ internal static class Wrappers
         // gigabyte (the maps), and starting either without being asked would be worse than the error it
         // replaced.
         bool assumeYes = args.Contains("--yes") || args.Contains("-y");
+        // Bare flags set a persistent local preference. Preserve Godot's native two-token
+        // override for a single run, even when a persistent preference says otherwise.
+        bool oneShot = RenderThread.LaunchMode(args) is not null;
         string[] gameArgs = args
             .Where(a => a is not ("debug" or "--debug" or "--release" or "--no-build-check" or "-n"
-                                  or "--yes" or "-y"
-                                  or "--no-render-thread" or "--render-thread"))
+                                  or "--yes" or "-y" or "--no-render-thread")
+                        && (a != "--render-thread" || oneShot))
             .ToArray();
 
         // Accepted here as well as on `build` because this is where someone chasing a crash actually is.
-        if (RenderThreadFlag(args) is { } separate)
+        if (!oneShot && RenderThreadFlag(args) is { } separate)
         {
             int rc = RenderThread.Apply(separate);
             if (rc != 0) return rc;
-        }
-        else if (RenderThread.DisabledAtRoot())
-        {
-            // Unprompted, every launch, for the same reason both run paths announce which build they picked:
-            // this changes frame times, it persists across sessions, and it is invisible in the game.
-            Console.WriteLine("→ separate render thread OFF (override.cfg) — frame times are not comparable "
-                            + "to a default build");
         }
 
         return debug ? RunProject(gameArgs, skipCheck, assumeYes) : RunRelease(gameArgs, skipCheck, assumeYes);
@@ -329,6 +325,7 @@ internal static class Wrappers
         Console.WriteLine("→ project, Debug C# (editor engine; OS.IsDebugBuild() is true — profiler and "
                         + "showfps default ON, frame times are not release-representative)");
         var argv = new List<string> { "--path", Env.RepoRoot };
+        RenderThread.Announce(Env.RepoRoot, gameArgs);
         argv.AddRange(gameArgs);
         return Env.Exec(godot, argv);
     }
@@ -405,6 +402,7 @@ internal static class Wrappers
         argv.AddRange(gameArgs);
 
         Console.WriteLine($"→ {outRel}, release export (what a player runs)");
+        RenderThread.Announce(Path.GetDirectoryName(launch)!, gameArgs);
         // Launched from the install dir, exactly as a player would. That no longer decides where content is
         // found — --data does — but it still governs where relative paths in game args land.
         var started = System.Diagnostics.Stopwatch.StartNew();

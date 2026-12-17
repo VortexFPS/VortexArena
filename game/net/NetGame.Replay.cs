@@ -178,6 +178,18 @@ public sealed partial class NetGame : Node3D
             _g._notifications?.ClearTransients();
             if (_g._damageText is { } dt && GodotObject.IsInstanceValid(dt))
                 dt.Clear();
+            // The other HUD feeds with a per-instant lifetime: chat lines (con_chattime), the pickup slot, the
+            // crosshair hit/pickup pulses and the damage red-flash. Chat is cleared but not rebuilt: it travels on
+            // the print stream, which the rebuild window (ReliableBundle notifications only) does not collect.
+            if (_g._fullHud is { } hud && GodotObject.IsInstanceValid(hud))
+            {
+                hud.GetPanel<ChatPanel>()?.ClearAll();
+                hud.GetPanel<PickupPanel>()?.Clear();
+                hud.Crosshair?.ClearTransients();
+            }
+            if (_g._viewEffects is { } fx && GodotObject.IsInstanceValid(fx))
+                fx.ClearDamageFlash();
+            _g._prevHealth = -1; // a seek's health change is not a pain edge (it would re-flash the screen)
         }
 
         public void CameraCut()

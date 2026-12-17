@@ -134,6 +134,16 @@ public partial class CrosshairPanel : HudPanel
     /// </summary>
     public float HitFlash { get; set; }
 
+    /// <summary>[T76] Drop the hit-indication and pickup pulses (a replay seek/rewind): they belong to the instant the
+    /// playhead left, and decaying on after the jump would flash a hit that, at the new instant, never happened.</summary>
+    public void ClearTransients()
+    {
+        HitFlash = 0f;
+        _hitIndSize = 0f;
+        _pickupSize = 0f;
+        QueueRedraw();
+    }
+
     /// <summary>Color blended in while <see cref="HitFlash"/> is active (QC hit indication red).</summary>
     public Color HitColor { get; set; } = new(1f, 0.2f, 0.2f, 1f);
 

@@ -809,8 +809,12 @@ public class ReplayTimelineTests
         s.Add(0, "start");
         Assert.Empty(Run(s, 0, 0));                     // paused at 0
         Assert.Equal(new[] { "start" }, Run(s, 0, 0.016));
-        Assert.Empty(Run(s, 0.016, 0, jumped: true));   // seek back to exactly 0 re-arms it
-        Assert.Single(Run(s, 0, 0.02));
+        // Seek back to exactly 0 (HOME): the host sees the jump one frame of play later, with the playhead already
+        // at 0.016 — the schedule re-arms from the target and fires it on that frame.
+        var fire = new List<string>();
+        s.UpdateAfterJump(rearmFrom: 0, resumeFrom: 0, now: 0.016, fire);
+        Assert.Equal(new[] { "start" }, fire);
+        Assert.Empty(Run(s, 0.016, 0.032));
     }
 
     [Fact]

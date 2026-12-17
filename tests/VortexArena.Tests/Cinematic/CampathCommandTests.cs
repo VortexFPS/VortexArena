@@ -45,6 +45,19 @@ public class CampathCommandTests : IDisposable
     }
 
     [Fact]
+    public void Shot_Add_Action_Takes_A_Subject() // [T75 x T79]
+    {
+        At(2, 0);
+        Assert.Contains("action <who>", Run("campath_shot add action from 2 to 6"));
+        Assert.Null(_session.Script?.Shots.Find(sh => sh.Source == ShotSourceNames.Action));
+        Run("campath_shot add action Pika from 2 to 6");
+        CinematicShot shot = Assert.Single(Script.Shots, sh => sh.Source == ShotSourceNames.Action);
+        Assert.Equal(1, shot.SubjectId);
+        Assert.Equal(2.0, shot.Start);
+        Assert.Equal(6.0, shot.End);
+    }
+
+    [Fact]
     public void Every_Command_Is_Known_And_Others_Are_Not_Ours()
     {
         Assert.Equal(14, CampathCommands.All.Count);

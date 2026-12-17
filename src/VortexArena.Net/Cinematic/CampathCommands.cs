@@ -271,7 +271,7 @@ public static class CampathCommands
         ("campath_list", "campath_list — list the camera-path scripts in demos/scripts/"),
         ("campath_info", "campath_info [shot] — the script's shots, or one shot's keyframes"),
         ("campath_key", "campath_key add [t x y z pitch yaw [roll] [fov]] | insert <key> | delete <key> | move <key> <time> | set <key> [here|pos x y z|ang p y [r]|fov f|ease e|lookat who|none|time t]… — edit keyframes (key = n in the current shot, or shot.n)"),
-        ("campath_shot", "campath_shot add <cinematic|static|follow <who> [chase|firstperson]|director [name] [who]> [from t] [to t] | delete <n> | cut [n] | blend <seconds> [n] | toggle [n] | range <n> <from> <to> | set <n> <subject|view|fov|distance|height|smoothing|director> <value> | select <n|auto> — edit shots"),
+        ("campath_shot", "campath_shot add <cinematic|static|follow <who> [chase|firstperson]|action <who>|director [name] [who]> [from t] [to t] | delete <n> | cut [n] | blend <seconds> [n] | toggle [n] | range <n> <from> <to> | set <n> <subject|view|fov|distance|height|smoothing|director> <value> | select <n|auto> — edit shots"),
         ("campath_play", "campath_play [start|<time>] — preview the script (from its start, or a time); campath_stop ends the preview"),
         ("campath_stop", "campath_stop — stop previewing: back to the camera chosen before campath_play"),
         ("campath_record", "campath_record [hz] | stop [posTolerance] [angleTolerance] | cancel — record the camera while you fly, then bake it into keyframes"),
@@ -1261,7 +1261,7 @@ public static class CampathCommands
     {
         if (a.Count < 3)
         {
-            print("usage: campath_shot add <cinematic|static|follow <who> [chase|firstperson]|director [name] [who]> [from t] [to t]");
+            print("usage: campath_shot add <cinematic|static|follow <who> [chase|firstperson]|action <who>|director [name] [who]> [from t] [to t]");
             return;
         }
         string source = a[2].ToLowerInvariant();
@@ -1272,6 +1272,22 @@ public static class CampathCommands
             case ShotSourceNames.Cinematic:
             case ShotSourceNames.Static:
                 break;
+            case ShotSourceNames.Action:
+            {
+                // [T79] The action camera on one player: campath_shot add action <who> [from t] [to t].
+                if (i >= a.Count || IsTimeKeyword(a[i]))
+                {
+                    print("campath_shot: action <who>");
+                    return;
+                }
+                if (!host.TryResolveSubject(a[i++], out int id, out string? error))
+                {
+                    print($"campath_shot: {error}");
+                    return;
+                }
+                shot.SubjectId = id;
+                break;
+            }
             case ShotSourceNames.Follow:
             {
                 if (i >= a.Count || IsTimeKeyword(a[i]))

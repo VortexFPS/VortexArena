@@ -80,6 +80,7 @@ public sealed class ScriptedDirector : ICameraDirector
             MapId = Environment.MapId,
             TickSeconds = Environment.TickSeconds,
             EyeHeight = Environment.EyeHeight,
+            ActionCamSettings = Environment.ActionCamSettings,
             Directors = name => core.TryGet(name, out ICameraDirector d) && d.IsTimePure && !ReferenceEquals(d, this) ? d : null,
         };
     }

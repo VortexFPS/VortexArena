@@ -4,8 +4,9 @@
 // implementations registered by name in a ShotSourceRegistry, not cases of an enum. A script names its source as a
 // string, the evaluator looks it up, and a source the build does not know is reported on load and skipped at
 // playback (the nearest shot that can be shown stands in). That is the seam the action camera (T79) plugs into:
-// it either registers its own source (ShotSourceRegistry.Default.Register(new ActionShotSource())) or, being a
-// time-pure ICameraDirector, is reached by name through the built-in Director source (`"director": "action"`).
+// it is a built-in source of its own (ActionShotSource, "action", over T79's time-pure variant), and a Director
+// shot naming "action" (the default) reaches the same source when the host's registered "action" director is the
+// interactive one (ActionShotSource.cs).
 //
 // Every source must be PURE in (shot, t, sampler, environment): the script's EvaluateAt promises that, and a video
 // capture relies on it. A source may sample the entity sampler at other times than t (the chase smoothing does,
@@ -25,6 +26,9 @@ public static class ShotSourceNames
     public const string Follow = "follow";
     public const string Static = "static";
     public const string Director = "director";
+
+    /// <summary>[T79] The action camera, time-pure (<see cref="ActionShotSource"/>).</summary>
+    public const string Action = "action";
 
     /// <summary>The director a Director shot with no <c>"director"</c> name hands its time to: the action camera (T79).</summary>
     public const string DefaultDirector = "action";
@@ -100,6 +104,7 @@ public sealed class ShotSourceRegistry
         r.Register(new FollowShotSource());
         r.Register(new StaticShotSource());
         r.Register(new DirectorShotSource());
+        r.Register(new ActionShotSource()); // [T79] the action camera (ActionShotSource.cs)
         return r;
     }
 
@@ -351,7 +356,13 @@ public sealed class DirectorShotSource : IShotSource
     {
         string name = shot.Director.Length > 0 ? shot.Director : ShotSourceNames.DefaultDirector;
         if (ctx.Environment.Directors?.Invoke(name) is not { IsTimePure: true } director)
+        {
+            // [T79] The host's director of that name is interactive (the registered "action" is) or absent: a source
+            // that IS a time-pure director under that name answers instead (ActionShotSource), with the shot's subject.
+            if (ctx.Environment.Sources.TryGet(name, out IShotSource source) && source is IDirectorShotSource)
+                return source.Evaluate(shot, ctx);
             return null;
+        }
         int follow = shot.SubjectId > 0 ? ctx.Environment.MapId(shot.SubjectId) : 0;
         var cc = new CameraContext(ctx.Time, 0f, ctx.Sampler, ctx.Environment.World ?? NullWorldQuery.Instance, follow);
         if (director.Evaluate(cc) is not { } pose)

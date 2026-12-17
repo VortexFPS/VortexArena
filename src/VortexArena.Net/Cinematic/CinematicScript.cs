@@ -189,10 +189,21 @@ public sealed class CinematicEnvironment
     /// <summary>Xonotic PL_VIEW_OFS z: the eye above a player's origin (FollowDirector.EyeHeight).</summary>
     public float EyeHeight { get; init; } = 35f;
 
+    /// <summary>[T79] The action camera's tunables for "action" shots (the game wires the <c>cl_actioncam_*</c> cvars,
+    /// as for the interactive director, so preview and capture agree). Null = <see cref="Camera.ActionCamSettings.Default"/>.</summary>
+    public Func<ActionCamSettings>? ActionCamSettings { get; init; }
+
     public CinematicEnvironment With(IWorldQuery? world) => new()
     {
         Sources = Sources, World = world, MapId = MapId, Directors = Directors, TickSeconds = TickSeconds,
-        EyeHeight = EyeHeight,
+        EyeHeight = EyeHeight, ActionCamSettings = ActionCamSettings,
+    };
+
+    /// <summary>[T79] This environment with <paramref name="settings"/> as the action camera's tunables.</summary>
+    public CinematicEnvironment WithActionCamSettings(Func<ActionCamSettings>? settings) => new()
+    {
+        Sources = Sources, World = World, MapId = MapId, Directors = Directors, TickSeconds = TickSeconds,
+        EyeHeight = EyeHeight, ActionCamSettings = settings,
     };
 }
 

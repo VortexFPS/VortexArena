@@ -269,7 +269,8 @@ over demo time, each with its own camera:
 | `cinematic` | Keyframes: position on a time-aware Catmull-Rom spline, orientation slerped, per-key ease (`linear`, `in` = slow start, `out` = slow end, `inout`). A key may **look at** a player (it aims at their eye, wherever they are). A key without a fov keeps the last one set. |
 | `static` | One fixed pose (look-at honoured). |
 | `follow` | A player: `firstperson` (their eye and their recorded view angles on a v3 demo, body yaw on a v2 one) or `chase` (behind and above, smoothed over `chaseSmoothing` seconds, pulled in by walls). |
-| `director` | A time-pure camera director by name (default `action`, the T79 action camera, once it ships). |
+| `action` | The action camera (T79) on one player, time-pure: the same shots and cuts at a given demo time however the script is played or rendered. Needs a native `.xgd` replay (or a `--capture-script` render); over a `.dem` it shows nothing and the shot before is held. Its tunables are the `cl_actioncam_*` cvars. |
+| `director` | A time-pure camera director by name (default `action`: the action camera above, with the shot's player as its subject). |
 
 Each shot **cuts** in, or **blends** in over `blendSeconds` from the previous shot. Where a shot cannot be shown
 (its player is not in the demo at that time, an unknown source), the previous shot is held; gaps between shots and
@@ -289,6 +290,7 @@ campath_key set 2 here | pos x y z | ang p y [r] | fov 90 | ease inout | lookat 
 campath_key move 2 1:05                 // campath_key delete 2
 campath_shot add follow Pika firstperson from 1:10 to 1:18
 campath_shot add static from now to +4  // the camera's current pose, held
+campath_shot add action Pika to +8      // the action camera on Pika, from the playhead
 campath_shot add director action        // from the playhead
 campath_shot blend 0.5 3                // shot 3 crossfades in over 0.5 s; campath_shot cut 3
 campath_shot range 3 1:10 1:20          // campath_shot set 3 view chase | distance 200 | smoothing 0.5

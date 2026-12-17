@@ -172,8 +172,12 @@ public sealed partial class NetGame : Node3D
                 if (!CaptureCameraSeam.TryBindScript(request, out CaptureScriptBinding binding, out error))
                     return false;
                 // [T75] A script's Director shots hand their time to this host's time-pure directors.
+                // [T79] Its "action" shots read the cl_actioncam_* tunables, as the preview in a replay does.
                 if (binding.Director is VortexArena.Net.Cinematic.ScriptedDirector scripted)
+                {
                     scripted.UseDirectorsOf(host.Core);
+                    scripted.Environment = scripted.Environment.WithActionCamSettings(() => _actionCamSettings.Get(ReadActionCamCvar));
+                }
                 host.Core.Register(binding.Director);
                 if (binding.Sampler is not null)
                     host.Sampler = binding.Sampler;

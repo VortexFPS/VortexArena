@@ -143,6 +143,16 @@ input is a sampler for `lookAtNetId` target origins (the same interpolated set t
      "Action camera (T79)". Keep ONE director instance per shot and pass the same sampler and world instances on
      every evaluation: its memo is keyed by reference, and a fresh wrapper each frame re-simulates up to 60 s of
      decisions per frame.
+     *(Integrated 2026-12-17, feature-demo-merge.)* Built as `ActionShotSource` (`src/VortexArena.Net/Cinematic/
+     ActionShotSource.cs`), a built-in source named `action` (`campath_shot add action <who>`). It keeps one
+     time-pure director per (sampler, world, subject) — the sampler held weakly — so the memo survives across
+     frames and two action shots in a blend do not evict each other. ScriptedDirector hands it its DemoSampler (one
+     per replay / capture binding) and the host's World property (set once), every frame. A `director` shot naming
+     `action` falls back to this source when the host's registered `action` is the interactive director (it always
+     is). Over a "now"-only sampler (`.dem` playback, live) it has no opinion and the previous shot is held.
+     Tunables: `CinematicEnvironment.ActionCamSettings`, wired to the `cl_actioncam_*` cvars by the native preview
+     and the capture binding. Tests: `ActionShotSourceTests` (equality with the time-pure director, memo identity,
+     any evaluation order, a `--capture-script` binding rendered forward, again and backward).
    - **Cinematic:** find the bracketing pose keyframes `k_i ≤ t < k_{i+1}`; segment parameter
      `u = (t − k_i.time) / (k_{i+1}.time − k_i.time)`; apply `ease` to `u`.
      - **Position:** Catmull-Rom spline through `{k_{i-1}, k_i, k_{i+1}, k_{i+2}}` (endpoints duplicated, or
@@ -314,8 +324,8 @@ is the demo-time sampler. Game side: `game/net/NetGame.Campath.cs` (native repla
 
 **Amendments to §3 (data model).**
 - Shot sources are a **name-keyed registry** (`ShotSourceRegistry`), not a closed enum: `cinematic`, `static`
-  (FreeStatic), `follow`, `director`. A feature adds one with `Register` (the T79 action camera plugs in as a
-  `director` shot by name, `"director": "action"`, or as its own source). An unknown source loads with a warning
+  (FreeStatic), `follow`, `director`, and `action` (T79, `ActionShotSource`). A feature adds one with `Register`
+  (the T79 action camera is both its own `action` source and reachable from a `director` shot, `"director": "action"`). An unknown source loads with a warning
   and is skipped at evaluation (the previous shot is held), so a script made with a plug-in still opens without it.
 - The demo binding is `{file, kind ("xgd"|"dem"), buildParity, durationSeconds, durationTicks}`. Every mismatch is a
   **warning**, not a rejection (§8 said "reported honestly"; refusing a renamed demo helps nobody).

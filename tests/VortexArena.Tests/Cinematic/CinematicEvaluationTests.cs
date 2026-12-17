@@ -311,7 +311,8 @@ public class CinematicEvaluationTests
     public void Shot_Sources_Are_A_Registry_That_A_Feature_Can_Plug_Into()
     {
         ShotSourceRegistry reg = ShotSourceRegistry.CreateBuiltIn();
-        Assert.Equal(new[] { "cinematic", "director", "follow", "static" }, reg.Names);
+        // [T79] "action" is ActionShotSource, the action camera as a shot source.
+        Assert.Equal(new[] { "action", "cinematic", "director", "follow", "static" }, reg.Names);
         reg.Register(new OrbitSource());
         var s = new CinematicScript();
         s.Shots.Add(new CinematicShot { Start = 0, End = 4, Source = "orbit" });

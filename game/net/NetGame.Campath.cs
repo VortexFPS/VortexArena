@@ -41,7 +41,12 @@ public sealed partial class NetGame : Node3D
         {
             DemoTimeOf = t => playback.DemoSecondsAtReplayTime((float)t),
             DemoSampler = new LazySampler(_campathSampler),
-            Environment = new CinematicEnvironment { MapId = DemoPlayback.RemapId, TickSeconds = playback.TickSeconds },
+            // [T79] "action" shots read the same cl_actioncam_* tunables as the interactive action camera.
+            Environment = new CinematicEnvironment
+            {
+                MapId = DemoPlayback.RemapId, TickSeconds = playback.TickSeconds,
+                ActionCamSettings = () => _actionCamSettings.Get(ReadActionCamCvar),
+            },
         };
         director.UseDirectorsOf(host.Core);
         host.Core.Register(director);

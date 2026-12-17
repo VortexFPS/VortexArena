@@ -832,7 +832,7 @@ public sealed partial class ClientNet : IDisposable
             case NetControl.ReplayDiscontinuity:
                 if (Accepted
                     && VortexArena.Net.Replay.ReplayDiscontinuityPolicy.ViewerAcceptsMarkers(HostsReplay?.Invoke() == true,
-                        serverAnnouncedReplay: false) // T80: the relay's handshake flag goes here
+                        serverAnnouncedReplay: ServerAnnouncedReplay) // [T80] a relay's (or remote replay's) accept flag
                     && VortexArena.Net.Replay.ReplayDiscontinuityWire.Decode(data) is { } marker)
                     ReplayDiscontinuityReceived?.Invoke(marker);
                 break;
@@ -1410,6 +1410,7 @@ public sealed partial class ClientNet : IDisposable
         ServerWarpzonePredictionKey = r.Remaining > 0 ? r.ReadString() : "";
         if (r.BadRead)
             ServerWarpzonePredictionKey = "";
+        ReadAcceptReplayTail(ref r); // [T80] the replay flag (ClientNet.Access.cs)
         _reconciler.TickRate = ServerTickRate;
         Accepted = true;
         // ReplicateVars_Start (lib/replicate.qh:50-57): push ALL replicated cvars once at session init, then the

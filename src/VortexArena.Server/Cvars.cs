@@ -490,11 +490,25 @@ public static class Cvars
         // A redirect, not a proxy: the match server refuses the spectator with this address and the client
         // reconnects there by itself (ClientNet.RedirectAddress, RedirectTrail's loop guard).
         new("sv_relay_address", "", "host:port of this match's relay; spectators (and anyone arriving to a full match) are sent there, and nobody may spectate here ('' = no relay)"),
-        // ---- [T80] relay uplink settings (protocol groundwork: VortexArena.Net.Relay; streaming is F2) ----
+        // ---- [T80] relay uplink settings (VortexArena.Net.Relay) ----
         new("sv_relay_key", "", CvarFlags.Private, "shared secret this server proves to its relay (at least 16 characters; same value on the relay)"),
         new("sv_relay_delay", "0", "seconds the relay holds the match back from its viewers (0 = live; never below sv_relay_delay_min)"),
         new("sv_relay_delay_min", "0", "the smallest relay delay this match allows, whatever sv_relay_delay says"),
         new("sv_relay_chat", "0", "1 = chat from relay spectators reaches the players; 0 = it stays on the relay"),
+        // ---- [T80 F2] the streaming relay (planning/specs/demo-replay-and-spectator.md §18.3-18.7) ----
+        // The uplink address is the relay's UPLINK port, not the viewers' port sv_relay_address names: the two
+        // differ (a relay listens for its match server and for its viewers on separate sockets).
+        new("sv_relay_uplink", "", "host:port of the relay's uplink port this server pushes its match to ('' = no uplink; needs sv_relay_key)"),
+        new("sv_relay_chat_rate", "1", "relay spectator lines per second the match server lets through to its players, all spectators together"),
+        new("sv_relay_chat_burst", "5", "relay spectator lines the match server lets through at once before sv_relay_chat_rate applies"),
+        // Relay side (a process started with --relay). sv_relay_key is the same secret as on the match server.
+        new("sv_relay_listen_port", "26010", "UDP port a relay (--relay) listens on for its match server's uplink (--relay-listen overrides)"),
+        new("sv_relay_upstream", "", "on a relay: the only address allowed to push a match ('' = any server that proves sv_relay_key; --relay <addr> sets it)"),
+        new("sv_relay_dvr_seconds", "600", "on a relay: how far back a viewer can rewind behind the live picture, in seconds"),
+        new("sv_relay_dvr_viewers", "16", "on a relay: how many viewers may be off the live picture (paused or rewound) at once"),
+        new("sv_relay_buffer_mb", "256", "on a relay: memory cap for the buffered stream in MiB (the delay is always kept; the rewind window shrinks first)"),
+        new("sv_relay_catchup", "1", "on a relay: playback rate (1 to 1.25) used to catch up after the delay is shortened; 1 = drift correction only"),
+        new("sv_relay_record", "1", "on a relay: 1 = record every received match to demos/relay_*.xgd (the undelayed stream)"),
         // Client side: the password a client answers a passworded server with (`password` in DP/QW), and
         // whether it connects only to watch (JoinIntent.Spectate). Not saved, like DP's password.
         new("password", "", CvarFlags.Private, "password sent to a server that asks for one (sv_password)"),

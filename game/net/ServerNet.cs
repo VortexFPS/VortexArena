@@ -1350,6 +1350,7 @@ public sealed partial class ServerNet : IDisposable
         if (prettyMutators.Length > 0)
             info["modifications"] = prettyMutators;
 
+        AddRelayServerInfo(info); // [T80] vx_relay (and a relay host's own keys) for the server browser
         info["qcstatus"] = BuildQcStatus();
         return info;
     }
@@ -1461,6 +1462,7 @@ public sealed partial class ServerNet : IDisposable
     private void OnPeerDisconnectedCore(int peerId)
     {
         _mods?.PeerDisconnected(peerId);
+        RelayPeerLeft(peerId); // [T80] release a relay viewer's DVR playback
         if (_peers.Remove(peerId, out PeerState? st) && st.Player is not null)
         {
             _byPlayer.Remove(st.Player);
@@ -2599,8 +2601,7 @@ public sealed partial class ServerNet : IDisposable
         WelcomeBriefing.Write(_scratchWriter, _world.BuildJoinWelcomeDetails());
         string warpzoneKey = _world.GameType is EditorMode ? ""
             : VortexArena.Engine.Collision.BspWarpzoneViews.PredictionKey(_world.MapBsp, _world.Warpzones);
-        if (warpzoneKey.Length > 0)
-            _scratchWriter.WriteString(warpzoneKey);
+        WriteAcceptReplayTail(_scratchWriter, warpzoneKey); // the optional warpzone key, then [T80] the replay flag
         SendPacket(peerId, _scratchWriter.WrittenSpan, reliable: true);
         if (_mapTransitionAnnounced)
             SendPacket(peerId, stackalloc byte[] { (byte)NetControl.MapTransition }, reliable: true);
@@ -3086,6 +3087,7 @@ public sealed partial class ServerNet : IDisposable
                 continue;
 
             Player owner = st.Player;
+            RelayBeginPeer(st); // [T80] a relay viewer off the live edge gets its own DVR's score blocks (ServerNet.Relay.cs)
             if (st.JoinNoticeAt is float noticeAt && now >= noticeAt)
             {
                 st.JoinNoticeAt = null;
@@ -3200,8 +3202,8 @@ public sealed partial class ServerNet : IDisposable
             // delta-compressed entity section (everyone but the recipient's own entity). DP-faithful per-client
             // PVS cull (sv_cullentities_pvs): out-of-PVS entities are dropped from THIS client's set and the
             // delta encoder removes them against its baseline (re-spawning them when they return into view).
-            IReadOnlyDictionary<int, NetEntityState> sendSet =
-                RelevantEntitiesFor(st, owner, st.NetId, cullEntitiesPvs, radarShowEnemies, teamplay);
+            IReadOnlyDictionary<int, NetEntityState> sendSet = RelayPeerEntities(st, now) // [T80] relay DVR / go-live snap
+                ?? RelevantEntitiesFor(st, owner, st.NetId, cullEntitiesPvs, radarShowEnemies, teamplay);
             // v14: the recipient's OWN entity is included (it used to be excluded via excludeEntNum). The client
             // never interpolates it — ClientNet.HandleSnapshot diverts it into LocalState, the decoded own-entity
             // slice every "watched == self" consumer reads (viewmodel anim frame/colors, vortex glow, powerup
@@ -3222,6 +3224,7 @@ public sealed partial class ServerNet : IDisposable
                 reliable: sendScoreInfo || sendScores || snapshot.Length > NetProtocol.MaxUnreliablePayload);
             SendAttachedDamage(st, sendSet, now);
         }
+        RelayEndPeers(); // [T80] restore the shared score blocks
         _attachedDamageHits.Clear();
     }
 
@@ -4644,7 +4647,7 @@ public sealed partial class ServerNet : IDisposable
     /// </summary>
     private void FlushReplayEvents()
     {
-        if (ReplaySource is null)
+        if (ReplaySource is null || FlushRoutedReplayEvents()) // [T80] a relay routes each viewer's own events
             return;
         ReplaySource.DrainEvents(_replayEvents);
         for (int i = 0; i < _replayEvents.Count; i++)

@@ -168,6 +168,20 @@ public partial class Main : Node
                 shell.BootPassword = args[pw + 1];
             if (Array.IndexOf(args, "--spectate") >= 0)
                 shell.BootSpectate = true;
+            // [T80 F2] `--relay [upstream]` runs a RELAY: a client-less process that receives a match server's pushed
+            //   feed on its uplink port (`--relay-listen <port>`, default sv_relay_listen_port = 26010) and hosts
+            //   viewers on --port with the match's delay and per-viewer rewind. The optional address is the only
+            //   match server allowed to push (docs/DEDICATED-SERVER.md, "Relays").
+            int rl = Array.IndexOf(args, "--relay");
+            if (rl >= 0)
+            {
+                shell.BootRelay = true;
+                if (rl + 1 < args.Length && !args[rl + 1].StartsWith("--"))
+                    shell.BootRelayUpstream = args[rl + 1];
+            }
+            int rlp = Array.IndexOf(args, "--relay-listen");
+            if (rlp >= 0 && rlp + 1 < args.Length && int.TryParse(args[rlp + 1], out int relayPort) && relayPort is > 0 and <= 65535)
+                shell.BootRelayListenPort = relayPort;
             // Legacy compatibility mode (planning/specs/legacy-compat.md): `--legacy-connect <addr>` joins a
             //   stock Xonotic (DarkPlaces) server, host[:port], default port 26000; `--legacy-data <dir>` names
             //   the Xonotic "data" folder that supplies its game data for this run, in place of the

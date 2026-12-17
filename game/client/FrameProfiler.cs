@@ -154,7 +154,13 @@ public partial class FrameProfiler : CanvasLayer
           // [T77] The camera-director host (CameraDirectorHost): evaluates the active camera director (replay
           // free fly / follow, and the live-spectate seam) and writes its pose onto the camera. Its own node,
           // so its own line; idle (an early-out) outside a replay unless cl_camera_director is set.
-          "camhost" };
+          "camhost",
+          // [T80 F2] The relay process's uplink listener (RelayService): polls the match server's link, files the
+          // received frames into the relay's buffer and recording, acks. Its own node for the whole run of a relay
+          // and absent everywhere else. (The match server's side, "relay.uplink", and the relay host's viewer drive,
+          // "relay.drive", are NESTED in ng.process / replay.drive and deliberately not listed: they would count
+          // twice.)
+          "relay" };
           // NOTE (2026-07-31): there is deliberately no "menu.warm" entry. MenuAssetWarmer briefly had one while
           // it still drained work on the main thread; it now owns none (everything runs on the streamer lane, so
           // its whole main-thread cost is the drain already counted as stream.build) and has no _Process at all.

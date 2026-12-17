@@ -335,4 +335,19 @@ public class ClientCommandSecurityTests
         Assert.Equal(1f, Cvars.FloatOr("sv_clientcommand_antispam_time", -999f));
         Assert.Equal(8f, Cvars.FloatOr("sv_clientcommand_antispam_count", -999f));
     }
+
+    /// <summary>[T80 F2] A relay viewer's time controls are client commands (its timeline lives on the relay host),
+    /// but a demo_at trigger runs a console command with the host's privilege, so it never is.</summary>
+    [Theory]
+    [InlineData("demo_seek", true)]
+    [InlineData("demo_pause", true)]
+    [InlineData("demo_live", true)]
+    [InlineData("demo_bookmark_next", true)]
+    [InlineData("demo_at", false)]
+    [InlineData("demo_at_clear", false)]
+    [InlineData("record", false)]
+    [InlineData("playdemo", false)]
+    [InlineData("relay_status", false)]
+    public void Relay_Viewer_Time_Controls_Are_Client_Callable_And_Triggers_Are_Not(string verb, bool callable)
+        => Assert.Equal(callable, ClientCommandRegistry.IsClientCallable(verb));
 }

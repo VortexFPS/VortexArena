@@ -88,6 +88,23 @@ public sealed class ServerEntry
     /// <summary>The build-parity hash the server reported, or 0 when it isn't a VortexArena server.</summary>
     public uint BuildParity;
 
+    // --- [T80 F2] Relays (planning/specs/demo-replay-and-spectator.md §18). Carried as getinfo keys rather than a
+    //     master-announce field: the modern master lane's wire (Conductor.Protocol) is vendored and must stay
+    //     byte-identical upstream, so a new announce field is an owner decision; the infostring is ours.
+
+    /// <summary>A match server's relay (<c>vx_relay</c>, its <c>sv_relay_address</c>): where its spectators watch.
+    /// Empty = none.</summary>
+    public string RelayAddress = "";
+
+    /// <summary>A relay's match (<c>vx_relay_of</c>, the match server's name). Empty = this row is not a relay.</summary>
+    public string RelayOf = "";
+
+    /// <summary>A relay's delay behind its match in seconds (<c>vx_relay_delay</c>); -1 = not reported.</summary>
+    public int RelayDelaySeconds = -1;
+
+    /// <summary>This row is a relay: everyone on it watches; nobody plays.</summary>
+    public bool IsRelay => RelayOf.Length > 0;
+
     /// <summary>
     /// A server we have queried and know to be running stock Xonotic (or any other Darkplaces game) — the
     /// case the Join path refuses with an explanation rather than dropping the player into a connection
@@ -529,6 +546,13 @@ public sealed class ServerBrowser : IDisposable
             entry.Bots = bots;
         if (info.TryGetValue("sv_maxclients", out string? m) && int.TryParse(m, out int max))
             entry.MaxPlayers = max;
+        // [T80] relay keys: a relay's name says what it shows and how far behind ("Duel Final (relay) - 30 s delay").
+        entry.RelayAddress = info.TryGetValue("vx_relay", out string? relay) ? relay : "";
+        entry.RelayOf = info.TryGetValue("vx_relay_of", out string? relayOf) ? relayOf : "";
+        entry.RelayDelaySeconds = info.TryGetValue("vx_relay_delay", out string? rd) && int.TryParse(rd, out int delay) && delay >= 0
+            ? delay : -1;
+        if (entry.IsRelay && entry.RelayDelaySeconds > 0 && !entry.Name.EndsWith(" delay", System.StringComparison.Ordinal))
+            entry.Name = $"{entry.Name} - {entry.RelayDelaySeconds} s delay";
 
         // A VortexArena server answers getinfo on a SIDE socket and reports its real game port in the
         // infostring ("port") — re-key the row to the connectable address (and fold any duplicate row).

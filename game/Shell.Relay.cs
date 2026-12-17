@@ -58,4 +58,78 @@ public partial class Shell
             : $"[Shell] {from} redirected to {target} ({connectTo}): {reason}");
         ConnectToServer(connectTo, followingRedirect: true);
     }
+
+    // =====================================================================================
+    //  [T80 F2] The relay process (--relay)
+    // =====================================================================================
+
+    /// <summary>CLI <c>--relay [upstream]</c>: run as a relay. Implies a dedicated, client-less process. The optional
+    /// address is the only match server allowed to push here (else <c>sv_relay_upstream</c>, else any server that
+    /// proves <c>sv_relay_key</c>).</summary>
+    public bool BootRelay { get; set; }
+
+    /// <summary>CLI <c>--relay [upstream]</c>'s address, or null.</summary>
+    public string? BootRelayUpstream { get; set; }
+
+    /// <summary>CLI <c>--relay-listen &lt;port&gt;</c>: the uplink port (else <c>sv_relay_listen_port</c>).</summary>
+    public int? BootRelayListenPort { get; set; }
+
+    private VortexArena.Game.Net.RelayService? _relay;
+
+    /// <summary>
+    /// Start the relay: open the uplink port and wait for the match server. Every new stream (re)boots the viewer
+    /// host (<see cref="StartRelayHost"/>) on the stream's map; between streams nothing is hosted. An unusable port
+    /// exits like a dedicated server whose port is taken (DS-4).
+    /// </summary>
+    private void StartRelay()
+    {
+        int port = BootRelayListenPort
+                   ?? (MenuState.Cvars.Has("sv_relay_listen_port") ? (int)MenuState.Cvars.GetFloat("sv_relay_listen_port") : 0);
+        if (port is <= 0 or > 65535)
+            port = VortexArena.Game.Net.RelayEnetLinkFactory.DefaultUplinkPort;
+        _relay = new VortexArena.Game.Net.RelayService
+        {
+            Name = "Relay",
+            ProcessMode = ProcessModeEnum.Always,
+            Cvars = () => MenuState.Cvars,
+            Upstream = BootRelayUpstream ?? "",
+            ListenPort = port,
+            StreamStarted = StartRelayHost,
+        };
+        AddChild(_relay);
+        if (!_relay.Start())
+        {
+            Log.Severe($"[Shell] the relay cannot listen on UDP {port}; exiting (DS-4 exit 2 = UDP port in use).");
+            GetTree().Quit(HostPortInUseExit);
+        }
+    }
+
+    /// <summary>
+    /// A new stream arrived at the relay: (re)boot the viewer host on its map. The viewers of the previous stream
+    /// are disconnected by the teardown (a map change, as on any server), and reconnect to the new one.
+    /// </summary>
+    private async void StartRelayHost(VortexArena.Game.Net.RelayHostContext host)
+    {
+        Log.Info($"[Shell] relay: hosting stream {host.Stream.Id} on {host.Stream.Header.MapName}");
+        TeardownGame();
+        int hostPort = ResolveHostPort();
+        if (hostPort < 0)
+        {
+            Log.Severe("[Shell] the relay cannot host its viewers without a port; exiting (DS-4 exit 2 = UDP port in use).");
+            GetTree().Quit(HostPortInUseExit);
+            return;
+        }
+        var net = new VortexArena.Game.Net.NetGame
+        {
+            Name = "RelayHost",
+            ProcessMode = ProcessModeEnum.Always,
+        };
+        net.ConfigureRelay(host, MenuState.Vfs, MenuState.Cvars, hostPort);
+        net.OnConnectionFailed = reason => HandleConnectionFailed(net, reason, "relay");
+        WireConsoleToNet(net);
+        _netGame = net;
+        await WaitForFramePainted();
+        if (_netGame != net) return; // superseded by a newer stream while we waited
+        AddChild(net);
+    }
 }

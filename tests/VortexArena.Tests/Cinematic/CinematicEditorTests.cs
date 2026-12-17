@@ -360,3 +360,69 @@ public class CampathEditorKeyLayerTests
         Assert.Equal("campath_key add", editor.Lookup("k"));
     }
 }
+
+/// <summary>[T75 part 2] The Demos menu's script list and its Export line (cinematic-playback-scripts.md §7b).</summary>
+public class DemoScriptCatalogTests : IDisposable
+{
+    private readonly string _dir = Path.Combine(Path.GetTempPath(), "va-campath-cat-" + Guid.NewGuid().ToString("N"));
+
+    public DemoScriptCatalogTests() => Directory.CreateDirectory(_dir);
+
+    public void Dispose()
+    {
+        try { Directory.Delete(_dir, true); } catch (IOException) { }
+    }
+
+    private void Write(string relative, string demoFile, double from = 1, double to = 5)
+    {
+        var s = new CinematicScript { Name = Path.GetFileNameWithoutExtension(relative) };
+        s.Demo.File = demoFile;
+        var shot = new CinematicShot { Start = from, End = to, Source = ShotSourceNames.Static };
+        shot.Keys.Add(new PoseKey { Time = from, Position = new Vector3(1, 2, 3) });
+        s.Shots.Add(shot);
+        string path = Path.Combine(_dir, relative);
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        Assert.Null(CinematicScriptIo.WriteFile(s, path));
+    }
+
+    [Fact]
+    public void Lists_Only_Scripts_Bound_To_The_Demo_Including_Autosaves()
+    {
+        Write("b-take.xgcs", "duel.xgd", 12, 63.5);
+        Write("a-take.xgcs", "DUEL.xgd");
+        Write("other.xgcs", "ctf.xgd");
+        Write("autosave/lost.xgcs", "duel.xgd");
+        File.WriteAllText(Path.Combine(_dir, "broken.xgcs"), "not a script");
+        File.WriteAllText(Path.Combine(_dir, "notes.txt"), "x");
+
+        List<DemoScriptEntry> list = DemoScriptCatalog.ForDemo(_dir, "/somewhere/demos/duel.xgd");
+        Assert.Equal(new[] { "a-take", "b-take", "lost" }, list.Select(e => e.Name));
+        Assert.True(list[2].Autosave);
+        Assert.Equal(1, list[1].Shots);
+        Assert.Equal(12, list[1].Start);
+        Assert.Contains("(autosave)", list[2].Label);
+        Assert.Contains("1 shot", list[1].Label);
+        Assert.Empty(DemoScriptCatalog.ForDemo(Path.Combine(_dir, "missing"), "duel.xgd"));
+        Assert.Empty(DemoScriptCatalog.ForDemo(_dir, ""));
+    }
+
+    [Fact]
+    public void Export_Queues_A_Whole_Script_Capture_Job()
+    {
+        Write("my take.xgcs", "duel.xgd");
+        DemoScriptEntry e = Assert.Single(DemoScriptCatalog.ForDemo(_dir, "duel.xgd"));
+        List<string> args = DemoScriptCatalog.ExportCaptureArgs("/d/duel.xgd", e);
+        Assert.Equal("my_take", args[2][(args[2].IndexOf('-') + 1)..]);
+
+        var queue = new VortexArena.Net.Capture.CaptureQueue();
+        var ctx = new VortexArena.Net.Capture.CaptureConsoleContext("/d/duel.xgd", 0, 0, new VortexArena.Net.Capture.CaptureSettings(), _dir);
+        queue.Execute(args, ctx, out bool run);
+        Assert.False(run);
+        VortexArena.Net.Capture.CaptureJob job = Assert.Single(queue.Jobs);
+        Assert.Equal("/d/duel.xgd", job.Demo);
+        Assert.Null(job.Range);                                    // the runner trims a script job to the script
+        Assert.Equal(VortexArena.Net.Capture.CaptureViewKind.Script, job.Settings.View.Kind);
+        Assert.Equal(e.Path, job.Settings.View.Argument);
+        Assert.StartsWith(Path.Combine(_dir, "duel-"), job.Output);
+    }
+}

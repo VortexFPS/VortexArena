@@ -4,6 +4,7 @@ using System.Linq;
 using System.Text.RegularExpressions;
 using Godot;
 using VortexArena.Common.Menu;
+using VortexArena.Net.Cinematic;
 
 namespace VortexArena.Game.Menu;
 
@@ -21,12 +22,22 @@ namespace VortexArena.Game.Menu;
 /// system, so they are enumerated separately, shown with their extension, and filtered by the same glob. Play hands
 /// either kind to <see cref="MenuCommand.PlayDemo"/>, and the Shell routes by extension: <c>.xgd</c> to the native
 /// replay host, <c>.dem</c> to the legacy viewer.
+///
+/// <para>[T75] Under the demo list, the camera-path scripts (<c>.xgcs</c>) bound to the highlighted native demo
+/// (<see cref="DemoScriptCatalog"/>: <c>demos/scripts/</c> and its <c>autosave/</c>): "Play with script" replays the demo
+/// previewing the script, "Export video" queues a capture of the script's span through the T65 capture path
+/// (<c>capture demo &lt;out&gt; script=&lt;file&gt;</c>, the <c>capturevideo_*</c> settings) and starts the capture runner. A
+/// <c>.dem</c> has no scripts here: the legacy viewer's camera paths are console-only for now.</para>
 /// </summary>
 public partial class DialogMediaDemo : QcTab
 {
     private QcNameList _list = null!;
     private List<(string Name, string Path)> _demos = new();
     private string? _filter;
+    private QcNameList _scriptList = null!;
+    private List<DemoScriptEntry> _scripts = new();
+    private QcLabel _scriptStatus = null!;
+    private string? _scriptsFor;
 
     public DialogMediaDemo() : base(rows: 17f, columns: 6.5f, intendedWidth: 0.96f) { }
 
@@ -34,6 +45,9 @@ public partial class DialogMediaDemo : QcTab
     {
         _list = new QcNameList(skinColor: true);
         _list.ItemActivated += _ => StartDemo();
+        _list.ItemSelected += _ => GetScripts();
+        _scriptList = new QcNameList(skinColor: false);
+        _scriptList.ItemActivated += _ => PlayWithScript();
 
         GotoRC(0.5f, 0); SetFirstColumn(CurrentColumn);
             TD(1, 0.6f, Qc.Label("Filter:", 1f));
@@ -45,7 +59,19 @@ public partial class DialogMediaDemo : QcTab
             TD(1, 1, Qc.Button("Refresh", GetDemos));
 
         GotoRC(2, 0);
-            TD(Rows - 3, Columns, _list);
+            TD(Rows - 8, Columns, _list);
+
+        // [T75] The highlighted demo's camera-path scripts.
+        GotoRC(Rows - 5.5f, 0);
+            _scriptStatus = Qc.Label("Camera scripts:", 0f);
+            TD(1, Columns, _scriptStatus);
+        GotoRC(Rows - 4.5f, 0);
+            TD(2.5f, Columns * 0.62f, _scriptList);
+            TD(1, Columns * 0.38f, Qc.Button("Play with script", PlayWithScript, "Replay the highlighted demo through the highlighted camera-path script"));
+        GotoRC(Rows - 3.5f, Columns * 0.62f);
+            TD(1, Columns * 0.38f, Qc.Button("Export video", ExportScript,
+                "Render the script's span of the demo to a video (capturevideo_* settings; output in capturevideo_dir). "
+                + "Starts a second game client in the background to render it"));
 
         GotoRC(Rows - 1, 0);
             TD(1, Columns / 2, Qc.Button("Timedemo", TimeDemo, "Benchmark how fast your computer can run the highlighted demo"));
@@ -68,6 +94,47 @@ public partial class DialogMediaDemo : QcTab
         _demos = ScanEntries("demos/", new[] { ".dem" }, _filter, "COLOR_DEMOLIST_SUBDIR");
         _demos.AddRange(ScanNativeDemos(_filter));
         _list.SetNames(_demos.Select(demo => demo.Name).ToList());
+        _scriptsFor = null;
+        GetScripts();
+    }
+
+    /// <summary>[T75] The scripts bound to the highlighted demo (rescanned when the highlight moves to another demo).</summary>
+    private void GetScripts()
+    {
+        if (_scriptList is null)
+            return;
+        string? demo = SelectedDemo();
+        if (demo == _scriptsFor)
+            return;
+        _scriptsFor = demo;
+        _scripts = demo is not null && demo.EndsWith(".xgd", StringComparison.OrdinalIgnoreCase)
+            ? DemoScriptCatalog.ForDemo(ScriptsDirectory, demo)
+            : new List<DemoScriptEntry>();
+        _scriptList.SetNames(_scripts.Select(e => e.Label).ToList());
+        _scriptStatus.Text = demo is null ? "Camera scripts:"
+            : !demo.EndsWith(".xgd", StringComparison.OrdinalIgnoreCase) ? "Camera scripts: (native .xgd demos only)"
+            : _scripts.Count == 0 ? "Camera scripts: none for this demo (make one in the replay: campath_edit)"
+            : $"Camera scripts for {System.IO.Path.GetFileName(demo)}:";
+    }
+
+    private static string ScriptsDirectory => System.IO.Path.Combine(OS.GetUserDataDir(), "demos", "scripts");
+
+    private DemoScriptEntry? SelectedScript()
+    {
+        int i = _scriptList.SelectedItem;
+        return i >= 0 && i < _scripts.Count ? _scripts[i] : null;
+    }
+
+    private void PlayWithScript()
+    {
+        if (SelectedDemo() is { } demo && SelectedScript() is { } script)
+            Confirm(timing: false, () => MenuCommand.PlayDemoWithScript?.Invoke(demo, script.Path));
+    }
+
+    private void ExportScript()
+    {
+        if (SelectedDemo() is { } demo && SelectedScript() is { } script && MenuCommand.ExportDemoScript is { } export)
+            _scriptStatus.Text = export(demo, script);
     }
 
     /// <summary>

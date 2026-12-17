@@ -48,6 +48,7 @@ public sealed partial class NetGame : Node3D
         _campathDirector = director;
         _campathDriver = new CampathDriver { Name = "CampathDriver", Tick = CampathFrame };
         AddChild(_campathDriver); // after the host: it reads the pose the host presented this frame
+        ConsumePendingReplayScript(); // [T75 part 2] the Demos menu's "Play with script" (NetGame.CampathMenu.cs)
     }
 
     /// <summary>[T75] The campath_* console commands (they answer "not playing a demo" outside a replay).</summary>

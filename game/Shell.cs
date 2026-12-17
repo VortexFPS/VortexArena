@@ -673,6 +673,7 @@ public partial class Shell : Node
             // [T63] The port's own recordings (.xgd, from `record`/cl_autodemo) replay on the native host; there is
             // no benchmark mode for them, so Timedemo on one plays it normally. A .dem is DarkPlaces' format and
             // goes to the legacy viewer.
+            VortexArena.Game.Net.NetGame.PendingReplayScript = null; // [T75] a plain Play never inherits a script
             if (path.EndsWith(".xgd", StringComparison.OrdinalIgnoreCase))
             {
                 if (timedemo) Log.Info("[Shell] timedemo is not supported for .xgd demos; playing it instead");
@@ -681,6 +682,13 @@ public partial class Shell : Node
             else if (MenuState.Vfs is { } files)
                 StartLegacySession(path, null, path, files, timedemo);
         };
+        // [T75] The Demos menu's camera-path scripts (native .xgd replays only; NetGame.CampathMenu.cs).
+        MenuCommand.PlayDemoWithScript = (demo, script) =>
+        {
+            VortexArena.Game.Net.NetGame.PendingReplayScript = script;
+            StartReplay(demo);
+        };
+        MenuCommand.ExportDemoScript = VortexArena.Game.Net.NetGame.ExportScriptCapture;
 
         // --- T50: the menu nav verbs + the live-match gameplay-command channel ---
         // The menu→match channel: route through the SAME path the console uses — the in-process listen-server

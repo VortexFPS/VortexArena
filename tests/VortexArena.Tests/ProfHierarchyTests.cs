@@ -25,6 +25,36 @@ public sealed class ProfHierarchyTests
     }
 
     [Fact]
+    public void MovementTimelineReportsTickCountAndNeverCountsNestedNavigationTwice()
+    {
+        MovementProfile sample = default;
+        sample.Add("sim.move", 15, 3, 7.25);
+        sample.Add("move.link", .01, 18, .005);
+        sample.Add("move.touch", .13, 18, .015);
+        sample.Add("move.pm", 4.5, 18, .5);
+        sample.Add("bot.strategy", 2, 2, 1);
+        sample.Add("bot.rate", 1.8, 2, .9);
+        sample.Add("bot.seed", .8, 2, .4);
+        sample.Add("bot.path", .25, 1, .25);
+        sample.Add("bot.dodge_los", .033, 5, .009);
+        var line = new System.Text.StringBuilder();
+        sample.AppendCsv(line);
+        string[] fields = MovementProfile.CsvHeader.Split(',');
+        string[] values = line.ToString().Split(',');
+        Assert.Equal(fields.Length, values.Length);
+        string Read(string name) => values[System.Array.IndexOf(fields, name)];
+        Assert.Equal("3", Read("sim_ticks"));
+        Assert.Equal("7.250", Read("sim_move_max_ms"));
+        Assert.Equal("4.500", Read("move_phys_ms"));
+        Assert.Equal("0.010", Read("move_link_ms"));
+        Assert.Equal("0.130", Read("move_touch_ms"));
+        Assert.Equal("2.250", Read("bot_nav_ms"));
+        Assert.Equal("0.033", Read("bot_dodge_los_ms"));
+        Assert.Equal("5", Read("bot_dodge_los_calls"));
+        Assert.Equal("0.000", Read("bot_aim_ms"));
+    }
+
+    [Fact]
     public void NestedScopes_RecordParentAndSelfTime()
     {
         Prof.Enabled = true;

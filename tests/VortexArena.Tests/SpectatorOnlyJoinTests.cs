@@ -155,4 +155,46 @@ public class SpectatorOnlyJoinTests
             Api.Cvars.Set("sv_relay_address", "");
         }
     }
+
+    [Fact]
+    public void MustPlay_TurnedObserverByAGamePath_IsNotKickedBySvSpectate0()
+    {
+        // The join gate (sv_maxspectators / relay redirect) runs once, at connect. Afterwards a must-play client
+        // can still become an observer through game paths (idle move-to-spec, LMS elimination); being an
+        // observer is fine, being disconnected is not. An ordinary observer still gets the stock kick.
+        GameWorld world = World();
+        Api.Cvars.Set("sv_spectate", "0");
+        Api.Cvars.Set("g_maxplayers_spectator_blocktime", "1");
+        try
+        {
+            ClientManager.ClientInfo duelist = world.Clients.ClientConnect(isBot: false, netName: "duelist");
+            duelist.MustPlay = true;
+            ClientManager.ClientInfo ordinary = world.Clients.ClientConnect(isBot: false, netName: "ordinary");
+            float until = world.Time + 2.0f;
+            while (world.Time < until)
+            {
+                world.Frame(SimulationLoop.TicRate);
+                world.Clients.ObserverOrSpectatorThink(duelist.Player, jumpHeld: false, attackHeld: false);
+                world.Clients.ObserverOrSpectatorThink(ordinary.Player, jumpHeld: false, attackHeld: false);
+            }
+            Assert.False(duelist.Player.IsObserver);
+            Assert.False(ordinary.Player.IsObserver);
+
+            // Both are moved to spectators the way sv_maxidle_playertospectator does it.
+            world.Clients.PutObserverInServer(duelist.Player);
+            world.Clients.PutObserverInServer(ordinary.Player);
+            Assert.True(duelist.Player.IsObserver);
+
+            for (int i = 0; i < (int)(5f / SimulationLoop.TicRate); i++)
+                world.Frame(SimulationLoop.TicRate);
+
+            Assert.NotNull(world.Clients.InfoOf(duelist.Player));
+            Assert.True(duelist.IsConnected, "a must-play client is never disconnected for being an observer");
+            Assert.Null(world.Clients.InfoOf(ordinary.Player)); // control: the stock sv_spectate 0 kick still fires
+        }
+        finally
+        {
+            Api.Cvars.Set("g_maxplayers_spectator_blocktime", "10");
+        }
+    }
 }

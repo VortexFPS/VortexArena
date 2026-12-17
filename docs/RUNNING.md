@@ -282,7 +282,12 @@ for the moment.
 
 The server's own local client is never refused. The server browser shows a passworded server as
 password-protected. An admitted watch-only spectator stays one for the whole connection: `join` and +jump are
-refused with a message saying so. The normal `sv_spectate 0` spectator kick still applies to them.
+refused with a message saying so. The normal `sv_spectate 0` spectator kick still applies to them. The join
+rules (password, allowlist, spectator pool, relay redirect) are judged **once, at connect**: nothing later
+redirects or disconnects a client because of them. A client admitted to play on a server with no spectators can
+still end up an observer through the game (an `sv_maxidle_playertospectator` move, an LMS elimination; a Clan
+Arena elimination keeps them a dead player). They stay connected, are exempt from the `sv_spectate 0` spectator
+kick, and can rejoin with +jump. The `sv_maxidle` idle kick, votes and admin kicks/bans still apply to them.
 
 ```bash
 # a private duel: two listed players, the password, everyone else redirected

@@ -435,6 +435,69 @@ public class DemoReplayTimingTests
         Assert.Equal(hit2, Sample(pb, now)[P1].HitTime);
     }
 
+    /// <summary>Player 1 lands a 25-damage hit at ticks 30 and 90 and frags at ticks 60 and 120 (feedback stats as
+    /// the server's EndFrame flushes them: HitTime/KillTime hold the stamp, the damage total accumulates).</summary>
+    private static MemoryStream Fragger() => Record(216, (t, _) =>
+    {
+        NetEntityState p = Player(1, new Vector3(t * 4f, 0, 16));
+        if (t >= 30) { p.HitTime = TimeOf(t >= 90 ? 90 : 30); p.HitDamageDealtTotal = t >= 90 ? 50f : 25f; }
+        if (t >= 60) p.KillTime = TimeOf(t >= 120 ? 120 : 60);
+        return new Dictionary<int, NetEntityState> { [1] = p };
+    });
+
+    /// <summary>
+    /// [T76] The hit/kill feedback state machine fed straight from the replay (what a follow viewer reads off the
+    /// watched entity), one replay-server tick per sample. Sounds fire only when playback crosses a hit or frag
+    /// going FORWARD: never on a seek either way, a smooth rewind, its settle, a pause, or a backward step, and
+    /// again when forward play re-crosses a frag after going back.
+    /// </summary>
+    [Fact]
+    public void HitSound_Fires_Only_On_Forward_Crossings_Across_Seeks_And_Rewind()
+    {
+        using MemoryStream ms = Fragger();
+        using var pb = new DemoPlayback(ms, leaveOpen: true);
+        var logic = new HitSoundLogic();
+        float now = 500f;
+        var heard = new List<string>();
+        void Tick(int n = 1)
+        {
+            for (int i = 0; i < n; i++)
+            {
+                pb.Advance(TickDt);
+                now += TickDt;
+                NetEntityState s = Sample(pb, now)[P1];
+                HitSoundCues c = logic.Update(now, 1, HitSoundLogic.DefaultAntispamTime, HitSoundLogic.DefaultMaxPitch,
+                    HitSoundLogic.DefaultMinPitch, HitSoundLogic.DefaultNomDamage, false, P1,
+                    s.HitTime, s.HitDamageDealtTotal, s.TypeHitTime, s.KillTime);
+                if (c.PlayHit) heard.Add("hit");   // the beep window is free-running: up to one window late
+                if (c.PlayKill) heard.Add($"kill@{pb.Playhead / TickDt:0}");
+                if (c.PlayTypeHit) heard.Add($"typehit@{pb.Playhead / TickDt:0}");
+            }
+        }
+
+        Tick(70);                               // forward over hit@30 and kill@60
+        Assert.Equal(new[] { "hit", "kill@60" }, heard);
+        heard.Clear();
+
+        pb.Seek(150 * TickDt); Tick(5);         // seek forward over hit@90 and kill@120: silent
+        pb.Seek(10 * TickDt); Tick(5);          // seek back before everything: silent
+        pb.Paused = true; Tick(72); pb.Paused = false; // paused while the replay clock runs: silent
+        Assert.Empty(heard);
+
+        Tick(60);                               // forward again from 15 to 75: the hit and frag re-fire
+        Assert.Equal(new[] { "hit", "kill@60" }, heard);
+        heard.Clear();
+
+        pb.Speed = -1f; Tick(30);               // rewind 75 → 45 across the frag
+        pb.Speed = 1f; Tick(2);                 // settle
+        pb.Step(-5); Tick(1);                   // backward step
+        Assert.Empty(heard);
+
+        pb.Paused = false;
+        Tick(90);                               // forward over kill@60, hit@90 and kill@120
+        Assert.Equal(new[] { "kill@60", "hit", "kill@120" }, heard);
+    }
+
     [Fact]
     public void Status_Effect_Expiries_Are_Rebased_And_Permanent_Ones_Kept()
     {

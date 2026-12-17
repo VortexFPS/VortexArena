@@ -52,7 +52,7 @@ public static class ShaderCompiler
         lock (_sharedShaderGate)
         {
             if (!_sharedShadersByCode.TryGetValue(code, out Shader? s) || !GodotObject.IsInstanceValid(s))
-                _sharedShadersByCode[code] = s = new Shader { Code = code };
+                _sharedShadersByCode[code] = s = new Shader { Code = code }; // capture-shader-time: code went through CaptureShaderTime.Apply at the top of this method
             return s;
         }
     }

@@ -569,9 +569,9 @@ public sealed partial class ClientNet : IDisposable
 
         // With the local simulation frozen, inputs and snapshots both stop.
         // Keep the loopback link alive on wall time without advancing the match.
-        if (localPaused && _transport.IsConnected && Godot.Time.GetTicksMsec() >= _nextPausedPing)
+        if (localPaused && _transport.IsConnected && Godot.Time.GetTicksMsec() >= _nextPausedPing) // capture-audit: paused keepalive ping cadence: network only
         {
-            _nextPausedPing = Godot.Time.GetTicksMsec() + 250;
+            _nextPausedPing = Godot.Time.GetTicksMsec() + 250; // capture-audit: paused keepalive ping cadence
             _transport.PingServer();
         }
 
@@ -840,7 +840,7 @@ public sealed partial class ClientNet : IDisposable
             case NetControl.ReplayChat: HandleReplayChat(ref r, ageSeconds: 0f, rebuild: false); break;
             case NetControl.MapTransition:
                 if (Accepted && r.Remaining == 0 && MapTransitionReceivedAt == 0)
-                    MapTransitionReceivedAt = Math.Max(1UL, Time.GetTicksMsec());
+                    MapTransitionReceivedAt = Math.Max(1UL, Time.GetTicksMsec()); // capture-audit: live-server map-change notice time (reconnect); a replay host sends none
                 break;
             case NetControl.MinigameState: HandleMinigameState(ref r); break;
             case NetControl.MatchState: HandleMatchState(ref r); break;

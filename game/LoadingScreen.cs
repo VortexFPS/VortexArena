@@ -181,7 +181,7 @@ public sealed partial class LoadingScreen : Control
         _stageStartProgress = _progress;
         _stageTargetProgress = Mathf.Clamp(targetProgress, 0f, 1f);
         _stageExpectedSeconds = Mathf.Max(0.1f, expectedSeconds);
-        _stageStartMsec = Time.GetTicksMsec();
+        _stageStartMsec = Time.GetTicksMsec(); // capture-audit: loading-bar easing; the clip never starts while the loading curtain is up (CaptureReplayReady)
         _status = status ?? "";
         _animating = _stageTargetProgress > _stageStartProgress;
         if (IsInsideTree())
@@ -193,7 +193,7 @@ public sealed partial class LoadingScreen : Control
         if (!_animating)
             return;
 
-        double elapsed = (Time.GetTicksMsec() - _stageStartMsec) / 1000.0;
+        double elapsed = (Time.GetTicksMsec() - _stageStartMsec) / 1000.0; // capture-audit: loading-bar easing (never on a captured frame)
         double tau = _stageExpectedSeconds / DefaultStageK;
         float fraction = (float)(1.0 - System.Math.Exp(-elapsed / tau));
         if (fraction > StageMaxFraction) fraction = StageMaxFraction;

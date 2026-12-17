@@ -1,4 +1,3 @@
-// capture-audit-file: benchmark counters: they measure cost, never decide content
 using System;
 using System.Diagnostics;
 using System.Globalization;
@@ -29,8 +28,8 @@ public partial class BenchCounter : Node
     private const int Capacity = 1 << 19;
 
     private readonly float[] _ms = new float[Capacity];
-    private readonly double _msPerTick = 1000.0 / Stopwatch.Frequency;
-    private readonly long _began = Stopwatch.GetTimestamp();
+    private readonly double _msPerTick = 1000.0 / Stopwatch.Frequency; // capture-audit: benchmark counter: measures cost, never decides what is drawn
+    private readonly long _began = Stopwatch.GetTimestamp(); // capture-audit: benchmark counter start
     private readonly long _afterTicks;
     private readonly string _outPath;
     private long _last;
@@ -41,7 +40,7 @@ public partial class BenchCounter : Node
     {
         Name = "BenchCounter";
         ProcessMode = ProcessModeEnum.Always;   // a paused tree still draws frames, and still quits
-        _afterTicks = (long)(Math.Max(0.0, afterSeconds) * Stopwatch.Frequency);
+        _afterTicks = (long)(Math.Max(0.0, afterSeconds) * Stopwatch.Frequency); // capture-audit: benchmark counter warm-up span
         _outPath = string.IsNullOrWhiteSpace(outPath)
             ? System.IO.Path.Combine(UserPaths.BaseDir, "logs", "bench-last.txt")
             : outPath;
@@ -65,7 +64,7 @@ public partial class BenchCounter : Node
     public override void _Process(double delta)
     {
         using var _prof = FrameProfiler.Scope("bench");
-        long now = Stopwatch.GetTimestamp();
+        long now = Stopwatch.GetTimestamp(); // capture-audit: benchmark counter sample
         long last = _last;
         _last = now;
         // The first frame after the settling time only opens the window: its own length began before it.
@@ -109,7 +108,7 @@ public partial class BenchCounter : Node
         float[] sorted = new float[n];
         Array.Copy(_ms, sorted, n);
         Array.Sort(sorted);
-        double seconds = (_lastCounted - _firstCounted) / (double)Stopwatch.Frequency;
+        double seconds = (_lastCounted - _firstCounted) / (double)Stopwatch.Frequency; // capture-audit: benchmark counter rate
         double mean = seconds * 1000.0 / n;
         float At(double q) => sorted[Math.Min(n - 1, (int)(q * n))];
         // "1% low": the mean rate of the slowest hundredth of the frames, the figure players quote.

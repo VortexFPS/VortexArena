@@ -110,15 +110,15 @@ public sealed partial class NetGame : Node3D
     /// pass (<see cref="CaptureAssetsSettled"/> includes <c>GpuWarmPass.AnyRunning</c>) before the rehearsal and again
     /// before the seek. A player model goes through the skeletal loader, so the streamed player path finds its parse
     /// and textures cached. A failed scan only costs the head start; the rehearsal still loads what the clip draws.
+    /// <para>Runs after the capture view is applied, and nothing it throws leaves it: it is a head start, so a model
+    /// that fails to load, or a scan that trips on something unforeseen, is logged and the capture goes on. Were it to
+    /// throw before the view was set up, the view-applied latch would already be set and the clip would render from
+    /// the default camera without an error.</para>
+    /// <para>Textures load with the model that uses them (its skins), and the effect and projectile material families
+    /// are pipeline-warmed for the whole map at load (NetGame's <c>GpuWarmPass.Run</c>, which the plan's settle check
+    /// waits for), so the clip's effect ids are only logged here.</para>
     /// </summary>
     private void PreloadCaptureAssets(CaptureRenderJob job, double fromSeconds)
-    {
-        if (_assets is not { } assets || string.IsNullOrEmpty(_replayDemoPath))
-            return;
-        CaptureAssetList list;
-        try
-        {
-            using var scan = VortexArena.Net.Demo.DemoPlayback.OpenFile(_replayDemoPath);
     {
         try
         {
@@ -132,6 +132,13 @@ public sealed partial class NetGame : Node3D
     }
 
     private void PreloadCaptureAssetsCore(CaptureRenderJob job, double fromSeconds)
+    {
+        if (_assets is not { } assets || string.IsNullOrEmpty(_replayDemoPath))
+            return;
+        CaptureAssetList list;
+        try
+        {
+            using var scan = VortexArena.Net.Demo.DemoPlayback.OpenFile(_replayDemoPath);
             list = CaptureAssetScan.Scan(scan, fromSeconds, job.End);
         }
         catch (Exception ex) when (ex is System.IO.IOException or System.IO.InvalidDataException or UnauthorizedAccessException
@@ -350,7 +357,7 @@ public sealed partial class NetGame : Node3D
         {
             string dir = System.IO.Path.Combine(OS.GetUserDataDir(), "capture");
             System.IO.Directory.CreateDirectory(dir);
-            string stamp = DateTime.Now.ToString("yyyyMMdd-HHmmss", System.Globalization.CultureInfo.InvariantCulture);
+            string stamp = DateTime.Now.ToString("yyyyMMdd-HHmmss", System.Globalization.CultureInfo.InvariantCulture); // capture-audit: output file-name stamp, never drawn
             string jobsPath = System.IO.Path.Combine(dir, $"jobs-{stamp}.json");
             System.IO.File.WriteAllText(jobsPath, CaptureJobFile.Write(jobs));
             var psi = new System.Diagnostics.ProcessStartInfo(OS.GetExecutablePath()) { UseShellExecute = false };

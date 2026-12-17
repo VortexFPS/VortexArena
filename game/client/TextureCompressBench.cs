@@ -1,4 +1,3 @@
-// capture-audit-file: a dev benchmark command
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -86,7 +85,7 @@ public static class TextureCompressBench
             copies.Add(Image.CreateFromData(img.GetWidth(), img.GetHeight(), false, Image.Format.Rgba8, img.GetData()));
 
         TimeSpan cpu0 = Process.GetCurrentProcess().TotalProcessorTime;
-        long t0 = Stopwatch.GetTimestamp();
+        long t0 = Stopwatch.GetTimestamp(); // capture-audit: dev benchmark timing; the command never runs in a capture
         long bytes = 0;
         int failed = 0;
         foreach (Image c in copies)
@@ -94,7 +93,7 @@ public static class TextureCompressBench
             if (c.Compress(mode, Image.CompressSource.Generic) != Error.Ok) { failed++; continue; }
             bytes += c.GetData().Length;
         }
-        double wall = (Stopwatch.GetTimestamp() - t0) * 1000.0 / Stopwatch.Frequency;
+        double wall = (Stopwatch.GetTimestamp() - t0) * 1000.0 / Stopwatch.Frequency; // capture-audit: dev benchmark timing
         double cpu = (Process.GetCurrentProcess().TotalProcessorTime - cpu0).TotalSeconds;
 
         print($"  {wall:0} ms wall, {cpu:0.0} CPU-seconds, {bytes / 1048576.0:0.0} MB out, "

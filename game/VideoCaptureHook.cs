@@ -137,7 +137,7 @@ public partial class VideoCaptureHook : Node
             return;
         // Real seconds: under Movie Maker the delta is the fixed step, not time, so a replay that never becomes ready
         // or a drive that stops being called would otherwise spin frames (and fill the disk) forever.
-        ulong now = Time.GetTicksMsec();
+        ulong now = Time.GetTicksMsec(); // capture-audit: capture watchdog and heartbeat: log lines and a give-up deadline, never a frame
         // [T65] The heartbeat the runner's silence watchdog listens for (CaptureWatchdog.SilenceLimitSeconds): a main
         // loop that stops running stops printing, and the runner stops this child within minutes. Wall clock on
         // purpose; it only writes a log line, never anything a frame shows.
@@ -154,7 +154,7 @@ public partial class VideoCaptureHook : Node
             Finish(GetTree(), false, error, (long)Godot.Engine.GetProcessFrames());
     }
 
-    private readonly ulong _startTicks = Time.GetTicksMsec();
+    private readonly ulong _startTicks = Time.GetTicksMsec(); // capture-audit: capture watchdog start time
 
     /// <summary>
     /// After the plan stepped this frame (same frame, same _Process as the replay drive): remember the process frame
@@ -176,7 +176,7 @@ public partial class VideoCaptureHook : Node
         if (plan.Phase != CapturePhase.WaitingForReplay)
         {
             s_replayReady = true;
-            s_lastStepMsec = Math.Max(1UL, Time.GetTicksMsec());
+            s_lastStepMsec = Math.Max(1UL, Time.GetTicksMsec()); // capture-audit: capture watchdog: last drive step time
         }
         ulong frame = Godot.Engine.GetProcessFrames();
         if (plan.WindowIndex == 0)

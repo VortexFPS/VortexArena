@@ -316,11 +316,6 @@ public sealed partial class NetGame : Node3D
         return System.IO.Path.IsPathRooted(dir) ? dir : System.IO.Path.Combine(OS.GetUserDataDir(), dir);
     }
 
-    /// <summary>
-    /// Write the queue as a job file under <c>&lt;user&gt;/capture/</c> and start a HEADLESS capture runner on it. The
-    /// runner then starts one windowed render child per clip. Note the memory: while it renders, that child is a
-    /// second game client beside this one.
-    /// </summary>
     /// <summary>[T65] The session's current camera tunables (cl_actioncam_*, the follow grace, fov, chase offsets) as
     /// pins for the capture runner, so a render child frames the clip as the preview here did, saved config or not
     /// (<see cref="CaptureLaunch.CameraTunablePins"/>). Read from the shared client store, which the Demos menu's
@@ -328,6 +323,12 @@ public sealed partial class NetGame : Node3D
     private static List<(string Name, string Value)> CaptureCameraPins()
         => CaptureLaunch.CameraTunablePins(name => Menu.MenuState.Cvars is { } cv && cv.Has(name) ? cv.GetString(name) : null);
 
+    /// <summary>
+    /// Write the queue as a job file under <c>&lt;user&gt;/capture/</c> and start a HEADLESS capture runner on it. The
+    /// runner then starts one windowed render child per clip. Note the memory: while it renders, that child is a
+    /// second game client beside this one.
+    /// <paramref name="cameraPins"/> (T65) go on the runner as --cvar pins and on to every render child.
+    /// </summary>
     private static string StartCaptureRunner(IReadOnlyList<CaptureJob> jobs, IReadOnlyList<(string Name, string Value)> cameraPins)
     {
         if (s_captureRunnerProcess is { HasExited: false })

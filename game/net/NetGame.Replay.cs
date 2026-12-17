@@ -513,8 +513,12 @@ public sealed partial class NetGame : Node3D
                 ctx.Print(direction > 0 ? "no later bookmark" : "no earlier bookmark");
                 return true;
             }
-            pb.Seek(target);
-            ctx.Print($"demo at {ReplayTimelineCommands.Clock(pb)}");
+            // The markers are the native demo's; the jump is an ordinary timeline seek, so it raises the same
+            // Seek discontinuity (transient clear, v3 loop/chat/notification rebuild, demo_at re-arm, camera cut) as
+            // demo_seek and the scrub bar.
+            IReplayTimeline timeline = pb;
+            timeline.Seek(target);
+            ctx.Print($"demo at {ReplayTimelineCommands.Clock(timeline)}");
             return true;
         }
     }

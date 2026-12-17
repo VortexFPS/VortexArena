@@ -1453,6 +1453,16 @@ markers, a live-play server still cannot blank a player's effects.
 The per-viewer seek has the same correctness needs as replay (`ClearTransients` on a cut, Teleported on folded
 ticks, the event id remap), which is why F2 waits for T76.
 
+**Verified 2026-12-17 (feature-demo-merge).** A relay viewer's jumps reach their client on the local replay's own
+path: the marker a DVR `Seek`/`Step`/rewind raises (or the relay's jump marker on going live, or the Seek of an
+eviction from under a pause) passes the gate on the handshake flag, then `ReplayPresentationReset` → the sink's
+`ClearTransients` and `CameraCut` → `CameraDirectorHost.TimelineDiscontinuity` → the active director's
+`OnTimelineDiscontinuity` (the action camera restarts cold, a script reports a cut). For a seek to the same instant
+the client sees the same call sequence (clear, cut, the same rebuild records, finished) as a local replay's
+(`RelayDiscontinuityParityTests`). One difference, by design: a relay viewer's client does not reseed T65's visual
+streams on a marker (`NetGame.OnReplayDiscontinuity` reseeds only when it hosts the replay: it has no demo header
+to seed from), so effects after a relay seek are not repeatable the way a local replay's are.
+
 ### 18.6 Recording at the relay (F2, implemented)
 
 The relay records the stream it receives to `.xgd` with the same `DemoRecorder` frame codec. That is the

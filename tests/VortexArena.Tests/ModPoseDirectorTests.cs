@@ -23,7 +23,7 @@ public class ModPoseDirectorTests
         d.Present(At(20), cut: false);
         Assert.Equal(At(20), d.Evaluate(Ctx()));
         Assert.False(d.WantsCut);
-        Assert.True(d.IsTimePure);
+        Assert.False(d.IsTimePure); // mod state, not a function of time: scripts and capture refuse it
         Assert.False(d.IsFirstPerson);
     }
 

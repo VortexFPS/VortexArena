@@ -131,6 +131,26 @@ public class ScriptedDirectorTests : IDisposable
         Assert.Null(Run(d, 1)); // itself: refused (it would recurse); free fly: not time-pure
     }
 
+    [Fact]
+    public void A_Director_Shot_Naming_The_Mod_Director_Is_Refused_And_Leaves_The_Mods_Cut_Alone()
+    {
+        // [T75 review] The mod director presents whatever a WASM mod pushed last: not a function of t. A script that
+        // named it would make EvaluateAt depend on mod activity, and evaluating it would eat the mod's next cut.
+        var script = new CinematicScript();
+        script.Shots.Add(new CinematicShot { Start = 0, End = 10, Source = ShotSourceNames.Director, Director = ModPoseDirector.DirectorName });
+        var core = new CameraDirectorCore();
+        var mod = new ModPoseDirector();
+        core.Register(mod);
+        var d = new ScriptedDirector(() => script);
+        d.UseDirectorsOf(core);
+        core.Register(d);
+        mod.Present(new ViewPose(new Vector3(1, 2, 3), Vector3.Zero, 90), cut: true);
+        Assert.Null(Run(d, 1));
+        Assert.False(CameraDirectorCore.CanEvaluateDeterministically(mod, EmptyEntitySampler.Instance));
+        mod.Evaluate(new CameraContext(0, 0.1f, EmptyEntitySampler.Instance, NullWorldQuery.Instance));
+        Assert.True(mod.WantsCut); // still pending: the script never touched it
+    }
+
     // =====================================================================================
     //  DemoTimeEntitySampler over a recorded demo
     // =====================================================================================

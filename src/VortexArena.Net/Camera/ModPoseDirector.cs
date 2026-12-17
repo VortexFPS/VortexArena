@@ -12,8 +12,10 @@ using System;
 namespace VortexArena.Net.Camera;
 
 /// <summary>
-/// [T75] Presents the last pose a mod set. Time-pure from the host's side: its output depends on nothing but the
-/// pose it was handed (no clock, input or sampler), so a seek cannot make it drift.
+/// [T75] Presents the last pose a mod set. NOT time-pure: what it returns depends on what the mod pushed last (and on
+/// the pose it entered from), not on the time it is asked about, and evaluating it consumes a pending cut. So a
+/// script's Director shot and a deterministic capture both refuse it (they trust <see cref="IsTimePure"/>); a seek
+/// still cannot make it drift, because it holds no timeline state.
 /// </summary>
 public sealed class ModPoseDirector : ICameraDirector
 {
@@ -25,7 +27,7 @@ public sealed class ModPoseDirector : ICameraDirector
 
     public string Name => DirectorName;
 
-    public bool IsTimePure => true;
+    public bool IsTimePure => false;
 
     public bool IsFirstPerson => false;
 

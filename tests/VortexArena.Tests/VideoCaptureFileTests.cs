@@ -787,7 +787,7 @@ public class VideoCaptureFileTests : IDisposable
         CaptureJob job = Job("t.avi", new CaptureTimeRange(10, 12));
         Assert.Equal(0, runner.Run(new[] { job }));
         double expected = CaptureWatchdog.ChildWallLimitSeconds(new CaptureTimeRange(10, 12), 30, job.Settings.WarmupFrames,
-            job.Settings.PrerollSeconds);
+            job.Settings.PrerollSeconds, rehearse: true); // [T65 hardening] every clip is rehearsed
         Assert.Equal(expected, host.Timeout.TotalSeconds, 6);
 
         var stuck = new FakeHost { TimeOut = true };

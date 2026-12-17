@@ -19,7 +19,7 @@ public sealed partial class RelayService : Node
 {
     private RelayEnetListener? _listener;
     private RelayIngest? _ingest;
-    private readonly System.Diagnostics.Stopwatch _wall = System.Diagnostics.Stopwatch.StartNew();
+    private readonly System.Diagnostics.Stopwatch _wall = System.Diagnostics.Stopwatch.StartNew(); // capture-audit: relay host (--relay) pacing: a dedicated process, never a render child
     private RelayHostContext? _current;
 
     /// <summary>The shared cvar store (MenuState.Cvars): the relay's key and settings.</summary>
@@ -116,7 +116,7 @@ public sealed partial class RelayService : Node
     {
         if (Cvars() is { } cv && cv.Has("sv_relay_record") && cv.GetFloat("sv_relay_record") == 0f)
             return null;
-        string stamp = DateTime.UtcNow.ToString("yyyyMMdd-HHmmss", System.Globalization.CultureInfo.InvariantCulture);
+        string stamp = DateTime.UtcNow.ToString("yyyyMMdd-HHmmss", System.Globalization.CultureInfo.InvariantCulture); // capture-audit: relay recording file-name stamp
         string map = string.Concat(stream.Header.MapName.Split(System.IO.Path.GetInvalidFileNameChars()));
         string path = NetGame.ResolveDemoPath($"relay_{stamp}_{map}");
         RelayRecorder recorder = RelayRecorder.CreateFile(path, stream.Header);

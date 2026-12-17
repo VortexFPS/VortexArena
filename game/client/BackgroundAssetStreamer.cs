@@ -179,7 +179,7 @@ public partial class BackgroundAssetStreamer : Node
         }
 
         using var _scope = FrameProfiler.Scope("stream.build");   // attribute the drain instead of proc:other
-        var sw = Stopwatch.StartNew();
+        var sw = Stopwatch.StartNew(); // capture-audit: the live frame budget; ignored under capture (PresentationDeterminism)
         while (true)
         {
             Action? build = null;

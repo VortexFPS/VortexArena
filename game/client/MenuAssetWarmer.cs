@@ -235,7 +235,7 @@ public partial class MenuAssetWarmer : Node
         }
 
         _unitsQueued = _pending.Count;
-        _startedMsec = Time.GetTicksMsec();
+        _startedMsec = Time.GetTicksMsec(); // capture-audit: the menu warm's elapsed-time log line
         StartPendingUnits();
 
         Log.Info($"[MenuWarmer] warming {weapons} weapon models + {players} player models + {world} world " +
@@ -432,7 +432,7 @@ public partial class MenuAssetWarmer : Node
             return;
         _warmDoneLogged = true;
         Log.Info($"[MenuWarmer] warm done ({_unitsWarmed} units in " +
-                 $"{(Time.GetTicksMsec() - _startedMsec) / 1000.0:0.0}s).");
+                 $"{(Time.GetTicksMsec() - _startedMsec) / 1000.0:0.0}s)."); // capture-audit: the menu warm's elapsed-time log line
     }
 
 }

@@ -62,11 +62,30 @@ public partial class VideoCaptureHook : Node
         s_lastStepMsec = 0;
         s_presentationSeconds = 0;
         s_shaderSeconds = 0;
-        PresentationDeterminism.Enable(static () => s_presentationSeconds);
         // [T65] The surface shaders' clock (CaptureShaderTime): every generated shader created from here on reads this
-        // global in place of TIME, so it must exist before the first one compiles.
-        RenderingServer.GlobalShaderParameterAdd(CaptureShaderTime.Uniform, RenderingServer.GlobalShaderParameterType.Float, 0f);
+        // global in place of TIME, so it must exist before the first one compiles. Main registers it at boot already
+        // (EnsureShaderClockRegistered, beside WorldTint); this call is the guarantee for any other entry point, and it
+        // comes BEFORE determinism is switched on, so no rewritten shader can ever compile against a missing global.
+        EnsureShaderClockRegistered();
+        PresentationDeterminism.Enable(static () => s_presentationSeconds);
         Net.NetTransport.InProcessOnly = System.Environment.GetEnvironmentVariable(UdpEnvVar) is not ("1" or "true");
+    }
+
+    private static bool s_shaderClockRegistered;
+
+    /// <summary>
+    /// [T65] Register the capture's shader-clock global (<see cref="CaptureShaderTime.Uniform"/>) and tell
+    /// <see cref="CaptureShaderTime"/> it exists (its <c>Apply</c> rewrites only after that). Main calls this at boot,
+    /// right after the other global shader parameters and before any scene, map or shader exists, in every process:
+    /// one float global nobody reads outside a capture. Idempotent.
+    /// </summary>
+    public static void EnsureShaderClockRegistered()
+    {
+        if (s_shaderClockRegistered)
+            return;
+        s_shaderClockRegistered = true;
+        RenderingServer.GlobalShaderParameterAdd(CaptureShaderTime.Uniform, RenderingServer.GlobalShaderParameterType.Float, 0f);
+        CaptureShaderTime.MarkUniformRegistered();
     }
 
     // [T65] The capture's presentation clock, as the drive plan last stepped it (main thread only).
@@ -103,6 +122,7 @@ public partial class VideoCaptureHook : Node
             return;
         }
         Client.DeterministicParticles.Install(GetTree()); // [T65] seed the particle nodes no code seeds itself
+        Client.DeterministicShaders.Install(GetTree());   // [T65] scene/file shaders read the capture clock too
         DisplayServer.WindowSetVsyncMode(DisplayServer.VSyncMode.Disabled);
         Godot.Engine.MaxFps = 0;
         Log.Info($"[capture] rendering {Job.Demo} {Job.Start:0.###}-{Job.End:0.###}s at {Job.Fps} fps, view {Job.View} "
@@ -117,7 +137,7 @@ public partial class VideoCaptureHook : Node
             return;
         // Real seconds: under Movie Maker the delta is the fixed step, not time, so a replay that never becomes ready
         // or a drive that stops being called would otherwise spin frames (and fill the disk) forever.
-        ulong now = Time.GetTicksMsec();
+        ulong now = Time.GetTicksMsec(); // capture-audit: capture watchdog and heartbeat: log lines and a give-up deadline, never a frame
         // [T65] The heartbeat the runner's silence watchdog listens for (CaptureWatchdog.SilenceLimitSeconds): a main
         // loop that stops running stops printing, and the runner stops this child within minutes. Wall clock on
         // purpose; it only writes a log line, never anything a frame shows.
@@ -134,7 +154,7 @@ public partial class VideoCaptureHook : Node
             Finish(GetTree(), false, error, (long)Godot.Engine.GetProcessFrames());
     }
 
-    private readonly ulong _startTicks = Time.GetTicksMsec();
+    private readonly ulong _startTicks = Time.GetTicksMsec(); // capture-audit: capture watchdog start time
 
     /// <summary>
     /// After the plan stepped this frame (same frame, same _Process as the replay drive): remember the process frame
@@ -156,7 +176,7 @@ public partial class VideoCaptureHook : Node
         if (plan.Phase != CapturePhase.WaitingForReplay)
         {
             s_replayReady = true;
-            s_lastStepMsec = Math.Max(1UL, Time.GetTicksMsec());
+            s_lastStepMsec = Math.Max(1UL, Time.GetTicksMsec()); // capture-audit: capture watchdog: last drive step time
         }
         ulong frame = Godot.Engine.GetProcessFrames();
         if (plan.WindowIndex == 0)
@@ -164,6 +184,14 @@ public partial class VideoCaptureHook : Node
             s_windowStartFrame = (long)frame;
             Log.Info($"[capture] clip starts (seeked to {plan.SeekTarget:0.###}s, {plan.PrerollFrameCount} pre-roll frames, "
                      + $"{plan.WindowFrames} clip frames)");
+            // [T65] A shader compiled under capture before the clock global existed keeps Godot's TIME (it would not
+            // have compiled otherwise); say so, because its animation phase then differs between renders.
+            if (CaptureShaderTime.UnregisteredRequests > 0)
+                GD.PrintErr($"[capture] {CaptureShaderTime.UnregisteredRequests} shader(s) were built before the capture "
+                            + "clock existed and keep Godot's TIME (their animation may differ between renders)");
+            if (Client.DeterministicShaders.Adopted > 0)
+                Log.Info($"[capture] {Client.DeterministicShaders.Adopted} scene/file shader(s) moved onto the capture clock"
+                         + $" ({Client.DeterministicShaders.AdoptedLate} found only after their node entered the tree)");
         }
         else if (plan.WindowIndex > 0 && plan.WindowIndex % (Job.Fps * 10) == 0)
         {

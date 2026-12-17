@@ -91,10 +91,10 @@ public static class RenderDevCommands
             { print("usage: r_frametimes <seconds> <absolute path.txt>"); return; }
             string path = args[2];
             var deltas = new List<double>(1 << 16);
-            ulong last = Time.GetTicksUsec(), until = last + (ulong)(seconds * 1e6);
+            ulong last = Time.GetTicksUsec(), until = last + (ulong)(seconds * 1e6); // capture-audit: a dev command that waits wall seconds
             void Frame()
             {
-                ulong now = Time.GetTicksUsec();
+                ulong now = Time.GetTicksUsec(); // capture-audit: a dev command that waits wall seconds
                 deltas.Add((now - last) / 1000.0);
                 last = now;
                 if (now < until) return;

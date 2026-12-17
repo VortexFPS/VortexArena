@@ -66,7 +66,7 @@ public sealed partial class NetGame
     // The uplink's sink is in the server's tap (only while sv_relay_uplink is set). Written on main, read by
     // RefreshDemoSink on the sim thread (posted through RunOnSimThread), hence volatile.
     private volatile bool _relaySinkAttached;
-    private readonly System.Diagnostics.Stopwatch _relayWall = System.Diagnostics.Stopwatch.StartNew();
+    private readonly System.Diagnostics.Stopwatch _relayWall = System.Diagnostics.Stopwatch.StartNew(); // capture-audit: relay uplink pacing: network only, never in a render child
 
     /// <summary>[T80 F2] <c>--relay</c> on the command line: this process is a relay, a dedicated host with no local
     /// client (see <see cref="DedicatedRequested"/>).</summary>

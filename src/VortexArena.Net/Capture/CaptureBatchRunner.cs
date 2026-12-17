@@ -147,14 +147,13 @@ public sealed class CaptureBatchRunner
             View = s.View,
             WarmupFrames = s.WarmupFrames,
             PrerollSeconds = s.PrerollSeconds,
-            Rehearse = s.Rehearse,
             ResultPath = files.Result,
         };
         File.WriteAllText(files.Job, renderJob.ToJson());
         _log($"{tag} {Path.GetFileName(job.Demo)} {CaptureTrim.Describe(window, s.Fps)} view {s.View} -> {files.Final}");
 
         List<string> args = CaptureLaunch.RenderChildArgs(ParentArgs, ProjectPath, job.Demo, files.RawAvi, s.Fps, s.Size, files.Job);
-        var limit = TimeSpan.FromSeconds(CaptureWatchdog.ChildWallLimitSeconds(window, s.Fps, s.WarmupFrames, s.PrerollSeconds, s.Rehearse));
+        var limit = TimeSpan.FromSeconds(CaptureWatchdog.ChildWallLimitSeconds(window, s.Fps, s.WarmupFrames, s.PrerollSeconds, renderJob.Rehearse));
         var watch = Stopwatch.StartNew();
         int exit = _host.RunRenderChild(args, CaptureLaunch.ChildEnvironment, limit, line => _log($"{tag}   {line}"));
         watch.Stop();

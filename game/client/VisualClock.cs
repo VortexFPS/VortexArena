@@ -13,8 +13,8 @@ namespace VortexArena.Game.Client;
 public static class VisualClock
 {
     /// <summary>Seconds (wall since engine start, or the capture clock).</summary>
-    public static double Seconds => PresentationDeterminism.Seconds(Time.GetTicksMsec() / 1000.0);
+    public static double Seconds => PresentationDeterminism.Seconds(Time.GetTicksMsec() / 1000.0); // capture-audit: the capture clock's wall-clock fallback outside a capture
 
     /// <summary>Milliseconds (wall since engine start, or the capture clock).</summary>
-    public static ulong Msec => PresentationDeterminism.Msec(Time.GetTicksMsec());
+    public static ulong Msec => PresentationDeterminism.Msec(Time.GetTicksMsec()); // capture-audit: the capture clock's wall-clock fallback outside a capture
 }

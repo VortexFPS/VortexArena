@@ -72,7 +72,7 @@ public sealed class DpSoundSystem
     public DpSoundSettings Settings { get; set; } = new();
     public IDpSoundWorld World { get; set; } = new DpNullSoundWorld();
     /// <summary>A number in [0, 1): lhrandom's source for the identical-sound offset.</summary>
-    public Func<double> Random { get; set; } = System.Random.Shared.NextDouble;
+    public Func<double> Random { get; set; } = System.Random.Shared.NextDouble; // capture-audit: the default only; DpAudio replaces it with the seeded Sounds stream
     /// <summary>"cl.mtime[0] - cl.mtime[1]" while connected, else 0: the length of a server tick, which bounds the identical-sound offset.</summary>
     public double ServerTickSeconds { get; set; }
 
@@ -216,7 +216,7 @@ public sealed class DpSoundSystem
                 }
 
             if (!PlaySfxOnChannel(sfx, target, flags, origin, volume, attenuation, false, entnum, entchannel, startPos, speed)) return -1;
-            System.Threading.Interlocked.Exchange(ref _lastStartTicks, System.Diagnostics.Stopwatch.GetTimestamp());
+            System.Threading.Interlocked.Exchange(ref _lastStartTicks, System.Diagnostics.Stopwatch.GetTimestamp()); // capture-audit: output-latency measurement; never what is mixed
             return index;
         }
     }

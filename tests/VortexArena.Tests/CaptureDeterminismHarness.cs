@@ -72,7 +72,8 @@ internal sealed class CaptureDeterminismHarness
         /// <summary>Pin the seek frame like the render child does (<see cref="CaptureDrivePlan.PinnedSeekFrame"/>),
         /// with a smaller allowance so the tests stay quick. A rehearsal moves it by its own length, as in NetGame.</summary>
         public int SeekNotBeforeFrame { get; init; } = 120;
-        /// <summary>Play the clip once before the seek (<see cref="CaptureSettings.Rehearse"/>).</summary>
+        /// <summary>Play the clip once before the seek. A render child always does (<see cref="CaptureRenderJob.Rehearse"/>);
+        /// off here only for the negative controls that show why.</summary>
         public bool Rehearse { get; init; }
         /// <summary>False: the viewer draws from an unseeded set (the negative control).</summary>
         public bool Seeded { get; init; } = true;
@@ -160,7 +161,6 @@ internal sealed class CaptureDeterminismHarness
         {
             Demo = "harness.xgd", Start = o.Start, End = o.End, Fps = o.Fps, WarmupFrames = o.WarmupFrames,
             PrerollSeconds = o.PrerollSeconds, View = new CaptureView(CaptureViewKind.Follow, o.FollowId.ToString()),
-            Rehearse = o.Rehearse,
         };
 
         // The viewer's visual streams and the shipped seeding policy over them.

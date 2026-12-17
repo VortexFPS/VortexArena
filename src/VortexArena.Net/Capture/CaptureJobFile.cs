@@ -172,7 +172,6 @@ public static class CaptureJobFile
                 w.WriteString("ffmpeg", s.Ffmpeg);
                 w.WriteBoolean("keepAvi", s.KeepAvi);
                 w.WriteBoolean("hashes", s.Hashes);
-                w.WriteBoolean("rehearse", s.Rehearse);
                 w.WriteNumber("warmupFrames", s.WarmupFrames);
                 w.WriteNumber("preroll", s.PrerollSeconds);
                 w.WriteNumber("pre", s.BookmarkPre);
@@ -280,9 +279,9 @@ public static class CaptureJobFile
                         errors.Add($"{at} must be true or false");
                     break;
                 case "rehearse":
-                    if (v.ValueKind is JsonValueKind.True or JsonValueKind.False)
-                        s = s with { Rehearse = v.GetBoolean() };
-                    else
+                    // [T65 hardening] Every clip is rehearsed now (CaptureRenderJob.Rehearse). The key is still
+                    // accepted, so a job file written for the earlier opt-in keeps loading; its value changes nothing.
+                    if (v.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
                         errors.Add($"{at} must be true or false");
                     break;
                 case "warmupFrames":
@@ -338,8 +337,14 @@ public sealed record CaptureRenderJob
     public CaptureView View { get; init; } = CaptureView.Auto;
     public int WarmupFrames { get; init; } = 90;
     public double PrerollSeconds { get; init; } = 1.0;
-    /// <summary>[T65] <see cref="CaptureSettings.Rehearse"/>. Optional in the file (absent = false).</summary>
-    public bool Rehearse { get; init; }
+    /// <summary>
+    /// [T65 hardening] Every render child rehearses (owner default 2026-12-17, "capture rehearsal on by default under
+    /// capture", made the only kind): a rehearsed render seeks on a later pinned frame than an unrehearsed one
+    /// (CaptureDrivePlan.RehearsalFrames), so two renders of one clip are bit-identical only if both rehearsed, and
+    /// only a rehearsal compiles every pipeline the clip draws before its first frame. Not a setting, and not read
+    /// from the file: an older job file's <c>"rehearse": false</c> is ignored.
+    /// </summary>
+    public bool Rehearse => true;
     public string ResultPath { get; init; } = "";
 
     public string ToJson()
@@ -356,7 +361,7 @@ public sealed record CaptureRenderJob
             w.WriteString("view", View.ToString());
             w.WriteNumber("warmupFrames", WarmupFrames);
             w.WriteNumber("preroll", PrerollSeconds);
-            w.WriteBoolean("rehearse", Rehearse);
+            w.WriteBoolean("rehearse", Rehearse); // informational; TryParse ignores it
             w.WriteString("result", ResultPath);
             w.WriteEndObject();
         }
@@ -387,7 +392,6 @@ public sealed record CaptureRenderJob
                 View = view,
                 WarmupFrames = r.GetProperty("warmupFrames").GetInt32(),
                 PrerollSeconds = r.GetProperty("preroll").GetDouble(),
-                Rehearse = r.TryGetProperty("rehearse", out JsonElement rehearse) && rehearse.ValueKind == JsonValueKind.True,
                 ResultPath = r.GetProperty("result").GetString() ?? "",
             };
         }

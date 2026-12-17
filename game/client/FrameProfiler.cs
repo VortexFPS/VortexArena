@@ -120,8 +120,10 @@ public partial class FrameProfiler : CanvasLayer
           // console (which early-outs while closed, but animates its scrolling conback layers while open).
           "engineoverlay", "console",
           // [T65] Video capture: the render child's hook (ready watchdog; the drive itself runs inside replay.drive)
-          // and the capture runner's poll of its worker. Both near zero, both absent outside a capture.
-          "capture", "capture.runner",
+          // and the capture runner's poll of its worker. Both near zero, both absent outside a capture. Plus the
+          // render child's particle restart watch (DeterministicParticles) and the same-frame second look at the
+          // materials of nodes that entered the tree (DeterministicShaders), both run from frame_pre_draw.
+          "capture", "capture.runner", "capture.particles", "capture.shaders",
           // The mod sandbox: one call into the guest per frame (specs/modding.md). No-op with no mod loaded,
           // but a loaded mod may legitimately spend its whole frame budget here, and that must show as its
           // own line rather than as proc:other.
@@ -198,7 +200,7 @@ public partial class FrameProfiler : CanvasLayer
     private double _snapshotClock;      // accumulates ms for the periodic snapshot
     private bool _defaultsRegistered;
 
-    private readonly Stopwatch _sessionSw = Stopwatch.StartNew();
+    private readonly Stopwatch _sessionSw = Stopwatch.StartNew(); // capture-audit: profiler session clock: what it measures
     private double SessionSeconds => _sessionSw.Elapsed.TotalSeconds;
 
     // ---- forensic frame records (the hitch-attribution ring) --------------------------------------------------
@@ -352,7 +354,7 @@ public partial class FrameProfiler : CanvasLayer
         _lastGcPauseMs = _initGcPauseMs = GC.GetTotalPauseDuration().TotalMilliseconds;
 
         ArmCensusSweep();   // first incremental sweep starts now, so the first snapshot has real numbers
-        _launchWall = DateTime.Now;
+        _launchWall = DateTime.Now; // capture-audit: profiler capture file timestamp
 
         _view = new FrameProfilerGraph { Name = "Graph", Visible = false };
         _view.SetAnchorsPreset(Control.LayoutPreset.TopLeft);
@@ -626,7 +628,7 @@ public partial class FrameProfiler : CanvasLayer
         // OverlayRedrawHz, and at once when its size changes (F11), so every capture taken with the profiler
         // on stops paying for its own picture. The numbers it shows are the same ones, a few frames older.
         var wantSize = new Vector2(GraphWidth, _expanded ? GraphHeight + 70f + ExpandedExtraHeight : GraphHeight + 70f);
-        long nowTicks = System.Diagnostics.Stopwatch.GetTimestamp();
+        long nowTicks = System.Diagnostics.Stopwatch.GetTimestamp(); // capture-audit: profiler overlay redraw throttle; the overlay is pinned off in a render child
         bool resized = wantSize != _overlaySize;
         if (resized)
         {
@@ -634,7 +636,7 @@ public partial class FrameProfiler : CanvasLayer
             _view.CustomMinimumSize = wantSize;
             _view.Size = wantSize;
         }
-        if (resized || nowTicks - _overlayDrawnAt >= System.Diagnostics.Stopwatch.Frequency / OverlayRedrawHz)
+        if (resized || nowTicks - _overlayDrawnAt >= System.Diagnostics.Stopwatch.Frequency / OverlayRedrawHz) // capture-audit: profiler overlay redraw throttle (off in a render child)
         {
             _overlayDrawnAt = nowTicks;
             _view.QueueRedraw();
@@ -1546,8 +1548,8 @@ public partial class FrameProfiler : CanvasLayer
 
     private static double BudgetMs()
     {
-        long now = System.Diagnostics.Stopwatch.GetTimestamp();
-        if (_budgetMs > 0.0 && now - _budgetReadAt < System.Diagnostics.Stopwatch.Frequency)
+        long now = System.Diagnostics.Stopwatch.GetTimestamp(); // capture-audit: profiler budget re-read throttle; only colours the profiler graph
+        if (_budgetMs > 0.0 && now - _budgetReadAt < System.Diagnostics.Stopwatch.Frequency) // capture-audit: profiler budget re-read throttle
             return _budgetMs;
         double hz = DisplayServer.ScreenGetRefreshRate();
         if (!(hz > 1.0)) hz = 60.0;   // also catches NaN (a display server that reports no rate, e.g. Xvfb)
@@ -1763,7 +1765,7 @@ internal sealed class PhaseWatchdog
             }
             long seq = Prof.FrameSeq;
             long started = Prof.FrameStartTicks;
-            double elapsed = Prof.SpanMs(Stopwatch.GetTimestamp() - started);
+            double elapsed = Prof.SpanMs(Stopwatch.GetTimestamp() - started); // capture-audit: profiler hitch sampler thread: measures frame time
             if (elapsed >= SampleThresholdMs)
             {
                 string phase = Prof.MainPhase ?? "(unscoped)";

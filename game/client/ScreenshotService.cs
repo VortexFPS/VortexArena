@@ -260,7 +260,7 @@ public partial class ScreenshotService : Node
         if (c.GetFloat("scr_screenshot_timestamp") != 0f)
         {
             // DP runs scr_screenshot_name through strftime too; for the default (no % escapes) it's a literal prefix.
-            string stamp = DateTime.Now.ToString("yyyyMMddHHmmss", CultureInfo.InvariantCulture);
+            string stamp = DateTime.Now.ToString("yyyyMMddHHmmss", CultureInfo.InvariantCulture); // capture-audit: the screenshot file name's timestamp
             string? rel = ScreenshotNamer.NextTimestamped(name + stamp, fmt, exists);
             if (rel is null)
                 Log.Info("Couldn't create the image file - already 100 shots taken this second!");

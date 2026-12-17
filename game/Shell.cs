@@ -264,7 +264,7 @@ public partial class Shell : Node
             VortexArena.Engine.Console.ConsoleCommands.EditMaplist(args, MenuState.Cvars, text => GD.Print(text),
                 map => VortexArena.Formats.Vmap.VmapMapSource.MapExists(map, MenuState.Vfs, Vmap.VmapService.FindPackage),
                 map => MapInfoCache.Supports(MapInfoCache.Get(map),
-                    GameTypes.ByName(BootGametype)?.NetName ?? "dm", MenuState.Cvars), Random.Shared));
+                    GameTypes.ByName(BootGametype)?.NetName ?? "dm", MenuState.Cvars), Random.Shared)); // capture-audit: the maplist console command shuffles the server rotation; never drawn
         MenuState.ExecServerConfig(fileName);
     }
 

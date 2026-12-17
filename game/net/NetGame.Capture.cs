@@ -78,6 +78,7 @@ public sealed partial class NetGame : Node3D
                 VideoCaptureHook.AfterStep(_capturePlan, GetTree());
                 return true;
             }
+            PreloadCaptureAssets(job, _capturePlan.SeekTarget); // [T65] the clip's models and sounds, before the rehearsal
         }
         ApplyPendingCapturePose();
 
@@ -100,6 +101,70 @@ public sealed partial class NetGame : Node3D
         }
         VideoCaptureHook.AfterStep(_capturePlan, GetTree());
         return true;
+    }
+
+    /// <summary>
+    /// [T65 hardening] Load, and render offscreen for pipeline compilation, every model and sound the clip shows, read
+    /// from the demo itself (<see cref="CaptureAssetScan"/>: a second playback of the file from the pre-roll start to
+    /// the clip end). Runs once, when the replay is ready, so the work lands in the warm-up: the plan waits for the warm
+    /// pass (<see cref="CaptureAssetsSettled"/> includes <c>GpuWarmPass.AnyRunning</c>) before the rehearsal and again
+    /// before the seek. A player model goes through the skeletal loader, so the streamed player path finds its parse
+    /// and textures cached. A failed scan only costs the head start; the rehearsal still loads what the clip draws.
+    /// <para>Runs after the capture view is applied, and nothing it throws leaves it: it is a head start, so a model
+    /// that fails to load, or a scan that trips on something unforeseen, is logged and the capture goes on. Were it to
+    /// throw before the view was set up, the view-applied latch would already be set and the clip would render from
+    /// the default camera without an error.</para>
+    /// <para>Textures load with the model that uses them (its skins), and the effect and projectile material families
+    /// are pipeline-warmed for the whole map at load (NetGame's <c>GpuWarmPass.Run</c>, which the plan's settle check
+    /// waits for), so the clip's effect ids are only logged here.</para>
+    /// </summary>
+    private void PreloadCaptureAssets(CaptureRenderJob job, double fromSeconds)
+    {
+        try
+        {
+            PreloadCaptureAssetsCore(job, fromSeconds);
+        }
+        catch (Exception ex) // best effort by design (see above): a preload failure must never cost the capture its view
+        {
+            GD.PrintErr($"[capture] preloading the clip's assets failed ({ex.GetType().Name}: {ex.Message}); "
+                        + "the rehearsal loads them instead");
+        }
+    }
+
+    private void PreloadCaptureAssetsCore(CaptureRenderJob job, double fromSeconds)
+    {
+        if (_assets is not { } assets || string.IsNullOrEmpty(_replayDemoPath))
+            return;
+        CaptureAssetList list;
+        try
+        {
+            using var scan = VortexArena.Net.Demo.DemoPlayback.OpenFile(_replayDemoPath);
+            list = CaptureAssetScan.Scan(scan, fromSeconds, job.End);
+        }
+        catch (Exception ex) when (ex is System.IO.IOException or System.IO.InvalidDataException or UnauthorizedAccessException
+                                       or ArgumentException or System.IO.EndOfStreamException)
+        {
+            GD.PrintErr($"[capture] could not scan the clip's assets ({ex.Message}); the rehearsal loads them instead");
+            return;
+        }
+        var warm = new List<Node3D>();
+        foreach (CaptureModelUse use in list.Models)
+        {
+            Node3D? node = use.Player ? assets.LoadSkeletalModel(use.Model, use.Skin)?.Root : null;
+            node ??= assets.LoadModel(use.Model, use.Skin);
+            if (node is not null)
+                warm.Add(node);
+        }
+        foreach (string sample in list.Sounds)
+            assets.LoadSound(sample);
+        if (warm.Count > 0)
+            GpuWarmPass.WarmNodes(this, warm, () =>
+            {
+                foreach (Node3D n in warm)
+                    if (IsInstanceValid(n))
+                        n.QueueFree();
+            });
+        GD.Print($"[capture] preloaded the clip's assets: {list} ({warm.Count} model node(s) rendered for pipeline warm)");
     }
 
     /// <summary>[T65] Nothing is streaming, warming or compiling: no asset can land on a frame chosen by the disk or
@@ -244,7 +309,7 @@ public sealed partial class NetGame : Node3D
             ctx.Print(reply);
             if (run)
             {
-                ctx.Print(StartCaptureRunner(_captureQueue.Jobs));
+                ctx.Print(StartCaptureRunner(_captureQueue.Jobs, CaptureCameraPins()));
                 _captureQueue.Clear();
             }
             return true;
@@ -271,12 +336,20 @@ public sealed partial class NetGame : Node3D
         return System.IO.Path.IsPathRooted(dir) ? dir : System.IO.Path.Combine(OS.GetUserDataDir(), dir);
     }
 
+    /// <summary>[T65] The session's current camera tunables (cl_actioncam_*, the follow grace, fov, chase offsets) as
+    /// pins for the capture runner, so a render child frames the clip as the preview here did, saved config or not
+    /// (<see cref="CaptureLaunch.CameraTunablePins"/>). Read from the shared client store, which the Demos menu's
+    /// export reaches without a session.</summary>
+    private static List<(string Name, string Value)> CaptureCameraPins()
+        => CaptureLaunch.CameraTunablePins(name => Menu.MenuState.Cvars is { } cv && cv.Has(name) ? cv.GetString(name) : null);
+
     /// <summary>
     /// Write the queue as a job file under <c>&lt;user&gt;/capture/</c> and start a HEADLESS capture runner on it. The
     /// runner then starts one windowed render child per clip. Note the memory: while it renders, that child is a
     /// second game client beside this one.
+    /// <paramref name="cameraPins"/> (T65) go on the runner as --cvar pins and on to every render child.
     /// </summary>
-    private static string StartCaptureRunner(IReadOnlyList<CaptureJob> jobs)
+    private static string StartCaptureRunner(IReadOnlyList<CaptureJob> jobs, IReadOnlyList<(string Name, string Value)> cameraPins)
     {
         if (s_captureRunnerProcess is { HasExited: false })
             return "a capture runner is already rendering (capture status); queue again when it is done";
@@ -284,11 +357,11 @@ public sealed partial class NetGame : Node3D
         {
             string dir = System.IO.Path.Combine(OS.GetUserDataDir(), "capture");
             System.IO.Directory.CreateDirectory(dir);
-            string stamp = DateTime.Now.ToString("yyyyMMdd-HHmmss", System.Globalization.CultureInfo.InvariantCulture);
+            string stamp = DateTime.Now.ToString("yyyyMMdd-HHmmss", System.Globalization.CultureInfo.InvariantCulture); // capture-audit: output file-name stamp, never drawn
             string jobsPath = System.IO.Path.Combine(dir, $"jobs-{stamp}.json");
             System.IO.File.WriteAllText(jobsPath, CaptureJobFile.Write(jobs));
             var psi = new System.Diagnostics.ProcessStartInfo(OS.GetExecutablePath()) { UseShellExecute = false };
-            foreach (string a in CaptureLaunch.RunnerArgs(OS.GetCmdlineArgs(), CaptureRunner.ProjectPathForChildren(), jobsPath))
+            foreach (string a in CaptureLaunch.RunnerArgs(OS.GetCmdlineArgs(), CaptureRunner.ProjectPathForChildren(), jobsPath, cameraPins))
                 psi.ArgumentList.Add(a);
             s_captureRunnerProcess = System.Diagnostics.Process.Start(psi);
             s_captureRunnerLog = jobsPath + ".log";

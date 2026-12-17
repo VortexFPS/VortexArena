@@ -847,7 +847,7 @@ public sealed partial class NetGame : Node3D
             return;
         }
         if (OnMapReconnect is { } reconnect && _client.MapTransitionReceivedAt is > 0 and var announcedAt
-            && (_client.ConnectionLost || Time.GetTicksMsec() >= announcedAt + 4000UL))
+            && (_client.ConnectionLost || Time.GetTicksMsec() >= announcedAt + 4000UL)) // capture-audit: live-server map-change reconnect deadline; a replay host announces no map change
         {
             // The reliable notice is only for this connection. Rejoin its original address once, using a
             // fresh game instance so the new map starts with clean collision, prediction and entity state.
@@ -880,8 +880,8 @@ public sealed partial class NetGame : Node3D
             return;
         }
         if (_connectDeadlineMsec == 0UL)
-            _connectDeadlineMsec = Time.GetTicksMsec() + (ulong)(ConnectTimeoutSeconds * 1000f);
-        else if (Time.GetTicksMsec() >= _connectDeadlineMsec)
+            _connectDeadlineMsec = Time.GetTicksMsec() + (ulong)(ConnectTimeoutSeconds * 1000f); // capture-audit: connect timeout: only decides when a failed connect is given up
+        else if (Time.GetTicksMsec() >= _connectDeadlineMsec) // capture-audit: connect timeout
             FailConnection("Couldn't connect to the server.");
     }
 
@@ -1484,7 +1484,7 @@ public sealed partial class NetGame : Node3D
                     voteConfig.DefineAlias(name, body);
             voteConfig.RegisterCommand("maplist", args =>
                 VortexArena.Engine.Console.ConsoleCommands.EditMaplist(args, world.Services.Cvars,
-                    text => GD.Print(text), world.Rotation.MapExists, world.Rotation.MapSupportsGametype, Random.Shared));
+                    text => GD.Print(text), world.Rotation.MapExists, world.Rotation.MapSupportsGametype, Random.Shared)); // capture-audit: the maplist console command shuffles the server rotation; never drawn
         }
         cmd.GameTypeVoteHookHandler = name => voteConfig?.ExecuteLine($"sv_vote_gametype_hook_{name}");
 
@@ -4790,8 +4790,8 @@ public sealed partial class NetGame : Node3D
         // MotionTrace (late in the frame), which added a work-time phase term to every per-frame comparison.
         // This is the reference clock the two-clock wobble detector (tools/wobble-detect.py) measures the
         // engine's reported delta against; see MotionTrace's header for what that comparison decides.
-        _mtQpcTop = System.Diagnostics.Stopwatch.GetTimestamp()
-            / (double)System.Diagnostics.Stopwatch.Frequency;
+        _mtQpcTop = System.Diagnostics.Stopwatch.GetTimestamp() // capture-audit: motion-trace instrumentation column (a log), never drawn
+            / (double)System.Diagnostics.Stopwatch.Frequency; // capture-audit: motion-trace instrumentation column
 
         float rawDt = (float)delta;
         // [r16 rubberband FIX — the conviction after the full elimination matrix] Godot's delta is the
@@ -4813,7 +4813,7 @@ public sealed partial class NetGame : Node3D
         if (_serverThread is not null)
         {
             double gateWaitMs = VortexArena.Engine.Collision.TraceService.GateWaitTicks
-                * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+                * 1000.0 / System.Diagnostics.Stopwatch.Frequency; // capture-audit: profiler mark (sim gate wait), never drawn
             VortexArena.Engine.Collision.TraceService.GateWaitTicks = 0;
             VortexArena.Common.Diagnostics.Prof.Mark("sv.gatewait_ms", gateWaitMs);
             // Bounded-tracer degradations this frame (see BoundedGateTracer): >0 on a frame means the sim
@@ -5209,7 +5209,7 @@ public sealed partial class NetGame : Node3D
                 }
                 else
                 {
-                    float nowMsec = Godot.Time.GetTicksMsec();
+                    float nowMsec = Godot.Time.GetTicksMsec(); // capture-audit: retry cadence of the live listen host's own join; not verified for a replay host (video-capture.md 11.7 Still open)
                     if (nowMsec >= _hostJoinNextRetryMsec)
                     {
                         _hostJoinNextRetryMsec = nowMsec + 1000f; // bounded: a blocked spawn no-ops, so don't spam
@@ -5329,7 +5329,7 @@ public sealed partial class NetGame : Node3D
                 // A predicted ordinary teleporter may already have applied this absolute facing.
                 float yawDiff = Mathf.Abs(Mathf.RadToDeg(Mathf.AngleDifference(
                     Mathf.DegToRad(fa.Y), Mathf.DegToRad(_lastPredictedFixAngles.Y))));
-                bool predictedSame = Time.GetTicksMsec() * 0.001f - _lastPredictedFixTime < 1f
+                bool predictedSame = Time.GetTicksMsec() * 0.001f - _lastPredictedFixTime < 1f // capture-audit: teleport fix-angle echo window: compares with a predicted stamp, and a replay predicts nothing
                     && yawDiff < 2f
                     && Mathf.Abs(Mathf.Clamp(fa.X, _pitchMinCv, _pitchMaxCv) - _lastPredictedFixAngles.X) < 2f;
                 if (!predictedSame)
@@ -5337,7 +5337,7 @@ public sealed partial class NetGame : Node3D
                     _viewAngles.X = Mathf.Clamp(fa.X, _pitchMinCv, _pitchMaxCv);
                     _viewAngles.Y = fa.Y;
                     _viewAngles.Z = 0f;
-                    _lastFixApplyTime = Time.GetTicksMsec() * 0.001f; // arm the predicted replay-echo discard window
+                    _lastFixApplyTime = Time.GetTicksMsec() * 0.001f; // arm the predicted replay-echo discard window // capture-audit: arms the predicted fix-angle echo window, read only on the prediction path
                     if (_viewModel is not null && GodotObject.IsInstanceValid(_viewModel))
                         _viewModel.NotifyTeleported();
                 }
@@ -5831,10 +5831,10 @@ public sealed partial class NetGame : Node3D
             && server.ConnectedPeerCount > (_dedicatedNoClient ? 0 : 1))
         {
             server.AnnounceMapTransition();
-            _mapTransitionDeadline = Time.GetTicksMsec() + 750UL;
+            _mapTransitionDeadline = Time.GetTicksMsec() + 750UL; // capture-audit: map-change hand-off delay on a live server; a map change ends a replay
             return;
         }
-        if (Time.GetTicksMsec() < _mapTransitionDeadline)
+        if (Time.GetTicksMsec() < _mapTransitionDeadline) // capture-audit: map-change hand-off delay
             return;
         _mapTransitionDeadline = 0;
         _pendingMap = null;
@@ -6086,7 +6086,7 @@ public sealed partial class NetGame : Node3D
             try
             {
                 string path = UserPaths.Resolve(
-                    $"motion_trace_{System.DateTime.Now:yyyyMMdd_HHmmss}.csv");
+                    $"motion_trace_{System.DateTime.Now:yyyyMMdd_HHmmss}.csv"); // capture-audit: motion-trace file-name stamp
                 _motionTrace = new System.IO.StreamWriter(path, append: false) { AutoFlush = false };
                 _motionTrace.WriteLine(
                     "t,qpc_s,qpc_top_s,frame,dt_ms,raw_dt_ms,clock_err_ms,slew_pct,ticks," +
@@ -6137,8 +6137,8 @@ public sealed partial class NetGame : Node3D
             // cam_step_xy: horizontal-only step — during a laser-jump/bhop flight arc the horizontal speed is
             // near-constant (air, no friction) while the ballistic Z sweep puts REAL energy into the felt
             // band, so the XY step is the clean wobble signal at exactly the high speeds where it's felt.
-            double qpcS = System.Diagnostics.Stopwatch.GetTimestamp()
-                / (double)System.Diagnostics.Stopwatch.Frequency;
+            double qpcS = System.Diagnostics.Stopwatch.GetTimestamp() // capture-audit: motion-trace instrumentation column
+                / (double)System.Diagnostics.Stopwatch.Frequency; // capture-audit: motion-trace instrumentation column
             NVec3 camDelta = cam - _mtPrevCam;
             float camStep = camDelta.Length();
             float camStepXy = new NVec3(camDelta.X, camDelta.Y, 0f).Length(); // quake coords: Z = up
@@ -6819,7 +6819,7 @@ public sealed partial class NetGame : Node3D
 
         // QC stuffcmd("screenshot screenshots/autoscreenshot/<map>-<matchid>.jpg"). matchid isn't networked here,
         // so disambiguate with a timestamp instead; routes through the shared `screenshot` command (RunCommand).
-        string stamp = System.DateTime.Now.ToString("yyyyMMddHHmmss", System.Globalization.CultureInfo.InvariantCulture);
+        string stamp = System.DateTime.Now.ToString("yyyyMMddHHmmss", System.Globalization.CultureInfo.InvariantCulture); // capture-audit: autoscreenshot file-name stamp
         string map = string.IsNullOrEmpty(_map) ? "map" : _map;
         RunCommand?.Invoke($"screenshot screenshots/autoscreenshot/{map}-{stamp}.jpg");
     }
@@ -7505,7 +7505,7 @@ public sealed partial class NetGame : Node3D
             // rather than the crosshair. Fed per frame because the pointer, the zoom and the axis can all
             // change between frames, and a stale ray would pick where the mouse used to be.
             FeedOrthoInput();
-            TickEditorAutosave(Time.GetTicksMsec() / 1000.0);
+            TickEditorAutosave(Time.GetTicksMsec() / 1000.0); // capture-audit: map editor autosave cadence: editor sessions only
 
             // (E6) Apply what other mappers submitted. Here, on the main thread, because this is where the
             // document is written from — the packet thread only queues.
@@ -7582,7 +7582,7 @@ public sealed partial class NetGame : Node3D
         RefreshEditorWorld();
         if (_editorLights is not null && GodotObject.IsInstanceValid(_editorLights) && _camera is not null)
         {
-            _editorLights.Update(_camera.GlobalPosition, Menu.MenuState.Cvars, (float)Time.GetTicksMsec() / 1000f);
+            _editorLights.Update(_camera.GlobalPosition, Menu.MenuState.Cvars, (float)Time.GetTicksMsec() / 1000f); // capture-audit: map editor light preview: editor sessions only
             // Per-frame, not once at build: the environment is owned by the WorldEnvironment NODE (_worldEnv),
             // which may not exist yet when the first world is built, and the GI/ambient cvars are things a
             // mapper changes mid-session. ApplyEnvironment itself no-ops when nothing changed.
@@ -7605,7 +7605,7 @@ public sealed partial class NetGame : Node3D
                     _editorMapVersion = -1;
                     _bakedShadowsStale = false;
                     GD.Print($"[EditorLighting] lightmap atlas bake: {Vmap.EditorLightBake.RaysTraced:N0} rays in "
-                        + $"{Time.GetTicksMsec() - _bakeClock} ms "
+                        + $"{Time.GetTicksMsec() - _bakeClock} ms " // capture-audit: map editor bake timing log
                         + $"({bakedAtlas.Charts.Count:N0} charts, {bakedAtlas.PageCount} pages @ {bakedAtlas.PageSize}px, "
                         + $"luxel={bakedAtlas.LuxelSize:0.#}u, p99={bakedAtlas.EncodeRange:F1}, "
                         + $"filled {Vmap.EditorLightBake.FilledSamples:N0} buried luxels)");
@@ -7613,7 +7613,7 @@ public sealed partial class NetGame : Node3D
                 else
                 {
                     GD.Print($"[EditorLighting] bake: {Vmap.EditorLightBake.RaysTraced:N0} rays in "
-                        + $"{Time.GetTicksMsec() - _bakeClock} ms (background)");
+                        + $"{Time.GetTicksMsec() - _bakeClock} ms (background)"); // capture-audit: map editor bake timing log
                     GD.Print($"[EditorLighting] encode range p99={Vmap.EditorLightBake.EncodeRange:F1}, "
                         + $"filled {Vmap.EditorLightBake.FilledSamples:N0} black samples, "
                         + $"{_pendingTraceCount:N0} occluders");
@@ -10625,7 +10625,7 @@ public sealed partial class NetGame : Node3D
                         b2 => b2.SubmodelIndex == 0 || !_editor.PickIndex.HiddenSubmodels.Contains(b2.SubmodelIndex))
                     : null;
                 Vmap.EditorLightBake.RaysTraced = 0;
-                _bakeClock = Time.GetTicksMsec();
+                _bakeClock = Time.GetTicksMsec(); // capture-audit: map editor bake timing log
                 bool bounce = Menu.MenuState.Cvars is not { } bc2
                     || string.IsNullOrEmpty(bc2.GetString(Vmap.EditorLighting.CvarBakeBounce))
                     || bc2.GetFloat(Vmap.EditorLighting.CvarBakeBounce) != 0f;
@@ -10660,11 +10660,11 @@ public sealed partial class NetGame : Node3D
             _editor.Document!, _assets.Assets, surfaceOptions, lit, lightmapAtlas: activeAtlas);
         if (_editorLights is { Baking: true } && !_atlasBakePending)
             GD.Print($"[EditorLighting] bake: {Vmap.EditorLightBake.RaysTraced:N0} shadow rays in "
-                + $"{Time.GetTicksMsec() - _bakeClock} ms");
+                + $"{Time.GetTicksMsec() - _bakeClock} ms"); // capture-audit: map editor bake timing log
         if (_atlasBakePending)
         {
             _atlasBakePending = false;
-            _bakeClock = Time.GetTicksMsec();
+            _bakeClock = Time.GetTicksMsec(); // capture-audit: map editor bake timing log
             _pendingTraceCount = _pendingTrace?.OccluderCount ?? 0;
             Vmap.EditorLightBake.Begin(_editorLights!.BakeLights, _pendingTrace, _pendingBounce, _pendingBounces);
             _pendingTrace = null;
@@ -10678,7 +10678,7 @@ public sealed partial class NetGame : Node3D
         {
             _bakePending = false;
             Vmap.EditorLightBake.Deferred = false;
-            _bakeClock = Time.GetTicksMsec();
+            _bakeClock = Time.GetTicksMsec(); // capture-audit: map editor bake timing log
             // Now arm the REAL bake — traced shadows, dirt and bounce — for the worker.
             _pendingTraceCount = _pendingTrace?.OccluderCount ?? 0;
             Vmap.EditorLightBake.Begin(_editorLights!.BakeLights, _pendingTrace, _pendingBounce, _pendingBounces);
@@ -12682,7 +12682,7 @@ public sealed partial class NetGame : Node3D
             string dir = Vmap.VmapService.EditorOutputDirectory();
             System.IO.Directory.CreateDirectory(dir);
 
-            string stamp = DateTime.UtcNow.ToString("yyyy-MM-dd HH:mm:ss",
+            string stamp = DateTime.UtcNow.ToString("yyyy-MM-dd HH:mm:ss", // capture-audit: map editor export stamp
                 System.Globalization.CultureInfo.InvariantCulture);
 
             System.IO.File.WriteAllText(System.IO.Path.Combine(dir, $"{_map}.waypoints"), net.SaveToText(stamp));
@@ -14077,7 +14077,7 @@ public sealed partial class NetGame : Node3D
 
         if (_carrier is not null && _carrier.FixAngle)
         {
-            float now = Time.GetTicksMsec() * 0.001f;
+            float now = Time.GetTicksMsec() * 0.001f; // capture-audit: prediction-path fix-angle echo window; a replay predicts nothing
             // REPLAY-ECHO GUARD: the reconcile replay re-simulates the unacked ticks every frame, and near a
             // warpzone seam a replay from a post-warp base can spuriously re-cross a zone the server never did —
             // stamping a BACK-ROTATED facing (observed live: predicted 172 re-stamped right after the correct
@@ -14396,7 +14396,7 @@ public sealed partial class NetGame : Node3D
     {
         int ping = _client?.PingMs ?? 0;
         _fireSoundLedger.EchoWindow = Math.Clamp(ping * 0.002f + 0.35f, 0.4f, 2f);
-        return Time.GetTicksMsec() * 0.001f;
+        return Time.GetTicksMsec() * 0.001f; // capture-audit: fire-sound ledger: pairs predicted shots with their echo; a replay predicts none, so nothing is dropped
     }
 
     /// <summary>The active weapon's id + primary fire sound + refire interval, or false when it can't be predicted

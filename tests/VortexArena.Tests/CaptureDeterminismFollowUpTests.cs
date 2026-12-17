@@ -37,9 +37,10 @@ public sealed class CaptureDeterminismFollowUpTests
         Assert.StartsWith("// TIME in a comment", rewritten);
         // The declaration follows render_mode (never between shader_type and render_mode), exactly once.
         int mode = rewritten.IndexOf("render_mode", StringComparison.Ordinal);
-        int decl = rewritten.IndexOf("global uniform float va_capture_time;", StringComparison.Ordinal);
+        int decl = rewritten.IndexOf(CaptureShaderTime.Declaration, StringComparison.Ordinal);
         Assert.True(decl > mode);
-        Assert.Equal(decl, rewritten.LastIndexOf("global uniform float va_capture_time;", StringComparison.Ordinal));
+        Assert.Equal(decl, rewritten.LastIndexOf("global uniform float va_capture_time;", StringComparison.Ordinal)
+                           - CaptureShaderTime.Declaration.IndexOf("global", StringComparison.Ordinal));
         Assert.True(decl < rewritten.IndexOf("void fragment", StringComparison.Ordinal));
     }
 
@@ -53,7 +54,7 @@ public sealed class CaptureDeterminismFollowUpTests
     public void Shader_Time_Rewrite_Works_Without_A_Render_Mode_And_For_Particle_Shaders()
     {
         string spatial = CaptureShaderTime.Rewrite("shader_type spatial;\nvoid vertex() { VERTEX.y += TIME; }\n");
-        Assert.Equal("shader_type spatial;\nglobal uniform float va_capture_time;\nvoid vertex() { VERTEX.y += va_capture_time; }\n", spatial);
+        Assert.Equal("shader_type spatial;\n" + CaptureShaderTime.Declaration + "\nvoid vertex() { VERTEX.y += va_capture_time; }\n", spatial);
         string particles = CaptureShaderTime.Rewrite("shader_type particles;\nvoid process() { VELOCITY.x = TIME; }\n");
         Assert.Contains("global uniform float va_capture_time;", particles);
         Assert.Contains("VELOCITY.x = va_capture_time;", particles);
@@ -68,6 +69,7 @@ public sealed class CaptureDeterminismFollowUpTests
             try
             {
                 PresentationDeterminism.Disable();
+                CaptureShaderTime.MarkUniformRegistered();
                 Assert.Same(code, CaptureShaderTime.Apply(code)); // live play: Godot's TIME, untouched
                 PresentationDeterminism.Enable(() => 0);
                 Assert.Contains(CaptureShaderTime.Uniform, CaptureShaderTime.Apply(code));
@@ -75,6 +77,7 @@ public sealed class CaptureDeterminismFollowUpTests
             finally
             {
                 PresentationDeterminism.Disable();
+                CaptureShaderTime.ResetRegistrationForTests();
             }
         }
         Assert.Equal(0f, CaptureShaderTime.Publish(0));
@@ -183,40 +186,39 @@ public sealed class CaptureDeterminismFollowUpTests
     }
 
     // ---------------------------------------------------------------------------------------------
-    //  The rehearsal setting
+    //  The rehearsal: every render rehearses (T65 hardening; the opt-in's spellings still parse)
     // ---------------------------------------------------------------------------------------------
 
     [Fact]
-    public void Rehearse_Reaches_The_Render_Job_From_The_Flag_The_Cvar_And_The_Job_File()
+    public void Every_Render_Job_Rehearses_And_The_Old_Opt_In_Spellings_Still_Parse()
     {
-        Assert.False(new CaptureSettings().Rehearse); // off by default: it about doubles the render time
-
+        // The flag is accepted and changes nothing; no cvar is registered for it any more.
         CaptureCommandLine cl = CaptureCommandLine.Parse(
             new[] { "--playdemo", "m.xgd", "--capture", "out.avi", "--capture-rehearse" },
             new CaptureSettings(), d => "/demos/" + d, _ => null, Path.GetTempPath());
         Assert.Empty(cl.Errors);
-        Assert.True(Assert.Single(cl.Jobs).Settings.Rehearse);
+        Assert.Single(cl.Jobs);
+        Assert.DoesNotContain(CaptureCvars.All, c => c.Name == "capturevideo_rehearse");
 
-        Assert.True(CaptureCvars.FromLookup(n => n == CaptureCvars.Rehearse ? "1" : null).Rehearse);
-        Assert.False(CaptureCvars.FromLookup(n => n == CaptureCvars.Rehearse ? "0" : null).Rehearse);
-        Assert.Contains(CaptureCvars.All, c => c.Name == "capturevideo_rehearse" && c.Default == "0");
-
+        // A job file written for the opt-in still loads; "rehearse": false changes nothing, a non-boolean is an error.
         const string json = """{ "version": 1, "demo": "m.xgd", "defaults": { "rehearse": true }, "jobs": [ { "out": "a.avi" }, { "out": "b.avi", "rehearse": false } ] }""";
         Assert.True(CaptureJobFile.TryParse(json, "/b", new CaptureSettings(), d => "/demos/" + d, out var jobs, out var errors),
             string.Join("; ", errors));
-        Assert.True(jobs[0].Settings.Rehearse);
-        Assert.False(jobs[1].Settings.Rehearse);
-        // The runner's own job file round-trips it.
-        Assert.True(CaptureJobFile.TryParse(CaptureJobFile.Write(jobs), "/b", new CaptureSettings(), d => d, out var again, out _));
-        Assert.Equal(jobs.Select(j => j.Settings.Rehearse), again.Select(j => j.Settings.Rehearse));
+        Assert.Equal(2, jobs.Count);
+        Assert.DoesNotContain("rehearse", CaptureJobFile.Write(jobs));
+        Assert.False(CaptureJobFile.TryParse("""{ "version": 1, "demo": "m.xgd", "jobs": [ { "out": "a.avi", "rehearse": 1 } ] }""",
+            "/b", new CaptureSettings(), d => d, out _, out errors));
+        Assert.Contains(errors, e => e.Contains("rehearse", StringComparison.Ordinal));
 
-        var render = new CaptureRenderJob { Demo = "/d.xgd", Start = 1, End = 2, Rehearse = true, ResultPath = "/r.json" };
-        Assert.True(CaptureRenderJob.TryParse(render.ToJson(), out CaptureRenderJob parsed, out string? error), error);
+        // The render job always rehearses, whatever an older file said.
+        var render = new CaptureRenderJob { Demo = "/d.xgd", Start = 1, End = 2, ResultPath = "/r.json" };
+        Assert.True(render.Rehearse);
+        string off = render.ToJson().Replace("\"rehearse\": true", "\"rehearse\": false", StringComparison.Ordinal);
+        Assert.Contains("\"rehearse\": false", off);
+        Assert.True(CaptureRenderJob.TryParse(off, out CaptureRenderJob parsed, out string? error), error);
         Assert.True(parsed.Rehearse);
-        // A render job written before the field existed still parses, as "no rehearsal".
-        string old = render.ToJson().Replace("\"rehearse\": true,", "", StringComparison.Ordinal);
-        Assert.DoesNotContain("rehearse", old);
-        Assert.True(CaptureRenderJob.TryParse(old, out parsed, out error), error);
-        Assert.False(parsed.Rehearse);
+        string absent = render.ToJson().Replace("\"rehearse\": true,", "", StringComparison.Ordinal);
+        Assert.True(CaptureRenderJob.TryParse(absent, out parsed, out error), error);
+        Assert.True(parsed.Rehearse);
     }
 }

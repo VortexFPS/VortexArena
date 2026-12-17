@@ -558,7 +558,7 @@ public sealed partial class ServerNet : IDisposable
     // Wall time, not world time: a download must keep moving and a timeout must keep counting while the sim
     // is paused or slowed (slowmo 0), and the offer flow's rate limits are per real second.
     private static double WallSeconds =>
-        System.Diagnostics.Stopwatch.GetTimestamp() / (double)System.Diagnostics.Stopwatch.Frequency;
+        System.Diagnostics.Stopwatch.GetTimestamp() / (double)System.Diagnostics.Stopwatch.Frequency; // capture-audit: download and offer rate limits: network only
 
     /// <summary>Once per host step: send the offer frames and file pieces that are due, apply the offer
     /// timeouts, and drop the peers the offer flow says must go. A no-op without a mod.</summary>
@@ -891,7 +891,7 @@ public sealed partial class ServerNet : IDisposable
         _world.RefreshZeroInput();   // the default InputProvider's shared zero input follows the live tick too
         // The engine keeps wall-clock APIs out of the sim source (DeterminismTests) — the host injects the clock.
         _world.Simulation.WallClock ??= static () =>
-            System.Diagnostics.Stopwatch.GetTimestamp() / (double)System.Diagnostics.Stopwatch.Frequency;
+            System.Diagnostics.Stopwatch.GetTimestamp() / (double)System.Diagnostics.Stopwatch.Frequency; // capture-audit: live sim backlog pacing; a capture steps the replay playhead by the drive's fixed step
         _world.Simulation.BacklogDropSeconds =
             (string.IsNullOrWhiteSpace(cv.GetString("sv_overload_timedrop")) || cv.GetFloat("sv_overload_timedrop") != 0f)
                 ? 0.1f : 0f;

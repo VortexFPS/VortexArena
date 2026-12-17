@@ -83,9 +83,9 @@ internal sealed class ServerThread : IDisposable
         // 72 Hz ticks as are due (identical to the single-threaded drive — we just supply the real delta here
         // instead of Godot's _Process delta). We spin/sleep to ~1 ms granularity so the cadence is tight without
         // busy-burning a core.
-        var sw = Stopwatch.StartNew();
+        var sw = Stopwatch.StartNew(); // capture-audit: threaded server tick pacing; a render child runs the server single-threaded
         long lastTicks = sw.ElapsedTicks;
-        double tickFreq = Stopwatch.Frequency;
+        double tickFreq = Stopwatch.Frequency; // capture-audit: threaded server tick pacing (never in a render child)
 
         try
         {

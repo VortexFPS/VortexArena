@@ -100,7 +100,7 @@ public static class SdfBakeCli
 
         SdfGenParams p = prms ?? new SdfGenParams();
 
-        var sw = System.Diagnostics.Stopwatch.StartNew();
+        var sw = System.Diagnostics.Stopwatch.StartNew(); // capture-audit: the --bake-sdf command-line tool; never runs in a game
         SdfField field;
         try
         {

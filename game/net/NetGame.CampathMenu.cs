@@ -55,6 +55,6 @@ public sealed partial class NetGame : Node3D
         string reply = queue.Execute(DemoScriptCatalog.ExportCaptureArgs(demoPath, script), context, out _);
         if (queue.Jobs.Count == 0)
             return reply;
-        return StartCaptureRunner(queue.Jobs);
+        return StartCaptureRunner(queue.Jobs, CaptureCameraPins());
     }
 }

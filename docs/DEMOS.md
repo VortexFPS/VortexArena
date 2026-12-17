@@ -150,7 +150,7 @@ What a render child is given, and refuses:
 | `--capture-keep-avi` | Keep the trimmed AVI after a transcode. |
 | `--capture-hashes` | Also write `<out>.frames.txt`: a SHA-256 per frame (picture and sound). Two captures of the same clip should produce identical files; `diff` them to check. |
 | `--capture-warmup <frames>`, `--capture-preroll <seconds>` | See above. |
-| `--capture-rehearse` | Play each clip once, uncaptured, before rendering it, so every model, sound, texture and shader the clip shows is loaded and compiled before its first frame (see "Repeatable renders"). About doubles the render time. Cvar `capturevideo_rehearse`, job-file key `rehearse`. |
+| `--capture-rehearse` | Accepted and ignored: every clip is now rehearsed (played once, uncaptured, before it is rendered; see "Repeatable renders"). The job-file key `rehearse` is likewise accepted and ignored, and the `capturevideo_rehearse` cvar is gone. |
 | `--capture-batch <jobs.json>` | Many clips; the flags above become the batch's base settings. |
 
 Beside the output, while a clip renders: `<name>.capture-raw.avi` (the whole movie), `<name>.capture-job.json`
@@ -196,7 +196,6 @@ alias clipit "capture here clip 10 4; capture run"
 Cvars (saved): `capturevideo_fps` (60), `capturevideo_width`/`_height` (0 = window), `capturevideo_format`
 (mp4), `capturevideo_view` (auto), `capturevideo_ffmpeg` (ffmpeg), `capturevideo_quality` (0.75),
 `capturevideo_dir` (`videos`, under the user data folder; relative console outputs go there),
-`capturevideo_rehearse` (0; 1 = play each clip once uncaptured first),
 `demo_bookmark_pre` (10) / `demo_bookmark_post` (5; both registered by the bookmark work, T78, and read with
 those defaults until then). The command-line runner has no cvar store: it reads these
 from the saved `config.cfg` and from `--cvar` pins.
@@ -230,16 +229,31 @@ What the capture does for it (spec `video-capture.md` §11.7):
   clock (frames since the seek) instead of the wall clock while capturing. So do animated surfaces: scrolling and
   rotating textures, animated (flipbook) textures, waving and bulging surfaces, water and warp-zone ripples, which
   normally run on the engine's own clock (the frames since the game started, which differ between two renders).
+  That includes shaders that come with a scene or a model file rather than from the game's code, as long as the
+  material is on its node when the node appears, is set in the same frame, or is set before the capture's seek; a
+  material a scene script swaps in on a later frame during the clip itself keeps the engine clock until the next
+  seek.
+- **Particles.** Every particle system gets a fixed seed, steps on a fixed pattern of captured frames (once per
+  frame, or every other frame for a 30 fps system in a 60 fps capture: a system whose own rate divides the capture
+  rate keeps it), and pre-warms (`preprocess`) for a fixed number of steps. A particle effect that is part of a scene restarts with a new seed at
+  the capture's seek and whenever the scene restarts it, so it looks the same at a given clip frame in every
+  render.
+- **The camera you previewed.** The capture runs in a fresh game process that reads only your saved settings, so
+  the session that starts it passes its current camera and view settings along (the action camera's
+  `cl_actioncam_*`, the follow camera's re-acquire grace, `fov`, first or third person (`chase_active`) and the chase
+  offsets, spectator angle smoothing, view bob, roll and kick, zoom, and the weapon model's settings): a capture
+  frames the clip the way the preview did, saved or not.
 - **What a seek resets.** Besides the effects themselves, a seek drops the choices that were drawn once and kept
   (a frozen player's ice look, the intermission music pick, control-point icon wobble) and restarts the particle
   clock and the particle count carry-over, so what was on screen before the capture's seek leaves no trace.
-- **No asset lands at a machine-dependent moment.** The seek waits until the streaming and warm-up queues are empty
-  (at most 120 s, then it seeks anyway and logs a warning), and an asset first needed mid-clip loads on the frame
-  that asks for it (no time budgets during a capture). Shader pipelines are the exception: the GPU driver compiles
-  them in the background, and Godot draws with a generic shader until it is done. For a clip that shows something
-  the warm-up did not (a player model, an effect or a map area seen for the first time), use `--capture-rehearse`:
-  the clip is played once first, so everything it needs is loaded and compiled before its first frame. A rehearsed
-  render seeks on a later fixed frame, so it repeats other rehearsed renders of the clip, not unrehearsed ones.
+- **No asset lands at a machine-dependent moment.** Before anything else the capture reads the clip's span of the
+  demo and loads every model and sound it shows, rendering the models offscreen once so their shaders compile.
+  Then it **rehearses**: it plays the pre-roll and the clip once, uncaptured, so whatever the list missed (an effect's
+  shader, a map area seen for the first time) is loaded and compiled too. The seek waits until the streaming and
+  warm-up queues are empty (at most 120 s, then it seeks anyway and logs a warning), and an asset first needed
+  mid-clip loads on the frame that asks for it (no time budgets during a capture). Every render rehearses, which
+  about doubles the render time; it is not optional any more, because a rehearsed render seeks on a later fixed
+  frame and so only repeats other rehearsed renders.
 - **Pinned seek frame.** The replay world's clock runs from the moment the replay starts, and things such as item
   spin follow it. The capture therefore seeks on a fixed frame, 30 s of frames after the start, so that clock reads
   the same at the clip in every render. A replay that needs longer than that to load and warm up still renders
@@ -252,10 +266,19 @@ What the capture does for it (spec `video-capture.md` §11.7):
   no clock but the replay's: a script's camera is a function of demo time, and the interactive action camera steps
   on a fixed 0.1 s grid of it. A source audit (`CaptureDeterminismAuditTests`) keeps it that way.
 
-What is still not promised: identical movies across different GPUs, drivers, operating systems or builds (the GPU
-computes particles and shading in its own floating point); mods (`cl_allow_mods 1`; a mod's CPU budget is measured
-in wall time); without `--capture-rehearse`, anything whose shader the driver first compiles during the clip; and
-the sources the spec lists as unverified until someone compares two real renders with `--capture-hashes`.
+**What is and is not bit-identical**
+
+| | Same machine, same build | Another GPU, driver, OS or build |
+|---|---|---|
+| Playhead, camera, world clock, effects spawned, sounds started, HUD | identical | identical (pure arithmetic on the CPU) |
+| Particle bursts, trails, scene particles | identical | may differ (the GPU simulates them in its own floating point) |
+| Animated surfaces, lighting, shading | identical | may differ (GPU rounding) |
+| The sound mix | Movie Maker's lockstep mix; expected identical, not yet compared | may differ |
+| A clip with client mods on (`cl_allow_mods 1`) | not promised (a mod's CPU budget is wall time) | not promised |
+| Legacy `.dem` playback | capture not offered yet | |
+
+Nothing here has been checked against two real renders yet: compare two runs with `--capture-hashes` before
+relying on it (the spec keeps the list of what was only reasoned about).
 
 A render child that stops responding is stopped by the runner within about three minutes (it prints a heartbeat
 line every 20 s; the runner stops a child that prints nothing for 180 s), so a hung render does not hold its

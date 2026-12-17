@@ -65,9 +65,95 @@ public static class CaptureLaunch
         "showfps", "cl_showfps", "showposition", "cl_showposition", "cl_frameprofiler",
     };
 
-    /// <summary>The parent arguments a child inherits (see the class note).</summary>
-    public static List<string> Passthrough(IReadOnlyList<string> parentArgs)
+    /// <summary>
+    /// [T65 hardening] The view settings that change how a followed player's view is framed, beside the camera's own
+    /// tunables: first or third person (<c>chase_active</c>), the spectator angle smoothing, view-height and stair
+    /// smoothing, view bob, roll and kick, idle sway, the death tilt and death/event chase, zoom, and the weapon
+    /// model's presence, scale and follow/lean/bob motion. An explicit list rather than prefixes, so what a capture
+    /// command line can carry is reviewed here. Every entry is a number (a switch or an amount). Declared before <see cref="CameraTunables"/>, whose
+    /// initializer reads it (static initializers run in text order).
+    /// </summary>
+    public static readonly string[] ViewTunables =
     {
+        "chase_active", "cl_spectate_smoothangles", "cl_smoothviewheight", "cl_stairsmoothspeed",
+        "cl_bob", "cl_bob2", "cl_bob2cycle", "cl_bob2smooth", "cl_bobcycle", "cl_bobfall", "cl_bobfallcycle",
+        "cl_bobfallminspeed", "cl_bob_limit", "cl_bob_limit_heightcheck", "cl_bob_limit_heightcheck_dontcrosswatersurface",
+        "cl_bobup", "cl_bob_velocity_limit",
+        "cl_bobmodel", "cl_bobmodel_classic", "cl_bobmodel_forward", "cl_bobmodel_side", "cl_bobmodel_speed", "cl_bobmodel_up",
+        "cl_followmodel", "cl_followmodel_side_highpass", "cl_followmodel_side_limit", "cl_followmodel_side_lowpass",
+        "cl_followmodel_side_speed", "cl_followmodel_up_highpass", "cl_followmodel_up_limit", "cl_followmodel_up_lowpass",
+        "cl_followmodel_up_speed", "cl_followmodel_velocity_absolute",
+        "cl_leanmodel", "cl_leanmodel_side_highpass", "cl_leanmodel_side_limit", "cl_leanmodel_side_lowpass",
+        "cl_leanmodel_side_speed", "cl_leanmodel_up_highpass", "cl_leanmodel_up_limit", "cl_leanmodel_up_lowpass",
+        "cl_leanmodel_up_speed",
+        "cl_rollangle", "cl_rollspeed", "cl_rollkillspeed", "v_kickpitch", "v_kickroll", "v_kicktime", "v_idlescale",
+        "v_deathtilt", "v_deathtiltangle",
+        "cl_eventchase_death", "cl_eventchase_distance", "cl_eventchase_frozen", "cl_eventchase_speed",
+        "cl_zoomfactor", "cl_zoomspeed", "cl_velocityzoom_enabled", "cl_velocityzoom_factor", "cl_velocityzoom_speed",
+        "cl_velocityzoom_time", "cl_velocityzoom_type",
+        "r_drawviewmodel", "cl_viewmodel_scale",
+    };
+
+    /// <summary>
+    /// [T65 hardening] The camera and director tunables a capture's camera reads: every <c>cl_actioncam_*</c> cvar (the
+    /// action camera, and a camera script's <c>action</c> shots), the follow director's re-acquire grace, the view's
+    /// field of view and the chase offsets. A replay previews with the values of the session the user is in; a render
+    /// child is a fresh process that reads only the saved config, so an unsaved change (or a cvar that is never saved,
+    /// like <c>cl_camera_follow_grace</c>) would frame the movie differently from the preview. The session that starts
+    /// the capture therefore pins its current values on the runner's command line (<see cref="CameraTunablePins"/>,
+    /// <see cref="RunnerArgs"/>), and <see cref="Passthrough"/> carries them on to every render child. The view
+    /// settings that frame a followed player's view (<see cref="ViewTunables"/>) travel the same way.
+    /// </summary>
+    public static IReadOnlyList<string> CameraTunables { get; } = BuildCameraTunables();
+
+    private static string[] BuildCameraTunables()
+    {
+        var names = new SortedSet<string>(StringComparer.Ordinal)
+        {
+            "cl_camera_follow_grace", "fov", "chase_back", "chase_up", "chase_front", "chase_overhead", "chase_pitchangle",
+        };
+        foreach (Camera.ActionCamSettings.CvarInfo cvar in Camera.ActionCamSettings.Cvars)
+            names.Add(cvar.Name);
+        foreach (string name in ViewTunables)
+            names.Add(name);
+        return names.ToArray();
+    }
+
+    /// <summary>The longest cvar value a camera pin carries; every tunable is a number, so anything longer is junk.</summary>
+    public const int MaxPinValueLength = 32;
+
+    /// <summary>
+    /// [T65 hardening] The <c>--cvar</c> pins for <see cref="CameraTunables"/> from <paramref name="lookup"/> (the starting
+    /// session's cvar store; null = not registered there). Only finite numbers travel: a tunable the session does not
+    /// have, an empty value or anything that is not a number is left to the child's own config, so the command line
+    /// can never carry an argument a cvar would not accept. In <see cref="CameraTunables"/> order.
+    /// </summary>
+    public static List<(string Name, string Value)> CameraTunablePins(Func<string, string?> lookup)
+    {
+        ArgumentNullException.ThrowIfNull(lookup);
+        var pins = new List<(string, string)>();
+        foreach (string name in CameraTunables)
+        {
+            string? value = lookup(name)?.Trim();
+            if (string.IsNullOrEmpty(value) || value.Length > MaxPinValueLength
+                || !double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out double v) || !double.IsFinite(v))
+                continue;
+            pins.Add((name, value));
+        }
+        return pins;
+    }
+
+    /// <summary>The parent arguments a child inherits (see the class note). <paramref name="cameraPins"/> ([T65
+    /// hardening], <see cref="CameraTunablePins"/>) replace any <c>--cvar</c> or <c>+set</c>/<c>+seta</c> of the same cvar in
+    /// <paramref name="parentArgs"/> (a <c>+set</c> runs after boot and would undo a <c>--cvar</c> pin) and are appended as
+    /// <c>--cvar</c> pins.</summary>
+    public static List<string> Passthrough(IReadOnlyList<string> parentArgs,
+        IReadOnlyList<(string Name, string Value)>? cameraPins = null)
+    {
+        var pinned = new HashSet<string>(StringComparer.Ordinal);
+        if (cameraPins is not null)
+            foreach ((string name, _) in cameraPins)
+                pinned.Add(name);
         var kept = new List<string>();
         for (int i = 0; i < parentArgs.Count; i++)
         {
@@ -79,6 +165,11 @@ public static class CaptureLaunch
             }
             else if (a == "--cvar" && i + 2 < parentArgs.Count)
             {
+                if (pinned.Contains(parentArgs[i + 1]))
+                {
+                    i += 2; // superseded by the camera pin below
+                    continue;
+                }
                 kept.Add(a);
                 kept.Add(parentArgs[++i]);
                 kept.Add(parentArgs[++i]);
@@ -91,7 +182,7 @@ public static class CaptureLaunch
                 while (i + 1 < parentArgs.Count && parentArgs[i + 1].Length > 0 && parentArgs[i + 1][0] != '+'
                        && !parentArgs[i + 1].StartsWith("--", StringComparison.Ordinal))
                     command.Add(parentArgs[++i]);
-                if (a is "+set" or "+seta" && command.Count >= 3 && !IsPinned(command[1]))
+                if (a is "+set" or "+seta" && command.Count >= 3 && !IsPinned(command[1]) && !pinned.Contains(command[1]))
                     kept.AddRange(command);
             }
             else if (CaptureCommandLine.TakesValue(a) || a is "--playdemo" or "--port" or "--write-movie" or "--fixed-fps"
@@ -101,6 +192,13 @@ public static class CaptureLaunch
                 i++; // drop the flag and its value
             }
         }
+        if (cameraPins is not null)
+            foreach ((string name, string value) in cameraPins)
+            {
+                kept.Add("--cvar");
+                kept.Add(name);
+                kept.Add(value);
+            }
         return kept;
     }
 
@@ -147,8 +245,11 @@ public static class CaptureLaunch
         return a;
     }
 
-    /// <summary>A headless capture runner over a job file (what the console's <c>capture run</c> starts).</summary>
-    public static List<string> RunnerArgs(IReadOnlyList<string> parentArgs, string? projectPath, string jobsPath)
+    /// <summary>A headless capture runner over a job file (what the console's <c>capture run</c> starts).
+    /// <paramref name="cameraPins"/>: the starting session's camera tunables (<see cref="CameraTunablePins"/>); the runner
+    /// passes them to every render child through <see cref="Passthrough"/>.</summary>
+    public static List<string> RunnerArgs(IReadOnlyList<string> parentArgs, string? projectPath, string jobsPath,
+        IReadOnlyList<(string Name, string Value)>? cameraPins = null)
     {
         var a = new List<string>();
         if (!string.IsNullOrEmpty(projectPath))
@@ -157,7 +258,7 @@ public static class CaptureLaunch
             a.Add(projectPath);
         }
         a.Add("--headless");
-        a.AddRange(Passthrough(parentArgs));
+        a.AddRange(Passthrough(parentArgs, cameraPins));
         a.Add(CaptureCommandLine.FlagBatch);
         a.Add(jobsPath);
         return a;

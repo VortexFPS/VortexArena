@@ -63,7 +63,7 @@ public partial class IdleWarmer : Node
             return;
         }
 
-        var sw = Stopwatch.StartNew();
+        var sw = Stopwatch.StartNew(); // capture-audit: the live frame budget; under capture a fixed item count runs instead (CaptureItemsPerFrame)
         // [T65] Under a video capture the pace is a COUNT per frame, not a wall-clock budget: how many items a
         // millisecond budget fits depends on the machine, and an item enqueued during a clip (nothing stops that)
         // would land on a frame chosen by the CPU. A fixed count makes the frame each item runs on a function of the

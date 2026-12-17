@@ -247,6 +247,10 @@ What the capture does for it (spec `video-capture.md` §11.7):
   visuals.
 - **In-process link** between the replay host and its viewer (above), and no wall-clock limit on how many server
   ticks a frame may run.
+- **The camera reads only demo time.** Camera paths (`--capture-script`, including `action` and `director` shots)
+  and the camera directors (`--capture-view director:action`, follow, free fly) draw no random numbers and read
+  no clock but the replay's: a script's camera is a function of demo time, and the interactive action camera steps
+  on a fixed 0.1 s grid of it. A source audit (`CaptureDeterminismAuditTests`) keeps it that way.
 
 What is still not promised: identical movies across different GPUs, drivers, operating systems or builds (the GPU
 computes particles and shading in its own floating point); mods (`cl_allow_mods 1`; a mod's CPU budget is measured

@@ -164,6 +164,46 @@ public sealed class CaptureDeterminismAuditTests
             + "allowlist them): " + string.Join(", ", offenders));
     }
 
+    /// <summary>
+    /// [T65 x T75 x T79] The camera that frames a captured clip: the directors (free fly, follow, action camera), the
+    /// camera-path evaluator, its shot sources and the scripted director, the legacy override, and the game code that
+    /// drives them in a replay or a capture. None of it may draw random numbers AT ALL (seeded or not: a camera that
+    /// needs variety must derive it from demo time) or read a clock other than the one it is handed (the entity
+    /// render clock / demo time in <c>CameraContext</c>, the host's frame dt, which Movie Maker fixes under capture).
+    /// So, unlike the visual code above, there is no allowlist: with this, a <c>--capture-script</c> or
+    /// <c>--capture-view director:action</c> render needs neither the seeded visual streams nor the capture clock
+    /// for its camera, because the camera reads neither kind of input.
+    /// </summary>
+    [Fact]
+    public void Camera_Directors_And_Camera_Paths_Read_No_Randomness_And_No_Wall_Clock()
+    {
+        string src = Path.Combine(TestPaths.RepoRoot, "src");
+        if (!HaveSources || !Directory.Exists(src))
+            return;
+        var files = new List<string>();
+        foreach (string dir in new[] { "VortexArena.Net/Camera", "VortexArena.Net/Cinematic" })
+            files.AddRange(Directory.EnumerateFiles(Path.Combine(src, dir), "*.cs", SearchOption.AllDirectories));
+        files.Add(Path.Combine(src, "VortexArena.Legacy/Replay/LegacyCamera.cs"));
+        foreach (string f in new[] { "client/CameraDirectorHost.cs", "client/CampathDriver.cs", "client/SpectatorCamera.cs",
+                     "hud/CinematicEditor.cs", "net/NetGame.Camera.cs", "net/NetGame.Campath.cs", "net/NetGame.CampathEditor.cs",
+                     "net/NetGame.CampathMenu.cs", "legacy/LegacyGame.Campath.cs" })
+            files.Add(Path.Combine(GameDir, f));
+        var anyRandom = new Regex(@"\bRandom\b|VisualRandom|GD\.Rand", RegexOptions.CultureInvariant);
+        var offenders = new List<string>();
+        int scanned = 0;
+        foreach (string f in files)
+        {
+            Assert.True(File.Exists(f), $"the camera audit lists a file that is gone: {f}");
+            string code = Code(f);
+            scanned++;
+            int r = anyRandom.Matches(code).Count, w = WallClock.Matches(code).Count;
+            if (r + w > 0)
+                offenders.Add($"{Path.GetRelativePath(TestPaths.RepoRoot, f).Replace('\\', '/')}: {r} random, {w} wall clock");
+        }
+        Assert.True(scanned > 20, $"only {scanned} camera files scanned");
+        Assert.True(offenders.Count == 0, "camera code must be a function of the time it is handed: " + string.Join(", ", offenders));
+    }
+
     [Fact]
     public void The_Audit_Sees_What_It_Bans()
     {

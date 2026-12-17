@@ -468,6 +468,15 @@ sound resolver, the shader generators, the mod layer, `DpAudio`) and fails on an
 `new Random()`, `GD.Rand*`) and on any wall-clock read beyond a reviewed per-file allowlist (each entry says why it
 cannot change a frame).
 
+**The camera** *(integrated 2026-12-17, feature-demo-merge)*. Camera paths (T75: the evaluator, every shot source
+including T79's `action`, `ScriptedDirector`) and the camera directors (free fly, follow, the action camera, the
+legacy override) draw no random numbers, seeded or not, and read no clock: their time is the `CameraContext` the host
+hands them (the entity render clock, mapped to demo time for a script) and the host's frame dt, which Movie Maker
+fixes at 1/fps. So they need neither the visual streams nor `VisualClock`; verified, not changed.
+`CaptureDeterminismAuditTests.Camera_Directors_And_Camera_Paths_Read_No_Randomness_And_No_Wall_Clock` scans them
+with no allowlist; `ActionShotSourceTests.Capture_Script_With_Action_Shots_Renders_The_Same_Twice` renders a
+`--capture-script` binding with action shots forward, again and backward to identical poses.
+
 **Shader clocks.** Godot's built-in `TIME` counts every engine frame since the process started; under Movie Maker
 that is (frames so far) × step, and the frames before the drive starts (boot, the loading curtain, frame-yielding
 loads) differ between renders, so Q3 surface animation (`tcMod scroll/turb/rotate/stretch/page`, `animMap`,

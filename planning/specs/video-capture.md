@@ -369,7 +369,7 @@ factory and `CaptureCameraSeam.ScriptSpanResolver`. The binding is a `ScriptedDi
 playhead), with the render clock mapped to demo time through `DemoPlayback.DemoSecondsAtReplayTime`. **Decision on
 the open question:** a script job with neither `range` nor `bookmark` captures the script's span (first shot start
 to last shot end, clamped to the demo as any range), not the whole demo; the runner logs "the script covers a-b".
-An explicit range or bookmark still wins. Legacy `.dem` capture does not exist, so a script capture is `.xgd` only.
+An explicit range or bookmark still wins. Legacy `.dem` capture came later (§11.8); a script capture over a `.dem` loads the script through `campath_load` in the legacy render child.
 
 ### 11.5 Bookmarks (V2b)
 
@@ -442,7 +442,7 @@ thread, the faithful particle simulation on its worker (`ParticleSimRunner`), do
 thread with no worker run in flight. A reseed issued while a run is in flight (the capture's seek, a teardown's
 `Unseed`) therefore reaches the particles at the next `Begin`, a point fixed by the call order, never by thread
 timing. The legacy presentation shares `EffectSystem` and the faithful particle backend with the native one, so its
-effects draw from these streams too (legacy `.dem` capture is still not offered).
+effects draw from these streams too (legacy `.dem` capture, §11.8, seeds them at its seek).
 
 **What a discontinuity resets** (beyond the transient clear of §7, so nothing drawn or counted before the capture's
 seek reaches the clip): the cosmetic ice blocks and their cached frame choice (`CosmeticModelLayer.ClearTransients`),
@@ -577,6 +577,45 @@ rehearsal when asked for) into the raw AVI, which the trim drops; budget that di
   an owner call (it about doubles the render time).
 - Mods: a mod's per-call CPU budget is wall time (`cl_allow_mods 0` for captures is the safe setting).
 - Audio: the identical-sound start offset is seeded; the mix itself is Movie Maker's lockstep, not compared yet.
-- Legacy `.dem` capture is not offered (capture is native demos only). Its presentation already draws from the
-  seeded streams through the shared `EffectSystem`, but its own clocks were not audited.
+- Legacy `.dem` capture: offered since §11.8; its presentation's own clocks were not audited (see there).
+
+### 11.8 Capturing a legacy `.dem` (T65 x T75, 2026-12-17)
+
+Owner decision 2026-12-17 ("Camera-path editor UX": `.dem` script list + export, which needs `.dem` capture). The
+runner, the job file, the trim, the transcode and the watchdogs are unchanged; what differs is the render child.
+
+- **Launch** (`CaptureLaunch`): a demo ending in `.dem` goes to the child as `--legacy-demo <path>` instead of
+  `--playdemo`. `--legacy-data` travels (the child needs the Xonotic data; else the saved `legacy_xonotic_data`);
+  `--legacy-menu`, `--legacy-connect/-map/-gametype/-bots` and `--legacy-demo` itself are dropped. The runner reads a
+  `.dem`'s length from `DpDemoIndex.Scan` (no build gate) and gives it no bookmarks (`LegacyAwareMarkers`).
+- **Drive** (`game/legacy/LegacyGame.Capture.cs`, profiler scope `legacy.capture`, nested in `legacy`): the same
+  `CaptureDrivePlan` as the native replay, stepped before the session's frame, over `LegacyCaptureTimeline`
+  (`src/VortexArena.Legacy/Replay/`). Before the plan's seek the recording plays on the frame clock (a held
+  DarkPlaces playback would never read its signon); the seek always **restarts** the recording
+  (`LegacyDemoTimeline.Seek(t, restart: true)`, with the warm-up), so the client program's state at the clip is a
+  function of the recording alone; from then on the session stays paused and only `LegacyDemoTimeline.AdvanceTo`
+  moves it, landing on each frame's demo time exactly (`FastForwardDemo`, not quiet, then the frame clock resumes).
+  The frame clock itself (`LegacyGame.Now`) is the movie's in a render child: one 1/fps step per process frame.
+- **Seeds**: the client program's RNG and `gettime` are seeded from the recording as in any legacy timeline
+  (`DpDemoIndex.Seed`, `LegacyDemoTimeline.Deterministic`); at the seek the visual streams and Godot's generator
+  are reseeded from `VisualSeed.ForCapture(recording seed, job)`, after the seek's transient clear.
+- **Camera** (`LegacyCaptureView`, Godot-free): pinned for the whole capture after the seek (`cl_camera_director`
+  overridden, input cut, `camera_director`/`camera_follow`/`demo_restart`/`campath_*` refused by
+  `CapturePlayheadGuard`). `auto` = the recording's own view; `follow:<name|n>` resolves on the scoreboard at the
+  clip's start; `director:<name>` and a script watch the lowest-numbered player; a script loads through
+  `campath_load` and fails the job if it has no shots.
+- **Action shots** over a `.dem` cannot be time-pure (`LegacyEntitySampler` answers "now" only); the capture uses
+  `LiveActionShots` (the interactive action camera stepped at the playhead, cinematic §15). Under the fixed step
+  it is a function of the frames from the seek on, so two renders of one job agree; a different clip start (or
+  a preview sought into a shot) can cut differently. Making the legacy sampler time-addressable within a rebuild
+  window was not done: the DarkPlaces session holds one state, and a second session per lookup would double the
+  memory of a render child.
+- **What is not promised bit-identical for a `.dem`** (beyond §11.7's list): the legacy presentation's own clocks
+  (sky scroll, model lerp, its light styles) and the QuakeC VM's float paths have not been audited the way the
+  native ones were; the `.dem` capture inherits `PresentationDeterminism` (process-wide) and the shared
+  `EffectSystem`/particle streams, but no harness compares two legacy renders. `LegacyCaptureTimelineTests` shows
+  that the recording's state (entities, stats, program memory) at each clip frame does not depend on the frames
+  before the seek or on the frame length; the picture needs `--capture-hashes` on a real engine.
+- Tests: `LegacyCaptureTimelineTests`, `LegacyCaptureViewTests`, `LegacyDemoCaptureLaunchTests`,
+  `CaptureDemoStagingTests`.
 

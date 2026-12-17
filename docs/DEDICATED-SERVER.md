@@ -201,6 +201,9 @@ arrives it boots its viewer server on the match's **map**, which must be install
 packages as the match server). A map change on the match server is a new stream: the relay reboots its viewer
 server on the new map and viewers reconnect, as on any map change. If the uplink drops, viewers keep the
 buffered picture and the stream resumes, with the same buffer and recording, when the server is back within 60 s.
+The picture freezes for the length of the outage, then picks up at the configured delay (the gap itself is
+skipped, not played). If the server is not back within 60 s the stream ends: its recording is closed and complete,
+`relay_status` says "ended", and viewers can still rewind through what was received.
 
 | Cvar (relay) | Default | What it does |
 |---|---|---|
@@ -211,7 +214,7 @@ buffered picture and the stream resumes, with the same buffer and recording, whe
 | `sv_relay_dvr_viewers` | `16` | How many viewers may be paused or rewound at once. Each one costs a playback of its own; the rest stay live (and are told why). |
 | `sv_relay_buffer_mb` | `256` | Memory cap for the buffered match. The delay is always kept: the rewind window shrinks first. |
 | `sv_relay_catchup` | `1` | Playback rate (1 to 1.25) while the relay catches up after the delay was shortened. `1` = the built-in 2 % drift correction only. |
-| `sv_relay_record` | `1` | Record each match to `demos/relay_<date>_<map>.xgd` (the **undelayed** stream; play it like any demo). |
+| `sv_relay_record` | `1` | Record each match to `demos/relay_<date>_<map>.xgd` (the **undelayed** stream; play it like any demo). An existing file is never overwritten: a second recording with the same name gets `_2`, `_3`, ... |
 
 **The delay.** The match server sets it (`sv_relay_delay`, never below `sv_relay_delay_min`; `0` is live).
 Making it longer mid-match pauses the relay's picture until the buffer covers it. Making it shorter never
@@ -234,6 +237,9 @@ it shows the uplink (connected, in flight, resyncs). The server browser shows a 
 match server and relay can read the undelayed match. Run the relay next to the match server, or over a VPN or
 tunnel. Whoever runs the relay sees the undelayed match; the delay protects against spectators, not against the
 relay's operator. Firewall the uplink port to the match server's address as well as setting `sv_relay_upstream`.
+With `sv_relay_upstream` set, any other address is refused the moment it connects; without it, one network can
+hold at most two unfinished handshakes, and a network whose connections stay silent is made to wait (up to 30 s)
+before its next one is looked at, so a stranger cannot fill the uplink port and keep the match server out.
 
 **Port collisions (agents, take note):** `--port <n>` (DP `-port`) binds the hosted listen server off the
 stock 26000. When 26000 is already held by ANOTHER live instance, the new host's `CreateServer` fails but

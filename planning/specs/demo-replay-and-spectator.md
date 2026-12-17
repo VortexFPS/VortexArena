@@ -1184,9 +1184,17 @@ gets it for free.
 
 - **Transport** (`RelayUplink`, `RelayIngest`; ENet adapters in `game/net/RelayEnet.cs`). The relay listens for
   its match server on a port of its own (`sv_relay_listen_port`, default 26010, `--relay-listen`), separate
-  from the viewers' game port. It admits one stream at a time (`Busy` to the rest), throttles failed
-  handshakes per network with the join-password throttle (`RateLimited`), drops a connection that has not
-  finished the handshake in 10 s, and optionally accepts only `sv_relay_upstream` (`--relay <address>`).
+  from the viewers' game port. It admits one stream at a time (`Busy` to the rest, checked again when a
+  handshake completes and at the stream header, so two servers racing in a resume window cannot both feed it),
+  throttles failed handshakes per network with the join-password throttle (`RateLimited`), and optionally
+  accepts only `sv_relay_upstream` (`--relay <address>`).
+  **The port's slots cannot be squatted** (review round, 2026-12-17): any other address is refused the moment it
+  connects, before it sends a byte; a network may hold at most 2 open handshakes (a third connection is dropped
+  on connect); a connection silent for 10 s is aborted and counted against its network like a wrong key, so a
+  network that keeps doing it waits up to 30 s before each next connection is looked at; a refused peer that
+  does not finish closing is aborted after 2 s. The listener has 32 slots. Each connection feeds only the stream
+  it opened: frames from a connection that no longer owns the current stream are refused, and only the feeding
+  connection's loss marks the stream disconnected.
 - **Back-pressure.** The relay acks the bytes it has received; the server keeps at most 4 MiB unacknowledged
   in flight and stages the rest. Past 8 MiB staged, it drops the backlog's frames (markers and roster entries
   survive) and forces a keyframe, which resynchronizes the relay completely. The sim never blocks on the link.
@@ -1195,7 +1203,13 @@ gets it for free.
   keyframe followed by every sticky state block (the uplink sink keeps the newest block per channel while the
   link is down), so a relay that comes up mid-match has a scoreboard at once. A link that drops and comes
   back within 60 s with the same map resumes the same stream (same buffer, same recording); a clock that went
-  backwards (the map restarted) starts a new one.
+  backwards (the map restarted) starts a new one. While the link is coming up (or after a back-pressure drop) the
+  sink holds every tap that is not the forced keyframe itself: an event or marker encoded then would carry the
+  tick before the gap. State blocks ride the keyframe's re-emit; the partial tick's events are part of the gap.
+- **The end of a stream.** When the 60 s pass with no server back, the stream ends (`RelayStream.Ended`): its
+  recording is finalized (index and trailer written, so a later crash of the relay cannot truncate it),
+  `relay_status` says so, and viewers keep the buffered match. A server that returns after that starts a new
+  stream.
 
 - **Mutual authentication** (`RelayAuth`, `RelayUplinkHandshake`, `RelayListenerHandshake`). The server proves
   the key so nobody else can push a fake match into the relay. The relay proves it back so the server never
@@ -1239,7 +1253,13 @@ gets it for free.
   (`sv_relay_buffer_mb`) shrinks the rewind window first. `RelayLiveClock` is the shared playhead: it never
   goes backwards and never jumps; it holds while the delay grows, and drains a shortened delay at
   `sv_relay_catchup` (1 to 1.25×, default 1) with an always-on 2 % drift correction for link jitter (owner
-  may prefer another default; see §18.12).
+  may prefer another default; see §18.12). **A hole in the feed is stepped over** (`RelayLiveClock.SkipGap`):
+  after a blip the stream resumes with a gap in server time; when the next frame after the playhead is more than
+  1 s ahead, the playhead moves up to it (never past the delayed target). The hole holds no frame, event or
+  marker, so nothing is skipped or shown early, and the delay is back to its setting as soon as the playhead
+  reaches the gap, rather than staying a blip's length too long for a long time.
+- **Roster catch-up obeys the delay too.** A late joiner's roster entry is stamped with the newest frame's time
+  and joins the header roster (which name lookups and the marker list read) only when the playhead reaches it.
 
 ### 18.5 Per-viewer DVR (F2, implemented)
 
@@ -1261,7 +1281,7 @@ Teleported. A viewer's marker generations keep rising across detach and re-attac
 drops a real seek. Speeds above 1× at the live edge are refused with a reason. A detached viewer whose instant
 falls out of the window is moved to the oldest instant with a Seek marker. `ServerNet` routes per viewer
 (`IReplayPeerRouter`, `ServerNet.Relay.cs`): entities, score blocks, match clock and events come from the
-viewer's own source when it has one. Caps: `sv_relay_dvr_viewers` (default 16) detached at once, the rest stay
+viewer's own source when it has one, and so does the Onslaught radar graph. Caps: `sv_relay_dvr_viewers` (default 16) detached at once, the rest stay
 live and are told why; `sv_relay_dvr_seconds` (default 600) of rewind. The viewer count itself is the relay
 host's ordinary slot count (`maxplayers` + `sv_maxspectators`), not a separate cvar. The §15 decoded-keyframe
 cache shared between viewers is NOT built: each detached viewer decodes from its own keyframe (§18.12).
@@ -1284,7 +1304,8 @@ ticks, the event id remap), which is why F2 waits for T76.
 
 The relay records the stream it receives to `.xgd` with the same `DemoRecorder` frame codec. That is the
 **undelayed** stream (the delay is a presentation rule, and the file is for afterwards), and it is written as
-frames arrive. As built (`RelayRecorder`, `sv_relay_record`, `demos/relay_<date>_<map>.xgd`): frames are
+frames arrive. As built (`RelayRecorder`, `sv_relay_record`, `demos/relay_<date>_<map>.xgd`, with `_2`, `_3`, ...
+when that name is taken: a recording is never overwritten): frames are
 written as received, never re-encoded; the trailer (keyframe index, final roster with catch-up, markers, loop
 index and sound list read from the event frames, models read from keyframes) is completed like the recorder's.
 A resumed stream keeps writing the same file. A match server with `sv_autodemo` keeps its own recording. The relay copy is the one spectators
@@ -1404,7 +1425,13 @@ stream id (format v3, T78).
   handshake timeout, back-pressure drop and keyframe resync, spectator chat policy and rate limit both ends,
   team chat never in the feed, state blocks on a late link, the relay recording, and an end-to-end loopback:
   server sink fan-out → uplink → ingest → buffer → viewers, compared with the server's own recording at the
-  same instant). The harness drives the Godot-free half; `ServerNet`'s per-viewer routing and the ENet
+  same instant; the first frame after a relink or a resync checked on the wire to be a keyframe), and the review
+  round's `RelayIngestHardeningTests` (refusal on connect, the per-network handshake cap, silent connections
+  throttled and aborted, the close grace, the upstream getting in under a flood, two servers racing a resume
+  window, a dead stream finalized, a return after it, taps held across a relink, an overflow inside the keyframe
+  write, recording names that never collide), `RelayGapAndRosterTests` (the gap skip, roster gating) and
+  `DemoGoldenBytesTests` (a recording byte-identical to the pre-split recorder's, by SHA-256). The harness drives
+  the Godot-free half; `ServerNet`'s per-viewer routing and the ENet
   adapters are exercised only in a real run (manual checklist in the F2 report).
 
 ### 18.12 What F2 left open
@@ -1416,7 +1443,6 @@ stream id (format v3, T78).
 - **Catch-up default.** `sv_relay_catchup` defaults to 1 (drift correction only); the spec allowed up to 1.25×
   opt-in. An owner call whether to default higher.
 - **Shared decoded-keyframe cache** (§15) between DVR viewers: not built; each detached viewer decodes alone.
-- **Per-viewer radar links:** a DVR viewer gets the live Onslaught radar graph, not its own instant's.
 - **Viewer UI:** a remote relay viewer has the console commands only; the replay control bar is local-replay
   only (it reads the host's playback). A client-side bar over the server timeline needs a small state message.
 - **Untapped messages** (§18.10): the same gaps as demos.

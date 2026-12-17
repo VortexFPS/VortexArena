@@ -431,14 +431,22 @@ campath line (`CampathPicker.Command`), so it undoes and binds like the console:
 [firstperson]`, `campath_shot add action <id>`, `campath_shot set <n> subject <id>`, `campath_key set sel lookat
 <id>`, and the new `campath_shot set <n> lookat <who|none>` (every key of a cinematic/static shot). `campath_players`
 prints the same list. `campath_key set` now edits the key object in place, so the selection survives Set here and
-look-at. The picker is in the native editor only: `campath_edit` over a `.dem` is not built (console there).
+look-at. Over a `.dem`, `campath_edit` opens a compact panel (`game/hud/CampathPickerPanel.cs`, profiler scope
+`campath.panel`) with the same popups (`CinematicEditorPopup` over `ICampathPanel`): the picker, the look-at toggles,
+Save As / Load, + Key, key selection, preview, undo. Not there: the keyframe strip and the editor key layer (both
+hang off the native replay bar). Its buttons type campath lines into the session's console, as a bind does, so the
+recording still cannot forge them; `campath_edit cursor` swaps pointing and flying.
 
 **Save As / Load** (`CampathFileDialog`, Godot-free). Save As: name validation (`IsValidName`: a plain file name,
 not starting with `.`, none of `/ \ : * ? < > | " ; $` or control characters, at most 64 characters), a suggested name, and an overwrite confirmation (`PlanSaveAs`); Load:
 the scripts bound to the playing demo (`DemoScriptCatalog`, autosaves and mismatches marked), the
 discard-unsaved confirmation (`LoadCommands`: the second `campath_load` line the command layer already asks for),
 and rename (`RenameCommand` → the new `campath_rename <name> <newname>`: rewrites the script's `name` and never
-overwrites another file; the session follows a rename of its own file).
+overwrites another file; the session follows a rename of its own file). The listed script's own file name goes into
+that line too, so it must pass `IsValidName` (a shared script named with a quote or `;` is not renamed from the
+dialog). A case-only rename counts only a file stored under exactly the new name as "another file"
+(`CampathCommands.FileExistsExactCase`): on a case-sensitive file system `take` → `Take` is refused when both exist,
+on a case-insensitive one it goes through a temporary name, which is put back if the write fails.
 
 **Per-export settings** (`CaptureExportForm`, Godot-free; `game/menu/dialogs/DialogDemoExport.cs`). Size, fps, format,
 quality, span (script / whole demo / from-to / bookmark) and camera (script / action / auto), seeded from the

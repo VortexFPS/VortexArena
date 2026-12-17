@@ -278,6 +278,13 @@ What differs from a native demo:
 - **The seek starts the recording again.** Every capture seek replays the recording from its start to the clip
   (with the timeline's warm-up), so what the client program holds at the clip is the recording's alone, not
   something the loading frames before the seek did. Long recordings take a moment longer to seek.
+- **Level changes.** For a recording that changes map, the render first jumps to the clip's map and waits there
+  for its models to load before the clip's seek, and the seek reads the earlier maps through without loading them.
+  So a clip on the second map starts on a loaded scene, as one on the first does. (While the seek reads an earlier
+  map through, that map's client program traces against the clip's map; it is replaced at the next map change.)
+- **The camera from the first frame.** Until the clip's seek the render shows the recording's own view, whatever
+  your `cl_camera_director` is; at the seek the chosen camera takes over with a cut (no blend into the clip) and
+  the action camera starts with nothing remembered, so its picks repeat between renders.
 - **Action shots.** A script's `action` shots over a `.dem` (and `director:action`) use the interactive action
   camera stepped at each frame's demo time, not the time-pure one a native replay has: a `.dem` can only be asked
   about "now". Within one render that is still a function of the frames, so two renders of a clip agree; but a clip
@@ -432,5 +439,9 @@ runner's log is under `<user>/capture/`. A `.dem` inside a package is first copi
 `<user>/capture/demos/<hash>/<name>.dem` (by content, so the same demo is copied once; its file name is kept, so
 the script's binding still matches). Delete that folder to reclaim the space.
 
-Not in this build: a numeric keyframe table in the menu, and the in-replay editor (`campath_edit`) over a `.dem`
-(the `campath_*` commands, including `campath_players`, work there).
+Over a `.dem`, `campath_edit` opens a smaller panel: the player picker (+ Follow…, + Action…, Subject…), the
+look-at toggles, + Key and key selection, Save As… / Load… (with rename), Preview, Undo / Redo. It has no keyframe
+strip and no editor keys (those need the native replay bar); `campath_edit cursor` swaps between pointing at the
+panel and flying the camera.
+
+Not in this build: a numeric keyframe table in the menu.

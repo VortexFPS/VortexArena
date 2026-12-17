@@ -71,8 +71,8 @@ DarkPlaces playback only knows "now", so chase smoothing is off, a blend looks b
 shot is the interactive action camera stepped at the playhead (its cuts depend on where you started playing). A
 script saved over a `.dem` records `"kind": "dem"` and warns when loaded over an `.xgd` (and the other way round).
 The recording itself cannot run campath commands. `campath_players` lists who a shot can follow or look at.
-The in-replay editor (`campath_edit`) is native-only for now; the Demos menu lists a `.dem`'s scripts and plays it
-with one.
+`campath_edit` opens a smaller panel over a `.dem`: the player picker, look-at toggles and Save As / Load (no
+keyframe strip). The Demos menu lists a `.dem`'s scripts and plays it with one.
 
 **Video capture of a `.dem`** works through the same capture runner as native demos (the Demos menu's
 **Export video…**, or `--playdemo path/to/x.dem --capture out.mp4`): the render child plays the recording in this

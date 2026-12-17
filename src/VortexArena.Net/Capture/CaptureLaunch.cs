@@ -66,13 +66,43 @@ public static class CaptureLaunch
     };
 
     /// <summary>
+    /// [T65 hardening] The view settings that change how a followed player's view is framed, beside the camera's own
+    /// tunables: first or third person (<c>chase_active</c>), the spectator angle smoothing, view-height and stair
+    /// smoothing, view bob, roll and kick, idle sway, the death tilt and death/event chase, zoom, and the weapon
+    /// model's presence, scale and follow/lean/bob motion. An explicit list rather than prefixes, so what a capture
+    /// command line can carry is reviewed here. Every entry is a number (a switch or an amount). Declared before <see cref="CameraTunables"/>, whose
+    /// initializer reads it (static initializers run in text order).
+    /// </summary>
+    public static readonly string[] ViewTunables =
+    {
+        "chase_active", "cl_spectate_smoothangles", "cl_smoothviewheight", "cl_stairsmoothspeed",
+        "cl_bob", "cl_bob2", "cl_bob2cycle", "cl_bob2smooth", "cl_bobcycle", "cl_bobfall", "cl_bobfallcycle",
+        "cl_bobfallminspeed", "cl_bob_limit", "cl_bob_limit_heightcheck", "cl_bob_limit_heightcheck_dontcrosswatersurface",
+        "cl_bobup", "cl_bob_velocity_limit",
+        "cl_bobmodel", "cl_bobmodel_classic", "cl_bobmodel_forward", "cl_bobmodel_side", "cl_bobmodel_speed", "cl_bobmodel_up",
+        "cl_followmodel", "cl_followmodel_side_highpass", "cl_followmodel_side_limit", "cl_followmodel_side_lowpass",
+        "cl_followmodel_side_speed", "cl_followmodel_up_highpass", "cl_followmodel_up_limit", "cl_followmodel_up_lowpass",
+        "cl_followmodel_up_speed", "cl_followmodel_velocity_absolute",
+        "cl_leanmodel", "cl_leanmodel_side_highpass", "cl_leanmodel_side_limit", "cl_leanmodel_side_lowpass",
+        "cl_leanmodel_side_speed", "cl_leanmodel_up_highpass", "cl_leanmodel_up_limit", "cl_leanmodel_up_lowpass",
+        "cl_leanmodel_up_speed",
+        "cl_rollangle", "cl_rollspeed", "cl_rollkillspeed", "v_kickpitch", "v_kickroll", "v_kicktime", "v_idlescale",
+        "v_deathtilt", "v_deathtiltangle",
+        "cl_eventchase_death", "cl_eventchase_distance", "cl_eventchase_frozen", "cl_eventchase_speed",
+        "cl_zoomfactor", "cl_zoomspeed", "cl_velocityzoom_enabled", "cl_velocityzoom_factor", "cl_velocityzoom_speed",
+        "cl_velocityzoom_time", "cl_velocityzoom_type",
+        "r_drawviewmodel", "cl_viewmodel_scale",
+    };
+
+    /// <summary>
     /// [T65 hardening] The camera and director tunables a capture's camera reads: every <c>cl_actioncam_*</c> cvar (the
     /// action camera, and a camera script's <c>action</c> shots), the follow director's re-acquire grace, the view's
     /// field of view and the chase offsets. A replay previews with the values of the session the user is in; a render
     /// child is a fresh process that reads only the saved config, so an unsaved change (or a cvar that is never saved,
     /// like <c>cl_camera_follow_grace</c>) would frame the movie differently from the preview. The session that starts
     /// the capture therefore pins its current values on the runner's command line (<see cref="CameraTunablePins"/>,
-    /// <see cref="RunnerArgs"/>), and <see cref="Passthrough"/> carries them on to every render child.
+    /// <see cref="RunnerArgs"/>), and <see cref="Passthrough"/> carries them on to every render child. The view
+    /// settings that frame a followed player's view (<see cref="ViewTunables"/>) travel the same way.
     /// </summary>
     public static IReadOnlyList<string> CameraTunables { get; } = BuildCameraTunables();
 
@@ -84,6 +114,8 @@ public static class CaptureLaunch
         };
         foreach (Camera.ActionCamSettings.CvarInfo cvar in Camera.ActionCamSettings.Cvars)
             names.Add(cvar.Name);
+        foreach (string name in ViewTunables)
+            names.Add(name);
         return names.ToArray();
     }
 

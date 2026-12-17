@@ -21,6 +21,11 @@ public sealed partial class CaptureHardeningTests
         Assert.Contains("cl_camera_follow_grace", CaptureLaunch.CameraTunables); // never saved: only a pin carries it
         Assert.Contains("fov", CaptureLaunch.CameraTunables);
         Assert.DoesNotContain("cl_camera_director", CaptureLaunch.CameraTunables); // the capture pins its own director
+        // The view settings that frame a followed player's view (review 2026-12-17): first/third person, smoothing, bob.
+        foreach (string view in new[] { "chase_active", "cl_spectate_smoothangles", "cl_smoothviewheight", "cl_bob", "v_kicktime",
+                                        "cl_followmodel", "cl_zoomfactor", "r_drawviewmodel" })
+            Assert.Contains(view, CaptureLaunch.CameraTunables);
+        Assert.Equal(CaptureLaunch.CameraTunables.Count, CaptureLaunch.CameraTunables.Distinct(StringComparer.Ordinal).Count());
         Assert.Equal(CaptureLaunch.CameraTunables.OrderBy(n => n, StringComparer.Ordinal), CaptureLaunch.CameraTunables);
     }
 
@@ -67,6 +72,31 @@ public sealed partial class CaptureHardeningTests
         Assert.Contains("--cvar fov 110", childLine);
         Assert.Single(AllIndexes(childLine, "cl_actioncam_distance"));
         Assert.DoesNotContain("--headless", childLine);
+    }
+
+    [Fact]
+    public void Every_View_Tunable_Is_A_Cvar_The_Game_Reads()
+    {
+        // A name that nothing reads would only lengthen the command line; catch a typo or a rename.
+        string src = string.Join("\n", new[] { "src", "game" }.SelectMany(d =>
+            System.IO.Directory.EnumerateFiles(System.IO.Path.Combine(TestPaths.RepoRoot, d), "*.cs", System.IO.SearchOption.AllDirectories))
+            .Where(f => !f.Replace('\\', '/').Contains("/obj/", StringComparison.Ordinal)
+                        && !f.EndsWith("CaptureLaunch.cs", StringComparison.Ordinal))
+            .Select(System.IO.File.ReadAllText));
+        foreach (string name in CaptureLaunch.ViewTunables)
+            Assert.True(src.Contains("\"" + name + "\"", StringComparison.Ordinal), $"{name} is pinned but nothing in src/ or game/ reads it");
+    }
+
+    [Fact]
+    public void A_Third_Person_Preview_Pins_Chase_Active_On_The_Render_Child()
+    {
+        // The reviewer's case: `set chase_active 1` unsaved, then `capture run`. The child must render third person.
+        var session = new Dictionary<string, string> { ["chase_active"] = "1", ["cl_spectate_smoothangles"] = "0" };
+        List<(string Name, string Value)> pins = CaptureLaunch.CameraTunablePins(n => session.TryGetValue(n, out string? v) ? v : null);
+        string child = string.Join(' ', CaptureLaunch.RenderChildArgs(CaptureLaunch.RunnerArgs(Array.Empty<string>(), null, "/j.json", pins),
+            null, "/d.xgd", "/raw.avi", 60, default, "/job.json"));
+        Assert.Contains("--cvar chase_active 1", child);
+        Assert.Contains("--cvar cl_spectate_smoothangles 0", child);
     }
 
     [Fact]

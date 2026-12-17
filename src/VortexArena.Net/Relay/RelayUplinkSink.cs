@@ -35,7 +35,8 @@ public sealed class RelayUplinkSink : IDemoSink, IDemoFrameOutput
 
     // The newest block on each sticky state channel, kept while disabled too: ServerNet's tap hands a block over only
     // when it CHANGES, so a link that comes up mid-match would otherwise show no scoreboard until the next frag.
-    private readonly Dictionary<DemoStateChannel, byte[]> _latestStates = new();
+    // [T78 recorder gaps] Keyed like the encoder's (one per channel, one per player on PlayerView); a tombstone drops the key.
+    private readonly Dictionary<(DemoStateChannel Channel, int Key), byte[]> _latestStates = new();
     private bool _resendStates;
 
     // Set when the sink is turned on or drops its backlog, cleared by the next RecordTick (which writes the forced
@@ -149,8 +150,8 @@ public sealed class RelayUplinkSink : IDemoSink, IDemoFrameOutput
             {
                 // Right behind the (forced) keyframe: every sticky block the feed has not carried yet.
                 _resendStates = false;
-                foreach (KeyValuePair<DemoStateChannel, byte[]> kv in _latestStates)
-                    _encoder.RecordState(kv.Key, kv.Value);
+                foreach (KeyValuePair<(DemoStateChannel Channel, int Key), byte[]> kv in _latestStates)
+                    _encoder.RecordState(kv.Key.Channel, kv.Value);
             }
         }
     }
@@ -173,8 +174,15 @@ public sealed class RelayUplinkSink : IDemoSink, IDemoFrameOutput
     {
         lock (_sync)
         {
-            if (!_latestStates.TryGetValue(channel, out byte[]? last) || !block.SequenceEqual(last))
-                _latestStates[channel] = block.ToArray();
+            var key = (Channel: channel, Key: DemoLiveState.KeyOf(channel, block));
+            if (DemoLiveState.IsTombstone(channel, block))
+            {
+                _latestStates.Remove(key);
+                if (!_enabled || _awaitingKeyframe)
+                    _encoder.ForgetState(channel, key.Key); // not written now, and not re-emitted after the keyframe
+            }
+            else if (!_latestStates.TryGetValue(key, out byte[]? last) || !block.SequenceEqual(last))
+                _latestStates[key] = block.ToArray();
             if (_enabled && !_awaitingKeyframe)
                 _encoder.RecordState(channel, block);
         }

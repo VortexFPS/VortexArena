@@ -49,9 +49,10 @@ public enum DemoEventKind : byte
 /// 2026-12-16): <c>FlushEffects</c> → EventBundle, <c>FlushSounds</c> → SoundBundle, <c>FlushNotifications</c>
 /// → ReliableBundle, and since [T78] <c>FlushFireballBlasts</c> → FireballBlast and chat → ServerPrint. Only the
 /// sound record holds an entity id (<see cref="SoundWire.SourceNetId"/>); effects and blasts carry positions,
-/// notifications and chat carry names. Attached-damage hits (which DO name a target) are still not tapped; when
-/// they are, they get a case here. Anything else passes through unchanged so a future packet type degrades to
-/// "plays, ids unmapped" instead of failing.
+/// notifications and chat carry names. [T78 recorder gaps] Attached-damage hits ride the effect bundle as
+/// <see cref="AttachedDamageWire"/> records (record id <see cref="AttachedDamageWire.EffectRecordId"/>), which DO name a
+/// target and carry a snapshot time: both are patched here. Anything else passes through unchanged so a future packet
+/// type degrades to "plays, ids unmapped" instead of failing.
 ///
 /// Patches in place rather than decode-and-reencode: <see cref="SoundWire"/>'s pitch byte does not survive a
 /// float round trip exactly (0.29 × 100 truncates to 28), and a replay must send what the match sent.
@@ -98,7 +99,58 @@ public static class DemoEventIndex
         DemoEventKind kind = Classify(packet);
         if (kind == DemoEventKind.SoundBundle)
             RemapSoundBundle(packet, remap);
+        else if (kind == DemoEventKind.EffectBundle)
+            PatchAttachedDamage(packet, remap, 0.0);
         return kind;
+    }
+
+    /// <summary>
+    /// [T78 recorder gaps] Move the snapshot time of every attached-damage record in an effect bundle by
+    /// <paramref name="offset"/> (the recording's clock onto the replay world's), in place. The viewer applies a hit
+    /// once its own server time reaches that stamp, so an unrebased stamp would hold the hit back (or fire it at once)
+    /// by the gap between the two clocks. Returns whether the packet was an effect bundle.
+    /// </summary>
+    public static bool RebaseEventTimes(Span<byte> packet, double offset)
+    {
+        if (Classify(packet) != DemoEventKind.EffectBundle)
+            return false;
+        PatchAttachedDamage(packet, null, offset);
+        return true;
+    }
+
+    // EventBundle: control byte, ushort count, then records of (ushort id, ushort bodyLength, body). Only the attached
+    // damage record names an entity: body = ushort target, ushort weapon, vec3 offset, byte damage, float time, bool.
+    private const int AttachedDamageTimeAt = 2 + 2 + 12 + 1;
+
+    private static void PatchAttachedDamage(Span<byte> packet, Func<int, int>? remap, double offset)
+    {
+        var r = new BitReader(packet[1..]);
+        int count = r.ReadUShort();
+        for (int i = 0; i < count && !r.BadRead; i++)
+        {
+            int id = r.ReadUShort();
+            int length = r.ReadUShort();
+            int bodyAt = 1 + r.Position;     // +1: the reader started past the control byte
+            r.ReadBytes(length);
+            if (r.BadRead)
+                return;
+            if (id != AttachedDamageWire.EffectRecordId || length != AttachedDamageWire.BodyLength)
+                continue;
+            Span<byte> body = packet.Slice(bodyAt, length);
+            if (remap is not null)
+            {
+                int target = BinaryPrimitives.ReadUInt16LittleEndian(body);
+                if (target != 0)
+                    BinaryPrimitives.WriteUInt16LittleEndian(body, (ushort)remap(target));
+            }
+            if (offset != 0.0)
+            {
+                Span<byte> time = body.Slice(AttachedDamageTimeAt, 4);
+                float t = BinaryPrimitives.ReadSingleLittleEndian(time);
+                if (float.IsFinite(t))
+                    BinaryPrimitives.WriteSingleLittleEndian(time, (float)(t + offset));
+            }
+        }
     }
 
     // SoundBundle: control byte, ushort count, then SoundWire records (see SoundWire.Write for the layout).

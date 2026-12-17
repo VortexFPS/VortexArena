@@ -49,6 +49,36 @@ public enum DemoStateChannel : byte
     /// <summary>The Onslaught radar link graph: the <c>NetControl.RadarLinks</c> body after its per-sender sequence
     /// (count byte + segments). Playback prefixes the replay host's own sequence.</summary>
     RadarLinks = 4,
+
+    // [T78 recorder gaps, 2026-12-17] Additive v3 channels: no version bump. An older v3 reader drops an unknown
+    // channel as malformed and plays on without it (DemoStateIndex.IsWellFormed's default), and a file without them
+    // plays as before, so old and new v3 files stay playable both ways. Each one records what a LIVE SPECTATOR
+    // receives, never one player's private view, so a relay feed built from them leaks nothing a spectator could not
+    // see live (spec §18.10). Layouts: DemoLiveState.
+
+    /// <summary>The <see cref="GametypeStatusBlock"/> bytes as a live spectator gets them (the mode HUD: CA/FT alive
+    /// counts, CTF flag states, KH keys, Domination pps, Keepaway/NexBall carriers, LMS leaders, Survival roles —
+    /// hunters only once the round is over). Player ids are remapped on playback like the scoreboard's.</summary>
+    GametypeStatus = 5,
+
+    /// <summary>The whole <c>NetControl.ItemsTime</c> packet a spectator gets (tier + the respawn-time table),
+    /// control byte included. Its times are on the recording's clock; playback rebases them.</summary>
+    ItemsTime = 6,
+
+    /// <summary>The <c>NetControl.Waypoints</c> body after the per-peer sequence (time, count, sprites) for the
+    /// spectator rule set. Playback re-heads it under its own sequence and rebases the time.</summary>
+    Waypoints = 7,
+
+    /// <summary>The whole <c>NetControl.MapVote</c> packet with no own vote (-1), control byte included. Its sample
+    /// time and deadline are on the recording's clock; playback rebases them.</summary>
+    MapVote = 8,
+
+    /// <summary>KEYED by player: ushort recorded net id + that player's first-person HUD (<see cref="DemoPlayerView"/>):
+    /// health, armor, held weapon, respawn countdown, pressed keys, weapon rings, ammo and weapons. A replay host sends
+    /// it in the owner block of a viewer who follows that player, as a live server does for a spectator. A block of
+    /// just the id is a tombstone (the player left). The recorder writes each player's block when it changes and
+    /// re-emits every live one after a keyframe.</summary>
+    PlayerView = 9,
 }
 
 /// <summary>[T78] Where a marker came from (spec §17.3 <c>source</c>).</summary>

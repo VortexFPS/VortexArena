@@ -64,6 +64,12 @@ public static class DemoStateIndex
                 return MatchStateWire.TryRead(ref r, out _) && r.Remaining == 0;
             case DemoStateChannel.RadarLinks:
                 return block.Length >= 1 && block.Length == 1 + block[0] * RadarLinkBytes;
+            case DemoStateChannel.GametypeStatus:
+            case DemoStateChannel.ItemsTime:
+            case DemoStateChannel.Waypoints:
+            case DemoStateChannel.MapVote:
+            case DemoStateChannel.PlayerView:
+                return DemoLiveState.IsWellFormed(channel, block); // [T78 recorder gaps]
             default:
                 return false;
         }

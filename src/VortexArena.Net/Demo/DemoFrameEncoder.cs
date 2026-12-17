@@ -28,7 +28,10 @@ public sealed class DemoFrameEncoder
     private readonly BitWriter _payload = new(4096);
 
     private readonly Dictionary<int, NetEntityState> _previous = new();
-    private readonly Dictionary<DemoStateChannel, byte[]> _states = new();
+    // [T78 recorder gaps] Keyed by (channel, key): one block per channel, except the per-player PlayerView channel, which
+    // holds one block per live player (DemoLiveState.KeyOf). A tombstone is written once and then forgotten, so a
+    // keyframe re-emits only the players still there.
+    private readonly Dictionary<(DemoStateChannel Channel, int Key), byte[]> _states = new();
     private readonly Dictionary<int, (ushort Pitch, ushort Yaw)> _viewAngles = new();
     private readonly List<DemoViewAngle> _angleScratch = new();
     private bool _fullAnglesPending = true;
@@ -80,8 +83,8 @@ public sealed class DemoFrameEncoder
             _lastKeyframeTime = serverTime;
             // [T78] Make the keyframe a complete seek anchor for the v3 state too: every sticky block right behind
             // it, and the next view-angle frame a full set. Playback then rebuilds them from the keyframe forward.
-            foreach (KeyValuePair<DemoStateChannel, byte[]> kv in _states)
-                WriteState(tick, serverTime, kv.Key, kv.Value);
+            foreach (KeyValuePair<(DemoStateChannel Channel, int Key), byte[]> kv in _states)
+                WriteState(tick, serverTime, kv.Key.Channel, kv.Value);
             _fullAnglesPending = true;
         }
         else
@@ -142,17 +145,29 @@ public sealed class DemoFrameEncoder
         _fullAnglesPending = false;
     }
 
-    /// <summary>Encode a sticky state block when it differs from the last one written on its channel.</summary>
+    /// <summary>Encode a sticky state block when it differs from the last one written on its channel (on its key, for a
+    /// keyed channel). A tombstone for a key never written, or already gone, writes nothing.</summary>
     public void RecordState(DemoStateChannel channel, ReadOnlySpan<byte> block)
     {
         if (!HasFrame)
             return;
-        if (_states.TryGetValue(channel, out byte[]? last) && block.SequenceEqual(last))
+        var key = (channel, DemoLiveState.KeyOf(channel, block));
+        if (DemoLiveState.IsTombstone(channel, block))
+        {
+            if (_states.Remove(key))
+                WriteState(LastTick, LastServerTime, channel, block);
+            return;
+        }
+        if (_states.TryGetValue(key, out byte[]? last) && block.SequenceEqual(last))
             return;
         byte[] copy = block.ToArray();
-        _states[channel] = copy;
+        _states[key] = copy;
         WriteState(LastTick, LastServerTime, channel, copy);
     }
+
+    /// <summary>[T78 recorder gaps] Forget a keyed block without writing anything (the relay sink, while it is not
+    /// staging, so the keyframe it writes next does not re-emit a player who left in the meantime).</summary>
+    public void ForgetState(DemoStateChannel channel, int key) => _states.Remove((channel, key));
 
     private void WriteState(uint tick, float serverTime, DemoStateChannel channel, ReadOnlySpan<byte> block)
     {

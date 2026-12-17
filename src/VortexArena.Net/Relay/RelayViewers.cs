@@ -309,6 +309,24 @@ namespace VortexArena.Net.Relay
 
         public bool MatchClockFrozen => Live?.MatchClockFrozen ?? true;
 
+        // [T78 recorder gaps] The keyed (per-player HUD) state, the clock offset and the version identity of the
+        // shared playback. A relink replaces Live, so the identity follows it and every viewer's send gate resets.
+
+        public bool TryGetPlayerState(DemoStateChannel channel, int replayId, out byte[] block, out int version)
+        {
+            if (Live is { } live)
+                return live.TryGetPlayerState(channel, replayId, out block, out version);
+            block = Array.Empty<byte>();
+            version = 0;
+            return false;
+        }
+
+        public void CollectPlayerStateIds(DemoStateChannel channel, List<int> into) => Live?.CollectPlayerStateIds(channel, into);
+
+        public double ReplayClockOffset => Live?.ReplayClockOffset ?? 0.0;
+
+        public object StateIdentity => (object?)Live ?? this;
+
         public void Dispose()
         {
             foreach (Viewer v in _viewers.Values)

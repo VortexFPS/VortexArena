@@ -29,7 +29,7 @@ public partial class DecorReview : Node3D
         GlowBlendMode = Godot.Environment.GlowBlendModeEnum.Screen,
     };
 
-    private bool _measure, _reel, _mist;
+    private bool _measure, _reel, _mist, _glint;
 
     private readonly System.Diagnostics.Stopwatch _shutdown = new();
 
@@ -75,7 +75,8 @@ public partial class DecorReview : Node3D
             if (_mist)
                 Client.SceneLightingSettings.ConfigureVolume(_env, true, .000012f, 1);
             _reel = args.Contains("reel");
-            bool travel = args.Contains("travel") || _reel;
+            _glint = args.Contains("glint");
+            bool travel = args.Contains("travel") || _reel || _glint;
             _measure = args.Contains("measure") || travel;
             if (_measure)
             {
@@ -356,8 +357,69 @@ public partial class DecorReview : Node3D
         }
         double mean = timer.Elapsed.TotalMilliseconds / frames;
         _camera.Transform = origin;
+        if (_glint) await SampleGlints(name);
         Array.Sort(samples);
         GD.Print(FormattableString.Invariant($"[Travel] {name} frames={frames} gpuMedian={samples[89]:F3} gpuP95={samples[170]:F3} intervalMean={mean:F3}"));
+    }
+
+    // Shift only the projection by 1/4 pixel. Adjacent samples cover the
+    // same physical surfaces without camera translation or disocclusion.
+    private async Task SampleGlints(string name)
+    {
+        float fov = _camera.Fov;
+        float size = 2 * _camera.Near * Mathf.Tan(Mathf.DegToRad(fov * .5f));
+        float pitch = size / GetViewport().GetVisibleRect().Size.Y;
+        byte[]? previous = null, middle = null;
+        long samples = 0, jumps = 0, large = 0, sum = 0, contrast = 0;
+        try
+        {
+            for (int i = 0; i <= 16; ++i)
+            {
+                _camera.SetFrustum(size, Vector2.Right * ((i - 8) * .25f * pitch), _camera.Near, _camera.Far);
+                await ToSignal(RenderingServer.Singleton, RenderingServer.SignalName.FramePostDraw);
+                using var frame = GetViewport().GetTexture().GetImage();
+                string path = ProjectSettings.GlobalizePath($"res://screenshots/{name}-glint-{i:D2}.webp");
+                if (frame.SaveWebp(path, false) != Error.Ok) throw new IOException(path);
+
+                // Count only excursions past BOTH neighbours, so a smoothly
+                // moving edge contributes zero. Exclude the viewport border.
+                byte[] current = Luma(frame);
+                if (previous != null && middle != null)
+                {
+                    int width = frame.GetWidth();
+                    for (int y = 8; y < frame.GetHeight() - 8; y++)
+                    for (int x = 8; x < width - 8; x++)
+                    {
+                        int j = y * width + x;
+                        int a = previous[j], b = middle[j], c = current[j];
+                        int error = Math.Max(b - Math.Max(a, c), Math.Min(a, c) - b);
+                        samples++;
+                        if (error > 8) jumps++;
+                        if (error > 24) large++;
+                        sum += b;
+                        contrast += Math.Abs(b - middle[j + 1]);
+                    }
+                }
+                previous = middle;
+                middle = current;
+            }
+            if (samples > 0)
+                GD.Print(FormattableString.Invariant($"[Glint] {name} n={samples} over8={jumps} over24={large} mean={(double)sum / samples:F4} contrast={(double)contrast / samples:F4}"));
+        }
+        finally
+        {
+            _camera.SetPerspective(fov, _camera.Near, _camera.Far);
+        }
+    }
+
+    private static byte[] Luma(Image frame)
+    {
+        frame.Convert(Image.Format.Rgb8);
+        byte[] rgb = frame.GetData();
+        var luma = new byte[frame.GetWidth() * frame.GetHeight()];
+        for (int j = 0, k = 0; j < luma.Length; j++, k += 3)
+            luma[j] = (byte)((54 * rgb[k] + 183 * rgb[k + 1] + 19 * rgb[k + 2] + 128) >> 8);
+        return luma;
     }
 
     private async Task Capture(string name)

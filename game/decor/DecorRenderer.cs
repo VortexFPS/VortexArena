@@ -246,7 +246,8 @@ public sealed partial class DecorRenderer : Node3D
         bool keepCustomLights = false,
         int maxDynamicPreviewLights = DecorLightingPreviewConfig.DefaultMaxDynamicPreviewLights,
         IReadOnlySet<int>? authoredLightRoomIds = null,
-        float previewBrightnessScale = 1f)
+        float previewBrightnessScale = 1f,
+        VmapBakedCache? baked = null)
     {
         EnsureContainerNodes();
 
@@ -290,22 +291,31 @@ public sealed partial class DecorRenderer : Node3D
         }
 
         // Reuse the skin atlas for mounted objects before building their materials.
-        var skins = doc is null ? [] : DecorSkinBatcher.Build(doc, solution.Surfaces).ToArray();
-        if (Enhanced && skins.Length > 0 && solution.Pieces.Count != 0) PrepareContact(skins);
+        DecorSkinBatch[] skins;
+        using (LoadTimeline.Phase("decor.skin.atlas"))
+            skins = doc is null ? [] : DecorSkinBatcher.Build(doc, solution.Surfaces).ToArray();
+        using (LoadTimeline.Phase("decor.contact"))
+            if (Enhanced && skins.Length > 0 && solution.Pieces.Count != 0) PrepareContact(skins);
 
         // 1. Batched kit geometry meshes (1 draw call per unique material/grade/flags per room).
-        _batchResult = DecorMeshBatcher.BatchSolution(solution);
-        BuildKitGeometryNodes(_batchResult, assets);
-        BuildScatterContacts(solution);
+        using (LoadTimeline.Phase("decor.kit.batch"))
+            _batchResult = DecorMeshBatcher.BatchSolution(solution);
+        using (LoadTimeline.Phase("decor.kit.upload"))
+            BuildKitGeometryNodes(_batchResult, assets);
+        using (LoadTimeline.Phase("decor.scatter"))
+            BuildScatterContacts(solution);
 
         // 2. Surface material / weathering overlays + ResolvedSurfaceMaterials dictionary.
-        BuildSurfaceMaterialsAndOverlays(solution, doc, assets, skins);
+        using (LoadTimeline.Phase("decor.skin.upload"))
+            BuildSurfaceMaterialsAndOverlays(solution, doc, assets, skins);
 
         // 3. Budgeted dynamic preview lights + complete P3 bake light config.
         _airTrace = null;
-        BuildDynamicPreviewLights(_lightingConfig, skins);
+        using (LoadTimeline.Phase("decor.lighting"))
+            BuildDynamicPreviewLights(_lightingConfig, skins);
         _airTrace = null;
-        CaptureSurroundings(skins);
+        using (LoadTimeline.Phase("decor.reflections"))
+            CaptureSurroundings(skins, baked);
         if (skins.Length > 0) BuildContactShadows();
 
         // 4. Re-apply active compare mode, cutaway, and piece highlight cleanly.
@@ -1024,14 +1034,17 @@ public sealed partial class DecorRenderer : Node3D
         if (set == DecorMaterialSet.None) return;
         if (!MaterialMaps.TryGetValue(set, out var pair))
         {
-            var maps = DecorMaterials.Generate(set);
+            DecorMaterials maps;
+            using (LoadTimeline.Phase("decor.material.generate"))
+                maps = DecorMaterials.Generate(set);
             ImageTexture Texture(byte[] bytes)
             {
                 using var image = Image.CreateFromData(maps.Size, maps.Size, false, Image.Format.Rgba8, bytes);
                 image.GenerateMipmaps();
                 return ImageTexture.CreateFromImage(image);
             }
-            MaterialMaps[set] = pair = (Texture(maps.ColorMetal), Texture(maps.NormalHeightRough));
+            using (LoadTimeline.Phase("decor.material.upload"))
+                MaterialMaps[set] = pair = (Texture(maps.ColorMetal), Texture(maps.NormalHeightRough));
         }
         mat.SetShaderParameter(EditorDecorShader.ColorMetalParam, pair.Color);
         mat.SetShaderParameter(EditorDecorShader.ReliefMapParam, pair.Relief);

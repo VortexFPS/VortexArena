@@ -4,15 +4,17 @@ using Godot;
 using VortexArena.Decor;
 using VortexArena.Game.Vmap;
 using VortexArena.Formats.Lighting;
+using VortexArena.Formats.Vmap;
 
 namespace VortexArena.Game.Decor;
 
 public sealed partial class DecorRenderer
 {
-    private void CaptureSurroundings(IReadOnlyList<DecorSkinBatch> skins)
+    private void CaptureSurroundings(IReadOnlyList<DecorSkinBatch> skins, VmapBakedCache? baked)
     {
         if (!Enhanced || !EnhancedShadows.Forward || _lightingConfig.PreserveOriginalMapLights || _solution == null) return;
-        var surroundings = DecorRadiance.Build(skins,_solution,_mapLighting.Quality);
+        var stored = DecorRadiance.Read(baked, skins, _solution, _mapLighting.Quality);
+        var surroundings = stored ?? DecorRadiance.Build(skins, _solution, _mapLighting.Quality);
         if (surroundings == null) return;
         int n = surroundings.Sites.Count;
         var bytes = new byte[surroundings.Rgba.Length*sizeof(float)];
@@ -34,7 +36,7 @@ public sealed partial class DecorRenderer
             mat.SetShaderParameter("capture_centres",sites);
             mat.SetShaderParameter("capture_count",n);
         }
-        GD.Print($"[MapLighting] {n} radiance strips, {surroundings.Width} texels wide");
+        GD.Print($"[MapLighting] {n} radiance strips, {surroundings.Width} texels wide, {(stored == null ? "traced" : "baked")}");
     }
 
     private readonly List<ShaderMaterial> _surfaceMaterials = new();

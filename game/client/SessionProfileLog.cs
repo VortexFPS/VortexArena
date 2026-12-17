@@ -26,17 +26,18 @@ public readonly struct FrameSample
     public readonly string? Top1;       // dominant scope name (interned literal ⇒ no alloc to reference)
     public readonly double Top1Ms;
     public readonly MovementProfile Movement;
+    public readonly StreamingProfile Streaming;
     public readonly double LateMs;      // the iteration's deferred+present gap (P2; see Prof.LastLateMs)
 
     public FrameSample(long frame, double timeS, double ms, double procMs, double rcpuMs, double gpuMs,
         double physMs, double restMs, long allocBytes, int g0, int g1, int g2, double gcPauseMs,
         double drawCalls, long pipeCompiles, long pipeUber, string? top1, double top1Ms, double lateMs,
-        MovementProfile movement = default)
+        MovementProfile movement = default, StreamingProfile streaming = default)
     {
         Frame = frame; TimeS = timeS; Ms = ms; ProcMs = procMs; RcpuMs = rcpuMs; GpuMs = gpuMs;
         PhysMs = physMs; RestMs = restMs; AllocBytes = allocBytes; G0 = g0; G1 = g1; G2 = g2;
         GcPauseMs = gcPauseMs; DrawCalls = drawCalls; PipeCompiles = pipeCompiles; PipeUber = pipeUber;
-        Top1 = top1; Top1Ms = top1Ms; LateMs = lateMs; Movement = movement;
+        Top1 = top1; Top1Ms = top1Ms; LateMs = lateMs; Movement = movement; Streaming = streaming;
     }
 }
 
@@ -110,7 +111,7 @@ public sealed class SessionProfileLog
         _log.WriteLine($"# columns key: t=SECONDS = session seconds; the HH:MM:SS stamp is wall-clock.");
         _log.WriteLine();
         _csv.WriteLine("frame,time_s,ms,proc_ms,rcpu_ms,gpu_ms,phys_ms,rest_ms,alloc_kb,gc0,gc1,gc2," +
-                       "gc_pause_ms,draw_calls,pipe_compiles,pipe_uber,top1,top1_ms,late_ms," + MovementProfile.CsvHeader);
+                       "gc_pause_ms,draw_calls,pipe_compiles,pipe_uber,top1,top1_ms,late_ms," + MovementProfile.CsvHeader + "," + StreamingProfile.CsvHeader);
 
         _stopping = false;
         _thread = new Thread(WriterLoop)
@@ -259,6 +260,7 @@ public sealed class SessionProfileLog
           .Append(s.Top1Ms.ToString("0.00", ci)).Append(',')
           .Append(s.LateMs.ToString("0.00", ci)).Append(',');
         s.Movement.AppendCsv(sb);
+        s.Streaming.AppendCsv(sb.Append(','));
         _csv.WriteLine(sb.ToString());
     }
 

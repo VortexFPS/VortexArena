@@ -1,6 +1,7 @@
 using System.Numerics;
 using VortexArena.Decor;
 using VortexArena.Formats.Lighting;
+using VortexArena.Formats.Vmap;
 using Xunit;
 
 namespace VortexArena.Tests.Decor;
@@ -112,6 +113,45 @@ public class DecorRoomLightTests
         Assert.Equal(5,spill.Position.Y);
         Assert.True(spill.Color.X>spill.Color.Y && spill.Color.Y>spill.Color.Z);
         Assert.Equal(24,DecorRoomLight.Spill(Enumerable.Range(0,70).Select(i=>Vent(i*60,.5f)).ToArray()).Count);
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    public void RadianceBakeIsLosslessAndRejectsStaleOrBrokenCache(int quality)
+    {
+        var floor = new DecorSurfaceSkinMesh();
+        floor.VerticesQuake.AddRange([new(-320,-320,0),new(320,-320,0),new(0,640,0)]);
+        floor.NormalsQuake.AddRange([Vector3.UnitZ,Vector3.UnitZ,Vector3.UnitZ]);
+        floor.Uv2.AddRange([new(.5f),new(.5f),new(.5f)]);
+        floor.Indices.AddRange([0,1,2]);
+        DecorSkinBatch[] pages = [new([new(){SurfaceRole=SurfaceRole.Floor}],floor,null,[250,110,3,224],1)];
+        var cache = new VmapBakedCache { DocumentHash = "map-a" };
+        var solution = new DecorSolution { SolutionFingerprint = "design-a" };
+        DecorRadiance? Load() => DecorRadiance.Read(cache, pages, solution, quality);
+        Assert.Null(Load());
+        DecorRadiance.Bake(cache, pages, solution, quality);
+        var expected = Assert.IsType<DecorRadiance>(DecorRadiance.Build(pages, solution, quality));
+        var loaded = Assert.IsType<DecorRadiance>(Load());
+        Assert.Equal(expected.Sites, loaded.Sites);
+        Assert.Equal(expected.Width, loaded.Width);
+        Assert.Equal(expected.Rgba, loaded.Rgba);
+        Assert.Null(DecorRadiance.Read(cache, pages, solution, 3 - quality));
+        Assert.Null(DecorRadiance.Read(cache, [], solution, quality));
+        Assert.Null(DecorRadiance.Read(cache, pages, new() { SolutionFingerprint = "design-b" }, quality));
+        cache.DocumentHash = "map-b";
+        Assert.Null(Load());
+        cache.DocumentHash = "map-a";
+        var (name, bytes) = Assert.Single(cache.Blobs);
+        cache.SetBlob(name, bytes, 99);
+        Assert.Null(Load());
+        cache.SetBlob(name, bytes[..^1]);
+        Assert.Null(Load());
+        bytes[^12] ^= 0x10;
+        cache.SetBlob(name, bytes);
+        Assert.Null(Load());
+        DecorRadiance.Bake(cache, pages, solution, 0);
+        Assert.Empty(cache.Blobs);
     }
 
     [Fact]

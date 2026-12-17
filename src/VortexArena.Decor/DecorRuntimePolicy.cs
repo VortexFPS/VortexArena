@@ -474,6 +474,8 @@ public static class DecorRuntimePolicy
             cache.Blobs.Clear();
             cache.BlobVersions.Clear();
         }
+        cache.Blobs.Remove(DecorRadiance.Blob);
+        cache.BlobVersions.Remove(DecorRadiance.Blob);
         cache.SetBlob(VmapBakedCache.DecorBlob, bytes, DecorCacheCodec.FormatVersion);
         cache.DocumentHash = hash;
         cache.RecipeHash = recipe;
@@ -495,7 +497,7 @@ public static class DecorRuntimePolicy
         {
             foreach (KeyValuePair<string, byte[]> kv in existingSameDoc.Blobs)
             {
-                if (string.Equals(kv.Key, VmapBakedCache.DecorBlob, StringComparison.Ordinal))
+                if (kv.Key is VmapBakedCache.DecorBlob or DecorRadiance.Blob)
                     continue;
                 baked.SetBlob(kv.Key, kv.Value, existingSameDoc.GetBlobVersion(kv.Key));
             }
@@ -909,6 +911,11 @@ public static class DecorHeadlessRunner
 
                 VmapBuildCache.TryLoadBaked(cacheDir, docHash, expectedRecipeHash: null, out VmapBakedCache? existingBaked, out _);
                 VmapBakedCache updatedBaked = DecorRuntimePolicy.BuildUpdatedBakedCache(existingBaked, docHash, cacheRecipeHash, solution);
+                // The explicit offline bake has the document, recipe and CPU
+                // atlas. Avoid synthesizing every reflection ray on each launch.
+                var settings = MapLighting.Read(doc);
+                if (settings.Path == LightingPath.Enhanced && settings.Quality > 0 && !doc.Decor.Recipe.KeepCustomLights)
+                    DecorRadiance.Bake(updatedBaked, DecorSkinBatcher.Build(doc, solution.Surfaces).ToArray(), solution, settings.Quality);
                 VmapBuildCache.SaveBaked(cacheDir, docHash, updatedBaked);
 
                 writtenBakedCachePath = VmapBuildCache.BakedPath(cacheDir);

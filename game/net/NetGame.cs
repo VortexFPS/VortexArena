@@ -4123,7 +4123,7 @@ public sealed partial class NetGame : Node3D
         // the start of the weapon phase and have these textures decoded by the time this loop reaches them.
         System.Collections.Generic.HashSet<string> models = PrecachePlayerModelSet();
 
-        int modelsWarmed = 0;
+        _warmedPlayerModels.Clear();
         var warmRoots = new System.Collections.Generic.List<Node3D>();
         foreach (string m in models)
         {
@@ -4139,7 +4139,7 @@ public sealed partial class NetGame : Node3D
                 // (measured t=23-27s, rest-dominated, "1 ubershader"). This is the exact bug §12.6-2 fixed for the
                 // idle warmer (which renders via WarmNodes); the load-time roster warm had been missed.
                 warmRoots.Add(parts.Root);
-                modelsWarmed++;
+                _warmedPlayerModels.Add(m);
             }
             // Yield per model so the loading bar animates and one cold IQM's decode+upload doesn't monopolize the
             // frame — the load-screen analogue of the streamer's per-frame budget on the live path.
@@ -4161,11 +4161,15 @@ public sealed partial class NetGame : Node3D
                 pso.Close();
             });
         }
-        GD.Print($"[NetGame] precached {sounds} combat sounds, {modelsWarmed} player models (rendered for pipeline warm).");
+        GD.Print($"[NetGame] precached {sounds} combat sounds, {_warmedPlayerModels.Count} player models (rendered for pipeline warm).");
         // Cold-cache forensics (perf 2026-08-02): name exactly what the roster warm parsed on which loader, so a
         // later mid-match parse MISS (the ~600-860 ms t≈23 stall class) can be read against this line directly.
         GD.Print($"[NetGame] roster warm set: [{string.Join(", ", models)}] → {_assets.DescribeSkeletalParseCache()}");
     }
+
+    // Only successfully built roots count. Failed loads and non-roster models
+    // must still get their idle warm and live player resolution is independent.
+    private readonly HashSet<string> _warmedPlayerModels = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>The stock player models the idle warmer warms after load (the local + erebus default are already
     /// eagerly precached by A3). Warming these in the background means the first sight of another player's chosen
@@ -4208,6 +4212,8 @@ public sealed partial class NetGame : Node3D
         AssetLoader loader = _assets;
         foreach (string model in IdleWarmPlayerModels)
         {
+            if (_warmedPlayerModels.Contains(model))
+                continue;
             string m = model;
             _streamer.Request(
                 () => loader.ParseSkeletalModel(m, 0),                 // off-thread: IQM + sidecars + anims
@@ -5475,6 +5481,8 @@ public sealed partial class NetGame : Node3D
                         break;
                     case HandshakeStage.Spawned:
                         BenchCounter.MarkPlayable();
+                        Main.TraceLifetime("playable");
+                        ObserverCamera.StartLoop();
                         LoadingScreen?.UpdateProgress(1f, "");
                         DismissLoadingScreen?.Invoke();
                         LoadingScreen = null;
@@ -14781,11 +14789,12 @@ public sealed partial class NetGame : Node3D
         {
             _view.Spectating = false;
             _view.CameraMode = Client.FirstPersonView.ChaseMode.None;
+            var (eye, angles) = ObserverCamera.View();
             var ost = new Client.FirstPersonView.ViewState
             {
-                OriginQuake = ObserverCamera.OriginQuake - new NVec3(0f, 0f, PinEyeOfs),
+                OriginQuake = eye - new NVec3(0f, 0f, PinEyeOfs),
                 VelocityQuake = NVec3.Zero,
-                ViewAnglesQuake = ObserverCamera.AnglesQuake,
+                ViewAnglesQuake = angles,
                 IsDead = false,
                 EyeHeightZ = PinEyeOfs,   // exactly what was subtracted above, so the camera lands on the point
             };

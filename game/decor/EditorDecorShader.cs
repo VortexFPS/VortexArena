@@ -561,6 +561,17 @@ public static class EditorDecorShader
     AO = decor_map_lighting && !OUTPUT_IS_SRGB ? occlusion*(.14+.27*occlusion) : occlusion;
     AO_LIGHT_AFFECT = decor_map_lighting ? 0.08 : 0.48;
     if (overlay_mode == 0) {
+        // Widen polished highlights as the view-space pixel footprint grows.
+        // Keep the derivatives in uniform control flow and leave the normal,
+        // relief and silhouette alone, including at grazing angles.
+        if (decor_map_lighting && vertex_tint && has_material_set && !OUTPUT_IS_SRGB) {
+            vec3 dx = dFdx(VERTEX), dy = dFdy(VERTEX);
+            float footprint = smoothstep(.53,3.1,sqrt(max(dot(dx,dx),dot(dy,dy))));
+            float polished = smoothstep(.14,.48,METALLIC);
+            if (abs(UV2.y) < .375) {
+                ROUGHNESS = max(ROUGHNESS, (.24+.29*footprint)*polished);
+            }
+        }
         NORMAL = decor_bump(VERTEX, NORMAL, base_uv, mix(texture(normal_tex, base_uv).rgb, vec3(0.5,0.5,1.0), coverage), material_normal * (1.0 - wet*.86),
             (dot(final_albedo, DECOR_LUMA_WEIGHTS) * 0.46 + grain * (has_material_set ? 0.036 : 0.19) + relief) * (1.0 - wet));
     }

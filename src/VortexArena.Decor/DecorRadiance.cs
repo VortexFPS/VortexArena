@@ -1,4 +1,8 @@
+using System.Buffers.Binary;
 using System.Numerics;
+using System.Security.Cryptography;
+using System.Text;
+using VortexArena.Formats.Vmap;
 using VortexArena.Formats.Lighting;
 
 namespace VortexArena.Decor;
@@ -10,6 +14,54 @@ public sealed record DecorRadiance(IReadOnlyList<DecorRoomLight.Capture> Sites, 
 {
     private readonly record struct Face(int Batch, int First);
     private readonly record struct Lamp(Vector3 Direction, float Threshold, Vector3 Flux);
+
+    // An optional bake of just the HDR texels. Derive sites and dimensions from the
+    // loaded floor mesh, so even a malformed blob cannot choose sizes or probe positions.
+    internal const string Blob = "decor.radiance";
+    private const int Version = 1;
+    private const int DigestBytes = 32;
+    private static int WidthFor(int quality) => quality > 1 ? 192 : 128;
+
+    private static byte[] Digest(VmapBakedCache cache, DecorSolution solution, int quality, ReadOnlySpan<byte> data)
+    {
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        hash.AppendData(Encoding.UTF8.GetBytes($"{cache.DocumentHash}/{solution.SolutionFingerprint}/{quality}"));
+        hash.AppendData(data);
+        return hash.GetHashAndReset();
+    }
+
+    public static void Bake(VmapBakedCache cache, IReadOnlyList<DecorSkinBatch> skins, DecorSolution solution, int quality)
+    {
+        cache.Blobs.Remove(Blob);
+        cache.BlobVersions.Remove(Blob);
+        if (Build(skins, solution, quality) is not { } capture) return;
+        byte[] bytes = new byte[DigestBytes + capture.Rgba.Length * sizeof(float)];
+        for (int i = 0; i < capture.Rgba.Length; i++)
+            BinaryPrimitives.WriteSingleLittleEndian(bytes.AsSpan(DigestBytes + i * sizeof(float)), capture.Rgba[i]);
+        Digest(cache, solution, quality, bytes.AsSpan(DigestBytes)).CopyTo(bytes, 0);
+        cache.SetBlob(Blob, bytes, Version);
+    }
+
+    public static DecorRadiance? Read(VmapBakedCache? cache, IReadOnlyList<DecorSkinBatch> skins,
+        DecorSolution solution, int quality)
+    {
+        if (quality <= 0 || cache == null || cache.GetBlobVersion(Blob) != Version ||
+            !cache.TryGetBlob(Blob, out byte[]? bytes)) return null;
+        var sites = DecorRoomLight.Reflections(skins, quality);
+        int width = WidthFor(quality);
+        int count = width * (width / 2) * sites.Count * 4;
+        if (count == 0 || bytes.Length != DigestBytes + count * sizeof(float)) return null;
+        var data = bytes.AsSpan(DigestBytes);
+        if (!bytes.AsSpan(0, DigestBytes).SequenceEqual(Digest(cache, solution, quality, data))) return null;
+        var values = new float[count];
+        for (int i = 0; i < count; i++)
+        {
+            float value = BinaryPrimitives.ReadSingleLittleEndian(data.Slice(i * sizeof(float)));
+            if (!float.IsFinite(value) || value < 0 || value > 65504) return null;
+            values[i] = value;
+        }
+        return new(sites, width, values);
+    }
 
     public static DecorRadiance? Build(IReadOnlyList<DecorSkinBatch> skins, DecorSolution solution, int quality)
     {
@@ -47,7 +99,7 @@ public sealed record DecorRadiance(IReadOnlyList<DecorRoomLight.Capture> Sites, 
             }
         }
         var trace = new LightTrace(Surfaces());
-        int width = quality>1 ? 192 : 128;
+        int width = WidthFor(quality);
         int height = width/2;
         var texels = new float[width*height*sites.Count*4];
         var sky = solution.EffectiveVariant.AmbientColor;

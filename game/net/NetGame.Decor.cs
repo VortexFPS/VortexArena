@@ -239,7 +239,8 @@ public partial class NetGame
             assets: _assets.Assets,
             worldEnvironment: _worldEnv,
             sceneSun: null,
-            keepCustomLights: doc.Decor.Recipe.KeepCustomLights);
+            keepCustomLights: doc.Decor.Recipe.KeepCustomLights,
+            baked: info.CacheHit ? baked : null);
 
         Log.Info($"[DecorRuntime] '{_map}' decorated with '{solution.ThemeId}/{solution.VariantId}' " +
                  $"({solution.Pieces.Count} pieces, {solution.Lights.Count} lights, " +

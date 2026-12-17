@@ -109,6 +109,7 @@ public partial class ScreenshotHook : Node
         else
             GD.PrintErr($"[Screenshot] SavePng('{path}') failed: {err}");
 
+        Main.TraceLifetime(err == Error.Ok ? "capture saved, quitting" : "capture failed, quitting");
         GetTree().Quit(err == Error.Ok ? 0 : 1);
     }
 }

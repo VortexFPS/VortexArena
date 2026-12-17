@@ -69,6 +69,8 @@ public partial class Main : Node
             Log.Trace($"  weapon[{w.RegistryId}] {w.RegistryName} — {w.DisplayName}");
 
         string[] args = OS.GetCmdlineArgs();
+        _traceLifecycle = Array.IndexOf(args, "--trace-lifecycle") >= 0;
+        if (_traceLifecycle) TraceLifetime($"boot pid={System.Environment.ProcessId} display={DisplayServer.GetName()}");
 
         // `--bake-sdf <map.bsp> [-o out.psdf]` (planning/particles-dual-system.md §A.7): the headless SDF
         // compiler-side baker — reuses the §A.3 generator verbatim (zero drift vs the load-time output), writes
@@ -141,7 +143,11 @@ public partial class Main : Node
             if (ob >= 0 && ob + 1 < args.Length)
             {
                 int la = Array.IndexOf(args, "--look-at");
-                ObserverCamera.Configure(args[ob + 1], la >= 0 && la + 1 < args.Length ? args[la + 1] : null);
+                if (ObserverCamera.Configure(args[ob + 1], la >= 0 && la + 1 < args.Length ? args[la + 1] : null))
+                {
+                    int loop = Array.IndexOf(args, "--observe-loop");
+                    if (loop >= 0) ObserverCamera.SetLoop(loop + 1 < args.Length ? args[loop + 1] : "");
+                }
             }
 
             // Networked boot paths (CI/dev): join a server, or host a listen server + self-connect.
@@ -273,6 +279,7 @@ public partial class Main : Node
             AddChild(bench);
             GetTree().CreateTimer(quitSecs).Timeout += () =>
             {
+                TraceLifetime("timed quit requested");
                 bench.Report();
                 GetTree().Quit();
             };
@@ -289,6 +296,27 @@ public partial class Main : Node
         RegisterShutdownSignals();
     }
 
+    // Write opt-in diagnostics through the process stream. A signal handler must
+    // be able to record the last event even when the engine has stopped logging.
+    private static bool _traceLifecycle;
+    internal static void TraceLifetime(string message)
+    {
+        if (_traceLifecycle)
+            Console.Error.WriteLine($"[lifetime] {DateTime.UtcNow:O} {message}");
+    }
+
+    public override void _Notification(int what)
+    {
+        if (!_traceLifecycle) return;
+        switch ((long)what)
+        {
+            case NotificationWMCloseRequest: TraceLifetime("window close request"); break;
+            case NotificationApplicationFocusIn: TraceLifetime("application focus gained"); break;
+            case NotificationApplicationFocusOut: TraceLifetime("application focus lost"); break;
+            case NotificationWMGoBackRequest: TraceLifetime("back request"); break;
+        }
+    }
+
     // Keep registrations with the scene. A process can still receive SIGTERM
     // while the renderer drains, after the native Main node has been freed.
     private PosixSignalRegistration? _sigTerm, _sigInt;
@@ -296,10 +324,12 @@ public partial class Main : Node
 
     public override void _ExitTree()
     {
+        TraceLifetime("main exiting tree");
         System.Threading.Interlocked.Exchange(ref _shuttingDown, 1);
         _sigTerm?.Dispose();
         _sigInt?.Dispose();
         _sigTerm = _sigInt = null;
+        TraceLifetime("shutdown handlers released");
     }
 
     private void RegisterShutdownSignals()
@@ -307,6 +337,7 @@ public partial class Main : Node
         System.Threading.Interlocked.Exchange(ref _shuttingDown, 0);
         void Handle(PosixSignalContext ctx)
         {
+            if (_traceLifecycle) TraceLifetime($"received {ctx.Signal}");
             // ESCALATION PATH: only the FIRST signal is cancelled+handled gracefully. A second one is left
             // uncancelled so the runtime terminates the process itself. Cancelling unconditionally meant that
             // once the latch was set — including when the graceful quit could not run, e.g. the main loop
@@ -331,6 +362,7 @@ public partial class Main : Node
     /// lose the link, then quit cleanly with success. The normal tree teardown does the ENet close + port release.</summary>
     private void GracefulQuit()
     {
+        TraceLifetime("graceful quit");
         try { NetGame.GracefulShutdownHook?.Invoke(); } catch { /* best-effort client notice */ }
         // Null-guarded like the sibling DS-4 quit sites: this runs deferred, so the node may have left the
         // tree in between. Throwing here would leave the shutdown latch set with the process still alive and

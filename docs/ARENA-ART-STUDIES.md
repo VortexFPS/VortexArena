@@ -278,3 +278,176 @@ The combined decoration, lighting, collision, bot and profiling selection passed
 A separate stock Fuse match completed on Vulkan with server threading disabled. A software OpenGL match with the server on its own thread timed out at 1600 × 900. At 544 × 306 it reached combat, recorded 22 playable frames and exited normally. The software renderer is useful for checking compatibility. Its frame times are unsuitable for comparison with hardware Vulkan.
 
 The six doorway views and two map galleries use direct renders from the Godot review scene, which hides the weapon and interface. The release matches above exercise the game separately. Across 18 isolated review runs including OpenGL on Fuse and the largest audit case on Afterslime, the final draw drained with zero remaining child nodes. Cleanup took 46–114 ms.
+
+## Linux rendering, loading and highlight checks
+
+These tests use Godot 4.6.3 with Vulkan Forward+ on a GeForce RTX 3080. The
+[isolated engine experiment](../planning/engine-next/README.md) keeps Linux on the
+existing safe default. All camera and trace switches below are opt-in.
+
+### Rendering fine metal
+
+The lighting shader widens the specular highlight on polished, opaque decoration when
+a pixel spans a large area of the fitting. The area estimate uses the longer of the two
+view-space pixel derivatives, so a thin edge viewed at an angle receives more filtering.
+The normal map, relief, albedo, silhouettes, transparent layers and floor treatment
+stay intact. This matters on the Fuse ramp where the tread needs to remain legible.
+
+The review scene can shift the projection a quarter pixel at a time with a fixed camera.
+For each internal frame, measure how far each pixel's brightness lies outside the interval
+between the preceding and following frames. A smoothly moving edge can change brightness
+without registering as a spike. Count excursions above 8 and above 24 on a 0–255 scale.
+The outer eight pixels and first and last frames are excluded. Each row covers 8,467,200
+samples from 17 lossless frames at 1024 × 576.
+
+| Map and treatment | Over 8 | Over 24 | Mean brightness | Mean horizontal contrast |
+|---|---:|---:|---:|---:|
+| Fuse original | 12,037 | 1,482 | 77.01 | 5.08 |
+| Fuse distance fade | 12,134 | 1,487 | 77.01 | 5.07 |
+| Fuse both | 9,374 | 797 | 76.90 | 5.03 |
+| Fuse highlight filter | 9,364 | 793 | 76.89 | 5.03 |
+| Final Rage original | 41,188 | 3,242 | 100.49 | 7.04 |
+| Final Rage distance fade | 41,233 | 3,227 | 100.50 | 7.03 |
+| Final Rage both | 36,393 | 2,843 | 100.22 | 6.95 |
+| Final Rage highlight filter | 36,376 | 2,842 | 100.21 | 6.95 |
+
+The highlight filter alone had the lowest large-excursion count on both maps. On Fuse
+the lower intake vent went from 151 to 7 large excursions. The upper window on Final Rage
+went from 175 to 119. The overall change was smaller in a moving view. In two 90-frame
+reels, the fraction of tracked samples exceeding the earlier motion threshold fell from
+1.574% to 1.536% on Fuse and 2.116% to 2.060% on Final Rage. Vegetation, shadows, steam,
+disocclusion and moving geometry also contribute. Neither test measures all perceived flicker.
+
+To repeat the check, run the debug build from the repository root. Each run reports
+`[Glint]` and writes `screenshots/<map>-<theme>-glint-00.webp` through `-16.webp`.
+Adding `reel` advances the simulation through another camera pass before sampling.
+The final build with that extra pass recorded 782 large excursions on Fuse and 2,814 on
+Final Rage. An independent decode of the saved files reproduced both counts.
+
+```sh
+godot --path . --render-thread safe --single-threaded-scene --disable-vsync --fixed-fps 60 --resolution 1024x576 --audio-driver Dummy --rendering-method forward_plus res://game/decor/DecorReview.tscn -- fuse brassworks 0 glint "lighting=enhanced 24 8 6 2 1"
+godot --path . --render-thread safe --single-threaded-scene --disable-vsync --fixed-fps 60 --resolution 1024x576 --audio-driver Dummy --rendering-method forward_plus res://game/decor/DecorReview.tscn -- finalrage canopy_lab 0 glint "lighting=enhanced 24 8 6 2 1"
+```
+
+### Reflection data and stream timing
+
+For an Enhanced map with generated lighting, `./vx decorate input.vmap --out arena.vmap --bake-cache`
+can store linear, full-precision reflection texels in the optional `decor.radiance` blob.
+The game derives the probe positions and dimensions from the loaded floor meshes. It
+checks the version, size, document hash, decoration fingerprint, quality, data digest
+and sample range before using the blob. A missing or rejected blob takes the existing
+live tracing path. Replacing the decoration invalidates the associated reflection data.
+
+Both test maps used seed 47, quality 1 and three 128 × 64 probes. Each cache grew by
+393,274 bytes. The map files compared byte for byte, the solution hashes were unchanged
+and the fairness checks passed with 3,409 pieces on Fuse and 1,600 on Final Rage.
+Tests compare every channel to the live trace at both supported capture resolutions.
+
+The load timeline separates skin preparation, contact lighting, kit batching, geometry
+upload, scatter, surface upload, lights and reflection setup. The session CSV records
+worker decoding, CPU texture preparation, texture creation calls, streamed builds
+and effect spawns. These can overlap. Texture upload time covers the CPU call into
+Godot, which can return before the GPU completes the transfer. Seeing a pipeline build on
+a slow frame does not establish what caused the delay.
+
+The six-bot runs used an observer at `-1804 12 -74 -45 4.57392` on Fuse and
+`-277 196 369 -25 5` on Final Rage. `--observe-loop 360` moves the observer from
+that position on a 360-frame orbit starting at the playable marker. The path repeats
+regardless of simulation tick rate. Bot movement and weapon fire still vary.
+Use the first 360 CSV rows beginning at the logged loop frame for a matched route.
+The benchmark's `.play` file spans a different window.
+
+The comparison below uses the optimized Linux test template with both engine patches,
+six bots, 1600 × 900, warmed asset caches, Vulkan Forward+ and the frame profiler enabled.
+Both modes used the same game assembly. Safe is the normal Linux setting. In each map
+pair the launch order of the modes was reversed for the second pass.
+
+| Scene | Mode | Load to play (s) | Reflections (ms) | Median (ms) | 95th (ms) | 99th (ms) | Peak (ms) |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Stock Fuse, pass 1 | Safe | 4.15 | — | 13.09 | 17.85 | 28.39 | 67.50 |
+| Stock Fuse, pass 1 | Separate | 3.59 | — | 7.00 | 8.91 | 22.46 | 54.13 |
+| Stock Fuse, pass 2 | Safe | 3.59 | — | 9.63 | 12.97 | 25.25 | 54.23 |
+| Stock Fuse, pass 2 | Separate | 3.78 | — | 9.69 | 13.62 | 22.76 | 59.25 |
+| Brassworks, baked | Safe | 8.52 | 8.4 | 18.80 | 21.77 | 34.66 | 58.97 |
+| Brassworks, baked | Separate | 8.52 | 8.5 | 16.22 | 19.08 | 40.45 | 50.96 |
+| Brassworks, live trace | Safe | 11.16 | 2,884.6 | 19.39 | 22.45 | 38.47 | 67.40 |
+| Brassworks, live trace | Separate | 11.44 | 2,843.3 | 16.62 | 19.23 | 24.91 | 56.00 |
+| Canopy Lab, baked | Safe | 10.88 | 6.5 | 15.66 | 19.42 | 35.05 | 64.70 |
+| Canopy Lab, baked | Separate | 10.20 | 7.0 | 14.42 | 17.10 | 24.44 | 42.93 |
+| Canopy Lab, live trace | Safe | 11.92 | 1,564.6 | 15.45 | 19.29 | 33.22 | 69.17 |
+| Canopy Lab, live trace | Separate | 11.99 | 1,567.6 | 14.36 | 16.18 | 20.35 | 56.96 |
+
+The export using the pinned engine also exercised the live and baked paths with the same camera.
+Reflection setup went from 3,078.9 to 8.9 ms on Fuse and from 1,661.7 to 7.2 ms on
+Final Rage while native compilation was active. Use the runs in the table for
+frame comparisons. The two independent checks agree on where the load saving comes from.
+The offline bake adds work when publishing a map. Existing caches remain playable and
+keep tracing until rebuilt.
+
+The asset workers now skip resident textures and release redundant decodes that race
+an upload. The idle pass skips four stock players already built in these matches. The
+remaining model, Mega Erebus, still loaded. Live requests keep their normal priority.
+
+The largest single texture creation call in the eight decorated orbits was
+1.20 ms. The largest single effect spawn was 5.93 ms.
+The slowest complete frame took 69.17 ms. All eight route peaks
+coincided with new pipeline builds. The caches reduce load time, but first-use stalls
+are still visible. The instrumented figures include profiler overhead.
+
+### Repeating a Linux start
+
+Run one launch at a time with Xvfb installed. Set `RUN` to a fresh absolute output
+path for each trace. Set `CLIENT`, `CONTENT` and `MAP` to the exported executable,
+the data directory and the desired map. For example, this records the Fuse route with the default Linux render mode.
+
+```sh
+export VORTEX_NO_MASTER_QUERY=1
+python3 tools/trace-linux-client.py --out "$RUN" --timeout 115 -- "$CLIENT" \
+  --render-thread safe --rendering-method forward_plus --windowed --resolution 1600x900 \
+  --audio-driver Dummy --disable-vsync --data "$CONTENT" --port 26425 --host "$MAP" \
+  --gametype dm --bots 6 --observe "-1804 12 -74 -45 4.57392" --observe-loop 360 \
+  --cvar sv_autopause 0 --cvar cl_autopause 0 --cvar cl_maxfps 0 --cvar vid_vsync 0 \
+  --cvar g_forced_respawn 1 --cvar bot_ai_weapon_rotate 8 --cvar cl_portal_render 0 \
+  --cvar cl_welcome 0 --cvar cl_frameprofiler 2 --cvar cl_frameprofiler_rendertime 2 \
+  --bench-after 9 --bench-out "$RUN/frame.txt" --quit-after-seconds 15 --no-save-config --trace-lifecycle
+```
+
+The supervisor gives Xvfb a private authorization file and disables TCP. It records
+display and client exits, signal requests and the watchdog on a monotonic clock in
+`events.jsonl`. Read those records alongside `display.log`, `client.log` and
+`client.stderr.log`. The last file contains UTC lifecycle markers. Exit 124 indicates a
+watchdog timeout and 125 a display problem when the corresponding event is present.
+If both processes stop between two polls, the trace leaves the order unresolved.
+`python3 tools/test-trace-linux-client.py` exercises normal shutdown, client failure,
+loss of display, timeout and refusal to overwrite the original failure.
+
+Three zero-bot stock captures per map and three more per undecorated map import exercised
+capture-triggered shutdown. The imported maps ran with six bots and Final Rage used
+`r_darkplaces_colour 0`. All 12 wrote a 1600 × 900 frame. The earlier intermittent
+interruption did not recur. These successful starts leave its cause unresolved.
+
+### Interruptions and the invalid match
+
+One earlier threaded Brassworks match returned zero but its simulation stopped
+advancing normally. The display was still connected. The first exception ran
+through `ServerThread.Run → SimulationLoop.Tick → OnPlayerPreThink → BuffsMutator.Buff`.
+The same invalid dictionary lookup was reported 902 times. The entire timing set for
+that build was discarded. A normal process exit alone is insufficient for accepting
+a benchmark.
+
+Prediction and server movement were adding entries to the same dictionary of
+prefixed status names. The per-tick checks now use the registered names directly.
+Dynamic names are composed when a map buff or waypoint is created. The regression
+test drives 2,048 movement calls and 2,048 server ticks on independent players and
+checks the jump and flight effects. The repeated runs with the corrected game code
+had no server step exceptions. This explains that invalid run only. It does not
+establish a cause for earlier display interruptions.
+
+
+### Automated checks for these changes
+
+The decoration, lighting, bot and profiler test selection passed 331 tests with
+`VX_LIGHTING_PACKS=1`, including Fuse, Final Rage, Runningman and Catharsis.
+A second, overlapping selection of 159 gameplay and bot tests passed after the
+buff correction. The debug build, Linux release export, `./vx perf-smoke`, launch
+mode checks and trace supervisor tests passed. These are targeted selections.

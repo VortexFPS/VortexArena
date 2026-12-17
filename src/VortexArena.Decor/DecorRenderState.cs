@@ -1598,7 +1598,7 @@ public static class DecorCacheHelper
         {
             foreach (KeyValuePair<string, byte[]> kv in existing.Blobs)
             {
-                if (string.Equals(kv.Key, VmapBakedCache.DecorBlob, StringComparison.Ordinal))
+                if (kv.Key is VmapBakedCache.DecorBlob or DecorRadiance.Blob)
                     continue;
                 nextBaked.SetBlob(kv.Key, kv.Value, existing.GetBlobVersion(kv.Key));
             }

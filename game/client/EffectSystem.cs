@@ -592,6 +592,7 @@ public partial class EffectSystem : Node3D
     /// </summary>
     public Node3D? Spawn(string effectName, NVec3 origin, NVec3 velocity = default, float count = 1f, Color? color = null)
     {
+        using var spawnScope = VortexArena.Common.Diagnostics.Prof.Sample("effects.spawn");
         if (string.IsNullOrEmpty(effectName))
             return null;
 

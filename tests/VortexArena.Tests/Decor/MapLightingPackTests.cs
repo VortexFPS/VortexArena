@@ -61,6 +61,15 @@ public sealed class MapLightingPackTests(ITestOutputHelper output)
                 cacheDir: VmapBuildCache.CacheDirFor(path), populateCache: false);
             Assert.True(info.CacheHit);
             Assert.Equal(run.SolutionFingerprint, solution!.SolutionFingerprint);
+            // Reopen the serialized decoration and the optional HDR data
+            // independently, as the gameplay attachment does after a cache hit.
+            Assert.True(VmapBuildCache.TryLoadBaked(VmapBuildCache.CacheDirFor(path), run.DocumentHash!,
+                null, out var baked, out string? reason), reason);
+            var skins = DecorSkinBatcher.Build(doc, solution.Surfaces).ToArray();
+            int quality = MapLighting.Read(doc).Quality;
+            var radiance = DecorRadiance.Read(baked, skins, solution, quality);
+            Assert.NotNull(radiance);
+            Assert.Equal(DecorRoomLight.Reflections(skins, quality), radiance.Sites);
             output.WriteLine($"{map} {run.SolvedSurfaceCount} surfaces, {run.PieceCount} pieces, {run.LightCount} lights");
         }
         finally { temp.Delete(recursive: true); }

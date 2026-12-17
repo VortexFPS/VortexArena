@@ -13,6 +13,32 @@ namespace VortexArena.Tests;
 /// </summary>
 public sealed class ProfHierarchyTests
 {
+    [Fact]
+    public void StreamingColumnsSeparateOverlappingWorkAndKeepWorstSingleCall()
+    {
+        StreamingProfile sample = default;
+        sample.Add("stream.build", 7, 1, 7);
+        sample.Add("stream.upload", 4.2, 3, 2.3);
+        sample.Add("stream.predecode", 29, 2, 26);
+        sample.Add("effects.spawn", 1.14, 9, .8);
+        sample.Add("particles.cpu", 15, 1, 15);
+        var line = new System.Text.StringBuilder();
+        sample.AppendCsv(line);
+        Assert.Equal(StreamingProfile.CsvHeader.Split(',').Length, line.ToString().Split(',').Length);
+        Assert.Equal("7.000,29.000,0.000,4.200,3,2.300,1.140,9,0.800", line.ToString());
+    }
+
+    [Fact]
+    public void ObserverLoopStartsAtThePinAndRepeatsExactlyAcrossLongRuns()
+    {
+        System.Numerics.Vector3 eye = new(-277, 196, 369), angles = new(5, 0, 0);
+        Assert.Equal((eye, angles), ObserverSweep.At(eye, angles, 0, 180));
+        Assert.Equal(eye.Y - 30, ObserverSweep.At(eye, angles, 45, 180).Eye.Y, 3);
+        for (ulong i = 0; i < 180; ++i)
+            Assert.Equal(ObserverSweep.At(eye, angles, i, 180), ObserverSweep.At(eye, angles, i + 18000000000UL, 180));
+        Assert.Throws<System.ArgumentOutOfRangeException>(() => ObserverSweep.At(eye, angles, 0, 0));
+    }
+
     private static void Drain(out Dictionary<string, double> incl, out Dictionary<string, double> self,
         out Dictionary<string, string> parent)
     {

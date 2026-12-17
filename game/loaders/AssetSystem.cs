@@ -1112,7 +1112,7 @@ public sealed class AssetSystem
         // while a already-built Material still referenced it, and the driver-ingest burst the gate exists to
         // prevent happening anyway. The decode is still outside the gate, so a slow decode blocks nobody.
         // Decode, mip and compress OUTSIDE the gate — a slow texture must never block another uploader.
-        Image? image = PrepareImage(vpath);
+        using Image? image = PrepareImage(vpath);
 
         lock (_uploadGate)
         {
@@ -1122,8 +1122,7 @@ public sealed class AssetSystem
                     return raced;
 
             Texture2D? tex = image is null ? null : UploadImage(vpath, image);
-            lock (_textureCacheGate)
-                _textureCache[vpath] = tex; // cache even null to avoid re-probing a known-bad image
+            PublishTexture(vpath, tex); // cache even null to avoid re-probing a known-bad image
             return tex;
         }
     }
@@ -1162,13 +1161,16 @@ public sealed class AssetSystem
             // double-counted the warm's dominant worker cost — Prof accumulates by NAME, so every capture
             // read ~2x here and the scope became its own parent in the hitch tree.
             PredecodeTexture(baseNameNoExt);
+            lock (_textureCacheGate)
+                if (_textureCache.ContainsKey(vpath))
+                    return;
 
             // Consume the predecode and finish the CPU work — mips and, when enabled, the block compress —
             // still OUTSIDE the gate. Taking the image out of _predecodedImages here also means a lost race
             // below simply drops a local: the parked image can no longer be stranded, which it was when the
             // early-out returned while it was still in the dictionary (nothing drains it after the vpath is
             // cached, so it survived to the next map change — ~21 MB for a 2048² chain, per lost race).
-            Image? image = PrepareImage(vpath);
+            using Image? image = PrepareImage(vpath);
             if (image is null)
                 return;
 
@@ -1182,12 +1184,9 @@ public sealed class AssetSystem
             {
                 lock (_textureCacheGate)
                     if (_textureCache.ContainsKey(vpath))
-                        return;                     // another uploader won; `image` is a local and is collected
-                Texture2D? tex;
-                using (VortexArena.Common.Diagnostics.Prof.Sample("stream.upload"))
-                    tex = UploadImage(vpath, image);
-                lock (_textureCacheGate)
-                    _textureCache[vpath] = tex;
+                        return;                     // another uploader won, dispose our local image
+                Texture2D? tex = UploadImage(vpath, image);
+                PublishTexture(vpath, tex);
             }
         }
         catch (Exception ex)
@@ -1239,21 +1238,17 @@ public sealed class AssetSystem
                 return;                             // another worker has this file in hand
 
             PredecodeTexture(baseNameNoExt);
-            Image? image = PrepareImage(vpath);
+            lock (_textureCacheGate)
+                if (_textureCache.ContainsKey(vpath))
+                    return;
+            using Image? image = PrepareImage(vpath);
             if (image is null)
                 return;
             lock (_textureCacheGate)
                 if (_textureCache.ContainsKey(vpath))
-                    return;                         // the main thread got there first; `image` is a local
-            Texture2D? tex;
-            using (VortexArena.Common.Diagnostics.Prof.Sample("stream.upload"))
-                tex = UploadImage(vpath, image);
-            lock (_textureCacheGate)
-                _textureCache.TryAdd(vpath, tex);
-            // The renderer has its own copy now. Left to the collector, a level's worth of these (a full mip
-            // chain of a 2048 x 2048 skin is 22 MB of native memory behind a tiny managed wrapper, so nothing
-            // tells the collector to hurry) stayed allocated long after the load: over a gigabyte, measured.
-            image.Dispose();
+                    return;                         // the main thread got there first
+            Texture2D? tex = UploadImage(vpath, image);
+            PublishTexture(vpath, tex);
         }
         catch (Exception ex)
         {
@@ -1379,6 +1374,23 @@ public sealed class AssetSystem
     //  the ImageTexture.CreateFromImage upload on the main thread.
     // -------------------------------------------------------------------------------------------------
 
+    // A staged decode can finish between PrepareImage and the actual upload.
+    // Publish under the same gate as parking so neither side strands that image.
+    // TryRemove transfers the sole ownership, including when another load races us.
+    private void PublishTexture(string vpath, Texture2D? texture)
+    {
+        lock (_textureCacheGate)
+            _textureCache.TryAdd(vpath, texture);
+        if (_predecodedImages.TryRemove(vpath, out Parked duplicate))
+            duplicate.Image.Dispose();
+    }
+
+    private bool NeedsDecode(string vpath)
+    {
+        lock (_textureCacheGate)
+            return !_textureCache.ContainsKey(vpath) && !_predecodedImages.ContainsKey(vpath);
+    }
+
     /// <summary>
     /// A parked predecode: the decoded image, plus whether the worker already ran the FULL CPU prep
     /// (<see cref="MaybePicmip"/> → <see cref="EnsureMipmaps"/> → <see cref="MaybeCompress"/>).
@@ -1395,8 +1407,7 @@ public sealed class AssetSystem
     /// <summary>
     /// OFF-THREAD-SAFE: resolve + decode one texture into the handoff so the next main-thread
     /// <see cref="LoadTexture"/> of the same name skips the read+decode. Idempotent; a miss is a no-op.
-    /// (Worst case — the texture was already GPU-cached — the entry sits unused until consumed or
-    /// <see cref="ClearPredecodedImages"/>.)
+    /// Skip resident textures and release a losing decode when uploads overlap.
     ///
     /// <para>With <see cref="CompressOffThread"/> set this also runs picmip and the block compression here, so
     /// the whole CPU half of a texture load happens on the worker and the main thread is left with the upload
@@ -1413,7 +1424,7 @@ public sealed class AssetSystem
         // make worker scopes cheap, and the alloc column now names this path in hitch trees.
         using var _ = VortexArena.Common.Diagnostics.Prof.Sample("stream.predecode");
         string? vpath = _vfs.ResolveImage(baseNameNoExt);   // ConcurrentDictionary-cached (thread-safe)
-        if (vpath is null || _predecodedImages.ContainsKey(vpath))
+        if (vpath is null || !NeedsDecode(vpath))
             return;
 
         // Back-pressure for the load pre-pass (see PredecodeParkCap). Workers decode much faster than the main
@@ -1427,6 +1438,7 @@ public sealed class AssetSystem
             // "the pre-pass gave up and the main thread loads it the old way", which is merely slow.
             for (int spins = 0; _predecodedImages.Count >= cap && spins < 20_000; spins++)
                 System.Threading.Thread.Sleep(1);
+            if (!NeedsDecode(vpath)) return;
         }
 
         Image? img = LoadImageFromVpath(vpath);
@@ -1437,7 +1449,10 @@ public sealed class AssetSystem
             PrepareDecoded(vpath, img, DdsCacheRoot);  // picmip + mips + block compress, all on the WORKER
         else
             EnsureMipmaps(vpath, img);   // on the WORKER — the main-thread upload then includes mips for free
-        _predecodedImages.TryAdd(vpath, new Parked(img, prepared));
+        lock (_textureCacheGate)
+            if (!_textureCache.ContainsKey(vpath) && _predecodedImages.TryAdd(vpath, new Parked(img, prepared)))
+                return;
+        img.Dispose();  // an upload or another decode won the race
     }
 
     /// <summary>
@@ -2114,6 +2129,7 @@ public sealed class AssetSystem
     /// </summary>
     private Image? PrepareImage(string vpath)
     {
+        using var prep = VortexArena.Common.Diagnostics.Prof.Sample("stream.prepare");
         // Consume the off-thread predecode when one is parked for this vpath (removed so memory is freed).
         if (_predecodedImages.TryRemove(vpath, out Parked parked))
         {
@@ -2331,6 +2347,8 @@ public sealed class AssetSystem
     {
         try
         {
+            // Cover synchronous demand loads as well as both background warmers.
+            using var scope = VortexArena.Common.Diagnostics.Prof.Sample("stream.upload");
             var tex = ImageTexture.CreateFromImage(image);
             // Record what went up while we still have the Image in hand. Asking the texture later means
             // asking the render thread; see _texMeta.
@@ -2348,7 +2366,7 @@ public sealed class AssetSystem
 
     private Texture2D? LoadTextureFromVpath(string vpath)
     {
-        Image? image = PrepareImage(vpath);
+        using Image? image = PrepareImage(vpath);
         return image is null ? null : UploadImage(vpath, image);
     }
 

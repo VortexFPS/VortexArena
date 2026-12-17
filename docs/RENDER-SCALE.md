@@ -15,8 +15,9 @@ doesn't reduce simulation work or draw calls. Reconstruction also costs time.
 Both settings apply live in native matches and use the existing saved config.
 The upscaler preference survives renderer fallback. Changing the window size
 keeps the same ratio. Godot resizes the root viewport's 3D buffers, leaving the
-canvas, HUD, console, menu and window size alone. The 3D first-person model
-shares the scaled world. Portal and water buffers retain their separate budgets.
+canvas, HUD, console, menu and window size alone. The 3D first-person model shares the scaled world. Linked warpzone portal buffers
+scale with the main 3D resolution under their own `cl_portal_resolution` budget,
+and water buffers retain their separate budgets.
 Editor matches (including playtest), the legacy client and standalone previews
 keep their original render settings. Match shutdown restores the previous mode,
 scale and MSAA. No polling or project-wide renderer change is involved.
@@ -45,10 +46,11 @@ Each invocation starts one Godot process on a private X display. Keep the same d
 profile for the editor check. Never use a real player profile here.
 For a full OpenGL Compatibility match, `./vx run` automatically passes
 `--render-thread safe` (`thread_model=1`) whenever `--rendering-method gl_compatibility`
-or `--rendering-driver opengl3*` is requested. When invoking Godot directly outside
-`./vx run`, pass `--render-thread safe` (or run `./vx build --no-render-thread`)
-because Godot 4.6.3's experimental separate render thread (`driver/threads/thread_model=2`)
-aborts during Compatibility loading.
+or `--rendering-driver opengl3*` is requested. When invoking stock unpatched Godot 4.6.3
+directly outside `./vx run`, pass `--render-thread safe` (or run `./vx build --no-render-thread`)
+because stock Godot 4.6.3's experimental separate render thread (`driver/threads/thread_model=2`)
+aborts during Compatibility loading (patched for custom release templates in
+`engine-4.6.3-stable-vortex3` via `tools/engine-patches/godot-4.6.3-font-atlas-upload-race.patch`).
 
 ```bash
 dotnet build VortexArena.csproj -c Debug
@@ -95,7 +97,7 @@ All renderer probes exited 0 and printed PASS.
 | Editor restart | Loaded 0.67 and mode 1, rendered 960×540 to 960×540. Switching editor HUD fonts from 1080p menu-space `DpBitmapFont` to scalable `MenuSkin.RawBodyFont`/`RawBoldFont`, scaling below 1180×640, and lifting Quick Tour above the Blocks bottom dock removed all toolbar clipping and overlap at 960×540. |
 | Compatibility | Both FSR requests fell back to bilinear. Fixed view and full match now match Forward+ brightness after skipping `InverseOutputTable()` / `ForEngine` pre-encoding on `gl_compatibility` and guarding `LightmapShader`, `PlayerSkinShader`, and `dp_fb` with `#if CURRENT_RENDERER == RENDERER_COMPATIBILITY`. |
 | Missing texture audit | `r_missingtextures fuse` reports `108 textures, 0 missing, 0 partial (0 of 6292 faces affected)` once `space-elevator.pk3` is present in `data/maps/`. |
-| Render thread A/B | `thread_model=2` (Separate) logs 3–4× `p_image->is_empty()` in Forward+ `_texture_2d_update` during loading, exits with the documented `finalize`/`ObjectDB` warning, and aborts (`CowData::get(0)`) on a full Compatibility match. `thread_model=1` (Safe) runs both Forward+ and Compatibility full matches with zero errors, zero leaks, and clean exit 0. |
+| Render thread A/B | On stock Godot 4.6.3, `thread_model=2` (Separate) logs 3–4× `p_image->is_empty()` in Forward+ `_texture_2d_update` during loading, exits with the documented `finalize`/`ObjectDB` warning, and aborts (`CowData::get(0)`) on a full Compatibility match (`engine-4.6.3-stable-vortex3` patches the font-atlas upload race in custom engine builds). `thread_model=1` (Safe, enforced automatically by `./vx run` for Compatibility) runs both Forward+ and Compatibility full matches with zero errors, zero leaks, and clean exit 0. |
 | Canvas | All 128 alternating one-pixel samples stayed black or white in both fixed-view runs. |
 
 FSR 2.2 retained more ramp and grille detail than bilinear. Fine screen textures

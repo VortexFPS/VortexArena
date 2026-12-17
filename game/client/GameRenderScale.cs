@@ -1,5 +1,6 @@
 using System;
 using Godot;
+using VortexArena.Common.Config;
 using VortexArena.Engine.Simulation;
 using Mode = Godot.Viewport.Scaling3DModeEnum;
 
@@ -14,7 +15,7 @@ internal sealed class GameRenderScale : IDisposable
     private readonly Viewport.Msaa _msaa;
     private readonly Mode _mode;
     private readonly float _scale;
-    private bool _disposed;
+    private volatile bool _disposed;
 
     // Use the active renderer after driver fallback, never the project preference or GPU vendor.
     public static bool SupportsFsr => DisplayServer.GetName() != "headless"
@@ -34,30 +35,33 @@ internal sealed class GameRenderScale : IDisposable
 
     private void OnChanged(string name)
     {
-        if (name is "r_viewscale" or "r_upscaler")
+        if (!_disposed && name is "r_viewscale" or "r_upscaler")
             Callable.From(Apply).CallDeferred(); // shared cvars may be written by the sim thread
     }
 
     private void Apply()
     {
-        if (_disposed) return;
-        float scale = _cvars.GetFloat("r_viewscale");
-        if (!float.IsFinite(scale) || scale <= 0) scale = 1;
-        scale = Math.Clamp(scale, 0.5f, 1f);
-        // FSR2 at 100% still jitters and runs temporal AA. Native must bypass it entirely.
-        Mode mode = scale < 1 && SupportsFsr ? _cvars.GetFloat("r_upscaler") switch
+        if (_disposed || !GodotObject.IsInstanceValid(_view))
+            return;
+
+        RenderScaleSettings resolved = RenderScalePolicy.Resolve(
+            _cvars.GetFloat("r_viewscale"),
+            _cvars.GetFloat("r_upscaler"),
+            SupportsFsr);
+
+        Mode mode = resolved.Mode switch
         {
-            1 => Mode.Fsr,
-            2 => Mode.Fsr2,
-            _ => Mode.Bilinear
-        } : Mode.Bilinear;
+            RenderUpscalerMode.Fsr => Mode.Fsr,
+            RenderUpscalerMode.Fsr2 => Mode.Fsr2,
+            _ => Mode.Bilinear,
+        };
 
         // FSR2 already anti-aliases. Avoid paying for the project's 4x MSAA as well.
-        var msaa = mode == Mode.Fsr2 ? Viewport.Msaa.Disabled : _msaa;
-        if (_view.Scaling3DScale == scale && _view.Scaling3DMode == mode && _view.Msaa3D == msaa)
+        var msaa = resolved.DisableMsaa ? Viewport.Msaa.Disabled : _msaa;
+        if (_view.Scaling3DScale == resolved.Scale && _view.Scaling3DMode == mode && _view.Msaa3D == msaa)
             return;
-        Set(scale, mode, msaa);
-        GD.Print($"[video] game 3D {scale:P0} {(scale == 1 ? "native" : mode.ToString())} ({RenderingServer.GetCurrentRenderingMethod()})");
+        Set(resolved.Scale, mode, msaa);
+        GD.Print($"[video] game 3D {resolved.Scale:P0} {(resolved.Scale == 1 ? "native" : mode.ToString())} ({RenderingServer.GetCurrentRenderingMethod()})");
     }
 
     private void Set(float scale, Mode mode, Viewport.Msaa msaa)
@@ -69,8 +73,11 @@ internal sealed class GameRenderScale : IDisposable
 
     public void Dispose()
     {
+        if (_disposed)
+            return;
         _disposed = true;
         _cvars.Changed -= OnChanged;
-        Set(_scale, _mode, _msaa);
+        if (GodotObject.IsInstanceValid(_view))
+            Set(_scale, _mode, _msaa);
     }
 }

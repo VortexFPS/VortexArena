@@ -29,14 +29,20 @@ public static class DisplayFramebuffer
     /// generated or a colour is handed to the engine; never true in the native game.</summary>
     public static bool Active { get; private set; }
 
+    private static bool? s_linearFramebuffer;
+
     /// <summary>
     /// True when the active Godot renderer runs 3D in linear light and applies a linear→sRGB output transform
     /// (Forward+ / Mobile). False on the OpenGL Compatibility renderer (<c>gl_compatibility</c>), whose 3D
     /// framebuffer already stores display (sRGB) values directly — so installing <see cref="InverseOutputTable"/>
-    /// or pre-encoding engine colours/textures would double-darken the picture.
+    /// or pre-encoding engine colours/textures would double-darken the picture. Cached per process because the
+    /// active Godot rendering method cannot change at runtime (avoids native string marshaling on hot effect paths).
     /// </summary>
     public static bool RendererUsesLinearFramebuffer
-        => !string.Equals(RenderingServer.GetCurrentRenderingMethod(), "gl_compatibility", StringComparison.Ordinal);
+        => s_linearFramebuffer ??= !string.Equals(
+            RenderingServer.GetCurrentRenderingMethod(),
+            "gl_compatibility",
+            StringComparison.Ordinal);
 
     public static void Set(bool on)
     {

@@ -1,5 +1,6 @@
 using System;
 using System.Buffers.Binary;
+using System.Collections.Generic;
 
 namespace VortexArena.Net.Demo;
 
@@ -20,6 +21,18 @@ public enum DemoEventKind : byte
     /// <summary><c>NetControl.SoundBundle</c>: positional sounds. Each record names its SOURCE entity, which
     /// keys looping sounds and stops on the client.</summary>
     SoundBundle,
+
+    /// <summary>[T78] <c>NetControl.ServerPrint</c>: one chat line (public, or team/spectator in a server demo —
+    /// <see cref="DemoChatPolicy"/>). Text only, no entity reference. Playback re-tags it as
+    /// <see cref="ReplayChat"/> so the viewer can tell recorded chat from the replay session's own prints.</summary>
+    ChatPrint,
+
+    /// <summary>[T78] <c>NetControl.ReplayChat</c>: a recorded chat line as a replay host re-sends it.</summary>
+    ReplayChat,
+
+    /// <summary>[T78] <c>NetControl.FireballBlast</c>: the Fireball BFG sphere (origin + radius, no entity
+    /// reference). A transient effect: replayed on forward play, cleared by a seek, never rebuilt.</summary>
+    FireballBlast,
 }
 
 /// <summary>
@@ -32,12 +45,13 @@ public enum DemoEventKind : byte
 /// recorded player #1 then shares an id with the local viewer: their Arc loop follows the viewer's camera, and no
 /// recorded emitter's loop follows its entity. Every entity reference must go through the same remap.
 ///
-/// What the server records (the three <c>IDemoSink.RecordEventPacket</c> taps in <c>ServerNet</c>, traced
+/// What the server records (the <c>IDemoSink.RecordEventPacket</c> taps in <c>ServerNet</c>, traced
 /// 2026-12-16): <c>FlushEffects</c> → EventBundle, <c>FlushSounds</c> → SoundBundle, <c>FlushNotifications</c>
-/// → ReliableBundle. Only the sound record holds an entity id (<see cref="SoundWire.SourceNetId"/>); effects
-/// carry positions, notifications carry names. Fireball blasts and attached-damage hits (which DO name a target)
-/// are not tapped yet; when format v3 adds them, they get a case here. Anything else passes through unchanged so
-/// a future packet type degrades to "plays, ids unmapped" instead of failing.
+/// → ReliableBundle, and since [T78] <c>FlushFireballBlasts</c> → FireballBlast and chat → ServerPrint. Only the
+/// sound record holds an entity id (<see cref="SoundWire.SourceNetId"/>); effects and blasts carry positions,
+/// notifications and chat carry names. Attached-damage hits (which DO name a target) are still not tapped; when
+/// they are, they get a case here. Anything else passes through unchanged so a future packet type degrades to
+/// "plays, ids unmapped" instead of failing.
 ///
 /// Patches in place rather than decode-and-reencode: <see cref="SoundWire"/>'s pitch byte does not survive a
 /// float round trip exactly (0.29 × 100 truncates to 28), and a replay must send what the match sent.
@@ -50,6 +64,11 @@ public static class DemoEventIndex
     public const byte ControlEventBundle = 12;
     public const byte ControlReliableBundle = 13;
     public const byte ControlSoundBundle = 14;
+    public const byte ControlServerPrint = 16;
+    public const byte ControlFireballBlast = 28;
+    /// <summary>[T78] The replay-only re-tag of a recorded <see cref="ControlServerPrint"/> (mirror of
+    /// <c>NetControl.ReplayChat</c>).</summary>
+    public const byte ControlReplayChat = 41;
 
     /// <summary>Classify a recorded event packet by its leading control byte.</summary>
     public static DemoEventKind Classify(ReadOnlySpan<byte> packet)
@@ -61,6 +80,9 @@ public static class DemoEventIndex
             ControlEventBundle => DemoEventKind.EffectBundle,
             ControlReliableBundle => DemoEventKind.ReliableBundle,
             ControlSoundBundle => DemoEventKind.SoundBundle,
+            ControlServerPrint => DemoEventKind.ChatPrint,
+            ControlReplayChat => DemoEventKind.ReplayChat,
+            ControlFireballBlast => DemoEventKind.FireballBlast,
             _ => DemoEventKind.Unknown,
         };
     }
@@ -99,5 +121,82 @@ public static class DemoEventIndex
             if (id != 0)
                 BinaryPrimitives.WriteUInt16LittleEndian(packet.Slice(idAt, 2), (ushort)remap(id));
         }
+    }
+
+    /// <summary>[T78] Decode every record of a SoundBundle packet (control byte included) into
+    /// <paramref name="into"/>, stopping at a truncated record. Returns false for any other packet kind. The loop
+    /// index uses it at record time and for the window fallback; nothing here is re-encoded onto the wire.</summary>
+    public static bool ReadSounds(ReadOnlySpan<byte> packet, List<SoundWire> into)
+    {
+        if (Classify(packet) != DemoEventKind.SoundBundle)
+            return false;
+        var r = new BitReader(packet[1..]);
+        int count = r.ReadUShort();
+        for (int i = 0; i < count && !r.BadRead; i++)
+        {
+            SoundWire s = SoundWire.Read(ref r);
+            if (r.BadRead)
+                break;
+            into.Add(s);
+        }
+        return true;
+    }
+
+    /// <summary>[T78] The loop records that restart <paramref name="loops"/> on a viewer, as ONE SoundBundle packet
+    /// with each emitter id passed through <paramref name="remap"/> (the replay id space). Null when there is
+    /// nothing to restart.</summary>
+    public static byte[]? EncodeLoopBundle(IReadOnlyList<DemoLoopInterval> loops, Func<int, int> remap)
+    {
+        if (loops.Count == 0)
+            return null;
+        var w = new BitWriter(16 + loops.Count * 48);
+        w.WriteByte(ControlSoundBundle);
+        int n = Math.Min(loops.Count, ushort.MaxValue);
+        w.WriteUShort(n);
+        for (int i = 0; i < n; i++)
+        {
+            DemoLoopInterval l = loops[i];
+            new SoundWire
+            {
+                Sample = l.Sample,
+                Origin = l.Origin,
+                Volume = l.Volume,
+                Attenuation = l.Attenuation,
+                Channel = l.Channel,
+                SourceNetId = l.SourceNetId != 0 ? remap(l.SourceNetId) : 0,
+                Loop = true,
+                Pitch = 1f,
+            }.Write(w);
+        }
+        return w.ToArray();
+    }
+
+    /// <summary>[T78] Re-tag a recorded chat line (<see cref="ControlServerPrint"/>) as
+    /// <see cref="ControlReplayChat"/>, in place. Returns whether it was one.</summary>
+    public static bool RetagChat(Span<byte> packet)
+    {
+        if (packet.IsEmpty || packet[0] != ControlServerPrint)
+            return false;
+        packet[0] = ControlReplayChat;
+        return true;
+    }
+
+    /// <summary>[T78] The chat line a ServerPrint / ReplayChat packet carries, or null.</summary>
+    public static string? ReadChatLine(ReadOnlySpan<byte> packet)
+    {
+        if (packet.IsEmpty || (packet[0] != ControlServerPrint && packet[0] != ControlReplayChat))
+            return null;
+        var r = new BitReader(packet[1..]);
+        string line = r.ReadString();
+        return r.BadRead ? null : line;
+    }
+
+    /// <summary>[T78] A ServerPrint packet for one chat line (what <c>ServerNet.SendPrint</c> writes).</summary>
+    public static byte[] EncodeChat(string line, byte control = ControlServerPrint)
+    {
+        var w = new BitWriter(8 + (line?.Length ?? 0) * 2);
+        w.WriteByte(control);
+        w.WriteString(line);
+        return w.ToArray();
     }
 }

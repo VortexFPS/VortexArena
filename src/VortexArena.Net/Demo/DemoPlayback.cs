@@ -31,6 +31,23 @@ public interface IReplayEntitySource
     void DrainEvents(List<DemoEventPacket> into);
 }
 
+/// <summary>
+/// [T78] The recorded match STATE at the playhead (format v3's sticky blocks — <see cref="DemoStateChannel"/>), for a
+/// replay host to send in place of its own inert world's: the scoreboard and score layout ride the snapshot, the
+/// match clock and the Onslaught radar graph go out as their own packets. A v2 demo has none of it, and the host
+/// then falls back to its own (empty) state.
+/// </summary>
+public interface IReplayStateSource
+{
+    /// <summary>The latest recorded block of <paramref name="channel"/> at the playhead, already in the replay's id
+    /// space, and a version that changes whenever the block's bytes do (seek included) — the per-peer send gate.</summary>
+    bool TryGetState(DemoStateChannel channel, out byte[] block, out int version);
+
+    /// <summary>The recorded match-clock packet with its game-start time moved onto the replay world's clock (so the
+    /// HUD timer shows the recorded match time, frozen while paused), or null when the demo has none.</summary>
+    byte[]? RebasedMatchState();
+}
+
 /// <summary>One recorded event packet due for re-broadcast (raw wire bytes + the channel it was sent on).</summary>
 public readonly struct DemoEventPacket
 {
@@ -81,7 +98,7 @@ public readonly struct DemoEventPacket
 ///
 /// Pure C# — no Godot types; the Godot host opens the stream and drives <see cref="Advance"/> per frame.
 /// </summary>
-public sealed class DemoPlayback : IReplayEntitySource, IReplayTimeline, IDisposable
+public sealed class DemoPlayback : IReplayEntitySource, IReplayStateSource, IReplayTimeline, IDisposable
 {
     /// <summary>The supported speed magnitude range (0.25×/0.5×/1×/2×/4× per T63; the clamp admits anything
     /// between). Negative = smooth rewind (§3): the playhead decreases and each frame's state is re-derived
@@ -148,6 +165,17 @@ public sealed class DemoPlayback : IReplayEntitySource, IReplayTimeline, IDispos
     private readonly Dictionary<int, EdgeTimes> _edgeTimes = new();
     private readonly Dictionary<int, (byte[] Source, double Offset, byte[] Rebased)> _statusBlobs = new();
 
+    // [T78] v3 recorded state at the current entity frame: sticky blocks (with change versions — see ApplyState) and
+    // the per-player view angles (recorded ids), plus the next tick's angles for sub-tick interpolation.
+    private readonly Dictionary<DemoStateChannel, (byte[] Block, int Version)> _states = new();
+    private readonly Dictionary<DemoStateChannel, (byte[] Block, int Version)> _statesBefore = new();
+    private int _stateVersion;
+    private readonly Dictionary<int, Vector3> _viewAngles = new();
+    private readonly Dictionary<int, Vector3> _nextViewAngles = new();
+    private bool _nextViewValid;
+    private readonly List<DemoLoopInterval> _loopScratch = new();
+    private readonly List<SoundWire> _soundScratch = new();
+
     private struct EdgeTimes
     {
         public float RecHit, RecTypeHit, RecKill;   // last recorded value seen
@@ -208,6 +236,20 @@ public sealed class DemoPlayback : IReplayEntitySource, IReplayTimeline, IDispos
     /// <summary>[T76] Queue a <see cref="ReplayDiscontinuityWire"/> marker into <see cref="DrainEvents"/> on every
     /// discontinuity (default on: that is how a viewer learns to clear and rebuild). Off for hosts with no viewers.</summary>
     public bool DiscontinuityMarkers { get; set; } = true;
+
+    /// <summary>[T78] Restart the looping sounds active at the new playhead as part of each rebuilding discontinuity
+    /// (spec §7): one SoundBundle of loop records rides the marker's rebuild list. Default on.</summary>
+    public bool RebuildLoops { get; set; } = true;
+
+    /// <summary>[T78] The demo's timeline markers (kills, flag events, round edges, user bookmarks). Empty for v2.</summary>
+    public IReadOnlyList<DemoMarker> Markers => _reader.Markers;
+
+    /// <summary>[T78] The asset manifest trailer, or null (v2 / crash-truncated).</summary>
+    public DemoAssetManifest? Assets => _reader.Assets;
+
+    /// <summary>[T78] The demo-seconds position of a marker (its tick on the playhead's clock).</summary>
+    public double MarkerSeconds(in DemoMarker marker)
+        => Math.Clamp(marker.ServerTime(_reader.Header.TickRate) - _origin, 0.0, DurationSeconds);
 
     /// <inheritdoc />
     public event Action<ReplayDiscontinuity>? Discontinuity;
@@ -498,6 +540,13 @@ public sealed class DemoPlayback : IReplayEntitySource, IReplayTimeline, IDispos
         _cursor = key.Offset;
         _current.Clear();
         _primed = false;
+        // [T78] The keyframe re-emits every sticky block and a full view-angle set right behind it, so both rebuild
+        // from here. Remember the old blocks so an unchanged one keeps its version (no needless scoreboard resend).
+        _statesBefore.Clear();
+        foreach (KeyValuePair<DemoStateChannel, (byte[] Block, int Version)> kv in _states)
+            _statesBefore[kv.Key] = kv.Value;
+        _states.Clear();
+        _viewAngles.Clear();
         // Recorded events queued before the jump belong to skipped time; discontinuity markers are kept — a viewer
         // that has not drained the RewindStart marker yet must still get it on the next rewind step.
         _pendingEvents.RemoveAll(static e => !IsMarker(e));
@@ -536,8 +585,91 @@ public sealed class DemoPlayback : IReplayEntitySource, IReplayTimeline, IDispos
                     if (emitEvents)
                         QueueEvent(frame.Payload);
                     break;
+                case DemoFrameType.State:
+                    ApplyState(frame.Payload);
+                    break;
+                case DemoFrameType.ViewAngles:
+                    DemoFormat.ApplyViewAngles(frame.Payload, _viewAngles);
+                    break;
                 // DemoFrameType.Input (a client-side recording's frames) carries nothing a replay host injects.
             }
+        }
+        _statesBefore.Clear();
+    }
+
+    /// <summary>[T78] Take one recorded state block. The scoreboard's player ids are remapped here, once, into the
+    /// replay id space. A block whose bytes did not change keeps its version, including across a rebuild (the
+    /// pre-rebuild blocks sit in <see cref="_statesBefore"/> until the rebuild finishes).</summary>
+    private void ApplyState(byte[] payload)
+    {
+        (DemoStateChannel channel, byte[] block) = DemoFormat.DecodeStateFrame(payload);
+        if (channel == 0)
+            return;
+        if (channel == DemoStateChannel.Scoreboard)
+            DemoStateIndex.RemapScoreboardIds(block, RemapEventEntityId);
+        if (_states.TryGetValue(channel, out (byte[] Block, int Version) have) && have.Block.AsSpan().SequenceEqual(block))
+            return;
+        if (_statesBefore.TryGetValue(channel, out (byte[] Block, int Version) before) && before.Block.AsSpan().SequenceEqual(block))
+        {
+            _states[channel] = before;
+            return;
+        }
+        _states[channel] = (block, ++_stateVersion);
+    }
+
+    /// <inheritdoc />
+    public bool TryGetState(DemoStateChannel channel, out byte[] block, out int version)
+    {
+        lock (_sync)
+        {
+            if (_states.TryGetValue(channel, out (byte[] Block, int Version) s))
+            {
+                block = s.Block;
+                version = s.Version;
+                return true;
+            }
+        }
+        block = Array.Empty<byte>();
+        version = 0;
+        return false;
+    }
+
+    /// <inheritdoc />
+    public byte[]? RebasedMatchState()
+    {
+        lock (_sync)
+        {
+            if (!_states.TryGetValue(DemoStateChannel.MatchState, out (byte[] Block, int Version) s))
+                return null;
+            return DemoStateIndex.RebaseMatchState(s.Block, _haveTimeOffset ? _timeOffset : 0.0);
+        }
+    }
+
+    /// <summary>
+    /// [T78] The recorded VIEW angles (pitch, yaw) of the player the replay shows as <paramref name="replayId"/>, at
+    /// the playhead, blended toward the next tick like the entity origins. False for non-players and for v2 demos
+    /// (which never recorded them). Exposed to the camera core as <c>EntityPose.ViewAngles</c>.
+    /// </summary>
+    public bool TryGetViewAngles(int replayId, out Vector3 angles)
+    {
+        angles = default;
+        int recorded = replayId - DemoFormat.ReplayPlayerIdOffset;
+        if (recorded <= 0 || replayId >= DemoFormat.LiveEntityIdBase)
+            return false;
+        lock (_sync)
+        {
+            if (!_viewAngles.TryGetValue(recorded, out angles))
+                return false;
+            double target = _origin + _playhead;
+            if (!Interpolate || target <= _currentTime + _epsilon)
+                return true;
+            EnsureNext();
+            if (!_nextValid || !_nextViewValid || _nextTime <= _currentTime
+                || !_nextViewAngles.TryGetValue(recorded, out Vector3 next))
+                return true;
+            float f = (float)Math.Clamp((target - _currentTime) / (_nextTime - _currentTime), 0.0, 1.0);
+            angles = new Vector3(LerpAngle(angles.X, next.X, f), LerpAngle(angles.Y, next.Y, f), 0f);
+            return true;
         }
     }
 
@@ -655,7 +787,12 @@ public sealed class DemoPlayback : IReplayEntitySource, IReplayTimeline, IDispos
             return;
         _rebuildScratch.Clear();
         if (_deferredWindowed)
+        {
             CollectRebuildWindow(_origin + _deferredMarker.ToSeconds, _rebuildScratch);
+            // [T78] Then the loops active at the target, newest-last so the marker's size cap never drops them.
+            if (RebuildLoops && CollectLoopRebuild(_origin + _deferredMarker.ToSeconds) is { } loops)
+                _rebuildScratch.Add(new ReplayRebuildRecord(0f, loops));
+        }
         _pendingEvents[slot] = new DemoEventPacket(ReplayDiscontinuityWire.Encode(_deferredMarker, _rebuildScratch), reliable: true);
         _rebuildScratch.Clear();
     }
@@ -690,11 +827,61 @@ public sealed class DemoPlayback : IReplayEntitySource, IReplayTimeline, IDispos
             if (!_reader.ReadFrameAt(ref c, out DemoFrame frame))
                 break;
             (byte[] packet, _) = DemoFormat.DecodeEventFrame(frame.Payload);
-            if (DemoEventIndex.Classify(packet) != DemoEventKind.ReliableBundle)
+            DemoEventKind kind = DemoEventIndex.Classify(packet);
+            // [T78] Chat rides the rebuild beside the notifications: a line said 4 s before the target is on screen
+            // 4 s into its fade after the seek, as on first playback.
+            if (kind is not (DemoEventKind.ReliableBundle or DemoEventKind.ChatPrint))
                 continue;
             DemoEventIndex.RemapEntityIds(packet, RemapEventEntityId); // none today; keeps future types honest
+            DemoEventIndex.RetagChat(packet);
             into.Add(new ReplayRebuildRecord((float)Math.Max(0.0, targetTime - t), packet));
         }
+    }
+
+    /// <summary>
+    /// [T78] The loops active at recorded time <paramref name="targetTime"/> as one SoundBundle of loop records in the
+    /// replay id space, or null. From the v3 loop-sound index when the file has one; otherwise (v2, crash-truncated)
+    /// by folding the sound records of the keepalive window, which gives the same set (see <see cref="DemoLoopIndex"/>).
+    /// </summary>
+    private byte[]? CollectLoopRebuild(double targetTime)
+    {
+        _loopScratch.Clear();
+        if (_reader.LoopIndex is { } index)
+            index.ActiveAt(targetTime, _loopScratch);
+        else
+            DemoLoopIndex.Fold(LoopWindow(targetTime), targetTime, _loopScratch);
+        byte[]? packet = DemoEventIndex.EncodeLoopBundle(_loopScratch, RemapEventEntityId);
+        _loopScratch.Clear();
+        return packet;
+    }
+
+    /// <summary>The sound records of <c>(T − lapse, T]</c>, oldest first, read straight from the file (the live cursor
+    /// is untouched). Never reaches back past the priming frame, like <see cref="CollectRebuildWindow"/>.</summary>
+    private IEnumerable<(float, SoundWire)> LoopWindow(double targetTime)
+    {
+        double windowStart = Math.Max(targetTime - DemoLoopIndex.KeepaliveLapseSeconds, _origin);
+        var found = new List<(float, SoundWire)>();
+        long c = _reader.TryFindKeyframeAtOrBefore((float)windowStart, out DemoFormat.KeyframeIndexEntry key)
+            ? key.Offset
+            : _reader.FirstFrameOffset;
+        while (_reader.TryPeekFrameHead(c, out DemoFrameType type, out _, out float t, out long next))
+        {
+            if (t > targetTime + _epsilon)
+                break;
+            if (type != DemoFrameType.Event || t <= windowStart)
+            {
+                c = next;
+                continue;
+            }
+            if (!_reader.ReadFrameAt(ref c, out DemoFrame frame))
+                break;
+            (byte[] packet, _) = DemoFormat.DecodeEventFrame(frame.Payload);
+            _soundScratch.Clear();
+            if (DemoEventIndex.ReadSounds(packet, _soundScratch))
+                foreach (SoundWire s in _soundScratch)
+                    found.Add((t, s));
+        }
+        return found;
     }
 
     /// <summary>Raise the discontinuities queued under the lock, outside it (a handler may call back in).</summary>
@@ -724,6 +911,9 @@ public sealed class DemoPlayback : IReplayEntitySource, IReplayTimeline, IDispos
         if (DemoEventIndex.RemapEntityIds(packet, RemapEventEntityId) == DemoEventKind.Unknown
             && _unknownEventLogged.Add(packet[0]))
             Log?.Invoke($"[DemoPlayback] event packet type {packet[0]} has no decoder; replaying it with recorded entity ids");
+        // [T78] Recorded chat goes out tagged as recorded, so the viewer can keep it apart from the replay session's
+        // own prints (a seek clears and rebuilds the first, never the second).
+        DemoEventIndex.RetagChat(packet);
         _pendingEvents.Add(new DemoEventPacket(packet, reliable));
     }
 
@@ -800,9 +990,36 @@ public sealed class DemoPlayback : IReplayEntitySource, IReplayTimeline, IDispos
                 }
                 _nextTime = t;
                 _nextValid = true;
+                PeekNextViewAngles(c, t);
                 return;
             }
             c = next;
+        }
+    }
+
+    /// <summary>[T78] The view angles of the tick at <paramref name="tickTime"/>: its ViewAngles frame follows its
+    /// entity frame (spec §5 per-tick order), so peek the frames of that tick only. A partial frame lists the players
+    /// whose angles changed; the rest hold, so start from the current table.</summary>
+    private void PeekNextViewAngles(long offset, float tickTime)
+    {
+        _nextViewValid = false;
+        if (_viewAngles.Count == 0)
+            return;
+        while (_reader.TryPeekFrameHead(offset, out DemoFrameType type, out _, out float t, out long next) && t == tickTime)
+        {
+            if (type is DemoFrameType.Keyframe or DemoFrameType.Snapshot)
+                return;
+            if (type == DemoFrameType.ViewAngles)
+            {
+                if (!_reader.ReadFrameAt(ref offset, out DemoFrame frame))
+                    return;
+                _nextViewAngles.Clear();
+                foreach (KeyValuePair<int, Vector3> kv in _viewAngles)
+                    _nextViewAngles[kv.Key] = kv.Value;
+                _nextViewValid = DemoFormat.ApplyViewAngles(frame.Payload, _nextViewAngles);
+                return;
+            }
+            offset = next;
         }
     }
 

@@ -435,13 +435,15 @@ or, in the console: `legacy_xonotic_data "<dir>"`, then `legacy_connect <host[:p
 | `legacy_csprogs_download 1` | Fetch the client program from the server even when the mounted data has a matching one. |
 | `legacy_autojoin <seconds>` | Send `join` after that long in the game; for unattended runs. |
 | `--legacy-demo <file.dem>` | Play a DarkPlaces recording in the window (DarkPlaces' `playdemo`): no server, no socket, no input; the view is the recorded player's. Command line only. The run ends when the recording does. With the environment variable `VORTEX_LEGACY_TIMEDEMO` set it is `timedemo`: one recorded message a frame. |
+| `demo_pause` / `demo_seek` / `demo_speed` / `demo_step` / `demo_time` / `demo_at` / `demo_restart` | (T81) Time controls over a recording that is not a timedemo: the native replay's commands, over a timeline of the recording's own. A backward seek restarts the playback and reads forward without drawing; no smooth rewind. `cl_camera_director` / `camera_director` / `camera_follow` put a camera director's view in place of the recorded player's. `planning/specs/demo-replay-and-spectator.md` §19. |
 
 **Isolation.** A legacy session has its own cvar store, command interpreter, virtual filesystem and asset
 loader. The server's program creates thousands of cvars and aliases and the server sends console commands;
 none of it reaches the player's saved configuration or binds. Copied in once at the start: player name,
 colours, mouse sensitivity and pitch/yaw scale, field of view. Key binds are read, never written; `bind` and
 `unbind` inside a session do nothing. `connect`, `reconnect`, `quit`, `playdemo` and `record` sent by a
-server are refused. Files the program writes go under `<user directory>/legacy/`, verified downloads under
+server are refused. (T81) So are the time controls (`demo_seek` and its relatives, `demo_restart`) in a recording's
+stuffed text: the player's own `demo_restart` is the way to play a recording again. Files the program writes go under `<user directory>/legacy/`, verified downloads under
 `<user directory>/legacy/dlcache/` in DarkPlaces' `csprogs.dat.<size>.<crc>` naming.
 
 **What has been verified without a window:** the host builds; a `--headless` Godot client joined the local

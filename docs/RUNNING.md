@@ -1083,6 +1083,29 @@ started without a console. A local test set-up (a stock dedicated server bound t
 server package and an HTTP listener) is scripted under `_scratch/join/` (`mkcontent.py`, `sv.ps1`, `http.ps1`,
 `run.ps1`, `dpc.ps1`); a stock server's default `sv_curl_defaulturl` points at xonotic.org, so set it yourself.
 
+### Playing a DarkPlaces recording (`.dem`), with time controls (T81)
+
+```bash
+"$GODOT" --path . --legacy-data <Xonotic data dir> --legacy-demo <file.dem>
+```
+
+A recording chosen in Xonotic's own menu (or named with `--legacy-demo`) gets the native replay's time controls
+in the console, over a timeline of its own: `demo_pause`, `demo_seek <seconds|m:ss|+rel|-rel|pct%>`,
+`demo_speed <0.25..4>` (0 pauses; `host_timescale` multiplies in), `demo_slower` / `demo_faster`,
+`demo_step [ticks]`, `demo_time`, `demo_at <time> <command…>` / `demo_at_clear`, and `demo_restart`. A seek
+forward reads ahead silently; a seek back starts the playback again and reads forward to the target (no smooth
+rewind: a negative speed is refused). Either way the last second before the target is played with the client
+program drawing unseen, so the first frame after a seek is the picture linear play shows there. `demo_step` moves
+one recorded frame at a time. A menu-started recording holds on its last frame; a `--legacy-demo` run still ends
+when the recording does. With `VORTEX_LEGACY_TIMEDEMO` set (a timedemo) there are no time controls. A recording
+cannot run these commands itself (stuffed text or its client program, however spelled), and the cvars it sets are
+taken back when a seek restarts it.
+
+`camera_director freefly` (or `follow`; `camera_director none` gives the view back) replaces the recorded player's
+view with a camera director's: no HUD, no viewmodel, the listener at the camera. A name that is not registered
+in legacy playback (`camera_director list`) leaves the recording's own view untouched. `camera_follow [next|prev|<n>]`
+picks who `follow` watches. Spec: `planning/specs/demo-replay-and-spectator.md` §19.
+
 ## Sound: DarkPlaces' mixer
 
 Every sound of the native game and of legacy compatibility mode is a channel of a port of DarkPlaces'

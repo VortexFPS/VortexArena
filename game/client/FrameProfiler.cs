@@ -126,7 +126,10 @@ public partial class FrameProfiler : CanvasLayer
           // Legacy compatibility mode: the whole client frame of a session on a stock Xonotic server -
           // the DarkPlaces protocol pump plus the server's own client program on the QuakeC VM
           // (specs/legacy-compat.md). Measured at ~4 ms a frame in the interpreter before anything is
-          // drawn, so it has to be its own line. Absent outside a legacy session.
+          // drawn, so it has to be its own line. Absent outside a legacy session. [T81] A recording's time
+          // controls ("legacy.timeline": the seeks, which restart, fast-forward and warm up the playback) and its
+          // camera director ("legacy.camera": evaluated inside RenderScene) have scopes of their own that are
+          // NESTED in this one, and are deliberately not listed here: a top-level entry would count them twice.
           "legacy",
           // Xonotic's own menu program (menu.dat on the QuakeC VM, game/legacy/LegacyMenu.cs): m_draw runs
           // every frame while that menu exists, over a session or on its own. Absent unless --legacy-menu

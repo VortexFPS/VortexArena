@@ -173,12 +173,24 @@ public sealed class CsqcConsole
     /// without a terminator waits for the text that completes it.</summary>
     public void AddText(string text) => _buffer.AddText(text);
 
+    /// <summary>[T81] Cbuf_AddText for text the player did not write - what a server or a recording stuffs, what the
+    /// client program queues with localcmd (<see cref="DpCommandBuffer.AddUntrustedText"/>).</summary>
+    public void AddUntrustedText(string text) => _buffer.AddUntrustedText(text);
+
+    /// <summary>[T81] A command from untrusted text (a recording's stuffed text, the program's localcmd, or what
+    /// either left behind) is running now. The demo time controls refuse to run then.</summary>
+    public bool ExecutingUntrustedText => _buffer.ExecutingUntrusted;
+
+    /// <summary>[T81] A command the player wrote (typed, bound, or a demo_at trigger) is running now.</summary>
+    public bool ExecutingPlayerText => _buffer.ExecutingTrusted;
+
     /// <summary>Cbuf_InsertText: queue text in front of what is waiting (a key's bind).</summary>
     public void InsertText(string text) => _buffer.InsertText(text);
 
     private void TakeProgramText()
     {
-        foreach (string text in _services.TakePendingCommands()) _buffer.AddText(text);
+        // [T81] The program's localcmd text is the program's, not the player's.
+        foreach (string text in _services.TakePendingCommands()) _buffer.AddUntrustedText(text);
     }
 
     /// <summary>

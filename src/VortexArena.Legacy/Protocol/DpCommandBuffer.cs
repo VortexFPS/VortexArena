@@ -40,14 +40,17 @@ public sealed class DpCommandBuffer
 
     private readonly struct Entry
     {
-        public Entry(string text, IReadOnlyList<string>? aliasArguments)
+        public Entry(string text, IReadOnlyList<string>? aliasArguments, bool untrusted)
         {
             Text = text;
             AliasArguments = aliasArguments;
+            Untrusted = untrusted;
         }
         public readonly string Text;
         /// <summary>Non-null for the rest of an alias's body that a wait held back: the alias's arguments.</summary>
         public readonly IReadOnlyList<string>? AliasArguments;
+        /// <summary>[T81] The command came from text the player did not write (see <see cref="AddUntrustedText"/>).</summary>
+        public readonly bool Untrusted;
     }
 
     private readonly ConfigInterpreter _interpreter;
@@ -56,9 +59,13 @@ public sealed class DpCommandBuffer
     private readonly List<Entry> _queue = new();
     private readonly List<Entry> _held = new();
     private readonly List<(double Delay, string Text)> _deferred = new();
+    // [T81] Which deferred commands came from untrusted text (parallel to _deferred).
+    private readonly List<bool> _deferredUntrusted = new();
     private double _deferredOldTime = double.NaN;
     private bool _wait;
     private bool _executing;
+    // [T81] A line left pending by untrusted text stays untrusted when later text completes it.
+    private bool _pendingUntrusted;
 
     [ThreadStatic] private static DpCommandBuffer? t_active;
 
@@ -93,18 +100,41 @@ public sealed class DpCommandBuffer
     /// <summary>Commands dropped because the buffer was full.</summary>
     public long Dropped { get; private set; }
 
+    /// <summary>
+    /// [T81] True while the command running came from untrusted text (<see cref="AddUntrustedText"/>) - directly, or
+    /// as the rest of an alias, a deferred command or a line it began. A command handler that must not be run by a
+    /// recording (the demo time controls) reads this: a filter on the text itself is no defence, because the
+    /// interpreter takes quoted command names, expands <c>$cvar</c> references and runs aliases before dispatch.
+    /// </summary>
+    public bool ExecutingUntrusted { get; private set; }
+
+    /// <summary>[T81] True while a command from trusted text (the player's own) is running.</summary>
+    public bool ExecutingTrusted => _executing && !ExecutingUntrusted;
+
     /// <summary>Cbuf_AddText: append. A last line without a terminator can still be completed by text added
     /// later (see <see cref="RunUnterminatedLine"/> for how long it waits).</summary>
-    public void AddText(string text)
+    public void AddText(string text) => AddText(text, untrusted: false);
+
+    /// <summary>
+    /// [T81] <see cref="AddText"/> for text the player did not write: what a recording stuffs, what a client program
+    /// queues with localcmd. It runs the same way; while it runs, <see cref="ExecutingUntrusted"/> is true, and what
+    /// it leaves behind (an alias's rest after a wait, a <c>defer</c>red command) stays untrusted.
+    /// </summary>
+    public void AddUntrustedText(string text) => AddText(text, untrusted: true);
+
+    private void AddText(string text, bool untrusted)
     {
         if (string.IsNullOrEmpty(text)) return;
         _parsed.Clear();
         _parser.Add(text, _parsed);
-        foreach (string command in _parsed)
+        for (int i = 0; i < _parsed.Count; i++)
         {
             if (_queue.Count >= MaxCommands) { Dropped++; continue; }
-            _queue.Add(new Entry(command, null));
+            // The first command completed may be the end of a line an earlier, untrusted text began.
+            _queue.Add(new Entry(_parsed[i], null, untrusted || (i == 0 && _pendingUntrusted)));
         }
+        if (_parsed.Count > 0) _pendingUntrusted = false;
+        if (_parser.Pending.Length != 0) _pendingUntrusted |= untrusted;
         _parsed.Clear();
     }
 
@@ -120,7 +150,8 @@ public sealed class DpCommandBuffer
         parser.Add("\n", commands);
         if (_queue.Count + commands.Count > MaxCommands) { Dropped += commands.Count; return; }
         List<Entry> entries = new(commands.Count);
-        foreach (string command in commands) entries.Add(new Entry(command, null));
+        // Inserted from inside a running untrusted command (an exec, an alias), it is untrusted too.
+        foreach (string command in commands) entries.Add(new Entry(command, null, ExecutingUntrusted));
         _queue.InsertRange(0, entries);
     }
 
@@ -142,10 +173,15 @@ public sealed class DpCommandBuffer
     {
         if (string.IsNullOrEmpty(text) || _deferred.Count >= MaxDeferred) return false;
         _deferred.Add((double.IsFinite(seconds) ? seconds : 0, text));
+        _deferredUntrusted.Add(ExecutingUntrusted);
         return true;
     }
 
-    public void ClearDeferred() => _deferred.Clear();
+    public void ClearDeferred()
+    {
+        _deferred.Clear();
+        _deferredUntrusted.Clear();
+    }
 
     /// <summary>The deferred commands and the seconds each still has to wait ("defer" by itself lists them).</summary>
     public IReadOnlyList<(double Delay, string Text)> Deferred => _deferred;
@@ -156,7 +192,9 @@ public sealed class DpCommandBuffer
         _queue.Clear();
         _held.Clear();
         _deferred.Clear();
+        _deferredUntrusted.Clear();
         _parser.Clear();
+        _pendingUntrusted = false;
         _wait = false;
         HeldForNextFrame = false;
     }
@@ -180,8 +218,9 @@ public sealed class DpCommandBuffer
             {
                 // "parse deferred string and append its cmdstring(s)" with "pending = false": terminated on both
                 // sides, so it neither completes a half line that was waiting nor runs into the next deferred one.
-                AddText("\n" + text + "\n");
-                _deferred.RemoveAt(i--);
+                AddText("\n" + text + "\n", _deferredUntrusted[i]);
+                _deferred.RemoveAt(i);
+                _deferredUntrusted.RemoveAt(i--);
             }
             else _deferred[i] = (delay, text);
         }
@@ -210,7 +249,8 @@ public sealed class DpCommandBuffer
         t_active = this;
         _executing = true;
         _interpreter.HoldRequested = () => _wait;
-        _interpreter.HeldCommandSink = (command, arguments) => _held.Add(new Entry(command, arguments));
+        _interpreter.HeldCommandSink = (command, arguments) => _held.Add(new Entry(command, arguments, ExecutingUntrusted));
+        bool outerUntrusted = ExecutingUntrusted;
         try
         {
             _wait = false;
@@ -225,8 +265,10 @@ public sealed class DpCommandBuffer
                 _queue.RemoveAt(0);
                 Executed++;
                 _held.Clear();
+                ExecutingUntrusted = entry.Untrusted;
                 if (entry.AliasArguments is null) run(entry.Text);
                 else _interpreter.ExecuteCommand(entry.Text, entry.AliasArguments);
+                ExecutingUntrusted = false;
                 if (_held.Count != 0)
                 {
                     // The rest of the alias (or file) a wait stopped: in front of everything, innermost first.
@@ -248,6 +290,7 @@ public sealed class DpCommandBuffer
         {
             _interpreter.HoldRequested = outerHold;
             _interpreter.HeldCommandSink = outerSink;
+            ExecutingUntrusted = outerUntrusted;
             _executing = false;
             t_active = outer;
         }

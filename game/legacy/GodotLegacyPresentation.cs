@@ -208,6 +208,15 @@ public sealed partial class GodotLegacyPresentation : ILegacyPresentation, ILega
         ReleaseAllProxies();
     }
 
+    // [T81] The map BeginLevel keeps instead of rebuilding, once (KeepLoadedWorldForNextLevel).
+    private string? _keepWorldFor;
+
+    /// <summary>
+    /// [T81] The next <see cref="BeginLevel"/> is a demo playback restarting (a backward seek): if it names the map
+    /// being shown, keep the map and what was built for it. Any other map loads as usual.
+    /// </summary>
+    public void KeepLoadedWorldForNextLevel() => _keepWorldFor = _state?.WorldModel;
+
     /// <summary>
     /// A level begins (svc_serverinfo): its map is parsed once and used three ways - collision for the
     /// program's traces, the render geometry, and the particle system's own collision. This runs inside
@@ -224,6 +233,21 @@ public sealed partial class GodotLegacyPresentation : ILegacyPresentation, ILega
         bool first = _levelsBegun++ == 0;
         bool preloaded = first && _preloadedWorld is { } ready && ready == map && _mapRoot is not null;
         _preloadedWorld = null;
+        // [T81] A demo's backward seek restarts the recording, which begins the level being shown again: the map, the
+        // models built for it and the parsed model data stay (rebuilding them froze the frame for seconds). What
+        // belonged to the old program goes - its entities (the new program numbers its own), the statics and every
+        // sound (the signon sends the statics again).
+        string? kept = _keepWorldFor;
+        _keepWorldFor = null;
+        if (!first && kept is not null && kept == map && _mapRoot is not null && _worldError is null && !state.LevelLoadDeferred)
+        {
+            ReleaseAllProxies();
+            _staticEntities.Clear();
+            StopAllSounds();
+            _refdef.Reset();
+            _note($"map \"{map}\" kept: the recording restarted on the level it was showing");
+            return;
+        }
         if (!first)
         {
             CancelPrecache();
@@ -401,7 +425,8 @@ public sealed partial class GodotLegacyPresentation : ILegacyPresentation, ILega
         EndSceneFrame();
         LastDrawCommands = DrawList.Count;
         ApplyAblation();
-        if (s_noHud) DrawList.Clear();
+        // [T81] A camera director's view is not the recorded player's eye: no HUD over it.
+        if (s_noHud || !VortexArena.Legacy.Replay.LegacyCameraView.ShowsHud(CameraOverridden)) DrawList.Clear();
         _drawLayer.Present(Canvas);
         UpdateSounds();
     }

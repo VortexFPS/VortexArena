@@ -32,8 +32,11 @@ stack runs *on top of*. A viewer joins a replay as a **spectator** and can, at w
 
 - **No interaction with the recording.** Spectators never collide with, damage, or are blocked by recorded
   entities. This rules out the deterministic full-resim path; recorded entities are *kinematic, observation-only*.
-- **No DP `.dem` wire compatibility** (consistent with [ADR-0011](../decisions/ADR-0011-protocol-ecosystem-boundary.md)).
-  XonoticGodot demos are their own format.
+- **No DP `.dem` FORMAT compatibility** (consistent with [ADR-0011](../decisions/ADR-0011-protocol-ecosystem-boundary.md)).
+  XonoticGodot demos are their own format: this game neither writes `.dem` nor reads one into the native replay.
+  *Amended 2026-12-16 (T81, owner decision):* the PLAYBACK FEATURES still apply to a DarkPlaces `.dem` played
+  through legacy compatibility mode (its own client program on the QuakeC VM) — the time controls of §9 and the
+  camera directors of §8, over a timeline of its own. See §19.
 - **No in-match "rewind time" gameplay mechanic** — this is about replaying recordings, not rewinding live play.
 
 ---
@@ -382,6 +385,10 @@ enum SpectatorMode { FreeFly, Follow, Director }
    - **Shot framing:** orbit / tracking / over-the-shoulder presets with smoothed (critically-damped) moves and
      a short look-ahead, picking angles that keep the subject and the action in frame and roughly collision-aware.
    - Self-contained: consumes the same data the HUD does; no new netcode.
+
+*Legacy recordings (T81):* the same `cl_camera_director` / `camera_director` drive the view of a DarkPlaces
+`.dem`; the director's pose replaces the client program's view at the renderer, with the HUD and the viewmodel
+hidden (§19.4).
 
 ### Camera core (T77, 2026-12-16)
 
@@ -1315,3 +1322,174 @@ stream id (format v3, T78).
   world, an in-process relay, and a fake viewer transport, and asserts the frames and events the viewer gets
   match the server's tap after the delay. Also: DVR seek and go-live; the shortened-delay drain; the recorded
   `.xgd` playing back identically to the stream.
+
+---
+
+## 19. Legacy `.dem` timeline (T81) (added 2026-12-16)
+
+A DarkPlaces recording plays through legacy compatibility mode (`planning/specs/legacy-compat.md`): its own
+`csprogs.dat` on the QuakeC VM, fed the recorded messages. T81 gives that playback the §9 time controls and the §8
+camera directors. Owner decisions (2026-12-16): rewind is a restart plus a headless fast-forward (a snapshot after
+signon is the follow-up); camera paths and the action camera override the client program's view at the renderer,
+with the HUD and the viewmodel hidden; §1 is amended (format, not features).
+
+Code: `src/VortexArena.Legacy/Replay/` (`DpDemoIndex`, `LegacyDemoTimeline`, `LegacyQuietPresentation`,
+`LegacyDemoCvarJournal`, `ReseedableRandom`, `LegacyCamera.cs`), `LegacyClientSession` (seeding, fast-forward,
+warm-up, step, hold at end, where a running command came from), `DpCommandBuffer` (untrusted text),
+`game/legacy/LegacyGame.Replay.cs` (wiring), `game/legacy/GodotLegacyPresentation.Camera.cs` (the override). The
+commands are shared with the native replay: `src/VortexArena.Net/Replay/ReplayTimelineCommands.cs`. Tests:
+`LegacyDemoTimelineTests`, `LegacyDemoSafetyTests`, `LegacyCameraTests`, `ReplayTimelineCommandsTests`.
+
+### 19.1 The timeline
+
+- **Scan once.** `DpDemoIndex.Scan` reads the file once (0.01 s / 0.04 s for the bundled 2.3 MB / 13 MB
+  recordings): every message that leads with `svc_time` is a stamp; a stamp that goes back by more than 0.5 s starts
+  a new level, and the levels are laid end to end into one timeline (`Duration` = their sum). The median stamp gap
+  is `TickSeconds` (what `demo_step` steps). A FNV-1a hash of the whole file is the seed (§19.2).
+- **Time** is the session's client clock, mapped through the level the session is in (its own count of
+  `svc_serverinfo`, or the index's level of the last message read, whichever is later: the index knows a level only
+  from its first stamp-first message). Between a level's serverinfo and its signon it holds where the last level
+  left it; before the first signon it reads 0.
+- **Forward seek** reads forward without drawing (`LegacyClientSession.FastForwardDemo`): messages are parsed and
+  handed to the client program, the clock jumps to the target, `CSQC_UpdateView` is not called, and the one-shot
+  output of the skipped span is dropped (sounds, particles, effects, prints, centerprints; through
+  `LegacyQuietPresentation` for the program's own). Persistent state still goes through: static sounds and
+  entities, baselines, the music track, entity frames, stuffed text (run after each message, as in play).
+- **Warm-up.** The last `WarmupSeconds` (1 s) before the target are read a recorded tick at a time with the program
+  DRAWING each tick, unseen and unheard (`LegacyClientSession.DrawUnseen`; the quiet presentation drops the scene
+  and the 2D drawing too then). What the program keeps from frame to frame - Xonotic's zoom smoothing, HUD fades,
+  the entities it spawns to draw name tags - has then run in as in play; without it a seek landed zoomed in for
+  half a second (`Seek_WithoutWarmup_StartsTheProgramsSmoothingOver`). About 30 `CSQC_UpdateView` calls a seek.
+- **Backward seek** disposes the session and starts a new one (`LegacyDemoTimeline.SessionStarted` tells the owner,
+  which re-hooks its handlers), then reads forward to the target as above. It lands on the state linear play
+  reaches (§19.2).
+- **Speed** 0.25–4×, multiplied with the viewer's `host_timescale` into the client clock's scale
+  (`DpClientClock.ClientTimeScale`, applied after the 0.1 s frame clamp, demos only). `demo_speed 0` pauses.
+  **A negative speed is refused** and the rate kept: every rewind frame would be a restart. `demo_seek -5` is the
+  way back.
+- **Step** pauses. A forward step goes by the session's own parse (`LegacyClientSession.StepDemoFrame`): the clock
+  moves onto the next stamp the recording holds, so a frame whose stamp is not the first byte of its message (half
+  of keybench's) is not skipped; it plays its frames through (with sound). A backward step goes to the stamp the
+  index puts `n` frames before the one nearest the playhead, restarts, and is a `Step` discontinuity.
+- **After a seek** the frame clock goes on from the moment the seek ended (`ResumeFrameClock`): the next frame
+  moves the playback by its own length, neither stalling (a new session's first frame used to count as none) nor
+  adding the seconds a long seek took.
+- **Discontinuities** (seek, backward step) raise `IReplayTimeline.Discontinuity`: the presentation drops its
+  transients (`GodotLegacyPresentation.ClearTransients`: particles, decals, lights in flight, entity sounds; static
+  ambience and local sounds stay) and the camera director cuts.
+- **The end.** A recording started from the menu holds on its last frame (`HoldDemoAtEnd`; the closing
+  `svc_disconnect` that `CL_Stop_f` writes is the end of the file, not of the connection) and can be sought back
+  from. One named on the command line (`--legacy-demo`) ends the connection as before, which scripts and the
+  headless smoke wait for. A timedemo has no timeline.
+
+### 19.2 Determinism: a seek lands where linear play does
+
+Everything the client program could do differently on the second pass is pinned to the recording when the
+timeline plays (`LegacyClientSession.DemoSeed` = the file's hash):
+
+- **Random numbers.** The program's generator is reseeded from (seed, message number) before every message, from
+  (seed, message number, clock) before every drawn frame, and from (seed, message number, −1) before `CSQC_Init`.
+- **The time the parse sees.** DarkPlaces' `cl.time` during a parse depends on frame cadence; here it is the
+  previous stamp of the recording, or the new one after a gap or a level change (`DeterministicDemoTime`).
+- **Real time.** `gettime`, `cltime` and the one-second delay before a freed entity number is reused ran on the
+  stopwatch: which number a new entity got depended on how fast the machine played. During a seeded playback they
+  run on the recording's clock (`LegacyQcHost.RealTimeSource`), **plus the wall time of every frame drawn while the
+  clock stood still** (paused, held at the end): DarkPlaces' realtime runs while a paused demo draws, and on the
+  recording's clock alone each paused frame's freed entities stayed too young to reuse, so the program's entity count
+  grew every frame (`Paused_TheProgramsRealTimeRunsAndItsEntitiesDoNotGrow`). The shift is constant afterwards, so
+  an unpaused playback's numbers are unchanged; a paused one reuses entity numbers as DarkPlaces would.
+- **DirtyTime** (`gettime(GETTIME_*)`, frame start) is that same real time.
+- **The random generator** is reseeded in place (`ReseedableRandom`, splitmix64): a seek reseeds once a message, and
+  a new `System.Random` each time was an allocation each.
+- **Cvars.** The store is the game's and outlives the session a backward seek replaces. `LegacyDemoCvarJournal`
+  records, for each cvar the RECORDING changes (its stuffed text, its program's `cvar_set` and `localcmd`, its
+  `CSQC_Shutdown` when the session is replaced - see §19.3 for how a command's origin is known), the value before the
+  first change, and puts it back (or removes a cvar the recording created) before the restarted playback begins. The
+  player's own changes stand, also to a cvar the recording had changed before.
+
+Verified on both bundled recordings, in two halves:
+
+1. **What is read** (`SeekBack_ReachesTheStateOfLinearPlay`, `SeekForward_…`, `Step_MovesByRecordedFramesAndPauses`):
+   with neither side drawing and no warm-up, after seeking to t the engine's entity frames, the client state, the
+   cvar store and the client program's whole memory (every global, every field of every entity) equal linear play
+   to t, line for line.
+2. **What is drawn** (`Seek_DrawsThePictureOfLinearPlay`, back and forward): with BOTH sides drawing every frame, as
+   the game does, the networked state and the cvar store equal linear play's, and the first frame drawn after the
+   seek puts on screen exactly what linear play's frame at that instant does - every entity submitted (model, place,
+   pose, frame, look), every view property, every HUD text, picture and fill (`NullLegacyPresentation.PictureLog`).
+   The program's memory is not compared here, and the picture normalises one thing: which entity NUMBER a model is
+   tagged to. The numbers the program's drawing allocated depend on how many frames it drew (linear play drew
+   hundreds, a seek its warm-up), which changes no pixel.
+
+### 19.3 Commands
+
+The §9 commands, over whichever timeline plays (one implementation, `ReplayTimelineCommands`): `demo_pause`,
+`demo_seek <s|m:ss|±rel|pct%>`, `demo_speed`, `demo_slower`/`demo_faster`, `demo_step [n]`, `demo_time`,
+`demo_at <t> <command…>`, `demo_at_clear`. Legacy only: `demo_restart` (from the start; the player's own verb),
+`camera_director [name|list|none]`, `camera_follow [next|prev|<entity>]`. They are registered on the session's
+console for a recording only (a server's session keeps forwarding these words as DarkPlaces would), and they act at
+the end of the frame they were typed in (a backward seek replaces the session that is running them).
+
+**A recording may not run them**: a crafted recording could otherwise stuff `demo_seek 0` and replay itself forever.
+A filter on the text cannot do it (the interpreter takes `"demo_seek" 0`, `$cvar` names and aliases), so the
+command buffer knows where each command came from: text the player did not write - stuffed text, the program's
+`localcmd` - goes in through `DpCommandBuffer.AddUntrustedText`, and everything it leaves behind (an alias's rest
+after a `wait`, a `defer`red command, a line it began) stays untrusted. `LegacyClientSession.RunningRecordingCode` is
+true while such a command runs, and also while a recorded message is parsed or the program draws or starts unless
+the player's own text is what is running. The handlers ask `RefusesPlaybackCommand`, which refuses and notes it.
+The word filter on stuffed text (`DemoRefusedCommands`) stays as a first line. Typed and bound commands and
+`demo_at` triggers are the player's. DarkPlaces' own `playdemo` and `record` stay refused from a server's (or a
+recording's) text, as before.
+
+### 19.4 The camera override
+
+`LegacyCameraOverride` (Godot-free) runs the camera core (§8) over the playback: `LegacyEntitySampler` lists the
+recording's players (server entities 1..maxclients with a scoreboard name) and samples the client program's entity
+for each (else the engine's entity frames, interpolated as `CL_LerpPoint`); `LegacyWorldQuery` traces the
+DarkPlaces-exact collision world (world only, solid and player clip) and reads the map's PVS. Free fly and follow
+are registered; the action camera (T79) and camera paths (T75) register into `Core` when they land. Follow starts
+on the recorded player.
+
+The renderer asks for a pose at its one camera choke point (`GodotLegacyPresentation.RenderScene`) with the view
+the program set; a pose replaces it for the camera, the culling cluster and the listener. While a director drives:
+no HUD (the 2D list is cleared), no viewmodel (`RF_VIEWMODEL` hidden), the recorded player's body shown
+(`RF_EXTERNALMODEL` no longer hidden), no PVS culling from the program's view (entities are added before the pose is
+known). The program keeps computing its own view underneath. Whether a director drives is decided before the program
+draws (`LegacyCameraOverride.ExpectsToDrive`): while one drives, or when `cl_camera_director` names a REGISTERED
+director that has not just declined. A name nobody registered here (a director only the native client has, a typo)
+and a director with nothing to show (follow with nobody to follow) leave the program's first-person view with its
+own settings - viewmodel shown, own body hidden, PVS culling on; a declined director is asked again every frame and
+takes over one frame late. The renderer's rules are `LegacyCameraView` (Godot-free, tested).
+`cl_camera_director` is read from the session's store first, then the player's own. Free fly steers with the mouse
+and the movement keys; started from Xonotic's own menu, the movement comes from Xonotic's bindings (the held
+`+forward` … buttons).
+
+Profiler: the seeks run under `legacy.timeline`, the director under `legacy.camera` inside RenderScene; both are
+nested in `legacy` and deliberately not top-level scopes (a top-level entry would count them twice).
+
+### 19.5 Cost, and the follow-up
+
+Measured on this machine (Linux, Release test build), `LegacyDemoTimelineTests.SeekCost_IsLogged`:
+
+| Recording | back to 20 s | back to the middle | to the end (forward, from 1 s) | rate |
+|---|---|---|---|---|
+| little-bot-orchestra.dem (339 s, 10,201 messages) | 0.04–0.06 s | 0.07–0.09 s | 0.10–0.23 s | ~45,000–110,000 messages/s |
+| the-big-keybench.dem (592 s, 35,605 messages) | 0.24–0.45 s | 1.1–1.2 s | **1.8–3.6 s** | ~10,000–20,000 messages/s |
+
+(Ranges are across runs on a shared machine; the lower ends are after the generator stopped allocating per message,
+2026-12-16 review round.) These are the headless costs (null presentation). The worst case, a seek to near the end
+of the longer recording, is at or over the 2 s budget. **Follow-ups:**
+
+1. A snapshot after signon (skips `CSQC_Init` and the signon on every backward seek) and periodic checkpoints of
+   the parser's entity database plus the VM's memory, so a backward seek reads at most one interval.
+2. Smooth rewind (negative speed) only becomes possible with checkpoints.
+
+**In the window**, a backward seek begins the level again. The presentation keeps the level it is showing
+(`GodotLegacyPresentation.KeepLoadedWorldForNextLevel`, set by the game when the timeline replaces the session):
+same map, so the built map, the submodels, the models built ahead and the parsed model data stay, and only the old
+program's entity proxies, the statics and the sounds go (the signon sends the statics again). Before this, every
+backward seek and every `demo_step -1` freed the map, cleared the model cache, rebuilt the BSP and blocked in
+`EndLevelLoad` for up to 8 s.
+
+Not yet looked at in a window (no game client may run on the shared machine this was built on): the override's
+picture, the hidden HUD and viewmodel, the listener, the keep-the-world path's real cost, and `./vx perf-smoke`.

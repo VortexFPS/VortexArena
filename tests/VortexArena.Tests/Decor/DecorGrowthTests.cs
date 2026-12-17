@@ -8,6 +8,53 @@ namespace VortexArena.Tests.Decor;
 public sealed class DecorGrowthTests
 {
     [Theory]
+    [InlineData("canopy_lab")]
+    [InlineData("jungle_ruin")]
+    public void GroundPlantsVaryTheirOffsetsAndStayOnTheFloor(string style)
+    {
+        var doc = new VmapDocument();
+        DecorInterpreterTests.AddRoomShell(doc, Vector3.Zero, new Vector3(512, 512, 192));
+        doc.Entities.Add(DecorInterpreterTests.MakePointEntity(1, "info_player_deathmatch", new(256, 256, 32)));
+        var map = MapInterpreter.Interpret(doc);
+        var theme = new DecorThemePack
+        {
+            Id = style,
+            Variants = [new DecorVariantSpec { Id = "test" }],
+            KitRules = [new DecorKitRule
+            {
+                RuleId = "margin", Kind = DecorKitRuleKind.FoliageCluster, TargetClass = DecorTargetClass.FloorMargin,
+                ScaleDial = DecorDialKind.Greenery, SoftPiece = true, DensityWeight = 1,
+                ProfileOrModuleId = "moss_clump", Width = 28, Spacing = 160,
+            }]
+        };
+        DecorReviewSettings.Configure(doc, theme);
+        doc.Decor.Recipe.Greenery = 1;
+        var populations = new HashSet<int>();
+        for (int seed = 1; seed <= 8; seed++)
+        {
+            doc.Decor.Recipe.Seed = seed;
+            var solved = DecorSolver.Solve(doc, map, theme);
+            if (seed == 1)
+                Assert.Equal(solved.SolutionFingerprint, DecorSolver.Solve(doc, map, theme).SolutionFingerprint);
+            foreach (var piece in solved.Pieces.Where(p => p.ProfileOrModuleId == "moss_clump"))
+            {
+                var mesh = piece.Mesh;
+                Assert.True(mesh.ValidateGeometry(out var error), error);
+                Assert.InRange(mesh.TriangleCount, 1, 1750);
+                Assert.InRange(mesh.BoundsMin.Z, -.001f, .001f);
+                Assert.InRange(mesh.BoundsMax.Z, 1f, 35f);
+                // Each blade begins at the crown of its plant. Count the
+                // distinct seated origins, independent of the blade count.
+                var seated = mesh.Vertices.Where((p, i) => p.Z == 0 &&
+                    mesh.Uvs[i] == new Vector2(DecorKitGeometry.LeafUvOffset, .5f)).Distinct().ToArray();
+                Assert.InRange(seated.Length, 1, 5);
+                populations.Add(seated.Length);
+            }
+        }
+        Assert.True(populations.Count >= 3);
+    }
+
+    [Theory]
     [InlineData("hanging_vines")]
     [InlineData("alien_tendrils")]
     [InlineData("spider_web")]

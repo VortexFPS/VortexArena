@@ -132,21 +132,32 @@ public static partial class DecorKitGeometry
         var up = Vector3.UnitZ;
         var right = Vector3.Cross(forward, up);
         float scale = Math.Min(width / 77, 1);
-        float peak = rng.Range(31, 35) * scale;
+        float peak = rng.Range(26, 34) * scale;
         bool red = rng.NextFloat() < .48f;
-        int plants = width > 88 ? 5 : 3;
+        // Offsets follow a runner. One side carries new shoots and the
+        // other can end at the parent, even when there is room to spare.
+        float side = rng.NextFloat() < .5f ? -1 : 1;
+        float parentX = rng.Range(-.10f, .035f);
+        int plants = 2 + (int)(rng.NextUInt() % (width > 88 ? 4u : 2u));
         Span<Vector3> seats = stackalloc Vector3[5];
         Span<bool> planted = stackalloc bool[5];
         planted.Clear();
         for (int j = 0; j < plants; j++)
         {
-            float pos = j switch { 0 => 0, 1 => -.21f, 2 => .21f, 3 => -.37f, _ => .37f };
-            float x = width * (pos + rng.Range(-.054f, .054f));
-            var root = center + right * x + forward * rng.Range(-4, 10);
+            float pos = j switch
+            {
+                0 => parentX,
+                1 => parentX + rng.Range(.17f, .29f),
+                2 => parentX - rng.Range(.13f, .22f),
+                3 => rng.Range(.36f, .41f),
+                _ => rng.Range(-.41f, -.36f)
+            };
+            float x = width * pos * side;
+            var root = center + right * x + forward * rng.Range(-5, 11);
             if (!supported(root, 6 * scale)) continue;
             seats[j] = root;
             planted[j] = true;
-            float h = peak * (j == 0 ? 1 : j < 3 ? rng.Range(.67f, .99f) : rng.Range(.39f, .75f));
+            float h = peak * (j == 0 ? 1 : j == 1 ? rng.Range(.56f, .87f) : rng.Range(.33f, .66f));
             AddRosette(mesh, root, right, forward, up, h, width * .5f - MathF.Abs(x), red && j == 0, ref rng);
             AddUnderstory(mesh, root, right, forward, up, MathF.Min(9, h * .6f), ref rng);
         }
@@ -171,12 +182,16 @@ public static partial class DecorKitGeometry
         float height, float margin, bool flowering, ref DecorRng rng, bool onLip = false)
     {
         bool skyline = onLip && height > 32;
-        int count = flowering ? 19 : height > 22 ? 13 : 9;
-        int segments = skyline ? 7 : 4;
+        int count = onLip ? (flowering ? 19 : height > 22 ? 13 : 9)
+            : flowering ? 14 : height > 22 ? 10 : 7;
+        int segments = onLip ? (skyline ? 7 : 4) : height > 22 ? 6 : 5;
         float phase = rng.Range(0, MathF.Tau);
         float reach = MathF.Min(margin * .85f, height * 1.69f);
         float hue = rng.NextFloat();
         var baseColor = Vector4.Lerp(new(.012f, .16f, .058f, 1), new(.083f, .41f, .022f, 1), hue);
+        // Floor rosettes are often seen edge-on at ankle height. Vary the
+        // broad parent cup and the thin new leaves of the runner separately.
+        float slenderness = onLip ? 1 : rng.Range(.43f, .76f);
         for (int j = 0; j < count; j++)
         {
             float angle = phase + j * 2.39996f;
@@ -196,6 +211,15 @@ public static partial class DecorKitGeometry
             float fan = skyline ? .90f : .38f;
             float rise = skyline ? 2.14f : 2.78f;
             float curl = skyline ? 2.21f : 2.52f;
+            float roll = 0;
+            if (!onLip)
+            {
+                blade *= slenderness * rng.Range(.81f, 1.13f);
+                fan = rng.Range(.54f, .92f);
+                rise = rng.Range(2.13f, 2.85f);
+                curl = rise - rng.Range(.09f, .54f);
+                roll = rng.Range(-.85f, .85f);
+            }
             for (int k = 0; k <= segments; k++)
             {
                 float t = k / (float)segments;
@@ -206,17 +230,27 @@ public static partial class DecorKitGeometry
                 float w = blade * (k == segments ? .035f : .28f + .72f * MathF.Sin(t * MathF.PI));
                 var tangent = arm * (fan + 2 * (1 - fan) * t) + u * (lift * ((1 - age) + age * (rise - 2 * curl * t)));
                 var n = SafeNormalize(Vector3.Cross(side, tangent), u);
+                var across = side;
+                if (!onLip)
+                {
+                    // Rotate the margins about the changing tangent, leaving
+                    // the midrib fixed. The unrolled base meets the ground.
+                    float twist = roll * t * t;
+                    across = side * MathF.Cos(twist) + n * MathF.Sin(twist);
+                    n = n * MathF.Cos(twist) - side * MathF.Sin(twist);
+                }
                 var tint = Vector4.Lerp(color * new Vector4(.32f,.34f,.31f,1), color, MathF.Sqrt(t));
                 for (int m = -1; m <= 1; m++)
                 {
                     float fold = k == 0 ? 0 : w * .35f * Math.Abs(m);
-                    Vector3 pos = centre + side * (w * m) - n * fold;
+                    Vector3 pos = centre + across * (w * m) - n * fold;
+                    if (!onLip) pos.Z = MathF.Max(o.Z, pos.Z);
                     // Curve the rear blades along the wall instead of clipping
                     // through it. Stay in the tested depth range on a cornice.
                     float projection = Vector3.Dot(pos - o, f);
                     pos += f * (Math.Clamp(projection, skyline ? -2 : onLip ? -5 : -15, onLip ? 19 : 27) - projection);
                     var vein = Vector4.Lerp(tint, bract ? new(1,.28f,.05f,1) : new(.44f,.75f,.08f,1), .22f);
-                    int i = GrowthPoint(mesh, pos, n + side * (.4f * m), m == 0 ? vein : tint,
+                    int i = GrowthPoint(mesh, pos, n + across * (.4f * m), m == 0 ? vein : tint,
                         LeafUvOffset + t, .5f + .5f * m);
                     if (k > 0 && m > -1) GrowthQuad(mesh, i - 4, i - 3, i, i - 1);
                 }

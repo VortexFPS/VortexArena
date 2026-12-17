@@ -314,10 +314,9 @@ public static class MapSourceReader
             }
 
             projection = ClassicProjection(plane.Normal, shiftU, shiftV, rotate, scaleU, scaleV, texW, texH);
-            // Only a projection created with the default dimensions can be
-            // compared to the original texdef without an asset resolver.
-            if (ctx.PreserveSource && ctx.TextureSize == null)
-                source = new(p0, p1, p2, true, new(shiftU, shiftV, rotate), new(scaleU, scaleV, 0));
+            if (ctx.PreserveSource)
+                source = new(p0, p1, p2, true, new(shiftU, shiftV, rotate), new(scaleU, scaleV, 0),
+                    (int)texW, (int)texH);
         }
 
         face = new VmapFace

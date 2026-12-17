@@ -57,7 +57,7 @@ internal static class Light
             Console.WriteLine("vx light input.bsp out.vmap q3map2 [--deluxe-rgb pages.rgb]");
             Console.WriteLine("vx light --extract out.vmap NEW_DIRECTORY");
             Console.WriteLine("vx light --export-map input.vmap NEW.map");
-            Console.WriteLine("vx light input.map|.bsp|.vmap out.vmap \"enhanced [spacing [rays [lights [shadows]]]]\"");
+            Console.WriteLine("vx light input.map|.bsp|.vmap out.vmap \"enhanced [spacing [rays [lights [shadows [quality 0..2]]]]]\"");
             return args.Contains("--help") ? 0 : 2;
         }
         if (!MapLighting.TryParse(args[2], out var settings) || settings.Path == LightingPath.Legacy)
@@ -71,7 +71,8 @@ internal static class Light
             if (i + 1 == args.Length || !options.TryAdd(args[i], args[i + 1]))
                 throw new ArgumentException($"Invalid option {args[i]}");
         var doc = DecorHeadlessRunner.LoadDocument(args[0], out var kind,
-            preserveCompilerSource: settings.Path == LightingPath.Q3Map2);
+            preserveCompilerSource: settings.Path == LightingPath.Q3Map2,
+            dataRoot: options.TryGetValue("--base", out var root) ? Path.Combine(root, "data") : Path.Combine(Env.RepoRoot, "data"));
         var world = doc.Worldspawn() ?? throw new InvalidDataException("Missing worldspawn.");
         world.Fields[MapLighting.Key] = args[2];
         world.Fields.Remove(CompiledLight.SourceKey);

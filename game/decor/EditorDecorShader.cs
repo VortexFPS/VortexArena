@@ -494,7 +494,7 @@ public static class EditorDecorShader
     ROUGHNESS = mix(clamp(finish_rough - alloy * 0.39 + (grain - 0.5) * 0.17, 0.18, 0.96), 0.18, wet);
     METALLIC = max(max(metallic_value, material_metal), alloy * 0.54) * (1.0 - wet);
     AO = occlusion;
-    AO_LIGHT_AFFECT = 0.48;
+    AO_LIGHT_AFFECT = decor_map_lighting ? 0.08 : 0.48;
     if (overlay_mode == 0) {
         NORMAL = decor_bump(VERTEX, NORMAL, base_uv, mix(texture(normal_tex, base_uv).rgb, vec3(0.5,0.5,1.0), coverage), material_normal,
             (dot(final_albedo, DECOR_LUMA_WEIGHTS) * 0.46 + grain * 0.19 + relief) * (1.0 - wet));
@@ -529,7 +529,7 @@ public static class EditorDecorShader
     ROUGHNESS = mix(clamp(finish_rough - alloy * 0.39 + (grain - 0.5) * 0.17, 0.18, 0.96), 0.18, wet);
     METALLIC = max(max(metallic_value, material_metal), alloy * 0.54) * (1.0 - wet);
     AO = occlusion;
-    AO_LIGHT_AFFECT = 0.48;
+    AO_LIGHT_AFFECT = decor_map_lighting ? 0.08 : 0.48;
     if (overlay_mode == 0) {
         NORMAL = decor_bump(VERTEX, NORMAL, base_uv, mix(texture(normal_tex, base_uv).rgb, vec3(0.5,0.5,1.0), coverage), material_normal,
             (dot(final_albedo, DECOR_LUMA_WEIGHTS) * 0.46 + grain * 0.19 + relief) * (1.0 - wet));
@@ -553,7 +553,11 @@ public static class EditorDecorShader
     }
     // A moving leaf receives the local light. Do not add a self-lit silhouette.
     if (decor_map_lighting && vertex_tint && UV2.y > 0.5 && overlay_mode == 0) {
-        glow = final_albedo * (irradiance + decor_bounce * occlusion * 0.12);
+        // The foliage uses the same low-frequency light as the surrounding stone.
+        // Keep both sides diffuse and avoid wet metal highlights on leaf blades.
+        METALLIC = 0.0;
+        ROUGHNESS = max(ROUGHNESS, 0.68);
+        glow = final_albedo * (irradiance * 0.76 + decor_bounce * occlusion * 0.12);
         SPECULAR = 0.16;
     }
 " + LitOutput;

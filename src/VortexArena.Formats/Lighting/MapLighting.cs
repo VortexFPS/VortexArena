@@ -8,10 +8,12 @@ public enum LightingPath { Legacy, Q3Map2, Enhanced }
 
 /// <summary>One undoable worldspawn field, included in document hashes and network edits.
 /// Missing or unrecognized settings preserve existing maps and editor lighting controls.</summary>
-public readonly record struct MapLighting(LightingPath Path, int Luxel, int Rays, int Lights, int Shadows)
+public readonly record struct MapLighting(LightingPath Path, int Luxel, int Rays, int Lights, int Shadows, int Quality = 1)
 {
+    // 0 Fast, 1 Balanced, 2 High. The live shadow count is independent of bake quality.
+    public int AreaSamples => Rays == 0 ? 1 : Quality switch { 0 => 1, 1 => 4, _ => 8 };
     public const string Key = "_vx_lighting";
-    public const string Usage = "q3map2 [spacing] | enhanced [spacing [rays [lights [shadows]]]] | legacy";
+    public const string Usage = "q3map2 [spacing] | enhanced [spacing [rays [lights [shadows [quality 0..2]]]]] | legacy";
     public static MapLighting Read(VmapDocument? doc)
         => TryParse(doc?.Worldspawn()?.Fields.GetValueOrDefault(Key), out var result) ? result : default;
 
@@ -22,13 +24,13 @@ public readonly record struct MapLighting(LightingPath Path, int Luxel, int Rays
         if (args.Length == 0) return false;
         if (args[0] == "legacy") return args.Length == 1;
         bool enhanced = args[0] == "enhanced";
-        if (!enhanced && args[0] != "q3map2" || args.Length > (enhanced ? 5 : 2)) return false;
-        Span<int> values = [enhanced ? 24 : 8, enhanced ? 8 : 0, enhanced ? 6 : 0, enhanced ? 2 : 0];
+        if (!enhanced && args[0] != "q3map2" || args.Length > (enhanced ? 6 : 2)) return false;
+        Span<int> values = [enhanced ? 24 : 8, enhanced ? 8 : 0, enhanced ? 6 : 0, enhanced ? 2 : 0, 1];
         for (int i = 1; i < args.Length; i++)
             if (!int.TryParse(args[i], NumberStyles.None, CultureInfo.InvariantCulture, out values[i - 1])) return false;
-        if (values[0] is < 4 or > 128 || values[1] > 32 || values[2] > 24 || values[3] > 8) return false;
+        if (values[0] is < 4 or > 128 || values[1] > 32 || values[2] > 24 || values[3] > 8 || values[4] > 2) return false;
         result = new(enhanced ? LightingPath.Enhanced : LightingPath.Q3Map2,
-            values[0], values[1], values[2], Math.Min(values[2], values[3]));
+            values[0], values[1], values[2], Math.Min(values[2], values[3]), values[4]);
         return true;
     }
 }
@@ -85,7 +87,7 @@ public readonly record struct MapEmitter(Vector3 Origin, Vector3 Color, float Ph
         }
     }
 
-    public Vector3 Sample(Vector3 p, Vector3 normal, LightTrace trace, ref Vector3 direction)
+    public Vector3 Sample(Vector3 p, Vector3 normal, LightTrace trace, ref Vector3 direction, int samples = 1)
     {
         var delta = Origin - p;
         float d2 = delta.LengthSquared();
@@ -104,7 +106,8 @@ public readonly record struct MapEmitter(Vector3 Origin, Vector3 Color, float Ph
             float edge = Cone * axial - (delta + axial * SpotAxis).Length();
             energy *= Math.Clamp(edge / 32, 0, 1);
         }
-        if (energy <= 1 || trace.Blocked(p, dir, distance - .01f)) return default;
+        if (energy <= 1) return default;
+        energy *= trace.DiskVisibility(p, dir, distance, Math.Min(6f, distance * .1f), samples);
         direction += dir * energy;
         return Color * (energy / 255);
     }
@@ -116,8 +119,24 @@ public static class DiffuseGather
 {
     public delegate Vector3 Incident(Vector3 point, Vector3 normal, int payload);
 
+    // Precompute the cosine hemisphere once per budget. Reusing the local
+    // directions avoids temporal noise and seams between adjacent coplanar runs.
+    private static readonly Vector3[][] Directions = Enumerable.Range(0, 33).Select(BuildDirections).ToArray();
+
+    private static Vector3[] BuildDirections(int rays)
+    {
+        var result = new Vector3[rays];
+        for (int i = 0; i < rays; i++)
+        {
+            float r2 = (i + .5f) / rays;
+            var (sin, cos) = MathF.SinCos(i * 2.39996323f);
+            result[i] = new(cos * MathF.Sqrt(r2), sin * MathF.Sqrt(r2), MathF.Sqrt(1 - r2));
+        }
+        return result;
+    }
+
     public static Vector3 Sample(LightTrace trace, Vector3 point, Vector3 normal, int rays,
-        Incident reflected, out float visibility)
+        Incident reflected, out float visibility, Vector3 sky = default)
     {
         visibility = 1;
         if (rays <= 0) return default;
@@ -125,17 +144,26 @@ public static class DiffuseGather
         Vector3 y = Vector3.Cross(normal, x);
         Vector3 sum = default;
         float contact = 0;
-        for (int i = 0; i < rays; i++)
+        bool sampleSky = sky != Vector3.Zero;
+        var directions = Directions[Math.Min(rays, Directions.Length - 1)];
+        foreach (var local in directions)
         {
-            float r2 = (i + .5f) / rays;
-            var (sin, cos) = MathF.SinCos(i * 2.39996323f);
-            Vector3 dir = normal * MathF.Sqrt(1 - r2) + (cos * x + sin * y) * MathF.Sqrt(r2);
-            if (!trace.Trace(point, dir, 768, out var hit)) continue;
-            contact += Math.Max(0, 1 - hit.Distance / 56);
+            Vector3 dir = normal * local.Z + x * local.X + y * local.Y;
+            // Integrate an upper-hemisphere sky gradient over visible directions.
+            // A distant ceiling can block sky even beyond the diffuse bounce limit.
+            if (!trace.Trace(point, dir, sampleSky && dir.Z > 0 ? 16384 : 768, out var hit))
+            {
+                if (sampleSky && dir.Z > 0) sum += sky * (.25f + .75f * dir.Z);
+                continue;
+            }
+            if (hit.Distance > 768) continue;
+            float near = Math.Max(0, 1 - hit.Distance / 56);
+            float room = Math.Max(0, 1 - hit.Distance / 224);
+            contact += .78f * near * near + .22f * room;
             Vector3 secondary = point + dir * hit.Distance + hit.Normal * Math.Min(.35f, hit.Distance * .25f);
             sum += reflected(secondary, hit.Normal, hit.Payload);
         }
-        visibility = 1 - .8f * contact / rays;
-        return sum / rays;
+        visibility = 1 - .9f * contact / directions.Length;
+        return sum / directions.Length;
     }
 }

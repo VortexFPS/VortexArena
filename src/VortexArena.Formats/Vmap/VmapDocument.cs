@@ -519,17 +519,26 @@ public sealed class VmapFaceLayer
 /// (shiftU, shiftV, rotation) and (scaleU, scaleV, 0). Primitive rows are the
 /// two rows of the brushDef matrix. Never use them over an edited projection.
 /// </summary>
-internal sealed record Q3FaceSource(Vector3 A, Vector3 B, Vector3 C, bool Classic, Vector3 U, Vector3 V)
+internal sealed record Q3FaceSource(Vector3 A, Vector3 B, Vector3 C, bool Classic, Vector3 U, Vector3 V,
+    int Width = MapSourceReader.DefaultTextureSize, int Height = MapSourceReader.DefaultTextureSize)
 {
-    internal bool Matches(VmapFace face)
+    // A parallel move can keep the exact classic texdef and the map's brush
+    // format. Only reuse translated points if they reconstruct the saved plane
+    // exactly. Other geometry or texture edits use the canonical projection.
+    internal Q3FaceSource? ForFace(VmapFace face)
     {
-        if (!VmapPlane.TryFromPoints(A, B, C, out var plane) || plane != face.Plane) return false;
+        if (!VmapPlane.TryFromPoints(A, B, C, out var plane) || plane.Normal != face.Plane.Normal) return null;
         var projection = Classic
-            ? MapSourceReader.ClassicProjection(plane.Normal, U.X, U.Y, U.Z, V.X, V.Y)
+            ? MapSourceReader.ClassicProjection(plane.Normal, U.X, U.Y, U.Z, V.X, V.Y, Width, Height)
             : MapSourceReader.PrimitiveProjection(plane.Normal, U, V);
         var current = face.Projection;
-        return projection.AxisU == current.AxisU && projection.AxisV == current.AxisV &&
-            projection.OffsetU == current.OffsetU && projection.OffsetV == current.OffsetV;
+        if (projection.AxisU != current.AxisU || projection.AxisV != current.AxisV ||
+            projection.OffsetU != current.OffsetU || projection.OffsetV != current.OffsetV) return null;
+        if (plane == face.Plane) return this;
+        var shift = plane.Normal * (face.Plane.Dist - plane.Dist);
+        return VmapPlane.TryFromPoints(A + shift, B + shift, C + shift, out var moved) && moved == face.Plane
+            ? this with { A = A + shift, B = B + shift, C = C + shift }
+            : null;
     }
 }
 

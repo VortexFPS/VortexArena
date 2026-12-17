@@ -174,6 +174,8 @@ public sealed class DecorCliAndPolicyTests
         light.Fields["light"] = "450";
         Assert.Null(Load());
         light.Fields.Remove("light");
+        fields[MapLighting.Key] = "enhanced 32 3 2 1 2";
+        Assert.Null(Load());
         fields[MapLighting.Key] = "enhanced 32 3 2 0";
         Assert.Null(Load());
         fields[MapLighting.Key] = "enhanced 32 3 2 1";

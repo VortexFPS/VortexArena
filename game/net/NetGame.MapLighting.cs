@@ -333,6 +333,7 @@ public partial class NetGame
                 LightCullMask = shadow ? 0xFFFFFu : 0xFFFFFu & ~EditorLighting.WorldLayerMask,
                 DistanceFadeEnabled = true, DistanceFadeBegin = 1800, DistanceFadeLength = 600,
             };
+            if (shadow) EnhancedShadows.Local(light, settings);
             root.AddChild(light);
         }
     }

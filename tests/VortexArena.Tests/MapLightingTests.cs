@@ -13,6 +13,8 @@ public sealed class MapLightingTests
     [InlineData("enhanced 24 33")]
     [InlineData("enhanced 24 0 25")]
     [InlineData("enhanced 24 8 2 9")]
+    [InlineData("enhanced 24 8 6 2 3")]
+    [InlineData("enhanced 24 8 6 2 1 0")]
     [InlineData("q3map2 8 99")]
     [InlineData("unknown")]
     public void SettingsRejectInvalidBudgets(string value)
@@ -95,7 +97,62 @@ public sealed class MapLightingTests
     }
 
     [Fact]
-    public void LightingEditRetainsOriginalFaceDefinitionsUntilPlaneOrProjectionChanges()
+    public void ClassicImportsUseMountedImageDimensionsAfterGeometryEdits()
+    {
+        var root = Directory.CreateTempSubdirectory();
+        try
+        {
+            using var files = new Formats.Vfs.VirtualFileSystem();
+            var tex = root.CreateSubdirectory("textures/vx");
+            var scripts = root.CreateSubdirectory("scripts");
+            File.WriteAllText(Path.Combine(scripts.FullName, "import.shader"), """
+                textures/vx/facade
+                {
+                    qer_editorimage textures/vx/absent.tga
+                    {
+                        map textures/vx/stone.tga
+                    }
+                }
+                """);
+            File.WriteAllBytes(Path.Combine(tex.FullName, "stone.tga"),
+                [0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 0, 32, 0, 24, 0]);
+            files.MountContentRoot(root.FullName);
+            var sizes = new MapTextureSizes(files);
+            Assert.Equal((128, 32), sizes.Resolve("vx/facade"));
+            Assert.Equal((128, 32), sizes.Resolve("textures/vx/stone.tga"));
+            Assert.Equal((64, 64), sizes.Resolve("vx/unknown"));
+            const string source = """
+                {
+                "classname" "worldspawn"
+                {
+                ( 0 0 0 ) ( 0 1 0 ) ( 0 0 1 ) vx/facade 32 16 0 1 1 0 0 0
+                ( 0 0 0 ) ( 0 0 1 ) ( 1 0 0 ) vx/facade 0 0 0 1 1 0 0 0
+                ( 0 0 0 ) ( 1 0 0 ) ( 0 1 0 ) vx/facade 0 0 0 1 1 0 0 0
+                ( 32 0 0 ) ( 0 0 32 ) ( 0 32 0 ) vx/facade 0 0 0 1 1 0 0 0
+                }
+                }
+                """;
+            var doc = VmapText.Read(VmapText.Write(MapSourceReader.Read(source,
+                textureSize: sizes.Resolve, preserveCompilerSource: true)));
+            string saved = VmapText.Write(doc);
+            Assert.Contains(" classic ", saved);
+            Assert.Contains(" 128 32\n", saved);
+            Assert.Throws<Formats.AssetParseException>(() => VmapText.Read(saved.Replace(" 128 32\n", " 0 32\n")));
+            // Tilting one face forces all brushes to use primitive matrices.
+            doc.Brushes[0].Faces[1].Plane = new(Vector3.Normalize(new Vector3(0, -1, .1f)), 8);
+            var export = System.Text.Encoding.UTF8.GetString(Q3MapSource.Export(doc));
+            Assert.Contains("brushDef", export);
+            var uv = MapSourceReader.Read(export).Brushes[0].Faces[0].Projection;
+            Assert.Equal(.25f, uv.OffsetU);
+            Assert.Equal(.5f, uv.OffsetV);
+            Assert.Equal(1f / 128, uv.AxisU.Length());
+            Assert.Equal(1f / 32, uv.AxisV.Length());
+        }
+        finally { root.Delete(true); }
+    }
+
+    [Fact]
+    public void LightingAndParallelMovesRetainClassicTexdefsUntilReprojection()
     {
         const string source = """
             {
@@ -118,8 +175,9 @@ public sealed class MapLightingTests
         var face = doc.Brushes[0].Faces[0];
         var original = face.Plane;
         face.Plane = new(original.Normal, 2);
-        string moved = Export(doc);
-        Assert.Contains("brushDef", moved);
+        string moved = Export(VmapText.Read(VmapText.Write(doc)));
+        Assert.DoesNotContain("brushDef", moved);
+        Assert.Contains("vx/matte 4 -8 17 0.5 1.25", moved);
         Assert.Equal(2, MapSourceReader.Read(moved).Brushes[0].Faces[0].Plane.Dist);
         face.Plane = original;
         var uv = face.Projection;
@@ -159,6 +217,101 @@ public sealed class MapLightingTests
     }
 
     [Fact]
+    public void MountedDdsEditorImageOverridesTheDiffuseStage()
+    {
+        var root = Directory.CreateTempSubdirectory();
+        try
+        {
+            using (var pack = System.IO.Compression.ZipFile.Open(Path.Combine(root.FullName, "textures.pk3"),
+                System.IO.Compression.ZipArchiveMode.Create))
+            {
+                using (var data = pack.CreateEntry("dds/textures/vx/editor.dds").Open())
+                    data.Write([68, 68, 83, 32, 124, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0]);
+                using (var data = pack.CreateEntry("textures/vx/wall.tga").Open())
+                    data.Write([0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 0, 32, 0, 24, 0]);
+                using var writer = new StreamWriter(pack.CreateEntry("scripts/wall.shader").Open());
+                writer.WriteLine("""
+                    textures/vx/wall
+                    {
+                        qer_editorimage textures/vx/editor.tga
+                        {
+                            map textures/vx/wall.tga
+                        }
+                    }
+                    """);
+            }
+            using var files = new Formats.Vfs.VirtualFileSystem();
+            files.MountContentRoot(root.FullName);
+            Assert.Equal((512, 256), new MapTextureSizes(files).Resolve("vx/wall"));
+        }
+        finally { root.Delete(true); }
+    }
+
+    [Theory]
+    [InlineData("enhanced", 4)]
+    [InlineData("enhanced 24 8 6 2 0", 1)]
+    [InlineData("enhanced 24 8 6 2 2", 8)]
+    [InlineData("enhanced 24 0 6 2 2", 1)]
+    public void QualityBoundsAreaVisibilityCosts(string command, int taps)
+    {
+        Assert.True(MapLighting.TryParse(command, out var settings));
+        Assert.Equal(taps, settings.AreaSamples);
+        Assert.Equal(2, settings.Shadows);
+    }
+
+    [Fact]
+    public void TranslucentNonSolidDecalsStayVisibleWithoutBlockingTheBake()
+    {
+        var doc = new VmapDocument();
+        var patch = new VmapPatch { Id = 1, Width = 3, Height = 3, Material = "textures/decals/test",
+            SurfaceFlags = 0x24c00, ContentFlags = 0x20000000 };
+        for (int i = 0; i < 9; i++)
+        {
+            patch.Controls.Add(new(i % 3, i / 3, 5));
+            patch.ControlUvs.Add(new(i % 3, i / 3));
+        }
+        doc.Patches.Add(patch);
+        Assert.NotEmpty(VmapGeometryBuilder.BuildSurfaces(doc));
+        Assert.Empty(LightTrace.World(doc));
+        patch.ContentFlags |= 1;
+        Assert.NotEmpty(LightTrace.World(doc));
+    }
+
+    [Fact]
+    public void AreaShadowHardensAtContactAndWidensWithSeparation()
+    {
+        static LightTrace Blocker(float z, float left) => new([
+            new(new(left, -20, z), new(20, -20, z), new(left, 20, z), 0),
+            new(new(20, -20, z), new(20, 20, z), new(left, 20, z), 0)
+        ]);
+        static float Visibility(LightTrace scene, int taps = 8)
+            => scene.DiskVisibility(default, Vector3.UnitZ, 100, 4, taps);
+        Assert.Equal(0, Visibility(Blocker(10, -5)));
+        Assert.Equal(1, Visibility(Blocker(10, 1)));
+        var distant = Blocker(90, 1);
+        Assert.Equal(1, Visibility(distant, 1));
+        Assert.InRange(Visibility(distant), .5f, .875f);
+        Assert.Equal(Visibility(distant), Visibility(Blocker(90, 1)));
+        Assert.Equal(1, Visibility(Blocker(105, -5)));
+    }
+
+    [Fact]
+    public void DistantRoofStopsSkyWithoutCastingContactOrBouncingLight()
+    {
+        static Vector3 Sky(LightTrace scene)
+        {
+            var rgb = DiffuseGather.Sample(scene, default, Vector3.UnitZ, 8,
+                (_, _, _) => throw new Exception(), out var visibility, Vector3.One);
+            Assert.Equal(1, visibility);
+            return rgb;
+        }
+        Assert.InRange(Sky(new LightTrace([])).X, .74f, .76f);
+        Assert.Equal(Vector3.Zero, Sky(new LightTrace([
+            new(new(-20000, -20000, 1000), new(20000, -20000, 1000), new(0, 20000, 1000), 0)
+        ])));
+    }
+
+    [Fact]
     public void ZeroBudgetDoesNotTraceSecondaryRays()
     {
         Assert.True(MapLighting.TryParse("enhanced 24 0 0", out var settings));
@@ -183,7 +336,7 @@ public sealed class MapLightingTests
         Assert.True(DiffuseGather.Sample(far, default, Vector3.UnitZ, 16, Incident, out float open).X > .8f);
         Assert.Equal(Vector3.Zero, DiffuseGather.Sample(near, default, Vector3.UnitZ, 16, Incident, out float contact));
         Assert.InRange(contact, .2f, .65f);
-        Assert.Equal(1, open);
+        Assert.InRange(open, .97f, 1f);
         Assert.False(near.Blocked(default, Vector3.UnitZ, 13));
         Assert.True(near.Blocked(default, Vector3.UnitZ, 15));
         Assert.False(near.Blocked(default, Vector3.UnitX, 100));

@@ -7,7 +7,7 @@ namespace VortexArena.Formats.Lighting;
 /// linear irradiance, independent of the legacy editor's global exposure settings.</summary>
 public sealed class MapBake
 {
-    public const int BlobVersion = 2;
+    public const int BlobVersion = 4;
     private readonly MapLighting _settings;
     private readonly LightTrace _trace;
     private readonly MapEmitter[] _sources;
@@ -29,7 +29,7 @@ public sealed class MapBake
         Vector3 rgb = default;
         for (int i = 0; i < _sources.Length; i++)
         {
-            var light = _sources[i].Sample(p, n, _trace, ref direction);
+            var light = _sources[i].Sample(p, n, _trace, ref direction, splitLive ? _settings.AreaSamples : 1);
             // Reserve part of the direct term for the same shadowed lights in the live rig.
             rgb += splitLive && i < _settings.Shadows && _sources[i].LiveOmni ? light * .72f : light;
         }
@@ -41,7 +41,7 @@ public sealed class MapBake
         var origin = p + normal * .4f;
         var direct = Direct(origin, normal, out var direction, true);
         var bounce = DiffuseGather.Sample(_trace, origin, normal, _settings.Rays, _reflect, out float visibility);
-        direct = direct * (.8f + .2f * visibility) + bounce + new Vector3(.012f + .045f * visibility);
+        direct += bounce + new Vector3(.012f + .045f * visibility);
         var rgb = Vector3.Max(Vector3.Zero, direct);
         float peak = Math.Max(rgb.X, Math.Max(rgb.Y, rgb.Z));
         return (rgb / Math.Max(1, peak), direction);
@@ -56,7 +56,7 @@ public sealed class MapBake
         // Avoid stalling a match start for a large uncached map. Editors and offline
         // tools may spend more time, but a synchronous load has a bounded work budget.
         if (onLoad && atlas.Charts.Values.Sum(c => (long)c.Width * c.Height) *
-            (1 + _settings.Rays) * Math.Max(1, _sources.Length) > 16_000_000)
+            (_settings.AreaSamples + _settings.Rays) * Math.Max(1, _sources.Length) > 16_000_000)
             throw new InvalidDataException("Load-time lighting budget exceeded. Prebake the map with vx light.");
         var options = new ParallelOptions
         {

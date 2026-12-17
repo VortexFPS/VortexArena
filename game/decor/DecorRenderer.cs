@@ -263,11 +263,11 @@ public sealed partial class DecorRenderer : Node3D
 
         // Standalone review scenes skip Main's registration of dp_framebuffer.
         WorldTint.EnsureRegistered();
-        _solution = solution;
-        _document = doc;
         _mapLighting = MapLighting.Read(doc);
         if (Enhanced)
             maxDynamicPreviewLights = keepCustomLights ? 0 : Math.Min(maxDynamicPreviewLights, _mapLighting.Lights);
+        _solution = solution;
+        _document = doc;
         _assets = assets;
         _lightingConfig = DecorLightingPreviewConfig.Build(
             solution,
@@ -815,7 +815,7 @@ public sealed partial class DecorRenderer : Node3D
         // A small diffuse contribution retains the colour of materials in deep alcoves.
         var ambient = _lightingConfig.AmbientColorRgb;
         var tint = new Vector3(ambient.X, ambient.Y, ambient.Z).Lerp(Vector3.One, .76f);
-        mat.SetShaderParameter(EditorDecorShader.BounceParam, tint * ((Enhanced ? .085f : .15f) * MathF.Sqrt(_lightingConfig.AmbientEnergy)));
+        mat.SetShaderParameter(EditorDecorShader.BounceParam, tint * ((Enhanced ? .051f : .15f) * MathF.Sqrt(_lightingConfig.AmbientEnergy)));
     }
 
     // Lazily built on the render host's main thread. A theme switch reuses the GPU pair
@@ -974,6 +974,7 @@ public sealed partial class DecorRenderer : Node3D
             };
             _lightsRoot!.AddChild(sun);
             ConfigureSun(sun, config);
+            EnhancedShadows.Sun(sun, _mapLighting);
         }
         for (int i = 0; i < previewLights.Count; i++)
         {
@@ -994,6 +995,7 @@ public sealed partial class DecorRenderer : Node3D
                 DistanceFadeBegin = 2400f,
                 DistanceFadeLength = 1200f,
             };
+            if (Enhanced && shadow) EnhancedShadows.Local(omni, _mapLighting);
             _lightsRoot!.AddChild(omni);
         }
         if (Enhanced)
@@ -1148,8 +1150,8 @@ public sealed partial class DecorRenderer : Node3D
             }
 
             _targetEnv.TonemapMode = Godot.Environment.ToneMapper.Filmic;
-            // Layered skins already carry visibility in the light atlas. Screen-space AO
-            // can black out adjacent unskinned faces, even at its minimum intensity.
+            // The world atlas already accounts for local visibility. A second
+            // screen-space pass crushes indirect detail on unskinned surfaces.
             if (!config.PreserveOriginalMapLights)
                 _targetEnv.SsaoEnabled = false;
 
@@ -1157,11 +1159,10 @@ public sealed partial class DecorRenderer : Node3D
             if (!config.PreserveOriginalMapLights && config.AmbientEnergy > 0f)
             {
                 _targetEnv.AmbientLightSource = Godot.Environment.AmbientSource.Color;
-                // The skin atlas bakes local emitters and visibility but has no indirect
-                // colour bounce. Recover a neutral component in dim, colour-cast shadows.
+                // Enhanced already integrates sky and diffuse light into the skin atlas.
                 // Keep the response monotonic, even when the brightness dial is very low.
                 float energy = config.AmbientEnergy;
-                float indirect = MathF.Sqrt(energy * (Enhanced ? .45f : .62f));
+                float indirect = MathF.Sqrt(energy * (Enhanced ? .116f : .62f));
                 _targetEnv.AmbientLightColor = new Color(
                     config.AmbientColorRgb.X,
                     config.AmbientColorRgb.Y,

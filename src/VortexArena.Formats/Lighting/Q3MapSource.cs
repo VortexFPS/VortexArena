@@ -22,7 +22,7 @@ public static class Q3MapSource
         // q3map2 requires one brush format for the map. Unmodified classic
         // texdefs allow the compiler to resolve shader dimensions itself.
         bool classic = doc.Brushes.All(b => b.Faces.All(f =>
-            f.CompilerSource is { Classic: true } src && src.Matches(f)));
+            f.CompilerSource?.ForFace(f) is { Classic: true }));
         var text = new StringBuilder();
         foreach (var e in doc.Entities.OrderByDescending(e => e == world))
         {
@@ -86,7 +86,7 @@ public static class Q3MapSource
     {
         string texture = Texture(face.Material);
         int contents = detail ? 0x08000000 : 0;
-        if (face.CompilerSource is { } src && src.Classic == classic && src.Matches(face))
+        if (face.CompilerSource?.ForFace(face) is { } src && src.Classic == classic)
         {
             text.Append($"( {Vec(src.A)} ) ( {Vec(src.B)} ) ( {Vec(src.C)} ) ");
             if (classic)

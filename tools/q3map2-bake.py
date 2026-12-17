@@ -35,6 +35,8 @@ def room(name):
     walls = [box((-144, -144, -16), (144, 144, 0)), box((-144, -144, 192), (144, 144, 208)),
              box((-144, -144, 0), (-128, 144, 192)), box((128, -144, 0), (144, 144, 192)),
              box((-128, -144, 0), (128, -128, 192)), box((-128, 128, 0), (128, 144, 192))]
+    if name == 'wide':
+        walls = [w.replace('vx/matte 0 0 0 1 1', 'vx/matte 32 16 0 1 1') for w in walls]
     if name in ('occluded', 'bounce'):
         walls.append(box((-8, -64, 0), (8, 64, 136)))
     if name == 'primitive':
@@ -143,7 +145,8 @@ def check_room(args, name, root):
     (base / 'data/maps').mkdir(parents=True)
     tex = base / 'data/textures/vx/matte.tga'
     tex.parent.mkdir(parents=True)
-    tex.write_bytes(bytes([0, 0, 2] + [0] * 9 + [16, 0, 16, 0, 24, 0]) + bytes([128] * 768))
+    w, h = (128, 32) if name == 'wide' else (16, 16)
+    tex.write_bytes(bytes([0, 0, 2] + [0] * 9 + [w, 0, h, 0, 24, 0]) + bytes([128] * (3 * w * h)))
     if name == 'emitter':
         scripts = base / 'data/scripts'
         scripts.mkdir()
@@ -173,6 +176,31 @@ def check_room(args, name, root):
         if not any(struct.unpack_from('<i', faces, i+8)[0] == 2 for i in range(0, len(faces), 104)):
             raise RuntimeError('Compiler lost the test patch')
     compare(name, reference, output)
+    if name == 'wide':
+        # Lower just the ceiling. Edit the canonical plane distance in the
+        # saved document, and move the same plane in the independent .map.
+        lines = output.read_text().splitlines(keepends=True)
+        indices = [i for i, line in enumerate(lines) if line.startswith('f ')]
+        if len(indices) != 36 or any(not lines[i].endswith(' 128 32\n') for i in indices):
+            raise RuntimeError('Classic face dimensions were not persisted')
+        index = indices[10]
+        fields = lines[index].split()
+        if list(map(float, fields[1:5])) != [0, 0, -1, -192]:
+            raise RuntimeError('Unexpected ceiling plane')
+        fields[4] = '-184'
+        lines[index] = ' '.join(fields) + '\n'
+        output.write_text(''.join(lines))
+        rebaked = root / 'lowered.vmap'
+        compile_map(args, output, rebaked, count, base)
+        direct = target.with_name('lowered.map')
+        original = src.read_text().splitlines(keepends=True)
+        plane = [i for i, line in enumerate(original) if line.startswith('( ')][10]
+        original[plane] = original[plane].replace(' 192 )', ' 184 )')
+        direct.write_text(''.join(original))
+        direct_edit = reference_compile(args, base, direct, count)
+        if lump(direct_edit, 14) == lump(reference, 14):
+            raise RuntimeError('Moving the ceiling kept stale lightmaps')
+        compare('wide-lowered', direct_edit, rebaked)
     if name in ('point', 'curve', 'primitive'):
         text = output.read_text()
         changed = text.replace('"light" "120"', '"light" "260"')
@@ -257,7 +285,7 @@ def main():
     if args.base or args.spacing != 8 or args.source or args.output:
         parser.error('controlled fixtures require isolated assets and spacing 8')
     if args.check:
-        for name in ('point', 'color', 'spot', 'occluded', 'bounce', 'curve', 'primitive', 'emitter'):
+        for name in ('wide', 'point', 'color', 'spot', 'occluded', 'bounce', 'curve', 'primitive', 'emitter'):
             with tempfile.TemporaryDirectory() as tmp:
                 check_room(args, name, Path(tmp))
     if args.check_packs:

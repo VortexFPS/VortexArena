@@ -41,6 +41,7 @@ internal static class Decorate
             return 2;
         }
 
+        options.DataRoot = Path.Combine(Env.RepoRoot, "data");
         if (string.IsNullOrWhiteSpace(options.ThemesDir))
         {
             string repoThemes = Path.Combine(Env.RepoRoot, "data", "decor", "themes");
@@ -531,7 +532,7 @@ internal static class Decorate
               --keep-items [bool]      Preserve gameplay item presentation (default: true).
               --keep-custom-textures [bool]
                                        Preserve hand-textured non-greybox brush faces.
-              --lighting "enhanced [spacing [rays [lights [shadows]]]]" | legacy
+              --lighting "enhanced [spacing [rays [lights [shadows [quality 0..2]]]]]" | legacy
               --keep-custom-lights [bool]
                                        Preserve authored map light entities in rooms that have them.
               --out <path.vmap>        Write updated .vmap atomically to <path.vmap>.

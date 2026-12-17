@@ -363,6 +363,14 @@ the capture refuses a binding that is not `CameraDirectorCore.CanEvaluateDetermi
 over a time-addressable sampler). Unset, a script capture fails with "not implemented in this build", and the
 runner refuses it before launching a child (so T75 must assign the factory at process start, not from a match).
 
+*T75 (2026-12-17):* `CinematicCapture.Install` (called from `Main` before the capture flags are read) assigns the
+factory and `CaptureCameraSeam.ScriptSpanResolver`. The binding is a `ScriptedDirector` over a
+`DemoTimeEntitySampler` opened on `CaptureScriptRequest.DemoPath` (the demo file itself, not the replay's
+playhead), with the render clock mapped to demo time through `DemoPlayback.DemoSecondsAtReplayTime`. **Decision on
+the open question:** a script job with neither `range` nor `bookmark` captures the script's span (first shot start
+to last shot end, clamped to the demo as any range), not the whole demo; the runner logs "the script covers a-b".
+An explicit range or bookmark still wins. Legacy `.dem` capture does not exist, so a script capture is `.xgd` only.
+
 ### 11.5 Bookmarks (V2b)
 
 `CaptureWindow.Resolve` implements §3b / demo-replay §17.4: `[mark − pre, mark + post]`, the marker's own override

@@ -418,7 +418,10 @@ carried across frames — so it is seek-safe and deterministic under capture. Th
 `EvaluateAt(t_demo, IEntitySampler)` contract; a scripted capture must refuse a director that is not time-pure
 AND a sampler that is not time-addressable (`CameraDirectorCore.CanEvaluateDeterministically`). FreeFly and Follow
 are interactive and say so. **T75 therefore needs a demo-time-addressable sampler** (one that seeks the replay's
-recorded frames); the live interpolation adapter only answers for "now".
+recorded frames); the live interpolation adapter only answers for "now". *(Done 2026-12-17, T75:
+`DemoTimeEntitySampler` reads a private `DemoPlayback` over the same file, caches per recorded tick, blends between
+ticks as the replay host does, and carries the v3 view angles; `DemoPlayback.DemoSecondsAtReplayTime` maps the
+render clock back to demo time. See cinematic-playback-scripts.md §13.)*
 
 **Refactored modes.** FreeFly and Follow are now `FreeFlyDirector`/`FollowDirector`; `SpectatorCamera` is only the
 replay's input source and render target (mouse look, movement binds, F cycles `FollowedId`). Behaviour is unchanged
@@ -1452,7 +1455,8 @@ recording's) text, as before.
 recording's players (server entities 1..maxclients with a scoreboard name) and samples the client program's entity
 for each (else the engine's entity frames, interpolated as `CL_LerpPoint`); `LegacyWorldQuery` traces the
 DarkPlaces-exact collision world (world only, solid and player clip) and reads the map's PVS. Free fly and follow
-are registered; the action camera (T79) and camera paths (T75) register into `Core` when they land. Follow starts
+are registered, and camera paths (T75, the `campath` ScriptedDirector, evaluated at the timeline's demo time) since
+2026-12-17; the action camera (T79) registers into `Core` when it lands. Follow starts
 on the recorded player.
 
 The renderer asks for a pose at its one camera choke point (`GodotLegacyPresentation.RenderScene`) with the view

@@ -6,7 +6,10 @@ Companion to [`demo-replay-and-spectator.md`](demo-replay-and-spectator.md) and
 timeline, saves it, plays it back, and exports it to video. Reference (DP/QC): Source-engine demo
 camera-path tools and `qcsrc/client/view.qc` (the chase/spectate cam this rides on top of).
 
-> **Status:** ☐ not started — design approved 2026-06-13. Decisions: **full stack** (build T62–T65 in
+> **Status:** ◐ C0–C2 done (2026-12-17, T75 part 1: model, evaluator, `.xgcs` IO, the scripted director, the
+> `campath_*` commands, preview in native and legacy replay, `--capture-script`); C3–C4 (the editor overlay, the
+> menu dialog, timeline markers) are part 2. What was built and where it amends this spec: **§13**.
+> Original status: design approved 2026-06-13. Decisions: **full stack** (build T62–T65 in
 > order, then this); **hybrid editor** (in-replay WYSIWYG pose capture + a menu dialog for fine-grained
 > timeline editing); **smooth interpolation** (Catmull-Rom position spline, slerp orientation, per-keyframe
 > ease in/out, look-at-a-tracked-player, cut-or-blend between shots). Depends on T63 (a playable replay
@@ -186,7 +189,8 @@ as a fixed-perspective capture.
 > `CaptureScriptBinding(director, sampler?)`. T75 assigns that factory; the capture already refuses a binding that
 > is not deterministic (time-pure director AND time-addressable sampler), seeks before the clip and quits after
 > it. One thing T75 must still decide: a script capture with no `--capture-range` currently covers the whole demo,
-> not the script's first-shot start to last-shot end. See `video-capture.md` §11.4.
+> not the script's first-shot start to last-shot end. See `video-capture.md` §11.4. *(Decided 2026-12-17: the
+> script's span; §13.)*
 
 ---
 
@@ -288,3 +292,72 @@ the same on-disk `.xgcs`; the in-replay overlay is for blocking shots by feel, t
 - **Schema evolution.** `schemaVersion` + tolerant JSON; old scripts load or are rejected with a clear message.
 - **Promote to an ADR?** Likely folds under the demo+capture ADR (`demo-replay §14`, `video-capture §10`) rather
   than its own — it adds no new load-bearing architecture, just a client-side track over the playhead.
+
+---
+
+## 13. Implementation (T75 part 1, 2026-12-17) and amendments
+
+**Where it lives.** `src/VortexArena.Net/Cinematic/` (Godot-free): `CinematicMath` (ease, time-aware Catmull-Rom,
+slerp), `CinematicScript` (model + `EvaluateAt(t, IEntitySampler, CinematicEnvironment)` + `InsertShot`),
+`CinematicShotSources` (the source registry and the four built-in sources), `ScriptedDirector` (the `campath`
+`ICameraDirector`), `CinematicScriptIo` (`.xgcs`), `PathDecimator` (fly recording → keys), `CampathCommands` (the
+console API over an `ICampathHost`), `CinematicCapture` (the T65 seam). `src/VortexArena.Net/Demo/DemoTimeEntitySampler.cs`
+is the demo-time sampler. Game side: `game/net/NetGame.Campath.cs` (native replay), `game/legacy/LegacyGame.Campath.cs`
+(`.dem` playback), `game/client/CampathDriver.cs` (per-frame recorder tick, `Prof.Sample("campath")`). Tests:
+`tests/VortexArena.Tests/Cinematic/`.
+
+**Amendments to §3 (data model).**
+- Shot sources are a **name-keyed registry** (`ShotSourceRegistry`), not a closed enum: `cinematic`, `static`
+  (FreeStatic), `follow`, `director`. A feature adds one with `Register` (the T79 action camera plugs in as a
+  `director` shot by name, `"director": "action"`, or as its own source). An unknown source loads with a warning
+  and is skipped at evaluation (the previous shot is held), so a script made with a plug-in still opens without it.
+- The demo binding is `{file, kind ("xgd"|"dem"), buildParity, durationSeconds, durationTicks}`. Every mismatch is a
+  **warning**, not a rejection (§8 said "reported honestly"; refusing a renamed demo helps nobody).
+- Follow shots carry chase parameters (`chaseDistance` 160, `chaseHeight` 24, `chaseSmoothing` 0.3 s) and an
+  optional `fov`; `director` shots carry `director` (default `action`), an optional subject, and free `params`.
+- Ids are the demo's **recorded** ids (player net ids for `.xgd`, entity numbers 1..maxclients for `.dem`); the
+  host maps them (`CinematicEnvironment.MapId`, `DemoPlayback.RemapId` in the native replay).
+- `.xgcs` limits (hostile files): 8 MiB, JSON depth 16, 10 000 shots, 120 000 keys a shot / 250 000 in all, finite
+  bounded numbers, ids < 2^20, fov 0 or 1–179, blend ≤ 60 s. Unknown keys are warnings; a newer `schemaVersion` is
+  an error. Saves are atomic and always `.xgcs`.
+
+**Amendments to §4 (evaluation).**
+- **Spline ends:** the phantom end keys **reflect** the neighbouring key (constant velocity into the first and out
+  of the last key) instead of duplicating the end key. A duplicated end halves the end velocity, bending every
+  recorded fly-through at both ends; a slow start/stop is `ease: in/out` on the end key.
+- **Non-uniform keys:** the spline is time-aware (Hermite with finite-difference tangents over key times), so the
+  path is C1 in time however unevenly keys are spaced.
+- **FOV:** a key with fov 0 keeps the last fov set (the first set one before any), so a path never drops to the
+  viewer's own fov at an unset key; 0 throughout = the viewer's own.
+- **Blend:** the previous shot is evaluated **at t** while the two shots are adjacent (a path flying into a cut keeps
+  flying through the crossfade), and held at its end only across a gap. Smoothstep weight.
+- **Holes:** where a shot has no pose (its subject absent, an unknown source, a director that is not time-pure),
+  the nearest earlier shot is held at its end, else the next one at its start. Before the first shot the first is
+  held; after the last, the last.
+- **Follow:** first person = eye (origin + 35) with the v3 recorded view angles, else body yaw; chase = behind and
+  above along the smoothed view direction (box filter over the recorded tick grid, only when the sampler is
+  time-addressable; pitch clamped ±45), pulled in by the world when there is one.
+
+**Amendments to §5 (camera wiring).** There is no `SpectatorMode.Scripted`: the T77 camera core superseded it. The
+script is the `campath` `ICameraDirector` (`IsTimePure`), registered on the replay's `CameraDirectorHost` and on
+the legacy `LegacyCameraOverride`; `cl_camera_director campath` (or `campath_play`) selects it. In the native
+replay the host clock is the render clock; the director maps it to demo time through
+`DemoPlayback.DemoSecondsAtReplayTime` (a 128-entry history of stamp → demo seconds), so pausing holds the camera
+still, and evaluates over a private `DemoTimeEntitySampler` (opened on first use) so preview and capture agree.
+In `.dem` playback the override already evaluates at demo time over a "now" sampler. The body of a first-person
+subject is hidden while a script shot looks through their eyes.
+
+**Amendments to §6 (capture).** `CinematicCapture.Bind` builds the director over a `DemoTimeEntitySampler` on the
+demo file; the runner captures the script's span when no range or bookmark is given (`video-capture.md` §11.4).
+Seek and quit are the T65 capture's own (it already seeks before the clip and quits after it).
+
+**§7 (editor) — the console half.** C3's operations exist as `campath_*` commands, so an alias, a cfg or a
+`demo_at` macro can drive them: `campath_new/load/save/list/info`, `campath_key add|insert|delete|move|set`
+(at the camera pose or from explicit numbers), `campath_shot add|delete|cut|blend|range|set|select`,
+`campath_play/stop`, `campath_record [hz]` / `stop [posTol] [angTol]` (flight recording at N Hz of demo time,
+decimated by Ramer–Douglas–Peucker on position plus angle error and then refined against the real spline until
+every sample is within tolerance), and `campath_goto <key>|shot <n>`. User docs: `docs/DEMOS.md` → Camera paths.
+A `.dem` recording cannot run them (they are on the stuffed-text refusal list).
+
+**Not in part 1.** The `CinematicEditor` overlay, keyframe markers on the replay bar and the menu dialog (C3–C4,
+part 2). A mod camera API (`IModHost`) is not part of this work. Video capture of `.dem` playback does not exist.

@@ -59,6 +59,14 @@ view with a camera director's: no HUD, no viewmodel, the listener at the camera.
 in legacy playback (`camera_director list`) leaves the recording's own view untouched. `camera_follow [next|prev|<n>]`
 picks who `follow` watches. Spec: `planning/specs/demo-replay-and-spectator.md` §19.
 
+**Camera paths (T75)** work over a `.dem` too: the `campath_*` commands (see
+[Demos & Video Capture → Camera paths](DEMOS.md#camera-paths-t75-scripted-cameras-over-a-demo)) build and preview a
+script against the recording's timeline, and `camera_director campath` (or `campath_play`) plays it. Player ids are
+the recording's entity numbers (1 to maxclients; names come from the scoreboard). Two differences from `.xgd`: a
+DarkPlaces playback only knows "now", so chase smoothing is off and a blend looks back at the present; and video
+capture (`--capture-script`) renders native `.xgd` demos only. A script saved over a `.dem` records `"kind": "dem"`
+and warns when loaded over an `.xgd` (and the other way round). The recording itself cannot run campath commands.
+
 The same time controls and camera directors work on native `.xgd` demos; see [Demos & Video Capture](DEMOS.md).
 
 ## DarkPlaces Software Audio Mixer

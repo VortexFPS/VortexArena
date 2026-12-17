@@ -95,12 +95,13 @@ public static partial class DecorKitGeometry
             (float U,float Z)[] path =
             [
                 (-2.95f,1),(-2.9f,h*.095f),(-2.7f,h*.14f),(-2.2f,h*.18f),
-                (.05f,h*.267f),(.58f,h*.307f),(.8f,h*.35f),(.8f,h*.769f),
-                (.59f,h*.812f),(-.04f,h*.85f),(-2.19f,h*.921f),(-2.75f,h*.96f),(-3,h-1)
+                (-1.45f,h*.209f),(-.7f,h*.238f),(.05f,h*.267f),(.58f,h*.307f),(.8f,h*.35f),(.8f,h*.769f),
+                (.59f,h*.812f),(-.04f,h*.85f),(-.76f,h*.874f),(-1.48f,h*.898f),(-2.19f,h*.921f),
+                (-2.75f,h*.96f),(-3,h-1)
             ];
             // The intake is a curved inner surface. White porcelain returns
             // around the black baffle; the blue seal is recessed in the lip.
-            Sweep(path,[(-3.22f,-.17f,Gasket),(-3.22f,1.16f,Gasket),(3.22f,1.16f,Gasket),(3.22f,-.17f,Gasket)]);
+            Sweep(path,[(-3.22f,-.17f,Gasket),(-3.22f,3.62f,Gasket),(3.22f,3.62f,Gasket),(3.22f,-.17f,Gasket)]);
             Sweep(path,[(-8.55f,-.15f,Pewter),(-8.55f,4.38f,Pewter),(-8.2f,6.93f,Ceramic),
                 (-4.01f,6.93f,Ceramic),(-3.6f,6.28f,Brushed),(-3.56f,4.36f,Gunmetal),
                 (-3.25f,4.36f,IceBlue),(-3.02f,3.54f,Gunmetal),(-3.02f,-.22f,Gasket)]);
@@ -113,7 +114,7 @@ public static partial class DecorKitGeometry
             for (int j=0; j<blades; ++j)
             {
                 float z = h*.354f+span*j/blades;
-                Flute(.8f,2.89f,z,z+span*.51f/blades,4.41f,j==1 || j==blades-2 ? IceBlue : Pewter,Gunmetal);
+                Flute(.8f,2.89f,z,z+span*.51f/blades,5.69f,j==1 || j==blades-2 ? IceBlue : Pewter,Gunmetal);
             }
         }
 

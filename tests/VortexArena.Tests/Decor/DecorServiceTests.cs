@@ -8,6 +8,65 @@ namespace VortexArena.Tests.Decor;
 
 public sealed class DecorServiceTests
 {
+    [Theory]
+    [InlineData("installation")]
+    [InlineData("sun_temple")]
+    public void FuseRiserFitsTheRecessAndClearsItsNativeJoint(string themeId)
+    {
+        string path = Path.Combine(TestPaths.Data, "maps", "fuse.pk3");
+        if (!File.Exists(path)) return;
+        using var archive = System.IO.Compression.ZipFile.OpenRead(path);
+        using var stream = archive.GetEntry("maps/fuse.bsp")!.Open();
+        using var data = new MemoryStream();
+        stream.CopyTo(data);
+        var doc = BspToVmap.Import(BspReader.Read(data.ToArray()), "fuse");
+        var map = MapInterpreter.Interpret(doc);
+        var catalog = DecorThemeCatalog.LoadFromDirectories([Path.Combine(TestPaths.RepoRoot, "data", "decor", "themes")]);
+        var theme = catalog.Packs.Single(t => t.Id == themeId);
+        DecorReviewSettings.Configure(doc,theme);
+        var solved = DecorSolver.Solve(doc,map,theme);
+        Assert.True(solved.Fairness.Passed);
+        DecorMeshData Mesh(string id)
+        {
+            var piece = Assert.Single(solved.Pieces,p => p.AnchorKey.Contains(id));
+            Assert.True(piece.Mesh.ValidateGeometry(out var reason),reason);
+            Assert.InRange(piece.Mesh.TriangleCount,100,3200);
+            return piece.Mesh;
+        }
+        var vessel = Mesh(":fitting:138:sleeve:");
+        Assert.InRange(vessel.BoundsMin.Z,-152,-150);
+        Assert.InRange(vessel.BoundsMin.Y,-31.5f,-30);
+        Assert.InRange(vessel.BoundsMax.Y,38,39.5f);
+        var cabinet = Mesh(":housing:2803:pump:");
+        Assert.InRange(cabinet.BoundsMin.X,-1095.5f,-1094);
+        var baseRing = Mesh(":fitting:2803:plinth:");
+        Assert.InRange(baseRing.BoundsMin.Z,-240,-239);
+        Assert.InRange(baseRing.BoundsMax.Z,-185,-184);
+        var header = Mesh(":housing:2684:header:");
+        Assert.InRange(header.BoundsMin.X,-839.5f,-838.5f);
+        var canopy = Mesh(":housing:2406:canopy:");
+        Assert.InRange(canopy.BoundsMin.Z,248.5f,249.5f);
+        Assert.True(canopy.BoundsMax.X-canopy.BoundsMin.X>550);
+        if (themeId=="installation")
+        {
+            var well = Mesh(":housing:2803:well:");
+            Assert.InRange(well.BoundsMin.Z,-256,-255.9f);
+            Assert.InRange(well.BoundsMax.Z,-254,-253);
+            Assert.Contains(cabinet.Colors,c => c.X>.5f && c.Y<.1f);
+            Assert.Contains(vessel.Colors,c => c.W==0 && c.Z>.8f);
+            // The kit-wide wear pass can dim the white enamel by up to 14%.
+            Assert.Contains(vessel.Colors,c => c.W==.75f && c.X>.67f && c.Y>.69f && c.Z>.71f);
+        }
+        else
+        {
+            Assert.DoesNotContain(solved.Pieces,p => p.AnchorKey.Contains(":well:"));
+            Assert.Contains(cabinet.Colors,c => c.W==.5f && c.Y>.4f);
+            // The original 16-unit ferrule belongs to a different room than
+            // the riser. Its front edge still needs an uninterrupted hoop.
+            Assert.Contains(vessel.Vertices,p => p.X < -1087 && Math.Abs(p.Z+32)<7);
+        }
+    }
+
     [Fact]
     public void FuseFurnaceNeedsARealHousingAndASupportedFloor()
     {

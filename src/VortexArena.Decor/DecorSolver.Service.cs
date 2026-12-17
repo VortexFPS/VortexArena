@@ -76,10 +76,12 @@ public static partial class DecorSolver
         }
 
         var lintels = new HashSet<int>();
+        bool gallery = false;
         foreach (var run in surfaces)
         {
             if (ServiceCurb.TryFit(run, sampler, out var curb))
             {
+                gallery |= curb.Length >= 240;
                 Emit("kerb", run.Id, "runner", run.Center, run.Normal, (mesh,_) =>
                     DecorKitGeometry.AddServiceRail(mesh, curb, style));
                 if (curb.Toe > 0)
@@ -142,6 +144,7 @@ public static partial class DecorSolver
             // mounting wall. Its front comes from the recess, never world X/Y.
             float radius = Vector3.Distance(tube.Start,tube.Ring[0]);
             Vector3 facing = default;
+            float joint = 0;
             if (tube.Axis.Z > .999f && radius >= 23 && tube.Length >= 210)
             {
                 foreach (var wall in surfaces)
@@ -155,6 +158,17 @@ public static partial class DecorSolver
                     if (!sampler.HasBacking(backing+edge,wall.Normal,2) || !sampler.HasBacking(backing-edge,wall.Normal,2) ||
                         Vector3.DistanceSquared(backing,Vector3.Clamp(backing,wall.BoundsMin,wall.BoundsMax))>.01f) continue;
                     facing = wall.Normal;
+                    foreach (var seam in sampler.Map.Surfaces)
+                    {
+                        if (seam.IsPatch || seam.Ignored || seam.Class != SurfaceClass.Wall ||
+                            seam.Height is < 12 or > 17 || Vector3.Dot(seam.Normal,facing)<.999f ||
+                            !seam.DominantMaterial.Contains("base-metal",StringComparison.OrdinalIgnoreCase)) continue;
+                        var delta = seam.Center-tube.Start;
+                        if (delta.Z<14 || delta.Z>tube.Length-14 ||
+                            Vector3.DistanceSquared(delta with { Z=0 },facing*(radius+2))>1) continue;
+                        joint = delta.Z;
+                        break;
+                    }
                     break;
                 }
             }
@@ -163,7 +177,7 @@ public static partial class DecorSolver
                 if (style == "hive")
                     DecorKitGeometry.AddPipeGrowth(mesh,tube.Start,tube.Axis,tube.Ring,tube.Length,ctx.Greenery,seed);
                 else
-                    DecorKitGeometry.AddServiceSleeve(mesh,tube,style,ctx.MapSeed,socket,top,facing);
+                    DecorKitGeometry.AddServiceSleeve(mesh,tube,style,ctx.MapSeed,socket,top,facing,joint);
             });
             if (ServiceLintel.TryFit(tube,surfaces,sampler,out var header) && lintels.Add(header.WallId))
             {
@@ -256,7 +270,26 @@ public static partial class DecorSolver
                 }
             }
         }
-        if (style == "hive" || !surfaces.Any(s => DecorElevation.PipeAxis(s) != 0)) return;
+        if (!surfaces.Any(s => DecorElevation.PipeAxis(s) != 0)) return;
+        if (gallery)
+        {
+            foreach (var roof in surfaces.Where(s => s.Class == SurfaceClass.Ceiling && !s.IsPatch &&
+                s.Normal.Z < -.999f && s.DominantMaterial.Contains("base-metal",StringComparison.OrdinalIgnoreCase) &&
+                s.Area>160000))
+            foreach (var wall in surfaces.Where(s => s.Class == SurfaceClass.Wall && !s.IsPatch &&
+                s.SpanLength>=380 && s.DominantMaterial.Contains("panel-rs",StringComparison.OrdinalIgnoreCase)))
+            {
+                float z = roof.Center.Z;
+                if (z-wall.BoundsMin.Z<128 || wall.BoundsMax.Z-z<40) continue;
+                var (a,b) = DecorWallLayout.Strips(wall,z+1,38).DefaultIfEmpty()
+                    .MaxBy(s => Vector3.DistanceSquared(s.A,s.B));
+                if (Vector3.DistanceSquared(a,b)<380*380 ||
+                    Vector3.DistanceSquared(Vector3.Clamp((a+b)*.5f,roof.BoundsMin,roof.BoundsMax),(a+b)*.5f)>2) continue;
+                Emit("housing",wall.Id,"canopy",(a+b)*.5f,wall.Normal,(mesh,_) =>
+                    DecorKitGeometry.AddServiceCanopy(mesh,a-Vector3.UnitZ,b-Vector3.UnitZ,wall.Normal,sampler,style));
+            }
+        }
+        if (style == "hive") return;
 
         // One service opening per mechanical room, on a real backing plate.
         // A mask removes the selected site rather than moving the damage to

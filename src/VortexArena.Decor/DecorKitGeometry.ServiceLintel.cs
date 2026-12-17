@@ -149,3 +149,74 @@ public static partial class DecorKitGeometry
         }
     }
 }
+
+public static partial class DecorKitGeometry
+{
+    // Turn the front of a broad gallery header onto the soffit. Both leaves
+    // are clipped to their own backing so a projecting vent interrupts only
+    // the face, without losing the continuous underside.
+    internal static bool AddServiceCanopy(DecorMeshData mesh,Vector3 a,Vector3 b,Vector3 n,
+        DecorFieldSampler sampler,string style)
+    {
+        float length = Vector3.Distance(a,b);
+        var along = (b-a)/length;
+        var up = Vector3.UnitZ;
+        int count = (int)MathF.Ceiling(length/10);
+        float step = length/count;
+        var paint = style switch
+        {
+            "installation" => Oxblood,
+            "sun_temple" or "deco_tower" => Patina,
+            "brassworks" => new Vector4(.021f,.067f,.136f,.25f),
+            "hive" => new Vector4(.15f,.055f,.053f,.25f),
+            _ => new Vector4(.095f,.047f,.022f,.25f)
+        };
+        var rim = style is "sun_temple" or "stone_keep" or "infernal" or "deco_tower" ? BronzeEdge : Brushed;
+        bool emitted = false;
+        foreach (bool face in new[] {false,true})
+        {
+            // The front is on the wall, the return on the horizontal stone.
+            var forward = face ? n : -up;
+            var across = face ? up : -n;
+            var origin = a + across*(face ? .5f : 30);
+            bool Supported(float x)
+            {
+                for (int i=0; i<=4; ++i)
+                    if (!sampler.HasBacking(origin+along*x+across*(1+i*9),forward,7.5f)) return false;
+                return true;
+            }
+            int start = 0;
+            for (int i=0; i<=count; ++i)
+            {
+                if (i<count && Supported((i+.5f)*step)) continue;
+                float left = start*step+5, right = i*step-5;
+                start=i+1;
+                if (right-left<144) continue;
+                emitted=true;
+                void Part(float lo,float hi,float y,float height,float back,float depth,Vector4 finish) =>
+                    AddDressedBox(mesh,origin,along,forward,across,lo,hi,back,depth,y,y+height,MachineUv,finish);
+                Part(left,right,0,38,-.16f,3.42f,Gunmetal);
+                Part(left+1,right-1,3,31,3.12f,5.36f,paint);
+                Part(left,right,.32f,2.49f,3.04f,5.98f,rim);
+                Part(left+1,right-1,33,4,3.15f,5.99f,Pewter);
+                int bays = Math.Clamp((int)MathF.Round((right-left)/180),1,6);
+                float pitch = (right-left)/bays;
+                for (int j=0; j<bays; ++j)
+                {
+                    float x = left+j*pitch;
+                    if (!face)
+                    {
+                        Part(x+9,x+pitch-9,11,14,5,5.82f,Gasket);
+                        Part(x+20,x+pitch-20,16,3,5.65f,6.33f,style=="installation" ? IceBlue : rim);
+                    }
+                    if (j==0) continue;
+                    Part(x-6,x+6,.36f,37,4.8f,6.94f,paint);
+                    foreach(float y in new[]{7,30})
+                        AddPrism(mesh,origin+along*x+across*y+forward*6.81f,along,across,forward,1.89f,1.6f,.61f,
+                            6,MachineUv,rim,capBottom:false);
+                }
+            }
+        }
+        return emitted;
+    }
+}

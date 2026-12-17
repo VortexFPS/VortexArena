@@ -30,10 +30,12 @@ public static partial class DecorKitGeometry
         float margin, float depth, float length, ref DecorRng rng)
     {
         float phase = rng.Range(0, MathF.Tau);
-        float angle = rng.Range(7, 12);
-        float girth = MathF.Min(10.6f, MathF.Min(margin * .41f, length * .095f));
-        float span = MathF.Min(MathF.Min(length * .22f, 44), margin - girth * 1.42f);
-        int steps = Math.Clamp((int)(length / 11), 9, 22);
+        float angle = rng.Range(6, 9.6f);
+        float girth = MathF.Min(rng.Range(7.4f, 10.8f), MathF.Min(margin * .41f, length * .095f));
+        length *= rng.Range(.68f, 1f);
+        float span = MathF.Min(MathF.Min(length * .16f, 39), margin - girth * 1.42f);
+        int steps = Math.Clamp((int)(length / 10), 14, 22);
+        Span<Vector3> forks = stackalloc Vector3[3];
         for (int arm = 0; arm < 3; arm++)
         {
             int sides = arm == 0 ? 8 : 5;
@@ -49,12 +51,18 @@ public static partial class DecorKitGeometry
                 float taper = MathF.Pow(1 - progress, .74f);
                 float orbit = arm == 0 ? 0 : girth * MathF.Min(1, t * 6) * (1 - t * .57f);
                 float twist = t * (arm == 1 ? 15 : 19) + phase + arm * 2.6f;
-                float sway = (.69f * MathF.Sin(wave) + .27f * MathF.Cos(wave * 1.88f)) * MathF.Sqrt(t);
+                float sway = (.74f * MathF.Sin(wave) + .19f * MathF.Cos(wave * 1.65f)) * MathF.Sqrt(t);
                 float x = span * sway + orbit * MathF.Sin(twist);
                 float y = 12.8f + MathF.Sin(wave * 1.61f) * 1.5f + orbit * MathF.Cos(twist);
                 float radius = thickness * (.024f + .93f * taper) * (.95f + .05f * MathF.Cos(wave * 2));
                 y = Math.Clamp(y, radius + .2f, 26 - radius);
                 var centre = root + r * x + f * (y - depth) - u * (length * t);
+                if (arm == 0)
+                {
+                    if (j == steps / 4) forks[0] = centre;
+                    if (j == steps / 2) forks[1] = centre;
+                    if (j == steps * 2 / 3) forks[2] = centre;
+                }
                 int cap = j == 0 ? GrowthPoint(mesh, root, u, umber, BarkUvOffset + .5f, 0) : -1;
                 for (int k = 0; k <= sides; k++)
                 {
@@ -70,6 +78,18 @@ public static partial class DecorKitGeometry
                         GrowthQuad(mesh, index - sides - 2, index - sides - 1, index, index - 1);
                 }
             }
+        }
+        // A few small epiphytes interrupt the bare wood. Anchor them to
+        // actual rings of the trunk so they follow the same changing curve.
+        for (int j = 0; j < forks.Length; j++)
+        {
+            if (j > 0 && rng.NextFloat() > .68f) continue;
+            var p = forks[j];
+            float space = margin - MathF.Abs(Vector3.Dot(p - root, r));
+            float scale = Math.Min(1, Math.Min(space / 19, length / 66));
+            var green = new Vector4(.035f, .27f, .057f, 1);
+            AddShootTip(mesh, p, r, f, u, green, scale, .39f, false, ref rng);
+            AddShootTip(mesh, p, -r, f, u, green, scale, .33f, false, ref rng);
         }
     }
 

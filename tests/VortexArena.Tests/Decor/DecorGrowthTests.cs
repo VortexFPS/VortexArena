@@ -82,7 +82,7 @@ public sealed class DecorGrowthTests
             if (wood.Count == 0) continue;
             braided++;
             Assert.InRange(wood.Max(i => mesh.Vertices[i].Z), -7, 0);
-            Assert.InRange(wood.Min(i => mesh.Vertices[i].Z), -248, -198);
+            Assert.InRange(wood.Min(i => mesh.Vertices[i].Z), -248, -150);
             Assert.All(wood, i =>
             {
                 Assert.InRange(mesh.Vertices[i].Y, 0, 26);

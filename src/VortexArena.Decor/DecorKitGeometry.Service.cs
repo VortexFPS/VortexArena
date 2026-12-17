@@ -22,7 +22,7 @@ public static partial class DecorKitGeometry
     };
 
     internal static void AddServiceSleeve(DecorMeshData mesh, PipeMount tube, string style, int seed,
-        bool socket, bool top, Vector3 facing = default)
+        bool socket, bool top, Vector3 facing = default,float joint = 0)
     {
         bool archive = style is "sun_temple" or "deco_tower";
         bool foundry = style is "stone_keep" or "infernal";
@@ -119,6 +119,11 @@ public static partial class DecorKitGeometry
         }
         var collars = tube.Collars(seed).ToArray();
         if (collars.Length == 0) collars = [tube.Length*.5f];
+        // A short, faceted brush ferrule may interrupt an otherwise continuous
+        // patch. Dress that existing joint, even when assigned to another room.
+        if (joint>0 && (archive || style=="brassworks") && collars.All(z => Math.Abs(z-joint)>21))
+            Skirt(joint,[(-10,-.2f,iron),(-9,4.57f,steel),(-6.5f,4.91f,steel),(-5.6f,4.28f,iron),
+                (5.6f,4.28f,iron),(6.5f,4.91f,steel),(9,4.57f,coat),(10,-.2f,steel)]);
         if (facing != default && archive)
         {
             foreach (float z in collars)

@@ -285,6 +285,23 @@ public sealed class DpSoundSystem
         }
     }
 
+    /// <summary>
+    /// [T76] Stop every DYNAMIC channel that is not a local sound: the world sounds of the instant a replay just
+    /// jumped away from (spec §7 ClearTransients). Unlike <see cref="StopAllSounds"/> it keeps the static channels
+    /// (the map's ambient speakers, which belong to every instant) and local sounds (menu clicks, announcer voices
+    /// the HUD owns). Entity loops stop too; a replay restarts them from the recorded keepalive re-emits.
+    /// </summary>
+    public void StopGameSounds()
+    {
+        lock (_lock)
+            for (int i = 0; i < MaxDynamicChannels; i++)
+            {
+                Channel ch = _channels[i];
+                if (ch.Sfx is not null && (ch.Flags & ChannelFlagLocalSound) == 0)
+                    ch.Clear();
+            }
+    }
+
     /// <summary>S_PauseGameSounds: every channel that is not a local sound.</summary>
     public void PauseGameSounds(bool paused)
     {

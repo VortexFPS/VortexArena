@@ -237,6 +237,29 @@ public class DpSoundSystemTests
     // ---- channels ----------------------------------------------------------------------------------------
 
     [Fact]
+    public void StopGameSoundsClearsWorldChannelsButKeepsStaticAndLocal()
+    {
+        // [T76] the replay ClearTransients seam on the mixer: a seek silences the old instant's world sounds and
+        // entity loops, while map speakers (static) and HUD/announcer sounds (local) carry on.
+        DpSoundSystem sound = Make();
+        DpSfx a = Tone("a", 48000), loop = Tone("loop", 4800, loopStart: 0);
+        int oneShot = sound.StartSound(7, 0, a, default, 1, 1);
+        int entityLoop = sound.StartSound(8, 1, loop, default, 1, 1, 0, DpSoundSystem.ChannelFlagForceLoop);
+        int local = sound.LocalSound(a, 0, 1f, viewEntity: 1);
+        int ambient = sound.StaticSound(loop, new Vector3(0, 600, 0), 1f, 64f);
+
+        sound.StopGameSounds();
+
+        Assert.False(sound.IsChannelActive(oneShot));
+        Assert.False(sound.IsChannelActive(entityLoop));
+        Assert.True(sound.IsChannelActive(local));
+        Assert.True(sound.IsChannelActive(ambient));
+        Assert.Equal(1, sound.StaticChannels);
+        // the freed channels are reusable at once
+        Assert.True(sound.StartSound(7, 1, a, default, 1, 1) >= 0);
+    }
+
+    [Fact]
     public void ASingleChannelReplacesAndAnAutoChannelStacks()
     {
         DpSoundSystem sound = Make();

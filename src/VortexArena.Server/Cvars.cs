@@ -616,6 +616,9 @@ public static class Cvars
         new("sv_autodemo_perclient", "0", Save, "record a per-client demo (0=off,1=players,2=all)"),
         new("sv_autodemo_perclient_discardable", "0", Save, "per-client demos may be auto-deleted"),
         new("demo_keyframe_interval", "144", Save, "demo keyframe cadence in ticks (~2s @ 72Hz) — file size vs seek latency"),
+        // [T76] spec §7: after a demo seek/rewind the viewer silently re-applies the notifications of this many
+        // seconds before the new playhead, so the kill feed and centerprints match first playback.
+        new("demo_seek_rebuild_window", "5", Save, "seconds of recorded kill feed/centerprints a demo seek rebuilds (0 = none)"),
 
         // ---- world-item pickups (T35: common/items/* + server/items/items.qc; values from balance-xonotic.cfg
         //      + _all.cfg). Gametype item filters and the weapon-arena gate handle the default -1.

@@ -4,7 +4,9 @@ using System.Collections.Generic;
 using System.IO;
 using System.Numerics;
 using System.Runtime.InteropServices;
+using System.Threading;
 using VortexArena.Common.Gameplay;
+using VortexArena.Net.Replay;
 
 namespace VortexArena.Net.Demo;
 
@@ -70,11 +72,16 @@ public readonly struct DemoEventPacket
 ///   <item>All public members are serialized by one lock. NetGame keeps replay hosts single-threaded (see
 ///   <c>NetGame.StartListenServer</c>), so the lock is uncontended; it is there so a future threaded or relay
 ///   host cannot tear the entity set mid-copy ("Collection was modified").</item>
+///   <item>It is an <see cref="IReplayTimeline"/>: every jump (seek, backward step, start and end of a smooth
+///   rewind) is a numbered <see cref="ReplayDiscontinuity"/>, raised as an event for host-side consumers and
+///   queued into the event stream as a <see cref="ReplayDiscontinuityWire"/> marker for viewers, carrying the
+///   notification packets of the rebuild window (<see cref="RebuildWindowSeconds"/>) so a viewer's kill feed and
+///   centerprints come back as they were on first playback (spec §7).</item>
 /// </list>
 ///
 /// Pure C# — no Godot types; the Godot host opens the stream and drives <see cref="Advance"/> per frame.
 /// </summary>
-public sealed class DemoPlayback : IReplayEntitySource, IDisposable
+public sealed class DemoPlayback : IReplayEntitySource, IReplayTimeline, IDisposable
 {
     /// <summary>The supported speed magnitude range (0.25×/0.5×/1×/2×/4× per T63; the clamp admits anything
     /// between). Negative = smooth rewind (§3): the playhead decreases and each frame's state is re-derived
@@ -118,6 +125,13 @@ public sealed class DemoPlayback : IReplayEntitySource, IDisposable
     private double _playhead;             // seconds since the demo's first frame
     private float _speed = 1f;
     private volatile bool _paused;
+
+    // Discontinuities ([T76] spec §7): numbered, raised after the lock is released, and mirrored into the event
+    // stream as markers. _rewinding spans RewindStart → RewindSettle.
+    private int _generation;
+    private bool _rewinding;
+    private readonly List<ReplayDiscontinuity> _toRaise = new();
+    private readonly List<ReplayRebuildRecord> _rebuildScratch = new();
 
     // Recording clock → replay clock rebase (see RebaseTimes).
     private double _timeOffset;
@@ -172,15 +186,59 @@ public sealed class DemoPlayback : IReplayEntitySource, IDisposable
     /// reproduces the recorded ticks exactly, stair-stepping in slow motion.</summary>
     public bool Interpolate { get; set; } = true;
 
-    /// <summary>Playhead frozen (recorded entities hold still; the live snapshot stream keeps flowing).</summary>
+    /// <summary>[T76] How far back a discontinuity's rebuild reaches (the host sets it from
+    /// <c>demo_seek_rebuild_window</c>): notification packets recorded in (target − window, target] ride the marker
+    /// so the viewer can re-apply them silently. 0 disables the rebuild (the marker still clears transients).</summary>
+    public double RebuildWindowSeconds
+    {
+        get => _rebuildWindow;
+        set => _rebuildWindow = double.IsFinite(value) ? Math.Clamp(value, 0.0, 120.0) : _rebuildWindow;
+    }
+    private double _rebuildWindow = 5.0;
+
+    /// <summary>[T76] Queue a <see cref="ReplayDiscontinuityWire"/> marker into <see cref="DrainEvents"/> on every
+    /// discontinuity (default on: that is how a viewer learns to clear and rebuild). Off for hosts with no viewers.</summary>
+    public bool DiscontinuityMarkers { get; set; } = true;
+
+    /// <inheritdoc />
+    public event Action<ReplayDiscontinuity>? Discontinuity;
+
+    /// <inheritdoc />
+    public int DiscontinuityGeneration => Volatile.Read(ref _generation);
+
+    /// <inheritdoc />
+    public double Time => _playhead;
+
+    /// <inheritdoc />
+    public double Duration => DurationSeconds;
+
+    /// <inheritdoc />
+    public double TickSeconds => _tickPeriod;
+
+    /// <inheritdoc />
+    float IReplayTimeline.Speed => _speed;
+
+    /// <summary>Playhead frozen (recorded entities hold still; the live snapshot stream keeps flowing). Pausing
+    /// during a smooth rewind settles it ([T76]: a <see cref="ReplayDiscontinuityKind.RewindSettle"/>).</summary>
     public bool Paused
     {
         get => _paused;
-        set => _paused = value;
+        set
+        {
+            lock (_sync)
+            {
+                _paused = value;
+                if (value)
+                    SettleRewind();
+            }
+            RaisePending();
+        }
     }
 
     /// <summary>Playhead rate multiplier: magnitude clamped to [<see cref="MinSpeed"/>, <see cref="MaxSpeed"/>];
-    /// negative = smooth rewind. Use <see cref="Paused"/> to stop, not 0. NaN is ignored.</summary>
+    /// negative = smooth rewind. Use <see cref="Paused"/> to stop, not 0. NaN is ignored. Going from negative to
+    /// positive settles a rewind in progress ([T76]). Does not touch <see cref="Paused"/>; <see cref="SetSpeed"/>
+    /// is the "play at this rate" verb.</summary>
     public float Speed
     {
         get => _speed;
@@ -189,8 +247,35 @@ public sealed class DemoPlayback : IReplayEntitySource, IDisposable
             if (float.IsNaN(value))
                 return; // a typo'd `demo_speed nan` must not poison the playhead (Math.Sign throws on NaN)
             lock (_sync)
+            {
                 _speed = value < 0f ? -Math.Clamp(-value, MinSpeed, MaxSpeed) : Math.Clamp(value, MinSpeed, MaxSpeed);
+                if (_speed > 0f)
+                    SettleRewind();
+            }
+            RaisePending();
         }
+    }
+
+    /// <summary>[T76] <see cref="IReplayTimeline.SetSpeed"/>: 0 pauses (keeping the rate), any other finite value sets
+    /// the rate AND unpauses — <c>demo_speed 1</c> means "play at 1×" whether or not playback was paused, which is
+    /// what a key bound to <c>demo_speed -1</c> (rewind) needs to do from a paused frame.</summary>
+    public void SetSpeed(float speed)
+    {
+        if (float.IsNaN(speed))
+            return;
+        if (speed == 0f)
+        {
+            Paused = true;
+            return;
+        }
+        lock (_sync)
+        {
+            _speed = speed < 0f ? -Math.Clamp(-speed, MinSpeed, MaxSpeed) : Math.Clamp(speed, MinSpeed, MaxSpeed);
+            if (_speed > 0f)
+                SettleRewind();
+            _paused = false;
+        }
+        RaisePending();
     }
 
     /// <summary>The playhead reached the end of the recording (it holds on the final state; seek back to resume).</summary>
@@ -241,32 +326,71 @@ public sealed class DemoPlayback : IReplayEntitySource, IDisposable
     public void Advance(double realDelta)
     {
         lock (_sync)
-        {
-            if (_paused || !double.IsFinite(realDelta) || realDelta <= 0.0)
-                return;
+            AdvanceLocked(realDelta);
+        RaisePending();
+    }
 
-            // Smooth rewind (§3): a decreasing playhead can't be reached by the forward-only cursor, so each step
-            // re-derives the state seek-style (keyframe at-or-before the target, deltas re-applied forward) — but
-            // WITHOUT the blanket Teleported stamp: successive rewound frames are small per-tick deltas the client
-            // should interpolate backward through. What the step crossed IS folded (a respawn in the crossed span
-            // still snaps). Crossed events are skipped (they belong to forward time).
-            if (_speed < 0f)
+    private void AdvanceLocked(double realDelta)
+    {
+        if (_paused || !double.IsFinite(realDelta) || realDelta <= 0.0)
+            return;
+
+        // Smooth rewind (§3): a decreasing playhead can't be reached by the forward-only cursor, so each step
+        // re-derives the state seek-style (keyframe at-or-before the target, deltas re-applied forward) — but
+        // WITHOUT the blanket Teleported stamp: successive rewound frames are small per-tick deltas the client
+        // should interpolate backward through. What the step crossed IS folded (a respawn in the crossed span
+        // still snaps). Crossed events are skipped (they belong to forward time).
+        if (_speed < 0f)
+        {
+            if (_playhead <= 0.0)
             {
-                if (_playhead <= 0.0)
-                    return;
-                double from = _origin + _playhead;
-                if (RebuildAt(Math.Max(0.0, _playhead + realDelta * _speed), teleport: false))
-                    FoldCrossedSpan(from);
+                HoldAtStart();
                 return;
             }
-
-            if (EndReached)
-                return;
-            _playhead = Math.Min(_playhead + realDelta * _speed, DurationSeconds);
-            ApplyForwardTo(_origin + _playhead, emitEvents: true, track: _fold);
-            if (_playhead >= DurationSeconds)
-                EndReached = true;
+            double from = _origin + _playhead;
+            double fromSeconds = _playhead;
+            if (RebuildAt(Math.Max(0.0, _playhead + realDelta * _speed), teleport: false))
+            {
+                FoldCrossedSpan(from);
+                if (!_rewinding)
+                {
+                    // [T76] Clear "future" transients once, when the reverse motion begins (queued AFTER the
+                    // rebuild so its event-queue reset cannot drop it).
+                    _rewinding = true;
+                    Emit(ReplayDiscontinuityKind.RewindStart, fromSeconds);
+                }
+                if (_playhead <= 0.0)
+                    HoldAtStart();
+            }
+            return;
         }
+
+        if (EndReached)
+            return;
+        _playhead = Math.Min(_playhead + realDelta * _speed, DurationSeconds);
+        ApplyForwardTo(_origin + _playhead, emitEvents: true, track: _fold);
+        if (_playhead >= DurationSeconds)
+            EndReached = true;
+    }
+
+    /// <summary>[T76] Rewind reached the start: hold there PAUSED with the rate flipped to forward, and settle. The
+    /// old behaviour left the speed negative, so the bar kept showing "◀1×" over a frozen frame and it took two
+    /// presses of pause (pause, then resume-forward) to play again; now one resume plays forward.</summary>
+    private void HoldAtStart()
+    {
+        _paused = true;
+        if (_speed < 0f)
+            _speed = -_speed;
+        SettleRewind();
+    }
+
+    /// <summary>End a smooth rewind in progress: the playhead has come to rest, so rebuild presentation for it.</summary>
+    private void SettleRewind()
+    {
+        if (!_rewinding)
+            return;
+        _rewinding = false;
+        Emit(ReplayDiscontinuityKind.RewindSettle, _playhead);
     }
 
     /// <summary>
@@ -280,8 +404,59 @@ public sealed class DemoPlayback : IReplayEntitySource, IDisposable
     {
         if (!double.IsFinite(seconds))
             return false; // `demo_seek nan` used to freeze the playhead at NaN for good
+        bool ok;
         lock (_sync)
-            return RebuildAt(seconds, teleport: true);
+        {
+            double from = _playhead;
+            ok = RebuildAt(seconds, teleport: true);
+            if (ok)
+            {
+                _rewinding = false; // a seek supersedes a rewind in progress (its own marker rebuilds)
+                Emit(ReplayDiscontinuityKind.Seek, from);
+            }
+        }
+        RaisePending();
+        return ok;
+    }
+
+    /// <summary>
+    /// [T76] <see cref="IReplayTimeline.Step"/>: pause, then move <paramref name="ticks"/> recorded ticks from the
+    /// nearest tick boundary, so repeated steps land exactly on recorded frames whatever sub-tick phase playback
+    /// stopped at. A forward step plays through like forward play (crossed events fire, discontinuities fold);
+    /// a backward step is a rebuild like a seek (everything snaps, the camera cuts, presentation is rebuilt).
+    /// </summary>
+    public bool Step(int ticks)
+    {
+        bool moved = false;
+        lock (_sync)
+        {
+            _paused = true;
+            SettleRewind();
+            if (ticks != 0)
+            {
+                double baseTick = Math.Round(_playhead / _tickPeriod);
+                double target = Math.Clamp((baseTick + ticks) * _tickPeriod, 0.0, DurationSeconds);
+                double from = _playhead;
+                if (ticks > 0)
+                {
+                    if (target > _playhead)
+                    {
+                        _playhead = target;
+                        ApplyForwardTo(_origin + _playhead, emitEvents: true, track: _fold);
+                        EndReached = _playhead >= DurationSeconds;
+                        moved = true;
+                    }
+                }
+                else if (target < _playhead && RebuildAt(target, teleport: true))
+                {
+                    FoldCrossedSpan(_origin + from);
+                    Emit(ReplayDiscontinuityKind.Step, from);
+                    moved = true;
+                }
+            }
+        }
+        RaisePending();
+        return moved;
     }
 
     /// <summary>Reposition the playhead to an arbitrary time by rebuilding the state from the keyframe
@@ -300,7 +475,9 @@ public sealed class DemoPlayback : IReplayEntitySource, IDisposable
         _cursor = key.Offset;
         _current.Clear();
         _primed = false;
-        _pendingEvents.Clear();
+        // Recorded events queued before the jump belong to skipped time; discontinuity markers are kept — a viewer
+        // that has not drained the RewindStart marker yet must still get it on the next rewind step.
+        _pendingEvents.RemoveAll(static e => !IsMarker(e));
         ApplyForwardTo(target, emitEvents: false, track: null);
         _teleportNextCopy |= teleport;
         _rebuiltSinceCopy = true;
@@ -391,6 +568,82 @@ public sealed class DemoPlayback : IReplayEntitySource, IDisposable
                 c = next;
             }
         }
+    }
+
+    private static bool IsMarker(in DemoEventPacket e)
+        => e.Data.Length > 0 && e.Data[0] == ReplayDiscontinuityWire.ControlReplayDiscontinuity;
+
+    /// <summary>Number a discontinuity, queue its marker (with the rebuild window when the kind rebuilds), and
+    /// schedule the <see cref="Discontinuity"/> event for after the lock. Call with the lock held, AFTER the rebuild
+    /// that moved the playhead.</summary>
+    private void Emit(ReplayDiscontinuityKind kind, double fromSeconds)
+    {
+        int generation = Interlocked.Increment(ref _generation);
+        var d = new ReplayDiscontinuity(kind, generation, fromSeconds, _playhead);
+        if (DiscontinuityMarkers)
+        {
+            _rebuildScratch.Clear();
+            if (ReplayDiscontinuityPolicy.RebuildsPresentation(kind))
+                CollectRebuildWindow(_origin + _playhead, _rebuildScratch);
+            _pendingEvents.Add(new DemoEventPacket(ReplayDiscontinuityWire.Encode(d, _rebuildScratch), reliable: true));
+            _rebuildScratch.Clear();
+        }
+        _toRaise.Add(d);
+    }
+
+    /// <summary>
+    /// The notification packets (ReliableBundle: kill feed, centerprints, announcements) recorded in
+    /// (target − <see cref="RebuildWindowSeconds"/>, target], oldest first, each with its age at the target — exactly
+    /// the notifications linear playback would have delivered over that span. Effect and sound bundles are left out:
+    /// they are the transients a seek clears, and re-firing them is what §7 forbids. Reads the file directly from the
+    /// keyframe before the window; the live cursor and entity state are untouched.
+    /// </summary>
+    private void CollectRebuildWindow(double targetTime, List<ReplayRebuildRecord> into)
+    {
+        if (_rebuildWindow <= 0.0)
+            return;
+        // Never reach back to the priming frame: playback applies the first frame with events suppressed (it is
+        // the state the replay boots into, before any viewer is connected), so linear play never delivers events
+        // stamped on it and a rebuild must not invent them.
+        double windowStart = Math.Max(targetTime - _rebuildWindow, _origin);
+        long c = _reader.TryFindKeyframeAtOrBefore((float)windowStart, out DemoFormat.KeyframeIndexEntry key)
+            ? key.Offset
+            : _reader.FirstFrameOffset;
+        while (_reader.TryPeekFrameHead(c, out DemoFrameType type, out _, out float t, out long next))
+        {
+            if (t > targetTime + _epsilon)
+                break;
+            if (type != DemoFrameType.Event || t <= windowStart)
+            {
+                c = next;
+                continue;
+            }
+            if (!_reader.ReadFrameAt(ref c, out DemoFrame frame))
+                break;
+            (byte[] packet, _) = DemoFormat.DecodeEventFrame(frame.Payload);
+            if (DemoEventIndex.Classify(packet) != DemoEventKind.ReliableBundle)
+                continue;
+            DemoEventIndex.RemapEntityIds(packet, RemapEventEntityId); // none today; keeps future types honest
+            into.Add(new ReplayRebuildRecord((float)Math.Max(0.0, targetTime - t), packet));
+        }
+    }
+
+    /// <summary>Raise the discontinuities queued under the lock, outside it (a handler may call back in).</summary>
+    private void RaisePending()
+    {
+        ReplayDiscontinuity[] batch;
+        lock (_sync)
+        {
+            if (_toRaise.Count == 0)
+                return;
+            batch = _toRaise.ToArray();
+            _toRaise.Clear();
+        }
+        Action<ReplayDiscontinuity>? handler = Discontinuity;
+        if (handler is null)
+            return;
+        foreach (ReplayDiscontinuity d in batch)
+            handler(d);
     }
 
     private void QueueEvent(byte[] payload)

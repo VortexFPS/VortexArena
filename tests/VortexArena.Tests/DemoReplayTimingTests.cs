@@ -144,7 +144,8 @@ public class DemoReplayTimingTests
             if (t == 100) rec.RecordEventPacket(evt, reliable: false);
             return new Dictionary<int, NetEntityState> { [1] = Player(1, new Vector3(t * 4f, 0, 16)) };
         });
-        using var pb = new DemoPlayback(ms, leaveOpen: true);
+        // recorded events only (the RewindStart marker is ReplayTimelineTests' business)
+        using var pb = new DemoPlayback(ms, leaveOpen: true) { DiscontinuityMarkers = false };
         pb.Advance(2.0);             // tick 144, crossing the event at tick 100
         pb.DrainEvents(new List<DemoEventPacket>());
         Sample(pb);                  // the forward copy
@@ -203,7 +204,7 @@ public class DemoReplayTimingTests
             if (t == 80) rec.RecordEventPacket(sound, reliable: false);
             return new Dictionary<int, NetEntityState> { [1] = Player(1, new Vector3(t * 4f, 0, 16)) };
         }, keyframeInterval: 1f);
-        using var pb = new DemoPlayback(ms, leaveOpen: true);
+        using var pb = new DemoPlayback(ms, leaveOpen: true) { DiscontinuityMarkers = false }; // recorded events only
 
         pb.Advance(3.0);
         var drained = new List<DemoEventPacket>();

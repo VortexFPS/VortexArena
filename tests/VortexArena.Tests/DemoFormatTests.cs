@@ -192,7 +192,9 @@ public class DemoFormatTests
         rec.Stop();
 
         ms.Position = 0;
-        using var pb = new DemoPlayback(ms, leaveOpen: true);
+        // Recorded-event windowing only; the [T76] discontinuity markers a seek also queues are covered in
+        // ReplayTimelineTests.
+        using var pb = new DemoPlayback(ms, leaveOpen: true) { DiscontinuityMarkers = false };
 
         // crossing the first event's timestamp emits exactly it, on the channel it was recorded from
         pb.Advance(0.75f);

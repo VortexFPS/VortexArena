@@ -92,6 +92,8 @@ namespace VortexArena.Net.Relay
             get => _rebuildWindow;
             set
             {
+                if (_rebuildWindow == value)
+                    return;
                 _rebuildWindow = value;
                 if (Live is { } live)
                     live.RebuildWindowSeconds = value;
@@ -107,6 +109,8 @@ namespace VortexArena.Net.Relay
             get => _chatRebuild;
             set
             {
+                if (_chatRebuild == value)
+                    return; // set every host frame from con_chattime; only a change touches the playbacks
                 _chatRebuild = value;
                 if (Live is { } live)
                     live.ChatRebuildSeconds = value;
@@ -139,6 +143,8 @@ namespace VortexArena.Net.Relay
         /// </summary>
         public void Tick(double realDelta)
         {
+            if (!double.IsNaN(_clock.Playhead))
+                _clock.SkipGap(_buffer.NextFrameTimeAfter(_clock.Playhead), _buffer.NewestServerTime); // a resumed blip
             double horizon = _clock.Advance(realDelta, _buffer.OriginServerTime, _buffer.NewestServerTime);
             if (double.IsNaN(horizon))
                 return;

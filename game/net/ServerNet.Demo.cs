@@ -224,6 +224,8 @@ public sealed partial class ServerNet
     /// </summary>
     private bool TrySendReplayRadarLinks()
     {
+        if (TrySendRoutedRadarLinks(out bool handled)) // [T80] a relay: each viewer's graph from their own instant
+            return handled;
         if (ReplaySource is not IReplayStateSource rs || !rs.TryGetState(DemoStateChannel.RadarLinks, out byte[] body, out int version))
             return false;
         bool empty = DemoStateIndex.RadarLinksEmpty(body);

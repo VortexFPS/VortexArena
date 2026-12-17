@@ -240,6 +240,42 @@ public sealed partial class ServerNet
         return true;
     }
 
+    // Per viewer: the source and version of the radar graph it was last sent (a DVR viewer's playback numbers its
+    // versions on its own, so a change of source alone is a reason to send).
+    private readonly Dictionary<int, (object Source, int Version)> _relayPeerRadar = new();
+
+    /// <summary>
+    /// [T80 F2] The routed form of <see cref="TrySendReplayRadarLinks"/>: an Onslaught radar graph per viewer, from the
+    /// source that viewer watches, so a rewound viewer does not see the LIVE control-point links over a past picture.
+    /// Same cadence as the shared path (every broadcast while non-empty, the empty graph once, reliably). Returns false
+    /// when there is no router; <paramref name="handled"/> is then unused, else true when any source had a graph.
+    /// </summary>
+    private bool TrySendRoutedRadarLinks(out bool handled)
+    {
+        handled = false;
+        if (ReplayRouter is not { } router || ReplaySource is not IReplayStateSource shared)
+            return false;
+        foreach (PeerState st in _peers.Values)
+        {
+            if (!st.Accepted || st.Player is null)
+                continue;
+            IReplayStateSource src = router.PrivateSourceFor(st.PeerId) as IReplayStateSource ?? shared;
+            if (!src.TryGetState(DemoStateChannel.RadarLinks, out byte[] body, out int version))
+                continue;
+            handled = true;
+            bool empty = DemoStateIndex.RadarLinksEmpty(body);
+            bool same = _relayPeerRadar.TryGetValue(st.PeerId, out var last) && ReferenceEquals(last.Source, src)
+                && last.Version == version;
+            if (empty && same)
+                continue;
+            _relayPeerRadar[st.PeerId] = (src, version);
+            SendPacket(st.PeerId, DemoStateIndex.EncodeRadarLinks(body, ++_radarLinkSequence), reliable: empty);
+        }
+        if (!handled)
+            handled = shared.TryGetState(DemoStateChannel.RadarLinks, out _, out _);
+        return true;
+    }
+
     /// <summary>A viewer left: its DVR playback (if any) is released.</summary>
     private void RelayPeerLeft(int peerId)
     {
@@ -248,5 +284,6 @@ public sealed partial class ServerNet
         ReplayRouter.PeerLeft(peerId);
         _relayPeerSource.Remove(peerId);
         _relayPeerClock.Remove(peerId);
+        _relayPeerRadar.Remove(peerId);
     }
 }

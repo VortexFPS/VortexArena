@@ -38,6 +38,13 @@ public sealed class RelayUplinkSink : IDemoSink, IDemoFrameOutput
     private readonly Dictionary<DemoStateChannel, byte[]> _latestStates = new();
     private bool _resendStates;
 
+    // Set when the sink is turned on or drops its backlog, cleared by the next RecordTick (which writes the forced
+    // keyframe). In between, the encoder's LastTick/LastServerTime still name the tick before the gap, so an event,
+    // state block, view angle or marker encoded then would be stamped with a stale time that the relay accepts (it is
+    // not older than the relay's newest frame) and plays out of place. Such taps are held back instead: state blocks
+    // ride the keyframe's re-emit (_latestStates), events and angles of that partial tick are part of the gap.
+    private bool _awaitingKeyframe = true;
+
     public RelayUplinkSink(float tickRate, float keyframeIntervalSeconds)
     {
         _encoder = new DemoFrameEncoder(this, tickRate, keyframeIntervalSeconds);
@@ -73,6 +80,7 @@ public sealed class RelayUplinkSink : IDemoSink, IDemoFrameOutput
                     _stagedBytes = 0;
                     _encoder.ForceKeyframe();
                     _resendStates = true;
+                    _awaitingKeyframe = true;
                 }
                 _enabled = value;
             }
@@ -109,6 +117,7 @@ public sealed class RelayUplinkSink : IDemoSink, IDemoFrameOutput
             _stagedBytes += m.Length;
         _encoder.ForceKeyframe();
         _resendStates = true;
+        _awaitingKeyframe = true;
         Drops++;
     }
 
@@ -134,7 +143,9 @@ public sealed class RelayUplinkSink : IDemoSink, IDemoFrameOutput
             if (!_enabled)
                 return;
             _encoder.RecordTick(serverTime, entities);
-            if (_resendStates)
+            // Still pending when staging this very keyframe overflowed and dropped it (DropLocked forced another).
+            _awaitingKeyframe = _encoder.KeyframePending;
+            if (_resendStates && !_awaitingKeyframe)
             {
                 // Right behind the (forced) keyframe: every sticky block the feed has not carried yet.
                 _resendStates = false;
@@ -147,14 +158,14 @@ public sealed class RelayUplinkSink : IDemoSink, IDemoFrameOutput
     public void RecordEventPacket(ReadOnlySpan<byte> packet, bool reliable)
     {
         lock (_sync)
-            if (_enabled)
+            if (_enabled && !_awaitingKeyframe)
                 _encoder.RecordEventPacket(packet, reliable);
     }
 
     public void RecordViewAngles(IReadOnlyList<DemoViewAngle> angles)
     {
         lock (_sync)
-            if (_enabled)
+            if (_enabled && !_awaitingKeyframe)
                 _encoder.RecordViewAngles(angles);
     }
 
@@ -164,7 +175,7 @@ public sealed class RelayUplinkSink : IDemoSink, IDemoFrameOutput
         {
             if (!_latestStates.TryGetValue(channel, out byte[]? last) || !block.SequenceEqual(last))
                 _latestStates[channel] = block.ToArray();
-            if (_enabled)
+            if (_enabled && !_awaitingKeyframe)
                 _encoder.RecordState(channel, block);
         }
     }
@@ -173,8 +184,8 @@ public sealed class RelayUplinkSink : IDemoSink, IDemoFrameOutput
     {
         lock (_sync)
         {
-            if (!_enabled || !_encoder.HasFrame)
-                return null;
+            if (!_enabled || !_encoder.HasFrame || _awaitingKeyframe)
+                return null; // no tick on this link yet to pin it to (see _awaitingKeyframe)
             DemoMarkerSource source = kind == DemoMarkerKind.UserBookmark ? DemoMarkerSource.User : DemoMarkerSource.Auto;
             if (source == DemoMarkerSource.User)
             {

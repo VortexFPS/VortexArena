@@ -31,6 +31,7 @@ public sealed class RelayFrameBuffer
     private readonly List<(float Time, long Seq)> _keyframes = new();
     private int _keyHead;
     private readonly List<DemoMarker> _markers = new();
+    private readonly List<(float Time, DemoRosterEntry Entry)> _pendingRoster = new(); // joined after the horizon
     private long _bytes;
     private float _origin = float.NaN;
     private float _newest;
@@ -116,8 +117,11 @@ public sealed class RelayFrameBuffer
         set
         {
             lock (_sync)
+            {
                 if (value > _horizon)
                     _horizon = value;
+                PromoteRoster();
+            }
         }
     }
 
@@ -184,7 +188,12 @@ public sealed class RelayFrameBuffer
             _markers.Add(marker);
     }
 
-    /// <summary>Roster catch-up (deduplicated by net id).</summary>
+    /// <summary>
+    /// Roster catch-up (deduplicated by net id). Gated at the horizon like frames and markers: the entry is stamped with
+    /// the newest frame's time when it arrives and joins the header roster (which playback name lookups, the marker
+    /// list and the viewer host read) only once the live playhead reaches that time, so a relay viewer does not learn
+    /// of a join <c>delay</c> seconds before the picture shows it.
+    /// </summary>
     public void AddRosterEntry(in DemoRosterEntry entry)
     {
         lock (_sync)
@@ -192,8 +201,32 @@ public sealed class RelayFrameBuffer
             foreach (DemoRosterEntry e in _header.Roster)
                 if (e.NetId == entry.NetId)
                     return;
-            _header.Roster.Add(entry);
+            foreach ((float _, DemoRosterEntry e) in _pendingRoster)
+                if (e.NetId == entry.NetId)
+                    return;
+            _pendingRoster.Add((_newest, entry));
+            PromoteRoster();
         }
+    }
+
+    /// <summary>Roster entries waiting for the horizon (diagnostics and tests).</summary>
+    public int PendingRosterCount
+    {
+        get
+        {
+            lock (_sync)
+                return _pendingRoster.Count;
+        }
+    }
+
+    private void PromoteRoster()
+    {
+        // Entries arrive in feed order, so their stamps never decrease: promote from the front.
+        int n = 0;
+        while (n < _pendingRoster.Count && _pendingRoster[n].Time <= _horizon + GateSlack)
+            _header.Roster.Add(_pendingRoster[n++].Entry);
+        if (n > 0)
+            _pendingRoster.RemoveRange(0, n);
     }
 
     /// <summary>
@@ -254,6 +287,28 @@ public sealed class RelayFrameBuffer
         {
             _keyframes.RemoveRange(0, _keyHead);
             _keyHead = 0;
+        }
+    }
+
+    /// <summary>Server time of the first retained frame strictly after <paramref name="serverTime"/>, ungated (the live
+    /// clock asks it to step over a gap in the feed), or NaN when there is none.</summary>
+    public double NextFrameTimeAfter(double serverTime)
+    {
+        lock (_sync)
+        {
+            int lo = _head, hi = _frames.Count - 1, found = -1;
+            while (lo <= hi)
+            {
+                int mid = (lo + hi) >>> 1;
+                if (_frames[mid].Time > serverTime + GateSlack)
+                {
+                    found = mid;
+                    hi = mid - 1;
+                }
+                else
+                    lo = mid + 1;
+            }
+            return found < 0 ? double.NaN : _frames[found].Time;
         }
     }
 

@@ -56,6 +56,10 @@ public sealed class DemoFrameEncoder
     /// decode into garbage, a keyframe resynchronizes everything (entities, every state block, every view angle).</summary>
     public void ForceKeyframe() => _forceKeyframe = true;
 
+    /// <summary>[T80] The next <see cref="RecordTick"/> will write a keyframe (nothing yet, or one was forced and not
+    /// yet written). The relay sink holds its other taps back while this is true.</summary>
+    public bool KeyframePending => !HasFrame || _forceKeyframe;
+
     /// <summary>The tick number for a server time (derived from the clock, not a frame counter: one host frame may
     /// span several sim ticks on a catch-up frame, and the timestamp is the authoritative timeline).</summary>
     public uint TickFor(float serverTime) => (uint)Math.Max(0, (long)MathF.Round(serverTime * _tickRate));
@@ -69,9 +73,11 @@ public sealed class DemoFrameEncoder
         {
             _payload.Reset();
             DemoFormat.EncodeKeyframe(_payload, entities);
+            // Cleared BEFORE the write: an output that drops what it holds while staging this very keyframe (the relay
+            // sink's back-pressure) calls ForceKeyframe from inside WriteFrame, and that request must survive. [T80]
+            _forceKeyframe = false;
             _out.WriteFrame(DemoFrameType.Keyframe, tick, serverTime, _payload.WrittenSpan);
             _lastKeyframeTime = serverTime;
-            _forceKeyframe = false;
             // [T78] Make the keyframe a complete seek anchor for the v3 state too: every sticky block right behind
             // it, and the next view-angle frame a full set. Playback then rebuilds them from the keyframe forward.
             foreach (KeyValuePair<DemoStateChannel, byte[]> kv in _states)

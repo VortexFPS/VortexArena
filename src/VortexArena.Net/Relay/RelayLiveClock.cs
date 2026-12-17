@@ -17,6 +17,10 @@ namespace VortexArena.Net.Relay;
 ///   <see cref="DriftRate"/> (2%, not visible), or by the operator's <see cref="CatchupRate"/> when that is faster.
 ///   Without the 2%, a relay whose clock runs a little slow would let the delay creep up by seconds an hour.</item>
 ///   <item><b>Zero delay is legal.</b> The playhead then tracks the newest frame.</item>
+///   <item><b>Gaps are stepped over.</b> After a link blip the stream resumes with a hole in server time. Playing the
+///   hole at real time would show a frozen picture for as long as the blip lasted and leave the delay that much too
+///   long for a very long time (the drift rate drains it at 2%). The hole holds no frames, so jumping the playhead
+///   across it (<see cref="SkipGap"/>) shows nothing early and skips nothing a viewer could have seen.</item>
 /// </list>
 /// Pure and deterministic (time comes in as arguments) so the delay rules are unit-tested.
 /// </summary>
@@ -59,6 +63,29 @@ public sealed class RelayLiveClock
     /// <summary>True while a shortened delay is still draining (the playhead is behind its target).</summary>
     public bool Draining(double newestServerTime)
         => !double.IsNaN(Playhead) && newestServerTime - Delay - Playhead > Tolerance;
+
+    /// <summary>A hole in the feed longer than this (seconds of server time with no frame) is stepped over rather than
+    /// played. Far above a tick (a live match sends a frame every tick), far below any blip worth noticing.</summary>
+    public const double GapSkipSeconds = 1.0;
+
+    /// <summary>
+    /// Step over an empty stretch of the feed: when the next frame after the playhead (<paramref name="nextFrameTime"/>,
+    /// from the buffer) is more than <see cref="GapSkipSeconds"/> ahead, move the playhead up to it, but never past the
+    /// delayed target. Returns true when it moved. Nothing lies between the old and new playhead, so no frame, event or
+    /// marker is skipped or shown early.
+    /// </summary>
+    public bool SkipGap(double nextFrameTime, double newestServerTime)
+    {
+        if (double.IsNaN(Playhead) || !double.IsFinite(nextFrameTime) || !double.IsFinite(newestServerTime))
+            return false;
+        if (nextFrameTime - Playhead <= GapSkipSeconds)
+            return false;
+        double to = Math.Min(nextFrameTime, newestServerTime - _delay);
+        if (to <= Playhead)
+            return false;
+        Playhead = to;
+        return true;
+    }
 
     /// <summary>
     /// Advance by <paramref name="realDelta"/> seconds of relay time, given the stream's first and newest frame times.

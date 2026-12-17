@@ -204,6 +204,54 @@ public class CampathEditorUxTests : IDisposable
         Assert.True(d.WantsCut);
     }
 
+    // The frames a .dem capture renders: one evaluation per fixed step (1/60 s) from a seek, through two action
+    // shots on different players and a blend between them.
+    private static List<ViewPose?> RenderActionShots(LiveActionShots live, PathSampler now, BoxWorld world, bool extraLookups = false)
+    {
+        var script = new CinematicScript();
+        script.Shots.Add(new CinematicShot { Start = 0, End = 6, Source = ShotSourceNames.Action, SubjectId = 1 });
+        script.Shots.Add(new CinematicShot { Start = 6, End = 12, Source = ShotSourceNames.Action, SubjectId = 1, Transition = ShotTransition.Blend, BlendSeconds = 1 });
+        var d = new ScriptedDirector(() => script) { Environment = new CinematicEnvironment { LiveActions = live } };
+        d.OnTimelineDiscontinuity(); // the capture's seek
+        var poses = new List<ViewPose?>();
+        for (int n = 0; n < 600; n++)
+        {
+            double t = 1.0 + n / 60.0;
+            if (extraLookups)
+            {
+                // What the editor and campath_goto may ask on the same frame: the same instant again.
+                script.EvaluateAt(t, now, new CinematicEnvironment { World = world, LiveActions = live });
+            }
+            poses.Add(d.Evaluate(new CameraContext(t, 1 / 60f, now, world, 0)));
+        }
+        return poses;
+    }
+
+    /// <summary>
+    /// [T65 x T75] The repeatability a .dem capture with action shots rests on: the interactive fallback, stepped once
+    /// per fixed-step frame from a seek, gives the same poses in two renders; a reset (LegacyCameraOverride.BeginCapture
+    /// at the capture's seek) makes a used fallback render as a fresh one, whatever it showed before; and asking the
+    /// same instant again on a frame (a blend, the editor, campath_goto) changes nothing that follows.
+    /// </summary>
+    [Fact]
+    public void Live_Action_Shots_Repeat_Frame_For_Frame_From_A_Seek()
+    {
+        BoxWorld world = BoxWorld.TwoRooms();
+        PathSampler now = Walker(addressable: false);
+        List<ViewPose?> first = RenderActionShots(new LiveActionShots(), now, world);
+        Assert.True(first.Count(p => p is not null) > 500, "the action shots showed something");
+        Assert.Equal(first, RenderActionShots(new LiveActionShots(), now, world));
+
+        // A fallback used before (pre-seek frames at other instants, rooms flooded on the way), then reset.
+        var used = new LiveActionShots();
+        for (double t = 9; t < 11; t += 1 / 17.0)
+            used.Evaluate(1, t, now, world, () => ActionCamSettings.Default);
+        used.Reset();
+        Assert.Equal(first, RenderActionShots(used, now, world));
+
+        Assert.Equal(first, RenderActionShots(new LiveActionShots(), now, world, extraLookups: true));
+    }
+
     [Fact]
     public void Environment_Helpers_Keep_Every_Member()
     {

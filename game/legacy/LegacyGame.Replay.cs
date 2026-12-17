@@ -124,7 +124,8 @@ public sealed partial class LegacyGame
         // A backward seek: the recording begins the level it is already showing again. The presentation keeps the
         // map, the models it has built and the parsed model data instead of rebuilding them (seconds of a frozen
         // frame); only what belonged to the old program's entities goes.
-        _presentation?.KeepLoadedWorldForNextLevel();
+        // [T65] A recording that changes level reads its earlier levels through on the way (LegacyRestartWorldKeeper).
+        _presentation?.KeepLoadedWorldForNextLevel(_demoTimeline?.RestartTargetSegment ?? 0);
         _session = session;
         // What this node tracks of a session starts over with it; the level itself is still the one being shown.
         _lastState = VortexArena.Legacy.Protocol.DpClientState.Connecting;
@@ -136,6 +137,9 @@ public sealed partial class LegacyGame
     // director cuts instead of gliding across the jump.
     private void OnDemoDiscontinuity(ReplayDiscontinuity jump)
     {
+        // [T65] A restart that stopped in a level it only read through loads that level now.
+        if (_presentation?.EndRestart() == true)
+            Log("demo: the seek ended in a level the restart read through; loading it now");
         _presentation?.ClearTransients();
         // A restarted playback began its level again; the scene is already up, and the loading screen is not.
         if (_presentation is { } presentation) presentation.Loading = false;

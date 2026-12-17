@@ -11,6 +11,11 @@ namespace VortexArena.Legacy.Replay;
 ///   <item>Before the plan's seek the recording plays on the game's frame clock (a render child's is the movie's,
 ///   1/fps a frame), however the plan "holds" it: a paused DarkPlaces playback reads nothing, not even the level's
 ///   signon, so holding it would never let the level load. Nothing it does there reaches the clip, because…</item>
+///   <item>[T65] Once the first level is up, the host positions the recording (<see cref="Position"/>): a restart
+///   to the plan's seek target, then held. The level the clip is in is then the one that loads, warms up and
+///   settles during the plan's warm-up, and the recording cannot play on into another level before the seek. A
+///   recording that changes level would otherwise reach the clip's level only inside the seek and build its models
+///   on the clip's first frames.</item>
 ///   <item>…the seek starts the recording again (<see cref="LegacyDemoTimeline.Seek(double, bool)"/>), and from then
 ///   on the session stays paused underneath: the game frame's own <c>BeginFrame</c>/<c>ReadDemo</c> move nothing, the
 ///   plan's "playing" is this adapter's flag, and only <see cref="AdvanceTo"/> moves the recording. A paused session
@@ -27,6 +32,26 @@ public sealed class LegacyCaptureTimeline : ICaptureTimeline
     /// <summary>True once the plan has sought: from then on the session is driven only by <see cref="AdvanceTo"/>.</summary>
     public bool Engaged { get; private set; }
 
+    /// <summary>[T65] True once <see cref="Position"/> put the recording on the clip's level: from then on the session
+    /// is held paused, as after the plan's seek.</summary>
+    public bool Positioned { get; private set; }
+
+    /// <summary>
+    /// [T65] Put the recording where the plan's seek will put it, ahead of the plan's warm-up (see the class note):
+    /// a restart to <paramref name="seconds"/>, then the session held paused. Nothing it leaves reaches the clip; the
+    /// plan's seek restarts again. Its only purpose is which level is shown, loaded and settled when the plan seeks.
+    /// The restart is the presentation's ordinary one: the levels before the clip's are read through, not loaded.
+    /// </summary>
+    public bool Position(double seconds)
+    {
+        if (!_timeline.Seek(seconds, restart: true)) return false;
+        Positioned = true;
+        _timeline.Paused = true;
+        return true;
+    }
+
+    private bool Held => Engaged || Positioned;
+
     public double Time => _timeline.Time;
     public double Duration => _timeline.Duration;
 
@@ -38,7 +63,7 @@ public sealed class LegacyCaptureTimeline : ICaptureTimeline
         set
         {
             _paused = value;
-            if (Engaged) _timeline.Paused = true;
+            if (Held) _timeline.Paused = true;
         }
     }
 
@@ -58,7 +83,7 @@ public sealed class LegacyCaptureTimeline : ICaptureTimeline
     {
         if (speed > 0f && float.IsFinite(speed))
             _timeline.SetSpeed(1f);
-        if (Engaged) _timeline.Paused = true;
+        if (Held) _timeline.Paused = true;
     }
 
     public void AdvanceTo(double seconds)

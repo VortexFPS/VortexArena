@@ -99,6 +99,13 @@ public sealed class LegacyDemoTimeline : IReplayTimeline, IDisposable
     /// <inheritdoc />
     public event Action<ReplayDiscontinuity>? Discontinuity;
 
+    /// <summary>
+    /// [T65 x T81] The level (index segment, 0 = the first) the seek under way lands in; set before a restart's new
+    /// session starts, so <see cref="SessionStarted"/>'s handler can tell the presentation which earlier levels the
+    /// restart only reads through. 0 for the first session and for a recording without stamped levels.
+    /// </summary>
+    public int RestartTargetSegment { get; private set; }
+
     /// <summary>What the last seek did: messages read, whether it restarted, how long it took.</summary>
     public LegacySeekReport LastSeek { get; private set; }
 
@@ -270,9 +277,12 @@ public sealed class LegacyDemoTimeline : IReplayTimeline, IDisposable
         _paused = Paused;
         bool restart = forceRestart || Session is not { } current || !current.DemoPlaying || target < now - 1e-6
             || current.State.Signon < DpProtocol.Signons && target < now;
+        double serverTime = Index.ToServerTime(target, out int segment);
+        // [T65 x T81] Read by SessionStarted's handler: a restarted recording begins its earlier levels again, and the
+        // presentation lets those pass through rather than load them (LegacyRestartWorldKeeper).
+        RestartTargetSegment = Index.Segments.Count > 0 ? segment : 0;
         if (restart) NewSession();
         LegacyClientSession s = Session!;
-        double serverTime = Index.ToServerTime(target, out int segment);
         int through = Index.Segments.Count > 0 ? Index.Segments[segment].FirstMessage : 0;
         int read = 0;
         double tick = Index.TickSeconds > 0 ? Index.TickSeconds : 1.0 / 30;

@@ -10,11 +10,17 @@
 //     machine renders.
 //   * The plan steps BEFORE the session's frame draws (the image written for a process frame is the one its frame
 //     drew), inside the session scope the time controls also run in.
+//   * Once the first level is up the recording is positioned on the clip's level and held (LegacyCaptureTimeline
+//     .Position), so the plan's warm-up and asset wait are spent on the level the clip shows, and the recording cannot
+//     play on into another one. The seek's restart then reads the earlier levels through without loading them and
+//     keeps the shown map (LegacyRestartWorldKeeper): nothing loads after the seek in a recording that changes level.
 //   * The seek always restarts the recording (LegacyCaptureTimeline.Seek): what the client program holds at the clip's
 //     start is the recording's alone. The visual streams and Godot's global generator are seeded there too, from the
 //     recording and the job.
-//   * The camera is fixed for the whole capture after the seek: the pinned director overrides cl_camera_director,
-//     input is cut off, and the playback commands that would move the playhead are refused (CapturePlayheadGuard).
+//   * The camera is fixed for the whole capture: the recording's own view until the seek (the viewer's
+//     cl_camera_director never runs), then the pinned director, taken over with a cut and with cold action cameras
+//     (LegacyCameraOverride.BeginCapture). Input is cut off, and the playback commands that would move the playhead
+//     are refused (CapturePlayheadGuard).
 using System;
 using System.Collections.Generic;
 using Godot;
@@ -56,6 +62,9 @@ public sealed partial class LegacyGame
         using var _scope = FrameProfiler.Scope("legacy.capture");
         if (_capturePlan is null)
         {
+            // [T65] Until the capture's own camera is set at the seek, the recording's own view: the viewer's
+            // cl_camera_director (an action camera flooding rooms, a free fly) does not run before the clip.
+            _captureDirectorPin = "";
             _captureTimeline = new LegacyCaptureTimeline(timeline);
             double duration = timeline.Duration;
             var window = new CaptureTimeRange(Math.Min(job.Start, duration), Math.Min(job.End, duration));
@@ -75,6 +84,15 @@ public sealed partial class LegacyGame
         }
         if (_capturePlan.Phase is CapturePhase.Done or CapturePhase.Failed) return;
         bool ready = _inGame && _presentation is { Loading: false } presentation && _session is { DemoPlaying: true };
+        if (ready && !_captureTimeline!.Positioned && !_captureTimeline.Engaged && _capturePlan.Phase == CapturePhase.WaitingForReplay)
+        {
+            // [T65] The first level is up: put the recording on the clip's level and hold it there, so the warm-up and
+            // the asset wait below are spent on THAT level's models (a recording that changes level would otherwise
+            // reach it only inside the seek). Not ready on this step: the level it lands in may be loading.
+            if (_captureTimeline.Position(_capturePlan.SeekTarget))
+                Log($"capture: positioned on {_capturePlan.SeekTarget:0.###} s to load the clip's level before the seek");
+            ready = false;
+        }
         bool settled = _presentation is { SceneSettled: true };
         _capturePlan.Step(_captureTimeline!, ready, settled);
         if (_capturePlan.SeekedThisStep)
@@ -134,6 +152,7 @@ public sealed partial class LegacyGame
         if (plan.FollowId != 0) camera.Core.FollowedId = plan.FollowId;
         if (plan.FreeFlyPose is { } pose) camera.PlaceFreeFly(pose);
         _captureDirectorPin = plan.Director;
+        camera.BeginCapture(); // [T65] a cut to the pinned camera, and action cameras that start cold (LegacyCameraOverride)
         Log($"capture: camera {view} -> {(plan.Director.Length == 0 ? "the recording's own view" : $"director '{plan.Director}'")}"
             + (plan.FollowId != 0 ? $", following entity {plan.FollowId}" : ""));
         return true;

@@ -144,6 +144,9 @@ public sealed partial class CsqcHost : IDisposable
     private CsqcEffectInfo? _effects;
     private bool _disposed;
     private double _frameStart;
+    // [T81] The clock behind gettime and the frame start: the options' (a measuring run), or one a demo timeline
+    // set later (SetDirtyTime), or null for the stopwatch.
+    private Func<double>? _dirtyTime;
 
     // The area grid of world.c, reduced to what findradius and findbox need: the box each entity was
     // last linked with.
@@ -280,7 +283,8 @@ public sealed partial class CsqcHost : IDisposable
             FrameDirtyTime = () => _frameStart,
         };
         if (_options.RandomSeed is int seed) _core.Random = new Random(seed);
-        if (_options.DirtyTime is not null) _core.DirtyTime = _options.DirtyTime;
+        _dirtyTime = _options.DirtyTime;
+        if (_dirtyTime is not null) _core.DirtyTime = _dirtyTime;
         _core.Register();
         _strings = new QcStringBuiltins(Vm, services) { OpenFile = _core.FileStream };
         _strings.Register();
@@ -548,6 +552,24 @@ public sealed partial class CsqcHost : IDisposable
     }
 
     /// <summary>
+    /// [T81] Reseed the program's random() and randomvec(). A demo timeline calls this before every recorded message
+    /// and every drawn frame with a seed derived from the demo and the position in it, so the random numbers the
+    /// program draws depend only on WHERE in the recording it is - not on how many frames a first playback happened
+    /// to draw before it got there. That is what makes "seek to t" and "play to t" agree (spec §8, owner bar "same
+    /// picture after seek").
+    /// </summary>
+    public void SeedRandom(int seed) => _core.Random = new Random(seed);
+
+    /// <summary>[T81] Replace the clock behind gettime(GETTIME_REALTIME / GETTIME_HIRES) and the frame start, as
+    /// <see cref="CsqcHostOptions.DirtyTime"/> does at load: a demo timeline points it at the recording's clock so a
+    /// replayed frame reads the same "real time" whenever it is drawn. Null: back to the stopwatch.</summary>
+    public void SetDirtyTime(Func<double>? clock)
+    {
+        _dirtyTime = clock;
+        _core.DirtyTime = clock;
+    }
+
+    /// <summary>
     /// CSQC_UpdateView(width, height, notmenu): the program draws one frame.
     /// </summary>
     /// <param name="width">vid.mode.width, or vid_conwidth with csqc_lowres.</param>
@@ -558,7 +580,7 @@ public sealed partial class CsqcHost : IDisposable
     {
         if (!CanRun) return false;
         if (_options.PrefetchFrameMemory) Vm.PrefetchRecorded();
-        _frameStart = _options.DirtyTime?.Invoke() ?? System.Diagnostics.Stopwatch.GetTimestamp() / (double)System.Diagnostics.Stopwatch.Frequency;
+        _frameStart = _dirtyTime?.Invoke() ?? System.Diagnostics.Stopwatch.GetTimestamp() / (double)System.Diagnostics.Stopwatch.Frequency;
         EnterAsPlayer();
         SetFrameGlobals(frameTime);
         Builtins.BeginFrame();

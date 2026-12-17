@@ -186,8 +186,13 @@ public sealed class CsqcMessageHandler : IDpClientHandler
         else Next?.OnCenterPrint(text);
     }
 
+    /// <summary>[T81] Consulted before a stuffed line goes anywhere: false drops it. A recording's text may not run the
+    /// commands that steer its own playback (LegacyClientSession.DemoRefusesStuffed).</summary>
+    public Func<string, bool>? StuffTextFilter { get; set; }
+
     public void OnStuffText(string text)
     {
+        if (StuffTextFilter is { } filter && !filter(text)) return;
         if (Host is { } host) host.ParseStuffCmd(text);
         // "if(!prog->loaded) Cbuf_AddText": the csqc_* special case needs no mention here, because
         // without a program nothing is protected from being set.

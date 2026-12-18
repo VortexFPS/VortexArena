@@ -55,6 +55,13 @@ public static class MapCatalogValidation
             var entry = r.Entries[i];
             var at = $"entries[{i}]";
 
+            // `entries: [null]` is legal JSON and deserializes to a null element: `required` applies to
+            // constructing an object, not to being handed one. Named here rather than dereferenced,
+            // because the alternative is a NullReferenceException and a 500 on a request whose whole
+            // purpose was to find out what this endpoint does with rubbish.
+            if (entry is null)
+                return Missing(at);
+
             if (string.IsNullOrEmpty(entry.PackageSha256))
                 return Missing($"{at}.package_sha256");
             if (!AnnounceValidation.IsHexSha256(entry.PackageSha256))
@@ -109,6 +116,10 @@ public static class MapCatalogValidation
 
         for (var i = 0; i < r.Packages.Count; i++)
         {
+            // A null element, as in ValidateIndex. Same reason: it costs a line here and a 500 there.
+            if (r.Packages[i] is null)
+                return Missing($"packages[{i}]");
+
             var error = ValidatePackage(r.Packages[i], $"packages[{i}]");
             if (error is not null)
                 return error;
@@ -159,6 +170,10 @@ public static class MapCatalogValidation
                 if (string.IsNullOrWhiteSpace(key) || TooLong(key, MapCatalogProtocol.MapinfoKeyMaxLength))
                     return Invalid($"{at}.mapinfo",
                         $"each mapinfo key is 1 to {MapCatalogProtocol.MapinfoKeyMaxLength} characters");
+                // `{"gravity": null}` is legal JSON and the length check passes it, because a null is
+                // not too long. It reaches Sanitize in the master's proposal builder as a 500.
+                if (value is null)
+                    return Invalid($"{at}.mapinfo", $"mapinfo value for '{key}' is null");
                 if (TooLong(value, MapCatalogProtocol.MapinfoValueMaxLength))
                     return Invalid($"{at}.mapinfo",
                         $"mapinfo value for '{key}' exceeds {MapCatalogProtocol.MapinfoValueMaxLength} characters");

@@ -14,6 +14,11 @@ public sealed record ServerListEntry
     public required string Address { get; init; }
     public required int Port { get; init; }
 
+    /// <summary>Where to send the direct <c>getinfo</c> ping, when it is not <see cref="Port"/>. The
+    /// port the master verified, as announced in <see cref="AnnounceRequest.QueryPort"/>. Absent means
+    /// the game port answers.</summary>
+    public int? QueryPort { get; init; }
+
     public required string Hostname { get; init; }
     public required string Map { get; init; }
     public required string Gametype { get; init; }

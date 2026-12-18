@@ -1008,7 +1008,9 @@ public sealed class ServerNet : IDisposable
             try
             {
                 _master = new MasterServerLink(candidate);
-                _master.GetInfoRequested += (from, _) => _master!.SendInfoResponse(from, BuildServerInfo(gamePort));
+                // The challenge is echoed: the browser matches on it, and Conductor lists nothing whose reply
+                // lacks it (announce-v1 §4).
+                _master.GetInfoRequested += (from, challenge) => _master!.SendInfoResponse(from, BuildServerInfo(gamePort), challenge);
                 WireRcon(candidate); // DS-6: rcon rides the same OOB socket
                 GD.Print($"[ServerNet] LAN discovery: answering getinfo on UDP {candidate} (game port {gamePort}).");
                 return;
@@ -1025,7 +1027,7 @@ public sealed class ServerNet : IDisposable
     {
         bool freshLink = _master is null;
         _master ??= new MasterServerLink();
-        _master.GetInfoRequested += (from, _) => _master!.SendInfoResponse(from, BuildServerInfo(port));
+        _master.GetInfoRequested += (from, challenge) => _master!.SendInfoResponse(from, BuildServerInfo(port), challenge);
         if (freshLink) WireRcon(_master.LocalEndPoint.Port); // DS-6: only wire once per link (EnableLanDiscovery may have already)
         foreach (string addr in masters)
         {
@@ -1144,7 +1146,11 @@ public sealed class ServerNet : IDisposable
             ControlKeyFingerprint: offerControl ? fingerprint : null,
             ReportCatalog: reportCatalog,
             PackagePaths: packages ?? System.Array.Empty<string>(),
-            CatalogDownloadUrl: cv.GetString("sv_master_catalog_url"));
+            CatalogDownloadUrl: cv.GetString("sv_master_catalog_url"),
+            // announce-v1 §3 query_port: the game socket is ENet and drops the master's getinfo challenge,
+            // so the challenge has to go to the out-of-band socket EnableLanDiscovery bound beside it. Null
+            // when none bound (all eight candidates taken): nothing here could answer the challenge anyway.
+            QueryPort: _master?.LocalEndPoint.Port);
     }
 
     /// <summary>

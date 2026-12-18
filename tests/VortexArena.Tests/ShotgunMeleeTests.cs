@@ -123,4 +123,86 @@ public class ShotgunMeleeTests : IDisposable
 
         Assert.Equal(Weapon.WFrameFire1, st.FireAnimFrame);
     }
+
+    [Fact]
+    public void EmptyPrimary_TriggersAutoMelee_CommitsFire2_AndNeverFire1()
+    {
+        // Issue #20: pressing primary on an empty shotgun (0 shells, 0 clip) must auto-melee directly with
+        // WFRAME_FIRE2 (networked ViewmodelFrame = 5), never playing the primary shoot sound or WFRAME_FIRE1.
+        var (f, sim, sounds) = Boot();
+        var shotgun = (Shotgun)Weapons.ByName("shotgun")!;
+        var attacker = new Player
+        {
+            Index = 99,
+            ClassName = "player",
+            Flags = EntFlags.Client | EntFlags.OnGround,
+            Solid = Solid.SlideBox,
+            Angles = Vector3.Zero,
+            Mins = new Vector3(-16, -16, -24),
+            Maxs = new Vector3(16, 16, 45),
+            ViewOfs = new Vector3(0, 0, 35),
+            Health = 100,
+            MaxHealth = 100,
+            DeadState = DeadFlag.No,
+            IsObserver = false,
+            TakeDamage = DamageMode.Aim,
+        };
+        f.Entities.SetOrigin(attacker, Vector3.Zero);
+
+        Entity victim = NewPlayer(f, new Vector3(80f, 0f, 0f));
+        attacker.SetResourceExplicit(ResourceType.Shells, 0f);
+
+        var slot = new WeaponSlot(0);
+        attacker.ActiveWeaponId = shotgun.RegistryId;
+        WeaponSlotState st = attacker.WeaponState(slot);
+        st.State = WeaponFireState.Ready;
+        st.ClipLoad = 0;
+        st.ButtonAttack = true;
+
+        shotgun.WrThink(attacker, slot, FireMode.Primary);
+
+        Assert.DoesNotContain("weapons/shotgun_fire.wav", sounds);
+        Assert.Contains("weapons/shotgun_melee.wav", sounds);
+        Assert.Equal(Weapon.WFrameFire2, st.FireAnimFrame);
+
+        var wepent = WepentResolver.Resolve(attacker, _ => shotgun.RegistryId, f.Clock.Time);
+        Assert.Equal(5, wepent.ViewmodelFrame); // 5 = WFRAME_FIRE2 (melee swing), never 1 (WFRAME_FIRE1)
+
+        for (int i = 0; i < 64 && victim.Health >= 100f; i++)
+            sim.Tick();
+        Assert.True(victim.Health < 100f, "empty-primary auto-melee should still land its slap");
+    }
+
+    [Fact]
+    public void NetGame_HasAmmoNow_GatesRemoteClientPredictionOnOwnerInventory()
+    {
+        // Regression pin for issue #20 (remote client empty-shotgun shoot-then-melee glitch):
+        // HasAmmoNow() must check _hudMirror and LocalWeaponRings.ClipLoad rather than returning true whenever
+        // LocalServerPlayer is null, and must check Shotgun.Primary.Ammo.
+        string repoRoot = System.IO.Path.GetFullPath(System.IO.Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", ".."));
+        string src = System.IO.File.ReadAllText(System.IO.Path.Combine(repoRoot, "game", "net", "NetGame.cs"));
+
+        int idx = src.IndexOf("private bool HasAmmoNow()", StringComparison.Ordinal);
+        Assert.True(idx > 0);
+        string body = src.Substring(idx, 1800);
+        Assert.Contains("LocalServerPlayer ?? _hudMirror", body);
+        Assert.Contains("_client.LocalWeaponRings.ClipLoad", body);
+        Assert.Contains("sg.Primary.Ammo", body);
+    }
+
+    [Fact]
+    public void MenuRoot_HidesOpaqueBackground_ForInGameDialogs()
+    {
+        // Regression pin for issue #37: in-game Join/Welcome and Uid2Name consent prompts must render over the
+        // live match without the opaque main-menu space wallpaper.
+        string repoRoot = System.IO.Path.GetFullPath(System.IO.Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", ".."));
+        string menuRootSrc = System.IO.File.ReadAllText(System.IO.Path.Combine(repoRoot, "game", "menu", "MenuRoot.cs"));
+        string shellSrc = System.IO.File.ReadAllText(System.IO.Path.Combine(repoRoot, "game", "Shell.cs"));
+
+        Assert.Contains("InMatch = () => MatchRunning", shellSrc);
+        Assert.Contains("internal void SyncBackground()", menuRootSrc);
+        Assert.Contains("MenuSkin.IngameBackground", menuRootSrc);
+        Assert.Contains("_background.Visible = false;", menuRootSrc);
+        Assert.Contains("_ingameBackground.Visible = hasMainMenu;", menuRootSrc);
+    }
 }

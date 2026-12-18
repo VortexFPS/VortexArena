@@ -24,7 +24,9 @@ namespace VortexArena.Game.Menu;
 /// </summary>
 public partial class MenuRoot : Control
 {
+    internal Func<bool>? InMatch { get; init; }
     private Control _background = null!;
+    private Control _ingameBackground = null!;
     private Control _screenHost = null!;
 
     // The live screen stack. Each entry pairs the actual screen with its display Host: a root screen
@@ -81,6 +83,7 @@ public partial class MenuRoot : Control
         // space instead, which piles up into whole-pixel offsets against Xonotic's layout, so it is off while the
         // menu is showing (text is snapped by QcDraw as DrawQ_String snaps it).
         VisibilityChanged += SyncSnapping;
+        VisibilityChanged += SyncBackground;
         SyncSnapping();
         // Text, and every colour the r_text* lift is folded into, is drawn once and kept; when DarkPlaces' text
         // look changes (the cvars arriving after the first frame, a window resize), the whole menu redraws.
@@ -204,10 +207,13 @@ public partial class MenuRoot : Control
         // Rebuild the backdrop (the skin's background.tga may have changed) and re-show the main menu, which
         // reconstructs every screen label through the (possibly new) active language catalog.
         _background?.QueueFree();
+        _ingameBackground?.QueueFree();
         BuildBackground();
-        // Keep the background behind the screen host (BuildBackground appends as the last child).
+        // Keep both backgrounds behind the screen host (BuildBackground appends as the last children).
         if (_background is not null)
             MoveChild(_background, 0);
+        if (_ingameBackground is not null)
+            MoveChild(_ingameBackground, 1);
 
         ShowScreen(new MainMenu());
     }
@@ -266,9 +272,8 @@ public partial class MenuRoot : Control
     private void BuildBackground()
     {
         // The Xonotic menu backdrop: the luma skin's space/earth photo (gfx/menu/luma/background.tga), scaled to
-        // cover the viewport and centred (the skin's ALIGN_BACKGROUND "c5h5": crop, centred). The full QC menu
-        // also crossfades rotating map screenshots in front of this (nexposee.qc) — an animation polish item —
-        // but the skinned space backdrop itself is the signature look, and it's real here.
+        // cover the viewport and centred (the skin's ALIGN_BACKGROUND "c5h5": crop, centred). Shown when no
+        // match is running behind the menu (qcsrc/menu/menu.qc:790).
         Texture2D? space = MenuSkin.Background;
         if (space != null)
         {
@@ -285,35 +290,101 @@ public partial class MenuRoot : Control
             };
             bg.SetAnchorsPreset(LayoutPreset.FullRect);
             _background = bg;
-            AddChild(_background);
+        }
+        else
+        {
+            // Fallback (no content repo / headless): a skinned vertical gradient in the same palette.
+            var gradient = new Gradient();
+            gradient.SetColor(0, new Color(0.10f, 0.12f, 0.16f)); // top
+            gradient.SetColor(1, new Color(0.04f, 0.05f, 0.07f)); // bottom
+
+            var texture = new GradientTexture2D
+            {
+                Gradient = gradient,
+                Fill = GradientTexture2D.FillEnum.Linear,
+                FillFrom = new Vector2(0.5f, 0f),
+                FillTo = new Vector2(0.5f, 1f),
+                Width = 16,
+                Height = 256,
+            };
+
+            var rect = new TextureRect
+            {
+                Name = "Background",
+                Texture = texture,
+                StretchMode = TextureRect.StretchModeEnum.Scale,
+                MouseFilter = MouseFilterEnum.Stop,
+            };
+            rect.SetAnchorsPreset(LayoutPreset.FullRect);
+            _background = rect;
+        }
+        AddChild(_background);
+
+        // In-game nexposee backdrop (qcsrc/menu/menu.qc:805): translucent skin veil (background_ingame.png at
+        // SKINALPHA_BACKGROUND_INGAME) shown ONLY when MainMenu (nexposee) is open over a running match.
+        // Standalone in-game prompts (Welcome, Uid2Name, PauseMenu, TeamSelect) hide BOTH backdrops so the live
+        // 3D match remains visible directly behind the dialog frame (menu.qc:340, issue #37).
+        float ingameAlpha = MenuSkin.SkinNumber("ALPHA_BACKGROUND_INGAME", 1f);
+        Texture2D? ingame = MenuSkin.IngameBackground;
+        if (ingame != null)
+        {
+            var ibg = new TextureRect
+            {
+                Name = "IngameBackground",
+                Texture = ingame,
+                StretchMode = TextureRect.StretchModeEnum.Scale,
+                ExpandMode = TextureRect.ExpandModeEnum.IgnoreSize,
+                Modulate = new Color(1f, 1f, 1f, Math.Clamp(ingameAlpha, 0f, 1f)),
+                MouseFilter = MouseFilterEnum.Stop,
+                Visible = false,
+            };
+            ibg.SetAnchorsPreset(LayoutPreset.FullRect);
+            _ingameBackground = ibg;
+        }
+        else
+        {
+            var veil = new ColorRect
+            {
+                Name = "IngameBackground",
+                Color = new Color(0f, 0f, 0f, 0.5f * Math.Clamp(ingameAlpha, 0f, 1f)),
+                MouseFilter = MouseFilterEnum.Stop,
+                Visible = false,
+            };
+            veil.SetAnchorsPreset(LayoutPreset.FullRect);
+            _ingameBackground = veil;
+        }
+        AddChild(_ingameBackground);
+    }
+
+    /// <summary>
+    /// Select the backdrop matching Xonotic's <c>m_draw</c> / <c>drawBackground</c> (qcsrc/menu/menu.qc:340, 790, 805):
+    /// out of match → opaque main-menu space wallpaper; in match with MainMenu (nexposee) on the stack → translucent
+    /// <c>background_ingame</c> veil; in match with only standalone dialogs (Welcome / Uid2Name / PauseMenu /
+    /// TeamSelect) → transparent so the live 3D game world shows directly behind the dialog (issue #37).
+    /// </summary>
+    internal void SyncBackground()
+    {
+        if (_background is null || _ingameBackground is null)
+            return;
+        bool inMatch = InMatch?.Invoke() == true;
+        if (!inMatch)
+        {
+            _background.Visible = true;
+            _ingameBackground.Visible = false;
             return;
         }
 
-        // Fallback (no content repo / headless): a skinned vertical gradient in the same palette.
-        var gradient = new Gradient();
-        gradient.SetColor(0, new Color(0.10f, 0.12f, 0.16f)); // top
-        gradient.SetColor(1, new Color(0.04f, 0.05f, 0.07f)); // bottom
-
-        var texture = new GradientTexture2D
+        bool hasMainMenu = false;
+        for (int i = 0; i < _stack.Count; i++)
         {
-            Gradient = gradient,
-            Fill = GradientTexture2D.FillEnum.Linear,
-            FillFrom = new Vector2(0.5f, 0f),
-            FillTo = new Vector2(0.5f, 1f),
-            Width = 16,
-            Height = 256,
-        };
-
-        var rect = new TextureRect
-        {
-            Name = "Background",
-            Texture = texture,
-            StretchMode = TextureRect.StretchModeEnum.Scale,
-            MouseFilter = MouseFilterEnum.Stop,
-        };
-        rect.SetAnchorsPreset(LayoutPreset.FullRect);
-        _background = rect;
-        AddChild(_background);
+            if (_stack[i].Screen is MainMenu)
+            {
+                hasMainMenu = true;
+                break;
+            }
+        }
+        _background.Visible = false;
+        _ingameBackground.Visible = hasMainMenu;
     }
 
     // -------------------------------------------------------------------------------------------------
@@ -411,6 +482,7 @@ public partial class MenuRoot : Control
         _stack.Add((host, screen, resumeOnClose, routeName));
         _screenHost.AddChild(host);
         host.Visible = true;
+        SyncBackground();
     }
 
     /// <summary>
@@ -440,6 +512,7 @@ public partial class MenuRoot : Control
             _stack[^1].Host.Visible = true;
             _stack[^1].Host.Modulate = Colors.White;
         }
+        SyncBackground();
 
         // QC m_goto(name, true): a directmenu-opened dialog hides the whole menu on close, dropping the player
         // back into the live match. The Shell's ResumeRequested handler no-ops when no match is running, so this

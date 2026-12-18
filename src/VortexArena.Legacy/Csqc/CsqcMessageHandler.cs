@@ -126,7 +126,7 @@ public sealed class CsqcMessageHandler : IDpClientHandler
     public void OnUpdateName(int client, string name) => State.SetPlayerName(client, name);
     public void OnUpdateFrags(int client, int frags) => State.SetPlayerFrags(client, frags);
     public void OnUpdateColors(int client, int colors) => State.SetPlayerColors(client, colors);
-    public void OnSetAngle(Vector3 angles) => State.ViewAngles = new QcVector(angles.X, angles.Y, angles.Z);
+    public void OnSetAngle(Vector3 angles) => State.ApplySetAngle(new QcVector(angles.X, angles.Y, angles.Z));
     public void OnSetPause(bool paused) => State.Paused = paused;
 
     public void OnSignonNum(int stage)

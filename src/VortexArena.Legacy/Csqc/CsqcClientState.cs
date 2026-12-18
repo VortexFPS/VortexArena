@@ -108,6 +108,14 @@ public sealed class CsqcClientState
 
     /// <summary>cl.viewangles.</summary>
     public QcVector ViewAngles { get; set; }
+    /// <summary>cl.fixangle[0]: true when the latest server message carried svc_setangle (teleport or spectating a player).</summary>
+    public bool FixAngle { get; private set; }
+    /// <summary>cl.fixangle[1]: true when the previous server message also carried svc_setangle (continuous spectating).</summary>
+    public bool PrevFixAngle { get; private set; }
+    /// <summary>cl.mviewangles[0]: latest server-fixed view angles from svc_setangle.</summary>
+    public QcVector ServerViewAngles { get; private set; }
+    /// <summary>cl.mviewangles[1]: previous server-fixed view angles for smooth spectator interpolation.</summary>
+    public QcVector ServerPrevViewAngles { get; private set; }
     /// <summary>The view entity's origin as the engine has it (the origin of its render matrix).</summary>
     public QcVector ViewEntityOrigin { get; set; }
 
@@ -158,6 +166,8 @@ public sealed class CsqcClientState
         ViewEntity = RealPlayerEntity = PlayerEntity = 0;
         Intermission = 0;
         WantsMouseMove = false; // The previous level's CSQC cursor request ends with that level.
+        FixAngle = PrevFixAngle = false;
+        ServerViewAngles = ServerPrevViewAngles = default;
         OnGround = InWater = false;
         PunchAngle = PunchVector = Velocity = default;
         ServerTime = ServerPrevTime = Time = 0;
@@ -218,6 +228,31 @@ public sealed class CsqcClientState
             // "when time falls behind during demo playback it means the cl.mtime[1] was altered due to a
             // large time gap, so treat it as an instant change in time"
             if (Time < newTime - 0.1) ServerPrevTime = Time = newTime;
+        }
+        // DarkPlaces CL_NetworkTimeReceived (cl_parse.c:3359): shift fixangle/mviewangles each server tick
+        // so continuous svc_setangle (spectating a player) interpolates smoothly and suppresses mouse turn,
+        // while a single-tick teleport fixangle clears on the very next server snapshot.
+        PrevFixAngle = FixAngle;
+        FixAngle = false;
+        if (!IsDemo)
+            ServerPrevViewAngles = ServerViewAngles;
+    }
+
+    /// <summary>
+    /// svc_setangle (DarkPlaces cl_parse.c:3953): snap view angles and mark <see cref="FixAngle"/> so
+    /// frames before the next server snapshot hold/interpolate the server's angle instead of letting local
+    /// mouse input warp the view (issue #48).
+    /// </summary>
+    public void ApplySetAngle(QcVector angles)
+    {
+        ViewAngles = angles;
+        if (!IsDemo)
+        {
+            FixAngle = true;
+            ServerViewAngles = angles;
+            // Disable interpolation on the first fixed frame (e.g. teleport or switching spectatee).
+            if (!PrevFixAngle)
+                ServerPrevViewAngles = angles;
         }
     }
 

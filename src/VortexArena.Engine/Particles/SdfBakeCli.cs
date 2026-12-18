@@ -105,7 +105,8 @@ public static class SdfBakeCli
         try
         {
             // The exact load-time generator (§A.3) — zero drift between compiler-time and runtime output.
-            field = new SdfGenerator(p).Generate(world);
+            int bakeWorkers = Math.Max(1, Environment.ProcessorCount - 1);
+            field = new SdfGenerator(p).Generate(world, maxDegreeOfParallelism: bakeWorkers);
         }
         catch (Exception ex)
         {

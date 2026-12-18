@@ -16,11 +16,12 @@ public enum EditorTone
 }
 
 /// <summary>
-/// Shared colour tokens for the Control-based map editor HUD (backlog H1, overhaul plan §4).
+/// Shared colour tokens for the Control-based map editor HUD (backlog H1, overhaul plan §4, <c>mock.css</c>).
 ///
-/// Grounded in <see cref="MenuSkin"/> so accent orange and cool blue-white typography stay consistent
-/// with the game's Luma skin, while surface opacities and hairline borders are tuned for compact,
-/// high-contrast 3D viewport overlays.
+/// Exact palette match to <c>planning/map-editor-overhaul/src/mock.css</c>: cool translucent slate-navy
+/// panels (<c>rgb(9 14 24 / .86)</c>), crisp translucent steel-blue hairlines (<c>rgb(147 166 192 / .30)</c>),
+/// Xonotic accent orange (<c>#f0731c</c>) for active/chosen controls, and sky blue (<c>#6db4f2</c>) for
+/// hover/informational focus.
 /// </summary>
 public static class EditorHudPalette
 {
@@ -30,34 +31,52 @@ public static class EditorHudPalette
     /// <summary>When true (<c>cl_editor_alt_axis_colors</c>), X/Y/Z axes use a colour-blind-safe palette.</summary>
     public static bool AltAxisColors { get; set; }
 
-    /// <summary>Primary selection/active highlight (Xonotic accent orange, <c>#f0731c</c> in Luma).</summary>
+    /// <summary>Deepest ink surface (<c>#050a14</c>, <c>--ink</c>).</summary>
+    public static readonly Color Ink = new(5f / 255f, 10f / 255f, 20f / 255f, 1f);
+
+    /// <summary>Primary selection/active highlight (Xonotic accent orange, <c>#f0731c</c>, <c>--accent</c>).</summary>
     public static Color Accent => MenuSkin.Accent;
 
-    /// <summary>Translucent accent wash behind active tool/mode buttons and pills.</summary>
-    public static Color AccentSoft => WithAlpha(Accent, HighContrast ? 0.32f : 0.22f);
+    /// <summary>Bright highlight edge for solid primary orange buttons (<c>#ffa15c</c>).</summary>
+    public static readonly Color AccentBright = new(1.000f, 0.631f, 0.361f, 1f);
 
-    /// <summary>Crisp border tint for active controls.</summary>
+    /// <summary>Translucent accent wash behind active tool/mode buttons and pills (<c>--accent-soft</c>).</summary>
+    public static Color AccentSoft => WithAlpha(Accent, HighContrast ? 0.30f : 0.20f);
+
+    /// <summary>Crisp border tint for active controls (<c>--accent-line</c>).</summary>
     public static Color AccentBorder => WithAlpha(Accent, HighContrast ? 1.0f : 0.85f);
 
-    /// <summary>Hover / informational sky-blue highlight (<c>#6db4f2</c>).</summary>
-    public static readonly Color Info = new(0.427f, 0.706f, 0.949f, 1f);
+    /// <summary>Hover / informational sky-blue highlight (<c>#6db4f2</c>, <c>--info</c>).</summary>
+    public static readonly Color Info = new(109f / 255f, 180f / 255f, 242f / 255f, 1f);
 
-    private static readonly Color DefaultAxisX = new(0.937f, 0.325f, 0.314f, 1f);
-    private static readonly Color DefaultAxisY = new(0.400f, 0.733f, 0.416f, 1f);
-    private static readonly Color DefaultAxisZ = new(0.259f, 0.647f, 0.961f, 1f);
+    /// <summary>Translucent sky-blue fill for hover rows and informational boxes (<c>--info-soft</c>).</summary>
+    public static Color InfoSoft => WithAlpha(Info, HighContrast ? 0.24f : 0.16f);
+
+    /// <summary>Crisp sky-blue border for focused inputs and informational boxes (<c>--info-line</c>).</summary>
+    public static Color InfoBorder => WithAlpha(Info, HighContrast ? 0.90f : 0.70f);
+
+    /// <summary>Deep royal-blue active sidebar / confirmation button fill (<c>#17427a</c> / <c>#1a4f8f</c>).</summary>
+    public static readonly Color BlueFill = new(23f / 255f, 66f / 255f, 122f / 255f, 1f);
+
+    /// <summary>Bright blue accent border for active sidebar / blue CTA buttons (<c>#4aa8ff</c>).</summary>
+    public static readonly Color BlueBorder = new(74f / 255f, 168f / 255f, 255f / 255f, 1f);
+
+    private static readonly Color DefaultAxisX = new(255f / 255f, 90f / 255f, 90f / 255f, 1f);   // #ff5a5a
+    private static readonly Color DefaultAxisY = new(125f / 255f, 220f / 255f, 90f / 255f, 1f);  // #7ddc5a
+    private static readonly Color DefaultAxisZ = new(90f / 255f, 160f / 255f, 255f / 255f, 1f);  // #5aa0ff
 
     // Okabe-Ito inspired colour-blind-safe alternative axis colours (always paired with X/Y/Z letters).
     private static readonly Color AltAxisX = new(0.960f, 0.494f, 0.165f, 1f);
     private static readonly Color AltAxisY = new(0.176f, 0.831f, 0.749f, 1f);
     private static readonly Color AltAxisZ = new(0.478f, 0.635f, 0.996f, 1f);
 
-    /// <summary>World X-axis semantic colour (red by default, vermilion-orange in alt-axis mode).</summary>
+    /// <summary>World X-axis semantic colour (<c>#ff5a5a</c> by default, vermilion-orange in alt-axis mode).</summary>
     public static Color AxisX => AltAxisColors ? AltAxisX : DefaultAxisX;
 
-    /// <summary>World Y-axis semantic colour (green by default, high-contrast teal in alt-axis mode).</summary>
+    /// <summary>World Y-axis semantic colour (<c>#7ddc5a</c> by default, high-contrast teal in alt-axis mode).</summary>
     public static Color AxisY => AltAxisColors ? AltAxisY : DefaultAxisY;
 
-    /// <summary>World Z-axis semantic colour (blue by default, bright periwinkle-sky in alt-axis mode).</summary>
+    /// <summary>World Z-axis semantic colour (<c>#5aa0ff</c> by default, bright periwinkle-sky in alt-axis mode).</summary>
     public static Color AxisZ => AltAxisColors ? AltAxisZ : DefaultAxisZ;
 
     /// <summary>Colour-blind safe X-axis vermilion (Okabe-Ito, <c>cl_editor_colorblind_axes 1</c>).</summary>
@@ -96,68 +115,88 @@ public static class EditorHudPalette
         _ => ReachUnreachable,
     };
 
-    /// <summary>Positive / clean status green (<c>#6fd08c</c>).</summary>
-    public static readonly Color Good = new(0.435f, 0.816f, 0.549f, 1f);
+    /// <summary>Positive / clean status green (<c>#6fd08c</c>, <c>--good</c>).</summary>
+    public static readonly Color Good = new(111f / 255f, 208f / 255f, 140f / 255f, 1f);
 
-    /// <summary>Caution / stale-state amber (<c>#ffc21a</c>).</summary>
-    public static readonly Color Warn = new(1.000f, 0.761f, 0.102f, 1f);
+    /// <summary>Caution / stale-state amber (<c>#ffc21a</c>, <c>--warn</c>).</summary>
+    public static readonly Color Warn = new(255f / 255f, 194f / 255f, 26f / 255f, 1f);
 
-    /// <summary>Error / destructive coral red (<c>#ff6f7b</c>).</summary>
-    public static readonly Color Bad = new(1.000f, 0.435f, 0.482f, 1f);
+    /// <summary>Error / destructive coral red (<c>#ff5f6d</c>, <c>--bad</c>).</summary>
+    public static readonly Color Bad = new(255f / 255f, 95f / 255f, 109f / 255f, 1f);
 
-    private static readonly Color DefaultSurface = new(0.047f, 0.071f, 0.110f, 0.851f);
-    private static readonly Color HighContrastSurface = new(0.031f, 0.047f, 0.078f, 0.965f);
+    private static readonly Color SteelBase = new(147f / 255f, 166f / 255f, 192f / 255f, 1f);
 
-    private static readonly Color DefaultSurfaceRaised = new(0.071f, 0.102f, 0.153f, 0.922f);
-    private static readonly Color HighContrastSurfaceRaised = new(0.055f, 0.082f, 0.129f, 0.985f);
+    private static readonly Color DefaultSurface = new(9f / 255f, 14f / 255f, 24f / 255f, 0.86f);       // --panel
+    private static readonly Color HighContrastSurface = new(6f / 255f, 10f / 255f, 18f / 255f, 0.96f);
 
-    private static readonly Color DefaultBorder = new(0.141f, 0.192f, 0.275f, 1f);
-    private static readonly Color HighContrastBorder = new(0.380f, 0.486f, 0.651f, 1f);
+    private static readonly Color DefaultSurfaceRaised = new(8f / 255f, 13f / 255f, 23f / 255f, 0.96f); // modal / popover
+    private static readonly Color HighContrastSurfaceRaised = new(6f / 255f, 10f / 255f, 18f / 255f, 0.99f);
 
-    private static readonly Color DefaultBorderBright = new(0.227f, 0.290f, 0.388f, 1f);
-    private static readonly Color HighContrastBorderBright = new(0.667f, 0.769f, 0.914f, 1f);
+    private static readonly Color DefaultBorder = WithAlpha(SteelBase, 0.30f);      // --line
+    private static readonly Color HighContrastBorder = WithAlpha(SteelBase, 0.58f);
 
-    /// <summary>Default translucent panel backdrop (<c>#0c121cd9</c>, denser in high-contrast mode).</summary>
+    private static readonly Color DefaultBorderSoft = WithAlpha(SteelBase, 0.16f);  // --line-soft
+    private static readonly Color HighContrastBorderSoft = WithAlpha(SteelBase, 0.34f);
+
+    private static readonly Color DefaultBorderBright = WithAlpha(SteelBase, 0.45f);
+    private static readonly Color HighContrastBorderBright = WithAlpha(SteelBase, 0.78f);
+
+    /// <summary>Default translucent panel backdrop (<c>rgb(9 14 24 / .86)</c>, <c>--panel</c>).</summary>
     public static Color Surface => HighContrast ? HighContrastSurface : DefaultSurface;
 
-    /// <summary>Elevated surface for popovers, dropdowns, and tooltips (<c>#121a27eb</c>).</summary>
+    /// <summary>Opaque dark slate panel surface for docked Radiant sidebars (<c>#0b111d</c>, <c>--panel-solid</c>).</summary>
+    public static readonly Color SurfaceSolid = new(11f / 255f, 17f / 255f, 29f / 255f, 1f);
+
+    /// <summary>Elevated surface for modals, popovers, dropdowns, and tooltips (<c>rgb(8 13 23 / .96)</c>).</summary>
     public static Color SurfaceRaised => HighContrast ? HighContrastSurfaceRaised : DefaultSurfaceRaised;
 
-    /// <summary>Panel header bar background (<c>#162030f2</c>).</summary>
-    public static readonly Color SurfaceHeader = new(0.086f, 0.125f, 0.188f, 0.949f);
+    /// <summary>Docked top/menu/toolbar bar backdrop (<c>rgb(5 10 20 / .92)</c>).</summary>
+    public static readonly Color SurfaceHeader = new(5f / 255f, 10f / 255f, 20f / 255f, 0.92f);
 
-    /// <summary>Subtle 1px structural divider / panel outline (<c>#243146</c>, boosted in high-contrast mode).</summary>
+    /// <summary>Recessed dark well for inputs, code blocks, and preview backdrops (<c>rgb(3 6 13 / .62)</c>, <c>--well</c>).</summary>
+    public static readonly Color Well = new(3f / 255f, 6f / 255f, 13f / 255f, 0.62f);
+
+    /// <summary>Subtle glass fill for resting buttons, chips, and segmented controls (<c>rgb(147 166 192 / .10)</c>, <c>--fill</c>).</summary>
+    public static readonly Color Fill = WithAlpha(SteelBase, 0.10f);
+
+    /// <summary>Subtle 1px structural divider / panel outline (<c>--line</c>, boosted in high-contrast mode).</summary>
     public static Color Border => HighContrast ? HighContrastBorder : DefaultBorder;
 
-    /// <summary>Emphasised border for hover states, inputs, and keycaps (<c>#3a4a63</c>, boosted in high-contrast mode).</summary>
+    /// <summary>Softer 1px internal separator hairline (<c>--line-soft</c>).</summary>
+    public static Color BorderSoft => HighContrast ? HighContrastBorderSoft : DefaultBorderSoft;
+
+    /// <summary>Emphasised border for hover states, inputs, and keycaps (<c>rgb(147 166 192 / .45)</c>).</summary>
     public static Color BorderBright => HighContrast ? HighContrastBorderBright : DefaultBorderBright;
 
-    /// <summary>Raised keycap face colour (<c>#1a2332</c>).</summary>
-    public static readonly Color KeyBg = new(0.102f, 0.137f, 0.196f, 1f);
+    /// <summary>Subtle row hairline separator inside settings and lists (<c>rgb(147 166 192 / .08)</c>).</summary>
+    public static readonly Color RowDivider = WithAlpha(SteelBase, 0.08f);
 
-    /// <summary>Bottom lip shadow colour for tactile keycaps (<c>#0a1019</c>).</summary>
-    public static readonly Color KeyLip = new(0.039f, 0.063f, 0.098f, 1f);
+    /// <summary>Raised keycap face colour (<c>rgb(147 166 192 / .16)</c>, <c>.kbd</c>).</summary>
+    public static readonly Color KeyBg = WithAlpha(SteelBase, 0.16f);
 
-    /// <summary>Resting button fill inside editor panels.</summary>
-    public static readonly Color ButtonBg = new(0.094f, 0.133f, 0.196f, 0.78f);
+    /// <summary>Recessed dark backdrop for inputs / keycap shadows (<c>rgb(3 6 13 / .68)</c>).</summary>
+    public static readonly Color KeyLip = new(3f / 255f, 6f / 255f, 13f / 255f, 0.68f);
+
+    /// <summary>Resting button fill inside editor panels (<c>--fill</c>).</summary>
+    public static readonly Color ButtonBg = WithAlpha(SteelBase, 0.10f);
 
     /// <summary>Hovered button fill.</summary>
-    public static readonly Color ButtonHoverBg = new(0.145f, 0.204f, 0.294f, 0.92f);
+    public static readonly Color ButtonHoverBg = WithAlpha(SteelBase, 0.18f);
 
     /// <summary>Pressed button fill.</summary>
-    public static readonly Color ButtonPressedBg = new(0.192f, 0.267f, 0.376f, 0.96f);
+    public static readonly Color ButtonPressedBg = WithAlpha(Info, 0.24f);
 
-    /// <summary>Primary body text colour (cool blue-white from <see cref="MenuSkin.Text"/>).</summary>
-    public static Color Text => MenuSkin.Text;
+    /// <summary>Primary body text colour (<c>#eaf2fb</c>, <c>--text</c>).</summary>
+    public static readonly Color Text = new(234f / 255f, 242f / 255f, 251f / 255f, 1f);
 
-    /// <summary>High-emphasis text for titles, active labels, and keycaps (<see cref="MenuSkin.Bright"/>).</summary>
-    public static Color Bright => MenuSkin.Bright;
+    /// <summary>High-emphasis crisp white text for active tabs, titles, and primary CTAs.</summary>
+    public static readonly Color Bright = Colors.White;
 
-    /// <summary>Secondary captions and inactive metadata (<c>#9aabc2</c>).</summary>
-    public static readonly Color DimText = new(0.604f, 0.671f, 0.761f, 1f);
+    /// <summary>Secondary captions and inactive metadata (<c>#93a6c0</c>, <c>--dim</c>).</summary>
+    public static readonly Color DimText = new(147f / 255f, 166f / 255f, 192f / 255f, 1f);
 
-    /// <summary>Disabled text, unbound hints, and subtle separators (<c>#6b7b92</c>).</summary>
-    public static readonly Color FaintText = new(0.420f, 0.482f, 0.573f, 1f);
+    /// <summary>Disabled text, unbound hints, and subtle captions (<c>#5d6c82</c>, <c>--faint</c>).</summary>
+    public static readonly Color FaintText = new(93f / 255f, 108f / 255f, 130f / 255f, 1f);
 
     /// <summary>Resolve a semantic <see cref="EditorTone"/> to its accent colour.</summary>
     public static Color ForTone(EditorTone tone) => tone switch

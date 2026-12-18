@@ -539,7 +539,7 @@ public sealed partial class EditorRadiantWorkspace : Control
     private void ApplyChrome()
     {
         OffsetTop = EditorHudStyle.Px(EditorTopBar.BaseHeight, _hudScale);
-        OffsetBottom = -EditorHudStyle.Px(EditorStatusBar.BaseHeight, _hudScale);
+        OffsetBottom = 0f;
 
         int stripHeight = EditorHudStyle.Px(BaseStatusStripHeight, _hudScale);
         _defaultStatusPanel.CustomMinimumSize = new Vector2(0f, stripHeight);

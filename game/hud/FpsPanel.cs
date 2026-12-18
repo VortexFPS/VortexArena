@@ -112,7 +112,7 @@ public partial class FpsPanel : HudPanel
         // Debug default-on, but never override an explicit player choice. IsModified is false when the cvar is
         // absent OR still at its default, so a fresh/default store enables it in debug while a player who turned
         // it on (mode != 0 above) or to a non-default value gets their setting honoured.
-        if (OS.IsDebugBuild() && ShowToggleUntouched("showfps", "cl_showfps"))
+        if (OS.IsDebugBuild() && !EditorFreeFly && ShowToggleUntouched("showfps", "cl_showfps"))
             return 1;
         return 0;
     }
@@ -138,7 +138,9 @@ public partial class FpsPanel : HudPanel
         float tw = MeasureText(text, size);
         float lineH = size + 4f;
         float x = Size2.X - tw - 4f;          // right-aligned, small inset from the screen edge
-        float y = Size2.Y - lineH;            // bottom row (DP vid_conheight - sbar_info_pos - lines)
+        float y = EditorSession               // clear the 30px editor bottom status strip so showfps never covers Saved
+            ? Size2.Y - lineH - 34f
+            : Size2.Y - lineH;                // bottom row (DP vid_conheight - sbar_info_pos - lines)
 
         // Translucent black backing from the text to the right edge (DP DrawQ_Fill at 0.5 alpha).
         DrawRect(new Rect2(x - 2f, y, Size2.X - (x - 2f), lineH), new Color(0f, 0f, 0f, 0.5f));

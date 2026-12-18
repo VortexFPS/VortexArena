@@ -19,7 +19,7 @@ public sealed partial class EditorFilterPanel : EditorHudPanel
 {
     public const float BaseWidthPx = 216f;
     public const float LeftOffsetPx = 74f;
-    public const float TopOffsetPx = 92f;
+    public const float TopOffsetPx = 104f;
 
     private sealed class FilterRow
     {

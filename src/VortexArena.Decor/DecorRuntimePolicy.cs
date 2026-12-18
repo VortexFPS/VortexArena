@@ -573,6 +573,7 @@ public sealed class DecorHeadlessOptions
     public bool? KeepCustomTextures { get; set; }
     public bool? KeepCustomLights { get; set; }
     public bool BakeMaterialsToFaces { get; set; }
+    public bool BakeOccluders { get; set; } = true;
     public bool WriteBakedCache { get; set; }
     public string? BakedCacheDir { get; set; }
     public string? ThemesDir { get; set; }
@@ -614,6 +615,8 @@ public sealed class DecorHeadlessResult
     public int OrphanedOverrideCount { get; init; }
     public int BakedFaceCount { get; init; }
     public int BakedBlendMapCount { get; init; }
+    public int OccluderVertexCount { get; init; }
+    public int OccluderTriangleCount { get; init; }
 
     public bool FairnessPassed { get; init; }
     public int FairnessRemediatedCount { get; init; }
@@ -849,6 +852,8 @@ public static class DecorHeadlessRunner
         var writtenFiles = new List<string>(2);
         string? writtenVmapPath = null;
         string? writtenBakedCachePath = null;
+        int occluderVertexCount = 0;
+        int occluderTriangleCount = 0;
 
         try
         {
@@ -868,6 +873,17 @@ public static class DecorHeadlessRunner
 
                 VmapBuildCache.TryLoadBaked(cacheDir, docHash, expectedRecipeHash: null, out VmapBakedCache? existingBaked, out _);
                 VmapBakedCache updatedBaked = DecorRuntimePolicy.BuildUpdatedBakedCache(existingBaked, docHash, cacheRecipeHash, solution);
+                if (options.BakeOccluders)
+                {
+                    VmapOccluderBakeResult occ = VmapOccluderBaker.Bake(doc);
+                    if (!occ.IsEmpty)
+                    {
+                        updatedBaked.Blobs[VmapBakedCache.OccludersBlob] = occ.EncodeBlob();
+                        updatedBaked.BlobVersions[VmapBakedCache.OccludersBlob] = VmapBuildCache.OccluderBlobVersion;
+                        occluderVertexCount = occ.VertexCount;
+                        occluderTriangleCount = occ.TriangleCount;
+                    }
+                }
                 VmapBuildCache.SaveBaked(cacheDir, docHash, updatedBaked);
 
                 writtenBakedCachePath = VmapBuildCache.BakedPath(cacheDir);
@@ -916,6 +932,8 @@ public static class DecorHeadlessRunner
             OrphanedOverrideCount = solution.OrphanedOverrides.Count,
             BakedFaceCount = bakedFaceCount,
             BakedBlendMapCount = bakedBlendMapCount,
+            OccluderVertexCount = occluderVertexCount,
+            OccluderTriangleCount = occluderTriangleCount,
             FairnessPassed = fairnessPassed,
             FairnessRemediatedCount = solution.Fairness.RemediatedCount,
             FairnessDroppedCount = solution.Fairness.DroppedCount,

@@ -24,7 +24,7 @@ namespace VortexArena.Game.Editor.Radiant;
 /// </summary>
 public sealed partial class EditorEntityPanel : EditorHudPanel
 {
-    public const float BaseWidthPx = 300f;
+    public const float BaseWidthPx = 236f;
 
     private const string TabList = "list";
     private const string TabInspector = "inspector";
@@ -84,9 +84,12 @@ public sealed partial class EditorEntityPanel : EditorHudPanel
 
         PanelId = "radiant.entity";
         Name = "EditorEntityPanel";
-        ConfigureHeader("Entities", EditorIconId.ToolEntity, collapsible: true, closable: false);
 
-        _tabStrip = new EditorSegmentedControl { Name = "EntityTabStrip" };
+        _tabStrip = new EditorSegmentedControl
+        {
+            Name = "EntityTabStrip",
+            ItemRole = EditorButtonRole.UnderlineTab,
+        };
         _tabStrip.SetItems(new[]
         {
             new EditorSegmentItem(TabList, "Entity List", EditorIconId.ActionSearch, Tooltip: "Browse and jump to entities grouped by category"),
@@ -380,6 +383,18 @@ public sealed partial class EditorEntityPanel : EditorHudPanel
             return;
 
         float s = HudScale;
+        var sideBox = new StyleBoxFlat
+        {
+            BgColor = EditorHudPalette.SurfaceSolid,
+            BorderColor = EditorHudPalette.Border,
+            BorderWidthRight = 1,
+            BorderWidthLeft = 0,
+            BorderWidthTop = 0,
+            BorderWidthBottom = 0,
+            AntiAliasing = false,
+        };
+        AddThemeStyleboxOverride(EditorHudStyle.PropPanel, sideBox);
+        SetBodyPadding(EditorHudStyle.Px(10, s), EditorHudStyle.Px(8, s));
         CustomMinimumSize = new Vector2(EditorHudStyle.Px(BaseWidthPx, s), 0f);
         _tabStrip.HudScale = s;
         _addKeyBtn.HudScale = s;
@@ -469,6 +484,7 @@ public sealed partial class EditorEntityPanel : EditorHudPanel
             {
                 SizeFlagsHorizontal = SizeFlags.ExpandFill,
                 ContentAlignment = BoxContainer.AlignmentMode.Begin,
+                Role = EditorButtonRole.Flat,
                 IsActive = isSelected,
                 TooltipText = $"Click to select {entry.DisplayLabel} and fly camera to ({entry.WorldPos.X:0}, {entry.WorldPos.Y:0}, {entry.WorldPos.Z:0})",
             };

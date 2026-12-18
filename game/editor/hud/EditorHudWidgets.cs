@@ -5,13 +5,24 @@ using VortexArena.Formats.Vmap;
 
 namespace VortexArena.Game.Editor.Hud;
 
+/// <summary>Visual role of an <see cref="EditorHudButton"/> matching <c>mock.css</c> button variants.</summary>
+public enum EditorButtonRole
+{
+    Default,
+    Primary,
+    Blue,
+    Ghost,
+    Flat,
+    TopTab,
+    UnderlineTab,
+}
+
 /// <summary>
 /// Reusable Control-based base panel for all map-editor HUD surfaces (backlog H1, foundation for H2–H10).
 ///
-/// Provides a dark translucent framed container, optional collapsible header bar, a <see cref="Body"/>
-/// content stack, hit-testing (<see cref="ContainsPoint"/>), and cursor-mode interactivity switching
-/// (<see cref="SetInteractive"/>) so panels pass all pointer input cleanly through to mouse-look while
-/// captured and become clickable the instant cursor mode frees the pointer.
+/// Matches <c>.panel</c> in <c>mock.css</c>: dark translucent slate-navy frame (<c>rgb(9 14 24 / .86)</c>),
+/// crisp 1px steel-blue hairline border, 4px corner radius, clean uppercase <c>h3</c> header bar, and
+/// pass-through cursor-mode interactivity switching.
 /// </summary>
 public partial class EditorHudPanel : PanelContainer
 {
@@ -20,6 +31,7 @@ public partial class EditorHudPanel : PanelContainer
     private readonly HBoxContainer _headerRow;
     private readonly EditorIconRect _headerIcon;
     private readonly Label _headerTitle;
+    private readonly Label _headerMeta;
     private readonly Button _collapseButton;
     private readonly EditorIconRect _collapseIcon;
     private readonly Button _closeButton;
@@ -52,7 +64,7 @@ public partial class EditorHudPanel : PanelContainer
         _headerRow = new HBoxContainer { Name = "HeaderRow", MouseFilter = MouseFilterEnum.Ignore };
         _headerBar.AddChild(_headerRow);
 
-        _headerIcon = new EditorIconRect(EditorIconId.ToolNone, 14f, EditorHudPalette.Accent) { Visible = false };
+        _headerIcon = new EditorIconRect(EditorIconId.ToolNone, 13f, EditorHudPalette.DimText) { Visible = false };
         _headerRow.AddChild(_headerIcon);
 
         _headerTitle = new Label
@@ -63,6 +75,15 @@ public partial class EditorHudPanel : PanelContainer
             MouseFilter = MouseFilterEnum.Ignore,
         };
         _headerRow.AddChild(_headerTitle);
+
+        _headerMeta = new Label
+        {
+            Name = "HeaderMeta",
+            VerticalAlignment = VerticalAlignment.Center,
+            MouseFilter = MouseFilterEnum.Ignore,
+            Visible = false,
+        };
+        _headerRow.AddChild(_headerMeta);
 
         _collapseIcon = new EditorIconRect(EditorIconId.ChevronDown, 12f, EditorHudPalette.DimText);
         _collapseButton = MakeHeaderIconButton("Collapse", _collapseIcon, () => SetCollapsed(!IsCollapsed));
@@ -114,7 +135,7 @@ public partial class EditorHudPanel : PanelContainer
     /// <summary>Raised whenever <see cref="SetCollapsed"/> toggles the collapsed state.</summary>
     public event Action<bool>? CollapsedChanged;
 
-    /// <summary>Configure (or update) the panel's optional header bar.</summary>
+    /// <summary>Configure (or update) the panel's optional <c>h3</c> header bar.</summary>
     public void ConfigureHeader(
         string title,
         EditorIconId? icon = null,
@@ -128,7 +149,7 @@ public partial class EditorHudPanel : PanelContainer
         _onClose = onClose;
 
         _headerBar.Visible = true;
-        _headerTitle.Text = title;
+        _headerTitle.Text = title.ToUpperInvariant();
 
         if (icon.HasValue)
         {
@@ -147,7 +168,15 @@ public partial class EditorHudPanel : PanelContainer
     }
 
     /// <summary>Update the header title text without rebuilding controls.</summary>
-    public void SetHeaderTitle(string title) => _headerTitle.Text = title;
+    public void SetHeaderTitle(string title) => _headerTitle.Text = title.ToUpperInvariant();
+
+    /// <summary>Show a dim right-aligned subtitle in the header bar (e.g. <c>"18 installed"</c>, <c>"1 brush"</c>).</summary>
+    public void SetHeaderMeta(string? meta)
+    {
+        string text = meta ?? string.Empty;
+        _headerMeta.Text = text;
+        _headerMeta.Visible = text.Length > 0;
+    }
 
     /// <summary>Use elevated styling (stronger border and drop shadow) for popovers or floating panels.</summary>
     public void SetRaised(bool raised)
@@ -224,30 +253,35 @@ public partial class EditorHudPanel : PanelContainer
 
     protected virtual void ApplyPanelChrome()
     {
-        // Outer container holds zero content margin when a header is present so the header fills flush to
-        // the top rim; padding lives on _bodyMargin instead.
+        // Outer container holds zero content margin so headers or docked bars fill flush to the rim;
+        // padding (.panel.pad: 10px 12px) lives on _bodyMargin instead.
         AddThemeStyleboxOverride(
             EditorHudStyle.PropPanel,
             EditorHudStyle.MakePanelBox(_hudScale, _raised, padH: 0f, padV: 0f));
 
-        int pad = EditorHudStyle.Px(8, _hudScale);
-        SetBodyPadding(pad, pad);
+        SetBodyPadding(EditorHudStyle.Px(12, _hudScale), EditorHudStyle.Px(10, _hudScale));
         Body.AddThemeConstantOverride(EditorHudStyle.PropSeparation, EditorHudStyle.Px(6, _hudScale));
 
         if (_hasHeader)
         {
             _headerBar.AddThemeStyleboxOverride(EditorHudStyle.PropPanel, EditorHudStyle.MakeHeaderBox(_hudScale, IsCollapsed));
             _headerRow.AddThemeConstantOverride(EditorHudStyle.PropSeparation, EditorHudStyle.Px(6, _hudScale));
-            _headerIcon.IconSize = EditorHudStyle.Px(14, _hudScale);
+            _headerIcon.IconSize = EditorHudStyle.Px(13, _hudScale);
+            _headerIcon.IconColor = EditorHudPalette.DimText;
             _headerTitle.AddThemeFontSizeOverride(EditorHudStyle.PropFontSize, EditorHudStyle.Px(EditorHudStyle.BaseHeaderFontSize, _hudScale));
-            _headerTitle.AddThemeColorOverride(EditorHudStyle.PropFontColor, EditorHudPalette.Bright);
+            _headerTitle.AddThemeColorOverride(EditorHudStyle.PropFontColor, EditorHudPalette.DimText);
             if (EditorHudStyle.BoldFont is { } bold)
                 _headerTitle.AddThemeFontOverride(EditorHudStyle.PropFont, bold);
 
-            int btnSize = EditorHudStyle.Px(20, _hudScale);
+            _headerMeta.AddThemeFontSizeOverride(EditorHudStyle.PropFontSize, EditorHudStyle.Px(EditorHudStyle.BaseSmallFontSize, _hudScale));
+            _headerMeta.AddThemeColorOverride(EditorHudStyle.PropFontColor, EditorHudPalette.DimText);
+            if (EditorHudStyle.BodyFont is { } body)
+                _headerMeta.AddThemeFontOverride(EditorHudStyle.PropFont, body);
+
+            int btnSize = EditorHudStyle.Px(18, _hudScale);
             _collapseButton.CustomMinimumSize = new Vector2(btnSize, btnSize);
             _closeButton.CustomMinimumSize = new Vector2(btnSize, btnSize);
-            _collapseIcon.IconSize = EditorHudStyle.Px(12, _hudScale);
+            _collapseIcon.IconSize = EditorHudStyle.Px(11, _hudScale);
         }
     }
 
@@ -282,7 +316,7 @@ public partial class EditorHudPanel : PanelContainer
             Flat = true,
             FocusMode = FocusModeEnum.None,
             MouseDefaultCursorShape = CursorShape.PointingHand,
-            CustomMinimumSize = new Vector2(20, 20),
+            CustomMinimumSize = new Vector2(18, 18),
         };
         var center = new CenterContainer { MouseFilter = MouseFilterEnum.Ignore };
         center.SetAnchorsAndOffsetsPreset(LayoutPreset.FullRect);
@@ -294,9 +328,8 @@ public partial class EditorHudPanel : PanelContainer
 }
 
 /// <summary>
-/// Compact toolbar / tool-rail button combining an optional <see cref="EditorIconRect"/>, label,
-/// optional <see cref="EditorKeyCap"/> badge (static or live-bound via <see cref="Vmap.EditorBinds"/>),
-/// and an orange <see cref="IsActive"/> highlight state (backlog H1).
+/// Compact toolbar / tab / CTA button combining an optional <see cref="EditorIconRect"/>, label,
+/// optional <see cref="EditorKeyCap"/> badge, and <see cref="EditorButtonRole"/> styling matching <c>mock.css</c>.
 /// </summary>
 public sealed partial class EditorHudButton : Button
 {
@@ -310,6 +343,8 @@ public sealed partial class EditorHudButton : Button
     private bool _hasKeyCap;
     private bool _isActive;
     private bool _compact;
+    private EditorButtonRole _role = EditorButtonRole.Default;
+    private EditorSegmentPosition? _segmentPos;
     private float _hudScale = 1f;
     private Vector2 _lastAutoMin;
     private Vector2 _userMinFloor;
@@ -332,7 +367,7 @@ public sealed partial class EditorHudButton : Button
         };
         _margin.AddChild(_content);
 
-        _icon = new EditorIconRect(EditorIconId.ToolNone, 16f, EditorHudPalette.Text) { Visible = false };
+        _icon = new EditorIconRect(EditorIconId.ToolNone, 15f, EditorHudPalette.Text) { Visible = false };
         _content.AddChild(_icon);
 
         _label = new Label
@@ -343,7 +378,7 @@ public sealed partial class EditorHudButton : Button
         };
         _content.AddChild(_label);
 
-        _keyCap = new EditorKeyCap { Visible = false };
+        _keyCap = new EditorKeyCap { Visible = false, Compact = true };
         _content.AddChild(_keyCap);
 
         _margin.MinimumSizeChanged += SyncMinimumSize;
@@ -385,6 +420,30 @@ public sealed partial class EditorHudButton : Button
         ApplyVisuals();
     }
 
+    /// <summary>Visual role matching <c>mock.css</c> (<c>.btn</c>, <c>.btn.primary</c>, <c>.btn.ghost</c>, tabs, flat slots).</summary>
+    public EditorButtonRole Role
+    {
+        get => _role;
+        set
+        {
+            if (_role == value) return;
+            _role = value;
+            ApplyVisuals();
+        }
+    }
+
+    /// <summary>When set, joins corners cleanly inside an <see cref="EditorSegmentedControl"/>.</summary>
+    internal EditorSegmentPosition? SegmentPosition
+    {
+        get => _segmentPos;
+        set
+        {
+            if (_segmentPos == value) return;
+            _segmentPos = value;
+            ApplyVisuals();
+        }
+    }
+
     /// <summary>When true, renders the button with Xonotic orange active highlight chrome.</summary>
     public bool IsActive
     {
@@ -397,7 +456,7 @@ public sealed partial class EditorHudButton : Button
         }
     }
 
-    /// <summary>Compact padding mode for dense tool rails and segmented pill strips.</summary>
+    /// <summary>Compact padding mode (<c>.btn.sm</c>: 22px height, 11.5px font) for dense strips and action rows.</summary>
     public bool Compact
     {
         get => _compact;
@@ -475,11 +534,6 @@ public sealed partial class EditorHudButton : Button
     public override Vector2 _GetMinimumSize()
         => _margin is null ? base._GetMinimumSize() : _margin.GetCombinedMinimumSize();
 
-    /// <summary>
-    /// Godot 4's native C++ <c>Button::get_minimum_size()</c> does not invoke script <c>_GetMinimumSize</c>,
-    /// so we mirror the child <see cref="MarginContainer"/>'s combined minimum size into
-    /// <see cref="Control.CustomMinimumSize"/> whenever content, scale, or theme fonts update.
-    /// </summary>
     private void SyncMinimumSize()
     {
         if (_margin is null)
@@ -501,53 +555,108 @@ public sealed partial class EditorHudButton : Button
         UpdateMinimumSize();
     }
 
+    private StyleBoxFlat BuildBox(EditorButtonVisualState state)
+        => _segmentPos.HasValue
+            ? EditorHudStyle.MakeSegmentBox(state, _segmentPos.Value, _hudScale, 0f, 0f)
+            : EditorHudStyle.MakeButtonBox(state, _hudScale, 0f, 0f);
+
     private void ApplyVisuals()
     {
-        // Zero content margin on the button StyleBox itself because _margin supplies the exact padding.
-        EditorButtonVisualState normalState = _isActive ? EditorButtonVisualState.Active : EditorButtonVisualState.Normal;
-        EditorButtonVisualState hoverState = _isActive ? EditorButtonVisualState.ActiveHover : EditorButtonVisualState.Hover;
+        (EditorButtonVisualState normalState, EditorButtonVisualState hoverState, EditorButtonVisualState pressedState) = _role switch
+        {
+            EditorButtonRole.Primary => (EditorButtonVisualState.Primary, EditorButtonVisualState.PrimaryHover, EditorButtonVisualState.PrimaryPressed),
+            EditorButtonRole.Blue => (EditorButtonVisualState.Blue, EditorButtonVisualState.BlueHover, EditorButtonVisualState.Blue),
+            EditorButtonRole.Ghost => _isActive
+                ? (EditorButtonVisualState.Active, EditorButtonVisualState.ActiveHover, EditorButtonVisualState.Pressed)
+                : (EditorButtonVisualState.Ghost, EditorButtonVisualState.GhostHover, EditorButtonVisualState.Pressed),
+            EditorButtonRole.Flat => _isActive
+                ? (EditorButtonVisualState.Active, EditorButtonVisualState.ActiveHover, EditorButtonVisualState.Pressed)
+                : (EditorButtonVisualState.Flat, EditorButtonVisualState.FlatHover, EditorButtonVisualState.Pressed),
+            EditorButtonRole.TopTab => _isActive
+                ? (EditorButtonVisualState.TopTabActive, EditorButtonVisualState.TopTabActive, EditorButtonVisualState.TopTabActive)
+                : (EditorButtonVisualState.TopTab, EditorButtonVisualState.TopTabHover, EditorButtonVisualState.TopTabActive),
+            EditorButtonRole.UnderlineTab => _isActive
+                ? (EditorButtonVisualState.UnderlineTabActive, EditorButtonVisualState.UnderlineTabActive, EditorButtonVisualState.UnderlineTabActive)
+                : (EditorButtonVisualState.UnderlineTab, EditorButtonVisualState.UnderlineTabHover, EditorButtonVisualState.UnderlineTabActive),
+            _ => _isActive
+                ? (EditorButtonVisualState.Active, EditorButtonVisualState.ActiveHover, EditorButtonVisualState.Pressed)
+                : (EditorButtonVisualState.Normal, EditorButtonVisualState.Hover, EditorButtonVisualState.Pressed),
+        };
 
-        AddThemeStyleboxOverride(EditorHudStyle.PropNormal, EditorHudStyle.MakeButtonBox(normalState, _hudScale, 0f, 0f));
-        AddThemeStyleboxOverride(EditorHudStyle.PropHover, EditorHudStyle.MakeButtonBox(hoverState, _hudScale, 0f, 0f));
-        AddThemeStyleboxOverride(EditorHudStyle.PropPressed, EditorHudStyle.MakeButtonBox(EditorButtonVisualState.Pressed, _hudScale, 0f, 0f));
-        AddThemeStyleboxOverride(EditorHudStyle.PropDisabled, EditorHudStyle.MakeButtonBox(EditorButtonVisualState.Disabled, _hudScale, 0f, 0f));
-        AddThemeStyleboxOverride(EditorHudStyle.PropFocus, EditorHudStyle.MakeButtonBox(hoverState, _hudScale, 0f, 0f));
+        AddThemeStyleboxOverride(EditorHudStyle.PropNormal, BuildBox(normalState));
+        AddThemeStyleboxOverride(EditorHudStyle.PropHover, BuildBox(hoverState));
+        AddThemeStyleboxOverride(EditorHudStyle.PropPressed, BuildBox(pressedState));
+        AddThemeStyleboxOverride(EditorHudStyle.PropDisabled, BuildBox(EditorButtonVisualState.Disabled));
+        AddThemeStyleboxOverride(EditorHudStyle.PropFocus, BuildBox(hoverState));
 
-        int padH = EditorHudStyle.Px(_compact ? 6f : 9f, _hudScale);
-        int padV = EditorHudStyle.Px(_compact ? 4f : 5f, _hudScale);
+        (float padHBase, float padVBase, float sepBase, float iconBase, float fontBase) = _role switch
+        {
+            EditorButtonRole.TopTab => (12f, 0f, 7f, 15f, 13f),
+            EditorButtonRole.UnderlineTab => (10f, 5f, 6f, 14f, 12f),
+            EditorButtonRole.Flat when !_label.Visible && !_hasKeyCap => (4f, 4f, 0f, 18f, 12f),
+            EditorButtonRole.Primary => (_compact ? 10f : 12f, _compact ? 4f : 5f, 6f, 14f, _compact ? 12f : 13f),
+            _ when _compact => (8f, 3f, 5f, 14f, 11.5f),
+            _ => (12f, 5f, 7f, 15f, 12.5f),
+        };
+
+        int padH = EditorHudStyle.Px(padHBase, _hudScale);
+        int padV = padVBase > 0f ? EditorHudStyle.Px(padVBase, _hudScale) : 0;
         _margin.AddThemeConstantOverride(EditorHudStyle.PropMarginLeft, padH);
         _margin.AddThemeConstantOverride(EditorHudStyle.PropMarginRight, padH);
         _margin.AddThemeConstantOverride(EditorHudStyle.PropMarginTop, padV);
         _margin.AddThemeConstantOverride(EditorHudStyle.PropMarginBottom, padV);
-        _content.AddThemeConstantOverride(EditorHudStyle.PropSeparation, EditorHudStyle.Px(_compact ? 5f : 6f, _hudScale));
+        _content.AddThemeConstantOverride(EditorHudStyle.PropSeparation, sepBase > 0f ? EditorHudStyle.Px(sepBase, _hudScale) : 0);
 
-        _icon.IconSize = EditorHudStyle.Px(_compact ? 14f : 16f, _hudScale);
-        _icon.IconColor = _isActive ? EditorHudPalette.Accent : EditorHudPalette.Text;
+        _icon.IconSize = EditorHudStyle.Px(iconBase, _hudScale);
+        Color iconColor = _role switch
+        {
+            EditorButtonRole.Primary or EditorButtonRole.Blue => EditorHudPalette.Bright,
+            EditorButtonRole.TopTab => _isActive ? EditorHudPalette.Bright : EditorHudPalette.DimText,
+            EditorButtonRole.UnderlineTab => _isActive ? EditorHudPalette.Bright : EditorHudPalette.DimText,
+            EditorButtonRole.Flat => _isActive ? EditorHudPalette.Bright : EditorHudPalette.DimText,
+            _ => _isActive ? EditorHudPalette.Accent : EditorHudPalette.Text,
+        };
+        _icon.IconColor = iconColor;
 
-        _label.AddThemeFontSizeOverride(EditorHudStyle.PropFontSize, EditorHudStyle.Px(EditorHudStyle.BaseBodyFontSize, _hudScale));
-        _label.AddThemeColorOverride(EditorHudStyle.PropFontColor, _isActive ? EditorHudPalette.Bright : EditorHudPalette.Text);
-        if (_isActive && EditorHudStyle.BoldFont is { } bold)
+        Color labelColor = _role switch
+        {
+            EditorButtonRole.Primary or EditorButtonRole.Blue => EditorHudPalette.Bright,
+            EditorButtonRole.TopTab or EditorButtonRole.UnderlineTab => _isActive ? EditorHudPalette.Bright : EditorHudPalette.DimText,
+            _ => _isActive ? EditorHudPalette.Bright : EditorHudPalette.Text,
+        };
+        _label.AddThemeFontSizeOverride(EditorHudStyle.PropFontSize, EditorHudStyle.Px(fontBase, _hudScale));
+        _label.AddThemeColorOverride(EditorHudStyle.PropFontColor, labelColor);
+        bool useBold = _role is EditorButtonRole.Primary or EditorButtonRole.Blue
+            || (_isActive && _role is EditorButtonRole.TopTab or EditorButtonRole.Default);
+        if (useBold && EditorHudStyle.BoldFont is { } bold)
             _label.AddThemeFontOverride(EditorHudStyle.PropFont, bold);
         else if (EditorHudStyle.BodyFont is { } body)
             _label.AddThemeFontOverride(EditorHudStyle.PropFont, body);
 
+        _keyCap.Compact = true;
         _keyCap.HudScale = _hudScale;
+        _keyCap.Modulate = _role == EditorButtonRole.TopTab && !_isActive
+            ? new Color(1f, 1f, 1f, 0.75f)
+            : Colors.White;
         SyncMinimumSize();
     }
 }
 
 /// <summary>
-/// Compact pill-shaped status chip with an optional icon, text label, semantic <see cref="EditorTone"/>,
-/// and optional click handler (backlog H1).
+/// Compact pill-shaped status chip (<c>.chip</c>) or borderless inline status-bar item (<c>.status .item</c>)
+/// with optional leading status dot, icon, semantic <see cref="EditorTone"/>, and click handler (backlog H1).
 /// </summary>
 public sealed partial class EditorHudChip : PanelContainer
 {
     private readonly HBoxContainer _row;
+    private readonly Panel _dot;
     private readonly EditorIconRect _icon;
     private readonly Label _label;
 
     private EditorTone _tone = EditorTone.Neutral;
     private bool _filled;
+    private bool _flat;
+    private bool _showDot;
     private bool _hovered;
     private float _hudScale = 1f;
     private Action? _clicked;
@@ -559,6 +668,15 @@ public sealed partial class EditorHudChip : PanelContainer
 
         _row = new HBoxContainer { MouseFilter = MouseFilterEnum.Ignore };
         AddChild(_row);
+
+        _dot = new Panel
+        {
+            Name = "Dot",
+            Visible = false,
+            SizeFlagsVertical = SizeFlags.ShrinkCenter,
+            MouseFilter = MouseFilterEnum.Ignore,
+        };
+        _row.AddChild(_dot);
 
         _icon = new EditorIconRect(EditorIconId.StatusOk, 13f, EditorHudPalette.DimText) { Visible = false };
         _row.AddChild(_icon);
@@ -594,6 +712,31 @@ public sealed partial class EditorHudChip : PanelContainer
         }
         Clicked = onClick;
         ApplyVisuals();
+    }
+
+    /// <summary>When true, renders borderless and transparent at rest (matching <c>.status .item</c>).</summary>
+    public bool Flat
+    {
+        get => _flat;
+        set
+        {
+            if (_flat == value) return;
+            _flat = value;
+            ApplyVisuals();
+        }
+    }
+
+    /// <summary>When true, renders a 7px coloured status indicator dot before the text (matching <c>.chip .dot</c>).</summary>
+    public bool ShowDot
+    {
+        get => _showDot;
+        set
+        {
+            if (_showDot == value) return;
+            _showDot = value;
+            _dot.Visible = _showDot;
+            ApplyVisuals();
+        }
     }
 
     /// <summary>Optional click callback. When set, the chip shows a pointer cursor and hover highlight.</summary>
@@ -670,17 +813,32 @@ public sealed partial class EditorHudChip : PanelContainer
         Color accent = EditorHudPalette.ForTone(_tone);
         AddThemeStyleboxOverride(
             EditorHudStyle.PropPanel,
-            EditorHudStyle.MakeChipBox(accent, _hudScale, _filled, _hovered));
+            EditorHudStyle.MakeChipBox(accent, _hudScale, _filled, _hovered, _flat));
 
-        _row.AddThemeConstantOverride(EditorHudStyle.PropSeparation, EditorHudStyle.Px(5, _hudScale));
+        _row.AddThemeConstantOverride(EditorHudStyle.PropSeparation, EditorHudStyle.Px(6, _hudScale));
+
+        if (_showDot)
+        {
+            int dotPx = EditorHudStyle.Px(7, _hudScale);
+            _dot.CustomMinimumSize = new Vector2(dotPx, dotPx);
+            var dotSb = new StyleBoxFlat
+            {
+                BgColor = _tone == EditorTone.Neutral ? EditorHudPalette.FaintText : accent,
+                AntiAliasing = true,
+            };
+            dotSb.SetCornerRadiusAll(Math.Max(1, dotPx / 2));
+            _dot.AddThemeStyleboxOverride(EditorHudStyle.PropPanel, dotSb);
+        }
+
         _icon.IconSize = EditorHudStyle.Px(13, _hudScale);
         _icon.IconColor = _tone == EditorTone.Neutral ? EditorHudPalette.DimText : accent;
 
         _label.AddThemeFontSizeOverride(EditorHudStyle.PropFontSize, EditorHudStyle.Px(EditorHudStyle.BaseCaptionFontSize, _hudScale));
-        _label.AddThemeColorOverride(
-            EditorHudStyle.PropFontColor,
-            _tone == EditorTone.Neutral ? EditorHudPalette.Text : EditorHudPalette.Bright);
-        if (_filled && EditorHudStyle.BoldFont is { } bold)
+        Color textColor = _flat
+            ? (_tone == EditorTone.Neutral ? EditorHudPalette.Text : accent)
+            : (_tone == EditorTone.Neutral ? EditorHudPalette.Text : EditorHudPalette.Bright);
+        _label.AddThemeColorOverride(EditorHudStyle.PropFontColor, textColor);
+        if (_filled && !_flat && EditorHudStyle.BoldFont is { } bold)
             _label.AddThemeFontOverride(EditorHudStyle.PropFont, bold);
         else if (EditorHudStyle.BodyFont is { } body)
             _label.AddThemeFontOverride(EditorHudStyle.PropFont, body);
@@ -696,13 +854,14 @@ public readonly record struct EditorSegmentItem(
     string? Tooltip = null);
 
 /// <summary>
-/// Mutually-exclusive horizontal pill strip for mode bars and workspace switchers (backlog H1, used by H2/H3).
+/// Connected mutually-exclusive horizontal strip matching <c>.seg</c> in <c>mock.css</c> (backlog H1, used by H2/H3).
 /// </summary>
 public sealed partial class EditorSegmentedControl : HBoxContainer
 {
     private readonly List<(string Id, EditorHudButton Button)> _buttons = new();
     private string _selectedId = string.Empty;
     private float _hudScale = 1f;
+    private EditorButtonRole _itemRole = EditorButtonRole.Default;
 
     public EditorSegmentedControl()
     {
@@ -713,6 +872,25 @@ public sealed partial class EditorSegmentedControl : HBoxContainer
 
     /// <summary>Identifier of the currently active segment, or empty if none is selected.</summary>
     public string SelectedId => _selectedId;
+
+    /// <summary>Optional role override for child segment buttons (e.g. <see cref="EditorButtonRole.UnderlineTab"/>).</summary>
+    public EditorButtonRole ItemRole
+    {
+        get => _itemRole;
+        set
+        {
+            if (_itemRole == value) return;
+            _itemRole = value;
+            ApplySpacing();
+            for (int i = 0; i < _buttons.Count; i++)
+            {
+                _buttons[i].Button.Role = _itemRole;
+                _buttons[i].Button.SegmentPosition = _itemRole == EditorButtonRole.Default
+                    ? ResolvePosition(i, _buttons.Count)
+                    : null;
+            }
+        }
+    }
 
     /// <summary>Raised when the user clicks a different segment (or <see cref="Select"/> is called with <c>notify: true</c>).</summary>
     public event Action<string>? SelectionChanged;
@@ -748,6 +926,8 @@ public sealed partial class EditorSegmentedControl : HBoxContainer
             string id = item.Id;
             var btn = new EditorHudButton(item.Label, item.Icon, item.KeyHint, compact: true, scale: _hudScale)
             {
+                Role = _itemRole,
+                SegmentPosition = _itemRole == EditorButtonRole.Default ? ResolvePosition(i, items.Count) : null,
                 TooltipText = item.Tooltip ?? string.Empty,
                 IsActive = string.Equals(id, _selectedId, StringComparison.Ordinal),
             };
@@ -771,5 +951,15 @@ public sealed partial class EditorSegmentedControl : HBoxContainer
     }
 
     private void ApplySpacing()
-        => AddThemeConstantOverride(EditorHudStyle.PropSeparation, EditorHudStyle.Px(3, _hudScale));
+        => AddThemeConstantOverride(
+            EditorHudStyle.PropSeparation,
+            _itemRole == EditorButtonRole.UnderlineTab ? EditorHudStyle.Px(2, _hudScale) : 0);
+
+    private static EditorSegmentPosition ResolvePosition(int index, int count)
+    {
+        if (count <= 1) return EditorSegmentPosition.Only;
+        if (index == 0) return EditorSegmentPosition.First;
+        if (index == count - 1) return EditorSegmentPosition.Last;
+        return EditorSegmentPosition.Middle;
+    }
 }

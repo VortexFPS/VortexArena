@@ -466,16 +466,16 @@ public sealed partial class EditorOrthoCanvas : Control
             DrawCameraMarker(canvas);
         }
 
-        // 4) Coordinate rulers along top & left edges (drawn on top so world lines never bleed over text)
-        DrawRulers(canvas, bodyFont);
+        // 4) Coordinate rulers along top & left edges (monospace 9.5px matching 04-radiant.html)
+        DrawRulers(canvas, EditorHudStyle.MonoFont ?? bodyFont);
 
         // 5) Pane title bar
         DrawHeaderBar(boldFont, bodyFont);
 
-        // 6) Crisp outer border
+        // 6) Crisp outer border (2px orange outline on active pane matching .pane.act)
         bool activeBorder = _hovered || Interaction.ActiveDragAxis == Viewport.Axis;
-        Color borderColor = activeBorder ? EditorHudPalette.AccentBorder : EditorHudPalette.Border;
-        DrawRect(new Rect2(0.5f, 0.5f, Size.X - 1f, Size.Y - 1f), borderColor, filled: false, width: 1f);
+        Color borderColor = activeBorder ? EditorHudPalette.Accent : EditorHudPalette.Border;
+        DrawRect(new Rect2(0.5f, 0.5f, Size.X - 1f, Size.Y - 1f), borderColor, filled: false, width: activeBorder ? 2f : 1f);
     }
 
     private void DrawGrid(Rect2D canvas)

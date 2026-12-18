@@ -53,6 +53,12 @@ public abstract partial class HudPanel : Control
     /// </summary>
     public static bool EditorSession { get; set; }
 
+    /// <summary>
+    /// True specifically while free-flying in the map editor (not during F9 Playtest). Used to suppress
+    /// debug-default position/FPS overlays that collide with the editor's own coordinate and status bar.
+    /// </summary>
+    public static bool EditorFreeFly { get; set; }
+
     protected static Font Font => HudFont ?? ThemeDB.FallbackFont;
 
     // ---- compile-time defaults kept for method signatures (the live values come from Cfg) ----

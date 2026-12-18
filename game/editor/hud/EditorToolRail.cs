@@ -21,13 +21,13 @@ namespace VortexArena.Game.Editor.Hud;
 public sealed partial class EditorToolRail : EditorHudPanel
 {
     public const float RailLeftPx = 10f;
-    public const float RailTopPx = 92f;
-    public const float RailPadPx = 4f;
-    public const float ButtonWidthPx = 36f;
-    public const float ButtonHeightPx = 32f;
+    public const float RailTopPx = 104f;
+    public const float RailPadPx = 5f;
+    public const float ButtonWidthPx = 40f;
+    public const float ButtonHeightPx = 38f;
     public const float ButtonGapPx = 2f;
     public const float DividerHeightPx = 7f;
-    public const float CalloutGapPx = 8f;
+    public const float CalloutGapPx = 10f;
 
     private readonly Action<string>? _executeCommand;
     private readonly List<RailEntry> _entries = new(14);
@@ -115,12 +115,18 @@ public sealed partial class EditorToolRail : EditorHudPanel
         if (toolChanged)
         {
             if (_hasSynced && _entryByTool.TryGetValue(_activeTool, out RailEntry prev))
+            {
                 prev.Button.IsActive = false;
+                prev.KeyBadge.Accent = false;
+            }
 
             _activeTool = activeTool;
 
             if (_entryByTool.TryGetValue(_activeTool, out RailEntry next))
+            {
                 next.Button.IsActive = true;
+                next.KeyBadge.Accent = true;
+            }
 
             EditorToolMeta meta = EditorToolRailModel.GetMeta(_activeTool);
             _descriptionPanel.SetTool(meta);
@@ -164,21 +170,24 @@ public sealed partial class EditorToolRail : EditorHudPanel
             var btn = new EditorHudButton(label: null, icon: meta.Icon, keyHint: null, compact: true, scale: HudScale)
             {
                 Name = $"Tool_{meta.TechnicalName}",
+                Role = EditorButtonRole.Flat,
                 IsActive = meta.Tool == _activeTool,
             };
 
-            // Corner keycap badge anchored bottom-right (hidden when unbound so secondary tools stay clean).
+            // Corner keycap badge (.kbd.sm) anchored bottom-right without covering the tool icon.
             var badge = new EditorKeyCap
             {
                 Name = "KeyBadge",
+                Compact = true,
+                Accent = meta.Tool == _activeTool,
                 MouseFilter = MouseFilterEnum.Ignore,
                 Visible = false,
             };
             badge.SetAnchorsPreset(LayoutPreset.BottomRight);
             badge.GrowHorizontal = GrowDirection.Begin;
             badge.GrowVertical = GrowDirection.Begin;
-            badge.OffsetRight = 1f;
-            badge.OffsetBottom = 1f;
+            badge.OffsetRight = 2f;
+            badge.OffsetBottom = 2f;
             badge.SetCommand(meta.Command);
             btn.AddChild(badge);
 
@@ -229,14 +238,14 @@ public sealed partial class EditorToolRail : EditorHudPanel
 
         int btnW = EditorHudStyle.Px(ButtonWidthPx, s);
         int btnH = EditorHudStyle.Px(ButtonHeightPx, s);
-        float badgeScale = MathF.Max(EditorHudStyle.MinScale, s * 0.78f);
 
         for (int i = 0; i < _entries.Count; i++)
         {
             RailEntry entry = _entries[i];
             entry.Button.HudScale = s;
             entry.Button.CustomMinimumSize = new Vector2(btnW, btnH);
-            entry.KeyBadge.HudScale = badgeScale;
+            entry.KeyBadge.Compact = true;
+            entry.KeyBadge.HudScale = s;
         }
     }
 

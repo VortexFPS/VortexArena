@@ -27,11 +27,11 @@ namespace VortexArena.Game.Decor;
 /// </summary>
 public sealed partial class EditorDecorRefinePanel : Control
 {
-    public const float TopOffsetPx = 86f;
-    public const float BottomMarginPx = EditorStatusBar.BaseHeight + 12f;
+    public const float TopOffsetPx = 102f;
+    public const float BottomMarginPx = EditorStatusBar.BaseHeight + 10f;
     public const float SideMarginPx = 10f;
-    public const float LeftWidthPx = 316f;
-    public const float RightWidthPx = 344f;
+    public const float LeftWidthPx = 304f;
+    public const float RightWidthPx = 330f;
 
     private const string ScopeThisOneId = "this_one";
     private const string ScopeLikeItHereId = "like_it_here";
@@ -199,6 +199,7 @@ public sealed partial class EditorDecorRefinePanel : Control
         _roomStatusChip = new EditorHudChip("Following map style", EditorTone.Neutral, filled: false, scale: _hudScale)
         {
             Name = "RoomOverrideChip",
+            Flat = true,
         };
         _roomContent.AddChild(_roomStatusChip);
 
@@ -586,7 +587,7 @@ public sealed partial class EditorDecorRefinePanel : Control
         _proceedBtn = new EditorHudButton("Finish & compare ›", icon: null, compact: false, scale: _hudScale)
         {
             Name = "ProceedToFinishButton",
-            IsActive = true,
+            Role = EditorButtonRole.Primary,
             SizeFlagsHorizontal = SizeFlags.ExpandFill,
             TooltipText = "Advance to Step 4 — Finish, compare before/after, and playtest",
         };
@@ -1202,24 +1203,13 @@ public sealed partial class EditorDecorRefinePanel : Control
             Action onReset)
         {
             _formatter = formatter;
-            Root = new VBoxContainer { MouseFilter = MouseFilterEnum.Ignore };
+            // Single-line horizontal slider matching Mockup 09's compact room dial rows.
+            Root = new HBoxContainer { MouseFilter = MouseFilterEnum.Ignore };
 
-            var top = new HBoxContainer { MouseFilter = MouseFilterEnum.Ignore };
-            Root.AddChild(top);
+            _title = new Label { Text = title, VerticalAlignment = VerticalAlignment.Center, MouseFilter = MouseFilterEnum.Ignore };
+            Root.AddChild(_title);
 
-            _title = new Label { Text = title, SizeFlagsHorizontal = SizeFlags.ExpandFill, MouseFilter = MouseFilterEnum.Ignore };
-            top.AddChild(_title);
-
-            _value = new Label { HorizontalAlignment = HorizontalAlignment.Right, MouseFilter = MouseFilterEnum.Ignore };
-            top.AddChild(_value);
-
-            _resetBtn = new EditorHudButton("↺", icon: null, compact: true)
-            {
-                Visible = false,
-                TooltipText = $"Reset room '{title}' back to map default",
-            };
-            _resetBtn.Pressed += onReset;
-            top.AddChild(_resetBtn);
+            _value = new Label { HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Center, MouseFilter = MouseFilterEnum.Ignore };
 
             _slider = new HSlider
             {
@@ -1228,6 +1218,7 @@ public sealed partial class EditorDecorRefinePanel : Control
                 Step = step,
                 FocusMode = FocusModeEnum.None,
                 SizeFlagsHorizontal = SizeFlags.ExpandFill,
+                SizeFlagsVertical = SizeFlags.ShrinkCenter,
             };
             _slider.ValueChanged += v =>
             {
@@ -1237,9 +1228,19 @@ public sealed partial class EditorDecorRefinePanel : Control
                     onChanged(fv);
             };
             Root.AddChild(_slider);
+            Root.AddChild(_value);
+
+            _resetBtn = new EditorHudButton("↺", icon: null, compact: true)
+            {
+                Role = EditorButtonRole.Flat,
+                Visible = false,
+                TooltipText = $"Reset room '{title}' back to map default",
+            };
+            _resetBtn.Pressed += onReset;
+            Root.AddChild(_resetBtn);
         }
 
-        public VBoxContainer Root { get; }
+        public HBoxContainer Root { get; }
 
         public void Sync(float value, bool overridden)
         {
@@ -1247,17 +1248,22 @@ public sealed partial class EditorDecorRefinePanel : Control
             _slider.Value = Math.Clamp(value, (float)_slider.MinValue, (float)_slider.MaxValue);
             _value.Text = _formatter((float)_slider.Value);
             _resetBtn.Visible = overridden;
-            _title.AddThemeColorOverride(EditorHudStyle.PropFontColor, overridden ? EditorHudPalette.Bright : EditorHudPalette.FaintText);
+            _title.AddThemeColorOverride(EditorHudStyle.PropFontColor, overridden ? EditorHudPalette.Bright : EditorHudPalette.DimText);
             _value.AddThemeColorOverride(EditorHudStyle.PropFontColor, overridden ? EditorHudPalette.Accent : EditorHudPalette.DimText);
             _suppress = false;
         }
 
         public void ApplyScale(float scale)
         {
-            Root.AddThemeConstantOverride(EditorHudStyle.PropSeparation, EditorHudStyle.Px(1, scale));
-            int px = EditorHudStyle.Px(EditorHudStyle.BaseKeyFontSize, scale);
+            Root.AddThemeConstantOverride(EditorHudStyle.PropSeparation, EditorHudStyle.Px(6, scale));
+            int px = EditorHudStyle.Px(EditorHudStyle.BaseCaptionFontSize, scale);
+            int valPx = EditorHudStyle.Px(11.5f, scale);
+            _title.CustomMinimumSize = new Vector2(EditorHudStyle.Px(76, scale), 0f);
             _title.AddThemeFontSizeOverride(EditorHudStyle.PropFontSize, px);
-            _value.AddThemeFontSizeOverride(EditorHudStyle.PropFontSize, px);
+            _value.CustomMinimumSize = new Vector2(EditorHudStyle.Px(38, scale), 0f);
+            _value.AddThemeFontSizeOverride(EditorHudStyle.PropFontSize, valPx);
+            if (EditorHudStyle.MonoFont is { } mono)
+                _value.AddThemeFontOverride(EditorHudStyle.PropFont, mono);
             _resetBtn.HudScale = scale;
         }
     }
@@ -1273,6 +1279,15 @@ public sealed partial class EditorDecorRefinePanel : Control
         public LayerRowView(DecorKitRuleKind kind, float scale, Action<bool> onToggleVisible, Action onReroll)
         {
             Row = new HBoxContainer { MouseFilter = MouseFilterEnum.Ignore };
+
+            // Mockup 09 .lay row: [eye icon] [Layer name] [mono count] [reroll button]
+            _eyeBtn = new EditorHudButton(label: null, EditorIconId.ActionShowAll, compact: true, scale: scale)
+            {
+                Role = EditorButtonRole.Flat,
+                TooltipText = $"Toggle {DecorWorkspaceModel.LayerDisplayName(kind)} visibility in this room",
+            };
+            _eyeBtn.Pressed += () => onToggleVisible(!_visible);
+            Row.AddChild(_eyeBtn);
 
             _nameLabel = new Label
             {
@@ -1292,15 +1307,9 @@ public sealed partial class EditorDecorRefinePanel : Control
             };
             Row.AddChild(_countLabel);
 
-            _eyeBtn = new EditorHudButton("Show", EditorIconId.ActionShowAll, compact: true, scale: scale)
+            _diceBtn = new EditorHudButton("↻", icon: null, compact: true, scale: scale)
             {
-                TooltipText = $"Toggle {DecorWorkspaceModel.LayerDisplayName(kind)} visibility in this room",
-            };
-            _eyeBtn.Pressed += () => onToggleVisible(!_visible);
-            Row.AddChild(_eyeBtn);
-
-            _diceBtn = new EditorHudButton("Roll", icon: null, compact: true, scale: scale)
-            {
+                Role = EditorButtonRole.Flat,
                 TooltipText = $"Re-roll room seed to vary {DecorWorkspaceModel.LayerDisplayName(kind)}",
             };
             _diceBtn.Pressed += onReroll;
@@ -1315,19 +1324,20 @@ public sealed partial class EditorDecorRefinePanel : Control
         {
             _visible = info.Visible;
             _countLabel.Text = info.PieceCount.ToString(CultureInfo.InvariantCulture);
-            _eyeBtn.SetLabel(info.Visible ? "On" : "Off");
             _eyeBtn.SetIcon(info.Visible ? EditorIconId.ActionShowAll : EditorIconId.ActionHide);
-            _eyeBtn.IsActive = info.Visible;
+            _eyeBtn.IsActive = false;
             _nameLabel.AddThemeColorOverride(EditorHudStyle.PropFontColor, info.Visible ? EditorHudPalette.Text : EditorHudPalette.FaintText);
         }
 
         public void ApplyScale(float scale)
         {
-            Row.AddThemeConstantOverride(EditorHudStyle.PropSeparation, EditorHudStyle.Px(4, scale));
+            Row.AddThemeConstantOverride(EditorHudStyle.PropSeparation, EditorHudStyle.Px(6, scale));
             int px = EditorHudStyle.Px(EditorHudStyle.BaseCaptionFontSize, scale);
             _nameLabel.AddThemeFontSizeOverride(EditorHudStyle.PropFontSize, px);
-            _countLabel.AddThemeFontSizeOverride(EditorHudStyle.PropFontSize, px);
+            _countLabel.AddThemeFontSizeOverride(EditorHudStyle.PropFontSize, EditorHudStyle.Px(11, scale));
             _countLabel.AddThemeColorOverride(EditorHudStyle.PropFontColor, EditorHudPalette.DimText);
+            if (EditorHudStyle.MonoFont is { } mono)
+                _countLabel.AddThemeFontOverride(EditorHudStyle.PropFont, mono);
             _eyeBtn.HudScale = scale;
             _diceBtn.HudScale = scale;
         }

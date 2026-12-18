@@ -24,7 +24,7 @@ namespace VortexArena.Game.Editor.Hud;
 public sealed partial class EditorShapeBuilderCard : EditorHudPanel
 {
     public const float BaseWidthPx = 304f;
-    public const float TopOffsetPx = 92f;
+    public const float TopOffsetPx = 104f;
     public const float RightMarginPx = 10f;
 
     private static readonly StringName PropHSeparation = new("h_separation");
@@ -391,6 +391,7 @@ public sealed partial class EditorShapeBuilderCard : EditorHudPanel
             scale: HudScale)
         {
             Name = "FitBadge",
+            Flat = true,
             SizeFlagsHorizontal = SizeFlags.ExpandFill,
         };
         Body.AddChild(_fitBadge);
@@ -402,6 +403,7 @@ public sealed partial class EditorShapeBuilderCard : EditorHudPanel
         _placeBtn = new EditorHudButton("Place", EditorIconId.StatusOk, keyHint: "Enter", compact: false, scale: HudScale)
         {
             Name = "PlaceButton",
+            Role = EditorButtonRole.Primary,
             IsActive = true,
             SizeFlagsHorizontal = SizeFlags.ExpandFill,
             TooltipText = "Commit shape into map as one undoable op (Enter)",
@@ -780,7 +782,9 @@ public sealed partial class EditorShapeBuilderCard : EditorHudPanel
         foreach (LineEdit input in _inputs)
         {
             input.CustomMinimumSize = new Vector2(EditorHudStyle.Px(46, s), inputH);
-            input.AddThemeFontSizeOverride(EditorHudStyle.PropFontSize, bodyPx);
+            input.AddThemeFontSizeOverride(EditorHudStyle.PropFontSize, captionPx);
+            if (EditorHudStyle.MonoFont is { } mono)
+                input.AddThemeFontOverride(EditorHudStyle.PropFont, mono);
         }
 
         foreach (EditorHudButton btn in new[]

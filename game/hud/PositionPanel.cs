@@ -95,6 +95,11 @@ public partial class PositionPanel : HudPanel
     /// changed the cvar from its default (so devs always see it, releases stay opt-in) — mirrors FpsPanel.</summary>
     private static int ShowMode()
     {
+        // While free-flying in the map editor, the editor status bar already displays live Quake X/Y/Z
+        // coordinates cleanly at bottom-center; suppressing this overlay avoids overlapping the Saved badge.
+        if (EditorFreeFly)
+            return 0;
+
         int mode = ShowToggleMode("showposition", "cl_showposition");
         if (mode != 0)
             return mode;

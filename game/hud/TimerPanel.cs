@@ -363,6 +363,8 @@ public partial class TimerPanel : HudPanel
 
     protected override void DrawPanel()
     {
+        if (EditorSession) return;   // no match clock in an editor session (editor top bar owns this strip)
+
         // Self-blank: draw NOTHING (not even the skin frame) until the match/net layer feeds state. Prevents a
         // bogus count-up clock on a pure --connect client / GameDemo where the panel is auto-discovered but
         // never wired (contract §6).

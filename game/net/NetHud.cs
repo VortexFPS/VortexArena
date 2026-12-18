@@ -34,7 +34,11 @@ public sealed partial class NetHud : Control
     /// a transient confirmation that pairs with the predicted shot), but is also gated so the ring doesn't double
     /// up with the skinned crosshair's own hit/fire feedback.
     /// </summary>
+    /// <summary>When true, hides both the lightweight crosshair and the health/armor readout.</summary>
     public bool SuppressCrosshairAndHealth { get; set; }
+
+    /// <summary>When true, hides only the lower-left health/armor readout (e.g. while flying in the map editor).</summary>
+    public bool SuppressHealth { get; set; }
 
     // ---- crosshair geometry (the vector fallback, in pixels — matches CrosshairPanel's defaults) ----
     private const float GapPixels = 5f;
@@ -80,8 +84,8 @@ public sealed partial class NetHud : Control
             _fireRing = Mathf.Max(0f, _fireRing - (float)delta / FireDecay);
 
         // Position the stats label in the lower-left and refresh its text from the net stats. Suppressed while
-        // the skinned HealthArmorPanel owns the readout (a local Player is present) so the two don't stack.
-        if (Net is { Accepted: true } && !SuppressCrosshairAndHealth)
+        // the skinned HealthArmorPanel owns the readout (a local Player is present) or while editing a map.
+        if (Net is { Accepted: true } && !SuppressCrosshairAndHealth && !SuppressHealth)
         {
             _stats.Text = $"♥ {Mathf.Max(0, Net.Health)}    ▩ {Mathf.Max(0, Net.Armor)}";
             _stats.Visible = true;

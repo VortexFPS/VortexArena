@@ -157,20 +157,22 @@ public sealed partial class EditorRadiantChrome : EditorHudPanel
             return;
 
         float s = HudScale;
-        AddThemeStyleboxOverride(EditorHudStyle.PropPanel, EditorHudStyle.MakeDockedBarBox(topEdge: true, s));
-        SetBodyPadding(EditorHudStyle.Px(6, s), EditorHudStyle.Px(3, s));
+        var chromeBox = EditorHudStyle.MakeDockedBarBox(topEdge: true, s);
+        chromeBox.BgColor = new Color(10f / 255f, 16f / 255f, 27f / 255f, 0.98f);
+        AddThemeStyleboxOverride(EditorHudStyle.PropPanel, chromeBox);
+        SetBodyPadding(EditorHudStyle.Px(8, s), EditorHudStyle.Px(2, s));
 
-        _stack.AddThemeConstantOverride(EditorHudStyle.PropSeparation, EditorHudStyle.Px(3, s));
+        _stack.AddThemeConstantOverride(EditorHudStyle.PropSeparation, EditorHudStyle.Px(2, s));
         _menuRow.AddThemeConstantOverride(EditorHudStyle.PropSeparation, EditorHudStyle.Px(2, s));
-        _toolbarFlow.AddThemeConstantOverride(PropHSeparation, EditorHudStyle.Px(3, s));
-        _toolbarFlow.AddThemeConstantOverride(PropVSeparation, EditorHudStyle.Px(3, s));
+        _toolbarFlow.AddThemeConstantOverride(PropHSeparation, EditorHudStyle.Px(2, s));
+        _toolbarFlow.AddThemeConstantOverride(PropVSeparation, EditorHudStyle.Px(2, s));
 
-        int menuFontPx = EditorHudStyle.Px(EditorHudStyle.BaseCaptionFontSize, s);
-        StyleBoxFlat menuNormal = EditorHudStyle.MakeButtonBox(EditorButtonVisualState.Normal, s, padH: 7f, padV: 2f);
-        menuNormal.BgColor = Colors.Transparent;
-        menuNormal.BorderColor = Colors.Transparent;
-        StyleBoxFlat menuHover = EditorHudStyle.MakeButtonBox(EditorButtonVisualState.Hover, s, padH: 7f, padV: 2f);
-        StyleBoxFlat menuPressed = EditorHudStyle.MakeButtonBox(EditorButtonVisualState.Active, s, padH: 7f, padV: 2f);
+        int menuFontPx = EditorHudStyle.Px(12.5f, s);
+        StyleBoxFlat menuNormal = EditorHudStyle.MakeButtonBox(EditorButtonVisualState.Flat, s, padH: 9f, padV: 3f);
+        StyleBoxFlat menuHover = EditorHudStyle.MakeButtonBox(EditorButtonVisualState.Hover, s, padH: 9f, padV: 3f);
+        menuHover.BgColor = EditorHudPalette.InfoSoft;
+        menuHover.BorderColor = Colors.Transparent;
+        StyleBoxFlat menuPressed = EditorHudStyle.MakeButtonBox(EditorButtonVisualState.Active, s, padH: 9f, padV: 3f);
 
         for (int i = 0; i < _menus.Count; i++)
         {
@@ -184,17 +186,19 @@ public sealed partial class EditorRadiantChrome : EditorHudPanel
             mb.AddThemeColorOverride(EditorHudStyle.PropFontHoverColor, EditorHudPalette.Bright);
         }
 
-        int btnSide = EditorHudStyle.Px(26, s);
+        int btnW = EditorHudStyle.Px(30, s);
+        int btnH = EditorHudStyle.Px(28, s);
         for (int i = 0; i < _toolbarButtons.Count; i++)
         {
             EditorHudButton btn = _toolbarButtons[i].Button;
+            btn.Role = EditorButtonRole.Flat;
             btn.HudScale = s;
-            btn.CustomMinimumSize = new Vector2(btnSide, btnSide);
+            btn.CustomMinimumSize = new Vector2(btnW, btnH);
         }
 
-        int divH = EditorHudStyle.Px(18, s);
+        int divH = EditorHudStyle.Px(20, s);
         for (int i = 0; i < _toolbarDividers.Count; i++)
-            _toolbarDividers[i].CustomMinimumSize = new Vector2(EditorHudStyle.Px(4, s), divH);
+            _toolbarDividers[i].CustomMinimumSize = new Vector2(EditorHudStyle.Px(6, s), divH);
     }
 
     private void BuildMenuBar()

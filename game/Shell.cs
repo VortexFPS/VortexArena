@@ -476,13 +476,15 @@ public partial class Shell : Node
         _menu.DisconnectRequested += ReturnToMainMenu;
         _menu.VisibilityChanged += () =>
         {
+            _menuVisible = _menu.Visible;
             if (GodotObject.IsInstanceValid(_menuLayer))
             {
-                VortexArena.Game.Client.CanvasLayerDetach.SetActive(_menuLayer, _menu.Visible);
-                _menuLayer.ProcessMode = _menu.Visible ? ProcessModeEnum.Inherit : ProcessModeEnum.Disabled;
+                VortexArena.Game.Client.CanvasLayerDetach.SetActive(_menuLayer, _menuVisible);
+                _menuLayer.ProcessMode = _menuVisible ? ProcessModeEnum.Inherit : ProcessModeEnum.Disabled;
             }
         };
         _menuLayer.AddChild(_menu); // MenuRoot._Ready shows the main menu
+        _menuVisible = _menu.Visible;
 
         MouseCapture.SetWantCapture(false); // at the menu the cursor is free
 
@@ -986,7 +988,7 @@ public partial class Shell : Node
         // gameplay to capture the pointer for).
         _menu.Visible = false;
         _paused = false;
-        GetTree().Paused = false;
+        SetTreePaused(false);
         MouseCapture.SetWantCapture(false);
     }
 
@@ -1029,18 +1031,44 @@ public partial class Shell : Node
     /// <see cref="AutoPauseEnabled"/>. The Shell owns <c>GetTree().Paused</c>: the match is
     /// <see cref="Node.ProcessModeEnum.Pausable"/> while the Shell is <see cref="Node.ProcessModeEnum.Always"/>, so
     /// this keeps running to RELEASE the pause.</summary>
+    internal static bool IsTreePaused => s_treePaused;
+    private static bool s_treePaused;
+    private bool _menuVisible = true;
+    private int _autoPauseCvarVer = int.MinValue;
+    private bool _autoPauseEnabledCached = true;
+
+    private void SetTreePaused(bool paused)
+    {
+        if (s_treePaused != paused)
+        {
+            s_treePaused = paused;
+            GetTree().Paused = paused;
+        }
+    }
+
+    private bool AutoPauseEnabledCached()
+    {
+        var cv = MenuState.Cvars;
+        int ver = cv.ChangeVersion;
+        if (ver != 0 && ver == _autoPauseCvarVer)
+            return _autoPauseEnabledCached;
+        _autoPauseCvarVer = ver;
+        return _autoPauseEnabledCached = AutoPauseEnabled(cv);
+    }
+
     private void SyncAutoPause()
     {
+        bool cantAct = _paused || ConsoleState.IsOpen || Game.Hud.ChatPrompt.IsOpen || !_windowFocused;
+        if (!cantAct && !s_treePaused)
+            return;
         bool eligible = MatchRunning
             && _loadingScreen is null                        // not mid-load: pausing then would stall the handshake
             && (_netGame?.IsListenServer ?? false)
             && !(_netGame?.HasRemoteClients ?? false)
             && !(_netGame?.InIntermission ?? false)            // QC: sv_autopause && !intermission_running
-            && AutoPauseEnabled(MenuState.Cvars);
-        bool cantAct = _paused || ConsoleState.IsOpen || Game.Hud.ChatPrompt.IsOpen || !_windowFocused;
+            && AutoPauseEnabledCached();
         bool want = eligible && cantAct;
-        if (GetTree().Paused != want)
-            GetTree().Paused = want;
+        SetTreePaused(want);
     }
 
     /// <summary>
@@ -1077,10 +1105,7 @@ public partial class Shell : Node
             }
         }
 
-        // The menu layer (main or pause) always owns the pointer: re-sync the MouseCapture menu override off
-        // menu visibility every frame (not just the Open/Resume edges) so any other path that shows/hides the
-        // menu keeps the cursor state consistent — same reassert-not-edge-latch reasoning as NetGame's cursor block.
-        MouseCapture.MenuWantsCursor = _menu.Visible;
+        MouseCapture.MenuWantsCursor = _menuVisible;
 
         // Per-frame so console open/close and a remote client joining/leaving (which changes eligibility) are
         // picked up even without a discrete edge — e.g. a remote joins while the host sits in the menu → release
@@ -1132,7 +1157,7 @@ public partial class Shell : Node
             // its main menu again. The native menu stays hidden and its configuration is not involved.
             _menu.Visible = false;
             _paused = false;
-            GetTree().Paused = false;
+            SetTreePaused(false);
             MouseCapture.SetWantCapture(false);
             return;
         }
@@ -1145,7 +1170,7 @@ public partial class Shell : Node
         _menu.ShowScreen(new MainMenu());
         _menu.Visible = true;
         _paused = false;
-        GetTree().Paused = false;
+        SetTreePaused(false);
         MouseCapture.SetWantCapture(false);
     }
 
@@ -1408,7 +1433,7 @@ public partial class Shell : Node
         DismissLoadingScreen();
         _menu.Visible = false;
         _paused = false;
-        GetTree().Paused = false;
+        SetTreePaused(false);
         MouseCapture.SetWantCapture(false);
 
         var menu = new Game.Legacy.LegacyMenu
@@ -1637,7 +1662,7 @@ public partial class Shell : Node
     {
         _menu.Visible = false;
         _paused = false;
-        GetTree().Paused = false;
+        SetTreePaused(false);
         MouseCapture.SetWantCapture(false);
     }
 

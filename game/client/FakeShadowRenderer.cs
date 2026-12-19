@@ -91,6 +91,10 @@ public sealed partial class FakeShadowRenderer : Node3D
     private int _cvMode;
     private float _cvThrowDist = 500f, _cvDarken = 0.5f, _cvSize = 1f;
     private bool _anyVisible;
+    private float _lastSimTime = float.NaN;
+    private NVec3 _lastEye;
+    private NVec3 _lastFwd;
+    private long _nextRevalidateAt;
 
     public override void _Process(double delta) => TickFrame(delta);
 
@@ -107,6 +111,7 @@ public sealed partial class FakeShadowRenderer : Node3D
             _cvThrowDist = MathF.Max(1f, Cvar("r_fakeshadows_throwdistance", 500f));
             _cvDarken = Math.Clamp(Cvar("r_fakeshadows_darken", 0.5f), 0f, 1f);
             _cvSize = MathF.Max(0.05f, Cvar("r_fakeshadows_size", 1f));
+            _lastSimTime = float.NaN;
         }
 
         int mode = _cvMode;
@@ -118,24 +123,50 @@ public sealed partial class FakeShadowRenderer : Node3D
 
         using var _prof = FrameProfiler.Scope("fakeshadows");
 
-        Camera3D? cam = GetViewport()?.GetCamera3D();
-        if (cam is null || !GodotObject.IsInstanceValid(cam))
+        NVec3 eye, fwd;
+        if (CameraFrustumCache.Valid)
         {
-            if (_anyVisible) { HideAll(); _anyVisible = false; }
+            Transform3D camXf = CameraFrustumCache.CameraTransform;
+            eye = Coords.ToQuake(camXf.Origin);
+            fwd = Coords.ToQuake(-camXf.Basis.Z);
+        }
+        else
+        {
+            Camera3D? cam = GetViewport()?.GetCamera3D();
+            if (cam is null || !GodotObject.IsInstanceValid(cam))
+            {
+                if (_anyVisible) { HideAll(); _anyVisible = false; }
+                return;
+            }
+            eye = Coords.ToQuake(cam.GlobalPosition);
+            // -Z is Godot forward; Coords maps a DIRECTION the same way it maps a position.
+            fwd = Coords.ToQuake(-cam.GlobalTransform.Basis.Z);
+        }
+
+        // FakeShadowRenderer sources caster positions from the 64 Hz server entity store (Api.Entities).
+        // On render frames between sim ticks where the camera hasn't shifted materially and no drop is due for
+        // revalidation, the MultiMesh output is bit-for-bit identical — skip FindInRadius + sort + trace checks.
+        float simTime = Api.Services.Clock.Time;
+        long now = System.Diagnostics.Stopwatch.GetTimestamp();
+        if (simTime == _lastSimTime
+            && NVec3.DistanceSquared(eye, _lastEye) < 64f
+            && NVec3.Dot(fwd, _lastFwd) > 0.999f
+            && now < _nextRevalidateAt)
+        {
             return;
         }
-        NVec3 eye = Coords.ToQuake(cam.GlobalPosition);
+        _lastSimTime = simTime;
+        _lastEye = eye;
+        _lastFwd = fwd;
+        _nextRevalidateAt = now + (DropLifetime / 16);
 
         float throwDist = _cvThrowDist;
-        // -Z is Godot forward; Coords maps a DIRECTION the same way it maps a position.
-        NVec3 fwd = Coords.ToQuake(-cam.GlobalTransform.Basis.Z);
         CollectCasters(eye, fwd, throwDist);
         float darken = _cvDarken;
         float sizeScale = _cvSize;
 
         int used = 0;
         ulong hash = 14695981039346656037UL;
-        long now = System.Diagnostics.Stopwatch.GetTimestamp();
         foreach (Caster c in _casters)
         {
             if (used >= MaxShadows)
@@ -238,10 +269,17 @@ public sealed partial class FakeShadowRenderer : Node3D
     private readonly List<Entity> _scratch = new();
 
     /// <summary>Players and pickups ground; everything else does not (see CollectCasters).</summary>
-    private static bool IsCaster(string cn) =>
-        cn.StartsWith("player", StringComparison.OrdinalIgnoreCase)
-        || cn.StartsWith("item_", StringComparison.OrdinalIgnoreCase)
-        || cn.StartsWith("weapon_", StringComparison.OrdinalIgnoreCase);
+    private static bool IsCaster(string cn)
+    {
+        if (cn.Length < 5) return false;
+        return (cn[0] | 0x20) switch
+        {
+            'p' => cn.StartsWith("player", StringComparison.OrdinalIgnoreCase),
+            'i' => cn.StartsWith("item_", StringComparison.OrdinalIgnoreCase),
+            'w' => cn.StartsWith("weapon_", StringComparison.OrdinalIgnoreCase),
+            _ => false,
+        };
+    }
 
     /// <summary>
     /// The throw direction for a caster, in Quake axes. Mode 2 is straight down (DP

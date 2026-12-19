@@ -248,9 +248,8 @@ vec3 skin_to_display(vec3 c) {
     return mix(c * 12.92, 1.055 * pow(max(c, vec3(0.0)), vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), c));
 }
 
-// Zero plane disables clipping for ordinary draws. Evaluate after skinning/morphing.
-instance uniform vec4 warp_plane : instance_index(10) = vec4(0.0);
-varying float warp_distance;
+// Default shader has NO warp_plane discard so hardware Early-Z rejection stays active on every normal draw.
+// Models actively straddling a warpzone portal temporarily swap to WarpClipShader via WarpzoneModels.
 
 void vertex() {
     // GPU MD3 vertex-morph (see morph_amount above): frameA is the mesh's own streams, frameB rides
@@ -269,7 +268,6 @@ void vertex() {
     // remap (morph aside), so view-space lighting in fragment() is unaffected. Viewmodel meshes cast no
     // shadows (the C# side sets CastShadow=Off), so the light-projection shadow pass never sees a
     // compressed depth. Computed from the (possibly morphed) VERTEX.
-    warp_distance = dot(warp_plane, MODEL_MATRIX * vec4(VERTEX, 1.0));
     POSITION = PROJECTION_MATRIX * MODELVIEW_MATRIX * vec4(VERTEX, 1.0);
     POSITION.z = mix(POSITION.z, POSITION.w, 1.0 - viewmodel_depth_range);
     // Lightgrid texture coordinate, from the (possibly morphed) WORLD position — DP computes the same thing
@@ -279,7 +277,6 @@ void vertex() {
 }
 
 void fragment() {
-    if (warp_distance < 0.0) { discard; }
     v_shadowable = vec3(0.0);
     vec4 base = texture(albedo_tex, UV);
     // DP _shirt/_pants: greyscale mask, additively (Screen-ish) blended with the team color tint.
@@ -640,6 +637,8 @@ void fragment() {
 
     private static Shader? _shared;
     private static Shader? _sharedUnshaded;
+    private static Shader? _warpClipLit;
+    private static Shader? _warpClipUnshaded;
 
     /// <summary>The shared <see cref="Shader"/> instance compiled from <see cref="Code"/>.</summary>
     private static readonly object _sharedGate = new();
@@ -914,6 +913,28 @@ void light() {
                 return _sharedUnshaded ??= TrackLocked(new Shader { Code = UnshadedCode });
         }
     }
+
+    /// <summary>Warpzone-clipping variant matching the active unshaded/lit tier, used ONLY on meshes straddling a warpzone.</summary>
+    public static Shader GetWarpClipShader(bool unshaded)
+    {
+        lock (_sharedGate)
+        {
+            if (unshaded)
+                return _warpClipUnshaded ??= TrackLocked(new Shader { Code = InjectWarpClip(UnshadedCode) });
+            return _warpClipLit ??= TrackLocked(new Shader
+            {
+                Code = InjectWarpClip(VortexArena.Game.Client.DisplayFramebuffer.Active ? Code + DarkPlacesLightCode : Code),
+            });
+        }
+    }
+
+    private static string InjectWarpClip(string code) => code
+        .Replace("void vertex() {",
+            "instance uniform vec4 warp_plane : instance_index(10) = vec4(0.0);\nvarying float warp_distance;\nvoid vertex() {")
+        .Replace("    POSITION = PROJECTION_MATRIX * MODELVIEW_MATRIX * vec4(VERTEX, 1.0);",
+            "    warp_distance = dot(warp_plane, MODEL_MATRIX * vec4(VERTEX, 1.0));\n    POSITION = PROJECTION_MATRIX * MODELVIEW_MATRIX * vec4(VERTEX, 1.0);")
+        .Replace("void fragment() {",
+            "void fragment() {\n    if (warp_distance < 0.0) { discard; }");
 
     /// <summary>True if <paramref name="shader"/> is any lit, unshaded, or specialized <see cref="PlayerSkinShader"/>.</summary>
     public static bool IsPlayerSkinShader(Shader? shader)

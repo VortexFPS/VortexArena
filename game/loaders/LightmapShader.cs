@@ -588,6 +588,7 @@ void fragment() {
     private static readonly object _sharedGate = new();
     private static readonly System.Collections.Generic.Dictionary<Shader, Shader> _depthBiased = new();
     private static readonly System.Collections.Generic.Dictionary<uint, Shader> _specFast = new();
+    private static readonly System.Collections.Generic.Dictionary<uint, Shader> _specDlight = new();
     private static readonly System.Collections.Generic.HashSet<Shader> _allShaders = new();
     private static readonly System.Collections.Generic.HashSet<Shader> _translucentShaders = new();
     private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<ShaderMaterial, SpecBox> _matSpecs = new();
@@ -889,7 +890,9 @@ void fragment() {
             if (hasGloss) sb.Append("varying vec3 v_eye_ts;\n");
         }
 
-        sb.Append(VortexArena.Game.Client.DpDynamicLightBuffer.ShaderDecl);
+        sb.Append(hasGloss
+            ? VortexArena.Game.Client.DpDynamicLightBuffer.ShaderDecl
+            : VortexArena.Game.Client.DpDynamicLightBuffer.ShaderDeclNoGloss);
         sb.Append(VortexArena.Formats.Materials.DpColour.DebugLightingShader);
 
         bool needVertex = polyOffset || hasUvScale || vertexLit || hasDeluxe;
@@ -1005,13 +1008,18 @@ void fragment() {
             : "    vec3 combined = (albedo * lm + spec_accum * lm_mul) * map_tint;\n");
         sb.Append("    vec3 out_col = clamp(combined, vec3(0.0), vec3(1.0));\n");
         sb.Append("    if (need_dlight) {\n");
-        sb.Append(hasGloss
-            ? "        vec4 light_gloss = (world_gamma_space < 1.5) ? vec4(gtex.rgb * dp_gloss_intensity_mod, 1.0 + (8.0 * dp_gloss_exponent_mod - 1.0) * gtex.a) : vec4(0.0, 0.0, 0.0, 1.0);\n"
-            : "        vec4 light_gloss = vec4(0.0, 0.0, 0.0, 1.0);\n");
         sb.Append("        vec3 wpos = (INV_VIEW_MATRIX * vec4(VERTEX, 1.0)).xyz;\n");
         sb.Append("        vec3 wnrm = normalize(mat3(INV_VIEW_MATRIX) * rn);\n");
-        sb.Append("        vec3 wview = normalize(mat3(INV_VIEW_MATRIX) * VIEW);\n");
-        sb.Append("        out_col += dp_eval_dlights(wpos, wnrm, wview, albedo * map_tint, light_gloss, dp_usenormalmap, world_dlight);\n");
+        if (hasGloss)
+        {
+            sb.Append("        vec4 light_gloss = (world_gamma_space < 1.5) ? vec4(gtex.rgb * dp_gloss_intensity_mod, 1.0 + (8.0 * dp_gloss_exponent_mod - 1.0) * gtex.a) : vec4(0.0, 0.0, 0.0, 1.0);\n");
+            sb.Append("        vec3 wview = normalize(mat3(INV_VIEW_MATRIX) * VIEW);\n");
+            sb.Append("        out_col += dp_eval_dlights(wpos, wnrm, wview, albedo * map_tint, light_gloss, dp_usenormalmap, world_dlight);\n");
+        }
+        else
+        {
+            sb.Append("        out_col += dp_eval_dlights_nogloss(wpos, wnrm, albedo * map_tint, dp_usenormalmap, world_dlight);\n");
+        }
         sb.Append("    }\n");
         sb.Append("    ALBEDO = out_col;\n");
         if (translucent)
@@ -1026,14 +1034,26 @@ void fragment() {
         bool masked = (mask & SpecMasked) != 0;
         bool polyOffset = (mask & SpecPolygonOffset) != 0;
         Shader litBase = translucent ? TranslucentShader : masked ? MaskedShader : Shader;
-        // Tier 1 (DlightUnshaded) uses the single shared opaque/masked/translucent UnshadedShader so
-        // dynamic lights and debug switches never trigger a multi-shader PSO compile stall mid-match.
+        bool useSpecDlight = !VortexArena.Game.Client.DpDynamicLightBuffer.UseTierSplit;
         Shader dlightBase = translucent ? UnshadedTranslucentShader : masked ? UnshadedMaskedShader : UnshadedShader;
 
         lock (_sharedGate)
         {
             Shader lit = polyOffset ? GetDepthBiasedLocked(litBase) : litBase;
-            Shader dlight = polyOffset ? GetDepthBiasedLocked(dlightBase) : dlightBase;
+            Shader dlight;
+            if (useSpecDlight)
+            {
+                if (!_specDlight.TryGetValue(mask, out Shader? dl))
+                {
+                    dl = TrackLocked(new Shader { Code = BuildDlightShaderCode(mask) }, translucent);
+                    _specDlight[mask] = dl;
+                }
+                dlight = dl;
+            }
+            else
+            {
+                dlight = polyOffset ? GetDepthBiasedLocked(dlightBase) : dlightBase;
+            }
             if (!_specFast.TryGetValue(mask, out Shader? fast))
             {
                 fast = TrackLocked(new Shader { Code = BuildFastShaderCode(mask) }, translucent);

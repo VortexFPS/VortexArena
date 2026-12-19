@@ -394,7 +394,17 @@ public sealed class ClientNet : IDisposable
     public static ClientNet? Connect(string host, int port, IMovementStep movement, Func<InputCommand> sampleInput)
     {
         NetTransport.Client? t = NetTransport.Client.Connect(host, port);
-        if (t is null) return null;
+        return t is null ? null : CreateWithTransport(t, host, port, movement, sampleInput);
+    }
+
+    /// <summary>Connect via an in-process listen-server loopback transport (zero UDP syscalls).</summary>
+    public static ClientNet ConnectLocal(NetTransport.Client localTransport, string host, int port,
+        IMovementStep movement, Func<InputCommand> sampleInput)
+        => CreateWithTransport(localTransport, host, port, movement, sampleInput);
+
+    private static ClientNet CreateWithTransport(NetTransport.Client t, string host, int port,
+        IMovementStep movement, Func<InputCommand> sampleInput)
+    {
         PlayerIdentity? identity = null;
         try
         {
@@ -405,8 +415,7 @@ public sealed class ClientNet : IDisposable
         {
             GD.PushWarning($"[ClientNet] Could not load the profile identity. This connection uses a temporary identity: {ex.Message}");
         }
-        var cn = new ClientNet(t, movement, sampleInput, identity) { _host = host, _port = port };
-        return cn;
+        return new ClientNet(t, movement, sampleInput, identity) { _host = host, _port = port };
     }
 
     /// <summary>Minimum seconds between input-frame transmits (0 = every tick). DP <c>cl_netfps</c>-style pacing.</summary>

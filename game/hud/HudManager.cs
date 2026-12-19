@@ -348,6 +348,9 @@ public partial class Hud : CanvasLayer
     private float _cvFollow;
     private float _cvFollowScale = DefFollowScale;
     private System.Numerics.Vector3 _cvFollowScaleXyz = System.Numerics.Vector3.One;
+    private Vector2 _cachedViewport;
+    private Vector2 _lastOffset;
+    private Vector2 _lastScale = Vector2.One;
 
     public override void _Process(double delta) => TickFrame(delta);
 
@@ -365,7 +368,9 @@ public partial class Hud : CanvasLayer
             _cvFollowScaleXyz = CvarVec3("hud_dynamic_follow_scale_xyz", System.Numerics.Vector3.One);
             SyncSkin();
         }
-        Vector2 vp = GetViewport().GetVisibleRect().Size;
+        if (_cachedViewport.X <= 0f || _cachedViewport.Y <= 0f)
+            _cachedViewport = GetViewport().GetVisibleRect().Size;
+        Vector2 vp = _cachedViewport;
         float fade = Mathf.Clamp(HudFadeAlpha, 0f, 1f);
         float sbFade = Mathf.Clamp(ScoreboardFade, 0f, 1f);
 
@@ -420,10 +425,16 @@ public partial class Hud : CanvasLayer
         ComputeDynamicFollow(vp, out Vector2 followShift, out Vector2 followScale);
 
         Vector2 targetOffset = new Vector2(shake.X, shake.Y) + followShift;
-        if (Offset != targetOffset)
+        if (_lastOffset != targetOffset)
+        {
+            _lastOffset = targetOffset;
             Offset = targetOffset;
-        if (Scale != followScale)
+        }
+        if (_lastScale != followScale)
+        {
+            _lastScale = followScale;
             Scale = followScale;
+        }
 
         // hud_panel_<id> show gate (QC HUD_Panel_CheckFlags + each panel's top-of-draw enable test): resolve the
         // live gametype/observer/configure context once, then let each user-toggleable panel decide whether its
@@ -479,25 +490,32 @@ public partial class Hud : CanvasLayer
             }
 
             // Apply the cvar show gate to user-toggleable panels (PANEL_CONFIG_CANBEOFF).
+            bool vis = p.Visible;
             if (pe.CanBeOff)
             {
                 if (!p.ResolveVisible(showCtx))
                 {
-                    if (p.Visible) p.Visible = false; // cvar / show-mode says off → hide, regardless of data
+                    if (vis) p.Visible = false; // cvar / show-mode says off → hide, regardless of data
                     continue;
                 }
                 // cvar permits showing: assert Visible for the always-on panels; net/event-gated panels keep the
                 // net layer's data-driven Visible (it runs this frame in the parent's _Process, before this child's).
-                if (!pe.StartHidden && !p.Visible)
+                if (!pe.StartHidden && !vis)
+                {
                     p.Visible = true;
+                    vis = true;
+                }
                 // HUD configure mode shows EVERY editable panel (Base draws all registered MAIN panels with
                 // forced backgrounds while _hud_configure) — assert per frame because the net layer re-hides
                 // its event panels (no vote/race running) each frame in the parent's _Process.
-                else if (showCtx.Configuring && !p.Visible && pe.StartHidden && pe.IsMain)
+                else if (showCtx.Configuring && !vis && pe.StartHidden && pe.IsMain)
+                {
                     p.Visible = true;
+                    vis = true;
+                }
             }
 
-            if (!p.Visible) continue;
+            if (!vis) continue;
 
             // Non-scoreboard panels fade out as the scoreboard fades in (QC panel_fade_alpha).
             float panelFade = pe.WithScoreboard ? 1f : 1f - sbFade;
@@ -535,7 +553,7 @@ public partial class Hud : CanvasLayer
 
         // Tick the configure-mode editor (QC HUD_Configure_Frame + HUD_Panel_Mouse + the PostDraw scheduling).
         // Runs after the panel loop so it sees this frame's resolved layout; it self-gates on _hud_configure.
-        ConfigEditor.Update(vp, fade);
+        ConfigEditor.Update(vp, fade, showCtx.Configuring);
 
         UpdateHudCache(vp, showCtx.Configuring);
 
@@ -721,6 +739,7 @@ public partial class Hud : CanvasLayer
 
     private void OnViewportResized()
     {
+        _cachedViewport = Vector2.Zero;
         foreach (HudPanel p in _panels) p.InvalidateConfig();
     }
 
@@ -734,10 +753,12 @@ public partial class Hud : CanvasLayer
     /// <summary>Public accessor for a discovered panel by type (the net/match layer feeds the newer panels —
     /// Score/Pickup/Chat/StrafeHud/QuickMenu/PressedKeys/MinigameHelp — that have no dedicated typed handle).
     /// Returns null if no such panel was discovered.</summary>
+    private readonly System.Collections.Generic.Dictionary<System.Type, HudPanel> _panelByType = new();
+
     public T? GetPanel<T>() where T : HudPanel
     {
-        foreach (HudPanel p in _panels)
-            if (p is T match) return match;
+        if (_panelByType.TryGetValue(typeof(T), out HudPanel? cached))
+            return (T)cached;
         return null;
     }
 
@@ -764,6 +785,7 @@ public partial class Hud : CanvasLayer
             AddChild(panel);
         }
         _panels.Add(panel);
+        _panelByType[panel.GetType()] = panel;
         PanelConfig cfgFlags = panel.ConfigFlags;
         PanelShow showFlags = panel.ShowFlags;
         _panelEntries.Add(new PanelEntry(
@@ -793,8 +815,12 @@ public partial class Hud : CanvasLayer
 
     private void DrivePongKeys()
     {
+        if (PongMoveSink is null && _pongKeysOld == 0)
+            return;
+        if (Minigame?.Session is not { } s && _pongKeysOld == 0)
+            return;
         bool pongShown = PongMoveSink is not null
-            && Minigame is { Visible: true, Session: { } s } && s.Game.NetName == "pong"
+            && Minigame is { Session: { } ms } && ms.Game.NetName == "pong" && Minigame.Visible
             && (MinigameMenu is null || !MinigameMenu.Visible);
 
         int keys = 0;

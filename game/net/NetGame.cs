@@ -2028,7 +2028,9 @@ public sealed partial class NetGame : Node3D
         _movementStep = _carrier is not null ? new EntityMovementStep(_carrier) { MapWarpzones = _serverWorld?.Warpzones } : null;
         IMovementStep step = (IMovementStep?)_movementStep ?? new NullMovementStep();
 
-        ClientNet? client = ClientNet.Connect(_host, _port, step, SampleInput);
+        ClientNet? client = (_isListenServer && _server is not null)
+            ? ClientNet.ConnectLocal(_server.AttachLocalClientTransport(), _host, _port, step, SampleInput)
+            : ClientNet.Connect(_host, _port, step, SampleInput);
         if (client is null)
         {
             GD.PrintErr($"[NetGame] could not create the client socket for {_host}:{_port}.");
@@ -4596,7 +4598,7 @@ public sealed partial class NetGame : Node3D
     private void SyncLocalPauseSlowmo()
     {
         if (_serverWorld is null) return; // pure client: no authoritative sim to scale
-        bool pause = GetTree().Paused;
+        bool pause = Shell.IsTreePaused;
         if (pause && _localPauseSlowmo is null)
         {
             _localPauseSlowmo = _serverWorld.Services.Cvars.GetString("slowmo");
@@ -5635,20 +5637,14 @@ public sealed partial class NetGame : Node3D
         // weapon arrives as ClientNet.ActiveWeaponId). Suppressed when dead (QC cl_unpress_zoom_on_death — the
         // view zooms out on death), paused, or the console is open. Fed to the shared view, which lerps
         // current_viewzoom toward the target in UpdateView.
-        bool zoomActive = !GetTree().Paused && !ConsoleState.IsOpen && _client.Accepted && _client.Health > 0;
+        RefreshClientViewCvars();
+        bool zoomActive = !Shell.IsTreePaused && !ConsoleState.IsOpen && _client.Accepted && _client.Health > 0;
         VortexArena.Common.Gameplay.Weapon? activeWep =
             _client.ActiveWeaponId >= 0 ? VortexArena.Common.Gameplay.Weapons.ById(_client.ActiveWeaponId) : null;
         bool weaponZoom = activeWep is not null && activeWep.ZoomOnSecondary && BindTable.Attack2Held;
         _view.ZoomHeld = zoomActive && (BindTable.ZoomHeld || weaponZoom);
 
-        // QC cl_player.qc CalcRefdef: `if(autocvar_chase_active) vieworg = CSQCPlayer_ApplyChase(...)` — the classic
-        // user third-person camera (the menu Perspective radio binds chase_active 0/1, DialogSettingsGame:457,487).
-        // Engage the shared view's classic chase mode when chase_active != 0; the death/frozen event-chase still
-        // takes precedence inside FirstPersonView. (Negative chase_active is a DP debug split-screen; treat !=0 as on.)
-        // An observer is never in third person: chase_active is a PLAYER preference, and while free-flying the
-        // camera IS the viewpoint. Without this, returning from PLAYTEST to EDIT left the mapper looking at
-        // their own back.
-        _view.CameraMode = !IsLocalObserving && CvarOr(ClientViewCvars, "chase_active", 0f) != 0f
+        _view.CameraMode = !IsLocalObserving && _cvChaseActive != 0f
             ? Client.FirstPersonView.ChaseMode.Chase
             : Client.FirstPersonView.ChaseMode.None;
 
@@ -5855,7 +5851,7 @@ public sealed partial class NetGame : Node3D
                 _hud.ViewLocationCursor = _client is { Health: > 0, MatchIntermission: false, IsObserving: false,
                     SpectatingNetId: 0, ActiveViewLocation: { FreeAim: true } }
                     && !LocalDeadNow() && _scoreboard?.Active != true && !_fullHud.MinigameMenu.IsOpen
-                    && !_fullHud.Vehicle.InVehicle && !ObserverCamera.Active && CvarOr(ClientViewCvars, "cl_lockview", 0f) == 0f
+                    && !_fullHud.Vehicle.InVehicle && !ObserverCamera.Active && _cvLockView == 0f
                     ? _viewLocationCursor : null;
             UpdateCrosshairGate();
             UpdateScore();
@@ -5897,7 +5893,7 @@ public sealed partial class NetGame : Node3D
         // goes null the frame the local player spawns (the handshake block above), and this reassert runs later in
         // the same _Process, so the pointer is grabbed on that exact frame; after the first spawn it stays null and
         // this behaves as before.
-        if (LoadingScreen is null && !GetTree().Paused && !ConsoleState.IsOpen)
+        if (LoadingScreen is null && !Shell.IsTreePaused && !ConsoleState.IsOpen)
             MouseCapture.SetWantCapture(!UiOwnsCursor);
 
         // A changelevel was requested this frame (map / gotomap / nextmap / rotation / vote / samelevel): emit it
@@ -7509,13 +7505,37 @@ public sealed partial class NetGame : Node3D
     }
     private Player? _lastHudPlayer;
 
+    private int _clientViewCvarVer = int.MinValue;
+    private float _cvChaseActive;
+    private float _cvLockView;
+    private float _cvChaseFront;
+    private float _cvCrosshairChase = 1f;
+    private float _cvCrosshairChaseAlpha = 0.25f;
+    private bool _lastCrosshairVisible = true;
+    private bool _lastChaseProjectionActive;
+    private bool _editorWasActive;
+
+    private void RefreshClientViewCvars()
+    {
+        var cv = ClientViewCvars;
+        if (cv is null) return;
+        int ver = cv.ChangeVersion;
+        if (ver != 0 && ver == _clientViewCvarVer) return;
+        _clientViewCvarVer = ver;
+        _cvChaseActive = CvarOr(cv, "chase_active", 0f);
+        _cvLockView = CvarOr(cv, "cl_lockview", 0f);
+        _cvChaseFront = CvarOr(cv, "chase_front", 0f);
+        _cvCrosshairChase = CvarOr(cv, "crosshair_chase", 1f);
+        _cvCrosshairChaseAlpha = Mathf.Clamp(CvarOr(cv, "crosshair_chase_playeralpha", 0.25f), 0.001f, 1f);
+    }
+
     private void UpdateCrosshairGate()
     {
         if (_fullHud is null || _client is null)
             return;
 
-        var cvars = ClientViewCvars;
-        bool classicChase = CvarOr(cvars, "chase_active", 0f) > 0f;
+        RefreshClientViewCvars();
+        bool classicChase = _cvChaseActive > 0f;
         CrosshairPanel crosshair = _fullHud.Crosshair;
         // The remote facade's simulation clock is not driven by the server snapshots.
         crosshair.Now = _renderClock;
@@ -7524,18 +7544,22 @@ public sealed partial class NetGame : Node3D
             && !_client.MatchIntermission && !_client.IsObserving
             && _scoreboard?.Active != true && !_fullHud.MinigameMenu.IsOpen
             && _client.ActiveViewLocation is null && !_fullHud.Vehicle.InVehicle
-            && !ObserverCamera.Active && CvarOr(cvars, "cl_lockview", 0f) == 0f
-            && !(classicChase && CvarOr(cvars, "chase_front", 0f) != 0f);
+            && !ObserverCamera.Active && _cvLockView == 0f
+            && !(classicChase && _cvChaseFront != 0f);
 
-        if (crosshair.Visible && !show)
+        if (_lastCrosshairVisible && !show)
             crosshair.ResetCrosshairTransition();
-        crosshair.Visible = show;
+        if (_lastCrosshairVisible != show)
+        {
+            _lastCrosshairVisible = show;
+            crosshair.Visible = show;
+        }
         crosshair.ClassicChase = classicChase;
         crosshair.AimOrigin = _view.RenderedEyeQuake;
         crosshair.AimForward = _view.RenderedForwardQuake;
 
         bool projectChase = show && classicChase && _view.ChaseActive && crosshair.NormalCrosshairEnabled()
-            && CvarOr(cvars, "crosshair_chase", 1f) != 0f;
+            && _cvCrosshairChase != 0f;
         int followId = _client.SpectatingNetId;
         NVec3 body = _client.PredictedOrigin;
         // A followed player owns the chase aim and fade. The predicted spectator pose can drive
@@ -7543,10 +7567,15 @@ public sealed partial class NetGame : Node3D
         if (!projectChase || (followId != 0
             && !_client.TryGetFollowedPose(out body, out _)))
         {
-            crosshair.SetChaseScreenPoint(null);
-            _render?.SetChaseBodyAlpha(0, 1f);
+            if (_lastChaseProjectionActive)
+            {
+                _lastChaseProjectionActive = false;
+                crosshair.SetChaseScreenPoint(null);
+                _render?.SetChaseBodyAlpha(0, 1f);
+            }
             return;
         }
+        _lastChaseProjectionActive = true;
 
         int viewedId = _client.LocalNetId;
         NVec3 mins = _carrier?.Mins ?? HullMins;
@@ -7566,7 +7595,7 @@ public sealed partial class NetGame : Node3D
         NVec3 impact = CrosshairTrace.ChaseImpact(body, viewHeight, forward);
         crosshair.SetChaseScreenPoint(CrosshairTrace.ProjectToScreen(_camera, impact, out Vector2 point) ? point : null);
 
-        float alpha = Mathf.Clamp(CvarOr(cvars, "crosshair_chase_playeralpha", 0.25f), 0.001f, 1f);
+        float alpha = _cvCrosshairChaseAlpha;
         bool obstructs = alpha < 1f && CrosshairTrace.ChaseBodyObstructs(
             _view.RenderedEyeQuake, forward, body + mins, body + maxs, viewedId == _client.LocalNetId ? LocalServerPlayer : null);
         _render?.SetChaseBodyAlpha(viewedId, obstructs ? alpha : 1f);
@@ -7583,13 +7612,16 @@ public sealed partial class NetGame : Node3D
     {
         if (_fullHud is null || _client is null)
             return;
-        // (E2/E3) Editor state + panel feed. This lives on a per-frame path deliberately: the readouts it
-        // drives (hover coordinates, drag delta, undo label) change continuously, so the change-latched
-        // player-setup path is the wrong home for it.
-        bool editorFreeFly = IsEditorGametype && (_client?.IsObserving ?? true);
-        if (_editor is not null)
+        // Fast-skip all editor world/lights/ortho/autosave work in normal non-editor matches (avoids
+        // Input.IsKeyPressed, Time.GetTicksMsec, RefreshEditorWorld, and _editorLights checks every frame).
+        bool editorSession = IsEditorGametype;
+        if (editorSession || _editorWasActive)
         {
-            _editor.Active = editorFreeFly;
+            _editorWasActive = editorSession;
+            bool editorFreeFly = editorSession && (_client?.IsObserving ?? true);
+            if (_editor is not null)
+            {
+                _editor.Active = editorFreeFly;
 
             // (E7) Ctrl temporarily INVERTS grid snapping (§11.9). Polled per frame rather than latched on a
             // key event, because it is a held modifier: an edge-triggered read would strand the editor in the
@@ -7762,15 +7794,17 @@ public sealed partial class NetGame : Node3D
             }
             Vmap.EditorLighting.SuppressSceneSun(this, true);
         }
+        }
 
         // Suppress match-only HUD panels (standings, spectator join prompt) while inside an editor session.
-        Hud.HudPanel.EditorSession = IsEditorGametype;
+        Hud.HudPanel.EditorSession = editorSession;
 
         // Skip all EditorHudShell setup/EnsureBuilt/Sync* calls in normal non-editor matches (avoids building
         // ~2,800 hidden editor Control nodes and running 9 per-frame Sync* passes during DM/CTF/etc.), while
         // STILL falling through to update InfoMessagesPanel below!
-        if (IsEditorGametype || _editorHudShellActive)
+        if (editorSession || _editorHudShellActive)
         {
+            bool editorFreeFly = editorSession && (_client?.IsObserving ?? true);
             _editorHudShellActive = IsEditorGametype;
             if (IsEditorGametype && (_editorHudShell is null || !GodotObject.IsInstanceValid(_editorHudShell)))
             {

@@ -607,4 +607,45 @@ vec3 dp_eval_dlights(vec3 world_pos, vec3 world_nrm, vec3 view_dir_world, vec3 d
     return acc;
 }
 ";
+
+    /// <summary>
+    /// Gloss-free specialization of <see cref="ShaderDecl"/> for materials/mega-buckets with no gloss map:
+    /// strips the <c>reflect()</c>/<c>pow()</c> specular term and view-dir dependency from the 32-light loop,
+    /// reducing fragment VGPR pressure with bit-identical output when <c>gloss_param.rgb == 0</c>.
+    /// </summary>
+    public const string ShaderDeclNoGloss = @"
+global uniform sampler2D dp_dlight_tex : filter_nearest, repeat_disable;
+global uniform float dp_dlight_count;
+
+vec3 dp_eval_dlights_nogloss(vec3 world_pos, vec3 world_nrm, vec3 diffuse_albedo, float usenormalmap, float strength) {
+    int count = int(dp_dlight_count + 0.5);
+    if (count <= 0 || strength <= 0.0) { return vec3(0.0); }
+    vec3 acc = vec3(0.0);
+    for (int i = 0; i < 32; i++) {
+        if (i >= count) { break; }
+        vec4 p0 = texelFetch(dp_dlight_tex, ivec2(i, 0), 0);
+        vec3 to_l = p0.xyz - world_pos;
+        float r_inv = p0.w;
+        float d2 = dot(to_l, to_l);
+        float dr2 = d2 * r_inv * r_inv;
+        if (dr2 >= 1.0) { continue; }
+        vec4 p1 = texelFetch(dp_dlight_tex, ivec2(i, 1), 0);
+        vec4 p2 = texelFetch(dp_dlight_tex, ivec2(i, 2), 0);
+        float dr = sqrt(dr2);
+        float att = min(1.0, (1.0 - dr) * 2.0 / (1.0 + dr2));
+        float amb = p1.w;
+        float dif = p2.x;
+        float ndotl = 0.0;
+        if (usenormalmap > 0.5) {
+            vec3 ldir = to_l * inversesqrt(max(d2, 1e-8));
+            ndotl = max(dot(world_nrm, ldir), 0.0);
+        } else {
+            amb += dif;
+            dif = 0.0;
+        }
+        acc += diffuse_albedo * (p1.rgb * (att * strength)) * (amb + dif * ndotl);
+    }
+    return acc;
+}
+";
 }

@@ -447,6 +447,9 @@ public sealed class ServerNet : IDisposable
         return t is null ? null : new ServerNet(t, world, serverName) { _maxClients = maxClients };
     }
 
+    /// <summary>Attach an in-process listen-server client transport bypassing ENet/UDP loopback.</summary>
+    public NetTransport.Client AttachLocalClientTransport() => _transport.AttachLocalClient();
+
     // =====================================================================================
     //  Per-frame drive
     // =====================================================================================

@@ -205,22 +205,25 @@ public partial class GpuWarmPass : Node
         list.Add(BuildTinyMultiMesh("WarmMM_StdAlpha", quad, stdAlpha, GeometryInstance3D.ShadowCastingSetting.Off));
 
         // 4. Every map-registered Tier-1 shader (WorldMegaBatch Texture2DArray buckets + LightmapShader variants)
-        //    on a 1-triangle mesh carrying the full world vertex layout (pos + norm + tangent + uv + uv2 + color).
+        //    on a 1-triangle mesh carrying the matching world vertex layout (pos + norm + tangent + uv + uv2 + color,
+        //    plus CUSTOM0/CUSTOM1 RgbaFloat for WorldMegaBatch so Vulkan compiles the exact live vertex-input PSO).
         var uniqueShaders = new List<Shader>(16);
         DpDynamicLightBuffer.CollectUniqueDlightShaders(uniqueShaders);
         if (uniqueShaders.Count > 0)
         {
             ArrayMesh worldTri = BuildTinyWorldTriangle();
+            ArrayMesh megaWorldTri = BuildTinyMegaWorldTriangle();
             for (int i = 0; i < uniqueShaders.Count; i++)
             {
                 Shader sh = uniqueShaders[i];
                 if (ReferenceEquals(sh, Loaders.LightmapShader.UnshadedShader)
                     || ReferenceEquals(sh, Loaders.PlayerSkinShader.UnshadedShader))
                     continue;
+                ArrayMesh tri = Loaders.WorldMegaBatch.IsMegaBatchShader(sh) ? megaWorldTri : worldTri;
                 list.Add(new MeshInstance3D
                 {
                     Name = $"WarmTrackedTier1_{i}",
-                    Mesh = worldTri,
+                    Mesh = tri,
                     MaterialOverride = new ShaderMaterial { Shader = sh },
                     CastShadow = GeometryInstance3D.ShadowCastingSetting.Off,
                 });
@@ -291,6 +294,25 @@ public partial class GpuWarmPass : Node
         arrays[(int)Mesh.ArrayType.TexUV2] = new[] { Vector2.Zero, Vector2.Right, Vector2.Down };
         arrays[(int)Mesh.ArrayType.Color] = new[] { Colors.White, Colors.White, Colors.White };
         mesh.AddSurfaceFromArrays(Mesh.PrimitiveType.Triangles, arrays);
+        return mesh;
+    }
+
+    private static ArrayMesh BuildTinyMegaWorldTriangle()
+    {
+        var mesh = new ArrayMesh();
+        var arrays = new Godot.Collections.Array();
+        arrays.Resize((int)Mesh.ArrayType.Max);
+        arrays[(int)Mesh.ArrayType.Vertex] = new[] { new Vector3(0, 0, 0), new Vector3(4, 0, 0), new Vector3(0, 4, 0) };
+        arrays[(int)Mesh.ArrayType.Normal] = new[] { Vector3.Back, Vector3.Back, Vector3.Back };
+        arrays[(int)Mesh.ArrayType.Tangent] = new float[] { 1, 0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1 };
+        arrays[(int)Mesh.ArrayType.TexUV] = new[] { Vector2.Zero, Vector2.Right, Vector2.Down };
+        arrays[(int)Mesh.ArrayType.TexUV2] = new[] { Vector2.Zero, Vector2.Right, Vector2.Down };
+        arrays[(int)Mesh.ArrayType.Color] = new[] { Colors.White, Colors.White, Colors.White };
+        arrays[(int)Mesh.ArrayType.Custom0] = new float[] { 0, -1, -1, -1, 0, -1, -1, -1, 0, -1, -1, -1 };
+        arrays[(int)Mesh.ArrayType.Custom1] = new float[] { 1, 1, 1, 0, 1, 1, 1, 0, 1, 1, 1, 0 };
+        Mesh.ArrayFormat flags = (Mesh.ArrayFormat)((int)Mesh.ArrayCustomFormat.RgbaFloat << (int)Mesh.ArrayFormat.FormatCustom0Shift)
+                               | (Mesh.ArrayFormat)((int)Mesh.ArrayCustomFormat.RgbaFloat << (int)Mesh.ArrayFormat.FormatCustom1Shift);
+        mesh.AddSurfaceFromArrays(Mesh.PrimitiveType.Triangles, arrays, null, null, flags);
         return mesh;
     }
 

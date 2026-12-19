@@ -416,6 +416,7 @@ public static class WorldMegaBatch
     }
 
     private static readonly Dictionary<uint, Shader> s_fastShaders = new();
+    private static readonly Dictionary<uint, Shader> s_unshadedShaders = new();
     private static readonly HashSet<Shader> s_allMegaShaders = new();
 
     private const uint MegaHasDeluxe = 1u << 0;
@@ -464,6 +465,19 @@ public static class WorldMegaBatch
         }
     }
 
+    private static Shader GetUnshadedShader(uint mask)
+    {
+        lock (s_gate)
+        {
+            if (!s_unshadedShaders.TryGetValue(mask, out Shader? s))
+            {
+                s = TrackLocked(new Shader { Code = BuildUnshadedCode(mask) });
+                s_unshadedShaders[mask] = s;
+            }
+            return s;
+        }
+    }
+
     public static bool IsMegaBatchShader(Shader? shader)
     {
         if (shader is null) return false;
@@ -480,6 +494,7 @@ public static class WorldMegaBatch
             s_dummyNormalArr = null;
             s_allMegaShaders.Clear();
             s_fastShaders.Clear();
+            s_unshadedShaders.Clear();
             s_litOpaque = null;
             s_litMasked = null;
             s_unshadedOpaque = null;
@@ -507,7 +522,10 @@ public static class WorldMegaBatch
 
         Shader fast = GetFastShader(mask);
         Shader lit = masked ? LitMaskedShader : LitShader;
-        Shader unshaded = masked ? UnshadedMaskedShader : UnshadedShader;
+        // Compile-time specialize Tier 1 (DlightUnshaded) per bucket mask: each map builds only ~2-6 unique
+        // bucket masks at load time, and GpuWarmPass warms all of them before frame 1. Eliminates unused
+        // companion samplers, redundant fragment TBN/VERTEX/VIEW built-ins, and INV_VIEW_MATRIX per-pixel math.
+        Shader unshaded = GetUnshadedShader(mask);
         var mat = new ShaderMaterial
         {
             Shader = Client.DpDynamicLightBuffer.SelectShader(fast, unshaded, lit, worldCellScoped: true),
@@ -634,6 +652,163 @@ public static class WorldMegaBatch
         if (hasGlow)
             sb.Append("    if (v_layers.w >= 0.0) { col += texture(glow_arr, vec3(UV, v_layers.w)).rgb * v_mat.z; }\n");
         sb.Append("    ALBEDO = clamp(col * map_tint, vec3(0.0), vec3(1.0));\n}\n");
+        return sb.ToString();
+    }
+
+    /// <summary>
+    /// Compile-time specialized Tier 1 (<c>DlightUnshaded</c>) mega-batch shader for static world brushes:
+    /// strips unused companion Texture2DArrays, computes <c>v_eye_ts</c> and <c>v_world_pos</c> in vertex(),
+    /// avoids fragment <c>TANGENT</c>/<c>BINORMAL</c>/<c>NORMAL</c>/<c>VERTEX</c>/<c>VIEW</c> built-ins and
+    /// <c>INV_VIEW_MATRIX</c> multiplies, and uses the gloss-free dlight evaluator when the bucket has no gloss.
+    /// Bit-identical visual output with zero mid-match PSO compiles (all bucket masks are warmed in GpuWarmPass).
+    /// </summary>
+    private static string BuildUnshadedCode(uint mask)
+    {
+        bool hasDeluxe = (mask & MegaHasDeluxe) != 0;
+        bool hasNormal = (mask & MegaHasNormal) != 0;
+        bool normRg    = hasNormal && (mask & MegaNormRg) != 0;
+        bool hasGloss  = (mask & MegaHasGloss) != 0;
+        bool hasGlow   = (mask & MegaHasGlow) != 0;
+        bool masked    = (mask & MegaMasked) != 0;
+        bool needTbn   = hasDeluxe || hasNormal;
+
+        var sb = new System.Text.StringBuilder(2600);
+        sb.Append("// VortexArena Texture2DArray mega-batch shader (Tier 1 specialized dlight). Generated in C#.\n");
+        sb.Append("shader_type spatial;\nrender_mode unshaded, cull_back, depth_draw_opaque;\n\n");
+        sb.Append("uniform sampler2DArray albedo_arr : filter_linear_mipmap_anisotropic, repeat_enable;\n");
+        sb.Append("uniform sampler2D lightmap_tex : hint_default_white;\n");
+        if (hasDeluxe) sb.Append("uniform sampler2D deluxemap_tex : hint_default_black;\n");
+        if (hasNormal) sb.Append("uniform sampler2DArray normal_arr : filter_linear_mipmap_anisotropic, repeat_enable;\n");
+        if (hasGloss)  sb.Append("uniform sampler2DArray gloss_arr : filter_linear_mipmap, repeat_enable;\n");
+        if (hasGlow)   sb.Append("uniform sampler2DArray glow_arr : filter_linear_mipmap, repeat_enable;\n");
+        sb.Append("uniform float lightmap_scale = 2.0;\n\n");
+        sb.Append("global uniform vec3 map_tint;\n");
+        sb.Append("global uniform float world_dlight;\n");
+        sb.Append("global uniform float world_lightmap_scale;\n");
+        if (hasDeluxe) sb.Append("global uniform float deluxe_enabled;\n");
+        sb.Append("global uniform float world_nolightmaps;\n");
+        sb.Append("global uniform float world_gamma_space;\n");
+        sb.Append("global uniform float dp_usenormalmap;\n\n");
+
+        if (needTbn)
+            sb.Append("varying vec3 v_tangent;\nvarying vec3 v_binormal;\n");
+        sb.Append("varying vec3 v_normal;\n");
+        sb.Append("varying vec3 v_world_pos;\n");
+        if (hasDeluxe && hasGloss)
+            sb.Append("varying vec3 v_eye_ts;\n");
+        sb.Append("varying flat vec4 v_layers;\n");
+        if (hasGloss || hasGlow || masked)
+            sb.Append("varying flat vec4 v_mat;\n\n");
+
+        sb.Append(hasGloss ? Client.DpDynamicLightBuffer.ShaderDecl : Client.DpDynamicLightBuffer.ShaderDeclNoGloss);
+        sb.Append(DpColour.DebugLightingShader);
+
+        sb.Append("\nvoid vertex() {\n");
+        sb.Append("    vec3 world_pos = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;\n");
+        sb.Append("    v_world_pos = world_pos;\n");
+        sb.Append("    v_normal = NORMAL;\n");
+        if (needTbn)
+            sb.Append("    v_tangent = TANGENT;\n    v_binormal = -BINORMAL;\n");
+        if (hasDeluxe && hasGloss)
+        {
+            sb.Append("    vec3 eye_m = INV_VIEW_MATRIX[3].xyz - world_pos;\n");
+            sb.Append("    v_eye_ts = vec3(dot(eye_m, TANGENT), -dot(eye_m, BINORMAL), dot(eye_m, NORMAL));\n");
+        }
+        sb.Append("    v_layers = CUSTOM0;\n");
+        if (hasGloss || hasGlow || masked)
+            sb.Append("    v_mat = CUSTOM1;\n");
+        sb.Append("}\n\nvoid fragment() {\n");
+
+        if (masked)
+        {
+            sb.Append("    vec4 base = texture(albedo_arr, vec3(UV, v_layers.x));\n");
+            sb.Append("    if (v_mat.w > 0.0 && base.a < v_mat.w) { discard; }\n");
+            sb.Append("    vec3 albedo = base.rgb;\n");
+        }
+        else
+        {
+            sb.Append("    vec3 albedo = texture(albedo_arr, vec3(UV, v_layers.x)).rgb;\n");
+        }
+        sb.Append("    vec3 lm = texture(lightmap_tex, UV2).rgb;\n");
+        sb.Append(hasGlow
+            ? "    vec3 glow = (v_layers.w >= 0.0) ? texture(glow_arr, vec3(UV, v_layers.w)).rgb : vec3(0.0);\n"
+            : "    vec3 glow = vec3(0.0);\n");
+        sb.Append("    bool gl_lm = world_gamma_space > 1.5 && world_gamma_space < 2.5;\n");
+        sb.Append("    if (gl_lm) { albedo = vec3(0.5); glow = vec3(0.0); }\n");
+
+        if (hasNormal)
+        {
+            sb.Append("    bool use_n = v_layers.y >= 0.0;\n");
+            sb.Append("    vec3 rts = vec3(0.0, 0.0, 1.0);\n");
+            sb.Append("    if (use_n) {\n");
+            if (normRg)
+                sb.Append("        vec2 nxy = texture(normal_arr, vec3(UV, v_layers.y)).xy * 2.0 - 1.0;\n        rts = vec3(nxy, sqrt(max(0.0, 1.0 - dot(nxy, nxy))));\n");
+            else
+                sb.Append("        rts = normalize(texture(normal_arr, vec3(UV, v_layers.y)).xyz * 2.0 - 1.0);\n");
+            sb.Append("    }\n");
+        }
+        if (hasGloss)
+            sb.Append("    bool use_gl = v_layers.z >= 0.0 && world_gamma_space < 1.5;\n    vec4 gtex = use_gl ? texture(gloss_arr, vec3(UV, v_layers.z)) : vec4(0.0);\n");
+
+        sb.Append("    vec3 spec_accum = vec3(0.0);\n");
+        if (hasDeluxe)
+        {
+            sb.Append("    if (deluxe_enabled > 0.5) {\n");
+            sb.Append("        vec3 d = texture(deluxemap_tex, UV2).rgb * 2.0 - 1.0;\n");
+            sb.Append("        vec3 lm_ms = vec3(d.x, d.z, -d.y);\n");
+            sb.Append("        vec3 lightnormal = normalize(vec3(dot(lm_ms, v_tangent), dot(lm_ms, v_binormal), dot(lm_ms, v_normal)));\n");
+            if (hasNormal)
+                sb.Append("        vec3 sn = (use_n && !gl_lm) ? rts : vec3(0.0, 0.0, 1.0);\n        float raw_ndl = dot(sn, lightnormal);\n        float diffuse = max(raw_ndl, 0.0);\n");
+            else
+                sb.Append("        float raw_ndl = lightnormal.z;\n        float diffuse = clamp(lightnormal.z, 0.0, 1.0);\n");
+            sb.Append("        lm *= 1.0 / max(0.25, lightnormal.z);\n");
+            if (hasGloss)
+            {
+                sb.Append("        if (use_gl && gtex.r + gtex.g + gtex.b > 0.0) {\n");
+                sb.Append("            vec3 eye_ts = normalize(v_eye_ts);\n");
+                sb.Append(hasNormal
+                    ? "            float rdotv = 2.0 * raw_ndl * dot(sn, eye_ts) - dot(lightnormal, eye_ts);\n"
+                    : "            float rdotv = 2.0 * raw_ndl * eye_ts.z - dot(lightnormal, eye_ts);\n");
+                sb.Append("            if (rdotv > 0.0) {\n");
+                sb.Append("                float spec = pow(min(rdotv, 1.0), 1.0 + (8.0 * v_mat.x - 1.0) * gtex.a);\n");
+                sb.Append("                spec_accum = lm * spec * gtex.rgb * v_mat.y;\n");
+                sb.Append("            }\n        }\n");
+            }
+            sb.Append("        lm *= diffuse;\n    }\n");
+        }
+
+        sb.Append("    float lm_mul = lightmap_scale * world_lightmap_scale;\n");
+        sb.Append("    lm *= lm_mul;\n");
+        sb.Append("    lm = mix(lm, vec3(1.0), world_nolightmaps);\n");
+        if (hasGloss && hasDeluxe)
+            sb.Append("    spec_accum *= 1.0 - world_nolightmaps;\n");
+
+        sb.Append("    bool need_dlight = dp_dlight_count > 0.5 && world_dlight > 0.0 && native_debug_lighting.x < 0.5;\n");
+        sb.Append("    vec3 wnrm = vec3(0.0, 1.0, 0.0);\n");
+        sb.Append("    if (need_dlight || native_debug_lighting.x > 0.5) {\n");
+        sb.Append(hasNormal
+            ? "        wnrm = use_n ? normalize(v_tangent * rts.x + v_binormal * rts.y + v_normal * rts.z) : normalize(v_normal);\n"
+            : "        wnrm = normalize(v_normal);\n");
+        sb.Append("    }\n");
+        sb.Append("    if (native_debug_lighting.x > 0.5) {\n");
+        sb.Append("        lm = vec3(native_debug_light(normalize(mat3(VIEW_MATRIX) * wnrm)));\n");
+        sb.Append("        spec_accum = vec3(0.0);\n    }\n");
+        sb.Append(hasGlow
+            ? "    vec3 combined = (albedo * lm + spec_accum * lm_mul + glow * v_mat.z) * map_tint;\n"
+            : "    vec3 combined = (albedo * lm + spec_accum * lm_mul) * map_tint;\n");
+        sb.Append("    vec3 out_col = clamp(combined, vec3(0.0), vec3(1.0));\n");
+        sb.Append("    if (need_dlight) {\n");
+        if (hasGloss)
+        {
+            sb.Append("        vec4 light_gloss = use_gl ? vec4(gtex.rgb * v_mat.y, 1.0 + (8.0 * v_mat.x - 1.0) * gtex.a) : vec4(0.0, 0.0, 0.0, 1.0);\n");
+            sb.Append("        vec3 wview = normalize(INV_VIEW_MATRIX[3].xyz - v_world_pos);\n");
+            sb.Append("        out_col += dp_eval_dlights(v_world_pos, wnrm, wview, albedo * map_tint, light_gloss, dp_usenormalmap, world_dlight);\n");
+        }
+        else
+        {
+            sb.Append("        out_col += dp_eval_dlights_nogloss(v_world_pos, wnrm, albedo * map_tint, dp_usenormalmap, world_dlight);\n");
+        }
+        sb.Append("    }\n    ALBEDO = out_col;\n}\n");
         return sb.ToString();
     }
 

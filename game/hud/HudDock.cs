@@ -49,6 +49,11 @@ public partial class HudDock : Control
     internal SubViewport? CacheViewport;
     private int _dockCvarVer = int.MinValue;
     private bool _wasOn;
+    private bool _visibleMirrored = true;
+    private string _cvDock = "";
+    private string _cvDockColor = "";
+    private float _cvDockAlpha;
+    private float _cvTeamFactor;
     private string _lastDock = "";
     private string _lastDockColor = "";
     private float _lastDockAlpha = float.NaN;
@@ -68,18 +73,23 @@ public partial class HudDock : Control
 
     public void TickFrame(double delta)
     {
-        // Fast path when dock is off and no cvar changed (0 dictionary lookups per frame).
+        // Refresh dock cvars ONLY when ChangeVersion advances (0 dictionary lookups per frame even when dock is on).
         int cver = MenuState.Cvars.ChangeVersion;
-        if (!_wasOn && cver != 0 && cver == _dockCvarVer)
-            return;
-        _dockCvarVer = cver;
+        if (cver == 0 || cver != _dockCvarVer)
+        {
+            _dockCvarVer = cver;
+            _cvDock = MenuState.Cvars.GetString("hud_dock");
+            _cvDockColor = MenuState.Cvars.GetString("hud_dock_color");
+            _cvDockAlpha = MenuState.Cvars.GetFloat("hud_dock_alpha");
+            _cvTeamFactor = MenuState.Cvars.GetFloat("hud_dock_color_team");
+        }
 
-        // When off, hide the control so Godot's 2D tree cull skips it completely. When on, only redraw when
-        // a dock cvar, fade alpha, or team color actually changes.
-        string dock = MenuState.Cvars.GetString("hud_dock");
-        bool on = !string.IsNullOrWhiteSpace(dock) && dock != "0";
-        if (Visible != on)
+        bool on = !string.IsNullOrWhiteSpace(_cvDock) && _cvDock != "0";
+        if (_visibleMirrored != on)
+        {
+            _visibleMirrored = on;
             Visible = on;
+        }
         if (!on)
         {
             if (_wasOn)
@@ -89,18 +99,15 @@ public partial class HudDock : Control
             }
             return;
         }
-        string dockColor = MenuState.Cvars.GetString("hud_dock_color");
-        float dockAlpha = MenuState.Cvars.GetFloat("hud_dock_alpha");
-        float teamFactor = MenuState.Cvars.GetFloat("hud_dock_color_team");
-        if (!_wasOn || dock != _lastDock || dockColor != _lastDockColor
-            || dockAlpha != _lastDockAlpha || teamFactor != _lastTeamFactor
+        if (!_wasOn || _cvDock != _lastDock || _cvDockColor != _lastDockColor
+            || _cvDockAlpha != _lastDockAlpha || _cvTeamFactor != _lastTeamFactor
             || HudFadeAlpha != _lastHudFade || TeamColor != _lastTeamColor)
         {
             _wasOn = true;
-            _lastDock = dock;
-            _lastDockColor = dockColor;
-            _lastDockAlpha = dockAlpha;
-            _lastTeamFactor = teamFactor;
+            _lastDock = _cvDock;
+            _lastDockColor = _cvDockColor;
+            _lastDockAlpha = _cvDockAlpha;
+            _lastTeamFactor = _cvTeamFactor;
             _lastHudFade = HudFadeAlpha;
             _lastTeamColor = TeamColor;
             QueueRedraw();

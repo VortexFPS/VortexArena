@@ -19,6 +19,11 @@ internal sealed partial class NightVisionOverlay : Control
     private readonly PinkNoise _foregroundNoise = new();
     private ShaderMaterial? _background;
     private ShaderMaterial? _foreground;
+    private int _nvCvarVer = int.MinValue;
+    private bool _cvWantsFullbright;
+    private bool _isVisible;
+
+    public bool IsOverlayVisible => _isVisible;
 
     public NightVisionOverlay()
     {
@@ -30,9 +35,19 @@ internal sealed partial class NightVisionOverlay : Control
 
     public void UpdateOverlay(float time, float frameTime, int serverFlags)
     {
-        Visible = (WorldTint.FullbrightRequested || WorldTint.FakelightMode >= 2)
-            && (serverFlags & ServerFlags.AllowFullbright) == 0;
-        if (!Visible)
+        int cver = Menu.MenuState.Cvars.ChangeVersion;
+        if (cver == 0 || cver != _nvCvarVer)
+        {
+            _nvCvarVer = cver;
+            _cvWantsFullbright = WorldTint.FullbrightRequested || WorldTint.FakelightMode >= 2;
+        }
+        bool show = _cvWantsFullbright && (serverFlags & ServerFlags.AllowFullbright) == 0;
+        if (show != _isVisible)
+        {
+            _isVisible = show;
+            Visible = show;
+        }
+        if (!show)
             return;
 
         EnsureLayers();

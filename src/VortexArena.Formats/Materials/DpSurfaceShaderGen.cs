@@ -124,9 +124,10 @@ public static class DpSurfaceShaderGen
             // Q3TCGEN_ENVIRONMENT (gl_rmain.c RSurf_PrepareVerticesForBatch): a sphere map from the world-space
             // reflection of the view vector; "this sphere map only uses world x and z" - Quake's y and z.
             sb.Append("    {\n");
-            sb.Append("        vec3 eye_local = (inverse(MODEL_MATRIX) * INV_VIEW_MATRIX[3]).xyz - VERTEX;\n");
-            sb.Append("        vec3 refl = NORMAL * 2.0 * dot(NORMAL, eye_local) - eye_local;\n");
-            sb.Append("        vec3 wr = normalize(mat3(MODEL_MATRIX) * refl);\n");
+            sb.Append("        vec3 world_pos = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;\n");
+            sb.Append("        vec3 eye_world = INV_VIEW_MATRIX[3].xyz - world_pos;\n");
+            sb.Append("        vec3 world_nrm = normalize(mat3(MODEL_MATRIX) * NORMAL);\n");
+            sb.Append("        vec3 wr = normalize(world_nrm * (2.0 * dot(world_nrm, eye_world)) - eye_world);\n");
             sb.Append("        dp_uv = vec2(0.5 + 0.5 * (-wr.z), 0.5 - 0.5 * wr.y);   // Quake y = -Godot z, Quake z = Godot y\n");
             sb.Append("    }\n");
         }
@@ -157,13 +158,19 @@ public static class DpSurfaceShaderGen
         for (int i = turbulent ? 1 : 0; i < stage.TcMods.Count; i++)
             if (stage.TcMods[i].Type != TcModType.Turb) Q3StageGlsl.EmitTcMod(mods, stage.TcMods[i]);
         sb.Append(mods.Replace("TIME", "dp_time"));
-        sb.Append("    vec4 c = texture(albedo_tex, uv);\n");
         if (frames > 1)
         {
             // LoopingFrameNumberFromDouble(shadertime * framerate, numframes)
             float fps = stage.AnimMap!.Fps > 0f ? stage.AnimMap.Fps : 1f;
             sb.Append("    int fr = int(mod(floor(dp_time * ").Append(F(fps)).Append("), ").Append(F(frames)).Append("));\n");
-            for (int i = 1; i < frames; i++) sb.Append("    if (fr == ").Append(i).Append(") c = texture(anim_tex_").Append(i).Append(", uv);\n");
+            sb.Append("    vec4 c;\n");
+            sb.Append("    if (fr == 0) c = texture(albedo_tex, uv);\n");
+            for (int i = 1; i < frames; i++) sb.Append("    else if (fr == ").Append(i).Append(") c = texture(anim_tex_").Append(i).Append(", uv);\n");
+            sb.Append("    else c = texture(albedo_tex, uv);\n");
+        }
+        else
+        {
+            sb.Append("    vec4 c = texture(albedo_tex, uv);\n");
         }
         if (!plan.MaterialAlpha) sb.Append("    c.a = 1.0;                             // this stage's texture is loaded without TEXF_ALPHA\n");
         if (background is not null)
@@ -259,7 +266,7 @@ public static class DpSurfaceShaderGen
     {
         sb.Append("    if ((CAMERA_VISIBLE_LAYERS & uint(").Append(WaterRenderSkipBit).Append(")) == uint(0)) discard;   // not in a water render\n");
         sb.Append("    float va = ").Append(plan.VertexAlpha ? "COLOR.a" : "1.0").Append(";\n");
-        sb.Append("    vec3 bg = texture(screen_tex, SCREEN_UV).rgb;\n");
+        sb.Append("    vec3 bg;\n");
         sb.Append("    float over = 1.0;\n");
         sb.Append("    if (water_on > 0.5) {\n");
         sb.Append("        vec3 wt = texture(water_normal_tex, uv).rgb;\n");
@@ -285,6 +292,8 @@ public static class DpSurfaceShaderGen
         if (plan.VertexAlpha) sb.Append("        refractcolor = mix(refractcolor, vec3(1.0), va);   // USEALPHAGENVERTEX\n");
         sb.Append("        bg = mix(refraction * refractcolor, reflection * vec3(").Append(F(water.ReflectR)).Append(", ").Append(F(water.ReflectG)).Append(", ").Append(F(water.ReflectB)).Append("), clamp(fresnel, 0.0, 1.0));\n");
         sb.Append("        over = ").Append(F(water.WaterAlpha)).Append(";   // r_water_wateralpha: the dp_water alpha\n");
+        sb.Append("    } else {\n");
+        sb.Append("        bg = texture(screen_tex, SCREEN_UV).rgb;\n");
         sb.Append("    }\n");
         if (plan.Blend == DpBlend.Add || (plan.Blend == DpBlend.Custom && plan.CustomDst == BlendFactor.One))
             sb.Append("    ALBEDO = clamp(bg + rgb * (c.a * over), vec3(0.0), vec3(1.0));   // the material, GL_SRC_ALPHA GL_ONE, over the water\n");

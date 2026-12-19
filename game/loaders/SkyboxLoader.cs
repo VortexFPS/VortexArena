@@ -100,14 +100,48 @@ public static class SkyboxLoader
 
         // A legacy session on display values (DisplayFramebuffer) writes the faces' stored texels, as
         // DarkPlaces' R_SkyBox does; otherwise they are decoded to linear light.
-        string code = VortexArena.Game.Client.DisplayFramebuffer.Active ? ShaderCode.Replace(" : source_color, filter_linear,", " : filter_linear,") : ShaderCode;
-        var mat = new ShaderMaterial { Shader = new Shader { Code = code } };
-        // No mipmaps, as in DP: r_sky.c loads the six sides TEXF_CLAMP only (no TEXF_MIPMAP). See the shader note.
-        for (int i = 0; i < 6; i++)
-            mat.SetShaderParameter(Uniforms[i], ImageTexture.CreateFromImage(faces[i]));
+        bool displayFb = VortexArena.Game.Client.DisplayFramebuffer.Active;
+        ShaderMaterial mat;
+        int size = faces[0].GetWidth();
+        bool uniformSquare = size > 0 && faces[0].GetHeight() == size;
+        for (int i = 1; i < 6 && uniformSquare; i++)
+            if (faces[i].GetWidth() != size || faces[i].GetHeight() != size)
+                uniformSquare = false;
+
+        if (uniformSquare)
+        {
+            // Fast path: pack all 6 canonical faces (exact OpenGL/Vulkan cubemap layout +X,-X,+Y,-Y,+Z,-Z,
+            // no mipmaps matching DP TEXF_CLAMP) into a single hardware Cubemap (1 lookup, 0 branches).
+            var layers = new Godot.Collections.Array<Image>();
+            for (int i = 0; i < 6; i++)
+                layers.Add(faces[i]);
+            var cube = new Cubemap();
+            cube.CreateFromImages(layers);
+            System.GC.KeepAlive(layers);
+            mat = new ShaderMaterial { Shader = GetCubeShader(displayFb) };
+            mat.SetShaderParameter(SkyCubeUniform, cube);
+        }
+        else
+        {
+            mat = new ShaderMaterial { Shader = GetSixFaceShader(displayFb) };
+            // No mipmaps, as in DP: r_sky.c loads the six sides TEXF_CLAMP only (no TEXF_MIPMAP).
+            for (int i = 0; i < 6; i++)
+                mat.SetShaderParameter(Uniforms[i], ImageTexture.CreateFromImage(faces[i]));
+        }
 
         GD.Print($"[Skybox] loaded '{name}'.");
-        return new Sky { SkyMaterial = mat, RadianceSize = Sky.RadianceSizeEnum.Size256 };
+        // ProcessMode.Quality bakes the radiance cubemap once at load instead of re-baking a 256x256x6
+        // cubemap every frame (Automatic treats custom ShaderMaterial skies as real-time). When
+        // DisplayFramebuffer is active, AmbientLightSource is Disabled so nothing samples sky radiance;
+        // Size32 makes the one-time load bake instant with zero visual change.
+        return new Sky
+        {
+            SkyMaterial = mat,
+            ProcessMode = Sky.ProcessModeEnum.Quality,
+            RadianceSize = VortexArena.Game.Client.DisplayFramebuffer.Active
+                ? Sky.RadianceSizeEnum.Size32
+                : Sky.RadianceSizeEnum.Size256,
+        };
     }
 
     // Try each suffix convention in DP's order; use the first whose six faces all load. Each face is
@@ -207,6 +241,27 @@ public static class SkyboxLoader
     // straddles two faces, so the UV jumps from ~1 to ~0 (or onto another axis) between neighbouring pixels;
     // that derivative picks the smallest mip, the face's average colour, and drew a thin line down every edge.
     // DP draws real box geometry with continuous UVs per face, and no mips to pick from either way.
+    private static readonly StringName SkyCubeUniform = "sky_cube";
+    private static Shader? s_cubeSrgb, s_cubeRaw, s_sixSrgb, s_sixRaw;
+
+    private static Shader GetCubeShader(bool displayFb) => displayFb
+        ? (s_cubeRaw ??= new Shader { Code = CubeShaderCode.Replace(" : source_color, filter_linear;", " : filter_linear;") })
+        : (s_cubeSrgb ??= new Shader { Code = CubeShaderCode });
+
+    private static Shader GetSixFaceShader(bool displayFb) => displayFb
+        ? (s_sixRaw ??= new Shader { Code = ShaderCode.Replace(" : source_color, filter_linear,", " : filter_linear,") })
+        : (s_sixSrgb ??= new Shader { Code = ShaderCode });
+
+    private const string CubeShaderCode = @"
+shader_type sky;
+
+uniform samplerCube sky_cube : source_color, filter_linear;
+
+void sky() {
+    COLOR = texture(sky_cube, vec3(EYEDIR.x, -EYEDIR.z, EYEDIR.y)).rgb;
+}
+";
+
     private const string ShaderCode = @"
 shader_type sky;
 

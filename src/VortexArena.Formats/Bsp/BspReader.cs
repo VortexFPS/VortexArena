@@ -246,8 +246,15 @@ public static class BspReader
             int plane = BinaryUtil.ReadInt32(data, o);
             int child0 = BinaryUtil.ReadInt32(data, o + 4);
             int child1 = BinaryUtil.ReadInt32(data, o + 8);
-            // mins[3]/maxs[3] ints follow (o+12 .. o+35) — not needed for PVS descent.
-            outArr[i] = new BspNode(plane, child0, child1);
+            var mins = new Vector3(
+                BinaryUtil.ReadInt32(data, o + 12),
+                BinaryUtil.ReadInt32(data, o + 16),
+                BinaryUtil.ReadInt32(data, o + 20));
+            var maxs = new Vector3(
+                BinaryUtil.ReadInt32(data, o + 24),
+                BinaryUtil.ReadInt32(data, o + 28),
+                BinaryUtil.ReadInt32(data, o + 32));
+            outArr[i] = new BspNode(plane, child0, child1) { Mins = mins, Maxs = maxs, HasBounds = true };
         }
         return outArr;
     }
@@ -261,12 +268,24 @@ public static class BspReader
             int o = l.Offset + i * LeafSize;
             int cluster = BinaryUtil.ReadInt32(data, o);
             int area = BinaryUtil.ReadInt32(data, o + 4);
-            // mins[3]/maxs[3] ints at o+8 .. o+31 (skipped).
+            var mins = new Vector3(
+                BinaryUtil.ReadInt32(data, o + 8),
+                BinaryUtil.ReadInt32(data, o + 12),
+                BinaryUtil.ReadInt32(data, o + 16));
+            var maxs = new Vector3(
+                BinaryUtil.ReadInt32(data, o + 20),
+                BinaryUtil.ReadInt32(data, o + 24),
+                BinaryUtil.ReadInt32(data, o + 28));
             int firstLeafFace = BinaryUtil.ReadInt32(data, o + 32);
             int leafFaceCount = BinaryUtil.ReadInt32(data, o + 36);
             int firstLeafBrush = BinaryUtil.ReadInt32(data, o + 40);
             int leafBrushCount = BinaryUtil.ReadInt32(data, o + 44);
-            outArr[i] = new BspLeaf(cluster, area, firstLeafFace, leafFaceCount, firstLeafBrush, leafBrushCount);
+            outArr[i] = new BspLeaf(cluster, area, firstLeafFace, leafFaceCount, firstLeafBrush, leafBrushCount)
+            {
+                Mins = mins,
+                Maxs = maxs,
+                HasBounds = true,
+            };
         }
         return outArr;
     }

@@ -101,6 +101,45 @@ public partial class Hud : CanvasLayer
     private double _shakeClock;
 
     private readonly List<HudPanel> _panels = new();
+    private readonly List<HudPanel> _cachedPanels = new();
+    private SubViewport? _hudCacheVp;
+    private HudCacheBlit? _hudCacheBlit;
+    private bool _hudCacheActive;
+    private ulong _lastHudCacheHash;
+    private Vector2I _lastHudCacheSize;
+    private int _hudCacheFrames;
+    private int _hudCacheRenders;
+    private static readonly bool s_hudCacheDiag = System.Environment.GetEnvironmentVariable("VORTEX_GPU_PASSES") == "1";
+
+    // Panels that use special blend modes (Add or hint_screen_texture), redraw every frame, or draw nothing
+    // live directly on the Hud CanvasLayer; pure blend_mix panels live inside _hudCacheVp and composite with PremultAlpha.
+    private static bool ShouldBypassHudCache(HudPanel panel)
+        => panel is CrosshairPanel or RadarPanel or VehicleHud or ShownamesPanel;
+
+    private sealed partial class HudCacheBlit : Control
+    {
+        public Texture2D? Texture;
+        public readonly List<Rect2> Regions = new();
+        public bool FullScreen;
+
+        public override void _Draw()
+        {
+            if (Texture is null) return;
+            Vector2 sz = Size;
+            if (sz.X <= 0f || sz.Y <= 0f) return;
+            if (FullScreen)
+            {
+                DrawTextureRect(Texture, new Rect2(Vector2.Zero, sz), false);
+                return;
+            }
+            for (int i = 0; i < Regions.Count; i++)
+            {
+                Rect2 r = Regions[i];
+                if (r.Size.X > 0f && r.Size.Y > 0f)
+                    DrawTextureRectRegion(Texture, r, r);
+            }
+        }
+    }
 
     // Panels that drive their OWN Visible + redraw in their own _Process (port extras) — the manager only
     // refreshes their cvar layout, it never sets their Visible (else it would fight them frame-to-frame).
@@ -130,10 +169,42 @@ public partial class Hud : CanvasLayer
 
     public override void _Ready()
     {
+        // Build the dirty-driven transparent SubViewport cache for pure blend_mix HUD panels (r_hud_cache 1).
+        // On the ~90%+ of frames where no cached panel changes, the SubViewport stays Disabled (0 panel culls,
+        // 0 glyph/9-slice draws) and _hudCacheBlit composites only the tight occupied panel rects with PremultAlpha.
+        string hcRaw = global::VortexArena.Game.Menu.MenuState.Cvars.GetString("r_hud_cache");
+        _hudCacheActive = string.IsNullOrWhiteSpace(hcRaw) || global::VortexArena.Game.Menu.MenuState.Cvars.GetFloat("r_hud_cache") != 0f;
+        if (_hudCacheActive)
+        {
+            Vector2 initSize = GetViewport().GetVisibleRect().Size;
+            _lastHudCacheSize = new Vector2I(Math.Max(1, (int)initSize.X), Math.Max(1, (int)initSize.Y));
+            _hudCacheVp = new SubViewport
+            {
+                Name = "HudCacheViewport",
+                TransparentBg = true,
+                Disable3D = true,
+                Size = _lastHudCacheSize,
+                RenderTargetClearMode = SubViewport.ClearMode.Always,
+                RenderTargetUpdateMode = SubViewport.UpdateMode.Once,
+            };
+            AddChild(_hudCacheVp);
+
+            _hudCacheBlit = new HudCacheBlit
+            {
+                Name = "HudCacheBlit",
+                MouseFilter = Control.MouseFilterEnum.Ignore,
+                Texture = _hudCacheVp.GetTexture(),
+                Material = new CanvasItemMaterial { BlendMode = CanvasItemMaterial.BlendModeEnum.PremultAlpha },
+            };
+            _hudCacheBlit.SetAnchorsPreset(Control.LayoutPreset.FullRect);
+            AddChild(_hudCacheBlit);
+        }
+
         // The HUD dock background draws behind every panel (QC draws it before the panel walk). Add it FIRST so
         // it's the lowest-z child; it self-blanks while hud_dock is off (the default).
-        Dock = new HudDock { Name = "Dock" };
-        AddChild(Dock);
+        Dock = new HudDock { Name = "Dock", CacheViewport = _hudCacheVp };
+        if (_hudCacheVp is not null) _hudCacheVp.AddChild(Dock);
+        else AddChild(Dock);
 
         // Discover + create every panel (QC registered them at load). Reflection runs once (HudRegistry).
         foreach (Type t in HudRegistry.PanelTypes)
@@ -304,8 +375,11 @@ public partial class Hud : CanvasLayer
         // Offset/Scale (one move/scale, all panels follow). Combined with the shake offset above.
         ComputeDynamicFollow(vp, out Vector2 followShift, out Vector2 followScale);
 
-        Offset = new Vector2(shake.X, shake.Y) + followShift;
-        Scale = followScale;
+        Vector2 targetOffset = new Vector2(shake.X, shake.Y) + followShift;
+        if (Offset != targetOffset)
+            Offset = targetOffset;
+        if (Scale != followScale)
+            Scale = followScale;
 
         // hud_panel_<id> show gate (QC HUD_Panel_CheckFlags + each panel's top-of-draw enable test): resolve the
         // live gametype/observer/configure context once, then let each user-toggleable panel decide whether its
@@ -425,7 +499,107 @@ public partial class Hud : CanvasLayer
         // Runs after the panel loop so it sees this frame's resolved layout; it self-gates on _hud_configure.
         ConfigEditor.Update(vp, fade);
 
+        UpdateHudCache(vp, showCtx.Configuring);
+
         DrivePongKeys();
+    }
+
+    private void UpdateHudCache(Vector2 vp, bool configuring)
+    {
+        if (!_hudCacheActive || _hudCacheVp is null || _hudCacheBlit is null)
+            return;
+
+        int w = Math.Max(1, (int)MathF.Ceiling(vp.X));
+        int h = Math.Max(1, (int)MathF.Ceiling(vp.Y));
+        var vpSize = new Vector2I(w, h);
+        bool resized = vpSize != _lastHudCacheSize;
+        if (resized)
+        {
+            _lastHudCacheSize = vpSize;
+            _hudCacheVp.Size = vpSize;
+        }
+
+        // Hash every cached panel's visibility, bounds, alphas, and the global panel-redraw version.
+        ulong hash = 14695981039346656037UL;
+        static ulong Mix(ulong a, ulong b) => (a ^ b) * 1099511628211UL;
+        static ulong F(float f) => (ulong)(uint)BitConverter.SingleToInt32Bits(f);
+        hash = Mix(hash, HudPanel.HudDirtyVersion);
+        hash = Mix(hash, ((ulong)(uint)w << 32) | (uint)h);
+        bool dockVis = Dock is { Visible: true };
+        hash = Mix(hash, dockVis ? 1UL : 0UL);
+        hash = Mix(hash, configuring ? 1UL : 0UL);
+
+        for (int i = 0; i < _cachedPanels.Count; i++)
+        {
+            HudPanel p = _cachedPanels[i];
+            if (!p.Visible) continue;
+            bool hasContent = configuring || p.HasVisibleContent;
+            if (!hasContent) continue;
+            Rect2 r = p.PanelRect;
+            hash = Mix(hash, (ulong)(uint)i);
+            hash = Mix(hash, F(r.Position.X) | (F(r.Position.Y) << 32));
+            hash = Mix(hash, F(r.Size.X) | (F(r.Size.Y) << 32));
+            hash = Mix(hash, F(p.LastBgAlpha) | (F(p.LastFgAlpha) << 32));
+        }
+
+        if (s_hudCacheDiag)
+        {
+            _hudCacheFrames++;
+            if (_hudCacheFrames is 50 or 120 or 240)
+                GD.Print($"[HudCache f={_hudCacheFrames}] renders={_hudCacheRenders}/{_hudCacheFrames} regions={_hudCacheBlit.Regions.Count} full={_hudCacheBlit.FullScreen} lastDirty={HudPanel.LastDirtyPanelName ?? "none"}");
+        }
+
+        if (!resized && !configuring && hash == _lastHudCacheHash)
+            return;
+
+        _hudCacheRenders++;
+        _lastHudCacheHash = hash;
+        _hudCacheVp.RenderTargetUpdateMode = SubViewport.UpdateMode.Once;
+
+        // Rebuild tight, guaranteed non-overlapping blit rectangles so transparent center pixels are never
+        // alpha-blended AND overlapping semi-transparent panel edges are never double-blended.
+        _hudCacheBlit.FullScreen = dockVis || configuring;
+        _hudCacheBlit.Regions.Clear();
+        if (!_hudCacheBlit.FullScreen)
+        {
+            var vpRect = new Rect2(Vector2.Zero, new Vector2(w, h));
+            var regs = _hudCacheBlit.Regions;
+            for (int i = 0; i < _cachedPanels.Count; i++)
+            {
+                HudPanel p = _cachedPanels[i];
+                if (!p.Visible || !p.HasVisibleContent) continue;
+                Rect2 r = p.PanelRect;
+                if (r.Size.X <= 0f || r.Size.Y <= 0f) continue;
+                // Pad by 8px to cover panel borders, drop shadows, and slight text overhang.
+                r = r.Grow(8f).Intersection(vpRect);
+                if (r.Size.X > 0f && r.Size.Y > 0f)
+                    regs.Add(r);
+            }
+            // Merge any overlapping rects into their union so PremultAlpha never blends any pixel twice.
+            bool merged = true;
+            while (merged && regs.Count > 1)
+            {
+                merged = false;
+                for (int i = 0; i < regs.Count && !merged; i++)
+                {
+                    for (int j = i + 1; j < regs.Count; j++)
+                    {
+                        if (regs[i].Intersects(regs[j], includeBorders: true))
+                        {
+                            regs[i] = regs[i].Merge(regs[j]);
+                            regs.RemoveAt(j);
+                            merged = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        bool anyBlit = _hudCacheBlit.FullScreen || _hudCacheBlit.Regions.Count > 0;
+        if (_hudCacheBlit.Visible != anyBlit)
+            _hudCacheBlit.Visible = anyBlit;
+        if (anyBlit)
+            _hudCacheBlit.QueueRedraw();
     }
 
     // -------------------------------------------------------------------------------------------------
@@ -541,7 +715,16 @@ public partial class Hud : CanvasLayer
     {
         // (MouseFilter.Ignore is asserted by HudPanel._EnterTree — it is a property of being a panel, not of
         // being added by this manager. See the comment there.)
-        AddChild(panel);
+        if (_hudCacheVp is not null && !ShouldBypassHudCache(panel))
+        {
+            panel.CacheViewport = _hudCacheVp;
+            _hudCacheVp.AddChild(panel);
+            _cachedPanels.Add(panel);
+        }
+        else
+        {
+            AddChild(panel);
+        }
         _panels.Add(panel);
     }
 

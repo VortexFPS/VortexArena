@@ -43,8 +43,8 @@ public sealed partial class SpawnPointParticles : Node3D
         "info_player_team1", "info_player_team2", "info_player_team3", "info_player_team4",
     };
 
-    /// <summary>Discovered spawn points: world origin (Quake space) + the spot's team (0/neutral or 1..4).</summary>
-    private readonly List<(NVec3 Origin, int Team)> _points = new();
+    /// <summary>Discovered spawn points: world origin (Quake space), team (0/neutral or 1..4), and BSP PVS cluster.</summary>
+    private readonly List<(NVec3 Origin, int Team, int Cluster)> _points = new();
     private float _pulseTimer;
     private float _rescanTimer;
 
@@ -74,9 +74,13 @@ public sealed partial class SpawnPointParticles : Node3D
         {
             _rescanTimer = 5f;
             _points.Clear();
+            WorldPvsCuller? pvs = WorldPvsCuller.Instance;
             foreach (string cls in SpawnClasses)
                 foreach (Entity e in Api.Entities.FindByClass(cls))
-                    _points.Add((e.Origin, (int)e.Team));
+                {
+                    int cluster = pvs is not null ? pvs.ClusterAt(e.Origin + new NVec3(0f, 0f, 8f)) : -1;
+                    _points.Add((e.Origin, (int)e.Team, cluster));
+                }
         }
         if (_points.Count == 0)
             return;
@@ -106,7 +110,8 @@ public sealed partial class SpawnPointParticles : Node3D
         }
 
         float dd2 = distMax * distMax;
-        foreach ((NVec3 origin, int team) in _points)
+        WorldPvsCuller? pvsCuller = WorldPvsCuller.Instance;
+        foreach ((NVec3 origin, int team, int cluster) in _points)
         {
             if (cull)
             {
@@ -114,6 +119,10 @@ public sealed partial class SpawnPointParticles : Node3D
                 if (NVec3.Dot(d, d) > dd2)
                     continue;
             }
+            // Skip spawn points behind solid walls: particles emitted in non-PVS rooms cannot be seen
+            // and otherwise still upload and rasterize in the 3D transparent pass every frame.
+            if (pvsCuller is not null && cluster >= 0 && !pvsCuller.ClusterVisibleFromView(cluster))
+                continue;
             // Per-team tint (Team_ColorRGB(team-1)); neutral spots read white.
             // Slight lift so the glow sits above the floor (upstream uses the spawnpoint bbox).
             // count = the interval this pulse covers — upstream passes bound(0, frametime, 0.1) per frame,

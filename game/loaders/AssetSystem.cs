@@ -67,6 +67,32 @@ public sealed class AssetSystem
     private readonly Dictionary<string, ShaderMaterial?> _autospriteCache = new(StringComparer.OrdinalIgnoreCase);
     private readonly object _autospriteCacheGate = new();
 
+    // Shared static single-frame MD3 ArrayMesh cache: pickups, world weapons, rockets, grenades, gibs, and
+    // static props reuse one GPU ArrayMesh per (Md3Data, SkinFile?, frame, variant) instead of converting
+    // vertices and uploading a fresh GPU vertex buffer on every entity spawn or snapshot-1 burst.
+    private readonly record struct StaticMd3Key(object Md3, object? Skin, int Frame, bool WithAutosprite);
+    private readonly Dictionary<StaticMd3Key, ArrayMesh> _staticMd3MeshCache = new();
+    private readonly object _staticMd3MeshGate = new();
+
+    internal ArrayMesh GetOrBuildStaticMd3Mesh(object md3, object? skin, int frame, bool withAutosprite, Func<ArrayMesh> build)
+    {
+        var key = new StaticMd3Key(md3, skin, frame, withAutosprite);
+        lock (_staticMd3MeshGate)
+        {
+            if (_staticMd3MeshCache.TryGetValue(key, out ArrayMesh? cached) && GodotObject.IsInstanceValid(cached))
+                return cached;
+        }
+        ArrayMesh built = build();
+        Models.IqmBuilder.MarkShared(built);
+        lock (_staticMd3MeshGate)
+        {
+            if (_staticMd3MeshCache.TryGetValue(key, out ArrayMesh? raced) && GodotObject.IsInstanceValid(raced))
+                return raced;
+            _staticMd3MeshCache[key] = built;
+        }
+        return built;
+    }
+
     /// <summary>
     /// Build the facade over <paramref name="vfs"/>: load and parse every <c>scripts/*.shader</c> into
     /// the shader dictionary. The VFS must already have its gamedirs mounted.
@@ -115,6 +141,8 @@ public sealed class AssetSystem
             _materialCache.Clear();
         lock (_autospriteCacheGate)
             _autospriteCache.Clear();
+        lock (_staticMd3MeshGate)
+            _staticMd3MeshCache.Clear();
 
         // Textures are dropped SELECTIVELY: a null entry is a cached "this file does not exist", which a new
         // pack may have just made false. A live entry is a GPU texture the running scene is sharing — evicting
@@ -755,11 +783,19 @@ public sealed class AssetSystem
         if (!alwaysBuild && shirt == null && pants == null && reflect == null)
             return null; // not a team-colorable / reflective skin, and not model geometry -> ordinary material
 
-        var mat = new ShaderMaterial { Shader = PlayerSkinShader.Shader, ResourceName = baseName + "/skin" };
+        var mat = PlayerSkinShader.CreateMaterial(baseName + "/skin");
         mat.SetShaderParameter(PlayerSkinShader.AlbedoUniform, albedo ?? WhiteTexture());
 
-        if (shirt != null) mat.SetShaderParameter(PlayerSkinShader.ShirtMaskUniform, shirt);
-        if (pants != null) mat.SetShaderParameter(PlayerSkinShader.PantsMaskUniform, pants);
+        if (shirt != null)
+        {
+            mat.SetShaderParameter(PlayerSkinShader.ShirtMaskUniform, shirt);
+            mat.SetShaderParameter("has_shirt", true);
+        }
+        if (pants != null)
+        {
+            mat.SetShaderParameter(PlayerSkinShader.PantsMaskUniform, pants);
+            mat.SetShaderParameter("has_pants", true);
+        }
 
         if (reflect != null)
         {
@@ -775,7 +811,7 @@ public sealed class AssetSystem
             // diffuse) is the faithful default look; revisit binding the cube only with a real rtlight pass.
         }
 
-        Texture2D? norm = LoadTexture(baseName + "_norm");
+        Texture2D? norm = LoadNonFlatNormal(baseName);
         if (norm != null)
         {
             mat.SetShaderParameter("normal_tex", norm);
@@ -783,13 +819,13 @@ public sealed class AssetSystem
             if (IsRgTexture(norm))
                 mat.SetShaderParameter("norm_rg", true); // BC5 two-channel — shader reconstructs Z
         }
-        Texture2D? gloss = LoadTexture(baseName + "_gloss");
+        Texture2D? gloss = LoadNonBlackCompanion(baseName, "_gloss");
         if (gloss != null)
         {
             mat.SetShaderParameter("gloss_tex", gloss);
             mat.SetShaderParameter("has_gloss", true);
         }
-        Texture2D? glow = LoadTexture(baseName + "_glow");
+        Texture2D? glow = LoadNonBlackCompanion(baseName, "_glow");
         if (glow != null)
         {
             mat.SetShaderParameter(PlayerSkinShader.GlowUniform, glow);
@@ -800,6 +836,7 @@ public sealed class AssetSystem
         // are bound here, but the colors are driven per model instance by the player/view renderer
         // (ModelTint). They default to no team tint / white colormod when unset, so there is nothing to set
         // on the shared, cached material.
+        PlayerSkinShader.FinalizeMaterial(mat);
         return mat;
     }
 
@@ -1022,19 +1059,139 @@ public sealed class AssetSystem
 
     /// <summary>Load the <c>_glow</c> self-illumination companion for a diffuse image. The extension MUST be
     /// stripped first: a shader stage often names its map WITH an extension (<c>map foo.tga</c>), and naively
-    /// appending the suffix yields <c>foo.tga_glow</c>, which never resolves. Mirrors DP's companion lookup.</summary>
+    /// appending the suffix yields <c>foo.tga_glow</c>, which never resolves. Mirrors DP's companion lookup.
+    /// Returns null if the texture is provably all-black RGB (saves a per-pixel sampler fetch with zero visual change).</summary>
     private Texture2D? LoadGlow(string image)
-        => LoadTexture(AssetPaths.StripImageExtension(image) + "_glow");
+        => LoadNonBlackCompanion(AssetPaths.StripImageExtension(image), "_glow");
 
     /// <summary>Load the <c>_norm</c> (tangentspace normal) companion for a diffuse image; the extension is
-    /// stripped first (same hazard as <see cref="LoadGlow"/>). Null when the surface ships no normal map.</summary>
+    /// stripped first (same hazard as <see cref="LoadGlow"/>). Null when the surface ships no normal map or the
+    /// normal map is provably uniform flat (0,0,1).</summary>
     private Texture2D? LoadNorm(string image)
-        => LoadTexture(AssetPaths.StripImageExtension(image) + "_norm");
+        => LoadNonFlatNormal(AssetPaths.StripImageExtension(image));
 
     /// <summary>Load the <c>_gloss</c> (specular) companion for a diffuse image; the extension is stripped
-    /// first (see <see cref="LoadNorm"/>). Null when the surface ships no gloss map.</summary>
+    /// first (see <see cref="LoadNorm"/>). Null when the surface ships no gloss map or is provably all-black RGB.</summary>
     private Texture2D? LoadGloss(string image)
-        => LoadTexture(AssetPaths.StripImageExtension(image) + "_gloss");
+        => LoadNonBlackCompanion(AssetPaths.StripImageExtension(image), "_gloss");
+
+    private const byte TexFlagAllBlackRgb = 1;
+    private const byte TexFlagFlatNormal  = 2;
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> _textureContentFlags = new(StringComparer.OrdinalIgnoreCase);
+
+    private Texture2D? LoadNonBlackCompanion(string strippedBase, string suffix)
+    {
+        string path = strippedBase + suffix;
+        Texture2D? tex = LoadTexture(path);
+        if (tex is null) return null;
+        string? vpath = _vfs.ResolveImage(path);
+        if (vpath is not null && _textureContentFlags.TryGetValue(vpath, out byte flags) && (flags & TexFlagAllBlackRgb) != 0)
+            return null;
+        return tex;
+    }
+
+    private Texture2D? LoadNonFlatNormal(string strippedBase)
+    {
+        string path = strippedBase + "_norm";
+        Texture2D? tex = LoadTexture(path);
+        if (tex is null) return null;
+        string? vpath = _vfs.ResolveImage(path);
+        if (vpath is not null && _textureContentFlags.TryGetValue(vpath, out byte flags) && (flags & TexFlagFlatNormal) != 0)
+            return null;
+        return tex;
+    }
+
+    private void InspectCompanionContent(string vpath, Image image)
+    {
+        if (image.IsCompressed() || image.IsEmpty())
+            return;
+        bool wantBlack = vpath.Contains("_gloss.", StringComparison.OrdinalIgnoreCase)
+                      || vpath.Contains("_glow.", StringComparison.OrdinalIgnoreCase);
+        bool wantFlatNorm = vpath.Contains("_norm.", StringComparison.OrdinalIgnoreCase);
+        if (!wantBlack && !wantFlatNorm)
+            return;
+        if (_textureContentFlags.ContainsKey(vpath))
+            return;
+
+        Image.Format fmt = image.GetFormat();
+        int stride = fmt switch
+        {
+            Image.Format.Rgb8 => 3,
+            Image.Format.Rgba8 => 4,
+            Image.Format.Rg8 => 2,
+            Image.Format.L8 => 1,
+            _ => 0,
+        };
+        if (stride == 0)
+            return;
+
+        byte[] data = image.GetData();
+        int mip0Pixels = image.GetWidth() * image.GetHeight();
+        int mip0Bytes = mip0Pixels * stride;
+        if (mip0Bytes <= 0 || data.Length < mip0Bytes)
+            return;
+
+        byte flags = 0;
+        if (wantBlack)
+        {
+            bool allZero = true;
+            if (stride == 4)
+            {
+                for (int i = 0; i < mip0Bytes; i += 4)
+                    if ((data[i] | data[i + 1] | data[i + 2]) != 0) { allZero = false; break; }
+            }
+            else if (stride == 3)
+            {
+                for (int i = 0; i < mip0Bytes; i += 3)
+                    if ((data[i] | data[i + 1] | data[i + 2]) != 0) { allZero = false; break; }
+            }
+            else if (stride == 1)
+            {
+                for (int i = 0; i < mip0Bytes; i++)
+                    if (data[i] != 0) { allZero = false; break; }
+            }
+            else
+            {
+                allZero = false;
+            }
+            if (allZero)
+                flags |= TexFlagAllBlackRgb;
+        }
+        if (wantFlatNorm)
+        {
+            bool allFlat = true;
+            if (stride is 3 or 4)
+            {
+                for (int i = 0; i < mip0Bytes; i += stride)
+                {
+                    int r = data[i], g = data[i + 1], b = data[i + 2];
+                    if ((uint)(r - 127) > 2u || (uint)(g - 127) > 2u || b < 254)
+                    {
+                        allFlat = false;
+                        break;
+                    }
+                }
+            }
+            else if (stride == 2)
+            {
+                for (int i = 0; i < mip0Bytes; i += 2)
+                {
+                    if ((uint)(data[i] - 127) > 2u || (uint)(data[i + 1] - 127) > 2u)
+                    {
+                        allFlat = false;
+                        break;
+                    }
+                }
+            }
+            else
+            {
+                allFlat = false;
+            }
+            if (allFlat)
+                flags |= TexFlagFlatNormal;
+        }
+        _textureContentFlags[vpath] = flags;
+    }
 
     /// <summary>The Godot alpha-scissor cutoff for a stage's Q3 <c>alphaFunc</c> (GE128→0.5, GT0→~0, else 0.5);
     /// 0 when the stage has no alpha test. Mirrors <see cref="ShaderCompiler"/>'s mapping.</summary>
@@ -1404,6 +1561,19 @@ public sealed class AssetSystem
     /// main-thread <see cref="LoadTexture"/> is a single thread by definition, so encoding there is serial
     /// however many workers exist and whatever the CPU budget says.</para>
     /// </summary>
+    /// <summary>True when <paramref name="baseNameNoExt"/> already resolves to a cached (or known-missing) entry
+    /// in <see cref="_textureCache"/> so callers can skip redundant off-thread predecode jobs.</summary>
+    public bool IsTextureCached(string baseNameNoExt)
+    {
+        if (string.IsNullOrEmpty(baseNameNoExt) || baseNameNoExt[0] == '$')
+            return true;
+        string? vpath = _vfs.ResolveImage(baseNameNoExt);
+        if (vpath is null)
+            return true;
+        lock (_textureCacheGate)
+            return _textureCache.ContainsKey(vpath);
+    }
+
     public void PredecodeTexture(string baseNameNoExt)
     {
         if (string.IsNullOrEmpty(baseNameNoExt) || baseNameNoExt[0] == '$')
@@ -1415,6 +1585,11 @@ public sealed class AssetSystem
         string? vpath = _vfs.ResolveImage(baseNameNoExt);   // ConcurrentDictionary-cached (thread-safe)
         if (vpath is null || _predecodedImages.ContainsKey(vpath))
             return;
+        // Skip disk read + RGBA decode when this texture is already GPU-cached (or known absent). Without this,
+        // live player joins re-decoded 8+ MB of already-cached textures on the worker lane and triggered Gen-2 GC.
+        lock (_textureCacheGate)
+            if (_textureCache.ContainsKey(vpath))
+                return;
 
         // Back-pressure for the load pre-pass (see PredecodeParkCap). Workers decode much faster than the main
         // thread consumes, so without this the pre-pass would try to hold a whole map's pixels in RAM at once.
@@ -1432,7 +1607,9 @@ public sealed class AssetSystem
         Image? img = LoadImageFromVpath(vpath);
         if (img is null)
             return;
-        bool prepared = EncodeOffThread;
+        // Skip the encoder probe (which boots Betsy's background RenderingDevice in Godot 4.4+)
+        // when the image is already block-compressed or compression is disabled.
+        bool prepared = img.IsCompressed() || TextureCompression <= 0 || EncodeOffThread;
         if (prepared)
             PrepareDecoded(vpath, img, DdsCacheRoot);  // picmip + mips + block compress, all on the WORKER
         else
@@ -2143,8 +2320,9 @@ public sealed class AssetSystem
 
     private void PrepareOrDefer(string vpath, Image image)
     {
-        if (DeferCompression is { } defer && TextureCompression > 0
-            && (UsesBptcEncoder() || VortexArena.Common.Diagnostics.Prof.IsMainThread))
+        InspectCompanionContent(vpath, image);
+        if (DeferCompression is { } defer && TextureCompression > 0 && !image.IsCompressed() && !image.IsEmpty()
+            && (VortexArena.Common.Diagnostics.Prof.IsMainThread || UsesBptcEncoder()))
         {
             MaybePicmip(vpath, image);
             EnsureMipmaps(vpath, image);

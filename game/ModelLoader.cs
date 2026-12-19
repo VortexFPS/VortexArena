@@ -44,6 +44,14 @@ public static class ModelLoader
     /// </summary>
     public static MeshInstance3D BuildModel(Md3Data md3, int frame = 0, AssetSystem? assets = null, SkinFile? skin = null)
     {
+        ArrayMesh mesh = assets is not null
+            ? assets.GetOrBuildStaticMd3Mesh(md3, skin, frame, withAutosprite: false, () => BuildModelMesh(md3, frame, assets, skin))
+            : BuildModelMesh(md3, frame, assets, skin);
+        return new MeshInstance3D { Name = string.IsNullOrEmpty(md3.Name) ? "Md3Model" : md3.Name, Mesh = mesh };
+    }
+
+    private static ArrayMesh BuildModelMesh(Md3Data md3, int frame, AssetSystem? assets, SkinFile? skin)
+    {
         var mesh = new ArrayMesh();
         int frameCount = md3.FrameCount;
 
@@ -118,7 +126,7 @@ public static class ModelLoader
         }
 
         _ = frameCount; // referenced for clarity; frame clamping is per-surface above
-        return new MeshInstance3D { Name = string.IsNullOrEmpty(md3.Name) ? "Md3Model" : md3.Name, Mesh = mesh };
+        return mesh;
     }
 
     /// <summary>

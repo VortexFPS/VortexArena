@@ -41,6 +41,14 @@ public sealed partial class WaterRenderer : Node
     /// <summary>How many planes are rendered in one frame at most.</summary>
     public const int MaxRendered = 2;
 
+    /// <summary>Number of reflection planes rendered on the most recent frame (diagnostics).</summary>
+    public static int ActiveRenderedPlanes { get; private set; }
+
+    private static readonly StringName ParamWaterOn = "water_on";
+    private static readonly StringName ParamWaterDistort = "water_distort";
+    private static readonly StringName ParamReflectionTex = "reflection_tex";
+    private static readonly StringName ParamReflectionVp = "reflection_vp";
+
     /// <summary>Where the pass reads its cvars; the shared client store by default, a legacy session's own
     /// (Xonotic's client program forces r_water on levels with warpzones there).</summary>
     public Func<string, float, float>? CvarSource { get; set; }
@@ -138,7 +146,8 @@ public sealed partial class WaterRenderer : Node
         Godot.Collections.Array<Godot.Plane> frustum = eye.GetFrustum();
         Vector3 inside = origin - eye.GlobalBasis.Z * (eye.Near + 1f);
 
-        // Which planes face the eye inside the view, nearest first.
+        // Which planes face the eye inside the view and touch a PVS-visible cluster, nearest first.
+        WorldPvsCuller? pvs = WorldPvsCuller.Instance;
         int candidates = 0;
         foreach (Plane plane in _planes)
         {
@@ -146,8 +155,20 @@ public sealed partial class WaterRenderer : Node
             plane.Distance = float.MaxValue;
             if (above > bias + 0.5f && InView(plane.Bounds, frustum, inside))
             {
-                plane.Distance = DistanceTo(plane.Bounds, origin);
-                candidates++;
+                bool pvsVisible = true;
+                if (pvs is not null && pvs.CullActive)
+                {
+                    Vector3 gMin = plane.Bounds.Position, gMax = plane.Bounds.End;
+                    const float PvsPad = 32f;
+                    pvsVisible = pvs.BoxVisibleFromMainView(
+                        new System.Numerics.Vector3(gMin.X - PvsPad, -gMax.Z - PvsPad, gMin.Y - PvsPad),
+                        new System.Numerics.Vector3(gMax.X + PvsPad, -gMin.Z + PvsPad, gMax.Y + PvsPad));
+                }
+                if (pvsVisible)
+                {
+                    plane.Distance = DistanceTo(plane.Bounds, origin);
+                    candidates++;
+                }
             }
         }
         if (candidates > 1) _planes.Sort(static (a, b) => a.Distance.CompareTo(b.Distance));
@@ -160,14 +181,15 @@ public sealed partial class WaterRenderer : Node
             else Stop(plane);
             foreach ((ShaderMaterial material, WaterMaterial source) in plane.Materials)
             {
-                material.SetShaderParameter("water_on", render ? 1f : 0f);
+                material.SetShaderParameter(ParamWaterOn, render ? 1f : 0f);
                 if (!render) continue;
                 (float refractScale, float reflectScale) = DpWaterModel.Distort(refract, reflect, source.Def.RefractFactor, source.Def.ReflectFactor);
-                material.SetShaderParameter("water_distort", new Vector2(refractScale, reflectScale));
-                material.SetShaderParameter("reflection_tex", plane.Viewport!.GetTexture());
-                material.SetShaderParameter("reflection_vp", _matrix);
+                material.SetShaderParameter(ParamWaterDistort, new Vector2(refractScale, reflectScale));
+                material.SetShaderParameter(ParamReflectionTex, plane.Viewport!.GetTexture());
+                material.SetShaderParameter(ParamReflectionVp, _matrix);
             }
         }
+        ActiveRenderedPlanes = rendered;
     }
 
     private Projection _matrix;

@@ -2390,9 +2390,55 @@ public partial class EffectSystem : Node3D
         _liveFxLights.Add(l);
     }
 
-    /// <summary>Advance transient model effects and release expired lights to their pool.</summary>
+    private readonly struct ScheduledFreeEntry
+    {
+        public readonly Node Node;
+        public readonly float ExpireAt;
+        public ScheduledFreeEntry(Node node, float expireAt) { Node = node; ExpireAt = expireAt; }
+    }
+
+    private readonly struct ScheduledReleaseEntry
+    {
+        public readonly GpuParticles3D Node;
+        public readonly float ExpireAt;
+        public ScheduledReleaseEntry(GpuParticles3D node, float expireAt) { Node = node; ExpireAt = expireAt; }
+    }
+
+    private readonly List<ScheduledFreeEntry> _scheduledFrees = new(32);
+    private readonly List<ScheduledReleaseEntry> _scheduledReleases = new(32);
+    private float _effectClock;
+
+    /// <summary>Advance transient model effects and release expired lights/nodes to their pool.</summary>
     public override void _Process(double delta)
     {
+        TickFrame(delta);
+    }
+
+    /// <summary>Central-pump entry point for transient effects, lights, and scheduled lifetimes.</summary>
+    internal void TickFrame(double delta)
+    {
+        _effectClock += (float)delta;
+        if (_scheduledFrees.Count > 0)
+        {
+            for (int i = _scheduledFrees.Count - 1; i >= 0; i--)
+            {
+                if (_effectClock < _scheduledFrees[i].ExpireAt) continue;
+                Node node = _scheduledFrees[i].Node;
+                _scheduledFrees.RemoveAt(i);
+                if (GodotObject.IsInstanceValid(node))
+                    node.QueueFree();
+            }
+        }
+        if (_scheduledReleases.Count > 0)
+        {
+            for (int i = _scheduledReleases.Count - 1; i >= 0; i--)
+            {
+                if (_effectClock < _scheduledReleases[i].ExpireAt) continue;
+                GpuParticles3D node = _scheduledReleases[i].Node;
+                _scheduledReleases.RemoveAt(i);
+                ReleaseBurst(node);
+            }
+        }
         if (_fireballBlasts.Count == 0 && _liveFxLights.Count == 0)
             return;
 
@@ -2471,39 +2517,29 @@ public partial class EffectSystem : Node3D
         }
     }
 
-    /// <summary>Queue the node for removal after <paramref name="seconds"/> (one-shot particles are done by then).</summary>
+    /// <summary>Queue the node for removal after <paramref name="seconds"/> (one-shot particles are done by then).
+    /// Uses a pre-allocated struct list ticked by <see cref="TickFrame"/> instead of per-effect SceneTreeTimer
+    /// Godot objects + delegate closures (zero allocations in combat bursts).</summary>
     private void ScheduleFree(Node node, float seconds)
     {
-        // The node has already been AddChild'd to this system; if the system is in the tree the child is too.
-        SceneTree? tree = IsInsideTree() ? GetTree() : node.GetTree();
-        if (tree is null)
+        if (!IsInsideTree() && node.GetTree() is null)
         {
-            // Not in the tree yet (effect spawned before the system was added) — free on a fixed safety net.
             node.QueueFree();
             return;
         }
-        SceneTreeTimer timer = tree.CreateTimer(seconds);
-        timer.Timeout += () =>
-        {
-            if (GodotObject.IsInstanceValid(node))
-                node.QueueFree();
-        };
+        _scheduledFrees.Add(new ScheduledFreeEntry(node, _effectClock + MathF.Max(0f, seconds)));
     }
 
     /// <summary>(3.2-1) Like <see cref="ScheduleFree"/> but returns the finished burst to the pool instead of
-    /// freeing it. Mirrors ScheduleFree's SceneTreeTimer mechanism; the timeout calls <see cref="ReleaseBurst"/>,
-    /// which is idempotent so a node already released by the Track-cull is handled harmlessly.</summary>
+    /// freeing it, without allocating a SceneTreeTimer or closure per burst.</summary>
     private void ScheduleRelease(GpuParticles3D node, float seconds)
     {
-        SceneTree? tree = IsInsideTree() ? GetTree() : node.GetTree();
-        if (tree is null)
+        if (!IsInsideTree() && node.GetTree() is null)
         {
-            // No tree to time against — fall back to the pooled release immediately (still better than a free).
             ReleaseBurst(node);
             return;
         }
-        SceneTreeTimer timer = tree.CreateTimer(seconds);
-        timer.Timeout += () => ReleaseBurst(node);
+        _scheduledReleases.Add(new ScheduledReleaseEntry(node, _effectClock + MathF.Max(0f, seconds)));
     }
 
     /// <summary>(3.2-1) On teardown, free every idle node still parked in the burst pool. Pooled idle nodes are
@@ -2511,6 +2547,8 @@ public partial class EffectSystem : Node3D
     /// the system leaves the tree (map change / shutdown).</summary>
     public override void _ExitTree()
     {
+        _scheduledFrees.Clear();
+        _scheduledReleases.Clear();
         foreach (Stack<GpuParticles3D> stack in _burstPool.Values)
         {
             while (stack.Count > 0)

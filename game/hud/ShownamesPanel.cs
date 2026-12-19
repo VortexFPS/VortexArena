@@ -32,6 +32,7 @@ public partial class ShownamesPanel : HudPanel
     /// <summary>Nothing to redraw on the 2D HUD layer — the real draw is the in-world overlay. Suppress the
     /// per-frame QueueRedraw the dynamic-panel default would schedule.</summary>
     public override bool IsDynamic => false;
+    public override bool HasVisibleContent => false;
 
     /// <summary>No 2D panel chrome/content (the floating tags are drawn in 3D by
     /// <see cref="VortexArena.Game.Client.ShowNamesLayer"/>). Intentionally empty.</summary>

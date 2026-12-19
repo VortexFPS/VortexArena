@@ -21,15 +21,18 @@ public sealed partial class WorldPvsCuller : Node
 {
     private readonly BspPvs _pvs;
     private readonly (MeshInstance3D Node, int[] Clusters)[] _cells;
+    private readonly BspPvsIndexWorld? _indexWorld;
     private readonly List<int> _viewClusters = new();      // this frame's viewpoint clusters (main + portals)
     private readonly List<int> _lastClusters = new();      // last applied set (sorted); empty = first frame
+    private int _mainCluster = -1;
     private bool _disabled;
 
-    public WorldPvsCuller(BspPvs pvs, List<(MeshInstance3D Node, int[] Clusters)> cells)
+    public WorldPvsCuller(BspPvs pvs, List<(MeshInstance3D Node, int[] Clusters)> cells, BspPvsIndexWorld? indexWorld = null)
     {
         Name = "WorldPvsCuller";
         _pvs = pvs;
         _cells = cells.ToArray();
+        _indexWorld = indexWorld;
     }
 
     // (draws 2026-08-02) Point-visibility service for the other render-side cullers (map ambient emitters,
@@ -53,6 +56,27 @@ public sealed partial class WorldPvsCuller : Node
             return true;
         for (int v = 0; v < _viewClusters.Count; v++)
             if (_viewClusters[v] >= 0 && _pvs.ClustersVisible(_viewClusters[v], cluster))
+                return true;
+        return false;
+    }
+
+    /// <summary>Conservative box-PVS check against the main camera's cluster only (used by portal and water
+    /// SubViewport gates so an occluded portal/water plane behind a solid wall is never rendered).</summary>
+    public bool BoxVisibleFromMainView(System.Numerics.Vector3 quakeMin, System.Numerics.Vector3 quakeMax)
+    {
+        if (!CullActive || _mainCluster < 0)
+            return true;
+        return _pvs.BoxAnyClusterVisibleFrom(_mainCluster, quakeMin, quakeMax);
+    }
+
+    /// <summary>Conservative box-PVS check against the main camera and any active portal exit views (used by
+    /// dynamic lights so lights behind walls are excluded while lights visible through a portal stay lit).</summary>
+    public bool BoxVisibleFromAnyView(System.Numerics.Vector3 quakeMin, System.Numerics.Vector3 quakeMax)
+    {
+        if (!CullActive || _mainCluster < 0)
+            return true;
+        for (int v = 0; v < _viewClusters.Count; v++)
+            if (_viewClusters[v] >= 0 && _pvs.BoxAnyClusterVisibleFrom(_viewClusters[v], quakeMin, quakeMax))
                 return true;
         return false;
     }
@@ -82,6 +106,7 @@ public sealed partial class WorldPvsCuller : Node
                 foreach ((MeshInstance3D node, _) in _cells)
                     if (GodotObject.IsInstanceValid(node))
                         node.Visible = true;
+                _indexWorld?.ShowAll();
                 _disabled = true;
                 _lastClusters.Clear();
             }
@@ -103,6 +128,7 @@ public sealed partial class WorldPvsCuller : Node
         // in solid (cluster < 0) is SKIPPED, not show-all — only the MAIN camera degrades to show-everything.
         System.Numerics.Vector3 quakeEye = Coords.ToQuake(cam.GlobalPosition);
         int cluster = _pvs.LeafCluster(_pvs.FindLeaf(quakeEye));
+        _mainCluster = cluster;
         // The point-visibility service (emitters/dynlights) mirrors the cells' contract: active only with a
         // usable MAIN cluster — in-solid degrades every consumer to show-everything, same as the cells below.
         CullActive = cluster >= 0;
@@ -116,6 +142,8 @@ public sealed partial class WorldPvsCuller : Node
                 _viewClusters.Add(pc);
         }
         _viewClusters.Sort();
+        bool showAll = cluster < 0;   // MAIN camera in solid / outside the tree → conservative: show everything
+        _indexWorld?.Update(cam, quakeEye, cluster, _viewClusters, showAll);
         if (_viewClusters.Count == _lastClusters.Count)
         {
             bool same = true;
@@ -127,7 +155,6 @@ public sealed partial class WorldPvsCuller : Node
         _lastClusters.Clear();
         _lastClusters.AddRange(_viewClusters);
 
-        bool showAll = cluster < 0;   // MAIN camera in solid / outside the tree → conservative: show everything
         foreach ((MeshInstance3D node, int[] clusters) in _cells)
         {
             bool visible = showAll || clusters.Length == 0;

@@ -133,6 +133,86 @@ public partial class WeaponsPanel : HudPanel
     // (perf 2026-08-03, R1) Driven centrally by HudManager — no per-panel Godot _Process callback.
     public override void DriveFrame(double delta) => _localClock += delta;
 
+    private bool _nrHas;
+    private bool _nrNull;
+    private WepSet _nrOwned;
+    private string? _nrSelected;
+    private float _nrBgA, _nrFgA;
+    private float _nrFadeBg = -1f, _nrFadeFg = -1f;
+    private int _nrAmmoHash;
+    private int _nrComplainHash;
+    private bool _selSliding;
+    private Vector2 _nrSize;
+    private bool _nrInfAmmo;
+
+    public override bool HasVisibleContent => Player is not null;
+
+    public override bool NeedsRedraw()
+    {
+        if (Player is null)
+        {
+            if (!_nrHas || !_nrNull)
+            {
+                _nrHas = true; _nrNull = true;
+                return true;
+            }
+            return false;
+        }
+        // First live draw seeds _lastActivity inside DrawPanel.
+        if (!_activitySeeded)
+            return true;
+        // Keep animating while selection highlight is actively sliding toward its target cell.
+        if (_selSliding)
+            return true;
+
+        // Exact timeout-fade value: flat hold plateau returns (1,1) identically every frame (0 redraws),
+        // while fade-in and fade-out ramps vary each frame and trigger smooth updates.
+        (float fadeBg, float fadeFg) = ComputeTimeoutFade();
+        bool fadeChanged = Mathf.Abs(fadeBg - _nrFadeBg) > 0.0005f || Mathf.Abs(fadeFg - _nrFadeFg) > 0.0005f;
+
+        // Exact complain-bubble visual state (quantized alpha while active/fading, 0 once expired).
+        int complainHash = 0;
+        if (_complainNetName is not null && CvarF("complainbubble", 1f) != 0f)
+        {
+            float now = NowTime();
+            float when = Mathf.Max(1f, CvarF("complainbubble_time", 0f));
+            float fade = Mathf.Max(0f, CvarF("complainbubble_fadetime", 1f));
+            if (now - _complainTime < when + fade)
+            {
+                float a = fade > 0f
+                    ? (_complainTime + when > now ? 1f : (float)Mathf.Clamp((_complainTime + when + fade - now) / fade, 0f, 1f))
+                    : (_complainTime + when > now ? 1f : 0f);
+                complainHash = HashCode.Combine(_complainNetName, (int)_complainKind, (int)(a * 255f + 0.5f));
+            }
+        }
+
+        WepSet owned = Player.OwnedWeaponSet;
+        string? sel = SelectedNetName();
+        bool infinite = InfiniteAmmo || Player.UnlimitedAmmo;
+        int ammoHash = 0;
+        if (!infinite && CvarF("ammo", 0f) != 0f)
+        {
+            var weapons = Weapons.All;
+            for (int i = 0; i < weapons.Count; i++)
+            {
+                Weapon w = weapons[i];
+                if (w is not null && w.Impulse >= 0 && owned.Has(w) && w.AmmoType != ResourceType.None)
+                    ammoHash = (ammoHash * 31) ^ (int)Player.GetResource(w.AmmoType);
+            }
+        }
+
+        if (!_nrHas || _nrNull || fadeChanged || complainHash != _nrComplainHash || ammoHash != _nrAmmoHash
+            || !owned.Equals(_nrOwned) || sel != _nrSelected || infinite != _nrInfAmmo
+            || LiveBgAlpha != _nrBgA || LiveFgAlpha != _nrFgA || Size2 != _nrSize)
+        {
+            _nrHas = true; _nrNull = false; _nrOwned = owned; _nrSelected = sel; _nrInfAmmo = infinite;
+            _nrBgA = LiveBgAlpha; _nrFgA = LiveFgAlpha; _nrSize = Size2;
+            _nrFadeBg = fadeBg; _nrFadeFg = fadeFg; _nrComplainHash = complainHash; _nrAmmoHash = ammoHash;
+            return true;
+        }
+        return false;
+    }
+
     /// <summary><see cref="_localClock"/> when the selection highlight last slid (its own frame time).</summary>
     private double _selSlidAt;
 
@@ -279,6 +359,7 @@ public partial class WeaponsPanel : HudPanel
         }
 
         if (_selPos.X < 0f) _selPos = new Vector2(originX, originY);
+        _selSliding = false;
         if (selIndex >= 0)
         {
             Vector2 target = CellPos(selIndex);
@@ -290,6 +371,7 @@ public partial class WeaponsPanel : HudPanel
             _selSlidAt = _localClock;
             float step = (selectionSpeed <= 0f) ? 999f : (float)sinceDraw * selectionSpeed;
             _selPos = SlideToward(_selPos, target, step);
+            _selSliding = (_selPos - target).LengthSquared() > 0.25f;
 
             // draw the highlight bg behind everything (QC draws it before the icons, while it slides)
             var selRect = new Rect2(_selPos, new Vector2(cellW, cellH));

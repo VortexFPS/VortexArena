@@ -99,6 +99,7 @@ public partial class Md3Morph : Node3D
 
     private Md3Data _md3 = null!;
     private AssetSystem? _assets;
+    private SkinFile? _skin;
     private MeshInstance3D _mesh = null!;
     private Node3D _tagsRoot = null!;
 
@@ -157,6 +158,7 @@ public partial class Md3Morph : Node3D
     {
         _md3 = md3 ?? throw new ArgumentNullException(nameof(md3));
         _assets = assets;
+        _skin = skin;
         Name = string.IsNullOrEmpty(md3.Name) ? "Md3Model" : SanitizeName(md3.Name);
 
         ResolveSurfaces(skin);
@@ -172,7 +174,12 @@ public partial class Md3Morph : Node3D
         ApplyFrame(0, 0, 0f);
 
         // Default to the first registered clip if any (idle preferred), else hold frame 0.
-        if (_clips.TryGetValue("idle", out Clip idle))
+        // Static 1-frame MD3 models never animate — skip redundant Play() + ApplyFrame(0,0,0) and keep _Process off.
+        if (_md3.FrameCount <= 1)
+        {
+            SetPlaying(false);
+        }
+        else if (_clips.TryGetValue("idle", out Clip idle))
             Play(idle.Name);
         else if (_clips.Count > 0)
         {
@@ -469,6 +476,21 @@ public partial class Md3Morph : Node3D
     /// </summary>
     private void ApplyFrame(int frameA, int frameB, float t)
     {
+        if (frameA == frameB && t <= 0f && _assets is not null)
+        {
+            _mesh.Mesh = _assets.GetOrBuildStaticMd3Mesh(_md3, _skin, frameA, withAutosprite: true,
+                () => BuildFrameMesh(frameA, frameA, 0f));
+        }
+        else
+        {
+            _mesh.Mesh = BuildFrameMesh(frameA, frameB, t);
+        }
+
+        PoseTags(frameA, frameB, t);
+    }
+
+    private ArrayMesh BuildFrameMesh(int frameA, int frameB, float t)
+    {
         var mesh = new ArrayMesh();
         int surfaceIndex = 0;
 
@@ -551,8 +573,7 @@ public partial class Md3Morph : Node3D
             surfaceIndex++;
         }
 
-        _mesh.Mesh = mesh;
-        PoseTags(frameA, frameB, t);
+        return mesh;
     }
 
     /// <summary>

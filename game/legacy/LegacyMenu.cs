@@ -511,7 +511,13 @@ public partial class LegacyMenu : Node
     }
 
     /// <summary>MR_ToggleMenu: 1 opens, 0 closes, -1 toggles.</summary>
-    public void ToggleMenu(int mode) => _host?.ToggleMenu(mode);
+    public void ToggleMenu(int mode)
+    {
+        _menuIdleFrames = 0;
+        _host?.ToggleMenu(mode);
+    }
+
+    private int _menuIdleFrames;
 
     // =====================================================================================================
     //  One frame
@@ -568,6 +574,25 @@ public partial class LegacyMenu : Node
         }
         else if (_session is not null) _framesDisconnected = 0;
 
+        // When a game session is active and the menu is closed and finished fading out (0 draw commands for
+        // several frames, no active notice/review script), skip running the 3rd QCVM (menu.dat m_draw) and
+        // 2D canvas present every frame until the menu reopens or a notice appears.
+        bool hasNotice = _notice.Length > 0 && now < _noticeUntil;
+        bool menuClosedInGame = _session is not null && host.KeyDest == MenuKeyDest.Game
+            && !hasNotice && !HasReviewScript;
+        if (menuClosedInGame && _menuIdleFrames >= 4)
+        {
+            if (layer.Visible) layer.Visible = false;
+            VortexArena.Game.Client.CanvasLayerDetach.SetActive(_canvasLayer, false);
+            _mouseDelta = Vector2.Zero;
+            _sound?.UpdateMusicVolume();
+            UpdateCursor();
+            if (now >= _nextStatus) Status(now);
+            return;
+        }
+        VortexArena.Game.Client.CanvasLayerDetach.SetActive(_canvasLayer, true);
+        if (!layer.Visible) layer.Visible = true;
+
         // MP_Draw, every frame: the program fades itself in and out and draws nothing when it is hidden.
         canvas.PixelWidth = _viewSize.X;
         canvas.PixelHeight = _viewSize.Y;
@@ -586,6 +611,19 @@ public partial class LegacyMenu : Node
         canvas.ConWidth = Math.Max(1, console.Cvars.GetFloat("vid_conwidth"));
         canvas.ConHeight = Math.Max(1, console.Cvars.GetFloat("vid_conheight"));
         DrawNotice(canvas, now);
+        if (menuClosedInGame && canvas.DrawList.Count == 0)
+        {
+            _menuIdleFrames++;
+            if (_menuIdleFrames >= 4)
+            {
+                layer.Visible = false;
+                VortexArena.Game.Client.CanvasLayerDetach.SetActive(_canvasLayer, false);
+            }
+        }
+        else
+        {
+            _menuIdleFrames = 0;
+        }
         layer.Present(canvas);
 
         _sound?.UpdateMusicVolume();

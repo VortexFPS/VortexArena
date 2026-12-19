@@ -146,6 +146,11 @@ public partial class RadarPanel : HudPanel
         }
         """;
 
+    private static ShaderMaterial? s_minimapMaterial;
+
+    private static ShaderMaterial SharedMinimapMaterial()
+        => s_minimapMaterial ??= new ShaderMaterial { Shader = new Shader { Code = MinimapShader } };
+
     private Control _minimapBackdrop = null!;
     private BackBufferCopy _minimapCopy = null!;
     private Control _minimapLayer = null!;
@@ -154,11 +159,13 @@ public partial class RadarPanel : HudPanel
 
     private Control _pingLayer = null!;
     private readonly System.Collections.Generic.List<(Rect2 Rect, Color Color)> _pingDraws = new();
+    private readonly System.Collections.Generic.List<int> _remoteIdScratch = new();
+    private bool _wasDrawn;
 
     public override void _Ready()
     {
         ClipContents = true;
-        _minimapBackdrop = new Control { MouseFilter = MouseFilterEnum.Ignore, ShowBehindParent = true };
+        _minimapBackdrop = new Control { MouseFilter = MouseFilterEnum.Ignore, ShowBehindParent = true, Visible = false };
         _minimapBackdrop.Draw += () =>
         {
             if (_showBackdrop)
@@ -171,13 +178,17 @@ public partial class RadarPanel : HudPanel
         {
             MouseFilter = MouseFilterEnum.Ignore,
             ShowBehindParent = true,
-            Material = new ShaderMaterial { Shader = new Shader { Code = MinimapShader } },
+            Visible = false,
+            // Material (which declares hint_screen_texture) is attached only while visible so Godot's 2D
+            // renderer does not pay a full-screen backbuffer copy every frame when radar is hidden.
+            Material = null,
         };
         _minimapLayer.Draw += DrawMinimap;
         AddChild(_minimapLayer);
         _pingLayer = new Control
         {
             MouseFilter = MouseFilterEnum.Ignore,
+            Visible = false,
             Material = new CanvasItemMaterial { BlendMode = CanvasItemMaterial.BlendModeEnum.Add },
         };
         _pingLayer.Draw += DrawPingPulses;
@@ -194,10 +205,28 @@ public partial class RadarPanel : HudPanel
     // via a reference divisor so the cvar still meaningfully zooms. Larger _scale = wider world coverage.
     private const float ScaleReferenceDivisor = 4f; // tuned so the code default 4096 ≈ 1024u radius
 
-    /// <summary>The radar reads live net state, so it must repaint every frame.</summary>
+    /// <summary>The radar reads live net state, so it must repaint every frame while active.</summary>
     public override void _Process(double delta)
     {
         if (_maximized) LayoutMaximized();
+        if (!Visible)
+            return;
+        bool active = _maximized || IsConfiguring;
+        if (!active && Net is not null && !TemporarilyHidden)
+        {
+            int enable = Mathf.RoundToInt(GlobalF("hud_panel_radar", 1f));
+            active = enable == 2 || (enable != 0 && VortexArena.Common.Gameplay.Scoring.GameScores.Teamplay);
+        }
+        if (!active)
+        {
+            if (_wasDrawn)
+            {
+                _wasDrawn = false;
+                QueueRedraw();
+            }
+            return;
+        }
+        _wasDrawn = true;
         QueueRedraw();
     }
 
@@ -235,15 +264,27 @@ public partial class RadarPanel : HudPanel
         c.Register(P + "dynamichud", "1", S);
     }
 
+    /// <summary>True when radar will actually draw something in the current gametype and cvar state.</summary>
+    public bool ShouldDrawInCurrentMode()
+    {
+        if (Net is null || TemporarilyHidden)
+            return false;
+        if (_maximized)
+            return true;
+        int enable = Mathf.RoundToInt(GlobalF("hud_panel_radar", 1f));
+        return enable == 2 || (enable != 0 && VortexArena.Common.Gameplay.Scoring.GameScores.Teamplay);
+    }
+
     protected override void DrawPanel()
     {
         _showBackdrop = false;
         _minimapDraw = null;
-        _minimapCopy.Hide();
-        _minimapBackdrop.QueueRedraw();
-        _minimapLayer.QueueRedraw();
+        if (_minimapCopy.Visible) _minimapCopy.Hide();
+        if (_minimapBackdrop.Visible) _minimapBackdrop.Hide();
+        if (_minimapLayer.Visible) _minimapLayer.Hide();
+        if (_minimapLayer.Material is not null) _minimapLayer.Material = null;
         _pingDraws.Clear();
-        _pingLayer?.QueueRedraw();
+        if (_pingLayer is not null && _pingLayer.Visible) _pingLayer.Hide();
         ClientNet? net = Net;
         _clickValid = false;
         if (net is null || TemporarilyHidden)
@@ -267,6 +308,11 @@ public partial class RadarPanel : HudPanel
 
         // ---- skin border frame (QC HUD_Panel_DrawBg → draw_BorderPicture). No-op when the panel's bg is "0". ----
         _showBackdrop = !IsConfiguring;
+        if (_showBackdrop)
+        {
+            _minimapBackdrop.Show();
+            _minimapBackdrop.QueueRedraw();
+        }
 
         // Foreground alpha (QC hud_panel_radar_foreground_alpha * panel_fg_alpha). When discovered it folds the
         // HUD/scoreboard fade in via LiveFgAlpha; standalone LiveFgAlpha defaults to ~0.9, which is fine.
@@ -411,6 +457,9 @@ public partial class RadarPanel : HudPanel
                 _minimapDraw = (mini, pts, uvs, fgAlpha);
                 _minimapCopy.Rect = new Rect2(Vector2.Zero, size);
                 _minimapCopy.Show();
+                if (_minimapLayer.Material is null) _minimapLayer.Material = SharedMinimapMaterial();
+                _minimapLayer.Show();
+                _minimapLayer.QueueRedraw();
             }
         }
 
@@ -446,9 +495,12 @@ public partial class RadarPanel : HudPanel
         // "collection was modified" out of this every-frame draw path. ToArray copies the keys defensively.
         if (selfFinite)
         {
-            int[] ids = System.Linq.Enumerable.ToArray(net.RemoteIds);
-            foreach (int netId in ids)
+            _remoteIdScratch.Clear();
+            foreach (int rid in net.RemoteIds)
+                _remoteIdScratch.Add(rid);
+            for (int ri = 0; ri < _remoteIdScratch.Count; ri++)
             {
+                int netId = _remoteIdScratch[ri];
                 if (netId == localId || netId == net.SpectatingNetId)
                     continue;
                 if (!net.SampleRemote(netId, now, out NVec3 origin, out NVec3 angles))
@@ -505,6 +557,11 @@ public partial class RadarPanel : HudPanel
                     _pingDraws.Add((new Rect2(op - extent * 0.5f, extent), new Color(1f, 1f, 1f, (1f - age) * panelAlpha)));
                 }
             }
+        }
+        if (_pingDraws.Count > 0 && _pingLayer is not null)
+        {
+            _pingLayer.Show();
+            _pingLayer.QueueRedraw();
         }
 
         // ---- maximized clickable spawn-selector overlay (QC HUD_Radar_Mouse, radar.qc): a hover-glow on the

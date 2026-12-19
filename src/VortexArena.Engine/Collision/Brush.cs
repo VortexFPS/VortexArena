@@ -179,6 +179,34 @@ public sealed class Brush
     /// <summary>True when the brush is axis-aligned and its planes already cover AABB separation (DP hasaabbplanes).</summary>
     public bool IsAabb;
 
+    /// <summary>Lazily cached <c>furthestplanedist_float(Sides[i].Normal, Points)</c> per side plane, exact
+    /// IEEE-754 order. Cleared whenever mutable scratch brushes are refilled.</summary>
+    internal float[]? SideFurthestDists;
+
+    internal float[] GetSideFurthestDists()
+    {
+        if (SideFurthestDists is { } cached) return cached;
+        BrushPlane[] sides = Sides;
+        Vector3[] pts = Points;
+        float[] dists = new float[sides.Length];
+        if (pts.Length > 0)
+        {
+            for (int n = 0; n < sides.Length; n++)
+            {
+                Vector3 plane = sides[n].Normal;
+                float best = pts[0].X * plane.X + pts[0].Y * plane.Y + pts[0].Z * plane.Z;
+                for (int i = 1; i < pts.Length; i++)
+                {
+                    float d = pts[i].X * plane.X + pts[i].Y * plane.Y + pts[i].Z * plane.Z;
+                    if (best < d) best = d;
+                }
+                dists[n] = best;
+            }
+        }
+        SideFurthestDists = dists;
+        return dists;
+    }
+
     /// <summary>
     /// DP <c>hasaabbplanes</c> on a brush that is not itself a box: its planes include the bevels that
     /// separate it from any axis-aligned box, so a box is swept against its own planes and nothing else
@@ -329,6 +357,7 @@ public sealed class Brush
         b.IsAabb = true;
         b.Mins = mins;   // an AABB box's bounds ARE its mins/maxs (skip the ComputeBounds scan)
         b.Maxs = maxs;
+        b.SideFurthestDists = null;
     }
 
     /// <summary>
@@ -395,9 +424,14 @@ public sealed class CollisionWorld
 
     // The optional DarkPlaces broadphase (see UseBih). Null = the grid above, as always before.
     private CollisionBih? _bih;
+    private Brush[]? _bihBrushes;
     private bool _useBih;
-    private readonly CollisionBih.Walker _bihWalker = new();
-    private readonly List<int> _bihLeaves = new();
+    // Thread-local BIH traversal scratch so concurrent callers sharing one CollisionWorld (e.g. ServerThread
+    // and MainThread via BoundedGateTracer fallback) never race on the walker stack or leaf list.
+    [ThreadStatic] private static CollisionBih.Walker? t_bihWalker;
+    [ThreadStatic] private static List<int>? t_bihLeaves;
+    private static CollisionBih.Walker ThreadBihWalker => t_bihWalker ??= new CollisionBih.Walker();
+    private static List<int> ThreadBihLeaves => t_bihLeaves ??= new List<int>();
 
     // Epoch dedup for queries (DP areagrid_marknumber).
     private int[]? _mark;
@@ -444,6 +478,7 @@ public sealed class CollisionWorld
         _biasY = source._biasY;
         _gridBuilt = true;
         _bih = source._bih;
+        _bihBrushes = source._bihBrushes;
         _useBih = source._useBih;
         DarkPlacesArithmetic = source.DarkPlacesArithmetic;
         _mark = new int[_brushes.Count];
@@ -484,6 +519,7 @@ public sealed class CollisionWorld
         _brushes.Add(b);
         _gridBuilt = false;
         _bih = null;
+        _bihBrushes = null;
     }
 
     public void AddBrushes(IEnumerable<Brush> brushes)
@@ -491,6 +527,7 @@ public sealed class CollisionWorld
         _brushes.AddRange(brushes);
         _gridBuilt = false;
         _bih = null;
+        _bihBrushes = null;
     }
 
     public void Clear()
@@ -500,6 +537,7 @@ public sealed class CollisionWorld
         _chunkWorldSize = 0f;
         _gridBuilt = false;
         _bih = null;
+        _bihBrushes = null;
     }
 
     /// <summary>
@@ -639,18 +677,24 @@ public sealed class CollisionWorld
     /// <summary>The hierarchy <see cref="UseBih"/> walks, built on first use. Null while the option is off.</summary>
     public CollisionBih? Bih => _useBih ? _bih ??= BuildBih() : null;
 
+    internal CollisionBih.Walker BihWalker => ThreadBihWalker;
+    internal Brush[]? BihBrushes => _bihBrushes;
+    internal bool HasChunks => _chunkBrushes is { Count: > 0 };
+
     private CollisionBih BuildBih()
     {
         int n = _brushes.Count;
+        Brush[] arr = _brushes.ToArray();
+        _bihBrushes = arr;
         Vector3[] mins = new Vector3[n], maxs = new Vector3[n];
         for (int i = 0; i < n; i++)
         {
             // A leaf's box is the brush's bounds grown by one unit (Collision_NewBrushFromPlanes'
             // "brush->mins[0] -= 1", Mod_MakeCollisionBIH's "- 1" / "+ 1" for a triangle, whose
             // Brush carries its bounds already grown).
-            Vector3 grow = _brushes[i].IsTriangle ? Vector3.Zero : Vector3.One;
-            mins[i] = _brushes[i].Mins - grow;
-            maxs[i] = _brushes[i].Maxs + grow;
+            Vector3 grow = arr[i].IsTriangle ? Vector3.Zero : Vector3.One;
+            mins[i] = arr[i].Mins - grow;
+            maxs[i] = arr[i].Maxs + grow;
         }
         return CollisionBih.Build(mins, maxs);
     }
@@ -661,9 +705,10 @@ public sealed class CollisionWorld
         // "calculate tracebox-like parameters for efficient culling": the walk follows the centre of
         // the box's bounds.
         Vector3 centre = (boxMins + boxMaxs) * 0.5f;
-        _bihLeaves.Clear();
-        bih.QuerySwept(_bihWalker, start + centre, end + centre, boxMins - centre, boxMaxs - centre, _bihLeaves);
-        for (int i = 0; i < _bihLeaves.Count; i++) result.Add(_brushes[_bihLeaves[i]]);
+        List<int> bihLeaves = ThreadBihLeaves;
+        bihLeaves.Clear();
+        bih.QuerySwept(ThreadBihWalker, start + centre, end + centre, boxMins - centre, boxMaxs - centre, bihLeaves);
+        for (int i = 0; i < bihLeaves.Count; i++) result.Add(_brushes[bihLeaves[i]]);
     }
 
     /// <summary>

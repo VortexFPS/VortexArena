@@ -77,6 +77,7 @@ public partial class PortalRenderer : Node3D
         public NVec3 OutFwdQ, OutRightQ, OutUpQ; // the exit plane basis (Quake) — the fixed camera orientation
         public float HalfR, HalfU;            // window half-extents along OutRight/OutUp (world units)
         public NVec3 ExitViewQuake;           // exit window center +8qu out — the PVS-union viewpoint
+        public NVec3 QuakeMin, QuakeMax;      // conservative padded Quake AABB for PVS gate
         public Basis ExitBasisG;              // precomputed Godot camera basis (fixed per portal)
         public float Refraction;
         public float NextGrowOk;              // adaptive-resolution grow cooldown (wall seconds)
@@ -469,6 +470,12 @@ public partial class PortalRenderer : Node3D
             var notifier = new VisibleOnScreenNotifier3D { Aabb = local.Grow(0.5f) };
             surface.AddChild(notifier);
 
+            Aabb worldAabb = surface.GlobalTransform * local;
+            Vector3 gMin = worldAabb.Position, gMax = worldAabb.End;
+            const float PvsPad = 32f;
+            NVec3 quakeMin = new(gMin.X - PvsPad, -gMax.Z - PvsPad, gMin.Y - PvsPad);
+            NVec3 quakeMax = new(gMax.X + PvsPad, -gMin.Z + PvsPad, gMax.Y + PvsPad);
+
             _portals.Add(new Portal
             {
                 Surface = surface, Zone = matchedZone, Transform = t,
@@ -483,6 +490,7 @@ public partial class PortalRenderer : Node3D
                 ExitCenterQ = exitCenter, OutFwdQ = t.OutForward, OutRightQ = t.OutRight, OutUpQ = t.OutUp,
                 HalfR = halfR, HalfU = halfU, ExitBasisG = basis,
                 ExitViewQuake = t.OutOrigin + t.OutForward * 8f, // just inside the exit room's airspace
+                QuakeMin = quakeMin, QuakeMax = quakeMax,
             });
         }
 
@@ -638,9 +646,11 @@ public partial class PortalRenderer : Node3D
             bool facing = NVec3.Dot(camPosQ - p.InOriginQ, p.InForwardQ) > 0f;
             bool onScreen = p.Notifier.IsOnScreen() || (p.FixedCamera is null
                 && NVec3.DistanceSquared(camPosQ, p.EntryCenterQ) <= p.HalfR * p.HalfR + p.HalfU * p.HalfU + 128f * 128f);
+            bool pvsVisible = !facing || !onScreen
+                || (WorldPvsCuller.Instance?.BoxVisibleFromMainView(p.QuakeMin, p.QuakeMax) ?? true);
             var fixedView = p.FixedCamera?.Invoke();
             bool hasView = p.FixedCamera is null || fixedView is not null;
-            bool visible = hasView && ((facing && onScreen) || force);
+            bool visible = hasView && ((facing && onScreen && pvsVisible) || force);
             if (p.FixedCamera is not null && (p.Surface.MaterialOverride is not null) != hasView)
                 p.Surface.MaterialOverride = hasView ? p.Material : null;
 

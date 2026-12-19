@@ -105,20 +105,23 @@ public partial class PortalDiscRenderer : Node3D
             d.FadeStart = Now();
         }
 
-        // PASS 3 — advance fades: lerp alpha to 0 over FadeSeconds, then free. Snapshot the values so freeing
-        // a disc can mutate the dictionary mid-loop.
-        foreach (Disc d in _discs.Values.ToList())
+        // PASS 3 — advance fades: lerp alpha to 0 over FadeSeconds, then free. Collect finished keys in
+        // _stale (reused) to avoid per-frame .ToList() allocations.
+        if (_discs.Count == 0)
+            return;
+        _stale.Clear();
+        float now = Now();
+        foreach (KeyValuePair<Warpzone, Disc> kv in _discs)
         {
+            Disc d = kv.Value;
             if (!d.Fading)
                 continue;
-            float a = 1f - (Now() - d.FadeStart) / FadeSeconds;
+            float a = 1f - (now - d.FadeStart) / FadeSeconds;
             if (a <= 0f)
             {
                 if (GodotObject.IsInstanceValid(d.Root))
                     d.Root.QueueFree();
-                Warpzone? key = FindKey(d);
-                if (key is not null)
-                    _discs.Remove(key);
+                _stale.Add(kv.Key);
                 continue;
             }
             foreach (StandardMaterial3D mat in d.Mats)
@@ -128,6 +131,8 @@ public partial class PortalDiscRenderer : Node3D
                 mat.AlbedoColor = c;
             }
         }
+        foreach (Warpzone wz in _stale)
+            _discs.Remove(wz);
     }
 
     /// <summary>The key of a disc value (the fade pass works off a values snapshot; recover the dictionary key

@@ -56,6 +56,8 @@ public static class CsqcModelEffects
         public ulong CachedMeshesRootId;
         /// <summary>The model node <see cref="CachedMeshes"/> was collected under (the cache key).</summary>
         public Node3D? CachedMeshesRoot;
+        /// <summary>Process frame on which CachedMeshes validity was last checked (avoids 3× per-frame scans).</summary>
+        public ulong CachedMeshesCheckedFrame;
 
         // (§11 R8) Last tint pushed by the per-frame appearance pass — ModelTint.ApplyAppearance skips the
         // 4×meshes SetInstanceShaderParameter interop when neither the colors nor the mesh list changed.
@@ -259,14 +261,22 @@ public static class CsqcModelEffects
         // key their own caches on it.
         bool stale = !ReferenceEquals(st.CachedMeshesRoot, root);
         if (!stale)
-            for (int i = 0; i < st.CachedMeshes.Count; i++)
-                if (!GodotObject.IsInstanceValid(st.CachedMeshes[i])) { stale = true; break; }
+        {
+            ulong frame = Godot.Engine.GetProcessFrames();
+            if (st.CachedMeshesCheckedFrame != frame)
+            {
+                st.CachedMeshesCheckedFrame = frame;
+                for (int i = 0; i < st.CachedMeshes.Count; i++)
+                    if (!GodotObject.IsInstanceValid(st.CachedMeshes[i])) { stale = true; break; }
+            }
+        }
         if (stale)
         {
             st.CachedMeshes.Clear();
             CollectMeshes(root, st.CachedMeshes);
             st.CachedMeshesRoot = root;
             st.CachedMeshesRootId = root.GetInstanceId();
+            st.CachedMeshesCheckedFrame = Godot.Engine.GetProcessFrames();
         }
         return st.CachedMeshes;
     }

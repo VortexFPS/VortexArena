@@ -190,6 +190,12 @@ public partial class ClientWorld : Node3D
         public bool KindItemClass;    // classname is item / item_* / weapon_* / ammo_*
         public bool KindWeaponClass;  // classname starts with weapon_
         public bool KindCtfFlag;      // model path contains ctf/flag
+        // Static MultiMesh batch cache (ClientWorld.Batch.cs)
+        public bool StaticBatchChecked;
+        public bool StaticBatchEligible;
+        public MeshInstance3D? StaticBatchFirstMesh;
+        public int StaticBatchMeshCount;
+        public StaticBatchPartRef[]? StaticBatchParts;
     }
     private readonly Dictionary<int, CsqcState> _csqc = new();
 
@@ -593,6 +599,7 @@ public partial class ClientWorld : Node3D
 
         // Same deterministic-disposal rule for any live per-entity ghost flat (see ReleaseItemFlat): on teardown
         // the entities are not individually removed, so sweep whatever CsqcState is still held.
+        ReleaseNativeStaticBatches();
         foreach (CsqcState cs in _csqc.Values)
             ReleaseItemFlat(cs);
     }
@@ -1367,6 +1374,11 @@ public partial class ClientWorld : Node3D
         float cullDist = CvarF("cl_pose_cull_distance", 1500f);
         float cullDistSq = poseCull ? cullDist * cullDist : 0f;
         int localId = AppearanceProvider?.Invoke()?.LocalNetId ?? -1;
+        // (R1/R2) central entity-node drive runs BEFORE cw.players so each player's PVS visibility
+        // (EffectiveVisible) is already up to date — PVS-culled players behind walls skip skeletal pose
+        // synthesis and 40+ bone pushes (clocks still advance cleanly via hidden: true).
+        using (FrameProfiler.Scope("entitynode")) DriveEntityNodes(localId);
+
         // [W14b LI3] the server clock the networked anim-action start is stamped on; NaN (no provider) disables the
         // torso-action overlay so a pure demo / the smoke harness keeps the static aim pose unchanged.
         float serverNow = ServerTimeProvider?.Invoke() ?? float.NaN;
@@ -1378,33 +1390,22 @@ public partial class ClientWorld : Node3D
             if (e is not null && !e.IsFreed && GodotObject.IsInstanceValid(pm))
             {
                 bool isLocal = e.Index == localId;
-                // QC CSQC's "don't draw the view entity": the camera renders from inside this player (a
-                // followed spectatee in first person — one's OWN entity never reaches the client's stream,
-                // ServerNet skips the recipient, so only the spectatee case exists). Instant both ways: a
-                // fade here would leave body polygons across the eye for several frames on every re-glue.
                 bool viewedFp = e.Index == _viewedFirstPersonNetId;
-                // A grace-hidden model (PVS flicker window, SetEntityHidden) must STAY hidden — this
-                // toggle only reconciles the first-person state for models the grace window isn't holding.
                 bool wantVisible = !viewedFp && !_graceHidden.Contains(e.Index);
                 if (pm.Visible != wantVisible)
                     pm.Visible = wantVisible;
+                bool pvsVisible = isLocal || !_entityNodes.TryGetValue(e.Index, out EntityNode? en) || en.EffectiveVisible;
                 float distSq = poseCull ? (pm.GlobalPosition - viewG).LengthSquared() : 0f;
-                // QC ENT_CLIENT_STATUSEFFECTS frozen: hold the skeletal pose static while encased (the ice block
-                // freezes the animation, not just the tint). Set from the networked StatusEffects bitmap before posing.
                 pm.FrozenHold = HasStatusEffect(e, StatusEffectsCatalog.Frozen);
-                pm.Pose(e, dtAnim, poseCull, isLocal, distSq, cullDistSq, serverNow, hidden: !wantVisible);
-                // Cosmetic add-on layer also attaches to the skeletal player node (it follows origin/yaw like the
-                // EntityNode path) so the ice block / held buff glow ride the posed body too.
+                pm.Pose(e, dtAnim, poseCull, isLocal, distSq, cullDistSq, serverNow, hidden: !wantVisible || !pvsVisible);
                 _cosmetics.Drive(e, pm);
             }
         }
 
         DriveChaseBodyAlpha(dtAnim);
 
-        // (R1/R2) central entity-node drive — folds the DP-faithful entity PVS cull into the same pass, so this
-        // one call replaces the old separate ApplyEntityPvsCull. See DriveEntityNodes.
-        using (FrameProfiler.Scope("entitynode")) DriveEntityNodes(localId);
         using (FrameProfiler.Scope("cw.csqc")) DriveCsqcModelHooks(dtAnim);
+        using (FrameProfiler.Scope("cw.batch")) DriveStaticEntityBatches();
         var zones = MapWarpzones ?? WarpzoneTrace.AmbientManager;
         Projectiles.MapWarpzones = zones;
         if (zones is { Zones.Count: > 0 } || _warpModels.Active)
@@ -1625,6 +1626,19 @@ public partial class ClientWorld : Node3D
     /// </summary>
     private float _ghostAlphaThisFrame = 0.45f, _stayAlphaThisFrame = 0.75f;
     private float _itemsMaxDistThisFrame = 4500f, _itemsFadeDistThisFrame = 500f;
+    private string? _ghostColorRaw, _stayColorRaw;
+    private Godot.Vector3 _ghostColorCached = new(-1f, -1f, -1f);
+    private Godot.Vector3 _stayColorCached = new(2f, 0.5f, 0.5f);
+
+    private Godot.Vector3 CvarColormodCached(string name, Godot.Vector3 fallback, ref string? lastRaw, ref Godot.Vector3 cached)
+    {
+        string raw = VortexArena.Game.Menu.MenuState.Cvars.GetString(name);
+        if (string.Equals(raw, lastRaw, StringComparison.Ordinal))
+            return cached;
+        lastRaw = raw;
+        cached = CvarColormod(name, fallback);
+        return cached;
+    }
 
     private void DriveCsqcModelHooks(float delta)
     {
@@ -1636,11 +1650,9 @@ public partial class ClientWorld : Node3D
 
         // Weapon-item duotone toggle — frame-invariant, read ONCE (the resting-tint pass runs per item).
         bool weaponItemColors = CvarF("cl_weapon_item_colors", 1f) != 0f;
-        // Ghost / weapon-stay colormods, same story: CvarColormod does a GetString + a token split + a float[]
-        // per call, and DriveItemGhostFx/DriveItemStayFx run per ITEM per FRAME — ~100-150 gen0 allocations a
-        // frame with 20-30 items awaiting respawn, almost all of it discarded by ApplyItemTint's change gate.
-        _ghostColorThisFrame = CvarColormod("cl_ghost_items_color", new Godot.Vector3(-1f, -1f, -1f));
-        _stayColorThisFrame = CvarColormod("cl_weapon_stay_color", new Godot.Vector3(2f, 0.5f, 0.5f));
+        // Cached on raw cvar string so steady-state frames avoid string.Split + float[] allocations.
+        _ghostColorThisFrame = CvarColormodCached("cl_ghost_items_color", new Godot.Vector3(-1f, -1f, -1f), ref _ghostColorRaw, ref _ghostColorCached);
+        _stayColorThisFrame = CvarColormodCached("cl_weapon_stay_color", new Godot.Vector3(2f, 0.5f, 0.5f), ref _stayColorRaw, ref _stayColorCached);
         // (perf 2026-11-19) The rest of what the per-entity passes below read from the cvar store, read once:
         // each was two string-keyed lookups per item (or per entity) per frame for a frame-invariant value.
         _ghostAlphaThisFrame = Mathf.Clamp(CvarF("cl_ghost_items", 0.45f), 0f, 1f);       // QC autocvar_cl_ghost_items
@@ -1659,6 +1671,11 @@ public partial class ClientWorld : Node3D
         {
             CsqcState st = CsqcStateFor(e);
             RefreshKind(e, st);
+
+            // Skip purely visual tint/cosmetic/lightprobe passes for PVS-culled non-player entities that have no
+            // active effects (no trails/lights to emit or clear). When they re-enter PVS, they refresh on the spot.
+            if (!node.EffectiveVisible && !st.IsPlayerModel && e.Effects == 0 && st.Effects.LastEffects == 0 && st.Effects.LoopChannel == 0 && !e.UsingJetpack)
+                continue;
 
             // (N2) Dynamic lights on grid-lit models. The baked grid knows where the map lamps are and
             // nothing else, so without this an explosion lights the wall behind a player and leaves the
@@ -2008,10 +2025,12 @@ public partial class ClientWorld : Node3D
         // (SetFullbright(false) → PerPixel) with no path back. Two property writes on one material; the gate
         // below still guards all the per-surface work. NoDepthTest is deliberately NOT re-asserted: that channel
         // reflects the server's g_nodepthtestitems and belongs to CsqcModelEffects, not to the tint.
-        if (st.ItemFlatMat is { } liveFlat)
+        if (st.ItemFlatMat is { } liveFlat && st.ItemTintSpecApplied.Kind == ItemTintKind.Colormod)
         {
-            liveFlat.ShadingMode = BaseMaterial3D.ShadingModeEnum.Unshaded;
-            liveFlat.BlendMode = BaseMaterial3D.BlendModeEnum.Mix;
+            if (liveFlat.ShadingMode != BaseMaterial3D.ShadingModeEnum.Unshaded)
+                liveFlat.ShadingMode = BaseMaterial3D.ShadingModeEnum.Unshaded;
+            if (liveFlat.BlendMode != BaseMaterial3D.BlendModeEnum.Mix)
+                liveFlat.BlendMode = BaseMaterial3D.BlendModeEnum.Mix;
         }
 
         if (st.ItemTintSpecValid && st.ItemTintSpecMeshCount == meshes.Count

@@ -109,7 +109,8 @@ public sealed partial class DecalSplats : Node3D
                 }
                 else if (face.Type == BspFaceType.Patch)
                 {
-                    BezierPatch.Tessellation? tess = BezierPatch.Tessellate(face, bsp.Vertices);
+                    (int su, int sv) = BezierPatch.SubdivisionsForUV(face, bsp.Vertices, 4.0f);
+                    BezierPatch.Tessellation? tess = BezierPatch.Tessellate(face, bsp.Vertices, su, sv);
                     if (tess is null)
                         continue;
                     for (int i = 0; i + 2 < tess.Indices.Count; i += 3)
@@ -195,10 +196,13 @@ public sealed partial class DecalSplats : Node3D
 
     private Shader? _shader;
 
-    // Scratch buffers reused per splat (single-threaded scene calls).
+    // Scratch buffers reused per splat (single-threaded scene calls — zero per-splat heap allocations).
     private readonly List<Brush> _brushScratch = new(32);
     private readonly List<NVec3> _polyA = new(16);
     private readonly List<NVec3> _polyB = new(16);
+    private readonly List<Vector3> _emitVerts = new(64);
+    private readonly List<Vector2> _emitUvs = new(64);
+    private readonly List<float> _emitFalloff = new(64);
 
     // ---------------------------------------------------------------------------------------------
     //  Public API
@@ -242,9 +246,9 @@ public sealed partial class DecalSplats : Node3D
             : NVec3.Cross(new NVec3(0f, 0f, 1f), n), new NVec3(1f, 0f, 0f));
         NVec3 up = NVec3.Cross(n, right);
 
-        var verts = new List<Vector3>(24);
-        var uvs = new List<Vector2>(24);
-        var cols = new List<Color>(24);
+        _emitVerts.Clear();
+        _emitUvs.Clear();
+        _emitFalloff.Clear();
 
         // Per-vertex intensity (R_DecalSystem_SplatTriangle, gl_rmain.c:9292-9297): the mark fades with
         // the vertex's distance from the impact plane ALONG the projection axis —
@@ -259,16 +263,16 @@ public sealed partial class DecalSplats : Node3D
         // only). The old per-miss flat quad was exactly the floating through-wall mark of playtest #37 —
         // an unclipped plane hanging in space, poking through the corner it failed to conform to.
         if (_tris is not null && _tris.Length > 0)
-            ClipSoupTriangles(in ctx, verts, uvs, cols);
+            ClipSoupTriangles(in ctx, _emitVerts, _emitUvs, _emitFalloff);
         else if (World is not null)
-            ClipBrushFaces(in ctx, verts, uvs, cols);
+            ClipBrushFaces(in ctx, _emitVerts, _emitUvs, _emitFalloff);
         else
-            EmitQuad(in ctx, verts, uvs, cols); // no geometry at all (bare client) — soft legacy fallback
+            EmitQuad(in ctx, _emitVerts, _emitUvs, _emitFalloff); // no geometry at all (bare client) — soft legacy fallback
 
-        if (verts.Count == 0)
+        if (_emitVerts.Count < 3)
             return; // nothing conformed → no mark (DP)
 
-        AddSplatMesh(verts, uvs, cols, texnum);
+        AddSplatTriangles(_emitVerts, _emitUvs, _emitFalloff, removal, texnum);
     }
 
     /// <summary>Per-splat parameters threaded through the clip/emit helpers.</summary>
@@ -317,12 +321,16 @@ public sealed partial class DecalSplats : Node3D
             Splat(bestPos, bestNormal, halfSize, removal, alpha, texnum);
     }
 
-    /// <summary>Remove every live splat (map change). The merged node survives for the next map.</summary>
+    /// <summary>Remove every live splat (map change). The pre-allocated ring MultiMesh survives for the next map.</summary>
     public void Clear()
     {
-        _splats.Clear();
-        _meshDirty = false;
-        _mergedMesh?.ClearSurfaces();
+        _splatHead = 0;
+        _splatCount = 0;
+        _triCursor = 0;
+        _visibleTris = 0;
+        _maxLiveUntil = 0f;
+        if (_mergedMultiMesh is not null)
+            RenderingServer.MultimeshSetVisibleInstances(_mergedMultiMesh.GetRid(), 0);
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -332,7 +340,7 @@ public sealed partial class DecalSplats : Node3D
     /// <summary>Clip the RENDER triangles overlapping the splat box (DP R_DecalSystem_SplatTriangle,
     /// gl_rmain.c:9240-9300: clip each surface triangle by the 6 box planes, emit what survives). No
     /// edge-on cull — DP keeps every surviving sliver; the axial falloff fades them naturally.</summary>
-    private void ClipSoupTriangles(in SplatContext ctx, List<Vector3> verts, List<Vector2> uvs, List<Color> cols)
+    private void ClipSoupTriangles(in SplatContext ctx, List<Vector3> verts, List<Vector2> uvs, List<float> falloffs)
     {
         float h = ctx.HalfSize;
         NVec3 org = ctx.Org;
@@ -386,15 +394,15 @@ public sealed partial class DecalSplats : Node3D
                             continue;
                         for (int i = 2; i < _polyA.Count; i++)
                         {
-                            EmitVertex(_polyA[0], in ctx, verts, uvs, cols);
-                            EmitVertex(_polyA[i - 1], in ctx, verts, uvs, cols);
-                            EmitVertex(_polyA[i], in ctx, verts, uvs, cols);
+                            EmitVertex(_polyA[0], in ctx, verts, uvs, falloffs);
+                            EmitVertex(_polyA[i - 1], in ctx, verts, uvs, falloffs);
+                            EmitVertex(_polyA[i], in ctx, verts, uvs, falloffs);
                         }
                     }
                 }
     }
 
-    private void ClipBrushFaces(in SplatContext ctx, List<Vector3> verts, List<Vector2> uvs, List<Color> cols)
+    private void ClipBrushFaces(in SplatContext ctx, List<Vector3> verts, List<Vector2> uvs, List<float> falloffs)
     {
         float halfSize = ctx.HalfSize;
         NVec3 org = ctx.Org, n = ctx.N;
@@ -440,9 +448,9 @@ public sealed partial class DecalSplats : Node3D
                 // shared edges (adjacent faces displaced apart). The shader applies the depth bias instead.
                 for (int i = 2; i < _polyA.Count; i++)
                 {
-                    EmitVertex(_polyA[0], in ctx, verts, uvs, cols);
-                    EmitVertex(_polyA[i - 1], in ctx, verts, uvs, cols);
-                    EmitVertex(_polyA[i], in ctx, verts, uvs, cols);
+                    EmitVertex(_polyA[0], in ctx, verts, uvs, falloffs);
+                    EmitVertex(_polyA[i - 1], in ctx, verts, uvs, falloffs);
+                    EmitVertex(_polyA[i], in ctx, verts, uvs, falloffs);
                 }
             }
         }
@@ -506,7 +514,7 @@ public sealed partial class DecalSplats : Node3D
         });
     }
 
-    private static void EmitVertex(NVec3 p, in SplatContext ctx, List<Vector3> verts, List<Vector2> uvs, List<Color> cols)
+    private static void EmitVertex(NVec3 p, in SplatContext ctx, List<Vector3> verts, List<Vector2> uvs, List<float> falloffs)
     {
         verts.Add(Coords.ToGodot(p));
         // Project into the splat plane: [-halfSize, +halfSize] → [0,1] (DP texcoord projection :9290).
@@ -517,93 +525,146 @@ public sealed partial class DecalSplats : Node3D
         // DP per-vertex falloff (:9293): f = clamp(alpha · (1 − |axial|) · intensitymultiplier) — fades the
         // mark with distance from the impact plane, so the splat-box clip boundary never shows a hard line.
         float axial = MathF.Abs(NVec3.Dot(d, ctx.N)) / ctx.HalfSize;
-        float f = Math.Clamp(ctx.Intensity * (1f - axial), 0f, 1f);
-        cols.Add(new Color(ctx.Removal.R * f, ctx.Removal.G * f, ctx.Removal.B * f));
+        falloffs.Add(Math.Clamp(ctx.Intensity * (1f - axial), 0f, 1f));
     }
 
-    private static void EmitQuad(in SplatContext ctx, List<Vector3> verts, List<Vector2> uvs, List<Color> cols)
+    private static void EmitQuad(in SplatContext ctx, List<Vector3> verts, List<Vector2> uvs, List<float> falloffs)
     {
         NVec3 r = ctx.Right * ctx.HalfSize, u = ctx.Up * ctx.HalfSize;
         NVec3 center = ctx.Org;
         Span<NVec3> c = stackalloc NVec3[4] { center - r - u, center - r + u, center + r + u, center + r - u };
         int[] fan = { 0, 1, 2, 0, 2, 3 };
         foreach (int i in fan)
-            EmitVertex(c[i], in ctx, verts, uvs, cols);
+            EmitVertex(c[i], in ctx, verts, uvs, falloffs);
     }
 
     // ---------------------------------------------------------------------------------------------
-    //  Mesh + lifecycle — ONE MERGED MESH (zero-hitch 2026-08-03; previously one pooled MeshInstance3D +
-    //  ShaderMaterial PER SPLAT). At the 256 cap the old shape was 256 render objects and 256 draw calls:
-    //  the release captures' remaining unscoped CPU-LOGIC hitches sat exactly on draw-count spikes
-    //  (draws 755 / objs 2525 vs ~310/~2000 steady after a slaughter), and per-object main-thread work is
-    //  unscoped native time. Now every live splat lives in ONE ArrayMesh on ONE node (one draw call), UVs
-    //  remapped into the shared particle-font ATLAS, and AGING IS SHADER-SIDE: each vertex carries its
-    //  spawn time in UV2.x (UV2.y = textured flag), the fragment computes fade from a single `now` uniform
-    //  — one SetShaderParameter per frame TOTAL, replacing up to 256/frame during fades, and zero mesh
-    //  work while marks hold or fade. The mesh is rebuilt only when a splat is ADDED (batched: N impacts
-    //  in one frame = one rebuild) or when expired splats are pruned (piggybacks on the next add, plus a
-    //  slow periodic sweep so an idle screen stops drawing fully-faded quads).
+    //  Mesh + lifecycle — ZERO-REALLOC PRE-ALLOCATED MULTIMESH TRIANGLE RING (Wave 7):
+    //  Previously rebuilt a single ArrayMesh via ClearSurfaces() + 4× ToArray() + AddSurfaceFromArrays()
+    //  every 50 ms during combat, creating managed GC pressure AND Vulkan buffer destruction/recreation
+    //  stalls on the render thread.
+    //
+    //  Now every clipped decal triangle is ONE instance of a static unit right-triangle MultiMesh
+    //  (fixed capacity MaxTriangles, allocated ONCE at map load, 1 draw call total):
+    //    * Transform3D Col0 = p1 - p0, Col1 = p2 - p0, Origin = p0  → exact world triangle
+    //    * Transform3D Col2 = (f0, f1, f2)                          → exact per-vertex axial falloff
+    //    * COLOR            = (uv0.x, uv0.y, uv1.x, uv1.y)          → full float32 UVs
+    //    * INSTANCE_CUSTOM  = (uv2.x, uv2.y, spawn, ±packedRGB24)   → full float32 UV2 + spawn + RGB8/hasTex
+    //
+    //  Each impact writes ONLY its newly-clipped triangles directly via RenderingServer.MultimeshInstanceSet*
+    //  into the ring buffer (O(newTris), zero heap allocations, zero mesh rebuilds, zero GPU reallocs).
+    //  Expired triangles are collapsed outside clip space in vertex() (0 fragment cost), and once the
+    //  newest splat expires VisibleInstanceCount drops to 0.
     // ---------------------------------------------------------------------------------------------
+
+    private const int MaxTriangles = 8192;
+    private const float ExpiredSpawn = -1e6f;
 
     private static readonly StringName NowParam = "now";
     private static readonly StringName HoldParam = "hold";
     private static readonly StringName FadeDurParam = "fade_dur";
     private static readonly StringName AtlasTexParam = "atlas_tex";
 
-    /// <summary>One recorded splat: its emitted geometry (atlas-space UVs) + spawn stamp. Kept oldest-first;
-    /// the merged mesh is the concatenation of every live record.</summary>
-    private sealed class SplatRec
+    private readonly struct SplatSpan
     {
-        public float Spawn;
-        public Vector3[] Verts = null!;
-        public Vector2[] Uvs = null!;    // atlas-remapped for textured splats; raw 0..1 for the radial fallback
-        public Vector2[] Uv2 = null!;    // per-vertex (spawn, has_tex) — the shader-side aging attributes
-        public Color[] Cols = null!;
+        public readonly int Id;
+        public readonly int FirstSlot;
+        public readonly int Count;
+        public SplatSpan(int id, int firstSlot, int count) { Id = id; FirstSlot = firstSlot; Count = count; }
     }
 
-    private readonly List<SplatRec> _splats = new();   // append order == age order (oldest first)
-    private MeshInstance3D? _mergedNode;
-    private ArrayMesh? _mergedMesh;
+    private SplatSpan[] _splatRing = Array.Empty<SplatSpan>();
+    private readonly int[] _slotOwner = new int[MaxTriangles];
+    private int _splatHead;
+    private int _splatCount;
+    private int _nextSplatId = 1;
+    private int _triCursor;
+    private int _visibleTris;
+    private float _maxLiveUntil;
+
+    private MultiMeshInstance3D? _mergedNode;
+    private MultiMesh? _mergedMultiMesh;
     private ShaderMaterial? _mergedMat;
+    private static ArrayMesh? s_unitTriangle;
     private float _now;                // client splat clock (accumulated _Process delta; spawn stamps + uniform)
-    private bool _meshDirty;
-    private float _nextPruneAt;        // slow sweep so an idle screen drops fully-faded quads
-    private float _nextRebuildAt;      // rebuild throttle — see the note in _Process (GC audit 2026-08-03)
+    private float _appliedHold = -1f;
+    private float _appliedFade = -1f;
     private bool _atlasApplied;
+
+    private static ArrayMesh SharedUnitTriangle()
+    {
+        if (s_unitTriangle is not null && GodotObject.IsInstanceValid(s_unitTriangle))
+            return s_unitTriangle;
+        var mesh = new ArrayMesh();
+        var arrays = new Godot.Collections.Array();
+        arrays.Resize((int)Mesh.ArrayType.Max);
+        arrays[(int)Mesh.ArrayType.Vertex] = new Vector3[] { new(0f, 0f, 0f), new(1f, 0f, 0f), new(0f, 1f, 0f) };
+        arrays[(int)Mesh.ArrayType.TexUV] = new Vector2[] { new(0f, 0f), new(1f, 0f), new(0f, 1f) };
+        mesh.AddSurfaceFromArrays(Mesh.PrimitiveType.Triangles, arrays);
+        s_unitTriangle = mesh;
+        return mesh;
+    }
 
     private void EnsureMergedNode()
     {
         if (_mergedNode is not null)
             return;
-        _mergedMesh = new ArrayMesh();
+        _mergedMultiMesh = new MultiMesh
+        {
+            TransformFormat = MultiMesh.TransformFormatEnum.Transform3D,
+            UseColors = true,
+            UseCustomData = true,
+            Mesh = SharedUnitTriangle(),
+            InstanceCount = MaxTriangles,
+            VisibleInstanceCount = 0,
+        };
         // Draw BEFORE the particle batches (priority 0/1): DP renders decals during the per-surface pass,
         // ahead of the sorted transparent particles — smoke and fire composite OVER the marks, never under.
         _mergedMat = new ShaderMaterial { Shader = SharedSplatShader(), RenderPriority = -1 };
-        _mergedMat.SetShaderParameter(HoldParam, DecalTime);
-        _mergedMat.SetShaderParameter(FadeDurParam, MathF.Max(FadeTime, 0.001f));
-        _mergedNode = new MeshInstance3D
+        ApplyLifetimeUniforms();
+        _mergedNode = new MultiMeshInstance3D
         {
             Name = "splats",
-            Mesh = _mergedMesh,
+            Multimesh = _mergedMultiMesh,
             MaterialOverride = _mergedMat,
             CastShadow = GeometryInstance3D.ShadowCastingSetting.Off,
             GIMode = GeometryInstance3D.GIModeEnum.Disabled,
-            // Splats span the whole map inside one mesh — never let Godot cull the lot on a stale AABB.
-            ExtraCullMargin = 16384f,
+            // Splats span the whole map inside one MultiMesh — never let Godot cull on a stale AABB.
+            CustomAabb = new Aabb(new Vector3(-16384f, -16384f, -16384f), new Vector3(32768f, 32768f, 32768f)),
         };
         AddChild(_mergedNode);
     }
 
-    private void AddSplatMesh(List<Vector3> verts, List<Vector2> uvs, List<Color> cols, int texnum)
+    private void ApplyLifetimeUniforms()
     {
-        if (verts.Count < 3)
+        if (_mergedMat is null) return;
+        float fade = MathF.Max(FadeTime, 0.001f);
+        if (_appliedHold != DecalTime)
+        {
+            _mergedMat.SetShaderParameter(HoldParam, DecalTime);
+            _appliedHold = DecalTime;
+        }
+        if (_appliedFade != fade)
+        {
+            _mergedMat.SetShaderParameter(FadeDurParam, fade);
+            _appliedFade = fade;
+        }
+    }
+
+    private void AddSplatTriangles(List<Vector3> verts, List<Vector2> uvs, List<float> falloffs, Color removal, int texnum)
+    {
+        int triCount = verts.Count / 3;
+        if (triCount <= 0)
             return;
+        if (triCount > MaxTriangles)
+            triCount = MaxTriangles;
 
         EnsureMergedNode();
+        ApplyLifetimeUniforms();
 
         // Textured: remap the emitted 0..1 cell-local UVs into the ATLAS rect so every splat samples the
         // one shared atlas texture. Untextured fallback: keep raw UVs (the shader's radial branch never
-        // samples the atlas), flagged per-vertex via UV2.y.
+        // samples the atlas), flagged per-instance by the sign of INSTANCE_CUSTOM.w.
         Rect2 rect = default;
         bool hasTex = Font is not null && Font.CellUvRect(texnum, out rect);
         if (hasTex && !_atlasApplied && Font!.AtlasTexture is { } atlas)
@@ -612,133 +673,139 @@ public sealed partial class DecalSplats : Node3D
             _atlasApplied = true;
         }
 
-        var rec = new SplatRec
+        int cap = Math.Max(1, MaxSplats);
+        if (_splatRing.Length != cap)
         {
-            Spawn = _now,
-            Verts = verts.ToArray(),
-            Uvs = new Vector2[uvs.Count],
-            Uv2 = new Vector2[uvs.Count],
-            Cols = cols.ToArray(),
-        };
-        var uv2 = new Vector2(_now, hasTex ? 1f : 0f);
-        for (int i = 0; i < uvs.Count; i++)
-        {
-            rec.Uvs[i] = hasTex ? rect.Position + uvs[i] * rect.Size : uvs[i];
-            rec.Uv2[i] = uv2;
-        }
-        _splats.Add(rec);
-
-        // Hard cap (DP cl_decals_max): retire the oldest. RemoveAt(0) is O(n) but n <= MaxSplats and this
-        // only runs while saturated.
-        while (_splats.Count > MaxSplats)
-            _splats.RemoveAt(0);
-
-        _meshDirty = true;   // one rebuild this frame no matter how many impacts landed
-    }
-
-    // Rebuild scratch (reused; sized to the live splat set).
-    private readonly List<Vector3> _rbVerts = new();
-    private readonly List<Vector2> _rbUvs = new();
-    private readonly List<Vector2> _rbUv2 = new();
-    private readonly List<Color> _rbCols = new();
-
-    /// <summary>Concatenate every live record into the single surface. Runs ONLY on add/prune frames.</summary>
-    private void RebuildMergedMesh()
-    {
-        _meshDirty = false;
-        if (_mergedMesh is null)
-            return;
-
-        // Prune fully-faded splats while we are here (their quads multiply by 1.0 — invisible, but they
-        // still cost vertex work and fill).
-        float deadBefore = _now - (DecalTime + FadeTime);
-        for (int i = _splats.Count - 1; i >= 0; i--)
-            if (_splats[i].Spawn <= deadBefore)
-                _splats.RemoveAt(i);
-
-        _mergedMesh.ClearSurfaces();
-        if (_splats.Count == 0)
-            return;
-
-        _rbVerts.Clear(); _rbUvs.Clear(); _rbUv2.Clear(); _rbCols.Clear();
-        foreach (SplatRec r in _splats)
-        {
-            _rbVerts.AddRange(r.Verts);
-            _rbUvs.AddRange(r.Uvs);
-            _rbUv2.AddRange(r.Uv2);
-            _rbCols.AddRange(r.Cols);
+            _splatRing = new SplatSpan[cap];
+            _splatHead = 0;
+            _splatCount = 0;
         }
 
-        var arrays = new Godot.Collections.Array();
-        arrays.Resize((int)Mesh.ArrayType.Max);
-        arrays[(int)Mesh.ArrayType.Vertex] = _rbVerts.ToArray();
-        arrays[(int)Mesh.ArrayType.TexUV] = _rbUvs.ToArray();
-        arrays[(int)Mesh.ArrayType.TexUV2] = _rbUv2.ToArray();
-        arrays[(int)Mesh.ArrayType.Color] = _rbCols.ToArray();   // removal * per-vertex falloff (DP c4f)
-        _mergedMesh.AddSurfaceFromArrays(Mesh.PrimitiveType.Triangles, arrays);
+        Rid mmRid = _mergedMultiMesh!.GetRid();
+
+        // Hard cap (DP cl_decals_max): retire oldest splat's still-owned triangle slots in place.
+        while (_splatCount >= cap)
+        {
+            SplatSpan old = _splatRing[_splatHead];
+            _splatHead = (_splatHead + 1) % cap;
+            _splatCount--;
+            for (int k = 0; k < old.Count; k++)
+            {
+                int slot = (old.FirstSlot + k) % MaxTriangles;
+                if (_slotOwner[slot] == old.Id)
+                {
+                    _slotOwner[slot] = 0;
+                    RenderingServer.MultimeshInstanceSetCustomData(mmRid, slot, new Color(0f, 0f, ExpiredSpawn, 1f));
+                }
+            }
+        }
+
+        // Exact 24-bit RGB8 fits losslessly inside float32's 24-bit significand (max 16,777,215 < 2^24).
+        // Caller already guarantees removal.R+G+B >= 0.02f, so packedRgb >= 1 and its sign cleanly encodes hasTex.
+        int r255 = Math.Clamp((int)MathF.Round(removal.R * 255f), 0, 255);
+        int g255 = Math.Clamp((int)MathF.Round(removal.G * 255f), 0, 255);
+        int b255 = Math.Clamp((int)MathF.Round(removal.B * 255f), 0, 255);
+        float packedRgb = MathF.Max(1f, r255 * 65536 + g255 * 256 + b255);
+        float signedRgb = hasTex ? packedRgb : -packedRgb;
+
+        int splatId = _nextSplatId++;
+        if (_nextSplatId == int.MaxValue) _nextSplatId = 1;
+        int firstSlot = _triCursor;
+
+        for (int t = 0; t < triCount; t++)
+        {
+            int vi = t * 3;
+            Vector3 p0 = verts[vi];
+            Vector3 p1 = verts[vi + 1];
+            Vector3 p2 = verts[vi + 2];
+
+            Vector2 uv0 = hasTex ? rect.Position + uvs[vi] * rect.Size : uvs[vi];
+            Vector2 uv1 = hasTex ? rect.Position + uvs[vi + 1] * rect.Size : uvs[vi + 1];
+            Vector2 uv2 = hasTex ? rect.Position + uvs[vi + 2] * rect.Size : uvs[vi + 2];
+
+            int slot = _triCursor;
+            _triCursor = (_triCursor + 1) % MaxTriangles;
+            _slotOwner[slot] = splatId;
+
+            var xf = new Transform3D(
+                new Basis(p1 - p0, p2 - p0, new Vector3(falloffs[vi], falloffs[vi + 1], falloffs[vi + 2])),
+                p0);
+            RenderingServer.MultimeshInstanceSetTransform(mmRid, slot, xf);
+            RenderingServer.MultimeshInstanceSetColor(mmRid, slot, new Color(uv0.X, uv0.Y, uv1.X, uv1.Y));
+            RenderingServer.MultimeshInstanceSetCustomData(mmRid, slot, new Color(uv2.X, uv2.Y, _now, signedRgb));
+        }
+
+        int tail = (_splatHead + _splatCount) % cap;
+        _splatRing[tail] = new SplatSpan(splatId, firstSlot, triCount);
+        _splatCount++;
+
+        int newVisible = _visibleTris == MaxTriangles
+            ? MaxTriangles
+            : Math.Min(MaxTriangles, _visibleTris + triCount);
+        if (newVisible != _visibleTris)
+        {
+            _visibleTris = newVisible;
+            RenderingServer.MultimeshSetVisibleInstances(mmRid, _visibleTris);
+        }
+
+        float liveUntil = _now + DecalTime + FadeTime;
+        if (liveUntil > _maxLiveUntil)
+            _maxLiveUntil = liveUntil;
     }
 
-    /// <summary>Advance the splat clock + push the ONE per-frame uniform; rebuild only when dirty. The
-    /// hold/fade lifecycle itself runs in the shader (see the section note).</summary>
-    public override void _Process(double delta)
+    /// <summary>Advance the splat clock + push the ONE per-frame uniform. All aging and expiration runs
+    /// shader-side with zero mesh rebuilds or managed allocations.</summary>
+    public override void _Process(double delta) => TickFrame(delta);
+
+    public void TickFrame(double delta)
     {
         _now += (float)delta;
-        if (_splats.Count == 0 && !_meshDirty)
+        if (_visibleTris == 0)
             return;
+        if (_now > _maxLiveUntil)
+        {
+            Clear();
+            return;
+        }
         using var _scope = VortexArena.Game.Client.FrameProfiler.Scope("decals.splat"); // [profiling] out of proc:other
         _mergedMat?.SetShaderParameter(NowParam, _now);
-
-        // (GC audit 2026-08-03) REBUILD THROTTLE: sustained combat splats nearly every frame, and each
-        // rebuild allocates the four concatenated mesh arrays (~44 B/vertex — the decals.splat line of the
-        // allocator census, ~1.5 MB/s at the cap). Batching dirty adds to a 50 ms cadence cuts that ~3-5x;
-        // a wall mark appearing up to 50 ms late is imperceptible (and the marks' fade math is shader-side
-        // off the spawn stamp, so timing stays exact regardless of when the quad reaches the GPU).
-        if (_meshDirty && _now >= _nextRebuildAt)
-        {
-            RebuildMergedMesh();
-            _nextRebuildAt = _now + 0.05f;
-            _nextPruneAt = _now + 2f;
-        }
-        else if (_now >= _nextPruneAt)
-        {
-            // Idle sweep: drop fully-faded quads even when nothing new splats. Cheap when nothing expired.
-            _nextPruneAt = _now + 2f;
-            float deadBefore = _now - (DecalTime + FadeTime);
-            for (int i = 0; i < _splats.Count; i++)
-                if (_splats[i].Spawn <= deadBefore) { _meshDirty = true; break; }
-            if (_meshDirty)
-                RebuildMergedMesh();
-        }
     }
 
-    /// <summary>A standalone one-triangle splat for the offscreen GPU warm pass sharing the SAME splat
-    /// <see cref="Shader"/> the live merged mesh uses, so the blend_mul splat pipeline compiles at map
-    /// load instead of on the first impact mark. The warm pass parents, renders, and frees it.</summary>
-    public MeshInstance3D BuildWarmupInstance()
+    /// <summary>A standalone one-instance MultiMesh splat for the offscreen GPU warm pass sharing the SAME
+    /// splat <see cref="Shader"/> and unit-triangle layout the live ring uses, so the blend_mul instanced
+    /// splat pipeline compiles at map load instead of on the first impact mark. The warm pass parents,
+    /// renders, and frees it.</summary>
+    public Node3D BuildWarmupInstance()
     {
-        var mesh = new ArrayMesh();
-        var arrays = new Godot.Collections.Array();
-        arrays.Resize((int)Mesh.ArrayType.Max);
-        arrays[(int)Mesh.ArrayType.Vertex] = new Vector3[] { new(0, 0, 0), new(1, 0, 0), new(0, 1, 0) };
-        arrays[(int)Mesh.ArrayType.TexUV] = new Vector2[] { new(0, 0), new(1, 0), new(0, 1) };
-        arrays[(int)Mesh.ArrayType.TexUV2] = new Vector2[] { new(0, 1), new(0, 1), new(0, 1) };
-        arrays[(int)Mesh.ArrayType.Color] = new Color[] { new(1, 1, 1), new(1, 1, 1), new(1, 1, 1) };
-        mesh.AddSurfaceFromArrays(Mesh.PrimitiveType.Triangles, arrays);
+        var mm = new MultiMesh
+        {
+            TransformFormat = MultiMesh.TransformFormatEnum.Transform3D,
+            UseColors = true,
+            UseCustomData = true,
+            Mesh = SharedUnitTriangle(),
+            InstanceCount = 1,
+            VisibleInstanceCount = 1,
+        };
+        Rid rid = mm.GetRid();
+        RenderingServer.MultimeshInstanceSetTransform(rid, 0,
+            new Transform3D(new Basis(new Vector3(1f, 0f, 0f), new Vector3(0f, 1f, 0f), new Vector3(1f, 1f, 1f)), Vector3.Zero));
+        RenderingServer.MultimeshInstanceSetColor(rid, 0, new Color(0f, 0f, 1f, 0f));
+        RenderingServer.MultimeshInstanceSetCustomData(rid, 0, new Color(0f, 1f, 0f, 16777215f));
         var mat = new ShaderMaterial { Shader = SharedSplatShader(), RenderPriority = -1 };
-        return new MeshInstance3D
+        return new MultiMeshInstance3D
         {
             Name = "splat_warm",
-            Mesh = mesh,
+            Multimesh = mm,
             MaterialOverride = mat,
             CastShadow = GeometryInstance3D.ShadowCastingSetting.Off,
             GIMode = GeometryInstance3D.GIModeEnum.Disabled,
+            CustomAabb = new Aabb(new Vector3(-10f, -10f, -10f), new Vector3(20f, 20f, 20f)),
         };
     }
 
-    /// <summary>The merged-splat shader: DP's INVMOD blend with SHADER-SIDE aging — fade derives from the
-    /// per-vertex spawn stamp (UV2.x) against the `now` uniform, so a fading screenful of marks costs zero
-    /// CPU. UV2.y selects atlas sampling vs the radial fallback. The small +z nudge is the polygon-offset
-    /// stand-in (Godot 4 reversed-Z: nearer = larger depth); splat triangles lie exactly on the surface.</summary>
+    /// <summary>The instanced-triangle splat shader: DP's INVMOD blend with SHADER-SIDE aging and zero-cost
+    /// vertex-shader expiration culling. See the class comment for the per-instance attribute packing. The
+    /// small +z nudge is the polygon-offset stand-in (Godot 4 reversed-Z: nearer = larger depth).</summary>
     // (A legacy session on display values - DisplayFramebuffer - takes the stored texel as the darkening
     // factor, as DarkPlaces does; the program is this renderer's own, so the two never meet.)
     private Shader SharedSplatShader() => _shader ??= SplatShader();
@@ -754,18 +821,40 @@ public sealed partial class DecalSplats : Node3D
             "uniform float now = 0.0;\n" +
             "uniform float hold = 12.0;\n" +
             "uniform float fade_dur = 2.0;\n" +
-            "varying vec2 v_uv2;\n" +
+            "varying vec2 v_uv;\n" +
+            "varying vec3 v_col;\n" +
+            "varying flat vec2 v_uv2;\n" +
             "void vertex() {\n" +
-            "    v_uv2 = UV2;\n" +
-            "    POSITION = PROJECTION_MATRIX * MODELVIEW_MATRIX * vec4(VERTEX, 1.0);\n" +
-            "    POSITION.z += 0.0004 * POSITION.w;   // polygon-offset stand-in (reversed-Z: toward viewer)\n" +
+            "    float spawn = INSTANCE_CUSTOM.z;\n" +
+            "    float age = now - spawn;\n" +
+            "    if (age >= hold + fade_dur || spawn < -100000.0) {\n" +
+            "        POSITION = vec4(2.0, 2.0, 2.0, 1.0);\n" +
+            "        v_uv = vec2(0.0);\n" +
+            "        v_col = vec3(0.0);\n" +
+            "        v_uv2 = vec2(0.0);\n" +
+            "    } else {\n" +
+            "        vec3 w = vec3(1.0 - UV.x - UV.y, UV.x, UV.y);\n" +
+            "        POSITION = PROJECTION_MATRIX * MODELVIEW_MATRIX * vec4(VERTEX, 1.0);\n" +
+            "        POSITION.z += 0.0004 * POSITION.w;   // polygon-offset stand-in (reversed-Z: toward viewer)\n" +
+            "        v_uv = COLOR.xy * w.x + COLOR.zw * w.y + INSTANCE_CUSTOM.xy * w.z;\n" +
+            "        float f = dot(MODEL_MATRIX[2].xyz, w);\n" +
+            "        float raw = INSTANCE_CUSTOM.w;\n" +
+            "        float has_tex = raw > 0.0 ? 1.0 : 0.0;\n" +
+            "        float packed = abs(raw);\n" +
+            "        float r = floor(packed / 65536.0);\n" +
+            "        float rem = packed - r * 65536.0;\n" +
+            "        float g = floor(rem / 256.0);\n" +
+            "        float b = rem - g * 256.0;\n" +
+            "        v_col = (vec3(r, g, b) / 255.0) * f;\n" +
+            "        v_uv2 = vec2(spawn, has_tex);\n" +
+            "    }\n" +
             "}\n" +
             "void fragment() {\n" +
             "    float age = now - v_uv2.x;\n" +
             "    float fade = age <= hold ? 1.0 : max(0.0, 1.0 - (age - hold) / fade_dur);\n" +
-            "    vec3 t = v_uv2.y > 0.5 ? texture(atlas_tex, UV).rgb\n" +
-            "                           : vec3(1.0 - smoothstep(0.3, 0.5, distance(UV, vec2(0.5))));\n" +
-            "    ALBEDO = vec3(1.0) - t * COLOR.rgb * fade;\n" +
+            "    vec3 t = v_uv2.y > 0.5 ? texture(atlas_tex, v_uv).rgb\n" +
+            "                           : vec3(1.0 - smoothstep(0.3, 0.5, distance(v_uv, vec2(0.5))));\n" +
+            "    ALBEDO = vec3(1.0) - t * v_col * fade;\n" +
             "    ALPHA = 1.0;\n" +
             "}\n",
     };

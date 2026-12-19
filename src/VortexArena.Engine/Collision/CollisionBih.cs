@@ -195,6 +195,134 @@ public sealed class CollisionBih
     /// that centre ("calculate tracebox-like parameters for efficient culling"). With both zero this
     /// is the walk of Mod_CollisionBIH_TraceLineShared, which is the same code without the box.
     /// </summary>
+    public interface IPointLeafVisitor
+    {
+        void Visit(int leaf);
+    }
+
+    public interface ISweptLeafVisitor
+    {
+        /// <summary>Visit <paramref name="leaf"/> and tighten <paramref name="activeMins"/>/<paramref name="activeMaxs"/>
+        /// whenever the trace hits closer than before (preserving start ± pad so startsolid order is unchanged).</summary>
+        void Visit(int leaf, ref Vector3 activeMins, ref Vector3 activeMaxs);
+    }
+
+    /// <summary>
+    /// Direct point query through the BIH with zero list allocation and no line-clipping math.
+    /// Visits every leaf whose bounds contain <paramref name="point"/> in DarkPlaces order.
+    /// </summary>
+    public void WalkPoint<TVisitor>(Walker walker, Vector3 point, ref TVisitor visitor)
+        where TVisitor : struct, IPointLeafVisitor
+    {
+        if (_nodeCount == 0) return;
+        int[] stack = walker.Nodes;
+        Node[] nodes = _nodes;
+        int[] children = _children;
+        Vector3[] leafMins = _leafMins, leafMaxs = _leafMaxs;
+        int pos = 0;
+        stack[pos++] = 0;
+        while (pos != 0)
+        {
+            ref readonly Node node = ref nodes[stack[--pos]];
+            if (point.X < node.Mins.X || point.X > node.Maxs.X
+                || point.Y < node.Mins.Y || point.Y > node.Maxs.Y
+                || point.Z < node.Mins.Z || point.Z > node.Maxs.Z)
+                continue;
+            if (node.Type != Unordered)
+            {
+                if (pos > StackSize - 2) continue;
+                float p = node.Type == 0 ? point.X : node.Type == 1 ? point.Y : point.Z;
+                if (p <= node.BackMax) stack[pos++] = node.Back;
+                if (p >= node.FrontMin) stack[pos++] = node.Front;
+                continue;
+            }
+            int last = node.FirstChild + node.ChildCount;
+            for (int i = node.FirstChild; i < last; i++)
+            {
+                int leaf = children[i];
+                ref readonly Vector3 lo = ref leafMins[leaf];
+                ref readonly Vector3 hi = ref leafMaxs[leaf];
+                if (point.X >= lo.X && point.X <= hi.X
+                    && point.Y >= lo.Y && point.Y <= hi.Y
+                    && point.Z >= lo.Z && point.Z <= hi.Z)
+                    visitor.Visit(leaf);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Inline swept BIH walk in exact DarkPlaces order, dynamically pruning subtrees and leaves
+    /// outside <c>[activeMins, activeMaxs]</c> as the visitor shortens the trace on hits.
+    /// </summary>
+    public void WalkSwept<TVisitor>(Walker walker, Vector3 start, Vector3 end, Vector3 mins, Vector3 maxs,
+        Vector3 activeMins, Vector3 activeMaxs, ref TVisitor visitor)
+        where TVisitor : struct, ISweptLeafVisitor
+    {
+        if (_nodeCount == 0) return;
+        int[] stack = walker.Nodes;
+        Vector3[] starts = walker.Starts, ends = walker.Ends;
+        Node[] nodes = _nodes;
+        int[] children = _children;
+        Vector3[] leafMins = _leafMins, leafMaxs = _leafMaxs;
+        int pos = 0;
+        starts[pos] = start;
+        ends[pos] = end;
+        stack[pos++] = 0;
+        Vector3 one = Vector3.One;
+        while (pos != 0)
+        {
+            int nodeNum = stack[--pos];
+            ref readonly Node node = ref nodes[nodeNum];
+            if (!CollisionWorld.BoxesOverlap(activeMins, activeMaxs, node.Mins, node.Maxs)) continue;
+            Vector3 nodeStart = starts[pos], nodeEnd = ends[pos];
+            Vector3 sweepMins = Vector3.Min(nodeStart, nodeEnd) + mins - one, sweepMaxs = Vector3.Max(nodeStart, nodeEnd) + maxs + one;
+            if (!CollisionWorld.BoxesOverlap(sweepMins, sweepMaxs, node.Mins, node.Maxs)) continue;
+            if (node.Type != Unordered)
+            {
+                if (pos > StackSize - 2) continue;
+                int axis = node.Type;
+                float s = Axis(nodeStart, axis), e = Axis(nodeEnd, axis);
+                float d1 = node.BackMax - Axis(mins, axis) - s;
+                float d2 = node.BackMax - Axis(mins, axis) - e;
+                float d3 = s - (node.FrontMin - Axis(maxs, axis));
+                float d4 = e - (node.FrontMin - Axis(maxs, axis));
+                float f = 1.0f / (e - s);
+                if (!(d1 < 0 && d2 < 0))
+                {
+                    starts[pos] = d1 < 0 ? Lerp(nodeStart, d1 * f, nodeEnd) : nodeStart;
+                    ends[pos] = d1 >= 0 && d2 < 0 ? Lerp(nodeStart, d1 * f, nodeEnd) : nodeEnd;
+                    stack[pos++] = node.Back;
+                }
+                if (!(d3 < 0 && d4 < 0))
+                {
+                    starts[pos] = d3 < 0 ? Lerp(nodeStart, -d3 * f, nodeEnd) : nodeStart;
+                    ends[pos] = d3 >= 0 && d4 < 0 ? Lerp(nodeStart, -d3 * f, nodeEnd) : nodeEnd;
+                    stack[pos++] = node.Front;
+                }
+                continue;
+            }
+            Vector3 bigMins = node.Mins - maxs, bigMaxs = node.Maxs - mins;
+            if (!ClipLine(ref nodeStart, ref nodeEnd, bigMins.X, bigMaxs.X, 0)
+                || !ClipLine(ref nodeStart, ref nodeEnd, bigMins.Y, bigMaxs.Y, 1)
+                || !ClipLine(ref nodeStart, ref nodeEnd, bigMins.Z, bigMaxs.Z, 2))
+                continue;
+            sweepMins = Vector3.Min(nodeStart, nodeEnd) + mins - one;
+            sweepMaxs = Vector3.Max(nodeStart, nodeEnd) + maxs + one;
+            int last = node.FirstChild + node.ChildCount;
+            for (int i = node.FirstChild; i < last; i++)
+            {
+                int leaf = children[i];
+                ref readonly Vector3 lo = ref leafMins[leaf];
+                ref readonly Vector3 hi = ref leafMaxs[leaf];
+                if (CollisionWorld.BoxesOverlap(sweepMins, sweepMaxs, lo, hi)
+                    && CollisionWorld.BoxesOverlap(activeMins, activeMaxs, lo, hi))
+                {
+                    visitor.Visit(leaf, ref activeMins, ref activeMaxs);
+                }
+            }
+        }
+    }
+
     public void QuerySwept(Walker walker, Vector3 start, Vector3 end, Vector3 mins, Vector3 maxs, List<int> leaves)
     {
         if (_nodeCount == 0) return;

@@ -29,6 +29,34 @@ public static class DisplayFramebuffer
     /// generated or a colour is handed to the engine; never true in the native game.</summary>
     public static bool Active { get; private set; }
 
+    private static int s_needsInverse = -1;
+
+    /// <summary>True when the active rendering backend renders 3D in linear space and applies a linear→sRGB
+    /// output encode (Vulkan Forward+ / Mobile), requiring <see cref="InverseOutputTable"/> to cancel it.
+    /// OpenGL Compatibility renders directly in sRGB display space, so applying the inverse table there would
+    /// double-darken the image. Uses <see cref="RenderingServer.GetCurrentRenderingMethod"/> instead of
+    /// <see cref="RenderingServer.GetRenderingDevice"/> so no transient C# RenderingDevice wrapper is created.</summary>
+    public static bool NeedsInverseOutputTable
+    {
+        get
+        {
+            int v = s_needsInverse;
+            if (v < 0)
+            {
+                string method = RenderingServer.GetCurrentRenderingMethod() ?? "";
+                v = (method.Equals("forward_plus", StringComparison.OrdinalIgnoreCase)
+                     || method.Equals("mobile", StringComparison.OrdinalIgnoreCase)) ? 1 : 0;
+                s_needsInverse = v;
+            }
+            return v != 0;
+        }
+    }
+
+    public static void ReleaseStaticResources()
+    {
+        s_table = null;
+    }
+
     public static void Set(bool on)
     {
         Active = on;

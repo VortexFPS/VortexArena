@@ -128,6 +128,7 @@ public sealed partial class NetGame : Node3D
     private Vmap.EditorGizmos? _editorGizmos;
     private Vmap.EditorOrthoView? _editorOrtho;
     private Editor.Hud.EditorHudShell? _editorHudShell;
+    private bool _editorHudShellActive;
     private bool _orthoPanning;
 
     // The editor renders the world from the EDITABLE document, not the compiled BSP. Without this the textured
@@ -206,6 +207,8 @@ public sealed partial class NetGame : Node3D
     private string _equippedVmOverride = "";       // per-weapon wr_viewmodel override (Tuba note model); rebuild on change
     private bool _viewmodelReloading;              // last-frame reload state (clip_load==-1) — play the reload anim on the rising edge
     private bool _weaponsPrecached;             // PrecacheWeaponModels ran once (warm the per-weapon asset caches)
+    private readonly System.Collections.Generic.List<System.Threading.Tasks.Task> _loadWarmTasks = new();
+    private System.Runtime.GCLatencyMode? _savedGcLatencyMode;
     // DEDICATED-SLIM: a headless listen server IS the v1 dedicated server (RUNNING.md "Dedicated server"), and it
     // used to pay the FULL client asset pipeline for a renderer that draws nothing — the textured worldmodel
     // (MapLoader.BuildMap), all 24 weapon v_ models + hand rigs, every combat-sound OGG decode, the player-model
@@ -797,6 +800,23 @@ public sealed partial class NetGame : Node3D
             GD.Print(_dedicatedNoClient
                 ? $"[NetGame] dedicated server listening on UDP {_port} {match}."
                 : $"[NetGame] listen server on 127.0.0.1:{_port} {match} — self-connecting.");
+        }
+
+        // Await all load-time GPU pipeline warm passes BEFORE dropping the loading screen so their 4-frame
+        // SubViewport PSO compiles never bleed into the first frames of live gameplay.
+        if (_loadWarmTasks.Count > 0)
+        {
+            await System.Threading.Tasks.Task.WhenAll(_loadWarmTasks);
+            _loadWarmTasks.Clear();
+            if (!IsInsideTree()) return;
+        }
+
+        // Engage SustainedLowLatency GC mode for live client gameplay so blocking Gen-2 stop-the-world sweeps
+        // never hitch a combat frame (restored cleanly in Shutdown).
+        if (!_dedicatedNoClient && !_savedGcLatencyMode.HasValue)
+        {
+            _savedGcLatencyMode = System.Runtime.GCSettings.LatencyMode;
+            System.Runtime.GCSettings.LatencyMode = System.Runtime.GCLatencyMode.SustainedLowLatency;
         }
 
         // _Process can safely run its full body now (camera/HUD/render/client all built above).
@@ -2011,6 +2031,12 @@ public sealed partial class NetGame : Node3D
             };
             AddChild(noticeLayer);
             noticeLayer.AddChild(_joinNoticeOverlay);
+            VortexArena.Game.Client.CanvasLayerDetach.SetActive(noticeLayer, false);
+            _joinNoticeOverlay.VisibilityChanged += () =>
+            {
+                if (GodotObject.IsInstanceValid(noticeLayer))
+                    VortexArena.Game.Client.CanvasLayerDetach.SetActive(noticeLayer, _joinNoticeOverlay.Visible);
+            };
             _client.JoinNoticeReceived += notice => _pendingJoinNotice = new TimedJoinNotice(notice).WithClock(client.LatestServerTime);
         }
         // On a listen server this client is the host's own: tell the server which identity that is, so a
@@ -2321,7 +2347,7 @@ public sealed partial class NetGame : Node3D
             // Timed as the SYNCHRONOUS build only (item instances + pass setup). The pipeline compilation this
             // kicks off happens over the following frames and self-frees, so it is not in this span.
             using (LoadTimeline.Phase("gpu.warm-items(build)"))
-                VortexArena.Game.Client.GpuWarmPass.Run(_render, _render.Effects, _render.Projectiles, BuildItemWarmupInstances());
+                _loadWarmTasks.Add(VortexArena.Game.Client.GpuWarmPass.Run(_render, _render.Effects, _render.Projectiles, BuildItemWarmupInstances()).Completion);
             }
 
         // CSQC appearance context (FORCEMODEL/FORCECOLORS need the local player + gametype): read live each frame.
@@ -2864,6 +2890,7 @@ public sealed partial class NetGame : Node3D
         // full HUD so the crosshair sits on top.
         var hudLayer = new CanvasLayer { Name = "Hud", Layer = 5 };
         AddChild(hudLayer);
+        _netHudLayer = hudLayer;
 
         // The crosshair + health/armor readout. Kept because it needs no local Player (it reads the networked
         // ClientNet stats directly), so the crosshair + health show even on a pure --connect client where the full
@@ -2872,17 +2899,9 @@ public sealed partial class NetGame : Node3D
         _hud.SetAnchorsPreset(Control.LayoutPreset.FullRect);
         hudLayer.AddChild(_hud);
 
-        // (H1/H2) Control-based map-editor HUD shell (Layer 7: above FullHud/NetHud/ModLayer, below MenuLayer 10).
-        // Inert and hidden until an editor session enters free-fly EDIT mode; driven from UpdateInfoMessages().
-        _editorHudShell = new Editor.Hud.EditorHudShell
-        {
-            Name = "EditorHudShell",
-            CommandSink = line => Menu.MenuState.Interp?.ExecuteLine(line),
-        };
-        _editorHudShell.CursorStateChanged += OnEditorHudCursorStateChanged;
-        _editorHudShell.SettingsStateChanged += OnEditorHudSettingsStateChanged;
-        _editorHudShell.OverlayStateChanged += OnEditorHudCursorStateChanged;
-        AddChild(_editorHudShell);
+        // (H1/H2) Control-based map-editor HUD shell (Layer 7) is created lazily via EnsureEditorHudShell()
+        // only when IsEditorGametype becomes true — avoids instantiating ~2,800 unused editor Control nodes
+        // during normal matches (DM/CTF/etc.).
 
         // Notifications (QC Local_Notification): centerprint + kill-feed + announcer voice on the net path, routed
         // into the full HUD's panels. Previously only MSG_ANNCE was handled (via a hidden host Hud); now the full
@@ -3108,6 +3127,7 @@ public sealed partial class NetGame : Node3D
         }
     }
     private CanvasLayer? _fallbackOverlay;
+    private CanvasLayer? _netHudLayer;
 
     /// <summary>The view state the first-person <see cref="ViewModel"/> sway reads (QC viewmodel_animate inputs):
     /// the predicted local velocity + the live view angles + the predicted onground flag.</summary>
@@ -4027,13 +4047,13 @@ public sealed partial class NetGame : Node3D
             // compilation (which it structurally cannot). WarmNodes renders for a few frames, so this is a
             // cross-frame span — Open/Close, not a using.
             LoadTimeline.Handle pso = LoadTimeline.Open("precache.weapons.pso-warm");
-            VortexArena.Game.Client.GpuWarmPass.WarmNodes(this, weaponWarmRoots, () =>
+            _loadWarmTasks.Add(VortexArena.Game.Client.GpuWarmPass.WarmNodes(this, weaponWarmRoots, () =>
             {
                 foreach (Node3D r in weaponWarmRoots)
                     if (!kept.Contains(r) && GodotObject.IsInstanceValid(r))
                         r.QueueFree();
                 pso.Close();
-            });
+            }).Completion);
         }
         GD.Print($"[NetGame] precached {warmed} weapon models, skipped {skipped} (lazy), {muzzles} muzzle tags.");
     }
@@ -4113,13 +4133,13 @@ public sealed partial class NetGame : Node3D
         if (warmRoots.Count > 0)
         {
             LoadTimeline.Handle pso = LoadTimeline.Open("precache.models.pso-warm");   // O5: see the weapon twin
-            VortexArena.Game.Client.GpuWarmPass.WarmNodes(this, warmRoots, () =>
+            _loadWarmTasks.Add(VortexArena.Game.Client.GpuWarmPass.WarmNodes(this, warmRoots, () =>
             {
                 foreach (Node3D r in warmRoots)
                     if (GodotObject.IsInstanceValid(r))
                         r.QueueFree();
                 pso.Close();
-            });
+            }).Completion);
         }
         GD.Print($"[NetGame] precached {sounds} combat sounds, {modelsWarmed} player models (rendered for pipeline warm).");
         // Cold-cache forensics (perf 2026-08-02): name exactly what the roster warm parsed on which loader, so a
@@ -4136,65 +4156,75 @@ public sealed partial class NetGame : Node3D
         "models/player/pyria.iqm", "models/player/seraphina.iqm", "models/player/umbra.iqm",
     };
 
-    /// <summary>Spin up the idle-time asset warmer (S3): queue the long tail of sounds + the other stock player
-    /// models for background warming on a small per-frame budget, so the whole asset set is hot within the first
-    /// minute of play. The loaders cache, so anything the eager precache already warmed is a cheap no-op here.</summary>
+    /// <summary>Spin up the idle-time asset warmer (S3): warm the long tail of sounds + the other stock player
+    /// models STRICTLY OFF-THREAD and serially (1 unit in flight at a time, matching MenuAssetWarmer's zero-hitch
+    /// discipline) so neither OGG container decodes nor skeletal builds / SubViewport PSO passes ever touch or
+    /// stall a live gameplay frame (the 114 ms mid-match megaerebus hitch).</summary>
     private void StartIdleWarmup()
     {
-        if (_assets is null || _dedicatedSlim)
+        if (_assets is null || _dedicatedSlim || _streamer is null)
             return;
-        // `set cl_idle_warmup 0` disables the background warm (A/B switch — the concurrent player-model parse was
-        // implicated in an early gen2 GC stall). Unset/unregistered → on (only an explicit "0" disables).
         if (_sharedCvars is not null && _sharedCvars.GetString("cl_idle_warmup") == "0")
             return;
-        var warmer = new VortexArena.Game.Client.IdleWarmer { Name = "IdleWarmer" };
-        AddChild(warmer);
 
-        // Every registered sound (announcer/pickup/voice + the already-warm combat samples). LoadSound caches.
+        AssetLoader loader = _assets;
+        var soundQueue = new System.Collections.Generic.Queue<string>();
         foreach (VortexArena.Common.Gameplay.GameSound s in VortexArena.Common.Gameplay.Sounds.All)
         {
             string sample = s.Sample;
             if (!string.IsNullOrEmpty(sample))
-                warmer.Enqueue(() => _assets.LoadSound(sample));
+                soundQueue.Enqueue(sample);
         }
 
-        // The other stock player models — streamed (S1): the IQM parse + sidecar reads run OFF the main thread
-        // (BackgroundAssetStreamer.Request), and only the Godot build (Skeleton3D + skinned mesh + materials) runs
-        // on the main thread, budgeted. Build then free the throwaway node (the texture/material caches persist).
-        // Low priority: a LIVE on-demand player-model resolve (ResolvePlayerModel) shares this streamer at High
-        // priority, so a visible player's model always builds before warm-only work.
-        if (_streamer is null)
-            return;
-        AssetLoader loader = _assets;
-        foreach (string model in IdleWarmPlayerModels)
+        var modelQueue = new System.Collections.Generic.Queue<string>(IdleWarmPlayerModels);
+
+        void PumpNextSound()
         {
-            string m = model;
-            _streamer.Request(
-                () => loader.ParseSkeletalModel(m, 0),                 // off-thread: IQM + sidecars + anims
-                // (§12.3-1) Stage the texture pipeline like the live path — the idle warm previously paid the
-                // same multi-hundred-ms monolithic build; now its decode runs on the worker and each upload is
-                // its own budgeted job. (§12.6) The built model then RENDERS offscreen for a few frames before
-                // it's freed: a built-but-never-drawn model never compiled its material variants' pipelines,
-                // so the first player wearing it on screen paid the compile (`pipe +N` mid-fight).
-                parse =>
-                {
-                    // The streamer now always calls back, including when the parse failed, so a miss is
-                    // handled here rather than by never being told. An idle warm is best-effort: the match
-                    // that needs the model loads it normally.
-                    if (parse is null)
-                        return;
-                    EnqueueStagedSkeletalBuild(loader, parse,
-                        VortexArena.Game.Client.BackgroundAssetStreamer.Priority.Low, $"idle-warm {m}",
-                        () =>
-                        {
-                            if (loader.BuildSkeletalModel(parse)?.Root is { } warmRoot)
-                                VortexArena.Game.Client.GpuWarmPass.WarmNodes(this,
-                                    new List<Node3D> { warmRoot }, () => warmRoot.QueueFree());
-                        });
-                },
-                VortexArena.Game.Client.BackgroundAssetStreamer.Priority.Low,
-                label: $"idle-warm {m} (parse)");
+            if (!IsInsideTree() || _streamer is null)
+                return;
+            if (soundQueue.Count == 0)
+            {
+                PumpNextModel();
+                return;
+            }
+            string sample = soundQueue.Dequeue();
+            _streamer.Request<string>(
+                () => { loader.WarmSoundOffThread(sample); return sample; },
+                _ => PumpNextSound(),
+                VortexArena.Game.Client.BackgroundAssetStreamer.Priority.Low);
         }
+
+        void PumpNextModel()
+        {
+            if (!IsInsideTree() || _streamer is null)
+                return;
+            if (modelQueue.Count == 0)
+            {
+                GD.Print("[IdleWarmer] off-thread asset warm queue drained — full asset set is hot.");
+                return;
+            }
+            string m = modelQueue.Dequeue();
+            _streamer.Request<string>(
+                () =>
+                {
+                    AssetLoader.SkeletalModelParse? parse = loader.ParseSkeletalModel(m, 0);
+                    if (parse is not null)
+                    {
+                        List<string> mats = AssetLoader.EffectiveMaterials(parse);
+                        foreach (string mat in mats)
+                            foreach (string tex in loader.Assets.EnumerateMaterialTextureNames(mat))
+                                if (!loader.Assets.IsTextureCached(tex))
+                                    loader.Assets.WarmTextureOffThread(tex);
+                        foreach (string mat in mats)
+                            loader.Assets.WithUploadGate(() => loader.Assets.ResolveMaterial(mat));
+                    }
+                    return m;
+                },
+                _ => PumpNextModel(),
+                VortexArena.Game.Client.BackgroundAssetStreamer.Priority.Low);
+        }
+
+        PumpNextSound();
     }
 
     /// <summary>
@@ -4411,17 +4441,39 @@ public sealed partial class NetGame : Node3D
         if (_assets is null || DisplayServer.GetName() == "headless")
             return list;
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (Pickup def in Registry<Pickup>.All)
+        void TryAddWarmModel(string? path)
         {
-            string? path = StartItem.ResolveModelPath(def);
-            if (string.IsNullOrEmpty(path) || !seen.Add(path))
-                continue;
+            if (string.IsNullOrEmpty(path) || path[0] == '*' || !seen.Add(path))
+                return;
             try
             {
                 if (_assets.LoadModel(path) is { } node)
                     list.Add(node);
             }
             catch { /* a missing / unsupported item model simply isn't warmed */ }
+        }
+        foreach (Pickup def in Registry<Pickup>.All)
+            TryAddWarmModel(StartItem.ResolveModelPath(def));
+        // Also warm every weapon's world-pickup model (g_*.md3) and any non-brush static entity models already
+        // spawned by the listen server on this map so snapshot 1 never hits SYNC[surface] PSO compiles or cold builds.
+        foreach (VortexArena.Common.Gameplay.Weapon w in VortexArena.Common.Gameplay.Weapons.All)
+        {
+            string vm = WeaponVModelPath(w);
+            if (!string.IsNullOrEmpty(vm))
+                TryAddWarmModel(vm.Replace("/v_", "/g_"));
+        }
+        if (_serverWorld?.Services.Entities.All is { } serverEntities)
+        {
+            int count = serverEntities.Count;
+            for (int i = 0; i < count; i++)
+            {
+                Entity? se;
+                try { se = serverEntities[i]; } catch { break; }
+                if (se is not null && !se.IsFreed && !string.IsNullOrEmpty(se.Model)
+                    && se.Model[0] != '*'
+                    && se.Model.IndexOf("player", StringComparison.OrdinalIgnoreCase) < 0)
+                    TryAddWarmModel(se.Model);
+            }
         }
         return list;
     }
@@ -4513,6 +4565,11 @@ public sealed partial class NetGame : Node3D
         {
             _serverWorld.Services.Cvars.Set("slowmo", _localPauseSlowmo);
             _localPauseSlowmo = null;
+        }
+        if (_savedGcLatencyMode is { } prevGc)
+        {
+            System.Runtime.GCSettings.LatencyMode = prevGc;
+            _savedGcLatencyMode = null;
         }
         // #30: same guard for the published client render-time scale — a teardown mid-pause/slowmo must not
         // leave the menu / the next match's visuals frozen at the old factor.
@@ -5720,7 +5777,18 @@ public sealed partial class NetGame : Node3D
             if (QuickMenuBlocked && _fullHud?.GetPanel<QuickMenuPanel>() is { IsOpen: true } openMenu)
                 openMenu.Close();
             if (_radar is not null)
-                _radar.Visible = _fullHud?.MapVote.Visible != true;
+            {
+                bool wantRadarVis = _fullHud?.MapVote.Visible != true;
+                if (_radar.Visible != wantRadarVis)
+                    _radar.Visible = wantRadarVis;
+            }
+            if (_netHudLayer is not null)
+            {
+                bool wantNetHudLayer = (_hud is not null && !_hud.IsIdle)
+                    || (_radar is { Visible: true } && _radar.ShouldDrawInCurrentMode())
+                    || (_scoreboard is { Visible: true });
+                VortexArena.Game.Client.CanvasLayerDetach.SetActive(_netHudLayer, wantNetHudLayer);
+            }
             UpdateRacePanels();
             UpdateHudDynamicFollow();
         }
@@ -6848,6 +6916,8 @@ public sealed partial class NetGame : Node3D
     /// vote counts + the local player's own vote + the running countdown, and the winner reveal once decided. The
     /// panel is in <c>StartHiddenIds</c>, so its Visible is owned here (shown while the vote runs/reveals).
     /// </summary>
+    private readonly System.Collections.Generic.List<MvCand> _mapVoteCandScratch = new();
+
     private void UpdateMapVotePanel()
     {
         if (_fullHud is null)
@@ -6859,8 +6929,14 @@ public sealed partial class NetGame : Node3D
         // from _serverWorld.MapVote, which is null remotely).
         MapVoting? vote = _serverWorld?.MapVote;
         NetMapVote? net = vote is null && _client is { Accepted: true } client ? client.MapVote : null;
+        if (vote is null && net is null)
+        {
+            if (mv.Visible) mv.Visible = false;
+            return;
+        }
 
-        var cands = new System.Collections.Generic.List<MvCand>();
+        _mapVoteCandScratch.Clear();
+        var cands = _mapVoteCandScratch;
         bool showing, finished, isGametypeVote, detail, abstainPresent;
         double now, timeout;
         int ownVote, winnerSlot;                    // winnerSlot: 1-based winning cell (abstain-stripped), 0 = none
@@ -7596,23 +7672,42 @@ public sealed partial class NetGame : Node3D
             Vmap.EditorLighting.SuppressSceneSun(this, true);
         }
 
-        if (_editorHudShell is not null && GodotObject.IsInstanceValid(_editorHudShell))
-        {
-            Editor.Hud.EditorBrowserDialog editorDialog = _editorHudShell.BrowserDialog;
-            editorDialog.IsEditorSession = IsEditorGametype;
-            editorDialog.Thumbnails ??= EditorThumbnails();
-            _editorHudShell.RadiantWorkspace.Thumbnails ??= EditorThumbnails();
-
-            // Leaving EDIT must not strand a modal dialog holding the cursor, same as the context menu.
-            if (editorDialog.IsOpen && !(IsEditorGametype && (_client?.IsObserving ?? false)))
-                editorDialog.Close();
-        }
-
         // Suppress match-only HUD panels (standings, spectator join prompt) while inside an editor session.
         Hud.HudPanel.EditorSession = IsEditorGametype;
 
-        // The cvar is the same switch key 0 flips, so a scripted capture and a keypress cannot disagree.
-        if (IsEditorGametype && Menu.MenuState.Cvars is { } bc3)
+        // Skip all EditorHudShell setup/EnsureBuilt/Sync* calls in normal non-editor matches (avoids building
+        // ~2,800 hidden editor Control nodes and running 9 per-frame Sync* passes during DM/CTF/etc.), while
+        // STILL falling through to update InfoMessagesPanel below!
+        if (IsEditorGametype || _editorHudShellActive)
+        {
+            _editorHudShellActive = IsEditorGametype;
+            if (IsEditorGametype && (_editorHudShell is null || !GodotObject.IsInstanceValid(_editorHudShell)))
+            {
+                _editorHudShell = new Editor.Hud.EditorHudShell
+                {
+                    Name = "EditorHudShell",
+                    CommandSink = line => Menu.MenuState.Interp?.ExecuteLine(line),
+                };
+                _editorHudShell.CursorStateChanged += OnEditorHudCursorStateChanged;
+                _editorHudShell.SettingsStateChanged += OnEditorHudSettingsStateChanged;
+                _editorHudShell.OverlayStateChanged += OnEditorHudCursorStateChanged;
+                AddChild(_editorHudShell);
+            }
+
+            if (_editorHudShell is not null && GodotObject.IsInstanceValid(_editorHudShell))
+            {
+                Editor.Hud.EditorBrowserDialog editorDialog = _editorHudShell.BrowserDialog;
+                editorDialog.IsEditorSession = IsEditorGametype;
+                editorDialog.Thumbnails ??= EditorThumbnails();
+                _editorHudShell.RadiantWorkspace.Thumbnails ??= EditorThumbnails();
+
+                // Leaving EDIT must not strand a modal dialog holding the cursor, same as the context menu.
+                if (editorDialog.IsOpen && !(IsEditorGametype && (_client?.IsObserving ?? false)))
+                    editorDialog.Close();
+            }
+
+            // The cvar is the same switch key 0 flips, so a scripted capture and a keypress cannot disagree.
+            if (IsEditorGametype && Menu.MenuState.Cvars is { } bc3)
         {
             bool want = !string.IsNullOrEmpty(bc3.GetString(Vmap.EditorLighting.CvarShowBsp))
                 && bc3.GetFloat(Vmap.EditorLighting.CvarShowBsp) != 0f;
@@ -7695,6 +7790,7 @@ public sealed partial class NetGame : Node3D
             _editorHudShell.SyncRadiantWorkspace(_editor, Menu.MenuState.Cvars, _camera);
             _editorHudShell.SyncBlocksWorkspace(_editor, Menu.MenuState.Cvars, _camera);
             SyncEditorDecorateIntegration();
+        }
         }
 
         InfoMessagesPanel im = _fullHud.InfoMessages;
@@ -15261,7 +15357,7 @@ public sealed partial class NetGame : Node3D
         var textures = new List<string>();
         foreach (string m in mats)
             foreach (string t in loader.Assets.EnumerateMaterialTextureNames(m))
-                if (!textures.Contains(t))
+                if (!textures.Contains(t) && !loader.Assets.IsTextureCached(t))
                     textures.Add(t);
         if (_streamer is null || textures.Count == 0)
         {
@@ -15620,7 +15716,12 @@ public sealed partial class NetGame : Node3D
         // the map declares none. Same path GameDemo.AddLighting uses; works for both BSP and .vmap maps.
         Sky sky = VortexArena.Game.Loaders.SkyboxLoader.TryBuild(_bsp, _assets?.Assets)
                   ?? VortexArena.Game.Loaders.SkyboxLoader.TryBuild(_vmapDoc, _assets?.Assets)
-                  ?? new Sky { SkyMaterial = new ProceduralSkyMaterial() };
+                  ?? new Sky
+                  {
+                      SkyMaterial = new ProceduralSkyMaterial(),
+                      ProcessMode = Sky.ProcessModeEnum.Quality,
+                      RadianceSize = Client.DisplayFramebuffer.Active ? Sky.RadianceSizeEnum.Size32 : Sky.RadianceSizeEnum.Size256,
+                  };
 
         var env = new Godot.Environment
         {

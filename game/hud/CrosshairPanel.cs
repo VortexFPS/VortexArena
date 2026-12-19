@@ -637,11 +637,26 @@ public partial class CrosshairPanel : HudPanel
         target.DrawTextureRect(pic, new Rect2(center - size * 0.5f, size), false, color);
     }
 
+    private bool _hadStatRings;
+
     protected override void DrawPanel()
     {
+        bool hadRings = _hadStatRings;
         _statRings.Clear();
-        _statRingLayer?.QueueRedraw();
+        try
+        {
+            DrawPanelCore();
+        }
+        finally
+        {
+            _hadStatRings = _statRings.Count > 0;
+            if (_hadStatRings || hadRings)
+                _statRingLayer?.QueueRedraw();
+        }
+    }
 
+    private void DrawPanelCore()
+    {
         Vector2 center = Size2 * 0.5f;
         DrawObjectiveRings(center);
 

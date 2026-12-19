@@ -110,6 +110,30 @@ public partial class PickupPanel : HudPanel
         QueueRedraw();
     }
 
+    public override bool HasVisibleContent => _count > 0 && (!string.IsNullOrEmpty(_name) || !string.IsNullOrEmpty(_icon));
+
+    private float _nrFgA = -1f, _nrBgA = -1f;
+    private Vector2 _nrSize;
+
+    public override bool NeedsRedraw()
+    {
+        if (!HasVisibleContent) return false;
+        if (LiveFgAlpha != _nrFgA || LiveBgAlpha != _nrBgA || Size2 != _nrSize)
+        {
+            _nrFgA = LiveFgAlpha;
+            _nrBgA = LiveBgAlpha;
+            _nrSize = Size2;
+            return true;
+        }
+        float displayTime = DisplayTime();
+        if (displayTime <= 0f) return false;
+        float fadeOutRaw = CvarF("fade_out", DefaultFadeOut);
+        if (!float.IsFinite(fadeOutRaw)) fadeOutRaw = DefaultFadeOut;
+        float fadeOut = Mathf.Min(displayTime, Mathf.Max(0.0001f, fadeOutRaw));
+        double age = _now - _pickupTime;
+        return age >= displayTime - fadeOut;
+    }
+
     public override void _Process(double delta)
     {
         // Guard against a NaN/negative frame delta (paused/odd clock) corrupting our monotonic clock.

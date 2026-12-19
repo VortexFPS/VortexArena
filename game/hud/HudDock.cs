@@ -45,18 +45,56 @@ public partial class HudDock : Control
         SetAnchorsPreset(LayoutPreset.FullRect);
     }
 
+    internal SubViewport? CacheViewport;
     private bool _wasOn;
+    private string _lastDock = "";
+    private string _lastDockColor = "";
+    private float _lastDockAlpha = float.NaN;
+    private float _lastTeamFactor = float.NaN;
+    private float _lastHudFade = float.NaN;
+    private Color? _lastTeamColor;
+
+    public new void QueueRedraw()
+    {
+        base.QueueRedraw();
+        HudPanel.NotifyHudDirty();
+        if (CacheViewport is { } vp && GodotObject.IsInstanceValid(vp))
+            vp.RenderTargetUpdateMode = SubViewport.UpdateMode.Once;
+    }
 
     public override void _Process(double delta)
     {
-        // The dock is cvar-driven; redraw every frame WHILE enabled so a live console/menu edit (or the team
-        // color changing) takes effect. When off, skip the per-frame re-record entirely (one final redraw on the
-        // on→off edge clears the last frame), so the disabled default costs nothing.
+        // When off, hide the control so Godot's 2D tree cull skips it completely. When on, only redraw when
+        // a dock cvar, fade alpha, or team color actually changes.
         string dock = MenuState.Cvars.GetString("hud_dock");
         bool on = !string.IsNullOrWhiteSpace(dock) && dock != "0";
-        if (on || _wasOn)
+        if (Visible != on)
+            Visible = on;
+        if (!on)
+        {
+            if (_wasOn)
+            {
+                _wasOn = false;
+                QueueRedraw();
+            }
+            return;
+        }
+        string dockColor = MenuState.Cvars.GetString("hud_dock_color");
+        float dockAlpha = MenuState.Cvars.GetFloat("hud_dock_alpha");
+        float teamFactor = MenuState.Cvars.GetFloat("hud_dock_color_team");
+        if (!_wasOn || dock != _lastDock || dockColor != _lastDockColor
+            || dockAlpha != _lastDockAlpha || teamFactor != _lastTeamFactor
+            || HudFadeAlpha != _lastHudFade || TeamColor != _lastTeamColor)
+        {
+            _wasOn = true;
+            _lastDock = dock;
+            _lastDockColor = dockColor;
+            _lastDockAlpha = dockAlpha;
+            _lastTeamFactor = teamFactor;
+            _lastHudFade = HudFadeAlpha;
+            _lastTeamColor = TeamColor;
             QueueRedraw();
-        _wasOn = on;
+        }
     }
 
     public override void _Draw()

@@ -24,6 +24,11 @@ public partial class GpuWarmPass : Node
     // rest to flush. Counted down in _Process (robust whether the load was synchronous or frame-yielding).
     private int _framesLeft = 4;
     private List<Node3D> _instances = new();
+    private readonly System.Threading.Tasks.TaskCompletionSource<bool> _doneTcs =
+        new(System.Threading.Tasks.TaskCreationOptions.RunContinuationsAsynchronously);
+
+    /// <summary>Completes once this warm pass finishes rendering (or immediately if empty/headless).</summary>
+    public System.Threading.Tasks.Task Completion => _doneTcs.Task;
 
     /// <summary>
     /// Build + run a warm pass under <paramref name="parent"/>. Gathers warm instances from the effect and
@@ -47,9 +52,137 @@ public partial class GpuWarmPass : Node
             // host builds from the AssetLoader + item registry (NetGame.BuildItemWarmupInstances). Warmed alongside
             // the effect/projectile families so an item first-seen mid-match doesn't compile its pipeline that frame.
             if (extra is not null) pass._instances.AddRange(extra);
+
+            // Warm the two shared Tier 1 packed-dlight unshaded shaders during load so the first dynamic light
+            // of a match never triggers a synchronous shader compile stall mid-fight.
+            if (DisplayFramebuffer.Active)
+                pass._instances.AddRange(BuildDlightTier1WarmupInstances());
         }
         parent.AddChild(pass);
         return pass;
+    }
+
+    private static List<Node3D> BuildDlightTier1WarmupInstances()
+    {
+        var list = new List<Node3D>(16);
+        var quad = new QuadMesh { Size = new Vector2(8f, 8f) };
+
+        // 1. Plain unskinned world + player skin Tier-1 shaders.
+        var worldMat = new ShaderMaterial { Shader = Loaders.LightmapShader.UnshadedShader };
+        var skinMat = new ShaderMaterial { Shader = Loaders.PlayerSkinShader.UnshadedShader };
+        list.Add(new MeshInstance3D { Name = "WarmDlightWorld", Mesh = quad, MaterialOverride = worldMat, CastShadow = GeometryInstance3D.ShadowCastingSetting.Off });
+        list.Add(new MeshInstance3D { Name = "WarmDlightSkin", Mesh = quad, MaterialOverride = skinMat, CastShadow = GeometryInstance3D.ShadowCastingSetting.Off });
+
+        // 2. Skinned PlayerSkinShader PSO variants (opaque + transparent fade) — Vulkan keys skinning vertex
+        //    attributes separately from unskinned QuadMesh, so warming a real 1-bone Skeleton3D prevents a
+        //    synchronous SURFACE compile the first time a skinned player enters a dynamic light or fades.
+        var skelMesh = BuildTinySkinnedTriangle();
+        var skel = new Skeleton3D { Name = "WarmDlightSkel" };
+        skel.AddBone("root");
+        skel.SetBoneRest(0, Transform3D.Identity);
+        Skin skin = skel.CreateSkinFromRestTransforms();
+        var skelOpaque = new MeshInstance3D
+        {
+            Name = "WarmSkinnedOpaque",
+            Mesh = skelMesh,
+            Skin = skin,
+            MaterialOverride = skinMat,
+            CastShadow = GeometryInstance3D.ShadowCastingSetting.Off,
+        };
+        var skelAlpha = new MeshInstance3D
+        {
+            Name = "WarmSkinnedAlpha",
+            Mesh = skelMesh,
+            Skin = skin,
+            MaterialOverride = skinMat,
+            Transparency = 0.5f,
+            CastShadow = GeometryInstance3D.ShadowCastingSetting.Off,
+        };
+        skel.AddChild(skelOpaque);
+        skel.AddChild(skelAlpha);
+        skelOpaque.Skeleton = skelOpaque.GetPathTo(skel);
+        skelAlpha.Skeleton = skelAlpha.GetPathTo(skel);
+        list.Add(skel);
+
+        // 3. MultiMesh instanced PSO variants (ClientWorld.Batch + Legacy StaticModelBatch) — instanced draws
+        //    compile distinct Vulkan pipelines from non-instanced MeshInstance3D draws.
+        var stdOpaque = new StandardMaterial3D();
+        var stdAlpha = new StandardMaterial3D { Transparency = BaseMaterial3D.TransparencyEnum.Alpha };
+        list.Add(BuildTinyMultiMesh("WarmMM_Skin", quad, skinMat));
+        list.Add(BuildTinyMultiMesh("WarmMM_StdOpaque", quad, stdOpaque));
+        list.Add(BuildTinyMultiMesh("WarmMM_StdAlpha", quad, stdAlpha));
+
+        // 4. Every map-registered Tier-1 shader (WorldMegaBatch Texture2DArray buckets + LightmapShader variants)
+        //    on a 1-triangle mesh carrying the full world vertex layout (pos + norm + tangent + uv + uv2 + color).
+        var uniqueShaders = new List<Shader>(16);
+        DpDynamicLightBuffer.CollectUniqueDlightShaders(uniqueShaders);
+        if (uniqueShaders.Count > 0)
+        {
+            ArrayMesh worldTri = BuildTinyWorldTriangle();
+            for (int i = 0; i < uniqueShaders.Count; i++)
+            {
+                Shader sh = uniqueShaders[i];
+                if (ReferenceEquals(sh, Loaders.LightmapShader.UnshadedShader)
+                    || ReferenceEquals(sh, Loaders.PlayerSkinShader.UnshadedShader))
+                    continue;
+                list.Add(new MeshInstance3D
+                {
+                    Name = $"WarmTrackedTier1_{i}",
+                    Mesh = worldTri,
+                    MaterialOverride = new ShaderMaterial { Shader = sh },
+                    CastShadow = GeometryInstance3D.ShadowCastingSetting.Off,
+                });
+            }
+        }
+        return list;
+    }
+
+    private static MultiMeshInstance3D BuildTinyMultiMesh(string name, Mesh mesh, Material mat)
+    {
+        var mm = new MultiMesh
+        {
+            TransformFormat = MultiMesh.TransformFormatEnum.Transform3D,
+            Mesh = mesh,
+            InstanceCount = 1,
+            VisibleInstanceCount = 1,
+        };
+        mm.SetInstanceTransform(0, Transform3D.Identity);
+        return new MultiMeshInstance3D
+        {
+            Name = name,
+            Multimesh = mm,
+            MaterialOverride = mat,
+            CastShadow = GeometryInstance3D.ShadowCastingSetting.Off,
+        };
+    }
+
+    private static ArrayMesh BuildTinySkinnedTriangle()
+    {
+        var mesh = new ArrayMesh();
+        var arrays = new Godot.Collections.Array();
+        arrays.Resize((int)Mesh.ArrayType.Max);
+        arrays[(int)Mesh.ArrayType.Vertex] = new[] { new Vector3(0, 0, 0), new Vector3(4, 0, 0), new Vector3(0, 4, 0) };
+        arrays[(int)Mesh.ArrayType.Normal] = new[] { Vector3.Back, Vector3.Back, Vector3.Back };
+        arrays[(int)Mesh.ArrayType.TexUV] = new[] { Vector2.Zero, Vector2.Right, Vector2.Down };
+        arrays[(int)Mesh.ArrayType.Bones] = new int[] { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+        arrays[(int)Mesh.ArrayType.Weights] = new float[] { 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0 };
+        mesh.AddSurfaceFromArrays(Mesh.PrimitiveType.Triangles, arrays);
+        return mesh;
+    }
+
+    private static ArrayMesh BuildTinyWorldTriangle()
+    {
+        var mesh = new ArrayMesh();
+        var arrays = new Godot.Collections.Array();
+        arrays.Resize((int)Mesh.ArrayType.Max);
+        arrays[(int)Mesh.ArrayType.Vertex] = new[] { new Vector3(0, 0, 0), new Vector3(4, 0, 0), new Vector3(0, 4, 0) };
+        arrays[(int)Mesh.ArrayType.Normal] = new[] { Vector3.Back, Vector3.Back, Vector3.Back };
+        arrays[(int)Mesh.ArrayType.Tangent] = new float[] { 1, 0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1 };
+        arrays[(int)Mesh.ArrayType.TexUV] = new[] { Vector2.Zero, Vector2.Right, Vector2.Down };
+        arrays[(int)Mesh.ArrayType.TexUV2] = new[] { Vector2.Zero, Vector2.Right, Vector2.Down };
+        arrays[(int)Mesh.ArrayType.Color] = new[] { Colors.White, Colors.White, Colors.White };
+        mesh.AddSurfaceFromArrays(Mesh.PrimitiveType.Triangles, arrays);
+        return mesh;
     }
 
     /// <summary>
@@ -111,6 +244,7 @@ public partial class GpuWarmPass : Node
         if (_instances.Count == 0)
         {
             _onDone?.Invoke();
+            _doneTcs.TrySetResult(true);
             QueueFree();
             return;
         }
@@ -177,6 +311,12 @@ public partial class GpuWarmPass : Node
                     p.RemoveChild(n);
             _onDone?.Invoke();
         }
+        _doneTcs.TrySetResult(true);
         QueueFree(); // frees the SubViewport + camera (and, in the classic mode, every warm instance)
+    }
+
+    public override void _ExitTree()
+    {
+        _doneTcs.TrySetResult(true);
     }
 }

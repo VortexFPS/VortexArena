@@ -33,6 +33,7 @@ public partial class EngineOverlay : CanvasLayer
     {
         Layer = 120;                              // over menu/HUD/chat/loading, under the console (128)
         ProcessMode = ProcessModeEnum.Always;     // keeps counting while the pause menu freezes the tree
+        VortexArena.Game.Client.CanvasLayerDetach.SetActive(this, false);
 
         // Starts hidden, as it did under Hud's StartHiddenIds: the panel's own _Process turns it on from
         // cl_showfps on the first frame, so a run with the readout off never flashes one.
@@ -48,5 +49,6 @@ public partial class EngineOverlay : CanvasLayer
         // pinned to the corner across a resolution change.
         Vector2 vp = GetViewport().GetVisibleRect().Size;
         Fps.LoadConfig(vp, 1f, 1f);
+        VortexArena.Game.Client.CanvasLayerDetach.SetActive(this, Fps.Visible);
     }
 }

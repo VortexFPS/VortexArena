@@ -41,15 +41,25 @@ public partial class EngineOverlay : CanvasLayer
         AddChild(Fps);
     }
 
+    private bool _lastActive;
+
     public override void _Process(double delta)
     {
         using var _scope = VortexArena.Game.Client.FrameProfiler.Scope("engineoverlay");
         Fps.DriveFrame(delta);
-        // The self-managed panels take the full viewport as their layout rect (what Hud._Process passes them);
-        // FpsPanel right-aligns against that rect's edge. Resolving it every frame is what keeps the readout
-        // pinned to the corner across a resolution change.
-        Vector2 vp = GetViewport().GetVisibleRect().Size;
-        Fps.LoadConfig(vp, 1f, 1f);
-        VortexArena.Game.Client.CanvasLayerDetach.SetActive(this, Fps.Visible);
+        bool active = Fps.IsShowing;
+        if (active)
+        {
+            // The self-managed panels take the full viewport as their layout rect (what Hud._Process passes them);
+            // FpsPanel right-aligns against that rect's edge. Resolving it every frame is what keeps the readout
+            // pinned to the corner across a resolution change.
+            Vector2 vp = GetViewport().GetVisibleRect().Size;
+            Fps.LoadConfig(vp, 1f, 1f);
+        }
+        if (active != _lastActive)
+        {
+            _lastActive = active;
+            VortexArena.Game.Client.CanvasLayerDetach.SetActive(this, active);
+        }
     }
 }

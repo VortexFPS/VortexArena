@@ -95,18 +95,23 @@ public static class TriggerTouch
         Vector3 areaMin = (mover.Origin + mover.Mins) - Vector3.One;
         Vector3 areaMax = (mover.Origin + mover.Maxs) + Vector3.One;
 
-        PredictPadList(Api.Entities.FindByClass("trigger_push"), mover, areaMin, areaMax, isVelocityPad: false);
-        PredictPadList(Api.Entities.FindByClass("trigger_push_velocity"), mover, areaMin, areaMax, isVelocityPad: true);
-    }
-
-    /// <summary>Apply the predicted launch of each candidate pad the mover's (expanded) box overlaps.</summary>
-    private static void PredictPadList(IEnumerable<Entity> pads, Entity mover, Vector3 areaMin, Vector3 areaMax, bool isVelocityPad)
-    {
-        foreach (Entity t in pads)
+        // Single zero-alloc pass over Api.Entities.All rejecting non-triggers by Solid before touching ClassName.
+        IReadOnlyList<Entity> all = Api.Entities.All;
+        int count = all.Count;
+        for (int i = 0; i < count; i++)
         {
+            Entity t = all[i];
             if (ReferenceEquals(t, mover) || t.IsFreed || t.Solid != Solid.Trigger)
                 continue;
             if (t.Active == VortexArena.Common.Gameplay.MapMover.ActiveNot)
+                continue;
+            string cn = t.ClassName;
+            bool isVelocityPad;
+            if (cn == "trigger_push")
+                isVelocityPad = false;
+            else if (cn == "trigger_push_velocity")
+                isVelocityPad = true;
+            else
                 continue;
             // Mirror the server touch's gating EXACTLY or team pads desync (server launches, client doesn't):
             // a velocity pad is team-gated by a simple DIFF_TEAM (PushVelocityTouch); ballistic trigger_push is
@@ -133,7 +138,7 @@ public static class TriggerTouch
     /// Only single-destination teleporters (<c>teleporter.enemy</c>) are predicted: a multi-dest teleporter picks
     /// a random destination, which can't be predicted deterministically (CSQC skips it too), so those stay
     /// server-authoritative and are corrected on reconcile. Mirrors <see cref="PredictJumppadsAmbient"/>: resolve
-    /// via <see cref="Api"/>.Entities.FindByClass (works on the demo facade AND the listen-server wrapper) and do
+    /// via <see cref="Api"/>.Entities (works on the demo facade AND the listen-server wrapper) and do
     /// NOT early-out on a SOLID_NOT mover (the prediction carrier is deliberately non-solid). Fires at most one
     /// teleport per call — a relocation moves the mover off the (fixed) overlap box, so we return after it.
     /// </summary>
@@ -147,17 +152,19 @@ public static class TriggerTouch
         Vector3 areaMin = mins - Vector3.One;
         Vector3 areaMax = maxs + Vector3.One;
 
-        foreach (Entity t in Api.Entities.FindByClass("trigger_teleport"))
+        IReadOnlyList<Entity> all = Api.Entities.All;
+        int count = all.Count;
+        for (int i = 0; i < count; i++)
         {
+            Entity t = all[i];
             if (ReferenceEquals(t, mover) || t.IsFreed || t.Solid != Solid.Trigger)
                 continue;
             if (t.Active != VortexArena.Common.Gameplay.MapMover.ActiveActive)
                 continue;
+            if (t.Enemy is null || t.ClassName != "trigger_teleport")
+                continue;
             // OBSERVERS_ONLY teleporters never relocate a live player (Teleport_Active).
             if ((t.SpawnFlags & VortexArena.Common.Gameplay.Teleporters.ObserversOnly) != 0)
-                continue;
-            // Only a single cached destination is deterministic enough to predict (see SimpleTeleportPlayer).
-            if (t.Enemy is null)
                 continue;
             // Team-owned teleporter: only relocate a same-team mover (the common, non-INVERT_TEAMS case — matches
             // the velocity-pad gate in PredictJumppadsAmbient). Inverted-team teleporters fall back to authority.

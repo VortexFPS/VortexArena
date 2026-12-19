@@ -107,21 +107,34 @@ public static class DpDynamicLightBuffer
     /// override churn, and synchronous Vulkan PSO compile hitch when the first dynamic light fires.
     /// Override via <c>r_dlight_tier_split 0/1</c>.
     /// </summary>
+    private static int s_tierSplitCvarVer = int.MinValue;
+    private static bool s_tierSplitCached;
+
     public static bool UseTierSplit
     {
         get
         {
             var cv = VortexArena.Game.Menu.MenuState.Cvars;
+            int ver = cv?.ChangeVersion ?? 0;
+            if (ver != 0 && ver == s_tierSplitCvarVer)
+                return s_tierSplitCached;
             if (cv is not null && !string.IsNullOrWhiteSpace(cv.GetString("r_dlight_tier_split")))
-                return cv.GetFloat("r_dlight_tier_split") != 0f;
-            if (s_useTierSplit.HasValue)
-                return s_useTierSplit.Value;
-            string adapter = RenderingServer.GetVideoAdapterName() ?? string.Empty;
-            bool sw = adapter.Contains("llvmpipe", StringComparison.OrdinalIgnoreCase)
-                   || adapter.Contains("swiftshader", StringComparison.OrdinalIgnoreCase)
-                   || adapter.Contains("softpipe", StringComparison.OrdinalIgnoreCase);
-            s_useTierSplit = sw;
-            return sw;
+            {
+                bool v = cv.GetFloat("r_dlight_tier_split") != 0f;
+                s_tierSplitCvarVer = ver;
+                s_tierSplitCached = v;
+                return v;
+            }
+            if (!s_useTierSplit.HasValue)
+            {
+                string adapter = RenderingServer.GetVideoAdapterName() ?? string.Empty;
+                s_useTierSplit = adapter.Contains("llvmpipe", StringComparison.OrdinalIgnoreCase)
+                              || adapter.Contains("swiftshader", StringComparison.OrdinalIgnoreCase)
+                              || adapter.Contains("softpipe", StringComparison.OrdinalIgnoreCase);
+            }
+            s_tierSplitCvarVer = ver;
+            s_tierSplitCached = s_useTierSplit.Value;
+            return s_tierSplitCached;
         }
     }
 
@@ -519,14 +532,19 @@ public static class DpDynamicLightBuffer
     /// <summary>Convert a Godot <see cref="OmniLight3D"/> (configured with <c>DisplayFramebuffer.ForEngine</c>)
     /// into a <see cref="PackedLight"/>.</summary>
     public static PackedLight FromOmni(OmniLight3D omni)
+        => FromOmni(omni, omni.GlobalPosition, omni.OmniRange);
+
+    /// <summary>As <see cref="FromOmni(OmniLight3D)"/>, reusing already-fetched position and range.</summary>
+    public static PackedLight FromOmni(OmniLight3D omni, Vector3 globalPos, float range)
     {
         Color c = omni.LightColor;
+        float energy = omni.LightEnergy;
         // Undo DisplayFramebuffer.ForEngine's display-encode so we get back the exact DarkPlaces display RGB.
-        float r = DpColour.ToLinear(c.R) * omni.LightEnergy;
-        float g = DpColour.ToLinear(c.G) * omni.LightEnergy;
-        float b = DpColour.ToLinear(c.B) * omni.LightEnergy;
+        float r = DpColour.ToLinear(c.R) * energy;
+        float g = DpColour.ToLinear(c.G) * energy;
+        float b = DpColour.ToLinear(c.B) * energy;
         (float amb, float diff, float spec) = DpLightModel.UnpackScales(omni.LightSpecular);
-        return new PackedLight(omni.GlobalPosition, omni.OmniRange, new Vector3(r, g, b), amb, diff, spec);
+        return new PackedLight(globalPos, range, new Vector3(r, g, b), amb, diff, spec);
     }
 
     private static ulong Mix(ulong h, float v) =>

@@ -332,11 +332,11 @@ public static class MapLoader
             cells = RegroupIntoCells(surfaces, atlas, faceClusters, cellSize, out cellClusters);
         }
 
-        // Pre-transform the deluxemap atlas into tangent space for conflict-free atlas materials so the Tier 0
-        // specialized world shader eliminates v_tangent/v_binormal/v_normal (9 varying floats) and the per-pixel
-        // model→tangent transform. Reuses the computed tangents on each SurfaceBuilder so PackSurface skips a
-        // redundant BuildTangents pass.
-        if (!PieceBuild && atlas is { DeluxeRawBytes: not null, DeluxeTangent: null })
+        // Pre-transform the deluxemap atlas into tangent space ONLY when Tier 0 (software-GPU zero-dlight
+        // shader split) is active; hardware GPUs stay permanently on Tier 1 which reads the model-space
+        // deluxemap directly, so building the 2056x2056 tangent atlas would waste ~700 ms at map load.
+        if (!PieceBuild && VortexArena.Game.Client.DpDynamicLightBuffer.UseTierSplit
+            && atlas is { DeluxeRawBytes: not null, DeluxeTangent: null })
             using (LoadTimeline.Phase("map.deluxe-ts"))
                 BuildTangentDeluxeAtlas(atlas, cells);
 

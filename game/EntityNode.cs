@@ -29,6 +29,20 @@ public partial class EntityNode : Node3D, IEntityPresence
     private bool _batchedByMultiMesh;
     private Transform3D _cachedTransform = Transform3D.Identity;
     private bool _hasCachedTransform;
+    private int _modelGeneration = 1;
+
+    /// <summary>Monotonic counter bumped whenever child model nodes are attached, swapped, or removed under
+    /// this EntityNode, letting CsqcModelEffects / ClientWorld.Batch validate mesh caches in pure C# with 0
+    /// Godot interop calls.</summary>
+    public int ModelGeneration => _modelGeneration;
+
+    public void BumpModelGeneration() => _modelGeneration++;
+
+    public override void _Notification(int what)
+    {
+        if (what == (int)NotificationChildOrderChanged)
+            _modelGeneration++;
+    }
 
     /// <summary>Last computed Godot-space transform (pure C# mirror so ClientWorld.Batch and frustum checks
     /// never pay a Godot <c>Node3D.Transform</c> interop read).</summary>

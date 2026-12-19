@@ -139,16 +139,22 @@ public partial class GpuWarmPass : Node
         list.Add(new MeshInstance3D { Name = "WarmSkinShaded", Mesh = tangentTri, MaterialOverride = skinShadedMat, CastShadow = GeometryInstance3D.ShadowCastingSetting.On });
         list.Add(new MeshInstance3D { Name = "WarmMd3Morph", Mesh = tangentTri, MaterialOverride = morphMat, CastShadow = GeometryInstance3D.ShadowCastingSetting.On });
 
-        // 1b. CsqcModelEffects + ghost-item flat material variants (cw.csqc: ItemFlatMat Unshaded, additive,
-        //     nodepthtest, double-sided, and per-instance Transparency fade).
+        // 1b. CsqcModelEffects + ghost-item flat material variants + ClientWorld.DuotoneVariant emission
+        //     variants + untextured MD3 default material (ViewEntityRenderer.BuildInto).
         var flatGhost = new StandardMaterial3D { ShadingMode = BaseMaterial3D.ShadingModeEnum.Unshaded, BlendMode = BaseMaterial3D.BlendModeEnum.Mix };
         var stdAdd = new StandardMaterial3D { ShadingMode = BaseMaterial3D.ShadingModeEnum.Unshaded, BlendMode = BaseMaterial3D.BlendModeEnum.Add, CullMode = BaseMaterial3D.CullModeEnum.Disabled };
         var stdNoDepth = new StandardMaterial3D { ShadingMode = BaseMaterial3D.ShadingModeEnum.Unshaded, NoDepthTest = true };
+        var stdEmission = new StandardMaterial3D { EmissionEnabled = true, Emission = new Color(0.5f, 0.5f, 0.5f), EmissionEnergyMultiplier = 1f };
+        var stdNormEmiss = new StandardMaterial3D { NormalEnabled = true, EmissionEnabled = true, Emission = new Color(0.5f, 0.5f, 0.5f), EmissionEnergyMultiplier = 1f };
+        list.Add(new MeshInstance3D { Name = "WarmDefaultUntextured", Mesh = noTangentTri, CastShadow = GeometryInstance3D.ShadowCastingSetting.On });
+        list.Add(new MeshInstance3D { Name = "WarmDefaultUntexturedNoShad", Mesh = noTangentTri, CastShadow = GeometryInstance3D.ShadowCastingSetting.Off });
         list.Add(new MeshInstance3D { Name = "WarmFlatGhostOpaque", Mesh = noTangentTri, MaterialOverride = flatGhost, CastShadow = GeometryInstance3D.ShadowCastingSetting.Off });
         list.Add(new MeshInstance3D { Name = "WarmFlatGhostAlpha", Mesh = noTangentTri, MaterialOverride = flatGhost, Transparency = 0.55f, CastShadow = GeometryInstance3D.ShadowCastingSetting.Off });
         list.Add(new MeshInstance3D { Name = "WarmFlatGhostTanAlpha", Mesh = tangentTri, MaterialOverride = flatGhost, Transparency = 0.55f, CastShadow = GeometryInstance3D.ShadowCastingSetting.Off });
         list.Add(new MeshInstance3D { Name = "WarmStdAdd", Mesh = noTangentTri, MaterialOverride = stdAdd, CastShadow = GeometryInstance3D.ShadowCastingSetting.Off });
         list.Add(new MeshInstance3D { Name = "WarmStdNoDepth", Mesh = noTangentTri, MaterialOverride = stdNoDepth, CastShadow = GeometryInstance3D.ShadowCastingSetting.Off });
+        list.Add(new MeshInstance3D { Name = "WarmStdEmission", Mesh = noTangentTri, MaterialOverride = stdEmission, CastShadow = GeometryInstance3D.ShadowCastingSetting.On });
+        list.Add(new MeshInstance3D { Name = "WarmStdNormEmission", Mesh = tangentTri, MaterialOverride = stdNormEmiss, CastShadow = GeometryInstance3D.ShadowCastingSetting.On });
 
         // 2. Skinned PlayerSkinShader PSO variants (tangent + no-tangent, opaque + transparent fade,
         //    shadow on & off, unshaded + shaded) — Vulkan keys skinning + tangent vertex attributes
@@ -192,6 +198,10 @@ public partial class GpuWarmPass : Node
         list.Add(BuildTinyMultiMesh("WarmMM_StdOpaque", quad, stdOpaque, GeometryInstance3D.ShadowCastingSetting.Off));
         list.Add(BuildTinyMultiMesh("WarmMM_StdShadow", tangentTri, stdOpaque, GeometryInstance3D.ShadowCastingSetting.On));
         list.Add(BuildTinyMultiMesh("WarmMM_StdNoTanShadow", noTangentTri, stdOpaque, GeometryInstance3D.ShadowCastingSetting.On));
+        list.Add(BuildTinyMultiMesh("WarmMM_StdEmissShadow", noTangentTri, stdEmission, GeometryInstance3D.ShadowCastingSetting.On));
+        list.Add(BuildTinyMultiMesh("WarmMM_StdNormEmissShadow", tangentTri, stdNormEmiss, GeometryInstance3D.ShadowCastingSetting.On));
+        list.Add(BuildTinyMultiMesh("WarmMM_StdEmissOff", noTangentTri, stdEmission, GeometryInstance3D.ShadowCastingSetting.Off));
+        list.Add(BuildTinyMultiMesh("WarmMM_StdNormEmissOff", tangentTri, stdNormEmiss, GeometryInstance3D.ShadowCastingSetting.Off));
         list.Add(BuildTinyMultiMesh("WarmMM_StdAlpha", quad, stdAlpha, GeometryInstance3D.ShadowCastingSetting.Off));
 
         // 4. Every map-registered Tier-1 shader (WorldMegaBatch Texture2DArray buckets + LightmapShader variants)

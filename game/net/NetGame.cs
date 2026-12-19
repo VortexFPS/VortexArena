@@ -819,6 +819,13 @@ public sealed partial class NetGame : Node3D
             if (!IsInsideTree()) return;
         }
 
+        // Compact dead load-time BSP/mesh/parse allocations behind the loading screen BEFORE engaging
+        // SustainedLowLatency so mid-match combat starts with a clean heap and avoids Gen-2 GC pauses.
+        if (!_dedicatedNoClient)
+        {
+            GC.Collect(2, GCCollectionMode.Forced, blocking: true, compacting: true);
+        }
+
         // Engage SustainedLowLatency GC mode for live client gameplay so blocking Gen-2 stop-the-world sweeps
         // never hitch a combat frame (restored cleanly in Shutdown).
         if (!_dedicatedNoClient && !_savedGcLatencyMode.HasValue)
@@ -4090,7 +4097,8 @@ public sealed partial class NetGame : Node3D
                 continue;
             bool isCombat = s.Sample.StartsWith("weapons/", System.StringComparison.OrdinalIgnoreCase)
                 || s.Sample.StartsWith("misc/", System.StringComparison.OrdinalIgnoreCase)
-                || s.Sample.StartsWith("player/", System.StringComparison.OrdinalIgnoreCase);
+                || s.Sample.StartsWith("player/", System.StringComparison.OrdinalIgnoreCase)
+                || s.Sample.StartsWith("items/", System.StringComparison.OrdinalIgnoreCase);
             if (!isCombat)
                 continue;
             if (dpBank is not null)
@@ -4991,7 +4999,14 @@ public sealed partial class NetGame : Node3D
             if (_serverThread is null)
                 BenchSpectateThink();
             else
-                _server?.RunOnSimThread(BenchSpectateThink);
+            {
+                ulong nowMs = Time.GetTicksMsec();
+                if (nowMs >= _nextBenchSpectateQueueMs)
+                {
+                    _nextBenchSpectateQueueMs = nowMs + 500;
+                    _server?.RunOnSimThread(_benchSpectateAction ??= BenchSpectateThink);
+                }
+            }
         }
 
         // DS-1: everything from here down is the LOCAL CLIENT half of the frame — music, announcer, HUD feeds,
@@ -5015,6 +5030,7 @@ public sealed partial class NetGame : Node3D
         // residual shrinks to genuinely-unattributed work (frame-budget decomposition, perf-campaign doc).
         using (VortexArena.Game.Client.FrameProfiler.Scope("ng.feeds"))
         {
+        RefreshFeedCvars();
         // QC target_music_kill() at NextLevel: stop the map music at intermission (works on both the listen-server
         // and pure-client paths — the flag is networked via ClientNet.MatchIntermission). QC FixIntermissionClient
         // additionally loops a random sv_intermission_cdtrack word over the scoreboard; feed that value from the
@@ -5058,7 +5074,7 @@ public sealed partial class NetGame : Node3D
             {
                 _damageText.Camera = _camera;
                 bool canUse2d = _client is not null && !_client.IsObserving;
-                float dtTier = _serverWorld?.Services.Cvars.GetFloat("sv_damagetext") ?? 2f;
+                float dtTier = _svDamagetextCv;
                 Player? dtViewer = LocalServerPlayer;
                 bool dtObserver = _client?.IsObserving ?? false;
                 foreach (DamageTextEvent ev in dtm.DrainPending())
@@ -5075,8 +5091,7 @@ public sealed partial class NetGame : Node3D
             _cachedItemsTimeMutator ??= Mutators.ByName("itemstime") as ItemstimeMutator;
             if (_cachedItemsTimeMutator is { IsEnabled: true } itm)
             {
-                int panelMode = Mathf.RoundToInt(
-                    VortexArena.Game.Menu.MenuState.Cvars.GetFloat("hud_panel_itemstime"));
+                int panelMode = _hudItemsTimeModeCv;
                 int spectatee = _client?.SpectateeStatus ?? 0;
                 bool warmup = _client?.MatchWarmup ?? false;
                 bool show = ItemsTimePanel.ShouldDraw(panelMode, spectatee, warmup, itm.Tier);
@@ -5358,6 +5373,7 @@ public sealed partial class NetGame : Node3D
                 // snapshot — the end-of-match jitter, on the host and on a remote client alike.
                 if (_movementStep is not null)
                     _movementStep.Frozen = _client.MatchIntermission
+                        || _client.SpectatingNetId != 0
                         || (_client.HasMatchState && !_client.MatchWarmup
                             && _client.LatestServerTime < _client.MatchStartTime);
             }
@@ -15570,12 +15586,48 @@ public sealed partial class NetGame : Node3D
     /// <see cref="ClientNet.LatestScoreInfo"/> (gametype/teamplay) with an unknown local team. Returns null only
     /// before the client is accepted (no force model/colors yet).
     /// </summary>
+    private ulong _nextBenchSpectateQueueMs;
+    private Action? _benchSpectateAction;
+    private int _ngFeedMenuCvarVer = int.MinValue;
+    private int _ngFeedSrvCvarVer = int.MinValue;
+    private float _svDamagetextCv = 2f;
+    private int _hudItemsTimeModeCv;
+    private readonly ClientWorld.AppearanceContext _appearanceCtx = new();
+
+    private void RefreshFeedCvars()
+    {
+        var menuCv = VortexArena.Game.Menu.MenuState.Cvars;
+        int mver = menuCv.ChangeVersion;
+        if (mver == 0 || mver != _ngFeedMenuCvarVer)
+        {
+            _ngFeedMenuCvarVer = mver;
+            _hudItemsTimeModeCv = Mathf.RoundToInt(menuCv.GetFloat("hud_panel_itemstime"));
+        }
+        var srvCv = _serverWorld?.Services.Cvars;
+        if (srvCv is not null)
+        {
+            int sver = srvCv.ChangeVersion;
+            if (sver == 0 || sver != _ngFeedSrvCvarVer)
+            {
+                _ngFeedSrvCvarVer = sver;
+                _svDamagetextCv = srvCv.GetFloat("sv_damagetext");
+            }
+        }
+    }
+
     private ClientWorld.AppearanceContext? BuildAppearanceContext()
     {
         if (_client is null || !_client.Accepted)
             return null;
 
-        var ctx = new ClientWorld.AppearanceContext { LocalNetId = _client.LocalNetId };
+        ClientWorld.AppearanceContext ctx = _appearanceCtx;
+        ctx.LocalNetId = _client.LocalNetId;
+        ctx.SurvivalActive = false;
+        ctx.SurvivalHunterIds = null;
+        ctx.Teamplay = false;
+        ctx.TeamCount = 0;
+        ctx.Is1v1 = false;
+        ctx.MyTeam = 0;
 
         // QC cl_survival.qc colormap override (ForcePlayercolors_Skip): in Survival, once a status block has been
         // received (the local player has a role → MyStatus != 0, OR the round resolved and disclosed hunters), feed

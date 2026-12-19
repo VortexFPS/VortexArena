@@ -411,6 +411,8 @@ public partial class ProjectileRenderer : Node3D
                 continue;
 
             var zones = MapWarpzones ?? WarpzoneTrace.AmbientManager;
+            Vector3 curPosG;
+            NVec3 curPosQ;
             if (Predict)
             {
                 // Client-side prediction (CSQC Projectile_Draw): snap to the latest authoritative origin and
@@ -420,27 +422,33 @@ public partial class ProjectileRenderer : Node3D
                 // interpolation delay or ease-in. Per the catalog, a detonate-on-impact flier stops at a wall and
                 // a gravity-free BOUNCEMISSILE reflects off it (world-only sweep) so the bolt doesn't overrun.
                 ProjectileCatalog.CollisionMode mode = ProjectileCatalog.CollisionFor(v.Type);
-                NVec3 predicted = mode == ProjectileCatalog.CollisionMode.None
+                curPosQ = mode == ProjectileCatalog.CollisionMode.None
                     ? v.Predictor.Step(v.Entity.Origin, v.Entity.Velocity, delta, zones: zones)
                     : v.Predictor.Step(v.Entity.Origin, v.Entity.Velocity, delta, TraceWorldDelegate,
                         bounce: mode == ProjectileCatalog.CollisionMode.Bounce, bounceFactor: 1f, zones: zones);
-                v.Root.Position = Coords.ToGodot(predicted);
+                curPosG = Coords.ToGodot(curPosQ);
+                v.Root.Position = curPosG;
             }
             else
             {
                 // Fallback (cl_projectile_prediction 0): the old exponential ease toward the networked origin,
                 // kept for A/B feel-testing. Smooths jitter but trails the true position and eases in at spawn.
+                Vector3 prevPos = v.LastPos;
                 Vector3 target = Coords.ToGodot(v.Entity.Origin);
-                float dist2 = v.Root.Position.DistanceSquaredTo(target);
-                if (dist2 > 256f * 256f || WarpzoneView.TryUnfold(zones, Coords.ToQuake(v.Root.Position), v.Entity.Origin, out _))
-                    v.Root.Position = target;
+                float dist2 = prevPos.DistanceSquaredTo(target);
+                if (dist2 > 256f * 256f || WarpzoneView.TryUnfold(zones, Coords.ToQuake(prevPos), v.Entity.Origin, out _))
+                    curPosG = target;
                 else
-                    v.Root.Position = v.Root.Position.Lerp(target, Mathf.Clamp(delta * 30f, 0f, 1f));
+                    curPosG = prevPos.Lerp(target, Mathf.Clamp(delta * 30f, 0f, 1f));
+                v.Root.Position = curPosG;
+                curPosQ = Coords.ToQuake(curPosG);
             }
 
+            v.DpLoop?.UpdateOriginQuake(curPosQ);
+
             var velocity = Predict ? v.Predictor.Velocity : v.Entity.Velocity;
-            OrientToVelocity(v.Root, v.Entity, v.Root.Position - v.LastPos, v.Type, velocity);
-            v.LastPos = v.Root.Position;
+            OrientToVelocity(v.Root, v.Entity, curPosG - v.LastPos, v.Type, velocity);
+            v.LastPos = curPosG;
 
             if (v.Type is PType.Crylink or PType.CrylinkBouncing)
                 ApplyCrylinkAlpha(v, Mathf.Clamp(v.Entity.Alpha, 0f, 1f));
@@ -450,7 +458,7 @@ public partial class ProjectileRenderer : Node3D
             // exact DP trail density regardless of frame rate or projectile speed.
             if (v.SegmentTrail is not null)
             {
-                NVec3 cur = Coords.ToQuake(v.Root.Position);
+                NVec3 cur = curPosQ;
                 if (Predict && v.Predictor.EntryPoint is { } entry && v.Predictor.ExitPoint is { } exit)
                 {
                     Effects?.SpawnTrailSegment(v.SegmentTrail, v.TrailPos, entry, v.Entity.Velocity, v.FadeAlpha);
@@ -859,7 +867,7 @@ public partial class ProjectileRenderer : Node3D
         {
             if (bank.Get(sample, forPlay: true) is { Failed: false } sfx)
             {
-                var emitter = new VortexArena.Game.Audio.DpLoopEmitter { Name = "FlySound", Sfx = sfx, Volume = 0.7f, Attenuation = 0.5f };
+                var emitter = new VortexArena.Game.Audio.DpLoopEmitter { Name = "FlySound", Sfx = sfx, Volume = 0.7f, Attenuation = 0.5f, ExternallyDriven = true };
                 root.AddChild(emitter);
                 return emitter;
             }

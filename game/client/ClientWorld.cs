@@ -170,6 +170,7 @@ public partial class ClientWorld : Node3D
         public ItemTintSpec ItemTintSpecApplied;
         public bool ItemTintSpecValid;
         public int ItemTintSpecMeshCount;
+        public int ItemTintModelGen;
         public MeshInstance3D? ItemTintSpecFirstMesh;
         /// <summary>PER-ENTITY dark-ghost flat (whole-mesh MaterialOverride). Never shared across entities:
         /// CsqcModelEffects' render-flag setters mutate any BaseMaterial3D MaterialOverride in place (additive/
@@ -195,6 +196,7 @@ public partial class ClientWorld : Node3D
         public bool StaticBatchEligible;
         public MeshInstance3D? StaticBatchFirstMesh;
         public int StaticBatchMeshCount;
+        public int StaticBatchModelGen;
         public int StaticBatchMatVersion;
         public StaticBatchPartRef[]? StaticBatchParts;
     }
@@ -851,11 +853,15 @@ public partial class ClientWorld : Node3D
     /// warpzone-split mesh passes on the next frame.</summary>
     public void InvalidateEntityMeshCache(int entityIndex)
     {
+        if (_entityNodes.TryGetValue(entityIndex, out EntityNode? en))
+            en.BumpModelGeneration();
         if (_csqc.TryGetValue(entityIndex, out CsqcState? st))
         {
             CsqcModelEffects.InvalidateMeshCache(st.Effects);
             st.LightProbe.Valid = false;
             st.Rim.Valid = false;
+            st.ItemTintSpecValid = false;
+            st.StaticBatchChecked = false;
         }
     }
 
@@ -2075,6 +2081,13 @@ public partial class ClientWorld : Node3D
     /// </summary>
     private static void ApplyItemTint(EntityNode node, CsqcState st, in ItemTintSpec spec)
     {
+        // Fast pure-C# path for unchanged resting items (0 Godot interop calls): when the entity's model
+        // generation and desired tint spec match and no dark-flat override needs shading re-assertion, return
+        // immediately without touching GetCachedMeshes or Godot objects.
+        if (st.ItemTintSpecValid && st.ItemTintModelGen == node.ModelGeneration
+            && st.ItemTintSpecApplied == spec && st.ItemFlatMat is null)
+            return;
+
         List<MeshInstance3D> meshes = CsqcModelEffects.GetCachedMeshes(st.Effects, node);
 
         // The flat's SHADING must be re-asserted on EVERY push, before the change gate — not just when the spec
@@ -2149,6 +2162,7 @@ public partial class ClientWorld : Node3D
         st.ItemTintSpecApplied = spec;
         st.ItemTintSpecValid = true;
         st.ItemTintSpecMeshCount = meshes.Count;
+        st.ItemTintModelGen = node.ModelGeneration;
         st.ItemTintSpecFirstMesh = FirstMesh(meshes);
         st.StaticBatchMatVersion++;
     }
@@ -2782,6 +2796,7 @@ public partial class ClientWorld : Node3D
     private void TryAttachModel(Entity entity, EntityNode node)
     {
         TryAttachModelCore(entity, node);
+        node.BumpModelGeneration();
         // F1-B: every model this port draws is lit from the map's baked light grid, the way DarkPlaces lights
         // every model. Done HERE, once, after whichever of the attach paths below ran, rather than in each of
         // them - the method has five separate returns and a per-path call would rot the first time a sixth is

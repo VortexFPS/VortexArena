@@ -38,15 +38,30 @@ public static class ModelLoader
         return loader.LoadModel(vpath, skinIndex);
     }
 
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Md3Data, System.Collections.Generic.Dictionary<int, ArrayMesh>>
+        s_untexturedMd3Cache = new();
+
     /// <summary>
     /// Build a <see cref="MeshInstance3D"/> holding an <see cref="ArrayMesh"/> snapshot of
     /// <paramref name="frame"/>. Each MD3 surface becomes one ArrayMesh surface (Vertex/Normal/TexUV/Index).
     /// </summary>
     public static MeshInstance3D BuildModel(Md3Data md3, int frame = 0, AssetSystem? assets = null, SkinFile? skin = null)
     {
-        ArrayMesh mesh = assets is not null
-            ? assets.GetOrBuildStaticMd3Mesh(md3, skin, frame, withAutosprite: false, () => BuildModelMesh(md3, frame, assets, skin))
-            : BuildModelMesh(md3, frame, assets, skin);
+        ArrayMesh mesh;
+        if (assets is not null)
+        {
+            mesh = assets.GetOrBuildStaticMd3Mesh(md3, skin, frame, withAutosprite: false, () => BuildModelMesh(md3, frame, assets, skin));
+        }
+        else
+        {
+            var perFrame = s_untexturedMd3Cache.GetOrCreateValue(md3);
+            if (!perFrame.TryGetValue(frame, out ArrayMesh? cached) || !GodotObject.IsInstanceValid(cached))
+            {
+                cached = BuildModelMesh(md3, frame, null, skin);
+                perFrame[frame] = cached;
+            }
+            mesh = cached;
+        }
         return new MeshInstance3D { Name = string.IsNullOrEmpty(md3.Name) ? "Md3Model" : md3.Name, Mesh = mesh };
     }
 

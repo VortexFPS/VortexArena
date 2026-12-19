@@ -453,10 +453,15 @@ public partial class FrameProfiler : CanvasLayer
         if (mode < 1)
         {
             if (_view.Visible) _view.Visible = false;
-            CanvasLayerDetach.SetActive(this, false);
+            if (_canvasAttached)
+            {
+                _canvasAttached = false;
+                CanvasLayerDetach.SetActive(this, false);
+            }
             _pending = null;   // a mid-session re-enable restarts the delayed-record pipeline cleanly
-            return;   // fully idle when off (besides the cheap cvar reads above)
+            return;   // fully idle when off (besides the cached ChangeVersion check above)
         }
+        _canvasAttached = true;
 
         // GC deltas across exactly one collector-to-collector window: the previous iteration's post-process tail
         // + THIS iteration's physics + process phase. Process-phase-dominant, so they charge to the PENDING
@@ -1625,17 +1630,39 @@ public partial class FrameProfiler : CanvasLayer
     }
 
     /// <summary>Effective mode: 0 off / 1 graph+hitch-log+record / 2 +console snapshot. Debug-default-on.</summary>
-    private static int Mode()
+    private bool _canvasAttached = true;
+    private static readonly bool s_isDebugBuild = OS.IsDebugBuild();
+    private static CvarService? s_modeCvars;
+    private static int s_modeVer = int.MinValue;
+    private static int s_modeCached;
+    private static bool s_rtCached;
+
+    private static void RefreshModeCache()
     {
         CvarService? cv = ClientCvars();
         if (cv is null)
-            return OS.IsDebugBuild() ? 1 : 0;
+        {
+            s_modeCvars = null;
+            s_modeCached = s_isDebugBuild ? 1 : 0;
+            s_rtCached = false;
+            return;
+        }
+        int ver = cv.ChangeVersion;
+        if (ReferenceEquals(cv, s_modeCvars) && ver != 0 && ver == s_modeVer)
+            return;
+        s_modeCvars = cv;
+        s_modeVer = ver;
         int m = (int)cv.GetFloat("cl_frameprofiler");
-        if (m != 0)
-            return m;
-        if (OS.IsDebugBuild() && !cv.IsModified("cl_frameprofiler"))
-            return 1;
-        return 0;
+        if (m == 0 && s_isDebugBuild && !cv.IsModified("cl_frameprofiler"))
+            m = 1;
+        s_modeCached = m;
+        s_rtCached = cv.GetFloat("cl_frameprofiler_rendertime") != 0f;
+    }
+
+    private static int Mode()
+    {
+        RefreshModeCache();
+        return s_modeCached;
     }
 
     private static bool WatchdogEnabled()
@@ -1669,8 +1696,8 @@ public partial class FrameProfiler : CanvasLayer
     /// </summary>
     private static bool RenderTimeEnabled()
     {
-        CvarService? cv = ClientCvars();
-        return cv is not null && cv.GetFloat("cl_frameprofiler_rendertime") != 0f;
+        RefreshModeCache();
+        return s_rtCached;
     }
 
     private static double HitchFloorMs()

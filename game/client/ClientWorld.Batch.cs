@@ -326,11 +326,17 @@ public partial class ClientWorld
 
     private static bool EnsureNativeStaticParts(EntityNode node, CsqcState st)
     {
+        if (st.StaticBatchChecked && st.StaticBatchModelGen == node.ModelGeneration)
+            return st.StaticBatchEligible;
+
         List<MeshInstance3D> meshes = CsqcModelEffects.GetCachedMeshes(st.Effects, node);
         MeshInstance3D? first = meshes.Count > 0 ? meshes[0] : null;
         if (st.StaticBatchChecked && ReferenceEquals(st.StaticBatchFirstMesh, first)
             && st.StaticBatchMeshCount == meshes.Count)
+        {
+            st.StaticBatchModelGen = node.ModelGeneration;
             return st.StaticBatchEligible;
+        }
 
         // Restore any previously hidden parts before re-evaluating (e.g. after model swap).
         if (st.StaticBatchParts is { } oldParts)
@@ -351,6 +357,7 @@ public partial class ClientWorld
         st.StaticBatchChecked = true;
         st.StaticBatchFirstMesh = first;
         st.StaticBatchMeshCount = meshes.Count;
+        st.StaticBatchModelGen = node.ModelGeneration;
         st.StaticBatchEligible = false;
         st.StaticBatchParts = null;
 
@@ -417,7 +424,7 @@ public partial class ClientWorld
     private NativeStaticBatch CreateNativeStaticBatch(
         Mesh mesh, Material? ov, GeometryInstance3D.ShadowCastingSetting castShadow, in ItemTintSpec tint)
     {
-        const int InitialCap = 8;
+        const int InitialCap = 64;
         Aabb box = mesh.GetAabb();
         Vector3 center = box.Position + box.Size * 0.5f;
         float reach = MathF.Max(8f, center.Length() + box.Size.Length() * 0.5f);

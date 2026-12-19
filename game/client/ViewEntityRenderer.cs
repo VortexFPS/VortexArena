@@ -211,6 +211,8 @@ public sealed class ViewEntityRenderer
             h.Node.AddChild(ModelLoader.BuildTags(md3, 0));
     }
 
+    private readonly Entity _weaponProbeEntity = new() { ClassName = "weaponentity" };
+
     /// <summary>Resolve a weapon registry id to its world model (<c>v_*.md3</c>) via the host's resolver.</summary>
     private Md3Data? ResolveWeaponModel(int weaponId, out string modelName)
     {
@@ -221,7 +223,9 @@ public sealed class ViewEntityRenderer
         modelName = w.WorldModel ?? "";
         if (string.IsNullOrEmpty(modelName))
             return null;
-        // Reuse ClientWorld's model resolver via a throwaway entity carrying the weapon's world-model name.
-        return _render.ResolveModel(new Entity { ClassName = "weaponentity", Model = modelName, NetName = w.NetName });
+        // Reuse ClientWorld's model resolver via a cached probe entity carrying the weapon's world-model name.
+        _weaponProbeEntity.Model = modelName;
+        _weaponProbeEntity.NetName = w.NetName;
+        return _render.ResolveModel(_weaponProbeEntity);
     }
 }

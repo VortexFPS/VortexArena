@@ -54,7 +54,31 @@ public sealed partial class GodotLegacyPresentation
         public bool Stale;
         public Skeleton3D? Skeleton;
         public int[]? BoneParents;
+        public Rid DirectSkelRid;
+        public int[]? DirectBindBones;
+        public Transform3D[]? DirectBindPoses;
+        public Transform3D[]? DirectSkinPushed;
+        public List<Skin>? OwnedDetachedSkins;
         public ModelAnimator? Animator;
+
+        public void FreeDirectSkeleton()
+        {
+            if (DirectSkelRid.IsValid)
+            {
+                RenderingServer.FreeRid(DirectSkelRid);
+                DirectSkelRid = default;
+            }
+            DirectBindBones = null;
+            DirectBindPoses = null;
+            DirectSkinPushed = null;
+            if (OwnedDetachedSkins is not null)
+            {
+                for (int i = 0; i < OwnedDetachedSkins.Count; i++)
+                    if (GodotObject.IsInstanceValid(OwnedDetachedSkins[i]))
+                        OwnedDetachedSkins[i].Dispose();
+                OwnedDetachedSkins.Clear();
+            }
+        }
         // A vertex-animated model the asset pipeline built (a skin other than the first): posed the same way.
         public VortexArena.Game.Loaders.Models.Md3Morph? Morph;
         // A Quake .mdl (its Morph is the field above; this adds the skin pictures) and a sprite drawn the
@@ -361,7 +385,10 @@ public sealed partial class GodotLegacyPresentation
     {
         foreach (Stack<Proxy> stack in _pool.Values)
             foreach (Proxy proxy in stack)
+            {
+                proxy.FreeDirectSkeleton();
                 if (proxy.Node is { } node && GodotObject.IsInstanceValid(node)) node.QueueFree();
+            }
         _pool.Clear();
         _pooled = 0;
     }
@@ -369,7 +396,8 @@ public sealed partial class GodotLegacyPresentation
     private void FreeProxy(int key)
     {
         if (!RemoveProxy(key, out Proxy? proxy)) return;
-        if (proxy!.Node is { } node && GodotObject.IsInstanceValid(node))
+        proxy!.FreeDirectSkeleton();
+        if (proxy.Node is { } node && GodotObject.IsInstanceValid(node))
         {
             node.QueueFree();
             _proxyNodes--;
@@ -947,6 +975,7 @@ public sealed partial class GodotLegacyPresentation
         ModelTint.EnableGridLight(node, true);
         if (LegacyPerfLog.Enabled && System.Diagnostics.Stopwatch.GetElapsedTime(step).TotalMilliseconds >= 2) LegacyPerfLog.Event("model step: grid light " + model, step);
 
+        proxy.FreeDirectSkeleton();
         proxy.Skeleton = IqmBuilder.FindSkeleton(node);
         if (proxy.Skeleton is { } skeleton)
         {
@@ -961,6 +990,7 @@ public sealed partial class GodotLegacyPresentation
             int bones = skeleton.GetBoneCount();
             proxy.BoneParents = new int[bones];
             for (int i = 0; i < bones; i++) proxy.BoneParents[i] = skeleton.GetBoneParent(i);
+            SetupProxyDirectSkinning(proxy, node, skeleton, bones);
         }
         return ahead;
     }
@@ -1428,36 +1458,132 @@ public sealed partial class GodotLegacyPresentation
         }
 
         Span<Transform3D> world = stackalloc Transform3D[MaxBones];
-        Span<Transform3D> worldInv = stackalloc Transform3D[MaxBones];
-        Span<bool> hasInv = stackalloc bool[MaxBones];
-        Transform3D[] locals = proxy.PoseLocals is { } kept && kept.Length == bones ? kept : proxy.PoseLocals = NewPoseCache(bones);
         for (int i = 0; i < bones; i++)
         {
             ref readonly BoneMatrix bone = ref absolute[i];
             if (!Finite(bone.Fwd) || !Finite(bone.Left) || !Finite(bone.Up) || !Finite(bone.Origin)) return;
-            Transform3D pose = IqmBuilder.ConjugateQuakeWorldToGodot(ToTransform(bone));
-            world[i] = pose;
-            int parent = parents[i];
-            Transform3D local;
-            if (parent >= 0 && parent < i)
+            // Direct algebraic Quake->Godot similarity conjugation M * W * M^-1 (0 matrix multiplies).
+            world[i] = new Transform3D(
+                new Basis(
+                    new Vector3(bone.Fwd.X, bone.Fwd.Z, -bone.Fwd.Y),
+                    new Vector3(bone.Up.X, bone.Up.Z, -bone.Up.Y),
+                    new Vector3(-bone.Left.X, -bone.Left.Z, bone.Left.Y)),
+                new Vector3(bone.Origin.X, bone.Origin.Z, -bone.Origin.Y));
+        }
+
+        if (proxy.DirectSkelRid.IsValid && proxy.DirectBindBones is { } bindBones && proxy.DirectBindPoses is { } bindPoses)
+        {
+            int bindCount = bindBones.Length;
+            bool first = proxy.DirectSkinPushed is null || proxy.DirectSkinPushed.Length != bindCount;
+            if (first) proxy.DirectSkinPushed = new Transform3D[bindCount];
+            Transform3D[] pushed = proxy.DirectSkinPushed!;
+            Rid rid = proxy.DirectSkelRid;
+            for (int k = 0; k < bindCount; k++)
             {
-                if (!hasInv[parent])
+                int b = bindBones[k];
+                Transform3D skinPose = (uint)b < (uint)bones ? world[b] * bindPoses[k] : Transform3D.Identity;
+                if (!first && pushed[k] == skinPose) continue;
+                pushed[k] = skinPose;
+                RenderingServer.SkeletonBoneSetTransform(rid, k, skinPose);
+            }
+        }
+        else
+        {
+            Span<Transform3D> worldInv = stackalloc Transform3D[MaxBones];
+            Span<bool> hasInv = stackalloc bool[MaxBones];
+            Transform3D[] locals = proxy.PoseLocals is { } kept && kept.Length == bones ? kept : proxy.PoseLocals = NewPoseCache(bones);
+            for (int i = 0; i < bones; i++)
+            {
+                Transform3D pose = world[i];
+                int parent = parents[i];
+                Transform3D local;
+                if (parent >= 0 && parent < i)
                 {
-                    worldInv[parent] = Client.PlayerModel.FastAffineInverse(in world[parent]);
-                    hasInv[parent] = true;
+                    if (!hasInv[parent])
+                    {
+                        worldInv[parent] = Client.PlayerModel.FastAffineInverse(in world[parent]);
+                        hasInv[parent] = true;
+                    }
+                    local = worldInv[parent] * pose;
                 }
-                local = worldInv[parent] * pose;
+                else
+                {
+                    local = pose;
+                }
+                if (locals[i] == local) continue;
+                locals[i] = local;
+                skeleton.SetBonePose(i, local);
             }
-            else
-            {
-                local = pose;
-            }
-            if (locals[i] == local) continue;
-            locals[i] = local;
-            skeleton.SetBonePose(i, local);
         }
         absolute[..bones].CopyTo(raw);
         proxy.HasRawPose = true;
+    }
+
+    private static readonly bool s_disableLegacyDirectSkinning =
+        System.Environment.GetEnvironmentVariable("VORTEX_NO_DIRECT_SKINNING") == "1";
+
+    private static void SetupProxyDirectSkinning(Proxy proxy, Node3D root, Skeleton3D skel, int boneCount)
+    {
+        if (s_disableLegacyDirectSkinning || DisplayServer.GetName() == "headless")
+            return;
+        var skinned = new List<MeshInstance3D>(4);
+        Skin? firstSkin = null;
+        void Walk(Node n)
+        {
+            if (n is MeshInstance3D mi && mi.Skin is Skin s)
+            {
+                firstSkin ??= s;
+                skinned.Add(mi);
+            }
+            int cc = n.GetChildCount();
+            for (int i = 0; i < cc; i++) Walk(n.GetChild(i));
+        }
+        Walk(root);
+        if (firstSkin is null || skinned.Count == 0) return;
+        int bindCount = firstSkin.GetBindCount();
+        if (bindCount <= 0) return;
+        for (int i = 0; i < skinned.Count; i++)
+        {
+            Skin? s = skinned[i].Skin;
+            if (s is null || (!ReferenceEquals(s, firstSkin) && s.GetBindCount() != bindCount))
+                return;
+        }
+        var bindBones = new int[bindCount];
+        var bindPoses = new Transform3D[bindCount];
+        for (int k = 0; k < bindCount; k++)
+        {
+            int b = firstSkin.GetBindBone(k);
+            if (b < 0)
+            {
+                string bn = firstSkin.GetBindName(k);
+                b = string.IsNullOrEmpty(bn) ? -1 : skel.FindBone(bn);
+            }
+            bindBones[k] = (uint)b < (uint)boneCount ? b : -1;
+            bindPoses[k] = firstSkin.GetBindPose(k);
+        }
+        Rid rid = RenderingServer.SkeletonCreate();
+        if (!rid.IsValid) return;
+        RenderingServer.SkeletonAllocateData(rid, bindCount, false);
+        for (int k = 0; k < bindCount; k++)
+            RenderingServer.SkeletonBoneSetTransform(rid, k, Transform3D.Identity);
+        for (int i = 0; i < skinned.Count; i++)
+        {
+            MeshInstance3D mi = skinned[i];
+            if (mi.Skin is Skin s && !IqmBuilder.IsShared(s))
+            {
+                proxy.OwnedDetachedSkins ??= new List<Skin>(1);
+                if (!proxy.OwnedDetachedSkins.Contains(s))
+                    proxy.OwnedDetachedSkins.Add(s);
+            }
+            mi.Skin = null;
+            mi.Skeleton = new NodePath();
+            RenderingServer.InstanceAttachSkeleton(mi.GetInstance(), rid);
+        }
+        skel.SetProcessInternal(false);
+        skel.SetProcess(false);
+        proxy.DirectSkelRid = rid;
+        proxy.DirectBindBones = bindBones;
+        proxy.DirectBindPoses = bindPoses;
     }
 
     // A pose cache that matches nothing yet (NaN equals nothing), so the first pose sets every bone.

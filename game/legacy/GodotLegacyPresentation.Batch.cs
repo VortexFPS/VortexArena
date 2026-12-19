@@ -290,7 +290,7 @@ public sealed partial class GodotLegacyPresentation
             batch.MeshRadius = MathF.Max(8f, reach);
             batch.CullRadius = reach > MaxCullRadius ? -1f : MathF.Max(64f, reach * 1.5f);
 
-            const int InitialCap = 8;
+            const int InitialCap = 64;
             for (int p = 0; p < parts.Count; p++)
             {
                 var (mesh, local, ov) = parts[p];
@@ -486,7 +486,8 @@ public sealed partial class GodotLegacyPresentation
                         buf[o + 8] = bx.Z; buf[o + 9] = by.Z; buf[o + 10] = bz.Z; buf[o + 11] = org.Z;
                     }
                     RenderingServer.MultimeshSetBuffer(part.Rid, buf);
-                    part.MultiMesh.VisibleInstanceCount = count;
+                    if (part.LastCount != count)
+                        RenderingServer.MultimeshSetVisibleInstances(part.Rid, count);
                     part.Node.CustomAabb = tightAabb;
                     part.LastCount = count;
                     part.LastHash = hash;
@@ -503,7 +504,11 @@ public sealed partial class GodotLegacyPresentation
             if (part.Visible)
             {
                 part.Visible = false;
-                part.MultiMesh.VisibleInstanceCount = 0;
+                if (part.LastCount != 0)
+                {
+                    RenderingServer.MultimeshSetVisibleInstances(part.Rid, 0);
+                    part.LastCount = 0;
+                }
                 part.Node.Visible = false;
             }
         }

@@ -304,6 +304,7 @@ public partial class ViewModel : Node3D
         if (md3.FrameCount > 1)
         {
             _animator = ModelAnimator.Create(md3, "WeaponAnim");
+            _lastAnimTimeScale = float.NaN;
             _modelRoot.AddChild(_animator);
             _muzzleMarker = ResolveMuzzleMarker(_animator.GetTag);
         }
@@ -426,6 +427,7 @@ public partial class ViewModel : Node3D
             c.QueueFree();
         _animator = null;
         _iqmAnimPlayer = null;
+        _lastAnimTimeScale = float.NaN;
         _lastNetAnimFrame = -1;  // reset so the first networked frame fires on a rising edge after the model swap
         ResetModelFx();
 
@@ -1115,6 +1117,8 @@ public partial class ViewModel : Node3D
     //  Per-frame: decay the flash, recover recoil, drive follow/lean/bob sway
     // =================================================================================================
 
+    private float _lastAnimTimeScale = float.NaN;
+
     public override void _Process(double delta) => TickFrame(delta);
 
     public void TickFrame(double delta)
@@ -1123,11 +1127,16 @@ public partial class ViewModel : Node3D
         // #30 slowmo/pause: the whole viewmodel animation set (flash decay, recoil recovery, switch slide, sway,
         // fire/reload clips) advances on the slowmo-scaled delta — Base's viewmodel_draw runs on CSQC frametime,
         // which freezes/slows with the sim. The two self-advancing clip drivers are speed-scaled the same way.
+        float scale = VortexArena.Game.Client.ClientRenderTime.Scale;
         float dt = VortexArena.Game.Client.ClientRenderTime.ScaleDelta((float)delta);
-        if (_animator is not null && GodotObject.IsInstanceValid(_animator))
-            _animator.TimeScale = VortexArena.Game.Client.ClientRenderTime.Scale; // Advance() multiplies by this
-        if (_iqmAnimPlayer is not null && GodotObject.IsInstanceValid(_iqmAnimPlayer))
-            _iqmAnimPlayer.SpeedScale = VortexArena.Game.Client.ClientRenderTime.Scale;
+        if (scale != _lastAnimTimeScale)
+        {
+            _lastAnimTimeScale = scale;
+            if (_animator is not null && GodotObject.IsInstanceValid(_animator))
+                _animator.TimeScale = scale; // Advance() multiplies by this
+            if (_iqmAnimPlayer is not null && GodotObject.IsInstanceValid(_iqmAnimPlayer))
+                _iqmAnimPlayer.SpeedScale = scale;
+        }
 
         RefreshCvars();
 

@@ -81,6 +81,10 @@ public sealed partial class LightBudget : Node
         /// <see cref="DpDynamicLightBuffer"/> with the Godot light node hidden).</summary>
         public bool BudgetVisible;
         public bool CastShadow;
+        // Pure-C# mirrors of Light3D.Visible / ShadowEnabled so steady-state frames avoid 2 Godot interop reads per light.
+        public bool NodeStateKnown;
+        public bool NodeVisible;
+        public bool NodeShadowEnabled;
     }
 
     /// <summary>How many lights cast at once when <c>r_shadow_dlight_shadow_budget</c> is unset or 0.</summary>
@@ -254,8 +258,9 @@ public sealed partial class LightBudget : Node
             {
                 e.BudgetVisible = false;
                 e.CastShadow = false;
-                if (e.Light.Visible) e.Light.Visible = false;
-                if (e.Light.ShadowEnabled) e.Light.ShadowEnabled = false;
+                if (!e.NodeStateKnown || e.NodeVisible) { e.Light.Visible = false; e.NodeVisible = false; }
+                if (!e.NodeStateKnown || e.NodeShadowEnabled) { e.Light.ShadowEnabled = false; e.NodeShadowEnabled = false; }
+                e.NodeStateKnown = true;
                 continue;
             }
 
@@ -324,10 +329,11 @@ public sealed partial class LightBudget : Node
                         lightVisible = pvs!.BoxVisibleFromAnyView(qPos - rBox, qPos + rBox);
                     }
                     if (lightVisible)
-                        _packed[packedCount++] = DpDynamicLightBuffer.FromOmni(omni);
+                        _packed[packedCount++] = DpDynamicLightBuffer.FromOmni(omni, gPos, radius);
                 }
-                if (e.Light.Visible) e.Light.Visible = false;
-                if (e.Light.ShadowEnabled) e.Light.ShadowEnabled = false;
+                if (!e.NodeStateKnown || e.NodeVisible) { e.Light.Visible = false; e.NodeVisible = false; }
+                if (!e.NodeStateKnown || e.NodeShadowEnabled) { e.Light.ShadowEnabled = false; e.NodeShadowEnabled = false; }
+                e.NodeStateKnown = true;
             }
             DpDynamicLightBuffer.SetUnshadedMode(true);
             DpDynamicLightBuffer.Upload(_packed.AsSpan(0, packedCount));
@@ -338,11 +344,18 @@ public sealed partial class LightBudget : Node
             for (int i = 0; i < _ranked.Count; i++)
             {
                 Entry e = _ranked[i];
-                if (e.Light.Visible != e.BudgetVisible)
+                if (!e.NodeStateKnown || e.NodeVisible != e.BudgetVisible)
+                {
                     e.Light.Visible = e.BudgetVisible;
+                    e.NodeVisible = e.BudgetVisible;
+                }
                 // Only touch ShadowEnabled on a change: churn re-allocates the light's shadow atlas slot.
-                if (e.Light.ShadowEnabled != e.CastShadow)
+                if (!e.NodeStateKnown || e.NodeShadowEnabled != e.CastShadow)
+                {
                     e.Light.ShadowEnabled = e.CastShadow;
+                    e.NodeShadowEnabled = e.CastShadow;
+                }
+                e.NodeStateKnown = true;
             }
         }
     }

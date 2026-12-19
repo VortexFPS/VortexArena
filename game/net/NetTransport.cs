@@ -254,12 +254,14 @@ public abstract class NetTransport : IDisposable
 
     protected void HookSignals()
     {
-        Peer.PeerConnected += id =>
+        if (Peer is not { } peer)
+            return;
+        peer.PeerConnected += id =>
         {
-            Peer.GetPeer((int)id)?.ThrottleConfigure(ThrottleIntervalMs, ThrottleAccel, ThrottleDecel);
+            peer.GetPeer((int)id)?.ThrottleConfigure(ThrottleIntervalMs, ThrottleAccel, ThrottleDecel);
             _pendingConnects.Add((int)id);
         };
-        Peer.PeerDisconnected += id => _pendingDisconnects.Add((int)id);
+        peer.PeerDisconnected += id => _pendingDisconnects.Add((int)id);
     }
 
     protected void DrainConnectionEvents()

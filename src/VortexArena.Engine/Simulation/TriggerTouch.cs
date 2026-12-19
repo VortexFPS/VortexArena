@@ -96,12 +96,11 @@ public static class TriggerTouch
         Vector3 areaMax = (mover.Origin + mover.Maxs) + Vector3.One;
 
         // Single zero-alloc pass over Api.Entities.All rejecting non-triggers by Solid before touching ClassName.
-        IReadOnlyList<Entity> all = Api.Entities.All;
+        var all = Api.Entities.All;
         int count = all.Count;
         for (int i = 0; i < count; i++)
         {
-            Entity t = all[i];
-            if (ReferenceEquals(t, mover) || t.IsFreed || t.Solid != Solid.Trigger)
+            if (all[i] is not { } t || ReferenceEquals(t, mover) || t.IsFreed || t.Solid != Solid.Trigger)
                 continue;
             if (t.Active == VortexArena.Common.Gameplay.MapMover.ActiveNot)
                 continue;
@@ -152,12 +151,11 @@ public static class TriggerTouch
         Vector3 areaMin = mins - Vector3.One;
         Vector3 areaMax = maxs + Vector3.One;
 
-        IReadOnlyList<Entity> all = Api.Entities.All;
+        var all = Api.Entities.All;
         int count = all.Count;
         for (int i = 0; i < count; i++)
         {
-            Entity t = all[i];
-            if (ReferenceEquals(t, mover) || t.IsFreed || t.Solid != Solid.Trigger)
+            if (all[i] is not { } t || ReferenceEquals(t, mover) || t.IsFreed || t.Solid != Solid.Trigger)
                 continue;
             if (t.Active != VortexArena.Common.Gameplay.MapMover.ActiveActive)
                 continue;

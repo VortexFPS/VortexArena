@@ -619,11 +619,14 @@ public partial class PlayerModel : Node3D
             _worldGodot = new Transform3D[n];
         Transform3D[] worldGodot = _worldGodot;
 
-        // Direct algebraic Quake->Godot similarity transform M * W * M^-1 where M(x,y,z) = (x,z,-y):
-        // bit-exact with IqmBuilder.ConjugateQuakeWorldToGodot(ToTransform(abs)) with 0 matrix muls!
+        // Single O(N) topological forward pass for all bone model-space transforms (avoids O(N*depth)
+        // repeated ancestor chain walks inside GetBoneAbs), then direct algebraic Quake->Godot similarity
+        // transform M * W * M^-1 where M(x,y,z) = (x,z,-y) with 0 matrix multiplies!
+        Span<BoneMatrix> absBones = n <= 256 ? stackalloc BoneMatrix[n] : new BoneMatrix[n];
+        _player.ComputeAllBoneAbs(absBones);
         for (int i = 0; i < n; i++)
         {
-            BoneMatrix abs = _player.GetBoneAbs(i + 1); // PlayerSkeleton bones are 1-based; Skeleton3D 0-based
+            ref readonly BoneMatrix abs = ref absBones[i];
             worldGodot[i] = new Transform3D(
                 new Basis(
                     new Vector3(abs.Fwd.X, abs.Fwd.Z, -abs.Fwd.Y),

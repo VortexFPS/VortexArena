@@ -46,7 +46,12 @@ public sealed partial class FakeShadowRenderer : Node3D
     /// <summary>Lift off the surface, to stay out of z-fighting with the floor.</summary>
     private const float SurfaceOffset = 1.5f;
 
-    private readonly List<MeshInstance3D> _pool = new();
+    private MultiMeshInstance3D? _mmNode;
+    private MultiMesh? _mm;
+    private Rid _mmRid;
+    private readonly float[] _mmBuffer = new float[MaxShadows * 16]; // 12 transform + 4 color per instance
+    private ulong _mmLastHash;
+    private int _mmLastCount = -1;
     private QuadMesh? _quad;
 
     // A struct: one was allocated per caster per frame while this was a class (the 330 KB/s the allocator
@@ -129,6 +134,7 @@ public sealed partial class FakeShadowRenderer : Node3D
         float sizeScale = _cvSize;
 
         int used = 0;
+        ulong hash = 14695981039346656037UL;
         long now = System.Diagnostics.Stopwatch.GetTimestamp();
         foreach (Caster c in _casters)
         {
@@ -151,12 +157,10 @@ public sealed partial class FakeShadowRenderer : Node3D
                 continue;
 
             PlaceOnSurface(used++, drop.End, drop.Normal,
-                c.Radius * RadiusScale * sizeScale * (1f + (1f - fade) * 0.6f), alpha);
+                c.Radius * RadiusScale * sizeScale * (1f + (1f - fade) * 0.6f), alpha, ref hash);
         }
 
-        _anyVisible = used > 0;
-        for (int i = used; i < _pool.Count; i++)
-            SetSlotVisible(i, false);
+        FlushMultiMesh(used, hash);
     }
 
     // =================================================================================================
@@ -192,23 +196,6 @@ public sealed partial class FakeShadowRenderer : Node3D
         if (_drops.Count > 1024) _drops.Clear();   // entity numbers come and go; never grow without bound
         _drops[index] = d;
         return d;
-    }
-
-    private struct Slot
-    {
-        public Transform3D Transform;
-        public float Alpha;
-        public bool Visible, Placed;
-    }
-
-    private Slot[] _slots = new Slot[MaxShadows];
-
-    private void SetSlotVisible(int index, bool visible)
-    {
-        if (_slots[index].Visible == visible)
-            return;
-        _slots[index].Visible = visible;
-        _pool[index].Visible = visible;
     }
 
     // =================================================================================================
@@ -279,36 +266,41 @@ public sealed partial class FakeShadowRenderer : Node3D
     public VortexArena.Formats.Bsp.LightGridData? Grid { get; set; }
 
     // =================================================================================================
-    //  Quad pool
+    //  Single-draw-call MultiMesh batch (up to 24 blobs -> 1 draw call, hash-gated GPU upload)
     // =================================================================================================
 
-    private MeshInstance3D Acquire(int index)
+    private void EnsureMultiMesh()
     {
-        while (_pool.Count <= index)
+        if (_mmNode is not null && GodotObject.IsInstanceValid(_mmNode))
+            return;
+        _mm = new MultiMesh
         {
-            var mi = new MeshInstance3D
-            {
-                Name = $"fakeshadow{_pool.Count}",
-                Mesh = SharedQuad(),
-                // Its own material instance so per-blob alpha can ride an instance uniform without unsharing
-                // the mesh: opacity rides an instance uniform instead (see AlphaUniform).
-                MaterialOverride = SharedMaterial(),
-                CastShadow = GeometryInstance3D.ShadowCastingSetting.Off,
-                Visible = false,
-            };
-            AddChild(mi);
-            _pool.Add(mi);
-            if (_pool.Count > _slots.Length)
-                Array.Resize(ref _slots, _pool.Count * 2);
-            _slots[_pool.Count - 1] = default;   // a new quad: hidden, nothing placed yet
-        }
-        return _pool[index];
+            TransformFormat = MultiMesh.TransformFormatEnum.Transform3D,
+            UseColors = true,
+            Mesh = SharedQuad(),
+            InstanceCount = MaxShadows,
+            VisibleInstanceCount = 0,
+        };
+        _mmRid = _mm.GetRid();
+        _mmNode = new MultiMeshInstance3D
+        {
+            Name = "fakeshadow_batch",
+            Multimesh = _mm,
+            MaterialOverride = SharedMaterial(),
+            CastShadow = GeometryInstance3D.ShadowCastingSetting.Off,
+            CustomAabb = new Aabb(new Vector3(-32768f, -32768f, -32768f), new Vector3(65536f, 65536f, 65536f)),
+            Visible = false,
+        };
+        AddChild(_mmNode);
+        _mmLastCount = 0;
+        _mmLastHash = 0;
     }
 
-    /// <summary>Lay pool quad <paramref name="index"/> flat on the hit surface, sized and faded.</summary>
-    private void PlaceOnSurface(int index, NVec3 hit, NVec3 normal, float radius, float alpha)
+    private static ulong MixF(ulong h, float f) => (h ^ (ulong)(uint)BitConverter.SingleToInt32Bits(f)) * 1099511628211UL;
+
+    /// <summary>Pack blob <paramref name="index"/> flat on the hit surface into the MultiMesh buffer.</summary>
+    private void PlaceOnSurface(int index, NVec3 hit, NVec3 normal, float radius, float alpha, ref ulong hash)
     {
-        MeshInstance3D quad = Acquire(index);
         Vector3 n = Coords.ToGodot(normal).Normalized();
         if (n.LengthSquared() < 0.5f)
             n = Vector3.Up;
@@ -318,37 +310,77 @@ public sealed partial class FakeShadowRenderer : Node3D
         Vector3 up = MathF.Abs(n.Dot(Vector3.Up)) > 0.99f ? Vector3.Forward : Vector3.Up;
         Vector3 x = up.Cross(n).Normalized();
         Vector3 y = n.Cross(x).Normalized();
-        var transform = new Transform3D(new Basis(x, y, n).Scaled(new Vector3(radius, radius, 1f)), pos);
+        Basis b = new Basis(x * radius, y * radius, n);
 
-        ref Slot slot = ref _slots[index];
-        if (!slot.Placed || slot.Transform != transform)
+        int o = index * 16;
+        _mmBuffer[o + 0] = b.Row0.X; _mmBuffer[o + 1] = b.Row0.Y; _mmBuffer[o + 2] = b.Row0.Z; _mmBuffer[o + 3] = pos.X;
+        _mmBuffer[o + 4] = b.Row1.X; _mmBuffer[o + 5] = b.Row1.Y; _mmBuffer[o + 6] = b.Row1.Z; _mmBuffer[o + 7] = pos.Y;
+        _mmBuffer[o + 8] = b.Row2.X; _mmBuffer[o + 9] = b.Row2.Y; _mmBuffer[o + 10] = b.Row2.Z; _mmBuffer[o + 11] = pos.Z;
+        _mmBuffer[o + 12] = 0f; _mmBuffer[o + 13] = 0f; _mmBuffer[o + 14] = 0f; _mmBuffer[o + 15] = alpha;
+
+        hash = MixF(hash, pos.X);
+        hash = MixF(hash, pos.Y);
+        hash = MixF(hash, pos.Z);
+        hash = MixF(hash, radius);
+        hash = MixF(hash, alpha);
+    }
+
+    private void FlushMultiMesh(int used, ulong hash)
+    {
+        if (used <= 0)
         {
-            slot.Transform = transform;
-            quad.GlobalTransform = transform;
+            if (_anyVisible) HideAll();
+            return;
         }
-        if (!slot.Placed || slot.Alpha != alpha)
+        EnsureMultiMesh();
+        _anyVisible = true;
+        if (!_mmNode!.Visible)
+            _mmNode.Visible = true;
+        if (used != _mmLastCount || hash != _mmLastHash)
         {
-            slot.Alpha = alpha;
-            quad.SetInstanceShaderParameter(AlphaUniform, alpha);
+            RenderingServer.MultimeshSetBuffer(_mmRid, _mmBuffer);
+            if (used != _mmLastCount)
+                RenderingServer.MultimeshSetVisibleInstances(_mmRid, used);
+            _mmLastCount = used;
+            _mmLastHash = hash;
         }
-        slot.Placed = true;
-        SetSlotVisible(index, true);
     }
 
     private QuadMesh SharedQuad() => _quad ??= new QuadMesh { Size = new Vector2(2f, 2f) };
 
-    /// <summary>Instance uniform: this blob opacity. An instance uniform rather than a per-quad material so
-    /// every pool member shares ONE material - duplicating a material per member cost a 14 ms first-frame
-    /// hitch (24 Resource.Duplicate calls plus 24 fresh material bindings) and bought nothing.</summary>
-    private static readonly StringName AlphaUniform = "blob_alpha";
-
     private static Shader? _shader;
+    private static ImageTexture? _blobTex;
     private ShaderMaterial? _sharedMat;
+
+    /// <summary>Build a 1-instance MultiMeshInstance3D carrying the exact fake-shadow shader + UseColors layout
+    /// so <see cref="GpuWarmPass"/> compiles its Vulkan PSO during load.</summary>
+    public static MultiMeshInstance3D BuildWarmupInstance()
+    {
+        _shader ??= new Shader { Code = BlobShaderCode };
+        var mat = new ShaderMaterial { Shader = _shader };
+        mat.SetShaderParameter("blob_tex", BlobTexture());
+        var mm = new MultiMesh
+        {
+            TransformFormat = MultiMesh.TransformFormatEnum.Transform3D,
+            UseColors = true,
+            Mesh = new QuadMesh { Size = new Vector2(2f, 2f) },
+            InstanceCount = 1,
+            VisibleInstanceCount = 1,
+        };
+        mm.SetInstanceTransform(0, Transform3D.Identity);
+        mm.SetInstanceColor(0, new Color(0f, 0f, 0f, 0.5f));
+        return new MultiMeshInstance3D
+        {
+            Name = "WarmFakeShadowMM",
+            Multimesh = mm,
+            MaterialOverride = mat,
+            CastShadow = GeometryInstance3D.ShadowCastingSetting.Off,
+        };
+    }
 
     /// <summary>
     /// The blob material: a radial alpha falloff, alpha-blended, unshaded, depth-TEST on but depth-WRITE off
-    /// so overlapping blobs do not punch holes in each other. A shader rather than a StandardMaterial3D
-    /// purely so opacity can be an instance uniform.
+    /// so overlapping blobs do not punch holes in each other. Reads per-instance opacity from MultiMesh COLOR.a.
     /// </summary>
     private ShaderMaterial SharedMaterial()
     {
@@ -364,10 +396,9 @@ public sealed partial class FakeShadowRenderer : Node3D
 shader_type spatial;
 render_mode unshaded, cull_disabled, depth_draw_never, blend_mix;
 uniform sampler2D blob_tex : hint_default_white, filter_linear;
-instance uniform float blob_alpha = 0.5;
 void fragment() {
     ALBEDO = vec3(0.0);
-    ALPHA = texture(blob_tex, UV).a * blob_alpha;
+    ALPHA = texture(blob_tex, UV).a * COLOR.a;
 }
 ";
 
@@ -377,6 +408,8 @@ void fragment() {
     /// </summary>
     private static ImageTexture BlobTexture()
     {
+        if (_blobTex is not null)
+            return _blobTex;
         const int n = 64;
         var img = Image.CreateEmpty(n, n, false, Image.Format.Rgba8);
         for (int y = 0; y < n; y++)
@@ -389,14 +422,22 @@ void fragment() {
                 a = a * a * (3f - 2f * a);   // smoothstep
                 img.SetPixel(x, y, new Color(1f, 1f, 1f, a));
             }
-        return ImageTexture.CreateFromImage(img);
+        return _blobTex = ImageTexture.CreateFromImage(img);
     }
 
     private void HideAll()
     {
-        for (int i = 0; i < _pool.Count; i++)
-            if (GodotObject.IsInstanceValid(_pool[i]))
-                SetSlotVisible(i, false);
+        _anyVisible = false;
+        if (_mmNode is not null && GodotObject.IsInstanceValid(_mmNode))
+        {
+            if (_mmLastCount != 0)
+            {
+                RenderingServer.MultimeshSetVisibleInstances(_mmRid, 0);
+                _mmLastCount = 0;
+            }
+            if (_mmNode.Visible)
+                _mmNode.Visible = false;
+        }
     }
 
     private static float Cvar(string name, float fallback)

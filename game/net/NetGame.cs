@@ -4077,14 +4077,26 @@ public sealed partial class NetGame : Node3D
             return;
 
         int sounds = 0, i = 0;
+        VortexArena.Game.Audio.DpSampleBank? dpBank = VortexArena.Game.Audio.DpNative.Active
+            ? VortexArena.Game.Audio.DpNative.Bank((Func<string, AudioStream?>)_assets.LoadSound)
+            : null;
         foreach (VortexArena.Common.Gameplay.GameSound s in VortexArena.Common.Gameplay.Sounds.All)
         {
-            // Combat sounds live under sound/weapons/ (rocket_fire, rocket_impact, …) — the report's per-weapon
-            // fire/impact lists. LoadSound fills _soundCache (and caches misses, so no re-probe on real play).
-            if (string.IsNullOrEmpty(s.Sample)
-                || !s.Sample.StartsWith("weapons/", System.StringComparison.OrdinalIgnoreCase))
+            // Combat sounds live under sound/weapons/ (rocket_fire, rocket_impact, …) — plus common combat
+            // feedback/misc/footstep cues that fire immediately in a firefight. When snd_darkplaces 1 is active,
+            // warm DpSampleBank directly (async OGG decode onto EngineDecodes) instead of the unused Godot
+            // AudioStream cache, eliminating mid-match VFS reads and 1.5 MB/s main-thread cn.sounds allocations.
+            if (string.IsNullOrEmpty(s.Sample))
                 continue;
-            _assets.LoadSound(s.Sample);
+            bool isCombat = s.Sample.StartsWith("weapons/", System.StringComparison.OrdinalIgnoreCase)
+                || s.Sample.StartsWith("misc/", System.StringComparison.OrdinalIgnoreCase)
+                || s.Sample.StartsWith("player/", System.StringComparison.OrdinalIgnoreCase);
+            if (!isCombat)
+                continue;
+            if (dpBank is not null)
+                dpBank.Get(s.Sample, forPlay: false);
+            else if (s.Sample.StartsWith("weapons/", System.StringComparison.OrdinalIgnoreCase))
+                _assets.LoadSound(s.Sample);
             sounds++;
             if (++i % 16 == 0)
             {
@@ -4183,6 +4195,10 @@ public sealed partial class NetGame : Node3D
 
         var modelQueue = new System.Collections.Generic.Queue<string>(IdleWarmPlayerModels);
 
+        VortexArena.Game.Audio.DpSampleBank? dpIdleBank = VortexArena.Game.Audio.DpNative.Active
+            ? VortexArena.Game.Audio.DpNative.Bank((Func<string, AudioStream?>)loader.LoadSound)
+            : null;
+
         void PumpNextSound()
         {
             if (!IsInsideTree() || _streamer is null)
@@ -4194,7 +4210,12 @@ public sealed partial class NetGame : Node3D
             }
             string sample = soundQueue.Dequeue();
             _streamer.Request<string>(
-                () => { loader.WarmSoundOffThread(sample); return sample; },
+                () =>
+                {
+                    if (dpIdleBank is not null) dpIdleBank.Get(sample, forPlay: false);
+                    else loader.WarmSoundOffThread(sample);
+                    return sample;
+                },
                 _ => PumpNextSound(),
                 VortexArena.Game.Client.BackgroundAssetStreamer.Priority.Low);
         }

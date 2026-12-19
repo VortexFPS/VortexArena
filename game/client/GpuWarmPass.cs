@@ -51,15 +51,71 @@ public partial class GpuWarmPass : Node
             // (engine-perf 2026-06-16) Caller-supplied warm instances — e.g. the map-item / pickup MD3 models the
             // host builds from the AssetLoader + item registry (NetGame.BuildItemWarmupInstances). Warmed alongside
             // the effect/projectile families so an item first-seen mid-match doesn't compile its pipeline that frame.
-            if (extra is not null) pass._instances.AddRange(extra);
+            // Also warm a 1-instance MultiMesh for each unique item mesh so ClientWorld.Batch's instanced item
+            // draws (with their exact normal/gloss/emission/PlayerSkinShader materials & vertex layouts) never
+            // compile a SURFACE pipeline on snapshot 1.
+            if (extra is not null)
+            {
+                pass._instances.AddRange(extra);
+                AddExtraMultiMeshWarmups(extra, pass._instances);
+            }
 
             // Warm the two shared Tier 1 packed-dlight unshaded shaders during load so the first dynamic light
             // of a match never triggers a synchronous shader compile stall mid-fight.
             if (DisplayFramebuffer.Active)
                 pass._instances.AddRange(BuildDlightTier1WarmupInstances());
+            pass._instances.Add(FakeShadowRenderer.BuildWarmupInstance());
         }
         parent.AddChild(pass);
         return pass;
+    }
+
+    private static void AddExtraMultiMeshWarmups(IReadOnlyList<Node3D> extra, List<Node3D> dst)
+    {
+        var seen = new HashSet<(Mesh Mesh, Material? Override)>();
+        int idx = 0;
+        void Walk(Node n)
+        {
+            if (n is MeshInstance3D mi && mi.Mesh is { } mesh)
+            {
+                Material? ov = mi.MaterialOverride;
+                if (ov is null && mesh.GetSurfaceCount() == 1)
+                    ov = mi.GetSurfaceOverrideMaterial(0);
+                if (seen.Add((mesh, ov)))
+                {
+                    var mm = new MultiMesh
+                    {
+                        TransformFormat = MultiMesh.TransformFormatEnum.Transform3D,
+                        Mesh = mesh,
+                        InstanceCount = 1,
+                        VisibleInstanceCount = 1,
+                    };
+                    mm.SetInstanceTransform(0, Transform3D.Identity);
+                    dst.Add(new MultiMeshInstance3D
+                    {
+                        Name = $"WarmItemMM_{idx++}",
+                        Multimesh = mm,
+                        MaterialOverride = ov,
+                        CastShadow = mi.CastShadow,
+                    });
+                    if (mi.CastShadow != GeometryInstance3D.ShadowCastingSetting.Off)
+                    {
+                        dst.Add(new MultiMeshInstance3D
+                        {
+                            Name = $"WarmItemMMNoShad_{idx++}",
+                            Multimesh = mm,
+                            MaterialOverride = ov,
+                            CastShadow = GeometryInstance3D.ShadowCastingSetting.Off,
+                        });
+                    }
+                }
+            }
+            int cc = n.GetChildCount();
+            for (int i = 0; i < cc; i++)
+                Walk(n.GetChild(i));
+        }
+        for (int i = 0; i < extra.Count; i++)
+            Walk(extra[i]);
     }
 
     private static List<Node3D> BuildDlightTier1WarmupInstances()

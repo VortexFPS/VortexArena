@@ -161,7 +161,7 @@ public sealed partial class ClientEntityView : Node
             _dynamicIds.Clear();
 
             using (FrameProfiler.Scope("cev.drive"))
-            foreach (int id in _net.RemoteIds)
+            foreach (int id in _net.RemoteIdKeys)
             {
                 if (id == _net.LocalNetId)
                     continue;

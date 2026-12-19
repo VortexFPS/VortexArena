@@ -180,11 +180,22 @@ public partial class Hud : CanvasLayer
 
     public override void _Ready()
     {
-        // Build the dirty-driven transparent SubViewport cache for pure blend_mix HUD panels (r_hud_cache 1).
-        // On the ~90%+ of frames where no cached panel changes, the SubViewport stays Disabled (0 panel culls,
-        // 0 glyph/9-slice draws) and _hudCacheBlit composites only the tight occupied panel rects with PremultAlpha.
+        // Build the dirty-driven transparent SubViewport cache for pure blend_mix HUD panels ONLY when enabled
+        // (r_hud_cache 1) or auto-enabled on software rasterizers. On hardware GPUs live combat updates health/
+        // armor/weapons frequently enough that a second full-res SubViewport pass + PremultAlpha blit regresses
+        // both average FPS (-27% at 320p, -2.3x at 1440p) and 1% lows; direct CanvasLayer drawing is much faster.
         string hcRaw = global::VortexArena.Game.Menu.MenuState.Cvars.GetString("r_hud_cache");
-        _hudCacheActive = string.IsNullOrWhiteSpace(hcRaw) || global::VortexArena.Game.Menu.MenuState.Cvars.GetFloat("r_hud_cache") != 0f;
+        if (!string.IsNullOrWhiteSpace(hcRaw))
+        {
+            _hudCacheActive = global::VortexArena.Game.Menu.MenuState.Cvars.GetFloat("r_hud_cache") != 0f;
+        }
+        else
+        {
+            string adapter = RenderingServer.GetVideoAdapterName() ?? string.Empty;
+            _hudCacheActive = adapter.Contains("llvmpipe", StringComparison.OrdinalIgnoreCase)
+                           || adapter.Contains("swiftshader", StringComparison.OrdinalIgnoreCase)
+                           || adapter.Contains("softpipe", StringComparison.OrdinalIgnoreCase);
+        }
         if (_hudCacheActive)
         {
             Vector2 initSize = GetViewport().GetVisibleRect().Size;

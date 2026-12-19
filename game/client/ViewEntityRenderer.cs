@@ -42,6 +42,7 @@ public sealed class ViewEntityRenderer
         public bool PlayerHeld;            // true = a player's held weapon (hide until owner rendered)
         public int BuildKey = int.MinValue;// weaponId (player) or modelIndex (standalone) — rebuild on change
         public Node3D? AttachedTo;         // the owner tag we're parented to (null = unattached)
+        public ulong AttachedCheckFrame;   // throttled parent-validity recheck to avoid GetParent() every frame
         public int TintKey = int.MinValue; // last owner colormap applied (#43) — re-tint only on change/rebuild
     }
 
@@ -143,8 +144,16 @@ public sealed class ViewEntityRenderer
     {
         if (!GodotObject.IsInstanceValid(h.Node))
             return;
-        if (h.AttachedTo is not null && GodotObject.IsInstanceValid(h.AttachedTo) && h.Node.GetParent() == h.AttachedTo)
-            return; // already attached to a still-valid hand tag
+        if (h.AttachedTo is not null && GodotObject.IsInstanceValid(h.AttachedTo))
+        {
+            ulong frame = Godot.Engine.GetProcessFrames();
+            if ((frame - h.AttachedCheckFrame) < 30 || h.Node.GetParent() == h.AttachedTo)
+            {
+                if ((frame - h.AttachedCheckFrame) >= 30)
+                    h.AttachedCheckFrame = frame;
+                return;
+            }
+        }
 
         Node3D? marker = h.AttachOwner >= 0 ? _render.GetAttachmentMarker(h.AttachOwner, WeaponTag) : null;
         if (marker is null || marker == _render.RenderRoot)
@@ -163,6 +172,7 @@ public sealed class ViewEntityRenderer
         h.Node.Transform = Transform3D.Identity;
         h.Node.Visible = true;
         h.AttachedTo = marker;
+        h.AttachedCheckFrame = Godot.Engine.GetProcessFrames();
     }
 
     private void RebuildFromWeapon(Held h, int weaponId)

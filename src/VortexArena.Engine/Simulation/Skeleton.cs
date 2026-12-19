@@ -139,6 +139,58 @@ public sealed class SkeletonManager
         return (s is not null && b >= 0 && b < s.Relative.Length) ? s.Relative[b] : BoneMatrix.Identity;
     }
 
+    /// <summary>Compute all bones' model-space transforms in a single topological forward pass (parent &lt; child),
+    /// avoiding O(N*depth) repeated ancestor chain walks when reading an entire posed skeleton.</summary>
+    public void ComputeAllBoneAbs(int skel, System.Span<BoneMatrix> dst)
+    {
+        Skeleton? s = Get(skel);
+        if (s is null) return;
+        BoneMatrix[] rel = s.Relative;
+        int n = System.Math.Min(rel.Length, dst.Length);
+        if (s.Model is IqmSkeletalModel iqm)
+        {
+            int[] parents = iqm.Parents;
+            for (int b = 0; b < n; b++)
+            {
+                int p = parents[b];
+                dst[b] = (uint)p < (uint)b ? BoneMatrix.Concat(dst[p], rel[b]) : rel[b];
+            }
+            return;
+        }
+        ISkeletalModel model = s.Model;
+        for (int b = 0; b < n; b++)
+        {
+            int p = model.BoneParent(b);
+            dst[b] = (p >= 0 && p < b) ? BoneMatrix.Concat(dst[p], rel[b]) : rel[b];
+        }
+    }
+
+    /// <summary>Blend a single bone using <paramref name="anim"/> (used for ancestor-only fixbone queries).</summary>
+    internal BoneMatrix BlendSingleBone(in SkeletonAnim anim, ISkeletalModel model, int boneIndex)
+    {
+        float w0 = 1f - anim.Lerp - anim.Lerp3 - anim.Lerp4;
+        float w1 = anim.Lerp, w2 = anim.Lerp3, w3 = anim.Lerp4;
+        BoneMatrix acc = BoneMatrix.Zero;
+        float total = 0f;
+        if (model is IqmSkeletalModel iqm)
+        {
+            if (w0 > 0f) { acc = acc.Accumulate(iqm.GetFrameMatrices(anim.Frame)[boneIndex], w0); total += w0; }
+            if (w1 > 0f) { acc = acc.Accumulate(iqm.GetFrameMatrices(anim.Frame2)[boneIndex], w1); total += w1; }
+            if (w2 > 0f) { acc = acc.Accumulate(iqm.GetFrameMatrices(anim.Frame3)[boneIndex], w2); total += w2; }
+            if (w3 > 0f) { acc = acc.Accumulate(iqm.GetFrameMatrices(anim.Frame4)[boneIndex], w3); total += w3; }
+            if (total <= 0f)
+                acc = iqm.GetFrameMatrices(anim.Frame)[boneIndex];
+            return acc.Normalize3();
+        }
+        if (w0 > 0f) { acc = acc.Accumulate(model.FrameRelative(anim.Frame, boneIndex), w0); total += w0; }
+        if (w1 > 0f) { acc = acc.Accumulate(model.FrameRelative(anim.Frame2, boneIndex), w1); total += w1; }
+        if (w2 > 0f) { acc = acc.Accumulate(model.FrameRelative(anim.Frame3, boneIndex), w2); total += w2; }
+        if (w3 > 0f) { acc = acc.Accumulate(model.FrameRelative(anim.Frame4, boneIndex), w3); total += w3; }
+        if (total <= 0f)
+            acc = model.FrameRelative(anim.Frame, boneIndex);
+        return acc.Normalize3();
+    }
+
     /// <summary>skel_get_boneabs(skel, bonenum): the bone's transform in model space (parent chain composed).</summary>
     public BoneMatrix GetBoneAbs(int skel, int bonenum)
     {
@@ -208,6 +260,81 @@ public sealed class SkeletonManager
 
         float w0 = 1f - anim.Lerp - anim.Lerp3 - anim.Lerp4;
         float w1 = anim.Lerp, w2 = anim.Lerp3, w3 = anim.Lerp4;
+        bool replace = retainfrac == 0f;
+        BoneMatrix[] rel = s.Relative;
+
+        if (model is IqmSkeletalModel iqm)
+        {
+            BoneMatrix[]? f0 = w0 > 0f ? iqm.GetFrameMatrices(anim.Frame) : null;
+            BoneMatrix[]? f1 = w1 > 0f ? iqm.GetFrameMatrices(anim.Frame2) : null;
+            BoneMatrix[]? f2 = w2 > 0f ? iqm.GetFrameMatrices(anim.Frame3) : null;
+            BoneMatrix[]? f3 = w3 > 0f ? iqm.GetFrameMatrices(anim.Frame4) : null;
+
+            // Fast path for single-frame poses (e.g. static torso aim pose where only w2 == 1f or w0 == 1f).
+            BoneMatrix[]? single = null;
+            if (f0 is not null && f1 is null && f2 is null && f3 is null) single = f0;
+            else if (f1 is not null && f0 is null && f2 is null && f3 is null) single = f1;
+            else if (f2 is not null && f0 is null && f1 is null && f3 is null) single = f2;
+            else if (f3 is not null && f0 is null && f1 is null && f2 is null) single = f3;
+            else if (f0 is null && f1 is null && f2 is null && f3 is null) single = iqm.GetFrameMatrices(anim.Frame);
+
+            if (single is not null)
+            {
+                if (replace)
+                {
+                    for (int b = first; b <= last; b++)
+                        rel[b] = single[b].Normalize3();
+                }
+                else
+                {
+                    for (int b = first; b <= last; b++)
+                        rel[b] = BoneMatrix.Interpolate(single[b].Normalize3(), rel[b], retainfrac);
+                }
+                return skel;
+            }
+
+            // Fast path for two-frame linear blend (legs locomotion f0+f1 or upper action f2+f3).
+            if (f0 is not null && f1 is not null && f2 is null && f3 is null)
+            {
+                for (int b = first; b <= last; b++)
+                {
+                    BoneMatrix m0 = f0[b], m1 = f1[b];
+                    var acc = new BoneMatrix(
+                        m0.Fwd * w0 + m1.Fwd * w1,
+                        m0.Left * w0 + m1.Left * w1,
+                        m0.Up * w0 + m1.Up * w1,
+                        m0.Origin * w0 + m1.Origin * w1).Normalize3();
+                    rel[b] = replace ? acc : BoneMatrix.Interpolate(acc, rel[b], retainfrac);
+                }
+                return skel;
+            }
+            if (f2 is not null && f3 is not null && f0 is null && f1 is null)
+            {
+                for (int b = first; b <= last; b++)
+                {
+                    BoneMatrix m2 = f2[b], m3 = f3[b];
+                    var acc = new BoneMatrix(
+                        m2.Fwd * w2 + m3.Fwd * w3,
+                        m2.Left * w2 + m3.Left * w3,
+                        m2.Up * w2 + m3.Up * w3,
+                        m2.Origin * w2 + m3.Origin * w3).Normalize3();
+                    rel[b] = replace ? acc : BoneMatrix.Interpolate(acc, rel[b], retainfrac);
+                }
+                return skel;
+            }
+
+            for (int b = first; b <= last; b++)
+            {
+                BoneMatrix acc = BoneMatrix.Zero;
+                if (f0 is not null) acc = acc.Accumulate(f0[b], w0);
+                if (f1 is not null) acc = acc.Accumulate(f1[b], w1);
+                if (f2 is not null) acc = acc.Accumulate(f2[b], w2);
+                if (f3 is not null) acc = acc.Accumulate(f3[b], w3);
+                acc = acc.Normalize3();
+                rel[b] = replace ? acc : BoneMatrix.Interpolate(acc, rel[b], retainfrac);
+            }
+            return skel;
+        }
 
         for (int b = first; b <= last; b++)
         {
@@ -220,7 +347,7 @@ public sealed class SkeletonManager
             if (total <= 0f)
                 acc = model.FrameRelative(anim.Frame, b); // degenerate weights → just the base frame
             acc = acc.Normalize3();
-            s.Relative[b] = BoneMatrix.Interpolate(acc, s.Relative[b], retainfrac);
+            rel[b] = replace ? acc : BoneMatrix.Interpolate(acc, rel[b], retainfrac);
         }
         return skel;
     }

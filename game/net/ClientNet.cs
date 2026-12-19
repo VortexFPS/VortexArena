@@ -64,7 +64,7 @@ public sealed class ClientNet : IDisposable
     private readonly Dictionary<int, NetEntityState> _brushColliders = new();
     internal IReadOnlyDictionary<int, NetEntityState> BrushColliders => _brushColliders;
 
-    private sealed class RemoteEntity
+    internal sealed class RemoteEntity
     {
         public readonly InterpolationBuffer Interp = new();
         public float LastServerTime;     // serverprevtime for the next Note()
@@ -1818,6 +1818,9 @@ public sealed class ClientNet : IDisposable
 
     /// <summary>The net ids of all known remote entities (the renderer iterates these to place nodes).</summary>
     public IReadOnlyCollection<int> RemoteIds => _remotes.Keys;
+
+    /// <summary>Concrete non-boxing key collection for hot-path snapshot iteration.</summary>
+    internal Dictionary<int, RemoteEntity>.KeyCollection RemoteIdKeys => _remotes.Keys;
 
     /// <summary>Replaces <paramref name="into"/> with the remote entity ids in ascending order - a stable
     /// numbering for a consumer that indexes entities 0..N-1 (the mod sandbox's entity records).</summary>

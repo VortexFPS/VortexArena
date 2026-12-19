@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Text.RegularExpressions;
+using VortexArena.Net;
 using VortexArena.Net.Demo;
 using VortexArena.Net.Relay;
 using VortexArena.Net.Replay;
@@ -21,6 +22,7 @@ public class NetControlIdTests
     private static readonly Dictionary<string, int> KnownConstants = new()
     {
         ["VortexArena.Net.Relay.RelayTimelineWire.Control"] = RelayTimelineWire.Control,
+        ["VortexArena.Net.ModeHud.Control"] = ModeHud.Control,
     };
 
     [Fact]

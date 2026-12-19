@@ -212,9 +212,11 @@ public sealed partial class NetGame : Node3D
                 break;
             }
             case CaptureViewKind.Follow:
+            case CaptureViewKind.FirstPerson:
                 if (!CaptureCameraSeam.TryResolveFollow(view.Argument, roster, out int followId, out error))
                     return false;
                 host.Core.FollowedId = followId;
+                _captureFirstPerson = view.Kind == CaptureViewKind.FirstPerson;
                 _captureDirector = FollowDirector.DirectorName;
                 break;
             case CaptureViewKind.FreeFly:

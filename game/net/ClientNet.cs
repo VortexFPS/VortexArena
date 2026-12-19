@@ -218,6 +218,10 @@ public sealed partial class ClientNet : IDisposable
     /// sends one. Consumers: NetGame.UpdateModIcons (ModIconsPanel) + UpdateScoreboard (eliminated grey-out).</summary>
     public VortexArena.Net.GametypeStatusBlock.Decoded? LatestModeStatus { get; private set; }
 
+    /// <summary>The Race / CTS timer, splits and records, or the Assault role, of the player this client plays, spectates
+    /// or follows in a replay. Null when there is none (another mode, a free observer).</summary>
+    public VortexArena.Net.ModeHud? LatestModeHud { get; private set; }
+
     /// <summary>[T57] The local player's own per-weapon accuracy bytes (QC ENT_CLIENT_ACCURACY, owner-only):
     /// one QC accuracy_byte per Registry&lt;Weapon&gt; id (0 = never fired, 1..101 = pct+1, 255 = &gt;100%).
     /// Empty until the first owner block carrying the array arrives; updated only when the server's
@@ -548,6 +552,7 @@ public sealed partial class ClientNet : IDisposable
         _lastScoreInfoTime = -1f;
         _lastScoreboardTime = -1f;
         _lastModeStatusTime = -1f;
+        LatestModeHud = null;
         OnslaughtCamera = null;
         OnslaughtDestructionChanged?.Invoke(null);
         return true;
@@ -871,6 +876,10 @@ public sealed partial class ClientNet : IDisposable
                     OnslaughtCamera = showCamera ? destruction : null;
                     OnslaughtDestructionChanged?.Invoke(destruction);
                 }
+                break;
+            case NetControl.ModeHud:
+                if (Accepted && VortexArena.Net.ModeHud.Read(ref r) is { } modeHud)
+                    LatestModeHud = modeHud.Kind == VortexArena.Net.ModeHudKind.None ? null : modeHud;
                 break;
             case NetControl.OnslaughtRadar:
                 if (Accepted && ServerGametype == "ons" && r.Remaining == 0)

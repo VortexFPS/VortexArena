@@ -328,8 +328,8 @@ public sealed partial class LegacyGame
         {
             forward = Math.Clamp(BindTable.Forward, -1f, 1f);
             side = Math.Clamp(BindTable.Side, -1f, 1f);
-            up = BindTable.JumpHeld ? 1f : Math.Clamp(BindTable.Up, -1f, 1f);
             fast = Input.IsPhysicalKeyPressed(Key.Shift);
+            up = BindTable.FlyUp(fast);
         }
         return new CameraInput(delta.Y * sensitivity * pitchScale, -delta.X * sensitivity * yawScale, forward, side, up, fast, true);
     }

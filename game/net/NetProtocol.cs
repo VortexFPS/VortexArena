@@ -404,4 +404,10 @@ public enum NetControl : byte
     /// by a relay, only to a client that asked in its handshake (<c>HandshakeWire.ClientFeatures.RelayTimeline</c>);
     /// no protocol bump, for the same reason as <see cref="ReplayChat"/>.</summary>
     RelayTimeline = VortexArena.Net.Relay.RelayTimelineWire.Control,
+
+    /// <summary>Server → client (reliable, on change): the Race / CTS timer, splits, records and medal, or the Assault
+    /// role, of the player this client plays or spectates (QC's TE_CSQC_RACE, sent to the racer and their spectators).
+    /// Body: <see cref="VortexArena.Net.ModeHud"/>; its empty kind takes the panels down. Unknown to old clients (dispatch
+    /// falls through harmlessly), so no protocol bump, for the same reason as <see cref="ReplayChat"/>.</summary>
+    ModeHud = VortexArena.Net.ModeHud.Control,
 }

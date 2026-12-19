@@ -1422,8 +1422,34 @@ public partial class ScoreboardPanel : HudPanel
             }
     }
 
+    // Where each player row was last drawn (panel space), for clicking one.
+    private readonly List<(Rect2 Rect, int NetId)> _rowRects = new();
+
+    /// <summary>The player whose row is at <paramref name="local"/> (panel space), or 0.</summary>
+    public int PlayerAt(Vector2 local)
+    {
+        if (!Visible) return 0;
+        foreach ((Rect2 rect, int netId) in _rowRects)
+            if (rect.HasPoint(local)) return netId;
+        return 0;
+    }
+
+    /// <summary>The row under a free cursor (0 = none), highlighted as clickable.</summary>
+    public int HoverNetId
+    {
+        get => _hoverNetId;
+        set
+        {
+            if (_hoverNetId == value) return;
+            _hoverNetId = value;
+            QueueRedraw();
+        }
+    }
+    private int _hoverNetId;
+
     protected override void DrawPanel()
     {
+        _rowRects.Clear();
         if (_active) _everActive = true;
         float fade = PanelFade();
         if (fade <= 0f) return; // QC: scoreboard_fade_alpha <= 0 → draw nothing
@@ -1888,6 +1914,10 @@ public partial class ScoreboardPanel : HudPanel
     private void DrawRow(Layout layout, in ScoreRow r, int rank, ref float y, float fade, int rowParity, int team)
     {
         float rowH = _rowH;
+        if (r.NetId > 0)
+            _rowRects.Add((new Rect2(layout.X, y, layout.W, rowH), r.NetId));
+        if (r.NetId > 0 && r.NetId == _hoverNetId)
+            DrawRect(new Rect2(layout.X, y, layout.W, rowH), new Color(1f, 1f, 1f, 0.25f * fade));
 
         // QC scoreboard.qc:1396-1405: while the navigation UI owns the scoreboard panel, the ONLY row highlight
         // is the keyboard selection (at 0.44) — the self/alternating fills are suppressed so the cursor is

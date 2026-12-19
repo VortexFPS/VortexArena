@@ -16,14 +16,14 @@ namespace VortexArena.Game.Client;
 /// <see cref="CameraDirectorHost"/> (planning/specs/demo-replay-and-spectator.md §8 "Camera core"):</para>
 /// <list type="bullet">
 ///   <item><b>FreeFly</b> (<see cref="FreeFlyDirector"/>) — WASD (the user's movement binds via
-///         <see cref="BindTable"/>) + mouse look; Shift speeds up, the +jump/+crouch binds fly up/down.</item>
-///   <item><b>Follow</b> (<see cref="FollowDirector"/>) — <c>F</c> cycles through the recorded players; the camera
+///         <see cref="BindTable"/>) + mouse look; Shift speeds up, E/Q (or +crouch) fly up/down.</item>
+///   <item><b>Follow</b> (<see cref="FollowDirector"/>) — left / right click picks the next / previous recorded player; the camera
 ///         orbits the target at a fixed chase distance, traced so it stops at walls, and mouse look picks the
-///         angle; pressing <c>F</c> past the last target returns to FreeFly. A target that vanishes (a seek to before
+///         angle; <c>F</c> (the replay key layer) goes to FreeFly and back. A target that vanishes (a seek to before
 ///         its spawn) is held and re-acquired when it returns.</item>
 /// </list>
 /// This node is now just the replay's INPUT source and render target: it turns mouse motion, the movement binds and
-/// the F key into <see cref="CameraInput"/> / follow-target picks for the host, which writes the pose back onto it.
+/// clicks into <see cref="CameraInput"/> / follow-target picks for the host, which writes the pose back onto it.
 /// It has no per-frame work of its own (the host's is profiled as <c>camhost</c>).
 /// </summary>
 public sealed partial class SpectatorCamera : Camera3D
@@ -63,22 +63,30 @@ public sealed partial class SpectatorCamera : Camera3D
             _lookPitch += motion.Relative.Y * sens * pitchSign;
         }
 
-        // F: cycle the follow target (free → player 1 → player 2 → … → free).
-        if (@event is InputEventKey { Pressed: true, Echo: false, PhysicalKeycode: Key.F }
+        // Left / right click: the next / previous player, as spectating a live match does. Only while the mouse looks
+        // around; with the cursor free (Tab) a click belongs to the scoreboard and the control bar.
+        if (@event is InputEventMouseButton { Pressed: true, ButtonIndex: MouseButton.Left or MouseButton.Right } click
+            && Input.MouseMode == Input.MouseModeEnum.Captured && ClicksSwitchPlayer?.Invoke() != false
             && !VortexArena.Game.Console.ConsoleState.IsOpen)
         {
-            CycleFollowTarget();
+            CycleFollowTarget(click.ButtonIndex == MouseButton.Left ? 1 : -1);
             GetViewport().SetInputAsHandled();
         }
     }
 
-    private void CycleFollowTarget()
+    /// <summary>False = leave mouse clicks alone (the camera-path editor is open). Null = clicks switch player.</summary>
+    public Func<bool>? ClicksSwitchPlayer { get; set; }
+
+    /// <summary>Follow the next (or previous) player, wrapping round; F is the way back to free flight.</summary>
+    private void CycleFollowTarget(int direction)
     {
         if (Host is null)
             return;
         IEntitySampler sampler = Host.Sampler ?? EmptyEntitySampler.Instance;
         InterpolatedEntitySampler.CollectIds(sampler, CameraEntityKind.Player, _entityScratch, _idScratch);
-        Host.SetFollowTarget(CameraDirectorCore.NextFollowId(_idScratch, Host.Core.FollowedId));
+        int next = CameraDirectorCore.CycleFollowId(_idScratch, Host.Core.FollowedId, direction);
+        if (next != 0)
+            Host.SetFollowTarget(next);
     }
 
     /// <summary>
@@ -100,14 +108,18 @@ public sealed partial class SpectatorCamera : Camera3D
 
         // The user's own movement binds (BindTable.Forward/Side are the +forward/+moveleft… held states; Up is
         // +jump/+crouch — spectators fly with them, T44).
-        float up = Math.Clamp(BindTable.Up, -1f, 1f);
-        if (BindTable.JumpHeld)
+        bool fast = Input.IsPhysicalKeyPressed(Key.Shift);
+        float up = BindTable.FlyUp(fast);
+        // Space (the usual +jump) pauses a replay, so E / Q also fly up / down.
+        if (Input.IsPhysicalKeyPressed(Key.E))
             up = 1f;
+        else if (Input.IsPhysicalKeyPressed(Key.Q))
+            up = -1f;
         return new CameraInput(pitch, yaw,
             Math.Clamp(BindTable.Forward, -1f, 1f),
             Math.Clamp(BindTable.Side, -1f, 1f),
             up,
-            Input.IsPhysicalKeyPressed(Key.Shift),
+            fast,
             true);
     }
 }

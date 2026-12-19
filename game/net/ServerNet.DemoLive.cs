@@ -53,11 +53,102 @@ public sealed partial class ServerNet
                 NetIdFor, roundStarted: _world.Rounds is { IsRoundStarted: true }))
             sink.RecordState(DemoStateChannel.GametypeStatus, _demoLiveWriter.WrittenSpan);
 
+        // Onslaught's generator destruction as a free observer gets it (no camera), "none" included.
+        if (_world.GameType is Onslaught ons)
+        {
+            _demoLiveWriter.Reset();
+            OnslaughtDestructionWire.Write(_demoLiveWriter, ons.CpCombat.GeneratorDestruction, showCamera: false);
+            sink.RecordState(DemoStateChannel.OnslaughtDestruction, _demoLiveWriter.WrittenSpan);
+        }
+
+        RecordDemoModeHuds(sink);
+
         _demoViews.Begin(newSink);
         foreach (Player p in _world.Clients.Players)
             if (!p.IsObserver)
                 _demoViews.Player(sink, NetIdFor(p), CapturePlayerView(p), _world.Time);
         _demoViews.End(sink);
+    }
+
+    private readonly ModeHudSource _modeHuds = new();
+    private readonly HashSet<int> _demoModeHudIds = new();
+    private readonly List<int> _demoModeHudGone = new();
+
+    /// <summary>Every racing player's timer / splits / records and every Assault player's role, as they and their
+    /// spectators get it live (<see cref="SendModeHud"/>); a tombstone once a player has none.</summary>
+    private void RecordDemoModeHuds(IDemoSink sink)
+    {
+        _demoModeHudGone.Clear();
+        _demoModeHudGone.AddRange(_demoModeHudIds);
+        if (ModeHudSource.Tracks(_world.GameType))
+            foreach (Player p in _world.Clients.Players)
+            {
+                if (_modeHuds.Capture(_world.GameType, p) is not { } hud)
+                    continue;
+                int id = NetIdFor(p);
+                _demoLiveWriter.Reset();
+                _demoLiveWriter.WriteUShort(id);
+                hud.Write(_demoLiveWriter);
+                sink.RecordState(DemoStateChannel.PlayerModeHud, _demoLiveWriter.WrittenSpan);
+                _demoModeHudIds.Add(id);
+                _demoModeHudGone.Remove(id);
+            }
+        foreach (int id in _demoModeHudGone)
+        {
+            _demoModeHudIds.Remove(id);
+            sink.RecordState(DemoStateChannel.PlayerModeHud, DemoLiveState.Tombstone(id));
+        }
+    }
+
+    /// <summary>Each peer's mode panels (<see cref="ModeHud"/>): its own player's, or the spectated player's, on change. In a
+    /// replay, the recorded panels of the player the viewer follows, at its playhead.</summary>
+    private void SendModeHud()
+    {
+        // Nested under the host frame (net.send), so no TopLevelNodeScopes entry.
+        using var _ = VortexArena.Common.Diagnostics.Prof.Sample("net.modehud");
+        bool tracked = ModeHudSource.Tracks(_world.GameType);
+        foreach (PeerState st in _peers.Values)
+        {
+            if (!st.Accepted || st.Player is not { } player)
+                continue;
+            if (ReplaySource is not null)
+            {
+                if (ReplayLiveSend.ModeHud(st.ReplayLive ??= new ReplayViewerLive(), ReplayStateFor(st),
+                        _replayFollow.Chosen(st.PeerId), _scratchWriter) != ReplayLiveAction.None)
+                    SendPacket(st.PeerId, _scratchWriter.WrittenSpan, reliable: true);
+                continue;
+            }
+            ModeHud? hud = tracked ? _modeHuds.Capture(_world.GameType, player.Spectatee ?? player) : null;
+            if (hud is null && st.ModeHudSent.Length == 0)
+                continue;
+            _scratchWriter.Reset();
+            _scratchWriter.WriteByte((byte)NetControl.ModeHud);
+            (hud ?? new ModeHud()).Write(_scratchWriter);
+            if (_scratchWriter.WrittenSpan.SequenceEqual(st.ModeHudSent))
+                continue;
+            st.ModeHudSent = hud is null ? Array.Empty<byte>() : _scratchWriter.ToArray();
+            SendPacket(st.PeerId, _scratchWriter.WrittenSpan, reliable: true);
+        }
+    }
+
+    /// <summary>In a replay, the recorded generator destruction at each viewer's playhead. A viewer whose follow this host
+    /// owns gets the destruction camera, as a live spectator does; a viewer flying its own replay camera keeps it.</summary>
+    private bool TrySendReplayOnslaughtDestruction()
+    {
+        if (ReplaySource is null)
+            return false;
+        foreach (PeerState st in _peers.Values)
+        {
+            if (!st.Accepted || st.Player is null)
+                continue;
+            IReplayStateSource? rs = ReplayStateFor(st);
+            bool camera = _replayFollow.Chosen(st.PeerId) != 0 && !_replayFollow.IsOwned(st.PeerId);
+            if (ReplayLiveSend.OnslaughtDestruction(st.ReplayLive ??= new ReplayViewerLive(), rs,
+                    (rs as IReplayTimeline)?.DiscontinuityGeneration ?? 0, camera, (byte)NetControl.OnslaughtDestruction,
+                    _scratchWriter) != ReplayLiveAction.None)
+                SendPacket(st.PeerId, _scratchWriter.WrittenSpan, reliable: true);
+        }
+        return true;
     }
 
     /// <summary>The HUD fields <see cref="WriteOwnerState"/> sends a player about themselves, from the same sources.</summary>

@@ -68,7 +68,7 @@ public partial class CinematicEditor : Control, ICampathPanel
     public override void _Ready()
     {
         ProcessMode = ProcessModeEnum.Always; // like the replay bar: editing a paused replay under the Esc menu
-        SetAnchorsPreset(LayoutPreset.FullRect);
+        SetAnchorsAndOffsetsPreset(LayoutPreset.FullRect); // anchors alone keep the 0x0 rect: everything below lands off screen
         MouseFilter = MouseFilterEnum.Ignore;
 
         var panel = new PanelContainer

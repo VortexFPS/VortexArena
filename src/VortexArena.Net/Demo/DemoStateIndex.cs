@@ -69,6 +69,8 @@ public static class DemoStateIndex
             case DemoStateChannel.Waypoints:
             case DemoStateChannel.MapVote:
             case DemoStateChannel.PlayerView:
+            case DemoStateChannel.PlayerModeHud:
+            case DemoStateChannel.OnslaughtDestruction:
                 return DemoLiveState.IsWellFormed(channel, block); // [T78 recorder gaps]
             default:
                 return false;

@@ -5,6 +5,7 @@ using VortexArena.Common.Services;
 using VortexArena.Engine.Console;    // BindTable
 using VortexArena.Game.Client;
 using VortexArena.Game.Console;      // ConsoleState
+using VortexArena.Net;
 using VortexArena.Net.Camera;
 using NVec3 = System.Numerics.Vector3;
 
@@ -45,7 +46,35 @@ public sealed partial class NetGame : Node3D
     /// <see cref="CameraDirectorCore.DetachedFromEye"/>) — no director is assumed to be third person.
     /// </summary>
     private bool CameraDetachedFromEye => CameraDirectorCore.DetachedFromEye(
-        LiveDirectorDrivesCamera, _cameraHost?.PresentingFirstPerson == true, _view.ChaseActive);
+        LiveDirectorDrivesCamera || _spectatorCam is not null, _cameraHost?.PresentingFirstPerson == true, _view.ChaseActive);
+
+    /// <summary>The player whose view we show: the server's spectatee live, the followed recorded player in a local
+    /// replay (whose spectatee field says "observing", see <see cref="SyncReplayFollow"/>), or 0.</summary>
+    private int ViewedPlayerId => _client is { SpectatingNetId: not 0 } c ? c.SpectatingNetId : LocalReplayHudFollowId;
+
+    /// <summary>True while a replay shows a player's own view (first-person follow, or such a script shot).</summary>
+    private bool ReplayAtPlayersEye => _spectatorCam is not null && _cameraHost is { PresentingFirstPerson: true };
+
+    /// <summary>A capture's own choice of view (<c>--capture-view firstperson:</c>), which the viewer's saved
+    /// <c>cl_camera_follow_firstperson</c> must not change.</summary>
+    private bool _captureFirstPerson;
+
+    /// <summary>
+    /// In a replay the picture comes from the SpectatorCamera, while everything that asks where the view is (name tags,
+    /// waypoints, damage numbers, warpzones, the gun that hangs off it) reads the game camera. Keep the game camera at
+    /// the same pose, after the host has placed the view; it used to stay at the map's origin.
+    /// </summary>
+    private void MirrorReplayCamera(CameraDirectorHost host)
+    {
+        if (_spectatorCam is not { } cam || !IsInstanceValid(cam) || !IsInstanceValid(_camera) || !host.DrivingCamera)
+            return;
+        cam.Near = _camera.Near;
+        cam.Far = _camera.Far;
+        _camera.GlobalTransform = cam.GlobalTransform;
+        _camera.Fov = cam.Fov;
+        if (host.Core.Pose is { } pose)
+            _view.SetRenderedView(pose.Origin, pose.Forward);
+    }
 
     /// <summary>
     /// [T77] The body half of <see cref="CameraDetachedFromEye"/> for a director frame (UpdateCamera, which normally
@@ -93,6 +122,13 @@ public sealed partial class NetGame : Node3D
         {
             ReacquireGrace = () => CvarOr(ClientViewCvars, "cl_camera_follow_grace",
                 FollowDirector.DefaultReacquireGraceSeconds),
+            // First person in a replay only: live, cl_camera_director follow is asked for as the chase camera (the
+            // normal camera already is the spectatee's own view).
+            FirstPerson = () => _spectatorCam is not null
+                && (VideoCaptureHook.Active ? _captureFirstPerson : CvarOr(ClientViewCvars, "cl_camera_follow_firstperson", 1f) != 0f),
+            IsDead = id => _client is { } c && c.TryGetViewedState(id, out NetEntityState s) && (s.Flags & NetEntityFlags.Dead) != 0,
+            IsCrouched = id => _client is { } c && c.TryGetViewedState(id, out NetEntityState s) && (s.Flags & NetEntityFlags.Crouched) != 0,
+            FirstPersonFov = ViewerFov,
         });
         // [T79] The action camera: replay, relay viewing and live spectating alike. In a replay (and a capture of
         // one) nobody followed means "the first player"; live, it means the observer's own view.
@@ -105,13 +141,15 @@ public sealed partial class NetGame : Node3D
 
         if (_demoPlayback is not null)
         {
-            // [T65] Replay: WASD + mouse look, F = follow a player. The host holds its last pose when a director
+            // [T65] Replay: WASD + mouse look, click = follow a player, F = free flight. The host holds its last pose when a director
             // has nothing to say (there is no other camera to fall back to), and the camera keeps its own fov.
-            _spectatorCam = new SpectatorCamera { Name = "SpectatorCamera", Host = host };
+            _spectatorCam = new SpectatorCamera { Name = "SpectatorCamera", Host = host, ClicksSwitchPlayer = () => !CampathEditorOpen };
             AddChild(_spectatorCam);
             _spectatorCam.MakeCurrent();
             host.Target = _spectatorCam;
             host.InputSource = _spectatorCam.PollInput;
+            float freeFov = ViewPose.HorizontalFov43(_spectatorCam.Fov);
+            host.DefaultFov = () => freeFov; // back to it after a first-person view
             host.FallbackDirector = () => _spectatorCam?.DefaultDirector; // a stale cvar must not freeze the replay
         }
         else
@@ -121,11 +159,7 @@ public sealed partial class NetGame : Node3D
             host.Target = _camera;
             host.InputSource = LiveCameraInput;
             host.ExternalFollowId = () => _client?.SpectatingNetId ?? 0;
-            host.DefaultFov = () =>
-            {
-                float fov = CvarOr(ClientViewCvars, "fov", _view.BaseFov);
-                return fov >= 1f ? fov : _view.BaseFov;
-            };
+            host.DefaultFov = ViewerFov;
             host.ReleaseWhenIdle = true;
             host.DrivingChanged += driving =>
             {
@@ -167,6 +201,13 @@ public sealed partial class NetGame : Node3D
         return chosen;
     }
 
+    /// <summary>The viewer's own <c>fov</c> setting.</summary>
+    private float ViewerFov()
+    {
+        float fov = CvarOr(ClientViewCvars, "fov", _view.BaseFov);
+        return fov >= 1f ? fov : _view.BaseFov;
+    }
+
     // [T79] A spectate press camera_follow queued for the next input command (live; see TakeCameraFollowPulse).
     private VortexArena.Net.InputButtons _cameraFollowPulse;
 
@@ -194,7 +235,7 @@ public sealed partial class NetGame : Node3D
             _cameraFollowPulse = VortexArena.Net.InputButtons.Attack;
             return "camera_follow: asked the server for the next player";
         }
-        if (arg.Equals("none", StringComparison.OrdinalIgnoreCase) || arg == "0")
+        if (arg.Equals("none", StringComparison.OrdinalIgnoreCase) || arg.Equals("free", StringComparison.OrdinalIgnoreCase) || arg == "0")
         {
             _cameraFollowPulse = VortexArena.Net.InputButtons.Attack2;
             return "camera_follow: back to free flight";
@@ -216,6 +257,53 @@ public sealed partial class NetGame : Node3D
                + "free flight; prev and a player number work in a replay";
     }
 
+    /// <summary>The player to go back to when <c>camera_follow free</c> is run in free flight.</summary>
+    private int _followBeforeFree;
+
+    /// <summary><c>camera_follow free</c> (F in a replay): to free flight from wherever the camera is, and back to the
+    /// last player from free flight. A director picked by name (the action camera) is let go too, or it would keep
+    /// the view.</summary>
+    private string ToggleFreeFlight(CameraDirectorHost host)
+    {
+        bool flying = host.Core.Active?.Name == FreeFlyDirector.DirectorName;
+        if (!flying)
+        {
+            if (host.Core.FollowedId != 0)
+                _followBeforeFree = host.Core.FollowedId;
+            // From a player's own eye, start from behind them: flight would begin inside their head.
+            if (host.PresentingFirstPerson && host.Core.Pose is { } eye && host.World is { } world
+                && host.Core.TryGet(FollowDirector.DirectorName, out ICameraDirector d) && d is FollowDirector follow)
+                host.Core.SeedPose(ChasePlacement.Place(world, eye.Origin,
+                    eye.Origin - eye.Forward * follow.ChaseDistance + new NVec3(0f, 0f, follow.ChaseHeight), eye.Angles));
+            if (!string.IsNullOrEmpty(ClientViewCvars.GetString("cl_camera_director")))
+                ClientViewCvars.Set("cl_camera_director", "");
+            host.SetFollowTarget(0);
+            return "camera: free flight";
+        }
+        string back = _followBeforeFree != 0 ? _followBeforeFree.ToString(System.Globalization.CultureInfo.InvariantCulture) : "next";
+        int target = PickReplayFollow(host, back, 0, out _);
+        if (target == 0)
+            target = PickReplayFollow(host, "next", 0, out _); // that player is gone at this time: anyone
+        host.SetFollowTarget(target);
+        return target == 0 ? "camera: free flight (no player to follow)" : $"camera_follow: player {target}";
+    }
+
+    /// <summary><c>camera_follow view</c> (1 in a replay): the followed player's own eyes, or the camera orbiting them.
+    /// From free flight or the action camera it goes back to a player, in the view last used.</summary>
+    private string ToggleFollowView(CameraDirectorHost host)
+    {
+        if (host.Core.FollowedId == 0)
+            return ToggleFreeFlight(host);
+        if (host.Core.Active?.Name == FollowDirector.DirectorName)
+        {
+            bool first = CvarOr(ClientViewCvars, "cl_camera_follow_firstperson", 1f) == 0f;
+            ClientViewCvars.Set("cl_camera_follow_firstperson", first ? "1" : "0");
+            return first ? "camera: first person" : "camera: orbit";
+        }
+        ClientViewCvars.Set("cl_camera_director", "");
+        return $"camera_follow: player {host.Core.FollowedId}";
+    }
+
     /// <summary>[T79] <c>camera_follow</c>: pick or cycle the replay's follow target; live, ask the server to cycle.</summary>
     private string CameraFollowCommand(CameraDirectorHost host, string arg)
     {
@@ -226,6 +314,10 @@ public sealed partial class NetGame : Node3D
             host.SetFollowTarget(0);
             return "camera_follow: nobody";
         }
+        if (arg.Equals("free", StringComparison.OrdinalIgnoreCase))
+            return ToggleFreeFlight(host);
+        if (arg.Equals("view", StringComparison.OrdinalIgnoreCase))
+            return ToggleFollowView(host);
         int target = PickReplayFollow(host, arg, host.Core.FollowedId, out string? error);
         if (error is not null)
             return error;
@@ -316,12 +408,11 @@ public sealed partial class NetGame : Node3D
         bool active = Input.MouseMode == Input.MouseModeEnum.Captured && !ConsoleState.IsOpen && !GetTree().Paused;
         if (!active)
             return new CameraInput(dPitch, dYaw, 0f, 0f, 0f, false, false);
-        float up = Math.Clamp(BindTable.Up, -1f, 1f);
-        if (BindTable.JumpHeld)
-            up = 1f;
+        bool fast = Input.IsPhysicalKeyPressed(Key.Shift);
+        float up = BindTable.FlyUp(fast);
         return new CameraInput(dPitch, dYaw,
             Math.Clamp(BindTable.Forward, -1f, 1f), Math.Clamp(BindTable.Side, -1f, 1f), up,
-            Input.IsPhysicalKeyPressed(Key.Shift), true);
+            fast, true);
     }
 
     /// <summary>
@@ -335,18 +426,21 @@ public sealed partial class NetGame : Node3D
                             + "live: the normal camera); see camera_director list. Live, only while spectating";
         const string graceHelp = "seconds a followed player may vanish (PVS edge, packet gap) and still be "
                                  + "re-attached with a glide instead of a camera cut; 0 = always cut";
+        const string eyeHelp = "replay: follow a player through their own eyes (1) or with a camera orbiting them (0); the 1 key switches";
         string graceDefault = FollowDirector.DefaultReacquireGraceSeconds.ToString(
             System.Globalization.CultureInfo.InvariantCulture);
         if (ClientViewCvars is VortexArena.Engine.Simulation.CvarService cs)
         {
             cs.Register("cl_camera_director", "", CvarFlags.None, help);
             cs.Register("cl_camera_follow_grace", graceDefault, CvarFlags.None, graceHelp);
+            cs.Register("cl_camera_follow_firstperson", "1", CvarFlags.Save, eyeHelp);
             RegisterActionCamCvars(cs); // [T79]
         }
         else
         {
             ClientViewCvars.Register("cl_camera_director", "");
             ClientViewCvars.Register("cl_camera_follow_grace", graceDefault);
+            ClientViewCvars.Register("cl_camera_follow_firstperson", "1", CvarFlags.Save);
             foreach (ActionCamSettings.CvarInfo cvar in ActionCamSettings.Cvars)
                 if (!ClientViewCvars.Has(cvar.Name))
                     ClientViewCvars.Register(cvar.Name, cvar.DefaultValue, CvarFlags.Save);
@@ -397,8 +491,8 @@ public sealed partial class NetGame : Node3D
             GD.Print($"camera director: {arg.ToLowerInvariant()}");
         }, "camera_director [name|list|none] — show, list or pick the camera director (sets cl_camera_director)");
 
-        // [T79] Cycle the subject of the follow and action cameras from the console or a bind (F does the same in a
-        // replay). Live, the SERVER picks who an observer follows (QC SpectateNext on +attack): `next` sends that
+        // [T79] Cycle the subject of the follow and action cameras from the console or a bind (a click does the same in
+        // a replay, F is `free`). Live, the SERVER picks who an observer follows (QC SpectateNext on +attack): `next` sends that
         // press for one input command, `none` the +attack2 that drops to free flight.
         interp.RegisterCommand("camera_follow", args =>
         {
@@ -408,6 +502,6 @@ public sealed partial class NetGame : Node3D
                 return;
             }
             GD.Print(CameraFollowCommand(host, args.Count > 1 ? args[1].Trim() : "next"));
-        }, "camera_follow [next|prev|<id>|none] — the player the follow and action cameras watch (live: next and none only)");
+        }, "camera_follow [next|prev|<id>|none|free|view] — the player the follow and action cameras watch (free: to free flight and back; view: first person / orbit; live: next and none only)");
     }
 }

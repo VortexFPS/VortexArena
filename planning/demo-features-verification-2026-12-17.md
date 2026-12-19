@@ -80,7 +80,9 @@ limit end the match. Keep these demos for the whole checklist:
   legacy session with `record <name>`, then change map with `gotomap`/`changelevel` while it records.
 
 Replay keys (shipped `ReplayKeyLayer`): P pause, `[` `]` slower/faster, `,` `.` step, R rewind (`demo_speed -1`),
-PgUp/PgDn ±5 s, Home to the start, F follows the next player.
+PgUp/PgDn ±5 s, Home to the start, left / right click follow the next / previous player, 1 is first person / orbit, F is free flight and back,
+hold Tab for a cursor (click a scoreboard row to follow that player, or use the seek bar), Space pauses, + and -
+change the speed.
 
 ---
 
@@ -249,7 +251,7 @@ PgUp/PgDn ±5 s, Home to the start, F follows the next player.
 ## 3. Action camera (request 3)
 
 - [ ] **A1. Smoke: the action camera in a replay.**
-  *Steps:* in D-ctf, run `camera_director list`, then press F to follow someone, then `camera_director action`.
+  *Steps:* in D-ctf, run `camera_director list`, then click to follow someone, then `camera_director action`.
   Follow them through a normal doorway.
   *Expect:* the list shows `freefly`, `follow`, `action` and `campath`. The camera is third person in the player's room,
   with the player and their aim in frame. It cuts about 0.4 to 1.5 s after they go through the doorway, and it does
@@ -664,12 +666,17 @@ memory rule), a `.dem` seek, and a render child. Check that each scope appears, 
 near zero when idle. Check also that `capture.shaders` and `capture.particles` appear in a render child's profiler
 (capture-hardening item 7).
 
+**P4. Mode panels and replay controls (2026-12-19).** Seen working in a window: a bot Race demo on `stormkeep`
+(lap timer, checkpoint split) and a bot Assault demo on `techassault` (defender icon), both as replays and as
+rendered clips; `demo_seek`, `demo_speed -1` and `camera_follow` typed as console lines. Still to look at: CTS with a
+human run (bots did not join the CTS match tried), an Onslaught generator being destroyed and sought across, the
+panels for a live remote spectator, the replay keys pressed by hand, and a relay host with an unfocused window.
+
 ---
 
 ## 10. Known limitations (documented; not bugs to file)
 
-- **Not recorded:** Race/CTS timer and checkpoint panels, Onslaught/Assault mode icons and Onslaught's generator
-  destruction camera (no remote client receives them live either). Also not recorded: `ClientInit`, warpzone state,
+- **Not recorded:** `ClientInit`, warpzone state,
   the team-wide targeted notifications, `bprint` notices, and the followed player's accuracy table, view punch and
   view location. Onslaught control points and Assault objectives do show, through waypoints.
 - **Bit-identical captures** hold only on the same machine and build. On another GPU, driver or OS, GPU particles,

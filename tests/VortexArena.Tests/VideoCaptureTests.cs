@@ -84,7 +84,7 @@ public class VideoCaptureTests
     [InlineData("", CaptureViewKind.Auto, "")]
     [InlineData("auto", CaptureViewKind.Auto, "")]
     [InlineData("follow:3", CaptureViewKind.Follow, "3")]
-    [InlineData("firstperson:Pika", CaptureViewKind.Follow, "Pika")]
+    [InlineData("firstperson:Pika", CaptureViewKind.FirstPerson, "Pika")]
     [InlineData("freefly", CaptureViewKind.FreeFly, "")]
     [InlineData("freefly:100 200 64 10 90", CaptureViewKind.FreeFly, "100 200 64 10 90")]
     [InlineData("director:Action", CaptureViewKind.Director, "action")]

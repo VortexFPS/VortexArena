@@ -1050,6 +1050,10 @@ public partial class Shell : Node
         bool eligible = MatchRunning
             && _loadingScreen is null                        // not mid-load: pausing then would stall the handshake
             && (_netGame?.IsListenServer ?? false)
+            // A replay (or a relay host) is not a game anyone can miss: it has its own pause (demo_pause). Freezing its
+            // world while the playhead runs on sends no snapshots, so an unfocused window or an open console showed an
+            // empty map, and a video capture whose window never got the focus filmed one.
+            && !(_netGame?.IsReplay ?? false)
             && !(_netGame?.HasRemoteClients ?? false)
             && !(_netGame?.InIntermission ?? false)            // QC: sv_autopause && !intermission_running
             && AutoPauseEnabled(MenuState.Cvars);
@@ -1799,7 +1803,8 @@ public partial class Shell : Node
             _welcome = data;
             if (_menu.Current is DialogWelcome dialog)
                 dialog.SetData(data);
-            if (show)
+            // A replay has no match to join: its Join!/Spectate briefing would only cover the recording.
+            if (show && !net.IsReplay)
                 OpenMenuDialog("Welcome", [], resumeOnClose: true);
         };
         // A listen-server changelevel (map/gotomap/rotation) reboots the server on the new map, preserving the

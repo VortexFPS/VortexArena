@@ -40,6 +40,9 @@ public partial class CaptureRunner : Node
             DisplayServer.WindowSetMode(DisplayServer.WindowMode.Minimized);
 
         // [T65/T78] --capture-bookmark / `capture bookmark` resolve against the demo's v3 marker trailer.
+        // The runner boots no match, and a match is what registers the effects and notifications NetProtocol.BuildParity
+        // hashes: without them every native demo looks like another build's.
+        VortexArena.Common.GameInit.InstallGameplaySystems();
         _host = new ProcessCaptureRunnerHost(OS.GetExecutablePath(), ReadDemo, new LegacyAwareMarkers(DemoTrailerCaptureMarkers.Instance));
         _runner = new CaptureBatchRunner(_host, Write)
         {

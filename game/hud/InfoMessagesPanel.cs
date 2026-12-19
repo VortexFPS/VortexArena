@@ -78,6 +78,10 @@ public partial class InfoMessagesPanel : HudPanel
     /// </summary>
     public bool SuppressJoinHint { get; set; }
 
+    /// <summary>In a replay: the line shown in place of the live spectator hints, whose keys do other things there
+    /// (empty = none, for a video capture). Null = not a replay.</summary>
+    public string? ReplayHint { get; set; }
+
     /// <summary>
     /// The current sim/match time, used to compute the respawn countdown against
     /// <see cref="Player.RespawnTime"/> and to drive the blinking nag color (QC <c>time % 1</c>). If left
@@ -307,7 +311,12 @@ public partial class InfoMessagesPanel : HudPanel
                     : $"^1Spectating: ^7{SpectatingName}"));
 
             // QC group0: a rotating hint (3 variants) depending on observer vs chasing.
-            if (CvarBool("group0"))
+            if (ReplayHint is { } replayHint)
+            {
+                if (replayHint.Length > 0)
+                    lines.Add(Line.Of(replayHint));
+            }
+            else if (CvarBool("group0"))
             {
                 int sel = ((ImgSelect(now, ResolveFrameTime()) % 3) + 3) % 3;
                 lines.Add(Line.Of(SpectateHint(specStatus, sel, ObserveBlocked), _imgFade));

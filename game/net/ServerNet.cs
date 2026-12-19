@@ -253,6 +253,7 @@ public sealed partial class ServerNet : IDisposable
         public bool Accepted;
         public bool SentVisibleWaypoints;
         public uint WaypointSequence;
+        public byte[] ModeHudSent = Array.Empty<byte>(); // the last ModeHud packet (ServerNet.DemoLive.cs); empty = panels down
         public VortexArena.Net.Replay.ReplayViewerLive? ReplayLive; // [T78 recorder gaps] replay send gates (ServerNet.DemoLive.cs)
         // Session-owned and naturally ordered by effect index. Reused after each send.
         public List<CasingDelivery>? CasingDeliveries;
@@ -954,6 +955,7 @@ public sealed partial class ServerNet : IDisposable
         SendMapVote();       // per-peer end-of-match map/gametype ballot (QC ENT_CLIENT_MAPVOTE) → MapVotePanel
         SendWaypoints(); // per-peer waypoint sprites (CTF flags + player pings…) → 3D markers + radar icons
         SendOnslaughtDestruction();
+        SendModeHud();      // Race/CTS timer + splits + records, Assault role → the player and their spectators
         SendWarpzoneCameraPoses();
         SendRadarLinks(); // Onslaught control-point/generator connection lines (QC ENT_CLIENT_RADARLINK) → radar
         SendItemsTime(); // per-peer item respawn-time table (QC itemstime IT_Write) → ItemsTimePanel countdowns
@@ -2263,6 +2265,8 @@ public sealed partial class ServerNet : IDisposable
 
     private void SendOnslaughtDestruction()
     {
+        if (TrySendReplayOnslaughtDestruction()) // a replay shows the recorded one
+            return;
         OnslaughtDestruction? state = (_world.GameType as Onslaught)?.CpCombat.GeneratorDestruction;
         foreach (PeerState peer in _peers.Values)
         {

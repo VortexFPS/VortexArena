@@ -25,6 +25,9 @@ public sealed class ReplayViewerLive
     internal bool WaypointsShown;
     internal (object? Source, int Version) MapVote;
     internal double MapVoteNextSend;
+    internal (object? Source, int Version, int Player) ModeHud;
+    internal double ModeHudOffset;
+    internal (object? Source, int Version, int Generation, bool Camera) OnslaughtDestruction;
 }
 
 /// <summary>
@@ -139,6 +142,77 @@ public static class ReplayLiveSend
             into.WriteBytes(block);
         else
             GametypeStatusBlock.WriteCleared(into);
+    }
+
+    /// <summary>Resend the mode panels when the clock offset slid this far (a paused or slowed replay): the lap timer shows
+    /// hundredths, so it is re-anchored on every tick that moves it.</summary>
+    public const double ModeHudDrift = 0.005;
+
+    /// <summary>The followed player's Race / CTS / Assault panels (<see cref="ModeHud"/>) at the viewer's playhead, or the
+    /// empty block once when the viewer stops following or the player has none there. <paramref name="followed"/> is a
+    /// replay id, 0 = nobody.</summary>
+    public static ReplayLiveAction ModeHud(ReplayViewerLive v, IReplayStateSource? rs, int followed, BitWriter into)
+    {
+        into.Reset();
+        if (rs is null || followed == 0
+            || !rs.TryGetPlayerState(DemoStateChannel.PlayerModeHud, followed, out byte[] block, out int version))
+        {
+            if (v.ModeHud.Source is null)
+                return ReplayLiveAction.None;
+            v.ModeHud = default;
+            into.WriteByte(Net.ModeHud.Control);
+            new ModeHud().Write(into);
+            return ReplayLiveAction.Clear;
+        }
+        double offset = rs.ReplayClockOffset;
+        if (ReferenceEquals(v.ModeHud.Source, rs.StateIdentity) && v.ModeHud.Version == version
+            && v.ModeHud.Player == followed && Math.Abs(offset - v.ModeHudOffset) < ModeHudDrift)
+            return ReplayLiveAction.None;
+        if (DemoLiveState.ReadModeHud(block) is not { } hud)
+            return ReplayLiveAction.None;
+        into.WriteByte(Net.ModeHud.Control);
+        hud.Write(into, offset);
+        v.ModeHud = (rs.StateIdentity, version, followed);
+        v.ModeHudOffset = offset;
+        return ReplayLiveAction.Send;
+    }
+
+    /// <summary>
+    /// Onslaught's generator destruction at the viewer's playhead, under <paramref name="control"/>. The client runs the
+    /// sequence itself from the start time, at the playhead's pace, so it is sent on a change and again after each seek
+    /// (<paramref name="generation"/>, the timeline's discontinuity count), never while the clock offset merely slides:
+    /// that would restart it. <paramref name="camera"/>: the viewer spectates a player the way a live spectator does.
+    /// </summary>
+    public static ReplayLiveAction OnslaughtDestruction(ReplayViewerLive v, IReplayStateSource? rs, int generation,
+        bool camera, byte control, BitWriter into)
+    {
+        into.Reset();
+        VortexArena.Common.Gameplay.OnslaughtDestruction? state = null;
+        bool have = false;
+        int version = 0;
+        if (rs is not null && rs.TryGetState(DemoStateChannel.OnslaughtDestruction, out byte[] block, out version))
+        {
+            var r = new BitReader(block);
+            have = OnslaughtDestructionWire.TryRead(ref r, out state, out _);
+        }
+        if (!have)
+        {
+            if (v.OnslaughtDestruction.Source is null)
+                return ReplayLiveAction.None;
+            v.OnslaughtDestruction = default;
+            into.WriteByte(control);
+            OnslaughtDestructionWire.Write(into, null, false);
+            return ReplayLiveAction.Clear;
+        }
+        var gate = (Source: (object?)rs!.StateIdentity, version, generation, camera && state is not null);
+        if (ReferenceEquals(gate.Source, v.OnslaughtDestruction.Source) && gate.Equals(v.OnslaughtDestruction))
+            return ReplayLiveAction.None;
+        v.OnslaughtDestruction = gate;
+        if (state is { } d)
+            state = d with { Time = (float)(d.Time + rs.ReplayClockOffset) };
+        into.WriteByte(control);
+        OnslaughtDestructionWire.Write(into, state, gate.Item4);
+        return ReplayLiveAction.Send;
     }
 
     /// <summary>A waypoint body with no sprites: time 0, count 0.</summary>

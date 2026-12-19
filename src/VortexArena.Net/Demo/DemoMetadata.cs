@@ -79,6 +79,16 @@ public enum DemoStateChannel : byte
     /// just the id is a tombstone (the player left). The recorder writes each player's block when it changes and
     /// re-emits every live one after a keyframe.</summary>
     PlayerView = 9,
+
+    /// <summary>KEYED by player like <see cref="PlayerView"/>: ushort recorded net id + that player's
+    /// <see cref="ModeHud"/> (Race / CTS timer, checkpoint splits, records and medal; Assault role). Its absolute times
+    /// are on the recording's clock; a replay rebases them when it sends the block to a viewer following the player.</summary>
+    PlayerModeHud = 10,
+
+    /// <summary>Onslaught's generator destruction: the <see cref="OnslaughtDestructionWire"/> body without the camera (a
+    /// free observer's). Its time is on the recording's clock. Recorded all through an Onslaught match ("none" too), so a
+    /// seek back across an explosion takes it away.</summary>
+    OnslaughtDestruction = 11,
 }
 
 /// <summary>[T78] Where a marker came from (spec §17.3 <c>source</c>).</summary>

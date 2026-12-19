@@ -385,4 +385,24 @@ public sealed class CameraDirectorCore
         }
         return ids[0];
     }
+
+    /// <summary>The next (<paramref name="direction"/> &gt; 0) or previous player, wrapping round and never landing on
+    /// "no one" while there is anybody: clicking through the players of a replay. From no one, the first or the last.
+    /// <paramref name="ids"/> must be ascending.</summary>
+    public static int CycleFollowId(IReadOnlyList<int> ids, int current, int direction)
+    {
+        if (ids.Count == 0)
+            return 0;
+        if (direction > 0)
+        {
+            for (int i = 0; i < ids.Count; i++)
+                if (ids[i] > current)
+                    return ids[i];
+            return ids[0];
+        }
+        for (int i = ids.Count - 1; i >= 0; i--)
+            if (ids[i] < current)
+                return ids[i];
+        return ids[^1];
+    }
 }

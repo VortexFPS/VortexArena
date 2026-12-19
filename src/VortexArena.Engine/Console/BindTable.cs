@@ -172,10 +172,15 @@ public static class BindTable
 
     /// <summary>DP <c>in_releaseall</c>: clear every held button. Called when the console opens or the match
     /// pauses so a key held at that moment doesn't stay "down" once input resumes.</summary>
-    public static void ReleaseAll()
+    public static void ReleaseAll() => ReleaseAll(keepShowScores: false);
+
+    /// <summary><paramref name="keepShowScores"/>: the scoreboard key is what took the input (Tab frees the cursor in a
+    /// replay), so it stays held until it is let go; releasing it here would give the input straight back.</summary>
+    public static void ReleaseAll(bool keepShowScores)
     {
         foreach (KeyButton b in AllButtons)
-            b.Clear();
+            if (!keepShowScores || !ReferenceEquals(b, _showScores))
+                b.Clear();
     }
 
     /// <summary>
@@ -308,6 +313,10 @@ public static class BindTable
 
     /// <summary>Up axis: +jump minus +crouch (jump/swim-up vs crouch/down).</summary>
     public static float Up => (_up.Down ? 1f : 0f) - (_down.Down ? 1f : 0f);
+
+    /// <summary>Up/down for a free-flying spectator camera, where Shift means "faster". Shift is also the stock
+    /// <c>+crouch</c> key, so while <paramref name="fast"/> is held crouch does not fly down.</summary>
+    public static float FlyUp(bool fast) => _up.Down ? 1f : _down.Down && !fast ? -1f : 0f;
 
     /// <summary>True while primary fire is held (InputButtons.Attack). The sampler edge-detects this for the muzzle flash.</summary>
     public static bool AttackHeld => _attack.Down;

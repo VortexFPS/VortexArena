@@ -84,6 +84,10 @@ public sealed class Cts : GameType
         internal int LastCheckpoint = -1;
 
         public readonly Dictionary<int, CheckpointSplit> BestSplits = new();
+
+        /// <summary>This runner's last record attempt and when it was filed (QC race_SendStatus; 0 = none).</summary>
+        public RaceRecordResult LastRecord;
+        public float LastRecordTime;
     }
 
     public readonly record struct CheckpointSplit(float Time, float Speed, string Name);
@@ -566,6 +570,8 @@ public sealed class Cts : GameType
             LastRecord = RaceRecords.SetTime(MapName, RecordType, runTime, uid, p.NetName);
             SendRecordNotification(p, runTime, uid, LastRecord);
         }
+
+        (st.LastRecord, st.LastRecordTime) = (LastRecord, LastRecordTime);
 
         // QC Race_FinalCheckpoint: schedule the kill-delay re-teleport back to the start.
         ScheduleRetract(p, now);

@@ -1068,6 +1068,15 @@ public partial class ViewModel : Node3D
         _holsterGrace = 0f;     // confirmed — no auto-recovery needed
     }
 
+    /// <summary>Put the gun at rest at once, with no raise: the camera just arrived at a player who already holds it.</summary>
+    public void ShowAtRest()
+    {
+        _switchOffset = 0f;
+        _switchDir = 0;
+        _holsterGrace = 0f;
+        _leanTeleported = true;
+    }
+
     /// <summary>
     /// Reset the lean-sway accumulator to the current view angles so the gun does NOT snap-lean after a teleport /
     /// warpzone view-angle jump — port of Base <c>viewmodel_animate</c>'s <c>csqcmodel_teleported</c> guard

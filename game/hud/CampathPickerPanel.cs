@@ -40,7 +40,7 @@ public partial class CampathPickerPanel : Control, ICampathPanel
 
     public override void _Ready()
     {
-        SetAnchorsPreset(LayoutPreset.FullRect);
+        SetAnchorsAndOffsetsPreset(LayoutPreset.FullRect); // anchors alone keep the 0x0 rect: everything below lands off screen
         MouseFilter = MouseFilterEnum.Ignore;
         var panel = new PanelContainer
         {

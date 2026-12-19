@@ -34,6 +34,7 @@ public static class LegacyCaptureView
                 plan = new LegacyCaptureViewPlan("", 0, null, null);
                 return true;
             case CaptureViewKind.Follow:
+            case CaptureViewKind.FirstPerson: // `auto` is the recorder's own eye; another player's is not in a .dem
                 if (!CampathSubjects.TryResolve(view.Argument, players, out int id, out error))
                     return false;
                 plan = new LegacyCaptureViewPlan(FollowDirector.DirectorName, id, null, null);

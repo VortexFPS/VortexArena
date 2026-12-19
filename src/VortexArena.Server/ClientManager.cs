@@ -359,6 +359,8 @@ public sealed class ClientManager
     /// </summary>
     public bool Join(Player p, bool clanArenaRoundReset = false)
     {
+        if (WatchOnly && !p.IsBot)
+            return false;
         if (!clanArenaRoundReset && ClanArenaRoundInProgress)
             return false;
         // QC Join: TRANSMUTE(Player, this) — leave the observer phase. Spawn() (PutPlayerInServer) resets MoveType
@@ -411,6 +413,10 @@ public sealed class ClientManager
         Teams.Red => "RED", Teams.Blue => "BLUE", Teams.Yellow => "YELLOW", Teams.Pink => "PINK", _ => "RED",
     };
 
+    /// <summary>A replay (or relay) world has no match to play: every connection watches, whatever route a join takes
+    /// (the listen host's autojoin, +jump, <c>join</c>, a team pick).</summary>
+    public bool WatchOnly { get; set; }
+
     /// <summary>QC <c>MIN_SPEC_TIME</c> (server/client.qh:403): the minimum observer dwell before a join is allowed.</summary>
     public const float MinSpecTime = 1f;
 
@@ -421,6 +427,8 @@ public sealed class ClientManager
     /// </summary>
     public bool JoinAllowed(Player p, float now)
     {
+        if (WatchOnly)
+            return false;
         ClientInfo? info = InfoOf(p);
         if (info is null) return false;
         if (info.SpectatorOnly) // [T80] connected to watch only; see ClientInfo.SpectatorOnly

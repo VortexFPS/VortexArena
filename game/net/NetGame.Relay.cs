@@ -236,6 +236,7 @@ public sealed partial class NetGame
         host.Viewers.Log = msg => GD.Print(msg);
         host.Viewers.RebuildWindowSeconds = SeekRebuildWindow();
         _server.ReplaySource = host.Viewers;
+        _serverWorld!.Clients.WatchOnly = true; // nobody gets a body in a relay's world
         _server.ReplayRouter = host.Viewers;
         // [T80] The viewers' control bars. Fresh per viewer server: peer ids restart with it, and a stale schedule
         // would skip a new viewer's first marker list.
@@ -288,6 +289,7 @@ public sealed partial class NetGame
         _replayBar = new VortexArena.Game.Hud.ReplayControlBar
         {
             Name = "ReplayControlBar", Timeline = proxy, Keys = _replayKeys, RunCommand = line => RunCommand?.Invoke(line),
+            AboveHud = () => _client?.SpectatingNetId is > 0,
         };
         layer.AddChild(_replayBar);
     }

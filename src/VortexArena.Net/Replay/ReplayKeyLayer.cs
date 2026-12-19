@@ -40,7 +40,7 @@ public sealed class ReplayKeyLayer
     /// <summary>
     /// [T75] The camera-path editor's layer (<c>campath_bind</c>), consulted before the replay layer while the editor is
     /// open and never otherwise, so its letters keep their normal meaning in every other moment of a replay.
-    /// Movement (WASD, space, the arrows) is left alone: flying the camera is how keys are set.
+    /// Movement (WASD, E/Q, the arrows) is left alone: flying the camera is how keys are set.
     /// </summary>
     public static IReadOnlyList<(string Key, string Command)> EditorDefaults { get; } = new[]
     {
@@ -67,9 +67,17 @@ public sealed class ReplayKeyLayer
     /// <summary>The shipped layer (mirrors the old hardcoded bar keys, minus the arrows).</summary>
     public static IReadOnlyList<(string Key, string Command)> Defaults { get; } = new[]
     {
+        ("SPACE", "demo_pause"),
         ("p", "demo_pause"),
+        ("+", "demo_faster"),
+        ("=", "demo_faster"), // the + key without shift
+        ("KP_PLUS", "demo_faster"),
+        ("-", "demo_slower"),
+        ("KP_MINUS", "demo_slower"),
         ("[", "demo_slower"),
         ("]", "demo_faster"),
+        ("f", "camera_follow free"),
+        ("1", "camera_follow view"),
         (",", "demo_step -1"),
         (".", "demo_step 1"),
         ("r", "demo_speed -1"),

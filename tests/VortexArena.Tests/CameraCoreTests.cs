@@ -65,6 +65,7 @@ internal sealed class FakeSampler : IEntitySampler
 {
     public readonly Dictionary<int, Func<double, Vector3>> Players = new();
     public readonly List<double> SampledTimes = new();
+    public readonly Dictionary<int, Vector3> Views = new();
 
     /// <summary>Positions are pure functions of time, so every time answers correctly.</summary>
     public bool IsTimeAddressable => true;
@@ -83,7 +84,7 @@ internal sealed class FakeSampler : IEntitySampler
         SampledTimes.Add(time);
         if (Players.TryGetValue(id, out var at))
         {
-            pose = new EntityPose(at(time), Vector3.Zero);
+            pose = new EntityPose(at(time), Vector3.Zero, Views.TryGetValue(id, out Vector3 view) ? view : null);
             return true;
         }
         pose = default;
@@ -729,6 +730,55 @@ public class SpectatorDirectorTests
         CamAssert.Near(new Vector3(100f - 160f, 200f, Eye + 24f), p.Origin);
         CamAssert.AnglesNear(Vector3.Zero, p.Angles);
         Assert.False(f.WantsCut);
+    }
+
+    [Fact]
+    public void First_Person_Follow_Looks_Through_The_Players_Eyes_And_Back_Out()
+    {
+        var s = new FakeSampler();
+        s.Players[5] = _ => new Vector3(100f, 200f, 0f);
+        s.Views[5] = new Vector3(10f, 90f, 0f);
+        bool first = true, dead = false;
+        var f = new FollowDirector { FirstPerson = () => first, IsDead = _ => dead, FirstPersonFov = () => 110f };
+        ViewPose Frame(CameraInput input = default) => f.Evaluate(Ctx(s, new FakeWorld(), 1, 0.016f, 5, input))!.Value;
+        f.Enter(Ctx(s, new FakeWorld(), 0, 0f, 5), null);
+
+        ViewPose eye = Frame();
+        CamAssert.Near(new Vector3(100f, 200f, Eye), eye.Origin);
+        CamAssert.AnglesNear(new Vector3(10f, 90f, 0f), eye.Angles);
+        Assert.Equal(110f, eye.Fov);
+        Assert.True(f.IsFirstPerson);
+        Assert.True(f.WantsCut); // into the eye at once, not through the back of the head
+        CamAssert.AnglesNear(new Vector3(10f, 90f, 0f), Frame(new CameraInput(5f, 40f, 0f, 0f, 0f, false, true)).Angles);
+        Assert.False(f.WantsCut);
+
+        first = false; // the key: out, behind them, and the mouse orbits again
+        ViewPose orbit = Frame();
+        Assert.False(f.IsFirstPerson);
+        Assert.True(f.WantsCut);
+        Assert.True(orbit.Origin.Y < 200f - 100f);
+        CamAssert.AnglesNear(new Vector3(10f, 90f, 0f), orbit.Angles);
+        Assert.InRange(Frame(new CameraInput(0f, 40f, 0f, 0f, 0f, false, true)).Angles.Y, 129f, 131f);
+
+        first = true;
+        Frame();
+        Assert.True(f.IsFirstPerson);
+        dead = true; // a corpse's eye shows the floor
+        Frame();
+        Assert.False(f.IsFirstPerson);
+    }
+
+    [Fact]
+    public void First_Person_Follow_Holds_While_The_Player_Is_Gone()
+    {
+        var s = new FakeSampler();
+        s.Players[5] = _ => Vector3.Zero;
+        var f = new FollowDirector { FirstPerson = () => true };
+        f.Enter(Ctx(s, new FakeWorld(), 0, 0f, 5), null);
+        ViewPose eye = f.Evaluate(Ctx(s, new FakeWorld(), 1, 0.016f, 5))!.Value;
+        s.Players.Remove(5);
+        Assert.Equal(eye, f.Evaluate(Ctx(s, new FakeWorld(), 2, 0.016f, 5)));
+        Assert.True(f.IsFirstPerson);
     }
 
     [Fact]

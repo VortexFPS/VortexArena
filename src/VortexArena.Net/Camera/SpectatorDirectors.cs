@@ -188,8 +188,29 @@ public sealed class FollowDirector : ICameraDirector
     public bool IsTimePure => false;
     public bool WantsCut => _wantsCut;
 
-    /// <summary>A chase camera: it looks at the target from behind, never through its eye.</summary>
-    public bool IsFirstPerson => false;
+    /// <summary>The view the viewer asked for: true = the target's own eye, along the view angles they had; false
+    /// (the default) = the orbiting chase camera. Read every frame, so a key can switch while following.</summary>
+    public Func<bool> FirstPerson { get; set; } = static () => false;
+
+    /// <summary>Whether a player is a corpse. First person steps out to the orbit then, as the game's death camera
+    /// does: a dead player's eye shows the floor.</summary>
+    public Func<int, bool> IsDead { get; set; } = static _ => false;
+
+    /// <summary>Whether a player is crouching (their eye is lower).</summary>
+    public Func<int, bool> IsCrouched { get; set; } = static _ => false;
+
+    /// <summary>The viewer's fov for the first-person view (0 = the host's own).</summary>
+    public Func<float> FirstPersonFov { get; set; } = static () => 0f;
+
+    /// <summary>Xonotic PL_CROUCH_VIEW_OFS z.</summary>
+    public float CrouchEyeHeight { get; set; } = 20f;
+
+    private bool _atEye;             // the last pose was the target's own eye
+    private float _eyeHeight;        // first person: the eased standing/crouched eye height
+    private ViewPose _lastEyePose;   // first person: held while the target is lost
+
+    /// <summary>True while the pose is the target's own eye (<see cref="FirstPerson"/>, and they are alive).</summary>
+    public bool IsFirstPerson => _atEye;
 
     /// <summary>A replay seek moved the world: the next sample of the target is a cut, whatever the grace says —
     /// a target that vanished because of the seek did not blink out at a PVS edge.</summary>
@@ -218,6 +239,7 @@ public sealed class FollowDirector : ICameraDirector
         // A fresh take-over snaps onto the target; the host presents the move as its own blend or cut.
         _targetId = 0;
         _hasPivot = false;
+        _atEye = false;
         TargetLost = false;
         _lostFor = 0f;
         _timelineJumped = false;
@@ -240,6 +262,7 @@ public sealed class FollowDirector : ICameraDirector
         {
             _targetId = 0;
             _hasPivot = false;
+            _atEye = false;
             TargetLost = false;
             return null;
         }
@@ -256,11 +279,9 @@ public sealed class FollowDirector : ICameraDirector
             _lostFor = 0f;
         }
 
-        Vector3 angles = _look.Angles;
-        var aim = new ViewPose(Vector3.Zero, angles);
-        Vector3 forward = aim.Forward;
-
         bool snap = !_hasPivot;
+        bool wasAtEye = _atEye;
+        bool wantEye = FirstPerson() && !IsDead(id);
         if (ctx.Sampler.TrySample(id, ctx.Time, out EntityPose pose))
         {
             Vector3 eye = pose.Origin + new Vector3(0f, 0f, EyeHeight);
@@ -300,6 +321,8 @@ public sealed class FollowDirector : ICameraDirector
             _lostFor = 0f;
             _pivot = eye;
             _hasPivot = true;
+            if (wantEye)
+                return AtEye(id, pose, dt, cut: !wasAtEye || newTarget || snap);
         }
         else
         {
@@ -308,7 +331,20 @@ public sealed class FollowDirector : ICameraDirector
             // Hold at the last known eye and keep orbiting with the mouse; count the absence toward the grace.
             _lostFor = TargetLost ? _lostFor + dt : dt;
             TargetLost = true;
+            if (wantEye && wasAtEye)
+                return _lastEyePose;
         }
+        if (wasAtEye)
+        {
+            // Out of the eye (the viewer's key, or the player died): straight behind them, looking where they looked.
+            _atEye = false;
+            snap = true;
+            _wantsCut = true;
+        }
+
+        Vector3 angles = _look.Angles;
+        var aim = new ViewPose(Vector3.Zero, angles);
+        Vector3 forward = aim.Forward;
 
         Vector3 desired = _pivot - forward * ChaseDistance + new Vector3(0f, 0f, ChaseHeight);
         if (snap)
@@ -322,4 +358,21 @@ public sealed class FollowDirector : ICameraDirector
         // Trace from the head to the damped goal so the camera never rests inside a wall, whatever the glide does.
         return ChasePlacement.Place(ctx.World, _pivot, _smoothedGoal, angles);
     }
+
+    /// <summary>The target's own view: their eye, along their recorded view angles (the body's yaw when there are
+    /// none: a v2 demo). The orbit's look follows along, so leaving first person starts behind them.</summary>
+    private ViewPose AtEye(int id, in EntityPose pose, float dt, bool cut)
+    {
+        if (cut)
+            _wantsCut = true;
+        float height = IsCrouched(id) ? CrouchEyeHeight : EyeHeight;
+        _eyeHeight = cut || _wantsCut ? height : height + (_eyeHeight - height) * MathF.Exp(-EyeHeightRate * dt);
+        Vector3 view = pose.ViewAngles is { } v && float.IsFinite(v.X) && float.IsFinite(v.Y)
+            ? v : new Vector3(0f, pose.Angles.Y, 0f);
+        _look.Seed(view);
+        _atEye = true;
+        return _lastEyePose = new ViewPose(pose.Origin + new Vector3(0f, 0f, _eyeHeight), _look.Angles, FirstPersonFov());
+    }
+
+    private const float EyeHeightRate = 20f; // per second: a crouch eases over about a tenth of a second
 }

@@ -88,6 +88,8 @@ public struct DemoPlayerView
 ///   float sampleTime, float deadline (−1 none), short winner, short ownVote (−1 recorded), bool abstain, byte n,
 ///   n × (string map, short votes, bool available, string suggester)
 /// PlayerView (keyed): ushort netId + DemoPlayerView body, or ushort netId alone (tombstone)
+/// PlayerModeHud (keyed): ushort netId + ModeHud block, or ushort netId alone (tombstone)
+/// OnslaughtDestruction: OnslaughtDestructionWire body (no camera)
 /// </code>
 /// </summary>
 public static class DemoLiveState
@@ -115,7 +117,8 @@ public static class DemoLiveState
     public const int WaypointsHeaderBytes = 1 + 4;
 
     /// <summary>Whether a channel's blocks are keyed per player (several live at once, each sticky on its own).</summary>
-    public static bool IsKeyed(DemoStateChannel channel) => channel == DemoStateChannel.PlayerView;
+    public static bool IsKeyed(DemoStateChannel channel)
+        => channel is DemoStateChannel.PlayerView or DemoStateChannel.PlayerModeHud;
 
     /// <summary>The key of a block: the recorded player id for a keyed channel, 0 for the others (one block each).</summary>
     public static int KeyOf(DemoStateChannel channel, ReadOnlySpan<byte> block)
@@ -153,9 +156,25 @@ public static class DemoLiveState
                 return IsTombstone(channel, block)
                     ? KeyOf(channel, block) != 0
                     : DemoPlayerView.TryRead(block, out _, out _);
+            case DemoStateChannel.PlayerModeHud:
+                return KeyOf(channel, block) != 0 && (IsTombstone(channel, block) || ReadModeHud(block) is not null);
+            case DemoStateChannel.OnslaughtDestruction:
+            {
+                var r = new BitReader(block);
+                return OnslaughtDestructionWire.TryRead(ref r, out _, out bool camera) && !camera;
+            }
             default:
                 return false;
         }
+    }
+
+    /// <summary>The panels in a <see cref="DemoStateChannel.PlayerModeHud"/> block, or null (malformed, or a tombstone).</summary>
+    public static ModeHud? ReadModeHud(ReadOnlySpan<byte> block)
+    {
+        if (block.Length < 3)
+            return null;
+        var r = new BitReader(block[2..]);
+        return ModeHud.Read(ref r) is { Kind: not ModeHudKind.None } hud ? hud : null;
     }
 
     // =====================================================================================

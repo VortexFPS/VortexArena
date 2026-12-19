@@ -8,6 +8,11 @@ time controls: [Legacy Xonotic Mode](LEGACY-MODE.md). Private match servers and 
 
 ## Demos: record, replay, bookmarks
 
+**Watching a replay:** you are always a spectator. Space pauses, `+` / `-` change the speed, R rewinds, PgUp / PgDn skip
+5 seconds. Left / right click switch player. 1 switches between the player's own view (first person, the default) and a
+camera you turn around them with the mouse. F goes to free flight (WASD, E / Q for up / down) and back. Hold Tab for a
+mouse cursor: click a player on the scoreboard to follow them, or use the seek bar.
+
 A server records an omniscient `.xgd` demo of every match by default (`sv_autodemo 1`) into `<user://>/demos/`;
 `record <name>` / `stop` do it by hand and `playdemo <name>` boots a replay host on the demo's map
 (planning/specs/demo-replay-and-spectator.md). Time control in a replay: `demo_pause`, `demo_seek <s|m:ss|±rel|pct%>`,
@@ -23,13 +28,17 @@ flags, Clan Arena / Freeze Tag alive counts, Key Hunt keys, Domination points pe
 Keepaway / Nexball carriers, Last Man Standing leaders, Survival roles), item respawn timers (when the `itemstime`
 mutator is on), objective waypoints (which is how Onslaught control points and Assault objectives show), the
 intermission map vote, the damage effects that stick to players' models, and **each player's HUD**: when you
-follow a player (F, or `camera_follow`), the health, armor, ammo, weapons and pressed-keys panels show theirs, as
+follow a player (a click, or `camera_follow`), the health, armor, ammo, weapons and pressed-keys panels show theirs, as
 when spectating them live. All of it follows the playhead, including after a seek; seeking to before something
 was recorded takes its panel down. It is recorded as a spectator sees it: no team's private waypoints, no
 Survival hunter list before the round ends, nobody's own ballot. Older v3 demos and v2 demos play as before,
-without these panels. Not recorded yet: weapon accuracy and view punch of the followed player, the Race / CTS
-timer and checkpoint panels (a spectator does not get them live either), and Onslaught's generator destruction
-camera. A build older than 2026-12-17 plays a new demo without these panels.
+without these panels. Not recorded yet: weapon accuracy and view punch of the followed player. A build older than
+2026-12-17 plays a new demo without these panels.
+
+Demos recorded since 2026-12-19 add the followed player's Race / CTS lap timer, checkpoint splits and records, the
+Assault attacker / defender icon, and Onslaught's generator destruction sequence. Live spectators get the first two
+as well now. A replay has its own pause (`demo_pause`): it keeps running behind the menu, the console or an
+unfocused window.
 
 | Command | What it does |
 |---|---|
@@ -52,7 +61,7 @@ never anyone else's picture:
   for example `9:12 (-1:36)`.
 - **Marker ticks** over the scrub bar: tall gold ticks are bookmarks, short pale ones are kills, flag events and
   round edges. Only moments the delay has already shown appear.
-- The buttons, the replay keys (P, [ ], comma/period, R, PgUp/PgDn, Home) and the console commands are the same
+- The buttons, the replay keys (Space or P, + and - or [ ], comma/period, R, PgUp/PgDn, Home) and the console commands are the same
   `demo_*` commands, sent to the relay; the relay refuses what it must (the DVR is full, the delay has not
   elapsed) and the console says why. A bookmark jump or `demo_seek` the relay cannot do now names the span it
   holds and where you are, for example `cannot move to 0:30.0; the relay holds 1:00.0 to 11:00.0 (you are at
@@ -65,9 +74,11 @@ command); the shipped keys apply.
 
 ### Camera directors and the action camera (T79)
 
-A replay's camera is a **camera director**: `freefly` (WASD + mouse), `follow` (F cycles the recorded players)
+A replay's camera is a **camera director**: `freefly` (WASD + mouse), `follow` (left / right click cycles the recorded players, F goes to free flight and back)
 or `action`. `camera_director [name|list|none]` picks one (it sets `cl_camera_director`; empty = free fly, or
-follow once F picked someone) and `camera_follow [next|prev|<id>|none]` picks who `follow` and `action` watch.
+follow once a click picked someone) and `camera_follow [next|prev|<id>|none|free]` picks who `follow` and `action` watch.
+`camera_follow view` (the 1 key) switches `follow` between first person and the orbit; `cl_camera_follow_firstperson` keeps the
+choice. A dead player is always shown from outside.
 
 **`camera_director action`** is a third-person camera that sets up in the followed player's room, keeps the
 player and what they are looking at in frame, turns smoothly to track them, and cuts to a new spot when they
@@ -183,7 +194,7 @@ What a render child is given, and refuses:
 | `--capture-fps <n>` | 1–240 (default `capturevideo_fps`, 60). |
 | `--capture-size <W>x<H>` | Window/movie size; `0` = the default window size. mp4/ogv are padded to even sizes. |
 | `--capture-format avi\|mp4\|ogv` | When the output has no extension (must not contradict it). |
-| `--capture-view <view>` | Fixed for the whole clip: `auto` (default: follow the recorded player with the lowest id, else free-fly), `follow:<id\|name>` (an id or name in the demo's roster; anything else fails and lists the roster), `freefly[:x y z pitch yaw]`, `director:<name>` (any `camera_director list` entry; `director:action` is the action camera). |
+| `--capture-view <view>` | Fixed for the whole clip: `auto` (default: follow the recorded player with the lowest id, else free-fly), `follow:<id\|name>` (an id or name in the demo's roster; anything else fails and lists the roster), `firstperson:<id\|name>` (that player's own view; `.xgd` only), `freefly[:x y z pitch yaw]`, `director:<name>` (any `camera_director list` entry; `director:action` is the action camera). |
 | `--capture-script <path.xgcs>` | A camera-path script as the view (T75; see [Camera paths](#camera-paths-t75-scripted-cameras-over-a-demo) below). With no `--capture-range` or `--capture-bookmark`, the clip is the script's own span (first shot start to last shot end), not the whole demo. The script is evaluated over a private reader of the demo file at each frame's demo time, so two renders are identical. A script that does not load is an error, with the reasons in the log; a script made for another demo (name, build parity, length) renders with a warning. |
 | `--capture-quality <0..1>` | mp4 CRF (1 → 12, 0.75 → 18, 0 → 36) / ogv quality. The AVI's own MJPEG quality is the project's Movie Maker setting (`editor/movie_writer/*` in `project.godot`; not set per clip). |
 | `--capture-ffmpeg <path>` | ffmpeg to use (default `capturevideo_ffmpeg`, `ffmpeg` on PATH). |

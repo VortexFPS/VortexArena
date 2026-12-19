@@ -170,6 +170,15 @@ public sealed class FirstPersonView
     /// origin as <see cref="RenderedEyeQuake"/>, in engine coords, for screen-projecting the crosshair impact.</summary>
     public GVec3 RenderedEyeGodot => _renderedEyeGodot;
 
+    /// <summary>A camera director placed the view this frame (a replay), so UpdateCamera did not run: record where the
+    /// picture is taken from, for the readers of the properties above (radar centre, crosshair trace).</summary>
+    public void SetRenderedView(NVec3 eyeQuake, NVec3 forwardQuake)
+    {
+        _renderedEyeQuake = eyeQuake;
+        _renderedForwardQuake = forwardQuake;
+        _renderedEyeGodot = Coords.ToGodot(eyeQuake);
+    }
+
     // --- zoom state (view.qc GetCurrentFov: current_viewzoom drives the rendered fov) ---
     // current_viewzoom in (0,1]: 1 = unzoomed, 1/zoomfactor = fully zoomed. Lerped each frame toward the target.
     private float _currentViewZoom = 1f;

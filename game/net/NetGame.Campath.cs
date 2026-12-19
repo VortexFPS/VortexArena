@@ -94,7 +94,9 @@ public sealed partial class NetGame : Node3D
             return;
         if (_campath.Recording)
             _campath.Tick(CampathScreenTime(), host.DrivingCamera ? host.Core.Pose : null);
-        int body = host.DrivingCamera && host.Core.Active is ScriptedDirector sd ? sd.FirstPersonSubject : 0;
+        MirrorReplayCamera(host);
+        int body = host.DrivingCamera && host.Core.Active is ScriptedDirector sd ? sd.FirstPersonSubject
+            : host.PresentingFirstPerson ? host.Core.FollowedId : 0;
         if (body != _campathHiddenBody)
         {
             _campathHiddenBody = body;

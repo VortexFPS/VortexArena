@@ -2775,7 +2775,7 @@ public sealed partial class NetGame : Node3D
         // on AddChild). The weapon model is installed/swapped from the networked active weapon each frame in
         // EquipNetworkedWeapon(); the ViewStateProvider feeds the follow/lean/bob sway from the predicted view.
         _viewModel = new ViewModel { Name = "ViewModel", Effects = _render.Effects };
-        _viewModel.ViewStateProvider = BuildViewState;
+        _viewModel.ViewStateProvider = () => ReplayAtPlayersEye ? ReplayViewState() : BuildViewState();
         // QC W_MuzzleFlash attaches the weapon's m_muzzlemodel (flash.md3 for the Devastator/MineLayer,
         // uziflash.md3 for the Machinegun/Shotgun; MDL_Null = no model flash for every other weapon) to the
         // exterior weapon entity at the shot tag. The port equivalent: a path-keyed loader the ViewModel calls on
@@ -3103,6 +3103,7 @@ public sealed partial class NetGame : Node3D
             _replayBar = new VortexArena.Game.Hud.ReplayControlBar
             {
                 Name = "ReplayControlBar", Timeline = _demoPlayback, Keys = _replayKeys, RunCommand = line => RunCommand?.Invoke(line),
+                AboveHud = () => LocalReplayHudFollowId != 0,
             }; // [T76] keys/buttons run demo_* commands (NetGame.Replay.cs)
             replayLayer.AddChild(_replayBar);
         }
@@ -3167,6 +3168,17 @@ public sealed partial class NetGame : Node3D
         OnGround = _carrier?.OnGround ?? false,
     };
 
+    /// <summary>The gun's sway while a replay shows a player's own view: their motion, not the viewer's.</summary>
+    private ViewModel.ViewState ReplayViewState()
+        => _client is { } c && _cameraHost is { } host && c.TryGetViewedState(host.Core.FollowedId, out NetEntityState s)
+            ? new()
+            {
+                VelocityQuake = s.Velocity,
+                ViewAnglesQuake = host.Core.Pose?.Angles ?? default,
+                OnGround = (s.Flags & NetEntityFlags.OnGround) != 0,
+            }
+            : BuildViewState();
+
     /// <summary>Seed the zoom / spawn-zoom / eventchase cvars (xonotic-client.cfg defaults) so the shared
     /// <see cref="Client.FirstPersonView"/> reads authentic values even when a boot path didn't load the full
     /// client cfg tree (a bare CLI host / pure client). Register is idempotent — it never clobbers a value the
@@ -3230,6 +3242,9 @@ public sealed partial class NetGame : Node3D
     /// the release-gated-weapon (Devastator) fire condition. See <see cref="UpdateLocalFireFeedback"/>.
     /// </summary>
     private bool _rlReleaseMirror = true;
+
+    private int _gunViewOf;    // replay: whose gun is on screen (0 = none)
+    private bool _gunAppears;  // replay: the next installed gun is simply there instead of being raised
     private int _rlMirrorWeaponId = -1;
 
     private void EquipNetworkedWeapon()
@@ -3245,6 +3260,22 @@ public sealed partial class NetGame : Node3D
         // viewmodel disappears once the match ends and the scoreboard takes over.
         bool hidden = id < 0 || id >= VortexArena.Common.Gameplay.Weapons.Count
             || _client.Health <= 0 || CameraDetachedFromEye || _client.MatchIntermission;
+
+        // In a replay the camera jumps to a player who is already holding their gun: show it there, with no switch
+        // animation. That would be wrong, and with the demo paused it would stay frozen with the gun out of view.
+        if (_spectatorCam is not null)
+        {
+            int viewOf = hidden ? 0 : ViewedPlayerId;
+            if (!hidden && (viewOf != _gunViewOf || ReplayVisualTimeScale() == 0f && id != _equippedWeaponId))
+            {
+                _gunAppears = true;
+                _switchDropLeft = -1f;
+                _viewModel.ShowAtRest();
+                if (id != _equippedWeaponId)
+                    _equippedWeaponId = int.MinValue;
+            }
+            _gunViewOf = viewOf;
+        }
 
         // [#43] Push the local profile color (_cl_color) to the server: listen host applies it directly
         // (QC SV_ChangeTeam — FFA-only recolor), a pure client sends the `color` command. Change-gated.
@@ -3350,6 +3381,10 @@ public sealed partial class NetGame : Node3D
 
         if (hidden)
         {
+            // This weapon's model has not been built: say so, or coming back into view (a replay going to first person,
+            // a camera director letting go) would just un-hide whatever was there before.
+            if (id >= 0)
+                _equippedWeaponId = int.MinValue;
             _viewModel.Visible = false;
             return;
         }
@@ -3412,7 +3447,11 @@ public sealed partial class NetGame : Node3D
         _viewModel.Visible = true;
         // Raise the new gun into view instead of popping the model in (Xonotic viewmodel_draw raise; pairs with
         // the keypress holster in RunBoundCommand). Confirmed switch → cancels any pending holster auto-recovery.
-        _viewModel.PlayRaise();
+        if (_gunAppears)
+            _viewModel.ShowAtRest();
+        else
+            _viewModel.PlayRaise();
+        _gunAppears = false;
         // The server slot now runs the incoming weapon's raise think (can't fire until it lands) — hold fire
         // prediction for the same window so a held trigger doesn't pop the flash while the gun is still rising.
         _switchRaiseLeft = w?.SwitchDelayRaise() ?? 0f;
@@ -3591,7 +3630,7 @@ public sealed partial class NetGame : Node3D
                 // LocalServerPlayer) or a followed spectatee instead reads the watched player's networked
                 // WepentView.VortexCharge off the entity stream, so the first-person glow also lights on a remote
                 // client / for a spectated charge. Same vortex_glowcolor ramp either way.
-                int specNet = _client?.SpectatingNetId ?? 0;
+                int specNet = ViewedPlayerId;
                 float? charge = null;
                 if (LocalServerPlayer is { } p && specNet == 0)
                 {
@@ -3627,7 +3666,7 @@ public sealed partial class NetGame : Node3D
     /// </summary>
     private int LocalViewedClientColors()
     {
-        int specNet = _client?.SpectatingNetId ?? 0;
+        int specNet = ViewedPlayerId;
         if (LocalServerPlayer is { } p && specNet == 0)
             return p.ClientColors & 0xFF;
         int watched = specNet != 0 ? specNet : (_client?.LocalNetId ?? 0);
@@ -3782,8 +3821,8 @@ public sealed partial class NetGame : Node3D
             return;
 
         int watched;
-        if (_client.SpectatingNetId != 0)
-            watched = _client.SpectatingNetId;            // following another player → their networked anim frame
+        if (ViewedPlayerId != 0)
+            watched = ViewedPlayerId;            // following another player → their networked anim frame
         else if (LocalServerPlayer is null)
             watched = _client.LocalNetId;                 // pure client (no local slot) → our own networked anim frame
         else
@@ -5199,7 +5238,8 @@ public sealed partial class NetGame : Node3D
             // observer state, so auto-joining the host would drop the mapper into a body at a spawn point a
             // second after the map loads. This command path bypasses the gametype join gate (it calls
             // ClientManager.Join directly), so the gate alone does not stop it — it has to be refused here.
-            if (_isListenServer && !_hostJoinDone && !ObserverCamera.Active && !BenchSpectateActive
+            // A replay has nobody to join: the viewer got a body that fell, took damage and hid the spectator HUD.
+            if (_isListenServer && !_hostJoinDone && !IsReplay && !ObserverCamera.Active && !BenchSpectateActive
                 && !IsEditorGametype
                     && !_dedicatedSlim
                 && _serverWorld is { } joinWorld)
@@ -5736,7 +5776,7 @@ public sealed partial class NetGame : Node3D
         // zoommode 0/1 follow the player's zoom the way QC's current_zoomfraction does.
         if (_radar is not null)
         {
-            _radar.LocalYawDegrees = _viewAngles.Y;
+            _radar.LocalYawDegrees = _spectatorCam is not null && _cameraHost?.Core.Pose is { } shown ? shown.Angles.Y : _viewAngles.Y;
             _radar.ZoomFraction = _view.ZoomFraction;
             _radar.CenterOrigin = _view.RenderedEyeQuake;
             if (_radar.MouseMode && (_client.MatchIntermission || _scoreboard is { UiMode: not 0 }))
@@ -5753,7 +5793,7 @@ public sealed partial class NetGame : Node3D
             _shownamesLayer.LocalNetId = _client.LocalNetId;
             // QC current_player + 1: the entnum of the player we are VIEWING — the followed spectatee when
             // spectating (a remote in RemoteIds, so its self/spectatee tag branch runs live), else the local player.
-            _shownamesLayer.CurrentViewedNetId = _client.SpectatingNetId != 0 ? _client.SpectatingNetId : _client.LocalNetId;
+            _shownamesLayer.CurrentViewedNetId = ViewedPlayerId != 0 ? ViewedPlayerId : _client.LocalNetId;
             _shownamesLayer.SpectateeStatus = _client.SpectateeStatus;
             _shownamesLayer.SpectateeStatusChangedTime = _client.SpectateeStatusChangedTime;
             // QC `_entcs_send`'s `!(IS_PLAYER(to) || INGAME(to))` arm: an observing/spectating recipient gets every
@@ -7112,180 +7152,78 @@ public sealed partial class NetGame : Node3D
     private double _voteHideAt = -1.0;
 
     /// <summary>
-    /// Feed the RACE-TIMER panel (QC racetimer.qc HUD_RaceTimer) + the Checkpoints panel (checkpoints.qc) the
-    /// live race state each frame in Race/CTS. On a listen server the active <see cref="Race"/> gametype carries
-    /// the local racer's <c>RaceState</c> and the per-checkpoint record store (QC race_checkpoint_records[]): the
-    /// lap count-up clock, the next checkpoint + its record (the anticipation delta), the most-recent checkpoint
-    /// split + speed (the frozen "Checkpoint N (+/-delta)" line + the split list), and the penalty accumulator.
-    /// This is the host analogue of the TE_CSQC_RACE net feed (QC race_SendTime) — the records are now kept
-    /// server-side (Race.RecordCheckpointSplit), so the panels render live instead of staying blank. The panel
-    /// self-blanks outside a lap.
+    /// Feed the RACE-TIMER panel (QC racetimer.qc HUD_RaceTimer) + the Checkpoints panel (checkpoints.qc) from the
+    /// networked <see cref="VortexArena.Net.ModeHud"/> (the C# successor to TE_CSQC_RACE): the same block for the racer,
+    /// on a listen host or a remote client, for a spectator following them, and for a replay viewer following them.
+    /// Times arrive absolute, so the panels count up from them; nothing here depends on having seen an earlier frame,
+    /// which is what makes a demo seek show the same panels.
     /// </summary>
     private void UpdateRacePanels()
     {
-        if (_fullHud is null)
+        if (_fullHud is null || _client is null)
             return;
         VortexArena.Game.Hud.RaceTimerPanel rt = _fullHud.RaceTimer;
         VortexArena.Game.Hud.CheckpointsPanel cps = _fullHud.Checkpoints;
-        Player? me = LocalServerPlayer;
-        VortexArena.Common.Gameplay.GameType? gt = _serverWorld?.GameType;
-        var race = gt as VortexArena.Common.Gameplay.Race;
-        var cts = gt as VortexArena.Common.Gameplay.Cts;
-        bool active = (race is not null || cts is not null) && me is not null && !_client!.IsObserving;
-        if (!active)
+        VortexArena.Net.ModeHud? hud = _client.LatestModeHud;
+        if (hud?.Kind is not (VortexArena.Net.ModeHudKind.Race or VortexArena.Net.ModeHudKind.Cts))
         {
             if (rt.Visible) rt.Visible = false;
             if (cps.Visible) cps.Visible = false;
-            _lastFedCheckpoint = -2;
+            _lastFedRaceHud = null;
             return;
         }
 
-        rt.Now = _client!.LatestServerTime;
+        double now = _client.LatestServerTime;
+        rt.Now = now;
         rt.Observing = false;
-        if (race is not null)
+        rt.RaceLapTime = hud.LapStart;                              // QC race_laptime: the lap-start baseline
+        rt.RaceNextCheckpoint = hud.NextCheckpoint;
+        rt.RaceNextBestTime = hud.NextBestTime;                     // QC the anticipation feed
+        rt.RaceNextBestName = hud.NextBestName;
+        rt.RaceMyBestTime = hud.MyNextBestTime;
+        rt.RacePenaltyAccumulator = hud.PenaltyAccumulator * 10f;   // the panel reads tenths
+        bool penalty = hud.PenaltyTime > 0f && now - hud.PenaltyTime < 2.0;
+        rt.RacePenaltyTime = penalty ? hud.PenaltySeconds * 10f : 0f;
+        rt.RacePenaltyEventTime = hud.PenaltyTime;
+        rt.RacePenaltyReason = hud.PenaltyReason;
+        // The panel shows the frozen split while RaceCheckpointTime > 0, so it is fed only inside the 2 s window (QC
+        // racetimer.qc: a = bound(0, 2-(time-race_checkpointtime))); after it the running clock comes back.
+        rt.RaceCheckpointTime = hud.LastCheckpointTime > 0f && now - hud.LastCheckpointTime < 2.0 ? hud.LastCheckpointTime : 0.0;
+        rt.RaceCheckpoint = hud.LastCheckpoint;
+        rt.RaceTime = hud.LastSplit;
+        rt.RaceCheckpointSpeed = hud.LastSpeed;
+        rt.RacePreviousBestTime = hud.LastBestTime;
+        rt.RacePreviousBestName = hud.LastBestName;
+        rt.RaceCheckpointBestSpeed = hud.LastBestSpeed;
+        rt.RaceMyPreviousBestTime = hud.MyLastBestTime;
+
+        // QC race_SendStatus → cl_race.qc HUD_Mod_Race medal flash, five seconds from the filed record.
+        bool medal = RaceMedalShows(hud, now);
+        rt.RaceStatus = medal ? hud.MedalStatus : -1;
+        rt.RaceStatusName = hud.MedalName;
+        rt.RaceStatusRank = hud.MedalStatus > 0 && hud.MedalRank > 0 ? CountOrdinal(hud.MedalRank) : "";
+        rt.RaceStatusRankIsMine = true;                             // the watched racer set it
+        rt.RaceStatusTime = hud.MedalTime + RaceMedalSeconds;
+
+        // QC StoreCheckpointSplits: the whole list comes with the block, so it is rebuilt only when a new block arrives.
+        if (!ReferenceEquals(hud, _lastFedRaceHud))
         {
-            VortexArena.Common.Gameplay.Race.RaceState st = race.GetState(me!);
-            rt.RaceLapTime = st.LapStartTime;              // QC race_laptime: the lap-start baseline (count-up clock)
-            rt.RaceNextCheckpoint = st.NextCheckpoint < 0 ? 0 : st.NextCheckpoint;
-            rt.RacePenaltyAccumulator = st.PenaltyAccumulator * 10f; // panel reads tenths; RaceState keeps seconds
-
-            // QC RACE_NET_PENALTY_RACE / _QUALIFYING → racetimer.qc penalty line: show "PENALTY: Ns (reason)" for the
-            // ~2 s fade window after a penalty was imposed (panel reads tenths). Fades out on its own past the window.
-            if (st.LastPenaltyEventTime > 0f && (rt.Now - st.LastPenaltyEventTime) < 2.0)
-            {
-                rt.RacePenaltyTime = st.LastPenaltySeconds * 10f; // panel reads tenths; RaceState keeps seconds
-                rt.RacePenaltyEventTime = st.LastPenaltyEventTime;
-                rt.RacePenaltyReason = st.LastPenaltyReason;
-            }
-            else
-            {
-                rt.RacePenaltyTime = 0f;
-            }
-            // RaceCheckpoint (the frozen-split index) is set below from the last CROSSED checkpoint.
-
-            // QC race_SendTime → the racetimer split feed: the most-recent checkpoint crossing (race_checkpoint /
-            // race_time / race_checkpointtime) drives the frozen "Checkpoint N (+/-delta)" line. The delta is vs
-            // the per-checkpoint record (race_previousbesttime) + personal best (race_mypreviousbesttime). Times
-            // are kept in plain seconds (the port's RaceTimerPanel works in seconds, not TIME_ENCODE'd ints).
-            int lastCp = st.LastCrossedCheckpoint;
-            // The panel selects FROZEN-split vs ANTICIPATION/clock on RaceCheckpointTime > 0; feed the crossing
-            // stamp only within the 2s freeze window (QC racetimer.qc: a = bound(0, 2-(time-race_checkpointtime)))
-            // so after the split fades the panel reverts to the running clock + next-checkpoint anticipation.
-            double nowT = rt.Now;
-            bool frozen = st.LastCheckpointTime > 0f && (nowT - st.LastCheckpointTime) < 2.0;
-            rt.RaceCheckpointTime = frozen ? st.LastCheckpointTime : 0.0;
-            rt.RaceCheckpoint = lastCp < 0 ? 254 : lastCp;
-            rt.RaceTime = st.LastSplit;
-            rt.RaceCheckpointSpeed = st.LastCheckpointSpeed;
-            rt.RacePreviousBestTime = lastCp >= 0 ? race.CheckpointRecord(lastCp) : 0f;
-            rt.RacePreviousBestName = lastCp >= 0 ? race.CheckpointRecordHolder(lastCp) : "";
-            rt.RaceCheckpointBestSpeed = lastCp >= 0 ? race.CheckpointRecordSpeed(lastCp) : 0f;
-            rt.RaceMyPreviousBestTime = lastCp >= 0 && st.PersonalCheckpointRecords.TryGetValue(lastCp, out float mb) ? mb : 0f;
-
-            // QC the anticipation feed: the record split at the NEXT checkpoint (race_nextbesttime) + your own PB
-            // (race_mybesttime), so the panel can show the live delta while heading toward it.
-            int nextCp = st.NextCheckpoint < 0 ? 0 : st.NextCheckpoint;
-            rt.RaceNextBestTime = race.CheckpointRecord(nextCp);
-            rt.RaceNextBestName = race.CheckpointRecordHolder(nextCp);
-            rt.RaceMyBestTime = st.PersonalCheckpointRecords.TryGetValue(nextCp, out float nmb) ? nmb : 0f;
-
-            // QC StoreCheckpointSplits (racetimer.qc:276): on a NEW crossing, stash the split line for the
-            // Checkpoints panel (the persistent list). Fire once per crossing (track the last fed checkpoint +
-            // its stamp so a still-frozen split isn't re-stored every frame). A lap restart (cp back to start)
-            // clears the list (QC ClearCheckpointSplits on race_time == 0).
-            if (lastCp >= 0 && st.LastCheckpointTime > 0f
-                && (lastCp != _lastFedCheckpoint || st.LastCheckpointTime != _lastFedCheckpointTime))
-            {
-                _lastFedCheckpoint = lastCp;
-                _lastFedCheckpointTime = st.LastCheckpointTime;
-                float rec = race.CheckpointRecord(lastCp);
-                string label = lastCp == 0 ? "Finish line" : $"Checkpoint {lastCp}";
-                // delta vs the match record at this checkpoint (negative = ahead). With no record yet, show the
-                // bare label (StoreSplit with a 0 delta renders "+0.0").
-                float delta = rec > 0f ? st.LastSplit - rec : 0f;
-                cps.StoreSplit(lastCp, label, delta);
-            }
-            else if (st.LapStartTime > 0f && lastCp < 0)
-            {
-                cps.ClearSplits();   // QC ClearCheckpointSplits on a fresh lap (no crossing yet)
-                _lastFedCheckpoint = -2;
-            }
-            if (!cps.Visible) cps.Visible = true;
-
-            // QC race_SendStatus → cl_race.qc HUD_Mod_Race medal flash: when the LOCAL racer files a new record
-            // (Race.RecordFinishTime stamps LastRecordTime), raise the medal once. The status maps QC's
-            // race_SendStatus argument: 0 fail, 1 new time (PB, improved own rank), 2 new rank, 3 server record.
-            if (ReferenceEquals(race.LastRecordPlayer, me) && race.LastRecordTime > 0f
-                && race.LastRecordTime != _lastFedRecordTime)
-            {
-                _lastFedRecordTime = race.LastRecordTime;
-                VortexArena.Common.Gameplay.RaceRecordResult r = race.LastRecord;
-                int status = r.Kind switch
-                {
-                    VortexArena.Common.Gameplay.RaceRecordKind.Fail => 0,
-                    _ when r.IsServerRecord => 3,                                            // newpos == 1
-                    VortexArena.Common.Gameplay.RaceRecordKind.NewImproved => 1,            // improved own rank → new time
-                    _ => 2,                                                                  // NewSet / NewBroken → new rank
-                };
-                rt.RaceStatus = status;
-                rt.RaceStatusName = me!.NetName;
-                rt.RaceStatusRank = status > 0 && r.NewPos > 0 ? CountOrdinal(r.NewPos) : "";
-                rt.RaceStatusRankIsMine = true;                                              // the local racer set it
-                rt.RaceStatusTime = race.LastRecordTime + 5.0;                              // QC race_status_time = time + 5
-            }
-            else if (rt.RaceStatus >= 0 && rt.RaceStatusTime <= rt.Now)
-            {
-                rt.RaceStatus = -1; // QC: the flash expires after its 5s window
-            }
+            _lastFedRaceHud = hud;
+            cps.ClearSplits();
+            foreach ((int cp, float delta) in hud.Splits)
+                cps.StoreSplit(cp, cp == 0 ? "Finish line" : $"Checkpoint {cp}", delta);
         }
-        else
-        {
-            // CTS: a single timed run (RunStartTime is the count-up baseline); no per-checkpoint laps.
-            VortexArena.Common.Gameplay.Cts.CtsState st = cts!.GetState(me!);
-            rt.RaceLapTime = st.RunStartTime;
-            rt.RaceCheckpoint = 254;
-            rt.RaceNextCheckpoint = 254;                   // 254 = none (CTS has no next-checkpoint anticipation)
-            rt.RacePenaltyAccumulator = 0f;
-            rt.RaceCheckpointTime = 0.0;
-            if (cps.Visible) cps.Visible = false;          // CTS has no per-checkpoint split list
-
-            // QC race_SendStatus → cl_race.qc HUD_Mod_Race medal flash: when the LOCAL runner files a new record
-            // (Cts.FinishStage stamps LastRecordTime), raise the medal once — identical mapping to the Race branch
-            // (CTS forces g_race_qualifying=1, so its finish runs the same QC race_setTime → race_SendStatus path).
-            if (ReferenceEquals(cts.LastRecordPlayer, me) && cts.LastRecordTime > 0f
-                && cts.LastRecordTime != _lastFedRecordTime)
-            {
-                _lastFedRecordTime = cts.LastRecordTime;
-                VortexArena.Common.Gameplay.RaceRecordResult r = cts.LastRecord;
-                int status = r.Kind switch
-                {
-                    VortexArena.Common.Gameplay.RaceRecordKind.Fail => 0,
-                    _ when r.IsServerRecord => 3,                                            // newpos == 1
-                    VortexArena.Common.Gameplay.RaceRecordKind.NewImproved => 1,            // improved own rank → new time
-                    _ => 2,                                                                  // NewSet / NewBroken → new rank
-                };
-                rt.RaceStatus = status;
-                rt.RaceStatusName = me!.NetName;
-                rt.RaceStatusRank = status > 0 && r.NewPos > 0 ? CountOrdinal(r.NewPos) : "";
-                rt.RaceStatusRankIsMine = true;                                              // the local runner set it
-                rt.RaceStatusTime = cts.LastRecordTime + 5.0;                               // QC race_status_time = time + 5
-            }
-            else if (rt.RaceStatus >= 0 && rt.RaceStatusTime <= rt.Now)
-            {
-                rt.RaceStatus = -1; // QC: the flash expires after its 5s window
-            }
-        }
+        bool splits = hud.Kind == VortexArena.Net.ModeHudKind.Race; // CTS has no checkpoint split list
+        if (cps.Visible != splits) cps.Visible = splits;
         if (!rt.Visible) rt.Visible = true;
     }
 
-    // Per-frame StoreSplit de-dup: the last checkpoint index + its crossing stamp we already fed to the
-    // Checkpoints panel, so a still-frozen split (held for ~2s) isn't re-stored every render frame.
-    private int _lastFedCheckpoint = -2;
-    private float _lastFedCheckpointTime = -1f;
-    // The last record-attempt stamp we raised the medal flash for (so a frozen flash isn't re-triggered).
-    private float _lastFedRecordTime = -1f;
-    // Same de-dup for the mod-icon medal flash (separate from the split-timer flash so each panel fires once).
-    private float _lastFedModIconRecordTime = -1f;
+    private const double RaceMedalSeconds = 5.0; // QC race_status_time = time + 5
+
+    private static bool RaceMedalShows(VortexArena.Net.ModeHud hud, double now)
+        => hud.MedalStatus >= 0 && hud.MedalTime > 0f && now < hud.MedalTime + RaceMedalSeconds;
+
+    private VortexArena.Net.ModeHud? _lastFedRaceHud;
 
     /// <summary>QC <c>count_ordinal</c> (common/util.qc): 1 → "1st", 2 → "2nd", 3 → "3rd", 11..13 → "Nth".</summary>
     private static string CountOrdinal(int n)
@@ -7441,7 +7379,7 @@ public sealed partial class NetGame : Node3D
         crosshair.Now = _renderClock;
         bool show = _lastHudPlayer is not null
             && _client.Health > 0 && !LocalDeadNow()
-            && !_client.MatchIntermission && !_client.IsObserving
+            && !_client.MatchIntermission && (_spectatorCam is not null ? ReplayAtPlayersEye : !_client.IsObserving)
             && _scoreboard?.Active != true && !_fullHud.MinigameMenu.IsOpen
             && _client.ActiveViewLocation is null && !_fullHud.Vehicle.InVehicle
             && !ObserverCamera.Active && CvarOr(cvars, "cl_lockview", 0f) == 0f
@@ -7787,7 +7725,9 @@ public sealed partial class NetGame : Node3D
         InfoMessagesPanel im = _fullHud.InfoMessages;
         // In the editor, jump flies you upward and PLAYTEST is its own toggle, so the stock join hint would be
         // pointing at the wrong key. The editor panel carries the real binding.
-        im.SuppressJoinHint = IsEditorGametype;
+        im.SuppressJoinHint = IsEditorGametype || IsReplay; // a replay has nothing to join
+        im.ReplayHint = !IsReplay ? null : VideoCaptureHook.Active ? ""
+            : "^3Click^1: player  ^31^1: view  ^3F^1: fly  ^3Tab^1: cursor";
         im.RespawnStat = _client.RespawnTimeStat;
         im.NetServerTime = _client.LatestServerTime;
 
@@ -7796,10 +7736,11 @@ public sealed partial class NetGame : Node3D
         im.IsSpectating = spectating;
         if (spectating)
         {
-            int sid = _client.SpectatingNetId;
+            // A local replay's camera owns the follow, so the server still calls us an observer.
+            int sid = LocalReplayHudFollowId is > 0 and var watched ? watched : _client.SpectatingNetId;
             im.SpectatingName = sid == 0
                 ? ""
-                : _server?.PlayerByNetId(sid)?.NetName ?? (clanArena ? ResolveScoreboardName(sid) : "");
+                : _server?.PlayerByNetId(sid)?.NetName ?? (clanArena || IsReplay ? ResolveScoreboardName(sid) : "");
         }
 
         // ENTCS_SPEC_IN_SCOREBOARD means the observer still has a participating score row.
@@ -7959,6 +7900,7 @@ public sealed partial class NetGame : Node3D
         // makes hud_panel_scoreboard_fadeinspeed/fadeoutspeed actually animate on the live path.
         if (_scoreboard.Active != show)
             _scoreboard.Active = show;
+        _scoreboard.HoverNetId = ReplayPointing ? _scoreboard.PlayerAt(_scoreboard.GetLocalMousePosition()) : 0;
         // QC Scoreboard_Draw re-runs HUD_Panel_LoadCvars + its centered-slab geometry EVERY draw — so must we,
         // or the board keeps a rect computed for a stale viewport (see LayoutScoreboard).
         LayoutScoreboard();
@@ -8208,6 +8150,12 @@ public sealed partial class NetGame : Node3D
         if (_fullHud is null || _client is null)
             return;
         ModIconsPanel panel = _fullHud.ModIcons;
+        // Race / CTS / Assault have no GametypeStatusBlock kind: their icon is the watched player's own ModeHud.
+        if (_client.LatestModeHud is { } hud)
+        {
+            UpdateModeHudIcon(panel, hud);
+            return;
+        }
         VortexArena.Net.GametypeStatusBlock.Decoded? ms = _client.LatestModeStatus;
         if (ms is null)
         {
@@ -8281,64 +8229,35 @@ public sealed partial class NetGame : Node3D
                 break;
         }
 
-        // Race/CTS mod-icon (QC HUD_Mod_Race, cl_race.qc:59-164): not sent via GametypeStatusBlock (Race/CTS have
-        // no team-objective pack), so fall back to reading the live server gametype directly when on a listen server.
-        // Feeds the personal-best (local racer's rank-1 record from RaceRecords), server record, and the latest
-        // medal-flash status derived from the same Race.LastRecord that UpdateRacePanels already uses.
-        // QC guard: only show when the primary score column is SFL_TIME and it is NOT a team race
-        // (QC "if(!(scores_flags(ps_primary) & SFL_TIME) || teamplay)").
-        if (panel.Mode == ModIconsPanel.ModIconsMode.None)
-        {
-            VortexArena.Common.Gameplay.GameType? sgt = _serverWorld?.GameType;
-            Player? me = LocalServerPlayer;
-            var raceGt = sgt as VortexArena.Common.Gameplay.Race;
-            var ctsGt  = sgt as VortexArena.Common.Gameplay.Cts;
-            if ((raceGt is not null || ctsGt is not null) && me is not null && !_client!.IsObserving)
-            {
-                // QC: only show for non-team qualifying/CTS (SFL_TIME primary and !teamplay).
-                bool teamRace = raceGt is not null && raceGt.RaceTeams >= 2;
-                bool qualifying = raceGt is not null && raceGt.Qualifying;
-                bool show2 = qualifying || ctsGt is not null || (raceGt is not null && !teamRace);
-                if (show2)
-                {
-                    panel.Mode = ModIconsPanel.ModIconsMode.Race;
-
-                    // QC crecordtime (ClientProgsDB): the local racer's personal best = their own rank in the
-                    // server's per-map top-99, identified by PersistentId (UID). 0 = no personal best yet.
-                    string mapName  = raceGt?.MapName ?? ctsGt!.MapName;
-                    string recType  = raceGt?.RecordType ?? ctsGt!.RecordType;
-                    panel.RaceModIconPb = VortexArena.Common.Gameplay.RaceRecords.ReadPersonalBest(mapName, recType, me.PersistentId);
-
-                    // QC race_server_record (RACE_NET_SERVER_RECORD): rank-1 time for this map.
-                    panel.RaceModIconServerRecord = raceGt?.ServerRecord ?? ctsGt!.ServerRecord;
-
-                    // QC race_SendStatus → race_status / race_status_name / race_status_time: the medal flash.
-                    // Reuse the same stamp+player reference that UpdateRacePanels uses for the split-timer panel so
-                    // both panels flash on the same event without double-counting.
-                    float lastRecT = raceGt?.LastRecordTime ?? ctsGt!.LastRecordTime;
-                    VortexArena.Common.Gameplay.Player? lastRecP = raceGt?.LastRecordPlayer ?? ctsGt!.LastRecordPlayer;
-                    if (ReferenceEquals(lastRecP, me) && lastRecT > 0f && lastRecT != _lastFedModIconRecordTime)
-                    {
-                        _lastFedModIconRecordTime = lastRecT;
-                        VortexArena.Common.Gameplay.RaceRecordResult r = raceGt?.LastRecord ?? ctsGt!.LastRecord;
-                        int statusMi = r.Kind switch
-                        {
-                            VortexArena.Common.Gameplay.RaceRecordKind.Fail => 0,
-                            _ when r.IsServerRecord => 3,
-                            VortexArena.Common.Gameplay.RaceRecordKind.NewImproved => 1,
-                            _ => 2,
-                        };
-                        panel.RaceModIconStatus = statusMi;
-                        panel.RaceModIconStatusName = me.NetName;
-                        panel.RaceModIconStatusRankIsMine = true;
-                    }
-                }
-            }
-        }
-
         panel.MyTeam = ms.MyTeamIndex;
         if (ms.TeamCount > 0) panel.TeamCount = ms.TeamCount;
         bool show = panel.Mode != ModIconsPanel.ModIconsMode.None;
+        if (panel.Visible != show)
+            panel.Visible = show;
+    }
+
+    /// <summary>The Race / CTS records and medal (QC HUD_Mod_Race: a mode ranked by time and not a team race), or the
+    /// Assault role.</summary>
+    private void UpdateModeHudIcon(ModIconsPanel panel, VortexArena.Net.ModeHud hud)
+    {
+        bool show = true;
+        if (hud.Kind == VortexArena.Net.ModeHudKind.Assault)
+        {
+            panel.Mode = ModIconsPanel.ModIconsMode.Assault;
+            panel.AssaultStatus = hud.AssaultRole;
+        }
+        else
+        {
+            double now = _client!.LatestServerTime;
+            panel.Mode = ModIconsPanel.ModIconsMode.Race;
+            panel.RaceModIconPb = hud.PersonalBest;
+            panel.RaceModIconServerRecord = hud.ServerRecord;
+            panel.RaceModIconStatus = RaceMedalShows(hud, now) ? hud.MedalStatus : -1;
+            panel.RaceModIconStatusName = hud.MedalName;
+            panel.RaceModIconStatusRankIsMine = true;
+            panel.RaceModIconStatusRemaining = hud.MedalTime + RaceMedalSeconds - now;
+            show = hud.ShowRecords;
+        }
         if (panel.Visible != show)
             panel.Visible = show;
     }
@@ -8472,6 +8391,16 @@ public sealed partial class NetGame : Node3D
             && string.Equals(BindInput.ResolvePress(@event), "cl_cmd hud minigame", StringComparison.OrdinalIgnoreCase))
         {
             RunBoundCommand("cl_cmd hud minigame");
+            GetViewport().SetInputAsHandled();
+            return;
+        }
+
+        // Replay, Tab held: a click on a scoreboard row follows that player. Mouse buttons never reach the binds here.
+        if (ReplayPointing && @event is InputEventMouseButton pick)
+        {
+            if (pick is { Pressed: true, ButtonIndex: MouseButton.Left }
+                && _scoreboard.PlayerAt(_scoreboard.GetGlobalTransformWithCanvas().AffineInverse() * pick.Position) is var picked and not 0)
+                RunCommand?.Invoke(FormattableString.Invariant($"camera_follow {picked}"));
             GetViewport().SetInputAsHandled();
             return;
         }
@@ -14051,12 +13980,17 @@ public sealed partial class NetGame : Node3D
     /// needs an actual visible pointer for hover/click selection, just like the other HUD
     /// menus. Without this check the FPS mouse capture is reasserted on every frame of
     /// voting and its mouse navigation becomes effectively invisible (issue #38).</summary>
+    /// <summary>The scoreboard key is held in a replay (or on a relay): the mouse is a cursor for the player rows and
+    /// the control bar instead of looking around.</summary>
+    private bool ReplayPointing => _replayBar is { Visible: true } && BindTable.ShowScores && !VideoCaptureHook.Active;
+
     private bool UiOwnsCursor => _fullHud?.MapVote.Visible == true
                                  || MinigameMenuOpen || QuickMenuOpen || _radar is { Clickable: true }
                                  || (_editorOrtho?.IsOpen ?? false) || EditorMenuOpen || EditorDialogOpen
                                  || EditorSettingsOpen
                                  || (_editorHudShell?.PointerVisible ?? false)
                                  || (_editorHudShell?.IsAnyOverlayOpen ?? false)
+                                 || ReplayPointing // Tab in a replay: click a player, drag the seek bar
                                  || CampathEditorPointing; // [T75] the camera-path editor panel (NetGame.CampathEditor.cs)
 
     /// <summary>True while the unified Map Editor Settings dialog is open (backlog S1).</summary>
@@ -14636,7 +14570,7 @@ public sealed partial class NetGame : Node3D
         if (active != _inputActive)
         {
             _inputActive = active;
-            if (!active) { BindTable.ReleaseAll(); _attackHeld = false; }
+            if (!active) { BindTable.ReleaseAll(keepShowScores: ReplayPointing); _attackHeld = false; }
         }
 
         float forward = 0f, side = 0f, up = 0f;

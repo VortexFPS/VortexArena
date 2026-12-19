@@ -93,6 +93,23 @@ public class SpectatorOnlyJoinTests
     }
 
     [Fact]
+    public void A_Watch_Only_World_Gives_Nobody_A_Body()
+    {
+        GameWorld world = World();
+        Api.Cvars.Set("sv_spectate", "0"); // the listen host's setting, which autojoins
+        world.Clients.WatchOnly = true;    // a replay
+        Player p = world.Clients.ClientConnect(isBot: false, netName: "viewer").Player;
+        for (int i = 0; i < 400; i++)
+        {
+            world.Frame(SimulationLoop.TicRate);
+            world.Clients.ObserverOrSpectatorThink(p, jumpHeld: i % 2 == 0, attackHeld: false);
+        }
+        world.Commands.Execute("join", isServerConsole: false, caller: p);
+        Assert.False(world.Clients.Join(p));
+        Assert.True(p.IsObserver);
+    }
+
+    [Fact]
     public void SpectatorOnly_DoesNotTakeASeat()
     {
         GameWorld world = World();

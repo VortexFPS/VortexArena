@@ -712,7 +712,7 @@ public sealed class DemoPlayback : IReplayEntitySource, IReplayStateSource, IRep
             return;
         // [T78 recorder gaps] A channel this build does not know comes from a newer recorder: skip it (the format's
         // additive rule), and say so once rather than calling the file malformed.
-        if (channel > DemoStateChannel.PlayerView)
+        if (channel > DemoStateChannel.OnslaughtDestruction)
         {
             if (_malformedStateLogged.Add(channel))
                 Log?.Invoke($"[DemoPlayback] skipping recorded state channel {(byte)channel} (a newer build's; this one does not show it)");

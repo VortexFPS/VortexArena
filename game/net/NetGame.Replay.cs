@@ -61,7 +61,7 @@ public sealed partial class NetGame : Node3D
     internal static string? PendingReplayDemo;
 
     /// <summary>This listen server is a demo replay host (entities injected from a recording).</summary>
-    private bool IsReplay => !string.IsNullOrEmpty(_replayDemoPath) || _relayHost is not null; // [T80] a relay host replays its stream
+    internal bool IsReplay => !string.IsNullOrEmpty(_replayDemoPath) || _relayHost is not null; // [T80] a relay host replays its stream
 
     /// <summary>
     /// [T63] Configure this node as a DEMO REPLAY host (planning/specs/demo-replay-and-spectator.md §10): a
@@ -352,6 +352,7 @@ public sealed partial class NetGame : Node3D
            && VortexArena.Net.Demo.DemoLiveState.ControlWaypoints == (byte)NetControl.Waypoints // [T78 recorder gaps]
            && VortexArena.Net.Demo.DemoLiveState.ControlItemsTime == (byte)NetControl.ItemsTime
            && VortexArena.Net.Demo.DemoLiveState.ControlMapVote == (byte)NetControl.MapVote
+           && VortexArena.Net.ModeHud.Control == (byte)NetControl.ModeHud
            && ReplayFollowWire.ControlReplayFollow == (byte)NetControl.ReplayFollow;
 
     // =====================================================================================
@@ -391,6 +392,7 @@ public sealed partial class NetGame : Node3D
                     BeginReplayVisuals(playback); // [T65]
                     _replayTriggerDriver = new ReplayTriggerDriver(_replayTriggers, playback);
                     _server.ReplaySource = playback;
+                    _serverWorld.Clients.WatchOnly = true; // nobody gets a body in a replay world
                     GD.Print($"[NetGame] replaying demo '{_replayDemoPath}' "
                              + $"(map '{playback.Header.MapName}', {playback.DurationSeconds:0.0}s, "
                              + $"{playback.Header.Roster.Count} recorded players).");

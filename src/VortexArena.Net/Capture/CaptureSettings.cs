@@ -92,6 +92,7 @@ public readonly record struct CaptureSize(int Width, int Height)
 /// <list type="bullet">
 ///   <item><c>auto</c> (default) — follow the first recorded player, or free-fly when the demo has none.</item>
 ///   <item><c>follow:&lt;id|name&gt;</c> — follow a recorded player (roster net id or name).</item>
+///   <item><c>firstperson:&lt;id|name&gt;</c> — through that player's own eyes.</item>
 ///   <item><c>freefly</c> / <c>freefly:&lt;x y z pitch yaw&gt;</c> — a fixed free camera (at that Quake-space pose).</item>
 ///   <item><c>director:&lt;name&gt;</c> — any registered camera director (<c>camera_director list</c>; the action
 ///   camera T79 lands here without a capture change).</item>
@@ -115,13 +116,12 @@ public readonly record struct CaptureView(CaptureViewKind Kind, string Argument)
         switch (head)
         {
             case "follow" or "firstperson" or "chase":
-                // firstperson needs per-player view angles (format v3, T78); until then it is the same Follow.
                 if (arg.Length == 0)
                 {
                     error = $"capture view '{s}' needs a player: {head}:<net id|name>";
                     return false;
                 }
-                view = new CaptureView(CaptureViewKind.Follow, arg);
+                view = new CaptureView(head == "firstperson" ? CaptureViewKind.FirstPerson : CaptureViewKind.Follow, arg);
                 return true;
             case "freefly" or "free":
                 if (arg.Length > 0 && !TryParsePose(arg, out _))
@@ -145,7 +145,7 @@ public readonly record struct CaptureView(CaptureViewKind Kind, string Argument)
                 view = new CaptureView(CaptureViewKind.Script, arg);
                 return true;
             default:
-                error = $"unknown capture view '{s}' (auto, follow:<who>, freefly[:x y z pitch yaw], director:<name>, script:<path.xgcs>)";
+                error = $"unknown capture view '{s}' (auto, follow:<who>, firstperson:<who>, freefly[:x y z pitch yaw], director:<name>, script:<path.xgcs>)";
                 return false;
         }
     }
@@ -169,6 +169,7 @@ public readonly record struct CaptureView(CaptureViewKind Kind, string Argument)
     {
         CaptureViewKind.Auto => "auto",
         CaptureViewKind.Follow => $"follow:{Argument}",
+        CaptureViewKind.FirstPerson => $"firstperson:{Argument}",
         CaptureViewKind.FreeFly => Argument.Length == 0 ? "freefly" : $"freefly:{Argument}",
         CaptureViewKind.Director => $"director:{Argument}",
         _ => $"script:{Argument}",
@@ -182,6 +183,7 @@ public enum CaptureViewKind
     FreeFly,
     Director,
     Script,
+    FirstPerson,
 }
 
 /// <summary>[T65] The <c>--capture-script</c> check: a <c>.xgcs</c> path (cinematic-playback-scripts.md §8). Whether

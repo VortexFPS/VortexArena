@@ -482,7 +482,7 @@ ticks as the replay host does, and carries the v3 view angles; `DemoPlayback.Dem
 render clock back to demo time. See cinematic-playback-scripts.md §13.)*
 
 **Refactored modes.** FreeFly and Follow are now `FreeFlyDirector`/`FollowDirector`; `SpectatorCamera` is only the
-replay's input source and render target (mouse look, movement binds, F cycles `FollowedId`). Behaviour is unchanged
+replay's input source and render target (mouse look, movement binds, clicks cycle `FollowedId`, F is free flight). Behaviour is unchanged
 except: Follow samples at `ctx.Time`, the entity render clock the renderer draws at (numerically the
 `LatestServerTime` the old code hard-coded — the director no longer hard-codes a clock, and `ClientEntityView` reads
 the same `RemoteRenderTime` property);
@@ -1670,19 +1670,17 @@ stream id (format v3, T78).
   tapped above, plus the entity set, effects, broadcast sounds and notifications. The recorder-gaps pass
   (2026-12-17) closed the mode HUD, the followed player's HUD, item timers, waypoints, attached damage and the
   map vote, in the recorder, so the relay carries them with no relay code (`RelayLiveStateTests`). **Still open**
-  (not in the owner's list for that pass): `ClientInit` constants, warpzone state, `OnslaughtDestruction`, the
+  (not in the owner's list for that pass): `ClientInit` constants, warpzone state, the
   team-wide targeted notifications, `bprint` notices, and in the followed HUD the accuracy table, view punch and
   view location; each needs a channel or event of its own, added to the recorder rather than to the uplink. The relay host
   sends its own `ClientInit` and warpzone state from the map it loaded, which covers the static half of those
   two. Id 18 is now `Marker`; no `MatchBlock` message is planned.
-  **Mode panels the owner listed that are not closed**, because no remote client receives them live either, so a
-  spectator has nothing to record: `GametypeStatusBlock` has no Onslaught, Assault or Race kind. What a live
-  spectator does see of those modes is recorded: Onslaught's control points and generators and Assault's objectives
-  as waypoint sprites (channel 7) and entity health, Onslaught's power lines (channel 4); Onslaught's generator
-  destruction camera is the open `OnslaughtDestruction` above. The Race / CTS timer and checkpoint panels
-  (`NetGame.UpdateRacePanels`) and the Race mod icon are fed only on a listen host from its own racing
-  `LocalServerPlayer` and are hidden for observers, so they need a networked per-player race state first (a
-  `GametypeStatusBlock` kind or an owner-block tail), which the recorder would then pick up like the others.
+  **Mode panels (closed 2026-12-19).** Race, CTS and Assault now have a per-player block (`ModeHud`,
+  `NetControl.ModeHud` = 44), sent live to the player and their spectators and recorded as keyed channel 10
+  (`PlayerModeHud`): lap timer, checkpoint splits, records, and the Assault role. It is not a
+  `GametypeStatusBlock` kind, because older clients cannot skip an unknown kind inside the snapshot. Onslaught has
+  no panel of its own in Xonotic; its generator destruction sequence is recorded as channel 11
+  (`OnslaughtDestruction`) and sent again after a seek. Older builds skip both channels.
 
 ### 18.11 Testing
 
@@ -1731,8 +1729,7 @@ stream id (format v3, T78).
   viewer's replay keys (it is a replay-host command; the shipped keys apply), and a local replay's bar draws no
   marker ticks (`DemoPlayback` does not implement `IReplayTimelineMarks`; a one-adapter follow-up).
 - **Untapped messages** (§18.10): the same gaps as demos; the recorder-gaps pass (2026-12-17) closed all but
-  `ClientInit`, warpzone state, `OnslaughtDestruction` and the targeted notifications, plus the Race / CTS panels
-  and Onslaught / Assault mode icons that no remote client receives live yet. A relay viewer now follows
+  `ClientInit`, warpzone state and the targeted notifications (the mode panels followed on 2026-12-19). A relay viewer now follows
   a player with that player's HUD (`camera_follow`, +attack / +attack2).
 - **Encryption** of the uplink (§18.8): unchanged, still not encrypted.
 

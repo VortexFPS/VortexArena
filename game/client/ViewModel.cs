@@ -1115,7 +1115,9 @@ public partial class ViewModel : Node3D
     //  Per-frame: decay the flash, recover recoil, drive follow/lean/bob sway
     // =================================================================================================
 
-    public override void _Process(double delta)
+    public override void _Process(double delta) => TickFrame(delta);
+
+    public void TickFrame(double delta)
     {
         using var _vmScope = VortexArena.Game.Client.FrameProfiler.Scope("viewmodel"); // [profiling] viewmodel sway/anim
         // #30 slowmo/pause: the whole viewmodel animation set (flash decay, recoil recovery, switch slide, sway,
@@ -1168,9 +1170,15 @@ public partial class ViewModel : Node3D
     /// and cl_viewmodel_alpha / cl_viewmodel_alpha_min (continuous opacity, applied to the model materials). All
     /// are cheap dictionary reads from the shared client cvar store (the same store the in-game console writes).
     /// </summary>
+    private int _vmCvarVer = int.MinValue;
+
     private void RefreshCvars()
     {
         VortexArena.Common.Services.ICvarService cv = VortexArena.Game.Menu.MenuState.Cvars;
+        int ver = cv.ChangeVersion;
+        if (ver != 0 && ver == _vmCvarVer)
+            return;
+        _vmCvarVer = ver;
 
         // cl_gunalign: 3 = right (default), 4 = left, 1/2 = center. Rebuild the rest placement when it changes.
         int align = (int)CvarFloat(cv, "cl_gunalign", GunAlign);

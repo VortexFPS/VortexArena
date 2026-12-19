@@ -38,6 +38,8 @@ public partial class ProjectileRenderer : Node3D
         public Node3D? Body;                  // the mesh/sprite that spins/tumbles (child of Root)
         public List<GpuParticles3D> Trails = new(); // continuous exhaust/glow layers (empty for trailless kinds)
         public OmniLight3D? Light;            // dynamic point light (rockets/plasma/fireball)
+        public VortexArena.Game.Audio.DpLoopEmitter? DpLoop; // pooled DarkPlaces looping fly sound (null when none)
+        public bool Poolable;                 // true when safe to recycle on OnRemove (no legacy GpuParticles3D trails)
         public PType Type;
         public Vector3 SpinDegPerSec;         // local tumble/roll rate (QC avelocity / Projectile_Draw rot)
         public Vector3 LastPos;               // for velocity-from-motion when Entity.Velocity is unset
@@ -61,6 +63,8 @@ public partial class ProjectileRenderer : Node3D
     private const float ElectroOrbLifetime = 4f;
 
     private readonly Dictionary<int, Visual> _visuals = new();
+    private readonly Dictionary<PType, Stack<Visual>> _pool = new();
+    private const int MaxPooledPerType = 16;
 
     /// <summary>Reused per-frame iteration buffer so <see cref="Process"/> never allocates a snapshot list.</summary>
     private readonly List<Visual> _iterBuffer = new();
@@ -127,6 +131,53 @@ public partial class ProjectileRenderer : Node3D
 
         PType type = ProjectileCatalog.Classify(entity);
         ProjectileCatalog.Desc desc = ProjectileCatalog.DescOf(type);
+        Vector3 startPos = Coords.ToGodot(entity.Origin);
+
+        // Fast-path: recycle a pooled Visual of the same projectile type (0 Node3D/Model/OmniLight3D/QueueFree
+        // churn during combat bursts!).
+        if (type != PType.RocketMinstaLaser && _pool.TryGetValue(type, out Stack<Visual>? stack) && stack.Count > 0)
+        {
+            Visual? recycled = null;
+            while (stack.Count > 0)
+            {
+                Visual cand = stack.Pop();
+                if (GodotObject.IsInstanceValid(cand.Root))
+                {
+                    recycled = cand;
+                    break;
+                }
+            }
+            if (recycled is not null)
+            {
+                recycled.Entity = entity;
+                recycled.Type = type;
+                recycled.SpinDegPerSec = desc.SpinDegPerSec;
+                recycled.LastPos = startPos;
+                recycled.TrailPos = entity.Origin;
+                recycled.DeathTime = type == PType.Electro ? Now() + ElectroOrbLifetime : 0f;
+                recycled.Predictor.Spawn(entity.Origin, entity.Velocity);
+                recycled.Root.Position = startPos;
+                if (recycled.Body is not null && GodotObject.IsInstanceValid(recycled.Body))
+                {
+                    recycled.Body.Rotation = Vector3.Zero;
+                    recycled.Body.Scale = desc.ModelScale is > 0f and not 1f ? Vector3.One * desc.ModelScale : Vector3.One;
+                }
+                ApplyCrylinkAlpha(recycled, 1f);
+                recycled.Root.Visible = true;
+                OrientToVelocity(recycled.Root, entity, null, type);
+                if (recycled.Light is not null && GodotObject.IsInstanceValid(recycled.Light))
+                {
+                    recycled.Light.LightColor = desc.GlowColor;
+                    LightBudget.SetOwnerVisible(recycled.Light, true);
+                }
+                if (recycled.DpLoop is not null && GodotObject.IsInstanceValid(recycled.DpLoop))
+                    recycled.DpLoop.StartLoop();
+                _visuals[entity.Index] = recycled;
+                entity.Presence ??= new ProjectilePresence(recycled.Root);
+                return recycled;
+            }
+        }
+
         var root = new Node3D { Name = $"proj#{entity.Index}_{type}" };
 
         // The real model (rocket.md3 / grenademodel.md3) when the host wired a factory and the content is
@@ -169,8 +220,8 @@ public partial class ProjectileRenderer : Node3D
         LightBudget.Register(light, LightBudget.Role.Dynamic);
         if (light is not null) root.AddChild(light);
 
-        Vector3 startPos = Coords.ToGodot(entity.Origin);
-        root.Position = startPos;
+        Vector3 startPos2 = startPos;
+        root.Position = startPos2;
 
         AddChild(root);
 
@@ -182,8 +233,10 @@ public partial class ProjectileRenderer : Node3D
         OrientToVelocity(root, entity, null, type);
 
         // Looping fly sound (QC loopsound): rocket/electro/fireball/seeker/vehicle rockets.
+        VortexArena.Game.Audio.DpLoopEmitter? dpLoop = null;
+        bool nonDpAudioAttached = false;
         if (LoopSounds && !string.IsNullOrEmpty(desc.LoopSound))
-            AttachLoopSound(root, desc.LoopSound!);
+            dpLoop = AttachLoopSound(root, desc.LoopSound!, out nonDpAudioAttached);
 
         var visual = new Visual
         {
@@ -192,9 +245,11 @@ public partial class ProjectileRenderer : Node3D
             Body = body,
             Trails = trails,
             Light = light,
+            DpLoop = dpLoop,
+            Poolable = trails.Count == 0 && !nonDpAudioAttached && type != PType.RocketMinstaLaser,
             Type = type,
             SpinDegPerSec = desc.SpinDegPerSec,
-            LastPos = startPos,
+            LastPos = startPos2,
             Predictor = predictor,
             SegmentTrail = segmentTrail,
             TrailPos = entity.Origin,
@@ -298,6 +353,21 @@ public partial class ProjectileRenderer : Node3D
             t.Timeout += () => { if (GodotObject.IsInstanceValid(trailRef)) trailRef.QueueFree(); };
         }
 
+        if (v.Poolable && GodotObject.IsInstanceValid(v.Root))
+        {
+            if (!_pool.TryGetValue(v.Type, out Stack<Visual>? stack))
+                _pool[v.Type] = stack = new Stack<Visual>(MaxPooledPerType);
+            if (stack.Count < MaxPooledPerType)
+            {
+                v.DpLoop?.StopLoop();
+                if (v.Light is not null && GodotObject.IsInstanceValid(v.Light))
+                    LightBudget.SetOwnerVisible(v.Light, false);
+                v.Root.Visible = false;
+                stack.Push(v);
+                return;
+            }
+        }
+
         if (GodotObject.IsInstanceValid(v.Root))
             v.Root.QueueFree();
     }
@@ -312,10 +382,11 @@ public partial class ProjectileRenderer : Node3D
     //  Per-frame follow / interpolation
     // =================================================================================================
 
-    public override void _Process(double delta)
-    {
-        Process((float)delta);
-    }
+    public override void _ExitTree() => _pool.Clear();
+
+    public override void _Process(double delta) => TickFrame(delta);
+
+    public void TickFrame(double delta) => Process((float)delta);
 
     /// <summary>Advance every visual toward its entity's current Quake origin (call once per frame).</summary>
     public void Process(float delta)
@@ -779,16 +850,28 @@ public partial class ProjectileRenderer : Node3D
     }
 
     /// <summary>Attach a looping spatial fly sound to the projectile root (QC <c>loopsound</c>). Graceful miss.</summary>
-    private void AttachLoopSound(Node3D root, string sample)
+    private VortexArena.Game.Audio.DpLoopEmitter? AttachLoopSound(Node3D root, string sample, out bool nonDpAudioAttached)
     {
+        nonDpAudioAttached = false;
         // snd_darkplaces 1: QC loopsound(proj, CH_SHOTS_SINGLE, sample, VOL_BASE, ATTEN_NORM) as a looping channel
         // of DarkPlaces' mixer that rides the projectile (game/audio/DpLoopEmitter.cs).
         if (VortexArena.Game.Audio.DpNative.Active && VortexArena.Game.Audio.DpNative.Bank(DpAudioLoader ?? AudioLoader) is { } bank)
         {
             if (bank.Get(sample, forPlay: true) is { Failed: false } sfx)
-                root.AddChild(new VortexArena.Game.Audio.DpLoopEmitter { Name = "FlySound", Sfx = sfx, Volume = 0.7f, Attenuation = 0.5f });
-            return;
+            {
+                var emitter = new VortexArena.Game.Audio.DpLoopEmitter { Name = "FlySound", Sfx = sfx, Volume = 0.7f, Attenuation = 0.5f };
+                root.AddChild(emitter);
+                return emitter;
+            }
+            return null;
         }
+        nonDpAudioAttached = true;
+        AttachLegacyLoopSound(root, sample);
+        return null;
+    }
+
+    private void AttachLegacyLoopSound(Node3D root, string sample)
+    {
         AudioStream? stream = LoadLoopStream(sample);
         if (stream is null)
             return;

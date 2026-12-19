@@ -21,8 +21,22 @@ public sealed partial class DpLoopEmitter : Node3D
 
     public override void _Ready()
     {
-        if (Sfx is null) return;
-        _channel = DpAudio.Instance.Sound.StartSound(-1, 0, Sfx, Coords.ToQuake(GlobalPosition), Volume, Attenuation, 0f, DpSoundSystem.ChannelFlagForceLoop, Speed);
+        StartLoop();
+    }
+
+    public void StartLoop()
+    {
+        if (Sfx is null) { SetProcess(false); return; }
+        if (!Alive)
+            _channel = DpAudio.Instance.Sound.StartSound(-1, 0, Sfx, Coords.ToQuake(GlobalPosition), Volume, Attenuation, 0f, DpSoundSystem.ChannelFlagForceLoop, Speed);
+        SetProcess(true);
+    }
+
+    public void StopLoop()
+    {
+        if (Alive) DpAudio.Instance.Sound.StopChannel(_channel);
+        _channel = -1;
+        SetProcess(false);
     }
 
     public override void _Process(double delta)
@@ -38,9 +52,5 @@ public sealed partial class DpLoopEmitter : Node3D
         if (Alive) DpAudio.Instance.Sound.SetChannelVolume(_channel, volume);
     }
 
-    public override void _ExitTree()
-    {
-        if (Alive) DpAudio.Instance.Sound.StopChannel(_channel);
-        _channel = -1;
-    }
+    public override void _ExitTree() => StopLoop();
 }

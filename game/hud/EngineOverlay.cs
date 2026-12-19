@@ -44,6 +44,7 @@ public partial class EngineOverlay : CanvasLayer
     public override void _Process(double delta)
     {
         using var _scope = VortexArena.Game.Client.FrameProfiler.Scope("engineoverlay");
+        Fps.DriveFrame(delta);
         // The self-managed panels take the full viewport as their layout rect (what Hud._Process passes them);
         // FpsPanel right-aligns against that rect's edge. Resolving it every frame is what keeps the readout
         // pinned to the corner across a resolution change.

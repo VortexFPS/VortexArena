@@ -94,7 +94,9 @@ public sealed partial class WorldPvsCuller : Node
         if (Instance == this) Instance = null;
     }
 
-    public override void _Process(double delta)
+    public override void _Process(double delta) => TickFrame(delta);
+
+    public void TickFrame(double delta)
     {
         using var _prof = VortexArena.Game.Client.FrameProfiler.Scope("world.pvscull");
         bool enabled = VortexArena.Game.Menu.MenuState.Cvars.GetFloat("r_pvs_cull") != 0f;

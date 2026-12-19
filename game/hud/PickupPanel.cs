@@ -134,7 +134,7 @@ public partial class PickupPanel : HudPanel
         return age >= displayTime - fadeOut;
     }
 
-    public override void _Process(double delta)
+    public override void DriveFrame(double delta)
     {
         // Guard against a NaN/negative frame delta (paused/odd clock) corrupting our monotonic clock.
         if (double.IsFinite(delta) && delta > 0d) _now += delta;

@@ -120,7 +120,7 @@ public partial class PressedKeysPanel : HudPanel
         return false;
     }
 
-    public override void _Process(double delta)
+    public override void DriveFrame(double delta)
     {
         // Driven via HudManager + NeedsRedraw; avoid forcing unconditional per-frame redraws while self-blanked.
     }

@@ -323,7 +323,7 @@ public partial class CenterPrintPanel : HudPanel
     //  Per-frame update (QC: the expire/countdown bookkeeping done inside the draw loop)
     // =====================================================================================
 
-    public override void _Process(double delta)
+    public override void DriveFrame(double delta)
     {
         _now += delta;
 

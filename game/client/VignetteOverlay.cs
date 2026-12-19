@@ -177,7 +177,9 @@ public partial class VignetteOverlay : CanvasLayer
             _dirty = true;
     }
 
-    public override void _Process(double delta)
+    public override void _Process(double delta) => TickFrame(delta);
+
+    public void TickFrame(double delta)
     {
         if (!_dirty && _hasLast)
             return;

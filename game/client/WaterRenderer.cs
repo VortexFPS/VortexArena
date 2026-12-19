@@ -105,13 +105,30 @@ public sealed partial class WaterRenderer : Node
     private int _scannedGeneration = -1, _seenGeneration = -1;
     private bool _applied;
 
-    public override void _Process(double delta)
+    private int _wCvarVer = int.MinValue;
+    private bool _cvWaterOn;
+    private float _cvResMul = 0.5f, _cvRefract = DpWaterModel.XonoticRefractDistort, _cvReflect = DpWaterModel.DefaultReflectDistort, _cvBias = 1f;
+
+    public override void _Process(double delta) => TickFrame(delta);
+
+    public void TickFrame(double delta)
     {
-        using var _prof = FrameProfiler.Scope("water");
+        int cver = MenuState.Cvars.ChangeVersion;
+        if (cver == 0 || cver != _wCvarVer)
+        {
+            _wCvarVer = cver;
+            _cvWaterOn = DisplayFramebuffer.Active && Cvar("r_water", 0f) != 0f;
+            _cvResMul = Cvar("r_water_resolutionmultiplier", 0.5f);
+            _cvRefract = Cvar("r_water_refractdistort", DpWaterModel.XonoticRefractDistort);
+            _cvReflect = Cvar("r_water_reflectdistort", DpWaterModel.DefaultReflectDistort);
+            _cvBias = MathF.Max(0f, Cvar("r_water_clippingplanebias", 1f));
+        }
 
         // The pass needs a buffer of display values: the scene behind the surface is read as it is.
-        bool on = DisplayFramebuffer.Active && Cvar("r_water", 0f) != 0f;
+        bool on = _cvWaterOn;
         if (!on && !_applied) return;
+
+        using var _prof = FrameProfiler.Scope("water");
 
         // A level's cells arrive over several frames: the scan waits for a frame in which none was added.
         int generation = ShadowSettings.WorldCellGeneration;
@@ -133,18 +150,16 @@ public sealed partial class WaterRenderer : Node
 
         Viewport? mainViewport = GetViewport();
         Camera3D? eye = mainViewport?.GetCamera3D();
-        if (mainViewport is null || eye is null || !GodotObject.IsInstanceValid(eye)) return;
+        if (mainViewport is null || eye is null || !GodotObject.IsInstanceValid(eye) || !CameraFrustumCache.Ensure(eye)) return;
 
         Vector2 view = mainViewport.GetVisibleRect().Size;
-        (int width, int height) = DpWaterModel.TextureSize((int)view.X, (int)view.Y, Cvar("r_water_resolutionmultiplier", 0.5f));
+        (int width, int height) = DpWaterModel.TextureSize((int)view.X, (int)view.Y, _cvResMul);
         Vector2I size = new(width, height);
-        float refract = Cvar("r_water_refractdistort", DpWaterModel.XonoticRefractDistort);
-        float reflect = Cvar("r_water_reflectdistort", DpWaterModel.DefaultReflectDistort);
-        float bias = MathF.Max(0f, Cvar("r_water_clippingplanebias", 1f));
+        float refract = _cvRefract;
+        float reflect = _cvReflect;
+        float bias = _cvBias;
 
-        Vector3 origin = eye.GlobalPosition;
-        Godot.Collections.Array<Godot.Plane> frustum = eye.GetFrustum();
-        Vector3 inside = origin - eye.GlobalBasis.Z * (eye.Near + 1f);
+        Vector3 origin = CameraFrustumCache.CameraTransform.Origin;
 
         // Which planes face the eye inside the view and touch a PVS-visible cluster, nearest first.
         WorldPvsCuller? pvs = WorldPvsCuller.Instance;
@@ -153,7 +168,7 @@ public sealed partial class WaterRenderer : Node
         {
             float above = plane.Normal.Dot(origin) - plane.Dist;
             plane.Distance = float.MaxValue;
-            if (above > bias + 0.5f && InView(plane.Bounds, frustum, inside))
+            if (above > bias + 0.5f && !CameraFrustumCache.BoxOutsideGodot(plane.Bounds))
             {
                 bool pvsVisible = true;
                 if (pvs is not null && pvs.CullActive)
@@ -176,7 +191,7 @@ public sealed partial class WaterRenderer : Node
         int rendered = 0;
         foreach (Plane plane in _planes)
         {
-            bool render = plane.Distance < float.MaxValue && rendered < MaxRendered && Aim(plane, eye, frustum, inside, origin, bias, size, mainViewport);
+            bool render = plane.Distance < float.MaxValue && rendered < MaxRendered && Aim(plane, eye, origin, bias, size, mainViewport);
             if (render) rendered++;
             else Stop(plane);
             foreach ((ShaderMaterial material, WaterMaterial source) in plane.Materials)
@@ -196,7 +211,7 @@ public sealed partial class WaterRenderer : Node
 
     // Points the plane's camera: from the mirrored eye, along the normal, near plane on the water, the frustum
     // window around the part of the water that is in view. False when there is nothing to render.
-    private bool Aim(Plane plane, Camera3D eye, Godot.Collections.Array<Godot.Plane> frustum, Vector3 inside, Vector3 origin, float bias, Vector2I size, Viewport mainViewport)
+    private bool Aim(Plane plane, Camera3D eye, Vector3 origin, float bias, Vector2I size, Viewport mainViewport)
     {
         System.Numerics.Vector3 mirrored = DpWaterModel.MirrorPoint(new System.Numerics.Vector3(origin.X, origin.Y, origin.Z),
             new System.Numerics.Vector3(plane.Normal.X, plane.Normal.Y, plane.Normal.Z), plane.Dist);
@@ -222,9 +237,10 @@ public sealed partial class WaterRenderer : Node
         _polygon.Add(centre + x * halfX - y * halfY);
         _polygon.Add(centre + x * halfX + y * halfY);
         _polygon.Add(centre - x * halfX + y * halfY);
-        foreach (Godot.Plane side in frustum)
+        for (int pi = 0; pi < 6; pi++)
         {
-            Clip(_polygon, _scratch, side, side.DistanceTo(inside) <= 0f);
+            CameraFrustumCache.GetGodotPlane(pi, out Vector3 pn, out float pd);
+            ClipOutward(_polygon, _scratch, pn, pd);
             (_polygon, _scratch) = (_scratch, _polygon);
             if (_polygon.Count < 3) return false;
         }
@@ -289,15 +305,14 @@ public sealed partial class WaterRenderer : Node
             plane.Viewport.RenderTargetUpdateMode = SubViewport.UpdateMode.Disabled;
     }
 
-    // Sutherland-Hodgman against one plane; "keepNegative" says which side of it is inside the view.
-    private static void Clip(List<Vector3> polygon, List<Vector3> result, Godot.Plane side, bool keepNegative)
+    // Sutherland-Hodgman against one outward-facing plane (dot(normal, p) - dist <= 0 is inside).
+    private static void ClipOutward(List<Vector3> polygon, List<Vector3> result, Vector3 normal, float dist)
     {
         result.Clear();
         for (int i = 0; i < polygon.Count; i++)
         {
             Vector3 a = polygon[i], b = polygon[(i + 1) % polygon.Count];
-            float da = side.DistanceTo(a), db = side.DistanceTo(b);
-            if (!keepNegative) { da = -da; db = -db; }
+            float da = normal.Dot(a) - dist, db = normal.Dot(b) - dist;
             if (da <= 0f) result.Add(a);
             if ((da < 0f && db > 0f) || (da > 0f && db < 0f)) result.Add(a + (b - a) * (da / (da - db)));
         }

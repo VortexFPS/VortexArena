@@ -82,34 +82,51 @@ public sealed partial class FakeShadowRenderer : Node3D
 
     private readonly List<Caster> _casters = new();
 
-    public override void _Process(double delta)
-    {
-        using var _prof = FrameProfiler.Scope("fakeshadows");
+    private int _fsCvarVer = int.MinValue;
+    private int _cvMode;
+    private float _cvThrowDist = 500f, _cvDarken = 0.5f, _cvSize = 1f;
+    private bool _anyVisible;
 
-        int mode = (int)Cvar("r_fakeshadows", 0f);
-        // DarkPlaces' own model shadows (r_shadows, ShadowSettings) replace the blobs while they are on: both
-        // at once would darken the ground under a model twice.
-        if (DisplayFramebuffer.Active && Cvar("r_shadows", 0f) > 0f && Cvar("r_shadow_shadowmapping", 1f) != 0f) mode = 0;
+    public override void _Process(double delta) => TickFrame(delta);
+
+    public void TickFrame(double delta)
+    {
+        int cver = VortexArena.Game.Menu.MenuState.Cvars.ChangeVersion;
+        if (cver == 0 || cver != _fsCvarVer)
+        {
+            _fsCvarVer = cver;
+            int m = (int)Cvar("r_fakeshadows", 0f);
+            if (DisplayFramebuffer.Active && Cvar("r_shadows", 0f) > 0f && Cvar("r_shadow_shadowmapping", 1f) != 0f)
+                m = 0;
+            _cvMode = m;
+            _cvThrowDist = MathF.Max(1f, Cvar("r_fakeshadows_throwdistance", 500f));
+            _cvDarken = Math.Clamp(Cvar("r_fakeshadows_darken", 0.5f), 0f, 1f);
+            _cvSize = MathF.Max(0.05f, Cvar("r_fakeshadows_size", 1f));
+        }
+
+        int mode = _cvMode;
         if (mode <= 0 || Api.Services is null)
         {
-            HideAll();
+            if (_anyVisible) { HideAll(); _anyVisible = false; }
             return;
         }
+
+        using var _prof = FrameProfiler.Scope("fakeshadows");
 
         Camera3D? cam = GetViewport()?.GetCamera3D();
         if (cam is null || !GodotObject.IsInstanceValid(cam))
         {
-            HideAll();
+            if (_anyVisible) { HideAll(); _anyVisible = false; }
             return;
         }
         NVec3 eye = Coords.ToQuake(cam.GlobalPosition);
 
-        float throwDist = MathF.Max(1f, Cvar("r_fakeshadows_throwdistance", 500f));
+        float throwDist = _cvThrowDist;
         // -Z is Godot forward; Coords maps a DIRECTION the same way it maps a position.
         NVec3 fwd = Coords.ToQuake(-cam.GlobalTransform.Basis.Z);
         CollectCasters(eye, fwd, throwDist);
-        float darken = Math.Clamp(Cvar("r_fakeshadows_darken", 0.5f), 0f, 1f);
-        float sizeScale = MathF.Max(0.05f, Cvar("r_fakeshadows_size", 1f));
+        float darken = _cvDarken;
+        float sizeScale = _cvSize;
 
         int used = 0;
         long now = System.Diagnostics.Stopwatch.GetTimestamp();
@@ -137,6 +154,7 @@ public sealed partial class FakeShadowRenderer : Node3D
                 c.Radius * RadiusScale * sizeScale * (1f + (1f - fade) * 0.6f), alpha);
         }
 
+        _anyVisible = used > 0;
         for (int i = used; i < _pool.Count; i++)
             SetSlotVisible(i, false);
     }

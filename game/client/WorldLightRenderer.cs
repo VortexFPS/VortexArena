@@ -331,7 +331,9 @@ public sealed partial class WorldLightRenderer : Node3D
     //  Per-frame gate
     // =================================================================================================
 
-    public override void _Process(double delta)
+    public override void _Process(double delta) => TickFrame(delta);
+
+    public void TickFrame(double delta)
     {
         using var _prof = FrameProfiler.Scope("worldlights");
 

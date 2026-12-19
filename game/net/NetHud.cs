@@ -79,7 +79,9 @@ public sealed partial class NetHud : Control
     /// <summary>True when NetHud draws neither crosshair, view-location cursor, nor fallback stats label.</summary>
     public bool IsIdle => SuppressCrosshairAndHealth && Net?.ActiveViewLocation is null && (_stats is null || !_stats.Visible);
 
-    public override void _Process(double delta)
+    public override void _Process(double delta) => TickFrame(delta);
+
+    public void TickFrame(double delta)
     {
         using var _nhScope = VortexArena.Game.Client.FrameProfiler.Scope("nethud"); // [profiling] NetHud per-frame
         bool hasViewLoc = Net?.ActiveViewLocation is not null;

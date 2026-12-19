@@ -162,7 +162,7 @@ public partial class MapVotePanel : HudPanel
 
     private double _localClock;
     private int _lastStampedSelection = -1;
-    public override void _Process(double delta)
+    public override void DriveFrame(double delta)
     {
         _localClock += delta;
         if (!Visible) return;

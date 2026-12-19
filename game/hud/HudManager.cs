@@ -317,7 +317,12 @@ public partial class Hud : CanvasLayer
         return _redrawInterval = (long)(System.Diagnostics.Stopwatch.Frequency / hz * 0.9);
     }
 
-    public override void _Process(double delta)
+    private int _hmCvarVer = int.MinValue;
+    private bool _cvHudConfigure;
+
+    public override void _Process(double delta) => TickFrame(delta);
+
+    public void TickFrame(double delta)
     {
         using var _hudScope = VortexArena.Game.Client.FrameProfiler.Scope("hud.mgr");
 
@@ -334,6 +339,7 @@ public partial class Hud : CanvasLayer
             Dock.TeamColor = Player is { } dp && VortexArena.Common.Gameplay.Scoring.GameScores.Teamplay
                 ? HudDock.TeamRgb((int)dp.Team)
                 : (Color?)null;
+            Dock.TickFrame(delta);
         }
 
         // Resolve the local player's colormap shirt/pants + team colors once per frame (QC HUD_Panel_GetColor's
@@ -386,11 +392,17 @@ public partial class Hud : CanvasLayer
         // cvar permits drawing. The manager OWNS Visible for the always-on panels — so `set hud_panel_<id> 0` or
         // the physics/strafehud Race/CTS show-modes hide/show them live — while net/event-gated panels
         // (StartHiddenIds) keep their data-driven Visible but are still force-hidden when their cvar disables them.
+        int hmCvarVer = global::VortexArena.Game.Menu.MenuState.Cvars.ChangeVersion;
+        if (hmCvarVer == 0 || hmCvarVer != _hmCvarVer)
+        {
+            _hmCvarVer = hmCvarVer;
+            _cvHudConfigure = global::VortexArena.Game.Menu.MenuState.Cvars.GetFloat("_hud_configure") != 0f;
+        }
         string gametype = VortexArena.Common.Gameplay.Scoring.GameScores.Gametype;
         var showCtx = new HudShowContext(
             RaceOrCts: gametype is "rc" or "cts",
             Observing: Observing,
-            Configuring: global::VortexArena.Game.Menu.MenuState.Cvars.GetFloat("_hud_configure") != 0f);
+            Configuring: _cvHudConfigure);
 
         // HUD configure-mode entry/exit edge (QC HUD_Configure_Frame pokes every panel's update_time on entry):
         // re-resolve + repaint every panel so the editor-mode bg/alpha overrides (HudPanel.Resolve) apply the

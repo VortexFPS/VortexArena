@@ -194,30 +194,48 @@ public sealed partial class LightBudget : Node
     //  Per-frame arbitration
     // =================================================================================================
 
-    public override void _Process(double delta)
+    private int _lbCvarVer = int.MinValue;
+    private bool _cvDlightsOn = true, _cvShadowMapping = true, _cvDlightShadows, _cvWorldShadows, _cvRealtimeWorld, _cvUnshadedAllowed = true;
+    private int _cvShadowBudget = DefaultShadowBudget, _cvVisibleCap;
+
+    public int VisibleCoronaCount { get; private set; }
+
+    public override void _Process(double delta) => TickFrame(delta);
+
+    public void TickFrame(double delta)
     {
         using var _prof = FrameProfiler.Scope("lightbudget");
 
-        bool dlightsOn = Cvar("r_shadow_realtime_dlight", 1f) != 0f;
-        // DarkPlaces (r_shadow.c R_Shadow_PrepareLight): a light casts when shadow mapping is on, the light is
-        // not a no-shadow light, and its class is switched on - a level's light by
-        // r_shadow_realtime_world_shadows, a dynamic one by r_shadow_realtime_dlight_shadows.
-        bool shadowMapping = Cvar("r_shadow_shadowmapping", 1f) != 0f;
-        bool dlightShadows = Cvar("r_shadow_realtime_dlight_shadows", 0f) != 0f;
-        bool worldShadows = Cvar("r_shadow_realtime_world_shadows", 1f) != 0f;
-        // The budget is this port's cap on how many lights cast at once (DarkPlaces is bounded by its shadow
-        // atlas instead). 0 or less used to switch every shadow off, which left the menu's two "Shadows" boxes
-        // without effect at the normal preset: it now means the default cap.
-        int shadowBudget = (int)Cvar("r_shadow_dlight_shadow_budget", 4f);
-        if (shadowBudget <= 0) shadowBudget = DefaultShadowBudget;
-        ShadowSettings.Poll(this, shadowMapping && (dlightShadows || (worldShadows && Cvar("r_shadow_realtime_world", 0f) != 0f)));
-        int visibleCap = Math.Max(0, (int)Cvar("r_shadow_dlight_max", 0f));
+        int cver = MenuState.Cvars.ChangeVersion;
+        if (cver == 0 || cver != _lbCvarVer)
+        {
+            _lbCvarVer = cver;
+            _cvDlightsOn = Cvar("r_shadow_realtime_dlight", 1f) != 0f;
+            _cvShadowMapping = Cvar("r_shadow_shadowmapping", 1f) != 0f;
+            _cvDlightShadows = Cvar("r_shadow_realtime_dlight_shadows", 0f) != 0f;
+            _cvWorldShadows = Cvar("r_shadow_realtime_world_shadows", 0f) != 0f;
+            int sb = (int)Cvar("r_shadow_dlight_shadow_budget", 4f);
+            _cvShadowBudget = sb <= 0 ? DefaultShadowBudget : sb;
+            _cvRealtimeWorld = Cvar("r_shadow_realtime_world", 0f) != 0f;
+            _cvVisibleCap = Math.Max(0, (int)Cvar("r_shadow_dlight_max", 0f));
+            _cvUnshadedAllowed = Cvar("r_shadow_dlight_unshaded", 1f) != 0f;
+        }
+        bool dlightsOn = _cvDlightsOn;
+        bool shadowMapping = _cvShadowMapping;
+        bool dlightShadows = _cvDlightShadows;
+        bool worldShadows = _cvWorldShadows;
+        int shadowBudget = _cvShadowBudget;
+        ShadowSettings.Poll(this, shadowMapping && (dlightShadows || (worldShadows && _cvRealtimeWorld)));
+        int visibleCap = _cvVisibleCap;
 
-        Vector3 eye = ViewOrigin();
+        Camera3D? cam = GetViewport()?.GetCamera3D();
+        bool camValid = cam is not null && GodotObject.IsInstanceValid(cam);
+        Vector3 eye = camValid ? cam!.GlobalPosition : Vector3.Zero;
 
         _ranked.Clear();
         VisibleCount = 0;
         ShadowCount = 0;
+        VisibleCoronaCount = 0;
 
         for (int i = _lights.Count - 1; i >= 0; i--)
         {
@@ -261,6 +279,8 @@ public sealed partial class LightBudget : Node
                 continue;
             }
             VisibleCount++;
+            if (e.Corona > 0f)
+                VisibleCoronaCount++;
             if (e.Light is not OmniLight3D)
                 hasNonOmniVisible = true;
 
@@ -275,8 +295,7 @@ public sealed partial class LightBudget : Node
         // lights are OmniLight3Ds within DpDynamicLightBuffer.MaxLights, pack them into the global shader texture
         // and run world + model shaders in render_mode unshaded. That skips Forward+ light-cluster work and lit
         // shader passes completely while keeping exact DarkPlaces dynamic lighting.
-        bool unshadedAllowed = Cvar("r_shadow_dlight_unshaded", 1f) != 0f;
-        bool useUnshaded = unshadedAllowed && DisplayFramebuffer.Active
+        bool useUnshaded = _cvUnshadedAllowed && DisplayFramebuffer.Active
             && ShadowCount == 0 && !ShadowSettings.ModelShadowsActive
             && !hasNonOmniVisible && VisibleCount <= DpDynamicLightBuffer.MaxLights;
 
@@ -285,9 +304,9 @@ public sealed partial class LightBudget : Node
             int packedCount = 0;
             WorldPvsCuller? pvs = VisibleCount > 0 ? WorldPvsCuller.Instance : null;
             bool pvsActive = pvs is not null && pvs.CullActive;
-            Camera3D? cam = VisibleCount > 0 && PortalRenderer.ActiveExitViewsQuake.Count == 0 ? GetViewport()?.GetCamera3D() : null;
-            Godot.Collections.Array<Plane>? frustum = cam is not null && GodotObject.IsInstanceValid(cam) ? cam.GetFrustum() : null;
-            Vector3 frustumInside = frustum is not null ? cam!.GlobalPosition - cam.GlobalBasis.Z * (cam.Near + 1f) : Vector3.Zero;
+            bool useFrustum = VisibleCount > 0 && camValid
+                && PortalRenderer.ActiveExitViewsQuake.Count == 0
+                && CameraFrustumCache.Ensure(cam);
             for (int i = 0; i < _ranked.Count; i++)
             {
                 Entry e = _ranked[i];
@@ -296,20 +315,8 @@ public sealed partial class LightBudget : Node
                     Vector3 gPos = omni.GlobalPosition;
                     float radius = omni.OmniRange;
                     bool lightVisible = radius > 0f;
-                    if (lightVisible && frustum is not null)
-                    {
-                        for (int p = 0; p < frustum.Count; p++)
-                        {
-                            Plane side = frustum[p];
-                            float d = side.DistanceTo(gPos);
-                            if (side.DistanceTo(frustumInside) > 0f) d = -d;
-                            if (d > radius)
-                            {
-                                lightVisible = false;
-                                break;
-                            }
-                        }
-                    }
+                    if (lightVisible && useFrustum && CameraFrustumCache.SphereOutsideGodot(gPos, radius))
+                        lightVisible = false;
                     if (lightVisible && pvsActive)
                     {
                         System.Numerics.Vector3 qPos = Coords.ToQuake(gPos);

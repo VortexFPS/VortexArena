@@ -26,6 +26,24 @@ public partial class EntityNode : Node3D, IEntityPresence
     private bool _gameplayVisible = true;
     private bool _pvsVisible = true;
     private bool _effectiveVisible = true;
+    private bool _batchedByMultiMesh;
+    private Transform3D _cachedTransform = Transform3D.Identity;
+    private bool _hasCachedTransform;
+
+    /// <summary>Last computed Godot-space transform (pure C# mirror so ClientWorld.Batch and frustum checks
+    /// never pay a Godot <c>Node3D.Transform</c> interop read).</summary>
+    public Transform3D CachedTransform => _hasCachedTransform ? _cachedTransform : Transform;
+
+    /// <summary>When true, every child mesh of this node is hidden and rendered via ClientWorld's MultiMesh
+    /// static batcher, so <see cref="SyncFromEntity"/> updates <see cref="CachedTransform"/> in pure C# and
+    /// skips writing <c>Node3D.Transform</c> across Godot interop. Flipping back to false flushes immediately.</summary>
+    public void SetBatchedByMultiMesh(bool batched)
+    {
+        if (_batchedByMultiMesh == batched) return;
+        _batchedByMultiMesh = batched;
+        if (!batched && _hasCachedTransform)
+            Transform = _cachedTransform;
+    }
 
     /// <summary>Effective render visibility (gameplay AND pvs), mirrored in managed state so the central
     /// drive loop (<see cref="DriveSync"/>) can gate the transform sync without an interop <c>Visible</c> read.</summary>
@@ -169,6 +187,10 @@ public partial class EntityNode : Node3D, IEntityPresence
         if (s > 0f && System.MathF.Abs(s - 1f) > 0.001f)
             basis = basis.Scaled(new Vector3(s, s, s));
 
-        Transform = new Transform3D(basis, position);
+        var xform = new Transform3D(basis, position);
+        _cachedTransform = xform;
+        _hasCachedTransform = true;
+        if (!_batchedByMultiMesh)
+            Transform = xform;
     }
 }

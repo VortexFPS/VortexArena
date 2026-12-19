@@ -44,7 +44,7 @@ public partial class FpsPanel : HudPanel
     /// <summary>Always animating — the counter advances and the held value can change each second.</summary>
     public override bool IsDynamic => true;
 
-    public override void _Process(double delta)
+    public override void DriveFrame(double delta)
     {
         // --- DP Sbar_ShowFPS_Update: count frames, recompute the rate at each 1-second boundary ---
         _clock += delta;

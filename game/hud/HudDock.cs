@@ -43,9 +43,11 @@ public partial class HudDock : Control
         MouseFilter = MouseFilterEnum.Ignore; // the dock never eats input
         // Always cover the full viewport (QC draws at '0 0 0' for vid_conwidth × vid_conheight).
         SetAnchorsPreset(LayoutPreset.FullRect);
+        SetProcess(false); // Driven directly by HudManager.TickFrame
     }
 
     internal SubViewport? CacheViewport;
+    private int _dockCvarVer = int.MinValue;
     private bool _wasOn;
     private string _lastDock = "";
     private string _lastDockColor = "";
@@ -62,8 +64,16 @@ public partial class HudDock : Control
             vp.RenderTargetUpdateMode = SubViewport.UpdateMode.Once;
     }
 
-    public override void _Process(double delta)
+    public override void _Process(double delta) => TickFrame(delta);
+
+    public void TickFrame(double delta)
     {
+        // Fast path when dock is off and no cvar changed (0 dictionary lookups per frame).
+        int cver = MenuState.Cvars.ChangeVersion;
+        if (!_wasOn && cver != 0 && cver == _dockCvarVer)
+            return;
+        _dockCvarVer = cver;
+
         // When off, hide the control so Godot's 2D tree cull skips it completely. When on, only redraw when
         // a dock cvar, fade alpha, or team color actually changes.
         string dock = MenuState.Cvars.GetString("hud_dock");

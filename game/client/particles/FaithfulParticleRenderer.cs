@@ -553,38 +553,39 @@ public sealed partial class FaithfulParticleRenderer : Node3D
         }
     }
 
+    private int _syncCvarVer = int.MinValue;
+    private float _cvSize = 1f, _cvAlpha = 1f, _cvNearMin = 4f, _cvNearMax = 4f, _cvDrawDist = 2000f;
+
     /// <summary>Reads the cvars (and optional camera frustum planes) a pack needs. Main thread only.</summary>
     public SyncSettings ReadSyncSettings(Camera3D? cam = null)
     {
+        ICvarService? c = Cvars ?? (Api.Services is not null ? Api.Cvars : null);
+        int ver = c?.ChangeVersion ?? 0;
+        if (ver == 0 || ver != _syncCvarVer)
+        {
+            _syncCvarVer = ver;
+            _cvSize = ReadCvar(ParticleCvars.Size, 1f);
+            _cvAlpha = ReadCvar(ParticleCvars.Alpha, 1f);
+            _cvNearMin = ReadCvar(ParticleCvars.NearClipMin, 4f);
+            _cvNearMax = ReadCvar(ParticleCvars.NearClipMax, 4f);
+            _cvDrawDist = ReadCvar(ParticleCvars.DrawDistance, 2000f);
+        }
+
         int fc = 0;
         FrustumPlane p0 = default, p1 = default, p2 = default, p3 = default, p4 = default, p5 = default;
-        if (cam is not null && PortalRenderer.ActiveExitViewsQuake.Count == 0 && WaterRenderer.ActiveRenderedPlanes == 0)
+        if (cam is not null && PortalRenderer.ActiveExitViewsQuake.Count == 0 && WaterRenderer.ActiveRenderedPlanes == 0
+            && CameraFrustumCache.Ensure(cam))
         {
-            Godot.Collections.Array<Plane> gPlanes = cam.GetFrustum();
-            Transform3D xf = cam.GlobalTransform;
-            Vector3 insideG = xf.Origin - xf.Basis.Z * (cam.Near + 1f);
-            int n = Math.Min(gPlanes.Count, 6);
-            for (int i = 0; i < n; i++)
-            {
-                Plane gp = gPlanes[i];
-                float sign = gp.DistanceTo(insideG) > 0f ? -1f : 1f;
-                var fp = new FrustumPlane(Coords.ToQuake(gp.Normal * sign), gp.D * sign);
-                switch (i)
-                {
-                    case 0: p0 = fp; break;
-                    case 1: p1 = fp; break;
-                    case 2: p2 = fp; break;
-                    case 3: p3 = fp; break;
-                    case 4: p4 = fp; break;
-                    case 5: p5 = fp; break;
-                }
-            }
-            fc = n;
+            CameraFrustumCache.GetQuakePlane(0, out NVec3 n0, out float d0); p0 = new FrustumPlane(n0, d0);
+            CameraFrustumCache.GetQuakePlane(1, out NVec3 n1, out float d1); p1 = new FrustumPlane(n1, d1);
+            CameraFrustumCache.GetQuakePlane(2, out NVec3 n2, out float d2); p2 = new FrustumPlane(n2, d2);
+            CameraFrustumCache.GetQuakePlane(3, out NVec3 n3, out float d3); p3 = new FrustumPlane(n3, d3);
+            CameraFrustumCache.GetQuakePlane(4, out NVec3 n4, out float d4); p4 = new FrustumPlane(n4, d4);
+            CameraFrustumCache.GetQuakePlane(5, out NVec3 n5, out float d5); p5 = new FrustumPlane(n5, d5);
+            fc = 6;
         }
         return new SyncSettings(
-            ReadCvar(ParticleCvars.Size, 1f), ReadCvar(ParticleCvars.Alpha, 1f),
-            ReadCvar(ParticleCvars.NearClipMin, 4f), ReadCvar(ParticleCvars.NearClipMax, 4f),
-            ReadCvar(ParticleCvars.DrawDistance, 2000f), DisplayFramebuffer.Active,
+            _cvSize, _cvAlpha, _cvNearMin, _cvNearMax, _cvDrawDist, DisplayFramebuffer.Active,
             fc, p0, p1, p2, p3, p4, p5);
     }
 

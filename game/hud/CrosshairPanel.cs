@@ -484,7 +484,7 @@ public partial class CrosshairPanel : HudPanel
         }
     }
 
-    public override void _Process(double delta)
+    public override void DriveFrame(double delta)
     {
         EnsureCvarCache();
 

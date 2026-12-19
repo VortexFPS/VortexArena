@@ -94,8 +94,16 @@ public abstract partial class HudPanel : Control
     // call — and ResolveVisible calls it every frame for every CanBeOff panel (~25 panels x fps ≈ 4.5k string
     // allocations/s at 180 fps, all immediately garbage). Built once, lazily (PanelId is set after ctor).
     private string? _showCvarName;
+    private int _showCvarVer = int.MinValue;
+    private int _showCvarCached;
     protected int ShowModeCvar()
-        => Mathf.RoundToInt(GlobalF(_showCvarName ??= "hud_panel_" + PanelId, 0f));
+    {
+        int ver = MenuState.Cvars.ChangeVersion;
+        if (ver != 0 && ver == _showCvarVer)
+            return _showCvarCached;
+        _showCvarVer = ver;
+        return _showCvarCached = Mathf.RoundToInt(GlobalF(_showCvarName ??= "hud_panel_" + PanelId, 0f));
+    }
 
     /// <summary>
     /// QC per-panel show gate — does <c>hud_panel_&lt;id&gt;</c> (plus any multi-value show-mode) permit this panel
@@ -255,6 +263,10 @@ public abstract partial class HudPanel : Control
 
     public override void _EnterTree()
     {
+        // All HudPanel per-frame updates run via DriveFrame(delta) from HudManager / EngineOverlay — remove
+        // every panel from Godot's C++ SceneTree process group (~25 fewer native->managed callbacks/frame).
+        SetProcess(false);
+
         // A HUD panel NEVER eats mouse input (QC hud_cursormode is off outside configure mode). This has to live
         // on the base, not on whoever adds the panel: a panel is laid out in viewport coordinates and the
         // screen-global ones (FpsPanel) are sized to the WHOLE viewport, so a panel left at Godot's default

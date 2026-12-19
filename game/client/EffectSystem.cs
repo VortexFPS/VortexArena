@@ -372,7 +372,22 @@ public partial class EffectSystem : Node3D
         AddChild(Sdf);
         Router = new ParticleRouter(FaithfulParticles, ModernParticles, Styles, Sdf) { Cvars = clientCvars };
 
+        // Disable Godot _Process on child renderers; EffectSystem.TickChildren (driven from ClientWorld's
+        // central C# pump) ticks them directly in exact tree order with zero native->managed crossings.
+        Casings.SetProcess(false);
+        Gibs.SetProcess(false);
+        FaithfulParticles.SetProcess(false);
+        Splats.SetProcess(false);
+
         RegisterDevCommands();
+    }
+
+    public void TickChildren(double delta)
+    {
+        Casings.TickFrame(delta);
+        Gibs.TickFrame(delta);
+        FaithfulParticles.Advance(delta);
+        Splats.TickFrame(delta);
     }
 
     /// <summary>
@@ -2409,13 +2424,10 @@ public partial class EffectSystem : Node3D
     private float _effectClock;
 
     /// <summary>Advance transient model effects and release expired lights/nodes to their pool.</summary>
-    public override void _Process(double delta)
-    {
-        TickFrame(delta);
-    }
+    public override void _Process(double delta) => TickFrame(delta);
 
     /// <summary>Central-pump entry point for transient effects, lights, and scheduled lifetimes.</summary>
-    internal void TickFrame(double delta)
+    public void TickFrame(double delta)
     {
         _effectClock += (float)delta;
         if (_scheduledFrees.Count > 0)

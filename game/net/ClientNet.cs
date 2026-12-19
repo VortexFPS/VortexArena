@@ -82,6 +82,8 @@ public sealed class ClientNet : IDisposable
 
     /// <summary>The latest server time carried by a snapshot (the clock we interpolate remote entities at).</summary>
     public float LatestServerTime { get; private set; }
+    /// <summary>Monotonic revision bumped whenever a snapshot updates remote entities or disconnects clear them.</summary>
+    public uint SnapshotRevision { get; private set; }
     private bool _hasSnapshot;
     private float _lastMoveVarsTime = -1f;
     private float _lastResolvedMoveVarsTime = -1f;
@@ -495,6 +497,7 @@ public sealed class ClientNet : IDisposable
         RejectReason = null; // fresh session: clear any prior reject so a reconnect isn't born "failed"
         MapTransitionReceivedAt = 0;
         _remotes.Clear();
+        SnapshotRevision++;
         _brushColliders.Clear();
         LocalState = null; // drop the captured local entcs slice across reconnect/map change
         // session-scoped replication state: a fresh session re-sends all cvars and starts override-free.
@@ -1799,6 +1802,8 @@ public sealed class ClientNet : IDisposable
         // (e.g. a fire viewmodel frame latched at the moment of death).
         if (LocalNetId != 0 && !entities.ContainsKey(LocalNetId))
             LocalState = null;
+
+        SnapshotRevision++;
     }
 
     private RemoteEntity GetOrCreateRemote(int netId)

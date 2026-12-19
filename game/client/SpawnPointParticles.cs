@@ -60,7 +60,9 @@ public sealed partial class SpawnPointParticles : Node3D
         _ => new Color(1f, 1f, 1f),
     };
 
-    public override void _Process(double delta)
+    public override void _Process(double delta) => TickFrame(delta);
+
+    public void TickFrame(double delta)
     {
         using var _prof = FrameProfiler.Scope("clientmisc");
         if (Effects is null || Api.Services is null)

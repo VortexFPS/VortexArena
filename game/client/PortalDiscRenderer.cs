@@ -77,7 +77,9 @@ public partial class PortalDiscRenderer : Node3D
         return string.IsNullOrWhiteSpace(s) || Api.Cvars.GetFloat("cl_portal_render") != 0f;
     }
 
-    public override void _Process(double delta)
+    public override void _Process(double delta) => TickFrame(delta);
+
+    public void TickFrame(double delta)
     {
         if (_modelFactory is null || Api.Services is null || !DiscRenderEnabled())
             return;

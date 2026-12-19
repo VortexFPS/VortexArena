@@ -159,7 +159,9 @@ public partial class ShowNamesLayer : Control
 
     public override void _Ready() => MouseFilter = MouseFilterEnum.Ignore; // QC hud_cursormode off
 
-    public override void _Process(double delta)
+    public override void _Process(double delta) => TickFrame(delta);
+
+    public void TickFrame(double delta)
     {
         if (Camera is null || Net is null || !CvarBool("hud_shownames"))
         {
@@ -813,12 +815,32 @@ public partial class ShowNamesLayer : Control
                 _tags.Remove(id);
     }
 
-    // ---- cvar accessors (the shared menu/console store, like HudPanel) ----
+    // ---- cvar accessors (ChangeVersion-cached against MenuState.Cvars so 0 dictionary lookups steady-state) ----
+
+    private static readonly Dictionary<string, float> _cvarFloatCache = new(StringComparer.Ordinal);
+    private static int _snCvarVer = int.MinValue;
 
     private static float CvarF(string name, float fallback)
     {
-        string s = VortexArena.Game.Menu.MenuState.Cvars.GetString(name);
-        return string.IsNullOrWhiteSpace(s) ? fallback : VortexArena.Game.Menu.MenuState.Cvars.GetFloat(name);
+        var cvars = VortexArena.Game.Menu.MenuState.Cvars;
+        int ver = cvars.ChangeVersion;
+        if (ver != 0)
+        {
+            if (ver != _snCvarVer)
+            {
+                _cvarFloatCache.Clear();
+                _snCvarVer = ver;
+            }
+            else if (_cvarFloatCache.TryGetValue(name, out float cached))
+            {
+                return cached;
+            }
+        }
+        string s = cvars.GetString(name);
+        float val = string.IsNullOrWhiteSpace(s) ? fallback : cvars.GetFloat(name);
+        if (ver != 0)
+            _cvarFloatCache[name] = val;
+        return val;
     }
 
     private static bool CvarBool(string name) => CvarF(name, 0f) != 0f;

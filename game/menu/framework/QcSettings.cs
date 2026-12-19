@@ -182,7 +182,17 @@ public sealed partial class QcDependent : Node
     public string? Cvar1, StringCvar, StringValue;
     public float Min1, Max1;
     public bool Not, Or;
-    public Func<bool>? Func;
+    private Func<bool>? _func;
+    public Func<bool>? Func
+    {
+        get => _func;
+        set
+        {
+            _func = value;
+            if (IsInsideTree())
+                SetProcess(_func is not null);
+        }
+    }
     private readonly List<(string Cvar, float Min, float Max)> _more = new();
 
     public static QcDependent Of(Control target)
@@ -214,6 +224,7 @@ public sealed partial class QcDependent : Node
 
     public override void _EnterTree()
     {
+        SetProcess(_func is not null);
         CvarUi.Cvars.Changed += OnChanged;
         Evaluate();
     }
@@ -222,7 +233,8 @@ public sealed partial class QcDependent : Node
 
     public override void _Process(double delta)
     {
-        if (Func is not null) Evaluate();
+        if (_func is not null && IsInstanceValid(_target) && _target.IsVisibleInTree())
+            Evaluate();
     }
 
     private void OnChanged(string name) => Evaluate();

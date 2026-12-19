@@ -53,26 +53,41 @@ public sealed partial class CoronaRenderer : Node3D
 
     private static readonly StringName ColorUniform = "corona_color";
 
-    public override void _Process(double delta)
-    {
-        using var _prof = FrameProfiler.Scope("coronas");
+    private int _coCvarVer = int.MinValue;
+    private float _cvBrightness = 1f;
+    private bool _cvOcclude = true;
+    private bool _anyVisible;
 
-        float brightness = Cvar("r_coronas", 1f);
-        LightBudget? budget = LightBudget.Instance;
-        if (brightness <= 0f || budget is null)
+    public override void _Process(double delta) => TickFrame(delta);
+
+    public void TickFrame(double delta)
+    {
+        int cver = MenuState.Cvars.ChangeVersion;
+        if (cver == 0 || cver != _coCvarVer)
         {
-            HideAll();
+            _coCvarVer = cver;
+            _cvBrightness = Cvar("r_coronas", 1f);
+            _cvOcclude = Cvar("r_coronas_occlusionquery", 1f) != 0f;
+        }
+
+        float brightness = _cvBrightness;
+        LightBudget? budget = LightBudget.Instance;
+        if (brightness <= 0f || budget is null || budget.VisibleCoronaCount == 0)
+        {
+            if (_anyVisible) { HideAll(); _anyVisible = false; }
             return;
         }
+
+        using var _prof = FrameProfiler.Scope("coronas");
 
         Camera3D? cam = GetViewport()?.GetCamera3D();
         if (cam is null || !GodotObject.IsInstanceValid(cam))
         {
-            HideAll();
+            if (_anyVisible) { HideAll(); _anyVisible = false; }
             return;
         }
 
-        bool occlude = Cvar("r_coronas_occlusionquery", 1f) != 0f && Api.Services is not null;
+        bool occlude = _cvOcclude && Api.Services is not null;
         NVec3 eye = Coords.ToQuake(cam.GlobalPosition);
         float dt = (float)delta;
 
@@ -126,6 +141,7 @@ public sealed partial class CoronaRenderer : Node3D
             quad.Visible = true;
         }
 
+        _anyVisible = used > 0;
         for (int i = used; i < _pool.Count; i++)
             _pool[i].Node.Visible = false;
 

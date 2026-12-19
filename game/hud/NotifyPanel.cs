@@ -122,7 +122,7 @@ public partial class NotifyPanel : HudPanel
         return false;
     }
 
-    public override void _Process(double delta)
+    public override void DriveFrame(double delta)
     {
         // delta can be NaN/Inf on a stalled frame; never poison the clock (would freeze fades / wedge expiry).
         if (double.IsFinite(delta) && delta > 0d) _now += delta;

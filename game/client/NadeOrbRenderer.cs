@@ -161,7 +161,9 @@ public partial class NadeOrbRenderer : Node3D
     //  Per-frame scale-up / fade / spin
     // =================================================================================================
 
-    public override void _Process(double delta)
+    public override void _Process(double delta) => TickFrame(delta);
+
+    public void TickFrame(double delta)
     {
         Process((float)delta);
     }

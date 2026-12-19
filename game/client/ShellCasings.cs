@@ -146,7 +146,9 @@ public sealed partial class ShellCasings : Node3D
         return Cvars?.Has(name) == true ? Cvars.GetFloat(name) : shell ? ShellTime : BulletTime;
     }
 
-    public override void _Process(double delta)
+    public override void _Process(double delta) => TickFrame(delta);
+
+    public void TickFrame(double delta)
     {
         double dt = delta * ClientRenderTime.Scale;
         if (dt <= 0.0)

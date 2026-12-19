@@ -49,7 +49,9 @@ public partial class WaypointSpriteLayer : Control
 
     private bool _hadWaypoints;
 
-    public override void _Process(double delta)
+    public override void _Process(double delta) => TickFrame(delta);
+
+    public void TickFrame(double delta)
     {
         bool hasAny = Camera is not null && Source is not null && Source().Count > 0;
         if (!hasAny)

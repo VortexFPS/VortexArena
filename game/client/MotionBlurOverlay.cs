@@ -83,7 +83,9 @@ public sealed partial class MotionBlurOverlay : CanvasLayer
         AddChild(_rect);
     }
 
-    public override void _Process(double delta)
+    public override void _Process(double delta) => TickFrame(delta);
+
+    public void TickFrame(double delta)
     {
         using var _prof = FrameProfiler.Scope("motionblur");
 

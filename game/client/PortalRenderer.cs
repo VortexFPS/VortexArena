@@ -548,7 +548,9 @@ public partial class PortalRenderer : Node3D
         ActivePortalViewsQuake.Clear();
     }
 
-    public override void _Process(double delta)
+    public override void _Process(double delta) => TickFrame(delta);
+
+    public void TickFrame(double delta)
     {
         // (P4 2026-07-03) Named profiler scope: the _Process side of the portal drive (gates, frustum math,
         // adaptive resize). The exit-view renders themselves land in rcpu/gpu — a hitch here with rcpu/gpu

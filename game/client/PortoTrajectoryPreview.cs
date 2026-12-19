@@ -59,7 +59,9 @@ public sealed partial class PortoTrajectoryPreview : Node3D
     // One pooled CylindricLine segment per polyline leg (acquired from the shared pool, updated in place).
     private readonly List<CylindricLine.Segment> _segments = new();
 
-    public override void _Process(double delta)
+    public override void _Process(double delta) => TickFrame(delta);
+
+    public void TickFrame(double delta)
     {
         // QC Porto_Draw early-returns unless a porto is held in the non-secondary mode and the player is alive.
         if (Api.Services is null || ViewAnglesProvider is null || ActiveWeaponProvider is null || Lines is null)

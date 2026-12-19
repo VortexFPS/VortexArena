@@ -257,7 +257,7 @@ public partial class VehicleHud : HudPanel
     //  Draw
     // =====================================================================================
 
-    public override void _Process(double delta)
+    public override void DriveFrame(double delta)
     {
         _time += Client.ClientRenderTime.ScaleDelta((float)delta);
 

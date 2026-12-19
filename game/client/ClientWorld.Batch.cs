@@ -27,11 +27,22 @@ public partial class ClientWorld
 
     private sealed class StaticBatchPartRef
     {
+        public EntityNode OwnerNode = null!;
         public MeshInstance3D MeshNode = null!;
         public Mesh Mesh = null!;
         public Transform3D LocalTransform;
-        public Material? InitialOverride;
-        public GeometryInstance3D.ShadowCastingSetting CastShadow;
+        public bool IsIdentityLocal;
+        public GeometryInstance3D.ShadowCastingSetting BaseCastShadow;
+        public int SurfaceCount;
+        public bool HasMultiSurfaceOverride;
+        public Material? CachedOverride;
+        public ulong CachedOverrideId;
+        public bool CachedTransparent;
+        public int CachedMatVersion = -1;
+        public int CachedBatchSkin = int.MinValue;
+        public bool CachedBatchNoShadow;
+        public ItemTintSpec CachedBatchTint;
+        public NativeStaticBatch? CachedBatch;
         public bool HiddenByBatch;
     }
 
@@ -48,6 +59,8 @@ public partial class ClientWorld
         public float[] Buffer = Array.Empty<float>();
         public ulong LastHash;
         public int LastCount = -1;
+        public Vector3 LastAabbMin = new(float.PositiveInfinity, float.PositiveInfinity, float.PositiveInfinity);
+        public Vector3 LastAabbMax = new(float.NegativeInfinity, float.NegativeInfinity, float.NegativeInfinity);
         public bool Visible;
         public float CullRadius = 64f;
         public readonly List<(StaticBatchPartRef Part, Transform3D WorldTransform)> Pending = new();
@@ -57,8 +70,6 @@ public partial class ClientWorld
     private readonly List<NativeStaticBatch> _activeNativeBatches = new();
     private readonly List<StaticBatchPartRef> _batchedPartsPrev = new();
     private readonly List<StaticBatchPartRef> _batchedPartsCurr = new();
-    private readonly Vector3[] _nativeBatchFrustumN = new Vector3[6];
-    private readonly float[] _nativeBatchFrustumD = new float[6];
 
     private static readonly bool s_noNativeBatch =
         System.Environment.GetEnvironmentVariable("VORTEX_NATIVE_NOBATCH") == "1";
@@ -77,28 +88,10 @@ public partial class ClientWorld
         _activeNativeBatches.Clear();
         _batchedPartsCurr.Clear();
 
-        // Build 6 outward camera frustum planes when no portals are active so behind-camera entities stay on
-        // their own MeshInstance3D (where Godot frustum-culls them to 0 draws/prims while still allowing
-        // shadow casters) and MultiMesh batches stay tight around on-screen instances only.
-        int planeCount = 0;
-        if (PortalRenderer.ActiveExitViewsQuake.Count == 0 && FrameCamera() is { } cam && cam.IsInsideTree())
-        {
-            Godot.Collections.Array<Plane> gPlanes = cam.GetFrustum();
-            int pc = Math.Min(gPlanes.Count, 6);
-            if (pc > 0)
-            {
-                Transform3D camXform = cam.GlobalTransform;
-                Vector3 insideG = camXform.Origin - camXform.Basis.Z * (cam.Near + 1f);
-                for (int i = 0; i < pc; i++)
-                {
-                    Plane p = gPlanes[i].Normalized();
-                    float sign = p.DistanceTo(insideG) > 0f ? -1f : 1f;
-                    _nativeBatchFrustumN[i] = p.Normal * sign;
-                    _nativeBatchFrustumD[i] = p.D * sign;
-                }
-                planeCount = pc;
-            }
-        }
+        // Pure-C# cached camera frustum (zero cam.GetFrustum() allocation) when no portals are active so
+        // behind-camera entities stay on their own MeshInstance3D and MultiMesh batches stay tight.
+        bool useFrustum = PortalRenderer.ActiveExitViewsQuake.Count == 0
+            && CameraFrustumCache.Ensure(FrameCamera());
 
         for (int idx = 0; idx < _liveEntityScratch.Count; idx++)
         {
@@ -135,56 +128,73 @@ public partial class ClientWorld
                 continue;
 
             StaticBatchPartRef[] parts = st.StaticBatchParts!;
-            Transform3D nodeXform = node.Transform;
+            Transform3D nodeXform = node.CachedTransform;
             bool noShadow = (e.Effects & CsqcModelEffectFlags.EF_NOSHADOW) != 0;
+            int skin = (int)e.Skin;
+            int matVer = st.StaticBatchMatVersion;
 
             for (int p = 0; p < parts.Length; p++)
             {
                 StaticBatchPartRef part = parts[p];
-                MeshInstance3D mi = part.MeshNode;
-                if (!GodotObject.IsInstanceValid(mi) || mi.Mesh is null)
+                // Refresh Godot-side material override / transparency cache ONLY when this entity's tint or
+                // effects actually changed (0 Godot interop calls per pickup on 99.9% of steady-state frames!).
+                if (part.CachedMatVersion != matVer)
                 {
-                    st.StaticBatchChecked = false;
-                    break;
+                    MeshInstance3D mi = part.MeshNode;
+                    if (!GodotObject.IsInstanceValid(mi) || mi.Mesh is null)
+                    {
+                        st.StaticBatchChecked = false;
+                        break;
+                    }
+                    part.CachedTransparent = mi.Transparency > 0.001f;
+                    Material? effOv = mi.MaterialOverride;
+                    int sc = part.SurfaceCount;
+                    bool hasMultiOv = false;
+                    if (effOv is null && sc == 1)
+                        effOv = mi.GetSurfaceOverrideMaterial(0);
+                    else if (sc > 1)
+                    {
+                        for (int s = 0; s < sc; s++)
+                            if (mi.GetSurfaceOverrideMaterial(s) is not null) { hasMultiOv = true; break; }
+                    }
+                    part.HasMultiSurfaceOverride = hasMultiOv;
+                    part.CachedOverride = effOv;
+                    part.CachedOverrideId = effOv is not null ? effOv.GetInstanceId() : 0UL;
+                    part.BaseCastShadow = mi.CastShadow;
+                    part.CachedMatVersion = matVer;
+                    part.CachedBatch = null;
                 }
-                if (mi.Transparency > 0.001f)
+
+                if (part.CachedTransparent || part.HasMultiSurfaceOverride)
                     continue;
 
-                // Resolve effective override (MaterialOverride, or surface-0 override for 1-surface meshes).
-                Material? effOv = mi.MaterialOverride;
-                int sc = mi.Mesh.GetSurfaceCount();
-                if (effOv is null && sc == 1)
-                    effOv = mi.GetSurfaceOverrideMaterial(0);
-                else if (sc > 1)
+                NativeStaticBatch? batch = part.CachedBatch;
+                if (batch is null || part.CachedBatchSkin != skin || part.CachedBatchNoShadow != noShadow || part.CachedBatchTint != tint)
                 {
-                    bool hasSurfOv = false;
-                    for (int s = 0; s < sc; s++)
-                        if (mi.GetSurfaceOverrideMaterial(s) is not null) { hasSurfOv = true; break; }
-                    if (hasSurfOv)
-                        continue;
+                    var castShadow = noShadow ? GeometryInstance3D.ShadowCastingSetting.Off : part.BaseCastShadow;
+                    var key = new StaticBatchKey(model, skin, p, part.CachedOverrideId, castShadow, tint);
+                    if (!_nativeStaticBatches.TryGetValue(key, out batch))
+                    {
+                        if (_nativeStaticBatches.Count >= 512)
+                            continue;
+                        batch = CreateNativeStaticBatch(part.Mesh, part.CachedOverride, castShadow, tint);
+                        _nativeStaticBatches[key] = batch;
+                    }
+                    else if (batch.Mesh is null || !GodotObject.IsInstanceValid(batch.Mesh))
+                    {
+                        batch.Mesh = part.Mesh;
+                        batch.MultiMesh.Mesh = part.Mesh;
+                    }
+                    part.CachedBatch = batch;
+                    part.CachedBatchSkin = skin;
+                    part.CachedBatchNoShadow = noShadow;
+                    part.CachedBatchTint = tint;
                 }
 
-                var castShadow = noShadow ? GeometryInstance3D.ShadowCastingSetting.Off : mi.CastShadow;
-                ulong ovId = effOv is not null ? effOv.GetInstanceId() : 0UL;
-                var key = new StaticBatchKey(model, (int)e.Skin, p, ovId, castShadow, tint);
-
-                if (!_nativeStaticBatches.TryGetValue(key, out NativeStaticBatch? batch))
-                {
-                    if (_nativeStaticBatches.Count >= 512)
-                        continue;
-                    batch = CreateNativeStaticBatch(part.Mesh, effOv, castShadow, tint);
-                    _nativeStaticBatches[key] = batch;
-                }
-                else if (batch.Mesh is null || !GodotObject.IsInstanceValid(batch.Mesh))
-                {
-                    batch.Mesh = part.Mesh;
-                    batch.MultiMesh.Mesh = part.Mesh;
-                }
-
-                Transform3D worldXform = part.LocalTransform == Transform3D.Identity
+                Transform3D worldXform = part.IsIdentityLocal
                     ? nodeXform
                     : nodeXform * part.LocalTransform;
-                if (planeCount > 0)
+                if (useFrustum)
                 {
                     Vector3 o = worldXform.Origin;
                     float sx2 = worldXform.Basis.Column0.LengthSquared();
@@ -192,17 +202,7 @@ public partial class ClientWorld
                     float sz2 = worldXform.Basis.Column2.LengthSquared();
                     float maxS2 = MathF.Max(sx2, MathF.Max(sy2, sz2));
                     float r = (maxS2 > 1.001f ? batch.CullRadius * MathF.Sqrt(maxS2) : batch.CullRadius) + 4f;
-                    bool outside = false;
-                    for (int pi = 0; pi < planeCount; pi++)
-                    {
-                        Vector3 n = _nativeBatchFrustumN[pi];
-                        if (n.X * o.X + n.Y * o.Y + n.Z * o.Z - _nativeBatchFrustumD[pi] > r)
-                        {
-                            outside = true;
-                            break;
-                        }
-                    }
-                    if (outside)
+                    if (CameraFrustumCache.SphereOutsideGodot(o, r))
                         continue;
                 }
                 if (batch.Pending.Count == 0)
@@ -220,7 +220,7 @@ public partial class ClientWorld
                 if (batch.Visible)
                 {
                     batch.Visible = false;
-                    batch.MultiMesh.VisibleInstanceCount = 0;
+                    RenderingServer.MultimeshSetVisibleInstances(batch.Rid, 0);
                     batch.Node.Visible = false;
                 }
                 continue;
@@ -235,6 +235,7 @@ public partial class ClientWorld
                 {
                     part.HiddenByBatch = true;
                     part.MeshNode.Visible = false;
+                    part.OwnerNode.SetBatchedByMultiMesh(true);
                 }
                 _batchedPartsCurr.Add(part);
 
@@ -279,11 +280,20 @@ public partial class ClientWorld
                     buf[o + 8] = bx.Z; buf[o + 9] = by.Z; buf[o + 10] = bz.Z; buf[o + 11] = org.Z;
                 }
                 RenderingServer.MultimeshSetBuffer(batch.Rid, buf);
-                batch.MultiMesh.VisibleInstanceCount = count;
+                if (batch.LastCount != count)
+                    RenderingServer.MultimeshSetVisibleInstances(batch.Rid, count);
                 float pad = batch.CullRadius;
-                batch.Node.CustomAabb = new Aabb(
-                    minP - new Vector3(pad, pad, pad),
-                    (maxP - minP) + new Vector3(pad * 2f, pad * 2f, pad * 2f));
+                if (minP.X < batch.LastAabbMin.X || minP.Y < batch.LastAabbMin.Y || minP.Z < batch.LastAabbMin.Z
+                    || maxP.X > batch.LastAabbMax.X || maxP.Y > batch.LastAabbMax.Y || maxP.Z > batch.LastAabbMax.Z)
+                {
+                    // Inflate slightly so bobbing pickups never trigger per-frame CustomAabb writes.
+                    float extra = pad + 16f;
+                    batch.LastAabbMin = minP - new Vector3(16f, 16f, 16f);
+                    batch.LastAabbMax = maxP + new Vector3(16f, 16f, 16f);
+                    batch.Node.CustomAabb = new Aabb(
+                        minP - new Vector3(extra, extra, extra),
+                        (maxP - minP) + new Vector3(extra * 2f, extra * 2f, extra * 2f));
+                }
                 batch.LastCount = count;
                 batch.LastHash = hash;
             }
@@ -301,6 +311,8 @@ public partial class ClientWorld
             {
                 // Was NOT in _batchedPartsCurr -> dropped out of batching this frame; restore individual mesh.
                 prev.HiddenByBatch = false;
+                if (GodotObject.IsInstanceValid(prev.OwnerNode))
+                    prev.OwnerNode.SetBatchedByMultiMesh(false);
                 if (GodotObject.IsInstanceValid(prev.MeshNode))
                     prev.MeshNode.Visible = true;
             }
@@ -328,6 +340,8 @@ public partial class ClientWorld
                 if (oldParts[i].HiddenByBatch)
                 {
                     oldParts[i].HiddenByBatch = false;
+                    if (GodotObject.IsInstanceValid(oldParts[i].OwnerNode))
+                        oldParts[i].OwnerNode.SetBatchedByMultiMesh(false);
                     if (GodotObject.IsInstanceValid(oldParts[i].MeshNode))
                         oldParts[i].MeshNode.Visible = true;
                 }
@@ -358,11 +372,13 @@ public partial class ClientWorld
             Transform3D local = ComputeRelativeTransform(node, mi);
             parts[i] = new StaticBatchPartRef
             {
+                OwnerNode = node,
                 MeshNode = mi,
                 Mesh = mi.Mesh,
                 LocalTransform = local,
-                InitialOverride = mi.MaterialOverride,
-                CastShadow = mi.CastShadow,
+                IsIdentityLocal = local == Transform3D.Identity,
+                BaseCastShadow = mi.CastShadow,
+                SurfaceCount = mi.Mesh.GetSurfaceCount(),
             };
         }
 
@@ -452,6 +468,8 @@ public partial class ClientWorld
         {
             StaticBatchPartRef prev = _batchedPartsPrev[i];
             prev.HiddenByBatch = false;
+            if (GodotObject.IsInstanceValid(prev.OwnerNode))
+                prev.OwnerNode.SetBatchedByMultiMesh(false);
             if (GodotObject.IsInstanceValid(prev.MeshNode))
                 prev.MeshNode.Visible = true;
         }
@@ -463,7 +481,7 @@ public partial class ClientWorld
             if (batch.Visible && GodotObject.IsInstanceValid(batch.Node))
             {
                 batch.Visible = false;
-                batch.MultiMesh.VisibleInstanceCount = 0;
+                RenderingServer.MultimeshSetVisibleInstances(batch.Rid, 0);
                 batch.Node.Visible = false;
             }
         }

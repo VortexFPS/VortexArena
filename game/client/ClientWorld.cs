@@ -195,6 +195,7 @@ public partial class ClientWorld : Node3D
         public bool StaticBatchEligible;
         public MeshInstance3D? StaticBatchFirstMesh;
         public int StaticBatchMeshCount;
+        public int StaticBatchMatVersion;
         public StaticBatchPartRef[]? StaticBatchParts;
     }
     private readonly Dictionary<int, CsqcState> _csqc = new();
@@ -451,6 +452,11 @@ public partial class ClientWorld : Node3D
     //  Setup
     // =================================================================================================
 
+    private LightBudget _lightBudget = null!;
+    private CoronaRenderer _coronas = null!;
+    private WaterRenderer _water = null!;
+    private SpawnPointParticles _spawnPointFx = null!;
+
     public override void _Ready()
     {
         Effects = new EffectSystem { Name = "Effects" };
@@ -507,7 +513,8 @@ public partial class ClientWorld : Node3D
         // dynlight realtime light — the consumer DarkPlaces drives from the engine reading light_lev/color.
         // (N6) The light arbiter goes in FIRST: every light-owning system below registers with it on
         // creation, and Register() is a no-op until Instance exists.
-        AddChild(new LightBudget { Name = "LightBudget" });
+        _lightBudget = new LightBudget { Name = "LightBudget" };
+        AddChild(_lightBudget);
 
         DynamicLights = new DynamicLightRenderer { Name = "DynamicLights" };
         AddChild(DynamicLights);
@@ -520,8 +527,10 @@ public partial class ClientWorld : Node3D
 
         // (F2) r_coronas - flares on lights that author one. On in every Xonotic preset, so this is
         // default-look parity rather than an extra; it stays inert until a light asks for a corona.
-        AddChild(new CoronaRenderer { Name = "Coronas" });
-        AddChild(new WaterRenderer { Name = "Water" });   // r_water: reflective and refractive water
+        _coronas = new CoronaRenderer { Name = "Coronas" };
+        AddChild(_coronas);
+        _water = new WaterRenderer { Name = "Water" };   // r_water: reflective and refractive water
+        AddChild(_water);
 
         // (F9) r_motionblur - camera motion blur. A CanvasLayer, so it lives here beside the other client
         // render systems rather than in the HUD tree; NetGame hands it the camera.
@@ -542,7 +551,8 @@ public partial class ClientWorld : Node3D
         AddChild(MapEmitters);
 
         // Spawn-point idle glow (CSQC Spawn_Draw, gated by cl_spawn_point_particles).
-        AddChild(new SpawnPointParticles { Name = "SpawnPointFx", Effects = Effects });
+        _spawnPointFx = new SpawnPointParticles { Name = "SpawnPointFx", Effects = Effects };
+        AddChild(_spawnPointFx);
         Weather = new WeatherSystem { Name = "Weather", ViewOriginProvider = () => ViewOrigin() };
         AddChild(Weather);
 
@@ -558,6 +568,24 @@ public partial class ClientWorld : Node3D
         if (_assets is not null)
             HookRope.TextureLoader = _assets.LoadTexture;
         AddChild(HookRope);
+
+        // Central C# frame pump for all 15 child renderers (exact tree order, zero per-child Godot _Process
+        // native->managed crossings, and ticked AFTER cw.process closes so FrameProfiler stays non-overlapping).
+        Effects.SetProcess(false);
+        Projectiles.SetProcess(false);
+        Lasers.SetProcess(false);
+        _lightBudget.SetProcess(false);
+        DynamicLights.SetProcess(false);
+        FakeShadows.SetProcess(false);
+        _coronas.SetProcess(false);
+        _water.SetProcess(false);
+        MotionBlur.SetProcess(false);
+        WorldLights.SetProcess(false);
+        MapEmitters.SetProcess(false);
+        _spawnPointFx.SetProcess(false);
+        Weather.SetProcess(false);
+        PortoPreview.SetProcess(false);
+        HookRope.SetProcess(false);
 
         // Mirror in-process effect emissions (server/local gameplay calling EffectEmitter.Emit) onto the
         // renderer. This is what makes a single-process demo show effects with no network layer present.
@@ -1334,9 +1362,41 @@ public partial class ClientWorld : Node3D
     public void SetOnslaughtDestruction(OnslaughtDestruction? destruction, float serverTime) =>
         _generatorEffects.Set(destruction, serverTime);
 
-    public override void _Process(double delta)
+    // Cached per-frame cvars refreshed only when MenuState.Cvars.ChangeVersion bumps (0 dictionary lookups steady-state).
+    private int _cwCvarVer = int.MinValue;
+    private bool _cvPoseCull, _cvPvsCullEntities = true, _cvWeaponItemColors = true, _cvProjectilePredict = true;
+    private float _cvPoseCullDist = 1500f, _cvPvsMargin = 64f;
+
+    private void RefreshCwCvars()
     {
-        using var _cwScope = FrameProfiler.Scope("cw.process"); // [profiling] whole ClientWorld._Process
+        int ver = VortexArena.Game.Menu.MenuState.Cvars.ChangeVersion;
+        if (ver != 0 && ver == _cwCvarVer)
+            return;
+        _cwCvarVer = ver;
+        _cvPoseCull = CvarF("cl_pose_cull", 0f) != 0f;
+        _cvPoseCullDist = CvarF("cl_pose_cull_distance", 1500f);
+        _cvPvsCullEntities = CvarF("r_pvs_cull_entities", 1f) != 0f;
+        _cvPvsMargin = Mathf.Max(CvarF("r_pvs_cull_entities_margin", 64f), 0f);
+        _cvWeaponItemColors = CvarF("cl_weapon_item_colors", 1f) != 0f;
+        _cvProjectilePredict = CvarF("cl_projectile_prediction", 1f) != 0f;
+        _ghostColorThisFrame = CvarColormodCached("cl_ghost_items_color", new Godot.Vector3(-1f, -1f, -1f), ref _ghostColorRaw, ref _ghostColorCached);
+        _stayColorThisFrame = CvarColormodCached("cl_weapon_stay_color", new Godot.Vector3(2f, 0.5f, 0.5f), ref _stayColorRaw, ref _stayColorCached);
+        _ghostAlphaThisFrame = Mathf.Clamp(CvarF("cl_ghost_items", 0.45f), 0f, 1f);
+        _stayAlphaThisFrame = Mathf.Clamp(CvarF("cl_weapon_stay_alpha", 0.75f), 0f, 1f);
+        _itemsMaxDistThisFrame = CvarF("g_items_maxdist", 4500f);
+        _itemsFadeDistThisFrame = CvarF("cl_items_fadedist", 500f);
+        _sndRadius = CvarF("snd_soundradius", 2400f);
+        _sndExponent = CvarF("snd_attenuation_exponent", 4f);
+        _sndDecibel = CvarF("snd_attenuation_decibel", 0f);
+    }
+
+    public override void _Process(double delta) => TickFrame(delta);
+
+    public void TickFrame(double delta)
+    {
+        using (FrameProfiler.Scope("cw.process")) // [profiling] whole ClientWorld._Process
+        {
+        RefreshCwCvars();
         // #30 slowmo/pause: every VISUAL animation in this drive advances by the slowmo-scaled delta (the port
         // of DP's cl.time — all CSQC animation freezes/slows with the sim). Audio spatialization below stays on
         // the raw delta (DP doesn't timescale sound envelopes).
@@ -1361,23 +1421,21 @@ public partial class ClientWorld : Node3D
         }
 
         // Skeletal player models: synthesize the four-pose split + aim each frame and push the CPU bones.
-        // 3.3 pose-cull (cl_pose_cull, default OFF): read the gate once per frame, plus the local-player id and
-        // the camera position, so off-screen / distant REMOTE models can skip the interop bone push. Coords is
-        // 1:1 (no meter scale) so Godot-space distance == Quake-unit distance; cl_pose_cull_distance is squared
-        // once here. ListenerPos() never returns null (it falls back to _lastListener), so distSq is NRE-safe.
-        // The pose-cull's on-screen test (VisibleOnScreenNotifier3D) only reflects the MAIN camera — a player
-        // visible ONLY through a warpzone portal would keep an unpushed (rest/degenerate-AABB) skeleton and
-        // never render in the portal view. While any portal is actively rendering, pose everyone (portals are
-        // occasional; the cost reverts to the pre-cull baseline only while one is on screen).
-        bool poseCull = CvarF("cl_pose_cull", 0f) != 0f
-            && VortexArena.Game.Client.PortalRenderer.ActiveExitViewsQuake.Count == 0;
-        float cullDist = CvarF("cl_pose_cull_distance", 1500f);
-        float cullDistSq = poseCull ? cullDist * cullDist : 0f;
+        bool noExtraViews = VortexArena.Game.Client.PortalRenderer.ActiveExitViewsQuake.Count == 0
+            && WaterRenderer.ActiveRenderedPlanes == 0
+            && !ShadowSettings.ModelShadowsActive;
+        bool poseCull = _cvPoseCull && VortexArena.Game.Client.PortalRenderer.ActiveExitViewsQuake.Count == 0;
+        float cullDistSq = poseCull ? _cvPoseCullDist * _cvPoseCullDist : 0f;
         int localId = AppearanceProvider?.Invoke()?.LocalNetId ?? -1;
         // (R1/R2) central entity-node drive runs BEFORE cw.players so each player's PVS visibility
         // (EffectiveVisible) is already up to date — PVS-culled players behind walls skip skeletal pose
         // synthesis and 40+ bone pushes (clocks still advance cleanly via hidden: true).
         using (FrameProfiler.Scope("entitynode")) DriveEntityNodes(localId);
+
+        // Zero-lag same-frame camera frustum culling for off-screen remote player skeletons (when no portals,
+        // water reflections, or real shadow maps are active): completely invisible off-screen bots skip CPU
+        // skeleton synthesis and ~60 bone interop pushes per frame with 0-frame pop-in on re-entry.
+        bool playerFrustumCull = noExtraViews && CameraFrustumCache.Ensure(FrameCamera());
 
         // [W14b LI3] the server clock the networked anim-action start is stamped on; NaN (no provider) disables the
         // torso-action overlay so a pure demo / the smoke harness keeps the static aim pose unchanged.
@@ -1394,10 +1452,13 @@ public partial class ClientWorld : Node3D
                 bool wantVisible = !viewedFp && !_graceHidden.Contains(e.Index);
                 if (pm.Visible != wantVisible)
                     pm.Visible = wantVisible;
-                bool pvsVisible = isLocal || !_entityNodes.TryGetValue(e.Index, out EntityNode? en) || en.EffectiveVisible;
-                float distSq = poseCull ? (pm.GlobalPosition - viewG).LengthSquared() : 0f;
+                EntityNode? en = null;
+                bool pvsVisible = isLocal || !_entityNodes.TryGetValue(e.Index, out en) || en.EffectiveVisible;
+                bool frustumHidden = !isLocal && playerFrustumCull && en is not null
+                    && CameraFrustumCache.SphereOutsideGodot(en.CachedTransform.Origin + new Godot.Vector3(0f, 24f, 0f), 96f);
+                float distSq = poseCull ? ((en is not null ? en.CachedTransform.Origin : pm.GlobalPosition) - viewG).LengthSquared() : 0f;
                 pm.FrozenHold = HasStatusEffect(e, StatusEffectsCatalog.Frozen);
-                pm.Pose(e, dtAnim, poseCull, isLocal, distSq, cullDistSq, serverNow, hidden: !wantVisible || !pvsVisible);
+                pm.Pose(e, dtAnim, poseCull, isLocal, distSq, cullDistSq, serverNow, hidden: !wantVisible || !pvsVisible || frustumHidden);
                 _cosmetics.Drive(e, pm);
             }
         }
@@ -1437,24 +1498,11 @@ public partial class ClientWorld : Node3D
         }
         using (FrameProfiler.Scope("cw.vehicles")) DriveVehicles(dtAnim);
         _attachedDamage.Advance(this, dtAnim, serverNow, localId, _viewedFirstPersonNetId);
-        // Live-poll the dynamic map/scene tint cvars so a console `set r_map_tint*` re-tints instantly (the
-        // testing path); when the strength cvars are 0 this is a couple of cheap reads and leaves the map/code
-        // baseline in place. See VortexArena.Game.WorldTint.
         WorldTint.PollCvars();
         NativeColour.Frame(delta, this);   // dp_time, the clock of the DarkPlaces-rule surface shaders
-        // F1-B: r_model_lightgrid / r_model_light_scale, live like the tint cvars next door.
         ModelLighting.PollCvars();
-        // (N3/N9) r_volumetricfog* / r_gi*, live like the tint cvars next door.
         SceneLightingSettings.Poll();
-        // Live-poll the projectile client-side prediction toggle so a console `set cl_projectile_prediction 0`
-        // flips back to the old ease (A/B feel-testing) at once. Default on = CSQC-style snap+extrapolate.
-        Projectiles.Predict = CvarF("cl_projectile_prediction", 1f) != 0f;
-        // Re-spatialize active sounds against the current listener (camera) — DP distance attenuation +
-        // emitter-follow — so volume tracks how near/far you are even while you move past a fixed-point impact.
-        // Refresh the attenuation cvars live so a runtime `set snd_attenuation_exponent N` takes effect at once.
-        _sndRadius = CvarF("snd_soundradius", 2400f);
-        _sndExponent = CvarF("snd_attenuation_exponent", 4f);
-        _sndDecibel = CvarF("snd_attenuation_decibel", 0f);
+        Projectiles.Predict = _cvProjectilePredict;
         if (VortexArena.Game.Audio.DpNative.Active) DpFrame((float)delta);
         else DpSceneStep((float)delta);
         Godot.Vector3 listener = ListenerPos();
@@ -1463,6 +1511,26 @@ public partial class ClientWorld : Node3D
             DriveLoopingSounds((float)delta, listener);
             DriveOneShots(listener);
         }
+        } // cw.process
+
+        // Pump ClientWorld's 15 child renderers + EffectSystem's 4 sub-renderers OUTSIDE cw.process so
+        // FrameProfiler.TopLevelNodeScopes never double-counts them, in exact scene-tree order.
+        Effects.TickFrame(delta);
+        Effects.TickChildren(delta);
+        Projectiles.TickFrame(delta);
+        Lasers.TickFrame(delta);
+        _lightBudget.TickFrame(delta);
+        DynamicLights.TickFrame(delta);
+        FakeShadows.TickFrame(delta);
+        _coronas.TickFrame(delta);
+        _water.TickFrame(delta);
+        MotionBlur.TickFrame(delta);
+        WorldLights.TickFrame(delta);
+        MapEmitters.TickFrame(delta);
+        _spawnPointFx.TickFrame(delta);
+        Weather.TickFrame(delta);
+        PortoPreview.TickFrame(delta);
+        HookRope.TickFrame(delta);
     }
 
     private void DriveChaseBodyAlpha(float delta)
@@ -1501,7 +1569,7 @@ public partial class ClientWorld : Node3D
     /// </summary>
     private void DriveEntityNodes(int localId)
     {
-        bool pvsEnabled = CvarF("r_pvs_cull_entities", 1f) != 0f && Pvs is { HasVis: true };
+        bool pvsEnabled = _cvPvsCullEntities && Pvs is { HasVis: true };
 
         int viewerCluster = -1;
         bool showAll = true;
@@ -1511,7 +1579,7 @@ public partial class ClientWorld : Node3D
             NVec3? view = ViewOrigin();
             viewerCluster = view is { } v ? Pvs!.LeafCluster(Pvs.FindLeaf(v)) : -1;
             showAll = viewerCluster < 0; // camera in solid / outside the tree → show everything
-            float m = Mathf.Max(CvarF("r_pvs_cull_entities_margin", 64f), 0f);
+            float m = _cvPvsMargin;
             margin = new NVec3(m, m, m);
         }
 
@@ -1648,17 +1716,8 @@ public partial class ClientWorld : Node3D
         float frameTime = Mathf.Clamp(delta, 0f, 0.1f); // QC bound(0, frametime, 0.1) used for the particle bursts
         NVec3? viewOrigin = ViewOrigin();
 
-        // Weapon-item duotone toggle — frame-invariant, read ONCE (the resting-tint pass runs per item).
-        bool weaponItemColors = CvarF("cl_weapon_item_colors", 1f) != 0f;
-        // Cached on raw cvar string so steady-state frames avoid string.Split + float[] allocations.
-        _ghostColorThisFrame = CvarColormodCached("cl_ghost_items_color", new Godot.Vector3(-1f, -1f, -1f), ref _ghostColorRaw, ref _ghostColorCached);
-        _stayColorThisFrame = CvarColormodCached("cl_weapon_stay_color", new Godot.Vector3(2f, 0.5f, 0.5f), ref _stayColorRaw, ref _stayColorCached);
-        // (perf 2026-11-19) The rest of what the per-entity passes below read from the cvar store, read once:
-        // each was two string-keyed lookups per item (or per entity) per frame for a frame-invariant value.
-        _ghostAlphaThisFrame = Mathf.Clamp(CvarF("cl_ghost_items", 0.45f), 0f, 1f);       // QC autocvar_cl_ghost_items
-        _stayAlphaThisFrame = Mathf.Clamp(CvarF("cl_weapon_stay_alpha", 0.75f), 0f, 1f);  // xonotic-client.cfg 0.75
-        _itemsMaxDistThisFrame = CvarF("g_items_maxdist", 4500f);
-        _itemsFadeDistThisFrame = CvarF("cl_items_fadedist", 500f);
+        // Weapon-item duotone toggle — cached on CvarService.ChangeVersion in RefreshCwCvars().
+        bool weaponItemColors = _cvWeaponItemColors;
         // Whether the dynamic-light probe can do anything this frame. When it cannot (no light grid bound, or
         // the DarkPlaces colour pipeline lights models per pixel) the loop skips it without first fetching
         // the node's global position from the engine - which is what it used to do for every entity.
@@ -2091,6 +2150,7 @@ public partial class ClientWorld : Node3D
         st.ItemTintSpecValid = true;
         st.ItemTintSpecMeshCount = meshes.Count;
         st.ItemTintSpecFirstMesh = FirstMesh(meshes);
+        st.StaticBatchMatVersion++;
     }
 
     /// <summary>Mesh-list identity fingerprint for the item tint change gate: the first mesh (null = empty).

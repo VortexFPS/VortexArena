@@ -155,7 +155,7 @@ public partial class ChatPanel : HudPanel
         return false;
     }
 
-    public override void _Process(double delta)
+    public override void DriveFrame(double delta)
     {
         _now += delta;
 

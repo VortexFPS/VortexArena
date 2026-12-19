@@ -180,4 +180,11 @@ public static class CameraFrustumCache
         normal = _quakeN[i];
         dist = _quakeD[i];
     }
+
+    /// <summary>Read one Godot-space outward plane by index 0..5.</summary>
+    public static void GetGodotPlane(int i, out Vector3 normal, out float dist)
+    {
+        normal = _godotN[i];
+        dist = _godotD[i];
+    }
 }

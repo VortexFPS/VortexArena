@@ -106,6 +106,7 @@ public partial class PlayerModel : Node3D
             Position = new Vector3(0f, 28f, 0f),
             MaterialOverride = PlaceholderMaterial,
         };
+        _alphaMeshesDirty = true;
         AddChild(_placeholder);
     }
 
@@ -117,6 +118,7 @@ public partial class PlayerModel : Node3D
         if (GodotObject.IsInstanceValid(_placeholder))
             _placeholder.QueueFree();
         _placeholder = null;
+        _alphaMeshesDirty = true;
     }
 
     /// <summary>
@@ -135,6 +137,7 @@ public partial class PlayerModel : Node3D
             if (child is AnimationPlayer ap) { ap.Stop(); ap.Autoplay = ""; }
 
         _bodyRoot = iqmRoot;
+        _alphaMeshesDirty = true;
         AddChild(iqmRoot);
         Skeleton3D? skel = IqmBuilder.FindSkeleton(iqmRoot);
         if (skel is null || iqm.Joints.Length == 0)
@@ -369,6 +372,7 @@ public partial class PlayerModel : Node3D
     // the placeholder→real handoff) — detected by child count + validity, mirroring CsqcModelEffects.EnsureMeshCache.
     private readonly List<GeometryInstance3D> _alphaMeshes = new();
     private int _alphaMeshesChildGen = -1; // cheap staleness key: combined child-count fingerprint of the tree
+    private bool _alphaMeshesDirty = true;
     private float _lastAlphaApplied = float.NaN;
 
     /// <summary>
@@ -384,8 +388,12 @@ public partial class PlayerModel : Node3D
         float clamped = alpha < 0f ? 0f : (alpha > 1f ? 1f : alpha);
         float transparency = 1f - clamped;
 
+        // Zero-interop steady-state fast path: when neither the model subtree nor the alpha value changed,
+        // skip ChildFingerprint() and the per-mesh IsInstanceValid loop completely.
+        if (!_alphaMeshesDirty && transparency == _lastAlphaApplied)
+            return;
+
         EnsureAlphaMeshCache();
-        // Skip the per-mesh interop when nothing changed (value AND the cached set are unchanged).
         if (transparency == _lastAlphaApplied)
             return;
         _lastAlphaApplied = transparency;
@@ -404,7 +412,7 @@ public partial class PlayerModel : Node3D
     private void EnsureAlphaMeshCache()
     {
         int gen = ChildFingerprint();
-        bool stale = gen != _alphaMeshesChildGen;
+        bool stale = _alphaMeshesDirty || gen != _alphaMeshesChildGen;
         if (!stale)
             for (int i = 0; i < _alphaMeshes.Count; i++)
                 if (!GodotObject.IsInstanceValid(_alphaMeshes[i])) { stale = true; break; }
@@ -416,6 +424,7 @@ public partial class PlayerModel : Node3D
         else if (GodotObject.IsInstanceValid(_placeholder))
             _alphaMeshes.Add(_placeholder!);
         _alphaMeshesChildGen = gen;
+        _alphaMeshesDirty = false;
         _lastAlphaApplied = float.NaN; // fresh meshes are opaque — force a re-apply of the current alpha
     }
 

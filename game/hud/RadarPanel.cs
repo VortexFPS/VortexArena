@@ -206,7 +206,7 @@ public partial class RadarPanel : HudPanel
     private const float ScaleReferenceDivisor = 4f; // tuned so the code default 4096 ≈ 1024u radius
 
     /// <summary>The radar reads live net state, so it must repaint every frame while active.</summary>
-    public override void _Process(double delta)
+    public override void DriveFrame(double delta)
     {
         if (_maximized) LayoutMaximized();
         if (!Visible)

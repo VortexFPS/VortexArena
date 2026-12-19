@@ -819,6 +819,11 @@ public sealed partial class NetGame : Node3D
             System.Runtime.GCSettings.LatencyMode = System.Runtime.GCLatencyMode.SustainedLowLatency;
         }
 
+        // Disable Godot _Process on NetGame's managed client child nodes and pump them directly in C# from
+        // NetGame._Process (outside ng.process so FrameProfiler.TopLevelNodeScopes stays non-overlapping).
+        if (!_dedicatedNoClient)
+            AttachManagedFramePump();
+
         // _Process can safely run its full body now (camera/HUD/render/client all built above).
         _readyComplete = true;
 
@@ -3104,7 +3109,8 @@ public sealed partial class NetGame : Node3D
         // Screen-space vignette (cl_vignette_*): a soft darkened gradient framing the view edges, on its own
         // CanvasLayer above the world/ViewEffects tint but below the HUD. Self-contained — it registers its own
         // cvars, reads them live, and self-drives; no per-frame feeding needed here.
-        AddChild(new VortexArena.Game.Client.VignetteOverlay { Name = "Vignette" });
+        _vignette = new VortexArena.Game.Client.VignetteOverlay { Name = "Vignette" };
+        AddChild(_vignette);
 
         // Zoom scope reticle (QC crosshair.qc DrawReticle): a CanvasLayer below the HUD, fed each frame in
         // _Process from the networked active weapon + zoom state (see the zoom block there).
@@ -4493,6 +4499,61 @@ public sealed partial class NetGame : Node3D
 
     private bool _shutDown;
     private RaceRecordFile? _raceRecordFile;
+    private DamagetextMutator? _cachedDamageTextMutator;
+    private ItemstimeMutator? _cachedItemsTimeMutator;
+    private VortexArena.Game.Client.VignetteOverlay? _vignette;
+    private WorldPvsCuller? _pumpedPvs;
+    private bool _managedPumpAttached;
+
+    private void AttachManagedFramePump()
+    {
+        if (_managedPumpAttached) return;
+        _managedPumpAttached = true;
+        _joinNoticeOverlay?.SetProcess(false);
+        _entityView?.SetProcess(false);
+        _render?.SetProcess(false);
+        _streamer?.SetProcess(false);
+        _musicPlayer?.SetProcess(false);
+        _viewModel?.SetProcess(false);
+        _fullHud?.SetProcess(false);
+        _damageText?.SetProcess(false);
+        _hud?.SetProcess(false);
+        _waypointLayer?.SetProcess(false);
+        _shownamesLayer?.SetProcess(false);
+        _portalRenderer?.SetProcess(false);
+        _portalDiscRenderer?.SetProcess(false);
+        _orbRenderer?.SetProcess(false);
+        _vignette?.SetProcess(false);
+    }
+
+    private void PumpManagedChildren(double delta)
+    {
+        if (!_managedPumpAttached) return;
+        _joinNoticeOverlay?.TickFrame(delta);
+        _entityView?.TickFrame(delta);
+        _render?.TickFrame(delta);
+        _streamer?.TickFrame(delta);
+        if (WorldPvsCuller.Instance is { } pvs)
+        {
+            if (!ReferenceEquals(pvs, _pumpedPvs))
+            {
+                pvs.SetProcess(false);
+                _pumpedPvs = pvs;
+            }
+            pvs.TickFrame(delta);
+        }
+        _musicPlayer?.TickFrame(delta);
+        _viewModel?.TickFrame(delta);
+        _fullHud?.TickFrame(delta);
+        _damageText?.TickFrame(delta);
+        _hud?.TickFrame(delta);
+        _waypointLayer?.TickFrame(delta);
+        _portalRenderer?.TickFrame(delta);
+        _portalDiscRenderer?.TickFrame(delta);
+        _shownamesLayer?.TickFrame(delta);
+        _orbRenderer?.TickFrame(delta);
+        _vignette?.TickFrame(delta);
+    }
 
     // #19 auto-pause: the `slowmo` value captured while the solo-local pause holds slowmo at 0. Null = not held.
     private string? _localPauseSlowmo;
@@ -4770,7 +4831,6 @@ public sealed partial class NetGame : Node3D
 
     public override void _Process(double delta)
     {
-        using var _ngScope = VortexArena.Game.Client.FrameProfiler.Scope("ng.process"); // [profiling] whole-method cost
         // _Ready runs as a coroutine (async void) so the loading screen can animate between sub-stages —
         // until it sets _readyComplete, many of the fields touched below (the HUD, the camera, _client,
         // _server) are partly built. Just sit out _Process during this window; the LoadingScreen drives
@@ -4778,6 +4838,15 @@ public sealed partial class NetGame : Node3D
         if (!_readyComplete)
             return;
 
+        using (VortexArena.Game.Client.FrameProfiler.Scope("ng.process")) // [profiling] whole-method cost
+            ProcessNetGameCore(delta);
+
+        if (!_shutDown && !_dedicatedNoClient && !_connectFailed)
+            PumpManagedChildren(delta);
+    }
+
+    private void ProcessNetGameCore(double delta)
+    {
         EnsureProcessCvarCache();   // (§11 R11) hot-path cvar values are cached; refreshed on Changed
 
         // (motion trace v3) Wall clock at the TOP of the frame. Godot's `delta` is a start-to-start interval,
@@ -4934,7 +5003,7 @@ public sealed partial class NetGame : Node3D
         if (_musicPlayer is not null && _client is not null)
         {
             _musicPlayer.Intermission = _client.MatchIntermission;
-            if (_serverWorld is not null)
+            if (_client.MatchIntermission && _serverWorld is not null)
                 _musicPlayer.IntermissionCdTrack = _serverWorld.Services.Cvars.GetString("sv_intermission_cdtrack") ?? "";
         }
 
@@ -4964,18 +5033,11 @@ public sealed partial class NetGame : Node3D
         // already handles) to the existing ItemsTimePanel.
         if (_server is not null)
         {
-            if (_damageText is not null && Mutators.ByName("damagetext") is DamagetextMutator dtm)
+            _cachedDamageTextMutator ??= Mutators.ByName("damagetext") as DamagetextMutator;
+            if (_damageText is not null && _cachedDamageTextMutator is { } dtm)
             {
                 _damageText.Camera = _camera;
-                // QC spectatee_status != -1 (playing or following a player → a meaningful view origin, so the
-                // close-range / out-of-view 2D heuristics may apply); a free-fly observer (IsObserving) always
-                // gets a world number.
                 bool canUse2d = _client is not null && !_client.IsObserving;
-                // QC write_damagetext per-viewer visibility (sv_damagetext.qc:32-37): the queue carries EVERY
-                // hit on the server; the local viewer only sees the ones the sv_damagetext tier grants them —
-                // at the shipped default 2 that's THEIR OWN hits only (an observer sees all at tier >= 1).
-                // Without this gate every bot-vs-bot hit on the map drew a number, and the off-screen ones got
-                // pinned near the crosshair by the 2D out-of-view fallback.
                 float dtTier = _serverWorld?.Services.Cvars.GetFloat("sv_damagetext") ?? 2f;
                 Player? dtViewer = LocalServerPlayer;
                 bool dtObserver = _client?.IsObserving ?? false;
@@ -4989,24 +5051,17 @@ public sealed partial class NetGame : Node3D
                     int colorKey = Weapons.ByName(wn) is { } w ? w.RegistryId : -1;
                     _damageText.Add(ev, Coords.ToGodot(ev.Target.Origin), colorKey, canUse2d);
                 }
-                // (The hitsound + crosshair hit flash no longer ride these damagetext events — QC drives them
-                // from the feedback STATS, which UpdateCrosshairFeedback now does on both paths. That decouples
-                // them from sv_damagetext, skips damagetext's own gates, stops burn-tick DoT beep trails, and
-                // lets the kill sound take its EndFrame priority over the hit beep.)
             }
-            if (Mutators.ByName("itemstime") is ItemstimeMutator itm && itm.IsEnabled)
+            _cachedItemsTimeMutator ??= Mutators.ByName("itemstime") as ItemstimeMutator;
+            if (_cachedItemsTimeMutator is { IsEnabled: true } itm)
             {
-                // QC HUD_ItemsTime enable gate (itemstime.qc:293-296): with stock cvars (hud_panel_itemstime=2,
-                // sv_itemstime=1) an ALIVE player in a normal round sees NOTHING — only spectators (mode 1/2) and,
-                // in mode 2, also everyone during warmup or when sv_itemstime==2. STAT(ITEMSTIME) is modeled on
-                // the host as the live sv_itemstime tier (itm.Tier); spectatee_status / warmup_stage come off the
-                // local client. (Previously the panel was force-shown whenever the mutator was enabled.)
                 int panelMode = Mathf.RoundToInt(
                     VortexArena.Game.Menu.MenuState.Cvars.GetFloat("hud_panel_itemstime"));
                 int spectatee = _client?.SpectateeStatus ?? 0;
                 bool warmup = _client?.MatchWarmup ?? false;
                 bool show = ItemsTimePanel.ShouldDraw(panelMode, spectatee, warmup, itm.Tier);
-                _fullHud.ItemsTime.Visible = show;
+                if (_fullHud.ItemsTime.Visible != show)
+                    _fullHud.ItemsTime.Visible = show;
                 if (show)
                     _fullHud.ItemsTime.SetItemTimes(itm.CurrentTimes);
             }

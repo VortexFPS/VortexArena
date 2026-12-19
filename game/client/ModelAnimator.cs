@@ -317,6 +317,12 @@ public partial class ModelAnimator : Node3D
     //  Per-frame advance
     // =================================================================================================
 
+    public override void _Ready()
+    {
+        if (_md3 is null || _md3.FrameCount <= 1)
+            SetProcess(false);
+    }
+
     public override void _Process(double delta)
     {
         Advance((float)delta);
@@ -325,9 +331,9 @@ public partial class ModelAnimator : Node3D
     /// <summary>Advance the playhead and rebuild the morph mesh for this frame (call once per frame).</summary>
     public void Advance(float delta)
     {
-        using var _animScope = VortexArena.Game.Client.FrameProfiler.Scope("md3.morph"); // [profiling] all MD3 morph this frame
         if (_md3.FrameCount <= 1)
             return;
+        using var _animScope = VortexArena.Game.Client.FrameProfiler.Scope("md3.morph"); // [profiling] all MD3 morph this frame
 
         // Entity-frame-driven mode: take the raw networked frame as the playhead directly.
         if (FollowEntityFrame && Entity is not null)

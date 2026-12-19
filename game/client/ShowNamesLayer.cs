@@ -161,10 +161,15 @@ public partial class ShowNamesLayer : Control
 
     public override void _Process(double delta) => TickFrame(delta);
 
+    private bool _pass1Ready;
+
     public void TickFrame(double delta)
     {
+        using var _scope = FrameProfiler.Scope("shownames");
         if (Camera is null || Net is null || !CvarBool("hud_shownames"))
         {
+            _drawIds.Clear();
+            _pass1Ready = false;
             if (_hadContent)
             {
                 _hadContent = false;
@@ -172,22 +177,24 @@ public partial class ShowNamesLayer : Control
             }
             return;
         }
-        _hadContent = true;
-        QueueRedraw();
+
+        UpdateTags((float)delta);
+        _pass1Ready = true;
+        bool hasContent = _drawIds.Count > 0;
+        if (hasContent || _hadContent)
+        {
+            _hadContent = hasContent;
+            QueueRedraw();
+        }
     }
 
-    public override void _Draw()
+    private void UpdateTags(float frametime)
     {
-        // QC Draw_ShowNames_All: `if (!autocvar_hud_shownames) return;`
-        if (Camera is null || Net is null || !CvarBool("hud_shownames"))
-            return;
-
         Vector2 vp = GetViewportRect().Size;
         _pixelsPerUnit = PixelsPerVirtualUnit(vp.Y, CvarF("vid_conheight", 600f));
-        float frametime = (float)GetProcessDeltaTime();
         // The client-only trace facade has no simulation loop to advance its clock.
-        float now = Net.RenderNow;
-        NVec3 viewOrigin = Coords.ToQuake(Camera.GlobalPosition);
+        float now = Net!.RenderNow;
+        NVec3 viewOrigin = Coords.ToQuake(Camera!.GlobalPosition);
 
         float offset = CvarF("hud_shownames_offset", 52f);
         // [#55] THE authoritative teamplay flag (GameScores.Teamplay via the feed) — NOT `LocalTeam != None`:
@@ -446,6 +453,18 @@ public partial class ShowNamesLayer : Control
         // origin and live Health/Armor stats, mirroring QC's self entry with `sameteam = true` (the server
         // always gives the local player its own private entcs slice).
         TryDrawSelfTag(_idScratch, now, frametime, offset, vp, teamplay, viewOrigin);
+        PruneStaleTags();
+    }
+
+    public override void _Draw()
+    {
+        if (Camera is null || Net is null || !CvarBool("hud_shownames"))
+            return;
+        if (!_pass1Ready)
+            UpdateTags((float)GetProcessDeltaTime());
+        _pass1Ready = false;
+        if (_drawIds.Count == 0)
+            return;
 
         // ---- pass 2: draw (QC the per-tag drawing after the alpha math) — reads the pass-1 draw params ----
         Font font = HudPanel.HudFont ?? ThemeDB.FallbackFont;
@@ -493,8 +512,6 @@ public partial class ShowNamesLayer : Control
             // QC namewidth = mySize.x: the (resized) tag box width; textShortenToWidth clamps the name to it.
             DrawName(font, o, name, fontsizeCv * resize, a, tag.DrawDecolor, mySize.X, tag.TeamId);
         }
-
-        PruneStaleTags();
     }
 
     // =====================================================================================================

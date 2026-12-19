@@ -420,8 +420,38 @@ public abstract partial class HudPanel : Control
     //  Live cvar accessors (MenuState.Cvars — same store the console + menu dialogs write)
     // -------------------------------------------------------------------------------------------------
 
+    // Per-panel cached cvar names & ChangeVersion-keyed float/string caches: avoids allocating
+    // $"hud_panel_{PanelId}_{suffix}" twice per CvarF call across every panel's NeedsRedraw/DrawPanel.
+    private System.Collections.Generic.Dictionary<string, string>? _cvarNames;
+    private System.Collections.Generic.Dictionary<string, (int Ver, float Val, float Fallback)>? _cvarFloats;
+    private System.Collections.Generic.Dictionary<string, (int Ver, string Val)>? _cvarStrs;
+
+    private string PanelCvarName(string suffix)
+    {
+        _cvarNames ??= new System.Collections.Generic.Dictionary<string, string>(System.StringComparer.Ordinal);
+        if (!_cvarNames.TryGetValue(suffix, out string? full))
+        {
+            full = $"hud_panel_{PanelId}_{suffix}";
+            _cvarNames[suffix] = full;
+        }
+        return full;
+    }
+
     /// <summary>Read <c>hud_panel_&lt;id&gt;_&lt;suffix&gt;</c> as a raw string ("" when unset).</summary>
-    protected string CvarStr(string suffix) => MenuState.Cvars.GetString($"hud_panel_{PanelId}_{suffix}");
+    protected string CvarStr(string suffix)
+    {
+        int ver = MenuState.Cvars.ChangeVersion;
+        if (ver != 0)
+        {
+            _cvarStrs ??= new System.Collections.Generic.Dictionary<string, (int, string)>(System.StringComparer.Ordinal);
+            if (_cvarStrs.TryGetValue(suffix, out var entry) && entry.Ver == ver)
+                return entry.Val;
+            string v = MenuState.Cvars.GetString(PanelCvarName(suffix));
+            _cvarStrs[suffix] = (ver, v);
+            return v;
+        }
+        return MenuState.Cvars.GetString(PanelCvarName(suffix));
+    }
 
     /// <summary>
     /// The mode of a DP-style <c>show*</c> visibility toggle: the menu-bound alias (<c>showfps</c>) when set,
@@ -454,8 +484,21 @@ public abstract partial class HudPanel : Control
     /// <summary>Read <c>hud_panel_&lt;id&gt;_&lt;suffix&gt;</c> as a float (unset → <paramref name="fallback"/>).</summary>
     protected float CvarF(string suffix, float fallback)
     {
-        string s = MenuState.Cvars.GetString($"hud_panel_{PanelId}_{suffix}");
-        return string.IsNullOrWhiteSpace(s) ? fallback : MenuState.Cvars.GetFloat($"hud_panel_{PanelId}_{suffix}");
+        int ver = MenuState.Cvars.ChangeVersion;
+        if (ver != 0)
+        {
+            _cvarFloats ??= new System.Collections.Generic.Dictionary<string, (int, float, float)>(System.StringComparer.Ordinal);
+            if (_cvarFloats.TryGetValue(suffix, out var entry) && entry.Ver == ver && entry.Fallback == fallback)
+                return entry.Val;
+            string name = PanelCvarName(suffix);
+            string s = MenuState.Cvars.GetString(name);
+            float val = string.IsNullOrWhiteSpace(s) ? fallback : MenuState.Cvars.GetFloat(name);
+            _cvarFloats[suffix] = (ver, val, fallback);
+            return val;
+        }
+        string rawName = PanelCvarName(suffix);
+        string raw = MenuState.Cvars.GetString(rawName);
+        return string.IsNullOrWhiteSpace(raw) ? fallback : MenuState.Cvars.GetFloat(rawName);
     }
 
     /// <summary>Read <c>hud_panel_&lt;id&gt;_&lt;suffix&gt;</c> as a bool (non-zero).</summary>

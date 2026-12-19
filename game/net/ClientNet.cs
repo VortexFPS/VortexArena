@@ -1756,8 +1756,8 @@ public sealed class ClientNet : IDisposable
         if ((!MatchWarmup && MatchStartTime > 0f && serverTime < MatchStartTime) || MatchIntermission)
             _reconciler.ResetError();
 
-        // delta-decompress the entity section against the baseline the server named.
-        IReadOnlyDictionary<int, NetEntityState>? entities = _snapHistory.DecodeSnapshot(ref r);
+        // delta-decompress the entity section against the baseline the server named (concrete Dictionary avoids enumerator boxing).
+        Dictionary<int, NetEntityState>? entities = _snapHistory.DecodeSnapshot(ref r);
         if (entities is null)
             return; // bad read or missing baseline — wait for a full snapshot
 

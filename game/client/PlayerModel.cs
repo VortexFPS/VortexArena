@@ -130,11 +130,19 @@ public partial class PlayerModel : Node3D
         ClearPlaceholder(); // the real model replaces the streaming box (even the non-skeletal static prop)
 
         // The CPU poser owns the bones — silence the AnimationPlayer so it can't overwrite our per-frame
-        // poses. This must happen BEFORE the scene enters the tree: autoplay fires on tree entry, and setting
-        // Autoplay afterwards is a no-op (Godot warns). On the streamed path Setup runs on a shell that is
-        // ALREADY in the tree, so the AddChild below is the tree entry.
+        // poses, and disable its Godot processing so it costs zero C++ SceneTree overhead. This must happen
+        // BEFORE the scene enters the tree: autoplay fires on tree entry, and setting Autoplay afterwards is a
+        // no-op (Godot warns). On the streamed path Setup runs on a shell that is ALREADY in the tree, so the
+        // AddChild below is the tree entry.
         foreach (Node child in iqmRoot.GetChildren())
-            if (child is AnimationPlayer ap) { ap.Stop(); ap.Autoplay = ""; }
+            if (child is AnimationPlayer ap)
+            {
+                ap.Stop();
+                ap.Autoplay = "";
+                ap.SetProcess(false);
+                ap.SetPhysicsProcess(false);
+                ap.SetProcessInternal(false);
+            }
 
         _bodyRoot = iqmRoot;
         _alphaMeshesDirty = true;
@@ -147,6 +155,8 @@ public partial class PlayerModel : Node3D
         _boneCount = -1;      // a different skeleton: nothing has been sent to it yet (see PushBones)
         _bonePushed = null;
         _boneParents = null;
+        ReleaseDirectSkinning();
+        SetupDirectSkinning(iqmRoot, skel);
         var model = new IqmSkeletalModel(iqm);
         _mgr = new SkeletonManager();
         _skel = _mgr.Create(model);
@@ -322,6 +332,7 @@ public partial class PlayerModel : Node3D
     public override void _ExitTree()
     {
         ReleaseSkeleton(); // idempotent (guarded by Active) — normal teardown already called it
+        ReleaseDirectSkinning();
         DisposeOwnedVisuals(this);
         _alphaMeshes.Clear();
         _alphaMeshesChildGen = -1;
@@ -449,72 +460,238 @@ public partial class PlayerModel : Node3D
             CollectGeometry(child, into);
     }
 
-    // (perf 2026-08-03) The bone hierarchy is immutable after Setup, but GetBoneParent was read per bone per
-    // frame — ~60 marshalled native reads per player per frame (~420/frame at 7 players) for a constant.
-    // Cached alongside the bone count on first push (and re-derived if a rebuild changes the count).
-    private int[]? _boneParents;
+    // (perf 2026-12-19) Direct RenderingServer skinning bypass: instead of computing parent-local poses
+    // (FastAffineInverse + matrix mul), handing them to Skeleton3D.SetBonePose (C++ matrix->quat/scale
+    // decomposition + dirty mark), and letting Godot C++ Skeleton3D::NOTIFICATION_INTERNAL_PROCESS walk all
+    // bones again to recompose global poses * bindPose, we push (worldGodot[b] * bindPose[k]) directly to a
+    // RenderingServer skeleton RID attached to each skinned MeshInstance3D. Zero FastAffineInverse, zero
+    // SetBonePose decomposition, zero Skeleton3D internal-process overhead in proc:other, and O(1) zero-interop
+    // bone-global-pose lookup for AttachedDamageEffects.
+    private Rid _rsSkelRid;
+    private int[]? _bindBones;
+    private Transform3D[]? _bindPoses;
+    private Transform3D[]? _skinPushed;
+    private Transform3D[]? _worldGodot;
+    private readonly List<MeshInstance3D> _rsSkinnedMeshes = new();
+    private readonly List<Skin> _ownedDetachedSkins = new();
+    private bool _directSkinningActive;
 
-    // (perf 2026-11-19) The bone-local pose last handed to the Skeleton3D, per bone. A bone whose pose did not
-    // change is not sent again: setting a pose is a call into the engine AND it marks the whole skeleton
-    // dirty, which makes the engine recompute every bone's global pose and re-send every bone of every skin
-    // to the renderer. A player standing still, a corpse and a frozen player therefore now cost nothing here,
-    // where each used to cost the full ~150 calls and a skeleton update every frame.
+    private static readonly bool s_disableDirectSkinning =
+        System.Environment.GetEnvironmentVariable("VORTEX_NO_DIRECT_SKINNING") == "1";
+
+    /// <summary>Zero-interop read of the latest posed bone global transform in Skeleton3D space (used by
+    /// <see cref="AttachedDamageEffects"/> so it never queries <c>Skeleton3D.GetBoneGlobalPose</c>).</summary>
+    public bool TryGetBoneGlobalPose(int boneIndex, out Transform3D pose)
+    {
+        if (_worldGodot is { } wg && (uint)boneIndex < (uint)wg.Length)
+        {
+            pose = wg[boneIndex];
+            return true;
+        }
+        pose = Transform3D.Identity;
+        return false;
+    }
+
+    private void SetupDirectSkinning(Node3D iqmRoot, Skeleton3D skel)
+    {
+        if (s_disableDirectSkinning || DisplayServer.GetName() == "headless")
+            return;
+
+        Skin? firstSkin = null;
+        CollectSkinnedMeshes(iqmRoot, _rsSkinnedMeshes, ref firstSkin);
+        if (firstSkin is null || _rsSkinnedMeshes.Count == 0)
+        {
+            _rsSkinnedMeshes.Clear();
+            return;
+        }
+
+        int bindCount = firstSkin.GetBindCount();
+        if (bindCount <= 0)
+        {
+            _rsSkinnedMeshes.Clear();
+            return;
+        }
+
+        // Verify all skinned meshes share an identical Skin layout (IqmBuilder builds one Skin per model).
+        for (int i = 0; i < _rsSkinnedMeshes.Count; i++)
+        {
+            Skin? s = _rsSkinnedMeshes[i].Skin;
+            if (s is null || (!ReferenceEquals(s, firstSkin) && s.GetBindCount() != bindCount))
+            {
+                _rsSkinnedMeshes.Clear();
+                return;
+            }
+        }
+
+        int boneCount = skel.GetBoneCount();
+        var bindBones = new int[bindCount];
+        var bindPoses = new Transform3D[bindCount];
+        for (int k = 0; k < bindCount; k++)
+        {
+            int b = firstSkin.GetBindBone(k);
+            if (b < 0)
+            {
+                string bn = firstSkin.GetBindName(k);
+                b = string.IsNullOrEmpty(bn) ? -1 : skel.FindBone(bn);
+            }
+            bindBones[k] = (uint)b < (uint)boneCount ? b : -1;
+            bindPoses[k] = firstSkin.GetBindPose(k);
+        }
+
+        Rid rid = RenderingServer.SkeletonCreate();
+        if (!rid.IsValid)
+        {
+            _rsSkinnedMeshes.Clear();
+            return;
+        }
+        RenderingServer.SkeletonAllocateData(rid, bindCount, false);
+        for (int k = 0; k < bindCount; k++)
+            RenderingServer.SkeletonBoneSetTransform(rid, k, Transform3D.Identity);
+
+        for (int i = 0; i < _rsSkinnedMeshes.Count; i++)
+        {
+            MeshInstance3D mi = _rsSkinnedMeshes[i];
+            if (mi.Skin is Skin s && !IqmBuilder.IsShared(s) && !_ownedDetachedSkins.Contains(s))
+                _ownedDetachedSkins.Add(s);
+            mi.Skin = null;
+            mi.Skeleton = new NodePath();
+            RenderingServer.InstanceAttachSkeleton(mi.GetInstance(), rid);
+        }
+
+        skel.SetProcessInternal(false);
+        skel.SetProcess(false);
+
+        _rsSkelRid = rid;
+        _bindBones = bindBones;
+        _bindPoses = bindPoses;
+        _skinPushed = null;
+        _boneCount = boneCount;
+        _worldGodot = new Transform3D[boneCount];
+        for (int i = 0; i < boneCount; i++)
+            _worldGodot[i] = skel.GetBoneGlobalRest(i);
+        _directSkinningActive = true;
+    }
+
+    private static void CollectSkinnedMeshes(Node node, List<MeshInstance3D> into, ref Skin? firstSkin)
+    {
+        if (node is MeshInstance3D mi && mi.Skin is { } s && s.GetBindCount() > 0)
+        {
+            firstSkin ??= s;
+            into.Add(mi);
+        }
+        foreach (Node child in node.GetChildren())
+            CollectSkinnedMeshes(child, into, ref firstSkin);
+    }
+
+    private void ReleaseDirectSkinning()
+    {
+        if (_rsSkelRid.IsValid)
+        {
+            for (int i = 0; i < _rsSkinnedMeshes.Count; i++)
+            {
+                MeshInstance3D mi = _rsSkinnedMeshes[i];
+                if (GodotObject.IsInstanceValid(mi))
+                    RenderingServer.InstanceAttachSkeleton(mi.GetInstance(), default);
+            }
+            RenderingServer.FreeRid(_rsSkelRid);
+            _rsSkelRid = default;
+        }
+        _rsSkinnedMeshes.Clear();
+        for (int i = 0; i < _ownedDetachedSkins.Count; i++)
+            if (GodotObject.IsInstanceValid(_ownedDetachedSkins[i]))
+                _ownedDetachedSkins[i].Dispose();
+        _ownedDetachedSkins.Clear();
+        _bindBones = null;
+        _bindPoses = null;
+        _skinPushed = null;
+        _directSkinningActive = false;
+    }
+
+    // (perf 2026-08-03) Fallback path fields (headless / VORTEX_NO_DIRECT_SKINNING=1).
+    private int[]? _boneParents;
     private Transform3D[]? _bonePushed;
 
-    /// <summary>Convert each CPU bone's posed model-space transform → Godot bone-local pose, parents first.</summary>
+    /// <summary>Push each CPU bone's posed model-space transform directly to RenderingServer (or fallback Skeleton3D).</summary>
     private void PushBones()
     {
         int n = _boneCount >= 0 ? _boneCount : (_boneCount = _skeleton.GetBoneCount());
-        if (_boneParents is null || _boneParents.Length != n)
-        {
-            _boneParents = new int[n];
-            for (int i = 0; i < n; i++)
-                _boneParents[i] = _skeleton.GetBoneParent(i);
-        }
-        bool first = _bonePushed is null || _bonePushed.Length != n;
-        if (first)
-            _bonePushed = new Transform3D[n];
-        Transform3D[] pushed = _bonePushed!;
-        Span<Transform3D> worldGodot = n <= 256 ? stackalloc Transform3D[n] : new Transform3D[n];
-        Span<Transform3D> worldInv = n <= 256 ? stackalloc Transform3D[n] : new Transform3D[n];
-        Span<bool> hasInv = n <= 256 ? stackalloc bool[n] : new bool[n];
+        if (_worldGodot is null || _worldGodot.Length != n)
+            _worldGodot = new Transform3D[n];
+        Transform3D[] worldGodot = _worldGodot;
+
+        // Direct algebraic Quake->Godot similarity transform M * W * M^-1 where M(x,y,z) = (x,z,-y):
+        // bit-exact with IqmBuilder.ConjugateQuakeWorldToGodot(ToTransform(abs)) with 0 matrix muls!
         for (int i = 0; i < n; i++)
         {
-            BoneMatrix abs = _player.GetBoneAbs(i + 1); // PlayerSkeleton bones are 1-based; Skeleton3D 0-based, same order
-            Transform3D quakeWorld = ToTransform(abs);
-            Transform3D wg = IqmBuilder.ConjugateQuakeWorldToGodot(quakeWorld);
-            worldGodot[i] = wg;
-
-            int parent = _boneParents[i];
-            Transform3D local;
-            if (parent >= 0 && parent < i)
-            {
-                if (!hasInv[parent])
-                {
-                    worldInv[parent] = FastAffineInverse(in worldGodot[parent]);
-                    hasInv[parent] = true;
-                }
-                local = worldInv[parent] * wg;
-            }
-            else
-            {
-                local = wg;
-            }
-
-            // Exact comparison on purpose: the poser is deterministic, so an unchanged input gives a
-            // bit-identical matrix, and "nearly equal" would let a slow drift go unsent for ever.
-            if (!first && pushed[i] == local)
-                continue;
-            pushed[i] = local;
-            // One call for position, rotation and scale. It was two (three for a scaled bone) with the
-            // rotation extracted here; the engine does the same decomposition on its side of the call.
-            _skeleton.SetBonePose(i, local);
+            BoneMatrix abs = _player.GetBoneAbs(i + 1); // PlayerSkeleton bones are 1-based; Skeleton3D 0-based
+            worldGodot[i] = new Transform3D(
+                new Basis(
+                    new Vector3(abs.Fwd.X, abs.Fwd.Z, -abs.Fwd.Y),
+                    new Vector3(abs.Up.X, abs.Up.Z, -abs.Up.Y),
+                    new Vector3(-abs.Left.X, -abs.Left.Z, abs.Left.Y)),
+                new Vector3(abs.Origin.X, abs.Origin.Z, -abs.Origin.Y));
         }
 
-        // QW1: drive the weapon-tag marker from the resolved weapon bone. worldGodot[boneIdx] is the bone's
-        // transform in the Skeleton3D's pose space (already conjugated Quake→Godot exactly like every body bone
-        // above); the marker is a child of the Skeleton3D, so that transform IS its local transform. A remote
-        // player's held weapon (reparented to this marker by ViewEntityRenderer) then tracks the hand bone.
+        bool first;
+        if (_directSkinningActive && _rsSkelRid.IsValid && _bindBones is { } bindBones && _bindPoses is { } bindPoses)
+        {
+            int bindCount = bindBones.Length;
+            first = _skinPushed is null || _skinPushed.Length != bindCount;
+            if (first)
+                _skinPushed = new Transform3D[bindCount];
+            Transform3D[] skinPushed = _skinPushed!;
+            Rid rid = _rsSkelRid;
+            for (int k = 0; k < bindCount; k++)
+            {
+                int b = bindBones[k];
+                Transform3D skinPose = (uint)b < (uint)n ? worldGodot[b] * bindPoses[k] : Transform3D.Identity;
+                if (!first && skinPushed[k] == skinPose)
+                    continue;
+                skinPushed[k] = skinPose;
+                RenderingServer.SkeletonBoneSetTransform(rid, k, skinPose);
+            }
+        }
+        else
+        {
+            if (_boneParents is null || _boneParents.Length != n)
+            {
+                _boneParents = new int[n];
+                for (int i = 0; i < n; i++)
+                    _boneParents[i] = _skeleton.GetBoneParent(i);
+            }
+            first = _bonePushed is null || _bonePushed.Length != n;
+            if (first)
+                _bonePushed = new Transform3D[n];
+            Transform3D[] pushed = _bonePushed!;
+            Span<Transform3D> worldInv = n <= 256 ? stackalloc Transform3D[n] : new Transform3D[n];
+            Span<bool> hasInv = n <= 256 ? stackalloc bool[n] : new bool[n];
+            for (int i = 0; i < n; i++)
+            {
+                Transform3D wg = worldGodot[i];
+                int parent = _boneParents[i];
+                Transform3D local;
+                if (parent >= 0 && parent < i)
+                {
+                    if (!hasInv[parent])
+                    {
+                        worldInv[parent] = FastAffineInverse(in worldGodot[parent]);
+                        hasInv[parent] = true;
+                    }
+                    local = worldInv[parent] * wg;
+                }
+                else
+                {
+                    local = wg;
+                }
+
+                if (!first && pushed[i] == local)
+                    continue;
+                pushed[i] = local;
+                _skeleton.SetBonePose(i, local);
+            }
+        }
+
+        // QW1: drive the weapon-tag marker from the resolved weapon bone.
         if (_tagWeapon is not null && (uint)_boneWeaponIndex < (uint)n)
         {
             Transform3D tag = worldGodot[_boneWeaponIndex];

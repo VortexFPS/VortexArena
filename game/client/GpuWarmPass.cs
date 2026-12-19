@@ -94,35 +94,36 @@ public partial class GpuWarmPass : Node
         list.Add(new MeshInstance3D { Name = "WarmStdAdd", Mesh = noTangentTri, MaterialOverride = stdAdd, CastShadow = GeometryInstance3D.ShadowCastingSetting.Off });
         list.Add(new MeshInstance3D { Name = "WarmStdNoDepth", Mesh = noTangentTri, MaterialOverride = stdNoDepth, CastShadow = GeometryInstance3D.ShadowCastingSetting.Off });
 
-        // 2. Skinned PlayerSkinShader PSO variants (opaque + transparent fade, shadow on & off) — Vulkan keys
-        //    skinning vertex attributes separately from unskinned meshes, so warming a real 1-bone Skeleton3D
-        //    prevents a synchronous SURFACE compile the first time a skinned player enters a dynamic light or fades.
-        var skelMesh = BuildTinySkinnedTriangle();
+        // 2. Skinned PlayerSkinShader PSO variants (tangent + no-tangent, opaque + transparent fade,
+        //    shadow on & off, unshaded + shaded) — Vulkan keys skinning + tangent vertex attributes
+        //    separately, so warming real 1-bone Skeleton3D meshes prevents synchronous SURFACE compiles
+        //    the first time a skinned player model (with normal-map tangents) renders or fades.
+        var skelMeshNoTan = BuildTinySkinnedTriangle(withTangent: false);
+        var skelMeshTan = BuildTinySkinnedTriangle(withTangent: true);
         var skel = new Skeleton3D { Name = "WarmDlightSkel" };
         skel.AddBone("root");
         skel.SetBoneRest(0, Transform3D.Identity);
         Skin skin = skel.CreateSkinFromRestTransforms();
-        var skelOpaque = new MeshInstance3D
+        void AddSkinnedWarm(string name, ArrayMesh mesh, Material mat, float transparency, GeometryInstance3D.ShadowCastingSetting shadow)
         {
-            Name = "WarmSkinnedOpaque",
-            Mesh = skelMesh,
-            Skin = skin,
-            MaterialOverride = skinMat,
-            CastShadow = GeometryInstance3D.ShadowCastingSetting.On,
-        };
-        var skelAlpha = new MeshInstance3D
-        {
-            Name = "WarmSkinnedAlpha",
-            Mesh = skelMesh,
-            Skin = skin,
-            MaterialOverride = skinMat,
-            Transparency = 0.5f,
-            CastShadow = GeometryInstance3D.ShadowCastingSetting.Off,
-        };
-        skel.AddChild(skelOpaque);
-        skel.AddChild(skelAlpha);
-        skelOpaque.Skeleton = skelOpaque.GetPathTo(skel);
-        skelAlpha.Skeleton = skelAlpha.GetPathTo(skel);
+            var mi = new MeshInstance3D
+            {
+                Name = name,
+                Mesh = mesh,
+                Skin = skin,
+                MaterialOverride = mat,
+                Transparency = transparency,
+                CastShadow = shadow,
+            };
+            skel.AddChild(mi);
+            mi.Skeleton = mi.GetPathTo(skel);
+        }
+        AddSkinnedWarm("WarmSkinnedTanOpaque", skelMeshTan, skinMat, 0f, GeometryInstance3D.ShadowCastingSetting.On);
+        AddSkinnedWarm("WarmSkinnedTanNoShadow", skelMeshTan, skinMat, 0f, GeometryInstance3D.ShadowCastingSetting.Off);
+        AddSkinnedWarm("WarmSkinnedTanAlpha", skelMeshTan, skinMat, 0.5f, GeometryInstance3D.ShadowCastingSetting.Off);
+        AddSkinnedWarm("WarmSkinnedTanShaded", skelMeshTan, skinShadedMat, 0f, GeometryInstance3D.ShadowCastingSetting.On);
+        AddSkinnedWarm("WarmSkinnedOpaque", skelMeshNoTan, skinMat, 0f, GeometryInstance3D.ShadowCastingSetting.On);
+        AddSkinnedWarm("WarmSkinnedAlpha", skelMeshNoTan, skinMat, 0.5f, GeometryInstance3D.ShadowCastingSetting.Off);
         list.Add(skel);
 
         // 3. MultiMesh instanced PSO variants (ClientWorld.Batch + Legacy StaticModelBatch) — instanced draws
@@ -196,13 +197,15 @@ public partial class GpuWarmPass : Node
         return mesh;
     }
 
-    private static ArrayMesh BuildTinySkinnedTriangle()
+    private static ArrayMesh BuildTinySkinnedTriangle(bool withTangent)
     {
         var mesh = new ArrayMesh();
         var arrays = new Godot.Collections.Array();
         arrays.Resize((int)Mesh.ArrayType.Max);
         arrays[(int)Mesh.ArrayType.Vertex] = new[] { new Vector3(0, 0, 0), new Vector3(4, 0, 0), new Vector3(0, 4, 0) };
         arrays[(int)Mesh.ArrayType.Normal] = new[] { Vector3.Back, Vector3.Back, Vector3.Back };
+        if (withTangent)
+            arrays[(int)Mesh.ArrayType.Tangent] = new float[] { 1, 0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1 };
         arrays[(int)Mesh.ArrayType.TexUV] = new[] { Vector2.Zero, Vector2.Right, Vector2.Down };
         arrays[(int)Mesh.ArrayType.Bones] = new int[] { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
         arrays[(int)Mesh.ArrayType.Weights] = new float[] { 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0 };

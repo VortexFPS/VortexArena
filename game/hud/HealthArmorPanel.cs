@@ -118,7 +118,7 @@ public partial class HealthArmorPanel : HudPanel
         // Always redraw while any timed bar animation, damage ghost, low-health pulse, or oxygen countdown runs.
         if (AirFinished > 0f && now < AirFinished + 2f) return true;
         if (h > 0f && h <= CvarF("progressbar_gfx_lowhealth", 40f)) return true;
-        if (_seeded && (Mathf.Abs(_pPrevHealth - h) > 0.05f || Mathf.Abs(_pPrevArmor - a) > 0.05f)) return true;
+        if (_seeded && (now - _oldPHealthTime < 1.05f || now - _oldPArmorTime < 1.05f)) return true;
         if (_seeded && (now - _healthDamageTime < 1.2f || now - _armorDamageTime < 1.2f)) return true;
         if (!_nrHas || h != _nrHealth || a != _nrArmor || f != _nrFuel || AirFinished != _nrAir
             || LiveBgAlpha != _nrBgA || LiveFgAlpha != _nrFgA || Size2 != _nrSize)
@@ -263,6 +263,10 @@ public partial class HealthArmorPanel : HudPanel
         {
             p += (oldP - stat) * (1f - (now - oldPTime));
             pPrev = p;
+        }
+        else
+        {
+            pPrev = stat;
         }
         return p;
     }

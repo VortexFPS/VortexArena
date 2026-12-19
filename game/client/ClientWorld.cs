@@ -1503,8 +1503,7 @@ public partial class ClientWorld : Node3D
         ModelLighting.PollCvars();
         SceneLightingSettings.Poll();
         Projectiles.Predict = _cvProjectilePredict;
-        if (VortexArena.Game.Audio.DpNative.Active) DpFrame((float)delta);
-        else DpSceneStep((float)delta);
+        if (!VortexArena.Game.Audio.DpNative.Active) DpSceneStep((float)delta);
         Godot.Vector3 listener = ListenerPos();
         using (FrameProfiler.Scope("cw.audio"))
         {
@@ -1513,8 +1512,9 @@ public partial class ClientWorld : Node3D
         }
         } // cw.process
 
-        // Pump ClientWorld's 15 child renderers + EffectSystem's 4 sub-renderers OUTSIDE cw.process so
+        // Pump DpFrame + ClientWorld's 15 child renderers + EffectSystem's 4 sub-renderers OUTSIDE cw.process so
         // FrameProfiler.TopLevelNodeScopes never double-counts them, in exact scene-tree order.
+        if (VortexArena.Game.Audio.DpNative.Active) DpFrame((float)delta);
         Effects.TickFrame(delta);
         Effects.TickChildren(delta);
         Projectiles.TickFrame(delta);
@@ -1991,9 +1991,9 @@ public partial class ClientWorld : Node3D
         if (fadeEnd <= 0f || viewOrigin is not { } org)
             return 1f;
 
-        // QC vdist(org - this.origin, >, fade_end): a cheap reject on the raw origin distance.
-        float originDist = (org - e.Origin).Length();
-        if (originDist > fadeEnd)
+        // QC vdist(org - this.origin, >, fade_end): a cheap squared-distance reject (0 Sqrt on 99% of items).
+        float originDistSq = (org - e.Origin).LengthSquared();
+        if (originDistSq > fadeEnd * fadeEnd)
             return 0f; // fully past the draw distance → hidden (QC alpha = 0)
 
         float fadeDist = _itemsFadeDistThisFrame; // cl_items_fadedist (default 500; 0 disables fading), read once a frame
@@ -2001,7 +2001,7 @@ public partial class ClientWorld : Node3D
             return 1f;
 
         float fadeStart = Mathf.Max(500f, fadeEnd - fadeDist); // QC: max(500, fade_end - cl_items_fadedist)
-        if (originDist <= fadeStart)
+        if (originDistSq <= fadeStart * fadeStart)
             return 1f; // inside the solid-draw radius
 
         // QC: bound(0, (fade_end - vlen(org - origin - 0.5*(mins+maxs))) / (fade_end - fade_start), 1).

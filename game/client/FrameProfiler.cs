@@ -81,7 +81,7 @@ public partial class FrameProfiler : CanvasLayer
           "stream.build", "particles.cpu", "particles.join", "casings", "gibs", "music", "dpaudio", "weather", "decals.splat", "vehicle.vis", "damagetext",
           // (perf-investigation 2026-06-14) the previously-unscoped client _Process nodes that leaked into
           // proc:other on big/populated maps — now attributed so the residual is provably Godot-internal.
-          "cev.process", "world.pvscull", "emitters", "clientmisc", "hud.trueaim",
+          "cev.process", "world.pvscull", "emitters", "clientmisc", "shownames",
           // (P4 2026-07-03) the warpzone portal pass — the _Process side of the per-portal SubViewport drive
           // (the actual exit-view render lands in rcpu/gpu, but the gate/frustum/resize work is process CPU).
           "portal.render", "cw.warpmodels",

@@ -4719,10 +4719,10 @@ public sealed class ServerNet : IDisposable
         // through its own effectinfo.txt catalog (DP's _particleeffectnum). This makes unregistered effectinfo names
         // (arbitrary cheat args, non-canonical impact_<material>) reach REMOTE clients, not just the listen-server
         // in-process mirror.
+        Span<byte> body = stackalloc byte[EffectNetProtocol.MaxBodyBytes];
         if (r.Effect is null)
         {
-            byte[]? nameBody = EffectNetProtocol.EncodeByName(r);
-            if (nameBody is null)
+            if (!EffectNetProtocol.TryEncodeByName(body, r, out int bodyLen))
                 return false;
             w.WriteUShort(EffectNetProtocol.ByNameSentinelId);
             // body = length-prefixed name string, then the EFF_NET payload (framed together so the reader knows the
@@ -4730,17 +4730,16 @@ public sealed class ServerNet : IDisposable
             int namePos = ReserveCount(w); // reuse the ushort-length reservation helper for the body length prefix
             int start = w.Length;
             w.WriteString(r.EffectName);
-            w.WriteBytes(nameBody);
+            w.WriteBytes(body.Slice(0, bodyLen));
             PatchCount(w, namePos, w.Length - start);
             return true;
         }
 
-        byte[]? regBody = EffectNetProtocol.Encode(r, firstPersonCasing);
-        if (regBody is null)
+        if (!EffectNetProtocol.TryEncode(body, r, out int regLen, firstPersonCasing))
             return false;
         w.WriteUShort(r.Effect.RegistryId);
-        w.WriteUShort(regBody.Length);
-        w.WriteBytes(regBody);
+        w.WriteUShort(regLen);
+        w.WriteBytes(body.Slice(0, regLen));
         return true;
     }
 

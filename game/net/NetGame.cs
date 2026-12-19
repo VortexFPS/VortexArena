@@ -717,6 +717,14 @@ public sealed partial class NetGame : Node3D
                 SetupRender();
             using (LoadTimeline.Phase("camera.hud"))
                 SetupCameraAndHud();
+            // Run the GPU pipeline warm pass AFTER AttachWorldRender() + AddLight() so the shared live
+            // World3D already holds the map's WorldEnvironment, Sun, ModelLighting lightgrid, and registered
+            // WorldMegaBatch Tier-1 shaders — compiling the exact in-match PSO variants with zero mid-match stalls.
+            if (!_dedicatedSlim && _render is not null)
+            {
+                using (LoadTimeline.Phase("gpu.warm-items(build)"))
+                    _loadWarmTasks.Add(VortexArena.Game.Client.GpuWarmPass.Run(_render, _render.Effects, _render.Projectiles, BuildItemWarmupInstances()).Completion);
+            }
         }
 
         // Dev capture: `--fx-demo [effect]` rides on the live ClientWorld to burst a named effect in front of the
@@ -2344,15 +2352,6 @@ public sealed partial class NetGame : Node3D
             // doesn't construct its trail material on its render frame (see ProjectileRenderer.WarmupTrails).
             using (LoadTimeline.Phase("fx.trails"))
                 _render.Projectiles.WarmupTrails();
-            // A2: render one hidden instance of every effect/projectile material family in a tiny offscreen viewport
-            // so the GPU compiles their shader pipelines NOW (during load) — the first real explosion/rocket/gib in
-            // play then hits a warm pipeline instead of stalling the frame. Self-frees after a few frames.
-            // The map-item / pickup MD3 models render through the entity feed (PVS-culled until first-seen), so warm
-            // them here too — built from the item registry + the same AssetLoader the live entity build uses.
-            // Timed as the SYNCHRONOUS build only (item instances + pass setup). The pipeline compilation this
-            // kicks off happens over the following frames and self-frees, so it is not in this span.
-            using (LoadTimeline.Phase("gpu.warm-items(build)"))
-                _loadWarmTasks.Add(VortexArena.Game.Client.GpuWarmPass.Run(_render, _render.Effects, _render.Projectiles, BuildItemWarmupInstances()).Completion);
             }
 
         // CSQC appearance context (FORCEMODEL/FORCECOLORS need the local player + gametype): read live each frame.

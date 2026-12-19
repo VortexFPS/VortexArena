@@ -247,7 +247,8 @@ public static class CsqcModelEffects
             return;
         var glow = new Color(forced.ForcedGlowmod.r, forced.ForcedGlowmod.g, forced.ForcedGlowmod.b);
         for (int i = 0; i < meshes.Count; i++)
-            meshes[i].SetInstanceShaderParameter(PlayerSkinShader.GlowmodUniform, glow);
+            if (GodotObject.IsInstanceValid(meshes[i]))
+                meshes[i].SetInstanceShaderParameter(PlayerSkinShader.GlowmodUniform, glow);
     }
 
     /// <summary>Return the model's cached mesh list, rebuilding it when the model node changed (a swap, by
@@ -267,8 +268,19 @@ public static class CsqcModelEffects
             if (root is EntityNode en)
             {
                 if (st.CachedModelGeneration == en.ModelGeneration)
-                    return st.CachedMeshes;
-                stale = true;
+                {
+                    // Pure-C# IntPtr check (0 native interop) catches any disposed grandchild MeshInstance3D
+                    // (e.g. PlayerModel placeholder swap or ViewEntityRenderer weapon teardown) before callers touch it.
+                    List<MeshInstance3D> list = st.CachedMeshes;
+                    for (int i = 0; i < list.Count; i++)
+                        if (list[i].NativeInstance == System.IntPtr.Zero) { stale = true; break; }
+                    if (!stale)
+                        return list;
+                }
+                else
+                {
+                    stale = true;
+                }
             }
             else
             {

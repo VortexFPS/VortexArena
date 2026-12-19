@@ -467,6 +467,8 @@ public sealed class ViewEntityRenderer
                 DisposeOwnedMeshes(h.Holder);
                 h.Holder.QueueFree();
             }
+            if (GodotObject.IsInstanceValid(_render))
+                _render.InvalidateEntityMeshCache(id);
         }
     }
 

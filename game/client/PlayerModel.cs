@@ -108,6 +108,7 @@ public partial class PlayerModel : Node3D
         };
         _alphaMeshesDirty = true;
         AddChild(_placeholder);
+        (GetParent() as EntityNode)?.BumpModelGeneration();
     }
 
     /// <summary>Drop the streaming placeholder (the freed mesh is what re-triggers the csqc mesh-list collect).</summary>
@@ -119,6 +120,7 @@ public partial class PlayerModel : Node3D
             _placeholder.QueueFree();
         _placeholder = null;
         _alphaMeshesDirty = true;
+        (GetParent() as EntityNode)?.BumpModelGeneration();
     }
 
     /// <summary>
@@ -147,6 +149,7 @@ public partial class PlayerModel : Node3D
         _bodyRoot = iqmRoot;
         _alphaMeshesDirty = true;
         AddChild(iqmRoot);
+        (GetParent() as EntityNode)?.BumpModelGeneration();
         Skeleton3D? skel = IqmBuilder.FindSkeleton(iqmRoot);
         if (skel is null || iqm.Joints.Length == 0)
             return; // not skeletal — render it as the static prop it is

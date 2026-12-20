@@ -75,6 +75,15 @@
     <Optimize>true</Optimize>
   </PropertyGroup>
 
+  <!-- Godot.NET.Sdk maps ExportRelease/ExportDebug to Optimize=true only on the host csproj; plain
+       Microsoft.NET.Sdk class libraries (Formats, Engine, Server, Common, Net, ...) only default Optimize=true
+       for the literal Configuration name "Release", so ExportRelease builds previously shipped every src/
+       library with DebuggableAttribute.DisableOptimizations (2-5x slower JIT in collision, BSP, VFS, inflate,
+       PNG unfilter, physics, and server sim). Explicitly optimize ExportRelease and ExportDebug too. -->
+  <PropertyGroup Condition="'$(Configuration)' == 'ExportRelease' or ('$(Configuration)' == 'ExportDebug' and '$(VaDebugUnoptimized)' != 'true')">
+    <Optimize>true</Optimize>
+  </PropertyGroup>
+
   <!-- (2026-07-27) BOT-PLAYER HARNESS - compile-time opt-in, never in a normal build.
 
        Drives the LOCAL HUMAN player slot from a bot brain, so an unattended run exercises the real player

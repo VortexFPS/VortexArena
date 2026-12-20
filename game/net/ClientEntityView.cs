@@ -45,7 +45,19 @@ public sealed partial class ClientEntityView : Node
 
     // One reusable proxy entity per net id (mutated in place each frame, like a CSQCModel slot).
     private readonly Dictionary<int, Entity> _proxies = new();
+    private readonly Dictionary<int, StaticItemCache> _staticItemCache = new();
     private readonly HashSet<int> _seen = new();
+
+    private struct StaticItemCache
+    {
+        public NVec3 Origin, Angles;
+        public int ModelIndex, Skin, Effects, Alpha, Colormap, Colors, ColorMapOverride, Weapon;
+        public CountdownIndicatorState Countdown;
+        public byte Scale, ObjState;
+        public NetEntityFlags Flags;
+        public byte[]? StatusBlob;
+        public string? Model;
+    }
     private readonly List<int> _stale = new();
     private readonly Dictionary<int, ControlPointIconAnimation> _controlPointIcons = new();
     private float _iconTime;
@@ -101,11 +113,20 @@ public sealed partial class ClientEntityView : Node
         _viewEntities = new ViewEntityRenderer(render);
     }
 
-    public override void _Process(double delta)
+    private uint _lastSnapRev = uint.MaxValue;
+    private bool _hasDynamicList;
+    private readonly List<int> _dynamicIds = new(32);
+
+    public override void _Process(double delta) => TickFrame(delta);
+
+    public void TickFrame(double delta)
     {
         if (!_net.Accepted)
         {
             _attachedDamageMatchStart = null;
+            _hasDynamicList = false;
+            _lastSnapRev = uint.MaxValue;
+            _dynamicIds.Clear();
             _render.ClearAttachedDamage();
             return;
         }
@@ -120,7 +141,6 @@ public sealed partial class ClientEntityView : Node
 
         // Interpolate remote entities at the latest server time (a one-snapshot delay falls out of the lerp).
         float now = _net.LatestServerTime;
-        _seen.Clear();
         float animationDelta = ClientRenderTime.ScaleDelta((float)delta);
         _iconTime += animationDelta;
 
@@ -128,45 +148,98 @@ public sealed partial class ClientEntityView : Node
         // the profiler shows how many entities catharsis carries at the spawn (estimates diverged 20x).
         VortexArena.Common.Diagnostics.Prof.Mark("remote.ents", _net.RemoteIds.Count);
 
-        // (GC audit 2026-08-03) cev.drive: the per-entity proxy fill + render handoff, as a line of its own in
-        // the allocator census. (perf 2026-11-19) ONE scope around the loop, where it was one per entity:
-        // a scope is two clock reads and two allocation-counter reads, and ~170 of them a frame made this
-        // loop the profiler's own largest cost - 6% of the main thread's wall time on a machine with a slow
-        // clock, charged to the very line it was measuring. The interpolation sample is now inside the line.
-        using (FrameProfiler.Scope("cev.drive"))
-        foreach (int id in _net.RemoteIds)
-        {
-            if (id == _net.LocalNetId)
-                continue;
-            if (LocalBgmModel?.Invoke(id) == true || !_net.TryGetRemoteState(id, out NetEntityState s))
-                continue;
+        uint snapRev = _net.SnapshotRevision;
+        bool fullPass = !_hasDynamicList || snapRev != _lastSnapRev;
+        bool localBody = !_net.IsObserving && _net.SpectatingNetId == 0 && _net.LocalState is { Kind: NetEntityKind.Player }
+            && (ShowLocalBody || _net.ActiveViewLocation is not null || _render.HasAttachedDamage(_net.LocalNetId));
 
-            // Interpolated pose (origin + blended angles); fall back to the raw state if no interp yet.
-            if (!_net.SampleRemote(id, now, out NVec3 origin, out NVec3 angles))
+        if (fullPass)
+        {
+            _lastSnapRev = snapRev;
+            _hasDynamicList = true;
+            _seen.Clear();
+            _dynamicIds.Clear();
+
+            using (FrameProfiler.Scope("cev.drive"))
+            foreach (int id in _net.RemoteIdKeys)
             {
-                origin = s.Origin;
-                angles = s.Angles;
+                if (id == _net.LocalNetId)
+                    continue;
+                if (LocalBgmModel?.Invoke(id) == true || !_net.TryGetRemoteState(id, out NetEntityState s))
+                    continue;
+
+                if (!_net.SampleRemote(id, now, out NVec3 origin, out NVec3 angles))
+                {
+                    origin = s.Origin;
+                    angles = s.Angles;
+                }
+
+                _seen.Add(id);
+                if (!TrySkipUnchangedStaticItem(id, in s, origin, angles))
+                {
+                    _dynamicIds.Add(id);
+                    DriveEntity(id, s, origin, angles, animationDelta);
+                }
             }
 
-            _seen.Add(id);
-            DriveEntity(id, s, origin, angles, animationDelta);
-        }
+            if (localBody && _net.LocalState is { Kind: NetEntityKind.Player } local)
+            {
+                _seen.Add(_net.LocalNetId);
+                DriveEntity(_net.LocalNetId, local, LocalBodyOrigin ?? _net.PredictedOrigin,
+                    LocalBodyOrigin.HasValue ? LocalBodyAngles : local.Angles, animationDelta);
+            }
 
-        if (!_net.IsObserving && _net.SpectatingNetId == 0 && _net.LocalState is { Kind: NetEntityKind.Player } local
-            && (ShowLocalBody || _net.ActiveViewLocation is not null || _render.HasAttachedDamage(_net.LocalNetId)))
-        {
-            _seen.Add(_net.LocalNetId);
-            // Body and camera must use the same sub-tick position and room.
-            // Snapshot aim can still belong to the previous side of the portal.
-            DriveEntity(_net.LocalNetId, local, LocalBodyOrigin ?? _net.PredictedOrigin,
-                LocalBodyOrigin.HasValue ? LocalBodyAngles : local.Angles, animationDelta);
+            using (FrameProfiler.Scope("cev.cull"))
+            {
+                CullDeparted();
+                _viewEntities.Process();
+            }
         }
+        else
+        {
+            // Non-snapshot render frame (~90%+ of frames at high fps): nothing can spawn or depart and settled
+            // static items cannot move — only interpolate active dynamic entities (players, projectiles, movers).
+            using (FrameProfiler.Scope("cev.drive"))
+            for (int i = 0; i < _dynamicIds.Count; i++)
+            {
+                int id = _dynamicIds[i];
+                if (!_net.TryGetRemoteState(id, out NetEntityState s))
+                    continue;
+                if (!_net.SampleRemote(id, now, out NVec3 origin, out NVec3 angles))
+                {
+                    origin = s.Origin;
+                    angles = s.Angles;
+                }
+                DriveEntity(id, s, origin, angles, animationDelta);
+            }
 
-        using (FrameProfiler.Scope("cev.cull"))
-        {
-            CullDeparted();
-            _viewEntities.Process();
+            if (localBody && _net.LocalState is { Kind: NetEntityKind.Player } local)
+            {
+                DriveEntity(_net.LocalNetId, local, LocalBodyOrigin ?? _net.PredictedOrigin,
+                    LocalBodyOrigin.HasValue ? LocalBodyAngles : local.Angles, animationDelta);
+            }
+
+            using (FrameProfiler.Scope("cev.cull"))
+                _viewEntities.Process();
         }
+    }
+
+    private bool TrySkipUnchangedStaticItem(int id, in NetEntityState s, NVec3 origin, NVec3 angles)
+    {
+        if (s.Kind != NetEntityKind.Item || s.ObjState != 0 || !_proxies.ContainsKey(id))
+            return false;
+        if (origin != s.Origin || angles != s.Angles)
+            return false;
+        return _staticItemCache.TryGetValue(id, out StaticItemCache c)
+            && c.Origin == origin && c.Angles == angles
+            && c.ModelIndex == s.ModelIndex && c.Skin == s.Skin
+            && c.Effects == s.Effects && c.Alpha == s.Alpha
+            && c.Colormap == s.Colormap && c.Colors == s.Colors
+            && c.ColorMapOverride == s.ColorMapOverride && c.Weapon == s.Weapon
+            && c.Scale == s.Scale && c.Flags == s.Flags && c.ObjState == s.ObjState
+            && c.Countdown.Equals(s.CountdownIndicator)
+            && ReferenceEquals(c.StatusBlob, s.StatusEffects)
+            && string.Equals(c.Model, s.Model, StringComparison.Ordinal);
     }
 
     // =====================================================================================
@@ -175,6 +248,41 @@ public sealed partial class ClientEntityView : Node
 
     private void DriveEntity(int id, in NetEntityState s, NVec3 origin, NVec3 angles, float animationDelta)
     {
+        // Fast skip for unchanged static pickups/items (~80-145 entities per map that rarely change):
+        // when the proxy already exists and every visual field matches last frame, skip the 40-field copy,
+        // identity lookup, status decode, and OnEntityUpdate dispatch.
+        if (s.Kind == NetEntityKind.Item && s.ObjState == 0 && _proxies.ContainsKey(id))
+        {
+            if (_staticItemCache.TryGetValue(id, out StaticItemCache c)
+                && c.Origin == origin && c.Angles == angles
+                && c.ModelIndex == s.ModelIndex && c.Skin == s.Skin
+                && c.Effects == s.Effects && c.Alpha == s.Alpha
+                && c.Colormap == s.Colormap && c.Colors == s.Colors
+                && c.ColorMapOverride == s.ColorMapOverride && c.Weapon == s.Weapon
+                && c.Scale == s.Scale && c.Flags == s.Flags && c.ObjState == s.ObjState
+                && c.Countdown.Equals(s.CountdownIndicator)
+                && ReferenceEquals(c.StatusBlob, s.StatusEffects)
+                && string.Equals(c.Model, s.Model, StringComparison.Ordinal))
+            {
+                return;
+            }
+            _staticItemCache[id] = new StaticItemCache
+            {
+                Origin = origin, Angles = angles,
+                ModelIndex = s.ModelIndex, Skin = s.Skin,
+                Effects = s.Effects, Alpha = s.Alpha,
+                Colormap = s.Colormap, Colors = s.Colors,
+                ColorMapOverride = s.ColorMapOverride, Weapon = s.Weapon,
+                Scale = s.Scale, Flags = s.Flags, ObjState = s.ObjState,
+                Countdown = s.CountdownIndicator,
+                StatusBlob = s.StatusEffects, Model = s.Model,
+            };
+        }
+        else if (_staticItemCache.Count > 0)
+        {
+            _staticItemCache.Remove(id);
+        }
+
         Entity e = GetOrCreateProxy(id);
 
         // Fill the proxy from the decoded state + interpolated pose (the CSQCModel property copy).
@@ -570,6 +678,7 @@ public sealed partial class ClientEntityView : Node
             _render.NadeOrbs?.OnRemove(id);
             _render.OnEntityRemove(id, e.Origin);
             _proxies.Remove(id);
+            _staticItemCache.Remove(id);
         }
     }
 

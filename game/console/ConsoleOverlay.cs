@@ -749,6 +749,7 @@ public partial class ConsoleOverlay : CanvasLayer
         // The drop-down itself. ClipContents is what lets the background layers be drawn full-screen-sized with
         // their bottom edge at the console's bottom (DP's `lines - vid_conheight` origin) and simply be cut off.
         _panel = new Control { Name = "ConsolePanel", Visible = false, ClipContents = true };
+        VortexArena.Game.Client.CanvasLayerDetach.SetActive(this, false);
         _panel.AnchorLeft = 0f; _panel.AnchorTop = 0f; _panel.AnchorRight = 1f; _panel.AnchorBottom = 0f;
         // Stop, not Pass: while the drop-down is showing it must absorb clicks that land on it rather than
         // letting them through to the menu behind. Children (the scrollback's text selection, the input line)
@@ -1009,6 +1010,7 @@ public partial class ConsoleOverlay : CanvasLayer
     {
         if (IsOpen)
             return;
+        VortexArena.Game.Client.CanvasLayerDetach.SetActive(this, true);
         _panel.Visible = true;
         ConsoleState.IsOpen = true;               // freezes the play path's polled input + fires release-all
         MouseCapture.SetWantCapture(false);        // free the cursor for typing (focus-gated in MouseCapture)
@@ -1023,6 +1025,7 @@ public partial class ConsoleOverlay : CanvasLayer
         if (!IsOpen)
             return;
         _panel.Visible = false;
+        VortexArena.Game.Client.CanvasLayerDetach.SetActive(this, false);
         ConsoleState.IsOpen = false;
         _input.ReleaseFocus();
         // Want the cursor recaptured only if a match is live and not paused; otherwise leave it free (menu).

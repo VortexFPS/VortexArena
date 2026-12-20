@@ -98,7 +98,9 @@ public partial class BackgroundAssetStreamer : Node
         });
     }
 
-    public override void _Process(double delta)
+    public override void _Process(double delta) => TickFrame(delta);
+
+    public void TickFrame(double delta)
     {
         // Fast path: nothing ready → idle.
         bool highWaiting;
@@ -286,11 +288,29 @@ public partial class BackgroundAssetStreamer : Node
 
     private static int _highQueued;
     private static ThreadPriority _lanePriority = ThreadPriority.BelowNormal;
+    private static volatile bool _shuttingDown;
+
+    /// <summary>Stop accepting or starting queued background asset jobs during process shutdown so worker
+    /// threads do not race RenderingServer teardown.</summary>
+    public static void BeginShutdown()
+    {
+        _shuttingDown = true;
+        lock (WorkGate)
+        {
+            WorkQueue.Clear();
+            _highQueued = 0;
+            Monitor.PulseAll(WorkGate);
+        }
+    }
 
     private static void PostWork(Priority priority, long seq, Action work)
     {
+        if (_shuttingDown)
+            return;
         lock (WorkGate)
         {
+            if (_shuttingDown)
+                return;
             while (Workers.Count < WorkerCount)
                 StartWorker();
             WorkQueue.Add((priority, seq, work));
@@ -301,13 +321,18 @@ public partial class BackgroundAssetStreamer : Node
 
     private static void WorkerLoop()
     {
-        while (true)
+        while (!_shuttingDown)
         {
             Action work;
             lock (WorkGate)
             {
                 while (WorkQueue.Count == 0)
                 {
+                    if (_shuttingDown)
+                    {
+                        Workers.Remove(Thread.CurrentThread);
+                        return;
+                    }
                     // Retire only while IDLE and only while over-wide: a shrink never interrupts a job, it just
                     // stops a parked worker from waiting again. Removing itself here is what keeps Workers the
                     // set of threads that EXIST rather than the width last requested.
@@ -317,6 +342,11 @@ public partial class BackgroundAssetStreamer : Node
                         return;
                     }
                     Monitor.Wait(WorkGate);
+                }
+                if (_shuttingDown)
+                {
+                    Workers.Remove(Thread.CurrentThread);
+                    return;
                 }
                 // Highest priority (lowest enum), then FIFO by sequence — the same order as the main-thread
                 // drain. The queue peaks at a few hundred texture jobs during a warm wave; linear scan.

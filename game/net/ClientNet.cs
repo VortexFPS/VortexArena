@@ -64,7 +64,7 @@ public sealed class ClientNet : IDisposable
     private readonly Dictionary<int, NetEntityState> _brushColliders = new();
     internal IReadOnlyDictionary<int, NetEntityState> BrushColliders => _brushColliders;
 
-    private sealed class RemoteEntity
+    internal sealed class RemoteEntity
     {
         public readonly InterpolationBuffer Interp = new();
         public float LastServerTime;     // serverprevtime for the next Note()
@@ -82,6 +82,8 @@ public sealed class ClientNet : IDisposable
 
     /// <summary>The latest server time carried by a snapshot (the clock we interpolate remote entities at).</summary>
     public float LatestServerTime { get; private set; }
+    /// <summary>Monotonic revision bumped whenever a snapshot updates remote entities or disconnects clear them.</summary>
+    public uint SnapshotRevision { get; private set; }
     private bool _hasSnapshot;
     private float _lastMoveVarsTime = -1f;
     private float _lastResolvedMoveVarsTime = -1f;
@@ -392,7 +394,17 @@ public sealed class ClientNet : IDisposable
     public static ClientNet? Connect(string host, int port, IMovementStep movement, Func<InputCommand> sampleInput)
     {
         NetTransport.Client? t = NetTransport.Client.Connect(host, port);
-        if (t is null) return null;
+        return t is null ? null : CreateWithTransport(t, host, port, movement, sampleInput);
+    }
+
+    /// <summary>Connect via an in-process listen-server loopback transport (zero UDP syscalls).</summary>
+    public static ClientNet ConnectLocal(NetTransport.Client localTransport, string host, int port,
+        IMovementStep movement, Func<InputCommand> sampleInput)
+        => CreateWithTransport(localTransport, host, port, movement, sampleInput);
+
+    private static ClientNet CreateWithTransport(NetTransport.Client t, string host, int port,
+        IMovementStep movement, Func<InputCommand> sampleInput)
+    {
         PlayerIdentity? identity = null;
         try
         {
@@ -403,8 +415,7 @@ public sealed class ClientNet : IDisposable
         {
             GD.PushWarning($"[ClientNet] Could not load the profile identity. This connection uses a temporary identity: {ex.Message}");
         }
-        var cn = new ClientNet(t, movement, sampleInput, identity) { _host = host, _port = port };
-        return cn;
+        return new ClientNet(t, movement, sampleInput, identity) { _host = host, _port = port };
     }
 
     /// <summary>Minimum seconds between input-frame transmits (0 = every tick). DP <c>cl_netfps</c>-style pacing.</summary>
@@ -495,6 +506,7 @@ public sealed class ClientNet : IDisposable
         RejectReason = null; // fresh session: clear any prior reject so a reconnect isn't born "failed"
         MapTransitionReceivedAt = 0;
         _remotes.Clear();
+        SnapshotRevision++;
         _brushColliders.Clear();
         LocalState = null; // drop the captured local entcs slice across reconnect/map change
         // session-scoped replication state: a fresh session re-sends all cvars and starts override-free.
@@ -1753,8 +1765,8 @@ public sealed class ClientNet : IDisposable
         if ((!MatchWarmup && MatchStartTime > 0f && serverTime < MatchStartTime) || MatchIntermission)
             _reconciler.ResetError();
 
-        // delta-decompress the entity section against the baseline the server named.
-        IReadOnlyDictionary<int, NetEntityState>? entities = _snapHistory.DecodeSnapshot(ref r);
+        // delta-decompress the entity section against the baseline the server named (concrete Dictionary avoids enumerator boxing).
+        Dictionary<int, NetEntityState>? entities = _snapHistory.DecodeSnapshot(ref r);
         if (entities is null)
             return; // bad read or missing baseline — wait for a full snapshot
 
@@ -1799,6 +1811,8 @@ public sealed class ClientNet : IDisposable
         // (e.g. a fire viewmodel frame latched at the moment of death).
         if (LocalNetId != 0 && !entities.ContainsKey(LocalNetId))
             LocalState = null;
+
+        SnapshotRevision++;
     }
 
     private RemoteEntity GetOrCreateRemote(int netId)
@@ -1813,6 +1827,9 @@ public sealed class ClientNet : IDisposable
 
     /// <summary>The net ids of all known remote entities (the renderer iterates these to place nodes).</summary>
     public IReadOnlyCollection<int> RemoteIds => _remotes.Keys;
+
+    /// <summary>Concrete non-boxing key collection for hot-path snapshot iteration.</summary>
+    internal Dictionary<int, RemoteEntity>.KeyCollection RemoteIdKeys => _remotes.Keys;
 
     /// <summary>Replaces <paramref name="into"/> with the remote entity ids in ascending order - a stable
     /// numbering for a consumer that indexes entities 0..N-1 (the mod sandbox's entity records).</summary>

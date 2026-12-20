@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using VortexArena.Formats.Iqm;
 using VortexArena.Common.Math;
 
@@ -5,34 +6,82 @@ namespace VortexArena.Engine.Simulation;
 
 /// <summary>
 /// Adapts a parsed <see cref="IqmData"/> (bone hierarchy + per-frame poses) to <see cref="ISkeletalModel"/>
-/// so the <see cref="SkeletonManager"/> <c>skel_*</c> operations can pose it. Bind and animation transforms
-/// are built straight from the IQM joints' / frames' TRS — the same data the renderer skins with.
+/// so the <see cref="SkeletonManager"/> <c>skel_*</c> operations can pose it. Caches immutable per-frame
+/// <see cref="BoneMatrix"/> tables lazily per <see cref="IqmData"/> so runtime posing avoids repeating
+/// quaternion-to-matrix <c>FromTRS</c> conversions every frame.
 /// </summary>
 public sealed class IqmSkeletalModel : ISkeletalModel
 {
+    private sealed class FrameCache
+    {
+        public readonly BoneMatrix[]?[] Frames;
+        public readonly BoneMatrix[] Bind;
+        public readonly int[] Parents;
+
+        public FrameCache(IqmData iqm)
+        {
+            int n = iqm.Joints.Length;
+            Frames = new BoneMatrix[iqm.Frames.Length][];
+            Bind = new BoneMatrix[n];
+            Parents = new int[n];
+            for (int i = 0; i < n; i++)
+            {
+                IqmJoint j = iqm.Joints[i];
+                Parents[i] = j.Parent;
+                Bind[i] = BoneMatrix.FromTRS(j.Translate, j.Rotate, j.Scale);
+            }
+        }
+    }
+
+    private static readonly ConditionalWeakTable<IqmData, FrameCache> s_caches = new();
+
     private readonly IqmData _iqm;
-    public IqmSkeletalModel(IqmData iqm) => _iqm = iqm;
+    private readonly FrameCache _cache;
+
+    public IqmSkeletalModel(IqmData iqm)
+    {
+        _iqm = iqm;
+        _cache = s_caches.GetValue(iqm, static data => new FrameCache(data));
+    }
 
     public int BoneCount => _iqm.Joints.Length;
     public string BoneName(int bone) => (bone >= 0 && bone < _iqm.Joints.Length) ? _iqm.Joints[bone].Name : "";
-    public int BoneParent(int bone) => (bone >= 0 && bone < _iqm.Joints.Length) ? _iqm.Joints[bone].Parent : -1;
+    public int BoneParent(int bone) => (uint)bone < (uint)_cache.Parents.Length ? _cache.Parents[bone] : -1;
+    internal int[] Parents => _cache.Parents;
 
     public BoneMatrix BindRelative(int bone)
-    {
-        if (bone < 0 || bone >= _iqm.Joints.Length) return BoneMatrix.Identity;
-        IqmJoint j = _iqm.Joints[bone];
-        return BoneMatrix.FromTRS(j.Translate, j.Rotate, j.Scale);
-    }
+        => (uint)bone < (uint)_cache.Bind.Length ? _cache.Bind[bone] : BoneMatrix.Identity;
 
     public int FrameCount => _iqm.Frames.Length;
 
+    /// <summary>Return the cached per-bone <see cref="BoneMatrix"/> array for <paramref name="frame"/>,
+    /// materializing <see cref="BoneMatrix.FromTRS"/> once on first access.</summary>
+    internal BoneMatrix[] GetFrameMatrices(int frame)
+    {
+        if (_cache.Frames.Length == 0)
+            return _cache.Bind;
+        int f = frame < 0 ? 0 : (frame >= _cache.Frames.Length ? _cache.Frames.Length - 1 : frame);
+        BoneMatrix[]? arr = _cache.Frames[f];
+        if (arr is not null)
+            return arr;
+        IqmBonePose[] poses = _iqm.Frames[f].Bones;
+        int n = _cache.Bind.Length;
+        arr = new BoneMatrix[n];
+        int copy = poses.Length < n ? poses.Length : n;
+        for (int b = 0; b < copy; b++)
+        {
+            IqmBonePose p = poses[b];
+            arr[b] = BoneMatrix.FromTRS(p.Translate, p.Rotate, p.Scale);
+        }
+        for (int b = copy; b < n; b++)
+            arr[b] = _cache.Bind[b];
+        _cache.Frames[f] = arr;
+        return arr;
+    }
+
     public BoneMatrix FrameRelative(int frame, int bone)
     {
-        if (_iqm.Frames.Length == 0) return BindRelative(bone);
-        int f = frame < 0 ? 0 : (frame >= _iqm.Frames.Length ? _iqm.Frames.Length - 1 : frame);
-        IqmBonePose[] bones = _iqm.Frames[f].Bones;
-        if (bone < 0 || bone >= bones.Length) return BindRelative(bone);
-        IqmBonePose p = bones[bone];
-        return BoneMatrix.FromTRS(p.Translate, p.Rotate, p.Scale);
+        BoneMatrix[] arr = GetFrameMatrices(frame);
+        return (uint)bone < (uint)arr.Length ? arr[bone] : BindRelative(bone);
     }
 }

@@ -491,6 +491,9 @@ public sealed class CvarService : ICvarService
     /// which would recurse back into <see cref="NoteMissing"/> while that name is still absent.</summary>
     private bool _noting;
 
+    private int _changeVersion = 1;
+    public int ChangeVersion => System.Threading.Volatile.Read(ref _changeVersion);
+
     /// <summary>
     /// Raised after a cvar's value actually changes (the name is the argument). Lets menu widgets re-read a
     /// cvar another widget/command just wrote, and drives <c>setDependent</c> enable/disable reactivity. Fired
@@ -558,7 +561,10 @@ public sealed class CvarService : ICvarService
         v.Value = value;
         v.FloatValue = ParseFloat(value);
         if (changed)
+        {
+            System.Threading.Interlocked.Increment(ref _changeVersion);
             Changed?.Invoke(name);
+        }
     }
 
     public bool SetMapTemporary(string name, string value)
@@ -616,6 +622,7 @@ public sealed class CvarService : ICvarService
             // Allocated stays false: a Register-declared cvar has an authoritative default (its registered value),
             // so it is persisted only when changed — never force-saved by the allocated escape.
         });
+        System.Threading.Interlocked.Increment(ref _changeVersion);
     }
 
     // ---- menu-facing extras (the DP cvar-store features the front-end binds to) ---------------------------

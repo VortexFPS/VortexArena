@@ -92,8 +92,88 @@ public static class DpmBuilder
     /// </returns>
     /// <param name="buildAnimations">False leaves the <see cref="AnimationPlayer"/> without clips: for a caller
     /// that poses every bone itself each frame, the baked clips are load time and memory spent on nothing.</param>
+    /// <summary>
+    /// Shared skinned geometry for one DPM model: cached <see cref="ArrayMesh"/>es + rest <see cref="Skin"/>
+    /// across instances (same contract as <see cref="IqmBuilder.SharedSkinnedGeometry"/>, registered via
+    /// <see cref="IqmBuilder.MarkShared"/> so per-instance teardowns never dispose cached resources).
+    /// </summary>
+    public readonly record struct PreparedMesh(
+        string Name,
+        string ShaderName,
+        Vector3[] Positions,
+        Vector3[] Normals,
+        Vector2[] Uvs,
+        int[] BoneIdx,
+        float[] BoneWts,
+        int[] Indices);
+
+    public sealed class SharedSkinnedGeometry
+    {
+        public PreparedMesh[]? PreparedMeshes;
+        public (string Name, ArrayMesh Mesh)[]? Meshes;
+        public Skin? Skin;
+    }
+
+    /// <summary>OFF-THREAD-SAFE: pre-compute bind-pose world matrices and pack every DPM mesh's Godot-space
+    /// vertices, normals, UVs, top-4 bone weights, and swapped triangle indices on a worker thread.</summary>
+    public static PreparedMesh[] PrepareMesh(DpmData dpm)
+    {
+        System.Numerics.Matrix4x4[] worldBind = ComputeWorldBind(dpm, frame: 0);
+        var list = new List<PreparedMesh>(dpm.Meshes.Length);
+        int meshIndex = 0;
+        foreach (DpmMesh mesh in dpm.Meshes)
+        {
+            int vcount = mesh.Vertices.Length;
+            if (vcount == 0 || mesh.Triangles.Length == 0)
+                continue;
+
+            var positions = new Vector3[vcount];
+            var normals = new Vector3[vcount];
+            var uvs = new Vector2[vcount];
+            var boneIdx = new int[vcount * MaxBonesPerVertex];
+            var boneWts = new float[vcount * MaxBonesPerVertex];
+
+            for (int v = 0; v < vcount; v++)
+            {
+                DpmVertex vert = mesh.Vertices[v];
+                System.Numerics.Vector3 pos = System.Numerics.Vector3.Zero;
+                System.Numerics.Vector3 nrm = System.Numerics.Vector3.Zero;
+                foreach (DpmBoneWeight w in vert.Weights)
+                {
+                    if (w.BoneNum < 0 || w.BoneNum >= worldBind.Length)
+                        continue;
+                    System.Numerics.Matrix4x4 m = worldBind[w.BoneNum];
+                    pos += System.Numerics.Vector3.Transform(w.Origin, m) * w.Influence;
+                    nrm += System.Numerics.Vector3.TransformNormal(w.Normal, m) * w.Influence;
+                }
+                positions[v] = Coords.ToGodot(pos);
+                Vector3 gnrm = Coords.ToGodot(nrm);
+                normals[v] = gnrm.LengthSquared() > 1e-8f ? gnrm.Normalized() : Vector3.Up;
+                uvs[v] = v < mesh.TexCoords.Length
+                    ? new Vector2(mesh.TexCoords[v].X, mesh.TexCoords[v].Y)
+                    : Vector2.Zero;
+                WriteTopWeights(vert.Weights, worldBind.Length, boneIdx, boneWts, v * MaxBonesPerVertex);
+            }
+
+            var indices = new int[mesh.Triangles.Length];
+            for (int t = 0; t + 2 < mesh.Triangles.Length; t += 3)
+            {
+                int a = mesh.Triangles[t], b = mesh.Triangles[t + 1], c = mesh.Triangles[t + 2];
+                indices[t] = (a >= 0 && a < vcount) ? a : 0;
+                indices[t + 1] = (c >= 0 && c < vcount) ? c : 0;
+                indices[t + 2] = (b >= 0 && b < vcount) ? b : 0;
+            }
+
+            string name = string.IsNullOrEmpty(mesh.ShaderName) ? $"Mesh{meshIndex}" : SanitizeName(mesh.ShaderName);
+            list.Add(new PreparedMesh(name, mesh.ShaderName, positions, normals, uvs, boneIdx, boneWts, indices));
+            meshIndex++;
+        }
+        return list.ToArray();
+    }
+
     public static Node3D Build(DpmData dpm, AssetSystem assets, IReadOnlyList<FrameGroup>? framegroups = null,
-        bool buildAnimations = true)
+        bool buildAnimations = true, AnimationLibrary? prebuiltAnims = null,
+        IReadOnlyList<string>? prebuiltClipNames = null, SharedSkinnedGeometry? shared = null)
     {
         ArgumentNullException.ThrowIfNull(dpm);
 
@@ -102,28 +182,13 @@ public static class DpmBuilder
         int boneCount = dpm.Bones.Length;
 
         // ---- Skeleton -----------------------------------------------------------------------------
-        // World-space bind matrices (frame 0), in Quake space, used both to seat bone rests and to skin
-        // the bind-pose vertices.
-        System.Numerics.Matrix4x4[] worldBind = ComputeWorldBind(dpm, frame: 0);
-
         var skeleton = new Skeleton3D { Name = "Skeleton3D" };
         root.AddChild(skeleton);
 
-        // A file may name two bones alike (models/monsters/spider.dpm has three "Spider"). Skeleton3D refuses
-        // the second AddBone of a name, which left the skeleton bones short and every later bone index -
-        // parents, rests, the mesh's skin weights - pointing too far. A repeat gets its index appended.
-        var boneNames = new HashSet<string>(StringComparer.Ordinal);
+        string[] resolvedBoneNames = ResolveBoneNames(dpm.Bones);
         for (int b = 0; b < boneCount; b++)
-        {
-            DpmBone bone = dpm.Bones[b];
-            string boneName = string.IsNullOrEmpty(bone.Name) ? $"bone{b}" : bone.Name;
-            if (!boneNames.Add(boneName))
-            {
-                boneName = $"{boneName}~{b}";
-                boneNames.Add(boneName);
-            }
-            skeleton.AddBone(boneName);
-        }
+            skeleton.AddBone(resolvedBoneNames[b]);
+
         // Parent links are set in a second pass: AddBone appends at the end, so a parent that comes first
         // already exists by the time we wire children (DPM guarantees parent index < child index, but we
         // do it as a separate pass to avoid depending on AddBone's return value).
@@ -149,21 +214,90 @@ public static class DpmBuilder
             skeleton.SetBonePoseScale(b, rest.Basis.Scale);
         }
 
-        // A Skin derived from the rest transforms maps mesh bind-space -> bone space for every bone, so
-        // bones referenced by skin weights resolve regardless of mesh ordering.
-        Skin skin = skeleton.CreateSkinFromRestTransforms();
+        // Reuse cached Skin + ArrayMeshes across instances of the same DPM model when `shared` is provided.
+        bool cacheValid = shared?.Skin is { } cachedSkin && GodotObject.IsInstanceValid(cachedSkin)
+            && shared.Meshes is not null;
+        if (cacheValid)
+        {
+            foreach (var entry in shared!.Meshes!)
+            {
+                if (!GodotObject.IsInstanceValid(entry.Mesh)) { cacheValid = false; break; }
+            }
+        }
+
+        Skin skin = cacheValid ? shared!.Skin! : skeleton.CreateSkinFromRestTransforms();
 
         // ---- Skinned meshes -----------------------------------------------------------------------
-        int meshIndex = 0;
-        foreach (DpmMesh mesh in dpm.Meshes)
+        if (cacheValid)
         {
-            MeshInstance3D? mi = BuildMeshInstance(mesh, worldBind, skin, assets, meshIndex);
-            if (mi is not null)
+            foreach (var (name, mesh) in shared!.Meshes!)
             {
+                var mi = new MeshInstance3D { Name = name, Mesh = mesh, Skin = skin };
                 skeleton.AddChild(mi);
-                // The MeshInstance must live under the Skeleton3D so this NodePath resolves to it.
                 mi.Skeleton = mi.GetPathTo(skeleton);
-                meshIndex++;
+            }
+        }
+        else if (shared?.PreparedMeshes is { } prepped)
+        {
+            var builtMeshes = new (string Name, ArrayMesh Mesh)[prepped.Length];
+            for (int i = 0; i < prepped.Length; i++)
+            {
+                PreparedMesh pm = prepped[i];
+                var arrays = new Godot.Collections.Array();
+                arrays.Resize((int)Mesh.ArrayType.Max);
+                arrays[(int)Mesh.ArrayType.Vertex] = pm.Positions;
+                arrays[(int)Mesh.ArrayType.Normal] = pm.Normals;
+                arrays[(int)Mesh.ArrayType.TexUV] = pm.Uvs;
+                arrays[(int)Mesh.ArrayType.Bones] = pm.BoneIdx;
+                arrays[(int)Mesh.ArrayType.Weights] = pm.BoneWts;
+                arrays[(int)Mesh.ArrayType.Index] = pm.Indices;
+
+                var arrayMesh = new ArrayMesh();
+                arrayMesh.AddSurfaceFromArrays(Mesh.PrimitiveType.Triangles, arrays);
+                GC.KeepAlive(arrays);
+
+                Material? material = assets?.ResolveModelMaterial(pm.ShaderName);
+                if (material is not null)
+                    arrayMesh.SurfaceSetMaterial(0, material);
+
+                IqmBuilder.MarkShared(arrayMesh);
+                builtMeshes[i] = (pm.Name, arrayMesh);
+
+                var mi = new MeshInstance3D { Name = pm.Name, Mesh = arrayMesh, Skin = skin };
+                skeleton.AddChild(mi);
+                mi.Skeleton = mi.GetPathTo(skeleton);
+            }
+            IqmBuilder.MarkShared(skin);
+            shared.Skin = skin;
+            shared.Meshes = builtMeshes;
+            shared.PreparedMeshes = null;
+        }
+        else
+        {
+            System.Numerics.Matrix4x4[] worldBind = ComputeWorldBind(dpm, frame: 0);
+            var builtMeshes = shared is not null ? new List<(string Name, ArrayMesh Mesh)>(dpm.Meshes.Length) : null;
+            int meshIndex = 0;
+            foreach (DpmMesh mesh in dpm.Meshes)
+            {
+                MeshInstance3D? mi = BuildMeshInstance(mesh, worldBind, skin, assets, meshIndex);
+                if (mi is not null)
+                {
+                    skeleton.AddChild(mi);
+                    // The MeshInstance must live under the Skeleton3D so this NodePath resolves to it.
+                    mi.Skeleton = mi.GetPathTo(skeleton);
+                    if (builtMeshes is not null && mi.Mesh is ArrayMesh am)
+                    {
+                        IqmBuilder.MarkShared(am);
+                        builtMeshes.Add((mi.Name, am));
+                    }
+                    meshIndex++;
+                }
+            }
+            if (shared is not null)
+            {
+                IqmBuilder.MarkShared(skin);
+                shared.Skin = skin;
+                shared.Meshes = builtMeshes!.ToArray();
             }
         }
 
@@ -173,13 +307,23 @@ public static class DpmBuilder
         // Bone-track paths are "Skeleton3D:bone" — relative to the MODEL ROOT (the skeleton is a child of it),
         // so RootNode must be the model root (= the player's parent), not the skeleton itself.
         player.RootNode = player.GetPathTo(root);
-        // Bake the frame-group clips and capture their names IN FRAME-GROUP ORDER. DarkPlaces' Mod_FrameGroupify
-        // makes a skeletal model's networked `.frame = N` select the Nth frame GROUP (not a raw pose), so the
-        // server stamps Entity.Frame with the group ORDINAL (QC mr_anim: spider idle '5', walk '10', bite '0',
-        // shoot '3', pain1/2 '7'/'8', die1/2 '1'/'2'). Stash the ordered clip names on the root as metadata so a
-        // frame-driver (DpmFrameDriver, wired in ClientWorld for frame-driven monster entities) can map that
-        // ordinal back to the clip and play it — the DPM analog of ModelAnimator.FollowEntityFrame for MD3.
-        List<string> clipNames = buildAnimations ? BuildAnimations(dpm, skeleton, player, framegroups) : new List<string>();
+        IReadOnlyList<string> clipNames;
+        if (!buildAnimations)
+        {
+            clipNames = Array.Empty<string>();
+        }
+        else if (prebuiltAnims is not null)
+        {
+            player.AddAnimationLibrary("", prebuiltAnims);
+            clipNames = prebuiltClipNames ?? Array.Empty<string>();
+        }
+        else
+        {
+            AnimationLibrary lib = BuildAnimationLibrary(dpm, framegroups, out List<string> builtClips);
+            if (builtClips.Count > 0)
+                player.AddAnimationLibrary("", lib);
+            clipNames = builtClips;
+        }
         if (clipNames.Count > 0)
         {
             var meta = new Godot.Collections.Array();
@@ -189,6 +333,23 @@ public static class DpmBuilder
         }
 
         return root;
+    }
+
+    private static string[] ResolveBoneNames(DpmBone[] bones)
+    {
+        var names = new string[bones.Length];
+        var used = new HashSet<string>(StringComparer.Ordinal);
+        for (int b = 0; b < bones.Length; b++)
+        {
+            string boneName = string.IsNullOrEmpty(bones[b].Name) ? $"bone{b}" : bones[b].Name;
+            if (!used.Add(boneName))
+            {
+                boneName = $"{boneName}~{b}";
+                used.Add(boneName);
+            }
+            names[b] = boneName;
+        }
+        return names;
     }
 
     // ===============================================================================================
@@ -345,6 +506,7 @@ public static class DpmBuilder
 
         var arrayMesh = new ArrayMesh();
         arrayMesh.AddSurfaceFromArrays(Mesh.PrimitiveType.Triangles, arrays);
+        GC.KeepAlive(arrays);
 
         Material? material = assets?.ResolveModelMaterial(mesh.ShaderName);
         if (material is not null)
@@ -426,33 +588,31 @@ public static class DpmBuilder
     // ===============================================================================================
 
     /// <summary>
-    /// Bake the model's frames into clips on <paramref name="player"/>. Each bone gets position, rotation
-    /// and scale tracks addressing <c>Skeleton3D:boneName</c>; key values are the per-frame parent-relative
-    /// pose in Godot space (the bone-local TRS the AnimationPlayer applies on top of rest). Clips come from
-    /// <paramref name="framegroups"/>, or one full-range clip when none are supplied.
+    /// OFF-THREAD-SAFE: bake a DPM model's frames into a reusable <see cref="AnimationLibrary"/> plus ordered
+    /// frame-group clip names, without requiring a live <see cref="Skeleton3D"/> node (track paths target the
+    /// fixed <c>Skeleton3D:&lt;boneName&gt;</c> path). Safe to run on load worker threads and cache across
+    /// every instance of the model.
     /// </summary>
-    private static List<string> BuildAnimations(
+    public static AnimationLibrary BuildAnimationLibrary(
         DpmData dpm,
-        Skeleton3D skeleton,
-        AnimationPlayer player,
-        IReadOnlyList<FrameGroup>? framegroups)
+        IReadOnlyList<FrameGroup>? framegroups,
+        out List<string> emittedNames)
     {
-        // Clip names emitted IN FRAME-GROUP ORDER (index i = the i'th group), so a frame-driver can address the
-        // clip by the networked frame-group ordinal.
-        var emittedNames = new List<string>();
+        emittedNames = new List<string>();
         int frameCount = dpm.Frames.Length;
         if (frameCount == 0 || dpm.Bones.Length == 0)
-            return emittedNames;
+        {
+            lock (IqmBuilder.GodotAnimGate)
+                return new AnimationLibrary();
+        }
 
-        var library = new AnimationLibrary();
+        string[] boneNames = ResolveBoneNames(dpm.Bones);
 
         IReadOnlyList<FrameGroup> groups = (framegroups is { Count: > 0 })
             ? framegroups
             : new List<FrameGroup> { new(0, frameCount, 20f, true, "all") };
 
-        // Pre-decode every frame's bone-LOCAL Godot transforms once (reused across overlapping clips). Each
-        // frame: chain raw-Quake locals -> Quake world -> conjugate to Godot world -> localize. This is the
-        // same world-conjugation as the rest pose, so keys are bone-local TRS the AnimationPlayer applies.
+        // Pure C# matrix math runs lock-free in parallel across workers.
         var localPerFrame = new Transform3D[frameCount][];
         for (int f = 0; f < frameCount; f++)
         {
@@ -464,65 +624,65 @@ public static class DpmBuilder
         }
 
         var usedNames = new HashSet<string>(StringComparer.Ordinal);
-        // (playtest r9) The weapon-hand slot contract, same as IqmBuilder: a NAMELESS 4-group `.framegroups`
-        // set is fire/fire2/idle/reload BY POSITION (CL_WeaponEntity_SetModel). The DPM hand rigs
-        // (h_electro/h_crylink/h_rl/h_gl/h_hagar) ship exactly that; the old `anim_{i}` synthesis meant
-        // ViewModel's fire/idle/reload lookups never matched a DPM rig — no viewmodel animation at all.
         bool allNameless = true;
         foreach (FrameGroup g in groups)
             if (!string.IsNullOrEmpty(g.Name)) { allNameless = false; break; }
         string[]? slotNames = allNameless && groups.Count == IqmBuilder.WeaponSlotNames.Length
             ? IqmBuilder.WeaponSlotNames : null;
 
-        int groupIndex = 0;
-        foreach (FrameGroup group in groups)
+        // Serialize Godot Animation/AnimationLibrary/StringName object creation across worker threads
+        // (Godot's StringName/AnimationLibrary static init is not safe under concurrent multi-thread creation).
+        AnimationLibrary library;
+        lock (IqmBuilder.GodotAnimGate)
         {
-            int first = Math.Clamp(group.FirstFrame, 0, frameCount - 1);
-            int count = Math.Clamp(group.FrameCount, 1, frameCount - first);
-            float fps = group.Fps > 0f ? group.Fps : 20f;
-
-            var anim = new Animation
+            library = new AnimationLibrary();
+            int groupIndex = 0;
+            foreach (FrameGroup group in groups)
             {
-                Length = Math.Max(count - 1, 0) / fps,
-                LoopMode = group.Loop ? Animation.LoopModeEnum.Linear : Animation.LoopModeEnum.None,
-            };
+                int first = Math.Clamp(group.FirstFrame, 0, frameCount - 1);
+                int count = Math.Clamp(group.FrameCount, 1, frameCount - first);
+                float fps = group.Fps > 0f ? group.Fps : 20f;
 
-            for (int b = 0; b < dpm.Bones.Length; b++)
-            {
-                string boneName = skeleton.GetBoneName(b);
-                // Relative to AnimationPlayer.RootNode (the skeleton): "<skeleton>:<bone>".
-                string path = $"{skeleton.Name}:{boneName}";
-
-                int posTrack = anim.AddTrack(Animation.TrackType.Position3D);
-                int rotTrack = anim.AddTrack(Animation.TrackType.Rotation3D);
-                int sclTrack = anim.AddTrack(Animation.TrackType.Scale3D);
-                anim.TrackSetPath(posTrack, path);
-                anim.TrackSetPath(rotTrack, path);
-                anim.TrackSetPath(sclTrack, path);
-
-                for (int i = 0; i < count; i++)
+                var anim = new Animation
                 {
-                    int frame = first + i;
-                    float time = i / fps;
-                    Transform3D xf = localPerFrame[frame][b];
-                    Basis basis = xf.Basis;
-                    Vector3 scale = basis.Scale;
-                    anim.PositionTrackInsertKey(posTrack, time, xf.Origin);
-                    anim.RotationTrackInsertKey(rotTrack, time, basis.GetRotationQuaternion());
-                    anim.ScaleTrackInsertKey(sclTrack, time, scale);
-                }
-            }
+                    Length = Math.Max(count - 1, 0) / fps,
+                    LoopMode = group.Loop ? Animation.LoopModeEnum.Linear : Animation.LoopModeEnum.None,
+                };
 
-            string name = slotNames is not null && groupIndex < slotNames.Length
-                ? UniqueName(slotNames[groupIndex], usedNames)
-                : ClipName(group, groupIndex, usedNames);
-            library.AddAnimation(name, anim);
-            emittedNames.Add(name);
-            groupIndex++;
+                for (int b = 0; b < dpm.Bones.Length; b++)
+                {
+                    string path = $"Skeleton3D:{boneNames[b]}";
+
+                    int posTrack = anim.AddTrack(Animation.TrackType.Position3D);
+                    int rotTrack = anim.AddTrack(Animation.TrackType.Rotation3D);
+                    int sclTrack = anim.AddTrack(Animation.TrackType.Scale3D);
+                    anim.TrackSetPath(posTrack, path);
+                    anim.TrackSetPath(rotTrack, path);
+                    anim.TrackSetPath(sclTrack, path);
+
+                    for (int i = 0; i < count; i++)
+                    {
+                        int frame = first + i;
+                        float time = i / fps;
+                        Transform3D xf = localPerFrame[frame][b];
+                        Basis basis = xf.Basis;
+                        Vector3 scale = basis.Scale;
+                        anim.PositionTrackInsertKey(posTrack, time, xf.Origin);
+                        anim.RotationTrackInsertKey(rotTrack, time, basis.GetRotationQuaternion());
+                        anim.ScaleTrackInsertKey(sclTrack, time, scale);
+                    }
+                }
+
+                string name = slotNames is not null && groupIndex < slotNames.Length
+                    ? UniqueName(slotNames[groupIndex], usedNames)
+                    : ClipName(group, groupIndex, usedNames);
+                library.AddAnimation(name, anim);
+                emittedNames.Add(name);
+                groupIndex++;
+            }
         }
 
-        player.AddAnimationLibrary("", library);
-        return emittedNames;
+        return library;
     }
 
     /// <summary>Resolve a unique, sensible clip name for a frame group (its name, or a synthesised one).</summary>

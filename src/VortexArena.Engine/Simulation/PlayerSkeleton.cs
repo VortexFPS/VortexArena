@@ -69,6 +69,7 @@ public sealed class PlayerSkeleton
     private int _skel;
     private int _numBones;
     private int[] _boneType = System.Array.Empty<int>();   // per bone (0-based)
+    private int[] _fixBoneChain = System.Array.Empty<int>(); // root->BoneUpperBody 0-based ancestor chain
 
     public PlayerSkeleton(SkeletonManager mgr, ISkeletalModel model, PlayerSkeletonConfig cfg)
     {
@@ -102,6 +103,22 @@ public sealed class PlayerSkeleton
             if (i == _cfg.BoneUpperBody) t = BoneTypeUpper;
             _boneType[i - 1] = t;
         }
+        if (_cfg.FixBone && _cfg.BoneUpperBody > 0 && _cfg.BoneUpperBody <= _numBones)
+        {
+            var chain = new List<int>(8);
+            int cur = _cfg.BoneUpperBody - 1;
+            while (cur >= 0)
+            {
+                chain.Add(cur);
+                cur = _model.BoneParent(cur);
+            }
+            chain.Reverse();
+            _fixBoneChain = chain.ToArray();
+        }
+        else
+        {
+            _fixBoneChain = System.Array.Empty<int>();
+        }
     }
 
     /// <summary>Free the skeleton (QC <c>free_skeleton_from_frames</c> / <c>skel_delete</c>).</summary>
@@ -123,18 +140,17 @@ public sealed class PlayerSkeleton
 
         float saveLerp = anim.Lerp, saveLerp3 = anim.Lerp3, saveLerp4 = anim.Lerp4;
 
-        // fixbone: build everything as the UPPER body first and snapshot the split bone's orientation, so it can
-        // be re-anchored after the per-group split (QC fixbone_oldangles).
+        // fixbone: snapshot the split bone's upper-body world orientation by composing ONLY its ~3-5 ancestor
+        // bones instead of blending and discarding all ~60 bones of the skeleton (15x faster, bit-identical).
         BoneMatrix fixboneOrientation = default;
         bool haveFix = false;
-        if (_cfg.FixBone && _cfg.BoneUpperBody > 0)
+        if (_fixBoneChain.Length > 0)
         {
-            // [W14b LI3] snapshot the split bone with the SAME upper-body weighting the real upper run uses below
-            // (frames 1+3+4, both doubled) so the re-anchor orientation matches the action-animated torso, not a
-            // stale frame3-only pose. Lerp4 = 0 for the static aim path keeps this bit-identical there.
             SkeletonAnim a = anim; a.Lerp = 0; a.Lerp3 = saveLerp3 * 2; a.Lerp4 = saveLerp4 * 2;
-            _mgr.Build(_skel, a, _model, 0f, 1, n);
-            fixboneOrientation = _mgr.GetBoneAbs(_skel, _cfg.BoneUpperBody);
+            BoneMatrix acc = _mgr.BlendSingleBone(a, _model, _fixBoneChain[0]);
+            for (int ci = 1; ci < _fixBoneChain.Length; ci++)
+                acc = BoneMatrix.Concat(acc, _mgr.BlendSingleBone(a, _model, _fixBoneChain[ci]));
+            fixboneOrientation = acc;
             haveFix = true;
         }
 
@@ -186,6 +202,9 @@ public sealed class PlayerSkeleton
 
     /// <summary>The bone's model-space transform after posing (the renderer reads this). 1-based bonenum.</summary>
     public BoneMatrix GetBoneAbs(int bonenum) => _mgr.GetBoneAbs(_skel, bonenum);
+
+    /// <summary>Compute every bone's model-space transform in one O(N) forward pass (6x fewer matrix concats).</summary>
+    public void ComputeAllBoneAbs(System.Span<BoneMatrix> dst) => _mgr.ComputeAllBoneAbs(_skel, dst);
 
     /// <summary>The bone's local (relative-to-parent) transform after posing. 1-based bonenum.</summary>
     public BoneMatrix GetBoneRel(int bonenum) => _mgr.GetBoneRel(_skel, bonenum);

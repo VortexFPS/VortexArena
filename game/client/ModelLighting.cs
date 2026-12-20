@@ -87,14 +87,14 @@ public static class ModelLighting
     /// Build and bind the lightgrid texture for <paramref name="grid"/>. Passing null (or a grid the packer
     /// refuses) unbinds and leaves every model on the per-entity CPU path.
     /// </summary>
-    public static void ApplyMap(LightGridData? grid)
+    public static void ApplyMap(LightGridData? grid, LightGridTexture? prebuilt = null)
     {
         EnsureRegistered();
         _pending = grid;
         // r_model_lightgrid is the port name for DP mod_q3bsp_lightgrid_texture (whose default is also 1):
         // 0 forces every model back onto the per-entity CPU sample. That is the A/B lever for judging what
         // the per-pixel path actually buys, and the escape hatch if a driver dislikes the 3-D texture.
-        _current = GridEnabled() ? LightGridTexture.Build(grid) : null;
+        _current = GridEnabled() ? (prebuilt ?? LightGridTexture.Build(grid)) : null;
 
         if (_current is null)
         {
@@ -164,9 +164,34 @@ public static class ModelLighting
         return v <= 0f ? 1f : v;
     }
 
+    private static float _appliedScale = 1f;
+    private static volatile bool _cvarsDirty = true;
+    private static VortexArena.Engine.Simulation.CvarService? _hookedCvars;
+
+    private static void EnsureCvarHook()
+    {
+        var cvars = MenuState.Cvars;
+        if (ReferenceEquals(cvars, _hookedCvars))
+            return;
+        if (_hookedCvars is not null) _hookedCvars.Changed -= OnCvarChanged;
+        _hookedCvars = cvars;
+        cvars.Changed += OnCvarChanged;
+        _cvarsDirty = true;
+    }
+
+    private static void OnCvarChanged(string name)
+    {
+        if (name is "r_model_light_scale" or "r_model_lightgrid")
+            _cvarsDirty = true;
+    }
+
     /// <summary>Poll <c>r_model_light_scale</c> and re-push only when it actually moved (per client frame).</summary>
     public static void PollCvars()
     {
+        EnsureCvarHook();
+        if (!_cvarsDirty)
+            return;
+        _cvarsDirty = false;
         PollGridToggle();
         if (_current is null)
             return;
@@ -176,8 +201,6 @@ public static class ModelLighting
         _appliedScale = s;
         PushParams();
     }
-
-    private static float _appliedScale = 1f;
 
     /// <summary>The last map grid, kept so a live <c>r_model_lightgrid</c> toggle can rebuild the texture
     /// without a map reload.</summary>

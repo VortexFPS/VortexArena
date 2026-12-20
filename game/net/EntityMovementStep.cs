@@ -138,16 +138,28 @@ internal static class WishMoveScaling
     /// <summary>Stock <c>max(sv_maxspeed, sv_maxairspeed)</c> = 360 (physicsX.cfg sets both to 360).</summary>
     public const float StockSpeed = 360f;
 
+    private static VortexArena.Common.Services.ICvarService? s_speedCvars;
+    private static int s_speedCvarVer = int.MinValue;
+    private static float s_speedCached = StockSpeed;
+
     /// <summary>The live fixspeed value: <c>max(sv_maxspeed, sv_maxairspeed)</c>, unset → 360.</summary>
     public static float Speed()
     {
-        if (VortexArena.Common.Services.Api.Services is null)
+        var cv = VortexArena.Common.Services.Api.Services?.Cvars;
+        if (cv is null)
             return StockSpeed;
-        float maxspeed = VortexArena.Common.Services.Api.Cvars.GetFloat("sv_maxspeed");
-        float maxairspeed = VortexArena.Common.Services.Api.Cvars.GetFloat("sv_maxairspeed");
+        int ver = cv.ChangeVersion;
+        if (ReferenceEquals(cv, s_speedCvars) && ver != 0 && ver == s_speedCvarVer)
+            return s_speedCached;
+        float maxspeed = cv.GetFloat("sv_maxspeed");
+        float maxairspeed = cv.GetFloat("sv_maxairspeed");
         if (maxspeed <= 0f) maxspeed = StockSpeed;       // unset → stock (the FromCvars fallback idiom)
         if (maxairspeed <= 0f) maxairspeed = StockSpeed;
-        return System.MathF.Max(maxspeed, maxairspeed);
+        float spd = System.MathF.Max(maxspeed, maxairspeed);
+        s_speedCvars = cv;
+        s_speedCvarVer = ver;
+        s_speedCached = spd;
+        return spd;
     }
 
     /// <summary>Scale a normalized (±1) wish-move into wish-velocity units (forward/side/up → cmd move).</summary>

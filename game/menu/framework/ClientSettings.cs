@@ -242,6 +242,10 @@ public static class ClientSettings
         // perf-session pin (`--cvar`/console `set`) must never persist into config.cfg. A user who wants one
         // sticky can still `seta` it in the console (DP's allocated-cvar escape keeps it).
         c.Register("r_pvs_cull", "1");
+        c.Register("r_bsp_pvs_index", "1", CvarFlags.None,
+            "consolidate opaque world surfaces per material/megabatch and stream per-leaf PVS + frustum-culled front-to-back index buffers (0 = legacy 1024-unit cell grid; takes effect at next map load)");
+        c.Register("r_hud_cache", "1", CvarFlags.None,
+            "cache unchanged 2D HUD panels/layers in a dirty-driven transparent SubViewport so static frames skip 2D rasterization");
         // (§12.8 A/B) Godot-native occlusion culling — orthogonal to r_pvs_cull, OFF by default (PVS is the
         // shipping path). Eager idempotent register (matches WorldOcclusion's own) so it's a declared cvar.
         c.Register("r_occlusion_cull", "0");
@@ -277,7 +281,7 @@ public static class ClientSettings
         c.Register("r_world_cell_adaptive", "0");
         c.Register("r_world_cell_size", "1024");
         // (perf 2026-11-19) MapLoader.CoalesceSmallSurfaces. Applied at the next map load.
-        c.Register("r_world_cell_merge", "96", CvarFlags.None,
+        c.Register("r_world_cell_merge", "256", CvarFlags.None,
             "a world surface with fewer triangles than this inside one world cell is drawn as part of a larger cell instead, saving its draw call; 0 gives every material a surface in every cell it touches (takes effect at the next map load)");
         c.Register("r_world_cell_div", "8");
         c.Register("r_world_cell_min", "256");

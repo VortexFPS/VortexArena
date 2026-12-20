@@ -331,7 +331,9 @@ public sealed partial class WorldLightRenderer : Node3D
     //  Per-frame gate
     // =================================================================================================
 
-    public override void _Process(double delta)
+    public override void _Process(double delta) => TickFrame(delta);
+
+    public void TickFrame(double delta)
     {
         using var _prof = FrameProfiler.Scope("worldlights");
 
@@ -377,7 +379,7 @@ public sealed partial class WorldLightRenderer : Node3D
 
         // Light styles animate a world light's brightness exactly as they animate a dynlight's radius
         // (DP: currentcolor = color x d_lightstylevalue).
-        float t = (float)Time.GetTicksMsec() / 1000f;
+        float t = NativeColour.AnimationTime;
         foreach (Built b in _lights)
         {
             if (b.Src.Style == 0 || !GodotObject.IsInstanceValid(b.Node))

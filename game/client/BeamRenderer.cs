@@ -154,16 +154,26 @@ public partial class BeamRenderer : Node3D
     private static ImageTexture BuildGlowTexture()
     {
         const int w = 16, h = 4;
-        var img = Image.CreateEmpty(w, h, false, Image.Format.Rgba8);
+        var rgba = new byte[w * h * 4];
         for (int x = 0; x < w; x++)
         {
             float u = x / (float)(w - 1);
             float edge = 1f - MathF.Abs(u - 0.5f) * 2f; // 0 at edges, 1 at center
             edge = edge * edge;                          // sharpen the core
+            byte a = (byte)Math.Clamp((int)MathF.Round(edge * 255f), 0, 255);
             for (int y = 0; y < h; y++)
-                img.SetPixel(x, y, new Color(1f, 1f, 1f, edge));
+            {
+                int idx = (y * w + x) * 4;
+                rgba[idx] = 255;
+                rgba[idx + 1] = 255;
+                rgba[idx + 2] = 255;
+                rgba[idx + 3] = a;
+            }
         }
-        return ImageTexture.CreateFromImage(img);
+        using var img = Image.CreateFromData(w, h, false, Image.Format.Rgba8, rgba);
+        var tex = ImageTexture.CreateFromImage(img);
+        DisplayFramebuffer.PreEncode(tex, img);
+        return tex;
     }
 
     private void AnimateAndFree(MeshInstance3D mi, StandardMaterial3D mat, float lifetime, bool flicker)

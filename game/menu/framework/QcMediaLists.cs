@@ -88,23 +88,25 @@ public partial class QcSoundList : MenuListBox
 public partial class QcPlayList : MenuListBox
 {
     private string[] _tracks = Array.Empty<string>();
+    private string? _lastRawList;
 
     public QcPlayList() => ItemHeight = MenuMetrics.FontNormalU;
 
     public IReadOnlyList<string> Tracks => _tracks;
 
-    // XonoticPlayList_draw: the list is the cvar, tokenized every frame.
+    // XonoticPlayList_draw: the list is the cvar, refreshed only when visible and the raw value changed.
     public override void _Process(double delta)
     {
+        if (!IsVisibleInTree()) return;
         base._Process(delta);
         string list = MenuState.Cvars.GetString("music_playlist_list0");
+        if (string.Equals(list, _lastRawList, StringComparison.Ordinal))
+            return;
+        _lastRawList = list;
         string[] tracks = list.Split(' ', StringSplitOptions.RemoveEmptyEntries);
-        if (tracks.Length != _tracks.Length || string.Join(' ', tracks) != string.Join(' ', _tracks))
-        {
-            _tracks = tracks;
-            ItemCount = tracks.Length;
-            QueueRedraw();
-        }
+        _tracks = tracks;
+        ItemCount = tracks.Length;
+        QueueRedraw();
     }
 
     private int PlayingTrack

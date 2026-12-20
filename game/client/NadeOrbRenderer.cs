@@ -291,7 +291,7 @@ public partial class NadeOrbRenderer : Node3D
     private static ImageTexture MakeGlowTexture()
     {
         const int size = 32;
-        var img = Image.CreateEmpty(size, size, false, Image.Format.Rgba8);
+        var rgba = new byte[size * size * 4];
         float c = (size - 1) * 0.5f;
         for (int y = 0; y < size; y++)
         for (int x = 0; x < size; x++)
@@ -300,8 +300,13 @@ public partial class NadeOrbRenderer : Node3D
             float d = Mathf.Sqrt(dx * dx + dy * dy);
             float a = Mathf.Clamp(1f - d, 0f, 1f);
             a *= a; // sharpen the core
-            img.SetPixel(x, y, new Color(1f, 1f, 1f, a));
+            int idx = (y * size + x) * 4;
+            rgba[idx] = 255;
+            rgba[idx + 1] = 255;
+            rgba[idx + 2] = 255;
+            rgba[idx + 3] = (byte)Math.Clamp((int)MathF.Round(a * 255f), 0, 255);
         }
+        var img = Image.CreateFromData(size, size, false, Image.Format.Rgba8, rgba);
         return ImageTexture.CreateFromImage(img);
     }
 

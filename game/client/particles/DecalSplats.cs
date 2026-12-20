@@ -77,23 +77,41 @@ public sealed partial class DecalSplats : Node3D
 
     private const float GridCell = 256f;          // qu per grid cell
     private float[]? _tris;                       // 9 floats per triangle (Quake space)
-    private readonly Dictionary<long, List<int>> _grid = new();
+    private Dictionary<long, List<int>> _grid = new();
     private int[] _triStamp = Array.Empty<int>(); // per-tri visited stamp (dedup across cells)
     private int _stamp;
 
     /// <summary>
-    /// Build the splat geometry from the map's RENDER surfaces (worldspawn model 0: flat/mesh faces +
-    /// tessellated bezier patches) — the same triangles DP's decal system clips against. Faces whose
-    /// texture is NOMARKS / sky / nodraw never take marks. Call once at map load.
+    /// Thread-safe precomputed splat triangle soup + spatial hash grid. Can be built on a worker thread right
+    /// after BSP parse and handed to <see cref="ApplyPreparedGeometry"/> on the main thread in &lt;0.1 ms.
     /// </summary>
-    public void SetGeometry(BspData bsp)
+    public sealed class PreparedGeometry
+    {
+        internal readonly float[] Tris;
+        internal readonly Dictionary<long, List<int>> Grid;
+        internal readonly int TriCount;
+
+        internal PreparedGeometry(float[] tris, Dictionary<long, List<int>> grid, int triCount)
+        {
+            Tris = tris;
+            Grid = grid;
+            TriCount = triCount;
+        }
+    }
+
+    /// <summary>
+    /// Build the splat triangle soup + spatial grid from <paramref name="bsp"/> (pure C#, thread-safe,
+    /// parallelizes patch tessellation and avoids per-triangle delegate allocations).
+    /// </summary>
+    public static PreparedGeometry BuildPreparedGeometry(BspData bsp)
     {
         var tris = new List<float>(65536);
         if (bsp.Models.Length > 0)
         {
             BspModel world = bsp.Models[0];
-            int faceEnd = world.FirstFace + world.FaceCount;
-            for (int fi = world.FirstFace; fi < faceEnd && fi < bsp.Faces.Length; fi++)
+            int faceEnd = Math.Min(world.FirstFace + world.FaceCount, bsp.Faces.Length);
+            var patchFaces = new List<int>();
+            for (int fi = world.FirstFace; fi < faceEnd; fi++)
             {
                 BspFace face = bsp.Faces[fi];
                 if (SkipMarks(bsp, face.TextureIndex))
@@ -101,50 +119,94 @@ public sealed partial class DecalSplats : Node3D
 
                 if (face.Type is BspFaceType.Flat or BspFaceType.Mesh)
                 {
-                    int end = face.FirstIndex + face.IndexCount;
-                    for (int e = face.FirstIndex; e + 2 < end + 0 && e + 2 < bsp.Triangles.Length; e += 3)
-                    {
+                    int end = Math.Min(face.FirstIndex + face.IndexCount, bsp.Triangles.Length);
+                    for (int e = face.FirstIndex; e + 2 < end; e += 3)
                         AddTri(tris, bsp, face, e);
-                    }
                 }
                 else if (face.Type == BspFaceType.Patch)
                 {
-                    BezierPatch.Tessellation? tess = BezierPatch.Tessellate(face, bsp.Vertices);
-                    if (tess is null)
-                        continue;
-                    for (int i = 0; i + 2 < tess.Indices.Count; i += 3)
+                    patchFaces.Add(fi);
+                }
+            }
+
+            if (patchFaces.Count > 0)
+            {
+                var tessResults = new BezierPatch.Tessellation?[patchFaces.Count];
+                if (patchFaces.Count >= 8)
+                {
+                    System.Threading.Tasks.Parallel.For(0, patchFaces.Count, i =>
+                        tessResults[i] = BezierPatch.Tessellate(bsp.Faces[patchFaces[i]], bsp.Vertices));
+                }
+                else
+                {
+                    for (int i = 0; i < patchFaces.Count; i++)
+                        tessResults[i] = BezierPatch.Tessellate(bsp.Faces[patchFaces[i]], bsp.Vertices);
+                }
+                for (int p = 0; p < tessResults.Length; p++)
+                {
+                    BezierPatch.Tessellation? tess = tessResults[p];
+                    if (tess is null) continue;
+                    var tVerts = tess.Vertices;
+                    var tIdx = tess.Indices;
+                    for (int i = 0; i + 2 < tIdx.Count; i += 3)
                     {
-                        AddVec(tris, tess.Vertices[tess.Indices[i]].Position);
-                        AddVec(tris, tess.Vertices[tess.Indices[i + 1]].Position);
-                        AddVec(tris, tess.Vertices[tess.Indices[i + 2]].Position);
+                        AddVec(tris, tVerts[tIdx[i]].Position);
+                        AddVec(tris, tVerts[tIdx[i + 1]].Position);
+                        AddVec(tris, tVerts[tIdx[i + 2]].Position);
                     }
                 }
             }
         }
 
-        _tris = tris.ToArray();
-        int triCount = _tris.Length / 9;
-        _triStamp = new int[triCount];
-        _stamp = 0;
-        _grid.Clear();
+        float[] arr = tris.ToArray();
+        int triCount = arr.Length / 9;
+        var grid = new Dictionary<long, List<int>>(Math.Max(64, triCount / 32));
+        const float invCell = 1f / GridCell;
         for (int t = 0; t < triCount; t++)
         {
             int o = t * 9;
-            float minX = MathF.Min(_tris[o], MathF.Min(_tris[o + 3], _tris[o + 6]));
-            float maxX = MathF.Max(_tris[o], MathF.Max(_tris[o + 3], _tris[o + 6]));
-            float minY = MathF.Min(_tris[o + 1], MathF.Min(_tris[o + 4], _tris[o + 7]));
-            float maxY = MathF.Max(_tris[o + 1], MathF.Max(_tris[o + 4], _tris[o + 7]));
-            float minZ = MathF.Min(_tris[o + 2], MathF.Min(_tris[o + 5], _tris[o + 8]));
-            float maxZ = MathF.Max(_tris[o + 2], MathF.Max(_tris[o + 5], _tris[o + 8]));
-            ForEachCell(minX, minY, minZ, maxX, maxY, maxZ, key =>
-            {
-                if (!_grid.TryGetValue(key, out List<int>? list))
-                    _grid[key] = list = new List<int>(8);
-                list.Add(t);
-            });
+            float ax = arr[o], ay = arr[o + 1], az = arr[o + 2];
+            float bx = arr[o + 3], by = arr[o + 4], bz = arr[o + 5];
+            float cx = arr[o + 6], cy = arr[o + 7], cz = arr[o + 8];
+            float minX = MathF.Min(ax, MathF.Min(bx, cx));
+            float maxX = MathF.Max(ax, MathF.Max(bx, cx));
+            float minY = MathF.Min(ay, MathF.Min(by, cy));
+            float maxY = MathF.Max(ay, MathF.Max(by, cy));
+            float minZ = MathF.Min(az, MathF.Min(bz, cz));
+            float maxZ = MathF.Max(az, MathF.Max(bz, cz));
+            int x0 = (int)MathF.Floor(minX * invCell), x1 = (int)MathF.Floor(maxX * invCell);
+            int y0 = (int)MathF.Floor(minY * invCell), y1 = (int)MathF.Floor(maxY * invCell);
+            int z0 = (int)MathF.Floor(minZ * invCell), z1 = (int)MathF.Floor(maxZ * invCell);
+            for (int x = x0; x <= x1; x++)
+                for (int y = y0; y <= y1; y++)
+                    for (int z = z0; z <= z1; z++)
+                    {
+                        long key = CellKey(x, y, z);
+                        if (!grid.TryGetValue(key, out List<int>? list))
+                            grid[key] = list = new List<int>(8);
+                        list.Add(t);
+                    }
         }
-        GD.Print($"[DecalSplats] geometry: {triCount} render triangles, {_grid.Count} grid cells");
+
+        return new PreparedGeometry(arr, grid, triCount);
     }
+
+    /// <summary>Attach a geometry soup prepared off-thread via <see cref="BuildPreparedGeometry"/>.</summary>
+    public void ApplyPreparedGeometry(PreparedGeometry prepared)
+    {
+        _tris = prepared.Tris;
+        _grid = prepared.Grid;
+        _triStamp = new int[prepared.TriCount];
+        _stamp = 0;
+        GD.Print($"[DecalSplats] geometry: {prepared.TriCount} render triangles, {_grid.Count} grid cells");
+    }
+
+    /// <summary>
+    /// Build the splat geometry from the map's RENDER surfaces (worldspawn model 0: flat/mesh faces +
+    /// tessellated bezier patches) — the same triangles DP's decal system clips against. Faces whose
+    /// texture is NOMARKS / sky / nodraw never take marks. Call once at map load.
+    /// </summary>
+    public void SetGeometry(BspData bsp) => ApplyPreparedGeometry(BuildPreparedGeometry(bsp));
 
     private static void AddTri(List<float> tris, BspData bsp, BspFace face, int e)
     {
@@ -193,7 +255,8 @@ public sealed partial class DecalSplats : Node3D
     /// black background contributes zero removal under the multiplicative blend, so no alpha is needed).</summary>
     public ParticleFont? Font { get; set; }
 
-    private Shader? _shader;
+    private static Shader? _shaderLinear;
+    private static Shader? _shaderDisplay;
 
     // Scratch buffers reused per splat (single-threaded scene calls).
     private readonly List<Brush> _brushScratch = new(32);
@@ -741,7 +804,19 @@ public sealed partial class DecalSplats : Node3D
     /// stand-in (Godot 4 reversed-Z: nearer = larger depth); splat triangles lie exactly on the surface.</summary>
     // (A legacy session on display values - DisplayFramebuffer - takes the stored texel as the darkening
     // factor, as DarkPlaces does; the program is this renderer's own, so the two never meet.)
-    private Shader SharedSplatShader() => _shader ??= SplatShader();
+    internal static void PrimeShaders()
+    {
+        Shader s = DisplayFramebuffer.Active
+            ? (_shaderDisplay ??= SplatShader())
+            : (_shaderLinear ??= SplatShader());
+        using var mat = new ShaderMaterial { Shader = s };
+        mat.SetShaderParameter("now", 0f);
+    }
+
+    private Shader SharedSplatShader()
+        => DisplayFramebuffer.Active
+            ? (_shaderDisplay ??= SplatShader())
+            : (_shaderLinear ??= SplatShader());
 
     private static Shader SplatShader() => new()
     {

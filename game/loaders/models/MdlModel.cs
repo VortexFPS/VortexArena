@@ -75,7 +75,7 @@ public sealed class MdlShared
         for (int extra = 0; _vpath is not null && extra < MaxExtraSkins; extra++)
         {
             string name = $"{_vpath}_{scenes.Count}";
-            if (_assets?.LoadTexture(name) is null)
+            if (!ExternalExists(name))
                 break;
             scenes.Add(new MdlScene(name, _pictures.Count, 1, 10f, true));
             _pictures.Add((-1, name));
@@ -83,6 +83,19 @@ public sealed class MdlShared
         SkinScenes = scenes.ToArray();
         for (int i = 0; i < _pictures.Count; i++)
             _materials.Add((null, false, null, false));
+    }
+
+    /// <summary>External material/texture names referenced by this MDL (for off-thread prewarming).</summary>
+    internal IReadOnlyList<string> ExternalMaterialNames
+    {
+        get
+        {
+            var list = new List<string>();
+            for (int i = 0; i < _pictures.Count; i++)
+                if (_pictures[i].External is { Length: > 0 } ext)
+                    list.Add(ext);
+            return list;
+        }
     }
 
     /// <summary>The picture a skin number shows at a time (<see cref="MdlRender.SkinPicture"/>), extras included.</summary>
@@ -115,7 +128,7 @@ public sealed class MdlShared
     }
 
     private bool ExternalExists(string name) =>
-        _assets is not null && (_assets.GetShader(name) is not null || _assets.LoadTexture(name) is not null);
+        _assets is not null && (_assets.GetShader(name) is not null || _assets.Vfs.ResolveImage(name) is not null);
 
     private byte[]? Indices(int picture)
     {
@@ -131,9 +144,10 @@ public sealed class MdlShared
             Material material = _assets.ResolveModelMaterial(external);
             // R_SkinFrame_LoadExternal looks for "<name>_glow", then "<name>.blend", "<name>_blend" and
             // "<name>_luma" (the name Quake engines use; most replacement skins of Quake content have one).
-            // The asset system knows the first; the others are added here.
+            // The asset system knows the first; the others are added here. Check via VFS rather than
+            // GetShaderParameter("has_glow") to avoid a synchronous render-thread round-trip.
             if (material is ShaderMaterial skin && skin.Shader == PlayerSkinShader.Shader
-                && skin.GetShaderParameter("has_glow").AsBool() == false)
+                && _assets.Vfs.ResolveImage(external + "_glow") is null)
             {
                 Texture2D? glow = _assets.LoadTexture(external + "_blend") ?? _assets.LoadTexture(external + "_luma");
                 if (glow is not null)
@@ -172,14 +186,21 @@ public sealed class MdlShared
     private static ShaderMaterial SkinMaterial(Texture2D albedo, Texture2D? glow, Texture2D? shirt, Texture2D? pants)
     {
         var material = new ShaderMaterial { Shader = PlayerSkinShader.Shader };
-        material.SetShaderParameter(PlayerSkinShader.AlbedoUniform, albedo);
+        var paramLog = new List<(StringName Name, Variant Value)>(5);
+        void SetParam(StringName name, Variant value)
+        {
+            material.SetShaderParameter(name, value);
+            paramLog.Add((name, value));
+        }
+        SetParam(PlayerSkinShader.AlbedoUniform, albedo);
         if (glow is not null)
         {
-            material.SetShaderParameter(PlayerSkinShader.GlowUniform, glow);
-            material.SetShaderParameter("has_glow", true);
+            SetParam(PlayerSkinShader.GlowUniform, glow);
+            SetParam("has_glow", true);
         }
-        if (shirt is not null) material.SetShaderParameter(PlayerSkinShader.ShirtMaskUniform, shirt);
-        if (pants is not null) material.SetShaderParameter(PlayerSkinShader.PantsMaskUniform, pants);
+        if (shirt is not null) SetParam(PlayerSkinShader.ShirtMaskUniform, shirt);
+        if (pants is not null) SetParam(PlayerSkinShader.PantsMaskUniform, pants);
+        AssetSystem.RecordShaderParams(material, paramLog.ToArray());
         return material;
     }
 }

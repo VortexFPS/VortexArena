@@ -152,6 +152,13 @@ public partial class RadarPanel : HudPanel
     private bool _showBackdrop;
     private (Texture2D Texture, Vector2[] Points, Vector2[] Uvs, float Shade)? _minimapDraw;
 
+    private static Shader? _sharedMinimapShader;
+    internal static void PrimeShader()
+    {
+        Shader s = _sharedMinimapShader ??= new Shader { Code = MinimapShader };
+        using var mat = new ShaderMaterial { Shader = s };
+        mat.SetShaderParameter("backdrop", default);
+    }
     private Control _pingLayer = null!;
     private readonly System.Collections.Generic.List<(Rect2 Rect, Color Color)> _pingDraws = new();
 
@@ -171,7 +178,7 @@ public partial class RadarPanel : HudPanel
         {
             MouseFilter = MouseFilterEnum.Ignore,
             ShowBehindParent = true,
-            Material = new ShaderMaterial { Shader = new Shader { Code = MinimapShader } },
+            Material = new ShaderMaterial { Shader = _sharedMinimapShader ??= new Shader { Code = MinimapShader } },
         };
         _minimapLayer.Draw += DrawMinimap;
         AddChild(_minimapLayer);

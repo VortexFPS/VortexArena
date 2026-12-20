@@ -43,6 +43,7 @@ public partial class VignetteOverlay : CanvasLayer
     /// <summary>Stops uploaded to the shader: one per band plus the transparent centre anchor.</summary>
     private const int MaxStops = MaxBands + 1;
 
+    private static Shader? _sharedShader;
     private ColorRect _rect = null!;
     private ShaderMaterial _material = null!;
     private Sig _last;     // last applied cvar snapshot — skip the re-upload while nothing changed
@@ -61,6 +62,13 @@ public partial class VignetteOverlay : CanvasLayer
         Color C3, float A3, float T3,
         Color C4, float A4, float T4);
 
+    internal static void PrimeShader()
+    {
+        Shader s = _sharedShader ??= new Shader { Code = ShaderCode };
+        using var mat = new ShaderMaterial { Shader = s };
+        mat.SetShaderParameter("u_band_count", 0);
+    }
+
     public override void _Ready()
     {
         // Above the 3D view + the ViewEffects damage/liquid tint (layer -1), below the HUD (layers 4/5) so the
@@ -71,7 +79,7 @@ public partial class VignetteOverlay : CanvasLayer
         // ClientSettings so the menu/console see them pre-match).
         RegisterDefaults(Api.Cvars);
 
-        _material = new ShaderMaterial { Shader = new Shader { Code = ShaderCode } };
+        _material = new ShaderMaterial { Shader = _sharedShader ??= new Shader { Code = ShaderCode } };
 
         _rect = new ColorRect
         {

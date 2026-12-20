@@ -20,9 +20,9 @@ namespace VortexArena.Game.Client;
 /// </summary>
 public partial class GpuWarmPass : Node
 {
-    // Frames to keep the warm viewport alive: one for the one-shot particles to emit + first-draw (compile), the
-    // rest to flush. Counted down in _Process (robust whether the load was synchronous or frame-yielding).
-    private int _framesLeft = 4;
+    // Frames to keep the warm viewport alive: frame 1 renders all meshes/models/materials and triggers one-shot
+    // particle emission; frame 2 renders emitted particles and flushes the compiled PSOs.
+    private int _framesLeft = 2;
     private List<Node3D> _instances = new();
 
     /// <summary>
@@ -103,6 +103,30 @@ public partial class GpuWarmPass : Node
 
     private Action? _onDone;
     private bool _returnInstances;
+    private bool _doneFired;
+
+    private void CompleteOnce(bool detachInstances)
+    {
+        if (_doneFired)
+            return;
+        _doneFired = true;
+        if (_returnInstances)
+        {
+            if (detachInstances)
+            {
+                foreach (Node3D n in _instances)
+                    if (GodotObject.IsInstanceValid(n) && n.GetParent() is { } p)
+                        p.RemoveChild(n);
+            }
+            _onDone?.Invoke();
+        }
+    }
+
+    public override void _ExitTree()
+    {
+        // Guard against early teardown while a caller (e.g. RunUnifiedGpuWarmAsync) awaits _onDone.
+        CompleteOnce(detachInstances: false);
+    }
 
     public override void _Ready()
     {
@@ -110,6 +134,7 @@ public partial class GpuWarmPass : Node
         // its completion callback (it owns the nodes' lifetime).
         if (_instances.Count == 0)
         {
+            _doneFired = true;
             _onDone?.Invoke();
             QueueFree();
             return;
@@ -169,14 +194,7 @@ public partial class GpuWarmPass : Node
         if (--_framesLeft > 0)
             return;
         VortexArena.Common.Diagnostics.Prof.Event($"warm: GPU warm pass done ({_instances.Count} instances)");
-        if (_returnInstances)
-        {
-            // WarmNodes mode: hand the (now pipeline-warm) nodes back to the caller instead of freeing them.
-            foreach (Node3D n in _instances)
-                if (GodotObject.IsInstanceValid(n) && n.GetParent() is { } p)
-                    p.RemoveChild(n);
-            _onDone?.Invoke();
-        }
+        CompleteOnce(detachInstances: true);
         QueueFree(); // frees the SubViewport + camera (and, in the classic mode, every warm instance)
     }
 }

@@ -30,7 +30,7 @@ public sealed class CollisionBih
     private const int MaxDepth = 512;
     private const int Unordered = 3;             // BIH_UNORDERED; 0..2 are BIH_SPLITX..BIH_SPLITZ
 
-    private struct Node
+    internal struct Node
     {
         public int Type;
         public Vector3 Mins, Maxs;
@@ -52,6 +52,14 @@ public sealed class CollisionBih
     private readonly int _nodeCount;
     private readonly int[] _children;
     private readonly Vector3[] _leafMins, _leafMaxs;
+
+    internal ReadOnlySpan<Node> RawNodes => _nodes.AsSpan(0, _nodeCount);
+    internal ReadOnlySpan<int> RawChildren => _children;
+    internal ReadOnlySpan<Vector3> RawLeafMins => _leafMins;
+    internal ReadOnlySpan<Vector3> RawLeafMaxs => _leafMaxs;
+
+    internal static CollisionBih FromRaw(Node[] nodes, int[] children, Vector3[] leafMins, Vector3[] leafMaxs)
+        => new(nodes, nodes.Length, children, leafMins, leafMaxs);
 
     /// <summary>How many leaves the tree was built over.</summary>
     public int LeafCount => _leafMins.Length;
@@ -97,6 +105,9 @@ public sealed class CollisionBih
 
     private sealed class Builder
     {
+        private const int ParallelMinLeaves = 4096;
+        private const int ParallelMaxDepth = 3;
+
         public Node[] Nodes = Array.Empty<Node>();
         public int NodeCount, ChildCount;
         public int[] Children = Array.Empty<int>(), List = Array.Empty<int>(), Scratch = Array.Empty<int>();
@@ -105,13 +116,18 @@ public sealed class CollisionBih
         // BIH_BuildNode
         public int BuildNode(int first, int count, int depth, out Vector3 totalMins, out Vector3 totalMaxs)
         {
+            int[] list = List;
+            Vector3[] mins = Mins, maxs = Maxs;
             // calculate bounds of children
-            Vector3 lo = Mins[List[first]], hi = Maxs[List[first]];
-            for (int i = 1; i < count; i++)
+            int firstLeaf = list[first];
+            Vector3 lo = mins[firstLeaf], hi = maxs[firstLeaf];
+            int end = first + count;
+            for (int i = first + 1; i < end; i++)
             {
                 // "if (mins[0] > child->mins[0]) mins[0] = child->mins[0]": written out because
                 // Vector3.Min is not that comparison when a bound is NaN
-                Vector3 cl = Mins[List[first + i]], ch = Maxs[List[first + i]];
+                int leaf = list[i];
+                Vector3 cl = mins[leaf], ch = maxs[leaf];
                 if (lo.X > cl.X) lo.X = cl.X;
                 if (lo.Y > cl.Y) lo.Y = cl.Y;
                 if (lo.Z > cl.Z) lo.Z = cl.Z;
@@ -135,7 +151,8 @@ public sealed class CollisionBih
                 node.Type = Unordered;
                 node.FirstChild = ChildCount;
                 node.ChildCount = count;
-                for (int j = 0; j < count; j++) Children[ChildCount++] = List[first + j];
+                Array.Copy(list, first, Children, ChildCount, count);
+                ChildCount += count;
                 return nodeNum;
             }
             // pick longest axis
@@ -146,22 +163,45 @@ public sealed class CollisionBih
             // all children have the same bounds and we simply split the list in half because each node
             // can only have two children"
             int axis = 0, front = 0, back = 0, tries;
+            int[] scratch = Scratch;
             for (tries = 0; tries < 3; tries++)
             {
                 // pick an axis
                 axis = (longest + tries) % 3;
                 // sort children into front and back lists
-                float splitDist = (Axis(lo, axis) + Axis(hi, axis)) * 0.5f;
                 front = back = 0;
-                for (int i = 0; i < count; i++)
+                if (axis == 0)
                 {
-                    int leaf = List[first + i];
-                    float d = (Axis(Mins[leaf], axis) + Axis(Maxs[leaf], axis)) * 0.5f;
-                    if (d < splitDist) Scratch[back++] = leaf;
-                    else List[first + front++] = leaf;
+                    float splitDist = (lo.X + hi.X) * 0.5f;
+                    for (int i = first; i < end; i++)
+                    {
+                        int leaf = list[i];
+                        if ((mins[leaf].X + maxs[leaf].X) * 0.5f < splitDist) scratch[back++] = leaf;
+                        else list[first + front++] = leaf;
+                    }
+                }
+                else if (axis == 1)
+                {
+                    float splitDist = (lo.Y + hi.Y) * 0.5f;
+                    for (int i = first; i < end; i++)
+                    {
+                        int leaf = list[i];
+                        if ((mins[leaf].Y + maxs[leaf].Y) * 0.5f < splitDist) scratch[back++] = leaf;
+                        else list[first + front++] = leaf;
+                    }
+                }
+                else
+                {
+                    float splitDist = (lo.Z + hi.Z) * 0.5f;
+                    for (int i = first; i < end; i++)
+                    {
+                        int leaf = list[i];
+                        if ((mins[leaf].Z + maxs[leaf].Z) * 0.5f < splitDist) scratch[back++] = leaf;
+                        else list[first + front++] = leaf;
+                    }
                 }
                 // now copy the back ones into the space made in the leaflist for them
-                if (back != 0) Array.Copy(Scratch, 0, List, first + front, back);
+                if (back != 0) Array.Copy(scratch, 0, list, first + front, back);
                 // if both sides have some children, it's good enough for us.
                 if (front != 0 && back != 0) break;
             }
@@ -172,9 +212,65 @@ public sealed class CollisionBih
                 back = count >> 1;
                 front = count - back;
             }
-            // we now have front and back children divided in leaflist...
-            int frontNode = BuildNode(first, front, depth + 1, out Vector3 frontMins, out _);
-            int backNode = BuildNode(first + front, back, depth + 1, out _, out Vector3 backMaxs);
+
+            int frontNode, backNode;
+            Vector3 frontMins, backMaxs;
+            if (count >= ParallelMinLeaves && depth < ParallelMaxDepth && front >= 512 && back >= 512)
+            {
+                // Build back half on a worker task into a local builder while this thread builds front
+                // directly into this builder, then merge back's nodes/children with offset relocation.
+                // Produces the exact same pre-order node layout and leaf order as the serial recursion.
+                int backFirst = first + front;
+                int backCount = back;
+                int childDepth = depth + 1;
+                Builder backBuilder = new()
+                {
+                    Nodes = new Node[backCount + 1],
+                    Children = new int[backCount],
+                    List = list,
+                    Scratch = new int[backCount],
+                    Mins = mins,
+                    Maxs = maxs,
+                };
+                Vector3 bMaxs = default;
+                var backTask = System.Threading.Tasks.Task.Run(() =>
+                {
+                    backBuilder.BuildNode(backFirst, backCount, childDepth, out _, out bMaxs);
+                });
+
+                frontNode = BuildNode(first, front, childDepth, out frontMins, out _);
+                backTask.GetAwaiter().GetResult();
+                backMaxs = bMaxs;
+
+                int nodeOffset = NodeCount;
+                int childOffset = ChildCount;
+                backNode = nodeOffset;
+                Node[] bNodes = backBuilder.Nodes;
+                int bNodeCount = backBuilder.NodeCount;
+                for (int i = 0; i < bNodeCount; i++)
+                {
+                    Node bn = bNodes[i];
+                    if (bn.Type != Unordered)
+                    {
+                        bn.Front += nodeOffset;
+                        bn.Back += nodeOffset;
+                    }
+                    else
+                    {
+                        bn.FirstChild += childOffset;
+                    }
+                    Nodes[nodeOffset + i] = bn;
+                }
+                NodeCount += bNodeCount;
+                Array.Copy(backBuilder.Children, 0, Children, childOffset, backBuilder.ChildCount);
+                ChildCount += backBuilder.ChildCount;
+            }
+            else
+            {
+                // we now have front and back children divided in leaflist...
+                frontNode = BuildNode(first, front, depth + 1, out frontMins, out _);
+                backNode = BuildNode(first + front, back, depth + 1, out _, out backMaxs);
+            }
             // (the array may not be touched through "node" across the recursion in C either: the
             // nodes are preallocated, as here)
             node = ref Nodes[nodeNum];

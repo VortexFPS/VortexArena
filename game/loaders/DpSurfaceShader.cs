@@ -44,6 +44,17 @@ public static class DpSurfaceShader
     /// mesh's second texture coordinates (MODE_LIGHTMAP: texel * lightmap * 2), blended and animated as the
     /// shader says. A shader DarkPlaces draws full-bright never gets here (MapLoader gives its faces no page).
     /// </summary>
+    /// <summary>True when <see cref="CompileLightmapped"/> would handle <paramref name="def"/> with a custom
+    /// DarkPlaces shader instead of <see cref="LightmapShader"/> (pure metadata check, safe off-thread).</summary>
+    internal static bool UsesLightmappedDpShader(ShaderDef def)
+    {
+        DpMaterialPlan plan = DpMaterialRules.Plan(def);
+        if (plan.Sky || plan.NoDraw || plan.MaterialStage < 0 || plan.FullBright) return false;
+        ShaderStage stage = def.Stages[plan.MaterialStage];
+        if (stage.IsLightmap) return false;
+        return plan.Blended || plan.BackgroundStage >= 0 || Animated(def, stage, staticScaleIsPlain: true);
+    }
+
     public static Material? CompileLightmapped(ShaderDef def, AssetSystem ctx, Texture2D lightmap)
     {
         DpMaterialPlan plan = DpMaterialRules.Plan(def);
@@ -75,8 +86,16 @@ public static class DpSurfaceShader
             if (skin is not null)
             {
                 skin.ResourceName = def.Name + "/skin";
-                if (def.Dp.GlossExponentMod is { } exponent) skin.SetShaderParameter("dp_gloss_exponent_mod", exponent);
-                if (def.Dp.GlossIntensityMod is { } intensity) skin.SetShaderParameter("dp_gloss_intensity_mod", intensity);
+                if (def.Dp.GlossExponentMod is { } exponent)
+                {
+                    skin.SetShaderParameter("dp_gloss_exponent_mod", exponent);
+                    AssetSystem.AppendShaderParam(skin, "dp_gloss_exponent_mod", exponent);
+                }
+                if (def.Dp.GlossIntensityMod is { } intensity)
+                {
+                    skin.SetShaderParameter("dp_gloss_intensity_mod", intensity);
+                    AssetSystem.AppendShaderParam(skin, "dp_gloss_intensity_mod", intensity);
+                }
                 if (plan.TwoSided) skin.ResourceName += " twosided";
                 return skin;
             }
@@ -94,33 +113,45 @@ public static class DpSurfaceShader
         (Texture2D? reflectMask, Cubemap? reflectCube) = forModel || stage.IsWhiteImage ? (null, null) : ctx.ResolveReflect(def, imageName);
         bool reflect = reflectMask is not null && reflectCube is not null;
 
-        string code = DpSurfaceShaderGen.Generate(def, plan, stage, background, forModel, glow is not null, frames, lightmap is not null, reflect);
+        (string code, List<ShaderUniformParam> uniforms) = DpSurfaceShaderGen.GenerateParameterized(
+            def, plan, stage, background, forModel, glow is not null, frames, lightmap is not null, reflect);
         ShaderMaterial material = new() { Shader = ShaderCompiler.SharedShader(code), ResourceName = def.Name + "/dp" };
+        var paramLog = new List<(StringName Name, Variant Value)>(8 + uniforms.Count);
+        void SetParam(StringName name, Variant val)
+        {
+            material.SetShaderParameter(name, val);
+            paramLog.Add((name, val));
+        }
+        ShaderCompiler.ApplyUniformParams(uniforms, SetParam);
         if (!forModel && def.Dp.Water is { } water && plan.Blended)
         {
             // r_water: the reflective and refractive variant of the same material; WaterRenderer switches a
             // surface to it while the pass is on and supplies the reflection. Off, this is the plain material
             // DarkPlaces draws with r_water 0.
-            string waterCode = DpSurfaceShaderGen.Generate(def, plan, stage, background, forModel, glow is not null, frames, lightmap is not null, reflect, water);
+            (string waterCode, List<ShaderUniformParam> waterUniforms) = DpSurfaceShaderGen.GenerateParameterized(
+                def, plan, stage, background, forModel, glow is not null, frames, lightmap is not null, reflect, water);
+            for (int i = uniforms.Count; i < waterUniforms.Count; i++)
+                ShaderCompiler.ApplyUniformParam(waterUniforms[i], SetParam);
             Texture2D? waterNormal = ctx.LoadTexture(AssetPaths.StripImageExtension(imageName) + "_norm");
             if (waterNormal is not null)
             {
-                material.SetShaderParameter("water_normal_tex", waterNormal);
-                if (AssetSystem.IsRgTexture(waterNormal)) material.SetShaderParameter("water_norm_rg", true);
+                SetParam("water_normal_tex", waterNormal);
+                if (AssetSystem.IsRgTexture(waterNormal)) SetParam("water_norm_rg", true);
             }
             VortexArena.Game.Client.WaterRenderer.Register(material, material.Shader, ShaderCompiler.SharedShader(waterCode), water);
         }
-        material.SetShaderParameter("albedo_tex", albedo);
-        if (lightmap is not null && !plan.FullBright) material.SetShaderParameter("lightmap_tex", lightmap);
-        if (background is not null) material.SetShaderParameter("background_tex", backgroundTexture!);
-        if (glow is not null) material.SetShaderParameter("glow_tex", glow);
+        SetParam("albedo_tex", albedo);
+        if (lightmap is not null && !plan.FullBright) SetParam("lightmap_tex", lightmap);
+        if (background is not null) SetParam("background_tex", backgroundTexture!);
+        if (glow is not null) SetParam("glow_tex", glow);
         if (reflect)
         {
-            material.SetShaderParameter("reflect_mask", reflectMask!);
-            material.SetShaderParameter("reflect_cube", reflectCube!);
+            SetParam("reflect_mask", reflectMask!);
+            SetParam("reflect_cube", reflectCube!);
         }
         for (int i = 1; i < frames; i++)
-            material.SetShaderParameter("anim_tex_" + i, ctx.LoadTexture(AssetPaths.StripImageExtension(stage.AnimMap!.Frames[i])) ?? albedo);
+            SetParam("anim_tex_" + i, ctx.LoadTexture(AssetPaths.StripImageExtension(stage.AnimMap!.Frames[i])) ?? albedo);
+        AssetSystem.RecordShaderParams(material, paramLog.ToArray());
         return material;
     }
 

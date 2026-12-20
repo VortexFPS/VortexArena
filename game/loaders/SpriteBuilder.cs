@@ -213,8 +213,10 @@ public static class SpriteBuilder
         // spr32 / sprhl: decoded RGBA8 ready to upload. Quake spr: its indices through the Quake palette.
         if (frame.Width > 0 && frame.Height > 0 && frame.ToRgba(palette) is { } rgba)
         {
-            var img = Image.CreateFromData(frame.Width, frame.Height, false, Image.Format.Rgba8, rgba);
-            return ImageTexture.CreateFromImage(img);
+            using var img = Image.CreateFromData(frame.Width, frame.Height, false, Image.Format.Rgba8, rgba);
+            var tex = ImageTexture.CreateFromImage(img);
+            VortexArena.Game.Client.DisplayFramebuffer.PreEncode(tex, img);
+            return tex;
         }
 
         // A zero-size frame.

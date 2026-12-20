@@ -567,6 +567,17 @@ void light() {
     /// surfaces (Q3 <c>blendFunc blend</c>, e.g. glass): the diffuse alpha channel drives the see-through and
     /// the surface renders in the transparent pass. Default <c>false</c> (opaque world surface).
     /// </summary>
+    // Pure-C# bitflags per LightmapShader material (bit 0 = hasGlow, bit 1 = hasNormal) so MapLoader can
+    // tally materials without synchronous RenderingServer GetShaderParameter round-trips.
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<ShaderMaterial, BoxedByte> _matFlags = new();
+    private sealed class BoxedByte { public byte Value; }
+
+    internal static bool HasGlowFlag(ShaderMaterial mat)
+        => _matFlags.TryGetValue(mat, out BoxedByte? b) && (b.Value & 1) != 0;
+
+    internal static bool HasNormalFlag(ShaderMaterial mat)
+        => _matFlags.TryGetValue(mat, out BoxedByte? b) && (b.Value & 2) != 0;
+
     public static ShaderMaterial MakeMaterial(
         Texture2D? albedo, Texture2D? lightmap, float lightmapScale = 2.0f,
         Texture2D? deluxemap = null, Vector2? albedoUvScale = null, float alphaCutoff = 0.0f,
@@ -619,6 +630,9 @@ void light() {
         mat.SetShaderParameter(LightmapScaleUniform, lightmapScale);
         mat.SetShaderParameter(AlphaCutoffUniform, alphaCutoff);
         mat.SetShaderParameter(AlbedoUvScaleUniform, albedoUvScale ?? Vector2.One);
+        byte flags = (byte)((glow != null ? 1 : 0) | (normal != null ? 2 : 0));
+        if (flags != 0)
+            _matFlags.AddOrUpdate(mat, new BoxedByte { Value = flags });
         return mat;
     }
 

@@ -185,6 +185,15 @@ public sealed class ConfigInterpreter
     /// <summary>Pre-seed an alias (DP engine aliases). Body is stored raw and expanded on invocation.</summary>
     public void DefineAlias(string name, string body) => _aliases[name] = body;
 
+    /// <summary>Copy execution counters from a pre-parsed <see cref="ConfigLoader.ServerConfigSnapshot"/>.</summary>
+    internal void ApplySnapshotCounters(int cvarsAssigned, int aliasesDefined, int filesExecuted, int filesMissing)
+    {
+        CvarsAssigned = cvarsAssigned;
+        AliasesDefined = aliasesDefined;
+        FilesExecuted = filesExecuted;
+        FilesMissing = filesMissing;
+    }
+
     // =============================================================================================
     // public execution entry points
     // =============================================================================================

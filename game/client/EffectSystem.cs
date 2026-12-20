@@ -531,7 +531,7 @@ public partial class EffectSystem : Node3D
     private static readonly string[] WarmupEffectNames =
     {
         "rocket_explode", "grenade_explode", "hagar_explode", "electro_combo", "crylink_impact",
-        "rocketlauncher_muzzleflash", "machinegun_muzzleflash", "TR_ROCKET", "TR_NEXUIZPLASMA",
+        "rocketlauncher_muzzleflash", "uzi_muzzleflash", "TR_ROCKET", "TR_NEXUIZPLASMA",
         "bullet_impact", "spark_explode", "blood", "TE_EXPLOSION", "electro_impact",
     };
 
@@ -880,6 +880,11 @@ public partial class EffectSystem : Node3D
             // point with no surface) — that's a legitimate no-op, mirror it rather than re-running heuristics.
             return null;
         }
+
+        // Registered names without an effectinfo block (stock rifle and seeker) are silent in
+        // DarkPlaces. Don't synthesize a yellow burst when the loaded pack defines none.
+        if (Info.Loaded && kind == EffectClass.MuzzleFlash && effect is not null)
+            return null;
 
         Tint tint = color is { } c ? new Tint(c, true) : DefaultTint(kind, effectName);
 
@@ -1491,6 +1496,13 @@ public partial class EffectSystem : Node3D
     {
         if (!Info.Loaded)
             return null;
+        // The original pack predates the HMG's dedicated orange sparks and uses the Uzi blocks.
+        if (effectName == WeaponFlash.HeavyMachinegunEffect)
+            return Info.Get(effectName) ?? Info.Get("uzi_muzzleflash");
+        // Resolve a symbolic muzzle name first. Otherwise the case-insensitive catalog
+        // picks arc_muzzleflash for ARC_MUZZLEFLASH, which maps to electro_muzzleflash.
+        if (effect is not null && effectName == effect.Name && effectName.EndsWith("_MUZZLEFLASH", StringComparison.Ordinal))
+            return Info.Get(effect.NetName);
         // CRYLINK_IMPACT maps to crylink_impactbig. A raw case-insensitive lookup
         // would silently select crylink_impact, the secondary effect.
         if (effect is not null && effect.NetName != effectName && Info.Get(effect.NetName) is { } mapped)

@@ -84,8 +84,9 @@ public static class MovingBrushes
         // directly, so the ambient now starts at spawn exactly as Base does.
         RotatingReset(this_);
 
-        // QC parks a far-future think purely so PushMove keeps simulating it; the engine sim integrates the
-        // constant avelocity. We leave Think null and rely on the MOVETYPE_PUSH integrator.
+        // PhysicsPusher advances only up to NextThink. Zero freezes even a nonzero angular velocity.
+        // As in rotating.qc, leave the callback unset and park the deadline far in the future.
+        this_.NextThink = this_.LTime + 999999999f;
     }
 
     /// <summary>QC <c>func_rotating</c> <c>.use</c>: a trigger toggles the spin on/off (via setactive TOGGLE).</summary>

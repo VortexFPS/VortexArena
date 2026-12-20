@@ -2627,6 +2627,10 @@ public sealed partial class NetGame : Node3D
         // stamped on this clock, so the client derives the action play phase as LatestServerTime − start.
         _render.ServerTimeProvider = () => _client?.LatestServerTime ?? 0f;
 
+        // AttachWorldRender registers rotating BSP meshes on both local and remote loads.
+        if (_client is not null && !_dedicatedSlim)
+            _entityView = new ClientEntityView(_client, _render);
+
         // Render the world geometry + PVS entity-cull + client particle/decal collision from the loaded BSP.
         // On a listen server _bsp is already set (StartListenServer); a pure --connect client has no BSP here and
         // attaches this later — once the server's map name arrives — via LoadClientMapFromServer. No-op until then.
@@ -2638,10 +2642,10 @@ public sealed partial class NetGame : Node3D
         // broadcast effect/sound costs the dedicated host nothing beyond the packet decode.
         if (_client is not null && !_dedicatedSlim)
         {
-            _entityView = new ClientEntityView(_client, _render);
             // Third-person carried weapons: build each remote player's held weapon from the asset pipeline
             // (RC6) instead of the gray placeholder box — same v_ model the first-person viewmodel uses.
             _entityView.WeaponModelFactory = BuildWeaponWorldModel;
+            _entityView.FlashModelFactory = BuildFlashModel;
             _entityView.LocalBgmModel = _bgmModels is { } bgmModels ? bgmModels.RendersAlias : null;
             AddChild(_entityView);
             // Publish this frame's proxies before ClientWorld poses and splits their meshes.
@@ -2727,6 +2731,7 @@ public sealed partial class NetGame : Node3D
         // no geometry). Reuses the SAME BSP + gametype submodel filter the collision was built from — render and
         // collision MUST agree (GameDemo.cs:134/181). The map name resolves external lm_NNNN lightmaps.
         IReadOnlySet<int>? scriptedSubmodels = SetupMapBgm(_bsp);
+        var (staticExclusions, rotating) = MapEntityFilter.SplitRotatingSubmodels(_bsp, _droppedSubmodels);
         using (LoadTimeline.Phase("map.build"))
         {
             MapLoader.PreparedWorldGeometry? preparedGeom = null;
@@ -2740,12 +2745,24 @@ public sealed partial class NetGame : Node3D
             {
                 _loadPrewarmer?.WaitLightmaps();
             }
-            _mapRoot = MapLoader.BuildMap(_bsp, _assets.Assets, _map, _droppedSubmodels, scriptedSubmodels,
+            _mapRoot = MapLoader.BuildMap(_bsp, _assets.Assets, _map, staticExclusions, scriptedSubmodels,
                 includeEmbeddedMonitors: !_isListenServer,
                 prebuiltPvs: _sharedBspPvs,
                 preloadedLightmaps: _loadPrewarmer?.PreloadedLightmaps,
                 beforeMaterialResolve: _loadPrewarmer is not null ? () => _loadPrewarmer.WaitMapTextures() : null,
                 preparedGeometry: preparedGeom);
+        }
+        _entityView?.RotatingMeshes.Clear();
+        foreach (int index in rotating)
+        {
+            if (_entityView is null || scriptedSubmodels?.Contains(index) == true)
+                continue;
+            if (MapLoader.BuildInlineMapModel(_bsp, _assets.Assets, _map, index) is not { } mesh)
+                continue;
+            mesh.Name = $"Rotating_{index}";
+            mesh.Visible = false; // No draw at the world origin while awaiting the first snapshot.
+            _mapRoot.AddChild(mesh);
+            _entityView.RotatingMeshes.Add($"*{index}", mesh);
         }
         AddChild(_mapRoot);
         if (_bgmModels is not null)
@@ -3053,24 +3070,7 @@ public sealed partial class NetGame : Node3D
         // EquipNetworkedWeapon(); the ViewStateProvider feeds the follow/lean/bob sway from the predicted view.
         _viewModel = new ViewModel { Name = "ViewModel", Effects = _render.Effects };
         _viewModel.ViewStateProvider = BuildViewState;
-        // QC W_MuzzleFlash attaches the weapon's m_muzzlemodel (flash.md3 for the Devastator/MineLayer,
-        // uziflash.md3 for the Machinegun/Shotgun; MDL_Null = no model flash for every other weapon) to the
-        // exterior weapon entity at the shot tag. The port equivalent: a path-keyed loader the ViewModel calls on
-        // each Fire() to spawn a fresh flash mesh node at the muzzle socket, gated by the per-weapon MuzzleModelPath
-        // set at equip (MuzzleModelFor). LoadModel returns null when the file is missing, degrading to no flash.
-        if (_assets is not null)
-        {
-            // Flash-model factory: for multi-frame MD3 flash files (flash.md3=30 frames, uziflash.md3=14 frames)
-            // return a ModelAnimator so SpawnMuzzleFlashModel can drive frame+=2 each 0.05 s tick
-            // (QC W_MuzzleFlash_Model_Think). Static/missing models fall back to plain LoadModel.
-            _viewModel.FlashModelFactory = path =>
-            {
-                VortexArena.Formats.Md3.Md3Data? md3 = _assets.LoadMd3(path);
-                if (md3 is not null && md3.FrameCount > 1)
-                    return ModelAnimator.Create(md3, assets: _assets.Assets);
-                return _assets.LoadModel(path);
-            };
-        }
+        _viewModel.FlashModelFactory = BuildFlashModel;
         _camera.AddChild(_viewModel);
         _render.ViewModel = _viewModel;
 
@@ -3256,8 +3256,6 @@ public sealed partial class NetGame : Node3D
         {
             Name = "Radar",
             Net = _client,
-            Size = new Vector2(256, 256),
-            Position = new Vector2(24, 24),
         };
         using (LoadTimeline.Phase("hud.radar"))
             ConfigureRadarMap(_radar, _bsp);
@@ -3274,18 +3272,7 @@ public sealed partial class NetGame : Node3D
         AddChild(waypointLayer);
         _waypointLayer = new VortexArena.Game.Client.WaypointSpriteLayer { Name = "WaypointSprites", Camera = _camera };
         _waypointLayer.SetAnchorsPreset(Control.LayoutPreset.FullRect);
-        if (_bsp is { Models.Length: > 0 })
-        {
-            // QC WaypointSprite_Load: waypointsprite_fadedistance = vlen(mi_scale) where mi_scale = mi_max - mi_min
-            // (the BSP worldspawn model extent). Drives the distance-fade ramp distancefadedistance.
-            System.Numerics.Vector3 mn = _bsp.Models[0].Mins, mx = _bsp.Models[0].Maxs;
-            _waypointLayer.MapSize = new System.Numerics.Vector3(mx.X - mn.X, mx.Y - mn.Y, mx.Z - mn.Z).Length();
-        }
-        else if (_vmapDoc is not null
-            && VortexArena.Formats.Vmap.VmapMapSource.TryComputeBounds(_vmapDoc, out NVec3 vmn, out NVec3 vmx))
-        {
-            _waypointLayer.MapSize = (vmx - vmn).Length();
-        }
+        _waypointLayer.MapSize = _radar.MapDiagonal;
         if (_client is not null)
             _waypointLayer.Source = () => _client.Waypoints;
         waypointLayer.AddChild(_waypointLayer);
@@ -3626,6 +3613,7 @@ public sealed partial class NetGame : Node3D
         // ok_*) render the h_ HAND RIG itself; invisible-hand IQM rigs render the v_ model attached to the rig's
         // "weapon" bone. ViewModelEquip.Build is the single source of truth for first-person weapon construction.
         VortexArena.Common.Gameplay.Weapon w = VortexArena.Common.Gameplay.Weapons.ById(id);
+        WeaponFlash flash = WeaponFlash.For(w, FireMode.Primary);
         // wr_viewmodel override replaces the model file (vmOverride = "v_<instrument>.md3"); else the static WorldModel.
         string vModel = string.IsNullOrEmpty(vmOverride) ? WeaponVModelPath(w) : "models/weapons/" + vmOverride;
 
@@ -3643,7 +3631,7 @@ public sealed partial class NetGame : Node3D
             {
                 _pendingEquipModel = vModel;
                 ReleaseInstalledEquip();        // the outgoing cached model must not die with the placeholder install
-                _viewModel.SetWeaponPlaceholder(MuzzleEffectFor(w), "tag_shot", MuzzleModelFor(w));
+                _viewModel.SetWeaponPlaceholder(flash.Effect, "shot", flash.Model);
                 _viewModel.Visible = true;
             }
             _equippedWeaponId = int.MinValue;   // not `id`: keep re-entering until the warm lands
@@ -3667,7 +3655,7 @@ public sealed partial class NetGame : Node3D
             if (eq.Model is not null)
                 _viewEquipCache[vModel] = equip;
         }
-        _viewModel.SetWeaponModel(equip.Node, MuzzleEffectFor(w), "tag_shot", equip.Attach, MuzzleModelFor(w));
+        _viewModel.SetWeaponModel(equip.Node, flash.Effect, "shot", equip.Attach, flash.Model);
         _installedEquipModel = equip.Node is not null ? vModel : null;
         // QC wepent.movedir (CL_WeaponEntity_SetModel): the weapon's registered model-local tag_shot offset —
         // the SAME value the server's SetupShot fires from — so the first-person flash spawns at the real
@@ -4011,9 +3999,7 @@ public sealed partial class NetGame : Node3D
             return;
         }
         // F1-B: with a GPU grid bound the gun samples it PER PIXEL through lobe 1, so lobe 2 must contribute
-        // nothing here or the map's light would be counted twice. The muzzle-flash pop ViewModel folds into
-        // lobe 2's ambient still lands on top, which is what we want - it is a transient the grid cannot know
-        // about. Without a GPU grid, fall through to the per-entity CPU sample below (the pre-F1-B path).
+        // nothing here or the map light would be counted twice. Dynamic lights are handled separately.
         if (Client.ModelLighting.HasGrid)
         {
             _viewModel.SetGridLight(true, Vector3.Zero, Vector3.Zero, Vector3.Up);
@@ -4269,7 +4255,7 @@ public sealed partial class NetGame : Node3D
         }
 
         if (!_dedicatedSlim)
-            foreach (string muzzle in new[] { "models/flash.md3", "models/uziflash.md3" })
+            foreach (string muzzle in new[] { WeaponFlash.RocketModel, WeaponFlash.BulletModel })
                 if (_assets.LoadModel(muzzle) is { } mRoot)
                     weaponWarmRoots.Add(mRoot);
 
@@ -4545,46 +4531,6 @@ public sealed partial class NetGame : Node3D
         return set;
     }
 
-    /// <summary>The muzzle-flash effect name for a weapon — the QC <c>m_muzzleeffect</c> attrib of each
-    /// weapon's .qh (e.g. electro.qh:29 EFFECT_ELECTRO_MUZZLEFLASH, devastator.qh:28 EFFECT_ROCKET_MUZZLEFLASH,
-    /// minelayer.qh:30 EFFECT_ROCKET_MUZZLEFLASH, vaporizer.qh:26 EFFECT_VORTEX_MUZZLEFLASH). Defaults to the
-    /// blaster flash (an unregistered name simply yields no flash, never an error).</summary>
-    private static string MuzzleEffectFor(VortexArena.Common.Gameplay.Weapon w) => w.NetName switch
-    {
-        "vortex" or "vaporizer" => "VORTEX_MUZZLEFLASH",
-        "devastator" or "minelayer" => "ROCKET_MUZZLEFLASH",
-        "mortar" => "GRENADE_MUZZLEFLASH",
-        "machinegun" => "MACHINEGUN_MUZZLEFLASH",
-        "electro" => "ELECTRO_MUZZLEFLASH",
-        "crylink" => "CRYLINK_MUZZLEFLASH",
-        "shotgun" => "SHOTGUN_MUZZLEFLASH",
-        "hagar" => "HAGAR_MUZZLEFLASH",
-        "arc" => "ARC_MUZZLEFLASH",
-        "rifle" => "RIFLE_MUZZLEFLASH",
-        "seeker" => "SEEKER_MUZZLEFLASH",
-        "hook" => "HOOK_MUZZLEFLASH",
-        "hlac" => "GREEN_HLAC_MUZZLEFLASH",
-        "fireball" => "FIREBALL_MUZZLEFLASH",
-        _ => "BLASTER_MUZZLEFLASH",
-    };
-
-    /// <summary>
-    /// The muzzle-flash MODEL vpath for a weapon — the QC <c>m_muzzlemodel</c> attrib (each weapon's
-    /// <c>*.qh</c> ATTRIB). Only the weapons that set a non-null <c>m_muzzlemodel</c> attach a model flash:
-    /// Devastator + MineLayer + Overkill RPC (<c>flash.md3</c>) and Machinegun + Shotgun + Overkill HMG/MachineGun
-    /// (<c>uziflash.md3</c>). NOTE: Vortex/Vaporizer DEFINE a <c>VORTEX_MUZZLEFLASH</c>/<c>VAPORIZER_MUZZLEFLASH</c>
-    /// model (nexflash.md3) but their <c>m_muzzlemodel</c> attrib is <c>MDL_Null</c> — they attach NO model flash,
-    /// so they (and the Arc, also <c>MDL_Null</c>) are correctly absent here. Every other weapon is <c>MDL_Null</c>
-    /// and attaches NO model flash (only the particle effect), so this returns <c>""</c> for them (the ViewModel
-    /// skips the model spawn).
-    /// </summary>
-    private static string MuzzleModelFor(VortexArena.Common.Gameplay.Weapon w) => w.NetName switch
-    {
-        "devastator" or "minelayer" or "okrpc" => "models/flash.md3",
-        "machinegun" or "shotgun" or "okhmg" or "okmachinegun" => "models/uziflash.md3",
-        _ => "",
-    };
-
     /// <summary>
     /// Build the third-person world model for a carried weapon id (RC6 — wired into
     /// <see cref="ClientEntityView.WeaponModelFactory"/>). Uses the same <c>v_*</c> model + asset pipeline as
@@ -4597,7 +4543,22 @@ public sealed partial class NetGame : Node3D
             return null;
         VortexArena.Common.Gameplay.Weapon w = VortexArena.Common.Gameplay.Weapons.ById(weaponId);
         string vModel = WeaponVModelPath(w);
-        return string.IsNullOrEmpty(vModel) ? null : _assets.LoadModel(vModel);
+        Node3D? model = string.IsNullOrEmpty(vModel) ? null : _assets.LoadModel(vModel);
+        if (model is not null && WeaponFlash.For(w, FireMode.Primary).Model.Length != 0)
+        {
+            string rig = vModel.Replace("/v_", "/h_").Replace(".md3", ".iqm");
+            if (_assets.LoadExteriorMuzzle(vModel, rig) is { } origin)
+                model.AddChild(new Marker3D { Name = "ExteriorMuzzle", Position = Coords.ToGodot(origin) });
+        }
+        return model;
+    }
+
+    private Node3D? BuildFlashModel(string path)
+    {
+        if (_assets is null) return null;
+        return _assets.LoadMd3(path) is { FrameCount: > 1 } md3
+            ? ModelAnimator.Create(md3, assets: _assets.Assets)
+            : _assets.LoadModel(path);
     }
 
     /// <summary>
@@ -4744,7 +4705,19 @@ public sealed partial class NetGame : Node3D
         _fullHud?.TickFrame(delta);
         _damageText?.TickFrame(delta);
         _hud?.TickFrame(delta);
-        _waypointLayer?.TickFrame(delta);
+        // The live radar is a sibling of the scoreboard, outside HudManager's panel list.
+        if (_radar is { Visible: true })
+        {
+            _radar.LoadConfig(_radar.GetViewportRect().Size, _fullHud?.HudFadeAlpha ?? 1f,
+                _radar.Maximized ? 1f : 1f - (_scoreboard?.FadeAlpha ?? 0f));
+            _radar.DriveFrame(delta);
+        }
+        if (_waypointLayer is not null && _client is not null)
+        {
+            _waypointLayer.Spectator = _client.SpectateeStatus != 0;
+            _waypointLayer.ServerTime = _client.LatestServerTime;
+            _waypointLayer.TickFrame(delta);
+        }
         _portalRenderer?.TickFrame(delta);
         _portalDiscRenderer?.TickFrame(delta);
         _shownamesLayer?.TickFrame(delta);
@@ -5972,6 +5945,7 @@ public sealed partial class NetGame : Node3D
         if (_radar is not null)
         {
             _radar.LocalYawDegrees = _viewAngles.Y;
+            _radar.ViewerTeam = LocalShownamesTeam();
             _radar.ZoomFraction = _view.ZoomFraction;
             _radar.CenterOrigin = _view.RenderedEyeQuake;
             if (_radar.MouseMode && (_client?.MatchIntermission == true || _scoreboard is { UiMode: not 0 }))
@@ -8275,18 +8249,6 @@ public sealed partial class NetGame : Node3D
                 ? _scoreboard.DrawnRect
                 : _scoreboard.PanelRect;
             _fullHud.Vehicle.ScoreboardActive = show;
-        }
-        // The radar is a STANDALONE panel (NetGame-managed pos/size, never LoadConfig'd), so the manager cross-fade
-        // above never reaches it — its LiveFgAlpha is pinned. Fade it directly by the scoreboard level via Modulate
-        // so the top-left minimap doesn't bleed through the scoreboard (QC: teamradar is MAINGAME-only). EXCEPT while
-        // it's Maximized: the clickable spawn-select radar is itself shown while dead — exactly when the death
-        // scoreboard is also up — and must stay fully visible to pick a spawn (force full alpha so a fade that began
-        // before it was maximized is undone).
-        if (_radar is not null)
-        {
-            float radarA = _radar.Maximized ? 1f : 1f - _scoreboard.FadeAlpha;
-            if (_radar.Modulate.A != radarA)
-                _radar.Modulate = new Color(1f, 1f, 1f, radarA);
         }
         // QC GET_NEXTMAP: feed the "Next map:" line from the server-broadcast _nextmap (ClientNet.NextMap).
         if (show && _scoreboard.NextMap != _client.NextMap)
@@ -14589,7 +14551,8 @@ public sealed partial class NetGame : Node3D
                 && FirePredictReady(wid2))
             {
                 _hud?.PulseFire();
-                _viewModel?.Fire(); // local muzzle flash for the secondary shot (remote copy stays networked)
+                WeaponFlash flash = WeaponFlash.For(Weapons.ById(wid2), FireMode.Secondary);
+                _viewModel?.Fire(flash.Effect, flash.Model);
                 if (mg is not null && mg.Cvars.Mode == 1 && mg.Cvars.Burst > 0f)
                 {
                     // The remaining burst rounds follow every burst_refire; the next burst can start only after
@@ -14672,7 +14635,7 @@ public sealed partial class NetGame : Node3D
     /// Whether the active weapon's SECONDARY fire emits a projectile/hitscan shot (so it should pop a local
     /// muzzle flash, Base <c>W_MuzzleFlash</c> per shot) rather than a non-shot action (zoom / melee / mode
     /// toggle) that has no flash. Conservative: excludes the stock weapons whose secondary is a zoom (Vortex /
-    /// Vaporizer / Rifle) or a melee (Shotgun), and the Blaster/Hook whose secondary isn't a barrel shot; every
+    /// Vaporizer / Rifle) or a melee (Shotgun), and the Blaster whose secondary isn't a barrel shot; every
     /// other weapon's secondary is a real shot. Listen-server resolves nothing special — pure name gate.
     /// </summary>
     private bool SecondaryFiresShot()
@@ -14685,7 +14648,7 @@ public sealed partial class NetGame : Node3D
         {
             "vortex" or "vaporizer" or "rifle" => false, // secondary = zoom
             "shotgun" => false,                           // secondary = melee (no muzzle)
-            "blaster" or "hook" => false,                 // secondary isn't a barrel shot
+            "blaster" => false,                          // secondary isn't a barrel shot
             // Remote DETONATE, not a shot: Base wr_think fire&2 just flags the live rockets/mines (no
             // W_MuzzleFlash, no weapon_prepareattack — ATTACK_FINISHED is NOT bumped). Treating it as a shot
             // popped a phantom flash AND advanced the shared client ready clock, which then swallowed the
@@ -15418,6 +15381,8 @@ public sealed partial class NetGame : Node3D
             Basis basis = _camera.GlobalBasis;
             origin += Coords.ToQuake(-basis.Z * offset.X - basis.X * offset.Y + basis.Y * offset.Z);
         }
+        if (e.Flash.ShooterId > 0)
+            _entityView?.Flash(e.Flash);
         _render.OnEffect(name, origin, e.Velocity, Math.Max(1, e.Count), tint);
     }
 
@@ -16225,6 +16190,8 @@ public sealed partial class NetGame : Node3D
     private void ConfigureRadarMap(RadarPanel radar, VortexArena.Formats.Bsp.BspData? bsp)
     {
         radar.MapName = _map;
+        radar.MapMinXY = radar.MapMaxXY = Vector2.Zero;
+        radar.MapDiagonal = 0f;
         NVec3 mins, maxs;
         if (bsp is { Models.Length: > 0 })
         {
@@ -16254,13 +16221,16 @@ public sealed partial class NetGame : Node3D
         else if (TextureCache.Get($"gfx/{_map}_radar") is not null)
         {
             // The pin sweeps the entire world cross-section along each axis from both sides.
-            // Radar uses XY only. Both sweeps use the original world bounds, including the full Z span.
+            // All three sweeps use the original cross-section. Waypoint fades also use Z.
             ITraceService trace = _serverWorld?.Services.Trace ?? Api.Trace;
             TightenRadarAxis(trace, NVec3.UnitX, ref mins.X, ref maxs.X,
                 new NVec3(0, mins.Y, mins.Z), new NVec3(0, maxs.Y, maxs.Z));
             TightenRadarAxis(trace, NVec3.UnitY, ref mins.Y, ref maxs.Y,
                 new NVec3(origMins.X, 0, mins.Z), new NVec3(origMaxs.X, 0, maxs.Z));
+            TightenRadarAxis(trace, NVec3.UnitZ, ref mins.Z, ref maxs.Z,
+                new NVec3(origMins.X, origMins.Y, 0), new NVec3(origMaxs.X, origMaxs.Y, 0));
         }
+        radar.MapDiagonal = (maxs - mins).Length();
         radar.MapMinXY = new Vector2(mins.X, mins.Y);
         radar.MapMaxXY = new Vector2(maxs.X, maxs.Y);
     }
@@ -16372,12 +16342,8 @@ public sealed partial class NetGame : Node3D
         // name wasn't known yet on a pure client):
         if (_radar is not null)
             ConfigureRadarMap(_radar, bsp);
-        // — waypoint-sprite distance-fade ramp (QC waypointsprite_fadedistance = vlen(mi_scale));
-        if (_waypointLayer is not null && bsp.Models.Length > 0)
-        {
-            NVec3 mn = bsp.Models[0].Mins, mx = bsp.Models[0].Maxs;
-            _waypointLayer.MapSize = new NVec3(mx.X - mn.X, mx.Y - mn.Y, mx.Z - mn.Z).Length();
-        }
+        if (_waypointLayer is not null && _radar is not null)
+            _waypointLayer.MapSize = _radar.MapDiagonal;
         // — map music: SetupMusic ran with no map name, so resolve the cdtrack now. The MusicPlayer re-reads
         //   CdTrack each frame, so a late set starts the track cleanly. (trigger_music/target_music volumes stay
         //   listen-host-only — they are server entities and aren't networked.) Resolve order mirrors SetupMusic:
@@ -16512,11 +16478,8 @@ public sealed partial class NetGame : Node3D
         // (4) HUD / ambience feeds.
         if (_radar is not null)
             ConfigureRadarMap(_radar, bsp: null);
-        if (_waypointLayer is not null
-            && VortexArena.Formats.Vmap.VmapMapSource.TryComputeBounds(doc, out NVec3 vmn, out NVec3 vmx))
-        {
-            _waypointLayer.MapSize = (vmx - vmn).Length();
-        }
+        if (_waypointLayer is not null && _radar is not null)
+            _waypointLayer.MapSize = _radar.MapDiagonal;
         if (_musicPlayer is not null && _vfs is not null)
         {
             string mapinfoPath = $"maps/{_map}.mapinfo";

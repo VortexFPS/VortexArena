@@ -124,6 +124,10 @@ internal static class ViewModelRenderFx
             return false;
 
         Material? current = mi.GetSurfaceOverrideMaterial(surface);
+        // A muzzle flash deliberately replaces the MD3 shader with an additive material.
+        // Clearing it as a stale opacity override makes the first (largest) frame opaque.
+        if (current is BaseMaterial3D { BlendMode: BaseMaterial3D.BlendModeEnum.Add })
+            return false;
         if (current is not null && current.HasMeta(DepthMaterialMeta))
             return true;    // already carrying a gun-owned depth material from an earlier walk
 

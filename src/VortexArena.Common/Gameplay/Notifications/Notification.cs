@@ -60,6 +60,21 @@ public enum MsgType
 }
 
 /// <summary>
+/// Default playback policy for a <see cref="MsgType.Annce"/> notification (QC <c>N___NEVER</c> /
+/// <c>N_GNTLOFF</c> / <c>N__ALWAYS</c> in <c>common/notifications/all.inc:95-99</c>, stored in
+/// <c>nent_default</c> and backed by the per-notification <c>notification_ANNCE_*</c> cvar).
+/// </summary>
+public enum AnnceNotifDefault
+{
+    /// <summary>QC <c>N___NEVER</c> (0) — off by default.</summary>
+    Never = 0,
+    /// <summary>QC <c>N_GNTLOFF</c> (1) — play only when gentle mode (<c>cl_gentle</c>/<c>cl_gentle_messages</c>) is off.</summary>
+    GentleOff = 1,
+    /// <summary>QC <c>N__ALWAYS</c> (2) — always play regardless of gentle mode.</summary>
+    Always = 2,
+}
+
+/// <summary>
 /// Default display routing for a <see cref="MsgType.Info"/> notification (QC <c>N_DISABLE</c> /
 /// <c>N_CONSOLE</c> / <c>N_CHATCON</c> in <c>common/notifications/all.inc:217-221</c>, stored in
 /// <c>nent_default</c> and backed by the per-notification <c>notification_INFO_*</c> cvar).
@@ -104,6 +119,13 @@ public sealed class Notification : IRegistered
 
     /// <summary>Whether this notification is enabled by default (QC nent_default != 0 / nent_enabled).</summary>
     public bool Enabled = true;
+
+    /// <summary>
+    /// Default playback policy for <see cref="MsgType.Annce"/> notifications (QC <c>nent_default</c>:
+    /// <c>N___NEVER = 0</c>, <c>N_GNTLOFF = 1</c>, <c>N__ALWAYS = 2</c>). Governs whether an announcer line
+    /// plays by default and whether gentle mode suppresses it (subject to any live <c>notification_ANNCE_*</c> cvar).
+    /// </summary>
+    public AnnceNotifDefault AnnceDefault = AnnceNotifDefault.Always;
 
     /// <summary>
     /// Default display routing for <see cref="MsgType.Info"/> notifications (QC <c>nent_default</c>:
@@ -178,6 +200,12 @@ public sealed class Notification : IRegistered
     public string? ChoiceOptionA;
     /// <summary>Bare name of option B — chosen when the client's choice value is 2 (QC <c>nent_optionb</c>).</summary>
     public string? ChoiceOptionB;
+    /// <summary>
+    /// Default selection for <see cref="MsgType.Choice"/> notifications (QC <c>nent_default</c>:
+    /// <c>N_DISABLE = 0</c>, <c>N__NORMAL = 1</c>, <c>N_VERBOSE = 2</c>).
+    /// </summary>
+    public int ChoiceDefault = NotificationChoiceState.OptionA;
+
     /// <summary>
     /// Stable per-choice index (QC <c>nent_choice_idx</c>): the slot in a client's
     /// <see cref="NotificationChoiceState"/> array that holds this choice's selection. Assigned by
@@ -317,13 +345,18 @@ public static class Notifications
     /// appended LAST so the existing positional <c>enabled</c> call sites keep binding correctly.
     /// </summary>
     public static Notification Annce(string name, string sound, int channel = 0, float volume = 1f,
-        float attenuation = 0f, bool enabled = true, float queuetime = 0f)
-        => Register(new Notification
+        float attenuation = 0f, bool enabled = true, float queuetime = 0f, AnnceNotifDefault? annceDefault = null)
+    {
+        AnnceNotifDefault def = annceDefault ?? (enabled ? AnnceNotifDefault.Always : AnnceNotifDefault.Never);
+        return Register(new Notification
         {
-            Name = name, Type = MsgType.Annce, Enabled = enabled,
+            Name = name, Type = MsgType.Annce,
+            Enabled = def != AnnceNotifDefault.Never,
+            AnnceDefault = def,
             Sound = sound, Channel = channel, Volume = volume, Attenuation = attenuation,
             Queuetime = queuetime,
         });
+    }
 
     /// <summary>QC <c>MSG_MULTI_NOTIF(name, default, anncename, infoname, centername)</c> (sub-notifs referenced by bare name).</summary>
     public static Notification Multi(string name, string? annce, string? info, string? center, bool enabled = true)
@@ -334,16 +367,20 @@ public static class Notifications
         });
 
     /// <summary>
-    /// QC <c>MSG_CHOICE_NOTIF(name, default, challow, chtype, optiona, optionb)</c>. Both options are bare
-    /// names of <paramref name="optionType"/> notifications; <see cref="NotificationSystem"/> resolves and
-    /// dispatches one based on the per-client choice value (subject to <paramref name="allowed"/>).
+    /// QC <c>MSG_CHOICE_NOTIF(name, default, challow, chtype, optiona, optionb)</c> (plus
+    /// <c>MULTITEAM_CHOICE</c>'s <paramref name="teamNum"/> and <paramref name="teamColorSuffix"/>). Both
+    /// options are bare names of <paramref name="optionType"/> notifications; <see cref="NotificationSystem"/>
+    /// resolves and dispatches one based on the per-client choice value (subject to <paramref name="allowed"/>).
     /// </summary>
     public static Notification Choice(string name, NotifAllowed allowed, MsgType optionType,
-        string optionA, string optionB, bool enabled = true)
+        string optionA, string optionB, bool enabled = true, int defaultValue = NotificationChoiceState.OptionA,
+        int teamNum = 0, string teamColorSuffix = "")
         => Register(new Notification
         {
             Name = name, Type = MsgType.Choice, Enabled = enabled,
             ChoiceAllowed = allowed, ChoiceType = optionType,
             ChoiceOptionA = optionA, ChoiceOptionB = optionB,
+            ChoiceDefault = defaultValue,
+            TeamNum = teamNum, TeamColorSuffix = teamColorSuffix,
         });
 }

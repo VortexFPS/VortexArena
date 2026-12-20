@@ -394,7 +394,11 @@ public partial class MultiplayerScreen : MenuScreen
         {
             int byCategory = ServerBrowser.CategoryOverride(a.Category)
                 .CompareTo(ServerBrowser.CategoryOverride(b.Category));
-            return byCategory != 0 ? byCategory : _sortOrder * Compare(a, b);
+            if (byCategory != 0) return byCategory;
+            // Unanswered bookmarks follow measured pings in either direction.
+            if (_sortField == SortField.Ping && (a.Ping < 0 || b.Ping < 0))
+                return (a.Ping < 0).CompareTo(b.Ping < 0);
+            return _sortOrder * Compare(a, b);
         });
 
         _serverList.SetServers(rows);
@@ -406,10 +410,7 @@ public partial class MultiplayerScreen : MenuScreen
 
     private int Compare(ServerEntry a, ServerEntry b) => _sortField switch
     {
-        // An unqueried row sorts as ping 0 — so a fresh list starts with everything at the top and each row
-        // drops into place as its reply lands. That churn IS what Base does (the host cache has no
-        // "unmeasured" state), and it is why net_slist_pause exists.
-        SortField.Ping => a.PingOrZero.CompareTo(b.PingOrZero),
+        SortField.Ping => a.Ping.CompareTo(b.Ping),
         SortField.Name => string.Compare(MenuColorCodes.Strip(a.Name), MenuColorCodes.Strip(b.Name), StringComparison.OrdinalIgnoreCase),
         SortField.Map => string.Compare(a.Map, b.Map, StringComparison.OrdinalIgnoreCase),
         SortField.Players => a.Humans.CompareTo(b.Humans),

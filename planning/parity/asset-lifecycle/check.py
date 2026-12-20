@@ -1,4 +1,4 @@
-"""Exercise remote shutdown or isolate headless texture lifetime without starting a match."""
+"""Check remote shutdown, headless texture lifetime or keyboard focus at startup."""
 import argparse
 import os
 from pathlib import Path
@@ -11,7 +11,7 @@ import time
 ROOT = Path(__file__).resolve().parents[3]
 HERE = Path(__file__).resolve().parent
 MAPS = {"xoylent": "1210 64 200", "darkzone": "296 -480 96"}
-ERROR = re.compile(r"^ERROR:|SCRIPT ERROR|Unhandled exception|Cannot access a disposed object|"
+ERROR = re.compile(r"^ERROR:|^handle_crash:|^Menu focus check failed:|SCRIPT ERROR|Unhandled exception|Cannot access a disposed object|"
                    r"Leaked unsafe reference|\[Streamer\].*failed", re.M)
 
 
@@ -55,11 +55,11 @@ def shutdown(godot, folder, name):
                 result = subprocess.run(client, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT,
                                         timeout=90, env=dict(os.environ, VORTEX_USERDIR=str(folder / "client")))
             text = require_clean(client_log, result.returncode, "handshake accepted",
-                                 "Lifecycle check " + name, "[Streamer] joined")
+                                 "Lifecycle check " + name, "[Streamer] joined", "[Audio] joined Vorbis decoder")
             if "ObjectDB instances leaked" in text:
                 raise RuntimeError(f"{name} client leaked ObjectDB instances")
             for line in text.splitlines():
-                if line.startswith(("Lifecycle check", "[Streamer] joined")):
+                if line.startswith(("Lifecycle check", "[Streamer] joined", "[Audio] joined")):
                     print(line, flush=True)
         finally:
             try:
@@ -71,6 +71,20 @@ def shutdown(godot, folder, name):
     host_text = require_clean(host_log, server.returncode, "listening on UDP " + port)
     if "ObjectDB instances leaked" in host_text:
         print("Dedicated host reported an ObjectDB warning. Check --verbose for the instance type.")
+
+
+def menu_focus(godot, folder):
+    log = folder / "menu-focus.log"
+    with log.open("w") as output:
+        result = subprocess.run([*godot, "--render-thread", "safe", "--fixed-fps", "72",
+                                 "--no-save-config", "--cvar", "cl_startup_disclaimer", "1",
+                                 "--script", str(HERE / "menu-focus.gd")], cwd=ROOT, stdout=output,
+                                stderr=subprocess.STDOUT, timeout=60,
+                                env=dict(os.environ, VORTEX_USERDIR=str(folder / "menu")))
+    text = require_clean(log, result.returncode, "Menu focus check passed")
+    if "can't grab focus" in text:
+        raise RuntimeError("Godot rejected a focus request during menu startup")
+    print("Menu focus check passed", flush=True)
 
 
 def textures(godot, folder):
@@ -101,7 +115,7 @@ def textures(godot, folder):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("check", choices=("shutdown", "textures"))
+    parser.add_argument("check", choices=("shutdown", "textures", "menu-focus"))
     parser.add_argument("--repeat", type=int, default=1)
     args = parser.parse_args()
     if args.repeat < 1:
@@ -113,6 +127,8 @@ def main():
         for _ in range(args.repeat):
             if args.check == "textures":
                 textures(engine, Path(tmp))
+            elif args.check == "menu-focus":
+                menu_focus(engine, Path(tmp))
             else:
                 for name in MAPS:
                     shutdown(engine, Path(tmp), name)

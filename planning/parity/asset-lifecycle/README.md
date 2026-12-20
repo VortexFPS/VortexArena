@@ -1,6 +1,16 @@
-# Client shutdown and texture lifetime
+# Client startup, shutdown and texture lifetime
 
 Run from the repository root after `./vx maps` and `dotnet build VortexArena.csproj`. Use the project's Godot .NET build or set `GODOT` to its executable. Run one game job at a time.
+
+## Navigate the startup disclaimer
+
+```sh
+python3 planning/parity/asset-lifecycle/check.py menu-focus
+```
+
+The normal menu intro temporarily disables keyboard input. Previously the disclaimer's **OK** button requested focus one frame after creation, while Godot still reported its effective focus mode as `None`. The request failed and Enter could not dismiss the dialog on its own.
+
+The check sends key events directly to the headless viewport with an isolated configuration. Enter during the intro must have no effect. Once the intro enables input, **OK** must have focus. Shift+Tab must move to the preference checkbox, Tab must return to **OK**, and Enter must dismiss the dialog. The check also rejects Godot's focus warning.
 
 ## Quit during live asset work
 
@@ -8,9 +18,19 @@ Run from the repository root after `./vx maps` and `dotnet build VortexArena.csp
 python3 planning/parity/asset-lifecycle/check.py shutdown --repeat 2
 ```
 
-This regression check starts a local dedicated server and a remote client on Xoylent, then Darkzone. It enables idle warmup and waits for a real inline mesh and a live asset job. The client requests a normal scene-tree quit. The check requires a successful connection, a worker join message, clean exits and no client leaks, disposed resources or engine errors. A job can finish between the quit request and the final join. The probe uses safe rendering and reports dedicated host ObjectDB warnings separately.
+This regression check starts a local dedicated server and a remote client on Xoylent, then Darkzone. It enables idle warmup and waits for a real inline mesh and a live asset job. The client requests a normal scene-tree quit. The check requires a successful connection, join messages from both the model workers and the Vorbis decoder, clean exits and no client leaks, disposed resources or engine errors. A job can finish between the quit request and the final join. The probe uses safe rendering and reports dedicated host ObjectDB warnings separately.
 
 Previously, exiting during model loading could leave background threads creating animations or images during Godot finalization. The process sometimes aborted or segfaulted. The application now stops accepting jobs and discards pending work under the queue lock, wakes idle workers and joins all workers outside the lock. Texture predecode stops waiting for space once the application stops consuming parked images. Leaving a single match only discards callbacks for that match.
+
+### Vorbis shutdown trace
+
+The native sample bank and the legacy sound cache share a separate decoder thread. In a Darkzone run with a temporary 8 ms delay per sample, the thread logged four stream/playback pairs after the root scene exited. Two pairs matched all four object IDs in Godot's leak report. Godot then printed `handle_crash: Program crashed with signal 11` despite returning zero. The probe checks the crash message independently of the exit code.
+
+At application exit the queue now rejects new work, drops both priority backlogs and waits for the active decode to release its temporary objects. With a 55 ms delay on each of Xoylent and Darkzone, the active decode finished between the model worker join and the decoder join. No further decodes appeared after root exit. The temporary tracing and delays were removed. The queue tests exercise the same ordering with a blocked job and no artificial audio delay.
+
+```sh
+dotnet test tests/VortexArena.Tests/VortexArena.Tests.csproj --filter FullyQualifiedName~SerialDecodeQueueTests
+```
 
 ## Isolate early texture release
 

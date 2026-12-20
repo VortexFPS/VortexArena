@@ -204,6 +204,23 @@ public partial class MenuRoot : Control
         SetLogoAlpha(1f);
     }
 
+    /// <summary>Request initial dialog focus once the intro allows keyboard input.</summary>
+    internal void FocusOnOpen(Control target)
+    {
+        void TryFocus()
+        {
+            // The dialog may have been replaced or the console opened during the intro.
+            if (IsInstanceValid(target) && target.IsVisibleInTree() && Current?.IsAncestorOf(target) == true
+                && target.GetFocusModeWithOverride() != FocusModeEnum.None && GetViewport().GuiGetFocusOwner() is null)
+                target.GrabFocus();
+        }
+
+        if (_intro is { } intro)
+            intro.Finished += TryFocus;
+        else
+            Callable.From(TryFocus).CallDeferred();
+    }
+
     private void SetLogoAlpha(float a)
     {
         _logoAlpha = a;

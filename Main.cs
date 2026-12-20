@@ -334,8 +334,11 @@ public partial class Main : Node
         _sigInt?.Dispose();
         _sigInt = null;
 
-        // Halt background asset streaming and wait for any pending deferred DDS disk writes before teardown.
+        // Stop asset producers before shutting down the decoder and flushing pending DDS writes.
         VortexArena.Game.Client.BackgroundAssetStreamer.BeginShutdown();
+        // Native and legacy playback share a separate Vorbis worker across matches.
+        if (VortexArena.Game.Audio.DpSampleBank.EngineDecodes.StopAndJoin())
+            GD.Print("[Audio] joined Vorbis decoder");
         VortexArena.Game.Loaders.AssetSystem.FlushPendingDdsSaves();
 
         // Upstream Godot 4.6.3 bug (godotengine/godot#119000, #124799; fixed in PR #126350):

@@ -93,10 +93,11 @@ public partial class DialogDisclaimer : MenuScreen, ISelfFramedDialog
             on: "0", off: "1"));
 
         var ok = MakeButton("OK", OnOk);
+        ok.Name = "DisclaimerOK";
         column.AddChild(MakeButtonBar(ok));
         // Escape is inert at the main menu (Shell ignores it outside a match), so OK is the only way out —
         // focus it so Enter/gamepad-A dismisses without reaching for the mouse.
-        ok.CallDeferred(Control.MethodName.GrabFocus);
+        Menu?.FocusOnOpen(ok);
     }
 
     /// <summary>A "• text" list item: an untranslated bullet glyph beside a wrapped, translated body label.</summary>

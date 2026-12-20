@@ -18,6 +18,20 @@ namespace VortexArena.Formats.Vfs;
 public static class AssetPaths
 {
     /// <summary>
+    /// DarkPlaces' FS_CheckNastyPath, tightened: relative, forward slashes, no parent or current-directory
+    /// components, no drive or stream separators, no control characters.
+    /// </summary>
+    public static bool IsSafePath(string path)
+    {
+        if (path.Length is 0 or > 1024 || path[0] is '/' or '\\') return false;
+        foreach (char c in path)
+            if (c is ':' or '\\' or '"' or '<' or '>' or '|' || char.IsControl(c)) return false;
+        foreach (string part in path.Split('/'))
+            if (part is "." or ".." || (part.Length == 0 && !path.EndsWith('/'))) return false;
+        return !path.Contains("//", StringComparison.Ordinal);
+    }
+
+    /// <summary>
     /// Canonicalizes a virtual path to the form used as the index key:
     /// lower-cased (invariant), back-slashes → forward-slashes, duplicate slashes collapsed,
     /// any leading <c>"./"</c> / <c>"/"</c> stripped, and <c>"."</c> path segments removed.

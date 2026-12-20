@@ -199,6 +199,15 @@ public sealed class Ctf : GameType
 
     public Func<Player, bool>? UidConsentProvider;
 
+    /// <summary>
+    /// Per-recipient MSG_CHOICE resolution source (QC <c>CS(recipient).msg_choice_choices[idx]</c>).
+    /// Wired by <c>GameWorld</c> to <c>Commands.GetChoiceState</c> so each CTF pickup/capture choice resolves
+    /// Option A (terse) vs Option B (verbose) vs Suppress (0) from THAT recipient's replicated
+    /// <c>notification_CHOICE_*</c> preferences. Null (standalone tests / unwired host) falls back to each
+    /// choice's catalog <see cref="Notification.ChoiceDefault"/>.
+    /// </summary>
+    public Func<Player, NotificationChoiceState?>? ChoiceStateProvider { get; set; }
+
     public bool LeaderboardEnabled => Api.Services is not null && Api.Cvars.GetFloat("g_ctf_leaderboard") != 0f;
 
     public bool MatchEnded { get; private set; }
@@ -759,7 +768,7 @@ public sealed class Ctf : GameType
                     : neutral ? "CTF_PICKUP_ENEMY_NEUTRAL"
                     : (int)it.Team == flag.HomeTeam ? "CTF_PICKUP_ENEMY"
                     : $"CTF_PICKUP_ENEMY_OTHER_{flagSuffix}";
-                NotificationSystem.Send(NotifBroadcast.One, it, MsgType.Choice, notif, carrierColor, player.NetName);
+                SendChoiceToRecipient(NotifBroadcast.One, it, notif, carrierColor, player.NetName);
             }
         }
         return true;
@@ -1396,19 +1405,19 @@ public sealed class Ctf : GameType
         else if (capRecord <= 0f || !validRecord)
         {
             // QC CHOICE_CTF_CAPTURE_TIME: first cap (no record yet) → the plain/timed capture line (netname, time).
-            NotificationSystem.Send(NotifBroadcast.All, null, MsgType.Choice, $"CTF_CAPTURE_TIME_{suffix}",
+            SendChoiceToAll($"CTF_CAPTURE_TIME_{suffix}",
                 player.NetName, Scoring.GameScores.TimeEncode(capTime));
         }
         else if (capTime < capRecord)
         {
             // QC CHOICE_CTF_CAPTURE_BROKEN: a new record (netname, refername, new time, old record).
-            NotificationSystem.Send(NotifBroadcast.All, null, MsgType.Choice, $"CTF_CAPTURE_BROKEN_{suffix}",
+            SendChoiceToAll($"CTF_CAPTURE_BROKEN_{suffix}",
                 player.NetName, refername, Scoring.GameScores.TimeEncode(capTime), Scoring.GameScores.TimeEncode(capRecord));
         }
         else
         {
             // QC CHOICE_CTF_CAPTURE_UNBROKEN: failed to beat the record (netname, refername, this time, record).
-            NotificationSystem.Send(NotifBroadcast.All, null, MsgType.Choice, $"CTF_CAPTURE_UNBROKEN_{suffix}",
+            SendChoiceToAll($"CTF_CAPTURE_UNBROKEN_{suffix}",
                 player.NetName, refername, Scoring.GameScores.TimeEncode(capTime), Scoring.GameScores.TimeEncode(capRecord));
         }
 
@@ -1426,6 +1435,46 @@ public sealed class Ctf : GameType
             float rankedTime = Scoring.GameScores.TimeDecode(Scoring.GameScores.TimeEncode(capTime));
             RaceRecords.SetTime(map, RaceRecords.CtfRecord, rankedTime, player.PersistentId, player.NetName);
         }
+    }
+
+    private void SendChoiceToRecipient(NotifBroadcast broadcast, Player recipient, string name, params object[] args)
+    {
+        NotificationSystem.ChoiceValues.Clear();
+        ChoiceStateProvider?.Invoke(recipient)?.ApplyTo(NotificationSystem.ChoiceValues);
+        try
+        {
+            NotificationSystem.Send(broadcast, recipient, MsgType.Choice, name, args);
+        }
+        finally
+        {
+            NotificationSystem.ChoiceValues.Clear();
+        }
+    }
+
+    /// <summary>
+    /// QC <c>Send_Notification_Core</c> MSG_CHOICE broadcast fan-out (notifications/all.qc:1577-1617): when per-client
+    /// choice state is wired and a roster is present, resolve the choice individually per non-bot client (including
+    /// spectators/observers) and dispatch via <see cref="NotifBroadcast.OneOnly"/> so spectators do not receive
+    /// duplicates. Falls back to a single <see cref="NotifBroadcast.All"/> dispatch (using catalog
+    /// <see cref="Notification.ChoiceDefault"/>) when unwired or in bot-only/standalone tests.
+    /// </summary>
+    private void SendChoiceToAll(string name, params object[] args)
+    {
+        if (ChoiceStateProvider is not null && _lastRoster is { Count: > 0 } roster)
+        {
+            bool sentAny = false;
+            foreach (Player it in roster)
+            {
+                if (it.IsBot)
+                    continue;
+                SendChoiceToRecipient(NotifBroadcast.OneOnly, it, name, args);
+                sentAny = true;
+            }
+            if (sentAny)
+                return;
+        }
+        NotificationSystem.ChoiceValues.Clear();
+        NotificationSystem.Send(NotifBroadcast.All, null, MsgType.Choice, name, args);
     }
 
     private bool OnDeath(ref DeathEvent ev)

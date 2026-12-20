@@ -27,10 +27,9 @@ namespace VortexArena.Common.Gameplay;
 /// </summary>
 public sealed class NotificationChoiceState
 {
-    /// <summary>QC <c>NOTIF_CHOICE_MAX</c> (notifications/all.qh:715): the per-client choice-array size. Upstream
-    /// is 50; the port keeps that value because — unlike QC's MULTITEAM_CHOICE families that share ONE index —
-    /// this port flattens each team-color choice into its own registered notification with its own index, so the
-    /// distinct-choice count (currently 33) needs the full upstream headroom rather than QC's compressed total.</summary>
+    /// <summary>QC <c>NOTIF_CHOICE_MAX</c> (notifications/all.qh:715): the per-client choice-array size.
+    /// Upstream is 20 (with 18 distinct choice indices across 5 MULTITEAM_CHOICE families + 13 non-team choices);
+    /// the port keeps 50 for extra headroom.</summary>
     public const int NotifChoiceMax = 50;
 
     /// <summary>QC choice value: send option A (the terse/default phrasing). Matches the <c>case 1</c> branch.</summary>
@@ -120,8 +119,9 @@ public sealed class NotificationChoiceState
             if (n.TeamNum != 0 && n.TeamNum != Teams.Red)
                 continue;
 
-            string cvarName = "notification_" + ChoiceCvarName(n);
-            int value = cvar(cvarName) ?? defaultValue ?? n.ChoiceDefault;
+            // QC all.qh:889: strcat("notification_", Get_Notif_CvarName(it)) -> "notification_CHOICE_<NAME>"
+            // (with team suffixes stripped for MULTITEAM_CHOICE families via Notification.CvarName).
+            int value = cvar(n.CvarName) ?? defaultValue ?? n.ChoiceDefault;
             Set(n.ChoiceIdx, value);
         }
     }
@@ -164,8 +164,8 @@ public sealed class NotificationChoiceState
 /// Assigns the stable per-choice index (QC <c>nent_choice_idx</c> / <c>nent_choice_count</c>) to every
 /// MSG_CHOICE notification — the C# successor to the counting done inside the QC <c>MSG_CHOICE_NOTIF_</c>
 /// macro (notifications/all.qh:851-864). A non-team choice consumes one index; a four-team choice family
-/// (the MULTITEAM_CHOICE expansion) shares ONE index across its RED/BLUE/YELLOW/PINK rows, advancing the
-/// counter only on the PINK (NUM_TEAM_4) row — exactly as QC does.
+/// (the MULTITEAM_CHOICE expansion) shares ONE index across its RED/BLUE/YELLOW/PINK rows, keyed by their
+/// shared <see cref="Notification.CvarName"/> so assignment is independent of registry sort order.
 /// </summary>
 public static class NotificationChoiceIndexer
 {
@@ -176,17 +176,19 @@ public static class NotificationChoiceIndexer
     /// </summary>
     public static int AssignChoiceIndices()
     {
-        int count = 0;
+        var byCvar = new Dictionary<string, int>(System.StringComparer.Ordinal);
         foreach (var n in Notifications.All)
         {
             if (n.Type != MsgType.Choice)
                 continue;
-            // QC: this.nent_choice_idx = nent_choice_count; then ++nent_choice_count only when the row is the
-            // canonical (non-team) or the LAST team (NUM_TEAM_4) variant. Non-team -> teamnum 0 -> advance.
-            n.ChoiceIdx = count;
-            if (n.TeamNum == 0 || n.TeamNum == Teams.Pink)
-                ++count;
+            string key = n.CvarName;
+            if (!byCvar.TryGetValue(key, out int idx))
+            {
+                idx = byCvar.Count;
+                byCvar[key] = idx;
+            }
+            n.ChoiceIdx = idx;
         }
-        return count;
+        return byCvar.Count;
     }
 }

@@ -367,17 +367,20 @@ public static class Notifications
         });
 
     /// <summary>
-    /// QC <c>MSG_CHOICE_NOTIF(name, default, challow, chtype, optiona, optionb)</c>. Both options are bare
-    /// names of <paramref name="optionType"/> notifications; <see cref="NotificationSystem"/> resolves and
-    /// dispatches one based on the per-client choice value (subject to <paramref name="allowed"/>).
+    /// QC <c>MSG_CHOICE_NOTIF(name, default, challow, chtype, optiona, optionb)</c> (plus
+    /// <c>MULTITEAM_CHOICE</c>'s <paramref name="teamNum"/> and <paramref name="teamColorSuffix"/>). Both
+    /// options are bare names of <paramref name="optionType"/> notifications; <see cref="NotificationSystem"/>
+    /// resolves and dispatches one based on the per-client choice value (subject to <paramref name="allowed"/>).
     /// </summary>
     public static Notification Choice(string name, NotifAllowed allowed, MsgType optionType,
-        string optionA, string optionB, bool enabled = true, int defaultValue = NotificationChoiceState.OptionA)
+        string optionA, string optionB, bool enabled = true, int defaultValue = NotificationChoiceState.OptionA,
+        int teamNum = 0, string teamColorSuffix = "")
         => Register(new Notification
         {
             Name = name, Type = MsgType.Choice, Enabled = enabled,
             ChoiceAllowed = allowed, ChoiceType = optionType,
             ChoiceOptionA = optionA, ChoiceOptionB = optionB,
             ChoiceDefault = defaultValue,
+            TeamNum = teamNum, TeamColorSuffix = teamColorSuffix,
         });
 }

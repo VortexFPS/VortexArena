@@ -183,7 +183,13 @@ public static class NotificationSystem
     /// </summary>
     public static readonly Dictionary<string, int> ChoiceValues = new(StringComparer.Ordinal);
 
-    /// <summary>Default choice value used when a notification has no per-client entry in <see cref="ChoiceValues"/>.</summary>
+    /// <summary>
+    /// Fallback choice value used when a notification has no per-client entry in <see cref="ChoiceValues"/>.
+    /// When left at <c>1</c> (<see cref="NotificationChoiceState.OptionA"/>), <see cref="DispatchChoice"/> uses
+    /// each choice's catalog <see cref="Notification.ChoiceDefault"/> (<c>1</c> for most choices, <c>2</c> for
+    /// the 12 <c>CTF_CAPTURE_{BROKEN,TIME,UNBROKEN}_*</c> choices); setting a non-1 value (e.g. <c>0</c> or
+    /// <c>2</c> in tests) acts as a global override.
+    /// </summary>
     public static int DefaultChoiceValue { get; set; } = 1;
 
     /// <summary>True during warmup, governing whether <see cref="NotifAllowed.Warmup"/> choices honour the client's value.</summary>
@@ -330,7 +336,10 @@ public static class NotificationSystem
             && (WarmupStage || choice.ChoiceAllowed == NotifAllowed.Always);
         if (allowed)
         {
-            int value = ChoiceValues.TryGetValue(choice.RegistryName, out int v) ? v : DefaultChoiceValue;
+            int fallback = DefaultChoiceValue == NotificationChoiceState.OptionA
+                ? choice.ChoiceDefault
+                : DefaultChoiceValue;
+            int value = ChoiceValues.TryGetValue(choice.RegistryName, out int v) ? v : fallback;
             switch (value)
             {
                 case 1: break;                                  // option A

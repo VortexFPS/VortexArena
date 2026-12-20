@@ -814,4 +814,134 @@ public class HudNotifyMsgInfoParityTests : IDisposable
         }
         Assert.Equal(NotificationChoiceState.OptionA, Notifications.ByName(MsgType.Choice, "FRAG")!.ChoiceDefault);
     }
+
+    [Fact]
+    public void NotificationChoiceState_FillDefaultsFromCatalog_AndReplicateFromCvars_HonorPerChoiceDefaults()
+    {
+        var frag = Notifications.ByName(MsgType.Choice, "FRAG")!;
+        var typefrag = Notifications.ByName(MsgType.Choice, "TYPEFRAG")!;
+        var ctfTimeRed = Notifications.ByName(MsgType.Choice, "CTF_CAPTURE_TIME_RED")!;
+        var ctfBrokenBlue = Notifications.ByName(MsgType.Choice, "CTF_CAPTURE_BROKEN_BLUE")!;
+        var ctfUnbrokenYellow = Notifications.ByName(MsgType.Choice, "CTF_CAPTURE_UNBROKEN_YELLOW")!;
+
+        var seeded = new NotificationChoiceState();
+        seeded.FillDefaultsFromCatalog();
+        Assert.Equal(NotificationChoiceState.OptionA, seeded.Get(frag.ChoiceIdx));
+        Assert.Equal(NotificationChoiceState.OptionA, seeded.Get(typefrag.ChoiceIdx));
+        foreach (string fam in new[] { "CTF_CAPTURE_BROKEN_", "CTF_CAPTURE_TIME_", "CTF_CAPTURE_UNBROKEN_" })
+            foreach (string suf in new[] { "RED", "BLUE", "YELLOW", "PINK" })
+                Assert.Equal(NotificationChoiceState.OptionB, seeded.Get(Notifications.ByName(MsgType.Choice, fam + suf)!.ChoiceIdx));
+
+        // ReplicateFromCvars without an explicit uniform defaultValue falls back to each choice's ChoiceDefault
+        var overrides = new Dictionary<string, int>
+        {
+            ["notification_FRAG"] = NotificationChoiceState.OptionB,
+            ["notification_CTF_CAPTURE_TIME_RED"] = NotificationChoiceState.Suppress,
+        };
+        var replicated = new NotificationChoiceState();
+        replicated.ReplicateFromCvars(name => overrides.TryGetValue(name, out int v) ? v : (int?)null);
+        Assert.Equal(NotificationChoiceState.OptionB, replicated.Get(frag.ChoiceIdx));
+        Assert.Equal(NotificationChoiceState.OptionA, replicated.Get(typefrag.ChoiceIdx));
+        Assert.Equal(NotificationChoiceState.Suppress, replicated.Get(ctfTimeRed.ChoiceIdx));
+        Assert.Equal(NotificationChoiceState.OptionB, replicated.Get(ctfBrokenBlue.ChoiceIdx));
+        Assert.Equal(NotificationChoiceState.OptionB, replicated.Get(ctfUnbrokenYellow.ChoiceIdx));
+
+        // Explicit defaultValue override continues to apply uniformly to unset cvars
+        var uniform = new NotificationChoiceState();
+        uniform.ReplicateFromCvars(_ => null, defaultValue: NotificationChoiceState.OptionA);
+        Assert.Equal(NotificationChoiceState.OptionA, uniform.Get(ctfBrokenBlue.ChoiceIdx));
+    }
+
+    [Fact]
+    public void ServerChoiceState_SentcvarAndBroadcastDispatch_UseCatalogChoiceDefault_AndDoNotLeakChoiceValues()
+    {
+        var world = new GameWorld(new CollisionWorld()) { MapName = "boil" };
+        world.Boot("dm");
+        NotificationSystem.Sink = _rec;
+        _rec.Clear();
+
+        var frag = Notifications.ByName(MsgType.Choice, "FRAG")!;
+        var typefrag = Notifications.ByName(MsgType.Choice, "TYPEFRAG")!;
+        var ctfTimeRed = Notifications.ByName(MsgType.Choice, "CTF_CAPTURE_TIME_RED")!;
+        var ctfBrokenBlue = Notifications.ByName(MsgType.Choice, "CTF_CAPTURE_BROKEN_BLUE")!;
+
+        var player = new Player { NetName = "Client1", Flags = EntFlags.Client, PlayerId = 1 };
+        world.Commands.Execute($"sentcvar notification_{NotificationChoiceState.ChoiceCvarName(frag)} 2",
+            isServerConsole: false, caller: player);
+
+        var st = world.Commands.GetChoiceState(player);
+        Assert.NotNull(st);
+        Assert.Equal(NotificationChoiceState.OptionB, st!.Get(frag.ChoiceIdx));
+        Assert.Equal(NotificationChoiceState.OptionA, st.Get(typefrag.ChoiceIdx));
+        Assert.Equal(NotificationChoiceState.OptionB, st.Get(ctfTimeRed.ChoiceIdx));
+        Assert.Equal(NotificationChoiceState.OptionB, st.Get(ctfBrokenBlue.ChoiceIdx));
+
+        // Unparsable choice cvar falls back to that choice's ChoiceDefault (OptionB for CTF capture time)
+        world.Commands.Execute($"sentcvar notification_{NotificationChoiceState.ChoiceCvarName(ctfTimeRed)} bogus",
+            isServerConsole: false, caller: player);
+        Assert.Equal(NotificationChoiceState.OptionB, st.Get(ctfTimeRed.ChoiceIdx));
+
+        // Broadcast CHOICE with empty ChoiceValues respects ChoiceDefault (OptionB = timed capture)
+        NotificationSystem.ChoiceValues.Clear();
+        _rec.Clear();
+        Assert.True(NotificationSystem.Send(NotifBroadcast.All, null, MsgType.Choice, "CTF_CAPTURE_TIME_RED", "Runner", 1234f));
+        Assert.Contains(_rec.Log, d => d.Notification.RegistryName == "INFO_CTF_CAPTURE_TIME_RED");
+        Assert.DoesNotContain(_rec.Log, d => d.Notification.RegistryName == "INFO_CTF_CAPTURE_RED");
+
+        // Explicit per-choice override to OptionA selects the timeless variant
+        _rec.Clear();
+        NotificationSystem.ChoiceValues["CHOICE_CTF_CAPTURE_TIME_RED"] = NotificationChoiceState.OptionA;
+        Assert.True(NotificationSystem.Send(NotifBroadcast.All, null, MsgType.Choice, "CTF_CAPTURE_TIME_RED", "Runner", 1234f));
+        Assert.Contains(_rec.Log, d => d.Notification.RegistryName == "INFO_CTF_CAPTURE_RED");
+        NotificationSystem.ChoiceValues.Clear();
+
+        // Scores.SendChoiceToOne clears ChoiceValues after sending so one player's preferences never leak
+        var victim = new Player { NetName = "Victim", Flags = EntFlags.Client, PlayerId = 2 };
+        world.Scores.Register(player);
+        world.Scores.Register(victim);
+        world.Scores.Obituary(attacker: player, victim: victim, deathType: DeathTypes.FromWeapon("vortex"), teamGame: false);
+        Assert.Empty(NotificationSystem.ChoiceValues);
+    }
+
+    [Fact]
+    public void ServerLifecycleAndTeamChange_EmitExactXonoticEntries_NotLegacyAliases()
+    {
+        var world = new GameWorld(new CollisionWorld()) { MapName = "boil" };
+        world.Boot("tdm");
+        NotificationSystem.Sink = _rec;
+        _rec.Clear();
+
+        // Connect and disconnect emit INFO_JOIN_CONNECT / INFO_QUIT_DISCONNECT (not legacy CHAT_CONNECT / CHAT_DISCONNECT)
+        Player alice = world.Clients.ClientConnect(netName: "Alice").Player;
+        Assert.Contains(_rec.Log, d => d.Notification.RegistryName == "INFO_JOIN_CONNECT" && d.StringArgs.Length == 1 && d.StringArgs[0] == "Alice");
+        Assert.DoesNotContain(_rec.Log, d => d.Notification.RegistryName == "INFO_CHAT_CONNECT");
+
+        // Countdown tick 0 emits COUNTDOWN_BEGIN -> ANNCE_BEGIN + CENTER_COUNTDOWN_BEGIN
+        _rec.Clear();
+        world.Warmup.OnCountdownTick?.Invoke(0);
+        Assert.Contains(_rec.Log, d => d.Notification.RegistryName == "ANNCE_BEGIN");
+        Assert.Contains(_rec.Log, d => d.Notification.RegistryName == "CENTER_COUNTDOWN_BEGIN");
+
+        // selectteam auto when already on best team emits both INFO + CENTER TEAMCHANGE_ALREADYBEST_<TEAM>
+        alice.IsObserver = false;
+        alice.Team = Teams.Red;
+        Player bob = world.Clients.ClientConnect(netName: "Bob").Player;
+        bob.IsObserver = false;
+        bob.Team = Teams.Blue;
+        Player carol = world.Clients.ClientConnect(netName: "Carol").Player;
+        carol.IsObserver = false;
+        carol.Team = Teams.Blue;
+
+        _rec.Clear();
+        world.Commands.Execute("selectteam auto", isServerConsole: false, caller: alice);
+        Assert.Contains(_rec.Log, d => d.Notification.RegistryName == "INFO_TEAMCHANGE_ALREADYBEST_RED" && ReferenceEquals(d.Target, alice));
+        Assert.Contains(_rec.Log, d => d.Notification.RegistryName == "CENTER_TEAMCHANGE_ALREADYBEST_RED" && ReferenceEquals(d.Target, alice));
+        Assert.DoesNotContain(_rec.Log, d => d.Notification.RegistryName == "CENTER_TEAMCHANGE_ALREADYBEST");
+
+        // Disconnect emits INFO_QUIT_DISCONNECT
+        _rec.Clear();
+        world.Clients.ClientDisconnect(alice);
+        Assert.Contains(_rec.Log, d => d.Notification.RegistryName == "INFO_QUIT_DISCONNECT" && d.StringArgs.Length == 1 && d.StringArgs[0] == "Alice");
+        Assert.DoesNotContain(_rec.Log, d => d.Notification.RegistryName == "INFO_CHAT_DISCONNECT");
+    }
 }

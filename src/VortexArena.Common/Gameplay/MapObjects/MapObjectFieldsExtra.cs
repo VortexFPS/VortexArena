@@ -206,6 +206,16 @@ namespace VortexArena.Common.Gameplay
             if (fields.TryGetValue("chmap", out string? chmap)) e.ChMap = chmap;
             if (fields.TryGetValue("gametype", out string? chgt)) e.ChLevelGameType = chgt;
 
+            // --- breakable blast and respawn settings ---
+            if (e.ClassName is "misc_breakablemodel" or "func_breakable")
+            {
+                if (TryF(fields, "respawntime", out float respawn)) e.RespawnTimeMover = respawn;
+                if (TryF(fields, "respawntimejitter", out float jitter)) e.RespawnTimeJitter = jitter;
+                if (TryF(fields, "dmg_radius", out float radius)) e.DmgRadius = radius;
+                if (TryF(fields, "dmg_edge", out float edge)) e.DmgEdge = edge;
+                if (TryF(fields, "dmg_force", out float force)) e.DmgForce = force;
+            }
+
             // --- keys GameWorld promotes but GameDemo's slimmer twin never did (demo-path completion) ---
             if (TryF(fields, "dmg", out float dmg)) e.Dmg = dmg;
             if (TryF(fields, "volume", out float vol)) e.Volume = vol;

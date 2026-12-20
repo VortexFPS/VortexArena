@@ -98,9 +98,8 @@ public static class MoveTypePhysics
 
     // sv_gameplayfix_noairborncorpse: a corpse resting on a mover keeps resting (and falls when the
     // mover leaves) instead of immediately free-falling. Xonotic runs with this ON. Tracked per-entity
-    // (engine-side, off Entity) so a corpse "suspended in air" by a now-freed mover is handled like DP.
+    // so the physics world does not retain removed bodies or disconnected players.
     private const bool NoAirborneCorpse = true;
-    private static readonly HashSet<Entity> _suspendedInAir = new();
 
     public static void PhysicsToss(PhysicsContext ctx, Entity ent)
     {
@@ -118,7 +117,7 @@ public static class MoveTypePhysics
                 // groundentity is world (never moves) → trust FL_ONGROUND and stay put.
                 return;
             }
-            else if (_suspendedInAir.Contains(ent) && ground.IsFreed)
+            else if (ent.TossSuspended && ground.IsFreed)
             {
                 // the mover we rested on was freed: drop to world ground (suspended), keep resting.
                 ent.GroundEntity = null;
@@ -131,7 +130,7 @@ public static class MoveTypePhysics
             }
             // otherwise: the mover moved away — fall through and re-simulate (we'll free-fall).
         }
-        _suspendedInAir.Remove(ent);
+        ent.TossSuspended = false;
 
         CheckVelocity(ent);
 
@@ -230,8 +229,7 @@ public static class MoveTypePhysics
                         // toss.qc:130-131: only a brush-model (SOLID_BSP) resting ground counts as
                         // "suspended in air" — so that freeing the mover later drops the corpse. A null
                         // trace.Ent is the world brush (also SOLID_BSP in DP).
-                        if (trace.Ent == null || trace.Ent.Solid == Solid.Bsp)
-                            _suspendedInAir.Add(ent);
+                        ent.TossSuspended = trace.Ent == null || trace.Ent.Solid == Solid.Bsp;
                         ent.Velocity = Vector3.Zero;
                         ent.AVelocity = Vector3.Zero;
                         moveTime = 0f;

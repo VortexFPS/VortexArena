@@ -988,6 +988,8 @@ public static class SpawnSystem
         // never re-enter PlayerDamage (so it couldn't die again or award a frag) and was bullet-penetrable.
         p.IsCorpse = false;
         p.CorpseHullPending = false;
+        p.CorpseFadeStart = 0f;
+        p.TossSuspended = false;
         // [W14b Stage 4] QC PutPlayerInServer: animdecide_setstate(this, 0, false) (player.qc:150) clears the death
         // anim state on (re)spawn. The port's upper-action latch carries the DIE1/DIE2 overlay (set on death, never
         // windowed), so it MUST be cleared here or GetUpperAnim would keep returning DEAD priority on the live

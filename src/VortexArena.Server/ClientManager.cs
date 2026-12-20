@@ -2,6 +2,7 @@ using System.Numerics;
 using VortexArena.Common.Framework;
 using VortexArena.Common.Gameplay;
 using VortexArena.Common.Services;
+using VortexArena.Common.Math;
 using VortexArena.Engine.Simulation;
 
 namespace VortexArena.Server;
@@ -881,6 +882,10 @@ public sealed class ClientManager
             return false;
         }
 
+        // server/client.qc respawn: only hand off the old body once a spawn point is available.
+        if (p.IsCorpse && p.IsDead && !p.IsObserver && !clanArenaRoundReset && p.Alpha >= 0f)
+            LeaveRespawnBody(p);
+
         // QC status_effects PutClientInServer hook (sv_status_effects.qc:133-147): a (re)spawning player starts
         // with a clean status-effect store — StatusEffects_clearall so no burning/stunned/superweapon timer
         // bleeds across a respawn (and the cleared state networks via the dirty-mark).
@@ -1061,6 +1066,38 @@ public sealed class ClientManager
         p.Index = _nextClientIndex--;
         p.IsFreed = false;
         ServerEntities?.RegisterPlayer(p); // entity-table fix: clients become findable by class/radius
+    }
+
+    private static void LeaveRespawnBody(Player player)
+    {
+        if (PlayerBody.Copy(player, player.Velocity) is not { } body)
+            return;
+
+        // Preserve the original server time so the death clip continues across the entity change.
+        body.DeadState = DeadFlag.Dead;
+        body.AnimUpperAction = player.AnimUpperAction;
+        body.AnimActionStart = player.AnimActionStart;
+        if (!Cvars.Bool("g_respawn_ghosts"))
+        {
+            MapMover.SubSetFade(body, MathF.Max(Now, float.Epsilon), 1f);
+            return;
+        }
+
+        float speed = Cvars.Float("g_respawn_ghosts_speed");
+        body.Solid = Solid.Not;
+        body.TakeDamage = DamageMode.No;
+        body.DamagedByContents = false;
+        body.MoveType = MoveType.Fly;
+        body.Velocity = Vector3.UnitZ * speed;
+        body.AVelocity = (Prandom.Vec() - Prandom.Vec()) * (speed * 3f);
+        body.Effects |= CsqcModelEffectFlags.CSQCMODEL_EF_RESPAWNGHOST;
+        body.Alpha = MathF.Min(body.Alpha, Cvars.Float("g_respawn_ghosts_alpha"));
+        EffectEmitter.Emit("RESPAWN_GHOST", body.Origin);
+        float delay = Cvars.Float("g_respawn_ghosts_time");
+        if (delay > 0f)
+            MapMover.SubSetFade(body, Now + delay, Cvars.Float("g_respawn_ghosts_fadetime"));
+        else
+            MapMover.SubSetFade(body, MathF.Max(Now, player.CorpseFadeStart), 1f);
     }
 
     private static float Now => Api.Services is not null ? Api.Clock.Time : 0f;

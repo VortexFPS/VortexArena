@@ -1713,6 +1713,7 @@ public sealed partial class GodotLegacyPresentation
                 env.FogEnabled = _levelFog.On;
                 env.FogLightColor = _levelFog.Color;   // already as the engine wants it
                 env.FogDensity = _levelFog.Density;
+                Client.Particles.ParticleFog.Apply(env);
             }
             return;
         }
@@ -1725,6 +1726,7 @@ public sealed partial class GodotLegacyPresentation
         if (!(density > 0) || !(alpha > 0) || !float.IsFinite(density) || !Finite(View.FogColor))
         {
             env.FogEnabled = false;
+            Client.Particles.ParticleFog.Apply(env);
             return;
         }
         float range = Math.Clamp(2048f / density + start, start, end);
@@ -1732,11 +1734,13 @@ public sealed partial class GodotLegacyPresentation
         if (maxFog < 0.002f || !(range > 0))
         {
             env.FogEnabled = false;
+            Client.Particles.ParticleFog.Apply(env);
             return;
         }
         env.FogEnabled = true;
         env.FogLightColor = DisplayFramebuffer.ForEngine(new Color(Math.Clamp(View.FogColor.X, 0f, 1f), Math.Clamp(View.FogColor.Y, 0f, 1f), Math.Clamp(View.FogColor.Z, 0f, 1f)));
         env.FogDensity = -MathF.Log(1f - MathF.Min(maxFog, 0.98f)) / range;
+        Client.Particles.ParticleFog.Apply(env, new Vector4(density, alpha, start, range));
     }
 
     /// <summary>VM_CL_R_AddDynamicLight: "if we've run out of dlights, just return". The style, cubemap and corona are not used.</summary>

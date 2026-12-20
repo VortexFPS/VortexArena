@@ -147,20 +147,10 @@ public sealed class PlayerPhysics : IPlayerPhysics
         if (dt <= 0f)
             return;
 
-        // ----- dead players don't move (QC PlayerThink bails on IS_DEAD before PM_Main) -----
-        // The authoritative server already gates this (GameWorld.OnClientMove runs DeadPlayerThink and returns
-        // for a dead player), but the CLIENT-PREDICTION carrier (EntityMovementStep) and the single-process demo
-        // path (PlayerController) call Move directly — without this gate a dead local player keeps sliding under
-        // WASD (the corpse "drives"). DeadPlayerThink runs no corpse physics, so the server holds the body fixed
-        // at the death spot; freezing the predicted/demo body here keeps client and server in lockstep. The dead
-        // state is mirrored onto the prediction carrier each frame (NetGame) so this gate actually fires.
+        // Only the server integrates corpse toss physics. Prediction follows authoritative
+        // positions without replaying movement input or extrapolating the death camera.
         if (player.DeadState != DeadFlag.No)
         {
-            // Zero the corpse's velocity: the server freezes the body at the death spot, but it still networks the
-            // velocity it died WITH — over a void that's a large downward free-fall speed. Left on the carrier it
-            // feeds the render eye-extrapolation (NetGame.UpdateCamera) + stair feedforward, bobbing the death-cam
-            // down then snapping back every input tic (the "view shakes over a void" report). A frozen body has no
-            // velocity, so clear it here (prediction/demo only — the server never calls Move while dead).
             player.Velocity = Vector3.Zero;
             return;
         }

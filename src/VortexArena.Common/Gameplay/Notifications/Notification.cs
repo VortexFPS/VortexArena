@@ -301,12 +301,14 @@ public static class Notifications
     /// call sites keep binding; it carries the "DURATION COUNT" token pair (resolved at centerprint time).
     /// </summary>
     public static Notification Center(string name, int strCount, int floatCount, string args, string cpid,
-        string normal, string gentle = "", bool enabled = true, string durcnt = "")
+        string normal, string gentle = "", bool enabled = true, string durcnt = "",
+        int teamNum = 0, string teamColorSuffix = "")
         => Register(new Notification
         {
             Name = name, Type = MsgType.Center, Enabled = enabled,
             StringCount = strCount, FloatCount = floatCount,
             Args = args, Cpid = cpid, Durcnt = durcnt, Normal = normal, Gentle = gentle,
+            TeamNum = teamNum, TeamColorSuffix = teamColorSuffix,
         });
 
     /// <summary>

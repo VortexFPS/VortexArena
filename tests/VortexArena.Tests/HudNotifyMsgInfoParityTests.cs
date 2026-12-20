@@ -612,4 +612,93 @@ public class HudNotifyMsgInfoParityTests : IDisposable
         Assert.Equal(0.6f, NotifyPanelLayout.ComputeConfigureAlpha(3, 5), 3);
         Assert.Equal(0.4f, NotifyPanelLayout.ComputeConfigureAlpha(4, 5), 3);
     }
+
+    // ============================================================================================
+    //  MSG_CENTER parity audit (S1-A) against Xonotic all.inc
+    // ============================================================================================
+
+    [Fact]
+    public void AllRegisteredInfoAndCenter_HaveMatchingFormatPlaceholderAndArgTokenCounts()
+    {
+        var specRe = new System.Text.RegularExpressions.Regex(@"%(?:\.\d+)?[sdf]");
+        var targets = Notifications.All.Where(n => n.Type is MsgType.Info or MsgType.Center).ToList();
+        Assert.True(targets.Count >= 366 + 292);
+
+        foreach (var n in targets)
+        {
+            int argCount = string.IsNullOrWhiteSpace(n.Args)
+                ? 0
+                : n.Args.Split(' ', StringSplitOptions.RemoveEmptyEntries).Length;
+
+            int normalSpecs = specRe.Matches(n.Normal.Replace("%%", "")).Count;
+            Assert.True(normalSpecs == argCount,
+                $"{n.RegistryName}.Normal has {normalSpecs} format specifiers for {argCount} args ({n.Args}): {n.Normal}");
+
+            if (!string.IsNullOrEmpty(n.Gentle))
+            {
+                int gentleSpecs = specRe.Matches(n.Gentle.Replace("%%", "")).Count;
+                // Upstream Xonotic all.inc:292 intentionally ships INFO_DEATH_MURDER_NADE_NAPALM.Gentle with 4 %s for 5 args.
+                bool allowedUpstreamShort = n.RegistryName == "INFO_DEATH_MURDER_NADE_NAPALM" && gentleSpecs == 4;
+                Assert.True(gentleSpecs == argCount || allowedUpstreamShort,
+                    $"{n.RegistryName}.Gentle has {gentleSpecs} format specifiers for {argCount} args ({n.Args}): {n.Gentle}");
+            }
+        }
+    }
+
+    [Fact]
+    public void MsgCenterAudit_FixedWeaponCtfOvertimeGentleAndMissingEntriesMatchXonoticAllInc()
+    {
+        // Fixed placeholder-count mismatches
+        var noAmmo = Notifications.ByName(MsgType.Center, "ITEM_WEAPON_NOAMMO")!;
+        Assert.Equal("^BGYou don't have enough ammo for the ^F1%s", noAmmo.Normal);
+        Assert.Equal("item_centime 0", noAmmo.Durcnt);
+
+        var primOrSec = Notifications.ByName(MsgType.Center, "ITEM_WEAPON_PRIMORSEC")!;
+        Assert.Equal("^F1%s %s^BG is unable to fire, but its ^F1%s^BG can", primOrSec.Normal);
+        Assert.Equal("item_centime 0", primOrSec.Durcnt);
+
+        var passReq = Notifications.ByName(MsgType.Center, "CTF_PASS_REQUESTING")!;
+        Assert.True(passReq.Enabled);
+        Assert.Equal("^BGRequesting %s^BG to pass you the flag", passReq.Normal);
+        Assert.True(NotificationSystem.Center(new Player(), "CTF_PASS_REQUESTING", "Alice"));
+        Assert.Equal("^BGRequesting Alice^BG to pass you the flag", _rec.Last.Text);
+
+        // Fixed CTF color resets, Enabled flag, and teamed cvar name
+        var ctfCapRed = Notifications.ByName(MsgType.Center, "CTF_CAPTURE_RED")!;
+        Assert.True(ctfCapRed.Enabled);
+        Assert.Equal("^BGYou captured the ^1RED^BG flag!", ctfCapRed.Normal);
+        Assert.Equal("notification_CENTER_CTF_CAPTURE", ctfCapRed.CvarName);
+
+        var ctfPickBlue = Notifications.ByName(MsgType.Center, "CTF_PICKUP_BLUE")!;
+        Assert.True(ctfPickBlue.Enabled);
+        Assert.Equal("^BOLD^BGYou got the ^4BLUE^BG flag!", ctfPickBlue.Normal);
+        Assert.Equal("notification_CENTER_CTF_PICKUP", ctfPickBlue.CvarName);
+
+        // Fixed text & gentle variants
+        Assert.Equal("^BGYou dropped the %s^BG buff!", Notifications.ByName(MsgType.Center, "ITEM_BUFF_DROP")!.Normal);
+        Assert.Equal("^BOLD^K1You were fragged by a turret!", Notifications.ByName(MsgType.Center, "DEATH_SELF_TURRET")!.Normal);
+        Assert.Equal("^BOLD^K1You had an unfortunate run in with a turret!", Notifications.ByName(MsgType.Center, "DEATH_SELF_TURRET")!.Gentle);
+        Assert.Equal("^F2Now playing ^F4OVERTIME^F2!\nKeep fragging until we have a winner!", Notifications.ByName(MsgType.Center, "OVERTIME_FRAG")!.Normal);
+        Assert.Equal("^F2Now playing ^F4OVERTIME^F2!\nKeep scoring until we have a winner!", Notifications.ByName(MsgType.Center, "OVERTIME_FRAG")!.Gentle);
+        Assert.Equal("^F2Now playing ^F4OVERTIME^F2!\n^BGAdded ^F4%s^BG to the game!", Notifications.ByName(MsgType.Center, "OVERTIME_TIME")!.Normal);
+        Assert.Equal("^BOLD^K1%sYou scored against ^BG%s^K1 while they were typing^BG%s",
+            Notifications.ByName(MsgType.Center, "DEATH_MURDER_TYPEFRAG_VERBOSE")!.Gentle);
+        Assert.Equal("^BOLD^K1%sYou were scored against by ^BG%s^K1 while typing^BG%s",
+            Notifications.ByName(MsgType.Center, "DEATH_MURDER_TYPEFRAGGED_VERBOSE")!.Gentle);
+        Assert.True(Notifications.ByName(MsgType.Center, "DEATH_SELF_TEAMCHANGE")!.Enabled);
+        Assert.True(Notifications.ByName(MsgType.Center, "DEATH_SELF_AUTOTEAMCHANGE")!.Enabled);
+
+        // 10 newly added Xonotic MSG_CENTER entries
+        Assert.NotNull(Notifications.ByName(MsgType.Center, "JOIN_PREVENT_FORCEDSPEC"));
+        Assert.NotNull(Notifications.ByName(MsgType.Center, "JOIN_PREVENT_MAXPLAYERS"));
+        foreach (string suf in new[] { "RED", "BLUE", "YELLOW", "PINK" })
+        {
+            var ab = Notifications.ByName(MsgType.Center, "TEAMCHANGE_ALREADYBEST_" + suf);
+            var ft = Notifications.ByName(MsgType.Center, "TEAMCHANGE_FORCEDTEAM_" + suf);
+            Assert.NotNull(ab);
+            Assert.NotNull(ft);
+            Assert.Equal("notification_CENTER_TEAMCHANGE_ALREADYBEST", ab!.CvarName);
+            Assert.Equal("notification_CENTER_TEAMCHANGE_FORCEDTEAM", ft!.CvarName);
+        }
+    }
 }

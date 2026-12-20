@@ -60,7 +60,7 @@ public static class CameraFrustumCache
 
         // Compute perspective frustum planes directly from camera basis + FOV + viewport aspect (zero Godot
         // Array<Plane> allocation). Fall back to cam.GetFrustum() only for non-perspective projections.
-        if (cam.Projection == Camera3D.ProjectionType.Perspective)
+        if (cam.Projection == Camera3D.ProjectionType.Perspective && cam.HOffset == 0f && cam.VOffset == 0f)
         {
             Viewport? vp = cam.GetViewport();
             Vector2 vpSize = vp is not null ? vp.GetVisibleRect().Size : new Vector2(1280f, 720f);

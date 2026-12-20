@@ -2626,6 +2626,10 @@ public sealed partial class NetGame : Node3D
         // stamped on this clock, so the client derives the action play phase as LatestServerTime − start.
         _render.ServerTimeProvider = () => _client?.LatestServerTime ?? 0f;
 
+        // AttachWorldRender registers rotating BSP meshes on both local and remote loads.
+        if (_client is not null && !_dedicatedSlim)
+            _entityView = new ClientEntityView(_client, _render);
+
         // Render the world geometry + PVS entity-cull + client particle/decal collision from the loaded BSP.
         // On a listen server _bsp is already set (StartListenServer); a pure --connect client has no BSP here and
         // attaches this later — once the server's map name arrives — via LoadClientMapFromServer. No-op until then.
@@ -2637,7 +2641,6 @@ public sealed partial class NetGame : Node3D
         // broadcast effect/sound costs the dedicated host nothing beyond the packet decode.
         if (_client is not null && !_dedicatedSlim)
         {
-            _entityView = new ClientEntityView(_client, _render);
             // Third-person carried weapons: build each remote player's held weapon from the asset pipeline
             // (RC6) instead of the gray placeholder box — same v_ model the first-person viewmodel uses.
             _entityView.WeaponModelFactory = BuildWeaponWorldModel;
@@ -2726,6 +2729,7 @@ public sealed partial class NetGame : Node3D
         // no geometry). Reuses the SAME BSP + gametype submodel filter the collision was built from — render and
         // collision MUST agree (GameDemo.cs:134/181). The map name resolves external lm_NNNN lightmaps.
         IReadOnlySet<int>? scriptedSubmodels = SetupMapBgm(_bsp);
+        var (staticExclusions, rotating) = MapEntityFilter.SplitRotatingSubmodels(_bsp, _droppedSubmodels);
         using (LoadTimeline.Phase("map.build"))
         {
             MapLoader.PreparedWorldGeometry? preparedGeom = null;
@@ -2739,12 +2743,24 @@ public sealed partial class NetGame : Node3D
             {
                 _loadPrewarmer?.WaitLightmaps();
             }
-            _mapRoot = MapLoader.BuildMap(_bsp, _assets.Assets, _map, _droppedSubmodels, scriptedSubmodels,
+            _mapRoot = MapLoader.BuildMap(_bsp, _assets.Assets, _map, staticExclusions, scriptedSubmodels,
                 includeEmbeddedMonitors: !_isListenServer,
                 prebuiltPvs: _sharedBspPvs,
                 preloadedLightmaps: _loadPrewarmer?.PreloadedLightmaps,
                 beforeMaterialResolve: _loadPrewarmer is not null ? () => _loadPrewarmer.WaitMapTextures() : null,
                 preparedGeometry: preparedGeom);
+        }
+        _entityView?.RotatingMeshes.Clear();
+        foreach (int index in rotating)
+        {
+            if (_entityView is null || scriptedSubmodels?.Contains(index) == true)
+                continue;
+            if (MapLoader.BuildInlineMapModel(_bsp, _assets.Assets, _map, index) is not { } mesh)
+                continue;
+            mesh.Name = $"Rotating_{index}";
+            mesh.Visible = false; // No draw at the world origin while awaiting the first snapshot.
+            _mapRoot.AddChild(mesh);
+            _entityView.RotatingMeshes.Add($"*{index}", mesh);
         }
         AddChild(_mapRoot);
         if (_bgmModels is not null)

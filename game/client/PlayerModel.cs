@@ -9,7 +9,6 @@ using VortexArena.Common.Gameplay;
 using VortexArena.Engine.Simulation;
 using VortexArena.Game.Loaders.Models;
 using SN = System.Numerics;
-using L = VortexArena.Engine.Simulation.LocomotionBlend.DirLocomotion;
 
 namespace VortexArena.Game.Client;
 
@@ -20,7 +19,7 @@ namespace VortexArena.Game.Client;
 /// bones, exactly as <c>player_skeleton.qc</c> does. Replaces the morph/placeholder path for players.
 ///
 /// Each frame we synthesize the four-pose <see cref="SkeletonAnim"/> from the entity's movement state
-/// (<see cref="LocomotionBlend"/>), run <see cref="PlayerSkeleton.FromFrames"/>, then push every bone's posed
+/// (<see cref="LocomotionBlend"/>), run <see cref="PlayerSkeleton.FromLayers"/>, then push every bone's posed
 /// model-space transform onto the <see cref="Skeleton3D"/> — conjugated from Quake space into Godot space via
 /// <see cref="IqmBuilder.ConjugateQuakeWorldToGodot"/> and localized against its parent, so the posed mesh
 /// stays consistent with the world-conjugated rests + skin. The built-in <see cref="AnimationPlayer"/> is
@@ -33,23 +32,11 @@ public partial class PlayerModel : Node3D
     private PlayerSkeleton _player = null!;
     private int _skel;
 
-    // legs locomotion clips by directional intent (the faithful animdecide set), plus a stable torso clip;
-    // resolved once from the model's framegroups. Indexed by LocomotionBlend.DirLocomotion.
-    private readonly FrameGroup[] _legClips = new FrameGroup[21];
-    private FrameGroup _torsoClip;
-
-    // [W14b LI3] the upper-body ACTION clip table (SHOOT this wave; PAIN/DRAW/TAUNT/MELEE/DIE slot in at Stage 4),
-    // resolved once from the model's framegroups with the same name-keyword + fallback discipline as the legs. The
-    // SHOOT clip plays non-looping so SampleClip clamps it at the last frame (a held-but-expired shot holds its end
-    // pose). Indexed by AnimDecide.AnimUpperAction; None (0) is unused (the static aim pose covers idle).
-    private readonly FrameGroup[] _actionClips = new FrameGroup[9];
-
-    private float _legsTime;     // seconds the legs clip has been playing (advances with the active locomotion)
-    private LocomotionBlend.DirLocomotion _lastLoco = (LocomotionBlend.DirLocomotion)(-1);
+    private PlayerAnimation _animation = null!;
 
     // 3.3: off-screen / distant pose-cull state (gated by cl_pose_cull at the call site). The notifier tracks
     // whether this model is on-screen; when culling is enabled we skip the interop pose PUSH for an off-screen
-    // remote player and refresh distant on-screen players at half rate. The CPU pose (FromFrames) still runs
+    // remote player and refresh distant on-screen players at half rate. The CPU pose (FromLayers) still runs
     // every frame, so a regain shows a fresh pose, never a stale one. NEVER active for the local player.
     private VisibleOnScreenNotifier3D? _visNotifier;
     private bool _onScreen = true;   // assume visible until the notifier says otherwise (no stale first frame)
@@ -77,9 +64,9 @@ public partial class PlayerModel : Node3D
 
     /// <summary>
     /// [freezetag.presentation.frozen_anim] When set, hold the skeleton in the frozen standing/idle pose: the
-    /// legs are pinned to the idle locomotion (the morph holds one frame, _legsTime is not advanced) and the
+    /// legs are pinned to the idle locomotion (the morph holds one frame) and the
     /// upper-body action overlay is skipped (a frozen player plays no shoot/pain torso). The body still aims with
-    /// view pitch (FromFrames runs unchanged), matching Base, which sets the frozen frame and stops the animation.
+    /// view pitch (FromLayers runs unchanged), matching Base, which sets the frozen frame and stops the animation.
     /// </summary>
     public bool FrozenHold { get; set; }
 
@@ -152,7 +139,7 @@ public partial class PlayerModel : Node3D
             : new PlayerSkeletonConfig();
         _player = new PlayerSkeleton(_mgr, model, cfg);
 
-        BuildClipTable(iqm, groups);
+        _animation = new PlayerAnimation(iqm, groups, cfg.BoneUpperBody > 0);
 
         // QW1: wire the weapon-tag marker once the poser knows the resolved weapon bone. BoneWeapon is a 1-based
         // bonenum (0 = unresolved); the Skeleton3D bones are 0-based in the SAME order, so the index is
@@ -199,7 +186,7 @@ public partial class PlayerModel : Node3D
     /// </para>
     /// </summary>
     public void Pose(Entity e, float dt, bool cullEnabled = false, bool isLocal = false,
-        float distSqToView = 0f, float cullDistSq = 0f, float serverNow = float.NaN)
+        float distSqToView = 0f, float cullDistSq = 0f, float serverNow = float.NaN, float blendTime = 0.05f)
     {
         // Render the networked per-entity alpha (Cloaked / fades) every frame, before the skeletal early-out so a
         // non-skeletal static prop / streaming placeholder also fades. Cheap when unchanged (idempotent).
@@ -208,64 +195,14 @@ public partial class PlayerModel : Node3D
         if (!Active) return;
 
         bool dead = e.DeadState is DeadFlag.Dying or DeadFlag.Dead || (e.Health <= 0f && e.MaxHealth > 0f);
-        // Faithful animdecide locomotion: the 8-direction + duck-variant lower-body clip, inferred client-side
-        // from the networked velocity + angles + onground + ducked (Base decides locomotion CSQC-side too — only
-        // the upper-body ACTION overlays are networked, and those are still out of scope). Entity.Velocity/Angles
-        // are System.Numerics.Vector3 already, so they feed SelectLegsDirectional directly.
-        LocomotionBlend.DirLocomotion loco =
-            LocomotionBlend.SelectLegsDirectional(e.Velocity, e.Angles, e.OnGround, e.IsDucked, dead);
-
-        bool bodyClone = e.ClassName == PlayerBody.ClassName;
-        // [freezetag.presentation.frozen_anim] A frozen player holds the standing/idle pose: force the idle
-        // locomotion and DO NOT advance _legsTime, so the legs morph is pinned to one frame (Base sets the frozen
-        // frame and stops the animation). The body still aims with view pitch via FromFrames below. The upper-body
-        // action overlay is skipped further down so a frozen player plays no shoot/pain torso.
-        if (bodyClone)
-        {
-            loco = (L)System.Math.Clamp((int)e.Frame, 0, _legClips.Length - 1);
-            _legsTime = 0f;
-        }
-        else if (FrozenHold)
-        {
-            loco = L.Idle;
-            _lastLoco = loco; // pin: equal-loco path increments _legsTime, so keep it consistent without advancing
-        }
-        else if (loco != _lastLoco) { _legsTime = 0f; _lastLoco = loco; }
-        else _legsTime += dt;
-
-        FrameGroup legs = _legClips[(int)loco];
-
-        // [W14b LI3/Stage 4] the upper-body ACTION overlay (draw/pain/shoot/melee/taunt/die). When the server has an
-        // active upper action for this player (the expiry-resolved NetEntityState.UpperAction networked onto
-        // e.UpperAction) AND we have the server clock (serverNow; NaN on a pure demo / smoke harness), the torso plays
-        // the action clip at its phase (now − start) instead of the static aim pose — the legs keep their
-        // velocity-derived locomotion. The priority cascade lives in AnimDecide.GetUpperAnim (via SelectTorsoAction):
-        // DIE1/DIE2 (DEAD) outrank live actions and never expire, so a dead player's death torso is NEVER stomped by a
-        // late pain (and the server only ever networks DIE on a dead player). Falls back to the static aim path
-        // otherwise, which is bit-identical to before this wave (FromFrames' static Lerp4 = 0).
-        // Default to the static aim pose (bit-identical to pre-W14b); the overlay path replaces it when an
-        // action is active. Initialized up front so the compiler sees `anim` definitely assigned regardless
-        // of the action-clip branch (the static Split for an overlaid frame is a rare, brief-window cost).
-        SkeletonAnim anim = LocomotionBlend.Split(legs, _legsTime, _torsoClip, 0f);
-        if (e.UpperAction != 0 && (bodyClone || (!FrozenHold && !float.IsNaN(serverNow))))
-        {
-            var (active, phase) = bodyClone
-                ? (true, e.AnimActionTime)
-                : LocomotionBlend.SelectTorsoAction(e.UpperAction, e.AnimActionTime, serverNow);
-            if (active)
-            {
-                FrameGroup actionClip = _actionClips[e.UpperAction < _actionClips.Length ? e.UpperAction : 0];
-                if (actionClip.FrameCount > 0)
-                    anim = LocomotionBlend.Split(legs, _legsTime, actionClip, phase, _actionTag: true);
-            }
-        }
+        var (lower, upper) = _animation.Pose(e, dead, FrozenHold, dt, serverNow, blendTime);
         // Aim-bone pitch for the torso/arms. Remote players come through ClientEntityView, which renders the BODY
         // yaw-only (#50, e.Angles.X forced to 0) and parks the view pitch on the render-only ViewPitch field (#7)
         // — read that. The local player's own body (third-person crosshair-chase) is bound to a direct entity that
         // never passed through that choke point, so its pitch still rides Angles.X and ViewPitch is 0; fall back to
         // Angles.X there. The two are never both non-zero, so this can't double-count.
         float aimPitch = e.ViewPitch != 0f ? e.ViewPitch : e.Angles.X;
-        _player.FromFrames(anim, aimPitch, dead);
+        _player.FromLayers(lower, upper, aimPitch, dead);
 
         // 3.3: decide whether to PUSH the posed bones onto the Skeleton3D this frame. The synthesis above always
         // ran, so the skip never produces a stale logical pose — only a delayed visual refresh. Order matters:
@@ -496,125 +433,4 @@ public partial class PlayerModel : Node3D
         => new(new Basis(GV(m.Fwd), GV(m.Left), GV(m.Up)), GV(m.Origin));
 
     private static Vector3 GV(SN.Vector3 v) => new(v.X, v.Y, v.Z);
-
-    /// <summary>
-    /// Resolve the legs' per-intent clips + a torso clip from the model's framegroups (by a name keyword, else
-    /// a sensible fallback). Without framegroups, the whole pose range becomes one looping clip.
-    /// </summary>
-    // The Base animdecide FIXED-INDEX player animation registry (common/animdecide.qh REGISTER_ANIMATION
-    // order). Xonotic player IQMs define their clips via NAMELESS `.framegroups` lines; the DP engine
-    // auto-names those `groupified_<i>_anim` and Base's framenames tables match exactly those — i.e. the
-    // slot INDEX is the contract, not a name. (playtest #32: every port clip used to fall back to
-    // groups[0] = DIE1 because the name match found nothing on unnamed groups — remote players "played
-    // no animation / held the wrong pose" while locomotion selection itself was correct.)
-    private enum Slot
-    {
-        Die1 = 0, Die2 = 1, Draw = 2, Duck = 3, DuckWalk = 4, DuckJump = 5, DuckIdle = 6, Idle = 7,
-        Jump = 8, Pain1 = 9, Pain2 = 10, Shoot = 11, Taunt = 12, Run = 13, RunBackwards = 14,
-        StrafeLeft = 15, StrafeRight = 16, Dead1 = 17, Dead2 = 18, ForwardRight = 19, ForwardLeft = 20,
-        BackRight = 21, BackLeft = 22, Melee = 23, DuckWalkBackwards = 24, DuckWalkStrafeLeft = 25,
-        DuckWalkStrafeRight = 26, DuckWalkForwardRight = 27, DuckWalkForwardLeft = 28,
-        DuckWalkBackRight = 29, DuckWalkBackLeft = 30,
-    }
-
-    private void BuildClipTable(IqmData iqm, IReadOnlyList<FrameGroup>? groups)
-    {
-        int total = Math.Max(1, iqm.Frames.Length);
-        var whole = new FrameGroup(0, total, 20f, true);
-
-        // A model with NAMED groups (IQM internal anims / community models) resolves by keyword like before;
-        // an unnamed `.framegroups` set (every stock Xonotic player model) resolves by the Base slot index.
-        bool named = false;
-        if (groups is not null)
-            foreach (FrameGroup g in groups)
-                if (!string.IsNullOrEmpty(g.Name)) { named = true; break; }
-
-        FrameGroup PickByName(string[] keys)
-        {
-            if (groups is not null)
-                foreach (FrameGroup g in groups)
-                    foreach (string k in keys)
-                        if (!string.IsNullOrEmpty(g.Name) && g.Name.Contains(k, StringComparison.OrdinalIgnoreCase))
-                            return g;
-            // fall back to the first framegroup, else the whole range.
-            return groups is { Count: > 0 } ? groups[0] : whole;
-        }
-
-        // Base animfixfps(primary, fallback): a model missing the primary slot uses the fallback slot
-        // (animdecide.qc:68-96 — forwardright→straferight, melee→shoot, duckwalk-dirs→duckwalk, …).
-        FrameGroup BySlot(Slot idx, Slot fb)
-        {
-            if (groups is not null)
-            {
-                if ((int)idx < groups.Count) return groups[(int)idx];
-                if (fb != idx && (int)fb < groups.Count) return groups[(int)fb];
-            }
-            return groups is { Count: > 0 } ? groups[0] : whole;
-        }
-
-        // One resolver for both worlds: keyword on named sets, Base slot index on unnamed .framegroups sets.
-        FrameGroup Pick(Slot idx, Slot fb, params string[] keys)
-            => named ? PickByName(keys) : BySlot(idx, fb);
-
-        // The faithful animdecide locomotion set. Fallbacks mirror animdecide_load_if_needed (animdecide.qc:68-96):
-        // the diagonal/back clips fall back to their straight strafe; the duckwalk directional set falls back to
-        // plain duckwalk; idle/duckidle/jump/duckjump have their own clips. Named sets keep the keyword chains;
-        // unnamed .framegroups sets take the Base slot index (see the Slot enum note).
-        FrameGroup idle = Pick(Slot.Idle, Slot.Idle, "idle", "stand");
-        FrameGroup run = Pick(Slot.Run, Slot.Run, "run", "forward", "walk");
-        FrameGroup runback = Pick(Slot.RunBackwards, Slot.Run, "runbackwards", "run");
-        FrameGroup strafeL = Pick(Slot.StrafeLeft, Slot.Run, "strafeleft", "run");
-        FrameGroup strafeR = Pick(Slot.StrafeRight, Slot.Run, "straferight", "run");
-        FrameGroup duckidle = Pick(Slot.DuckIdle, Slot.Idle, "duckidle", "duck", "crouch");
-        FrameGroup duckwalk = Pick(Slot.DuckWalk, Slot.Run, "duckwalk", "duck", "crouch");
-
-        // Dying/dead legs play DIE1 (slot 0) — its non-looping end holds the corpse pose, matching Base's
-        // DEAD1 state (die1 frames while dying, then the settled dead1 hold).
-        _legClips[(int)L.Dead] = Pick(Slot.Die1, Slot.Die1, "death", "dead", "die");
-        _legClips[(int)L.Idle] = idle;
-        _legClips[(int)L.Run] = run;
-        _legClips[(int)L.RunBackwards] = runback;
-        _legClips[(int)L.StrafeLeft] = strafeL;
-        _legClips[(int)L.StrafeRight] = strafeR;
-        _legClips[(int)L.ForwardLeft] = Pick(Slot.ForwardLeft, Slot.StrafeLeft, "forwardleft", "strafeleft", "run");
-        _legClips[(int)L.ForwardRight] = Pick(Slot.ForwardRight, Slot.StrafeRight, "forwardright", "straferight", "run");
-        _legClips[(int)L.BackLeft] = Pick(Slot.BackLeft, Slot.StrafeLeft, "backleft", "strafeleft", "run");
-        _legClips[(int)L.BackRight] = Pick(Slot.BackRight, Slot.StrafeRight, "backright", "straferight", "run");
-        _legClips[(int)L.Jump] = Pick(Slot.Jump, Slot.Jump, "jump");
-        _legClips[(int)L.DuckIdle] = duckidle;
-        _legClips[(int)L.DuckWalk] = duckwalk;
-        _legClips[(int)L.DuckWalkBackwards] = Pick(Slot.DuckWalkBackwards, Slot.DuckWalk, "duckwalkbackwards", "duckwalk", "duck");
-        _legClips[(int)L.DuckWalkStrafeLeft] = Pick(Slot.DuckWalkStrafeLeft, Slot.DuckWalk, "duckwalkstrafeleft", "duckwalk", "duck");
-        _legClips[(int)L.DuckWalkStrafeRight] = Pick(Slot.DuckWalkStrafeRight, Slot.DuckWalk, "duckwalkstraferight", "duckwalk", "duck");
-        _legClips[(int)L.DuckWalkForwardLeft] = Pick(Slot.DuckWalkForwardLeft, Slot.DuckWalk, "duckwalkforwardleft", "duckwalk", "duck");
-        _legClips[(int)L.DuckWalkForwardRight] = Pick(Slot.DuckWalkForwardRight, Slot.DuckWalk, "duckwalkforwardright", "duckwalk", "duck");
-        _legClips[(int)L.DuckWalkBackLeft] = Pick(Slot.DuckWalkBackLeft, Slot.DuckWalk, "duckwalkbackleft", "duckwalk", "duck");
-        _legClips[(int)L.DuckWalkBackRight] = Pick(Slot.DuckWalkBackRight, Slot.DuckWalk, "duckwalkbackright", "duckwalk", "duck");
-        _legClips[(int)L.DuckJump] = Pick(Slot.DuckJump, Slot.Jump, "duckjump", "jump");
-        _torsoClip = Pick(Slot.Idle, Slot.Idle, "idle", "stand", "aim");
-
-        // [W14b LI3/Stage 4] the upper-body ACTION clips: draw / pain1 / pain2 / shoot / melee / taunt / die1 / die2.
-        // Force each clip NON-LOOPING and to the AnimDecide framerate (e.g. SHOOT = 5 fps / 0.2s, DRAW = 3 fps / 0.333s,
-        // PAIN = 2 fps / 0.5s, DIE = 0.5 fps / 2.0s, TAUNT = 0.33 fps / ~3.03s) so the client play PHASE clamps at the
-        // last frame exactly when the SERVER expiry window elapses — producer and consumer agree on the duration.
-        // The Base fallback discipline (animdecide.qc:88 melee → shoot; the duckwalk-variant → duckwalk) is BAKED into
-        // each Pick() keyword chain here, which SUBSUMES the cl-csqcmodel.fallbackframe.remap (no runtime frame-id remap).
-        FrameGroup ActionClip(AnimDecide.AnimUpperAction a, Slot idx, Slot fb, params string[] keys)
-        {
-            FrameGroup g = Pick(idx, fb, keys);
-            AnimDecide.AnimSpec spec = AnimDecide.SpecFor(a);
-            float fps = spec.FrameRate > 0f ? spec.FrameRate : (g.Fps > 0f ? g.Fps : 20f);
-            return new FrameGroup(g.FirstFrame, g.FrameCount, fps, loop: false, g.Name);
-        }
-        _actionClips[(int)AnimDecide.AnimUpperAction.Draw] = ActionClip(AnimDecide.AnimUpperAction.Draw, Slot.Draw, Slot.Draw, "draw", "raise");
-        _actionClips[(int)AnimDecide.AnimUpperAction.Pain1] = ActionClip(AnimDecide.AnimUpperAction.Pain1, Slot.Pain1, Slot.Pain1, "pain1", "pain");
-        _actionClips[(int)AnimDecide.AnimUpperAction.Pain2] = ActionClip(AnimDecide.AnimUpperAction.Pain2, Slot.Pain2, Slot.Pain1, "pain2", "pain");
-        _actionClips[(int)AnimDecide.AnimUpperAction.Shoot] = ActionClip(AnimDecide.AnimUpperAction.Shoot, Slot.Shoot, Slot.Shoot, "shoot", "attack", "fire");
-        // Base animdecide.qc:88 melee falls back to shoot — the keyword chain ends with the shoot keys so a model
-        // lacking a "melee" framegroup reuses the SHOOT clip (subsumes the fallbackframe melee→shoot remap).
-        _actionClips[(int)AnimDecide.AnimUpperAction.Melee] = ActionClip(AnimDecide.AnimUpperAction.Melee, Slot.Melee, Slot.Shoot, "melee", "shoot", "attack", "fire");
-        _actionClips[(int)AnimDecide.AnimUpperAction.Taunt] = ActionClip(AnimDecide.AnimUpperAction.Taunt, Slot.Taunt, Slot.Taunt, "taunt");
-        _actionClips[(int)AnimDecide.AnimUpperAction.Die1] = ActionClip(AnimDecide.AnimUpperAction.Die1, Slot.Die1, Slot.Die1, "die1", "death1", "death", "dead", "die");
-        _actionClips[(int)AnimDecide.AnimUpperAction.Die2] = ActionClip(AnimDecide.AnimUpperAction.Die2, Slot.Die2, Slot.Die1, "die2", "death2", "death", "dead", "die");
-    }
 }

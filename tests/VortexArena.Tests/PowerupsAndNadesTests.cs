@@ -60,6 +60,9 @@ public class PowerupsAndNadesTests
     {
         var facade = new TestFacade();
         Api.Services = facade;
+        // This fixture has no rounds. A preceding Onslaught world can otherwise suppress
+        // both the ice and darkness fields in their first think.
+        RoundHandler.RoundNotStartedProvider = null;
         GameRegistries.Reset();          // drop any mutator hooks from a prior test
         StatusEffectsCatalog.RegisterAll();
         NadeRegistry.RegisterAll();

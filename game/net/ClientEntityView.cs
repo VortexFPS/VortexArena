@@ -185,7 +185,8 @@ public sealed partial class ClientEntityView : Node
         // choke point both the pure client AND the listen host render players through. The pitch isn't lost: it
         // rides the separate render-only ViewPitch field, which PlayerModel's aim-bone layer reads (#7), so the
         // torso/arms still aim up/down while the legs stay upright — the body yaw-only, the aim layer pitched.
-        if (s.Kind is NetEntityKind.Player or NetEntityKind.Body)
+        // Respawn ghosts rotate freely. Their pitch and roll belong to the body itself.
+        if (s.Kind == NetEntityKind.Player || (s.Kind == NetEntityKind.Body && (s.Flags & NetEntityFlags.Dead) == 0))
         {
             e.Angles = new NVec3(0f, angles.Y, 0f);
             e.ViewPitch = angles.X;
@@ -226,9 +227,7 @@ public sealed partial class ClientEntityView : Node
         // the +1-BIASED pickup id (decoded into ItemWeaponId below) — letting it leak into ActiveWeaponId
         // would hand every raw-id consumer (Weapons.ById callers) an off-by-one weapon on item proxies.
         e.ActiveWeaponId = s.Kind == NetEntityKind.Player ? s.Weapon : -1;
-        // [W14a-anim] decode the upper-body action overlay (QC csqcmodel animdecide getupperanim) onto the proxy so a
-        // future torso-overlay render (LI3) plays the server-decided SHOOT/PAIN/DRAW/TAUNT/DEAD action over the
-        // velocity-derived legs. RESERVED — no server producer yet, so these are 0/idle until LI1 lands.
+        // The renderer derives the action duration from the displayed model.
         e.UpperAction = s.UpperAction;
         e.AnimActionTime = s.AnimActionTime;
         // [W14a-wepent] decode the exterior-weapon block (QC common/wepent.qh) onto the proxy: the remote third-person

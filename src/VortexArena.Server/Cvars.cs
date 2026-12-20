@@ -328,6 +328,10 @@ public static class Cvars
         new("g_respawn_delay_forced", "0"),
         new("g_respawn_waves", "0"),
         new("g_respawn_ghosts", "1"),
+        new("g_respawn_ghosts_speed", "5"),
+        new("g_respawn_ghosts_time", "4.5"),
+        new("g_respawn_ghosts_fadetime", "1.5"),
+        new("g_respawn_ghosts_alpha", "1"),
 
         // ---- bot management (bot cvars; defaults = SHIPPED xonotic-server.cfg:120-195 values — these matter
         //      when the real cfg tree isn't mounted, so they must not drift from stock) ----

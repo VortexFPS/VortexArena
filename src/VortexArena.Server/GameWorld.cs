@@ -2913,7 +2913,7 @@ public sealed class GameWorld
         using (Prof.Sample("move.pre"))
             MutatorHooks.PlayerPreThink.Call(ref pre);
 
-        // Dead players don't move (QC: PlayerThink bails for IS_DEAD); they await the respawn driver. The
+        // Dead players skip command-driven movement. Their toss physics runs below. The
         // pre-match countdown freezes players (QC: time < game_starttime) — but WARMUP is freely playable, so
         // movement is allowed during warmup even though scoring/creature-damage are off.
         bool qualifyingUntilDeferredReset = GameType is Race { QualifyingThenRace: true } && Warmup.HasDeferredReset;
@@ -2997,15 +2997,25 @@ public sealed class GameWorld
             Intermission.RequestExit();
 
         // ---- dead-player respawn state machine (QC PlayerThink dead branch) ----
-        // A dead (non-observer) player doesn't move; it runs the DEAD_DYING→DEAD→RESPAWNABLE→RESPAWNING machine
+        // A dead (non-observer) player runs the DEAD_DYING→DEAD→RESPAWNABLE→RESPAWNING machine
         // each tick off this tick's fire/jump buttons, so the player respawns by pressing fire after the delay
         // (or is force-respawned with g_forced_respawn). The input was already dequeued/acked above.
         if (p.IsDead && !p.IsObserver)
         {
             if (Mutators.ByName("sandbox") is SandboxMutator { Added: true } sandbox)
                 sandbox.DriveDrag(p, held: false, Simulation.FrameTime);
+            // SimulationLoop excludes clients from its MOVETYPE pass. Advance the corpse here
+            // even when round rules deny respawn, without applying movement commands or tossing
+            // a newly respawned player. Noclip deaths deliberately stay where they died.
+            if (p.MoveType == MoveType.Toss && !GameStopped && !preMatchFreeze)
+                MoveTypePhysics.PhysicsToss(Simulation.Physics, p);
+            if (p.CorpseFadeStart > 0f && Time >= p.CorpseFadeStart && p.Alpha >= 0f)
+            {
+                p.Alpha -= Simulation.FrameTime; // SUB_SetFade over one second
+                if (p.Alpha < 0.01f) p.Alpha = -1f;
+            }
             DeadPlayerThink(p, input);
-            return; // dead players don't run movement/PostThink (PostThink is a no-op while dead anyway)
+            return;
         }
 
         // QC: apply the usercmd view angles to the player entity every frame. Without this the entity keeps its

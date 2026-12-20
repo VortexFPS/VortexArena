@@ -394,8 +394,7 @@ public partial class ClientWorld : Node3D
     /// <summary>[W14b LI3] Host-set accessor for the current SERVER clock time (<see cref="ClientNet.LatestServerTime"/>)
     /// — the clock the networked <c>Entity.AnimActionTime</c> (the upper-body action start) is stamped on, so the
     /// torso-action overlay computes the right play phase (<c>now − start</c>). NetGame wires it; null (a pure demo /
-    /// the --skeleton-smoke harness) disables the action overlay (PlayerModel.Pose falls back to the static aim pose),
-    /// keeping those paths bit-identical to before this wave.</summary>
+    /// the smoke harness) uses the local locomotion and death clocks.</summary>
     public Func<float>? ServerTimeProvider { get; set; }
 
     /// <summary>
@@ -1313,8 +1312,9 @@ public partial class ClientWorld : Node3D
         float cullDistSq = poseCull ? cullDist * cullDist : 0f;
         int localId = AppearanceProvider?.Invoke()?.LocalNetId ?? -1;
         // [W14b LI3] the server clock the networked anim-action start is stamped on; NaN (no provider) disables the
-        // torso-action overlay so a pure demo / the smoke harness keeps the static aim pose unchanged.
+        // live action overlay in a demo without snapshots.
         float serverNow = ServerTimeProvider?.Invoke() ?? float.NaN;
+        float blendTime = CvarF("cl_nolerp", 0f) != 0f ? 0f : CvarF("cl_lerpanim_maxdelta_framegroups", 0.05f);
         Godot.Vector3 viewG = ListenerPos();
         using (FrameProfiler.Scope("cw.players"))
         foreach (PlayerModel pm in _playerModels.Values)
@@ -1337,7 +1337,7 @@ public partial class ClientWorld : Node3D
                 // QC ENT_CLIENT_STATUSEFFECTS frozen: hold the skeletal pose static while encased (the ice block
                 // freezes the animation, not just the tint). Set from the networked StatusEffects bitmap before posing.
                 pm.FrozenHold = HasStatusEffect(e, StatusEffectsCatalog.Frozen);
-                pm.Pose(e, dtAnim, poseCull, isLocal, distSq, cullDistSq, serverNow);
+                pm.Pose(e, dtAnim, poseCull, isLocal, distSq, cullDistSq, serverNow, blendTime);
                 // Cosmetic add-on layer also attaches to the skeletal player node (it follows origin/yaw like the
                 // EntityNode path) so the ice block / held buff glow ride the posed body too.
                 _cosmetics.Drive(e, pm);

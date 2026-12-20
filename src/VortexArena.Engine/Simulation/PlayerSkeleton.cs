@@ -54,8 +54,7 @@ public sealed class PlayerSkeletonConfig
 /// primitives in <see cref="SkeletonManager"/>; Godot-free, so the renderer just reads the posed bone matrices
 /// (<see cref="GetBoneAbs"/>) and pushes them onto its Skeleton3D.
 ///
-/// Frames 1+3 drive the upper body, frames 2+4 the lower body — exactly the QC's lerpfrac juggling in
-/// <c>skeleton_from_frames</c>.
+/// Each layer can blend the two adjacent poses of both its current and outgoing clip.
 /// </summary>
 public sealed class PlayerSkeleton
 {
@@ -110,62 +109,33 @@ public sealed class PlayerSkeleton
         if (_skel != 0) { _mgr.Delete(_skel); _skel = 0; }
     }
 
-    /// <summary>
-    /// QC <c>skeleton_from_frames</c>: pose the skeleton for this frame. <paramref name="anim"/> is the entity's
-    /// resolved 4-frame blend (frame1-4 + lerpfrac/3/4); the upper body uses frames 1+3, the lower body frames
-    /// 2+4. <paramref name="viewPitch"/> is <c>v_angle.x</c> (bends the aim bones unless <paramref name="isDead"/>).
-    /// </summary>
+    /// <summary>Decode the compact legs (1+2) and torso (3+4) blend used by LocomotionBlend.Split.</summary>
     public void FromFrames(SkeletonAnim anim, float viewPitch, bool isDead)
+    {
+        SkeletonAnim lower = anim, upper = anim;
+        lower.Lerp *= 2f;
+        lower.Lerp3 = lower.Lerp4 = 0f;
+        upper.Lerp = 0f;
+        upper.Lerp3 *= 2f;
+        upper.Lerp4 *= 2f;
+        FromLayers(lower, upper, viewPitch, isDead);
+    }
+
+    /// <summary>Build independently interpolated layers, then apply the live player's aim.</summary>
+    public void FromLayers(SkeletonAnim lower, SkeletonAnim upper, float viewPitch, bool isDead)
     {
         EnsureCreated();
         if (_skel == 0) return;
         int n = _numBones;
 
-        float saveLerp = anim.Lerp, saveLerp3 = anim.Lerp3, saveLerp4 = anim.Lerp4;
-
-        // fixbone: build everything as the UPPER body first and snapshot the split bone's orientation, so it can
-        // be re-anchored after the per-group split (QC fixbone_oldangles).
-        BoneMatrix fixboneOrientation = default;
-        bool haveFix = false;
-        if (_cfg.FixBone && _cfg.BoneUpperBody > 0)
-        {
-            // [W14b LI3] snapshot the split bone with the SAME upper-body weighting the real upper run uses below
-            // (frames 1+3+4, both doubled) so the re-anchor orientation matches the action-animated torso, not a
-            // stale frame3-only pose. Lerp4 = 0 for the static aim path keeps this bit-identical there.
-            SkeletonAnim a = anim; a.Lerp = 0; a.Lerp3 = saveLerp3 * 2; a.Lerp4 = saveLerp4 * 2;
-            _mgr.Build(_skel, a, _model, 0f, 1, n);
-            fixboneOrientation = _mgr.GetBoneAbs(_skel, _cfg.BoneUpperBody);
-            haveFix = true;
-        }
-
-        // Walk contiguous same-type bone runs, building each with its body's frame pair.
-        int bone = 0;
-        while (bone < n)
-        {
-            int firstBone = bone;
-            int type = _boneType[bone];
-            for (bone++; bone < n && _boneType[bone] == type; bone++) { }
-
-            SkeletonAnim a = anim;
-            // [W14b LI3] UPPER body = the torso/action frames 3+4 (frame1 weight → 0 when Lerp3+Lerp4 = 0.5),
-            // both DOUBLED so a (Lerp3,Lerp4) pair summing to 0.5 fully fills the upper body with the action clip
-            // (Frame3 current + Frame4 next). The static aim path passes Lerp4 = 0, so this stays bit-identical
-            // (frame3 only) there; an active action passes a non-zero Lerp4 to animate frame3→frame4.
-            if (type == BoneTypeUpper) { a.Lerp = 0; a.Lerp3 = saveLerp3 * 2; a.Lerp4 = saveLerp4 * 2; } // frames 1+3+4
-            // LOWER body = the LEGS frames 1+2 only. Frame4 carries the TORSO's next frame (LI3), which must NEVER
-            // bleed into the legs, so pin the lower Lerp4 to 0 (was saveLerp4*2 — a no-op for the static path where
-            // Lerp4 was always 0, but it would tear the torso into the legs once an action feeds a non-zero Lerp4).
-            else { a.Lerp = saveLerp * 2; a.Lerp3 = 0; a.Lerp4 = 0; }                                    // frames 1+2
-            _mgr.Build(_skel, a, _model, 0f, firstBone + 1, bone); // 1-based inclusive [firstBone+1 .. bone]
-        }
-
-        if (haveFix)
-        {
-            // keep the post-split origin, restore the captured upper-body orientation.
-            BoneMatrix cur = _mgr.GetBoneAbs(_skel, _cfg.BoneUpperBody);
-            SetBoneAbs(_cfg.BoneUpperBody,
-                new BoneMatrix(fixboneOrientation.Fwd, fixboneOrientation.Left, fixboneOrientation.Up, cur.Origin));
-        }
+        // Whole-body clips (especially deaths) need no split or spine re-anchoring.
+        // Reconstructing a relative transform from interpolated axes can distort the original pose.
+        if (lower.Frame == upper.Frame && lower.Frame2 == upper.Frame2 && lower.Frame3 == upper.Frame3
+            && lower.Frame4 == upper.Frame4 && lower.Lerp == upper.Lerp && lower.Lerp3 == upper.Lerp3
+            && lower.Lerp4 == upper.Lerp4)
+            _mgr.Build(_skel, lower, _model, 0f, 1, n);
+        else
+            BuildSplit(lower, upper);
 
         if (!isDead)
         {
@@ -181,6 +151,34 @@ public sealed class PlayerSkeleton
                 BoneMatrix newAbs = new(aim.Rotate(curAbs.Fwd), aim.Rotate(curAbs.Left), aim.Rotate(curAbs.Up), curAbs.Origin);
                 SetBoneAbs(aimBone, newAbs);
             }
+        }
+    }
+
+    private void BuildSplit(SkeletonAnim lower, SkeletonAnim upper)
+    {
+        bool fix = _cfg.FixBone && _cfg.BoneUpperBody > 0;
+        BoneMatrix orientation = default;
+        if (fix)
+        {
+            _mgr.Build(_skel, upper, _model, 0f, 1, _numBones);
+            orientation = _mgr.GetBoneAbs(_skel, _cfg.BoneUpperBody);
+        }
+
+        int bone = 0;
+        while (bone < _numBones)
+        {
+            int firstBone = bone;
+            int type = _boneType[bone];
+            for (bone++; bone < _numBones && _boneType[bone] == type; bone++) { }
+            if (!fix || type != BoneTypeUpper) // fix already built the upper bones
+                _mgr.Build(_skel, type == BoneTypeUpper ? upper : lower, _model, 0f, firstBone + 1, bone);
+        }
+
+        if (fix)
+        {
+            BoneMatrix cur = _mgr.GetBoneAbs(_skel, _cfg.BoneUpperBody);
+            SetBoneAbs(_cfg.BoneUpperBody,
+                new BoneMatrix(orientation.Fwd, orientation.Left, orientation.Up, cur.Origin));
         }
     }
 

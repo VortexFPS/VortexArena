@@ -1,23 +1,8 @@
 namespace VortexArena.Common.Gameplay;
 
 /// <summary>
-/// The upper-body ACTION half of QuakeC's <c>animdecide</c> (common/animdecide.qc) — the DECISION logic only,
-/// kept Godot-free and unit-testable. This is the SHARED CONTRACT referenced by BOTH the server producer
-/// (the weapon-fire set-site + the per-frame expiry in ServerNet/BuildEntitySet) and the client torso-overlay
-/// consumer (LocomotionBlend.SelectTorsoAction / PlayerModel.Pose), so the two agree on the action id space
-/// and the running-window timing.
-///
-/// <para>Scope (Wave-14b Stage 4): the full action set — DRAW, PAIN1/PAIN2, SHOOT, MELEE, TAUNT, DIE1/DIE2 —
-/// is wired. Each has its Base (fps, numframes) row in <see cref="SpecFor"/> and a faithful server set-site
-/// (DRAW on weapon raise; PAIN on the pain debounce; SHOOT/MELEE at the fire-commit; TAUNT on the manual-taunt
-/// voice; DIE on death), mirroring Base's <c>animdecide_setaction</c> / <c>animdecide_setstate</c> call sites.</para>
-///
-/// <para>Faithful mapping: Base's <c>animdecide_getupperanim</c> (animdecide.qc:109-153) chooses, in
-/// priority order, DEAD (die1/die2/frozen) &gt; ACTIVE (a running explicit action whose window
-/// <c>time &lt;= start + numframes/framerate</c> hasn't elapsed) &gt; IDLE. The SHOOT window mirrors
-/// <c>e.anim_shoot = animfixfps(e, ANIM_VEC(shoot, 1, 5), …)</c> — numframes 1, framerate 5 → a 1/5 = 0.2s
-/// run, after which the action expires back to idle (None). <c>SetAction</c> is the
-/// <c>animdecide_setaction</c> latch (records the action + its start time).</para>
+/// Server action latch and the animdecide.qc fallback windows for callers without a model.
+/// The client resolves the actual duration from the rendered model, as in QC animfixfps.
 /// </summary>
 public static class AnimDecide
 {
@@ -57,13 +42,7 @@ public static class AnimDecide
         public float DurationSeconds => FrameRate > 0f ? NumFrames / FrameRate : 0f;
     }
 
-    /// <summary>
-    /// The per-action (numframes, framerate) table — seeded with SHOOT (Base <c>ANIM_VEC(shoot, 1, 5)</c> →
-    /// 0.2s). PAIN/DRAW/TAUNT/MELEE/DIE rows are reserved for Stage 4; until set they fall through to a
-    /// zero-duration window (they expire immediately, so a stray latch never sticks). The same numbers are
-    /// referenced client-side by <see cref="VortexArena.Engine.Simulation"/> via <see cref="SpecFor"/> so the
-    /// phase/clamp math agrees with the server expiry.
-    /// </summary>
+    /// <summary>ANIM_VEC defaults used only when no model frame duration is available.</summary>
     public static AnimSpec SpecFor(AnimUpperAction action) => action switch
     {
         // Base animdecide.qc:68-88 — each row is `animfixfps(e, ANIM_VEC(<name>, numframes, rate), …)`: numframes

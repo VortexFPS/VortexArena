@@ -1,9 +1,13 @@
 using System;
+using System.Buffers;
+using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.IO;
 using System.IO.Compression;
 using System.Linq;
 using System.Text;
+using System.Threading;
+using Microsoft.Win32.SafeHandles;
 
 namespace VortexArena.Formats.Vfs;
 
@@ -488,6 +492,26 @@ public sealed class VirtualFileSystem : IDisposable
     }
 
     /// <summary>
+    /// Fast, zero-decompression fingerprint for <paramref name="vpath"/> derived from the winning mount's
+    /// metadata (ZIP central-directory CRC32 + sizes for <c>.pk3</c> mounts; file length + mtime for loose
+    /// directories). Used for speculative cache preloading prior to inflating large assets such as BSPs.
+    /// </summary>
+    public bool TryGetFastFingerprint(string vpath, out ulong fingerprint)
+    {
+        fingerprint = 0;
+        string key = AssetPaths.Normalize(vpath);
+        if (key.Length == 0)
+            return false;
+        foreach (IMount m in _mounts)
+        {
+            if (!m.Contains(key))
+                continue;
+            return m.TryGetFastFingerprint(key, out fingerprint);
+        }
+        return false;
+    }
+
+    /// <summary>
     /// Reads the highest-priority occurrence of <paramref name="vpath"/> as raw bytes.
     /// Throws <see cref="AssetParseException"/> if no mount contains the path, or if the underlying
     /// archive/file read fails (so callers can skip a bad asset instead of crashing).
@@ -904,6 +928,9 @@ public sealed class VirtualFileSystem : IDisposable
 
         /// <summary>Absolute on-disk path for <paramref name="key"/> if backed by a loose file, else null.</summary>
         string? TryGetDiskPath(string key) => null;
+
+        /// <summary>Fast metadata fingerprint for <paramref name="key"/> without decompressing its contents.</summary>
+        bool TryGetFastFingerprint(string key, out ulong fingerprint) { fingerprint = 0; return false; }
     }
 
     /// <summary>A loose directory mount (<c>.pk3dir</c> or a plain gamedir). Files read straight off disk.</summary>
@@ -937,6 +964,22 @@ public sealed class VirtualFileSystem : IDisposable
         public bool Contains(string key) => _index.ContainsKey(key);
         public string? TryGetDiskPath(string key) => _index.TryGetValue(key, out string? full) ? full : null;
 
+        public bool TryGetFastFingerprint(string key, out ulong fingerprint)
+        {
+            fingerprint = 0;
+            if (!_index.TryGetValue(key, out string? full))
+                return false;
+            try
+            {
+                var fi = new FileInfo(full);
+                if (!fi.Exists) return false;
+                ulong fp = ((ulong)fi.Length * 0x9E3779B185EBCA87UL) ^ ((ulong)fi.LastWriteTimeUtc.Ticks * 0xC2B2AE3D27D4EB4FUL);
+                fingerprint = fp == 0 ? 1UL : fp;
+                return true;
+            }
+            catch { return false; }
+        }
+
         public byte[] ReadBytes(string key)
         {
             if (!_index.TryGetValue(key, out string? full))
@@ -961,18 +1004,33 @@ public sealed class VirtualFileSystem : IDisposable
     }
 
     /// <summary>
-    /// A zip-archive mount (<c>.pk3</c>/<c>.zip</c>). The archive is opened once and kept open; the
-    /// central directory is indexed up front. <see cref="ZipArchive"/> and its backing stream are not
-    /// thread-safe for concurrent reads, so each read is serialized under <see cref="_gate"/>.
+    /// A zip-archive mount (<c>.pk3</c>/<c>.zip</c>). The central directory is indexed once at mount time.
+    /// Store/Deflate unencrypted entries are read concurrently without locking via <see cref="RandomAccess.Read"/>
+    /// on a shared <see cref="SafeFileHandle"/> (and per-call <see cref="DeflateStream"/> over a pooled buffer),
+    /// allowing multi-core asset loaders to read and decompress from large packs like <c>shared.pk3</c> in
+    /// parallel. Exotic/Zip64/encrypted entries fall back to the locked <see cref="ZipArchive"/> path.
     /// </summary>
     private sealed class Pk3Mount : IMount
     {
+        private readonly record struct FastZipEntry(
+            long LocalHeaderOffset,
+            int CompressedSize,
+            int UncompressedSize,
+            uint Crc32,
+            ushort Method,
+            int Slot);
+
         private readonly string _path;
         private readonly object _gate = new();
         private FileStream? _stream;
         private ZipArchive? _archive;
+        private SafeFileHandle? _handle;
         // normalized-vpath -> entry full name (the original entry key into the archive).
         private readonly Dictionary<string, string> _index;
+        // normalized-vpath -> lock-free direct-read descriptor (Store/Deflate unencrypted entries).
+        private readonly Dictionary<string, FastZipEntry>? _fastIndex;
+        // Lazily resolved data offsets (localHeaderOffset + 30 + localNameLen + localExtraLen), -1 until resolved.
+        private readonly long[]? _dataOffsets;
         // normalized-vpath -> normalized target vpath for S_IFLNK (symlink) entries, the product of
         // Xonotic's build-time dedup (symlink-deduplicate.sh). The pk3 stores such an entry with the
         // target path as its body and the Unix S_IFLNK mode in its external attributes; without this a
@@ -1012,6 +1070,29 @@ public sealed class VirtualFileSystem : IDisposable
                 _stream.Dispose();
                 _stream = null;
                 throw;
+            }
+
+            // Build the lock-free Central Directory table for parallel Store/Deflate reads. Any parse failure
+            // (Zip64, unusual layout, etc.) simply leaves _fastIndex null and falls back to _archive safely.
+            try
+            {
+                _handle = File.OpenHandle(_path, FileMode.Open, FileAccess.Read,
+                    FileShare.Read | FileShare.Delete, FileOptions.RandomAccess);
+                if (TryIndexCentralDirectory(_handle, _stampLength, out Dictionary<string, FastZipEntry>? fast, out long[]? offsets))
+                {
+                    _fastIndex = fast;
+                    _dataOffsets = offsets;
+                }
+                else
+                {
+                    _handle.Dispose();
+                    _handle = null;
+                }
+            }
+            catch
+            {
+                _handle?.Dispose();
+                _handle = null;
             }
 
             // (key, entry, declared) — `declared` distinguishes an entry that still carries its S_IFLNK bit
@@ -1074,6 +1155,19 @@ public sealed class VirtualFileSystem : IDisposable
         public IEnumerable<string> Keys => _index.Keys;
         public bool Contains(string key) => _index.ContainsKey(key);
 
+        public bool TryGetFastFingerprint(string key, out ulong fingerprint)
+        {
+            fingerprint = 0;
+            key = FollowLinks(key);
+            if (_fastIndex is not null && _fastIndex.TryGetValue(key, out FastZipEntry fe))
+            {
+                ulong fp = ((ulong)fe.Crc32 << 32) ^ (uint)fe.UncompressedSize ^ ((ulong)(uint)fe.CompressedSize << 16);
+                fingerprint = fp == 0 ? 1UL : fp;
+                return true;
+            }
+            return false;
+        }
+
         /// <summary>Still the same archive we indexed? A disposed mount, a deleted file, or one whose size or
         /// mtime moved answers false and gets rebuilt by the rescan.</summary>
         public bool IsCurrent()
@@ -1097,6 +1191,17 @@ public sealed class VirtualFileSystem : IDisposable
         public byte[] ReadBytes(string key)
         {
             key = FollowLinks(key);   // Xonotic dedup links, and ones whose S_IFLNK bit was stripped
+
+            if (_fastIndex is not null && _fastIndex.TryGetValue(key, out FastZipEntry fe))
+            {
+                byte[]? result = null;
+                if (TryReadFast(fe, ref result, out int n))
+                {
+                    if (n != result!.Length)
+                        Array.Resize(ref result, n);
+                    return result;
+                }
+            }
 
             if (!_index.TryGetValue(key, out string? entryName))
                 throw new AssetParseException($"\"{key}\" not present in pk3 \"{_path}\".");
@@ -1136,6 +1241,12 @@ public sealed class VirtualFileSystem : IDisposable
         {
             key = FollowLinks(key);   // Xonotic dedup links, and ones whose S_IFLNK bit was stripped
 
+            if (_fastIndex is not null && _fastIndex.TryGetValue(key, out FastZipEntry fe))
+            {
+                if (TryReadFast(fe, ref buffer, out int n))
+                    return n;
+            }
+
             if (!_index.TryGetValue(key, out string? entryName))
                 throw new AssetParseException($"\"{key}\" not present in pk3 \"{_path}\".");
 
@@ -1160,6 +1271,222 @@ public sealed class VirtualFileSystem : IDisposable
                     read += n;
                 }
                 return read;
+            }
+        }
+
+        private bool TryReadFast(FastZipEntry fe, ref byte[]? buffer, out int bytesRead)
+        {
+            bytesRead = 0;
+            SafeFileHandle? handle = Volatile.Read(ref _handle);
+            if (handle is null || handle.IsClosed)
+                throw new AssetParseException($"pk3 \"{_path}\" has been disposed.");
+
+            try
+            {
+                long dataOffset = Volatile.Read(ref _dataOffsets![fe.Slot]);
+                if (dataOffset < 0)
+                {
+                    Span<byte> lh = stackalloc byte[30];
+                    if (!ReadExactlyAt(handle, lh, fe.LocalHeaderOffset))
+                        return false;
+                    if (BinaryPrimitives.ReadUInt32LittleEndian(lh) != 0x04034b50u)
+                        return false;
+                    ushort nameLen = BinaryPrimitives.ReadUInt16LittleEndian(lh.Slice(26, 2));
+                    ushort extraLen = BinaryPrimitives.ReadUInt16LittleEndian(lh.Slice(28, 2));
+                    dataOffset = fe.LocalHeaderOffset + 30L + nameLen + extraLen;
+                    Volatile.Write(ref _dataOffsets![fe.Slot], dataOffset);
+                }
+
+                int uncompLen = fe.UncompressedSize;
+                if (buffer is null)
+                    buffer = new byte[uncompLen];
+                else
+                    EnsureCapacity(ref buffer, uncompLen);
+                byte[] dest = buffer!;
+
+                if (uncompLen == 0)
+                {
+                    bytesRead = 0;
+                    return true;
+                }
+
+                if (fe.Method == 0)
+                {
+                    if (!ReadExactlyAt(handle, dest.AsSpan(0, uncompLen), dataOffset))
+                        return false;
+                    bytesRead = uncompLen;
+                    return true;
+                }
+
+                if (fe.Method == 8)
+                {
+                    int compLen = fe.CompressedSize;
+                    byte[] compBuf = ArrayPool<byte>.Shared.Rent(compLen);
+                    try
+                    {
+                        if (!ReadExactlyAt(handle, compBuf.AsSpan(0, compLen), dataOffset))
+                            return false;
+                        int inflated = VortexArena.Formats.Images.FastInflate.TryDecompress(compBuf, 0, compLen, dest, uncompLen);
+                        if (inflated == uncompLen)
+                        {
+                            bytesRead = uncompLen;
+                            return true;
+                        }
+                        using var ms = new MemoryStream(compBuf, 0, compLen, writable: false);
+                        using var ds = new DeflateStream(ms, CompressionMode.Decompress, leaveOpen: true);
+                        int read = 0;
+                        while (read < uncompLen)
+                        {
+                            int n = ds.Read(dest, read, uncompLen - read);
+                            if (n == 0) break;
+                            read += n;
+                        }
+                        bytesRead = read;
+                        return true;
+                    }
+                    finally
+                    {
+                        ArrayPool<byte>.Shared.Return(compBuf);
+                    }
+                }
+
+                return false;
+            }
+            catch (ObjectDisposedException)
+            {
+                throw new AssetParseException($"pk3 \"{_path}\" has been disposed.");
+            }
+        }
+
+        private static bool ReadExactlyAt(SafeFileHandle handle, Span<byte> dest, long offset)
+        {
+            int total = 0;
+            while (total < dest.Length)
+            {
+                int n = RandomAccess.Read(handle, dest.Slice(total), offset + total);
+                if (n == 0)
+                    return false;
+                total += n;
+            }
+            return true;
+        }
+
+        private static bool TryIndexCentralDirectory(
+            SafeFileHandle handle,
+            long fileLength,
+            out Dictionary<string, FastZipEntry>? fastIndex,
+            out long[]? dataOffsets)
+        {
+            fastIndex = null;
+            dataOffsets = null;
+            if (fileLength < 22)
+                return false;
+
+            // Locate End of Central Directory (EOCD) record at tail of archive.
+            int tailLen = (int)Math.Min(fileLength, 65536 + 22);
+            long tailStart = fileLength - tailLen;
+            byte[] tail = ArrayPool<byte>.Shared.Rent(tailLen);
+            int eocdRel = -1;
+            try
+            {
+                if (!ReadExactlyAt(handle, tail.AsSpan(0, tailLen), tailStart))
+                    return false;
+                for (int i = tailLen - 22; i >= 0; i--)
+                {
+                    if (BinaryPrimitives.ReadUInt32LittleEndian(tail.AsSpan(i, 4)) == 0x06054b50u)
+                    {
+                        ushort commentLen = BinaryPrimitives.ReadUInt16LittleEndian(tail.AsSpan(i + 20, 2));
+                        if (i + 22 + commentLen == tailLen)
+                        {
+                            eocdRel = i;
+                            break;
+                        }
+                    }
+                }
+                if (eocdRel < 0)
+                    return false;
+
+                ushort diskNo = BinaryPrimitives.ReadUInt16LittleEndian(tail.AsSpan(eocdRel + 4, 2));
+                ushort cdDisk = BinaryPrimitives.ReadUInt16LittleEndian(tail.AsSpan(eocdRel + 6, 2));
+                if (diskNo != 0 || cdDisk != 0)
+                    return false;
+
+                uint cdSize = BinaryPrimitives.ReadUInt32LittleEndian(tail.AsSpan(eocdRel + 12, 4));
+                uint cdOffset = BinaryPrimitives.ReadUInt32LittleEndian(tail.AsSpan(eocdRel + 16, 4));
+                if (cdSize == 0xFFFFFFFFu || cdOffset == 0xFFFFFFFFu)
+                    return false; // Zip64 archive — fall back to ZipArchive
+                if (cdSize > 64 * 1024 * 1024 || (long)cdOffset + cdSize > fileLength)
+                    return false;
+
+                byte[] cd = ArrayPool<byte>.Shared.Rent((int)cdSize);
+                try
+                {
+                    if (!ReadExactlyAt(handle, cd.AsSpan(0, (int)cdSize), cdOffset))
+                        return false;
+
+                    var map = new Dictionary<string, FastZipEntry>(StringComparer.Ordinal);
+                    int pos = 0;
+                    int slot = 0;
+                    int cdEnd = (int)cdSize;
+                    while (pos + 46 <= cdEnd)
+                    {
+                        if (BinaryPrimitives.ReadUInt32LittleEndian(cd.AsSpan(pos, 4)) != 0x02014b50u)
+                            return false;
+                        ushort flags = BinaryPrimitives.ReadUInt16LittleEndian(cd.AsSpan(pos + 8, 2));
+                        ushort method = BinaryPrimitives.ReadUInt16LittleEndian(cd.AsSpan(pos + 10, 2));
+                        uint crc32 = BinaryPrimitives.ReadUInt32LittleEndian(cd.AsSpan(pos + 16, 4));
+                        uint compSize = BinaryPrimitives.ReadUInt32LittleEndian(cd.AsSpan(pos + 20, 4));
+                        uint uncompSize = BinaryPrimitives.ReadUInt32LittleEndian(cd.AsSpan(pos + 24, 4));
+                        ushort nameLen = BinaryPrimitives.ReadUInt16LittleEndian(cd.AsSpan(pos + 28, 2));
+                        ushort extraLen = BinaryPrimitives.ReadUInt16LittleEndian(cd.AsSpan(pos + 30, 2));
+                        ushort commentLen = BinaryPrimitives.ReadUInt16LittleEndian(cd.AsSpan(pos + 32, 2));
+                        uint localOffset = BinaryPrimitives.ReadUInt32LittleEndian(cd.AsSpan(pos + 42, 4));
+
+                        int nextPos = pos + 46 + nameLen + extraLen + commentLen;
+                        if (nextPos > cdEnd)
+                            return false;
+
+                        string fullName = Encoding.UTF8.GetString(cd, pos + 46, nameLen);
+                        pos = nextPos;
+                        if (fullName.Length == 0 || fullName[^1] == '/')
+                            continue;
+                        string key = AssetPaths.Normalize(fullName);
+                        if (key.Length == 0)
+                            continue;
+
+                        bool fastOk = (flags & 1) == 0
+                            && (method == 0 || method == 8)
+                            && compSize != 0xFFFFFFFFu
+                            && uncompSize != 0xFFFFFFFFu
+                            && localOffset != 0xFFFFFFFFu
+                            && compSize <= int.MaxValue
+                            && uncompSize <= int.MaxValue
+                            && (long)localOffset + 30L <= fileLength;
+
+                        if (fastOk)
+                        {
+                            map[key] = new FastZipEntry(localOffset, (int)compSize, (int)uncompSize, crc32, method, slot++);
+                        }
+                        else
+                        {
+                            map.Remove(key); // last entry wins; fall back to locked ZipArchive for this key
+                        }
+                    }
+
+                    var offsets = new long[slot];
+                    Array.Fill(offsets, -1L);
+                    fastIndex = map;
+                    dataOffsets = offsets;
+                    return true;
+                }
+                finally
+                {
+                    ArrayPool<byte>.Shared.Return(cd);
+                }
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(tail);
             }
         }
 
@@ -1262,6 +1589,7 @@ public sealed class VirtualFileSystem : IDisposable
 
         public void Dispose()
         {
+            Interlocked.Exchange(ref _handle, null)?.Dispose();
             lock (_gate)
             {
                 _archive?.Dispose();

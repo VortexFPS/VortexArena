@@ -525,6 +525,15 @@ public sealed class GameWorld
         catch (VortexArena.Formats.AssetParseException) { return null; }
     }
 
+    /// <summary>Optional pre-parsed server config snapshot (built off-thread during map load or cached across
+    /// matches for the same VFS mounts) so <see cref="Boot"/> replays cvars/aliases in ~1 ms instead of
+    /// re-reading and re-parsing 32 <c>.cfg</c> files.</summary>
+    public VortexArena.Common.Config.ConfigLoader.ServerConfigSnapshot? PreloadedServerConfig { get; set; }
+
+    /// <summary>Optional prebuilt per-model <see cref="ModelSurface"/> lists from
+    /// <see cref="BspSurfaceBuilder.BuildAll"/> (computed off-thread during map load).</summary>
+    public List<VortexArena.Engine.Simulation.ModelSurface>[]? PreloadedBspSurfaces { get; set; }
+
     /// <summary>Diagnostics from the last config load (null until <see cref="Boot"/> runs with a <see cref="ConfigReader"/>).</summary>
     public VortexArena.Common.Config.ConfigInterpreter? LoadedConfig { get; private set; }
 
@@ -725,7 +734,9 @@ public sealed class GameWorld
         bool loadedTree = false;
         if (ConfigReader is not null && !_usingSharedStore)
         {
-            LoadedConfig = ConfigLoader.LoadServerConfig(Api.Cvars, ConfigReader);
+            LoadedConfig = PreloadedServerConfig is not null
+                ? PreloadedServerConfig.ApplyTo(Api.Cvars, ConfigReader)
+                : ConfigLoader.LoadServerConfig(Api.Cvars, ConfigReader);
             loadedTree = true;
         }
 
@@ -763,7 +774,12 @@ public sealed class GameWorld
             BspCollisionBuilder.RegisterSubmodels(BrushModels, Services.ModelsImpl);
         // Attach inline-model render surfaces for the getsurface* builtins (warpzone brush auto-plane, decals).
         if (MapBsp is not null)
-            BspSurfaceBuilder.BuildAndAttach(MapBsp, Services.ModelsImpl);
+        {
+            if (PreloadedBspSurfaces is not null)
+                BspSurfaceBuilder.AttachPrebuilt(MapBsp, Services.ModelsImpl, PreloadedBspSurfaces);
+            else
+                BspSurfaceBuilder.BuildAndAttach(MapBsp, Services.ModelsImpl);
+        }
         if (Pvs is not null)
             Services.Pvs = Pvs;
 

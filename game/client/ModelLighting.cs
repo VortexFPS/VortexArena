@@ -87,14 +87,14 @@ public static class ModelLighting
     /// Build and bind the lightgrid texture for <paramref name="grid"/>. Passing null (or a grid the packer
     /// refuses) unbinds and leaves every model on the per-entity CPU path.
     /// </summary>
-    public static void ApplyMap(LightGridData? grid)
+    public static void ApplyMap(LightGridData? grid, LightGridTexture? prebuilt = null)
     {
         EnsureRegistered();
         _pending = grid;
         // r_model_lightgrid is the port name for DP mod_q3bsp_lightgrid_texture (whose default is also 1):
         // 0 forces every model back onto the per-entity CPU sample. That is the A/B lever for judging what
         // the per-pixel path actually buys, and the escape hatch if a driver dislikes the 3-D texture.
-        _current = GridEnabled() ? LightGridTexture.Build(grid) : null;
+        _current = GridEnabled() ? (prebuilt ?? LightGridTexture.Build(grid)) : null;
 
         if (_current is null)
         {

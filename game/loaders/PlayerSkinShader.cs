@@ -896,12 +896,14 @@ void light() {
 }
 ";
 
+    internal static string ActiveCode => VortexArena.Game.Client.DisplayFramebuffer.Active ? Code + DarkPlacesLightCode : Code;
+
     public static Shader Shader
     {
         get
         {
             lock (_sharedGate)
-                return _shared ??= TrackLocked(new Shader { Code = VortexArena.Game.Client.DisplayFramebuffer.Active ? Code + DarkPlacesLightCode : Code });
+                return _shared ??= TrackLocked(new Shader { Code = ActiveCode });
         }
     }
 

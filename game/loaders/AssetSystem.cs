@@ -411,19 +411,42 @@ public sealed class AssetSystem
 
     private static IReadOnlyDictionary<string, ShaderDef> LoadShaders(VirtualFileSystem vfs)
     {
-        var texts = new List<string>();
-        // Enumerate every scripts/*.shader, read each as text. Order matters (first definition wins);
-        // Find() yields a stable union across mounts. We read defensively — a single unreadable script
-        // must not abort startup.
-        foreach (string vpath in SortedShaderPaths(vfs))
+        // Enumerate every scripts/*.shader in sorted order (first definition wins). Read and parse all
+        // scripts in parallel across CPU cores (VFS pk3 reads are lock-free), then merge in exact sorted
+        // order so precedence is 100% deterministic.
+        var paths = SortedShaderPaths(vfs);
+        var texts = new string[paths.Count];
+        int loadedScripts = 0;
+        if (paths.Count >= 8)
         {
-            try
+            System.Threading.Tasks.Parallel.For(0, paths.Count, i =>
             {
-                texts.Add(vfs.ReadText(vpath));
-            }
-            catch (Exception ex)
+                try
+                {
+                    texts[i] = vfs.ReadText(paths[i]);
+                    System.Threading.Interlocked.Increment(ref loadedScripts);
+                }
+                catch (Exception ex)
+                {
+                    GD.PrintErr($"[AssetSystem] failed to read shader script '{paths[i]}': {ex.Message}");
+                    texts[i] = string.Empty;
+                }
+            });
+        }
+        else
+        {
+            for (int i = 0; i < paths.Count; i++)
             {
-                GD.PrintErr($"[AssetSystem] failed to read shader script '{vpath}': {ex.Message}");
+                try
+                {
+                    texts[i] = vfs.ReadText(paths[i]);
+                    loadedScripts++;
+                }
+                catch (Exception ex)
+                {
+                    GD.PrintErr($"[AssetSystem] failed to read shader script '{paths[i]}': {ex.Message}");
+                    texts[i] = string.Empty;
+                }
             }
         }
 
@@ -438,11 +461,11 @@ public sealed class AssetSystem
             dict = new Dictionary<string, ShaderDef>(StringComparer.OrdinalIgnoreCase);
         }
 
-        GD.Print($"[AssetSystem] loaded {dict.Count} shaders from {texts.Count} scripts.");
+        GD.Print($"[AssetSystem] loaded {dict.Count} shaders from {loadedScripts} scripts.");
         return dict;
     }
 
-    private static IEnumerable<string> SortedShaderPaths(VirtualFileSystem vfs)
+    private static List<string> SortedShaderPaths(VirtualFileSystem vfs)
     {
         // Sort by name so precedence is deterministic across runs (Find()'s mount-union order is stable
         // but name-sorting matches how a player would expect scripts/ to be read).
@@ -604,8 +627,16 @@ public sealed class AssetSystem
         // covered the four singletons AssetSystem owns and silently missed the three it merely reaches.
         _ = PlayerSkinShader.Shader;
         _ = LightmapShader.Shader;
+        _ = LightmapShader.MaskedShader;
         _ = LightmapShader.TranslucentShader;
         _ = Md3MorphShader.Shader;
+        _ = WhiteCubemap();
+        // Prime Godot's static StringName tables for Animation/AnimationLibrary/NodePath on the main thread
+        // before any worker builds a weapon/prop animation library (avoids StringName init race at exit).
+        using var primeAnim = new Animation();
+        using var primeLib = new AnimationLibrary();
+        primeLib.AddAnimation("prime", primeAnim);
+        using var primePath = new NodePath("Skeleton3D:prime");
     }
 
     /// <summary>
@@ -784,24 +815,31 @@ public sealed class AssetSystem
             return null; // not a team-colorable / reflective skin, and not model geometry -> ordinary material
 
         var mat = PlayerSkinShader.CreateMaterial(baseName + "/skin");
-        mat.SetShaderParameter(PlayerSkinShader.AlbedoUniform, albedo ?? WhiteTexture());
+        var paramList = new List<(StringName, Variant)>(14);
+        void SetSkinParam(StringName param, Variant value)
+        {
+            mat.SetShaderParameter(param, value);
+            paramList.Add((param, value));
+        }
+
+        SetSkinParam(PlayerSkinShader.AlbedoUniform, albedo ?? WhiteTexture());
 
         if (shirt != null)
         {
-            mat.SetShaderParameter(PlayerSkinShader.ShirtMaskUniform, shirt);
-            mat.SetShaderParameter("has_shirt", true);
+            SetSkinParam(PlayerSkinShader.ShirtMaskUniform, shirt);
+            SetSkinParam("has_shirt", true);
         }
         if (pants != null)
         {
-            mat.SetShaderParameter(PlayerSkinShader.PantsMaskUniform, pants);
-            mat.SetShaderParameter("has_pants", true);
+            SetSkinParam(PlayerSkinShader.PantsMaskUniform, pants);
+            SetSkinParam("has_pants", true);
         }
 
         if (reflect != null)
         {
-            mat.SetShaderParameter(PlayerSkinShader.ReflectMaskUniform, reflect);
-            mat.SetShaderParameter("has_reflect", true);
-            mat.SetShaderParameter(PlayerSkinShader.ReflectStrengthUniform, 1.0f);
+            SetSkinParam(PlayerSkinShader.ReflectMaskUniform, reflect);
+            SetSkinParam(HasReflectUniform, true);
+            SetSkinParam(PlayerSkinShader.ReflectStrengthUniform, 1.0f);
             // dpreflectcube — DELIBERATELY NOT BOUND (playtest r8): DP applies the reflect cubemap only inside
             // its RTLIGHT shader permutations (USEREFLECTCUBE), and stock Xonotic runs with realtime world
             // lighting OFF — so in practice the term is nearly invisible in Base. The always-on EMISSION add we
@@ -814,23 +852,24 @@ public sealed class AssetSystem
         Texture2D? norm = LoadNonFlatNormal(baseName);
         if (norm != null)
         {
-            mat.SetShaderParameter("normal_tex", norm);
-            mat.SetShaderParameter("has_normal", true);
+            SetSkinParam(NormalTexUniform, norm);
+            SetSkinParam(HasNormalUniform, true);
             if (IsRgTexture(norm))
-                mat.SetShaderParameter("norm_rg", true); // BC5 two-channel — shader reconstructs Z
+                SetSkinParam(NormRgUniform, true); // BC5 two-channel — shader reconstructs Z
         }
         Texture2D? gloss = LoadNonBlackCompanion(baseName, "_gloss");
         if (gloss != null)
         {
-            mat.SetShaderParameter("gloss_tex", gloss);
-            mat.SetShaderParameter("has_gloss", true);
+            SetSkinParam(GlossTexUniform, gloss);
+            SetSkinParam(HasGlossUniform, true);
         }
         Texture2D? glow = LoadNonBlackCompanion(baseName, "_glow");
         if (glow != null)
         {
-            mat.SetShaderParameter(PlayerSkinShader.GlowUniform, glow);
-            mat.SetShaderParameter("has_glow", true);
+            SetSkinParam(PlayerSkinShader.GlowUniform, glow);
+            SetSkinParam(HasGlowUniform, true);
         }
+        _skinMaterialParams.AddOrUpdate(mat, paramList.ToArray());
 
         // Shirt/pants/colormod/glowmod are per-entity *instance* uniforms (see PlayerSkinShader): the masks
         // are bound here, but the colors are driven per model instance by the player/view renderer
@@ -921,27 +960,41 @@ public sealed class AssetSystem
         foreach ((string Suffix, bool FlipX, bool FlipY, bool FlipDiagonal)[] group in s_cubeSuffixes)
         {
             Image?[] faces = new Image?[6];
-            int size = 0;
-            for (int i = 0; i < 6; i++)
+            void DecodeFace(int i)
             {
                 Image? img = LoadImage(name + group[i].Suffix);
-                if (img is null || img.GetWidth() != img.GetHeight()) continue;
-                if (size == 0) size = img.GetWidth();
-                if (img.GetWidth() != size) continue;
+                if (img is null || img.GetWidth() != img.GetHeight()) return;
                 if (img.IsCompressed()) img.Decompress();
                 if (img.GetFormat() != Image.Format.Rgba8) img.Convert(Image.Format.Rgba8);
                 // Image_CopyMux order: the diagonal swap first, then the two mirrors.
                 if (group[i].FlipDiagonal) { img.Rotate90(ClockDirection.Clockwise); img.FlipX(); }
                 if (group[i].FlipX) img.FlipX();
                 if (group[i].FlipY) img.FlipY();
+                img.GenerateMipmaps();
                 faces[i] = img;
+            }
+            if (LoadImageCache is null)
+                System.Threading.Tasks.Parallel.For(0, 6, DecodeFace);
+            else
+                for (int i = 0; i < 6; i++) DecodeFace(i);
+
+            int size = 0;
+            for (int i = 0; i < 6; i++)
+            {
+                if (faces[i] is not { } f) continue;
+                if (size == 0) size = f.GetWidth();
+                else if (f.GetWidth() != size) faces[i] = null;
             }
             if (size == 0) continue;
             var layers = new Godot.Collections.Array<Image>();
             for (int i = 0; i < 6; i++)
             {
-                Image face = faces[i] ?? Image.CreateEmpty(size, size, false, Image.Format.Rgba8);
-                face.GenerateMipmaps();
+                Image? face = faces[i];
+                if (face is null)
+                {
+                    face = Image.CreateEmpty(size, size, false, Image.Format.Rgba8);
+                    face.GenerateMipmaps();
+                }
                 layers.Add(face);
             }
             var cube = new Cubemap();
@@ -1395,22 +1448,49 @@ public sealed class AssetSystem
             if (!mine)
                 return;                             // another worker has this file in hand
 
-            PredecodeTexture(baseNameNoExt);
-            Image? image = PrepareImage(vpath);
+            // Decode + mipmap + S3TC-compress directly on this worker without touching _predecodedImages
+            // (avoids back-pressure sleeps and ConcurrentDictionary churn during multi-worker load bursts).
+            Image? image = _predecodedImages.TryRemove(vpath, out Parked parked) ? parked.Image : null;
+            bool alreadyPrepared = image is not null && parked.Prepared;
+            if (image is null)
+                image = LoadImageFromVpath(vpath, allowPremip: true);
             if (image is null)
                 return;
-            lock (_textureCacheGate)
-                if (_textureCache.ContainsKey(vpath))
-                    return;                         // the main thread got there first; `image` is a local
-            Texture2D? tex;
-            using (VortexArena.Common.Diagnostics.Prof.Sample("stream.upload"))
-                tex = UploadImage(vpath, image);
-            lock (_textureCacheGate)
-                _textureCache.TryAdd(vpath, tex);
-            // The renderer has its own copy now. Left to the collector, a level's worth of these (a full mip
-            // chain of a 2048 x 2048 skin is 22 MB of native memory behind a tiny managed wrapper, so nothing
-            // tells the collector to hurry) stayed allocated long after the load: over a gigabyte, measured.
-            image.Dispose();
+            bool shouldSaveDds = !alreadyPrepared && PrepareDecoded(vpath, image, DdsCacheRoot, deferDdsSave: true);
+
+            // Throttle concurrent GPU texture uploads to 2 during load so workers don't flood
+            // RenderingServer's single render-thread command queue while the main thread builds
+            // world ArrayMeshes and portal SubViewports.
+            bool handedOffImage = false;
+            try
+            {
+                Texture2D? tex;
+                _loadUploadGate.Wait();
+                try
+                {
+                    lock (_textureCacheGate)
+                        if (_textureCache.ContainsKey(vpath))
+                            return;
+                    using (VortexArena.Common.Diagnostics.Prof.Sample("stream.upload"))
+                        tex = UploadImage(vpath, image);
+                    lock (_textureCacheGate)
+                        _textureCache.TryAdd(vpath, tex);
+                }
+                finally { _loadUploadGate.Release(); }
+
+                // Defer image.GetData() + disk write onto the BelowNormal DDS writer threads so high-priority
+                // load workers never spend ~1.2s copying 460 MB C++->C# during cold loads.
+                if (shouldSaveDds)
+                {
+                    handedOffImage = true;
+                    SaveDdsCache(vpath, image, DdsCacheRoot, deferCopy: true);
+                }
+            }
+            finally
+            {
+                if (!handedOffImage)
+                    image.Dispose();
+            }
         }
         catch (Exception ex)
         {
@@ -1421,6 +1501,286 @@ public sealed class AssetSystem
         {
             if (mine && vpath is not null)
                 _loadWarmInFlight.TryRemove(vpath, out _);
+        }
+    }
+
+    /// <summary>
+    /// OFF-THREAD-SAFE: exact textures that <see cref="ResolveLightmapDiffuse"/> or <see cref="ResolveMaterial"/>
+    /// will probe for one BSP world surface. Unlike <see cref="EnumerateMaterialTextureNames"/>, this mirrors
+    /// the first-diffuse-stage selection and skips <c>detail</c> stages and player <c>_shirt</c>/<c>_pants</c>
+    /// masks, eliminating speculative over-warming on world geometry.
+    /// </summary>
+    public void CollectWorldSurfaceTextures(string shaderName, bool lightmapped, HashSet<string> dest)
+    {
+        if (string.IsNullOrEmpty(shaderName))
+            return;
+        string key = StripShaderExtension(shaderName);
+        ShaderDef? def = GetShader(key);
+
+        if (lightmapped && !DarkPlacesRules)
+        {
+            if (def is null)
+            {
+                AddWorldCompanions(dest, key);
+                return;
+            }
+            foreach (ShaderStage stage in def.Stages)
+            {
+                if (stage.Detail || stage.IsLightmap || stage.IsWhiteImage)
+                    continue;
+                string image = !string.IsNullOrEmpty(stage.MapTexture) ? stage.MapTexture
+                    : (stage.AnimMap is { Frames.Length: > 0 } ? stage.AnimMap.Frames[0] : string.Empty);
+                if (string.IsNullOrEmpty(image) || image == "-" || image.StartsWith('$'))
+                    continue;
+                AddWorldCompanions(dest, image);
+                return;
+            }
+            AddWorldCompanions(dest, key);
+            return;
+        }
+
+        if (def is not null)
+        {
+            foreach (ShaderStage stage in def.Stages)
+            {
+                if (stage.Detail || stage.IsLightmap || stage.IsWhiteImage)
+                    continue;
+                if (!string.IsNullOrEmpty(stage.MapTexture) && stage.MapTexture != "-" && !stage.MapTexture.StartsWith('$'))
+                    AddWorldCompanions(dest, stage.MapTexture);
+                if (stage.AnimMap is { Frames.Length: > 0 } anim)
+                    foreach (string frame in anim.Frames)
+                        if (!string.IsNullOrEmpty(frame) && frame != "-" && !frame.StartsWith('$'))
+                            AddWorldCompanions(dest, frame);
+            }
+            if (def.Stages.Count == 0)
+                AddWorldCompanions(dest, key);
+            return;
+        }
+
+        AddWorldCompanions(dest, key);
+    }
+
+    /// <summary>OFF-THREAD-SAFE: collect any <c>dpreflectcube</c> cubemap name referenced by a world shader.</summary>
+    public void CollectWorldSurfaceReflectCube(string shaderName, HashSet<string> dest)
+    {
+        if (!DarkPlacesRules || string.IsNullOrEmpty(shaderName))
+            return;
+        string key = StripShaderExtension(shaderName);
+        if (GetShader(key)?.Dp.ReflectCube is { Length: > 0 } cube)
+            dest.Add(cube);
+    }
+
+    /// <summary>OFF-THREAD-SAFE: pre-resolve a non-lightmapped world material into <c>_materialCache</c>
+    /// after its textures are warm.</summary>
+    public void WarmWorldMaterialOffThread(string shaderName)
+    {
+        if (string.IsNullOrEmpty(shaderName))
+            return;
+        try
+        {
+            Material mat = ResolveMaterial(shaderName);
+            if (mat is BaseMaterial3D bm)
+                _ = bm.GetRid();
+        }
+        catch (Exception ex)
+        {
+            GD.Print($"[AssetSystem] off-thread world material warm '{shaderName}' failed ({ex.Message}); will resolve on demand.");
+        }
+    }
+
+    /// <summary>OFF-THREAD-SAFE: pre-resolve a model material (or its autosprite variant when applicable)
+    /// into the shared material caches after its textures are warm.</summary>
+    public void WarmModelMaterialOffThread(string materialName)
+    {
+        if (string.IsNullOrEmpty(materialName))
+            return;
+        try
+        {
+            ShaderDef? def = GetShader(materialName);
+            if (def is not null && ShaderCompiler.AutospriteAxial(def).HasValue)
+            {
+                if (ResolveAutospriteMaterial(materialName) is not null)
+                    return; // MD3 autosprite models use the autosprite material exclusively
+            }
+            Material mat = ResolveModelMaterial(materialName);
+            if (mat is BaseMaterial3D bm)
+                _ = bm.GetRid();
+        }
+        catch (Exception ex)
+        {
+            GD.Print($"[AssetSystem] off-thread material warm '{materialName}' failed ({ex.Message}); will resolve on demand.");
+        }
+    }
+
+    private static void AddWorldCompanions(HashSet<string> dest, string textureName)
+    {
+        string baseName = AssetPaths.StripImageExtension(textureName);
+        if (!dest.Add(baseName))
+            return;
+        dest.Add(baseName + "_norm");
+        dest.Add(baseName + "_gloss");
+        dest.Add(baseName + "_glow");
+        dest.Add(baseName + "_reflect");
+    }
+
+    private static readonly StringName HasReflectUniform = "has_reflect";
+    private static readonly StringName NormalTexUniform = "normal_tex";
+    private static readonly StringName HasNormalUniform = "has_normal";
+    private static readonly StringName NormRgUniform = "norm_rg";
+    private static readonly StringName GlossTexUniform = "gloss_tex";
+    private static readonly StringName HasGlossUniform = "has_gloss";
+    private static readonly StringName HasGlowUniform = "has_glow";
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<ShaderMaterial, (StringName Name, Variant Value)[]> _skinMaterialParams = new();
+
+    /// <summary>Cached uniform snapshot for materials built by <see cref="TryBuildSkinMaterial"/> and
+    /// <see cref="DpSurfaceShader"/> so <c>ShellCasings</c> and <c>ModelAnimator</c> can clone materials
+    /// without <c>ShaderMaterial.Duplicate()</c> / <c>GetShaderParameter</c> render-thread flushes.</summary>
+    internal static (StringName Name, Variant Value)[]? TryGetSkinParams(ShaderMaterial mat)
+        => _skinMaterialParams.TryGetValue(mat, out var list) ? list : null;
+
+    internal static void RecordShaderParams(ShaderMaterial mat, (StringName Name, Variant Value)[] snapshot)
+        => _skinMaterialParams.AddOrUpdate(mat, snapshot);
+
+    internal static void AppendShaderParam(ShaderMaterial mat, StringName name, Variant value)
+    {
+        if (_skinMaterialParams.TryGetValue(mat, out var existing))
+        {
+            var next = new (StringName Name, Variant Value)[existing.Length + 1];
+            Array.Copy(existing, next, existing.Length);
+            next[existing.Length] = (name, value);
+            _skinMaterialParams.AddOrUpdate(mat, next);
+        }
+    }
+
+    /// <summary>
+    /// Fast clone of a <see cref="ShaderMaterial"/> without calling <c>Duplicate()</c> (which issues one
+    /// synchronous <c>RenderingServer::material_get_param</c> round-trip per uniform). Falls back to
+    /// <c>Duplicate()</c> when the source material was not built through our param-recorded factories.
+    /// </summary>
+    internal static ShaderMaterial CloneShaderMaterialFast(ShaderMaterial source, Shader? overrideShader = null)
+    {
+        if (_skinMaterialParams.TryGetValue(source, out var snapshot))
+        {
+            var copy = new ShaderMaterial
+            {
+                Shader = overrideShader ?? source.Shader,
+                ResourceName = source.ResourceName,
+                NextPass = source.NextPass,
+            };
+            for (int i = 0; i < snapshot.Length; i++)
+                copy.SetShaderParameter(snapshot[i].Name, snapshot[i].Value);
+            _skinMaterialParams.AddOrUpdate(copy, snapshot);
+            return copy;
+        }
+        var dup = (ShaderMaterial)source.Duplicate();
+        if (overrideShader is not null)
+            dup.Shader = overrideShader;
+        return dup;
+    }
+
+    /// <summary>
+    /// Temporarily widen the S3TC block-compression admission gate to all logical CPUs during a loading screen
+    /// (restored automatically on dispose). Never widens BC7/CVTT, which already fans out across cores internally.
+    /// </summary>
+    public static IDisposable BeginLoadConcurrencyBoost()
+    {
+        System.Threading.Interlocked.Increment(ref _loadBurstDepth);
+        return new LoadBurstScope();
+    }
+
+    public static IDisposable BeginFullLoadCompressBurst()
+    {
+        System.Threading.Interlocked.Increment(ref _loadFullBurstDepth);
+        return new LoadFullBurstScope();
+    }
+
+    private sealed class LoadBurstScope : IDisposable
+    {
+        private int _disposed;
+        public void Dispose()
+        {
+            if (System.Threading.Interlocked.Exchange(ref _disposed, 1) == 0)
+                System.Threading.Interlocked.Decrement(ref _loadBurstDepth);
+        }
+    }
+
+    private sealed class LoadFullBurstScope : IDisposable
+    {
+        private int _disposed;
+        public void Dispose()
+        {
+            if (System.Threading.Interlocked.Exchange(ref _disposed, 1) == 0)
+                System.Threading.Interlocked.Decrement(ref _loadFullBurstDepth);
+        }
+    }
+
+    private static int _loadBurstDepth;
+    private static int _loadFullBurstDepth;
+    private static System.Threading.SemaphoreSlim? _loadCompressGate;
+    private static System.Threading.SemaphoreSlim? _loadCompressFullGate;
+
+    /// <summary>Wait for any asynchronous DDS cache writes queued during load to finish hitting disk.</summary>
+    public static void FlushPendingDdsSaves(int timeoutMs = 10_000)
+    {
+        long deadline = System.Diagnostics.Stopwatch.GetTimestamp()
+            + timeoutMs * (System.Diagnostics.Stopwatch.Frequency / 1000L);
+        while (System.Threading.Volatile.Read(ref _pendingDdsSaves) > 0
+               && System.Diagnostics.Stopwatch.GetTimestamp() < deadline)
+        {
+            System.Threading.Thread.Sleep(5);
+        }
+    }
+
+    private readonly record struct DdsWriteJob(
+        string Dir, string FullPath, int Width, int Height, int Mips,
+        string FourCc, uint Dxgi, byte[]? RawPixels, Image? DeferredImage, int BlockBytes);
+
+    private static int _pendingDdsSaves;
+    private static readonly System.Collections.Concurrent.ConcurrentQueue<DdsWriteJob> _ddsWriteQueue = new();
+    private static readonly System.Threading.SemaphoreSlim _ddsWriteSignal = new(0);
+    private static readonly System.Threading.SemaphoreSlim _ddsWriteSlots = new(512, 512);
+    private static int _ddsWriterStarted;
+    private static readonly System.Threading.SemaphoreSlim _loadUploadGate = new(2, 2);
+
+    private static void EnsureDdsWriterThread()
+    {
+        if (System.Threading.Interlocked.Exchange(ref _ddsWriterStarted, 1) != 0)
+            return;
+        for (int i = 0; i < 2; i++)
+        {
+            var t = new System.Threading.Thread(DdsWriterLoop)
+            {
+                IsBackground = true,
+                Priority = System.Threading.ThreadPriority.BelowNormal,
+                Name = $"XG-DdsCacheWriter-{i}",
+            };
+            t.Start();
+        }
+    }
+
+    private static void DdsWriterLoop()
+    {
+        while (true)
+        {
+            _ddsWriteSignal.Wait();
+            if (!_ddsWriteQueue.TryDequeue(out DdsWriteJob job))
+                continue;
+            try
+            {
+                byte[] raw = job.RawPixels ?? job.DeferredImage!.GetData();
+                WriteDdsFile(job.Dir, job.FullPath, job.Width, job.Height, job.Mips,
+                    job.FourCc, job.Dxgi, raw, job.BlockBytes);
+            }
+            catch
+            {
+                System.Threading.Interlocked.Increment(ref _ddsSaveFailed);
+            }
+            finally
+            {
+                job.DeferredImage?.Dispose();
+                System.Threading.Interlocked.Decrement(ref _pendingDdsSaves);
+                _ddsWriteSlots.Release();
+            }
         }
     }
 
@@ -1604,7 +1964,7 @@ public sealed class AssetSystem
                 System.Threading.Thread.Sleep(1);
         }
 
-        Image? img = LoadImageFromVpath(vpath);
+        Image? img = LoadImageFromVpath(vpath, allowPremip: true);
         if (img is null)
             return;
         // Skip the encoder probe (which boots Betsy's background RenderingDevice in Godot 4.4+)
@@ -1686,6 +2046,8 @@ public sealed class AssetSystem
                     foreach (string frame in anim.Frames)
                         AddWithCompanions(names, frame);
             }
+            if (def.Stages.Count == 0)
+                AddWithCompanions(names, key);
             return names;
         }
 
@@ -1922,19 +2284,38 @@ public sealed class AssetSystem
         return ok;
     }
 
-    private static void MaybeCompress(string vpath, Image image, string? cacheRoot = null)
+    private static bool MaybeCompress(string vpath, Image image, string? cacheRoot = null, bool deferDdsSave = false)
     {
         // Cheap pre-check before taking the gate: the great majority of calls bail immediately (compression
         // off, already compressed, category disabled), and queueing those behind the budget would serialise
         // work that costs nothing.
         if (TextureCompression <= 0 || image.IsCompressed() || image.IsEmpty() || !image.HasMipmaps())
-            return;
+            return false;
+        if (!TextureCategories.Enabled(TextureCompressionCategories, TextureCategories.Classify(vpath)))
+            return false;
 
-        System.Threading.SemaphoreSlim gate =
-            _compressGate ??= new System.Threading.SemaphoreSlim(BudgetWidth, BudgetWidth);
+        // All S3TC formats (DXT1, DXT5, and BC5 normals) encode via CPU etcpak (_compress_bc). Cap concurrent
+        // AVX2 etcpak encodes to physical core count (~half logical CPUs on SMT, 3 on 6 vCPUs) so two AVX2
+        // encodes never contend on a shared FPU while remaining workers decode PNGs/mipmaps/DDS concurrently.
+        System.Threading.SemaphoreSlim gate;
+        if (System.Threading.Volatile.Read(ref _loadFullBurstDepth) > 0 && !UsesBptcEncoder())
+        {
+            int burstWidth = Math.Clamp((System.Environment.ProcessorCount + 1) / 2, 2, 4);
+            gate = _loadCompressFullGate ??= new System.Threading.SemaphoreSlim(burstWidth, burstWidth);
+        }
+        else if (System.Threading.Volatile.Read(ref _loadBurstDepth) > 0 && !UsesBptcEncoder())
+        {
+            int setupWidth = Math.Clamp(System.Environment.ProcessorCount / 2, 2, 3);
+            gate = _loadCompressGate ??= new System.Threading.SemaphoreSlim(setupWidth, setupWidth);
+        }
+        else
+        {
+            gate = _compressGate ??= new System.Threading.SemaphoreSlim(BudgetWidth, BudgetWidth);
+        }
         gate.Wait();
+        bool shouldSaveDds = false;
         long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
-        try { MaybeCompressCore(vpath, image, cacheRoot); }
+        try { shouldSaveDds = MaybeCompressCore(vpath, image, cacheRoot); }
         finally
         {
             long t1 = System.Diagnostics.Stopwatch.GetTimestamp();
@@ -1951,6 +2332,13 @@ public sealed class AssetSystem
             }
             gate.Release();
         }
+        if (deferDdsSave)
+            return shouldSaveDds;
+        // Queue DDS cache persistence AFTER releasing the compression gate so disk I/O / GetData never
+        // blocks another worker from entering etcpak.
+        if (shouldSaveDds)
+            SaveDdsCache(vpath, image, cacheRoot);
+        return false;
     }
 
     /// <summary>
@@ -2042,7 +2430,7 @@ public sealed class AssetSystem
     /// and the user dir is already the highest-priority mount, so what we write is what gets found. Failures
     /// are counted and swallowed — a read-only disk or a full one should cost the cache, not the load.</para>
     /// </summary>
-    private static void SaveDdsCache(string vpath, Image image, string? cacheRoot = null)
+    private static void SaveDdsCache(string vpath, Image image, string? cacheRoot = null, bool deferCopy = false)
     {
         string? fourCc = null;
         uint dxgi = 0;
@@ -2055,20 +2443,31 @@ public sealed class AssetSystem
             case Image.Format.RgtcR: fourCc = DdsWriter.FourCcBc4; blockBytes = 8; break;
             case Image.Format.RgtcRg: fourCc = DdsWriter.FourCcBc5; blockBytes = 16; break;
             case Image.Format.BptcRgba: fourCc = DdsWriter.Dx10; dxgi = DdsWriter.DxgiBc7Unorm; blockBytes = 16; break;
-            default: return;   // not a block format we can express; nothing to cache
+            default:
+                if (deferCopy) image.Dispose();
+                return;   // not a block format we can express; nothing to cache
         }
 
-        // (P6) Never cache a texture that CAME from the cache. The vpath here is where the bytes were found,
-        // so a texture loaded from dds/textures/foo.dds stems to "dds/textures/foo" and would be written to
-        // dds/dds/textures/foo.dds — a path nothing ever reads. That is not hypothetical: it had produced 39
-        // junk files on this machine. With the pass-through fix below such a texture no longer reaches the
-        // encoder at all, but the guard is the honest statement of the invariant either way.
-        if (vpath.StartsWith("dds/", StringComparison.OrdinalIgnoreCase)
-            || vpath.EndsWith(".dds", StringComparison.OrdinalIgnoreCase))
-            return;
+        int width = image.GetWidth();
+        int height = image.GetHeight();
+        int mips = Math.Max(1, image.GetMipmapCount() + 1);
+        byte[]? rawPixels = deferCopy ? null : image.GetData();
+        SaveDdsCacheRaw(vpath, width, height, mips, fourCc, dxgi, rawPixels, deferCopy ? image : null, blockBytes, cacheRoot);
+    }
 
+    private static void SaveDdsCacheRaw(string vpath, int width, int height, int mips,
+        string fourCc, uint dxgi, byte[]? rawPixels, Image? deferredImage, int blockBytes, string? cacheRoot = null)
+    {
+        bool handedOff = false;
         try
         {
+            // (P6) Never cache a texture that CAME from the cache. The vpath here is where the bytes were found,
+            // so a texture loaded from dds/textures/foo.dds stems to "dds/textures/foo" and would be written to
+            // dds/dds/textures/foo.dds — a path nothing ever reads.
+            if (vpath.StartsWith("dds/", StringComparison.OrdinalIgnoreCase)
+                || vpath.EndsWith(".dds", StringComparison.OrdinalIgnoreCase))
+                return;
+
             // (P7) Into the MODE-TAGGED directory the resolver probes, not the shared dds/ tree — so a cache
             // banked at gl_texturecompression 1 cannot silently satisfy a player who has since set 2, and so
             // our writes never shadow the game's own shipped dds/ files.
@@ -2081,16 +2480,48 @@ public sealed class AssetSystem
             string? dir = System.IO.Path.GetDirectoryName(full);
             if (dir is null)
                 return;
-            System.IO.Directory.CreateDirectory(dir);
 
-            byte[] dds = DdsWriter.Write(image.GetWidth(), image.GetHeight(),
-                Math.Max(1, image.GetMipmapCount() + 1), fourCc, dxgi, image.GetData(), blockBytes);
-            // Write-then-move so a crash mid-write cannot leave a truncated file the next run would trust.
-            // The temp name carries the thread id because two workers CAN encode the same vpath at once — the
-            // handoff's ContainsKey check is best-effort, not a lock — and a shared "<name>.dds.tmp" made that
-            // race a lost cache write (observed once per cold load with the pre-pass at 8 workers).
+            if (_ddsWriteSlots.Wait(0))
+            {
+                EnsureDdsWriterThread();
+                System.Threading.Interlocked.Increment(ref _pendingDdsSaves);
+                _ddsWriteQueue.Enqueue(new DdsWriteJob(dir, full, width, height, mips, fourCc, dxgi, rawPixels, deferredImage, blockBytes));
+                handedOff = true;
+                _ddsWriteSignal.Release();
+            }
+            else
+            {
+                // Bounded in-flight cap reached — write inline to keep memory bounded.
+                byte[] raw = rawPixels ?? deferredImage!.GetData();
+                WriteDdsFile(dir, full, width, height, mips, fourCc, dxgi, raw, blockBytes);
+            }
+        }
+        catch
+        {
+            System.Threading.Interlocked.Increment(ref _ddsSaveFailed);
+        }
+        finally
+        {
+            if (!handedOff)
+                deferredImage?.Dispose();
+        }
+    }
+
+    private static void WriteDdsFile(string dir, string full, int width, int height, int mips,
+        string fourCc, uint dxgi, byte[] rawPixels, int blockBytes)
+    {
+        try
+        {
+            System.IO.Directory.CreateDirectory(dir);
+            Span<byte> header = stackalloc byte[DdsWriter.MaxHeaderBytes];
+            int headerLen = DdsWriter.WriteHeader(header, width, height, mips, fourCc, dxgi, blockBytes);
             string tmp = $"{full}.{System.Environment.CurrentManagedThreadId}.tmp";
-            System.IO.File.WriteAllBytes(tmp, dds);
+            using (var fs = new System.IO.FileStream(tmp, System.IO.FileMode.Create, System.IO.FileAccess.Write,
+                       System.IO.FileShare.None, bufferSize: 65536))
+            {
+                fs.Write(header[..headerLen]);
+                fs.Write(rawPixels, 0, rawPixels.Length);
+            }
             System.IO.File.Move(tmp, full, overwrite: true);
             System.Threading.Interlocked.Increment(ref _ddsSaved);
         }
@@ -2100,17 +2531,17 @@ public sealed class AssetSystem
         }
     }
 
-    private static void MaybeCompressCore(string vpath, Image image, string? cacheRoot = null)
+    private static bool MaybeCompressCore(string vpath, Image image, string? cacheRoot = null)
     {
         int mode = TextureCompression;
         if (mode <= 0 || image.IsCompressed() || image.IsEmpty() || !image.HasMipmaps())
-            return;
+            return false;
         // Which gl_texturecompression_* gate this texture answers to. Note the lightmap exclusion that used to
         // be hardcoded here is now the Q3BspLightmaps bucket, which DP and Xonotic both default to 0 — so the
         // behaviour is unchanged, but it is a setting rather than a rule. It stays safe even if a player turns
         // it on: EnsureMipmaps skips lm_ pages, and the !HasMipmaps() guard above already refuses those.
         if (!TextureCategories.Enabled(TextureCompressionCategories, TextureCategories.Classify(vpath)))
-            return;
+            return false;
 
         // ALWAYS Generic, including for _norm — see TexCategory.Normal. CompressSource.Normal would be the
         // quality-correct hint (it weights the channels for a tangent-space normal instead of for perceptual
@@ -2152,7 +2583,7 @@ public sealed class AssetSystem
         if (target == Image.CompressMode.S3Tc && !S3tcEncoderAvailable())
         {
             target = Image.CompressMode.Bptc;
-            _compressFellBack++;
+            System.Threading.Interlocked.Increment(ref _compressFellBack);
         }
         // No encoder at all (vortex1 template: etcpak encoders are TOOLS_ENABLED-gated AND the cvtt module
         // is excluded from templates unless built with `cvtt_export_templates=yes` — both verified against
@@ -2166,8 +2597,8 @@ public sealed class AssetSystem
                     + "encoder (template built without etcpak encode + cvtt_export_templates) — textures upload "
                     + "uncompressed. See tools/engine-patches/README.md.");
             }
-            _compressFailed++;
-            return;
+            System.Threading.Interlocked.Increment(ref _compressFailed);
+            return false;
         }
         try
         {
@@ -2212,32 +2643,40 @@ public sealed class AssetSystem
             Error rc;
             if (normalMap)
             {
-                rc = image.Compress(target, src);
+                rc = image.CompressFromChannels(target, Image.UsedChannels.Rg);
             }
             else
             {
-                Image.UsedChannels channels = image.DetectAlpha() == Image.AlphaMode.None
-                    ? Image.UsedChannels.Rgb
-                    : Image.UsedChannels.Rgba;
+                Image.Format fmt = image.GetFormat();
+                Image.UsedChannels channels;
+                if (fmt is Image.Format.Rgb8 or Image.Format.R8 or Image.Format.Rg8 or Image.Format.L8)
+                    channels = Image.UsedChannels.Rgb;
+                else if (_knownAlphaState.TryGetValue(image, out BoxedAlpha? alphaInfo))
+                    channels = alphaInfo.HasAlpha ? Image.UsedChannels.Rgba : Image.UsedChannels.Rgb;
+                else
+                    channels = image.DetectAlpha() == Image.AlphaMode.None
+                        ? Image.UsedChannels.Rgb
+                        : Image.UsedChannels.Rgba;
                 rc = image.CompressFromChannels(target, channels);
             }
             if (rc != Error.Ok)
             {
-                _compressFailed++;
+                System.Threading.Interlocked.Increment(ref _compressFailed);
                 GD.Print($"[AssetSystem] texture compression skipped for '{vpath}' (unsupported source format).");
+                return false;
             }
             else
             {
-                _compressOk++;
-                // r_texture_dds_save: bank the result so the next launch reads blocks instead of encoding.
-                if (DdsSave)
-                    SaveDdsCache(vpath, image, cacheRoot);
+                System.Threading.Interlocked.Increment(ref _compressOk);
+                // r_texture_dds_save: caller banks the result after releasing the compression gate.
+                return DdsSave;
             }
         }
         catch (Exception ex)
         {
-            _compressFailed++;
+            System.Threading.Interlocked.Increment(ref _compressFailed);
             GD.Print($"[AssetSystem] texture compression failed for '{vpath}': {ex.Message}; uploading uncompressed.");
+            return false;
         }
     }
 
@@ -2301,7 +2740,7 @@ public sealed class AssetSystem
             PrepareOrDefer(vpath, parked.Image);
             return parked.Image;
         }
-        Image? image = LoadImageFromVpath(vpath);
+        Image? image = LoadImageFromVpath(vpath, allowPremip: true);
         if (image == null)
             return null;
         PrepareOrDefer(vpath, image);
@@ -2341,7 +2780,7 @@ public sealed class AssetSystem
     /// </summary>
     public bool CompressToCache(string vpath)
     {
-        Image? image = LoadImageFromVpath(vpath);
+        Image? image = LoadImageFromVpath(vpath, allowPremip: true);
         if (image is null)
             return false;
         try
@@ -2364,7 +2803,7 @@ public sealed class AssetSystem
     /// </summary>
     public Image? DecodeForCompression(string vpath)
     {
-        Image? image = LoadImageFromVpath(vpath);
+        Image? image = LoadImageFromVpath(vpath, allowPremip: true);
         if (image is null)
             return null;
         MaybePicmip(vpath, image);
@@ -2384,7 +2823,7 @@ public sealed class AssetSystem
     /// </summary>
     public Image? CompressForCache(string vpath)
     {
-        Image? image = LoadImageFromVpath(vpath);
+        Image? image = LoadImageFromVpath(vpath, allowPremip: true);
         if (image is null)
             return null;
         PrepareDecoded(vpath, image, DdsCacheRoot);
@@ -2433,11 +2872,11 @@ public sealed class AssetSystem
     /// <see cref="PrepareImage"/>, or on a streamer worker from <see cref="PredecodeTexture"/> when
     /// <see cref="CompressOffThread"/> is set. <b>Not idempotent</b> — see <see cref="Parked"/>.
     /// </summary>
-    private static void PrepareDecoded(string vpath, Image image, string? cacheRoot = null)
+    private static bool PrepareDecoded(string vpath, Image image, string? cacheRoot = null, bool deferDdsSave = false)
     {
         MaybePicmip(vpath, image);     // gl_picmip: halve the resolution N times before mips/compression
-        EnsureMipmaps(vpath, image);   // no-op when the image already carries them (a DDS can)
-        MaybeCompress(vpath, image, cacheRoot);   // gl_texturecompression: shrink RGBA8 to BC before it reaches VRAM
+        EnsureMipmaps(vpath, image);   // mip chain must exist before block compression
+        return MaybeCompress(vpath, image, cacheRoot, deferDdsSave);   // gl_texturecompression: shrink RGBA8 to BC before it reaches VRAM
     }
 
     /// <summary>
@@ -2466,7 +2905,7 @@ public sealed class AssetSystem
     // The census used to read those back with Texture2D.GetImage(), which is a synchronous round trip to the
     // render thread — see EstimateTextureBytes for what that costs under the threaded renderer. Both facts are
     // free here: they are properties of the Image we are holding anyway.
-    private readonly record struct TexMeta(Image.Format Format, bool Mipmaps);
+    private readonly record struct TexMeta(Image.Format Format, bool Mipmaps, sbyte AlphaState = 0);
     private static readonly Dictionary<ulong, TexMeta> _texMeta = new();
     private static readonly object _texMetaGate = new();
 
@@ -2478,6 +2917,24 @@ public sealed class AssetSystem
             return false;
         lock (_texMetaGate)
             return _texMeta.TryGetValue(t.GetInstanceId(), out TexMeta m) && m.Format == Image.Format.RgtcRg;
+    }
+
+    /// <summary>Return cached alpha-presence metadata recorded at upload without stalling on
+    /// <c>Texture2D.GetImage()</c> GPU readbacks.</summary>
+    internal static bool TryGetHasAlpha(Texture2D? t, out bool hasAlpha)
+    {
+        hasAlpha = false;
+        if (t is null || !GodotObject.IsInstanceValid(t))
+            return false;
+        lock (_texMetaGate)
+        {
+            if (_texMeta.TryGetValue(t.GetInstanceId(), out TexMeta m) && m.AlphaState != 0)
+            {
+                hasAlpha = m.AlphaState == 2;
+                return true;
+            }
+        }
+        return false;
     }
 
     /// <summary>The GPU half, and the only part that belongs inside the upload gate.</summary>
@@ -2512,7 +2969,14 @@ public sealed class AssetSystem
             var tex = ImageTexture.CreateFromImage(image);
             // Record what went up while we still have the Image in hand. Asking the texture later means
             // asking the render thread; see _texMeta.
-            var meta = new TexMeta(image.GetFormat(), image.HasMipmaps());
+            Image.Format fmt = image.GetFormat();
+            sbyte alphaState = 0;
+            if (fmt is Image.Format.Dxt1 or Image.Format.Rgb8 or Image.Format.R8 or Image.Format.Rg8
+                or Image.Format.L8 or Image.Format.RgtcR or Image.Format.RgtcRg)
+                alphaState = 1;
+            else if (_knownAlphaState.TryGetValue(image, out BoxedAlpha? knownAlpha))
+                alphaState = knownAlpha.HasAlpha ? (sbyte)2 : (sbyte)1;
+            var meta = new TexMeta(fmt, image.HasMipmaps(), alphaState);
             lock (_texMetaGate)
                 _texMeta[tex.GetInstanceId()] = meta;
             return tex;
@@ -2549,10 +3013,25 @@ public sealed class AssetSystem
     /// cheaper and, because the mount validates the target against its OWN index, incapable of the
     /// cross-pack redirect the per-load version allowed.</para>
     /// </summary>
-    private Image? LoadImageFromVpath(string vpath)
+    private sealed class BoxedAlpha
+    {
+        public readonly bool HasAlpha;
+        public BoxedAlpha(bool hasAlpha) => HasAlpha = hasAlpha;
+    }
+    private static readonly BoxedAlpha KnownOpaqueAlpha = new(false);
+    private static readonly BoxedAlpha KnownNonOpaqueAlpha = new(true);
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Image, BoxedAlpha> _knownAlphaState = new();
+
+    private Image? LoadImageFromVpath(string vpath, bool allowPremip = false)
     {
         string ext = AssetPaths.GetExtension(vpath);
-        if (ext is "tga" or "dds")
+        if (ext == "dds" && _vfs.TryResolveDiskPath(vpath) is { } ddsDiskPath)
+        {
+            Image? fastDds = DdsDecoder.TryDecodePassThroughFile(ddsDiskPath);
+            if (fastDds is not null)
+                return fastDds;
+        }
+        if (ext is "tga" or "dds" or "png")
         {
             int length;
             try
@@ -2565,8 +3044,18 @@ public sealed class AssetSystem
                 return null;
             }
             byte[] buf = _fileScratch!;
-            return ext == "tga" ? DecodeTga(buf, length, vpath) : DecodeDds(buf, length, vpath);
+            return ext switch
+            {
+                "tga" => DecodeTga(buf, length, vpath),
+                "dds" => DecodeDds(buf, length, vpath),
+                _ => DecodePngFast(buf, length, vpath, allowPremip),
+            };
         }
+
+        // Fast zero-copy path for loose JPEGs (.pk3dir / user gamedir): let Godot's native libjpeg-turbo
+        // read straight from disk without C# byte[] allocation or marshaling.
+        if (ext is "jpg" or "jpeg" && _vfs.TryResolveDiskPath(vpath) is { } diskPath)
+            return WithAlphaCompanion(LoadViaGodotDisk(diskPath, vpath), vpath, ext);
 
         byte[] bytes;
         try
@@ -2581,10 +3070,75 @@ public sealed class AssetSystem
 
         return ext switch
         {
-            "png" => LoadViaGodot(bytes, isPng: true, vpath),
             "jpg" or "jpeg" => WithAlphaCompanion(LoadViaGodot(bytes, isPng: false, vpath), vpath, ext),
             _ => DecodeUnknown(bytes, vpath), // pcx/wal/etc.: unsupported
         };
+    }
+
+    private Image? DecodePngFast(byte[] buf, int length, string vpath, bool allowPremip)
+    {
+        // Primary: raw-deflate + 4-row AVX2 wavefront Paeth decoder + AVX2 in-place mipmap generation into
+        // exact-length pooled buffer (bypasses Godot's libpng, scalar Image::generate_mipmaps, and DetectAlpha).
+        bool wantMips = false;
+        if (allowPremip && Picmip <= 0)
+        {
+            int slash = vpath.LastIndexOf('/');
+            string file = slash >= 0 ? vpath[(slash + 1)..] : vpath;
+            wantMips = !file.StartsWith("lm_", StringComparison.OrdinalIgnoreCase);
+        }
+
+        // When S3TC etcpak compression will run on this texture, pre-expand RGB8/L8 to RGBA8 in-place via
+        // AVX2 so FastMipmapGen uses its 2x faster RGBA8 SIMD path AND Godot's etcpak skips its scalar C++
+        // Image::convert(FORMAT_RGBA8) copy across all mip levels (still encoded as opaque DXT1/BC5 via
+        // _knownAlphaState = KnownOpaqueAlpha).
+        bool expandForS3tc = wantMips && TextureCompression == 1
+            && TextureCategories.Enabled(TextureCompressionCategories, TextureCategories.Classify(vpath))
+            && S3tcEncoderAvailable();
+
+        if (VortexArena.Formats.Images.FastPngDecoder.TryDecodeWithMipmaps(
+                buf, length, wantMips, static n => RgbaDecodeBuffer.Rent(n, clear: false),
+                out int w, out int h, out int ch, out bool hasMips, out int alphaState, out byte[]? pixels,
+                expandOpaqueToRgba8: expandForS3tc)
+            && pixels is not null)
+        {
+            try
+            {
+                Image.Format fmt = ch switch
+                {
+                    1 => Image.Format.L8,
+                    2 => Image.Format.La8,
+                    3 => Image.Format.Rgb8,
+                    _ => Image.Format.Rgba8,
+                };
+                Image img = Image.CreateFromData(w, h, hasMips, fmt, pixels);
+                if (alphaState == 1)
+                    _knownAlphaState.AddOrUpdate(img, KnownOpaqueAlpha);
+                else if (alphaState == 2)
+                    _knownAlphaState.AddOrUpdate(img, KnownNonOpaqueAlpha);
+                return img;
+            }
+            finally
+            {
+                RgbaDecodeBuffer.Return(pixels);
+            }
+        }
+
+        // Fallback for exotic PNGs (16-bit, palette, tRNS, interlaced): Godot's libpng.
+        if (_vfs.TryResolveDiskPath(vpath) is { } diskPath)
+            return LoadViaGodotDisk(diskPath, vpath);
+        var exact = new byte[length];
+        Array.Copy(buf, exact, length);
+        return LoadViaGodot(exact, isPng: true, vpath);
+    }
+
+    private static Image? LoadViaGodotDisk(string diskPath, string vpath)
+    {
+        var img = new Image();
+        Error err = img.Load(diskPath);
+        if (err == Error.Ok)
+            return img;
+        GD.PrintErr($"[AssetSystem] failed to decode image '{vpath}' from '{diskPath}' ({err}).");
+        return null;
     }
 
     /// <summary>

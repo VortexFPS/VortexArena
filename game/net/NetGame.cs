@@ -270,6 +270,11 @@ public sealed partial class NetGame : Node3D
     // world render mesh from the SAME BSP + filter the collision was built from (the client renders the worldmodel
     // locally — DP VF_DRAWWORLD; the server ships no geometry). Null on a pure --connect client (no BSP yet).
     private VortexArena.Formats.Bsp.BspData? _bsp;
+    private VortexArena.Formats.Bsp.BspPvs? _sharedBspPvs;
+    private CollisionWorld? _listenCollisionWorld;
+    private VortexArena.Game.Client.LoadPrewarmer? _loadPrewarmer;
+    private readonly System.Collections.Generic.List<Node3D> _deferredGpuWarmNodes = new();
+    private long _lastLoadYieldTicks;
     private VortexArena.Formats.Vmap.VmapDocument? _vmapDoc;
     private VortexArena.Formats.Vmap.ResolvedMap _resolvedVmap;
     private string? _vmapDocHash;
@@ -670,7 +675,43 @@ public sealed partial class NetGame : Node3D
 
         // O5: wall-clock accounting for the load blocks (see LoadTimeline for why this is not Prof.Sample).
         LoadTimeline.Begin(_isListenServer ? $"host {_map}" : $"connect {_host}");
+        _lastLoadYieldTicks = System.Diagnostics.Stopwatch.GetTimestamp();
 
+        // Start multi-core load prewarming at t=0: Wave 0 (EffectInfo + ParticleFont + server cfg snapshot)
+        // starts immediately with minimal CPU contention; Wave 1 (map textures/lightmaps/skybox/decals) triggers
+        // right after bsp.parse; Wave 2 (weapons/sounds+players/items) triggers right after collision.build.
+        bool warmAllWeapons = (_sharedCvars?.GetFloat("cl_precache_all_weapons") ?? 1f) != 0f;
+        if (_assets is not null && !_dedicatedSlim && !_dedicatedNoClient)
+        {
+            using (LoadTimeline.Phase("prewarm.init"))
+            {
+                int particleMode = (int)VortexArena.Game.Menu.MenuState.Cvars.GetFloat(
+                    VortexArena.Engine.Particles.ParticleCvars.Modern);
+                bool willLoadPrivateCfg = _isListenServer
+                    && _vfs is not null
+                    && _sharedCvars is not null
+                    && (!_sharedCvars.Has("sv_threaded") || _sharedCvars.GetFloat("sv_threaded") != 0f)
+                    && DisplayServer.GetName() != "headless";
+                _loadPrewarmer = new VortexArena.Game.Client.LoadPrewarmer(_assets);
+                _loadPrewarmer.StartEarlyAssets(
+                    preloadOriginalParticles: particleMode == 0,
+                    preloadServerConfig: willLoadPrivateCfg);
+                if (_isListenServer && !IsEditorGametype && !string.IsNullOrWhiteSpace(_map)
+                    && !_map.EndsWith(".vmap", System.StringComparison.OrdinalIgnoreCase))
+                {
+                    _loadPrewarmer.StartPreloadCollision(MapVPathCandidates(_map), _gametype, UserPaths.Resolve("mapcache"));
+                }
+                // On cold loads (no collision preload) and pure remote clients, start warming match weapons,
+                // sounds, players, and items at t=0 so workers overlap with bsp.parse. On warm listen-server
+                // loads, defer StartMatchModelsAndSounds until right after StartMapAssets (~25 ms later) so
+                // bsp.parse stays uncontended and map textures claim all workers ahead of lower-priority lanes.
+                if (!IsEditorGametype && (!_isListenServer || !_loadPrewarmer.HasCollisionPreloadInFlight))
+                    _loadPrewarmer.StartMatchModelsAndSounds(warmAllWeapons, InitialPlayerModelPrewarmSet());
+            }
+        }
+
+        try
+        {
         if (_isListenServer)
         {
             LoadingScreen?.BeginStage("Loading map…", 0.30f, 4.0f);
@@ -681,7 +722,7 @@ public sealed partial class NetGame : Node3D
                 StartListenServer();
 
             LoadingScreen?.BeginStage("Booting world…", 0.42f, 0.5f);
-            await YieldForLoadingFrame();
+            await YieldIfDueAsync();
             if (!IsInsideTree()) return;
         }
         else
@@ -694,17 +735,18 @@ public sealed partial class NetGame : Node3D
                 BootClientFacade();
 
             LoadingScreen?.BeginStage("Resolving server…", 0.42f, 0.5f);
-            await YieldForLoadingFrame();
+            await YieldIfDueAsync();
             if (!IsInsideTree()) return;
         }
 
         // The client connects to the chosen endpoint (a listen server is on 127.0.0.1; a pure client on _host).
         // DS-1: a dedicated host has NO local client at all — this is the seam that frees the burned slot.
         if (!_dedicatedNoClient)
-            StartClient();
+            using (LoadTimeline.Phase("client.start"))
+                StartClient();
 
         LoadingScreen?.BeginStage("Setting up renderer…", 0.55f, 1.0f);
-        await YieldForLoadingFrame();
+        await YieldIfDueAsync();
         if (!IsInsideTree()) return;
 
         // Render layer + the net→render bridge + a basic HUD/camera. Built regardless of mode so a connect that
@@ -717,15 +759,10 @@ public sealed partial class NetGame : Node3D
                 SetupRender();
             using (LoadTimeline.Phase("camera.hud"))
                 SetupCameraAndHud();
-            // Run the GPU pipeline warm pass AFTER AttachWorldRender() + AddLight() so the shared live
-            // World3D already holds the map's WorldEnvironment, Sun, ModelLighting lightgrid, and registered
-            // WorldMegaBatch Tier-1 shaders — compiling the exact in-match PSO variants with zero mid-match stalls.
-            if (!_dedicatedSlim && _render is not null)
-            {
-                using (LoadTimeline.Phase("gpu.warm-items(build)"))
-                    _loadWarmTasks.Add(VortexArena.Game.Client.GpuWarmPass.Run(_render, _render.Effects, _render.Projectiles, BuildItemWarmupInstances()).Completion);
-            }
         }
+        // Heavy main-thread scene/HUD construction is complete — widen prewarm workers + S3TC concurrency
+        // across all logical CPUs so weapons/players/items finish ahead of precache and warm.wait.
+        _loadPrewarmer?.BoostForWait();
 
         // Dev capture: `--fx-demo [effect]` rides on the live ClientWorld to burst a named effect in front of the
         // player each frame for an effect-parity --screenshot (the survivor of GameDemo's inline dev flags; see
@@ -743,7 +780,6 @@ public sealed partial class NetGame : Node3D
         }
 
         LoadingScreen?.BeginStage("Starting music…", 0.62f, 0.3f);
-        await YieldForLoadingFrame();
         if (!IsInsideTree()) return;
 
         // Map music: read the cdtrack from the mapinfo file (VFS) and wire a MusicPlayer into the render tree.
@@ -754,13 +790,17 @@ public sealed partial class NetGame : Node3D
                 SetupMusic();
 
         LoadingScreen?.BeginStage("Precaching weapon models…", 0.82f, 3.0f);
-        await YieldForLoadingFrame();
+        // Submit one loading frame right after SetupRender/SetupCameraAndHud (when all map textures, lightmaps,
+        // world meshes, and portal shaders are queued, and heavy main-thread scene/HUD construction is done) so
+        // Godot's separate Render Thread drains GPU uploads and compiles world/portal PSOs IN PARALLEL with
+        // precache.weapons, precache.sounds+models, and warm.wait instead of stalling serially in gpu.pso-warm.
+        if (!_dedicatedNoClient)
+            await YieldForLoadingFrame();
         if (!IsInsideTree()) return;
 
         // Warm every weapon's view model + hand rig into the asset caches now, under the loading screen, so the
         // first switch/pickup of a weapon in combat doesn't hitch reading+decoding the model and its textures on
         // the main thread (DP precaches weapon models at map load). Runs after _assets is built above.
-        // The async variant yields every few weapons so the bar visibly ticks through this stage.
         LoadTimeline.Handle weaponPhase = LoadTimeline.Open("precache.weapons");
         await PrecacheWeaponModelsAsync();
         weaponPhase.Close();
@@ -772,12 +812,64 @@ public sealed partial class NetGame : Node3D
         if (!_dedicatedSlim)
         {
             LoadingScreen?.BeginStage("Precaching sounds…", 0.87f, 1.5f);
-            await YieldForLoadingFrame();
             if (!IsInsideTree()) return;
             LoadTimeline.Handle soundPhase = LoadTimeline.Open("precache.sounds+models");
             await PrecacheCombatSoundsAndModelsAsync();
             soundPhase.Close();
             if (!IsInsideTree()) return;
+
+            // Unified GPU PSO warm pass: gather effects + projectiles + pickup items (whose models/textures were
+            // prewarmed in parallel on workers) alongside all weapon + muzzle-flash + player-roster warm roots
+            // and render them in ONE shared-World3D SubViewport pass before ready completes so zero shader
+            // pipeline compiles leak into live gameplay.
+            if (!_dedicatedNoClient && _render is not null && DisplayServer.GetName() != "headless")
+            {
+                using (LoadTimeline.Phase("gpu.warm-items(build)"))
+                {
+                    using (LoadTimeline.Phase("warm.wait"))
+                    {
+                        if (_loadPrewarmer is not null)
+                        {
+                            _loadPrewarmer.BoostForWait();
+                            // Wait in 300ms slices so warm loads (which finish in ~15-60ms on 6 workers) skip
+                            // submitting a redundant full-3D + portal frame right before GpuWarmPass, while
+                            // long cold loads still repaint the loading bar smoothly.
+                            while (!_loadPrewarmer.WaitRenderAssets(300))
+                            {
+                                await YieldForLoadingFrame();
+                                if (!IsInsideTree()) return;
+                            }
+                        }
+                    }
+                    using (LoadTimeline.Phase("warm.effects"))
+                        _deferredGpuWarmNodes.AddRange(_render.Effects.BuildWarmupInstances());
+                    using (LoadTimeline.Phase("warm.projectiles"))
+                        _deferredGpuWarmNodes.AddRange(_render.Projectiles.BuildWarmupInstances());
+                    using (LoadTimeline.Phase("warm.items"))
+                    {
+                        var itemWarms = BuildItemWarmupInstances();
+                        _deferredGpuWarmNodes.AddRange(itemWarms);
+                        VortexArena.Game.Client.GpuWarmPass.AppendExtraMultiMeshAndTier1Warmups(itemWarms, _deferredGpuWarmNodes);
+                    }
+                }
+                // All prewarmed assets are now consumed; shut down load worker threads before GPU PSO warm.
+                _loadPrewarmer?.Dispose();
+                _loadPrewarmer = null;
+                if (_deferredGpuWarmNodes.Count > 0)
+                {
+                    LoadTimeline.Handle psoPhase = LoadTimeline.Open("gpu.pso-warm");
+                    await RunUnifiedGpuWarmAsync();
+                    psoPhase.Close();
+                    if (!IsInsideTree()) return;
+                }
+            }
+        }
+        }
+        finally
+        {
+            _loadPrewarmer?.Dispose();
+            _loadPrewarmer = null;
+            FreeDeferredGpuWarmNodes();
         }
 
         // S3: a low-priority idle warmer mops up the long tail (announcer/pickup voices, the OTHER stock player
@@ -819,11 +911,11 @@ public sealed partial class NetGame : Node3D
             if (!IsInsideTree()) return;
         }
 
-        // Compact dead load-time BSP/mesh/parse allocations behind the loading screen BEFORE engaging
-        // SustainedLowLatency so mid-match combat starts with a clean heap and avoids Gen-2 GC pauses.
+        // Reclaim dead load-time allocations behind the loading screen BEFORE engaging SustainedLowLatency so
+        // mid-match combat starts with a clean heap and avoids Gen-2 GC pauses (non-compacting keeps load fast).
         if (!_dedicatedNoClient)
         {
-            GC.Collect(2, GCCollectionMode.Forced, blocking: true, compacting: true);
+            GC.Collect(2, GCCollectionMode.Forced, blocking: true, compacting: false);
         }
 
         // Engage SustainedLowLatency GC mode for live client gameplay so blocking Gen-2 stop-the-world sweeps
@@ -936,6 +1028,94 @@ public sealed partial class NetGame : Node3D
     {
         if (!IsInsideTree()) return;
         await ToSignal(GetTree(), SceneTree.SignalName.ProcessFrame);
+        _lastLoadYieldTicks = System.Diagnostics.Stopwatch.GetTimestamp();
+    }
+
+    /// <summary>Time-sliced loading yield: repaints the loading bar at ~4 Hz without burning extra full-3D
+    /// render frames between fast cache-hit stages.</summary>
+    private async System.Threading.Tasks.Task YieldIfDueAsync(int minIntervalMs = 250)
+    {
+        if (!IsInsideTree()) return;
+        long now = System.Diagnostics.Stopwatch.GetTimestamp();
+        if ((now - _lastLoadYieldTicks) * 1000L < minIntervalMs * System.Diagnostics.Stopwatch.Frequency)
+            return;
+        await ToSignal(GetTree(), SceneTree.SignalName.ProcessFrame);
+        _lastLoadYieldTicks = System.Diagnostics.Stopwatch.GetTimestamp();
+    }
+
+    /// <summary>Player models known at t=0 (stock default + local pick + bots.txt roster) so
+    /// <see cref="LoadPrewarmer"/> can parse &amp; warm them during map boot.</summary>
+    private System.Collections.Generic.HashSet<string> InitialPlayerModelPrewarmSet()
+    {
+        var models = new System.Collections.Generic.HashSet<string>(System.StringComparer.OrdinalIgnoreCase)
+        {
+            "models/player/erebus.iqm",
+        };
+        string local = _sharedCvars?.GetString("_cl_playermodel") ?? string.Empty;
+        if (!string.IsNullOrEmpty(local))
+            models.Add(local);
+        if (_isListenServer && _vfs is not null)
+        {
+            string botFile = _sharedCvars?.GetString("bot_config_file") ?? string.Empty;
+            if (string.IsNullOrWhiteSpace(botFile)) botFile = "bots.txt";
+            if (_vfs.Exists(botFile))
+            {
+                try
+                {
+                    foreach (string rawLine in _vfs.ReadText(botFile).Split('\n'))
+                    {
+                        string line = rawLine.TrimEnd('\r');
+                        if (line.Length == 0 || line.StartsWith("//", System.StringComparison.Ordinal)
+                            || line.StartsWith("#", System.StringComparison.Ordinal))
+                            continue;
+                        string[] cols = line.Split('\t');
+                        if (cols.Length > 1 && !string.IsNullOrWhiteSpace(cols[1]))
+                            models.Add($"models/player/{cols[1].Trim()}.iqm");
+                    }
+                }
+                catch { }
+            }
+        }
+        return models;
+    }
+
+    /// <summary>Free any unconsumed detached warm nodes (e.g. if _Ready exits early before GPU warm).</summary>
+    private void FreeDeferredGpuWarmNodes()
+    {
+        if (_deferredGpuWarmNodes.Count == 0)
+            return;
+        var kept = new System.Collections.Generic.HashSet<Node3D>();
+        foreach ((Node3D Node, Transform3D Attach) v in _viewEquipCache.Values)
+            kept.Add(v.Node);
+        foreach (Node3D r in _deferredGpuWarmNodes)
+            if (!kept.Contains(r) && GodotObject.IsInstanceValid(r) && r.GetParent() is null)
+                r.QueueFree();
+        _deferredGpuWarmNodes.Clear();
+    }
+
+    /// <summary>Run ONE unified GPU warm pass over all deferred warm instances (effects, projectiles, items,
+    /// weapons, muzzle flashes, player roster) and await completion before ready finishes.</summary>
+    private async System.Threading.Tasks.Task RunUnifiedGpuWarmAsync()
+    {
+        if (_render is null || _deferredGpuWarmNodes.Count == 0 || !IsInsideTree())
+            return;
+        var batch = new System.Collections.Generic.List<Node3D>(_deferredGpuWarmNodes);
+        _deferredGpuWarmNodes.Clear();
+
+        var kept = new System.Collections.Generic.HashSet<Node3D>();
+        foreach ((Node3D Node, Transform3D Attach) v in _viewEquipCache.Values)
+            kept.Add(v.Node);
+
+        var tcs = new System.Threading.Tasks.TaskCompletionSource(
+            System.Threading.Tasks.TaskCreationOptions.RunContinuationsAsynchronously);
+        VortexArena.Game.Client.GpuWarmPass.WarmNodes(_render, batch, () =>
+        {
+            foreach (Node3D r in batch)
+                if (!kept.Contains(r) && GodotObject.IsInstanceValid(r))
+                    r.QueueFree();
+            tcs.TrySetResult();
+        });
+        await tcs.Task;
     }
 
     /// <summary>
@@ -966,6 +1146,24 @@ public sealed partial class NetGame : Node3D
             // brushes the render does — exactly like GameDemo (render + collision MUST agree, GameDemo.cs:134/181).
             _bsp = bsp;
             _droppedSubmodels = GameMapView.ComputeDroppedSubmodels(bsp, _gametype);
+            _sharedBspPvs = new VortexArena.Formats.Bsp.BspPvs(bsp);
+            // Push high-priority map textures, external lightmaps, pure-C# world geometry, skybox faces,
+            // inline BSP surfaces, and decal soup onto workers IMMEDIATELY after bsp.parse so they overlap
+            // with collision.build and world.boot.
+            _loadPrewarmer?.StartMapAssets(bsp, _map, _droppedSubmodels,
+                includeEmbeddedMonitors: !_isListenServer,
+                tessTol: MapLoader.ReadSubdivisionTolerance(),
+                cellSize: MapLoader.ReadCellSize(bsp),
+                prebuiltPvs: _sharedBspPvs,
+                mergeBelow: MapLoader.ReadCellMergeTriangles());
+            // Warm listen-server loads deferred match-model warming until right after StartMapAssets so map
+            // assets occupy Lanes 0/1 first; enqueue match weapons/sounds/players/items now while staying at
+            // the 4-worker budget until camera.hud completes (avoids SMT contention with main-thread setup).
+            if (!IsEditorGametype && _loadPrewarmer is { HasCollisionPreloadInFlight: true })
+            {
+                bool warmAllWeapons = (_sharedCvars?.GetFloat("cl_precache_all_weapons") ?? 1f) != 0f;
+                _loadPrewarmer.StartMatchModelsAndSounds(warmAllWeapons, InitialPlayerModelPrewarmSet());
+            }
             if (IsEditorGametype)
             {
                 // The editor plays the DOCUMENT, not the compiled map. Resolve it once, here, and this
@@ -1012,9 +1210,15 @@ public sealed partial class NetGame : Node3D
             else
             {
                 using (LoadTimeline.Phase("collision.build"))
-                    built = BspCollisionBuilder.Build(bsp, _droppedSubmodels);
+                {
+                    built = _loadPrewarmer?.TakeVerifiedCollision(bsp, _droppedSubmodels)
+                        ?? BspCollisionCache.BuildOrLoad(bsp, UserPaths.Resolve("mapcache"), _droppedSubmodels,
+                            bspFingerprint: _loadPrewarmer?.PreloadedBspFingerprint ?? 0UL,
+                            gametype: _gametype);
+                }
                 collision = built.World;
             }
+            _listenCollisionWorld = collision;
         }
         else if (TryLoadMapVmap(_map, out VortexArena.Formats.Vmap.ResolvedMap resolvedVmap) is { } vmapDoc)
         {
@@ -1067,6 +1271,20 @@ public sealed partial class NetGame : Node3D
                 GD.PrintErr($"[NetGame] map '{_map}' not found in the VFS — listen server runs on a flat floor.");
         }
 
+        // Widen worker concurrency right after collision.build on cold loads (where heavy PNG/S3TC work
+        // benefits from 5 workers); warm loads stay at 4 workers until BoostForWait() after camera.hud so
+        // main-thread render.setup / camera.hud stay uncontended.
+        if (_loadPrewarmer is not null)
+        {
+            if (!_loadPrewarmer.HasCollisionPreloadInFlight)
+                _loadPrewarmer.WidenForColdLoad();
+            if (IsEditorGametype)
+            {
+                bool warmAllWeapons = (_sharedCvars?.GetFloat("cl_precache_all_weapons") ?? 1f) != 0f;
+                _loadPrewarmer.StartMatchModelsAndSounds(warmAllWeapons, InitialPlayerModelPrewarmSet());
+            }
+        }
+
         // --- the headless world + gametype. Pass the map's parsed entity lump so the server spawns the real
         //     spawn points + gameplay entities (jump-pads/items/doors) — without these a player would spawn at
         //     the world origin with no items. Reuse the menu's shared cvar store via the config reader so the
@@ -1114,7 +1332,8 @@ public sealed partial class NetGame : Node3D
         if (bsp is not null)
         {
             _serverWorld.MapBsp = bsp;                   // inline-model render surfaces for the getsurface* builtins
-            _serverWorld.Pvs = new VortexArena.Formats.Bsp.BspPvs(bsp); // checkpvs culling (bot LOS / sound / net)
+            _sharedBspPvs ??= new VortexArena.Formats.Bsp.BspPvs(bsp);
+            _serverWorld.Pvs = _sharedBspPvs;            // checkpvs culling (bot LOS / sound / net)
         }
         if (_vfs is not null)
         {
@@ -1147,7 +1366,23 @@ public sealed partial class NetGame : Node3D
 
         // The private store must see launch overrides before the gametype and mutators initialize or items spawn.
         using (LoadTimeline.Phase("world.boot"))
+        {
+            if (!unifyStore && _loadPrewarmer is not null)
+            {
+                _loadPrewarmer.WaitServerConfig();
+                _serverWorld.PreloadedServerConfig = _loadPrewarmer.PreloadedServerConfig;
+            }
+            if (bsp is not null && _loadPrewarmer is not null)
+            {
+                _loadPrewarmer.WaitBspSurfaces();
+                _serverWorld.PreloadedBspSurfaces = _loadPrewarmer.PreloadedBspSurfaces;
+            }
+            _loadPrewarmer?.WaitCatalogs();
             _serverWorld.Boot(_gametype, applyStartupOverrides: applyStartupOverrides);
+        }
+        // Ensure any custom bot_config_file roster models discovered during Boot are also queued on workers.
+        if (_loadPrewarmer is not null)
+            _loadPrewarmer.QueuePlayerModels(PrecachePlayerModelSet());
 
         var requiredFeatures = Common.Menu.MapInfo.RequiredFeatures(_serverWorld.GameType?.NetName, _serverWorld.Services.Cvars);
         if (requiredFeatures != MapFeatures.None &&
@@ -1320,25 +1555,29 @@ public sealed partial class NetGame : Node3D
         int slots = VortexArena.Common.Config.ServerSlots.Adopt();
         _serverWorld.Bots.MaxClients = slots;
 
-        ServerNet? server = ServerNet.Start(_serverWorld, _port, maxClients: slots, serverName: _serverName);
-        if (server is null)
+        ServerNet? server;
+        using (LoadTimeline.Phase("server.net"))
         {
-            string hostType = _dedicatedNoClient ? "dedicated" : "listen";
-            GD.PrintErr($"[NetGame] could not start the {hostType} server on UDP {_port} (port in use?).");
-            // DS-4: a dedicated/headless host that can't bind its port is DEAD — there is no operator to notice
-            // the error and no client to fall back to. Exit with a distinct code so a supervisor restarts/alerts
-            // instead of leaving a zombie. A windowed listen server keeps the old soft return (the menu is still up).
-            if (_isHeadless)
-                Callable.From(() => GetTree()?.Quit(ExitPortBindFailed)).CallDeferred();
-            return;
-        }
-        _server = server;
-        server.ContentVfs = _vfs;
-        if (bsp is not null)
-        {
-            string advertisedGametype = _serverWorld.GameType?.RegistryName ?? "dm";
-            server.BakedWarpzoneCameras = BspWarpzoneViews.StaticCameras(bsp,
-                GameMapView.GametypeContext(bsp, advertisedGametype, embedded: true));
+            server = ServerNet.Start(_serverWorld, _port, maxClients: slots, serverName: _serverName);
+            if (server is null)
+            {
+                string hostType = _dedicatedNoClient ? "dedicated" : "listen";
+                GD.PrintErr($"[NetGame] could not start the {hostType} server on UDP {_port} (port in use?).");
+                // DS-4: a dedicated/headless host that can't bind its port is DEAD — there is no operator to notice
+                // the error and no client to fall back to. Exit with a distinct code so a supervisor restarts/alerts
+                // instead of leaving a zombie. A windowed listen server keeps the old soft return (the menu is still up).
+                if (_isHeadless)
+                    Callable.From(() => GetTree()?.Quit(ExitPortBindFailed)).CallDeferred();
+                return;
+            }
+            _server = server;
+            server.ContentVfs = _vfs;
+            if (bsp is not null)
+            {
+                string advertisedGametype = _serverWorld.GameType?.RegistryName ?? "dm";
+                server.BakedWarpzoneCameras = BspWarpzoneViews.StaticCameras(bsp,
+                    GameMapView.GametypeContext(bsp, advertisedGametype, embedded: true));
+            }
         }
         _serverWorld.JoinWelcomeInSignon = true;
         _serverWorld.Commands.OpenCommandExport = UserPaths.OpenGameExport;
@@ -2319,7 +2558,8 @@ public sealed partial class NetGame : Node3D
             // async delivery can validate staleness + re-attach via RebuildEntityModel.
             _render.ForcedModelResolver = BuildForcedPlayerModel;
         }
-        AddChild(_render);
+        using (LoadTimeline.Phase("render.clientworld"))
+            AddChild(_render);
 
         // The background asset streamer (S1) — created unconditionally (not just for the idle warm) because the
         // LIVE player-model resolve streams through it: parse on the thread pool, Godot build under the per-frame
@@ -2333,6 +2573,7 @@ public sealed partial class NetGame : Node3D
         if (_assets is not null && !_dedicatedSlim)
         {
             _render.Projectiles.ModelFactory = m => _assets.LoadModel(m);
+            _render.Effects.ImageLoader = _assets.Assets.LoadImage;
             // (engine-perf 2026-06-16) Wire the SAME loader into the gib + casing systems so they render their
             // REAL MD3/IQM limb + brass models (faithful to DP gibs.qc/casings.qc) instead of the generated
             // placeholder box/cylinder — the ModelLoader Func they support was never connected, so that path was
@@ -2355,12 +2596,24 @@ public sealed partial class NetGame : Node3D
             // so skip the warm-up entirely.
             if (!_dedicatedSlim)
             {
-            using (LoadTimeline.Phase("fx.warmup"))
-                _render.Effects.Warmup();
-            // Likewise pre-build the shared per-type projectile-trail Resources so the first rocket/plasma/grenade
-            // doesn't construct its trail material on its render frame (see ProjectileRenderer.WarmupTrails).
-            using (LoadTimeline.Phase("fx.trails"))
-                _render.Projectiles.WarmupTrails();
+                using (LoadTimeline.Phase("fx.warmup"))
+                {
+                    if (_loadPrewarmer is not null)
+                    {
+                        _loadPrewarmer.WaitEffects();
+                        _render.Effects.PreloadedOriginalFont = _loadPrewarmer.PreloadedOriginalFont;
+                        _render.Effects.PreloadedAuthoredFont = _loadPrewarmer.PreloadedAuthoredFont;
+                    }
+                    _render.Effects.Warmup();
+                }
+                // WarmupTrails() only builds and frees BuildWarmupInstances(); on non-headless builds the
+                // unified GpuWarmPass builds and renders BuildWarmupInstances() directly, so only call
+                // WarmupTrails() on headless runs (zero duplicate model/material construction).
+                if (DisplayServer.GetName() == "headless")
+                {
+                    using (LoadTimeline.Phase("fx.trails"))
+                        _render.Projectiles.WarmupTrails();
+                }
             }
 
         // CSQC appearance context (FORCEMODEL/FORCECOLORS need the local player + gametype): read live each frame.
@@ -2374,7 +2627,7 @@ public sealed partial class NetGame : Node3D
         // On a listen server _bsp is already set (StartListenServer); a pure --connect client has no BSP here and
         // attaches this later — once the server's map name arrives — via LoadClientMapFromServer. No-op until then.
         using (LoadTimeline.Phase("world.attach"))
-            AttachWorldRender();
+            AttachWorldRender(_listenCollisionWorld?.ShareForThread());
 
         // Dedicated-slim: no entity render nodes (ClientEntityView would rebuild a placeholder per networked
         // entity every snapshot) and no effect/sound playback — the handlers stay unsubscribed, so every
@@ -2408,30 +2661,28 @@ public sealed partial class NetGame : Node3D
             _render.EntityOriginResolver = ResolveEntityOrigin;
         }
 
-        // The editor's world-space alignment grid (E2). Visible only while editing with
-        // cl_editor_grid set: it is a full-screen pass that costs nothing while invisible, and having it
-        // resident means the `editor_grid` bind works instantly instead of building a shader on first toggle
-        // (which would be a pipeline-compile hitch at exactly the wrong moment).
-        LoadTimeline.Handle editorNodes = LoadTimeline.Open("editor.nodes");
-        var editorGrid = new Vmap.EditorGrid();
-        AddChild(editorGrid);
+        // Editor nodes are only instantiated in the editor gametype (all references in NetGame are null-safe).
+        if (IsEditorGametype)
+        {
+            LoadTimeline.Handle editorNodes = LoadTimeline.Open("editor.nodes");
+            var editorGrid = new Vmap.EditorGrid();
+            AddChild(editorGrid);
 
-        // (E3/E5) Editor nodes. Always present but inert outside the editor gametype, so toggling into it is
-        // instant rather than paying node + shader construction at the moment the mapper asks for it.
-        _editor = new Vmap.EditorController();
-        _editor.Attach(_camera);
-        AddChild(_editor);
+            _editor = new Vmap.EditorController();
+            _editor.Attach(_camera);
+            AddChild(_editor);
 
-        _editorGizmos = new Vmap.EditorGizmos();
-        _editorGizmos.Attach(_editor);
-        AddChild(_editorGizmos);
+            _editorGizmos = new Vmap.EditorGizmos();
+            _editorGizmos.Attach(_editor);
+            AddChild(_editorGizmos);
 
-        _editorOrtho = new Vmap.EditorOrthoView { Name = "EditorOrtho" };
-        _editorOrtho.Attach(_camera, _editor, _editorGizmos);
-        AddChild(_editorOrtho);
-        _editor.Ortho = _editorOrtho;
-        editorGrid.Attach(_editor);
-        editorNodes.Close();
+            _editorOrtho = new Vmap.EditorOrthoView { Name = "EditorOrtho" };
+            _editorOrtho.Attach(_camera, _editor, _editorGizmos);
+            AddChild(_editorOrtho);
+            _editor.Ortho = _editorOrtho;
+            editorGrid.Attach(_editor);
+            editorNodes.Close();
+        }
 
         using (LoadTimeline.Phase("light"))
             AddLight();
@@ -2473,8 +2724,25 @@ public sealed partial class NetGame : Node3D
         // collision MUST agree (GameDemo.cs:134/181). The map name resolves external lm_NNNN lightmaps.
         IReadOnlySet<int>? scriptedSubmodels = SetupMapBgm(_bsp);
         using (LoadTimeline.Phase("map.build"))
+        {
+            MapLoader.PreparedWorldGeometry? preparedGeom = null;
+            if (_loadPrewarmer is not null && (scriptedSubmodels is null || scriptedSubmodels.Count == 0))
+            {
+                using (LoadTimeline.Phase("map.wait-geom"))
+                    _loadPrewarmer.WaitWorldGeometry();
+                preparedGeom = _loadPrewarmer.PreloadedWorldGeometry;
+            }
+            else
+            {
+                _loadPrewarmer?.WaitLightmaps();
+            }
             _mapRoot = MapLoader.BuildMap(_bsp, _assets.Assets, _map, _droppedSubmodels, scriptedSubmodels,
-                includeEmbeddedMonitors: !_isListenServer);
+                includeEmbeddedMonitors: !_isListenServer,
+                prebuiltPvs: _sharedBspPvs,
+                preloadedLightmaps: _loadPrewarmer?.PreloadedLightmaps,
+                beforeMaterialResolve: _loadPrewarmer is not null ? () => _loadPrewarmer.WaitMapTextures() : null,
+                preparedGeometry: preparedGeom);
+        }
         AddChild(_mapRoot);
         if (_bgmModels is not null)
             _mapRoot.AddChild(_bgmModels);
@@ -2483,31 +2751,28 @@ public sealed partial class NetGame : Node3D
         // NOTE (O5): this is the map's THIRD BspPvs construction on a listen server — StartListenServer builds one
         // for the server (checkpvs) and MapLoader.BuildMap builds another for its cell cluster sets. Measured
         // separately so the duplication is visible rather than inferred.
-        using (LoadTimeline.Phase("render.pvs(dup)"))
-            _render.Pvs = new VortexArena.Formats.Bsp.BspPvs(_bsp);
+        using (LoadTimeline.Phase("render.pvs"))
+            _render.Pvs = _sharedBspPvs ??= new VortexArena.Formats.Bsp.BspPvs(_bsp);
 
         // Client-side collision for the particle systems: decal splats conform to the real brush faces (DP
-        // R_DecalSystem — else marks fall back to flat quads). A pure client already built the world for its
-        // prediction collision (LoadClientMapFromServer) and passes it in, so we don't build the same brush world a
-        // SECOND time on the connect frame — both the prediction trace and these effect traces are main-thread, so
-        // sharing one instance is safe. The listen path builds a fresh one (GameWorld owns the server collision).
-        // NOTE (O5): on the LISTEN path this builds a SECOND full collision world (StartListenServer already
-        // built the authoritative one). Timed separately — `collision.build` measured 228-277 ms, so if this
-        // twin costs the same it is a large share of what was unaccounted for in render.setup.
+        // R_DecalSystem — else marks fall back to flat quads). Both listen servers and pure clients share the
+        // immutable static CollisionWorld via ShareForThread() (thread-local BIH/grid scratch makes concurrent
+        // server/client/particle-worker queries completely race-free), eliminating the ~800 ms duplicate build.
         CollisionWorld effectsWorld;
-        using (LoadTimeline.Phase("effects.collision(dup)"))
+        using (LoadTimeline.Phase("effects.collision"))
             effectsWorld = sharedEffectsWorld ?? MapLoader.BuildCollision(_bsp, _assets.Assets);
         _render.Effects.SetCollisionWorld(effectsWorld);
         // Splats clip against the RENDER triangles (DP's actual target) — marks roll over visible trim/patch edges.
         using (LoadTimeline.Phase("decal.geometry"))
-            _render.Effects.SetDecalGeometry(_bsp);
+        {
+            _loadPrewarmer?.WaitDecalGeometry();
+            _render.Effects.SetPreparedDecalGeometry(_loadPrewarmer?.PreloadedDecalGeometry, _bsp);
+        }
 
         // Chunked-SDF collision field for modern particles (planning/particles-dual-system.md §A). Built only in a
         // modern-collision mode (cl_particles_modern 1/2) — mode 0 (the faithful default) needs no SDF, so the
-        // default connect pays nothing here. The SDF generator queries the world on a background Task, and
-        // CollisionWorld.Query mutates a per-instance mark epoch — so it must NOT share the instance the
-        // main-thread prediction traces use. When we shared the prediction world into effects above, hand the SDF
-        // lane its OWN world (a dedicated build), else reuse the fresh effects world (listen path, as before).
+        // default connect pays nothing here. ShareForThread() gives the background SDF task its own share with
+        // thread-local BIH/grid scratch without rebuilding the world from scratch.
         if (_vfs is not null &&
             VortexArena.Game.Menu.MenuState.Cvars.GetFloat(VortexArena.Engine.Particles.ParticleCvars.Modern) != 0f)
         {
@@ -2515,9 +2780,7 @@ public sealed partial class NetGame : Node3D
             byte[]? bspBytes = _vfs.Exists(bspVpath) ? _vfs.ReadBytes(bspVpath) : null;
             if (bspBytes is not null)
             {
-                CollisionWorld sdfWorld = sharedEffectsWorld is null
-                    ? effectsWorld
-                    : MapLoader.BuildCollision(_bsp, _assets.Assets);
+                CollisionWorld sdfWorld = effectsWorld.ShareForThread();
                 _render.Effects.BuildSdfForMap(_map, bspBytes, sdfWorld, _vfs);
             }
         }
@@ -2832,10 +3095,13 @@ public sealed partial class NetGame : Node3D
         // Dedicated-slim: skipped — the font loads are eager, and headless HUD panels never draw anyway.
         if (_assets is not null && !_dedicatedSlim)
         {
-            VortexArena.Game.Hud.TextureCache.VfsResolver = _assets.LoadTexture;
-            // Xolonium HUD font (the menu skin font), so HUD text matches Xonotic instead of Godot's fallback.
-            VortexArena.Game.Hud.HudPanel.HudFont = _assets.GetFont("xolonium");
-            VortexArena.Game.Hud.HudSkin.BoldFont = _assets.GetFont("xolonium-bold");
+            using (LoadTimeline.Phase("hud.fonts"))
+            {
+                VortexArena.Game.Hud.TextureCache.VfsResolver = _assets.LoadTexture;
+                // Xolonium HUD font (the menu skin font), so HUD text matches Xonotic instead of Godot's fallback.
+                VortexArena.Game.Hud.HudPanel.HudFont = _assets.GetFont("xolonium");
+                VortexArena.Game.Hud.HudSkin.BoldFont = _assets.GetFont("xolonium-bold");
+            }
         }
 
         // The full CSQC HUD panel set on the net path (T34): weapon bar / ammo / kill-feed / centerprint / timer,
@@ -2844,8 +3110,11 @@ public sealed partial class NetGame : Node3D
         // top. Its gameplay panels read a local Player; on a listen server that is the local server Player
         // (resolved each frame in _Process as the spawn lands). Its OWN Scoreboard panel is left unfed — T9's
         // standalone _scoreboard owns the networked scoreboard, so we don't double it up.
-        _fullHud = new VortexArena.Game.Hud.Hud { Name = "FullHud", Layer = 4 };
-        AddChild(_fullHud);
+        using (LoadTimeline.Phase("hud.fullhud"))
+        {
+            _fullHud = new VortexArena.Game.Hud.Hud { Name = "FullHud", Layer = 4 };
+            AddChild(_fullHud);
+        }
         // The full HUD owns the normal reticle for both listen hosts and remote players.
         _fullHud.Crosshair.Visible = false;
         //
@@ -2983,7 +3252,8 @@ public sealed partial class NetGame : Node3D
             Size = new Vector2(256, 256),
             Position = new Vector2(24, 24),
         };
-        ConfigureRadarMap(_radar, _bsp);
+        using (LoadTimeline.Phase("hud.radar"))
+            ConfigureRadarMap(_radar, _bsp);
         hudLayer.AddChild(_radar);
         _fullHud.ConfigEditor.HandleGameplayHudCommand = HandleGameplayHudCommand;
         _client.OnslaughtRadarRequested += ToggleClickRadar;
@@ -3018,22 +3288,25 @@ public sealed partial class NetGame : Node3D
         // its shared warpzone manager. Remote clients set up the renderer when their mounted map loads.
         if (_mapRoot is not null)
         {
-            _portalRenderer = new VortexArena.Game.Client.PortalRenderer { Name = "PortalRenderer" };
-            AddChild(_portalRenderer);
-            // Publish this frame's exit views before world and entity visibility run.
-            MoveChild(_portalRenderer, 0);
-            _portalRenderer.Setup(_mapRoot, _camera);
+            using (LoadTimeline.Phase("hud.portals"))
+            {
+                _portalRenderer = new VortexArena.Game.Client.PortalRenderer { Name = "PortalRenderer" };
+                AddChild(_portalRenderer);
+                // Publish this frame's exit views before world and entity visibility run.
+                MoveChild(_portalRenderer, 0);
+                _portalRenderer.Setup(_mapRoot, _camera);
 
-            // Warpzone portal DISC (the cosmetic skinned-model ring DP draws on a warpzone face, separate from the
-            // see-through SubViewport portal above). Client-only — it reads the SAME un-networked
-            // WarpzoneTrace.AmbientManager zone transforms PortalRenderer/WarpzoneFixView use, so it is LIVE on a
-            // listen host. The node self-drives via its own _Process once in the tree (same as _portalRenderer);
-            // we only construct + wire its skinned-model factory here. AssetLoader.LoadModel already supports the
-            // `_N.skin` variant via its (vpath, skinIndex=0) overload; tolerate a null _assets the same way the
-            // ProjectileRenderer.ModelFactory wiring (above) does.
-            _portalDiscRenderer = new VortexArena.Game.Client.PortalDiscRenderer { Name = "PortalDiscRenderer" };
-            AddChild(_portalDiscRenderer);
-            _portalDiscRenderer.Setup(_camera, (path, skin) => _assets?.LoadModel(path, skin));
+                // Warpzone portal DISC (the cosmetic skinned-model ring DP draws on a warpzone face, separate from the
+                // see-through SubViewport portal above). Client-only — it reads the SAME un-networked
+                // WarpzoneTrace.AmbientManager zone transforms PortalRenderer/WarpzoneFixView use, so it is LIVE on a
+                // listen host. The node self-drives via its own _Process once in the tree (same as _portalRenderer);
+                // we only construct + wire its skinned-model factory here. AssetLoader.LoadModel already supports the
+                // `_N.skin` variant via its (vpath, skinIndex=0) overload; tolerate a null _assets the same way the
+                // ProjectileRenderer.ModelFactory wiring (above) does.
+                _portalDiscRenderer = new VortexArena.Game.Client.PortalDiscRenderer { Name = "PortalDiscRenderer" };
+                AddChild(_portalDiscRenderer);
+                _portalDiscRenderer.Setup(_camera, (path, skin) => _assets?.LoadModel(path, skin));
+            }
         }
 
         // [T68] Floating player name + health/armor tags (QC client/shownames.qc Draw_ShowNames_All): a 3D
@@ -3921,52 +4194,28 @@ public sealed partial class NetGame : Node3D
             return;
         _weaponsPrecached = true;
 
-        // Queue the ENTIRE load's texture work onto the worker lane first (weapons and player models both), so
-        // the synchronous build loops below consume a warm handoff instead of decoding on the frame thread.
-        // Queued here rather than in each phase so the player-model half gets the weapon phase as runway.
-        if (!_dedicatedSlim)
+        // Wait for the parallel LoadPrewarmer workers to finish parsing weapon models + building their
+        // AnimationLibraries + warming their textures (started on Lane 1), yielding cleanly if still running.
+        if (_loadPrewarmer is not null && !_dedicatedSlim)
         {
-            var prepass = new System.Collections.Generic.List<string>();
-            foreach (VortexArena.Common.Gameplay.Weapon pw in VortexArena.Common.Gameplay.Weapons.All)
+            LoadTimeline.Handle waitPhase = LoadTimeline.Open("weapons.wait");
+            if (!_loadPrewarmer.IsWeaponsReady)
+                _loadPrewarmer.BoostForWait();
+            while (!_loadPrewarmer.WaitWeapons(300))
             {
-                string vm = WeaponVModelPath(pw);
-                if (string.IsNullOrEmpty(vm))
-                    continue;
-                string hm = vm.Replace("/v_", "/h_").Replace(".md3", ".iqm");
-                if (!prepass.Contains(vm)) prepass.Add(vm);
-                if (hm != vm && !prepass.Contains(hm)) prepass.Add(hm);
+                await YieldForLoadingFrame();
+                if (!IsInsideTree()) { waitPhase.Close(); return; }
             }
-            prepass.AddRange(PrecachePlayerModelSet());
-            QueueLoadPredecode(prepass, "weapon + player models");
+            waitPhase.Close();
         }
 
-        // Smart-precache: only warm the v_ model + hand rig for weapons we EXPECT to see this match (the
-        // map's weapon_<netname> spawns, plus whatever the active gametype/mutators force). Anything else
-        // is left to AssetLoader's lazy cache — first encounter takes a one-frame hitch and then it's
-        // cached. The cost saving is real: a dm map averages ~9 distinct weapons; warming 24 is ~2.5× more
-        // mesh/material/texture work than this match will ever use. Mutators that REPLACE the loadout
-        // (instagib/overkill) shrink this further. Always register muzzle offsets, though — that uses a
-        // header-only parser (LoadMuzzleModel), is cheap, and the in-process listen server needs them for
-        // any weapon a player might fire (including the lazy ones).
+        // Reset yield clock before the fast warm loop so warm cache-hit loads don't inject an extra
+        // full-3D-world render frame right before the unified GpuWarmPass.
+        _lastLoadYieldTicks = System.Diagnostics.Stopwatch.GetTimestamp();
         System.Collections.Generic.HashSet<string> expected = ComputeExpectedWeapons();
-
-        // A3: warm EVERY weapon's v_ model by default (cl_precache_all_weapons 1), not just this match's
-        // expected loadout — the extra load cost is hidden by the loading screen and it removes the 30–300 ms
-        // stall the first time the player switches to / picks up / sees an unanticipated weapon. The smart
-        // expected-only path is still available (set cl_precache_all_weapons 0) for memory-constrained machines.
         bool warmAll = (_sharedCvars?.GetFloat("cl_precache_all_weapons") ?? 1f) != 0f;
 
-        // Spread the per-weapon load across frames so the loading bar visibly ticks instead of freezing on
-        // this one stage. Yield every few weapons (not every one — the yield costs a frame each).
-        const int YieldEveryNWeapons = 4;
-
         int warmed = 0, skipped = 0, muzzles = 0;
-        int i = 0;
-        // (hitch-fix 2026-06-15) Collect the built v_ models to RENDER them once at the end (see below) instead of
-        // freeing them unrendered — building+freeing warmed only the caches, leaving each weapon's material
-        // pipeline UNcompiled, so the first time a weapon was drawn (1st-person view model on switch, or another
-        // player's 3rd-person carried weapon) it paid a mid-match PIPELINE-COMPILE hitch. Same warm-by-render fix
-        // as the player-model roster (PrecacheCombatSoundsAndModelsAsync) and the idle warmer (§12.6-2).
         var weaponWarmRoots = new System.Collections.Generic.List<Node3D>();
         foreach (VortexArena.Common.Gameplay.Weapon w in VortexArena.Common.Gameplay.Weapons.All)
         {
@@ -3974,56 +4223,32 @@ public sealed partial class NetGame : Node3D
             if (string.IsNullOrEmpty(vModel))
                 continue;
 
-            // Per-weapon shot-origin (QC CL_WeaponEntity_SetModel: movedir, all.qc:367-424). Computed via the
-            // header-only MuzzleTag parser — cheap enough to do for EVERY weapon so server-side projectile
-            // spawns stay correct even for weapons we didn't warm. Base prefers the v_ model's own shot tag
-            // (transformed through the h_ rig's weapon-attach bone), falling back to the h_ rig's shot tag.
             string hModel = vModel.Replace("/v_", "/h_").Replace(".md3", ".iqm");
             System.Numerics.Vector3? shot = _assets.LoadMuzzleOffset(vModel, hModel != vModel ? hModel : null);
             if (shot is { } so)
             {
                 VortexArena.Common.Gameplay.WeaponFiring.RegisterMuzzleOffset(w.RegistryId, so);
                 muzzles++;
-                // `set developer 1` to confirm the per-weapon shot origin (QC movedir) actually applied: forward
-                // (x), +left (y), up (z) from the eye. A weapon that fires from screen-CENTER would show ~(0,0,0)
-                // or be ABSENT here (fell back to the generic offset). Devastator should read ~(40.9,-9,-17).
                 VortexArena.Common.Diagnostics.Log.Trace(
                     $"[muzzle] {w.NetName}: movedir=({so.X:0.0},{so.Y:0.0},{so.Z:0.0}) fwd/left/up from eye");
             }
 
-            // The heavy bit: full mesh + material/texture build of the v_ model, plus the hand rig. Warmed for
-            // every weapon by default (warmAll); the smart path restricts it to this match's expected loadout.
-            // An unanticipated pickup under the smart path just lazy-loads (one-frame hitch, then cached).
-            // Dedicated-slim: the server only needs the muzzle offsets registered above (projectile spawn
-            // origins) — the mesh/texture build is client-only, so every weapon stays "skipped (lazy)".
             if (!_dedicatedSlim && (warmAll || expected.Contains(w.NetName)))
             {
-                // Build once to fill the parse + material/texture caches; keep the node to render it for pipeline
-                // warm below (instead of freeing it unrendered). A miss just caches the failure.
-                if (_assets.LoadModel(vModel) is { } vRoot)
-                    weaponWarmRoots.Add(vRoot);
-                // (hitch-fix 2026-08-03) ALSO warm the node a first-person equip actually RENDERS. Since the r9
-                // viewmodel rework the equipped node is the h_ HAND RIG — its own gun+hand mesh for the DPM
-                // full-model weapons, the animated skeleton carrying the v_ model for the IQM invisible-hand
-                // ones — but this precache only ever warm-rendered the bare v_ model, and the rig probe below
-                // (WeaponAttachTransform) frees its throwaway build UNRENDERED. So each rig's skinned-mesh
-                // pipelines still compiled on its first mid-match equip: release captures show exactly that
-                // signature (SYNC pipeline compiles + unscoped 15-40 ms frames clustered on the spectatee's
-                // weapon rotations, t≈88-95 s). Building the REAL equip here compiles those pipelines under
-                // the loading screen AND seeds the shared skeletal-geometry cache, so live equips then reuse
-                // this build's ArrayMesh instead of re-running the per-vertex conversion.
+                // Build the real first-person equip node (seeds _viewEquipCache + compiles rig/weapon PSOs).
+                // Invisible-hand IQM rigs already attach vModel inside eqRoot (so vModel's PSO is warmed by
+                // eqRoot); full-model DPM rigs render hModel instead, so build vModel too for 3rd-person carried
+                // weapon PSO warm. No redundant WeaponAttachTransform call (Build already handled the rig).
                 ViewModelEquip eqBuilt = ViewModelEquip.Build(_assets, vModel);
+                bool eqHasVModel = false;
                 if (eqBuilt.Model is { } eqRoot)
                 {
                     weaponWarmRoots.Add(eqRoot);
-                    // (zero-hitch 2026-08-03) The warmed equip node is KEPT, not thrown away: it seeds the
-                    // per-weapon equip cache, so the first real switch to this weapon reparents this exact
-                    // node instead of re-running the ~10 ms synchronous build (the ng.viewfx hitch class).
                     _viewEquipCache[vModel] = (eqRoot, eqBuilt.Attach);
+                    eqHasVModel = !eqBuilt.IsHandRig || _assets.WeaponRigIsInvisibleHand(hModel) == true;
                 }
-                // The hand rig is loaded by WeaponAttachTransform on each switch; warm it too (it builds +
-                // frees its own throwaway node internally and caches the attach transform's model).
-                ViewModelEquip.WeaponAttachTransform(_assets, vModel);
+                if (!eqHasVModel && _assets.LoadModel(vModel) is { } vRoot)
+                    weaponWarmRoots.Add(vRoot);
                 warmed++;
             }
             else
@@ -4031,70 +4256,47 @@ public sealed partial class NetGame : Node3D
                 skipped++;
             }
 
-            if (++i % YieldEveryNWeapons == 0)
-            {
-                await YieldForLoadingFrame();
-                if (!IsInsideTree()) return;
-            }
+            await YieldIfDueAsync(600);
+            if (!IsInsideTree()) return;
         }
-        // The muzzle-flash MODELS (QC m_muzzlemodel: devastator/minelayer flash.md3, machinegun/shotgun
-        // uziflash.md3) spawn on the FIRST SHOT of those weapons and were never precached anywhere, so that
-        // first shot compiled their (additive-blend) pipelines mid-fight. Two tiny MD3s — warm-render them
-        // with the weapons.
+
         if (!_dedicatedSlim)
             foreach (string muzzle in new[] { "models/flash.md3", "models/uziflash.md3" })
                 if (_assets.LoadModel(muzzle) is { } mRoot)
                     weaponWarmRoots.Add(mRoot);
 
-        // Render the warmed v_ models offscreen for a few frames so their material pipelines COMPILE now (under
-        // the loading screen) — Godot compiles a pipeline on first DRAW, so an un-drawn warm model left it
-        // uncompiled. Then free them; the texture/material caches persist. Mirrors the player-roster warm.
         if (weaponWarmRoots.Count > 0)
-        {
-            // Cache-owned equip nodes survive the warm pass (WarmNodes detaches every instance before the
-            // callback); everything else (bare v_ warm roots, muzzle flashes) is still freed here.
-            var kept = new System.Collections.Generic.HashSet<Node3D>();
-            foreach ((Node3D Node, Transform3D Attach) v in _viewEquipCache.Values)
-                kept.Add(v.Node);
-            // O5: the PSO half, measured separately from the asset half above. This is the span that decides
-            // whether the precache stages are still asset work (which the menu warm can hoist) or pipeline
-            // compilation (which it structurally cannot). WarmNodes renders for a few frames, so this is a
-            // cross-frame span — Open/Close, not a using.
-            LoadTimeline.Handle pso = LoadTimeline.Open("precache.weapons.pso-warm");
-            _loadWarmTasks.Add(VortexArena.Game.Client.GpuWarmPass.WarmNodes(this, weaponWarmRoots, () =>
-            {
-                foreach (Node3D r in weaponWarmRoots)
-                    if (!kept.Contains(r) && GodotObject.IsInstanceValid(r))
-                        r.QueueFree();
-                pso.Close();
-            }).Completion);
-        }
+            _deferredGpuWarmNodes.AddRange(weaponWarmRoots);
         GD.Print($"[NetGame] precached {warmed} weapon models, skipped {skipped} (lazy), {muzzles} muzzle tags.");
     }
 
-    /// <summary>
-    /// Warm the combat-sound decode cache + the common player models at map load (A3) so the first weapon fire /
-    /// impact / explosion doesn't stall the frame decoding its OGG (the report's 5–50 ms first-play cost), and
-    /// the first sight of a player doesn't stall building its skeletal IQM + textures (20–150 ms). Precaches
-    /// every registered sound under <c>sound/weapons/</c> (the per-weapon fire/impact/reload lists) and the local
-    /// + stock-default player models. Everything else (announcer voices, item-pickup cues, other players' model
-    /// picks) stays lazy — the idle-warmup queue (S3) mops up the long tail. Yields so the loading bar ticks.
-    /// </summary>
     private async System.Threading.Tasks.Task PrecacheCombatSoundsAndModelsAsync()
     {
         if (_assets is null)
             return;
 
-        int sounds = 0, i = 0;
+        // Wait for LoadPrewarmer's parallel OGG sound decodes + skeletal player-model parses/textures,
+        // yielding cleanly so the loading screen stays responsive while workers finish.
+        if (_loadPrewarmer is not null)
+        {
+            LoadTimeline.Handle waitPhase = LoadTimeline.Open("sounds+models.wait");
+            if (!_loadPrewarmer.IsSoundsAndPlayersReady)
+                _loadPrewarmer.BoostForWait();
+            while (!_loadPrewarmer.WaitSoundsAndPlayers(300))
+            {
+                await YieldForLoadingFrame();
+                if (!IsInsideTree()) { waitPhase.Close(); return; }
+            }
+            waitPhase.Close();
+        }
+
+        _lastLoadYieldTicks = System.Diagnostics.Stopwatch.GetTimestamp();
+        int sounds = 0;
         VortexArena.Game.Audio.DpSampleBank? dpBank = VortexArena.Game.Audio.DpNative.Active
             ? VortexArena.Game.Audio.DpNative.Bank((Func<string, AudioStream?>)_assets.LoadSound)
             : null;
         foreach (VortexArena.Common.Gameplay.GameSound s in VortexArena.Common.Gameplay.Sounds.All)
         {
-            // Combat sounds live under sound/weapons/ (rocket_fire, rocket_impact, …) — plus common combat
-            // feedback/misc/footstep cues that fire immediately in a firefight. When snd_darkplaces 1 is active,
-            // warm DpSampleBank directly (async OGG decode onto EngineDecodes) instead of the unused Godot
-            // AudioStream cache, eliminating mid-match VFS reads and 1.5 MB/s main-thread cn.sounds allocations.
             if (string.IsNullOrEmpty(s.Sample))
                 continue;
             bool isCombat = s.Sample.StartsWith("weapons/", System.StringComparison.OrdinalIgnoreCase)
@@ -4108,28 +4310,8 @@ public sealed partial class NetGame : Node3D
             else if (s.Sample.StartsWith("weapons/", System.StringComparison.OrdinalIgnoreCase))
                 _assets.LoadSound(s.Sample);
             sounds++;
-            if (++i % 16 == 0)
-            {
-                await YieldForLoadingFrame();
-                if (!IsInsideTree()) return;
-            }
         }
 
-        // Player models: warm the local player's chosen model (_cl_playermodel) + the stock default (erebus) so
-        // the first player render doesn't stall building the skeletal IQM's textures/materials (cached in
-        // _assets). The throwaway build node is freed — only the material/texture caches are the goal. Other
-        // players' picks stay lazy; precaching each connected client's model at join is a follow-up.
-        // (perf §9.4) Hosting → warm the PLAYER-MODEL roster NOW, under the loading screen, instead of letting it
-        // stream in during play. The set isn't bot-specific: a bot added at RUNTIME (bot_number raised mid-match —
-        // the 2026-06-14 release profile started bots=0 and added them later, so every model cold-loaded and the
-        // `iqm.anims`/`iqm.mesh` + texture-decode storm hit while playing) OR a human joining picks from this same
-        // stock roster, so warm it regardless of the start bot count. Each cold IQM otherwise decodes + GPU-uploads
-        // its textures one-per-frame on first render; warming fills the parse/texture/material caches so the in-play
-        // skeletal build (StreamSkeletalInto) is a cache hit. erebus/local are already in `models` (HashSet dedups).
-        // NOTE: a human bringing a NON-roster custom model still cold-loads on first sight — a warm-on-first-seen
-        // hook would close that, but the stock roster covers bots and the overwhelming majority of player picks.
-        // The set itself now comes from PrecachePlayerModelSet, so the load pre-pass can queue the same list at
-        // the start of the weapon phase and have these textures decoded by the time this loop reaches them.
         System.Collections.Generic.HashSet<string> models = PrecachePlayerModelSet();
 
         int modelsWarmed = 0;
@@ -4139,38 +4321,15 @@ public sealed partial class NetGame : Node3D
             AssetLoader.SkeletalModelParts? parts = _assets.LoadSkeletalModel(m, 0);
             if (parts is not null)
             {
-                // (hitch-fix §3, 2026-06-15) Keep the built node to RENDER it below instead of freeing it
-                // unrendered. Building-then-freeing warmed only the texture/material CACHES — Godot compiles a
-                // material's pipeline on first DRAW, so an un-drawn warm model left its player-shader pipeline
-                // UNcompiled, and the first bot wearing it paid a mid-match PIPELINE-COMPILE hitch at join
-                // (measured t=23-27s, rest-dominated, "1 ubershader"). This is the exact bug §12.6-2 fixed for the
-                // idle warmer (which renders via WarmNodes); the load-time roster warm had been missed.
                 warmRoots.Add(parts.Root);
                 modelsWarmed++;
             }
-            // Yield per model so the loading bar animates and one cold IQM's decode+upload doesn't monopolize the
-            // frame — the load-screen analogue of the streamer's per-frame budget on the live path.
-            await YieldForLoadingFrame();
+            await YieldIfDueAsync(600);
             if (!IsInsideTree()) return;
         }
-        // Render the roster offscreen for a few frames so every player-shader pipeline variant compiles NOW (under
-        // the loading screen), then free them — the textures/materials stay cached. Mirrors StartIdleWarmup's
-        // WarmNodes use. Textures are shared-cached, so holding the roster's scene nodes briefly is a small,
-        // bounded peak. No-op/immediate-free headless.
         if (warmRoots.Count > 0)
-        {
-            LoadTimeline.Handle pso = LoadTimeline.Open("precache.models.pso-warm");   // O5: see the weapon twin
-            _loadWarmTasks.Add(VortexArena.Game.Client.GpuWarmPass.WarmNodes(this, warmRoots, () =>
-            {
-                foreach (Node3D r in warmRoots)
-                    if (GodotObject.IsInstanceValid(r))
-                        r.QueueFree();
-                pso.Close();
-            }).Completion);
-        }
+            _deferredGpuWarmNodes.AddRange(warmRoots);
         GD.Print($"[NetGame] precached {sounds} combat sounds, {modelsWarmed} player models (rendered for pipeline warm).");
-        // Cold-cache forensics (perf 2026-08-02): name exactly what the roster warm parsed on which loader, so a
-        // later mid-match parse MISS (the ~600-860 ms t≈23 stall class) can be read against this line directly.
         GD.Print($"[NetGame] roster warm set: [{string.Join(", ", models)}] → {_assets.DescribeSkeletalParseCache()}");
     }
 
@@ -4517,8 +4676,12 @@ public sealed partial class NetGame : Node3D
     public override void _ExitTree()
     {
         ConsoleState.Opened -= ReleaseRadarBind;
+        _loadPrewarmer?.Dispose();
+        _loadPrewarmer = null;
+        FreeDeferredGpuWarmNodes();
         Vmap.EditorLightBake.Cancel();   // never tear the scene down with rays still in flight
         Shutdown();
+        VortexArena.Game.Loaders.AssetSystem.FlushPendingDdsSaves();
     }
 
     public override void _Notification(int what)
@@ -15837,7 +16000,8 @@ public sealed partial class NetGame : Node3D
         // (DP mod_q3bsp_lightgrid_texture, its default). Must run BEFORE the model renderers mark instances
         // grid-lit, since ModelLighting.HasGrid is what that decision reads. A map with no lump 15 leaves the
         // binding off and models fall back to the per-entity CPU sample exactly as before.
-        Client.ModelLighting.ApplyMap(_bsp?.LightGrid);
+        _loadPrewarmer?.WaitLightGrid();
+        Client.ModelLighting.ApplyMap(_bsp?.LightGrid, _loadPrewarmer?.PreloadedLightGrid);
         // (F4) load this map authored world lights (.rtlights, else the map light entities).
         if (_render is not null && GodotObject.IsInstanceValid(_render) && _render.WorldLights is not null)
         {
@@ -15874,8 +16038,12 @@ public sealed partial class NetGame : Node3D
         AddChild(new DirectionalLight3D { Name = "Sun", RotationDegrees = new GVec3(-50f, -30f, 0f), ShadowEnabled = sunShadow });
 
         // The map's real Xonotic skybox (DP R_LoadSkyBox semantics), falling back to the procedural sky when
-        // the map declares none. Same path GameDemo.AddLighting uses; works for both BSP and .vmap maps.
-        Sky sky = VortexArena.Game.Loaders.SkyboxLoader.TryBuild(_bsp, _assets?.Assets)
+        // the map declares none. Uses the off-thread decoded/muxed 6 faces when LoadPrewarmer prepared them.
+        _loadPrewarmer?.WaitSkybox();
+        Sky sky = (_loadPrewarmer?.PreloadedSkybox is { } preparedSky
+                      ? VortexArena.Game.Loaders.SkyboxLoader.BuildFromPrepared(preparedSky)
+                      : null)
+                  ?? VortexArena.Game.Loaders.SkyboxLoader.TryBuild(_bsp, _assets?.Assets)
                   ?? VortexArena.Game.Loaders.SkyboxLoader.TryBuild(_vmapDoc, _assets?.Assets)
                   ?? new Sky
                   {
@@ -16152,20 +16320,21 @@ public sealed partial class NetGame : Node3D
         // (1) Prediction/gameplay collision: replace the flat floor the carrier has been tracing against with the
         // real map collision. The ambient EngineServices keeps its entity table (the carrier lives there) + clock +
         // cvars + models; only the static brush world the trace consults changes. Safe between frames (single-thread).
-        BspCollisionBuilder.Result built = BspCollisionBuilder.Build(bsp, _droppedSubmodels);
+        BspCollisionBuilder.Result built = BspCollisionCache.BuildOrLoad(bsp, UserPaths.Resolve("mapcache"), _droppedSubmodels);
+        _sharedBspPvs = new VortexArena.Formats.Bsp.BspPvs(bsp);
         if (Api.Services is VortexArena.Engine.Simulation.EngineServices es)
         {
             es.SetCollisionWorld(built.World);
-            es.Pvs = new VortexArena.Formats.Bsp.BspPvs(bsp);
+            es.Pvs = _sharedBspPvs;
             BspCollisionBuilder.RegisterSubmodels(built.Submodels, es.ModelsImpl);
             if (_shownamesLayer is not null)
                 _shownamesLayer.RemoteCollision = new(built.World, es.ModelsImpl);
         }
 
         // (2) Render the worldmodel + PVS entity-cull + particle/decal collision (the same path the listen server
-        // runs in SetupRender), now that _bsp is set. Hand it the prediction world we just built so it doesn't
-        // build the full brush world a SECOND time on this connect frame (both uses are main-thread — safe to share).
-        AttachWorldRender(built.World);
+        // runs in SetupRender), now that _bsp is set. Hand it a thread-safe share of the prediction world so it
+        // doesn't build the full brush world a SECOND time on this connect frame.
+        AttachWorldRender(built.World.ShareForThread());
 
         // (3) The map's real skybox / fog / colour tint, replacing the procedural sky AddLight put up pre-map.
         string bspName = System.IO.Path.GetFileNameWithoutExtension(bspPath!);

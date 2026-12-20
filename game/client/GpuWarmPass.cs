@@ -20,9 +20,9 @@ namespace VortexArena.Game.Client;
 /// </summary>
 public partial class GpuWarmPass : Node
 {
-    // Frames to keep the warm viewport alive: one for the one-shot particles to emit + first-draw (compile), the
-    // rest to flush. Counted down in _Process (robust whether the load was synchronous or frame-yielding).
-    private int _framesLeft = 4;
+    // Frames to keep the warm viewport alive: frame 1 renders all meshes/models/materials and triggers one-shot
+    // particle emission; frame 2 renders emitted particles and flushes the compiled PSOs.
+    private int _framesLeft = 2;
     private List<Node3D> _instances = new();
     private readonly System.Threading.Tasks.TaskCompletionSource<bool> _doneTcs =
         new(System.Threading.Tasks.TaskCreationOptions.RunContinuationsAsynchronously);
@@ -68,6 +68,19 @@ public partial class GpuWarmPass : Node
         }
         parent.AddChild(pass);
         return pass;
+    }
+
+    /// <summary>Append per-item MultiMesh PSO warmups, Tier-1 packed-dlight/WorldMegaBatch/skinned/MultiMesh
+    /// warmups, and the fake-shadow MultiMesh warmup into a caller-managed unified <see cref="WarmNodes"/> list.</summary>
+    internal static void AppendExtraMultiMeshAndTier1Warmups(IReadOnlyList<Node3D> itemInstances, List<Node3D> dst)
+    {
+        if (DisplayServer.GetName() == "headless")
+            return;
+        if (itemInstances is not null && itemInstances.Count > 0)
+            AddExtraMultiMeshWarmups(itemInstances, dst);
+        if (DisplayFramebuffer.Active)
+            dst.AddRange(BuildDlightTier1WarmupInstances());
+        dst.Add(FakeShadowRenderer.BuildWarmupInstance());
     }
 
     private static void AddExtraMultiMeshWarmups(IReadOnlyList<Node3D> extra, List<Node3D> dst)
@@ -367,6 +380,31 @@ public partial class GpuWarmPass : Node
 
     private Action? _onDone;
     private bool _returnInstances;
+    private bool _doneFired;
+
+    private void CompleteOnce(bool detachInstances)
+    {
+        if (_doneFired)
+            return;
+        _doneFired = true;
+        if (_returnInstances)
+        {
+            if (detachInstances)
+            {
+                foreach (Node3D n in _instances)
+                    if (GodotObject.IsInstanceValid(n) && n.GetParent() is { } p)
+                        p.RemoveChild(n);
+            }
+            _onDone?.Invoke();
+        }
+        _doneTcs.TrySetResult(true);
+    }
+
+    public override void _ExitTree()
+    {
+        // Guard against early teardown while a caller (e.g. RunUnifiedGpuWarmAsync) awaits _onDone.
+        CompleteOnce(detachInstances: false);
+    }
 
     public override void _Ready()
     {
@@ -374,6 +412,7 @@ public partial class GpuWarmPass : Node
         // its completion callback (it owns the nodes' lifetime).
         if (_instances.Count == 0)
         {
+            _doneFired = true;
             _onDone?.Invoke();
             _doneTcs.TrySetResult(true);
             QueueFree();
@@ -434,20 +473,7 @@ public partial class GpuWarmPass : Node
         if (--_framesLeft > 0)
             return;
         VortexArena.Common.Diagnostics.Prof.Event($"warm: GPU warm pass done ({_instances.Count} instances)");
-        if (_returnInstances)
-        {
-            // WarmNodes mode: hand the (now pipeline-warm) nodes back to the caller instead of freeing them.
-            foreach (Node3D n in _instances)
-                if (GodotObject.IsInstanceValid(n) && n.GetParent() is { } p)
-                    p.RemoveChild(n);
-            _onDone?.Invoke();
-        }
-        _doneTcs.TrySetResult(true);
+        CompleteOnce(detachInstances: true);
         QueueFree(); // frees the SubViewport + camera (and, in the classic mode, every warm instance)
-    }
-
-    public override void _ExitTree()
-    {
-        _doneTcs.TrySetResult(true);
     }
 }

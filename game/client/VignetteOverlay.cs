@@ -119,6 +119,9 @@ public partial class VignetteOverlay : CanvasLayer
         Color C3, float A3, float T3,
         Color C4, float A4, float T4);
 
+    // RingCanvas renders with a pre-baked 128x128 ImageTexture (no custom shader to compile).
+    internal static void PrimeShader() { }
+
     public override void _Ready()
     {
         // Above the 3D view + the ViewEffects damage/liquid tint (layer -1), below the HUD (layers 4/5) so the

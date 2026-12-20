@@ -567,22 +567,93 @@ public partial class ProjectileRenderer : Node3D
     // _trailResCache / _glowTexture pattern; removes the CapsuleMesh/SphereMesh + StandardMaterial3D allocs per
     // spawn (and the first-of-a-color pipeline compile churn) in a firefight.
     private static readonly Dictionary<(BodyFamily, int), (Mesh Mesh, StandardMaterial3D Mat)> _bodyResCache = new();
+    private static readonly object _bodyResGate = new();
+    private static (ParticleProcessMaterial Proc, Mesh Mesh)? _sharedGenericTrailRes;
+
+    /// <summary>Off-thread safe: pre-build the shared procedural projectile body meshes/materials, glow sprite
+    /// texture, and Generic fallback trail resources so <see cref="BuildWarmupInstances"/> hits cache on main.</summary>
+    internal static void PrimeSharedResources()
+    {
+        _glowTexture ??= MakeGlowTexture();
+        var grenade = BodyMeshRes(BodyFamily.GrenadeMesh, ProjectileCatalog.DescOf(PType.Hookbomb).GlowColor);
+        _ = grenade.Mesh.GetRid();
+        _ = grenade.Mat.GetRid();
+        var rocket = BodyMeshRes(BodyFamily.RocketMesh, ProjectileCatalog.DescOf(PType.Hagar).GlowColor);
+        _ = rocket.Mesh.GetRid();
+        _ = rocket.Mat.GetRid();
+        if (_sharedGenericTrailRes is null)
+        {
+            ProjectileCatalog.Desc generic = ProjectileCatalog.DescOf(PType.Generic);
+            if (generic.Trail is { } c)
+            {
+                var tr = CreateTrailResources(c, sprite: null);
+                _ = tr.Proc.GetRid();
+                _ = tr.Mesh.GetRid();
+                if (tr.Mesh is PrimitiveMesh pm && pm.Material is { } mm)
+                    _ = mm.GetRid();
+                _sharedGenericTrailRes = tr;
+            }
+        }
+    }
+
+    private static (ParticleProcessMaterial Proc, Mesh Mesh) CreateTrailResources(
+        ProjectileCatalog.TrailParams c, Texture2D? sprite)
+    {
+        var mat = new ParticleProcessMaterial
+        {
+            Direction = Vector3.Up,
+            Spread = 25f,
+            InitialVelocityMin = 2f,
+            InitialVelocityMax = 10f,
+            Gravity = new Vector3(0f, c.Gravity, 0f),
+            ScaleMin = c.Scale * 0.5f,
+            ScaleMax = c.Scale,
+            Color = Colors.White,
+            EmissionShape = ParticleProcessMaterial.EmissionShapeEnum.Point,
+        };
+        var ramp = new Gradient();
+        ramp.SetColor(0, c.Color);
+        ramp.SetColor(1, new Color(c.Color.R, c.Color.G, c.Color.B, 0f));
+        mat.ColorRamp = new GradientTexture1D { Gradient = ramp };
+
+        var quad = new QuadMesh { Size = new Vector2(1f, 1f) };
+        var meshMat = new StandardMaterial3D
+        {
+            ShadingMode = BaseMaterial3D.ShadingModeEnum.Unshaded,
+            Transparency = BaseMaterial3D.TransparencyEnum.Alpha,
+            BlendMode = c.Additive ? BaseMaterial3D.BlendModeEnum.Add : BaseMaterial3D.BlendModeEnum.Mix,
+            BillboardMode = BaseMaterial3D.BillboardModeEnum.Particles,
+            BillboardKeepScale = true,
+            VertexColorUseAsAlbedo = true,
+            AlbedoColor = Colors.White,
+        };
+        if (sprite is not null)
+        {
+            meshMat.AlbedoTexture = DisplayFramebuffer.ForEngine(sprite);
+            meshMat.TextureFilter = BaseMaterial3D.TextureFilterEnum.Linear;
+        }
+        quad.Material = meshMat;
+        return (mat, quad);
+    }
 
     /// <summary>Shared solid-body Mesh + material for a (family, color) — built once, reused across instances.</summary>
     private static (Mesh Mesh, StandardMaterial3D Mat) BodyMeshRes(BodyFamily family, Color color)
     {
         var key = (family, ColorKey5(color));
-        if (_bodyResCache.TryGetValue(key, out (Mesh Mesh, StandardMaterial3D Mat) res))
+        lock (_bodyResGate)
+        {
+            if (_bodyResCache.TryGetValue(key, out (Mesh Mesh, StandardMaterial3D Mat) res))
+                return res;
+            // Rocket = elongated capsule along forward (Godot -Z); grenade = sphere.
+            bool rocket = family == BodyFamily.RocketMesh;
+            Mesh mesh = rocket
+                ? new CapsuleMesh { Radius = 2.0f, Height = 12f }
+                : new SphereMesh { Radius = 3f, Height = 6f };
+            var mat = new StandardMaterial3D { AlbedoColor = color, Metallic = 0.4f, Roughness = 0.6f };
+            res = (mesh, mat);
+            _bodyResCache[key] = res;
             return res;
-        // Rocket = elongated capsule along forward (Godot -Z); grenade = sphere.
-        bool rocket = family == BodyFamily.RocketMesh;
-        Mesh mesh = rocket
-            ? new CapsuleMesh { Radius = 2.0f, Height = 12f }
-            : new SphereMesh { Radius = 3f, Height = 6f };
-        var mat = new StandardMaterial3D { AlbedoColor = color, Metallic = 0.4f, Roughness = 0.6f };
-        res = (mesh, mat);
-        _bodyResCache[key] = res;
-        return res;
+        }
     }
 
     /// <summary>Quantise a color to a 5-bit-per-channel cache key (matches <c>Decals.SolidTexture</c>) so a
@@ -724,56 +795,21 @@ public partial class ProjectileRenderer : Node3D
 
         if (!_trailResCache.TryGetValue(desc.Type, out (ParticleProcessMaterial Proc, Mesh Mesh) res))
         {
-            var mat = new ParticleProcessMaterial
+            if (desc.Type == PType.Generic && string.IsNullOrEmpty(desc.TrailEffect) && _sharedGenericTrailRes is { } prebuilt)
             {
-                // A non-zero direction is required for the spread cone to produce any spawn velocity — Direction
-                // Zero leaves the puffs pinned at the emit point. Drift them gently upward like real exhaust smoke.
-                Direction = Vector3.Up,
-                Spread = 25f,
-                InitialVelocityMin = 2f,
-                InitialVelocityMax = 10f,
-                Gravity = new Vector3(0f, c.Gravity, 0f),
-                ScaleMin = c.Scale * 0.5f,
-                ScaleMax = c.Scale,
-                // T2: the tint lives ONLY in the color ramp here; the base Color stays White so it isn't
-                // multiplied a second time (and the mesh AlbedoColor below is White too).
-                Color = Colors.White,
-                EmissionShape = ParticleProcessMaterial.EmissionShapeEnum.Point,
-            };
-            var ramp = new Gradient();
-            ramp.SetColor(0, c.Color);
-            ramp.SetColor(1, new Color(c.Color.R, c.Color.G, c.Color.B, 0f));
-            mat.ColorRamp = new GradientTexture1D { Gradient = ramp };
-
-            // Apply the real particlefont atlas sprite when the effectinfo catalog is mounted.
-            // The sprite defines the particle SHAPE (smoke wisps for TR_ROCKET, sparkle dots for TR_NEXUIZPLASMA,
-            // fire blobs for fireball trails, etc.) while c.Color continues to tint it — matching the
-            // StandardMaterial3D formula: albedo_texture × albedo_color × vertex_color_from_ramp.
-            Texture2D? sprite = !string.IsNullOrEmpty(desc.TrailEffect)
-                ? Effects?.QueryTrailSprite(desc.TrailEffect)
-                : null;
-
-            var quad = new QuadMesh { Size = new Vector2(1f, 1f) };
-            var meshMat = new StandardMaterial3D
-            {
-                ShadingMode = BaseMaterial3D.ShadingModeEnum.Unshaded,
-                Transparency = BaseMaterial3D.TransparencyEnum.Alpha,
-                BlendMode = c.Additive ? BaseMaterial3D.BlendModeEnum.Add : BaseMaterial3D.BlendModeEnum.Mix,
-                BillboardMode = BaseMaterial3D.BillboardModeEnum.Particles,
-                // Particle billboarding discards per-particle scale unless this is set (godot#74897) — without it
-                // the trail puffs collapsed to a 1×1 dot and the rocket/grenade flew with no visible smoke.
-                BillboardKeepScale = true,
-                VertexColorUseAsAlbedo = true,
-                AlbedoColor = Colors.White, // T2: tint via the ramp/vertex color only (de-compounded)
-            };
-            if (sprite is not null)
-            {
-                meshMat.AlbedoTexture = DisplayFramebuffer.ForEngine(sprite);   // stored values on a display-value buffer
-                meshMat.TextureFilter = BaseMaterial3D.TextureFilterEnum.Linear;
+                res = prebuilt;
             }
-            quad.Material = meshMat;
-
-            res = (mat, quad);
+            else
+            {
+                // Apply the real particlefont atlas sprite when the effectinfo catalog is mounted.
+                // The sprite defines the particle SHAPE (smoke wisps for TR_ROCKET, sparkle dots for TR_NEXUIZPLASMA,
+                // fire blobs for fireball trails, etc.) while c.Color continues to tint it — matching the
+                // StandardMaterial3D formula: albedo_texture × albedo_color × vertex_color_from_ramp.
+                Texture2D? sprite = !string.IsNullOrEmpty(desc.TrailEffect)
+                    ? Effects?.QueryTrailSprite(desc.TrailEffect)
+                    : null;
+                res = CreateTrailResources(c, sprite);
+            }
             _trailResCache[desc.Type] = res;
         }
 
@@ -813,17 +849,37 @@ public partial class ProjectileRenderer : Node3D
         Vector3 nominal = new(0f, 0f, -1200f);
         var list = new List<Node3D>();
         var warmedModels = new HashSet<string>(System.StringComparer.OrdinalIgnoreCase);
+        var warmedProcedural = new HashSet<BodyFamily>();
         foreach (PType t in System.Enum.GetValues<PType>())
         {
             ProjectileCatalog.Desc d = ProjectileCatalog.DescOf(t);
-            list.Add(BuildBody(d));
-            // The real model body, deduped by path (elaser.mdl serves two types). Null-safe: headless /
-            // asset-less runs have no ModelFactory and skip straight past.
-            if (!string.IsNullOrEmpty(d.ModelPath) && warmedModels.Add(d.ModelPath!)
-                && BuildModelBody(d) is { } model)
-                list.Add(model);
-            foreach (GpuParticles3D e in BuildTrails(d, nominal))
-                list.Add(e);
+            // Match OnSpawn: when a real model body exists, it replaces the procedural stand-in. Dedupe
+            // procedural bodies by BodyFamily (color is a material/modulate uniform, not a shader variant).
+            bool hasModel = false;
+            if (!string.IsNullOrEmpty(d.ModelPath))
+            {
+                if (warmedModels.Add(d.ModelPath!))
+                {
+                    if (BuildModelBody(d) is { } model)
+                    {
+                        list.Add(model);
+                        hasModel = true;
+                    }
+                }
+                else
+                {
+                    hasModel = true;
+                }
+            }
+            if (!hasModel && warmedProcedural.Add(d.Body))
+                list.Add(BuildBody(d));
+            // Match OnSpawn: when faithful segment trails handle this projectile's trail, no GpuParticles3D
+            // trail emitters are ever instantiated at runtime (the faithful MultiMesh backend warms its own).
+            if (string.IsNullOrEmpty(d.TrailEffect) || Effects?.UseFaithfulTrails != true)
+            {
+                foreach (GpuParticles3D e in BuildTrails(d, nominal))
+                    list.Add(e);
+            }
         }
         return list;
     }
@@ -916,17 +972,22 @@ public partial class ProjectileRenderer : Node3D
     private static ImageTexture MakeGlowTexture()
     {
         const int size = 32;
-        var img = Image.CreateEmpty(size, size, false, Image.Format.Rgba8);
+        var bytes = new byte[size * size * 4];
         float c = (size - 1) * 0.5f;
+        int o = 0;
         for (int y = 0; y < size; y++)
         for (int x = 0; x < size; x++)
         {
             float dx = (x - c) / c, dy = (y - c) / c;
-            float d = Mathf.Sqrt(dx * dx + dy * dy);
-            float a = Mathf.Clamp(1f - d, 0f, 1f);
+            float d = MathF.Sqrt(dx * dx + dy * dy);
+            float a = Math.Clamp(1f - d, 0f, 1f);
             a *= a; // sharpen the core
-            img.SetPixel(x, y, new Color(1f, 1f, 1f, a));
+            bytes[o++] = 255;
+            bytes[o++] = 255;
+            bytes[o++] = 255;
+            bytes[o++] = (byte)Math.Clamp((int)MathF.Round(a * 255f), 0, 255);
         }
+        var img = Image.CreateFromData(size, size, false, Image.Format.Rgba8, bytes);
         return ImageTexture.CreateFromImage(img);
     }
 

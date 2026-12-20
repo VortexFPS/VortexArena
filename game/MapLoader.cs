@@ -34,6 +34,9 @@ public static class MapLoader
     /// <summary>(F9 wiring) <c>r_subdivisions_tolerance</c>: max allowed curve sag in world units (DP default
     /// 4; the menu offers 2..16). Read at map build - a change needs a map reload, and both the render and
     /// collision tessellations read it through here so they can never disagree.</summary>
+    internal static float ReadSubdivisionTolerance() => SubdivisionTolerance();
+    internal static float ReadCellSize(BspData bsp) => ResolveCellSize(bsp);
+
     private static float SubdivisionTolerance()
     {
         string s = VortexArena.Game.Menu.MenuState.Cvars.GetString("r_subdivisions_tolerance");
@@ -59,7 +62,7 @@ public static class MapLoader
     /// per-page <see cref="ShaderMaterial"/>; faces that share a texture but land on different pages must
     /// therefore split). Non-lightmapped faces all share <see cref="LightmapIndex"/> = -1.
     /// </summary>
-    private readonly record struct SurfaceKey(int TextureIndex, int LightmapIndex);
+    internal readonly record struct SurfaceKey(int TextureIndex, int LightmapIndex);
 
     /// <summary>
     /// Sentinel <see cref="SurfaceKey.LightmapIndex"/> for a q3map2 <i>vertex-lit</i> surface — a face with a
@@ -122,14 +125,14 @@ public static class MapLoader
     /// <summary>A world cell. <paramref name="Level"/> 0 is the grid the map is split on; a cell of level n
     /// is 2^n grid cells on a side and holds the surfaces too small to be worth a draw call per grid cell
     /// (<see cref="CoalesceSmallSurfaces"/>).</summary>
-    private readonly record struct CellKey(int X, int Y, int Z, int Level = 0);
+    internal readonly record struct CellKey(int X, int Y, int Z, int Level = 0);
 
     /// <summary>
     /// The packed lightmap (+ deluxe) atlas (§12.5 R5b): one texture holding every USED page in a uniform
     /// grid with replicated-edge gutters (bilinear sampling at a page border reads the same texels the
     /// standalone page's CLAMP would — no bleed between unrelated pages), plus each page's UV2 transform.
     /// </summary>
-    private sealed class LightmapAtlas
+    internal sealed class LightmapAtlas
     {
         public Texture2D Lightmap = null!;
         public Texture2D? Deluxe;
@@ -144,7 +147,7 @@ public static class MapLoader
     }
 
     /// <summary>Per-surface accumulation buffers (Quake-space positions; converted at pack time).</summary>
-    private sealed class SurfaceBuilder
+    internal sealed class SurfaceBuilder
     {
         public readonly List<Vector3> Positions = new();
         public readonly List<Vector3> Normals = new();
@@ -179,20 +182,564 @@ public static class MapLoader
     /// gametype it doesn't belong to. Null/empty → render every face (prior behavior).
     /// </summary>
     /// <param name="separateSubmodels">Inline models already built as individual presentation nodes.</param>
+    /// <summary>Pre-decoded external lightmap + deluxemap CPU images and GPU atlas prepared off-thread.</summary>
+    public sealed class PreparedLightmapPages
+    {
+        internal readonly bool Deluxe;
+        internal readonly Dictionary<int, Image> Pages;
+        internal readonly Dictionary<int, Image> DeluxePages;
+        internal readonly Image? PackedAtlasImage;
+        internal readonly Image? PackedDeluxeImage;
+        internal readonly ImageTexture? PackedAtlasTexture;
+        internal readonly ImageTexture? PackedDeluxeTexture;
+        internal readonly Dictionary<int, (Vector2 Offset, Vector2 Scale)>? PackedPageUv;
+        internal PreparedLightmapPages(
+            bool deluxe,
+            Dictionary<int, Image> pages,
+            Dictionary<int, Image> deluxePages,
+            Image? packedAtlasImage = null,
+            Image? packedDeluxeImage = null,
+            Dictionary<int, (Vector2 Offset, Vector2 Scale)>? packedPageUv = null,
+            ImageTexture? packedAtlasTexture = null,
+            ImageTexture? packedDeluxeTexture = null)
+        {
+            Deluxe = deluxe;
+            Pages = pages;
+            DeluxePages = deluxePages;
+            PackedAtlasImage = packedAtlasImage;
+            PackedDeluxeImage = packedDeluxeImage;
+            PackedPageUv = packedPageUv;
+            PackedAtlasTexture = packedAtlasTexture;
+            PackedDeluxeTexture = packedDeluxeTexture;
+        }
+    }
+
+    /// <summary>
+    /// Pure-C# + lightmap-atlas world geometry prepared off-thread (faces, bezier patch tessellations,
+    /// conservative occluder vertex/index soup, lightmap atlas, PVS face-cluster sets, and spatial cell regroup)
+    /// so <see cref="BuildMap"/> can jump straight to material resolution and <see cref="ArrayMesh"/> submission.
+    /// </summary>
+    public sealed class PreparedWorldGeometry
+    {
+        internal readonly bool Deluxe;
+        internal readonly List<int> PortalFaces;
+        internal readonly Dictionary<int, List<int>> CameraFaces;
+        internal readonly List<int> DecorFaces;
+        internal readonly Vector3[]? OccluderVerts;
+        internal readonly int[]? OccluderIndices;
+        internal readonly LightmapAtlas? Atlas;
+        internal readonly VortexArena.Formats.Bsp.BspPvs Pvs;
+        internal readonly int[][]? FaceClusters;
+        internal readonly float CellSize;
+        internal readonly Dictionary<CellKey, HashSet<int>> CellClusters;
+        internal readonly Dictionary<CellKey, Dictionary<SurfaceKey, SurfaceBuilder>> Cells;
+        internal readonly bool Precoalesced;
+        internal readonly int CoalescedCount;
+        internal readonly int CoalescedMergeBelow;
+        internal readonly List<(CellKey Cell, int StartJob, int JobCount)>? PrepackedCellOrder;
+        internal readonly SurfaceKey[]? PrepackedKeys;
+        internal readonly PackedSurfaceData[]? PrepackedSurfaces;
+        internal readonly System.Collections.Concurrent.ConcurrentDictionary<SurfaceKey, Material> PrebuiltMaterials = new();
+
+        internal PreparedWorldGeometry(
+            bool deluxe,
+            List<int> portalFaces,
+            Dictionary<int, List<int>> cameraFaces,
+            List<int> decorFaces,
+            Vector3[]? occluderVerts,
+            int[]? occluderIndices,
+            LightmapAtlas? atlas,
+            VortexArena.Formats.Bsp.BspPvs pvs,
+            int[][]? faceClusters,
+            float cellSize,
+            Dictionary<CellKey, HashSet<int>> cellClusters,
+            Dictionary<CellKey, Dictionary<SurfaceKey, SurfaceBuilder>> cells,
+            bool precoalesced = false,
+            int coalescedCount = 0,
+            int coalescedMergeBelow = 0,
+            List<(CellKey Cell, int StartJob, int JobCount)>? prepackedCellOrder = null,
+            SurfaceKey[]? prepackedKeys = null,
+            PackedSurfaceData[]? prepackedSurfaces = null)
+        {
+            Deluxe = deluxe;
+            PortalFaces = portalFaces;
+            CameraFaces = cameraFaces;
+            DecorFaces = decorFaces;
+            OccluderVerts = occluderVerts;
+            OccluderIndices = occluderIndices;
+            Atlas = atlas;
+            Pvs = pvs;
+            FaceClusters = faceClusters;
+            CellSize = cellSize;
+            CellClusters = cellClusters;
+            Cells = cells;
+            Precoalesced = precoalesced;
+            CoalescedCount = coalescedCount;
+            CoalescedMergeBelow = coalescedMergeBelow;
+            PrepackedCellOrder = prepackedCellOrder;
+            PrepackedKeys = prepackedKeys;
+            PrepackedSurfaces = prepackedSurfaces;
+        }
+    }
+
+    /// <summary>
+    /// Pre-decode all external <c>lm_NNNN</c> lightmap (and deluxe) pages in parallel off-thread right after
+    /// BSP parse, pack + gutter-blit the combined atlas(es), and upload their GPU textures off-thread so
+    /// <see cref="BuildMap"/> can skip file I/O, JPEG/TGA decoding, atlas blitting, and GPU upload during
+    /// <c>map.lightmap-atlas</c>. Returns null for internal-lightmap maps or maps with no lightmapped faces.
+    /// </summary>
+    public static PreparedLightmapPages? PreloadExternalLightmaps(BspData bsp, AssetSystem assets, string mapName, int maxDop = -1)
+    {
+        if (bsp is null || assets is null || assets.LoadImageCache is not null || bsp.Lightmaps.Length > 0 || string.IsNullOrEmpty(mapName))
+            return null;
+
+        bool deluxe = EffectiveDeluxemapped(bsp, assets, mapName);
+        var usedPages = new HashSet<int>();
+        for (int fi = 0; fi < bsp.Faces.Length; fi++)
+        {
+            BspFace face = bsp.Faces[fi];
+            if (face.Type is not (BspFaceType.Flat or BspFaceType.Mesh or BspFaceType.Patch))
+                continue;
+            int raw = face.LightmapIndex;
+            if (raw < 0) continue;
+            int idx = deluxe ? (raw >> 1) : raw;
+            usedPages.Add(idx);
+        }
+        if (usedPages.Count == 0)
+            return null;
+
+        int[] pages = System.Linq.Enumerable.ToArray(usedPages);
+        Array.Sort(pages);
+        var lmArr = new Image?[pages.Length];
+        var dlArr = deluxe ? new Image?[pages.Length] : null;
+        string baseName = ExternalLightmapBaseName(mapName);
+
+        var parallelOpts = new System.Threading.Tasks.ParallelOptions
+        {
+            MaxDegreeOfParallelism = maxDop > 0 ? maxDop : System.Environment.ProcessorCount,
+        };
+        System.Threading.Tasks.Parallel.For(0, pages.Length * (deluxe ? 2 : 1), parallelOpts, workIdx =>
+        {
+            int slot = deluxe ? (workIdx >> 1) : workIdx;
+            int k = pages[slot];
+            bool isDeluxe = deluxe && (workIdx & 1) == 1;
+            int fileIndex = deluxe ? (k * 2 + (isDeluxe ? 1 : 0)) : k;
+            Image? img = assets.LoadImage($"maps/{baseName}/lm_{fileIndex:0000}");
+            if (img is null) return;
+            if (img.IsCompressed()) img.Decompress();
+            if (img.GetFormat() != Image.Format.Rgb8) img.Convert(Image.Format.Rgb8);
+            if (isDeluxe) dlArr![slot] = img;
+            else lmArr[slot] = img;
+        });
+
+        var lmDict = new Dictionary<int, Image>(pages.Length);
+        var dlDict = new Dictionary<int, Image>(deluxe ? pages.Length : 0);
+        int maxW = 0, maxH = 0;
+        for (int i = 0; i < pages.Length; i++)
+        {
+            if (lmArr[i] is { } im)
+            {
+                lmDict[pages[i]] = im;
+                maxW = Math.Max(maxW, im.GetWidth());
+                maxH = Math.Max(maxH, im.GetHeight());
+            }
+            if (dlArr is not null && dlArr[i] is { } dm)
+                dlDict[pages[i]] = dm;
+        }
+
+        // Pack, gutter-blit, and GPU-upload the combined atlas (and deluxe atlas) right here off-thread so
+        // map.lightmap-atlas on the main thread is a ~0 ms pointer handoff.
+        Image? packedAtlas = null;
+        Image? packedDeluxe = null;
+        ImageTexture? packedAtlasTex = null;
+        ImageTexture? packedDeluxeTex = null;
+        Dictionary<int, (Vector2 Offset, Vector2 Scale)>? packedUv = null;
+        if (lmDict.Count > 0 && maxW > 0 && maxH > 0)
+        {
+            int cols = (int)Math.Ceiling(Math.Sqrt(lmDict.Count));
+            int rows = (int)Math.Ceiling(lmDict.Count / (double)cols);
+            int cellW = maxW + 2 * AtlasGutter, cellH = maxH + 2 * AtlasGutter;
+            int atlasW = cols * cellW, atlasH = rows * cellH;
+            packedUv = new Dictionary<int, (Vector2 Offset, Vector2 Scale)>(lmDict.Count);
+
+            var slots = new List<(int Page, int X, int Y, int W, int H)>(lmDict.Count);
+            int slot = 0;
+            for (int i = 0; i < pages.Length; i++)
+            {
+                int k = pages[i];
+                if (!lmDict.TryGetValue(k, out Image? img))
+                    continue;
+                int cx = slot % cols, cy = slot / cols;
+                int x = cx * cellW + AtlasGutter, y = cy * cellH + AtlasGutter;
+                int w = img.GetWidth(), h = img.GetHeight();
+                slots.Add((k, x, y, w, h));
+                packedUv[k] = (new Vector2((float)x / atlasW, (float)y / atlasH),
+                               new Vector2((float)w / atlasW, (float)h / atlasH));
+                slot++;
+            }
+
+            bool buildDeluxe = deluxe && dlDict.Count > 0;
+            void BuildLm()
+            {
+                var img = Image.CreateEmpty(atlasW, atlasH, false, Image.Format.Rgb8);
+                for (int i = 0; i < slots.Count; i++)
+                {
+                    var s = slots[i];
+                    BlitWithGutter(img, lmDict[s.Page], s.X, s.Y, s.W, s.H);
+                }
+                packedAtlas = img;
+                packedAtlasTex = ImageTexture.CreateFromImage(img);
+            }
+            void BuildDl()
+            {
+                var img = Image.CreateEmpty(atlasW, atlasH, false, Image.Format.Rgb8);
+                img.Fill(new Color(128f / 255f, 128f / 255f, 1f));
+                for (int i = 0; i < slots.Count; i++)
+                {
+                    var s = slots[i];
+                    if (dlDict.TryGetValue(s.Page, out Image? dimg))
+                        BlitWithGutter(img, dimg, s.X, s.Y, s.W, s.H);
+                }
+                packedDeluxe = img;
+                packedDeluxeTex = ImageTexture.CreateFromImage(img);
+            }
+
+            if (buildDeluxe)
+                System.Threading.Tasks.Parallel.Invoke(BuildLm, BuildDl);
+            else
+                BuildLm();
+        }
+
+        return new PreparedLightmapPages(deluxe, lmDict, dlDict, packedAtlas, packedDeluxe, packedUv,
+            packedAtlasTex, packedDeluxeTex);
+    }
+
+    /// <summary>
+    /// OFF-THREAD-SAFE: run all pure-CPU + lightmap-atlas world geometry stages (<c>map.faces</c>,
+    /// <c>map.patches</c>, occluder soup extraction, <c>map.lightmap-atlas</c>, and <c>map.pvs+regroup</c>)
+    /// on a background worker while <c>collision.build</c> / <c>world.boot</c> execute on the main thread.
+    /// Produces byte-identical geometry and spatial cell buckets to the inline path in <see cref="BuildMap"/>.
+    /// </summary>
+    public static PreparedWorldGeometry PrepareWorldGeometry(
+        BspData bsp, AssetSystem assets, string mapName, IReadOnlySet<int>? droppedSubmodels,
+        bool includeEmbeddedMonitors, float tessTol, float cellSize,
+        Func<PreparedLightmapPages?>? getPreloadedLightmaps, VortexArena.Formats.Bsp.BspPvs? prebuiltPvs = null,
+        int maxDop = 2, int mergeBelow = -1)
+    {
+        var surfaces = new Dictionary<SurfaceKey, SurfaceBuilder>();
+        var portalFaces = new List<int>();
+        Dictionary<int, int> cameraOwners = CameraFaceOwners(bsp, includeEmbeddedMonitors);
+        var cameraFaces = new Dictionary<int, List<int>>();
+        var decorFaces = new List<int>();
+        bool[]? dropFace = BuildDroppedFaceMask(bsp, droppedSubmodels);
+        bool deluxe = EffectiveDeluxemapped(bsp, assets, mapName);
+
+        for (int fi = 0; fi < bsp.Faces.Length; fi++)
+        {
+            BspFace face = bsp.Faces[fi];
+            if (face.Type != BspFaceType.Flat && face.Type != BspFaceType.Mesh)
+                continue;
+            if (face.IndexCount <= 0 || face.VertexCount <= 0)
+                continue;
+            if (dropFace?[fi] == true)
+                continue;
+            if (ShouldSkip(bsp, assets, face.TextureIndex))
+                continue;
+
+            if (IsPortalCameraShader(bsp, assets, face.TextureIndex))
+            {
+                if (cameraOwners.TryGetValue(fi, out int owner))
+                {
+                    if (!cameraFaces.TryGetValue(owner, out var faces))
+                        cameraFaces.Add(owner, faces = new List<int>());
+                    faces.Add(fi);
+                }
+                else
+                    portalFaces.Add(fi);
+                continue;
+            }
+            if (IsWarpzoneDecorShader(bsp, assets, face.TextureIndex))
+            {
+                decorFaces.Add(fi);
+                continue;
+            }
+
+            int lm = LightmapKeyForFace(bsp, assets, face);
+            SurfaceBuilder sb = GetSurface(surfaces, face.TextureIndex, lm);
+            AppendPolygonFace(sb, bsp, face, fi);
+        }
+
+        var patchJobs = new List<(int Fi, int TexIndex, int Lm)>();
+        for (int fi = 0; fi < bsp.Faces.Length; fi++)
+        {
+            BspFace face = bsp.Faces[fi];
+            if (face.Type != BspFaceType.Patch)
+                continue;
+            if (dropFace?[fi] == true)
+                continue;
+            if (ShouldSkip(bsp, assets, face.TextureIndex))
+                continue;
+            patchJobs.Add((fi, face.TextureIndex, LightmapKeyForFace(bsp, assets, face)));
+        }
+        if (patchJobs.Count > 0)
+        {
+            var tessResults = new BezierPatch.Tessellation?[patchJobs.Count];
+            var parallelOpts = new System.Threading.Tasks.ParallelOptions
+            {
+                MaxDegreeOfParallelism = maxDop > 0 ? maxDop : System.Environment.ProcessorCount,
+            };
+            System.Threading.Tasks.Parallel.For(0, patchJobs.Count, parallelOpts, j =>
+            {
+                ref readonly BspFace pf = ref bsp.Faces[patchJobs[j].Fi];
+                (int su, int sv) = BezierPatch.SubdivisionsForUV(pf, bsp.Vertices, tessTol);
+                tessResults[j] = BezierPatch.Tessellate(pf, bsp.Vertices, su, sv);
+            });
+            for (int j = 0; j < patchJobs.Count; j++)
+            {
+                BezierPatch.Tessellation? tess = tessResults[j];
+                if (tess is null)
+                    continue;
+                SurfaceBuilder sb = GetSurface(surfaces, patchJobs[j].TexIndex, patchJobs[j].Lm);
+                AppendTessellation(sb, tess, patchJobs[j].Fi);
+            }
+        }
+
+        (Vector3[]? occVerts, int[]? occIndices) = BuildWorldOccluderArrays(bsp, assets, surfaces);
+        VortexArena.Formats.Bsp.BspPvs pvs = prebuiltPvs ?? new VortexArena.Formats.Bsp.BspPvs(bsp);
+        int[][]? faceClusters = pvs.HasVis ? pvs.BuildFaceClusterSets() : null;
+        PreparedLightmapPages? preloadedLightmaps = getPreloadedLightmaps?.Invoke();
+        LightmapAtlas? atlas = BuildLightmapAtlas(bsp, assets, mapName, deluxe, surfaces.Keys, preloadedLightmaps, useSharedAtlases: false);
+        Dictionary<CellKey, Dictionary<SurfaceKey, SurfaceBuilder>> cells =
+            RegroupIntoCells(surfaces, atlas, faceClusters, cellSize, out Dictionary<CellKey, HashSet<int>> cellClusters);
+
+        // Coalesce small opaque cell surfaces + pack vertex/normal/tangent/index arrays off-thread ONLY when
+        // neither WorldMegaBatch nor BspPvsIndexWorld will transform/extract the opaque cells in BuildMap.
+        bool willMegaOrPvsIndex = (atlas is not null && WorldMegaBatch.Enabled())
+            || (pvs.HasVis && ResolveBspPvsIndexEnabled()
+                && bsp.Nodes.Length > 0 && bsp.Leafs.Length > 0 && bsp.LeafFaces.Length > 0);
+        bool precoalesced = false;
+        int coalescedCount = 0;
+        List<(CellKey Cell, int StartJob, int JobCount)>? prepackedCellOrder = null;
+        SurfaceKey[]? prepackedKeys = null;
+        PackedSurfaceData[]? prepackedSurfaces = null;
+        if (!willMegaOrPvsIndex && mergeBelow >= 0 && assets.DarkPlacesRules)
+        {
+            var depthOrderedCache = new Dictionary<SurfaceKey, bool>();
+            bool IsDepthOrderedOffThread(SurfaceKey key)
+            {
+                if (depthOrderedCache.TryGetValue(key, out bool cached))
+                    return cached;
+                bool ordered = IsDepthOrderedSurfaceKeyDp(bsp, assets, key);
+                depthOrderedCache[key] = ordered;
+                return ordered;
+            }
+            if (mergeBelow > 0)
+                coalescedCount = CoalesceSmallSurfaces(cells, cellClusters, mergeBelow, IsDepthOrderedOffThread);
+            precoalesced = true;
+
+            var cellOrder = new List<(CellKey Cell, int StartJob, int JobCount)>(cells.Count);
+            var surfaceJobs = new List<(SurfaceKey Key, SurfaceBuilder Sb, bool Lightmapped, bool WithTangents, bool WithColor)>(cells.Count * 4);
+            foreach (var cellKv in cells)
+            {
+                int startJob = surfaceJobs.Count;
+                foreach (var kv in cellKv.Value)
+                {
+                    SurfaceBuilder sb = kv.Value;
+                    if (sb.Indices.Count == 0 || sb.Positions.Count == 0)
+                        continue;
+                    bool lightmapped = kv.Key.LightmapIndex >= 0 || kv.Key.LightmapIndex == AtlasLitKey;
+                    bool vertexLit = kv.Key.LightmapIndex == VertexLitKey;
+                    surfaceJobs.Add((kv.Key, sb, lightmapped, lightmapped, vertexLit || !lightmapped));
+                }
+                if (surfaceJobs.Count > startJob)
+                    cellOrder.Add((cellKv.Key, startJob, surfaceJobs.Count - startJob));
+            }
+            prepackedKeys = new SurfaceKey[surfaceJobs.Count];
+            prepackedSurfaces = new PackedSurfaceData[surfaceJobs.Count];
+            if (maxDop != 1 && surfaceJobs.Count >= 8)
+            {
+                var pOpts = new System.Threading.Tasks.ParallelOptions
+                {
+                    MaxDegreeOfParallelism = maxDop > 0 ? maxDop : System.Environment.ProcessorCount,
+                };
+                System.Threading.Tasks.Parallel.For(0, surfaceJobs.Count, pOpts, j =>
+                {
+                    var job = surfaceJobs[j];
+                    prepackedKeys[j] = job.Key;
+                    prepackedSurfaces[j] = PreparePackedSurface(job.Sb, job.Lightmapped, job.WithTangents, job.WithColor);
+                });
+            }
+            else
+            {
+                for (int j = 0; j < surfaceJobs.Count; j++)
+                {
+                    var job = surfaceJobs[j];
+                    prepackedKeys[j] = job.Key;
+                    prepackedSurfaces[j] = PreparePackedSurface(job.Sb, job.Lightmapped, job.WithTangents, job.WithColor);
+                }
+            }
+            prepackedCellOrder = cellOrder;
+        }
+
+        return new PreparedWorldGeometry(
+            deluxe, portalFaces, cameraFaces, decorFaces,
+            occVerts, occIndices, atlas, pvs, faceClusters, cellSize, cellClusters, cells,
+            precoalesced, coalescedCount, Math.Max(0, mergeBelow),
+            prepackedCellOrder, prepackedKeys, prepackedSurfaces);
+    }
+
+    /// <summary>
+    /// OFF-THREAD-SAFE: collect every unique thread-safe <see cref="SurfaceKey"/> that <see cref="BuildMap"/>
+    /// and <see cref="BuildPortalSurfaces"/> will resolve for <paramref name="geom"/> (lightmapped atlas,
+    /// vertex-lit, plain, and portal/decor keys).
+    /// </summary>
+    internal static List<SurfaceKey> CollectUniqueWorldMaterialKeys(BspData bsp, AssetSystem assets, PreparedWorldGeometry geom)
+    {
+        var result = new List<SurfaceKey>();
+        var seen = new HashSet<SurfaceKey>();
+        foreach (var cellKv in geom.Cells)
+            foreach (SurfaceKey key in cellKv.Value.Keys)
+                if (key.LightmapIndex < 0 && seen.Add(key))
+                    result.Add(key);
+
+        void CollectPortalFaces(List<int> faces, bool decor)
+        {
+            for (int i = 0; i < faces.Count; i++)
+            {
+                BspFace face = bsp.Faces[faces[i]];
+                int lm = decor ? LightmapKeyForFace(bsp, assets, face) : -1;
+                SurfaceKey key = decor && geom.Atlas is not null && lm >= 0 && geom.Atlas.PageUv.ContainsKey(lm)
+                    ? new SurfaceKey(face.TextureIndex, AtlasLitKey)
+                    : new SurfaceKey(face.TextureIndex, decor ? lm : -1);
+                if (key.LightmapIndex < 0 && seen.Add(key))
+                    result.Add(key);
+            }
+        }
+        CollectPortalFaces(geom.PortalFaces, decor: false);
+        CollectPortalFaces(geom.DecorFaces, decor: true);
+        foreach (var kv in geom.CameraFaces)
+            CollectPortalFaces(kv.Value, decor: false);
+        return result;
+    }
+
+    /// <summary>
+    /// OFF-THREAD-SAFE: resolve one world <see cref="SurfaceKey"/> into <paramref name="geom"/>'s
+    /// <see cref="PreparedWorldGeometry.PrebuiltMaterials"/> dictionary after map textures are warm.
+    /// </summary>
+    internal static void PrebuildWorldMaterialOffThread(BspData bsp, AssetSystem assets, string mapName,
+        PreparedWorldGeometry geom, SurfaceKey key)
+    {
+        if (key.LightmapIndex >= 0)
+            return; // per-page fallback cache is main-thread only
+        Material mat = key.LightmapIndex == AtlasLitKey
+            ? ResolveAtlasSurfaceMaterial(bsp, assets, key.TextureIndex, geom.Atlas!)
+            : ResolveSurfaceMaterial(bsp, assets, key, mapName, geom.Deluxe);
+        if (mat is StandardMaterial3D std
+            && IsWarpzoneDecorShader(bsp, assets, key.TextureIndex)
+            && (bsp.Textures[key.TextureIndex].ShaderName ?? "").Replace('\\', '/').ToLowerInvariant().Contains("edge"))
+        {
+            std.Transparency = BaseMaterial3D.TransparencyEnum.Alpha;
+            std.BlendMode = BaseMaterial3D.BlendModeEnum.Add;
+            std.ShadingMode = BaseMaterial3D.ShadingModeEnum.Unshaded;
+            std.CullMode = BaseMaterial3D.CullModeEnum.Disabled;
+        }
+        if (mat is BaseMaterial3D bm)
+            _ = bm.GetRid();
+        geom.PrebuiltMaterials.TryAdd(key, mat);
+    }
+
+    /// <summary>Pure-metadata mirror of <see cref="DepthOrdered"/> under <c>DarkPlacesRules</c>, safe to call
+    /// off-thread before textures/materials are instantiated.</summary>
+    private static bool IsDepthOrderedSurfaceKeyDp(BspData bsp, AssetSystem assets, SurfaceKey key)
+    {
+        if (key.LightmapIndex == VertexLitKey)
+            return true;
+        if (key.LightmapIndex != AtlasLitKey && key.LightmapIndex < 0)
+            return false; // plain/non-lightmapped DarkPlaces surfaces use DpSurfaceShader / PlayerSkinShader
+
+        string shaderName = (key.TextureIndex >= 0 && key.TextureIndex < bsp.Textures.Length)
+            ? bsp.Textures[key.TextureIndex].ShaderName
+            : string.Empty;
+        ShaderDef? def = assets.GetShader(shaderName);
+        if (def is null)
+            return true; // plain lightmapped surface -> opaque LightmapShader
+        if (DpSurfaceShader.UsesLightmappedDpShader(def))
+            return false; // routes to DpSurfaceShader, not LightmapShader
+        foreach (ShaderStage stage in def.Stages)
+        {
+            if (stage.Detail || stage.IsLightmap || stage.IsWhiteImage)
+                continue;
+            string image = !string.IsNullOrEmpty(stage.MapTexture) ? stage.MapTexture
+                : (stage.AnimMap is { Frames.Length: > 0 } ? stage.AnimMap.Frames[0] : string.Empty);
+            if (string.IsNullOrEmpty(image) || image == "-" || image.StartsWith('$'))
+                continue;
+            return stage.BlendMode != BlendMode.Blend;
+        }
+        return true;
+    }
+
     public static Node3D BuildMap(BspData bsp, AssetSystem assets, string mapName = "",
         IReadOnlySet<int>? droppedSubmodels = null, IReadOnlySet<int>? separateSubmodels = null,
-        bool includeEmbeddedMonitors = false)
+        bool includeEmbeddedMonitors = false, VortexArena.Formats.Bsp.BspPvs? prebuiltPvs = null,
+        PreparedLightmapPages? preloadedLightmaps = null, Action? beforeMaterialResolve = null,
+        PreparedWorldGeometry? preparedGeometry = null)
     {
         var root = new Node3D { Name = "Map" };
 
+        bool usePrepared = preparedGeometry is not null && !PieceBuild && SharedLightmapAtlases is null
+            && (separateSubmodels is null || separateSubmodels.Count == 0);
+
+        List<int> portalFaces;
+        Dictionary<int, List<int>> cameraFaces;
+        List<int> decorFaces;
+        bool deluxe;
+        Occluder3D? worldOccluder;
+        LightmapAtlas? atlas;
+        VortexArena.Formats.Bsp.BspPvs pvs;
+        int[][]? faceClusters;
+        float cellSize;
+        Dictionary<CellKey, HashSet<int>> cellClusters;
+        Dictionary<CellKey, Dictionary<SurfaceKey, SurfaceBuilder>> cells;
+
+        if (usePrepared)
+        {
+            deluxe = preparedGeometry!.Deluxe;
+            portalFaces = preparedGeometry.PortalFaces;
+            cameraFaces = preparedGeometry.CameraFaces;
+            decorFaces = preparedGeometry.DecorFaces;
+            atlas = preparedGeometry.Atlas;
+            pvs = preparedGeometry.Pvs;
+            faceClusters = preparedGeometry.FaceClusters;
+            cellSize = preparedGeometry.CellSize;
+            cellClusters = preparedGeometry.CellClusters;
+            cells = preparedGeometry.Cells;
+
+            using (LoadTimeline.Phase("map.occluder"))
+            {
+                if (preparedGeometry.OccluderVerts is { Length: > 0 } occVerts
+                    && preparedGeometry.OccluderIndices is { Length: > 0 } occIndices)
+                {
+                    var occ = new ArrayOccluder3D();
+                    occ.SetArrays(occVerts, occIndices);
+                    GD.Print($"[MapLoader] occluder: {occVerts.Length} verts / {occIndices.Length / 3} tris (r_occlusion_cull A/B)");
+                    worldOccluder = occ;
+                }
+                else
+                {
+                    worldOccluder = null;
+                }
+            }
+        }
+        else
+        {
         var surfaces = new Dictionary<SurfaceKey, SurfaceBuilder>();
 
         // Warpzone/portal-shader faces are pulled OUT of the merged cell meshes and rebuilt as their own per-plane
         // MeshInstance3D nodes (the see-through portal "window" meshes); PortalRenderer turns matched ones into a
         // live SubViewport render. Empty on the vast majority of maps (no portals) → zero overhead.
-        var portalFaces = new List<int>();
+        portalFaces = new List<int>();
         Dictionary<int, int> cameraOwners = CameraFaceOwners(bsp, includeEmbeddedMonitors);
-        var cameraFaces = new Dictionary<int, List<int>>();
+        cameraFaces = new Dictionary<int, List<int>>();
 
         // Warpzone POCKET DECOR — the authored backdrop (`warpzone_backdrop`, the dark quad ~64qu behind each
         // window) and the additive rims (`blueedge`/`rededge`). They render normally for the player, but the
@@ -200,7 +747,7 @@ public static class MapLoader
         // whole exit view (the "portal shows black" report — the near-clip can't save it at viewing angles, when
         // the min-corner depth collapses). Pulled into their own nodes so PortalRenderer can layer them OFF the
         // portal cameras, exactly like the window quads themselves.
-        var decorFaces = new List<int>();
+        decorFaces = new List<int>();
 
         // Faces belonging to a filtered-out "*N" brush model (resolved from the models lump's face ranges).
         bool[]? dropFace = BuildDroppedFaceMask(bsp, droppedSubmodels);
@@ -209,7 +756,7 @@ public static class MapLoader
         // Whether the map's lightmaps are paired with deluxe (light-direction) pages. BspReader can't resolve
         // this for an external-lightmap map (no VFS at parse time), so refine the decision here (see
         // EffectiveDeluxemapped). Computed once and threaded into the per-surface material build.
-        bool deluxe = EffectiveDeluxemapped(bsp, assets, mapName);
+        deluxe = EffectiveDeluxemapped(bsp, assets, mapName);
 
         // --- bucket polygon/mesh faces ---
         using (LoadTimeline.Phase("map.faces"))
@@ -298,7 +845,6 @@ public static class MapLoader
         // the render mesh, NOT brushes — finalrage alone has ~17.6k bevel-padded solid brushes (hundreds of k
         // of tris) vs ~24k render tris, and the render surface is both lower-poly and guaranteed conservative.
         // Built unconditionally (cheap, load-time only) so the cvar can A/B-toggle without a map reload.
-        Occluder3D? worldOccluder;
         using (LoadTimeline.Phase("map.occluder"))
             worldOccluder = PieceBuild ? null : BuildWorldOccluder(bsp, assets, surfaces);
 
@@ -306,9 +852,8 @@ public static class MapLoader
         // texture so lightmapped surfaces no longer split per page — materials (and with the regroup below,
         // draw calls) collapse from textures × pages to just textures. Null when the map has no loadable
         // pages; lit keys then degrade exactly like today's null-lightmap path.
-        LightmapAtlas? atlas;
         using (LoadTimeline.Phase("map.lightmap-atlas"))
-            atlas = BuildLightmapAtlas(bsp, assets, mapName, deluxe, surfaces.Keys);
+            atlas = BuildLightmapAtlas(bsp, assets, mapName, deluxe, surfaces.Keys, preloadedLightmaps);
 
         // --- (§12.5 R5a+b) regroup: split every triangle into a spatial CELL (frustum culling — the old
         // single MeshInstance3D drew the whole map every frame) and merge the per-page lightmap buckets onto
@@ -319,17 +864,13 @@ public static class MapLoader
         // face (lump-5 leaffaces) — not a sampled point, so no face is mislabeled into solid (the old bug).
         // pvs and cellSize are both read again further down (the PVS culler wiring, the cell-size log), so
         // they are declared out here rather than inside the timing scope.
-        VortexArena.Formats.Bsp.BspPvs pvs;
-        int[][]? faceClusters;
-        float cellSize;
-        Dictionary<CellKey, HashSet<int>> cellClusters;
-        Dictionary<CellKey, Dictionary<SurfaceKey, SurfaceBuilder>> cells;
         using (LoadTimeline.Phase("map.pvs+regroup"))
         {
-            pvs = new VortexArena.Formats.Bsp.BspPvs(bsp);
+            pvs = prebuiltPvs ?? new VortexArena.Formats.Bsp.BspPvs(bsp);
             faceClusters = pvs.HasVis && !PieceBuild ? pvs.BuildFaceClusterSets() : null;
             cellSize = ResolveCellSize(bsp);
             cells = RegroupIntoCells(surfaces, atlas, faceClusters, cellSize, out cellClusters);
+        }
         }
 
         // Pre-transform the deluxemap atlas into tangent space ONLY when Tier 0 (software-GPU zero-dlight
@@ -339,6 +880,13 @@ public static class MapLoader
             && atlas is { DeluxeRawBytes: not null, DeluxeTangent: null })
             using (LoadTimeline.Phase("map.deluxe-ts"))
                 BuildTangentDeluxeAtlas(atlas, cells);
+
+        // Wait for any parallel map-texture prewarm right before resolving materials or building
+        // Texture2DArray mega-batches (faces, patches, occluder, lightmap atlas, and PVS regroup above
+        // all ran concurrently with texture warming).
+        if (beforeMaterialResolve is not null)
+            using (LoadTimeline.Phase("map.wait-tex"))
+                beforeMaterialResolve();
 
         // --- pack each cell into its own ArrayMesh + MeshInstance3D, sharing materials across cells ---
         int nLit = 0, nLitMissing = 0, nVtx = 0, nPlain = 0, nGlow = 0, nTrans = 0, nNormal = 0; // surface-material tally (logged below)
@@ -392,16 +940,78 @@ public static class MapLoader
             if (vertexLit) nVtx++;
             else if (lightmapped) { if (onLightmapShader) nLit++; else nLitMissing++; }
             else nPlain++;
-            if (onLightmapShader && mat is ShaderMaterial g &&
-                g.GetShaderParameter(LightmapShader.UseGlowUniform).AsBool()) nGlow++;
+            if (onLightmapShader && mat is ShaderMaterial g && LightmapShader.HasGlowFlag(g)) nGlow++;
             // _norm-mapped surfaces (per-pixel relief under the deluxe light). A regression that drops the
             // LightmapDiffuse.Normal thread or the companion lookup takes this to 0 on a normal-mapped map.
-            if (onLightmapShader && mat is ShaderMaterial nmm &&
-                nmm.GetShaderParameter(LightmapShader.UseNormalUniform).AsBool()) nNormal++;
+            if (onLightmapShader && mat is ShaderMaterial nmm && LightmapShader.HasNormalFlag(nmm)) nNormal++;
             // Translucent (alpha-blended) lightmap surfaces — glass etc. (Q3 blendFunc blend). A regression
             // that re-opaques these (e.g. losing the LightmapDiffuse.Translucent thread) drops this to 0.
             if (mat is ShaderMaterial tr && LightmapShader.IsTranslucentShader(tr.Shader)) nTrans++;
             return mat;
+        }
+
+        // Pre-resolve every remaining unique cell surface material up front so LoadTimeline attributes
+        // material construction separately from PVS index streaming / spatial cell coalescing. Consume
+        // any materials already built off-thread by LoadPrewarmer; build any remaining keys in parallel.
+        using (LoadTimeline.Phase("map.materials"))
+        {
+            var uniqueKeys = new List<SurfaceKey>();
+            var seenKeys = new HashSet<SurfaceKey>();
+            foreach (var cellKv in cells)
+                foreach (SurfaceKey key in cellKv.Value.Keys)
+                    if (!materialCache.ContainsKey(key) && seenKeys.Add(key))
+                        uniqueKeys.Add(key);
+
+            var missingKeys = new List<SurfaceKey>(uniqueKeys.Count);
+            void RegisterResolvedMaterial(SurfaceKey key, Material mat)
+            {
+                materialCache[key] = mat;
+                bool lightmapped = key.LightmapIndex >= 0 || key.LightmapIndex == AtlasLitKey;
+                bool vertexLit = key.LightmapIndex == VertexLitKey;
+                bool onLightmapShader = mat is ShaderMaterial sm && LightmapShader.IsLightmapShader(sm.Shader);
+                if (vertexLit) nVtx++;
+                else if (lightmapped) { if (onLightmapShader) nLit++; else nLitMissing++; }
+                else nPlain++;
+                if (onLightmapShader && mat is ShaderMaterial g && LightmapShader.HasGlowFlag(g)) nGlow++;
+                if (onLightmapShader && mat is ShaderMaterial nmm && LightmapShader.HasNormalFlag(nmm)) nNormal++;
+                if (mat is ShaderMaterial tr && LightmapShader.IsTranslucentShader(tr.Shader)) nTrans++;
+            }
+
+            for (int i = 0; i < uniqueKeys.Count; i++)
+            {
+                SurfaceKey key = uniqueKeys[i];
+                if (preparedGeometry is not null && preparedGeometry.PrebuiltMaterials.TryGetValue(key, out Material? prebuilt))
+                    RegisterResolvedMaterial(key, prebuilt);
+                else
+                    missingKeys.Add(key);
+            }
+
+            if (missingKeys.Count >= 8)
+            {
+                var parallelMats = new Material?[missingKeys.Count];
+                System.Threading.Tasks.Parallel.For(0, missingKeys.Count, i =>
+                {
+                    SurfaceKey key = missingKeys[i];
+                    if (key.LightmapIndex >= 0)
+                        return; // per-page fallback cache is main-thread only
+                    parallelMats[i] = key.LightmapIndex == AtlasLitKey
+                        ? ResolveAtlasSurfaceMaterial(bsp, assets, key.TextureIndex, atlas!)
+                        : ResolveSurfaceMaterial(bsp, assets, key, mapName, deluxe);
+                });
+                for (int i = 0; i < missingKeys.Count; i++)
+                {
+                    SurfaceKey key = missingKeys[i];
+                    if (parallelMats[i] is { } prebuiltMat)
+                        RegisterResolvedMaterial(key, prebuiltMat);
+                    else
+                        _ = MaterialFor(key);
+                }
+            }
+            else
+            {
+                for (int i = 0; i < missingKeys.Count; i++)
+                    _ = MaterialFor(missingKeys[i]);
+            }
         }
 
         // Per-leaf BSP PVS + frustum + front-to-back dynamic index streaming for opaque world surfaces:
@@ -419,61 +1029,127 @@ public static class MapLoader
         // cells. Only surfaces the depth buffer orders: see CoalesceSmallSurfaces.
         int coalesced = 0;
         int mergeBelow = PieceBuild ? 0 : ResolveCellMergeTriangles();
-        if (mergeBelow > 0)
+        bool usePrepacked = usePrepared && megaPlan is null && indexWorld is null
+            && preparedGeometry!.Precoalesced
+            && preparedGeometry.CoalescedMergeBelow == mergeBelow
+            && preparedGeometry.PrepackedCellOrder is not null
+            && preparedGeometry.PrepackedKeys is not null
+            && preparedGeometry.PrepackedSurfaces is not null;
+        if (usePrepacked)
+        {
+            coalesced = preparedGeometry!.CoalescedCount;
+        }
+        else if (mergeBelow > 0)
+        {
             using (LoadTimeline.Phase("map.cell-coalesce"))
                 coalesced = CoalesceSmallSurfaces(cells, cellClusters, mergeBelow, key => DepthOrdered(MaterialFor(key)));
-        // O5: the mesh-pack + material-resolve loop — ArrayMesh.AddSurfaceFromArrays plus the scene-tree
-        // adds. This is the block T1 would chunk and the one whose off-thread feasibility is untested.
+        }
+        // O5: the mesh-pack + material-resolve loop — compute per-surface tangents and flat vertex arrays
+        // in parallel across CPU cores first (or consume pre-packed arrays built off-thread), then submit
+        // ArrayMesh.AddSurfaceFromArrays + scene-tree adds on the main thread.
         using (LoadTimeline.Phase("map.cell-meshes"))
-        foreach (var cellKv in cells)
         {
-            var cellMesh = new ArrayMesh();
-            List<(int SurfaceIndex, ShaderMaterial BaseMaterial)>? cellDlightSurfaces = PieceBuild ? null : new();
-            int surfaceIndex = 0;
-            foreach (var kv in cellKv.Value)
+            bool dpRules = assets.DarkPlacesRules;
+            bool worldCasts = WorldCastsShadows() || VortexArena.Game.Client.ShadowSettings.WorldCasts;
+            bool dfbActive = VortexArena.Game.Client.DisplayFramebuffer.Active;
+
+            List<(CellKey Cell, int StartJob, int JobCount)> cellOrder;
+            SurfaceKey[] jobKeys;
+            PackedSurfaceData[] packed;
+            if (usePrepacked)
             {
-                SurfaceBuilder sb = kv.Value;
-                if (sb.Indices.Count == 0 || sb.Positions.Count == 0)
-                    continue;
-
-                bool lightmapped = kv.Key.LightmapIndex >= 0 || kv.Key.LightmapIndex == AtlasLitKey;
-                bool vertexLit = kv.Key.LightmapIndex == VertexLitKey;
-                PackSurface(cellMesh, sb, lightmapped, withTangents: lightmapped, withColor: vertexLit || (assets.DarkPlacesRules && !lightmapped));
-
-                Material mat = MaterialFor(kv.Key);
-                cellMesh.SurfaceSetMaterial(surfaceIndex, mat); // facade never returns null (checkerboard fallback)
-                if (cellDlightSurfaces is not null && mat is ShaderMaterial sm
-                    && (LightmapShader.IsLightmapShader(sm.Shader) || WorldMegaBatch.IsMegaBatchShader(sm.Shader)))
-                    cellDlightSurfaces.Add((surfaceIndex, sm));
-                surfaceIndex++;
-                drawSurfaces++;
+                cellOrder = preparedGeometry!.PrepackedCellOrder!;
+                jobKeys = preparedGeometry.PrepackedKeys!;
+                packed = preparedGeometry.PrepackedSurfaces!;
             }
-            if (surfaceIndex == 0)
-                continue;
-
-            var cellInstance = new MeshInstance3D
+            else
             {
-                Name = cellKv.Key.Level == 0
-                    ? $"Geometry_{cellKv.Key.X}_{cellKv.Key.Y}_{cellKv.Key.Z}"
-                    : $"Geometry_L{cellKv.Key.Level}_{cellKv.Key.X}_{cellKv.Key.Y}_{cellKv.Key.Z}",
-                Mesh = cellMesh,
-                CastShadow = WorldCastsShadows() || VortexArena.Game.Client.ShadowSettings.WorldCasts
-                    ? GeometryInstance3D.ShadowCastingSetting.On
-                    : GeometryInstance3D.ShadowCastingSetting.Off,
-            };
-            VortexArena.Game.Client.ShadowSettings.RegisterWorldCell(cellInstance);
-            if (cellDlightSurfaces is { Count: > 0 })
-                VortexArena.Game.Client.DpDynamicLightBuffer.RegisterWorldCell(cellInstance, cellMesh.GetAabb(), cellDlightSurfaces.ToArray());
-            if (VortexArena.Game.Client.DisplayFramebuffer.Active) cellInstance.Layers = VortexArena.Game.Client.ShadowSettings.WorldCellLayer;
-            root.AddChild(cellInstance);
-            cellClusters.TryGetValue(cellKv.Key, out HashSet<int>? clusters);
-            pvsCells.Add((cellInstance, clusters is { Count: > 0 } ? System.Linq.Enumerable.ToArray(clusters) : System.Array.Empty<int>()));
-            cellCount++;
+                cellOrder = new List<(CellKey Cell, int StartJob, int JobCount)>(cells.Count);
+                var surfaceJobs = new List<(SurfaceKey Key, SurfaceBuilder Sb, bool Lightmapped, bool WithTangents, bool WithColor)>(cells.Count * 4);
+                foreach (var cellKv in cells)
+                {
+                    int startJob = surfaceJobs.Count;
+                    foreach (var kv in cellKv.Value)
+                    {
+                        SurfaceBuilder sb = kv.Value;
+                        if (sb.Indices.Count == 0 || sb.Positions.Count == 0)
+                            continue;
+                        bool lightmapped = kv.Key.LightmapIndex >= 0 || kv.Key.LightmapIndex == AtlasLitKey;
+                        bool vertexLit = kv.Key.LightmapIndex == VertexLitKey;
+                        surfaceJobs.Add((kv.Key, sb, lightmapped, lightmapped, vertexLit || (dpRules && !lightmapped)));
+                    }
+                    if (surfaceJobs.Count > startJob)
+                        cellOrder.Add((cellKv.Key, startJob, surfaceJobs.Count - startJob));
+                }
+
+                jobKeys = new SurfaceKey[surfaceJobs.Count];
+                packed = new PackedSurfaceData[surfaceJobs.Count];
+                if (surfaceJobs.Count >= 8)
+                {
+                    System.Threading.Tasks.Parallel.For(0, surfaceJobs.Count, j =>
+                    {
+                        var job = surfaceJobs[j];
+                        jobKeys[j] = job.Key;
+                        packed[j] = PreparePackedSurface(job.Sb, job.Lightmapped, job.WithTangents, job.WithColor);
+                    });
+                }
+                else
+                {
+                    for (int j = 0; j < surfaceJobs.Count; j++)
+                    {
+                        var job = surfaceJobs[j];
+                        jobKeys[j] = job.Key;
+                        packed[j] = PreparePackedSurface(job.Sb, job.Lightmapped, job.WithTangents, job.WithColor);
+                    }
+                }
+            }
+
+            foreach (var (cellKey, startJob, jobCount) in cellOrder)
+            {
+                var cellMesh = new ArrayMesh();
+                List<(int SurfaceIndex, ShaderMaterial BaseMaterial)>? cellDlightSurfaces = PieceBuild ? null : new();
+                for (int i = 0; i < jobCount; i++)
+                {
+                    int j = startJob + i;
+                    AddPackedSurface(cellMesh, in packed[j]);
+                    Material mat = MaterialFor(jobKeys[j]);
+                    cellMesh.SurfaceSetMaterial(i, mat); // facade never returns null (checkerboard fallback)
+                    if (cellDlightSurfaces is not null && mat is ShaderMaterial sm
+                        && (LightmapShader.IsLightmapShader(sm.Shader) || WorldMegaBatch.IsMegaBatchShader(sm.Shader)))
+                        cellDlightSurfaces.Add((i, sm));
+                    drawSurfaces++;
+                }
+
+                // The world never casts realtime shadows: static shadowing is lightmap-authoritative (the
+                // LightmapShader is unshaded, so the sun's cascades can't change the world's own look anyway), and
+                // keeping the map out of the directional shadow pass saves re-rendering every surface into every
+                // cascade each frame.
+                var cellInstance = new MeshInstance3D
+                {
+                    Name = cellKey.Level == 0
+                        ? $"Geometry_{cellKey.X}_{cellKey.Y}_{cellKey.Z}"
+                        : $"Geometry_L{cellKey.Level}_{cellKey.X}_{cellKey.Y}_{cellKey.Z}",
+                    Mesh = cellMesh,
+                    CastShadow = worldCasts
+                        ? GeometryInstance3D.ShadowCastingSetting.On
+                        : GeometryInstance3D.ShadowCastingSetting.Off,
+                };
+                VortexArena.Game.Client.ShadowSettings.RegisterWorldCell(cellInstance);
+                if (cellDlightSurfaces is { Count: > 0 })
+                    VortexArena.Game.Client.DpDynamicLightBuffer.RegisterWorldCell(cellInstance, cellMesh.GetAabb(), cellDlightSurfaces.ToArray());
+                if (dfbActive) cellInstance.Layers = VortexArena.Game.Client.ShadowSettings.WorldCellLayer;
+                root.AddChild(cellInstance);
+                cellClusters.TryGetValue(cellKey, out HashSet<int>? clusters);
+                pvsCells.Add((cellInstance, clusters is { Count: > 0 } ? System.Linq.Enumerable.ToArray(clusters) : System.Array.Empty<int>()));
+                cellCount++;
+            }
         }
 
         // Build the warpzone/portal "window" meshes and pocket decor before adding WorldPvsCuller so pocket decor
         // nodes are PVS-culled when behind walls (saves transparent-pass draws on occluded portals).
-        BuildPortalSurfaces(root, bsp, assets, mapName, deluxe, portalFaces, decorFaces, cameraFaces, faceClusters, pvsCells);
+        using (LoadTimeline.Phase("map.portals"))
+            BuildPortalSurfaces(root, bsp, assets, mapName, deluxe, atlas, portalFaces, decorFaces, cameraFaces,
+                faceClusters, pvsCells, preparedGeometry?.PrebuiltMaterials);
 
         // (§12.8) PVS-driven cell visibility: the map's own precomputed vis hides cells behind walls — true
         // occlusion culling, conservative by construction (q3map2 vis is a superset of real visibility),
@@ -497,11 +1173,10 @@ public static class MapLoader
                  (indexWorld is not null ? $", pvsStreams={indexWorld.StreamCount}" : string.Empty) +
                  (megaPlan is not null ? $", megaBatch={megaPlan.BucketMaterials.Count}b/{megaPlan.BatchedMaterials}m" : string.Empty) + ")");
 
-        // One line when a texture the map references will not render — the port's answer to DP's per-texture
-        // `could not load texture` spam, which loses the count and says nothing about a shader whose stage
-        // image is missing. Silent on a clean map; `r_missingtextures` prints the detail.
+        // One line when a texture the map references will not render — run off-thread so the read-only VFS
+        // audit never adds main-thread latency to map.build.
         if (!PieceBuild)
-            MissingTextures.LogLoadSummary(bsp, assets, mapName);
+            _ = System.Threading.Tasks.Task.Run(() => MissingTextures.LogLoadSummary(bsp, assets, mapName));
 
         return root;
     }
@@ -616,19 +1291,22 @@ public static class MapLoader
     }
 
     private static void BuildPortalSurfaces(Node3D root, BspData bsp, AssetSystem assets, string mapName, bool deluxe,
-        List<int> portalFaces, List<int> decorFaces, Dictionary<int, List<int>> cameraFaces,
-        int[][]? faceClusters, List<(MeshInstance3D Node, int[] Clusters)> pvsCells)
+        LightmapAtlas? atlas, List<int> portalFaces, List<int> decorFaces, Dictionary<int, List<int>> cameraFaces,
+        int[][]? faceClusters, List<(MeshInstance3D Node, int[] Clusters)> pvsCells,
+        System.Collections.Concurrent.ConcurrentDictionary<SurfaceKey, Material>? prebuiltMaterials = null)
     {
         if (portalFaces.Count == 0 && decorFaces.Count == 0 && cameraFaces.Count == 0)
             return;
 
         var portalsRoot = new Node3D { Name = "Portals" };
-        int built = BuildPortalGroup(portalsRoot, bsp, assets, mapName, deluxe, portalFaces, decor: false, 0, faceClusters, pvsCells);
-        int decor = BuildPortalGroup(portalsRoot, bsp, assets, mapName, deluxe, decorFaces, decor: true, built, faceClusters, pvsCells);
+        int built = BuildPortalGroup(portalsRoot, bsp, assets, mapName, deluxe, atlas, portalFaces, decor: false, 0,
+            faceClusters, pvsCells, prebuiltMaterials: prebuiltMaterials);
+        int decor = BuildPortalGroup(portalsRoot, bsp, assets, mapName, deluxe, atlas, decorFaces, decor: true, built,
+            faceClusters, pvsCells, prebuiltMaterials: prebuiltMaterials);
         int cameras = 0;
         foreach (var (model, faces) in cameraFaces)
-            cameras += BuildPortalGroup(portalsRoot, bsp, assets, mapName, deluxe, faces, decor: false,
-                built + cameras, faceClusters, pvsCells, cameraModel: model);
+            cameras += BuildPortalGroup(portalsRoot, bsp, assets, mapName, deluxe, atlas, faces, decor: false,
+                built + cameras, faceClusters, pvsCells, cameraModel: model, prebuiltMaterials: prebuiltMaterials);
         if (built + decor + cameras > 0)
             root.AddChild(portalsRoot);
         if (!PieceBuild)
@@ -642,8 +1320,9 @@ public static class MapLoader
     /// faces (backdrop/rims) get <c>wz_decor</c> and keep their authored material — PortalRenderer only moves
     /// them onto the portal-excluded render layer. Returns the number of nodes built.</summary>
     private static int BuildPortalGroup(Node3D portalsRoot, BspData bsp, AssetSystem assets, string mapName,
-        bool deluxe, List<int> faces, bool decor, int nameBase,
-        int[][]? faceClusters, List<(MeshInstance3D Node, int[] Clusters)> pvsCells, int cameraModel = 0)
+        bool deluxe, LightmapAtlas? atlas, List<int> faces, bool decor, int nameBase,
+        int[][]? faceClusters, List<(MeshInstance3D Node, int[] Clusters)> pvsCells, int cameraModel = 0,
+        System.Collections.Concurrent.ConcurrentDictionary<SurfaceKey, Material>? prebuiltMaterials = null)
     {
         if (faces.Count == 0)
             return 0;
@@ -694,18 +1373,39 @@ public static class MapLoader
                 continue;
 
             (NVec3 NSum, NVec3 OSum, int N, int Lm) acc = groupPlane[kv.Key];
+            (Vector2 Offset, Vector2 Scale) pageUv = default;
+            bool useAtlas = decor && atlas is not null && acc.Lm >= 0 && atlas.PageUv.TryGetValue(acc.Lm, out pageUv);
+            if (useAtlas)
+            {
+                for (int i = 0; i < sb.Uv2.Count; i++)
+                {
+                    Vector2 u = sb.Uv2[i];
+                    sb.Uv2[i] = new Vector2(pageUv.Offset.X + u.X * pageUv.Scale.X, pageUv.Offset.Y + u.Y * pageUv.Scale.Y);
+                }
+            }
             var mesh = new ArrayMesh();
             // Decor keeps its authored (potentially lightmapped) look; the window gets the placeholder that the
-            // PortalRenderer material override replaces.
+            // PortalRenderer material override replaces. Reuse the packed lightmap atlas when present instead
+            // of re-decoding/uploading standalone 2048x2048 lm_NNNN/deluxemap pages on the main thread.
             PackSurface(mesh, sb, lightmapped: decor && acc.Lm >= 0, withTangents: false, withColor: false);
-            Material decorMat = ResolveSurfaceMaterial(bsp, assets, new SurfaceKey(tex, acc.Lm), mapName, deluxe);
+            SurfaceKey portalMatKey = useAtlas
+                ? new SurfaceKey(tex, AtlasLitKey)
+                : new SurfaceKey(tex, decor ? acc.Lm : -1);
+            Material? cachedPortalMat = null;
+            bool hitPre = prebuiltMaterials is not null && prebuiltMaterials.TryGetValue(portalMatKey, out cachedPortalMat);
+            Material decorMat = hitPre
+                ? cachedPortalMat!
+                : useAtlas
+                    ? ResolveAtlasSurfaceMaterial(bsp, assets, tex, atlas!)
+                    : ResolveSurfaceMaterial(bsp, assets, portalMatKey, mapName, deluxe);
             // The blueedge/rededge RIM is an ADDITIVE glow decal (Q3 `blendfunc GL_SRC_ALPHA GL_ONE`) sitting a
             // hair IN FRONT of the window plane, spanning the whole window. When its blend is lost it compiles
             // to an OPAQUE StandardMaterial3D — a solid near-black quad that covers the portal entirely (THE
             // original "portal shows black" — it predates the portal renderer). Re-impose the authored additive
             // blend on the standard-material fallback path.
             if (decor && decorMat is StandardMaterial3D std
-                && (bsp.Textures[tex].ShaderName ?? "").Replace('\\', '/').ToLowerInvariant().Contains("edge"))
+                && (bsp.Textures[tex].ShaderName ?? "").Replace('\\', '/').ToLowerInvariant().Contains("edge")
+                && (std.BlendMode != BaseMaterial3D.BlendModeEnum.Add || std.ShadingMode != BaseMaterial3D.ShadingModeEnum.Unshaded))
             {
                 std.Transparency = BaseMaterial3D.TransparencyEnum.Alpha;
                 std.BlendMode = BaseMaterial3D.BlendModeEnum.Add;
@@ -917,6 +1617,12 @@ public static class MapLoader
     /// MODE_LIGHTDIRECTIONMAP_MODELSPACE); every lightmapped surface requests it, and the deluxe diffuse
     /// path is its only consumer.
     /// </summary>
+    private const uint MegaCustomFormatFlags =
+        ((uint)Mesh.ArrayCustomFormat.RgbaFloat << (int)Mesh.ArrayFormat.FormatCustom0Shift)
+        | (uint)Mesh.ArrayFormat.FormatCustom0
+        | ((uint)Mesh.ArrayCustomFormat.RgbaFloat << (int)Mesh.ArrayFormat.FormatCustom1Shift)
+        | (uint)Mesh.ArrayFormat.FormatCustom1;
+
     private static Godot.Collections.Array BuildSurfaceArrays(SurfaceBuilder sb, bool lightmapped,
         bool withTangents, bool withColor, out Mesh.ArrayFormat extraFlags)
     {
@@ -937,12 +1643,7 @@ public static class MapLoader
         {
             arrays[(int)Mesh.ArrayType.Custom0] = sb.Custom0.ToArray();
             arrays[(int)Mesh.ArrayType.Custom1] = sb.Custom1.ToArray();
-            const uint customFmt =
-                ((uint)Mesh.ArrayCustomFormat.RgbaFloat << (int)Mesh.ArrayFormat.FormatCustom0Shift)
-                | (uint)Mesh.ArrayFormat.FormatCustom0
-                | ((uint)Mesh.ArrayCustomFormat.RgbaFloat << (int)Mesh.ArrayFormat.FormatCustom1Shift)
-                | (uint)Mesh.ArrayFormat.FormatCustom1;
-            extraFlags = (Mesh.ArrayFormat)customFmt;
+            extraFlags = (Mesh.ArrayFormat)MegaCustomFormatFlags;
         }
         else
         {
@@ -951,14 +1652,74 @@ public static class MapLoader
         return arrays;
     }
 
-    private static void PackSurface(ArrayMesh mesh, SurfaceBuilder sb, bool lightmapped,
-        bool withTangents = false, bool withColor = false)
+    internal readonly struct PackedSurfaceData
     {
-        Godot.Collections.Array arrays = BuildSurfaceArrays(sb, lightmapped, withTangents, withColor, out Mesh.ArrayFormat extraFlags);
-        if (extraFlags != 0)
-            mesh.AddSurfaceFromArrays(Mesh.PrimitiveType.Triangles, arrays, null, null, extraFlags);
+        public readonly Vector3[] Positions;
+        public readonly Vector3[] Normals;
+        public readonly Vector2[] Uvs;
+        public readonly Vector2[]? Uv2;
+        public readonly float[]? Tangents;
+        public readonly Color[]? Colors;
+        public readonly float[]? Custom0;
+        public readonly float[]? Custom1;
+        public readonly int[] Indices;
+
+        public PackedSurfaceData(Vector3[] positions, Vector3[] normals, Vector2[] uvs,
+            Vector2[]? uv2, float[]? tangents, Color[]? colors, float[]? custom0, float[]? custom1, int[] indices)
+        {
+            Positions = positions;
+            Normals = normals;
+            Uvs = uvs;
+            Uv2 = uv2;
+            Tangents = tangents;
+            Colors = colors;
+            Custom0 = custom0;
+            Custom1 = custom1;
+            Indices = indices;
+        }
+    }
+
+    private static PackedSurfaceData PreparePackedSurface(SurfaceBuilder sb, bool lightmapped,
+        bool withTangents, bool withColor)
+    {
+        bool hasCustom = sb.Custom0 is { Count: > 0 } && sb.Custom1 is { Count: > 0 };
+        return new PackedSurfaceData(
+            sb.Positions.ToArray(),
+            sb.Normals.ToArray(),
+            sb.Uvs.ToArray(),
+            lightmapped ? sb.Uv2.ToArray() : null,
+            withTangents ? (sb.Tangents is { Count: > 0 } ? sb.Tangents.ToArray() : BuildTangents(sb)) : null,
+            withColor ? sb.Colors.ToArray() : null,
+            hasCustom ? sb.Custom0!.ToArray() : null,
+            hasCustom ? sb.Custom1!.ToArray() : null,
+            sb.Indices.ToArray());
+    }
+
+    private static void AddPackedSurface(ArrayMesh mesh, in PackedSurfaceData data)
+    {
+        var arrays = new Godot.Collections.Array();
+        arrays.Resize((int)Mesh.ArrayType.Max);
+        arrays[(int)Mesh.ArrayType.Vertex] = data.Positions;
+        arrays[(int)Mesh.ArrayType.Normal] = data.Normals;
+        arrays[(int)Mesh.ArrayType.TexUV] = data.Uvs;
+        if (data.Uv2 is not null)
+            arrays[(int)Mesh.ArrayType.TexUV2] = data.Uv2;
+        if (data.Tangents is not null)
+            arrays[(int)Mesh.ArrayType.Tangent] = data.Tangents;
+        if (data.Colors is not null)
+            arrays[(int)Mesh.ArrayType.Color] = data.Colors;
+        arrays[(int)Mesh.ArrayType.Index] = data.Indices;
+
+        if (data.Custom0 is not null && data.Custom1 is not null)
+        {
+            arrays[(int)Mesh.ArrayType.Custom0] = data.Custom0;
+            arrays[(int)Mesh.ArrayType.Custom1] = data.Custom1;
+            mesh.AddSurfaceFromArrays(Mesh.PrimitiveType.Triangles, arrays, null, null, (Mesh.ArrayFormat)MegaCustomFormatFlags);
+        }
         else
+        {
             mesh.AddSurfaceFromArrays(Mesh.PrimitiveType.Triangles, arrays);
+        }
         // Keep `arrays` reachable until the engine has returned. The binding hands the engine the array's
         // native handle WITHOUT taking a reference, then allocates its two default arguments (an empty
         // blend-shape array and an empty LOD dictionary) before making the call. In optimised code `arrays`
@@ -968,6 +1729,13 @@ public static class MapLoader
         // surface of that cell is drawn with its neighbour's material. (Never in a Debug build, where a
         // local lives to the end of its method.)
         GC.KeepAlive(arrays);
+    }
+
+    private static void PackSurface(ArrayMesh mesh, SurfaceBuilder sb, bool lightmapped,
+        bool withTangents = false, bool withColor = false)
+    {
+        PackedSurfaceData data = PreparePackedSurface(sb, lightmapped, withTangents, withColor);
+        AddPackedSurface(mesh, in data);
     }
 
     /// <summary>
@@ -1132,7 +1900,8 @@ public static class MapLoader
     public static bool PieceBuild { get; set; }
 
     private static LightmapAtlas? BuildLightmapAtlas(BspData bsp, AssetSystem assets, string mapName,
-        bool deluxe, IEnumerable<SurfaceKey> usedKeys)
+        bool deluxe, IEnumerable<SurfaceKey> usedKeys, PreparedLightmapPages? preloaded = null,
+        bool useSharedAtlases = true)
     {
         // Distinct used pages, ordered for a deterministic layout.
         var pages = new List<int>();
@@ -1143,7 +1912,7 @@ public static class MapLoader
             return null;
         pages.Sort();
 
-        if (SharedLightmapAtlases is { } shared)
+        if (useSharedAtlases && SharedLightmapAtlases is { } shared)
         {
             foreach (object candidate in shared)
             {
@@ -1157,27 +1926,104 @@ public static class MapLoader
             }
         }
 
-        // Load every page as a CPU Image (internal lump bytes or the external lm_NNNN file).
-        var pageImages = new Dictionary<int, Image>();
-        var deluxeImages = new Dictionary<int, Image>();
-        int maxW = 0, maxH = 0;
-        foreach (int k in pages)
+        // Fast path: if PreloadExternalLightmaps already packed, gutter-blitted, and uploaded the exact atlas
+        // off-thread (and covers every page used by this build), reuse the finished GPU textures directly.
+        if (preloaded is not null && preloaded.Deluxe == deluxe
+            && (preloaded.PackedAtlasTexture is not null || preloaded.PackedAtlasImage is not null)
+            && preloaded.PackedPageUv is not null)
         {
-            Image? img = LoadLightmapImage(bsp, assets, k, mapName, deluxe);
+            bool covers = true;
+            for (int i = 0; i < pages.Count; i++)
+                if (!preloaded.PackedPageUv.ContainsKey(pages[i])) { covers = false; break; }
+            if (covers)
+            {
+                var fastAtlas = new LightmapAtlas();
+                foreach (var kv in preloaded.PackedPageUv)
+                    fastAtlas.PageUv[kv.Key] = kv.Value;
+                fastAtlas.Lightmap = preloaded.PackedAtlasTexture ?? ImageTexture.CreateFromImage(preloaded.PackedAtlasImage!);
+                if (preloaded.PackedAtlasImage is { } paImg)
+                {
+                    fastAtlas.AtlasWidth = paImg.GetWidth();
+                    fastAtlas.AtlasHeight = paImg.GetHeight();
+                }
+                else
+                {
+                    fastAtlas.AtlasWidth = fastAtlas.Lightmap.GetWidth();
+                    fastAtlas.AtlasHeight = fastAtlas.Lightmap.GetHeight();
+                }
+                if (preloaded.PackedDeluxeTexture is not null || preloaded.PackedDeluxeImage is not null)
+                {
+                    fastAtlas.Deluxe = preloaded.PackedDeluxeTexture ?? ImageTexture.CreateFromImage(preloaded.PackedDeluxeImage!);
+                    if (VortexArena.Game.Client.DpDynamicLightBuffer.UseTierSplit && preloaded.PackedDeluxeImage is { } pdImg)
+                        fastAtlas.DeluxeRawBytes = pdImg.GetData();
+                }
+                if (useSharedAtlases)
+                    SharedLightmapAtlases?.Add(fastAtlas);
+                return fastAtlas;
+            }
+        }
+
+        // Load every page as a CPU Image (reusing preloaded pages if supplied, else decoding in parallel
+        // across CPU cores when LoadImageCache isn't active).
+        var pageImages = new Dictionary<int, Image>(pages.Count);
+        var deluxeImages = new Dictionary<int, Image>(deluxe ? pages.Count : 0);
+        int maxW = 0, maxH = 0;
+
+        bool canParallel = assets.LoadImageCache is null && pages.Count >= 2;
+        var loadedPages = new Image?[pages.Count];
+        var loadedDeluxe = deluxe ? new Image?[pages.Count] : null;
+        bool usePreloaded = preloaded is not null && preloaded.Deluxe == deluxe;
+
+        void LoadPageSlot(int slot)
+        {
+            int k = pages[slot];
+            Image? img = null;
+            if (usePreloaded)
+                preloaded!.Pages.TryGetValue(k, out img);
             if (img is null)
-                continue; // a missing page keeps its surfaces on the degrade path below
-            if (img.GetFormat() != Image.Format.Rgb8)
-                img.Convert(Image.Format.Rgb8);
+            {
+                img = LoadLightmapImage(bsp, assets, k, mapName, deluxe);
+                if (img is not null)
+                {
+                    if (img.IsCompressed()) img.Decompress();
+                    if (img.GetFormat() != Image.Format.Rgb8) img.Convert(Image.Format.Rgb8);
+                }
+            }
+            loadedPages[slot] = img;
+
+            if (img is not null && deluxe)
+            {
+                Image? dimg = null;
+                if (usePreloaded)
+                    preloaded!.DeluxePages.TryGetValue(k, out dimg);
+                if (dimg is null)
+                {
+                    dimg = LoadDeluxemapImage(bsp, assets, k, mapName);
+                    if (dimg is not null)
+                    {
+                        if (dimg.IsCompressed()) dimg.Decompress();
+                        if (dimg.GetFormat() != Image.Format.Rgb8) dimg.Convert(Image.Format.Rgb8);
+                    }
+                }
+                loadedDeluxe![slot] = dimg;
+            }
+        }
+
+        if (canParallel)
+            System.Threading.Tasks.Parallel.For(0, pages.Count, LoadPageSlot);
+        else
+            for (int i = 0; i < pages.Count; i++) LoadPageSlot(i);
+
+        for (int i = 0; i < pages.Count; i++)
+        {
+            Image? img = loadedPages[i];
+            if (img is null) continue;
+            int k = pages[i];
             pageImages[k] = img;
             maxW = Math.Max(maxW, img.GetWidth());
             maxH = Math.Max(maxH, img.GetHeight());
-
-            if (deluxe && LoadDeluxemapImage(bsp, assets, k, mapName) is { } dimg)
-            {
-                if (dimg.GetFormat() != Image.Format.Rgb8)
-                    dimg.Convert(Image.Format.Rgb8);
+            if (loadedDeluxe is not null && loadedDeluxe[i] is { } dimg)
                 deluxeImages[k] = dimg;
-            }
         }
         if (pageImages.Count == 0)
             return null;
@@ -1223,9 +2069,11 @@ public static class MapLoader
         if (deluxeImg is not null)
         {
             atlas.Deluxe = ImageTexture.CreateFromImage(deluxeImg);
-            atlas.DeluxeRawBytes = deluxeImg.GetData();
+            if (VortexArena.Game.Client.DpDynamicLightBuffer.UseTierSplit)
+                atlas.DeluxeRawBytes = deluxeImg.GetData();
         }
-        SharedLightmapAtlases?.Add(atlas);
+        if (useSharedAtlases)
+            SharedLightmapAtlases?.Add(atlas);
         return atlas;
     }
 
@@ -1592,13 +2440,22 @@ public static class MapLoader
         int[][]? faceClusters, float cellSize, out Dictionary<CellKey, HashSet<int>> cellClusters)
     {
         var cells = new Dictionary<CellKey, Dictionary<SurfaceKey, SurfaceBuilder>>();
-        var remap = new Dictionary<(CellKey Cell, int OldIndex), int>();   // vertex dedup per source bucket
         cellClusters = new Dictionary<CellKey, HashSet<int>>();
+
+        // Bucket triangles per cell for each source surface, then remap vertices with a reusable O(1) stamp
+        // array instead of hashing (CellKey, int) tuples into a Dictionary on every vertex reference.
+        var cellTriLists = new Dictionary<CellKey, List<int>>(32);
+        var triListPool = new Stack<List<int>>(32);
+        int[] remapStamp = Array.Empty<int>();
+        int[] remapIndex = Array.Empty<int>();
+        int stamp = 0;
+        float invCell = 1f / cellSize;
 
         foreach (var kv in surfaces)
         {
             SurfaceBuilder src = kv.Value;
-            if (src.Indices.Count == 0)
+            int idxCount = src.Indices.Count;
+            if (idxCount == 0)
                 continue;
 
             // Merge lightmapped pages onto the atlas key when this page made it into the atlas.
@@ -1611,54 +2468,117 @@ public static class MapLoader
                 uv = pageUv;
             }
 
-            remap.Clear();
-            bool hasColor = src.Colors.Count > 0;
-            for (int i = 0; i + 2 < src.Indices.Count; i += 3)
+            // Pass 1: bin this surface's triangles by spatial cell (preserving exact triangle order per cell).
+            List<Vector3> srcPos = src.Positions;
+            List<int> srcIdx = src.Indices;
+            for (int i = 0; i + 2 < idxCount; i += 3)
             {
-                int a = src.Indices[i], b = src.Indices[i + 1], c = src.Indices[i + 2];
-                Vector3 centroid = (src.Positions[a] + src.Positions[b] + src.Positions[c]) / 3f;
+                int a = srcIdx[i], b = srcIdx[i + 1], c = srcIdx[i + 2];
+                Vector3 pa = srcPos[a], pb = srcPos[b], pc = srcPos[c];
+                const float third = 1f / 3f;
                 var cell = new CellKey(
-                    (int)MathF.Floor(centroid.X / cellSize),
-                    (int)MathF.Floor(centroid.Y / cellSize),
-                    (int)MathF.Floor(centroid.Z / cellSize));
+                    (int)MathF.Floor((pa.X + pb.X + pc.X) * third * invCell),
+                    (int)MathF.Floor((pa.Y + pb.Y + pc.Y) * third * invCell),
+                    (int)MathF.Floor((pa.Z + pb.Z + pc.Z) * third * invCell));
+
+                if (!cellTriLists.TryGetValue(cell, out List<int>? list))
+                {
+                    list = triListPool.Count > 0 ? triListPool.Pop() : new List<int>(64);
+                    cellTriLists[cell] = list;
+                }
+                list.Add(i);
+            }
+
+            // Ensure flat O(1) vertex-remap buffers cover this surface's vertex count.
+            int vertCount = srcPos.Count;
+            if (remapStamp.Length < vertCount)
+            {
+                int newLen = Math.Max(vertCount, remapStamp.Length * 2);
+                remapStamp = new int[newLen];
+                remapIndex = new int[newLen];
+                stamp = 0;
+            }
+
+            bool hasColor = src.Colors.Count > 0;
+            bool hasUv2 = src.Uv2.Count > 0;
+            List<Vector3> srcNorm = src.Normals;
+            List<Vector2> srcUv = src.Uvs;
+            List<Vector2> srcUv2 = src.Uv2;
+            List<Color> srcCol = src.Colors;
+            List<int> srcTriFaces = src.TriangleFaces;
+
+            // Pass 2: emit each touched cell's triangles with O(1) vertex deduplication.
+            foreach (var cellEntry in cellTriLists)
+            {
+                CellKey cell = cellEntry.Key;
+                List<int> triOffsets = cellEntry.Value;
 
                 if (!cells.TryGetValue(cell, out Dictionary<SurfaceKey, SurfaceBuilder>? cellSurfaces))
                     cells[cell] = cellSurfaces = new Dictionary<SurfaceKey, SurfaceBuilder>();
                 if (!cellSurfaces.TryGetValue(targetKey, out SurfaceBuilder? dst))
                     cellSurfaces[targetKey] = dst = new SurfaceBuilder();
 
-                // (§12.8) Record which visibility clusters this cell's geometry occupies — the per-frame PVS
-                // culler shows a cell iff ANY of its clusters is potentially visible from the camera's cluster
-                // (the map compiler's own conservative vis; per-cell union = strictly MORE conservative than
-                // DP's per-face culling, so nothing DP would draw is ever hidden). The cluster set per triangle
-                // is DP's EXACT per-surface vis: the union of clusters of every leaf that references the source
-                // face (lump-5 leaffaces; see BspPvs.BuildFaceClusterSets). This replaces the old point-sampling
-                // (centroid → FindLeaf) which mislabeled ~10% of triangles whose centroid landed on the surface
-                // boundary in solid — whole cells then winked out to the skybox. A face referenced only by solid
-                // leaves contributes nothing; a cell with NO clusters is treated always-visible by the culler.
+                HashSet<int>? clusterSet = null;
                 if (faceClusters is not null)
+                    cellClusters.TryGetValue(cell, out clusterSet);
+
+                if (++stamp == 0)
                 {
-                    int tri = i / 3;
-                    int face = tri < src.TriangleFaces.Count ? src.TriangleFaces[tri] : -1;
-                    if (face >= 0 && face < faceClusters.Length)
-                    {
-                        int[] clusters = faceClusters[face];
-                        if (clusters.Length > 0)
-                        {
-                            if (!cellClusters.TryGetValue(cell, out HashSet<int>? set))
-                                cellClusters[cell] = set = new HashSet<int>();
-                            foreach (int cl in clusters)
-                                set.Add(cl);
-                        }
-                    }
+                    Array.Clear(remapStamp, 0, remapStamp.Length);
+                    stamp = 1;
                 }
 
-                int triFace = (i / 3) < src.TriangleFaces.Count ? src.TriangleFaces[i / 3] : -1;
-                dst.Indices.Add(CopyVertex(src, dst, a, cell, remap, uv, hasColor));
-                dst.Indices.Add(CopyVertex(src, dst, b, cell, remap, uv, hasColor));
-                dst.Indices.Add(CopyVertex(src, dst, c, cell, remap, uv, hasColor));
-                dst.TriangleFaces.Add(triFace);
+                int lastFace = -1;
+                for (int t = 0; t < triOffsets.Count; t++)
+                {
+                    int i = triOffsets[t];
+                    int tri = i / 3;
+                    int triFace = tri < srcTriFaces.Count ? srcTriFaces[tri] : -1;
+                    if (faceClusters is not null && triFace != lastFace && triFace >= 0 && triFace < faceClusters.Length)
+                    {
+                        lastFace = triFace;
+                        int[] clusters = faceClusters[triFace];
+                        if (clusters.Length > 0)
+                        {
+                            clusterSet ??= cellClusters[cell] = new HashSet<int>();
+                            for (int ci = 0; ci < clusters.Length; ci++)
+                                clusterSet.Add(clusters[ci]);
+                        }
+                    }
+
+                    for (int corner = 0; corner < 3; corner++)
+                    {
+                        int v = srcIdx[i + corner];
+                        int mapped;
+                        if (remapStamp[v] == stamp)
+                        {
+                            mapped = remapIndex[v];
+                        }
+                        else
+                        {
+                            mapped = dst.Positions.Count;
+                            dst.Positions.Add(srcPos[v]);
+                            dst.Normals.Add(srcNorm[v]);
+                            dst.Uvs.Add(srcUv[v]);
+                            if (hasUv2 && v < srcUv2.Count)
+                            {
+                                Vector2 u = srcUv2[v];
+                                dst.Uv2.Add(new Vector2(uv.Offset.X + u.X * uv.Scale.X, uv.Offset.Y + u.Y * uv.Scale.Y));
+                            }
+                            if (hasColor && v < srcCol.Count)
+                                dst.Colors.Add(srcCol[v]);
+                            remapStamp[v] = stamp;
+                            remapIndex[v] = mapped;
+                        }
+                        dst.Indices.Add(mapped);
+                    }
+                    dst.TriangleFaces.Add(triFace);
+                }
+
+                triOffsets.Clear();
+                triListPool.Push(triOffsets);
             }
+            cellTriLists.Clear();
         }
         return cells;
     }
@@ -1671,6 +2591,8 @@ public static class MapLoader
     /// coarser cell instead (0 = off: every material gets a surface in every grid cell it touches, the
     /// behaviour before 2026-11-19). Read at map load, like the cell size.
     /// </summary>
+    internal static int ReadCellMergeTriangles() => ResolveCellMergeTriangles();
+
     private static int ResolveCellMergeTriangles()
     {
         const int fallback = 256;
@@ -1956,7 +2878,7 @@ public static class MapLoader
 
                 // Build tight power-of-4 capacity tiers (< 75% of full) initialized with zero indices so GPU vertex
                 // processing never pays for tens of thousands of trailing degenerate triangles on large streams.
-                ReadOnlySpan<int> tierTriCaps = stackalloc int[] { 128, 512, 2048, 8192 };
+                ReadOnlySpan<int> tierTriCaps = [128, 512, 2048, 8192];
                 int totalTris = flatArr.Length / 3;
                 var tiers = new List<BspPvsIndexWorld.Tier>(5);
                 for (int tc = 0; tc < tierTriCaps.Length; tc++)
@@ -2141,28 +3063,6 @@ public static class MapLoader
         foreach (CellKey cell in alwaysShown)
             cellClusters.Remove(cell);
         return moved;
-    }
-
-    /// <summary>Copy one vertex from a source bucket into a cell's target builder (memoized per
-    /// (cell, source index)), remapping UV2 into atlas space on the way.</summary>
-    private static int CopyVertex(SurfaceBuilder src, SurfaceBuilder dst, int index, CellKey cell,
-        Dictionary<(CellKey, int), int> remap, (Vector2 Offset, Vector2 Scale) uv, bool hasColor)
-    {
-        if (remap.TryGetValue((cell, index), out int mapped))
-            return mapped;
-        int n = dst.Positions.Count;
-        dst.Positions.Add(src.Positions[index]);
-        dst.Normals.Add(src.Normals[index]);
-        dst.Uvs.Add(src.Uvs[index]);
-        if (index < src.Uv2.Count)
-        {
-            Vector2 v = src.Uv2[index];
-            dst.Uv2.Add(uv.Offset + new Vector2(v.X * uv.Scale.X, v.Y * uv.Scale.Y));
-        }
-        if (hasColor && index < src.Colors.Count)
-            dst.Colors.Add(src.Colors[index]);
-        remap[(cell, index)] = n;
-        return n;
     }
 
     /// <summary>A legacy session's gloss takes the shader's dpglossexponentmod and dpglossintensitymod, as
@@ -2363,8 +3263,9 @@ public static class MapLoader
         if (!AllFaceLightmapIndicesEven(bsp))
             return false;                       // an odd lightmap index means lm_0001 is a real lightmap page
         // DP keeps deluxemapping when the paired page exists and is not a blank q3map2 pad.
-        Texture2D? d1 = assets.LoadTexture($"maps/{ExternalLightmapBaseName(mapName)}/lm_0001");
-        return d1 is not null && !IsTextureNearBlack(d1);
+        // Decode as a CPU Image (no wasted standalone GPU texture upload or GPU readback, and thread-safe).
+        Image? d1 = assets.LoadImage($"maps/{ExternalLightmapBaseName(mapName)}/lm_0001");
+        return d1 is not null && !IsImageNearBlack(d1);
     }
 
     /// <summary>True if no face references an ODD lightmap index (which would make lm_0001 a real lightmap page,
@@ -2382,11 +3283,8 @@ public static class MapLoader
     /// light-direction page (a real deluxe page encodes directions around (128,128,255)). Sampled sparsely; an
     /// unreadable image is assumed real (returns false) so a decode quirk never silently drops deluxe lighting.
     /// </summary>
-    private static bool IsTextureNearBlack(Texture2D tex)
+    private static bool IsImageNearBlack(Image img)
     {
-        Image img = tex.GetImage();
-        if (img is null)
-            return false;
         if (img.IsCompressed())
             img.Decompress();
         int w = img.GetWidth(), h = img.GetHeight();
@@ -2433,7 +3331,7 @@ public static class MapLoader
     /// real geometry and over-cull. Translucent, liquid, nonsolid (grates/fences), sky and nodraw surfaces are
     /// excluded so nothing visible THROUGH them is wrongly hidden. Returns null when nothing qualifies.
     /// </summary>
-    private static Occluder3D? BuildWorldOccluder(BspData bsp, AssetSystem assets,
+    private static (Vector3[]? Verts, int[]? Indices) BuildWorldOccluderArrays(BspData bsp, AssetSystem assets,
         Dictionary<SurfaceKey, SurfaceBuilder> surfaces)
     {
         var verts = new List<Vector3>();
@@ -2471,11 +3369,20 @@ public static class MapLoader
             }
         }
         if (indices.Count == 0)
+            return (null, null);
+        return (verts.ToArray(), indices.ToArray());
+    }
+
+    private static Occluder3D? BuildWorldOccluder(BspData bsp, AssetSystem assets,
+        Dictionary<SurfaceKey, SurfaceBuilder> surfaces)
+    {
+        (Vector3[]? verts, int[]? indices) = BuildWorldOccluderArrays(bsp, assets, surfaces);
+        if (verts is null || indices is null)
             return null;
 
         var occ = new ArrayOccluder3D();
-        occ.SetArrays(verts.ToArray(), indices.ToArray());
-        GD.Print($"[MapLoader] occluder: {verts.Count} verts / {indices.Count / 3} tris (structural Polygon >=512qu2, r_occlusion_cull A/B)");
+        occ.SetArrays(verts, indices);
+        GD.Print($"[MapLoader] occluder: {verts.Length} verts / {indices.Length / 3} tris (structural Polygon >=512qu2, r_occlusion_cull A/B)");
         return occ;
     }
 

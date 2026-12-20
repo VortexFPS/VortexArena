@@ -40,15 +40,110 @@ public static class Md3Builder
     /// </param>
     /// <param name="framegroups">Optional clip ranges from a <c>.framegroups</c> sidecar (else one full-range clip).</param>
     /// <returns>An <see cref="Md3Morph"/> (a <see cref="Node3D"/>) ready to add to the scene.</returns>
+    /// <summary>
+    /// Pre-packed pure-C# frame-0 surface buffers computed off-thread in <see cref="PrepareFrame0"/>, plus the
+    /// shared GPU <see cref="ArrayMesh"/> populated on the first main-thread build (marked shared via
+    /// <see cref="IqmBuilder.MarkShared"/> so individual instance teardowns never dispose it).
+    /// </summary>
+    public sealed class SharedFrame0Geometry
+    {
+        public PreparedSurface[]? Surfaces;
+        public ArrayMesh? Mesh;
+    }
+
+    public readonly record struct PreparedSurface(
+        int SurfaceIndex,
+        Vector3[] Positions,
+        Vector3[] Normals,
+        Vector2[] Uvs,
+        int[] Indices,
+        float[]? Custom0,
+        float[]? Custom1,
+        Mesh.ArrayFormat Flags);
+
+    /// <summary>OFF-THREAD-SAFE: precompute frame 0's Godot-space positions, normals, UVs, indices, and
+    /// autosprite custom attributes for every visible surface of <paramref name="md3"/>.</summary>
+    public static PreparedSurface[] PrepareFrame0(Md3Data md3, AssetSystem? assets, SkinFile? skin = null)
+    {
+        var list = new List<PreparedSurface>(md3.Surfaces.Length);
+        for (int si = 0; si < md3.Surfaces.Length; si++)
+        {
+            Md3Surface surface = md3.Surfaces[si];
+            string shader = surface.Shaders.Length > 0 ? surface.Shaders[0] : surface.Name;
+            if (skin is not null && skin.MeshToTexture.TryGetValue(surface.Name, out string? remap))
+            {
+                if (SkinFile.IsNoDraw(remap))
+                    continue;
+                if (!string.IsNullOrEmpty(remap))
+                    shader = remap;
+            }
+            int vcount = surface.VertexCount;
+            if (vcount <= 0 || surface.Triangles.Length == 0 || surface.FrameVertices.Length == 0)
+                continue;
+            Md3Vertex[] va = surface.FrameVertices[0];
+            if (va.Length < vcount)
+                continue;
+
+            bool? autospriteAxial = null;
+            if (assets is not null && (vcount & 3) == 0
+                && assets.GetShader(shader) is { } def
+                && ShaderCompiler.AutospriteAxial(def) is bool axial)
+            {
+                autospriteAxial = axial;
+            }
+
+            var positions = new Vector3[vcount];
+            var normals = new Vector3[vcount];
+            var uvs = new Vector2[vcount];
+            System.Numerics.Vector3[]? qpos = autospriteAxial.HasValue ? new System.Numerics.Vector3[vcount] : null;
+
+            for (int v = 0; v < vcount; v++)
+            {
+                System.Numerics.Vector3 p = va[v].Position;
+                System.Numerics.Vector3 nrm = va[v].Normal;
+                if (qpos is not null)
+                    qpos[v] = p;
+                positions[v] = Coords.ToGodot(p);
+                Vector3 gn = Coords.ToGodot(nrm);
+                normals[v] = gn.LengthSquared() > 1e-8f ? gn.Normalized() : Vector3.Up;
+                uvs[v] = v < surface.TexCoords.Length
+                    ? new Vector2(surface.TexCoords[v].X, surface.TexCoords[v].Y)
+                    : Vector2.Zero;
+            }
+
+            var indices = new int[surface.Triangles.Length];
+            for (int i = 0; i < surface.Triangles.Length; i++)
+            {
+                int idx = surface.Triangles[i];
+                indices[i] = (idx >= 0 && idx < vcount) ? idx : 0;
+            }
+
+            float[]? c0 = null, c1 = null;
+            Mesh.ArrayFormat flags = 0;
+            if (qpos is not null && Md3Morph.BakeAutospriteCustomsInternal(surface, qpos, autospriteAxial!.Value)
+                    is (float[] bc0, float[] bc1))
+            {
+                c0 = bc0;
+                c1 = bc1;
+                flags = (Mesh.ArrayFormat)(
+                    ((ulong)Mesh.ArrayCustomFormat.RgbaFloat << (int)Mesh.ArrayFormat.FormatCustom0Shift) |
+                    ((ulong)Mesh.ArrayCustomFormat.RgbaFloat << (int)Mesh.ArrayFormat.FormatCustom1Shift));
+            }
+            list.Add(new PreparedSurface(si, positions, normals, uvs, indices, c0, c1, flags));
+        }
+        return list.ToArray();
+    }
+
     public static Node3D Build(
         Md3Data md3,
         AssetSystem assets,
         SkinFile? skin = null,
-        IReadOnlyList<FrameGroup>? framegroups = null)
+        IReadOnlyList<FrameGroup>? framegroups = null,
+        SharedFrame0Geometry? sharedFrame0 = null)
     {
         ArgumentNullException.ThrowIfNull(md3);
         var morph = new Md3Morph();
-        morph.Initialize(md3, assets, skin, framegroups);
+        morph.Initialize(md3, assets, skin, framegroups, sharedFrame0);
         return morph;
     }
 
@@ -102,6 +197,7 @@ public partial class Md3Morph : Node3D
     private SkinFile? _skin;
     private MeshInstance3D _mesh = null!;
     private Node3D _tagsRoot = null!;
+    private Md3Builder.SharedFrame0Geometry? _sharedFrame0;
 
     // Resolved per-surface materials (null = hidden via skin nodraw, surface skipped).
     // autospriteAxial: null = ordinary surface; false/true = the shader carries deformVertexes
@@ -154,11 +250,13 @@ public partial class Md3Morph : Node3D
     //  Construction
     // ===============================================================================================
 
-    internal void Initialize(Md3Data md3, AssetSystem? assets, SkinFile? skin, IReadOnlyList<FrameGroup>? framegroups)
+    internal void Initialize(Md3Data md3, AssetSystem? assets, SkinFile? skin, IReadOnlyList<FrameGroup>? framegroups,
+        Md3Builder.SharedFrame0Geometry? sharedFrame0 = null)
     {
         _md3 = md3 ?? throw new ArgumentNullException(nameof(md3));
         _assets = assets;
         _skin = skin;
+        _sharedFrame0 = sharedFrame0;
         Name = string.IsNullOrEmpty(md3.Name) ? "Md3Model" : SanitizeName(md3.Name);
 
         ResolveSurfaces(skin);
@@ -170,11 +268,9 @@ public partial class Md3Morph : Node3D
 
         RegisterClips(framegroups);
 
-        // Show frame 0 to start.
-        ApplyFrame(0, 0, 0f);
-
         // Default to the first registered clip if any (idle preferred), else hold frame 0.
         // Static 1-frame MD3 models never animate — skip redundant Play() + ApplyFrame(0,0,0) and keep _Process off.
+        // Avoid building frame 0 twice when Play() immediately applies the initial clip frame.
         if (_md3.FrameCount <= 1)
         {
             SetPlaying(false);
@@ -184,6 +280,10 @@ public partial class Md3Morph : Node3D
         else if (_clips.Count > 0)
         {
             foreach (Clip c in _clips.Values) { Play(c.Name); break; }
+        }
+        else
+        {
+            ApplyFrame(0, 0, 0f);
         }
     }
 
@@ -327,7 +427,7 @@ public partial class Md3Morph : Node3D
         _current = clip;
         _hasClip = true;
         _playhead = 0f;
-        SetPlaying(true);
+        SetPlaying(_md3.FrameCount > 1 && clip.FrameCount > 1);
         ApplyFrame(clip.FirstFrame, clip.FirstFrame, 0f);
         return true;
     }
@@ -380,6 +480,13 @@ public partial class Md3Morph : Node3D
         _surfaces[surface] = (s, material, visible, autosprite);
         if (!visible || _mesh?.Mesh is not ArrayMesh mesh)
             return;
+        // Never mutate a shared cached frame-0 ArrayMesh; materialize a private mesh on first override.
+        if (_sharedFrame0 is not null && ReferenceEquals(mesh, _sharedFrame0.Mesh))
+        {
+            _sharedFrame0 = null;
+            ApplyFrame(0, 0, 0f);
+            return;
+        }
         // The mesh's surfaces are the visible, non-empty ones in order.
         int index = 0;
         for (int i = 0; i < surface; i++)
@@ -476,14 +583,76 @@ public partial class Md3Morph : Node3D
     /// </summary>
     private void ApplyFrame(int frameA, int frameB, float t)
     {
+        // Fast path for static/initial frame 0: reuse the shared cached ArrayMesh (or build it once from
+        // off-thread pre-packed vertex/index buffers) instead of re-converting every vertex on the main thread.
+        if (frameA == 0 && frameB == 0 && t == 0f && _sharedFrame0 is { } shared)
+        {
+            if (shared.Mesh is { } cached && GodotObject.IsInstanceValid(cached))
+            {
+                _mesh.Mesh = cached;
+                PoseTags(0, 0, 0f);
+                return;
+            }
+            if (shared.Surfaces is { } prepacked)
+            {
+                var fastMesh = new ArrayMesh();
+                int sIdx = 0;
+                for (int i = 0; i < prepacked.Length; i++)
+                {
+                    Md3Builder.PreparedSurface ps = prepacked[i];
+                    if ((uint)ps.SurfaceIndex >= (uint)_surfaces.Count)
+                        continue;
+                    var (_, mat, vis, asAxial) = _surfaces[ps.SurfaceIndex];
+                    if (!vis)
+                        continue;
+
+                    var arrays = new Godot.Collections.Array();
+                    arrays.Resize((int)Mesh.ArrayType.Max);
+                    arrays[(int)Mesh.ArrayType.Vertex] = ps.Positions;
+                    arrays[(int)Mesh.ArrayType.Normal] = ps.Normals;
+                    arrays[(int)Mesh.ArrayType.TexUV] = ps.Uvs;
+                    arrays[(int)Mesh.ArrayType.Index] = ps.Indices;
+                    Mesh.ArrayFormat flags = 0;
+                    if (asAxial.HasValue && ps.Custom0 is not null && ps.Custom1 is not null)
+                    {
+                        arrays[(int)Mesh.ArrayType.Custom0] = ps.Custom0;
+                        arrays[(int)Mesh.ArrayType.Custom1] = ps.Custom1;
+                        flags = ps.Flags;
+                    }
+                    fastMesh.AddSurfaceFromArrays(Mesh.PrimitiveType.Triangles, arrays, null, null, flags);
+                    GC.KeepAlive(arrays);
+                    if (mat is not null)
+                        fastMesh.SurfaceSetMaterial(sIdx, mat);
+                    sIdx++;
+                }
+                IqmBuilder.MarkShared(fastMesh);
+                shared.Mesh = fastMesh;
+                _mesh.Mesh = fastMesh;
+                PoseTags(0, 0, 0f);
+                return;
+            }
+        }
+
         if (frameA == frameB && t <= 0f && _assets is not null)
         {
-            _mesh.Mesh = _assets.GetOrBuildStaticMd3Mesh(_md3, _skin, frameA, withAutosprite: true,
+            ArrayMesh cachedMesh = _assets.GetOrBuildStaticMd3Mesh(_md3, _skin, frameA, withAutosprite: true,
                 () => BuildFrameMesh(frameA, frameA, 0f));
+            if (frameA == 0 && _sharedFrame0 is { } shareTarget0)
+            {
+                IqmBuilder.MarkShared(cachedMesh);
+                shareTarget0.Mesh = cachedMesh;
+            }
+            _mesh.Mesh = cachedMesh;
         }
         else
         {
-            _mesh.Mesh = BuildFrameMesh(frameA, frameB, t);
+            ArrayMesh built = BuildFrameMesh(frameA, frameB, t);
+            if (frameA == 0 && frameB == 0 && t == 0f && _sharedFrame0 is { } shareTarget)
+            {
+                IqmBuilder.MarkShared(built);
+                shareTarget.Mesh = built;
+            }
+            _mesh.Mesh = built;
         }
 
         PoseTags(frameA, frameB, t);
@@ -567,6 +736,7 @@ public partial class Md3Morph : Node3D
                     ((ulong)Mesh.ArrayCustomFormat.RgbaFloat << (int)Mesh.ArrayFormat.FormatCustom1Shift));
             }
             mesh.AddSurfaceFromArrays(Mesh.PrimitiveType.Triangles, arrays, null, null, flags);
+            GC.KeepAlive(arrays);
 
             if (material is not null)
                 mesh.SurfaceSetMaterial(surfaceIndex, material);
@@ -575,6 +745,10 @@ public partial class Md3Morph : Node3D
 
         return mesh;
     }
+
+    internal static (float[], float[])? BakeAutospriteCustomsInternal(
+        Md3Surface surface, System.Numerics.Vector3[] qpos, bool axial)
+        => BakeAutospriteCustoms(surface, qpos, axial);
 
     /// <summary>
     /// Bake the CUSTOM0/1 vertex-attribute arrays for an autosprite surface: per vertex,

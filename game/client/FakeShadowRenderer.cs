@@ -390,6 +390,14 @@ public sealed partial class FakeShadowRenderer : Node3D
     private static ImageTexture? _blobTex;
     private ShaderMaterial? _sharedMat;
 
+    /// <summary>Pre-compile the fake-shadow blob shader off the main load path.</summary>
+    internal static void PrimeShader()
+    {
+        Shader s = _shader ??= new Shader { Code = BlobShaderCode };
+        using var mat = new ShaderMaterial { Shader = s };
+        mat.SetShaderParameter("blob_tex", default);
+    }
+
     /// <summary>Build a 1-instance MultiMeshInstance3D carrying the exact fake-shadow shader + UseColors layout
     /// so <see cref="GpuWarmPass"/> compiles its Vulkan PSO during load.</summary>
     public static MultiMeshInstance3D BuildWarmupInstance()
@@ -449,7 +457,7 @@ void fragment() {
         if (_blobTex is not null)
             return _blobTex;
         const int n = 64;
-        var img = Image.CreateEmpty(n, n, false, Image.Format.Rgba8);
+        var rgba = new byte[n * n * 4];
         for (int y = 0; y < n; y++)
             for (int x = 0; x < n; x++)
             {
@@ -458,8 +466,13 @@ void fragment() {
                 float d = MathF.Sqrt(dx * dx + dy * dy);
                 float a = Math.Clamp(1f - d, 0f, 1f);
                 a = a * a * (3f - 2f * a);   // smoothstep
-                img.SetPixel(x, y, new Color(1f, 1f, 1f, a));
+                int idx = (y * n + x) * 4;
+                rgba[idx] = 255;
+                rgba[idx + 1] = 255;
+                rgba[idx + 2] = 255;
+                rgba[idx + 3] = (byte)Math.Clamp((int)MathF.Round(a * 255f), 0, 255);
             }
+        using var img = Image.CreateFromData(n, n, false, Image.Format.Rgba8, rgba);
         return _blobTex = ImageTexture.CreateFromImage(img);
     }
 

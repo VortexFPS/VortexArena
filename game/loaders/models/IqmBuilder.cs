@@ -106,10 +106,91 @@ public static class IqmBuilder
     /// <see cref="IsShared"/> is the check the per-model teardowns use to skip exactly these resources — the
     /// same exclusion the surface materials and the AnimationLibrary already rely on.
     /// </summary>
+    public readonly record struct PreparedSurface(
+        Vector3[] Positions,
+        Vector3[] Normals,
+        Vector2[] Uvs,
+        int[]? Bones,
+        float[]? Weights,
+        int[] Indices,
+        string MaterialName,
+        string OriginalMaterial,
+        bool Remapped,
+        string SurfaceName);
+
     public sealed class SharedSkinnedGeometry
     {
+        public PreparedSurface[]? PreparedSurfaces;
         public ArrayMesh? Mesh;
         public Skin? Skin;
+    }
+
+    /// <summary>OFF-THREAD-SAFE: pre-pack all visible IQM surfaces (Godot-space positions, normals, UVs,
+    /// skin bones/weights, and rebased indices) so <see cref="BuildMesh"/> on the main thread only calls
+    /// <see cref="ArrayMesh.AddSurfaceFromArrays"/> and resolves materials.</summary>
+    public static PreparedSurface[] PrepareMesh(IqmData iqm, SkinFile? skin)
+    {
+        bool skinned = HasSkinning(iqm);
+        int totalVerts = iqm.Positions.Length;
+        bool haveNormals = iqm.Normals is { Length: > 0 };
+        var list = new List<PreparedSurface>(iqm.Meshes.Length);
+
+        foreach (IqmMesh sub in iqm.Meshes)
+        {
+            int vcount = sub.VertexCount;
+            int first = sub.FirstVertex;
+            if (vcount <= 0 || sub.TriangleCount <= 0)
+                continue;
+            if (first < 0 || first + vcount > totalVerts)
+                continue;
+
+            string? materialName = EffectiveMaterialName(sub, skin, out bool remapped);
+            if (materialName is null)
+                continue;
+
+            var positions = new Vector3[vcount];
+            var normals = new Vector3[vcount];
+            var uvs = new Vector2[vcount];
+            int[]? bones = skinned ? new int[vcount * 4] : null;
+            float[]? weights = skinned ? new float[vcount * 4] : null;
+
+            for (int v = 0; v < vcount; v++)
+            {
+                int g = first + v;
+                positions[v] = Coords.ToGodot(iqm.Positions[g]);
+                if (haveNormals && g < iqm.Normals!.Length)
+                {
+                    Vector3 gn = Coords.ToGodot(iqm.Normals[g]);
+                    normals[v] = gn.LengthSquared() > 1e-12f ? gn.Normalized() : Vector3.Up;
+                }
+                else
+                {
+                    normals[v] = Vector3.Up;
+                }
+                uvs[v] = g < iqm.TexCoords.Length
+                    ? new Vector2(iqm.TexCoords[g].X, iqm.TexCoords[g].Y)
+                    : Vector2.Zero;
+                if (skinned)
+                    FillSkinVertex(iqm, g, v, bones!, weights!);
+            }
+
+            int triStart = sub.FirstTriangle * 3;
+            int triEnd = Math.Min((sub.FirstTriangle + sub.TriangleCount) * 3, iqm.Triangles.Length);
+            var indices = new int[Math.Max(0, triEnd - triStart)];
+            int upper = first + vcount;
+            for (int t = triStart, k = 0; t < triEnd; t++, k++)
+            {
+                int gi = iqm.Triangles[t];
+                indices[k] = (gi >= first && gi < upper) ? (gi - first) : 0;
+            }
+
+            list.Add(new PreparedSurface(
+                positions, normals, uvs, bones, weights, indices,
+                materialName, sub.Material, remapped,
+                string.IsNullOrEmpty(sub.Name) ? $"surface_{list.Count}" : sub.Name));
+        }
+
+        return list.ToArray();
     }
 
     // Instance ids of every resource handed out through a SharedSkinnedGeometry. A HashSet of ids (not the
@@ -142,7 +223,7 @@ public static class IqmBuilder
     /// </summary>
     public static Node3D Build(IqmData iqm, AssetSystem assets, IReadOnlyList<FrameGroup>? framegroups = null,
         SkinFile? skin = null, AnimationLibrary? prebuiltAnims = null, string? prebuiltDefaultClip = null,
-        SharedSkinnedGeometry? shared = null)
+        SharedSkinnedGeometry? shared = null, bool skipAnimations = false)
     {
         ArgumentNullException.ThrowIfNull(iqm);
 
@@ -171,11 +252,14 @@ public static class IqmBuilder
         else
         {
             using (Prof.Sample("iqm.mesh"))
-                meshInstance.Mesh = BuildMesh(iqm, assets, skin);
+                meshInstance.Mesh = shared?.PreparedSurfaces is { } prepped
+                    ? BuildMeshFromPrepared(prepped, assets)
+                    : BuildMesh(iqm, assets, skin);
             if (shared is not null)
             {
                 shared.Mesh = (ArrayMesh)meshInstance.Mesh;
                 MarkShared(shared.Mesh);
+                shared.PreparedSurfaces = null; // GPU mesh now cached; drop CPU staging arrays
             }
         }
 
@@ -199,31 +283,34 @@ public static class IqmBuilder
         meshInstance.Skeleton = meshInstance.GetPathTo(skeleton);
 
         // ---- 3. Animations ---------------------------------------------------------------------------
-        var player = new AnimationPlayer { Name = "AnimationPlayer" };
-        root.AddChild(player);
-        // Bone-track paths are "Skeleton3D:bone" — relative to the MODEL ROOT (Skeleton3D is a child of it),
-        // not the skeleton itself. RootNode must therefore be the model root (= the player's parent).
-        player.RootNode = player.GetPathTo(root);
+        if (!skipAnimations)
+        {
+            var player = new AnimationPlayer { Name = "AnimationPlayer" };
+            root.AddChild(player);
+            // Bone-track paths are "Skeleton3D:bone" — relative to the MODEL ROOT (Skeleton3D is a child of it),
+            // not the skeleton itself. RootNode must therefore be the model root (= the player's parent).
+            player.RootNode = player.GetPathTo(root);
 
-        AnimationLibrary library;
-        string? defaultClip;
-        if (prebuiltAnims is not null)
-        {
-            library = prebuiltAnims;
-            defaultClip = prebuiltDefaultClip;
-        }
-        else
-        {
-            using (Prof.Sample("iqm.anims"))
-                library = BuildAnimationLibrary(iqm, framegroups, out defaultClip);
-        }
-        player.AddAnimationLibrary(LibraryName, library);
+            AnimationLibrary library;
+            string? defaultClip;
+            if (prebuiltAnims is not null)
+            {
+                library = prebuiltAnims;
+                defaultClip = prebuiltDefaultClip;
+            }
+            else
+            {
+                using (Prof.Sample("iqm.anims"))
+                    library = BuildAnimationLibrary(iqm, framegroups, out defaultClip);
+            }
+            player.AddAnimationLibrary(LibraryName, library);
 
-        // Auto-play a sensible default (idle if present, else the first clip) so a freshly built model moves.
-        // With the default (empty) library the play name is just the clip name (no "lib/" prefix).
-        if (defaultClip is not null)
-        {
-            player.Autoplay = string.IsNullOrEmpty(LibraryName) ? defaultClip : $"{LibraryName}/{defaultClip}";
+            // Auto-play a sensible default (idle if present, else the first clip) so a freshly built model moves.
+            // With the default (empty) library the play name is just the clip name (no "lib/" prefix).
+            if (defaultClip is not null)
+            {
+                player.Autoplay = string.IsNullOrEmpty(LibraryName) ? defaultClip : $"{LibraryName}/{defaultClip}";
+            }
         }
 
         return root;
@@ -324,6 +411,41 @@ public static class IqmBuilder
         return buf;
     }
 
+    private static ArrayMesh BuildMeshFromPrepared(PreparedSurface[] surfaces, AssetSystem assets)
+    {
+        var mesh = new ArrayMesh { ResourceName = "IqmMesh" };
+        for (int i = 0; i < surfaces.Length; i++)
+        {
+            PreparedSurface s = surfaces[i];
+            var arrays = new Godot.Collections.Array();
+            arrays.Resize((int)Mesh.ArrayType.Max);
+            arrays[(int)Mesh.ArrayType.Vertex] = s.Positions;
+            arrays[(int)Mesh.ArrayType.Normal] = s.Normals;
+            arrays[(int)Mesh.ArrayType.TexUV] = s.Uvs;
+            if (s.Bones is not null && s.Weights is not null)
+            {
+                arrays[(int)Mesh.ArrayType.Bones] = s.Bones;
+                arrays[(int)Mesh.ArrayType.Weights] = s.Weights;
+            }
+            arrays[(int)Mesh.ArrayType.Index] = s.Indices;
+
+            mesh.AddSurfaceFromArrays(Mesh.PrimitiveType.Triangles, arrays);
+            GC.KeepAlive(arrays);
+
+            Material? material;
+            using (Prof.Sample("iqm.materials"))
+            {
+                material = ResolveMaterialSafe(assets, s.MaterialName);
+                if (s.Remapped && material is not null && ReferenceEquals(material, assets.FallbackMaterial()))
+                    material = ResolveMaterialSafe(assets, s.OriginalMaterial);
+            }
+            if (material is not null)
+                mesh.SurfaceSetMaterial(i, material);
+            mesh.SurfaceSetName(i, s.SurfaceName);
+        }
+        return mesh;
+    }
+
     private static ArrayMesh BuildMesh(IqmData iqm, AssetSystem assets, SkinFile? skin)
     {
         var mesh = new ArrayMesh { ResourceName = "IqmMesh" };
@@ -409,6 +531,7 @@ public static class IqmBuilder
             arrays[(int)Mesh.ArrayType.Index] = indices;
 
             mesh.AddSurfaceFromArrays(Mesh.PrimitiveType.Triangles, arrays);
+            GC.KeepAlive(arrays);
 
             // Resolve and attach the surface material from the (possibly skin-remapped) shader name. If a
             // remap resolved to the magenta fallback (a variant-only name with no shader/texture), keep the
@@ -518,16 +641,22 @@ public static class IqmBuilder
     /// streamer's worker thread inside the parse phase. Building a Resource on a worker and handing it to
     /// the main thread once is the supported Godot threading pattern (one thread at a time).
     /// </summary>
+    /// <summary>Serializes Godot <see cref="Animation"/>/<see cref="AnimationLibrary"/>/<see cref="NodePath"/>
+    /// construction across load worker threads while allowing pure-C# matrix math to run in parallel.</summary>
+    internal static readonly object GodotAnimGate = new();
+
     public static AnimationLibrary BuildAnimationLibrary(
         IqmData iqm, IReadOnlyList<FrameGroup>? framegroups, out string? defaultClip)
     {
         defaultClip = null;
-        var library = new AnimationLibrary();
         IqmFrame[] frames = iqm.Frames;
         string[] boneNames = BoneNames(iqm);
         int boneCount = boneNames.Length;
         if (frames.Length == 0 || boneCount == 0)
-            return library; // static model: no clips, the rest pose stands.
+        {
+            lock (GodotAnimGate)
+                return new AnimationLibrary(); // static model: no clips, the rest pose stands.
+        }
 
         // Build the working clip list: framegroups win when present and non-empty.
         var clips = new List<ClipSpec>();
@@ -535,14 +664,6 @@ public static class IqmBuilder
 
         if (framegroups is { Count: > 0 })
         {
-            // (playtest #36) `.framegroups` lines are NAMELESS (the trailing "// fire" is a comment the parser
-            // never sees), so clip names must be SYNTHESIZED — and the slot ORDER is the contract, exactly like
-            // the player animdecide registry (#32). A nameless FOUR-group skeletal rig is Base's weapon-hand
-            // contract (CL_WeaponEntity_SetModel, common/weapons/all.qc: anim_fire1='0…', anim_fire2='1…',
-            // anim_idle='2…', anim_reload='3…' — every shipped h_*.iqm.framegroups has exactly these 4 rows), so
-            // name those slots fire/fire2/idle/reload — the names ViewModel's clip lookups expect. Before this,
-            // the generic player-canonical names landed on weapons as idle/run/runbackwards/strafeleft: "idle"
-            // WAS the fire clip (guns looped their fire animation at rest) and "fire"/"reload" didn't exist.
             bool allNameless = true;
             for (int i = 0; i < framegroups.Count && allNameless; i++)
                 allNameless = string.IsNullOrEmpty(framegroups[i].Name);
@@ -573,25 +694,24 @@ public static class IqmBuilder
             clips.Add(new ClipSpec("all", 0, frames.Length, 20f, true));
         }
 
-        // Per-MODEL scratch shared across every clip build (track paths, track-index maps, frame-world
-        // buffers). These were re-allocated per clip — for a player model (~35 clips × ~60 bones) that was
-        // thousands of identical strings/NodePaths/arrays inside the first-build burst on the streamer
-        // worker (the iqm.anims scope of the bot-join alloc storm). Contents are per-bone, identical for
-        // every clip of the model, so one set serves all clips.
-        var scratch = new AnimScratch(boneNames);
-
-        foreach (ClipSpec clip in clips)
+        lock (GodotAnimGate)
         {
-            Animation anim = BuildOneAnimation(iqm, scratch, clip);
-            library.AddAnimation(clip.Name, anim);
+            var library = new AnimationLibrary();
+            var scratch = new AnimScratch(boneNames);
 
-            // Choose an autoplay default: prefer any "idle"-named clip, else fall back to the first clip.
-            bool isIdle = clip.Name.Contains("idle", StringComparison.OrdinalIgnoreCase);
-            if (defaultClip is null || isIdle)
-                defaultClip = clip.Name;
+            foreach (ClipSpec clip in clips)
+            {
+                Animation anim = BuildOneAnimation(iqm, scratch, clip);
+                library.AddAnimation(clip.Name, anim);
+
+                // Choose an autoplay default: prefer any "idle"-named clip, else fall back to the first clip.
+                bool isIdle = clip.Name.Contains("idle", StringComparison.OrdinalIgnoreCase);
+                if (defaultClip is null || isIdle)
+                    defaultClip = clip.Name;
+            }
+
+            return library;
         }
-
-        return library;
     }
 
     /// <summary>Reused per-model buffers for <see cref="BuildOneAnimation"/>: one animation track path per

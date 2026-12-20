@@ -212,7 +212,7 @@ internal sealed class LoadPrewarmer : IDisposable
         }
     }
 
-    private void QueueTexture(string baseName, PhaseLatch latch, int lane)
+    private void QueueTexture(string baseName, PhaseLatch latch, int lane, bool stashForMegaBatch = false)
     {
         if (string.IsNullOrEmpty(baseName) || baseName[0] == '$')
             return;
@@ -245,7 +245,7 @@ internal sealed class LoadPrewarmer : IDisposable
             try
             {
                 if (!_stopping)
-                    _assets.WarmTextureForLoad(baseName);
+                    _assets.WarmTextureForLoad(baseName, stashForMegaBatch);
             }
             finally { latch.Done(); }
         }, lane);
@@ -417,6 +417,11 @@ internal sealed class LoadPrewarmer : IDisposable
             VignetteOverlay.PrimeShader();
             VortexArena.Game.Hud.RadarPanel.PrimeShader();
             DecalSplats.PrimeShaders();
+            _ = LightmapShader.UnshadedShader;
+            _ = PlayerSkinShader.UnshadedShader;
+            _ = Md3MorphShader.Shader;
+            _ = WorldMegaBatch.UnshadedShader;
+            _ = WorldMegaBatch.UnshadedMaskedShader;
         }, PrioBoot);
 
         _effectsLatch.Add();
@@ -601,6 +606,10 @@ internal sealed class LoadPrewarmer : IDisposable
         if (bsp is null || _stopping)
             return;
 
+        bool stashMega = WorldMegaBatch.Enabled();
+        if (stashMega)
+            _assets.BeginWorldTextureImageCache();
+
         // 0) Inline-model ModelSurface arrays for GameWorld.Boot (BspSurfaceBuilder).
         // Pushed to PrioBoot with maxDop=1 so it runs on one dedicated prewarm worker without flooding
         // the .NET ThreadPool while collision.build runs its own parallel pass.
@@ -718,9 +727,26 @@ internal sealed class LoadPrewarmer : IDisposable
                         mapTextures.Add("textures/effects_warpzone/wavy_norm");
 
                     foreach (string texName in mapTextures)
-                        QueueTexture(texName, _mapTexSubLatch, PrioMap);
+                        QueueTexture(texName, _mapTexSubLatch, PrioMap, stashForMegaBatch: stashMega);
                     foreach (string cubeName in reflectCubes)
                         QueueReflectCube(cubeName, _mapTexSubLatch, PrioMap);
+
+                    // Prewarm static map entity models (misc_gamemodel props etc.) in parallel so
+                    // BuildItemWarmupInstances never stalls decoding them serially on the main thread.
+                    if (bsp.Entities is { Count: > 0 })
+                    {
+                        for (int ei = 0; ei < bsp.Entities.Count; ei++)
+                        {
+                            if (_stopping) break;
+                            if (bsp.Entities[ei].TryGetValue("model", out string? mp)
+                                && !string.IsNullOrEmpty(mp)
+                                && mp[0] != '*'
+                                && mp.IndexOf("player", StringComparison.OrdinalIgnoreCase) < 0)
+                            {
+                                QueueModelAndTextures(mp, _renderAssetsLatch, _itemMaterials, PrioItems);
+                            }
+                        }
+                    }
                 }
                 finally { _mapTexSubLatch.Done(); }
             }, PrioMap);
@@ -783,30 +809,44 @@ internal sealed class LoadPrewarmer : IDisposable
     {
         if (!_stopping && PreloadedWorldGeometry is { } geom)
         {
-            try
+            // Enqueue off-thread WorldMegaBatch Texture2DArray upload + cell folding + remaining world
+            // material builds on PrioBoot so they overlap with world.boot / render.clientworld while
+            // _mapTexturesLatch stays held until complete.
+            Enqueue(() =>
             {
-                List<MapLoader.SurfaceKey> keys = MapLoader.CollectUniqueWorldMaterialKeys(bsp, _assets, geom);
-                for (int i = 0; i < keys.Count; i++)
+                try
                 {
-                    if (_stopping) break;
-                    MapLoader.SurfaceKey key = keys[i];
-                    _mapTexturesLatch.Add();
-                    Enqueue(() =>
+                    if (!_stopping)
                     {
-                        try
+                        MapLoader.PrebuildMegaBatchOffThread(bsp, _assets, geom);
+                        List<MapLoader.SurfaceKey> keys = MapLoader.CollectUniqueWorldMaterialKeys(bsp, _assets, geom);
+                        for (int i = 0; i < keys.Count; i++)
                         {
-                            if (!_stopping)
-                                MapLoader.PrebuildWorldMaterialOffThread(bsp, _assets, mapName, geom, key);
+                            if (_stopping) break;
+                            MapLoader.SurfaceKey key = keys[i];
+                            _mapTexturesLatch.Add();
+                            Enqueue(() =>
+                            {
+                                try
+                                {
+                                    if (!_stopping)
+                                        MapLoader.PrebuildWorldMaterialOffThread(bsp, _assets, mapName, geom, key);
+                                }
+                                catch (Exception ex)
+                                {
+                                    GD.Print($"[LoadPrewarmer] world material warm failed: {ex.Message}");
+                                }
+                                finally { _mapTexturesLatch.Done(); }
+                            }, PrioMap);
                         }
-                        catch (Exception ex)
-                        {
-                            GD.Print($"[LoadPrewarmer] world material warm failed: {ex.Message}");
-                        }
-                        finally { _mapTexturesLatch.Done(); }
-                    }, PrioMap);
+                    }
                 }
-            }
-            finally { _mapTexturesLatch.Done(); }
+                catch (Exception ex)
+                {
+                    GD.Print($"[LoadPrewarmer] megabatch off-thread warm failed: {ex.Message}");
+                }
+                finally { _mapTexturesLatch.Done(); }
+            }, PrioBoot);
         }
         else
         {

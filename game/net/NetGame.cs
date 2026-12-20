@@ -869,6 +869,7 @@ public sealed partial class NetGame : Node3D
         {
             _loadPrewarmer?.Dispose();
             _loadPrewarmer = null;
+            _assets?.Assets.EndWorldTextureImageCache();
             FreeDeferredGpuWarmNodes();
         }
 
@@ -915,7 +916,8 @@ public sealed partial class NetGame : Node3D
         // mid-match combat starts with a clean heap and avoids Gen-2 GC pauses (non-compacting keeps load fast).
         if (!_dedicatedNoClient)
         {
-            GC.Collect(2, GCCollectionMode.Forced, blocking: true, compacting: false);
+            using (LoadTimeline.Phase("gc.cleanup"))
+                GC.Collect(2, GCCollectionMode.Forced, blocking: true, compacting: false);
         }
 
         // Engage SustainedLowLatency GC mode for live client gameplay so blocking Gen-2 stop-the-world sweeps
@@ -4649,14 +4651,9 @@ public sealed partial class NetGame : Node3D
         }
         foreach (Pickup def in Registry<Pickup>.All)
             TryAddWarmModel(StartItem.ResolveModelPath(def));
-        // Also warm every weapon's world-pickup model (g_*.md3) and any non-brush static entity models already
-        // spawned by the listen server on this map so snapshot 1 never hits SYNC[surface] PSO compiles or cold builds.
-        foreach (VortexArena.Common.Gameplay.Weapon w in VortexArena.Common.Gameplay.Weapons.All)
-        {
-            string vm = WeaponVModelPath(w);
-            if (!string.IsNullOrEmpty(vm))
-                TryAddWarmModel(vm.Replace("/v_", "/g_"));
-        }
+        // Also warm any non-brush static entity / map weapon-pickup models already spawned by the listen server
+        // on this map so snapshot 1 never hits SYNC[surface] PSO compiles or cold builds (without speculatively
+        // loading 24 unused g_*.md3 weapon pickups that aren't placed on this map).
         if (_serverWorld?.Services.Entities.All is { } serverEntities)
         {
             int count = serverEntities.Count;
@@ -4678,6 +4675,7 @@ public sealed partial class NetGame : Node3D
         ConsoleState.Opened -= ReleaseRadarBind;
         _loadPrewarmer?.Dispose();
         _loadPrewarmer = null;
+        _assets?.Assets.EndWorldTextureImageCache();
         FreeDeferredGpuWarmNodes();
         Vmap.EditorLightBake.Cancel();   // never tear the scene down with rays still in flight
         Shutdown();

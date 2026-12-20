@@ -1334,6 +1334,8 @@ public sealed class AssetSystem
             Texture2D? tex = image is null ? null : UploadImage(vpath, image);
             lock (_textureCacheGate)
                 _textureCache[vpath] = tex; // cache even null to avoid re-probing a known-bad image
+            if (tex is not null && image is not null)
+                TryStashMegaBatchImage(tex, image, duplicate: false);
             return tex;
         }
     }
@@ -1430,7 +1432,76 @@ public sealed class AssetSystem
     /// and the other texture is dropped unreferenced. Best effort, like the gated version: a failure is
     /// noted and the texture loads the ordinary way when something needs it.</para>
     /// </summary>
-    public void WarmTextureForLoad(string baseNameNoExt)
+    // Transient load-time CPU Image retention for WorldMegaBatch: avoids 100+ synchronous Vulkan
+    // Texture2D.GetImage() GPU readbacks during map.megabatch by retaining the already-decoded/compressed
+    // Image for map world textures until TryBuildPlan finishes (then deterministically disposing all of them).
+    private readonly object _megaBatchImageGate = new();
+    private Dictionary<ulong, Image>? _megaBatchImageCache;
+
+    public void BeginWorldTextureImageCache()
+    {
+        EndWorldTextureImageCache();
+        lock (_megaBatchImageGate)
+            _megaBatchImageCache = new Dictionary<ulong, Image>(128);
+    }
+
+    public Image? TryGetMegaBatchImage(Texture2D tex)
+    {
+        lock (_megaBatchImageGate)
+            return _megaBatchImageCache is { } cache && cache.TryGetValue(tex.GetInstanceId(), out Image? img)
+                ? img
+                : null;
+    }
+
+    public void EndWorldTextureImageCache()
+    {
+        Dictionary<ulong, Image>? old;
+        lock (_megaBatchImageGate)
+        {
+            old = _megaBatchImageCache;
+            _megaBatchImageCache = null;
+        }
+        if (old is null) return;
+        foreach (Image img in old.Values)
+        {
+            try { img.Dispose(); } catch { }
+        }
+        old.Clear();
+    }
+
+    private bool TryStashMegaBatchImage(Texture2D tex, Image image, bool duplicate)
+    {
+        lock (_megaBatchImageGate)
+        {
+            if (_megaBatchImageCache is null)
+                return false;
+            ulong id = tex.GetInstanceId();
+            if (_megaBatchImageCache.ContainsKey(id))
+                return false;
+            if (!duplicate)
+            {
+                _megaBatchImageCache[id] = image;
+                return true;
+            }
+        }
+        // Duplicate outside the lock so other workers aren't stalled during memcpy.
+        if (image.Duplicate() is not Image copy)
+            return false;
+        bool stored = false;
+        lock (_megaBatchImageGate)
+        {
+            if (_megaBatchImageCache is not null && !_megaBatchImageCache.ContainsKey(tex.GetInstanceId()))
+            {
+                _megaBatchImageCache[tex.GetInstanceId()] = copy;
+                stored = true;
+            }
+        }
+        if (!stored)
+            copy.Dispose();
+        return stored;
+    }
+
+    public void WarmTextureForLoad(string baseNameNoExt, bool stashForMegaBatch = false)
     {
         if (string.IsNullOrEmpty(baseNameNoExt) || baseNameNoExt[0] == '$')
             return;
@@ -1465,6 +1536,7 @@ public sealed class AssetSystem
             try
             {
                 Texture2D? tex;
+                bool published;
                 _loadUploadGate.Wait();
                 try
                 {
@@ -1474,7 +1546,7 @@ public sealed class AssetSystem
                     using (VortexArena.Common.Diagnostics.Prof.Sample("stream.upload"))
                         tex = UploadImage(vpath, image);
                     lock (_textureCacheGate)
-                        _textureCache.TryAdd(vpath, tex);
+                        published = _textureCache.TryAdd(vpath, tex);
                 }
                 finally { _loadUploadGate.Release(); }
 
@@ -1482,8 +1554,14 @@ public sealed class AssetSystem
                 // load workers never spend ~1.2s copying 460 MB C++->C# during cold loads.
                 if (shouldSaveDds)
                 {
+                    if (stashForMegaBatch && published && tex is not null)
+                        TryStashMegaBatchImage(tex, image, duplicate: true);
                     handedOffImage = true;
                     SaveDdsCache(vpath, image, DdsCacheRoot, deferCopy: true);
+                }
+                else if (stashForMegaBatch && published && tex is not null)
+                {
+                    handedOffImage = TryStashMegaBatchImage(tex, image, duplicate: false);
                 }
             }
             finally

@@ -53,24 +53,28 @@ public static class WorldMegaBatch
         public float AlphaCutoff;
         public Texture2D AlbedoTex = null!;
         public Image AlbedoImg = null!;
+        public bool AlbedoOwned;
         public TexSpec AlbedoSpec;
         public Texture2D? NormalTex;
         public Image? NormalImg;
+        public bool NormalOwned;
         public TexSpec? NormalSpec;
         public bool NormRg;
         public Texture2D? GlossTex;
         public Image? GlossImg;
+        public bool GlossOwned;
         public TexSpec? GlossSpec;
         public Texture2D? GlowTex;
         public Image? GlowImg;
+        public bool GlowOwned;
         public TexSpec? GlowSpec;
 
         public void DisposeImages()
         {
-            AlbedoImg?.Dispose();
-            NormalImg?.Dispose();
-            GlossImg?.Dispose();
-            GlowImg?.Dispose();
+            if (AlbedoOwned) AlbedoImg?.Dispose();
+            if (NormalOwned) NormalImg?.Dispose();
+            if (GlossOwned) GlossImg?.Dispose();
+            if (GlowOwned) GlowImg?.Dispose();
         }
     }
 
@@ -139,7 +143,7 @@ public static class WorldMegaBatch
                 {
                     if (def.PolygonOffset)
                         continue;
-                    if (assets.DarkPlacesRules && DpSurfaceShader.CompileLightmapped(def, assets, lightmapAtlas) is not null)
+                    if (assets.DarkPlacesRules && DpSurfaceShader.UsesLightmappedDpShader(def))
                         continue;
                 }
 
@@ -148,41 +152,41 @@ public static class WorldMegaBatch
                 if (diffuse.Translucent || diffuse.Texture is null || (diffuse.ReflectMask is not null && diffuse.ReflectCube is not null))
                     continue;
 
-                if (!TryReadImage(diffuse.Texture, out Image? albedoImg, out TexSpec albedoSpec))
+                if (!TryReadImage(assets, diffuse.Texture, out Image? albedoImg, out TexSpec albedoSpec, out bool albedoOwned))
                     continue;
 
-                Image? normImg = null; TexSpec? normSpec = null; bool normRg = false;
+                Image? normImg = null; TexSpec? normSpec = null; bool normRg = false; bool normOwned = false;
                 if (diffuse.Normal is not null)
                 {
-                    if (!TryReadImage(diffuse.Normal, out normImg, out TexSpec ns))
+                    if (!TryReadImage(assets, diffuse.Normal, out normImg, out TexSpec ns, out normOwned))
                     {
-                        albedoImg!.Dispose();
+                        if (albedoOwned) albedoImg!.Dispose();
                         continue;
                     }
                     normSpec = ns;
                     normRg = AssetSystem.IsRgTexture(diffuse.Normal);
                 }
 
-                Image? glossImg = null; TexSpec? glossSpec = null;
+                Image? glossImg = null; TexSpec? glossSpec = null; bool glossOwned = false;
                 if (diffuse.Gloss is not null)
                 {
-                    if (!TryReadImage(diffuse.Gloss, out glossImg, out TexSpec gs))
+                    if (!TryReadImage(assets, diffuse.Gloss, out glossImg, out TexSpec gs, out glossOwned))
                     {
-                        albedoImg!.Dispose();
-                        normImg?.Dispose();
+                        if (albedoOwned) albedoImg!.Dispose();
+                        if (normOwned) normImg?.Dispose();
                         continue;
                     }
                     glossSpec = gs;
                 }
 
-                Image? glowImg = null; TexSpec? glowSpec = null;
+                Image? glowImg = null; TexSpec? glowSpec = null; bool glowOwned = false;
                 if (diffuse.Glow is not null)
                 {
-                    if (!TryReadImage(diffuse.Glow, out glowImg, out TexSpec gws))
+                    if (!TryReadImage(assets, diffuse.Glow, out glowImg, out TexSpec gws, out glowOwned))
                     {
-                        albedoImg!.Dispose();
-                        normImg?.Dispose();
-                        glossImg?.Dispose();
+                        if (albedoOwned) albedoImg!.Dispose();
+                        if (normOwned) normImg?.Dispose();
+                        if (glossOwned) glossImg?.Dispose();
                         continue;
                     }
                     glowSpec = gws;
@@ -206,16 +210,20 @@ public static class WorldMegaBatch
                     AlphaCutoff = diffuse.AlphaCutoff,
                     AlbedoTex = diffuse.Texture,
                     AlbedoImg = albedoImg!,
+                    AlbedoOwned = albedoOwned,
                     AlbedoSpec = albedoSpec,
                     NormalTex = diffuse.Normal,
                     NormalImg = normImg,
+                    NormalOwned = normOwned,
                     NormalSpec = normSpec,
                     NormRg = normRg,
                     GlossTex = diffuse.Gloss,
                     GlossImg = glossImg,
+                    GlossOwned = glossOwned,
                     GlossSpec = glossSpec,
                     GlowTex = diffuse.Glow,
                     GlowImg = glowImg,
+                    GlowOwned = glowOwned,
                     GlowSpec = glowSpec,
                 };
                 candidates.Add(cand);
@@ -267,6 +275,14 @@ public static class WorldMegaBatch
             }
 
             var plan = new Plan();
+            var eligible = new List<(Bucket Bk,
+                Godot.Collections.Array<Image> Albedo,
+                Godot.Collections.Array<Image> Norm,
+                Godot.Collections.Array<Image> Gloss,
+                Godot.Collections.Array<Image> Glow,
+                List<(Candidate Cand, int A, int N, int G, int Gw)> MemberSlots)>(buckets.Count);
+            var arrayUploads = new List<(int BucketIdx, int Kind, Godot.Collections.Array<Image> Layers)>(buckets.Count * 3);
+
             for (int b = 0; b < buckets.Count; b++)
             {
                 Bucket bk = buckets[b];
@@ -296,19 +312,52 @@ public static class WorldMegaBatch
                     memberSlots.Add((c, aIdx, nIdx, gIdx, gwIdx));
                 }
 
-                Texture2DArray? albedoArr = BuildArray(albedoList);
+                int eIdx = eligible.Count;
+                eligible.Add((bk, albedoList, normList, glossList, glowList, memberSlots));
+                arrayUploads.Add((eIdx, 0, albedoList));
+                if (normList.Count > 0) arrayUploads.Add((eIdx, 1, normList));
+                if (glossList.Count > 0) arrayUploads.Add((eIdx, 2, glossList));
+                if (glowList.Count > 0) arrayUploads.Add((eIdx, 3, glowList));
+            }
+
+            if (eligible.Count == 0)
+                return null;
+
+            // Upload Texture2DArrays with 2 concurrent transfer workers (matching AssetSystem._loadUploadGate)
+            // so RenderingServer's transfer threads overlap without saturating the render thread.
+            var uploaded = new Texture2DArray?[eligible.Count, 4];
+            if (arrayUploads.Count >= 2)
+            {
+                System.Threading.Tasks.Parallel.For(0, arrayUploads.Count,
+                    new System.Threading.Tasks.ParallelOptions { MaxDegreeOfParallelism = 2 },
+                    u =>
+                    {
+                        var job = arrayUploads[u];
+                        uploaded[job.BucketIdx, job.Kind] = BuildArray(job.Layers);
+                    });
+            }
+            else
+            {
+                for (int u = 0; u < arrayUploads.Count; u++)
+                {
+                    var job = arrayUploads[u];
+                    uploaded[job.BucketIdx, job.Kind] = BuildArray(job.Layers);
+                }
+            }
+
+            for (int e = 0; e < eligible.Count; e++)
+            {
+                var (bk, _, normList, glossList, glowList, memberSlots) = eligible[e];
+                Texture2DArray? albedoArr = uploaded[e, 0];
                 if (albedoArr is null)
                     continue;
-
-                Texture2DArray? normArr = normList.Count > 0 ? BuildArray(normList) : null;
+                Texture2DArray? normArr = uploaded[e, 1];
                 if (normList.Count > 0 && normArr is null)
                     continue;
-
-                Texture2DArray? glossArr = glossList.Count > 0 ? BuildArray(glossList) : null;
+                Texture2DArray? glossArr = uploaded[e, 2];
                 if (glossList.Count > 0 && glossArr is null)
                     continue;
-
-                Texture2DArray? glowArr = glowList.Count > 0 ? BuildArray(glowList) : null;
+                Texture2DArray? glowArr = uploaded[e, 3];
                 if (glowList.Count > 0 && glowArr is null)
                     continue;
 
@@ -338,21 +387,32 @@ public static class WorldMegaBatch
         }
     }
 
-    private static bool TryReadImage(Texture2D tex, out Image? img, out TexSpec spec)
+    private static bool TryReadImage(AssetSystem assets, Texture2D tex, out Image? img, out TexSpec spec, out bool owned)
     {
-        img = tex.GetImage();
-        if (img is null || img.IsEmpty())
+        if (assets.TryGetMegaBatchImage(tex) is { } cached && !cached.IsEmpty())
         {
-            img?.Dispose();
-            img = null;
-            spec = default;
-            return false;
+            img = cached;
+            owned = false;
+        }
+        else
+        {
+            img = tex.GetImage();
+            owned = true;
+            if (img is null || img.IsEmpty())
+            {
+                img?.Dispose();
+                img = null;
+                owned = false;
+                spec = default;
+                return false;
+            }
         }
         int w = img.GetWidth(), h = img.GetHeight();
         if (w <= 0 || h <= 0)
         {
-            img.Dispose();
+            if (owned) img.Dispose();
             img = null;
+            owned = false;
             spec = default;
             return false;
         }

@@ -240,6 +240,8 @@ public static class MapLoader
         internal readonly SurfaceKey[]? PrepackedKeys;
         internal readonly PackedSurfaceData[]? PrepackedSurfaces;
         internal readonly System.Collections.Concurrent.ConcurrentDictionary<SurfaceKey, Material> PrebuiltMaterials = new();
+        internal bool MegaBatchAttempted;
+        internal WorldMegaBatch.Plan? PrebuiltMegaPlan;
 
         internal PreparedWorldGeometry(
             bool deluxe,
@@ -589,6 +591,40 @@ public static class MapLoader
     }
 
     /// <summary>
+    /// OFF-THREAD-SAFE: build <see cref="WorldMegaBatch"/> Texture2DArray buckets and fold eligible atlas-lit
+    /// cell surfaces into their mega-batch buckets once both <paramref name="geom"/> and map textures are ready,
+    /// eliminating ~115-230 ms of main-thread <c>map.megabatch</c> work and skipping throwaway per-texture
+    /// lightmap material builds for surfaces that get batched.
+    /// </summary>
+    internal static void PrebuildMegaBatchOffThread(BspData bsp, AssetSystem assets, PreparedWorldGeometry geom)
+    {
+        try
+        {
+            if (geom.Atlas is null || !WorldMegaBatch.Enabled())
+                return;
+            var atlasTexIndices = new HashSet<int>();
+            foreach (var cellKv in geom.Cells)
+                foreach (var kv in cellKv.Value)
+                    if (kv.Key.LightmapIndex == AtlasLitKey && kv.Value.Indices.Count > 0)
+                        atlasTexIndices.Add(kv.Key.TextureIndex);
+            if (atlasTexIndices.Count >= 2)
+            {
+                WorldMegaBatch.Plan? plan = WorldMegaBatch.TryBuildPlan(bsp, assets, geom.Atlas.Lightmap, geom.Atlas.Deluxe, atlasTexIndices);
+                if (plan is not null)
+                {
+                    ApplyMegaBatchToCells(geom.Cells, plan);
+                    geom.PrebuiltMegaPlan = plan;
+                }
+            }
+            geom.MegaBatchAttempted = true;
+        }
+        finally
+        {
+            assets.EndWorldTextureImageCache();
+        }
+    }
+
+    /// <summary>
     /// OFF-THREAD-SAFE: collect every unique thread-safe <see cref="SurfaceKey"/> that <see cref="BuildMap"/>
     /// and <see cref="BuildPortalSurfaces"/> will resolve for <paramref name="geom"/> (lightmapped atlas,
     /// vertex-lit, plain, and portal/decor keys).
@@ -599,7 +635,7 @@ public static class MapLoader
         var seen = new HashSet<SurfaceKey>();
         foreach (var cellKv in geom.Cells)
             foreach (SurfaceKey key in cellKv.Value.Keys)
-                if (key.LightmapIndex < 0 && seen.Add(key))
+                if (key.LightmapIndex < 0 && key.TextureIndex > MegaKeyBase && seen.Add(key))
                     result.Add(key);
 
         void CollectPortalFaces(List<int> faces, bool decor)
@@ -873,6 +909,13 @@ public static class MapLoader
         }
         }
 
+        // Wait for any parallel map-texture + off-thread megabatch prewarm BEFORE touching `cells` on the main
+        // thread (faces, patches, occluder, lightmap atlas, and PVS regroup above all overlapped with texture
+        // warming and off-thread WorldMegaBatch construction).
+        if (beforeMaterialResolve is not null)
+            using (LoadTimeline.Phase("map.wait-tex"))
+                beforeMaterialResolve();
+
         // Pre-transform the deluxemap atlas into tangent space ONLY when Tier 0 (software-GPU zero-dlight
         // shader split) is active; hardware GPUs stay permanently on Tier 1 which reads the model-space
         // deluxemap directly, so building the 2056x2056 tangent atlas would waste ~700 ms at map load.
@@ -881,13 +924,6 @@ public static class MapLoader
             using (LoadTimeline.Phase("map.deluxe-ts"))
                 BuildTangentDeluxeAtlas(atlas, cells);
 
-        // Wait for any parallel map-texture prewarm right before resolving materials or building
-        // Texture2DArray mega-batches (faces, patches, occluder, lightmap atlas, and PVS regroup above
-        // all ran concurrently with texture warming).
-        if (beforeMaterialResolve is not null)
-            using (LoadTimeline.Phase("map.wait-tex"))
-                beforeMaterialResolve();
-
         // --- pack each cell into its own ArrayMesh + MeshInstance3D, sharing materials across cells ---
         int nLit = 0, nLitMissing = 0, nVtx = 0, nPlain = 0, nGlow = 0, nTrans = 0, nNormal = 0; // surface-material tally (logged below)
         var materialCache = new Dictionary<SurfaceKey, Material>();
@@ -895,31 +931,56 @@ public static class MapLoader
         int cellCount = 0, drawSurfaces = 0;
 
         // Texture2DArray mega-batching: collapse eligible opaque/alpha-tested atlas-lightmapped surfaces
-        // into shared array materials per PVS cell before small-surface coalescing.
+        // into shared array materials per PVS cell before small-surface coalescing. Consumes the off-thread
+        // prebuilt plan when LoadPrewarmer already built + applied it.
         WorldMegaBatch.Plan? megaPlan = null;
-        if (!PieceBuild && atlas is not null && WorldMegaBatch.Enabled())
+        try
         {
-            using (LoadTimeline.Phase("map.megabatch"))
+            if (!PieceBuild && atlas is not null && WorldMegaBatch.Enabled())
             {
-                var atlasTexIndices = new HashSet<int>();
-                foreach (var cellKv in cells)
-                    foreach (var kv in cellKv.Value)
-                        if (kv.Key.LightmapIndex == AtlasLitKey && kv.Value.Indices.Count > 0)
-                            atlasTexIndices.Add(kv.Key.TextureIndex);
-                if (atlasTexIndices.Count >= 2)
+                using (LoadTimeline.Phase("map.megabatch"))
                 {
-                    megaPlan = WorldMegaBatch.TryBuildPlan(bsp, assets, atlas.Lightmap, atlas.Deluxe, atlasTexIndices);
-                    if (megaPlan is not null)
+                    if (usePrepared && preparedGeometry!.MegaBatchAttempted)
                     {
-                        for (int b = 0; b < megaPlan.BucketMaterials.Count; b++)
-                            materialCache[new SurfaceKey(MegaKeyBase - b, AtlasLitKey)] = megaPlan.BucketMaterials[b];
-                        nLit += megaPlan.BatchedMaterials;
-                        nGlow += megaPlan.BatchedGlow;
-                        nNormal += megaPlan.BatchedNormal;
-                        ApplyMegaBatchToCells(cells, megaPlan);
+                        megaPlan = preparedGeometry.PrebuiltMegaPlan;
+                        if (megaPlan is not null)
+                        {
+                            for (int b = 0; b < megaPlan.BucketMaterials.Count; b++)
+                                materialCache[new SurfaceKey(MegaKeyBase - b, AtlasLitKey)] = megaPlan.BucketMaterials[b];
+                            nLit += megaPlan.BatchedMaterials;
+                            nGlow += megaPlan.BatchedGlow;
+                            nNormal += megaPlan.BatchedNormal;
+                        }
+                    }
+                    else
+                    {
+                        var atlasTexIndices = new HashSet<int>();
+                        foreach (var cellKv in cells)
+                            foreach (var kv in cellKv.Value)
+                                if (kv.Key.LightmapIndex == AtlasLitKey && kv.Value.Indices.Count > 0)
+                                    atlasTexIndices.Add(kv.Key.TextureIndex);
+                        if (atlasTexIndices.Count >= 2)
+                        {
+                            megaPlan = WorldMegaBatch.TryBuildPlan(bsp, assets, atlas.Lightmap, atlas.Deluxe, atlasTexIndices);
+                            if (megaPlan is not null)
+                            {
+                                for (int b = 0; b < megaPlan.BucketMaterials.Count; b++)
+                                    materialCache[new SurfaceKey(MegaKeyBase - b, AtlasLitKey)] = megaPlan.BucketMaterials[b];
+                                nLit += megaPlan.BatchedMaterials;
+                                nGlow += megaPlan.BatchedGlow;
+                                nNormal += megaPlan.BatchedNormal;
+                                ApplyMegaBatchToCells(cells, megaPlan);
+                            }
+                        }
                     }
                 }
             }
+        }
+        finally
+        {
+            // Release transient CPU Image copies cached for WorldMegaBatch immediately after Texture2DArray upload.
+            if (!PieceBuild)
+                assets.EndWorldTextureImageCache();
         }
 
         // One material per MERGED key, shared across every cell (same instance → shared GPU state).
@@ -2622,70 +2683,83 @@ public static class MapLoader
         Dictionary<CellKey, Dictionary<SurfaceKey, SurfaceBuilder>> cells,
         WorldMegaBatch.Plan plan)
     {
-        var toMove = new List<(SurfaceKey Key, SurfaceBuilder Src, WorldMegaBatch.Slot Slot)>();
+        var allMoves = new List<(Dictionary<SurfaceKey, SurfaceBuilder> Map, SurfaceKey Key, SurfaceBuilder Src, WorldMegaBatch.Slot Slot)>();
         foreach (var cellKv in cells)
         {
             Dictionary<SurfaceKey, SurfaceBuilder> map = cellKv.Value;
-            toMove.Clear();
             foreach (var kv in map)
             {
                 if (kv.Key.LightmapIndex == AtlasLitKey && kv.Value.Indices.Count > 0
                     && plan.Slots.TryGetValue(kv.Key.TextureIndex, out WorldMegaBatch.Slot slot))
                 {
-                    toMove.Add((kv.Key, kv.Value, slot));
+                    allMoves.Add((map, kv.Key, kv.Value, slot));
                 }
             }
-            if (toMove.Count == 0)
-                continue;
+        }
+        if (allMoves.Count == 0)
+            return;
 
-            foreach (var (oldKey, src, slot) in toMove)
+        // Compute tangents from unscaled UVs in parallel across CPU cores so negative tcMod scale preserves
+        // exact handedness without burning main-thread time during map load.
+        var tangentsArr = new float[allMoves.Count][];
+        if (allMoves.Count >= 4)
+        {
+            System.Threading.Tasks.Parallel.For(0, allMoves.Count, m =>
+                tangentsArr[m] = BuildTangents(allMoves[m].Src));
+        }
+        else
+        {
+            for (int m = 0; m < allMoves.Count; m++)
+                tangentsArr[m] = BuildTangents(allMoves[m].Src);
+        }
+
+        for (int m = 0; m < allMoves.Count; m++)
+        {
+            var (map, oldKey, src, slot) = allMoves[m];
+            map.Remove(oldKey);
+            var megaKey = new SurfaceKey(MegaKeyBase - slot.BucketId, AtlasLitKey);
+            if (!map.TryGetValue(megaKey, out SurfaceBuilder? dst))
             {
-                map.Remove(oldKey);
-                var megaKey = new SurfaceKey(MegaKeyBase - slot.BucketId, AtlasLitKey);
-                if (!map.TryGetValue(megaKey, out SurfaceBuilder? dst))
+                dst = new SurfaceBuilder
                 {
-                    dst = new SurfaceBuilder
-                    {
-                        Tangents = new List<float>(),
-                        Custom0 = new List<float>(),
-                        Custom1 = new List<float>(),
-                    };
-                    map[megaKey] = dst;
-                }
-
-                // Compute tangents from unscaled UVs so negative tcMod scale preserves exact handedness.
-                float[] tangents = BuildTangents(src);
-                int vertexBase = dst.Positions.Count;
-                int vCount = src.Positions.Count;
-                dst.Positions.AddRange(src.Positions);
-                dst.Normals.AddRange(src.Normals);
-                Vector2 uvScale = slot.UvScale;
-                if (uvScale == Vector2.One)
-                {
-                    dst.Uvs.AddRange(src.Uvs);
-                }
-                else
-                {
-                    for (int i = 0; i < src.Uvs.Count; i++)
-                        dst.Uvs.Add(src.Uvs[i] * uvScale);
-                }
-                dst.Uv2.AddRange(src.Uv2);
-                dst.Tangents!.AddRange(tangents);
-
-                List<float> c0 = dst.Custom0!;
-                List<float> c1 = dst.Custom1!;
-                float lA = slot.AlbedoLayer, lN = slot.NormalLayer, lG = slot.GlossLayer, lGw = slot.GlowLayer;
-                float expMod = slot.DpGlossExponentMod, intMod = slot.DpGlossIntensityMod;
-                float gwScale = slot.GlowScale, cutoff = slot.AlphaCutoff;
-                for (int i = 0; i < vCount; i++)
-                {
-                    c0.Add(lA); c0.Add(lN); c0.Add(lG); c0.Add(lGw);
-                    c1.Add(expMod); c1.Add(intMod); c1.Add(gwScale); c1.Add(cutoff);
-                }
-                foreach (int idx in src.Indices)
-                    dst.Indices.Add(vertexBase + idx);
-                dst.TriangleFaces.AddRange(src.TriangleFaces);
+                    Tangents = new List<float>(),
+                    Custom0 = new List<float>(),
+                    Custom1 = new List<float>(),
+                };
+                map[megaKey] = dst;
             }
+
+            float[] tangents = tangentsArr[m];
+            int vertexBase = dst.Positions.Count;
+            int vCount = src.Positions.Count;
+            dst.Positions.AddRange(src.Positions);
+            dst.Normals.AddRange(src.Normals);
+            Vector2 uvScale = slot.UvScale;
+            if (uvScale == Vector2.One)
+            {
+                dst.Uvs.AddRange(src.Uvs);
+            }
+            else
+            {
+                for (int i = 0; i < src.Uvs.Count; i++)
+                    dst.Uvs.Add(src.Uvs[i] * uvScale);
+            }
+            dst.Uv2.AddRange(src.Uv2);
+            dst.Tangents!.AddRange(tangents);
+
+            List<float> c0 = dst.Custom0!;
+            List<float> c1 = dst.Custom1!;
+            float lA = slot.AlbedoLayer, lN = slot.NormalLayer, lG = slot.GlossLayer, lGw = slot.GlowLayer;
+            float expMod = slot.DpGlossExponentMod, intMod = slot.DpGlossIntensityMod;
+            float gwScale = slot.GlowScale, cutoff = slot.AlphaCutoff;
+            for (int i = 0; i < vCount; i++)
+            {
+                c0.Add(lA); c0.Add(lN); c0.Add(lG); c0.Add(lGw);
+                c1.Add(expMod); c1.Add(intMod); c1.Add(gwScale); c1.Add(cutoff);
+            }
+            foreach (int idx in src.Indices)
+                dst.Indices.Add(vertexBase + idx);
+            dst.TriangleFaces.AddRange(src.TriangleFaces);
         }
     }
 
@@ -2767,7 +2841,10 @@ public static class MapLoader
         var alwaysVisibleSet = new HashSet<int>();
         bool castShadows = WorldCastsShadows() || VortexArena.Game.Client.ShadowSettings.WorldCasts;
         var shadowSetting = castShadows ? GeometryInstance3D.ShadowCastingSetting.On : GeometryInstance3D.ShadowCastingSetting.Off;
+        bool displayLayer = VortexArena.Game.Client.DisplayFramebuffer.Active;
 
+        // Phase 1: merge parts into <= 60k-vertex chunks and assign contiguous FaceSpans.
+        var chunks = new List<(SurfaceKey Key, Material Mat, int ChunkNum, SurfaceBuilder Merged, int[] FlatArr, bool Lightmapped, bool WithColor)>(grouped.Count);
         foreach (var (key, parts) in grouped)
         {
             Material mat = materialFor(key);
@@ -2841,7 +2918,7 @@ public static class MapLoader
                     continue;
 
                 // Emit face index groups contiguously so each (face, stream) has one single FaceSpan.
-                int streamIndex = streams.Count;
+                int streamIndex = chunks.Count;
                 var flatIndices = new List<int>();
                 foreach (var (fi, fIdx) in faceTriIndices)
                 {
@@ -2855,82 +2932,129 @@ public static class MapLoader
 
                 int[] flatArr = flatIndices.ToArray();
                 merged.Indices.AddRange(flatIndices);
-                Godot.Collections.Array surfaceArrays = BuildSurfaceArrays(merged, lightmapped, withTangents: lightmapped, withColor: withColor, out Mesh.ArrayFormat extraFlags);
-
-                // Build the full-capacity tier first to obtain exact bounds and index stride.
-                var fullMesh = new ArrayMesh();
-                if (extraFlags != 0)
-                    fullMesh.AddSurfaceFromArrays(Mesh.PrimitiveType.Triangles, surfaceArrays, null, null, extraFlags);
-                else
-                    fullMesh.AddSurfaceFromArrays(Mesh.PrimitiveType.Triangles, surfaceArrays);
-                fullMesh.SurfaceSetMaterial(0, mat);
-                Aabb fullAabb = fullMesh.GetAabb();
-
-                int stride = (int)RenderingServer.MeshSurfaceGetFormatIndexStride(
-                    (RenderingServer.ArrayFormat)fullMesh.SurfaceGetFormat(0), merged.Positions.Count);
-                if (stride != 2 && stride != 4)
-                    stride = merged.Positions.Count <= 65535 ? 2 : 4;
-
-                bool dlightCellScoped = mat is ShaderMaterial smMat && (LightmapShader.IsLightmapShader(smMat.Shader) || WorldMegaBatch.IsMegaBatchShader(smMat.Shader));
-                ShaderMaterial? dlightSm = dlightCellScoped ? (ShaderMaterial)mat : null;
-                bool displayLayer = VortexArena.Game.Client.DisplayFramebuffer.Active;
-                string baseName = chunkNum == 0 ? $"WorldPvs_{key.TextureIndex}_{key.LightmapIndex}" : $"WorldPvs_{key.TextureIndex}_{key.LightmapIndex}_{chunkNum}";
-
-                // Build tight power-of-4 capacity tiers (< 75% of full) initialized with zero indices so GPU vertex
-                // processing never pays for tens of thousands of trailing degenerate triangles on large streams.
-                ReadOnlySpan<int> tierTriCaps = [128, 512, 2048, 8192];
-                int totalTris = flatArr.Length / 3;
-                var tiers = new List<BspPvsIndexWorld.Tier>(5);
-                for (int tc = 0; tc < tierTriCaps.Length; tc++)
-                {
-                    int capTris = tierTriCaps[tc];
-                    if (capTris * 4 >= totalTris * 3)
-                        break;
-                    int capIndices = capTris * 3;
-                    surfaceArrays[(int)Mesh.ArrayType.Index] = new int[capIndices];
-                    var tierMesh = new ArrayMesh();
-                    if (extraFlags != 0)
-                        tierMesh.AddSurfaceFromArrays(Mesh.PrimitiveType.Triangles, surfaceArrays, null, null, extraFlags);
-                    else
-                        tierMesh.AddSurfaceFromArrays(Mesh.PrimitiveType.Triangles, surfaceArrays);
-                    tierMesh.SurfaceSetMaterial(0, mat);
-
-                    var tierNode = new MeshInstance3D
-                    {
-                        Name = $"{baseName}_t{capTris}",
-                        Mesh = tierMesh,
-                        CustomAabb = fullAabb,
-                        CastShadow = shadowSetting,
-                        Visible = false,
-                    };
-                    VortexArena.Game.Client.ShadowSettings.RegisterWorldCell(tierNode);
-                    if (dlightSm is not null)
-                        VortexArena.Game.Client.DpDynamicLightBuffer.RegisterWorldCell(tierNode, fullAabb, new[] { (0, dlightSm) });
-                    if (displayLayer)
-                        tierNode.Layers = VortexArena.Game.Client.ShadowSettings.WorldCellLayer;
-                    root.AddChild(tierNode);
-                    tiers.Add(new BspPvsIndexWorld.Tier(tierNode, tierMesh, capIndices, initiallyVisible: false, initialActiveCount: 0));
-                }
-
-                var fullNode = new MeshInstance3D
-                {
-                    Name = baseName,
-                    Mesh = fullMesh,
-                    CastShadow = shadowSetting,
-                };
-                VortexArena.Game.Client.ShadowSettings.RegisterWorldCell(fullNode);
-                if (dlightSm is not null)
-                    VortexArena.Game.Client.DpDynamicLightBuffer.RegisterWorldCell(fullNode, fullAabb, new[] { (0, dlightSm) });
-                if (displayLayer)
-                    fullNode.Layers = VortexArena.Game.Client.ShadowSettings.WorldCellLayer;
-                root.AddChild(fullNode);
-                tiers.Add(new BspPvsIndexWorld.Tier(fullNode, fullMesh, flatArr.Length, initiallyVisible: true, initialActiveCount: flatArr.Length));
-
-                GC.KeepAlive(surfaceArrays);
-                streams.Add(new BspPvsIndexWorld.SurfaceStream(tiers.ToArray(), flatArr, stride));
-                drawSurfaces++;
+                chunks.Add((key, mat, chunkNum, merged, flatArr, lightmapped, withColor));
                 chunkNum++;
             }
+        }
+
+        if (chunks.Count == 0)
+            return null;
+
+        // Phase 2: pack flat vertex/normal/tangent/custom/index arrays across CPU cores in parallel.
+        var packedChunks = new PackedSurfaceData[chunks.Count];
+        if (chunks.Count >= 4)
+        {
+            System.Threading.Tasks.Parallel.For(0, chunks.Count, c =>
+            {
+                var ch = chunks[c];
+                packedChunks[c] = PreparePackedSurface(ch.Merged, ch.Lightmapped, withTangents: ch.Lightmapped, withColor: ch.WithColor);
+            });
+        }
+        else
+        {
+            for (int c = 0; c < chunks.Count; c++)
+            {
+                var ch = chunks[c];
+                packedChunks[c] = PreparePackedSurface(ch.Merged, ch.Lightmapped, withTangents: ch.Lightmapped, withColor: ch.WithColor);
+            }
+        }
+
+        // Phase 3: submit ArrayMeshes and scene-tree nodes on the main thread.
+        for (int c = 0; c < chunks.Count; c++)
+        {
+            var (key, mat, chunkNum, merged, flatArr, _, _) = chunks[c];
+            ref readonly PackedSurfaceData pd = ref packedChunks[c];
+            var surfaceArrays = new Godot.Collections.Array();
+            surfaceArrays.Resize((int)Mesh.ArrayType.Max);
+            surfaceArrays[(int)Mesh.ArrayType.Vertex] = pd.Positions;
+            surfaceArrays[(int)Mesh.ArrayType.Normal] = pd.Normals;
+            surfaceArrays[(int)Mesh.ArrayType.TexUV] = pd.Uvs;
+            if (pd.Uv2 is not null)
+                surfaceArrays[(int)Mesh.ArrayType.TexUV2] = pd.Uv2;
+            if (pd.Tangents is not null)
+                surfaceArrays[(int)Mesh.ArrayType.Tangent] = pd.Tangents;
+            if (pd.Colors is not null)
+                surfaceArrays[(int)Mesh.ArrayType.Color] = pd.Colors;
+            surfaceArrays[(int)Mesh.ArrayType.Index] = pd.Indices;
+            Mesh.ArrayFormat extraFlags = 0;
+            if (pd.Custom0 is not null && pd.Custom1 is not null)
+            {
+                surfaceArrays[(int)Mesh.ArrayType.Custom0] = pd.Custom0;
+                surfaceArrays[(int)Mesh.ArrayType.Custom1] = pd.Custom1;
+                extraFlags = (Mesh.ArrayFormat)MegaCustomFormatFlags;
+            }
+
+            // Build the full-capacity tier first to obtain exact bounds and index stride.
+            var fullMesh = new ArrayMesh();
+            if (extraFlags != 0)
+                fullMesh.AddSurfaceFromArrays(Mesh.PrimitiveType.Triangles, surfaceArrays, null, null, extraFlags);
+            else
+                fullMesh.AddSurfaceFromArrays(Mesh.PrimitiveType.Triangles, surfaceArrays);
+            fullMesh.SurfaceSetMaterial(0, mat);
+            Aabb fullAabb = fullMesh.GetAabb();
+
+            int stride = (int)RenderingServer.MeshSurfaceGetFormatIndexStride(
+                (RenderingServer.ArrayFormat)fullMesh.SurfaceGetFormat(0), merged.Positions.Count);
+            if (stride != 2 && stride != 4)
+                stride = merged.Positions.Count <= 65535 ? 2 : 4;
+
+            bool dlightCellScoped = mat is ShaderMaterial smMat && (LightmapShader.IsLightmapShader(smMat.Shader) || WorldMegaBatch.IsMegaBatchShader(smMat.Shader));
+            ShaderMaterial? dlightSm = dlightCellScoped ? (ShaderMaterial)mat : null;
+            string baseName = chunkNum == 0 ? $"WorldPvs_{key.TextureIndex}_{key.LightmapIndex}" : $"WorldPvs_{key.TextureIndex}_{key.LightmapIndex}_{chunkNum}";
+
+            // Build tight capacity tiers (< 75% of full) initialized with zero indices so GPU vertex
+            // processing never pays for tens of thousands of trailing degenerate triangles on large streams.
+            ReadOnlySpan<int> tierTriCaps = [256, 2048, 8192];
+            int totalTris = flatArr.Length / 3;
+            var tiers = new List<BspPvsIndexWorld.Tier>(5);
+            for (int tc = 0; tc < tierTriCaps.Length; tc++)
+            {
+                int capTris = tierTriCaps[tc];
+                if (capTris * 4 >= totalTris * 3)
+                    break;
+                int capIndices = capTris * 3;
+                surfaceArrays[(int)Mesh.ArrayType.Index] = new int[capIndices];
+                var tierMesh = new ArrayMesh();
+                if (extraFlags != 0)
+                    tierMesh.AddSurfaceFromArrays(Mesh.PrimitiveType.Triangles, surfaceArrays, null, null, extraFlags);
+                else
+                    tierMesh.AddSurfaceFromArrays(Mesh.PrimitiveType.Triangles, surfaceArrays);
+                tierMesh.SurfaceSetMaterial(0, mat);
+
+                var tierNode = new MeshInstance3D
+                {
+                    Name = $"{baseName}_t{capTris}",
+                    Mesh = tierMesh,
+                    CustomAabb = fullAabb,
+                    CastShadow = shadowSetting,
+                    Visible = false,
+                };
+                VortexArena.Game.Client.ShadowSettings.RegisterWorldCell(tierNode);
+                if (dlightSm is not null)
+                    VortexArena.Game.Client.DpDynamicLightBuffer.RegisterWorldCell(tierNode, fullAabb, new[] { (0, dlightSm) });
+                if (displayLayer)
+                    tierNode.Layers = VortexArena.Game.Client.ShadowSettings.WorldCellLayer;
+                root.AddChild(tierNode);
+                tiers.Add(new BspPvsIndexWorld.Tier(tierNode, tierMesh, capIndices, initiallyVisible: false, initialActiveCount: 0));
+            }
+
+            var fullNode = new MeshInstance3D
+            {
+                Name = baseName,
+                Mesh = fullMesh,
+                CastShadow = shadowSetting,
+            };
+            VortexArena.Game.Client.ShadowSettings.RegisterWorldCell(fullNode);
+            if (dlightSm is not null)
+                VortexArena.Game.Client.DpDynamicLightBuffer.RegisterWorldCell(fullNode, fullAabb, new[] { (0, dlightSm) });
+            if (displayLayer)
+                fullNode.Layers = VortexArena.Game.Client.ShadowSettings.WorldCellLayer;
+            root.AddChild(fullNode);
+            tiers.Add(new BspPvsIndexWorld.Tier(fullNode, fullMesh, flatArr.Length, initiallyVisible: true, initialActiveCount: flatArr.Length));
+
+            GC.KeepAlive(surfaceArrays);
+            streams.Add(new BspPvsIndexWorld.SurfaceStream(tiers.ToArray(), flatArr, stride));
+            drawSurfaces++;
         }
 
         if (streams.Count == 0)

@@ -348,7 +348,14 @@ public sealed class Scores
     {
         NotificationSystem.ChoiceValues.Clear();
         ChoiceStateProvider?.Invoke(recipient)?.ApplyTo(NotificationSystem.ChoiceValues);
-        NotificationSystem.Send(NotifBroadcast.One, recipient, MsgType.Choice, name, args);
+        try
+        {
+            NotificationSystem.Send(NotifBroadcast.One, recipient, MsgType.Choice, name, args);
+        }
+        finally
+        {
+            NotificationSystem.ChoiceValues.Clear();
+        }
     }
 
     // ---------------------------------------------------------------------------------------------

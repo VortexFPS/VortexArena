@@ -67,13 +67,10 @@ public sealed class NotificationChoiceState
     }
 
     /// <summary>
-    /// Seed every choice slot with <paramref name="value"/> (default <see cref="OptionA"/>, the terse phrasing).
-    /// The SERVER uses this to initialize a fresh per-client state so a choice the client never replicated takes
-    /// the QC cfg default (the <c>notification_CHOICE_*</c> cvars ship 1) rather than the zero-init
-    /// <see cref="Suppress"/>: QC's client always replicates the cfg-seeded default, but this port's client skips
-    /// pushing unset/unchanged choice cvars (ClientNet.PushReplicatedSet drops a "" read), so the server must
-    /// supply the default QC would have sent. A later explicit <see cref="Set"/> overrides it — including an
-    /// explicit 0 (the user disabling that centerprint).
+    /// Seed every choice slot with a uniform <paramref name="value"/> (default <see cref="OptionA"/>).
+    /// Prefer <see cref="FillDefaultsFromCatalog"/> when initializing a client's defaults so choices whose
+    /// Xonotic default is <see cref="OptionB"/> (the 12 <c>CTF_CAPTURE_{BROKEN,TIME,UNBROKEN}_*</c> entries)
+    /// start at their catalog <see cref="Notification.ChoiceDefault"/> rather than a flat value.
     /// </summary>
     public void FillDefault(int value = OptionA)
     {
@@ -82,14 +79,36 @@ public sealed class NotificationChoiceState
     }
 
     /// <summary>
+    /// Seed every registered <see cref="MsgType.Choice"/> slot from its catalog
+    /// <see cref="Notification.ChoiceDefault"/> (QC <c>all.inc</c> <c>MSG_CHOICE_NOTIF</c> default:
+    /// <see cref="OptionA"/> for most choices, <see cref="OptionB"/> for the 12
+    /// <c>CTF_CAPTURE_{BROKEN,TIME,UNBROKEN}_*</c> choices). Unused slots default to <see cref="OptionA"/>.
+    /// The SERVER uses this to initialize a fresh per-client state because this port's client skips pushing
+    /// unset/unchanged choice cvars (ClientNet.PushReplicatedSet drops a "" read), so the server must supply
+    /// the per-choice QC default rather than zero-init <see cref="Suppress"/> or a flat <see cref="OptionA"/>.
+    /// A later explicit <see cref="Set"/> overrides it — including an explicit <see cref="Suppress"/> (0).
+    /// </summary>
+    public void FillDefaultsFromCatalog()
+    {
+        FillDefault(OptionA);
+        foreach (var n in Notifications.All)
+        {
+            if (n.Type != MsgType.Choice)
+                continue;
+            Set(n.ChoiceIdx, n.ChoiceDefault);
+        }
+    }
+
+    /// <summary>
     /// QC <c>ReplicateVars</c> (notifications/all.qh:884): for every MSG_CHOICE notification (one per
     /// <see cref="Notification.ChoiceIdx"/> — team variants share an idx), read the client's
     /// <c>notification_CHOICE_&lt;cvarname&gt;</c> cvar and store it in the per-index array. The supplied
     /// <paramref name="cvar"/> resolves a cvar name to its current int value for this client (e.g. the
     /// per-client cvar table on the server, or the local cvars on the client). Unset cvars take
-    /// <paramref name="defaultValue"/> (QC ACVNN default — terse / option A).
+    /// <paramref name="defaultValue"/> when explicitly specified, or each choice's catalog
+    /// <see cref="Notification.ChoiceDefault"/> when omitted/null.
     /// </summary>
-    public void ReplicateFromCvars(System.Func<string, int?> cvar, int defaultValue = OptionA)
+    public void ReplicateFromCvars(System.Func<string, int?> cvar, int? defaultValue = null)
     {
         foreach (var n in Notifications.All)
         {
@@ -102,7 +121,7 @@ public sealed class NotificationChoiceState
                 continue;
 
             string cvarName = "notification_" + ChoiceCvarName(n);
-            int value = cvar(cvarName) ?? defaultValue;
+            int value = cvar(cvarName) ?? defaultValue ?? n.ChoiceDefault;
             Set(n.ChoiceIdx, value);
         }
     }

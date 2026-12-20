@@ -158,7 +158,7 @@ public class CountdownAnnouncerTests : IDisposable
     {
         if (secondsLeft <= 0)
         {
-            NotificationSystem.Send(NotifBroadcast.All, null, MsgType.Multi, "BEGIN"); // ANNCE_BEGIN + center
+            NotificationSystem.Send(NotifBroadcast.All, null, MsgType.Multi, "COUNTDOWN_BEGIN"); // ANNCE_BEGIN + center
             return;
         }
         if (secondsLeft > 5) // QC Announcer_Gamestart: PREPARE only when the countdown exceeds 5s.
@@ -171,7 +171,7 @@ public class CountdownAnnouncerTests : IDisposable
     {
         if (secondsLeft <= 0)
         {
-            NotificationSystem.Send(NotifBroadcast.All, null, MsgType.Multi, "BEGIN");
+            NotificationSystem.Send(NotifBroadcast.All, null, MsgType.Multi, "COUNTDOWN_BEGIN");
             return;
         }
         AnnceIfEnabled("NUM_ROUNDSTART_" + secondsLeft);

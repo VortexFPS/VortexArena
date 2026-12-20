@@ -441,9 +441,8 @@ public static class MapLoader
         var cameraFaces = new Dictionary<int, List<int>>();
         var decorFaces = new List<int>();
         // Keep entity-owned faces out of prepared cells and occluders just as in the inline path.
-        var separate = VortexArena.Net.BrushSnapshot.EntityModels(bsp);
-        var excluded = new HashSet<int>(separate);
-        if (droppedSubmodels is not null) excluded.UnionWith(droppedSubmodels);
+        var (excluded, separate) = MapEntityFilter.SplitEntitySubmodels(
+            bsp, droppedSubmodels, VortexArena.Net.BrushSnapshot.UsesPose);
         bool[]? dropFace = BuildDroppedFaceMask(bsp, excluded);
         bool deluxe = EffectiveDeluxemapped(bsp, assets, mapName);
 

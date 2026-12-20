@@ -72,7 +72,7 @@ public sealed class BrushMoverTests
         OnMap(map, world =>
         {
             var bsp = world.MapBsp!;
-            var separate = BrushSnapshot.EntityModels(bsp);
+            var separate = MapEntityFilter.SplitEntitySubmodels(bsp, null, BrushSnapshot.UsesPose).Separate;
             var poses = new HashSet<string>();
             foreach (var e in world.Services.EntityTable.All)
                 if (BrushSnapshot.TryCreate(e.Index, e, out var state) && state.Alpha != 255)
@@ -104,7 +104,7 @@ public sealed class BrushMoverTests
         {
             var door = BrushEntity(world, model);
             var trigger = BrushEntity(world, button);
-            Assert.Contains(int.Parse(model[1..]), BrushSnapshot.EntityModels(world.MapBsp!));
+            Assert.Contains(int.Parse(model[1..]), MapEntityFilter.SplitEntitySubmodels(world.MapBsp!, null, BrushSnapshot.UsesPose).Separate);
             Assert.Equal(Vector3.UnitZ, door.MoveDir);
             Assert.Equal(Vector3.UnitZ * travel, door.Pos2 - door.Pos1);
             var player = new Player { Health = 100, Flags = EntFlags.Client };
@@ -478,7 +478,8 @@ public sealed class BrushMoverTests
     {
         var e = new Entity { ClassName = "func_clientillusionary", Model = "*1", Solid = Solid.Not, AlphaKey = 0.5f };
         Assert.True(BrushSnapshot.TryCreate(42, e, out var decoration));
-        Assert.Equal(NetEntityKind.BrushModel, decoration.Kind);
+        Assert.Equal(NetEntityKind.BrushCollider, decoration.Kind);
+        Assert.True(decoration.Flags.HasFlag(NetEntityFlags.NonSolidBrush));
         Assert.Equal(128, decoration.Alpha);
         e.Inactive = true;
         Assert.False(BrushSnapshot.TryCreate(42, e, out _));

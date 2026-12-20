@@ -53,13 +53,13 @@ public class SnapshotDeltaTests
     }
 
     [Theory]
-    [InlineData(NetEntityKind.BrushCollider)]
-    [InlineData(NetEntityKind.BrushModel)]
-    public void SnapshotTracksInlineBrushPoseUntilAuthoritativeRemoval(NetEntityKind kind)
+    [InlineData(NetEntityFlags.None)]
+    [InlineData(NetEntityFlags.NonSolidBrush)]
+    public void SnapshotTracksInlineBrushPoseUntilAuthoritativeRemoval(NetEntityFlags flags)
     {
         const int id = 16402;
         var brush = NetEntityState.Empty(id);
-        brush.Kind = kind;
+        brush.Kind = NetEntityKind.BrushCollider;
         brush.Model = "*17";
         brush.Origin = new Vector3(32, -64, 16);
         var states = new Dictionary<int, NetEntityState> { [id] = brush };
@@ -74,15 +74,17 @@ public class SnapshotDeltaTests
 
         brush.Origin = new Vector3(64, -64, 16);
         brush.Angles = new Vector3(0, 90, 0);
+        brush.Flags = flags;
         states[id] = brush;
         writer.Reset();
         server.EncodeSnapshot(writer, states, snapshotSeq: 2);
         var update = new BitReader(writer.WrittenSpan);
         var decoded = client.DecodeSnapshot(ref update)![id];
-        Assert.Equal(kind, decoded.Kind);
+        Assert.Equal(brush.Kind, decoded.Kind);
         Assert.Equal(brush.Model, decoded.Model);
         Assert.Equal(brush.Origin, decoded.Origin);
         Assert.Equal(brush.Angles, decoded.Angles);
+        Assert.Equal(brush.Flags, decoded.Flags);
         server.Ack(client.LastDecodedSeq);
 
         states.Clear();

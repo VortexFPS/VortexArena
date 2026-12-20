@@ -18,7 +18,8 @@ public sealed class RemoteBrushCollision(IEntityService entities,
         _seen.Clear();
         foreach (var (id, state) in colliders)
         {
-            if (state.Kind != NetEntityKind.BrushCollider || string.IsNullOrEmpty(state.Model) || state.Model[0] != '*'
+            if (state.Kind != NetEntityKind.BrushCollider || (state.Flags & NetEntityFlags.NonSolidBrush) != 0
+                || string.IsNullOrEmpty(state.Model) || state.Model[0] != '*'
                 || !models.TryGetValue(state.Model, out var model))
                 continue;
             if (!float.IsFinite(state.Origin.LengthSquared()) || !float.IsFinite(state.Angles.LengthSquared()))

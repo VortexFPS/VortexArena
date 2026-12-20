@@ -19,8 +19,7 @@ public enum NetEntityKind : byte
     Nameplate = 7,   // ent_cs lightweight: position+team+health only (radar/nameplate, no model)
     NadeOrb = 8,     // a nade_orb effect entity (heal/ammo/entrap/veil orb — model + color-flash containment field)
     Body = 9,        // CopyBody clone (frozen player pose, no nameplate or carried weapon)
-    BrushCollider = 10, // inline BSP pose for rendering, prediction and visibility traces
-    BrushModel = 11,    // render-only inline BSP pose (non-solid door or decoration)
+    BrushCollider = 10, // inline BSP pose for presentation and, unless NonSolidBrush, client traces
 }
 
 /// <summary>
@@ -47,6 +46,7 @@ public enum NetEntityFlags : ushort
     // here so the client can re-derive MF_ROCKET per player (ComposeForcedAppearance) instead of networking MF_*.
     UsingJetpack = 1 << 8,
     SpawnParity = 1 << 9, // persistent across the life, including when the first spawn snapshot is lost
+    NonSolidBrush = 1 << 10, // visual-only inline model, e.g. a rotating healpod ring
 }
 
 /// <summary>

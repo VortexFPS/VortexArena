@@ -2730,7 +2730,7 @@ public sealed partial class NetGame : Node3D
         IReadOnlySet<int>? scriptedSubmodels = SetupMapBgm(_bsp);
         // Compile each entity-owned mesh once. Exclude its face range from static cells,
         // PVS and occluders even while the entity is absent (e.g. a broken wall).
-        var separate = BrushSnapshot.EntityModels(_bsp);
+        var (_, separate) = MapEntityFilter.SplitEntitySubmodels(_bsp, _droppedSubmodels, BrushSnapshot.UsesPose);
         if (scriptedSubmodels is not null) separate.UnionWith(scriptedSubmodels);
         using (LoadTimeline.Phase("map.build"))
         {

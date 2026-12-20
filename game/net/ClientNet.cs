@@ -1713,7 +1713,7 @@ public sealed class ClientNet : IDisposable
         {
             _brushModels.Clear();
             foreach (var (id, state) in entities)
-                if (state.Kind is NetEntityKind.BrushCollider or NetEntityKind.BrushModel)
+                if (state.Kind == NetEntityKind.BrushCollider)
                     _brushModels.Add(id, state);
             BrushesChanged?.Invoke(_brushModels);
         }
@@ -1785,7 +1785,7 @@ public sealed class ClientNet : IDisposable
         foreach (KeyValuePair<int, NetEntityState> kv in entities)
         {
             int netId = kv.Key;
-            if (kv.Value.Kind is NetEntityKind.BrushCollider or NetEntityKind.BrushModel)
+            if (kv.Value.Kind == NetEntityKind.BrushCollider)
             {
                 _remotes.Remove(netId);
                 continue;

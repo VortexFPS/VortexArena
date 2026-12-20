@@ -161,7 +161,7 @@ public static class NetProtocol
     /// v33: entity scale uses its own delta bit alongside countdown indicators.
     /// v34: owner warp rotation with each position ack, input aim in the original room frame.
     /// v35: reliable map warpzone geometry and link changes.
-    /// v36: inline brushes are rendered from snapshots, including non-solid BrushModel entities.
+    /// v36: render all inline movers from snapshots and honor NonSolidBrush in prediction.
     public const uint ProtocolVersion = 36;
 
     /// <summary>Ordered, reliable ENet channel — handshake, spawns/removes, notifications, scores.</summary>

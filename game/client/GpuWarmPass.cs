@@ -150,13 +150,19 @@ public partial class GpuWarmPass : Node
         list.Add(new MeshInstance3D { Name = "WarmDlightSkinShadow", Mesh = tangentTri, MaterialOverride = skinMat, CastShadow = GeometryInstance3D.ShadowCastingSetting.On });
         list.Add(new MeshInstance3D { Name = "WarmDlightSkinNoTan", Mesh = noTangentTri, MaterialOverride = skinMat, CastShadow = GeometryInstance3D.ShadowCastingSetting.On });
         list.Add(new MeshInstance3D { Name = "WarmDlightSkinAlpha", Mesh = tangentTri, MaterialOverride = skinMat, Transparency = 0.5f, CastShadow = GeometryInstance3D.ShadowCastingSetting.Off });
+        list.Add(new MeshInstance3D { Name = "WarmDlightSkinAlphaShadow", Mesh = tangentTri, MaterialOverride = skinMat, Transparency = 0.5f, CastShadow = GeometryInstance3D.ShadowCastingSetting.On });
         list.Add(new MeshInstance3D { Name = "WarmDlightSkinNoTanAlpha", Mesh = noTangentTri, MaterialOverride = skinMat, Transparency = 0.5f, CastShadow = GeometryInstance3D.ShadowCastingSetting.Off });
+        list.Add(new MeshInstance3D { Name = "WarmDlightSkinNoTanAlphaShadow", Mesh = noTangentTri, MaterialOverride = skinMat, Transparency = 0.5f, CastShadow = GeometryInstance3D.ShadowCastingSetting.On });
         list.Add(new MeshInstance3D { Name = "WarmSkinShaded", Mesh = tangentTri, MaterialOverride = skinShadedMat, CastShadow = GeometryInstance3D.ShadowCastingSetting.On });
-        // GPU vertex-morph meshes (ModelAnimator.ApplyFrameGpu: CTF flags, animated MD3 props) carry
-        // CUSTOM0/CUSTOM1 RgbaFloat attributes; warm both Md3MorphShader and PlayerSkinShader on that exact layout.
+        // GPU vertex-morph meshes (ModelAnimator.ApplyFrameGpu: CTF flags, g_strength/g_invincible 30-frame
+        // powerups, animated MD3 props) carry CUSTOM0/CUSTOM1 RgbaFloat attributes; warm both opaque and
+        // translucent fade/ghost states (CastShadow On and Off) on that exact layout.
         list.Add(new MeshInstance3D { Name = "WarmMd3Morph", Mesh = md3MorphTri, MaterialOverride = morphMat, CastShadow = GeometryInstance3D.ShadowCastingSetting.On });
         list.Add(new MeshInstance3D { Name = "WarmMd3MorphNoShad", Mesh = md3MorphTri, MaterialOverride = morphMat, CastShadow = GeometryInstance3D.ShadowCastingSetting.Off });
+        list.Add(new MeshInstance3D { Name = "WarmMd3MorphAlpha", Mesh = md3MorphTri, MaterialOverride = morphMat, Transparency = 0.55f, CastShadow = GeometryInstance3D.ShadowCastingSetting.On });
+        list.Add(new MeshInstance3D { Name = "WarmMd3MorphAlphaNoShad", Mesh = md3MorphTri, MaterialOverride = morphMat, Transparency = 0.55f, CastShadow = GeometryInstance3D.ShadowCastingSetting.Off });
         list.Add(new MeshInstance3D { Name = "WarmMd3MorphSkinUnshaded", Mesh = md3MorphTri, MaterialOverride = skinMat, CastShadow = GeometryInstance3D.ShadowCastingSetting.On });
+        list.Add(new MeshInstance3D { Name = "WarmMd3MorphSkinAlpha", Mesh = md3MorphTri, MaterialOverride = skinMat, Transparency = 0.55f, CastShadow = GeometryInstance3D.ShadowCastingSetting.On });
         list.Add(new MeshInstance3D { Name = "WarmMd3MorphSkinShaded", Mesh = md3MorphTri, MaterialOverride = skinShadedMat, CastShadow = GeometryInstance3D.ShadowCastingSetting.On });
 
         // Warpzone-straddling clip shaders (WarpzoneModels.cs) + live portal window shader (PortalRenderer.cs):
@@ -174,8 +180,9 @@ public partial class GpuWarmPass : Node
             list.Add(new MeshInstance3D { Name = "WarmWarpMd3Morph", Mesh = md3MorphTri, MaterialOverride = warpMorphMat, CastShadow = GeometryInstance3D.ShadowCastingSetting.On });
         }
 
-        // 1b. CsqcModelEffects + ghost-item flat material variants + ClientWorld.DuotoneVariant emission
-        //     variants + untextured MD3 default material (ViewEntityRenderer.BuildInto).
+        // 1b. CsqcModelEffects + ghost-item flat material variants (including CastShadow=On and GPU Md3Morph
+        //     layout used by 30-frame Strength/Invincible respawn ghosts) + ClientWorld.DuotoneVariant emission
+        //     variants (opaque + expiring fade) + untextured MD3 default material (ViewEntityRenderer.BuildInto).
         var flatGhost = new StandardMaterial3D { ShadingMode = BaseMaterial3D.ShadingModeEnum.Unshaded, BlendMode = BaseMaterial3D.BlendModeEnum.Mix };
         var stdAdd = new StandardMaterial3D { ShadingMode = BaseMaterial3D.ShadingModeEnum.Unshaded, Transparency = BaseMaterial3D.TransparencyEnum.Alpha, BlendMode = BaseMaterial3D.BlendModeEnum.Add, CullMode = BaseMaterial3D.CullModeEnum.Disabled, DisableReceiveShadows = true };
         var stdNoDepth = new StandardMaterial3D { ShadingMode = BaseMaterial3D.ShadingModeEnum.Unshaded, NoDepthTest = true };
@@ -184,20 +191,41 @@ public partial class GpuWarmPass : Node
         list.Add(new MeshInstance3D { Name = "WarmDefaultUntextured", Mesh = noTangentTri, CastShadow = GeometryInstance3D.ShadowCastingSetting.On });
         list.Add(new MeshInstance3D { Name = "WarmDefaultUntexturedNoShad", Mesh = noTangentTri, CastShadow = GeometryInstance3D.ShadowCastingSetting.Off });
         list.Add(new MeshInstance3D { Name = "WarmFlatGhostOpaque", Mesh = noTangentTri, MaterialOverride = flatGhost, CastShadow = GeometryInstance3D.ShadowCastingSetting.Off });
+        list.Add(new MeshInstance3D { Name = "WarmFlatGhostOpaqueShadow", Mesh = noTangentTri, MaterialOverride = flatGhost, CastShadow = GeometryInstance3D.ShadowCastingSetting.On });
         list.Add(new MeshInstance3D { Name = "WarmFlatGhostAlpha", Mesh = noTangentTri, MaterialOverride = flatGhost, Transparency = 0.55f, CastShadow = GeometryInstance3D.ShadowCastingSetting.Off });
+        list.Add(new MeshInstance3D { Name = "WarmFlatGhostAlphaShadow", Mesh = noTangentTri, MaterialOverride = flatGhost, Transparency = 0.55f, CastShadow = GeometryInstance3D.ShadowCastingSetting.On });
         list.Add(new MeshInstance3D { Name = "WarmFlatGhostTanAlpha", Mesh = tangentTri, MaterialOverride = flatGhost, Transparency = 0.55f, CastShadow = GeometryInstance3D.ShadowCastingSetting.Off });
+        list.Add(new MeshInstance3D { Name = "WarmFlatGhostTanAlphaShadow", Mesh = tangentTri, MaterialOverride = flatGhost, Transparency = 0.55f, CastShadow = GeometryInstance3D.ShadowCastingSetting.On });
+        list.Add(new MeshInstance3D { Name = "WarmFlatGhostMorphOpaque", Mesh = md3MorphTri, MaterialOverride = flatGhost, CastShadow = GeometryInstance3D.ShadowCastingSetting.On });
+        list.Add(new MeshInstance3D { Name = "WarmFlatGhostMorphAlpha", Mesh = md3MorphTri, MaterialOverride = flatGhost, Transparency = 0.55f, CastShadow = GeometryInstance3D.ShadowCastingSetting.On });
+        list.Add(new MeshInstance3D { Name = "WarmFlatGhostMorphAlphaNoShad", Mesh = md3MorphTri, MaterialOverride = flatGhost, Transparency = 0.55f, CastShadow = GeometryInstance3D.ShadowCastingSetting.Off });
         list.Add(new MeshInstance3D { Name = "WarmStdAdd", Mesh = noTangentTri, MaterialOverride = stdAdd, CastShadow = GeometryInstance3D.ShadowCastingSetting.Off });
         list.Add(new MeshInstance3D { Name = "WarmCylindricLine", Mesh = quad, MaterialOverride = stdAdd, CastShadow = GeometryInstance3D.ShadowCastingSetting.Off });
         list.Add(new MeshInstance3D { Name = "WarmStdNoDepth", Mesh = noTangentTri, MaterialOverride = stdNoDepth, CastShadow = GeometryInstance3D.ShadowCastingSetting.Off });
         list.Add(new MeshInstance3D { Name = "WarmStdEmission", Mesh = noTangentTri, MaterialOverride = stdEmission, CastShadow = GeometryInstance3D.ShadowCastingSetting.On });
+        list.Add(new MeshInstance3D { Name = "WarmStdEmissionAlpha", Mesh = noTangentTri, MaterialOverride = stdEmission, Transparency = 0.55f, CastShadow = GeometryInstance3D.ShadowCastingSetting.On });
         list.Add(new MeshInstance3D { Name = "WarmStdNormEmission", Mesh = tangentTri, MaterialOverride = stdNormEmiss, CastShadow = GeometryInstance3D.ShadowCastingSetting.On });
+        list.Add(new MeshInstance3D { Name = "WarmStdNormEmissionAlpha", Mesh = tangentTri, MaterialOverride = stdNormEmiss, Transparency = 0.55f, CastShadow = GeometryInstance3D.ShadowCastingSetting.On });
 
         // 2. Skinned PlayerSkinShader PSO variants (tangent + no-tangent, opaque + transparent fade,
-        //    shadow on & off, unshaded + shaded) — Vulkan keys skinning + tangent vertex attributes
-        //    separately, so warming real 1-bone Skeleton3D meshes prevents synchronous SURFACE compiles
-        //    the first time a skinned player model (with normal-map tangents) renders or fades.
+        //    shadow on & off, unshaded + shaded, plus double-sided alpha-scissor hair like pyriahair) —
+        //    Vulkan keys skinning + tangent vertex attributes separately, so warming real 1-bone Skeleton3D
+        //    meshes prevents synchronous SURFACE compiles on first sight or corpse/spawn-shield fade.
         var skelMeshNoTan = BuildTinySkinnedTriangle(withTangent: false);
         var skelMeshTan = BuildTinySkinnedTriangle(withTangent: true);
+        var skelHairMat = new StandardMaterial3D
+        {
+            ShadingMode = BaseMaterial3D.ShadingModeEnum.Unshaded,
+            Transparency = BaseMaterial3D.TransparencyEnum.AlphaScissor,
+            AlphaScissorThreshold = 0.5f,
+            CullMode = BaseMaterial3D.CullModeEnum.Disabled,
+        };
+        var skelHairBlendMat = new StandardMaterial3D
+        {
+            Transparency = BaseMaterial3D.TransparencyEnum.Alpha,
+            CullMode = BaseMaterial3D.CullModeEnum.Disabled,
+            NormalEnabled = true,
+        };
         var skel = new Skeleton3D { Name = "WarmDlightSkel" };
         skel.AddBone("root");
         skel.SetBoneRest(0, Transform3D.Identity);
@@ -219,9 +247,16 @@ public partial class GpuWarmPass : Node
         AddSkinnedWarm("WarmSkinnedTanOpaque", skelMeshTan, skinMat, 0f, GeometryInstance3D.ShadowCastingSetting.On);
         AddSkinnedWarm("WarmSkinnedTanNoShadow", skelMeshTan, skinMat, 0f, GeometryInstance3D.ShadowCastingSetting.Off);
         AddSkinnedWarm("WarmSkinnedTanAlpha", skelMeshTan, skinMat, 0.5f, GeometryInstance3D.ShadowCastingSetting.Off);
+        AddSkinnedWarm("WarmSkinnedTanAlphaShadow", skelMeshTan, skinMat, 0.5f, GeometryInstance3D.ShadowCastingSetting.On);
         AddSkinnedWarm("WarmSkinnedTanShaded", skelMeshTan, skinShadedMat, 0f, GeometryInstance3D.ShadowCastingSetting.On);
         AddSkinnedWarm("WarmSkinnedOpaque", skelMeshNoTan, skinMat, 0f, GeometryInstance3D.ShadowCastingSetting.On);
         AddSkinnedWarm("WarmSkinnedAlpha", skelMeshNoTan, skinMat, 0.5f, GeometryInstance3D.ShadowCastingSetting.Off);
+        AddSkinnedWarm("WarmSkinnedAlphaShadow", skelMeshNoTan, skinMat, 0.5f, GeometryInstance3D.ShadowCastingSetting.On);
+        AddSkinnedWarm("WarmSkinnedHairOpaque", skelMeshNoTan, skelHairMat, 0f, GeometryInstance3D.ShadowCastingSetting.On);
+        AddSkinnedWarm("WarmSkinnedHairAlpha", skelMeshNoTan, skelHairMat, 0.5f, GeometryInstance3D.ShadowCastingSetting.On);
+        AddSkinnedWarm("WarmSkinnedHairAlphaNoShad", skelMeshNoTan, skelHairMat, 0.5f, GeometryInstance3D.ShadowCastingSetting.Off);
+        AddSkinnedWarm("WarmSkinnedHairBlend", skelMeshNoTan, skelHairBlendMat, 0f, GeometryInstance3D.ShadowCastingSetting.On);
+        AddSkinnedWarm("WarmSkinnedHairBlendAlpha", skelMeshNoTan, skelHairBlendMat, 0.5f, GeometryInstance3D.ShadowCastingSetting.On);
         if (PortalRenderer.ActiveMapHasPortals)
         {
             var warpSkinMat = new ShaderMaterial { Shader = Loaders.PlayerSkinShader.GetWarpClipShader(unshaded: true) };
@@ -376,6 +411,7 @@ public partial class GpuWarmPass : Node
         if (withTangent)
             arrays[(int)Mesh.ArrayType.Tangent] = new float[] { 1, 0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1 };
         arrays[(int)Mesh.ArrayType.TexUV] = new[] { Vector2.Zero, Vector2.Right, Vector2.Down };
+        arrays[(int)Mesh.ArrayType.Index] = new[] { 0, 1, 2 };
         mesh.AddSurfaceFromArrays(Mesh.PrimitiveType.Triangles, arrays);
         return mesh;
     }
@@ -392,6 +428,7 @@ public partial class GpuWarmPass : Node
         arrays[(int)Mesh.ArrayType.TexUV] = new[] { Vector2.Zero, Vector2.Right, Vector2.Down };
         arrays[(int)Mesh.ArrayType.Bones] = new int[] { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
         arrays[(int)Mesh.ArrayType.Weights] = new float[] { 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0 };
+        arrays[(int)Mesh.ArrayType.Index] = new[] { 0, 1, 2 };
         mesh.AddSurfaceFromArrays(Mesh.PrimitiveType.Triangles, arrays);
         return mesh;
     }

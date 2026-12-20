@@ -3,15 +3,54 @@
 # Usage: perf-run.sh <label> <secs> [extra --cvar flags...]
 #   perf-run.sh baseline 35
 #   perf-run.sh pvs_off  35 --cvar r_pvs_cull 0
-# Env: PERF_MAP (default catharsis), PERF_BOTS (default 6), PERF_DEBUG=1 (Godot console binary
-# on the project instead of the release export — NOT release-representative),
+#   PERF_PRESET=space-elevator perf-run.sh se 40
+#   PERF_PRESET=solarium       perf-run.sh sol 40
+# Env: PERF_PRESET (catharsis | stormkeep | space-elevator | solarium — fills map/gametype/bots/feature cvars),
+# PERF_MAP (default catharsis), PERF_GAMETYPE (default dm), PERF_BOTS (default 6),
+# PERF_DEBUG=1 (Godot console binary on the project instead of the release export — NOT release-representative),
 # PERF_USERDIR (capture profile dir; default _scratch/perf-userdir, "real" = the daily ~/XonData),
 # PERF_BASELINE (path to a perf_*.json to --diff against; the twin of perf-run.ps1's -Baseline).
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/tools/lib/run-timeout.sh"   # portable `timeout` (absent on macOS)
 LABEL="${1:-run}"; SECS="${2:-35}"; shift 2 || true
-MAP="${PERF_MAP:-catharsis}"; BOTS="${PERF_BOTS:-6}"
+
+# Named presets bundle the map, gametype, bot count, and rendering feature cvars that stress that map.
+# Explicit PERF_MAP / PERF_GAMETYPE / PERF_BOTS env overrides win over the preset defaults.
+PRESET_MAP="catharsis"
+PRESET_GAMETYPE="dm"
+PRESET_BOTS="6"
+PRESET_CVARS=()
+case "${PERF_PRESET:-}" in
+    ""|catharsis)
+        PRESET_MAP="catharsis"; PRESET_GAMETYPE="dm"; PRESET_BOTS="6" ;;
+    stormkeep)
+        PRESET_MAP="stormkeep"; PRESET_GAMETYPE="dm"; PRESET_BOTS="6" ;;
+    space-elevator)
+        # Heavy open-space CTF map with 4 warpzones, 22 jump pads, and additive lighting.
+        PRESET_MAP="space-elevator"; PRESET_GAMETYPE="ctf"; PRESET_BOTS="10"
+        PRESET_CVARS=(--cvar cl_portal_render 1 --cvar cl_warpzone_fade 1) ;;
+    solarium)
+        # Heavy multi-pool reflective water map with breakable barrels and dense static prop instancing.
+        PRESET_MAP="solarium"; PRESET_GAMETYPE="dm"; PRESET_BOTS="10"
+        PRESET_CVARS=(--cvar r_water 1) ;;
+    *)
+        echo "!!! unknown PERF_PRESET '${PERF_PRESET}' (expected: catharsis, stormkeep, space-elevator, solarium)" >&2
+        exit 1 ;;
+esac
+
+MAP="${PERF_MAP:-$PRESET_MAP}"
+GAMETYPE="${PERF_GAMETYPE:-$PRESET_GAMETYPE}"
+BOTS="${PERF_BOTS:-$PRESET_BOTS}"
+
+mkdir -p "$ROOT/_scratch"
+
+# Preflight: refuse to capture a missing map (the engine silently falls back to a flat floor).
+if [ ! -f "$ROOT/data/maps/${MAP}.pk3" ] && ! ls "$ROOT"/data/*.pk3dir/maps/"${MAP}.bsp" >/dev/null 2>&1; then
+    echo "!!! map '$MAP' not found in this checkout (no data/maps/${MAP}.pk3 or data/*.pk3dir/maps/${MAP}.bsp)." >&2
+    echo "    run ./vx setup, or sync data/maps from the main checkout." >&2
+    exit 1
+fi
 
 # Isolated capture profile (VORTEX_USERDIR, honored by UserPaths.cs) — captures used to mutate the
 # real ~/XonData/config.cfg and inherit whatever the last playtest left configured.
@@ -56,7 +95,7 @@ fi
 
 powershell -NoProfile -Command "Get-Process Godot*,VortexArena* -ErrorAction SilentlyContinue | Stop-Process -Force" 2>/dev/null
 BEFORE=$(ls -t "$LOGDIR"/*.log 2>/dev/null | head -1)
-echo ">>> [$LABEL] $MAP + $BOTS bots, ${SECS}s  extra: $*"
+echo ">>> [$LABEL] $MAP/$GAMETYPE + $BOTS bots, ${SECS}s  extra: ${PRESET_CVARS[*]+"${PRESET_CVARS[*]}"} $*"
 # Pinned capture profile (later --cvar wins, so caller flags override the pins — see perf-run.ps1
 # for the rationale per pin; cl_maxfps 0 = truly uncapped since 2026-07-06, captures measure peak;
 # cl_frameprofiler_rendertime 1 buys the rcpu/gpu split that the game defaults OFF, and both arms of
@@ -69,20 +108,31 @@ if [ "${PERF_SCENARIO:-demo}" = "demo" ]; then
                    --cvar g_forced_respawn 1
                    --cvar bot_ai_weapon_rotate 8)
 fi
+# On display-less Linux hosts (no DISPLAY or WAYLAND_DISPLAY), wrap in xvfb-run automatically when present.
+DISPLAY_WRAP=()
+if [ "$(uname -s)" = "Linux" ] && [ -z "${DISPLAY:-}" ] && [ -z "${WAYLAND_DISPLAY:-}" ] && command -v xvfb-run >/dev/null 2>&1; then
+    RES="${PERF_RES:-1280x720}"
+    DISPLAY_WRAP=(xvfb-run -a -s "-screen 0 ${RES}x24")
+fi
 # ${arr[@]+"${arr[@]}"} rather than "${arr[@]}": under `set -u`, macOS's bash 3.2 treats expanding an EMPTY
 # array as an unbound variable and aborts. bash 4.4+ does not, which is why this only ever failed off the dev
 # box. EXTRA_ARGS carries --path on a PERF_DEBUG run and --data on a release capture, so it is no longer
 # empty either way — the guard stays regardless, since which branch fills it is not this line's business.
-run_with_timeout $((SECS+60)) "$EXE" ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} --host "$MAP" --gametype dm --bots "$BOTS" \
+run_with_timeout $((SECS+60)) ${DISPLAY_WRAP[@]+"${DISPLAY_WRAP[@]}"} "$EXE" ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} --host "$MAP" --gametype "$GAMETYPE" --bots "$BOTS" \
     --cvar cl_frameprofiler 2 --cvar cl_frameprofiler_hitchms 8 \
     --cvar cl_frameprofiler_rendertime 1 \
     --cvar cl_autopause 0 --cvar cl_portal_render 0 --cvar vid_vsync 0 --cvar cl_maxfps 0 \
     ${SCENARIO_ARGS[@]+"${SCENARIO_ARGS[@]}"} \
+    ${PRESET_CVARS[@]+"${PRESET_CVARS[@]}"} \
     "$@" --quit-after-seconds "$SECS" > "$ROOT/_scratch/perf_${LABEL}.out" 2>&1
 sleep 2   # session-log writer flush
 NEW=$(ls -t "$LOGDIR"/*.log 2>/dev/null | head -1)
 if [ "$NEW" = "${BEFORE:-}" ] || [ -z "$NEW" ]; then
     echo "!!! no new session log (boot failed?) — see _scratch/perf_${LABEL}.out"; tail -20 "$ROOT/_scratch/perf_${LABEL}.out"; exit 1
+fi
+if grep -q "runs on a flat floor" "$ROOT/_scratch/perf_${LABEL}.out" 2>/dev/null; then
+    echo "!!! capture INVALID: engine could not mount '$MAP' (ran on a flat floor). No json written." >&2
+    exit 1
 fi
 echo ">>> [$LABEL] session: $(basename "$NEW")"
 . "$ROOT/tools/lib/find-python.sh"

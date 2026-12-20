@@ -3444,10 +3444,12 @@ public sealed class ServerNet : IDisposable
             if (!string.IsNullOrEmpty(e.Model) && e.Model.StartsWith('*'))
             {
                 int brushId = EntityNetBase + e.Index;
-                if (e.Solid == Solid.Bsp && brushId <= ushort.MaxValue)
+                if ((e.Solid == Solid.Bsp || e.ClassName == "func_rotating") && brushId <= ushort.MaxValue)
                 {
                     NetEntityState brush = NetEntityState.Empty(brushId);
                     brush.Kind = NetEntityKind.BrushCollider;
+                    if (e.Solid != Solid.Bsp)
+                        brush.Flags |= NetEntityFlags.NonSolidBrush;
                     brush.Model = e.Model;
                     brush.Origin = e.Origin;
                     brush.Angles = e.Angles;

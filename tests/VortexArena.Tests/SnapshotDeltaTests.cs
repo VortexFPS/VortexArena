@@ -72,6 +72,7 @@ public class SnapshotDeltaTests
 
         brush.Origin = new Vector3(64, -64, 16);
         brush.Angles = new Vector3(0, 90, 0);
+        brush.Flags = NetEntityFlags.NonSolidBrush;
         states[id] = brush;
         writer.Reset();
         server.EncodeSnapshot(writer, states, snapshotSeq: 2);
@@ -81,6 +82,7 @@ public class SnapshotDeltaTests
         Assert.Equal(brush.Model, decoded.Model);
         Assert.Equal(brush.Origin, decoded.Origin);
         Assert.Equal(brush.Angles, decoded.Angles);
+        Assert.Equal(brush.Flags, decoded.Flags);
         server.Ack(client.LastDecodedSeq);
 
         states.Clear();

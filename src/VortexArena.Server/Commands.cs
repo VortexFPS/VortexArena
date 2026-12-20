@@ -298,15 +298,16 @@ public sealed partial class Commands
         "g_xonoticversion",
     };
 
-    /// <summary>QC <c>notification_CHOICE_*</c> REPLICATE prefix (notifications/all.qh:884 ReplicateVars). The full
-    /// set is data-driven (one cvar per registered MSG_CHOICE notification), so the gate matches the prefix and
-    /// then confirms the trailing name resolves to a registered choice cvar before accepting — never an arbitrary
-    /// <c>notification_*</c> string (privilege-separation: an attacker-controlled wire name must reach only the
-    /// per-client choice store, never the world cvar table).</summary>
-    private const string ChoiceCvarPrefix = "notification_";
+    /// <summary>QC <c>notification_CHOICE_*</c> REPLICATE prefix (notifications/all.qh:889 ReplicateVars). The
+    /// full set is data-driven (one cvar per distinct MSG_CHOICE family, collapsing MULTITEAM_CHOICE colors via
+    /// <see cref="Notification.CvarName"/>), so the gate matches the prefix and then confirms the trailing name
+    /// resolves to a registered choice cvar before accepting — never an arbitrary <c>notification_*</c> string
+    /// (privilege-separation: an attacker-controlled wire name must reach only the per-client choice store, never
+    /// the world cvar table).</summary>
+    private const string ChoiceCvarPrefix = "notification_CHOICE_";
 
     /// <summary>True if <paramref name="name"/> is a registered MSG_CHOICE replication cvar (QC the per-choice
-    /// <c>notification_&lt;CHOICE_NAME&gt;</c> the client pushes via ReplicateVars). Built lazily from the
+    /// <c>notification_CHOICE_&lt;NAME&gt;</c> the client pushes via ReplicateVars). Built lazily from the
     /// notification registry so it tracks exactly the choices that exist.</summary>
     private static bool IsRegisteredChoiceCvar(string name)
     {
@@ -315,23 +316,23 @@ public sealed partial class Commands
         return RegisteredChoiceCvarNames.Contains(name);
     }
 
-    // The set of notification_<CHOICE> cvar names, one per registered MSG_CHOICE notification (team variants
-    // collapse to one shared cvar via ChoiceCvarName). Built LAZILY on first use — the notification registry is
-    // populated by Notifications.RegisterAll() at GameInit, which is guaranteed to run before any client can send
-    // a sentcvar, but AFTER this type may be statically touched; a static-init build would capture an empty set.
+    // The set of notification_CHOICE_<NAME> cvar names, one per distinct MSG_CHOICE family (MULTITEAM_CHOICE
+    // team variants collapse to one shared cvar via Notification.CvarName). Built LAZILY on first use and
+    // refreshed if Notifications.Count changes (covers tests that register/reset late).
     private static HashSet<string>? _registeredChoiceCvarNames;
+    private static int _registeredChoiceNotifCount;
     private static HashSet<string> RegisteredChoiceCvarNames
     {
         get
         {
-            // Rebuild if the registry has grown since we last cached (covers tests that register late).
-            if (_registeredChoiceCvarNames is null)
+            if (_registeredChoiceCvarNames is null || _registeredChoiceNotifCount != Notifications.Count)
             {
                 var s = new HashSet<string>(StringComparer.Ordinal);
                 foreach (var n in Notifications.All)
                     if (n.Type == MsgType.Choice)
-                        s.Add(ChoiceCvarPrefix + NotificationChoiceState.ChoiceCvarName(n));
+                        s.Add(n.CvarName);
                 _registeredChoiceCvarNames = s;
+                _registeredChoiceNotifCount = Notifications.Count;
             }
             return _registeredChoiceCvarNames;
         }
@@ -348,9 +349,9 @@ public sealed partial class Commands
     public NotificationChoiceState? GetChoiceState(Player p)
         => _choiceState.TryGetValue(p, out var st) ? st : null;
 
-    /// <summary>Store a received <c>notification_&lt;CHOICE&gt;</c> value into the caller's per-client choice array
-    /// (QC <c>CS(this).msg_choice_choices[it.nent_choice_idx] = …</c>). Resolves the choice index by matching the
-    /// cvar name to the registered choice's collapsed cvar name.</summary>
+    /// <summary>Store a received <c>notification_CHOICE_&lt;NAME&gt;</c> value into the caller's per-client choice
+    /// array (QC <c>CS(this).msg_choice_choices[it.nent_choice_idx] = …</c>). Resolves the choice index by
+    /// matching the cvar name to <see cref="Notification.CvarName"/>.</summary>
     private void StoreChoiceCvar(Player p, string cvarName, string value)
     {
         if (!_choiceState.TryGetValue(p, out var st))
@@ -367,7 +368,7 @@ public sealed partial class Commands
         foreach (var n in Notifications.All)
         {
             if (n.Type != MsgType.Choice) continue;
-            if (cvarName == ChoiceCvarPrefix + NotificationChoiceState.ChoiceCvarName(n))
+            if (cvarName == n.CvarName)
                 st.Set(n.ChoiceIdx, parsedOk ? parsed : n.ChoiceDefault);
         }
     }

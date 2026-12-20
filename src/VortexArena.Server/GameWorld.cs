@@ -1279,10 +1279,12 @@ public sealed class GameWorld
     {
         Commands = new Commands(this);
 
-        // [A5 #8] Resolve each frag/typefrag centerprint's MSG_CHOICE option (terse A / verbose B) from the
+        // [A5 #8] Resolve each frag/typefrag/CTF MSG_CHOICE option (terse A / verbose B / suppress) from the
         // RECIPIENT's own replicated notification_CHOICE_* preference (QC CS(recipient).msg_choice_choices). The
-        // per-client selections land in Commands via the sentcvar receive leg; point the obituary dispatch at them.
+        // per-client selections land in Commands via the sentcvar receive leg; point Scores and CTF at them.
         Scores.ChoiceStateProvider = Commands.GetChoiceState;
+        if (GameType is Ctf ctfChoice)
+            ctfChoice.ChoiceStateProvider = Commands.GetChoiceState;
 
         // QC LogDeath (server/damage.qc:100) → GameLogEcho: wire the kill event-log sink so Scores.Obituary emits
         // the :kill:...:items= line (with the powerups S/I item codes). Gated on sv_eventlog at the call site (QC's
@@ -3657,6 +3659,7 @@ public sealed class GameWorld
             // ---- the remaining team / objective modes ----
             case Ctf ctf:
                 ctf.Activate();
+                ctf.ChoiceStateProvider = Commands is not null ? Commands.GetChoiceState : null;
                 Scores.TeamScoreSource = ctf.GetTeamCaps;     // capture count is the team score
                 break;
             case Domination dom:

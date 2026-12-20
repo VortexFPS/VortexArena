@@ -701,4 +701,117 @@ public class HudNotifyMsgInfoParityTests : IDisposable
             Assert.Equal("notification_CENTER_TEAMCHANGE_FORCEDTEAM", ft!.CvarName);
         }
     }
+
+    // ============================================================================================
+    //  MSG_ANNCE, MSG_MULTI, and MSG_CHOICE parity audit (S2-A) against Xonotic all.inc
+    // ============================================================================================
+
+    [Fact]
+    public void MsgAnnceAudit_QueuetimeAndGentleDefaultsAndRoutingMatchXonoticAllInc()
+    {
+        var annces = Notifications.All.Where(n => n.Type == MsgType.Annce).ToList();
+        Assert.Equal(80, annces.Count);
+
+        // Countdown ticks, BEGIN, and TIMEOUT must all use ANNCE_INSTANT (-1f) so they bypass the queue
+        var begin = Notifications.ByName(MsgType.Annce, "BEGIN")!;
+        var timeout = Notifications.ByName(MsgType.Annce, "TIMEOUT")!;
+        var num1 = Notifications.ByName(MsgType.Annce, "NUM_1")!;
+        var gs5 = Notifications.ByName(MsgType.Annce, "NUM_GAMESTART_5")!;
+        var gs6 = Notifications.ByName(MsgType.Annce, "NUM_GAMESTART_6")!;
+        Assert.Equal(-1f, begin.Queuetime);
+        Assert.Equal(-1f, timeout.Queuetime);
+        Assert.Equal(-1f, num1.Queuetime);
+        Assert.Equal(-1f, gs5.Queuetime);
+        Assert.Equal(-1f, gs6.Queuetime);
+        Assert.Equal(AnnceNotifDefault.Always, gs5.AnnceDefault);
+        Assert.Equal(AnnceNotifDefault.Never, gs6.AnnceDefault);
+
+        // Achievements, killstreaks, headshot, prepare, remaining, vote use ANNCE_DEFTIME (2f)
+        var airshot = Notifications.ByName(MsgType.Annce, "ACHIEVEMENT_AIRSHOT")!;
+        var electro = Notifications.ByName(MsgType.Annce, "ACHIEVEMENT_ELECTROBITCH")!;
+        var ks03 = Notifications.ByName(MsgType.Annce, "KILLSTREAK_03")!;
+        var headshot = Notifications.ByName(MsgType.Annce, "HEADSHOT")!;
+        var multifrag = Notifications.ByName(MsgType.Annce, "MULTIFRAG")!;
+        Assert.Equal(2f, airshot.Queuetime);
+        Assert.Equal(2f, electro.Queuetime);
+        Assert.Equal(2f, ks03.Queuetime);
+        Assert.Equal(2f, headshot.Queuetime);
+        Assert.Equal(2f, multifrag.Queuetime);
+        Assert.Equal(AnnceNotifDefault.GentleOff, airshot.AnnceDefault);
+        Assert.Equal(AnnceNotifDefault.Always, electro.AnnceDefault);
+        Assert.Equal(AnnceNotifDefault.GentleOff, ks03.AnnceDefault);
+        Assert.Equal(AnnceNotifDefault.Always, headshot.AnnceDefault);
+        Assert.Equal(AnnceNotifDefault.Never, multifrag.AnnceDefault);
+
+        // No announcer should be left at default 0f queuetime
+        Assert.All(annces, n => Assert.True(n.Queuetime == -1f || n.Queuetime == 2f,
+            $"{n.RegistryName} has unexpected Queuetime={n.Queuetime}"));
+
+        // ShouldPlayAnnouncer: N___NEVER off unless cvar enables; N_GNTLOFF suppressed by cl_gentle or cl_gentle_messages; N__ALWAYS unaffected
+        Assert.False(NotificationRouting.ShouldPlayAnnouncer(multifrag));
+        Assert.True(NotificationRouting.ShouldPlayAnnouncer(multifrag, CvarsOf(("notification_ANNCE_MULTIFRAG", "2"))));
+        Assert.True(NotificationRouting.ShouldPlayAnnouncer(ks03));
+        Assert.False(NotificationRouting.ShouldPlayAnnouncer(ks03, CvarsOf(("cl_gentle", "1"))));
+        Assert.False(NotificationRouting.ShouldPlayAnnouncer(ks03, CvarsOf(("cl_gentle_messages", "1"))));
+        Assert.True(NotificationRouting.ShouldPlayAnnouncer(ks03, CvarsOf(("notification_ANNCE_KILLSTREAK_03", "2"), ("cl_gentle", "1"))));
+        Assert.True(NotificationRouting.ShouldPlayAnnouncer(begin, CvarsOf(("cl_gentle", "1"))));
+        Assert.False(NotificationRouting.ShouldPlayAnnouncer(begin, CvarsOf(("notification_ANNCE_BEGIN", "0"))));
+    }
+
+    [Fact]
+    public void MsgMultiAudit_AllSubNotificationsResolve_AndDeathMurderMonsterIncludesCenter()
+    {
+        var multis = Notifications.All.Where(n => n.Type == MsgType.Multi).ToList();
+        Assert.True(multis.Count >= 162);
+
+        foreach (var m in multis)
+        {
+            if (!string.IsNullOrEmpty(m.MultiAnnce))
+                Assert.NotNull(Notifications.ByName(MsgType.Annce, m.MultiAnnce));
+            if (!string.IsNullOrEmpty(m.MultiInfo))
+                Assert.NotNull(Notifications.ByName(MsgType.Info, m.MultiInfo));
+            if (!string.IsNullOrEmpty(m.MultiCenter))
+                Assert.NotNull(Notifications.ByName(MsgType.Center, m.MultiCenter));
+        }
+
+        // Regression: RegisterMulti used to shadow RegisterGeneratedMulti and drop CENTER_DEATH_SELF_MONSTER
+        var monsterMurder = Notifications.ByName(MsgType.Multi, "DEATH_MURDER_MONSTER")!;
+        Assert.Equal("DEATH_MURDER_MONSTER", monsterMurder.MultiInfo);
+        Assert.Equal("DEATH_SELF_MONSTER", monsterMurder.MultiCenter);
+
+        var victim = new Player { NetName = "Victim", Flags = EntFlags.Client };
+        Assert.True(NotificationSystem.Send(NotifBroadcast.One, victim, MsgType.Multi, "DEATH_MURDER_MONSTER",
+            "Victim", "MonsterOwner", "", 0, 0));
+        Assert.Contains(_rec.Log, d => d.Notification.RegistryName == "INFO_DEATH_MURDER_MONSTER");
+        Assert.Contains(_rec.Log, d => d.Notification.RegistryName == "CENTER_DEATH_SELF_MONSTER");
+    }
+
+    [Fact]
+    public void MsgChoiceAudit_AllOptionsResolveAndDiffer_AndNeutralEnemyVerboseAndCtfDefaultsMatchAllInc()
+    {
+        var choices = Notifications.All.Where(n => n.Type == MsgType.Choice).ToList();
+        Assert.Equal(33, choices.Count);
+
+        foreach (var c in choices)
+        {
+            Assert.False(string.IsNullOrEmpty(c.ChoiceOptionA), $"{c.RegistryName} missing OptionA");
+            Assert.False(string.IsNullOrEmpty(c.ChoiceOptionB), $"{c.RegistryName} missing OptionB");
+            Assert.NotEqual(c.ChoiceOptionA, c.ChoiceOptionB);
+            Assert.NotNull(Notifications.ByName(c.ChoiceType, c.ChoiceOptionA!));
+            Assert.NotNull(Notifications.ByName(c.ChoiceType, c.ChoiceOptionB!));
+        }
+
+        // Regression: CHOICE_CTF_PICKUP_ENEMY_NEUTRAL previously pointed OptionB to the non-verbose entry
+        var neutralEnemy = Notifications.ByName(MsgType.Choice, "CTF_PICKUP_ENEMY_NEUTRAL")!;
+        Assert.Equal("CTF_PICKUP_ENEMY_NEUTRAL", neutralEnemy.ChoiceOptionA);
+        Assert.Equal("CTF_PICKUP_ENEMY_NEUTRAL_VERBOSE", neutralEnemy.ChoiceOptionB);
+
+        // Xonotic all.inc:1053-1055: the 12 CTF capture-time choices default to N_VERBOSE (2), others to N__NORMAL (1)
+        foreach (string fam in new[] { "CTF_CAPTURE_BROKEN_", "CTF_CAPTURE_TIME_", "CTF_CAPTURE_UNBROKEN_" })
+        {
+            foreach (string suf in new[] { "RED", "BLUE", "YELLOW", "PINK" })
+                Assert.Equal(NotificationChoiceState.OptionB, Notifications.ByName(MsgType.Choice, fam + suf)!.ChoiceDefault);
+        }
+        Assert.Equal(NotificationChoiceState.OptionA, Notifications.ByName(MsgType.Choice, "FRAG")!.ChoiceDefault);
+    }
 }

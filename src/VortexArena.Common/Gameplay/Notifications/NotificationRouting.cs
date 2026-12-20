@@ -67,6 +67,34 @@ public static class NotificationRouting
     }
 
     /// <summary>
+    /// Resolve whether a <see cref="MsgType.Annce"/> notification should play on this client — mirrors QC
+    /// <c>Create_Notification_Entity_Annce</c> (<c>all.qc:402</c>) + <c>Local_Notification</c> (<c>all.qc:1193</c>):
+    /// <list type="bullet">
+    ///   <item><c>0</c> (<see cref="AnnceNotifDefault.Never"/>): disabled.</item>
+    ///   <item><c>1</c> (<see cref="AnnceNotifDefault.GentleOff"/>): enabled only when gentle mode
+    ///         (<c>cl_gentle</c> or <c>cl_gentle_messages</c>) is off.</item>
+    ///   <item><c>2</c> (<see cref="AnnceNotifDefault.Always"/>): always enabled.</item>
+    /// </list>
+    /// </summary>
+    public static bool ShouldPlayAnnouncer(Notification? notif, Func<string, string?>? readCvar = null)
+    {
+        if (notif is null)
+            return true;
+
+        int level = ReadIntCvar(readCvar, notif.CvarName, (int)notif.AnnceDefault);
+        if (level <= (int)AnnceNotifDefault.Never)
+            return false;
+        if (level == (int)AnnceNotifDefault.GentleOff)
+        {
+            bool gentle = ReadIntCvar(readCvar, "cl_gentle", 0) != 0
+                || ReadIntCvar(readCvar, "cl_gentle_messages", 0) != 0;
+            if (gentle)
+                return false;
+        }
+        return true;
+    }
+
+    /// <summary>
     /// Resolve the effective <c>MSG_INFO</c> display level (0 = disabled, 1 = console, 2 = chat+console) from
     /// the live <c>notification_INFO_*</c> cvar if set, falling back to <see cref="Notification.InfoDefault"/>.
     /// </summary>

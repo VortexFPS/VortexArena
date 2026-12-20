@@ -12,6 +12,8 @@ using VortexArena.Common.Framework;
 using VortexArena.Common.Services;
 using VortexArena.Engine.Collision;
 using VortexArena.Formats.Bsp;
+using VortexArena.Formats.Vfs;
+using VortexArena.Engine.Simulation;
 using VortexArena.Legacy.Csqc;
 using VortexArena.Legacy.Server;
 using VortexArena.QuakeC;
@@ -33,8 +35,8 @@ namespace VortexArena.Tests;
 /// <c>barrels-catharsis</c> - MOVE_NORMAL traces around two turned SOLID_BSP barrels.
 ///
 /// A trace is "exact" when the end position is the same three floats and the solid flags agree, "close"
-/// when it ends within 0.01 units, and otherwise it differs. Every test needs the maps (<c>../Base</c>)
-/// and returns early without them.
+/// when it ends within 0.01 units, and otherwise it differs. The barrel test can also use the rebuilt
+/// Vortex map for barrel contacts. The full world comparison needs the original map (<c>../Base</c>).
 /// </summary>
 public class DarkPlacesTraceParityTests
 {
@@ -42,7 +44,7 @@ public class DarkPlacesTraceParityTests
     public DarkPlacesTraceParityTests(ITestOutputHelper output) => _output = output;
 
     private sealed record Golden(int FileLine, string Kind, int Type, Vector3 Start, Vector3 Mins, Vector3 Maxs, Vector3 End, float Extend, int Mask,
-        float Fraction, Vector3 EndPos, bool StartSolid, bool AllSolid, Vector3 Normal);
+        float Fraction, Vector3 EndPos, bool StartSolid, bool AllSolid, Vector3 Normal, int HitEntity);
 
     private static string GoldenDir([CallerFilePath] string thisFile = "") => Path.Combine(Path.GetDirectoryName(thisFile)!, "golden", "dp-traces");
 
@@ -67,7 +69,7 @@ public class DarkPlacesTraceParityTests
             // the reference prints doubles; what a program sees, and what is compared, is the nearest float
             float F(int i) => (float)double.Parse(o[i], CultureInfo.InvariantCulture);
             traces.Add(new Golden(lineNumber, parts[0], (int)a[0], new Vector3(a[2], a[3], a[4]), new Vector3(a[5], a[6], a[7]), new Vector3(a[8], a[9], a[10]),
-                new Vector3(a[11], a[12], a[13]), a[14], (int)a[15], F(0), new Vector3(F(1), F(2), F(3)), o[4] != "0", o[5] != "0", new Vector3(F(12), F(13), F(14))));
+                new Vector3(a[11], a[12], a[13]), a[14], (int)a[15], F(0), new Vector3(F(1), F(2), F(3)), o[4] != "0", o[5] != "0", new Vector3(F(12), F(13), F(14)), (int)F(16)));
         }
         return traces;
     }
@@ -77,11 +79,11 @@ public class DarkPlacesTraceParityTests
         public int Total, Exact, Close, Differ;
         public double Worst;
         public readonly SortedDictionary<string, int> DifferByKind = new(StringComparer.Ordinal);
-        public void Add(Golden g, float fraction, Vector3 endPos, bool startSolid, bool allSolid)
+        public void Add(Golden g, float fraction, Vector3 endPos, bool startSolid, bool allSolid, bool compareFlags = true)
         {
             Total++;
             double distance = Vector3.Distance(g.EndPos, endPos);
-            bool flags = g.StartSolid == startSolid && g.AllSolid == allSolid;
+            bool flags = !compareFlags || (g.StartSolid == startSolid && g.AllSolid == allSolid);
             if (distance == 0 && flags && MathF.Abs(g.Fraction - fraction) <= 1e-6f) Exact++;
             else if (distance < 0.01 && flags) Close++;
             else
@@ -246,40 +248,18 @@ public class DarkPlacesTraceParityTests
         }
     }
 
-    private sealed class Barrels : TraceService.IEntityProvider
-    {
-        public readonly List<Entity> Entities = new();
-        public CollisionMesh? Mesh;
-        public IReadOnlyList<Entity> SolidEntities => Entities;
-        public void EntitiesInBox(Vector3 mins, Vector3 maxs, List<Entity> results)
-        {
-            results.Clear();
-            results.AddRange(Entities);
-        }
-        public bool TryGetEntityBrushModel(Entity e, out IReadOnlyList<Brush> localBrushes, out EntityMatrix toWorld)
-        {
-            localBrushes = Array.Empty<Brush>();
-            toWorld = EntityMatrix.Identity;
-            return false;
-        }
-        public bool TryGetEntityMeshModel(Entity e, MoveFilter filter, out CollisionMesh? mesh, out EntityMatrix toWorld)
-        {
-            mesh = Mesh;
-            // an alias model's pitch turns the other way (SV_GetPitchSign)
-            toWorld = EntityMatrix.FromQuakeEntity(e.Origin, new Vector3(-e.Angles.X, e.Angles.Y, e.Angles.Z));
-            return Mesh is not null;
-        }
-    }
-
     [Fact]
     public void A_turned_barrel_is_clipped_by_its_mesh_where_DarkPlaces_clips_it()
     {
-        if (!ServerTestRig.HaveData) return;
-        using SvEnvironment env = new(TestPaths.BaseData, writeRoot: null);
+        using var files = new VirtualFileSystem();
         List<Golden> traces = Load("barrels-catharsis", out string map);
-        byte[] file = env.Files.ReadBytes($"maps/{map}.bsp");
+        bool reference = Directory.Exists(TestPaths.BaseData) && files.MountContentRoot(TestPaths.BaseData)
+            && files.Exists($"maps/{map}.bsp");
+        if (!reference && (!files.MountContentRoot(TestPaths.Data) || !files.Exists($"maps/{map}.bsp")
+            || !files.Exists("models/containers/barrel01.md3"))) return;
+        byte[] file = files.ReadBytes($"maps/{map}.bsp");
         CollisionWorld world = BspCollisionBuilder.Build(BspReader.Read(file), null, BspCollisionOptions.DarkPlaces).World;
-        SvModelCollision models = new(env.Files);
+        ModelCollisionCache models = new(files);
         CollisionMesh? mesh = models.Get("models/containers/barrel01.md3");
         Assert.NotNull(mesh);
         _output.WriteLine($"barrel01.md3: {mesh!.TriangleCount} triangles, {mesh.VertexCount} vertices, {mesh.ApproximateBytes} bytes");
@@ -296,13 +276,23 @@ public class DarkPlacesTraceParityTests
             new() { Index = 4240, Solid = Solid.Bsp, Origin = new Vector3(910.799988f, 2628f, -302.399994f), Mins = new Vector3(-15.921875f, -15.515625f, 0), Maxs = new Vector3(15.921875f, 15.515625f, 44.78125f) },
         };
 
-        Tally Run(CollisionMesh? shape, out int hitBarrel)
+        Tally Run(ModelCollisionCache? cache, out int hitBarrel)
         {
-            var provider = new Barrels { Mesh = shape };
-            provider.Entities.Add(tumbled);
-            provider.Entities.Add(yawed);
-            provider.Entities.AddRange(neighbours);
-            var service = new TraceService(world, provider) { DarkPlacesArithmetic = true };
+            var engine = new EngineServices(world);
+            var provider = engine.EntityTable;
+            provider.MeshModels = cache;
+            foreach (Entity pose in neighbours.Prepend(yawed).Prepend(tumbled))
+            {
+                var e = provider.Spawn();
+                e.Solid = Solid.Bsp;
+                e.Angles = pose.Angles;
+                provider.SetOrigin(e, pose.Origin);
+                if (cache is null)
+                    provider.SetSize(e, pose.Mins, pose.Maxs);
+                else
+                    provider.SetModel(e, "models/containers/barrel01.md3");
+            }
+            var service = engine.TraceImpl;
             var mover = new Entity();
             Tally tally = new();
             hitBarrel = 0;
@@ -310,13 +300,17 @@ public class DarkPlacesTraceParityTests
             {
                 mover.DpHitContentsMask = BspLegacyWorld.ContentsToEngine(g.Mask);
                 TraceResult t = service.TraceExtended(g.Start, g.Mins, g.Maxs, g.End, MoveFilter.Normal, mover, g.Extend, out _);
-                tally.Add(g, t.Fraction, t.EndPos, t.StartSolid, t.AllSolid);
+                // Vortex recompiled the level. Only the original BSP can answer for world surfaces
+                // and whether a move started inside them. Compare barrel endpoints on either build,
+                // including unexpected barrel hits, so a change in the shape cannot hide a miss.
+                if (reference || g.HitEntity > 0 || t.Ent is not null)
+                    tally.Add(g, t.Fraction, t.EndPos, t.StartSolid, t.AllSolid, compareFlags: reference);
                 if (t.Ent is not null) hitBarrel++;
             }
             return tally;
         }
 
-        Tally asMesh = Run(mesh, out int meshHits), asBox = Run(null, out _);
+        Tally asMesh = Run(models, out int meshHits), asBox = Run(null, out _);
         _output.WriteLine($"as its mesh: {asMesh}; {meshHits} of the traces end on a barrel");
         _output.WriteLine($"as its box:  {asBox}");
         Assert.True(meshHits > 100, $"only {meshHits} traces met a barrel");

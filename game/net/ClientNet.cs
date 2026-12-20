@@ -1438,25 +1438,27 @@ public sealed class ClientNet : IDisposable
         "cl_physics",
     };
 
-    /// <summary>QC <c>notification_CHOICE_*</c> replicated cvars (notifications/all.qh:884 ReplicateVars): one per
-    /// registered MSG_CHOICE notification (team variants collapse to a single shared cvar). Built LAZILY from the
-    /// notification registry (Notifications.RegisterAll runs at GameInit, before the first replicate pump) so the
-    /// watcher pushes exactly the choice cvars the server's gate accepts. Without this the client's verbose/terse
-    /// kill-message preference never reaches the server.</summary>
+    /// <summary>QC <c>notification_CHOICE_*</c> replicated cvars (notifications/all.qh:889 ReplicateVars): one per
+    /// distinct MSG_CHOICE family (MULTITEAM_CHOICE team variants collapse to a single shared cvar via
+    /// <see cref="Notification.CvarName"/>). Built LAZILY from the notification registry (Notifications.RegisterAll
+    /// runs at GameInit, before the first replicate pump) so the watcher pushes the exact 18 choice cvars the
+    /// server's gate accepts and the Game Settings menu writes.</summary>
     private string[]? _replicatedChoiceCvars;
+    private int _replicatedChoiceNotifCount;
     private string[] ReplicatedChoiceCvars
     {
         get
         {
-            if (_replicatedChoiceCvars is null)
+            if (_replicatedChoiceCvars is null || _replicatedChoiceNotifCount != Notifications.Count)
             {
                 var s = new HashSet<string>(StringComparer.Ordinal);
                 foreach (var n in Notifications.All)
                     if (n.Type == MsgType.Choice)
-                        s.Add("notification_" + NotificationChoiceState.ChoiceCvarName(n));
+                        s.Add(n.CvarName);
                 var arr = new string[s.Count];
                 s.CopyTo(arr);
                 _replicatedChoiceCvars = arr;
+                _replicatedChoiceNotifCount = Notifications.Count;
             }
             return _replicatedChoiceCvars;
         }

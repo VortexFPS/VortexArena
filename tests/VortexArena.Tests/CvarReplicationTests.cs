@@ -184,9 +184,10 @@ public class CvarReplicationTests
         var world = NewWorld();
         Player p = NewCaller();
 
-        // Resolve a real registered choice + its replicated cvar name the way both ends build it.
+        // Resolve a real registered choice + its replicated cvar name the way both ends build it (QC all.qh:889).
         var frag = Notifications.All.First(n => n.Type == MsgType.Choice && n.Name == "FRAG");
-        string cvar = "notification_" + NotificationChoiceState.ChoiceCvarName(frag);
+        string cvar = frag.CvarName;
+        Assert.Equal("notification_CHOICE_FRAG", cvar);
 
         // option B (verbose) — accepted, lands in the per-client store AND the choice array.
         world.Commands.Execute($"sentcvar {cvar} 2", isServerConsole: false, caller: p);
@@ -195,11 +196,14 @@ public class CvarReplicationTests
         Assert.NotNull(st);
         Assert.Equal(NotificationChoiceState.OptionB, st!.Get(frag.ChoiceIdx));
 
-        // an unregistered notification_* name is a non-allowlisted REPLICATE field → stored nowhere (T47).
+        // an unregistered notification_CHOICE_* name (or missing CHOICE_ prefix) is rejected (T47).
+        world.Commands.Execute("sentcvar notification_CHOICE_NOT_A_REAL_CHOICE 2", isServerConsole: false, caller: p);
+        Assert.Equal("", world.Commands.GetClientCvar(p, "notification_CHOICE_NOT_A_REAL_CHOICE"));
         world.Commands.Execute("sentcvar notification_NOT_A_REAL_CHOICE 2", isServerConsole: false, caller: p);
         Assert.Equal("", world.Commands.GetClientCvar(p, "notification_NOT_A_REAL_CHOICE"));
 
         // and it must never have reached the world cvar store either.
+        Assert.Equal("", world.Services.Cvars.GetString("notification_CHOICE_NOT_A_REAL_CHOICE"));
         Assert.Equal("", world.Services.Cvars.GetString("notification_NOT_A_REAL_CHOICE"));
     }
 

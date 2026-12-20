@@ -69,6 +69,7 @@ public static class NativeColour
     }
 
     private static double s_clock;
+    internal static float AnimationTime => (float)s_clock;
     private static bool s_sunChecked;
 
     /// <summary>Set by the model-shadow pass (r_shadows): it reuses the scene's sun as its shadow-casting light.</summary>

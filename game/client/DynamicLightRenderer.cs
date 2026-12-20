@@ -180,10 +180,10 @@ public partial class DynamicLightRenderer : Node3D
 
         // QC .style lightstyle animation (server/world.qc:882-920 installs the named flicker/pulse/candle/strobe
         // table): a styled light samples its style string at 10 fps ('a'=dark .. 'm'=normal .. 'z'=double) and
-        // modulates its radius by that brightness. Style 0 / an out-of-table index samples 1.0 (steady). Time
-        // base is the engine clock so the animation is wall-clock-paced like Base's engine-driven lightmap anim.
+        // modulates its radius by that brightness. Style 0 / an out-of-table index samples 1.0 (steady). Use
+        // the same game clock as world lights and animated surfaces.
         float styleBrightness = VortexArena.Common.Gameplay.LightStyles.Sample(
-            e.LightStyle, (float)Time.GetTicksMsec() / 1000f);
+            e.LightStyle, NativeColour.AnimationTime);
         ln.Light.OmniRange = Math.Clamp(e.LightLev * styleBrightness, 0f, MaxRange);
         if (ln.Light.OmniRange <= 0f)
         {

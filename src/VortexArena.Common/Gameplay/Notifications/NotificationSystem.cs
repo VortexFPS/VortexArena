@@ -437,7 +437,7 @@ public static class NotificationSystem
     /// percent. Width/precision flags (e.g. <c>%.2f</c>) are skipped. Mirrors how QC feeds pre-stringified
     /// tokens into the format.
     /// </summary>
-    private static string Sprintf(string template, string[] values)
+    public static string Sprintf(string template, string[] values)
     {
         var sb = new StringBuilder(template.Length + 16);
         int vi = 0;

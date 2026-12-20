@@ -224,6 +224,39 @@ When inspecting captured PNGs (or live builds), verify:
 
 Use `--observe "<x y z>" --look-at "<x y z>"` alongside `--screenshot` to frame specific pickups, seams, or props deterministically. For item respawn-ghost checks, add `--cvar g_debug_items_start_unavailable <classname|all>`.
 
+For a **Running Man CTF** pickup check on a minimal install, fetch all three packs below.
+The `--only` filter selects packs by name. In `maps-2026.08`, `shared` defines the two
+`map_glowplant/biolumi2_*` shaders and `glowplant` supplies their red and blue images.
+Omitting `glowplant` leaves 40 faces with missing textures. A full `./vx maps` already includes it.
+
+```sh
+./vx maps --only runningmanctf --only shared --only glowplant
+./vx run debug --host runningmanctf --gametype ctf --bots 0 --observe "368 242 -151" --look-at "368 384 -221" --screenshot screenshots/blue-empty.png --screenshot-frames 480
+./vx run debug --host runningmanctf --gametype ctf --bots 2 --observe "368 242 -151" --look-at "368 384 -221" --screenshot screenshots/blue-bots.png --screenshot-frames 480
+```
+
+Run these separately with the window in the background to exercise auto-pause. Both frames should
+show the megahealth and green crosses on the blue platform. The fixed camera can be positioned
+before the server handshake finishes. The loading screen now stays up until the client decodes
+its first entity snapshot, keeping the host running until the world arrives. If the observer still
+isn't ready at capture time, the game exits with an error and writes no PNG. For motion checks
+that need the simulation to keep advancing after loading, add `--cvar sv_autopause 0`.
+
+**Renderer diagnostics** (Windows, Godot 4.6.3, 2026-12-20). Repeating the two-bot shot with
+`--verbose` separated the following messages from the missing map images.
+
+| Engine and render thread | Empty image updates (`_texture_2d_update`) | Shutdown (`finalize` and two raw `Object` instances) |
+| --- | ---: | --- |
+| Stock editor, separate | 3 | Yes |
+| Stock editor, separate, `--cvar gl_texturecompression 0` | 3 | Yes |
+| Local editor with the font atlas patch, separate | 0 | Yes |
+| Stock editor, `--render-thread safe` | 0 | No |
+
+These are single-run counts. The upload results agree with the
+[font atlas race](../tools/engine-patches/README.md) and the shutdown messages match the
+separate-thread teardown documented in `project.godot`. All four runs wrote PNGs and exited
+successfully. Use safe mode for diagnosis only, since it changes rendering performance.
+
 ---
 
 ## Testing Harnesses

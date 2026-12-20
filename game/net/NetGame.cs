@@ -5698,15 +5698,15 @@ public sealed partial class NetGame : Node3D
             }
         }
 
-        // "Client counts as spawned" — shared by the CaptureGate mark below and the loading-screen stage pick:
-        // a real spawn (Health > 0), or an armed --observe camera (which never spawns — Health stays 0).
-        // An editor client never gains health — EDIT is the observer state — so gating "loaded" on a live body
-        // would leave the loading screen up forever. A ready camera is the real readiness signal there, the
-        // same reasoning as the fixed observer camera beside it.
-        bool clientSpawned = _cameraReady && (_client.Health > 0 || ObserverCamera.Active || IsEditorGametype);
+        // The fixed --observe camera can be positioned before the handshake. Keep the loading screen
+        // up until the world arrives, or focus loss can pause a solo host before it sends any entities.
+        // An empty snapshot is valid. Neither a bot nor a live player is required for an observer.
+        bool viewReady = _cameraReady && (!ObserverCamera.Active || _client.HasEntitySnapshot);
+        // EDIT and --observe never spawn a body, so neither can wait for positive health.
+        bool clientSpawned = viewReady && (_client.Health > 0 || ObserverCamera.Active || IsEditorGametype);
         // A remote player may be a spectator until they use Welcome's Join button. Once the owner camera
         // and match state are ready, the loading curtain must let them reach that button.
-        bool welcomeReady = _cameraReady && _client.Accepted && _client.HasMatchState
+        bool welcomeReady = viewReady && _client.Accepted && _client.HasMatchState
             && _client.PendingWelcomeDetails is not null;
 
         // Capture readiness: a windowed --screenshot waits on this so it lands on the spawned world, not the
@@ -5727,7 +5727,7 @@ public sealed partial class NetGame : Node3D
             HandshakeStage stage =
                 clientSpawned || welcomeReady ? HandshakeStage.Spawned
                 : !_client.Accepted    ? HandshakeStage.Connecting
-                : !_cameraReady        ? HandshakeStage.WaitingForServer
+                : !viewReady           ? HandshakeStage.WaitingForServer
                 : HandshakeStage.Joining;
 
             if (stage != _handshakeStage)

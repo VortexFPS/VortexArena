@@ -32,7 +32,7 @@ public class BotPerfBench
 {
     private static readonly string DataDir = TestPaths.Data;
     private const string Map = "atelier";
-    private const string ReportPath = @"C:\Users\Bryan\AppData\Local\Temp\botbench.txt";
+    private static readonly string ReportPath = Path.Combine(Path.GetTempPath(), "botbench.txt");
 
     private readonly ITestOutputHelper _out;
     public BotPerfBench(ITestOutputHelper output) => _out = output;

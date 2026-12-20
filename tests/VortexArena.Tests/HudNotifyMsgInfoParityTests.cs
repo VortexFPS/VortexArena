@@ -835,14 +835,16 @@ public class HudNotifyMsgInfoParityTests : IDisposable
         // ReplicateFromCvars without an explicit uniform defaultValue falls back to each choice's ChoiceDefault
         var overrides = new Dictionary<string, int>
         {
-            ["notification_FRAG"] = NotificationChoiceState.OptionB,
-            ["notification_CTF_CAPTURE_TIME_RED"] = NotificationChoiceState.Suppress,
+            ["notification_CHOICE_FRAG"] = NotificationChoiceState.OptionB,
+            ["notification_CHOICE_CTF_CAPTURE_TIME"] = NotificationChoiceState.Suppress,
         };
         var replicated = new NotificationChoiceState();
         replicated.ReplicateFromCvars(name => overrides.TryGetValue(name, out int v) ? v : (int?)null);
         Assert.Equal(NotificationChoiceState.OptionB, replicated.Get(frag.ChoiceIdx));
         Assert.Equal(NotificationChoiceState.OptionA, replicated.Get(typefrag.ChoiceIdx));
-        Assert.Equal(NotificationChoiceState.Suppress, replicated.Get(ctfTimeRed.ChoiceIdx));
+        // MULTITEAM_CHOICE: notification_CHOICE_CTF_CAPTURE_TIME applies to all 4 team variants
+        foreach (string suf in new[] { "RED", "BLUE", "YELLOW", "PINK" })
+            Assert.Equal(NotificationChoiceState.Suppress, replicated.Get(Notifications.ByName(MsgType.Choice, "CTF_CAPTURE_TIME_" + suf)!.ChoiceIdx));
         Assert.Equal(NotificationChoiceState.OptionB, replicated.Get(ctfBrokenBlue.ChoiceIdx));
         Assert.Equal(NotificationChoiceState.OptionB, replicated.Get(ctfUnbrokenYellow.ChoiceIdx));
 
@@ -863,10 +865,11 @@ public class HudNotifyMsgInfoParityTests : IDisposable
         var frag = Notifications.ByName(MsgType.Choice, "FRAG")!;
         var typefrag = Notifications.ByName(MsgType.Choice, "TYPEFRAG")!;
         var ctfTimeRed = Notifications.ByName(MsgType.Choice, "CTF_CAPTURE_TIME_RED")!;
+        var ctfTimeBlue = Notifications.ByName(MsgType.Choice, "CTF_CAPTURE_TIME_BLUE")!;
         var ctfBrokenBlue = Notifications.ByName(MsgType.Choice, "CTF_CAPTURE_BROKEN_BLUE")!;
 
         var player = new Player { NetName = "Client1", Flags = EntFlags.Client, PlayerId = 1 };
-        world.Commands.Execute($"sentcvar notification_{NotificationChoiceState.ChoiceCvarName(frag)} 2",
+        world.Commands.Execute($"sentcvar {frag.CvarName} 2",
             isServerConsole: false, caller: player);
 
         var st = world.Commands.GetChoiceState(player);
@@ -876,8 +879,17 @@ public class HudNotifyMsgInfoParityTests : IDisposable
         Assert.Equal(NotificationChoiceState.OptionB, st.Get(ctfTimeRed.ChoiceIdx));
         Assert.Equal(NotificationChoiceState.OptionB, st.Get(ctfBrokenBlue.ChoiceIdx));
 
+        // Multiteam choice sentcvar (notification_CHOICE_CTF_CAPTURE_TIME) updates all 4 team variants together
+        Assert.Equal("notification_CHOICE_CTF_CAPTURE_TIME", ctfTimeRed.CvarName);
+        Assert.Equal(ctfTimeRed.CvarName, ctfTimeBlue.CvarName);
+        Assert.Equal(ctfTimeRed.ChoiceIdx, ctfTimeBlue.ChoiceIdx);
+        world.Commands.Execute("sentcvar notification_CHOICE_CTF_CAPTURE_TIME 1",
+            isServerConsole: false, caller: player);
+        Assert.Equal(NotificationChoiceState.OptionA, st.Get(ctfTimeRed.ChoiceIdx));
+        Assert.Equal(NotificationChoiceState.OptionA, st.Get(ctfTimeBlue.ChoiceIdx));
+
         // Unparsable choice cvar falls back to that choice's ChoiceDefault (OptionB for CTF capture time)
-        world.Commands.Execute($"sentcvar notification_{NotificationChoiceState.ChoiceCvarName(ctfTimeRed)} bogus",
+        world.Commands.Execute($"sentcvar {ctfTimeRed.CvarName} bogus",
             isServerConsole: false, caller: player);
         Assert.Equal(NotificationChoiceState.OptionB, st.Get(ctfTimeRed.ChoiceIdx));
 
@@ -900,6 +912,110 @@ public class HudNotifyMsgInfoParityTests : IDisposable
         world.Scores.Register(player);
         world.Scores.Register(victim);
         world.Scores.Obituary(attacker: player, victim: victim, deathType: DeathTypes.FromWeapon("vortex"), teamGame: false);
+        Assert.Empty(NotificationSystem.ChoiceValues);
+    }
+
+    [Fact]
+    public void MultiteamChoice_CvarNamesAndIndices_MatchDialogSettingsGameAndXonoticAllQh()
+    {
+        Assert.Equal(18, NotificationChoiceIndexer.AssignChoiceIndices());
+
+        var registeredCvars = Notifications.All
+            .Where(n => n.Type == MsgType.Choice)
+            .Select(n => n.CvarName)
+            .ToHashSet(StringComparer.Ordinal);
+        Assert.Equal(18, registeredCvars.Count);
+
+        // Every notification_CHOICE_* cvar bound by DialogSettingsGame.cs:730-746 must be in the replicated set
+        string[] uiChoiceCvars =
+        {
+            "notification_CHOICE_FRAG", "notification_CHOICE_FRAGGED",
+            "notification_CHOICE_TYPEFRAG", "notification_CHOICE_TYPEFRAGGED",
+            "notification_CHOICE_FRAG_FIRE", "notification_CHOICE_FRAGGED_FIRE",
+            "notification_CHOICE_FRAG_FREEZE", "notification_CHOICE_FRAGGED_FREEZE",
+            "notification_CHOICE_CTF_CAPTURE_TIME", "notification_CHOICE_CTF_CAPTURE_BROKEN",
+            "notification_CHOICE_CTF_CAPTURE_UNBROKEN",
+            "notification_CHOICE_CTF_PICKUP_ENEMY", "notification_CHOICE_CTF_PICKUP_ENEMY_TEAM",
+            "notification_CHOICE_CTF_PICKUP_ENEMY_NEUTRAL",
+        };
+        foreach (string cvar in uiChoiceCvars)
+            Assert.Contains(cvar, registeredCvars);
+
+        // All 5 MULTITEAM_CHOICE families collapse RED/BLUE/YELLOW/PINK onto one shared ChoiceIdx + CvarName
+        foreach (string prefix in new[] { "CTF_CAPTURE_BROKEN", "CTF_CAPTURE_TIME", "CTF_CAPTURE_UNBROKEN", "CTF_PICKUP_TEAM", "CTF_PICKUP_ENEMY_OTHER" })
+        {
+            var red = Notifications.ByName(MsgType.Choice, $"{prefix}_RED")!;
+            Assert.Equal($"notification_CHOICE_{prefix}", red.CvarName);
+            foreach (string suf in new[] { "BLUE", "YELLOW", "PINK" })
+            {
+                var other = Notifications.ByName(MsgType.Choice, $"{prefix}_{suf}")!;
+                Assert.Equal(red.CvarName, other.CvarName);
+                Assert.Equal(red.ChoiceIdx, other.ChoiceIdx);
+            }
+        }
+    }
+
+    [Fact]
+    public void CtfChoiceDispatch_HonorsPerRecipientPreferences_OnPickupAndCapture()
+    {
+        var world = new GameWorld(new CollisionWorld()) { MapName = "boil" };
+        world.Boot("ctf");
+        var ctf = Assert.IsType<Ctf>(world.GameType);
+        Assert.NotNull(ctf.ChoiceStateProvider);
+
+        ctf.SpawnFlag(Teams.Red, new System.Numerics.Vector3(0, 0, 0), System.Numerics.Vector3.Zero);
+        ctf.SpawnFlag(Teams.Blue, new System.Numerics.Vector3(500, 0, 0), System.Numerics.Vector3.Zero);
+        ctf.DelayedInit();
+
+        Player runner = world.Clients.ClientConnect(netName: "Runner").Player;
+        runner.IsObserver = false;
+        runner.Team = Teams.Red;
+
+        Player defTerse = world.Clients.ClientConnect(netName: "DefTerse").Player;
+        defTerse.IsObserver = false;
+        defTerse.Team = Teams.Blue;
+
+        Player defVerbose = world.Clients.ClientConnect(netName: "DefVerbose").Player;
+        defVerbose.IsObserver = false;
+        defVerbose.Team = Teams.Blue;
+
+        Player defSuppress = world.Clients.ClientConnect(netName: "DefSuppress").Player;
+        defSuppress.IsObserver = false;
+        defSuppress.Team = Teams.Blue;
+
+        Player spectator = world.Clients.ClientConnect(netName: "Spec").Player;
+        spectator.IsObserver = true;
+        spectator.Spectatee = runner;
+
+        // Replicate distinct per-client preferences using the exact Game Settings UI cvar names
+        world.Commands.Execute("sentcvar notification_CHOICE_CTF_PICKUP_ENEMY 1", isServerConsole: false, caller: defTerse);
+        world.Commands.Execute("sentcvar notification_CHOICE_CTF_PICKUP_ENEMY 2", isServerConsole: false, caller: defVerbose);
+        world.Commands.Execute("sentcvar notification_CHOICE_CTF_PICKUP_ENEMY 0", isServerConsole: false, caller: defSuppress);
+
+        world.Commands.Execute("sentcvar notification_CHOICE_CTF_CAPTURE_TIME 1", isServerConsole: false, caller: defTerse);
+        world.Commands.Execute("sentcvar notification_CHOICE_CTF_CAPTURE_TIME 2", isServerConsole: false, caller: defVerbose);
+        world.Commands.Execute("sentcvar notification_CHOICE_CTF_CAPTURE_TIME 0", isServerConsole: false, caller: defSuppress);
+        // runner and spectator never sent notification_CHOICE_CTF_CAPTURE_TIME -> catalog default OptionB (timed)
+
+        ctf.Tick(world.Clients.Players); // populates _lastRoster
+
+        // 1) Pickup: Red runner picks up Blue flag -> Blue defenders get their own CHOICE_CTF_PICKUP_ENEMY option
+        NotificationSystem.Sink = _rec;
+        _rec.Clear();
+        Assert.True(ctf.Pickup(runner, ctf.Flags[Teams.Blue]));
+        Assert.Contains(_rec.Log, d => d.Notification.RegistryName == "CENTER_CTF_PICKUP_ENEMY" && ReferenceEquals(d.Target, defTerse));
+        Assert.Contains(_rec.Log, d => d.Notification.RegistryName == "CENTER_CTF_PICKUP_ENEMY_VERBOSE" && ReferenceEquals(d.Target, defVerbose));
+        Assert.DoesNotContain(_rec.Log, d => d.Notification.RegistryName.StartsWith("CENTER_CTF_PICKUP_ENEMY", StringComparison.Ordinal) && ReferenceEquals(d.Target, defSuppress));
+        Assert.Empty(NotificationSystem.ChoiceValues);
+
+        // 2) Capture: runner captures Blue flag at Red base -> each non-bot client (including spectator) gets ONE personalized NotifBroadcast.OneOnly line
+        _rec.Clear();
+        Assert.Equal(Teams.Blue, ctf.Capture(runner));
+        Assert.Single(_rec.Log, d => d.Notification.RegistryName == "INFO_CTF_CAPTURE_BLUE" && d.Broadcast == NotifBroadcast.OneOnly && ReferenceEquals(d.Target, defTerse));
+        Assert.Single(_rec.Log, d => d.Notification.RegistryName == "INFO_CTF_CAPTURE_TIME_BLUE" && d.Broadcast == NotifBroadcast.OneOnly && ReferenceEquals(d.Target, defVerbose));
+        Assert.Single(_rec.Log, d => d.Notification.RegistryName == "INFO_CTF_CAPTURE_TIME_BLUE" && d.Broadcast == NotifBroadcast.OneOnly && ReferenceEquals(d.Target, runner));
+        Assert.Single(_rec.Log, d => d.Notification.RegistryName == "INFO_CTF_CAPTURE_TIME_BLUE" && d.Broadcast == NotifBroadcast.OneOnly && ReferenceEquals(d.Target, spectator));
+        Assert.DoesNotContain(_rec.Log, d => d.Notification.RegistryName.StartsWith("INFO_CTF_CAPTURE", StringComparison.Ordinal) && ReferenceEquals(d.Target, defSuppress));
         Assert.Empty(NotificationSystem.ChoiceValues);
     }
 

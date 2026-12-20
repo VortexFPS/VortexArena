@@ -8,10 +8,8 @@ namespace VortexArena.Game.Client;
 
 /// <summary>
 /// The first-person weapon view-model — the Godot successor to CSQC's <c>viewmodel</c> / <c>weaponentity</c>
-/// (qcsrc/client/view.qc), including the muzzle-flash attachment the libs flag with
-/// <c>TODO(port,client): EFFECT_*_MUZZLEFLASH</c>. It renders the held weapon model in front of the camera
-/// and, on each shot, fires the weapon's muzzle effect (from <see cref="EffectSystem"/>) at the model's
-/// muzzle <see cref="Md3Tag"/> ("tag_shot" / "tag_weapon"), with a brief flash light and a small kick/bob.
+/// (qcsrc/client/view.qc). The weapon's particles and light come from <see cref="EffectSystem"/>.
+/// An optional additive flash model rides the animated shot socket.
 ///
 /// <para><b>Placement (faithful to Xonotic+DarkPlaces).</b> Xonotic's weapon models (<c>v_*.md3</c>) are
 /// authored directly in <i>view space</i> in Quake units: the geometry already sits forward/right/down of the
@@ -29,7 +27,7 @@ namespace VortexArena.Game.Client;
 ///
 /// Coordinates: the model + sway math live in Quake view space (X fwd, Y left, Z up) and are mapped once into
 /// the camera's local Godot frame (<see cref="QuakeViewToCamera"/>). The muzzle effect is still emitted in
-/// WORLD space (the muzzle marker's global transform converted back through Godot).
+/// WORLD space at the aligned shot origin.
 /// </summary>
 public partial class ViewModel : Node3D
 {
@@ -59,7 +57,7 @@ public partial class ViewModel : Node3D
     /// <summary>
     /// The weapon's muzzle-flash MODEL vpath (QC <c>m_muzzlemodel</c>), e.g. <c>"models/flash.md3"</c> for the
     /// Devastator/MineLayer or <c>"models/uziflash.md3"</c> for the Machinegun/Shotgun. Empty = <c>MDL_Null</c>
-    /// (most weapons attach NO model flash — only the four that set a non-null <c>m_muzzlemodel</c> do). Set per
+    /// (most weapons attach NO model flash — only those that set a non-null <c>m_muzzlemodel</c> do). Set per
     /// equip alongside <see cref="MuzzleEffect"/>; <see cref="Fire"/> only spawns a flash model when this is set.
     /// </summary>
     [Export] public string MuzzleModelPath { get; set; } = "";
@@ -183,12 +181,9 @@ public partial class ViewModel : Node3D
     private Marker3D? _muzzleMarker;       // muzzle socket on the model (from tags)
     private bool _surfaceFxApplied;        // viewmodel surface state (short-depth-range / legacy fallback) applied to the current model
     private float _modelAlpha = 1f;        // last alpha applied to the model materials (so we only re-touch on change)
-    private OmniLight3D _flashLight = null!;
     private OmniLight3D _fillLight = null!; // soft constant light so the view-model is never a black silhouette
-    private float _flashTime;              // remaining flash-light time
     private float _recoil;                 // current recoil displacement (Quake units, decays to 0)
-    private Node3D? _muzzleFlashNode;      // live flash-model node (single slot; replaced each Fire call)
-    private Tween? _muzzleFlashTween;      // that node's fade (killed when the next shot replaces it)
+    private readonly MuzzleFlashModel _flash = new();
 
     // Player colormap + per-weapon glowmod (Base viewmodel_draw lines 302-321: e.colormap = 256 + c where c =
     // entcs_GetClientColors — the packed shirt/pants profile colors in EVERY mode, #43; e.glowmod =
@@ -229,16 +224,6 @@ public partial class ViewModel : Node3D
     {
         _modelRoot = new Node3D { Name = "WeaponModel" };
         AddChild(_modelRoot);
-
-        _flashLight = new OmniLight3D
-        {
-            Name = "MuzzleLight",
-            LightColor = new Color(1f, 0.9f, 0.6f),
-            LightEnergy = 0f,
-            OmniRange = 120f,
-            ShadowEnabled = false,
-        };
-        AddChild(_flashLight);
 
         // A fill light that travels with the weapon so the first-person model stays legible regardless of how
         // the map's lighting falls near the camera (view weapons otherwise read as a black silhouette). Placed
@@ -439,12 +424,9 @@ public partial class ViewModel : Node3D
         ViewModelRenderFx.Apply(_modelRoot); // viewmodel layer + no shadows + no occlusion cull + short-depth-range materials
         ReseedInstanceTint(); // AFTER attach — the new meshes start untinted (playtest #36)
 
-        _muzzleMarker = ResolveMuzzleMarker(name => FindMarkerByName(model, name))
-                        // Skeletal viewmodels (the h_ HAND RIG rendered for full-model DPM weapons) carry the
-                        // muzzle as a `tag_shot` BONE, not a Marker3D — FindMarkerByName won't see it. Fall back
-                        // to the skeleton's bone rest and pin a Marker3D there so the flash/light park at the
-                        // barrel, in the SAME model space as the rendered gun (so flash + shot origin coincide).
-                        ?? ResolveMuzzleMarker(name => MarkerFromSkeletonBone(model, name));
+        // Resolve each name on both kinds of rig before trying a less specific socket.
+        _muzzleMarker = ResolveMuzzleMarker(name =>
+            FindMarkerByName(model, name) ?? MarkerFromSkeletonBone(model, name));
 
         // Capture the IQM/DPM AnimationPlayer (h_* skeletal rigs) so PlayIdle/PlayReload/SetNetAnimFrame can
         // drive the live weapon animation. IqmBuilder and DpmBuilder always name it "AnimationPlayer" (verified
@@ -464,7 +446,7 @@ public partial class ViewModel : Node3D
     /// <summary>
     /// Resolve a named muzzle socket (e.g. <c>tag_shot</c>) from a built skeletal model's <see cref="Skeleton3D"/>,
     /// creating a child <see cref="Marker3D"/> under a live <see cref="BoneAttachment3D"/> so the marker FOLLOWS
-    /// the bone's animated pose (the flash/light ride the rig's idle sway and fire recoil, matching Base where
+    /// the bone's animated pose (the flash rides the rig's idle sway and fire recoil, matching Base where
     /// the shot tag is part of the animated model). Returns null when the model has no skeleton or no such bone.
     /// With no animation playing the attachment sits at the bone rest — the old static-rest placement.
     /// </summary>
@@ -520,7 +502,7 @@ public partial class ViewModel : Node3D
     private Marker3D? ResolveMuzzleMarker(Func<string, Marker3D?> lookup)
     {
         // Try the configured name, then the common Quake/Xonotic muzzle tag aliases.
-        foreach (string candidate in new[] { MuzzleTagName, "tag_shot", "tag_weapon", "shot", "muzzle", "tag_barrel" })
+        foreach (string candidate in new[] { MuzzleTagName, "shot", "tag_shot", "muzzle", "tag_barrel", "tag_weapon" })
         {
             Marker3D? m = lookup(candidate);
             if (m is not null)
@@ -607,22 +589,11 @@ public partial class ViewModel : Node3D
     private Vector3 _gridDiffuse = Vector3.Zero;
     private Vector3 _gridDir = Vector3.Up;
 
-    /// <summary>
-    /// Push the grid-light uniforms, folding in the muzzle-flash pop while <see cref="_flashTime"/> runs:
-    /// the grid branch ignores the flash OmniLight (EMISSION path), but in DP the muzzle dlight DOES light
-    /// the viewmodel (r_shadow_realtime_dlight 1), so a warm ambient boost stands in for it.
-    /// </summary>
     private void PushGridLight()
     {
         if (_modelRoot is null || !GodotObject.IsInstanceValid(_modelRoot))
             return;
-        Vector3 ambient = _gridAmbient;
-        if (_gridOn && _flashTime > 0f)
-        {
-            float f = Mathf.Clamp(_flashTime / 0.06f, 0f, 1f);
-            ambient += new Vector3(1f, 0.93f, 0.8f) * (0.5f * f);
-        }
-        ModelTint.ApplyGridLight(_modelRoot, _gridOn, ambient, _gridDiffuse, _gridDir);
+        ModelTint.ApplyGridLight(_modelRoot, _gridOn, _gridAmbient, _gridDiffuse, _gridDir);
     }
 
     /// <summary>Push the current team tint onto the model's skin-shader instance uniforms (shirt/pants =
@@ -644,15 +615,22 @@ public partial class ViewModel : Node3D
     // =================================================================================================
 
     /// <summary>
-    /// Play one shot: spawn the muzzle flash at the muzzle socket (world space), pop the flash light, and
-    /// apply recoil. Call this from the client when the local player's weapon fires (the CSQC
-    /// <c>W_MuzzleFlash</c> / weapon attack hook). <paramref name="effectOverride"/> lets a specific shot use
-    /// a different effect (e.g. secondary fire).
+    /// Play a shot. Null uses the equipped primary. An empty override explicitly suppresses that
+    /// part of the flash, e.g. an Overkill blaster jump has particles but no model.
     /// </summary>
-    public void Fire(string? effectOverride = null)
+    public void Fire(string? effectOverride = null, string? modelOverride = null)
     {
-        string effect = string.IsNullOrEmpty(effectOverride) ? MuzzleEffect : effectOverride!;
+        string effect = effectOverride ?? MuzzleEffect;
+        if (effect.Length != 0)
+            EmitMuzzleParticles(effect);
+        if (_muzzleMarker is not null && GodotObject.IsInstanceValid(_muzzleMarker))
+            _flash.Play(_muzzleMarker, FlashModelFactory, modelOverride ?? MuzzleModelPath, firstPerson: true);
+        _recoil = Mathf.Min(_recoil + RecoilKick, RecoilKick * 2f);
+        FindFireClip();
+    }
 
+    private void EmitMuzzleParticles(string effect)
+    {
         // Muzzle flash: the REAL per-weapon effectinfo burst, via the same Spawn path a networked W_MuzzleFlash
         // from another player takes (parsed effectinfo blocks, the block dlight, the faithful/modern router).
         // Origin/direction are the port of Base NET_HANDLE(w_muzzleflash)'s first-person branch (all.qc:742-775):
@@ -674,168 +652,8 @@ public partial class ViewModel : Node3D
         {
             // No view state wired (tests/tools): fall back to the muzzle socket's world transform.
             Transform3D muzzleXf = MuzzleGlobalTransform();
-            Effects?.MuzzleFlash(effect, Coords.ToQuake(muzzleXf.Origin), Coords.ToQuake(-muzzleXf.Basis.Z) * 1000f);
+            Effects?.MuzzleFlash(effect, Coords.ToQuake(muzzleXf.Origin), Coords.ToQuake(muzzleXf.Basis.X.Normalized()) * 1000f);
         }
-
-        // Flash light + recoil (+ the grid-lit ambient pop standing in for the flash light — see PushGridLight).
-        _flashTime = 0.06f;
-        _flashLight.LightEnergy = 3.0f;
-        if (_gridOn)
-            PushGridLight();
-        _recoil = Mathf.Min(_recoil + RecoilKick, RecoilKick * 2f);
-
-        // Muzzle-flash MODEL (Base W_MuzzleFlash_Model — models/flash.md3 MDL_DEVASTATOR_MUZZLEFLASH and
-        // every weapon that passes a non-null m_muzzlemodel to W_MuzzleFlash). Spawns a tiny additive mesh
-        // at the muzzle socket and fades/shrinks it out over three 0.05-second ticks, faithfully matching
-        // W_MuzzleFlash_Model_Think (scale*=0.5, alpha-=0.25, nextthink+=0.05 — 3 ticks → alpha 0 → free).
-        // The previous flash node (if still alive) is freed first (QC: wepent.muzzle_flash reused).
-        SpawnMuzzleFlashModel();
-
-        // If the weapon has a "fire"/"attack" clip, play it once. FindFireClip() plays the clip as a side-effect
-        // on whichever backend is active (IQM AnimationPlayer or the MD3 ModelAnimator), so a bare call suffices.
-        FindFireClip();
-    }
-
-    /// <summary>
-    /// Spawn the muzzle-flash model node at the muzzle socket, port of QC <c>W_MuzzleFlash_Model</c> /
-    /// <c>W_MuzzleFlash_Model_Think</c>. The node inherits the socket's global transform (for world-correct
-    /// placement) but is attached to the muzzle marker so it rides the viewmodel sway. A random roll is applied
-    /// to give each shot a distinct orientation, matching the QC <c>flash.angles.z = random() * 180</c>.
-    /// Fades out in three steps at +0.02, +0.07 and +0.12 s: scale halved and alpha decremented by 0.25 per step.
-    /// </summary>
-    private void SpawnMuzzleFlashModel()
-    {
-        // Per-weapon m_muzzlemodel gate: only the weapons that set a non-null m_muzzlemodel (Devastator/MineLayer
-        // → flash.md3, Machinegun/Shotgun → uziflash.md3) attach a model flash; every other weapon is MDL_Null and
-        // attaches NONE. QC: `if (thiswep.m_muzzlemodel != MDL_Null)` in W_MuzzleFlash.
-        if (FlashModelFactory is null || string.IsNullOrEmpty(MuzzleModelPath)) return;
-        if (_muzzleMarker is null || !GodotObject.IsInstanceValid(_muzzleMarker)) return;
-
-        // Free the previous flash and stop its fade (QC: reuses the wepent.muzzle_flash slot and restarts its
-        // think chain — W_MuzzleFlash_Model resets scale/alpha/frame and nextthink, so the old fade never
-        // reaches the new flash).
-        _muzzleFlashTween?.Kill();
-        _muzzleFlashTween = null;
-        if (_muzzleFlashNode is not null && GodotObject.IsInstanceValid(_muzzleFlashNode))
-            _muzzleFlashNode.QueueFree();
-        _muzzleFlashNode = null;
-
-        Node3D? flashNode = FlashModelFactory(MuzzleModelPath);
-        if (flashNode is null) return;
-
-        // QC W_MuzzleFlash_Model: scale=0.75, alpha=0.75, EF_ADDITIVE|EF_FULLBRIGHT. The CSQC viewmodel path then
-        // overwrites the roll in W_MuzzleFlash_Model_AttachToShotorg with `angles.z = random()*360` (the muzzle
-        // marker is the viewmodel-side analog), so the effective roll is a full 0-360°.
-        flashNode.Scale = Vector3.One * 0.75f;
-        flashNode.RotationDegrees = new Vector3(0f, 0f, (float)GD.RandRange(0, 360));
-
-        _muzzleMarker.AddChild(flashNode);
-        _muzzleFlashNode = flashNode;
-
-        // QC W_MuzzleFlash_Model sets frame = 2, alpha = 0.75 and the first think at time + 0.02; each
-        // W_MuzzleFlash_Model_Think then does frame += 2, scale *= 0.5, alpha -= 0.25 and re-thinks 0.05 s later,
-        // removing the flash once alpha reaches 0 — three thinks, at +0.02, +0.07 and +0.12 s.
-        // Every step acts on THIS flash node (captured), never on the _muzzleFlashNode field: at the Machinegun's
-        // 0.1 s refire the next shot replaces the flash while this fade is still running, and a fade that read
-        // the field shrank and freed the NEW flash 0.05 s after it appeared (playtest #64 — the machinegun flash
-        // flickered tiny or vanished on sustained fire). The previous tween is also killed above.
-        if (flashNode is ModelAnimator seedAnim)
-            seedAnim.SetRawFrame(2);
-        ApplyFlashMaterialFx(flashNode);
-        ViewModelRenderFx.Apply(flashNode);
-        SetFlashAlpha(flashNode, 0.75f);
-
-        Tween tween = CreateTween();
-        tween.SetProcessMode(Tween.TweenProcessMode.Idle);
-        _muzzleFlashTween = tween;
-        for (int step = 1; step <= 3; step++)
-        {
-            float targetScale = 0.75f * MathF.Pow(0.5f, step);
-            float targetAlpha = 0.75f - step * 0.25f; // 0.50, 0.25, 0
-            bool last = step >= 3;
-            int targetFrame = 2 + step * 2; // 4, 6, 8 (QC: flash.frame += 2 each think)
-            tween.TweenCallback(Callable.From(() =>
-            {
-                if (!GodotObject.IsInstanceValid(flashNode)) return;
-                flashNode.Scale = Vector3.One * targetScale;
-                // Advance MD3 flash frame: flash.md3=30 frames, uziflash.md3=14; SetRawFrame clamps safely.
-                if (flashNode is ModelAnimator flashAnim)
-                {
-                    flashAnim.SetRawFrame(targetFrame);
-                    // The animator can rebuild the mesh surfaces when switching frames.
-                    ApplyFlashMaterialFx(flashNode);
-                }
-                SetFlashAlpha(flashNode, targetAlpha);
-                if (last)
-                {
-                    flashNode.QueueFree();
-                    if (ReferenceEquals(_muzzleFlashNode, flashNode))
-                        _muzzleFlashNode = null;
-                }
-            })).SetDelay(step == 1 ? 0.02f : 0.05f); // SetDelay is relative to the previous step
-        }
-    }
-
-    /// <summary>
-    /// Apply EF_ADDITIVE (blend mode additive) + EF_FULLBRIGHT (unshaded) to every surface of the flash node —
-    /// faithful to Base <c>EF_ADDITIVE | EF_FULLBRIGHT</c> on the muzzle flash model entity. Walks all
-    /// <see cref="MeshInstance3D"/> descendants, duplicating surface materials so the shared mesh is not mutated.
-    /// </summary>
-    private static void ApplyFlashMaterialFx(Node node)
-    {
-        if (node is MeshInstance3D mi && mi.Mesh is { } mesh)
-        {
-            int surfaces = mesh.GetSurfaceCount();
-            for (int i = 0; i < surfaces; i++)
-            {
-                var ov = mi.GetSurfaceOverrideMaterial(i) as BaseMaterial3D;
-                if (ov is null)
-                {
-                    Material source = mi.GetSurfaceOverrideMaterial(i) ?? mesh.SurfaceGetMaterial(i);
-                    if (source is BaseMaterial3D bm)
-                        ov = (BaseMaterial3D)bm.Duplicate();
-                    else if (source is ShaderMaterial sm
-                        && sm.GetShaderParameter(PlayerSkinShader.AlbedoUniform).AsGodotObject() is Texture2D albedo)
-                        ov = new StandardMaterial3D { AlbedoTexture = albedo };
-                    else
-                        continue;
-                    mi.SetSurfaceOverrideMaterial(i, ov);
-                }
-                ov.ShadingMode = BaseMaterial3D.ShadingModeEnum.Unshaded;  // EF_FULLBRIGHT
-                ov.Transparency = BaseMaterial3D.TransparencyEnum.Alpha;
-                ov.BlendMode = BaseMaterial3D.BlendModeEnum.Add;            // EF_ADDITIVE
-                // The flash is setattachment'd to the viewmodel, so in DP it inherits RENDER_VIEWMODEL
-                // (cl_main.c:1138) and its depth hack. For this transparent additive material the no-depth-test
-                // flag is the working equivalent (DP itself converts SHORTDEPTHRANGE to NODEPTHTEST for
-                // sprite-class attachments, r_sprites.c:407-408): drawn after the opaque world, it can never
-                // be clipped by the wall you are firing into point-blank.
-                ov.NoDepthTest = true;
-            }
-        }
-        foreach (Node child in node.GetChildren())
-            ApplyFlashMaterialFx(child);
-    }
-
-    /// <summary>
-    /// Set the alpha on every surface material of the flash node (already additive/unshaded from
-    /// <see cref="ApplyFlashMaterialFx"/>). Walks <see cref="MeshInstance3D"/> descendants in place.
-    /// </summary>
-    private static void SetFlashAlpha(Node node, float alpha)
-    {
-        if (node is MeshInstance3D mi && mi.Mesh is { } mesh)
-        {
-            int surfaces = mesh.GetSurfaceCount();
-            for (int i = 0; i < surfaces; i++)
-            {
-                if (mi.GetSurfaceOverrideMaterial(i) is BaseMaterial3D ov)
-                {
-                    Color c = ov.AlbedoColor;
-                    ov.AlbedoColor = new Color(c.R, c.G, c.B, alpha);
-                }
-            }
-        }
-        foreach (Node child in node.GetChildren())
-            SetFlashAlpha(child, alpha);
     }
 
     /// <summary>
@@ -1104,17 +922,17 @@ public partial class ViewModel : Node3D
         }
     }
 
-    /// <summary>The muzzle socket's global transform (marker if present, else the model front).</summary>
+    /// <summary>The muzzle in model axes (+X forward), including the camera-only fallback.</summary>
     private Transform3D MuzzleGlobalTransform()
     {
         if (_muzzleMarker is not null && GodotObject.IsInstanceValid(_muzzleMarker))
             return _muzzleMarker.GlobalTransform;
         // Fall back to a point in front of the weapon root (camera -Z forward).
-        return new Transform3D(GlobalBasis, ToGlobal(new Vector3(0f, 0f, -16f)));
+        return new Transform3D(GlobalBasis * ViewBasis, ToGlobal(new Vector3(0f, 0f, -16f)));
     }
 
     // =================================================================================================
-    //  Per-frame: decay the flash, recover recoil, drive follow/lean/bob sway
+    //  Per-frame: recover recoil, drive follow/lean/bob sway
     // =================================================================================================
 
     private float _lastAnimTimeScale = float.NaN;
@@ -1124,7 +942,7 @@ public partial class ViewModel : Node3D
     public void TickFrame(double delta)
     {
         using var _vmScope = VortexArena.Game.Client.FrameProfiler.Scope("viewmodel"); // [profiling] viewmodel sway/anim
-        // #30 slowmo/pause: the whole viewmodel animation set (flash decay, recoil recovery, switch slide, sway,
+        // #30 slowmo/pause: the whole viewmodel animation set (recoil recovery, switch slide, sway,
         // fire/reload clips) advances on the slowmo-scaled delta — Base's viewmodel_draw runs on CSQC frametime,
         // which freezes/slows with the sim. The two self-advancing clip drivers are speed-scaled the same way.
         float scale = VortexArena.Game.Client.ClientRenderTime.Scale;
@@ -1139,21 +957,6 @@ public partial class ViewModel : Node3D
         }
 
         RefreshCvars();
-
-        if (_flashTime > 0f)
-        {
-            _flashTime -= dt;
-            // Ease the light out over the flash window.
-            _flashLight.LightEnergy = Mathf.Max(0f, _flashLight.LightEnergy - 3.0f * (dt / 0.06f));
-            if (_flashTime <= 0f)
-                _flashLight.LightEnergy = 0f;
-            // Keep the flash light parked at the muzzle.
-            if (_muzzleMarker is not null && GodotObject.IsInstanceValid(_muzzleMarker))
-                _flashLight.GlobalPosition = _muzzleMarker.GlobalPosition;
-            // Grid-lit guns don't see the flash OmniLight — decay the stand-in ambient boost with it.
-            if (_gridOn)
-                PushGridLight();
-        }
 
         // Recoil recovers along view forward (+X Quake). It and the sway both feed the gunorg below.
         _recoil = Mathf.MoveToward(_recoil, 0f, RecoilRecovery * RecoilKick * dt);
@@ -1272,7 +1075,7 @@ public partial class ViewModel : Node3D
         // fallback surfaces; converted/skin surfaces take their tint from the instance uniforms
         // (ReapplyInstanceTint), which is DP's actual model: no _shirt/_pants/_glow map → no team color.
         ApplyMaterialFx(_modelRoot, a, _hasTeam ? _pantsColor : (Color?)null, _hasTeam ? _teamGlow : (Color?)null,
-            _muzzleFlashNode);
+            _flash.Current);
     }
 
     /// <summary>Forget the applied material fx so the NEXT frame re-walks the freshly-built model (depth state +
@@ -1284,11 +1087,7 @@ public partial class ViewModel : Node3D
         _surfaceFxApplied = false;
         _modelAlpha = 1f;
         _glowDirty = true; // the freshly-built model's materials need the team colormod/glow re-applied
-        _muzzleFlashTween?.Kill();
-        _muzzleFlashTween = null;
-        if (_muzzleFlashNode is not null && GodotObject.IsInstanceValid(_muzzleFlashNode))
-            _muzzleFlashNode.QueueFree();
-        _muzzleFlashNode = null;
+        _flash.Clear();
     }
 
     /// <summary>
@@ -1303,7 +1102,7 @@ public partial class ViewModel : Node3D
     private static void ApplyMaterialFx(Node node, float a, Color? colormod = null, Color? glow = null, Node? skip = null)
     {
         if (node == skip)
-            return; // the muzzle-flash model runs its own material FX + fade (ApplyFlashMaterialFx/SetFlashAlpha)
+            return; // MuzzleFlashModel owns the additive material and its fade
         if (node is MeshInstance3D mi && mi.Mesh is { } mesh)
         {
             int surfaces = mesh.GetSurfaceCount();

@@ -3054,6 +3054,12 @@ public partial class ClientWorld : Node3D
             if (!GodotObject.IsInstanceValid(_world))
                 return;
 
+            // A listen host receives other players' model flashes in its loopback bundle,
+            // including the particles. Mirroring those here would also light the muzzle twice.
+            if (request.FlashWeapon is not null && _world.LocalHostPlayer is { } host
+                && !ReferenceEquals(request.Except, host))
+                return;
+
             // Drop the local host player's OWN excepted effect (their muzzle flash) — it's predicted locally on the
             // refire clock (cl_predictfire), so rendering the in-process copy here would double it. The networked
             // path already excludes the shooter (Send_Effect_Except → ServerNet's per-peer pass), so remote players

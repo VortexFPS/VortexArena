@@ -161,8 +161,9 @@ public static class NetProtocol
     /// v33: entity scale uses its own delta bit alongside countdown indicators.
     /// v34: owner warp rotation with each position ack, input aim in the original room frame.
     /// v35: reliable map warpzone geometry and link changes.
-    /// v36: render all inline movers from snapshots and honor NonSolidBrush in prediction.
-    public const uint ProtocolVersion = 36;
+    /// v36: waypoint lookup id and display flags, plus per-viewer radar visibility.
+    /// v37: render all inline movers from snapshots and honor NonSolidBrush in prediction.
+    public const uint ProtocolVersion = 37;
 
     /// <summary>Ordered, reliable ENet channel — handshake, spawns/removes, notifications, scores.</summary>
     public const int ReliableChannel = 0;
@@ -279,7 +280,7 @@ public enum NetControl : byte
     /// keys…) + player pings (HERE/DANGER/HELPME) + deployed markers. Drives BOTH the 3D in-world sprite layer
     /// (icon/text + edge-arrow + health bar) and the radar icons. Sent per-peer (team/rule filtered) each network
     /// tick on the unreliable channel (positions move with carriers). Each entry = id + origin + team + sprite
-    /// name + radar icon + color + health + fade + helpme + maxdist + hideable. Unknown to old clients.</summary>
+    /// name + radar icon + color + health + fade + lookup id + maxdist + display flags. Unknown to old clients.</summary>
     Waypoints = 19,
 
     // ---- items-time (the C# port of QC's CSQC itemstime net-temp message) ----

@@ -1267,28 +1267,25 @@ public static class NotificationsList
         Notifications.Multi("WEAPON_VORTEX_MURDER", null, "WEAPON_VORTEX_MURDER", null);
     }
 
+    private static void AddMultiteamChoice(string prefix, NotifAllowed allowed, MsgType optionType,
+        string optionAPrefix, string optionBPrefix, int defaultValue = NotificationChoiceState.OptionA)
+    {
+        // QC MULTITEAM_CHOICE (all.inc:1032-1035): 4 team rows (RED/BLUE/YELLOW/PINK) share ONE ChoiceIdx
+        // and ONE collapsed cvar (notification_CHOICE_<prefix>). Order MUST stay RED, BLUE, YELLOW, PINK so
+        // NotificationChoiceIndexer advances ChoiceIdx on Teams.Pink and Notifications.Hash stays unchanged.
+        Notifications.Choice($"{prefix}_RED",    allowed, optionType, $"{optionAPrefix}_RED",    $"{optionBPrefix}_RED",    defaultValue: defaultValue, teamNum: Teams.Red,    teamColorSuffix: "RED");
+        Notifications.Choice($"{prefix}_BLUE",   allowed, optionType, $"{optionAPrefix}_BLUE",   $"{optionBPrefix}_BLUE",   defaultValue: defaultValue, teamNum: Teams.Blue,   teamColorSuffix: "BLUE");
+        Notifications.Choice($"{prefix}_YELLOW", allowed, optionType, $"{optionAPrefix}_YELLOW", $"{optionBPrefix}_YELLOW", defaultValue: defaultValue, teamNum: Teams.Yellow, teamColorSuffix: "YELLOW");
+        Notifications.Choice($"{prefix}_PINK",   allowed, optionType, $"{optionAPrefix}_PINK",   $"{optionBPrefix}_PINK",   defaultValue: defaultValue, teamNum: Teams.Pink,   teamColorSuffix: "PINK");
+    }
+
     private static void RegisterGeneratedChoice()
     {
-        Notifications.Choice("CTF_CAPTURE_BROKEN_RED", NotifAllowed.Always, MsgType.Info, "CTF_CAPTURE_RED", "CTF_CAPTURE_BROKEN_RED", defaultValue: NotificationChoiceState.OptionB);
-        Notifications.Choice("CTF_CAPTURE_BROKEN_BLUE", NotifAllowed.Always, MsgType.Info, "CTF_CAPTURE_BLUE", "CTF_CAPTURE_BROKEN_BLUE", defaultValue: NotificationChoiceState.OptionB);
-        Notifications.Choice("CTF_CAPTURE_BROKEN_YELLOW", NotifAllowed.Always, MsgType.Info, "CTF_CAPTURE_YELLOW", "CTF_CAPTURE_BROKEN_YELLOW", defaultValue: NotificationChoiceState.OptionB);
-        Notifications.Choice("CTF_CAPTURE_BROKEN_PINK", NotifAllowed.Always, MsgType.Info, "CTF_CAPTURE_PINK", "CTF_CAPTURE_BROKEN_PINK", defaultValue: NotificationChoiceState.OptionB);
-        Notifications.Choice("CTF_CAPTURE_TIME_RED", NotifAllowed.Always, MsgType.Info, "CTF_CAPTURE_RED", "CTF_CAPTURE_TIME_RED", defaultValue: NotificationChoiceState.OptionB);
-        Notifications.Choice("CTF_CAPTURE_TIME_BLUE", NotifAllowed.Always, MsgType.Info, "CTF_CAPTURE_BLUE", "CTF_CAPTURE_TIME_BLUE", defaultValue: NotificationChoiceState.OptionB);
-        Notifications.Choice("CTF_CAPTURE_TIME_YELLOW", NotifAllowed.Always, MsgType.Info, "CTF_CAPTURE_YELLOW", "CTF_CAPTURE_TIME_YELLOW", defaultValue: NotificationChoiceState.OptionB);
-        Notifications.Choice("CTF_CAPTURE_TIME_PINK", NotifAllowed.Always, MsgType.Info, "CTF_CAPTURE_PINK", "CTF_CAPTURE_TIME_PINK", defaultValue: NotificationChoiceState.OptionB);
-        Notifications.Choice("CTF_CAPTURE_UNBROKEN_RED", NotifAllowed.Always, MsgType.Info, "CTF_CAPTURE_RED", "CTF_CAPTURE_UNBROKEN_RED", defaultValue: NotificationChoiceState.OptionB);
-        Notifications.Choice("CTF_CAPTURE_UNBROKEN_BLUE", NotifAllowed.Always, MsgType.Info, "CTF_CAPTURE_BLUE", "CTF_CAPTURE_UNBROKEN_BLUE", defaultValue: NotificationChoiceState.OptionB);
-        Notifications.Choice("CTF_CAPTURE_UNBROKEN_YELLOW", NotifAllowed.Always, MsgType.Info, "CTF_CAPTURE_YELLOW", "CTF_CAPTURE_UNBROKEN_YELLOW", defaultValue: NotificationChoiceState.OptionB);
-        Notifications.Choice("CTF_CAPTURE_UNBROKEN_PINK", NotifAllowed.Always, MsgType.Info, "CTF_CAPTURE_PINK", "CTF_CAPTURE_UNBROKEN_PINK", defaultValue: NotificationChoiceState.OptionB);
-        Notifications.Choice("CTF_PICKUP_TEAM_RED", NotifAllowed.Always, MsgType.Center, "CTF_PICKUP_TEAM_RED", "CTF_PICKUP_TEAM_VERBOSE_RED");
-        Notifications.Choice("CTF_PICKUP_TEAM_BLUE", NotifAllowed.Always, MsgType.Center, "CTF_PICKUP_TEAM_BLUE", "CTF_PICKUP_TEAM_VERBOSE_BLUE");
-        Notifications.Choice("CTF_PICKUP_TEAM_YELLOW", NotifAllowed.Always, MsgType.Center, "CTF_PICKUP_TEAM_YELLOW", "CTF_PICKUP_TEAM_VERBOSE_YELLOW");
-        Notifications.Choice("CTF_PICKUP_TEAM_PINK", NotifAllowed.Always, MsgType.Center, "CTF_PICKUP_TEAM_PINK", "CTF_PICKUP_TEAM_VERBOSE_PINK");
-        Notifications.Choice("CTF_PICKUP_ENEMY_OTHER_RED", NotifAllowed.Always, MsgType.Center, "CTF_PICKUP_ENEMY_OTHER_RED", "CTF_PICKUP_ENEMY_OTHER_VERBOSE_RED");
-        Notifications.Choice("CTF_PICKUP_ENEMY_OTHER_BLUE", NotifAllowed.Always, MsgType.Center, "CTF_PICKUP_ENEMY_OTHER_BLUE", "CTF_PICKUP_ENEMY_OTHER_VERBOSE_BLUE");
-        Notifications.Choice("CTF_PICKUP_ENEMY_OTHER_YELLOW", NotifAllowed.Always, MsgType.Center, "CTF_PICKUP_ENEMY_OTHER_YELLOW", "CTF_PICKUP_ENEMY_OTHER_VERBOSE_YELLOW");
-        Notifications.Choice("CTF_PICKUP_ENEMY_OTHER_PINK", NotifAllowed.Always, MsgType.Center, "CTF_PICKUP_ENEMY_OTHER_PINK", "CTF_PICKUP_ENEMY_OTHER_VERBOSE_PINK");
+        AddMultiteamChoice("CTF_CAPTURE_BROKEN",     NotifAllowed.Always, MsgType.Info,   "CTF_CAPTURE",             "CTF_CAPTURE_BROKEN",            NotificationChoiceState.OptionB);
+        AddMultiteamChoice("CTF_CAPTURE_TIME",       NotifAllowed.Always, MsgType.Info,   "CTF_CAPTURE",             "CTF_CAPTURE_TIME",              NotificationChoiceState.OptionB);
+        AddMultiteamChoice("CTF_CAPTURE_UNBROKEN",   NotifAllowed.Always, MsgType.Info,   "CTF_CAPTURE",             "CTF_CAPTURE_UNBROKEN",          NotificationChoiceState.OptionB);
+        AddMultiteamChoice("CTF_PICKUP_TEAM",        NotifAllowed.Always, MsgType.Center, "CTF_PICKUP_TEAM",         "CTF_PICKUP_TEAM_VERBOSE");
+        AddMultiteamChoice("CTF_PICKUP_ENEMY_OTHER", NotifAllowed.Always, MsgType.Center, "CTF_PICKUP_ENEMY_OTHER",  "CTF_PICKUP_ENEMY_OTHER_VERBOSE");
         Notifications.Choice("CTF_PICKUP_TEAM_NEUTRAL", NotifAllowed.Always, MsgType.Center, "CTF_PICKUP_TEAM_NEUTRAL", "CTF_PICKUP_TEAM_VERBOSE_NEUTRAL");
         Notifications.Choice("CTF_PICKUP_ENEMY", NotifAllowed.Always, MsgType.Center, "CTF_PICKUP_ENEMY", "CTF_PICKUP_ENEMY_VERBOSE");
         Notifications.Choice("CTF_PICKUP_ENEMY_TEAM", NotifAllowed.Always, MsgType.Center, "CTF_PICKUP_ENEMY_TEAM", "CTF_PICKUP_ENEMY_TEAM_VERBOSE");

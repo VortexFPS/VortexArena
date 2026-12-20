@@ -33,16 +33,21 @@ public delegate ProjectileTraceHit ProjectileWorldTrace(Vector3 start, Vector3 e
 /// though the simulated speed was identical. This predictor restores the CSQC behaviour.
 ///
 /// Pure (System.Numerics, Quake units) so it is unit-testable away from the Godot renderer that owns the
-/// visual. Straight-line extrapolation (no client gravity/collision) is exact for FLY projectiles and accurate
-/// to within the second-order gravity term between snapshots (≤ ~1u at normal snapshot rates) for ballistic
-/// ones — the per-snapshot velocity refresh captures the trajectory's first order — so it needs no movetype or
-/// gravity networking. Client-side world tracing (stop/bounce a predicted bolt at a wall before the server's
-/// removal arrives) is a deliberate follow-up; until then a fast bolt may visibly overrun a surface by up to
-/// one round-trip of travel before its explosion lands at the authoritative point (negligible on a listen
-/// server, where the round trip is ~0).
+/// visual. The caller can supply a world sweep and split-step gravity for bouncing orbs.
+/// Each authoritative update replaces the prediction, including after a bounce.
 /// </summary>
 public struct ProjectilePredictor
 {
+    // A Raptor bolt covers 400 units at 60 fps. Allow ordinary forward travel
+    // as well as the snapshot correction margin, without bridging teleports.
+    public static bool TrailDiscontinuity(Vector3 displacement, Vector3 velocity, float dt)
+    {
+        const float margin = 256f;
+        if (displacement.LengthSquared() <= margin * margin) return false;
+        Vector3 expected = velocity * Math.Clamp(dt, 0f, 0.05f);
+        return Vector3.DistanceSquared(displacement, expected) > margin * margin;
+    }
+
     /// <summary>The current predicted render position (Quake units).</summary>
     public Vector3 Position;
 
@@ -54,6 +59,7 @@ public struct ProjectilePredictor
     public Vector3? EntryPoint, ExitPoint;
 
     private Vector3 _lastNetOrigin; // the authoritative origin we last snapped to — detects a fresh snapshot
+    private Vector3 _lastNetVelocity;
     private bool _init;
 
     /// <summary>True once seeded (so a never-stepped predictor seeds itself from the first <see cref="Step"/>).</summary>
@@ -65,6 +71,7 @@ public struct ProjectilePredictor
         Position = origin;
         Velocity = velocity;
         _lastNetOrigin = origin;
+        _lastNetVelocity = velocity;
         _init = true;
     }
 
@@ -95,7 +102,7 @@ public struct ProjectilePredictor
     /// </summary>
     public Vector3 Step(Vector3 netOrigin, Vector3 netVelocity, float dt,
         ProjectileWorldTrace? trace = null, bool bounce = false, float bounceFactor = 0.5f,
-        WarpzoneManager? zones = null)
+        WarpzoneManager? zones = null, float gravity = 0f, float bounceStop = 0f)
     {
         EntryPoint = ExitPoint = null;
         if (!_init)
@@ -104,16 +111,18 @@ public struct ProjectilePredictor
             return Position;
         }
 
-        if (netOrigin != _lastNetOrigin)
+        if (netOrigin != _lastNetOrigin || netVelocity != _lastNetVelocity)
         {
             // Fresh authoritative snapshot: snap to server truth and refresh the extrapolation velocity.
-            Position = netOrigin;
-            Velocity = netVelocity;
-            _lastNetOrigin = netOrigin;
+            Spawn(netOrigin, netVelocity);
             return Position;
         }
 
-        // No new data this frame: extrapolate locally by the held velocity.
+        // Resting or stuck orbs stay put. Split gravity like PhysicsToss, so rendering
+        // at a different rate from the server does not shift the free-flight apex.
+        if (Velocity == Vector3.Zero) return Position;
+        float halfGravity = gravity * dt * 0.5f;
+        Velocity.Z -= halfGravity;
         Vector3 next = Position + Velocity * dt;
 
         for (int depth = 0; next != Position; depth++)
@@ -133,17 +142,22 @@ public struct ProjectilePredictor
             if (h.Hit)
             {
                 Position = h.Point;
-                if (bounce)
-                    // QC _Movetype_ClipVelocity: v -= (1+bounce)·(v·n)·n — reflect and keep flying.
-                    Velocity -= (1f + bounceFactor) * Vector3.Dot(Velocity, h.Normal) * h.Normal;
-                else
-                    // Detonate-on-impact flier: freeze at the surface until the server's removal lands.
+                if (!bounce)
                     Velocity = Vector3.Zero;
+                else
+                {
+                    Velocity -= (1f + bounceFactor) * Vector3.Dot(Velocity, h.Normal) * h.Normal;
+                    if (bounceStop > 0f && h.Normal.Z > 0.7f && Vector3.Dot(Velocity, h.Normal) < gravity * bounceStop)
+                        Velocity = Vector3.Zero;
+                    else
+                        Velocity.Z -= halfGravity;
+                }
                 return Position;
             }
             break;
         }
 
+        Velocity.Z -= halfGravity;
         Position = next;
         return Position;
     }

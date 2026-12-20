@@ -110,6 +110,13 @@ public static class DpSurfaceShaderGen
         bool environment = stage.TcGen is { Type: TcGenType.Environment };
         bool turbulent = stage.TcMods.Count > 0 && stage.TcMods[0].Type == TcModType.Turb;
         if (environment || turbulent) sb.Append("varying vec2 dp_uv;\n");
+        // The plain sky reflection and the live pass share the ripple map and its format flag.
+        bool waterSurface = water is not null || (!forModel && plan.Blended && def.Dp.Water is not null);
+        if (waterSurface)
+        {
+            sb.Append("uniform sampler2D water_normal_tex : hint_normal, filter_linear_mipmap, repeat_enable;\n");
+            sb.Append("uniform bool water_norm_rg = false;  // a two-channel (BC5) normal map: z is reconstructed\n");
+        }
         if (water is not null)
         {
             sb.Append("// r_water (gl_rmain.c R_Water_*, shader_glsl.h MODE_WATER): the scene behind the surface (the refraction),\n");
@@ -117,9 +124,7 @@ public static class DpSurfaceShaderGen
             sb.Append("// the Fresnel term and drawn under the ordinary material at the shader's water alpha.\n");
             sb.Append("uniform sampler2D screen_tex : hint_screen_texture, filter_linear, repeat_disable;\n");
             sb.Append("uniform sampler2D reflection_tex : hint_default_black, filter_linear, repeat_disable;\n");
-            sb.Append("uniform sampler2D water_normal_tex : hint_normal, filter_linear_mipmap, repeat_enable;\n");
             sb.Append("uniform mat4 reflection_vp;          // world to the reflection render's clip space\n");
-            sb.Append("uniform bool water_norm_rg = false;  // a two-channel (BC5) normal map: z is reconstructed\n");
             sb.Append("uniform float water_on = 0.0;        // 1 while this plane's reflection is being rendered\n");
             sb.Append("uniform vec2 water_distort = vec2(0.0);   // r_water_refractdistort * refractfactor, r_water_reflectdistort * reflectfactor\n");
             sb.AppendLine(DpWaterModel.SafeDistortion);
@@ -254,10 +259,20 @@ public static class DpSurfaceShaderGen
         if (plan.AlphaTest) body.Append("    if (c.a < 0.5) discard;                // USEALPHAKILL\n");
 
         body.Append("    vec3 rgb = c.rgb;\n");
+        if (water is not null || (reflect && waterSurface))
+        {
+            body.Append("    vec3 water_normal = texture(water_normal_tex, uv).rgb * 2.0 - 1.0;\n");
+            body.Append("    if (water_norm_rg) water_normal.z = sqrt(max(0.0, 1.0 - dot(water_normal.xy, water_normal.xy)));\n");
+            body.Append("    water_normal = normalize(water_normal);\n");
+        }
         if (reflect)
         {
             // The reflected view vector in the cube map's axes: Quake (x, y, z) = Godot (x, -z, y).
-            body.Append("    {\n        vec3 rw = (INV_VIEW_MATRIX * vec4(reflect(-VIEW, normalize(NORMAL)), 0.0)).xyz;\n");
+            // As in LightmapShader, the normal map's second axis runs along decreasing V.
+            string normal = waterSurface
+                ? "normalize(TANGENT * water_normal.x - BINORMAL * water_normal.y + NORMAL * water_normal.z)"
+                : "normalize(NORMAL)";
+            body.Append("    {\n        vec3 rw = (INV_VIEW_MATRIX * vec4(reflect(-VIEW, ").Append(normal).Append("), 0.0)).xyz;\n");
             body.Append("        rgb += texture(reflect_mask, uv).rgb * texture(reflect_cube, vec3(rw.x, -rw.z, rw.y)).rgb;   // USEREFLECTCUBE\n    }\n");
         }
         if (forModel)
@@ -341,9 +356,7 @@ public static class DpSurfaceShaderGen
         sb.Append("    vec3 bg = texture(screen_tex, SCREEN_UV).rgb;\n");
         sb.Append("    float over = 1.0;\n");
         sb.Append("    if (water_on > 0.5) {\n");
-        sb.Append("        vec3 wt = texture(water_normal_tex, uv).rgb;\n");
-        sb.Append("        if (water_norm_rg) { vec2 w2 = wt.rg * 2.0 - 1.0; wt.b = sqrt(max(0.0, 1.0 - dot(w2, w2))) * 0.5 + 0.5; }\n");
-        sb.Append("        vec2 wn = normalize(wt - vec3(0.5)).xy;\n");
+        sb.Append("        vec2 wn = water_normal.xy;\n");
         sb.Append("        vec2 distort = water_distort * va;\n");
         // DarkPlaces' screen coordinates have y up; SCREEN_UV has y down.
         sb.Append("        vec2 refract_uv = dp_distort(SCREEN_UV, vec2(wn.x, -wn.y) * distort.x, vec2(textureSize(screen_tex, 0)));\n");

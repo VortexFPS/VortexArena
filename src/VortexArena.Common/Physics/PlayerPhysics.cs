@@ -147,20 +147,10 @@ public sealed class PlayerPhysics : IPlayerPhysics
         if (dt <= 0f)
             return;
 
-        // ----- dead players don't move (QC PlayerThink bails on IS_DEAD before PM_Main) -----
-        // The authoritative server already gates this (GameWorld.OnClientMove runs DeadPlayerThink and returns
-        // for a dead player), but the CLIENT-PREDICTION carrier (EntityMovementStep) and the single-process demo
-        // path (PlayerController) call Move directly — without this gate a dead local player keeps sliding under
-        // WASD (the corpse "drives"). DeadPlayerThink runs no corpse physics, so the server holds the body fixed
-        // at the death spot; freezing the predicted/demo body here keeps client and server in lockstep. The dead
-        // state is mirrored onto the prediction carrier each frame (NetGame) so this gate actually fires.
+        // Only the server integrates corpse toss physics. Prediction follows authoritative
+        // positions without replaying movement input or extrapolating the death camera.
         if (player.DeadState != DeadFlag.No)
         {
-            // Zero the corpse's velocity: the server freezes the body at the death spot, but it still networks the
-            // velocity it died WITH — over a void that's a large downward free-fall speed. Left on the carrier it
-            // feeds the render eye-extrapolation (NetGame.UpdateCamera) + stair feedforward, bobbing the death-cam
-            // down then snapping back every input tic (the "view shakes over a void" report). A frozen body has no
-            // velocity, so clear it here (prediction/demo only — the server never calls Move while dead).
             player.Velocity = Vector3.Zero;
             return;
         }
@@ -1692,13 +1682,15 @@ public sealed class PlayerPhysics : IPlayerPhysics
 
         Vector3 originalVelocity = player.Velocity;
         Vector3 primalVelocity = player.Velocity;
+        Vector3 slideOffset = Vector3.Zero;
 
         for (int bump = 0; bump < MaxClipPlanes; ++bump)
         {
             if (player.Velocity == Vector3.Zero)
                 break;
 
-            Vector3 push = player.Velocity * timeLeft;
+            Vector3 push = player.Velocity * timeLeft + slideOffset;
+            slideOffset = Vector3.Zero;
             if (!PushEntity(player, push, out TraceResult trace))
             {
                 blockedflag |= 8; // teleported by a touch
@@ -1718,6 +1710,24 @@ public sealed class PlayerPhysics : IPlayerPhysics
 
             float myFraction = trace.Fraction;
             Vector3 myPlaneNormal = trace.PlaneNormal;
+
+            // On a diagonal wall, rounding the slide endpoint can put it just inside
+            // the wall again (Go). Two copies of one plane have no crease and can
+            // cancel the entire fall. Retry the remaining sweep with the normal
+            // impact clearance, keeping the offset out of the player's velocity.
+            if (myFraction == 0f && myPlaneNormal.Z == 0f && !trace.StartSolid)
+            {
+                for (int i = 0; i < numplanes; ++i)
+                {
+                    if (Vector3.DistanceSquared(planes[i], myPlaneNormal) < 1e-10f)
+                    {
+                        slideOffset = myPlaneNormal * (1f / 32f);
+                        break;
+                    }
+                }
+                if (slideOffset != Vector3.Zero)
+                    continue;
+            }
 
             if (myPlaneNormal.Z != 0f)
             {

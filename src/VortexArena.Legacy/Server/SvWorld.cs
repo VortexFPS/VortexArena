@@ -71,7 +71,7 @@ public readonly record struct SvModelBounds(QcVector NormalMins, QcVector Normal
 /// <list type="bullet">
 /// <item>A SOLID_BSP entity whose model is not a map submodel, and any entity under MOVE_HITMODEL,
 /// is clipped against its model's triangles as DarkPlaces clips it - at the model's first frame,
-/// whatever frame the entity shows, and only for MD3 and IQM models (<see cref="SvModelCollision"/>);
+/// whatever frame the entity shows, and only for MD3 and IQM models (<see cref="ModelCollisionCache"/>);
 /// one of another format, or refused by that class's bounds, is clipped as its box.</item>
 /// <item>startdepth / startdepthnormal (<see cref="StartDepth"/>) are measured on the faces of each
 /// brush and of the box; DarkPlaces also tries the cross products of their edges. Against a rotated
@@ -109,7 +109,7 @@ public sealed class SvWorld : TraceService.IEntityProvider
     private TraceService? _worldTrace;    // the world
     private TraceService? _trace;         // the world and the program's entities
     private TraceService? _entityTrace;   // the entities alone, over an empty world
-    private readonly SvModelCollision _models;
+    private readonly ModelCollisionCache _models;
     private readonly CollisionBih.Walker _depthWalker = new();
     private readonly List<int> _depthLeaves = new();
     private readonly Brush _depthTriangle = DarkPlacesPatchCollision.NewScratchTriangle();
@@ -153,11 +153,11 @@ public sealed class SvWorld : TraceService.IEntityProvider
     public SvWorld(VirtualFileSystem files)
     {
         _files = files ?? throw new ArgumentNullException(nameof(files));
-        _models = new SvModelCollision(files);
+        _models = new ModelCollisionCache(files);
     }
 
     /// <summary>The collision meshes of the level's non-brush models (crates, barrels), loaded as traces meet them.</summary>
-    public SvModelCollision ModelCollision => _models;
+    public ModelCollisionCache ModelCollision => _models;
 
     /// <summary>The map that is loaded ("maps/x.bsp"), or null.</summary>
     public string? MapName { get; private set; }

@@ -471,7 +471,10 @@ public sealed partial class FaithfulParticleRenderer : Node3D
                 "shader_type spatial;\n" +
                 // Depth TEST on (walls occlude), depth WRITE off for transparency (matches the growth
                 // shader, EffectSystem.cs:1455-1458). Unshaded emissive sprites, two-sided.
-                "render_mode " + blendMode + ", unshaded, cull_disabled, shadows_disabled, depth_draw_opaque;\n" +
+                // Fog mixes color into RGB even at zero alpha. Premultiplied and multiply blends
+                // would accumulate that tint across overlapping sprites, including transparent edges.
+                "render_mode " + blendMode + ", unshaded, cull_disabled, shadows_disabled, fog_disabled, depth_draw_opaque;\n" +
+                ParticleFog.Shader +
                 // A legacy session on display values (DisplayFramebuffer) composes the stored texel and the
                 // stored colour, as DarkPlaces does; otherwise the atlas is decoded to linear light.
                 (DisplayFramebuffer.Active
@@ -481,6 +484,7 @@ public sealed partial class FaithfulParticleRenderer : Node3D
                 "uniform int cell_count = 0;\n" +
                 "varying flat int v_slot;\n" +
                 "void vertex() {\n" +
+                (invmod ? ParticleFog.Fade : ParticleFog.Premultiplied) +
                 "    int slot = int(INSTANCE_CUSTOM.x + 0.5);\n" +
                 "    v_slot = clamp(slot, 0, max(cell_count - 1, 0));\n" +
                 "    float angle = INSTANCE_CUSTOM.y;\n" +

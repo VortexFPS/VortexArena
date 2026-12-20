@@ -1061,7 +1061,8 @@ public static class MapLoader
                     missingKeys.Add(key);
             }
 
-            if (missingKeys.Count >= 8)
+            // Resolving a missing material can itself create textures, including cubemaps.
+            if (missingKeys.Count >= 8 && assets.SupportsParallelTextureUploads)
             {
                 var parallelMats = new Material?[missingKeys.Count];
                 System.Threading.Tasks.Parallel.For(0, missingKeys.Count, i =>

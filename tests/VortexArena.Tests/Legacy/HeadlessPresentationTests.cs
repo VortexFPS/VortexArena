@@ -131,13 +131,17 @@ public class HeadlessPresentationTests
         return new BspCollisionBuilder.Result
         {
             World = world,
-            Submodels = new[] { new BspCollisionBuilder.Submodel("*1", new Vector3(-4, -32, 0), new Vector3(4, 32, 96), new[] { door }) },
+            Submodels = new[]
+            {
+                new BspCollisionBuilder.Submodel("*1", new Vector3(-4, -32, 0), new Vector3(4, 32, 96), new[] { door }),
+                new BspCollisionBuilder.Submodel("*2", new Vector3(-40, -40, -48), new Vector3(40, 40, 16), Array.Empty<Brush>()),
+            },
         };
     }
 
     private static Rig SyntheticRig(params (string Path, byte[] Data)[] files)
     {
-        Rig rig = new(new[] { "maps/test.bsp", "*1", "models/test.md3", "models/hand.md3" }, null, files);
+        Rig rig = new(new[] { "maps/test.bsp", "*1", "models/test.md3", "models/hand.md3", "*2" }, null, files);
         rig.Presentation.Map.UseMap("maps/test.bsp", null, SyntheticMap());
         return rig.Start();
     }
@@ -337,9 +341,13 @@ public class HeadlessPresentationTests
         Assert.InRange(turned.PlaneNormal.Y, 0.999f, 1.001f);          // the plane comes back in world space
         // MOVE_NOMONSTERS still clips it: it is a brush model.
         Assert.Equal(door, rig.Line(Q(280, 100, 32), Q(280, -100, 32), move: 1).Entity);
-        // SOLID_BSP with a model that has no brushes falls back to the entity's box.
+        // SOLID_BSP with a non-BSP model that has no collision mesh falls back to the entity's box.
         rig.Vm.FieldFloat(door, rig.F.ModelIndex) = 3;
         Assert.InRange(rig.Line(Q(0, 0, 32), Q(600, 0, 32)).EndPos.X, 235.9f, 236);
+        // SOLID_BSP with a loaded BSP submodel that genuinely has 0 collision brushes (e.g. a non-solid
+        // func_rotating healpod patch) must NOT fall back to a solid AABB.
+        rig.Vm.FieldFloat(door, rig.F.ModelIndex) = 5; // "*2"
+        Assert.Equal(1, rig.Line(Q(0, 0, 32), Q(600, 0, 32)).Fraction);
     }
 
     [Fact]

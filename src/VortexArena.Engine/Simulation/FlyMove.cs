@@ -424,7 +424,7 @@ public sealed class PhysicsContext
             // don't push the pusher's owner or things the pusher owns.
             if (check.Owner == pusher || pusher.Owner == check) continue;
 
-            // a rider standing on the pusher always moves; otherwise only if it sits inside the final box.
+            // a rider standing on the pusher always moves; otherwise only if it sits inside the pusher's final solid volume.
             bool standingOnPusher = (check.Flags & EntFlags.OnGround) != 0 && check.GroundEntity == pusher;
             if (!standingOnPusher)
             {
@@ -433,6 +433,11 @@ public sealed class PhysicsContext
                     continue;
                 // and not actually overlapping the pusher's final box → skip.
                 if (!CollisionWorld.BoxesOverlap(check.AbsMin, check.AbsMax, pusher.AbsMin, pusher.AbsMax))
+                    continue;
+                // DarkPlaces SV_PushMove (sv_phys.c): a SOLID_BSP pusher only carries/pushes riders actually
+                // intersecting its collision brushes (not empty space inside its AABB, and never a non-solid
+                // brush model like a decorative func_rotating healpod or nodraw brush).
+                if (pusher.Solid == Solid.Bsp && !Trace.BoxTouchesBrushModel(pusher, check, check.Mins, check.Maxs, quake3Compat: false))
                     continue;
             }
 

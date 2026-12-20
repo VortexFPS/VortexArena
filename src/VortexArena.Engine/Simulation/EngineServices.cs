@@ -399,9 +399,11 @@ public sealed class EntityService : IEntityService, TraceService.IEntityProvider
 
     /// <summary>
     /// <see cref="TraceService.IEntityProvider.TryGetEntityBrushModel"/>: resolve a SOLID_BSP entity's
-    /// model-local clip brushes and its local→world transform. The brushes come from the model catalog
-    /// (<see cref="ModelService.ModelDef.LocalClipBrushes"/> — loaded BSP brushes, or the AABB box fallback);
-    /// the transform is <c>Matrix4x4_CreateFromQuakeEntity(origin, angles, scale 1)</c>.
+    /// model-local clip brushes and its local→world transform. Loaded BSP submodels carry a non-null
+    /// <see cref="ModelService.ModelDef.CollisionBrushes"/> array (possibly empty for a non-solid inline
+    /// model such as a decorative <c>func_rotating</c> patch, which must return true with zero brushes so
+    /// the trace does not synthesize a solid AABB); synthetic brush models without loaded brushes fall back
+    /// to <see cref="ModelService.ModelDef.LocalClipBrushes"/>.
     /// </summary>
     public bool TryGetEntityBrushModel(Entity e, out IReadOnlyList<Collision.Brush> localBrushes, out Collision.EntityMatrix toWorld)
     {
@@ -412,6 +414,13 @@ public sealed class EntityService : IEntityService, TraceService.IEntityProvider
             return false;
         if (!Models.TryGetModel(e.Model, out ModelService.ModelDef def) || !def.IsBrushModel)
             return false;
+
+        if (def.CollisionBrushes is not null)
+        {
+            localBrushes = def.CollisionBrushes;
+            toWorld = Collision.EntityMatrix.FromQuakeEntity(e.Origin, e.Angles);
+            return true;
+        }
 
         IReadOnlyList<Collision.Brush> brushes = def.LocalClipBrushes();
         if (brushes.Count == 0)
@@ -981,13 +990,13 @@ public sealed class ModelService : IModelService
 
         /// <summary>
         /// The local-space clip geometry for a brush-model trace: the loaded <see cref="CollisionBrushes"/>
-        /// when present, otherwise a single AABB box brush spanning [Mins,Maxs] (the SOLID_BSP fallback). The
-        /// box carries SUPERCONTENTS_SOLID so it blocks like a real brush. Returns an empty array for a
-        /// non-brush / zero-size model.
+        /// when non-null (including an empty array for a loaded non-solid BSP submodel, matching DP's empty
+        /// collision BIH), otherwise a single AABB box brush spanning [Mins,Maxs] (the fallback for synthetic
+        /// brush models whose brushes were not loaded). Returns an empty array for a non-brush / zero-size model.
         /// </summary>
         public IReadOnlyList<Collision.Brush> LocalClipBrushes()
         {
-            if (CollisionBrushes is { Length: > 0 })
+            if (CollisionBrushes is not null)
                 return CollisionBrushes;
             if (Maxs.X <= Mins.X && Maxs.Y <= Mins.Y && Maxs.Z <= Mins.Z)
                 return System.Array.Empty<Collision.Brush>();

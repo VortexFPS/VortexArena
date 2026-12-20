@@ -74,6 +74,20 @@ public partial class ClientWorld
     private static readonly bool s_noNativeBatch =
         System.Environment.GetEnvironmentVariable("VORTEX_NATIVE_NOBATCH") == "1";
 
+    // EF_* bits that are either handled via the batch key (EF_NOSHADOW) or are render no-ops in
+    // CsqcModelEffects (network bandwidth hints like EF_LOWPRECISION on all misc_gamemodel jump pads/props,
+    // interp reset bits, ignored passthroughs). Entities carrying only these bits batch cleanly.
+    private const int BatchBenignEffectBits =
+        CsqcModelEffectFlags.EF_NOSHADOW
+        | CsqcModelEffectFlags.EF_LOWPRECISION
+        | CsqcModelEffectFlags.EF_MUZZLEFLASH
+        | CsqcModelEffectFlags.EF_NOGUNBOB
+        | CsqcModelEffectFlags.EF_DOUBLESIDED
+        | CsqcModelEffectFlags.EF_NOSELFSHADOW
+        | CsqcModelEffectFlags.EF_DYNAMICMODELLIGHT
+        | CsqcModelEffectFlags.EF_RESTARTANIM_BIT
+        | CsqcModelEffectFlags.EF_TELEPORT_BIT;
+
     private void DriveStaticEntityBatches()
     {
         if (s_noNativeBatch || ModelLightProbe.Active)
@@ -88,9 +102,12 @@ public partial class ClientWorld
         _activeNativeBatches.Clear();
         _batchedPartsCurr.Clear();
 
-        // Pure-C# cached camera frustum (zero cam.GetFrustum() allocation) when no portals are active so
-        // behind-camera entities stay on their own MeshInstance3D and MultiMesh batches stay tight.
+        // Pure-C# cached camera frustum (zero cam.GetFrustum() allocation) when no secondary cameras
+        // (portals or water reflections) are active so behind-camera entities stay on their own
+        // MeshInstance3D and MultiMesh batches stay tight; when portals/water render, batch all PVS-visible
+        // static entities so secondary viewports benefit from instancing too.
         bool useFrustum = PortalRenderer.ActiveExitViewsQuake.Count == 0
+            && WaterRenderer.ActiveRenderedPlanes == 0
             && CameraFrustumCache.Ensure(FrameCamera());
 
         for (int idx = 0; idx < _liveEntityScratch.Count; idx++)
@@ -108,9 +125,10 @@ public partial class ClientWorld
                 continue;
             if (e.UsingJetpack || (e.Alpha > 0f && e.Alpha < 0.996f))
                 continue;
-            // Only default opaque effects (or EF_NOSHADOW) batch; additive/fullbright/nodepthtest stay per-node.
+            // Only default opaque effects (plus EF_NOSHADOW and render-no-op hints like EF_LOWPRECISION)
+            // batch; additive/fullbright/nodepthtest/light/particle effects stay per-node.
             int ef = e.Effects | st.Effects.LastEffects;
-            if ((ef & ~CsqcModelEffectFlags.EF_NOSHADOW) != 0)
+            if ((ef & ~BatchBenignEffectBits) != 0)
                 continue;
             string model = e.Model;
             if (string.IsNullOrEmpty(model) || model[0] == '*')
@@ -400,7 +418,11 @@ public partial class ClientWorld
         for (int i = 0; i < count; i++)
         {
             Node child = root.GetChild(i);
-            if (child is Skeleton3D or AnimationPlayer or Md3Morph or DpmFrameDriver or MdlModel or SpriteModel or ModelAnimator)
+            if (child is Skeleton3D or AnimationPlayer or DpmFrameDriver or MdlModel or SpriteModel or ModelAnimator)
+                return true;
+            // Single-frame Md3Morph nodes are completely static (never morph, _Process disabled) and share
+            // cached immutable frame-0 meshes — allow them to MultiMesh-batch cleanly.
+            if (child is Md3Morph m && m.FrameCount > 1)
                 return true;
             if (HasDynamicChild(child))
                 return true;

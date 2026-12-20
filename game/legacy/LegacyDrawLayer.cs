@@ -122,7 +122,18 @@ public partial class LegacyDrawLayer : Control
         _screen.SetShaderParameter("mode", 1);
 
         string hcRaw = Menu.MenuState.Cvars.GetString("r_hud_cache");
-        _cacheActive = string.IsNullOrWhiteSpace(hcRaw) || Menu.MenuState.Cvars.GetFloat("r_hud_cache") != 0f;
+        float hcVal = string.IsNullOrWhiteSpace(hcRaw) ? -1f : Menu.MenuState.Cvars.GetFloat("r_hud_cache");
+        if (hcVal >= 0f)
+        {
+            _cacheActive = hcVal != 0f;
+        }
+        else
+        {
+            string adapter = RenderingServer.GetVideoAdapterName() ?? string.Empty;
+            _cacheActive = adapter.Contains("llvmpipe", StringComparison.OrdinalIgnoreCase)
+                        || adapter.Contains("swiftshader", StringComparison.OrdinalIgnoreCase)
+                        || adapter.Contains("softpipe", StringComparison.OrdinalIgnoreCase);
+        }
         if (_cacheActive)
         {
             Vector2 sz = Size;
@@ -132,6 +143,7 @@ public partial class LegacyDrawLayer : Control
                 Name = "LegacyHudCacheVp",
                 TransparentBg = true,
                 Disable3D = true,
+                PositionalShadowAtlasSize = 0,
                 Size = _lastCacheSize,
                 RenderTargetClearMode = SubViewport.ClearMode.Always,
                 RenderTargetUpdateMode = SubViewport.UpdateMode.Once,

@@ -171,6 +171,8 @@ namespace VortexArena.Common.Gameplay
             if (TryF(fields, "solid", out float sol)) e.SolidOverride = sol;
             if (TryF(fields, "fade_start", out float fs)) e.FadeStartDist = fs;
             if (TryF(fields, "fade_end", out float fe)) e.FadeEndDist = fe;
+            if (TryF(fields, "warpzone_fadestart", out float wzfs)) e.WarpzoneFadeStart = wzfs;
+            if (TryF(fields, "warpzone_fadeend", out float wzfe)) e.WarpzoneFadeEnd = wzfe;
             if (TryF(fields, "alpha_max", out float amx)) e.AlphaMax = amx;
             if (TryF(fields, "alpha_min", out float amn)) e.AlphaMin = amn;
             if (TryF(fields, "fade_vertical_offset", out float fvo)) e.FadeVerticalOffset = fvo;

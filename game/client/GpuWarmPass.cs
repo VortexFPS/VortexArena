@@ -21,8 +21,9 @@ namespace VortexArena.Game.Client;
 public partial class GpuWarmPass : Node
 {
     // Frames to keep the warm viewport alive: frame 1 renders all meshes/models/materials and triggers one-shot
-    // particle emission; frame 2 renders emitted particles and flushes the compiled PSOs.
-    private int _framesLeft = 2;
+    // particle emission; frame 2 renders emitted particles; frame 3 ensures the separate render thread finishes
+    // flushing every compiled PSO before gameplay snapshot 1 starts.
+    private int _framesLeft = 3;
     private List<Node3D> _instances = new();
     private readonly System.Threading.Tasks.TaskCompletionSource<bool> _doneTcs =
         new(System.Threading.Tasks.TaskCreationOptions.RunContinuationsAsynchronously);
@@ -143,6 +144,7 @@ public partial class GpuWarmPass : Node
         var morphMat = new ShaderMaterial { Shader = Loaders.Md3MorphShader.Shader };
         var noTangentTri = BuildTinyModelTriangle(withTangent: false);
         var tangentTri = BuildTinyModelTriangle(withTangent: true);
+        var md3MorphTri = BuildTinyMd3MorphTriangle();
         list.Add(new MeshInstance3D { Name = "WarmDlightWorld", Mesh = quad, MaterialOverride = worldMat, CastShadow = GeometryInstance3D.ShadowCastingSetting.Off });
         list.Add(new MeshInstance3D { Name = "WarmDlightSkin", Mesh = quad, MaterialOverride = skinMat, CastShadow = GeometryInstance3D.ShadowCastingSetting.Off });
         list.Add(new MeshInstance3D { Name = "WarmDlightSkinShadow", Mesh = tangentTri, MaterialOverride = skinMat, CastShadow = GeometryInstance3D.ShadowCastingSetting.On });
@@ -150,12 +152,32 @@ public partial class GpuWarmPass : Node
         list.Add(new MeshInstance3D { Name = "WarmDlightSkinAlpha", Mesh = tangentTri, MaterialOverride = skinMat, Transparency = 0.5f, CastShadow = GeometryInstance3D.ShadowCastingSetting.Off });
         list.Add(new MeshInstance3D { Name = "WarmDlightSkinNoTanAlpha", Mesh = noTangentTri, MaterialOverride = skinMat, Transparency = 0.5f, CastShadow = GeometryInstance3D.ShadowCastingSetting.Off });
         list.Add(new MeshInstance3D { Name = "WarmSkinShaded", Mesh = tangentTri, MaterialOverride = skinShadedMat, CastShadow = GeometryInstance3D.ShadowCastingSetting.On });
-        list.Add(new MeshInstance3D { Name = "WarmMd3Morph", Mesh = tangentTri, MaterialOverride = morphMat, CastShadow = GeometryInstance3D.ShadowCastingSetting.On });
+        // GPU vertex-morph meshes (ModelAnimator.ApplyFrameGpu: CTF flags, animated MD3 props) carry
+        // CUSTOM0/CUSTOM1 RgbaFloat attributes; warm both Md3MorphShader and PlayerSkinShader on that exact layout.
+        list.Add(new MeshInstance3D { Name = "WarmMd3Morph", Mesh = md3MorphTri, MaterialOverride = morphMat, CastShadow = GeometryInstance3D.ShadowCastingSetting.On });
+        list.Add(new MeshInstance3D { Name = "WarmMd3MorphNoShad", Mesh = md3MorphTri, MaterialOverride = morphMat, CastShadow = GeometryInstance3D.ShadowCastingSetting.Off });
+        list.Add(new MeshInstance3D { Name = "WarmMd3MorphSkinUnshaded", Mesh = md3MorphTri, MaterialOverride = skinMat, CastShadow = GeometryInstance3D.ShadowCastingSetting.On });
+        list.Add(new MeshInstance3D { Name = "WarmMd3MorphSkinShaded", Mesh = md3MorphTri, MaterialOverride = skinShadedMat, CastShadow = GeometryInstance3D.ShadowCastingSetting.On });
+
+        // Warpzone-straddling clip shaders (WarpzoneModels.cs) + live portal window shader (PortalRenderer.cs):
+        // warming these during load eliminates the 100+ ms SYNC[surface] compile hitch the first time a bot or
+        // player straddles a warpzone mid-match on maps like space-elevator.
+        if (PortalRenderer.ActiveMapHasPortals)
+        {
+            var portalMat = new ShaderMaterial { Shader = PortalRenderer.SharedPortalShaderForWarmup };
+            var warpSkinMat = new ShaderMaterial { Shader = Loaders.PlayerSkinShader.GetWarpClipShader(unshaded: true) };
+            var warpMorphMat = new ShaderMaterial { Shader = Loaders.Md3MorphShader.WarpClipShader };
+            list.Add(new MeshInstance3D { Name = "WarmPortalShader", Mesh = quad, MaterialOverride = portalMat, CastShadow = GeometryInstance3D.ShadowCastingSetting.Off });
+            list.Add(new MeshInstance3D { Name = "WarmWarpSkinTan", Mesh = tangentTri, MaterialOverride = warpSkinMat, CastShadow = GeometryInstance3D.ShadowCastingSetting.On });
+            list.Add(new MeshInstance3D { Name = "WarmWarpSkinNoTan", Mesh = noTangentTri, MaterialOverride = warpSkinMat, CastShadow = GeometryInstance3D.ShadowCastingSetting.On });
+            list.Add(new MeshInstance3D { Name = "WarmWarpSkinNoShad", Mesh = tangentTri, MaterialOverride = warpSkinMat, CastShadow = GeometryInstance3D.ShadowCastingSetting.Off });
+            list.Add(new MeshInstance3D { Name = "WarmWarpMd3Morph", Mesh = md3MorphTri, MaterialOverride = warpMorphMat, CastShadow = GeometryInstance3D.ShadowCastingSetting.On });
+        }
 
         // 1b. CsqcModelEffects + ghost-item flat material variants + ClientWorld.DuotoneVariant emission
         //     variants + untextured MD3 default material (ViewEntityRenderer.BuildInto).
         var flatGhost = new StandardMaterial3D { ShadingMode = BaseMaterial3D.ShadingModeEnum.Unshaded, BlendMode = BaseMaterial3D.BlendModeEnum.Mix };
-        var stdAdd = new StandardMaterial3D { ShadingMode = BaseMaterial3D.ShadingModeEnum.Unshaded, BlendMode = BaseMaterial3D.BlendModeEnum.Add, CullMode = BaseMaterial3D.CullModeEnum.Disabled };
+        var stdAdd = new StandardMaterial3D { ShadingMode = BaseMaterial3D.ShadingModeEnum.Unshaded, Transparency = BaseMaterial3D.TransparencyEnum.Alpha, BlendMode = BaseMaterial3D.BlendModeEnum.Add, CullMode = BaseMaterial3D.CullModeEnum.Disabled, DisableReceiveShadows = true };
         var stdNoDepth = new StandardMaterial3D { ShadingMode = BaseMaterial3D.ShadingModeEnum.Unshaded, NoDepthTest = true };
         var stdEmission = new StandardMaterial3D { EmissionEnabled = true, Emission = new Color(0.5f, 0.5f, 0.5f), EmissionEnergyMultiplier = 1f };
         var stdNormEmiss = new StandardMaterial3D { NormalEnabled = true, EmissionEnabled = true, Emission = new Color(0.5f, 0.5f, 0.5f), EmissionEnergyMultiplier = 1f };
@@ -165,6 +187,7 @@ public partial class GpuWarmPass : Node
         list.Add(new MeshInstance3D { Name = "WarmFlatGhostAlpha", Mesh = noTangentTri, MaterialOverride = flatGhost, Transparency = 0.55f, CastShadow = GeometryInstance3D.ShadowCastingSetting.Off });
         list.Add(new MeshInstance3D { Name = "WarmFlatGhostTanAlpha", Mesh = tangentTri, MaterialOverride = flatGhost, Transparency = 0.55f, CastShadow = GeometryInstance3D.ShadowCastingSetting.Off });
         list.Add(new MeshInstance3D { Name = "WarmStdAdd", Mesh = noTangentTri, MaterialOverride = stdAdd, CastShadow = GeometryInstance3D.ShadowCastingSetting.Off });
+        list.Add(new MeshInstance3D { Name = "WarmCylindricLine", Mesh = quad, MaterialOverride = stdAdd, CastShadow = GeometryInstance3D.ShadowCastingSetting.Off });
         list.Add(new MeshInstance3D { Name = "WarmStdNoDepth", Mesh = noTangentTri, MaterialOverride = stdNoDepth, CastShadow = GeometryInstance3D.ShadowCastingSetting.Off });
         list.Add(new MeshInstance3D { Name = "WarmStdEmission", Mesh = noTangentTri, MaterialOverride = stdEmission, CastShadow = GeometryInstance3D.ShadowCastingSetting.On });
         list.Add(new MeshInstance3D { Name = "WarmStdNormEmission", Mesh = tangentTri, MaterialOverride = stdNormEmiss, CastShadow = GeometryInstance3D.ShadowCastingSetting.On });
@@ -199,6 +222,14 @@ public partial class GpuWarmPass : Node
         AddSkinnedWarm("WarmSkinnedTanShaded", skelMeshTan, skinShadedMat, 0f, GeometryInstance3D.ShadowCastingSetting.On);
         AddSkinnedWarm("WarmSkinnedOpaque", skelMeshNoTan, skinMat, 0f, GeometryInstance3D.ShadowCastingSetting.On);
         AddSkinnedWarm("WarmSkinnedAlpha", skelMeshNoTan, skinMat, 0.5f, GeometryInstance3D.ShadowCastingSetting.Off);
+        if (PortalRenderer.ActiveMapHasPortals)
+        {
+            var warpSkinMat = new ShaderMaterial { Shader = Loaders.PlayerSkinShader.GetWarpClipShader(unshaded: true) };
+            AddSkinnedWarm("WarmWarpSkinnedTan", skelMeshTan, warpSkinMat, 0f, GeometryInstance3D.ShadowCastingSetting.On);
+            AddSkinnedWarm("WarmWarpSkinnedTanNoShad", skelMeshTan, warpSkinMat, 0f, GeometryInstance3D.ShadowCastingSetting.Off);
+            AddSkinnedWarm("WarmWarpSkinnedTanAlpha", skelMeshTan, warpSkinMat, 0.5f, GeometryInstance3D.ShadowCastingSetting.Off);
+            AddSkinnedWarm("WarmWarpSkinnedNoTan", skelMeshNoTan, warpSkinMat, 0f, GeometryInstance3D.ShadowCastingSetting.On);
+        }
         list.Add(skel);
 
         // 3. MultiMesh instanced PSO variants (ClientWorld.Batch + Legacy StaticModelBatch) — instanced draws
@@ -222,16 +253,20 @@ public partial class GpuWarmPass : Node
         //    plus CUSTOM0/CUSTOM1 RgbaFloat for WorldMegaBatch so Vulkan compiles the exact live vertex-input PSO).
         var uniqueShaders = new List<Shader>(16);
         DpDynamicLightBuffer.CollectUniqueDlightShaders(uniqueShaders);
+        ArrayMesh? worldTri = null;
+        ArrayMesh? megaWorldTri = null;
+        var warmedShaders = new HashSet<Shader>();
         if (uniqueShaders.Count > 0)
         {
-            ArrayMesh worldTri = BuildTinyWorldTriangle();
-            ArrayMesh megaWorldTri = BuildTinyMegaWorldTriangle();
+            worldTri = BuildTinyWorldTriangle();
+            megaWorldTri = BuildTinyMegaWorldTriangle();
             for (int i = 0; i < uniqueShaders.Count; i++)
             {
                 Shader sh = uniqueShaders[i];
                 if (ReferenceEquals(sh, Loaders.LightmapShader.UnshadedShader)
                     || ReferenceEquals(sh, Loaders.PlayerSkinShader.UnshadedShader))
                     continue;
+                warmedShaders.Add(sh);
                 ArrayMesh tri = Loaders.WorldMegaBatch.IsMegaBatchShader(sh) ? megaWorldTri : worldTri;
                 list.Add(new MeshInstance3D
                 {
@@ -242,7 +277,73 @@ public partial class GpuWarmPass : Node
                 });
             }
         }
+
+        // 5. All unique non-MegaBatch world cell materials (glass, waterfall, scrolling glows, alpha-tested foliage,
+        //    vertex-lit / Q3-stage shaders): PVS-culled cells never render at spawn, so without warming their unique
+        //    materials up front the first corner turned onto a glass/water/foliage cell triggers sync PSO compiles.
+        var cells = ShadowSettings.WorldCells();
+        var seenStdMat = new HashSet<ulong>();
+        int cellWarmIdx = 0;
+        for (int ci = 0; ci < cells.Count; ci++)
+        {
+            if (cells[ci] is not MeshInstance3D { Mesh: ArrayMesh cellMesh } cellMi)
+                continue;
+            int sc = cellMesh.GetSurfaceCount();
+            for (int s = 0; s < sc; s++)
+            {
+                Material? mat = cellMesh.SurfaceGetMaterial(s);
+                if (mat is null) continue;
+                if (mat is ShaderMaterial sm)
+                {
+                    Shader? sh = sm.Shader;
+                    if (sh is null || !warmedShaders.Add(sh)) continue;
+                    worldTri ??= BuildTinyWorldTriangle();
+                    megaWorldTri ??= BuildTinyMegaWorldTriangle();
+                    ArrayMesh tri = Loaders.WorldMegaBatch.IsMegaBatchShader(sh) ? megaWorldTri : worldTri;
+                    list.Add(new MeshInstance3D
+                    {
+                        Name = $"WarmWorldCellSh_{cellWarmIdx++}",
+                        Mesh = tri,
+                        MaterialOverride = sm,
+                        CastShadow = cellMi.CastShadow,
+                    });
+                }
+                else if (mat is BaseMaterial3D && seenStdMat.Add(mat.GetInstanceId()))
+                {
+                    worldTri ??= BuildTinyWorldTriangle();
+                    list.Add(new MeshInstance3D
+                    {
+                        Name = $"WarmWorldCellStd_{cellWarmIdx++}",
+                        Mesh = worldTri,
+                        MaterialOverride = mat,
+                        CastShadow = cellMi.CastShadow,
+                    });
+                }
+            }
+        }
         return list;
+    }
+
+    internal static ArrayMesh BuildWorldTriangleForWarmup() => BuildTinyWorldTriangle();
+
+    private static ArrayMesh BuildTinyMd3MorphTriangle()
+    {
+        var mesh = new ArrayMesh();
+        var arrays = new Godot.Collections.Array();
+        arrays.Resize((int)Mesh.ArrayType.Max);
+        arrays[(int)Mesh.ArrayType.Vertex] = new[] { new Vector3(0, 0, 0), new Vector3(4, 0, 0), new Vector3(0, 4, 0) };
+        arrays[(int)Mesh.ArrayType.Normal] = new[] { Vector3.Back, Vector3.Back, Vector3.Back };
+        arrays[(int)Mesh.ArrayType.TexUV] = new[] { Vector2.Zero, Vector2.Right, Vector2.Down };
+        arrays[(int)Mesh.ArrayType.Index] = new[] { 0, 1, 2 };
+        arrays[(int)Mesh.ArrayType.Custom0] = new float[] { 0, 0, 0, 0, 4, 0, 0, 0, 0, 4, 0, 0 };
+        arrays[(int)Mesh.ArrayType.Custom1] = new float[] { 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0 };
+        const uint customFmt =
+            ((uint)Mesh.ArrayCustomFormat.RgbaFloat << (int)Mesh.ArrayFormat.FormatCustom0Shift)
+            | (uint)Mesh.ArrayFormat.FormatCustom0
+            | ((uint)Mesh.ArrayCustomFormat.RgbaFloat << (int)Mesh.ArrayFormat.FormatCustom1Shift)
+            | (uint)Mesh.ArrayFormat.FormatCustom1;
+        mesh.AddSurfaceFromArrays(Mesh.PrimitiveType.Triangles, arrays, null, null, (Mesh.ArrayFormat)customFmt);
+        return mesh;
     }
 
     private static MultiMeshInstance3D BuildTinyMultiMesh(string name, Mesh mesh, Material mat,
@@ -423,6 +524,7 @@ public partial class GpuWarmPass : Node
         {
             Name = "WarmViewport",
             Size = new Vector2I(64, 64),
+            PositionalShadowAtlasSize = ShadowSettings.WorldCasts ? 1024 : 0,
             RenderTargetUpdateMode = SubViewport.UpdateMode.Always,
         };
         // (engine-perf 2026-06-15) The Vulkan graphics-pipeline key includes the MULTISAMPLE state AND the enabled
@@ -466,6 +568,35 @@ public partial class GpuWarmPass : Node
         foreach (Node3D n in _instances)
             if (GodotObject.IsInstanceValid(n))
                 root.AddChild(n);
+
+        // When the main viewport uses MSAA and the map has non-MSAA WaterReflection SubViewports, run a tiny
+        // companion Msaa.Disabled warm camera looking at the same WarmRoot so reflection passes never compile
+        // a second non-MSAA Vulkan pipeline family mid-match.
+        if (mainVp is not null && mainVp.Msaa3D != Viewport.Msaa.Disabled && WaterRenderer.ActiveMapHasPlanes)
+        {
+            var vpNoMsaa = new SubViewport
+            {
+                Name = "WarmViewportNoMsaa",
+                Size = new Vector2I(32, 32),
+                World3D = mainVp.World3D,
+                Msaa3D = Viewport.Msaa.Disabled,
+                ScreenSpaceAA = mainVp.ScreenSpaceAA,
+                UseTaa = mainVp.UseTaa,
+                UseDebanding = mainVp.UseDebanding,
+                Scaling3DMode = mainVp.Scaling3DMode,
+                PositionalShadowAtlasSize = 0,
+                RenderTargetUpdateMode = SubViewport.UpdateMode.Always,
+            };
+            AddChild(vpNoMsaa);
+            var cam2 = new Camera3D
+            {
+                Name = "WarmCamNoMsaa",
+                Position = root.Position + new Vector3(0f, 20f, 140f),
+                Current = true,
+            };
+            vpNoMsaa.AddChild(cam2);
+            cam2.LookAt(root.Position, Vector3.Up);
+        }
     }
 
     public override void _Process(double delta)

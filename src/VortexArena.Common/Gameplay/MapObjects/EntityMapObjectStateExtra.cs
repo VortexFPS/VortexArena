@@ -60,6 +60,10 @@ namespace VortexArena.Common.Framework
         /// <summary>QC <c>.warpzone_isboxy</c> (util_server.qc) — box trigger (no inline model, or mapper-overridden
         /// bounds) so Base skips the exact-surface touch match.</summary>
         public bool WarpzoneIsBoxy;
+        /// <summary>QC <c>.warpzone_fadestart</c> / <c>.warpzone_fadeend</c> — authored distance fade range in Quake
+        /// units (0 = never fade). Beyond <c>WarpzoneFadeEnd</c>, the portal view fades out and skips rendering.</summary>
+        public float WarpzoneFadeStart;
+        public float WarpzoneFadeEnd;
 
         // ---- target_changelevel keys (QC .chmap / .gametype / .chlevel_targ) ----
         /// <summary>QC <c>.chmap</c> — the map target_changelevel switches to ("" = end match).</summary>

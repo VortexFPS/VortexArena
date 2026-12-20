@@ -781,7 +781,7 @@ public partial class ViewModel : Node3D
     /// faithful to Base <c>EF_ADDITIVE | EF_FULLBRIGHT</c> on the muzzle flash model entity. Walks all
     /// <see cref="MeshInstance3D"/> descendants, duplicating surface materials so the shared mesh is not mutated.
     /// </summary>
-    private static void ApplyFlashMaterialFx(Node node)
+    internal static void ApplyFlashMaterialFx(Node node)
     {
         if (node is MeshInstance3D mi && mi.Mesh is { } mesh)
         {
@@ -820,7 +820,7 @@ public partial class ViewModel : Node3D
     /// Set the alpha on every surface material of the flash node (already additive/unshaded from
     /// <see cref="ApplyFlashMaterialFx"/>). Walks <see cref="MeshInstance3D"/> descendants in place.
     /// </summary>
-    private static void SetFlashAlpha(Node node, float alpha)
+    internal static void SetFlashAlpha(Node node, float alpha)
     {
         if (node is MeshInstance3D mi && mi.Mesh is { } mesh)
         {

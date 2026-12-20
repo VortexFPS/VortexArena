@@ -34,7 +34,7 @@ namespace VortexArena.Tests;
 public class MuzzleDumpProbe
 {
     private static readonly string Weapons = TestPaths.CoreWeapons;
-    private const string ReportPath = @"C:\Users\Bryan\AppData\Local\Temp\muzzledump.txt";
+    private static readonly string ReportPath = Path.Combine(Path.GetTempPath(), "muzzledump.txt");
 
     // The attach socket the v_ model rides on, in QC resolution order (setattachment ... "weapon").
     private static readonly string[] AttachBoneNames = { "weapon", "tag_weapon", "tag_handle" };

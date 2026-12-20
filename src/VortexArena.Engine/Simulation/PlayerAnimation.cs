@@ -1,0 +1,209 @@
+using VortexArena.Common.Framework;
+using VortexArena.Common.Gameplay;
+using VortexArena.Formats.Iqm;
+using VortexArena.Formats.Sidecars;
+using A = VortexArena.Common.Gameplay.AnimDecide.AnimUpperAction;
+using L = VortexArena.Engine.Simulation.LocomotionBlend.DirLocomotion;
+
+namespace VortexArena.Engine.Simulation;
+
+/// <summary>Per-model clip resolution and playback, following animdecide_setframes in common/animdecide.qc.</summary>
+public sealed class PlayerAnimation
+{
+    private readonly FrameGroup[] _legClips = new FrameGroup[(int)L.DuckJump + 1];
+    private readonly FrameGroup[] _actionClips = new FrameGroup[(int)A.Die2 + 1];
+    private readonly bool _splitBody;
+    private L _lastLoco = (L)(-1);
+    private float _legsTime;
+
+    private Track _lower, _upper;
+
+    // CSQCModel_InterpolateAnimation_2To4_Do keeps the previous clip running during
+    // a transition. Each track needs two samples per clip for sub-frame interpolation.
+    private struct Track
+    {
+        private FrameGroup _current, _previous;
+        private float _time, _previousTime;
+
+        public SkeletonAnim Sample(FrameGroup clip, float time, float dt, float blendTime)
+        {
+            if (clip != _current || time < _time)
+            {
+                _previous = _current;
+                _previousTime = _time;
+                _current = clip;
+            }
+            _time = time;
+            var (a, b, t) = LocomotionBlend.SampleClip(clip, time);
+            if (_previous.FrameCount == 0 || time >= blendTime)
+            {
+                _previous = default;
+                return new SkeletonAnim(a, b, lerp: t);
+            }
+            _previousTime += dt;
+            var (c, d, u) = LocomotionBlend.SampleClip(_previous, _previousTime);
+            float f = time / blendTime;
+            return new SkeletonAnim(a, b, c, d, t * f, (1f - u) * (1f - f), u * (1f - f));
+        }
+    }
+
+    public (SkeletonAnim Lower, SkeletonAnim Upper) Pose(Entity e, bool dead, bool frozen,
+        float dt, float serverNow, float blendTime = 0.05f)
+    {
+        bool clone = !dead && e.ClassName == PlayerBody.ClassName;
+        L loco = dead ? L.Dead : frozen ? L.Idle
+            : clone ? (L)System.Math.Clamp((int)e.Frame, (int)L.Idle, (int)L.DuckJump)
+            : LocomotionBlend.SelectLegsDirectional(e.Velocity, e.Angles, e.OnGround, e.IsDucked, false);
+        // Changing crouch in midair changes the clip but does not restart the jump.
+        bool sameJump = (loco is L.Jump or L.DuckJump) && (_lastLoco is L.Jump or L.DuckJump);
+        _legsTime = clone || frozen || (loco != _lastLoco && !sameJump) ? 0f : _legsTime + dt;
+        if (clone || frozen || (_lastLoco == L.Dead && !dead))
+            blendTime = 0f; // no blending a dead pose into a new life
+        _lastLoco = loco;
+
+        (SkeletonAnim, SkeletonAnim) Whole(FrameGroup clip, float time)
+            => (_lower.Sample(clip, time, dt, blendTime), _upper.Sample(clip, time, dt, blendTime));
+
+        A action = (A)e.UpperAction;
+        float phase = clone ? e.AnimActionTime : serverNow - e.AnimActionTime;
+        if (dead)
+        {
+            // Death is one full-body state. Missing action data (e.g. a local demo) uses the local clock.
+            bool timed = (action is A.Die1 or A.Die2) && float.IsFinite(phase);
+            FrameGroup death = _actionClips[(int)(action == A.Die2 ? A.Die2 : A.Die1)] with { Loop = false };
+            return Whole(death, timed ? MathF.Max(0f, phase) : _legsTime);
+        }
+
+        FrameGroup legs = _legClips[(int)loco];
+        if (loco is L.Jump or L.DuckJump)
+            legs = legs with { Loop = false };
+
+        // animdecide_setframes propagates the active half to an idle half. Only split
+        // when both are active (e.g. firing while running or crouching).
+        if (!frozen && action is >= A.Draw and <= A.Taunt && phase >= 0f)
+        {
+            FrameGroup upper = _actionClips[(int)action];
+            if (phase <= upper.FrameCount / upper.Fps)
+            {
+                upper = upper with { Loop = false };
+                if (loco == L.Idle || (!_splitBody && loco < L.DuckIdle))
+                    return Whole(upper, phase);
+                if (_splitBody)
+                    return (_lower.Sample(legs, _legsTime, dt, blendTime), _upper.Sample(upper, phase, dt, blendTime));
+            }
+        }
+        return Whole(legs, _legsTime);
+    }
+
+    // The Base animdecide FIXED-INDEX player animation registry (common/animdecide.qh REGISTER_ANIMATION
+    // order). Xonotic player IQMs define their clips via NAMELESS `.framegroups` lines; the DP engine
+    // auto-names those `groupified_<i>_anim` and Base's framenames tables match exactly those — i.e. the
+    // slot INDEX is the contract, not a name. (playtest #32: every port clip used to fall back to
+    // groups[0] = DIE1 because the name match found nothing on unnamed groups — remote players "played
+    // no animation / held the wrong pose" while locomotion selection itself was correct.)
+    private enum Slot
+    {
+        Die1 = 0, Die2 = 1, Draw = 2, Duck = 3, DuckWalk = 4, DuckJump = 5, DuckIdle = 6, Idle = 7,
+        Jump = 8, Pain1 = 9, Pain2 = 10, Shoot = 11, Taunt = 12, Run = 13, RunBackwards = 14,
+        StrafeLeft = 15, StrafeRight = 16, Dead1 = 17, Dead2 = 18, ForwardRight = 19, ForwardLeft = 20,
+        BackRight = 21, BackLeft = 22, Melee = 23, DuckWalkBackwards = 24, DuckWalkStrafeLeft = 25,
+        DuckWalkStrafeRight = 26, DuckWalkForwardRight = 27, DuckWalkForwardLeft = 28,
+        DuckWalkBackRight = 29, DuckWalkBackLeft = 30,
+    }
+
+    public PlayerAnimation(IqmData iqm, IReadOnlyList<FrameGroup>? groups, bool splitBody)
+    {
+        _splitBody = splitBody;
+        if (groups is not { Count: > 0 } && iqm.Anims.Length > 0)
+            groups = Array.ConvertAll(iqm.Anims, a => new FrameGroup(a.FirstFrame, a.FrameCount,
+                a.FrameRate > 0f ? a.FrameRate : 20f, a.Loop, a.Name));
+        int total = System.Math.Max(1, iqm.Frames.Length);
+        var whole = new FrameGroup(0, total, 20f, true);
+
+        // A model with NAMED groups (IQM internal anims / community models) resolves by keyword like before;
+        // an unnamed `.framegroups` set (every stock Xonotic player model) resolves by the Base slot index.
+        bool named = false;
+        if (groups is not null)
+            foreach (FrameGroup g in groups)
+                if (!string.IsNullOrEmpty(g.Name)) { named = true; break; }
+
+        FrameGroup PickByName(string[] keys)
+        {
+            if (groups is not null)
+            {
+                // Prefer exact names, then partial matches in fallback order (run must not pick runbackwards).
+                foreach (string k in keys)
+                    foreach (FrameGroup g in groups)
+                        if (string.Equals(g.Name, k, StringComparison.OrdinalIgnoreCase))
+                            return g;
+                foreach (string k in keys)
+                    foreach (FrameGroup g in groups)
+                        if (!string.IsNullOrEmpty(g.Name) && g.Name.Contains(k, StringComparison.OrdinalIgnoreCase))
+                            return g;
+            }
+            // fall back to the first framegroup, else the whole range.
+            return groups is { Count: > 0 } ? groups[0] : whole;
+        }
+
+        // Base animfixfps(primary, fallback): a model missing the primary slot uses the fallback slot
+        // (animdecide.qc:68-96 — forwardright→straferight, melee→shoot, duckwalk-dirs→duckwalk, …).
+        FrameGroup BySlot(Slot idx, Slot fb)
+        {
+            if (groups is not null)
+            {
+                if ((int)idx < groups.Count) return groups[(int)idx];
+                if (fb != idx && (int)fb < groups.Count) return groups[(int)fb];
+            }
+            return groups is { Count: > 0 } ? groups[0] : whole;
+        }
+
+        // One resolver for both worlds: keyword on named sets, Base slot index on unnamed .framegroups sets.
+        FrameGroup Pick(Slot idx, Slot fb, params string[] keys)
+            => named ? PickByName(keys) : BySlot(idx, fb);
+
+        // The faithful animdecide locomotion set. Fallbacks mirror animdecide_load_if_needed (animdecide.qc:68-96):
+        // the diagonal/back clips fall back to their straight strafe; the duckwalk directional set falls back to
+        // plain duckwalk; idle/duckidle/jump/duckjump have their own clips. Named sets keep the keyword chains;
+        // unnamed .framegroups sets take the Base slot index (see the Slot enum note).
+        FrameGroup idle = Pick(Slot.Idle, Slot.Idle, "idle", "stand");
+        FrameGroup run = Pick(Slot.Run, Slot.Run, "run", "forward", "walk");
+        FrameGroup runback = Pick(Slot.RunBackwards, Slot.Run, "runbackwards", "run");
+        FrameGroup strafeL = Pick(Slot.StrafeLeft, Slot.Run, "strafeleft", "run");
+        FrameGroup strafeR = Pick(Slot.StrafeRight, Slot.Run, "straferight", "run");
+        FrameGroup duckidle = Pick(Slot.DuckIdle, Slot.Idle, "duckidle", "duck", "crouch");
+        FrameGroup duckwalk = Pick(Slot.DuckWalk, Slot.Run, "duckwalk", "duck", "crouch");
+
+        _legClips[(int)L.Idle] = idle;
+        _legClips[(int)L.Run] = run;
+        _legClips[(int)L.RunBackwards] = runback;
+        _legClips[(int)L.StrafeLeft] = strafeL;
+        _legClips[(int)L.StrafeRight] = strafeR;
+        _legClips[(int)L.ForwardLeft] = Pick(Slot.ForwardLeft, Slot.StrafeLeft, "forwardleft", "strafeleft", "run");
+        _legClips[(int)L.ForwardRight] = Pick(Slot.ForwardRight, Slot.StrafeRight, "forwardright", "straferight", "run");
+        _legClips[(int)L.BackLeft] = Pick(Slot.BackLeft, Slot.StrafeLeft, "backleft", "strafeleft", "run");
+        _legClips[(int)L.BackRight] = Pick(Slot.BackRight, Slot.StrafeRight, "backright", "straferight", "run");
+        _legClips[(int)L.Jump] = Pick(Slot.Jump, Slot.Jump, "jump");
+        _legClips[(int)L.DuckIdle] = duckidle;
+        _legClips[(int)L.DuckWalk] = duckwalk;
+        _legClips[(int)L.DuckWalkBackwards] = Pick(Slot.DuckWalkBackwards, Slot.DuckWalk, "duckwalkbackwards", "duckwalk", "duck");
+        _legClips[(int)L.DuckWalkStrafeLeft] = Pick(Slot.DuckWalkStrafeLeft, Slot.DuckWalk, "duckwalkstrafeleft", "duckwalk", "duck");
+        _legClips[(int)L.DuckWalkStrafeRight] = Pick(Slot.DuckWalkStrafeRight, Slot.DuckWalk, "duckwalkstraferight", "duckwalk", "duck");
+        _legClips[(int)L.DuckWalkForwardLeft] = Pick(Slot.DuckWalkForwardLeft, Slot.DuckWalk, "duckwalkforwardleft", "duckwalk", "duck");
+        _legClips[(int)L.DuckWalkForwardRight] = Pick(Slot.DuckWalkForwardRight, Slot.DuckWalk, "duckwalkforwardright", "duckwalk", "duck");
+        _legClips[(int)L.DuckWalkBackLeft] = Pick(Slot.DuckWalkBackLeft, Slot.DuckWalk, "duckwalkbackleft", "duckwalk", "duck");
+        _legClips[(int)L.DuckWalkBackRight] = Pick(Slot.DuckWalkBackRight, Slot.DuckWalk, "duckwalkbackright", "duckwalk", "duck");
+        _legClips[(int)L.DuckJump] = Pick(Slot.DuckJump, Slot.Jump, "duckjump", "jump");
+
+        // animfixfps uses the model's actual duration. The ANIM_VEC rates are only defaults.
+        _actionClips[(int)A.Draw] = Pick(Slot.Draw, Slot.Draw, "draw", "raise");
+        _actionClips[(int)A.Pain1] = Pick(Slot.Pain1, Slot.Pain1, "painone", "pain1", "pain");
+        _actionClips[(int)A.Pain2] = Pick(Slot.Pain2, Slot.Pain1, "paintwo", "pain2", "pain");
+        _actionClips[(int)A.Shoot] = Pick(Slot.Shoot, Slot.Shoot, "shoot", "attack", "fire");
+        // Base animdecide.qc:88 melee falls back to shoot — the keyword chain ends with the shoot keys so a model
+        // lacking a "melee" framegroup reuses the SHOOT clip (subsumes the fallbackframe melee→shoot remap).
+        _actionClips[(int)A.Melee] = Pick(Slot.Melee, Slot.Shoot, "melee", "shoot", "attack", "fire");
+        _actionClips[(int)A.Taunt] = Pick(Slot.Taunt, Slot.Taunt, "taunt");
+        _actionClips[(int)A.Die1] = Pick(Slot.Die1, Slot.Die1, "dieone", "die1", "death1", "death", "dead", "die");
+        _actionClips[(int)A.Die2] = Pick(Slot.Die2, Slot.Die1, "dietwo", "die2", "death2", "death", "dead", "die");
+    }
+}

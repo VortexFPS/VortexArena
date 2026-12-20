@@ -106,7 +106,8 @@ public class WarpzonePortalTests
         Assert.Contains("DpWaterModel.SafeDistortion", src);
         Assert.Contains("0.5 / size_px", DpWaterModel.SafeDistortion);
         Assert.Contains("clamp(base + shift", DpWaterModel.SafeDistortion);
-        Assert.Contains("texture(wz_normal_map, UV + wz_scroll * TIME)", src);
+        Assert.Contains("global uniform float dp_time;", src);
+        Assert.Contains("texture(wz_normal_map, UV + wz_scroll * dp_time)", src);
         Assert.Contains("smoothstep(0.0, 6.0, min(edge.x, edge.y))", src);
         Assert.Contains("if (wz_match_view) { uv = SCREEN_UV; }", src);
         Assert.Contains("ALBEDO = dp_fb(texture(portal_tex, UV).rgb);", src);

@@ -327,7 +327,7 @@ public partial class EffectSystem : Node3D
 
     /// <summary>Off-thread safe: pre-compile shared static shaders, particle process material shaders, and
     /// warmup color ramps so <see cref="BuildWarmupInstances"/> never stalls compiling them on main.</summary>
-    internal static void PrimeSharedShaders(Texture2D? whiteTex = null)
+    internal static void PrimeSharedShaders()
     {
         Shader fireball = _fireballShader ??= new Shader
         {
@@ -345,7 +345,7 @@ public partial class EffectSystem : Node3D
             _primedMaterials.Add(primeFb);
 
             // Pre-warm Godot's built-in ParticleProcessMaterial shaders (Sphere + Point) + warmup color ramps
-            // + Mix/Add textured/untextured billboard StandardMaterial3D shader permutations off-thread and pin
+            // + Mix/Add particle sprite shaders off-thread and pin
             // them so warm.fx.bursts and warm.projectiles hit Godot's shader_map directly.
             foreach (EffectClass kind in new[] { EffectClass.Smoke, EffectClass.Explosion })
             {
@@ -360,24 +360,10 @@ public partial class EffectSystem : Node3D
                 _primedMaterials.Add(pm);
 
                 bool additive = kind == EffectClass.Explosion;
-                var std = new StandardMaterial3D
-                {
-                    ShadingMode = BaseMaterial3D.ShadingModeEnum.Unshaded,
-                    Transparency = BaseMaterial3D.TransparencyEnum.Alpha,
-                    BlendMode = additive ? BaseMaterial3D.BlendModeEnum.Add : BaseMaterial3D.BlendModeEnum.Mix,
-                    BillboardMode = BaseMaterial3D.BillboardModeEnum.Particles,
-                    BillboardKeepScale = true,
-                    VertexColorUseAsAlbedo = true,
-                    AlbedoColor = Colors.White,
-                    DisableReceiveShadows = true,
-                };
-                if (whiteTex is not null)
-                {
-                    std.AlbedoTexture = whiteTex;
-                    std.TextureFilter = BaseMaterial3D.TextureFilterEnum.Linear;
-                }
-                _ = std.GetRid();
-                _primedMaterials.Add(std);
+                var draw = ParticleSprite.Create(
+                    additive ? BaseMaterial3D.BlendModeEnum.Add : BaseMaterial3D.BlendModeEnum.Mix);
+                _ = draw.GetRid();
+                _primedMaterials.Add(draw);
             }
         }
     }
@@ -566,7 +552,7 @@ public partial class EffectSystem : Node3D
         // One heuristic burst per distinct blend pipeline (or every class when legacy mode is active).
         // When Router + FaithfulParticles are active, every effectinfo effect routes through the persistent
         // MultiMesh backends below; all 12 heuristic fallback classes share only two GPU pipelines
-        // (StandardMaterial3D Mix vs Add), so warming one Mix (Smoke) and one Add (Explosion) covers 100%
+        // (Mix vs Add), so warming one Mix (Smoke) and one Add (Explosion) covers 100%
         // of fallback shader pipelines without 10 redundant cell-crop / GradientTexture1D GPU uploads.
         if (Router is not null && FaithfulParticles is not null)
         {
@@ -1447,7 +1433,7 @@ public partial class EffectSystem : Node3D
     // (kind, sprite) — the albedo is always White (T2: the tint rides the per-particle vertex color, so the
     // `color` arg never reaches the material) — so it's shareable across emitters exactly like _trailResCache.
     // CellInRange still randomises the sprite cell per spawn, so keying by the RESOLVED sprite instance keeps
-    // the per-burst wisp/blob variety while sharing the QuadMesh + StandardMaterial3D (and its first-use
+    // the per-burst wisp/blob variety while sharing the QuadMesh + ShaderMaterial (and its first-use
     // pipeline compile). Removes 2 Godot Resource allocations per heuristic-burst spawn.
     private readonly Dictionary<(EffectClass, ulong), Mesh> _heurMeshCache = new();
 
@@ -1465,23 +1451,8 @@ public partial class EffectSystem : Node3D
         bool additive = kind is EffectClass.Explosion or EffectClass.MuzzleFlash or EffectClass.Spark
             or EffectClass.Electro or EffectClass.Fire or EffectClass.Beam or EffectClass.Teleport
             or EffectClass.Pickup;
-        var mat = new StandardMaterial3D
-        {
-            ShadingMode = BaseMaterial3D.ShadingModeEnum.Unshaded,
-            Transparency = BaseMaterial3D.TransparencyEnum.Alpha,
-            BlendMode = additive ? BaseMaterial3D.BlendModeEnum.Add : BaseMaterial3D.BlendModeEnum.Mix,
-            BillboardMode = BaseMaterial3D.BillboardModeEnum.Particles,
-            // Keep the per-particle scale through billboarding (godot#74897); without it large puffs collapse
-            // to the 1×1 base quad and vanish.
-            BillboardKeepScale = true,
-            VertexColorUseAsAlbedo = true,
-            // T2: White albedo — the tint is carried by the per-particle vertex COLOR (process material ramp).
-            AlbedoColor = Colors.White,
-            // Use the particle billboard path; let the shader read per-particle color from the process mat.
-            DisableReceiveShadows = true,
-        };
-        ApplySprite(mat, sprite);
-        quad.Material = mat;
+        quad.Material = ParticleSprite.Create(
+            additive ? BaseMaterial3D.BlendModeEnum.Add : BaseMaterial3D.BlendModeEnum.Mix, sprite);
         _heurMeshCache[key] = quad;
         return quad;
     }
@@ -2179,55 +2150,6 @@ public partial class EffectSystem : Node3D
         mat.AnimOffsetMax = 0f;
     }
 
-    // One compiled growth shader per blend mode (the render_mode is baked into the source), shared across
-    // every growing emitter; only the lightweight ShaderMaterial (grow + sprite uniforms) is per-emitter.
-    private static readonly Dictionary<BaseMaterial3D.BlendModeEnum, Shader> _growthShaders = new();
-
-    /// <summary>The cached growth shader for a blend mode: a camera-facing billboard (keeping per-particle scale
-    /// and rotation) that scales the quad by <c>mix(1, grow, lifetimePhase)</c>, reproducing DP's per-particle
-    /// sizeincrease. Built once per blend; the same Godot billboard-particle vertex math the StandardMaterial3D
-    /// path uses, plus the growth term — so it renders identically except for the temporal size.</summary>
-    private static Shader GrowthShader(BaseMaterial3D.BlendModeEnum blend)
-    {
-        if (_growthShaders.TryGetValue(blend, out Shader? cached))
-            return cached;
-        string blendMode = blend switch
-        {
-            BaseMaterial3D.BlendModeEnum.Add => "blend_add",
-            BaseMaterial3D.BlendModeEnum.Sub => "blend_sub",
-            _ => "blend_mix",
-        };
-        var shader = new Shader
-        {
-            Code =
-                "shader_type spatial;\n" +
-                // Keep depth TESTING on (walls occlude the particle) but depth WRITE off for transparency
-                // (depth_draw_opaque = transparent frags don't write depth). depth_test_disabled was the bug
-                // that let the rocket explosion / smoke draw THROUGH walls.
-                "render_mode " + blendMode + ", unshaded, cull_disabled, shadows_disabled, depth_draw_opaque;\n" +
-                "uniform sampler2D albedo_tex : source_color, filter_linear;\n" +
-                "uniform float grow = 1.0;\n" +
-                "void vertex() {\n" +
-                "    float angle = INSTANCE_CUSTOM.x;\n" +
-                "    float phase = clamp(INSTANCE_CUSTOM.z, 0.0, 1.0);\n" +
-                "    float gs = mix(1.0, grow, phase);\n" +
-                "    vec3 r = normalize(INV_VIEW_MATRIX[0].xyz) * (length(MODEL_MATRIX[0].xyz) * gs);\n" +
-                "    vec3 u = normalize(INV_VIEW_MATRIX[1].xyz) * (length(MODEL_MATRIX[1].xyz) * gs);\n" +
-                "    vec3 f = normalize(INV_VIEW_MATRIX[2].xyz);\n" +
-                "    mat4 bb = mat4(vec4(r, 0.0), vec4(u, 0.0), vec4(f, 0.0), MODEL_MATRIX[3]);\n" +
-                "    mat4 rot = mat4(vec4(cos(angle), -sin(angle), 0.0, 0.0), vec4(sin(angle), cos(angle), 0.0, 0.0), vec4(0.0, 0.0, 1.0, 0.0), vec4(0.0, 0.0, 0.0, 1.0));\n" +
-                "    MODELVIEW_MATRIX = VIEW_MATRIX * (bb * rot);\n" +
-                "}\n" +
-                "void fragment() {\n" +
-                "    vec4 t = texture(albedo_tex, UV);\n" +
-                "    ALBEDO = t.rgb * COLOR.rgb;\n" +
-                "    ALPHA = t.a * COLOR.a;\n" +
-                "}\n",
-        };
-        _growthShaders[blend] = shader;
-        return shader;
-    }
-
     /// <summary>
     /// The length:width aspect ratio for a velocity-stretched spark quad (T3). DP stretches a spark to
     /// <c>len = max(stretch*0.04*speed, size*0.5)</c> along velocity with cross-width <c>size</c>
@@ -2311,7 +2233,7 @@ public partial class EffectSystem : Node3D
     // Per-determinant cache of the effectinfo draw mesh+material (the PRIMARY effect path: every burst block and
     // every projectile-trail emitter draws through here). The mesh+material is a pure function of the key below;
     // CellInRange randomises the sprite cell per spawn, so keying by the resolved sprite instance KEEPS the
-    // per-emitter sprite variety while sharing the QuadMesh + (StandardMaterial3D | growth ShaderMaterial) and
+    // per-emitter sprite variety while sharing the QuadMesh + ShaderMaterial and
     // its first-use pipeline compile across emitters. Removes 2–3 Godot Resource allocations per emitter spawn.
     private readonly Dictionary<InfoMeshKey, Mesh> _infoMeshCache = new();
 
@@ -2348,64 +2270,11 @@ public partial class EffectSystem : Node3D
             Size = isSpark ? new Vector2(0.5f, MathF.Max(1f, sparkAspect)) : new Vector2(1f, 1f),
         };
 
-        // T6: a growing billboard particle (sizeincrease != 0, not a spark) uses the custom growth shader so it
-        // expands/shrinks over its life. Only when an atlas sprite is present (the real game) — the no-atlas
-        // fallback keeps the flat StandardMaterial3D quad. Everything else uses the proven StandardMaterial3D.
-        if (growRatio is { } gr && !isSpark && sprite is not null)
-        {
-            var grow = new ShaderMaterial { Shader = GrowthShader(blend) };
-            grow.SetShaderParameter("grow", gr);
-            grow.SetShaderParameter("albedo_tex", sprite);
-            quad.Material = grow;
-        }
-        else
-        {
-            var mat = new StandardMaterial3D
-            {
-                ShadingMode = BaseMaterial3D.ShadingModeEnum.Unshaded,
-                Transparency = BaseMaterial3D.TransparencyEnum.Alpha,
-                BlendMode = blend,
-                // Sparks are oriented by the node's TransformAlign (Y→velocity); leave billboarding OFF so the mesh
-                // uses that velocity-aligned transform (which carries the per-particle scale). Everything else uses
-                // particle billboarding.
-                BillboardMode = isSpark ? BaseMaterial3D.BillboardModeEnum.Disabled : BaseMaterial3D.BillboardModeEnum.Particles,
-                // CRITICAL: particle billboarding DISCARDS the per-particle scale (scale_min/max from the process
-                // material) unless keep-scale is on (godotengine/godot#74897). Without this the big fire/smoke
-                // puffs (scale 66-128) collapsed to their 1×1 base quad — a near-invisible dot — which is why only
-                // the sparks (a 0.15×2 base quad that reads even at scale 1) showed. Keep the scale so they render.
-                BillboardKeepScale = true,
-                VertexColorUseAsAlbedo = true,
-                AlbedoColor = DisplayFramebuffer.ForEngine(color),   // stored values on a display-value buffer
-                DisableReceiveShadows = true,
-            };
-            // Sprite-sheet particle animation: each particle starts on a random frame (AnimOffset) so the burst
-            // shows a mix of smoke wisps / fire blobs / spark dots rather than identical copies.
-            if (cellCount > 1)
-            {
-                mat.ParticlesAnimHFrames = cellCount;
-                mat.ParticlesAnimVFrames = 1;
-                mat.ParticlesAnimLoop = false;
-            }
-            ApplySprite(mat, sprite);
-            quad.Material = mat;
-        }
+        quad.Material = ParticleSprite.Create(blend, sprite, color,
+            isSpark ? BaseMaterial3D.BillboardModeEnum.Disabled : BaseMaterial3D.BillboardModeEnum.Particles,
+            cellCount, isSpark || sprite is null ? null : growRatio);
         _infoMeshCache[key] = quad;
         return quad;
-    }
-
-    /// <summary>
-    /// Texture a particle billboard with an atlas sprite. The sprite is the alpha SHAPE (smoke wisp, fire
-    /// blob, spark dot, blood drop); the per-particle vertex color (from the process material's color ramp)
-    /// tints it (StandardMaterial3D multiplies albedo_texture * albedo_color * vertex_color). The sprite's own
-    /// alpha channel hides the transparent atlas margins, so no scissor is needed (and for additive blends the
-    /// near-black borders add nothing anyway).
-    /// </summary>
-    private static void ApplySprite(StandardMaterial3D mat, Texture2D? sprite)
-    {
-        if (sprite is null)
-            return;
-        mat.AlbedoTexture = DisplayFramebuffer.ForEngine(sprite);
-        mat.TextureFilter = BaseMaterial3D.TextureFilterEnum.Linear;
     }
 
     /// <summary>
@@ -2554,6 +2423,19 @@ public partial class EffectSystem : Node3D
     private readonly List<ScheduledFreeEntry> _scheduledFrees = new(32);
     private readonly List<ScheduledReleaseEntry> _scheduledReleases = new(32);
     private float _effectClock;
+    private float _burstScale = 1f;
+
+    // A burst is either one emitter or a parent with one emitter per effectinfo layer.
+    private static void SetBurstSpeed(Node node, float scale)
+    {
+        if (!GodotObject.IsInstanceValid(node)) return;
+        if (node is GpuParticles3D single)
+            single.SpeedScale = scale;
+        else
+            for (int i = node.GetChildCount() - 1; i >= 0; i--)
+                if (node.GetChild(i) is GpuParticles3D layer)
+                    layer.SpeedScale = scale;
+    }
 
     /// <summary>Advance transient model effects and release expired lights/nodes to their pool.</summary>
     public override void _Process(double delta) => TickFrame(delta);
@@ -2561,7 +2443,14 @@ public partial class EffectSystem : Node3D
     /// <summary>Central-pump entry point for transient effects, lights, and scheduled lifetimes.</summary>
     public void TickFrame(double delta)
     {
-        _effectClock += (float)delta;
+        float dt = ClientRenderTime.ScaleDelta((float)delta);
+        _effectClock += dt;
+        if (_burstScale != ClientRenderTime.Scale)
+        {
+            _burstScale = ClientRenderTime.Scale;
+            foreach (var entry in _scheduledFrees) SetBurstSpeed(entry.Node, _burstScale);
+            foreach (var entry in _scheduledReleases) SetBurstSpeed(entry.Node, _burstScale);
+        }
         if (_scheduledFrees.Count > 0)
         {
             for (int i = _scheduledFrees.Count - 1; i >= 0; i--)
@@ -2586,8 +2475,6 @@ public partial class EffectSystem : Node3D
         if (_fireballBlasts.Count == 0 && _liveFxLights.Count == 0)
             return;
 
-        // The CSQC effect clock follows game time, including slow motion and pause.
-        float dt = ClientRenderTime.ScaleDelta((float)delta);
         for (int i = _fireballBlasts.Count - 1; i >= 0; i--)
         {
             var blast = _fireballBlasts[i];
@@ -2671,6 +2558,7 @@ public partial class EffectSystem : Node3D
             node.QueueFree();
             return;
         }
+        if (_burstScale != 1f) SetBurstSpeed(node, _burstScale);
         _scheduledFrees.Add(new ScheduledFreeEntry(node, _effectClock + MathF.Max(0f, seconds)));
     }
 
@@ -2683,6 +2571,7 @@ public partial class EffectSystem : Node3D
             ReleaseBurst(node);
             return;
         }
+        node.SpeedScale = _burstScale; // pooled nodes can retain a previous speed
         _scheduledReleases.Add(new ScheduledReleaseEntry(node, _effectClock + MathF.Max(0f, seconds)));
     }
 

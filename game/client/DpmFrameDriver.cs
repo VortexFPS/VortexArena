@@ -56,6 +56,8 @@ public partial class DpmFrameDriver : Node3D
         if (names.Length == 0)
             return null;
 
+        // A clip must follow game time even while its networked group stays unchanged.
+        player.CallbackModeProcess = AnimationMixer.AnimationCallbackModeProcess.Manual;
         var driver = new DpmFrameDriver
         {
             Name = "DpmFrameDriver",
@@ -72,16 +74,19 @@ public partial class DpmFrameDriver : Node3D
         if (_player is null || Entity is null || Entity.IsFreed || _clipsByGroup.Length == 0)
             return;
 
+        float dt = ClientRenderTime.ScaleDelta((float)delta);
+        if (dt <= 0f) return;
+
         // Entity.Frame is the frame-GROUP ordinal (Mod_FrameGroupify). Clamp into range; a server that networks
         // an out-of-table frame just holds the nearest valid group rather than throwing.
         int group = Math.Clamp((int)MathF.Floor(Entity.Frame), 0, _clipsByGroup.Length - 1);
-        if (group == _lastGroup)
-            return; // same group → let the clip keep playing (PlayIfChanged semantics; no restart per frame)
-        _lastGroup = group;
-
-        StringName clip = _clipsByGroup[group];
-        // Clips live in the default ('') library, so the play name is just the clip name (no "lib/" prefix).
-        if (!clip.IsEmpty && _player.HasAnimation(clip))
-            _player.Play(clip);
+        if (group != _lastGroup)
+        {
+            _lastGroup = group;
+            StringName clip = _clipsByGroup[group];
+            if (!clip.IsEmpty && _player.HasAnimation(clip))
+                _player.Play(clip);
+        }
+        _player.Advance(dt);
     }
 }

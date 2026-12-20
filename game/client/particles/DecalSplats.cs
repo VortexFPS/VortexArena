@@ -829,7 +829,7 @@ public sealed partial class DecalSplats : Node3D
 
     public void TickFrame(double delta)
     {
-        _now += (float)delta;
+        _now += ClientRenderTime.ScaleDelta((float)delta);
         if (_visibleTris == 0)
             return;
         if (_now > _maxLiveUntil)
@@ -896,7 +896,8 @@ public sealed partial class DecalSplats : Node3D
     {
         Code =
             "shader_type spatial;\n" +
-            "render_mode blend_mul, unshaded, cull_disabled, shadows_disabled, depth_draw_opaque;\n" +
+            "render_mode blend_mul, unshaded, cull_disabled, shadows_disabled, fog_disabled, depth_draw_opaque;\n" +
+            ParticleFog.Shader +
             (DisplayFramebuffer.Active
                 ? "uniform sampler2D atlas_tex : filter_linear;\n"
                 : "uniform sampler2D atlas_tex : source_color, filter_linear;\n") +
@@ -927,6 +928,7 @@ public sealed partial class DecalSplats : Node3D
             "        float rem = packed - r * 65536.0;\n" +
             "        float g = floor(rem / 256.0);\n" +
             "        float b = rem - g * 256.0;\n" +
+            "        f *= 1.0 - particle_fog(length((MODELVIEW_MATRIX * vec4(VERTEX, 1.0)).xyz));\n" +
             "        v_col = (vec3(r, g, b) / 255.0) * f;\n" +
             "        v_uv2 = vec2(spawn, has_tex);\n" +
             "    }\n" +

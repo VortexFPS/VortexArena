@@ -202,6 +202,7 @@ public partial class PortalRenderer : Node3D
         "uniform sampler2D portal_tex : filter_linear, repeat_disable;\n" +
         "uniform bool wz_match_view = false;\n" +
         "uniform sampler2D wz_normal_map : hint_normal, filter_linear_mipmap, repeat_enable;\n" +
+        "global uniform float dp_time;\n" +
         "uniform vec2 wz_scroll;\n" +
         "uniform float wz_ripple = 0.0;\n" +
         "uniform vec2 wz_half_size;\n" +
@@ -238,13 +239,13 @@ public partial class PortalRenderer : Node3D
         // through the eye crossing, so the silhouette and aim stay continuous.
         "    vec2 shift = vec2(0.0);\n" +
         "    if (wz_ripple != 0.0) {\n" +
-        "        vec2 wave = texture(wz_normal_map, UV + wz_scroll * TIME).rg * 2.0 - 1.0;\n" +
+        "        vec2 wave = texture(wz_normal_map, UV + wz_scroll * dp_time).rg * 2.0 - 1.0;\n" +
         "        vec2 edge = wz_half_size - abs(vec2(a, b));\n" +
         "        wave *= vec2(1.0, -1.0) * wz_ripple * smoothstep(0.0, 6.0, min(edge.x, edge.y)) * smoothstep(0.0, 24.0, wz_dist);\n" +
         "        shift = dFdx(uv) * wave.x * VIEWPORT_SIZE.x + dFdy(uv) * wave.y * VIEWPORT_SIZE.y;\n" +
         "    }\n" +
-        "    vec3 portal_rgb = texture(portal_tex, dp_distort(uv, shift, vec2(textureSize(portal_tex, 0)))).rgb;\n" +
-        "    ALBEDO = dp_fb(mix(vec3(0.015, 0.02, 0.03), portal_rgb, wz_fade)); }\n" +
+        "    ALBEDO = dp_fb(texture(portal_tex, dp_distort(uv, shift, vec2(textureSize(portal_tex, 0)))).rgb);\n" +
+        "    if (wz_fade < 0.999) { ALBEDO = mix(dp_fb(vec3(0.015, 0.02, 0.03)), ALBEDO, wz_fade); } }\n" +
         "}\n";
 
     /// <summary>

@@ -411,7 +411,7 @@ internal sealed class LoadPrewarmer : IDisposable
             if (DisplayFramebuffer.Active)
                 _ = DisplayFramebuffer.InverseOutputTable();
             ShellCasings.PrimeFadeShader(PlayerSkinShader.Shader, PlayerSkinShader.ActiveCode);
-            EffectSystem.PrimeSharedShaders(_assets.WhiteTexture());
+            EffectSystem.PrimeSharedShaders();
             ProjectileRenderer.PrimeSharedResources();
             FakeShadowRenderer.PrimeShader();
             VignetteOverlay.PrimeShader();

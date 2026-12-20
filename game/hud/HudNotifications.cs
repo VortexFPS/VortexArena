@@ -16,9 +16,11 @@ namespace VortexArena.Game.Hud;
 /// <list type="bullet">
 ///   <item><b>MSG_CENTER</b> → <see cref="CenterPrintPanel.Push(string,float,string,int)"/> (centerprint,
 ///         with the QC <c>cpid</c> replace/kill id and the live <c>^COUNT</c> countdown token).</item>
-///   <item><b>MSG_INFO</b> → <see cref="NotifyPanel"/>: a kill-feed obituary when the notification carries a
-///         kill-notify <see cref="Notification.Icon"/> (attacker = s2, victim = s1, like QC), or a plain
-///         info line otherwise (connects/scores/item lines).</item>
+///   <item><b>MSG_INFO</b> → console print (with CCR colors expanded), <see cref="ChatPanel"/> when
+///         <see cref="Notification.InfoDefault"/> is <see cref="InfoNotifDefault.ChatConsole"/> (subject to
+///         <c>notification_allow_chatboxprint</c> and per-notification <c>notification_INFO_*</c> cvars), and
+///         <see cref="NotifyPanel"/> only when both <see cref="Notification.Icon"/> and
+///         <see cref="Notification.HudArgs"/> are non-empty (matching QC <c>Local_Notification_HUD_Notify_Push</c>).</item>
 ///   <item><b>MSG_ANNCE</b> → the announcer voice sample (a non-positional UI sound), resolved by
 ///         <see cref="AnnouncerResolver"/> (host-provided, VFS-backed) or the stock
 ///         <c>res://sound/announcer/default/&lt;snd&gt;.ogg</c> convention.</item>
@@ -33,6 +35,13 @@ namespace VortexArena.Game.Hud;
 public sealed class HudNotifications
 {
     private readonly Hud _hud;
+
+    /// <summary>
+    /// Client console print sink for <see cref="MsgType.Info"/> messages (QC <c>print(Local_Notification_sprintf(...))</c>
+    /// in <c>all.qc:1255</c>). Wired by the host (<c>NetGame.ConsolePrint</c>) so formatted info lines appear in
+    /// the client console with CCR color codes expanded, without double-printing.
+    /// </summary>
+    public Action<string>? ConsolePrint { get; set; }
 
     /// <summary>Resolves an announcer sound name (QC <c>snd</c>, e.g. "headshot") to a Godot <c>res://</c> audio
     /// resource path; host-provided. Used only as the fallback when <see cref="AudioLoader"/> is unset or misses.</summary>
@@ -122,7 +131,7 @@ public sealed class HudNotifications
                 ShowCenter(notif, text, flts);
                 break;
             case MsgType.Info:
-                ShowInfo(notif, text, strs);
+                ShowInfo(notif, text, strs, flts);
                 break;
             case MsgType.Annce:
                 // The announcer "text" is the sound name (the server sent notif.Sound as the text). The
@@ -296,25 +305,28 @@ public sealed class HudNotifications
     //  MSG_INFO  (kill feed + info lines)
     // =====================================================================================
 
-    private void ShowInfo(Notification? notif, string text, string[] strs)
+    private void ShowInfo(Notification? notif, string text, string[] strs, float[] flts)
     {
-        // A kill-notify icon marks an obituary (QC: MSG_INFO entries with an icon go to HUD_Notify with the
-        // weapon/death pic). Murders carry s1=victim, s2=attacker (notifications/all.inc DEATH_MURDER args);
-        // self-deaths carry s1=victim only.
-        string icon = notif?.Icon ?? "";
-        if (!string.IsNullOrEmpty(icon) && strs.Length >= 1)
+        InfoRouteResult route = NotificationRouting.RouteInfo(
+            notif, text, strs, flts,
+            name => VortexArena.Game.Menu.MenuState.Cvars.GetString(name));
+
+        if (route.PrintConsole || route.PrintChat)
         {
-            bool murder = strs.Length >= 2 && !string.IsNullOrEmpty(strs[1]);
-            string victim = strs[0];
-            string? attacker = murder ? strs[1] : null;
-            _hud.Notify.Push(attacker, victim, icon);
-            return;
+            // QC Create_Notification_Entity_InfoCenter applies CCR() before print(); expand ^BG/^K1/^F1.. to
+            // engine ^0..^9 codes so both ConsoleOverlay (Log.ToBBCode) and ChatPanel render true colors.
+            string expanded = HudText.Expand(text);
+            if (route.PrintConsole)
+                ConsolePrint?.Invoke(expanded);
+            if (route.PrintChat)
+                (_hud.Chat ?? _hud.GetPanel<ChatPanel>())?.AddLine(expanded);
         }
 
-        // Non-kill info (connects, scores, item lines): show as a plain right-aligned line (attacker-less),
-        // which NotifyPanel renders as the victim slot alone. Color codes in the text are honored.
-        if (!string.IsNullOrWhiteSpace(text))
-            _hud.Notify.Push(null, text, "");
+        // QC Local_Notification (all.qc:1263-1278) + Local_Notification_HUD_Notify_Push: ONLY notifications
+        // with both an icon and hudargs push to NotifyPanel. Iconless MSG_INFO lines stay in console/chat.
+        if (route.PushHudNotify)
+            _hud.Notify.Push(string.IsNullOrEmpty(route.HudAttacker) ? null : route.HudAttacker,
+                route.HudVictim, route.HudIcon);
     }
 
     // =====================================================================================

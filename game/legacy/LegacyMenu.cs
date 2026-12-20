@@ -136,7 +136,7 @@ public partial class LegacyMenu : Node
     private void Start()
     {
         _vfs = new VirtualFileSystem();
-        if (!System.IO.Directory.Exists(DataDirectory) || !_vfs.MountGameDir(DataDirectory))
+        if (!System.IO.Directory.Exists(DataDirectory) || !_vfs.MountContentRoot(DataDirectory))
         {
             Fail($"Nothing could be mounted from the Xonotic data folder \"{DataDirectory}\". " + LegacyData.SetupHint);
             return;

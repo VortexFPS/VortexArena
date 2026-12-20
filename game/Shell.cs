@@ -272,6 +272,7 @@ public partial class Shell : Node
 
         // --- one-time client bootstrap: mount assets, load the cvar config tree + user prefs, publish Api ---
         MenuState.Boot(DataPath);
+        Game.Legacy.LegacyData.DefaultDataDir = DataPaths.Resolve(DataPath);
         // DS-5: on a server-host boot (--host / --map / --dedicated), exec the operator's server.cfg AFTER the
         // stock tree + config.cfg, and BEFORE the --cvar pins below (so a CLI
         // override is still the last word). Absent by default (the install ships only server.cfg.example), so a
@@ -351,19 +352,19 @@ public partial class Shell : Node
         {
             if (a.Count < 2) _console.Print("usage: legacy_connect <host[:port]>   (join a stock Xonotic server)");
             else ConnectToLegacyServer(a[1]);
-        }, "join a stock Xonotic (DarkPlaces) server in legacy compatibility mode; needs legacy_xonotic_data");
+        }, "join a stock Xonotic (DarkPlaces) server in legacy compatibility mode");
         MenuState.Interp!.RegisterCommand("legacy_menu", a =>
         {
             if (a.Count >= 2 && a[1] == "0") StopLegacyMenu(null);
             else StartLegacyMenu();
-        }, "start Xonotic's own menu program (menu.dat) in place of this menu; \"legacy_menu 0\" returns to it. Needs legacy_xonotic_data");
+        }, "start Xonotic's own menu program (menu.dat) in place of this menu; \"legacy_menu 0\" returns to it. Needs Xonotic's menu.dat (auto-detected or via legacy_xonotic_data)");
         MenuState.Interp!.RegisterCommand("legacy_map", a =>
         {
             if (a.Count < 2 || !VortexArena.Legacy.Local.LegacyLocalCommands.IsMapName(a[1]))
                 _console.Print("usage: legacy_map <map> [gametype] [bots]   (start a local Xonotic game: its own server and client programs)");
             else
                 StartLegacyLocalGame(a[1], a.Count > 2 ? a[2] : null, a.Count > 3 && int.TryParse(a[3], out int bots) ? bots : null);
-        }, "start a local Xonotic game (Xonotic's own server program in this process) on a map; needs legacy_xonotic_data");
+        }, "start a local Xonotic game (Xonotic's own server program in this process) on a map; needs Xonotic's progs.dat (auto-detected or via legacy_xonotic_data)");
 
         var modCanvas = new CanvasLayer { Name = "ModLayer", Layer = 6 };
         AddChild(modCanvas);
@@ -1322,7 +1323,8 @@ public partial class Shell : Node
         string dataDir;
         if (demoFiles is not null)
             dataDir = DataPaths.Resolve(DataPath);
-        else if (!Game.Legacy.LegacyData.TryResolve(MenuState.Cvars, out dataDir, out string problem))
+        else if (!Game.Legacy.LegacyData.TryResolve(MenuState.Cvars, out dataDir, out string problem,
+            requiredFile: local is not null ? "progs.dat" : null))
         {
             HandleLegacyConnectionFailed(null, problem, address);
             return;
@@ -1420,7 +1422,8 @@ public partial class Shell : Node
     {
         if (_legacyMenu is not null)
             return;
-        if (!Game.Legacy.LegacyData.TryResolve(MenuState.Cvars, out string dataDir, out string problem))
+        if (!Game.Legacy.LegacyData.TryResolve(MenuState.Cvars, out string dataDir, out string problem,
+            requiredFile: "menu.dat"))
         {
             Log.Warn($"[Shell] legacy_menu: {problem}");
             _console.Print(problem);

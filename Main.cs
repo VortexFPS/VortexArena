@@ -56,6 +56,12 @@ public partial class Main : Node
         // graph + hitch logging are gated by cl_frameprofiler (debug-default-on). Added early so it spans boot.
         AddChild(new VortexArena.Game.Client.FrameProfiler { Name = "FrameProfiler" });
 
+        // Always-on: when Godot logs its light-culler "prepare_camera" error (a camera frustum it cannot
+        // compute corners for), list every camera on the next frame. Session-wide so native matches, legacy
+        // sessions and the menu are all covered. Nothing renders headless, so it is not added there.
+        if (DisplayServer.GetName() != "headless")
+            AddChild(new VortexArena.Game.Client.LightCullerErrorWatch { Name = "LightCullerErrorWatch" });
+
         // Boot banner through the new facade (a live end-to-end exercise of it): the summary at LOG_INFO
         // (always shown), the per-registry dump at LOG_TRACE — uncluttered at `developer 0`, and visible the
         // moment you `set developer 1`. Run with `developer 2` to also get DEBUG + source locations.

@@ -128,10 +128,13 @@ public partial class FrustumProbe : Node
                 + $"(corner {FrustumCornerCheck.CornerName(corner)}, denom {denom:G4})");
     }
 
-    private static string Describe(Camera3D cam, Godot.Collections.Array<Plane> planes, int corner, float denom, int count)
+    /// <summary>The full report for one camera whose frustum has no <paramref name="corner"/>; also used by
+    /// <see cref="LightCullerErrorWatch"/>, under its own <paramref name="tag"/>.</summary>
+    internal static string Describe(Camera3D cam, Godot.Collections.Array<Plane> planes, int corner, float denom, int count,
+        string tag = "[frustumprobe]")
     {
         var sb = new StringBuilder(512);
-        sb.Append("[frustumprobe] ").Append(cam.GetPath())
+        sb.Append(tag).Append(' ').Append(cam.GetPath())
           .Append(" has no ").Append(FrustumCornerCheck.CornerName(corner)).Append(" corner (denom ")
           .Append(denom.ToString("G4")).Append(", failure ").Append(count)
           .Append(", frame ").Append(Godot.Engine.GetProcessFrames()).Append(")\n");

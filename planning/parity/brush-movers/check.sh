@@ -13,12 +13,15 @@ for scenario in "$@"; do
     map=${scenario%-rc}
     mode=dm
     pos="0 0 0"
+    no_batch=${VORTEX_NATIVE_NOBATCH:-0}
     case "$scenario" in
         courtfun|go|runningmanctf|space-elevator) mode=ctf ;;
         *-rc) mode=rc ;;
         techassault) mode=as ;;
         xoylent) pos="1210 64 200" ;;
-        darkzone) pos="296 -480 96" ;;
+        # The batcher deliberately hides individual gear meshes and stops writing
+        # their node transforms. Inspect each prop independently for this check.
+        darkzone) pos="296 -480 96"; no_batch=1 ;;
     esac
     if [[ ! -f "data/maps/$map.pk3" ]]; then
         echo "Missing $map. Run ./vx maps before this check." >&2
@@ -28,7 +31,7 @@ for scenario in "$@"; do
         echo "Another game job is running. Try again when it finishes." >&2
         exit 1
     fi
-    "$GODOT" --headless --path . --fixed-fps 72 \
+    VORTEX_NATIVE_NOBATCH="$no_batch" "$GODOT" --headless --render-thread safe --path . --fixed-fps 72 \
         --script planning/parity/brush-movers/scene-check.gd \
         --host "$map" --port 27276 --gametype "$mode" --bots 0 --observe "$pos" \
         --cvar sv_public 0 --cvar sv_dedicated_slim 0 --cvar sv_threaded 0 \

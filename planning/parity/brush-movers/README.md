@@ -60,7 +60,7 @@ planning/parity/brush-movers/check.sh
 
 The scene check starts one local match at a time, with full scene construction enabled. It checks visible nodes, actual meshes, material bindings and changes in transforms. For a shorter run, pass map names such as `planning/parity/brush-movers/check.sh xoylent darkzone warfare`. Use `courtfun-rc` and `stormkeep-rc` for the race variants. The scene check sends `usetarget` to measure lift and panel travel. The simulation tests cover damage, touch activation, collision, reset and rider motion.
 
-These checks compare behavior against source and map data. They do not compare rendered pixels, audio output, or a live Xonotic client side by side. The scene checks disable background client warmup. All 20 listen-server cases completed without logged engine errors.
+These checks compare behavior against source and map data. They do not compare rendered pixels, audio output, or a live Xonotic client side by side. The scene checks use safe rendering and disable background client warmup. Darkzone alone sets `VORTEX_NATIVE_NOBATCH=1` so that each gear updates its own visible mesh. With batching on, repeated models share a MultiMesh and only the instance buffer receives the new transforms.
 
 ### Issues observed before the shutdown and loading fixes
 

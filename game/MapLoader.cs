@@ -56,9 +56,10 @@ public static class MapLoader
     /// Identifies one ArrayMesh surface. Faces are grouped by their texture (so each surface gets one
     /// material) AND their lightmap page (a lightmapped surface needs its page's texture baked into a
     /// per-page <see cref="ShaderMaterial"/>; faces that share a texture but land on different pages must
-    /// therefore split). Non-lightmapped faces all share <see cref="LightmapIndex"/> = -1.
+    /// therefore split). During cell regrouping, WaterFace also separates water faces so pools at
+    /// different heights can use different reflection cameras while sharing a base material.
     /// </summary>
-    private readonly record struct SurfaceKey(int TextureIndex, int LightmapIndex);
+    private readonly record struct SurfaceKey(int TextureIndex, int LightmapIndex, int WaterFace = -1);
 
     /// <summary>
     /// Sentinel <see cref="SurfaceKey.LightmapIndex"/> for a q3map2 <i>vertex-lit</i> surface — a face with a
@@ -308,7 +309,7 @@ public static class MapLoader
             pvs = new VortexArena.Formats.Bsp.BspPvs(bsp);
             int[][]? faceClusters = pvs.HasVis && !PieceBuild ? pvs.BuildFaceClusterSets() : null;
             cellSize = ResolveCellSize(bsp);
-            cells = RegroupIntoCells(surfaces, atlas, faceClusters, cellSize, out cellClusters);
+            cells = RegroupIntoCells(bsp, assets, surfaces, atlas, faceClusters, cellSize, out cellClusters);
         }
 
         // --- pack each cell into its own ArrayMesh + MeshInstance3D, sharing materials across cells ---
@@ -338,15 +339,18 @@ public static class MapLoader
                 // a COLOR array instead (their modulation source); lightmapped surfaces carry UV2.
                 // A legacy session's shaders read the vertex colour of every unlightmapped surface (rgbGen vertex
                 // lighting, alphaGen vertex, the terrain blend): DpSurfaceShader.
-                PackSurface(cellMesh, sb, lightmapped, withTangents: lightmapped, withColor: vertexLit || (assets.DarkPlacesRules && !lightmapped));
+                // Unlightmapped water also uses a tangent-space normal for the sky reflection.
+                PackSurface(cellMesh, sb, lightmapped, withTangents: lightmapped || kv.Key.WaterFace >= 0,
+                    withColor: vertexLit || (assets.DarkPlacesRules && !lightmapped));
 
                 // One material per MERGED key, shared across every cell (same instance → shared GPU state).
-                if (!materialCache.TryGetValue(kv.Key, out Material? mat))
+                var materialKey = kv.Key with { WaterFace = -1 };
+                if (!materialCache.TryGetValue(materialKey, out Material? mat))
                 {
                     mat = kv.Key.LightmapIndex == AtlasLitKey
                         ? ResolveAtlasSurfaceMaterial(bsp, assets, kv.Key.TextureIndex, atlas!)
                         : ResolveSurfaceMaterial(bsp, assets, kv.Key, mapName, deluxe);
-                    materialCache[kv.Key] = mat;
+                    materialCache[materialKey] = mat;
 
                     // Tally ONCE per unique material (the per-page split is gone, so this now counts the
                     // user-meaningful number: distinct lightmapped/vertex-lit/plain material families).
@@ -460,7 +464,7 @@ public static class MapLoader
             if (surface.Indices.Count == 0 || surface.Positions.Count == 0)
                 continue;
             bool lightmapped = key.LightmapIndex >= 0;
-            PackSurface(mesh, surface, lightmapped, withTangents: lightmapped,
+            PackSurface(mesh, surface, lightmapped, withTangents: lightmapped || IsWater(bsp, assets, key.TextureIndex),
                 withColor: key.LightmapIndex == VertexLitKey || (assets.DarkPlacesRules && !lightmapped));
             mesh.SurfaceSetMaterial(mesh.GetSurfaceCount() - 1, ResolveSurfaceMaterial(bsp, assets, key, mapName, deluxe));
         }
@@ -699,6 +703,10 @@ public static class MapLoader
         }
         return any ? mask : null;
     }
+
+    private static bool IsWater(BspData bsp, AssetSystem assets, int texture)
+        => assets.DarkPlacesRules && (uint)texture < (uint)bsp.Textures.Length
+            && assets.GetShader(bsp.Textures[texture].ShaderName)?.Dp.Water is not null;
 
     private static SurfaceBuilder GetSurface(Dictionary<SurfaceKey, SurfaceBuilder> surfaces, int texture, int lightmap)
     {
@@ -1150,7 +1158,7 @@ public static class MapLoader
     /// Surfaces whose page missed the atlas (or when there is no atlas) keep their original key/UVs.
     /// </summary>
     private static Dictionary<CellKey, Dictionary<SurfaceKey, SurfaceBuilder>> RegroupIntoCells(
-        Dictionary<SurfaceKey, SurfaceBuilder> surfaces, LightmapAtlas? atlas,
+        BspData bsp, AssetSystem assets, Dictionary<SurfaceKey, SurfaceBuilder> surfaces, LightmapAtlas? atlas,
         int[][]? faceClusters, float cellSize, out Dictionary<CellKey, HashSet<int>> cellClusters)
     {
         var cells = new Dictionary<CellKey, Dictionary<SurfaceKey, SurfaceBuilder>>();
@@ -1173,6 +1181,9 @@ public static class MapLoader
                 uv = pageUv;
             }
 
+            // A single cell can contain several pools with the same texture at different heights
+            // (Solarium). Keep their faces separate so WaterRenderer can join only coplanar ones.
+            bool water = IsWater(bsp, assets, targetKey.TextureIndex);
             remap.Clear();
             bool hasColor = src.Colors.Count > 0;
             for (int i = 0; i + 2 < src.Indices.Count; i += 3)
@@ -1186,8 +1197,11 @@ public static class MapLoader
 
                 if (!cells.TryGetValue(cell, out Dictionary<SurfaceKey, SurfaceBuilder>? cellSurfaces))
                     cells[cell] = cellSurfaces = new Dictionary<SurfaceKey, SurfaceBuilder>();
-                if (!cellSurfaces.TryGetValue(targetKey, out SurfaceBuilder? dst))
-                    cellSurfaces[targetKey] = dst = new SurfaceBuilder();
+                int tri = i / 3;
+                int face = tri < src.TriangleFaces.Count ? src.TriangleFaces[tri] : -1;
+                SurfaceKey surfaceKey = water ? targetKey with { WaterFace = face } : targetKey;
+                if (!cellSurfaces.TryGetValue(surfaceKey, out SurfaceBuilder? dst))
+                    cellSurfaces[surfaceKey] = dst = new SurfaceBuilder();
 
                 // (§12.8) Record which visibility clusters this cell's geometry occupies — the per-frame PVS
                 // culler shows a cell iff ANY of its clusters is potentially visible from the camera's cluster
@@ -1200,8 +1214,6 @@ public static class MapLoader
                 // leaves contributes nothing; a cell with NO clusters is treated always-visible by the culler.
                 if (faceClusters is not null)
                 {
-                    int tri = i / 3;
-                    int face = tri < src.TriangleFaces.Count ? src.TriangleFaces[tri] : -1;
                     if (face >= 0 && face < faceClusters.Length)
                     {
                         int[] clusters = faceClusters[face];

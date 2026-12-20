@@ -256,6 +256,26 @@ public class DarkPlacesRenderTests
         Assert.Contains("float va = COLOR.a;", water);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Water_plane_copy_keeps_normal_parameters_even_without_a_cube(bool reflect)
+    {
+        // Godot duplicates the plain material before enabling the live pass. Parameters absent
+        // from that first shader disappear from the copy, leaving a flat default normal.
+        string plain = Gen(Water4, reflect: reflect);
+        string live = Gen(Water4, reflect: reflect, water: true);
+        foreach (string shader in new[] { plain, live })
+        {
+            Assert.Contains("uniform sampler2D water_normal_tex", shader);
+            Assert.Contains("uniform bool water_norm_rg", shader);
+            if (reflect) Assert.Contains("TANGENT * water_normal.x - BINORMAL * water_normal.y", shader);
+        }
+        Assert.DoesNotContain("hint_screen_texture", plain);
+        Assert.Equal(1, live.Split("texture(water_normal_tex, uv)").Length - 1);
+        Assert.Contains("vec2 wn = water_normal.xy", live);
+    }
+
     [Fact]
     public void Reflect_cube_is_added_to_the_texel_before_lighting()
     {

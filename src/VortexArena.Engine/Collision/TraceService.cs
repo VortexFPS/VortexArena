@@ -35,9 +35,12 @@ public sealed class TraceService : ITraceService
         /// For a SOLID_BSP entity, return its brush model's collision brushes in MODEL-LOCAL space (origin-
         /// relative) and the entity's local→world transform (origin + angles, scale 1). The trace clips the
         /// moving box against these in local space and transforms the impact plane back to world space — DP's
-        /// <c>SV_ClipMoveToEntity</c> → <c>Collision_ClipToGenericEntity</c> path. Returns false when the
-        /// entity has no brush-model geometry (e.g. a SOLID_BBOX entity, or an inline model whose brushes
-        /// aren't loaded and whose AABB is degenerate), in which case the caller uses the AABB sweep.
+        /// <c>SV_ClipMoveToEntity</c> → <c>Collision_ClipToGenericEntity</c> path. Returns true with an empty
+        /// list when the entity uses a loaded BSP submodel that genuinely has no solid collision brushes or
+        /// patch triangles (e.g. a decorative <c>SURF_NONSOLID</c> <c>func_rotating</c>), in which case the
+        /// caller clips against nothing rather than falling back to a solid AABB. Returns false when the
+        /// entity has no brush model (e.g. a SOLID_BBOX entity or an alias model), in which case the caller
+        /// tries mesh collision or the AABB sweep.
         /// </summary>
         bool TryGetEntityBrushModel(Entity e, out IReadOnlyList<Brush> localBrushes, out EntityMatrix toWorld);
 
@@ -290,6 +293,8 @@ public sealed class TraceService : ITraceService
     {
         if (_entities is null || !_entities.TryGetEntityBrushModel(model, out var brushes, out EntityMatrix toWorld))
             return true;
+        if (brushes.Count == 0)
+            return false;
 
         // QC adds SKY to the passedict's explicit mask on Q3 imports. Keep that mask local to this query.
         int mask = quake3Compat ? toucher.DpHitContentsMask | SuperContents.Sky : GenericHitMask(toucher);
@@ -501,6 +506,8 @@ public sealed class TraceService : ITraceService
                 }
                 if (!_entities.TryGetEntityBrushModel(touch, out IReadOnlyList<Brush> localBrushes, out EntityMatrix toWorld))
                     continue;
+                if (localBrushes.Count == 0)
+                    continue;
 
                 Vector3 local = toWorld.Inverted().TransformPoint(point);
                 for (int b = 0; b < localBrushes.Count; b++)
@@ -591,6 +598,8 @@ public sealed class TraceService : ITraceService
             if (clipModel &&
                 _entities.TryGetEntityBrushModel(touch, out IReadOnlyList<Brush> localBrushes, out EntityMatrix toWorld))
             {
+                if (localBrushes.Count == 0)
+                    continue;
                 if (DarkPlacesArithmetic)
                 {
                     SweepState own = new() { Fraction = 1f, HitMask = trace.HitMask };
@@ -663,6 +672,9 @@ public sealed class TraceService : ITraceService
     private void ClipToBrushModel(ref SweepState trace, Brush box, Vector3 start, Vector3 end,
         IReadOnlyList<Brush> localBrushes, EntityMatrix toWorld, Entity hitEnt)
     {
+        if (localBrushes.Count == 0)
+            return;
+
         EntityMatrix inv = toWorld.Inverted();
 
         // Move endpoints into the entity's local space (DP: Matrix4x4_Transform(inversematrix, ...)).

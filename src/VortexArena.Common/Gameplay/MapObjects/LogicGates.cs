@@ -683,10 +683,18 @@ public static class LogicGates
     /// the server Chat.Say pipeline for every non-empty player say.
     /// </summary>
     public static string MagicEarProcessAllEars(Entity source, int teamsay, Entity? privatesay, string msgin)
+        => MagicEarProcessAllEars(source, teamsay, privatesay, msgin, out _);
+
+    public static string MagicEarProcessAllEars(Entity source, int teamsay, Entity? privatesay, string msgin,
+        out bool matched)
     {
+        matched = false;
         for (Entity? ear = MagicEars; ear is not null; ear = ear.Enemy)
         {
+            if (ear.IsFreed)
+                continue;
             string msgout = MagicEarProcessMessage(ear, source, teamsay, privatesay, msgin);
+            matched |= MagicEarMatched;
             if ((ear.SpawnFlags & MagicEarContinue) == 0 && MagicEarMatched)
                 return msgout;
             msgin = msgout;

@@ -128,8 +128,11 @@ public sealed class TeamKeepaway : GameType
     /// <summary>QC g_tkaball_respawntime: seconds a loose ball waits before relocating.</summary>
     public float RespawnTime => TryCvar(CvarRespawnTime, out float v) && v > 0f ? v : 10f;
 
+    private Waypoints.WaypointSprite? _ballMarker;
+
     public override void OnInit()
     {
+        _ballMarker = null;
         // QC tka shares keepaway's ball: one ball spawned procedurally at map start (see SpawnBall). gametype_init
         // flags (TEAMPLAY|USEPOINTS) and teams=2 are the engine's job; OnInit clears the ball reference.
         BallEntity = null;
@@ -169,6 +172,7 @@ public sealed class TeamKeepaway : GameType
     /// </summary>
     public Entity? AdoptBall(Entity? e)
     {
+        _ballMarker = null;
         BallEntity = e;
         Carrier = null;
         return e;
@@ -747,7 +751,7 @@ public sealed class TeamKeepaway : GameType
     /// <summary>
     /// QC tka_RespawnBall (WaypointSprite_Spawn WP_KaBall on the loose ball, '0 0 64') + tka_TouchEvent
     /// (WaypointSprite_AttachCarrier WP_TkaBallCarrier{Red,Blue,Yellow,Pink} on the carrier, colormod by team,
-    /// SPRITERULE_TEAMPLAY). One sprite for the (single) ball, rebuilt each tick from its live state — a
+    /// SPRITERULE_TEAMPLAY). One sprite for the (single) ball, updated from live state — a
     /// TEAM-COLORED carrier sprite riding the carrier when held, the neutral KaBall when loose. Honors
     /// g_tkaball_tracking (0 = none, 1 = track); QC also always shows it during warmup, but the host pull path
     /// has no warmup flag here, so the cvar governs.
@@ -768,8 +772,13 @@ public sealed class TeamKeepaway : GameType
             // the carrier's team; the predicate (CarrierWaypointVisibleFor) governs the per-viewer visibility,
             // including the g_tkaball_tracking == 1 vs == 2 (dropped-only) distinction for enemies.
             int team = (int)carrier.Team;
+            if (_ballMarker?.Owner == carrier && _ballMarker.Team == team)
+            {
+                into.Add(_ballMarker);
+                return;
+            }
             Player held = carrier;
-            into.Add(new Waypoints.WaypointSprite
+            _ballMarker = new Waypoints.WaypointSprite
             {
                 // QC tka_TouchEvent WaypointSprite_UpdateSprites(spr, WP_TkaBallCarrier<team>, WP_KaBallCarrier,
                 // WP_TkaBallCarrier<team>) (sv_tka.qc:169): SPRITERULE_TEAMPLAY three-image — ENEMY (model1) +
@@ -781,25 +790,29 @@ public sealed class TeamKeepaway : GameType
                 Owner = carrier,
                 Offset = new System.Numerics.Vector3(0f, 0f, 64f),
                 Team = team, // colormod / radar tint keyed on the carrier's team
-                Color = TeamRadarColor(team),
+                Color = Teams.ColormapPaletteColor(team, 0f),
                 RadarIcon = 1, // RADARICON_FLAGCARRIER
                 Rule = Waypoints.SpriteRule.Teamplay, // QC WaypointSprite_UpdateRule(..., SPRITERULE_TEAMPLAY)
                 VisibleForPlayer = viewer => CarrierWaypointVisibleFor(held, viewer),
                 Health = -1f,
-            });
+            };
+            Waypoints.WaypointSprites.Ping(_ballMarker);
+            into.Add(_ballMarker);
             return;
         }
 
         // QC tka_RespawnBall / tka_DropEvent: WaypointSprite_Spawn(WP_KaBall, ..., ball, '0 0 64', team 0,
         // SPRITERULE_DEFAULT) — a neutral marker on the loose ball.
-        into.Add(new Waypoints.WaypointSprite
+        if (_ballMarker is not { SpriteName: "KaBall" })
         {
-            SpriteName = "KaBall",
-            FixedOrigin = BallEntity.Origin + new System.Numerics.Vector3(0f, 0f, 64f),
-            Team = Teams.None,
-            RadarIcon = 1,
-            Health = -1f,
-        });
+            _ballMarker = new Waypoints.WaypointSprite
+            {
+                SpriteName = "KaBall", Color = Waypoints.WaypointRegistry.Get("KaBall").Color,
+            };
+            Waypoints.WaypointSprites.Ping(_ballMarker);
+        }
+        _ballMarker.FixedOrigin = BallEntity.Origin + new System.Numerics.Vector3(0f, 0f, 64f);
+        into.Add(_ballMarker);
     }
 
     /// <summary>
@@ -837,16 +850,6 @@ public sealed class TeamKeepaway : GameType
         Teams.Yellow => "TkaBallCarrierYellow",
         Teams.Pink => "TkaBallCarrierPink",
         _ => "KaBallCarrier",
-    };
-
-    /// <summary>Team → radar tint (QC colormapPaletteColor(team-1, 0); neutral handled by the loose-ball path).</summary>
-    private static System.Numerics.Vector3 TeamRadarColor(int team) => team switch
-    {
-        Teams.Red => new System.Numerics.Vector3(1f, 0.0625f, 0.0625f),
-        Teams.Blue => new System.Numerics.Vector3(0.0625f, 0.0625f, 1f),
-        Teams.Yellow => new System.Numerics.Vector3(1f, 1f, 0.0625f),
-        Teams.Pink => new System.Numerics.Vector3(1f, 0.0625f, 1f),
-        _ => new System.Numerics.Vector3(1f, 1f, 1f),
     };
 
     private static bool TryCvar(string name, out float value)

@@ -100,6 +100,17 @@ public sealed partial class ClientEntityView : Node
         set => _viewEntities.WeaponModelFactory = value;
     }
 
+    internal Func<string, Node3D?>? FlashModelFactory
+    {
+        set => _viewEntities.FlashModelFactory = value;
+    }
+
+    internal void Flash(in MuzzleFlashSource source)
+    {
+        if (source.ShooterId != _net.LocalNetId)
+            _viewEntities.Flash(source);
+    }
+
     internal Func<int, bool>? LocalBgmModel { get; set; }
     internal bool ShowLocalBody { get; set; }
     internal NVec3? LocalBodyOrigin { get; set; }
@@ -174,6 +185,10 @@ public sealed partial class ClientEntityView : Node
                     angles = s.Angles;
                 }
 
+                // A player leaving the PVS can remain on radar. Let CullDeparted
+                // remove its previous model and weapon even though the id still exists.
+                if (s.Kind == NetEntityKind.Nameplate)
+                    continue;
                 _seen.Add(id);
                 if (!TrySkipUnchangedStaticItem(id, in s, origin, angles))
                 {

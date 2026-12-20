@@ -124,8 +124,11 @@ public sealed class Keepaway : GameType
     // ----- ball respawn + damage-scaling cvars (g_keepaway*) -----
     private const string CvarRespawnTime = "g_keepawayball_respawntime"; // loose-ball relocate timer
 
+    private Waypoints.WaypointSprite? _ballMarker;
+
     public override void OnInit()
     {
+        _ballMarker = null;
         // QC ka_SpawnBalls: one ball is spawned at map start (see SpawnBall). The host calls SpawnBall once
         // the map is loaded; OnInit clears the ball reference. GameRules USEPOINTS is the engine's job.
         BallEntity = null;
@@ -417,6 +420,7 @@ public sealed class Keepaway : GameType
     /// </summary>
     public Entity? AdoptBall(Entity? e)
     {
+        _ballMarker = null;
         BallEntity = e;
         Ball.Carrier = null;
         // QC ka_SpawnBalls: e.event_damage = ka_DamageEvent. Route the ball's damage through the live
@@ -715,7 +719,7 @@ public sealed class Keepaway : GameType
     /// <summary>
     /// QC ka_RespawnBall (WaypointSprite_Spawn WP_KaBall on the loose ball, '0 0 64') + ka_TouchEvent
     /// (WaypointSprite_AttachCarrier WP_KaBallCarrier on the carrier). One sprite for the (single) ball,
-    /// rebuilt each tick from its live state — KaBall when loose, KaBallCarrier riding the carrier when held.
+    /// updated from live state — KaBall when loose, KaBallCarrier riding the carrier when held.
     /// Honors g_keepawayball_tracking (0 = none, 1 = always, 2 = only when the ball is dropped/loose); QC also
     /// always shows it during warmup, but the host pull path has no warmup flag here, so the cvar governs.
     /// </summary>
@@ -736,29 +740,38 @@ public sealed class Keepaway : GameType
             // plus the per-frame ka_ballcarrier_waypointsprite_visible_for_player predicate that hides the carrier
             // sprite from spectators-OF-the-carrier and on the carrier's invisibility powerup, and otherwise gates
             // it on g_keepawayball_tracking == 1 (registry keepaway.waypoints.tracking — the visibility predicate).
-            Player held = carrier;
-            into.Add(new Waypoints.WaypointSprite
+            if (_ballMarker?.Owner == carrier)
             {
-                SpriteName = "KaBallCarrier",
+                into.Add(_ballMarker);
+                return;
+            }
+            Player held = carrier;
+            _ballMarker = new Waypoints.WaypointSprite
+            {
+                SpriteName = "KaBallCarrier", Color = Waypoints.WaypointRegistry.Get("KaBallCarrier").Color,
                 Owner = carrier,
                 Offset = new System.Numerics.Vector3(0f, 0f, 64f),
                 Team = Teams.None,
                 RadarIcon = 1,
                 VisibleForPlayer = viewer => CarrierWaypointVisibleFor(held, viewer),
                 Health = -1f,
-            });
+            };
+            Waypoints.WaypointSprites.Ping(_ballMarker);
+            into.Add(_ballMarker);
             return;
         }
 
         // QC ka_RespawnBall / ka_DropEvent: WaypointSprite_Spawn(WP_KaBall, ..., this/ball, '0 0 64', ...).
-        into.Add(new Waypoints.WaypointSprite
+        if (_ballMarker is not { SpriteName: "KaBall" })
         {
-            SpriteName = "KaBall",
-            FixedOrigin = BallEntity.Origin + new System.Numerics.Vector3(0f, 0f, 64f),
-            Team = Teams.None,
-            RadarIcon = 1,
-            Health = -1f,
-        });
+            _ballMarker = new Waypoints.WaypointSprite
+            {
+                SpriteName = "KaBall", Color = Waypoints.WaypointRegistry.Get("KaBall").Color,
+            };
+            Waypoints.WaypointSprites.Ping(_ballMarker);
+        }
+        _ballMarker.FixedOrigin = BallEntity.Origin + new System.Numerics.Vector3(0f, 0f, 64f);
+        into.Add(_ballMarker);
     }
 
     private static bool TryCvar(string name, out float value)

@@ -21,6 +21,54 @@ public class ProjectilePredictorTests
         Assert.Equal(expected.Z, actual.Z, precision);
     }
 
+    [Theory]
+    [InlineData(30)]
+    [InlineData(60)]
+    [InlineData(72)]
+    public void RaptorTrailSurvivesNormalFlightButBreaksOnTeleport(int fps)
+    {
+        var velocity = new Vector3(24000, 0, 0);
+        float dt = 1f / fps;
+        Assert.False(ProjectilePredictor.TrailDiscontinuity(velocity * dt, velocity, dt));
+        Assert.True(ProjectilePredictor.TrailDiscontinuity(velocity * dt + 500 * Vector3.UnitY, velocity, dt));
+        Assert.True(ProjectilePredictor.TrailDiscontinuity(-velocity * dt, velocity, dt));
+    }
+
+    [Fact]
+    public void OrbGravityTracksTheApexAndDoesNotAdvanceFreshSnapshots()
+    {
+        var p = new ProjectilePredictor();
+        var velocity = new Vector3(1000, 0, 200);
+        p.Spawn(Vector3.Zero, velocity);
+        for (int i = 1; i <= 60; i++)
+        {
+            float t = i / 120f;
+            var pos = p.Step(Vector3.Zero, velocity, 1f / 120f, gravity: 800);
+            Assert.Equal(200f * t - 400f * t * t, pos.Z, 2);
+        }
+        var corrected = new Vector3(510, 0, -2);
+        Assert.Equal(corrected, p.Step(corrected, new(1000, 0, -208), 0.1f, gravity: 800));
+        Assert.Equal(corrected, p.Step(corrected, Vector3.Zero, 0.1f, gravity: 800));
+        Assert.Equal(corrected, p.Step(corrected, Vector3.Zero, 0.1f, gravity: 800));
+    }
+
+    [Theory]
+    [InlineData(-200f, 57.2f)]
+    [InlineData(-100f, 0f)]
+    public void OrbReflectsOrRestsAtTheFloor(float incoming, float outgoing)
+    {
+        var p = new ProjectilePredictor();
+        var velocity = new Vector3(1000, 0, incoming);
+        var origin = new Vector3(0, 0, 5);
+        p.Spawn(origin, velocity);
+        var hit = new Vector3(5, 0, 4);
+        var pos = p.Step(origin, velocity, 0.01f, (_, _) => new(true, hit, Vector3.UnitZ),
+            bounce: true, bounceFactor: 0.3f, gravity: 800, bounceStop: 0.05f);
+        Assert.Equal(hit, pos);
+        Assert.Equal(outgoing, p.Velocity.Z, 3);
+        Assert.Equal(outgoing == 0 ? 0 : 1000, p.Velocity.X);
+    }
+
     [Fact]
     public void FirstStep_SeedsFromTheSnapshot()
     {

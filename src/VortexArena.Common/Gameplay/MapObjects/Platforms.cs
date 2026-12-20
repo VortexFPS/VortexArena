@@ -97,6 +97,10 @@ public static class Platforms
     /// </summary>
     public static void PlatReset(Entity this_)
     {
+        MapMover.CancelController(this_);
+        this_.Velocity = Vector3.Zero;
+        this_.Think = null;
+        this_.NextThink = 0f;
         // q3compat = the live per-map flag (set from the .arena/.defi probe). On a Q3/Q3DF import a TARGETED plat
         // takes the ground-plat fork (start at the bottom, PlatTargetUse re-raises) instead of starting raised.
         bool q3compat = CompatRemaps.IsQ3Compat;

@@ -104,10 +104,32 @@ internal static class Maps
                 Console.WriteLine($"removed {removed} extracted .pk3dir left by the previous fetch scheme");
         }
 
+        // Include loose runtime models omitted by the pack publisher only for selected maps.
+        if (lockDoc["runtime_models"] is JsonObject models)
+        {
+            foreach (string map in packs.Keys.ToArray())
+            {
+                if (models[map] is not JsonObject entries) continue;
+                foreach ((string path, JsonNode? entry) in entries)
+                {
+                    if (!path.StartsWith("models/", StringComparison.Ordinal)
+                        || !path.EndsWith(".obj", StringComparison.Ordinal)
+                        || path.Contains('\\') || path.Contains(':') || path.Split('/').Contains(".."))
+                    {
+                        Console.Error.WriteLine($"vx maps: invalid map model path: {path}");
+                        return 1;
+                    }
+                    packs[path] = new Pack(path, entry!["size"]!.GetValue<long>(),
+                        entry["sha256"]!.GetValue<string>(),
+                        entry["urls"]!.AsArray().Select(u => u!.GetValue<string>()).ToArray(), Loose: true);
+                }
+            }
+        }
+
         var stale = new List<(Pack Pack, string? Current)>();
         foreach (Pack p in packs.Values)
         {
-            string target = Path.Combine(dest, p.Name + ".pk3");
+            string target = Path.Combine(dest, p.FileName);
             string? current = force ? null : InstalledDigest(target, p.Size);
             if (!string.Equals(current, p.Sha256, StringComparison.OrdinalIgnoreCase))
                 stale.Add((p, current));
@@ -125,7 +147,7 @@ internal static class Maps
             if (json) EmitJson("maps", false, packs.Count, stale.Count, stale.Select(s => s.Pack.Name).ToArray());
             else
             {
-                Console.WriteLine($"\n{stale.Count} pack(s) missing or mismatched:");
+                Console.WriteLine($"\n{stale.Count} file(s) missing or mismatched:");
                 foreach ((Pack p, string? cur) in stale)
                     Console.WriteLine($"  {p.Name,-24} {(cur is null ? "missing" : "has " + cur[..12])}, want {p.Sha256[..12]}");
                 Console.WriteLine("\nrun ./vx maps to fix");
@@ -139,7 +161,7 @@ internal static class Maps
         {
             // A .pk3 is installed exactly as it arrives — it stays a zip and the VFS mounts it — so the
             // download size IS the disk cost. Nothing else vx fetches has that property, hence saying so.
-            Console.WriteLine($"fetching {stale.Count} pack(s), {Env.HumanBytes(totalBytes)} "
+            Console.WriteLine($"fetching {stale.Count} file(s), {Env.HumanBytes(totalBytes)} "
                               + "(installed as-is, so that is also the disk cost)");
             if (Env.SpaceNote(totalBytes, dest, headroom: 1.05) is { } note)
                 Console.WriteLine($"  {note}");
@@ -150,7 +172,8 @@ internal static class Maps
         for (int i = 0; i < stale.Count; i++)
         {
             Pack p = stale[i].Pack;
-            string target = Path.Combine(dest, p.Name + ".pk3");
+            string target = Path.Combine(dest, p.FileName);
+            Directory.CreateDirectory(Path.GetDirectoryName(target)!);
             string partial = target + ".part";
             if (!json)
                 Console.WriteLine($"  [{i + 1}/{stale.Count}] {p.Name} ({Env.HumanBytes(p.Size)})");
@@ -161,7 +184,7 @@ internal static class Maps
             }
             catch (Exception ex)
             {
-                Console.Error.WriteLine($"vx maps: could not download {p.Name}.pk3 after {Retries} attempts: {ex.Message}");
+                Console.Error.WriteLine($"vx maps: could not download {p.FileName} after {Retries} attempts: {ex.Message}");
                 return 1;
             }
 
@@ -182,13 +205,16 @@ internal static class Maps
         }
 
         if (json) EmitJson("maps", true, packs.Count, 0, installed.ToArray());
-        else Console.WriteLine($"\ndone — {installed.Count} pack(s) installed under data/maps/");
+        else Console.WriteLine($"\ndone — {installed.Count} file(s) installed under data/maps/");
         return 0;
     }
 
     // ---------------------------------------------------------------------------------------------------
 
-    private sealed record Pack(string Name, long Size, string Sha256, string[] Urls);
+    private sealed record Pack(string Name, long Size, string Sha256, string[] Urls, bool Loose = false)
+    {
+        public string FileName => Loose ? Name : Name + ".pk3";
+    }
 
     /// <summary>Hash the installed pack, skipping the read when the size already rules it out.</summary>
     private static string? InstalledDigest(string path, long expectSize)

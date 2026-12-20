@@ -83,7 +83,11 @@ public static class MapModels
 
         // SetBrushEntityModel — AFTER solid, as QC notes, for correct area linking.
         if (Api.Services is not null && !string.IsNullOrEmpty(ent.Model))
+        {
             Api.Entities.SetModel(ent, ent.Model);
+            if (ent.Model.StartsWith('*') && ent.Solid == Solid.Bsp)
+                MapMover.ApplyRotationBounds(ent);
+        }
 
         // The g_clientmodel_* variants get the antiwall solid-toggle .use (models.qc:195); the rest get the
         // plain colormap-to-activator .use (models.qc:182).

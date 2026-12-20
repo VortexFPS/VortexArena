@@ -569,8 +569,7 @@ public sealed class Raptor : Vehicle
         // The shared SpawnProjectile stamps the generic "vehicles_projectile" classname, which the client's
         // ProjectileCatalog can't tell apart. Carry the PROJECTILE_RAPTORCANNON token on the NETNAME (not the
         // classname) so ServerNet's ProjectileCatalogKey networks "vehicles_projectile raptorcannon" in the model
-        // field and the client classifier picks ProjectileType.RaptorCannon (the TR_NEXUIZPLASMA in-flight plasma
-        // trail + dlight) instead of the trailless Generic fallback. Using NetName — not ClassName — keeps the bolt
+        // field and the client selects the Raptor cannon’s TR_CRYLINKPLASMA trail. Using NetName keeps the bolt
         // in the "vehicles_projectile" group so the raptor's own missile-alarm / flare-retarget FindByClass scans
         // (which iterate every vehicle projectile, like QC's g_projectiles) still see it; the bolt simply never
         // matches their proj.Enemy == vehicle homing filter, exactly as in QC.

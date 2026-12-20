@@ -298,15 +298,16 @@ public sealed partial class Commands
         "g_xonoticversion",
     };
 
-    /// <summary>QC <c>notification_CHOICE_*</c> REPLICATE prefix (notifications/all.qh:884 ReplicateVars). The full
-    /// set is data-driven (one cvar per registered MSG_CHOICE notification), so the gate matches the prefix and
-    /// then confirms the trailing name resolves to a registered choice cvar before accepting — never an arbitrary
-    /// <c>notification_*</c> string (privilege-separation: an attacker-controlled wire name must reach only the
-    /// per-client choice store, never the world cvar table).</summary>
-    private const string ChoiceCvarPrefix = "notification_";
+    /// <summary>QC <c>notification_CHOICE_*</c> REPLICATE prefix (notifications/all.qh:889 ReplicateVars). The
+    /// full set is data-driven (one cvar per distinct MSG_CHOICE family, collapsing MULTITEAM_CHOICE colors via
+    /// <see cref="Notification.CvarName"/>), so the gate matches the prefix and then confirms the trailing name
+    /// resolves to a registered choice cvar before accepting — never an arbitrary <c>notification_*</c> string
+    /// (privilege-separation: an attacker-controlled wire name must reach only the per-client choice store, never
+    /// the world cvar table).</summary>
+    private const string ChoiceCvarPrefix = "notification_CHOICE_";
 
     /// <summary>True if <paramref name="name"/> is a registered MSG_CHOICE replication cvar (QC the per-choice
-    /// <c>notification_&lt;CHOICE_NAME&gt;</c> the client pushes via ReplicateVars). Built lazily from the
+    /// <c>notification_CHOICE_&lt;NAME&gt;</c> the client pushes via ReplicateVars). Built lazily from the
     /// notification registry so it tracks exactly the choices that exist.</summary>
     private static bool IsRegisteredChoiceCvar(string name)
     {
@@ -315,23 +316,23 @@ public sealed partial class Commands
         return RegisteredChoiceCvarNames.Contains(name);
     }
 
-    // The set of notification_<CHOICE> cvar names, one per registered MSG_CHOICE notification (team variants
-    // collapse to one shared cvar via ChoiceCvarName). Built LAZILY on first use — the notification registry is
-    // populated by Notifications.RegisterAll() at GameInit, which is guaranteed to run before any client can send
-    // a sentcvar, but AFTER this type may be statically touched; a static-init build would capture an empty set.
+    // The set of notification_CHOICE_<NAME> cvar names, one per distinct MSG_CHOICE family (MULTITEAM_CHOICE
+    // team variants collapse to one shared cvar via Notification.CvarName). Built LAZILY on first use and
+    // refreshed if Notifications.Count changes (covers tests that register/reset late).
     private static HashSet<string>? _registeredChoiceCvarNames;
+    private static int _registeredChoiceNotifCount;
     private static HashSet<string> RegisteredChoiceCvarNames
     {
         get
         {
-            // Rebuild if the registry has grown since we last cached (covers tests that register late).
-            if (_registeredChoiceCvarNames is null)
+            if (_registeredChoiceCvarNames is null || _registeredChoiceNotifCount != Notifications.Count)
             {
                 var s = new HashSet<string>(StringComparer.Ordinal);
                 foreach (var n in Notifications.All)
                     if (n.Type == MsgType.Choice)
-                        s.Add(ChoiceCvarPrefix + NotificationChoiceState.ChoiceCvarName(n));
+                        s.Add(n.CvarName);
                 _registeredChoiceCvarNames = s;
+                _registeredChoiceNotifCount = Notifications.Count;
             }
             return _registeredChoiceCvarNames;
         }
@@ -348,28 +349,27 @@ public sealed partial class Commands
     public NotificationChoiceState? GetChoiceState(Player p)
         => _choiceState.TryGetValue(p, out var st) ? st : null;
 
-    /// <summary>Store a received <c>notification_&lt;CHOICE&gt;</c> value into the caller's per-client choice array
-    /// (QC <c>CS(this).msg_choice_choices[it.nent_choice_idx] = …</c>). Resolves the choice index by matching the
-    /// cvar name to the registered choice's collapsed cvar name.</summary>
+    /// <summary>Store a received <c>notification_CHOICE_&lt;NAME&gt;</c> value into the caller's per-client choice
+    /// array (QC <c>CS(this).msg_choice_choices[it.nent_choice_idx] = …</c>). Resolves the choice index by
+    /// matching the cvar name to <see cref="Notification.CvarName"/>.</summary>
     private void StoreChoiceCvar(Player p, string cvarName, string value)
     {
         if (!_choiceState.TryGetValue(p, out var st))
         {
             _choiceState[p] = st = new NotificationChoiceState();
-            // QC's client replicates EVERY notification_CHOICE_* cvar (cfg-seeded default 1); this port's client
-            // skips pushing unset/unchanged ones, so seed the QC default (option A / terse) here. Choices the
-            // client never pushes then resolve to A instead of the zero-init suppress — without this a client who
-            // customized only some choices would have the rest silently suppressed during warmup.
-            st.FillDefault(NotificationChoiceState.OptionA);
+            // QC's client replicates EVERY notification_CHOICE_* cvar from its catalog default (1 = option A
+            // for most choices, 2 = option B for CTF_CAPTURE_{BROKEN,TIME,UNBROKEN}_*); this port's client
+            // skips pushing unset/unchanged ones, so seed each choice's ChoiceDefault here. Choices the
+            // client never pushes then resolve to their QC default instead of zero-init suppress or a flat 1.
+            st.FillDefaultsFromCatalog();
         }
-        int v = int.TryParse(value, System.Globalization.NumberStyles.Integer,
-            System.Globalization.CultureInfo.InvariantCulture, out int parsed)
-            ? parsed : NotificationChoiceState.OptionA;
+        bool parsedOk = int.TryParse(value, System.Globalization.NumberStyles.Integer,
+            System.Globalization.CultureInfo.InvariantCulture, out int parsed);
         foreach (var n in Notifications.All)
         {
             if (n.Type != MsgType.Choice) continue;
-            if (cvarName == ChoiceCvarPrefix + NotificationChoiceState.ChoiceCvarName(n))
-                st.Set(n.ChoiceIdx, v);
+            if (cvarName == n.CvarName)
+                st.Set(n.ChoiceIdx, parsedOk ? parsed : n.ChoiceDefault);
         }
     }
 
@@ -1283,9 +1283,18 @@ public sealed partial class Commands
             ctx.Print("Usage:^3 cmd tell <client> <message>");
             return true;
         }
-        Player? target = FindPlayerByNameOrId(ctx.Arg(1));
+        // #0 is the world, even when a host has a zero-based PlayerId. Maps such as Xoylent
+        // listen for invalid tells (teamsay = -1). Never route their contents through chat.
+        Player? target = ctx.Arg(1) == "#0" ? null : FindPlayerByNameOrId(ctx.Arg(1));
         if (target is null)
         {
+            string message = ctx.ArgTail(2);
+            if (message.Length > 0 && !ctx.Caller.IsObserver)
+            {
+                LogicGates.MagicEarProcessAllEars(ctx.Caller, -1, null, message, out bool matched);
+                if (matched)
+                    return true;
+            }
             ctx.Print($"tell: could not find a player matching \"{ctx.Arg(1)}\".");
             return true;
         }
@@ -1958,11 +1967,22 @@ public sealed partial class Commands
             int best = _world.Teamplay.AssignBestTeam(caller, _world.Clients.Players);
             caller.Team = oldTeam;
             if (best == Teams.None) { ctx.Print($"invalid team \"{sel}\""); return true; }
-            // QC clientkill.qc:127-131: already on a best team → CENTER_TEAMCHANGE_ALREADYBEST, no countdown.
+            // QC clientkill.qc:121-122: already on a best team → INFO/CENTER_TEAMCHANGE_ALREADYBEST_<TEAM>, no countdown.
             if (best == oldTeam)
             {
                 if (!caller.IsBot)
-                    NotificationSystem.Send(NotifBroadcast.OneOnly, caller, MsgType.Center, "TEAMCHANGE_ALREADYBEST");
+                {
+                    string suffix = TeamSuffix(oldTeam);
+                    if (suffix.Length > 0)
+                    {
+                        NotificationSystem.Send(NotifBroadcast.OneOnly, caller, MsgType.Info, $"TEAMCHANGE_ALREADYBEST_{suffix}");
+                        NotificationSystem.Send(NotifBroadcast.OneOnly, caller, MsgType.Center, $"TEAMCHANGE_ALREADYBEST_{suffix}");
+                    }
+                    else
+                    {
+                        NotificationSystem.Send(NotifBroadcast.OneOnly, caller, MsgType.Center, "TEAMCHANGE_ALREADYBEST");
+                    }
+                }
                 ctx.Print("already on the best team");
                 return true;
             }
@@ -2095,7 +2115,7 @@ public sealed partial class Commands
 
         // Resolve the deploy position from the location specifier. QC WarpZone_crosshair_trace traces from the
         // player's eyes along the view angles (like a hitscan); the death variant guards on this.death_origin!=0.
-        Vector3? pos = WaypointResolveLocation(p, loc);
+        Vector3? pos = WaypointResolveLocation(p, loc, which == WpDeploy.Here);
         if (pos is null) return true; // QC: death variant "if (!this.death_origin) return;" — silently skip
 
         switch (which)
@@ -2148,7 +2168,7 @@ public sealed partial class Commands
     ///         Returns <c>null</c> when zero (not yet set — QC guards <c>if (!this.death_origin) return;</c>).</item>
     /// </list>
     /// </summary>
-    private static Vector3? WaypointResolveLocation(Player p, WpLocation loc)
+    private static Vector3? WaypointResolveLocation(Player p, WpLocation loc, bool includeVisibleTriggers)
     {
         switch (loc)
         {
@@ -2156,18 +2176,15 @@ public sealed partial class Commands
                 return p.Origin;
 
             case WpLocation.Crosshair:
-                // QC WarpZone_crosshair_trace(this): traceline from the player's eyes along their view direction.
-                // The QC version also walks through WarpZones; the port does a plain server trace (no WarpZone
-                // redirect logic — acceptable simplification, as WarpZone awareness would need the warpzone spatial
-                // index the port doesn't expose from the impulse path).
+                // HERE includes visible triggers (e.g. pickups). All three traces follow linked portals.
                 if (Api.Services is not null)
                 {
                     Vector3 eyes = p.Origin + p.ViewOfs;
                     Vector3 aim  = p.ViewAngles != Vector3.Zero ? p.ViewAngles : p.Angles;
                     VortexArena.Common.Math.QMath.AngleVectors(aim, out Vector3 fwd, out _, out _);
                     Vector3 end = eyes + fwd * WeaponFiring.CurrentMaxShotDistance;
-                    var tr = Api.Trace.Trace(eyes, Vector3.Zero, Vector3.Zero, end, MoveFilter.Normal, p);
-                    return tr.EndPos;
+                    var filter = includeVisibleTriggers ? MoveFilter.NormalWithVisibleTriggers : MoveFilter.Normal;
+                    return Api.Trace.TraceLineWarpzone(eyes, end, filter, p).Trace.EndPos;
                 }
                 return p.Origin; // fallback for test/offline context
 
@@ -2196,7 +2213,7 @@ public sealed partial class Commands
     private static void WaypointDeployHelpme(Player p, int team)
     {
         Waypoints.WaypointDef def = Waypoints.WaypointRegistry.Get("Helpme");
-        Waypoints.WaypointSprites.Attach("Helpme", p, false, team, def.Color, def.RadarIcon);
+        Waypoints.WaypointSprites.Attach("Helpme", p, true, team, def.Color, def.RadarIcon);
     }
 
     /// <summary>QC <c>IMPULSE(waypoint_clear[_personal])</c> (server/impulse.qc:496-521): remove the caller's
@@ -3961,6 +3978,15 @@ public sealed partial class Commands
         "yellow" or "3" => Teams.Yellow,
         "pink" or "4" => Teams.Pink,
         _ => Teams.None,
+    };
+
+    private static string TeamSuffix(int team) => team switch
+    {
+        Teams.Red => "RED",
+        Teams.Blue => "BLUE",
+        Teams.Yellow => "YELLOW",
+        Teams.Pink => "PINK",
+        _ => "",
     };
 
     private Player? FindPlayerByName(string name)

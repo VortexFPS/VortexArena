@@ -180,7 +180,7 @@ public sealed class Mortar : Weapon
     // W_Mortar_Attack / W_Mortar_Attack2 — launch a bouncing grenade. mortar.qc
     private void Attack(Entity actor, WeaponSlot slot, ModeBalance bal, bool secondary)
     {
-        actor.TakeResource(AmmoType, bal.Ammo);
+        TakeReserveAmmo(actor, bal.Ammo);
 
         QMath.AngleVectors(actor.Angles, out Vector3 forward, out _, out Vector3 up);
         ShotInfo shot = WeaponFiring.SetupShot(actor, forward, new Vector3(-3, -3, -3), new Vector3(3, 3, 3), recoil: 4f);

@@ -42,6 +42,46 @@ public sealed class EntityDict
     }
 
     /// <summary>
+    /// Convert the BSP entity lump (a list of key/value dicts) into the <see cref="EntityDict"/> list the
+    /// <see cref="GameWorld"/> constructor takes, so the server's spawn loop (QC the entity-lump →
+    /// spawnfunc_CLASSNAME) mints the map's spawn points, jump-pads, items, doors, etc. Origin/angles are
+    /// parsed into the struct's first-class fields (the world reads them there); every key (incl. origin/angles)
+    /// is also kept in <see cref="EntityDict.Fields"/> for the generic spawnfunc field reads.
+    /// </summary>
+    public static List<EntityDict> FromBsp(VortexArena.Formats.Bsp.BspData bsp)
+    {
+        var list = new List<EntityDict>(bsp.Entities.Count);
+        foreach (IReadOnlyDictionary<string, string> dict in bsp.Entities)
+        {
+            if (!dict.TryGetValue("classname", out string? cls) || string.IsNullOrEmpty(cls))
+                continue;
+            var ed = new EntityDict
+            {
+                ClassName = cls,
+                Origin = ParseVec(dict, "origin"),
+                Angles = ParseVec(dict, "angles"),
+            };
+            foreach (KeyValuePair<string, string> kv in dict)
+                ed.Fields[kv.Key] = kv.Value;
+            list.Add(ed);
+        }
+        return list;
+    }
+
+    private static Vector3 ParseVec(IReadOnlyDictionary<string, string> f, string key)
+    {
+        if (!f.TryGetValue(key, out string? s) || string.IsNullOrWhiteSpace(s))
+            return Vector3.Zero;
+        string[] p = s.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+        if (p.Length < 3) return Vector3.Zero;
+        return new Vector3(ParseF(p[0]), ParseF(p[1]), ParseF(p[2]));
+    }
+
+    private static float ParseF(string s)
+        => float.TryParse(s, System.Globalization.NumberStyles.Float,
+            System.Globalization.CultureInfo.InvariantCulture, out float v) ? v : 0f;
+
+    /// <summary>
     /// Convert a <see cref="VmapDocument"/>'s entities into the spawn dictionaries <see cref="GameWorld"/>
     /// feeds to <c>SpawnFuncs</c> — identical contract to the BSP entity lump and editor playtest reconcile.
     /// </summary>
@@ -1279,10 +1319,12 @@ public sealed class GameWorld
     {
         Commands = new Commands(this);
 
-        // [A5 #8] Resolve each frag/typefrag centerprint's MSG_CHOICE option (terse A / verbose B) from the
+        // [A5 #8] Resolve each frag/typefrag/CTF MSG_CHOICE option (terse A / verbose B / suppress) from the
         // RECIPIENT's own replicated notification_CHOICE_* preference (QC CS(recipient).msg_choice_choices). The
-        // per-client selections land in Commands via the sentcvar receive leg; point the obituary dispatch at them.
+        // per-client selections land in Commands via the sentcvar receive leg; point Scores and CTF at them.
         Scores.ChoiceStateProvider = Commands.GetChoiceState;
+        if (GameType is Ctf ctfChoice)
+            ctfChoice.ChoiceStateProvider = Commands.GetChoiceState;
 
         // QC LogDeath (server/damage.qc:100) → GameLogEcho: wire the kill event-log sink so Scores.Obituary emits
         // the :kill:...:items= line (with the powerups S/I item codes). Gated on sv_eventlog at the call site (QC's
@@ -1862,9 +1904,8 @@ public sealed class GameWorld
         }
 
         // QC ClientConnect: Send_Notification(NOTIF_ALL, NULL, MSG_INFO, INFO_JOIN_CONNECT, this.netname) — the
-        // "<name> connected" kill-feed line (server/client.qc:1153). The port's registered analogue is CHAT_CONNECT
-        // (s1 = name); the NotificationSystem NET sink broadcasts it (it was registered but never emitted).
-        NotificationSystem.Info("CHAT_CONNECT", p.NetName);
+        // "<name> connected" notification line (server/client.qc:1153; N_CHATCON).
+        NotificationSystem.Info("JOIN_CONNECT", p.NetName);
 
         // Native sign-on delivers the per-player Welcome. Non-network GameWorld hosts retain their text sink.
         if (!JoinWelcomeInSignon && !p.IsBot && Cvars.Bool("g_campaign"))
@@ -2116,9 +2157,8 @@ public sealed class GameWorld
             GameLog.Part(p);
 
         // QC ClientDisconnect: Send_Notification(NOTIF_ALL, NULL, MSG_INFO, INFO_QUIT_DISCONNECT, this.netname) —
-        // the "<name> disconnected" kill-feed line (server/client.qc:1297); CHAT_DISCONNECT (s1 = name) is the
-        // registered port analogue, broadcast by the NotificationSystem NET sink (registered but never emitted).
-        NotificationSystem.Info("CHAT_DISCONNECT", p.NetName);
+        // the "<name> disconnected" notification line (server/client.qc:1297; N_CHATCON).
+        NotificationSystem.Info("QUIT_DISCONNECT", p.NetName);
 
         // QC MUTATOR_HOOKFUNCTION(lms, ClientDisconnect) → lms_RemovePlayer: rank the leaver + reshuffle the other
         // ranks (and record last-forfeiter health/armor + broadcast INFO_LMS_NOLIVES). A disconnect sets
@@ -3423,7 +3463,7 @@ public sealed class GameWorld
                 _gametypeTitleShown = false;
                 _duelTitleLeft = _duelTitleRight = "";
             }
-            NotificationSystem.Send(NotifBroadcast.All, null, MsgType.Multi, "BEGIN");
+            NotificationSystem.Send(NotifBroadcast.All, null, MsgType.Multi, "COUNTDOWN_BEGIN");
             return;
         }
 
@@ -3451,7 +3491,7 @@ public sealed class GameWorld
 
     private void BroadcastRoundStartCountdown(int round, int secondsLeft)
     {
-        if (secondsLeft <= 0) { NotificationSystem.Send(NotifBroadcast.All, null, MsgType.Multi, "BEGIN"); return; }
+        if (secondsLeft <= 0) { NotificationSystem.Send(NotifBroadcast.All, null, MsgType.Multi, "COUNTDOWN_BEGIN"); return; }
         AnnceIfEnabled("NUM_ROUNDSTART_" + secondsLeft);
         NotificationSystem.Send(NotifBroadcast.All, null, MsgType.Center, "COUNTDOWN_ROUNDSTART", round + 1, secondsLeft);
     }
@@ -3659,6 +3699,7 @@ public sealed class GameWorld
             // ---- the remaining team / objective modes ----
             case Ctf ctf:
                 ctf.Activate();
+                ctf.ChoiceStateProvider = Commands is not null ? Commands.GetChoiceState : null;
                 Scores.TeamScoreSource = ctf.GetTeamCaps;     // capture count is the team score
                 break;
             case Domination dom:
@@ -5251,6 +5292,8 @@ public sealed class GameWorld
 
     private void SpawnMapEntities()
     {
+        // The linked list belongs to this map, including after an editor respawn.
+        LogicGates.MagicEars = null;
         _pendingFlags.Clear();
         MapFog = AuthoredMapInfo?.Fog ?? MapFogSettings.None;
         Cts? cts = GameType as Cts;
@@ -5300,6 +5343,14 @@ public sealed class GameWorld
 
             if (SpawnFuncs.TrySpawn(cls, e))
             {
+                // A decorative rotator can have render patches but no clip geometry. The generic
+                // BSP box fallback would block the pickup inside it and push nearby players.
+                if (cls == "func_rotating" && e.Solid == Solid.Bsp
+                    && BrushModels.Any(model => model.Name == e.Model && model.Brushes.Length == 0))
+                {
+                    e.Solid = Solid.Not;
+                    Api.Entities.SetOrigin(e, e.Origin);
+                }
                 SpawnedEntityCount++;
             }
             else
@@ -5475,7 +5526,9 @@ public sealed class GameWorld
         if (f.TryGetValue("target", out var tg)) e.Target = tg;
         if (f.TryGetValue("target2", out var tg2)) e.Target2 = tg2; // QC .target2 (onslaught_link's second node ref)
         if (f.TryGetValue("killtarget", out var kt)) e.KillTarget = kt;
-        if (f.TryGetValue("message", out var msg)) e.Message = msg;
+        // The BSP tokenizer preserves backslashes. Decode mapper-authored breaks here, before
+        // triggers, doors and target_print send their text through the raw centerprint channel.
+        if (f.TryGetValue("message", out var msg)) e.Message = msg.Replace("\\n", "\n");
         if (f.TryGetValue("model", out var mdl)) e.Model = mdl;
         if (f.TryGetValue("spawnflags", out var sf) && int.TryParse(sf, out int sfi)) e.SpawnFlags = sfi;
         // QC .new_toys (new_toys/sv_new_toys.qc:109): a weapon_* entity's map-authored New-Toys replacement list

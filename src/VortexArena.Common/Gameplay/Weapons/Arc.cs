@@ -219,7 +219,7 @@ public sealed class Arc : Weapon
             // self-reschedules every bolt_refire for each remaining bolt.
             if (PrepareAttack(actor, slot, fire, attackTime: 0f))
             {
-                bool unlimited = actor.UnlimitedAmmo || (actor.Items & (1 << 0)) != 0; // IT_UNLIMITED_AMMO
+                bool unlimited = HasUnlimitedAmmo(actor);
                 // QC arc.qc:603-609: re-check ammo at the gate; bail (switch away) if dry and not unlimited.
                 if (!CheckAmmoSecondary(actor) && !unlimited)
                 {
@@ -393,7 +393,7 @@ public sealed class Arc : Weapon
         // coefficient = frametime, clamped by remaining ammo (rootammo per second).
         float coefficient = Api.Clock.FrameTime;
         float rootAmmo = burst ? Beam.BurstAmmo : Beam.Ammo;
-        if (rootAmmo > 0f)
+        if (rootAmmo > 0f && !HasUnlimitedAmmo(actor))
         {
             float cur = actor.GetResource(AmmoType);
             coefficient = MathF.Min(coefficient, cur / rootAmmo);

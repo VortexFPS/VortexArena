@@ -132,6 +132,37 @@
         "PUBLISHED IN vortex3 (2026-12-13): included in all three platform templates at tag",
         "engine-4.6.3-stable-vortex3 (Windows/macOS run 49064018511, Linux run 49067451075)."
       ]
+    },
+    {
+      "file": "godot-4.6.3-rd-ownership-after-render-thread.patch",
+      "sha256": "53e5f5354e4ff7fa0976bc54ebe88929240d7e440f5f316b0d7e6e20c5e79303",
+      "bytes": 1126,
+      "upstream": "https://github.com/godotengine/godot/pull/126350",
+      "drop_at_engine": "4.9 (PR 126350, commit 3ae9e4dd27f8, merged to master 2026-12-11 with milestone 4.9; re-check whether it is cherry-picked to 4.8.x before then)",
+      "$comment": [
+        "Backport of godotengine/godot#126350 (fixes #119000). In RenderingServerDefault::finish(), after the",
+        "wait for the render thread to exit, the main thread calls RenderingDevice::make_current() to take",
+        "the device back - the shutdown mirror of _assign_mt_ids, which hands it TO the render thread at start.",
+        "Adaptation vs upstream: no #ifdef RD_ENABLED, because 4.6.3's _assign_mt_ids uses RenderingDevice",
+        "unguarded in the same file (upstream added that guard later, commit 3d195b099ed9).",
+        "",
+        "WHY: under thread_model=2 (project.godot) the display server's destructor (Windows:",
+        "~DisplayServerWindows -> memdelete(rendering_device)) runs ~RenderingDevice -> finalize() on the",
+        "MAIN thread while render_thread_id still names the exited render thread, so finalize's",
+        "ERR_RENDER_THREAD_GUARD fails and it returns before freeing anything. A threaded run ends with",
+        "'ERROR: This function (finalize) can only be called from the render thread.' (rendering_device.cpp:7470)",
+        "followed by 'WARNING: ObjectDB instances leaked at exit'. Measured 2026-12-20 (Debug, --verbose,",
+        "solarium, 4 bots): both appear, with 2 leaked instances, on a normal run; neither appears under",
+        "--render-thread safe, which keeps the RD on the main thread throughout.",
+        "",
+        "CROSS-PLATFORM (servers/rendering/), and so is the bug: every RD display server frees the device on",
+        "the main thread after finish(). NO binary marker: it adds no symbol or string. Verify behaviourally:",
+        "run any release build to the main menu, quit, and check that neither line above is printed.",
+        "",
+        "NOT YET PUBLISHED. Added 2026-12-20, after vortex3; no template in template.platforms carries it.",
+        "It ships with the next rebuild (vortex4). Until then the shipped engine still prints both lines -",
+        "harmless at exit, but noise that hides real shutdown errors."
+      ]
     }
   ],
   "unpinned_presets": {

@@ -105,8 +105,11 @@ common/physics_jitter_fix=0.0
 ; from the 4.6.3 source: ~DisplayServerWindows (display_server_windows.cpp:7735) memdeletes the RenderingDevice
 ; on the MAIN thread; ~RenderingDevice (rendering_device.cpp:8422) calls finalize(), whose render-thread guard
 ; fails because make_current() (:8418) handed the device to the render thread - so finalize returns before
-; freeing anything (the likely source of the leak too: both vanish together). Only an engine patch can fix it,
-; e.g. rendering_device->make_current() before that memdelete, once the render thread has exited.
+; freeing anything (the likely source of the leak too: both vanish together). That supersedes the godot#104263
+; attribution above. FIXED IN THE ENGINE PATCH SET, NOT YET IN A SHIPPED TEMPLATE:
+; tools/engine-patches/godot-4.6.3-rd-ownership-after-render-thread.patch backports godot#126350, which has
+; RenderingServerDefault::finish() take the device back on the main thread once the render thread has exited.
+; Both lines keep printing until a template rebuilt from that patch set (vortex4) is pinned.
 driver/threads/thread_model=2
 ; (perf 2026-08-03) DEPTH PREPASS OFF. It re-records the ENTIRE opaque render list a second time
 ; (render_forward_clustered.cpp runs _render_list_with_draw_list over RENDER_LIST_OPAQUE for PASS_MODE_DEPTH,

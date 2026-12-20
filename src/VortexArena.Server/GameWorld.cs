@@ -1537,7 +1537,7 @@ public sealed class GameWorld
         }
 
         // Voting: a passed vote runs its command back through the command bus; voter count = connected humans.
-        Voting.SetVoterCountSource(() => Clients.PlayerCount);
+        Voting.SetVoterCountSource(() => Clients.HumanCount);
         Voting.VotePassed = cmd => Commands.Execute(cmd, isServerConsole: true);
         Voting.Roster = () => Clients.Players;
         Voting.FindPlayer = FindPlayerByNameOrIndex;
@@ -5043,10 +5043,11 @@ public sealed class GameWorld
 
             // QC MapVote_Think → GameTypeVote_Start: when sv_vote_gametype is set, run a pre-map gametype
             // ballot before starting the map vote. (sv_vote_gametype defaults to 0, so this is opt-in.)
-            if (Cvars.Bool("sv_vote_gametype") && Clients.PlayerCount > 0 && !_gametypeVoteApplied)
+            // Only real (non-bot) clients can vote (QC FOREACH_CLIENT(IS_REAL_CLIENT(it))).
+            if (Cvars.Bool("sv_vote_gametype") && Clients.HumanCount > 0 && !_gametypeVoteApplied)
             {
                 string currentGt = GameType?.NetName ?? DefaultGameType;
-                MapVote.StartGametype(Clients.PlayerCount, currentGt);
+                MapVote.StartGametype(Clients.HumanCount, currentGt);
                 if (MapVote.Finished)
                 {
                     // Degenerate: 0 or 1 available gametypes — apply immediately and fall through to map vote.
@@ -5065,7 +5066,7 @@ public sealed class GameWorld
         // ---- a vote is running: tick it and apply when it finishes ----
         if (MapVote.Running)
         {
-            MapVote.Tick();
+            MapVote.Tick(Clients.HumanCount);
             return;
         }
         if (MapVote.Finished && !_mapChangeApplied)
@@ -5155,7 +5156,7 @@ public sealed class GameWorld
     private void StartMapVoteOrRotation()
     {
         int requestedMaps = Cvars.Int("g_maplist_votable");
-        if (requestedMaps > 0 && Clients.PlayerCount > 0)
+        if (requestedMaps > 0 && Clients.HumanCount > 0)
         {
             Rotation.Init(MapName);
             var ballot = Rotation.BuildBallot(MapVoting.MapSlotLimit(requestedMaps, Cvars.Bool("g_maplist_votable_abstain")));
@@ -5167,7 +5168,7 @@ public sealed class GameWorld
                 var suggestions = Commands.MapSuggestions
                     .Select(s => (s.Map, s.Suggester))
                     .ToList();
-                MapVote.Start(ballot, Clients.PlayerCount, Cvars.FloatOr("g_maplist_votable_timeout", 30f), suggestions);
+                MapVote.Start(ballot, Clients.HumanCount, Cvars.FloatOr("g_maplist_votable_timeout", 30f), suggestions);
                 return; // the vote runs; Tick resolves it on the next frame
             }
             // a degenerate ballot (0/1 candidate) — fall through to the rotation pick.

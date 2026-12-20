@@ -2436,7 +2436,8 @@ public sealed partial class Commands
         // re-routes the abstain slot), so just translate the 1-based impulse to the 0-based candidate index.
         if (_world.MapVote.Running)
         {
-            _world.MapVote.CastVote(caller, imp - 1);
+            if (!caller.IsBot)
+                _world.MapVote.CastVote(caller, imp - 1);
             return true;
         }
         // QC ImpulseCommands: no impulses while the match is stopped (game_stopped) or while the game is FROZEN

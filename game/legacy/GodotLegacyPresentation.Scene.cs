@@ -1132,7 +1132,7 @@ public sealed partial class GodotLegacyPresentation
             int first = Math.Max(0, range.FirstFace), end = (int)Math.Min((long)range.FirstFace + range.FaceCount, faces.Length);
             for (int i = 0; i < faces.Length; i++)
                 faces[i] = i >= first && i < end ? bsp.Faces[i] : bsp.Faces[i] with { Type = VortexArena.Formats.Bsp.BspFaceType.Flare, IndexCount = 0, VertexCount = 0 };
-            if (end > first)
+            if (end > first && s_memberwiseClone is not null && s_bspFaces is not null)
             {
                 VortexArena.Formats.Bsp.BspData view = (VortexArena.Formats.Bsp.BspData)s_memberwiseClone.Invoke(bsp, null)!;
                 s_bspFaces.SetValue(view, faces);

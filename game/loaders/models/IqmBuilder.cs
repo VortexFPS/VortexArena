@@ -523,7 +523,7 @@ public static class IqmBuilder
             arrays[(int)Mesh.ArrayType.Vertex] = positions;
             arrays[(int)Mesh.ArrayType.Normal] = normals;
             arrays[(int)Mesh.ArrayType.TexUV] = uvs;
-            if (skinned)
+            if (skinned && bones is not null && weights is not null)
             {
                 arrays[(int)Mesh.ArrayType.Bones] = bones;
                 arrays[(int)Mesh.ArrayType.Weights] = weights;

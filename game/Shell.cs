@@ -1137,7 +1137,7 @@ public partial class Shell : Node
         if (IsUnattended)
         {
             Log.Severe($"[Shell] connection to '{target}' failed: {reason}; exiting (nothing here can prompt).");
-            GetTree().Quit(1);
+            VortexArena.Main.Quit(GetTree(), 1);
             return;
         }
 
@@ -1398,7 +1398,7 @@ public partial class Shell : Node
             Log.Severe($"[Shell] legacy connection to '{target}' failed: {reason}; exiting (nothing here can prompt).");
             // Close the socket before the tree goes down, so the server sees a disconnect rather than a timeout.
             TeardownGame();
-            GetTree().Quit(1);
+            VortexArena.Main.Quit(GetTree(), 1);
             return;
         }
 
@@ -1425,7 +1425,7 @@ public partial class Shell : Node
             Log.Warn($"[Shell] legacy_menu: {problem}");
             _console.Print(problem);
             if (IsUnattended && BootLegacyMenu)
-                GetTree().Quit(1);
+                VortexArena.Main.Quit(GetTree(), 1);
             return;
         }
         Log.Info($"[Shell] starting the Xonotic menu program (data {dataDir}).");
@@ -1466,7 +1466,7 @@ public partial class Shell : Node
         if (reason is not null && IsUnattended)
         {
             Log.Severe($"[Shell] the Xonotic menu stopped: {reason}; exiting (nothing here can prompt).");
-            GetTree().Quit(1);
+            VortexArena.Main.Quit(GetTree(), 1);
             return;
         }
         ReturnToMainMenu();
@@ -1544,7 +1544,7 @@ public partial class Shell : Node
             if (IsUnattended)
             {
                 Log.Severe("[Shell] cannot host without a port; exiting (DS-4 exit 2 = UDP port in use).");
-                GetTree().Quit(HostPortInUseExit);
+                VortexArena.Main.Quit(GetTree(), HostPortInUseExit);
                 return;
             }
 

@@ -78,11 +78,13 @@ internal sealed partial class NightVisionOverlay : Control
 
         var noiseShader = new Shader { Code = NoiseShader };
         _background = new ShaderMaterial { Shader = noiseShader };
-        _background.SetShaderParameter(NoiseTexture, TextureCache.Get("gfx/nightvision-bg"));
+        if (TextureCache.Get("gfx/nightvision-bg") is { } bgTex)
+            _background.SetShaderParameter(NoiseTexture, bgTex);
         AddLayer("BackgroundNoise", _background);
 
         _foreground = new ShaderMaterial { Shader = noiseShader };
-        _foreground.SetShaderParameter(NoiseTexture, TextureCache.Get("gfx/nightvision-fg"));
+        if (TextureCache.Get("gfx/nightvision-fg") is { } fgTex)
+            _foreground.SetShaderParameter(NoiseTexture, fgTex);
         AddLayer("ForegroundNoise", _foreground);
     }
 

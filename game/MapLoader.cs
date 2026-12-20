@@ -3789,7 +3789,7 @@ public static class MapLoader
                 // DP fog string: "<density> <r> <g> <b> [alpha] [start] [end] [...]" (density first, then
                 // colour 0..1, then max-opacity alpha, then the start/end distances). See cl_parse.c (sscanf)
                 // + gl_rmain.c R_BuildFogTexture.
-                var parts = fog.Split((char[])null, StringSplitOptions.RemoveEmptyEntries);
+                var parts = fog.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
                 if (parts.Length >= 1)
                 {
                     hasFog = true;
@@ -3898,7 +3898,7 @@ public static class MapLoader
 
     private static NVec3 ParseVec3(string s)
     {
-        var parts = s.Split((char[])null, StringSplitOptions.RemoveEmptyEntries);
+        var parts = s.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
         float x = parts.Length > 0 ? ParseFloat(parts[0]) : 0f;
         float y = parts.Length > 1 ? ParseFloat(parts[1]) : 0f;
         float z = parts.Length > 2 ? ParseFloat(parts[2]) : 0f;

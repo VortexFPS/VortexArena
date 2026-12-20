@@ -101,6 +101,56 @@ public partial class Hud : CanvasLayer
     private double _shakeClock;
 
     private readonly List<HudPanel> _panels = new();
+    private readonly List<PanelEntry> _panelEntries = new();
+    private readonly List<HudPanel> _cachedPanels = new();
+    private readonly record struct PanelEntry(
+        HudPanel Panel,
+        bool SelfManaged,
+        bool StartHidden,
+        bool CanBeOff,
+        bool IsMain,
+        bool WithScoreboard,
+        bool DrawsWithOwnAlpha,
+        bool IsDynamic,
+        bool RedrawEveryFrame);
+    private SubViewport? _hudCacheVp;
+    private HudCacheBlit? _hudCacheBlit;
+    private bool _hudCacheActive;
+    private ulong _lastHudCacheHash;
+    private Vector2I _lastHudCacheSize;
+    private int _hudCacheFrames;
+    private int _hudCacheRenders;
+    private static readonly bool s_hudCacheDiag = System.Environment.GetEnvironmentVariable("VORTEX_GPU_PASSES") == "1";
+
+    // Panels that use special blend modes (Add or hint_screen_texture), redraw every frame, or draw nothing
+    // live directly on the Hud CanvasLayer; pure blend_mix panels live inside _hudCacheVp and composite with PremultAlpha.
+    private static bool ShouldBypassHudCache(HudPanel panel)
+        => panel is CrosshairPanel or RadarPanel or VehicleHud or ShownamesPanel;
+
+    private sealed partial class HudCacheBlit : Control
+    {
+        public Texture2D? Texture;
+        public readonly List<Rect2> Regions = new();
+        public bool FullScreen;
+
+        public override void _Draw()
+        {
+            if (Texture is null) return;
+            Vector2 sz = Size;
+            if (sz.X <= 0f || sz.Y <= 0f) return;
+            if (FullScreen)
+            {
+                DrawTextureRect(Texture, new Rect2(Vector2.Zero, sz), false);
+                return;
+            }
+            for (int i = 0; i < Regions.Count; i++)
+            {
+                Rect2 r = Regions[i];
+                if (r.Size.X > 0f && r.Size.Y > 0f)
+                    DrawTextureRectRegion(Texture, r, r);
+            }
+        }
+    }
 
     // Panels that drive their OWN Visible + redraw in their own _Process (port extras) — the manager only
     // refreshes their cvar layout, it never sets their Visible (else it would fight them frame-to-frame).
@@ -130,10 +180,57 @@ public partial class Hud : CanvasLayer
 
     public override void _Ready()
     {
+        // Build the dirty-driven transparent SubViewport cache for pure blend_mix HUD panels ONLY when enabled
+        // (r_hud_cache 1) or auto-enabled on software rasterizers. On hardware GPUs live combat updates health/
+        // armor/weapons frequently enough that a second full-res SubViewport pass + PremultAlpha blit regresses
+        // both average FPS (-27% at 320p, -2.3x at 1440p) and 1% lows; direct CanvasLayer drawing is much faster.
+        string hcRaw = global::VortexArena.Game.Menu.MenuState.Cvars.GetString("r_hud_cache");
+        if (!string.IsNullOrWhiteSpace(hcRaw))
+        {
+            _hudCacheActive = global::VortexArena.Game.Menu.MenuState.Cvars.GetFloat("r_hud_cache") != 0f;
+        }
+        else
+        {
+            string adapter = RenderingServer.GetVideoAdapterName() ?? string.Empty;
+            _hudCacheActive = adapter.Contains("llvmpipe", StringComparison.OrdinalIgnoreCase)
+                           || adapter.Contains("swiftshader", StringComparison.OrdinalIgnoreCase)
+                           || adapter.Contains("softpipe", StringComparison.OrdinalIgnoreCase);
+        }
+        if (_hudCacheActive)
+        {
+            Vector2 initSize = GetViewport().GetVisibleRect().Size;
+            _lastHudCacheSize = new Vector2I(Math.Max(1, (int)initSize.X), Math.Max(1, (int)initSize.Y));
+            _hudCacheVp = new SubViewport
+            {
+                Name = "HudCacheViewport",
+                TransparentBg = true,
+                Disable3D = true,
+                GuiDisableInput = true,
+                AudioListenerEnable2D = false,
+                AudioListenerEnable3D = false,
+                PhysicsObjectPicking = false,
+                Size = _lastHudCacheSize,
+                RenderTargetClearMode = SubViewport.ClearMode.Always,
+                RenderTargetUpdateMode = SubViewport.UpdateMode.Once,
+            };
+            AddChild(_hudCacheVp);
+
+            _hudCacheBlit = new HudCacheBlit
+            {
+                Name = "HudCacheBlit",
+                MouseFilter = Control.MouseFilterEnum.Ignore,
+                Texture = _hudCacheVp.GetTexture(),
+                Material = new CanvasItemMaterial { BlendMode = CanvasItemMaterial.BlendModeEnum.PremultAlpha },
+            };
+            _hudCacheBlit.SetAnchorsPreset(Control.LayoutPreset.FullRect);
+            AddChild(_hudCacheBlit);
+        }
+
         // The HUD dock background draws behind every panel (QC draws it before the panel walk). Add it FIRST so
         // it's the lowest-z child; it self-blanks while hud_dock is off (the default).
-        Dock = new HudDock { Name = "Dock" };
-        AddChild(Dock);
+        Dock = new HudDock { Name = "Dock", CacheViewport = _hudCacheVp };
+        if (_hudCacheVp is not null) _hudCacheVp.AddChild(Dock);
+        else AddChild(Dock);
 
         // Discover + create every panel (QC registered them at load). Reflection runs once (HudRegistry).
         foreach (Type t in HudRegistry.PanelTypes)
@@ -211,12 +308,69 @@ public partial class Hud : CanvasLayer
     private int _pongKeys;
     private int _pongKeysOld = -1;
 
-    public override void _Process(double delta)
+    // ---- the redraw cap (hud_redraw_maxfps) ----
+    private long _redrawInterval;        // Stopwatch ticks between redraws of one panel; 0 = every frame
+    private long _redrawIntervalReadAt;  // when the cvar and the display were last asked
+    private bool _redrawIntervalKnown;
+
+    /// <summary>
+    /// The least time between two redraws of one panel, in <c>Stopwatch</c> ticks; 0 for no cap.
+    /// <c>hud_redraw_maxfps</c>: 0 (the default) follows the display - its refresh rate, and 240 when the
+    /// display reports none; a positive number is that many redraws a second; a negative number is no cap,
+    /// which is what the HUD did before. Read once a second: the refresh-rate query is a round trip to the
+    /// display server on some platforms.
+    /// </summary>
+    private long RedrawIntervalTicks(long now)
+    {
+        if (_redrawIntervalKnown && now - _redrawIntervalReadAt < System.Diagnostics.Stopwatch.Frequency)
+            return _redrawInterval;
+        _redrawIntervalKnown = true;
+        _redrawIntervalReadAt = now;
+        var cvars = global::VortexArena.Game.Menu.MenuState.Cvars;
+        float want = string.IsNullOrWhiteSpace(cvars.GetString("hud_redraw_maxfps")) ? 0f : cvars.GetFloat("hud_redraw_maxfps");
+        double hz;
+        if (want < 0f)
+            return _redrawInterval = 0;
+        if (want > 0f)
+            hz = want;
+        else
+        {
+            hz = DisplayServer.ScreenGetRefreshRate();
+            if (!(hz > 1.0)) hz = 240.0;      // unknown (or NaN): assume a fast monitor rather than a slow one
+            else if (hz < 60.0) hz = 60.0;
+        }
+        // A hair under the period, so a game running AT the cap redraws every frame instead of every other one.
+        return _redrawInterval = (long)(System.Diagnostics.Stopwatch.Frequency / hz * 0.9);
+    }
+
+    private int _hmCvarVer = int.MinValue;
+    private bool _cvHudConfigure;
+    private float _cvFollow;
+    private float _cvFollowScale = DefFollowScale;
+    private System.Numerics.Vector3 _cvFollowScaleXyz = System.Numerics.Vector3.One;
+    private Vector2 _cachedViewport;
+    private Vector2 _lastOffset;
+    private Vector2 _lastScale = Vector2.One;
+
+    public override void _Process(double delta) => TickFrame(delta);
+
+    public void TickFrame(double delta)
     {
         using var _hudScope = VortexArena.Game.Client.FrameProfiler.Scope("hud.mgr");
 
-        SyncSkin();
-        Vector2 vp = GetViewport().GetVisibleRect().Size;
+        int hmCvarVer = global::VortexArena.Game.Menu.MenuState.Cvars.ChangeVersion;
+        if (hmCvarVer == 0 || hmCvarVer != _hmCvarVer)
+        {
+            _hmCvarVer = hmCvarVer;
+            _cvHudConfigure = global::VortexArena.Game.Menu.MenuState.Cvars.GetFloat("_hud_configure") != 0f;
+            _cvFollow = CvarOr("hud_dynamic_follow", DefFollow);
+            _cvFollowScale = CvarOr("hud_dynamic_follow_scale", DefFollowScale);
+            _cvFollowScaleXyz = CvarVec3("hud_dynamic_follow_scale_xyz", System.Numerics.Vector3.One);
+            SyncSkin();
+        }
+        if (_cachedViewport.X <= 0f || _cachedViewport.Y <= 0f)
+            _cachedViewport = GetViewport().GetVisibleRect().Size;
+        Vector2 vp = _cachedViewport;
         float fade = Mathf.Clamp(HudFadeAlpha, 0f, 1f);
         float sbFade = Mathf.Clamp(ScoreboardFade, 0f, 1f);
 
@@ -228,6 +382,7 @@ public partial class Hud : CanvasLayer
             Dock.TeamColor = Player is { } dp && VortexArena.Common.Gameplay.Scoring.GameScores.Teamplay
                 ? HudDock.TeamRgb((int)dp.Team)
                 : (Color?)null;
+            Dock.TickFrame(delta);
         }
 
         // Resolve the local player's colormap shirt/pants + team colors once per frame (QC HUD_Panel_GetColor's
@@ -269,8 +424,17 @@ public partial class Hud : CanvasLayer
         // Offset/Scale (one move/scale, all panels follow). Combined with the shake offset above.
         ComputeDynamicFollow(vp, out Vector2 followShift, out Vector2 followScale);
 
-        Offset = new Vector2(shake.X, shake.Y) + followShift;
-        Scale = followScale;
+        Vector2 targetOffset = new Vector2(shake.X, shake.Y) + followShift;
+        if (_lastOffset != targetOffset)
+        {
+            _lastOffset = targetOffset;
+            Offset = targetOffset;
+        }
+        if (_lastScale != followScale)
+        {
+            _lastScale = followScale;
+            Scale = followScale;
+        }
 
         // hud_panel_<id> show gate (QC HUD_Panel_CheckFlags + each panel's top-of-draw enable test): resolve the
         // live gametype/observer/configure context once, then let each user-toggleable panel decide whether its
@@ -281,7 +445,7 @@ public partial class Hud : CanvasLayer
         var showCtx = new HudShowContext(
             RaceOrCts: gametype is "rc" or "cts",
             Observing: Observing,
-            Configuring: global::VortexArena.Game.Menu.MenuState.Cvars.GetFloat("_hud_configure") != 0f);
+            Configuring: _cvHudConfigure);
 
         // HUD configure-mode entry/exit edge (QC HUD_Configure_Frame pokes every panel's update_time on entry):
         // re-resolve + repaint every panel so the editor-mode bg/alpha overrides (HudPanel.Resolve) apply the
@@ -289,13 +453,13 @@ public partial class Hud : CanvasLayer
         // layer re-shows them when their data next demands it). Editor-gated only; no normal-draw behavior.
         if (showCtx.Configuring != _configuringPrev)
         {
-            foreach (HudPanel p in _panels)
+            for (int i = 0; i < _panelEntries.Count; i++)
             {
-                p.InvalidateConfig();
-                p.QueueRedraw();
-                if (!showCtx.Configuring && StartHiddenIds.Contains(p.PanelId)
-                    && p.ConfigFlags.HasFlag(PanelConfig.Main))
-                    p.Visible = false;
+                PanelEntry pe = _panelEntries[i];
+                pe.Panel.InvalidateConfig();
+                pe.Panel.QueueRedraw();
+                if (!showCtx.Configuring && pe.StartHidden && pe.IsMain)
+                    pe.Panel.Visible = false;
             }
             _configuringPrev = showCtx.Configuring;
         }
@@ -307,49 +471,61 @@ public partial class Hud : CanvasLayer
         // overriding HudPanel.DriveFrame. Runs BEFORE the visibility/redraw gating below so a panel whose
         // animation drives its own NeedsRedraw sees this frame's clock — and, unlike the old per-node
         // callback, it keeps ticking on the same schedule whether or not the panel ends up visible.
-        foreach (HudPanel p in _panels)
-            p.DriveFrame(delta);
+        for (int i = 0; i < _panelEntries.Count; i++)
+            _panelEntries[i].Panel.DriveFrame(delta);
 
-        foreach (HudPanel p in _panels)
+        long nowTicks = System.Diagnostics.Stopwatch.GetTimestamp();
+        long redrawInterval = RedrawIntervalTicks(nowTicks);
+
+        for (int i = 0; i < _panelEntries.Count; i++)
         {
+            PanelEntry pe = _panelEntries[i];
+            HudPanel p = pe.Panel;
+
             // Port extras own their visibility/redraw — just keep their cvar layout fresh (full-viewport).
-            if (SelfManaged.Contains(p.GetType()))
+            if (pe.SelfManaged)
             {
                 p.LoadConfig(vp, 1f, 1f);
                 continue;
             }
 
             // Apply the cvar show gate to user-toggleable panels (PANEL_CONFIG_CANBEOFF).
-            if (p.ConfigFlags.HasFlag(PanelConfig.CanBeOff))
+            bool vis = p.Visible;
+            if (pe.CanBeOff)
             {
                 if (!p.ResolveVisible(showCtx))
                 {
-                    if (p.Visible) p.Visible = false; // cvar / show-mode says off → hide, regardless of data
+                    if (vis) p.Visible = false; // cvar / show-mode says off → hide, regardless of data
                     continue;
                 }
                 // cvar permits showing: assert Visible for the always-on panels; net/event-gated panels keep the
                 // net layer's data-driven Visible (it runs this frame in the parent's _Process, before this child's).
-                if (!StartHiddenIds.Contains(p.PanelId) && !p.Visible)
+                if (!pe.StartHidden && !vis)
+                {
                     p.Visible = true;
+                    vis = true;
+                }
                 // HUD configure mode shows EVERY editable panel (Base draws all registered MAIN panels with
                 // forced backgrounds while _hud_configure) — assert per frame because the net layer re-hides
                 // its event panels (no vote/race running) each frame in the parent's _Process.
-                else if (showCtx.Configuring && !p.Visible && StartHiddenIds.Contains(p.PanelId)
-                         && p.ConfigFlags.HasFlag(PanelConfig.Main))
+                else if (showCtx.Configuring && !vis && pe.StartHidden && pe.IsMain)
+                {
                     p.Visible = true;
+                    vis = true;
+                }
             }
 
-            if (!p.Visible) continue;
+            if (!vis) continue;
 
             // Non-scoreboard panels fade out as the scoreboard fades in (QC panel_fade_alpha).
-            float panelFade = p.ShowFlags.HasFlag(PanelShow.WithScoreboard) ? 1f : 1f - sbFade;
+            float panelFade = pe.WithScoreboard ? 1f : 1f - sbFade;
 
             // (R8) While the scoreboard is fully up a non-WithScoreboard panel renders at ~0 alpha. Each panel's
             // NeedsRedraw carries the fade alpha, so it has already drawn its final near-transparent frame on the
             // way down; stop re-resolving (LoadConfig) and re-recording it entirely until the scoreboard begins
             // closing (panelFade rises). Crosshair-style panels draw with their OWN alpha (crosshair_alpha), not
             // panelFade, so they must keep updating — never skip those.
-            if (panelFade <= 0.004f && !p.DrawsWithOwnAlpha)
+            if (panelFade <= 0.004f && !pe.DrawsWithOwnAlpha)
                 continue;
 
             p.LoadConfig(vp, fade, panelFade);
@@ -363,18 +539,123 @@ public partial class Hud : CanvasLayer
                 continue;
             }
 
-            // Re-record the canvas item only when the panel's displayed content actually changed (3.2-3) — most
-            // dynamic panels return true (animate every frame), but the value readouts (timer/race timer/health/
-            // armor/ammo/weapons) gate on an actual change so we don't re-run DrawPanel 160×/s for static content.
-            if (p.IsDynamic && p.NeedsRedraw())
+            // Re-record the canvas item only when the panel's displayed content actually changed (3.2-3).
+            if (!pe.IsDynamic)
+                continue;
+            if (redrawInterval > 0 && !pe.RedrawEveryFrame && nowTicks - p.RedrawQueuedAt < redrawInterval)
+                continue;
+            if (p.NeedsRedraw())
+            {
+                p.RedrawQueuedAt = nowTicks;
                 p.QueueRedraw();
+            }
         }
 
         // Tick the configure-mode editor (QC HUD_Configure_Frame + HUD_Panel_Mouse + the PostDraw scheduling).
         // Runs after the panel loop so it sees this frame's resolved layout; it self-gates on _hud_configure.
-        ConfigEditor.Update(vp, fade);
+        ConfigEditor.Update(vp, fade, showCtx.Configuring);
+
+        UpdateHudCache(vp, showCtx.Configuring);
 
         DrivePongKeys();
+    }
+
+    private void UpdateHudCache(Vector2 vp, bool configuring)
+    {
+        if (!_hudCacheActive || _hudCacheVp is null || _hudCacheBlit is null)
+            return;
+
+        int w = Math.Max(1, (int)MathF.Ceiling(vp.X));
+        int h = Math.Max(1, (int)MathF.Ceiling(vp.Y));
+        var vpSize = new Vector2I(w, h);
+        bool resized = vpSize != _lastHudCacheSize;
+        if (resized)
+        {
+            _lastHudCacheSize = vpSize;
+            _hudCacheVp.Size = vpSize;
+        }
+
+        // Hash every cached panel's visibility, bounds, alphas, and the global panel-redraw version.
+        ulong hash = 14695981039346656037UL;
+        static ulong Mix(ulong a, ulong b) => (a ^ b) * 1099511628211UL;
+        static ulong F(float f) => (ulong)(uint)BitConverter.SingleToInt32Bits(f);
+        hash = Mix(hash, HudPanel.HudDirtyVersion);
+        hash = Mix(hash, ((ulong)(uint)w << 32) | (uint)h);
+        bool dockVis = Dock is { Visible: true };
+        hash = Mix(hash, dockVis ? 1UL : 0UL);
+        hash = Mix(hash, configuring ? 1UL : 0UL);
+
+        for (int i = 0; i < _cachedPanels.Count; i++)
+        {
+            HudPanel p = _cachedPanels[i];
+            if (!p.Visible) continue;
+            bool hasContent = configuring || p.HasVisibleContent;
+            if (!hasContent) continue;
+            Rect2 r = p.PanelRect;
+            hash = Mix(hash, (ulong)(uint)i);
+            hash = Mix(hash, F(r.Position.X) | (F(r.Position.Y) << 32));
+            hash = Mix(hash, F(r.Size.X) | (F(r.Size.Y) << 32));
+            hash = Mix(hash, F(p.LastBgAlpha) | (F(p.LastFgAlpha) << 32));
+        }
+
+        if (s_hudCacheDiag)
+        {
+            _hudCacheFrames++;
+            if (_hudCacheFrames is 50 or 120 or 240)
+                GD.Print($"[HudCache f={_hudCacheFrames}] renders={_hudCacheRenders}/{_hudCacheFrames} regions={_hudCacheBlit.Regions.Count} full={_hudCacheBlit.FullScreen} lastDirty={HudPanel.LastDirtyPanelName ?? "none"}");
+        }
+
+        if (!resized && !configuring && hash == _lastHudCacheHash)
+            return;
+
+        _hudCacheRenders++;
+        _lastHudCacheHash = hash;
+        _hudCacheVp.RenderTargetUpdateMode = SubViewport.UpdateMode.Once;
+
+        // Rebuild tight, guaranteed non-overlapping blit rectangles so transparent center pixels are never
+        // alpha-blended AND overlapping semi-transparent panel edges are never double-blended.
+        _hudCacheBlit.FullScreen = dockVis || configuring;
+        _hudCacheBlit.Regions.Clear();
+        if (!_hudCacheBlit.FullScreen)
+        {
+            var vpRect = new Rect2(Vector2.Zero, new Vector2(w, h));
+            var regs = _hudCacheBlit.Regions;
+            for (int i = 0; i < _cachedPanels.Count; i++)
+            {
+                HudPanel p = _cachedPanels[i];
+                if (!p.Visible || !p.HasVisibleContent) continue;
+                Rect2 r = p.PanelRect;
+                if (r.Size.X <= 0f || r.Size.Y <= 0f) continue;
+                // Pad by 8px to cover panel borders, drop shadows, and slight text overhang.
+                r = r.Grow(8f).Intersection(vpRect);
+                if (r.Size.X > 0f && r.Size.Y > 0f)
+                    regs.Add(r);
+            }
+            // Merge any overlapping rects into their union so PremultAlpha never blends any pixel twice.
+            bool merged = true;
+            while (merged && regs.Count > 1)
+            {
+                merged = false;
+                for (int i = 0; i < regs.Count && !merged; i++)
+                {
+                    for (int j = i + 1; j < regs.Count; j++)
+                    {
+                        if (regs[i].Intersects(regs[j], includeBorders: true))
+                        {
+                            regs[i] = regs[i].Merge(regs[j]);
+                            regs.RemoveAt(j);
+                            merged = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        bool anyBlit = _hudCacheBlit.FullScreen || _hudCacheBlit.Regions.Count > 0;
+        if (_hudCacheBlit.Visible != anyBlit)
+            _hudCacheBlit.Visible = anyBlit;
+        if (anyBlit)
+            _hudCacheBlit.QueueRedraw();
     }
 
     // -------------------------------------------------------------------------------------------------
@@ -396,11 +677,11 @@ public partial class Hud : CanvasLayer
         shift = Vector2.Zero;
         scale = Vector2.One;
 
-        if (CvarOr("hud_dynamic_follow", DefFollow) == 0f)
+        if (_cvFollow == 0f)
             return;
 
-        float followScale = CvarOr("hud_dynamic_follow_scale", DefFollowScale);
-        System.Numerics.Vector3 scaleXyz = CvarVec3("hud_dynamic_follow_scale_xyz", System.Numerics.Vector3.One);
+        float followScale = _cvFollowScale;
+        System.Numerics.Vector3 scaleXyz = _cvFollowScaleXyz;
 
         // QC: ofs = -cl_followmodel_ofs * scale; then per-axis remap by scale_xyz (z→x, x→y, y→z).
         System.Numerics.Vector3 src = FollowModelOffset;
@@ -458,6 +739,7 @@ public partial class Hud : CanvasLayer
 
     private void OnViewportResized()
     {
+        _cachedViewport = Vector2.Zero;
         foreach (HudPanel p in _panels) p.InvalidateConfig();
     }
 
@@ -471,10 +753,12 @@ public partial class Hud : CanvasLayer
     /// <summary>Public accessor for a discovered panel by type (the net/match layer feeds the newer panels —
     /// Score/Pickup/Chat/StrafeHud/QuickMenu/PressedKeys/MinigameHelp — that have no dedicated typed handle).
     /// Returns null if no such panel was discovered.</summary>
+    private readonly System.Collections.Generic.Dictionary<System.Type, HudPanel> _panelByType = new();
+
     public T? GetPanel<T>() where T : HudPanel
     {
-        foreach (HudPanel p in _panels)
-            if (p is T match) return match;
+        if (_panelByType.TryGetValue(typeof(T), out HudPanel? cached))
+            return (T)cached;
         return null;
     }
 
@@ -490,8 +774,30 @@ public partial class Hud : CanvasLayer
     {
         // (MouseFilter.Ignore is asserted by HudPanel._EnterTree — it is a property of being a panel, not of
         // being added by this manager. See the comment there.)
-        AddChild(panel);
+        if (_hudCacheVp is not null && !ShouldBypassHudCache(panel))
+        {
+            panel.CacheViewport = _hudCacheVp;
+            _hudCacheVp.AddChild(panel);
+            _cachedPanels.Add(panel);
+        }
+        else
+        {
+            AddChild(panel);
+        }
         _panels.Add(panel);
+        _panelByType[panel.GetType()] = panel;
+        PanelConfig cfgFlags = panel.ConfigFlags;
+        PanelShow showFlags = panel.ShowFlags;
+        _panelEntries.Add(new PanelEntry(
+            panel,
+            SelfManaged.Contains(panel.GetType()),
+            StartHiddenIds.Contains(panel.PanelId),
+            cfgFlags.HasFlag(PanelConfig.CanBeOff),
+            cfgFlags.HasFlag(PanelConfig.Main),
+            showFlags.HasFlag(PanelShow.WithScoreboard),
+            panel.DrawsWithOwnAlpha,
+            panel.IsDynamic,
+            panel.RedrawEveryFrame));
     }
 
     private void ApplyPlayer()
@@ -509,8 +815,12 @@ public partial class Hud : CanvasLayer
 
     private void DrivePongKeys()
     {
+        if (PongMoveSink is null && _pongKeysOld == 0)
+            return;
+        if (Minigame?.Session is not { } s && _pongKeysOld == 0)
+            return;
         bool pongShown = PongMoveSink is not null
-            && Minigame is { Visible: true, Session: { } s } && s.Game.NetName == "pong"
+            && Minigame is { Session: { } ms } && ms.Game.NetName == "pong" && Minigame.Visible
             && (MinigameMenu is null || !MinigameMenu.Visible);
 
         int keys = 0;

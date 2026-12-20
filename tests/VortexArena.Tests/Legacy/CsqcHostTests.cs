@@ -647,6 +647,16 @@ public partial class CsqcHostTests
         Assert.Equal(new[] { "say hi there" }, rig.Sent);
         Assert.Equal(1, rig.Console.MenuCommands);
 
+        rig.Console.AddText("alias vno \"qc_cmd_cl handlevote no\"\nvno\n");
+        rig.Console.Execute();
+        Assert.Equal("handlevote no", rig.GlobalString("game"));
+
+        // A consent value may be reported, while other cvars and undecided values remain local.
+        rig.Console.AddText("set cl_allow_uid2name -1; sendcvar cl_allow_uid2name\n"
+            + "set cl_allow_uid2name 0; sendcvar cl_allow_uid2name; sendcvar rcon_password\n");
+        rig.Console.Execute();
+        Assert.Equal(new[] { "say hi there", "sentcvar cl_allow_uid2name \"0\"" }, rig.Sent);
+
         // Entry points are called as the local player's entity when the program has one for it.
         Assert.Equal(0, rig.GlobalInt("cmdself"));
         Assert.True(host.ConsoleCommand("direct"));
@@ -1141,6 +1151,29 @@ public partial class CsqcHostTests
         Assert.True(rig.State.WantsMouseMove);
         Assert.Equal("'320 240 0'", rig.GlobalVector("mouse").ToString());
         Assert.Equal(0.5f, rig.State.SensitivityScale);
+    }
+
+    [Fact]
+    public void ServerInfo_ReleasesPreviousLevelsCursorRequest()
+    {
+        using Rig rig = new();
+        Asm a = new();
+        a.Begin("CSQC_Init");
+        a.Call(343, a.Const(1)); // setcursormode
+        a.End();
+        rig.Load(a);
+        Assert.True(rig.State.WantsMouseMove);
+
+        rig.Handler.OnServerInfo(new DpServerInfo
+        {
+            Protocol = DpProtocol.ProtocolNumberDp7,
+            MaxClients = 8,
+            GameType = 1,
+            WorldMessage = "Trident",
+            Models = new[] { "", "maps/trident.bsp" },
+        });
+
+        Assert.False(rig.State.WantsMouseMove);
     }
 
     // ---- the frame ---------------------------------------------------------------------------------

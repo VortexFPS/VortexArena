@@ -7,6 +7,19 @@ namespace VortexArena.Formats.Materials;
 
 public static class DpWaterModel
 {
+    // Keep a linear sample inside the actual render target. Fade the displacement
+    // before it reaches the edge so the final row of texels never stretches into a band.
+    public const string SafeDistortion = """
+        vec2 dp_distort(vec2 base_uv, vec2 shift, vec2 size_px) {
+            vec2 border = 0.5 / size_px;
+            vec2 base = clamp(base_uv, border, 1.0 - border);
+            vec2 room = min(base, 1.0 - base) - border;
+            vec2 reach = room / max(abs(shift), border);
+            return clamp(base + shift * smoothstep(0.0, 2.0, min(reach.x, reach.y)), border, 1.0 - border);
+        }
+
+        """;
+
     /// <summary>Xonotic's r_water_refractdistort (xonotic-client.cfg; DarkPlaces' own default is 0.01).</summary>
     public const float XonoticRefractDistort = 0.003f;
 

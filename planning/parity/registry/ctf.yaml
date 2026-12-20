@@ -20,9 +20,9 @@ features:
     port_refs:
       - "src/VortexArena.Common/Gameplay/GameTypes/Ctf.cs:SpawnFlag"
       - "src/VortexArena.Common/Gameplay/GameTypes/Ctf.cs:SpawnNeutralFlag"
-      - "src/VortexArena.Server/GameWorld.cs:3095 (item_flag_team* sink)"
+      - "src/VortexArena.Server/GameWorld.cs:SpawnMapEntities"
     constants:
-      - { name: "FLAG_SCALE", base: "0.5625", port: "n/a (bbox hardcoded)", match: false }
+      - { name: "FLAG_SCALE", base: "0.5625", port: "0.5625", match: true }
       - { name: "flag bbox mins/maxs (vrint'd)", base: "-30 -30 -32 / 30 30 38", port: "-30 -30 -32 / 30 30 38", match: true }
       - { name: "model g_ctf_flag_<team>_model", base: "models/ctf/flags.md3", port: "models/ctf/flags.md3", match: true }
       - { name: "skin red/blue/yellow/pink/neutral", base: "0/1/2/3/4", port: "0/1/2/3/4", match: true }
@@ -37,12 +37,12 @@ features:
     intended_divergence: false
     divergence_rationale: null
     gaps:
-      - "Base flag is static at the spawn origin (no DropToFloor settle on non-fixed spawns); dropped flags now DO settle (MoveType.Toss integrator, see ctf.flag.drop_on_death)."
       - "No glow trail (g_ctf_flag_glowtrails), no dynamic team light (g_ctf_dynamiclights); EF_LOWPRECISION is set, EF_FULLBRIGHT only when g_ctf_fullbrightflags (matches Base default off)."
     verification:
+      - { kind: test, ref: "tests/VortexArena.Tests/CtfFlagPlacementTests.cs", result: pass }
       - { kind: code, ref: "Ctf.cs:SpawnFlag + GameWorld objective sink; FlagThinkEntity wired as the entity think (EntityGametypeState.SpawnObjective sets e.Think)", result: pass }
     confidence: high
-    notes: "Flag is networked as a real entity with model+skin, spawned via the BSP item_flag_team* lump bridged to ctf.SpawnFlag/SpawnNeutralFlag in GameWorld. Drop toss physics added; base-resting model still not animated. EF_FULLBRIGHT now correctly gated on g_ctf_fullbrightflags (was forced on in an earlier audit)."
+    notes: "Flag is networked as a real entity with model+skin, spawned via the BSP item_flag_team* lump bridged to Ctf.SpawnFlag after map setup. The map scale controls the model and pickup bounds. Fixed flags keep the initial lift and all others trace down before saving home. Drop toss physics added; base-resting model still not animated. EF_FULLBRIGHT now correctly gated on g_ctf_fullbrightflags (was forced on in an earlier audit)."
 
   - id: ctf.flag.touch_dispatch
     name: "On-touch state dispatch (pickup/capture/return)"

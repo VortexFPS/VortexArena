@@ -1,0 +1,771 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Vortex Arena — map editor overhaul and procedural decoration: design and implementation plan</title>
+<style>
+  :root { --bg: #0a0e15; --card: #101722; --line: #243146; --text: #dfe7f1; --dim: #9aabc2; --faint: #6b7b92; --acc: #f0731c; --info: #6db4f2; --good: #6fd08c; --warn: #ffc21a; --bad: #ff6f7b; }
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 16px/1.62 system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif; }
+  main { max-width: 1120px; margin: 0 auto; padding: 32px 24px 120px; }
+  h1 { font-size: 34px; line-height: 1.2; margin: 0 0 8px; }
+  h2 { font-size: 25px; margin: 64px 0 12px; padding-top: 16px; border-top: 1px solid var(--line); }
+  h2 .n { color: var(--acc); margin-right: 10px; }
+  h3 { font-size: 19px; margin: 34px 0 8px; }
+  h4 { font-size: 15px; margin: 22px 0 6px; color: var(--dim); text-transform: uppercase; letter-spacing: .06em; }
+  p { margin: 10px 0; } ul, ol { margin: 8px 0; padding-left: 24px; } li { margin: 4px 0; }
+  a { color: var(--info); }
+  code, .mono { font: 13.5px/1.4 ui-monospace, 'DejaVu Sans Mono', Menlo, Consolas, monospace; background: #0d141f; border: 1px solid #1c2738; border-radius: 3px; padding: 1px 5px; }
+  pre { background: #0d141f; border: 1px solid #1c2738; border-radius: 5px; padding: 12px 14px; overflow-x: auto; font: 13px/1.5 ui-monospace, 'DejaVu Sans Mono', Menlo, monospace; }
+  pre code { background: none; border: 0; padding: 0; }
+  .lede { font-size: 18px; color: var(--dim); }
+  .meta { color: var(--faint); font-size: 14px; }
+  .box { background: var(--card); border: 1px solid var(--line); border-left: 4px solid var(--acc); border-radius: 5px; padding: 12px 16px; margin: 16px 0; }
+  .box.info { border-left-color: var(--info); } .box.good { border-left-color: var(--good); } .box.warn { border-left-color: var(--warn); }
+  .box > :first-child { margin-top: 0; } .box > :last-child { margin-bottom: 0; }
+  table { border-collapse: collapse; width: 100%; margin: 14px 0; font-size: 14.5px; }
+  th, td { text-align: left; vertical-align: top; padding: 7px 10px; border-bottom: 1px solid var(--line); }
+  th { color: var(--dim); font-weight: 600; font-size: 13px; text-transform: uppercase; letter-spacing: .05em; border-bottom: 2px solid var(--line); }
+  td.id, th.id { white-space: nowrap; font-weight: 700; color: var(--acc); }
+  td.num { white-space: nowrap; text-align: right; font-variant-numeric: tabular-nums; }
+  figure { margin: 22px -120px; } @media (max-width: 1400px) { figure { margin: 22px 0; } }
+  figure img { display: block; width: 100%; height: auto; border: 1px solid var(--line); border-radius: 5px; background: #000; }
+  figcaption { color: var(--dim); font-size: 14px; margin-top: 8px; padding: 0 2px; } figcaption b { color: var(--text); }
+  .tag { display: inline-block; font-size: 12px; padding: 0 7px; border-radius: 9px; border: 1px solid var(--line); color: var(--dim); white-space: nowrap; }
+  .tag.v { border-color: #2c6a45; color: var(--good); } .tag.a { border-color: #7a6320; color: var(--warn); }
+  .kbd { display: inline-block; min-width: 22px; text-align: center; font: 600 12.5px/1.5 system-ui, sans-serif; padding: 0 6px; background: #1a2332; border: 1px solid #3a4a63; border-bottom-width: 2px; border-radius: 4px; white-space: nowrap; }
+  .toc { columns: 2; column-gap: 40px; font-size: 15px; padding-left: 20px; } .toc li { break-inside: avoid; }
+  .grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin: 16px 0; }
+  .grid figure { margin: 0; } .grid figcaption { font-size: 12.5px; margin-top: 4px; }
+  .sw { display: inline-block; width: 12px; height: 12px; border-radius: 2px; vertical-align: -1px; margin-right: 5px; border: 1px solid #0006; }
+  .opt { margin: 14px 0 20px; } .opt > b { display: block; font-size: 16px; } .opt ul { margin-top: 4px; } .opt li i { color: var(--dim); }
+  .rec { color: var(--good); font-weight: 700; } .skip { color: var(--bad); font-weight: 700; }
+  .two { display: grid; grid-template-columns: 1fr 1fr; gap: 22px; } @media (max-width: 900px) { .two { grid-template-columns: 1fr; } .toc { columns: 1; } .grid { grid-template-columns: repeat(2, 1fr); } }
+</style>
+</head>
+<body>
+<main>
+
+<h1>Map editor overhaul and procedural decoration</h1>
+<p class="lede">Design and implementation plan for making Vortex Arena's in-game map editor easy to use (a visual HUD, a Radiant-style workspace, a Minecraft-style block workspace, a settings menu) and for a system that takes any map and dresses it in a chosen style.</p>
+<p class="meta">Written 2026-12-11 · branch <code>docs/map-decoration-editor-plan</code> · folder <code>planning/map-editor-overhaul/</code> · companion to <a href="../map-editor-backlog.md">map-editor-backlog.md</a> (the ID'd work list) and <a href="../procedural-map-decoration.html">procedural-map-decoration.html</a> (the earlier decoration design, which this plan builds on and does not replace). Nothing in this plan is built yet; every picture is a mockup.</p>
+
+<h2 id="summary"><span class="n">1</span>Summary</h2>
+<div class="box">
+<p><b>The plan in one paragraph.</b> Keep the editor that exists — its map format, its undo, its networking, its tools — and put a new face and three new ways of working on top of it. The editor becomes <b>one program with five workspaces</b> that all edit the same map: <b>Blocks</b> (build with blocks, for anyone), <b>Fly</b> (today's first-person tools, now with a visual HUD), <b>Radiant</b> (four views and the keys mappers already know), <b>Decorate</b> (pick a style and the map is dressed for you, then adjust whatever you like) and <b>Play</b> (test it). A dedicated <b>Editor settings</b> menu exposes every option.</p>
+</div>
+<ul>
+  <li><b>The editor today is capable but text-only.</b> Its HUD is a right-aligned column of text and a ten-row text menu, and 65 editor options exist only as console variables with no menu <span class="tag v">verified — read <code>game/hud/EditorPanel.cs</code>, <code>EditorMenuPanel.cs</code>; counted <code>cl_editor_*</code> names with grep</span>. The work is mostly presentation and interaction, not new machinery (<a href="#today">section 2</a>).</li>
+  <li><b>The HUD gets a consistent shell</b>: workspace tabs, a tool rail with icons, a bar that shows what the tool will do, an inspector with numbers you can type over, a status bar, a hint strip showing the mouse buttons and keys that matter right now, and a label at the crosshair saying what the next click does (<a href="#shell">section 5</a>).</li>
+  <li><b>Three ways to reach any command</b>, so nothing has to be memorised: hold <span class="kbd">Q</span> for a tool wheel, right-click for a menu about the thing you are looking at, press <span class="kbd">F1</span> and type to find any tool, command or setting.</li>
+  <li><b>Radiant workspace</b>: camera plus Top, Front and Side views, mouse rules taken from NetRadiantWeb (click selects, drag in empty space makes a brush, drag inside a selection moves it, drag outside stretches the nearest side), and a NetRadiant key layout (<a href="#radiant">section 7</a>).</li>
+  <li><b>Blocks workspace</b>: 32-unit blocks, left mouse breaks, right mouse places, hold right mouse to fill a wall or floor, a hotbar and a palette. Blocks are stored as their own light-weight layer so placing one never rebuilds the whole map (<a href="#blocks">section 8</a>).</li>
+  <li><b>Decoration works in four steps</b> the user can see: the editor shows what it <i>understood</i> about the map (rooms, doorways, pillars, stairs), the user picks a <i>style</i> and a variant, <i>refines</i> anything from a whole-map slider down to one torch, and <i>finishes</i>. Every automatic choice can be overridden and the override survives re-rolls (<a href="#decorate">section 11</a>).</li>
+  <li><b>Decoration never changes where players can walk or shoot.</b> This is a hard rule with an automatic checker, because a competitive shooter cannot have scenery that looks solid and is not, or the reverse (<a href="#fair">section 11.6</a>).</li>
+  <li><b>Size</b>: 61 work items in six phases. The estimator, calibrated on this repository's own history, gives <b>about 159 hours of active build time</b> (125–203 hours) with three agents working in parallel, which is roughly <b>13 weeks at the project's normal pace</b> or about 4.4 weeks as a focused sprint (<a href="#plan">section 13</a>).</li>
+</ul>
+
+<div class="box warn">
+<p><b>Two things to know before acting on this plan.</b></p>
+<ol>
+  <li><b>The two reference tools do not state a licence.</b> The request said their code is GPL. The pages and scripts of NetRadiantWeb and of the Xonbox “Sandbox” builder carry no licence notice and no link to their own source repository <span class="tag v">verified — searched the copies downloaded on 2026-12-10 for “license”, “GPL”, “copyleft” and repository links; the only repository links point at other projects</span>. Per decision <b>O1-A</b> (<a href="#open">section 15</a>), this plan copies <b>behaviour and layout ideas only</b> (which are not protected) and no code, stylesheets or artwork, while asking the author to clarify the licence.</li>
+  <li><b>Layered textures do not currently draw.</b> The map format already stores several texture layers per face with paintable blend weights, but the mesh builder groups faces by their base material only, so the upper layers are not shown <span class="tag a">assumed — from the F1/F2 notes in <code>planning/map-editor-backlog.md</code>; not re-tested in a running client today. Settle it by painting a blend in the editor and looking</span>. Decoration depends on this, so fixing it is the first item of Phase 0.</li>
+</ol>
+</div>
+
+<h4>Contents</h4>
+<ol class="toc">
+  <li><a href="#summary">Summary</a></li>
+  <li><a href="#today">Where the editor stands today</a></li>
+  <li><a href="#research">What the two reference tools do</a></li>
+  <li><a href="#rules">Interaction rules</a></li>
+  <li><a href="#shell">One editor, five workspaces, one shell</a></li>
+  <li><a href="#fly">Fly workspace</a></li>
+  <li><a href="#radiant">Radiant workspace</a></li>
+  <li><a href="#blocks">Blocks workspace</a></li>
+  <li><a href="#tools">New tools</a></li>
+  <li><a href="#settings">Editor settings menu</a></li>
+  <li><a href="#decorate">Procedural decoration</a></li>
+  <li><a href="#code">Where the code goes</a></li>
+  <li><a href="#plan">Implementation plan and estimate</a></li>
+  <li><a href="#risks">Risks</a></li>
+  <li><a href="#open">Decisions</a></li>
+  <li><a href="#mockups">About the mockups</a></li>
+</ol>
+
+<h2 id="today"><span class="n">2</span>Where the editor stands today</h2>
+<p>The in-game editor is a game mode (“gametype”) in which you fly through the map and edit it, then press <span class="kbd">F9</span> to play it. Under the surface it is in good shape:</p>
+<ul>
+  <li><b>One text file per map</b>, the <code>.vmap</code> format, holding brushes (convex solid shapes), curved patches, entities (lights, spawn points, items, doors) and painted texture blends.</li>
+  <li><b>Every change is an “op”</b> — a small recorded action — applied through one place (<code>VmapEditSession</code>). That is what gives the editor unlimited undo and lets several people edit the same map over the network, with the server deciding the order.</li>
+  <li><b>Fourteen tools</b> (Select, Brush, Face, Edge, Vertex, Patch, Shader, Entity, Light, Paint, Waypoint, Clip, Measure, and “none”), each with modes such as Move, Rotate, Scale, Create and Paste <span class="tag v">verified — <code>src/VortexArena.Formats/Vmap/VmapEditTools.cs</code></span>.</li>
+  <li><b>Every action is also a console command</b> (<code>editor_tool</code>, <code>editor_grid</code>, <code>editor_csg</code>, …) on its own key layer, so keys can be rebound without touching the game's binds.</li>
+</ul>
+<p>What makes it hard to use is the surface:</p>
+<table>
+  <tr><th>What a newcomer hits</th><th>Why</th></tr>
+  <tr><td>Nothing on screen says what a click will do.</td><td>The HUD is text: a column listing tool, mode, grid and tips; a text line at the crosshair. No icons, no highlight of what is clickable beyond an outline.</td></tr>
+  <tr><td>Commands are found by knowing them.</td><td>The right-click menu is ten text rows chosen by number key, replaced by sub-menus. There is no search and no toolbar.</td></tr>
+  <tr><td>Sizes and distances are invisible while dragging.</td><td>Handles move things, but no dimension labels, no “+32”, no indication of what it snapped to.</td></tr>
+  <tr><td>65 options, no menu.</td><td>All <code>cl_editor_*</code> settings are console variables only.</td></tr>
+  <tr><td>Only one way to work.</td><td>First-person flying suits looking at a map; it is slow for laying out a floor plan (which wants a top view) and intimidating for someone who just wants to build a fort.</td></tr>
+  <tr><td>Common shapes are built by hand.</td><td>No stairs, arch, cylinder or “repeat this along a row” — each is many manual steps.</td></tr>
+  <tr><td>Nobody has driven it end to end by hand.</td><td>The backlog item <b>V1 [drive editor by hand]</b> is still open: the operations are unit-tested, the feel is not.</td></tr>
+</table>
+<p>Still open on the existing backlog and relevant here: <b>P6 [build cache]</b>, <b>P5 [boot .vmap in normal modes]</b>, <b>P3 [lightmap output]</b>, <b>F2 [blend-map shader]</b>, <b>C2/C3 [co-editing join and undo]</b>, and three tools named in an earlier review but never built — find-and-replace, selection undo and a map checker. A change to geometry currently rebuilds the whole world, about 0.9 seconds on a large map <span class="tag a">assumed — figure from an earlier measurement recorded in the planning notes, not re-measured today</span>; several items below exist to avoid that.</p>
+
+<h2 id="research"><span class="n">3</span>What the two reference tools do</h2>
+<p>Both tools were downloaded and read (pages, scripts, screenshots) rather than judged from their front pages. What follows is what they do, what this plan takes from each, and where this plan deliberately differs.</p>
+<div class="two">
+<div>
+<h3>NetRadiantWeb</h3>
+<p class="meta">tools.fps.gratis/netradiantweb — a browser version of the NetRadiant map editor for Xonotic.</p>
+<ul>
+  <li><b>Layout:</b> four panes (3D camera, Top, Side, Front), a menu bar, two rows of small icon buttons, entity inspector and entity list on the left, surface inspector and texture browser on the right, a status line at the bottom.</li>
+  <li><b>Mouse rules in the flat views:</b> a plain click selects (classic Radiant needs Shift); dragging with nothing selected draws a new brush; dragging <i>inside</i> a selection moves it; dragging <i>outside</i> stretches the nearest side; right or middle drag pans; the wheel zooms.</li>
+  <li><b>Keys:</b> W move, R rotate, Q scale, G texture, X cut, V/E/F vertices/edges/faces, Space duplicate, Backspace delete, H hide, 1–9 grid size, [ and ] halve and double the grid.</li>
+  <li><b>Things classic Radiant lacks:</b> the status line explains every action <i>and every refusal</i>; tools announce their instructions when chosen; size labels on the selection; entity settings in plain language; lines from triggers to their targets and jump-pad arcs; builders for stairs and arches; “repeat in a row”; a “check the map” command; a searchable list of shortcuts.</li>
+</ul>
+</div>
+<div>
+<h3>Xonbox “Sandbox”</h3>
+<p class="meta">xonotic.fps.gratis/sandbox (version 0.3.5) — a Minecraft-style builder that runs inside Xonotic.</p>
+<ul>
+  <li><b>Blocks are 32 units.</b> A player's jump reaches 42 units and a step-up is 31, so a block is something you jump onto, not walk over — which makes block maps play properly.</li>
+  <li><b>Mouse:</b> right places, left breaks, middle picks the block you look at; the wheel or 1–9 chooses a hotbar slot; R turns the piece.</li>
+  <li><b>Menus:</b> E opens a catalogue (blocks, shapes, props, lights, gameplay pieces, saved builds); holding Q opens a tool wheel (place, break, select, paint, fill, copy area) with the grid size on an inner ring.</li>
+  <li><b>HUD:</b> a nine-slot hotbar with isometric block icons, a label at the crosshair (“Place Brick”, or the reason it cannot), a piece counter, a key-hint panel, a translucent amber ghost of what will be placed.</li>
+  <li><b>Limits:</b> each block is a separate game object, capped at 4000; shapes are Block, Slab, Wedge, Stairs, Pillar, Arch in nine materials; a “bake” step merges blocks into brushes for a real map.</li>
+</ul>
+</div>
+</div>
+<table>
+  <tr><th>Taken from them</th><th>Done differently here, and why</th></tr>
+  <tr><td>Radiant's four panes and the plain-click mouse rules; the self-explaining status line; size labels; plain-language entity settings; target lines and jump-pad arcs; shape builders; “check the map”.</td><td>The editor runs <b>inside the game</b>, so the camera pane is the real renderer with real lighting, and <span class="kbd">F9</span> plays the map instantly with no compile step. Undo is the existing op journal (unlimited, shared between co-editors) rather than 60 whole-map snapshots.</td></tr>
+  <tr><td>Block size 32; left breaks / right places / middle picks; hotbar, palette on E, wheel on Q; the crosshair label that names the action or the reason it is refused; the amber ghost.</td><td>Blocks live in a <b>chunked layer of the map file</b>, not one object each, so there is no 4000 cap and no bake step: the block map <i>is</i> the map. Block materials carry a <b>meaning</b> (wall, floor, window, light) that the decorator reads, so a block build can be dressed in any style.</td></tr>
+  <tr><td>Colour language: amber for “chosen”, blue for “information”.</td><td>Same idea, in the game's own palette: Xonotic orange for chosen and active, blue for hover and information, red/green/blue for the X/Y/Z axes everywhere.</td></tr>
+</table>
+
+<h2 id="rules"><span class="n">4</span>Interaction rules</h2>
+<p>These are the rules every screen in this plan follows. They are listed because they are the part most worth arguing with before anything is built.</p>
+<ol>
+  <li><b>Say what the next click does.</b> The crosshair (or the mouse pointer) always carries a short label: the thing under it and what each mouse button will do to it. If an action is refused, the label says why (“Too steep to stand on”, “Would overlap the jump pad”).</li>
+  <li><b>Show keys where they are used, with live labels.</b> Every button, menu row and hint shows its current key, read from the bind table, so rebinding a key changes the HUD. A hint strip at the bottom shows only the handful of inputs that matter in the current state, and each hint fades for good once the user has used that input a few times (configurable).</li>
+  <li><b>Three routes to every command.</b> Direct key; the tool wheel or right-click menu; the command finder. Nobody has to memorise anything to be productive, and the menus teach the keys.</li>
+  <li><b>One meaning per colour.</b> Orange is selected or about to change. Blue is hover and information. Red, green and blue are the X, Y and Z axes. Green text is a passed check, yellow a question, red a refusal.</li>
+  <li><b>Numbers appear while dragging and can be typed.</b> Size labels on the selection; “+32” during a move; a guide line when the selection lines up with something; type a number mid-drag to set it exactly.</li>
+  <li><b>Preview is the real thing.</b> A ghost of a new block, stairs or decoration is the actual geometry at its actual size, not an icon.</li>
+  <li><b>Nothing is lost by trying.</b> Everything is an undoable op, right-click or <span class="kbd">Esc</span> cancels a drag in progress, and automatic work (decoration) can be turned off again leaving the map exactly as it was.</li>
+  <li><b>Workspaces change the controls, never the map.</b> Switching from Blocks to Radiant to Decorate keeps the selection, the camera position and the undo history.</li>
+  <li><b>Plain words first, technical words beside them.</b> “Wait before closing” with <code>wait</code> next to it; “Cut” for the clipper; “Curve” for a patch. Experts lose nothing, newcomers can read the screen.</li>
+  <li><b>Every option has a menu entry, and is still a console variable.</b> The settings menu is generated from the same registry that defines the variables, so the two cannot drift apart.</li>
+</ol>
+
+<h2 id="shell"><span class="n">5</span>One editor, five workspaces, one shell</h2>
+<table>
+  <tr><th>Workspace</th><th>Key</th><th>Who it is for</th><th>Mouse by default</th><th>What it adds to the shell</th></tr>
+  <tr><td><b>Blocks</b></td><td><span class="kbd">F5</span></td><td>Anyone. Building a fort, sketching a layout.</td><td>Looks around; left breaks, right places.</td><td>Hotbar, shape strip, palette.</td></tr>
+  <tr><td><b>Fly</b></td><td><span class="kbd">F6</span></td><td>Editing in place while seeing the map as players will.</td><td>Looks around; <span class="kbd">Tab</span> frees the cursor.</td><td>Tool rail, option bar, inspector.</td></tr>
+  <tr><td><b>Radiant</b></td><td><span class="kbd">F7</span></td><td>Mappers; precise layout work.</td><td>Free cursor; hold right mouse in the camera pane to look.</td><td>Three flat views, menu bar, toolbar, side panels.</td></tr>
+  <tr><td><b>Decorate</b></td><td><span class="kbd">F8</span></td><td>Turning a plain map into a finished one.</td><td>Looks around; click picks decoration.</td><td>Step bar, style gallery, room and piece panels.</td></tr>
+  <tr><td><b>Play</b></td><td><span class="kbd">F9</span></td><td>Testing. This is today's playtest toggle, unchanged.</td><td>The game.</td><td>Nothing; the HUD is the game's.</td></tr>
+</table>
+<p>The function keys are the defaults and can be rebound; inside the editor game mode they are free because the editor has its own key layer. The editor opens in <b>Blocks</b> by default (decision <b>O4-B</b>; changeable in Editor settings), and each new HUD panel replaces the matching legacy text panel directly with no fallback mode (decision <b>O6-B</b>).</p>
+
+<figure><a href="mockups/01-fly-hud.jpg"><img src="mockups/01-fly-hud.jpg" alt="Fly workspace HUD with a pillar selected"></a>
+<figcaption><b>Mockup 1 — the shell, shown in the Fly workspace with one brush selected.</b> Top: workspace tabs, map name and unsaved state, a problems count, who else is editing, the command finder and settings. Under it: the option bar — the active tool, its modes, and the settings that affect the next drag. Left: the tool rail; the first six tools keep today's number keys, the rest are one flick of the wheel away. Right: the inspector, where position and size are numbers you can type over. Centre: the selection with its size written on it and move arrows; the crosshair label names what is under it and what each button will do. Bottom: the hint strip and the status bar (grid, snapping, selection, position, fly speed, lighting state, what Undo will undo, save state).</figcaption></figure>
+
+<h3>The parts of the shell</h3>
+<table>
+  <tr><th>Part</th><th>What it shows</th><th>Notes</th></tr>
+  <tr><td><b>Top bar</b></td><td>Workspaces; map name and unsaved changes; “No problems” or a count from the map checker; co-editors; Find a command; Editor settings.</td><td>Clicking the problems chip opens the list; clicking a problem flies to it.</td></tr>
+  <tr><td><b>Option bar</b></td><td>Active tool, its modes as a segmented control, then that tool's settings (step size, what to snap to, clone while dragging).</td><td>Replaces the “mode” text row. Only modes the tool can perform are listed, as today.</td></tr>
+  <tr><td><b>Tool rail</b></td><td>One icon per tool with its key badge; the active tool is orange; a one-line description appears beside the active tool until dismissed.</td><td>Clickable in cursor mode; otherwise it is a legend for the keys.</td></tr>
+  <tr><td><b>Inspector</b></td><td>The selection: position, size, turn, material, kind (structural or detail), group, and the six most-used actions.</td><td>Collapses to a thin strip. Changes become ops, so typing a number is undoable.</td></tr>
+  <tr><td><b>Crosshair label</b></td><td>Name of the thing under the crosshair, distance, and what left, Shift+left and right mouse will do.</td><td>Replaces the action text line. Turns red with a reason when an action is refused.</td></tr>
+  <tr><td><b>Hint strip</b></td><td>Four to seven inputs relevant to the current state, drawn as mouse and key symbols.</td><td>Changes with the state: idle, hovering a handle, mid-drag, wheel open, dialog open.</td></tr>
+  <tr><td><b>Status bar</b></td><td>Grid size, snapping, selection summary, position, fly speed, lighting state, the name of the next Undo, save state.</td><td>Each item is clickable in cursor mode (click Grid to change it).</td></tr>
+  <tr><td><b>Orientation tripod</b></td><td>Which way X, Y and Z point from where you stand.</td><td>Bottom left; hidden in Blocks.</td></tr>
+</table>
+
+<h3>Cursor mode</h3>
+<p>In Fly, Blocks and Decorate the mouse looks around, so the panels cannot be clicked. <span class="kbd">Tab</span> frees the cursor (the view stops turning, the pointer appears, every panel becomes clickable) and <span class="kbd">Tab</span> again returns to looking. Holding the right mouse button while the cursor is free looks around temporarily. This one key is what lets a first-person editor have real panels, and it is the same idea as opening an inventory in a first-person game.</p>
+
+<figure><a href="mockups/02-tool-wheel.jpg"><img src="mockups/02-tool-wheel.jpg" alt="The tool wheel"></a>
+<figcaption><b>Mockup 2 — the tool wheel.</b> Hold <span class="kbd">Q</span>, push the mouse toward a tool, let go. The outer ring is the fourteen tools (the six with number keys show them); the inner ring is what the current tool does. The centre names and explains whatever the pointer is over. Because the choice is a direction rather than a small target, it becomes muscle memory within a few uses. While the wheel is open the scroll wheel changes the grid size.</figcaption></figure>
+
+<figure><a href="mockups/03-hud-states.jpg"><img src="mockups/03-hud-states.jpg" alt="Context menu, command finder, drag readout, shape builder"></a>
+<figcaption><b>Mockup 3 — four HUD details at actual size.</b> <b>A</b> the right-click menu lists only what the thing under the crosshair can do, with icons, the real shortcut on every row, and sub-menus that open beside it instead of replacing it; number keys still choose rows, as today. <b>B</b> the command finder (<span class="kbd">F1</span>): type a word and get tools, commands, checks and settings, each with a one-line explanation and its console name; <span class="kbd">Ctrl</span>+<span class="kbd">B</span> binds a key to the highlighted row. <b>C</b> a drag in progress: where the brush started (faint outline), how far it has moved, and what it snapped to. <b>D</b> a shape builder: drag out stairs, adjust numbers on the card or arrows in the world, and the editor works out the steps and says whether they are walkable.</figcaption></figure>
+
+<h2 id="fly"><span class="n">6</span>Fly workspace</h2>
+<p>Fly is the editor as it is today with the shell around it. Nothing existing is removed; the tools, modes, two-step handles and commands stay, and current key binds keep working. The default “Vortex” key layout:</p>
+<table>
+  <tr><th>Input</th><th>Does</th><th>Status</th></tr>
+  <tr><td><span class="kbd">W</span><span class="kbd">A</span><span class="kbd">S</span><span class="kbd">D</span>, mouse</td><td>Fly and look. Scroll wheel changes fly speed.</td><td>exists</td></tr>
+  <tr><td><span class="kbd">1</span>–<span class="kbd">6</span></td><td>Select, Brush, Face, Edge, Vertex, Curve tools.</td><td>exists</td></tr>
+  <tr><td><span class="kbd">7</span> · <span class="kbd">8</span> · <span class="kbd">9</span> · <span class="kbd">G</span> · <span class="kbd">0</span></td><td>Next mode · flat view · snapping on/off · grid · show original map.</td><td>exists</td></tr>
+  <tr><td>Left mouse</td><td>Select, or grab the handle under the crosshair. <span class="kbd">Shift</span> adds to the selection.</td><td>exists</td></tr>
+  <tr><td>Right mouse</td><td>Menu for the thing under the crosshair. Cancels a drag in progress.</td><td>exists as text; becomes visual</td></tr>
+  <tr><td><span class="kbd">Q</span> (hold)</td><td>Tool wheel.</td><td>new</td></tr>
+  <tr><td><span class="kbd">Tab</span></td><td>Free or capture the cursor.</td><td>new</td></tr>
+  <tr><td><span class="kbd">F1</span></td><td>Find a command.</td><td>new</td></tr>
+  <tr><td><span class="kbd">Ctrl</span>+<span class="kbd">D</span> · <span class="kbd">R</span> · <span class="kbd">H</span> · <span class="kbd">Del</span></td><td>Duplicate · turn 90° · hide (Shift+H shows all) · delete.</td><td>new keys for existing actions</td></tr>
+  <tr><td><span class="kbd">[</span> <span class="kbd">]</span></td><td>Halve or double the grid.</td><td>new</td></tr>
+  <tr><td><span class="kbd">Ctrl</span>+<span class="kbd">Z</span> / <span class="kbd">Y</span> · <span class="kbd">Ctrl</span>+<span class="kbd">S</span></td><td>Undo / redo · save.</td><td>exists as commands</td></tr>
+  <tr><td><span class="kbd">F5</span>–<span class="kbd">F9</span> · <span class="kbd">F10</span></td><td>Workspaces · Editor settings.</td><td>new (F9 exists)</td></tr>
+</table>
+<p class="meta">Space is deliberately not used for Duplicate in Fly, because first-person games use it for moving up; it duplicates only in the Radiant layout, where mappers expect it.</p>
+
+<h2 id="radiant"><span class="n">7</span>Radiant workspace</h2>
+<p>Radiant is for people who think in floor plans. The mouse pointer is free by default, the screen is split into a camera pane and three flat views, and the keys follow NetRadiant so that twenty years of mapper habit carry over.</p>
+
+<figure><a href="mockups/04-radiant.jpg"><img src="mockups/04-radiant.jpg" alt="Radiant workspace with four panes"></a>
+<figcaption><b>Mockup 4 — the Radiant workspace.</b> Camera (top left, the real game renderer) and Top, Front and Side views of the same map. The selected pillar is orange in all four and carries its size; the user is dragging its east handle in the Top view and a tooltip gives the old and new size. The red dashed arc is the jump pad's flight to its landing spot, drawn in every view. Left: what is in the map, by plain name and count, and what can be made from the selection. Right: the texture on the selected faces and the texture browser. Bottom: the status line always explains the action in progress.</figcaption></figure>
+
+<h3>Mouse rules in the flat views</h3>
+<table>
+  <tr><th>Do this</th><th>Get this</th></tr>
+  <tr><td>Click something</td><td>Select it. Click again in the same place to cycle through what is stacked there. <span class="kbd">Shift</span>+click adds.</td></tr>
+  <tr><td>Drag in empty space with nothing selected</td><td>A new brush, in the last-used texture, as tall as the last one made.</td></tr>
+  <tr><td>Drag inside the selection</td><td>Move it, snapped to the grid.</td></tr>
+  <tr><td>Drag outside the selection, or a handle</td><td>Stretch the nearest side (or corner) toward the pointer.</td></tr>
+  <tr><td>Right or middle drag · wheel</td><td>Pan · zoom toward the pointer.</td></tr>
+  <tr><td>Hold right mouse in the camera pane</td><td>Look around and fly with <span class="kbd">W</span><span class="kbd">A</span><span class="kbd">S</span><span class="kbd">D</span>; let go and the pointer is back.</td></tr>
+  <tr><td>Double-click a pane's title</td><td>Maximise that pane; again to restore the four.</td></tr>
+</table>
+<p>The rule “drag outside the selection stretches it” is the one that surprises people who have not used Radiant, so the pointer changes shape before the drag starts and the status line says which side will move.</p>
+
+<h3>Keys (NetRadiant classic layout)</h3>
+<p><span class="kbd">W</span> move · <span class="kbd">R</span> rotate · <span class="kbd">Q</span> scale · <span class="kbd">G</span> texture · <span class="kbd">X</span> cut (Enter cuts, Ctrl+Enter keeps the other side, Shift+Enter keeps both) · <span class="kbd">V</span> <span class="kbd">E</span> <span class="kbd">F</span> vertices, edges, faces · <span class="kbd">Space</span> duplicate · <span class="kbd">Backspace</span> delete · <span class="kbd">Esc</span> deselect · <span class="kbd">I</span> invert selection · <span class="kbd">H</span> hide, <span class="kbd">Shift</span>+<span class="kbd">H</span> show all · <span class="kbd">[</span> <span class="kbd">]</span> grid · <span class="kbd">S</span> surface panel · <span class="kbd">N</span> entity panel · <span class="kbd">T</span> textures · <span class="kbd">L</span> entity list · <span class="kbd">Shift</span>+<span class="kbd">U</span> subtract · <span class="kbd">Ctrl</span>+<span class="kbd">U</span> merge · <span class="kbd">Ctrl</span>+<span class="kbd">K</span> connect two entities · <span class="kbd">Shift</span>+arrows nudge the texture.</p>
+<p>These are a <i>preset</i>, not a second set of commands: each key runs the same console command the Fly workspace uses. The preset can be applied to Fly as well, for mappers who want Radiant keys in first person.</p>
+
+<h3>What Radiant mode adds beyond the views</h3>
+<ul>
+  <li><b>Menu bar and toolbar.</b> Every command has a home in a menu; the toolbar holds the forty most used. Hovering a button shows its name, key and a one-line explanation.</li>
+  <li><b>Entity list and plain-language entity panel.</b> “Jump pad”, “Landing spot”, “Wait before closing” — with the raw class name and key shown beside each for experts. The definitions already exist in the editor's entity table.</li>
+  <li><b>Links you can see.</b> Lines from a trigger to what it triggers; the arc a jump pad will throw a player along, with flight time, drawn from the game's own movement code so it is exact.</li>
+  <li><b>Self-explaining status line.</b> Every action in progress and every refusal is described in a sentence. This is the single most useful idea in NetRadiantWeb and costs little.</li>
+</ul>
+
+<h2 id="blocks"><span class="n">8</span>Blocks workspace</h2>
+<p>Blocks is the entry point for people who have never opened a map editor. It is deliberately Minecraft-shaped: there is nothing to learn that a player does not already know. It is also a fast way for an experienced mapper to sketch a layout, because of what happens next — <b>Decorate turns a block sketch into a finished map</b>.</p>
+
+<figure><a href="mockups/05-blocks-hud.jpg"><img src="mockups/05-blocks-hud.jpg" alt="Blocks workspace HUD while filling a floor"></a>
+<figcaption><b>Mockup 5 — building with blocks, in the middle of a fill.</b> The user held the right mouse button on one block and looked across to another; the orange ghost is the floor that will be built, with its size and block count at the crosshair. Bottom: the hotbar (slots 1–9, the chosen one framed in orange; slots 8 and 9 hold a spawn point and a jump pad) and, above it, the shape of the chosen material. Bottom left: the key list, which fades once each key has been used a few times. Top right: the way onward — Decorate or Play.</figcaption></figure>
+
+<h3>Rules</h3>
+<table>
+  <tr><th>Input</th><th>Does</th></tr>
+  <tr><td>Right mouse</td><td>Place the chosen piece against the face you are looking at.</td></tr>
+  <tr><td>Right mouse, held, then look elsewhere</td><td><b>Fill</b> from the first block to the one now under the crosshair: a row, a wall, a floor or a box depending on where you look. Scroll while holding to switch Solid / Hollow / Frame. Let go to build; left mouse cancels.</td></tr>
+  <tr><td>Left mouse</td><td>Break the block you are looking at. Held and moved: break a box the same way.</td></tr>
+  <tr><td>Middle mouse</td><td>Copy the block you are looking at into the current slot.</td></tr>
+  <tr><td>Wheel or <span class="kbd">1</span>–<span class="kbd">9</span></td><td>Choose a hotbar slot. <span class="kbd">Shift</span>+wheel changes the shape.</td></tr>
+  <tr><td><span class="kbd">R</span> · <span class="kbd">F</span> · <span class="kbd">Z</span> · <span class="kbd">E</span></td><td>Turn the piece · fly on/off · undo · open the palette.</td></tr>
+</table>
+<ul>
+  <li><b>Block size is 32 units</b> by default (16 and 64 are options). At 32 a block is too tall to walk up and low enough to jump onto, which is why block-built maps play well; stairs and slabs are the pieces you walk up.</li>
+  <li><b>Six shapes in every material:</b> Block, Slab (half height), Ramp, Stairs, Pillar, Arch.</li>
+  <li><b>Gameplay pieces snap to the block grid</b> and work the moment you press Play: spawn points, jump pads (aim by looking where the player should land), teleporters, weapons, health and armour, flag bases.</li>
+  <li><b>The crosshair label always says what will happen</b> — “Place Brick”, “Fill with Brick · 6 × 4 × 1 = 24 blocks”, or why not: “Too far”, “A player is standing there”.</li>
+</ul>
+
+<figure><a href="mockups/06-blocks-palette.jpg"><img src="mockups/06-blocks-palette.jpg" alt="The block palette"></a>
+<figcaption><b>Mockup 6 — the palette (<span class="kbd">E</span>).</b> Materials, the six shapes, gameplay pieces, and tabs for lights, props, saved builds and builds shared by others. Hover a tile and press <span class="kbd">1</span>–<span class="kbd">9</span> to put it in that hotbar slot. The panel on the right explains the important idea: a material is a <i>meaning</i>, not a look.</figcaption></figure>
+
+<h3>Materials are meanings</h3>
+<p>“Brick” means <i>this is a wall</i>; “Wood” means <i>this is a floor or a walkway</i>; “Glass” means <i>this is a window</i>; “Lamp” means <i>put a light here</i>; “Metal” means <i>this is a beam or a frame</i>. While building they look like plain coloured blocks, which keeps the sketch readable. When the user opens Decorate, the decorator reads those meanings directly — it does not have to guess that a row of glass blocks is a window — and builds the window, the frame and the light in whichever style is chosen. The same block build can be a cathedral, a tech base or a foundry.</p>
+
+<h3>How blocks are stored and drawn</h3>
+<p>Blocks are a new <b>block layer</b> in the map file, separate from brushes: a sparse grid cut into chunks of 16 × 16 × 16 cells, each cell holding a material, a shape and a turn. Three consequences:</p>
+<ul>
+  <li><b>Placing a block is instant.</b> Only the chunk it is in is re-meshed (faces between neighbouring blocks are merged into large rectangles) and its collision rebuilt, instead of today's rebuild of the whole world. This is the main technical reason not to store each block as a brush.</li>
+  <li><b>No piece limit and no bake.</b> A 4000-object cap does not exist because blocks are not objects. The block layer is part of the map; the game loads it directly.</li>
+  <li><b>Same rails as everything else.</b> Placing, breaking and filling are ops on the existing edit session, so undo, redo and co-editing work without new plumbing; a fill is one op and one undo step.</li>
+</ul>
+<p><b>Blocks and brushes mix.</b> A map can have both; Fly and Radiant tools can select blocks as boxes. “Convert to brushes” merges the selected blocks into as few brushes as possible and removes them from the block layer, for when a mapper wants to cut a block wall at an angle. The reverse is not offered — arbitrary brushes do not fit a grid.</p>
+
+<h2 id="tools"><span class="n">9</span>New tools</h2>
+<p>Quality-of-life tools, most of them familiar from NetRadiant. IDs continue the backlog's T series; T8–T10 were already named there and never built.</p>
+<table>
+  <tr><th class="id">ID</th><th>Tool</th><th>What it does</th></tr>
+  <tr><td class="id">T8</td><td>Find and replace</td><td>Replace one texture with another across the map, a room or the selection; find entities by kind or setting; preview the count before applying. One op.</td></tr>
+  <tr><td class="id">T9</td><td>Selection undo</td><td>Undo and redo step through selection changes as well, so a mis-click that loses a careful selection is recoverable.</td></tr>
+  <tr><td class="id">T10</td><td>Check the map</td><td>A live list of problems, each one clickable to fly there: no spawn points, leaks to the void, steps too tall to walk, doorways too narrow for a player, items floating or buried, lights inside walls, jump pads that miss their landing spot, faces textured but never visible. Drives the “No problems” chip.</td></tr>
+  <tr><td class="id">T11</td><td>Shape builder framework</td><td>The shared machinery for mockup 3-D: drag out a ghost, a card of numbers, arrows in the world that edit the same numbers, a live fit check, one op on placing.</td></tr>
+  <tr><td class="id">T12</td><td>The shapes</td><td>Box, ramp, cylinder and prism, cone, sphere, arch, straight stairs, spiral stairs, hollow room, and “cut a doorway or window” (which cuts the wall and can add a frame).</td></tr>
+  <tr><td class="id">T13</td><td>Repeat and arrange</td><td>Repeat in a row or grid with a count and spacing (pillars, steps, lights); mirror; turn 90°; drop to the floor; align and distribute several selections.</td></tr>
+  <tr><td class="id">T14</td><td>Smarter selecting and hiding</td><td>Select touching, select inside, select everything with this texture or of this kind; a filter panel to hide whole kinds (curves, detail, triggers, lights).</td></tr>
+  <tr><td class="id">T15</td><td>Links and arcs</td><td>Lines between linked entities; the exact arc of every jump pad with its landing spot and flight time; drag the landing spot to re-aim the pad.</td></tr>
+  <tr><td class="id">T16</td><td>Texture handling</td><td>Copy a face's texture and alignment and paste it on others (middle mouse picks, as in Radiant); align to an edge; fit; and “hide unseen faces”, which marks faces buried against other brushes so they cost nothing.</td></tr>
+</table>
+<p>Also part of the HUD work rather than separate tools: a <b>player-size ghost</b> that can be dropped anywhere to judge scale, and <b>reach overlays</b> that tint ledges by whether a player can step, jump or needs a ramp to get there — both use the game's own movement numbers.</p>
+
+<h2 id="settings"><span class="n">10</span>Editor settings menu</h2>
+<p>One dialog for every editor option, opened with <span class="kbd">F10</span>, from the gear in the top bar, from the game's main Settings menu, or by typing “settings” into the command finder. It is built from the game's existing menu parts, so it looks and behaves like the rest of the game's menus.</p>
+
+<figure><a href="mockups/11-editor-settings.jpg"><img src="mockups/11-editor-settings.jpg" alt="Editor settings dialog on the Controls page"></a>
+<figcaption><b>Mockup 11 — Editor settings, on the Controls &amp; keys page.</b> Left: the pages. Centre: three ready-made key layouts, the “feel” options, and the key table with a column per workspace (a key is being re-bound). Right: help for the highlighted option, including its console variable name. A search box filters every page at once. Changes apply immediately; there is no Apply button to forget.</figcaption></figure>
+
+<table>
+  <tr><th>Page</th><th>What is on it</th></tr>
+  <tr><td><b>General</b></td><td>Workspace to open in; autosave interval and number of backups kept; units shown (game units, or metres); confirmations; language of entity names (plain / technical / both).</td></tr>
+  <tr><td><b>Controls &amp; keys</b></td><td>Key layout preset (Vortex, NetRadiant classic, Block builder); look speed while editing; fly speed and acceleration; what a short right-click does; tool wheel on/off, key and delay; the full key table per workspace with conflict warnings; export and import of a setup.</td></tr>
+  <tr><td><b>Grid &amp; snapping</b></td><td>Visible grid size and snap grid size (separately); snap to grid, corners, edges, faces; snap distance; rotation step; whether new brushes take the last height; texture lock.</td></tr>
+  <tr><td><b>View &amp; overlays</b></td><td>Selection outline thickness and colours; size labels always / while dragging / never; show entity names, links, jump-pad arcs; show the player-size ghost; depth-test entity boxes; wireframe options; field of view while editing.</td></tr>
+  <tr><td><b>Lighting preview</b></td><td>Preview quality (off, fast, full); when to re-light (after every edit, when idle, on request); shadows in preview; full-bright toggle.</td></tr>
+  <tr><td><b>Blocks</b></td><td>Block size; reach; whether breaking needs a held click; fill shape remembered or reset; fly by default; show the key list always / until learned / never.</td></tr>
+  <tr><td><b>Fly</b></td><td>Which panels are open by default; crosshair style; whether <span class="kbd">Tab</span> toggles or must be held; handle size.</td></tr>
+  <tr><td><b>Radiant</b></td><td>Pane arrangement (2 × 2, camera large with three small, or one flat view beside the camera); which flat view goes where; colours of the flat views; mouse rules (plain click selects, or classic Shift+click); zoom toward pointer.</td></tr>
+  <tr><td><b>Decorate</b></td><td>Default style and variant for new maps; preview detail while adjusting; how many “roll” thumbnails to generate; whether to ask the “not sure” questions or decide silently; keep toggles' defaults; the relief depth limit (see <a href="#fair">11.6</a>).</td></tr>
+  <tr><td><b>Building together</b></td><td>Show other editors' cursors and selections; their colours; who may edit; follow another editor's camera.</td></tr>
+  <tr><td><b>Help &amp; hints</b></td><td>Hint strip always / until learned / never; reset what has been learned; show the tool description beside the rail; replay the first-run tour.</td></tr>
+  <tr><td><b>Accessibility</b></td><td>HUD text size and panel scale; high-contrast outlines; alternative axis colours for colour-blind users (with letters always shown beside colours); reduce motion; hold-versus-toggle for every held key.</td></tr>
+  <tr><td><b>Performance</b></td><td>Rebuild budget per frame; thumbnail cache size; draw distance while editing; decoration preview budget.</td></tr>
+</table>
+<p><b>How it stays complete.</b> Each console variable is registered once with its help text, range, page and control type; the menu pages and the command finder are generated from that registry. A variable with no page fails a unit test, so a new option cannot ship without a menu entry.</p>
+
+<h2 id="decorate"><span class="n">11</span>Procedural decoration</h2>
+<div class="box info">
+<p><b>The idea.</b> Take any map — an imported classic, a block sketch, a grey layout made in Radiant — work out what its parts <i>are</i> (rooms, doorways, pillars, stairs, windows), then build walls, trims, frames, props, textures and lighting for those parts in a chosen style. The result is a recipe, not a pile of generated geometry: “Cathedral, Sanctified, roll 1, detail 62, plus these 3 changes by hand”. Change the recipe and the map changes; turn it off and the original is untouched.</p>
+</div>
+<p class="meta">A word on words: the request said <i>theme</i> and <i>variation</i>. The screens in this plan say <b>style</b> and <b>variant</b>, which read more naturally on a button; they mean the same thing, and the backlog and the code keep “theme”.</p>
+<p>The earlier design (<a href="../procedural-map-decoration.html">procedural-map-decoration.html</a>) covers how surfaces are weathered — dirt, moss, wear, layered textures — and remains the reference for that. It treats the map as surfaces. This plan adds the layer above: treating the map as <b>architecture</b>, which is what makes it possible to add geometry (a door needs a frame because it is a <i>door</i>) and to offer themes. The user sees four steps, always in the same bar at the top of the screen, and can go back to any of them.</p>
+
+<h3 id="understand">11.1 Step 1 — Understand the map</h3>
+<figure><a href="mockups/08-decorate-understand.jpg"><img src="mockups/08-decorate-understand.jpg" alt="Decorate step 1: what the editor understood"></a>
+<figcaption><b>Mockup 8 — what the editor understood.</b> The map is shown cut away and coloured by what each part is. Rooms are named and given a role; doorways are outlined; call-outs name the pillars, stairs, ramp, window and gameplay pieces. Right: the room list, and two questions about things the editor could not classify with confidence. The user can point at anything and say what it really is. Most maps need no correction; the step exists so that when the result looks wrong, the reason is visible and fixable in one place.</figcaption></figure>
+
+<p>Showing this step — rather than hiding it — is the most important interaction decision in the decoration design. Automatic decoration fails in a specific way: it puts a torch in a silly place and the user cannot tell why or stop it. If the user can see that the editor thinks a crate is a pillar, the fix is obvious and applies to every style at once.</p>
+
+<h4>What the understanding contains</h4>
+<table>
+  <tr><th>Thing</th><th>Meaning</th><th>Used for</th></tr>
+  <tr><td><b>Rooms</b></td><td>Connected volumes of playable air, each with a size, a height, a name and a role: main hall, connector, side room, yard (open to the sky), shaft.</td><td>Choosing what kind of dressing fits; per-room style and dials.</td></tr>
+  <tr><td><b>Openings</b></td><td>Doorways, arches and gaps between rooms; windows to the outside.</td><td>Frames, arches, window tracery, light through windows; the clear width that must never be narrowed.</td></tr>
+  <tr><td><b>Surfaces</b></td><td>Floors, walls, ceilings and slopes as large flat runs (“12 wall runs”), not thousands of triangles.</td><td>Materials by role, skirting and cornices along runs, bay rhythm along long walls.</td></tr>
+  <tr><td><b>Elements</b></td><td>Pillars, stairs, ramps, platforms, ledges, beams.</td><td>Capitals and bases, stair nosing, railings, ribs between pillars.</td></tr>
+  <tr><td><b>Gameplay pieces</b></td><td>Spawn points, items, jump pads, teleporters, flags.</td><td>Protected: they keep the game's own look in every style, and decoration keeps clear of them.</td></tr>
+  <tr><td><b>Fields</b></td><td>Per-point measurements: how enclosed a spot is, how much sky it sees, height above the floor, where water would run. (These are the “anatomizer” fields of the earlier design.)</td><td>Where grime, damp, moss and wear go.</td></tr>
+</table>
+
+<h4>How it is worked out</h4>
+<ol>
+  <li><b>Fill the playable air with small cubes</b> (16 units), starting from the spawn points. This step ignores how the map was built — overlapping brushes, curved patches, an imported compiled map — and sees only what a player sees: space and its boundary.</li>
+  <li><b>Split the air into rooms</b> at its narrow places. Measure, for every cube, the distance to the nearest wall; wide basins are rooms and the pinches between them are doorways.</li>
+  <li><b>Flatten the boundary into large surfaces</b> and classify each by which way it faces: floor, wall, ceiling, slope.</li>
+  <li><b>Recognise elements by shape.</b> A tall thin solid with air all round it is a pillar. A run of equal small rises is a staircase. A slope a player can walk is a ramp. A hole in a wall to another room is a doorway; to the outside, a window.</li>
+  <li><b>Attach the gameplay pieces</b> from the map's entity list.</li>
+  <li><b>Ask about what is unclear</b> instead of guessing silently — at most a handful of questions, each with a “show me” button.</li>
+</ol>
+<div class="grid" style="grid-template-columns:1fr 1fr">
+  <figure><img src="renders/doll-interp.jpg" alt=""><figcaption>The reading: each part coloured by what it is.</figcaption></figure>
+  <figure><img src="renders/doll-gothic.jpg" alt=""><figcaption>What the Cathedral style builds from that reading and nothing else.</figcaption></figure>
+</div>
+<p>For maps built in the Blocks workspace, steps 3 and 4 are mostly read straight from the block materials, which already say “wall”, “window” and “light”. The user's corrections are saved in the map as small notes (“this is a prop”, “join these two rooms”, “leave this alone”) and re-applied whenever the map is re-read, so a correction is made once.</p>
+
+<h3 id="style">11.2 Step 2 — Choose a style</h3>
+<figure><a href="mockups/07-decorate-theme.jpg"><img src="mockups/07-decorate-theme.jpg" alt="Decorate step 2: choosing a style"></a>
+<figcaption><b>Mockup 7 — choosing a style.</b> The view behind the panels is the live result. Left: the styles, each thumbnail a picture of <i>this map</i> in that style, searchable by plain words. Right: the chosen style's variants, three different rolls of the same style, six sliders for how far it goes, and four switches for what to keep from the original. The green line is the fairness promise. Scrolling over a card flips through its variants without clicking.</figcaption></figure>
+
+<table>
+  <tr><th>Control</th><th>What it changes</th></tr>
+  <tr><td><b>Style</b></td><td>The whole vocabulary: materials, trims, frames, props, lights, sky.</td></tr>
+  <tr><td><b>Variant</b></td><td>A mood within the style — the same Cathedral as Sanctified (warm, intact), Ruined (cold, broken, overgrown) or Crypt (dark, green torchlight).</td></tr>
+  <tr><td><b>Roll</b> (<span class="kbd">R</span> shuffles)</td><td>Which of the allowed choices were made: which bays get banners, which torches are lit, where the cracks are. Same style, different result. Each roll is a number, so a roll you liked can be returned to.</td></tr>
+  <tr><td><b>Detail</b></td><td>How much geometry is added, from flat trims only to full ribs, frames and props. Also the main performance control.</td></tr>
+  <tr><td><b>Wear &amp; age</b></td><td>Pristine to ruined: grime, chips, cracks, missing pieces.</td></tr>
+  <tr><td><b>Clutter</b></td><td>How many loose props: crates, benches, debris.</td></tr>
+  <tr><td><b>Greenery</b></td><td>Moss, vines, plants; strongest where the sky is visible.</td></tr>
+  <tr><td><b>Light warmth · Brightness</b></td><td>The colour and strength of the style's lighting.</td></tr>
+  <tr><td><b>Keep: shape &amp; collision</b></td><td>Always on and shown locked: decoration cannot change it.</td></tr>
+  <tr><td><b>Keep: items &amp; jump pads</b></td><td>On by default: gameplay pieces keep the game's look.</td></tr>
+  <tr><td><b>Keep: my textures · my lights</b></td><td>Off by default. On, the style adds trims and props around the map's own textures or lights instead of replacing them — the setting for dressing a finished classic map lightly.</td></tr>
+</table>
+
+<h4>The style catalogue</h4>
+<p>Eighteen styles cover the looks that Quake- and Unreal-Tournament-style arenas are known for. Per decision <b>O3-A [art sourcing]</b>, we ship the four shipped-texture styles first, stretch existing shipped game textures as far as appropriate using <b>per-style / per-variant colour grading</b> (tint, hue/saturation/value, contrast) and <b>layered texture blending</b> (dirt and grime in crevices, wear on walkways, scorch/soot, damp, moss, vines and plant growth), and fill the remaining gaps with public-domain (CC0) material libraries where new motifs or props are genuinely needed.</p>
+<p class="meta">The shipped sets and their sizes, in files including normal and gloss maps: trak5x 502, exomorphx 442, phillipk2x 261, exx 238, phillipk1x 196, trak4x 164, facility114x 115, techpanelx 60, trak6x 60, stein1x 45, terrain01x 43, trak7x 24, metaltechx 19 <span class="tag v">verified — listed <code>dds/textures/</code> inside <code>data/maps/shared.pk3</code> of the main checkout</span>. Stone keep has the thinnest base of the four (stein1x is small) and will lean on the brick and concrete of phillipk2x.</p>
+<table>
+  <tr><th>Style</th><th>Look</th><th>Variants</th><th>Textures</th></tr>
+  <tr><td><b>Installation</b></td><td>Clean military sci-fi: panelled walls, light strips, hazard stripes, glass.</td><td>Pristine, Damaged, Night shift</td><td>shipped (facility114x, techpanelx, exx)</td></tr>
+  <tr><td><b>Foundry</b></td><td>Heavy industry: girders, pipes, grating, rust.</td><td>Working, Abandoned, Flooded</td><td>shipped (trak5x–7x, metaltechx, phillipk1x)</td></tr>
+  <tr><td><b>Stone keep</b></td><td>Castle: ashlar, timber beams, iron, banners.</td><td>Garrison, Overgrown, Winter</td><td>shipped (stein1x, phillipk2x, terrain01x)</td></tr>
+  <tr><td><b>Hive</b></td><td>Bio-mechanical: ribbed walls, glowing veins.</td><td>Dormant, Awake</td><td>shipped (exomorphx)</td></tr>
+  <tr><td><b>Cathedral</b></td><td>Gothic church: pointed arches, tracery, stained glass, candles.</td><td>Sanctified, Ruined, Crypt</td><td>new art</td></tr>
+  <tr><td><b>Infernal</b></td><td>Demonic: scorched stone, spikes, runes, lava glow.</td><td>Brimstone, Obsidian, Ashen</td><td>new art</td></tr>
+  <tr><td><b>Brassworks</b></td><td>Steampunk: riveted brass, copper pipes, gauges, timber.</td><td>Brassworks, Foundry, Verdigris</td><td>new art</td></tr>
+  <tr><td><b>Sun temple</b></td><td>Sandstone, hieroglyph bands, braziers.</td><td>Noon, Tomb</td><td>new art</td></tr>
+  <tr><td><b>Frozen keep</b></td><td>Ice-crusted stone, snow drifts, cold light.</td><td>Glacier, Thaw</td><td>partly shipped</td></tr>
+  <tr><td><b>Neon district</b></td><td>Cyberpunk: dark concrete, signs, wet floors.</td><td>Rain, Arcade</td><td>new art</td></tr>
+  <tr><td><b>Orbital station</b></td><td>Space: white hull panels, windows on stars.</td><td>Docked, Derelict</td><td>partly shipped</td></tr>
+  <tr><td><b>Elder runic</b></td><td>The classic Quake look: dark metal, arcane symbols, torches.</td><td>Wizard, Elder</td><td>new art</td></tr>
+  <tr><td><b>Jungle ruin</b></td><td>Carved stone swallowed by plants.</td><td>Canopy, Flooded</td><td>new art</td></tr>
+  <tr><td><b>Undercity</b></td><td>Sewers and service tunnels: brick vaults, pipes, grates.</td><td>Dry, Flooded</td><td>partly shipped</td></tr>
+  <tr><td><b>Dojo</b></td><td>Timber frames, paper screens, lanterns, gardens.</td><td>Day, Lanterns</td><td>new art</td></tr>
+  <tr><td><b>Deco tower</b></td><td>Art deco: marble, brass inlays, stepped forms.</td><td>Gold, Noir</td><td>new art</td></tr>
+  <tr><td><b>Void platforms</b></td><td>Abstract floating arena: clean slabs, glowing edges, open sky or space.</td><td>Day, Void</td><td>shipped</td></tr>
+  <tr><td><b>None (greybox)</b></td><td>The editor's own plain look for undecorated maps.</td><td>—</td><td>shipped</td></tr>
+</table>
+
+<div class="grid">
+  <figure><img src="renders/card-dev.jpg" alt=""><figcaption>The test map, undecorated</figcaption></figure>
+  <figure><img src="renders/card-tech-installation.jpg" alt=""><figcaption>Installation · Pristine</figcaption></figure>
+  <figure><img src="renders/card-tech-industrial.jpg" alt=""><figcaption>Foundry</figcaption></figure>
+  <figure><img src="renders/card-tech-neon.jpg" alt=""><figcaption>Neon district</figcaption></figure>
+  <figure><img src="renders/card-gothic-sanctified.jpg" alt=""><figcaption>Cathedral · Sanctified</figcaption></figure>
+  <figure><img src="renders/card-gothic-ruined.jpg" alt=""><figcaption>Cathedral · Ruined</figcaption></figure>
+  <figure><img src="renders/card-gothic-crypt.jpg" alt=""><figcaption>Cathedral · Crypt</figcaption></figure>
+  <figure><img src="renders/seed-gothic-3.jpg" alt=""><figcaption>Cathedral · Sanctified, roll 3</figcaption></figure>
+  <figure><img src="renders/card-hell-brimstone.jpg" alt=""><figcaption>Infernal · Brimstone</figcaption></figure>
+  <figure><img src="renders/card-hell-obsidian.jpg" alt=""><figcaption>Infernal · Obsidian</figcaption></figure>
+  <figure><img src="renders/card-hell-ashen.jpg" alt=""><figcaption>Infernal · Ashen</figcaption></figure>
+  <figure><img src="renders/card-steam-brassworks.jpg" alt=""><figcaption>Brassworks</figcaption></figure>
+  <figure><img src="renders/card-steam-verdigris.jpg" alt=""><figcaption>Brassworks · Verdigris</figcaption></figure>
+  <figure><img src="renders/card-egypt-base.jpg" alt=""><figcaption>Sun temple</figcaption></figure>
+  <figure><img src="renders/card-ice-base.jpg" alt=""><figcaption>Frozen keep</figcaption></figure>
+  <figure><img src="renders/card-hive-base.jpg" alt=""><figcaption>Hive</figcaption></figure>
+</div>
+<div class="grid" style="grid-template-columns:1fr 1fr">
+  <figure><a href="renders/fly-tech.jpg"><img src="renders/fly-tech.jpg" alt=""></a><figcaption>Installation</figcaption></figure>
+  <figure><a href="renders/fly-gothic.jpg"><img src="renders/fly-gothic.jpg" alt=""></a><figcaption>Cathedral</figcaption></figure>
+  <figure><a href="renders/fly-hell.jpg"><img src="renders/fly-hell.jpg" alt=""></a><figcaption>Infernal</figcaption></figure>
+  <figure><a href="renders/fly-steam.jpg"><img src="renders/fly-steam.jpg" alt=""></a><figcaption>Brassworks</figcaption></figure>
+</div>
+<p class="meta">One small test map in sixteen recipes, and four of them from the player's eye. These are concept sketches drawn by a small stand-in renderer written for this plan (<a href="#mockups">section 16</a>), with flat colours in place of real textures. They show the principle — identical walkable space, different architecture, light and mood — not final quality. Every sketch was generated from the same description of the map (three rooms, two doorways, one window, four pillars, stairs, a ramp); none was arranged by hand.</p>
+
+<h3 id="refine">11.3 Step 3 — Refine</h3>
+<figure><a href="mockups/09-decorate-refine.jpg"><img src="mockups/09-decorate-refine.jpg" alt="Decorate step 3: refining one piece and one room"></a>
+<figcaption><b>Mockup 9 — refining.</b> The user clicked a wall torch. Right: what it is, <i>why it is there</i> (the rule that placed it, in a sentence), what it can be swapped for, its light, whether the change applies to this one, the four on pillars, or all sixteen, and a plain statement that it does not block players. Left: the room being stood in — its role, its own sliders (grey ones still follow the map), and its layers of decoration, each of which can be hidden or re-rolled alone. The other torch placed by the same rule is ringed in blue. Tools on the rail: Pick, Paint (wear, moss, damage), Add a piece, Lights, Clear an area.</figcaption></figure>
+
+<p>The user asked for two things at once: the ability to refine specific detail, <i>and</i> the ability to just set how decoration is done overall. They are the same system at different scopes. A change always applies at the narrowest scope the user chose and everything narrower inherits it:</p>
+<table>
+  <tr><th>Scope</th><th>What can be set</th><th>How</th></tr>
+  <tr><td><b>Whole map</b></td><td>Style, variant, roll, the six sliders, the keep switches.</td><td>Step 2 panel.</td></tr>
+  <tr><td><b>One room</b></td><td>Its role (hall, connector…), its own style or variant, its own sliders, its own roll.</td><td>The room card; a grey slider follows the map until moved.</td></tr>
+  <tr><td><b>One layer of a room</b></td><td>Structure, trim, surfaces, props or lights: show, hide, re-roll.</td><td>The eye and dice beside each layer.</td></tr>
+  <tr><td><b>One piece</b></td><td>Swap, nudge, change its light, remove, pin.</td><td>Click it. Click twice to pick every piece like it.</td></tr>
+  <tr><td><b>An area, by brush</b></td><td>More or less wear, moss or damage; “no decoration here”.</td><td>Paint tool; the same paint tool the editor already has for texture blends.</td></tr>
+  <tr><td><b>A rule</b></td><td>“A torch every 256 units” becomes every 384; “only in halls”.</td><td>“Change the rule…” on any piece it placed. For people who want to go that deep.</td></tr>
+  <tr><td><b>Out of the system</b></td><td>“Make it mine” turns a piece into ordinary map geometry.</td><td>From then on it is edited with the normal tools and decoration leaves it alone.</td></tr>
+</table>
+
+<h4>Why changes by hand survive</h4>
+<p>Each generated piece has a permanent name built from <i>what it is attached to</i> — “torch, placed by the pillar-torch rule, on the north side of pillar 3” — not from the order it was generated in. So when the user re-rolls, changes a slider, or moves an unrelated wall, the same torch is still the same torch and a pin or a brightness change stays on it. Changing to another style keeps pinned pieces by role: a pinned Cathedral torch becomes the Infernal style's torch in the same place. If the thing a change was attached to disappears (the pillar was deleted), the change is not silently dropped: it is listed under “changes by hand → Review”.</p>
+
+<h3 id="finish">11.4 Step 4 — Finish and play, and comparing</h3>
+<figure><a href="mockups/10-decorate-compare.jpg"><img src="mockups/10-decorate-compare.jpg" alt="Before and after comparison"></a>
+<figcaption><b>Mockup 10 — comparing.</b> Holding <span class="kbd">C</span> anywhere in Decorate shows the original for as long as it is held; <span class="kbd">V</span> pins this split view, with a handle to wipe across. Both halves are the same camera and move together. The list on the left is the checker's report: walkable space identical, doorways full width, gameplay pieces unchanged. The strip at the bottom flips through other styles for the right-hand half. “What is solid” replaces the picture with a flat view of collision, which must be identical on both sides.</figcaption></figure>
+<p>Finishing does three things: bakes final-quality lighting in the background (the user can keep working or play immediately on preview lighting), runs the fairness and performance checks and shows anything that failed, and saves. Then <span class="kbd">F9</span> plays the decorated map.</p>
+
+<h3 id="pack">11.5 What a style is made of</h3>
+<p>A style is a <b>data pack</b>: text files, textures and prop models, no program code. That makes styles safe to download with a map and possible for the community to make. A sketch of the description file (the syntax follows the map format's conventions; the content is illustrative):</p>
+<pre><code>style "cathedral" {
+  label   "Cathedral"
+  search  church gothic stone candle
+
+  variant "sanctified" { palette warm   grade(sat 1.05, contrast 1.05, tint #fff3de)  wear 0.2  greenery 0.0  light candle  sky dusk_gold }
+  variant "ruined"     { palette cold   grade(sat 0.78, contrast 1.08, tint #cbd9e8)  wear 0.8  greenery 0.6  light moon    sky overcast   broken on }
+  variant "crypt"      { palette green  grade(sat 0.85, contrast 1.15, tint #bfd9c6)  wear 0.5  greenery 0.1  light witch   sky none }
+
+  materials {                       # by ROLE; each is a stack of graded + blended layers
+    wall         stone_ashlar  + dirt by low_and_enclosed  + moss by sky * greenery
+    floor.hall   checker(marble_cream, marble_umber, 64)   + wear by traffic
+    floor.other  flagstone     + grime by enclosed         + growth by damp * greenery
+    ceiling      plaster_vault
+    trim         limestone
+  }
+
+  kit {                             # WHAT to add, to WHICH part, under WHAT condition
+    wall.foot     sweep   skirting_ogee      along every wall
+    wall.head     sweep   cornice_dentil     along walls taller than 160
+    wall.bay      module  buttress_rib       every 256 in halls
+    pillar        module  plinth + fluted_shaft + gothic_capital
+    doorway       module  pointed_arch_frame              # sized to the opening it finds
+    window        module  tracery_frame + stained_glass   # glass tints the light through it
+    pillar.light  prop    wall_torch         on pillar sides facing a path, 150 up
+    wall.light    prop    wall_torch         every 320, not in connectors
+    wall.hang     prop    banner             on wall bays, 1 in 3
+  }
+
+  gameplay keep                     # items, pads, spawns keep the game's own look
+}</code></pre>
+<p>Three kinds of geometry cover nearly everything a style adds:</p>
+<ul>
+  <li><b>Sweeps</b> — an outline pushed along a wall, an edge or a pillar: skirting, cornices, pipes, cables, rails. They always fit because they are made to the length they are given.</li>
+  <li><b>Modules</b> — parts built to a measured size: a door frame for a 128-wide door and another for a 192-wide one, a rib that spans whatever the bay turns out to be, a capital for a pillar of any thickness.</li>
+  <li><b>Props</b> — fixed models placed by rule at suitable spots and drawn many times cheaply: torches, banners, crates, statues.</li>
+</ul>
+<p><b>Surfaces</b> use the layered textures the editor's format already has, extended with per-layer colour grading so existing game textures can be re-toned cleanly to fit a style or variant without duplicating bitmaps: each role gets a stack of layers blended by masks, and the masks come from the fields (dirt and damp low on enclosed walls, grime in corners, wear where players walk, soot above torches, moss and creeping plant growth where sky or dampness reach). These are the “modern texture blending” features of the earlier design, driven automatically, and still paintable by hand in Step 3. <b>Lighting</b> comes from the pieces themselves (a torch is a light; a stained-glass window colours the sun through it) plus a sky, sun and fog per variant.</p>
+
+<h3 id="fair">11.6 The fairness rule: decoration never lies about what is solid</h3>
+<p>In a fast competitive shooter, scenery that looks solid but is not — or the reverse — changes who wins. So decoration is drawing only; it never adds or removes collision, and what it may draw is limited by where it is:</p>
+<table>
+  <tr><th>Class</th><th>Examples</th><th>Where it is allowed</th><th>Collision</th></tr>
+  <tr><td><b>Relief</b></td><td>Skirting, cornices, door frames, ribs, panels, shallow buttresses.</td><td>Hugging a solid surface: at most <b>8 units</b> proud where a player can touch it (up to 96 units above a floor), at most 24 units higher up. Never inside a doorway's clear width — frames go on the wall face around the opening.</td><td>None. The real wall is right behind it, so a player slides along exactly as on the plain map.</td></tr>
+  <tr><td><b>Soft</b></td><td>Banners, chains, cobwebs, hanging lamps, foliage.</td><td>In open air where it cannot hide a player: above head height, or thin enough to see through.</td><td>None, and it looks it: shots and players pass.</td></tr>
+  <tr><td><b>Hard</b></td><td>Statues, crates, thick columns, railings — things that read as solid.</td><td>Only where no player can ever be and no line of fire between two reachable spots passes: sealed alcoves, beyond windows, above the ceiling line.</td><td>None needed, because nothing can reach it.</td></tr>
+  <tr><td><b>Proposal</b></td><td>A hard piece the style would like in reachable space.</td><td>Never placed automatically. Offered as “Add a crate here? This changes the map.”</td><td>If accepted it becomes ordinary map geometry with collision — a normal, undoable map edit, not decoration.</td></tr>
+</table>
+<p>A checker (work item <b>D14</b>) enforces this for every generated piece using the same grid of air cubes that Step 1 built: it knows every position a player's body can occupy and every doorway's width. It also checks two softer things: that no reachable spot is left darker than a minimum (styles must not create pitch-black corners to hide in), and that foliage and clutter in the play space stay below a density that could conceal a player. Failures are fixed automatically where possible (the piece is dropped or thinned) and listed otherwise. The relief limits are settings, with these values as defaults.</p>
+
+<h3 id="storage">11.7 What is saved, and multiplayer</h3>
+<ul>
+  <li><b>The map file stores the recipe only</b>: style, variant, roll, sliders, room and piece changes, and the corrections from Step 1. A few kilobytes of text in the existing <code>.vmap</code> file.</li>
+  <li><b>The generated geometry is a cache</b> beside the map, rebuilt whenever the recipe, the map or the style pack changes. This is backlog item <b>P6 [build cache]</b>, which is why it is in Phase 0.</li>
+  <li><b>Generation is exact and repeatable.</b> The same map, recipe and style pack must produce the identical result on every machine and operating system, so a server and its players all see the same thing without sending the geometry. A test compares result fingerprints across platforms. The style pack's version is recorded; a newer pack prompts rather than silently changing a finished map.</li>
+  <li><b>“Freeze”</b> turns a decorated map into ordinary geometry for hand finishing or for export to other tools, giving up the ability to re-style.</li>
+  <li><b>Co-editing</b>: recipe changes are ops like any other, so two people can decorate together and undo works.</li>
+</ul>
+
+<h3 id="perf">11.8 Performance</h3>
+<table>
+  <tr><th>What</th><th>Target</th><th>How</th></tr>
+  <tr><td>Moving a slider or changing one room</td><td>Result on screen within 0.1 s</td><td>Only the affected room re-solves; pieces are instances of shared models.</td></tr>
+  <tr><td>First decoration of the largest shipped map</td><td>Under 5 s, then instant from cache</td><td>Rooms solve independently and in parallel.</td></tr>
+  <tr><td>Extra cost while playing</td><td>At most 1 ms a frame at full detail on the reference machine</td><td>Merged per room, hidden when the room is not visible, simpler versions at distance; the Detail slider scales it; the status bar shows the cost live.</td></tr>
+  <tr><td>Reading the map (Step 1)</td><td>Under 2 s on the largest shipped map</td><td>Done once and cached; edits re-read only the changed region.</td></tr>
+</table>
+<p class="meta">These are targets to design and test against, not measurements. Per the project's house rules each new per-frame system ships with a profiler scope, and the work is checked with <code>./vx perf-smoke</code> before merging.</p>
+
+<h3>11.9 How this relates to the earlier decoration roadmap</h3>
+<p>The earlier roadmap's items keep their IDs. <b>D1 [layered shader]</b> and <b>D2 [fields and weathering]</b> are prerequisites and are scheduled in Phase 4 before the new work. <b>D3 [decoration editing in-game]</b> becomes the Paint tool of Step 3. <b>D4 [props and lighting]</b> is delivered through the new kit, solver and lighting items (D12, D13, D17) rather than separately. <b>D5 [amplification]</b>, <b>D6 [sky and weather]</b>, <b>D7 [terrain]</b> and <b>D8 [foliage]</b> stay as later work and plug into styles when they exist (a style can name a sky; a variant can ask for rain).</p>
+
+<h2 id="code"><span class="n">12</span>Where the code goes</h2>
+<p>Paths under “today” exist <span class="tag v">verified — listed <code>game/vmap</code>, <code>game/hud</code>, <code>game/menu/framework</code>, <code>src/VortexArena.Formats/Vmap</code></span>. Paths under “new” are proposals.</p>
+<table>
+  <tr><th>Area</th><th>Today</th><th>New or changed</th></tr>
+  <tr><td><b>HUD shell</b></td><td><code>game/hud/EditorPanel.cs</code>, <code>EditorMenuPanel.cs</code>, <code>EditorActionPanel.cs</code>, <code>EditorDialogPanel.cs</code> — text drawn each frame.</td><td>New <code>game/editor/hud/</code> built from real UI controls and the menu's skin (<code>game/menu/framework/MenuSkin.cs</code>): shell, top bar, rail, option bar, inspector, status bar, hint strip, wheel, context menu, command finder. Each old panel is removed when its replacement lands.</td></tr>
+  <tr><td><b>Workspaces and keys</b></td><td><code>game/vmap/EditorController.cs</code>, <code>EditorBinds.cs</code>.</td><td>A workspace setting beside tool and mode; one bind layer per workspace; presets; cursor mode. Commands stay the single way anything is triggered.</td></tr>
+  <tr><td><b>Gizmos</b></td><td><code>game/vmap/EditorGizmos.cs</code>, <code>EditorGrid.cs</code>; <code>VmapHandles.cs</code>.</td><td>Size labels, drag read-outs, snap guides, typed values.</td></tr>
+  <tr><td><b>Tools and ops</b></td><td><code>src/VortexArena.Formats/Vmap/VmapEditTools.cs</code>, <code>VmapEditOps.cs</code>, <code>VmapEditSession.cs</code>, <code>VmapCsgOps.cs</code>.</td><td>Shape builders, repeat/arrange, find-and-replace as new ops; a map checker. Pure library code with unit tests, like the existing ops.</td></tr>
+  <tr><td><b>Radiant</b></td><td><code>game/vmap/EditorOrthoView.cs</code> (one flat view, key <span class="kbd">8</span>); <code>VmapPicking.cs</code>.</td><td>Pane manager; flat-view drawing and mouse editing; menu bar, toolbar, docked panels.</td></tr>
+  <tr><td><b>Blocks</b></td><td>—</td><td>Block layer in the document and its text form (<code>VmapDocument.cs</code>, <code>VmapText.cs</code>), ops and network form (<code>VmapOpWire.cs</code>); chunk mesher and chunk collision on the game side.</td></tr>
+  <tr><td><b>Settings</b></td><td><code>game/menu/framework/CvarControls.cs</code>, <code>QcSettings.cs</code>, <code>QcKeyBinder.cs</code>.</td><td>One registry of editor variables (help, range, page, control); generated pages; the dialog.</td></tr>
+  <tr><td><b>Decoration</b></td><td><code>VmapBlendAtlas.cs</code>, <code>VmapBlendOps.cs</code>, <code>VmapBlendPaint.cs</code> (layers and painting).</td><td>New library <code>src/VortexArena.Decor/</code> with no engine dependency — reading the map, style packs, kit geometry, the solver, the checker — so all of it is unit-testable and runs headless. Engine side in <code>game/decor/</code>: drawing, lights, the Decorate panels.</td></tr>
+  <tr><td><b>World build</b></td><td><code>game/vmap/VmapMapBuilder.cs</code>, <code>VmapGeometryBuilder.cs</code>, <code>VmapCellGrid.cs</code>.</td><td>Draw layer stacks; rebuild only what changed; attach decoration per room.</td></tr>
+</table>
+
+<h2 id="plan"><span class="n">13</span>Implementation plan and estimate</h2>
+<p>Sixty-one work items in six phases. Existing backlog IDs are kept (P, F, T, V, D); new items continue each series or use a new letter: <b>H</b> HUD shell, <b>S</b> settings, <b>R</b> Radiant, <b>K</b> blocks. Size is the estimator's tier: S small, M standard feature, L several modules, XL a subsystem.</p>
+
+<h3>Phase 0 — Foundations</h3>
+<p>Things later phases stand on. All but P7 are already on the backlog.</p>
+<table>
+  <tr><th class="id">ID</th><th>Item</th><th>Needs</th><th>Size</th></tr>
+  <tr><td class="id">F1b</td><td>Draw layer stacks: group faces by their whole stack, not just the base material.</td><td>—</td><td>M</td></tr>
+  <tr><td class="id">F2</td><td>Blend-map shader: blend weights read per pixel, with height-aware blending.</td><td>F1b</td><td>L</td></tr>
+  <tr><td class="id">P6</td><td>Build cache keyed on a fingerprint of the map.</td><td>—</td><td>L</td></tr>
+  <tr><td class="id">P7</td><td><i>New.</i> Rebuild only the changed part of the world after an edit, instead of all of it.</td><td>—</td><td>L</td></tr>
+  <tr><td class="id">P5</td><td>Load a <code>.vmap</code> in normal game modes, not only in the editor.</td><td>P6</td><td>L</td></tr>
+  <tr><td class="id">P3</td><td>Lightmaps from the existing light bake.</td><td>P6</td><td>L</td></tr>
+</table>
+
+<h3>Phase 1 — HUD shell, settings, tools</h3>
+<table>
+  <tr><th class="id">ID</th><th>Item</th><th>Needs</th><th>Size</th></tr>
+  <tr><td class="id">H1</td><td>HUD toolkit: panels, key and mouse symbols, icon set, cursor mode.</td><td>—</td><td>L</td></tr>
+  <tr><td class="id">H2</td><td>Top bar, workspace switching, status bar.</td><td>H1</td><td>M</td></tr>
+  <tr><td class="id">H3</td><td>Tool rail and option bar.</td><td>H1</td><td>M</td></tr>
+  <tr><td class="id">H4</td><td>Inspector with typed position, size and material.</td><td>H1</td><td>L</td></tr>
+  <tr><td class="id">H5</td><td>Crosshair label and hint strip.</td><td>H1</td><td>M</td></tr>
+  <tr><td class="id">H6</td><td>Tool wheel.</td><td>H1</td><td>M</td></tr>
+  <tr><td class="id">H7</td><td>Visual right-click menu.</td><td>H1</td><td>M</td></tr>
+  <tr><td class="id">H8</td><td>Command finder.</td><td>H1</td><td>M</td></tr>
+  <tr><td class="id">H9</td><td>Size labels, drag read-outs, snap guides, typed values.</td><td>H1</td><td>L</td></tr>
+  <tr><td class="id">H10</td><td>Confirmation toasts, orientation tripod, first-run tour.</td><td>H2</td><td>S</td></tr>
+  <tr><td class="id">S1</td><td>Settings dialog with search.</td><td>H1</td><td>M</td></tr>
+  <tr><td class="id">S2</td><td>Register every editor variable with help, range and page.</td><td>S1</td><td>M</td></tr>
+  <tr><td class="id">S3</td><td>Key layouts and per-workspace keys, with conflict handling.</td><td>S1</td><td>L</td></tr>
+  <tr><td class="id">S4</td><td>Hints, accessibility, export and import.</td><td>S1</td><td>M</td></tr>
+  <tr><td class="id">T8–T16</td><td>The nine tools of <a href="#tools">section 9</a>.</td><td>H1, H9</td><td>S–L each</td></tr>
+  <tr><td class="id">V1</td><td>Drive every workspace by hand and fix what that finds (already on the backlog).</td><td>H9, T12, S3</td><td>L</td></tr>
+</table>
+
+<h3>Phase 2 — Radiant workspace</h3>
+<table>
+  <tr><th class="id">ID</th><th>Item</th><th>Needs</th><th>Size</th></tr>
+  <tr><td class="id">R1</td><td>Pane layout: camera plus flat views, resizable, maximise.</td><td>H1</td><td>L</td></tr>
+  <tr><td class="id">R2</td><td>Flat-view drawing: grid, outlines, handles, size labels, entity icons.</td><td>R1</td><td>L</td></tr>
+  <tr><td class="id">R3</td><td>Flat-view editing: select, draw, move, stretch, cut, rotate.</td><td>R2</td><td>XL</td></tr>
+  <tr><td class="id">R4</td><td>Menu bar and toolbar with explanations.</td><td>R1</td><td>M</td></tr>
+  <tr><td class="id">R5</td><td>Entity list and plain-language entity panel.</td><td>R1</td><td>L</td></tr>
+  <tr><td class="id">R6</td><td>Docked surface panel and texture browser.</td><td>R1, H4</td><td>M</td></tr>
+  <tr><td class="id">R7</td><td>NetRadiant key preset; self-explaining status line.</td><td>R3, S3</td><td>M</td></tr>
+</table>
+
+<h3>Phase 3 — Blocks workspace</h3>
+<table>
+  <tr><th class="id">ID</th><th>Item</th><th>Needs</th><th>Size</th></tr>
+  <tr><td class="id">K1</td><td>Block layer: storage in the map file, ops, undo, co-editing.</td><td>—</td><td>XL</td></tr>
+  <tr><td class="id">K2</td><td>Chunk mesher and chunk collision.</td><td>K1</td><td>L</td></tr>
+  <tr><td class="id">K3</td><td>Shapes: slab, ramp, stairs, pillar, arch, with turning.</td><td>K2</td><td>L</td></tr>
+  <tr><td class="id">K4</td><td>Blocks HUD: hotbar, ghost, fill, pick, break.</td><td>K2, H1</td><td>L</td></tr>
+  <tr><td class="id">K5</td><td>Palette, search, saved builds.</td><td>K4</td><td>M</td></tr>
+  <tr><td class="id">K6</td><td>Gameplay pieces on the block grid.</td><td>K4</td><td>M</td></tr>
+  <tr><td class="id">K7</td><td>Convert to brushes; block meanings feed the decorator.</td><td>K3</td><td>M</td></tr>
+  <tr><td class="id">K8</td><td>Block size option; mixing blocks and brushes.</td><td>K3</td><td>S</td></tr>
+</table>
+
+<h3>Phase 4 — Decoration core</h3>
+<table>
+  <tr><th class="id">ID</th><th>Item</th><th>Needs</th><th>Size</th></tr>
+  <tr><td class="id">D1</td><td>Layered surface shader (existing roadmap item).</td><td>F2, P3</td><td>L</td></tr>
+  <tr><td class="id">D2</td><td>Fields and weathering generators (existing roadmap item).</td><td>D1</td><td>XL</td></tr>
+  <tr><td class="id">D9</td><td>Reading the map: rooms, openings, elements, questions.</td><td>D2</td><td>XL</td></tr>
+  <tr><td class="id">D10</td><td>The Understand view and corrections.</td><td>D9, H1</td><td>L</td></tr>
+  <tr><td class="id">D11</td><td>Style pack format, loader, validation.</td><td>—</td><td>L</td></tr>
+  <tr><td class="id">D12</td><td>Kit geometry: sweeps, sized modules, props.</td><td>D11</td><td>XL</td></tr>
+  <tr><td class="id">D13</td><td>The solver: recipe in, pieces out, permanent names, pins and changes saved in the map.</td><td>D9, D11, P6, P7</td><td>XL</td></tr>
+  <tr><td class="id">D14</td><td>Fairness checker and the “What is solid” view.</td><td>D13</td><td>L</td></tr>
+  <tr><td class="id">D15</td><td>Decorate panels: style gallery, variants, rolls, sliders, compare.</td><td>D13, H1</td><td>L</td></tr>
+  <tr><td class="id">D16</td><td>Refine panels: pick, why-here, swap, scope, pin, room card.</td><td>D15</td><td>L</td></tr>
+  <tr><td class="id">D3</td><td>Mask painting inside Decorate (existing roadmap item; reuses the paint tool).</td><td>D16</td><td>M</td></tr>
+  <tr><td class="id">D17</td><td>Style lighting, sky and fog; preview first, final quality after.</td><td>D13, P3</td><td>L</td></tr>
+</table>
+
+<h3>Phase 5 — Styles and reach</h3>
+<table>
+  <tr><th class="id">ID</th><th>Item</th><th>Needs</th><th>Size</th></tr>
+  <tr><td class="id">D18</td><td>The first four styles from shipped textures, three variants each: Installation, Foundry, Stone keep, Hive.</td><td>D12, D17</td><td>XL</td></tr>
+  <tr><td class="id">D20</td><td>Decorate from the command line (<code>./vx decorate &lt;map&gt; --style …</code>) and the style console variables.</td><td>D13, P5</td><td>M</td></tr>
+  <tr><td class="id">D19</td><td>Six more styles, starting with Cathedral, Infernal and Brassworks, combining colour-graded/blended shipped textures with CC0 art (decision O3-A).</td><td>D18</td><td>XL</td></tr>
+  <tr><td class="id">D21</td><td>“Make your own style from this one”: an in-editor style editor.</td><td>D18</td><td>L</td></tr>
+</table>
+
+<h3>What can be tried after each phase</h3>
+<table>
+  <tr><th>Checkpoint</th><th>After</th><th>The user can…</th></tr>
+  <tr><td><b>A</b></td><td>Phase 1</td><td>Open the editor, find any command without the console, build stairs with a card, see sizes while dragging, change any option in a menu.</td></tr>
+  <tr><td><b>B</b></td><td>Phase 2</td><td>Lay out a map in four views with NetRadiant keys.</td></tr>
+  <tr><td><b>C</b></td><td>Phase 3</td><td>Build a fort from blocks with a friend and play it immediately.</td></tr>
+  <tr><td><b>D</b></td><td>Phase 4</td><td>Open a classic map, see how the editor reads it, dress it in one style, adjust a torch, compare before and after.</td></tr>
+  <tr><td><b>E</b></td><td>Phase 5</td><td>Choose among four styles with variants; go from block sketch to decorated, lit, playable map in minutes.</td></tr>
+</table>
+
+<h3>Estimate</h3>
+<p>Produced by the project estimator, which sizes each work item, schedules them by their dependencies across parallel agents, and calibrates on this repository's own commit history (918 commits over 54 active days) <span class="tag v">verified — ran the calibration and the estimator on 2026-12-11</span>. Assumptions: three agents working in parallel, a domain multiplier for visual and engine-integration work, and one to three hands-on review sessions for each piece of interface. Three clocks are given because they differ greatly: hours of build activity, and calendar time at three paces.</p>
+<table>
+  <tr><th>Scope</th><th class="num">Build hours: low</th><th class="num">expected</th><th class="num">high</th><th class="num">Calendar, normal pace (expected)</th><th class="num">Calendar, focused sprint (expected)</th></tr>
+  <tr><td><b>Whole plan</b></td><td class="num">125.2</td><td class="num"><b>159.4</b></td><td class="num">202.7</td><td class="num"><b>13.0 weeks</b> (10.2–16.5)</td><td class="num">4.4 weeks (3.4–5.6)</td></tr>
+  <tr><td>Phase 0 — foundations</td><td class="num">10.8</td><td class="num">14.8</td><td class="num">20.0</td><td class="num">8.4 days (6.2–11.4)</td><td class="num">2.8 days</td></tr>
+  <tr><td>Phase 1 — HUD, settings, tools</td><td class="num">31.2</td><td class="num">40.5</td><td class="num">53.9</td><td class="num">3.3 weeks (2.5–4.4)</td><td class="num">7.8 days</td></tr>
+  <tr><td>Phase 2 — Radiant</td><td class="num">17.8</td><td class="num">23.7</td><td class="num">32.0</td><td class="num">13.5 days (10.2–18)</td><td class="num">4.5 days</td></tr>
+  <tr><td>Phase 3 — Blocks</td><td class="num">21.4</td><td class="num">29.1</td><td class="num">40.3</td><td class="num">2.4 weeks (12.2–23 days)</td><td class="num">5.6 days</td></tr>
+  <tr><td>Phase 4 — decoration core</td><td class="num">40.1</td><td class="num">52.5</td><td class="num">69.5</td><td class="num">4.3 weeks (3.3–5.7)</td><td class="num">10.1 days</td></tr>
+  <tr><td>Phase 5 — styles and reach</td><td class="num">18.1</td><td class="num">26.8</td><td class="num">38.6</td><td class="num">2.2 weeks (10.4–22 days)</td><td class="num">5.1 days</td></tr>
+</table>
+<ul>
+  <li><b>Reading the table.</b> “Build hours” is active time: agents working plus a person prompting, reviewing and testing. Of the expected 159 hours, about 54 are human review and hands-on checking; agent compute across the three agents totals about 216 hours. At a part-time pace the whole plan is about 39 weeks (31–50).</li>
+  <li><b>The phases add up to more than the whole</b> (187 against 159 hours) because the whole-plan figure lets phases overlap wherever their dependencies allow; each phase figure is that phase run alone.</li>
+  <li><b>Cross-check.</b> The estimator's independent top-down figure for the whole plan is 174.9 hours, within 10% of the bottom-up 159.4. For Phase 5 alone the two disagree by more than three times (35.3 against 10.9 hours) and the table shows the blend: that phase is art direction and review, which code size does not predict.</li>
+  <li><b>What would double it.</b> The estimator names <b>D19 [six more styles]</b> as the largest single risk (about 21 hours of swing), then <b>V1 [drive editor by hand]</b>, <b>P7 [incremental rebuild]</b> and <b>K2 [chunk mesher and collision]</b>.</li>
+  <li><b>Not included:</b> producing or sourcing any new CC0 textures and models for D19; and time spent playing the result for fun.</li>
+</ul>
+
+<h3>Suggested order</h3>
+<ol>
+  <li><b>F1b [draw layer stacks]</b> and <b>H1 [HUD toolkit]</b> first, in parallel — each unblocks the most.</li>
+  <li>The rest of Phase 0 alongside Phase 1; <b>D11 [style pack format]</b> and <b>D12 [kit geometry]</b> can also start here because they depend on nothing else.</li>
+  <li>Phases 2 and 3 in parallel once H1 exists; they do not touch each other.</li>
+  <li>Phase 4 when <b>P6 [build cache]</b>, <b>P7 [incremental rebuild]</b> and <b>F2 [blend-map shader]</b> are in.</li>
+  <li>Phase 5, with <b>D19 [six more styles]</b> using colour-graded/blended shipped textures plus CC0 packs per decision <b>O3-A [art sourcing]</b>.</li>
+</ol>
+
+<h2 id="risks"><span class="n">14</span>Risks</h2>
+<table>
+  <tr><th>Risk</th><th>Why it matters</th><th>What the plan does about it</th></tr>
+  <tr><td><b>The map reader misjudges real maps.</b></td><td>Classic maps are irregular: curved halls, rooms that flow into each other, outdoor areas with no ceiling. A wrong reading gives silly decoration.</td><td>It works on the playable air, not on how the map was built, so it is not fooled by construction. Step 1 shows the reading and takes corrections. Tested against every shipped map with saved expected results; a new misreading becomes a test.</td></tr>
+  <tr><td><b>Generated dressing looks repetitive or cheap.</b></td><td>The whole point is that the result looks made, not stamped.</td><td>Rhythm rules (bays, symmetry about doorways), variation by roll, wear fields, per-room roles. Four styles are built and judged on real maps before the format is frozen and more are made.</td></tr>
+  <tr><td><b>Decoration changes how a map plays.</b></td><td>Hiding spots, darker corners, visual noise.</td><td>The fairness rule and its checker; a minimum-brightness check; everyone sees the map's chosen style uniformly (decision <b>O5-B</b>).</td></tr>
+  <tr><td><b>The HUD has never been felt.</b></td><td>The editor's operations are tested; nobody has used it by hand for an hour (<b>V1</b>). Mockups can be wrong about feel.</td><td>V1 is in Phase 1 with three hands-on sessions budgeted. H1–H5 are built first on the Fly workspace so the shell is tried before three more workspaces depend on it.</td></tr>
+  <tr><td><b>Too many panels for a first-person view.</b></td><td>Screen clutter fights with seeing the map.</td><td>Panels collapse; the inspector is hidden with nothing selected; Blocks shows almost nothing; hints fade once learned; one key hides the whole HUD.</td></tr>
+  <tr><td><b>Results differ between machines.</b></td><td>A server and a player would see different decoration.</td><td>Exactness is a requirement with a cross-platform fingerprint test from the first solver commit, not a later fix.</td></tr>
+  <tr><td><b>Edits stay slow.</b></td><td>Every geometry change rebuilds the world today; sliders and block placing need to feel instant.</td><td><b>P7 [incremental rebuild]</b> in Phase 0; blocks avoid the problem by having their own chunks; decoration re-solves per room.</td></tr>
+  <tr><td><b>Art for most styles does not exist.</b></td><td>Nine of the eighteen styles need new motifs or props, and three more need some.</td><td>Four styles (plus the two plain ones) need none. Shipped game textures are stretched across styles with colour grading and layered weathering/overgrowth blending, sweeps and modules are generated, and remaining gaps come from CC0 libraries (decision <b>O3-A</b>).</td></tr>
+</table>
+
+<h2 id="open"><span class="n">15</span>Decisions</h2>
+<p>All seven decisions were resolved on 2026-12-11. The alternatives remain listed below so the rationale stays on the record.</p>
+
+<div class="opt"><b>O1 — Licence of NetRadiantWeb and the Sandbox builder. <span class="tag v">Decided: A</span></b>
+The request assumed both are GPL; neither states a licence or links its source (<a href="#summary">section 1</a>).
+<ul>
+  <li><b>A <span class="rec">(chosen)</span>:</b> Build from behaviour and layout only, as this plan does, and ask the site's author what the licence is.<br><i>Impact:</i> no legal exposure and no delay; no code is reused, which this plan never relied on.</li>
+  <li><b>B:</b> Hold the Radiant and Blocks phases until the author answers.<br><i>Impact:</i> delays two phases for an answer that would not change what gets built.</li>
+  <li><b>C <span class="skip">(skip)</span>:</b> Treat the code as GPL and copy from it.<br><i>Impact:</i> if the assumption is wrong the game ships code it has no right to; nothing found supports the assumption.</li>
+</ul></div>
+
+<div class="opt"><b>O2 — How blocks are stored. <span class="tag v">Decided: A</span></b>
+Decides whether block building is instant and unlimited.
+<ul>
+  <li><b>A <span class="rec">(chosen)</span>:</b> A chunked block layer in the map file (<a href="#blocks">section 8</a>).<br><i>Impact:</i> one XL item (K1) of new format work; placing is instant, no piece cap, the decorator can read block meanings.</li>
+  <li><b>B:</b> Every block is an ordinary brush.<br><i>Impact:</i> almost no new format work, but each placement rebuilds the world until P7 lands, and a large build is tens of thousands of brushes.</li>
+  <li><b>C <span class="skip">(skip)</span>:</b> Every block is a game object, as in the Sandbox builder.<br><i>Impact:</i> simplest to start; inherits the hard cap (4000 there) and a separate bake step.</li>
+</ul></div>
+
+<div class="opt"><b>O3 — Where the art for new styles comes from. <span class="tag v">Decided: A (with colour grading &amp; blending on shipped textures)</span></b>
+Twelve of the eighteen styles need some or all of their textures and props made; the game does not ship dedicated sets for all of them.
+<ul>
+  <li><b>A <span class="rec">(chosen)</span>:</b> Ship the four shipped-texture styles first; reuse existing game textures wherever appropriate with <b>colour grading and layered blending</b> (dirt/grime build-up, wear, moss, vines and plant growth, dampness); for motifs and props that shipped textures cannot cover (such as Cathedral, Infernal and Brassworks), use public-domain (CC0) material libraries and generate as much geometry as possible from sweeps and modules.<br><i>Impact:</i> no licence risk and no cost; stretches shipped art further through grading and blending; each external CC0 texture's source is recorded in <code>data/licenses</code>.</li>
+  <li><b>B:</b> Commission an artist for a texture and prop set per style.<br><i>Impact:</i> the best and most coherent look; costs money and calendar time per style.</li>
+  <li><b>C:</b> Generate textures with an image model.<br><i>Impact:</i> fast and cheap; raises licence and consistency questions that are the owner's call, and community acceptance in an open-source game is uncertain.</li>
+</ul></div>
+
+<div class="opt"><b>O4 — What a first-time user sees. <span class="tag v">Decided: B</span></b>
+The first minute decides whether someone keeps going.
+<ul>
+  <li><b>A:</b> Ask once, with three pictures: “Build with blocks”, “Edit in first person”, “Classic four-view editor”; remember the answer; changeable in settings.<br><i>Impact:</i> one small dialog; each kind of user lands where they are comfortable.</li>
+  <li><b>B <span class="rec">(chosen)</span>:</b> Always open in Blocks.<br><i>Impact:</i> friendliest for newcomers with no upfront dialog; experienced mappers switch once via the top bar or <span class="kbd">F6</span>/<span class="kbd">F7</span> and can change their default workspace in Editor settings.</li>
+  <li><b>C:</b> Always open in Fly, as today.<br><i>Impact:</i> no change for current users; newcomers meet the hardest workspace first.</li>
+</ul></div>
+
+<div class="opt"><b>O5 — Who chooses the style a player sees. <span class="tag v">Decided: B</span></b>
+Collision is identical in every style, but lighting and visual noise are not.
+<ul>
+  <li><b>A:</b> The map's recipe decides; each player may switch on “plain look” to see any map undecorated; a server may force either for everyone.<br><i>Impact:</i> mappers' work is the default; players who want clarity get it; competitive servers get a level field with one setting.</li>
+  <li><b>B <span class="rec">(chosen)</span>:</b> The map's recipe decides; no player override.<br><i>Impact:</i> everyone sees the exact same map the mapper authored, keeping visual parity automatic and avoiding a separate plain-view toggle.</li>
+  <li><b>C <span class="skip">(skip)</span>:</b> Each player picks any style for any map.<br><i>Impact:</i> fun, but a player on a bright style sees enemies that a player on a dark style cannot; unfair in any serious match.</li>
+</ul></div>
+
+<div class="opt"><b>O6 — What happens to the current text HUD. <span class="tag v">Decided: B</span></b>
+The editor's present panels are text drawn each frame; the new shell replaces them one by one.
+<ul>
+  <li><b>A:</b> Keep it as a “classic text HUD” setting until the new shell has been through the hands-on pass, then delete it.<br><i>Impact:</i> a fallback while the new HUD is young; two HUDs to keep working for one release.</li>
+  <li><b>B <span class="rec">(chosen)</span>:</b> Replace it panel by panel with no fallback.<br><i>Impact:</i> less code to maintain and no dual-HUD divergence; each legacy panel is deleted as its replacement lands.</li>
+</ul></div>
+
+<div class="opt"><b>O7 — What to build first. <span class="tag v">Decided: A</span></b>
+The editor overhaul and the decoration system share only Phase 0, so either could lead; the choice decides what is usable first.
+<ul>
+  <li><b>A <span class="rec">(chosen)</span>:</b> HUD shell, then Blocks and Radiant in parallel, then decoration (the order in section 13).<br><i>Impact:</i> usability improves within the first phase; decoration arrives with a proper interface.</li>
+  <li><b>B:</b> Decoration first, driven from the console.<br><i>Impact:</i> the most striking demo soonest; it still needs Phase 0, and its controls would be built twice.</li>
+</ul></div>
+
+<h2 id="mockups"><span class="n">16</span>About the mockups</h2>
+<p>The eleven screens are pictures of a design, not screenshots of the game. They were made without running the game client: a small scene description and software renderer (<code>src/vx-scene.js</code>, <code>src/vx-themes.js</code>, <code>src/render.js</code>) drew the 3D views, and the HUD was laid out as web pages on top (<code>src/NN-*.html</code>, <code>src/mock.css</code>, <code>src/mock.js</code>) using the game's own font, with selection outlines and labels projected through the same camera so they sit on the right pixels. <code>src/shoot.sh</code> turns the pages into the images in <code>mockups/</code>.</p>
+<ul>
+  <li><b>What is representative:</b> layout, wording, what information appears where, colours, the interaction each screen implies.</li>
+  <li><b>What is not:</b> rendering quality (flat colours stand in for textures), exact sizes of panels, and the decorated views, which are sketches of the idea rather than output of a decorator.</li>
+  <li><b>The decorated sketches are generated, though.</b> <code>vx-themes.js</code> is a toy version of section 11: it is given the description of the test map (rooms, wall runs, doorways, pillars) and a style, and emits trims, frames, ribs, torches and lights by rule. It already follows the fairness rule — frames sit on the wall face, never in the doorway — which is a useful early sign the approach holds together.</li>
+</ul>
+<table>
+  <tr><th>File</th><th>Shows</th></tr>
+  <tr><td><a href="mockups/01-fly-hud.jpg">01-fly-hud.jpg</a></td><td>The shell in the Fly workspace.</td></tr>
+  <tr><td><a href="mockups/02-tool-wheel.jpg">02-tool-wheel.jpg</a></td><td>The tool wheel.</td></tr>
+  <tr><td><a href="mockups/03-hud-states.jpg">03-hud-states.jpg</a></td><td>Right-click menu, command finder, drag read-out, shape builder.</td></tr>
+  <tr><td><a href="mockups/04-radiant.jpg">04-radiant.jpg</a></td><td>The Radiant workspace.</td></tr>
+  <tr><td><a href="mockups/05-blocks-hud.jpg">05-blocks-hud.jpg</a></td><td>The Blocks workspace during a fill.</td></tr>
+  <tr><td><a href="mockups/06-blocks-palette.jpg">06-blocks-palette.jpg</a></td><td>The block palette.</td></tr>
+  <tr><td><a href="mockups/07-decorate-theme.jpg">07-decorate-theme.jpg</a></td><td>Decorate step 2: choosing a style.</td></tr>
+  <tr><td><a href="mockups/08-decorate-understand.jpg">08-decorate-understand.jpg</a></td><td>Decorate step 1: what the editor understood.</td></tr>
+  <tr><td><a href="mockups/09-decorate-refine.jpg">09-decorate-refine.jpg</a></td><td>Decorate step 3: refining a piece and a room.</td></tr>
+  <tr><td><a href="mockups/10-decorate-compare.jpg">10-decorate-compare.jpg</a></td><td>Before and after.</td></tr>
+  <tr><td><a href="mockups/11-editor-settings.jpg">11-editor-settings.jpg</a></td><td>The Editor settings menu.</td></tr>
+</table>
+
+</main>
+</body>
+</html>

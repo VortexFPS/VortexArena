@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """perf-report — summarize / diff FrameProfiler session logs (stdlib only, no pandas).
 
-The game writes ~/XonData/logs/session-<stamp>.log (hitch lines + summary) and a parallel
+The game writes ~/XonData/logs/session-<stamp>-p<pid>.log (hitch lines + summary) and a parallel
 .csv (per-frame numeric timeline) whenever cl_frameprofiler >= 1. This turns those into
 answers: percentiles + 1%/0.1% lows (full session AND a post-load window, so load/join
 noise can't mask steady-state smoothness), a hitch census split into primaries vs recovery

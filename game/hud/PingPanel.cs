@@ -33,7 +33,7 @@ public partial class PingPanel : HudPanel
     /// <summary>Always animating — ping changes continuously, so redraw each frame while shown.</summary>
     public override bool IsDynamic => true;
 
-    public override void _Process(double delta)
+    public override void DriveFrame(double delta)
     {
         bool show = ShowMode() != 0 && PingProvider is not null;
         if (show != Visible)

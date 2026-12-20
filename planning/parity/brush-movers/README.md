@@ -47,7 +47,7 @@ The sample count measures whether the model moves. The server tick test independ
 
 ### Reproduce
 
-Use matching native server and client builds. Native protocol 34 adds a visible non-solid brush kind. The legacy protocol is unchanged. Run `./vx maps` in an existing checkout to install the extra models. A targeted `./vx maps --only darkzone` suffices when the other packs are already installed.
+Use matching native server and client builds. Native protocol 36 adds a visible non-solid brush kind. The legacy protocol is unchanged. Run `./vx maps` in an existing checkout to install the extra models. A targeted `./vx maps --only darkzone` suffices when the other packs are already installed.
 
 From the repository root, with the .NET SDK and Godot .NET available, run the following commands. The real-map unit tests are conditional on installed data. Run the verification step first to require all packs.
 

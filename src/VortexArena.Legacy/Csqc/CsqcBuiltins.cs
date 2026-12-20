@@ -34,6 +34,7 @@ public sealed partial class CsqcBuiltins
         _f = host.Fields;
         _g = host.Globals;
         _presentation = host.Presentation;
+        _vm.BuiltinCallCounts = _calls;
     }
 
     /// <summary>Every builtin this class registers: its number, its DarkPlaces name, and whether its
@@ -53,12 +54,7 @@ public sealed partial class CsqcBuiltins
     private void Add(int number, string name, QcBuiltin builtin, bool forwarded)
     {
         _registered.Add((number, name, forwarded));
-        long[] calls = _calls;
-        _vm.RegisterBuiltin(number, vm =>
-        {
-            calls[number]++;
-            builtin(vm);
-        });
+        _vm.RegisterBuiltin(number, builtin);
     }
 
     internal void Register()

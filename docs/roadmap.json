@@ -1,0 +1,982 @@
+{
+  "schema": 1,
+  "project": "Vortex Arena",
+  "website": "https://vortexfps.org",
+  "roadmap_url": "https://vortexfps.org/roadmap/",
+  "repository": "https://github.com/VortexFPS/VortexArena",
+  "updated": "2026-12-16",
+  "current_milestone": "alpha",
+  "intro": "Vortex Arena is built in the open across three major release milestones—from a playable, self-contained Alpha with modern tooling and netcode, through a visually distinct and community-driven Beta, to a launch-ready 1.0 release.",
+  "stats": {
+    "items": {
+      "done": 0,
+      "in_progress": 8,
+      "planned": 17,
+      "total": 25
+    },
+    "details": {
+      "done": 12,
+      "total": 106,
+      "percent": 11
+    }
+  },
+  "milestones": [
+    {
+      "id": "alpha",
+      "name": "Alpha",
+      "label": "Milestone 1",
+      "status": "in_progress",
+      "status_label": "In Progress",
+      "summary": "Deliver a self-contained, rebranded Vortex Arena alpha with responsive weapon/projectile prediction and netcode, a functioning in-game map editor, a reliable desktop launcher, sandboxed WebAssembly client mods, and official server master, orchestration, and matchmaking through Conductor.",
+      "stats": {
+        "items": {
+          "done": 0,
+          "in_progress": 6,
+          "planned": 1,
+          "total": 7
+        },
+        "details": {
+          "done": 10,
+          "total": 33,
+          "percent": 30
+        }
+      },
+      "items": [
+        {
+          "id": "alpha-ui-branding",
+          "title": "Menu, HUD & Branding Redesign",
+          "status": "in_progress",
+          "status_label": "In Progress",
+          "area": "UI & Brand",
+          "repo": "VortexArena",
+          "summary": "Replace the inherited Xonotic menu skin and HUD chrome with a clean, cohesive Vortex Arena front-end built on the Vortex design system.",
+          "details": [
+            {
+              "text": "Finalize the Vortex emblem, wordmark, color palette, typography, and UI design tokens",
+              "done": true
+            },
+            {
+              "text": "Complete the internal project, namespace, and default server-identity rebrand",
+              "done": true
+            },
+            {
+              "text": "Redesign the main menu, server browser, lobby, settings, and pause screens",
+              "done": false
+            },
+            {
+              "text": "Redesign the in-game HUD (health/armor, ammo, timers, kill feed, scoreboard, crosshair, and damage feedback)",
+              "done": false
+            },
+            {
+              "text": "Ship dedicated Vortex Arena app icons (.ico, .icns, .svg), splash/loading art, and remove remaining legacy Xonotic branding",
+              "done": false
+            }
+          ],
+          "links": [],
+          "progress": {
+            "done": 2,
+            "total": 5,
+            "percent": 40
+          }
+        },
+        {
+          "id": "alpha-netcode-prediction",
+          "title": "Client-Side Weapon/Projectile Prediction & Enhanced Netcode",
+          "status": "in_progress",
+          "status_label": "In Progress",
+          "area": "Networking",
+          "repo": "VortexArena",
+          "summary": "Make online combat feel crisp and immediate at real-world pings by finishing client-side weapon and projectile prediction and hardening the authoritative netcode layer.",
+          "details": [
+            {
+              "text": "Authoritative 72 Hz simulation, ENet transport, per-render-frame movement prediction, reconciliation, and hitscan lag compensation",
+              "done": true
+            },
+            {
+              "text": "Client-side weapon firing, refire cadence, reload, and weapon-switch prediction with smooth misprediction reconciliation",
+              "done": false
+            },
+            {
+              "text": "Client-side projectile prediction with seamless visual handoff to authoritative server projectiles",
+              "done": false
+            },
+            {
+              "text": "Netcode resilience under packet loss, jitter, and full matches (delta compression, snapshot pacing, bandwidth tuning, and pure-client edge cases)",
+              "done": false
+            },
+            {
+              "text": "Multi-client internet playtesting and automated latency/loss soak verification",
+              "done": false
+            }
+          ],
+          "links": [],
+          "progress": {
+            "done": 1,
+            "total": 5,
+            "percent": 20
+          }
+        },
+        {
+          "id": "alpha-map-editor",
+          "title": "In-Game Map Editor",
+          "status": "in_progress",
+          "status_label": "In Progress",
+          "area": "Creation Tools",
+          "repo": "VortexArena",
+          "summary": "Let mappers build, texture, light, validate, and playtest .vmap arenas directly inside the game without an external toolchain.",
+          "details": [
+            {
+              "text": "Single-file .vmap format, brush/patch/entity editing, CSG tools, blend-map painting, light baking, and two-tier build cache",
+              "done": true
+            },
+            {
+              "text": "Visual editor HUD, multi-workspace workflow (Blocks, Fly, Radiant, Decorate), shape builders, live map checker, and editor settings menu",
+              "done": true
+            },
+            {
+              "text": "Merge the editor overhaul to main and complete live interactive usability and playtest passes",
+              "done": false
+            },
+            {
+              "text": "Bake rendering occluders for .vmap builds and finish .map interop export with layer flattening",
+              "done": false
+            },
+            {
+              "text": "Complete co-editing sync (host document handshake on join and guest-local undo)",
+              "done": false
+            }
+          ],
+          "links": [
+            {
+              "label": "Map editor backlog",
+              "url": "https://github.com/VortexFPS/VortexArena/blob/main/planning/map-editor-backlog.md"
+            }
+          ],
+          "progress": {
+            "done": 2,
+            "total": 5,
+            "percent": 40
+          }
+        },
+        {
+          "id": "alpha-launcher",
+          "title": "Desktop Launcher & Updater",
+          "status": "in_progress",
+          "status_label": "In Progress",
+          "area": "Distribution",
+          "repo": "VortexLauncher",
+          "summary": "Give players and server operators one reliable shell to install, verify, update, and launch Vortex Arena—or compile custom branches from source.",
+          "details": [
+            {
+              "text": "Avalonia desktop app, vortex CLI, SHA-256 verified downloads, atomic installs with rollback, and source-build integration via ./vx",
+              "done": true
+            },
+            {
+              "text": "Dedicated server runner daemon (vortex runner) with local management API and Prometheus metrics",
+              "done": true
+            },
+            {
+              "text": "End-to-end self-update verification on Windows (Velopack) and native desktop packaging/icons for Linux and macOS",
+              "done": false
+            },
+            {
+              "text": "Provision minisign release-manifest signing over latest.json as the default trust gate",
+              "done": false
+            },
+            {
+              "text": "Polish first-run setup, update notifications, and channel switching across Windows, Linux, and macOS",
+              "done": false
+            }
+          ],
+          "links": [
+            {
+              "label": "VortexLauncher repository",
+              "url": "https://github.com/VortexFPS/VortexLauncher"
+            }
+          ],
+          "progress": {
+            "done": 2,
+            "total": 5,
+            "percent": 40
+          }
+        },
+        {
+          "id": "alpha-conductor-master",
+          "title": "Server Master (Conductor)",
+          "status": "in_progress",
+          "status_label": "In Progress",
+          "area": "Infrastructure",
+          "repo": "Conductor",
+          "summary": "Stand up Vortex Arena's own public server directory so dedicated servers register and players browse active games independently of legacy Xonotic masters.",
+          "details": [
+            {
+              "text": "Freeze the announce-v1 HTTPS protocol, DTOs, and cross-repo golden fixtures (Conductor.Protocol)",
+              "done": true
+            },
+            {
+              "text": "Build and deploy Conductor.Master at conductor.vortexfps.org with UDP getinfo anti-spoof challenge checks, TTL expiry, and rate limits",
+              "done": false
+            },
+            {
+              "text": "Wire modern HTTPS announce and server-browser listing into Vortex Arena alongside direct UDP ping and LAN discovery",
+              "done": false
+            },
+            {
+              "text": "Seed official regional Alpha servers so new players always have live servers to join",
+              "done": false
+            }
+          ],
+          "links": [
+            {
+              "label": "Conductor repository",
+              "url": "https://github.com/VortexFPS/Conductor"
+            }
+          ],
+          "progress": {
+            "done": 1,
+            "total": 4,
+            "percent": 25
+          }
+        },
+        {
+          "id": "alpha-matchmaking-orchestration",
+          "title": "Matchmaking & Server Orchestration (Conductor)",
+          "status": "planned",
+          "status_label": "Planned",
+          "area": "Infrastructure",
+          "repo": "Conductor",
+          "summary": "Pair queued players into matches and spin up, configure, and manage game servers on demand across official and opt-in community hosts.",
+          "details": [
+            {
+              "text": "Complete Conductor.Orchestrator outbound WebSocket agent enrollment, scoped grants, RBAC, and audit logging",
+              "done": false
+            },
+            {
+              "text": "Automated fleet operations—on-demand server allocation, staged build updates, shared config templates, health checks, and crash recovery",
+              "done": false
+            },
+            {
+              "text": "Conductor matchmaking queue service with mode/region selection, party-aware lobby formation, and automated server handoff",
+              "done": false
+            },
+            {
+              "text": "In-game matchmaking UI (queue status, match-found ready check, automatic connect, and disconnect rejoin)",
+              "done": false
+            }
+          ],
+          "links": [
+            {
+              "label": "Conductor architecture plan",
+              "url": "https://github.com/VortexFPS/VortexArena/blob/main/planning/conductor-master-orchestrator-plan.md"
+            }
+          ],
+          "progress": {
+            "done": 0,
+            "total": 4,
+            "percent": 0
+          }
+        },
+        {
+          "id": "alpha-wasm-modding",
+          "title": "Sandboxed WebAssembly Client Mods",
+          "status": "in_progress",
+          "status_label": "In Progress",
+          "area": "Modding",
+          "repo": "VortexArena",
+          "summary": "Let modified or newer servers safely push client-side UI, HUD, and presentation mods to older clients inside a deny-by-default WebAssembly sandbox.",
+          "details": [
+            {
+              "text": "Wasmtime sandbox host (vortex_1 ABI), deny-by-default WASI stubs, memory/epoch watchdogs, and C# guest SDK",
+              "done": true
+            },
+            {
+              "text": "In-band server offer protocol, SHA-256 content-addressed download cache, off-thread compilation cache, and player consent rules",
+              "done": true
+            },
+            {
+              "text": "Mount per-mod asset packs in isolated virtual-filesystem scopes with archive-bomb guards",
+              "done": false
+            },
+            {
+              "text": "Add on-screen download progress, finalize consent prompt controls, and wire server-side mod messaging hooks",
+              "done": false
+            },
+            {
+              "text": "Verify trap handling and packaged Wasmtime libraries across Windows, Linux, and macOS, update Wasmtime, and enable mods by default",
+              "done": false
+            }
+          ],
+          "links": [
+            {
+              "label": "Modding guide",
+              "url": "https://github.com/VortexFPS/VortexArena/blob/main/docs/MODDING.md"
+            },
+            {
+              "label": "Mod SDK",
+              "url": "https://github.com/VortexFPS/VortexArena/blob/main/modding-sdk/README.md"
+            }
+          ],
+          "progress": {
+            "done": 2,
+            "total": 5,
+            "percent": 40
+          }
+        }
+      ]
+    },
+    {
+      "id": "beta",
+      "name": "Beta",
+      "label": "Milestone 2",
+      "status": "planned",
+      "status_label": "Planned",
+      "summary": "Transform Vortex Arena into a visually original, community-driven competitive shooter with fleshed-out weapons, new player and weapon models, decorated maps, legacy hardware optimization, accounts, voice chat, integrated pickups, tournaments, and community events.",
+      "stats": {
+        "items": {
+          "done": 0,
+          "in_progress": 2,
+          "planned": 9,
+          "total": 11
+        },
+        "details": {
+          "done": 2,
+          "total": 44,
+          "percent": 5
+        }
+      },
+      "items": [
+        {
+          "id": "beta-procedural-decoration",
+          "title": "Procedural Map Decoration (Full Pipeline)",
+          "status": "in_progress",
+          "status_label": "In Progress",
+          "area": "Maps & Visuals",
+          "repo": "VortexArena",
+          "summary": "Mature the theme-driven procedural map decorator into a complete production system that dresses blockouts into detailed, competitively readable arenas.",
+          "details": [
+            {
+              "text": "Core room/architecture analyzer, deterministic solver, fairness checker, theme packs, and headless ./vx decorate CLI",
+              "done": true
+            },
+            {
+              "text": "Expand architectural kit geometry, surface weathering/overgrowth layers, lighting integration, and environmental detail across all themes",
+              "done": false
+            },
+            {
+              "text": "Refine competitive fairness and silhouette-clarity guarantees across rooms, doorways, and sightlines",
+              "done": false
+            },
+            {
+              "text": "Publish creator documentation and polished tools for authoring custom community themes",
+              "done": false
+            }
+          ],
+          "links": [],
+          "progress": {
+            "done": 1,
+            "total": 4,
+            "percent": 25
+          }
+        },
+        {
+          "id": "beta-updated-maps",
+          "title": "Visually Updated Maps",
+          "status": "planned",
+          "status_label": "Planned",
+          "area": "Maps & Visuals",
+          "repo": "VortexMaps",
+          "summary": "Upgrade the core arena map pool with refreshed materials, lighting, procedural decoration passes, and original Vortex Arena levels.",
+          "details": [
+            {
+              "text": "Curate the core Beta map pool across Duel, DM, TDM, CTF, and team modes",
+              "done": false
+            },
+            {
+              "text": "Apply modernized lighting, layered materials, and procedural decoration passes to flagship maps",
+              "done": false
+            },
+            {
+              "text": "Ship original Vortex Arena maps authored end-to-end in the .vmap editor",
+              "done": false
+            },
+            {
+              "text": "Validate sightlines, pickup readability, jump-pad arcs, and frame-time budgets across every shipped map",
+              "done": false
+            }
+          ],
+          "links": [
+            {
+              "label": "VortexMaps repository",
+              "url": "https://github.com/VortexFPS/VortexMaps"
+            }
+          ],
+          "progress": {
+            "done": 0,
+            "total": 4,
+            "percent": 0
+          }
+        },
+        {
+          "id": "beta-player-models",
+          "title": "New Player Models",
+          "status": "planned",
+          "status_label": "Planned",
+          "area": "Art & Content",
+          "repo": "VortexArena",
+          "summary": "Replace inherited upstream player models with original Vortex Arena character art built for crisp visibility at arena speeds.",
+          "details": [
+            {
+              "text": "Design and build an original Vortex Arena character roster",
+              "done": false
+            },
+            {
+              "text": "Author skeletal rigs, locomotion/combat/death animations, and clean tag/attachment points",
+              "done": false
+            },
+            {
+              "text": "Support high-contrast team coloration, brightskins/forced-model options, and consistent silhouettes at range",
+              "done": false
+            },
+            {
+              "text": "Provide LOD variants so large matches stay fast on older GPUs",
+              "done": false
+            }
+          ],
+          "links": [],
+          "progress": {
+            "done": 0,
+            "total": 4,
+            "percent": 0
+          }
+        },
+        {
+          "id": "beta-weapon-models",
+          "title": "New Weapon Models",
+          "status": "planned",
+          "status_label": "Planned",
+          "area": "Art & Content",
+          "repo": "VortexArena",
+          "summary": "Replace inherited weapon art with cohesive, original first-person viewmodels, third-person worldmodels, and combat effects.",
+          "details": [
+            {
+              "text": "Model original first-person viewmodels and third-person worldmodels for the core arsenal",
+              "done": false
+            },
+            {
+              "text": "Create distinct equip, fire, reload, and idle animations alongside custom muzzle flashes, tracers, and projectiles",
+              "done": false
+            },
+            {
+              "text": "Pair each weapon with clear, recognizable firing and impact sound design",
+              "done": false
+            },
+            {
+              "text": "Support viewmodel customization (FOV, offset, left/right handedness, and hide-viewmodel toggle)",
+              "done": false
+            }
+          ],
+          "links": [],
+          "progress": {
+            "done": 0,
+            "total": 4,
+            "percent": 0
+          }
+        },
+        {
+          "id": "beta-weapon-ammo-design",
+          "title": "Fleshed-Out Weapon & Ammo System Design",
+          "status": "planned",
+          "status_label": "Planned",
+          "area": "Gameplay",
+          "repo": "VortexArena",
+          "summary": "Establish Vortex Arena's own intentional weapon roles, ammo economy, and combat feel rather than relying on inherited defaults.",
+          "details": [
+            {
+              "text": "Define distinct tactical roles, primary/secondary fire interactions, and counterplay across the arsenal",
+              "done": false
+            },
+            {
+              "text": "Finalize ammo pools, pickup quantities, weapon-switch speeds, reload cadence, and map resource economy",
+              "done": false
+            },
+            {
+              "text": "Maintain cleanly layered vortex-balance.cfg rulesets backed by live playtest data",
+              "done": false
+            },
+            {
+              "text": "Publish clear player-facing weapon references and balance changelogs",
+              "done": false
+            }
+          ],
+          "links": [],
+          "progress": {
+            "done": 0,
+            "total": 4,
+            "percent": 0
+          }
+        },
+        {
+          "id": "beta-legacy-performance",
+          "title": "Performance Optimization for Legacy Computers",
+          "status": "in_progress",
+          "status_label": "In Progress",
+          "area": "Engine & Perf",
+          "repo": "VortexArena",
+          "summary": "Keep frame pacing smooth and competitive on older desktops, laptops, and integrated GPUs—not just high-end gaming hardware.",
+          "details": [
+            {
+              "text": "Built-in frame profiler with hitch classification, A/B perf harness, runtime texture compression, and ReadyToRun exports",
+              "done": true
+            },
+            {
+              "text": "Add low-spec graphics presets, render-scale/upscaling controls, and a lean fallback rendering profile for older GPUs",
+              "done": false
+            },
+            {
+              "text": "Trim RAM/VRAM budgets and eliminate asset/shader streaming hitches on 4–8 GB systems",
+              "done": false
+            },
+            {
+              "text": "Establish repeatable legacy-hardware frame-time targets and verify them before every release",
+              "done": false
+            }
+          ],
+          "links": [
+            {
+              "label": "Performance debugging playbook",
+              "url": "https://github.com/VortexFPS/VortexArena/blob/main/docs/PERF-DEBUGGING.md"
+            }
+          ],
+          "progress": {
+            "done": 1,
+            "total": 4,
+            "percent": 25
+          }
+        },
+        {
+          "id": "beta-voice-chat",
+          "title": "Voice Chat Support",
+          "status": "planned",
+          "status_label": "Planned",
+          "area": "Social & Audio",
+          "repo": "VortexArena",
+          "summary": "Provide fast, built-in in-game voice chat so teams and parties can coordinate without leaving the game.",
+          "details": [
+            {
+              "text": "Low-latency Opus voice channels supporting team, party, and optional all-talk/proximity modes",
+              "done": false
+            },
+            {
+              "text": "Push-to-talk, voice-activation threshold, input/output device selection, and per-player volume/mute controls",
+              "done": false
+            },
+            {
+              "text": "Minimal speaker-activity overlay integrated into the HUD",
+              "done": false
+            },
+            {
+              "text": "Server-side voice moderation controls (mute, gag, and opt-out cvars)",
+              "done": false
+            }
+          ],
+          "links": [],
+          "progress": {
+            "done": 0,
+            "total": 4,
+            "percent": 0
+          }
+        },
+        {
+          "id": "beta-user-accounts",
+          "title": "Vortex User Accounts",
+          "status": "planned",
+          "status_label": "Planned",
+          "area": "Platform & Social",
+          "repo": "Conductor",
+          "summary": "Introduce unified Vortex accounts across the game client, launcher, website, and Conductor services.",
+          "details": [
+            {
+              "text": "Account creation, secure authentication, and profile management across web, launcher, and game",
+              "done": false
+            },
+            {
+              "text": "Persistent handle, avatar, clan tag, match stats, and moderation state tied to one identity",
+              "done": false
+            },
+            {
+              "text": "Seamless single sign-on handoff from VortexLauncher into the game client",
+              "done": false
+            },
+            {
+              "text": "Preserve full offline, LAN, and guest play so an account is never required for local games",
+              "done": false
+            }
+          ],
+          "links": [],
+          "progress": {
+            "done": 0,
+            "total": 4,
+            "percent": 0
+          }
+        },
+        {
+          "id": "beta-friends-tournaments",
+          "title": "In-Game Tournament Brackets & Friends System",
+          "status": "planned",
+          "status_label": "Planned",
+          "area": "Social & Competitive",
+          "repo": "VortexArena",
+          "summary": "Bring social play and structured tournaments directly into the Vortex Arena menu and match lifecycle.",
+          "details": [
+            {
+              "text": "Friends list with live presence, current match status, party invites, and one-click join or spectate",
+              "done": false
+            },
+            {
+              "text": "Built-in tournament bracket creation and management (single/double elimination and round-robin)",
+              "done": false
+            },
+            {
+              "text": "Automated match scheduling, ready checks, map vetoes, and score reporting coordinated through Conductor",
+              "done": false
+            },
+            {
+              "text": "Live interactive bracket viewer in the game menu and on the web",
+              "done": false
+            }
+          ],
+          "links": [],
+          "progress": {
+            "done": 0,
+            "total": 4,
+            "percent": 0
+          }
+        },
+        {
+          "id": "beta-pickup-queue",
+          "title": "Integrated Pickup Queue (Game & Launcher)",
+          "status": "planned",
+          "status_label": "Planned",
+          "area": "Social & Competitive",
+          "repo": "VortexArena",
+          "summary": "Move organized arena-FPS pickup games (PUGs) out of chat bots and into a native queue shared by both the game client and VortexLauncher.",
+          "details": [
+            {
+              "text": "Mode-specific pickup queues (Duel, 2v2 TDM, 4v4 CTF, Clan Arena) synchronized between the game and launcher",
+              "done": false
+            },
+            {
+              "text": "Native desktop notifications from VortexLauncher when a queue nears full or pops",
+              "done": false
+            },
+            {
+              "text": "Captain drafting or skill-balanced team splits, ready checks, and substitute backfill",
+              "done": false
+            },
+            {
+              "text": "On-demand Conductor server provisioning and automatic connect when a pickup starts",
+              "done": false
+            }
+          ],
+          "links": [],
+          "progress": {
+            "done": 0,
+            "total": 4,
+            "percent": 0
+          }
+        },
+        {
+          "id": "beta-community-events",
+          "title": "Community Event Calendar & Promotion System",
+          "status": "planned",
+          "status_label": "Planned",
+          "area": "Community",
+          "repo": "VortexWebsite",
+          "summary": "Give communities, clans, and cup organizers a first-class way to schedule and publicize their own events across the Vortex ecosystem.",
+          "details": [
+            {
+              "text": "Structured event submission flow for community playtests, weekly pickups, cups, and mapping contests",
+              "done": false
+            },
+            {
+              "text": "Unified event calendar surfaced in-game, in VortexLauncher, and on vortexfps.org with automatic local timezone display",
+              "done": false
+            },
+            {
+              "text": "One-click RSVP, reminders, and direct links to event brackets, rules, Discord, or live servers",
+              "done": false
+            },
+            {
+              "text": "Organizer permissions and moderation safeguards to keep listings trustworthy and spam-free",
+              "done": false
+            }
+          ],
+          "links": [],
+          "progress": {
+            "done": 0,
+            "total": 4,
+            "percent": 0
+          }
+        }
+      ]
+    },
+    {
+      "id": "v1",
+      "name": "1.0",
+      "label": "Milestone 3",
+      "status": "planned",
+      "status_label": "Planned",
+      "summary": "Launch Vortex Arena 1.0 on Steam and standalone platforms with server-side anti-cheat, welcoming new-player onboarding, esports and replay tools, a built-in community map and mod hub, accessibility and localization, and launch-grade security.",
+      "stats": {
+        "items": {
+          "done": 0,
+          "in_progress": 0,
+          "planned": 7,
+          "total": 7
+        },
+        "details": {
+          "done": 0,
+          "total": 29,
+          "percent": 0
+        }
+      },
+      "items": [
+        {
+          "id": "v1-steam-support",
+          "title": "Steam Support",
+          "status": "planned",
+          "status_label": "Planned",
+          "area": "Distribution",
+          "repo": "VortexArena",
+          "summary": "Ship Vortex Arena on Steam with native Steamworks integration while maintaining full cross-play with standalone launcher installs.",
+          "details": [
+            {
+              "text": "Steam store page, Windows/Linux/macOS depots, and automated release publishing",
+              "done": false
+            },
+            {
+              "text": "Steamworks authentication linked to Vortex accounts for shared friends, stats, and matchmaking",
+              "done": false
+            },
+            {
+              "text": "Steam rich presence, friend invites, join-game support, and optional Steam Cloud config sync",
+              "done": false
+            },
+            {
+              "text": "Full GPLv3+ and Steam distribution compliance review",
+              "done": false
+            }
+          ],
+          "links": [],
+          "progress": {
+            "done": 0,
+            "total": 4,
+            "percent": 0
+          }
+        },
+        {
+          "id": "v1-server-anticheat",
+          "title": "Server-Side Anti-Cheat & Fair Play",
+          "status": "planned",
+          "status_label": "Planned",
+          "area": "Integrity & Security",
+          "repo": "VortexArena",
+          "summary": "Protect competitive integrity primarily on the authoritative server—without invasive kernel drivers—combining visibility gating, movement and input analysis, and repeat-offender ban enforcement.",
+          "details": [
+            {
+              "text": "Server-side visibility and occlusion culling so clients never receive hidden enemy positions (wallhack mitigation)",
+              "done": false
+            },
+            {
+              "text": "Movement and physics anomaly detection (impossible acceleration, strafe/bhop timing patterns, speed and teleport manipulation)",
+              "done": false
+            },
+            {
+              "text": "Mouse kinematics, aim-snap, trigger timing, and activity/input analysis for aimbot and triggerbot detection",
+              "done": false
+            },
+            {
+              "text": "Automated flagging with server-side demo/telemetry capture and human-reviewable evidence to keep false positives near zero",
+              "done": false
+            },
+            {
+              "text": "Repeat-offender and ban-evasion enforcement across official Conductor servers and opt-in community ban lists, backed by a transparent appeal process",
+              "done": false
+            }
+          ],
+          "links": [],
+          "progress": {
+            "done": 0,
+            "total": 5,
+            "percent": 0
+          }
+        },
+        {
+          "id": "v1-onboarding-tutorials",
+          "title": "New-Player Onboarding & Interactive Tutorials",
+          "status": "planned",
+          "status_label": "Planned",
+          "area": "Player Experience",
+          "repo": "VortexArena",
+          "summary": "Lower the arena-FPS skill barrier so brand-new players learn movement, weapons, and map control before jumping into competitive matches.",
+          "details": [
+            {
+              "text": "Interactive movement tutorial teaching strafe-jumping, bunnyhopping, air control, and rocket/blaster jumping with live visual feedback",
+              "done": false
+            },
+            {
+              "text": "Guided weapon range and pickup-timing lessons covering the full core arsenal",
+              "done": false
+            },
+            {
+              "text": "Polished solo practice and graduated bot difficulty progression",
+              "done": false
+            },
+            {
+              "text": "Streamlined first-run setup for mouse sensitivity, FOV, audio, and keybinds",
+              "done": false
+            }
+          ],
+          "links": [],
+          "progress": {
+            "done": 0,
+            "total": 4,
+            "percent": 0
+          }
+        },
+        {
+          "id": "v1-spectator-esports-ranked",
+          "title": "Spectator, Replay, Broadcast Tools & Leaderboards",
+          "status": "planned",
+          "status_label": "Planned",
+          "area": "Competitive",
+          "repo": "VortexArena",
+          "summary": "Equip competitive players, demo reviewers, and tournament casters with broadcast-grade tools alongside persistent skill ratings and leaderboards.",
+          "details": [
+            {
+              "text": "Demo recording and playback with timeline scrubbing, playback speed controls, and automatic highlight bookmarks",
+              "done": false
+            },
+            {
+              "text": "Broadcast spectator HUD (player status bar, item timers, free-cam, chase-cam, auto-director, and streamer mode)",
+              "done": false
+            },
+            {
+              "text": "Skill ratings (MMR), match history, and player performance stats",
+              "done": false
+            },
+            {
+              "text": "In-game and web leaderboards for competitive modes and Race/CTS time trials",
+              "done": false
+            }
+          ],
+          "links": [],
+          "progress": {
+            "done": 0,
+            "total": 4,
+            "percent": 0
+          }
+        },
+        {
+          "id": "v1-community-map-mod-hub",
+          "title": "In-Game Community Map Repository & Mod Hub",
+          "status": "planned",
+          "status_label": "Planned",
+          "area": "Modding & Content",
+          "repo": "VortexArena",
+          "summary": "Let players browse, install, and share community maps and sandboxed WebAssembly mods directly inside Vortex Arena.",
+          "details": [
+            {
+              "text": "In-game browser for community .vmap/.pk3 maps and WASM client mods with search, tags, screenshots, and ratings",
+              "done": false
+            },
+            {
+              "text": "One-click install, SHA-256 verification, version updates, and automatic server-content downloads",
+              "done": false
+            },
+            {
+              "text": "Creator upload and review workflow directly from the editor or CLI",
+              "done": false
+            },
+            {
+              "text": "Stable 1.0 Mod SDK interface and compatibility guarantees for mod authors",
+              "done": false
+            }
+          ],
+          "links": [],
+          "progress": {
+            "done": 0,
+            "total": 4,
+            "percent": 0
+          }
+        },
+        {
+          "id": "v1-accessibility-localization",
+          "title": "Localization & Accessibility",
+          "status": "planned",
+          "status_label": "Planned",
+          "area": "Player Experience",
+          "repo": "VortexArena",
+          "summary": "Ensure Vortex Arena is welcoming, legible, and playable across languages and visual/audio accessibility needs.",
+          "details": [
+            {
+              "text": "Colorblind-safe team and HUD palettes paired with shape and icon indicators",
+              "done": false
+            },
+            {
+              "text": "Configurable HUD scaling, high-contrast options, reduced-motion mode, and visual directional audio cues",
+              "done": false
+            },
+            {
+              "text": "End-to-end UI localization pipeline, Unicode/CJK font support, and community translation workflow",
+              "done": false
+            },
+            {
+              "text": "Localized UI text while keeping console and config numeric parsing locale-invariant",
+              "done": false
+            }
+          ],
+          "links": [],
+          "progress": {
+            "done": 0,
+            "total": 4,
+            "percent": 0
+          }
+        },
+        {
+          "id": "v1-security-ops-readiness",
+          "title": "Security Audit, Crash Telemetry & Legal/Moderation Readiness",
+          "status": "planned",
+          "status_label": "Planned",
+          "area": "Integrity & Operations",
+          "repo": "Conductor",
+          "summary": "Verify every security boundary and operational safety net ahead of wide public release.",
+          "details": [
+            {
+              "text": "Dedicated security audit covering the WebAssembly mod sandbox, legacy QuakeC VM, network parsers, and Conductor APIs",
+              "done": false
+            },
+            {
+              "text": "Opt-in crash reporting and anonymized minidump collection to diagnose launch crashes rapidly",
+              "done": false
+            },
+            {
+              "text": "In-game reporting, moderation tooling, ban appeals, Terms of Service, and Code of Conduct",
+              "done": false
+            },
+            {
+              "text": "Privacy policy and GDPR user-data export and deletion flows for Vortex accounts",
+              "done": false
+            }
+          ],
+          "links": [],
+          "progress": {
+            "done": 0,
+            "total": 4,
+            "percent": 0
+          }
+        }
+      ]
+    }
+  ]
+}

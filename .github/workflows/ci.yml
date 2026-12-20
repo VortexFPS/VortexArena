@@ -49,6 +49,11 @@ jobs:
         with:
           dotnet-version: "9.0.x" # global.json: 8.0.0 + rollForward latestMajor (matches the dev machine)
 
+      - name: Check roadmap generated outputs are in sync
+        run: |
+          python3 -c "import yaml" 2>/dev/null || python3 -m pip install --quiet --break-system-packages pyyaml
+          python3 tools/render-roadmap.py --check
+
       - name: Restore
         run: dotnet restore tests/VortexArena.Tests/VortexArena.Tests.csproj
 

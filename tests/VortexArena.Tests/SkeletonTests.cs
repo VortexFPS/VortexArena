@@ -3,6 +3,9 @@ using System.IO;
 using System.Linq;
 using System.Numerics;
 using VortexArena.Formats.Iqm;
+using VortexArena.Formats.Sidecars;
+using VortexArena.Common.Framework;
+using A = VortexArena.Common.Gameplay.AnimDecide.AnimUpperAction;
 using VortexArena.Formats.Vfs;
 using VortexArena.Common.Math;
 using VortexArena.Engine.Simulation;
@@ -150,14 +153,11 @@ public class SkeletonTests
         if (!Directory.Exists(DataDir)) return;
         using var vfs = new VirtualFileSystem();
         if (!vfs.MountContentRoot(DataDir)) return;
-        // find an IQM that actually has a skeleton with several bones (player/weapon models)
-        IqmData? skeletal = null;
-        foreach (string path in vfs.Find("models/", "iqm").Take(80))
-        {
-            var iqm = IqmReader.Read(vfs.ReadBytes(path));
-            if (iqm.Joints.Length >= 2) { skeletal = iqm; break; }
-        }
-        if (skeletal is null) return;
+        // Use a fixed shipped IQM. Some weapon files named *.iqm actually contain DarkPlaces models,
+        // and filesystem enumeration can put one of them ahead of any player model.
+        const string modelPath = "models/player/erebus.iqm";
+        var skeletal = IqmReader.Read(vfs.ReadBytes(modelPath));
+        Assert.True(skeletal.Joints.Length >= 2);
 
         var model = new IqmSkeletalModel(skeletal);
         var mgr = new SkeletonManager();
@@ -174,6 +174,77 @@ public class SkeletonTests
             Assert.False(float.IsNaN(o.X) || float.IsNaN(o.Y) || float.IsNaN(o.Z), $"bone {b} abs is NaN");
             Assert.True(mgr.GetBoneParent(s, b) < b, $"bone {b} parent must precede it");
         }
+    }
+
+    [Fact]
+    public void PlayerDeaths_MatchBothAuthoredClipsAcrossStockSkeletons()
+    {
+        string dir = Path.Combine(TestPaths.CorePk3Dir, "models", "player");
+        if (!Directory.Exists(dir)) return;
+        foreach (string info in Directory.GetFiles(dir, "*.iqm_0.txt"))
+        {
+            string path = info[..^6];
+            var iqm = IqmReader.Read(File.ReadAllBytes(path));
+            var groups = FrameGroups.Parse(File.ReadAllText(path + ".framegroups"));
+            var model = new IqmSkeletalModel(iqm);
+            var mgr = new SkeletonManager();
+            int reference = mgr.Create(model);
+            var cfg = PlayerSkeletonConfig.FromModelInfo(ModelInfoParser.Parse(File.ReadAllText(info)), mgr, reference);
+            var skeleton = new PlayerSkeleton(mgr, model, cfg);
+            var animation = new PlayerAnimation(iqm, groups, cfg.BoneUpperBody > 0);
+            foreach (A action in new[] { A.Die1, A.Die2 })
+            {
+                var e = new Entity { UpperAction = (byte)action, AnimActionTime = 10f };
+                FrameGroup clip = groups[action == A.Die1 ? 0 : 1];
+                foreach (float time in new[] { 0f, 0.25f, 8f })
+                {
+                    // Include a late first snapshot, a held end frame and a nonzero aim pitch.
+                    var pose = animation.Pose(e, true, false, 0.01f, 10f + time, blendTime: 0f);
+                    var (a, b, t) = LocomotionBlend.SampleClip(clip, time);
+                    Assert.Equal((a, b, a, b), (pose.Lower.Frame, pose.Lower.Frame2, pose.Upper.Frame, pose.Upper.Frame2));
+                    skeleton.FromLayers(pose.Lower, pose.Upper, 65f, true);
+                    mgr.Build(reference, new SkeletonAnim(a, b, lerp: t), model, 0f, 1, model.BoneCount);
+                    for (int bone = 1; bone <= model.BoneCount; ++bone)
+                    {
+                        BoneMatrix expected = mgr.GetBoneAbs(reference, bone);
+                        AssertVec(expected.Origin, skeleton.GetBoneAbs(bone).Origin, 0.01f);
+                        AssertVec(expected.Fwd, skeleton.GetBoneAbs(bone).Fwd, 0.001f);
+                    }
+                }
+            }
+        }
+    }
+
+    [Fact]
+    public void PlayerActions_UseModelDurationAndSplitOnlyWithActiveLegs()
+    {
+        var iqm = new IqmData { Anims = new[]
+        {
+            new IqmAnim("dieone", 0, 10, 10, false),
+            new IqmAnim("dietwo", 10, 10, 10, false),
+            new IqmAnim("idle", 20, 10, 10, true),
+            new IqmAnim("run", 30, 10, 10, true),
+            new IqmAnim("shoot", 40, 3, 3, false),
+        }};
+        var animation = new PlayerAnimation(iqm, null, true);
+        var e = new Entity { Flags = EntFlags.OnGround, UpperAction = (byte)A.Shoot, AnimActionTime = 1f };
+        var shot = animation.Pose(e, false, false, 0f, 1.5f);
+        Assert.Equal((41, 41), (shot.Lower.Frame, shot.Upper.Frame));
+        e.Velocity = Vector3.UnitX * 300f;
+        var runShot = animation.Pose(e, false, false, 0.1f, 1.6f);
+        Assert.Equal((30, 41), (runShot.Lower.Frame, runShot.Upper.Frame));
+        Assert.Equal(41, runShot.Lower.Frame3); // previous full-body shot blends into running legs
+        var transition = animation.Pose(e, false, false, 0.025f, 1.625f);
+        Assert.Equal(0.5f, transition.Lower.Lerp3 + transition.Lower.Lerp4, 4);
+        var run = animation.Pose(e, false, false, 0.125f, 2.1f);
+        Assert.Equal((31, 31), (run.Lower.Frame, run.Upper.Frame));
+        Assert.Equal(run.Lower.Lerp, run.Upper.Lerp);
+        e.UpperAction = (byte)A.Die2;
+        var death = animation.Pose(e, true, false, 0.1f, 1.5f);
+        Assert.Equal((15, 15), (death.Lower.Frame, death.Upper.Frame));
+        e.UpperAction = 0;
+        var respawn = animation.Pose(e, false, false, 0.1f, 3f);
+        Assert.Equal((30, 30), (respawn.Lower.Frame, respawn.Upper.Frame));
     }
 
     private static void AssertVec(Vector3 expected, Vector3 actual, float tol = 1e-4f)

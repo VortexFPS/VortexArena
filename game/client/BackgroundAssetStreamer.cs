@@ -107,7 +107,9 @@ public partial class BackgroundAssetStreamer : Node
         }
     }
 
-    public override void _Process(double delta)
+    public override void _Process(double delta) => TickFrame(delta);
+
+    public void TickFrame(double delta)
     {
         // Fast path: nothing ready → idle.
         bool highWaiting;

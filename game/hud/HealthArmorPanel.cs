@@ -96,6 +96,40 @@ public partial class HealthArmorPanel : HudPanel
     // (perf 2026-08-03, R1) Driven centrally by HudManager — no per-panel Godot _Process callback.
     public override void DriveFrame(double delta) => _localClock += delta;
 
+    private bool _nrHas;
+    private float _nrHealth, _nrArmor, _nrFuel, _nrAir, _nrBgA, _nrFgA;
+    private Vector2 _nrSize;
+
+    public override bool NeedsRedraw()
+    {
+        if (Player is null)
+        {
+            if (!_nrHas || _nrHealth != -999f)
+            {
+                _nrHas = true; _nrHealth = -999f;
+                return true;
+            }
+            return false;
+        }
+        float h = Sanitize(Player.GetResource(ResourceType.Health));
+        float a = Sanitize(Player.GetResource(ResourceType.Armor));
+        float f = Sanitize(Player.GetResource(ResourceType.Fuel));
+        float now = Time;
+        // Always redraw while any timed bar animation, damage ghost, low-health pulse, or oxygen countdown runs.
+        if (AirFinished > 0f && now < AirFinished + 2f) return true;
+        if (h > 0f && h <= CvarF("progressbar_gfx_lowhealth", 40f)) return true;
+        if (_seeded && (now - _oldPHealthTime < 1.05f || now - _oldPArmorTime < 1.05f)) return true;
+        if (_seeded && (now - _healthDamageTime < 1.2f || now - _armorDamageTime < 1.2f)) return true;
+        if (!_nrHas || h != _nrHealth || a != _nrArmor || f != _nrFuel || AirFinished != _nrAir
+            || LiveBgAlpha != _nrBgA || LiveFgAlpha != _nrFgA || Size2 != _nrSize)
+        {
+            _nrHas = true; _nrHealth = h; _nrArmor = a; _nrFuel = f; _nrAir = AirFinished;
+            _nrBgA = LiveBgAlpha; _nrFgA = LiveFgAlpha; _nrSize = Size2;
+            return true;
+        }
+        return false;
+    }
+
     // Use the slaved sim clock when set (>= 0 and finite); otherwise the local wall clock. Guarding against a
     // non-finite Now matters because Time feeds Mathf.Sin in the blink/pulse effects — sin(Infinity) is NaN,
     // which would then taint every blinking color/alpha this frame.
@@ -229,6 +263,10 @@ public partial class HealthArmorPanel : HudPanel
         {
             p += (oldP - stat) * (1f - (now - oldPTime));
             pPrev = p;
+        }
+        else
+        {
+            pPrev = stat;
         }
         return p;
     }

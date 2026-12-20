@@ -103,6 +103,8 @@ public sealed partial class FaithfulParticleBackend : Node3D
     // What the pack needs, set by the main thread before the worker is started.
     private readonly Action _packOnWorker;
     private NVec3 _packViewOrigin, _packViewForward;
+    private ParticleView[] _packPortalViews = new ParticleView[8];
+    private int _packPortalViewCount;
     private float _packTime;
     private FaithfulParticleRenderer.SyncSettings _packSettings;
     private bool _uploadPending;
@@ -242,7 +244,8 @@ public sealed partial class FaithfulParticleBackend : Node3D
     private void PackOnWorker()
     {
         long began = VortexArena.Game.Legacy.LegacyPerfLog.Stamp();
-        _renderer.Pack(_sim.Pool, _sim.HighWater, _packViewOrigin, _packViewForward, _packTime, _packSettings);
+        _renderer.Pack(_sim.Pool, _sim.HighWater, _packViewOrigin, _packViewForward, _packTime, _packSettings,
+            _packPortalViews.AsSpan(0, _packPortalViewCount));
         VortexArena.Game.Legacy.LegacyPerfLog.Extra(VortexArena.Game.Legacy.LegacyPerfLog.XParticleSync, began);
     }
 
@@ -513,6 +516,16 @@ public sealed partial class FaithfulParticleBackend : Node3D
             viewForward = Coords.ToQuake(gFwd);
         }
 
+        // Snapshot active portal/monitor cameras on the main thread (PortalRenderer runs at child index 0)
+        // so the worker thread reads an immutable per-frame slice with zero allocation.
+        var portalViews = PortalRenderer.ActivePortalViewsQuake;
+        int portalCount = portalViews.Count;
+        if (portalCount > _packPortalViews.Length)
+            _packPortalViews = new ParticleView[portalCount];
+        for (int i = 0; i < portalCount; i++)
+            _packPortalViews[i] = portalViews[i];
+        _packPortalViewCount = portalCount;
+
         if (_runner.Threaded != UseWorker)
         {
             _runner.Flush();
@@ -526,7 +539,8 @@ public sealed partial class FaithfulParticleBackend : Node3D
             VortexArena.Game.Legacy.LegacyPerfLog.Extra(VortexArena.Game.Legacy.LegacyPerfLog.XParticleSim, began);
             began = VortexArena.Game.Legacy.LegacyPerfLog.Stamp();
             using (VortexArena.Common.Diagnostics.Prof.Sample("particles.sync"))
-                _renderer.Sync(_sim.Pool, _sim.HighWater, viewOrigin, viewForward, _clientTime);
+                _renderer.Sync(_sim.Pool, _sim.HighWater, viewOrigin, viewForward, _clientTime,
+                    _packPortalViews.AsSpan(0, _packPortalViewCount), cam);
             VortexArena.Game.Legacy.LegacyPerfLog.Extra(VortexArena.Game.Legacy.LegacyPerfLog.XParticleSync, began);
             return;
         }
@@ -537,7 +551,7 @@ public sealed partial class FaithfulParticleBackend : Node3D
         _packViewOrigin = viewOrigin;
         _packViewForward = viewForward;
         _packTime = _clientTime;
-        _packSettings = _renderer.ReadSyncSettings();
+        _packSettings = _renderer.ReadSyncSettings(cam);
         _uploadPending = true;
         _runner.Begin(_clientTime, updateSettings, _packOnWorker);
     }

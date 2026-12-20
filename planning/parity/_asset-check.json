@@ -51,7 +51,7 @@
    "reason": "Q3 common shaders (nodraw/trigger/clip) are virtual \u2014 matched by name, no file expected",
    "where": [
     "src/VortexArena.Formats/Sidecars/SkinFile.cs:56",
-    "src/VortexArena.Legacy/Server/SvModelCollision.cs:249"
+    "src/VortexArena.Engine/Collision/ModelCollisionCache.cs:246"
    ]
   },
   {

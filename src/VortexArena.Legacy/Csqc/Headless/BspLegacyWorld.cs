@@ -43,7 +43,7 @@ namespace VortexArena.Legacy.Csqc;
 /// <item>A SOLID_BSP entity whose model is not a map submodel, and any entity under MOVE_HITMODEL, is
 /// clipped against its model's triangles as DarkPlaces clips it, but at the model's first frame
 /// whatever the entity shows, and only for MD3 and IQM models within the bounds of
-/// <see cref="Server.SvModelCollision"/>; any other is clipped as its box.</item>
+/// <see cref="ModelCollisionCache"/>; any other is clipped as its box.</item>
 /// <item>Every trace is lengthened by one unit (collision_extendtracelinelength and
 /// collision_extendtraceboxlength, both 1, are what the program's traceline and tracebox use); a
 /// tracetoss, which DarkPlaces lengthens by collision_extendmovelength (16), gets the same one unit.</item>
@@ -71,22 +71,24 @@ public sealed class BspLegacyWorld : ILegacyWorld, TraceService.IEntityProvider
     };
 
     /// <summary>SUPERCONTENTS_* as DarkPlaces numbers them, to the collision library's bits.</summary>
-    public static int ContentsToEngine(int dp)
-    {
-        int engine = 0;
-        foreach ((int d, int e) in ContentsMap)
-            if ((dp & d) != 0) engine |= e;
-        return engine;
-    }
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+    public static int ContentsToEngine(int dp) =>
+        (dp & 0x0F01)
+        | ((dp & 0x001E) << 3)
+        | ((dp & 0x0020) << 20)
+        | ((dp & 0x0040) << 23)
+        | ((dp & 0x0080) << 24)
+        | ((dp & 0x1000) << 16);
 
     /// <summary>The collision library's contents bits, to SUPERCONTENTS_* as DarkPlaces numbers them.</summary>
-    public static int ContentsFromEngine(int engine)
-    {
-        int dp = 0;
-        foreach ((int d, int e) in ContentsMap)
-            if ((engine & e) != 0) dp |= d;
-        return dp;
-    }
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+    public static int ContentsFromEngine(int engine) =>
+        (engine & 0x0F01)
+        | ((engine & 0x00F0) >> 3)
+        | ((engine & 0x02000000) >> 20)
+        | ((engine & 0x20000000) >> 23)
+        | ((int)((uint)(engine & unchecked((int)0x80000000)) >> 24))
+        | ((engine & 0x10000000) >> 16);
 
     // server.h
     private const float SolidBBox = 2, SolidBsp = 4;
@@ -108,7 +110,7 @@ public sealed class BspLegacyWorld : ILegacyWorld, TraceService.IEntityProvider
     private TraceService? _worldTrace;    // the world: traces before a program exists, pointcontents
     private TraceService? _trace;         // the world and the program's entities
     private TraceService? _entityTrace;   // the entities alone, over an empty world: the MOVE_MISSILE pass
-    private readonly Server.SvModelCollision _models;
+    private readonly ModelCollisionCache _models;
     private BspPvs? _pvs;
     private Vector3 _worldMins, _worldMaxs;
     private readonly Dictionary<string, BspCollisionBuilder.Submodel> _submodels = new(StringComparer.Ordinal);
@@ -148,11 +150,11 @@ public sealed class BspLegacyWorld : ILegacyWorld, TraceService.IEntityProvider
     {
         _files = files ?? throw new ArgumentNullException(nameof(files));
         _calls = calls;
-        _models = new Server.SvModelCollision(files);
+        _models = new ModelCollisionCache(files);
     }
 
     /// <summary>The collision meshes of the level's non-brush models, loaded as traces meet them.</summary>
-    public Server.SvModelCollision ModelCollision => _models;
+    public ModelCollisionCache ModelCollision => _models;
 
     /// <summary>The map that is loaded ("maps/x.bsp"), or null.</summary>
     public string? MapName { get; private set; }
@@ -455,8 +457,8 @@ public sealed class BspLegacyWorld : ILegacyWorld, TraceService.IEntityProvider
         // "if the passedict is world, make it NULL (to avoid two checks each time)"
         CsqcHost? host = _host;
         _passEdict = host is not null && ignoreEdict > 0 && ignoreEdict < host.Vm.NumEdicts && !host.Vm.IsFree(ignoreEdict) ? ignoreEdict : 0;
-        _passOwner = _passEdict != 0 && _ownerField >= 0 ? host!.Vm.FieldInt(_passEdict, _ownerField) : 0;
-        _passClipGroup = _passEdict != 0 && _clipGroupField >= 0 ? QcVm.FloatToInt(host!.Vm.FieldFloat(_passEdict, _clipGroupField)) : 0;
+        _passOwner = _passEdict != 0 && _ownerField >= 0 ? host!.Vm.PeekFieldInt(_passEdict, _ownerField) : 0;
+        _passClipGroup = _passEdict != 0 && _clipGroupField >= 0 ? QcVm.FloatToInt(host!.Vm.PeekFieldFloat(_passEdict, _clipGroupField)) : 0;
         // The mask is the caller's (CL_GenericHitSuperContentsMask of the ignored entity, or its
         // .dphitcontentsmask); the collision library takes it from the entity it is told to pass over.
         _passMirror.Index = _passEdict;
@@ -681,6 +683,49 @@ public sealed class BspLegacyWorld : ILegacyWorld, TraceService.IEntityProvider
         return count;
     }
 
+    /// <summary>Spatial-grid area query returning ALL linked entities (solid and non-solid) whose box
+    /// overlaps [mins, maxs], sorted in ascending edict order for exact chain parity with linear scan.</summary>
+    internal int AllEdictsInBoxSorted(QcVm vm, QcVector qMins, QcVector qMaxs, Span<int> list)
+    {
+        Vector3 mins = V(qMins), maxs = V(qMaxs);
+        if (++_markNumber == int.MaxValue)
+        {
+            Array.Clear(_marks);
+            _markNumber = 1;
+        }
+        int count = 0;
+        VisitAll(vm, _outside, mins, maxs, list, ref count);
+        float fx0 = MathF.Floor((mins.X + _gridBiasX) * _gridScaleX), fy0 = MathF.Floor((mins.Y + _gridBiasY) * _gridScaleY);
+        float fx1 = MathF.Floor((maxs.X + _gridBiasX) * _gridScaleX) + 1, fy1 = MathF.Floor((maxs.Y + _gridBiasY) * _gridScaleY) + 1;
+        if (!(float.IsNaN(fx0) || float.IsNaN(fy0) || float.IsNaN(fx1) || float.IsNaN(fy1)))
+        {
+            int x0 = (int)Math.Clamp(fx0, 0, Grid), y0 = (int)Math.Clamp(fy0, 0, Grid);
+            int x1 = (int)Math.Clamp(fx1, 0, Grid), y1 = (int)Math.Clamp(fy1, 0, Grid);
+            for (int y = y0; y < y1; y++)
+                for (int x = x0; x < x1; x++)
+                    if (_cells[y * Grid + x] is { Count: > 0 } cell)
+                        VisitAll(vm, cell, mins, maxs, list, ref count);
+        }
+        if (count > 1) list[..count].Sort();
+        return count;
+    }
+
+    private void VisitAll(QcVm vm, List<int> edicts, Vector3 mins, Vector3 maxs, Span<int> list, ref int count)
+    {
+        int numEdicts = vm.NumEdicts;
+        for (int i = 0; i < edicts.Count; i++)
+        {
+            int edict = edicts[i];
+            if (_marks[edict] == _markNumber) continue;
+            _marks[edict] = _markNumber;
+            ref LinkedEdict link = ref _links[edict];
+            if (maxs.X < link.AbsMin.X || mins.X > link.AbsMax.X || maxs.Y < link.AbsMin.Y || mins.Y > link.AbsMax.Y || maxs.Z < link.AbsMin.Z || mins.Z > link.AbsMax.Z) continue;
+            if (edict < 1 || edict >= numEdicts || vm.IsFree(edict)) continue;
+            if (count == list.Length) return;
+            list[count++] = edict;
+        }
+    }
+
     private void Visit(QcVm vm, List<int> edicts, Vector3 mins, Vector3 maxs, Span<int> list, ref int count)
     {
         int numEdicts = vm.NumEdicts;
@@ -723,12 +768,12 @@ public sealed class BspLegacyWorld : ILegacyWorld, TraceService.IEntityProvider
         for (int i = 0; i < count; i++)
         {
             int edict = _touched[i];
-            float solid = vm.FieldFloat(edict, f.Solid);
-            int flags = QcVm.FloatToInt(vm.FieldFloat(edict, f.Flags));
+            float solid = vm.MirroredFloat(_solidMirror, edict);
+            int flags = QcVm.FloatToInt(vm.PeekFieldFloat(edict, f.Flags));
             if ((flags & FlMonster) != 0 ? _monsters == MonsterFilter.Without : _monsters == MonsterFilter.Only) continue;
             // "don't clip against any entities in the same clipgroup (DP_RM_CLIPGROUP)"
             if (_passEdict != 0 && _passClipGroup != 0 && _clipGroupField >= 0
-                && QcVm.FloatToInt(vm.FieldFloat(edict, _clipGroupField)) == _passClipGroup)
+                && QcVm.FloatToInt(vm.PeekFieldFloat(edict, _clipGroupField)) == _passClipGroup)
                 continue;
 
             int slot = results.Count;
@@ -738,12 +783,12 @@ public sealed class BspLegacyWorld : ILegacyWorld, TraceService.IEntityProvider
             mirror.IsFreed = false;
             mirror.Solid = solid >= 0 && solid < 64 ? (Solid)(int)solid : Solid.BBox;
             mirror.Flags = (EntFlags)flags;
-            mirror.Origin = V(vm.FieldVector(edict, f.Origin));
-            mirror.Angles = V(vm.FieldVector(edict, f.Angles));
-            mirror.Mins = V(vm.FieldVector(edict, f.Mins));
-            mirror.Maxs = V(vm.FieldVector(edict, f.Maxs));
+            mirror.Origin = V(vm.PeekFieldVector(edict, f.Origin));
+            mirror.Angles = V(vm.PeekFieldVector(edict, f.Angles));
+            mirror.Mins = V(vm.PeekFieldVector(edict, f.Mins));
+            mirror.Maxs = V(vm.PeekFieldVector(edict, f.Maxs));
             // "don't clip owner against owned entities": the library compares object identity.
-            mirror.Owner = _passEdict != 0 && _ownerField >= 0 && vm.FieldInt(edict, _ownerField) == _passEdict ? _passMirror : null;
+            mirror.Owner = _passEdict != 0 && _ownerField >= 0 && vm.PeekFieldInt(edict, _ownerField) == _passEdict ? _passMirror : null;
             if (edict == _passEdict)
             {
                 // "don't clip against self". The library would skip it too, given the same object.
@@ -758,6 +803,8 @@ public sealed class BspLegacyWorld : ILegacyWorld, TraceService.IEntityProvider
 
     // CL_TraceBox: "if (solid == SOLID_BSP) model = CL_GetModelFromEdict(touch)", and the matrix
     // Matrix4x4_CreateFromQuakeEntity makes of the entity's origin and angles when it has one.
+    // A loaded BSP submodel with zero solid brushes still returns true with its empty brush list so
+    // TraceService does not synthesize a solid AABB fallback.
     bool TraceService.IEntityProvider.TryGetEntityBrushModel(Entity e, out IReadOnlyList<Brush> localBrushes, out EntityMatrix toWorld)
     {
         localBrushes = Array.Empty<Brush>();
@@ -765,7 +812,7 @@ public sealed class BspLegacyWorld : ILegacyWorld, TraceService.IEntityProvider
         if (_host is not { } host || e.Solid != Solid.Bsp) return false;
         string? model = host.ModelNameOf(e.Index);
         if (model is null || model.Length < 2 || model[0] != '*') return false;
-        if (!_submodels.TryGetValue(model, out BspCollisionBuilder.Submodel submodel) || submodel.Brushes.Length == 0) return false;
+        if (!_submodels.TryGetValue(model, out BspCollisionBuilder.Submodel submodel)) return false;
         localBrushes = submodel.Brushes;
         toWorld = EntityMatrix.FromQuakeEntity(e.Origin, e.Angles);
         return true;

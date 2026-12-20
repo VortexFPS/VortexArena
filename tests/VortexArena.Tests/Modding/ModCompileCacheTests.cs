@@ -180,7 +180,7 @@ public class ModCompileCacheTests
         using ModTempDir dir = new();
         ModCompileCache cache = new(dir.Sub("compiled"));
         WasmModSandbox.Compile("rect", a, Small, cache).Dispose();
-        using ModCompiledModule other = WasmModSandbox.Compile("rect", a, Small with { MaxStackBytes = 256 * 1024 }, cache);
+        using ModCompiledModule other = WasmModSandbox.Compile("rect", a, Small with { MaxStackBytes = 128 * 1024 }, cache);
         Assert.False(other.FromCache);
         Assert.Equal(2, cache.Count);
     }

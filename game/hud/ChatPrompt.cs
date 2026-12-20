@@ -63,6 +63,8 @@ public partial class ChatPrompt : Control
         _text = prefill ?? "";
         if (_text.Length > MaxLength) _text = _text[..MaxLength];
         Visible = true;
+        if (GetParent() is CanvasLayer chatLayer)
+            VortexArena.Game.Client.CanvasLayerDetach.SetActive(chatLayer, true);
         IsOpen = true;
         SetProcess(true); // run the caret-blink _Process while open
         QueueRedraw();
@@ -71,6 +73,8 @@ public partial class ChatPrompt : Control
     public void Close()
     {
         Visible = false;
+        if (GetParent() is CanvasLayer chatLayer)
+            VortexArena.Game.Client.CanvasLayerDetach.SetActive(chatLayer, false);
         IsOpen = false;
         _commandMode = false;
         _text = "";

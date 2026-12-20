@@ -97,6 +97,7 @@ namespace VortexArena.Common.Framework
 
         // --- teleport bookkeeping (QC .lastteleporttime / .lastteleport_origin) ---
         public float LastTeleportTime;   // QC .lastteleporttime
+        public WarpFrame WarpFrame;
         public Vector3 LastTeleportOrigin; // QC .lastteleport_origin
 
         // --- forced view set (QC .fixangle) ---
@@ -196,10 +197,12 @@ namespace VortexArena.Common.Gameplay
         /// without an inline model, or one marked boxy, is its bbox, so it passes.
         /// </summary>
         public static bool ExactTriggerTouch(Entity trig, Entity toucher)
+            => ExactTriggerTouch(trig, toucher.AbsMin, toucher.AbsMax);
+
+        public static bool ExactTriggerTouch(Entity trig, Vector3 emin, Vector3 emax)
         {
             if (string.IsNullOrEmpty(trig.Model) || trig.WarpzoneIsBoxy || Api.Services is null)
                 return true;
-            Vector3 emin = toucher.AbsMin, emax = toucher.AbsMax;
             if (!CompatRemaps.IsQ3Compat)
             {
                 emin -= Vector3.One;
@@ -542,9 +545,13 @@ namespace VortexArena.Common.Gameplay
             }
             else
             {
-                e.MoveDir = e.Angles == new Vector3(-90, 0, 0) ? Vector3.UnitZ
-                    : e.Angles == new Vector3(90, 0, 0) ? -Vector3.UnitZ
-                    : QMath.Forward(e.Angles);
+                // Accept both raw QuakeEd yaw sentinels and their parsed pitch equivalents.
+                e.MoveDir = e.Angles switch
+                {
+                    { X: 0f, Y: -1f, Z: 0f } or { X: -90f, Y: 0f, Z: 0f } => Vector3.UnitZ,
+                    { X: 0f, Y: -2f, Z: 0f } or { X: 90f, Y: 0f, Z: 0f } => -Vector3.UnitZ,
+                    _ => QMath.Forward(e.Angles),
+                };
             }
             e.Angles = Vector3.Zero;
         }

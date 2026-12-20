@@ -63,7 +63,13 @@ public partial class PauseMenu : MenuScreen, IQcDialog
         me.TR();
             me.TD(1, 1, Qc.Button("Quit", () => MenuCommand.Run("menu_showquitdialog"), tint: new Color(1, 0, 0)));
 
-        SetProcess(true);
+        SetProcess(IsVisibleInTree());
+    }
+
+    public override void _Notification(int what)
+    {
+        if (what == (int)NotificationVisibilityChanged)
+            SetProcess(IsVisibleInTree());
     }
 
     public override void _Process(double delta)
@@ -110,6 +116,13 @@ public partial class LeaveMatchButton : Button
         CustomMinimumSize = new Vector2(0, 34);
         SizeFlagsHorizontal = SizeFlags.ExpandFill;
         Pressed += () => _onLeave();
+        SetProcess(false);
+    }
+
+    public override void _Notification(int what)
+    {
+        if (what == (int)NotificationVisibilityChanged)
+            SetProcess(IsVisibleInTree());
     }
 
     public override void _Process(double delta)

@@ -75,6 +75,7 @@
          stock Xonotic server's client program. Both are Godot-free; game/legacy/ is their Godot side. -->
     <ProjectReference Include="src\VortexArena.Legacy\VortexArena.Legacy.csproj" />
     <ProjectReference Include="src\VortexArena.QuakeC\VortexArena.QuakeC.csproj" />
+    <ProjectReference Include="src\VortexArena.Decor\VortexArena.Decor.csproj" />
   </ItemGroup>
   <!-- C3: run the StringApiAnalyzer over game/ (where all the Godot interop lives). The analyzer is also an
        Analyzer reference from VortexArena.Common; analyzers don't flow transitively through ProjectReference,

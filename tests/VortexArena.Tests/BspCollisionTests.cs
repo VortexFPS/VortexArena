@@ -320,4 +320,255 @@ public class BspCollisionTests
         Assert.True(ambient.X + ambient.Y + ambient.Z + directed.X + directed.Y + directed.Z > 0f,
             $"black sample at world center {mid} (ambient={ambient}, directed={directed})");
     }
+
+    // ---- brushless / non-solid inline BSP submodels (runningmanctf lower megahealth healpod) --------
+
+    /// <summary>
+    /// Synthetic BSP mirroring runningmanctf's lower megahealth alcove: worldspawn floor plus an inline
+    /// "*1" submodel carrying 0 brushes and a single SURF_NONSOLID + CONTENTS_TRANSLUCENT curved patch.
+    /// </summary>
+    private static BspData NonSolidPatchSubmodelBsp()
+    {
+        var planes = new List<BspPlane>();
+        var sides = new List<BspBrushSide>();
+        var brushes = new List<BspBrush>();
+        AddBox(planes, sides, brushes, new Vector3(-256, -256, -64), new Vector3(256, 256, 0));
+
+        var verts = new List<BspVertex>();
+        for (int gy = 0; gy < 3; gy++)
+        for (int gx = 0; gx < 3; gx++)
+        {
+            verts.Add(new BspVertex(
+                new Vector3(-40f + gx * 40f, -40f + gy * 40f, -48f + gy * 32f),
+                new Vector2(gx * 0.5f, gy * 0.5f),
+                new Vector2(gx * 0.5f, gy * 0.5f),
+                new Vector3(0, 0, 1),
+                new BspColor(255, 255, 255, 255)));
+        }
+
+        var patchFace = new BspFace(
+            TextureIndex: 1, EffectIndex: -1, Type: BspFaceType.Patch,
+            FirstVertex: 0, VertexCount: 9, FirstIndex: 0, IndexCount: 0,
+            LightmapIndex: -1, PatchWidth: 3, PatchHeight: 3);
+
+        return new BspData
+        {
+            Planes = planes.ToArray(),
+            BrushSides = sides.ToArray(),
+            Brushes = brushes.ToArray(),
+            Vertices = verts.ToArray(),
+            Faces = new[] { patchFace },
+            Textures = new[]
+            {
+                new BspTexture("textures/common/solid", 0, Q3Contents.Solid),
+                new BspTexture("textures/effects_healpod/healpod1_d",
+                    Q3SurfaceFlags.NonSolid | Q3SurfaceFlags.NoMarks, Q3Contents.Translucent),
+            },
+            Models = new[]
+            {
+                new BspModel(new Vector3(-256, -256, -64), new Vector3(256, 256, 0), 0, 0, 0, 1),
+                new BspModel(new Vector3(-40, -40, -48), new Vector3(40, 40, 16), 0, 1, 1, 0),
+            },
+        };
+    }
+
+    [Theory]
+    [InlineData(PatchCollisionMode.DarkPlacesTriangles, true)]
+    [InlineData(PatchCollisionMode.Slabs, false)]
+    public void Brushless_NonSolid_Submodel_Does_Not_Synthesize_Solid_Aabb(PatchCollisionMode patchMode, bool dpArithmetic)
+    {
+        var opts = patchMode == PatchCollisionMode.DarkPlacesTriangles
+            ? BspCollisionOptions.DarkPlaces
+            : new BspCollisionOptions { PatchCollision = PatchCollisionMode.Slabs, DarkPlacesArithmetic = dpArithmetic };
+
+        BspCollisionBuilder.Result r = BspCollisionBuilder.Build(NonSolidPatchSubmodelBsp(), options: opts);
+        Assert.Single(r.Submodels);
+        Assert.Empty(r.Submodels[0].Brushes);
+
+        var services = new EngineServices(r.World);
+        services.TraceImpl.DarkPlacesArithmetic = dpArithmetic;
+        BspCollisionBuilder.RegisterSubmodels(r.Submodels, services.ModelsImpl);
+
+        Entity healpod = services.Entities.Spawn();
+        healpod.ClassName = "func_rotating";
+        healpod.Solid = VortexArena.Common.Framework.Solid.Bsp;
+        healpod.MoveType = MoveType.Push;
+        services.Entities.SetModel(healpod, "*1");
+        services.Entities.SetOrigin(healpod, new Vector3(0, 0, 48));
+
+        // Loaded empty submodel must report true with 0 brushes so TraceService does not fall back to AABB.
+        Assert.True(services.EntityTable.TryGetEntityBrushModel(healpod, out IReadOnlyList<Brush> brushes, out _));
+        Assert.Empty(brushes);
+
+        Entity player = services.Entities.Spawn();
+        player.Solid = VortexArena.Common.Framework.Solid.SlideBox;
+        player.Mins = new Vector3(-16, -16, -24);
+        player.Maxs = new Vector3(16, 16, 45);
+        services.Entities.SetOrigin(player, new Vector3(0, 0, 24));
+
+        // Dropping straight down from above the healpod must pass through it and hit the world floor at z = 0
+        // (player origin z = 24), NOT land on top of the healpod's AABB at z = 64 + 24 = 88.
+        TraceResult drop = services.Trace.Trace(
+            new Vector3(0, 0, 140), player.Mins, player.Maxs, new Vector3(0, 0, 10), MoveFilter.Normal, player);
+        Assert.Null(drop.Ent);
+        Assert.InRange(drop.EndPos.Z, 23.9f, 24.2f);
+
+        // Walking horizontally through the healpod must not be blocked.
+        TraceResult walk = services.Trace.Trace(
+            new Vector3(-96, 0, 24), player.Mins, player.Maxs, new Vector3(96, 0, 24), MoveFilter.Normal, player);
+        Assert.Equal(1f, walk.Fraction);
+        Assert.False(walk.StartSolid);
+        Assert.Null(walk.Ent);
+
+        // MOVE_NOMONSTERS (hitscan / projectile / spawn checks) must also pass clean through.
+        TraceResult ray = services.Trace.Trace(
+            new Vector3(-96, 0, 48), Vector3.Zero, Vector3.Zero, new Vector3(96, 0, 48), MoveFilter.NoMonsters, null);
+        Assert.Equal(1f, ray.Fraction);
+        Assert.Null(ray.Ent);
+
+        Assert.Equal(0, services.Trace.PointContents(new Vector3(0, 0, 48)) & SuperContents.Solid);
+        Assert.False(services.Trace.BoxTouchesBrushModel(healpod, player, player.Mins, player.Maxs, quake3Compat: false));
+    }
+
+    [Theory]
+    [InlineData(false)] // 0-brush non-solid patch submodel (runningmanctf)
+    [InlineData(true)]  // nodraw/translucent-only brush submodel (darkzone/erbium/glowplant/techassault/xoylent)
+    public void PushMove_Does_Not_Push_Or_Spin_Player_Inside_NonSolid_Brush_Pusher(bool withNodrawBrush)
+    {
+        BspData bsp;
+        if (!withNodrawBrush)
+        {
+            bsp = NonSolidPatchSubmodelBsp();
+        }
+        else
+        {
+            var planes = new List<BspPlane>();
+            var sides = new List<BspBrushSide>();
+            var brushes = new List<BspBrush>();
+            AddBox(planes, sides, brushes, new Vector3(-256, -256, -64), new Vector3(256, 256, 0));
+            // Brush 1: nodraw translucent brush (0 solid contents) inside "*1"
+            int firstSide = sides.Count;
+            (Vector3 n, float d)[] faces =
+            {
+                (new Vector3(1, 0, 0), 40), (new Vector3(-1, 0, 0), 40),
+                (new Vector3(0, 1, 0), 40), (new Vector3(0, -1, 0), 40),
+                (new Vector3(0, 0, 1), 16), (new Vector3(0, 0, -1), 48),
+            };
+            foreach ((Vector3 n, float d) in faces)
+            {
+                sides.Add(new BspBrushSide(planes.Count, 1, -1));
+                planes.Add(new BspPlane(n, d));
+            }
+            brushes.Add(new BspBrush(firstSide, 6, 1));
+            bsp = new BspData
+            {
+                Planes = planes.ToArray(),
+                BrushSides = sides.ToArray(),
+                Brushes = brushes.ToArray(),
+                Textures = new[]
+                {
+                    new BspTexture("textures/common/solid", 0, Q3Contents.Solid),
+                    new BspTexture("textures/common/nodraw", Q3SurfaceFlags.NonSolid | Q3SurfaceFlags.NoDraw, Q3Contents.Translucent),
+                },
+                Models = new[]
+                {
+                    new BspModel(new Vector3(-256, -256, -64), new Vector3(256, 256, 0), 0, 0, 0, 1),
+                    new BspModel(new Vector3(-40, -40, -48), new Vector3(40, 40, 16), 0, 0, 1, 1),
+                },
+            };
+        }
+
+        BspCollisionBuilder.Result r = BspCollisionBuilder.Build(bsp);
+        var services = new EngineServices(r.World);
+        BspCollisionBuilder.RegisterSubmodels(r.Submodels, services.ModelsImpl);
+
+        Entity rotator = services.Entities.Spawn();
+        rotator.ClassName = "func_rotating";
+        rotator.Solid = VortexArena.Common.Framework.Solid.Bsp;
+        rotator.MoveType = MoveType.Push;
+        rotator.AVelocity = new Vector3(0, 100f, 0);
+        services.Entities.SetModel(rotator, "*1");
+        services.Entities.SetOrigin(rotator, new Vector3(0, 0, 48));
+
+        Entity player = services.Entities.Spawn();
+        player.Solid = VortexArena.Common.Framework.Solid.SlideBox;
+        player.MoveType = MoveType.Walk;
+        player.Mins = new Vector3(-16, -16, -24);
+        player.Maxs = new Vector3(16, 16, 45);
+        Vector3 startOrigin = new(16, 0, 24);
+        Vector3 startAngles = new(0, 45f, 0);
+        player.Angles = startAngles;
+        services.Entities.SetOrigin(player, startOrigin);
+
+        var ctx = new PhysicsContext(services.Trace, services.EntityTable.LinkEdict)
+        {
+            Entities = () => services.EntityTable.All,
+            EntitiesInBox = services.EntityTable.EntitiesInBox,
+            FrameTime = 0.1f,
+        };
+
+        ctx.PushMove(rotator, 0.1f);
+
+        Assert.Equal(10f, rotator.Angles.Y, 3);
+        Assert.Equal(startOrigin, player.Origin);
+        Assert.Equal(startAngles, player.Angles);
+    }
+
+    [Fact]
+    public void Real_RunningmanCtf_Lower_Megahealth_Healpods_Are_Not_Solid()
+    {
+        if (!Directory.Exists(DataDir)) return;
+        using var vfs = new VirtualFileSystem();
+        if (!vfs.MountContentRoot(DataDir)) return;
+        string? bspPath = vfs.Find("maps/", "bsp").FirstOrDefault(p => p.EndsWith("/runningmanctf.bsp") || p == "maps/runningmanctf.bsp");
+        if (bspPath is null) return;
+
+        BspData bsp = BspReader.Read(vfs.ReadBytes(bspPath));
+        BspCollisionBuilder.Result r = BspCollisionBuilder.Build(bsp);
+        var services = new EngineServices(r.World);
+        BspCollisionBuilder.RegisterSubmodels(r.Submodels, services.ModelsImpl);
+
+        // Spawn both lower megahealth func_rotating healpod entities (*13 and *14).
+        (string model, Vector3 rotOrigin, Vector3 megaOrigin)[] pods =
+        {
+            ("*13", new Vector3(-1280f, 2032f, -208f), new Vector3(-1280f, 2032f, -244f)),
+            ("*14", new Vector3(368f, 384f, -208f), new Vector3(368f, 384f, -244f)),
+        };
+
+        var rotators = new List<Entity>();
+        foreach (var (model, rotOrigin, _) in pods)
+        {
+            Entity rot = services.Entities.Spawn();
+            rot.ClassName = "func_rotating";
+            rot.Solid = VortexArena.Common.Framework.Solid.Bsp;
+            rot.MoveType = MoveType.Push;
+            services.Entities.SetModel(rot, model);
+            services.Entities.SetOrigin(rot, rotOrigin);
+            rotators.Add(rot);
+        }
+
+        Entity player = services.Entities.Spawn();
+        player.Solid = VortexArena.Common.Framework.Solid.SlideBox;
+        player.Mins = new Vector3(-16, -16, -24);
+        player.Maxs = new Vector3(16, 16, 45);
+
+        for (int i = 0; i < pods.Length; i++)
+        {
+            Vector3 mega = pods[i].megaOrigin;
+            // Dropping from above the healpod's top (z = -192; player feet at -180, head at -111, below ceiling)
+            // must pass straight through the healpod and land on the real floor at z = -256 (player origin z = -232),
+            // NOT stand on top of the healpod AABB at z = -168.
+            TraceResult drop = services.Trace.Trace(
+                mega + new Vector3(0, 0, 88), player.Mins, player.Maxs, mega, MoveFilter.Normal, player);
+            Assert.NotEqual(rotators[i], drop.Ent);
+            Assert.False(drop.StartSolid);
+            Assert.InRange(drop.EndPos.Z, -233f, -231f);
+
+            // Sweeping horizontally through the megahealth must not hit the healpod.
+            TraceResult across = services.Trace.Trace(
+                mega + new Vector3(-64, 0, 16), player.Mins, player.Maxs, mega + new Vector3(64, 0, 16), MoveFilter.Normal, player);
+            Assert.NotEqual(rotators[i], across.Ent);
+            Assert.False(across.StartSolid);
+        }
+    }
 }

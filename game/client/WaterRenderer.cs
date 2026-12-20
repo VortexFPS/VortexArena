@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using Godot;
 using VortexArena.Formats.Materials;
+using VortexArena.Game.Loaders;
 using VortexArena.Game.Menu;
 
 namespace VortexArena.Game.Client;
@@ -32,14 +33,22 @@ namespace VortexArena.Game.Client;
 ///
 /// <para><b>What differs from DarkPlaces:</b> the reflection's texels are spread over the visible water rather
 /// than over the screen, so a distant shore is sharper and the water at one's feet softer than there; the
-/// reflection's distortion is in that texture's units; the refraction can pick up something in front of the
-/// surface near its silhouette (DarkPlaces clips it away); the local player's own body is not in a reflection
+/// reflection's distortion uses screen derivatives. A foreground depth check protects refraction at silhouettes.
+/// The local player's own body is not in a reflection
 /// (the native client does not draw it at all); water on a brush model (a moving pool) keeps the plain look.</para>
 /// </summary>
 public sealed partial class WaterRenderer : Node
 {
     /// <summary>How many planes are rendered in one frame at most.</summary>
     public const int MaxRendered = 2;
+
+    /// <summary>Number of reflection planes rendered on the most recent frame (diagnostics).</summary>
+    public static int ActiveRenderedPlanes { get; private set; }
+
+    private static readonly StringName ParamWaterOn = "water_on";
+    private static readonly StringName ParamWaterDistort = "water_distort";
+    private static readonly StringName ParamReflectionTex = "reflection_tex";
+    private static readonly StringName ParamReflectionVp = "reflection_vp";
 
     /// <summary>Where the pass reads its cvars; the shared client store by default, a legacy session's own
     /// (Xonotic's client program forces r_water on levels with warpzones there).</summary>
@@ -86,7 +95,6 @@ public sealed partial class WaterRenderer : Node
         public Vector3 Normal;       // unit, towards the side the water is seen from
         public float Dist;           // dot(Normal, p) on the plane
         public Aabb Bounds;
-        public Vector3 NormalSum;
         public readonly List<(ShaderMaterial Material, WaterMaterial Source)> Materials = new();
         public SubViewport? Viewport;
         public Camera3D? Camera;
@@ -97,15 +105,31 @@ public sealed partial class WaterRenderer : Node
     private readonly List<Plane> _planes = new();
     private int _scannedGeneration = -1, _seenGeneration = -1;
     private bool _applied;
-    private Vector2I _size;
 
-    public override void _Process(double delta)
+    private int _wCvarVer = int.MinValue;
+    private bool _cvWaterOn;
+    private float _cvResMul = 0.5f, _cvRefract = DpWaterModel.XonoticRefractDistort, _cvReflect = DpWaterModel.DefaultReflectDistort, _cvBias = 1f;
+
+    public override void _Process(double delta) => TickFrame(delta);
+
+    public void TickFrame(double delta)
     {
-        using var _prof = FrameProfiler.Scope("water");
+        int cver = MenuState.Cvars.ChangeVersion;
+        if (cver == 0 || cver != _wCvarVer)
+        {
+            _wCvarVer = cver;
+            _cvWaterOn = DisplayFramebuffer.Active && Cvar("r_water", 0f) != 0f;
+            _cvResMul = Cvar("r_water_resolutionmultiplier", 0.5f);
+            _cvRefract = Cvar("r_water_refractdistort", DpWaterModel.XonoticRefractDistort);
+            _cvReflect = Cvar("r_water_reflectdistort", DpWaterModel.DefaultReflectDistort);
+            _cvBias = MathF.Max(0f, Cvar("r_water_clippingplanebias", 1f));
+        }
 
         // The pass needs a buffer of display values: the scene behind the surface is read as it is.
-        bool on = DisplayFramebuffer.Active && Cvar("r_water", 0f) != 0f;
+        bool on = _cvWaterOn;
         if (!on && !_applied) return;
+
+        using var _prof = FrameProfiler.Scope("water");
 
         // A level's cells arrive over several frames: the scan waits for a frame in which none was added.
         int generation = ShadowSettings.WorldCellGeneration;
@@ -127,29 +151,40 @@ public sealed partial class WaterRenderer : Node
 
         Viewport? mainViewport = GetViewport();
         Camera3D? eye = mainViewport?.GetCamera3D();
-        if (mainViewport is null || eye is null || !GodotObject.IsInstanceValid(eye)) return;
+        if (mainViewport is null || eye is null || !GodotObject.IsInstanceValid(eye) || !CameraFrustumCache.Ensure(eye)) return;
 
         Vector2 view = mainViewport.GetVisibleRect().Size;
-        (int width, int height) = DpWaterModel.TextureSize((int)view.X, (int)view.Y, Cvar("r_water_resolutionmultiplier", 0.5f));
+        (int width, int height) = DpWaterModel.TextureSize((int)view.X, (int)view.Y, _cvResMul);
         Vector2I size = new(width, height);
-        float refract = Cvar("r_water_refractdistort", DpWaterModel.XonoticRefractDistort);
-        float reflect = Cvar("r_water_reflectdistort", DpWaterModel.DefaultReflectDistort);
-        float bias = MathF.Max(0f, Cvar("r_water_clippingplanebias", 1f));
+        float refract = _cvRefract;
+        float reflect = _cvReflect;
+        float bias = _cvBias;
 
-        Vector3 origin = eye.GlobalPosition;
-        Godot.Collections.Array<Godot.Plane> frustum = eye.GetFrustum();
-        Vector3 inside = origin - eye.GlobalBasis.Z * (eye.Near + 1f);
+        Vector3 origin = CameraFrustumCache.CameraTransform.Origin;
 
-        // Which planes face the eye inside the view, nearest first.
+        // Which planes face the eye inside the view and touch a PVS-visible cluster, nearest first.
+        WorldPvsCuller? pvs = WorldPvsCuller.Instance;
         int candidates = 0;
         foreach (Plane plane in _planes)
         {
             float above = plane.Normal.Dot(origin) - plane.Dist;
             plane.Distance = float.MaxValue;
-            if (above > bias + 0.5f && InView(plane.Bounds, frustum, inside))
+            if (above > bias + 0.5f && !CameraFrustumCache.BoxOutsideGodot(plane.Bounds))
             {
-                plane.Distance = DistanceTo(plane.Bounds, origin);
-                candidates++;
+                bool pvsVisible = true;
+                if (pvs is not null && pvs.CullActive)
+                {
+                    Vector3 gMin = plane.Bounds.Position, gMax = plane.Bounds.End;
+                    const float PvsPad = 32f;
+                    pvsVisible = pvs.BoxVisibleFromMainView(
+                        new System.Numerics.Vector3(gMin.X - PvsPad, -gMax.Z - PvsPad, gMin.Y - PvsPad),
+                        new System.Numerics.Vector3(gMax.X + PvsPad, -gMin.Z + PvsPad, gMax.Y + PvsPad));
+                }
+                if (pvsVisible)
+                {
+                    plane.Distance = DistanceTo(plane.Bounds, origin);
+                    candidates++;
+                }
             }
         }
         if (candidates > 1) _planes.Sort(static (a, b) => a.Distance.CompareTo(b.Distance));
@@ -157,27 +192,27 @@ public sealed partial class WaterRenderer : Node
         int rendered = 0;
         foreach (Plane plane in _planes)
         {
-            bool render = plane.Distance < float.MaxValue && rendered < MaxRendered && Aim(plane, eye, frustum, inside, origin, bias, size, mainViewport);
+            bool render = plane.Distance < float.MaxValue && rendered < MaxRendered && Aim(plane, eye, origin, bias, size, mainViewport);
             if (render) rendered++;
             else Stop(plane);
             foreach ((ShaderMaterial material, WaterMaterial source) in plane.Materials)
             {
-                material.SetShaderParameter("water_on", render ? 1f : 0f);
+                material.SetShaderParameter(ParamWaterOn, render ? 1f : 0f);
                 if (!render) continue;
                 (float refractScale, float reflectScale) = DpWaterModel.Distort(refract, reflect, source.Def.RefractFactor, source.Def.ReflectFactor);
-                material.SetShaderParameter("water_distort", new Vector2(refractScale, reflectScale));
-                material.SetShaderParameter("reflection_tex", plane.Viewport!.GetTexture());
-                material.SetShaderParameter("reflection_vp", _matrix);
+                material.SetShaderParameter(ParamWaterDistort, new Vector2(refractScale, reflectScale));
+                material.SetShaderParameter(ParamReflectionTex, plane.Viewport!.GetTexture());
+                material.SetShaderParameter(ParamReflectionVp, _matrix);
             }
         }
-        _size = size;
+        ActiveRenderedPlanes = rendered;
     }
 
     private Projection _matrix;
 
     // Points the plane's camera: from the mirrored eye, along the normal, near plane on the water, the frustum
     // window around the part of the water that is in view. False when there is nothing to render.
-    private bool Aim(Plane plane, Camera3D eye, Godot.Collections.Array<Godot.Plane> frustum, Vector3 inside, Vector3 origin, float bias, Vector2I size, Viewport mainViewport)
+    private bool Aim(Plane plane, Camera3D eye, Vector3 origin, float bias, Vector2I size, Viewport mainViewport)
     {
         System.Numerics.Vector3 mirrored = DpWaterModel.MirrorPoint(new System.Numerics.Vector3(origin.X, origin.Y, origin.Z),
             new System.Numerics.Vector3(plane.Normal.X, plane.Normal.Y, plane.Normal.Z), plane.Dist);
@@ -203,9 +238,10 @@ public sealed partial class WaterRenderer : Node
         _polygon.Add(centre + x * halfX - y * halfY);
         _polygon.Add(centre + x * halfX + y * halfY);
         _polygon.Add(centre - x * halfX + y * halfY);
-        foreach (Godot.Plane side in frustum)
+        for (int pi = 0; pi < 6; pi++)
         {
-            Clip(_polygon, _scratch, side, side.DistanceTo(inside) <= 0f);
+            CameraFrustumCache.GetGodotPlane(pi, out Vector3 pn, out float pd);
+            ClipOutward(_polygon, _scratch, pn, pd);
             (_polygon, _scratch) = (_scratch, _polygon);
             if (_polygon.Count < 3) return false;
         }
@@ -241,7 +277,8 @@ public sealed partial class WaterRenderer : Node
             plane.Viewport.AddChild(plane.Camera);
             AddChild(plane.Viewport);
         }
-        if (plane.Viewport.Size != size && size != _size) plane.Viewport.Size = size;   // a setting changed: rare
+        // A previously hidden plane may have missed the frame the setting changed.
+        if (plane.Viewport.Size != size) plane.Viewport.Size = size;
         Camera3D camera = plane.Camera!;
         // A water render draws neither water (its shader tests the bit) nor the first-person weapon.
         camera.CullMask = eye.CullMask & ~(DpSurfaceShaderGen.WaterRenderSkipBit | ViewModelRenderFx.RenderLayerBit);
@@ -252,6 +289,8 @@ public sealed partial class WaterRenderer : Node
         if (!plane.Rendering)
         {
             plane.Rendering = true;
+            if (Net.CameraTrace.Active)
+                GD.Print($"[water] reflection {size} at {plane.Bounds.GetCenter()}");
             plane.Viewport.RenderTargetUpdateMode = SubViewport.UpdateMode.Always;
         }
         return true;
@@ -267,15 +306,14 @@ public sealed partial class WaterRenderer : Node
             plane.Viewport.RenderTargetUpdateMode = SubViewport.UpdateMode.Disabled;
     }
 
-    // Sutherland-Hodgman against one plane; "keepNegative" says which side of it is inside the view.
-    private static void Clip(List<Vector3> polygon, List<Vector3> result, Godot.Plane side, bool keepNegative)
+    // Sutherland-Hodgman against one outward-facing plane (dot(normal, p) - dist <= 0 is inside).
+    private static void ClipOutward(List<Vector3> polygon, List<Vector3> result, Vector3 normal, float dist)
     {
         result.Clear();
         for (int i = 0; i < polygon.Count; i++)
         {
             Vector3 a = polygon[i], b = polygon[(i + 1) % polygon.Count];
-            float da = side.DistanceTo(a), db = side.DistanceTo(b);
-            if (!keepNegative) { da = -da; db = -db; }
+            float da = normal.Dot(a) - dist, db = normal.Dot(b) - dist;
             if (da <= 0f) result.Add(a);
             if ((da < 0f && db > 0f) || (da > 0f && db < 0f)) result.Add(a + (b - a) * (da / (da - db)));
         }
@@ -362,8 +400,9 @@ public sealed partial class WaterRenderer : Node
                     if (ReferenceEquals(from.Def, source.Def) && ReferenceEquals(from.Water, source.Water)) { own = material; break; }
                 if (own is null)
                 {
-                    own = (ShaderMaterial)current.Duplicate();
-                    own.Shader = source.Plain;
+                    // Duplicate only copies uniforms declared by the plain shader. Replay the full
+                    // binding list, including the live pass's Fresnel, alpha and tint parameters.
+                    own = AssetSystem.CloneShaderMaterialFast(current, source.Plain);
                     WaterMaterial copy = new() { Material = new WeakReference<ShaderMaterial>(own), Plain = source.Plain, Water = source.Water, Def = source.Def, PlaneOwned = true };
                     lock (s_materials) s_materials.Add(copy);
                     found.Materials.Add((own, copy));

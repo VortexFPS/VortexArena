@@ -121,7 +121,11 @@ public static class DpBitmapFont
         _ = DpText.Look;
         entry.Generation = DpText.Generation;
         FontFile font = entry.Font;
-        font.ClearCache();
+        // Controls can still hold shaped runs referring to this font RID during a
+        // resize. ClearCache frees the RID before notifying them (null fd in
+        // TextServerAdvanced). Rebuild the size data on the existing RID instead.
+        if (font.GetCacheCount() > 0)
+            font.ClearSizeCache(0);
         font.FixedSize = entry.Key;
 
         Vector2 window = Godot.Engine.GetMainLoop() is SceneTree tree ? tree.Root.Size : new Vector2(1280, 720);

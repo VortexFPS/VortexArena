@@ -78,7 +78,7 @@ public sealed class CommandContext
     }
 
     /// <summary>Write a line of command output (QC <c>print()</c> / <c>sprint(caller, ...)</c>).</summary>
-    public void Print(string line) => _out.AppendLine(line);
+    public void Print(string line) => _out.Append(line).Append('\n');
 
     internal void Write(string text) => _out.Append(text);
 
@@ -974,6 +974,7 @@ public sealed partial class Commands
         Register("usetarget", "usetarget <targetname> — fire a named target (needs sv_cheats)", CmdCheat);
         Register("killtarget", "killtarget <targetname> — remove a named target (needs sv_cheats)", CmdCheat);
         Register("teleporttotarget", "teleporttotarget <targetname> — teleport to a named teleport target (needs sv_cheats)", CmdCheat);
+        Register("setpos", "setpos <x> <y> <z> — teleport to exact world coordinates (needs sv_cheats)", CmdCheat);
         Register("pointparticles", "pointparticles <effect> <pos 0..1> <vel> <countmul> — emit a point effect on the aim line (needs sv_cheats)", CmdCheat);
         Register("trailparticles", "trailparticles <effect> — emit a trail effect along the aim line (needs sv_cheats)", CmdCheat);
         Register("make", "make <model> <mode 0|1|2> — spawn a func_breakable at the aim point (needs sv_cheats)", CmdCheat);

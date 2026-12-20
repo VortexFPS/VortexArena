@@ -1,3 +1,4 @@
+using System.Collections.Generic;
 using System.Text;
 
 namespace VortexArena.Formats.Materials;
@@ -33,11 +34,24 @@ public static class AutospriteShaderGen
     /// axis and only rolls toward the viewer).
     /// </summary>
     public static string Generate(ShaderDef def, ShaderStage stage, bool axial)
+        => GenerateCore(def, stage, axial, uniforms: null);
+
+    /// <summary>Parameterized variant moving numeric <c>tcMod</c>/<c>rgbGen</c> literals into uniforms so
+    /// distinct bolt projectiles share one compiled <c>Shader</c> and Vulkan PSO.</summary>
+    public static (string Code, List<ShaderUniformParam> Uniforms) GenerateParameterized(ShaderDef def, ShaderStage stage, bool axial)
+    {
+        var uniforms = new List<ShaderUniformParam>(4);
+        string code = GenerateCore(def, stage, axial, uniforms);
+        return (code, uniforms);
+    }
+
+    private static string GenerateCore(ShaderDef def, ShaderStage stage, bool axial, List<ShaderUniformParam>? uniforms)
     {
         bool crylink = def.Name is "crylink_projectile_core" or "crylink_projectile_long";
         var sb = new StringBuilder(1536);
-        sb.Append("// VortexArena autosprite").Append(axial ? "2" : "").Append(" deform shader for '")
-          .Append(Sanitize(def.Name)).Append("'. Generated in C#.\n");
+        // Omit def.Name so ShaderCompiler.SharedShader(code) deduplicates identical autosprite shaders
+        // across projectile/relic materials (avoiding ~15-20 redundant Shader/PSO compilations per load).
+        sb.Append("// VortexArena autosprite").Append(axial ? "2" : "").Append(" deform shader. Generated in C#.\n");
         sb.Append("shader_type spatial;\n");
         // skip_vertex_transform: VERTEX/NORMAL are assigned in VIEW space by our vertex() below.
         // cull_disabled: the re-aimed quad's winding depends on the view; both faces must draw.
@@ -60,6 +74,28 @@ public static class AutospriteShaderGen
 
         if (crylink)
             sb.Append("instance uniform float effect_opacity : instance_index(15) = 1.0;\n");
+
+        StringBuilder paramDecls = uniforms is not null ? new StringBuilder(128) : new StringBuilder(0);
+        StringBuilder fragOps = new(256);
+        if (uniforms is not null)
+        {
+            int tcIdx = 0;
+            foreach (TcMod m in stage.TcMods)
+                Q3StageGlsl.EmitTcModParameterized(paramDecls, fragOps, m, "as_tc", ref tcIdx, uniforms);
+        }
+        else
+        {
+            foreach (TcMod m in stage.TcMods)
+                Q3StageGlsl.EmitTcMod(fragOps, m);
+        }
+        StringBuilder rgbOps = new(128);
+        if (uniforms is not null)
+            Q3StageGlsl.EmitRgbGenParameterized(paramDecls, rgbOps, stage.RgbGen, "as_rgb", uniforms);
+        else
+            Q3StageGlsl.EmitRgbGen(rgbOps, stage.RgbGen);
+
+        if (paramDecls.Length > 0)
+            sb.Append(paramDecls).Append('\n');
 
         // ---- vertex(): rebuild each corner from its baked quad frame, in view space ----
         sb.Append("void vertex() {\n");
@@ -87,10 +123,9 @@ public static class AutospriteShaderGen
         // ---- fragment(): tcMod stack -> lit base * colormod + fullbright glow ----
         sb.Append("void fragment() {\n");
         sb.Append("    vec2 uv = UV;\n");
-        foreach (TcMod m in stage.TcMods)
-            Q3StageGlsl.EmitTcMod(sb, m);
+        sb.Append(fragOps);
         sb.Append("    vec4 c = texture(albedo_tex, uv);\n");
-        Q3StageGlsl.EmitRgbGen(sb, stage.RgbGen);
+        sb.Append(rgbOps);
         sb.Append("    ALBEDO = c.rgb * colormod;                       // lit — rgbGen lightingDiffuse\n");
         // DP's lightingDiffuse is DIFFUSE-ONLY. Godot's lit pipeline would add a specular lobe over the
         // whole quad INDEPENDENT of the black albedo — a view/light-angle-dependent white sheen that
@@ -104,6 +139,4 @@ public static class AutospriteShaderGen
         sb.Append("}\n");
         return sb.ToString();
     }
-
-    private static string Sanitize(string s) => s.Replace("*/", "* /").Replace("\n", " ").Replace("\r", " ");
 }

@@ -182,8 +182,23 @@ public sealed partial class QcDependent : Node
     public string? Cvar1, StringCvar, StringValue;
     public float Min1, Max1;
     public bool Not, Or;
-    public Func<bool>? Func;
+    private Func<bool>? _func;
+    public Func<bool>? Func
+    {
+        get => _func;
+        set
+        {
+            _func = value;
+            SyncProcessState();
+        }
+    }
     private readonly List<(string Cvar, float Min, float Max)> _more = new();
+
+    private void SyncProcessState()
+    {
+        if (IsInsideTree())
+            SetProcess(_func is not null && IsInstanceValid(_target) && _target.IsVisibleInTree());
+    }
 
     public static QcDependent Of(Control target)
     {
@@ -214,15 +229,31 @@ public sealed partial class QcDependent : Node
 
     public override void _EnterTree()
     {
+        if (IsInstanceValid(_target))
+            _target.VisibilityChanged += OnTargetVisibilityChanged;
+        SyncProcessState();
         CvarUi.Cvars.Changed += OnChanged;
         Evaluate();
     }
 
-    public override void _ExitTree() => CvarUi.Cvars.Changed -= OnChanged;
+    public override void _ExitTree()
+    {
+        if (IsInstanceValid(_target))
+            _target.VisibilityChanged -= OnTargetVisibilityChanged;
+        CvarUi.Cvars.Changed -= OnChanged;
+    }
+
+    private void OnTargetVisibilityChanged()
+    {
+        SyncProcessState();
+        if (_func is not null && IsInstanceValid(_target) && _target.IsVisibleInTree())
+            Evaluate();
+    }
 
     public override void _Process(double delta)
     {
-        if (Func is not null) Evaluate();
+        if (_func is not null && IsInstanceValid(_target) && _target.IsVisibleInTree())
+            Evaluate();
     }
 
     private void OnChanged(string name) => Evaluate();

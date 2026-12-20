@@ -210,7 +210,7 @@ public sealed class Seeker : Weapon
         missile.Solid = Solid.BBox;
         missile.Flags = EntFlags.Item; // QC FL_PROJECTILE
         Api.Entities.SetSize(missile, new Vector3(-4, -4, -4), new Vector3(4, 4, 4));
-        Api.Entities.SetOrigin(missile, shot.Origin + offset);
+        Api.Entities.SetOrigin(missile, WeaponFiring.ClampBeforeWarpzone(shot.Origin, shot.Origin + offset));
 
         missile.TakeDamage = DamageMode.Yes; // shootable
         missile.Health = Missile.Health;

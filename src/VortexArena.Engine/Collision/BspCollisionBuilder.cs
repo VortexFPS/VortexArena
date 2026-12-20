@@ -164,41 +164,48 @@ public static class BspCollisionBuilder
 
         // DarkPlaces' patch triangles are made for the whole map at once (neighbouring patches settle
         // their tessellation together), then handed out per model; the slabs are made per model below.
+        // Run patch collision + model bounds concurrently with brush building on multi-core machines.
         bool triangles = options.PatchCollision == PatchCollisionMode.DarkPlacesTriangles;
-        List<Brush>[]? patchTriangles = triangles ? DarkPlacesPatchCollision.Build(bsp) : null;
-        (Vector3 Mins, Vector3 Maxs)[]? modelBounds = triangles && bsp.Models.Length > 0 ? DarkPlacesPatchCollision.ModelBounds(bsp) : null;
+        List<Brush>[]? patchTriangles = null;
+        (Vector3 Mins, Vector3 Maxs)[]? modelBounds = null;
         if (options.Broadphase == CollisionBroadphase.Bih) world.UseBih = true;
 
         if (bsp.Models.Length == 0)
         {
+            if (triangles)
+                patchTriangles = DarkPlacesPatchCollision.Build(bsp);
             // No models lump: treat the whole brush array as the static world (legacy fallback).
-            for (int bi = 0; bi < bsp.Brushes.Length; bi++)
-                if (BuildBrush(bsp, bi, options.DarkPlacesBrushPoints) is { } b)
-                    world.AddBrush(b);
-            if (options.CompiledBrushesHaveAabbPlanes)
-                foreach (Brush b in world.Brushes) b.HasAabbPlanes = true;
+            AppendBuiltBrushes(bsp, 0, bsp.Brushes.Length, options, world.AddBrush);
             if (patchTriangles is not null) world.AddBrushes(patchTriangles[0]);
             else AppendPatchBrushes(bsp, 0, bsp.Faces.Length, world.AddBrush);
-            world.BuildGrid();
+            world.BuildBroadphase();
             return new Result { World = world, Submodels = submodels, PatchCollision = options.PatchCollision, PatchTriangles = patchTriangles?[0].Count ?? 0 };
         }
 
-        // Model 0 == worldspawn → the static world.
+        // Model 0 == worldspawn → the static world. Overlap patch triangles + model bounds with
+        // parallel brush construction so all cores stay busy across small and large maps alike.
         BspModel worldModel = bsp.Models[0];
-        int worldEnd = worldModel.FirstBrush + worldModel.BrushCount;
-        for (int bi = worldModel.FirstBrush; bi < worldEnd; bi++)
-            if (bi >= 0 && bi < bsp.Brushes.Length && BuildBrush(bsp, bi, options.DarkPlacesBrushPoints) is { } b)
-                world.AddBrush(b);
-        // Curved (patch) surfaces have no brushes in the BSP — tessellate worldspawn patches into collision
-        // slabs so floors/grates/platforms made of patches are solid. DP collides curve surfaces; without
-        // this the brush-only path leaves them intangible (the "grate over lava" / "platform" fall-through).
-        if (options.CompiledBrushesHaveAabbPlanes)
-            foreach (Brush b in world.Brushes) b.HasAabbPlanes = true;   // the compiled brushes, before any patch geometry joins them
+        int worldStart = Math.Max(0, worldModel.FirstBrush);
+        int worldEnd = Math.Min(bsp.Brushes.Length, worldModel.FirstBrush + worldModel.BrushCount);
+        int worldBrushCount = Math.Max(0, worldEnd - worldStart);
+
+        System.Threading.Tasks.Task<List<Brush>[]>? patchTask = triangles
+            ? System.Threading.Tasks.Task.Run(() => DarkPlacesPatchCollision.Build(bsp))
+            : null;
+        System.Threading.Tasks.Task<(Vector3 Mins, Vector3 Maxs)[]>? boundsTask = triangles
+            ? System.Threading.Tasks.Task.Run(() => DarkPlacesPatchCollision.ModelBounds(bsp))
+            : null;
+
+        AppendBuiltBrushes(bsp, worldStart, worldBrushCount, options, world.AddBrush);
+
+        if (patchTask is not null) patchTriangles = patchTask.GetAwaiter().GetResult();
+        if (boundsTask is not null) modelBounds = boundsTask.GetAwaiter().GetResult();
+
         // (With DarkPlaces' triangles the order matters: Mod_MakeCollisionBIH adds a model's brushes, then
         // its collision triangles, and the hierarchy built over them tests leaves in an order that follows.)
         if (patchTriangles is not null) world.AddBrushes(patchTriangles[0]);
         else AppendPatchBrushes(bsp, worldModel.FirstFace, worldModel.FaceCount, world.AddBrush);
-        world.BuildGrid();
+        world.BuildBroadphase();
 
         // Models 1..N → the "*N" inline brush models (per-entity collision geometry). A model whose entity the
         // active gametype filtered out is skipped entirely (no Submodel emitted → nothing to register/clip).
@@ -239,8 +246,10 @@ public static class BspCollisionBuilder
     /// <summary>
     /// Register each inline brush model on <paramref name="models"/> (DP's submodel precache), so a
     /// <c>setmodel(e, "*N")</c> resolves real bounds and <see cref="EngineServices.TryGetEntityBrushModel"/>
-    /// returns the model's clip brushes. A submodel with no brushes (mesh-only, e.g. a func_static) registers
-    /// with bounds only, falling back to the AABB box like DP does for a brushless SOLID_BSP model.
+    /// returns the model's clip brushes. A submodel with no solid brushes or patch triangles (e.g. a
+    /// decorative <c>func_rotating</c> carrying only a <c>SURF_NONSOLID</c> healpod patch) keeps its empty
+    /// brush array rather than null, matching DP's <c>Mod_CollisionBIH_TraceBox</c> on an empty BIH (no
+    /// collision, never falling back to a solid AABB box).
     /// </summary>
     public static void RegisterSubmodels(IEnumerable<Submodel> submodels, ModelService models)
     {
@@ -255,7 +264,7 @@ public static class BspCollisionBuilder
             def.IsBrushModel = true;
             def.Mins = sm.Mins;
             def.Maxs = sm.Maxs;
-            def.CollisionBrushes = sm.Brushes.Length > 0 ? sm.Brushes : null;
+            def.CollisionBrushes = sm.Brushes ?? Array.Empty<Brush>();
         }
     }
 
@@ -272,62 +281,127 @@ public static class BspCollisionBuilder
     // =============================================================================================
 
     /// <summary>
+    /// Build a range of BSP brushes, using parallel workers for large ranges while emitting brushes into
+    /// <paramref name="add"/> in exact BSP brush order (preserving BIH leaf order bit-for-bit).
+    /// </summary>
+    private static void AppendBuiltBrushes(BspData bsp, int start, int count, BspCollisionOptions options, Action<Brush> add)
+    {
+        if (count <= 0) return;
+        bool dpPoints = options.DarkPlacesBrushPoints;
+        bool hasAabb = options.CompiledBrushesHaveAabbPlanes;
+        // Static worldspawn brushes with HasAabbPlanes + DarkPlacesArithmetic never rotate and are only
+        // swept by AABB trace boxes, so TraceService skips edge-cross axes entirely.
+        bool needEdgeDirs = !(hasAabb && options.DarkPlacesArithmetic);
+        if (count < 128)
+        {
+            for (int i = 0; i < count; i++)
+            {
+                if (BuildBrush(bsp, start + i, dpPoints, needEdgeDirs) is { } b)
+                {
+                    b.HasAabbPlanes = hasAabb;
+                    add(b);
+                }
+            }
+            return;
+        }
+
+        var built = new Brush?[count];
+        System.Threading.Tasks.Parallel.ForEach(
+            System.Collections.Concurrent.Partitioner.Create(0, count, rangeSize: 256),
+            range =>
+            {
+                for (int i = range.Item1; i < range.Item2; i++)
+                {
+                    Brush? b = BuildBrush(bsp, start + i, dpPoints, needEdgeDirs);
+                    if (b is not null)
+                    {
+                        b.HasAabbPlanes = hasAabb;
+                        built[i] = b;
+                    }
+                }
+            });
+        for (int i = 0; i < count; i++)
+            if (built[i] is { } b)
+                add(b);
+    }
+
+    /// <summary>
     /// Build one engine <see cref="Brush"/> from BSP brush <paramref name="brushIndex"/>: gather its sides'
     /// planes (outward normals), derive the corner points and unique edge directions the SAT sweep needs, and
     /// stamp the content flags from the brush's texture entry. Returns null for a degenerate/open brush.
     /// </summary>
-    private static Brush? BuildBrush(BspData bsp, int brushIndex, bool darkPlacesPoints = false)
+    internal static BrushPlane[]? BuildBrushSides(BspData bsp, int brushIndex,
+        out int contents, out int brushSurfaceFlags, out string? brushTexName)
     {
         BspBrush brush = bsp.Brushes[brushIndex];
+        contents = 0;
+        brushSurfaceFlags = 0;
+        brushTexName = null;
+        if (brush.SideCount < 4)
+            return null;
 
         // The texture lump stores RAW Q3 native content bits (BspReader reads them verbatim). Convert to the
         // engine's SUPERCONTENTS bitspace HERE — exactly as DP's Mod_Q3BSP_LoadBrushes does — or the on-disk
         // bits alias the wrong masks (Q3 TRANSLUCENT == our Corpse), turning water/lava/hint/donotenter brushes
         // into invisible walls. A missing/out-of-range texture defaults to a plain solid brush.
-        bool haveBrushTex = brush.TextureIndex >= 0 && brush.TextureIndex < bsp.Textures.Length;
-        int q3Contents = haveBrushTex ? bsp.Textures[brush.TextureIndex].ContentFlags : Q3Contents.Solid;
-        int contents = SuperContents.FromQ3Native(q3Contents);
+        BspTexture[] textures = bsp.Textures;
+        bool haveBrushTex = brush.TextureIndex >= 0 && brush.TextureIndex < textures.Length;
+        int q3Contents = haveBrushTex ? textures[brush.TextureIndex].ContentFlags : Q3Contents.Solid;
+        contents = SuperContents.FromQ3Native(q3Contents);
 
         // Brush-wide shader name (DP colbrushf_t.texture->name) — the value the trace reports for an
         // edge-cross separating axis and for the brush as a whole. This is the name world.qc compares
         // against "common/caulk". A missing/out-of-range texture leaves it null (DP NULL → string_null).
-        string? brushTexName = haveBrushTex ? bsp.Textures[brush.TextureIndex].ShaderName : null;
+        brushTexName = haveBrushTex ? textures[brush.TextureIndex].ShaderName : null;
 
-        var planes = new List<BrushPlane>(brush.SideCount);
+        BspBrushSide[] brushSides = bsp.BrushSides;
+        BspPlane[] bspPlanes = bsp.Planes;
+        var sides = new BrushPlane[brush.SideCount];
+        int sideCount = 0;
         int end = brush.FirstSide + brush.SideCount;
         for (int s = brush.FirstSide; s < end; s++)
         {
-            if (s < 0 || s >= bsp.BrushSides.Length)
+            if ((uint)s >= (uint)brushSides.Length)
                 continue;
-            BspBrushSide side = bsp.BrushSides[s];
-            if (side.PlaneIndex < 0 || side.PlaneIndex >= bsp.Planes.Length)
+            BspBrushSide side = brushSides[s];
+            if ((uint)side.PlaneIndex >= (uint)bspPlanes.Length)
                 continue;
-            BspPlane p = bsp.Planes[side.PlaneIndex];
+            BspPlane p = bspPlanes[side.PlaneIndex];
 
-            bool haveSideTex = side.TextureIndex >= 0 && side.TextureIndex < bsp.Textures.Length;
+            bool haveSideTex = (uint)side.TextureIndex < (uint)textures.Length;
 
             int sideSurfaceFlags = side.SurfaceFlags >= 0
                 ? side.SurfaceFlags
-                : (haveSideTex ? bsp.Textures[side.TextureIndex].SurfaceFlags : 0);
+                : (haveSideTex ? textures[side.TextureIndex].SurfaceFlags : 0);
 
             // Per-side shader name: prefer the side's own texture (IG/v48 maps carry a real per-side
             // TextureIndex), else fall back to the brush-wide name — mirroring the sideSurfaceFlags
             // fallback just above. (DP's Mod_Q3BSP_LoadBrushSides assigns each brushside its own texture.)
-            string? sideTexName = haveSideTex ? bsp.Textures[side.TextureIndex].ShaderName : brushTexName;
+            string? sideTexName = haveSideTex ? textures[side.TextureIndex].ShaderName : brushTexName;
 
-            planes.Add(new BrushPlane(p.Normal, p.Distance, sideSurfaceFlags, contents, sideTexName));
+            sides[sideCount++] = new BrushPlane(p.Normal, p.Distance, sideSurfaceFlags, contents, sideTexName);
+            brushSurfaceFlags |= sideSurfaceFlags;
         }
 
-        if (planes.Count < 4)
+        if (sideCount < 4)
             return null; // not a closed convex volume
+        if (sideCount != sides.Length)
+            Array.Resize(ref sides, sideCount);
+        return sides;
+    }
 
-        BrushPlane[] sides = planes.ToArray();
+    private static Brush? BuildBrush(BspData bsp, int brushIndex, bool darkPlacesPoints = false, bool needEdgeDirs = true)
+    {
+        BrushPlane[]? sides = BuildBrushSides(bsp, brushIndex, out int contents, out int brushSurfaceFlags, out string? brushTexName);
+        if (sides is null)
+            return null;
+
         Vector3[] points, edgeDirs;
         if (darkPlacesPoints)
         {
             // (A brush DarkPlaces builds with fewer than four corners is kept there, with a warning, and is
             // not kept here: it has no volume to collide with.)
-            if (!DarkPlacesBrushGeometry.Build(sides, out points, out edgeDirs) || points.Length < 4)
+            if (!DarkPlacesBrushGeometry.Build(sides, out points, out edgeDirs, needEdgeDirs) || points.Length < 4)
                 return null;
         }
         else
@@ -339,11 +413,10 @@ public static class BspCollisionBuilder
             edgeDirs = ComputeEdgeDirs(sides);
         }
 
-        int brushSurfaceFlags = 0;
-        for (int i = 0; i < sides.Length; i++)
-            brushSurfaceFlags |= sides[i].SurfaceFlags;
-
-        return new Brush(sides, points, edgeDirs, contents, brushSurfaceFlags, isAabb: false, texture: brushTexName);
+        return new Brush(sides, points, edgeDirs, contents, brushSurfaceFlags, isAabb: false, texture: brushTexName)
+        {
+            SourceBspBrushIndex = brushIndex,
+        };
     }
 
     /// <summary>

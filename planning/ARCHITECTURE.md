@@ -20,24 +20,24 @@ This is the destination. It is the counterpart to the "system as it exists today
 ## 2. Solution / project layout
 
 ```
-XonoticGodot.sln
-├── XonoticGodot.Common        (shared game logic — the C# analogue of qcsrc/common + qcsrc/lib)
+VortexArena.sln
+├── VortexArena.Common        (shared game logic — the C# analogue of qcsrc/common + qcsrc/lib)
 │     ├── Framework/       (entity model, registry, hooks, events — replaces lib/oo, registry, mutators/base)
 │     ├── Gameplay/        (weapons, items, gametypes, mutators, monsters, turrets, vehicles)
 │     ├── Physics/         (the deterministic movement math — shared cl/sv, the fidelity-critical port)
 │     └── Net/             (message registry, serializers, quantization — protocol *definition*)
-├── XonoticGodot.Engine        (the Darkplaces-compat runtime — Axis B; references Godot)
+├── VortexArena.Engine        (the Darkplaces-compat runtime — Axis B; references Godot)
 │     ├── Services/        (the dpdefs facade: entity mgmt, traces, cvars, strings, sound, draw…)
 │     ├── Simulation/      (72 Hz fixed-tick loop, MOVETYPE integrators, think/touch dispatch)
 │     ├── Collision/       (AABB-vs-brush sweep + area-grid spatial partition)
 │     └── Vfs/             (pk3 virtual filesystem + asset resolver)
-├── XonoticGodot.Formats         (asset importers — BSP, MD3/IQM/DPM, Q3 .shader; editor + runtime)
-├── XonoticGodot.Server        (headless/dedicated server host; references Common + Engine)
-├── XonoticGodot.Client        (the game client; references Common + Engine + Assets; Godot main project)
-├── XonoticGodot.Menu          (the menu UI; the C# analogue of qcsrc/menu; largely independent)
-├── XonoticGodot.Net           (transport + authoritative netcode: ENet, prediction, reconciliation, lag-comp)
-├── XonoticGodot.SourceGen     (Roslyn source generators: registries, hooks, net serializers)
-└── XonoticGodot.Tests         (unit + golden-trace + parity harnesses)
+├── VortexArena.Formats         (asset importers — BSP, MD3/IQM/DPM, Q3 .shader; editor + runtime)
+├── VortexArena.Server        (headless/dedicated server host; references Common + Engine)
+├── VortexArena.Client        (the game client; references Common + Engine + Assets; Godot main project)
+├── VortexArena.Menu          (the menu UI; the C# analogue of qcsrc/menu; largely independent)
+├── VortexArena.Net           (transport + authoritative netcode: ENet, prediction, reconciliation, lag-comp)
+├── VortexArena.SourceGen     (Roslyn source generators: registries, hooks, net serializers)
+└── VortexArena.Tests         (unit + golden-trace + parity harnesses)
 ```
 
 Mapping to today's three programs: `Server` ≈ `progs.dat`, `Client` ≈ `csprogs.dat`, `Menu` ≈ `menu.dat`,
@@ -48,7 +48,7 @@ that replaces Darkplaces.
 
 ```
         ┌──────────────────────── DEDICATED / LISTEN SERVER ───────────────────────┐
-        │  XonoticGodot.Server (headless Godot)                                          │
+        │  VortexArena.Server (headless Godot)                                          │
         │  ┌────────────┐   ┌──────────────────┐   ┌───────────────────────────┐   │
         │  │ Sim core   │──▶│ Gameplay (Common)│──▶│ Authoritative netcode      │   │
         │  │ 72 Hz tick │   │ via Engine facade│   │ (snapshots, lag-comp)      │   │
@@ -56,7 +56,7 @@ that replaces Darkplaces.
         └──────────────────────────────────────────────────────── │ ───────────────┘
                                           ENet/UDP                 │ (input cmds ▲ / snapshots ▼)
         ┌──────────────────────────────────────────────────────── │ ───────────────┐
-        │  XonoticGodot.Client (Godot)                                  ▼                │
+        │  VortexArena.Client (Godot)                                  ▼                │
         │  ┌────────────────────┐  ┌──────────────────┐  ┌──────────────────────┐  │
         │  │ Prediction +       │  │ Gameplay (Common)│  │ Rendering (Godot) +   │  │
         │  │ reconciliation     │─▶│ via Engine facade│─▶│ HUD/CSQC + interp     │  │
@@ -65,12 +65,12 @@ that replaces Darkplaces.
         └───────────────────────────────────────────────────────────────────────────┘
 ```
 
-The **same** `XonoticGodot.Common` gameplay code runs on both sides; the client predicts locally and reconciles
+The **same** `VortexArena.Common` gameplay code runs on both sides; the client predicts locally and reconciles
 against server snapshots. This mirrors the existing CSQC design and is why determinism matters.
 
 ## 4. The entity model
 
-Xonotic entities are "edicts" with a flat global field namespace. In XonoticGodot, an entity is a C# object that
+Xonotic entities are "edicts" with a flat global field namespace. In VortexArena, an entity is a C# object that
 **owns or wraps a Godot node** for presentation, and carries gameplay state as typed fields/components. The flat
 field namespace is resolved into a proper class hierarchy during the port (the single biggest Axis-A design
 task). See [ADR-0007](decisions/ADR-0007-entity-model.md) and

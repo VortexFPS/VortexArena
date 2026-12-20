@@ -1,0 +1,707 @@
+// vtheme 1
+theme "frozen_keep" {
+  display_name "Frozen Keep"
+  version 1
+  category Medieval
+  asset_source ShippedOnly
+  description "Arctic glacial citadel of frost-encrusted blue granite, crystalline ice veins, rime-dusted flagstones, iron arches, and polar frost-rune glow."
+  tags "ice" "snow" "frozen" "glacier" "arctic" "winter" "fortress" "cold"
+
+  gameplay_keep {
+    keep_collision true
+    keep_items true
+    keep_custom_textures false
+    keep_custom_lights false
+  }
+
+  materials {
+    role Floor {
+      base_texture "textures/stein1x/floor/floor_tile01"
+      tex_scale 1.15
+      grade {
+        tint 0.8 0.96 1.18
+        hue_shift -6
+        saturation 1.08
+        contrast 1.14
+        brightness 1.02
+      }
+      layer {
+        texture "textures/terrain01x/ground/ice01"
+        channel Frost
+        blend Vertex
+        strength 0.62
+        contrast 1.25
+        scale 1.4
+        height_min 0
+        height_max 0
+        grade {
+          tint 0.9 1.08 1.28
+          hue_shift -4
+          saturation 1.05
+          contrast 1.08
+          brightness 1.14
+        }
+      }
+      layer {
+        texture "textures/terrain01x/ground/drylake02"
+        channel Dirt
+        blend Vertex
+        strength 0.28
+        contrast 1.3
+        scale 1.6
+        height_min 0
+        height_max 0
+        grade {
+          tint 0.94 1.02 1.14
+          hue_shift 0
+          saturation 0.65
+          contrast 1.05
+          brightness 1.16
+        }
+      }
+    }
+    role FloorTrim {
+      base_texture "textures/terrain01x/ground/ice01"
+      tex_scale 1
+      grade {
+        tint 0.84 1.06 1.28
+        hue_shift -4
+        saturation 1.12
+        contrast 1.12
+        brightness 1.1
+      }
+    }
+    role WallLower {
+      base_texture "textures/stein1x/base/base_crete02"
+      tex_scale 1
+      grade {
+        tint 0.76 0.92 1.14
+        hue_shift -6
+        saturation 1.05
+        contrast 1.16
+        brightness 0.96
+      }
+      layer {
+        texture "textures/terrain01x/ground/ice01"
+        channel Frost
+        blend Vertex
+        strength 0.58
+        contrast 1.3
+        scale 1.5
+        height_min 0
+        height_max 64
+        grade {
+          tint 0.92 1.08 1.28
+          hue_shift -4
+          saturation 1
+          contrast 1.08
+          brightness 1.14
+        }
+      }
+      layer {
+        texture "textures/stein1x/base/base_cracks"
+        channel Wear
+        blend Vertex
+        strength 0.3
+        contrast 1.35
+        scale 1.5
+        height_min 0
+        height_max 112
+        grade {
+          tint 0.72 0.88 1.08
+          hue_shift -4
+          saturation 0.95
+          contrast 1.18
+          brightness 0.92
+        }
+      }
+    }
+    role WallMain {
+      base_texture "textures/stein1x/wall/wall_cement02"
+      tex_scale 1
+      grade {
+        tint 0.8 0.96 1.18
+        hue_shift -6
+        saturation 1.06
+        contrast 1.14
+        brightness 1
+      }
+      layer {
+        texture "textures/terrain01x/ground/ice01"
+        channel Frost
+        blend Vertex
+        strength 0.48
+        contrast 1.35
+        scale 1.4
+        height_min 0
+        height_max 160
+        grade {
+          tint 0.9 1.08 1.28
+          hue_shift -4
+          saturation 1.05
+          contrast 1.08
+          brightness 1.14
+        }
+      }
+      layer {
+        texture "textures/stein1x/base/base_cracks"
+        channel Wear
+        blend Vertex
+        strength 0.32
+        contrast 1.3
+        scale 1.5
+        height_min 0
+        height_max 0
+        grade {
+          tint 0.76 0.9 1.1
+          hue_shift -4
+          saturation 0.9
+          contrast 1.16
+          brightness 0.94
+        }
+      }
+    }
+    role WallUpper {
+      base_texture "textures/stein1x/wall/wall_cement04"
+      tex_scale 1
+      grade {
+        tint 0.82 0.98 1.2
+        hue_shift -6
+        saturation 1.04
+        contrast 1.12
+        brightness 1.02
+      }
+      layer {
+        texture "textures/terrain01x/ground/ice01"
+        channel Frost
+        blend Vertex
+        strength 0.44
+        contrast 1.3
+        scale 1.5
+        height_min 96
+        height_max 288
+        grade {
+          tint 0.92 1.08 1.26
+          hue_shift -4
+          saturation 1
+          contrast 1.06
+          brightness 1.14
+        }
+      }
+    }
+    role Ceiling {
+      base_texture "textures/terrain01x/ground/ice01"
+      tex_scale 1
+      grade {
+        tint 0.78 0.96 1.2
+        hue_shift -6
+        saturation 1.08
+        contrast 1.14
+        brightness 0.98
+      }
+    }
+    role Pillar {
+      base_texture "textures/stein1x/wall/wall_cement03"
+      tex_scale 1
+      grade {
+        tint 0.78 0.94 1.16
+        hue_shift -6
+        saturation 1.06
+        contrast 1.16
+        brightness 0.98
+      }
+      layer {
+        texture "textures/terrain01x/ground/ice01"
+        channel Frost
+        blend Vertex
+        strength 0.5
+        contrast 1.3
+        scale 1.5
+        height_min 0
+        height_max 128
+        grade {
+          tint 0.9 1.08 1.28
+          hue_shift -4
+          saturation 1.05
+          contrast 1.08
+          brightness 1.14
+        }
+      }
+    }
+    role Arch {
+      base_texture "textures/stein1x/trim/trim_cement01"
+      tex_scale 1
+      grade {
+        tint 0.82 0.98 1.2
+        hue_shift -6
+        saturation 1.05
+        contrast 1.14
+        brightness 1.02
+      }
+    }
+    role StairTread {
+      base_texture "textures/terrain01x/ground/ice01"
+      tex_scale 1.15
+      grade {
+        tint 0.84 1.04 1.24
+        hue_shift -4
+        saturation 1.06
+        contrast 1.12
+        brightness 1.08
+      }
+    }
+    role StairRiser {
+      base_texture "textures/stein1x/base/base_crete01"
+      tex_scale 1
+      grade {
+        tint 0.76 0.92 1.14
+        hue_shift -6
+        saturation 1.04
+        contrast 1.16
+        brightness 0.96
+      }
+    }
+    role Ramp {
+      base_texture "textures/terrain01x/ground/ice01"
+      tex_scale 1.1
+      grade {
+        tint 0.86 1.06 1.26
+        hue_shift -4
+        saturation 1.08
+        contrast 1.1
+        brightness 1.1
+      }
+    }
+    role DoorFrame {
+      base_texture "textures/exx/base/base_metal03"
+      tex_scale 1
+      grade {
+        tint 0.74 0.9 1.12
+        hue_shift -6
+        saturation 1.04
+        contrast 1.18
+        brightness 0.92
+      }
+    }
+    role WindowFrame {
+      base_texture "textures/exx/base/base_metal02"
+      tex_scale 1
+      grade {
+        tint 0.76 0.92 1.14
+        hue_shift -6
+        saturation 1.04
+        contrast 1.16
+        brightness 0.94
+      }
+    }
+    role WindowGlass {
+      base_texture "textures/glassx/base/hexglass"
+      tex_scale 1
+      grade {
+        tint 0.78 1.12 1.34
+        hue_shift -4
+        saturation 1.22
+        contrast 1.06
+        brightness 1.12
+      }
+    }
+    role Trim {
+      base_texture "textures/stein1x/trim/trim_cement01"
+      tex_scale 1
+      grade {
+        tint 0.84 1 1.22
+        hue_shift -6
+        saturation 1.04
+        contrast 1.14
+        brightness 1.04
+      }
+    }
+    role MetalAccent {
+      base_texture "textures/metaltechx/wall/alu"
+      tex_scale 1
+      grade {
+        tint 0.78 0.96 1.18
+        hue_shift -6
+        saturation 1.08
+        contrast 1.16
+        brightness 0.98
+      }
+    }
+    role Detail {
+      base_texture "textures/liquids_lava/lava0_blue"
+      tex_scale 1
+      grade {
+        tint 0.62 1.12 1.42
+        hue_shift 0
+        saturation 1.35
+        contrast 1.14
+        brightness 1.1
+      }
+    }
+  }
+
+  variant "glacier" {
+    display_name "Glacier"
+    grade {
+      tint 0.92 1.02 1.12
+      hue_shift -4
+      saturation 1.08
+      contrast 1.08
+      brightness 1.06
+    }
+    dirt_bias 0.5
+    wear_bias 0.8
+    greenery_bias 0.05
+    light_warmth -0.75
+    brightness 1.08
+    sun_color 0.82 0.98 1.22
+    sun_direction 0.48 -0.3 0.82
+    ambient_color 0.14 0.2 0.28
+    fog_color 0.16 0.24 0.34
+    fog_density 0.00055
+    sky "textures/skies/exosystem"
+  }
+
+  variant "thaw" {
+    display_name "Thaw"
+    grade {
+      tint 0.92 0.96 1
+      hue_shift 4
+      saturation 0.88
+      contrast 1.12
+      brightness 0.96
+    }
+    dirt_bias 1.4
+    wear_bias 1.35
+    greenery_bias 1.25
+    light_warmth -0.15
+    brightness 0.98
+    sun_color 0.94 0.96 1.02
+    sun_direction 0.52 -0.24 0.82
+    ambient_color 0.12 0.14 0.16
+    fog_color 0.14 0.17 0.2
+    fog_density 0.0007
+    sky "textures/skies/calm_sea"
+    overrides {
+      role Floor {
+        base_texture "textures/stein1x/floor/floor_tile01"
+        tex_scale 1.15
+        grade {
+          tint 0.82 0.88 0.96
+          hue_shift 0
+          saturation 0.82
+          contrast 1.14
+          brightness 0.92
+        }
+        layer {
+          texture "textures/liquids_water/water0"
+          channel Damp
+          blend Vertex
+          strength 0.52
+          contrast 1.2
+          scale 1.5
+          height_min 0
+          height_max 0
+          grade {
+            tint 0.76 0.92 1.06
+            hue_shift 0
+            saturation 1
+            contrast 1.12
+            brightness 0.94
+          }
+        }
+        layer {
+          texture "textures/terrain01x/ground/ice01"
+          channel Frost
+          blend Vertex
+          strength 0.28
+          contrast 1.3
+          scale 1.5
+          height_min 0
+          height_max 0
+          grade {
+            tint 0.9 1.02 1.14
+            hue_shift 0
+            saturation 0.85
+            contrast 1.06
+            brightness 1.06
+          }
+        }
+      }
+    }
+  }
+
+  variant "aurora" {
+    display_name "Aurora"
+    grade {
+      tint 0.76 1.08 1.18
+      hue_shift -14
+      saturation 1.24
+      contrast 1.14
+      brightness 0.94
+    }
+    dirt_bias 0.45
+    wear_bias 0.75
+    greenery_bias 0.1
+    light_warmth -0.65
+    brightness 0.92
+    sun_color 0.48 1.08 0.96
+    sun_direction -0.4 0.36 0.84
+    ambient_color 0.08 0.16 0.2
+    fog_color 0.06 0.14 0.18
+    fog_density 0.00065
+    sky "textures/skies/purple_nebulae"
+  }
+
+  kit {
+    rule "frz_skirting" {
+      kind Sweep
+      target WallFoot
+      profile "skirting_heavy"
+      material_role FloorTrim
+      secondary_role WallLower
+      relief_depth 7
+      width 18
+      height 20
+      spacing 0
+      min_span 32
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Ice-rimed granite plinths anchor arctic walls against snow drifts."
+    }
+    rule "frz_cornice" {
+      kind Sweep
+      target WallHead
+      profile "cornice_cove"
+      material_role Trim
+      secondary_role WallUpper
+      relief_depth 14
+      width 20
+      height 22
+      spacing 0
+      min_span 48
+      max_span 0
+      min_height 96
+      density_weight 1
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Frosted cove molding crowns high glacial hall walls."
+    }
+    rule "frz_pointed_arch" {
+      kind Module
+      target Doorway
+      profile "pointed_arch"
+      material_role Arch
+      secondary_role DoorFrame
+      relief_depth 8
+      width 96
+      height 128
+      spacing 0
+      min_span 48
+      max_span 320
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.85
+      soft false
+      emits_light false
+      reason "Crystalline pointed arch frames frozen citadel gateways cleanly."
+    }
+    rule "frz_window_mullions" {
+      kind Module
+      target Window
+      profile "window_mullions"
+      material_role WindowFrame
+      secondary_role WindowGlass
+      relief_depth 6
+      width 80
+      height 96
+      spacing 0
+      min_span 48
+      max_span 288
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.9
+      soft false
+      emits_light false
+      reason "Frost-rimmed iron mullions subdivide arctic embrasures."
+    }
+    rule "frz_pillar_plinth" {
+      kind Module
+      target Pillar
+      profile "pillar_plinth_cap"
+      material_role Trim
+      secondary_role Pillar
+      relief_depth 8
+      width 48
+      height 192
+      spacing 0
+      min_span 24
+      max_span 192
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Carved frost-capped plinths ground load-bearing granite pillars."
+    }
+    rule "frz_buttress" {
+      kind Module
+      target WallBay
+      profile "buttress_rib"
+      material_role Pillar
+      secondary_role Trim
+      relief_depth 8
+      width 36
+      height 192
+      spacing 224
+      min_span 128
+      max_span 0
+      min_height 0
+      density_weight 0.95
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Heavy stone buttresses brace fortress curtains against polar winds."
+    }
+    rule "frz_vault_rib" {
+      kind Module
+      target CeilingRib
+      profile "vault_rib"
+      material_role Arch
+      secondary_role Ceiling
+      relief_depth 18
+      width 192
+      height 28
+      spacing 224
+      min_span 128
+      max_span 0
+      min_height 128
+      density_weight 0.95
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Glacial vault ribs span high frosted ceilings."
+    }
+    rule "frz_brazier" {
+      kind LightFixture
+      target Alcove
+      profile "brazier"
+      material_role MetalAccent
+      secondary_role Detail
+      relief_depth 24
+      width 28
+      height 36
+      spacing 0
+      min_span 64
+      max_span 192
+      min_height 0
+      density_weight 0.9
+      dial Clutter
+      dial_sensitivity 0.9
+      soft false
+      emits_light true
+      light_color 1.18 0.76 0.4
+      light_intensity 1.5
+      light_radius 320
+      reason "Warm iron hearth brazier provides dramatic warm-vs-cold contrast in alcoves."
+    }
+    rule "frz_torch" {
+      kind LightFixture
+      target Pillar
+      profile "torch_sconce"
+      material_role MetalAccent
+      secondary_role Detail
+      relief_depth 10
+      width 12
+      height 24
+      spacing 192
+      min_span 64
+      max_span 0
+      min_height 76
+      density_weight 0.95
+      dial Detail
+      dial_sensitivity 0.85
+      soft false
+      emits_light true
+      light_color 0.76 1.08 1.32
+      light_intensity 1.35
+      light_radius 300
+      reason "Frost-blue lantern sconces guide corridors through glacial haze."
+    }
+    rule "frz_rune" {
+      kind LightFixture
+      target WallBay
+      profile "glow_rune"
+      material_role Detail
+      secondary_role MetalAccent
+      relief_depth 5
+      width 26
+      height 26
+      spacing 256
+      min_span 96
+      max_span 0
+      min_height 88
+      density_weight 0.85
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light true
+      light_color 0.52 1.08 1.36
+      light_intensity 1.1
+      light_radius 240
+      reason "Glowing cyan frost rune etched into granite bays lights cold halls."
+    }
+    rule "frz_banner" {
+      kind Prop
+      target WallBay
+      profile "wall_banner"
+      material_role Detail
+      secondary_role MetalAccent
+      relief_depth 6
+      width 32
+      height 72
+      spacing 256
+      min_span 128
+      max_span 0
+      min_height 64
+      density_weight 0.75
+      dial Clutter
+      dial_sensitivity 1
+      soft true
+      emits_light false
+      reason "Frost-stiffened winter banner hangs flat along tall stone bays."
+    }
+    rule "frz_lichen" {
+      kind FoliageCluster
+      target FloorMargin
+      profile "moss_clump"
+      material_role Detail
+      secondary_role Floor
+      relief_depth 10
+      width 24
+      height 10
+      spacing 224
+      min_span 64
+      max_span 0
+      min_height 0
+      density_weight 0.55
+      dial Greenery
+      dial_sensitivity 1.4
+      soft true
+      emits_light false
+      reason "Hardy tundra lichen appears along floor seams during thaws."
+    }
+  }
+}

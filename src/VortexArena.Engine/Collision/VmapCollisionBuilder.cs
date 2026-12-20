@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Numerics;
 using VortexArena.Formats.Vmap;
 
@@ -33,10 +34,18 @@ public static class VmapCollisionBuilder
     /// Brush entities that lack a <c>model</c> key are assigned the next free <c>"*N"</c> name, and the key is
     /// written back onto the entity so the server's <c>setmodel</c> resolves it.
     /// </summary>
-    public static BspCollisionBuilder.Result Build(VmapDocument doc)
+    public static BspCollisionBuilder.Result Build(VmapDocument doc) => Build(doc, droppedSubmodels: null);
+
+    /// <summary>
+    /// Build the static world plus submodels, skipping any brushes or brush entities belonging to
+    /// <paramref name="droppedSubmodels"/> (the gametype-conditional <c>"*N"</c> set from
+    /// <see cref="MapEntityFilter.DroppedSubmodels(VmapDocument, MapEntityFilter.GametypeContext)"/>).
+    /// </summary>
+    public static BspCollisionBuilder.Result Build(VmapDocument doc, IReadOnlySet<int>? droppedSubmodels)
     {
         ArgumentNullException.ThrowIfNull(doc);
 
+        bool hasDropped = droppedSubmodels is { Count: > 0 };
         var world = new CollisionWorld();
         var submodels = new List<BspCollisionBuilder.Submodel>();
 
@@ -57,6 +66,8 @@ public static class VmapCollisionBuilder
         {
             if (claimedBrushes.Contains(brush.Id))
                 continue;
+            if (hasDropped && brush.SubmodelIndex != 0 && droppedSubmodels!.Contains(brush.SubmodelIndex))
+                continue;
             if (TryBuildBrush(brush, out Brush? built))
                 world.AddBrush(built!);
         }
@@ -69,6 +80,20 @@ public static class VmapCollisionBuilder
         }
 
         world.BuildGrid();
+
+        if (doc.Blocks.TotalBlockCount > 0)
+        {
+            float chunkWorldSize = VmapBlockLayer.ChunkSize * (float)doc.Blocks.BlockSize;
+            var sortedChunks = new List<ChunkCoord>(doc.Blocks.Chunks.Keys);
+            sortedChunks.Sort();
+            for (int i = 0; i < sortedChunks.Count; i++)
+            {
+                ChunkCoord coord = sortedChunks[i];
+                List<Brush> chunkBrushes = VmapBlockCollision.BuildChunkBrushes(doc.Blocks, coord);
+                if (chunkBrushes.Count > 0)
+                    world.SetChunkBrushes(coord.Cx, coord.Cy, coord.Cz, chunkWorldSize, chunkBrushes.ToArray());
+            }
+        }
 
         // Names already spoken for by imported entities. Minting positionally is not enough on a document a
         // mapper has edited: dissolve an entity that held "*2" and assign a new one, and the counter hands the
@@ -85,6 +110,15 @@ public static class VmapCollisionBuilder
             if (!e.IsBrushEntity)
                 continue;
 
+            if (hasDropped
+                && e.Fields.TryGetValue("model", out string? modelVal)
+                && modelVal.Length > 1 && modelVal[0] == '*'
+                && int.TryParse(modelVal.AsSpan(1), NumberStyles.Integer, CultureInfo.InvariantCulture, out int smIdx)
+                && droppedSubmodels!.Contains(smIdx))
+            {
+                continue;
+            }
+
             var brushes = new List<Brush>(e.BrushIds.Count);
             Vector3 mins = new(float.MaxValue), maxs = new(float.MinValue);
             bool any = false;
@@ -92,7 +126,11 @@ public static class VmapCollisionBuilder
             foreach (int id in e.BrushIds)
             {
                 VmapBrush? vb = doc.FindBrush(id);
-                if (vb is null || !TryBuildBrush(vb, out Brush? built))
+                if (vb is null)
+                    continue;
+                if (hasDropped && vb.SubmodelIndex != 0 && droppedSubmodels!.Contains(vb.SubmodelIndex))
+                    continue;
+                if (!TryBuildBrush(vb, out Brush? built))
                     continue;
                 brushes.Add(built!);
                 mins = Vector3.Min(mins, built!.Mins);

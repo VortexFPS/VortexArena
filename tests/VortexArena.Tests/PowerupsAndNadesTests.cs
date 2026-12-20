@@ -23,6 +23,18 @@ namespace VortexArena.Tests;
 [Collection("GlobalState")]
 public class PowerupsAndNadesTests
 {
+    [Fact]
+    public void BuffPowerupsUseShippedRelicAndMatchingSigns()
+    {
+        foreach (var (item, skin) in new (Pickup, int)[] { (new SpeedItem(), 9), (new InvisibilityItem(), 12) })
+        {
+            Assert.Equal("models/relics/relic.md3", StartItem.ResolveModelPath(item));
+            var entity = new Entity();
+            item.ItemInit(entity);
+            Assert.Equal(skin, entity.Skin);
+        }
+    }
+
     /// <summary>
     /// A test facade that reuses the real <see cref="EngineServices"/> (entity table / trace / cvar store /
     /// sound) but swaps in a settable <see cref="MutableClock"/> — the engine's GameClock has an internal
@@ -60,6 +72,8 @@ public class PowerupsAndNadesTests
     {
         var facade = new TestFacade();
         Api.Services = facade;
+        // This fixture has no round-based match. A prior GameWorld may have armed its round gate.
+        RoundHandler.RoundNotStartedProvider = null;
         GameRegistries.Reset();          // drop any mutator hooks from a prior test
         StatusEffectsCatalog.RegisterAll();
         NadeRegistry.RegisterAll();

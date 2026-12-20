@@ -283,6 +283,7 @@ public sealed class Player : Entity
     /// </summary>
     public float DeathTime;
     internal bool CorpseHullPending;
+    public float CorpseFadeStart;
 
     // ===== chat state (server/chat.qc Say + server/command/cmd.qc ignore-list CRUD — T46) =====
     // The flat per-client chat fields QC keeps on the clientstate (CS(this)): the three per-say-type flood

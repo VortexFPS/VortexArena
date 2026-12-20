@@ -215,16 +215,27 @@ public readonly record struct BspModel(Vector3 Mins, Vector3 Maxs, int FirstFace
 /// <summary>
 /// Lump 3 entry: a BSP tree node (<c>dnode_t</c>). <see cref="Child0"/>/<see cref="Child1"/> are the front/back
 /// children: a value ≥0 is a node index, a value &lt;0 is the leaf index <c>(-child-1)</c>. <see cref="PlaneIndex"/>
-/// selects the splitting plane in <see cref="BspData.Planes"/> (front = positive side). (The node bbox is skipped.)
+/// selects the splitting plane in <see cref="BspData.Planes"/> (front = positive side). <see cref="Mins"/>/
+/// <see cref="Maxs"/> carry the node's Quake-space integer AABB for hierarchical frustum culling.
 /// </summary>
-public readonly record struct BspNode(int PlaneIndex, int Child0, int Child1);
+public readonly record struct BspNode(int PlaneIndex, int Child0, int Child1)
+{
+    public Vector3 Mins { get; init; }
+    public Vector3 Maxs { get; init; }
+    public bool HasBounds { get; init; }
+}
 
 /// <summary>
 /// Lump 4 entry: a BSP leaf (<c>dleaf_t</c>). <see cref="Cluster"/> is the visibility cluster (−1 = no cluster /
 /// solid leaf, treated as conservatively visible). The leaf-face/leaf-brush ranges index the leaf-face and
-/// leaf-brush lumps (kept for later mesh/brush queries; not needed by PVS itself). The bbox is skipped.
+/// leaf-brush lumps. <see cref="Mins"/>/<see cref="Maxs"/> carry the leaf's Quake-space integer AABB.
 /// </summary>
-public readonly record struct BspLeaf(int Cluster, int Area, int FirstLeafFace, int LeafFaceCount, int FirstLeafBrush, int LeafBrushCount);
+public readonly record struct BspLeaf(int Cluster, int Area, int FirstLeafFace, int LeafFaceCount, int FirstLeafBrush, int LeafBrushCount)
+{
+    public Vector3 Mins { get; init; }
+    public Vector3 Maxs { get; init; }
+    public bool HasBounds { get; init; }
+}
 
 /// <summary>
 /// Lump 16: the potentially-visible-set bit matrix. <see cref="ClusterCount"/> rows, each

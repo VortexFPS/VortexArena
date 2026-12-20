@@ -26,10 +26,20 @@ public static class InstalledMaps
     /// cannot be loaded by its bare name, and Xonotic rejects it ("Invalid character in map name"). The
     /// <c>b_*.bsp</c> brush/prefab boxes the map compiler emits are not playable levels either.
     /// </summary>
-    public static string? BspName(string vpath)
+    public static string? BspName(string vpath) => MapNameWithExtension(vpath, ".bsp");
+
+    /// <summary>
+    /// The map name a <c>.vmap</c> virtual path directly under <c>maps/</c> names, or null when it is not a
+    /// loadable map (nested paths and <c>b_*</c> prefabs are rejected identically to <see cref="BspName"/>).
+    /// </summary>
+    public static string? VmapName(string vpath) => MapNameWithExtension(vpath, ".vmap");
+
+    /// <summary>The map name for either a <c>maps/&lt;name&gt;.bsp</c> or <c>maps/&lt;name&gt;.vmap</c> entry.</summary>
+    public static string? MapName(string vpath) => BspName(vpath) ?? VmapName(vpath);
+
+    private static string? MapNameWithExtension(string vpath, string ext)
     {
         const string prefix = "maps/";
-        const string ext = ".bsp";
         if (string.IsNullOrEmpty(vpath)
             || !vpath.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)
             || !vpath.EndsWith(ext, StringComparison.OrdinalIgnoreCase)
@@ -73,6 +83,8 @@ public static class InstalledMaps
             s = s["maps/".Length..];
         if (s.EndsWith(".bsp", StringComparison.OrdinalIgnoreCase))
             s = s[..^".bsp".Length];
+        else if (s.EndsWith(".vmap", StringComparison.OrdinalIgnoreCase))
+            s = s[..^".vmap".Length];
         return s;
     }
 

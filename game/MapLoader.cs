@@ -3874,6 +3874,7 @@ public static class MapLoader
         env.FogEnabled = true;
         env.FogLightColor = colour;
         env.FogDensity = godotDensity;
+        Client.Particles.ParticleFog.SetMapCurve(env, density, alpha, start, fogrange);
         // Don't fully drown the skybox in fog — DP fogs the sky only partially; keep the horizon readable.
         env.FogSkyAffect = 0.5f;
         GD.Print($"[MapLoader] fog: density {density:0.####} alpha {alpha:0.##} start {start:0} " +

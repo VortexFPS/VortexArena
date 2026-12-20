@@ -657,6 +657,12 @@ public static class ClientSettings
         // player has to see THROUGH to navigate, not an ornament. (r_water itself gates the reflective and
         // refractive water of dp_water shaders: game/client/WaterRenderer.cs.)
         c.Register("r_warpzone", "1");
+        // r_debug_frustum_probe: a diagnostic for Godot's "Condition \"!res\" is true" error from
+        // RenderingLightCuller::prepare_camera, which names no camera. While on, game/client/FrustumProbe.cs
+        // runs the same corner test against every current camera each frame and logs the ones that fail. Not
+        // saved, so it cannot be left on by accident.
+        c.Register("r_debug_frustum_probe", "0", CvarFlags.None,
+            "1 = log every camera whose view frustum Godot's light culler cannot use (the prepare_camera \"!res\" error), with its projection and viewport; 0 = off");
         // vid_restart_resetrenderer: does vid_restart also reset the renderer (reload the map)? DP recreates
         // the GL context on vid_restart, which re-uploads every texture, so gl_picmip and
         // gl_texturecompression really are applied by it there. Default 1 keeps that expectation; 0 leaves

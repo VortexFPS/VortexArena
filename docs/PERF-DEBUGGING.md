@@ -124,6 +124,12 @@ DOTNET_EventPipeConfig='Microsoft-DotNETCore-SampleProfiler:0:5,Microsoft-Window
 
 Open `_scratch/trace.nettrace` in PerfView or `TraceEvent`. Samples inside `Godot.NativeCalls.godot_icall_*` attribute engine call cost directly to their managed caller. Always take frame-time numbers from an unsampled run.
 
+### Light-culler `prepare_camera` errors (`r_debug_frustum_probe`)
+
+`ERROR: Condition "!res" is true. Returning: false` at `RenderingLightCuller::prepare_camera` (rendering_light_culler.cpp:544) means Godot could not compute a corner of some camera's view frustum, because two of its planes are close to parallel. Godot then skips light culling for that render: lights are culled less tightly, but the picture is not wrong. The message does not name the camera.
+
+To find the camera, run with `--cvar r_debug_frustum_probe 1` (or type `r_debug_frustum_probe 1` in the console during a match). `game/client/FrustumProbe.cs` then runs Godot's own corner test (`FrustumCornerCheck`) every frame against each camera that is current in its viewport. For every failing camera it prints a `[frustumprobe]` line with the camera's scene path, projection, near/far, viewport size, origin and planes: the first 10 failures in full, then a count every 300 failures. Setting it back to 0 prints a one-line total. It is inert at the default 0. While on, it shows in the profiler as `frustumprobe`.
+
 ---
 
 ## Rules for Contributors

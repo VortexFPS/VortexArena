@@ -46,6 +46,10 @@ public sealed class ServerBrowserLink : IDisposable
             }
             catch (SocketException) { } // e.g. ICMP port unreachable from a dead server
             catch (ObjectDisposedException) { return; }
+            // Dispose can land between the loop check and Receive's own disposed check. UdpClient.Dispose nulls its
+            // socket, so Receive then throws NullReferenceException, and an exception escaping this background
+            // thread would end the process.
+            catch (Exception) when (_disposed) { return; }
         }
     }
 

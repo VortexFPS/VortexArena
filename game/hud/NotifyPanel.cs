@@ -135,24 +135,47 @@ public partial class NotifyPanel : HudPanel
     public void PushDeath(Notification death, string? attacker, string victim)
         => Push(attacker, victim, death?.Icon ?? "");
 
-    public override bool HasVisibleContent => _entries.Count > 0;
+    public override bool HasVisibleContent
+        => EffectiveConfiguring || _entries.Count > 0 || (Cfg.Bg != "0" && LiveBgAlpha > 0f && ScoreboardFade < 1f);
 
     private float _nrFgA = -1f;
+    private float _nrBgA = -1f;
+    private float _nrSbFade = -1f;
+    private Rect2 _nrSbRect;
     private Vector2 _nrSize;
+    private bool _nrConfiguring;
+    private bool _nrIntermission;
+    private int _nrCount = -1;
 
     public override bool NeedsRedraw()
     {
-        if (_entries.Count == 0) return false;
-        if (LiveFgAlpha != _nrFgA || Size2 != _nrSize)
+        bool configuring = EffectiveConfiguring;
+        bool changed = configuring != _nrConfiguring
+            || _entries.Count != _nrCount
+            || LiveFgAlpha != _nrFgA
+            || LiveBgAlpha != _nrBgA
+            || ScoreboardFade != _nrSbFade
+            || ScoreboardRect != _nrSbRect
+            || Size2 != _nrSize
+            || _intermission != _nrIntermission;
+        if (changed)
         {
+            _nrConfiguring = configuring;
+            _nrCount = _entries.Count;
             _nrFgA = LiveFgAlpha;
+            _nrBgA = LiveBgAlpha;
+            _nrSbFade = ScoreboardFade;
+            _nrSbRect = ScoreboardRect;
             _nrSize = Size2;
+            _nrIntermission = _intermission;
             return true;
         }
-        float hold = LiveHoldTime();
+        if (configuring || _entries.Count == 0)
+            return false;
+        float fadeStart = NotifyPanelLayout.ComputeEffectiveHoldTime(LiveHoldTime(), _intermission, IntermissionElapsed());
         for (int i = 0; i < _entries.Count; i++)
         {
-            if (_now - _entries[i].Time >= hold)
+            if (_now - _entries[i].Time >= fadeStart)
                 return true;
         }
         return false;

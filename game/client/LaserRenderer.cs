@@ -60,7 +60,9 @@ public partial class LaserRenderer : Node3D
     private Texture2D? _beamTex;
     private bool _beamTexTried;
 
-    public override void _Process(double delta)
+    public override void _Process(double delta) => TickFrame(delta);
+
+    public void TickFrame(double delta)
     {
         // No server world (pure --connect client) or no shared line primitive wired yet => stay idle,
         // the same established seam as the other ambient-facade renderers.

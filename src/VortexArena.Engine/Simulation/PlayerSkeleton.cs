@@ -68,6 +68,7 @@ public sealed class PlayerSkeleton
     private int _skel;
     private int _numBones;
     private int[] _boneType = System.Array.Empty<int>();   // per bone (0-based)
+    private int[] _fixBoneChain = System.Array.Empty<int>(); // root->BoneUpperBody 0-based ancestor chain
 
     public PlayerSkeleton(SkeletonManager mgr, ISkeletalModel model, PlayerSkeletonConfig cfg)
     {
@@ -100,6 +101,22 @@ public sealed class PlayerSkeleton
             if (p > 0) t = _boneType[p - 1];
             if (i == _cfg.BoneUpperBody) t = BoneTypeUpper;
             _boneType[i - 1] = t;
+        }
+        if (_cfg.FixBone && _cfg.BoneUpperBody > 0 && _cfg.BoneUpperBody <= _numBones)
+        {
+            var chain = new List<int>(8);
+            int cur = _cfg.BoneUpperBody - 1;
+            while (cur >= 0)
+            {
+                chain.Add(cur);
+                cur = _model.BoneParent(cur);
+            }
+            chain.Reverse();
+            _fixBoneChain = chain.ToArray();
+        }
+        else
+        {
+            _fixBoneChain = System.Array.Empty<int>();
         }
     }
 
@@ -156,12 +173,14 @@ public sealed class PlayerSkeleton
 
     private void BuildSplit(SkeletonAnim lower, SkeletonAnim upper)
     {
-        bool fix = _cfg.FixBone && _cfg.BoneUpperBody > 0;
+        bool fix = _fixBoneChain.Length > 0;
         BoneMatrix orientation = default;
         if (fix)
         {
-            _mgr.Build(_skel, upper, _model, 0f, 1, _numBones);
-            orientation = _mgr.GetBoneAbs(_skel, _cfg.BoneUpperBody);
+            // Only the ancestor chain is needed for the upper clip's split-bone orientation.
+            orientation = _mgr.BlendSingleBone(upper, _model, _fixBoneChain[0]);
+            for (int i = 1; i < _fixBoneChain.Length; i++)
+                orientation = BoneMatrix.Concat(orientation, _mgr.BlendSingleBone(upper, _model, _fixBoneChain[i]));
         }
 
         int bone = 0;
@@ -170,8 +189,7 @@ public sealed class PlayerSkeleton
             int firstBone = bone;
             int type = _boneType[bone];
             for (bone++; bone < _numBones && _boneType[bone] == type; bone++) { }
-            if (!fix || type != BoneTypeUpper) // fix already built the upper bones
-                _mgr.Build(_skel, type == BoneTypeUpper ? upper : lower, _model, 0f, firstBone + 1, bone);
+            _mgr.Build(_skel, type == BoneTypeUpper ? upper : lower, _model, 0f, firstBone + 1, bone);
         }
 
         if (fix)
@@ -184,6 +202,9 @@ public sealed class PlayerSkeleton
 
     /// <summary>The bone's model-space transform after posing (the renderer reads this). 1-based bonenum.</summary>
     public BoneMatrix GetBoneAbs(int bonenum) => _mgr.GetBoneAbs(_skel, bonenum);
+
+    /// <summary>Compute every bone's model-space transform in one O(N) forward pass (6x fewer matrix concats).</summary>
+    public void ComputeAllBoneAbs(System.Span<BoneMatrix> dst) => _mgr.ComputeAllBoneAbs(_skel, dst);
 
     /// <summary>The bone's local (relative-to-parent) transform after posing. 1-based bonenum.</summary>
     public BoneMatrix GetBoneRel(int bonenum) => _mgr.GetBoneRel(_skel, bonenum);

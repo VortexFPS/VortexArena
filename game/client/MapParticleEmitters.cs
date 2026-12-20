@@ -74,7 +74,9 @@ public partial class MapParticleEmitters : Node3D
     private readonly Random _rng = new();
     private float _rescanIn;
 
-    public override void _Process(double delta)
+    public override void _Process(double delta) => TickFrame(delta);
+
+    public void TickFrame(double delta)
     {
         if (Api.Services is null)
             return;

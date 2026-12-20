@@ -158,6 +158,8 @@ internal static class ViewModelRenderFx
                     dup.ResourceName = sm.ResourceName + "/vm-depth";
                     dup.SetShaderParameter(PlayerSkinShader.ViewmodelDepthRangeUniform, ShortDepthRange);
                     dup.SetMeta(DepthMaterialMeta, true);
+                    if (PlayerSkinShader.IsPlayerSkinShader(dup.Shader))
+                        PlayerSkinShader.RegisterDynamicLightSwap(dup);
                     DepthDuplicates[key] = dup;
                 }
                 mi.SetSurfaceOverrideMaterial(surface, dup);
@@ -204,7 +206,7 @@ internal static class ViewModelRenderFx
         if (ConvertedSkin.TryGetValue(key, out ShaderMaterial? cached))
             return cached;
 
-        var mat = new ShaderMaterial { Shader = PlayerSkinShader.Shader, ResourceName = source.ResourceName + "/vm-skin" };
+        var mat = PlayerSkinShader.CreateMaterial(source.ResourceName + "/vm-skin");
         mat.SetShaderParameter(PlayerSkinShader.AlbedoUniform, source.AlbedoTexture);
         mat.SetShaderParameter(PlayerSkinShader.ViewmodelDepthRangeUniform, ShortDepthRange);
         if (source.NormalEnabled && source.NormalTexture is not null)
@@ -236,6 +238,7 @@ internal static class ViewModelRenderFx
         }
 
         mat.SetMeta(DepthMaterialMeta, true);
+        PlayerSkinShader.FinalizeMaterial(mat);
         ConvertedSkin[key] = mat;
         return mat;
     }

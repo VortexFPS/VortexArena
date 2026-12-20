@@ -223,12 +223,10 @@ public partial class LegacyGame : Node
         }
         else
         {
-            // Native menu demos use a fresh mount of the installed content and user packages.
-            // The browser's VFS is only used to read the recording itself.
+            // MountContentRoot mounts <DataDirectory>/maps/*.pk3 (Vortex Arena's bundled map/shared packs)
+            // beneath <DataDirectory> itself; on a stock Xonotic data directory it is identical to MountGameDir.
             _vfs = new VirtualFileSystem();
-            bool mounted = DemoFiles is null
-                ? _vfs.MountGameDir(DataDirectory)
-                : _vfs.MountContentRoot(DataDirectory);
+            bool mounted = _vfs.MountContentRoot(DataDirectory);
             if (DemoFiles is not null)
                 mounted |= _vfs.MountContentRoot(UserPaths.GameDir);
             if (!mounted)
@@ -295,6 +293,8 @@ public partial class LegacyGame : Node
                 return;
             }
             SeedFromPlayer();
+            if (PlayerCvars is { } playerAudio)
+                playerAudio.Changed += OnPlayerAudioVolumeChanged;
             Log($"data {DataDirectory}: {_vfs.MountedPaths.Count} packages mounted, {engineCvars} engine cvars, default.cfg executed ({_interpreter.FilesExecuted} files, {_interpreter.AliasesDefined} aliases)");
         }
         else
@@ -766,6 +766,7 @@ public partial class LegacyGame : Node
     {
         if (!ConsoleState.IsOpen || _server is null || _shutDown || _failed || _session is null) return;
         if (PlayerCvars is not { } player || _cvars is not { } cvars || !cvars.Has(name) || name.StartsWith("legacy_", StringComparison.Ordinal)) return;
+        if (_shared is null && LegacyAudioCvars.IsVolumeSetting(name)) return; // handled by the audio bridge
         string value = player.GetString(name);
         if (value.Length > 512) return;
         foreach (char c in value)
@@ -813,7 +814,7 @@ public partial class LegacyGame : Node
     /// <summary>
     /// What crosses from the player's real configuration into the session, all of it read-only and all of
     /// it here: the name, the shirt and pants colours, the mouse sensitivity and pitch direction, and the
-    /// field of view. (Key binds are consulted live, also read-only: <see cref="KeyBinding"/> and the bind
+    /// field of view and audio volume preferences. (Key binds are consulted live, also read-only: <see cref="KeyBinding"/> and the bind
     /// table's held buttons.) Everything else in the session is Xonotic's default.
     /// </summary>
     private void SeedFromPlayer()
@@ -829,6 +830,15 @@ public partial class LegacyGame : Node
         foreach (string cvar in new[] { "_cl_color", "sensitivity", "m_pitch", "m_yaw", "fov" })
             if (player.Has(cvar) && player.GetString(cvar) is { Length: > 0 } value && float.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out float number) && float.IsFinite(number))
                 session.Set(cvar, value);
+        foreach (string cvar in player.Names)
+            LegacyAudioCvars.Copy(player, session, cvar);
+    }
+
+    private void OnPlayerAudioVolumeChanged(string name)
+    {
+        if (_shutDown || _failed || _shared is not null || PlayerCvars is not { } player || _cvars is not { } session)
+            return;
+        LegacyAudioCvars.Copy(player, session, name);
     }
 
     /// <summary>"host" or "host:port" (the last colon, when a port number follows it).</summary>
@@ -2180,7 +2190,7 @@ public partial class LegacyGame : Node
         string second = string.Create(CultureInfo.InvariantCulture,
             $"t+{now - _inGameAt:0}: signon {session.State.Signon}, entity frames {session.EntityFrames}, csqc frames {session.FramesDrawn} ({session.FramesFaulted} faulted), " +
             $"faults {host?.FaultCount ?? 0}, desyncs {host?.DesyncCount ?? 0}, undecoded {session.MessagesNotDecoded}, " +
-            $"scene entities {presentation.LastSceneEntities} (submodels {presentation.SubmodelSubmissions} total, {presentation.SubmodelsBuilt} built in {presentation.SubmodelBuildSeconds:0.00} s), proxy nodes {presentation.ProxyNodes}, " +
+            $"scene entities {presentation.LastSceneEntities} ({presentation.CulledThisFrame} out of sight; submodels {presentation.SubmodelSubmissions} total, {presentation.SubmodelsBuilt} built in {presentation.SubmodelBuildSeconds:0.00} s), proxy nodes {presentation.ProxyNodes}, " +
             $"2d commands {presentation.LastDrawCommands} (dropped {presentation.DrawCommandsDropped}), sounds started {presentation.SoundsStarted}, " +
             $"effects spawned {presentation.EffectsSpawned} (unknown {presentation.EffectsUnknown}, not drawn {presentation.TempEntitiesNotDrawn + presentation.SpriteEffectsNotDrawn}), " +
             $"dynamic lights {presentation.LastDynamicLights}, extra views skipped {presentation.ExtraViewsSkipped}, polygons {presentation.PolygonsDrawn}, " +
@@ -2252,7 +2262,11 @@ public partial class LegacyGame : Node
         finally
         {
             if (_shared is not null) _shared.Cvars.Changed -= OnSharedCvarChanged;
-            if (PlayerCvars is { } nativeCvars) nativeCvars.Changed -= OnNativeCvarTyped;
+            if (PlayerCvars is { } nativeCvars)
+            {
+                nativeCvars.Changed -= OnNativeCvarTyped;
+                nativeCvars.Changed -= OnPlayerAudioVolumeChanged;
+            }
             if (_server is { } server)
             {
                 // SV_Shutdown: every other client is told, the program's shutdown hook runs, a UDP socket is

@@ -180,7 +180,7 @@ public sealed partial class DpAudio : Node
 
     /// <summary>True while the engine's audio thread calls the mixer itself; false on the queued generator.</summary>
     public bool Direct { get; private set; }
-    private DpMixerStream? _directStream;
+    private DpMixerPlayback? _directPlayback;
     private bool _directConfirmed;
     private long _directStarted, _directCalls, _directLast, _directGapTicks, _directLate25, _directLate50;
     /// <summary>Calls the engine's audio thread has made to the mixer.</summary>
@@ -189,12 +189,13 @@ public sealed partial class DpAudio : Node
     // The stream is the mixer: the audio server calls DpMixerPlayback._mix for each block it mixes.
     private void StartDirect()
     {
-        _directStream = new DpMixerStream { Owner = this };
-        _player = new AudioStreamPlayer { Name = "DpMixer", Bus = "Master", Stream = _directStream, ProcessMode = ProcessModeEnum.Always, VolumeDb = 0 };
+        var stream = new DpMixerStream { Owner = this };
+        _player = new AudioStreamPlayer { Name = "DpMixer", Bus = "Master", Stream = stream, ProcessMode = ProcessModeEnum.Always, VolumeDb = 0 };
         AddChild(_player);
         Direct = true;
         _directStarted = System.Diagnostics.Stopwatch.GetTimestamp();
         _player.Play();
+        _directPlayback = (DpMixerPlayback)_player.GetStreamPlayback();
     }
 
     /// <summary>
@@ -239,14 +240,12 @@ public sealed partial class DpAudio : Node
     // The engine did not call the stream (an engine whose script dispatch does not reach a C# "_mix"): the queue.
     private void FallBackToQueue()
     {
-        Direct = false;
+        StopDirect();
         if (_player is { } old)
         {
-            old.Stop();
             old.QueueFree();
             _player = null;
         }
-        _directStream = null;
         GD.Print("[audio] the engine does not call a C# stream's mixer; using the queued generator (about 32 ms more latency)");
         StartQueue();
     }
@@ -477,23 +476,20 @@ public sealed partial class DpAudio : Node
         SaveCapture();
     }
 
-    // At shutdown the audio thread must be done with the stream before the C# side goes: a "_mix" call that finds
-    // the script gone falls through to the engine's required virtual and logs "AudioStreamPlayback::_mix must be
-    // overridden" (the headless smoke's hard error). Stop the player, then wait until the thread has stopped
-    // calling (it fades a stopped stream out over one more block) - at most a tenth of a second.
     private void StopDirect()
     {
-        if (!Direct || _player is not { } player) return;
-        player.Stop();
-        long deadline = System.Diagnostics.Stopwatch.GetTimestamp() + System.Diagnostics.Stopwatch.Frequency / 10;
-        long calls = DirectCalls;
-        while (System.Diagnostics.Stopwatch.GetTimestamp() < deadline)
+        if (_directPlayback is not { } playback) return;
+        playback.Retire();
+        _player!.Stop();
+        if (DirectCalls != 0)
         {
-            Thread.Sleep(20);
-            long now = DirectCalls;
-            if (now == calls) break;
-            calls = now;
+            // Godot mixes once more after Stop. Keep the managed playback alive until it returns EOF
+            // and fence that mix before dropping the reference. Bound the wait if the device went away.
+            SpinWait.SpinUntil(() => playback.EndOfStream, 500);
+            AudioServer.Lock();
+            AudioServer.Unlock();
         }
+        _directPlayback = null;
         Direct = false;
     }
 

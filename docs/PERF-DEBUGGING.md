@@ -1,202 +1,133 @@
-# Performance debugging playbook
+# Performance Debugging Playbook
 
-How to go from "the game hitched / feels slow" to a named root cause, fast. The built-in FrameProfiler
-already classifies every hitch and records every frame — this doc is the map to that machinery, the
-per-class known-causes table, and the capture→report→diff workflow. Net/movement problems have their own
-tracer: see **NET-DEBUGGING.md** (`net_input_trace`) and **TROUBLESHOOTING.md**.
+How to diagnose frame hitches, FPS drops, and motion smoothness regressions in Vortex Arena using the built-in `FrameProfiler`, capture scripts, and A/B benchmark tools.
+
+For movement or networking symptoms, see **[NET-DEBUGGING.md](NET-DEBUGGING.md)** and **[TROUBLESHOOTING.md](TROUBLESHOOTING.md)**.
 
 ---
 
-## Quickstart: "it hitched, what was it?"
+## Quickstart
 
-1. **Capture on the release export** (debug builds hitch differently and are watermarked as such):
-   ```powershell
-   tools\perf-run.ps1 -Label repro            # 35s catharsis + 6 bots, profiler forced on, auto-report
-   tools\perf-run.ps1 -Label repro -Map stormkeep -Secs 90
-   tools\perf-run.ps1 -Label floor -Scenario idle   # the old stand-at-spawn camera (floor readings)
-   ```
-   The default **demo scenario** spectates a living bot first-person (`cl_bench_spectate`), gives every
-   bot the 8 core weapons (`g_weaponarena`) rotating one-by-one (`bot_ai_weapon_rotate 8`), and forces
-   respawns — the capture camera traverses the map and sees real gunplay, so first-use shader compiles,
-   streaming, and combat effects actually show up in the census (an idle spawn camera exercises almost
-   none of that; the 2026-07-06 idle runs read 2 PIPELINE-COMPILE primaries where the demo run read 6,
-   worst 114 ms).
-   Or in any running game: console → `set cl_frameprofiler 1` (2 = also echo the 5 s snapshots), play,
-   quit. Session files land in `<userdir>/logs/session-<stamp>.{log,csv}` (newest ~50 pairs are kept) —
-   `~/XonData` for real play; perf-run captures use an **isolated scratch profile**
-   (`_scratch/perf-userdir`, via `VORTEX_USERDIR`) with a pinned cvar set (`cl_autopause 0`,
-   `cl_portal_render 0`, `vid_vsync 2`, `cl_maxfps 0` — your `-Cvar` flags override the pins), so runs
-   never mutate the daily config and are config-identical by construction (`-UserDir real` opts out).
-2. **Read the report**:
-   ```powershell
-   python tools\perf-report.py                # newest session: percentiles, census, clusters, offenders
-   ```
-3. **Look at the hitch class** (below) — the census + the worst-5 list name the class and the dominant
-   scope. The `.log` file additionally holds a full per-hitch scope tree (ms · %fr · ×n · max · alloc).
-4. **A/B a suspicion**:
-   ```powershell
-   tools\perf-run.ps1 -Label baseline
-   tools\perf-run.ps1 -Label nopvs -Cvar "r_pvs_cull 0" -Baseline _scratch\perf_baseline.json
-   ```
-   The diff marks the VSYNC/PRESENT class as machine-load noisy — trust the other rows first.
+Always capture performance measurements on a **release export** (`./vx export` + `tools/perf-run.*`), never on a Debug editor run—debug builds have different JIT/assertion overhead and are watermarked `DEBUG-BUILD`.
 
-## macOS / Linux: the same thing with `tools/perf-run.sh`
+### Windows (`tools/perf-run.ps1`)
 
-`perf-run.ps1` is Windows-only. `tools/perf-run.sh` is the twin and, since 2026-08-01, picks the export for
-the platform it is running on rather than assuming `dist/windows-client/`.
+```powershell
+tools\perf-run.ps1 -Label repro                            # 35s catharsis + 6 bots, auto-report
+tools\perf-run.ps1 -Label repro -Map stormkeep -Secs 90
+tools\perf-run.ps1 -Label floor -Scenario idle             # stationary spawn camera (floor readings)
+python tools\perf-report.py                                # re-print summary for the latest session
+```
+
+### Linux & macOS (`tools/perf-run.sh`)
 
 ```bash
-./vx setup --profile dev              # engine, maps, pinned export templates
-./vx engine --editor                  # Godot's own templates (~1.1 GB) — macos-client needs them
-./vx export --preset macos-client     # or linux-client
+./vx setup --profile dev
+./vx engine --editor                 # needed for macos-client stock templates only
+./vx export --preset linux-client    # or macos-client
 PERF_MAP=stormkeep PERF_BOTS=2 tools/perf-run.sh baseline 35
 ```
 
-Env vars replace the PowerShell flags: `PERF_MAP`, `PERF_BOTS`, `PERF_SCENARIO=idle`, `PERF_USERDIR`,
-`PERF_DEBUG=1` (project via the editor binary instead of an export — not release-representative).
+Environment variables (`PERF_MAP`, `PERF_BOTS`, `PERF_SCENARIO=idle`, `PERF_USERDIR`, `PERF_DEBUG=1`) mirror the PowerShell flags.
 
-**`macos-client` needs `./vx engine --editor`.** It is the one preset with no `custom_template/release`
-(a declared exception in `engine.lock.json`), so it falls back to the editor's stock template set. Without
-it the export fails with `No export template found`; `./vx doctor` reports whether they are installed.
+### A/B comparisons
 
-**Content lives inside the bundle on macOS** — `VortexArena.app/Contents/Resources/data`. `perf-run.sh`
-places it. This is the same trap as the Windows `data/`-beside-the-binary one: an export that resolves no
-content still boots, self-quits, and writes a session log full of flattering numbers. Sanity-check any
-capture by confirming it did real work — a plausible `draws p50`, pipeline compiles, `iqm.mesh` among the top
-scopes.
+Use `tools/ab-run.ps1` (Windows) to interleave baseline and candidate runs so thermal or background noise hits both arms equally:
 
-### Three things that will mislead you
-
-**Warm the shader cache.** The first capture after an export pays sync pipeline compiles that shift the whole
-session; a 25 s request came back as a 58 s session against a 29 s one, and the comparison was worthless. Run
-each arm twice, use the second. Both arms share `_scratch/perf-userdir`, so whichever goes first pays.
-
-**The tail needs more samples than the mean.** At stormkeep/25 s, `p99` and `1%low` swing **±44%** run to run.
-A real A/B here showed p99 +39% and 1%-low −28% on the first pair — a convincing regression — and the second
-pair reversed both, while `alloc_total_mb` reproduced to under 0.3%. Two pairs minimum before reporting a
-tail number, or report only the mean.
-
-**`wobble-capture` is genuinely asymmetric, and that is not a gap to close.** The `.ps1` captures the present
-queue with PresentMon, an ETW consumer; ETW is a Windows kernel facility with no macOS or Linux equivalent, so
-there is nothing to port it to. `tools/wobble-capture.sh` therefore records the MOTION half only and reports
-on the trace alone — which is a mode the `.ps1` already has when PresentMon is missing, not a new degradation.
-The motion half catches camera/interp wobble; separating "the frame was late" from "the camera moved wrong"
-stays Windows-only.
-
-**Never diff a non-Windows capture against `tools/perf-baselines/`.** Those are the Windows/RTX 3080 dev box.
-A before/after A/B on one machine is relative and stays valid; a stored-baseline diff across platforms is
-meaningless.
-
-Live, in-game: the profiler overlay (top-left) pins the **last hitch** (class + reason + age) and a
-session hitch counter; **F11** expands the live scope tree; `set cl_frameprofiler_alert 1` flashes
-`HITCH <ms> <class>` on screen the moment one fires.
-
-## Reading a hitch line
-
+```powershell
+tools\ab-run.ps1 -ARoot ..\VortexArena-baseline -Cells 3 -Map catharsis
 ```
-[hitch CPU-LOGIC] 35.3ms (1 dropped @60Hz) (med 6.9, ×5.1) — bot.path 24.1ms (typ 2.2ms, 11× over)
+
+For quick single-cvar A/B checks:
+
+```powershell
+tools\perf-run.ps1 -Label baseline
+tools\perf-run.ps1 -Label nopvs -Cvar "r_pvs_cull 0" -Baseline _scratch\perf_baseline.json
+```
+
+### Live in-game profiling
+
+Run `set cl_frameprofiler 1` in the console (`2` also prints 5-second console snapshots):
+
+- Top-left overlay shows frame breakdown bars, FPS, 1%-low, session hitch count, and last hitch verdict.
+- Press **`F11`** to expand the live per-scope timing tree.
+- Set `cl_frameprofiler_alert 1` to flash `HITCH <ms> <class>` on screen when one triggers.
+- Session logs write asynchronously to `~/XonData/logs/session-<stamp>.{log,csv}` (isolated to `_scratch/perf-userdir` during scripted `perf-run` captures so daily configs stay untouched).
+
+---
+
+## Reading a Hitch Line
+
+```text
+[hitch CPU-LOGIC] 35.3ms (1 dropped @60Hz) (med 6.9, x5.1) — bot.path 24.1ms (typ 2.2ms, 11x over)
   | proc 31.0 rcpu 0.7 gpu 0.7 rest 3.4 late 2.1 | alloc 40KB | ticks 2, remote.ents 21
-  | watchdog: 13/24 samples in 'bot.path' | DEBUG-BUILD
+  | watchdog: 13/24 samples in 'bot.path'
 ```
 
-- **class** — see the table below. `VSYNC/PRESENT·recovery` = the present queue draining a primary
-  hitch's backlog within ~1 s: a tail, not an independent stutter (counted separately in the census).
-- **reason** — the dominant scope + how far above its rolling baseline ("typ") it is.
-- **proc / rcpu / gpu / rest / late** — where the wall time went: `_Process` CPU, render-thread submit,
-  measured GPU, everything else (present/vsync/stalls), and the deferred+present gap specifically.
-- **watchdog** — a ~1 ms sampler of the main thread's innermost scope during the over-budget window;
-  `(unscoped)` = code with no Prof scope (add one!), `(post-process)` = deferred/present phase.
-- **DEBUG-BUILD** — this census is not release-representative. Re-measure with `tools\perf-run.ps1`.
+- **Class:** Dominant bottleneck category (table below). `VSYNC/PRESENT·recovery` marks present-queue backlog frames draining after a primary hitch rather than a separate stutter.
+- **Reason:** Dominant `Prof.Sample` scope and multiplier over its rolling baseline (`typ`).
+- **Split (`proc / rcpu / gpu / rest / late`):** `_Process` CPU time, render-thread submission, GPU time, remaining wall time (present/vsync/stalls), and deferred+present tail.
+- **Watchdog:** Background ~1 ms sampler showing the innermost active scope during an over-budget frame. `(unscoped)` means hot code is missing a `Prof.Sample` scope.
 
-## The hitch classes → known causes
+### Hitch classes and where to look
 
-| Class | Meaning | Known causes / where to look |
+| Class | Meaning | Typical causes / references |
 |---|---|---|
-| `CPU-LOGIC` | `_Process`-phase CPU dominated | The named scope. Bots: `planning/…bot` melt notes + `bot-strategy-perf-melt` memory. Catch-up multipliers after another hitch (`ticks N` marker). Watchdog `late-phase` reasons = deferred-call work. |
-| `GC-PAUSE` | gen-2 / long GC pause (incl. tails re-attributed from the next frame) | The `top alloc <scope>` suffix names the allocator. Model builds, projectile/gib storms. `planning/hitch-resolution-2026-06-14.md` §1. |
-| `PIPELINE-COMPILE` | Vulkan PSO compile stalled the render thread (`SYNC[surface/draw]` = the bad ones) | Un-warmed material/mesh variant. `planning/engine-optimization-2026-06-15.md` + the `godot-pipeline-compile-internals` memory. Under RenderDoc, a capture auto-triggers on sync surface compiles. |
-| `ASSET-BUILD` | `stream.*` / `iqm.*` dominated — model/texture build on the hot path | First-seen player model, missing warm/cache. `bot-join-iqm-modelload-stutter` memory; the anim/parse caches in `AssetLoader`. |
-| `GPU-BOUND` | measured GPU ≥ ~half the frame | Rare here (RTX 3080 idles) — check portal count / resolution scale (`cl_portal_resolution`), MSAA. |
-| `VSYNC/PRESENT` | present/vsync pacing | An engaging `cl_maxfps` cap fixes most (`hitch-resolution-2026-06-14.md` §2 — a cap only helps *below* what the machine can render). `·recovery` tails: fix the primary instead. |
-| `EXTERNAL` | rest-dominated AND game-side quiet AND the watchdog agrees | Genuinely OS/compositor/driver. Since 2026-07-03 the watchdog can veto this verdict — if you still see EXTERNAL with a named watchdog scope, that's a profiler bug, not the OS. |
-| `MIXED` | nothing dominated | Usually a small compound frame; look at the tree in the `.log`. |
-| `MIXED` (`render/present split unmeasured`) | the frame was spent outside `_Process` but `cl_frameprofiler_rendertime` was 0 | Not a verdict — an abstention. GPU-BOUND / VSYNC/PRESENT / EXTERNAL are indistinguishable without `rcpu`; re-run with the cvar at 1 (the perf scripts already do). |
+| `CPU-LOGIC` | Main-thread `_Process` CPU dominated | Inspect the named scope (e.g. bot pathing in `planning/bot-ai-parity-2026-08-03.md`, catch-up multi-tick frames `ticks N`, or deferred-call `late-phase` work). |
+| `GC-PAUSE` | Gen-2 or long managed GC pause | Check `top alloc <scope>`. Usually model builds, projectile/gib storms, or uncached `StringName` allocations (`planning/hitch-resolution-2026-06-14.md`). |
+| `PIPELINE-COMPILE` | Vulkan PSO compilation stalled rendering (`SYNC[surface/draw]`) | Unwarmed shader/material variant (`planning/engine-optimization-2026-06-15.md`). Under RenderDoc, sync surface compiles auto-capture to `<temp>/xonotic_rdoc/`. |
+| `ASSET-BUILD` | `stream.*` / `iqm.*` model or texture construction on the hot path | First-seen player/weapon model missing pre-warm or cache (`AssetLoader` parse/anim caches). |
+| `GPU-BOUND` | Measured GPU >= half the frame | Check portal rendering (`cl_portal_render`, `cl_portal_resolution`), MSAA, or resolution scale. |
+| `VSYNC/PRESENT` | Present/vsync pacing stall | Usually resolved by capping `cl_maxfps` below sustainable FPS or using mailbox vsync (`vid_vsync 2`). |
+| `EXTERNAL` | Quiet game thread + watchdog agrees | OS compositor, driver, or background load (verify no `dotnet build` or heavy task is running). |
+| `MIXED` (`render/present split unmeasured`) | Stall outside `_Process` while `cl_frameprofiler_rendertime 0` | Re-run with `cl_frameprofiler_rendertime 1` (the `perf-run` scripts enable it automatically). |
 
-## The tools
+---
 
-| Tool | What it does |
+## Profiler Cvars & Measurement Caveats
+
+Key cvars: `cl_frameprofiler` (`0`/`1`/`2`; defaults to `1` in Debug builds), `cl_frameprofiler_hitchms` (`12` ms floor, must also exceed 1.8× rolling median), `cl_frameprofiler_watchdog` (`1`), `cl_frameprofiler_alert` (`0`), `cl_frameprofiler_rendertime` (`0`), `cl_frameprofiler_dump` (`1` writes the 240-frame ring buffer to `~/XonData/frameprofile_ring.csv`).
+
+### Watch out for these measurement traps
+
+1. **The profiler adds real frame time:** Even without render-time queries, enabling `cl_frameprofiler` perturbs CPU-bound frame time. Use the profiler to find *where* time goes, and use `--bench-out <file>` with `--cvar cl_frameprofiler 0` (`BenchCounter`, enabled on every `--quit-after-seconds` run) for true before/after frame-time numbers.
+2. **`cl_frameprofiler_rendertime 1` stalls the threaded renderer:** Querying `rcpu`/`gpu` synchronizes the main thread with the render thread twice per frame under `thread_model=2`. Never diff a `rendertime=1` run against a `rendertime=0` run, and note that render-thread wait shows up inside `proc:other` when enabled.
+3. **Warm the shader cache first:** The first run after a fresh export pays synchronous Vulkan pipeline compiles. Run each arm twice and discard the first run.
+4. **Tail percentiles are noisy:** On short captures (~25 s), `p99` and `1% low` swing heavily from run to run. Take at least two interleaved pairs before citing tail regressions, and compare the **post-load (`pl`)** rows (`t >= 20 s`) rather than raw session totals.
+5. **Never compare captures across different machines:** `tools/perf-baselines/` is recorded on the reference Windows RTX 3080 machine. On Linux/macOS, capture both baseline and candidate arms locally instead (`tools/perf-smoke.sh` enforces this).
+6. **Headless Linux `xvfb-run` readback overhead:** On display-less NVIDIA Linux hosts, `xvfb-run` copies every presented frame back to X11 (~6 ms at 1080p vs near-zero at 320×180). Measure CPU work at `--cvar vid_width 320 --cvar vid_height 180` and GPU cost from the `gpu` column at 1080p.
+7. **Smoothness / wobble vs. hitches:** Use `cl_motion_trace 1` + `tools/wobble-detect.py` (or `./vx wobble`) to detect frame-pacing wobble by comparing engine-reported `delta` against independent wall-clock QPC timestamps (Windows also joins PresentMon display timestamps).
+
+---
+
+## Tooling Summary
+
+| Tool | Purpose |
 |---|---|
-| `tools/perf-run.ps1` / `.sh` | One-command capture: launches the **release export** (`-DebugBuild` for the project) on a map + bots with the profiler forced, self-quits, runs the report, writes `_scratch/perf_<label>.json`. Guards its own validity (2026-08-03): it **throws before launching** when the map isn't in this checkout's content (`data/maps` is gitignored — a fresh clone/worktree has none), and **exits 1 with no json** when the run degraded to the engine's flat-floor fallback (scanned from the stdout capture). A benchmark of the wrong scene can no longer look like a pass. |
-| `tools/ab-run.ps1` | **Interleaved A/B driver** — alternates capture cells between this checkout (B, candidate) and a second checkout (`-ARoot`, baseline, typically a worktree pinned to an older commit), so thermal/background drift lands on both arms: `tools\ab-run.ps1 -ARoot ..\VortexArena-abtest -Cells 3 -Map catharsis`. Sequential and foreground by design — **no background tasks, no completion markers, no watcher loops** (the hand-driven 2026-08-02 A/B orphaned an 11-hour marker-poll when its batch died mid-flight). Preflights both arms (export present, maps synced A←B via additive robocopy), aborts loudly on any failed cell, prints per-cell rows + per-arm medians + the B−A delta with both HEADs. `-WarmupCell` runs one throwaway A-cell first; `-Cvar "name value"` applies to both arms. |
-| `tools/perf-report.py` | Turns a session pair into percentiles/1%-lows, a primaries-vs-recovery census, hitch **clusters**, top offending scopes, alloc storms, GC/pipeline totals — plus a **post-load block** (`t ≥ 20 s`, `--postload SECS`) so steady-state smoothness is readable without load/join noise (trust the `pl` rows for smoothness A/Bs; the full-session 0.1%-low is pinned by load frames). `--diff <session|json>` compares runs; `--json` writes a baseline. Old (pre-2026-07-03) CSVs had a one-frame ms↔scopes skew — the tool detects and corrects it. |
-| `tools/perf-run.sh` | The cross-platform twin of `perf-run.ps1` (see "macOS / Linux" above). Selects the export for the running platform and reproduces the packaged content layout, including macOS's in-bundle `Contents/Resources/data`. Flags are env vars: `PERF_MAP`, `PERF_BOTS`, `PERF_SCENARIO`, `PERF_USERDIR`, `PERF_DEBUG`. |
-| `tools/perf-smoke.ps1` / `.sh` | Pre-merge gate (`./vx perf-smoke` picks the right one): budget-asserting headless benches (`ServerTickPerfBench` fails on a >4-5× tick regression; opt out with `VA_PERF_ASSERT=0`), `-Live`/`--live` adds a 30 s capture diffed vs `tools/perf-baselines/`. The `.sh` REFUSES that diff off Windows (the baselines are the RTX 3080 box; override with `PERF_ALLOW_CROSS_PLATFORM_BASELINE=1`). |
-| `cl_frameprofiler_dump 1` | Console: dumps the last ~240 frames (forensic ring) to `frameprofile_ring.csv`. |
-| RenderDoc auto-capture | Run under RenderDoc → sync SURFACE compiles self-capture (≤6/session, after t=28 s) to `<temp>/xonotic_rdoc/`. |
-| `net_input_trace 1` | The input→server→reconcile pipeline tracer — see NET-DEBUGGING.md. |
-| `cl_motion_trace 1` + `tools/wobble-detect.py` | **Smoothness/wobble, not hitches.** Per-frame CSV to `~/XonData/motion_trace_<stamp>.csv`; the detector compares the delta the engine *reported* against QPC wall time over the same frames — any divergence is a displayed-speed error (motion integrates the reported delta; the display runs on wall time). Reports felt-band (0.3–5 Hz) speed-error RMS + episode durations, `physics_step/N` engine-clamp forensics, and per-clock attribution (engine vs `cl_smoothdt`). Exit 1 on WOBBLE. Calibrate the zero with a `vid_vsync 1` leg. `tools/wobble-report.py` is the companion for the display-side (PresentMon join). |
+| `tools/perf-run.ps1` / `.sh` | One-command release capture + report (`_scratch/perf_<label>.json`); fails loudly if map is missing or degraded |
+| `tools/ab-run.ps1` | Interleaved multi-cell A/B capture driver across two checkouts |
+| `tools/perf-report.py` | Computes percentiles, 1%/0.1% lows, post-load (`pl`) summary, hitch census, and `--diff` |
+| `./vx perf-smoke` (`tools/perf-smoke.*`) | Pre-merge perf gate: headless `ServerTickPerfBench` budgets + optional `--live` capture |
+| `dotnet test --filter PerfBench` | Headless micro-benchmarks (`NetSnapshotPerfBench`, `TracePerfBench`, `ServerTickPerfBench`, `BotPerfBench`) |
+| `dotnet-counters` | Live managed allocation rate & GC monitoring on a running Godot PID |
 
-Cvars: `cl_frameprofiler` (0/1/2; debug builds default 1), `cl_frameprofiler_hitchms` (floor, default 12;
-a hitch must also exceed 1.8× the rolling median), `cl_frameprofiler_watchdog` (default 1),
-`cl_frameprofiler_alert` (default 0), `cl_frameprofiler_rendertime` (default **0** — read on).
+### Sampling managed stacks on release exports (.NET EventPipe)
 
-### `cl_frameprofiler_rendertime`: the `rcpu`/`gpu` columns are opt-in (2026-08-03)
+Capture CPU wall-time stacks on a release export without installing external tools:
 
-Measuring them is `viewport_get_measured_render_time_cpu/gpu`, and under the threaded renderer this project
-runs (`rendering/driver/threads/thread_model=2`) each call **blocks the main thread until the render thread
-drains** — twice a frame, every frame the profiler was on. A debug build says so out loud (6,210
-`causing RenderingServer synchronizations on every frame` warnings in one 45 s run); a release build compiles
-the *warning* out and keeps the *stall*, and captures run on the release export — so the profiler was
-perturbing the frames it existed to measure. It now defaults **off**.
+```bash
+DOTNET_EnableEventPipe=1 DOTNET_EventPipeOutputStreaming=1 DOTNET_EventPipeCircularMB=2048 \
+DOTNET_EventPipeOutputPath=_scratch/trace.nettrace \
+DOTNET_EventPipeConfig='Microsoft-DotNETCore-SampleProfiler:0:5,Microsoft-Windows-DotNETRuntime:4c14fccbd:5' \
+  dist/linux-client/VortexArena.x86_64 --data "$PWD/data" --host catharsis --bots 6 --quit-after-seconds 45
+```
 
-- **`tools/perf-run.ps1` / `.sh` pin it to 1**, so every real capture keeps the split. Nothing to remember.
-- **Reading a log**: the env banner ends in `rendertime=0` or `rendertime=1`. Never diff a `1` capture
-  against a `0` one — the sync is real cost and only one arm paid it.
-- **With it off**, `rcpu`/`gpu` read 0 and `rest` widens to "everything outside `_Process`". `GPU-BOUND`,
-  `VSYNC/PRESENT` and `EXTERNAL` all lose the evidence that separates them, so those frames classify as
-  `MIXED` with the reason `render/present split unmeasured` instead of guessing. Seeing that in a hitch log
-  means *turn the cvar on and re-run*, not "the profiler broke".
+Open `_scratch/trace.nettrace` in PerfView or `TraceEvent`. Samples inside `Godot.NativeCalls.godot_icall_*` attribute engine call cost directly to their managed caller. Always take frame-time numbers from an unsampled run.
 
-## Discipline (what past hunts taught — the postmortems)
+---
 
-- **Measure before theorizing.** The ENet-throttle spawn-stutter burned days of wrong guesses until live
-  instrumentation named it (NET-DEBUGGING.md). The profiler now auto-names most things — read it first.
-- **Release build, same map + bot count + same `cl_maxfps`**, compare the post-load `pl` rows, not raw
-  totals. Since 2026-07-06 captures run UNCAPPED (`cl_maxfps 0` = truly unlimited — peak frame time and
-  its dips are the campaign target); hitch/primaries COUNTS are only comparable between runs at the same
-  cap (the hitch threshold rides the median) — across cap modes diff milliseconds and lows instead.
-  VSYNC counts are machine-load sensitive (interleave A/B runs when they matter).
-- **Two A/B confounds found the hard way (2026-07-03):** (a) a parallel `dotnet build`/agent session
-  contaminates a capture — check `Get-Process dotnet` is idle first; (b) the idle capture camera sits at a
-  RANDOM spawn, and a warpzone-portal-facing spawn re-renders the scene into the portal viewport (~2× draws,
-  +1ms+ p50 on debug) — the report's `draws p50` line + the diff's render-load gate flag it. Since 2026-07-06
-  perf-run **pins `cl_portal_render 0` by default**; portal-cost cells opt back in with
-  `-Cvar "cl_portal_render 1"` + `-Cvar "wz_portal_lookat 1"` (always face one → deterministic load).
-- **Captures from before 2026-10-31 drew less of big maps.** Until then the native camera ran at Godot's
-  default `Far` of 4000 qu, so on open maps (space-elevator, geoplanetary — world diagonals up to ~15500 qu)
-  everything past 4000 qu was clipped and not drawn. The far plane is now DP's `r_farclip_base` (65536) +
-  world radius × `r_farclip_world` (2) × 2 (playtest-bugs #79), so a draws/GPU delta on an open-map spawn
-  across that date is the extra distance being rendered, not a regression. `r_farclip_base 4000; r_farclip_world 0`
-  (applied at the next map load) reproduces the old view for an A/B.
-- **New per-frame system ⇒ ships with a `Prof.Sample` scope** (and its name added to
-  `FrameProfiler.TopLevelNodeScopes`), or it will surface as `(unscoped)`/`proc:other` in the next hunt.
-  The session summary prints a "scope coverage debt" line when that happens.
-- Frame-pairing note for tool maintainers: Godot's `delta` measures the *previous* main-loop iteration.
-  The profiler finalizes each record one collector pass later so ms/scopes/watchdog agree
-  (`FrameProfiler._pending`); don't "simplify" that away.
-- **A single-clock instrument cannot detect a clock bug.** The wobble hunt spent months on metrics
-  derived from `delta` alone — including one (`cam_speed`) that was flat by construction — while the
-  engine was rewriting `delta` itself (`MainTimerSync::advance_checked`; see §3f of
-  `planning/wobble-independent-audit-2026-07-26.md`). Any smoothness claim needs a second, independent
-  clock: `qpc_top_s` in the motion trace, or a display-side capture. Corollary: `physics/common/*` are
-  **frame-timing** settings here, not physics settings — Godot's physics has no consumers in this
-  project, but `physics_step` sets the clamp grid the reported delta is snapped onto.
+## Rules for Contributors
 
-## Deep dives (the postmortems)
-
-- `planning/hitch-resolution-2026-06-14.md` — the hitch-class census method + the cascade model (985→52).
-- `planning/catharsis-perf-investigation-2026-06-14.md` — sustained-FPS root-causing (68→228 fps).
-- `planning/cpu-fps-optimization-2026-06-16.md` — the ranked steady-state plan vs DarkPlaces (228→300).
-- `planning/engine-optimization-2026-06-15.md` — pipeline warm-pass internals.
-- `planning/perf-diagnosis-improvements-2026-07-02.md` — the audit that produced this playbook + tools.
-- `../planning/PERFORMANCE_REPORT.md` — the original (2026-06-10) mega-audit; mechanisms still valid, statuses stale.
+- Any new per-frame system **must** ship with a `Prof.Sample` scope registered in `FrameProfiler.TopLevelNodeScopes` (otherwise it appears as `(unscoped)` / `proc:other` debt).
+- Prefer `vid_fullscreen 2` (exclusive), `vid_vsync 2` (mailbox), and `sys_priority_boost 1` for smoothest play.
+- Historical deep dives and postmortems live in `planning/` (e.g. `hitch-resolution-2026-06-14.md`, `catharsis-perf-investigation-2026-06-14.md`, `cpu-fps-optimization-2026-06-16.md`, `wobble-independent-audit-2026-07-26.md`).

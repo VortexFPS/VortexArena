@@ -209,17 +209,45 @@ public static class ModelTint
         };
     }
 
+    private static ICvarService? s_mtCvars;
+    private static int s_mtCvarVer = int.MinValue;
+    private static bool s_cvKeepColors = true;
+    private static float s_cvDeathGlow, s_cvDeathGlowMin = 0.5f, s_cvHdrGlowIntensity;
+
+    private static void RefreshAppearanceCvars()
+    {
+        ICvarService? cv = Api.Services?.Cvars;
+        if (cv is null)
+        {
+            s_mtCvars = null;
+            s_cvKeepColors = true;
+            s_cvDeathGlow = 0f;
+            s_cvDeathGlowMin = 0.5f;
+            s_cvHdrGlowIntensity = 0f;
+            return;
+        }
+        int ver = cv.ChangeVersion;
+        if (ReferenceEquals(cv, s_mtCvars) && ver != 0 && ver == s_mtCvarVer)
+            return;
+        s_mtCvars = cv;
+        s_mtCvarVer = ver;
+        s_cvKeepColors = Cvar("cl_respawn_ghosts_keepcolors", 1f) != 0f;
+        s_cvDeathGlow = Cvar("cl_deathglow", 0f);
+        s_cvDeathGlowMin = Cvar("cl_deathglow_min", 0.5f);
+        s_cvHdrGlowIntensity = Cvar("r_hdr_glowintensity", 0f);
+    }
+
     /// <summary>The appearance math shared by both overloads (QC CSQCPlayer_ModelAppearance_Apply tail).</summary>
     private static void ComputeAppearance(int colormap, bool isDead, float deathTime, bool isRespawnGhost,
         out Color colormod, out Color glow, out Color shirtOut, out Color pantsOut)
     {
+        RefreshAppearanceCvars();
         colormod = White;
 
         // RESPAWNGHOST early-out (csqcmodel_hooks.qc:331-336): (csqcmodel_effects & CSQCMODEL_EF_RESPAWNGHOST)
         // && !cl_respawn_ghosts_keepcolors → glowmod '0 0 0', no shirt/pants, colormap 0. Decision via the shared
         // CsqcModelAppearance helper so the live render path and the unit-tested math are one source of truth.
-        if (CsqcModelAppearance.RespawnGhostClearsColors(
-                isRespawnGhost, keepColors: Cvar("cl_respawn_ghosts_keepcolors", 1f) != 0f))
+        if (CsqcModelAppearance.RespawnGhostClearsColors(isRespawnGhost, keepColors: s_cvKeepColors))
         {
             glow = Black;            // glowmod '0 0 0', no shirt/pants, colormap 0
             shirtOut = Black;
@@ -240,10 +268,10 @@ public static class ModelTint
         glow = hasColor ? pants : new Color(gr, gg, gb);
 
         // DEATH FADING: scale glowmod by the death-fade factor while dead (cl_deathglow drives the rate).
-        float deathglow = Cvar("cl_deathglow", 0f); // engine cvar default 0; xonotic-client.cfg sets 2 at runtime
+        float deathglow = s_cvDeathGlow;
         if (deathglow > 0f && isDead)
         {
-            float minFactor = Cvar("cl_deathglow_min", 0.5f);
+            float minFactor = s_cvDeathGlowMin;
             float factor = CsqcModelAppearance.DeathGlowFactor(deathglow, minFactor, hasColor: colormap > 0,
                 isDead: true, now: Now(), deathTime: deathTime);
             // QC glowmod-zero guard (csqcmodel_hooks.qc:353-354): a fully-black post-fade glowmod is nudged to
@@ -256,7 +284,7 @@ public static class ModelTint
         // Don't let the engine increase the player's glowmod (HDR, csqcmodel_hooks.qc:359-360): glowmod /=
         // r_hdr_glowintensity when >1. Via the shared ApplyHdrGlowClamp helper.
         (float hr, float hg, float hb) = CsqcModelAppearance.ApplyHdrGlowClamp(
-            (glow.R, glow.G, glow.B), Cvar("r_hdr_glowintensity", 0f));
+            (glow.R, glow.G, glow.B), s_cvHdrGlowIntensity);
         glow = new Color(hr, hg, hb);
 
         // Shirt = high-nibble color, pants = low-nibble color (distinct for a packed/forced colormap; equal for a

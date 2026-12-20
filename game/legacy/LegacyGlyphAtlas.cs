@@ -93,7 +93,7 @@ public sealed class LegacyGlyphAtlas
     {
         if (left < ' ' || right < ' ') return 0;
         size = Math.Clamp(size, 1, LegacyTextLayout.MaxPixelSize);
-        (ulong, int, int, int) key = (main.GetInstanceId(), size, left, right);
+        (ulong, int, int, int) key = (IdOf(main), size, left, right);
         if (_kerning.TryGetValue(key, out float known)) return known;
         float kerning = 0;
         Godot.Collections.Array<Rid> rids = main.GetRids();
@@ -114,15 +114,54 @@ public sealed class LegacyGlyphAtlas
         return kerning;
     }
 
+    // (perf 2026-11-19) What the engine was being asked per character, remembered instead. Every glyph and
+    // every kerning pair is keyed on its font file's instance id, and the id was fetched with a call into the
+    // engine for each lookup; "which file has this character" was another call per character per file. A HUD
+    // redraw measures and draws a few hundred characters, so this was 6% of the main thread's managed time in
+    // a sampled native capture and more in legacy mode, whose whole 2D layer goes through here. A font file's
+    // id and its character set do not change while it is loaded, and there are a handful of files.
+    // Per thread, so no caller needs a lock; in practice everything here runs on the main thread.
+    [ThreadStatic] private static FontFile? t_idFace;
+    [ThreadStatic] private static ulong t_idValue;
+    [ThreadStatic] private static Dictionary<FontFile, ulong>? t_ids;
+    [ThreadStatic] private static Dictionary<(ulong Face, int Rune), bool>? t_hasChar;
+
+    private static ulong IdOf(FontFile face)
+    {
+        if (ReferenceEquals(face, t_idFace)) return t_idValue;
+        Dictionary<FontFile, ulong> ids = t_ids ??= new(ReferenceEqualityComparer.Instance);
+        if (!ids.TryGetValue(face, out ulong id))
+        {
+            if (ids.Count >= 256) ids.Clear();   // fonts reloaded many times over: start again rather than grow
+            ids[face] = id = face.GetInstanceId();
+        }
+        t_idFace = face;
+        t_idValue = id;
+        return id;
+    }
+
+    private static bool HasChar(FontFile face, int rune)
+    {
+        Dictionary<(ulong, int), bool> known = t_hasChar ??= new();
+        (ulong, int) key = (IdOf(face), rune);
+        if (known.TryGetValue(key, out bool has)) return has;
+        if (known.Count >= 65536) known.Clear();
+        return known[key] = face.HasChar(rune);
+    }
+
     /// <summary>
     /// The font file of <paramref name="faces"/> that draws a character: the first that has it, the first
     /// of all if none does (loadfont's "face,fallback,..."; DarkPlaces looks through them per glyph).
     /// </summary>
     public static FontFile? FaceFor(IReadOnlyList<FontFile> faces, int rune)
     {
-        if (faces.Count == 0) return null;
-        foreach (FontFile face in faces)
-            if (face.HasChar(rune)) return face;
+        int count = faces.Count;
+        if (count == 0) return null;
+        for (int i = 0; i < count; i++)
+        {
+            FontFile face = faces[i];
+            if (HasChar(face, rune)) return face;
+        }
         return faces[0];
     }
 
@@ -132,7 +171,7 @@ public sealed class LegacyGlyphAtlas
     /// </summary>
     public Glyph Get(FontFile face, int size, int rune)
     {
-        (ulong, int, int) key = (face.GetInstanceId(), size, rune);
+        (ulong, int, int) key = (IdOf(face), size, rune);
         if (_glyphs.TryGetValue(key, out Glyph known)) return known;
         Glyph glyph = Rasterise(face, Math.Clamp(size, 1, LegacyTextLayout.MaxPixelSize), rune);
         if (_glyphs.Count >= MaxGlyphs) Clear();
@@ -151,7 +190,7 @@ public sealed class LegacyGlyphAtlas
     /// </summary>
     public float Advance(FontFile face, int size, int rune)
     {
-        (ulong, int, int) key = (face.GetInstanceId(), size, rune);
+        (ulong, int, int) key = (IdOf(face), size, rune);
         if (_glyphs.TryGetValue(key, out Glyph known)) return known.Advance;
         if (_advances.TryGetValue(key, out float advance)) return advance;
         advance = 0;

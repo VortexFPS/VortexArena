@@ -51,6 +51,33 @@ public sealed class FormatLegacyModels : ILegacyModels
     {
         public required LegacyModel Model;
         public required BoneMatrix[] Relative;
+        public BoneMatrix[]? Absolute;
+        public int[]? AbsoluteValid;
+        public int[]? AbsoluteParents;
+        public int Version = 1;
+
+        public void Invalidate() => Version++;
+
+        public BoneMatrix GetAbsolute(int bone, int[] parents)
+        {
+            if (!ReferenceEquals(AbsoluteParents, parents))
+            {
+                AbsoluteParents = parents;
+                Version++;
+            }
+            int n = Relative.Length;
+            BoneMatrix[] abs = Absolute ??= new BoneMatrix[n];
+            int[] valid = AbsoluteValid ??= new int[n];
+            int ver = Version;
+            if (valid[bone] == ver) return abs[bone];
+            // Right-to-left concatenation matches DarkPlaces' exact parent-walk rounding order.
+            BoneMatrix matrix = Relative[bone];
+            for (int parent = parents[bone]; parent >= 0; parent = parents[parent])
+                matrix = BoneMatrix.Concat(Relative[parent], matrix);
+            abs[bone] = matrix;
+            valid[bone] = ver;
+            return matrix;
+        }
     }
 
     // frameblend_t: a pose and its share.
@@ -243,56 +270,37 @@ public sealed class FormatLegacyModels : ILegacyModels
     public int TagInfo(int edict, int tagIndex, out LegacyTagInfo info)
     {
         Count(nameof(TagInfo));
-        int code = TagMatrix(edict, tagIndex, out BoneMatrix matrix);
         info = default;
+        if (_host is not { } host) return 3;
+        QcVm vm = host.Vm;
+        if (edict == 0) { FillIdentityTagInfo(out info); return 1; }
+        if ((uint)edict >= (uint)vm.NumEdicts || vm.IsFree(edict)) { FillIdentityTagInfo(out info); return 2; }
+        LegacyModel? rootModel = LoadFor(host, edict);
+        if (rootModel is null) { FillIdentityTagInfo(out info); return 3; }
+
+        int code = TagMatrixWithModel(host, edict, tagIndex, rootModel, out BoneMatrix matrix, out BoneMatrix local, out int localParent, out string? localName);
         info.Origin = Q(matrix.Origin);
         info.Forward = Q(matrix.Fwd);
         info.Right = Q(-matrix.Left);
         info.Up = Q(matrix.Up);
-
-        // CL_GetExtendedTagInfo: the tag's parent, name and transform relative to that parent.
-        BoneMatrix local = BoneMatrix.Identity;
-        if (_host is { } host && tagIndex >= 0 && (uint)edict < (uint)host.Vm.NumEdicts && LoadFor(host, edict) is { Scenes: not null } model)
-        {
-            Span<FrameBlend> blend = stackalloc FrameBlend[MaxFrameBlends];
-            FrameBlends(host, edict, model, blend);
-            Skeleton? skeleton = EdictSkeleton(host, edict, model);
-            int tag = tagIndex - 1;
-            if (skeleton is not null)
-            {
-                if ((uint)tag < (uint)skeleton.Model.NumBones)
-                {
-                    info.Parent = skeleton.Model.BoneParents[tag] + 1;
-                    info.Name = skeleton.Model.BoneNames[tag];
-                    local = skeleton.Relative[tag];
-                }
-            }
-            else if (model.NumBones > 0)
-            {
-                if ((uint)tag < (uint)model.NumBones)
-                {
-                    info.Parent = model.BoneParents[tag] + 1;
-                    info.Name = model.BoneNames[tag];
-                    local = BoneMatrix.Zero;
-                    for (int i = 0; i < MaxFrameBlends && blend[i].Lerp > 0; i++)
-                        local = local.Accumulate(model.BonePose(blend[i].SubFrame, tag), blend[i].Lerp);
-                }
-            }
-            else if (model.NumTags > 0 && (uint)tag < (uint)model.NumTags)
-            {
-                // "*parentindex = -1", then one is added on success.
-                info.Parent = 0;
-                info.Name = model.TagNames[tag];
-                local = BoneMatrix.Zero;
-                for (int i = 0; i < MaxFrameBlends && blend[i].Lerp > 0; i++)
-                    local = local.Accumulate(model.TagPose(blend[i].SubFrame, tag), blend[i].Lerp);
-            }
-        }
+        info.Parent = localParent;
+        info.Name = localName;
         info.LocalOffset = Q(local.Origin);
         info.LocalForward = Q(local.Fwd);
         info.LocalRight = Q(-local.Left);
         info.LocalUp = Q(local.Up);
         return code;
+    }
+
+    private static void FillIdentityTagInfo(out LegacyTagInfo info)
+    {
+        info = default;
+        info.Forward = new QcVector(1, 0, 0);
+        info.Right = new QcVector(0, -1, 0);
+        info.Up = new QcVector(0, 0, 1);
+        info.LocalForward = new QcVector(1, 0, 0);
+        info.LocalRight = new QcVector(0, -1, 0);
+        info.LocalUp = new QcVector(0, 0, 1);
     }
 
     /// <summary>
@@ -306,25 +314,44 @@ public sealed class FormatLegacyModels : ILegacyModels
         matrix = BoneMatrix.Identity;
         if (_host is not { } host) return 3;
         QcVm vm = host.Vm;
-        CsqcFieldOffsets f = host.Fields;
         if (edict == 0) return 1;
         if ((uint)edict >= (uint)vm.NumEdicts || vm.IsFree(edict)) return 2;
-        if (LoadFor(host, edict) is null) return 3;
+        LegacyModel? rootModel = LoadFor(host, edict);
+        if (rootModel is null) return 3;
+        return TagMatrixWithModel(host, edict, tagIndex, rootModel, out matrix, out _, out _, out _);
+    }
+
+    private int TagMatrixWithModel(CsqcHost host, int edict, int tagIndex, LegacyModel? firstModel,
+        out BoneMatrix matrix, out BoneMatrix firstLocal, out int firstParent, out string? firstName)
+    {
+        matrix = BoneMatrix.Identity;
+        firstLocal = BoneMatrix.Identity;
+        firstParent = 0;
+        firstName = null;
+        QcVm vm = host.Vm;
+        CsqcFieldOffsets f = host.Fields;
 
         BoneMatrix result = BoneMatrix.Identity;
         int attachLoop = 0;
+        LegacyModel? model = firstModel;
         for (;;)
         {
             if (attachLoop >= 256) { matrix = BoneMatrix.Identity; return 5; }
+            if (attachLoop > 0) model = LoadFor(host, edict);
             // apply transformation by child's tagindex on parent entity and then by parent entity itself
-            int code = EntityLocalTagMatrix(host, edict, tagIndex - 1, out BoneMatrix attach);
+            int code;
+            BoneMatrix attach;
+            if (attachLoop == 0)
+                code = EntityLocalTagMatrix(host, edict, tagIndex - 1, model, out attach, out firstLocal, out firstParent, out firstName);
+            else
+                code = EntityLocalTagMatrix(host, edict, tagIndex - 1, model, out attach, out _, out _, out _);
             if (code != 0 && attachLoop == 0) return code;
-            BoneMatrix entity = EntityPlacement(host, edict);
+            BoneMatrix entity = EntityPlacement(host, edict, model);
             result = BoneMatrix.Concat(entity, BoneMatrix.Concat(attach, result));
             // next iteration we process the parent entity
-            int parent = vm.FieldInt(edict, f.TagEntity);
+            int parent = vm.PeekFieldInt(edict, f.TagEntity);
             if (parent == 0) break;
-            tagIndex = QcVm.FloatToInt(vm.FieldFloat(edict, f.TagIndex));
+            tagIndex = QcVm.FloatToInt(vm.PeekFieldFloat(edict, f.TagIndex));
             // PRVM_EDICT_NUM would fault on an entity number outside the array; the chain ends instead.
             if ((uint)parent >= (uint)vm.NumEdicts) break;
             edict = parent;
@@ -332,7 +359,7 @@ public sealed class FormatLegacyModels : ILegacyModels
         }
 
         // "RENDER_VIEWMODEL magic": the root of the chain is drawn relative to the view.
-        if ((QcVm.FloatToInt(vm.FieldFloat(edict, f.RenderFlags)) & RfViewModel) != 0)
+        if ((QcVm.FloatToInt(vm.PeekFieldFloat(edict, f.RenderFlags)) & RfViewModel) != 0)
         {
             (QcVector origin, QcVector angles) = View?.Invoke() ?? default;
             result = BoneMatrix.Concat(FromQuakeEntity(V(origin), V(angles), 1), result);
@@ -345,42 +372,56 @@ public sealed class FormatLegacyModels : ILegacyModels
     private LegacyModel? LoadFor(CsqcHost host, int edict) => host.ModelNameOf(edict) is { } name ? Load(name) : null;
 
     // CL_GetEntityLocalTagMatrix: a tag relative to its entity, in the entity's current animation.
-    private int EntityLocalTagMatrix(CsqcHost host, int edict, int tag, out BoneMatrix matrix)
+    private int EntityLocalTagMatrix(CsqcHost host, int edict, int tag, LegacyModel? model,
+        out BoneMatrix matrix, out BoneMatrix local, out int parentIndex, out string? tagName)
     {
         matrix = BoneMatrix.Identity;
-        if (tag < 0 || LoadFor(host, edict) is not { Scenes: not null } model) return 0;
-        Span<FrameBlend> blend = stackalloc FrameBlend[MaxFrameBlends];
-        FrameBlends(host, edict, model, blend);
+        local = BoneMatrix.Identity;
+        parentIndex = 0;
+        tagName = null;
+        if (tag < 0 || model is not { Scenes: not null }) return 0;
         Skeleton? skeleton = EdictSkeleton(host, edict, model);
 
         // Mod_Alias_GetTagMatrix.
         if (skeleton is not null)
         {
             if (tag >= skeleton.Model.NumBones) return 4;
-            matrix = skeleton.Relative[tag];
-            // The parents are the entity's model's, as in the C; both have the same number of bones.
-            for (int parent = model.BoneParents[tag]; parent >= 0; parent = model.BoneParents[parent])
-                matrix = BoneMatrix.Concat(skeleton.Relative[parent], matrix);
+            parentIndex = skeleton.Model.BoneParents[tag] + 1;
+            tagName = skeleton.Model.BoneNames[tag];
+            local = skeleton.Relative[tag];
+            matrix = skeleton.GetAbsolute(tag, model.BoneParents);
         }
         else if (model.NumBones > 0)
         {
             if (tag >= model.NumBones) return 4;
+            Span<FrameBlend> blend = stackalloc FrameBlend[MaxFrameBlends];
+            FrameBlends(host, edict, model, blend);
+            parentIndex = model.BoneParents[tag] + 1;
+            tagName = model.BoneNames[tag];
+            BoneMatrix loc = BoneMatrix.Zero;
             BoneMatrix blended = BoneMatrix.Zero;
             for (int i = 0; i < MaxFrameBlends && blend[i].Lerp > 0; i++)
             {
                 BoneMatrix bone = model.BonePose(blend[i].SubFrame, tag);
+                loc = loc.Accumulate(bone, blend[i].Lerp);
                 for (int parent = model.BoneParents[tag]; parent >= 0; parent = model.BoneParents[parent])
                     bone = BoneMatrix.Concat(model.BonePose(blend[i].SubFrame, parent), bone);
                 blended = blended.Accumulate(bone, blend[i].Lerp);
             }
+            local = loc;
             matrix = blended;
         }
         else if (model.NumTags > 0)
         {
             if (tag >= model.NumTags) return 4;
+            Span<FrameBlend> blend = stackalloc FrameBlend[MaxFrameBlends];
+            FrameBlends(host, edict, model, blend);
+            parentIndex = 0;
+            tagName = model.TagNames[tag];
             BoneMatrix blended = BoneMatrix.Zero;
             for (int i = 0; i < MaxFrameBlends && blend[i].Lerp > 0; i++)
                 blended = blended.Accumulate(model.TagPose(blend[i].SubFrame, tag), blend[i].Lerp);
+            local = blended;
             matrix = blended;
         }
         // "if(!mod_alias_supporttagscale.integer) Matrix4x4_Normalize3": the cvar defaults to 1, so
@@ -392,14 +433,14 @@ public sealed class FormatLegacyModels : ILegacyModels
 
     // CL_GetEntityMatrix (viewmatrix false): the entity's own placement. An alias model's pitch is
     // negated (CL_GetPitchSign) - the oldest quirk in Quake, kept by every engine since.
-    private BoneMatrix EntityPlacement(CsqcHost host, int edict)
+    private static BoneMatrix EntityPlacement(CsqcHost host, int edict, LegacyModel? model)
     {
         QcVm vm = host.Vm;
         CsqcFieldOffsets f = host.Fields;
-        float scale = vm.FieldFloat(edict, f.Scale);
+        float scale = vm.PeekFieldFloat(edict, f.Scale);
         if (scale == 0) scale = 1;
-        Vector3 origin = V(vm.FieldVector(edict, f.Origin));
-        if ((QcVm.FloatToInt(vm.FieldFloat(edict, f.RenderFlags)) & RfUseAxis) != 0)
+        Vector3 origin = V(vm.PeekFieldVector(edict, f.Origin));
+        if ((QcVm.FloatToInt(vm.PeekFieldFloat(edict, f.RenderFlags)) & RfUseAxis) != 0)
         {
             CsqcGlobalOffsets g = host.Globals;
             Vector3 forward = g.VForward >= 0 ? V(vm.GlobalVector(g.VForward)) : Vector3.UnitX;
@@ -407,8 +448,8 @@ public sealed class FormatLegacyModels : ILegacyModels
             Vector3 up = g.VUp >= 0 ? V(vm.GlobalVector(g.VUp)) : Vector3.UnitZ;
             return new BoneMatrix(forward * scale, right * -scale, up * scale, origin);
         }
-        Vector3 angles = V(vm.FieldVector(edict, f.Angles));
-        if (LoadFor(host, edict) is { Kind: LegacyModelKind.Alias }) angles.X = -angles.X;
+        Vector3 angles = V(vm.PeekFieldVector(edict, f.Angles));
+        if (model is { Kind: LegacyModelKind.Alias }) angles.X = -angles.X;
         return FromQuakeEntity(origin, angles, scale);
     }
 
@@ -431,17 +472,17 @@ public sealed class FormatLegacyModels : ILegacyModels
         CsqcFieldOffsets f = host.Fields;
         Span<int> frame = stackalloc int[4];
         Span<float> start = stackalloc float[4], lerp = stackalloc float[4];
-        frame[0] = QcVm.FloatToInt(vm.FieldFloat(edict, f.Frame));
-        frame[1] = QcVm.FloatToInt(vm.FieldFloat(edict, f.Frame2));
-        frame[2] = QcVm.FloatToInt(vm.FieldFloat(edict, f.Frame3));
-        frame[3] = QcVm.FloatToInt(vm.FieldFloat(edict, f.Frame4));
-        start[0] = vm.FieldFloat(edict, f.Frame1Time);
-        start[1] = vm.FieldFloat(edict, f.Frame2Time);
-        start[2] = vm.FieldFloat(edict, f.Frame3Time);
-        start[3] = vm.FieldFloat(edict, f.Frame4Time);
-        lerp[1] = vm.FieldFloat(edict, f.LerpFrac);
-        lerp[2] = vm.FieldFloat(edict, f.LerpFrac3);
-        lerp[3] = vm.FieldFloat(edict, f.LerpFrac4);
+        frame[0] = QcVm.FloatToInt(vm.PeekFieldFloat(edict, f.Frame));
+        frame[1] = QcVm.FloatToInt(vm.PeekFieldFloat(edict, f.Frame2));
+        frame[2] = QcVm.FloatToInt(vm.PeekFieldFloat(edict, f.Frame3));
+        frame[3] = QcVm.FloatToInt(vm.PeekFieldFloat(edict, f.Frame4));
+        start[0] = vm.PeekFieldFloat(edict, f.Frame1Time);
+        start[1] = vm.PeekFieldFloat(edict, f.Frame2Time);
+        start[2] = vm.PeekFieldFloat(edict, f.Frame3Time);
+        start[3] = vm.PeekFieldFloat(edict, f.Frame4Time);
+        lerp[1] = vm.PeekFieldFloat(edict, f.LerpFrac);
+        lerp[2] = vm.PeekFieldFloat(edict, f.LerpFrac3);
+        lerp[3] = vm.PeekFieldFloat(edict, f.LerpFrac4);
         // "assume that the (missing) lerpfrac1 is whatever remains after lerpfrac2+lerpfrac3+lerpfrac4 are summed"
         lerp[0] = 1 - lerp[1] - lerp[2] - lerp[3];
 
@@ -514,7 +555,7 @@ public sealed class FormatLegacyModels : ILegacyModels
     private Skeleton? EdictSkeleton(CsqcHost host, int edict, LegacyModel model)
     {
         if (model.NumBones == 0) return null;
-        int index = QcVm.FloatToInt(host.Vm.FieldFloat(edict, host.Fields.SkeletonIndex)) - 1;
+        int index = QcVm.FloatToInt(host.Vm.PeekFieldFloat(edict, host.Fields.SkeletonIndex)) - 1;
         return (uint)index < (uint)_skeletons.Length && _skeletons[index] is { } skeleton && skeleton.Model.NumBones == model.NumBones ? skeleton : null;
     }
 
@@ -624,6 +665,7 @@ public sealed class FormatLegacyModels : ILegacyModels
             // retainfrac: "0 replaces entirely, 1 does nothing, 0.5 blends half"
             skel.Relative[bone] = BoneMatrix.Interpolate(sum.Normalize3(), skel.Relative[bone], retainFraction);
         }
+        skel.Invalidate();
         return skeleton;
     }
 
@@ -657,11 +699,7 @@ public sealed class FormatLegacyModels : ILegacyModels
         transform = default;
         if (SkeletonAt(skeleton) is not { } skel || (uint)(bone - 1) >= (uint)skel.Model.NumBones) return false;
         int b = bone - 1;
-        BoneMatrix matrix = skel.Relative[b];
-        if (absolute)
-            // convert to absolute
-            for (int parent = skel.Model.BoneParents[b]; parent >= 0; parent = skel.Model.BoneParents[parent])
-                matrix = BoneMatrix.Concat(skel.Relative[parent], matrix);
+        BoneMatrix matrix = absolute ? skel.GetAbsolute(b, skel.Model.BoneParents) : skel.Relative[b];
         transform = new LegacyBoneTransform { Origin = Q(matrix.Origin), Forward = Q(matrix.Fwd), Right = Q(-matrix.Left), Up = Q(matrix.Up) };
         return true;
     }
@@ -675,6 +713,7 @@ public sealed class FormatLegacyModels : ILegacyModels
         BoneMatrix matrix = Matrix(transform);
         // skel_mul_bone: "Matrix4x4_Concat(&relativetransforms[bonenum], &matrix, &temp)"
         skel.Relative[bone - 1] = multiply ? BoneMatrix.Concat(matrix, skel.Relative[bone - 1]) : matrix;
+        skel.Invalidate();
     }
 
     public void SkelMulBones(int skeleton, int firstBone, int lastBone, in LegacyBoneTransform transform)
@@ -685,6 +724,7 @@ public sealed class FormatLegacyModels : ILegacyModels
         int first = Math.Max(0, firstBone - 1), last = Math.Min(lastBone - 1, skel.Model.NumBones - 1);
         for (int bone = first; bone <= last; bone++)
             skel.Relative[bone] = BoneMatrix.Concat(matrix, skel.Relative[bone]);
+        skel.Invalidate();
     }
 
     public void SkelCopyBones(int destination, int source, int firstBone, int lastBone)
@@ -694,6 +734,7 @@ public sealed class FormatLegacyModels : ILegacyModels
         int first = Math.Max(0, firstBone - 1);
         int last = Math.Min(Math.Min(lastBone - 1, to.Model.NumBones - 1), from.Model.NumBones - 1);
         for (int bone = first; bone <= last; bone++) to.Relative[bone] = from.Relative[bone];
+        to.Invalidate();
     }
 
     public void SkelDelete(int skeleton)

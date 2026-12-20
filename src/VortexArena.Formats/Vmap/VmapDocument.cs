@@ -79,6 +79,20 @@ public sealed class VmapDocument
     /// </summary>
     public List<VmapGroup> Groups { get; } = new();
 
+    /// <summary>
+    /// Sparse 16x16x16 chunked block layer (backlog K1, decision O2-A). Empty on every map that has no blocks
+    /// and omitted completely from <see cref="VmapText"/> output when empty so blockless maps serialize
+    /// byte-identically to before.
+    /// </summary>
+    public VmapBlockLayer Blocks { get; } = new();
+
+    /// <summary>
+    /// Procedural decoration recipe and persistent D9 map-reading corrections (backlog D9 / D13, plan §11.7).
+    /// Empty on every plain map and omitted completely from <see cref="VmapText"/> output when empty so
+    /// undecorated maps serialize with zero byte diff.
+    /// </summary>
+    public VmapDecorState Decor { get; } = new();
+
     /// <summary>Look up a group by its stable <see cref="VmapGroup.Id"/>.</summary>
     public VmapGroup? FindGroup(int id)
     {

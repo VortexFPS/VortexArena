@@ -27,6 +27,8 @@ public sealed partial class MapBgmModels : Node3D
     internal MusicPlayer? Music { get; set; }
     internal object? SimGate { get; set; }
 
+    public override void _Ready() => SetProcess(_models.Count > 0);
+
     internal void AddModel(Entity source, Node3D mesh, MapBgmScript.Playback playback, int aliasNetId)
     {
         var node = new EntityNode { Name = $"BgmModel_{source.Index}" };
@@ -40,6 +42,7 @@ public sealed partial class MapBgmModels : Node3D
         _models.Add(new Model(source, node, pose, playback, fade));
         if (aliasNetId != 0)
             _aliases.Add(aliasNetId, source);
+        SetProcess(true);
     }
 
     internal bool RendersAlias(int netId) => _aliases.TryGetValue(netId, out Entity? source) && !source.IsFreed;

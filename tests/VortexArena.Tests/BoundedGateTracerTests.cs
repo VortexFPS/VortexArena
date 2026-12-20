@@ -188,4 +188,56 @@ public class BoundedGateTracerTests
         // Bounded: nowhere near a combat tick's 10-25 ms hold (generous CI slack over the 2 ms timeout).
         Assert.True(sw.ElapsedMilliseconds < 100, $"trace blocked {sw.ElapsedMilliseconds}ms under contention");
     }
+
+    [Fact]
+    public void WorldOnlyTrace_NeverQueuesForTheGate()
+    {
+        // (perf 2026-11-19) A MOVE_WORLDONLY trace stops at the static world, which the sim worker never
+        // writes: it is answered by the gate-free twin at once, also while the worker holds the gate for a
+        // whole tick. It is not a fallback (nothing was given up) and it spends none of the frame's wait
+        // budget - the ground-shadow, sound-occlusion and corona traces used to do both, every frame.
+        CollisionWorld world = FloorWorld();
+        var gate = new object();
+        var live = new TraceService(world) { ConcurrencyGate = gate };
+        var tracer = new BoundedGateTracer(live, world, gate) { TimeoutMs = 50 };
+        Vector3 from = new(0, 0, 100), to = new(0, 0, -100);
+        TraceResult expected = live.Trace(from, Vector3.Zero, Vector3.Zero, to, MoveFilter.WorldOnly, null);
+
+        using var held = new ManualResetEventSlim(false);
+        using var release = new ManualResetEventSlim(false);
+        var worker = new Thread(() => { lock (gate) { held.Set(); release.Wait(); } });
+        worker.Start();
+        held.Wait();
+
+        BoundedGateTracer.ResetFrame();
+        int fallbacks = BoundedGateTracer.FallbacksSinceRead;
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        TraceResult tr = tracer.Trace(from, Vector3.Zero, Vector3.Zero, to, MoveFilter.WorldOnly, null);
+        sw.Stop();
+        int waits = BoundedGateTracer.BudgetedWaitsSinceReset;
+        release.Set();
+        worker.Join();
+
+        Assert.Equal(expected.Fraction, tr.Fraction);
+        Assert.Equal(expected.EndPos, tr.EndPos);
+        Assert.Equal(expected.PlaneNormal, tr.PlaneNormal);
+        Assert.Equal(0, waits);
+        Assert.Equal(fallbacks, BoundedGateTracer.FallbacksSinceRead);
+        Assert.True(sw.ElapsedMilliseconds < 40, $"a world-only trace waited {sw.ElapsedMilliseconds}ms on the gate");
+    }
+
+    [Fact]
+    public void WorldOnlyTrace_GoesToAnUnknownLiveTracer()
+    {
+        // The shortcut rests on knowing how the live tracer treats MOVE_WORLDONLY. A tracer that is not a
+        // TraceService has made no such promise, so it is asked as before.
+        var live = new SentinelTracer();
+        var tracer = new BoundedGateTracer(live, FloorWorld(), new object());
+
+        TraceResult tr = tracer.Trace(new Vector3(0, 0, 100), Vector3.Zero, Vector3.Zero,
+            new Vector3(0, 0, -100), MoveFilter.WorldOnly, null);
+
+        Assert.Equal(0.123f, tr.Fraction);
+        Assert.Equal(1, live.Calls);
+    }
 }

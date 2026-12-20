@@ -69,6 +69,13 @@ step "engine patch provenance + preset accounting (engine.lock.json)"
 step "parity registry pointers resolve"
 "$PYTHON" "$ROOT/tools/check-parity-refs.py"
 
+step "roadmap sync (docs/roadmap.yaml -> ROADMAP.md + docs/roadmap.json)"
+if "$PYTHON" -c "import yaml" 2>/dev/null; then
+    "$PYTHON" "$ROOT/tools/render-roadmap.py" --check
+else
+    echo "NOTE: PyYAML not installed — skipping roadmap sync check (install with: pip install pyyaml)."
+fi
+
 # ── 1. libraries + tests build (plain .NET SDK, no Godot) ─────────────────────
 step "build libraries + tests"
 dotnet build "$ROOT/tests/VortexArena.Tests/VortexArena.Tests.csproj" -c Debug --nologo
@@ -109,7 +116,7 @@ if $do_smoke; then
         [ "${hard_errors:-1}" -eq 0 ] || { echo "--- $log ---"; tail -40 "$log"; fail "headless smoke had $hard_errors hard error(s)"; }
         rm -f "$log"
 
-        # Dedicated-server smoke (docs/RUNNING.md 'Dedicated server'): the headless listen server must load the
+        # Dedicated-server smoke (docs/DEDICATED-SERVER.md): the headless listen server must load the
         # map, fill bots (waypoints load on the first frame with bots), and accept the self-connect — this
         # exact path regressed silently once (a FramePostDraw await that never fires headless). Needs assets.
         # Needs the stormkeep MAP, which is fetched build output rather than committed content. Fetch it
@@ -136,7 +143,7 @@ if $do_smoke; then
             grep -aq "waypoints for"      "$log" || { tail -40 "$log"; fail "host smoke: bots never filled ([bots] waypoints missing)"; }
             grep -aFq "[NetGame] listen server on 127.0.0.1:" "$log" || fail "host smoke: listen banner missing"
             grep -aq "handshake accepted" "$log" || { tail -40 "$log"; fail "host smoke: client never connected (handshake missing)"; }
-            # Dedicated-slim (docs/RUNNING.md "Dedicated server"): a headless host must NOT pay the client asset
+            # Dedicated-slim (docs/DEDICATED-SERVER.md): a headless host must NOT pay the client asset
             # pipeline (measured 4.9 GB -> 0.58 GB peak WS). If this line vanishes, the slim gate regressed silently.
             grep -aq "dedicated slim"     "$log" || { tail -40 "$log"; fail "host smoke: dedicated-slim gate did not engage"; }
             [ "${hard_errors:-1}" -eq 0 ] || { echo "--- $log ---"; tail -40 "$log"; fail "host smoke had $hard_errors hard error(s)"; }

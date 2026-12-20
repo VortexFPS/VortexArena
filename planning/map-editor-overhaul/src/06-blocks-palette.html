@@ -1,0 +1,83 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Blocks workspace: the palette (E)</title>
+<link rel="stylesheet" href="mock.css">
+<style>
+  .hotbar { position: absolute; left: 50%; bottom: 44px; transform: translateX(-50%); display: flex; gap: 4px; padding: 5px; background: rgb(5 10 20 / .9); border: 1px solid var(--line); border-radius: 5px; z-index: 2; }
+  .slot { position: relative; width: 58px; height: 58px; display: grid; place-items: center; background: rgb(147 166 192 / .08); border: 2px solid rgb(147 166 192 / .28); border-radius: 4px; }
+  .slot.on { border-color: var(--accent); background: var(--accent-soft); }
+  .slot.drop { border-color: var(--info); border-style: dashed; background: var(--info-soft); }
+  .slot b { position: absolute; left: 4px; top: 2px; font-size: 10px; color: var(--dim); }
+  .slot .ic { color: #cfe6ff; }
+  .tiles { display: grid; grid-template-columns: repeat(7, 1fr); gap: 8px; }
+  .tile { display: flex; flex-direction: column; align-items: center; gap: 2px; padding: 8px 2px 6px; border: 1px solid var(--line-soft); border-radius: 4px; background: rgb(147 166 192 / .06); font-size: 11.5px; }
+  .tile.on { border-color: var(--accent); background: var(--accent-soft); }
+  .tile.hov { border-color: var(--info); background: var(--info-soft); }
+  .tile .ic { color: #cfe6ff; margin: 6px 0 8px; }
+  .sec { font: 700 11px Xolonium; letter-spacing: .12em; color: var(--dim); text-transform: uppercase; margin: 12px 0 6px; }
+</style>
+<body>
+<div class="screen dimmed" style="background-image:url(../renders/yard.jpg)">
+  <div data-top="blocks" data-map="gatehouse" data-dirty="saved a moment ago"></div>
+
+  <div class="panel pad" style="left:230px;top:110px;width:1140px;height:566px;z-index:2">
+    <div class="row" style="margin-bottom:8px">
+      <div class="tabs grow" style="margin:0"><div class="on">Blocks</div><div>Gameplay</div><div>Lights</div><div>Props</div><div>My builds</div><div>Shared builds</div><div>Recent</div></div>
+      <div class="search" style="width:240px"><i data-ic="search" class="sm"></i>Search blocks and pieces</div>
+    </div>
+    <div class="row" style="align-items:flex-start;gap:16px">
+      <div class="grow">
+        <div class="sec" style="margin-top:6px">Materials</div>
+        <div class="tiles" id="mats"></div>
+        <div class="sec">Shape <span class="faint" style="letter-spacing:0;text-transform:none;font-weight:400">· every material comes in every shape</span></div>
+        <div class="tiles" id="shapes"></div>
+        <div class="sec">Gameplay pieces <span class="faint" style="letter-spacing:0;text-transform:none;font-weight:400">· snap to the block grid, work the moment you press Play</span></div>
+        <div class="tiles" id="game"></div>
+      </div>
+      <div style="width:270px;flex:none;border-left:1px solid var(--line-soft);padding-left:16px;align-self:stretch">
+        <div style="display:grid;place-items:center;height:150px;background:var(--well);border:1px solid var(--line-soft);border-radius:4px"><span data-cube="glass" data-size="96"></span></div>
+        <div style="font-size:16px;font-weight:700;margin-top:10px">Glass</div>
+        <div class="dim" style="font-size:12px;line-height:1.5;margin-top:4px">See-through and solid. Light passes; shots and players do not.</div>
+        <div class="sep"></div>
+        <div class="kv" style="grid-template-columns:96px 1fr;font-size:12px">
+          <label>Solid</label><span class="good">Yes</span>
+          <label>Lets light in</label><span class="good">Yes</span>
+          <label>When decorated</label><span>Window in the theme's frame</span>
+        </div>
+        <div class="sep"></div>
+        <div class="dim" style="font-size:11.5px;line-height:1.5"><b style="color:var(--text)">Materials are meanings, not looks.</b> “Brick” says <i>this is a wall</i>, “Glass” says <i>this is a window</i>. Decorate reads those meanings and builds a cathedral, a tech base or a foundry from the same blocks.</div>
+        <div class="sep"></div>
+        <div class="col" style="font-size:12px;gap:7px">
+          <div class="row"><i class="mouse l"></i>Click: put in the current slot</div>
+          <div class="row"><span class="kbd sm">1</span>–<span class="kbd sm">9</span>While hovering: put in that slot</div>
+          <div class="row"><span class="kbd sm">E</span> or <span class="kbd sm">Esc</span>Back to building</div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="hotbar">
+    <div class="slot on"><b>1</b><span data-cube="brick" data-size="40"></span></div>
+    <div class="slot"><b>2</b><span data-cube="concrete" data-size="40"></span></div>
+    <div class="slot"><b>3</b><span data-cube="stone" data-size="40"></span></div>
+    <div class="slot"><b>4</b><span data-cube="wood" data-size="40"></span></div>
+    <div class="slot"><b>5</b><span data-cube="metal" data-size="40"></span></div>
+    <div class="slot drop"><b>6</b><span data-cube="glass" data-size="40"></span></div>
+    <div class="slot"><b>7</b><span data-cube="lamp" data-size="40"></span></div>
+    <div class="slot"><b>8</b><i data-ic="person" class="xl"></i></div>
+    <div class="slot"><b>9</b><i data-ic="pad" class="xl"></i></div>
+  </div>
+  <div id="status"></div>
+</div>
+<script src="vx-scene.js"></script><script src="mock.js"></script>
+<script>
+const mats = [['brick', 'Brick'], ['concrete', 'Concrete'], ['stone', 'Stone'], ['wood', 'Wood'], ['metal', 'Metal'], ['glass', 'Glass', 'hov'], ['lamp', 'Lamp'],
+  ['grass', 'Ground'], ['sand', 'Sand'], ['tile', 'Tile'], ['dark', 'Dark metal'], ['hazard', 'Hazard'], ['red', 'Team red'], ['blue', 'Team blue']];
+document.getElementById('mats').innerHTML = mats.map(([m, n, c]) => `<div class="tile ${c || ''} ${m === 'brick' ? 'on' : ''}"><span data-cube="${m}" data-size="50"></span>${n}</div>`).join('');
+const shapes = [['block', 'Block'], ['slab', 'Slab'], ['wedge', 'Ramp'], ['stairs', 'Stairs'], ['pillar', 'Pillar'], ['arch', 'Arch']];
+document.getElementById('shapes').innerHTML = shapes.map(([s, n], i) => `<div class="tile ${i === 0 ? 'on' : ''}"><span data-cube="glass" data-size="50" data-shape="${s}"></span>${n}</div>`).join('');
+const game = [['person', 'Spawn point'], ['pad', 'Jump pad'], ['target', 'Teleporter'], ['bolt', 'Weapon'], ['plus', 'Health'], ['check', 'Armor'], ['flag', 'Flag base']];
+document.getElementById('game').innerHTML = game.map(([i, n]) => `<div class="tile">${MOCK.ic(i, 'xl')}${n}</div>`).join('');
+document.getElementById('status').outerHTML = MOCK.status([['blocks', '', 'Brick · Block'], ['info', '', 'Building is paused while the palette is open']], [['save', '', 'Saved automatically']]);
+MOCK.fillIn();
+</script>

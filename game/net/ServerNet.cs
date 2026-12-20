@@ -446,6 +446,9 @@ public sealed class ServerNet : IDisposable
         return t is null ? null : new ServerNet(t, world, serverName) { _maxClients = maxClients };
     }
 
+    /// <summary>Attach an in-process listen-server client transport bypassing ENet/UDP loopback.</summary>
+    public NetTransport.Client AttachLocalClientTransport() => _transport.AttachLocalClient();
+
     // =====================================================================================
     //  Per-frame drive
     // =====================================================================================
@@ -893,6 +896,7 @@ public sealed class ServerNet : IDisposable
     /// All sends route through <see cref="SendPacket"/>, which stages to the outbox on the worker.</summary>
     private void EncodeGameState()
     {
+        SendMapPortals();
         BroadcastSnapshots();
         SendChangedServerFlags();
         SendScoreboardIgnores();
@@ -1608,6 +1612,17 @@ public sealed class ServerNet : IDisposable
                 SendPacket(st.PeerId, _scratchWriter.WrittenSpan, reliable: true);
     }
 
+    private volatile bool _mapTransitionAnnounced;
+
+    /// <summary>Called on the transport thread before the host tears down for a map change.</summary>
+    public void AnnounceMapTransition()
+    {
+        _mapTransitionAnnounced = true;
+        Span<byte> packet = stackalloc byte[] { (byte)NetControl.MapTransition };
+        BroadcastPacket(packet, reliable: true);
+        _transport.Flush();
+    }
+
     /// <summary>
     /// Broadcast one applied map-editor op to every accepted client (design doc §11.7, phase E6).
     ///
@@ -2074,6 +2089,56 @@ public sealed class ServerNet : IDisposable
     private readonly System.Collections.Generic.List<VortexArena.Common.Gameplay.Waypoints.WaypointSprite> _wpScratch = new();
     private readonly System.Collections.Generic.List<VortexArena.Common.Gameplay.Waypoints.WaypointSprite> _wpVisible = new();
 
+    private bool _havePortalBaseline, _mapPortalsChanged;
+    private readonly List<WarpzoneStateWire.Entry> _mapPortals = new();
+    private readonly List<WarpzoneStateWire.Entry> _lastPortals = new();
+
+    // Ordered with the handshake. A joining peer needs a complete baseline even if
+    // nothing moved this tick. Encode once per change, including the final unlink.
+    private void SendMapPortals(PeerState? joining = null)
+    {
+        if (_world.MapBsp is null || _world.GameType is EditorMode
+            || (_world.Warpzones.Zones.Count == 0 && _lastPortals.Count == 0)) return;
+        var zones = _world.Warpzones.Zones;
+        _mapPortals.Clear();
+        for (int i = 0; i < zones.Count; i++)
+        {
+            var z = zones[i];
+            if (z.Owner is not null || z.Trigger is not { IsFreed: false } brush) continue;
+            if (!VortexArena.Engine.Collision.BspWarpzoneViews.TryInlineModel(brush.Model, out int model)
+                || model >= _world.MapBsp.Models.Length || model > ushort.MaxValue) continue;
+            int dest = 0;
+            if (z.Linked && z.Partner is { Owner: null, Trigger: { IsFreed: false } exit })
+                VortexArena.Engine.Collision.BspWarpzoneViews.TryInlineModel(exit.Model, out dest);
+            _mapPortals.Add(new(model, dest, brush.Origin, brush.Angles, brush.Mins, brush.Maxs, z.InOrigin, z.InAngles));
+        }
+        if (_mapPortals.Count > WarpzoneStateWire.MaxZones) return;
+        if (!_havePortalBaseline)
+        {
+            // A handshake can precede the first snapshot. Remember the exact
+            // state sent so motion on the very next tick is never swallowed.
+            _lastPortals.AddRange(_mapPortals);
+            _havePortalBaseline = true;
+            if (joining is null) return;
+        }
+        else if (joining is null)
+        {
+            if (System.Runtime.InteropServices.CollectionsMarshal.AsSpan(_mapPortals).SequenceEqual(
+                System.Runtime.InteropServices.CollectionsMarshal.AsSpan(_lastPortals))) return;
+            _lastPortals.Clear();
+            _lastPortals.AddRange(_mapPortals);
+            _mapPortalsChanged = true;
+        }
+        if (joining is not null && _mapPortals.Count == 0) return;
+
+        _scratchWriter.Reset();
+        _scratchWriter.WriteByte((byte)NetControl.WarpzoneState);
+        WarpzoneStateWire.Write(_scratchWriter, _mapPortals);
+        foreach (var peer in _peers.Values)
+            if (peer.Accepted && (joining is null || peer == joining))
+                SendPacket(peer.PeerId, _scratchWriter.WrittenSpan, reliable: true);
+    }
+
     private void SendWarpzoneCameraPoses(PeerState? joiningPeer = null)
     {
         var baked = BakedWarpzoneCameras;
@@ -2480,7 +2545,13 @@ public sealed class ServerNet : IDisposable
         _scratchWriter.WriteString(_world.GameType?.RegistryName ?? "dm");
         // Presentation only, in the same per-peer reliable accept as the map and server name.
         WelcomeBriefing.Write(_scratchWriter, _world.BuildJoinWelcomeDetails());
+        string warpzoneKey = _world.GameType is EditorMode ? ""
+            : VortexArena.Engine.Collision.BspWarpzoneViews.PredictionKey(_world.MapBsp, _world.Warpzones);
+        if (warpzoneKey.Length > 0)
+            _scratchWriter.WriteString(warpzoneKey);
         SendPacket(peerId, _scratchWriter.WrittenSpan, reliable: true);
+        if (_mapTransitionAnnounced)
+            SendPacket(peerId, stackalloc byte[] { (byte)NetControl.MapTransition }, reliable: true);
         SendActiveFireballBlasts(peerId);
 
         // [W14a-QW4] QC ClientInit_misc (server/client.qc:907): right after the accept, send the per-server
@@ -2490,6 +2561,7 @@ public sealed class ServerNet : IDisposable
         SendQuickMenuFile(peerId);
         foreach (string sample in _world.Services.SoundImpl.PrecachedSamples)
             SendSoundPrecache(peerId, sample);
+        if (warpzoneKey.Length == 0 || _mapPortalsChanged) SendMapPortals(st);
         SendWarpzoneCameraPoses(st);
 
         // Offer this server's mod, if it has one. The offer itself goes out on the next PumpMods.
@@ -2669,7 +2741,7 @@ public sealed class ServerNet : IDisposable
             // T44: for an OBSERVER (spectator free-flight) the impulse is NOT a weapon command — the speed-step
             // impulses (1-19/200-209/220-229) drive the spectator-speed ladder in PlayerPhysics.SpectatorControl,
             // which reads it off the MovementInput. So skip the weapon dispatch for observers and let the impulse
-            // ride into ToMovementInput(cmd) below (cmd keeps it; only st.Last is cleared). In QC the spectator
+            // ride into ToMovementInput(cmd, p) below (cmd keeps it; only st.Last is cleared). In QC the spectator
             // branch handles the impulse BEFORE weapon impulses for non-players (physics.qc:58-62), and weapon
             // impulses don't apply to a spectator anyway. We still ZERO st.Last so the starve-repeat doesn't
             // re-step the ladder every starved tick (QC's CS(this).impulse = 0 after spectator_control consumes it).
@@ -2693,7 +2765,7 @@ public sealed class ServerNet : IDisposable
             return LiveZero();
         }
 
-        IMovementInput resolved = ToMovementInput(cmd);
+        IMovementInput resolved = ToMovementInput(cmd, p);
 
         // +use rising edge (QC PlayerUseKey, client.qc): board/exit a vehicle on the RELEASED->PRESSED edge of
         // the +use button. PlayerUseKey is edge-driven in DP (fired once per press), so detecting the edge here
@@ -2764,7 +2836,7 @@ public sealed class ServerNet : IDisposable
                 InputCommand z = st.Last; z.Impulse = 0; st.Last = z;
             }
 
-            st.TickBatch.Add(ToMovementInput(cmd));
+            st.TickBatch.Add(ToMovementInput(cmd, p));
             DbgBatch++; // net_input_trace diagnostic
             mergedButtons |= cmd.TypedButtons;
             last = cmd;
@@ -2803,7 +2875,7 @@ public sealed class ServerNet : IDisposable
         mergedCmd.Buttons = (int)((mergedButtons & ~InputButtons.Drag) | (last.TypedButtons & InputButtons.Drag));
         mergedCmd.Impulse = 0;
         mergedCmd.DeltaTime = _world.Simulation.TickSeconds;   // one merged command spans exactly this tick
-        IMovementInput merged = ToMovementInput(mergedCmd);
+        IMovementInput merged = ToMovementInput(mergedCmd, p);
 
         // +use rising edge from the merged state (once per tick, like the legacy path).
         bool useDown = merged.ButtonUse;
@@ -2865,12 +2937,12 @@ public sealed class ServerNet : IDisposable
     // runs on the sim thread only, so one shared buffer is safe.
     private readonly List<int> _droppedImpulseScratch = new(4);
 
-    private static MovementInput ToMovementInput(in InputCommand c)
+    private static MovementInput ToMovementInput(in InputCommand c, Player p)
     {
         InputButtons b = c.TypedButtons;
         return new MovementInput
         {
-            ViewAngles = c.ViewAngles,
+            ViewAngles = p.WarpFrame.ToRoom(c.ViewAngles),
             // Rescale the normalized (±1) wish-move to wish-velocity units via the fixspeed value a live Base
             // client runs with — max(sv_maxspeed, sv_maxairspeed) = 360 stock (sys_phys_fixspeed stuffcmd; see
             // WishMoveScaling). MUST use the SAME scaling the client predictor (EntityMovementStep) uses or
@@ -4167,6 +4239,7 @@ public sealed class ServerNet : IDisposable
         w.WriteVector(p.Origin, VortexArena.Net.NetPrecision.Float);
         w.WriteVector(p.Velocity, VortexArena.Net.NetPrecision.Float);
         w.WriteBool(p.OnGround);
+        WarpFrameWire.Write(w, p.WarpFrame);
         // Health/armor ride a SIGNED 16-bit field, and WriteShort casts (silently truncating) — so a value
         // outside ±32767 wraps and can flip sign. A player's health goes hugely negative on death: QC
         // ClientKill_Now suicides with Damage(…, 100000, DEATH_KILL, …), whose overkill excess is passed on to
@@ -4177,7 +4250,10 @@ public sealed class ServerNet : IDisposable
         // only slightly negative and round-trips fine. Clamp (preserving sign) instead of truncating.
         w.WriteShort(System.Math.Clamp((int)p.Health, short.MinValue, short.MaxValue));
         w.WriteShort(System.Math.Clamp((int)p.ArmorValue, short.MinValue, short.MaxValue));
-        w.WriteShort(p.ActiveWeaponId); // QC wepent m_weapon — drives the local first-person viewmodel
+        // A busy weapon can defer the requested switch, for example while the Hagar is loading or firing
+        // its salvo. Keep showing the gun actually performing that action until the drop can begin.
+        WeaponSlotState heldSlot = p.WeaponState(new WeaponSlot(0));
+        w.WriteShort(heldSlot.State == WeaponFireState.InUse ? HeldWeaponId(p) : p.ActiveWeaponId);
 
         // QC STAT(RESPAWN_TIME) (server/client.qc:2419-2436): the dead-player respawn countdown / "press fire"
         // prompt. Absolute sim time, negated while DEAD_RESPAWNING, 0 while alive/silent. Float (a sim time can
@@ -4635,10 +4711,10 @@ public sealed class ServerNet : IDisposable
         // through its own effectinfo.txt catalog (DP's _particleeffectnum). This makes unregistered effectinfo names
         // (arbitrary cheat args, non-canonical impact_<material>) reach REMOTE clients, not just the listen-server
         // in-process mirror.
+        Span<byte> body = stackalloc byte[EffectNetProtocol.MaxBodyBytes];
         if (r.Effect is null)
         {
-            byte[]? nameBody = EffectNetProtocol.EncodeByName(r);
-            if (nameBody is null)
+            if (!EffectNetProtocol.TryEncodeByName(body, r, out int bodyLen))
                 return false;
             w.WriteUShort(EffectNetProtocol.ByNameSentinelId);
             // body = length-prefixed name string, then the EFF_NET payload (framed together so the reader knows the
@@ -4646,17 +4722,16 @@ public sealed class ServerNet : IDisposable
             int namePos = ReserveCount(w); // reuse the ushort-length reservation helper for the body length prefix
             int start = w.Length;
             w.WriteString(r.EffectName);
-            w.WriteBytes(nameBody);
+            w.WriteBytes(body.Slice(0, bodyLen));
             PatchCount(w, namePos, w.Length - start);
             return true;
         }
 
-        byte[]? regBody = EffectNetProtocol.Encode(r, firstPersonCasing);
-        if (regBody is null)
+        if (!EffectNetProtocol.TryEncode(body, r, out int regLen, firstPersonCasing))
             return false;
         w.WriteUShort(r.Effect.RegistryId);
-        w.WriteUShort(regBody.Length);
-        w.WriteBytes(regBody);
+        w.WriteUShort(regLen);
+        w.WriteBytes(body.Slice(0, regLen));
         return true;
     }
 

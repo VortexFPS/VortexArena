@@ -137,8 +137,12 @@ public partial class ScorePanel : HudPanel
     /// </summary>
     public void SetSelf(string score, int place)
     {
-        _haveSelf = !string.IsNullOrEmpty(score);
-        _selfScore = score ?? "";
+        string s = score ?? "";
+        bool have = s.Length > 0;
+        if (_haveSelf == have && _selfPlace == place && string.Equals(_selfScore, s, System.StringComparison.Ordinal))
+            return;
+        _haveSelf = have;
+        _selfScore = s;
         _selfPlace = place;
         QueueRedraw();
     }
@@ -155,8 +159,12 @@ public partial class ScorePanel : HudPanel
     /// </summary>
     public void SetSelfRace(float lapSeconds, float deltaSeconds, bool hasDelta)
     {
+        string s = RaceTimeToString(lapSeconds);
+        if (_haveSelf && _haveRaceDelta == hasDelta && _raceDeltaSeconds == deltaSeconds
+            && string.Equals(_selfScore, s, System.StringComparison.Ordinal))
+            return;
         _haveSelf = true;
-        _selfScore = RaceTimeToString(lapSeconds);
+        _selfScore = s;
         _haveRaceDelta = hasDelta;
         _raceDeltaSeconds = deltaSeconds;
         QueueRedraw();
@@ -166,6 +174,8 @@ public partial class ScorePanel : HudPanel
     /// the colour grade. Pass <paramref name="hasGap"/> = false when the local player is alone (no badge).</summary>
     public void SetSelfGap(float gap, bool hasGap)
     {
+        if (_haveGap == hasGap && (!hasGap || _gap == gap))
+            return;
         _haveGap = hasGap;
         _gap = gap;
         QueueRedraw();
@@ -175,6 +185,17 @@ public partial class ScorePanel : HudPanel
     /// the rankings team line. Order is the leader-first sort the caller chose (QC <c>teams.sort_next</c>).</summary>
     public void SetTeamScores(IEnumerable<TeamScore> teams)
     {
+        if (teams is IReadOnlyList<TeamScore> list && list.Count == _teamScores.Count)
+        {
+            bool same = true;
+            for (int i = 0; i < list.Count; i++)
+                if (!list[i].Equals(_teamScores[i])) { same = false; break; }
+            if (same) return;
+        }
+        else if (teams is null && _teamScores.Count == 0)
+        {
+            return;
+        }
         _teamScores.Clear();
         if (teams is not null) _teamScores.AddRange(teams);
         QueueRedraw();
@@ -184,6 +205,17 @@ public partial class ScorePanel : HudPanel
     /// score-sorted order; the local row is whichever has <see cref="RankRow.IsLocal"/>.</summary>
     public void SetRankings(IEnumerable<RankRow> rows)
     {
+        if (rows is IReadOnlyList<RankRow> list && list.Count == _rankRows.Count)
+        {
+            bool same = true;
+            for (int i = 0; i < list.Count; i++)
+                if (!list[i].Equals(_rankRows[i])) { same = false; break; }
+            if (same) return;
+        }
+        else if (rows is null && _rankRows.Count == 0)
+        {
+            return;
+        }
         _rankRows.Clear();
         if (rows is not null) _rankRows.AddRange(rows);
         QueueRedraw();
@@ -192,6 +224,9 @@ public partial class ScorePanel : HudPanel
     /// <summary>Clear all injected state so the panel self-blanks (e.g. on disconnect / pre-spawn).</summary>
     public void Clear()
     {
+        if (!_haveSelf && !_haveGap && !_haveRaceDelta && _selfScore.Length == 0
+            && _selfPlace == 0 && _teamScores.Count == 0 && _rankRows.Count == 0)
+            return;
         _haveSelf = _haveGap = _haveRaceDelta = false;
         _selfScore = "";
         _selfPlace = 0;
@@ -381,7 +416,7 @@ public partial class ScorePanel : HudPanel
         foreach (TeamScore t in _teamScores) { if (t.IsLocal) local = t; else others.Add(t); }
 
         if (LeadingCell(local)) DrawHighlight(bigCell);
-        DrawAspectString(bigCell, local.Score, TeamColor(local.Team));
+        DrawAspectString(bigCell, local.Score ?? "", TeamColor(local.Team));
 
         float smallH = size.Y / 3f;
         for (int i = 0; i < others.Count; i++)

@@ -118,12 +118,14 @@ public partial class QuickMenuPanel : HudPanel
     public bool IsOpen => _isOpen && _page.Count > 0;
 
     public override bool IsDynamic => true;
+    public override bool HasVisibleContent => IsOpen;
+    public override bool NeedsRedraw() => IsOpen;
 
     // =====================================================================================
     //  Lifecycle
     // =====================================================================================
 
-    public override void _Process(double delta)
+    public override void DriveFrame(double delta)
     {
         // Advance the self-contained clock. Guard against a non-finite / negative delta (a pause-resume hitch or
         // a debugger step can hand Godot a garbage frame time) — a NaN here would poison every timeout/flash

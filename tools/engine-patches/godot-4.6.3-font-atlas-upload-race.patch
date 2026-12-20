@@ -1,0 +1,184 @@
+diff --git a/modules/text_server_adv/text_server_adv.cpp b/modules/text_server_adv/text_server_adv.cpp
+index 550f4b8..c6c8da0 100644
+--- a/modules/text_server_adv/text_server_adv.cpp
++++ b/modules/text_server_adv/text_server_adv.cpp
+@@ -3117,9 +3117,11 @@ void TextServerAdvanced::_font_set_texture_image(const RID &p_font_rid, const Ve
+ 	tex.texture_w = p_image->get_width();
+ 	tex.texture_h = p_image->get_height();
+ 
+-	Ref<Image> img = p_image;
++	// vortex: font-atlas-upload-race (godot#126109). Hand RenderingServer a distinct Image handle
++	// (O(1) CowData ref) so later writes to tex.image->ptrw() fork safely via copy-on-write instead
++	// of mutating the shared Image while the separate render thread reads it.
++	Ref<Image> img = p_image->duplicate();
+ 	if (fd->mipmaps && !img->has_mipmaps()) {
+-		img = p_image->duplicate();
+ 		img->generate_mipmaps();
+ 	}
+ 	tex.texture = ImageTexture::create_from_image(img);
+@@ -3519,13 +3521,14 @@ RID TextServerAdvanced::_font_get_glyph_texture_rid(const RID &p_font_rid, const
+ 		if (fgl.texture_idx != -1) {
+ 			if (ffsd->textures[fgl.texture_idx].dirty) {
+ 				ShelfPackTexture &tex = ffsd->textures.write[fgl.texture_idx];
+-				Ref<Image> img = tex.image;
+-				if (fgl.from_svg) {
++				if (fgl.from_svg && tex.image.is_valid()) {
+ 					// Same as the "fix alpha border" process option when importing SVGs
+-					img->fix_alpha_edges();
++					tex.image->fix_alpha_edges();
+ 				}
+-				if (fd->mipmaps && !img->has_mipmaps()) {
+-					img = tex.image->duplicate();
++				// vortex: font-atlas-upload-race (godot#126109). Snapshot a distinct Image handle
++				// for the render thread so later tex.image->ptrw() writes fork via CowData.
++				Ref<Image> img = tex.image.is_valid() ? Ref<Image>(tex.image->duplicate()) : Ref<Image>();
++				if (fd->mipmaps && img.is_valid() && !img->has_mipmaps()) {
+ 					img->generate_mipmaps();
+ 				}
+ 				if (tex.texture.is_null()) {
+@@ -3571,13 +3574,14 @@ Size2 TextServerAdvanced::_font_get_glyph_texture_size(const RID &p_font_rid, co
+ 		if (fgl.texture_idx != -1) {
+ 			if (ffsd->textures[fgl.texture_idx].dirty) {
+ 				ShelfPackTexture &tex = ffsd->textures.write[fgl.texture_idx];
+-				Ref<Image> img = tex.image;
+-				if (fgl.from_svg) {
++				if (fgl.from_svg && tex.image.is_valid()) {
+ 					// Same as the "fix alpha border" process option when importing SVGs
+-					img->fix_alpha_edges();
++					tex.image->fix_alpha_edges();
+ 				}
+-				if (fd->mipmaps && !img->has_mipmaps()) {
+-					img = tex.image->duplicate();
++				// vortex: font-atlas-upload-race (godot#126109). Snapshot a distinct Image handle
++				// for the render thread so later tex.image->ptrw() writes fork via CowData.
++				Ref<Image> img = tex.image.is_valid() ? Ref<Image>(tex.image->duplicate()) : Ref<Image>();
++				if (fd->mipmaps && img.is_valid() && !img->has_mipmaps()) {
+ 					img->generate_mipmaps();
+ 				}
+ 				if (tex.texture.is_null()) {
+@@ -4049,13 +4053,14 @@ void TextServerAdvanced::_font_draw_glyph(const RID &p_font_rid, const RID &p_ca
+ 			if (RenderingServer::get_singleton() != nullptr) {
+ 				if (ffsd->textures[fgl.texture_idx].dirty) {
+ 					ShelfPackTexture &tex = ffsd->textures.write[fgl.texture_idx];
+-					Ref<Image> img = tex.image;
+-					if (fgl.from_svg) {
++					if (fgl.from_svg && tex.image.is_valid()) {
+ 						// Same as the "fix alpha border" process option when importing SVGs
+-						img->fix_alpha_edges();
++						tex.image->fix_alpha_edges();
+ 					}
+-					if (fd->mipmaps && !img->has_mipmaps()) {
+-						img = tex.image->duplicate();
++					// vortex: font-atlas-upload-race (godot#126109). Snapshot a distinct Image handle
++					// for the render thread so later tex.image->ptrw() writes fork via CowData.
++					Ref<Image> img = tex.image.is_valid() ? Ref<Image>(tex.image->duplicate()) : Ref<Image>();
++					if (fd->mipmaps && img.is_valid() && !img->has_mipmaps()) {
+ 						img->generate_mipmaps();
+ 					}
+ 					if (tex.texture.is_null()) {
+@@ -4195,9 +4200,10 @@ void TextServerAdvanced::_font_draw_glyph_outline(const RID &p_font_rid, const R
+ 			if (RenderingServer::get_singleton() != nullptr) {
+ 				if (ffsd->textures[fgl.texture_idx].dirty) {
+ 					ShelfPackTexture &tex = ffsd->textures.write[fgl.texture_idx];
+-					Ref<Image> img = tex.image;
+-					if (fd->mipmaps && !img->has_mipmaps()) {
+-						img = tex.image->duplicate();
++					// vortex: font-atlas-upload-race (godot#126109). Snapshot a distinct Image handle
++					// for the render thread so later tex.image->ptrw() writes fork via CowData.
++					Ref<Image> img = tex.image.is_valid() ? Ref<Image>(tex.image->duplicate()) : Ref<Image>();
++					if (fd->mipmaps && img.is_valid() && !img->has_mipmaps()) {
+ 						img->generate_mipmaps();
+ 					}
+ 					if (tex.texture.is_null()) {
+diff --git a/modules/text_server_fb/text_server_fb.cpp b/modules/text_server_fb/text_server_fb.cpp
+index 9d99c3a..232bd1e 100644
+--- a/modules/text_server_fb/text_server_fb.cpp
++++ b/modules/text_server_fb/text_server_fb.cpp
+@@ -2064,9 +2064,11 @@ void TextServerFallback::_font_set_texture_image(const RID &p_font_rid, const Ve
+ 	tex.texture_w = p_image->get_width();
+ 	tex.texture_h = p_image->get_height();
+ 
+-	Ref<Image> img = p_image;
++	// vortex: font-atlas-upload-race (godot#126109). Hand RenderingServer a distinct Image handle
++	// (O(1) CowData ref) so later writes to tex.image->ptrw() fork safely via copy-on-write instead
++	// of mutating the shared Image while the separate render thread reads it.
++	Ref<Image> img = p_image->duplicate();
+ 	if (fd->mipmaps && !img->has_mipmaps()) {
+-		img = p_image->duplicate();
+ 		img->generate_mipmaps();
+ 	}
+ 	tex.texture = ImageTexture::create_from_image(img);
+@@ -2452,13 +2454,14 @@ RID TextServerFallback::_font_get_glyph_texture_rid(const RID &p_font_rid, const
+ 		if (fgl.texture_idx != -1) {
+ 			if (ffsd->textures[fgl.texture_idx].dirty) {
+ 				ShelfPackTexture &tex = ffsd->textures.write[fgl.texture_idx];
+-				Ref<Image> img = tex.image;
+-				if (fgl.from_svg) {
++				if (fgl.from_svg && tex.image.is_valid()) {
+ 					// Same as the "fix alpha border" process option when importing SVGs
+-					img->fix_alpha_edges();
++					tex.image->fix_alpha_edges();
+ 				}
+-				if (fd->mipmaps && !img->has_mipmaps()) {
+-					img = tex.image->duplicate();
++				// vortex: font-atlas-upload-race (godot#126109). Snapshot a distinct Image handle
++				// for the render thread so later tex.image->ptrw() writes fork via CowData.
++				Ref<Image> img = tex.image.is_valid() ? Ref<Image>(tex.image->duplicate()) : Ref<Image>();
++				if (fd->mipmaps && img.is_valid() && !img->has_mipmaps()) {
+ 					img->generate_mipmaps();
+ 				}
+ 				if (tex.texture.is_null()) {
+@@ -2504,13 +2507,14 @@ Size2 TextServerFallback::_font_get_glyph_texture_size(const RID &p_font_rid, co
+ 		if (fgl.texture_idx != -1) {
+ 			if (ffsd->textures[fgl.texture_idx].dirty) {
+ 				ShelfPackTexture &tex = ffsd->textures.write[fgl.texture_idx];
+-				Ref<Image> img = tex.image;
+-				if (fgl.from_svg) {
++				if (fgl.from_svg && tex.image.is_valid()) {
+ 					// Same as the "fix alpha border" process option when importing SVGs
+-					img->fix_alpha_edges();
++					tex.image->fix_alpha_edges();
+ 				}
+-				if (fd->mipmaps && !img->has_mipmaps()) {
+-					img = tex.image->duplicate();
++				// vortex: font-atlas-upload-race (godot#126109). Snapshot a distinct Image handle
++				// for the render thread so later tex.image->ptrw() writes fork via CowData.
++				Ref<Image> img = tex.image.is_valid() ? Ref<Image>(tex.image->duplicate()) : Ref<Image>();
++				if (fd->mipmaps && img.is_valid() && !img->has_mipmaps()) {
+ 					img->generate_mipmaps();
+ 				}
+ 				if (tex.texture.is_null()) {
+@@ -2935,13 +2939,14 @@ void TextServerFallback::_font_draw_glyph(const RID &p_font_rid, const RID &p_ca
+ 			if (RenderingServer::get_singleton() != nullptr) {
+ 				if (ffsd->textures[fgl.texture_idx].dirty) {
+ 					ShelfPackTexture &tex = ffsd->textures.write[fgl.texture_idx];
+-					Ref<Image> img = tex.image;
+-					if (fgl.from_svg) {
++					if (fgl.from_svg && tex.image.is_valid()) {
+ 						// Same as the "fix alpha border" process option when importing SVGs
+-						img->fix_alpha_edges();
++						tex.image->fix_alpha_edges();
+ 					}
+-					if (fd->mipmaps && !img->has_mipmaps()) {
+-						img = tex.image->duplicate();
++					// vortex: font-atlas-upload-race (godot#126109). Snapshot a distinct Image handle
++					// for the render thread so later tex.image->ptrw() writes fork via CowData.
++					Ref<Image> img = tex.image.is_valid() ? Ref<Image>(tex.image->duplicate()) : Ref<Image>();
++					if (fd->mipmaps && img.is_valid() && !img->has_mipmaps()) {
+ 						img->generate_mipmaps();
+ 					}
+ 					if (tex.texture.is_null()) {
+@@ -3081,9 +3086,10 @@ void TextServerFallback::_font_draw_glyph_outline(const RID &p_font_rid, const R
+ 			if (RenderingServer::get_singleton() != nullptr) {
+ 				if (ffsd->textures[fgl.texture_idx].dirty) {
+ 					ShelfPackTexture &tex = ffsd->textures.write[fgl.texture_idx];
+-					Ref<Image> img = tex.image;
+-					if (fd->mipmaps && !img->has_mipmaps()) {
+-						img = tex.image->duplicate();
++					// vortex: font-atlas-upload-race (godot#126109). Snapshot a distinct Image handle
++					// for the render thread so later tex.image->ptrw() writes fork via CowData.
++					Ref<Image> img = tex.image.is_valid() ? Ref<Image>(tex.image->duplicate()) : Ref<Image>();
++					if (fd->mipmaps && img.is_valid() && !img->has_mipmaps()) {
+ 						img->generate_mipmaps();
+ 					}
+ 					if (tex.texture.is_null()) {

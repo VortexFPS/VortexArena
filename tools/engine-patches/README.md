@@ -95,7 +95,7 @@ no step at all, with every job still green.
   has no binary marker and could not have one. A genuine upstream candidate; drop it if Godot takes it.
   See `planning/ppc64le-port-2026-08-19.md`.
 
-- **godot-4.6.3-hinted-glyph-advance.patch** (2026-10-08, **not yet in a published template**) - in both
+- **godot-4.6.3-hinted-glyph-advance.patch** (2026-10-08, template `vortex3`) - in both
   text servers' `_ensure_glyph` (`modules/text_server_adv`, `modules/text_server_fb`), a fully hinted
   outline glyph takes its horizontal advance from the glyph FreeType just loaded instead of from
   `FT_Get_Advance`. For a CFF font (Xolonium, the game's main face) `FT_Get_Advance` takes FreeType's
@@ -107,6 +107,19 @@ no step at all, with every job still green.
   adds no symbol or string. Verify behaviourally: run the game once with `VORTEX_FONT_PROBE=<file>`
   (`game/text/DpText.cs` writes every advance the engine returns) and compare against DarkPlaces'
   FreeType. A real upstream bug candidate.
+
+- **godot-4.6.3-font-atlas-upload-race.patch** (2026-12-12, template `vortex3`) — fixes
+  [godotengine/godot#126109](https://github.com/godotengine/godot/issues/126109) in both text servers
+  (`modules/text_server_adv/text_server_adv.cpp`, `modules/text_server_fb/text_server_fb.cpp`):
+  every glyph-atlas upload site (`_font_set_texture_image`, `_font_get_glyph_texture_rid`,
+  `_font_get_glyph_texture_size`, `_font_draw_glyph`, `_font_draw_glyph_outline`) now hands
+  `ImageTexture::create_from_image` / `update` a distinct `tex.image->duplicate()` wrapper (O(1)
+  `CowData` refcount bump) instead of aliasing `tex.image` directly. Under `thread_model=2` (separate
+  render thread), passing `tex.image` directly raced with the next glyph's `tex.image->ptrw()` calling
+  `CowData::_copy_to_new_buffer_exact()` (transiently setting `_ptr = nullptr` / `size = 0`), producing
+  `_texture_2d_update: p_image->is_empty()` and `Required size (131072) != supplied size (0)` errors on
+  Vulkan (and a fatal OOB crash in GLES3). Cross-platform (`modules/`), no binary marker; verify
+  behaviourally under `thread_model=2`.
 
 ## Rebuilding the template
 

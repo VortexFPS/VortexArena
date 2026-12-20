@@ -131,6 +131,14 @@ public partial class EffectSystem : Node3D
     /// <see cref="Font"/> and to source effectinfo.txt straight from the mounted VFS.</summary>
     public Func<string, Texture2D?>? TextureLoader { get; set; }
 
+    /// <summary>Optional CPU image loader (e.g. <c>AssetSystem.LoadImage</c>) so <see cref="ParticleFont"/>
+    /// avoids uploading the atlas to GPU only to stall on a synchronous <c>Texture2D.GetImage()</c> readback.</summary>
+    public Func<string, Image?>? ImageLoader { get; set; }
+
+    /// <summary>Optional pre-loaded original/authored particle fonts prepared off-thread during map load.</summary>
+    public ParticleFont? PreloadedOriginalFont { get; set; }
+    public ParticleFont? PreloadedAuthoredFont { get; set; }
+
     /// <summary>Host-supplied text loader (e.g. <c>VirtualFileSystem.ReadText</c>) — reads effectinfo.txt and
     /// the particlefont UV table from the mounted content packs.</summary>
     public Func<string, string?>? VfsTextLoader { get; set; }
@@ -259,6 +267,18 @@ public partial class EffectSystem : Node3D
         catch (Exception ex) { GD.PushWarning($"[DecalSplats] SetGeometry failed: {ex.Message}"); }
     }
 
+    public void SetPreparedDecalGeometry(DecalSplats.PreparedGeometry? prepared, VortexArena.Formats.Bsp.BspData bsp)
+    {
+        if (Splats is null)
+            return;
+        if (prepared is not null)
+        {
+            try { Splats.ApplyPreparedGeometry(prepared); return; }
+            catch (Exception ex) { GD.PushWarning($"[DecalSplats] ApplyPreparedGeometry failed: {ex.Message}"); }
+        }
+        SetDecalGeometry(bsp);
+    }
+
     /// <summary>
     /// Optional host-supplied model loader (e.g. <c>AssetLoader.LoadModel</c>) shared with the casing and
     /// gib systems so they can render the real brass/limb meshes from the mounted content. When unset they
@@ -276,7 +296,7 @@ public partial class EffectSystem : Node3D
     }
     private Func<string, Node3D?>? _modelLoader;
     private static readonly StringName FireballOpacity = "fireball_opacity";
-    private Shader? _fireballShader;
+    private static Shader? _fireballShader;
     private readonly List<(Md3Morph Model, ShaderMaterial Material, float FinalScale, float? Age)> _fireballBlasts = new();
 
     public void Spawn(FireballBlastEffect effect)
@@ -299,6 +319,67 @@ public partial class EffectSystem : Node3D
         model.Visible = false;
         AddChild(model);
         _fireballBlasts.Add((model, material, finalScale, null));
+    }
+
+    // Pin primed materials so Godot's ref-counted BaseMaterial3D::shader_map / ParticleProcessMaterial::shader_map
+    // never drops their compiled shaders before warm.fx.bursts and warm.projectiles consume them.
+    private static readonly List<Resource> _primedMaterials = new();
+
+    /// <summary>Off-thread safe: pre-compile shared static shaders, particle process material shaders, and
+    /// warmup color ramps so <see cref="BuildWarmupInstances"/> never stalls compiling them on main.</summary>
+    internal static void PrimeSharedShaders(Texture2D? whiteTex = null)
+    {
+        Shader fireball = _fireballShader ??= new Shader
+        {
+            Code = PlayerSkinShader.Code.Replace("void fragment() {",
+                "uniform float fireball_opacity;\nvoid fragment() {\n    ALPHA = fireball_opacity;"),
+        };
+        // Trigger shader uniform parsing off-thread so the first BuildFireballSphere() never stalls.
+        var primeFb = new ShaderMaterial { Shader = fireball };
+        primeFb.SetShaderParameter(FireballOpacity, FireballBlastEffect.PeakAlpha);
+
+        lock (_primedMaterials)
+        {
+            if (_primedMaterials.Count > 0)
+                return;
+            _primedMaterials.Add(primeFb);
+
+            // Pre-warm Godot's built-in ParticleProcessMaterial shaders (Sphere + Point) + warmup color ramps
+            // + Mix/Add textured/untextured billboard StandardMaterial3D shader permutations off-thread and pin
+            // them so warm.fx.bursts and warm.projectiles hit Godot's shader_map directly.
+            foreach (EffectClass kind in new[] { EffectClass.Smoke, EffectClass.Explosion })
+            {
+                var pm = new ParticleProcessMaterial
+                {
+                    Color = Colors.White,
+                    EmissionShape = ParticleProcessMaterial.EmissionShapeEnum.Sphere,
+                    EmissionSphereRadius = kind == EffectClass.Smoke ? 6f : 2f,
+                };
+                ApplyColorRamp(pm, kind, DefaultTint(kind, string.Empty).Color);
+                _ = pm.GetRid();
+                _primedMaterials.Add(pm);
+
+                bool additive = kind == EffectClass.Explosion;
+                var std = new StandardMaterial3D
+                {
+                    ShadingMode = BaseMaterial3D.ShadingModeEnum.Unshaded,
+                    Transparency = BaseMaterial3D.TransparencyEnum.Alpha,
+                    BlendMode = additive ? BaseMaterial3D.BlendModeEnum.Add : BaseMaterial3D.BlendModeEnum.Mix,
+                    BillboardMode = BaseMaterial3D.BillboardModeEnum.Particles,
+                    BillboardKeepScale = true,
+                    VertexColorUseAsAlbedo = true,
+                    AlbedoColor = Colors.White,
+                    DisableReceiveShadows = true,
+                };
+                if (whiteTex is not null)
+                {
+                    std.AlbedoTexture = whiteTex;
+                    std.TextureFilter = BaseMaterial3D.TextureFilterEnum.Linear;
+                }
+                _ = std.GetRid();
+                _primedMaterials.Add(std);
+            }
+        }
     }
 
     private (Md3Morph Model, ShaderMaterial Material)? BuildFireballSphere()
@@ -372,7 +453,22 @@ public partial class EffectSystem : Node3D
         AddChild(Sdf);
         Router = new ParticleRouter(FaithfulParticles, ModernParticles, Styles, Sdf) { Cvars = clientCvars };
 
+        // Disable Godot _Process on child renderers; EffectSystem.TickChildren (driven from ClientWorld's
+        // central C# pump) ticks them directly in exact tree order with zero native->managed crossings.
+        Casings.SetProcess(false);
+        Gibs.SetProcess(false);
+        FaithfulParticles.SetProcess(false);
+        Splats.SetProcess(false);
+
         RegisterDevCommands();
+    }
+
+    public void TickChildren(double delta)
+    {
+        Casings.TickFrame(delta);
+        Gibs.TickFrame(delta);
+        FaithfulParticles.Advance(delta);
+        Splats.TickFrame(delta);
     }
 
     /// <summary>
@@ -427,11 +523,13 @@ public partial class EffectSystem : Node3D
     public void Warmup()
     {
         EnsureInfoLoaded();
-        // Pre-crop the particlefont cells the common bursts use (smoke/dust 0-7, scorch/bullet decals 8-15,
-        // blood decals 16-23, blood drops 24-31, ring 32, sparkle 38-46, fire/flame 48-55, white dot 63,
-        // electro bolts 70-74). Cell()/DecalCell() cache per index, so the first real explosion/muzzleflash/
-        // blood burst no longer pays the GetRegion + ImageTexture.CreateFromImage crop on its frame.
-        if (Font?.Loaded == true)
+        // When the dual-system Router + FaithfulParticles are active in faithful mode (cl_particles_modern == 0),
+        // FaithfulParticleRenderer and DecalSplats sample Font.AtlasTexture directly via normalized UV rects —
+        // individual cropped cell textures are only needed for the two fallback burst warmup cells (0 & 48,
+        // already pre-cropped off-thread). Only eagerly crop 0..74 cells + 0..23 decals in legacy/modern modes.
+        int mode = (int)VortexArena.Game.Menu.MenuState.Cvars.GetFloat(ParticleCvars.Modern);
+        bool needPerCellWarmup = Router is null || FaithfulParticles is null || mode != 0;
+        if (needPerCellWarmup && Font?.Loaded == true)
         {
             for (int i = 0; i <= 74; i++)
             {
@@ -465,26 +563,47 @@ public partial class EffectSystem : Node3D
         EnsureInfoLoaded();
         var list = new List<Node3D>();
 
-        // One heuristic burst per class (Explosiveness handled inside BuildBurst; a small forward velocity so the
-        // directional emitters build their cones). Covers the StandardMaterial3D mix/add draw pipelines.
-        foreach (EffectClass kind in System.Enum.GetValues<EffectClass>())
+        // One heuristic burst per distinct blend pipeline (or every class when legacy mode is active).
+        // When Router + FaithfulParticles are active, every effectinfo effect routes through the persistent
+        // MultiMesh backends below; all 12 heuristic fallback classes share only two GPU pipelines
+        // (StandardMaterial3D Mix vs Add), so warming one Mix (Smoke) and one Add (Explosion) covers 100%
+        // of fallback shader pipelines without 10 redundant cell-crop / GradientTexture1D GPU uploads.
+        if (Router is not null && FaithfulParticles is not null)
         {
-            if (kind == EffectClass.Beam) continue; // beams draw via BeamRenderer, warmed separately
-            Tint tint = DefaultTint(kind, string.Empty);
-            list.Add(BuildBurst(kind, Vector3.Zero, new Vector3(0f, 50f, 0f), 1, tint));
+            using (LoadTimeline.Phase("warm.fx.bursts"))
+            foreach (EffectClass kind in new[] { EffectClass.Smoke, EffectClass.Explosion })
+            {
+                Tint tint = DefaultTint(kind, string.Empty);
+                list.Add(BuildBurst(kind, Vector3.Zero, new Vector3(0f, 50f, 0f), 1, tint, deterministicWarmupCell: true));
+            }
+        }
+        else
+        {
+            foreach (EffectClass kind in System.Enum.GetValues<EffectClass>())
+            {
+                if (kind == EffectClass.Beam) continue; // beams draw via BeamRenderer, warmed separately
+                Tint tint = DefaultTint(kind, string.Empty);
+                list.Add(BuildBurst(kind, Vector3.Zero, new Vector3(0f, 50f, 0f), 1, tint));
+            }
         }
 
         // A curated set of real effectinfo bursts (detached) so their specific draw materials — the growth
         // ShaderMaterial, the InvMod/Sub blend, velocity-aligned sparks — and process pipelines compile too.
-        foreach (string name in WarmupEffectNames)
+        // When Router + FaithfulParticles are active, every effectinfo effect routes through the persistent
+        // MultiMesh faithful/modern backends (warmed right below) and legacy BuildFromInfo GpuParticles3D
+        // nodes are never spawned at runtime — skip building ~60 unused GpuParticles3D trees.
+        if (Router is null || FaithfulParticles is null)
         {
-            Effect? eff = ResolveEffect(name);
-            IReadOnlyList<EffectInfoEmitter>? blocks = LookupInfo(name, eff);
-            if (blocks is null || blocks.Count == 0)
-                continue;
-            Node3D? built = BuildFromInfo(blocks, NVec3.Zero, NVec3.Zero, 1, null, isTrail: false, attach: false);
-            if (built is not null)
-                list.Add(built);
+            foreach (string name in WarmupEffectNames)
+            {
+                Effect? eff = ResolveEffect(name);
+                IReadOnlyList<EffectInfoEmitter>? blocks = LookupInfo(name, eff);
+                if (blocks is null || blocks.Count == 0)
+                    continue;
+                Node3D? built = BuildFromInfo(blocks, NVec3.Zero, NVec3.Zero, 1, null, isTrail: false, attach: false);
+                if (built is not null)
+                    list.Add(built);
+            }
         }
 
         // (§11 R1) The FAITHFUL path's pipelines — the default backend since the dual-system merge, and
@@ -501,9 +620,14 @@ public partial class EffectSystem : Node3D
         // → a synchronous SURFACE compile (the residual a RenderDoc capture pinned to the MD3-entity class). Their
         // BuildWarmupInstances() warms exactly what plays — the real MD3/IQM limb+brass once the host wires their
         // ModelLoader, the generated fallback otherwise — via the same BuildMesh factory the live spawn uses.
-        if (Gibs is not null) list.AddRange(Gibs.BuildWarmupInstances());
-        if (Casings is not null) list.AddRange(Casings.BuildWarmupInstances());
-        if (BuildFireballSphere() is { } fireballSphere) list.Add(fireballSphere.Model);
+        if (Gibs is not null)
+            using (LoadTimeline.Phase("warm.fx.gibs"))
+                list.AddRange(Gibs.BuildWarmupInstances());
+        if (Casings is not null)
+            using (LoadTimeline.Phase("warm.fx.casings"))
+                list.AddRange(Casings.BuildWarmupInstances());
+        using (LoadTimeline.Phase("warm.fx.fireball"))
+            if (BuildFireballSphere() is { } fireballSphere) list.Add(fireballSphere.Model);
 
         // One representative effect flash so the warm viewport renders with a clustered OmniLight active.
         // (The live fx-light pool itself is seeded by the BuildFromInfo warm bursts above — their
@@ -534,12 +658,20 @@ public partial class EffectSystem : Node3D
 
         _usingOriginalAssets = original;
         if (original)
-            _originalFont ??= ParticleFont.Load(TextureLoader, VfsTextLoader, EffectInfo.OriginalRoot);
+        {
+            _originalFont ??= PreloadedOriginalFont
+                ?? (ImageLoader is not null
+                    ? ParticleFont.LoadFromImage(ImageLoader, VfsTextLoader, EffectInfo.OriginalRoot)
+                    : ParticleFont.Load(TextureLoader, VfsTextLoader, EffectInfo.OriginalRoot));
+        }
 
         EffectInfo? pinned = original ? EffectInfo.GetShared(EffectInfo.OriginalVPath, VfsTextLoader) : null;
         bool usePinnedPair = pinned?.Loaded == true && _originalFont?.Loaded == true;
         Info = usePinnedPair ? pinned! : EffectInfo.GetShared(EffectInfo.DefaultVPath, VfsTextLoader);
-        Font = usePinnedPair ? _originalFont : (_authoredFont ??= ParticleFont.Load(TextureLoader, VfsTextLoader));
+        Font = usePinnedPair ? _originalFont : (_authoredFont ??= PreloadedAuthoredFont
+            ?? (ImageLoader is not null
+                ? ParticleFont.LoadFromImage(ImageLoader, VfsTextLoader)
+                : ParticleFont.Load(TextureLoader, VfsTextLoader)));
 
         // Faithful particles and projected splats store cell indices. Reset those pools when the atlas
         // changes so effects emitted with one UV table never sample the other.
@@ -1072,10 +1204,10 @@ public partial class EffectSystem : Node3D
     /// nodes are freshly <c>new</c>'d and never enter the pool (different ownership/lifecycle — see those
     /// callers). When false this is byte-identical to the original <c>new GpuParticles3D</c> + configure.
     /// </summary>
-    private Node3D BuildBurst(EffectClass kind, Vector3 pos, Vector3 vel, int count, Tint tint, bool pool = false)
+    private Node3D BuildBurst(EffectClass kind, Vector3 pos, Vector3 vel, int count, Tint tint, bool pool = false, bool deterministicWarmupCell = false)
     {
         GpuParticles3D particles = pool ? AcquireBurst(kind, tint) : new GpuParticles3D();
-        ConfigureBurst(particles, kind, pos, vel, count, tint, pool);
+        ConfigureBurst(particles, kind, pos, vel, count, tint, pool, deterministicWarmupCell);
         return particles;
     }
 
@@ -1087,7 +1219,7 @@ public partial class EffectSystem : Node3D
     /// keeping a single divergence-free code path. When <paramref name="pool"/> the node's pool key is recorded
     /// in <see cref="_burstKey"/> so it can later be re-filed by <see cref="ReleaseBurst"/>.
     /// </summary>
-    private void ConfigureBurst(GpuParticles3D particles, EffectClass kind, Vector3 pos, Vector3 vel, int count, Tint tint, bool pool = false)
+    private void ConfigureBurst(GpuParticles3D particles, EffectClass kind, Vector3 pos, Vector3 vel, int count, Tint tint, bool pool = false, bool deterministicWarmupCell = false)
     {
         // Per-class burst tuning: (baseCount, lifetime, speedMin, speedMax, scale, gravityZ, spread).
         (int baseCount, float life, float vMin, float vMax, float scale, float grav, float spread) = kind switch
@@ -1143,7 +1275,7 @@ public partial class EffectSystem : Node3D
         ApplyColorRamp(mat, kind, tint.Color);
         // Reassigning ProcessMaterial/DrawPass1 REPLACES the prior emission shape/velocity/ramp + mesh.
         particles.ProcessMaterial = mat;
-        particles.DrawPass1 = BuildParticleMesh(kind, tint.Color);
+        particles.DrawPass1 = BuildParticleMesh(kind, tint.Color, deterministicWarmupCell);
         // Clear any still-live particles from a prior burst (GPU buffer) AFTER mat/mesh are assigned and BEFORE
         // re-arming emission, so a reused node never spits leftover particles from its previous direction.
         particles.Restart();
@@ -1271,15 +1403,19 @@ public partial class EffectSystem : Node3D
     {
         bool warm = kind is EffectClass.Explosion or EffectClass.Fire or EffectClass.MuzzleFlash;
         var key = new RampKey(0, baseColor.ToRgba32(), warm ? 1u : 0u, 0f, 0f);
-        if (!_rampCache.TryGetValue(key, out GradientTexture1D? tex) || !GodotObject.IsInstanceValid(tex))
+        GradientTexture1D? tex;
+        lock (_rampCache)
         {
-            var ramp = new Gradient();
-            ramp.SetColor(0, warm ? new Color(1f, 1f, 0.85f, 1f) : baseColor);
-            ramp.AddPoint(0.5f, baseColor);
-            // End transparent (and darker for warm classes, like smoke cooling out of a fireball).
-            Color end = warm ? new Color(0.2f, 0.18f, 0.18f, 0f) : new Color(baseColor.R, baseColor.G, baseColor.B, 0f);
-            ramp.SetColor(ramp.GetPointCount() - 1, end);
-            _rampCache[key] = tex = new GradientTexture1D { Gradient = ramp };
+            if (!_rampCache.TryGetValue(key, out tex) || !GodotObject.IsInstanceValid(tex))
+            {
+                var ramp = new Gradient();
+                ramp.SetColor(0, warm ? new Color(1f, 1f, 0.85f, 1f) : baseColor);
+                ramp.AddPoint(0.5f, baseColor);
+                // End transparent (and darker for warm classes, like smoke cooling out of a fireball).
+                Color end = warm ? new Color(0.2f, 0.18f, 0.18f, 0f) : new Color(baseColor.R, baseColor.G, baseColor.B, 0f);
+                ramp.SetColor(ramp.GetPointCount() - 1, end);
+                _rampCache[key] = tex = new GradientTexture1D { Gradient = ramp };
+            }
         }
         mat.ColorRamp = tex;
     }
@@ -1288,16 +1424,19 @@ public partial class EffectSystem : Node3D
     private static GradientTexture1D SharedInitialRamp(uint color0, uint color1)
     {
         var key = new RampKey(1, color0, color1, 0f, 0f);
-        if (!_rampCache.TryGetValue(key, out GradientTexture1D? tex) || !GodotObject.IsInstanceValid(tex))
+        lock (_rampCache)
         {
-            Color c0 = new Color(((color0 >> 16) & 0xFF) / 255f, ((color0 >> 8) & 0xFF) / 255f, (color0 & 0xFF) / 255f);
-            Color c1 = new Color(((color1 >> 16) & 0xFF) / 255f, ((color1 >> 8) & 0xFF) / 255f, (color1 & 0xFF) / 255f);
-            var initGrad = new Gradient();
-            initGrad.SetColor(0, c0);
-            initGrad.SetColor(1, c1);
-            _rampCache[key] = tex = new GradientTexture1D { Gradient = initGrad };
+            if (!_rampCache.TryGetValue(key, out GradientTexture1D? tex) || !GodotObject.IsInstanceValid(tex))
+            {
+                Color c0 = new Color(((color0 >> 16) & 0xFF) / 255f, ((color0 >> 8) & 0xFF) / 255f, (color0 & 0xFF) / 255f);
+                Color c1 = new Color(((color1 >> 16) & 0xFF) / 255f, ((color1 >> 8) & 0xFF) / 255f, (color1 & 0xFF) / 255f);
+                var initGrad = new Gradient();
+                initGrad.SetColor(0, c0);
+                initGrad.SetColor(1, c1);
+                _rampCache[key] = tex = new GradientTexture1D { Gradient = initGrad };
+            }
+            return tex;
         }
-        return tex;
     }
 
     // Per-(class, sprite) cache of the heuristic draw mesh+material. The mesh+material is a pure function of
@@ -1310,10 +1449,10 @@ public partial class EffectSystem : Node3D
 
     /// <summary>The billboard mesh each particle draws: a small unshaded quad tinted to the class and (when the
     /// atlas is mounted) textured with a representative particlefont sprite for that family. Cached + shared.</summary>
-    private Mesh BuildParticleMesh(EffectClass kind, Color color)
+    private Mesh BuildParticleMesh(EffectClass kind, Color color, bool deterministicFirstCell = false)
     {
         (int t0, int t1) = HeuristicTex(kind);
-        Texture2D? sprite = Font?.CellInRange(t0, t1);
+        Texture2D? sprite = deterministicFirstCell ? Font?.Cell(t0) : Font?.CellInRange(t0, t1);
         var key = (kind, sprite is null ? 0UL : sprite.GetInstanceId());
         if (_heurMeshCache.TryGetValue(key, out Mesh? cachedMesh))
             return cachedMesh;
@@ -2146,13 +2285,17 @@ public partial class EffectSystem : Node3D
         float aEnd = info.AlphaFade > 0f ? 0f : a1;
 
         var key = new RampKey(2, 0, 0, a0, aEnd);
-        if (!_rampCache.TryGetValue(key, out GradientTexture1D? tex) || !GodotObject.IsInstanceValid(tex))
+        GradientTexture1D? tex;
+        lock (_rampCache)
         {
-            var ramp = new Gradient();
-            ramp.SetColor(0, new Color(1f, 1f, 1f, a0));
-            // For additive/blood, fade fully to transparent at the end so the burst dissipates cleanly.
-            ramp.SetColor(1, new Color(1f, 1f, 1f, aEnd));
-            _rampCache[key] = tex = new GradientTexture1D { Gradient = ramp };
+            if (!_rampCache.TryGetValue(key, out tex) || !GodotObject.IsInstanceValid(tex))
+            {
+                var ramp = new Gradient();
+                ramp.SetColor(0, new Color(1f, 1f, 1f, a0));
+                // For additive/blood, fade fully to transparent at the end so the burst dissipates cleanly.
+                ramp.SetColor(1, new Color(1f, 1f, 1f, aEnd));
+                _rampCache[key] = tex = new GradientTexture1D { Gradient = ramp };
+            }
         }
         mat.ColorRamp = tex;
     }
@@ -2390,14 +2533,75 @@ public partial class EffectSystem : Node3D
         _liveFxLights.Add(l);
     }
 
-    /// <summary>Advance transient model effects and release expired lights to their pool.</summary>
-    public override void _Process(double delta)
+    private readonly struct ScheduledFreeEntry
     {
+        public readonly Node Node;
+        public readonly float ExpireAt;
+        public ScheduledFreeEntry(Node node, float expireAt) { Node = node; ExpireAt = expireAt; }
+    }
+
+    private readonly struct ScheduledReleaseEntry
+    {
+        public readonly GpuParticles3D Node;
+        public readonly float ExpireAt;
+        public ScheduledReleaseEntry(GpuParticles3D node, float expireAt) { Node = node; ExpireAt = expireAt; }
+    }
+
+    private readonly List<ScheduledFreeEntry> _scheduledFrees = new(32);
+    private readonly List<ScheduledReleaseEntry> _scheduledReleases = new(32);
+    private float _effectClock;
+    private float _burstScale = 1f;
+
+    // A burst is either one emitter or a parent with one emitter per effectinfo layer.
+    private static void SetBurstSpeed(Node node, float scale)
+    {
+        if (!GodotObject.IsInstanceValid(node)) return;
+        if (node is GpuParticles3D single)
+            single.SpeedScale = scale;
+        else
+            for (int i = node.GetChildCount() - 1; i >= 0; i--)
+                if (node.GetChild(i) is GpuParticles3D layer)
+                    layer.SpeedScale = scale;
+    }
+
+    /// <summary>Advance transient model effects and release expired lights/nodes to their pool.</summary>
+    public override void _Process(double delta) => TickFrame(delta);
+
+    /// <summary>Central-pump entry point for transient effects, lights, and scheduled lifetimes.</summary>
+    public void TickFrame(double delta)
+    {
+        float dt = ClientRenderTime.ScaleDelta((float)delta);
+        _effectClock += dt;
+        if (_burstScale != ClientRenderTime.Scale)
+        {
+            _burstScale = ClientRenderTime.Scale;
+            foreach (var entry in _scheduledFrees) SetBurstSpeed(entry.Node, _burstScale);
+            foreach (var entry in _scheduledReleases) SetBurstSpeed(entry.Node, _burstScale);
+        }
+        if (_scheduledFrees.Count > 0)
+        {
+            for (int i = _scheduledFrees.Count - 1; i >= 0; i--)
+            {
+                if (_effectClock < _scheduledFrees[i].ExpireAt) continue;
+                Node node = _scheduledFrees[i].Node;
+                _scheduledFrees.RemoveAt(i);
+                if (GodotObject.IsInstanceValid(node))
+                    node.QueueFree();
+            }
+        }
+        if (_scheduledReleases.Count > 0)
+        {
+            for (int i = _scheduledReleases.Count - 1; i >= 0; i--)
+            {
+                if (_effectClock < _scheduledReleases[i].ExpireAt) continue;
+                GpuParticles3D node = _scheduledReleases[i].Node;
+                _scheduledReleases.RemoveAt(i);
+                ReleaseBurst(node);
+            }
+        }
         if (_fireballBlasts.Count == 0 && _liveFxLights.Count == 0)
             return;
 
-        // The CSQC effect clock follows game time, including slow motion and pause.
-        float dt = ClientRenderTime.ScaleDelta((float)delta);
         for (int i = _fireballBlasts.Count - 1; i >= 0; i--)
         {
             var blast = _fireballBlasts[i];
@@ -2471,39 +2675,31 @@ public partial class EffectSystem : Node3D
         }
     }
 
-    /// <summary>Queue the node for removal after <paramref name="seconds"/> (one-shot particles are done by then).</summary>
+    /// <summary>Queue the node for removal after <paramref name="seconds"/> (one-shot particles are done by then).
+    /// Uses a pre-allocated struct list ticked by <see cref="TickFrame"/> instead of per-effect SceneTreeTimer
+    /// Godot objects + delegate closures (zero allocations in combat bursts).</summary>
     private void ScheduleFree(Node node, float seconds)
     {
-        // The node has already been AddChild'd to this system; if the system is in the tree the child is too.
-        SceneTree? tree = IsInsideTree() ? GetTree() : node.GetTree();
-        if (tree is null)
+        if (!IsInsideTree() && node.GetTree() is null)
         {
-            // Not in the tree yet (effect spawned before the system was added) — free on a fixed safety net.
             node.QueueFree();
             return;
         }
-        SceneTreeTimer timer = tree.CreateTimer(seconds);
-        timer.Timeout += () =>
-        {
-            if (GodotObject.IsInstanceValid(node))
-                node.QueueFree();
-        };
+        if (_burstScale != 1f) SetBurstSpeed(node, _burstScale);
+        _scheduledFrees.Add(new ScheduledFreeEntry(node, _effectClock + MathF.Max(0f, seconds)));
     }
 
     /// <summary>(3.2-1) Like <see cref="ScheduleFree"/> but returns the finished burst to the pool instead of
-    /// freeing it. Mirrors ScheduleFree's SceneTreeTimer mechanism; the timeout calls <see cref="ReleaseBurst"/>,
-    /// which is idempotent so a node already released by the Track-cull is handled harmlessly.</summary>
+    /// freeing it, without allocating a SceneTreeTimer or closure per burst.</summary>
     private void ScheduleRelease(GpuParticles3D node, float seconds)
     {
-        SceneTree? tree = IsInsideTree() ? GetTree() : node.GetTree();
-        if (tree is null)
+        if (!IsInsideTree() && node.GetTree() is null)
         {
-            // No tree to time against — fall back to the pooled release immediately (still better than a free).
             ReleaseBurst(node);
             return;
         }
-        SceneTreeTimer timer = tree.CreateTimer(seconds);
-        timer.Timeout += () => ReleaseBurst(node);
+        node.SpeedScale = _burstScale; // pooled nodes can retain a previous speed
+        _scheduledReleases.Add(new ScheduledReleaseEntry(node, _effectClock + MathF.Max(0f, seconds)));
     }
 
     /// <summary>(3.2-1) On teardown, free every idle node still parked in the burst pool. Pooled idle nodes are
@@ -2511,6 +2707,8 @@ public partial class EffectSystem : Node3D
     /// the system leaves the tree (map change / shutdown).</summary>
     public override void _ExitTree()
     {
+        _scheduledFrees.Clear();
+        _scheduledReleases.Clear();
         foreach (Stack<GpuParticles3D> stack in _burstPool.Values)
         {
             while (stack.Count > 0)

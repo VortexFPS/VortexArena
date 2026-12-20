@@ -43,14 +43,17 @@ public partial class MinigameRenderer : Control
         SetAnchorsPreset(LayoutPreset.FullRect);
         MouseFilter = MouseFilterEnum.Ignore;
         Visible = false;
+        SetProcess(false);
     }
 
     /// <summary>Show a session's board (QC: the player activated a minigame). Pass null to hide.</summary>
     public void Show(MinigameSession? session)
     {
         Session = session;
-        Visible = session is not null;
-        MouseFilter = session is not null ? MouseFilterEnum.Stop : MouseFilterEnum.Ignore;
+        bool active = session is not null;
+        Visible = active;
+        SetProcess(active);
+        MouseFilter = active ? MouseFilterEnum.Stop : MouseFilterEnum.Ignore;
         QueueRedraw();
     }
 

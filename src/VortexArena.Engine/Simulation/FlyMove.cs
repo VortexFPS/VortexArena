@@ -1,5 +1,6 @@
 using System.Numerics;
 using VortexArena.Common.Framework;
+using VortexArena.Common.Gameplay;
 using VortexArena.Common.Services;
 using VortexArena.Engine.Collision;
 
@@ -14,6 +15,7 @@ namespace VortexArena.Engine.Simulation;
 public sealed class PhysicsContext
 {
     public ITraceService Trace { get; }
+    public WarpzoneManager? Warpzones { get; set; }
 
     /// <summary>Relink an entity into the broadphase + recompute AbsMin/AbsMax (DP SV_LinkEdict).</summary>
     public Action<Entity> LinkEdict { get; }
@@ -139,6 +141,28 @@ public sealed class PhysicsContext
         Vector3 start = ent.Origin;
         Vector3 end = start + push;
 
+        var zones = Warpzones ?? (Trace as TraceService)?.Warpzones;
+        bool projectileWarp = doTouch && zones is { Zones.Count: > 0 }
+            && ent.MoveType is MoveType.FlyMissile or MoveType.BounceMissile or MoveType.Bounce
+                or MoveType.Toss or MoveType.Fly or MoveType.FlyWorldOnly;
+        Warpzone? lastZone = null;
+
+        // If a projectile already sits behind a linked map warpzone plane (inside the "in" trigger pocket),
+        // warp it into exit space before sweeping so it never collides with hidden pocket walls/backdrops.
+        if (projectileWarp && WarpzoneView.FindCrossedZone(zones!, start) is { Owner: null } insideZone)
+        {
+            var t = insideZone.Transform;
+            if (!zones!.CrossMapPlane(ent, insideZone) || ent.IsFreed)
+            {
+                trace = TraceResult.Miss(ent.Origin);
+                return false;
+            }
+            lastZone = insideZone.Partner;
+            start = ent.Origin;
+            push = t.Rotate(push);
+            end = start + push;
+        }
+
         MoveFilter type = MoveFilterFor(ent);
         trace = Trace.Trace(start, ent.Mins, ent.Maxs, end, type, ent);
 
@@ -160,6 +184,24 @@ public sealed class PhysicsContext
             }
         }
 
+        // A thin trigger can be completely behind the missile by the end of one tick.
+        // Sweep only to the first solid, then trace the unspent displacement in exit space.
+        if (projectileWarp)
+        {
+            for (int depth = 0; depth < WarpzoneTrace.MaxZoneDepth; depth++)
+            {
+                var zone = WarpzoneTrace.FindCrossedZone(zones!, start, trace.EndPos, lastZone, out var hit, mapMovement: true);
+                if (zone is null) break;
+                var t = zone.Transform;
+                ent.Origin = hit;
+                if (!zones!.CrossMapPlane(ent, zone) || ent.IsFreed) return false;
+                lastZone = zone.Partner;
+                start = ent.Origin;
+                end = t.TransformOrigin(end);
+                trace = Trace.Trace(start, ent.Mins, ent.Maxs, end, type, ent);
+            }
+        }
+
         ent.Origin = trace.EndPos;
         ent.OldOrigin = trace.EndPos;
         LinkEdict(ent);
@@ -168,6 +210,7 @@ public sealed class PhysicsContext
         {
             // SV_LinkEdict_TouchAreaGrid — fire SOLID_TRIGGER .touch for every trigger the entity now overlaps.
             TouchAreaGrid(ent);
+            if (ent.IsFreed || ent.Origin != trace.EndPos) return false;
 
             // The blocking impact (the solid we actually hit), DP order. SV_Impact runs against whatever the sweep
             // hit — another entity (trace.Ent) OR the world brush itself. The port's traces report a null trace.Ent

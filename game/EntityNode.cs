@@ -26,6 +26,38 @@ public partial class EntityNode : Node3D, IEntityPresence
     private bool _gameplayVisible = true;
     private bool _pvsVisible = true;
     private bool _effectiveVisible = true;
+    private bool _batchedByMultiMesh;
+    private Transform3D _cachedTransform = Transform3D.Identity;
+    private bool _hasCachedTransform;
+    private int _modelGeneration = 1;
+
+    /// <summary>Monotonic counter bumped whenever child model nodes are attached, swapped, or removed under
+    /// this EntityNode, letting CsqcModelEffects / ClientWorld.Batch validate mesh caches in pure C# with 0
+    /// Godot interop calls.</summary>
+    public int ModelGeneration => _modelGeneration;
+
+    public void BumpModelGeneration() => _modelGeneration++;
+
+    public override void _Notification(int what)
+    {
+        if (what == (int)NotificationChildOrderChanged)
+            _modelGeneration++;
+    }
+
+    /// <summary>Last computed Godot-space transform (pure C# mirror so ClientWorld.Batch and frustum checks
+    /// never pay a Godot <c>Node3D.Transform</c> interop read).</summary>
+    public Transform3D CachedTransform => _hasCachedTransform ? _cachedTransform : Transform;
+
+    /// <summary>When true, every child mesh of this node is hidden and rendered via ClientWorld's MultiMesh
+    /// static batcher, so <see cref="SyncFromEntity"/> updates <see cref="CachedTransform"/> in pure C# and
+    /// skips writing <c>Node3D.Transform</c> across Godot interop. Flipping back to false flushes immediately.</summary>
+    public void SetBatchedByMultiMesh(bool batched)
+    {
+        if (_batchedByMultiMesh == batched) return;
+        _batchedByMultiMesh = batched;
+        if (!batched && _hasCachedTransform)
+            Transform = _cachedTransform;
+    }
 
     /// <summary>Effective render visibility (gameplay AND pvs), mirrored in managed state so the central
     /// drive loop (<see cref="DriveSync"/>) can gate the transform sync without an interop <c>Visible</c> read.</summary>
@@ -112,22 +144,63 @@ public partial class EntityNode : Node3D, IEntityPresence
     // state is a couple of tests a frame instead of one per entity.
     private int _pvsStamp = int.MinValue;
     private System.Numerics.Vector3 _pvsTestedAt;
+    private float _pvsTestedHalf;
     private bool _pvsTestedResult;
+    private int _pvsMeshRadiusGen = -1;
+    private float _pvsMeshRadius;
 
-    /// <summary>True when the cached PVS verdict is still valid for this viewpoint stamp and origin.
+    /// <summary>Cached bounding radius (from this node's origin to the farthest corner of any descendant
+    /// <see cref="MeshInstance3D"/> in local space), recomputed only when <see cref="ModelGeneration"/> changes
+    /// (zero Godot interop on steady-state frames).</summary>
+    public float GetPvsMeshRadius()
+    {
+        if (_pvsMeshRadiusGen == _modelGeneration)
+            return _pvsMeshRadius;
+        _pvsMeshRadiusGen = _modelGeneration;
+        _pvsMeshRadius = MeasureDescendantMeshRadius(this, Transform3D.Identity);
+        return _pvsMeshRadius;
+    }
+
+    private static float MeasureDescendantMeshRadius(Node root, in Transform3D parentTransform)
+    {
+        float reach = 0f;
+        int count = root.GetChildCount();
+        for (int i = 0; i < count; i++)
+        {
+            Node child = root.GetChild(i);
+            Transform3D local = child is Node3D n3 ? parentTransform * n3.Transform : parentTransform;
+            if (child is MeshInstance3D mi && mi.Mesh is { } mesh)
+            {
+                Aabb box = local * mesh.GetAabb();
+                Vector3 center = box.Position + box.Size * 0.5f;
+                float r = center.Length() + box.Size.Length() * 0.5f;
+                if (r > reach) reach = r;
+            }
+            if (child.GetChildCount() > 0)
+            {
+                float sub = MeasureDescendantMeshRadius(child, local);
+                if (sub > reach) reach = sub;
+            }
+        }
+        return reach;
+    }
+
+    /// <summary>True when the cached PVS verdict is still valid for this viewpoint stamp, origin, and half-extent.
     /// <paramref name="moveTolerance"/> is how far the entity may drift before a re-test is required.</summary>
-    public bool TryGetCachedPvs(int stamp, in System.Numerics.Vector3 origin, float moveTolerance, out bool visible)
+    public bool TryGetCachedPvs(int stamp, in System.Numerics.Vector3 origin, float halfExtent, float moveTolerance, out bool visible)
     {
         visible = _pvsTestedResult;
         return _pvsStamp == stamp
+            && halfExtent <= _pvsTestedHalf + 0.01f
             && System.Numerics.Vector3.DistanceSquared(origin, _pvsTestedAt) <= moveTolerance * moveTolerance;
     }
 
-    /// <summary>Record a fresh PVS verdict for this viewpoint stamp + origin.</summary>
-    public void CachePvs(int stamp, in System.Numerics.Vector3 origin, bool visible)
+    /// <summary>Record a fresh PVS verdict for this viewpoint stamp, origin, and half-extent.</summary>
+    public void CachePvs(int stamp, in System.Numerics.Vector3 origin, float halfExtent, bool visible)
     {
         _pvsStamp = stamp;
         _pvsTestedAt = origin;
+        _pvsTestedHalf = halfExtent;
         _pvsTestedResult = visible;
     }
 
@@ -161,19 +234,18 @@ public partial class EntityNode : Node3D, IEntityPresence
             yawDeg += 100f * (time % 3.6f);
         }
 
-        Position = position;
-
-        // One orientation path for every entity, pitched or not: the AngleVectors → Coords.ToGodot columns basis
-        // DarkPlaces' Matrix4x4_CreateFromQuakeEntity builds, including its alias-model pitch reversal
-        // (Coords.EntityBasis). playtest-bugs #76: the old yaw-only shortcut `Rotation.Y = -yaw` was the MIRROR of
-        // this (a Quake yaw θ is +θ about Godot +Y), so every item a mapper turned to 90° faced 270°, and the
-        // carried CTF flag (#7) counter-rotated against its own carry offset. Setting Basis also resets the scale,
-        // which is re-applied just below.
-        Basis = Coords.EntityBasis(new System.Numerics.Vector3(Entity.Angles.X, yawDeg, Entity.Angles.Z), Entity.Model);
+        // Combine Position + Basis + Scale into ONE Transform write (1 Godot interop call instead of 2-3).
+        Basis basis = Coords.EntityBasis(new System.Numerics.Vector3(Entity.Angles.X, yawDeg, Entity.Angles.Z), Entity.Model);
 
         // [T48] Prop scale (QC .scale → Entity.ScaleFactor, models.qc g_model_init). 0 = unset (= 1).
         float s = Entity.ScaleFactor;
         if (s > 0f && System.MathF.Abs(s - 1f) > 0.001f)
-            Scale = new Vector3(s, s, s);
+            basis = basis.Scaled(new Vector3(s, s, s));
+
+        var xform = new Transform3D(basis, position);
+        _cachedTransform = xform;
+        _hasCachedTransform = true;
+        if (!_batchedByMultiMesh)
+            Transform = xform;
     }
 }

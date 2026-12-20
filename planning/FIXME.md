@@ -6,7 +6,7 @@ status as work lands. See also [TODO.md](TODO.md) for the active task tracker.
 Status legend: **OPEN** · **INVESTIGATING** · **FIX LANDED (unverified)** · **VERIFIED** · **WONTFIX**
 
 Regression coverage for F02/F04 lives in
-[tests/XonoticGodot.Tests/FixmeRegressionTests.cs](../tests/XonoticGodot.Tests/FixmeRegressionTests.cs).
+[tests/VortexArena.Tests/FixmeRegressionTests.cs](../tests/VortexArena.Tests/FixmeRegressionTests.cs).
 All 1456 tests pass; the build is clean.
 
 ---
@@ -52,7 +52,7 @@ gate — so the local predicted body kept sliding under input.
 
 **Fix:**
 - Added the QC `IS_DEAD` bail to the shared chokepoint
-  [PlayerPhysics.Move](../src/XonoticGodot.Common/Physics/PlayerPhysics.cs) —
+  [PlayerPhysics.Move](../src/VortexArena.Common/Physics/PlayerPhysics.cs) —
   `if (player.DeadState != DeadFlag.No) return;` (covers server, prediction, demo).
 - The prediction carrier is a distinct entity that never learns it died, so
   [NetGame](../game/net/NetGame.cs) now mirrors the authoritative dead state onto the
@@ -89,7 +89,7 @@ and (b) the client owns its view angles (prediction) so the spawn angle never
 reached `_viewAngles`.
 
 **Fix (QC `fixangle`):**
-- [SpawnSystem.PutPlayerInServer](../src/XonoticGodot.Common/Gameplay/Player/SpawnSystem.cs)
+- [SpawnSystem.PutPlayerInServer](../src/VortexArena.Common/Gameplay/Player/SpawnSystem.cs)
   now latches the spawn facing in the QC `.fixangle` channel
   (`p.FixAngle = true; p.FixAngleAngles = sp.Angles;`) — the same field
   teleporters use.
@@ -109,7 +109,7 @@ The CTF state machine worked (scoreboard updated) but the flag entity was a
 headless objective with **no model, no audio, no announcer**, and a carried flag
 didn't move with its carrier.
 
-**Root cause:** [Ctf.cs](../src/XonoticGodot.Common/Gameplay/GameTypes/Ctf.cs) spawned
+**Root cause:** [Ctf.cs](../src/VortexArena.Common/Gameplay/GameTypes/Ctf.cs) spawned
 the flag via `GametypeEntities.SpawnObjective` which **never set `Entity.Model`**
 (→ networked invisible), and never called the (already-wired, already-registered)
 sound/notification systems.

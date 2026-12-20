@@ -254,6 +254,11 @@ public class DarkPlacesRenderTests
         Assert.Contains("ALBEDO = clamp(bg + rgb * (c.a * over)", water);          // blendfunc add, over the water
         Assert.Contains("CAMERA_VISIBLE_LAYERS & uint(" + DpSurfaceShaderGen.WaterRenderSkipBit + ")", water);
         Assert.Contains("float va = COLOR.a;", water);
+        Assert.Contains(DpWaterModel.SafeDistortion, water);
+        Assert.Contains("dp_distort(SCREEN_UV", water);
+        Assert.Contains("dp_distort(rbase, rshift", water);
+        Assert.Contains("scene_depth > FRAGCOORD.z ? bg", water);
+        Assert.DoesNotContain("hint_depth_texture", plain);
     }
 
     [Fact]

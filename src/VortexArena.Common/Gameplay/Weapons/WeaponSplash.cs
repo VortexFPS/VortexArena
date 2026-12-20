@@ -163,13 +163,28 @@ public static class WeaponSplash
                 int hits = 0;
                 Vector3 sample = nearest;
                 Vector3 visibleAccum = Vector3.Zero;
+                bool blastInsideWarpPocket = hit.ToBlastFrame.HasTransform
+                    && WarpzoneTrace.AmbientManager is { Zones.Count: > 0 } wzMgr
+                    && WarpzoneView.FindCrossedZone(wzMgr, center) is not null;
                 for (int c = 0; c < total; c++)
                 {
-                    // [T45] LOS from the (portal-shifted) blast origin, warpzone-aware (QC RadiusDamageForSource
-                    // traces with WarpZone_TraceLine). For a same-room victim this is the plain LOS trace; for a
-                    // far-side victim blastOrg already sits in the victim's frame so the trace stays local.
-                    TraceResult los = Api.Trace.TraceLineWarpzone(blastOrg, sample,
-                        MoveFilter.NoMonsters, inflictor).Trace;
+                    // [T45] LOS from the real blast center through WarpZone_TraceLine (QC RadiusDamageForSource).
+                    // Tracing from the portal-shifted blastOrg starts behind the exit portal — which lands inside
+                    // solid map geometry whenever center is deeper than the exit pocket (e.g. >64u on Stormkeep),
+                    // falsely blocking LOS. If center itself sits behind an entry portal plane, trace locally from
+                    // blastOrg in the exit room instead so the ray starts in open exit airspace.
+                    TraceResult los;
+                    if (hit.ToBlastFrame.HasTransform && !blastInsideWarpPocket)
+                    {
+                        Vector3 sampleInBlastFrame = hit.ToBlastFrame.InverseTransformPoint(sample);
+                        los = Api.Trace.TraceLineWarpzone(center, sampleInBlastFrame,
+                            MoveFilter.NoMonsters, inflictor).Trace;
+                    }
+                    else
+                    {
+                        los = Api.Trace.TraceLineWarpzone(blastOrg, sample,
+                            MoveFilter.NoMonsters, inflictor).Trace;
+                    }
                     if (los.Fraction >= 1f || ReferenceEquals(los.Ent, e))
                     {
                         ++hits;

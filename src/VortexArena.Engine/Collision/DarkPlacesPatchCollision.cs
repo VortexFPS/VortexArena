@@ -67,42 +67,97 @@ public static class DarkPlacesPatchCollision
         List<Brush>[] result = new List<Brush>[models];
         for (int i = 0; i < models; i++) result[i] = new List<Brush>();
         List<Patch> patches = ChoosePatches(bsp, CollisionTolerance);
+        if (patches.Count == 0)
+            return result;
 
-        // Second pass: tessellate, snap, drop degenerate triangles, make the brushes.
-        int triangles = 0;
-        foreach (Patch patch in patches)
+        int[] faceToModel = BuildFaceToModelMap(bsp);
+        var perPatch = new List<Brush>?[patches.Count];
+
+        void BuildOnePatch(int pi)
         {
+            Patch patch = patches[pi];
             BspFace face = bsp.Faces[patch.Face];
             BspTexture texture = bsp.Textures[face.TextureIndex];
             int contents = SuperContents.FromQ3Native(texture.ContentFlags);
             // A triangle of contents nothing can ask for is never hit; it need not exist.
-            if (contents == 0) continue;
+            if (contents == 0) return;
 
             BoundTessellation(patch);
             int finalWidth = DimForTess(patch.XSize, patch.XTess), finalHeight = DimForTess(patch.YSize, patch.YTess);
-            if (finalWidth < 2 || finalHeight < 2 || (long)finalWidth * finalHeight > MaxTessellatedVertices) continue;
-            if (triangles > MaxTriangles) break;
-            float[] vertices = new float[finalWidth * finalHeight * 3];
+            if (finalWidth < 2 || finalHeight < 2 || (long)finalWidth * finalHeight > MaxTessellatedVertices) return;
+
+            int vertLen = finalWidth * finalHeight * 3;
+            int elemLen = (finalWidth - 1) * (finalHeight - 1) * 6;
+            float[] vertices = RentVertices(vertLen);
+            int[] elements = RentElements(elemLen);
             Tessellate(vertices, patch.XSize, patch.YSize, patch.Vertices, patch.XTess, patch.YTess);
-            int[] elements = new int[(finalWidth - 1) * (finalHeight - 1) * 6];
             TriangleElements(elements, finalWidth, finalHeight);
             // Mod_SnapVertices(3, finalvertices, surfacecollisionvertex3f, 1): floor to whole units
-            for (int v = 0; v < vertices.Length; v++) vertices[v] = (float)Math.Floor(vertices[v] * 1.0);
+            for (int v = 0; v < vertLen; v++) vertices[v] = (float)Math.Floor(vertices[v] * 1.0);
 
-            List<Brush> into = result[ModelOfFace(bsp, patch.Face)];
-            for (int t = 0; t + 2 < elements.Length; t += 3)
+            var list = new List<Brush>(elemLen / 3);
+            for (int t = 0; t + 2 < elemLen; t += 3)
             {
                 Vector3 v0 = Vertex(vertices, elements[t]), v1 = Vertex(vertices, elements[t + 1]), v2 = Vertex(vertices, elements[t + 2]);
                 // Mod_RemoveDegenerateTriangles: "a degenerate triangle is one with no width"
                 if (Vector3.Cross(v1 - v0, v2 - v0).LengthSquared() < 0.001f) continue;
                 if (TriangleBrush(v0, v1, v2, contents, texture.SurfaceFlags, texture.ShaderName) is { } brush)
-                {
-                    into.Add(brush);
-                    triangles++;
-                }
+                    list.Add(brush);
             }
+            if (list.Count > 0)
+                perPatch[pi] = list;
+        }
+
+        if (patches.Count >= 8)
+            Parallel.For(0, patches.Count, BuildOnePatch);
+        else
+            for (int pi = 0; pi < patches.Count; pi++) BuildOnePatch(pi);
+
+        // Flatten in exact patch order, preserving DarkPlaces' BIH leaf order and MaxTriangles cap.
+        int triangles = 0;
+        for (int pi = 0; pi < patches.Count; pi++)
+        {
+            if (triangles > MaxTriangles) break;
+            List<Brush>? list = perPatch[pi];
+            if (list is null) continue;
+            List<Brush> into = result[faceToModel[patches[pi].Face]];
+            into.AddRange(list);
+            triangles += list.Count;
         }
         return result;
+    }
+
+    [ThreadStatic] private static float[]? t_tessVerts;
+    [ThreadStatic] private static int[]? t_tessElems;
+
+    private static float[] RentVertices(int needed)
+    {
+        float[]? buf = t_tessVerts;
+        if (buf is null || buf.Length < needed)
+            t_tessVerts = buf = new float[needed];
+        return buf;
+    }
+
+    private static int[] RentElements(int needed)
+    {
+        int[]? buf = t_tessElems;
+        if (buf is null || buf.Length < needed)
+            t_tessElems = buf = new int[needed];
+        return buf;
+    }
+
+    private static int[] BuildFaceToModelMap(BspData bsp)
+    {
+        var map = new int[bsp.Faces.Length];
+        for (int m = 1; m < bsp.Models.Length; m++)
+        {
+            BspModel model = bsp.Models[m];
+            int start = Math.Max(0, model.FirstFace);
+            int end = Math.Min(map.Length, model.FirstFace + model.FaceCount);
+            for (int f = start; f < end; f++)
+                map[f] = m;
+        }
+        return map;
     }
 
     /// <summary>
@@ -119,33 +174,67 @@ public static class DarkPlacesPatchCollision
         (Vector3 Mins, Vector3 Maxs)[] bounds = new (Vector3, Vector3)[bsp.Models.Length];
         for (int m = 0; m < bounds.Length; m++) bounds[m] = (bsp.Models[m].Mins, bsp.Models[m].Maxs);
         if (bounds.Length == 0) return bounds;
-        void Add(int face, Vector3 v)
+
+        int[] faceToModel = BuildFaceToModelMap(bsp);
+        List<Patch> patches = ChoosePatches(bsp, RenderTolerance);
+
+        // Tessellate patches in parallel to compute per-patch finite bounds, then reduce into bounds[].
+        if (patches.Count > 0)
         {
-            int m = ModelOfFace(bsp, face);
-            if (!float.IsFinite(v.X) || !float.IsFinite(v.Y) || !float.IsFinite(v.Z)) return;
-            bounds[m] = (Vector3.Min(bounds[m].Mins, v), Vector3.Max(bounds[m].Maxs, v));
+            var patchBounds = new (bool HasAny, Vector3 Mins, Vector3 Maxs)[patches.Count];
+            void MeasurePatch(int pi)
+            {
+                Patch patch = patches[pi];
+                BoundTessellation(patch);
+                int width = DimForTess(patch.XSize, patch.XTess), height = DimForTess(patch.YSize, patch.YTess);
+                if (width < 2 || height < 2 || (long)width * height > MaxTessellatedVertices) return;
+                int vcount = width * height;
+                float[] vertices = RentVertices(vcount * 3);
+                Tessellate(vertices, patch.XSize, patch.YSize, patch.Vertices, patch.XTess, patch.YTess);
+                Vector3 lo = new(float.PositiveInfinity), hi = new(float.NegativeInfinity);
+                bool any = false;
+                for (int v = 0; v < vcount; v++)
+                {
+                    Vector3 p = Vertex(vertices, v);
+                    if (!float.IsFinite(p.X) || !float.IsFinite(p.Y) || !float.IsFinite(p.Z)) continue;
+                    lo = Vector3.Min(lo, p);
+                    hi = Vector3.Max(hi, p);
+                    any = true;
+                }
+                if (any) patchBounds[pi] = (true, lo, hi);
+            }
+            if (patches.Count >= 8)
+                Parallel.For(0, patches.Count, MeasurePatch);
+            else
+                for (int pi = 0; pi < patches.Count; pi++) MeasurePatch(pi);
+
+            for (int pi = 0; pi < patches.Count; pi++)
+            {
+                if (!patchBounds[pi].HasAny) continue;
+                int m = faceToModel[patches[pi].Face];
+                bounds[m] = (Vector3.Min(bounds[m].Mins, patchBounds[pi].Mins),
+                             Vector3.Max(bounds[m].Maxs, patchBounds[pi].Maxs));
+            }
         }
-        Dictionary<int, Patch> patches = new();
-        foreach (Patch patch in ChoosePatches(bsp, RenderTolerance)) patches[patch.Face] = patch;
+
+        BspVertex[] bspVerts = bsp.Vertices;
         for (int i = 0; i < bsp.Faces.Length; i++)
         {
             BspFace face = bsp.Faces[i];
+            if (face.Type is not (BspFaceType.Flat or BspFaceType.Mesh)) continue;
             if (face.TextureIndex < 0 || face.TextureIndex >= bsp.Textures.Length) continue;
-            if (face.Type == BspFaceType.Patch)
+            if (face.FirstVertex < 0 || (long)face.FirstVertex + face.VertexCount > bspVerts.Length) continue;
+            int m = faceToModel[i];
+            (Vector3 lo, Vector3 hi) = bounds[m];
+            int end = face.FirstVertex + face.VertexCount;
+            for (int v = face.FirstVertex; v < end; v++)
             {
-                if (!patches.TryGetValue(i, out Patch? patch)) continue;
-                BoundTessellation(patch);
-                int width = DimForTess(patch.XSize, patch.XTess), height = DimForTess(patch.YSize, patch.YTess);
-                if (width < 2 || height < 2 || (long)width * height > MaxTessellatedVertices) continue;
-                float[] vertices = new float[width * height * 3];
-                Tessellate(vertices, patch.XSize, patch.YSize, patch.Vertices, patch.XTess, patch.YTess);
-                for (int v = 0; v < width * height; v++) Add(i, Vertex(vertices, v));
+                Vector3 p = bspVerts[v].Position;
+                if (!float.IsFinite(p.X) || !float.IsFinite(p.Y) || !float.IsFinite(p.Z)) continue;
+                lo = Vector3.Min(lo, p);
+                hi = Vector3.Max(hi, p);
             }
-            else if (face.Type is BspFaceType.Flat or BspFaceType.Mesh)
-            {
-                if (face.FirstVertex < 0 || (long)face.FirstVertex + face.VertexCount > bsp.Vertices.Length) continue;
-                for (int v = 0; v < face.VertexCount; v++) Add(i, bsp.Vertices[face.FirstVertex + v].Position);
-            }
+            bounds[m] = (lo, hi);
         }
         return bounds;
     }
@@ -168,7 +257,7 @@ public static class DarkPlacesPatchCollision
     private static List<Patch> ChoosePatches(BspData bsp, float tolerance)
     {
         // First pass (Mod_Q3BSP_LoadFaces' first loop): validate each patch and choose its tessellation.
-        List<Patch> patches = new();
+        List<int> validFaces = new();
         for (int i = 0; i < bsp.Faces.Length; i++)
         {
             BspFace face = bsp.Faces[i];
@@ -178,45 +267,74 @@ public static class DarkPlacesPatchCollision
             // "invalid patchsize"
             if (w > 32767 || h > 32767 || face.VertexCount != w * h || w < 3 || h < 3 || (w & 1) == 0 || (h & 1) == 0 || w * h >= MaxVertices) continue;
             if (face.FirstVertex < 0 || (long)face.FirstVertex + face.VertexCount > bsp.Vertices.Length) continue;
-            Patch patch = new() { Face = i, XSize = w, YSize = h, Vertices = new float[w * h * 3], LodBounds = face.PatchLodBounds };
+            validFaces.Add(i);
+        }
+        if (validFaces.Count == 0)
+            return new List<Patch>();
+
+        var patchArr = new Patch[validFaces.Count];
+        void InitPatch(int idx)
+        {
+            int fi = validFaces[idx];
+            BspFace face = bsp.Faces[fi];
+            int w = face.PatchWidth, h = face.PatchHeight;
+            float[] verts = new float[w * h * 3];
             for (int v = 0; v < w * h; v++)
             {
                 Vector3 p = bsp.Vertices[face.FirstVertex + v].Position;
-                patch.Vertices[v * 3] = p.X;
-                patch.Vertices[v * 3 + 1] = p.Y;
-                patch.Vertices[v * 3 + 2] = p.Z;
+                verts[v * 3] = p.X;
+                verts[v * 3 + 1] = p.Y;
+                verts[v * 3 + 2] = p.Z;
             }
-            // "lower quality collision patches! Same procedure as before, but different cvars";
-            // bound to user settings, then to sanity settings
-            patch.XTess = Math.Clamp(Math.Clamp(TessellationOnX(w, h, patch.Vertices, tolerance), MinTess, MaxTess), 0, 1024);
-            patch.YTess = Math.Clamp(Math.Clamp(TessellationOnY(w, h, patch.Vertices, tolerance), MinTess, MaxTess), 0, 1024);
-            patches.Add(patch);
+            patchArr[idx] = new Patch
+            {
+                Face = fi,
+                XSize = w,
+                YSize = h,
+                Vertices = verts,
+                LodBounds = face.PatchLodBounds,
+                XTess = Math.Clamp(Math.Clamp(TessellationOnX(w, h, verts, tolerance), MinTess, MaxTess), 0, 1024),
+                YTess = Math.Clamp(Math.Clamp(TessellationOnY(w, h, verts, tolerance), MinTess, MaxTess), 0, 1024),
+            };
         }
 
-        // "Fix patches tesselations so that they make no seams": patches of one LOD group that share
-        // an edge take the finer of their two tessellations along it, until nothing changes.
-        bool again;
-        int rounds = 0;
-        do
+        if (validFaces.Count >= 16)
+            Parallel.For(0, validFaces.Count, InitPatch);
+        else
+            for (int idx = 0; idx < validFaces.Count; idx++) InitPatch(idx);
+
+        List<Patch> patches = new(patchArr);
+
+        // "Fix patches tesselations so that they make no seams": group by LodBounds so only patches
+        // in the same LOD group are compared (turns O(P^2) over the whole map into O(sum group^2)).
+        var groups = new Dictionary<(Vector3 Mins, Vector3 Maxs), List<Patch>>();
+        for (int i = 0; i < patches.Count; i++)
         {
-            again = false;
-            for (int i = 0; i < patches.Count; i++)
-                for (int j = i + 1; j < patches.Count; j++)
-                    if (patches[i].SameLodGroup(patches[j]) && AdjustTessellation(patches[i], patches[j])) again = true;
+            if (patches[i].LodBounds is not { } key) continue;
+            if (!groups.TryGetValue(key, out List<Patch>? grp))
+                groups[key] = grp = new List<Patch>(4);
+            grp.Add(patches[i]);
         }
-        while (again && ++rounds < 4096);   // each round raises a tessellation that is bounded by 1024
+
+        foreach (List<Patch> grp in groups.Values)
+        {
+            if (grp.Count < 2) continue;
+            bool again;
+            int rounds = 0;
+            do
+            {
+                again = false;
+                for (int i = 0; i < grp.Count; i++)
+                    for (int j = i + 1; j < grp.Count; j++)
+                        if (AdjustTessellation(grp[i], grp[j])) again = true;
+            }
+            while (again && ++rounds < 4096);
+        }
 
         return patches;
     }
 
     private static Vector3 Vertex(float[] vertices, int index) => new(vertices[index * 3], vertices[index * 3 + 1], vertices[index * 3 + 2]);
-
-    private static int ModelOfFace(BspData bsp, int face)
-    {
-        for (int m = 1; m < bsp.Models.Length; m++)
-            if (face >= bsp.Models[m].FirstFace && face < bsp.Models[m].FirstFace + bsp.Models[m].FaceCount) return m;
-        return 0;
-    }
 
     // ---- curves.c ----------------------------------------------------------------------------------------
 

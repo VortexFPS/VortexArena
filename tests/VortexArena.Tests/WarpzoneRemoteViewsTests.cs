@@ -1,5 +1,7 @@
 using System.Numerics;
+using VortexArena.Common.Framework;
 using VortexArena.Common.Gameplay;
+using VortexArena.Common.Services;
 using VortexArena.Engine.Collision;
 using VortexArena.Engine.Simulation;
 using VortexArena.Formats.Bsp;
@@ -8,6 +10,7 @@ using Xunit;
 
 namespace VortexArena.Tests;
 
+[Collection("GlobalState")]
 public sealed class WarpzoneRemoteViewsTests
 {
     private const string Camera = """
@@ -69,6 +72,76 @@ public sealed class WarpzoneRemoteViewsTests
             Assert.Null(zone.Trigger!.Touch);
         });
         Assert.Equal(new Vector3(4, 5, 6), zones.Zones[0].OutOrigin);
+    }
+
+    [Theory]
+    [InlineData("", true)]
+    [InlineData("trigger_warpzone_reconnect", false)]
+    [InlineData("target_warpzone_reconnect", false)]
+    public void RemotePredictionRequiresMatchingStaticGeometry(string extraClass, bool predictable)
+    {
+        BspData Map(string entrance) => new()
+        {
+            Models = new BspModel[3],
+            Entities = EntityLumpParser.Parse($$"""
+                { "classname" "trigger_warpzone" "model" "*1" "targetname" "destination" "killtarget" "left"
+                  "mins" "-8 -32 -32" "maxs" "{{entrance}}" }
+                { "classname" "trigger_warpzone" "model" "*2" "target" "destination" "killtarget" "right" }
+                { "classname" "target_position" "targetname" "left" "origin" "1 2 3" }
+                { "classname" "target_position" "targetname" "right" "origin" "4 5 6" "angle" "90" }
+                { "classname" "{{extraClass}}" }
+                """),
+        };
+        var surfaces = new SurfaceService(new ModelService());
+        BspData original = Map("8 32 32");
+        BspData changed = Map("10 32 32");
+        var client = BspWarpzoneViews.StaticZones(original, Deathmatch, surfaces);
+        var server = BspWarpzoneViews.StaticZones(original, Deathmatch, surfaces);
+        var different = BspWarpzoneViews.StaticZones(changed, Deathmatch, surfaces);
+        string key = BspWarpzoneViews.PredictionKey(original, server);
+
+        Assert.False(BspWarpzoneViews.EnablePrediction(original, client, ""));
+        Assert.False(BspWarpzoneViews.EnablePrediction(changed, different, key));
+        Assert.Equal(Solid.Not, different.Zones[0].Trigger!.Solid);
+        Assert.Equal(predictable, BspWarpzoneViews.EnablePrediction(original, client, key));
+        Assert.Equal(predictable ? Solid.Trigger : Solid.Not, client.Zones[0].Trigger!.Solid);
+        Assert.Null(client.Zones[0].Trigger!.Touch);
+        Assert.Equal(predictable, BspWarpzoneViews.EnablePrediction(original, client, key));
+        Assert.Equal(2, client.Zones.Count);
+        if (predictable)
+        {
+            server.Zones[0].Moving = true;
+            Assert.Empty(BspWarpzoneViews.PredictionKey(original, server));
+        }
+    }
+
+    [Fact]
+    public void ReplayingACrossingSequenceProducesDeterministicPositionAndWarpFrame()
+    {
+        var manager = new WarpzoneManager();
+        Vector3 exit = new(100, 0, 0);
+        var entrance = manager.Spawn(Vector3.Zero, Vector3.Zero, "left", "right", new(-8), new(8));
+        manager.Spawn(exit, new(0, 180, 0), "right", "left", new(-8), new(8));
+        manager.Link();
+
+        var mover = new Entity { Origin = new(-1, 0, 0) };
+        Assert.True(manager.MovePlayer(mover, new(1, 0, 0), predicted: true));
+        Assert.True(Vector3.Distance(entrance.Transform.TransformOrigin(new(-1, 0, 0)), mover.Origin) < 0.001f);
+        WarpFrame afterCross = mover.WarpFrame;
+        Assert.Equal((byte)1, afterCross.Serial);
+
+        // Replaying the same crossing from the same seed reproduces the exact same WarpFrame and origin,
+        // so NetGame.ApplyWarpFrame sees no duplicate camera pulse when the frame matches.
+        var replayed = new Entity { Origin = new(-1, 0, 0) };
+        Assert.True(manager.MovePlayer(replayed, new(1, 0, 0), predicted: true));
+        Assert.Equal(afterCross, replayed.WarpFrame);
+        Assert.True(Vector3.Distance(mover.Origin, replayed.Origin) < 0.001f);
+
+        // Moving back across the partner plane advances the WarpFrame cleanly and returns to entry space.
+        mover.Origin = exit + Vector3.UnitX;
+        Assert.True(manager.MovePlayer(mover, exit - Vector3.UnitX, predicted: true));
+        Assert.True(Vector3.Distance(Vector3.UnitX, mover.Origin) < 0.001f);
+        Assert.Equal((byte)2, mover.WarpFrame.Serial);
     }
 
     [Fact]

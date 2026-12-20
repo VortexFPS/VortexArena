@@ -39,17 +39,57 @@ public partial class LegacyDrawLayer : Control
     // (0: no cutting), as the other developer aids: an environment variable, for the other arm of a comparison.
     /// <summary>Set by the presentation's developer aid (VORTEX_LEGACY_ABLATE / _TOGGLE "hudchunk"): no cutting.</summary>
     internal static bool ChunkOff;
-    private static readonly int s_chunk = int.TryParse(System.Environment.GetEnvironmentVariable("VORTEX_LEGACY_HUDCHUNK"), out int chunk) ? Math.Clamp(chunk, 0, 4096) : 8;
+    private static readonly int s_chunk = int.TryParse(System.Environment.GetEnvironmentVariable("VORTEX_LEGACY_HUDCHUNK"), out int chunk) ? Math.Clamp(chunk, 0, 4096) : 32;
 
     private readonly List<LegacyDrawSegment> _segments = new();
+    private readonly List<LegacyDrawSegment> _cachedSegments = new();
     private readonly List<LegacyTextRun> _runs = new();
-    private readonly Vector2[] _trianglePoints = new Vector2[3];
-    private readonly Vector2[] _triangleUvs = new Vector2[3];
-    private readonly Color[] _triangleColors = new Color[3];
+    private readonly List<Vector2> _polyPoints = new();
+    private readonly List<Vector2> _polyUvs = new();
+    private readonly List<Color> _polyColors = new();
+    private Vector2[] _polyPointsArr = Array.Empty<Vector2>();
+    private Vector2[] _polyUvsArr = Array.Empty<Vector2>();
+    private Color[] _polyColorsArr = Array.Empty<Color>();
     private CanvasItemMaterial? _additive, _multiply;
     private ShaderMaterial? _doubleMultiply, _screen;
     private readonly List<BackBufferCopy> _copies = new();
     private LegacyCanvas? _source;
+
+    // Cached transparent SubViewport for the blendClass==0 prefix (r_hud_cache 1). On frames where no cached
+    // segment changes, _cacheVp stays Disabled and _cacheBlit composites only the tight non-overlapping HUD
+    // regions with PremultAlpha — zero 2D HUD re-rasterization on static frames and zero center-screen overdraw.
+    private SubViewport? _cacheVp;
+    private LegacyCacheBlit? _cacheBlit;
+    private bool _cacheActive;
+    private Vector2I _lastCacheSize;
+    private int _lastCachedUsed;
+    private int _diagPresentCount;
+    private static readonly bool s_diagLog = System.Environment.GetEnvironmentVariable("VORTEX_GPU_PASSES") == "1";
+
+    private sealed partial class LegacyCacheBlit : Control
+    {
+        public Texture2D? Texture;
+        public readonly List<Rect2> Regions = new();
+        public bool FullScreen;
+
+        public override void _Draw()
+        {
+            if (Texture is null) return;
+            Vector2 sz = Size;
+            if (sz.X <= 0f || sz.Y <= 0f) return;
+            if (FullScreen)
+            {
+                DrawTextureRect(Texture, new Rect2(Vector2.Zero, sz), false);
+                return;
+            }
+            for (int i = 0; i < Regions.Count; i++)
+            {
+                Rect2 r = Regions[i];
+                if (r.Size.X > 0f && r.Size.Y > 0f)
+                    DrawTextureRectRegion(Texture, r, r);
+            }
+        }
+    }
 
     // DRAWFLAG_2XMODULATE is glBlendFunc(GL_DST_COLOR, GL_SRC_COLOR): destination * source * 2. DRAWFLAG_SCREEN
     // is glBlendFunc(GL_ONE_MINUS_DST_COLOR, GL_ONE): destination + source * (1 - destination). Neither is one
@@ -80,6 +120,35 @@ public partial class LegacyDrawLayer : Control
         _doubleMultiply.SetShaderParameter("mode", 0);
         _screen = new ShaderMaterial { Shader = shader };
         _screen.SetShaderParameter("mode", 1);
+
+        string hcRaw = Menu.MenuState.Cvars.GetString("r_hud_cache");
+        _cacheActive = string.IsNullOrWhiteSpace(hcRaw) || Menu.MenuState.Cvars.GetFloat("r_hud_cache") != 0f;
+        if (_cacheActive)
+        {
+            Vector2 sz = Size;
+            _lastCacheSize = new Vector2I(Math.Max(1, (int)MathF.Ceiling(sz.X)), Math.Max(1, (int)MathF.Ceiling(sz.Y)));
+            _cacheVp = new SubViewport
+            {
+                Name = "LegacyHudCacheVp",
+                TransparentBg = true,
+                Disable3D = true,
+                Size = _lastCacheSize,
+                RenderTargetClearMode = SubViewport.ClearMode.Always,
+                RenderTargetUpdateMode = SubViewport.UpdateMode.Once,
+            };
+            AddChild(_cacheVp);
+
+            _cacheBlit = new LegacyCacheBlit
+            {
+                Name = "LegacyHudCacheBlit",
+                MouseFilter = MouseFilterEnum.Ignore,
+                Texture = _cacheVp.GetTexture(),
+                Material = new CanvasItemMaterial { BlendMode = CanvasItemMaterial.BlendModeEnum.PremultAlpha },
+                Visible = false,
+            };
+            _cacheBlit.SetAnchorsAndOffsetsPreset(LayoutPreset.FullRect);
+            AddChild(_cacheBlit);
+        }
     }
 
     /// <summary>Canvas items in use for the last frame presented.</summary>
@@ -103,7 +172,23 @@ public partial class LegacyDrawLayer : Control
     {
         _source = source;
         IReadOnlyList<LegacyDrawCommand> commands = source.DrawList.Commands;
-        int used = 0, clipped = 0, start = 0, currentClass = -1, inStretch = 0;
+
+        bool cacheResized = false;
+        if (_cacheActive && _cacheVp is not null)
+        {
+            var vpSz = new Vector2I(Math.Max(1, (int)MathF.Ceiling(Size.X)), Math.Max(1, (int)MathF.Ceiling(Size.Y)));
+            if (vpSz != _lastCacheSize)
+            {
+                _lastCacheSize = vpSz;
+                _cacheVp.Size = vpSz;
+                cacheResized = true;
+            }
+        }
+
+        int cachedUsed = 0, directUsed = 0, clipped = 0, start = 0, currentClass = -1, inStretch = 0;
+        int cachedEndCmd = 0;
+        bool inCachedPrefix = _cacheActive && _cacheVp is not null;
+        bool cacheDirty = cacheResized;
         Rect2? clip = null, clipAtStart = null, hardClip = null;
         for (int i = 0; i < commands.Count; i++)
         {
@@ -114,7 +199,7 @@ public partial class LegacyDrawLayer : Control
                 // A stretch that clips to one area cannot hold what is drawn under another.
                 if (hardClip is not null && currentClass >= 0)
                 {
-                    if (i > start) Assign(used++, start, i, currentClass, clipAtStart, hardClip, ref clipped);
+                    if (i > start) EmitStretch(start, i, currentClass, clipAtStart, hardClip);
                     start = i + 1;
                     currentClass = -1;
                     hardClip = null;
@@ -123,7 +208,8 @@ public partial class LegacyDrawLayer : Control
                 continue;
             }
             int blend = BlendClass(command.Flags);
-            bool needsHardClip = hardClip is null && clip is { } area && command.Kind == LegacyDrawKind.Text && used < MaxSegments - 2
+            int totalUsed = cachedUsed + directUsed;
+            bool needsHardClip = hardClip is null && clip is { } area && command.Kind == LegacyDrawKind.Text && totalUsed < MaxSegments - 2
                 && TextCrosses(source, command, area);
             if (currentClass < 0)
             {
@@ -133,9 +219,9 @@ public partial class LegacyDrawLayer : Control
                 clipAtStart = clip;
                 if (needsHardClip) hardClip = clip;
             }
-            else if ((blend != currentClass || needsHardClip || (s_chunk > 0 && !ChunkOff && inStretch >= s_chunk && blend < 3 && used < MaxSegments - 32)) && used < MaxSegments - 1)
+            else if ((blend != currentClass || needsHardClip || (s_chunk > 0 && !ChunkOff && inStretch >= s_chunk && blend < 3 && totalUsed < MaxSegments - 32)) && totalUsed < MaxSegments - 1)
             {
-                Assign(used++, start, i, currentClass, clipAtStart, hardClip, ref clipped);
+                EmitStretch(start, i, currentClass, clipAtStart, hardClip);
                 start = i;
                 inStretch = 0;
                 currentClass = blend;
@@ -145,8 +231,21 @@ public partial class LegacyDrawLayer : Control
             }
             inStretch++;
         }
-        if (commands.Count > start && currentClass >= 0) Assign(used++, start, commands.Count, currentClass, clipAtStart, hardClip, ref clipped);
-        for (int i = used; i < _segments.Count; i++)
+        if (commands.Count > start && currentClass >= 0) EmitStretch(start, commands.Count, currentClass, clipAtStart, hardClip);
+
+        // Hide excess cached segments.
+        for (int i = cachedUsed; i < _cachedSegments.Count; i++)
+        {
+            LegacyDrawSegment idle = _cachedSegments[i];
+            if (idle.Start == idle.End && !idle.Visible) continue;
+            idle.Start = idle.End = 0;
+            idle.Visible = false;
+            idle.HasDrawnContent = false;
+            idle.BlendClass = -1;
+            cacheDirty = true;
+        }
+        // Hide excess direct segments.
+        for (int i = directUsed; i < _segments.Count; i++)
         {
             LegacyDrawSegment idle = _segments[i];
             if (idle.Start == idle.End && !idle.Visible) continue;
@@ -156,8 +255,212 @@ public partial class LegacyDrawLayer : Control
             idle.BlendClass = -1;
             _copies[i].Visible = false;
         }
-        SegmentsInUse = used;
+
+        if (_cacheActive && _cacheVp is not null && _cacheBlit is not null)
+        {
+            if (cachedUsed != _lastCachedUsed)
+            {
+                _lastCachedUsed = cachedUsed;
+                cacheDirty = true;
+            }
+            bool showBlit = cachedUsed > 0;
+            if (_cacheBlit.Visible != showBlit)
+                _cacheBlit.Visible = showBlit;
+            if (cacheDirty && showBlit)
+            {
+                _cacheVp.RenderTargetUpdateMode = SubViewport.UpdateMode.Once;
+                RebuildCacheBlitRegions(source, commands, cachedEndCmd);
+                _cacheBlit.QueueRedraw();
+            }
+        }
+
+        SegmentsInUse = cachedUsed + directUsed;
         ClippedSegmentsInUse = clipped;
+
+        if (s_diagLog)
+        {
+            _diagPresentCount++;
+            if (_diagPresentCount is 50 or 120 or 240)
+                GD.Print($"[LegacyDrawLayer f={_diagPresentCount}] cmds={commands.Count} cachedSegs={cachedUsed} directSegs={directUsed} cacheDirty={cacheDirty} regions={_cacheBlit?.Regions.Count ?? 0} full={_cacheBlit?.FullScreen ?? false}");
+        }
+
+        void EmitStretch(int segStart, int segEnd, int segBlend, Rect2? segClipAtStart, Rect2? segHardClip)
+        {
+            if (inCachedPrefix && segBlend == 0)
+            {
+                if (AssignCached(cachedUsed++, segStart, segEnd, segClipAtStart, segHardClip, ref clipped))
+                    cacheDirty = true;
+                cachedEndCmd = segEnd;
+            }
+            else
+            {
+                inCachedPrefix = false;
+                Assign(directUsed++, segStart, segEnd, segBlend, segClipAtStart, segHardClip, ref clipped);
+            }
+        }
+    }
+
+    private bool AssignCached(int index, int start, int end, Rect2? clipAtStart, Rect2? hardClip, ref int clipped)
+    {
+        while (_cachedSegments.Count <= index)
+        {
+            LegacyDrawSegment made = new() { Name = "CachedSegment" + _cachedSegments.Count, Layer = this };
+            _cacheVp!.AddChild(made);
+            _cachedSegments.Add(made);
+        }
+        LegacyDrawSegment segment = _cachedSegments[index];
+        segment.Start = start;
+        segment.End = end;
+        segment.ClipAtStart = clipAtStart;
+        if (hardClip is not null) clipped++;
+
+        ulong content = _source is { } summed ? Summarise(summed, start, end, 0, clipAtStart, hardClip) : 0;
+        if (segment.HasDrawnContent && segment.DrawnContent == content && segment.BlendClass == 0 && segment.Visible)
+        {
+            SegmentsKept++;
+            return false;
+        }
+        segment.DrawnContent = content;
+        segment.HasDrawnContent = _source is not null;
+        segment.BlendClass = 0;
+
+        Rect2? pixels = null;
+        if (hardClip is { } area && _source is { } source && source.ConWidth > 0 && source.ConHeight > 0)
+        {
+            Vector2 scale = new(Size.X / source.ConWidth, Size.Y / source.ConHeight);
+            float x0 = MathF.Floor(0.5f + area.Position.X * scale.X), y0 = MathF.Floor(0.5f + area.Position.Y * scale.Y);
+            float x1 = MathF.Floor(0.5f + area.End.X * scale.X), y1 = MathF.Floor(0.5f + area.End.Y * scale.Y);
+            pixels = new Rect2(x0, y0, MathF.Max(0, x1 - x0), MathF.Max(0, y1 - y0));
+        }
+        segment.SetHardClip(pixels, Size);
+        if (!segment.Visible) segment.Visible = true;
+        segment.QueueRedraw();
+        return true;
+    }
+
+    private void RebuildCacheBlitRegions(LegacyCanvas source, IReadOnlyList<LegacyDrawCommand> commands, int endCmd)
+    {
+        LegacyCacheBlit blit = _cacheBlit!;
+        blit.Regions.Clear();
+        blit.FullScreen = false;
+
+        Vector2 sz = Size;
+        if (!(source.ConWidth > 0f) || !(source.ConHeight > 0f) || !(sz.X > 0f) || !(sz.Y > 0f))
+        {
+            blit.FullScreen = true;
+            return;
+        }
+        var vpRect = new Rect2(Vector2.Zero, sz);
+        Vector2 scale = new(sz.X / source.ConWidth, sz.Y / source.ConHeight);
+        IReadOnlyList<LegacyDrawVertex> polyVerts = source.DrawList.PolygonVertices;
+        List<Rect2> regs = blit.Regions;
+        Rect2? clip = null;
+
+        int limit = Math.Min(endCmd, commands.Count);
+        for (int i = 0; i < limit; i++)
+        {
+            LegacyDrawCommand c = commands[i];
+            if (c.Kind == LegacyDrawKind.SetClip) { clip = new Rect2(c.X, c.Y, c.Width, c.Height); continue; }
+            if (c.Kind == LegacyDrawKind.ResetClip) { clip = null; continue; }
+
+            Rect2 vRect;
+            switch (c.Kind)
+            {
+                case LegacyDrawKind.Fill:
+                    vRect = new Rect2(c.X, c.Y, c.Width, c.Height).Abs();
+                    break;
+                case LegacyDrawKind.Picture:
+                    if (c.Rotated || c.Width == 0f || c.Height == 0f)
+                    {
+                        blit.FullScreen = true;
+                        regs.Clear();
+                        return;
+                    }
+                    vRect = new Rect2(c.X, c.Y, c.Width, c.Height).Abs();
+                    break;
+                case LegacyDrawKind.Line:
+                {
+                    float x0 = MathF.Min(c.X, c.Width), y0 = MathF.Min(c.Y, c.Height);
+                    float x1 = MathF.Max(c.X, c.Width), y1 = MathF.Max(c.Y, c.Height);
+                    float pad = MathF.Max(2f, c.Angle);
+                    vRect = new Rect2(x0 - pad, y0 - pad, (x1 - x0) + pad * 2f, (y1 - y0) + pad * 2f);
+                    break;
+                }
+                case LegacyDrawKind.Text:
+                    if (string.IsNullOrEmpty(c.Text)) continue;
+                    vRect = TextBox(source, c);
+                    // Pad extra height for shadow/ascenders/descenders.
+                    vRect = vRect.Grow(MathF.Max(4f, vRect.Size.Y * 0.35f));
+                    break;
+                case LegacyDrawKind.Polygon:
+                {
+                    if (c.VertexCount < 3 || c.VertexStart < 0 || c.VertexStart + c.VertexCount > polyVerts.Count) continue;
+                    float minX = float.MaxValue, minY = float.MaxValue, maxX = float.MinValue, maxY = float.MinValue;
+                    for (int v = c.VertexStart, last = c.VertexStart + c.VertexCount; v < last; v++)
+                    {
+                        LegacyDrawVertex pv = polyVerts[v];
+                        if (pv.X < minX) minX = pv.X; if (pv.X > maxX) maxX = pv.X;
+                        if (pv.Y < minY) minY = pv.Y; if (pv.Y > maxY) maxY = pv.Y;
+                    }
+                    vRect = new Rect2(minX, minY, maxX - minX, maxY - minY);
+                    break;
+                }
+                default:
+                    continue;
+            }
+
+            if (clip is { } area)
+            {
+                vRect = vRect.Intersection(area);
+                if (!vRect.HasArea()) continue;
+            }
+
+            Rect2 px = new Rect2(vRect.Position * scale, vRect.Size * scale).Grow(6f).Intersection(vpRect);
+            if (!(px.Size.X > 0f) || !(px.Size.Y > 0f)) continue;
+
+            // Merge greedily into existing overlapping/touching regions to keep region count small and non-overlapping.
+            bool absorbed = false;
+            for (int r = 0; r < regs.Count; r++)
+            {
+                if (regs[r].Intersects(px, includeBorders: true))
+                {
+                    regs[r] = regs[r].Merge(px);
+                    absorbed = true;
+                    break;
+                }
+            }
+            if (!absorbed)
+                regs.Add(px);
+        }
+
+        // Fixpoint merge so NO two regions overlap (guarantees zero PremultAlpha double-blending).
+        bool merged = true;
+        while (merged && regs.Count > 1)
+        {
+            merged = false;
+            for (int i = 0; i < regs.Count && !merged; i++)
+            {
+                for (int j = i + 1; j < regs.Count; j++)
+                {
+                    if (regs[i].Intersects(regs[j], includeBorders: true))
+                    {
+                        regs[i] = regs[i].Merge(regs[j]);
+                        regs.RemoveAt(j);
+                        merged = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        // If merged regions cover >65% of viewport or exceed 16 rects, one fullscreen blit is cheaper.
+        float covered = 0f;
+        for (int i = 0; i < regs.Count; i++) covered += regs[i].Area;
+        if (regs.Count > 16 || covered > sz.X * sz.Y * 0.65f)
+        {
+            blit.FullScreen = true;
+            regs.Clear();
+        }
     }
 
     // DrawQ_String under a scissor: does this text reach outside the clip area? (Text that lies wholly
@@ -301,12 +604,11 @@ public partial class LegacyDrawLayer : Control
         float conWidth = source.ConWidth, conHeight = source.ConHeight;
         Vector2 size = Size;
         if (!(conWidth > 0) || !(conHeight > 0) || !(size.X > 0) || !(size.Y > 0)) return;
-        // The virtual resolution stretched over the window: one transform for everything unrotated. A
-        // segment that clips sits at its clip area's pixels, so what it draws is shifted back by that much.
+        // Keep Transform2D.Identity throughout Replay (only rotated pictures push a temporary matrix) so
+        // Godot's 2D renderer batches consecutive fills, unrotated pictures, and text glyphs across strings
+        // instead of flushing the batch on every string.
         Vector2 scale = new(size.X / conWidth, size.Y / conHeight);
         Vector2 origin = target.HardClip is { } hard ? -hard.Position : Vector2.Zero;
-        Transform2D baseTransform = new(new Vector2(scale.X, 0), new Vector2(0, scale.Y), origin);
-        target.DrawSetTransformMatrix(baseTransform);
         bool scissored = target.HardClip is not null;
 
         Rect2? clip = target.ClipAtStart;
@@ -323,33 +625,37 @@ public partial class LegacyDrawLayer : Control
                 {
                     Rect2 rect = new Rect2(c.X, c.Y, c.Width, c.Height).Abs();
                     if (clip is { } area) rect = rect.Intersection(area);
-                    if (rect.HasArea()) target.DrawRect(rect, color);
+                    if (rect.HasArea())
+                        target.DrawRect(new Rect2(rect.Position * scale + origin, rect.Size * scale), color);
                     break;
                 }
 
                 case LegacyDrawKind.Line:
                     // A line is not cut by the clip area; one that starts outside it is dropped.
                     if (!scissored && clip is { } lineArea && !lineArea.HasPoint(new Vector2(c.X, c.Y))) break;
-                    target.DrawLine(new Vector2(c.X, c.Y), new Vector2(c.Width, c.Height), color, Math.Max(1f, c.Angle));
+                    target.DrawLine(
+                        new Vector2(c.X * scale.X + origin.X, c.Y * scale.Y + origin.Y),
+                        new Vector2(c.Width * scale.X + origin.X, c.Height * scale.Y + origin.Y),
+                        color, Math.Max(1f, c.Angle * MathF.Min(scale.X, scale.Y)));
                     break;
 
                 case LegacyDrawKind.Picture:
-                    DrawPicture(target, source, c, color, clip, baseTransform, scissored);
+                    DrawPicture(target, source, c, color, clip, scale, origin, scissored);
                     break;
 
                 case LegacyDrawKind.Text:
-                    DrawText(target, source, c, clip, scale, origin, baseTransform, scissored);
+                    DrawText(target, source, c, clip, scale, origin, scissored);
                     break;
 
                 case LegacyDrawKind.Polygon:
-                    DrawPolygon2D(target, source, list, c, scissored ? null : clip);
+                    DrawPolygon2D(target, source, list, c, scale, origin, scissored ? null : clip);
                     break;
             }
         }
-        target.DrawSetTransformMatrix(Transform2D.Identity);
+        source.Atlas.Flush();
     }
 
-    private static void DrawPicture(LegacyDrawSegment target, LegacyCanvas source, in LegacyDrawCommand c, Color color, Rect2? clip, Transform2D baseTransform, bool scissored)
+    private static void DrawPicture(LegacyDrawSegment target, LegacyCanvas source, in LegacyDrawCommand c, Color color, Rect2? clip, Vector2 scale, Vector2 origin, bool scissored)
     {
         if (c.Text is null || source.LoadPictureTexture(c.Text) is not { } texture) return;
         Vector2 textureSize = texture.GetSize();
@@ -362,15 +668,14 @@ public partial class LegacyDrawLayer : Control
             // DrawQ_RotPic: (x, y) is where the pivot lands; the picture turns about it by -angle.
             float radians = Mathf.DegToRad(-c.Angle);
             float cos = MathF.Cos(radians), sin = MathF.Sin(radians);
-            Vector2 sx = baseTransform.X, sy = baseTransform.Y;
             Transform2D rotated = new(
-                new Vector2(cos * sx.X, sin * sy.Y),
-                new Vector2(-sin * sx.X, cos * sy.Y),
-                new Vector2(c.X * sx.X, c.Y * sy.Y) + baseTransform.Origin);
+                new Vector2(cos * scale.X, sin * scale.Y),
+                new Vector2(-sin * scale.X, cos * scale.Y),
+                new Vector2(c.X * scale.X + origin.X, c.Y * scale.Y + origin.Y));
             if (!scissored && clip is { } rotatedArea && !rotatedArea.HasPoint(new Vector2(c.X, c.Y))) return;
             target.DrawSetTransformMatrix(rotated);
             target.DrawTextureRectRegion(texture, new Rect2(-c.PivotX, -c.PivotY, width, height), sourceRect, color);
-            target.DrawSetTransformMatrix(baseTransform);
+            target.DrawSetTransformMatrix(Transform2D.Identity);
             return;
         }
 
@@ -385,10 +690,10 @@ public partial class LegacyDrawLayer : Control
                 cut.Size / rect.Size * sourceRect.Size);
             rect = cut;
         }
-        target.DrawTextureRectRegion(texture, rect, sourceRect, color);
+        target.DrawTextureRectRegion(texture, new Rect2(rect.Position * scale + origin, rect.Size * scale), sourceRect, color);
     }
 
-    private void DrawText(LegacyDrawSegment target, LegacyCanvas source, in LegacyDrawCommand c, Rect2? clip, Vector2 scale, Vector2 origin, Transform2D baseTransform, bool scissored)
+    private void DrawText(LegacyDrawSegment target, LegacyCanvas source, in LegacyDrawCommand c, Rect2? clip, Vector2 scale, Vector2 origin, bool scissored)
     {
         if (c.Text is null) return;
         // Wholly outside the clip area: nothing of it shows. (Text that crosses the edge is in a segment
@@ -396,27 +701,23 @@ public partial class LegacyDrawLayer : Control
         if (!scissored && clip is { } area && !TextBox(source, c).Intersects(area)) return;
         LegacyTextLayout layout = source.Layout(c.Width, c.Height, c.FontScaleX, c.FontScaleY, c.Font, out float yShift);
         if (layout.ScaleX == 0 || layout.ScaleY == 0) return;
-        Font font = source.FontForSlot(c.Font);
 
         _runs.Clear();
         LegacyTextColors.Walk(c.Text, c.IgnoreColorCodes, c.Color, _runs);
-        // The glyphs are rasterised at layout.PixelSize and stretched to the character cell asked for.
-        target.DrawSetTransformMatrix(new Transform2D(
-            new Vector2(scale.X * layout.ScaleX, 0), new Vector2(0, scale.Y * layout.ScaleY),
-            // "startx = snap_to_pixel_x(startx, 0.4); starty = snap_to_pixel_y(starty, 0.4)"
-            new Vector2(LegacyTextLayout.SnapX(c.X * scale.X), LegacyTextLayout.SnapY((c.Y + yShift) * scale.Y, 0.4f)) + origin));
+        // Compute snapped pixel origin & glyph-to-pixel scale directly so every string draws under
+        // Transform2D.Identity and batches cleanly with neighbouring strings on the same atlas page.
+        float sx = scale.X * layout.ScaleX;
+        float sy = scale.Y * layout.ScaleY;
+        float ox = LegacyTextLayout.SnapX(c.X * scale.X) + origin.X;
+        float oy = LegacyTextLayout.SnapY((c.Y + yShift) * scale.Y, 0.4f) + origin.Y;
+        float baselineY = oy + layout.Baseline * sy;
         int cell = layout.Cell;
-        // DrawQ_String: "for (shadow = r_textshadow.value != 0 && basealpha > 0; shadow >= 0; shadow--)" -
-        // with r_textshadow set the whole string is drawn first in black, that many REAL pixels right and
-        // down. Xonotic leaves it at 0; its text is set off by the outline baked into each glyph instead.
         LegacyTextLook look = source.TextLook;
         for (int pass = look.HasShadow(c.Color.A) ? 1 : 0; pass >= 0; pass--)
         {
             bool shadow = pass == 1;
-            // In rasterised pixels of this call: one real pixel is 1 / (scale * layout scale) of them.
             float pen = shadow ? look.Shadow / (scale.X * MathF.Abs(layout.ScaleX)) : 0;
             float drop = shadow ? look.Shadow / (scale.Y * MathF.Abs(layout.ScaleY)) : 0;
-            // DrawQ_String's prevch: kept across colour codes, forgotten after an old-font character.
             int previous = 0;
             foreach (LegacyTextRun run in _runs)
             {
@@ -427,13 +728,11 @@ public partial class LegacyDrawLayer : Control
                     if (glyph < 0)
                     {
                         pen += source.KerningBetween(c.Font, layout.PixelSize, previous, text);
-                        pen = source.DrawOutline(target, text, c.Font, layout.PixelSize, pen, layout.Baseline + drop, color);
+                        pen = source.DrawOutlineScaled(target, text, c.Font, layout.PixelSize, ox, baselineY, sx, sy, pen, drop, color);
                         previous = LegacyCanvas.LastRune(text);
                         continue;
                     }
                     previous = 0;
-                    // An old-font character: its cell of the 16 x 16 bitmap font, as wide as the font's width table
-                    // says, in the text's colour ("s = (ch & 15)*0.0625f + (0.5f / tw)", "u = 0.0625f * thisw - (1.0f / tw)").
                     (string picture, LegacyBitmapFontWidths widths) = source.BitmapFont(c.Font);
                     if (source.LoadPictureTexture(picture) is { } sheet)
                     {
@@ -442,36 +741,53 @@ public partial class LegacyDrawLayer : Control
                         Rect2 region = new((glyph & 15) / 16f * sheetSize.X + 0.5f, (glyph >> 4) / 16f * sheetSize.Y + 0.5f,
                             width / 16f * sheetSize.X - 1f, sheetSize.Y / 16f - 1f);
                         if (region.Size.X > 0 && region.Size.Y > 0)
-                            target.DrawTextureRectRegion(sheet, new Rect2(pen, drop, cell * width, cell), region, color);
+                            target.DrawTextureRectRegion(sheet, new Rect2(ox + pen * sx, oy + drop * sy, cell * width * sx, cell * sy), region, color);
                     }
                     pen += widths.Advance(glyph, cell);
                 }
             }
         }
-        target.DrawSetTransformMatrix(baseTransform);
     }
 
-    // A 2D R_BeginPolygon .. R_EndPolygon: a fan, drawn a triangle at a time (no triangulator to refuse a degenerate one).
-    private void DrawPolygon2D(LegacyDrawSegment target, LegacyCanvas source, LegacyDrawList list, in LegacyDrawCommand c, Rect2? clip)
+    // A 2D R_BeginPolygon .. R_EndPolygon: submit the whole fan in one batched DrawPrimitive call.
+    private void DrawPolygon2D(LegacyDrawSegment target, LegacyCanvas source, LegacyDrawList list, in LegacyDrawCommand c, Vector2 scale, Vector2 origin, Rect2? clip)
     {
         IReadOnlyList<LegacyDrawVertex> vertices = list.PolygonVertices;
         if (c.VertexCount < 3 || c.VertexStart < 0 || c.VertexStart + c.VertexCount > vertices.Count) return;
         LegacyDrawVertex first = vertices[c.VertexStart];
         if (clip is { } area && !area.HasPoint(new Vector2(first.X, first.Y))) return;
         Texture2D? texture = c.Text is null || c.Text == "$whiteimage" ? null : source.LoadPictureTexture(c.Text);
+        _polyPoints.Clear();
+        _polyUvs.Clear();
+        _polyColors.Clear();
         for (int i = 1; i + 1 < c.VertexCount; i++)
         {
-            Set(0, first);
-            Set(1, vertices[c.VertexStart + i]);
-            Set(2, vertices[c.VertexStart + i + 1]);
-            target.DrawPrimitive(_trianglePoints, _triangleColors, _triangleUvs, texture);
+            AddVertex(first);
+            AddVertex(vertices[c.VertexStart + i]);
+            AddVertex(vertices[c.VertexStart + i + 1]);
+        }
+        int count = _polyPoints.Count;
+        if (count >= 3)
+        {
+            if (_polyPointsArr.Length != count)
+            {
+                _polyPointsArr = new Vector2[count];
+                _polyColorsArr = new Color[count];
+                _polyUvsArr = new Vector2[count];
+            }
+            _polyPoints.CopyTo(_polyPointsArr);
+            _polyColors.CopyTo(_polyColorsArr);
+            _polyUvs.CopyTo(_polyUvsArr);
+            RenderingServer.CanvasItemAddTriangleArray(target.GetCanvasItem(), Array.Empty<int>(),
+                _polyPointsArr, _polyColorsArr, _polyUvsArr,
+                Array.Empty<int>(), Array.Empty<float>(), texture?.GetRid() ?? default);
         }
 
-        void Set(int slot, LegacyDrawVertex v)
+        void AddVertex(LegacyDrawVertex v)
         {
-            _trianglePoints[slot] = new Vector2(v.X, v.Y);
-            _triangleUvs[slot] = new Vector2(v.U, v.V);
-            _triangleColors[slot] = new Color(v.Color.R, v.Color.G, v.Color.B, v.Color.A);
+            _polyPoints.Add(new Vector2(v.X * scale.X + origin.X, v.Y * scale.Y + origin.Y));
+            _polyUvs.Add(new Vector2(v.U, v.V));
+            _polyColors.Add(new Color(v.Color.R, v.Color.G, v.Color.B, v.Color.A));
         }
     }
 }

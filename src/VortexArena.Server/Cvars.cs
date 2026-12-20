@@ -728,6 +728,15 @@ public static class Cvars
         Api.Cvars.Register("g_vortexversion", VortexArena.Common.BuildInfo.Version);
     }
 
+    /// <summary>Register every entry of <see cref="Defaults"/> plus <c>g_vortexversion</c> into an explicit
+    /// <see cref="ICvarService"/> (thread-safe when <paramref name="cvars"/> is thread-local).</summary>
+    public static void RegisterDefaultsInto(ICvarService cvars)
+    {
+        foreach (CvarDef d in Defaults)
+            cvars.Register(d.Name, d.DefaultValue, d.Flags);
+        cvars.Register("g_vortexversion", VortexArena.Common.BuildInfo.Version);
+    }
+
     /// <summary>Register one extra cvar default (a host/mutator adding its own autocvar at boot).</summary>
     public static void Register(string name, string defaultValue, CvarFlags flags = CvarFlags.None)
     {

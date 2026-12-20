@@ -125,8 +125,9 @@ public sealed partial class EditorGrid : MeshInstance3D
         if (_material is null)
             return;
 
-        bool enabled = Cvar(CvarEnabled, 0f) != 0f;
-        Visible = enabled;
+        bool enabled = _controller is { Active: true } && Cvar(CvarEnabled, 0f) != 0f;
+        if (Visible != enabled)
+            Visible = enabled;
         if (!enabled)
             return;
 

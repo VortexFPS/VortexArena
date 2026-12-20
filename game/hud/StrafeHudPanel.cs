@@ -123,10 +123,9 @@ public partial class StrafeHudPanel : HudPanel
     // per-frame projection cache (the QC autocvar read once per draw)
     private int _projection;
 
-    public override void _Process(double delta)
+    public override void DriveFrame(double delta)
     {
         _localClock += delta;
-        QueueRedraw();
     }
 
     private float Now() => Api.Services is not null ? (float)Api.Clock.Time : (float)_localClock;

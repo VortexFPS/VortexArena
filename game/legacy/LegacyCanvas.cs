@@ -242,6 +242,34 @@ public sealed class LegacyCanvas : ILegacyDraw
     {
         if (string.IsNullOrEmpty(text)) return 0;
         if (text.Length > LegacyDrawList.MaxTextLength) text = text[..LegacyDrawList.MaxTextLength];
+
+        // (perf 2026-11-19) The answers really are kept now. Only the innermost step was (the raster width
+        // of one stretch at one glyph size): every call still resolved the font slot, built the layout,
+        // stripped the colour codes into a new string and walked the stretches through an iterator - about
+        // a microsecond, sixty-odd times a frame, for the same strings as the frame before. The whole
+        // answer is a function of the arguments and of what WidthsEpoch gathers, so it is remembered
+        // against both: a change of window, console size, font or text cvar empties the table.
+        WidthsEpoch epoch = new(_generation, Atlas.Generation, FontKerning, FontSizeSnapping, PixelWidth, PixelHeight, ConWidth, ConHeight);
+        if (epoch != _widthsEpoch)
+        {
+            _widthsEpoch = epoch;
+            _widths.Clear();
+        }
+        WidthKey key = new(text, ignoreColorCodes, scale.X, scale.Y, font, fontScale.X, fontScale.Y);
+        if (_widths.TryGetValue(key, out float known)) return known;
+        float width = MeasureStringWidth(text, ignoreColorCodes, scale, font, fontScale);
+        if (_widths.Count >= MaxMeasuredStrings) _widths.Clear();
+        _widths[key] = width;
+        return width;
+    }
+
+    private readonly record struct WidthKey(string Text, bool IgnoreColorCodes, float Width, float Height, int Font, float FontScaleX, float FontScaleY);
+    private readonly record struct WidthsEpoch(int Fonts, int Atlas, bool Kerning, float Snapping, float PixelWidth, float PixelHeight, float ConWidth, float ConHeight);
+    private readonly Dictionary<WidthKey, float> _widths = new();
+    private WidthsEpoch _widthsEpoch;
+
+    private float MeasureStringWidth(string text, bool ignoreColorCodes, QcVector scale, int font, QcVector fontScale)
+    {
         // "if (!h) h = w": a cell with no height is square.
         LegacyTextLayout layout = Layout(scale.X, scale.Y != 0 ? scale.Y : scale.X, fontScale.X, fontScale.Y, font, out _);
         if (layout.ScaleX == 0) return 0;
@@ -414,33 +442,105 @@ public sealed class LegacyCanvas : ILegacyDraw
         return known;
     }
 
+    private static readonly List<Vector2> s_glyphVerts = new(256);
+    private static readonly List<Vector2> s_glyphUvs = new(256);
+
     /// <summary>
-    /// Draws a stretch of outline-font text a character at a time, as DrawQ_String does, each glyph's
-    /// picture (outline and all) at the pen and the pen moved by the glyph's own advance. Returns the pen
-    /// afterwards.
+    /// Draws a stretch of outline-font text a character at a time directly in destination pixel coordinates
+    /// (<paramref name="originX"/>, <paramref name="baselineY"/>, <paramref name="scaleX"/>, <paramref name="scaleY"/>)
+    /// without mutating the target's transform matrix, batching consecutive same-atlas glyph quads into a
+    /// single <c>CanvasItemAddTriangleArray</c> call. Caller flushes <see cref="Atlas"/> once after replay.
+    /// Returns the updated pen position in glyph-pixel units.
     /// </summary>
-    internal float DrawOutline(CanvasItem target, string drawable, int font, int pixelSize, float pen, float baseline, Color color)
+    internal float DrawOutlineScaled(CanvasItem target, string drawable, int font, int pixelSize,
+        float originX, float baselineY, float scaleX, float scaleY, float pen, float drop, Color color,
+        bool flushAtlas = false)
     {
         int previous = 0;
+        bool exact = scaleX == 1f && scaleY == 1f;
+        Rid itemRid = target.GetCanvasItem();
+        Texture2D? batchTex = null;
+        int batchCount = 0;
+        s_glyphVerts.Clear();
+        s_glyphUvs.Clear();
+
+        void FlushBatch()
+        {
+            if (batchCount <= 0 || batchTex is null) return;
+            int vc = batchCount * 4;
+            var indices = new int[batchCount * 6];
+            var pts = new Vector2[vc];
+            var uvs = new Vector2[vc];
+            var cols = new Color[vc];
+            for (int q = 0; q < batchCount; q++)
+            {
+                int v = q * 4, o = q * 6;
+                indices[o] = v; indices[o + 1] = v + 1; indices[o + 2] = v + 2;
+                indices[o + 3] = v; indices[o + 4] = v + 2; indices[o + 5] = v + 3;
+            }
+            s_glyphVerts.CopyTo(0, pts, 0, vc);
+            s_glyphUvs.CopyTo(0, uvs, 0, vc);
+            Array.Fill(cols, color);
+            RenderingServer.CanvasItemAddTriangleArray(itemRid, indices, pts, cols, uvs, null, null, batchTex.GetRid());
+            batchCount = 0;
+            batchTex = null;
+            s_glyphVerts.Clear();
+            s_glyphUvs.Clear();
+        }
+
         foreach (Rune rune in drawable.EnumerateRunes())
         {
             if (Glyph(font, rune.Value, pixelSize) is not { } glyph)
             {
-                // No outline font in this slot: the interface font, shaped as a whole.
-                target.DrawString(FontForSlot(font), new Vector2(pen, baseline), drawable, HorizontalAlignment.Left, -1f, pixelSize, color);
+                FlushBatch();
+                // No outline font in this slot: fallback to shaped interface font with temporary transform.
+                target.DrawSetTransformMatrix(new Transform2D(
+                    new Vector2(scaleX, 0f), new Vector2(0f, scaleY), new Vector2(originX, baselineY)));
+                target.DrawString(FontForSlot(font), new Vector2(pen, drop), drawable, HorizontalAlignment.Left, -1f, pixelSize, color);
+                target.DrawSetTransformMatrix(Transform2D.Identity);
+                if (flushAtlas) Atlas.Flush();
                 return pen + OutlineWidth(drawable, font, pixelSize);
             }
-            // "if (prevch && Font_GetKerningForMap(...)) x += kx * dw;"
             pen += Kerning(font, pixelSize, previous, rune.Value);
             previous = rune.Value;
             LegacyGlyphAtlas.Glyph picture = Atlas.Get(glyph.Face, pixelSize, rune.Value);
             if (picture.Texture is not null)
-                target.DrawTextureRectRegion(picture.Texture, new Rect2(new Vector2(pen, baseline) + picture.Offset, picture.Region.Size), picture.Region, color);
+            {
+                if (!ReferenceEquals(batchTex, picture.Texture))
+                {
+                    FlushBatch();
+                    batchTex = picture.Texture;
+                }
+                Vector2 texSize = picture.Texture.GetSize();
+                float invW = texSize.X > 0f ? 1f / texSize.X : 0f;
+                float invH = texSize.Y > 0f ? 1f / texSize.Y : 0f;
+                float u0 = picture.Region.Position.X * invW;
+                float v0 = picture.Region.Position.Y * invH;
+                float u1 = (picture.Region.Position.X + picture.Region.Size.X) * invW;
+                float v1 = (picture.Region.Position.Y + picture.Region.Size.Y) * invH;
+                float x0 = exact ? originX + pen + picture.Offset.X : originX + (pen + picture.Offset.X) * scaleX;
+                float y0 = exact ? baselineY + drop + picture.Offset.Y : baselineY + (drop + picture.Offset.Y) * scaleY;
+                float x1 = x0 + (exact ? picture.Region.Size.X : picture.Region.Size.X * scaleX);
+                float y1 = y0 + (exact ? picture.Region.Size.Y : picture.Region.Size.Y * scaleY);
+                s_glyphVerts.Add(new Vector2(x0, y0));
+                s_glyphVerts.Add(new Vector2(x1, y0));
+                s_glyphVerts.Add(new Vector2(x1, y1));
+                s_glyphVerts.Add(new Vector2(x0, y1));
+                s_glyphUvs.Add(new Vector2(u0, v0));
+                s_glyphUvs.Add(new Vector2(u1, v0));
+                s_glyphUvs.Add(new Vector2(u1, v1));
+                s_glyphUvs.Add(new Vector2(u0, v1));
+                batchCount++;
+            }
             pen += glyph.Advance;
         }
-        Atlas.Flush();
+        FlushBatch();
+        if (flushAtlas) Atlas.Flush();
         return pen;
     }
+
+    internal float DrawOutline(CanvasItem target, string drawable, int font, int pixelSize, float pen, float baseline, Color color)
+        => DrawOutlineScaled(target, drawable, font, pixelSize, 0f, baseline, 1f, 1f, pen, 0f, color, flushAtlas: true);
 
     /// <summary>The width of outline-font text in rasterised pixels at one glyph size, remembered.</summary>
     internal float OutlineWidth(string drawable, int font, int pixelSize)

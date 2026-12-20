@@ -55,8 +55,62 @@ public sealed class ServerSnapshotHistory
     /// client's last-acked snapshot, under the new sequence <paramref name="snapshotSeq"/>, and retain it as a
     /// future baseline. Falls back to a full snapshot when no usable baseline is held.
     /// </summary>
+    /// <summary>Zero-boxing fast overload for concrete <see cref="Dictionary{TKey, TValue}"/> entity sets.</summary>
+    public void EncodeSnapshot(BitWriter w, Dictionary<int, NetEntityState> current, ushort snapshotSeq, int excludeEntNum = -1)
+    {
+        Dictionary<int, NetEntityState>? baseline = Lookup(_ackedSeq);
+        ushort baselineSeq = baseline is null ? (ushort)0 : _ackedSeq;
+
+        w.WriteUShort(snapshotSeq);
+        w.WriteUShort(baselineSeq);
+
+        int removedAt = w.Length;
+        w.WriteUShort(0);
+        int removed = 0;
+        if (baseline is not null)
+        {
+            foreach (KeyValuePair<int, NetEntityState> kv in baseline)
+                if (kv.Key != excludeEntNum && !current.ContainsKey(kv.Key))
+                {
+                    w.WriteUShort(kv.Key);
+                    removed++;
+                }
+        }
+        w.PatchUShortAt(removedAt, removed);
+
+        int changedAt = w.Length;
+        w.WriteUShort(0);
+        int changed = 0;
+        foreach (KeyValuePair<int, NetEntityState> kv in current)
+        {
+            if (kv.Key == excludeEntNum)
+                continue;
+            NetEntityState bstate = baseline is not null && baseline.TryGetValue(kv.Key, out NetEntityState b)
+                ? b : NetEntityState.Empty(kv.Key);
+            EntityField mask = NetEntityState.Diff(bstate, kv.Value);
+            if (mask == EntityField.None)
+                continue;
+            w.WriteUShort(kv.Key);
+            EntityStateCodec.WriteDelta(w, bstate, kv.Value);
+            changed++;
+        }
+        w.PatchUShortAt(changedAt, changed);
+
+        ref var store = ref _ring[snapshotSeq % Capacity];
+        store.Seq = snapshotSeq;
+        store.Map.Clear();
+        foreach (KeyValuePair<int, NetEntityState> kv in current)
+            if (kv.Key != excludeEntNum)
+                store.Map[kv.Key] = kv.Value;
+    }
+
     public void EncodeSnapshot(BitWriter w, IReadOnlyDictionary<int, NetEntityState> current, ushort snapshotSeq, int excludeEntNum = -1)
     {
+        if (current is Dictionary<int, NetEntityState> concrete)
+        {
+            EncodeSnapshot(w, concrete, snapshotSeq, excludeEntNum);
+            return;
+        }
         Dictionary<int, NetEntityState>? baseline = Lookup(_ackedSeq);
         ushort baselineSeq = baseline is null ? (ushort)0 : _ackedSeq;
 
@@ -131,6 +185,23 @@ public sealed class ClientSnapshotHistory
     /// <summary>The newest snapshot sequence successfully decoded (0 = none); the client acks this to the server.</summary>
     public ushort LastDecodedSeq { get; private set; }
 
+    /// <summary>
+    /// True when an incoming snapshot is strictly older than the latest already-applied snapshot
+    /// (for example a retransmitted reliable baseline/scoreboard snapshot arriving after newer unreliable
+    /// snapshots under packet loss). An in-place server restart resets <paramref name="serverTime"/> while
+    /// <paramref name="ackedSeq"/> keeps advancing, so a strictly newer <paramref name="ackedSeq"/> is
+    /// always treated as fresh.
+    /// </summary>
+    public static bool IsStaleSnapshot(
+        bool hasSnapshot, float serverTime, float latestServerTime, uint ackedSeq, uint lastAckedSeq)
+    {
+        if (!hasSnapshot)
+            return false;
+        int ackDelta = unchecked((int)(ackedSeq - lastAckedSeq));
+        return (serverTime < latestServerTime && ackDelta <= 0)
+            || (serverTime == latestServerTime && ackDelta < 0);
+    }
+
     private Dictionary<int, NetEntityState>? Lookup(ushort seq)
     {
         if (seq == 0) return null;
@@ -145,7 +216,7 @@ public sealed class ClientSnapshotHistory
     /// (truncated/garbled packet) or when the named baseline is no longer held (a desync the server resolves by
     /// sending a full snapshot once this client stops acking the lost baseline).
     /// </summary>
-    public IReadOnlyDictionary<int, NetEntityState>? DecodeSnapshot(ref BitReader r)
+    public Dictionary<int, NetEntityState>? DecodeSnapshot(ref BitReader r)
     {
         ushort snapshotSeq = (ushort)r.ReadUShort();
         ushort baselineSeq = (ushort)r.ReadUShort();

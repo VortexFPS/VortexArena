@@ -1,0 +1,98 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Blocks workspace: building with blocks, mid-fill</title>
+<link rel="stylesheet" href="mock.css">
+<style>
+  .hotbar { position: absolute; left: 50%; bottom: 44px; transform: translateX(-50%); display: flex; gap: 4px; padding: 5px; background: rgb(5 10 20 / .82); border: 1px solid var(--line); border-radius: 5px; }
+  .slot { position: relative; width: 58px; height: 58px; display: grid; place-items: center; background: rgb(147 166 192 / .08); border: 2px solid rgb(147 166 192 / .28); border-radius: 4px; }
+  .slot.on { border-color: var(--accent); background: var(--accent-soft); box-shadow: 0 0 0 1px var(--accent), 0 0 14px rgb(240 115 28 / .5); }
+  .slot b { position: absolute; left: 4px; top: 2px; font-size: 10px; color: var(--dim); }
+  .slot .ic { color: #cfe6ff; }
+  .shapes { position: absolute; left: 50%; bottom: 116px; transform: translateX(-50%); display: flex; align-items: center; gap: 10px; padding: 4px 10px; background: rgb(5 10 20 / .78); border: 1px solid var(--line-soft); border-radius: 16px; white-space: nowrap; }
+  .shapes .s { display: flex; align-items: center; gap: 2px; padding: 0 6px 0 2px; border-radius: 10px; font-size: 11.5px; color: var(--dim); border: 1px solid transparent; }
+  .shapes .s.on { color: #fff; border-color: var(--accent-line); background: var(--accent-soft); }
+  .keys { display: grid; grid-template-columns: auto 1fr; gap: 6px 10px; align-items: center; font-size: 12px; }
+  .keys > span:nth-child(odd) { display: flex; gap: 4px; align-items: center; justify-content: flex-end; }
+</style>
+<body>
+<div class="screen" style="background-image:url(../renders/yard.jpg)">
+  <div id="world"></div>
+  <div data-top="blocks" data-map="gatehouse" data-dirty="saved a moment ago"></div>
+
+  <div class="abs row" style="left:12px;top:54px;gap:6px">
+    <span class="chip"><i data-ic="grid" class="sm"></i>Block size <b>32</b></span>
+    <span class="chip">Facing <b>north</b></span>
+    <span class="chip on"><span class="dot"></span>Flying <span class="kbd sm">F</span></span>
+    <span class="chip">Reach <b>20</b> blocks</span>
+  </div>
+
+  <div class="panel pad flat" style="right:10px;top:54px;width:292px">
+    <div class="row"><b>1 284 blocks</b><span class="right dim" style="font-size:11.5px">21 × 14 × 9</span></div>
+    <div class="dim" style="font-size:11.5px;margin:4px 0 8px">Grey blocks are a sketch. Decorate turns the sketch into a finished map in any style.</div>
+    <div class="row"><span class="btn primary grow"><i data-ic="wand" class="sm"></i>Decorate this <span class="kbd sm">F8</span></span><span class="btn"><i data-ic="play" class="sm"></i>Play <span class="kbd sm">F9</span></span></div>
+  </div>
+
+  <div class="panel pad flat" style="left:12px;bottom:44px;width:232px">
+    <div class="keys">
+      <span><i class="mouse r"></i></span><span>Place a block</span>
+      <span><i class="mouse r"></i> hold</span><span>Fill a wall, floor or box</span>
+      <span><i class="mouse l"></i></span><span>Break</span>
+      <span><i class="mouse m"></i></span><span>Copy the block you look at</span>
+      <span><i class="mouse w"></i> <span class="kbd sm">1</span>–<span class="kbd sm">9</span></span><span>Choose a slot</span>
+      <span><span class="kbd sm">R</span></span><span>Turn the piece</span>
+      <span><span class="kbd sm">E</span></span><span>All blocks and pieces</span>
+      <span><span class="kbd sm">Z</span></span><span>Undo</span>
+    </div>
+    <div class="dim" style="font-size:11px;margin-top:8px">This list fades once you have used each key a few times.</div>
+  </div>
+
+  <div class="cross"></div>
+  <div class="action" style="border-color:var(--accent-line);top:376px;left:836px"><b>Fill with Brick</b> <span class="dim">· 6 × 4 × 1 =</span> <b class="acc">24 blocks</b>
+    <small><i class="mouse r"></i> let go to build &nbsp; <i class="mouse l"></i> cancel &nbsp; <i class="mouse w"></i> Solid · <span class="dim">Hollow · Frame</span></small></div>
+
+  <div class="shapes">
+    <b>Brick</b>
+    <span class="s on"><span data-cube="brick" data-size="22" data-shape="block"></span>Block</span>
+    <span class="s"><span data-cube="brick" data-size="22" data-shape="slab"></span>Slab</span>
+    <span class="s"><span data-cube="brick" data-size="22" data-shape="wedge"></span>Ramp</span>
+    <span class="s"><span data-cube="brick" data-size="22" data-shape="stairs"></span>Stairs</span>
+    <span class="s"><span data-cube="brick" data-size="22" data-shape="pillar"></span>Pillar</span>
+    <span class="s"><span data-cube="brick" data-size="22" data-shape="arch"></span>Arch</span>
+    <span class="dim" style="font-size:11px"><span class="kbd sm">Shift</span> + <i class="mouse w"></i></span>
+  </div>
+  <div class="hotbar">
+    <div class="slot on"><b>1</b><span data-cube="brick" data-size="40"></span></div>
+    <div class="slot"><b>2</b><span data-cube="concrete" data-size="40"></span></div>
+    <div class="slot"><b>3</b><span data-cube="stone" data-size="40"></span></div>
+    <div class="slot"><b>4</b><span data-cube="wood" data-size="40"></span></div>
+    <div class="slot"><b>5</b><span data-cube="metal" data-size="40"></span></div>
+    <div class="slot"><b>6</b><span data-cube="glass" data-size="40"></span></div>
+    <div class="slot"><b>7</b><span data-cube="lamp" data-size="40"></span></div>
+    <div class="slot"><b>8</b><i data-ic="person" class="xl"></i></div>
+    <div class="slot"><b>9</b><i data-ic="pad" class="xl"></i></div>
+  </div>
+  <div id="status"></div>
+</div>
+<script src="vx-scene.js"></script><script src="mock.js"></script>
+<script>
+const S = 32, cellBox = (a, b) => [[Math.min(a[0], b[0]) * S, Math.min(a[1], b[1]) * S, Math.min(a[2], b[2]) * S], [(Math.max(a[0], b[0]) + 1) * S, (Math.max(a[1], b[1]) + 1) * S, (Math.max(a[2], b[2]) + 1) * S]];
+document.getElementById('world').outerHTML = MOCK.world(VX.shots.yard, 1600, 900, (W) => {
+  const hit = MOCK.pickCell(VX.yard(), W.cam.pos, W.cam.ray(800, 450));
+  // a gallery floor: from the block where the fill began to the block in front of what the crosshair is on
+  const end = hit.cell.map((v, k) => v + hit.n[k]), start = [end[0] + 5, end[1] - 3, end[2]];
+  const [mn, mx] = cellBox(start, end), top = mx[2];
+  const out = [W.boxOf(mn, mx, 'ghost-fill')];
+  // cell lines on the top face, so the count is visible at a glance
+  for (let x = mn[0] + S; x < mx[0]; x += S) out.push(W.line([x, mn[1], top], [x, mx[1], top], '', 'stroke="rgb(255 181 71 / .6)" stroke-width="1"'));
+  for (let y = mn[1] + S; y < mx[1]; y += S) out.push(W.line([mn[0], y, top], [mx[0], y, top], '', 'stroke="rgb(255 181 71 / .6)" stroke-width="1"'));
+  out.push(W.dim([mn[0], mn[1], top], [mx[0], mn[1], top], '6', { dy: 16 }));
+  out.push(W.dim([mn[0], mn[1], top], [mn[0], mx[1], top], '4', { dx: -20 }));
+  out.push(W.dot([mx[0] - 16, mn[1] + 16, top], 6, '#fff', '#f0731c'));
+  out.push(W.label([mx[0] - 16, mn[1] + 16, top], 'started here', { dy: 30, dx: 30 }));
+  return out;
+});
+document.getElementById('status').outerHTML = MOCK.status([
+  ['blocks', '', 'Brick · Block'], ['target', 'Looking at', 'Brick wall, 20 blocks away'], ['layers', 'Height', 'level 3'],
+], [['undo', 'Undo', 'Place 7 blocks', 'Z'], ['save', '', 'Saved automatically']]);
+MOCK.fillIn();
+</script>

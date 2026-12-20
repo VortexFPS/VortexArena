@@ -100,6 +100,7 @@ public partial class ViewEffects : CanvasLayer
         // we use a negative layer so health/ammo/crosshair composite ON TOP of the tint, matching CSQC draw order
         // where HUD_Damage/HUD_Contents run before the HUD panels but the crosshair draws last).
         Layer = -1;
+        CanvasLayerDetach.SetActive(this, false);
 
         _nightVision = new NightVisionOverlay();
         AddChild(_nightVision);
@@ -110,6 +111,7 @@ public partial class ViewEffects : CanvasLayer
         _frozen = MakeFullScreenRect("FrozenOverlay");
         _darkBlind = MakeFullScreenRect("DarknessBlind");
         _orbFlash = MakeFullScreenRect("OrbColorFlash");
+        _bloodSplat.Visible = false;
         // orb_draw2d paints the screen ADDITIVELY (drawfill DRAWFLAG_ADDITIVE) so the orb's colour brightens the
         // view rather than darkening it; a CanvasItemMaterial in Add blend mode reproduces that compositing.
         _orbFlash.Material = new CanvasItemMaterial { BlendMode = CanvasItemMaterial.BlendModeEnum.Add };
@@ -141,12 +143,86 @@ public partial class ViewEffects : CanvasLayer
         MouseFilter = Control.MouseFilterEnum.Ignore,
     };
 
+    // Cached C#-side mirrors for all child overlay visibilities & colors + cvar cache (eliminates ~35 Godot
+    // interop reads, ~18 cvar lookups, and string.Split heap allocations every render frame).
+    private bool _visDamage, _visBloodSplat, _visContents, _visFrozen, _visDarkBlind, _visOrbFlash;
+    private bool _bloodSplatHasTex;
+    private bool _layerAttached = true;
+    private Color _colDamage, _colContents, _colFrozen, _colDarkBlind, _colOrbFlash;
+    private int _veCvarVer = int.MinValue;
+    private Color _cvDamageColor = DefDamageColor;
+    private Color _cvDamageGentleColor = DefDamageGentleColor;
+    private float _cvDamageGlobal = DefDamageGlobalAlpha;
+    private float _cvDamageFadeRate = DefDamageFadeRate;
+    private float _cvDamageFactor = DefDamageFactor;
+    private float _cvDamageMaxAlpha = DefDamageMaxAlpha;
+    private float _cvDamagePainThreshold = DefDamagePainThreshold;
+    private float _cvDamagePainLower = DefDamagePainThresholdLower;
+    private float _cvDamagePainLowerHealth = DefDamagePainThresholdLowerHealth;
+    private float _cvDamagePainPulsatingMin = DefDamagePainPulsatingMin;
+    private float _cvDamagePainPulsatingPeriod = DefDamagePainPulsatingPeriod;
+    private bool _cvGentle;
+    private bool _cvGentleRandom;
+    private float _cvGentleAlphaMul = DefDamageGentleAlphaMultiplier;
+    private float _cvContentsLavaAlpha = DefContentsLavaAlpha;
+    private float _cvContentsSlimeAlpha = DefContentsSlimeAlpha;
+    private float _cvContentsWaterAlpha = DefContentsWaterAlpha;
+    private float _cvContentsFadeIn = DefContentsFadeIn;
+    private float _cvContentsFadeOut = DefContentsFadeOut;
+    private float _cvColorFlashAlpha = DefColorFlashAlpha;
+
+    private void RefreshCvars()
+    {
+        var cv = Api.Services?.Cvars;
+        if (cv is null) return;
+        int ver = cv.ChangeVersion;
+        if (ver != 0 && ver == _veCvarVer) return;
+        _veCvarVer = ver;
+        _cvDamageColor = CvarColor("hud_damage_color", DefDamageColor);
+        _cvDamageGentleColor = CvarColor("hud_damage_gentle_color", DefDamageGentleColor);
+        _cvDamageGlobal = Cvar("hud_damage", DefDamageGlobalAlpha);
+        _cvDamageFadeRate = Cvar("hud_damage_fade_rate", DefDamageFadeRate);
+        _cvDamageFactor = Cvar("hud_damage_factor", DefDamageFactor);
+        float ma = Cvar("hud_damage_maxalpha", DefDamageMaxAlpha);
+        _cvDamageMaxAlpha = ma <= 0f ? DefDamageMaxAlpha : ma;
+        _cvDamagePainThreshold = Cvar("hud_damage_pain_threshold", DefDamagePainThreshold);
+        _cvDamagePainLower = Cvar("hud_damage_pain_threshold_lower", DefDamagePainThresholdLower);
+        _cvDamagePainLowerHealth = Cvar("hud_damage_pain_threshold_lower_health", DefDamagePainThresholdLowerHealth);
+        _cvDamagePainPulsatingMin = Cvar("hud_damage_pain_threshold_pulsating_min", DefDamagePainPulsatingMin);
+        _cvDamagePainPulsatingPeriod = Cvar("hud_damage_pain_threshold_pulsating_period", DefDamagePainPulsatingPeriod);
+        float gd = Cvar("cl_gentle_damage", 0f);
+        _cvGentle = Cvar("cl_gentle", 0f) != 0f || gd != 0f;
+        _cvGentleRandom = gd == 2f;
+        _cvGentleAlphaMul = Cvar("hud_damage_gentle_alpha_multiplier", DefDamageGentleAlphaMultiplier);
+        _cvContentsLavaAlpha = Cvar("hud_contents_lava_alpha", DefContentsLavaAlpha);
+        _cvContentsSlimeAlpha = Cvar("hud_contents_slime_alpha", DefContentsSlimeAlpha);
+        _cvContentsWaterAlpha = Cvar("hud_contents_water_alpha", DefContentsWaterAlpha);
+        _cvContentsFadeIn = Cvar("hud_contents_fadeintime", DefContentsFadeIn);
+        _cvContentsFadeOut = Cvar("hud_contents_fadeouttime", DefContentsFadeOut);
+        _cvColorFlashAlpha = Cvar("hud_colorflash_alpha", DefColorFlashAlpha);
+    }
+
     public void UpdateNightVision(float time, float frameTime, int serverFlags)
-        => _nightVision.UpdateOverlay(time, frameTime, serverFlags);
+    {
+        _nightVision.UpdateOverlay(time, frameTime, serverFlags);
+        SyncLayerVisible();
+    }
+
+    private void SyncLayerVisible()
+    {
+        bool any = _nightVision.IsOverlayVisible || _visContents || _visBloodSplat
+            || _visDamage || _visFrozen || _visDarkBlind || _visOrbFlash;
+        if (any != _layerAttached)
+        {
+            _layerAttached = any;
+            CanvasLayerDetach.SetActive(this, any);
+        }
+    }
 
     private static ColorRect MakeFullScreenRect(string name) => new()
     {
         Name = name,
+        Visible = false,
         // Full-rect anchors so it tracks any window resize (QC redrew against vid_conwidth each frame).
         AnchorRight = 1f,
         AnchorBottom = 1f,
@@ -190,8 +266,10 @@ public partial class ViewEffects : CanvasLayer
         if (dt <= 0f)
             dt = 0.0166667f; // assume 60fps before we know the real frametime (QC drawframetime default)
 
+        RefreshCvars();
         UpdateDamage(dt, health, observing, suppressDamage);
         UpdateContents(dt, eyeContents);
+        SyncLayerVisible();
     }
 
     // -------------------------------------------------------------------------------------------------
@@ -199,27 +277,24 @@ public partial class ViewEffects : CanvasLayer
     // -------------------------------------------------------------------------------------------------
     private void UpdateDamage(float dt, float health, bool observing, bool suppressed)
     {
-        // Tint colour through the cvar (QC stov(autocvar_hud_damage_color), _hud_common.cfg:302), like the
-        // liquid-tint sibling colours, instead of a hardcoded red.
-        Color damageColor = CvarColor("hud_damage_color", DefDamageColor);
+        Color damageColor = _cvDamageColor;
 
-        float global = Cvar("hud_damage", DefDamageGlobalAlpha);
+        float global = _cvDamageGlobal;
         if (suppressed || global <= 0f)
         {
             // HUD_Damage skips drawing when disabled or interrupted by Freeze Tag.
             _pendingDamage = 0f;
             _myHealthFlash = 0f;
-            SetAlpha(_damage, damageColor, 0f);
+            SetAlpha(_damage, ref _visDamage, ref _colDamage, damageColor, 0f);
             SetSplatAlpha(0f, damageColor);
             _myHealthPrev = health;
             return;
         }
 
-        float fadeRate = Cvar("hud_damage_fade_rate", DefDamageFadeRate);
-        float factor   = Cvar("hud_damage_factor", DefDamageFactor);
-        float maxAlpha = Cvar("hud_damage_maxalpha", DefDamageMaxAlpha);
-        if (maxAlpha <= 0f) maxAlpha = DefDamageMaxAlpha;
-        float painThreshold = Cvar("hud_damage_pain_threshold", DefDamagePainThreshold);
+        float fadeRate = _cvDamageFadeRate;
+        float factor   = _cvDamageFactor;
+        float maxAlpha = _cvDamageMaxAlpha;
+        float painThreshold = _cvDamagePainThreshold;
 
         float myhealth = health;
 
@@ -233,12 +308,12 @@ public partial class ViewEffects : CanvasLayer
         // close to 0 health we are. A NEGATIVE pain_threshold then makes the flash persist (a low-health throb).
         // _time advances by frametime — the faithful analogue of QC's `time` in sin(PI*time/period).
         _time += dt;
-        float painThresholdLower = Cvar("hud_damage_pain_threshold_lower", DefDamagePainThresholdLower);
-        float painThresholdLowerHealth = Cvar("hud_damage_pain_threshold_lower_health", DefDamagePainThresholdLowerHealth);
+        float painThresholdLower = _cvDamagePainLower;
+        float painThresholdLowerHealth = _cvDamagePainLowerHealth;
         if (painThresholdLower != 0f && myhealth < painThresholdLowerHealth)
         {
-            float pulsatingMin = Cvar("hud_damage_pain_threshold_pulsating_min", DefDamagePainPulsatingMin);
-            float pulsatingPeriod = Cvar("hud_damage_pain_threshold_pulsating_period", DefDamagePainPulsatingPeriod);
+            float pulsatingMin = _cvDamagePainPulsatingMin;
+            float pulsatingPeriod = _cvDamagePainPulsatingPeriod;
             painThreshold -= Mathf.Max(pulsatingMin, Mathf.Abs(Mathf.Sin(Mathf.Pi * _time / pulsatingPeriod)))
                 * painThresholdLower * (1f - Mathf.Max(0f, myhealth) / painThresholdLowerHealth);
         }
@@ -276,10 +351,9 @@ public partial class ViewEffects : CanvasLayer
         //   cl_gentle / cl_gentle_damage -> a SOLID coloured flash (no blood), alpha multiplied by
         //     hud_damage_gentle_alpha_multiplier; cl_gentle_damage==2 randomizes the colour while the flash is gone.
         //   else                          -> the gfx/blood splatter, tinted hud_damage_color.
-        bool gentle = Cvar("cl_gentle", 0f) != 0f || Cvar("cl_gentle_damage", 0f) != 0f;
-        if (gentle)
+        if (_cvGentle)
         {
-            if (Cvar("cl_gentle_damage", 0f) == 2f)
+            if (_cvGentleRandom)
             {
                 // only re-randomize once the previous flash has fully faded (QC: myhealth_flash < pain_threshold)
                 if (_myHealthFlash < painThreshold)
@@ -288,17 +362,16 @@ public partial class ViewEffects : CanvasLayer
             }
             else
             {
-                _myHealthGentleRgb = CvarColor("hud_damage_gentle_color", DefDamageGentleColor);
+                _myHealthGentleRgb = _cvDamageGentleColor;
             }
 
-            float gentleMul = Cvar("hud_damage_gentle_alpha_multiplier", DefDamageGentleAlphaMultiplier);
-            SetAlpha(_damage, _myHealthGentleRgb, gentleMul * flashTemp * global);
+            SetAlpha(_damage, ref _visDamage, ref _colDamage, _myHealthGentleRgb, _cvGentleAlphaMul * flashTemp * global);
             SetSplatAlpha(0f, damageColor); // hide the blood splatter in gentle mode
         }
         else
         {
             // gentle solid rect off first; SetSplatAlpha re-tints _damage only if gfx/blood is missing (fallback).
-            SetAlpha(_damage, damageColor, 0f);
+            SetAlpha(_damage, ref _visDamage, ref _colDamage, damageColor, 0f);
             SetSplatAlpha(flashTemp * global, damageColor);
         }
     }
@@ -310,21 +383,41 @@ public partial class ViewEffects : CanvasLayer
     {
         alpha = Mathf.Clamp(alpha, 0f, 1f);
         bool visible = alpha > 0.0001f;
-        // Lazy texture load: the VFS art resolver may not be wired yet at _Ready (mirrors ReticleOverlay's
-        // per-frame TextureCache.Get). Retry the resolve until it succeeds, then it is cached.
-        if (_bloodSplat.Texture is null && visible)
-            _bloodSplat.Texture = TextureCache.Get("gfx/blood");
-        if (_bloodSplat.Texture is null)
+        if (!visible)
         {
-            // No gfx/blood available — degrade to the solid coloured rect (uses _damage's slot via the gentle path
-            // is taken in UpdateDamage; here just tint _damage so the flash still reads). Keep the splat hidden.
-            _bloodSplat.Visible = false;
-            SetAlpha(_damage, tint, alpha);
+            if (_visBloodSplat)
+            {
+                _visBloodSplat = false;
+                _bloodSplat.Visible = false;
+            }
             return;
         }
-        _bloodSplat.Visible = visible;
-        if (!visible)
+        // Lazy texture load: the VFS art resolver may not be wired yet at _Ready (mirrors ReticleOverlay's
+        // per-frame TextureCache.Get). Retry the resolve until it succeeds, then it is cached.
+        if (!_bloodSplatHasTex)
+        {
+            Texture2D? tex = TextureCache.Get("gfx/blood");
+            if (tex is not null)
+            {
+                _bloodSplat.Texture = tex;
+                _bloodSplatHasTex = true;
+            }
+        }
+        if (!_bloodSplatHasTex)
+        {
+            if (_visBloodSplat)
+            {
+                _visBloodSplat = false;
+                _bloodSplat.Visible = false;
+            }
+            SetAlpha(_damage, ref _visDamage, ref _colDamage, tint, alpha);
             return;
+        }
+        if (!_visBloodSplat)
+        {
+            _visBloodSplat = true;
+            _bloodSplat.Visible = true;
+        }
         Vector2 vp = GetViewport().GetVisibleRect().Size;
         float side = Mathf.Max(vp.X, vp.Y);
         _bloodSplat.Size = new Vector2(side, side);
@@ -344,19 +437,19 @@ public partial class ViewEffects : CanvasLayer
         // pointcontents() → the dominant liquid (QC switch on CONTENT_WATER/LAVA/SLIME).
         if ((contents & SC.Lava) != 0)
         {
-            liquidAlpha = Cvar("hud_contents_lava_alpha", DefContentsLavaAlpha);
+            liquidAlpha = _cvContentsLavaAlpha;
             liquidColor = LavaColor;
             inContent = 1;
         }
         else if ((contents & SC.Slime) != 0)
         {
-            liquidAlpha = Cvar("hud_contents_slime_alpha", DefContentsSlimeAlpha);
+            liquidAlpha = _cvContentsSlimeAlpha;
             liquidColor = SlimeColor;
             inContent = 1;
         }
         else if ((contents & SC.Water) != 0)
         {
-            liquidAlpha = Cvar("hud_contents_water_alpha", DefContentsWaterAlpha);
+            liquidAlpha = _cvContentsWaterAlpha;
             liquidColor = WaterColor;
             inContent = 1;
         }
@@ -371,35 +464,31 @@ public partial class ViewEffects : CanvasLayer
         float fadeTime;
         if (inContent != 0)
         {
-            fadeTime = Cvar("hud_contents_fadeintime", DefContentsFadeIn);
+            fadeTime = _cvContentsFadeIn;
             // latch the colour/alpha so it persists while fading OUT (not reset until a new content entered).
             _liquidAlphaPrev = liquidAlpha;
             _liquidColorPrev = liquidColor;
         }
         else
         {
-            fadeTime = Cvar("hud_contents_fadeouttime", DefContentsFadeOut);
+            fadeTime = _cvContentsFadeOut;
         }
 
         float a = Mathf.Clamp(dt / Mathf.Max(0.0001f, fadeTime), 0f, 1f);
         _contentAvgAlpha = _contentAvgAlpha * (1f - a) + inContent * a;
 
-        SetAlpha(_contents, _liquidColorPrev, _contentAvgAlpha * _liquidAlphaPrev);
+        SetAlpha(_contents, ref _visContents, ref _colContents, _liquidColorPrev, _contentAvgAlpha * _liquidAlphaPrev);
     }
 
-    /// <summary>
-    /// The Freeze-Tag full-screen icy overlay — port of <c>MUTATOR_HOOKFUNCTION(cl_ft, HUD_Draw_overlay)</c>
-    /// (common/gametypes/gametype/freezetag/cl_freezetag.qc): while the local player is frozen, fill the screen
-    /// with an icy-blue tint (<c>'0.25 0.90 1'</c>) whose colour warms (toward white) and whose alpha fades out as
-    /// the thaw ring (<c>STAT(REVIVE_PROGRESS)</c>) fills, so the player can see the world again as they thaw.
-    /// </summary>
-    /// <param name="frozen">True iff the local player currently has the Freeze-Tag freeze (QC STAT(FROZEN)).</param>
-    /// <param name="reviveProgress">The local player's 0..1 thaw progress (QC STAT(REVIVE_PROGRESS)).</param>
     public void UpdateFrozenOverlay(bool frozen, float reviveProgress)
     {
         if (!frozen)
         {
-            SetAlpha(_frozen, new Color(0f, 0f, 0f), 0f);
+            if (_visFrozen)
+            {
+                SetAlpha(_frozen, ref _visFrozen, ref _colFrozen, Colors.Black, 0f);
+                SyncLayerVisible();
+            }
             return;
         }
 
@@ -408,21 +497,19 @@ public partial class ViewEffects : CanvasLayer
         float alphaFade = 0.3f + 0.7f * (1f - Mathf.Max(0f, p * 4f - 3f)); // QC alpha_fade
         // QC base col '0.25 0.90 1'; as col_fade rises the tint warms (R up, G/B down toward white-ish).
         Color col = new(0.25f + colFade, 0.90f - colFade, 1f - colFade);
-        SetAlpha(_frozen, col, alphaFade);
+        SetAlpha(_frozen, ref _visFrozen, ref _colFrozen, col, alphaFade);
+        SyncLayerVisible();
     }
 
-    /// <summary>
-    /// The Darkness-nade blind overlay — port of <c>HUD_DarkBlinking</c>
-    /// (mutators/mutator/nades/nades.qc). While the local player is blinded by a Darkness nade
-    /// (<c>STAT(NADE_DARKNESS_TIME) - time &gt; 0</c>) the whole screen is filled near-black with a BLINKING
-    /// alpha, so the view pulses dark while the blind lasts. Cleared when the blind has expired.
-    /// </summary>
-    /// <param name="darknessRemaining">Seconds of blind left (QC <c>NADE_DARKNESS_TIME - time</c>); &lt;= 0 = none.</param>
     public void UpdateDarknessOverlay(float darknessRemaining)
     {
         if (darknessRemaining <= 0f)
         {
-            SetAlpha(_darkBlind, new Color(0f, 0f, 0f), 0f);
+            if (_visDarkBlind)
+            {
+                SetAlpha(_darkBlind, ref _visDarkBlind, ref _colDarkBlind, Colors.Black, 0f);
+                SyncLayerVisible();
+            }
             return;
         }
 
@@ -430,42 +517,62 @@ public partial class ViewEffects : CanvasLayer
         // fill whose alpha throbs between 0.2 and 0.9. _time is the same frametime-accumulated clock the
         // pain-threshold pulse uses, so the blink keeps ticking with the rest of the view effects.
         float alpha = Mathf.Clamp(Mathf.Sin(_time * 10f) * 0.25f + 0.75f, 0.2f, 0.9f);
-        SetAlpha(_darkBlind, new Color(0f, 0f, 0f), alpha);
+        SetAlpha(_darkBlind, ref _visDarkBlind, ref _colDarkBlind, Colors.Black, alpha);
+        SyncLayerVisible();
     }
 
-    /// <summary>
-    /// Xonotic orb_draw2d draws the first field whose cube overlaps the eye's two-unit box.
-    /// </summary>
-    /// <param name="eyeOrigin">The local view origin in world space (QC <c>view_origin</c>), Quake units.</param>
-    /// <param name="orbs">The live orbs: each (world Origin, containment Radius, flash Color, per-orb Alpha 0..1).</param>
     public void UpdateOrbColorFlash(
         System.Numerics.Vector3 eyeOrigin,
         System.Collections.Generic.IReadOnlyList<(System.Numerics.Vector3 Origin, float Radius, Color Color, float Alpha)> orbs)
     {
-        float flashAlpha = Cvar("hud_colorflash_alpha", DefColorFlashAlpha);
-
-        if (orbs is not null)
+        if (orbs is null || orbs.Count == 0)
         {
-            foreach (var orb in orbs)
+            if (_visOrbFlash)
             {
-                var delta = System.Numerics.Vector3.Abs(eyeOrigin - orb.Origin);
-                float extent = orb.Radius * 0.5f + 1f;
-                if (delta.X <= extent && delta.Y <= extent && delta.Z <= extent)
-                {
-                    SetAlpha(_orbFlash, orb.Color, flashAlpha * orb.Alpha * 0.6f);
-                    return;
-                }
+                SetAlpha(_orbFlash, ref _visOrbFlash, ref _colOrbFlash, Colors.Black, 0f);
+                SyncLayerVisible();
+            }
+            return;
+        }
+        RefreshCvars();
+        float flashAlpha = _cvColorFlashAlpha;
+        for (int i = 0; i < orbs.Count; i++)
+        {
+            var orb = orbs[i];
+            var delta = System.Numerics.Vector3.Abs(eyeOrigin - orb.Origin);
+            float extent = orb.Radius * 0.5f + 1f;
+            if (delta.X <= extent && delta.Y <= extent && delta.Z <= extent)
+            {
+                SetAlpha(_orbFlash, ref _visOrbFlash, ref _colOrbFlash, orb.Color, flashAlpha * orb.Alpha * 0.6f);
+                SyncLayerVisible();
+                return;
             }
         }
-        SetAlpha(_orbFlash, Colors.Black, 0f);
+        if (_visOrbFlash)
+        {
+            SetAlpha(_orbFlash, ref _visOrbFlash, ref _colOrbFlash, Colors.Black, 0f);
+            SyncLayerVisible();
+        }
     }
 
-    private static void SetAlpha(ColorRect rect, Color rgb, float alpha)
+    private static void SetAlpha(ColorRect rect, ref bool vis, ref Color lastCol, Color rgb, float alpha)
     {
         alpha = Mathf.Clamp(alpha, 0f, 1f);
-        rect.Visible = alpha > 0.0001f;
-        if (rect.Visible)
-            rect.Color = new Color(rgb.R, rgb.G, rgb.B, alpha);
+        bool show = alpha > 0.0001f;
+        if (vis != show)
+        {
+            vis = show;
+            rect.Visible = show;
+        }
+        if (show)
+        {
+            var col = new Color(rgb.R, rgb.G, rgb.B, alpha);
+            if (lastCol != col)
+            {
+                lastCol = col;
+                rect.Color = col;
+            }
+        }
     }
 
     /// <summary>

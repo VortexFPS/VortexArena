@@ -1,0 +1,687 @@
+// vtheme 1
+theme "sun_temple" {
+  display_name "Sun Temple"
+  version 1
+  category Ancient
+  asset_source ShippedOnly
+  description "Monumental desert sun temple of golden ochre sandstone, gilded friezes, lapis inlays, fluted columns, windblown sand drifts, and blazing oil braziers."
+  tags "ancient" "egypt" "sandstone" "desert" "gold" "temple" "brazier" "ut"
+
+  gameplay_keep {
+    keep_collision true
+    keep_items true
+    keep_custom_textures false
+    keep_custom_lights false
+  }
+
+  materials {
+    role Floor {
+      base_texture "textures/phillipk2x/natural/pk02_sand01"
+      tex_scale 1.1
+      grade {
+        tint 1.24 1.04 0.72
+        hue_shift 6
+        saturation 1.22
+        contrast 1.08
+        brightness 1.04
+      }
+      layer {
+        texture "textures/terrain01x/ground/sand01"
+        channel Dirt
+        blend Vertex
+        strength 0.44
+        contrast 1.25
+        scale 1.5
+        height_min 0
+        height_max 0
+        grade {
+          tint 1.3 1.08 0.72
+          hue_shift 6
+          saturation 1.2
+          contrast 1.05
+          brightness 1.08
+        }
+      }
+      layer {
+        texture "textures/stein1x/base/base_cracks"
+        channel Wear
+        blend Vertex
+        strength 0.24
+        contrast 1.3
+        scale 1.6
+        height_min 0
+        height_max 0
+        grade {
+          tint 1.1 0.9 0.64
+          hue_shift 4
+          saturation 1.1
+          contrast 1.14
+          brightness 0.94
+        }
+      }
+    }
+    role FloorTrim {
+      base_texture "textures/stein1x/trim/trim_cement01"
+      tex_scale 1
+      grade {
+        tint 1.36 1.12 0.6
+        hue_shift 6
+        saturation 1.32
+        contrast 1.12
+        brightness 1.04
+      }
+    }
+    role WallLower {
+      base_texture "textures/phillipk2x/natural/pk02_rock01"
+      tex_scale 1
+      grade {
+        tint 1.24 1 0.68
+        hue_shift 6
+        saturation 1.22
+        contrast 1.14
+        brightness 0.98
+      }
+      layer {
+        texture "textures/terrain01x/ground/sand04"
+        channel Dirt
+        blend Vertex
+        strength 0.48
+        contrast 1.3
+        scale 1.5
+        height_min 0
+        height_max 52
+        grade {
+          tint 1.32 1.1 0.74
+          hue_shift 6
+          saturation 1.18
+          contrast 1.06
+          brightness 1.06
+        }
+      }
+      layer {
+        texture "textures/stein1x/base/base_cracks"
+        channel Wear
+        blend Vertex
+        strength 0.28
+        contrast 1.35
+        scale 1.5
+        height_min 0
+        height_max 96
+        grade {
+          tint 1.06 0.86 0.6
+          hue_shift 4
+          saturation 1.1
+          contrast 1.16
+          brightness 0.92
+        }
+      }
+    }
+    role WallMain {
+      base_texture "textures/stein1x/wall/wall_cement01"
+      tex_scale 1
+      grade {
+        tint 1.28 1.06 0.72
+        hue_shift 6
+        saturation 1.24
+        contrast 1.12
+        brightness 1.04
+      }
+      layer {
+        texture "textures/terrain01x/ground/sand02"
+        channel Dirt
+        blend Vertex
+        strength 0.34
+        contrast 1.25
+        scale 1.6
+        height_min 0
+        height_max 72
+        grade {
+          tint 1.32 1.1 0.76
+          hue_shift 6
+          saturation 1.18
+          contrast 1.05
+          brightness 1.06
+        }
+      }
+      layer {
+        texture "textures/stein1x/base/base_cracks"
+        channel Wear
+        blend Vertex
+        strength 0.32
+        contrast 1.3
+        scale 1.4
+        height_min 0
+        height_max 0
+        grade {
+          tint 1.06 0.88 0.62
+          hue_shift 4
+          saturation 1.12
+          contrast 1.16
+          brightness 0.94
+        }
+      }
+    }
+    role WallUpper {
+      base_texture "textures/stein1x/wall/wall_cement04"
+      tex_scale 1
+      grade {
+        tint 1.26 1.04 0.7
+        hue_shift 6
+        saturation 1.22
+        contrast 1.12
+        brightness 1.02
+      }
+      layer {
+        texture "textures/terrain01x/ground/drylake01"
+        channel Wear
+        blend Vertex
+        strength 0.26
+        contrast 1.3
+        scale 1.5
+        height_min 96
+        height_max 288
+        grade {
+          tint 1.2 1 0.68
+          hue_shift 6
+          saturation 1.15
+          contrast 1.12
+          brightness 0.98
+        }
+      }
+    }
+    role Ceiling {
+      base_texture "textures/stein1x/base/base_crete01"
+      tex_scale 1
+      grade {
+        tint 1.16 0.96 0.66
+        hue_shift 6
+        saturation 1.16
+        contrast 1.14
+        brightness 0.94
+      }
+    }
+    role Pillar {
+      base_texture "textures/stein1x/wall/wall_cement05"
+      tex_scale 1
+      grade {
+        tint 1.3 1.08 0.72
+        hue_shift 6
+        saturation 1.26
+        contrast 1.14
+        brightness 1.04
+      }
+      layer {
+        texture "textures/terrain01x/ground/sand01"
+        channel Dirt
+        blend Vertex
+        strength 0.32
+        contrast 1.3
+        scale 1.6
+        height_min 0
+        height_max 64
+        grade {
+          tint 1.32 1.12 0.76
+          hue_shift 6
+          saturation 1.18
+          contrast 1.06
+          brightness 1.06
+        }
+      }
+    }
+    role Arch {
+      base_texture "textures/stein1x/trim/trim_cement01"
+      tex_scale 1
+      grade {
+        tint 1.36 1.12 0.64
+        hue_shift 6
+        saturation 1.3
+        contrast 1.14
+        brightness 1.04
+      }
+    }
+    role StairTread {
+      base_texture "textures/stein1x/floor/floor_tile01"
+      tex_scale 1.15
+      grade {
+        tint 1.26 1.04 0.7
+        hue_shift 6
+        saturation 1.22
+        contrast 1.12
+        brightness 1.02
+      }
+      layer {
+        texture "textures/terrain01x/ground/sand01"
+        channel Dirt
+        blend Vertex
+        strength 0.36
+        contrast 1.25
+        scale 1.6
+        height_min 0
+        height_max 0
+        grade {
+          tint 1.34 1.14 0.78
+          hue_shift 6
+          saturation 1.18
+          contrast 1.06
+          brightness 1.08
+        }
+      }
+    }
+    role StairRiser {
+      base_texture "textures/stein1x/base/base_cement01"
+      tex_scale 1
+      grade {
+        tint 1.18 0.96 0.64
+        hue_shift 6
+        saturation 1.2
+        contrast 1.14
+        brightness 0.96
+      }
+    }
+    role Ramp {
+      base_texture "textures/terrain01x/ground/sand03"
+      tex_scale 1.1
+      grade {
+        tint 1.26 1.06 0.72
+        hue_shift 6
+        saturation 1.2
+        contrast 1.1
+        brightness 1.04
+      }
+    }
+    role DoorFrame {
+      base_texture "textures/stein1x/trim/trim_cement01"
+      tex_scale 1
+      grade {
+        tint 1.38 1.14 0.6
+        hue_shift 6
+        saturation 1.34
+        contrast 1.14
+        brightness 1.04
+      }
+    }
+    role WindowFrame {
+      base_texture "textures/stein1x/trim/trim_cement01"
+      tex_scale 1
+      grade {
+        tint 1.32 1.08 0.64
+        hue_shift 6
+        saturation 1.28
+        contrast 1.14
+        brightness 1.02
+      }
+    }
+    role WindowGlass {
+      base_texture "textures/glassx/base/hexglass"
+      tex_scale 1
+      grade {
+        tint 0.46 0.92 1.34
+        hue_shift -8
+        saturation 1.4
+        contrast 1.12
+        brightness 1.04
+      }
+    }
+    role Trim {
+      base_texture "textures/metaltechx/wall/aluyellow"
+      tex_scale 1
+      grade {
+        tint 1.42 1.18 0.5
+        hue_shift 6
+        saturation 1.38
+        contrast 1.14
+        brightness 1.06
+      }
+    }
+    role MetalAccent {
+      base_texture "textures/metaltechx/wall/alu"
+      tex_scale 1
+      grade {
+        tint 1.46 1.18 0.48
+        hue_shift 6
+        saturation 1.4
+        contrast 1.16
+        brightness 1.06
+      }
+    }
+    role Detail {
+      base_texture "textures/facility114x/base/baseblue"
+      tex_scale 1
+      grade {
+        tint 0.48 0.84 1.38
+        hue_shift -6
+        saturation 1.42
+        contrast 1.16
+        brightness 1.02
+      }
+    }
+  }
+
+  variant "noon" {
+    display_name "Noon"
+    grade {
+      tint 1.06 1.02 0.94
+      hue_shift 2
+      saturation 1.08
+      contrast 1.08
+      brightness 1.08
+    }
+    dirt_bias 0.8
+    wear_bias 0.75
+    greenery_bias 0.1
+    light_warmth 0.75
+    brightness 1.14
+    sun_color 1.22 1.08 0.82
+    sun_direction 0.3 -0.22 0.93
+    ambient_color 0.18 0.14 0.1
+    fog_color 0.22 0.18 0.12
+    fog_density 0.00035
+    sky "textures/skies/heaven"
+  }
+
+  variant "tomb" {
+    display_name "Tomb"
+    grade {
+      tint 0.88 0.78 0.68
+      hue_shift 4
+      saturation 0.92
+      contrast 1.2
+      brightness 0.82
+    }
+    dirt_bias 1.7
+    wear_bias 1.55
+    greenery_bias 0.05
+    light_warmth 0.85
+    brightness 0.84
+    sun_color 0.94 0.68 0.36
+    sun_direction 0.64 -0.2 0.74
+    ambient_color 0.08 0.06 0.05
+    fog_color 0.1 0.08 0.05
+    fog_density 0.00085
+    sky "textures/skies/exosystem2"
+    overrides {
+      role Floor {
+        base_texture "textures/terrain01x/ground/drylake01"
+        tex_scale 1.1
+        grade {
+          tint 1.04 0.86 0.62
+          hue_shift 4
+          saturation 1.05
+          contrast 1.18
+          brightness 0.86
+        }
+        layer {
+          texture "textures/terrain01x/ground/sand01"
+          channel Dirt
+          blend Vertex
+          strength 0.56
+          contrast 1.25
+          scale 1.5
+          height_min 0
+          height_max 0
+          grade {
+            tint 1.16 0.96 0.66
+            hue_shift 4
+            saturation 1.1
+            contrast 1.08
+            brightness 0.92
+          }
+        }
+      }
+    }
+  }
+
+  variant "eclipse" {
+    display_name "Eclipse"
+    grade {
+      tint 0.96 0.76 0.94
+      hue_shift -12
+      saturation 1.18
+      contrast 1.22
+      brightness 0.88
+    }
+    dirt_bias 1.05
+    wear_bias 1
+    greenery_bias 0
+    light_warmth 0.1
+    brightness 0.88
+    sun_color 1.18 0.56 0.42
+    sun_direction 0.76 -0.15 0.63
+    ambient_color 0.1 0.07 0.12
+    fog_color 0.12 0.07 0.11
+    fog_density 0.0007
+    sky "textures/skies/distant_sunset"
+  }
+
+  kit {
+    rule "sun_skirting" {
+      kind Sweep
+      target WallFoot
+      profile "skirting_heavy"
+      material_role FloorTrim
+      secondary_role WallLower
+      relief_depth 7
+      width 18
+      height 20
+      spacing 0
+      min_span 32
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Battered sandstone plinth base grounds temple walls against windblown sand."
+    }
+    rule "sun_cornice" {
+      kind Sweep
+      target WallHead
+      profile "cornice_stepped"
+      material_role Arch
+      secondary_role WallUpper
+      relief_depth 16
+      width 22
+      height 24
+      spacing 0
+      min_span 48
+      max_span 0
+      min_height 96
+      density_weight 1
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Stepped monumental Egyptian cornice crowns upper sandstone halls."
+    }
+    rule "sun_gold_frieze" {
+      kind Sweep
+      target WallHead
+      profile "trim_deco"
+      material_role MetalAccent
+      secondary_role Detail
+      relief_depth 10
+      width 18
+      height 16
+      spacing 0
+      min_span 48
+      max_span 0
+      min_height 108
+      density_weight 0.95
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Gilded geometric frieze inlays ceremonial sun-temple bands below the ceiling."
+    }
+    rule "sun_door_lintel" {
+      kind Module
+      target Doorway
+      profile "flat_lintel"
+      material_role DoorFrame
+      secondary_role MetalAccent
+      relief_depth 8
+      width 96
+      height 128
+      spacing 0
+      min_span 48
+      max_span 320
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.85
+      soft false
+      emits_light false
+      reason "Monumental post-and-lintel sandstone portal frames temple passages cleanly."
+    }
+    rule "sun_pillar_collar" {
+      kind Module
+      target Pillar
+      profile "pillar_fluted_collar"
+      material_role MetalAccent
+      secondary_role Pillar
+      relief_depth 8
+      width 48
+      height 192
+      spacing 0
+      min_span 24
+      max_span 192
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Fluted lotus-style collar bands dress towering sandstone temple columns."
+    }
+    rule "sun_pilaster" {
+      kind Module
+      target WallBay
+      profile "wall_pilaster"
+      material_role Pillar
+      secondary_role MetalAccent
+      relief_depth 7
+      width 32
+      height 192
+      spacing 224
+      min_span 128
+      max_span 0
+      min_height 0
+      density_weight 0.95
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Carved sandstone pilasters divide temple chambers into monumental bays."
+    }
+    rule "sun_brazier" {
+      kind LightFixture
+      target Alcove
+      profile "brazier"
+      material_role MetalAccent
+      secondary_role Detail
+      relief_depth 24
+      width 28
+      height 36
+      spacing 0
+      min_span 64
+      max_span 192
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.9
+      soft false
+      emits_light true
+      light_color 1.28 0.84 0.36
+      light_intensity 1.65
+      light_radius 350
+      reason "Gilded temple oil brazier illuminates alcoves with radiant golden flame."
+    }
+    rule "sun_torch" {
+      kind LightFixture
+      target Pillar
+      profile "torch_sconce"
+      material_role MetalAccent
+      secondary_role Detail
+      relief_depth 10
+      width 12
+      height 24
+      spacing 192
+      min_span 64
+      max_span 0
+      min_height 80
+      density_weight 0.95
+      dial Detail
+      dial_sensitivity 0.85
+      soft false
+      emits_light true
+      light_color 1.24 0.8 0.36
+      light_intensity 1.35
+      light_radius 300
+      reason "Bronze flame sconces on temple columns light interior corridors."
+    }
+    rule "sun_glyph_light" {
+      kind LightFixture
+      target WallBay
+      profile "glow_rune"
+      material_role MetalAccent
+      secondary_role Detail
+      relief_depth 4
+      width 26
+      height 26
+      spacing 256
+      min_span 96
+      max_span 0
+      min_height 88
+      density_weight 0.85
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light true
+      light_color 1.3 1.02 0.42
+      light_intensity 1.05
+      light_radius 220
+      reason "Sun-blessed glowing hieroglyph focuses warm light along shrine bays."
+    }
+    rule "sun_tablet" {
+      kind Prop
+      target WallBay
+      profile "rune_tablet"
+      material_role Arch
+      secondary_role MetalAccent
+      relief_depth 6
+      width 32
+      height 46
+      spacing 224
+      min_span 96
+      max_span 0
+      min_height 36
+      density_weight 0.9
+      dial Clutter
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Carved hieroglyph stele adds authentic temple relief along wall bays."
+    }
+    rule "sun_banner" {
+      kind Prop
+      target WallBay
+      profile "wall_banner"
+      material_role Detail
+      secondary_role MetalAccent
+      relief_depth 6
+      width 32
+      height 76
+      spacing 288
+      min_span 128
+      max_span 0
+      min_height 64
+      density_weight 0.8
+      dial Clutter
+      dial_sensitivity 1
+      soft true
+      emits_light false
+      reason "Lapis-and-gold ceremonial pennant hangs gracefully beside sun pillars."
+    }
+  }
+}

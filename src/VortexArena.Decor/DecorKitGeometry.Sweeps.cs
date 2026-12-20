@@ -1,0 +1,451 @@
+using System.Numerics;
+
+namespace VortexArena.Decor;
+
+public static partial class DecorKitGeometry
+{
+    private readonly record struct SweepProfileLoop(Vector2[] Points, bool SmoothNormals);
+
+    /// <summary>
+    /// Extrude a named 2D cross-section profile cleanly along a 3D polyline run with mitered corners,
+    /// ear-clipped end caps, outward-wound triangles, and continuous world-unit UVs.
+    /// </summary>
+    /// <param name="profileId">One of <see cref="SweepProfileIds"/>.</param>
+    /// <param name="polyline">Ordered 3D points along the host edge/wall run (at least 2 distinct points).</param>
+    /// <param name="wallNormal">Outward normal of the host surface at the start of the polyline.</param>
+    /// <param name="reliefDepth">Maximum outward extrusion depth along the surface normal (Quake units).</param>
+    /// <param name="height">Profile cross-section height along the perpendicular up direction (Quake units).</param>
+    /// <param name="materialName">Material assigned to the returned mesh.</param>
+    /// <param name="colorGrade">Optional colour grade attached to the mesh.</param>
+    /// <param name="uvScale">Texture repeats per world unit (default 1/64).</param>
+    /// <param name="closedLoop">True to miter-join the last point back to the first point.</param>
+    /// <param name="capEnds">True to emit start and end caps on open polylines.</param>
+    /// <param name="profileUpHint">Optional reference up axis for orienting profile height (defaults to world +Z).</param>
+    public static DecorMeshData GenerateSweep(
+        string profileId,
+        IReadOnlyList<Vector3> polyline,
+        Vector3 wallNormal,
+        float reliefDepth,
+        float height,
+        string materialName = "",
+        DecorColorGrade? colorGrade = null,
+        float uvScale = 1f / 64f,
+        bool closedLoop = false,
+        bool capEnds = true,
+        Vector3? profileUpHint = null)
+    {
+        ArgumentNullException.ThrowIfNull(polyline);
+        if (!IsKnownSweepProfile(profileId))
+            throw new ArgumentException($"Unknown sweep profile '{profileId}'.", nameof(profileId));
+
+        var mesh = new DecorMeshData
+        {
+            MaterialName = materialName ?? string.Empty,
+            ColorGrade = colorGrade ?? DecorColorGrade.Identity,
+            IsSoft = false,
+            IsGlass = false,
+        };
+
+        if (!float.IsFinite(reliefDepth) || reliefDepth <= 1e-4f
+            || !float.IsFinite(height) || height <= 1e-4f
+            || !float.IsFinite(uvScale) || uvScale <= 0f)
+        {
+            return mesh;
+        }
+
+        // Deduplicate consecutive identical points
+        var pts = new List<Vector3>(polyline.Count);
+        for (int i = 0; i < polyline.Count; i++)
+        {
+            Vector3 p = polyline[i];
+            if (!float.IsFinite(p.X) || !float.IsFinite(p.Y) || !float.IsFinite(p.Z))
+                return mesh;
+            if (pts.Count == 0 || Vector3.DistanceSquared(pts[^1], p) > 1e-6f)
+                pts.Add(p);
+        }
+        if (closedLoop && pts.Count >= 2 && Vector3.DistanceSquared(pts[0], pts[^1]) <= 1e-6f)
+            pts.RemoveAt(pts.Count - 1);
+
+        if (pts.Count < 2 || (closedLoop && pts.Count < 3))
+            return mesh;
+
+        int stationCount = pts.Count;
+        int segCount = closedLoop ? stationCount : stationCount - 1;
+
+        // Compute segment tangents and arc-length coordinates
+        var segDirs = new Vector3[segCount];
+        var arcLengths = new float[stationCount + (closedLoop ? 1 : 0)];
+        for (int s = 0; s < segCount; s++)
+        {
+            Vector3 delta = pts[(s + 1) % stationCount] - pts[s];
+            float len = delta.Length();
+            segDirs[s] = len > 1e-6f ? delta / len : Vector3.UnitX;
+            arcLengths[s + 1] = arcLengths[s] + len;
+        }
+
+        // Establish stable up axis and side handedness from the first segment and wallNormal
+        Vector3 t0 = segDirs[0];
+        Vector3 n0 = wallNormal - t0 * Vector3.Dot(wallNormal, t0);
+        if (n0.LengthSquared() < 1e-8f)
+        {
+            Vector3 fallbackN = MathF.Abs(t0.Y) < 0.9f ? Vector3.UnitY : Vector3.UnitX;
+            n0 = fallbackN - t0 * Vector3.Dot(fallbackN, t0);
+        }
+        n0 = Vector3.Normalize(n0);
+
+        Vector3 upRef = profileUpHint ?? (MathF.Abs(t0.Z) < 0.9f ? Vector3.UnitZ : Vector3.UnitX);
+        Vector3 upAxis = Vector3.Cross(t0, n0);
+        if (upAxis.LengthSquared() < 1e-8f)
+            upAxis = SafeNormalize(upRef, Vector3.UnitZ);
+        else
+            upAxis = Vector3.Normalize(upAxis);
+
+        float sideSign = 1f;
+        if (Vector3.Dot(upAxis, upRef) < 0f)
+        {
+            upAxis = -upAxis;
+            sideSign = -1f;
+        }
+
+        // Per-segment outward normal orthogonal to segment tangent and upAxis
+        var segNormals = new Vector3[segCount];
+        for (int s = 0; s < segCount; s++)
+        {
+            Vector3 sn = Vector3.Cross(upAxis, segDirs[s]) * sideSign;
+            segNormals[s] = sn.LengthSquared() > 1e-8f ? Vector3.Normalize(sn) : n0;
+        }
+
+        // Per-station miter vectors (clamped so acute corners never spike excessively)
+        var stationOut = new Vector3[stationCount];
+        var stationUp = new Vector3[stationCount];
+        for (int i = 0; i < stationCount; i++)
+        {
+            stationUp[i] = upAxis;
+            if (!closedLoop && i == 0)
+            {
+                stationOut[i] = segNormals[0];
+            }
+            else if (!closedLoop && i == stationCount - 1)
+            {
+                stationOut[i] = segNormals[segCount - 1];
+            }
+            else
+            {
+                Vector3 prevN = segNormals[(i - 1 + segCount) % segCount];
+                Vector3 nextN = segNormals[i % segCount];
+                Vector3 bisector = prevN + nextN;
+                if (bisector.LengthSquared() < 1e-6f)
+                {
+                    stationOut[i] = nextN;
+                }
+                else
+                {
+                    Vector3 miterDir = Vector3.Normalize(bisector);
+                    float cosHalf = MathF.Max(0.4f, Vector3.Dot(miterDir, nextN));
+                    float miterScale = MathF.Min(2.5f, 1f / cosHalf);
+                    stationOut[i] = miterDir * miterScale;
+                }
+            }
+        }
+
+        bool isBio = string.Equals(profileId, "bio_tendril", StringComparison.OrdinalIgnoreCase);
+        SweepProfileLoop[] loops = BuildSweepProfile(profileId);
+
+        for (int l = 0; l < loops.Length; l++)
+        {
+            SweepProfileLoop loop = loops[l];
+            Vector2[] profile = loop.Points;
+            int pCount = profile.Length;
+
+            // Precompute profile perimeter arc coordinates & 2D outward edge/vertex normals
+            var profArc = new float[pCount + 1];
+            var edgeNormals2D = new Vector2[pCount];
+            for (int k = 0; k < pCount; k++)
+            {
+                Vector2 a = new(profile[k].X * reliefDepth, profile[k].Y * height);
+                Vector2 b = new(profile[(k + 1) % pCount].X * reliefDepth, profile[(k + 1) % pCount].Y * height);
+                Vector2 e = b - a;
+                float eLen = e.Length();
+                profArc[k + 1] = profArc[k] + eLen;
+                // CCW profile loop -> outward 2D normal is (e.Y, -e.X)
+                edgeNormals2D[k] = eLen > 1e-6f ? new Vector2(e.Y / eLen, -e.X / eLen) : Vector2.UnitX;
+            }
+
+            var vertNormals2D = new Vector2[pCount];
+            for (int k = 0; k < pCount; k++)
+            {
+                Vector2 nPrev = edgeNormals2D[(k - 1 + pCount) % pCount];
+                Vector2 nCurr = edgeNormals2D[k];
+                Vector2 sum = nPrev + nCurr;
+                vertNormals2D[k] = sum.LengthSquared() > 1e-6f ? Vector2.Normalize(sum) : nCurr;
+            }
+
+            Vector3 EvalPoint(int stIdx, float arcPos, Vector2 pNorm)
+            {
+                float depthMod = 1f;
+                if (isBio && pNorm.X > 0.05f)
+                {
+                    // Gentle deterministic organic rib undulation strictly within [0.82, 1.0] * reliefDepth
+                    depthMod = 0.91f + 0.09f * MathF.Sin(arcPos * 0.14f);
+                }
+                float d = pNorm.X * reliefDepth * depthMod;
+                float h = pNorm.Y * height;
+                return pts[stIdx] + stationOut[stIdx] * d + stationUp[stIdx] * h;
+            }
+
+            // Extrude segments
+            for (int s = 0; s < segCount; s++)
+            {
+                int i0 = s;
+                int i1 = (s + 1) % stationCount;
+                float u0 = arcLengths[s] * uvScale;
+                float u1 = arcLengths[s + 1] * uvScale;
+                Vector3 segN = segNormals[s];
+                Vector3 segU = upAxis;
+
+                for (int k = 0; k < pCount; k++)
+                {
+                    int kNext = (k + 1) % pCount;
+                    Vector3 a0 = EvalPoint(i0, arcLengths[s], profile[k]);
+                    Vector3 a1 = EvalPoint(i1, arcLengths[s + 1], profile[k]);
+                    Vector3 b1 = EvalPoint(i1, arcLengths[s + 1], profile[kNext]);
+                    Vector3 b0 = EvalPoint(i0, arcLengths[s], profile[kNext]);
+
+                    float v0 = profArc[k] * uvScale;
+                    float v1 = profArc[k + 1] * uvScale;
+
+                    if (loop.SmoothNormals)
+                    {
+                        Vector2 vn0 = vertNormals2D[k];
+                        Vector2 vn1 = vertNormals2D[kNext];
+                        Vector3 nA = SafeNormalize(segN * vn0.X + segU * vn0.Y, segN);
+                        Vector3 nB = SafeNormalize(segN * vn1.X + segU * vn1.Y, segN);
+                        AddTriangle(mesh, a0, a1, b1, nA, nA, nB, new(u0, v0), new(u1, v0), new(u1, v1), White, White, White);
+                        AddTriangle(mesh, a0, b1, b0, nA, nB, nB, new(u0, v0), new(u1, v1), new(u0, v1), White, White, White);
+                    }
+                    else
+                    {
+                        Vector2 en = edgeNormals2D[k];
+                        Vector3 faceHint = SafeNormalize(segN * en.X + segU * en.Y, segN);
+                        AddFlatQuad(mesh, a0, a1, b1, b0, faceHint,
+                            new(u0, v0), new(u1, v0), new(u1, v1), new(u0, v1), White);
+                    }
+                }
+            }
+
+            // Start & end caps for open sweeps
+            if (!closedLoop && capEnds)
+            {
+                var scaled2D = new Vector2[pCount];
+                for (int k = 0; k < pCount; k++)
+                    scaled2D[k] = new Vector2(profile[k].X * reliefDepth, profile[k].Y * height);
+
+                List<(int A, int B, int C)> capTris = TriangulateSimplePolygon2D(scaled2D);
+
+                Vector3 startNormal = -segDirs[0];
+                Vector3 endNormal = segDirs[segCount - 1];
+                int lastStation = stationCount - 1;
+
+                for (int t = 0; t < capTris.Count; t++)
+                {
+                    (int ia, int ib, int ic) = capTris[t];
+                    Vector2 uva = scaled2D[ia] * uvScale;
+                    Vector2 uvb = scaled2D[ib] * uvScale;
+                    Vector2 uvc = scaled2D[ic] * uvScale;
+
+                    AddTriangle(mesh,
+                        EvalPoint(0, arcLengths[0], profile[ia]),
+                        EvalPoint(0, arcLengths[0], profile[ib]),
+                        EvalPoint(0, arcLengths[0], profile[ic]),
+                        startNormal, startNormal, startNormal,
+                        uva, uvb, uvc, White, White, White);
+
+                    AddTriangle(mesh,
+                        EvalPoint(lastStation, arcLengths[lastStation], profile[ia]),
+                        EvalPoint(lastStation, arcLengths[lastStation], profile[ic]),
+                        EvalPoint(lastStation, arcLengths[lastStation], profile[ib]),
+                        endNormal, endNormal, endNormal,
+                        uva, uvc, uvb, White, White, White);
+                }
+            }
+        }
+
+        mesh.RecalculateBounds();
+        return mesh;
+    }
+
+    private static SweepProfileLoop[] BuildSweepProfile(string profileId) => profileId.ToLowerInvariant() switch
+    {
+        "skirting_bevel" => new[]
+        {
+            new SweepProfileLoop(new Vector2[]
+            {
+                new(0.00f, 0.00f),
+                new(1.00f, 0.00f),
+                new(1.00f, 0.72f),
+                new(0.55f, 1.00f),
+                new(0.00f, 1.00f),
+            }, SmoothNormals: false),
+        },
+
+        "skirting_heavy" => new[]
+        {
+            new SweepProfileLoop(new Vector2[]
+            {
+                new(0.00f, 0.00f),
+                new(1.00f, 0.00f),
+                new(1.00f, 0.45f),
+                new(0.72f, 0.54f),
+                new(0.72f, 0.84f),
+                new(0.36f, 1.00f),
+                new(0.00f, 1.00f),
+            }, SmoothNormals: false),
+        },
+
+        "cornice_stepped" => new[]
+        {
+            new SweepProfileLoop(new Vector2[]
+            {
+                new(0.00f, 0.00f),
+                new(0.34f, 0.00f),
+                new(0.34f, 0.28f),
+                new(0.68f, 0.34f),
+                new(0.68f, 0.66f),
+                new(1.00f, 0.72f),
+                new(1.00f, 1.00f),
+                new(0.00f, 1.00f),
+            }, SmoothNormals: false),
+        },
+
+        "cornice_cove" => new[]
+        {
+            new SweepProfileLoop(BuildCorniceCovePoints(), SmoothNormals: false),
+        },
+
+        "pipe_single" => new[]
+        {
+            new SweepProfileLoop(BuildCircleLoop(0.55f, 0.50f, 0.45f, 0.45f, 8), SmoothNormals: true),
+        },
+
+        "pipe_twin" => new[]
+        {
+            new SweepProfileLoop(BuildCircleLoop(0.58f, 0.25f, 0.42f, 0.22f, 8), SmoothNormals: true),
+            new SweepProfileLoop(BuildCircleLoop(0.58f, 0.75f, 0.42f, 0.22f, 8), SmoothNormals: true),
+        },
+
+        "cable_bundle" => new[]
+        {
+            new SweepProfileLoop(BuildCircleLoop(0.36f, 0.26f, 0.25f, 0.22f, 6), SmoothNormals: true),
+            new SweepProfileLoop(BuildCircleLoop(0.36f, 0.74f, 0.25f, 0.22f, 6), SmoothNormals: true),
+            new SweepProfileLoop(BuildCircleLoop(0.74f, 0.50f, 0.25f, 0.22f, 6), SmoothNormals: true),
+        },
+
+        "rail_bar" => new[]
+        {
+            new SweepProfileLoop(new Vector2[]
+            {
+                new(0.42f, 0.20f),
+                new(0.90f, 0.20f),
+                new(1.00f, 0.34f),
+                new(1.00f, 0.66f),
+                new(0.90f, 0.80f),
+                new(0.42f, 0.80f),
+                new(0.32f, 0.66f),
+                new(0.32f, 0.34f),
+            }, SmoothNormals: false),
+        },
+
+        "trim_strip" => new[]
+        {
+            new SweepProfileLoop(new Vector2[]
+            {
+                new(0.00f, 0.00f),
+                new(0.84f, 0.00f),
+                new(1.00f, 0.18f),
+                new(1.00f, 0.82f),
+                new(0.84f, 1.00f),
+                new(0.00f, 1.00f),
+            }, SmoothNormals: false),
+        },
+
+        "bio_tendril" => new[]
+        {
+            new SweepProfileLoop(new Vector2[]
+            {
+                new(0.00f, 0.14f),
+                new(0.62f, 0.06f),
+                new(0.96f, 0.26f),
+                new(0.76f, 0.50f),
+                new(1.00f, 0.74f),
+                new(0.66f, 0.94f),
+                new(0.00f, 0.86f),
+            }, SmoothNormals: true),
+        },
+
+        "trim_gothic" => new[]
+        {
+            new SweepProfileLoop(new Vector2[]
+            {
+                new(0.00f, 0.00f),
+                new(0.85f, 0.00f),
+                new(1.00f, 0.22f),
+                new(0.56f, 0.44f),
+                new(0.96f, 0.64f),
+                new(0.66f, 0.86f),
+                new(0.28f, 1.00f),
+                new(0.00f, 1.00f),
+            }, SmoothNormals: false),
+        },
+
+        "trim_deco" => new[]
+        {
+            new SweepProfileLoop(new Vector2[]
+            {
+                new(0.00f, 0.00f),
+                new(0.54f, 0.00f),
+                new(0.54f, 0.18f),
+                new(0.82f, 0.18f),
+                new(0.82f, 0.36f),
+                new(1.00f, 0.36f),
+                new(1.00f, 0.64f),
+                new(0.82f, 0.64f),
+                new(0.82f, 0.82f),
+                new(0.54f, 0.82f),
+                new(0.54f, 1.00f),
+                new(0.00f, 1.00f),
+            }, SmoothNormals: false),
+        },
+
+        _ => throw new ArgumentException($"Unknown sweep profile '{profileId}'.", nameof(profileId)),
+    };
+
+    private static Vector2[] BuildCorniceCovePoints()
+    {
+        // Concave cove curve rising from (0.22, 0.0) up to (1.0, 0.82) around exterior center (1.0, 0.0),
+        // then crown lip (1.0, 1.0) -> (0.0, 1.0). Strictly simple CCW polygon inside [0, 1] x [0, 1].
+        const int arcSteps = 5;
+        var pts = new List<Vector2>(arcSteps + 4) { new(0.00f, 0.00f) };
+        for (int i = 0; i <= arcSteps; i++)
+        {
+            float t = (float)i / arcSteps;
+            float angle = MathF.PI - t * (MathF.PI * 0.5f); // PI -> PI/2
+            float x = 1.00f + 0.78f * MathF.Cos(angle);
+            float y = 0.00f + 0.82f * MathF.Sin(angle);
+            pts.Add(new Vector2(Math.Clamp(x, 0f, 1f), Math.Clamp(y, 0f, 1f)));
+        }
+        pts.Add(new Vector2(1.00f, 1.00f));
+        pts.Add(new Vector2(0.00f, 1.00f));
+        return pts.ToArray();
+    }
+
+    private static Vector2[] BuildCircleLoop(float cx, float cy, float rx, float ry, int sides)
+    {
+        var pts = new Vector2[sides];
+        for (int i = 0; i < sides; i++)
+        {
+            float a = (2f * MathF.PI * i) / sides;
+            pts[i] = new Vector2(cx + rx * MathF.Cos(a), cy + ry * MathF.Sin(a));
+        }
+        return pts;
+    }
+}

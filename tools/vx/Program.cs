@@ -33,6 +33,7 @@ internal static class Program
             {
                 "doctor" => Doctor.Run(commandArgs, json),
                 "maps" => Maps.Run(commandArgs, json),
+                "decorate" => Decorate.Run(commandArgs, json),
                 "setup" => Setup.Run(commandArgs, json),
                 "update" => Update.Run(commandArgs, json),
                 "engine" => Engine.Run(commandArgs, json),
@@ -104,6 +105,15 @@ internal static class Program
                             --only <map>    just these (repeatable)
                             --rebuild       compile from the maps-src submodule
                                             instead (delegates to Python)
+              decorate    Run headless procedural map decoration (policy O5-B: map
+                          recipe decides, no player override).
+                            --list-styles   list all available .vtheme styles
+                            <map> --style <id> [--variant <v>] [--seed <n>]
+                                            [--detail|--wear|--clutter|--greenery 0..1]
+                                            [--warmth -1..1] [--brightness 0.1..2.5]
+                                            [--out <path.vmap> | --in-place]
+                                            [--bake-cache [dir]] [--bake-materials]
+                                            [--themes-dir <dir>]
               engine      Fetch the export templates pinned by engine.lock.json.
                             --verify-only   report drift, change nothing
                             --force         re-download everything

@@ -17,6 +17,7 @@ namespace VortexArena.Game.Loaders;
 ///   <item>DXT1 / BC1 — RGB with optional 1-bit alpha (FourCC <c>"DXT1"</c>)</item>
 ///   <item>DXT3 / BC2 — explicit 4-bit alpha (FourCC <c>"DXT3"</c>)</item>
 ///   <item>DXT5 / BC3 — interpolated alpha (FourCC <c>"DXT5"</c>)</item>
+///   <item>DXT2 / DXT4 — BC2 / BC3 decoded from premultiplied to straight alpha</item>
 ///   <item>BC4 — single channel (FourCC <c>"ATI1"</c>/<c>"BC4U"</c>, or DX10)</item>
 ///   <item>BC5 — two channel (FourCC <c>"ATI2"</c>/<c>"BC5U"</c>, or DX10)</item>
 ///   <item>BC6H / BC7 via the DX10 extended header — passed through compressed</item>
@@ -71,6 +72,102 @@ internal static class DdsDecoder
     /// and the GPU stores the texture compressed (~4-6× less VRAM + upload) — which is exactly what DarkPlaces
     /// does with these files. Files without a full chain (or non-S3TC) keep the RGBA8 decode path.</para>
     /// </summary>
+    /// <summary>
+    /// Direct-from-disk fast path for loose pass-through S3TC/RGTC/BC7 <c>.dds</c> files (such as the
+    /// <c>dds1/</c> warm texture cache): reads the 148-byte header, then streams the compressed mip chain
+    /// straight from the <see cref="System.IO.FileStream"/> into the exact-size pooled
+    /// <see cref="RgbaDecodeBuffer"/> without an intermediate file-scratch read or 460+ MB <c>Array.Copy</c>.
+    /// Returns null when the file is not pass-through (caller falls back to <see cref="Decode(byte[], int)"/>).
+    /// </summary>
+    public static Image? TryDecodePassThroughFile(string diskPath)
+    {
+        try
+        {
+            using var fs = new System.IO.FileStream(
+                diskPath, System.IO.FileMode.Open, System.IO.FileAccess.Read, System.IO.FileShare.Read);
+            long fileLen = fs.Length;
+            if (fileLen < 128 || fileLen > int.MaxValue)
+                return null;
+            int hdrRead = (int)System.Math.Min(148L, fileLen);
+            byte[] hdr = new byte[148];
+            fs.ReadExactly(hdr, 0, hdrRead);
+
+            if (hdr[0] != 'D' || hdr[1] != 'D' || hdr[2] != 'S' || hdr[3] != ' ')
+                return null;
+            if (U32(hdr, 4) != 124)
+                return null;
+
+            uint hdrFlags = U32(hdr, 8);
+            int height = (int)U32(hdr, 12);
+            int width = (int)U32(hdr, 16);
+            if (width <= 0 || height <= 0 || width > 1 << 14 || height > 1 << 14)
+                return null;
+            int mipCount = (hdrFlags & 0x20000) != 0 ? (int)U32(hdr, 28) : 1;
+            uint pfFlags = U32(hdr, 80);
+            if ((pfFlags & DDPF_FOURCC) == 0)
+                return null;
+            uint fourCc = U32(hdr, 84);
+            int dataOffset = 128;
+
+            BcKind kind;
+            int blockBytes;
+            Image.Format gpuFormat;
+            if (fourCc == FourCc('D', 'X', 'T', '1')) { kind = BcKind.Dxt1; blockBytes = 8; gpuFormat = Image.Format.Dxt1; }
+            else if (fourCc == FourCc('D', 'X', 'T', '3')) { kind = BcKind.Dxt3; blockBytes = 16; gpuFormat = Image.Format.Dxt3; }
+            else if (fourCc == FourCc('D', 'X', 'T', '5')) { kind = BcKind.Dxt5; blockBytes = 16; gpuFormat = Image.Format.Dxt5; }
+            else if (fourCc == FourCc('A', 'T', 'I', '2') || fourCc == FourCc('B', 'C', '5', 'U'))
+            { kind = BcKind.Bc5; blockBytes = 16; gpuFormat = Image.Format.RgtcRg; }
+            else if (fourCc == FourCc('D', 'X', '1', '0'))
+            {
+                if (hdrRead < 148) return null;
+                dataOffset = 148;
+                if (!MapDxgi(U32(hdr, 128), out kind, out blockBytes, out gpuFormat))
+                    return null;
+                if (kind == BcKind.Bc4) return null;
+            }
+            else return null;
+
+            (int chainLevels, long chainBytes) = FullChainSize(width, height, blockBytes);
+            bool useMips = mipCount >= chainLevels && dataOffset + chainBytes <= fileLen && chainBytes <= int.MaxValue;
+            long readBytes;
+            if (useMips)
+            {
+                readBytes = chainBytes;
+            }
+            else if (kind == BcKind.PassThroughOnly)
+            {
+                long lvl0 = (long)((width + 3) / 4) * ((height + 3) / 4) * blockBytes;
+                if (dataOffset + lvl0 > fileLen || lvl0 > int.MaxValue) return null;
+                readBytes = lvl0;
+            }
+            else
+            {
+                return null;
+            }
+
+            byte[] slice = RgbaDecodeBuffer.Rent((int)readBytes, clear: false);
+            try
+            {
+                // Copy any tail bytes already pulled in the 148-byte header read (when dataOffset == 128).
+                int preRead = System.Math.Min(hdrRead - dataOffset, (int)readBytes);
+                if (preRead > 0)
+                    System.Array.Copy(hdr, dataOffset, slice, 0, preRead);
+                int remaining = (int)readBytes - preRead;
+                if (remaining > 0)
+                    fs.ReadExactly(slice, preRead, remaining);
+                return Image.CreateFromData(width, height, useMips, gpuFormat, slice);
+            }
+            finally
+            {
+                RgbaDecodeBuffer.Return(slice);
+            }
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
     public static Image? Decode(byte[] data, int length)
     {
         // "DDS " magic (4) + 124-byte DDS_HEADER = 128 bytes before the pixel data.
@@ -104,10 +201,13 @@ internal static class DdsDecoder
             BcKind kind;
             int blockBytes;
             Image.Format gpuFormat;
+            bool premultiplied = fourCc == FourCc('D', 'X', 'T', '2') || fourCc == FourCc('D', 'X', 'T', '4');
 
             if (fourCc == FourCc('D', 'X', 'T', '1')) { kind = BcKind.Dxt1; blockBytes = 8;  gpuFormat = Image.Format.Dxt1; }
-            else if (fourCc == FourCc('D', 'X', 'T', '3')) { kind = BcKind.Dxt3; blockBytes = 16; gpuFormat = Image.Format.Dxt3; }
-            else if (fourCc == FourCc('D', 'X', 'T', '5')) { kind = BcKind.Dxt5; blockBytes = 16; gpuFormat = Image.Format.Dxt5; }
+            else if (fourCc == FourCc('D', 'X', 'T', '2') || fourCc == FourCc('D', 'X', 'T', '3'))
+            { kind = BcKind.Dxt3; blockBytes = 16; gpuFormat = Image.Format.Dxt3; }
+            else if (fourCc == FourCc('D', 'X', 'T', '4') || fourCc == FourCc('D', 'X', 'T', '5'))
+            { kind = BcKind.Dxt5; blockBytes = 16; gpuFormat = Image.Format.Dxt5; }
             // The pre-DX10 spellings of BC4/BC5 (ATI's originals + the "U"nsigned aliases some tools write).
             else if (fourCc == FourCc('A', 'T', 'I', '1') || fourCc == FourCc('B', 'C', '4', 'U'))
             { kind = BcKind.Bc4; blockBytes = 8;  gpuFormat = Image.Format.RgtcR; }
@@ -141,8 +241,8 @@ internal static class DdsDecoder
             // breakage (the skin shader reads gloss from .g, which RGTC_R leaves at 0). It is 3 files here, so
             // the residual cost is a rounding error against the 40 — and the real fix is upstream of this
             // decoder anyway, in MaybeCompress choosing RGTC_R for a greyscale glow/gloss map at all.
-            bool passThrough = kind is BcKind.Dxt1 or BcKind.Dxt3 or BcKind.Dxt5
-                                    or BcKind.Bc5 or BcKind.PassThroughOnly;
+            bool passThrough = !premultiplied && kind is (BcKind.Dxt1 or BcKind.Dxt3 or BcKind.Dxt5
+                                    or BcKind.Bc5 or BcKind.PassThroughOnly);
             if (passThrough)
             {
                 (int chainLevels, long chainBytes) = FullChainSize(width, height, blockBytes);
@@ -197,6 +297,8 @@ internal static class DdsDecoder
                 };
                 if (!ok)
                     return null;
+                if (premultiplied)
+                    RestoreStraightAlpha(outRgba);
                 return Image.CreateFromData(width, height, false, Image.Format.Rgba8, outRgba);
             }
             finally
@@ -222,6 +324,18 @@ internal static class DdsDecoder
         }
 
         return null; // luminance / YUV / other — not shipped for world textures
+    }
+
+    // DXT2/DXT4 store RGB scaled by alpha. The engine's particle and image shaders apply alpha themselves.
+    private static void RestoreStraightAlpha(byte[] rgba)
+    {
+        for (int i = 0; i < rgba.Length; i += 4)
+        {
+            int alpha = rgba[i + 3];
+            if (alpha == 255) continue;
+            for (int channel = i; channel < i + 3; channel++)
+                rgba[channel] = alpha == 0 ? (byte)0 : (byte)System.Math.Min(255, (rgba[channel] * 255 + alpha / 2) / alpha);
+        }
     }
 
     /// <summary>

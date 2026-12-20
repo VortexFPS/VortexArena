@@ -462,11 +462,14 @@ public sealed class Arc : Weapon
 
         // QC arc.qc:360-460: trace the bezier segment-by-segment from w_shotorg; the first segment that hits
         // terminates the beam. last_origin_prev feeds the damage force direction (normalize(new_origin - prev)).
+        Vector3 beamStart = shot.Origin;
+        Vector3 beamDirInFrame = st.BeamDir;
         Vector3 lastOrigin = shot.Origin;
         Vector3 lastOriginPrev = Vector3.Zero;
         Vector3 end = beamEndPos; // straight-beam fallback for the force dir + trail endpoint
         TraceResult tr = default;
         bool hitSomething = false;
+        var beamSegments = new List<(Vector3 From, Vector3 To)>();
         // QC arc.qc:375 traces through WarpZone_traceline_antilag at ANTILAG_LATENCY: rewind other players to the
         // shooter's view-time so a high-ping player's beam connects on a strafing target. Bracket the whole swept
         // trace (no-op on a client / bot-only server / test where no lag-comp provider is installed).
@@ -479,15 +482,29 @@ public sealed class Arc : Weapon
             // divisor for t.
             int segCount = (int)MathF.Floor(segments);
             if (segCount < 1) segCount = 1;
+            Vector3 segAnchor = shot.Origin;
             for (int i = 1; i <= segCount; ++i)
             {
-                Vector3 newOrigin = BezierQuadratic(shot.Origin, controlPoint, beamEndPos, i / segments);
-                tr = Api.Trace.Trace(lastOrigin, Vector3.Zero, Vector3.Zero, newOrigin, MoveFilter.Normal, actor);
+                Vector3 newOrigin = BezierQuadratic(beamStart, controlPoint, beamEndPos, i / segments);
+                WarpzoneTraceResult wzr = Api.Trace.TraceLineWarpzone(lastOrigin, newOrigin, MoveFilter.Normal, actor);
+                tr = wzr.Trace;
                 lastOriginPrev = lastOrigin;
+                if (wzr.ZonesCrossed > 0)
+                {
+                    beamSegments.Add((segAnchor, wzr.FirstCrossPoint));
+                    segAnchor = wzr.FirstExitPoint;
+                    beamStart = wzr.Transform.TransformPoint(beamStart);
+                    controlPoint = wzr.Transform.TransformPoint(controlPoint);
+                    beamEndPos = wzr.Transform.TransformPoint(beamEndPos);
+                    lastOriginPrev = wzr.Transform.TransformPoint(lastOriginPrev);
+                    newOrigin = wzr.Transform.TransformPoint(newOrigin);
+                    beamDirInFrame = QMath.Normalize(wzr.Transform.TransformDirection(beamDirInFrame));
+                }
                 lastOrigin = tr.EndPos;
                 end = newOrigin; // the swept direction for this segment (matches QC's per-segment new_origin)
                 if (tr.Fraction < 1f) { hitSomething = true; break; }
             }
+            beamSegments.Add((segAnchor, tr.EndPos));
         }
         finally { LagComp.End(); }
 
@@ -495,7 +512,7 @@ public sealed class Arc : Weapon
         // the whole-beam dir; fall back to beam_dir when there is no prior segment (single straight segment).
         Vector3 segDir = hitSomething && (end - lastOriginPrev).LengthSquared() > 1e-6f
             ? QMath.Normalize(end - lastOriginPrev)
-            : st.BeamDir;
+            : beamDirInFrame;
 
         Entity? hit = hitSomething ? tr.Ent : null;
         // QC arc.qc:420 sets beam_type = ARC_BT_HEAL when the beam connects to a teammate with healing
@@ -542,10 +559,10 @@ public sealed class Arc : Weapon
             else
             {
                 float perSec = isPlayer ? (burst ? Beam.BurstDamage : Beam.Damage) : Beam.NonPlayerDamage;
-                // Exponential distance falloff (beam_falloff_*).
+                // Exponential distance falloff (beam_falloff_*). Measure in the final hit's frame across portals.
                 float falloff = (Beam.FalloffHalflifeDist > 0f)
                     ? WeaponFiring.ExponentialFalloff(Beam.FalloffMinDist, Beam.FalloffMaxDist,
-                        Beam.FalloffHalflifeDist, (tr.EndPos - shot.Origin).Length())
+                        Beam.FalloffHalflifeDist, (tr.EndPos - beamStart).Length())
                     : 1f;
                 float damage = perSec * coefficient * falloff;
                 // QC arc.qc:452-455: force direction is the swept segment direction (new_dir), not the whole-beam dir.
@@ -554,19 +571,18 @@ public sealed class Arc : Weapon
             }
         }
 
-        // Sweep the beam trail origin->endpos. QC nets beam_type (MISS/WALL/HIT use the normal beam; HEAL uses
-        // the heal-beam variant) — emit ARC_BEAM_HEAL on the heal branch, ARC_BEAM otherwise.
-        EffectEmitter.Emit(healed ? "ARC_BEAM_HEAL" : "ARC_BEAM", shot.Origin, tr.EndPos, 0);
-        // QC Draw_ArcBeam draws the cylindric beam LINE (Draw_CylindricLine) in ADDITION to the trailparticles
-        // above. Emit the drawn line origin->hit-point (count 0, end in velocity — the Beam route convention).
-        // Tint: the damage beam uses the Arc's m_color blue (arc.qh '0.463 0.612 0.886'); the heal beam uses the
-        // arc_beam_heal green (effectinfo 0x20FF20). The per-beam_type thickness is now broadcast by selecting the
-        // wider burst-line variant (Draw_CylindricLine thickness 8 normal / 14 burst) when this beam is the burst
-        // type, so all clients read the Base thickness. The spinning muzzle-flash entity and the hit/muzzle dynamic
-        // lights remain CSQC render plumbing not modelled here (residual weapon-arc.beam.visual render gap).
+        // Sweep the beam trail origin->endpos (split across warpzones so each segment lives in one room).
+        // QC nets beam_type (MISS/WALL/HIT use the normal beam; HEAL uses the heal-beam variant) — emit
+        // ARC_BEAM_HEAL on the heal branch, ARC_BEAM otherwise.
+        string trailEffectName = healed ? "ARC_BEAM_HEAL" : "ARC_BEAM";
+        Effect? lineEffect = Effects.ByName(healed ? "ARC_BEAM_LINE_HEAL" : (burst ? "ARC_BEAM_LINE_BURST" : "ARC_BEAM_LINE"));
         Vector3 beamColor = healed ? new Vector3(0.125f, 1f, 0.125f) : Color;
-        EffectEmitter.Emit(Effects.ByName(healed ? "ARC_BEAM_LINE_HEAL" : (burst ? "ARC_BEAM_LINE_BURST" : "ARC_BEAM_LINE")),
-            shot.Origin, tr.EndPos, 0, beamColor, beamColor);
+        for (int s = 0; s < beamSegments.Count; s++)
+        {
+            var (segFrom, segTo) = beamSegments[s];
+            EffectEmitter.Emit(trailEffectName, segFrom, segTo, 0);
+            EffectEmitter.Emit(lineEffect, segFrom, segTo, 0, beamColor, beamColor);
+        }
 
         st.ArcBeam = actor; // mark the beam as live this frame
         // Looping beam sound on (actor, CH_WEAPON) — DP loopsound(beam, CH_SHOTS_SINGLE, SND_ARC_LOOP). Emitted

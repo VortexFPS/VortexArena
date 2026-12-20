@@ -63,6 +63,10 @@ public partial class DialogSettingsMisc : QcTab
         TR();
         TR();
             TDempty(0.5f);
+            TD(1, 2, Qc.Button("Map Editor Settings…", () => Menu?.Push(new DialogEditorSettings()),
+                "Configure map editor workspaces, per-workspace keys, grid, lighting, hints, and accessibility"));
+        TR();
+            TDempty(0.5f);
             TD(1, 2, Qc.Button("Advanced settings...", () => Menu?.Push(new DialogCvarList()),
                 "Advanced settings where you can tweak every single variable of the game"));
         TR();

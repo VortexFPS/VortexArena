@@ -156,6 +156,25 @@ public sealed class Cheats
                 if (TeleportToTarget(p, argv.Length > 1 ? argv[1] : "")) AddCheats(p, 1);
                 return true;
 
+            case "setpos":
+                if (!Allowed(p, logAttempt: true, cheatName: verb)) return false;
+                if (argv.Length >= 4
+                    && float.TryParse(argv[1], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out float px)
+                    && float.TryParse(argv[2], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out float py)
+                    && float.TryParse(argv[3], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out float pz)
+                    && float.IsFinite(px) && float.IsFinite(py) && float.IsFinite(pz))
+                {
+                    MapMover.SetOrigin(p, new Vector3(px, py, pz));
+                    p.Velocity = Vector3.Zero;
+                    p.Flags &= ~EntFlags.OnGround;
+                    p.AntilagNeedsClear = true;
+                    AddCheats(p, 1);
+                    Echo($"setpos {px:0.##} {py:0.##} {pz:0.##}");
+                    return true;
+                }
+                Echo("Usage: sv_cheats 1; restart; cmd setpos <x> <y> <z>");
+                return true;
+
             case "pointparticles":
                 if (!Allowed(p, logAttempt: true, cheatName: verb)) return false;
                 // QC cheats.qc:299: `cmd pointparticles <effectname> <position> <velocity> <countmultiplier>`.

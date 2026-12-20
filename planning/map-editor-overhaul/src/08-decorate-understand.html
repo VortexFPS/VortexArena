@@ -1,0 +1,117 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Decorate workspace: what the editor understood about the map</title>
+<link rel="stylesheet" href="mock.css">
+<style>
+  .steps { position: absolute; top: 52px; left: 50%; transform: translateX(-50%); display: flex; align-items: center; height: 38px; padding: 0 6px; background: var(--panel); border: 1px solid var(--line); border-radius: 19px; white-space: nowrap; }
+  .steps .st { display: flex; align-items: center; gap: 7px; padding: 0 12px; height: 28px; border-radius: 14px; color: var(--dim); font-size: 12.5px; }
+  .steps .st i.n { width: 18px; height: 18px; border-radius: 50%; display: grid; place-items: center; font: 700 10px Xolonium; font-style: normal; background: rgb(147 166 192 / .2); color: var(--text); }
+  .steps .st.on { background: var(--accent-soft); color: #fff; outline: 1px solid var(--accent-line); font-weight: 700; } .steps .st.on i.n { background: var(--accent); }
+  .steps .ar { color: var(--faint); }
+  .lg { display: grid; grid-template-columns: 16px 1fr auto; gap: 7px 9px; align-items: center; font-size: 12.5px; }
+  .lg i { width: 16px; height: 16px; border-radius: 3px; border: 1px solid rgb(0 0 0 / .4); }
+  .lg span:nth-child(3n) { color: var(--dim); font: 11px var(--mono); }
+  .q { border: 1px solid var(--line-soft); border-radius: 4px; padding: 8px 9px; background: rgb(147 166 192 / .05); }
+  .q.hot { border-color: rgb(255 194 26 / .6); background: rgb(255 194 26 / .07); }
+  .room { display: grid; grid-template-columns: 1fr auto; gap: 4px 8px; align-items: center; padding: 7px 8px; border-radius: 3px; font-size: 12.5px; }
+  .room.on { background: var(--accent-soft); outline: 1px solid var(--accent-line); outline-offset: -1px; }
+  .room small { grid-column: 1 / -1; color: var(--dim); font-size: 11px; }
+  svg .portal { fill: rgb(109 180 242 / .22); stroke: #8cc8ff; stroke-width: 2; stroke-dasharray: 6 4; }
+  svg .lead { stroke: #eaf2fb; stroke-width: 1.2; fill: none; opacity: .8; }
+  svg text.room { font: 700 17px Xolonium, sans-serif; fill: #fff; paint-order: stroke; stroke: rgb(3 6 13 / .85); stroke-width: 4px; text-anchor: middle; }
+  svg text.sub { font: 400 11.5px Xolonium, sans-serif; fill: #cfe0f5; paint-order: stroke; stroke: rgb(3 6 13 / .85); stroke-width: 3.5px; text-anchor: middle; }
+</style>
+<body>
+<div class="screen" style="background-image:url(../renders/doll-interp.jpg)">
+  <div id="world"></div>
+  <div data-top="decorate"></div>
+  <div class="steps">
+    <div class="st on"><i class="n">1</i>Understand the map</div><span class="ar">›</span>
+    <div class="st"><i class="n">2</i>Choose a style</div><span class="ar">›</span>
+    <div class="st"><i class="n">3</i>Refine</div><span class="ar">›</span>
+    <div class="st"><i class="n">4</i>Finish &amp; play</div>
+  </div>
+
+  <div class="panel pad" style="left:10px;top:104px;width:300px">
+    <h3><i data-ic="eye" class="sm"></i>What I see in this map</h3>
+    <div class="lg">
+      <i style="background:#3d80d6"></i><span>Floors</span><span>5</span>
+      <i style="background:#b8a178"></i><span>Walls</span><span>12 runs</span>
+      <i style="background:#737885"></i><span>Ceilings <span class="faint">(hidden here)</span></span><span>3</span>
+      <i style="background:#a66bd6"></i><span>Pillars</span><span>4</span>
+      <i style="background:#2ebf70"></i><span>Stairs</span><span>1 · 4 steps</span>
+      <i style="background:#33b8a6"></i><span>Ramps</span><span>1 · 31°</span>
+      <i style="background:#57c7f0"></i><span>Windows</span><span>1</span>
+      <i style="background:#8cc8ff;opacity:.6;border-style:dashed"></i><span>Doorways</span><span>2</span>
+    </div>
+    <div class="sep"></div>
+    <div class="lg">
+      <i style="background:#ff5e6e"></i><span>Jump pad</span><span>1</span>
+      <i style="background:#ffc21a"></i><span>Item spot</span><span>1</span>
+    </div>
+    <div class="row good" style="font-size:11.5px;margin-top:8px;align-items:flex-start"><i data-ic="lock" class="sm"></i><span>Gameplay pieces keep one familiar look in every style, so players always recognise them.</span></div>
+    <div class="sep"></div>
+    <div class="row" style="gap:6px;flex-wrap:wrap">
+      <span class="chip on" style="height:22px;font-size:11.5px"><span class="dot"></span>Cutaway</span><span class="chip" style="height:22px;font-size:11.5px">Walk through</span><span class="chip" style="height:22px;font-size:11.5px">Routes</span><span class="chip" style="height:22px;font-size:11.5px">Light &amp; sky</span>
+    </div>
+  </div>
+
+  <div class="panel pad" style="right:10px;top:104px;width:330px">
+    <h3><i data-ic="layers" class="sm"></i>Rooms<span class="right dim">click one to rename or re-role it</span></h3>
+    <div class="room on"><b>Hall</b><span class="sel">Main hall</span><small>1024 × 768, 320 high · colonnade of 4 · raised platform · 1 window</small></div>
+    <div class="room"><span>Corridor</span><span class="sel">Connector</span><small>192 wide, 192 high · joins Hall and Side room</small></div>
+    <div class="room"><span>Side room</span><span class="sel">Side room</span><small>448 × 256, 256 high · dead end · 1 loose box</small></div>
+    <div class="sep"></div>
+    <h3 class="warn"><i data-ic="warn" class="sm"></i>Two things I am not sure about</h3>
+    <div class="col" style="gap:8px">
+      <div class="q hot"><div style="font-size:12.5px">The <b>box</b> in the Side room: part of the building, or a loose object?</div>
+        <div class="row" style="gap:5px;margin-top:6px"><span class="btn sm">Building</span><span class="btn sm blue">Loose object</span><span class="btn sm ghost"><i data-ic="focus" class="sm"></i>Show me</span></div></div>
+      <div class="q hot"><div style="font-size:12.5px">The <b>ramp</b> is steep (31°). Do players walk it, or is it only for looks?</div>
+        <div class="row" style="gap:5px;margin-top:6px"><span class="btn sm blue">They walk it</span><span class="btn sm">Only looks</span><span class="btn sm ghost"><i data-ic="focus" class="sm"></i>Show me</span></div></div>
+    </div>
+    <div class="sep"></div>
+    <div class="dim" style="font-size:11.5px;line-height:1.5;margin-bottom:8px">Anything wrong? Point at it and say what it is. Every style uses this understanding, so a fix here fixes them all.</div>
+    <div class="row" style="gap:5px;flex-wrap:wrap">
+      <span class="btn sm"><i data-ic="pick" class="sm"></i>This is a…</span><span class="btn sm"><i data-ic="merge" class="sm"></i>Join rooms</span><span class="btn sm"><i data-ic="clip" class="sm"></i>Split room</span><span class="btn sm"><i data-ic="lock" class="sm"></i>Leave alone</span>
+    </div>
+    <div class="sep"></div>
+    <span class="btn primary" style="width:100%">Looks right — choose a style <i data-ic="chev" class="sm"></i></span>
+  </div>
+
+  <div id="hints"></div>
+  <div id="status"></div>
+</div>
+<script src="vx-scene.js"></script><script src="mock.js"></script>
+<script>
+const { kbd, mouse } = MOCK, sem = VX.arena().sem;
+document.getElementById('world').outerHTML = MOCK.world(VX.shots.doll, 1600, 900, (W) => {
+  const out = [];
+  for (const d of sem.doors) {
+    const a = [d.c[0] - d.along[0] * d.w / 2, d.c[1] - d.along[1] * d.w / 2], b = [d.c[0] + d.along[0] * d.w / 2, d.c[1] + d.along[1] * d.w / 2];
+    out.push(W.poly([[a[0], a[1], 0], [b[0], b[1], 0], [b[0], b[1], d.h], [a[0], a[1], d.h]], 'portal'));
+    out.push(W.label([d.c[0], d.c[1], d.h + 26], 'doorway · ' + d.w + ' wide'));
+  }
+  const names = { hall: ['Hall', 'main hall'], corridor: ['Corridor', 'connector'], side: ['Side room', 'side room'] };
+  for (const s of sem.spaces) {
+    const p = W.pt([s.label[0], s.label[1], 0]), [n, r] = names[s.id];
+    out.push(`<text class="room" x="${p[0]}" y="${p[1]}">${n}</text><text class="sub" x="${p[0]}" y="${p[1] + 17}">${r}</text>`);
+  }
+  // call-outs: a leader line from the thing to a plain label
+  const call = (p, dx, dy, text) => { const q = W.pt(p); return `<path class="lead" d="M${q[0]},${q[1]}L${q[0] + dx},${q[1] + dy}"/><circle cx="${q[0]}" cy="${q[1]}" r="3.5" fill="#fff" stroke="#06101c"/>` + W.label([q[0] + dx, q[1] + dy], text, { dy: dy < 0 ? -6 : 16, anchor: dx < 0 ? 'end' : 'start', dx: dx < 0 ? -4 : 4 }); };
+  out.push(call([512, 176, 320], 90, -30, 'pillar · 1 of 4'));
+  out.push(call([640, 384, 96], 150, 70, 'stairs · 4 steps of 24'));
+  out.push(call([624, 672, 48], -150, 40, 'ramp · 31°'));
+  out.push(call([360, 120, 6], -60, 60, 'jump pad · kept as it is'));
+  out.push(call([864, 384, 150], -70, -90, 'item spot · kept as it is'));
+  out.push(call([1024, 384, 232], -40, -90, 'window · lets the sun in'));
+  out.push(call([832, 1024, 48], 80, -60, 'box · not sure'));
+  return out;
+});
+document.getElementById('hints').outerHTML = MOCK.hints([
+  [mouse('l'), 'pick a part'], [mouse('r'), 'say what it is'], [mouse('m') + ' drag', 'turn the view'], [mouse('w'), 'zoom'], [kbd('X'), 'cut away a floor'], [kbd('Enter'), 'looks right'],
+]);
+document.getElementById('status').outerHTML = MOCK.status([
+  ['eye', '', '3 rooms · 2 doorways · 1 window · 4 pillars'], ['clock', 'Read in', '0.6 s'], ['warn', '', '2 questions'],
+], [['undo', 'Undo', 'Rename room', 'Ctrl Z'], ['save', '', 'Saved 1 min ago', 'Ctrl S']]);
+MOCK.fillIn();
+</script>

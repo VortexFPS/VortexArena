@@ -1,0 +1,2753 @@
+using System;
+using System.Collections.Generic;
+using Godot;
+using VortexArena.Common.Config;
+using VortexArena.Common.Diagnostics;
+using VortexArena.Common.Services;
+using VortexArena.Engine.Simulation;
+using VortexArena.Formats.Vmap;
+using VortexArena.Game.Decor;
+using VortexArena.Game.Editor.Blocks;
+using VortexArena.Game.Editor.Radiant;
+
+namespace VortexArena.Game.Editor.Hud;
+
+/// <summary>
+/// Root <see cref="CanvasLayer"/> host for the Control-based map editor HUD (backlog H1/H2).
+///
+/// Sits on <see cref="DefaultLayer"/> (layer 7: above <c>FullHud</c> layer 4, <c>NetHud</c> layer 5, and
+/// <c>ModLayer</c> layer 6; below <c>MenuLayer</c> layer 10, chat layer 90, loading layer 100, and the
+/// developer console layer 128). Driven directly from <c>NetGame</c>'s existing editor-HUD sync loop via
+/// <see cref="SyncState"/> and <see cref="SyncBarData"/> — zero extra per-frame <c>_Process</c> overhead.
+///
+/// Owns <see cref="EditorCursorState"/> for Tab cursor mode + temporary RMB viewport look, manages all
+/// registered <see cref="EditorHudPanel"/> instances (including the docked <see cref="TopBar"/> and
+/// <see cref="StatusBar"/>), tracks the active <see cref="EditorWorkspace"/>, and displays both a minimal
+/// click-through cursor-mode indicator pill above the status bar and transient status toasts beneath the
+/// top bar.
+/// </summary>
+public sealed partial class EditorHudShell : CanvasLayer
+{
+    /// <summary>CanvasLayer z-index: above match HUD (4–6), cleanly below pause/main menus (10) and console (128).</summary>
+    public const int DefaultLayer = 7;
+
+    /// <summary>Cvar: when non-zero, cursor mode is hold-Tab instead of toggle-Tab (default 0 = toggle).</summary>
+    public const string CvarCursorHold = "cl_editor_cursor_hold";
+
+    /// <summary>Cvar: uniform scale multiplier for the editor Control HUD (0.75–1.75, default 1).</summary>
+    public const string CvarHudScale = "cl_editor_hud_scale";
+
+    /// <summary>Cvar: show the 1-line tool description callout beside the active tool on the rail (default 1).</summary>
+    public const string CvarRailDesc = "cl_editor_rail_desc";
+
+    /// <summary>Cvar: show bot navigation links while working with the Waypoint tool (default 1).</summary>
+    public const string CvarWaypointLinks = "cl_editor_waypoint_links";
+
+    /// <summary>Cvar: contextual hint strip display mode (0 = Always, 1 = UntilLearned, 2 = Never; default 1).</summary>
+    public const string CvarHintsMode = "cl_editor_hints_mode";
+
+    /// <summary>Cvar: serialized per-hint usage counts for <see cref="EditorHintsDisplayMode.UntilLearned"/> persistence.</summary>
+    public const string CvarHintsLearned = "cl_editor_hints_learned";
+
+    /// <summary>Cvar: enable the radial tool wheel on Q (default 1 = enabled).</summary>
+    public const string CvarWheelEnabled = "cl_editor_wheel_enabled";
+
+    /// <summary>Cvar: when non-zero, Q toggles the tool wheel instead of hold-to-open (default 0 = hold).</summary>
+    public const string CvarWheelToggle = "cl_editor_wheel_toggle";
+
+    /// <summary>Cvar: selection bounding-box size label visibility (0 = never, 1 = while dragging, 2 = always; default 2).</summary>
+    public const string CvarSizeLabels = "cl_editor_size_labels";
+
+    /// <summary>Cvar: editor measurement units (0 = game units 'u', 1 = metres 'm' at 32u = 1m; default 0).</summary>
+    public const string CvarUnits = "cl_editor_units";
+
+    /// <summary>Cvar: use colour-blind safe axis triad on handles and the orientation tripod (default 0).</summary>
+    public const string CvarColorblindAxes = "cl_editor_colorblind_axes";
+
+    /// <summary>Cvar: show the H10 player-size wireframe &amp; eye-height scale ghost (default 0).</summary>
+    public const string CvarPlayerGhost = "cl_editor_player_ghost";
+
+    /// <summary>Cvar: show the H10 ledge reachability overlay tinted by step/jump/crouch-jump height (default 0).</summary>
+    public const string CvarReachOverlay = "cl_editor_reach_overlay";
+
+    /// <summary>Cvar: first-run editor tour completion flag (0 = show tour on first entry, 1 = dismissed; default 0).</summary>
+    public const string CvarTourDone = "cl_editor_tour_done";
+
+    private readonly List<EditorHudPanel> _panels = new();
+    private readonly HashSet<EditorWorkspace> _loadedWorkspaces = new()
+    {
+        EditorWorkspace.Blocks,
+        EditorWorkspace.Fly,
+        EditorWorkspace.Radiant,
+        EditorWorkspace.Decorate,
+        EditorWorkspace.Play,
+    };
+
+    private Control _root = null!;
+    private EditorGizmoOverlay _gizmoOverlay = null!;
+    private EditorRadiantWorkspace _radiantWorkspace = null!;
+    private EditorBlocksWorkspace _blocksWorkspace = null!;
+    private EditorDecorateWorkspace _decorateWorkspace = null!;
+    private EditorTopBar _topBar = null!;
+    private EditorStatusBar _statusBar = null!;
+    private EditorInspectorPanel _inspector = null!;
+    private EditorShapeBuilderCard _shapeBuilderCard = null!;
+    private EditorFilterPanel _filterPanel = null!;
+    private EditorCrosshairLabel _crosshairLabel = null!;
+    private EditorHintStrip _hintStrip = null!;
+    private EditorSettingsDialog _settingsDialog = null!;
+    private EditorToolWheel _toolWheel = null!;
+    private EditorContextMenu _contextMenu = null!;
+    private EditorCommandFinder _commandFinder = null!;
+    private EditorFindReplaceDialog _findReplaceDialog = null!;
+    private EditorBrowserDialog _browserDialog = null!;
+    private EditorProblemsPanel _problemsPanel = null!;
+    private EditorToastStack _toastStack = null!;
+    private EditorTourCard _tourCard = null!;
+    private CenterContainer _cursorBannerAnchor = null!;
+    private PanelContainer _cursorBanner = null!;
+    private HBoxContainer _cursorBannerRow = null!;
+    private EditorIconRect _cursorBannerIcon = null!;
+    private Label _cursorBannerTitle = null!;
+    private EditorInputCombo _cursorBannerToggleCombo = null!;
+    private Label _cursorBannerToggleLabel = null!;
+    private EditorInputCombo _cursorBannerPeekCombo = null!;
+    private Label _cursorBannerPeekLabel = null!;
+
+    private Action<string>? _commandSink;
+    private Func<IVmapOp, bool>? _applyInspectorOp;
+    private Action? _focusSelectionCallback;
+    private Func<Vmap.EditorController?>? _controllerProvider;
+    private Action<System.Numerics.Vector3, System.Numerics.Vector3>? _flyToCallback;
+    private Action? _shapeBuilderCommitCallback;
+    private Action? _shapeBuilderCancelCallback;
+    private EditorWorkspace _activeEditWorkspace = EditorWorkspaceInfo.DefaultWorkspace;
+    private bool _built;
+    private bool _suppressCursorPill;
+    private bool _cursorBannerRaisedForHints;
+    private float _hudScale = 1f;
+    private bool _highContrast;
+    private bool _altAxisColors;
+    private bool _hudPanelsVisible = true;
+    private string? _lastSyncedPresetCvar;
+    private string? _lastSyncedLearnedCvar;
+    private string? _lastSyncedTourDoneCvar;
+    private bool _hasCrosshairCacheKey;
+    private CrosshairCacheKey _lastCrosshairCacheKey;
+    private bool _wasSnapInvertedWhileDragging;
+    private bool _hasInspectorCache;
+    private VmapDocument? _lastInspectorDoc;
+    private int _lastInspectorGeomVersion;
+    private int _lastInspectorSelCount;
+    private int _lastInspectorSelHash;
+    private bool _lastInspectorTexLock;
+    private VmapDocument? _lastCheckedDoc;
+    private int _lastCheckedGeomVersion = -1;
+    private uint _lastCheckedBlockVersion = uint.MaxValue;
+    private IReadOnlyList<MapCheckIssue> _cachedProblems = Array.Empty<MapCheckIssue>();
+    private int _cachedProblemCount;
+    private int _cachedErrorCount;
+    private bool _problemsPanelWantedOpen;
+
+    public EditorHudShell()
+    {
+        Layer = DefaultLayer;
+        Visible = false;
+        Cursor.StateChanged += OnCursorStateChanged;
+    }
+
+    /// <summary>Pure cursor-mode state machine (Tab toggle/hold + temporary RMB look).</summary>
+    public EditorCursorState Cursor { get; } = new();
+
+    /// <summary>Contextual hint catalog and per-action learned tracker (backlog H5).</summary>
+    public EditorHintTracker Hints { get; } = new();
+
+    /// <summary>First-run tour state model (backlog H10).</summary>
+    public EditorTourModel Tour { get; } = new(active: false);
+
+    /// <summary>Click-through gizmo read-out &amp; orientation tripod overlay (backlog H9/H10).</summary>
+    public EditorGizmoOverlay GizmoOverlay
+    {
+        get
+        {
+            EnsureBuilt();
+            return _gizmoOverlay;
+        }
+    }
+
+    /// <summary>Four-view Radiant workspace container (backlog R1–R3, plug-in dock slots for R4–R7).</summary>
+    public EditorRadiantWorkspace RadiantWorkspace
+    {
+        get
+        {
+            EnsureBuilt();
+            return _radiantWorkspace;
+        }
+    }
+
+    /// <summary>True while editing inside the Radiant workspace.</summary>
+    public bool IsRadiantActive => IsEditorSession && IsEditing && ActiveWorkspace == EditorWorkspace.Radiant;
+
+    /// <summary>Blocks workspace container (backlog K4–K8: hotbar, shape strip, crosshair, palette, saved builds).</summary>
+    public EditorBlocksWorkspace BlocksWorkspace
+    {
+        get
+        {
+            EnsureBuilt();
+            return _blocksWorkspace;
+        }
+    }
+
+    /// <summary>True while editing inside the Blocks workspace.</summary>
+    public bool IsBlocksActive => IsEditorSession && IsEditing && ActiveWorkspace == EditorWorkspace.Blocks;
+
+    /// <summary>True while the K5 Block Palette (<c>E</c>) modal is open.</summary>
+    public bool IsBlocksPaletteOpen => _built && _blocksWorkspace is { IsPaletteOpen: true };
+
+    /// <summary>Decorate workspace container (backlog D10, D15, D16, D3, D21: Steps 1–4 + Style Editor).</summary>
+    public EditorDecorateWorkspace DecorateWorkspace
+    {
+        get
+        {
+            EnsureBuilt();
+            return _decorateWorkspace;
+        }
+    }
+
+    /// <summary>True while editing inside the Decorate workspace (<c>F8</c>).</summary>
+    public bool IsDecorateActive => IsEditorSession && IsEditing && ActiveWorkspace == EditorWorkspace.Decorate;
+
+    /// <summary>True while the D21 Style Editor panel inside Decorate is open.</summary>
+    public bool IsDecorateStyleEditorOpen => _built && _decorateWorkspace is { IsStyleEditorOpen: true };
+
+    /// <summary>Stacked confirmation toast list (backlog H10).</summary>
+    public EditorToastStack ToastStack
+    {
+        get
+        {
+            EnsureBuilt();
+            return _toastStack;
+        }
+    }
+
+    /// <summary>Dismissible bottom-right first-run tour card (backlog H10).</summary>
+    public EditorTourCard TourCard
+    {
+        get
+        {
+            EnsureBuilt();
+            return _tourCard;
+        }
+    }
+
+    /// <summary>Click-through crosshair readout overlay (backlog H5, replacing legacy <c>EditorActionPanel</c>).</summary>
+    public EditorCrosshairLabel CrosshairLabel
+    {
+        get
+        {
+            EnsureBuilt();
+            return _crosshairLabel;
+        }
+    }
+
+    /// <summary>Click-through bottom-center contextual hint strip (backlog H5).</summary>
+    public EditorHintStrip HintStrip
+    {
+        get
+        {
+            EnsureBuilt();
+            return _hintStrip;
+        }
+    }
+
+    /// <summary>Full-rect Control root carrying the scaled editor <see cref="Theme"/>.</summary>
+    public Control Root
+    {
+        get
+        {
+            EnsureBuilt();
+            return _root;
+        }
+    }
+
+    /// <summary>Full-width docked top bar (workspace tabs, map name, safety alerts, utility hooks).</summary>
+    public EditorTopBar TopBar
+    {
+        get
+        {
+            EnsureBuilt();
+            return _topBar;
+        }
+    }
+
+    /// <summary>Full-width docked bottom status bar (grid, align, snap, selection, coords, lighting, undo, save).</summary>
+    public EditorStatusBar StatusBar
+    {
+        get
+        {
+            EnsureBuilt();
+            return _statusBar;
+        }
+    }
+
+    /// <summary>Modal Map Editor Settings dialog (backlog S1 &amp; S4).</summary>
+    public EditorSettingsDialog SettingsDialog
+    {
+        get
+        {
+            EnsureBuilt();
+            return _settingsDialog;
+        }
+    }
+
+    /// <summary>True while the Editor Settings dialog is open.</summary>
+    public bool IsSettingsOpen => _built && _settingsDialog is { IsOpen: true };
+
+    /// <summary>Right-docked collapsible Inspector panel for the active selection (backlog H4).</summary>
+    public EditorInspectorPanel Inspector
+    {
+        get
+        {
+            EnsureBuilt();
+            return _inspector;
+        }
+    }
+
+    /// <summary>Floating Shape Builder parameter card (backlog T11 &amp; T12, mockup 3-D).</summary>
+    public EditorShapeBuilderCard ShapeBuilderCard
+    {
+        get
+        {
+            EnsureBuilt();
+            return _shapeBuilderCard;
+        }
+    }
+
+    /// <summary>Kind-level visibility filter panel toggled via <c>editor_filter</c> (backlog T14).</summary>
+    public EditorFilterPanel FilterPanel
+    {
+        get
+        {
+            EnsureBuilt();
+            return _filterPanel;
+        }
+    }
+
+    /// <summary>Toggle the T14 visibility filter panel open or closed.</summary>
+    public void ToggleFilterPanel()
+    {
+        EnsureBuilt();
+        _filterPanel.Toggle();
+    }
+
+    /// <summary>Explicitly open or close the T14 visibility filter panel.</summary>
+    public void SetFilterPanelOpen(bool open)
+    {
+        EnsureBuilt();
+        _filterPanel.SetOpen(open);
+    }
+    /// <summary>Centered radial tool &amp; mode wheel overlay (backlog H6).</summary>
+    public EditorToolWheel ToolWheel
+    {
+        get
+        {
+            EnsureBuilt();
+            return _toolWheel;
+        }
+    }
+
+    /// <summary>Control-based cascading right-click context menu (backlog H7, replacing legacy <c>EditorMenuPanel</c>).</summary>
+    public EditorContextMenu ContextMenu
+    {
+        get
+        {
+            EnsureBuilt();
+            return _contextMenu;
+        }
+    }
+
+    /// <summary>Centered modal Command Finder (<c>F1</c> / <c>editor_find</c>, backlog H8).</summary>
+    public EditorCommandFinder CommandFinder
+    {
+        get
+        {
+            EnsureBuilt();
+            return _commandFinder;
+        }
+    }
+
+    /// <summary>Floating Find &amp; Replace dialog (<c>editor_find_replace</c>, backlog T8).</summary>
+    public EditorFindReplaceDialog FindReplaceDialog
+    {
+        get
+        {
+            EnsureBuilt();
+            return _findReplaceDialog;
+        }
+    }
+
+    /// <summary>Control-based modal browser, property grid, and T6 thumbnail gallery (decision O6-B).</summary>
+    public EditorBrowserDialog BrowserDialog
+    {
+        get
+        {
+            EnsureBuilt();
+            return _browserDialog;
+        }
+    }
+
+    /// <summary>Docked live Map Problems panel (<c>editor_check_map</c> / top-bar Problems chip, backlog T10).</summary>
+    public EditorProblemsPanel ProblemsPanel
+    {
+        get
+        {
+            EnsureBuilt();
+            return _problemsPanel;
+        }
+    }
+
+    /// <summary>Latest cached total issue count from <see cref="SyncMapChecker"/> (backlog T10).</summary>
+    public int CachedProblemCount => _cachedProblemCount;
+
+    /// <summary>Latest cached error-severity issue count from <see cref="SyncMapChecker"/> (backlog T10).</summary>
+    public int CachedErrorCount => _cachedErrorCount;
+
+    /// <summary>Latest cached <see cref="MapCheckIssue"/> list from <see cref="SyncMapChecker"/> (backlog T10).</summary>
+    public IReadOnlyList<MapCheckIssue> CachedProblems => _cachedProblems;
+
+    /// <summary>True while any modal editor overlay (<see cref="ToolWheel"/>, <see cref="ContextMenu"/>, <see cref="CommandFinder"/>, <see cref="FindReplaceDialog"/>, <see cref="BrowserDialog"/>, Blocks Palette, or Decorate Style Editor) is open.</summary>
+    public bool IsAnyOverlayOpen
+        => _built && (_toolWheel.IsOpen || _contextMenu.IsOpen || _commandFinder.IsOpen || _findReplaceDialog.IsOpen || _browserDialog.IsOpen || _blocksWorkspace.IsPaletteOpen || _decorateWorkspace.IsStyleEditorOpen);
+
+    /// <summary>Optional provider returning <c>(ActiveTool, ActiveMode, AlignGridSize)</c> for <c>editor_wheel</c>.</summary>
+    public Func<(EditorTool Tool, ToolMode Mode, float AlignGridSize)>? ToolWheelStateProvider { get; set; }
+    /// <summary>
+    /// Active workspace. Reports <see cref="EditorWorkspace.Play"/> while playtesting inside an editor
+    /// session, and the active edit workspace (<c>Blocks</c>, <c>Fly</c>, <c>Radiant</c>, or <c>Decorate</c>)
+    /// while free-flying in EDIT.
+    /// </summary>
+    public EditorWorkspace ActiveWorkspace
+        => IsEditorSession && !IsEditing ? EditorWorkspace.Play : _activeEditWorkspace;
+
+    /// <summary>Console command sink routed from <c>NetGame</c> for clickable bar buttons and playtest toggle.</summary>
+    public Action<string>? CommandSink
+    {
+        get => _commandSink;
+        set
+        {
+            _commandSink = value;
+            if (_built)
+            {
+                _topBar.CommandSink = value;
+                _statusBar.CommandSink = value;
+                _settingsDialog.CommandSink = value;
+                _toolWheel.CommandSink = DispatchCommand;
+                _contextMenu.CommandSink = DispatchCommand;
+                _commandFinder.CommandSink = DispatchCommand;
+                _browserDialog.CommandSink = DispatchCommand;
+                _blocksWorkspace.CommandSink = DispatchCommand;
+                _decorateWorkspace.CommandSink = DispatchCommand;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Callback wired by the host (<c>NetGame</c>) to apply undoable Inspector edits through
+    /// <c>EditorController.CommitOp</c> and refresh the rendered editor world.
+    /// </summary>
+    public Func<IVmapOp, bool>? ApplyInspectorOp
+    {
+        get => _applyInspectorOp;
+        set
+        {
+            _applyInspectorOp = value;
+            if (_built)
+            {
+                _inspector.ApplyOpSink = DispatchInspectorOp;
+                _findReplaceDialog.ApplyOpSink = DispatchInspectorOp;
+                _radiantWorkspace.CommitOpSink = DispatchInspectorOp;
+                _decorateWorkspace.ApplyOpSink = DispatchInspectorOp;
+            }
+        }
+    }
+
+    /// <summary>Provider returning the active <see cref="Vmap.EditorController"/> for Find &amp; Replace and Problems fly/select.</summary>
+    public Func<Vmap.EditorController?>? ControllerProvider
+    {
+        get => _controllerProvider;
+        set
+        {
+            _controllerProvider = value;
+            if (_built)
+            {
+                _findReplaceDialog.ControllerProvider = value;
+                _radiantWorkspace.ControllerProvider = value;
+            }
+        }
+    }
+
+    /// <summary>Callback flying the free-fly camera to <c>(focusPos, lookAtPos)</c> (backlog T8/T10).</summary>
+    public Action<System.Numerics.Vector3, System.Numerics.Vector3>? FlyToCallback
+    {
+        get => _flyToCallback;
+        set
+        {
+            _flyToCallback = value;
+            if (_built)
+            {
+                _findReplaceDialog.FlyToCallback = value;
+                _radiantWorkspace.FlyToCallback = value;
+                _decorateWorkspace.FlyToCallback = value;
+            }
+        }
+    }
+
+    /// <summary>Callback wired by the host to frame the camera onto the current selection.</summary>
+    public Action? FocusSelectionCallback
+    {
+        get => _focusSelectionCallback;
+        set
+        {
+            _focusSelectionCallback = value;
+            if (_built)
+                _inspector.FocusSelectionCallback = DispatchFocusSelection;
+        }
+    }
+
+    /// <summary>Callback wired by the host to commit the active Shape Builder preview and refresh the world.</summary>
+    public Action? ShapeBuilderCommitCallback
+    {
+        get => _shapeBuilderCommitCallback;
+        set
+        {
+            _shapeBuilderCommitCallback = value;
+            if (_built)
+                _shapeBuilderCard.CommitRequested = value;
+        }
+    }
+
+    /// <summary>Callback wired by the host to cancel the active Shape Builder preview.</summary>
+    public Action? ShapeBuilderCancelCallback
+    {
+        get => _shapeBuilderCancelCallback;
+        set
+        {
+            _shapeBuilderCancelCallback = value;
+            if (_built)
+                _shapeBuilderCard.CancelRequested = value;
+        }
+    }
+
+    /// <summary>True when a text-entry control inside the HUD shell (such as an Inspector, Find &amp; Replace, Shape Builder, or Browser Dialog field) holds focus.</summary>
+    public bool HasTextInputFocus =>
+        _built && (_inspector.HasTextInputFocus
+                   || _findReplaceDialog.HasTextInputFocus
+                   || _browserDialog.HasTextInputFocus
+                   || _shapeBuilderCard.HasTextInputFocus
+                   || _radiantWorkspace.HasTextInputFocus
+                   || _blocksWorkspace.HasTextInputFocus
+                   || _decorateWorkspace.HasTextInputFocus
+                   || (IsInsideTree()
+                       && GetViewport()?.GuiGetFocusOwner() is LineEdit or TextEdit
+                       && _root.IsAncestorOf(GetViewport()!.GuiGetFocusOwner()!)));
+
+    /// <summary>All registered <see cref="EditorHudPanel"/> instances hosted in this shell.</summary>
+    public IReadOnlyList<EditorHudPanel> Panels => _panels;
+
+    /// <summary>Vertical left-docked tool rail panel (backlog H3).</summary>
+    public EditorToolRail? ToolRail { get; private set; }
+
+    /// <summary>Horizontal contextual option bar panel docked below the top bar (backlog H3).</summary>
+    public EditorOptionBar? OptionBar { get; private set; }
+
+    /// <summary>Callback wired by the host to clear placed measurement points for <c>editor_measure clear</c>.</summary>
+    public Action? ClearMeasureCallback { get; set; }
+
+    /// <summary>Current clamped editor HUD scale (<see cref="CvarHudScale"/>).</summary>
+    public float HudScale => _hudScale;
+
+    /// <summary>True while the current match is running the map-editor gametype.</summary>
+    public bool IsEditorSession { get; private set; }
+
+    /// <summary>True while the local mapper is free-flying in EDIT (false in PLAYTEST).</summary>
+    public bool IsEditing { get; private set; }
+
+    /// <summary>True when cursor mode (or a free-cursor workspace like Radiant) frees the mouse pointer right now.</summary>
+    public bool PointerVisible => IsEditorSession && IsEditing && Cursor.PointerVisible;
+
+    /// <summary>True while cursor mode (or a temporary RMB peek from cursor mode) is active.</summary>
+    public bool IsCursorSessionActive => IsEditorSession && IsEditing && Cursor.IsCursorSessionActive;
+
+    /// <summary>Raised whenever cursor visibility or temporary-look state transitions.</summary>
+    public event Action? CursorStateChanged;
+
+    /// <summary>Raised whenever any modal overlay (<see cref="ToolWheel"/>, <see cref="ContextMenu"/>, <see cref="CommandFinder"/>) opens or closes.</summary>
+    public event Action? OverlayStateChanged;
+
+    /// <summary>Raised whenever <see cref="SetWorkspace"/> changes the active workspace.</summary>
+    public event Action<EditorWorkspace>? WorkspaceChanged;
+
+    /// <summary>Raised whenever the Editor Settings modal opens or closes.</summary>
+    public event Action<bool>? SettingsStateChanged;
+
+    /// <summary>Open the Editor Settings modal dialog (optionally targeting a specific page).</summary>
+    public void OpenSettings(EditorSettingsPage? page = null)
+    {
+        EnsureBuilt();
+        _settingsDialog.Open(page);
+    }
+
+    /// <summary>Close the Editor Settings modal dialog if open.</summary>
+    public void CloseSettings()
+    {
+        if (!_built)
+            return;
+        _settingsDialog.Close();
+    }
+
+    /// <summary>Toggle the Editor Settings modal dialog open or closed.</summary>
+    public void ToggleSettings()
+    {
+        EnsureBuilt();
+        _settingsDialog.Toggle();
+    }
+
+    /// <summary>Route Escape to the Editor Settings dialog when open. Returns true if consumed.</summary>
+    public bool HandleSettingsEscape()
+        => _built && _settingsDialog.HandleEscape();
+
+    /// <summary>Register persisted editor HUD cvars and every missing <see cref="EditorCvarRegistry"/> entry at boot.</summary>
+    public static void RegisterDefaults(CvarService cvars)
+    {
+        ArgumentNullException.ThrowIfNull(cvars);
+        cvars.Register(CvarCursorHold, "0", CvarFlags.Save);
+        cvars.Register(CvarHudScale, "1", CvarFlags.Save);
+        // O4-B: defaults to "blocks" now that Blocks (K1-K8) is shipped and loaded.
+        cvars.Register(EditorWorkspaceInfo.CvarDefaultWorkspace, EditorWorkspaceInfo.DefaultWorkspaceValue, CvarFlags.Save);
+        cvars.Register(CvarRailDesc, "1", CvarFlags.Save);
+        cvars.Register(CvarWaypointLinks, "1", CvarFlags.Save);
+        cvars.Register(CvarHintsMode, "1", CvarFlags.Save);
+        cvars.Register(CvarHintsLearned, "", CvarFlags.Save);
+        cvars.Register(CvarWheelEnabled, "1", CvarFlags.Save);
+        cvars.Register(CvarWheelToggle, "0", CvarFlags.Save);
+        cvars.Register(CvarSizeLabels, "2", CvarFlags.Save);
+        cvars.Register(CvarUnits, "0", CvarFlags.Save);
+        cvars.Register(CvarColorblindAxes, "0", CvarFlags.Save);
+        cvars.Register(CvarPlayerGhost, "0", CvarFlags.Save);
+        cvars.Register(CvarReachOverlay, "0", CvarFlags.Save);
+        cvars.Register(CvarTourDone, "0", CvarFlags.Save);
+
+        // S2 unified registry: register every remaining cl_editor_* cvar and attach help descriptions for all of them.
+        IReadOnlyList<EditorCvarSpec> all = EditorCvarRegistry.All;
+        for (int i = 0; i < all.Count; i++)
+        {
+            EditorCvarSpec spec = all[i];
+            cvars.Register(spec.Name, spec.DefaultValue, spec.Persist ? CvarFlags.Save : CvarFlags.None, spec.Help);
+        }
+    }
+
+    /// <summary>
+    /// Register the <c>editor_cursor [0|1|toggle]</c> and
+    /// <c>editor_workspace &lt;blocks|fly|radiant|decorate|play&gt;</c> console/bind commands.
+    /// </summary>
+    public static void RegisterCommands(ConfigInterpreter interp, Func<EditorHudShell?> shellResolver)
+    {
+        ArgumentNullException.ThrowIfNull(interp);
+        ArgumentNullException.ThrowIfNull(shellResolver);
+
+        interp.RegisterCommand("editor_cursor", argv =>
+        {
+            EditorHudShell? shell = shellResolver();
+            if (shell is null || !shell.IsEditorSession || !shell.IsEditing)
+            {
+                Log.Info("editor_cursor: available only while free-flying in the map editor");
+                return;
+            }
+
+            if (argv.Count <= 1 || string.Equals(argv[1], "toggle", StringComparison.OrdinalIgnoreCase))
+            {
+                shell.SetCursorFree(!shell.Cursor.CursorFree);
+                Log.Info($"editor cursor: {(shell.Cursor.PointerVisible ? "free" : "mouse-look")}");
+                return;
+            }
+
+            string arg = argv[1].ToLowerInvariant();
+            if (arg is "1" or "on" or "true" or "free")
+            {
+                shell.SetCursorFree(true);
+                Log.Info("editor cursor: free");
+                return;
+            }
+
+            if (arg is "0" or "off" or "false" or "look")
+            {
+                shell.SetCursorFree(false);
+                Log.Info("editor cursor: mouse-look");
+                return;
+            }
+
+            Log.Help("usage: editor_cursor [0|1|toggle]");
+        });
+
+        interp.RegisterCommand("editor_workspace", argv =>
+        {
+            EditorHudShell? shell = shellResolver();
+            if (shell is null || !shell.IsEditorSession)
+            {
+                Log.Info("editor_workspace: available only in the map editor");
+                return;
+            }
+
+            if (argv.Count <= 1)
+            {
+                Log.Info($"editor workspace: {EditorWorkspaceInfo.Label(shell.ActiveWorkspace)}");
+                Log.Help("usage: editor_workspace <blocks|fly|radiant|decorate|play>");
+                return;
+            }
+
+            if (!EditorWorkspaceInfo.TryParse(argv[1], out EditorWorkspace target))
+            {
+                Log.Help($"editor_workspace: unknown workspace '{argv[1]}' (use: blocks, fly, radiant, decorate, play)");
+                return;
+            }
+
+            shell.SetWorkspace(target);
+        });
+
+        interp.RegisterCommand("editor_measure", argv =>
+        {
+            EditorHudShell? shell = shellResolver();
+            if (shell is null || !shell.IsEditorSession || !shell.IsEditing)
+            {
+                Log.Info("editor_measure: available only while free-flying in the map editor");
+                return;
+            }
+
+            string verb = argv.Count > 1 ? argv[1].ToLowerInvariant() : "clear";
+            if (verb is "clear" or "reset" or "cancel")
+            {
+                shell.ClearMeasureCallback?.Invoke();
+                Log.Info("editor: cleared measure points");
+                return;
+            }
+
+            Log.Help("usage: editor_measure clear");
+        });
+
+        interp.RegisterCommand("editor_hints_reset", _ =>
+        {
+            EditorHudShell? shell = shellResolver();
+            if (shell is not null)
+                shell.ResetLearnedHints(Menu.MenuState.Cvars);
+            else
+                Menu.MenuState.Cvars?.Set(CvarHintsLearned, string.Empty);
+
+            Log.Info("editor hints: learned progress reset");
+        });
+
+        interp.RegisterCommand("editor_settings", argv =>
+        {
+            EditorHudShell? shell = shellResolver();
+            if (shell is null || !shell.IsEditorSession)
+            {
+                Menu.MenuCommand.OpenDialogOverlay?.Invoke("EditorSettings");
+                return;
+            }
+
+            if (argv.Count > 1)
+            {
+                string verb = argv[1].Trim().ToLowerInvariant();
+                if (verb is "close" or "hide" or "0" or "off")
+                {
+                    shell.CloseSettings();
+                    return;
+                }
+                if (verb is "open" or "show" or "1" or "on")
+                {
+                    shell.OpenSettings();
+                    return;
+                }
+                if (EditorSettingsPageInfo.TryParse(argv[1], out EditorSettingsPage targetPage))
+                {
+                    shell.OpenSettings(targetPage);
+                    return;
+                }
+            }
+
+            shell.ToggleSettings();
+        });
+
+        interp.RegisterCommand("editor_wheel", argv =>
+        {
+            EditorHudShell? shell = shellResolver();
+            if (shell is null || !shell.IsEditorSession || !shell.IsEditing)
+            {
+                Log.Info("editor_wheel: available only while free-flying in the map editor");
+                return;
+            }
+
+            if (Menu.MenuState.Cvars is { } cv
+                && !string.IsNullOrWhiteSpace(cv.GetString(CvarWheelEnabled))
+                && cv.GetFloat(CvarWheelEnabled) == 0f)
+            {
+                Log.Info("editor_wheel: disabled (cl_editor_wheel_enabled 0)");
+                return;
+            }
+
+            string verb = argv.Count > 1 ? argv[1].ToLowerInvariant() : "toggle";
+            if (verb is "close" or "cancel" or "0" or "off")
+            {
+                shell.ToolWheel.Cancel();
+                return;
+            }
+
+            if (verb is "commit")
+            {
+                shell.ToolWheel.CommitAndClose();
+                return;
+            }
+
+            if (shell.ToolWheel.IsOpen && verb is "toggle")
+            {
+                shell.ToolWheel.CommitAndClose();
+                return;
+            }
+
+            shell.OpenToolWheel(toggleMode: true);
+        });
+
+        interp.RegisterCommand("editor_find", argv =>
+        {
+            EditorHudShell? shell = shellResolver();
+            if (shell is null || !shell.IsEditorSession || !shell.IsEditing)
+            {
+                Log.Info("editor_find: available only while free-flying in the map editor");
+                return;
+            }
+
+            if (argv.Count > 1)
+            {
+                string query = string.Join(' ', argv, 1, argv.Count - 1);
+                shell.OpenCommandFinder(query);
+            }
+            else
+            {
+                shell.ToggleCommandFinder();
+            }
+        });
+
+        interp.RegisterCommand("editor_find_replace", argv =>
+        {
+            EditorHudShell? shell = shellResolver();
+            if (shell is null || !shell.IsEditorSession || !shell.IsEditing)
+            {
+                Log.Info("editor_find_replace: available only while free-flying in the map editor");
+                return;
+            }
+
+            string arg = argv.Count > 1 ? argv[1].Trim().ToLowerInvariant() : string.Empty;
+            if (arg is "close" or "hide" or "0" or "off")
+                shell.CloseFindReplace();
+            else
+                shell.ToggleFindReplace(arg.Length > 0 ? arg : null);
+        });
+
+        interp.RegisterCommand("editor_check_map", argv =>
+        {
+            EditorHudShell? shell = shellResolver();
+            if (shell is null || !shell.IsEditorSession || !shell.IsEditing)
+            {
+                Log.Info("editor_check_map: available only while free-flying in the map editor");
+                return;
+            }
+
+            string verb = argv.Count > 1 ? argv[1].Trim().ToLowerInvariant() : "toggle";
+            if (verb is "close" or "hide" or "0" or "off")
+            {
+                shell.CloseProblemsPanel();
+                return;
+            }
+
+            if (verb is "refresh" or "run" or "open" or "show" or "1" or "on")
+            {
+                shell.ForceRefreshMapCheck(logSummary: true);
+                shell.OpenProblemsPanel();
+                return;
+            }
+
+            if (shell.ProblemsPanel.IsOpen)
+            {
+                shell.CloseProblemsPanel();
+            }
+            else
+            {
+                shell.ForceRefreshMapCheck(logSummary: true);
+                shell.OpenProblemsPanel();
+            }
+        });
+
+        interp.RegisterCommand("editor_tour", argv =>
+        {
+            EditorHudShell? shell = shellResolver();
+            string arg = argv.Count > 1 ? argv[1].ToLowerInvariant() : "replay";
+            if (arg is "0" or "off" or "dismiss" or "done" or "hide")
+            {
+                if (shell is not null)
+                    shell.DismissTour(Menu.MenuState.Cvars);
+                else
+                    Menu.MenuState.Cvars?.Set(CvarTourDone, "1");
+                Log.Info("editor tour: dismissed");
+                return;
+            }
+
+            if (shell is not null)
+            {
+                shell.CloseSettings();
+                shell.RestartTour(Menu.MenuState.Cvars);
+            }
+            else
+            {
+                Menu.MenuState.Cvars?.Set(CvarTourDone, "0");
+            }
+
+            Log.Info("editor tour: replaying first-run tour");
+        });
+
+        interp.RegisterCommand("editor_decorate", argv =>
+        {
+            EditorHudShell? shell = shellResolver();
+            if (shell is null || !shell.IsEditorSession)
+            {
+                Log.Info("editor_decorate: available only in the map editor");
+                return;
+            }
+
+            shell.SetWorkspace(EditorWorkspace.Decorate);
+            if (argv.Count > 2 && string.Equals(argv[1], "apply", StringComparison.OrdinalIgnoreCase))
+            {
+                string? variant = argv.Count > 3 ? argv[3] : null;
+                if (shell.DecorateWorkspace.TrySelectTheme(argv[2], variant))
+                    shell.DecorateWorkspace.SetStep(VortexArena.Decor.DecorateStep.Style);
+            }
+            else if (argv.Count > 1)
+            {
+                shell.DecorateWorkspace.TrySetStepFromToken(argv[1]);
+            }
+        });
+
+        interp.RegisterCommand("editor_style_editor", argv =>
+        {
+            EditorHudShell? shell = shellResolver();
+            if (shell is null || !shell.IsEditorSession || !shell.IsEditing)
+            {
+                Log.Info("editor_style_editor: available only while editing in the map editor");
+                return;
+            }
+
+            string verb = argv.Count > 1 ? argv[1].Trim().ToLowerInvariant() : "toggle";
+            if (verb is "close" or "hide" or "0" or "off")
+            {
+                shell.DecorateWorkspace.CloseStyleEditor();
+                return;
+            }
+
+            if (shell.ActiveWorkspace != EditorWorkspace.Decorate)
+                shell.SetWorkspace(EditorWorkspace.Decorate);
+
+            if (verb is "open" or "show" or "1" or "on")
+                shell.DecorateWorkspace.OpenStyleEditor();
+            else
+                shell.DecorateWorkspace.ToggleStyleEditor();
+
+            if (shell.DecorateWorkspace.IsStyleEditorOpen && !shell.PointerVisible)
+                shell.SetCursorFree(true);
+        });
+
+        interp.RegisterCommand("editor_decor_compare", argv =>
+        {
+            EditorHudShell? shell = shellResolver();
+            if (shell is null || !shell.IsDecorateActive)
+                return;
+
+            string verb = argv.Count > 1 ? argv[1].Trim().ToLowerInvariant() : "toggle";
+            if (verb is "split" or "wipe")
+                shell.DecorateWorkspace.ToggleSplitCompare();
+            else if (verb is "1" or "on" or "original")
+                shell.DecorateWorkspace.SetHoldCompareOriginal(true);
+            else if (verb is "0" or "off" or "decorated")
+                shell.DecorateWorkspace.SetHoldCompareOriginal(false);
+            else
+                shell.DecorateWorkspace.SetHoldCompareOriginal(!shell.DecorateWorkspace.State.HoldCompareOriginal);
+        });
+
+        interp.RegisterCommand("editor_decor_reroll", _ =>
+        {
+            EditorHudShell? shell = shellResolver();
+            if (shell is null || !shell.IsDecorateActive)
+                return;
+            shell.DecorateWorkspace.RerollActiveSeed();
+        });
+
+        interp.RegisterCommand("editor_decor_pin", _ =>
+        {
+            EditorHudShell? shell = shellResolver();
+            if (shell is null || !shell.IsDecorateActive)
+                return;
+            shell.DecorateWorkspace.TogglePinSelectedPiece();
+        });
+    }
+
+    public override void _Ready()
+    {
+        EnsureBuilt();
+        _root.SetAnchorsAndOffsetsPreset(Control.LayoutPreset.FullRect);
+        RefreshPanelInteractivity();
+        UpdateCursorBanner();
+    }
+
+    public override void _ExitTree()
+    {
+        Cursor.StateChanged -= OnCursorStateChanged;
+        base._ExitTree();
+    }
+
+    /// <summary>Mark a workspace implementation as loaded so switching to it skips placeholder toasts.</summary>
+    public void MarkWorkspaceLoaded(EditorWorkspace workspace, bool loaded = true)
+    {
+        if (loaded)
+            _loadedWorkspaces.Add(workspace);
+        else
+            _loadedWorkspaces.Remove(workspace);
+    }
+
+    /// <summary>True when a workspace's dedicated UI/tooling has registered itself as loaded.</summary>
+    public bool IsWorkspaceLoaded(EditorWorkspace workspace) => _loadedWorkspaces.Contains(workspace);
+
+    /// <summary>
+    /// Switch to <paramref name="workspace"/>.
+    /// <see cref="EditorWorkspace.Play"/> invokes <c>editor_playtest</c>; the four edit workspaces update
+    /// <see cref="ActiveWorkspace"/>, sync <see cref="EditorCursorState.WorkspaceForcesFreeCursor"/>, and
+    /// display a concise status toast when a workspace's dedicated panel is not loaded yet.
+    /// </summary>
+    public bool SetWorkspace(EditorWorkspace workspace, bool showToast = true)
+    {
+        EnsureBuilt();
+
+        if (workspace == EditorWorkspace.Play)
+        {
+            Log.Info("editor workspace: Play (toggling playtest)");
+            _commandSink?.Invoke("editor_playtest");
+            WorkspaceChanged?.Invoke(EditorWorkspace.Play);
+            return true;
+        }
+
+        bool returningFromPlaytest = IsEditorSession && !IsEditing;
+        bool changed = _activeEditWorkspace != workspace;
+        _activeEditWorkspace = workspace;
+        _topBar.SetActiveWorkspace(workspace);
+        Vmap.EditorBinds.ActiveWorkspace = ActiveWorkspace;
+
+        if (IsEditorSession && IsEditing)
+            Cursor.WorkspaceForcesFreeCursor = EditorWorkspaceInfo.ForcesFreeCursor(workspace);
+        else if (returningFromPlaytest)
+            _commandSink?.Invoke("editor_playtest");
+
+        UpdateWorkspaceChromeVisibility();
+
+        if (showToast)
+        {
+            if (!_loadedWorkspaces.Contains(workspace))
+            {
+                string message = workspace switch
+                {
+                    EditorWorkspace.Blocks => "Blocks workspace active — block layer & hotbar coming in Phase 3",
+                    EditorWorkspace.Radiant => "Radiant workspace active — free cursor on (four-view panes coming in Phase 2)",
+                    EditorWorkspace.Decorate => "Decorate workspace active — style gallery coming in Phase 5",
+                    _ => $"{EditorWorkspaceInfo.Label(workspace)} workspace active",
+                };
+                ShowStatusToast(message, EditorTone.Info);
+            }
+            else
+            {
+                HideStatusToast();
+            }
+        }
+
+        if (changed)
+        {
+            Log.Info($"editor workspace: {EditorWorkspaceInfo.Label(workspace)}");
+            WorkspaceChanged?.Invoke(workspace);
+        }
+
+        return true;
+    }
+
+    /// <summary>Display a transient click-through confirmation toast in the stacked toast list beneath <see cref="TopBar"/>.</summary>
+    public void ShowStatusToast(
+        string message,
+        EditorTone tone = EditorTone.Info,
+        double durationSeconds = 3.5,
+        EditorIconId? icon = null)
+    {
+        EnsureBuilt();
+        if (string.IsNullOrWhiteSpace(message))
+            return;
+
+        _toastStack.Push(message, tone, durationSeconds, icon);
+        _toastStack.Visible = Visible && _toastStack.ActiveCount > 0;
+    }
+
+    /// <summary>Dismiss all active confirmation toasts immediately.</summary>
+    public void HideStatusToast()
+    {
+        if (_built)
+            _toastStack.Clear();
+    }
+
+    /// <summary>Replay the H10 first-run tour from step 0 and clear <see cref="CvarTourDone"/>.</summary>
+    public void RestartTour(CvarService? cvars = null)
+    {
+        EnsureBuilt();
+        CvarService? target = cvars ?? Menu.MenuState.Cvars;
+        if (target is not null)
+        {
+            _lastSyncedTourDoneCvar = "0";
+            target.Set(CvarTourDone, "0");
+        }
+        _tourCard.RestartTour();
+        _tourCard.SyncVisibility(IsEditorSession && IsEditing, _suppressCursorPill, PointerVisible);
+    }
+
+    /// <summary>Dismiss the H10 first-run tour and persist <c>cl_editor_tour_done 1</c>.</summary>
+    public void DismissTour(CvarService? cvars = null)
+    {
+        EnsureBuilt();
+        CvarService? target = cvars ?? Menu.MenuState.Cvars;
+        if (target is not null)
+        {
+            _lastSyncedTourDoneCvar = "1";
+            target.Set(CvarTourDone, "1");
+        }
+        _tourCard.DismissTour();
+    }
+
+    /// <summary>Register a panel with the shell so its scale, hit-testing, and interactivity stay in sync.</summary>
+    public void AddPanel(EditorHudPanel panel)
+    {
+        ArgumentNullException.ThrowIfNull(panel);
+        EnsureBuilt();
+
+        if (!_panels.Contains(panel))
+            _panels.Add(panel);
+
+        if (panel.GetParent() is null)
+            _root.AddChild(panel);
+
+        panel.ApplyHudScale(_hudScale);
+        panel.SetInteractive(PointerVisible);
+    }
+
+    /// <summary>Unregister and detach a previously added panel.</summary>
+    public void RemovePanel(EditorHudPanel panel)
+    {
+        ArgumentNullException.ThrowIfNull(panel);
+        _panels.Remove(panel);
+        if (_built && panel.GetParent() == _root)
+            _root.RemoveChild(panel);
+    }
+
+    /// <summary>True when <paramref name="screenPos"/> lies inside any visible registered editor panel.</summary>
+    public bool IsPointOverPanel(Vector2 screenPos)
+    {
+        if (!Visible)
+            return false;
+
+        for (int i = 0; i < _panels.Count; i++)
+        {
+            EditorHudPanel panel = _panels[i];
+            if (GodotObject.IsInstanceValid(panel) && panel.ContainsPoint(screenPos))
+                return true;
+        }
+
+        if (_built && _radiantWorkspace.Visible && _radiantWorkspace.IsPointOverInteractiveChrome(screenPos))
+            return true;
+
+        if (_built && _blocksWorkspace.Visible && _blocksWorkspace.IsPointOverInteractiveChrome(screenPos))
+            return true;
+
+        if (_built && _decorateWorkspace.Visible && _decorateWorkspace.IsPointOverInteractiveChrome(screenPos))
+            return true;
+
+        return false;
+    }
+
+    /// <summary>
+    /// Feed live editor session state from <c>NetGame</c>'s existing per-frame update path.
+    /// Automatically hides the shell and resets cursor mode whenever leaving EDIT (e.g. entering PLAYTEST),
+    /// initializes the default workspace on session entry (O4-B), and expires transient status toasts.
+    /// </summary>
+    public void SyncState(
+        bool isEditorSession,
+        bool isEditing,
+        float hudScale,
+        bool holdToFree,
+        bool modalOpen = false,
+        string? defaultWorkspaceCvar = null)
+    {
+        EnsureBuilt();
+
+        Cursor.HoldToFree = holdToFree;
+
+        float clampedScale = EditorHudStyle.ClampScale(hudScale);
+        bool highContrast = Menu.MenuState.Cvars is { } ac && ac.Has(EditorCvarRegistry.CvarHighContrast)
+            && ac.GetFloat(EditorCvarRegistry.CvarHighContrast) != 0f;
+        bool altAxis = Menu.MenuState.Cvars is { } ax && ax.Has(EditorCvarRegistry.CvarAltAxisColors)
+            && ax.GetFloat(EditorCvarRegistry.CvarAltAxisColors) != 0f;
+        bool hudVisible = Menu.MenuState.Cvars is not { } hv || !hv.Has(EditorCvarRegistry.CvarHudVisible)
+            || hv.GetFloat(EditorCvarRegistry.CvarHudVisible) != 0f;
+
+        if (Menu.MenuState.Cvars is { } kp && kp.Has(EditorCvarRegistry.CvarKeyPreset))
+        {
+            string rawPreset = kp.GetString(EditorCvarRegistry.CvarKeyPreset);
+            if (!string.Equals(rawPreset, _lastSyncedPresetCvar, StringComparison.OrdinalIgnoreCase))
+            {
+                _lastSyncedPresetCvar = rawPreset;
+                if (EditorKeyPresets.TryParse(rawPreset, out EditorKeyPreset parsedPreset)
+                    && Vmap.EditorBinds.ActivePreset != parsedPreset)
+                {
+                    Vmap.EditorBinds.ApplyPreset(parsedPreset);
+                }
+            }
+        }
+
+        bool contrastChanged = highContrast != _highContrast || altAxis != _altAxisColors;
+        if (contrastChanged)
+        {
+            _highContrast = highContrast;
+            _altAxisColors = altAxis;
+            EditorHudPalette.HighContrast = highContrast;
+            EditorHudPalette.AltAxisColors = altAxis;
+        }
+
+        if (contrastChanged || MathF.Abs(clampedScale - _hudScale) >= 0.005f)
+        {
+            _hudScale = clampedScale;
+            _root.Theme = EditorHudStyle.GetTheme(_hudScale);
+            StyleCursorBanner();
+            _toastStack.ApplyHudScale(_hudScale);
+            _crosshairLabel.ApplyHudScale(_hudScale);
+            _hintStrip.ApplyHudScale(_hudScale);
+            _settingsDialog.ApplyHudScale(_hudScale, forceRefresh: contrastChanged);
+            _toolWheel.ApplyHudScale(_hudScale);
+            _contextMenu.ApplyHudScale(_hudScale);
+            _commandFinder.ApplyHudScale(_hudScale);
+            _findReplaceDialog.ApplyHudScale(_hudScale);
+            _radiantWorkspace.ApplyHudScale(_hudScale);
+            if (contrastChanged)
+                _radiantWorkspace.RefreshChrome();
+            _blocksWorkspace.ApplyHudScale(_hudScale);
+            if (contrastChanged)
+                _blocksWorkspace.RefreshChrome();
+            _decorateWorkspace.ApplyHudScale(_hudScale);
+            if (contrastChanged)
+                _decorateWorkspace.RefreshChrome();
+            _browserDialog.ApplyHudScale(_hudScale);
+            for (int i = 0; i < _panels.Count; i++)
+            {
+                if (GodotObject.IsInstanceValid(_panels[i]))
+                {
+                    _panels[i].ApplyHudScale(_hudScale);
+                    if (contrastChanged)
+                        _panels[i].RefreshChrome();
+                }
+            }
+        }
+
+        if (hudVisible != _hudPanelsVisible)
+        {
+            _hudPanelsVisible = hudVisible;
+            UpdateWorkspaceChromeVisibility();
+        }
+
+        bool wasEditorSession = IsEditorSession;
+        bool wasActive = IsEditorSession && IsEditing;
+        bool active = isEditorSession && isEditing;
+        bool effectiveModal = modalOpen || IsAnyOverlayOpen;
+        bool bannerSuppressedChanged = _suppressCursorPill != effectiveModal;
+
+        IsEditorSession = isEditorSession;
+        IsEditing = isEditing;
+        _suppressCursorPill = effectiveModal;
+
+        // First entry into an editor session: pick initial workspace from cl_editor_workspace_default (O4-B).
+        if (!wasEditorSession && isEditorSession)
+        {
+            EditorWorkspace initial = EditorWorkspaceInfo.ResolveInitialWorkspace(
+                defaultWorkspaceCvar,
+                blocksAvailable: _loadedWorkspaces.Contains(EditorWorkspace.Blocks));
+            _activeEditWorkspace = initial;
+            _topBar.SetActiveWorkspace(initial);
+            Vmap.EditorBinds.ActiveWorkspace = ActiveWorkspace;
+        }
+
+        if (!active)
+        {
+            if (IsSettingsOpen)
+                CloseSettings();
+            CloseAllOverlays();
+            if (wasActive || Cursor.IsCursorSessionActive)
+                Cursor.Reset();
+            if (Visible)
+                Visible = false;
+            if (_toastStack.Visible)
+                _toastStack.Visible = false;
+            _gizmoOverlay.Clear();
+            _radiantWorkspace.Sync(
+                visible: false,
+                controller: null,
+                cvars: null,
+                rmbFlying: false,
+                hasCamera: false,
+                cameraPosQuake: System.Numerics.Vector3.Zero,
+                cameraForwardQuake: System.Numerics.Vector3.UnitX,
+                cameraRightQuake: -System.Numerics.Vector3.UnitY,
+                cameraUpQuake: System.Numerics.Vector3.UnitZ,
+                cameraFovDeg: 90f);
+            _blocksWorkspace.Sync(
+                visible: false,
+                controller: null,
+                cvars: null,
+                camera: null,
+                overlaySuppressed: true);
+            _decorateWorkspace.Sync(
+                visible: false,
+                controller: null,
+                cvars: null,
+                camera: null);
+            _crosshairLabel.Clear();
+            _hintStrip.Clear();
+            _inspector.Clear();
+            _shapeBuilderCard.Clear();
+            _filterPanel.Sync(null, shellActive: false, hudPanelsVisible: false);
+            _tourCard.SyncVisibility(shellActive: false, suppressed: true, pointerVisible: false);
+            _hasCrosshairCacheKey = false;
+            _hasInspectorCache = false;
+            _lastInspectorDoc = null;
+            _wasSnapInvertedWhileDragging = false;
+            Vmap.EditorBinds.ActiveWorkspace = ActiveWorkspace;
+            UpdateCursorBanner();
+            return;
+        }
+
+        if (!Visible)
+            Visible = true;
+
+        // Entering EDIT (or returning from PLAYTEST): restore active tab and workspace cursor rule.
+        if (!wasActive)
+        {
+            _topBar.SetActiveWorkspace(_activeEditWorkspace);
+            Vmap.EditorBinds.ActiveWorkspace = ActiveWorkspace;
+            Cursor.WorkspaceForcesFreeCursor = EditorWorkspaceInfo.ForcesFreeCursor(_activeEditWorkspace);
+        }
+
+        if (!wasActive || bannerSuppressedChanged)
+        {
+            UpdateWorkspaceChromeVisibility();
+            RefreshPanelInteractivity();
+            UpdateCursorBanner();
+        }
+
+        _toastStack.Tick(Time.GetTicksMsec(), Visible);
+        _tourCard.SyncVisibility(active, _suppressCursorPill, PointerVisible);
+
+        if (_browserDialog.IsOpen)
+        {
+            int thumbSize = 96;
+            int thumbCache = 512;
+            if (Menu.MenuState.Cvars is { } tc)
+            {
+                if (!string.IsNullOrWhiteSpace(tc.GetString("cl_editor_thumb_size")))
+                    thumbSize = (int)tc.GetFloat("cl_editor_thumb_size");
+                if (!string.IsNullOrWhiteSpace(tc.GetString("cl_editor_thumb_cache")))
+                    thumbCache = (int)tc.GetFloat("cl_editor_thumb_cache");
+            }
+            _browserDialog.SyncThumbnails(thumbSize, thumbCache);
+        }
+    }
+
+    /// <summary>Feed live bar data into <see cref="TopBar"/> and <see cref="StatusBar"/> (change-gated).</summary>
+    public void SyncHudData(in EditorStatusSnapshot snapshot)
+    {
+        EnsureBuilt();
+        _topBar.Sync(in snapshot);
+        _statusBar.Sync(in snapshot);
+    }
+
+    /// <summary>Alias for <see cref="SyncHudData"/> used by <c>NetGame</c>'s per-frame editor sync loop.</summary>
+    public void SyncBarData(in EditorStatusSnapshot snapshot) => SyncHudData(in snapshot);
+
+    /// <summary>
+    /// Incrementally feed active tool, mode, and contextual tool settings into the H3 Tool Rail and Option Bar.
+    /// Zero work on steady frames when <paramref name="state"/> is unchanged.
+    /// </summary>
+    public void SyncToolState(in EditorToolHudSnapshot state)
+    {
+        EnsureBuilt();
+        bool flyActive = !IsRadiantActive && !IsBlocksActive && !IsDecorateActive;
+        if (flyActive)
+        {
+            ToolRail?.Sync(state.ActiveTool, state.ShowRailDescription);
+            OptionBar?.Sync(in state);
+        }
+        else if (ToolRail is not null && ToolRail.DescriptionPanel.Visible)
+        {
+            ToolRail.DescriptionPanel.Visible = false;
+        }
+        if (_toolWheel.IsOpen)
+            _toolWheel.UpdateAlignGridSize(state.AlignStepSize);
+    }
+
+    /// <summary>Open the radial tool wheel (closing any competing overlay).</summary>
+    public void OpenToolWheel(bool toggleMode)
+    {
+        EnsureBuilt();
+        if (!IsEditorSession || !IsEditing)
+            return;
+
+        if (_contextMenu.IsOpen) _contextMenu.Close();
+        if (_commandFinder.IsOpen) _commandFinder.Close();
+        if (_findReplaceDialog.IsOpen) _findReplaceDialog.Close();
+        if (_browserDialog.IsOpen) _browserDialog.Close();
+
+        (EditorTool tool, ToolMode mode, float gridSize) = ToolWheelStateProvider?.Invoke()
+            ?? (ToolRail?.ActiveTool ?? EditorTool.Select, OptionBar?.ActiveMode ?? ToolMode.Object, 16f);
+        _toolWheel.Open(tool, mode, toggleMode, gridSize);
+    }
+
+    /// <summary>Open or toggle the cascading right-click context menu at <paramref name="anchor"/>.</summary>
+    public void ToggleContextMenu(Vector2 anchor)
+    {
+        EnsureBuilt();
+        if (!IsEditorSession || !IsEditing)
+            return;
+
+        if (_contextMenu.IsOpen)
+        {
+            _contextMenu.Close();
+            return;
+        }
+
+        if (_toolWheel.IsOpen) _toolWheel.Cancel();
+        if (_commandFinder.IsOpen) _commandFinder.Close();
+        if (_findReplaceDialog.IsOpen) _findReplaceDialog.Close();
+        if (_browserDialog.IsOpen) _browserDialog.Close();
+        _contextMenu.Open(anchor);
+    }
+
+    /// <summary>Open the modal Command Finder (<c>F1</c> / <c>editor_find</c>).</summary>
+    public void OpenCommandFinder(string? initialQuery = null)
+    {
+        EnsureBuilt();
+        if (!IsEditorSession || !IsEditing)
+            return;
+
+        if (_toolWheel.IsOpen) _toolWheel.Cancel();
+        if (_contextMenu.IsOpen) _contextMenu.Close();
+        if (_findReplaceDialog.IsOpen) _findReplaceDialog.Close();
+        if (_browserDialog.IsOpen) _browserDialog.Close();
+        _commandFinder.Open(initialQuery);
+    }
+
+    /// <summary>Toggle the modal Command Finder open or closed.</summary>
+    public void ToggleCommandFinder(string? initialQuery = null)
+    {
+        EnsureBuilt();
+        if (!IsEditorSession || !IsEditing)
+            return;
+
+        if (_commandFinder.IsOpen)
+            _commandFinder.Close();
+        else
+            OpenCommandFinder(initialQuery);
+    }
+
+    /// <summary>Open the Find &amp; Replace dialog (<c>editor_find_replace</c>, backlog T8).</summary>
+    public void OpenFindReplace(string? initialTab = null)
+    {
+        EnsureBuilt();
+        if (!IsEditorSession || !IsEditing)
+            return;
+
+        if (_toolWheel.IsOpen) _toolWheel.Cancel();
+        if (_contextMenu.IsOpen) _contextMenu.Close();
+        if (_commandFinder.IsOpen) _commandFinder.Close();
+        if (_findReplaceDialog.IsOpen) _findReplaceDialog.Close();
+        if (_browserDialog.IsOpen) _browserDialog.Close();
+        _findReplaceDialog.Open(initialTab);
+    }
+
+    /// <summary>Close the Find &amp; Replace dialog.</summary>
+    public void CloseFindReplace()
+    {
+        if (!_built)
+            return;
+        _findReplaceDialog.Close();
+    }
+
+    /// <summary>Toggle the Find &amp; Replace dialog open or closed.</summary>
+    public void ToggleFindReplace(string? initialTab = null)
+    {
+        EnsureBuilt();
+        if (!IsEditorSession || !IsEditing)
+            return;
+
+        if (_findReplaceDialog.IsOpen && string.IsNullOrWhiteSpace(initialTab))
+            _findReplaceDialog.Close();
+        else
+            OpenFindReplace(initialTab);
+    }
+
+    /// <summary>Open the docked live Map Problems panel (backlog T10).</summary>
+    public void OpenProblemsPanel()
+    {
+        EnsureBuilt();
+        if (!IsEditorSession || !IsEditing)
+            return;
+
+        _problemsPanelWantedOpen = true;
+        _problemsPanel.Open();
+        if (!PointerVisible)
+            SetCursorFree(true);
+    }
+
+    /// <summary>Close the docked live Map Problems panel (backlog T10).</summary>
+    public void CloseProblemsPanel()
+    {
+        _problemsPanelWantedOpen = false;
+        if (_built)
+            _problemsPanel.Close();
+    }
+
+    /// <summary>Toggle the docked live Map Problems panel (backlog T10).</summary>
+    public void ToggleProblemsPanel()
+    {
+        EnsureBuilt();
+        if (!IsEditorSession || !IsEditing)
+            return;
+
+        if (_problemsPanel.IsOpen)
+            CloseProblemsPanel();
+        else
+        {
+            ForceRefreshMapCheck(logSummary: false);
+            OpenProblemsPanel();
+        }
+    }
+
+    /// <summary>
+    /// Incrementally refresh the T10 live map checker whenever the edited document or
+    /// <see cref="Vmap.EditorController.GeometryVersion"/> changes. Steady frames do zero work.
+    /// </summary>
+    public void SyncMapChecker(Vmap.EditorController? controller, bool force = false)
+    {
+        EnsureBuilt();
+        if (!IsEditorSession || !IsEditing || controller is not { Document: { } doc })
+        {
+            if (_lastCheckedDoc is not null)
+            {
+                _lastCheckedDoc = null;
+                _lastCheckedGeomVersion = -1;
+                _cachedProblems = Array.Empty<MapCheckIssue>();
+                _cachedProblemCount = 0;
+                _cachedErrorCount = 0;
+                _problemsPanel.SetIssues(_cachedProblems);
+            }
+            return;
+        }
+
+        int geomVer = controller.GeometryVersion;
+        uint blockVer = doc.Blocks.BlockVersion;
+        if (!force && ReferenceEquals(doc, _lastCheckedDoc) && geomVer == _lastCheckedGeomVersion && blockVer == _lastCheckedBlockVersion)
+            return;
+
+        _lastCheckedDoc = doc;
+        _lastCheckedGeomVersion = geomVer;
+        _lastCheckedBlockVersion = blockVer;
+
+        _cachedProblems = VmapMapChecker.Check(doc, controller.Defs);
+        VmapMapChecker.CountBySeverity(_cachedProblems, out _cachedErrorCount, out _, out _);
+        _cachedProblemCount = _cachedProblems.Count;
+        _problemsPanel.SetIssues(_cachedProblems);
+
+        if (_findReplaceDialog.IsOpen)
+            _findReplaceDialog.RefreshLive();
+    }
+
+    /// <summary>Force an immediate map check right now (used by Refresh button and <c>editor_check_map</c>).</summary>
+    public void ForceRefreshMapCheck(bool logSummary = false)
+    {
+        Vmap.EditorController? controller = _controllerProvider?.Invoke();
+        SyncMapChecker(controller, force: true);
+        if (logSummary)
+        {
+            VmapMapChecker.CountBySeverity(_cachedProblems, out int errs, out int warns, out int infos);
+            Log.Info($"editor map check: {_cachedProblemCount} problem(s) ({errs} error(s), {warns} warning(s), {infos} info)");
+        }
+    }
+
+    /// <summary>
+    /// Handle the Escape release edge from <c>NetGame.HandleHudOverlayEscape</c>: cancels active bind capture
+    /// or closes whichever modal editor overlay is open without letting Escape reach the pause menu.
+    /// </summary>
+    public bool HandleEscape()
+    {
+        if (!_built)
+            return false;
+
+        if (_commandFinder.IsOpen)
+        {
+            if (_commandFinder.IsCapturingBind)
+                _commandFinder.CancelBindCapture();
+            else
+                _commandFinder.Close();
+            return true;
+        }
+
+        if (_browserDialog.IsOpen && _browserDialog.HandleEscape())
+            return true;
+
+        if (_findReplaceDialog.IsOpen)
+        {
+            _findReplaceDialog.Close();
+            return true;
+        }
+
+        if (_contextMenu.IsOpen)
+        {
+            _contextMenu.Close();
+            return true;
+        }
+
+        if (_toolWheel.IsOpen)
+        {
+            _toolWheel.Cancel();
+            return true;
+        }
+
+        if (_blocksWorkspace.IsPaletteOpen)
+        {
+            _blocksWorkspace.ClosePalette();
+            return true;
+        }
+
+        if (_decorateWorkspace.IsStyleEditorOpen)
+        {
+            _decorateWorkspace.CloseStyleEditor();
+            return true;
+        }
+
+        if (IsDecorateActive && _decorateWorkspace.HandleEscape())
+            return true;
+
+        if (IsBlocksActive && _controllerProvider?.Invoke() is { } blkEd && blkEd.CancelBlocksInteraction(this))
+            return true;
+
+        if (IsRadiantActive
+            && (_radiantWorkspace.Interaction.DragMode != RadiantDragMode.None
+                || _radiantWorkspace.Interaction.ClipPoints.Count > 0))
+        {
+            if (_radiantWorkspace.Interaction.DragMode != RadiantDragMode.None)
+                _radiantWorkspace.Interaction.CancelDrag();
+            else
+                _radiantWorkspace.Interaction.ClearClipPoints();
+            _radiantWorkspace.Layout.QueueRedrawAll();
+            return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>Close all open modal editor overlays cleanly (e.g. when leaving EDIT or pausing).</summary>
+    public void CloseAllOverlays()
+    {
+        if (!_built)
+            return;
+
+        if (_toolWheel.IsOpen) _toolWheel.Cancel();
+        if (_contextMenu.IsOpen) _contextMenu.Close();
+        if (_commandFinder.IsOpen) _commandFinder.Close();
+        if (_findReplaceDialog.IsOpen) _findReplaceDialog.Close();
+        if (_browserDialog.IsOpen) _browserDialog.Close();
+        if (_blocksWorkspace.IsPaletteOpen) _blocksWorkspace.ClosePalette();
+        if (_decorateWorkspace.IsStyleEditorOpen) _decorateWorkspace.CloseStyleEditor();
+    }
+
+    /// <summary>
+    /// Incrementally synchronize the H4 collapsible Inspector panel from the live
+    /// <see cref="Vmap.EditorController"/>. Change-gated on document identity, <c>GeometryVersion</c>,
+    /// selection identity hash, and texture-lock flag so steady frames do zero winding recomputation.
+    /// </summary>
+    public void SyncInspector(Vmap.EditorController? controller)
+    {
+        EnsureBuilt();
+
+        if (!IsEditorSession || !IsEditing || _suppressCursorPill
+            || controller is not { Document: { } doc, Session: { } session })
+        {
+            _inspector.Clear();
+            _filterPanel.Sync(controller?.Visibility, shellActive: false, hudPanelsVisible: _hudPanelsVisible);
+            _hasInspectorCache = false;
+            _lastInspectorDoc = null;
+            return;
+        }
+
+        _filterPanel.Sync(controller.Visibility, shellActive: true, hudPanelsVisible: _hudPanelsVisible);
+
+        if (IsRadiantActive || IsBlocksActive || IsDecorateActive)
+        {
+            _inspector.Clear();
+            _hasInspectorCache = false;
+            if (IsDecorateActive)
+                SyncDecorateWorkspace(controller, Menu.MenuState.Cvars, camera: null);
+            return;
+        }
+
+        IReadOnlyList<VmapSelection> selection = session.Selection;
+        int selCount = selection.Count;
+        int selHash = ComputeSelectionHash(selection);
+        int geomVer = controller.GeometryVersion;
+        bool texLock = controller.TextureLock;
+
+        if (_hasInspectorCache
+            && ReferenceEquals(doc, _lastInspectorDoc)
+            && geomVer == _lastInspectorGeomVersion
+            && selCount == _lastInspectorSelCount
+            && selHash == _lastInspectorSelHash
+            && texLock == _lastInspectorTexLock)
+        {
+            return;
+        }
+
+        _hasInspectorCache = true;
+        _lastInspectorDoc = doc;
+        _lastInspectorGeomVersion = geomVer;
+        _lastInspectorSelCount = selCount;
+        _lastInspectorSelHash = selHash;
+        _lastInspectorTexLock = texLock;
+
+        EditorInspectorSnapshot snapshot = EditorInspectorModel.BuildSnapshot(doc, selection, controller.Defs);
+        _inspector.Sync(in snapshot, doc, selection, controller.Defs, texLock);
+    }
+
+    /// <summary>
+    /// Directly synchronize the H4 collapsible Inspector panel from an explicit document and selection list.
+    /// </summary>
+    public void SyncInspector(
+        VmapDocument? doc,
+        IReadOnlyList<VmapSelection>? selection,
+        EntityDefs? defs = null,
+        bool textureLock = true)
+    {
+        EnsureBuilt();
+        _hasInspectorCache = false;
+        _lastInspectorDoc = doc;
+
+        if (!IsEditorSession || !IsEditing || _suppressCursorPill || doc is null || selection is null)
+        {
+            _inspector.Clear();
+            return;
+        }
+
+        EditorInspectorSnapshot snapshot = EditorInspectorModel.BuildSnapshot(doc, selection, defs);
+        _inspector.Sync(in snapshot, doc, selection, defs, textureLock);
+    }
+
+    /// <summary>
+    /// Synchronize the T11/T12 Shape Builder card from <see cref="Vmap.EditorController.ShapeBuilder"/>.
+    /// Change-gated on <see cref="ShapeBuilderSession.Version"/> with zero per-frame <c>_Process</c> nodes.
+    /// </summary>
+    public void SyncShapeBuilder(Vmap.EditorController? controller)
+    {
+        EnsureBuilt();
+
+        if (!IsEditorSession || !IsEditing || _suppressCursorPill || !_hudPanelsVisible || IsAnyOverlayOpen
+            || IsBlocksActive || IsDecorateActive || controller is null)
+        {
+            _shapeBuilderCard.Clear();
+            return;
+        }
+
+        _shapeBuilderCard.Sync(controller.ShapeBuilder, _inspector.Visible);
+    }
+    /// <summary>Route the cursor-mode key (<c>Tab</c>) into <see cref="Cursor"/> while editing.</summary>
+    public bool HandleTabKey(bool pressed)
+    {
+        if (!IsEditorSession || !IsEditing)
+            return false;
+        return Cursor.OnTabKey(pressed);
+    }
+
+    /// <summary>Route RMB press/release into <see cref="Cursor"/> for temporary viewport look.</summary>
+    public bool HandleRightMouse(bool pressed, bool pointerOverUi)
+    {
+        if (!IsEditorSession || !IsEditing)
+            return false;
+        return Cursor.OnRightMouse(pressed, pointerOverUi);
+    }
+
+    /// <summary>Explicitly free or recapture the cursor while editing (used by <c>editor_cursor</c>).</summary>
+    public bool SetCursorFree(bool free)
+    {
+        if (!IsEditorSession || !IsEditing)
+            return false;
+        return Cursor.SetCursorFree(free);
+    }
+
+    /// <summary>End temporary RMB look if focus was lost or RMB is no longer held.</summary>
+    public bool EndTemporaryLook() => Cursor.EndTemporaryLook();
+
+    /// <summary>
+    /// Synchronize the H5 crosshair readout card and bottom-center contextual hint strip from the live
+    /// <see cref="Vmap.EditorController"/> and cvar store. Performs value-type change detection first so
+    /// steady frames allocate zero strings and trigger zero Godot redraws.
+    /// </summary>
+    public void SyncCrosshairAndHints(
+        Vmap.EditorController? controller,
+        CvarService? cvars = null,
+        string? explicitRefusal = null)
+    {
+        EnsureBuilt();
+
+        if (!IsEditorSession || !IsEditing || controller is null || _suppressCursorPill || !_hudPanelsVisible || IsAnyOverlayOpen || IsRadiantActive || IsBlocksActive || IsDecorateActive)
+        {
+            _crosshairLabel.Clear();
+            _hintStrip.Clear();
+            _inspector.Clear();
+            _hasCrosshairCacheKey = false;
+            _hasInspectorCache = false;
+            _lastInspectorDoc = null;
+            _wasSnapInvertedWhileDragging = false;
+            UpdateCursorBanner();
+            return;
+        }
+
+        if (cvars is not null)
+        {
+            Hints.DisplayMode = EditorHintTracker.ParseDisplayMode(cvars.GetString(CvarHintsMode));
+
+            string persisted = cvars.GetString(CvarHintsLearned);
+            if (!string.Equals(persisted, _lastSyncedLearnedCvar, StringComparison.Ordinal))
+            {
+                _lastSyncedLearnedCvar = persisted;
+                Hints.Deserialize(persisted);
+            }
+        }
+
+        // Edge-detect Ctrl snap inversion during an active drag to teach/fade the snap_invert hint.
+        bool snapInvertActive = controller.IsDragging && controller.SnapInverted;
+        if (snapInvertActive && !_wasSnapInvertedWhileDragging)
+            RecordHintUse("snap_invert", cvars);
+        _wasSnapInvertedWhileDragging = snapInvertActive;
+
+        CrosshairCacheKey key = BuildCrosshairCacheKey(controller, PointerVisible, explicitRefusal);
+        if (!_hasCrosshairCacheKey || !key.Equals(_lastCrosshairCacheKey))
+        {
+            _lastCrosshairCacheKey = key;
+            _hasCrosshairCacheKey = true;
+
+            EditorCrosshairInput input = BuildCrosshairInput(controller, PointerVisible, explicitRefusal);
+            EditorCrosshairData formatted = EditorCrosshairFormatter.Format(in input);
+            _crosshairLabel.Apply(in formatted);
+        }
+
+        int selectionCount = controller.Session?.Selection.Count ?? 0;
+        EditorHintState hintState = EditorHintTracker.ResolveState(
+            controller.Tool,
+            controller.Mode,
+            controller.IsDragging,
+            PointerVisible,
+            controller.HoverHandle.HasValue,
+            controller.IsPainting,
+            selectionCount);
+
+        _hintStrip.Sync(Hints, hintState, suppressed: _suppressCursorPill);
+        UpdateCursorBanner();
+    }
+
+    /// <summary>
+    /// Synchronize the H9/H10 click-through gizmo overlay (size labels, live drag delta/snap/typed pills,
+    /// bottom-left 3D orientation tripod) and first-run tour cvar state (<c>cl_editor_tour_done</c>).
+    /// </summary>
+    public void SyncGizmoOverlay(Vmap.EditorController? controller, CvarService? cvars = null)
+    {
+        EnsureBuilt();
+
+        bool active = IsEditorSession && IsEditing && !IsRadiantActive;
+        if (!active)
+        {
+            _gizmoOverlay.Clear();
+            _tourCard.SyncVisibility(shellActive: IsEditorSession && IsEditing && !IsRadiantActive, suppressed: true, pointerVisible: false);
+            return;
+        }
+
+        EditorSizeLabelMode sizeMode = EditorSizeLabelMode.Always;
+        EditorUnitMode unitMode = EditorUnitMode.GameUnits;
+        bool colorblindAxes = false;
+
+        if (cvars is not null)
+        {
+            sizeMode = EditorDragReadoutModel.ParseSizeLabelMode(cvars.GetString(CvarSizeLabels));
+            unitMode = EditorDragReadoutModel.ParseUnitMode(cvars.GetString(CvarUnits));
+            string rawCb = cvars.GetString(CvarColorblindAxes);
+            colorblindAxes = !string.IsNullOrWhiteSpace(rawCb) && cvars.GetFloat(CvarColorblindAxes) != 0f;
+
+            string tourDone = cvars.GetString(CvarTourDone);
+            if (!string.Equals(tourDone, _lastSyncedTourDoneCvar, StringComparison.Ordinal))
+            {
+                _lastSyncedTourDoneCvar = tourDone;
+                bool done = !string.IsNullOrWhiteSpace(tourDone) && cvars.GetFloat(CvarTourDone) != 0f;
+                if (done)
+                    Tour.Dismiss();
+                else
+                    _tourCard.RestartTour();
+            }
+        }
+
+        _gizmoOverlay.Sync(
+            controller,
+            ActiveWorkspace,
+            sizeMode,
+            unitMode,
+            colorblindAxes,
+            _suppressCursorPill,
+            _hudScale);
+        _tourCard.SyncVisibility(active, _suppressCursorPill, PointerVisible);
+    }
+
+    /// <summary>
+    /// Incrementally synchronize the Phase 2 Radiant multi-pane workspace (R1–R3) from the live
+    /// <see cref="Vmap.EditorController"/>, cvar store, and 3D camera. Zero <c>_Process</c> overhead.
+    /// </summary>
+    public void SyncRadiantWorkspace(Vmap.EditorController? controller, CvarService? cvars, Camera3D? camera)
+    {
+        EnsureBuilt();
+
+        bool hasCam = camera is not null && GodotObject.IsInstanceValid(camera);
+        System.Numerics.Vector3 camPos = System.Numerics.Vector3.Zero;
+        System.Numerics.Vector3 camFwd = System.Numerics.Vector3.UnitX;
+        System.Numerics.Vector3 camRight = -System.Numerics.Vector3.UnitY;
+        System.Numerics.Vector3 camUp = System.Numerics.Vector3.UnitZ;
+        float camFov = 90f;
+
+        if (hasCam)
+        {
+            Transform3D xf = camera!.GlobalTransform;
+            camPos = Coords.ToQuake(xf.Origin);
+            camFwd = Coords.ToQuake(-xf.Basis.Z);
+            camRight = Coords.ToQuake(xf.Basis.X);
+            camUp = Coords.ToQuake(xf.Basis.Y);
+            camFov = camera.Fov;
+        }
+
+        _radiantWorkspace.Sync(
+            visible: IsRadiantActive,
+            controller: controller,
+            cvars: cvars,
+            rmbFlying: Cursor.TemporaryLookHeld,
+            hasCamera: hasCam,
+            cameraPosQuake: camPos,
+            cameraForwardQuake: camFwd,
+            cameraRightQuake: camRight,
+            cameraUpQuake: camUp,
+            cameraFovDeg: camFov);
+    }
+
+    /// <summary>
+    /// Incrementally synchronize the Phase 3 Blocks workspace (K4–K8) from the live
+    /// <see cref="Vmap.EditorController"/>, cvar store, and 3D camera. Zero <c>_Process</c> overhead.
+    /// </summary>
+    public void SyncBlocksWorkspace(Vmap.EditorController? controller, CvarService? cvars, Camera3D? camera)
+    {
+        EnsureBuilt();
+
+        bool show = IsBlocksActive && _hudPanelsVisible;
+        bool suppressed = _suppressCursorPill && !_blocksWorkspace.IsPaletteOpen;
+        _blocksWorkspace.Sync(
+            visible: show,
+            controller: controller,
+            cvars: cvars,
+            camera: camera,
+            overlaySuppressed: suppressed);
+    }
+
+    /// <summary>
+    /// Incrementally synchronize the Phase 4 Decorate workspace (Steps 1–4 + D21 Style Editor) from the live
+    /// <see cref="Vmap.EditorController"/>, cvar store, and 3D camera. Zero <c>_Process</c> overhead.
+    /// </summary>
+    public void SyncDecorateWorkspace(Vmap.EditorController? controller, CvarService? cvars, Camera3D? camera)
+    {
+        EnsureBuilt();
+
+        bool show = IsDecorateActive && _hudPanelsVisible;
+        _decorateWorkspace.Sync(
+            visible: show,
+            controller: controller,
+            cvars: cvars,
+            camera: camera);
+    }
+
+    /// <summary>Route Radiant-specific keys (2D clip commit Enter/Ctrl+Enter/Shift+Enter, Escape cancel) while Radiant is active.</summary>
+    public bool HandleRadiantKey(InputEventKey key, Vmap.EditorController? controller)
+        => _built && IsRadiantActive && _radiantWorkspace.HandleKey(key, controller);
+
+    /// <summary>Record one use of <paramref name="hintId"/> and persist learned counts when needed.</summary>
+    public void RecordHintUse(string hintId, CvarService? cvars = null)
+    {
+        Hints.RecordUse(hintId);
+        if (!Hints.PersistenceDirty)
+            return;
+
+        CvarService? target = cvars ?? Menu.MenuState.Cvars;
+        if (target is not null)
+        {
+            string serialized = Hints.Serialize();
+            _lastSyncedLearnedCvar = serialized;
+            target.Set(CvarHintsLearned, serialized);
+        }
+        Hints.ClearPersistenceDirty();
+    }
+
+    /// <summary>Reset all learned hint progress and clear <see cref="CvarHintsLearned"/>.</summary>
+    public void ResetLearnedHints(CvarService? cvars = null)
+    {
+        Hints.ResetLearned();
+        CvarService? target = cvars ?? Menu.MenuState.Cvars;
+        if (target is not null)
+        {
+            _lastSyncedLearnedCvar = string.Empty;
+            target.Set(CvarHintsLearned, string.Empty);
+        }
+        Hints.ClearPersistenceDirty();
+    }
+
+    private void OnCursorStateChanged()
+    {
+        RefreshPanelInteractivity();
+        if (!PointerVisible)
+            ReleaseShellFocus();
+        UpdateCursorBanner();
+        CursorStateChanged?.Invoke();
+    }
+
+    private void RefreshPanelInteractivity()
+    {
+        bool clickable = PointerVisible;
+        if (_built)
+        {
+            _radiantWorkspace.SetInteractive(clickable);
+            _blocksWorkspace.SetInteractive(clickable);
+            _decorateWorkspace.SetInteractive(clickable);
+        }
+        for (int i = _panels.Count - 1; i >= 0; i--)
+        {
+            EditorHudPanel panel = _panels[i];
+            if (!GodotObject.IsInstanceValid(panel))
+            {
+                _panels.RemoveAt(i);
+                continue;
+            }
+            panel.SetInteractive(clickable);
+        }
+    }
+
+    private void ReleaseShellFocus()
+    {
+        if (!_built || !IsInsideTree())
+            return;
+
+        Viewport? vp = GetViewport();
+        if (vp?.GuiGetFocusOwner() is Control focused && _root.IsAncestorOf(focused))
+            vp.GuiReleaseFocus();
+    }
+
+    private void UpdateCursorBanner()
+    {
+        if (!_built)
+            return;
+
+        bool raiseForHints = _hintStrip is not null && _hintStrip.Visible;
+        if (raiseForHints != _cursorBannerRaisedForHints)
+        {
+            _cursorBannerRaisedForHints = raiseForHints;
+            ApplyCursorBannerOffset();
+        }
+
+        _cursorBannerAnchor.Visible = PointerVisible && !_suppressCursorPill && !IsAnyOverlayOpen && !IsRadiantActive;
+    }
+
+    private void UpdateWorkspaceChromeVisibility()
+    {
+        if (!_built)
+            return;
+
+        bool radiant = IsRadiantActive;
+        bool blocks = IsBlocksActive;
+        bool decorate = IsDecorateActive;
+        bool hideFlyChrome = radiant || blocks || decorate;
+        for (int i = 0; i < _panels.Count; i++)
+        {
+            EditorHudPanel panel = _panels[i];
+            if (!GodotObject.IsInstanceValid(panel))
+                continue;
+
+            if (ReferenceEquals(panel, _problemsPanel))
+            {
+                panel.Visible = _hudPanelsVisible && _problemsPanelWantedOpen;
+            }
+            else if (ReferenceEquals(panel, _filterPanel))
+            {
+                panel.Visible = _hudPanelsVisible && _filterPanel.IsOpen;
+            }
+            else if (ReferenceEquals(panel, _shapeBuilderCard))
+            {
+                panel.Visible = _hudPanelsVisible && !hideFlyChrome && _shapeBuilderCard.IsCardActive;
+            }
+            else if (ReferenceEquals(panel, _topBar) || ReferenceEquals(panel, _statusBar))
+            {
+                panel.Visible = _hudPanelsVisible;
+            }
+            else if (ReferenceEquals(panel, ToolRail)
+                     || (ToolRail is not null && ReferenceEquals(panel, ToolRail.DescriptionPanel))
+                     || ReferenceEquals(panel, OptionBar)
+                     || ReferenceEquals(panel, _inspector)
+                     || ReferenceEquals(panel, _tourCard))
+            {
+                panel.Visible = _hudPanelsVisible && !hideFlyChrome;
+            }
+            else
+            {
+                panel.Visible = _hudPanelsVisible;
+            }
+        }
+
+        if (_radiantWorkspace is not null && GodotObject.IsInstanceValid(_radiantWorkspace))
+            _radiantWorkspace.Visible = _hudPanelsVisible && radiant;
+        if (_blocksWorkspace is not null && GodotObject.IsInstanceValid(_blocksWorkspace))
+            _blocksWorkspace.Visible = _hudPanelsVisible && blocks;
+        if (_decorateWorkspace is not null && GodotObject.IsInstanceValid(_decorateWorkspace))
+            _decorateWorkspace.Visible = _hudPanelsVisible && decorate;
+
+        if (hideFlyChrome)
+        {
+            if (radiant || decorate || blocks)
+                _gizmoOverlay.Clear();
+            _crosshairLabel.Clear();
+            _hintStrip.Clear();
+        }
+
+        if (!blocks && _blocksWorkspace.IsPaletteOpen)
+            _blocksWorkspace.ClosePalette();
+        if (!decorate)
+            _decorateWorkspace.Sync(visible: false, controller: null, cvars: null, camera: null);
+        else
+            _decorateWorkspace.Sync(visible: _hudPanelsVisible, controller: _controllerProvider?.Invoke(), cvars: Menu.MenuState.Cvars, camera: null);
+
+        UpdateCursorBanner();
+    }
+
+    private void EnsureBuilt()
+    {
+        if (_built)
+            return;
+        _built = true;
+
+        _root = new Control
+        {
+            Name = "EditorHudRoot",
+            MouseFilter = Control.MouseFilterEnum.Ignore,
+            Theme = EditorHudStyle.GetTheme(_hudScale),
+        };
+        _root.SetAnchorsAndOffsetsPreset(Control.LayoutPreset.FullRect);
+        AddChild(_root);
+
+        _gizmoOverlay = new EditorGizmoOverlay();
+        _root.AddChild(_gizmoOverlay);
+
+        _radiantWorkspace = new EditorRadiantWorkspace
+        {
+            ControllerProvider = _controllerProvider,
+            CommitOpSink = DispatchInspectorOp,
+            CommandSink = DispatchCommand,
+            FlyToCallback = _flyToCallback,
+            Thumbnails = _browserDialog?.Thumbnails,
+        };
+        _radiantWorkspace.ApplyHudScale(_hudScale);
+        _root.AddChild(_radiantWorkspace);
+
+        _blocksWorkspace = new EditorBlocksWorkspace
+        {
+            CommandSink = DispatchCommand,
+        };
+        _blocksWorkspace.ApplyHudScale(_hudScale);
+        _blocksWorkspace.PaletteOpenChanged += _ => OnOverlayStateChanged();
+        _root.AddChild(_blocksWorkspace);
+
+        _decorateWorkspace = new EditorDecorateWorkspace
+        {
+            CommandSink = DispatchCommand,
+            ApplyOpSink = DispatchInspectorOp,
+            FlyToCallback = _flyToCallback,
+            ToastCallback = (msg, tone) => ShowStatusToast(msg, tone),
+        };
+        _decorateWorkspace.ApplyHudScale(_hudScale);
+        _decorateWorkspace.StyleEditorOpenChanged += _ => OnOverlayStateChanged();
+        _root.AddChild(_decorateWorkspace);
+
+        BuildDockedBars();
+
+        _crosshairLabel = new EditorCrosshairLabel();
+        _crosshairLabel.ApplyHudScale(_hudScale);
+        _root.AddChild(_crosshairLabel);
+
+        _hintStrip = new EditorHintStrip();
+        _hintStrip.ApplyHudScale(_hudScale);
+        _root.AddChild(_hintStrip);
+        BuildCursorBanner();
+        BuildToolPanels();
+        _tourCard = new EditorTourCard(Tour, OnTourCardDismissed);
+        AddPanel(_tourCard);
+
+        _toastStack = new EditorToastStack();
+        _toastStack.ApplyHudScale(_hudScale);
+        _root.AddChild(_toastStack);
+
+        BuildSettingsDialog();
+        BuildOverlays();
+    }
+
+    private void OnTourCardDismissed()
+    {
+        _lastSyncedTourDoneCvar = "1";
+        Menu.MenuState.Cvars?.Set(CvarTourDone, "1");
+    }
+
+    private void BuildSettingsDialog()
+    {
+        _settingsDialog = new EditorSettingsDialog
+        {
+            CommandSink = _commandSink,
+        };
+        _settingsDialog.ApplyHudScale(_hudScale);
+        _settingsDialog.OpenChanged += open => SettingsStateChanged?.Invoke(open);
+        _root.AddChild(_settingsDialog);
+    }
+
+    private void BuildOverlays()
+    {
+        _toolWheel = new EditorToolWheel
+        {
+            CommandSink = DispatchCommand,
+        };
+        _toolWheel.ApplyHudScale(_hudScale);
+        _toolWheel.StateChanged += OnOverlayStateChanged;
+        _root.AddChild(_toolWheel);
+
+        _contextMenu = new EditorContextMenu
+        {
+            CommandSink = DispatchCommand,
+        };
+        _contextMenu.ApplyHudScale(_hudScale);
+        _contextMenu.StateChanged += OnOverlayStateChanged;
+        _root.AddChild(_contextMenu);
+
+        _commandFinder = new EditorCommandFinder
+        {
+            CommandSink = DispatchCommand,
+        };
+        _commandFinder.ApplyHudScale(_hudScale);
+        _commandFinder.StateChanged += OnOverlayStateChanged;
+        _commandFinder.BindAssigned += OnCommandFinderBindAssigned;
+        _root.AddChild(_commandFinder);
+
+        _findReplaceDialog = new EditorFindReplaceDialog
+        {
+            ControllerProvider = _controllerProvider,
+            ApplyOpSink = DispatchInspectorOp,
+            FlyToCallback = _flyToCallback,
+            ToastCallback = (msg, tone) => ShowStatusToast(msg, tone),
+        };
+        _findReplaceDialog.ApplyHudScale(_hudScale);
+        _findReplaceDialog.StateChanged += OnOverlayStateChanged;
+        _root.AddChild(_findReplaceDialog);
+
+        _browserDialog = new EditorBrowserDialog
+        {
+            CommandSink = DispatchCommand,
+        };
+        _browserDialog.ApplyHudScale(_hudScale);
+        _browserDialog.StateChanged += OnOverlayStateChanged;
+        _root.AddChild(_browserDialog);
+    }
+
+    private void OnOverlayStateChanged()
+    {
+        if (IsAnyOverlayOpen)
+        {
+            _crosshairLabel.Clear();
+            _hintStrip.Clear();
+            _hasCrosshairCacheKey = false;
+        }
+        UpdateCursorBanner();
+        OverlayStateChanged?.Invoke();
+    }
+
+    private void OnCommandFinderBindAssigned(string keyName, EditorCommandEntry entry, bool bound)
+    {
+        if (bound)
+        {
+            string pretty = EditorGlyphParser.FormatKeyLabel(keyName);
+            ShowStatusToast($"Bound [{pretty}] to {entry.Title}", EditorTone.Good, durationSeconds: 2.5);
+        }
+        else if (!string.IsNullOrEmpty(keyName))
+        {
+            string pretty = EditorGlyphParser.FormatKeyLabel(keyName);
+            ShowStatusToast($"Unbound [{pretty}] from {entry.Title}", EditorTone.Info, durationSeconds: 2.5);
+        }
+    }
+
+    private void BuildDockedBars()
+    {
+        _topBar = new EditorTopBar
+        {
+            CommandSink = _commandSink,
+            UnhandledHookFallback = msg => ShowStatusToast(msg, EditorTone.Info),
+        };
+        _topBar.WorkspaceRequested += OnTopBarWorkspaceRequested;
+        _topBar.SettingsRequested += ToggleSettings;
+        _topBar.CommandFinderRequested += () => ToggleCommandFinder();
+        _topBar.ProblemsClicked += ToggleProblemsPanel;
+        AddPanel(_topBar);
+
+        _statusBar = new EditorStatusBar
+        {
+            CommandSink = _commandSink,
+        };
+        AddPanel(_statusBar);
+    }
+
+    private void OnTopBarWorkspaceRequested(EditorWorkspace workspace)
+    {
+        if (_commandSink is not null)
+            _commandSink(EditorWorkspaceInfo.Command(workspace));
+        else
+            SetWorkspace(workspace);
+    }
+
+    private void BuildToolPanels()
+    {
+        OptionBar = new EditorOptionBar(DispatchCommand) { Name = "EditorOptionBar" };
+        AddPanel(OptionBar);
+
+        ToolRail = new EditorToolRail(DispatchCommand) { Name = "EditorToolRail" };
+        AddPanel(ToolRail);
+        AddPanel(ToolRail.DescriptionPanel);
+
+        _inspector = new EditorInspectorPanel(DispatchCommand, DispatchInspectorOp, DispatchFocusSelection)
+        {
+            Name = "EditorInspectorPanel",
+        };
+        AddPanel(_inspector);
+
+        _problemsPanel = new EditorProblemsPanel();
+        _problemsPanel.RefreshRequested += () => ForceRefreshMapCheck(logSummary: true);
+        _problemsPanel.IssueSelected += OnProblemIssueSelected;
+        _problemsPanel.OpenChanged += open => _problemsPanelWantedOpen = open;
+        AddPanel(_problemsPanel);
+
+        _shapeBuilderCard = new EditorShapeBuilderCard(_shapeBuilderCommitCallback, _shapeBuilderCancelCallback)
+        {
+            Name = "EditorShapeBuilderCard",
+        };
+        AddPanel(_shapeBuilderCard);
+
+        _filterPanel = new EditorFilterPanel(DispatchCommand)
+        {
+            Name = "EditorFilterPanel",
+        };
+        AddPanel(_filterPanel);
+        _filterPanel.Visible = false;
+    }
+
+    private void OnProblemIssueSelected(MapCheckIssue issue)
+    {
+        Vmap.EditorController? controller = _controllerProvider?.Invoke();
+        if (controller is not null)
+        {
+            if (issue.RelatedEntityId is { } eid)
+                controller.SetSelection(new[] { VmapSelection.OfEntity(eid) }, $"Problem: {issue.Title}");
+            else if (issue.RelatedBrushId is { } bid && issue.RelatedFaceIndex is { } fi)
+                controller.SetSelection(new[] { VmapSelection.OfFace(bid, fi) }, $"Problem: {issue.Title}");
+            else if (issue.RelatedBrushId is { } bidOnly)
+                controller.SetSelection(new[] { VmapSelection.OfBrush(bidOnly) }, $"Problem: {issue.Title}");
+            else if (issue.RelatedPatchId is { } pid)
+                controller.SetSelection(new[] { VmapSelection.OfPatch(pid) }, $"Problem: {issue.Title}");
+        }
+
+        _flyToCallback?.Invoke(issue.FocusTargetPos, issue.WorldPos);
+        EditorTone tone = issue.Severity switch
+        {
+            MapCheckSeverity.Error => EditorTone.Bad,
+            MapCheckSeverity.Warning => EditorTone.Warn,
+            _ => EditorTone.Info,
+        };
+        ShowStatusToast(issue.Title, tone, durationSeconds: 3.0);
+    }
+
+    private void DispatchCommand(string command)
+    {
+        if (!string.IsNullOrWhiteSpace(command))
+            CommandSink?.Invoke(command);
+    }
+
+    private bool DispatchInspectorOp(IVmapOp op)
+    {
+        bool applied = _applyInspectorOp?.Invoke(op) == true;
+        if (applied)
+            _hasInspectorCache = false;
+        return applied;
+    }
+
+    private void DispatchFocusSelection()
+    {
+        if (IsRadiantActive)
+            _radiantWorkspace.FrameSelection(_controllerProvider?.Invoke());
+        if (_focusSelectionCallback is not null)
+            _focusSelectionCallback.Invoke();
+        else
+            DispatchCommand("editor_camera frame");
+    }
+
+    private static int ComputeSelectionHash(IReadOnlyList<VmapSelection> selection)
+    {
+        var hc = new HashCode();
+        hc.Add(selection.Count);
+        for (int i = 0; i < selection.Count; i++)
+        {
+            VmapSelection s = selection[i];
+            hc.Add(s.Kind);
+            hc.Add(s.BrushId);
+            hc.Add(s.FaceIndex);
+            hc.Add(s.PatchId);
+            hc.Add(s.EntityId);
+        }
+        return hc.ToHashCode();
+    }
+
+    private void BuildCursorBanner()
+    {
+        // Bottom-center indicator pill, raised cleanly above EditorStatusBar.
+        _cursorBannerAnchor = new CenterContainer
+        {
+            Name = "CursorModeBannerAnchor",
+            Visible = false,
+            MouseFilter = Control.MouseFilterEnum.Ignore,
+            AnchorLeft = 0f,
+            AnchorRight = 1f,
+            AnchorTop = 1f,
+            AnchorBottom = 1f,
+            GrowVertical = Control.GrowDirection.Begin,
+        };
+        _root.AddChild(_cursorBannerAnchor);
+
+        _cursorBanner = new PanelContainer
+        {
+            Name = "CursorModeBanner",
+            MouseFilter = Control.MouseFilterEnum.Ignore,
+        };
+        _cursorBannerAnchor.AddChild(_cursorBanner);
+
+        _cursorBannerRow = new HBoxContainer
+        {
+            Name = "Row",
+            MouseFilter = Control.MouseFilterEnum.Ignore,
+        };
+        _cursorBanner.AddChild(_cursorBannerRow);
+
+        _cursorBannerIcon = new EditorIconRect(EditorIconId.CursorFree, 14f, EditorHudPalette.Accent);
+        _cursorBannerRow.AddChild(_cursorBannerIcon);
+
+        _cursorBannerTitle = new Label
+        {
+            Text = "Cursor free",
+            VerticalAlignment = VerticalAlignment.Center,
+            MouseFilter = Control.MouseFilterEnum.Ignore,
+        };
+        _cursorBannerRow.AddChild(_cursorBannerTitle);
+
+        _cursorBannerRow.AddChild(MakeBannerDivider());
+
+        _cursorBannerToggleCombo = new EditorInputCombo();
+        _cursorBannerToggleCombo.SetBoundCommand("editor_cursor");
+        _cursorBannerRow.AddChild(_cursorBannerToggleCombo);
+
+        _cursorBannerToggleLabel = new Label
+        {
+            Text = "Look",
+            VerticalAlignment = VerticalAlignment.Center,
+            MouseFilter = Control.MouseFilterEnum.Ignore,
+        };
+        _cursorBannerRow.AddChild(_cursorBannerToggleLabel);
+
+        _cursorBannerRow.AddChild(MakeBannerDivider());
+
+        _cursorBannerPeekCombo = new EditorInputCombo("Hold RMB");
+        _cursorBannerRow.AddChild(_cursorBannerPeekCombo);
+
+        _cursorBannerPeekLabel = new Label
+        {
+            Text = "Peek",
+            VerticalAlignment = VerticalAlignment.Center,
+            MouseFilter = Control.MouseFilterEnum.Ignore,
+        };
+        _cursorBannerRow.AddChild(_cursorBannerPeekLabel);
+
+        StyleCursorBanner();
+    }
+
+    private void StyleCursorBanner()
+    {
+        if (!_built)
+            return;
+
+        ApplyCursorBannerOffset();
+
+        _cursorBanner.AddThemeStyleboxOverride(
+            EditorHudStyle.PropPanel,
+            EditorHudStyle.MakeChipBox(EditorHudPalette.Accent, _hudScale, filled: false));
+
+        _cursorBannerRow.AddThemeConstantOverride(EditorHudStyle.PropSeparation, EditorHudStyle.Px(7, _hudScale));
+        _cursorBannerIcon.IconSize = EditorHudStyle.Px(14, _hudScale);
+
+        int captionPx = EditorHudStyle.Px(EditorHudStyle.BaseCaptionFontSize, _hudScale);
+        _cursorBannerTitle.AddThemeFontSizeOverride(EditorHudStyle.PropFontSize, captionPx);
+        _cursorBannerTitle.AddThemeColorOverride(EditorHudStyle.PropFontColor, EditorHudPalette.Bright);
+        if (EditorHudStyle.BoldFont is { } bold)
+            _cursorBannerTitle.AddThemeFontOverride(EditorHudStyle.PropFont, bold);
+
+        _cursorBannerToggleCombo.HudScale = _hudScale;
+        _cursorBannerToggleLabel.AddThemeFontSizeOverride(EditorHudStyle.PropFontSize, captionPx);
+        _cursorBannerToggleLabel.AddThemeColorOverride(EditorHudStyle.PropFontColor, EditorHudPalette.DimText);
+
+        _cursorBannerPeekCombo.HudScale = _hudScale;
+        _cursorBannerPeekLabel.AddThemeFontSizeOverride(EditorHudStyle.PropFontSize, captionPx);
+        _cursorBannerPeekLabel.AddThemeColorOverride(EditorHudStyle.PropFontColor, EditorHudPalette.DimText);
+    }
+
+    private void ApplyCursorBannerOffset()
+    {
+        float basePx = EditorStatusBar.BaseHeight + (_cursorBannerRaisedForHints ? 52f : 12f);
+        int bottomOffset = EditorHudStyle.Px(basePx, _hudScale);
+        _cursorBannerAnchor.OffsetTop = -bottomOffset;
+        _cursorBannerAnchor.OffsetBottom = -bottomOffset;
+        _cursorBannerAnchor.OffsetLeft = 0f;
+        _cursorBannerAnchor.OffsetRight = 0f;
+    }
+
+    private static CrosshairCacheKey BuildCrosshairCacheKey(
+        Vmap.EditorController c,
+        bool cursorFree,
+        string? explicitRefusal)
+    {
+        IReadOnlyList<VmapSelection>? sel = c.Session?.Selection;
+        int selCount = sel?.Count ?? 0;
+        VmapSelection firstSel = selCount > 0 ? sel![0] : VmapSelection.None;
+        bool selMixed = false;
+        if (selCount > 1)
+        {
+            VmapSelectionKind firstKind = firstSel.Kind;
+            for (int i = 1; i < selCount; i++)
+            {
+                if (sel![i].Kind != firstKind)
+                {
+                    selMixed = true;
+                    break;
+                }
+            }
+        }
+
+        VmapPickResult hover = c.Hover;
+        int hoverDistRounded = hover.Hit && float.IsFinite(hover.Distance) ? (int)MathF.Round(hover.Distance) : 0;
+        EditorHandle? h = c.HoverHandle;
+
+        return new CrosshairCacheKey(
+            c.Tool,
+            c.Mode,
+            hover.Hit,
+            hover.Selection.Kind,
+            hover.Selection.BrushId,
+            hover.Selection.FaceIndex,
+            hover.Selection.PatchId,
+            hover.Selection.EntityId,
+            hoverDistRounded,
+            h.HasValue,
+            h?.Kind ?? HandleKind.MoveAxis,
+            h?.Axis ?? System.Numerics.Vector3.Zero,
+            h?.Axis2 ?? System.Numerics.Vector3.Zero,
+            selCount,
+            selMixed,
+            firstSel.Kind,
+            firstSel.BrushId,
+            firstSel.FaceIndex,
+            firstSel.PatchId,
+            firstSel.EntityId,
+            c.IsDragging,
+            c.DragDelta,
+            c.DragAngle,
+            c.DragScale,
+            c.DragAxis,
+            c.DragSnap.Snapped,
+            c.DragSnap.TargetKind,
+            c.SnapInverted,
+            c.IsPainting,
+            c.PaintChannel,
+            c.Clipboard.IsEmpty,
+            c.Clipboard.Count,
+            c.HasPickedShader,
+            c.PickedMaterial,
+            c.ClipPoints.Count,
+            c.ClipPointsNeeded,
+            c.ClipKeep,
+            c.MeasurePoints.Count,
+            cursorFree,
+            explicitRefusal);
+    }
+
+    private static EditorCrosshairInput BuildCrosshairInput(
+        Vmap.EditorController c,
+        bool cursorFree,
+        string? explicitRefusal)
+    {
+        VmapDocument? doc = c.Document;
+        VmapPickResult hover = c.Hover;
+        string hoverSubject = string.Empty;
+        if (hover.Hit && !hover.Selection.IsEmpty)
+        {
+            string? entLabel = hover.Selection.Kind == VmapSelectionKind.Entity
+                ? DescribeEntityLabel(doc, hover.Selection.EntityId)
+                : null;
+            hoverSubject = EditorCrosshairFormatter.FormatSelectionSubject(hover.Selection, entLabel);
+        }
+
+        IReadOnlyList<VmapSelection>? sel = c.Session?.Selection;
+        int selCount = sel?.Count ?? 0;
+        string selSubject = selCount > 0
+            ? EditorCrosshairFormatter.FormatSelectionSummary(sel!, id => DescribeEntityLabel(doc, id))
+            : string.Empty;
+
+        EditorHandle? h = c.HoverHandle;
+        string clipboardSummary = c.Mode == ToolMode.Paste && !c.Clipboard.IsEmpty
+            ? c.Clipboard.Describe()
+            : string.Empty;
+        string measureSummary = c.Tool == EditorTool.Measure && c.MeasurePoints.Count > 0
+            ? c.MeasureReadout()
+            : string.Empty;
+
+        return new EditorCrosshairInput
+        {
+            Tool = c.Tool,
+            Mode = c.Mode,
+            HoverHit = hover.Hit,
+            HoverKind = hover.Selection.Kind,
+            HoverSubject = hoverSubject,
+            HoverDistance = hover.Hit ? hover.Distance : 0f,
+            HasHoverHandle = h.HasValue,
+            HoverHandleKind = h?.Kind ?? HandleKind.MoveAxis,
+            HoverHandleAxis = h?.Axis ?? System.Numerics.Vector3.Zero,
+            HoverHandleAxis2 = h?.Axis2 ?? System.Numerics.Vector3.Zero,
+            SelectionCount = selCount,
+            SelectionSubject = selSubject,
+            IsDragging = c.IsDragging,
+            DragDelta = c.DragDelta,
+            DragAngle = c.DragAngle,
+            DragScale = c.DragScale,
+            DragAxis = c.DragAxis,
+            DragSnapped = c.DragSnap.Snapped,
+            DragSnapKind = c.DragSnap.TargetKind,
+            SnapInverted = c.SnapInverted,
+            IsPainting = c.IsPainting,
+            PaintChannel = c.PaintChannel,
+            ClipboardEmpty = c.Clipboard.IsEmpty,
+            ClipboardSummary = clipboardSummary,
+            HasPickedShader = c.HasPickedShader,
+            PickedShader = c.PickedMaterial,
+            ClipPointCount = c.ClipPoints.Count,
+            ClipPointsNeeded = c.ClipPointsNeeded,
+            ClipKeep = c.ClipKeep,
+            MeasureSummary = measureSummary,
+            CursorFree = cursorFree,
+            Refusal = explicitRefusal,
+        };
+    }
+
+    private static string DescribeEntityLabel(VmapDocument? doc, int entityId)
+    {
+        if (doc?.FindEntity(entityId) is not { } e)
+            return $"Entity #{entityId}";
+
+        string targetName = e.Fields.TryGetValue("targetname", out string? t) && t.Length > 0
+            ? $" \"{t}\""
+            : string.Empty;
+        return string.IsNullOrEmpty(e.ClassName)
+            ? $"Entity #{entityId}{targetName}"
+            : $"{e.ClassName}{targetName}";
+    }
+
+    private readonly record struct CrosshairCacheKey(
+        EditorTool Tool,
+        ToolMode Mode,
+        bool HoverHit,
+        VmapSelectionKind HoverKind,
+        int HoverBrushId,
+        int HoverFaceIndex,
+        int HoverPatchId,
+        int HoverEntityId,
+        int HoverDistanceRounded,
+        bool HasHoverHandle,
+        HandleKind HoverHandleKind,
+        System.Numerics.Vector3 HoverHandleAxis,
+        System.Numerics.Vector3 HoverHandleAxis2,
+        int SelectionCount,
+        bool SelectionMixed,
+        VmapSelectionKind FirstSelKind,
+        int FirstSelBrushId,
+        int FirstSelFaceIndex,
+        int FirstSelPatchId,
+        int FirstSelEntityId,
+        bool IsDragging,
+        System.Numerics.Vector3 DragDelta,
+        float DragAngle,
+        System.Numerics.Vector3 DragScale,
+        System.Numerics.Vector3 DragAxis,
+        bool DragSnapped,
+        VmapSelectionKind DragSnapKind,
+        bool SnapInverted,
+        bool IsPainting,
+        int PaintChannel,
+        bool ClipboardEmpty,
+        int ClipboardCount,
+        bool HasPickedShader,
+        string PickedMaterial,
+        int ClipPointCount,
+        int ClipPointsNeeded,
+        ClipKeep ClipKeep,
+        int MeasurePointCount,
+        bool CursorFree,
+        string? ExplicitRefusal);
+
+    private static VSeparator MakeBannerDivider() => new()
+    {
+        MouseFilter = Control.MouseFilterEnum.Ignore,
+        CustomMinimumSize = new Vector2(1f, 12f),
+        SizeFlagsVertical = Control.SizeFlags.ShrinkCenter,
+    };
+}

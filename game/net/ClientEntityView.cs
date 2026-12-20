@@ -174,6 +174,10 @@ public sealed partial class ClientEntityView : Node
                     angles = s.Angles;
                 }
 
+                // A player leaving the PVS can remain on radar. Let CullDeparted
+                // remove its previous model and weapon even though the id still exists.
+                if (s.Kind == NetEntityKind.Nameplate)
+                    continue;
                 _seen.Add(id);
                 if (!TrySkipUnchangedStaticItem(id, in s, origin, angles))
                 {

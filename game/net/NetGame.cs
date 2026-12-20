@@ -3255,8 +3255,6 @@ public sealed partial class NetGame : Node3D
         {
             Name = "Radar",
             Net = _client,
-            Size = new Vector2(256, 256),
-            Position = new Vector2(24, 24),
         };
         using (LoadTimeline.Phase("hud.radar"))
             ConfigureRadarMap(_radar, _bsp);
@@ -3273,18 +3271,7 @@ public sealed partial class NetGame : Node3D
         AddChild(waypointLayer);
         _waypointLayer = new VortexArena.Game.Client.WaypointSpriteLayer { Name = "WaypointSprites", Camera = _camera };
         _waypointLayer.SetAnchorsPreset(Control.LayoutPreset.FullRect);
-        if (_bsp is { Models.Length: > 0 })
-        {
-            // QC WaypointSprite_Load: waypointsprite_fadedistance = vlen(mi_scale) where mi_scale = mi_max - mi_min
-            // (the BSP worldspawn model extent). Drives the distance-fade ramp distancefadedistance.
-            System.Numerics.Vector3 mn = _bsp.Models[0].Mins, mx = _bsp.Models[0].Maxs;
-            _waypointLayer.MapSize = new System.Numerics.Vector3(mx.X - mn.X, mx.Y - mn.Y, mx.Z - mn.Z).Length();
-        }
-        else if (_vmapDoc is not null
-            && VortexArena.Formats.Vmap.VmapMapSource.TryComputeBounds(_vmapDoc, out NVec3 vmn, out NVec3 vmx))
-        {
-            _waypointLayer.MapSize = (vmx - vmn).Length();
-        }
+        _waypointLayer.MapSize = _radar.MapDiagonal;
         if (_client is not null)
             _waypointLayer.Source = () => _client.Waypoints;
         waypointLayer.AddChild(_waypointLayer);
@@ -4743,7 +4730,19 @@ public sealed partial class NetGame : Node3D
         _fullHud?.TickFrame(delta);
         _damageText?.TickFrame(delta);
         _hud?.TickFrame(delta);
-        _waypointLayer?.TickFrame(delta);
+        // The live radar is a sibling of the scoreboard, outside HudManager's panel list.
+        if (_radar is { Visible: true })
+        {
+            _radar.LoadConfig(_radar.GetViewportRect().Size, _fullHud?.HudFadeAlpha ?? 1f,
+                _radar.Maximized ? 1f : 1f - (_scoreboard?.FadeAlpha ?? 0f));
+            _radar.DriveFrame(delta);
+        }
+        if (_waypointLayer is not null && _client is not null)
+        {
+            _waypointLayer.Spectator = _client.SpectateeStatus != 0;
+            _waypointLayer.ServerTime = _client.LatestServerTime;
+            _waypointLayer.TickFrame(delta);
+        }
         _portalRenderer?.TickFrame(delta);
         _portalDiscRenderer?.TickFrame(delta);
         _shownamesLayer?.TickFrame(delta);
@@ -5971,6 +5970,7 @@ public sealed partial class NetGame : Node3D
         if (_radar is not null)
         {
             _radar.LocalYawDegrees = _viewAngles.Y;
+            _radar.ViewerTeam = LocalShownamesTeam();
             _radar.ZoomFraction = _view.ZoomFraction;
             _radar.CenterOrigin = _view.RenderedEyeQuake;
             if (_radar.MouseMode && (_client?.MatchIntermission == true || _scoreboard is { UiMode: not 0 }))
@@ -8274,18 +8274,6 @@ public sealed partial class NetGame : Node3D
                 ? _scoreboard.DrawnRect
                 : _scoreboard.PanelRect;
             _fullHud.Vehicle.ScoreboardActive = show;
-        }
-        // The radar is a STANDALONE panel (NetGame-managed pos/size, never LoadConfig'd), so the manager cross-fade
-        // above never reaches it — its LiveFgAlpha is pinned. Fade it directly by the scoreboard level via Modulate
-        // so the top-left minimap doesn't bleed through the scoreboard (QC: teamradar is MAINGAME-only). EXCEPT while
-        // it's Maximized: the clickable spawn-select radar is itself shown while dead — exactly when the death
-        // scoreboard is also up — and must stay fully visible to pick a spawn (force full alpha so a fade that began
-        // before it was maximized is undone).
-        if (_radar is not null)
-        {
-            float radarA = _radar.Maximized ? 1f : 1f - _scoreboard.FadeAlpha;
-            if (_radar.Modulate.A != radarA)
-                _radar.Modulate = new Color(1f, 1f, 1f, radarA);
         }
         // QC GET_NEXTMAP: feed the "Next map:" line from the server-broadcast _nextmap (ClientNet.NextMap).
         if (show && _scoreboard.NextMap != _client.NextMap)
@@ -16205,6 +16193,8 @@ public sealed partial class NetGame : Node3D
     private void ConfigureRadarMap(RadarPanel radar, VortexArena.Formats.Bsp.BspData? bsp)
     {
         radar.MapName = _map;
+        radar.MapMinXY = radar.MapMaxXY = Vector2.Zero;
+        radar.MapDiagonal = 0f;
         NVec3 mins, maxs;
         if (bsp is { Models.Length: > 0 })
         {
@@ -16234,13 +16224,16 @@ public sealed partial class NetGame : Node3D
         else if (TextureCache.Get($"gfx/{_map}_radar") is not null)
         {
             // The pin sweeps the entire world cross-section along each axis from both sides.
-            // Radar uses XY only. Both sweeps use the original world bounds, including the full Z span.
+            // All three sweeps use the original cross-section. Waypoint fades also use Z.
             ITraceService trace = _serverWorld?.Services.Trace ?? Api.Trace;
             TightenRadarAxis(trace, NVec3.UnitX, ref mins.X, ref maxs.X,
                 new NVec3(0, mins.Y, mins.Z), new NVec3(0, maxs.Y, maxs.Z));
             TightenRadarAxis(trace, NVec3.UnitY, ref mins.Y, ref maxs.Y,
                 new NVec3(origMins.X, 0, mins.Z), new NVec3(origMaxs.X, 0, maxs.Z));
+            TightenRadarAxis(trace, NVec3.UnitZ, ref mins.Z, ref maxs.Z,
+                new NVec3(origMins.X, origMins.Y, 0), new NVec3(origMaxs.X, origMaxs.Y, 0));
         }
+        radar.MapDiagonal = (maxs - mins).Length();
         radar.MapMinXY = new Vector2(mins.X, mins.Y);
         radar.MapMaxXY = new Vector2(maxs.X, maxs.Y);
     }
@@ -16352,12 +16345,8 @@ public sealed partial class NetGame : Node3D
         // name wasn't known yet on a pure client):
         if (_radar is not null)
             ConfigureRadarMap(_radar, bsp);
-        // — waypoint-sprite distance-fade ramp (QC waypointsprite_fadedistance = vlen(mi_scale));
-        if (_waypointLayer is not null && bsp.Models.Length > 0)
-        {
-            NVec3 mn = bsp.Models[0].Mins, mx = bsp.Models[0].Maxs;
-            _waypointLayer.MapSize = new NVec3(mx.X - mn.X, mx.Y - mn.Y, mx.Z - mn.Z).Length();
-        }
+        if (_waypointLayer is not null && _radar is not null)
+            _waypointLayer.MapSize = _radar.MapDiagonal;
         // — map music: SetupMusic ran with no map name, so resolve the cdtrack now. The MusicPlayer re-reads
         //   CdTrack each frame, so a late set starts the track cleanly. (trigger_music/target_music volumes stay
         //   listen-host-only — they are server entities and aren't networked.) Resolve order mirrors SetupMusic:
@@ -16492,11 +16481,8 @@ public sealed partial class NetGame : Node3D
         // (4) HUD / ambience feeds.
         if (_radar is not null)
             ConfigureRadarMap(_radar, bsp: null);
-        if (_waypointLayer is not null
-            && VortexArena.Formats.Vmap.VmapMapSource.TryComputeBounds(doc, out NVec3 vmn, out NVec3 vmx))
-        {
-            _waypointLayer.MapSize = (vmx - vmn).Length();
-        }
+        if (_waypointLayer is not null && _radar is not null)
+            _waypointLayer.MapSize = _radar.MapDiagonal;
         if (_musicPlayer is not null && _vfs is not null)
         {
             string mapinfoPath = $"maps/{_map}.mapinfo";

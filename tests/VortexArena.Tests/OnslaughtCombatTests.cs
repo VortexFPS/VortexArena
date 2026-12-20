@@ -2,6 +2,7 @@ using System.Numerics;
 using VortexArena.Common.Framework;
 using VortexArena.Common.Gameplay;
 using VortexArena.Common.Gameplay.Damage;
+using VortexArena.Common.Gameplay.Waypoints;
 using VortexArena.Common.Services;
 using VortexArena.Engine.Collision;
 using VortexArena.Engine.Simulation;
@@ -95,10 +96,30 @@ public class OnslaughtCombatTests
         Assert.False(combat.CaptureShieldVisibleTo(pointShield, Teams.Red));
         Assert.True(combat.CaptureShieldVisibleTo(pointShield, Teams.None));
 
+        var markers = new List<WaypointSprite>();
+        onslaught.CollectWaypoints(markers);
+        Assert.Equal(3, markers.Select(w => w.Id).Distinct().Count());
+        var blueMarker = Assert.Single(markers, w => w.Team == Teams.Blue);
+        Assert.Equal("OnsGenShielded", blueMarker.SpriteName);
+        Assert.Equal(new Vector3(900, 0, 128), blueMarker.Origin);
+        Assert.Equal(1f, blueMarker.Health);
+        Assert.Equal(1u, blueMarker.PingSequence);
+        var redPlayer = NewPlayer(Teams.Red);
+        Assert.True(blueMarker.DisplayFor(redPlayer, 0).HasFlag(WaypointDisplay.RadarOnly));
+        var neutral = Assert.Single(markers, w => w.Team == Teams.None);
+        Assert.False(neutral.DisplayFor(redPlayer, 0).HasFlag(WaypointDisplay.RadarOnly));
+        Assert.True(neutral.DisplayFor(NewPlayer(Teams.Yellow), 0).HasFlag(WaypointDisplay.RadarOnly));
         combat.ControlPointTouch(pad, NewPlayer(Teams.Red));
         Assert.Equal(Teams.Red, combat.IconFor(pad.GtPointId)!.GtHomeTeam);
         onslaught.CaptureControlPoint(pad.GtPointId, Teams.Red);
         Assert.False(combat.CaptureShieldVisibleTo(blueShield, Teams.Red));
+        markers.Clear();
+        onslaught.CollectWaypoints(markers);
+        Assert.Same(blueMarker, Assert.Single(markers, w => w.Team == Teams.Blue));
+        Assert.Equal("OnsGen", blueMarker.SpriteName);
+        Assert.False(blueMarker.DisplayFor(redPlayer, 0).HasFlag(WaypointDisplay.RadarOnly));
+        Assert.True(neutral.DisplayFor(redPlayer, 0).HasFlag(WaypointDisplay.Building));
+        Assert.Equal(1u, blueMarker.PingSequence); // still inside the 0.3s cooldown
     }
 
     /// <summary>

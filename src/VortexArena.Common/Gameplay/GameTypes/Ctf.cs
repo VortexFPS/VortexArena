@@ -490,35 +490,40 @@ public sealed class Ctf : GameType
     /// <summary>The flag whose home base is <paramref name="team"/>, or null if no such flag exists.</summary>
     public FlagState? FlagOf(int team) => Flags.TryGetValue(team, out var f) ? f : null;
 
-    /// <summary>Waypoint sprites: one per flag at its live position, with the state-resolved def (QC the CTF
-    /// WaypointSprite_SpawnFixed flag base / WP_FlagDropped* / WP_FlagCarrier* state machine). The flag entity's
-    /// origin follows its carrier when carried, so rebuilding from it each tick tracks the carrier. Shown to
-    /// everyone, colored by the flag's home team; drives both the 3D in-world "Flag" marker and the radar icon.</summary>
+    /// <summary>The base is a permanent destination. Dropped flags and carriers have separate markers.</summary>
     public override void CollectWaypoints(System.Collections.Generic.List<Waypoints.WaypointSprite> into)
     {
+        bool bases = Cvar("g_ctf_flag_waypoint", 1f) != 0f;
+        float maxDistance = Cvar("g_ctf_flag_waypoint_maxdistance", 0f);
+        float droppedMode = Cvar("g_ctf_flag_dropped_waypoint", 2f);
+        bool reverse = Cvar("g_ctf_reverse", 0f) != 0f || (OneFlag && OneFlagReverse);
+        bool ShowBase(Player? viewer) => viewer is null || CarriedBy(viewer) is not { } held
+            || (reverse ? held.HomeTeam == (int)viewer.Team : held.HomeTeam != (int)viewer.Team);
+
         foreach (FlagState f in Flags.Values)
         {
-            // ----- AtBase / Dropped: a single fixed flag marker shown to everyone (QC wps_flagbase / wps_flagdropped,
-            // both spawned via showto=NULL/team=0 so they are SPRITERULE_DEFAULT-visible to all). -----
-            if (f.Status != FlagStatus.Carried || f.Carrier is not { } carrier)
-            {
-                Vector3 fpos = f.Entity is { } fe ? fe.Origin : f.HomeOrigin;
-                string fsuffix = FlagSuffix(f.HomeTeam);
-                string fsprite = f.Status == FlagStatus.Dropped ? "FlagDropped" + fsuffix : "FlagBase" + fsuffix;
-                Entity? dropped = f.Status == FlagStatus.Dropped
-                    && (FlagReturnTime > 0f || Cvar("g_ctf_flag_return_damage", 0f) != 0f) ? f.Entity : null;
+            string suffix = FlagSuffix(f.HomeTeam);
+            if (bases)
                 into.Add(new Waypoints.WaypointSprite
                 {
-                    // Color is the RADAR tint = the flag's team color (QC WaypointSprite_UpdateTeamRadar with the
-                    // team palette color); the 3D in-world sprite uses the def's own color (tan/white) from the registry.
-                    // Visibility Team = 0: QC ctf_FlagSetup spawns the flag waypoints via WaypointSprite_SpawnFixed
-                    // (showto=NULL, t=0) so flag markers are shown to EVERYONE (the SPRITERULE_DEFAULT team-restriction
-                    // applies only when wp.team is set — the flag's home team lives in Color, not the visibility team).
-                    SpriteName = fsprite, FixedOrigin = fpos, Team = 0, Color = TeamRadarColor(f.HomeTeam),
-                    RadarIcon = 1, Health = dropped?.Health ?? -1f, MaxHealth = dropped?.MaxHealth ?? 1f,
+                    SpriteName = "FlagBase" + suffix, FixedOrigin = f.HomeOrigin + FlagWaypointOffset,
+                    Color = TeamRadarColor(f.HomeTeam), Hideable = true, MaxDistance = maxDistance,
+                    VisibleForPlayer = ShowBase,
                 });
-                continue;
+            if (f.Status == FlagStatus.Dropped && droppedMode != 0f)
+            {
+                Entity? dropped = FlagReturnTime > 0f || Cvar("g_ctf_flag_return_damage", 0f) != 0f ? f.Entity : null;
+                into.Add(new Waypoints.WaypointSprite
+                {
+                    SpriteName = "FlagDropped" + suffix, FixedOrigin = (f.Entity?.Origin ?? f.DropOrigin) + FlagWaypointOffset,
+                    Team = droppedMode == 2f ? 0 : (int)(f.Dropper?.Team ?? 0), Hideable = true,
+                    Color = f.HomeTeam == Teams.None ? Vector3.One
+                        : (new Vector3(0.25f) + TeamRadarColor(f.HomeTeam)) * 0.5f,
+                    Health = dropped is { MaxHealth: > 0f } ? dropped.Health / dropped.MaxHealth : -1f,
+                });
             }
+            if (f.Status != FlagStatus.Carried || f.Carrier is not { } carrier)
+                continue;
 
             // ----- Carried: QC ctf_FlagcarrierWaypoints spawns TWO sprites on the carrier (sv_ctf.qc:160). -----
             int carrierTeam = (int)carrier.Team;
@@ -538,7 +543,6 @@ public sealed class Ctf : GameType
             // QC CTF_SAMETEAM(player, flag): same-team unless a reverse mode is on (then diff-team). The enemy-FC
             // self-carry reveal fires when the carrier "owns" the flag they hold, which in reverse modes means an
             // enemy-team flag instead.
-            bool reverse = (TryCvar("g_ctf_reverse", out float rv) && rv != 0f) || (OneFlag && OneFlagReverse);
             bool sameAsFlag = reverse ? f.HomeTeam != carrierTeam : f.HomeTeam == carrierTeam;
             bool selfCarry = sameAsFlag; // CTF_SAMETEAM(player, player.flagcarried) — usually false (carry the ENEMY flag)
             if (Stalemate || selfCarry)
@@ -546,7 +550,8 @@ public sealed class Ctf : GameType
                 string esuffix = FlagSuffix(carrierTeam);
                 into.Add(new Waypoints.WaypointSprite
                 {
-                    SpriteName = "FlagCarrierEnemy" + esuffix, Owner = carrier, Offset = FlagWaypointOffset,
+                    Hideable = true, SpriteName = OneFlag ? "FlagCarrier" : "FlagCarrierEnemy" + esuffix,
+                    Owner = carrier, Offset = FlagWaypointOffset,
                     Team = 0, Color = CarrierRadarColor(carrierTeam), // WPCOLOR_ENEMYFC(team) = same 0.75 scale
                     RadarIcon = 1, Health = -1f, MaxHealth = 1f,
                     // QC ctf_Stalemate_Customize (sv_ctf.qc:887): shown only to a live player on a DIFFERENT team,
@@ -570,7 +575,7 @@ public sealed class Ctf : GameType
                 Player capturedCarrier = carrier; // closure capture for the visibility lambda
                 into.Add(new Waypoints.WaypointSprite
                 {
-                    SpriteName = "FlagReturn", FixedOrigin = returnPos,
+                    Hideable = true, SpriteName = "FlagReturn", FixedOrigin = returnPos,
                     Team = 0, // not team-restricted by WP team; visibility is per-viewer via the lambda
                     Color = new Vector3(0f, 0.8f, 0.8f), // QC owp.colormod = '0 0.8 0.8'
                     RadarIcon = 1, Health = -1f, MaxHealth = 1f,
@@ -631,7 +636,8 @@ public sealed class Ctf : GameType
         // WaypointSprite_UpdateHealth(wp, healtharmor_maxdamage(player)) — here Health is pre-normalized 0..1.
         Waypoints.WaypointSprites.UpdateMaxHealth(wp, CarrierMaxHealth);
         Waypoints.WaypointSprites.UpdateHealth(wp, CarrierHealthFraction(carrier));
-        // The radar tint stays the team color (WPCOLOR_FLAGCARRIER = team palette * 0.75); the sprite body is tan.
+        wp.Hideable = true;
+        Waypoints.WaypointSprites.Ping(wp);
         Waypoints.WaypointSprites.UpdateTeamRadar(wp, 1, CarrierRadarColor(carrierTeam));
         flag.CarrierWaypoint = wp;
     }
@@ -666,16 +672,8 @@ public sealed class Ctf : GameType
         _ => "Neutral",
     };
 
-    /// <summary>Flag team → its radar tint (QC colormapPaletteColor(team-1); neutral → white). Matches the
-    /// client radar's Team_ColorRGB so flag icons read in the team color.</summary>
-    private static Vector3 TeamRadarColor(int team) => team switch
-    {
-        Teams.Red => new Vector3(1f, 0.0625f, 0.0625f),
-        Teams.Blue => new Vector3(0.0625f, 0.0625f, 1f),
-        Teams.Yellow => new Vector3(1f, 1f, 0.0625f),
-        Teams.Pink => new Vector3(1f, 0.0625f, 1f),
-        _ => new Vector3(1f, 1f, 1f),
-    };
+    // The port already stores zero-based palette codes. Neutral maps to white.
+    private static Vector3 TeamRadarColor(int team) => Teams.ColormapPaletteColor(team, 0f);
 
     /// <summary>
     /// QC ctf_Handle_Pickup (PICKUP_BASE/DROPPED): <paramref name="player"/> takes the enemy flag

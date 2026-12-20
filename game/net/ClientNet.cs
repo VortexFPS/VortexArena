@@ -1219,12 +1219,12 @@ public sealed class ClientNet : IDisposable
             float cr = r.ReadByte() / 255f, cg = r.ReadByte() / 255f, cb = r.ReadByte() / 255f;
             float health = r.ReadFloat();
             float fade = r.ReadFloat();
-            float helpme = r.ReadByte();
+            int extra = r.ReadByte();
             float maxDist = r.ReadFloat();
-            bool hideable = r.ReadBool();
+            var display = (VortexArena.Common.Gameplay.Waypoints.WaypointDisplay)r.ReadByte();
             tmp.Add(new VortexArena.Common.Gameplay.Waypoints.WaypointNet(
                 id, new NVec3(x, y, z), team, sprite, radarIcon, new NVec3(cr, cg, cb),
-                health, fade, helpme, maxDist, hideable));
+                health, fade, maxDist, display, extra == 255 ? -1 : extra));
         }
         if (r.BadRead)
             return;

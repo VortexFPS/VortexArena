@@ -2104,7 +2104,7 @@ public sealed partial class Commands
 
         // Resolve the deploy position from the location specifier. QC WarpZone_crosshair_trace traces from the
         // player's eyes along the view angles (like a hitscan); the death variant guards on this.death_origin!=0.
-        Vector3? pos = WaypointResolveLocation(p, loc);
+        Vector3? pos = WaypointResolveLocation(p, loc, which == WpDeploy.Here);
         if (pos is null) return true; // QC: death variant "if (!this.death_origin) return;" — silently skip
 
         switch (which)
@@ -2157,7 +2157,7 @@ public sealed partial class Commands
     ///         Returns <c>null</c> when zero (not yet set — QC guards <c>if (!this.death_origin) return;</c>).</item>
     /// </list>
     /// </summary>
-    private static Vector3? WaypointResolveLocation(Player p, WpLocation loc)
+    private static Vector3? WaypointResolveLocation(Player p, WpLocation loc, bool includeVisibleTriggers)
     {
         switch (loc)
         {
@@ -2165,18 +2165,15 @@ public sealed partial class Commands
                 return p.Origin;
 
             case WpLocation.Crosshair:
-                // QC WarpZone_crosshair_trace(this): traceline from the player's eyes along their view direction.
-                // The QC version also walks through WarpZones; the port does a plain server trace (no WarpZone
-                // redirect logic — acceptable simplification, as WarpZone awareness would need the warpzone spatial
-                // index the port doesn't expose from the impulse path).
+                // HERE includes visible triggers (e.g. pickups). All three traces follow linked portals.
                 if (Api.Services is not null)
                 {
                     Vector3 eyes = p.Origin + p.ViewOfs;
                     Vector3 aim  = p.ViewAngles != Vector3.Zero ? p.ViewAngles : p.Angles;
                     VortexArena.Common.Math.QMath.AngleVectors(aim, out Vector3 fwd, out _, out _);
                     Vector3 end = eyes + fwd * WeaponFiring.CurrentMaxShotDistance;
-                    var tr = Api.Trace.Trace(eyes, Vector3.Zero, Vector3.Zero, end, MoveFilter.Normal, p);
-                    return tr.EndPos;
+                    var filter = includeVisibleTriggers ? MoveFilter.NormalWithVisibleTriggers : MoveFilter.Normal;
+                    return Api.Trace.TraceLineWarpzone(eyes, end, filter, p).Trace.EndPos;
                 }
                 return p.Origin; // fallback for test/offline context
 
@@ -2205,7 +2202,7 @@ public sealed partial class Commands
     private static void WaypointDeployHelpme(Player p, int team)
     {
         Waypoints.WaypointDef def = Waypoints.WaypointRegistry.Get("Helpme");
-        Waypoints.WaypointSprites.Attach("Helpme", p, false, team, def.Color, def.RadarIcon);
+        Waypoints.WaypointSprites.Attach("Helpme", p, true, team, def.Color, def.RadarIcon);
     }
 
     /// <summary>QC <c>IMPULSE(waypoint_clear[_personal])</c> (server/impulse.qc:496-521): remove the caller's

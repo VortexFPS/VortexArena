@@ -31,3 +31,7 @@
 # A reviewer sees "241 insertions, 233 deletions" on a lockfile and cannot tell that from a real
 # re-pin of every pack.
 *.lock.json text eol=lf
+
+# Record-migration fixtures are byte-pinned by SHA-256 in RecordMigrationTests.
+# Preserve LF bytes across platforms regardless of core.autocrlf.
+tests/fixtures/record-migration/*.db text eol=lf

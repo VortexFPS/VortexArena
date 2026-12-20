@@ -1,0 +1,124 @@
+using System;
+using System.Diagnostics;
+using System.Globalization;
+using Godot;
+
+namespace VortexArena.Game.Client;
+
+/// <summary>
+/// The frame-time record of an unattended run (<c>--quit-after-seconds</c>): one clock read a frame into a
+/// preallocated array, and one line of percentiles written to a file when the run quits.
+///
+/// <para>It exists because the frame profiler cannot answer "how fast is the game for someone who is not
+/// profiling it". The profiler is the instrument for WHERE a frame goes: it opens a few hundred timing
+/// scopes a frame, reads engine monitors, and with <c>cl_frameprofiler_rendertime 1</c> waits for the
+/// render thread - all of which is in the frame it reports. This counter is the instrument for HOW LONG:
+/// it works with <c>cl_frameprofiler 0</c>, costs a timestamp, and is the same code in the native game and
+/// in legacy compatibility mode, so the two can be compared on one number.</para>
+///
+/// <para>A file rather than a line on stdout, because the engine buffers stdout when it is redirected and
+/// a run that ends badly loses the tail of the buffer - the tail being exactly where this line would be.</para>
+///
+/// <para>Flags: <c>--bench-after &lt;seconds&gt;</c> (default 20) leaves out loading and the first seconds of
+/// play; <c>--bench-out &lt;file&gt;</c> names the file (default <c>&lt;user dir&gt;/logs/bench-last.txt</c>).</para>
+/// </summary>
+public partial class BenchCounter : Node
+{
+    // 2^19 frames: a quarter of an hour at 600 fps. A run that outlasts it keeps its first 2^19 frames.
+    private const int Capacity = 1 << 19;
+
+    private readonly float[] _ms = new float[Capacity];
+    private readonly double _msPerTick = 1000.0 / Stopwatch.Frequency;
+    private readonly long _began = Stopwatch.GetTimestamp();
+    private readonly long _afterTicks;
+    private readonly string _outPath;
+    private long _last;
+    private long _firstCounted, _lastCounted;
+    private int _count;
+
+    public BenchCounter(double afterSeconds, string? outPath)
+    {
+        Name = "BenchCounter";
+        ProcessMode = ProcessModeEnum.Always;   // a paused tree still draws frames, and still quits
+        _afterTicks = (long)(Math.Max(0.0, afterSeconds) * Stopwatch.Frequency);
+        _outPath = string.IsNullOrWhiteSpace(outPath)
+            ? System.IO.Path.Combine(UserPaths.BaseDir, "logs", "bench-last.txt")
+            : outPath;
+    }
+
+    /// <summary>Reads <c>--bench-after</c> and <c>--bench-out</c> from the command line.</summary>
+    public static BenchCounter FromArgs(string[] args)
+    {
+        double after = 20.0;
+        string? outPath = null;
+        int a = Array.IndexOf(args, "--bench-after");
+        if (a >= 0 && a + 1 < args.Length
+            && double.TryParse(args[a + 1], NumberStyles.Float, CultureInfo.InvariantCulture, out double v))
+            after = v;
+        int o = Array.IndexOf(args, "--bench-out");
+        if (o >= 0 && o + 1 < args.Length)
+            outPath = args[o + 1];
+        return new BenchCounter(after, outPath);
+    }
+
+    public override void _Process(double delta)
+    {
+        using var _prof = FrameProfiler.Scope("bench");
+        long now = Stopwatch.GetTimestamp();
+        long last = _last;
+        _last = now;
+        // The first frame after the settling time only opens the window: its own length began before it.
+        if (last == 0 || now - _began < _afterTicks)
+            return;
+        if (_firstCounted == 0)
+        {
+            _firstCounted = now;
+            return;
+        }
+        if (_count < Capacity)
+        {
+            _ms[_count++] = (float)((now - last) * _msPerTick);
+            _lastCounted = now;
+        }
+    }
+
+    /// <summary>Writes the summary. Call it before the tree quits; safe to call when nothing was counted.</summary>
+    public void Report()
+    {
+        try
+        {
+            string line = Summarise();
+            string? dir = System.IO.Path.GetDirectoryName(_outPath);
+            if (!string.IsNullOrEmpty(dir))
+                System.IO.Directory.CreateDirectory(dir);
+            System.IO.File.WriteAllText(_outPath, line + "\n");
+            GD.Print("[bench] " + line);
+        }
+        catch (Exception e)
+        {
+            GD.PrintErr($"[bench] could not write {_outPath}: {e.Message}");
+        }
+    }
+
+    private string Summarise()
+    {
+        int n = _count;
+        if (n == 0)
+            return "frames=0";
+        float[] sorted = new float[n];
+        Array.Copy(_ms, sorted, n);
+        Array.Sort(sorted);
+        double seconds = (_lastCounted - _firstCounted) / (double)Stopwatch.Frequency;
+        double mean = seconds * 1000.0 / n;
+        float At(double q) => sorted[Math.Min(n - 1, (int)(q * n))];
+        // "1% low": the mean rate of the slowest hundredth of the frames, the figure players quote.
+        int tail = Math.Max(1, n / 100);
+        double tailSum = 0.0;
+        for (int i = n - tail; i < n; i++) tailSum += sorted[i];
+        double low1 = 1000.0 / (tailSum / tail);
+        return string.Create(CultureInfo.InvariantCulture,
+            $"frames={n} seconds={seconds:0.00} fps={n / seconds:0.0} mean_ms={mean:0.000} p50_ms={At(0.50):0.000} " +
+            $"p95_ms={At(0.95):0.000} p99_ms={At(0.99):0.000} p999_ms={At(0.999):0.000} max_ms={sorted[n - 1]:0.000} " +
+            $"low1_fps={low1:0.0}");
+    }
+}

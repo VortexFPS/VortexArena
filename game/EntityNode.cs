@@ -26,6 +26,38 @@ public partial class EntityNode : Node3D, IEntityPresence
     private bool _gameplayVisible = true;
     private bool _pvsVisible = true;
     private bool _effectiveVisible = true;
+    private bool _batchedByMultiMesh;
+    private Transform3D _cachedTransform = Transform3D.Identity;
+    private bool _hasCachedTransform;
+    private int _modelGeneration = 1;
+
+    /// <summary>Monotonic counter bumped whenever child model nodes are attached, swapped, or removed under
+    /// this EntityNode, letting CsqcModelEffects / ClientWorld.Batch validate mesh caches in pure C# with 0
+    /// Godot interop calls.</summary>
+    public int ModelGeneration => _modelGeneration;
+
+    public void BumpModelGeneration() => _modelGeneration++;
+
+    public override void _Notification(int what)
+    {
+        if (what == (int)NotificationChildOrderChanged)
+            _modelGeneration++;
+    }
+
+    /// <summary>Last computed Godot-space transform (pure C# mirror so ClientWorld.Batch and frustum checks
+    /// never pay a Godot <c>Node3D.Transform</c> interop read).</summary>
+    public Transform3D CachedTransform => _hasCachedTransform ? _cachedTransform : Transform;
+
+    /// <summary>When true, every child mesh of this node is hidden and rendered via ClientWorld's MultiMesh
+    /// static batcher, so <see cref="SyncFromEntity"/> updates <see cref="CachedTransform"/> in pure C# and
+    /// skips writing <c>Node3D.Transform</c> across Godot interop. Flipping back to false flushes immediately.</summary>
+    public void SetBatchedByMultiMesh(bool batched)
+    {
+        if (_batchedByMultiMesh == batched) return;
+        _batchedByMultiMesh = batched;
+        if (!batched && _hasCachedTransform)
+            Transform = _cachedTransform;
+    }
 
     /// <summary>Effective render visibility (gameplay AND pvs), mirrored in managed state so the central
     /// drive loop (<see cref="DriveSync"/>) can gate the transform sync without an interop <c>Visible</c> read.</summary>
@@ -161,19 +193,18 @@ public partial class EntityNode : Node3D, IEntityPresence
             yawDeg += 100f * (time % 3.6f);
         }
 
-        Position = position;
-
-        // One orientation path for every entity, pitched or not: the AngleVectors → Coords.ToGodot columns basis
-        // DarkPlaces' Matrix4x4_CreateFromQuakeEntity builds, including its alias-model pitch reversal
-        // (Coords.EntityBasis). playtest-bugs #76: the old yaw-only shortcut `Rotation.Y = -yaw` was the MIRROR of
-        // this (a Quake yaw θ is +θ about Godot +Y), so every item a mapper turned to 90° faced 270°, and the
-        // carried CTF flag (#7) counter-rotated against its own carry offset. Setting Basis also resets the scale,
-        // which is re-applied just below.
-        Basis = Coords.EntityBasis(new System.Numerics.Vector3(Entity.Angles.X, yawDeg, Entity.Angles.Z), Entity.Model);
+        // Combine Position + Basis + Scale into ONE Transform write (1 Godot interop call instead of 2-3).
+        Basis basis = Coords.EntityBasis(new System.Numerics.Vector3(Entity.Angles.X, yawDeg, Entity.Angles.Z), Entity.Model);
 
         // [T48] Prop scale (QC .scale → Entity.ScaleFactor, models.qc g_model_init). 0 = unset (= 1).
         float s = Entity.ScaleFactor;
         if (s > 0f && System.MathF.Abs(s - 1f) > 0.001f)
-            Scale = new Vector3(s, s, s);
+            basis = basis.Scaled(new Vector3(s, s, s));
+
+        var xform = new Transform3D(basis, position);
+        _cachedTransform = xform;
+        _hasCachedTransform = true;
+        if (!_batchedByMultiMesh)
+            Transform = xform;
     }
 }

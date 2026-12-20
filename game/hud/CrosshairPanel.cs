@@ -57,6 +57,13 @@ public partial class CrosshairPanel : HudPanel
     /// panel-fade, so the HUD manager must keep updating it even while the scoreboard is up.</summary>
     public override bool DrawsWithOwnAlpha => true;
 
+    /// <summary>The crosshair sits on the 3D view and reacts to it (hit rings, trueaim): never rate-capped.</summary>
+    public override bool RedrawEveryFrame => true;
+
+    /// <summary>DriveFrame tracks every crosshair state change (hit flash, pickup, rings, shot type, weapon switch,
+    /// health/rainbow color, chase point, alpha/size) and calls QueueRedraw directly only when dirty.</summary>
+    public override bool NeedsRedraw() => false;
+
     // Port of crosshair.qc: SHOTTYPE_* — the true-aim hit classification.
     /// <summary>Classification of what the aim ray would hit (QC <c>SHOTTYPE_*</c>).</summary>
     public enum ShotType
@@ -460,6 +467,13 @@ public partial class CrosshairPanel : HudPanel
         Menu.MenuState.Cvars.Changed += _cvarCacheHook;
     }
 
+    private float _cvCrosshairSize = 0.4f;
+    private float _cvCrosshairAlpha = 1f;
+    private bool _cvCrosshairZero;
+    private float _lastDrawnFgAlpha = -1f;
+    private Vector2 _lastDrawnSize;
+    private bool _lastDrawnEnabled;
+
     private void RefreshCvarCache()
     {
         _cvEnabled = GlobalF("crosshair_enabled", 1f);
@@ -467,6 +481,9 @@ public partial class CrosshairPanel : HudPanel
         _cvColorSpecial = GlobalF("crosshair_color_special", PerWeaponColor ? 1f : 0f);
         _cvHitIndicationSpeed = GlobalF("crosshair_hitindication_speed", 5f);
         _cvPickupSpeed = GlobalF("crosshair_pickup_speed", 4f);
+        _cvCrosshairZero = GlobalStr("crosshair") == "0";
+        _cvCrosshairSize = GlobalF("crosshair_size", 0.4f);
+        _cvCrosshairAlpha = GlobalF("crosshair_alpha", Color.A);
     }
 
     public override void _ExitTree()
@@ -481,7 +498,7 @@ public partial class CrosshairPanel : HudPanel
         }
     }
 
-    public override void _Process(double delta)
+    public override void DriveFrame(double delta)
     {
         EnsureCvarCache();
 
@@ -519,8 +536,21 @@ public partial class CrosshairPanel : HudPanel
             dirty = true;
         }
 
-        if (!Visible || !NormalCrosshairEnabled())
+        bool enabledNow = Visible && NormalCrosshairEnabled();
+        if (enabledNow != _lastDrawnEnabled)
+        {
+            _lastDrawnEnabled = enabledNow;
+            QueueRedraw();
+        }
+        if (!enabledNow)
             return;
+
+        if (LiveFgAlpha != _lastDrawnFgAlpha || Size2 != _lastDrawnSize)
+        {
+            _lastDrawnFgAlpha = LiveFgAlpha;
+            _lastDrawnSize = Size2;
+            dirty = true;
+        }
 
         // QC runs the true-aim classifier after the normal crosshair draw guards.
         ShotType newShot = ComputeShotType();
@@ -610,8 +640,8 @@ public partial class CrosshairPanel : HudPanel
     internal bool NormalCrosshairEnabled()
     {
         EnsureCvarCache();
-        return _cvEnabled != 0f && GlobalStr("crosshair") != "0"
-            && GlobalF("crosshair_size", 0.4f) != 0f && GlobalF("crosshair_alpha", Color.A) != 0f;
+        return _cvEnabled != 0f && !_cvCrosshairZero
+            && _cvCrosshairSize != 0f && _cvCrosshairAlpha != 0f;
     }
 
     internal void DrawViewLocationCursor(CanvasItem target, Vector2 center)
@@ -634,11 +664,26 @@ public partial class CrosshairPanel : HudPanel
         target.DrawTextureRect(pic, new Rect2(center - size * 0.5f, size), false, color);
     }
 
+    private bool _hadStatRings;
+
     protected override void DrawPanel()
     {
+        bool hadRings = _hadStatRings;
         _statRings.Clear();
-        _statRingLayer?.QueueRedraw();
+        try
+        {
+            DrawPanelCore();
+        }
+        finally
+        {
+            _hadStatRings = _statRings.Count > 0;
+            if (_hadStatRings || hadRings)
+                _statRingLayer?.QueueRedraw();
+        }
+    }
 
+    private void DrawPanelCore()
+    {
         Vector2 center = Size2 * 0.5f;
         DrawObjectiveRings(center);
 

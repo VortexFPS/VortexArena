@@ -76,7 +76,7 @@ public partial class Main : Node
         if (Array.IndexOf(args, VortexArena.Engine.Particles.SdfBakeCli.Flag) >= 0)
         {
             int code = VortexArena.Engine.Particles.SdfBakeCli.Run(args);
-            GetTree().Quit(code);
+            Quit(GetTree(), code);
             return;
         }
 
@@ -267,7 +267,15 @@ public partial class Main : Node
                 System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture,
                 out double quitSecs) && quitSecs > 0)
         {
-            GetTree().CreateTimer(quitSecs).Timeout += () => GetTree().Quit();
+            // The run's frame-time record (game/client/BenchCounter.cs): independent of the frame profiler,
+            // so a capture with cl_frameprofiler 0 still has a number, written to a file before the quit.
+            var bench = VortexArena.Game.Client.BenchCounter.FromArgs(args);
+            AddChild(bench);
+            GetTree().CreateTimer(quitSecs).Timeout += () =>
+            {
+                bench.Report();
+                GetTree().Quit();
+            };
         }
 
         // DS-4: graceful shutdown on SIGTERM/SIGINT (systemd `stop`, Ctrl+C, a supervisor stop). Without this a
@@ -300,13 +308,93 @@ public partial class Main : Node
                 GD.Print($"[Main] received {ctx.Signal} again; letting the runtime terminate.");
                 return; // ctx.Cancel stays false → the OS default action runs
             }
+            if (!GodotObject.IsInstanceValid(this))
+                return; // Main is already disposed during teardown; let the OS terminate cleanly.
             ctx.Cancel = true; // first signal: quit gracefully below
             GD.Print($"[Main] received {ctx.Signal}; shutting down gracefully (signal again to force).");
-            Callable.From(GracefulQuit).CallDeferred();
+            try
+            {
+                Callable.From(GracefulQuit).CallDeferred();
+            }
+            catch (ObjectDisposedException)
+            {
+                ctx.Cancel = false;
+            }
         }
 
         try { _sigTerm = PosixSignalRegistration.Create(PosixSignal.SIGTERM, Handle); } catch { /* unsupported on this OS */ }
         try { _sigInt = PosixSignalRegistration.Create(PosixSignal.SIGINT, Handle); } catch { /* unsupported on this OS */ }
+    }
+
+    public override void _ExitTree()
+    {
+        System.Threading.Interlocked.Exchange(ref _shuttingDown, 1);
+        _sigTerm?.Dispose();
+        _sigTerm = null;
+        _sigInt?.Dispose();
+        _sigInt = null;
+
+        // Halt background asset streaming and wait for any pending deferred DDS disk writes before teardown.
+        VortexArena.Game.Client.BackgroundAssetStreamer.BeginShutdown();
+        VortexArena.Game.Loaders.AssetSystem.FlushPendingDdsSaves();
+
+        // Upstream Godot 4.6.3 bug (godotengine/godot#119000, #124799; fixed in PR #126350):
+        // Under rendering/driver/threads/thread_model=2 (separate render thread) on Linux Vulkan,
+        // Main::cleanup() joins the render thread in RenderingServerDefault::finish() and then calls
+        // RenderingDevice::finalize() from the MAIN thread inside DisplayServerX11::~DisplayServerX11(),
+        // tripping ERR_RENDER_THREAD_GUARD() (rendering_device.cpp:7470), skipping vkDestroyDevice, and
+        // causing libGLX_nvidia / libnvidia-glcore to SIGSEGV (exit 139) during vkDestroyInstance/XCloseDisplay
+        // while also dropping buffered stdout.
+        // Because Main is the sole root node (no autoloads), every child subsystem (Shell/MenuState config save,
+        // NetGame ENet/UDP close & DDS flush, FrameProfiler session log/CSV flush, BenchCounter, ScreenshotHook)
+        // has already completed _ExitTree() before Main._ExitTree() runs. Flush all managed + libc stdio streams
+        // and terminate cleanly with Environment.ExitCode on standalone Linux separate-render-thread Vulkan builds.
+        if (ShouldUseLinuxSeparateRenderThreadExitWorkaround())
+        {
+            int exitCode = System.Environment.ExitCode;
+            try { Console.Out.Flush(); } catch { }
+            try { Console.Error.Flush(); } catch { }
+            try { NativeLinuxExit.FlushAllStdio(); } catch { }
+            NativeLinuxExit.ExitImmediate(exitCode);
+        }
+    }
+
+    /// <summary>Record the exit code before asking Godot's SceneTree to quit so the Linux
+    /// separate-render-thread clean-exit workaround preserves non-zero exit codes.</summary>
+    public static void Quit(SceneTree? tree, int exitCode = 0)
+    {
+        System.Environment.ExitCode = exitCode;
+        tree?.Quit(exitCode);
+    }
+
+    private static bool ShouldUseLinuxSeparateRenderThreadExitWorkaround()
+    {
+        if (!OperatingSystem.IsLinux())
+            return false;
+        if (OS.HasFeature("editor") || DisplayServer.GetName() == "headless")
+            return false;
+        if (System.Environment.GetEnvironmentVariable("VORTEX_DISABLE_LINUX_EXIT_WORKAROUND") == "1")
+            return false;
+
+        string[] args = OS.GetCmdlineArgs();
+        for (int i = 0; i + 1 < args.Length; i++)
+        {
+            if (args[i] == "--render-thread")
+                return args[i + 1].Equals("separate", StringComparison.OrdinalIgnoreCase);
+        }
+        return ProjectSettings.GetSetting("rendering/driver/threads/thread_model").AsInt32() == 2;
+    }
+
+    private static class NativeLinuxExit
+    {
+        [DllImport("libc", EntryPoint = "fflush")]
+        private static extern int LibcFflush(IntPtr stream);
+
+        [DllImport("libc", EntryPoint = "_exit")]
+        private static extern void LibcExit(int status);
+
+        public static void FlushAllStdio() => _ = LibcFflush(IntPtr.Zero);
+        public static void ExitImmediate(int status) => LibcExit(status);
     }
 
     /// <summary>Runs on the MAIN thread (posted via CallDeferred): tell any live server its clients are about to
@@ -317,7 +405,7 @@ public partial class Main : Node
         // Null-guarded like the sibling DS-4 quit sites: this runs deferred, so the node may have left the
         // tree in between. Throwing here would leave the shutdown latch set with the process still alive and
         // (before the escalation path above) deaf to every further signal.
-        GetTree()?.Quit(0);
+        Quit(GetTree(), 0);
     }
 
     /// <summary>

@@ -167,14 +167,18 @@ public sealed class Ctf : GameType
     // QC VEHICLE_FLAG_OFFSET (sv_ctf.qh:64) = '0 0 96': a boarding flag-carrier's flag is parked directly above
     // the craft's origin (the VehicleEnter / ctf_Handle_Pickup vehicle branches setorigin(flag, VEHICLE_FLAG_OFFSET)).
     private static readonly Vector3 FlagVehicleCarryOffset = new(0f, 0f, 96f);
-    /// <summary>QC FLAG_SCALE (sv_ctf.qh:51): 0.5625 = 9/16 — the model draws at this scale (and FlagMins/FlagMaxs
-    /// below are already the bbox at this scale). playtest-bugs #80: the port never set it, so flags drew at 16/9.</summary>
+    /// <summary>QC FLAG_SCALE (sv_ctf.qh): exactly 9/16 on the wire.</summary>
     public const float FlagScale = 0.5625f;
     /// <summary>QC VEHICLE_FLAG_SCALE (sv_ctf.qh:65): a flag riding a vehicle draws at full size.</summary>
     public const float FlagVehicleScale = 1f;
-    /// <summary>Flag bbox (QC CTF_FLAG.m_mins/m_maxs scaled; here the vrint'd 60x60x70-ish hull).</summary>
-    private static readonly Vector3 FlagMins = new(-30f, -30f, -32f);
-    private static readonly Vector3 FlagMaxs = new(30f, 30f, 38f);
+
+    // QC vrint(CTF_FLAG.m_mins/maxs * scale). At 9/16 this gives a 60 × 60 × 70 pickup.
+    private static (Vector3 Mins, Vector3 Maxs) FlagBounds(float scale)
+    {
+        float Rounded(float value) => System.MathF.Round(value * scale, System.MidpointRounding.AwayFromZero);
+        float radius = Rounded(53f);
+        return (new(-radius, -radius, Rounded(-57f)), new(radius, radius, Rounded(68f)));
+    }
 
     public float ScorePickupBase => TryCvar(CvarScorePickupBase, out float v) ? v : DefaultScorePickupBase;
     public float ScoreReturn     => TryCvar(CvarScoreReturn, out float v) ? v : DefaultScoreReturn;
@@ -275,15 +279,24 @@ public sealed class Ctf : GameType
     /// <summary>Detected team count (QC ctf_DelayedInit BIT scan of flag teams), 2..4. Defaults to 2.</summary>
     private int _detectedTeams = 2;
 
+    // The gametype registry reuses this instance across maps. In particular, a neutral
+    // flag from a previous map must not switch the next two-base match to one-flag.
+    public void ClearMapFlags()
+    {
+        foreach (Entity flag in FlagEntities)
+            GametypeEntities.DetachFromCarrier(flag);
+        Flags.Clear();
+        FlagEntities.Clear();
+        OneFlag = false;
+        _detectedTeams = 2;
+    }
+
     public override void OnInit()
     {
-        // QC ctf_Initialize → ctf_DelayedInit: detect the team count and one-flag mode from the flag
-        // entities the BSP lump spawned, and seed the capture-shield tunables. GameRules_teams(true) and the
-        // Flag registrable (NEW(Flag)) are the engine's job; here OnInit wires the shield cvars.
+        ClearMapFlags();
         _captureShieldMinNegScore = (int)Cvar(CvarShieldMinNegScore, DefaultShieldMinNegScore);
         _captureShieldMaxRatio    = Cvar(CvarShieldMaxRatio, DefaultShieldMaxRatio);
         _captureShieldForce       = Cvar(CvarShieldForce, DefaultShieldForce);
-        DelayedInit();
     }
 
     /// <summary>
@@ -948,7 +961,7 @@ public sealed class Ctf : GameType
             fe.GtDropTime = now;
             fe.GtLandTime = 0f;
             fe.GtCapturer = carrier;
-            GametypeEntities.SetOrigin(fe, carrier.Origin + FlagDropOffset);
+            PlaceDroppedFlag(fe, carried, carrier);
             // QC ctf_Handle_Throw DROP_NORMAL draws the Y component first, then X.
             float up   = Cvar(CvarDropVelocityUp,   DefaultDropVelocityUp);
             float side = Cvar(CvarDropVelocitySide, DefaultDropVelocitySide);
@@ -956,6 +969,27 @@ public sealed class Ctf : GameType
             float cx = Prandom.Float() * 2f - 1f;
             fe.Velocity = WeaponFiring.CalculateProjectileVelocity(carrier, new Vector3(cx * side, cy * side, up));
         }
+    }
+
+    // QC ctf_Handle_Throw: start level with the player's feet and sweep up to the
+    // release point. Simply adding 32 can put the top of the flag inside a ceiling.
+    private static void PlaceDroppedFlag(Entity entity, FlagState flag, Player carrier)
+    {
+        entity.ScaleFactor = flag.HomeScale;
+        var (mins, maxs) = FlagBounds(flag.HomeScale);
+        GametypeEntities.SetSize(entity, mins, maxs);
+        Vector3 start = carrier.Origin + Vector3.UnitZ * (carrier.Mins.Z - mins.Z);
+        Vector3 end = carrier.Origin + FlagDropOffset;
+        TraceResult tr = Api.Trace.Trace(start, mins, maxs, end, MoveFilter.NoMonsters, entity);
+        GametypeEntities.SetOrigin(entity, tr.EndPos);
+        if (tr.StartSolid && !NudgeOutOfSolid.Apply(entity))
+        {
+            // In a tight passage use the carrier's hull until the flag has room again.
+            tr = Api.Trace.Trace(carrier.Origin, carrier.Mins, carrier.Maxs, end, MoveFilter.NoMonsters, entity);
+            GametypeEntities.SetSize(entity, carrier.Mins, carrier.Maxs);
+            GametypeEntities.SetOrigin(entity, tr.EndPos);
+        }
+        flag.DropOrigin = entity.Origin;
     }
 
     /// <summary>The enemy flag <paramref name="player"/> is currently carrying, or null.</summary>
@@ -1218,9 +1252,6 @@ public sealed class Ctf : GameType
         float now = Now;
         flag.Status = FlagStatus.Dropped;
         flag.Carrier = null;
-        // QC ctf_Handle_Drop (sv_ctf.qc:1256): a flag dropped from a vehicle goes back to FLAG_SCALE.
-        if (flag.Entity is Entity dropped)
-            dropped.ScaleFactor = FlagScale;
         flag.DropOrigin = carrier.Origin;
         flag.DropTime = now;
         flag.Dropper = carrier;
@@ -1242,7 +1273,7 @@ public sealed class Ctf : GameType
             fe.GtDropTime = now;
             fe.GtLandTime = 0f;
             fe.GtCapturer = carrier;
-            GametypeEntities.SetOrigin(fe, carrier.Origin + FlagDropOffset);
+            PlaceDroppedFlag(fe, flag, carrier);
         }
 
         // QC ctf_Handle_Throw routing: DROP_THROW falls through to ctf_Handle_Drop (the same body as a death/
@@ -1520,14 +1551,16 @@ public sealed class Ctf : GameType
     /// wire its touch/think so the carry/drop/return/capture state machine runs on the entity. Returns the
     /// <see cref="FlagState"/> (with its <see cref="FlagState.Entity"/> set when a facade is present).
     /// </summary>
-    public FlagState SpawnFlag(int team, Vector3 origin, Vector3 angles = default)
+    public FlagState SpawnFlag(int team, Vector3 origin, Vector3 angles = default, float scale = FlagScale,
+        bool noAlign = false)
     {
-        // QC ctf_FlagSetup (sv_ctf.qc:1426): the flag rests at (map origin + FLAG_SPAWN_OFFSET), a fixed
-        // vertical lift of PL_MAX_CONST.z − 13 = 45 − 13 = 32qu, so the flag model sits ON the floor instead of
-        // sinking into it. PL_MAX_CONST is the compile-time player-hull max (a constant, not the cvar), so the
-        // lift is a constant 32. Applied to `origin` here so the stored HomeOrigin/spawn origin carries it too
-        // (playtest-bugs #15).
-        origin += new Vector3(0f, 0f, 32f);
+        // FLAG_SPAWN_OFFSET is the starting height for DropToFloor_QC, not the final placement.
+        origin.Z += 32f;
+        if (team == Teams.None)
+            OneFlag = true;
+        if (!float.IsFinite(scale) || scale <= 0f)
+            scale = FlagScale;
+        var (mins, maxs) = FlagBounds(scale);
         if (!Flags.TryGetValue(team, out FlagState? flag))
         {
             flag = new FlagState(team);
@@ -1537,15 +1570,20 @@ public sealed class Ctf : GameType
             Scoring.GameScores.SetTeamScore(team, Scoring.GameScores.TeamSlotSecondary,
                 Scoring.GameScores.TeamScore(team, Scoring.GameScores.TeamSlotSecondary)); // ensure a zeroed caps slot
 
-        Entity? e = GametypeEntities.SpawnObjective("item_flag_team", origin, team, FlagMins, FlagMaxs,
+        flag.HomeScale = scale;
+        Entity? e = GametypeEntities.SpawnObjective("item_flag_team", origin, team, mins, maxs,
             touch: FlagTouchEntity, think: FlagThinkEntity);
         if (e is not null)
         {
             e.Angles = angles;
             e.GtSpawnAngles = angles;
-            // QC ctf_FlagSetup: if(!flag.scale) flag.scale = FLAG_SCALE (a mapper-set "scale" key would win; the
-            // port's flag entity is created here rather than from the map edict, so there is none to honour).
-            e.ScaleFactor = FlagScale;
+            e.ScaleFactor = scale;
+            e.NoAlign = noAlign;
+            if (!noAlign)
+            {
+                DropFlagToFloor(e);
+                origin = e.GtSpawnOrigin = e.Origin;
+            }
             e.GtStatus = (int)FlagStatus.AtBase;
             e.NextThink = GametypeEntities.Now + 0.2f; // QC FLAG_THINKRATE
             e.GtEventDamage = FlagDamage;
@@ -1589,9 +1627,21 @@ public sealed class Ctf : GameType
     /// (spawned via <see cref="SpawnFlag"/>) become capture-point bases.
     /// </summary>
     public FlagState SpawnNeutralFlag(Vector3 origin, Vector3 angles = default)
+        => SpawnFlag(Teams.None, origin, angles);
+
+    // world.qc DropToFloor_QC uses a narrow box for FL_ITEM so trim does not catch the
+    // pickup. Restore the full hull and free it from sloped surfaces before saving home.
+    private static void DropFlagToFloor(Entity flag)
     {
-        OneFlag = true;
-        return SpawnFlag(Teams.None, origin, angles);
+        Vector3 mins = flag.Mins, maxs = flag.Maxs;
+        GametypeEntities.SetSize(flag, new(-15, -15, mins.Z), new(15, 15, mins.Z + 30f));
+        NudgeOutOfSolid.Apply(flag);
+        Vector3 end = flag.Origin - Vector3.UnitZ * 4096f;
+        TraceResult tr = Api.Trace.Trace(flag.Origin, flag.Mins, flag.Maxs, end, MoveFilter.NoMonsters, flag);
+        if (!tr.StartSolid && tr.Fraction < 1f)
+            GametypeEntities.SetOrigin(flag, tr.EndPos);
+        GametypeEntities.SetSize(flag, mins, maxs);
+        NudgeOutOfSolid.Apply(flag);
     }
 
     /// <summary>The <see cref="FlagState"/> bound to a world flag <see cref="Entity"/>, or null.</summary>
@@ -1637,8 +1687,8 @@ public sealed class Ctf : GameType
         // QC setsize(shield, shield.scale * shield.mins, shield.scale * shield.maxs): the (invisible) push-trigger
         // hull is the flag bbox halved. scale 0.5.
         const float scale = 0.5f;
-        Vector3 scaledMins = FlagMins * scale;
-        Vector3 scaledMaxs = FlagMaxs * scale;
+        Vector3 scaledMins = flagEnt.Mins * scale;
+        Vector3 scaledMaxs = flagEnt.Maxs * scale;
         GametypeEntities.SetSize(s, scaledMins, scaledMaxs);
         GametypeEntities.SetOrigin(s, origin);
         s.Touch = ShieldTouchEntity;
@@ -1686,7 +1736,9 @@ public sealed class Ctf : GameType
         if (flag.Entity is not Entity e)
             return;
         GametypeEntities.DetachFromCarrier(e);
-        e.ScaleFactor = FlagScale; // a flag captured/returned from a vehicle carry drops VEHICLE_FLAG_SCALE
+        e.ScaleFactor = flag.HomeScale;
+        var (mins, maxs) = FlagBounds(flag.HomeScale);
+        GametypeEntities.SetSize(e, mins, maxs);
         e.Solid = Solid.Trigger;
         e.MoveType = MoveType.None;
         e.TakeDamage = DamageMode.No;
@@ -1840,6 +1892,14 @@ public sealed class Ctf : GameType
         float now = GametypeEntities.Now;
         var status = (FlagStatus)self.GtStatus;
 
+        // QC ctf_FlagThink restores the normal pickup size after a cramped drop.
+        if (FlagForEntity(self) is not { } flag)
+            return;
+        var (mins, maxs) = FlagBounds(flag.HomeScale);
+        if ((self.Mins != mins || self.Maxs != maxs) &&
+            (self.NoAlign || !Api.Trace.Trace(self.Origin, mins, maxs, self.Origin, MoveFilter.NoMonsters, self).StartSolid))
+            GametypeEntities.SetSize(self, mins, maxs);
+
         // QC FLAG_BASE: a home flag auto-captures any DROPPED flag that settled within the capture radius (a flag
         // thrown onto your base scores for the dropper). Settle = the dropped flag has a land time + the delay passed.
         if (status == FlagStatus.AtBase)
@@ -1874,7 +1934,7 @@ public sealed class Ctf : GameType
         float floatVel = Cvar(CvarFlagFloatInWater, 0f);
         if (floatVel != 0f && Api.Services is not null)
         {
-            Vector3 mid = self.Origin + (FlagMins + FlagMaxs) * 0.5f;
+            Vector3 mid = self.Origin + (self.Mins + self.Maxs) * 0.5f;
             if ((Api.Trace.PointContents(mid) & SuperContentsWater) != 0)
             {
                 self.Velocity *= 0.5f;
@@ -1889,8 +1949,7 @@ public sealed class Ctf : GameType
 
         // QC g_ctf_flag_return_dropped: if the flag came to rest within this distance of its own base, return it now.
         float returnDropped = Cvar(CvarFlagReturnDropped, 0f);
-        FlagState? flag = FlagForEntity(self);
-        if (flag is not null && returnDropped != 0f)
+        if (returnDropped != 0f)
         {
             bool nearBase = returnDropped == -1f || (self.Origin - self.GtSpawnOrigin).Length() <= returnDropped;
             if (nearBase)
@@ -1900,8 +1959,6 @@ public sealed class Ctf : GameType
             }
         }
 
-        if (flag is null)
-            return;
         float returnTime = flag.DamagedByWorld ? Cvar("g_ctf_flag_return_damage_delay", 0f) : FlagReturnTime;
         if (returnTime > 0f)
             self.Health -= self.MaxHealth * (0.2f / returnTime);
@@ -2043,7 +2100,7 @@ public sealed class Ctf : GameType
                 cfe.Angles = new Vector3(0f, anchor.Angles.Y, 0f);
                 // QC VEHICLE_FLAG_SCALE while riding a vehicle (ctf_Handle_Pickup / VehicleEnter), FLAG_SCALE back
                 // on foot (VehicleExit, sv_ctf.qc:2568).
-                cfe.ScaleFactor = carrier.Vehicle is not null ? FlagVehicleScale : FlagScale;
+                cfe.ScaleFactor = carrier.Vehicle is not null ? FlagVehicleScale : flag.HomeScale;
             }
             // QC ctf_FlagThink FLAG_PASSING: re-aim / retrieve / give up an in-flight passed flag every tick.
             else if (flag.Status == FlagStatus.Passing)
@@ -2487,6 +2544,9 @@ public sealed class FlagState
 
     /// <summary>Home base position the flag returns to (QC ctf_spawnorigin / dropped_origin).</summary>
     public Vector3 HomeOrigin;
+
+    /// <summary>Map scale to restore after vehicle carry, drops and returns.</summary>
+    public float HomeScale = Ctf.FlagScale;
 
     /// <summary>The player who last dropped this flag (QC ctf_dropper), gating quick re-pickup.</summary>
     public Player? Dropper;

@@ -297,6 +297,78 @@ public class AutospriteBoltTests
         Assert.Contains("mod(idx, 4.0) / 4.0", src);      // horizontal page step
     }
 
+    [Fact]
+    public void ShaderGen_IdenticalAutospriteStages_DeduplicateAcrossNames()
+    {
+        (ShaderDef defA, ShaderStage stageA) = ElectroLikeDef(withPage: false);
+        defA.Name = "laser_projectile_core";
+        (ShaderDef defB, ShaderStage stageB) = ElectroLikeDef(withPage: false);
+        defB.Name = "hlac_projectile_core";
+
+        Assert.Equal(
+            AutospriteShaderGen.Generate(defA, stageA, axial: false),
+            AutospriteShaderGen.Generate(defB, stageB, axial: false));
+    }
+
+    [Fact]
+    public void DpSurfaceShaderGen_Parameterized_DeduplicatesDifferentNumericParams()
+    {
+        var map = Q3ShaderParser.Parse(@"
+shader_a
+{
+    cull none
+    {
+        map textures/a.tga
+        blendfunc add
+        tcMod scroll 0.5 -1.25
+        tcMod rotate 45
+    }
+}
+shader_b
+{
+    cull none
+    {
+        map textures/b.tga
+        blendfunc add
+        tcMod scroll -2.0 3.0
+        tcMod rotate -90
+    }
+}");
+        ShaderDef defA = map["shader_a"];
+        ShaderDef defB = map["shader_b"];
+        DpMaterialPlan planA = DpMaterialRules.Plan(defA);
+        DpMaterialPlan planB = DpMaterialRules.Plan(defB);
+
+        var (codeA, uniformsA) = DpSurfaceShaderGen.GenerateParameterized(defA, planA, defA.Stages[planA.MaterialStage], null, forModel: true, glow: false, frames: 1);
+        var (codeB, uniformsB) = DpSurfaceShaderGen.GenerateParameterized(defB, planB, defB.Stages[planB.MaterialStage], null, forModel: true, glow: false, frames: 1);
+
+        Assert.Equal(codeA, codeB);
+        Assert.Equal(2, uniformsA.Count);
+        Assert.Equal(2, uniformsB.Count);
+        Assert.Equal(new ShaderUniformParam("dp_tc_0", 2, 0.5f, -1.25f), uniformsA[0]);
+        Assert.Equal(new ShaderUniformParam("dp_tc_0", 2, -2.0f, 3.0f), uniformsB[0]);
+        Assert.Equal("dp_tc_1", uniformsA[1].Name);
+        Assert.Equal(45f * MathF.PI / 180f, uniformsA[1].X, 5);
+        Assert.Equal(-90f * MathF.PI / 180f, uniformsB[1].X, 5);
+    }
+
+    [Fact]
+    public void AutospriteShaderGen_Parameterized_DeduplicatesDifferentPageRates()
+    {
+        (ShaderDef defA, ShaderStage stageA) = ElectroLikeDef(withPage: true);
+        (ShaderDef defB, ShaderStage stageB) = ElectroLikeDef(withPage: true);
+        stageB.TcMods[0] = new TcMod { Type = TcModType.Page, Parms = new[] { 2f, 2f, 0.25f } };
+
+        var (codeA, uniformsA) = AutospriteShaderGen.GenerateParameterized(defA, stageA, axial: false);
+        var (codeB, uniformsB) = AutospriteShaderGen.GenerateParameterized(defB, stageB, axial: false);
+
+        Assert.Equal(codeA, codeB);
+        Assert.Single(uniformsA);
+        Assert.Single(uniformsB);
+        Assert.Equal(new ShaderUniformParam("as_tc_0", 4, 4f, 1f, 0.4f, 4f), uniformsA[0]);
+        Assert.Equal(new ShaderUniformParam("as_tc_0", 4, 2f, 2f, 1.0f, 4f), uniformsB[0]);
+    }
+
     // ---------------------------------------------------------------- parser round-trip
 
     [Fact]

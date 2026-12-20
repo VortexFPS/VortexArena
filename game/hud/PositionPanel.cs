@@ -45,7 +45,7 @@ public partial class PositionPanel : HudPanel
     /// <summary>Always animating — the origin changes continuously while moving, so redraw each frame while shown.</summary>
     public override bool IsDynamic => true;
 
-    public override void _Process(double delta)
+    public override void DriveFrame(double delta)
     {
         // Self-driven visibility + redraw (this panel owns no player, so it doesn't rely on Hud.SetPlayer).
         bool show = ShowMode() != 0 && PositionProvider is not null;

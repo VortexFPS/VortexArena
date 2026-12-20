@@ -41,6 +41,7 @@ public partial class Entity
     // it is the shared engine last-frame velocity snapshot, distinct from OldOrigin the interpolation anchor.)
     public Vector3 Origin, OldOrigin, Velocity, Angles, AVelocity;
     public Vector3 Mins, Maxs, Size, AbsMin, AbsMax, ViewOfs, PunchAngle, PunchVector;
+    public Gameplay.WarpzoneTransformChain? WarpzoneReferenceFrame;
 
     // --- movement / physics ---
     public MoveType MoveType;

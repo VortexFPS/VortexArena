@@ -1,0 +1,738 @@
+// vtheme 1
+theme "hive" {
+  display_name "Hive"
+  version 1
+  category Organic
+  asset_source ShippedOnly
+  description "Bio-mechanical alien hive with ribbed dark chitin walls, creeping organic tendrils, glowing bioluminescent veins, and pulsing brood pod lamps."
+  tags "organic" "alien" "hive" "biomech" "xenomorph" "chitin" "glow"
+
+  gameplay_keep {
+    keep_collision true
+    keep_items true
+    keep_custom_textures false
+    keep_custom_lights false
+  }
+
+  materials {
+    role Floor {
+      base_texture "textures/exomorphx/floor/metal_floor03"
+      tex_scale 1
+      grade {
+        tint 0.72 0.86 0.8
+        hue_shift -14
+        saturation 1.12
+        contrast 1.18
+        brightness 0.84
+      }
+      layer {
+        texture "textures/terrain01x/ground/goopit"
+        channel Grime
+        blend Vertex
+        strength 0.44
+        contrast 1.3
+        scale 1.5
+        height_min 0
+        height_max 0
+        grade {
+          tint 0.68 0.96 0.62
+          hue_shift 0
+          saturation 1.25
+          contrast 1.12
+          brightness 0.82
+        }
+      }
+      layer {
+        texture "textures/liquids_slime/slime0"
+        channel Emissive
+        blend Add
+        strength 0.24
+        contrast 1.35
+        scale 1.8
+        height_min 0
+        height_max 0
+        grade {
+          tint 0.42 1.18 0.74
+          hue_shift 0
+          saturation 1.35
+          contrast 1.1
+          brightness 0.86
+        }
+      }
+    }
+    role FloorTrim {
+      base_texture "textures/exomorphx/trim/trim_metal05"
+      tex_scale 1
+      grade {
+        tint 0.74 0.9 0.82
+        hue_shift -12
+        saturation 1.15
+        contrast 1.16
+        brightness 0.86
+      }
+    }
+    role WallLower {
+      base_texture "textures/exomorphx/wall/metal_wall04"
+      tex_scale 1
+      grade {
+        tint 0.68 0.82 0.78
+        hue_shift -16
+        saturation 1.14
+        contrast 1.2
+        brightness 0.82
+      }
+      layer {
+        texture "textures/terrain01x/ground/goopit"
+        channel Damp
+        blend Vertex
+        strength 0.5
+        contrast 1.35
+        scale 1.5
+        height_min 0
+        height_max 56
+        grade {
+          tint 0.64 0.9 0.6
+          hue_shift 0
+          saturation 1.2
+          contrast 1.15
+          brightness 0.8
+        }
+      }
+      layer {
+        texture "textures/stein1x/terrain/terrain_mossystone02"
+        channel Moss
+        blend Vertex
+        strength 0.34
+        contrast 1.4
+        scale 1.4
+        height_min 0
+        height_max 80
+        grade {
+          tint 0.56 0.94 0.72
+          hue_shift 0
+          saturation 1.25
+          contrast 1.1
+          brightness 0.84
+        }
+      }
+    }
+    role WallMain {
+      base_texture "textures/exomorphx/wall/metal_panel03"
+      tex_scale 1
+      grade {
+        tint 0.74 0.88 0.82
+        hue_shift -14
+        saturation 1.15
+        contrast 1.18
+        brightness 0.86
+      }
+      layer {
+        texture "textures/exomorphx/wall/metal_panel02rust"
+        channel Wear
+        blend Vertex
+        strength 0.36
+        contrast 1.3
+        scale 1.4
+        height_min 0
+        height_max 144
+        grade {
+          tint 0.72 0.84 0.66
+          hue_shift -18
+          saturation 1.1
+          contrast 1.15
+          brightness 0.84
+        }
+      }
+      layer {
+        texture "textures/liquids_slime/slime1"
+        channel Emissive
+        blend Add
+        strength 0.28
+        contrast 1.45
+        scale 1.7
+        height_min 32
+        height_max 192
+        grade {
+          tint 0.4 1.15 0.76
+          hue_shift 0
+          saturation 1.35
+          contrast 1.15
+          brightness 0.88
+        }
+      }
+    }
+    role WallUpper {
+      base_texture "textures/exomorphx/wall/metal_wall02"
+      tex_scale 1
+      grade {
+        tint 0.68 0.82 0.78
+        hue_shift -14
+        saturation 1.1
+        contrast 1.18
+        brightness 0.82
+      }
+      layer {
+        texture "textures/stein1x/terrain/terrain_mossystone03"
+        channel Vines
+        blend Vertex
+        strength 0.36
+        contrast 1.35
+        scale 1.4
+        height_min 88
+        height_max 288
+        grade {
+          tint 0.52 0.92 0.7
+          hue_shift 0
+          saturation 1.25
+          contrast 1.1
+          brightness 0.82
+        }
+      }
+    }
+    role Ceiling {
+      base_texture "textures/exomorphx/wall/concrete_wall_slab02"
+      tex_scale 1
+      grade {
+        tint 0.64 0.78 0.74
+        hue_shift -14
+        saturation 1.1
+        contrast 1.2
+        brightness 0.78
+      }
+      layer {
+        texture "textures/terrain01x/ground/goopit"
+        channel Grime
+        blend Vertex
+        strength 0.4
+        contrast 1.3
+        scale 1.5
+        height_min 0
+        height_max 0
+        grade {
+          tint 0.58 0.84 0.62
+          hue_shift 0
+          saturation 1.15
+          contrast 1.12
+          brightness 0.8
+        }
+      }
+    }
+    role Pillar {
+      base_texture "textures/exomorphx/wall/metal_wall05"
+      tex_scale 1
+      grade {
+        tint 0.72 0.86 0.8
+        hue_shift -14
+        saturation 1.14
+        contrast 1.2
+        brightness 0.84
+      }
+      layer {
+        texture "textures/liquids_slime/slime0"
+        channel Emissive
+        blend Add
+        strength 0.26
+        contrast 1.4
+        scale 1.6
+        height_min 16
+        height_max 160
+        grade {
+          tint 0.42 1.16 0.78
+          hue_shift 0
+          saturation 1.3
+          contrast 1.12
+          brightness 0.88
+        }
+      }
+    }
+    role Arch {
+      base_texture "textures/exomorphx/trim/trim_metal07"
+      tex_scale 1
+      grade {
+        tint 0.7 0.86 0.8
+        hue_shift -14
+        saturation 1.16
+        contrast 1.18
+        brightness 0.86
+      }
+    }
+    role StairTread {
+      base_texture "textures/exomorphx/grate/metal_grate03"
+      tex_scale 1.1
+      grade {
+        tint 0.74 0.88 0.82
+        hue_shift -12
+        saturation 1.12
+        contrast 1.16
+        brightness 0.86
+      }
+    }
+    role StairRiser {
+      base_texture "textures/exomorphx/trim/trim_metal04_dark"
+      tex_scale 1
+      grade {
+        tint 0.68 0.84 0.78
+        hue_shift -12
+        saturation 1.14
+        contrast 1.18
+        brightness 0.82
+      }
+    }
+    role Ramp {
+      base_texture "textures/exomorphx/floor/metal_floor04b"
+      tex_scale 1
+      grade {
+        tint 0.74 0.88 0.82
+        hue_shift -14
+        saturation 1.12
+        contrast 1.16
+        brightness 0.86
+      }
+      layer {
+        texture "textures/terrain01x/ground/goopit"
+        channel Damp
+        blend Vertex
+        strength 0.36
+        contrast 1.25
+        scale 1.5
+        height_min 0
+        height_max 0
+        grade {
+          tint 0.62 0.9 0.64
+          hue_shift 0
+          saturation 1.18
+          contrast 1.1
+          brightness 0.82
+        }
+      }
+    }
+    role DoorFrame {
+      base_texture "textures/exomorphx/trim/trim_metal_panel02"
+      tex_scale 1
+      grade {
+        tint 0.72 0.88 0.82
+        hue_shift -14
+        saturation 1.16
+        contrast 1.18
+        brightness 0.86
+      }
+    }
+    role WindowFrame {
+      base_texture "textures/exomorphx/trim/trim_metal06"
+      tex_scale 1
+      grade {
+        tint 0.7 0.86 0.8
+        hue_shift -14
+        saturation 1.12
+        contrast 1.18
+        brightness 0.84
+      }
+    }
+    role WindowGlass {
+      base_texture "textures/glassx/base/hexglass"
+      tex_scale 1
+      grade {
+        tint 0.52 1.18 0.88
+        hue_shift 0
+        saturation 1.3
+        contrast 1.08
+        brightness 0.96
+      }
+    }
+    role Trim {
+      base_texture "textures/exomorphx/trim/htrim_metal"
+      tex_scale 1
+      grade {
+        tint 0.72 0.88 0.8
+        hue_shift -14
+        saturation 1.15
+        contrast 1.18
+        brightness 0.86
+      }
+    }
+    role MetalAccent {
+      base_texture "textures/exomorphx/base/metal02"
+      tex_scale 1
+      grade {
+        tint 0.7 0.86 0.82
+        hue_shift -12
+        saturation 1.15
+        contrast 1.2
+        brightness 0.86
+      }
+    }
+    role Detail {
+      base_texture "textures/exomorphx/light/metal_light04_blue"
+      tex_scale 1
+      grade {
+        tint 0.52 1.22 0.84
+        hue_shift -18
+        saturation 1.35
+        contrast 1.12
+        brightness 1.08
+      }
+    }
+  }
+
+  variant "dormant" {
+    display_name "Dormant"
+    grade {
+      tint 0.86 0.94 0.96
+      hue_shift -6
+      saturation 0.86
+      contrast 1.12
+      brightness 0.86
+    }
+    dirt_bias 0.9
+    wear_bias 0.85
+    greenery_bias 0.8
+    light_warmth -0.5
+    brightness 0.84
+    sun_color 0.48 0.72 0.68
+    sun_direction 0.42 -0.34 0.84
+    ambient_color 0.06 0.11 0.11
+    fog_color 0.05 0.1 0.1
+    fog_density 0.0007
+    sky "textures/skies/exosystem2"
+  }
+
+  variant "awake" {
+    display_name "Awake"
+    grade {
+      tint 0.9 1.12 0.94
+      hue_shift 0
+      saturation 1.24
+      contrast 1.14
+      brightness 0.98
+    }
+    dirt_bias 1.15
+    wear_bias 1.05
+    greenery_bias 1.5
+    light_warmth -0.15
+    brightness 1
+    sun_color 0.62 1.1 0.78
+    sun_direction 0.5 -0.25 0.83
+    ambient_color 0.08 0.16 0.12
+    fog_color 0.07 0.15 0.11
+    fog_density 0.0006
+    sky "textures/skies/purple_nebulae"
+  }
+
+  variant "overrun" {
+    display_name "Overrun"
+    grade {
+      tint 1.16 0.82 0.74
+      hue_shift 38
+      saturation 1.3
+      contrast 1.18
+      brightness 0.96
+    }
+    dirt_bias 1.65
+    wear_bias 1.45
+    greenery_bias 2.2
+    light_warmth 0.55
+    brightness 0.98
+    sun_color 1.12 0.56 0.36
+    sun_direction 0.55 -0.3 0.78
+    ambient_color 0.14 0.07 0.08
+    fog_color 0.14 0.06 0.07
+    fog_density 0.0008
+    sky "textures/skies/distant_sunset"
+    overrides {
+      role Floor {
+        base_texture "textures/exomorphx/floor/metal_floor03"
+        tex_scale 1
+        grade {
+          tint 1.06 0.68 0.62
+          hue_shift 28
+          saturation 1.25
+          contrast 1.2
+          brightness 0.88
+        }
+        layer {
+          texture "textures/liquids_lava/lava0_purple"
+          channel Emissive
+          blend Add
+          strength 0.38
+          contrast 1.35
+          scale 1.6
+          height_min 0
+          height_max 0
+          grade {
+            tint 1.22 0.45 0.58
+            hue_shift 0
+            saturation 1.35
+            contrast 1.12
+            brightness 0.94
+          }
+        }
+        layer {
+          texture "textures/terrain01x/ground/goopit"
+          channel Grime
+          blend Vertex
+          strength 0.52
+          contrast 1.3
+          scale 1.5
+          height_min 0
+          height_max 0
+          grade {
+            tint 0.92 0.56 0.52
+            hue_shift 0
+            saturation 1.2
+            contrast 1.15
+            brightness 0.82
+          }
+        }
+      }
+    }
+  }
+
+  kit {
+    rule "hive_base_tendril" {
+      kind Sweep
+      target WallFoot
+      profile "bio_tendril"
+      material_role Trim
+      secondary_role WallLower
+      relief_depth 7
+      width 16
+      height 16
+      spacing 0
+      min_span 32
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 1.1
+      soft false
+      emits_light false
+      reason "Organic chitin tendril cords root hive walls into the deck."
+    }
+    rule "hive_upper_tendril" {
+      kind Sweep
+      target WallHead
+      profile "bio_tendril"
+      material_role Trim
+      secondary_role WallUpper
+      relief_depth 14
+      width 20
+      height 20
+      spacing 0
+      min_span 48
+      max_span 0
+      min_height 96
+      density_weight 1
+      dial Detail
+      dial_sensitivity 1.1
+      soft false
+      emits_light false
+      reason "Heavy upper bio-conduits weave along ceiling-wall junctions."
+    }
+    rule "hive_corner_veins" {
+      kind Sweep
+      target CornerEdge
+      profile "bio_tendril"
+      material_role MetalAccent
+      secondary_role Detail
+      relief_depth 6
+      width 14
+      height 14
+      spacing 0
+      min_span 64
+      max_span 0
+      min_height 0
+      density_weight 0.85
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Vertical sinew veins reinforce interior hive wall corners."
+    }
+    rule "hive_bio_rib" {
+      kind Module
+      target WallBay
+      profile "bio_rib"
+      material_role Pillar
+      secondary_role MetalAccent
+      relief_depth 8
+      width 40
+      height 192
+      spacing 192
+      min_span 96
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Skeletal bio-mechanical ribs curve rhythmically across hive wall bays."
+    }
+    rule "hive_door_arch" {
+      kind Module
+      target Doorway
+      profile "pointed_arch"
+      material_role Arch
+      secondary_role DoorFrame
+      relief_depth 8
+      width 96
+      height 128
+      spacing 0
+      min_span 48
+      max_span 320
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.85
+      soft false
+      emits_light false
+      reason "Pointed chitin archways give hive doorways an organic ribcage silhouette."
+    }
+    rule "hive_pillar_collar" {
+      kind Module
+      target Pillar
+      profile "pillar_fluted_collar"
+      material_role MetalAccent
+      secondary_role Pillar
+      relief_depth 8
+      width 48
+      height 192
+      spacing 0
+      min_span 24
+      max_span 192
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Ribbed organic collars anchor structural hive columns."
+    }
+    rule "hive_vault_rib" {
+      kind Module
+      target CeilingRib
+      profile "vault_rib"
+      material_role Arch
+      secondary_role Ceiling
+      relief_depth 18
+      width 192
+      height 26
+      spacing 192
+      min_span 128
+      max_span 0
+      min_height 128
+      density_weight 0.95
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Arched ceiling ribs span overhead caverns like an alien exoskeleton."
+    }
+    rule "hive_wall_pod" {
+      kind LightFixture
+      target WallBay
+      profile "bio_pod_lamp"
+      material_role Detail
+      secondary_role MetalAccent
+      relief_depth 10
+      width 16
+      height 26
+      spacing 224
+      min_span 96
+      max_span 0
+      min_height 80
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.85
+      soft false
+      emits_light true
+      light_color 0.45 1.15 0.78
+      light_intensity 1.4
+      light_radius 310
+      reason "Bioluminescent pod sacks glow softly along hive corridors."
+    }
+    rule "hive_ceiling_pod" {
+      kind LightFixture
+      target CeilingCenter
+      profile "bio_pod_lamp"
+      material_role Detail
+      secondary_role MetalAccent
+      relief_depth 14
+      width 20
+      height 28
+      spacing 256
+      min_span 128
+      max_span 0
+      min_height 144
+      density_weight 0.85
+      dial Detail
+      dial_sensitivity 0.85
+      soft false
+      emits_light true
+      light_color 0.5 1.2 0.82
+      light_intensity 1.55
+      light_radius 360
+      reason "Suspended overhead spore pod lights large brood chambers."
+    }
+    rule "hive_tendril_vines" {
+      kind FoliageCluster
+      target WallHead
+      profile "hanging_vines"
+      material_role Detail
+      secondary_role WallUpper
+      relief_depth 8
+      width 36
+      height 72
+      spacing 192
+      min_span 80
+      max_span 0
+      min_height 112
+      density_weight 0.9
+      dial Greenery
+      dial_sensitivity 1.35
+      soft true
+      emits_light false
+      reason "Soft hanging bio-strands drape from upper ribs without blocking players."
+    }
+    rule "hive_spore_clump" {
+      kind FoliageCluster
+      target FloorMargin
+      profile "moss_clump"
+      material_role Detail
+      secondary_role Floor
+      relief_depth 10
+      width 26
+      height 14
+      spacing 192
+      min_span 64
+      max_span 0
+      min_height 0
+      density_weight 0.85
+      dial Greenery
+      dial_sensitivity 1.35
+      soft true
+      emits_light false
+      reason "Organic spore clusters spread along floor margins."
+    }
+    rule "hive_fronds" {
+      kind FoliageCluster
+      target Alcove
+      profile "fern_cluster"
+      material_role Detail
+      secondary_role Floor
+      relief_depth 14
+      width 34
+      height 28
+      spacing 0
+      min_span 64
+      max_span 192
+      min_height 0
+      density_weight 0.75
+      dial Greenery
+      dial_sensitivity 1.35
+      soft true
+      emits_light false
+      reason "Alien frond clusters colonize tucked-away hive alcoves."
+    }
+  }
+}

@@ -84,7 +84,9 @@ public sealed partial class MusicPlayer : Node
         public float Volume;              // target volume from the source entity (1 = full)
         public bool LoadFailed;           // true if the stream couldn't be loaded (skip forever)
         // snd_darkplaces 1: the track is a channel of DarkPlaces' mixer.
-        public VortexArena.Engine.Audio.DpSfx? DpSfx;
+        public volatile VortexArena.Engine.Audio.DpSfx? DpSfx;
+        public volatile bool DpLoading;
+        public volatile bool DpLoadFailed;
         public int DpChannel = -1, DpEntity;
     }
 
@@ -171,18 +173,38 @@ public sealed partial class MusicPlayer : Node
             if (src.State <= 0f) (toRemove ??= new()).Add(track);
             return true;
         }
-        if (src.LoadFailed) return true;
+        if (src.LoadFailed || src.DpLoadFailed) return true;
         if (src.DpSfx is null)
         {
-            VortexArena.Engine.Audio.DpSfx? sfx = null;
-            foreach (string name in TrackNames(track))
-                if (bank.Exists(name) && bank.Get(name, forPlay: true) is { Failed: false } found) { sfx = found; break; }
-            if (sfx is null)
+            if (src.DpLoading) return true;
+            // Resolve and read/inflate the multi-MB BGM .ogg from PK3 OFF the main render thread so the first
+            // frame of gameplay never stalls or allocates 10-40 MB on the render thread.
+            string[] candidates = new List<string>(TrackNames(track)).ToArray();
+            src.DpLoading = true;
+            System.Threading.Tasks.Task.Run(() =>
             {
-                src.LoadFailed = true;
-                return true;
-            }
-            src.DpSfx = sfx;
+                try
+                {
+                    VortexArena.Engine.Audio.DpSfx? sfx = null;
+                    for (int i = 0; i < candidates.Length; i++)
+                        if (bank.Exists(candidates[i]) && bank.Get(candidates[i], forPlay: true) is { Failed: false } found)
+                        {
+                            sfx = found;
+                            break;
+                        }
+                    if (sfx is null) src.DpLoadFailed = true;
+                    else src.DpSfx = sfx;
+                }
+                catch
+                {
+                    src.DpLoadFailed = true;
+                }
+                finally
+                {
+                    src.DpLoading = false;
+                }
+            });
+            return true;
         }
         if (playing) sound.SetChannelVolume(src.DpChannel, vol);
         else src.DpChannel = sound.StartSound(src.DpEntity, ChBgmSingle, src.DpSfx, System.Numerics.Vector3.Zero, vol, 0f, 0f, VortexArena.Engine.Audio.DpSoundSystem.ChannelFlagFullVolume, 1f);
@@ -226,7 +248,9 @@ public sealed partial class MusicPlayer : Node
             EnsureSource(CdTrack, 1f, DefaultFadeTime, DefaultFadeTime);
     }
 
-    public override void _Process(double delta)
+    public override void _Process(double delta) => TickFrame(delta);
+
+    public void TickFrame(double delta)
     {
         using var _scope = FrameProfiler.Scope("music"); // [profiling] §18: out of proc:other
         float dt = (float)delta;

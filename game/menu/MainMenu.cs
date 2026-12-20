@@ -107,7 +107,7 @@ public partial class MainMenu : MenuScreen
         AddChild(_brand);
         MoveChild(_brand, 0);
 
-        SetProcess(true);
+        SetProcess(IsVisibleInTree());
 
         if (AutoOpen != null)
         {
@@ -246,6 +246,12 @@ public partial class MainMenu : MenuScreen
                     return true;
             }
         return false;
+    }
+
+    public override void _Notification(int what)
+    {
+        if (what == (int)NotificationVisibilityChanged)
+            SetProcess(IsVisibleInTree());
     }
 
     public override void _Process(double delta)

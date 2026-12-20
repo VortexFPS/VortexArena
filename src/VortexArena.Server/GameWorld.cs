@@ -1,4 +1,5 @@
 using System;
+using System.Globalization;
 using System.Linq;
 using System.Numerics;
 using VortexArena.Common;
@@ -12,6 +13,8 @@ using VortexArena.Common.Physics;
 using VortexArena.Common.Services;
 using VortexArena.Engine.Collision;
 using VortexArena.Engine.Simulation;
+using VmapDocument = VortexArena.Formats.Vmap.VmapDocument;
+using VmapEntity = VortexArena.Formats.Vmap.VmapEntity;
 using GameScores = VortexArena.Common.Gameplay.Scoring.GameScores;
 
 namespace VortexArena.Server;
@@ -36,6 +39,41 @@ public sealed class EntityDict
         ClassName = className;
         Origin = origin;
         Angles = angles;
+    }
+
+    /// <summary>
+    /// Convert a <see cref="VmapDocument"/>'s entities into the spawn dictionaries <see cref="GameWorld"/>
+    /// feeds to <c>SpawnFuncs</c> — identical contract to the BSP entity lump and editor playtest reconcile.
+    /// </summary>
+    public static List<EntityDict> FromVmapDocument(VmapDocument doc)
+    {
+        ArgumentNullException.ThrowIfNull(doc);
+        var dicts = new List<EntityDict>(doc.Entities.Count);
+        foreach (VmapEntity e in doc.Entities)
+        {
+            if (string.IsNullOrEmpty(e.ClassName))
+                continue;
+
+            var dict = new EntityDict { ClassName = e.ClassName };
+            foreach (KeyValuePair<string, string> kv in e.Fields)
+                dict.Fields[kv.Key] = kv.Value;
+            dict.Fields["classname"] = e.ClassName;
+
+            dict.Origin = e.Origin();
+            if (e.Fields.TryGetValue("angles", out string? angles)
+                && VmapEntity.TryParseVector(angles, out Vector3 pyr))
+            {
+                dict.Angles = pyr;
+            }
+            else if (e.Fields.TryGetValue("angle", out string? angle)
+                     && float.TryParse(angle, NumberStyles.Float, CultureInfo.InvariantCulture, out float yaw))
+            {
+                dict.Angles = new Vector3(0f, yaw, 0f);
+            }
+
+            dicts.Add(dict);
+        }
+        return dicts;
     }
 }
 
@@ -335,9 +373,10 @@ public sealed class GameWorld
             raceMode.MapLapLimit = null;
         MapMatchDefaults limits = default;
         bool hasDeclaredDefaults = false;
-        string map = MapName.EndsWith(".bsp", StringComparison.OrdinalIgnoreCase) ? MapName[..^4] : MapName;
-        if (map.StartsWith("maps/", StringComparison.OrdinalIgnoreCase))
-            map = map["maps/".Length..];
+        string map = InstalledMaps.Stem(MapName);
+        int lastSlash = map.LastIndexOf('/');
+        if (lastSlash >= 0)
+            map = map[(lastSlash + 1)..];
         if (map.Length != 0 && ConfigReader is not null)
         {
             // Only the authored sidecar supplies native map-local settings.
@@ -485,6 +524,15 @@ public sealed class GameWorld
         try { return ConfigReader?.Invoke(path); }
         catch (VortexArena.Formats.AssetParseException) { return null; }
     }
+
+    /// <summary>Optional pre-parsed server config snapshot (built off-thread during map load or cached across
+    /// matches for the same VFS mounts) so <see cref="Boot"/> replays cvars/aliases in ~1 ms instead of
+    /// re-reading and re-parsing 32 <c>.cfg</c> files.</summary>
+    public VortexArena.Common.Config.ConfigLoader.ServerConfigSnapshot? PreloadedServerConfig { get; set; }
+
+    /// <summary>Optional prebuilt per-model <see cref="ModelSurface"/> lists from
+    /// <see cref="BspSurfaceBuilder.BuildAll"/> (computed off-thread during map load).</summary>
+    public List<VortexArena.Engine.Simulation.ModelSurface>[]? PreloadedBspSurfaces { get; set; }
 
     /// <summary>Diagnostics from the last config load (null until <see cref="Boot"/> runs with a <see cref="ConfigReader"/>).</summary>
     public VortexArena.Common.Config.ConfigInterpreter? LoadedConfig { get; private set; }
@@ -686,7 +734,9 @@ public sealed class GameWorld
         bool loadedTree = false;
         if (ConfigReader is not null && !_usingSharedStore)
         {
-            LoadedConfig = ConfigLoader.LoadServerConfig(Api.Cvars, ConfigReader);
+            LoadedConfig = PreloadedServerConfig is not null
+                ? PreloadedServerConfig.ApplyTo(Api.Cvars, ConfigReader)
+                : ConfigLoader.LoadServerConfig(Api.Cvars, ConfigReader);
             loadedTree = true;
         }
 
@@ -724,7 +774,12 @@ public sealed class GameWorld
             BspCollisionBuilder.RegisterSubmodels(BrushModels, Services.ModelsImpl);
         // Attach inline-model render surfaces for the getsurface* builtins (warpzone brush auto-plane, decals).
         if (MapBsp is not null)
-            BspSurfaceBuilder.BuildAndAttach(MapBsp, Services.ModelsImpl);
+        {
+            if (PreloadedBspSurfaces is not null)
+                BspSurfaceBuilder.AttachPrebuilt(MapBsp, Services.ModelsImpl, PreloadedBspSurfaces);
+            else
+                BspSurfaceBuilder.BuildAndAttach(MapBsp, Services.ModelsImpl);
+        }
         if (Pvs is not null)
             Services.Pvs = Pvs;
 
@@ -3064,12 +3119,26 @@ public sealed class GameWorld
                 for (int i = 0; i < batch.Count; i++)
                     total += batch[i].FrameTime > 0f ? batch[i].FrameTime : Simulation.FrameTime;
                 float acc = 0f;
+                var initialFrame = p.WarpFrame;
                 for (int i = 0; i < batch.Count; i++)
                 {
-                    Movement.Move(p, batch[i]);
+                    IMovementInput command = batch[i];
+                    if (Warpzones.Zones.Count != 0)
+                    {
+                        // The batch was decoded before any of its commands moved the player.
+                        if (command is MovementInput move && p.WarpFrame != initialFrame)
+                        {
+                            move.ViewAngles = p.WarpFrame.ConvertFrom(initialFrame, move.ViewAngles);
+                            command = move;
+                        }
+                        p.ViewAngles = p.Angles = command.ViewAngles;
+                    }
+                    var start = p.Origin;
+                    Movement.Move(p, command);
+                    Warpzones.MovePlayer(p, start, predicted: false, Services.Trace);
                     float ft = batch[i].FrameTime > 0f ? batch[i].FrameTime : Simulation.FrameTime;
                     acc += ft;
-                    AntiCheat.Physics(p, batch[i], Time - total + acc, ft, ft, Simulation.TimeScale);
+                    AntiCheat.Physics(p, command, Time - total + acc, ft, ft, Simulation.TimeScale);
                 }
             }
             else
@@ -3077,7 +3146,9 @@ public sealed class GameWorld
                 // Legacy fixed-tick (or bot, or no net layer): one merged command at the sim FrameTime. sysFrametime
                 // mirrors frametime; slowmo arg carries the live time scale (1 = real time) so the speed detectors
                 // stay correct under slowmo.
+                var start = p.Origin;
                 Movement.Move(p, input);
+                Warpzones.MovePlayer(p, start, predicted: false, Services.Trace);
                 if (!p.IsBot)
                     AntiCheat.Physics(p, input, Time, Simulation.FrameTime, Simulation.FrameTime, Simulation.TimeScale);
             }
@@ -3933,18 +4004,13 @@ public sealed class GameWorld
                 if (e.ClassName != "tdm_team" || e.Cnt == 0)
                     RetirePlaceholder(e);
             }),
-            Ctf ctf => (Action<Entity>?)(e =>
+            Ctf => (Action<Entity>?)(e =>
             {
-                switch (e.ClassName)
-                {
-                    case "item_flag_neutral":
-                        ctf.SpawnNeutralFlag(e.Origin, e.Angles);
-                        break;
-                    case "item_flag_team1" or "item_flag_team2" or "item_flag_team3" or "item_flag_team4":
-                        ctf.SpawnFlag((int)e.Team, e.Origin, e.Angles);
-                        break;
-                }
-                RetirePlaceholder(e);
+                // QC INITPRIO_DROPTOFLOOR runs after all potential platforms have spawned.
+                if (e.ClassName is "item_flag_neutral" or "item_flag_team1" or "item_flag_team2" or "item_flag_team3" or "item_flag_team4")
+                    _pendingFlags.Add(e);
+                else
+                    RetirePlaceholder(e);
             }),
             Domination dom => e =>
             {
@@ -5171,8 +5237,11 @@ public sealed class GameWorld
     /// <summary>Map weapon pickups after gametype filtering and spawn-function processing.</summary>
     public ulong MapWeaponBits { get; private set; }
 
+    private readonly List<Entity> _pendingFlags = new();
+
     private void SpawnMapEntities()
     {
+        _pendingFlags.Clear();
         MapFog = AuthoredMapInfo?.Fog ?? MapFogSettings.None;
         Cts? cts = GameType as Cts;
         cts?.ClearCourse();
@@ -5236,6 +5305,20 @@ public sealed class GameWorld
                 if (!_unhandledClasses.Contains(cls))
                     _unhandledClasses.Add(cls);
             }
+        }
+        if (GameType is Ctf ctf)
+        {
+            foreach (Entity flag in _pendingFlags)
+            {
+                ctf.SpawnFlag((int)flag.Team, flag.Origin, flag.Angles, flag.ScaleFactor,
+                    flag.NoAlign || (flag.SpawnFlags & 1) != 0);
+                RetirePlaceholder(flag);
+            }
+            _pendingFlags.Clear();
+            ctf.DelayedInit();
+            // Editor playtest rebuilds must retire the actual triggers along with the map placeholders.
+            _spawnedMapEntities.AddRange(ctf.FlagEntities);
+            _spawnedMapEntities.AddRange(Api.Entities.FindByClass("ctf_captureshield"));
         }
         MapWeaponBits = 0;
         foreach (Entity entity in _spawnedMapEntities)
@@ -5308,6 +5391,7 @@ public sealed class GameWorld
                     before.Add(e);
 
         _mapEntities = entities;
+        (GameType as Ctf)?.ClearMapFlags();
         SpawnMapEntities();
         if (GameType is Race raceMap)
             raceMap.ValidateMapSpawns(MapName);

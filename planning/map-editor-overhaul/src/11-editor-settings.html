@@ -1,0 +1,105 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Editor settings: one menu for every editor option</title>
+<link rel="stylesheet" href="mock.css">
+<style>
+  .dlg { left: 170px; top: 70px; width: 1260px; height: 760px; z-index: 2; display: grid; grid-template-columns: 236px 1fr 300px; grid-template-rows: 54px 1fr 48px; background: rgb(8 13 23 / .97); }
+  .dlg .hd { grid-column: 1 / -1; display: flex; align-items: center; gap: 12px; padding: 0 16px; border-bottom: 1px solid var(--line); }
+  .dlg .hd b { font-size: 17px; }
+  .nav { border-right: 1px solid var(--line-soft); padding: 10px 8px; display: flex; flex-direction: column; gap: 2px; }
+  .nav > div { display: flex; align-items: center; gap: 9px; height: 32px; padding: 0 10px; border-radius: 3px; font-size: 13px; color: var(--dim); }
+  .nav > div.on { background: #17427a; color: #fff; outline: 1px solid #4aa8ff; outline-offset: -1px; }
+  .nav .grp { height: 22px; font: 700 10px Xolonium; letter-spacing: .14em; color: var(--faint); text-transform: uppercase; margin-top: 8px; }
+  .main { padding: 14px 18px; overflow: hidden; }
+  .main h4 { font: 700 11px Xolonium; letter-spacing: .12em; text-transform: uppercase; color: var(--dim); margin: 14px 0 8px; } .main h4:first-child { margin-top: 0; }
+  .presets { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
+  .preset { border: 1px solid var(--line); border-radius: 4px; padding: 10px 11px; background: rgb(147 166 192 / .05); font-size: 12px; }
+  .preset.on { border-color: var(--accent); background: var(--accent-soft); box-shadow: 0 0 0 1px var(--accent); }
+  .preset b { font-size: 13.5px; display: flex; align-items: center; gap: 7px; margin-bottom: 4px; } .preset p { color: var(--dim); line-height: 1.4; font-size: 11.5px; }
+  .preset .ks { display: flex; gap: 3px; margin-top: 7px; flex-wrap: wrap; }
+  .opt { display: grid; grid-template-columns: 250px 1fr; align-items: center; gap: 4px 14px; padding: 6px 0; border-bottom: 1px solid rgb(147 166 192 / .08); font-size: 12.5px; }
+  .opt > :nth-child(2) { justify-self: start; }
+  .opt small { display: block; color: var(--faint); font-size: 11px; margin-top: 1px; }
+  .opt .slider { grid-template-columns: 1fr 44px; width: 300px; }
+  .binds { display: grid; grid-template-columns: 1fr 104px 104px 104px; font-size: 12.5px; }
+  .binds > * { padding: 5px 8px; border-bottom: 1px solid rgb(147 166 192 / .08); display: flex; align-items: center; gap: 6px; }
+  .binds .h { color: var(--faint); font: 700 10px Xolonium; letter-spacing: .1em; text-transform: uppercase; }
+  .binds .rec { outline: 1px solid var(--accent); outline-offset: -2px; background: var(--accent-soft); color: var(--accent); font-size: 11.5px; }
+  .aside { border-left: 1px solid var(--line-soft); padding: 14px 14px; font-size: 12px; }
+  .ft { grid-column: 1 / -1; display: flex; align-items: center; gap: 10px; padding: 0 16px; border-top: 1px solid var(--line); }
+</style>
+<body>
+<div class="screen dimmed" style="background-image:url(../renders/fly-dev-plain.jpg)">
+  <div data-top="fly"></div>
+  <div class="panel dlg">
+    <div class="hd"><i data-ic="gear" class="lg"></i><b>Editor settings</b>
+      <div class="search grow" style="max-width:420px;margin-left:20px"><i data-ic="search" class="sm"></i>Search settings — “snap”, “autosave”…</div>
+      <div class="grow"></div><span class="dim" style="font-size:11.5px">Changes apply at once and are remembered</span><span class="btn sm ghost"><i data-ic="x" class="sm"></i>Close <span class="kbd sm">Esc</span></span></div>
+
+    <div class="nav">
+      <div><i data-ic="gear"></i>General</div>
+      <div class="on"><i data-ic="target"></i>Controls &amp; keys</div>
+      <div><i data-ic="grid"></i>Grid &amp; snapping</div>
+      <div><i data-ic="eye"></i>View &amp; overlays</div>
+      <div><i data-ic="sun"></i>Lighting preview</div>
+      <div class="grp">Workspaces</div>
+      <div><i data-ic="blocks"></i>Blocks</div>
+      <div><i data-ic="fly"></i>Fly</div>
+      <div><i data-ic="radiant"></i>Radiant</div>
+      <div><i data-ic="wand"></i>Decorate</div>
+      <div class="grp">More</div>
+      <div><i data-ic="person"></i>Building together</div>
+      <div><i data-ic="help"></i>Help &amp; hints</div>
+      <div><i data-ic="info"></i>Accessibility</div>
+      <div><i data-ic="bolt"></i>Performance</div>
+    </div>
+
+    <div class="main">
+      <h4>Key layout — pick the one your hands already know</h4>
+      <div class="presets">
+        <div class="preset on"><b><i data-ic="fly"></i>Vortex</b><p>Fly like the game, tools on number keys, everything else on the wheel.</p>
+          <div class="ks"><span class="kbd sm">1</span><span class="kbd sm">2</span><span class="kbd sm">3</span><span class="kbd sm">Q</span><span class="kbd sm">Tab</span><span class="kbd sm">F1</span></div></div>
+        <div class="preset"><b><i data-ic="radiant"></i>NetRadiant classic</b><p>The keys mappers have used for twenty years. Free cursor by default.</p>
+          <div class="ks"><span class="kbd sm">W</span><span class="kbd sm">R</span><span class="kbd sm">X</span><span class="kbd sm">V</span><span class="kbd sm">E</span><span class="kbd sm">F</span><span class="kbd sm">Space</span></div></div>
+        <div class="preset"><b><i data-ic="blocks"></i>Block builder</b><p>Left breaks, right places, wheel picks the slot. No surprises.</p>
+          <div class="ks"><span class="mouse l"></span><span class="mouse r"></span><span class="mouse w"></span><span class="kbd sm">E</span><span class="kbd sm">R</span><span class="kbd sm">Z</span></div></div>
+      </div>
+
+      <h4>Feel</h4>
+      <div class="opt"><span>Mouse look speed while editing<small>Separate from your in-game sensitivity</small></span><div class="slider"><div class="t"><i style="width:50%"></i><b style="left:50%"></b></div><span class="v">1.0×</span></div></div>
+      <div class="opt"><span>Fly speed<small>Scroll changes it while flying</small></span><div class="slider"><div class="t"><i style="width:42%"></i><b style="left:42%"></b></div><span class="v">600</span></div></div>
+      <div class="opt"><span>Right mouse button<small>What a short press does when a tool is not using it</small></span><div class="seg"><span class="on">Open the menu</span><span>Look around (hold)</span><span>Both: tap / hold</span></div></div>
+      <div class="opt"><span>Tool wheel<small>Hold a key, flick toward a tool, let go</small></span><div class="row"><span class="tog on"><i></i>On</span><span class="dim" style="margin-left:16px">Key</span><span class="kbd">Q</span><span class="dim" style="margin-left:16px">Opens after</span><span class="num">120<span class="u">ms</span></span></div></div>
+      <div class="opt"><span>Confirm before deleting more than<small>Undo always works; this is only a speed bump</small></span><span class="num">20<span class="u">things</span></span></div>
+
+      <h4>Keys <span class="faint" style="letter-spacing:0;text-transform:none;font-weight:400">· click a key to change it · each workspace can have its own</span></h4>
+      <div class="binds">
+        <span class="h">Action</span><span class="h">Fly</span><span class="h">Radiant</span><span class="h">Blocks</span>
+        <span><i data-ic="move" class="sm"></i>Move tool</span><span><span class="kbd sm">2</span> then <span class="kbd sm">7</span></span><span><span class="kbd sm">W</span></span><span class="faint">—</span>
+        <span><i data-ic="copy" class="sm"></i>Duplicate</span><span><span class="kbd sm">Ctrl</span><span class="kbd sm">D</span></span><span><span class="kbd sm">Space</span></span><span><i class="mouse m"></i> then <i class="mouse r"></i></span>
+        <span><i data-ic="clip" class="sm"></i>Cut tool</span><span class="rec">press a key…</span><span><span class="kbd sm">X</span></span><span class="faint">—</span>
+        <span><i data-ic="undo" class="sm"></i>Undo</span><span><span class="kbd sm">Ctrl</span><span class="kbd sm">Z</span></span><span><span class="kbd sm">Ctrl</span><span class="kbd sm">Z</span></span><span><span class="kbd sm">Z</span></span>
+        <span class="dim">… 97 more</span><span></span><span></span><span></span>
+      </div>
+    </div>
+
+    <div class="aside">
+      <div style="font-weight:700;margin-bottom:6px">Cut tool · Fly</div>
+      <div class="dim" style="line-height:1.5">Press the key you want. <span class="kbd sm">Esc</span> cancels, <span class="kbd sm">Backspace</span> clears it.</div>
+      <div class="sep"></div>
+      <div class="row warn" style="align-items:flex-start"><i data-ic="warn" class="sm"></i><span>If a key is already used in this workspace, you are told what it does now and asked which one keeps it. Nothing is silently unbound.</span></div>
+      <div class="sep"></div>
+      <div style="font-weight:700;margin-bottom:6px">Where settings live</div>
+      <div class="dim" style="line-height:1.5">Every option here is an ordinary console variable, shown when you hover it:</div>
+      <div class="mono" style="margin:8px 0;padding:7px 8px;background:var(--well);border:1px solid var(--line-soft);border-radius:3px;font-size:11px;line-height:1.6">cl_editor_wheel 1<br>cl_editor_wheel_delay 0.12<br>cl_editor_rmb menu</div>
+      <div class="dim" style="line-height:1.5">so configs, scripts and the command finder all see the same thing.</div>
+      <div class="sep"></div>
+      <div class="row"><span class="btn sm"><i data-ic="save" class="sm"></i>Export my setup</span><span class="btn sm">Import…</span></div>
+    </div>
+
+    <div class="ft"><span class="btn sm"><i data-ic="undo" class="sm"></i>Reset this page</span><span class="btn sm ghost">Reset everything…</span><div class="grow"></div>
+      <span class="dim" style="font-size:11.5px">Open from anywhere in the editor: <span class="kbd sm">F10</span>, the gear at the top right, or “settings” in the command finder</span></div>
+  </div>
+</div>
+<script src="vx-scene.js"></script><script src="mock.js"></script>
+<script>MOCK.fillIn();</script>

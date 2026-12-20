@@ -81,10 +81,10 @@ public partial class FrameProfiler : CanvasLayer
           "stream.build", "particles.cpu", "particles.join", "casings", "gibs", "music", "dpaudio", "weather", "decals.splat", "vehicle.vis", "damagetext",
           // (perf-investigation 2026-06-14) the previously-unscoped client _Process nodes that leaked into
           // proc:other on big/populated maps — now attributed so the residual is provably Godot-internal.
-          "cev.process", "world.pvscull", "emitters", "clientmisc", "hud.trueaim",
+          "cev.process", "world.pvscull", "emitters", "clientmisc", "shownames",
           // (P4 2026-07-03) the warpzone portal pass — the _Process side of the per-portal SubViewport drive
           // (the actual exit-view render lands in rcpu/gpu, but the gate/frustum/resize work is process CPU).
-          "portal.render",
+          "portal.render", "cw.warpmodels",
           // (M2/M3) the newer client render nodes: nade-orb followers + dynamic-light spawns — scoped so their
           // per-frame CPU is attributed instead of leaking into proc:other.
           "nadeorbs", "dynlights",
@@ -137,7 +137,10 @@ public partial class FrameProfiler : CanvasLayer
           // so this line is then a WORKER's time - ticks of about 2 ms at 60 Hz, more with many bots - plus,
           // on the main thread, draining what the server queued (console lines, level changes). With
           // legacy_server_thread 0 the whole server frame is main-thread time under this name.
-          "legacy-server" };
+          "legacy-server",
+          // The unattended-run frame counter (BenchCounter): one timestamp and one array store a frame, and
+          // only present on a --quit-after-seconds run.
+          "bench" };
           // NOTE (2026-07-31): there is deliberately no "menu.warm" entry. MenuAssetWarmer briefly had one while
           // it still drained work on the main thread; it now owns none (everything runs on the streamer lane, so
           // its whole main-thread cost is the drain already counted as stream.build) and has no _Process at all.
@@ -297,6 +300,10 @@ public partial class FrameProfiler : CanvasLayer
     private PhaseWatchdog? _watchdog;
 
     private FrameProfilerGraph _view = null!;
+    /// <summary>How often the overlay repaints. The collector still records every frame.</summary>
+    private const int OverlayRedrawHz = 10;
+    private Vector2 _overlaySize;
+    private long _overlayDrawnAt;
     private bool _expanded;   // Ctrl+F11 toggle: expanded overlay (top scopes + tree)
 
     public override void _Ready()
@@ -319,6 +326,7 @@ public partial class FrameProfiler : CanvasLayer
         _launchWall = DateTime.Now;
 
         _view = new FrameProfilerGraph { Name = "Graph", Visible = false };
+        CanvasLayerDetach.SetActive(this, false);
         _view.SetAnchorsPreset(Control.LayoutPreset.TopLeft);
         _view.Position = new Vector2(8f, 8f);
         _view.CustomMinimumSize = new Vector2(GraphWidth, GraphHeight + 70f);
@@ -368,8 +376,68 @@ public partial class FrameProfiler : CanvasLayer
         }
     }
 
+    private static readonly bool s_gpuPasses =
+        System.Environment.GetEnvironmentVariable("VORTEX_GPU_PASSES") == "1";
+    private int _gpuPassFrames;
+    private bool _gpuPassArmed;
+
+    private void PollGpuPassDump()
+    {
+        if (!s_gpuPasses || GetViewport() is not { } vp)
+            return;
+        Rid vpRid = vp.GetViewportRid();
+        if (!_gpuPassArmed)
+        {
+            _gpuPassArmed = true;
+            RenderingServer.ViewportSetMeasureRenderTime(vpRid, true);
+            RenderingServer.ViewportSetUpdateMode(vpRid, RenderingServer.ViewportUpdateMode.Always);
+        }
+        _gpuPassFrames++;
+        if (_gpuPassFrames is not (50 or 120 or 240))
+            return;
+        int f = _gpuPassFrames;
+        double rcpu = RenderingServer.ViewportGetMeasuredRenderTimeCpu(vpRid);
+        double rgpu = RenderingServer.ViewportGetMeasuredRenderTimeGpu(vpRid);
+        int vDraws = RenderingServer.ViewportGetRenderInfo(vpRid, RenderingServer.ViewportRenderInfoType.Visible, RenderingServer.ViewportRenderInfo.DrawCallsInFrame);
+        int vPrims = RenderingServer.ViewportGetRenderInfo(vpRid, RenderingServer.ViewportRenderInfoType.Visible, RenderingServer.ViewportRenderInfo.PrimitivesInFrame);
+        int vObjs = RenderingServer.ViewportGetRenderInfo(vpRid, RenderingServer.ViewportRenderInfoType.Visible, RenderingServer.ViewportRenderInfo.ObjectsInFrame);
+        int sDraws = RenderingServer.ViewportGetRenderInfo(vpRid, RenderingServer.ViewportRenderInfoType.Shadow, RenderingServer.ViewportRenderInfo.DrawCallsInFrame);
+        int cDraws = RenderingServer.ViewportGetRenderInfo(vpRid, RenderingServer.ViewportRenderInfoType.Canvas, RenderingServer.ViewportRenderInfo.DrawCallsInFrame);
+        int cPrims = RenderingServer.ViewportGetRenderInfo(vpRid, RenderingServer.ViewportRenderInfoType.Canvas, RenderingServer.ViewportRenderInfo.PrimitivesInFrame);
+        int cObjs = RenderingServer.ViewportGetRenderInfo(vpRid, RenderingServer.ViewportRenderInfoType.Canvas, RenderingServer.ViewportRenderInfo.ObjectsInFrame);
+        GD.Print($"[GpuPasses f={f}] rcpu={rcpu:F2}ms rgpu={rgpu:F2}ms | 3D(draws={vDraws} objs={vObjs} prims={vPrims}) shadow(draws={sDraws}) 2D(draws={cDraws} objs={cObjs} prims={cPrims}) | dlights={DpDynamicLightBuffer.LastCount} unshaded={DpDynamicLightBuffer.UnshadedActive} portals={PortalRenderer.ActiveExitViewsQuake.Count} water={WaterRenderer.ActiveRenderedPlanes}");
+        RenderingServer.CallOnRenderThread(Callable.From(() =>
+        {
+            RenderingDevice? rd = RenderingServer.GetRenderingDevice();
+            if (rd is null) return;
+            uint count = rd.GetCapturedTimestampsCount();
+            if (count < 2) return;
+            var sb = new System.Text.StringBuilder();
+            sb.Append($"[GpuPasses f={f}] RD timestamps ({count}):");
+            ulong prevGpu = rd.GetCapturedTimestampGpuTime(0);
+            ulong prevCpu = rd.GetCapturedTimestampCpuTime(0);
+            ulong baseGpu = prevGpu, baseCpu = prevCpu;
+            for (uint i = 1; i < count; i++)
+            {
+                string name = rd.GetCapturedTimestampName(i);
+                ulong g = rd.GetCapturedTimestampGpuTime(i);
+                ulong c = rd.GetCapturedTimestampCpuTime(i);
+                double dg = (g >= prevGpu ? g - prevGpu : 0) / 1000.0;
+                double dc = (c >= prevCpu ? c - prevCpu : 0) / 1000.0;
+                prevGpu = g; prevCpu = c;
+                if (dg >= 0.05 || dc >= 0.05)
+                    sb.Append($"\n  {name,-48} gpu={dg,7:F2}ms cpu={dc,7:F2}ms");
+            }
+            ulong endGpu = rd.GetCapturedTimestampGpuTime(count - 1);
+            ulong endCpu = rd.GetCapturedTimestampCpuTime(count - 1);
+            sb.Append($"\n  TOTAL                                            gpu={(endGpu - baseGpu) / 1000.0,7:F2}ms cpu={(endCpu - baseCpu) / 1000.0,7:F2}ms");
+            GD.Print(sb.ToString());
+        }));
+    }
+
     public override void _Process(double delta)
     {
+        if (s_gpuPasses) PollGpuPassDump();
         TryRegisterDefaults();
         int mode = Mode();
         Prof.Enabled = mode >= 1;
@@ -385,9 +453,15 @@ public partial class FrameProfiler : CanvasLayer
         if (mode < 1)
         {
             if (_view.Visible) _view.Visible = false;
+            if (_canvasAttached)
+            {
+                _canvasAttached = false;
+                CanvasLayerDetach.SetActive(this, false);
+            }
             _pending = null;   // a mid-session re-enable restarts the delayed-record pipeline cleanly
-            return;   // fully idle when off (besides the cheap cvar reads above)
+            return;   // fully idle when off (besides the cached ChangeVersion check above)
         }
+        _canvasAttached = true;
 
         // GC deltas across exactly one collector-to-collector window: the previous iteration's post-process tail
         // + THIS iteration's physics + process phase. Process-phase-dominant, so they charge to the PENDING
@@ -581,12 +655,29 @@ public partial class FrameProfiler : CanvasLayer
             ArmCensusSweep();   // next window's census completes within ~a second, printed at the NEXT emit
         }
 
-        bool show = true;
-        if (_view.Visible != show)
-            _view.Visible = show;
-        _view.CustomMinimumSize = new Vector2(GraphWidth, _expanded ? GraphHeight + 70f + ExpandedExtraHeight : GraphHeight + 70f);
-        _view.Size = _view.CustomMinimumSize;
-        _view.QueueRedraw();
+        CanvasLayerDetach.SetActive(this, true);
+        if (!_view.Visible)
+            _view.Visible = true;
+        // The overlay is an INSTRUMENT, so it must not be a cost centre of the frames it reports. Redrawing it
+        // every frame was: a sampled release capture (catharsis, 6 bots, 2026-11-19) put a third of the main
+        // thread's wall time inside DrawInto - ~250 canvas commands plus a text layout a frame, re-submitted at
+        // 300+ fps for a graph nobody can read faster than a few times a second. It now repaints at
+        // OverlayRedrawHz, and at once when its size changes (F11), so every capture taken with the profiler
+        // on stops paying for its own picture. The numbers it shows are the same ones, a few frames older.
+        var wantSize = new Vector2(GraphWidth, _expanded ? GraphHeight + 70f + ExpandedExtraHeight : GraphHeight + 70f);
+        long nowTicks = System.Diagnostics.Stopwatch.GetTimestamp();
+        bool resized = wantSize != _overlaySize;
+        if (resized)
+        {
+            _overlaySize = wantSize;
+            _view.CustomMinimumSize = wantSize;
+            _view.Size = wantSize;
+        }
+        if (resized || nowTicks - _overlayDrawnAt >= System.Diagnostics.Stopwatch.Frequency / OverlayRedrawHz)
+        {
+            _overlayDrawnAt = nowTicks;
+            _view.QueueRedraw();
+        }
 
         Prof.MarkCollectorEnd();   // open the post-process window: the fence measures it, the watchdog labels it
     }
@@ -1486,11 +1577,21 @@ public partial class FrameProfiler : CanvasLayer
         }
     }
 
+    // The display's refresh rate, asked for once a second rather than on every use. The query is not a field
+    // read: on X11 it is a round trip to the display server (measured at 12.6% of the main thread's wall time
+    // when the overlay asked every frame), and no monitor changes its mode faster than this notices.
+    private static double _budgetMs;
+    private static long _budgetReadAt;
+
     private static double BudgetMs()
     {
+        long now = System.Diagnostics.Stopwatch.GetTimestamp();
+        if (_budgetMs > 0.0 && now - _budgetReadAt < System.Diagnostics.Stopwatch.Frequency)
+            return _budgetMs;
         double hz = DisplayServer.ScreenGetRefreshRate();
-        if (hz <= 1.0) hz = 60.0;
-        return 1000.0 / hz;
+        if (!(hz > 1.0)) hz = 60.0;   // also catches NaN (a display server that reports no rate, e.g. Xvfb)
+        _budgetReadAt = now;
+        return _budgetMs = 1000.0 / hz;
     }
 
     // ---- cvars -----------------------------------------------------------------------------------------------
@@ -1529,17 +1630,39 @@ public partial class FrameProfiler : CanvasLayer
     }
 
     /// <summary>Effective mode: 0 off / 1 graph+hitch-log+record / 2 +console snapshot. Debug-default-on.</summary>
-    private static int Mode()
+    private bool _canvasAttached = true;
+    private static readonly bool s_isDebugBuild = OS.IsDebugBuild();
+    private static CvarService? s_modeCvars;
+    private static int s_modeVer = int.MinValue;
+    private static int s_modeCached;
+    private static bool s_rtCached;
+
+    private static void RefreshModeCache()
     {
         CvarService? cv = ClientCvars();
         if (cv is null)
-            return OS.IsDebugBuild() ? 1 : 0;
+        {
+            s_modeCvars = null;
+            s_modeCached = s_isDebugBuild ? 1 : 0;
+            s_rtCached = false;
+            return;
+        }
+        int ver = cv.ChangeVersion;
+        if (ReferenceEquals(cv, s_modeCvars) && ver != 0 && ver == s_modeVer)
+            return;
+        s_modeCvars = cv;
+        s_modeVer = ver;
         int m = (int)cv.GetFloat("cl_frameprofiler");
-        if (m != 0)
-            return m;
-        if (OS.IsDebugBuild() && !cv.IsModified("cl_frameprofiler"))
-            return 1;
-        return 0;
+        if (m == 0 && s_isDebugBuild && !cv.IsModified("cl_frameprofiler"))
+            m = 1;
+        s_modeCached = m;
+        s_rtCached = cv.GetFloat("cl_frameprofiler_rendertime") != 0f;
+    }
+
+    private static int Mode()
+    {
+        RefreshModeCache();
+        return s_modeCached;
     }
 
     private static bool WatchdogEnabled()
@@ -1573,8 +1696,8 @@ public partial class FrameProfiler : CanvasLayer
     /// </summary>
     private static bool RenderTimeEnabled()
     {
-        CvarService? cv = ClientCvars();
-        return cv is not null && cv.GetFloat("cl_frameprofiler_rendertime") != 0f;
+        RefreshModeCache();
+        return s_rtCached;
     }
 
     private static double HitchFloorMs()

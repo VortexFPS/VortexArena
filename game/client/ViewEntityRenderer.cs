@@ -42,6 +42,7 @@ public sealed class ViewEntityRenderer
         public bool PlayerHeld;            // true = a player's held weapon (hide until owner rendered)
         public int BuildKey = int.MinValue;// weaponId (player) or modelIndex (standalone) — rebuild on change
         public Node3D? AttachedTo;         // the owner tag we're parented to (null = unattached)
+        public ulong AttachedCheckFrame;   // throttled parent-validity recheck to avoid GetParent() every frame
         public int TintKey = int.MinValue; // last owner colormap applied (#43) — re-tint only on change/rebuild
     }
 
@@ -143,8 +144,16 @@ public sealed class ViewEntityRenderer
     {
         if (!GodotObject.IsInstanceValid(h.Node))
             return;
-        if (h.AttachedTo is not null && GodotObject.IsInstanceValid(h.AttachedTo) && h.Node.GetParent() == h.AttachedTo)
-            return; // already attached to a still-valid hand tag
+        if (h.AttachedTo is not null && GodotObject.IsInstanceValid(h.AttachedTo))
+        {
+            ulong frame = Godot.Engine.GetProcessFrames();
+            if ((frame - h.AttachedCheckFrame) < 30 || h.Node.GetParent() == h.AttachedTo)
+            {
+                if ((frame - h.AttachedCheckFrame) >= 30)
+                    h.AttachedCheckFrame = frame;
+                return;
+            }
+        }
 
         Node3D? marker = h.AttachOwner >= 0 ? _render.GetAttachmentMarker(h.AttachOwner, WeaponTag) : null;
         if (marker is null || marker == _render.RenderRoot)
@@ -163,6 +172,7 @@ public sealed class ViewEntityRenderer
         h.Node.Transform = Transform3D.Identity;
         h.Node.Visible = true;
         h.AttachedTo = marker;
+        h.AttachedCheckFrame = Godot.Engine.GetProcessFrames();
     }
 
     private void RebuildFromWeapon(Held h, int weaponId)
@@ -201,6 +211,8 @@ public sealed class ViewEntityRenderer
             h.Node.AddChild(ModelLoader.BuildTags(md3, 0));
     }
 
+    private readonly Entity _weaponProbeEntity = new() { ClassName = "weaponentity" };
+
     /// <summary>Resolve a weapon registry id to its world model (<c>v_*.md3</c>) via the host's resolver.</summary>
     private Md3Data? ResolveWeaponModel(int weaponId, out string modelName)
     {
@@ -211,7 +223,9 @@ public sealed class ViewEntityRenderer
         modelName = w.WorldModel ?? "";
         if (string.IsNullOrEmpty(modelName))
             return null;
-        // Reuse ClientWorld's model resolver via a throwaway entity carrying the weapon's world-model name.
-        return _render.ResolveModel(new Entity { ClassName = "weaponentity", Model = modelName, NetName = w.NetName });
+        // Reuse ClientWorld's model resolver via a cached probe entity carrying the weapon's world-model name.
+        _weaponProbeEntity.Model = modelName;
+        _weaponProbeEntity.NetName = w.NetName;
+        return _render.ResolveModel(_weaponProbeEntity);
     }
 }

@@ -56,16 +56,24 @@ public static class DdsWriter
     /// <param name="dxgiFormat">Only read when <paramref name="fourCc"/> is <see cref="Dx10"/>.</param>
     /// <param name="blocks">All mip levels concatenated, largest first — Godot's <c>Image.GetData()</c> layout.</param>
     /// <param name="blockBytes">Bytes per 4×4 block: 8 for BC1/BC4, 16 for BC2/BC3/BC5/BC6H/BC7.</param>
-    public static byte[] Write(int width, int height, int mipCount, string fourCc, uint dxgiFormat,
-                               ReadOnlySpan<byte> blocks, int blockBytes)
+    /// <summary>Maximum DDS header size (128-byte classic header + 20-byte DX10 extension).</summary>
+    public const int MaxHeaderBytes = 148;
+
+    /// <summary>Write only the DDS (+ optional DX10) header into <paramref name="dest"/> and return its byte length
+    /// (128 or 148). Lets disk writers stream header + raw blocks without allocating a second full-file LOH copy.</summary>
+    public static int WriteHeader(Span<byte> dest, int width, int height, int mipCount,
+                                  string fourCc, uint dxgiFormat, int blockBytes)
     {
         if (width <= 0 || height <= 0 || mipCount < 1 || fourCc.Length != 4)
             throw new ArgumentException("invalid DDS parameters");
 
         bool dx10 = fourCc == Dx10;
         int headerBytes = 128 + (dx10 ? 20 : 0);
-        var outp = new byte[headerBytes + blocks.Length];
-        Span<byte> s = outp;
+        if (dest.Length < headerBytes)
+            throw new ArgumentException("destination buffer too small for DDS header");
+
+        Span<byte> s = dest[..headerBytes];
+        s.Clear();
 
         BinaryPrimitives.WriteUInt32LittleEndian(s[0..], Magic);
         BinaryPrimitives.WriteUInt32LittleEndian(s[4..], HeaderSize);
@@ -97,7 +105,20 @@ public static class DdsWriter
             BinaryPrimitives.WriteUInt32LittleEndian(s[144..], 0);   // miscFlags2
         }
 
-        blocks.CopyTo(s[headerBytes..]);
+        return headerBytes;
+    }
+
+    public static byte[] Write(int width, int height, int mipCount, string fourCc, uint dxgiFormat,
+                               ReadOnlySpan<byte> blocks, int blockBytes)
+    {
+        if (width <= 0 || height <= 0 || mipCount < 1 || fourCc.Length != 4)
+            throw new ArgumentException("invalid DDS parameters");
+
+        bool dx10 = fourCc == Dx10;
+        int headerBytes = 128 + (dx10 ? 20 : 0);
+        var outp = new byte[headerBytes + blocks.Length];
+        WriteHeader(outp, width, height, mipCount, fourCc, dxgiFormat, blockBytes);
+        blocks.CopyTo(outp.AsSpan(headerBytes));
         return outp;
     }
 

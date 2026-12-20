@@ -141,15 +141,26 @@ public static class ModelLightProbe
             && (cache.Direction - dir).LengthSquared() < 1e-6f)
             return;
 
+        bool anyInvalid = false;
         for (int i = 0; i < meshes.Count; i++)
         {
             MeshInstance3D mi = meshes[i];
+            if (!GodotObject.IsInstanceValid(mi))
+            {
+                anyInvalid = true;
+                continue;
+            }
             mi.SetInstanceShaderParameter(PlayerSkinShader.GridAmbientUniform, amb);
             mi.SetInstanceShaderParameter(PlayerSkinShader.GridDiffuseUniform, dif);
             mi.SetInstanceShaderParameter(PlayerSkinShader.GridDirUniform, dir);
         }
-        cache = new ProbeCache { Ambient = amb, Directed = dif, Direction = dir, Valid = true };
+        cache = new ProbeCache { Ambient = amb, Directed = dif, Direction = dir, Valid = !anyInvalid };
     }
+
+    /// <summary>Whether <see cref="Apply"/> can do anything at all right now: a light grid is bound and the
+    /// probe is enabled. Frame-invariant, so a caller with many entities asks once and skips the per-entity
+    /// work (and the arguments it would have had to fetch for it).</summary>
+    public static bool Active => ModelLighting.HasGrid && Enabled();
 
     /// <summary><c>r_model_dlight</c> — do dynamic lights reach grid-lit models? 1 by default.</summary>
     public static bool Enabled() => Cvar("r_model_dlight", 1f) != 0f

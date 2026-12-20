@@ -70,47 +70,60 @@ jobs:
       legs: ${{ steps.pick.outputs.legs }}
     steps:
       - id: pick
-        shell: bash
+        env:
+          PLATFORMS: ${{ inputs.platforms }}
+        shell: python
         run: |
-          case "${{ inputs.platforms }}" in
-            all)            legs='["windows","linux","macos"]' ;;
-            windows)        legs='["windows"]' ;;
-            linux)          legs='["linux"]' ;;
-            macos)          legs='["macos"]' ;;
-            "windows+linux") legs='["windows","linux"]' ;;
-            *) echo "::error::unknown platforms input"; exit 1 ;;
-          esac
-          echo "legs=$legs" >> "$GITHUB_OUTPUT"
-          echo "building: $legs"
+          import json, os
+
+          # Unmatched matrix.include rows create new jobs. Filter entire rows
+          # before handing the matrix to Actions so a retry builds only its target.
+          # Godot 4.6.3's bundled Embree failed to link AVX2 symbols
+          # on ubuntu-26.04 (run 49064018511). Keep the 24.04 toolchain.
+          targets = [
+              {
+                  "leg": "windows",
+                  "runs-on": "windows-latest",
+                  "godot_platform": "windows",
+                  "editor_bin": "./bin/godot.windows.editor.x86_64.mono.exe",
+                  "template_bin": "bin/godot.windows.template_release.x86_64.mono.exe",
+                  "extra_flags": "arch=x86_64 d3d12=no",
+                  "assemblies_platform": "windows",
+              },
+              {
+                  "leg": "linux",
+                  "runs-on": "ubuntu-24.04",
+                  "godot_platform": "linuxbsd",
+                  "editor_bin": "./bin/godot.linuxbsd.editor.x86_64.mono",
+                  "template_bin": "bin/godot.linuxbsd.template_release.x86_64.mono",
+                  "extra_flags": "arch=x86_64",
+                  "assemblies_platform": "linuxbsd",
+              },
+              {
+                  "leg": "macos",
+                  "runs-on": "macos-latest",
+                  "godot_platform": "macos",
+                  "editor_bin": "./bin/godot.macos.editor.arm64.mono",
+                  "template_bin": "bin/godot.macos.template_release.universal.mono",
+                  "extra_flags": "arch=arm64",
+                  "assemblies_platform": "macos",
+              },
+          ]
+          choice = os.environ["PLATFORMS"]
+          wanted = choice.split("+")
+          rows = [t for t in targets if choice == "all" or t["leg"] in wanted]
+          if not rows or (choice != "all" and len(rows) != len(wanted)):
+              raise SystemExit("Unknown platforms input")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print("legs=" + json.dumps(rows), file=output)
+          print("Building", [t["leg"] for t in rows])
 
   build:
     needs: select
     strategy:
       fail-fast: false   # a macOS failure must not discard a finished Windows template
       matrix:
-        leg: ${{ fromJson(needs.select.outputs.legs) }}
-        include:
-          - leg: windows
-            runs-on: windows-latest
-            godot_platform: windows
-            editor_bin: ./bin/godot.windows.editor.x86_64.mono.exe
-            template_bin: bin/godot.windows.template_release.x86_64.mono.exe
-            extra_flags: "arch=x86_64 d3d12=no"
-            assemblies_platform: windows
-          - leg: linux
-            runs-on: ubuntu-latest
-            godot_platform: linuxbsd
-            editor_bin: ./bin/godot.linuxbsd.editor.x86_64.mono
-            template_bin: bin/godot.linuxbsd.template_release.x86_64.mono
-            extra_flags: "arch=x86_64"
-            assemblies_platform: linuxbsd
-          - leg: macos
-            runs-on: macos-latest
-            godot_platform: macos
-            editor_bin: ./bin/godot.macos.editor.arm64.mono
-            template_bin: bin/godot.macos.template_release.universal.mono
-            extra_flags: "arch=arm64"
-            assemblies_platform: macos
+        include: ${{ fromJson(needs.select.outputs.legs) }}
     runs-on: ${{ matrix.runs-on }}
     name: build (${{ matrix.leg }})
     # Two full Godot compiles per leg. Well inside the 6h job ceiling, but not fast; the scons cache
@@ -176,8 +189,8 @@ jobs:
         uses: actions/cache@v4
         with:
           path: .scons-cache
-          key: scons-${{ inputs.godot_tag }}-${{ hashFiles('arena/tools/engine-patches/*.patch') }}
-          restore-keys: scons-${{ inputs.godot_tag }}-
+          key: scons-${{ matrix.runs-on }}-${{ inputs.godot_tag }}-${{ hashFiles('arena/tools/engine-patches/*.patch') }}
+          restore-keys: scons-${{ matrix.runs-on }}-${{ inputs.godot_tag }}-
 
       # Resolve -j ONCE and assert it is a number before anything expensive starts.
       #

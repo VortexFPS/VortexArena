@@ -48,6 +48,7 @@ public sealed class Hagar : Weapon
         public float Health;          // g_balance_hagar_secondary_health
         public float LifetimeMin;     // g_balance_hagar_secondary_lifetime_min
         public float LifetimeRand;    // g_balance_hagar_secondary_lifetime_rand
+        public float LoadAnimtime;    // g_balance_hagar_secondary_load_animtime
         public float LoadMax;         // g_balance_hagar_secondary_load_max (rockets per full load)
         public float LoadSpeed;       // g_balance_hagar_secondary_load_speed (seconds per loaded rocket)
         public float LoadHold;        // g_balance_hagar_secondary_load_hold (auto-release hold time; <0 = never)
@@ -107,6 +108,7 @@ public sealed class Hagar : Weapon
         Secondary.Health = Bal("g_balance_hagar_secondary_health", 15f);
         Secondary.LifetimeMin = Bal("g_balance_hagar_secondary_lifetime_min", 10f);
         Secondary.LifetimeRand = Bal("g_balance_hagar_secondary_lifetime_rand", 0f);
+        Secondary.LoadAnimtime = Bal("g_balance_hagar_secondary_load_animtime", 0.2f);
         Secondary.LoadMax = Bal("g_balance_hagar_secondary_load_max", 4f);
         Secondary.LoadSpeed = Bal("g_balance_hagar_secondary_load_speed", 0.5f);
         Secondary.LoadHold = Bal("g_balance_hagar_secondary_load_hold", 4f);
@@ -165,10 +167,8 @@ public sealed class Hagar : Weapon
     // Both modes lead at the primary projectile speed (matching the QC bot_aim call).
     public override float BotAimShotSpeed(float defaultSpeed) => Primary.Speed;
 
-    // Refire from the (cvar-seeded) balance blocks; the Hagar has no separate animtime cvar, so the refire
-    // doubles as the fire-anim length (return 0 animtime so only the refire timer gates).
     public override float RefireFor(FireMode fire) => fire == FireMode.Secondary ? Secondary.Refire : Primary.Refire;
-    public override float AnimtimeFor(FireMode fire) => 0f;
+    public override float AnimtimeFor(FireMode fire) => fire == FireMode.Secondary ? Secondary.Refire : 0f;
 
     // W_Hagar_Attack — a single straight rapid rocket that bursts on impact. hagar.qc
     private void Attack(Entity actor, WeaponSlot slot)
@@ -238,7 +238,7 @@ public sealed class Hagar : Weapon
         MutatorHooks.EditProjectile.Call(ref ep);
 
         Api.Sound.Play(actor, SoundChannel.WeaponAuto, "weapons/hagar_fire.wav");
-        EffectEmitter.Emit("HAGAR_MUZZLEFLASH", shot.Origin, shot.Dir * 1000f, 1, except: actor);
+        EffectEmitter.Emit("HAGAR_MUZZLEFLASH", shot.Origin, shot.Dir * 1000f, 1);
     }
 
     // QC W_Hagar_Touch2 ORs HITTYPE_BOUNCE onto the secondary deathtype once the rocket has bounced (self.Count>0)
@@ -273,6 +273,8 @@ public sealed class Hagar : Weapon
     private void AttackLoad(Entity actor, WeaponSlot slot)
     {
         WeaponSlotState st = actor.WeaponState(slot);
+        if (st.State is WeaponFireState.Drop or WeaponFireState.Clear or WeaponFireState.Raise)
+            return;
 
         // QC game_starttime / race_penalty / timeout gates: the driver already withholds the fire buttons while
         // the round hasn't started / the player is frozen / weapon-use is forbidden (WeaponFireDriver.Frame), so
@@ -421,11 +423,13 @@ public sealed class Hagar : Weapon
         }
 
         Api.Sound.Play(actor, SoundChannel.WeaponAuto, "weapons/hagar_fire.wav");
-        EffectEmitter.Emit("HAGAR_MUZZLEFLASH", shot.Origin, shot.Dir * 1000f, 1, except: actor);
+        EffectEmitter.Emit("HAGAR_MUZZLEFLASH", shot.Origin, shot.Dir * 1000f, 1);
 
         // QC: schedule WFRAME_FIRE2 for load_animtime then w_ready, set hagar_loadstep = time + refire*rate, clear load.
         float rate = WeaponRateFactor(actor);
-        WeaponFireDriver.ScheduleThink(st, Secondary.Refire * rate, static (pl, sl) =>
+        st.FireAnimFrame = WFrameFire2;
+        st.AttackFinished = Api.Clock.Time + Secondary.Refire * rate;
+        WeaponFireDriver.ScheduleThink(st, Secondary.LoadAnimtime * rate, static (pl, sl) =>
         {
             WeaponSlotState s2 = pl.WeaponState(sl);
             if (s2.State == WeaponFireState.InUse)

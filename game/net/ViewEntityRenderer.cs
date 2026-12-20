@@ -53,12 +53,13 @@ public sealed class ViewEntityRenderer
         public Node3D? AttachedTo;     // the hand marker we're parented under (null = origin+HandOffset fallback)
         public Vector3 RestOffset;     // the model's rest position under the holder (Zero attached, HandOffset not)
 
-        // [wepentconsumers] Exterior vortex charge-glow (weapon-vortex.fx.charge_glow): a per-INSTANCE emission
-        // override on the carrier gun so EVERY observer sees the held weapon brighten with charge — the wr_glow
-        // the registry flagged as first-person/host-only. The v_*.md3 models are cached + shared, so we can't
-        // touch their material; we duplicate a StandardMaterial3D once per Held and drive its emission.
-        public StandardMaterial3D? GlowMaterial; // per-instance duplicated material carrying the charge emission
+        // [wepentconsumers] Exterior vortex charge-glow (weapon-vortex.fx.charge_glow): on ShaderMaterial models
+        // (PlayerSkinShader, the normal path) this drives the per-instance `glowmod` uniform directly without
+        // touching the shared material or replacing it with a PBR StandardMaterial3D; on a plain StandardMaterial3D
+        // fallback (e.g. placeholder) it lazily duplicates a StandardMaterial3D override only when glowing.
+        public StandardMaterial3D? GlowMaterial; // per-instance duplicated material for StandardMaterial3D fallback only
         public Color LastGlow = new(float.NaN, float.NaN, float.NaN); // change gate (mirrors LastAlpha)
+        public bool ShaderGlowActive;  // true while a Vortex charge glow overrode PlayerSkinShader's glowmod
 
         // [W14a QW5] Remote weapon-switch render state (decoded from the wepent block onto the proxy Entity).
         public byte SwitchPhase;       // last seen WepPhase (0 ready, 1 = WS_RAISE, 2 = WS_DROP)
@@ -71,6 +72,8 @@ public sealed class ViewEntityRenderer
     }
 
     private readonly Dictionary<int, Held> _held = new();
+
+    private static readonly StringName s_tagWeaponName = "tag_weapon";
 
     public ViewEntityRenderer(ClientWorld render) => _render = render;
 
@@ -101,40 +104,47 @@ public sealed class ViewEntityRenderer
 
         // [#34] Attach a player's held weapon to the owner's HAND marker when available (QC setattachment to
         // tag_weapon / "bip01 r hand"); fall back to the origin+yaw fixed-offset pose while the skeletal model
-        // is still streaming. Re-checked every Update so the gun migrates onto the hand as soon as it exists —
-        // the old unconditional fallback left the gun hovering at roughly eye height, yaw-aligned to the view.
+        // is still streaming. Fast-path when already attached to the exact same marker (0 StringName allocs,
+        // 0 Node.Name / GetParent() Godot interop calls per bot per frame!).
         if (GodotObject.IsInstanceValid(h.Holder))
         {
             Node3D? marker = s.Kind == NetEntityKind.Player ? _render.GetAttachmentMarker(e.Index, "tag_weapon") : null;
-            // Only a REAL hand/tag marker counts — the entity-root fallback GetAttachmentMarker returns for a
-            // model-less owner would just re-create the wrong-anchor bug with extra reparenting.
-            bool markerUsable = marker is not null && GodotObject.IsInstanceValid(marker)
-                && !ReferenceEquals(marker, _render) && marker.Name == "tag_weapon";
-            if (markerUsable)
+            if (marker is not null && ReferenceEquals(h.AttachedTo, marker))
             {
-                if (!ReferenceEquals(h.AttachedTo, marker) || h.Holder.GetParent() != marker)
+                // Already attached to this live hand marker — bone pose IS the gun pose; nothing to reparent.
+            }
+            else
+            {
+                bool markerUsable = marker is not null && GodotObject.IsInstanceValid(marker)
+                    && !ReferenceEquals(marker, _render) && marker.Name == s_tagWeaponName;
+                if (markerUsable)
                 {
-                    h.Holder.Reparent(marker!, keepGlobalTransform: false);
-                    h.Holder.Transform = Transform3D.Identity; // the bone pose IS the gun pose
+                    if (h.Holder.GetParent() != marker)
+                    {
+                        h.Holder.Reparent(marker!, keepGlobalTransform: false);
+                        h.Holder.Transform = Transform3D.Identity; // the bone pose IS the gun pose
+                    }
                     h.AttachedTo = marker;
                     h.RestOffset = Vector3.Zero;
                     if (h.Model is not null && GodotObject.IsInstanceValid(h.Model))
                         h.Model.Position = h.RestOffset; // re-seat immediately (AdvanceSwitch keeps it fresh)
+                    _render.InvalidateEntityMeshCache(e.Index);
                 }
-            }
-            else
-            {
-                if (h.AttachedTo is not null)
+                else
                 {
-                    // Marker went away (model rebuild / respawn) — fall back to the render-root pose.
-                    if (GodotObject.IsInstanceValid(_render) && h.Holder.GetParent() != _render)
-                        h.Holder.Reparent(_render, keepGlobalTransform: false);
-                    h.AttachedTo = null;
-                    h.RestOffset = HandOffset;
+                    if (h.AttachedTo is not null)
+                    {
+                        // Marker went away (model rebuild / respawn) — fall back to the render-root pose.
+                        if (GodotObject.IsInstanceValid(_render) && h.Holder.GetParent() != _render)
+                            h.Holder.Reparent(_render, keepGlobalTransform: false);
+                        h.AttachedTo = null;
+                        h.RestOffset = HandOffset;
+                        _render.InvalidateEntityMeshCache(e.Index);
+                    }
+                    // Pose the holder to the player's interpolated frame (same Quake→Godot mapping as EntityNode).
+                    h.Holder.Position = Coords.ToGodot(e.Origin);
+                    h.Holder.Basis = Coords.YawBasis(e.Angles.Y); // +θ about Godot +Y (playtest-bugs #76)
                 }
-                // Pose the holder to the player's interpolated frame (same Quake→Godot mapping as EntityNode).
-                h.Holder.Position = Coords.ToGodot(e.Origin);
-                h.Holder.Basis = Coords.YawBasis(e.Angles.Y); // +θ about Godot +Y (playtest-bugs #76)
             }
         }
 
@@ -158,8 +168,12 @@ public sealed class ViewEntityRenderer
             h.Model = model;
             if (GodotObject.IsInstanceValid(h.Holder))
             {
-                model.Position = HandOffset;
+                model.Position = h.RestOffset;
                 h.Holder.AddChild(model);
+                // Put the third-person weapon on the map's baked GPU lightgrid (matching player bodies,
+                // pickups, and WarpzoneModels copies) instead of leaving grid_lit at its 0/PBR default.
+                ModelTint.EnableGridLight(model, true);
+                _render.InvalidateEntityMeshCache(e.Index);
             }
             h.LastAlpha = float.NaN; // fresh meshes start opaque — force a re-apply of the current alpha below
             // The freshly-built (or swapped) model carries no glow override yet; drop the cached material + gate
@@ -169,6 +183,7 @@ public sealed class ViewEntityRenderer
             h.GlowMaterial?.Dispose();
             h.GlowMaterial = null;
             h.LastGlow = new Color(float.NaN, float.NaN, float.NaN);
+            h.ShaderGlowActive = false;
             h.LastColormap = int.MinValue; // [#36] fresh mesh → re-push the owner colormap below
         }
 
@@ -184,6 +199,8 @@ public sealed class ViewEntityRenderer
             {
                 h.LastColormap = cmap;
                 ModelTint.ApplyColormap(h.Model, cmap);
+                if (h.ShaderGlowActive)
+                    h.LastGlow = new Color(float.NaN, float.NaN, float.NaN);
             }
         }
 
@@ -267,9 +284,41 @@ public sealed class ViewEntityRenderer
             return;
         h.LastGlow = glow;
 
-        // Lazily build (and cache) the per-instance duplicated material override the first time we need it; reuse
-        // it thereafter so we never re-duplicate or touch the shared model material.
-        StandardMaterial3D mat = h.GlowMaterial ??= BuildGlowMaterial(h.Model);
+        // Real weapon models use PlayerSkinShader (ShaderMaterial), where `glowmod` is a per-instance uniform.
+        // Never replace a ShaderMaterial with a blank PBR StandardMaterial3D (which strips textures, lightgrid
+        // lighting, and warpzone clipping — turning every held weapon into a black silhouette on baked maps).
+        if (!glowing && h.GlowMaterial is null)
+        {
+            if (h.ShaderGlowActive)
+            {
+                h.ShaderGlowActive = false;
+                if (h.LastColormap != int.MinValue)
+                    ModelTint.ApplyColormap(h.Model, h.LastColormap);
+            }
+            return;
+        }
+
+        if (HasShaderMaterial(h.Model))
+        {
+            if (glowing)
+            {
+                SetShaderGlowmod(h.Model, glow);
+                h.ShaderGlowActive = true;
+            }
+            else if (h.ShaderGlowActive)
+            {
+                h.ShaderGlowActive = false;
+                if (h.LastColormap != int.MinValue)
+                    ModelTint.ApplyColormap(h.Model, h.LastColormap);
+            }
+            return;
+        }
+
+        // StandardMaterial3D fallback (e.g. placeholder box): lazily duplicate the seed material only when
+        // glowing is actually active or an override already exists.
+        StandardMaterial3D? mat = h.GlowMaterial ??= BuildGlowMaterial(h.Model);
+        if (mat is null)
+            return;
         if (glowing)
         {
             mat.EmissionEnabled = true;
@@ -282,16 +331,41 @@ public sealed class ViewEntityRenderer
         }
     }
 
-    /// <summary>Duplicate the carrier mesh's material into a per-instance <see cref="StandardMaterial3D"/> override
-    /// (so the charge glow can't leak onto the shared cached v_*.md3), apply it to every mesh under the held
-    /// weapon, and return it for the <see cref="Held"/> to drive. Falls back to a fresh material when the cached
-    /// model has none.</summary>
-    private static StandardMaterial3D BuildGlowMaterial(Node3D model)
+    private static bool HasShaderMaterial(Node node)
     {
-        // Seed the override from the first mesh's active material so the gun keeps its real albedo/texture while we
-        // layer the emission on top; a plain StandardMaterial3D is the safe fallback when none is resolvable.
-        StandardMaterial3D mat = ResolveSeedMaterial(model)?.Duplicate() as StandardMaterial3D
-            ?? new StandardMaterial3D();
+        if (node is MeshInstance3D mi && GodotObject.IsInstanceValid(mi))
+        {
+            if (mi.MaterialOverride is ShaderMaterial)
+                return true;
+            int count = mi.GetSurfaceOverrideMaterialCount();
+            for (int i = 0; i < count; i++)
+                if (mi.GetActiveMaterial(i) is ShaderMaterial)
+                    return true;
+        }
+        foreach (Node child in node.GetChildren())
+            if (HasShaderMaterial(child))
+                return true;
+        return false;
+    }
+
+    private static void SetShaderGlowmod(Node node, Color glow)
+    {
+        if (node is MeshInstance3D mi && GodotObject.IsInstanceValid(mi))
+            mi.SetInstanceShaderParameter(VortexArena.Game.Loaders.PlayerSkinShader.GlowmodUniform, glow);
+        foreach (Node child in node.GetChildren())
+            SetShaderGlowmod(child, glow);
+    }
+
+    /// <summary>Duplicate the carrier mesh's <see cref="StandardMaterial3D"/> into a per-instance override
+    /// (so the charge glow can't leak onto a shared material), apply it to every mesh under the held weapon,
+    /// and return it for the <see cref="Held"/> to drive. Returns null when no StandardMaterial3D exists.</summary>
+    private static StandardMaterial3D? BuildGlowMaterial(Node3D model)
+    {
+        StandardMaterial3D? seed = ResolveSeedMaterial(model);
+        if (seed is null)
+            return null;
+        if (seed.Duplicate() is not StandardMaterial3D mat)
+            return null;
         ApplyMaterialOverride(model, mat);
         return mat;
     }
@@ -393,6 +467,8 @@ public sealed class ViewEntityRenderer
                 DisposeOwnedMeshes(h.Holder);
                 h.Holder.QueueFree();
             }
+            if (GodotObject.IsInstanceValid(_render))
+                _render.InvalidateEntityMeshCache(id);
         }
     }
 

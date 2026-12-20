@@ -157,12 +157,15 @@ public partial class MapVotePanel : HudPanel
     private double _suggesterCacheTime;
 
     public override bool IsDynamic => true;
+    public override bool HasVisibleContent => Visible;
+    public override bool NeedsRedraw() => Visible;
 
     private double _localClock;
     private int _lastStampedSelection = -1;
-    public override void _Process(double delta)
+    public override void DriveFrame(double delta)
     {
         _localClock += delta;
+        if (!Visible) return;
 
         // QC MapVote_Selection stamps mv_select_lasttime[mv_selection] = time while a cell is selected, so the
         // moment it stops being the selection its highlight + color fade out over MV_FADETIME. Selection is fed

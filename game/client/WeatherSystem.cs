@@ -50,7 +50,9 @@ public partial class WeatherSystem : Node3D
     private float _rescanIn;
     private bool _cvarsRegistered;
 
-    public override void _Process(double delta)
+    public override void _Process(double delta) => TickFrame(delta);
+
+    public void TickFrame(double delta)
     {
         using var _scope = FrameProfiler.Scope("weather"); // [profiling] §18: out of proc:other
         if (Api.Services is null)

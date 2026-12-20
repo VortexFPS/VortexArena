@@ -54,6 +54,12 @@ public static class CsqcModelEffects
         // rebuilt when the root node changes (a model swap, detected by instance id) or a cached mesh is freed.
         public readonly List<MeshInstance3D> CachedMeshes = new();
         public ulong CachedMeshesRootId;
+        /// <summary>The model node <see cref="CachedMeshes"/> was collected under (the cache key).</summary>
+        public Node3D? CachedMeshesRoot;
+        /// <summary>Process frame on which CachedMeshes validity was last checked (avoids 3× per-frame scans).</summary>
+        public ulong CachedMeshesCheckedFrame;
+        /// <summary>EntityNode.ModelGeneration when CachedMeshes was populated (pure-C# zero-interop validity check).</summary>
+        public int CachedModelGeneration;
 
         // (§11 R8) Last tint pushed by the per-frame appearance pass — ModelTint.ApplyAppearance skips the
         // 4×meshes SetInstanceShaderParameter interop when neither the colors nor the mesh list changed.
@@ -216,6 +222,16 @@ public static class CsqcModelEffects
     /// </summary>
     public static List<MeshInstance3D> GetCachedMeshes(State st, Node3D root) => EnsureMeshCache(st, root);
 
+    /// <summary>Force the cached mesh list to rebuild on the next query (e.g. after attaching or swapping a held
+    /// weapon under an entity's hand tag without changing the entity root or freeing a body mesh).</summary>
+    public static void InvalidateMeshCache(State st)
+    {
+        st.CachedMeshes.Clear();
+        st.CachedMeshesRoot = null;
+        st.CachedMeshesRootId = 0;
+        st.Tint.Valid = false;
+    }
+
     /// <summary>
     /// Override the per-player FORCED glowmod on a cached mesh list — the glow companion to
     /// <see cref="ModelTint.SetColormod"/>, for the Wave-3 presentation layer to tint a player's model glow by
@@ -231,7 +247,8 @@ public static class CsqcModelEffects
             return;
         var glow = new Color(forced.ForcedGlowmod.r, forced.ForcedGlowmod.g, forced.ForcedGlowmod.b);
         for (int i = 0; i < meshes.Count; i++)
-            meshes[i].SetInstanceShaderParameter(PlayerSkinShader.GlowmodUniform, glow);
+            if (GodotObject.IsInstanceValid(meshes[i]))
+                meshes[i].SetInstanceShaderParameter(PlayerSkinShader.GlowmodUniform, glow);
     }
 
     /// <summary>Return the model's cached mesh list, rebuilding it when the model node changed (a swap, by
@@ -239,16 +256,51 @@ public static class CsqcModelEffects
     /// GetChildren() marshaling, which is the whole point (3.2-2). Built once and reused otherwise.</summary>
     private static List<MeshInstance3D> EnsureMeshCache(State st, Node3D root)
     {
-        ulong id = root.GetInstanceId();
-        bool stale = st.CachedMeshesRootId != id;
+        // The root is compared by REFERENCE. It used to be compared by GetInstanceId(), a call into the engine
+        // made up to three times per entity per frame (this is reached from the effects pass, the tint pass and
+        // the transparency pass): 8% of the main thread's managed time in a sampled capture, for an answer the
+        // managed wrapper already holds - one wrapper object stands for one engine object for as long as either
+        // lives, so a different node is a different reference. The id is still recorded for the callers that
+        // key their own caches on it.
+        bool stale = !ReferenceEquals(st.CachedMeshesRoot, root);
         if (!stale)
-            for (int i = 0; i < st.CachedMeshes.Count; i++)
-                if (!GodotObject.IsInstanceValid(st.CachedMeshes[i])) { stale = true; break; }
+        {
+            if (root is EntityNode en)
+            {
+                if (st.CachedModelGeneration == en.ModelGeneration)
+                {
+                    // Pure-C# IntPtr check (0 native interop) catches any disposed grandchild MeshInstance3D
+                    // (e.g. PlayerModel placeholder swap or ViewEntityRenderer weapon teardown) before callers touch it.
+                    List<MeshInstance3D> list = st.CachedMeshes;
+                    for (int i = 0; i < list.Count; i++)
+                        if (list[i].NativeInstance == System.IntPtr.Zero) { stale = true; break; }
+                    if (!stale)
+                        return list;
+                }
+                else
+                {
+                    stale = true;
+                }
+            }
+            else
+            {
+                ulong frame = Godot.Engine.GetProcessFrames();
+                if (st.CachedMeshesCheckedFrame != frame)
+                {
+                    st.CachedMeshesCheckedFrame = frame;
+                    for (int i = 0; i < st.CachedMeshes.Count; i++)
+                        if (!GodotObject.IsInstanceValid(st.CachedMeshes[i])) { stale = true; break; }
+                }
+            }
+        }
         if (stale)
         {
             st.CachedMeshes.Clear();
             CollectMeshes(root, st.CachedMeshes);
-            st.CachedMeshesRootId = id;
+            st.CachedMeshesRoot = root;
+            st.CachedMeshesRootId = root.GetInstanceId();
+            st.CachedModelGeneration = root is EntityNode en2 ? en2.ModelGeneration : 0;
+            st.CachedMeshesCheckedFrame = Godot.Engine.GetProcessFrames();
         }
         return st.CachedMeshes;
     }

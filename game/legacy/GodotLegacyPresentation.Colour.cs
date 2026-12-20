@@ -39,13 +39,22 @@ public sealed partial class GodotLegacyPresentation
     private void ApplyDisplayBuffer(Godot.Environment env, bool levelHasLightGrid)
     {
         if (!DisplayFramebuffer.Active) return;
-        env.AdjustmentEnabled = true;
-        env.AdjustmentBrightness = 1f;
-        env.AdjustmentContrast = 1f;
-        env.AdjustmentSaturation = 1f;
-        env.AdjustmentColorCorrection = DisplayFramebuffer.InverseOutputTable();
+        if (DisplayFramebuffer.NeedsInverseOutputTable)
+        {
+            env.AdjustmentEnabled = true;
+            env.AdjustmentBrightness = 1f;
+            env.AdjustmentContrast = 1f;
+            env.AdjustmentSaturation = 1f;
+            env.AdjustmentColorCorrection = DisplayFramebuffer.InverseOutputTable();
+        }
+        else
+        {
+            env.AdjustmentEnabled = false;
+            env.AdjustmentColorCorrection = null;
+        }
         env.AmbientLightSource = Godot.Environment.AmbientSource.Disabled;
         env.AmbientLightEnergy = 0f;
+        env.ReflectedLightSource = Godot.Environment.ReflectionSource.Disabled;
         if (env.FogEnabled) env.FogLightColor = DisplayFramebuffer.ForEngine(env.FogLightColor);
         if (_sun is not null) _sun.Visible = !levelHasLightGrid;
     }
@@ -139,11 +148,11 @@ public sealed partial class GodotLegacyPresentation
         {
             case "dump": DumpMaterials(); break;
             case "cvar" when parts.Length >= 3: _cvars.Set(parts[1], parts[2]); break;   // a session cvar, e.g. r_water
-            case "fullbright": RenderingServer.GlobalShaderParameterSet("world_nolightmaps", on ? 1f : 0f); LegacyColour.DebugFullbright(on); break;
-            case "lightmaponly": LegacyColour.DebugLightmapOnly(on); break;
+            case "fullbright": RenderingServer.GlobalShaderParameterSet("world_nolightmaps", on ? 1f : 0f); LegacyColour.DebugFullbright(on); WorldTint.SetExternalDebugOverride(on); break;
+            case "lightmaponly": LegacyColour.DebugLightmapOnly(on); WorldTint.SetExternalDebugOverride(on); break;
             case "gamma": LegacyColour.DebugForce(on); break;
-            case "deluxe": RenderingServer.GlobalShaderParameterSet("deluxe_enabled", on ? 1f : 0f); break;
-            case "gloss": LegacyColour.DebugGloss(on); break;
+            case "deluxe": RenderingServer.GlobalShaderParameterSet("deluxe_enabled", on ? 1f : 0f); WorldTint.SetExternalDebugOverride(!on); break;
+            case "gloss": LegacyColour.DebugGloss(on); WorldTint.SetExternalDebugOverride(!on); break;
             case "dlight": WorldTint.SetWorldDlight(on ? 1f : 0f); break;
             case "hud": s_noHud = !on; _drawLayer.Visible = on; break;
             case "particles": s_noEffects = !on; _effects.Visible = on; break;
@@ -207,8 +216,9 @@ public sealed partial class GodotLegacyPresentation
                 case ShaderMaterial shaded:
                     Shader? shader = shaded.Shader;
                     if (shader is null) return "ShaderMaterial(no shader)";
+                    if (WorldMegaBatch.IsMegaBatchShader(shader)) return "WorldMegaBatch";
                     if (LightmapShader.IsLightmapShader(shader)) return "LightmapShader";
-                    if (shader == PlayerSkinShader.Shader) return "PlayerSkinShader";
+                    if (PlayerSkinShader.IsPlayerSkinShader(shader)) return "PlayerSkinShader";
                     if (shader == Md3MorphShader.Shader) return "Md3MorphShader";
                     string code = shader.Code;
                     int end = code.IndexOf('\n');

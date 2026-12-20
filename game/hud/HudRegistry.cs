@@ -26,10 +26,7 @@ public static class HudRegistry
         "radar", "weapons", "ammo", "powerups", "healtharmor", "notify", "timer", "score", "racetimer",
         "vote", "modicons", "pressedkeys", "engineinfo", "infomessages", "physics", "strafehud", "pickup",
         "centerprint", "itemstime", "checkpoints", "crosshair", "vehicle", "fps", "ping", "position",
-        // The editor readouts sit above the world-state panels but below the true modal overlays: the action
-        // line rides just over the crosshair, and the context menu must draw over everything it covers or its
-        // rows would be unreadable against a lit wall.
-        "editoraction", "editor", "minigamehelp", "quickmenu", "editormenu", "editordialog",
+        "minigamehelp", "quickmenu",
         "chat", "mapvote", "scoreboard",
     };
 
@@ -44,10 +41,10 @@ public static class HudRegistry
     /// </summary>
     public static readonly IReadOnlyList<Type> EngineGlobal = new[] { typeof(FpsPanel) };
 
-    private static List<Type>? _types;
+    private static readonly Lazy<List<Type>> _types = new(Build, System.Threading.LazyThreadSafetyMode.ExecutionAndPublication);
 
-    /// <summary>All concrete <see cref="HudPanel"/> subclasses, in draw order (built once, cached).</summary>
-    public static IReadOnlyList<Type> PanelTypes => _types ??= Build();
+    /// <summary>All concrete <see cref="HudPanel"/> subclasses, in draw order (built once, cached, thread-safe).</summary>
+    public static IReadOnlyList<Type> PanelTypes => _types.Value;
 
     private static List<Type> Build()
     {

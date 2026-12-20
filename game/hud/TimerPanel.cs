@@ -198,7 +198,7 @@ public partial class TimerPanel : HudPanel
         c.Register("hud_panel_timer_warning_yellow", "300", CvarFlags.Save);
     }
 
-    public override void _Process(double delta)
+    public override void DriveFrame(double delta)
     {
         _localClock += delta;
         // Redraw only when the displayed second (or layout/fade) changes — the timer text ticks at 1 Hz, so

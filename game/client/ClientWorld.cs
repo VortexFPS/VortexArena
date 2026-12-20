@@ -1505,7 +1505,7 @@ public partial class ClientWorld : Node3D
         using (FrameProfiler.Scope("cw.vehicles")) DriveVehicles(dtAnim);
         _attachedDamage.Advance(this, dtAnim, serverNow, localId, _viewedFirstPersonNetId);
         WorldTint.PollCvars();
-        NativeColour.Frame(delta, this);   // dp_time, the clock of the DarkPlaces-rule surface shaders
+        NativeColour.Frame(dtAnim, this);   // dp_time, the clock of the DarkPlaces-rule surface shaders
         ModelLighting.PollCvars();
         SceneLightingSettings.Poll();
         Projectiles.Predict = _cvProjectilePredict;

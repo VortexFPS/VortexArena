@@ -503,7 +503,7 @@ public partial class Md3Morph : Node3D
     /// A statically-posed model (the common case) therefore never enters the process list at all.</summary>
     public override void _Ready() => SetProcess(_playing);
 
-    public override void _Process(double delta) => Advance((float)delta);
+    public override void _Process(double delta) => Advance(VortexArena.Game.Client.ClientRenderTime.ScaleDelta((float)delta));
 
     /// <summary>Advance the current clip's playhead and rebuild the morph mesh (call once per frame).</summary>
     public void Advance(float delta)

@@ -5100,6 +5100,9 @@ public sealed partial class NetGame : Node3D
         // server both ends read the same shared cvar; a remote client reads the replicated value. 1 = real time.
         // NOTE: the server is still driven by the RAW dt below (it scales internally via TimeScale) — only the
         // client accumulators are pre-scaled here.
+        // Apply local pause before sampling slowmo so visuals and the server tick see the
+        // same factor on both transition frames. The transport still pumps at real speed.
+        SyncLocalPauseSlowmo();
         float slowmo = ResolveTimeScale();
         // #30: publish the factor for every client-side visual animation driver (viewmodel sway/clips, casings,
         // gibs, entity/player animators, ambient emitters, faithful particles) — the port of DP scaling cl.time
@@ -5113,12 +5116,6 @@ public sealed partial class NetGame : Node3D
         // call it (that would double-drive the world AND race the worker). The "server.tick" main-thread scope
         // then measures ~0, which is exactly the A/B metric this item targets. When NOT threaded, drive it here
         // exactly as today.
-        // #19 auto-pause: mirror Shell's solo-local pause onto the SIM the Xonotic way — the `slowmo` cvar (see
-        // SyncLocalPauseSlowmo). ResolveSlowmo reads it into Simulation.TimeScale each StepWorld, so a plain
-        // Tick(dt) below then advances ZERO sim time while paused; the transport still pumps (keepalive + a
-        // joining remote still surfaces → Shell auto-releases). Runs BEFORE the tick so the value is live this frame.
-        SyncLocalPauseSlowmo();
-
         if (_serverThread is null)
             using (VortexArena.Game.Client.FrameProfiler.Scope("server.tick"))
                 _server?.Tick(rawDt); // RAW wall time: the tick accumulator integrates variance harmlessly

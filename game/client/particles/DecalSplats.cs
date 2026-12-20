@@ -829,7 +829,7 @@ public sealed partial class DecalSplats : Node3D
 
     public void TickFrame(double delta)
     {
-        _now += (float)delta;
+        _now += ClientRenderTime.ScaleDelta((float)delta);
         if (_visibleTris == 0)
             return;
         if (_now > _maxLiveUntil)

@@ -356,7 +356,7 @@ public partial class SpriteFramePlayer : Node
         if (!Playing || _textures.Length <= 1)
             return;
 
-        _accum += (float)delta * MathF.Max(0f, TimeScale);
+        _accum += VortexArena.Game.Client.ClientRenderTime.ScaleDelta((float)delta) * MathF.Max(0f, TimeScale);
         // Advance possibly several frames if dt is large; guard against a zero/short interval looping forever.
         int guard = 0;
         while (guard++ < _textures.Length + 1)

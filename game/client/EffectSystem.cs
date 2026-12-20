@@ -2550,6 +2550,19 @@ public partial class EffectSystem : Node3D
     private readonly List<ScheduledFreeEntry> _scheduledFrees = new(32);
     private readonly List<ScheduledReleaseEntry> _scheduledReleases = new(32);
     private float _effectClock;
+    private float _burstScale = 1f;
+
+    // A burst is either one emitter or a parent with one emitter per effectinfo layer.
+    private static void SetBurstSpeed(Node node, float scale)
+    {
+        if (!GodotObject.IsInstanceValid(node)) return;
+        if (node is GpuParticles3D single)
+            single.SpeedScale = scale;
+        else
+            for (int i = node.GetChildCount() - 1; i >= 0; i--)
+                if (node.GetChild(i) is GpuParticles3D layer)
+                    layer.SpeedScale = scale;
+    }
 
     /// <summary>Advance transient model effects and release expired lights/nodes to their pool.</summary>
     public override void _Process(double delta) => TickFrame(delta);
@@ -2557,7 +2570,14 @@ public partial class EffectSystem : Node3D
     /// <summary>Central-pump entry point for transient effects, lights, and scheduled lifetimes.</summary>
     public void TickFrame(double delta)
     {
-        _effectClock += (float)delta;
+        float dt = ClientRenderTime.ScaleDelta((float)delta);
+        _effectClock += dt;
+        if (_burstScale != ClientRenderTime.Scale)
+        {
+            _burstScale = ClientRenderTime.Scale;
+            foreach (var entry in _scheduledFrees) SetBurstSpeed(entry.Node, _burstScale);
+            foreach (var entry in _scheduledReleases) SetBurstSpeed(entry.Node, _burstScale);
+        }
         if (_scheduledFrees.Count > 0)
         {
             for (int i = _scheduledFrees.Count - 1; i >= 0; i--)
@@ -2582,8 +2602,6 @@ public partial class EffectSystem : Node3D
         if (_fireballBlasts.Count == 0 && _liveFxLights.Count == 0)
             return;
 
-        // The CSQC effect clock follows game time, including slow motion and pause.
-        float dt = ClientRenderTime.ScaleDelta((float)delta);
         for (int i = _fireballBlasts.Count - 1; i >= 0; i--)
         {
             var blast = _fireballBlasts[i];
@@ -2667,6 +2685,7 @@ public partial class EffectSystem : Node3D
             node.QueueFree();
             return;
         }
+        if (_burstScale != 1f) SetBurstSpeed(node, _burstScale);
         _scheduledFrees.Add(new ScheduledFreeEntry(node, _effectClock + MathF.Max(0f, seconds)));
     }
 
@@ -2679,6 +2698,7 @@ public partial class EffectSystem : Node3D
             ReleaseBurst(node);
             return;
         }
+        node.SpeedScale = _burstScale; // pooled nodes can retain a previous speed
         _scheduledReleases.Add(new ScheduledReleaseEntry(node, _effectClock + MathF.Max(0f, seconds)));
     }
 

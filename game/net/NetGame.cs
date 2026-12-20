@@ -681,7 +681,11 @@ public sealed partial class NetGame : Node3D
         // starts immediately with minimal CPU contention; Wave 1 (map textures/lightmaps/skybox/decals) triggers
         // right after bsp.parse; Wave 2 (weapons/sounds+players/items) triggers right after collision.build.
         bool warmAllWeapons = (_sharedCvars?.GetFloat("cl_precache_all_weapons") ?? 1f) != 0f;
-        if (_assets is not null && !_dedicatedSlim && !_dedicatedNoClient)
+        // Godot 4.6's dummy texture storage can hand concurrent creators the same resource
+        // ID, even in safe render-thread mode. Let the normal precache path build resources
+        // on the main thread there. Graphical clients keep parallel load prewarming.
+        if (_assets is not null && !_dedicatedSlim && !_dedicatedNoClient
+            && !(_isHeadless && RenderingServer.GetRenderingDevice() is null))
         {
             using (LoadTimeline.Phase("prewarm.init"))
             {

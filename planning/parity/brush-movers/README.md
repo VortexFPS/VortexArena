@@ -62,7 +62,9 @@ The scene check starts one local match at a time, with full scene construction e
 
 These checks compare behavior against source and map data. They do not compare rendered pixels, audio output, or a live Xonotic client side by side. The scene checks disable background client warmup. All 20 listen-server cases completed without logged engine errors.
 
-### Separate engine issues observed
+### Issues observed before the shutdown and loading fixes
+
+The [asset lifecycle checks](../asset-lifecycle/README.md) cover the subsequent worker shutdown fix and two standalone reproductions of the dummy renderer errors.
 
 - Remote runs with the default warmup settings reached the expected mover poses, then sometimes failed at shutdown. In the six-second Xoylent comparison the unchanged process exited 134 and the modified process exited 139. Both logged `ERROR: Leaked unsafe reference to object` for animation resources. Darkzone also logged `Cannot access a disposed object` for `Godot.AnimationLibrary`. The controlled comparison above exited cleanly. It does not establish the cause of the crash.
 - Two remote headless starts logged `ERROR: Parameter "texture" is null.` in Godot's dummy renderer before the handshake. One also logged `ERROR: Parameter "t" is null.` in `texture_2d_initialize`. Both clients subsequently loaded the map and showed the moving fan.

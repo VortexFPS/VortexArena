@@ -520,7 +520,12 @@ public static class DpDynamicLightBuffer
         if (count != s_lastCount || hash != s_lastHash)
         {
             Buffer.BlockCopy(f, 0, s_bytes, 0, s_bytes.Length);
-            s_image!.SetData(MaxLights, 3, false, Image.Format.Rgbaf, s_bytes);
+            // A fresh Image per upload, never SetData() on the one already handed over: under
+            // thread_model=2 Update() only queues the Image for the render thread, and SetData() releases the
+            // image's buffer before taking the new one, so a pending _texture_2d_update can find it empty
+            // ("p_image->is_empty()", texture_storage.cpp:1368) and drop the upload. Same rule as
+            // Q1SurfaceShader.Upload and LegacyGlyphAtlas.Flush. 1.5 KB, and only when the packed lights changed.
+            s_image = Image.CreateFromData(MaxLights, 3, false, Image.Format.Rgbaf, s_bytes);
             s_texture!.Update(s_image);
             if (count != s_lastCount)
                 RenderingServer.GlobalShaderParameterSet(CountUniform, (float)count);

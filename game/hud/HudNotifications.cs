@@ -134,9 +134,11 @@ public sealed class HudNotifications
                 ShowInfo(notif, text, strs, flts);
                 break;
             case MsgType.Annce:
-                // The announcer "text" is the sound name (the server sent notif.Sound as the text). The
-                // notification's queuetime governs the queue spacing (QC notif.nent_queuetime).
-                PlayAnnouncer(!string.IsNullOrEmpty(text) ? text : notif?.Sound ?? "", notif?.Queuetime ?? 0f);
+                // QC Create_Notification_Entity_Annce (all.qc:402) + Local_Notification (all.qc:1193): honor
+                // notification_ANNCE_* (0=never, 1=gentle-off, 2=always) and notif.Queuetime (nent_queuetime).
+                if (NotificationRouting.ShouldPlayAnnouncer(notif,
+                        name => VortexArena.Game.Menu.MenuState.Cvars.GetString(name)))
+                    PlayAnnouncer(!string.IsNullOrEmpty(text) ? text : notif?.Sound ?? "", notif?.Queuetime ?? 0f);
                 break;
             case MsgType.CenterKill:
                 // QC MSG_CENTER_KILL (all.qc:1372): retract a centerprint group, or all groups when the cpid is

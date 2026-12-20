@@ -47,20 +47,7 @@ public partial class ProjectileRenderer : Node3D
         public string? SegmentTrail;          // faithful per-segment trail effect (DP CL_ParticleTrail); null = legacy emitters
         public float FadeAlpha = 1f;
         public NVec3 TrailPos;                // Quake-space tail of the last emitted trail segment
-
-        /// <summary>
-        /// Client clock time the entity is expected to expire (QC <c>death_time</c>) — the anchor for the electro
-        /// orb's <c>(ltime-time)</c> shrink pulse. The orb's <c>death_time</c> isn't networked, so it's cached at
-        /// spawn as <c>now + g_balance_electro_secondary_lifetime</c> (the orb's <c>NextThink = now + lifetime</c>
-        /// in <see cref="VortexArena.Common.Gameplay.Weapons.Electro"/>). 0 = no scale pulse for this visual.
-        /// </summary>
-        public float DeathTime;
     }
-
-    /// <summary>The electro secondary orb's lifetime (QC <c>g_balance_electro_secondary_lifetime</c>, default 4s) —
-    /// the orb's <c>NextThink = now + lifetime</c>, used to seed <see cref="Visual.DeathTime"/> for the shrink pulse
-    /// when the entity carries no networked death time.</summary>
-    private const float ElectroOrbLifetime = 4f;
 
     private readonly Dictionary<int, Visual> _visuals = new();
     private readonly Dictionary<PType, Stack<Visual>> _pool = new();
@@ -156,7 +143,6 @@ public partial class ProjectileRenderer : Node3D
                 recycled.SpinDegPerSec = desc.SpinDegPerSec;
                 recycled.LastPos = startPos;
                 recycled.TrailPos = entity.Origin;
-                recycled.DeathTime = type == PType.Electro ? Now() + ElectroOrbLifetime : 0f;
                 recycled.Predictor.Spawn(entity.Origin, entity.Velocity);
                 recycled.Root.Position = startPos;
                 if (recycled.Body is not null && GodotObject.IsInstanceValid(recycled.Body))
@@ -167,11 +153,9 @@ public partial class ProjectileRenderer : Node3D
                 ApplyCrylinkAlpha(recycled, 1f);
                 recycled.Root.Visible = true;
                 OrientToVelocity(recycled.Root, entity, null, type);
+                // The pool is per type. Preserve the trail light's effectinfo hue from BuildLight.
                 if (recycled.Light is not null && GodotObject.IsInstanceValid(recycled.Light))
-                {
-                    recycled.Light.LightColor = desc.GlowColor;
                     LightBudget.SetOwnerVisible(recycled.Light, true);
-                }
                 if (recycled.DpLoop is not null && GodotObject.IsInstanceValid(recycled.DpLoop))
                     recycled.DpLoop.StartLoop();
                 _visuals[entity.Index] = recycled;
@@ -259,9 +243,6 @@ public partial class ProjectileRenderer : Node3D
             Predictor = predictor,
             SegmentTrail = segmentTrail,
             TrailPos = entity.Origin,
-            // Electro orb only: anchor the (ltime-time) shrink pulse. The orb's death_time isn't networked, so
-            // cache spawn-time + g_balance_electro_secondary_lifetime (the orb's NextThink). Other types: 0 (no pulse).
-            DeathTime = type == PType.Electro ? Now() + ElectroOrbLifetime : 0f,
         };
         _visuals[entity.Index] = visual;
 
@@ -422,6 +403,8 @@ public partial class ProjectileRenderer : Node3D
         _iterBuffer.Clear();
         foreach (Visual v in _visuals.Values)
             _iterBuffer.Add(v);
+        float? orbGravity = null;
+        float orbBounce = 0.3f, orbStop = 0.05f;
         foreach (Visual v in _iterBuffer)
         {
             if (v.Entity.IsFreed)
@@ -452,10 +435,30 @@ public partial class ProjectileRenderer : Node3D
                 // interpolation delay or ease-in. Per the catalog, a detonate-on-impact flier stops at a wall and
                 // a gravity-free BOUNCEMISSILE reflects off it (world-only sweep) so the bolt doesn't overrun.
                 ProjectileCatalog.CollisionMode mode = ProjectileCatalog.CollisionFor(v.Type);
-                curPosQ = mode == ProjectileCatalog.CollisionMode.None
-                    ? v.Predictor.Step(v.Entity.Origin, v.Entity.Velocity, delta, zones: zones)
-                    : v.Predictor.Step(v.Entity.Origin, v.Entity.Velocity, delta, TraceWorldDelegate,
-                        bounce: mode == ProjectileCatalog.CollisionMode.Bounce, bounceFactor: 1f, zones: zones);
+                if (mode == ProjectileCatalog.CollisionMode.ElectroOrb)
+                {
+                    if (orbGravity is null)
+                    {
+                        var cvars = VortexArena.Common.Services.Api.Services?.Cvars;
+                        orbGravity = cvars?.Has("sv_gravity") == true ? cvars.GetFloat("sv_gravity") : 800f;
+                        if (Weapons.ByName("electro") is Electro electro)
+                        {
+                            // A configured zero selects the engine default in MoveTypePhysics.
+                            orbBounce = electro.Secondary.BounceFactor == 0f ? 0.5f : electro.Secondary.BounceFactor;
+                            orbStop = electro.Secondary.BounceStop == 0f ? 60f / 800f : electro.Secondary.BounceStop;
+                        }
+                    }
+                    curPosQ = v.Predictor.Step(v.Entity.Origin, v.Entity.Velocity, delta, TraceOrbDelegate,
+                        bounce: true, bounceFactor: orbBounce, zones: zones,
+                        gravity: orbGravity.Value, bounceStop: orbStop);
+                }
+                else
+                {
+                    curPosQ = mode == ProjectileCatalog.CollisionMode.None
+                        ? v.Predictor.Step(v.Entity.Origin, v.Entity.Velocity, delta, zones: zones)
+                        : v.Predictor.Step(v.Entity.Origin, v.Entity.Velocity, delta, TraceWorldDelegate,
+                            bounce: mode == ProjectileCatalog.CollisionMode.Bounce, bounceFactor: 1f, zones: zones);
+                }
                 curPosG = Coords.ToGodot(curPosQ);
                 v.Root.Position = curPosG;
             }
@@ -503,7 +506,7 @@ public partial class ProjectileRenderer : Node3D
                     Effects?.SpawnTrailSegment(v.SegmentTrail, v.TrailPos, hit, t.Inverse().Rotate(velocity), v.FadeAlpha);
                     v.TrailPos = t.TransformOrigin(hit);
                 }
-                else if (NVec3.DistanceSquared(cur, v.TrailPos) > 256f * 256f
+                else if (ProjectilePredictor.TrailDiscontinuity(cur - v.TrailPos, v.Entity.Velocity, delta)
                     || WarpzoneView.TryUnfold(zones, cur, v.TrailPos, out _))
                     v.TrailPos = cur;
                 NVec3 seg = cur - v.TrailPos;
@@ -512,20 +515,6 @@ public partial class ProjectileRenderer : Node3D
                     Effects?.SpawnTrailSegment(v.SegmentTrail, v.TrailPos, cur, velocity, v.FadeAlpha);
                     v.TrailPos = cur;
                 }
-            }
-
-            // Electro orb expiry shrink (QC electro_orb_draw, electro.qc:32: ...*bound(0,(ltime-time)*4,1)).
-            // As the orb's remaining lifetime drops below 0.25s the body scales toward 0; outside that window the
-            // factor stays 1 so the static scale is unchanged. Guarded on PType.Electro so no other projectile's
-            // scale animates. Applied BEFORE the spin so the local roll keeps composing on the freshly-set scale.
-            if (v.Type == PType.Electro && v.Body is not null && v.DeathTime > 0f
-                && GodotObject.IsInstanceValid(v.Body))
-            {
-                float remaining = v.DeathTime - Now();
-                float scaleFactor = Mathf.Clamp(remaining * 4f, 0f, 1f);
-                float baseScale = ProjectileCatalog.DescOf(v.Type).ModelScale;
-                if (baseScale is <= 0f or 1f) baseScale = 1f;
-                v.Body.Scale = Vector3.One * (baseScale * scaleFactor);
             }
 
             // Spin/tumble the body locally on top of the velocity-aligned root (QC Projectile_Draw rot /
@@ -539,24 +528,19 @@ public partial class ProjectileRenderer : Node3D
     /// predicted projectiles collide with the map. World-only (CSQC <c>move_nomonsters = MOVE_WORLDONLY</c>):
     /// a point sweep against map geometry, ignoring entities. On a listen server this is the real BSP; on a
     /// pure client (flat-floor stub / headless) <c>Api.Services</c> is null and it reports no hit (fly straight).</summary>
-    private static readonly VortexArena.Net.ProjectileWorldTrace TraceWorldDelegate = TraceWorld;
+    private static readonly ProjectileWorldTrace TraceWorldDelegate = static (start, end) => TraceWorld(start, end, NVec3.Zero);
+    private static readonly ProjectileWorldTrace TraceOrbDelegate = static (start, end) => TraceWorld(start, end, new NVec3(4f));
 
-    private static VortexArena.Net.ProjectileTraceHit TraceWorld(NVec3 start, NVec3 end)
+    private static VortexArena.Net.ProjectileTraceHit TraceWorld(NVec3 start, NVec3 end, NVec3 halfSize)
     {
         if (VortexArena.Common.Services.Api.Services is null)
             return new VortexArena.Net.ProjectileTraceHit(false, end, default);
         VortexArena.Common.Services.TraceResult tr = VortexArena.Common.Services.Api.Trace.Trace(
-            start, NVec3.Zero, NVec3.Zero, end, MoveFilter.WorldOnly, null);
+            start, -halfSize, halfSize, end, MoveFilter.WorldOnly, null);
         return tr.Fraction < 1f
             ? new VortexArena.Net.ProjectileTraceHit(true, tr.EndPos, tr.PlaneNormal)
             : new VortexArena.Net.ProjectileTraceHit(false, end, default);
     }
-
-    /// <summary>Current client clock time (mirrors <c>ClientWorld.Now</c>): the simulation clock the electro orb's
-    /// cached <see cref="Visual.DeathTime"/> is measured against. 0 in a headless/clockless harness — there the
-    /// orb's <see cref="Visual.DeathTime"/> is also seeded from this same 0, so the shrink stays inert (factor 1).</summary>
-    private static float Now()
-        => VortexArena.Common.Services.Api.Services?.Clock?.Time ?? 0f;
 
     private static void ApplySpin(Node3D body, Vector3 spinDegPerSec, float delta)
     {

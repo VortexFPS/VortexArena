@@ -28,6 +28,17 @@ public class MasterServerLinkTests
     }
 
     [Fact]
+    public void Poll_After_Dispose_Is_A_NoOp()
+    {
+        // Regression: a listen server torn down on map change polled its link once more in the same frame, and
+        // UdpClient.Available threw a NullReferenceException (2026-12-19 release run: solarium, warfare, xoylent).
+        var link = new MasterServerLink();
+        link.Dispose();
+        link.Poll();
+        link.Poll();
+    }
+
+    [Fact]
     public void Server_Answers_A_GetInfo_Probe_RoundTrip()
     {
         using var server = new MasterServerLink();

@@ -272,7 +272,7 @@ public sealed class Devastator : Weapon
         Projectiles.MakeShootable(missile, exception: -1f);
 
         Api.Sound.Play(actor, SoundChannel.Weapon, "weapons/rocket_fire.wav");
-        EffectEmitter.Emit("ROCKET_MUZZLEFLASH", shot.Origin, shot.Dir * 1000f, 1, except: actor);
+        EffectEmitter.EmitWeaponFlash(this, actor, slot, shot);
 
         if (Api.Clock.Time >= missile.NextThink)
             missile.Think(missile);

@@ -227,7 +227,8 @@ public partial class MapParticleEmitters : Node3D
         // (WarpZoneLib_BoxTouchesBrush). Stormkeep's emitter is a tilted slab that fills about half its box.
         if (e.ModelIndex != 0 && e.Angles == NVec3.Zero
             && Api.Entities is VortexArena.Engine.Simulation.EntityService table
-            && table.TryGetEntityBrushModel(e, out IReadOnlyList<Brush> brushes, out _))
+            && table.TryGetEntityBrushModel(e, out IReadOnlyList<Brush> brushes, out _)
+            && brushes.Count > 0)
             emission.Brushes = brushes;
         emission.Configure(e.Impulse, (e.SpawnFlags & PointParticles.ParticlesImpulse) != 0);
     }

@@ -18,7 +18,7 @@ namespace VortexArena.Game.Menu;
 /// The topics' sources are the registries of guide/guide.qh. Introduction, Movement and Mods are the free-text pages
 /// (<see cref="GuidePages"/>). The other topics read the native gameplay catalogs.
 /// </summary>
-public partial class DialogMediaGuide : QcTab
+public partial class DialogMediaGuide : QcTab, INexposeeDialog
 {
     /// <summary>TOPICS(X) in guide/guide.qh: name and icon.</summary>
     private static readonly (string Name, string Icon)[] Topics =

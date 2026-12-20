@@ -44,10 +44,16 @@ public readonly struct EffectRequest
     /// <summary>Owner of an ejected casing whose visibility depends on the recipient.</summary>
     public readonly Entity? CasingOwner;
 
+    // For model flashes Except is also the shooter. Capture the actual attack at emission:
+    // the actor may already have changed weapons when the bundle is flushed.
+    public readonly Weapon? FlashWeapon;
+    public readonly FireMode FlashMode;
+
     public bool IsTrail => Effect is { IsTrail: true };
 
     public EffectRequest(Effect? effect, string effectName, Vector3 origin, Vector3 velocity, int count,
-        Vector3 colorMin, Vector3 colorMax, Entity? except, Entity? casingOwner = null)
+        Vector3 colorMin, Vector3 colorMax, Entity? except, Entity? casingOwner = null,
+        Weapon? flashWeapon = null, FireMode flashMode = FireMode.Primary)
     {
         Effect = effect;
         EffectName = effectName;
@@ -58,6 +64,8 @@ public readonly struct EffectRequest
         ColorMax = colorMax;
         Except = except;
         CasingOwner = casingOwner;
+        FlashWeapon = flashWeapon;
+        FlashMode = flashMode;
     }
 
     public override string ToString()
@@ -286,6 +294,19 @@ public static class EffectEmitter
         // per-effect first-use build here lands in the emitting gameplay scope (the mp.weapon melt hunt).
         using (VortexArena.Common.Diagnostics.Prof.Sample("fx.emit"))
             Sink.Emit(new EffectRequest(effect, effect.NetName, origin, velocity, count, colorMin, colorMax, except));
+    }
+
+    /// <summary>W_MuzzleFlash for attacks with an exterior model. The off-hand has no exterior weapon.</summary>
+    public static void EmitWeaponFlash(Weapon weapon, Entity actor, WeaponSlot slot, in ShotInfo shot,
+        FireMode mode = FireMode.Primary)
+    {
+        if (slot.Index != 0) return;
+        WeaponFlash flash = WeaponFlash.For(weapon, mode);
+        if (flash.Effect.Length == 0) return;
+        Effect? effect = Effects.ByName(flash.Effect);
+        using (VortexArena.Common.Diagnostics.Prof.Sample("fx.emit"))
+            Sink.Emit(new EffectRequest(effect, effect?.NetName ?? flash.Effect, shot.Origin, shot.Dir * 1000f,
+                1, default, default, actor, flashWeapon: weapon, flashMode: mode));
     }
 
     public static void EmitCasing(Entity owner, bool shell, Vector3 origin, Vector3 velocity)

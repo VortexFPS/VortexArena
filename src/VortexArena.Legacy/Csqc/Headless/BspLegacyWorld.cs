@@ -803,6 +803,8 @@ public sealed class BspLegacyWorld : ILegacyWorld, TraceService.IEntityProvider
 
     // CL_TraceBox: "if (solid == SOLID_BSP) model = CL_GetModelFromEdict(touch)", and the matrix
     // Matrix4x4_CreateFromQuakeEntity makes of the entity's origin and angles when it has one.
+    // A loaded BSP submodel with zero solid brushes still returns true with its empty brush list so
+    // TraceService does not synthesize a solid AABB fallback.
     bool TraceService.IEntityProvider.TryGetEntityBrushModel(Entity e, out IReadOnlyList<Brush> localBrushes, out EntityMatrix toWorld)
     {
         localBrushes = Array.Empty<Brush>();
@@ -810,7 +812,7 @@ public sealed class BspLegacyWorld : ILegacyWorld, TraceService.IEntityProvider
         if (_host is not { } host || e.Solid != Solid.Bsp) return false;
         string? model = host.ModelNameOf(e.Index);
         if (model is null || model.Length < 2 || model[0] != '*') return false;
-        if (!_submodels.TryGetValue(model, out BspCollisionBuilder.Submodel submodel) || submodel.Brushes.Length == 0) return false;
+        if (!_submodels.TryGetValue(model, out BspCollisionBuilder.Submodel submodel)) return false;
         localBrushes = submodel.Brushes;
         toWorld = EntityMatrix.FromQuakeEntity(e.Origin, e.Angles);
         return true;

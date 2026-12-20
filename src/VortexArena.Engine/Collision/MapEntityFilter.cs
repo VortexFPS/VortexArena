@@ -66,6 +66,30 @@ public static class MapEntityFilter
     }
 
     /// <summary>
+    /// Keep entity-owned faces out of the static world, including prewarmed geometry.
+    /// These models still need collision unless the game mode excludes them entirely.
+    /// </summary>
+    public static (IReadOnlySet<int>? StaticExclusions, HashSet<int> Separate) SplitEntitySubmodels(
+        BspData bsp, IReadOnlySet<int>? dropped, Func<string, bool> usesPose)
+    {
+        var separate = new HashSet<int>();
+        foreach (var entity in bsp.Entities)
+        {
+            if (entity.TryGetValue("classname", out string? name) && usesPose(name)
+                && TryGetSubmodelIndex(entity, out int index) && index < bsp.Models.Length
+                && bsp.Models[index].FaceCount > 0 && dropped?.Contains(index) != true)
+                separate.Add(index);
+        }
+        if (separate.Count == 0)
+            return (dropped, separate);
+
+        var excluded = new HashSet<int>(separate);
+        if (dropped is not null)
+            excluded.UnionWith(dropped);
+        return (excluded, separate);
+    }
+
+    /// <summary>
     /// <see cref="VmapDocument"/> counterpart of <see cref="DroppedSubmodels(BspData, GametypeContext)"/>:
     /// resolves which inline <c>"*N"</c> submodels belong to gametype-filtered brush entities in a <c>.vmap</c>.
     /// </summary>

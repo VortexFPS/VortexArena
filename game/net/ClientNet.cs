@@ -63,6 +63,7 @@ public sealed class ClientNet : IDisposable
     private readonly Dictionary<int, RemoteEntity> _remotes = new();
     private readonly Dictionary<int, NetEntityState> _brushColliders = new();
     internal IReadOnlyDictionary<int, NetEntityState> BrushColliders => _brushColliders;
+    internal Dictionary<int, NetEntityState>.ValueCollection BrushPoses => _brushColliders.Values;
 
     internal sealed class RemoteEntity
     {

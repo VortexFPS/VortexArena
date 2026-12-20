@@ -428,8 +428,7 @@ public partial class ClientWorld : Node3D
     /// <summary>[W14b LI3] Host-set accessor for the current SERVER clock time (<see cref="ClientNet.LatestServerTime"/>)
     /// — the clock the networked <c>Entity.AnimActionTime</c> (the upper-body action start) is stamped on, so the
     /// torso-action overlay computes the right play phase (<c>now − start</c>). NetGame wires it; null (a pure demo /
-    /// the --skeleton-smoke harness) disables the action overlay (PlayerModel.Pose falls back to the static aim pose),
-    /// keeping those paths bit-identical to before this wave.</summary>
+    /// the smoke harness) uses the local locomotion and death clocks.</summary>
     public Func<float>? ServerTimeProvider { get; set; }
 
     /// <summary>
@@ -1444,8 +1443,9 @@ public partial class ClientWorld : Node3D
         bool playerFrustumCull = noExtraViews && CameraFrustumCache.Ensure(FrameCamera());
 
         // [W14b LI3] the server clock the networked anim-action start is stamped on; NaN (no provider) disables the
-        // torso-action overlay so a pure demo / the smoke harness keeps the static aim pose unchanged.
+        // live action overlay in a demo without snapshots.
         float serverNow = ServerTimeProvider?.Invoke() ?? float.NaN;
+        float blendTime = CvarF("cl_nolerp", 0f) != 0f ? 0f : CvarF("cl_lerpanim_maxdelta_framegroups", 0.05f);
         Godot.Vector3 viewG = ListenerPos();
         using (FrameProfiler.Scope("cw.players"))
         foreach (PlayerModel pm in _playerModels.Values)
@@ -1464,7 +1464,8 @@ public partial class ClientWorld : Node3D
                     && CameraFrustumCache.SphereOutsideGodot(en.CachedTransform.Origin + new Godot.Vector3(0f, 24f, 0f), 96f);
                 float distSq = poseCull ? ((en is not null ? en.CachedTransform.Origin : pm.GlobalPosition) - viewG).LengthSquared() : 0f;
                 pm.FrozenHold = HasStatusEffect(e, StatusEffectsCatalog.Frozen);
-                pm.Pose(e, dtAnim, poseCull, isLocal, distSq, cullDistSq, serverNow, hidden: !wantVisible || !pvsVisible || frustumHidden);
+                pm.Pose(e, dtAnim, poseCull, isLocal, distSq, cullDistSq, serverNow,
+                    hidden: !wantVisible || !pvsVisible || frustumHidden, blendTime: blendTime);
                 _cosmetics.Drive(e, pm);
             }
         }
@@ -1505,7 +1506,7 @@ public partial class ClientWorld : Node3D
         using (FrameProfiler.Scope("cw.vehicles")) DriveVehicles(dtAnim);
         _attachedDamage.Advance(this, dtAnim, serverNow, localId, _viewedFirstPersonNetId);
         WorldTint.PollCvars();
-        NativeColour.Frame(delta, this);   // dp_time, the clock of the DarkPlaces-rule surface shaders
+        NativeColour.Frame(dtAnim, this);   // dp_time, the clock of the DarkPlaces-rule surface shaders
         ModelLighting.PollCvars();
         SceneLightingSettings.Poll();
         Projectiles.Predict = _cvProjectilePredict;
@@ -1579,14 +1580,13 @@ public partial class ClientWorld : Node3D
 
         int viewerCluster = -1;
         bool showAll = true;
-        NVec3 margin = default;
+        float baseMargin = 0f;
         if (pvsEnabled)
         {
             NVec3? view = ViewOrigin();
             viewerCluster = view is { } v ? Pvs!.LeafCluster(Pvs.FindLeaf(v)) : -1;
             showAll = viewerCluster < 0; // camera in solid / outside the tree → show everything
-            float m = _cvPvsMargin;
-            margin = new NVec3(m, m, m);
+            baseMargin = _cvPvsMargin;
         }
 
         // ACTIVE portal exit viewpoints (PortalRenderer.ActiveExitViewsQuake): SetPvsVisible(false) hides the
@@ -1612,16 +1612,15 @@ public partial class ClientWorld : Node3D
             _pvsStamp++;
         }
         // Re-test an entity only once it could have left the leaf its last test covered. The test box is
-        // ±margin, so drifting less than the margin keeps the SAME box overlap conservative-safe: PVS is a
-        // superset, and a box that still contains the tested point can only gain clusters, never lose the
-        // ones that made it visible. Half the margin is the safe, cheap threshold.
-        float pvsMoveTol = Mathf.Max(margin.X * 0.5f, 1f);
+        // ±halfExtent, so drifting less than half the base margin keeps the SAME box overlap conservative-safe.
+        float pvsMoveTol = Mathf.Max(baseMargin * 0.5f, 1f);
 
         // ONE walk of _entityNodes now feeds BOTH per-entity passes (this one and the csqc hooks below) —
         // the live set is collected here and reused, instead of re-enumerating the dictionary and re-running
         // the validity checks a second time in DriveCsqcModelHooks.
         _liveEntityScratch.Clear();
 
+        const float MaxEntityPvsCullRadius = 1024f;
         foreach (var kv in _entityNodes)
         {
             EntityNode node = kv.Value;
@@ -1629,25 +1628,33 @@ public partial class ClientWorld : Node3D
             if (e is null || e.IsFreed || !GodotObject.IsInstanceValid(node))
                 continue;
             _liveEntityScratch.Add((node, e));
-            // DP-faithful PVS visibility. Local player + unvised map / camera-in-solid stay visible (wrongly
-            // culling a visible enemy is far worse than under-culling one solidly behind a wall). Bounds are a
-            // generous symmetric box around the networked origin; an active warpzone exit unions its extra
-            // clusters in (main) so an entity standing at a portal's exit isn't hidden from the portal view.
+            // DP-faithful PVS visibility. Local player, unvised map / camera-in-solid, BSP brush submodels
+            // (*N — whose geometry can be far from e.Origin), and very large map models (> 1024 qu) stay visible
+            // (wrongly culling a visible entity is far worse than under-culling one behind a wall).
             bool pvsVis = true;
-            if (pvsEnabled && !showAll && e.Index != localId)
+            bool isSubmodel = !string.IsNullOrEmpty(e.Model) && e.Model[0] == '*';
+            if (pvsEnabled && !showAll && e.Index != localId && !isSubmodel)
             {
-                NVec3 o = e.Origin;
-                if (!node.TryGetCachedPvs(_pvsStamp, o, pvsMoveTol, out pvsVis))
+                float scale = e.ScaleFactor > 1f ? e.ScaleFactor : 1f;
+                float half = MathF.Max(baseMargin, node.GetPvsMeshRadius()) * scale;
+                if (half <= MaxEntityPvsCullRadius)
                 {
-                    _pvsTestsRun++;
-                    pvsVis = Pvs!.BoxAnyClusterVisibleFrom(viewerCluster, o - margin, o + margin);
-                    for (int i = 0; i < _entityPvsExtraClusters.Count && !pvsVis; i++)
-                        pvsVis = Pvs!.BoxAnyClusterVisibleFrom(_entityPvsExtraClusters[i], o - margin, o + margin);
-                    node.CachePvs(_pvsStamp, o, pvsVis);
-                }
-                else
-                {
-                    _pvsTestsSaved++;
+                    NVec3 o = e.Origin;
+                    if (!node.TryGetCachedPvs(_pvsStamp, o, half, pvsMoveTol, out pvsVis))
+                    {
+                        _pvsTestsRun++;
+                        var halfVec = new NVec3(half, half, half);
+                        NVec3 bMin = NVec3.Min(o - halfVec, o + e.Mins);
+                        NVec3 bMax = NVec3.Max(o + halfVec, o + e.Maxs);
+                        pvsVis = Pvs!.BoxAnyClusterVisibleFrom(viewerCluster, bMin, bMax);
+                        for (int i = 0; i < _entityPvsExtraClusters.Count && !pvsVis; i++)
+                            pvsVis = Pvs!.BoxAnyClusterVisibleFrom(_entityPvsExtraClusters[i], bMin, bMax);
+                        node.CachePvs(_pvsStamp, o, half, pvsVis);
+                    }
+                    else
+                    {
+                        _pvsTestsSaved++;
+                    }
                 }
             }
             bool firstPerson = e.Index == _viewedFirstPersonNetId;
@@ -2038,6 +2045,7 @@ public partial class ClientWorld : Node3D
             meshes[i].Transparency = transparency;
         st.ItemFadeApplied = transparency;
         st.ItemFadeMeshCount = meshes.Count;
+        st.StaticBatchMatVersion++;
     }
 
     /// <summary>The kind of paint an item wants this frame — the single input to <see cref="ApplyItemTint"/>.</summary>

@@ -1862,9 +1862,8 @@ public sealed class GameWorld
         }
 
         // QC ClientConnect: Send_Notification(NOTIF_ALL, NULL, MSG_INFO, INFO_JOIN_CONNECT, this.netname) — the
-        // "<name> connected" kill-feed line (server/client.qc:1153). The port's registered analogue is CHAT_CONNECT
-        // (s1 = name); the NotificationSystem NET sink broadcasts it (it was registered but never emitted).
-        NotificationSystem.Info("CHAT_CONNECT", p.NetName);
+        // "<name> connected" notification line (server/client.qc:1153; N_CHATCON).
+        NotificationSystem.Info("JOIN_CONNECT", p.NetName);
 
         // Native sign-on delivers the per-player Welcome. Non-network GameWorld hosts retain their text sink.
         if (!JoinWelcomeInSignon && !p.IsBot && Cvars.Bool("g_campaign"))
@@ -2116,9 +2115,8 @@ public sealed class GameWorld
             GameLog.Part(p);
 
         // QC ClientDisconnect: Send_Notification(NOTIF_ALL, NULL, MSG_INFO, INFO_QUIT_DISCONNECT, this.netname) —
-        // the "<name> disconnected" kill-feed line (server/client.qc:1297); CHAT_DISCONNECT (s1 = name) is the
-        // registered port analogue, broadcast by the NotificationSystem NET sink (registered but never emitted).
-        NotificationSystem.Info("CHAT_DISCONNECT", p.NetName);
+        // the "<name> disconnected" notification line (server/client.qc:1297; N_CHATCON).
+        NotificationSystem.Info("QUIT_DISCONNECT", p.NetName);
 
         // QC MUTATOR_HOOKFUNCTION(lms, ClientDisconnect) → lms_RemovePlayer: rank the leaver + reshuffle the other
         // ranks (and record last-forfeiter health/armor + broadcast INFO_LMS_NOLIVES). A disconnect sets
@@ -2968,7 +2966,7 @@ public sealed class GameWorld
         using (Prof.Sample("move.pre"))
             MutatorHooks.PlayerPreThink.Call(ref pre);
 
-        // Dead players don't move (QC: PlayerThink bails for IS_DEAD); they await the respawn driver. The
+        // Dead players skip command-driven movement. Their toss physics runs below. The
         // pre-match countdown freezes players (QC: time < game_starttime) — but WARMUP is freely playable, so
         // movement is allowed during warmup even though scoring/creature-damage are off.
         bool qualifyingUntilDeferredReset = GameType is Race { QualifyingThenRace: true } && Warmup.HasDeferredReset;
@@ -3052,15 +3050,25 @@ public sealed class GameWorld
             Intermission.RequestExit();
 
         // ---- dead-player respawn state machine (QC PlayerThink dead branch) ----
-        // A dead (non-observer) player doesn't move; it runs the DEAD_DYING→DEAD→RESPAWNABLE→RESPAWNING machine
+        // A dead (non-observer) player runs the DEAD_DYING→DEAD→RESPAWNABLE→RESPAWNING machine
         // each tick off this tick's fire/jump buttons, so the player respawns by pressing fire after the delay
         // (or is force-respawned with g_forced_respawn). The input was already dequeued/acked above.
         if (p.IsDead && !p.IsObserver)
         {
             if (Mutators.ByName("sandbox") is SandboxMutator { Added: true } sandbox)
                 sandbox.DriveDrag(p, held: false, Simulation.FrameTime);
+            // SimulationLoop excludes clients from its MOVETYPE pass. Advance the corpse here
+            // even when round rules deny respawn, without applying movement commands or tossing
+            // a newly respawned player. Noclip deaths deliberately stay where they died.
+            if (p.MoveType == MoveType.Toss && !GameStopped && !preMatchFreeze)
+                MoveTypePhysics.PhysicsToss(Simulation.Physics, p);
+            if (p.CorpseFadeStart > 0f && Time >= p.CorpseFadeStart && p.Alpha >= 0f)
+            {
+                p.Alpha -= Simulation.FrameTime; // SUB_SetFade over one second
+                if (p.Alpha < 0.01f) p.Alpha = -1f;
+            }
             DeadPlayerThink(p, input);
-            return; // dead players don't run movement/PostThink (PostThink is a no-op while dead anyway)
+            return;
         }
 
         // QC: apply the usercmd view angles to the player entity every frame. Without this the entity keeps its
@@ -3413,7 +3421,7 @@ public sealed class GameWorld
                 _gametypeTitleShown = false;
                 _duelTitleLeft = _duelTitleRight = "";
             }
-            NotificationSystem.Send(NotifBroadcast.All, null, MsgType.Multi, "BEGIN");
+            NotificationSystem.Send(NotifBroadcast.All, null, MsgType.Multi, "COUNTDOWN_BEGIN");
             return;
         }
 
@@ -3441,7 +3449,7 @@ public sealed class GameWorld
 
     private void BroadcastRoundStartCountdown(int round, int secondsLeft)
     {
-        if (secondsLeft <= 0) { NotificationSystem.Send(NotifBroadcast.All, null, MsgType.Multi, "BEGIN"); return; }
+        if (secondsLeft <= 0) { NotificationSystem.Send(NotifBroadcast.All, null, MsgType.Multi, "COUNTDOWN_BEGIN"); return; }
         AnnceIfEnabled("NUM_ROUNDSTART_" + secondsLeft);
         NotificationSystem.Send(NotifBroadcast.All, null, MsgType.Center, "COUNTDOWN_ROUNDSTART", round + 1, secondsLeft);
     }
@@ -4004,18 +4012,13 @@ public sealed class GameWorld
                 if (e.ClassName != "tdm_team" || e.Cnt == 0)
                     RetirePlaceholder(e);
             }),
-            Ctf ctf => (Action<Entity>?)(e =>
+            Ctf => (Action<Entity>?)(e =>
             {
-                switch (e.ClassName)
-                {
-                    case "item_flag_neutral":
-                        ctf.SpawnNeutralFlag(e.Origin, e.Angles);
-                        break;
-                    case "item_flag_team1" or "item_flag_team2" or "item_flag_team3" or "item_flag_team4":
-                        ctf.SpawnFlag((int)e.Team, e.Origin, e.Angles);
-                        break;
-                }
-                RetirePlaceholder(e);
+                // QC INITPRIO_DROPTOFLOOR runs after all potential platforms have spawned.
+                if (e.ClassName is "item_flag_neutral" or "item_flag_team1" or "item_flag_team2" or "item_flag_team3" or "item_flag_team4")
+                    _pendingFlags.Add(e);
+                else
+                    RetirePlaceholder(e);
             }),
             Domination dom => e =>
             {
@@ -5242,8 +5245,13 @@ public sealed class GameWorld
     /// <summary>Map weapon pickups after gametype filtering and spawn-function processing.</summary>
     public ulong MapWeaponBits { get; private set; }
 
+    private readonly List<Entity> _pendingFlags = new();
+
     private void SpawnMapEntities()
     {
+        // The linked list belongs to this map, including after an editor respawn.
+        LogicGates.MagicEars = null;
+        _pendingFlags.Clear();
         MapFog = AuthoredMapInfo?.Fog ?? MapFogSettings.None;
         Cts? cts = GameType as Cts;
         cts?.ClearCourse();
@@ -5292,6 +5300,14 @@ public sealed class GameWorld
 
             if (SpawnFuncs.TrySpawn(cls, e))
             {
+                // A decorative rotator can have render patches but no clip geometry. The generic
+                // BSP box fallback would block the pickup inside it and push nearby players.
+                if (cls == "func_rotating" && e.Solid == Solid.Bsp
+                    && BrushModels.Any(model => model.Name == e.Model && model.Brushes.Length == 0))
+                {
+                    e.Solid = Solid.Not;
+                    Api.Entities.SetOrigin(e, e.Origin);
+                }
                 SpawnedEntityCount++;
             }
             else
@@ -5307,6 +5323,20 @@ public sealed class GameWorld
                 if (!_unhandledClasses.Contains(cls))
                     _unhandledClasses.Add(cls);
             }
+        }
+        if (GameType is Ctf ctf)
+        {
+            foreach (Entity flag in _pendingFlags)
+            {
+                ctf.SpawnFlag((int)flag.Team, flag.Origin, flag.Angles, flag.ScaleFactor,
+                    flag.NoAlign || (flag.SpawnFlags & 1) != 0);
+                RetirePlaceholder(flag);
+            }
+            _pendingFlags.Clear();
+            ctf.DelayedInit();
+            // Editor playtest rebuilds must retire the actual triggers along with the map placeholders.
+            _spawnedMapEntities.AddRange(ctf.FlagEntities);
+            _spawnedMapEntities.AddRange(Api.Entities.FindByClass("ctf_captureshield"));
         }
         MapWeaponBits = 0;
         foreach (Entity entity in _spawnedMapEntities)
@@ -5379,6 +5409,7 @@ public sealed class GameWorld
                     before.Add(e);
 
         _mapEntities = entities;
+        (GameType as Ctf)?.ClearMapFlags();
         SpawnMapEntities();
         if (GameType is Race raceMap)
             raceMap.ValidateMapSpawns(MapName);
@@ -5452,7 +5483,9 @@ public sealed class GameWorld
         if (f.TryGetValue("target", out var tg)) e.Target = tg;
         if (f.TryGetValue("target2", out var tg2)) e.Target2 = tg2; // QC .target2 (onslaught_link's second node ref)
         if (f.TryGetValue("killtarget", out var kt)) e.KillTarget = kt;
-        if (f.TryGetValue("message", out var msg)) e.Message = msg;
+        // The BSP tokenizer preserves backslashes. Decode mapper-authored breaks here, before
+        // triggers, doors and target_print send their text through the raw centerprint channel.
+        if (f.TryGetValue("message", out var msg)) e.Message = msg.Replace("\\n", "\n");
         if (f.TryGetValue("model", out var mdl)) e.Model = mdl;
         if (f.TryGetValue("spawnflags", out var sf) && int.TryParse(sf, out int sfi)) e.SpawnFlags = sfi;
         // QC .new_toys (new_toys/sv_new_toys.qc:109): a weapon_* entity's map-authored New-Toys replacement list

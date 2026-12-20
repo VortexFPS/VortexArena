@@ -142,6 +142,7 @@ public static class SceneLightingSettings
             _env.FogLightColor = DisplayFramebuffer.ForEngine(_env.FogLightColor);
         // The renderer has just written FogEnabled, so re-assert the preference even when it did not change.
         _env.FogEnabled = _depthFogOn = _hasMapFog && MapSwitch("r_drawfog", ResolveVisualDefaults().Fog);
+        Particles.ParticleFog.Apply(_env);
     }
 
     /// <summary>Drop the binding (map teardown).</summary>
@@ -150,6 +151,7 @@ public static class SceneLightingSettings
         if (_env != env)
             return;
         _env = null;
+        Particles.ParticleFog.Apply(_env);
         _sky = null;
         _hasMapFog = false;
         _mapSettings = default;
@@ -206,6 +208,7 @@ public static class SceneLightingSettings
         // ---- r_bloom / r_sky (the two Environment toggles the Effects tab always bound) --------------
         _env.GlowEnabled = bloomOn;
         _env.FogEnabled = depthFogOn;
+        Particles.ParticleFog.Apply(_env);
         ApplySky(skyOn);
 
         // ---- N3: volumetric fog + light shafts ----------------------------------------------------

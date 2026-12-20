@@ -41,7 +41,6 @@ public sealed partial class CoronaRenderer : Node3D
     private sealed class Flare
     {
         public MeshInstance3D Node = null!;
-        public float Visibility;   // 0..1, smoothed
     }
 
     private readonly List<Flare> _pool = new();

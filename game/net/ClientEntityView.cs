@@ -101,6 +101,8 @@ public sealed partial class ClientEntityView : Node
     }
 
     internal Func<int, bool>? LocalBgmModel { get; set; }
+    internal Dictionary<string, MeshInstance3D> RotatingMeshes { get; } = new();
+    private readonly HashSet<string> _seenRotating = new();
     internal bool ShowLocalBody { get; set; }
     internal NVec3? LocalBodyOrigin { get; set; }
     internal NVec3 LocalBodyAngles { get; set; }
@@ -159,6 +161,8 @@ public sealed partial class ClientEntityView : Node
             _hasDynamicList = true;
             _seen.Clear();
             _dynamicIds.Clear();
+            if (RotatingMeshes.Count != 0)
+                SyncRotatingMeshes();
 
             using (FrameProfiler.Scope("cev.drive"))
             foreach (int id in _net.RemoteIdKeys)
@@ -222,6 +226,24 @@ public sealed partial class ClientEntityView : Node
             using (FrameProfiler.Scope("cev.cull"))
                 _viewEntities.Process();
         }
+    }
+
+    // Inline models already have authoritative poses in the collision snapshot. Their *N names
+    // are map-local, independent of the entity numbers assigned by the server.
+    private void SyncRotatingMeshes()
+    {
+        _seenRotating.Clear();
+        foreach (var state in _net.BrushPoses)
+        {
+            if (state.Model is null || !RotatingMeshes.TryGetValue(state.Model, out var mesh)
+                || !float.IsFinite(state.Origin.LengthSquared()) || !float.IsFinite(state.Angles.LengthSquared()))
+                continue;
+
+            mesh.Transform = new Transform3D(Coords.EntityBasis(state.Angles, state.Model), Coords.ToGodot(state.Origin));
+            _seenRotating.Add(state.Model);
+        }
+        foreach (var (name, mesh) in RotatingMeshes)
+            mesh.Visible = _seenRotating.Contains(name);
     }
 
     private bool TrySkipUnchangedStaticItem(int id, in NetEntityState s, NVec3 origin, NVec3 angles)
@@ -296,7 +318,8 @@ public sealed partial class ClientEntityView : Node
         // choke point both the pure client AND the listen host render players through. The pitch isn't lost: it
         // rides the separate render-only ViewPitch field, which PlayerModel's aim-bone layer reads (#7), so the
         // torso/arms still aim up/down while the legs stay upright — the body yaw-only, the aim layer pitched.
-        if (s.Kind is NetEntityKind.Player or NetEntityKind.Body)
+        // Respawn ghosts rotate freely. Their pitch and roll belong to the body itself.
+        if (s.Kind == NetEntityKind.Player || (s.Kind == NetEntityKind.Body && (s.Flags & NetEntityFlags.Dead) == 0))
         {
             e.Angles = new NVec3(0f, angles.Y, 0f);
             e.ViewPitch = angles.X;
@@ -337,9 +360,7 @@ public sealed partial class ClientEntityView : Node
         // the +1-BIASED pickup id (decoded into ItemWeaponId below) — letting it leak into ActiveWeaponId
         // would hand every raw-id consumer (Weapons.ById callers) an off-by-one weapon on item proxies.
         e.ActiveWeaponId = s.Kind == NetEntityKind.Player ? s.Weapon : -1;
-        // [W14a-anim] decode the upper-body action overlay (QC csqcmodel animdecide getupperanim) onto the proxy so a
-        // future torso-overlay render (LI3) plays the server-decided SHOOT/PAIN/DRAW/TAUNT/DEAD action over the
-        // velocity-derived legs. RESERVED — no server producer yet, so these are 0/idle until LI1 lands.
+        // The renderer derives the action duration from the displayed model.
         e.UpperAction = s.UpperAction;
         e.AnimActionTime = s.AnimActionTime;
         // [W14a-wepent] decode the exterior-weapon block (QC common/wepent.qh) onto the proxy: the remote third-person

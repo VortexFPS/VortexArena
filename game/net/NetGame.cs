@@ -1265,7 +1265,7 @@ public sealed partial class NetGame : Node3D
             {
                 GD.PrintErr($"[NetGame] FATAL: map '{_map}' not found in the VFS — a dedicated host cannot start. " +
                     "Check the map name and that its pk3 is mounted (docs/RUNNING.md).");
-                Callable.From(() => GetTree()?.Quit(ExitMapNotFound)).CallDeferred();
+                Callable.From(() => VortexArena.Main.Quit(GetTree(), ExitMapNotFound)).CallDeferred();
                 return;
             }
             collision = BuildTestFloor();
@@ -1339,6 +1339,7 @@ public sealed partial class NetGame : Node3D
         }
         if (_vfs is not null)
         {
+            _serverWorld.Services.EntityTable.MeshModels = new ModelCollisionCache(_vfs);
             _serverWorld.ConfigReader = path => _vfs.Exists(path) ? _vfs.ReadText(path) : null;
             if (bspPath is not null)
                 _serverWorld.HasQ3MapCompanion = VortexArena.Formats.Bsp.MapInfoCatalog.HasQ3Companion(_vfs, bspPath);
@@ -1569,7 +1570,7 @@ public sealed partial class NetGame : Node3D
                 // the error and no client to fall back to. Exit with a distinct code so a supervisor restarts/alerts
                 // instead of leaving a zombie. A windowed listen server keeps the old soft return (the menu is still up).
                 if (_isHeadless)
-                    Callable.From(() => GetTree()?.Quit(ExitPortBindFailed)).CallDeferred();
+                    Callable.From(() => VortexArena.Main.Quit(GetTree(), ExitPortBindFailed)).CallDeferred();
                 return;
             }
             _server = server;
@@ -2625,6 +2626,10 @@ public sealed partial class NetGame : Node3D
         // stamped on this clock, so the client derives the action play phase as LatestServerTime − start.
         _render.ServerTimeProvider = () => _client?.LatestServerTime ?? 0f;
 
+        // AttachWorldRender registers rotating BSP meshes on both local and remote loads.
+        if (_client is not null && !_dedicatedSlim)
+            _entityView = new ClientEntityView(_client, _render);
+
         // Render the world geometry + PVS entity-cull + client particle/decal collision from the loaded BSP.
         // On a listen server _bsp is already set (StartListenServer); a pure --connect client has no BSP here and
         // attaches this later — once the server's map name arrives — via LoadClientMapFromServer. No-op until then.
@@ -2636,7 +2641,6 @@ public sealed partial class NetGame : Node3D
         // broadcast effect/sound costs the dedicated host nothing beyond the packet decode.
         if (_client is not null && !_dedicatedSlim)
         {
-            _entityView = new ClientEntityView(_client, _render);
             // Third-person carried weapons: build each remote player's held weapon from the asset pipeline
             // (RC6) instead of the gray placeholder box — same v_ model the first-person viewmodel uses.
             _entityView.WeaponModelFactory = BuildWeaponWorldModel;
@@ -2725,6 +2729,7 @@ public sealed partial class NetGame : Node3D
         // no geometry). Reuses the SAME BSP + gametype submodel filter the collision was built from — render and
         // collision MUST agree (GameDemo.cs:134/181). The map name resolves external lm_NNNN lightmaps.
         IReadOnlySet<int>? scriptedSubmodels = SetupMapBgm(_bsp);
+        var (staticExclusions, rotating) = MapEntityFilter.SplitRotatingSubmodels(_bsp, _droppedSubmodels);
         using (LoadTimeline.Phase("map.build"))
         {
             MapLoader.PreparedWorldGeometry? preparedGeom = null;
@@ -2738,12 +2743,24 @@ public sealed partial class NetGame : Node3D
             {
                 _loadPrewarmer?.WaitLightmaps();
             }
-            _mapRoot = MapLoader.BuildMap(_bsp, _assets.Assets, _map, _droppedSubmodels, scriptedSubmodels,
+            _mapRoot = MapLoader.BuildMap(_bsp, _assets.Assets, _map, staticExclusions, scriptedSubmodels,
                 includeEmbeddedMonitors: !_isListenServer,
                 prebuiltPvs: _sharedBspPvs,
                 preloadedLightmaps: _loadPrewarmer?.PreloadedLightmaps,
                 beforeMaterialResolve: _loadPrewarmer is not null ? () => _loadPrewarmer.WaitMapTextures() : null,
                 preparedGeometry: preparedGeom);
+        }
+        _entityView?.RotatingMeshes.Clear();
+        foreach (int index in rotating)
+        {
+            if (_entityView is null || scriptedSubmodels?.Contains(index) == true)
+                continue;
+            if (MapLoader.BuildInlineMapModel(_bsp, _assets.Assets, _map, index) is not { } mesh)
+                continue;
+            mesh.Name = $"Rotating_{index}";
+            mesh.Visible = false; // No draw at the world origin while awaiting the first snapshot.
+            _mapRoot.AddChild(mesh);
+            _entityView.RotatingMeshes.Add($"*{index}", mesh);
         }
         AddChild(_mapRoot);
         if (_bgmModels is not null)
@@ -3190,7 +3207,10 @@ public sealed partial class NetGame : Node3D
         // Notifications (QC Local_Notification): centerprint + kill-feed + announcer voice on the net path, routed
         // into the full HUD's panels. Previously only MSG_ANNCE was handled (via a hidden host Hud); now the full
         // HUD lets HudNotifications render center/info text too. OnNotificationReceived forwards EVERY type.
-        _notifications = new VortexArena.Game.Hud.HudNotifications(_fullHud);
+        _notifications = new VortexArena.Game.Hud.HudNotifications(_fullHud)
+        {
+            ConsolePrint = line => ConsolePrint?.Invoke(line),
+        };
         // QC client/announcer.qh autocvar_cl_announcer (voice pack dir, "default") + autocvar_cl_announcer_antispam
         // (2s same-sound dedup window). Read from the client cvar store so the user setting actually takes effect
         // (HudNotifications consumes AnnouncerVoice in the sound/announcer/<voice>/ resolve and AntiSpamInterval in
@@ -3258,7 +3278,8 @@ public sealed partial class NetGame : Node3D
             ConfigureRadarMap(_radar, _bsp);
         hudLayer.AddChild(_radar);
         _fullHud.ConfigEditor.HandleGameplayHudCommand = HandleGameplayHudCommand;
-        _client.OnslaughtRadarRequested += ToggleClickRadar;
+        if (_client is not null)
+            _client.OnslaughtRadarRequested += ToggleClickRadar;
         ConsoleState.Opened += ReleaseRadarBind;
 
         // 3D in-world waypoint sprites (QC Draw_WaypointSprite): floating objective/ping markers projected through
@@ -5099,6 +5120,9 @@ public sealed partial class NetGame : Node3D
         // server both ends read the same shared cvar; a remote client reads the replicated value. 1 = real time.
         // NOTE: the server is still driven by the RAW dt below (it scales internally via TimeScale) — only the
         // client accumulators are pre-scaled here.
+        // Apply local pause before sampling slowmo so visuals and the server tick see the
+        // same factor on both transition frames. The transport still pumps at real speed.
+        SyncLocalPauseSlowmo();
         float slowmo = ResolveTimeScale();
         // #30: publish the factor for every client-side visual animation driver (viewmodel sway/clips, casings,
         // gibs, entity/player animators, ambient emitters, faithful particles) — the port of DP scaling cl.time
@@ -5112,12 +5136,6 @@ public sealed partial class NetGame : Node3D
         // call it (that would double-drive the world AND race the worker). The "server.tick" main-thread scope
         // then measures ~0, which is exactly the A/B metric this item targets. When NOT threaded, drive it here
         // exactly as today.
-        // #19 auto-pause: mirror Shell's solo-local pause onto the SIM the Xonotic way — the `slowmo` cvar (see
-        // SyncLocalPauseSlowmo). ResolveSlowmo reads it into Simulation.TimeScale each StepWorld, so a plain
-        // Tick(dt) below then advances ZERO sim time while paused; the transport still pumps (keepalive + a
-        // joining remote still surfaces → Shell auto-releases). Runs BEFORE the tick so the value is live this frame.
-        SyncLocalPauseSlowmo();
-
         if (_serverThread is null)
             using (VortexArena.Game.Client.FrameProfiler.Scope("server.tick"))
                 _server?.Tick(rawDt); // RAW wall time: the tick accumulator integrates variance harmlessly
@@ -5971,16 +5989,16 @@ public sealed partial class NetGame : Node3D
             _radar.LocalYawDegrees = _viewAngles.Y;
             _radar.ZoomFraction = _view.ZoomFraction;
             _radar.CenterOrigin = _view.RenderedEyeQuake;
-            if (_radar.MouseMode && (_client.MatchIntermission || _scoreboard is { UiMode: not 0 }))
+            if (_radar.MouseMode && (_client?.MatchIntermission == true || _scoreboard is { UiMode: not 0 }))
                 _radar.SetMaximized(false);
-            _radar.TemporarilyHidden = _radar.MouseMode && _client.Health <= 0 && BindTable.ShowScores;
+            _radar.TemporarilyHidden = _radar.MouseMode && _client is { Health: <= 0 } && BindTable.ShowScores;
         }
 
         // [T68] Shownames overlay (QC Draw_ShowNames_All): feed the per-frame view context — the local client's
         // team (the sameteam gate), whether we're in chase (the own-name gate), and our net id. The team is the
         // local server Player's on a listen server, else the local scoreboard row's team (the port's entcs team
         // slice). The Camera is set once at SetupCameraAndHud; the layer reads ClientNet directly for the rest.
-        if (_shownamesLayer is not null)
+        if (_shownamesLayer is not null && _client is not null)
         {
             _shownamesLayer.LocalNetId = _client.LocalNetId;
             // QC current_player + 1: the entnum of the player we are VIEWING — the followed spectatee when
@@ -6011,8 +6029,8 @@ public sealed partial class NetGame : Node3D
             if (_hud is not null)
                 _hud.ViewLocationCursor = _client is { Health: > 0, MatchIntermission: false, IsObserving: false,
                     SpectatingNetId: 0, ActiveViewLocation: { FreeAim: true } }
-                    && !LocalDeadNow() && _scoreboard?.Active != true && !_fullHud.MinigameMenu.IsOpen
-                    && !_fullHud.Vehicle.InVehicle && !ObserverCamera.Active && _cvLockView == 0f
+                    && !LocalDeadNow() && _scoreboard?.Active != true && _fullHud?.MinigameMenu.IsOpen != true
+                    && _fullHud?.Vehicle.InVehicle != true && !ObserverCamera.Active && _cvLockView == 0f
                     ? _viewLocationCursor : null;
             UpdateCrosshairGate();
             UpdateScore();
@@ -8083,6 +8101,7 @@ public sealed partial class NetGame : Node3D
         // In the editor, jump flies you upward and PLAYTEST is its own toggle, so the stock join hint would be
         // pointing at the wrong key. The editor panel carries the real binding.
         im.SuppressJoinHint = IsEditorGametype;
+        if (_client is null) return;
         im.RespawnStat = _client.RespawnTimeStat;
         im.NetServerTime = _client.LatestServerTime;
 
@@ -8267,6 +8286,9 @@ public sealed partial class NetGame : Node3D
         if (_fullHud is not null)
         {
             _fullHud.ScoreboardFade = _scoreboard.FadeAlpha;
+            _fullHud.ScoreboardRect = _scoreboard.DrawnRect.Size.X > 0f && _scoreboard.DrawnRect.Size.Y > 0f
+                ? _scoreboard.DrawnRect
+                : _scoreboard.PanelRect;
             _fullHud.Vehicle.ScoreboardActive = show;
         }
         // The radar is a STANDALONE panel (NetGame-managed pos/size, never LoadConfig'd), so the manager cross-fade
@@ -8696,7 +8718,7 @@ public sealed partial class NetGame : Node3D
         var cvars = Api.Services?.Cvars;
         if (cvars is null) return;
         _scoreboard.FragLimit = (int)cvars.GetFloat("fraglimit");
-        if (!_client.HasMatchState) _scoreboard.TimeLimitMinutes = (int)cvars.GetFloat("timelimit");
+        if (_client?.HasMatchState != true) _scoreboard.TimeLimitMinutes = (int)cvars.GetFloat("timelimit");
         // QC scoreboard.qc:2546-2547 STAT(LEADLIMIT)/STAT(LEADLIMIT_AND_FRAGLIMIT): the "^2+N" lead-limit header
         // term and the "& "-vs-"/ " delimiter (both-limits-required). Only DM-family modes set a leadlimit; for
         // the rest the cvar is 0 and BuildLimitsHeader's (ll < fl || fl <= 0) guard drops the term.
@@ -8714,6 +8736,7 @@ public sealed partial class NetGame : Node3D
     /// every frame while the scoreboard is shown — not only when the row data changes.</summary>
     private void FeedMapStats()
     {
+        if (_client is null) return;
         var stats = _client.MapStats;
         if (stats == (_scoreboard.MonstersTotal, _scoreboard.MonstersKilled,
             _scoreboard.SecretsTotal, _scoreboard.SecretsFound)) return;
@@ -8816,7 +8839,7 @@ public sealed partial class NetGame : Node3D
                     GetViewport().SetInputAsHandled();
                     return;
             }
-            if (_client.Health > 0
+            if (_client is { Health: > 0 }
                 && @event is (InputEventKey { Pressed: true, Echo: false } or InputEventMouseButton { Pressed: true }))
             {
                 string? radarBind = BindInput.ResolvePress(@event);
@@ -9154,7 +9177,7 @@ public sealed partial class NetGame : Node3D
         bool hasFile = file.Length != 0 && file != "0";
         if (mode.Length == 0) mode = hasFile ? "file" : "default";
 
-        string serverFile = _client.QuickMenuFile;
+        string serverFile = _client?.QuickMenuFile ?? "";
         bool serverDefault = serverFile.Length > 0
             && MenuState.Cvars.GetFloat("hud_panel_quickmenu_server_is_default") != 0f;
         if (mode == "default" && preferServer && serverDefault)
@@ -9171,13 +9194,16 @@ public sealed partial class NetGame : Node3D
         };
 
         menu.Teamplay = Common.Gameplay.Scoring.GameScores.Teamplay;
-        menu.SpectateeStatus = _client.SpectateeStatus;
-        menu.HasTimeLimit = _client.MatchTimeLimit > 0;
-        menu.LocalPlayerId = _client.LocalNetId;
-        if (_client.LatestScoreboard is { } scores)
+        if (_client is { } quickClient)
         {
-            menu.Players = scores.Rows;
-            menu.LocalTeam = scores.Rows.Find(row => row.NetId == menu.LocalPlayerId).Team;
+            menu.SpectateeStatus = quickClient.SpectateeStatus;
+            menu.HasTimeLimit = quickClient.MatchTimeLimit > 0;
+            menu.LocalPlayerId = quickClient.LocalNetId;
+            if (quickClient.LatestScoreboard is { } scores)
+            {
+                menu.Players = scores.Rows;
+                menu.LocalTeam = scores.Rows.Find(row => row.NetId == menu.LocalPlayerId).Team;
+            }
         }
 
         if (mode == "file")
@@ -14437,6 +14463,7 @@ public sealed partial class NetGame : Node3D
 
     private void ApplyWarpFrame()
     {
+        if (_client is null) return;
         var current = _client.ViewFrame;
         if (current == _viewFrame) return;
         _viewAngles = current.ConvertFrom(_viewFrame, _viewAngles);
@@ -15168,11 +15195,8 @@ public sealed partial class NetGame : Node3D
         float now = _renderClock; // the clock the reconciler armed the prediction-error decay with (see _Process)
         NVec3 predicted = _client.PredictedOrigin + _client.PredictionErrorOffset(now);
 
-        // A DEAD local player's body is frozen at the death spot (PlayerPhysics.Move bails on IS_DEAD). The server
-        // still networks the velocity it died with, so over a void that's a large downward speed — extrapolating
-        // the eye by it each render frame, then snapping back when the input tic drains, shakes the death-cam (the
-        // "view shakes over a void" report). The corpse isn't predicting movement, so treat its velocity as zero
-        // for all render purposes: no sub-tic eye extrapolation and no velocity-driven view effects while dead.
+        // Corpse motion comes from server snapshots. Keep sub-tick input extrapolation
+        // and velocity-driven camera bob off so the falling death camera does not shake.
         // (net path has no MaxHealth, so dead = Health<=0 — but ONLY after the first spawn, so the pre-spawn
         // observer 0 doesn't engage the death-cam at the world origin.)
         // At intermission the server stamps RES_HEALTH = -2342 (QC FixIntermissionClient's first-phase sentinel),
@@ -15183,7 +15207,7 @@ public sealed partial class NetGame : Node3D
         // `this.velocity += CSQCPlayer_GetPredictionErrorV()`). It is normally ~0; after a smoothed correction —
         // above all a damage-knockback shove (Reconciler force smoothing) — it ramps the rendered velocity from the
         // old value up to the new over the smoothing window, so the view bob/sway and the sub-tic eye extrapolation
-        // below ease into the shove instead of the velocity snapping. Zeroed while dead (frozen corpse has no bob).
+        // below ease into the shove instead of the velocity snapping. Zeroed while dead (corpse has no bob).
         // Intermission: Base CSQCPlayer_SetCamera uses velocity '0 0 0' while `intermission` (unless
         // cl_movement_intermissionrunning), so the frozen player's last running speed doesn't bob/sway or
         // extrapolate the eye on the scoreboard.
@@ -15201,7 +15225,7 @@ public sealed partial class NetGame : Node3D
         // it slides parallel to walls/floors rather than poking through them, and the next real tic lands within a
         // few units of the extrapolated eye — so the error smoother never engages. Render-only: it does not touch
         // the authoritative predicted state, the input ring, or anything the server/reconciler sees. Suppressed
-        // while dead (viewVelocity is zeroed above) so the frozen corpse's death-fall speed can't bob the eye.
+        // while dead (viewVelocity is zeroed above) so the corpse's death-fall speed can't bob the eye.
         //
         // DIAGNOSTIC / quality toggle cl_movement_subtic_extrapolate (default 1 = current behaviour). This LINEAR
         // extrapolation ignores the sub-tic gravity/accel curve, and `_inputAccum` (the leftover < one tic) varies
@@ -15269,7 +15293,7 @@ public sealed partial class NetGame : Node3D
         var st = new Client.FirstPersonView.ViewState
         {
             OriginQuake = predicted,
-            VelocityQuake = viewVelocity, // zeroed while dead (see localDead above) so a frozen corpse has no bob/sway
+            VelocityQuake = viewVelocity, // zeroed while dead (see localDead above) so a corpse has no bob/sway
             // QC `view_angles += view_punchangle` (cl_player.qc): the recoil kick is added to the rendered VIEW
             // only — _viewAngles (the aim sent to the server) stays unpunched so shots still land on the crosshair.
             ViewAnglesQuake = _viewAngles + _client.PunchAngle,
@@ -15562,7 +15586,7 @@ public sealed partial class NetGame : Node3D
             () => new SkeletalParseBox(assets.ParseSkeletalModel(model, skin)),
             box =>
             {
-                if (box.Parse is null)
+                if (box?.Parse is null)
                 {
                     DeliverPlayerModel(pm, e, model, skin, null, forced);   // miss → fall-back attach, as before
                     return;
@@ -15608,7 +15632,7 @@ public sealed partial class NetGame : Node3D
         if (_streamer is { } streamer)
             cache.Schedule = (work, done) => streamer.Request(
                 () => new ThumbBox(work()),
-                box => done(box.Image),
+                box => done(box?.Image),
                 // LOW: a live player-model resolve must always beat browser art, in a co-editing session
                 // most of all.
                 VortexArena.Game.Client.BackgroundAssetStreamer.Priority.Low,

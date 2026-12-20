@@ -91,7 +91,7 @@ public partial class ScreenshotHook : Node
         if (img is null)
         {
             GD.PrintErr("[Screenshot] viewport image unavailable (running headless?).");
-            GetTree().Quit(1);
+            VortexArena.Main.Quit(GetTree(), 1);
             return;
         }
 
@@ -109,6 +109,6 @@ public partial class ScreenshotHook : Node
         else
             GD.PrintErr($"[Screenshot] SavePng('{path}') failed: {err}");
 
-        GetTree().Quit(err == Error.Ok ? 0 : 1);
+        VortexArena.Main.Quit(GetTree(), err == Error.Ok ? 0 : 1);
     }
 }

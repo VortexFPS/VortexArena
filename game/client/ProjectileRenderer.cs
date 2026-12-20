@@ -64,6 +64,8 @@ public partial class ProjectileRenderer : Node3D
 
     private readonly Dictionary<int, Visual> _visuals = new();
     private readonly Dictionary<PType, Stack<Visual>> _pool = new();
+    private readonly List<(GpuParticles3D Trail, float Remaining)> _tails = new();
+    private float _trailScale = 1f;
     private const int MaxPooledPerType = 16;
 
     /// <summary>Reused per-frame iteration buffer so <see cref="Process"/> never allocates a snapshot list.</summary>
@@ -211,7 +213,11 @@ public partial class ProjectileRenderer : Node3D
         else
         {
             trails = BuildTrails(desc, Coords.ToGodot(entity.Velocity));
-            foreach (GpuParticles3D tr in trails) root.AddChild(tr);
+            foreach (GpuParticles3D tr in trails)
+            {
+                tr.SpeedScale = _trailScale;
+                root.AddChild(tr);
+            }
         }
 
         OmniLight3D? light = (DynamicLights && desc.HasLight) ? BuildLight(desc) : null;
@@ -347,10 +353,7 @@ public partial class ProjectileRenderer : Node3D
                 continue;
             trail.Emitting = false;
             trail.Reparent(this, keepGlobalTransform: true);
-            float linger = (float)trail.Lifetime + 0.2f;
-            SceneTreeTimer t = GetTree().CreateTimer(linger);
-            GpuParticles3D trailRef = trail;
-            t.Timeout += () => { if (GodotObject.IsInstanceValid(trailRef)) trailRef.QueueFree(); };
+            _tails.Add((trail, (float)trail.Lifetime + 0.2f));
         }
 
         if (v.Poolable && GodotObject.IsInstanceValid(v.Root))
@@ -392,6 +395,25 @@ public partial class ProjectileRenderer : Node3D
     public void Process(float delta)
     {
         using var _projScope = VortexArena.Game.Client.FrameProfiler.Scope("proj"); // [profiling] projectile interp/spin
+        // Flight, trail segments and body roll share the same game-time step.
+        delta = ClientRenderTime.ScaleDelta(delta);
+
+        // GPU exhaust keeps simulating after impact. Scale both the emitter and its
+        // cleanup delay, even when the last projectile has left the scene.
+        bool scaleChanged = _trailScale != ClientRenderTime.Scale;
+        _trailScale = ClientRenderTime.Scale;
+        for (int i = _tails.Count - 1; i >= 0; i--)
+        {
+            var (trail, remaining) = _tails[i];
+            if (!GodotObject.IsInstanceValid(trail) || remaining <= delta)
+            {
+                if (GodotObject.IsInstanceValid(trail)) trail.QueueFree();
+                _tails.RemoveAt(i);
+                continue;
+            }
+            if (scaleChanged) trail.SpeedScale = _trailScale;
+            _tails[i] = (trail, remaining - delta);
+        }
         if (_visuals.Count == 0)
             return;
 
@@ -408,6 +430,14 @@ public partial class ProjectileRenderer : Node3D
                 continue;
             }
             if (!GodotObject.IsInstanceValid(v.Root))
+                continue;
+
+            if (scaleChanged)
+                foreach (GpuParticles3D trail in v.Trails)
+                    trail.SpeedScale = _trailScale;
+
+            // Even a zero-length prediction step can snap to a received snapshot.
+            if (delta == 0f)
                 continue;
 
             var zones = MapWarpzones ?? WarpzoneTrace.AmbientManager;
@@ -617,22 +647,8 @@ public partial class ProjectileRenderer : Node3D
         mat.ColorRamp = new GradientTexture1D { Gradient = ramp };
 
         var quad = new QuadMesh { Size = new Vector2(1f, 1f) };
-        var meshMat = new StandardMaterial3D
-        {
-            ShadingMode = BaseMaterial3D.ShadingModeEnum.Unshaded,
-            Transparency = BaseMaterial3D.TransparencyEnum.Alpha,
-            BlendMode = c.Additive ? BaseMaterial3D.BlendModeEnum.Add : BaseMaterial3D.BlendModeEnum.Mix,
-            BillboardMode = BaseMaterial3D.BillboardModeEnum.Particles,
-            BillboardKeepScale = true,
-            VertexColorUseAsAlbedo = true,
-            AlbedoColor = Colors.White,
-        };
-        if (sprite is not null)
-        {
-            meshMat.AlbedoTexture = DisplayFramebuffer.ForEngine(sprite);
-            meshMat.TextureFilter = BaseMaterial3D.TextureFilterEnum.Linear;
-        }
-        quad.Material = meshMat;
+        quad.Material = Particles.ParticleSprite.Create(
+            c.Additive ? BaseMaterial3D.BlendModeEnum.Add : BaseMaterial3D.BlendModeEnum.Mix, sprite);
         return (mat, quad);
     }
 
@@ -804,7 +820,7 @@ public partial class ProjectileRenderer : Node3D
                 // Apply the real particlefont atlas sprite when the effectinfo catalog is mounted.
                 // The sprite defines the particle SHAPE (smoke wisps for TR_ROCKET, sparkle dots for TR_NEXUIZPLASMA,
                 // fire blobs for fireball trails, etc.) while c.Color continues to tint it — matching the
-                // StandardMaterial3D formula: albedo_texture × albedo_color × vertex_color_from_ramp.
+                // sprite shader: texture × tint × vertex color from the ramp.
                 Texture2D? sprite = !string.IsNullOrEmpty(desc.TrailEffect)
                     ? Effects?.QueryTrailSprite(desc.TrailEffect)
                     : null;

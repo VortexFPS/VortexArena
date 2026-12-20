@@ -115,6 +115,50 @@ public class MapEntityFilterTests
         Assert.DoesNotContain(3, race);
     }
 
+    [Fact]
+    public void RotatingPatches_AreDrawnSeparately_WithoutDroppingTheirCollisionModels()
+    {
+        var patch = new BspModel(new(-40, -40, -48), new(40, 40, 16), 0, 1, 0, 0);
+        var bsp = new BspData
+        {
+            Models = new[] { default, patch, patch, patch, patch },
+            Entities = new IReadOnlyDictionary<string, string>[]
+            {
+                new Dictionary<string, string> { ["classname"] = "func_rotating", ["model"] = "*1" },
+                new Dictionary<string, string> { ["classname"] = "func_rotating", ["model"] = "*2" },
+                new Dictionary<string, string> { ["classname"] = "func_rotating", ["model"] = "*3", ["gametypefilter"] = "+rc" },
+                new Dictionary<string, string> { ["classname"] = "func_wall", ["model"] = "*4" },
+                new Dictionary<string, string> { ["classname"] = "func_rotating", ["model"] = "*5" },
+            },
+        };
+
+        var dropped = MapEntityFilter.DroppedSubmodels(bsp, Ctf);
+        var (excluded, rotating) = MapEntityFilter.SplitRotatingSubmodels(bsp, dropped);
+        Assert.Equal(new[] { 1, 2 }, rotating.Order());
+        Assert.Equal(new[] { 1, 2, 3 }, excluded!.Order());
+        Assert.Equal(3, Assert.Single(dropped));
+    }
+
+    [Fact]
+    public void RunningManCtf_BothHealpodPatchesBelongToRotatingModels()
+    {
+        using var vfs = new VirtualFileSystem();
+        if (!vfs.MountContentRoot(DataDir) || !vfs.Exists("maps/runningmanctf.bsp")) return;
+        BspData bsp = BspReader.Read(vfs.ReadBytes("maps/runningmanctf.bsp"));
+        var (excluded, rotating) = MapEntityFilter.SplitRotatingSubmodels(bsp, MapEntityFilter.DroppedSubmodels(bsp, Ctf));
+
+        var healpods = Enumerable.Range(0, bsp.Faces.Length)
+            .Where(i => bsp.Textures[bsp.Faces[i].TextureIndex].ShaderName == "textures/effects_healpod/healpod1_d")
+            .ToArray();
+        Assert.Equal(2, healpods.Length);
+        Assert.All(healpods, face =>
+        {
+            int owner = Assert.Single(rotating, i => face >= bsp.Models[i].FirstFace
+                && face < bsp.Models[i].FirstFace + bsp.Models[i].FaceCount);
+            Assert.Contains(owner, excluded!);
+        });
+    }
+
     // ---- collision builder honors the dropped set ----------------------------------------------------
 
     [Fact]

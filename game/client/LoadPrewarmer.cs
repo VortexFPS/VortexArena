@@ -411,7 +411,7 @@ internal sealed class LoadPrewarmer : IDisposable
             if (DisplayFramebuffer.Active)
                 _ = DisplayFramebuffer.InverseOutputTable();
             ShellCasings.PrimeFadeShader(PlayerSkinShader.Shader, PlayerSkinShader.ActiveCode);
-            EffectSystem.PrimeSharedShaders(_assets.WhiteTexture());
+            EffectSystem.PrimeSharedShaders();
             ProjectileRenderer.PrimeSharedResources();
             FakeShadowRenderer.PrimeShader();
             VignetteOverlay.PrimeShader();
@@ -709,19 +709,20 @@ internal sealed class LoadPrewarmer : IDisposable
                         BspTexture tex = bsp.Textures[ti];
                         if ((tex.SurfaceFlags & (Q3SurfaceFlags.NoDraw | Q3SurfaceFlags.Sky)) != 0)
                             continue;
-                        ShaderDef? def = _assets.GetShader(tex.ShaderName);
+                        string shaderName = tex.ShaderName ?? string.Empty;
+                        ShaderDef? def = _assets.GetShader(shaderName);
                         if (def is not null && (def.IsNoDraw || def.IsSky))
                             continue;
                         if (!hasWarpzone && (def?.Dp.Camera == true
-                            || (tex.ShaderName?.Contains("effects_warpzone", StringComparison.OrdinalIgnoreCase) ?? false)))
+                            || shaderName.Contains("effects_warpzone", StringComparison.OrdinalIgnoreCase)))
                             hasWarpzone = true;
                         bool lit = face.LightmapIndex >= 0 && (def is null || def.Stages.Count == 0 || HasLightmapStage(def));
                         if (!seenTexLightmapped.Add((ti, lit)))
                             continue;
-                        _assets.CollectWorldSurfaceTextures(tex.ShaderName, lit, mapTextures);
-                        _assets.CollectWorldSurfaceReflectCube(tex.ShaderName, reflectCubes);
-                        if (!lit && _queuedWorldMaterials.TryAdd(tex.ShaderName, 0))
-                            _mapWorldMaterials.Add(tex.ShaderName);
+                        _assets.CollectWorldSurfaceTextures(shaderName, lit, mapTextures);
+                        _assets.CollectWorldSurfaceReflectCube(shaderName, reflectCubes);
+                        if (!lit && _queuedWorldMaterials.TryAdd(shaderName, 0))
+                            _mapWorldMaterials.Add(shaderName);
                     }
                     if (hasWarpzone)
                         mapTextures.Add("textures/effects_warpzone/wavy_norm");
@@ -774,7 +775,8 @@ internal sealed class LoadPrewarmer : IDisposable
             {
                 if (!_stopping)
                     PreloadedWorldGeometry = MapLoader.PrepareWorldGeometry(
-                        bsp, _assets, mapName, droppedSubmodels, includeEmbeddedMonitors,
+                        bsp, _assets, mapName, MapEntityFilter.SplitRotatingSubmodels(bsp, droppedSubmodels).StaticExclusions,
+                        includeEmbeddedMonitors,
                         tessTol, cellSize,
                         getPreloadedLightmaps: () =>
                         {

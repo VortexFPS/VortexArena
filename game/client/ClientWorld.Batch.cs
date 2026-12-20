@@ -28,6 +28,7 @@ public partial class ClientWorld
     private sealed class StaticBatchPartRef
     {
         public EntityNode OwnerNode = null!;
+        public StaticBatchPartRef[] OwnerParts = null!;
         public MeshInstance3D MeshNode = null!;
         public Mesh Mesh = null!;
         public Transform3D LocalTransform;
@@ -61,9 +62,10 @@ public partial class ClientWorld
         public int LastCount = -1;
         public Vector3 LastAabbMin = new(float.PositiveInfinity, float.PositiveInfinity, float.PositiveInfinity);
         public Vector3 LastAabbMax = new(float.NegativeInfinity, float.NegativeInfinity, float.NegativeInfinity);
+        public float LastAabbPad;
         public bool Visible;
         public float CullRadius = 64f;
-        public readonly List<(StaticBatchPartRef Part, Transform3D WorldTransform)> Pending = new();
+        public readonly List<(StaticBatchPartRef Part, Transform3D WorldTransform, float ScaledRadius)> Pending = new();
     }
 
     private readonly Dictionary<StaticBatchKey, NativeStaticBatch> _nativeStaticBatches = new();
@@ -194,20 +196,19 @@ public partial class ClientWorld
                 Transform3D worldXform = part.IsIdentityLocal
                     ? nodeXform
                     : nodeXform * part.LocalTransform;
+                float sx2 = worldXform.Basis.Column0.LengthSquared();
+                float sy2 = worldXform.Basis.Column1.LengthSquared();
+                float sz2 = worldXform.Basis.Column2.LengthSquared();
+                float maxS2 = MathF.Max(sx2, MathF.Max(sy2, sz2));
+                float scaledRadius = maxS2 > 1.001f ? batch.CullRadius * MathF.Sqrt(maxS2) : batch.CullRadius;
                 if (useFrustum)
                 {
-                    Vector3 o = worldXform.Origin;
-                    float sx2 = worldXform.Basis.Column0.LengthSquared();
-                    float sy2 = worldXform.Basis.Column1.LengthSquared();
-                    float sz2 = worldXform.Basis.Column2.LengthSquared();
-                    float maxS2 = MathF.Max(sx2, MathF.Max(sy2, sz2));
-                    float r = (maxS2 > 1.001f ? batch.CullRadius * MathF.Sqrt(maxS2) : batch.CullRadius) + 4f;
-                    if (CameraFrustumCache.SphereOutsideGodot(o, r))
+                    if (CameraFrustumCache.SphereOutsideGodot(worldXform.Origin, scaledRadius + 4f))
                         continue;
                 }
                 if (batch.Pending.Count == 0)
                     _activeNativeBatches.Add(batch);
-                batch.Pending.Add((part, worldXform));
+                batch.Pending.Add((part, worldXform, scaledRadius));
             }
         }
 
@@ -220,7 +221,11 @@ public partial class ClientWorld
                 if (batch.Visible)
                 {
                     batch.Visible = false;
-                    RenderingServer.MultimeshSetVisibleInstances(batch.Rid, 0);
+                    if (batch.LastCount != 0)
+                    {
+                        RenderingServer.MultimeshSetVisibleInstances(batch.Rid, 0);
+                        batch.LastCount = 0;
+                    }
                     batch.Node.Visible = false;
                 }
                 continue;
@@ -228,17 +233,18 @@ public partial class ClientWorld
 
             ulong hash = (ulong)count * 1099511628211UL;
             Vector3 minP = batch.Pending[0].WorldTransform.Origin, maxP = minP;
+            float maxPad = batch.CullRadius;
             for (int i = 0; i < count; i++)
             {
-                (StaticBatchPartRef part, Transform3D t) = batch.Pending[i];
+                (StaticBatchPartRef part, Transform3D t, float scaledR) = batch.Pending[i];
                 if (!part.HiddenByBatch)
                 {
                     part.HiddenByBatch = true;
                     part.MeshNode.Visible = false;
-                    part.OwnerNode.SetBatchedByMultiMesh(true);
                 }
                 _batchedPartsCurr.Add(part);
 
+                if (scaledR > maxPad) maxPad = scaledR;
                 Vector3 o = t.Origin;
                 if (o.X < minP.X) minP.X = o.X; else if (o.X > maxP.X) maxP.X = o.X;
                 if (o.Y < minP.Y) minP.Y = o.Y; else if (o.Y > maxP.Y) maxP.Y = o.Y;
@@ -249,7 +255,11 @@ public partial class ClientWorld
                 hash = MixNativeBatchFloat(hash, t.Basis.Column0.X);
                 hash = MixNativeBatchFloat(hash, t.Basis.Column0.Y);
                 hash = MixNativeBatchFloat(hash, t.Basis.Column0.Z);
+                hash = MixNativeBatchFloat(hash, t.Basis.Column1.X);
                 hash = MixNativeBatchFloat(hash, t.Basis.Column1.Y);
+                hash = MixNativeBatchFloat(hash, t.Basis.Column1.Z);
+                hash = MixNativeBatchFloat(hash, t.Basis.Column2.X);
+                hash = MixNativeBatchFloat(hash, t.Basis.Column2.Y);
                 hash = MixNativeBatchFloat(hash, t.Basis.Column2.Z);
             }
 
@@ -282,14 +292,15 @@ public partial class ClientWorld
                 RenderingServer.MultimeshSetBuffer(batch.Rid, buf);
                 if (batch.LastCount != count)
                     RenderingServer.MultimeshSetVisibleInstances(batch.Rid, count);
-                float pad = batch.CullRadius;
                 if (minP.X < batch.LastAabbMin.X || minP.Y < batch.LastAabbMin.Y || minP.Z < batch.LastAabbMin.Z
-                    || maxP.X > batch.LastAabbMax.X || maxP.Y > batch.LastAabbMax.Y || maxP.Z > batch.LastAabbMax.Z)
+                    || maxP.X > batch.LastAabbMax.X || maxP.Y > batch.LastAabbMax.Y || maxP.Z > batch.LastAabbMax.Z
+                    || maxPad > batch.LastAabbPad)
                 {
                     // Inflate slightly so bobbing pickups never trigger per-frame CustomAabb writes.
-                    float extra = pad + 16f;
+                    float extra = maxPad + 16f;
                     batch.LastAabbMin = minP - new Vector3(16f, 16f, 16f);
                     batch.LastAabbMax = maxP + new Vector3(16f, 16f, 16f);
+                    batch.LastAabbPad = maxPad;
                     batch.Node.CustomAabb = new Aabb(
                         minP - new Vector3(extra, extra, extra),
                         (maxP - minP) + new Vector3(extra * 2f, extra * 2f, extra * 2f));
@@ -319,6 +330,14 @@ public partial class ClientWorld
         }
         for (int i = 0; i < _batchedPartsCurr.Count; i++)
             _batchedPartsCurr[i].HiddenByBatch = true;
+        // Only suppress EntityNode.Transform writes when EVERY mesh part of the entity is hidden by a batch;
+        // otherwise an unbatched sibling part (e.g. transparent submesh or singleton part) would stop moving.
+        for (int i = 0; i < _batchedPartsCurr.Count; i++)
+        {
+            StaticBatchPartRef curr = _batchedPartsCurr[i];
+            if (GodotObject.IsInstanceValid(curr.OwnerNode))
+                curr.OwnerNode.SetBatchedByMultiMesh(AllPartsBatched(curr.OwnerParts));
+        }
 
         _batchedPartsPrev.Clear();
         _batchedPartsPrev.AddRange(_batchedPartsCurr);
@@ -380,6 +399,7 @@ public partial class ClientWorld
             parts[i] = new StaticBatchPartRef
             {
                 OwnerNode = node,
+                OwnerParts = parts,
                 MeshNode = mi,
                 Mesh = mi.Mesh,
                 LocalTransform = local,
@@ -488,7 +508,11 @@ public partial class ClientWorld
             if (batch.Visible && GodotObject.IsInstanceValid(batch.Node))
             {
                 batch.Visible = false;
-                RenderingServer.MultimeshSetVisibleInstances(batch.Rid, 0);
+                if (batch.LastCount != 0)
+                {
+                    RenderingServer.MultimeshSetVisibleInstances(batch.Rid, 0);
+                    batch.LastCount = 0;
+                }
                 batch.Node.Visible = false;
             }
         }
@@ -506,6 +530,14 @@ public partial class ClientWorld
                 batch.Node.QueueFree();
         }
         _nativeStaticBatches.Clear();
+    }
+
+    private static bool AllPartsBatched(StaticBatchPartRef[] parts)
+    {
+        for (int i = 0; i < parts.Length; i++)
+            if (!parts[i].HiddenByBatch)
+                return false;
+        return true;
     }
 
     private static ulong MixNativeBatchFloat(ulong h, float v)

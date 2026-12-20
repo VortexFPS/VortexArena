@@ -60,9 +60,13 @@ public static class MapLoader
     /// Identifies one ArrayMesh surface. Faces are grouped by their texture (so each surface gets one
     /// material) AND their lightmap page (a lightmapped surface needs its page's texture baked into a
     /// per-page <see cref="ShaderMaterial"/>; faces that share a texture but land on different pages must
-    /// therefore split). Non-lightmapped faces all share <see cref="LightmapIndex"/> = -1.
+    /// therefore split). Keep water faces separate until WaterRenderer groups coplanar surfaces.
+    /// Solarium uses the same texture at different heights within a single cell.
     /// </summary>
-    internal readonly record struct SurfaceKey(int TextureIndex, int LightmapIndex);
+    internal readonly record struct SurfaceKey(int TextureIndex, int LightmapIndex, int WaterFace = -1)
+    {
+        public SurfaceKey MaterialKey => new(TextureIndex, LightmapIndex);
+    }
 
     /// <summary>
     /// Sentinel <see cref="SurfaceKey.LightmapIndex"/> for a q3map2 <i>vertex-lit</i> surface — a face with a
@@ -467,7 +471,7 @@ public static class MapLoader
             }
 
             int lm = LightmapKeyForFace(bsp, assets, face);
-            SurfaceBuilder sb = GetSurface(surfaces, face.TextureIndex, lm);
+            SurfaceBuilder sb = GetSurface(surfaces, face.TextureIndex, lm, IsWater(bsp, assets, face.TextureIndex) ? fi : -1);
             AppendPolygonFace(sb, bsp, face, fi);
         }
 
@@ -501,7 +505,8 @@ public static class MapLoader
                 BezierPatch.Tessellation? tess = tessResults[j];
                 if (tess is null)
                     continue;
-                SurfaceBuilder sb = GetSurface(surfaces, patchJobs[j].TexIndex, patchJobs[j].Lm);
+                SurfaceBuilder sb = GetSurface(surfaces, patchJobs[j].TexIndex, patchJobs[j].Lm,
+                    IsWater(bsp, assets, patchJobs[j].TexIndex) ? patchJobs[j].Fi : -1);
                 AppendTessellation(sb, tess, patchJobs[j].Fi);
             }
         }
@@ -551,7 +556,7 @@ public static class MapLoader
                         continue;
                     bool lightmapped = kv.Key.LightmapIndex >= 0 || kv.Key.LightmapIndex == AtlasLitKey;
                     bool vertexLit = kv.Key.LightmapIndex == VertexLitKey;
-                    surfaceJobs.Add((kv.Key, sb, lightmapped, lightmapped, vertexLit || !lightmapped));
+                    surfaceJobs.Add((kv.Key, sb, lightmapped, lightmapped || kv.Key.WaterFace >= 0, vertexLit || !lightmapped));
                 }
                 if (surfaceJobs.Count > startJob)
                     cellOrder.Add((cellKv.Key, startJob, surfaceJobs.Count - startJob));
@@ -635,8 +640,8 @@ public static class MapLoader
         var seen = new HashSet<SurfaceKey>();
         foreach (var cellKv in geom.Cells)
             foreach (SurfaceKey key in cellKv.Value.Keys)
-                if (key.LightmapIndex < 0 && key.TextureIndex > MegaKeyBase && seen.Add(key))
-                    result.Add(key);
+                if (key.LightmapIndex < 0 && key.TextureIndex > MegaKeyBase && seen.Add(key.MaterialKey))
+                    result.Add(key.MaterialKey);
 
         void CollectPortalFaces(List<int> faces, bool decor)
         {
@@ -828,7 +833,7 @@ public static class MapLoader
             }
 
             int lm = LightmapKeyForFace(bsp, assets, face);
-            SurfaceBuilder sb = GetSurface(surfaces, face.TextureIndex, lm);
+            SurfaceBuilder sb = GetSurface(surfaces, face.TextureIndex, lm, IsWater(bsp, assets, face.TextureIndex) ? fi : -1);
             AppendPolygonFace(sb, bsp, face, fi);
         }
 
@@ -871,7 +876,8 @@ public static class MapLoader
                 BezierPatch.Tessellation? tess = tessResults[j];
                 if (tess is null)
                     continue;
-                SurfaceBuilder sb = GetSurface(surfaces, patchJobs[j].TexIndex, patchJobs[j].Lm);
+                SurfaceBuilder sb = GetSurface(surfaces, patchJobs[j].TexIndex, patchJobs[j].Lm,
+                    IsWater(bsp, assets, patchJobs[j].TexIndex) ? patchJobs[j].Fi : -1);
                 AppendTessellation(sb, tess, patchJobs[j].Fi);
             }
         }
@@ -986,6 +992,7 @@ public static class MapLoader
         // One material per MERGED key, shared across every cell (same instance → shared GPU state).
         Material MaterialFor(SurfaceKey key)
         {
+            key = key.MaterialKey;
             if (materialCache.TryGetValue(key, out Material? mat))
                 return mat;
             bool lightmapped = key.LightmapIndex >= 0 || key.LightmapIndex == AtlasLitKey;
@@ -1020,8 +1027,8 @@ public static class MapLoader
             var seenKeys = new HashSet<SurfaceKey>();
             foreach (var cellKv in cells)
                 foreach (SurfaceKey key in cellKv.Value.Keys)
-                    if (!materialCache.ContainsKey(key) && seenKeys.Add(key))
-                        uniqueKeys.Add(key);
+                    if (!materialCache.ContainsKey(key.MaterialKey) && seenKeys.Add(key.MaterialKey))
+                        uniqueKeys.Add(key.MaterialKey);
 
             var missingKeys = new List<SurfaceKey>(uniqueKeys.Count);
             void RegisterResolvedMaterial(SurfaceKey key, Material mat)
@@ -1137,7 +1144,7 @@ public static class MapLoader
                             continue;
                         bool lightmapped = kv.Key.LightmapIndex >= 0 || kv.Key.LightmapIndex == AtlasLitKey;
                         bool vertexLit = kv.Key.LightmapIndex == VertexLitKey;
-                        surfaceJobs.Add((kv.Key, sb, lightmapped, lightmapped, vertexLit || (dpRules && !lightmapped)));
+                        surfaceJobs.Add((kv.Key, sb, lightmapped, lightmapped || kv.Key.WaterFace >= 0, vertexLit || (dpRules && !lightmapped)));
                     }
                     if (surfaceJobs.Count > startJob)
                         cellOrder.Add((cellKv.Key, startJob, surfaceJobs.Count - startJob));
@@ -1271,7 +1278,7 @@ public static class MapLoader
             if (surface.Indices.Count == 0 || surface.Positions.Count == 0)
                 continue;
             bool lightmapped = key.LightmapIndex >= 0;
-            PackSurface(mesh, surface, lightmapped, withTangents: lightmapped,
+            PackSurface(mesh, surface, lightmapped, withTangents: lightmapped || IsWater(bsp, assets, key.TextureIndex),
                 withColor: key.LightmapIndex == VertexLitKey || (assets.DarkPlacesRules && !lightmapped));
             mesh.SurfaceSetMaterial(mesh.GetSurfaceCount() - 1, ResolveSurfaceMaterial(bsp, assets, key, mapName, deluxe));
         }
@@ -1588,11 +1595,15 @@ public static class MapLoader
         return any ? mask : null;
     }
 
-    private static SurfaceBuilder GetSurface(Dictionary<SurfaceKey, SurfaceBuilder> surfaces, int texture, int lightmap)
+    private static bool IsWater(BspData bsp, AssetSystem assets, int texture)
+        => assets.DarkPlacesRules && (uint)texture < (uint)bsp.Textures.Length
+            && assets.GetShader(bsp.Textures[texture].ShaderName)?.Dp.Water is not null;
+
+    private static SurfaceBuilder GetSurface(Dictionary<SurfaceKey, SurfaceBuilder> surfaces, int texture, int lightmap, int waterFace = -1)
     {
         // LightmapKeyForFace already returns the canonical key (>=0 page slot, -1 unlit, or VertexLitKey),
         // so pass it through verbatim — do NOT collapse negatives, that would merge vertex-lit with unlit.
-        var key = new SurfaceKey(texture, lightmap);
+        var key = new SurfaceKey(texture, lightmap, waterFace);
         if (!surfaces.TryGetValue(key, out var sb))
         {
             sb = new SurfaceBuilder();
@@ -2525,7 +2536,7 @@ public static class MapLoader
             if (atlas is not null && kv.Key.LightmapIndex >= 0
                 && atlas.PageUv.TryGetValue(kv.Key.LightmapIndex, out var pageUv))
             {
-                targetKey = new SurfaceKey(kv.Key.TextureIndex, AtlasLitKey);
+                targetKey = kv.Key with { LightmapIndex = AtlasLitKey };
                 uv = pageUv;
             }
 
@@ -3789,7 +3800,7 @@ public static class MapLoader
                 // DP fog string: "<density> <r> <g> <b> [alpha] [start] [end] [...]" (density first, then
                 // colour 0..1, then max-opacity alpha, then the start/end distances). See cl_parse.c (sscanf)
                 // + gl_rmain.c R_BuildFogTexture.
-                var parts = fog.Split((char[])null, StringSplitOptions.RemoveEmptyEntries);
+                var parts = fog.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
                 if (parts.Length >= 1)
                 {
                     hasFog = true;
@@ -3874,6 +3885,7 @@ public static class MapLoader
         env.FogEnabled = true;
         env.FogLightColor = colour;
         env.FogDensity = godotDensity;
+        Client.Particles.ParticleFog.SetMapCurve(env, density, alpha, start, fogrange);
         // Don't fully drown the skybox in fog — DP fogs the sky only partially; keep the horizon readable.
         env.FogSkyAffect = 0.5f;
         GD.Print($"[MapLoader] fog: density {density:0.####} alpha {alpha:0.##} start {start:0} " +
@@ -3898,7 +3910,7 @@ public static class MapLoader
 
     private static NVec3 ParseVec3(string s)
     {
-        var parts = s.Split((char[])null, StringSplitOptions.RemoveEmptyEntries);
+        var parts = s.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
         float x = parts.Length > 0 ? ParseFloat(parts[0]) : 0f;
         float y = parts.Length > 1 ? ParseFloat(parts[1]) : 0f;
         float z = parts.Length > 2 ? ParseFloat(parts[2]) : 0f;

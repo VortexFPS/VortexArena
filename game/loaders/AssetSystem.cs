@@ -2632,22 +2632,17 @@ public sealed class AssetSystem
         // real blue channel (DXT1 opaque / DXT5 with alpha / BC7), so a compressed _norm stays correct, just
         // lower quality than BC5 would be. Switching to CompressSource.Normal requires teaching those three
         // shaders to reconstruct Z first (the notes' option E).
-        Image.CompressSource src = Image.CompressSource.Generic;
         Image.CompressMode target = mode >= 2 ? Image.CompressMode.Bptc : Image.CompressMode.S3Tc;
 
         // (BC5 normals 2026-08-02) The Normal category now takes the industry path when the S3TC/RGTC
-        // encoder exists: CompressSource.Normal routes to two-channel BC5 (each channel independently
-        // block-coded — far better normal gradients than any color codec), and the consuming shaders
-        // reconstruct Z behind `norm_rg` (set from the IsRgTexture registry at bind time). The July failure
-        // mode — BC5 with shaders that read .z directly — is exactly what that flag closes. Without the
-        // encoder (unpatched template) normals fall through with everything else to BC7-Generic, which keeps
-        // a real blue channel and needs no flag.
+        // encoder exists: CompressFromChannels(UsedChannels.Rg) routes to two-channel BC5 (each channel
+        // independently block-coded — far better normal gradients than any color codec), and the consuming
+        // shaders reconstruct Z behind `norm_rg` (set from the IsRgTexture registry at bind time). The July
+        // failure mode — BC5 with shaders that read .z directly — is exactly what that flag closes. Without
+        // the encoder (unpatched template) normals fall through with everything else to BC7-Generic, which
+        // keeps a real blue channel and needs no flag.
         bool normalMap = TextureCategories.Classify(vpath) == TexCategory.Normal
                          && target == Image.CompressMode.S3Tc && S3tcEncoderAvailable();
-        if (normalMap)
-        {
-            src = Image.CompressSource.Normal;
-        }
 
         // (2026-08-02) S3TC availability is a BUILD property, not a given: Godot's etcpak module registers the
         // BC/ETC ENCODERS under `#ifdef TOOLS_ENABLED` (modules/etcpak/register_types.cpp, verified at

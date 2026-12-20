@@ -105,6 +105,31 @@ public class MasterServerLinkTests
         Assert.Equal("v6", hostname);
     }
 
+    [Fact]
+    public void Timed_browser_accepts_master_list_only_from_a_queried_endpoint()
+    {
+        using var master = new System.Net.Sockets.UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
+        using var other = new System.Net.Sockets.UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
+        using var browser = new ServerBrowserLink();
+        var listed = new List<(IPAddress ip, int port)>();
+        browser.ServerListReceived += servers => listed.AddRange(servers);
+        master.Client.ReceiveTimeout = 2000;
+        browser.RequestServers((IPEndPoint)master.Client.LocalEndPoint!, "Xonotic", 3);
+        IPEndPoint? client = null;
+        master.Receive(ref client);
+        byte[] list = BuildGetServersResponse(("127.0.0.1", 26000));
+
+        other.Send(list, client);
+        Assert.True(SpinWait.SpinUntil(() => browser.HasPendingReplies, 2000));
+        browser.Poll();
+        Assert.Empty(listed);
+
+        master.Send(list, client);
+        Assert.True(SpinWait.SpinUntil(() => browser.HasPendingReplies, 2000));
+        browser.Poll();
+        Assert.Equal((IPAddress.Loopback, 26000), Assert.Single(listed));
+    }
+
     private static byte[] BuildGetServersResponse(params (string ip, int port)[] servers)
     {
         var bytes = new List<byte>();

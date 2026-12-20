@@ -96,7 +96,8 @@ public static class TriggerTouch
         Vector3 areaMax = (mover.Origin + mover.Maxs) + Vector3.One;
 
         // Single zero-alloc pass over Api.Entities.All rejecting non-triggers by Solid before touching ClassName.
-        var all = Api.Entities.All;
+        if (Api.Entities?.All is not { } all)
+            return;
         int count = all.Count;
         for (int i = 0; i < count; i++)
         {
@@ -151,7 +152,8 @@ public static class TriggerTouch
         Vector3 areaMin = mins - Vector3.One;
         Vector3 areaMax = maxs + Vector3.One;
 
-        var all = Api.Entities.All;
+        if (Api.Entities?.All is not { } all)
+            return;
         int count = all.Count;
         for (int i = 0; i < count; i++)
         {

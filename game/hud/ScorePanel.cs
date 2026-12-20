@@ -416,7 +416,7 @@ public partial class ScorePanel : HudPanel
         foreach (TeamScore t in _teamScores) { if (t.IsLocal) local = t; else others.Add(t); }
 
         if (LeadingCell(local)) DrawHighlight(bigCell);
-        DrawAspectString(bigCell, local.Score, TeamColor(local.Team));
+        DrawAspectString(bigCell, local.Score ?? "", TeamColor(local.Team));
 
         float smallH = size.Y / 3f;
         for (int i = 0; i < others.Count; i++)

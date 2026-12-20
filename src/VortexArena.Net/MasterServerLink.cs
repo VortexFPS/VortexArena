@@ -11,9 +11,8 @@ namespace VortexArena.Net;
 /// <see cref="UdpClient"/> and uses the tested byte codec in <see cref="MasterServerProtocol"/>; the parsing is
 /// pure, so this layer is just send + non-blocking receive + dispatch.
 ///
-/// Godot-free (BCL sockets), so both the dedicated server (heartbeat + answer getinfo) and the client browser
-/// (query masters, ping servers) share it. Drive it by calling <see cref="Poll"/> each frame to dispatch
-/// received datagrams to the events.
+/// Drive the dedicated server's heartbeats and getinfo responses by calling <see cref="Poll"/> each frame.
+/// For browser ping measurements use <see cref="ServerBrowserLink"/>, which timestamps arrivals between frames.
 /// </summary>
 public sealed class MasterServerLink : IDisposable
 {
@@ -45,12 +44,6 @@ public sealed class MasterServerLink : IDisposable
     /// How many datagrams one <see cref="Poll"/> will drain. BUDGETED: an unauthenticated UDP flood (rcon
     /// getchallenge spam, master noise) would otherwise pin the calling thread inside the drain and stop the
     /// sim from ticking at all. Anything left over is read next frame — the socket buffer is the queue.
-    ///
-    /// <para>A CLIENT-side browser link raises this a long way, because there the leftovers are not a backlog
-    /// to work through later but measurement error: the browser times a server's ping from when it sent the
-    /// probe to when it reads the reply, so a reply that waits several frames for a drain slot reports the
-    /// queue depth rather than the round trip. A browser link only ever receives answers to probes it sent,
-    /// so there is no flood for the low budget to protect it from.</para>
     /// </summary>
     public int MaxPacketsPerPoll { get; set; } = 64;
 

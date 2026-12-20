@@ -149,7 +149,7 @@ public partial class WeaponsPanel : HudPanel
 
     public override bool NeedsRedraw()
     {
-        if (Player is null)
+        if (Player is not { } player)
         {
             if (!_nrHas || !_nrNull)
             {
@@ -186,9 +186,9 @@ public partial class WeaponsPanel : HudPanel
             }
         }
 
-        WepSet owned = Player.OwnedWeaponSet;
+        WepSet owned = player.OwnedWeaponSet;
         string? sel = SelectedNetName();
-        bool infinite = InfiniteAmmo || Player.UnlimitedAmmo;
+        bool infinite = InfiniteAmmo || player.UnlimitedAmmo;
         int ammoHash = 0;
         if (!infinite && CvarF("ammo", 0f) != 0f)
         {
@@ -197,7 +197,7 @@ public partial class WeaponsPanel : HudPanel
             {
                 Weapon w = weapons[i];
                 if (w is not null && w.Impulse >= 0 && owned.Has(w) && w.AmmoType != ResourceType.None)
-                    ammoHash = (ammoHash * 31) ^ (int)Player.GetResource(w.AmmoType);
+                    ammoHash = (ammoHash * 31) ^ (int)player.GetResource(w.AmmoType);
             }
         }
 
@@ -290,7 +290,7 @@ public partial class WeaponsPanel : HudPanel
 
         // ---- which weapons to draw + table layout ----
         string selected = SelectedNetName() ?? "";
-        WepSet owned = Player.OwnedWeaponSet;
+        WepSet owned = Player?.OwnedWeaponSet ?? default;
 
         // Build the ordered cell list (QC weaponorder: impulse>=0, skip hidden when ghosting, honor onlyowned).
         _cells.Clear();

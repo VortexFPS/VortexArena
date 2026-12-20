@@ -58,7 +58,7 @@ public partial class BackgroundAssetStreamer : Node
     private readonly object _lock = new();
     private readonly List<(Priority Prio, long Seq, Action Build, string? Label)> _ready = new(); // off-thread done, awaiting main build
     private long _seq;
-    private int _inFlight; // off-thread phases still running (diagnostics)
+    private bool _exited;
 
     /// <summary>
     /// Queue an asset for streaming: run <paramref name="offThread"/> on the worker lane, then hand its result to
@@ -68,7 +68,7 @@ public partial class BackgroundAssetStreamer : Node
     /// frame can be read as "this is the frame the model build landed on".
     /// </summary>
     /// <remarks>
-    /// <paramref name="onMain"/> receives <c>T?</c> and is invoked EXACTLY ONCE per request, including when
+    /// <paramref name="onMain"/> receives <c>T?</c> and is invoked once per request while the owner is live, including when
     /// the worker returned null or threw. It used to be skipped in those cases, which reads as a harmless
     /// drop and is not: MenuAssetWarmer chains its entire queue through these callbacks with one unit in
     /// flight, so one throwing worker stranded every remaining model, texture and sound — silently, with no
@@ -78,7 +78,6 @@ public partial class BackgroundAssetStreamer : Node
     public void Request<T>(Func<T?> offThread, Action<T?> onMain, Priority priority = Priority.Low,
         string? label = null) where T : class
     {
-        Interlocked.Increment(ref _inFlight);
         long seq = Interlocked.Increment(ref _seq);
         PostWork(priority, seq, () =>
         {
@@ -93,9 +92,19 @@ public partial class BackgroundAssetStreamer : Node
             // sound with no completion log and no error naming the warm. A caller that cannot use a null
             // result should check for it; silently never calling back is not a contract anyone can build on.
             lock (_lock)
-                _ready.Add((priority, seq, () => onMain(result), label));
-            Interlocked.Decrement(ref _inFlight);
+                if (!_exited && !IsShuttingDown)
+                    _ready.Add((priority, seq, () => onMain(result), label));
         });
+    }
+
+    // This instance belongs to one menu or match. Other streamers can still use the lane.
+    public override void _ExitTree()
+    {
+        lock (_lock)
+        {
+            _exited = true;
+            _ready.Clear();
+        }
     }
 
     public override void _Process(double delta)
@@ -181,7 +190,7 @@ public partial class BackgroundAssetStreamer : Node
     //  buffer demand, and honours Priority for the OFF-thread phase too (a live player-model job
     //  overtakes queued idle-warm work; Task.Run ran them all at once). The lane is process-wide and
     //  outlives the per-session streamer NODES — like the thread pool it replaces; idle workers park in
-    //  Monitor.Wait and, being background threads, never block process exit.
+    //  Monitor.Wait until the application root stops the lane and joins all workers.
     // -------------------------------------------------------------------------------------------------
 
     /// <summary>Worker-lane width: enough for a load-time texture wave to overlap the main thread's build
@@ -221,7 +230,7 @@ public partial class BackgroundAssetStreamer : Node
         int want = count <= 0 ? DefaultWorkerCount : Math.Clamp(count, 1, 64);
         lock (WorkGate)
         {
-            if (want == WorkerCount)
+            if (IsShuttingDown || want == WorkerCount)
                 return;
             WorkerCount = want;
             if (Workers.Count == 0)
@@ -287,10 +296,41 @@ public partial class BackgroundAssetStreamer : Node
     private static int _highQueued;
     private static ThreadPriority _lanePriority = ThreadPriority.BelowNormal;
 
+    private static volatile bool _shuttingDown;
+    internal static bool IsShuttingDown => _shuttingDown;
+    private static int _activeJobs;
+
+    // Used by the headless lifecycle probe to quit during real work instead of sleeping
+    // for an assumed load time. Counts the shared lane, including menu preloading.
+    public int ActiveJobCount() => Volatile.Read(ref _activeJobs);
+
+    /// <summary>Only the application root stops the shared lane. Join outside WorkGate so a
+    /// finishing job can release the gate and exit before Godot finalizes its resources.</summary>
+    public static void BeginShutdown()
+    {
+        Thread[] workers;
+        int active;
+        lock (WorkGate)
+        {
+            _shuttingDown = true;
+            WorkQueue.Clear();
+            _highQueued = 0;
+            active = _activeJobs;
+            workers = Workers.ToArray();
+            Monitor.PulseAll(WorkGate);
+        }
+        foreach (Thread worker in workers)
+            worker.Join();
+        if (workers.Length != 0)
+            GD.Print($"[Streamer] joined {workers.Length} workers ({active} active at shutdown)");
+    }
+
     private static void PostWork(Priority priority, long seq, Action work)
     {
         lock (WorkGate)
         {
+            if (_shuttingDown)
+                return;
             while (Workers.Count < WorkerCount)
                 StartWorker();
             WorkQueue.Add((priority, seq, work));
@@ -311,7 +351,7 @@ public partial class BackgroundAssetStreamer : Node
                     // Retire only while IDLE and only while over-wide: a shrink never interrupts a job, it just
                     // stops a parked worker from waiting again. Removing itself here is what keeps Workers the
                     // set of threads that EXIST rather than the width last requested.
-                    if (Workers.Count > WorkerCount)
+                    if (_shuttingDown || Workers.Count > WorkerCount)
                     {
                         Workers.Remove(Thread.CurrentThread);
                         return;
@@ -331,11 +371,13 @@ public partial class BackgroundAssetStreamer : Node
                 work = WorkQueue[best].Work;
                 if (WorkQueue[best].Prio == Priority.High) { _highQueued--; RetuneLanePriority(); }
                 WorkQueue.RemoveAt(best);
+                Interlocked.Increment(ref _activeJobs);
             }
             // The posted body handles its own exceptions (Request wraps offThread); this guard only keeps a
             // worker alive if the bookkeeping itself ever throws.
             try { work(); }
             catch (Exception ex) { GD.PrintErr($"[Streamer] worker job failed: {ex.Message}"); }
+            finally { Interlocked.Decrement(ref _activeJobs); }
         }
     }
 }

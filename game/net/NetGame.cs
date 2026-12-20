@@ -963,7 +963,7 @@ public sealed partial class NetGame : Node3D
         //     spawn points + gameplay entities (jump-pads/items/doors) — without these a player would spawn at
         //     the world origin with no items. Reuse the menu's shared cvar store via the config reader so the
         //     server reads authentic balance/physics; a bare CLI host (no preloaded store) loads them too. ---
-        System.Collections.Generic.IReadOnlyList<EntityDict>? mapEntities = bsp is not null ? BuildEntityDicts(bsp) : null;
+        System.Collections.Generic.IReadOnlyList<EntityDict>? mapEntities = bsp is not null ? EntityDict.FromBsp(bsp) : null;
 
         // Resolve the threading decision NOW — before the world is built — because it selects the CVAR-STORE MODEL,
         // and the worker/gate setup further below must agree with that choice (so it's decided once, here).
@@ -1876,10 +1876,8 @@ public sealed partial class NetGame : Node3D
 
     /// <summary>
     /// Boot a minimal ambient engine facade for a PURE CLIENT so the prediction sim has a world to trace
-    /// against before/while connected. We use a flat floor: a remote client does not yet replicate the
-    /// server's real map collision (that needs the map name in the handshake + a client-side BSP load — a
-    /// follow-up). Prediction, the camera, input and remote-entity rendering all work over this floor; only
-    /// the local player's collision against real geometry is approximate until that lands.
+    /// against until the handshake identifies the map. LoadClientMapFromServer replaces the
+    /// temporary floor with the BSP and registers live brush collision before input replay.
     /// </summary>
     private void BootClientFacade()
     {
@@ -2358,10 +2356,32 @@ public sealed partial class NetGame : Node3D
         // no geometry). Reuses the SAME BSP + gametype submodel filter the collision was built from — render and
         // collision MUST agree (GameDemo.cs:134/181). The map name resolves external lm_NNNN lightmaps.
         IReadOnlySet<int>? scriptedSubmodels = SetupMapBgm(_bsp);
+        // Compile each entity-owned mesh once. Exclude its face range from static cells,
+        // PVS and occluders even while the entity is absent (e.g. a broken wall).
+        var separate = BrushSnapshot.EntityModels(_bsp);
+        var brushes = new MapBrushModels();
+        using (LoadTimeline.Phase("map.brushes"))
+        foreach (int index in separate)
+        {
+            if (_droppedSubmodels?.Contains(index) == true || scriptedSubmodels?.Contains(index) == true)
+                continue;
+            if (MapLoader.BuildInlineMapModel(_bsp, _assets.Assets, _map, index) is { } mesh)
+                brushes.Add(index, mesh);
+        }
+        if (scriptedSubmodels is not null) separate.UnionWith(scriptedSubmodels);
         using (LoadTimeline.Phase("map.build"))
-            _mapRoot = MapLoader.BuildMap(_bsp, _assets.Assets, _map, _droppedSubmodels, scriptedSubmodels,
+            _mapRoot = MapLoader.BuildMap(_bsp, _assets.Assets, _map, _droppedSubmodels, separate,
                 includeEmbeddedMonitors: !_isListenServer);
         AddChild(_mapRoot);
+        if (_client is not null && brushes.Count != 0)
+        {
+            _mapRoot.AddChild(brushes);
+            _client.BrushesChanged += brushes.Sync;
+            brushes.Sync(_client.BrushModels);
+            GD.Print($"[MapLoader] '{_map}' built {brushes.Count} inline meshes for snapshot rendering.");
+        }
+        else
+            brushes.Free();
         if (_bgmModels is not null)
             _mapRoot.AddChild(_bgmModels);
 
@@ -2451,8 +2471,10 @@ public sealed partial class NetGame : Node3D
                 if (!int.TryParse(entity.Model.AsSpan(1), out int submodel) || submodel <= 0 || submodel >= bsp.Models.Length
                     || _droppedSubmodels?.Contains(submodel) == true || submodels.Contains(submodel))
                     continue;
-                mesh = MapLoader.BuildInlineMapModel(bsp, _assets.Assets, _map, submodel);
-                if (mesh is not null) submodels.Add(submodel);
+                if (MapLoader.BuildInlineMapModel(bsp, _assets.Assets, _map, submodel) is not { } geometry)
+                    continue;
+                mesh = MapLoader.InlineInstance(geometry);
+                submodels.Add(submodel);
             }
             else
             {
@@ -13769,46 +13791,6 @@ public sealed partial class NetGame : Node3D
         return null;
     }
 
-    /// <summary>
-    /// Convert the BSP entity lump (a list of key/value dicts) into the <see cref="EntityDict"/> list the
-    /// <see cref="GameWorld"/> constructor takes, so the server's spawn loop (QC the entity-lump →
-    /// spawnfunc_CLASSNAME) mints the map's spawn points, jump-pads, items, doors, etc. Origin/angles are
-    /// parsed into the struct's first-class fields (the world reads them there); every key (incl. origin/angles)
-    /// is also kept in <see cref="EntityDict.Fields"/> for the generic spawnfunc field reads.
-    /// </summary>
-    private static System.Collections.Generic.List<EntityDict> BuildEntityDicts(VortexArena.Formats.Bsp.BspData bsp)
-    {
-        var list = new System.Collections.Generic.List<EntityDict>(bsp.Entities.Count);
-        foreach (System.Collections.Generic.IReadOnlyDictionary<string, string> dict in bsp.Entities)
-        {
-            if (!dict.TryGetValue("classname", out string? cls) || string.IsNullOrEmpty(cls))
-                continue;
-            var ed = new EntityDict
-            {
-                ClassName = cls,
-                Origin = ParseVec(dict, "origin"),
-                Angles = ParseVec(dict, "angles"),
-            };
-            foreach (System.Collections.Generic.KeyValuePair<string, string> kv in dict)
-                ed.Fields[kv.Key] = kv.Value;
-            list.Add(ed);
-        }
-        return list;
-    }
-
-    private static NVec3 ParseVec(System.Collections.Generic.IReadOnlyDictionary<string, string> f, string key)
-    {
-        if (!f.TryGetValue(key, out string? s) || string.IsNullOrWhiteSpace(s))
-            return NVec3.Zero;
-        string[] p = s.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
-        if (p.Length < 3) return NVec3.Zero;
-        return new NVec3(ParseF(p[0]), ParseF(p[1]), ParseF(p[2]));
-    }
-
-    private static float ParseF(string s)
-        => float.TryParse(s, System.Globalization.NumberStyles.Float,
-            System.Globalization.CultureInfo.InvariantCulture, out float v) ? v : 0f;
-
     /// <summary>The VFS vpaths a configured map name is probed at (bare → maps/, +.bsp) — mirrors GameDemo.</summary>
     private static System.Collections.Generic.IEnumerable<string> MapVPathCandidates(string mapPath)
     {
@@ -14119,8 +14101,15 @@ public sealed partial class NetGame : Node3D
             es.SetCollisionWorld(built.World);
             es.Pvs = new VortexArena.Formats.Bsp.BspPvs(bsp);
             BspCollisionBuilder.RegisterSubmodels(built.Submodels, es.ModelsImpl);
-            if (_shownamesLayer is not null)
-                _shownamesLayer.RemoteCollision = new(built.World, es.ModelsImpl);
+            // Only the pure client needs mirrors. The listen server already has live
+            // brush entities, and duplicating them would block a door at its old pose.
+            if (_client is not null)
+            {
+                var bounds = System.Linq.Enumerable.ToDictionary(built.Submodels, m => m.Name, m => (m.Mins, m.Maxs));
+                var collision = new RemoteBrushCollision(es.Entities, bounds);
+                _client.BrushesChanged += collision.Sync;
+                collision.Sync(_client.BrushModels);
+            }
         }
 
         // (2) Render the worldmodel + PVS entity-cull + particle/decal collision (the same path the listen server

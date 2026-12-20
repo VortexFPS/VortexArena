@@ -159,7 +159,8 @@ public static class NetProtocol
     /// v31: snapshot solid inline brush poses for client presentation collision.
     /// v32: radar-link snapshots have a sequence shared by reliable clears and best-effort updates.
     /// v33: entity scale uses its own delta bit alongside countdown indicators.
-    public const uint ProtocolVersion = 33;
+    /// v34: inline brushes are rendered from snapshots, including non-solid BrushModel entities.
+    public const uint ProtocolVersion = 34;
 
     /// <summary>Ordered, reliable ENet channel — handshake, spawns/removes, notifications, scores.</summary>
     public const int ReliableChannel = 0;

@@ -542,7 +542,9 @@ namespace VortexArena.Common.Gameplay
             }
             else
             {
-                e.MoveDir = QMath.Forward(e.Angles);
+                e.MoveDir = e.Angles == new Vector3(-90, 0, 0) ? Vector3.UnitZ
+                    : e.Angles == new Vector3(90, 0, 0) ? -Vector3.UnitZ
+                    : QMath.Forward(e.Angles);
             }
             e.Angles = Vector3.Zero;
         }
@@ -576,8 +578,46 @@ namespace VortexArena.Common.Gameplay
             e.Solid = Solid.Bsp;
             e.MoveType = MoveType.Push;
             if (Api.Services is not null && !string.IsNullOrEmpty(e.Model))
+            {
                 Api.Entities.SetModel(e, e.Model);
+                ApplyRotationBounds(e);
+            }
             return true;
+        }
+
+        /// <summary>ApplyMinMaxScaleAngles in subs.qc. Cover the entire turn in the area grid,
+        /// while the narrow phase continues to test the original local brush planes.</summary>
+        internal static void ApplyRotationBounds(Entity e)
+        {
+            // Turning trains start at rest and may pitch once the next path corner is known.
+            Vector3 spin = e.PlatMoveTurn ? Vector3.UnitX : e.AVelocity;
+            if (e.Angles == Vector3.Zero && spin == Vector3.Zero) return;
+            var (mins, maxs) = RotationBounds(e.Mins, e.Maxs, e.Angles, spin);
+            SetSize(e, mins, maxs);
+        }
+
+        public static (Vector3 Mins, Vector3 Maxs) RotationBounds(Vector3 mins, Vector3 maxs, Vector3 angles, Vector3 angularVelocity)
+        {
+            if (angles == Vector3.Zero && angularVelocity == Vector3.Zero) return (mins, maxs);
+            Vector3 extent = Vector3.Max(Vector3.Abs(mins), Vector3.Abs(maxs));
+            if (angles.X != 0 || angles.Z != 0 || angularVelocity.X != 0 || angularVelocity.Z != 0)
+            {
+                var radius = new Vector3(extent.Length());
+                return (-radius, radius);
+            }
+            else
+            {
+                float radius = new Vector2(extent.X, extent.Y).Length();
+                return (new Vector3(-radius, -radius, mins.Z), new Vector3(radius, radius, maxs.Z));
+            }
+        }
+
+        /// <summary>A reversal or round reset must also cancel a pending bezier arrival.</summary>
+        internal static void CancelController(Entity e)
+        {
+            if (e.MoveController is not { } controller) return;
+            e.MoveController = null;
+            RemoveEntity(controller);
         }
 
         // ====================================================================
@@ -593,6 +633,7 @@ namespace VortexArena.Common.Gameplay
         /// </summary>
         public static void CalcMove(Entity e, Vector3 dest, SpeedType speedType, float speed, EntityThink onArrive)
         {
+            CancelController(e);
             e.Think1 = onArrive;
             e.FinalDest = dest;
             e.Think = CalcMoveDone;
@@ -631,6 +672,7 @@ namespace VortexArena.Common.Gameplay
         /// </summary>
         public static void CalcMoveBezier(Entity e, Vector3 control, Vector3 dest, SpeedType speedType, float speed, EntityThink onArrive)
         {
+            CancelController(e);
             e.Think1 = onArrive;
             e.FinalDest = dest;
             e.Think = CalcMoveDone;
@@ -648,13 +690,6 @@ namespace VortexArena.Common.Gameplay
                 e.Velocity = Vector3.Zero;
                 e.NextThink = e.LTime + 0.1f;
                 return;
-            }
-
-            // Replace any in-flight controller so changing target midway isn't glitchy (QC delete()).
-            if (e.MoveController is not null)
-            {
-                RemoveEntity(e.MoveController);
-                e.MoveController = null;
             }
 
             Entity ctl = Api.Services is not null ? Api.Entities.Spawn() : new Entity();
@@ -725,6 +760,13 @@ namespace VortexArena.Common.Gameplay
             Entity own = ctl.Owner!;
             float dt = FrameTime();
             float now = Now();
+            if (dt <= 0)
+            {
+                // A map can fire targets before the first server tick publishes its frame time.
+                // Schedule the initial sample on that tick without dividing by zero.
+                ctl.NextThink = MathF.BitIncrement(now);
+                return;
+            }
 
             if (now < ctl.AnimEndTime)
             {

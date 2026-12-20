@@ -92,7 +92,7 @@ public sealed partial class MapBgmModels : Node3D
 
     // GeometryInstance3D.Transparency is Forward+-only. Use per-model material variants so authored
     // opacity also works with Compatibility and does not modify materials shared with the map.
-    private sealed class ModelFade
+    internal sealed class ModelFade
     {
         private static readonly StringName AlphaUniform = "map_bgm_alpha";
         private static readonly Regex ShaderTokens = new(

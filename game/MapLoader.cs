@@ -431,8 +431,8 @@ public static class MapLoader
         return root;
     }
 
-    /// <summary>Mesh for a scripted inline entity, in the BSP model's local coordinates.</summary>
-    internal static MeshInstance3D? BuildInlineMapModel(BspData bsp, AssetSystem assets, string mapName, int modelIndex)
+    /// <summary>Shared mesh in the BSP model's local coordinates. Apply the entity pose exactly once.</summary>
+    internal static ArrayMesh? BuildInlineMapModel(BspData bsp, AssetSystem assets, string mapName, int modelIndex)
     {
         BspModel model = bsp.Models[modelIndex];
         var surfaces = new Dictionary<SurfaceKey, SurfaceBuilder>();
@@ -464,12 +464,14 @@ public static class MapLoader
                 withColor: key.LightmapIndex == VertexLitKey || (assets.DarkPlacesRules && !lightmapped));
             mesh.SurfaceSetMaterial(mesh.GetSurfaceCount() - 1, ResolveSurfaceMaterial(bsp, assets, key, mapName, deluxe));
         }
-        return mesh.GetSurfaceCount() == 0 ? null : new MeshInstance3D
-        {
-            Mesh = mesh,
-            CastShadow = GeometryInstance3D.ShadowCastingSetting.Off,
-        };
+        return mesh.GetSurfaceCount() == 0 ? null : mesh;
     }
+
+    internal static MeshInstance3D InlineInstance(ArrayMesh mesh) => new()
+    {
+        Mesh = mesh,
+        CastShadow = GeometryInstance3D.ShadowCastingSetting.Off,
+    };
 
     // ---- Warpzone / portal surfaces (the see-through portal "window" meshes) ----------------------------------
 

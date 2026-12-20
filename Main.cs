@@ -309,6 +309,18 @@ public partial class Main : Node
         try { _sigInt = PosixSignalRegistration.Create(PosixSignal.SIGINT, Handle); } catch { /* unsupported on this OS */ }
     }
 
+    public override void _ExitTree()
+    {
+        System.Threading.Interlocked.Exchange(ref _shuttingDown, 1);
+        _sigTerm?.Dispose();
+        _sigTerm = null;
+        _sigInt?.Dispose();
+        _sigInt = null;
+
+        // A process-wide worker can still own Godot resources after the last match exits.
+        VortexArena.Game.Client.BackgroundAssetStreamer.BeginShutdown();
+    }
+
     /// <summary>Runs on the MAIN thread (posted via CallDeferred): tell any live server its clients are about to
     /// lose the link, then quit cleanly with success. The normal tree teardown does the ENet close + port release.</summary>
     private void GracefulQuit()

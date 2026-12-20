@@ -200,6 +200,7 @@ public static class Doors
     /// </summary>
     public static void DoorReset(Entity this_)
     {
+        MapMover.CancelController(this_);
         if (this_.ClassName == "door_rotating")
             this_.Angles = this_.Pos1;           // rotating door: closed angle (origin doesn't translate)
         else
@@ -218,13 +219,12 @@ public static class Doors
     }
 
     private static readonly List<Entity> _pendingStartOpen = new();
-    internal static bool DeferStartOpen { get; set; }
 
     private static void ScheduleStartOpen(Entity door)
     {
         if ((door.SpawnFlags & StartOpen) == 0)
             return;
-        if (DeferStartOpen)
+        if (MapObjectsRegistry.SpawningMapLump)
             _pendingStartOpen.Add(door);
         else
             DoorInitStartOpen(door);
@@ -586,7 +586,7 @@ public static class Doors
             return;
         }
 
-        MapMover.Sound(this_, SoundChannel.Voice, this_.Noise2);
+        MapMover.Sound(this_, SoundChannel.Item, this_.Noise2);
         this_.MoverState = MapMover.StateUp;
         MapMover.CalcMove(this_, this_.Pos2, MapMover.SpeedType.Linear, this_.Speed, DoorHitTop);
 
@@ -596,7 +596,7 @@ public static class Doors
     /// <summary>QC <c>door_go_down</c>: slide back to pos1 (closed); re-arm shootable doors.</summary>
     public static void DoorGoDown(Entity this_)
     {
-        MapMover.Sound(this_, SoundChannel.Voice, this_.Noise2);
+        MapMover.Sound(this_, SoundChannel.Item, this_.Noise2);
         if (this_.MaxHealthMover != 0f)
         {
             this_.TakeDamage = DamageMode.Yes;
@@ -617,7 +617,7 @@ public static class Doors
             return;
         }
 
-        MapMover.Sound(this_, SoundChannel.Voice, this_.Noise2);
+        MapMover.Sound(this_, SoundChannel.Item, this_.Noise2);
         this_.MoverState = MapMover.StateUp;
         MapMover.CalcAngleMove(this_, this_.Pos2, MapMover.SpeedType.Linear, this_.Speed, DoorRotatingHitTop);
 
@@ -627,7 +627,7 @@ public static class Doors
     /// <summary>QC <c>door_rotating_go_down</c>: swing back to the closed angle (pos1); re-arm shootable doors.</summary>
     public static void DoorRotatingGoDown(Entity this_)
     {
-        MapMover.Sound(this_, SoundChannel.Voice, this_.Noise2);
+        MapMover.Sound(this_, SoundChannel.Item, this_.Noise2);
         if (this_.MaxHealthMover != 0f)
         {
             this_.TakeDamage = DamageMode.Yes;
@@ -649,7 +649,7 @@ public static class Doors
     /// <summary>QC <c>door_hit_top</c>: reached open; TOGGLE stays, otherwise auto-close after wait.</summary>
     private static void DoorHitTop(Entity this_)
     {
-        MapMover.Sound(this_, SoundChannel.Voice, this_.Noise1);
+        MapMover.Sound(this_, SoundChannel.Item, this_.Noise1);
         this_.MoverState = MapMover.StateTop;
         if ((this_.SpawnFlags & Toggle) != 0)
             return; // don't come down automatically
@@ -662,14 +662,14 @@ public static class Doors
     /// <summary>QC <c>door_hit_bottom</c>: reached closed.</summary>
     private static void DoorHitBottom(Entity this_)
     {
-        MapMover.Sound(this_, SoundChannel.Voice, this_.Noise1);
+        MapMover.Sound(this_, SoundChannel.Item, this_.Noise1);
         this_.MoverState = MapMover.StateBottom;
     }
 
     /// <summary>QC <c>door_rotating_hit_top</c>.</summary>
     private static void DoorRotatingHitTop(Entity this_)
     {
-        MapMover.Sound(this_, SoundChannel.Voice, this_.Noise1);
+        MapMover.Sound(this_, SoundChannel.Item, this_.Noise1);
         this_.MoverState = MapMover.StateTop;
         if ((this_.SpawnFlags & Toggle) != 0)
             return;
@@ -682,7 +682,7 @@ public static class Doors
     /// <summary>QC <c>door_rotating_hit_bottom</c>: undo a BIDIR reverse-open if one was applied.</summary>
     private static void DoorRotatingHitBottom(Entity this_)
     {
-        MapMover.Sound(this_, SoundChannel.Voice, this_.Noise1);
+        MapMover.Sound(this_, SoundChannel.Item, this_.Noise1);
         if (this_.Lip == 666f) // reverse-open marker
         {
             this_.Pos2 = -this_.Pos2;

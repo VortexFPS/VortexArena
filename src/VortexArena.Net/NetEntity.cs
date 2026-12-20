@@ -19,7 +19,8 @@ public enum NetEntityKind : byte
     Nameplate = 7,   // ent_cs lightweight: position+team+health only (radar/nameplate, no model)
     NadeOrb = 8,     // a nade_orb effect entity (heal/ammo/entrap/veil orb — model + color-flash containment field)
     Body = 9,        // CopyBody clone (frozen player pose, no nameplate or carried weapon)
-    BrushCollider = 10, // a solid inline BSP pose consumed by client presentation traces
+    BrushCollider = 10, // inline BSP pose for rendering, prediction and visibility traces
+    BrushModel = 11,    // render-only inline BSP pose (non-solid door or decoration)
 }
 
 /// <summary>

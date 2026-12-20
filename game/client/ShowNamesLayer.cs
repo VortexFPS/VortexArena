@@ -151,8 +151,6 @@ public partial class ShowNamesLayer : Control
     private readonly List<int> _drawIds = new();
     private readonly List<ProjectedTag> _projectedTags = new();
 
-    internal RemoteShowNamesCollision? RemoteCollision { get; set; }
-
     public override void _Ready() => MouseFilter = MouseFilterEnum.Ignore; // QC hud_cursormode off
 
     public override void _Process(double delta) => QueueRedraw();
@@ -185,7 +183,7 @@ public partial class ShowNamesLayer : Control
         // Snapshot the remote-id set (RemoteIds is a live view over the net dict; a snapshot arriving mid-draw
         // would otherwise throw out of this every-frame path). Same defensive copy the radar takes.
         int[] ids = System.Linq.Enumerable.ToArray(Net.RemoteIds);
-        ITraceService? trace = RemoteCollision?.Sync(Net.BrushColliders) ?? Api.Services?.Trace;
+        ITraceService? trace = Api.Services?.Trace;
 
         foreach (int netId in ids)
         {

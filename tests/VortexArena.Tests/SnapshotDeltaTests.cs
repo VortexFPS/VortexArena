@@ -52,12 +52,14 @@ public class SnapshotDeltaTests
         Assert.Equal(body.CountdownIndicator, decoded.CountdownIndicator);
     }
 
-    [Fact]
-    public void SnapshotTracksInlineBrushPoseUntilAuthoritativeRemoval()
+    [Theory]
+    [InlineData(NetEntityKind.BrushCollider)]
+    [InlineData(NetEntityKind.BrushModel)]
+    public void SnapshotTracksInlineBrushPoseUntilAuthoritativeRemoval(NetEntityKind kind)
     {
         const int id = 16402;
         var brush = NetEntityState.Empty(id);
-        brush.Kind = NetEntityKind.BrushCollider;
+        brush.Kind = kind;
         brush.Model = "*17";
         brush.Origin = new Vector3(32, -64, 16);
         var states = new Dictionary<int, NetEntityState> { [id] = brush };
@@ -77,7 +79,7 @@ public class SnapshotDeltaTests
         server.EncodeSnapshot(writer, states, snapshotSeq: 2);
         var update = new BitReader(writer.WrittenSpan);
         var decoded = client.DecodeSnapshot(ref update)![id];
-        Assert.Equal(NetEntityKind.BrushCollider, decoded.Kind);
+        Assert.Equal(kind, decoded.Kind);
         Assert.Equal(brush.Model, decoded.Model);
         Assert.Equal(brush.Origin, decoded.Origin);
         Assert.Equal(brush.Angles, decoded.Angles);

@@ -111,6 +111,10 @@ public sealed class MasterServerLink : IDisposable
     /// <summary>Drain pending datagrams (non-blocking) and raise the matching event for each recognised message.</summary>
     public void Poll()
     {
+        // A host tearing down mid-frame (map change) can still reach Poll once after Dispose: UdpClient then
+        // throws a NullReferenceException from Available (its socket is gone), not an ObjectDisposedException.
+        if (_disposed)
+            return;
         for (int i = 0; i < MaxPacketsPerPoll; i++)
         {
             byte[] data;
@@ -126,6 +130,10 @@ public sealed class MasterServerLink : IDisposable
             catch (SocketException)
             {
                 return; // would-block / transient — done for this frame
+            }
+            catch (ObjectDisposedException)
+            {
+                return; // closed under us
             }
 
             // Dispatch runs handler code (rcon auth + command execution + the reply send). A throw here used
@@ -173,5 +181,12 @@ public sealed class MasterServerLink : IDisposable
     /// The bytes already include the OOB header (<see cref="RconProtocol"/> builds them).</summary>
     public void SendRaw(IPEndPoint to, byte[] packet) => _udp.Send(packet, packet.Length, to);
 
-    public void Dispose() => _udp.Dispose();
+    /// <summary>Set by <see cref="Dispose"/>; <see cref="Poll"/> becomes a no-op afterwards.</summary>
+    private bool _disposed;
+
+    public void Dispose()
+    {
+        _disposed = true;
+        _udp.Dispose();
+    }
 }

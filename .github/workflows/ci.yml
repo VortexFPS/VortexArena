@@ -42,6 +42,7 @@ jobs:
   test:
     name: Tests (libraries, no Godot)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v5
 
@@ -83,6 +84,9 @@ jobs:
   macos:
     name: macOS (arm64) — local gate scripts + suite
     runs-on: macos-latest
+    # Bound macOS runs so a platform-specific hang fails fast instead of holding all concurrent
+    # macOS runner slots for GitHub's 6-hour default (hit 2026-12-20 on run 50581575328).
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v5
 
@@ -107,6 +111,7 @@ jobs:
   build-host:
     name: Build Godot host (nuget.org SDK restore)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v5
 
@@ -135,6 +140,7 @@ jobs:
   oldest-sdk:
     name: Tests (oldest SDK global.json accepts)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v5
 

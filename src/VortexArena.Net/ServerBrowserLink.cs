@@ -28,6 +28,7 @@ public sealed class ServerBrowserLink : IDisposable
     public ServerBrowserLink(AddressFamily family = AddressFamily.InterNetwork)
     {
         _udp = new UdpClient(new IPEndPoint(family == AddressFamily.InterNetworkV6 ? IPAddress.IPv6Any : IPAddress.Any, 0));
+        _udp.Client.ReceiveTimeout = 200;
         _receiver = new Thread(ReceiveLoop) { IsBackground = true, Name = "ServerBrowser" };
         _receiver.Start();
     }
@@ -38,17 +39,23 @@ public sealed class ServerBrowserLink : IDisposable
         {
             try
             {
+                // Poll with a short timeout rather than blocking indefinitely in recvfrom: on macOS,
+                // disposing a socket while another thread is blocked in UdpClient.Receive can deadlock
+                // teardown instead of waking the receiver.
+                if (!_udp.Client.Poll(25_000, SelectMode.SelectRead)) continue;
+                if (_disposed) return;
+
                 IPEndPoint? from = null;
                 byte[] packet = _udp.Receive(ref from);
                 long at = Stopwatch.GetTimestamp();
                 if (packet.Length <= 16384)
                     _arrivals.Writer.TryWrite((from, packet, at));
             }
-            catch (SocketException) { } // e.g. ICMP port unreachable from a dead server
+            catch (SocketException) { } // e.g. ICMP port unreachable, receive timeout, or EINTR
             catch (ObjectDisposedException) { return; }
-            // Dispose can land between the loop check and Receive's own disposed check. UdpClient.Dispose nulls its
-            // socket, so Receive then throws NullReferenceException, and an exception escaping this background
-            // thread would end the process.
+            // Dispose waits only 500 ms for this thread, so while replies are still streaming in it can close the
+            // socket mid-iteration. UdpClient.Dispose nulls its socket, so Client.Poll or Receive then throws
+            // NullReferenceException, and an exception escaping this background thread would end the process.
             catch (Exception) when (_disposed) { return; }
         }
     }
@@ -104,7 +111,8 @@ public sealed class ServerBrowserLink : IDisposable
     {
         if (_disposed) return;
         _disposed = true;
+        // Let the receiver exit Poll/Receive before closing the socket so macOS teardown cannot deadlock.
+        _receiver.Join(500);
         _udp.Dispose();
-        _receiver.Join(500); // Never block a menu refresh indefinitely during socket shutdown.
     }
 }

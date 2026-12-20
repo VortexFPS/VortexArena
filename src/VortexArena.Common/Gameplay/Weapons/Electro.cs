@@ -63,6 +63,8 @@ public sealed class Electro : Weapon
         public float Refire2;          // g_balance_electro_secondary_refire2 (primary lockout after an orb)
         public float Speed;            // g_balance_electro_secondary_speed
         public float SpeedUp;          // g_balance_electro_secondary_speed_up
+        public float SpeedZ;           // additional world-vertical velocity, independent of aim
+        public float Spread;
         public bool  TouchExplode;     // g_balance_electro_secondary_touchexplode
         public bool  Stick;            // g_balance_electro_secondary_stick (orb glues to the surface it lands on)
         public float StickLifetime;    // g_balance_electro_secondary_stick_lifetime (-1 = keep the orb's death_time; 0 = explode on stick)
@@ -155,6 +157,8 @@ public sealed class Electro : Weapon
         Secondary.Refire2 = Bal("g_balance_electro_secondary_refire2", 0.2f);
         Secondary.Speed = Bal("g_balance_electro_secondary_speed", 1000f);
         Secondary.SpeedUp = Bal("g_balance_electro_secondary_speed_up", 200f);
+        Secondary.SpeedZ = Bal("g_balance_electro_secondary_speed_z", 0f);
+        Secondary.Spread = Bal("g_balance_electro_secondary_spread", 0f);
         Secondary.TouchExplode = BalBool("g_balance_electro_secondary_touchexplode", true);
         Secondary.Stick = BalBool("g_balance_electro_secondary_stick", false);            // OFF by default in xonotic balance
         Secondary.StickLifetime = Bal("g_balance_electro_secondary_stick_lifetime", -1f);  // -1 = inherit the orb's death_time
@@ -174,6 +178,24 @@ public sealed class Electro : Weapon
         CombocSafeAmmoCheck = BalBool("g_balance_electro_combo_safeammocheck", true);
     }
 
+    protected override float ReloadingAmmoMin() => MathF.Min(Primary.Ammo, Secondary.Ammo);
+
+    // In magazine modes the reserve can pay for a reload, never for a shot from an empty clip.
+    // Check scheduled orbs here too, since they bypass WrThink and the shared refire timer.
+    private bool ReadyToFire(Entity actor, WeaponSlot slot, FireMode fire, float attackTime)
+    {
+        var st = actor.WeaponState(slot);
+        if (st.Reloading || !(fire == FireMode.Primary ? st.ButtonAttack : st.ButtonAttack2))
+            return false;
+        float cost = fire == FireMode.Primary ? Primary.Ammo : Secondary.Ammo;
+        if (st.ClipLoad < cost && ReloadingAmmo() > 0f)
+        {
+            WrReload(actor, slot);
+            return false;
+        }
+        return PrepareAttack(actor, slot, fire, attackTime);
+    }
+
     // METHOD(Electro, wr_think) — common/weapons/weapon/electro.qc
     public override void WrThink(Entity actor, WeaponSlot slot, FireMode fire)
     {
@@ -186,7 +208,7 @@ public sealed class Electro : Weapon
             // The refire2 interlock keeps the primary briefly locked out after lobbing an orb so the two modes
             // don't overlap; primary itself uses the shared ATTACK_FINISHED (positive attacktime).
             if (Api.Clock.Time >= st.ElectroSecondaryTime + Secondary.Refire2 * rate
-                && PrepareAttack(actor, slot, fire, attackTime: Primary.Refire))
+                && ReadyToFire(actor, slot, fire, attackTime: Primary.Refire))
                 AttackBolt(actor, slot);
         }
         else if (fire == FireMode.Secondary)
@@ -196,7 +218,7 @@ public sealed class Electro : Weapon
             // W_Electro_CheckAttack after animtime to stream the rest one-per-tick while ATCK2 stays held.
             // attacktime = -1: the secondary runs on its private electro_secondarytime, not ATTACK_FINISHED.
             if (Api.Clock.Time >= st.ElectroSecondaryTime + Secondary.Refire * rate
-                && PrepareAttack(actor, slot, fire, attackTime: -1f))
+                && ReadyToFire(actor, slot, fire, attackTime: -1f))
             {
                 AttackOrb(actor, slot);
                 st.ElectroCount = (int)MathF.Max(1f, Secondary.Count);
@@ -212,7 +234,7 @@ public sealed class Electro : Weapon
     {
         var st = actor.WeaponState(slot);
         if (st.ElectroCount > 1 && st.ButtonAttack2
-            && PrepareAttack(actor, slot, FireMode.Secondary, attackTime: -1f))
+            && ReadyToFire(actor, slot, FireMode.Secondary, attackTime: -1f))
         {
             AttackOrb(actor, slot);
             --st.ElectroCount;
@@ -281,7 +303,7 @@ public sealed class Electro : Weapon
     // W_Electro_Attack_Bolt — fast straight bolt that bursts on impact. electro.qc
     private void AttackBolt(Entity actor, WeaponSlot slot)
     {
-        actor.TakeResource(AmmoType, Primary.Ammo);
+        DecreaseAmmo(actor, slot, Primary.Ammo);
 
         QMath.AngleVectors(actor.Angles, out Vector3 forward, out _, out _);
         ShotInfo shot = WeaponFiring.SetupShot(actor, forward, new Vector3(0, 0, -3), new Vector3(0, 0, -3), recoil: 2f);
@@ -424,7 +446,7 @@ public sealed class Electro : Weapon
 
         // wr_impacteffect (electro.qc:741): the plain PRIMARY impact is EFFECT_ELECTRO_IMPACT — the expanding
         // blue shockwave ring. ELECTRO_BALLEXPLODE belongs to the secondary orb (HITTYPE_SECONDARY, :726).
-        EffectEmitter.Emit("ELECTRO_IMPACT", self.Origin);
+        EffectEmitter.Emit("ELECTRO_IMPACT", WeaponSplash.ImpactOrigin(self, touching: directHit is not null));
         WeaponSplash.ImpactSound(self, "weapons/electro_impact.wav"); // QC SND_ELECTRO_IMPACT (wr_impacteffect)
         Api.Entities.Remove(self);
     }
@@ -432,7 +454,7 @@ public sealed class Electro : Weapon
     // W_Electro_Attack_Orb — gravity-affected bouncing orb that detonates on timer/contact. electro.qc
     private void AttackOrb(Entity actor, WeaponSlot slot)
     {
-        actor.TakeResource(AmmoType, Secondary.Ammo);
+        DecreaseAmmo(actor, slot, Secondary.Ammo);
 
         QMath.AngleVectors(actor.Angles, out Vector3 forward, out _, out Vector3 up);
         ShotInfo shot = WeaponFiring.SetupShot(actor, forward, new Vector3(-4, -4, -4), new Vector3(4, 4, 4), recoil: 2f);
@@ -461,8 +483,9 @@ public sealed class Electro : Weapon
         // through the orb's GtEventDamage shoot-down shim -> ProjectileDamage at hp<=0 (see note below).
         orb.DamagedByContents = Secondary.DamagedByContents;
 
-        // W_SetupProjVelocity_UP_SEC: velocity = normalize(dir + up*(speed_up/speed)) * speed.
-        orb.Velocity = WeaponFiring.ProjectileVelocity(actor, dir, up, Secondary.Speed, Secondary.SpeedUp);
+        // W_SetupProjVelocity_UP_SEC preserves the resultant speed after adding view-up and world-Z.
+        orb.Velocity = WeaponFiring.ProjectileVelocity(actor, dir, up, Secondary.Speed, Secondary.SpeedUp,
+            Secondary.SpeedZ, Secondary.Spread);
         orb.Angles = QMath.VecToAngles(orb.Velocity);
 
         // QC electro.qc:539-540 — flag the secondary orb as a dodgeable hazard (rating = secondary damage).
@@ -491,7 +514,7 @@ public sealed class Electro : Weapon
                 self.Touch = null; self.Think = null; self.TakeDamage = DamageMode.No;
                 WeaponSplash.RadiusDamage(self, self.Origin, Combo.Damage, Combo.EdgeDamage, Combo.Radius,
                     self.Owner, RegistryId, Combo.Force, accuracyWeapon: this, deathTag: DeathCombo);
-                EffectEmitter.Emit("ELECTRO_COMBO", self.Origin);
+                EffectEmitter.Emit("ELECTRO_COMBO", WeaponSplash.ImpactOrigin(self));
                 WeaponSplash.ImpactSound(self, "weapons/electro_impact_combo.wav"); // QC SND_ELECTRO_IMPACT_COMBO
                 Api.Entities.Remove(self);
                 return;
@@ -514,7 +537,7 @@ public sealed class Electro : Weapon
         MutatorHooks.EditProjectile.Call(ref ep);
 
         Api.Sound.Play(actor, SoundChannel.Weapon, "weapons/electro_fire2.wav");
-        EffectEmitter.Emit("ELECTRO_MUZZLEFLASH", shot.Origin, shot.Dir * 1000f, 1, except: actor);
+        EffectEmitter.Emit("ELECTRO_MUZZLEFLASH", shot.Origin, dir * 1000f, 1, except: actor);
     }
 
     private static bool IsComboInflictor(Entity? inflictor)
@@ -526,7 +549,7 @@ public sealed class Electro : Weapon
         bool hitPlayer = other.TakeDamage == DamageMode.Aim || (other.Flags & EntFlags.Client) != 0;
         if (hitPlayer && Secondary.TouchExplode)
         {
-            ExplodeOrb(self, bounced);
+            ExplodeOrb(self, bounced, touching: true);
             return;
         }
         // QC W_Electro_Orb_Touch:462 — don't bounce-sound off / stick to the firer's OWN other projectiles.
@@ -541,7 +564,7 @@ public sealed class Electro : Weapon
             bounced[0] = true; // a stuck orb still reads MURDER_COMBO (HITTYPE_BOUNCE) on detonation
             if (Secondary.StickLifetime == 0f)
             {
-                ExplodeOrb(self, bounced);
+                ExplodeOrb(self, bounced, touching: true);
                 return;
             }
             OrbStick(self, other, bounced);
@@ -663,7 +686,7 @@ public sealed class Electro : Weapon
     }
 
     // W_Electro_Explode (orb path) — orb blast (secondary balance). electro.qc
-    private void ExplodeOrb(Entity self, bool[] bounced, bool timed = false)
+    private void ExplodeOrb(Entity self, bool[] bounced, bool timed = false, bool touching = false)
     {
         self.Touch = null;
         self.Think = null;
@@ -678,7 +701,7 @@ public sealed class Electro : Weapon
         WeaponSplash.RadiusDamage(self, self.Origin, Secondary.Damage, Secondary.EdgeDamage, Secondary.Radius,
             self.Owner, RegistryId, Secondary.Force, accuracyWeapon: this, deathTag: death);
 
-        EffectEmitter.Emit("ELECTRO_BALLEXPLODE", self.Origin);
+        EffectEmitter.Emit("ELECTRO_BALLEXPLODE", WeaponSplash.ImpactOrigin(self, touching));
         WeaponSplash.ImpactSound(self, "weapons/electro_impact.wav"); // QC SND_ELECTRO_IMPACT (secondary wr_impacteffect)
         Api.Entities.Remove(self);
     }
@@ -764,7 +787,7 @@ public sealed class Electro : Weapon
         // plain tag because primary can't bounce), so the obituary reads MURDER_COMBO.
         WeaponSplash.RadiusDamage(self, self.Origin, Combo.Damage, Combo.EdgeDamage, Combo.Radius,
             self.Owner, RegistryId, Combo.Force, accuracyWeapon: this, deathTag: DeathCombo);
-        EffectEmitter.Emit("ELECTRO_COMBO", self.Origin);
+        EffectEmitter.Emit("ELECTRO_COMBO", WeaponSplash.ImpactOrigin(self));
         WeaponSplash.ImpactSound(self, "weapons/electro_impact_combo.wav"); // QC SND_ELECTRO_IMPACT_COMBO
         Api.Entities.Remove(self);
     }
@@ -821,9 +844,11 @@ public sealed class Electro : Weapon
     // METHOD(Electro, wr_checkammo2) — electro.qc:674-687. QC combo_safeammocheck (default 1): "true if you can
     // fire at least one secondary blob AND one primary shot after it" — so the auto-switch leaves the weapon while
     // it can still afford the follow-up combo bolt, not just one bare orb. Pool OR magazine, same as wr_checkammo1.
+    public float SecondaryAmmoRequired => Secondary.Ammo + (CombocSafeAmmoCheck ? Primary.Ammo : 0f);
+
     public bool CheckAmmoSecondary(Entity actor)
     {
-        float need = CombocSafeAmmoCheck ? Secondary.Ammo + Primary.Ammo : Secondary.Ammo;
+        float need = SecondaryAmmoRequired;
         return actor.GetResource(AmmoType) >= need
             || GetWeaponLoad(actor.WeaponState(new WeaponSlot(0)), RegistryId) >= need;
     }

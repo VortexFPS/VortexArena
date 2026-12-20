@@ -129,11 +129,10 @@ public static class ProjectileCatalog
         void Add(Desc d) => t[d.Type] = d;
 
         // SECONDARY orb: MDL_PROJECTILE_ELECTRO = models/ebomb.mdl (all.inc:50 — MD3 content despite the
-        // extension), EFFECT_TR_NEXUIZPLASMA, electro_fly loop, bounce (projectile.qc:346,405). The orb spins
-        // with avelocity '7 0 11' (electro.qc:32 electro_orb_setup — pitch 7, roll 11 deg/s). Following the
-        // rocket convention (QC roll → the body's nose/X axis), map roll 11 → X and pitch 7 → Y.
+        // extension), EFFECT_TR_NEXUIZPLASMA, electro_fly loop, bounce. The spinning, shrinking
+        // Electro_Orb in electro.qc is a separate combo-duration effect, not this projectile.
         Add(new Desc { Type = ProjectileType.Electro, TrailEffect = "TR_NEXUIZPLASMA", Trail = BluePlasma,
-            Body = BodyFamily.GlowSprite, ModelPath = "models/ebomb.mdl", SpinDegPerSec = new Vector3(11f, 7f, 0f),
+            Body = BodyFamily.GlowSprite, ModelPath = "models/ebomb.mdl",
             GlowColor = ElectroBlue, HasLight = true, LoopSound = "weapons/electro_fly" });
         // PRIMARY bolt: MDL_PROJECTILE_ELECTRO_BEAM = models/elaser.mdl (all.inc:51), EFFECT_TR_NEXUIZPLASMA,
         // no fly loop (projectile.qc:350).
@@ -228,11 +227,9 @@ public static class ProjectileCatalog
             Body = BodyFamily.RocketMesh, GlowColor = RocketOrange, LoopSound = "weapons/tag_rocket_fly" });
         Add(new Desc { Type = ProjectileType.WakiCannon, TrailEffect = "", Trail = null,
             Body = BodyFamily.GlowSprite, GlowColor = BlasterYellow });
-        // PROJECTILE_RAPTORCANNON (projectiles.inc) — the raptor's energy bolt registers the small blue energy
-        // trail (EFFECT_TR_NEXUIZPLASMA), already registered here as BluePlasma. Unlike the WakiCannon (which is
-        // genuinely trailless in QC), the raptor cannon carries an in-flight plasma trail + dlight.
-        Add(new Desc { Type = ProjectileType.RaptorCannon, TrailEffect = "TR_NEXUIZPLASMA", Trail = SmallSmoke,
-            Body = BodyFamily.GlowSprite, GlowColor = BlasterYellow, HasLight = true });
+        // projectile.qc uses the Crylink plasma trail, whose effectinfo blocks have no dynamic light.
+        Add(new Desc { Type = ProjectileType.RaptorCannon, TrailEffect = "TR_CRYLINKPLASMA", Trail = PurplePlasma,
+            Body = BodyFamily.GlowSprite, GlowColor = BlasterYellow });
         Add(new Desc { Type = ProjectileType.BumbleGun, TrailEffect = "TR_NEXUIZPLASMA", Trail = BluePlasma,
             Body = BodyFamily.GlowSprite, GlowColor = ElectroBlue, HasLight = true });
         Add(new Desc { Type = ProjectileType.BumbleBeam, TrailEffect = "TR_NEXUIZPLASMA", Trail = BluePlasma,
@@ -333,7 +330,9 @@ public static class ProjectileCatalog
         // so check "mage" BEFORE the generic crylink "spike" branch below — otherwise the in-flight spike is
         // misclassified as a Crylink bolt (purple shards) instead of PROJECTILE_MAGE_SPIKE (TR_VORESPIKE).
         if (Has(s, "mage")) return ProjectileType.MageSpike;
-        if (Has(s, "spike", "crylink")) return ProjectileType.Crylink;
+        if (Has(s, "spike", "crylink"))
+            return e.CsqcProjectileBouncing || Has(s, "bouncing")
+                ? ProjectileType.CrylinkBouncing : ProjectileType.Crylink;
         if (Has(s, "hookbomb")) return ProjectileType.Hookbomb;
         // The grapple chain (classname grapplinghook) is the MDL_HOOK head, not the hookbomb grenade with its
         // knight-spike trail (the hookbomb classname is matched just above).
@@ -418,19 +417,16 @@ public static class ProjectileCatalog
         Stop,
         /// <summary>Reflect off the surface and keep flying (an elastic, gravity-free <c>BOUNCEMISSILE</c>).</summary>
         Bounce,
+        ElectroOrb,
     }
 
     /// <summary>
-    /// The client-side collision behaviour for a projectile type. Only the cases where straight-line
-    /// extrapolation is geometrically exact opt in: <b>Stop</b> for detonate-on-impact <c>MOVETYPE_FLY</c>
-    /// fliers (rocket/blaster/crylink/hagar/seeker/…) so a fast bolt doesn't overrun a wall before the
-    /// server's removal arrives, and <b>Bounce</b> for gravity-free <c>MOVETYPE_BOUNCEMISSILE</c> projectiles
-    /// (bouncing crylink/arc/hagar, porto) whose wall reflections are planar. The gravity-affected bouncers
-    /// (grenade/mine/electro/hookbomb — <c>MOVETYPE_TOSS/BOUNCE</c>) stay <b>None</b> (straight + snapshot
-    /// correction, no regression) until client-side gravity integration lands — see the predictor remarks.
+    /// Direct projectiles use point sweeps. Electro orbs use a box sweep with gravity
+    /// and a floor stop threshold. Other ballistic types still rely on snapshot correction.
     /// </summary>
     public static CollisionMode CollisionFor(ProjectileType t) => t switch
     {
+        ProjectileType.Electro => CollisionMode.ElectroOrb,
         ProjectileType.Rocket or ProjectileType.Rpc or ProjectileType.Blaster or ProjectileType.Crylink
             or ProjectileType.Hagar or ProjectileType.Seeker or ProjectileType.Plasma or ProjectileType.Hlac
             or ProjectileType.RocketMinstaLaser or ProjectileType.Fireball or ProjectileType.Flac
@@ -449,6 +445,6 @@ public static class ProjectileCatalog
             or ProjectileType.NadeMonster or ProjectileType.NadeEntrap or ProjectileType.NadeVeil
             or ProjectileType.NadeAmmo or ProjectileType.NadeDarkness => CollisionMode.None,
 
-        _ => CollisionMode.None, // gravity TOSS/BOUNCE (grenade/mine/electro/hookbomb/firemine) + unknowns
+        _ => CollisionMode.None, // gravity TOSS/BOUNCE (grenade/mine/hookbomb/firemine) + unknowns
     };
 }

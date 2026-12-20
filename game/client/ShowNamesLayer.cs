@@ -155,8 +155,6 @@ public partial class ShowNamesLayer : Control
     private readonly List<ProjectedTag> _projectedTags = new();
     private bool _hadContent;
 
-    internal RemoteShowNamesCollision? RemoteCollision { get; set; }
-
     public override void _Ready() => MouseFilter = MouseFilterEnum.Ignore; // QC hud_cursormode off
 
     public override void _Process(double delta) => TickFrame(delta);
@@ -212,7 +210,7 @@ public partial class ShowNamesLayer : Control
         _idScratch.Clear();
         foreach (int rid in Net.RemoteIds)
             _idScratch.Add(rid);
-        ITraceService? trace = RemoteCollision?.Sync(Net.BrushColliders) ?? Api.Services?.Trace;
+        ITraceService? trace = Api.Services?.Trace;
 
         for (int ii = 0; ii < _idScratch.Count; ii++)
         {

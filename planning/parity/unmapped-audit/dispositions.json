@@ -168,16 +168,16 @@
       "assessment": "Paired trials exercised overlap fading, world occlusion and enemy fade-in. Native listen and remote clients hid tags behind a solid inline brush and restored them on removal. Both hid the Running Guns body and name. The stock ShowNames_Draw hook has no shipped subscriber. The native fixture ran at 20 Hz. Remote traces use mounted brushes at the last accepted pose. Under contention the listen trace can use static collision. The dark captures do not resolve the weapon silhouette.",
       "native": [
         {
-          "path": "game/client/RemoteShowNamesCollision.cs",
+          "path": "src/VortexArena.Net/RemoteBrushCollision.cs",
           "lines": [
-            11
+            9
           ],
-          "contains": "class RemoteShowNamesCollision"
+          "contains": "class RemoteBrushCollision"
         },
         {
           "path": "game/client/ShowNamesLayer.cs",
           "lines": [
-            287
+            285
           ],
           "contains": "BoxesOverlap(box, otherBox)"
         }

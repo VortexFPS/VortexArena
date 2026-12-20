@@ -66,28 +66,27 @@ public static class MapEntityFilter
     }
 
     /// <summary>
-    /// A func_rotating mesh is in pivot-local coordinates. Keep its faces out of the static world
-    /// (including the prewarmed build), but keep its collision model and draw it at the server pose.
-    /// Running Man CTF's two healpod rings are each a single patch with zero brushes.
+    /// Keep entity-owned faces out of the static world, including prewarmed geometry.
+    /// These models still need collision unless the game mode excludes them entirely.
     /// </summary>
-    public static (IReadOnlySet<int>? StaticExclusions, HashSet<int> Rotating) SplitRotatingSubmodels(
-        BspData bsp, IReadOnlySet<int>? dropped)
+    public static (IReadOnlySet<int>? StaticExclusions, HashSet<int> Separate) SplitEntitySubmodels(
+        BspData bsp, IReadOnlySet<int>? dropped, Func<string, bool> usesPose)
     {
-        var rotating = new HashSet<int>();
+        var separate = new HashSet<int>();
         foreach (var entity in bsp.Entities)
         {
-            if (entity.TryGetValue("classname", out string? name) && name == "func_rotating"
+            if (entity.TryGetValue("classname", out string? name) && usesPose(name)
                 && TryGetSubmodelIndex(entity, out int index) && index < bsp.Models.Length
                 && bsp.Models[index].FaceCount > 0 && dropped?.Contains(index) != true)
-                rotating.Add(index);
+                separate.Add(index);
         }
-        if (rotating.Count == 0)
-            return (dropped, rotating);
+        if (separate.Count == 0)
+            return (dropped, separate);
 
-        var excluded = new HashSet<int>(rotating);
+        var excluded = new HashSet<int>(separate);
         if (dropped is not null)
             excluded.UnionWith(dropped);
-        return (excluded, rotating);
+        return (excluded, separate);
     }
 
     /// <summary>

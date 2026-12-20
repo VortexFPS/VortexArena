@@ -775,8 +775,7 @@ internal sealed class LoadPrewarmer : IDisposable
             {
                 if (!_stopping)
                     PreloadedWorldGeometry = MapLoader.PrepareWorldGeometry(
-                        bsp, _assets, mapName, MapEntityFilter.SplitRotatingSubmodels(bsp, droppedSubmodels).StaticExclusions,
-                        includeEmbeddedMonitors,
+                        bsp, _assets, mapName, droppedSubmodels, includeEmbeddedMonitors,
                         tessTol, cellSize,
                         getPreloadedLightmaps: () =>
                         {

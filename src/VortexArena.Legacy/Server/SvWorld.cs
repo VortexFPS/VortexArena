@@ -1160,6 +1160,9 @@ public sealed class SvWorld : TraceService.IEntityProvider
 
     // SV_TraceBox: "if (solid == SOLID_BSP) model = SV_GetModelFromEdict(touch)", and the matrix
     // Matrix4x4_CreateFromQuakeEntity makes of the entity's origin and angles when it has one.
+    // A loaded BSP submodel with zero solid brushes (e.g. a decorative SURF_NONSOLID func_rotating patch)
+    // still returns true with its empty brush list, matching DP's Mod_CollisionBIH_TraceBox on an empty BIH
+    // rather than falling back to a solid AABB.
     bool TraceService.IEntityProvider.TryGetEntityBrushModel(Entity e, out IReadOnlyList<Brush> localBrushes, out EntityMatrix toWorld)
     {
         localBrushes = Array.Empty<Brush>();
@@ -1167,7 +1170,7 @@ public sealed class SvWorld : TraceService.IEntityProvider
         if (_modelNameOf is null || e.Solid != Solid.Bsp) return false;
         string? model = _modelNameOf(e.Index);
         if (model is null || model.Length < 2 || model[0] != '*') return false;
-        if (!_submodels.TryGetValue(model, out BspCollisionBuilder.Submodel submodel) || submodel.Brushes.Length == 0) return false;
+        if (!_submodels.TryGetValue(model, out BspCollisionBuilder.Submodel submodel)) return false;
         localBrushes = submodel.Brushes;
         toWorld = EntityMatrix.FromQuakeEntity(e.Origin, e.Angles);
         return true;

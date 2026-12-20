@@ -774,7 +774,9 @@ public static class TargetUtilities
             this_.MaxHealthMover = 10000f;
         }
 
-        this_.OldOrigin = this_.Origin;
+        // EngineServices.SetOrigin overwrites OldOrigin on every leg. Keep the original
+        // home separately, as QC does with its persistent .oldorigin.
+        this_.DestVec = this_.OldOrigin = this_.Origin;
         if (this_.Wait == 0f)
             this_.Wait = 5f; // seconds before closing
 
@@ -822,7 +824,7 @@ public static class TargetUtilities
         // QC IL_PUSH(g_bot_targets) / .bot_attack — bot-waypoint only, skipped.
 
         // exit if still moving around...
-        if (self.Origin != self.OldOrigin)
+        if (self.Origin != self.DestVec)
             return;
 
         string messageSave = self.Message;
@@ -912,7 +914,7 @@ public static class TargetUtilities
     {
         if (!string.IsNullOrEmpty(self.Noise2))
             MapMover.Sound(self, SoundChannel.Item, self.Noise2);
-        MapMover.CalcMove(self, self.OldOrigin, MapMover.SpeedType.Linear, self.Speed, SecretDone);
+        MapMover.CalcMove(self, self.DestVec, MapMover.SpeedType.Linear, self.Speed, SecretDone);
     }
 
     /// <summary>QC <c>fd_secret_done</c>: re-arm a shootable secret once it's closed.</summary>
@@ -965,7 +967,9 @@ public static class TargetUtilities
             self.SetResourceExplicit(ResourceType.Health, 10000f);
             self.TakeDamage = DamageMode.Yes;
         }
-        MapMover.SetOrigin(self, self.OldOrigin);
+        MapMover.CancelController(self);
+        self.Velocity = Vector3.Zero;
+        MapMover.SetOrigin(self, self.DestVec);
         self.Think = null;
         self.NextThink = 0f;
         self.Active = MapMover.ActiveActive;

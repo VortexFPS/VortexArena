@@ -35,6 +35,9 @@ public sealed class RotatingBrushTests
             Assert.Equal(pivot, rotor.Origin);
             Assert.True(rotor.Angles.Y > 0);
             Assert.Equal(solid ? Solid.Bsp : Solid.Not, rotor.Solid);
+            Assert.True(Net.BrushSnapshot.TryCreate(rotor.Index, rotor, out var pose));
+            Assert.Equal(!solid, pose.Flags.HasFlag(Net.NetEntityFlags.NonSolidBrush));
+            Assert.Equal(rotor.Angles, pose.Angles);
             var trace = world.Services.TraceImpl.Trace(pivot + Vector3.UnitX * 100,
                 new(-16, -16, -24), new(16, 16, 45), pivot, MoveFilter.Normal, null);
             Assert.Equal(solid, trace.Ent == rotor);

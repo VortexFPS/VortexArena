@@ -133,7 +133,7 @@ public class MapEntityFilterTests
         };
 
         var dropped = MapEntityFilter.DroppedSubmodels(bsp, Ctf);
-        var (excluded, rotating) = MapEntityFilter.SplitRotatingSubmodels(bsp, dropped);
+        var (excluded, rotating) = MapEntityFilter.SplitEntitySubmodels(bsp, dropped, name => name == "func_rotating");
         Assert.Equal(new[] { 1, 2 }, rotating.Order());
         Assert.Equal(new[] { 1, 2, 3 }, excluded!.Order());
         Assert.Equal(3, Assert.Single(dropped));
@@ -145,7 +145,8 @@ public class MapEntityFilterTests
         using var vfs = new VirtualFileSystem();
         if (!vfs.MountContentRoot(DataDir) || !vfs.Exists("maps/runningmanctf.bsp")) return;
         BspData bsp = BspReader.Read(vfs.ReadBytes("maps/runningmanctf.bsp"));
-        var (excluded, rotating) = MapEntityFilter.SplitRotatingSubmodels(bsp, MapEntityFilter.DroppedSubmodels(bsp, Ctf));
+        var (excluded, rotating) = MapEntityFilter.SplitEntitySubmodels(
+            bsp, MapEntityFilter.DroppedSubmodels(bsp, Ctf), Net.BrushSnapshot.UsesPose);
 
         var healpods = Enumerable.Range(0, bsp.Faces.Length)
             .Where(i => bsp.Textures[bsp.Faces[i].TextureIndex].ShaderName == "textures/effects_healpod/healpod1_d")

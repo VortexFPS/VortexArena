@@ -22,10 +22,7 @@ public partial class RadarPanel : HudPanel
     public ClientNet? Net { get; set; }
 
     /// <summary>
-    /// World radius (Quake units) the radar circle covers from its center to its edge when no live scale is
-    /// resolvable (the fallback for the standalone path / unset cvars). Entities farther than this are clamped
-    /// onto the rim (so off-radar contacts still show a bearing). The live <c>hud_panel_radar_scale</c> /
-    /// <c>_zoommode</c> override this when set. 2500 is a reasonable arena-scale default.
+    /// Fallback world radius for a standalone panel without map bounds.
     /// </summary>
     [Export] public float RangeUnits { get; set; } = 2500f;
 
@@ -69,6 +66,8 @@ public partial class RadarPanel : HudPanel
     private NVec3 _clickSelfOrigin;   // selfOrigin (radar centre in world XY; Z carried for the spawn pick)
     private bool _clickValid;         // true when the cached transform is finite/usable
     private Rect2 _normalRect;
+    private string? _lastSizeText;
+    private Vector2 _lastSize;
 
     /// <summary>The transient mouse mode set by <c>cl_cmd hud clickradar</c>.</summary>
     public bool MouseMode { get; private set; }
@@ -89,6 +88,7 @@ public partial class RadarPanel : HudPanel
             if (on) _normalRect = new Rect2(Position, Size);
             else
             {
+                InvalidateConfig(); // size/cvars may have changed while the overview was open
                 Position = _normalRect.Position;
                 Size = _normalRect.Size;
             }
@@ -115,7 +115,7 @@ public partial class RadarPanel : HudPanel
 
     /// <summary>The local player's facing arrow color (QC draws the own player white). Public so the integration
     /// layer can tint it (e.g. to the local team color) if desired.</summary>
-    public Color LocalColorTint { get; set; } = new(0.95f, 0.95f, 0.95f, 1f);
+    public Color LocalColorTint { get; set; } = Colors.White;
 
     /// <summary>The live first-person zoom fraction (QC <c>current_zoomfraction</c>): 0 = not zoomed, 1 = fully
     /// zoomed. Fed by the host each frame. Drives the radar zoommode 0 (= current_zoomfraction) and 1
@@ -127,9 +127,21 @@ public partial class RadarPanel : HudPanel
     /// <summary>The short map name (e.g. "stormkeep"). Used to resolve the minimap image
     /// <c>gfx/&lt;map&gt;_radar</c> → <c>gfx/&lt;map&gt;_mini</c> (QC <c>minimapname</c>) through the VFS — the
     /// real Xonotic minimaps ship inside each map's pk3 as <c>gfx/&lt;map&gt;_mini.jpg</c>.</summary>
-    public string? MapName { get; set; }
+    public string? MapName
+    {
+        get => _mapName;
+        set
+        {
+            _mapName = value;
+            _radarPath = $"gfx/{value}_radar";
+            _miniPath = $"gfx/{value}_mini";
+        }
+    }
+    private string? _mapName, _radarPath, _miniPath;
 
     /// <summary>Radar world bounds before the padded square texture projection.</summary>
+    public float MapDiagonal { get; set; }
+    public int ViewerTeam { get; set; }
     public Vector2 MapMinXY { get; set; }
     public Vector2 MapMaxXY { get; set; }
 
@@ -166,7 +178,6 @@ public partial class RadarPanel : HudPanel
     }
     private Control _pingLayer = null!;
     private readonly System.Collections.Generic.List<(Rect2 Rect, Color Color)> _pingDraws = new();
-    private readonly System.Collections.Generic.List<int> _remoteIdScratch = new();
     private bool _wasDrawn;
 
     public override void _Ready()
@@ -176,7 +187,8 @@ public partial class RadarPanel : HudPanel
         _minimapBackdrop.Draw += () =>
         {
             if (_showBackdrop)
-                DrawBackground(_minimapBackdrop);
+                DrawBackgroundRect(new Rect2(Vector2.Zero, Size), LiveBgAlpha, null, _minimapBackdrop,
+                    _maximized ? "border_default" : null);
         };
         AddChild(_minimapBackdrop);
         _minimapCopy = new BackBufferCopy { ShowBehindParent = true, Visible = false };
@@ -205,7 +217,6 @@ public partial class RadarPanel : HudPanel
     // ---- visual constants (the modernized stand-ins for the QC hud_panel_radar_* skin cvars) ----
 
     private static readonly Color BackgroundColor = new(0.05f, 0.06f, 0.08f, 0.45f);
-    private static readonly Color BorderColor = new(1f, 1f, 1f, 0.18f);
 
     // QC HUD_Radar_GetZoomFactor / scale constants. hud_panel_radar_scale is pixels-per (mi_scale) world unit in
     // the QC; without the loaded minimap bounds we treat _scale as "how many world units fill the radar width"
@@ -218,12 +229,7 @@ public partial class RadarPanel : HudPanel
         if (_maximized) LayoutMaximized();
         if (!Visible)
             return;
-        bool active = _maximized || IsConfiguring;
-        if (!active && Net is not null && !TemporarilyHidden)
-        {
-            int enable = Mathf.RoundToInt(GlobalF("hud_panel_radar", 1f));
-            active = enable == 2 || (enable != 0 && VortexArena.Common.Gameplay.Scoring.GameScores.Teamplay);
-        }
+        bool active = ShouldDrawInCurrentMode();
         if (!active)
         {
             if (_wasDrawn)
@@ -243,10 +249,6 @@ public partial class RadarPanel : HudPanel
 
     /// <summary>QC <c>panel.panel_name</c> = "radar".</summary>
     public override string PanelId => "radar";
-
-    // The luma table already carries radar's pos/size/bg (0 0 / 0.2 0.25 / border_corner_northwest), so we do
-    // NOT override DefaultLayout/DefaultBg — the base virtuals look them up. The standalone NetGame path sets
-    // Position/Size manually and never calls LoadConfig, so those defaults only apply to the discovered panel.
 
     // -------------------------------------------------------------------------------------------------
     //  Behaviour-cvar defaults (HudConfig invokes this by reflection). Mirrors radar.qh + teamradar defaults.
@@ -276,7 +278,7 @@ public partial class RadarPanel : HudPanel
     {
         if (Net is null || TemporarilyHidden)
             return false;
-        if (_maximized)
+        if (_maximized || IsConfiguring)
             return true;
         int enable = Mathf.RoundToInt(GlobalF("hud_panel_radar", 1f));
         return enable == 2 || (enable != 0 && VortexArena.Common.Gameplay.Scoring.GameScores.Teamplay);
@@ -284,30 +286,44 @@ public partial class RadarPanel : HudPanel
 
     protected override void DrawPanel()
     {
+        using var scope = Client.FrameProfiler.Scope("hud.radar");
         _showBackdrop = false;
         _minimapDraw = null;
-        if (_minimapCopy.Visible) _minimapCopy.Hide();
-        if (_minimapBackdrop.Visible) _minimapBackdrop.Hide();
-        if (_minimapLayer.Visible) _minimapLayer.Hide();
-        if (_minimapLayer.Material is not null) _minimapLayer.Material = null;
         _pingDraws.Clear();
-        if (_pingLayer is not null && _pingLayer.Visible) _pingLayer.Hide();
-        ClientNet? net = Net;
         _clickValid = false;
-        if (net is null || TemporarilyHidden)
-            return; // self-blank: no data → draw nothing
+        DrawRadar();
 
-        // ---- panel enable + team gating (QC HUD_Radar, radar.qc:191-194) ----
-        // hud_panel_radar: 0 = disabled, 1 = enabled (team modes only), 2 = also enabled in non-team modes.
-        // The standalone radar isn't driven by the HUD show-mode machinery, so honour the cvar here directly.
-        int enable = Mathf.RoundToInt(GlobalF("hud_panel_radar", 1f));
-        if (!_maximized && (enable == 0 || enable != 2 && !VortexArena.Common.Gameplay.Scoring.GameScores.Teamplay))
+        // Keep child layers in sync even on early exits. Avoid detaching a live shader every frame.
+        _minimapBackdrop.Visible = _showBackdrop;
+        if (_showBackdrop) _minimapBackdrop.QueueRedraw();
+        _minimapCopy.Visible = _minimapLayer.Visible = _minimapDraw.HasValue;
+        if (_minimapDraw.HasValue)
+        {
+            _minimapCopy.Rect = new Rect2(Vector2.Zero, Size);
+            _minimapLayer.Material ??= SharedMinimapMaterial();
+            _minimapLayer.QueueRedraw();
+        }
+        else if (_minimapLayer.Material is not null)
+            _minimapLayer.Material = null;
+        _pingLayer.Visible = _pingDraws.Count > 0;
+        if (_pingLayer.Visible) _pingLayer.QueueRedraw();
+    }
+
+    private void DrawRadar()
+    {
+        ClientNet? net = Net;
+        if (net is null || !ShouldDrawInCurrentMode())
             return;
 
-        // Draw in the live control size so this works both as a discovered panel (Size == Cfg.SizePx, set by
-        // LoadConfig) and standalone (Size set manually by NetGame). panel-local space: origin = top-left.
-        Vector2 size = Size;
-        Vector2 center = size * 0.5f;
+        // Missing art suppresses the whole panel in play. The editor still shows its frame.
+        Texture2D? mini = string.IsNullOrEmpty(MapName) ? null
+            : TextureCache.Get(_radarPath) ?? TextureCache.Get(_miniPath);
+        if (!string.IsNullOrEmpty(MapName) && (mini is null || !HasMapBounds))
+            return;
+
+        float unit = Client.ShowNamesLayer.PixelsPerVirtualUnit(GetViewportRect().Size.Y, GlobalF("vid_conheight", 600f));
+        Vector2 center = Size * 0.5f;
+        Vector2 size = Size - Vector2.One * (2f * Cfg.Padding * unit);
 
         float radius = Mathf.Min(size.X, size.Y) * 0.5f;
         if (radius <= 0f)
@@ -315,14 +331,7 @@ public partial class RadarPanel : HudPanel
 
         // ---- skin border frame (QC HUD_Panel_DrawBg → draw_BorderPicture). No-op when the panel's bg is "0". ----
         _showBackdrop = !IsConfiguring;
-        if (_showBackdrop)
-        {
-            _minimapBackdrop.Show();
-            _minimapBackdrop.QueueRedraw();
-        }
 
-        // Foreground alpha (QC hud_panel_radar_foreground_alpha * panel_fg_alpha). When discovered it folds the
-        // HUD/scoreboard fade in via LiveFgAlpha; standalone LiveFgAlpha defaults to ~0.9, which is fine.
         // QC teamradar_loadcvars: a foreground_alpha of 0 (or unset) defaults to 0.8 — match that faithfully so a
         // skin that zeroes it still shows the radar rather than blanking. NaN/Inf cvars collapse to the default.
         float fgCvar = CvarF("foreground_alpha", 1f);
@@ -330,7 +339,7 @@ public partial class RadarPanel : HudPanel
             fgCvar = 0.8f;
         float panelAlpha = Mathf.Clamp(LiveFgAlpha, 0f, 1f);
         float fgAlpha = Mathf.Clamp(fgCvar, 0f, 1f) * panelAlpha;
-        if (fgAlpha <= 0.001f)
+        if (panelAlpha <= 0.001f)
             return;
 
         // ---- rotation (QC HUD_Radar_GetAngle) ----
@@ -433,15 +442,8 @@ public partial class RadarPanel : HudPanel
             return center + new Vector2(rrx * flipX, -rry) * worldToPixels;
         }
 
-        if (selfFinite && HasMapBounds && !string.IsNullOrEmpty(MapName))
+        if (selfFinite && HasMapBounds && mini is not null)
         {
-            Texture2D? mini = TextureCache.GetFirst($"gfx/{MapName}_radar", $"gfx/{MapName}_mini");
-            if (mini is null)
-            {
-                DrawRadarFallback(size, fgAlpha);
-                return;
-            }
-
             // Draw just the raw map rectangle using its cropped UVs in the padded square image.
             Vector2 margin = (Vector2.One - mapSpan / pictureSpan) * 0.5f;
             var pts = new[]
@@ -460,16 +462,8 @@ public partial class RadarPanel : HudPanel
                 System.Array.Reverse(uvs);
             }
             if (AllFinite(pts))
-            {
                 _minimapDraw = (mini, pts, uvs, fgAlpha);
-                _minimapCopy.Rect = new Rect2(Vector2.Zero, size);
-                _minimapCopy.Show();
-                if (_minimapLayer.Material is null) _minimapLayer.Material = SharedMinimapMaterial();
-                _minimapLayer.Show();
-                _minimapLayer.QueueRedraw();
-            }
         }
-
         else
         {
             DrawRadarFallback(size, fgAlpha);
@@ -478,8 +472,7 @@ public partial class RadarPanel : HudPanel
         // ---- Onslaught radar links (QC draw_teamradar_link over g_radarlinks, radar.qc:301): the control-point /
         // generator power-connection lines, drawn UNDER the player blips + objective icons (QC draws links before
         // the entcs players + icons). Each link is a quad between the two endpoints, colored at each end by that
-        // end's owning team (QC colormapPaletteColor per end — reproduced here by TeamColor, which already maps a
-        // NUM_TEAM_* code to the faithful Team_ColorRGB). Off in any non-Onslaught mode (the list is empty). ----
+        // end's palette color. ----
         if (selfFinite)
         {
             foreach (ClientNet.RadarLink link in net.RadarLinks)
@@ -491,44 +484,16 @@ public partial class RadarPanel : HudPanel
                 Vector2 b = WorldToScreen(link.B.X, link.B.Y);
                 if (!float.IsFinite(a.X) || !float.IsFinite(a.Y) || !float.IsFinite(b.X) || !float.IsFinite(b.Y))
                     continue;
-                Color ca = WithAlpha(TeamColor(link.TeamA), fgAlpha);
-                Color cb = WithAlpha(TeamColor(link.TeamB), fgAlpha);
-                DrawLinkQuad(a, b, ca, cb);
+                NVec3 start = Teams.ColormapPaletteColor(link.TeamA, now);
+                NVec3 end = Teams.ColormapPaletteColor(link.TeamB, now);
+                Color ca = new(start.X, start.Y, start.Z, panelAlpha);
+                Color cb = new(end.X, end.Y, end.Z, panelAlpha);
+                DrawLinkQuad(a, b, ca, cb, unit);
             }
         }
 
-        // Snapshot the remote-id set before iterating: RemoteIds is a live view over the net layer's dictionary,
-        // and a snapshot/forget arriving mid-frame (or the public ForgetRemote) would otherwise throw
-        // "collection was modified" out of this every-frame draw path. ToArray copies the keys defensively.
         if (selfFinite)
         {
-            _remoteIdScratch.Clear();
-            foreach (int rid in net.RemoteIds)
-                _remoteIdScratch.Add(rid);
-            for (int ri = 0; ri < _remoteIdScratch.Count; ri++)
-            {
-                int netId = _remoteIdScratch[ri];
-                if (netId == localId || netId == net.SpectatingNetId)
-                    continue;
-                if (!net.SampleRemote(netId, now, out NVec3 origin, out NVec3 angles))
-                    continue;
-                if (!net.TryGetRemoteState(netId, out NetEntityState state))
-                    continue;
-                // QC: the radar draws ONLY players (draw_teamradar_player) here + gametype-objective icons
-                // (draw_teamradar_icon over g_radaricons — CTF flags / DOM points / KH keys) drawn separately
-                // below from the networked RadarObjectives. It NEVER shows regular items, projectiles or gibs.
-                if (state.Kind != NetEntityKind.Player && state.Kind != NetEntityKind.Nameplate)
-                    continue;
-                if (!float.IsFinite(origin.X) || !float.IsFinite(origin.Y))
-                    continue; // bad interpolated pose — skip rather than draw a NaN blip
-
-                // Same transform as the minimap image (QC: blips clip to the panel rect, no rim-clamp).
-                Vector2 pos = WorldToScreen(origin.X, origin.Y);
-                if (!float.IsFinite(pos.X) || !float.IsFinite(pos.Y))
-                    continue; // never hand a NaN coordinate to the drawing primitives
-                DrawBlip(pos, state, angles, radarYawDeg, fgAlpha, flipX);
-            }
-
             // ---- waypoint objective icons (QC draw_teamradar_icon over g_radaricons): CTF flags / DOM points /
             // KH keys / player pings — networked as waypoint sprites + team/rule-filtered server-side. A small
             // teamradar sprite at each waypoint's world position, tinted by its networked radar color, drawn UNDER
@@ -536,7 +501,8 @@ public partial class RadarPanel : HudPanel
             // QC draw_teamradar_icon: a FIXED 8x8 px sprite centered on the icon (drawpic coord-'4 4 0', '8 8 0').
             // Every core REGISTER_RADARICON resolves m_radaricon to 0/1, so the only sprite Base ever draws is
             // gfx/teamradar_icon_1 — there is no id-2 sprite. Size is NOT radius-relative.
-            const float iconPx = 8f;
+            float iconPx = 8f * unit;
+            Texture2D? glow = Clickable ? TextureCache.Get("gfx/teamradar_icon_glow") : null;
             float pulseSize = HasMapBounds ? worldToPixels * pictureSpan : iconPx;
             Texture2D? icon = TextureCache.Get("gfx/teamradar_icon_1");
             foreach (VortexArena.Common.Gameplay.Waypoints.WaypointNet wp in net.Waypoints)
@@ -548,7 +514,15 @@ public partial class RadarPanel : HudPanel
                 Vector2 op = WorldToScreen(wp.Origin.X, wp.Origin.Y);
                 if (!float.IsFinite(op.X) || !float.IsFinite(op.Y))
                     continue;
-                Color oc = new(wp.Color.X, wp.Color.Y, wp.Color.Z, fgAlpha * Mathf.Clamp(wp.Fade, 0f, 1f));
+                // Only live, selectable team objectives glow. Radar icons ignore the 3D lifetime fade.
+                NVec3 tint = wp.Extra >= 0 ? Common.Gameplay.Waypoints.WaypointRegistry.Resolve(wp.SpriteName, wp.Extra).Color : wp.Color;
+                Color oc = new(tint.X, tint.Y, tint.Z, panelAlpha);
+                if (glow is not null && wp.Health >= 0f && (wp.Team == ViewerTeam || !Common.Gameplay.Scoring.GameScores.Teamplay)
+                    && _mousePanelPos.DistanceTo(op) < iconPx)
+                {
+                    var gc = new Color(Mathf.Min(oc.R * 1.5f, 1f), Mathf.Min(oc.G * 1.5f, 1f), Mathf.Min(oc.B * 1.5f, 1f), panelAlpha);
+                    DrawTextureRect(glow, new Rect2(op - Vector2.One * iconPx, Vector2.One * (2f * iconPx)), false, gc);
+                }
                 var orect = new Rect2(op - new Vector2(iconPx, iconPx) * 0.5f, new Vector2(iconPx, iconPx));
                 if (icon is not null)
                     DrawTextureRect(icon, orect, false, oc);
@@ -565,52 +539,36 @@ public partial class RadarPanel : HudPanel
                 }
             }
         }
-        if (_pingDraws.Count > 0 && _pingLayer is not null)
+
+        // Draw players over the objectives, and only when the server supplied private radar data.
+        if (selfFinite)
         {
-            _pingLayer.Show();
-            _pingLayer.QueueRedraw();
+            foreach (int id in net.RemoteIdKeys)
+            {
+                if (id == localId || id == net.SpectatingNetId || !net.TryGetRemoteState(id, out var state)
+                    || !state.IsRadarContact)
+                    continue;
+                if (!net.SampleRemote(id, now, out NVec3 origin, out NVec3 angles))
+                {
+                    origin = state.Origin;
+                    angles = state.Angles;
+                }
+                DrawPlayerArrow(WorldToScreen(origin.X, origin.Y), angles.Y, radarYawDeg,
+                    TeamColor(state.Colormap), panelAlpha, unit, flipX);
+            }
         }
 
-        // ---- maximized clickable spawn-selector overlay (QC HUD_Radar_Mouse, radar.qc): a hover-glow on the
-        // nearest waypoint under the cursor + the "Click to select spawn location" prompt. Only in the clickable
-        // mouse mode. ----
         if (Clickable && selfFinite)
         {
-            Texture2D? glow = TextureCache.Get("gfx/teamradar_icon_glow");
-            const float glowPx = 16f;
-            foreach (VortexArena.Common.Gameplay.Waypoints.WaypointNet wp in net.Waypoints)
-            {
-                if (!float.IsFinite(wp.Origin.X) || !float.IsFinite(wp.Origin.Y))
-                    continue;
-                Vector2 op = WorldToScreen(wp.Origin.X, wp.Origin.Y);
-                if (!float.IsFinite(op.X) || !float.IsFinite(op.Y))
-                    continue;
-                // QC: highlight the waypoint within 8px of the cursor (mouse hover pick radius).
-                if ((_mousePanelPos - op).Length() > 8f)
-                    continue;
-                // QC draws gfx/teamradar_icon_glow at 1.5x-brightened wp color (the selected highlight).
-                Color gc = new(
-                    Mathf.Min(wp.Color.X * 1.5f, 1f),
-                    Mathf.Min(wp.Color.Y * 1.5f, 1f),
-                    Mathf.Min(wp.Color.Z * 1.5f, 1f),
-                    fgAlpha);
-                var grect = new Rect2(op - new Vector2(glowPx, glowPx) * 0.5f, new Vector2(glowPx, glowPx));
-                if (glow is not null)
-                    DrawTextureRect(glow, grect, false, gc);
-                else
-                    DrawRect(grect, gc); // fallback highlight if the glow sprite is missing
-            }
-
-            // QC HUD_Radar: the centred call-to-action prompt across the radar rect.
             string prompt = net.Health <= 0 ? "Click to select spawn location" : "Click to select teleport destination";
-            DrawTextCentered(new Vector2(0, 4f), size.X, prompt, new Color(1f, 1f, 1f, fgAlpha));
+            DrawTextCentered(new Vector2(0, 4f), Size.X, prompt, new Color(1f, 1f, 1f, fgAlpha));
         }
 
         // Cache the live WorldToScreen parameters so HandleClick can invert the exact transform the user sees.
         if (_maximized)
         {
             _clickCenter = center;
-            _clickSize = size;
+            _clickSize = Size;
             _clickWorldToPixels = worldToPixels;
             _clickYawRad = yawRad;
             _clickFlipX = flipX;
@@ -636,11 +594,7 @@ public partial class RadarPanel : HudPanel
             if (float.IsFinite(lp.X) && float.IsFinite(lp.Y))
                 localPos = lp;
         }
-        DrawPlayerArrow(localPos, localYaw, radarYawDeg, LocalColorTint, fgAlpha, isLocal: true, flipX);
-
-        // Rectangular frame edge (subtle), drawn last inside the clip so it reads over the map image.
-        DrawRect(new Rect2(Vector2.One, size - new Vector2(2f, 2f)),
-            WithAlpha(BorderColor, BorderColor.A * fgAlpha / 0.9f), filled: false, width: 1.5f);
+        DrawPlayerArrow(localPos, localYaw, radarYawDeg, LocalColorTint, panelAlpha, unit, flipX);
     }
 
     private void DrawRadarFallback(Vector2 size, float alpha)
@@ -667,13 +621,13 @@ public partial class RadarPanel : HudPanel
     /// <summary>QC draw_teamradar_link: a connection line between two radar points as a thin 4-vertex quad, each
     /// END tinted by its own team color (QC builds the quad with the two per-end colors). A ~2px-wide band along
     /// the A→B direction so it reads on the rotated minimap; degenerate (zero-length) links are skipped.</summary>
-    private void DrawLinkQuad(Vector2 a, Vector2 b, Color colorA, Color colorB)
+    private void DrawLinkQuad(Vector2 a, Vector2 b, Color colorA, Color colorB, float unit)
     {
         Vector2 dir = b - a;
         float len = dir.Length();
         if (len < 0.001f)
             return;
-        Vector2 perp = new Vector2(-dir.Y, dir.X) / len; // half-width 1px → ~2px band (QC link thickness)
+        Vector2 perp = new Vector2(-dir.Y, dir.X) * (unit / len); // half-width 1px → ~2px band (QC link thickness)
         var pts = new Vector2[]
         {
             a - perp, b - perp, b + perp, a + perp,
@@ -707,24 +661,14 @@ public partial class RadarPanel : HudPanel
         };
     }
 
-    /// <summary>Draw one remote player contact as a team-colored facing arrow (QC <c>draw_teamradar_player</c>),
-    /// dimmed when dead. Only players reach here (the loop filters everything else, like QC).</summary>
-    private void DrawBlip(Vector2 pos, in NetEntityState state, NVec3 angles, float radarYawDeg, float fgAlpha, float flipX)
-    {
-        bool dead = (state.Flags & NetEntityFlags.Dead) != 0;
-        Color color = TeamColor(state.Colormap);
-        float a = fgAlpha * (dead ? 0.35f : 1f);
-        DrawPlayerArrow(pos, angles.Y, radarYawDeg, color, a, isLocal: false, flipX);
-    }
-
     /// <summary>
     /// Draw a player marker as a facing-oriented arrow — the C# port of QC <c>draw_teamradar_player</c>. The QC
-    /// draws two stacked quads: a slightly larger contrast quad (black behind a colored player, white behind the
+    /// draws two stacked quads: a slightly larger contrast quad (white behind a colored player, black behind the
     /// white own-player) and the colored arrow on top, both rotated by the entity's yaw relative to the radar
     /// angle. <paramref name="yawDeg"/> is the entity's Quake yaw; <paramref name="radarYawDeg"/> is the radar's
     /// rotation so the arrow points the right way on a rotated map.
     /// </summary>
-    private void DrawPlayerArrow(Vector2 pos, float yawDeg, float radarYawDeg, Color color, float alpha, bool isLocal, float flipX = 1f)
+    private void DrawPlayerArrow(Vector2 pos, float yawDeg, float radarYawDeg, Color color, float alpha, float unit, float flipX)
     {
         if (alpha <= 0.001f)
             return;
@@ -748,8 +692,10 @@ public partial class RadarPanel : HudPanel
         if (flipX < 0f) { forward.X = -forward.X; right.X = -right.X; }
 
         // QC draws every player (incl. the local one) at the SAME fixed pixel size — no per-player scaling.
-        // Contrast backing quad (QC rgb2: black behind a colored arrow, white behind the white own-player), then
+        // Contrast backing quad (QC rgb2: white behind a colored arrow, black behind the white own-player), then
         // the colored arrow on top. Exact QC vertex offsets: backing (3, 4, 2.5, 2), colored (2, 3, 2, 1).
+        forward *= unit;
+        right *= unit;
         Color contrast = IsNearWhite(color)
             ? new Color(0f, 0f, 0f, alpha)
             : new Color(1f, 1f, 1f, alpha);
@@ -777,25 +723,10 @@ public partial class RadarPanel : HudPanel
         DrawColoredPolygon(pts, color);
     }
 
-    /// <summary>
-    /// Map a player's <see cref="NetEntityState.Colormap"/> to its radar tint — the C# port of QC
-    /// <c>Team_ColorRGB(entcs_GetTeam(...))</c> (teamradar.qc <c>draw_teamradar_player</c>). The server writes
-    /// <c>Colormap = (int)p.Team</c> (ServerNet), so the low byte carries the real NUM_TEAM_* palette code
-    /// (<see cref="Teams.Red"/>=4, <see cref="Teams.Blue"/>=13, <see cref="Teams.Yellow"/>=12,
-    /// <see cref="Teams.Pink"/>=9) — NOT a 1..4 index — so we switch on those constants and return the faithful
-    /// <c>Team_ColorRGB</c> RGBs (common/teams.qh:76). Anything else (FFA / unknown) is white.
-    /// </summary>
     private static Color TeamColor(int colormap)
     {
-        int team = colormap & 0xFF;
-        return team switch
-        {
-            Teams.Red    => new Color(1f, 0.0625f, 0.0625f, 1f),  // Team_ColorRGB NUM_TEAM_1 (0xFF0F0F)
-            Teams.Blue   => new Color(0.0625f, 0.0625f, 1f, 1f),  // NUM_TEAM_2 (0x0F0FFF)
-            Teams.Yellow => new Color(1f, 1f, 0.0625f, 1f),       // NUM_TEAM_3 (0xFFFF0F)
-            Teams.Pink   => new Color(1f, 0.0625f, 1f, 1f),       // NUM_TEAM_4 (0xFF0FFF)
-            _            => new Color(1f, 1f, 1f, 1f),            // white (no team / FFA)
-        };
+        NVec3 rgb = Teams.ColorRgb(colormap & 0xFF);
+        return new Color(rgb.X, rgb.Y, rgb.Z);
     }
 
     /// <summary>Parse <c>hud_panel_radar_maximized_size</c> ("w h", each a SCREEN fraction) and clamp to the QC
@@ -803,6 +734,8 @@ public partial class RadarPanel : HudPanel
     private Vector2 ParseMaximizedSize()
     {
         string s = CvarStr("maximized_size");
+        if (s == _lastSizeText) return _lastSize;
+        _lastSizeText = s;
         float w = 0.5f, h = 0.5f;
         if (!string.IsNullOrWhiteSpace(s))
         {
@@ -817,7 +750,7 @@ public partial class RadarPanel : HudPanel
         }
         if (!float.IsFinite(w)) w = 0.5f;
         if (!float.IsFinite(h)) h = 0.5f;
-        return new Vector2(Mathf.Clamp(w, 0.2f, 1f), Mathf.Clamp(h, 0.2f, 1f));
+        return _lastSize = new Vector2(Mathf.Clamp(w, 0.2f, 1f), Mathf.Clamp(h, 0.2f, 1f));
     }
 
     /// <summary>

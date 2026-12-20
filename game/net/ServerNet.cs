@@ -2233,8 +2233,9 @@ public sealed class ServerNet : IDisposable
 
             // Gather the peer-visible subset (manager persistents + gametype objectives), capped to a byte count.
             _wpVisible.Clear();
-            foreach (var wp in mgr) if (WaypointVisible(wp, peer) && _wpVisible.Count < 255) _wpVisible.Add(wp);
-            foreach (var wp in _wpScratch) if (WaypointVisible(wp, peer) && _wpVisible.Count < 255) _wpVisible.Add(wp);
+            Player view = peer.Spectatee ?? peer;
+            foreach (var wp in mgr) if (WaypointVisible(wp, view) && _wpVisible.Count < 255) _wpVisible.Add(wp);
+            foreach (var wp in _wpScratch) if (WaypointVisible(wp, view) && _wpVisible.Count < 255) _wpVisible.Add(wp);
 
             bool hasVisible = _wpVisible.Count != 0;
             if (!hasVisible && !st.SentVisibleWaypoints)
@@ -2257,7 +2258,7 @@ public sealed class ServerNet : IDisposable
                 // QC Draw_WaypointSprite SPRITERULE_TEAMPLAY (waypointsprites.qc:514): a teamplay waypoint shows a
                 // DIFFERENT image to own-team / enemy / spectator (model2 / model1 / model3). The port resolves it
                 // here, per peer, instead of networking the triple. Non-teamplay rules return SpriteName unchanged.
-                string spriteFor = wp.SpriteFor((int)peer.Team, peer.IsObserver);
+                string spriteFor = wp.SpriteFor((int)view.Team, view.IsObserver);
                 _scratchWriter.WriteString(spriteFor);
                 // QC packs the radar-icon byte: low 7 bits = m_radaricon (0/1), bit 7 = "ping now" (cnt|BIT(7)),
                 // which the client turns into an expanding gfx/teamradar_ping ring. waypointsprites.qc:187-192.
@@ -2270,9 +2271,9 @@ public sealed class ServerNet : IDisposable
                 _scratchWriter.WriteByte(Clamp255(wp.Color.Z));
                 _scratchWriter.WriteFloat(wp.Health);
                 _scratchWriter.WriteFloat(VortexArena.Common.Gameplay.Waypoints.WaypointSprites.FadeAlpha(wp));
-                _scratchWriter.WriteByte((byte)(wp.HelpmeUntil > now ? 1 : 0));
+                _scratchWriter.WriteByte(wp.WpExtra is >= 0 and < 255 ? wp.WpExtra : 255);
                 _scratchWriter.WriteFloat(wp.MaxDistance);
-                _scratchWriter.WriteBool(wp.Hideable);
+                _scratchWriter.WriteByte((byte)wp.DisplayFor(view, now));
             }
             SendPacket(st.PeerId, _scratchWriter.WrittenSpan, reliable: !hasVisible);
         }
@@ -2324,9 +2325,6 @@ public sealed class ServerNet : IDisposable
     /// (sv_itemstime-gated) and the team-restricted DEFAULT branches.</summary>
     private bool WaypointVisible(VortexArena.Common.Gameplay.Waypoints.WaypointSprite wp, Player peer)
     {
-        // QC: personal waypoints (enemy set) — visible only to that one viewer.
-        if (wp.VisibleForPlayer is not null) return wp.VisibleForPlayer(peer);
-
         // QC IS_PLAYER(view): an in-game client (not an observer/spectator).
         bool isPlayer = !peer.IsObserver;
 
@@ -2343,6 +2341,7 @@ public sealed class ServerNet : IDisposable
             return false;
         }
 
+        if (wp.VisibleForPlayer is not null) return wp.VisibleForPlayer(peer);
         switch (wp.Rule)
         {
             case VortexArena.Common.Gameplay.Waypoints.SpriteRule.Spectator:
@@ -2357,10 +2356,8 @@ public sealed class ServerNet : IDisposable
             }
             case VortexArena.Common.Gameplay.Waypoints.SpriteRule.Teamplay:
                 // QC Draw_WaypointSprite SPRITERULE_TEAMPLAY (waypointsprites.qc:514) is visible to EVERYONE — it
-                // never hides on team; it only swaps the IMAGE (own/enemy/spectator, resolved in SendWaypoints via
-                // SpriteFor). The only "hide" is when the chosen image is "" (QC: if(spriteimage=="") return). So
-                // skip this viewer only when SpriteFor yields an empty image (e.g. a producer left model2 unset).
-                return !string.IsNullOrEmpty(wp.SpriteFor((int)peer.Team, !isPlayer));
+                // an empty sprite suppresses the world marker but leaves the radar icon visible.
+                return wp.RadarIcon > 0 || !string.IsNullOrEmpty(wp.SpriteFor((int)peer.Team, !isPlayer));
             default: // SPRITERULE_DEFAULT
                 // QC: a team-set Default waypoint is visible only to the same team AND only to live players.
                 if (wp.Team != 0)
@@ -3444,18 +3441,10 @@ public sealed class ServerNet : IDisposable
             if (!string.IsNullOrEmpty(e.Model) && e.Model.StartsWith('*'))
             {
                 int brushId = EntityNetBase + e.Index;
-                if ((e.Solid == Solid.Bsp || e.ClassName == "func_rotating") && brushId <= ushort.MaxValue)
-                {
-                    NetEntityState brush = NetEntityState.Empty(brushId);
-                    brush.Kind = NetEntityKind.BrushCollider;
-                    if (e.Solid != Solid.Bsp)
-                        brush.Flags |= NetEntityFlags.NonSolidBrush;
-                    brush.Model = e.Model;
-                    brush.Origin = e.Origin;
-                    brush.Angles = e.Angles;
-                    // A blocking brush can cross the segment even when the brush origin is outside the PVS.
+                // Keep these out of origin-based PVS filtering. A brush's pivot can be across
+                // the level from the visible surface, and collision is needed even out of view.
+                if (brushId <= ushort.MaxValue && BrushSnapshot.TryCreate(brushId, e, out var brush))
                     _entityScratch[brushId] = brush;
-                }
                 continue;
             }
             // Keep the model name for respawn, but remove the broken prop from client snapshots.
@@ -3507,6 +3496,7 @@ public sealed class ServerNet : IDisposable
                 continue;
             if (e.ClassName == OnslaughtControlPoint.ShieldClassName)
                 _onslaughtShields[netId] = e;
+            var (modelOrigin, modelAngles) = Follow.RenderPose(e);
             _entityScratch[netId] = new NetEntityState
             {
                 EntNum = netId,
@@ -3529,8 +3519,8 @@ public sealed class ServerNet : IDisposable
                 Colors = kind == NetEntityKind.Body ? e.Colors : 0,
                 UpperAction = kind == NetEntityKind.Body ? (byte)e.AnimUpperAction : (byte)0,
                 AnimActionTime = kind == NetEntityKind.Body ? e.AnimActionStart : 0f,
-                Origin = e.Origin,
-                Angles = e.Angles,
+                Origin = modelOrigin,
+                Angles = modelAngles,
                 Velocity = e.Velocity,             // static entities keep 0 → the delta never sends it
                 Effects = e.Effects,
                 Colormap = (int)e.Team,
@@ -3601,7 +3591,7 @@ public sealed class ServerNet : IDisposable
                 s.OrbRadius = (int)(e.Maxs.X * 2f);
             }
             _entityScratch[netId] = s;
-            _entityBounds[netId] = RelevanceBounds(e.Origin, e.Mins, e.Maxs);
+            _entityBounds[netId] = RelevanceBounds(modelOrigin, e.Mins, e.Maxs);
         }
 
         // Antilag breadth (world.qc:EndFrame): besides players, record the position history of every MONSTER and
@@ -3673,14 +3663,8 @@ public sealed class ServerNet : IDisposable
     /// then nothing — equivalent to QC never including the bit in this recipient's SendFlags; the client's enemy
     /// value stays the default 0, and the shownames status bar is team-gated client-side anyway).</item>
     /// </list>
-    /// NB on ORIGIN/ANGLES: QC also marks those ent_cs props private, but in QC the VISIBLE player MODEL is a
-    /// SEPARATE csqcmodel channel that is sent (PVS-gated) regardless of the ent_cs mask — the mask only hides the
-    /// out-of-PVS radar GPS. The port folds the model + ent_cs into one state whose origin IS the render position,
-    /// and already PVS-culls the whole entity when out of view (the bullet above), so an enemy's origin is governed
-    /// by PVS exactly as QC's csqcmodel origin is. Freezing origin here would wrongly stall a VISIBLE enemy's model,
-    /// so only HEALTH/ARMOR (which have no csqcmodel counterpart and are otherwise leaked even for visible enemies)
-    /// are stripped. The residual out-of-PVS GPS degrade is its own tracked gap (csqcmodel.force_updates).
-    ///
+    /// A visible enemy retains the pose for its model but is marked RadarHidden. Outside
+    /// the PVS, only private ent_cs contacts survive, as lightweight Nameplate records.
     /// Returns <see cref="_entityScratch"/> unchanged only when NEITHER filter applies (a fast no-op path).
     /// </summary>
     private IReadOnlyDictionary<int, NetEntityState> RelevantEntitiesFor(
@@ -3756,6 +3740,7 @@ public sealed class ServerNet : IDisposable
                 continue;
 
             bool isOwn = kv.Key == ownNetId;
+            bool modelVisible = true;
 
             // PVS cull: never cull the recipient's own entity (it ships as the client's LocalState slice); keep anything
             // whose bounds touch a cluster the recipient can see — DIRECTLY or THROUGH a visible portal (the
@@ -3766,28 +3751,18 @@ public sealed class ServerNet : IDisposable
                 bool anyVisible = false;
                 for (int vc = 0; vc < _viewClustersScratch.Count && !anyVisible; vc++)
                     anyVisible = pvs!.BoxAnyClusterVisibleFrom(_viewClustersScratch[vc], b.Min, b.Max);
-                if (!anyVisible)
-                    continue; // out of PVS (incl. through portals) → drop (delta turns it into a removal)
+                modelVisible = anyVisible;
             }
 
             NetEntityState state = kv.Value;
-
-            // ent_cs enemy-privacy mask: a live remote PLAYER (the entcs owner IS_PLAYER) whose recipient is an
-            // enemy → strip the private HEALTH/ARMOR slice. SAME_TEAM = teamplay ? sameTeamColor : (to == player);
-            // a distinct player is never the same entity, so in a non-team game EVERY other player is an enemy (you
-            // never learn anyone else's HP — FFA). The own entity ships unmasked (it IS this recipient — the
-            // client keeps it as its LocalState slice, never in the remote table).
-            if (applyPrivacy && !isOwn && state.Kind == NetEntityKind.Player)
+            if (!isOwn && state.Kind == NetEntityKind.Player)
             {
-                bool sameTeam = teamplay && ownerTeam != 0 && state.Colormap == ownerTeam;
-                if (!sameTeam)
-                {
-                    // Zero the private resource fields (constant → one zero on first sight, then the delta is silent;
-                    // matches QC ANDing HEALTH/ARMOR out of this recipient's SendFlags so its value stays default 0).
-                    state.Health = 0;
-                    state.Armor = 0;
-                }
+                bool privateData = !applyPrivacy || (teamplay && ownerTeam != 0 && state.Colormap == ownerTeam);
+                if (!state.ApplyPlayerVisibility(modelVisible, privateData))
+                    continue;
             }
+            else if (!modelVisible)
+                continue;
 
             // [W-vehicleview] the cockpit block is owner-private: the host path reads only LocalServerPlayer.VehicleView,
             // so a remote client must see its OWN seated HUD and never another pilot's bars. Reset every non-own player's
@@ -4717,26 +4692,23 @@ public sealed class ServerNet : IDisposable
         // (arbitrary cheat args, non-canonical impact_<material>) reach REMOTE clients, not just the listen-server
         // in-process mirror.
         Span<byte> body = stackalloc byte[EffectNetProtocol.MaxBodyBytes];
-        if (r.Effect is null)
-        {
-            if (!EffectNetProtocol.TryEncodeByName(body, r, out int bodyLen))
-                return false;
-            w.WriteUShort(EffectNetProtocol.ByNameSentinelId);
-            // body = length-prefixed name string, then the EFF_NET payload (framed together so the reader knows the
-            // record extent from the single bodyLen, like the registered branch).
-            int namePos = ReserveCount(w); // reuse the ushort-length reservation helper for the body length prefix
-            int start = w.Length;
-            w.WriteString(r.EffectName);
-            w.WriteBytes(body.Slice(0, bodyLen));
-            PatchCount(w, namePos, w.Length - start);
-            return true;
-        }
-
-        if (!EffectNetProtocol.TryEncode(body, r, out int regLen, firstPersonCasing))
+        bool byName = r.Effect is null;
+        int length;
+        if (!(byName ? EffectNetProtocol.TryEncodeByName(body, r, out length)
+                     : EffectNetProtocol.TryEncode(body, r, out length, firstPersonCasing)))
             return false;
-        w.WriteUShort(r.Effect.RegistryId);
-        w.WriteUShort(regLen);
-        w.WriteBytes(body.Slice(0, regLen));
+
+        int shooter = r.FlashWeapon is null ? 0 : NetIdForEntity(r.Except);
+        if (shooter > 0)
+            body[12] |= MuzzleFlashSource.Flag; // extraflags immediately after the origin
+        w.WriteUShort(r.Effect?.RegistryId ?? EffectNetProtocol.ByNameSentinelId);
+        int sizePos = w.Length;
+        w.WriteUShort(length + (shooter > 0 ? MuzzleFlashSource.Size : 0));
+        if (byName) w.WriteString(r.EffectName);
+        w.WriteBytes(body.Slice(0, length));
+        if (shooter > 0)
+            new MuzzleFlashSource(shooter, r.FlashWeapon!.RegistryId, r.FlashMode).Write(w);
+        if (byName) PatchCount(w, sizePos, w.Length - sizePos - sizeof(ushort));
         return true;
     }
 
@@ -4938,6 +4910,7 @@ public sealed class ServerNet : IDisposable
         // map change that tears this down mid-announce does not race the socket out from under the worker.
         _announce?.Dispose();
         _master?.Dispose();
+        _master = null; // a _Process still queued this frame must not poll the closed socket
         _mods?.Dispose();
         _mods = null;
         _transport.Dispose();

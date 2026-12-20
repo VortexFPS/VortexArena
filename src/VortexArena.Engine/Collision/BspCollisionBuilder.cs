@@ -246,8 +246,10 @@ public static class BspCollisionBuilder
     /// <summary>
     /// Register each inline brush model on <paramref name="models"/> (DP's submodel precache), so a
     /// <c>setmodel(e, "*N")</c> resolves real bounds and <see cref="EngineServices.TryGetEntityBrushModel"/>
-    /// returns the model's clip brushes. A submodel with no brushes (mesh-only, e.g. a func_static) registers
-    /// with bounds only, falling back to the AABB box like DP does for a brushless SOLID_BSP model.
+    /// returns the model's clip brushes. A submodel with no solid brushes or patch triangles (e.g. a
+    /// decorative <c>func_rotating</c> carrying only a <c>SURF_NONSOLID</c> healpod patch) keeps its empty
+    /// brush array rather than null, matching DP's <c>Mod_CollisionBIH_TraceBox</c> on an empty BIH (no
+    /// collision, never falling back to a solid AABB box).
     /// </summary>
     public static void RegisterSubmodels(IEnumerable<Submodel> submodels, ModelService models)
     {
@@ -262,7 +264,7 @@ public static class BspCollisionBuilder
             def.IsBrushModel = true;
             def.Mins = sm.Mins;
             def.Maxs = sm.Maxs;
-            def.CollisionBrushes = sm.Brushes.Length > 0 ? sm.Brushes : null;
+            def.CollisionBrushes = sm.Brushes ?? Array.Empty<Brush>();
         }
     }
 

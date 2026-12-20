@@ -26,14 +26,16 @@ namespace VortexArena.Tests;
 /// with its exact entity keys, the weapon impacts, one effect for every particle <c>type</c> the shipped
 /// effectinfo.txt uses — and both ways of asking for an effect (as a point/box and as a trail).</para>
 ///
-/// Needs the Xonotic reference checkout (<c>../Base</c>) for effectinfo.txt; without it the cases return.
+/// Prefer the upstream checkout, falling back to the original effectinfo bundled with the game.
 /// </summary>
 public class ParticleDarkPlacesTests
 {
     private readonly ITestOutputHelper _out;
     public ParticleDarkPlacesTests(ITestOutputHelper o) => _out = o;
 
-    private static string EffectInfoPath => Path.Combine(TestPaths.BaseCorePk3Dir, "effectinfo.txt");
+    private static readonly string Upstream = Path.Combine(TestPaths.BaseCorePk3Dir, "effectinfo.txt");
+    private static string EffectInfoPath => File.Exists(Upstream) ? Upstream
+        : Path.Combine(TestPaths.CorePk3Dir, "vortex", "original", "effectinfo.txt");
 
     // A floor slab under the spawn point and a pool of water beside it (the analytic world of the older
     // parity tests): sparks bounce off the floor, blood dies on it, bubbles live in the pool.
@@ -71,6 +73,13 @@ public class ParticleDarkPlacesTests
         // Weapon impacts and explosions.
         new Case("machinegun_impact", "machinegun_impact", 1, P, P, new(0, 0, 300), new(0, 0, 300), false),
         new Case("shotgun_impact", "shotgun_impact", 1, P, P, new(-200, 0, 100), new(-200, 0, 100), false),
+        new Case("electro_muzzleflash", "electro_muzzleflash", 1, P, P, new(1000, 0, 0), new(1000, 0, 0), false),
+        new Case("electro_ballexplode", "electro_ballexplode", 1, P, P, default, default, false),
+        new Case("electro_combo", "electro_combo", 1, P, P, default, default, false),
+        new Case("crylink_muzzleflash", "crylink_muzzleflash", 1, P, P, new(1000, 0, 0), new(1000, 0, 0), false),
+        new Case("crylink_impactbig", "crylink_impactbig", 1, P, P, default, default, false),
+        new Case("crylink_joinexplode", "crylink_joinexplode", 1, P, P, default, default, false),
+        new Case("TR_CRYLINKPLASMA", "TR_CRYLINKPLASMA", 1, P, new(160, 0, 48), new(2000, 0, 0), new(2000, 0, 0), true),
         new Case("electro_impact", "electro_impact", 1, P, P, default, default, false),
         new Case("crylink_impact", "crylink_impact", 1, P, P, new(0, 100, 0), new(0, 100, 0), false),
         new Case("rocket_explode", "rocket_explode", 1, P, P, default, default, false),

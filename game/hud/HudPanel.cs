@@ -628,9 +628,9 @@ public abstract partial class HudPanel : Control
     /// <summary>As <see cref="DrawBackgroundRect(Rect2,float)"/>, but with an explicit frame colour — QC's
     /// <c>panel_bg_color</c> override (the scoreboard reassigns it to the TEAM colour around each team's table,
     /// scoreboard.qc:2688-2693, and restores it afterwards). Null keeps the resolved <c>Cfg.BgColor</c>.</summary>
-    protected void DrawBackgroundRect(Rect2 panelRect, float bgAlpha, Color? colorOverride, CanvasItem? target = null)
+    protected void DrawBackgroundRect(Rect2 panelRect, float bgAlpha, Color? colorOverride, CanvasItem? target = null, string? background = null)
     {
-        string bg = Cfg.Bg;
+        string bg = background ?? Cfg.Bg;
         if (string.IsNullOrEmpty(bg) || bg == "0") return; // luma: no frame for this panel
         Color src = colorOverride ?? Cfg.BgColor;
         var col = new Color(src.R, src.G, src.B);

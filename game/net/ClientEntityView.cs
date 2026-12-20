@@ -100,9 +100,18 @@ public sealed partial class ClientEntityView : Node
         set => _viewEntities.WeaponModelFactory = value;
     }
 
+    internal Func<string, Node3D?>? FlashModelFactory
+    {
+        set => _viewEntities.FlashModelFactory = value;
+    }
+
+    internal void Flash(in MuzzleFlashSource source)
+    {
+        if (source.ShooterId != _net.LocalNetId)
+            _viewEntities.Flash(source);
+    }
+
     internal Func<int, bool>? LocalBgmModel { get; set; }
-    internal Dictionary<string, MeshInstance3D> RotatingMeshes { get; } = new();
-    private readonly HashSet<string> _seenRotating = new();
     internal bool ShowLocalBody { get; set; }
     internal NVec3? LocalBodyOrigin { get; set; }
     internal NVec3 LocalBodyAngles { get; set; }
@@ -161,8 +170,6 @@ public sealed partial class ClientEntityView : Node
             _hasDynamicList = true;
             _seen.Clear();
             _dynamicIds.Clear();
-            if (RotatingMeshes.Count != 0)
-                SyncRotatingMeshes();
 
             using (FrameProfiler.Scope("cev.drive"))
             foreach (int id in _net.RemoteIdKeys)
@@ -178,6 +185,10 @@ public sealed partial class ClientEntityView : Node
                     angles = s.Angles;
                 }
 
+                // A player leaving the PVS can remain on radar. Let CullDeparted
+                // remove its previous model and weapon even though the id still exists.
+                if (s.Kind == NetEntityKind.Nameplate)
+                    continue;
                 _seen.Add(id);
                 if (!TrySkipUnchangedStaticItem(id, in s, origin, angles))
                 {
@@ -226,24 +237,6 @@ public sealed partial class ClientEntityView : Node
             using (FrameProfiler.Scope("cev.cull"))
                 _viewEntities.Process();
         }
-    }
-
-    // Inline models already have authoritative poses in the collision snapshot. Their *N names
-    // are map-local, independent of the entity numbers assigned by the server.
-    private void SyncRotatingMeshes()
-    {
-        _seenRotating.Clear();
-        foreach (var state in _net.BrushPoses)
-        {
-            if (state.Model is null || !RotatingMeshes.TryGetValue(state.Model, out var mesh)
-                || !float.IsFinite(state.Origin.LengthSquared()) || !float.IsFinite(state.Angles.LengthSquared()))
-                continue;
-
-            mesh.Transform = new Transform3D(Coords.EntityBasis(state.Angles, state.Model), Coords.ToGodot(state.Origin));
-            _seenRotating.Add(state.Model);
-        }
-        foreach (var (name, mesh) in RotatingMeshes)
-            mesh.Visible = _seenRotating.Contains(name);
     }
 
     private bool TrySkipUnchangedStaticItem(int id, in NetEntityState s, NVec3 origin, NVec3 angles)

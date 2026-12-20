@@ -1682,13 +1682,15 @@ public sealed class PlayerPhysics : IPlayerPhysics
 
         Vector3 originalVelocity = player.Velocity;
         Vector3 primalVelocity = player.Velocity;
+        Vector3 slideOffset = Vector3.Zero;
 
         for (int bump = 0; bump < MaxClipPlanes; ++bump)
         {
             if (player.Velocity == Vector3.Zero)
                 break;
 
-            Vector3 push = player.Velocity * timeLeft;
+            Vector3 push = player.Velocity * timeLeft + slideOffset;
+            slideOffset = Vector3.Zero;
             if (!PushEntity(player, push, out TraceResult trace))
             {
                 blockedflag |= 8; // teleported by a touch
@@ -1708,6 +1710,24 @@ public sealed class PlayerPhysics : IPlayerPhysics
 
             float myFraction = trace.Fraction;
             Vector3 myPlaneNormal = trace.PlaneNormal;
+
+            // On a diagonal wall, rounding the slide endpoint can put it just inside
+            // the wall again (Go). Two copies of one plane have no crease and can
+            // cancel the entire fall. Retry the remaining sweep with the normal
+            // impact clearance, keeping the offset out of the player's velocity.
+            if (myFraction == 0f && myPlaneNormal.Z == 0f && !trace.StartSolid)
+            {
+                for (int i = 0; i < numplanes; ++i)
+                {
+                    if (Vector3.DistanceSquared(planes[i], myPlaneNormal) < 1e-10f)
+                    {
+                        slideOffset = myPlaneNormal * (1f / 32f);
+                        break;
+                    }
+                }
+                if (slideOffset != Vector3.Zero)
+                    continue;
+            }
 
             if (myPlaneNormal.Z != 0f)
             {

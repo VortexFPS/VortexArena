@@ -14,6 +14,7 @@ for scenario in "$@"; do
     mode=dm
     pos="0 0 0"
     no_batch=${VORTEX_NATIVE_NOBATCH:-0}
+    check_cvars=(--cvar sv_cheats 2)
     case "$scenario" in
         courtfun|go|runningmanctf|space-elevator) mode=ctf ;;
         *-rc) mode=rc ;;
@@ -22,6 +23,7 @@ for scenario in "$@"; do
         # The batcher deliberately hides individual gear meshes and stops writing
         # their node transforms. Inspect each prop independently for this check.
         darkzone) pos="296 -480 96"; no_batch=1 ;;
+        erbium) check_cvars+=(--cvar r_world_megabatch 1) ;;
     esac
     if [[ ! -f "data/maps/$map.pk3" ]]; then
         echo "Missing $map. Run ./vx maps before this check." >&2
@@ -31,10 +33,23 @@ for scenario in "$@"; do
         echo "Another game job is running. Try again when it finishes." >&2
         exit 1
     fi
+    # Godot can report a leaked resource after the scene passed and still exit zero.
+    # Read through teardown and require Erbium to exercise real texture-array uploads.
     VORTEX_NATIVE_NOBATCH="$no_batch" "$GODOT" --headless --render-thread safe --path . --fixed-fps 72 \
         --script planning/parity/brush-movers/scene-check.gd \
         --host "$map" --port 27276 --gametype "$mode" --bots 0 --observe "$pos" \
         --cvar sv_public 0 --cvar sv_dedicated_slim 0 --cvar sv_threaded 0 \
         --cvar sv_autopause 0 --cvar cl_idle_warmup 0 --cvar cl_warm_at_boot 0 \
-        --cvar sv_cheats 2 -- "$scenario"
+        "${check_cvars[@]}" -- "$scenario" 2>&1 |
+        awk -v scenario="$scenario" '
+            { print }
+            /megaBatch=[1-9][0-9]*b/ { batched = 1 }
+            /^ERROR:|^SCRIPT ERROR:|ObjectDB instances leaked|Unhandled exception/ { failed = 1 }
+            END {
+                if (scenario == "erbium" && !batched) {
+                    print "Erbium did not build any world texture arrays."
+                    failed = 1
+                }
+                exit failed
+            }'
 done

@@ -326,7 +326,7 @@ public static class WorldMegaBatch
             // Upload Texture2DArrays with 2 concurrent transfer workers (matching AssetSystem._loadUploadGate)
             // so RenderingServer's transfer threads overlap without saturating the render thread.
             var uploaded = new Texture2DArray?[eligible.Count, 4];
-            if (arrayUploads.Count >= 2)
+            if (arrayUploads.Count >= 2 && assets.SupportsParallelTextureUploads)
             {
                 System.Threading.Tasks.Parallel.For(0, arrayUploads.Count,
                     new System.Threading.Tasks.ParallelOptions { MaxDegreeOfParallelism = 2 },

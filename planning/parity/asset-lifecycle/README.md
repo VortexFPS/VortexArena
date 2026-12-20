@@ -36,3 +36,26 @@ Run the serialized control first. The second command deliberately races the dumm
 On Godot 4.6.3 the parallel case reported duplicate resource IDs, null textures and a segmentation fault. The serialized control finished cleanly. A fixed engine may pass both. These probes demonstrate two ways to trigger the same symptom without game code. They cannot identify the exact texture behind every startup message.
 
 Headless clients without a rendering device now use the ordinary main-thread precache path during match startup. This can make those loads slower. The shared streamer still runs during play. Graphical clients retain parallel loading and the project render-thread setting is unchanged.
+
+## Check map texture ownership through exit
+
+```sh
+for i in $(seq 1 10); do
+    planning/parity/brush-movers/check.sh erbium || exit 1
+done
+```
+
+The Erbium check forces world texture batching on, verifies that the renderer built batches, and moves the lift through a full cycle. It reads the entire process log, including messages after scene shutdown. A Godot error or leaked ObjectDB instance fails the check even when Godot returns zero.
+
+Before the fix, one of ten ordinary Erbium runs logged a leaked `DummyTexture` after Godot finished disposing tracked instances. The map loader was still uploading texture arrays on two threads with prewarming disabled. The dummy renderer allocates a resource slot on the calling thread before queueing initialization. Two live textures could claim the same slot.
+
+To trace ownership, temporary instrumentation in `WorldMegaBatch.TryBuildPlan` recorded each live array's bucket, channel and resource ID before binding the arrays to materials. The low 32 bits identify the slot in Godot 4.6.3. In one first pass, bucket 12's normal and gloss arrays both held slot 404 with different IDs. That left only 42 distinct slots for 43 live arrays.
+
+| Erbium stress test | Upload passes | Duplicate live slots | Leaked allocations reported at exit |
+| --- | ---: | ---: | ---: |
+| Two upload workers | 100 | 34 | 20 |
+| Serial uploads | 100 | 0 | 0 |
+
+Each variant ran four processes with 25 uploads of the same 43-array set per process. Intermediate sets were disposed and synchronized before the next upload. The last set stayed with the scene through shutdown. The trace and repetition loop were removed after diagnosis.
+
+The dummy renderer now resolves missing world materials and uploads arrays serially. It still builds the same batches. Graphical clients keep their existing parallel paths.

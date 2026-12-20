@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using Godot;
 using VortexArena.Formats.Materials;
+using VortexArena.Game.Loaders;
 using VortexArena.Game.Menu;
 
 namespace VortexArena.Game.Client;
@@ -399,8 +400,9 @@ public sealed partial class WaterRenderer : Node
                     if (ReferenceEquals(from.Def, source.Def) && ReferenceEquals(from.Water, source.Water)) { own = material; break; }
                 if (own is null)
                 {
-                    own = (ShaderMaterial)current.Duplicate();
-                    own.Shader = source.Plain;
+                    // Duplicate only copies uniforms declared by the plain shader. Replay the full
+                    // binding list, including the live pass's Fresnel, alpha and tint parameters.
+                    own = AssetSystem.CloneShaderMaterialFast(current, source.Plain);
                     WaterMaterial copy = new() { Material = new WeakReference<ShaderMaterial>(own), Plain = source.Plain, Water = source.Water, Def = source.Def, PlaneOwned = true };
                     lock (s_materials) s_materials.Add(copy);
                     found.Materials.Add((own, copy));

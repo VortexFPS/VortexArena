@@ -524,6 +524,16 @@ public abstract partial class HudPanel : Control
         DrawBackgroundRect(new Rect2(Vector2.Zero, Size2), LiveBgAlpha, null, target);
     }
 
+    /// <summary>Paint the panel chrome scaled by an extra per-panel alpha factor (e.g. NotifyPanel's
+    /// scoreboard-overlap dimming in <c>notify.qc:79</c>). Respects the configure-mode pre-pass guard.</summary>
+    protected void DrawBackgroundScaled(float alphaScale, CanvasItem? target = null)
+    {
+        if (_configureBgDrawn) return;
+        float a = LiveBgAlpha * Mathf.Clamp(alphaScale, 0f, 1f);
+        if (a <= 0f) return;
+        DrawBackgroundRect(new Rect2(Vector2.Zero, Size2), a, null, target);
+    }
+
     /// <summary>Paint the skin 9-slice border frame (QC <c>HUD_Panel_DrawBg</c>) around an explicit panel-local
     /// <paramref name="panelRect"/> at <paramref name="bgAlpha"/>. The full-panel <see cref="DrawBackground()"/>
     /// passes <c>(0,0,Size2)</c>; the weapons panel passes the shrunk owned-weapon grid rect so the frame

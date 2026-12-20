@@ -38,6 +38,7 @@ public partial class Hud : CanvasLayer
     public PowerupsPanel Powerups { get; private set; } = null!;
     public ScoreboardPanel Scoreboard { get; private set; } = null!;
     public CenterPrintPanel CenterPrint { get; private set; } = null!;
+    public ChatPanel Chat { get; private set; } = null!;
     public NotifyPanel Notify { get; private set; } = null!;
     public CrosshairPanel Crosshair { get; private set; } = null!;
     public TimerPanel Timer { get; private set; } = null!;
@@ -71,6 +72,10 @@ public partial class Hud : CanvasLayer
     /// <summary>Scoreboard cross-fade (0 = not shown … 1 = fully up). The net/match layer drives it; non-WITH_SB
     /// panels fade their alpha by <c>1 − ScoreboardFade</c> (QC <c>panel_fade_alpha</c>), without losing Visible.</summary>
     public float ScoreboardFade { get; set; }
+
+    /// <summary>Screen-space bounds of the active scoreboard (QC <c>scoreboard_left/top/right/bottom</c>), fed
+    /// by the net/match layer so <see cref="NotifyPanel"/> can dim to 0.5 alpha when overlapping it.</summary>
+    public Rect2 ScoreboardRect { get; set; }
 
     /// <summary>Global HUD fade (QC <c>hud_fade_alpha</c>; 1 = opaque). Settable by the host if it wants the HUD
     /// to dim under a menu; defaults to fully on.</summary>
@@ -154,6 +159,7 @@ public partial class Hud : CanvasLayer
             else if (GodotObject.InstanceFromId(centerPrintId) is CenterPrintPanel panel && panel.IsInsideTree())
                 panel.Add(args[1]);
         }, "show a center-screen message on this client");
+        Chat         = Get<ChatPanel>();
         Notify       = Get<NotifyPanel>();
         Crosshair    = Get<CrosshairPanel>();
         Timer        = Get<TimerPanel>();
@@ -254,6 +260,13 @@ public partial class Hud : CanvasLayer
         Vector2 vp = GetViewport().GetVisibleRect().Size;
         float fade = Mathf.Clamp(HudFadeAlpha, 0f, 1f);
         float sbFade = Mathf.Clamp(ScoreboardFade, 0f, 1f);
+
+        if (Notify is not null)
+        {
+            Notify.ScoreboardFade = sbFade;
+            Notify.ScoreboardRect = ScoreboardRect;
+            Notify.SetIntermission(Intermission);
+        }
 
         // Drive the HUD dock background (QC HUD_Main dock block): it draws at hud_dock_alpha * hud_fade_alpha,
         // tinted by the local team color when hud_dock_color_team + teamplay. Self-blanks while hud_dock is off.

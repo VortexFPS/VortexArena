@@ -202,7 +202,8 @@ public static class NotificationsList
         const int S = 2, F = 1;
 
         void D(string name, string icon, string normal, string gentle = "")
-            => Notifications.Info("DEATH_SELF_" + name, S, F, Args, icon, normal, gentle, enabled: false);
+            => Notifications.Info("DEATH_SELF_" + name, S, F, Args, icon, normal, gentle,
+                hudArgs: "s1", infoDefault: InfoNotifDefault.Console);
 
         D("GENERIC", "notify_selfkill", "^BG%s^K1 died%s%s");
         D("SUICIDE", "notify_selfkill", "^BG%s^K1 couldn't take it anymore%s%s");
@@ -269,9 +270,9 @@ public static class NotificationsList
 
         // team-change variants use death_team as the float arg.
         Notifications.Info("DEATH_SELF_TEAMCHANGE", 2, 1, "s1 death_team s2loc", "",
-            "^BG%s^K1 switched to the %s%s", enabled: false);
+            "^BG%s^K1 switched to the %s%s", infoDefault: InfoNotifDefault.Console);
         Notifications.Info("DEATH_SELF_AUTOTEAMCHANGE", 2, 1, "s1 death_team s2loc", "",
-            "^BG%s^K1 was moved into the %s%s", enabled: false);
+            "^BG%s^K1 was moved into the %s%s", infoDefault: InfoNotifDefault.Console);
     }
 
     // =====================================================================================
@@ -283,7 +284,8 @@ public static class NotificationsList
         const int S = 3, F = 2;
 
         void M(string name, string icon, string normal, string gentle = "")
-            => Notifications.Info("DEATH_MURDER_" + name, S, F, Args, icon, normal, gentle, enabled: false);
+            => Notifications.Info("DEATH_MURDER_" + name, S, F, Args, icon, normal, gentle,
+                hudArgs: "s2 s1", infoDefault: InfoNotifDefault.Console);
 
         M("FRAG", "notify_death", "^BG%s%s^K1 was killed by ^BG%s^K1%s%s");
         M("CHEAT", "notify_death", "^BG%s%s^K1 was unfairly eliminated by ^BG%s^K1%s%s");
@@ -334,12 +336,13 @@ public static class NotificationsList
     // =====================================================================================
     private static void RegisterInfoWeapons()
     {
-        void Murder(string name, string icon, string normal, string gentle = "")
-            => Notifications.Info("WEAPON_" + name, 3, 2, "spree_inf s1 s2 s3loc spree_end", icon,
-                normal, gentle, enabled: false);
+        void Murder(string name, string icon, string normal, string gentle = "",
+            string args = "spree_inf s1 s2 s3loc spree_end")
+            => Notifications.Info("WEAPON_" + name, 3, 2, args, icon,
+                normal, gentle, hudArgs: "s2 s1", infoDefault: InfoNotifDefault.Console);
         void Suicide(string name, string icon, string normal, string gentle = "")
             => Notifications.Info("WEAPON_" + name, 2, 1, "s1 s2loc spree_lost", icon,
-                normal, gentle, enabled: false);
+                normal, gentle, hudArgs: "s1", infoDefault: InfoNotifDefault.Console);
 
         Murder("ACCORDEON_MURDER", "weapontuba", "^BG%s%s^K1 died of ^BG%s^K1's great playing on the @!#%'n Accordeon%s%s");
         Suicide("ACCORDEON_SUICIDE", "weapontuba", "^BG%s^K1 hurt their own ears with the @!#%'n Accordeon%s%s");
@@ -381,22 +384,24 @@ public static class NotificationsList
         Murder("RIFLE_MURDER", "weaponrifle", "^BG%s%s^K1 was sniped with a Rifle by ^BG%s^K1%s%s");
         Murder("RIFLE_MURDER_HAIL", "weaponrifle", "^BG%s%s^K1 died in ^BG%s^K1's Rifle bullet hail%s%s");
         Murder("RIFLE_MURDER_HAIL_PIERCING", "weaponrifle", "^BG%s%s^K1 failed to hide from ^BG%s^K1's Rifle bullet hail%s%s");
-        Murder("RIFLE_MURDER_PIERCING", "weaponrifle", "^BG%s%s^K1 got hit through ^BG%s^K1's Rifle%s%s");
-        Murder("SEEKER_MURDER_SPRAY", "weaponseeker", "^BG%s%s^K1 was tagged by ^BG%s^K1's Seeker%s%s");
-        Murder("SEEKER_MURDER_TAG", "weaponseeker", "^BG%s%s^K1 played with tiny Seeker rockets%s%s");
+        Murder("RIFLE_MURDER_PIERCING", "weaponrifle", "^BG%s%s^K1 failed to hide from ^BG%s^K1's Rifle%s%s");
+        Murder("SEEKER_MURDER_SPRAY", "weaponseeker", "^BG%s%s^K1 was pummeled by ^BG%s^K1's Seeker rockets%s%s");
+        Murder("SEEKER_MURDER_TAG", "weaponseeker", "^BG%s%s^K1 was tagged by ^BG%s^K1's Seeker%s%s");
         Suicide("SEEKER_SUICIDE", "weaponseeker", "^BG%s^K1 played with tiny Seeker rockets%s%s");
-        Murder("SHOCKWAVE_MURDER", "weaponshockwave", "^BG%s%s^K1 was gunned down by ^BG%s^K1's Shockwave%s%s");
-        Murder("SHOCKWAVE_MURDER_SLAP", "weaponshockwave", "^BG%s%s^K1 slapped ^BG%s^K1 around a bit with a large Shockwave%s%s");
-        Murder("SHOTGUN_MURDER", "weaponshotgun", "^BG%s%s^K1 was sprayed with bullets by ^BG%s^K1%s%s");
-        Murder("SHOTGUN_MURDER_SLAP", "notify_melee_shotgun", "^BG%s%s^K1 slapped ^BG%s^K1 around a bit with a large Shotgun%s%s");
+        Murder("SHOCKWAVE_MURDER", "weaponshotgun", "^BG%s%s^K1 was gunned down by ^BG%s^K1's Shockwave%s%s");
+        Murder("SHOCKWAVE_MURDER_SLAP", "notify_melee_shotgun", "^BG%s%s^K1 slapped ^BG%s^K1 around a bit with a large Shockwave%s%s",
+            args: "spree_inf s2 s1 s3loc spree_end");
+        Murder("SHOTGUN_MURDER", "weaponshotgun", "^BG%s%s^K1 was gunned down by ^BG%s^K1's Shotgun%s%s");
+        Murder("SHOTGUN_MURDER_SLAP", "notify_melee_shotgun", "^BG%s%s^K1 slapped ^BG%s^K1 around a bit with a large Shotgun%s%s",
+            args: "spree_inf s2 s1 s3loc spree_end");
         Murder("TUBA_MURDER", "weapontuba", "^BG%s%s^K1 died of ^BG%s^K1's great playing on the @!#%'n Tuba%s%s");
         Suicide("TUBA_SUICIDE", "weapontuba", "^BG%s^K1 hurt their own ears with the @!#%'n Tuba%s%s");
-        Murder("VAPORIZER_MURDER", "weaponminstanex", "^BG%s%s^K1 was sniped by ^BG%s^K1's Vaporizer%s%s");
+        Murder("VAPORIZER_MURDER", "weaponminstanex", "^BG%s%s^K1 has been sublimated by ^BG%s^K1's Vaporizer%s%s");
         Murder("VORTEX_MURDER", "weaponnex", "^BG%s%s^K1 has been vaporized by ^BG%s^K1's Vortex%s%s");
 
         // a non-obituary weapon-limit info line (0s, 1f).
         Notifications.Info("WEAPON_MINELAYER_LIMIT", 0, 1, "f1", "",
-            "^BGYou cannot place more than ^F2%s^BG mines at a time", enabled: false);
+            "^BGYou cannot place more than ^F2%s^BG mines at a time", infoDefault: InfoNotifDefault.Console);
     }
 
     // =====================================================================================
@@ -411,17 +416,17 @@ public static class NotificationsList
 
         // flag-return reasons (neutral). Team variants follow the identical pattern.
         Notifications.Info("CTF_FLAGRETURN_ABORTRUN_NEUTRAL", 0, 0, "", "",
-            "^BGThe flag was returned by its owner", enabled: false);
+            "^BGThe flag was returned by its owner", infoDefault: InfoNotifDefault.Console);
         Notifications.Info("CTF_FLAGRETURN_DAMAGED_NEUTRAL", 0, 0, "", "",
-            "^BGThe flag was destroyed and returned to base", enabled: false);
+            "^BGThe flag was destroyed and returned to base", infoDefault: InfoNotifDefault.Console);
         Notifications.Info("CTF_FLAGRETURN_DROPPED_NEUTRAL", 0, 0, "", "",
-            "^BGThe flag was dropped in the base and returned itself", enabled: false);
+            "^BGThe flag was dropped in the base and returned itself", infoDefault: InfoNotifDefault.Console);
         Notifications.Info("CTF_FLAGRETURN_NEEDKILL_NEUTRAL", 0, 0, "", "",
-            "^BGThe flag fell somewhere it couldn't be reached and returned to base", enabled: false);
+            "^BGThe flag fell somewhere it couldn't be reached and returned to base", infoDefault: InfoNotifDefault.Console);
         Notifications.Info("CTF_FLAGRETURN_SPEEDRUN_NEUTRAL", 0, 1, "f1dtime", "",
-            "^BGThe flag became impatient after ^F1%.2f^BG seconds and returned itself", enabled: false);
+            "^BGThe flag became impatient after ^F1%.2f^BG seconds and returned itself", infoDefault: InfoNotifDefault.Console);
         Notifications.Info("CTF_FLAGRETURN_TIMEOUT_NEUTRAL", 0, 0, "", "",
-            "^BGThe flag has returned to the base", enabled: false);
+            "^BGThe flag has returned to the base", infoDefault: InfoNotifDefault.Console);
     }
 
     /// <summary>Register a CTF info notif for NEUTRAL + the four teams (MULTITEAM_INFO equivalent).</summary>
@@ -429,12 +434,13 @@ public static class NotificationsList
     {
         // {0} = lowercase team token for the icon ("red"/.../"neutral"); {1} = colored flag prefix ("^1RED ", …) or "".
         Notifications.Info(baseName + "_NEUTRAL", s, f, args, string.Format(iconFmt, "neutral"),
-            string.Format(normalFmt, "neutral", ""), enabled: false);
+            string.Format(normalFmt, "neutral", ""), hudArgs: "s1", infoDefault: InfoNotifDefault.Console);
         string[] tokens = { "red", "blue", "yellow", "pink" };
         string[] colored = { "^1RED^BG ", "^4BLUE^BG ", "^3YELLOW^BG ", "^6PINK^BG " };
         for (int i = 0; i < 4; i++)
             Notifications.Info(baseName + "_" + TeamSuffix[i], s, f, args, string.Format(iconFmt, tokens[i]),
-                string.Format(normalFmt, tokens[i], colored[i]), enabled: false);
+                string.Format(normalFmt, tokens[i], colored[i]), hudArgs: "s1", infoDefault: InfoNotifDefault.Console,
+                teamNum: i + 1, teamColorSuffix: TeamSuffix[i]);
     }
 
     // =====================================================================================
@@ -443,26 +449,26 @@ public static class NotificationsList
     private static void RegisterInfoMisc()
     {
         Notifications.Info("ITEM_WEAPON_GOT", 0, 1, "item_wepname", "",
-            "^BGYou got the ^F1%s", enabled: false);
+            "^BGYou got the ^F1%s", infoDefault: InfoNotifDefault.Disable);
         Notifications.Info("ITEM_WEAPON_DROP", 0, 2, "item_wepname item_wepammo", "",
-            "^BGYou dropped the ^F1%s^BG%s", enabled: false);
+            "^BGYou dropped the ^F1%s^BG%s", infoDefault: InfoNotifDefault.Disable);
         Notifications.Info("ITEM_WEAPON_DONTHAVE", 0, 1, "item_wepname", "",
-            "^BGYou do not have the ^F1%s", enabled: false);
+            "^BGYou do not have the ^F1%s", infoDefault: InfoNotifDefault.Disable);
         Notifications.Info("ITEM_WEAPON_NOAMMO", 0, 1, "item_wepname", "",
-            "^BGYou don't have enough ammo for the ^F1%s", enabled: false);
+            "^BGYou don't have enough ammo for the ^F1%s", infoDefault: InfoNotifDefault.Disable);
         Notifications.Info("ITEM_WEAPON_PRIMORSEC", 0, 3, "item_wepname f2primsec f3primsec", "",
-            "^F1%s^BG is ^F4not available^BG on this map", enabled: false);
-        Notifications.Info("ITEM_BUFF_GOT", 1, 1, "s1 item_buffname", "",
-            "^BG%s^BG got the %s^BG buff!");
+            "^F1%s %s^BG is unable to fire, but its ^F1%s^BG can", infoDefault: InfoNotifDefault.Disable);
+        Notifications.Info("ITEM_BUFF_GOT", 0, 1, "item_buffname", "",
+            "^BGYou got the %s^BG buff!", infoDefault: InfoNotifDefault.Console);
         Notifications.Info("ITEM_BUFF_LOST", 1, 1, "s1 item_buffname", "",
-            "^BG%s^BG lost the %s^BG buff!");
+            "^BG%s^BG lost the %s^BG buff!", infoDefault: InfoNotifDefault.Console);
 
-        Notifications.Info("CHAT_CONNECT", 1, 0, "s1", "", "^BG%s^F3 connected");
-        Notifications.Info("CHAT_DISCONNECT", 1, 0, "s1", "", "^BG%s^F3 disconnected");
-        Notifications.Info("CHAT_JOIN", 1, 0, "s1", "", "^BG%s^F3 is now playing");
-        Notifications.Info("CHAT_SPECTATE", 1, 0, "s1", "", "^BG%s^F3 is now spectating");
+        Notifications.Info("CHAT_CONNECT", 1, 0, "s1", "", "^BG%s^F3 connected", infoDefault: InfoNotifDefault.ChatConsole);
+        Notifications.Info("CHAT_DISCONNECT", 1, 0, "s1", "", "^BG%s^F3 disconnected", infoDefault: InfoNotifDefault.ChatConsole);
+        Notifications.Info("CHAT_JOIN", 1, 0, "s1", "", "^BG%s^F3 is now playing", infoDefault: InfoNotifDefault.ChatConsole);
+        Notifications.Info("CHAT_SPECTATE", 1, 0, "s1", "", "^BG%s^F3 is now spectating", infoDefault: InfoNotifDefault.ChatConsole);
 
-        Notifications.Info("SCORES", 2, 2, "s1 s2", "", "^BG%s^BG wins the game with %s points");
+        Notifications.Info("SCORES", 2, 2, "s1 s2", "", "^BG%s^BG wins the game with %s points", infoDefault: InfoNotifDefault.Console);
     }
 
     // =====================================================================================
@@ -647,224 +653,233 @@ public static class NotificationsList
     // =====================================================================================
     private static void RegisterGeneratedInfo()
     {
-        Notifications.Info("CHAT_DISABLED", 0, 0, "", "", "^F4NOTE: ^BGChat is currently disabled on this server", "");
-        Notifications.Info("CHAT_NOSPECTATORS", 0, 0, "", "", "^F4NOTE: ^BGSpectator chat is not sent to players during the match", "");
-        Notifications.Info("CHAT_PRIVATE_DISABLED", 0, 0, "", "", "^F4NOTE: ^BGPrivate chat is currently disabled on this server", "");
-        Notifications.Info("CHAT_SPECTATOR_DISABLED", 0, 0, "", "", "^F4NOTE: ^BGSpectator chat is currently disabled on this server", "");
-        Notifications.Info("CHAT_TEAM_DISABLED", 0, 0, "", "", "^F4NOTE: ^BGTeam chat is currently disabled on this server", "");
-        Notifications.Info("CTF_CAPTURE_BROKEN_RED", 2, 2, "s1 f1dtime s2 f2dtime", "notify_red_captured", "^BG%s^BG captured the ^1RED^BG flag in ^F1%s^BG seconds, breaking ^BG%s^BG's previous record of ^F2%s^BG seconds", "");
-        Notifications.Info("CTF_CAPTURE_BROKEN_BLUE", 2, 2, "s1 f1dtime s2 f2dtime", "notify_blue_captured", "^BG%s^BG captured the ^4BLUE^BG flag in ^F1%s^BG seconds, breaking ^BG%s^BG's previous record of ^F2%s^BG seconds", "");
-        Notifications.Info("CTF_CAPTURE_BROKEN_YELLOW", 2, 2, "s1 f1dtime s2 f2dtime", "notify_yellow_captured", "^BG%s^BG captured the ^3YELLOW^BG flag in ^F1%s^BG seconds, breaking ^BG%s^BG's previous record of ^F2%s^BG seconds", "");
-        Notifications.Info("CTF_CAPTURE_BROKEN_PINK", 2, 2, "s1 f1dtime s2 f2dtime", "notify_pink_captured", "^BG%s^BG captured the ^6PINK^BG flag in ^F1%s^BG seconds, breaking ^BG%s^BG's previous record of ^F2%s^BG seconds", "");
-        Notifications.Info("CTF_CAPTURE_TIME_RED", 1, 1, "s1 f1dtime", "notify_red_captured", "^BG%s^BG captured the ^1RED^BG flag in ^F1%s^BG seconds", "");
-        Notifications.Info("CTF_CAPTURE_TIME_BLUE", 1, 1, "s1 f1dtime", "notify_blue_captured", "^BG%s^BG captured the ^4BLUE^BG flag in ^F1%s^BG seconds", "");
-        Notifications.Info("CTF_CAPTURE_TIME_YELLOW", 1, 1, "s1 f1dtime", "notify_yellow_captured", "^BG%s^BG captured the ^3YELLOW^BG flag in ^F1%s^BG seconds", "");
-        Notifications.Info("CTF_CAPTURE_TIME_PINK", 1, 1, "s1 f1dtime", "notify_pink_captured", "^BG%s^BG captured the ^6PINK^BG flag in ^F1%s^BG seconds", "");
-        Notifications.Info("CTF_CAPTURE_UNBROKEN_RED", 2, 2, "s1 f1dtime s2 f2dtime", "notify_red_captured", "^BG%s^BG captured the ^1RED^BG flag in ^F2%s^BG seconds, failing to break ^BG%s^BG's previous record of ^F1%s^BG seconds", "");
-        Notifications.Info("CTF_CAPTURE_UNBROKEN_BLUE", 2, 2, "s1 f1dtime s2 f2dtime", "notify_blue_captured", "^BG%s^BG captured the ^4BLUE^BG flag in ^F2%s^BG seconds, failing to break ^BG%s^BG's previous record of ^F1%s^BG seconds", "");
-        Notifications.Info("CTF_CAPTURE_UNBROKEN_YELLOW", 2, 2, "s1 f1dtime s2 f2dtime", "notify_yellow_captured", "^BG%s^BG captured the ^3YELLOW^BG flag in ^F2%s^BG seconds, failing to break ^BG%s^BG's previous record of ^F1%s^BG seconds", "");
-        Notifications.Info("CTF_CAPTURE_UNBROKEN_PINK", 2, 2, "s1 f1dtime s2 f2dtime", "notify_pink_captured", "^BG%s^BG captured the ^6PINK^BG flag in ^F2%s^BG seconds, failing to break ^BG%s^BG's previous record of ^F1%s^BG seconds", "");
-        Notifications.Info("CTF_FLAGRETURN_ABORTRUN_RED", 0, 0, "", "", "^BGThe ^1RED^BG flag was returned to base by its owner", "");
-        Notifications.Info("CTF_FLAGRETURN_ABORTRUN_BLUE", 0, 0, "", "", "^BGThe ^4BLUE^BG flag was returned to base by its owner", "");
-        Notifications.Info("CTF_FLAGRETURN_ABORTRUN_YELLOW", 0, 0, "", "", "^BGThe ^3YELLOW^BG flag was returned to base by its owner", "");
-        Notifications.Info("CTF_FLAGRETURN_ABORTRUN_PINK", 0, 0, "", "", "^BGThe ^6PINK^BG flag was returned to base by its owner", "");
-        Notifications.Info("CTF_FLAGRETURN_DAMAGED_RED", 0, 0, "", "", "^BGThe ^1RED^BG flag was destroyed and returned to base", "");
-        Notifications.Info("CTF_FLAGRETURN_DAMAGED_BLUE", 0, 0, "", "", "^BGThe ^4BLUE^BG flag was destroyed and returned to base", "");
-        Notifications.Info("CTF_FLAGRETURN_DAMAGED_YELLOW", 0, 0, "", "", "^BGThe ^3YELLOW^BG flag was destroyed and returned to base", "");
-        Notifications.Info("CTF_FLAGRETURN_DAMAGED_PINK", 0, 0, "", "", "^BGThe ^6PINK^BG flag was destroyed and returned to base", "");
-        Notifications.Info("CTF_FLAGRETURN_DROPPED_RED", 0, 0, "", "", "^BGThe ^1RED^BG flag was dropped in the base and returned itself", "");
-        Notifications.Info("CTF_FLAGRETURN_DROPPED_BLUE", 0, 0, "", "", "^BGThe ^4BLUE^BG flag was dropped in the base and returned itself", "");
-        Notifications.Info("CTF_FLAGRETURN_DROPPED_YELLOW", 0, 0, "", "", "^BGThe ^3YELLOW^BG flag was dropped in the base and returned itself", "");
-        Notifications.Info("CTF_FLAGRETURN_DROPPED_PINK", 0, 0, "", "", "^BGThe ^6PINK^BG flag was dropped in the base and returned itself", "");
-        Notifications.Info("CTF_FLAGRETURN_NEEDKILL_RED", 0, 0, "", "", "^BGThe ^1RED^BG flag fell somewhere it couldn't be reached and returned to base", "");
-        Notifications.Info("CTF_FLAGRETURN_NEEDKILL_BLUE", 0, 0, "", "", "^BGThe ^4BLUE^BG flag fell somewhere it couldn't be reached and returned to base", "");
-        Notifications.Info("CTF_FLAGRETURN_NEEDKILL_YELLOW", 0, 0, "", "", "^BGThe ^3YELLOW^BG flag fell somewhere it couldn't be reached and returned to base", "");
-        Notifications.Info("CTF_FLAGRETURN_NEEDKILL_PINK", 0, 0, "", "", "^BGThe ^6PINK^BG flag fell somewhere it couldn't be reached and returned to base", "");
-        Notifications.Info("CTF_FLAGRETURN_SPEEDRUN_RED", 0, 1, "f1dtime", "", "^BGThe ^1RED^BG flag became impatient after ^F1%.2f^BG seconds and returned itself", "");
-        Notifications.Info("CTF_FLAGRETURN_SPEEDRUN_BLUE", 0, 1, "f1dtime", "", "^BGThe ^4BLUE^BG flag became impatient after ^F1%.2f^BG seconds and returned itself", "");
-        Notifications.Info("CTF_FLAGRETURN_SPEEDRUN_YELLOW", 0, 1, "f1dtime", "", "^BGThe ^3YELLOW^BG flag became impatient after ^F1%.2f^BG seconds and returned itself", "");
-        Notifications.Info("CTF_FLAGRETURN_SPEEDRUN_PINK", 0, 1, "f1dtime", "", "^BGThe ^6PINK^BG flag became impatient after ^F1%.2f^BG seconds and returned itself", "");
-        Notifications.Info("CTF_FLAGRETURN_TIMEOUT_RED", 0, 0, "", "", "^BGThe ^1RED^BG flag has returned to the base", "");
-        Notifications.Info("CTF_FLAGRETURN_TIMEOUT_BLUE", 0, 0, "", "", "^BGThe ^4BLUE^BG flag has returned to the base", "");
-        Notifications.Info("CTF_FLAGRETURN_TIMEOUT_YELLOW", 0, 0, "", "", "^BGThe ^3YELLOW^BG flag has returned to the base", "");
-        Notifications.Info("CTF_FLAGRETURN_TIMEOUT_PINK", 0, 0, "", "", "^BGThe ^6PINK^BG flag has returned to the base", "");
-        Notifications.Info("CTF_RETURN_RED", 1, 0, "s1", "notify_red_returned", "^BG%s^BG returned the ^1RED^BG flag", "");
-        Notifications.Info("CTF_RETURN_BLUE", 1, 0, "s1", "notify_blue_returned", "^BG%s^BG returned the ^4BLUE^BG flag", "");
-        Notifications.Info("CTF_RETURN_YELLOW", 1, 0, "s1", "notify_yellow_returned", "^BG%s^BG returned the ^3YELLOW^BG flag", "");
-        Notifications.Info("CTF_RETURN_PINK", 1, 0, "s1", "notify_pink_returned", "^BG%s^BG returned the ^6PINK^BG flag", "");
-        Notifications.Info("CTF_RETURN_MONSTER_RED", 1, 0, "s1", "notify_red_returned", "^BG%s^BG returned the ^1RED^BG flag", "");
-        Notifications.Info("CTF_RETURN_MONSTER_BLUE", 1, 0, "s1", "notify_blue_returned", "^BG%s^BG returned the ^4BLUE^BG flag", "");
-        Notifications.Info("CTF_RETURN_MONSTER_YELLOW", 1, 0, "s1", "notify_yellow_returned", "^BG%s^BG returned the ^3YELLOW^BG flag", "");
-        Notifications.Info("CTF_RETURN_MONSTER_PINK", 1, 0, "s1", "notify_pink_returned", "^BG%s^BG returned the ^6PINK^BG flag", "");
-        Notifications.Info("COINTOSS", 1, 0, "s1", "", "^F2Throwing coin... Result: %s^F2!", "");
-        Notifications.Info("JETPACK_NOFUEL", 0, 0, "", "", "^BGYou don't have any fuel for the ^F1Jetpack", "");
-        Notifications.Info("SUPERSPEC_MISSING_UID", 0, 0, "", "", "^F2You lack a UID, superspec options will not be saved/restored", "");
-        Notifications.Info("CA_JOIN_LATE", 0, 0, "", "", "^F1Round already started, you will join the game in the next round", "");
-        Notifications.Info("CA_LEAVE", 0, 0, "", "", "^F2You will spectate in the next round", "");
-        Notifications.Info("COUNTDOWN_RESTART", 0, 0, "", "", "^F2Match is restarting...", "");
-        Notifications.Info("COUNTDOWN_STOP_MINPLAYERS", 0, 1, "f1", "", "^F4Countdown stopped!\n^BG%s players are needed for this match.", "");
-        Notifications.Info("COUNTDOWN_STOP_BADTEAMS", 0, 0, "", "", "^F4Countdown stopped!\n^BGTeams are too unbalanced.", "");
-        Notifications.Info("DEATH_MURDER_VOID_ENT", 4, 2, "spree_inf s1 s3#s2 #s2 s4loc spree_end", "notify_void", "^BG%s%s^K1 %s%s%s%s", "");
-        Notifications.Info("DEATH_SELF_CUSTOM", 3, 1, "s1 s2 s3loc spree_lost", "notify_void", "^BG%s^K1 %s^K1%s%s", "");
-        Notifications.Info("DEATH_SELF_VOID_ENT", 3, 1, "s1 s2 s3loc spree_lost", "notify_void", "^BG%s^K1 %s%s%s", "");
-        Notifications.Info("DEATH_TEAMKILL_RED", 3, 1, "s1 s2 s3loc spree_end", "notify_teamkill_red", "^BG%s^K1 was betrayed by ^BG%s^K1%s%s", "");
-        Notifications.Info("DEATH_TEAMKILL_BLUE", 3, 1, "s1 s2 s3loc spree_end", "notify_teamkill_blue", "^BG%s^K1 was betrayed by ^BG%s^K1%s%s", "");
-        Notifications.Info("DEATH_TEAMKILL_YELLOW", 3, 1, "s1 s2 s3loc spree_end", "notify_teamkill_yellow", "^BG%s^K1 was betrayed by ^BG%s^K1%s%s", "");
-        Notifications.Info("DEATH_TEAMKILL_PINK", 3, 1, "s1 s2 s3loc spree_end", "notify_teamkill_pink", "^BG%s^K1 was betrayed by ^BG%s^K1%s%s", "");
-        Notifications.Info("DOMINATION_CAPTURE_TIME", 2, 2, "s1 s2 f1points f2", "", "^BG%s^BG%s^BG (%s every %s seconds)", "");
-        Notifications.Info("FREEZETAG_FREEZE", 2, 0, "s1 s2", "", "^BG%s^K1 was frozen by ^BG%s", "");
-        Notifications.Info("FREEZETAG_REVIVED", 2, 0, "s1 s2", "", "^BG%s^K3 was revived by ^BG%s", "");
-        Notifications.Info("FREEZETAG_REVIVED_FALL", 1, 0, "s1", "", "^BG%s^K3 was revived by falling", "");
-        Notifications.Info("FREEZETAG_REVIVED_NADE", 1, 0, "s1", "", "^BG%s^K3 was revived by their Nade explosion", "");
-        Notifications.Info("FREEZETAG_AUTO_REVIVED", 1, 1, "s1 f1", "", "^BG%s^K3 was automatically revived after %s seconds", "");
-        Notifications.Info("FREEZETAG_SELF", 1, 0, "s1", "", "^BG%s^K1 froze themselves", "");
-        Notifications.Info("ROUND_TEAM_WIN_RED", 0, 0, "", "", "^1RED^BG team wins the round", "");
-        Notifications.Info("ROUND_TEAM_WIN_BLUE", 0, 0, "", "", "^4BLUE^BG team wins the round", "");
-        Notifications.Info("ROUND_TEAM_WIN_YELLOW", 0, 0, "", "", "^3YELLOW^BG team wins the round", "");
-        Notifications.Info("ROUND_TEAM_WIN_PINK", 0, 0, "", "", "^6PINK^BG team wins the round", "");
-        Notifications.Info("ROUND_PLAYER_WIN", 1, 0, "s1", "", "^BG%s^BG wins the round", "");
-        Notifications.Info("ROUND_TIED", 0, 0, "", "", "^BGRound tied", "");
-        Notifications.Info("ROUND_OVER", 0, 0, "", "", "^BGRound over, there's no winner", "");
-        Notifications.Info("GODMODE_OFF", 0, 1, "f1", "", "^BGGodmode saved you %s units of damage, cheater!", "");
-        Notifications.Info("ITEM_BUFF", 1, 1, "s1 item_buffname", "", "^BG%s^BG got the %s^BG buff!", "");
-        Notifications.Info("ITEM_BUFF_DROP", 0, 1, "item_buffname", "", "^BGYou dropped the %s^BG buff!", "");
-        Notifications.Info("ITEM_WEAPON_UNAVAILABLE", 0, 1, "item_wepname", "", "^F1%s^BG is ^F4not available^BG on this map", "", enabled: false);
-        Notifications.Info("CONNECTING", 1, 0, "s1", "", "^BG%s^BG is connecting...", "");
-        Notifications.Info("JOIN_CONNECT", 1, 0, "s1", "", "^BG%s^F3 connected", "");
-        Notifications.Info("JOIN_PLAY", 1, 0, "s1", "", "^BG%s^F3 is now playing", "");
-        Notifications.Info("JOIN_PLAY_TEAM_RED", 1, 0, "s1", "", "^BG%s^F3 is now playing on the ^1RED team", "");
-        Notifications.Info("JOIN_PLAY_TEAM_BLUE", 1, 0, "s1", "", "^BG%s^F3 is now playing on the ^4BLUE team", "");
-        Notifications.Info("JOIN_PLAY_TEAM_YELLOW", 1, 0, "s1", "", "^BG%s^F3 is now playing on the ^3YELLOW team", "");
-        Notifications.Info("JOIN_PLAY_TEAM_PINK", 1, 0, "s1", "", "^BG%s^F3 is now playing on the ^6PINK team", "");
-        Notifications.Info("JOIN_WANTS_TEAM_RED", 1, 0, "s1", "", "^BG%s^F3 wants to play on the ^1RED team", "");
-        Notifications.Info("JOIN_WANTS_TEAM_BLUE", 1, 0, "s1", "", "^BG%s^F3 wants to play on the ^4BLUE team", "");
-        Notifications.Info("JOIN_WANTS_TEAM_YELLOW", 1, 0, "s1", "", "^BG%s^F3 wants to play on the ^3YELLOW team", "");
-        Notifications.Info("JOIN_WANTS_TEAM_PINK", 1, 0, "s1", "", "^BG%s^F3 wants to play on the ^6PINK team", "");
-        Notifications.Info("JOIN_WANTS", 1, 0, "s1", "", "^BG%s^F3 wants to play", "");
-        Notifications.Info("KEEPAWAY_DROPPED", 1, 0, "s1", "notify_balldropped", "^BG%s^BG has dropped the ball!", "");
-        Notifications.Info("KEEPAWAY_PICKUP", 1, 0, "s1", "notify_ballpickedup", "^BG%s^BG has picked up the ball!", "");
-        Notifications.Info("KEYHUNT_CAPTURE_RED", 1, 0, "s1", "", "^BG%s^BG captured the keys for the ^1RED team", "");
-        Notifications.Info("KEYHUNT_CAPTURE_BLUE", 1, 0, "s1", "", "^BG%s^BG captured the keys for the ^4BLUE team", "");
-        Notifications.Info("KEYHUNT_CAPTURE_YELLOW", 1, 0, "s1", "", "^BG%s^BG captured the keys for the ^3YELLOW team", "");
-        Notifications.Info("KEYHUNT_CAPTURE_PINK", 1, 0, "s1", "", "^BG%s^BG captured the keys for the ^6PINK team", "");
-        Notifications.Info("KEYHUNT_DROP_RED", 1, 0, "s1", "", "^BG%s^BG dropped the ^1RED Key", "");
-        Notifications.Info("KEYHUNT_DROP_BLUE", 1, 0, "s1", "", "^BG%s^BG dropped the ^4BLUE Key", "");
-        Notifications.Info("KEYHUNT_DROP_YELLOW", 1, 0, "s1", "", "^BG%s^BG dropped the ^3YELLOW Key", "");
-        Notifications.Info("KEYHUNT_DROP_PINK", 1, 0, "s1", "", "^BG%s^BG dropped the ^6PINK Key", "");
-        Notifications.Info("KEYHUNT_LOST_RED", 1, 0, "s1", "", "^BG%s^BG lost the ^1RED Key", "");
-        Notifications.Info("KEYHUNT_LOST_BLUE", 1, 0, "s1", "", "^BG%s^BG lost the ^4BLUE Key", "");
-        Notifications.Info("KEYHUNT_LOST_YELLOW", 1, 0, "s1", "", "^BG%s^BG lost the ^3YELLOW Key", "");
-        Notifications.Info("KEYHUNT_LOST_PINK", 1, 0, "s1", "", "^BG%s^BG lost the ^6PINK Key", "");
-        Notifications.Info("KEYHUNT_PUSHED_RED", 2, 0, "s1 s2", "", "^BG%s^BG pushed %s^BG causing the ^1RED Key ^BGdestruction", "");
-        Notifications.Info("KEYHUNT_PUSHED_BLUE", 2, 0, "s1 s2", "", "^BG%s^BG pushed %s^BG causing the ^4BLUE Key ^BGdestruction", "");
-        Notifications.Info("KEYHUNT_PUSHED_YELLOW", 2, 0, "s1 s2", "", "^BG%s^BG pushed %s^BG causing the ^3YELLOW Key ^BGdestruction", "");
-        Notifications.Info("KEYHUNT_PUSHED_PINK", 2, 0, "s1 s2", "", "^BG%s^BG pushed %s^BG causing the ^6PINK Key ^BGdestruction", "");
-        Notifications.Info("KEYHUNT_DESTROYED_RED", 1, 0, "s1", "", "^BG%s^BG destroyed the ^1RED Key", "");
-        Notifications.Info("KEYHUNT_DESTROYED_BLUE", 1, 0, "s1", "", "^BG%s^BG destroyed the ^4BLUE Key", "");
-        Notifications.Info("KEYHUNT_DESTROYED_YELLOW", 1, 0, "s1", "", "^BG%s^BG destroyed the ^3YELLOW Key", "");
-        Notifications.Info("KEYHUNT_DESTROYED_PINK", 1, 0, "s1", "", "^BG%s^BG destroyed the ^6PINK Key", "");
-        Notifications.Info("KEYHUNT_PICKUP_RED", 1, 0, "s1", "", "^BG%s^BG picked up the ^1RED Key", "");
-        Notifications.Info("KEYHUNT_PICKUP_BLUE", 1, 0, "s1", "", "^BG%s^BG picked up the ^4BLUE Key", "");
-        Notifications.Info("KEYHUNT_PICKUP_YELLOW", 1, 0, "s1", "", "^BG%s^BG picked up the ^3YELLOW Key", "");
-        Notifications.Info("KEYHUNT_PICKUP_PINK", 1, 0, "s1", "", "^BG%s^BG picked up the ^6PINK Key", "");
-        Notifications.Info("LMS_NOLIVES", 1, 0, "s1", "", "^BG%s^F3 has no more lives left", "");
-        Notifications.Info("MONSTERS_DISABLED", 0, 0, "", "", "^BGMonsters are currently disabled", "");
-        Notifications.Info("NEXBALL_RETURN_HELD_RED", 0, 0, "", "", "^BGThe ^1RED^BG team held the ball for too long", "");
-        Notifications.Info("NEXBALL_RETURN_HELD_BLUE", 0, 0, "", "", "^BGThe ^4BLUE^BG team held the ball for too long", "");
-        Notifications.Info("NEXBALL_RETURN_HELD_YELLOW", 0, 0, "", "", "^BGThe ^3YELLOW^BG team held the ball for too long", "");
-        Notifications.Info("NEXBALL_RETURN_HELD_PINK", 0, 0, "", "", "^BGThe ^6PINK^BG team held the ball for too long", "");
+        Notifications.Info("CHAT_DISABLED", 0, 0, "", "", "^F4NOTE: ^BGChat is currently disabled on this server", infoDefault: InfoNotifDefault.ChatConsole);
+        Notifications.Info("CHAT_NOSPECTATORS", 0, 0, "", "", "^F4NOTE: ^BGSpectator chat is not sent to players during the match", infoDefault: InfoNotifDefault.ChatConsole);
+        Notifications.Info("CHAT_PRIVATE_DISABLED", 0, 0, "", "", "^F4NOTE: ^BGPrivate chat is currently disabled on this server", infoDefault: InfoNotifDefault.ChatConsole);
+        Notifications.Info("CHAT_SPECTATOR_DISABLED", 0, 0, "", "", "^F4NOTE: ^BGSpectator chat is currently disabled on this server", infoDefault: InfoNotifDefault.ChatConsole);
+        Notifications.Info("CHAT_TEAM_DISABLED", 0, 0, "", "", "^F4NOTE: ^BGTeam chat is currently disabled on this server", infoDefault: InfoNotifDefault.ChatConsole);
+        Notifications.Info("CTF_CAPTURE_BROKEN_RED", 2, 2, "s1 f1dtime s2 f2dtime", "notify_red_captured", "^BG%s^BG captured the ^1RED^BG flag in ^F1%s^BG seconds, breaking ^BG%s^BG's previous record of ^F2%s^BG seconds", hudArgs: "s1", teamNum: 1, teamColorSuffix: "RED");
+        Notifications.Info("CTF_CAPTURE_BROKEN_BLUE", 2, 2, "s1 f1dtime s2 f2dtime", "notify_blue_captured", "^BG%s^BG captured the ^4BLUE^BG flag in ^F1%s^BG seconds, breaking ^BG%s^BG's previous record of ^F2%s^BG seconds", hudArgs: "s1", teamNum: 2, teamColorSuffix: "BLUE");
+        Notifications.Info("CTF_CAPTURE_BROKEN_YELLOW", 2, 2, "s1 f1dtime s2 f2dtime", "notify_yellow_captured", "^BG%s^BG captured the ^3YELLOW^BG flag in ^F1%s^BG seconds, breaking ^BG%s^BG's previous record of ^F2%s^BG seconds", hudArgs: "s1", teamNum: 3, teamColorSuffix: "YELLOW");
+        Notifications.Info("CTF_CAPTURE_BROKEN_PINK", 2, 2, "s1 f1dtime s2 f2dtime", "notify_pink_captured", "^BG%s^BG captured the ^6PINK^BG flag in ^F1%s^BG seconds, breaking ^BG%s^BG's previous record of ^F2%s^BG seconds", hudArgs: "s1", teamNum: 4, teamColorSuffix: "PINK");
+        Notifications.Info("CTF_CAPTURE_TIME_RED", 1, 1, "s1 f1dtime", "notify_red_captured", "^BG%s^BG captured the ^1RED^BG flag in ^F1%s^BG seconds", hudArgs: "s1", teamNum: 1, teamColorSuffix: "RED");
+        Notifications.Info("CTF_CAPTURE_TIME_BLUE", 1, 1, "s1 f1dtime", "notify_blue_captured", "^BG%s^BG captured the ^4BLUE^BG flag in ^F1%s^BG seconds", hudArgs: "s1", teamNum: 2, teamColorSuffix: "BLUE");
+        Notifications.Info("CTF_CAPTURE_TIME_YELLOW", 1, 1, "s1 f1dtime", "notify_yellow_captured", "^BG%s^BG captured the ^3YELLOW^BG flag in ^F1%s^BG seconds", hudArgs: "s1", teamNum: 3, teamColorSuffix: "YELLOW");
+        Notifications.Info("CTF_CAPTURE_TIME_PINK", 1, 1, "s1 f1dtime", "notify_pink_captured", "^BG%s^BG captured the ^6PINK^BG flag in ^F1%s^BG seconds", hudArgs: "s1", teamNum: 4, teamColorSuffix: "PINK");
+        Notifications.Info("CTF_CAPTURE_UNBROKEN_RED", 2, 2, "s1 f1dtime s2 f2dtime", "notify_red_captured", "^BG%s^BG captured the ^1RED^BG flag in ^F2%s^BG seconds, failing to break ^BG%s^BG's previous record of ^F1%s^BG seconds", hudArgs: "s1", teamNum: 1, teamColorSuffix: "RED");
+        Notifications.Info("CTF_CAPTURE_UNBROKEN_BLUE", 2, 2, "s1 f1dtime s2 f2dtime", "notify_blue_captured", "^BG%s^BG captured the ^4BLUE^BG flag in ^F2%s^BG seconds, failing to break ^BG%s^BG's previous record of ^F1%s^BG seconds", hudArgs: "s1", teamNum: 2, teamColorSuffix: "BLUE");
+        Notifications.Info("CTF_CAPTURE_UNBROKEN_YELLOW", 2, 2, "s1 f1dtime s2 f2dtime", "notify_yellow_captured", "^BG%s^BG captured the ^3YELLOW^BG flag in ^F2%s^BG seconds, failing to break ^BG%s^BG's previous record of ^F1%s^BG seconds", hudArgs: "s1", teamNum: 3, teamColorSuffix: "YELLOW");
+        Notifications.Info("CTF_CAPTURE_UNBROKEN_PINK", 2, 2, "s1 f1dtime s2 f2dtime", "notify_pink_captured", "^BG%s^BG captured the ^6PINK^BG flag in ^F2%s^BG seconds, failing to break ^BG%s^BG's previous record of ^F1%s^BG seconds", hudArgs: "s1", teamNum: 4, teamColorSuffix: "PINK");
+        Notifications.Info("CTF_FLAGRETURN_ABORTRUN_RED", 0, 0, "", "", "^BGThe ^1RED^BG flag was returned to base by its owner", teamNum: 1, teamColorSuffix: "RED");
+        Notifications.Info("CTF_FLAGRETURN_ABORTRUN_BLUE", 0, 0, "", "", "^BGThe ^4BLUE^BG flag was returned to base by its owner", teamNum: 2, teamColorSuffix: "BLUE");
+        Notifications.Info("CTF_FLAGRETURN_ABORTRUN_YELLOW", 0, 0, "", "", "^BGThe ^3YELLOW^BG flag was returned to base by its owner", teamNum: 3, teamColorSuffix: "YELLOW");
+        Notifications.Info("CTF_FLAGRETURN_ABORTRUN_PINK", 0, 0, "", "", "^BGThe ^6PINK^BG flag was returned to base by its owner", teamNum: 4, teamColorSuffix: "PINK");
+        Notifications.Info("CTF_FLAGRETURN_DAMAGED_RED", 0, 0, "", "", "^BGThe ^1RED^BG flag was destroyed and returned to base", teamNum: 1, teamColorSuffix: "RED");
+        Notifications.Info("CTF_FLAGRETURN_DAMAGED_BLUE", 0, 0, "", "", "^BGThe ^4BLUE^BG flag was destroyed and returned to base", teamNum: 2, teamColorSuffix: "BLUE");
+        Notifications.Info("CTF_FLAGRETURN_DAMAGED_YELLOW", 0, 0, "", "", "^BGThe ^3YELLOW^BG flag was destroyed and returned to base", teamNum: 3, teamColorSuffix: "YELLOW");
+        Notifications.Info("CTF_FLAGRETURN_DAMAGED_PINK", 0, 0, "", "", "^BGThe ^6PINK^BG flag was destroyed and returned to base", teamNum: 4, teamColorSuffix: "PINK");
+        Notifications.Info("CTF_FLAGRETURN_DROPPED_RED", 0, 0, "", "", "^BGThe ^1RED^BG flag was dropped in the base and returned itself", teamNum: 1, teamColorSuffix: "RED");
+        Notifications.Info("CTF_FLAGRETURN_DROPPED_BLUE", 0, 0, "", "", "^BGThe ^4BLUE^BG flag was dropped in the base and returned itself", teamNum: 2, teamColorSuffix: "BLUE");
+        Notifications.Info("CTF_FLAGRETURN_DROPPED_YELLOW", 0, 0, "", "", "^BGThe ^3YELLOW^BG flag was dropped in the base and returned itself", teamNum: 3, teamColorSuffix: "YELLOW");
+        Notifications.Info("CTF_FLAGRETURN_DROPPED_PINK", 0, 0, "", "", "^BGThe ^6PINK^BG flag was dropped in the base and returned itself", teamNum: 4, teamColorSuffix: "PINK");
+        Notifications.Info("CTF_FLAGRETURN_NEEDKILL_RED", 0, 0, "", "", "^BGThe ^1RED^BG flag fell somewhere it couldn't be reached and returned to base", teamNum: 1, teamColorSuffix: "RED");
+        Notifications.Info("CTF_FLAGRETURN_NEEDKILL_BLUE", 0, 0, "", "", "^BGThe ^4BLUE^BG flag fell somewhere it couldn't be reached and returned to base", teamNum: 2, teamColorSuffix: "BLUE");
+        Notifications.Info("CTF_FLAGRETURN_NEEDKILL_YELLOW", 0, 0, "", "", "^BGThe ^3YELLOW^BG flag fell somewhere it couldn't be reached and returned to base", teamNum: 3, teamColorSuffix: "YELLOW");
+        Notifications.Info("CTF_FLAGRETURN_NEEDKILL_PINK", 0, 0, "", "", "^BGThe ^6PINK^BG flag fell somewhere it couldn't be reached and returned to base", teamNum: 4, teamColorSuffix: "PINK");
+        Notifications.Info("CTF_FLAGRETURN_SPEEDRUN_RED", 0, 1, "f1dtime", "", "^BGThe ^1RED^BG flag became impatient after ^F1%.2f^BG seconds and returned itself", teamNum: 1, teamColorSuffix: "RED");
+        Notifications.Info("CTF_FLAGRETURN_SPEEDRUN_BLUE", 0, 1, "f1dtime", "", "^BGThe ^4BLUE^BG flag became impatient after ^F1%.2f^BG seconds and returned itself", teamNum: 2, teamColorSuffix: "BLUE");
+        Notifications.Info("CTF_FLAGRETURN_SPEEDRUN_YELLOW", 0, 1, "f1dtime", "", "^BGThe ^3YELLOW^BG flag became impatient after ^F1%.2f^BG seconds and returned itself", teamNum: 3, teamColorSuffix: "YELLOW");
+        Notifications.Info("CTF_FLAGRETURN_SPEEDRUN_PINK", 0, 1, "f1dtime", "", "^BGThe ^6PINK^BG flag became impatient after ^F1%.2f^BG seconds and returned itself", teamNum: 4, teamColorSuffix: "PINK");
+        Notifications.Info("CTF_FLAGRETURN_TIMEOUT_RED", 0, 0, "", "", "^BGThe ^1RED^BG flag has returned to the base", teamNum: 1, teamColorSuffix: "RED");
+        Notifications.Info("CTF_FLAGRETURN_TIMEOUT_BLUE", 0, 0, "", "", "^BGThe ^4BLUE^BG flag has returned to the base", teamNum: 2, teamColorSuffix: "BLUE");
+        Notifications.Info("CTF_FLAGRETURN_TIMEOUT_YELLOW", 0, 0, "", "", "^BGThe ^3YELLOW^BG flag has returned to the base", teamNum: 3, teamColorSuffix: "YELLOW");
+        Notifications.Info("CTF_FLAGRETURN_TIMEOUT_PINK", 0, 0, "", "", "^BGThe ^6PINK^BG flag has returned to the base", teamNum: 4, teamColorSuffix: "PINK");
+        Notifications.Info("CTF_RETURN_RED", 1, 0, "s1", "notify_red_returned", "^BG%s^BG returned the ^1RED^BG flag", hudArgs: "s1", teamNum: 1, teamColorSuffix: "RED");
+        Notifications.Info("CTF_RETURN_BLUE", 1, 0, "s1", "notify_blue_returned", "^BG%s^BG returned the ^4BLUE^BG flag", hudArgs: "s1", teamNum: 2, teamColorSuffix: "BLUE");
+        Notifications.Info("CTF_RETURN_YELLOW", 1, 0, "s1", "notify_yellow_returned", "^BG%s^BG returned the ^3YELLOW^BG flag", hudArgs: "s1", teamNum: 3, teamColorSuffix: "YELLOW");
+        Notifications.Info("CTF_RETURN_PINK", 1, 0, "s1", "notify_pink_returned", "^BG%s^BG returned the ^6PINK^BG flag", hudArgs: "s1", teamNum: 4, teamColorSuffix: "PINK");
+        Notifications.Info("CTF_RETURN_MONSTER_RED", 1, 0, "s1", "notify_red_returned", "^BG%s^BG returned the ^1RED^BG flag", hudArgs: "s1", teamNum: 1, teamColorSuffix: "RED");
+        Notifications.Info("CTF_RETURN_MONSTER_BLUE", 1, 0, "s1", "notify_blue_returned", "^BG%s^BG returned the ^4BLUE^BG flag", hudArgs: "s1", teamNum: 2, teamColorSuffix: "BLUE");
+        Notifications.Info("CTF_RETURN_MONSTER_YELLOW", 1, 0, "s1", "notify_yellow_returned", "^BG%s^BG returned the ^3YELLOW^BG flag", hudArgs: "s1", teamNum: 3, teamColorSuffix: "YELLOW");
+        Notifications.Info("CTF_RETURN_MONSTER_PINK", 1, 0, "s1", "notify_pink_returned", "^BG%s^BG returned the ^6PINK^BG flag", hudArgs: "s1", teamNum: 4, teamColorSuffix: "PINK");
+        Notifications.Info("COINTOSS", 1, 0, "s1", "", "^F2Throwing coin... Result: %s^F2!", infoDefault: InfoNotifDefault.ChatConsole);
+        Notifications.Info("JETPACK_NOFUEL", 0, 0, "", "", "^BGYou don't have any fuel for the ^F1Jetpack");
+        Notifications.Info("SUPERSPEC_MISSING_UID", 0, 0, "", "", "^F2You lack a UID, superspec options will not be saved/restored", infoDefault: InfoNotifDefault.ChatConsole);
+        Notifications.Info("CA_JOIN_LATE", 0, 0, "", "", "^F1Round already started, you will join the game in the next round");
+        Notifications.Info("CA_LEAVE", 0, 0, "", "", "^F2You will spectate in the next round");
+        Notifications.Info("COUNTDOWN_RESTART", 0, 0, "", "", "^F2Match is restarting...", infoDefault: InfoNotifDefault.ChatConsole);
+        Notifications.Info("COUNTDOWN_STOP_MINPLAYERS", 0, 1, "f1", "", "^F4Countdown stopped!\n^BG%s players are needed for this match.", infoDefault: InfoNotifDefault.ChatConsole);
+        Notifications.Info("COUNTDOWN_STOP_BADTEAMS", 0, 0, "", "", "^F4Countdown stopped!\n^BGTeams are too unbalanced.", infoDefault: InfoNotifDefault.ChatConsole);
+        Notifications.Info("DEATH_MURDER_VOID_ENT", 4, 2, "spree_inf s1 s3#s2 #s2 s4loc spree_end", "notify_void", "^BG%s%s^K1 %s%s%s%s", hudArgs: "s2 s1");
+        Notifications.Info("DEATH_SELF_CUSTOM", 3, 1, "s1 s2 s3loc spree_lost", "notify_void", "^BG%s^K1 %s^K1%s%s", hudArgs: "s1");
+        Notifications.Info("DEATH_SELF_VOID_ENT", 3, 1, "s1 s2 s3loc spree_lost", "notify_void", "^BG%s^K1 %s%s%s", hudArgs: "s1");
+        Notifications.Info("DEATH_TEAMKILL_RED", 3, 1, "s1 s2 s3loc spree_end", "notify_teamkill_red", "^BG%s^K1 was betrayed by ^BG%s^K1%s%s", hudArgs: "s2 s1", teamNum: 1, teamColorSuffix: "RED");
+        Notifications.Info("DEATH_TEAMKILL_BLUE", 3, 1, "s1 s2 s3loc spree_end", "notify_teamkill_blue", "^BG%s^K1 was betrayed by ^BG%s^K1%s%s", hudArgs: "s2 s1", teamNum: 2, teamColorSuffix: "BLUE");
+        Notifications.Info("DEATH_TEAMKILL_YELLOW", 3, 1, "s1 s2 s3loc spree_end", "notify_teamkill_yellow", "^BG%s^K1 was betrayed by ^BG%s^K1%s%s", hudArgs: "s2 s1", teamNum: 3, teamColorSuffix: "YELLOW");
+        Notifications.Info("DEATH_TEAMKILL_PINK", 3, 1, "s1 s2 s3loc spree_end", "notify_teamkill_pink", "^BG%s^K1 was betrayed by ^BG%s^K1%s%s", hudArgs: "s2 s1", teamNum: 4, teamColorSuffix: "PINK");
+        Notifications.Info("DOMINATION_CAPTURE_TIME", 2, 2, "s1 s2 f1points f2", "", "^BG%s^BG%s^BG (%s every %s seconds)");
+        Notifications.Info("FREEZETAG_FREEZE", 2, 0, "s1 s2", "", "^BG%s^K1 was frozen by ^BG%s");
+        Notifications.Info("FREEZETAG_REVIVED", 2, 0, "s1 s2", "", "^BG%s^K3 was revived by ^BG%s");
+        Notifications.Info("FREEZETAG_REVIVED_FALL", 1, 0, "s1", "", "^BG%s^K3 was revived by falling");
+        Notifications.Info("FREEZETAG_REVIVED_NADE", 1, 0, "s1", "", "^BG%s^K3 was revived by their Nade explosion");
+        Notifications.Info("FREEZETAG_AUTO_REVIVED", 1, 1, "s1 f1", "", "^BG%s^K3 was automatically revived after %s seconds");
+        Notifications.Info("FREEZETAG_SELF", 1, 0, "s1", "", "^BG%s^K1 froze themselves");
+        Notifications.Info("ROUND_TEAM_WIN_RED", 0, 0, "", "", "^1RED^BG team wins the round", teamNum: 1, teamColorSuffix: "RED");
+        Notifications.Info("ROUND_TEAM_WIN_BLUE", 0, 0, "", "", "^4BLUE^BG team wins the round", teamNum: 2, teamColorSuffix: "BLUE");
+        Notifications.Info("ROUND_TEAM_WIN_YELLOW", 0, 0, "", "", "^3YELLOW^BG team wins the round", teamNum: 3, teamColorSuffix: "YELLOW");
+        Notifications.Info("ROUND_TEAM_WIN_PINK", 0, 0, "", "", "^6PINK^BG team wins the round", teamNum: 4, teamColorSuffix: "PINK");
+        Notifications.Info("ROUND_PLAYER_WIN", 1, 0, "s1", "", "^BG%s^BG wins the round");
+        Notifications.Info("ROUND_TIED", 0, 0, "", "", "^BGRound tied");
+        Notifications.Info("ROUND_OVER", 0, 0, "", "", "^BGRound over, there's no winner");
+        Notifications.Info("GODMODE_OFF", 0, 1, "f1", "", "^BGGodmode saved you %s units of damage, cheater!");
+        Notifications.Info("ITEM_BUFF", 1, 1, "s1 item_buffname", "", "^BG%s^BG got the %s^BG buff!");
+        Notifications.Info("ITEM_BUFF_DROP", 0, 1, "item_buffname", "", "^BGYou dropped the %s^BG buff!");
+        Notifications.Info("ITEM_WEAPON_UNAVAILABLE", 0, 1, "item_wepname", "", "^F1%s^BG is ^F4not available^BG on this map", infoDefault: InfoNotifDefault.Disable);
+        Notifications.Info("CONNECTING", 1, 0, "s1", "", "^BG%s^BG is connecting...");
+        Notifications.Info("JOIN_CONNECT", 1, 0, "s1", "", "^BG%s^F3 connected", infoDefault: InfoNotifDefault.ChatConsole);
+        Notifications.Info("JOIN_PLAY", 1, 0, "s1", "", "^BG%s^F3 is now playing", infoDefault: InfoNotifDefault.ChatConsole);
+        Notifications.Info("JOIN_PLAY_TEAM_RED", 1, 0, "s1", "", "^BG%s^F3 is now playing on the ^1RED team", infoDefault: InfoNotifDefault.ChatConsole, teamNum: 1, teamColorSuffix: "RED");
+        Notifications.Info("JOIN_PLAY_TEAM_BLUE", 1, 0, "s1", "", "^BG%s^F3 is now playing on the ^4BLUE team", infoDefault: InfoNotifDefault.ChatConsole, teamNum: 2, teamColorSuffix: "BLUE");
+        Notifications.Info("JOIN_PLAY_TEAM_YELLOW", 1, 0, "s1", "", "^BG%s^F3 is now playing on the ^3YELLOW team", infoDefault: InfoNotifDefault.ChatConsole, teamNum: 3, teamColorSuffix: "YELLOW");
+        Notifications.Info("JOIN_PLAY_TEAM_PINK", 1, 0, "s1", "", "^BG%s^F3 is now playing on the ^6PINK team", infoDefault: InfoNotifDefault.ChatConsole, teamNum: 4, teamColorSuffix: "PINK");
+        Notifications.Info("JOIN_PREVENT_FORCEDSPEC", 0, 0, "", "", "^K1You may only spectate or observe at this time.");
+        Notifications.Info("JOIN_WANTS_TEAM_RED", 1, 0, "s1", "", "^BG%s^F3 wants to play on the ^1RED team", infoDefault: InfoNotifDefault.ChatConsole, teamNum: 1, teamColorSuffix: "RED");
+        Notifications.Info("JOIN_WANTS_TEAM_BLUE", 1, 0, "s1", "", "^BG%s^F3 wants to play on the ^4BLUE team", infoDefault: InfoNotifDefault.ChatConsole, teamNum: 2, teamColorSuffix: "BLUE");
+        Notifications.Info("JOIN_WANTS_TEAM_YELLOW", 1, 0, "s1", "", "^BG%s^F3 wants to play on the ^3YELLOW team", infoDefault: InfoNotifDefault.ChatConsole, teamNum: 3, teamColorSuffix: "YELLOW");
+        Notifications.Info("JOIN_WANTS_TEAM_PINK", 1, 0, "s1", "", "^BG%s^F3 wants to play on the ^6PINK team", infoDefault: InfoNotifDefault.ChatConsole, teamNum: 4, teamColorSuffix: "PINK");
+        Notifications.Info("JOIN_WANTS", 1, 0, "s1", "", "^BG%s^F3 wants to play", infoDefault: InfoNotifDefault.ChatConsole);
+        Notifications.Info("KEEPAWAY_DROPPED", 1, 0, "s1", "notify_balldropped", "^BG%s^BG has dropped the ball!", hudArgs: "s1");
+        Notifications.Info("KEEPAWAY_PICKUP", 1, 0, "s1", "notify_ballpickedup", "^BG%s^BG has picked up the ball!", hudArgs: "s1");
+        Notifications.Info("KEYHUNT_CAPTURE_RED", 1, 0, "s1", "", "^BG%s^BG captured the keys for the ^1RED team", teamNum: 1, teamColorSuffix: "RED");
+        Notifications.Info("KEYHUNT_CAPTURE_BLUE", 1, 0, "s1", "", "^BG%s^BG captured the keys for the ^4BLUE team", teamNum: 2, teamColorSuffix: "BLUE");
+        Notifications.Info("KEYHUNT_CAPTURE_YELLOW", 1, 0, "s1", "", "^BG%s^BG captured the keys for the ^3YELLOW team", teamNum: 3, teamColorSuffix: "YELLOW");
+        Notifications.Info("KEYHUNT_CAPTURE_PINK", 1, 0, "s1", "", "^BG%s^BG captured the keys for the ^6PINK team", teamNum: 4, teamColorSuffix: "PINK");
+        Notifications.Info("KEYHUNT_DROP_RED", 1, 0, "s1", "", "^BG%s^BG dropped the ^1RED Key", teamNum: 1, teamColorSuffix: "RED");
+        Notifications.Info("KEYHUNT_DROP_BLUE", 1, 0, "s1", "", "^BG%s^BG dropped the ^4BLUE Key", teamNum: 2, teamColorSuffix: "BLUE");
+        Notifications.Info("KEYHUNT_DROP_YELLOW", 1, 0, "s1", "", "^BG%s^BG dropped the ^3YELLOW Key", teamNum: 3, teamColorSuffix: "YELLOW");
+        Notifications.Info("KEYHUNT_DROP_PINK", 1, 0, "s1", "", "^BG%s^BG dropped the ^6PINK Key", teamNum: 4, teamColorSuffix: "PINK");
+        Notifications.Info("KEYHUNT_LOST_RED", 1, 0, "s1", "", "^BG%s^BG lost the ^1RED Key", teamNum: 1, teamColorSuffix: "RED");
+        Notifications.Info("KEYHUNT_LOST_BLUE", 1, 0, "s1", "", "^BG%s^BG lost the ^4BLUE Key", teamNum: 2, teamColorSuffix: "BLUE");
+        Notifications.Info("KEYHUNT_LOST_YELLOW", 1, 0, "s1", "", "^BG%s^BG lost the ^3YELLOW Key", teamNum: 3, teamColorSuffix: "YELLOW");
+        Notifications.Info("KEYHUNT_LOST_PINK", 1, 0, "s1", "", "^BG%s^BG lost the ^6PINK Key", teamNum: 4, teamColorSuffix: "PINK");
+        Notifications.Info("KEYHUNT_PUSHED_RED", 2, 0, "s1 s2", "", "^BG%s^BG pushed %s^BG causing the ^1RED Key ^BGdestruction", teamNum: 1, teamColorSuffix: "RED");
+        Notifications.Info("KEYHUNT_PUSHED_BLUE", 2, 0, "s1 s2", "", "^BG%s^BG pushed %s^BG causing the ^4BLUE Key ^BGdestruction", teamNum: 2, teamColorSuffix: "BLUE");
+        Notifications.Info("KEYHUNT_PUSHED_YELLOW", 2, 0, "s1 s2", "", "^BG%s^BG pushed %s^BG causing the ^3YELLOW Key ^BGdestruction", teamNum: 3, teamColorSuffix: "YELLOW");
+        Notifications.Info("KEYHUNT_PUSHED_PINK", 2, 0, "s1 s2", "", "^BG%s^BG pushed %s^BG causing the ^6PINK Key ^BGdestruction", teamNum: 4, teamColorSuffix: "PINK");
+        Notifications.Info("KEYHUNT_DESTROYED_RED", 1, 0, "s1", "", "^BG%s^BG destroyed the ^1RED Key", teamNum: 1, teamColorSuffix: "RED");
+        Notifications.Info("KEYHUNT_DESTROYED_BLUE", 1, 0, "s1", "", "^BG%s^BG destroyed the ^4BLUE Key", teamNum: 2, teamColorSuffix: "BLUE");
+        Notifications.Info("KEYHUNT_DESTROYED_YELLOW", 1, 0, "s1", "", "^BG%s^BG destroyed the ^3YELLOW Key", teamNum: 3, teamColorSuffix: "YELLOW");
+        Notifications.Info("KEYHUNT_DESTROYED_PINK", 1, 0, "s1", "", "^BG%s^BG destroyed the ^6PINK Key", teamNum: 4, teamColorSuffix: "PINK");
+        Notifications.Info("KEYHUNT_PICKUP_RED", 1, 0, "s1", "", "^BG%s^BG picked up the ^1RED Key", teamNum: 1, teamColorSuffix: "RED");
+        Notifications.Info("KEYHUNT_PICKUP_BLUE", 1, 0, "s1", "", "^BG%s^BG picked up the ^4BLUE Key", teamNum: 2, teamColorSuffix: "BLUE");
+        Notifications.Info("KEYHUNT_PICKUP_YELLOW", 1, 0, "s1", "", "^BG%s^BG picked up the ^3YELLOW Key", teamNum: 3, teamColorSuffix: "YELLOW");
+        Notifications.Info("KEYHUNT_PICKUP_PINK", 1, 0, "s1", "", "^BG%s^BG picked up the ^6PINK Key", teamNum: 4, teamColorSuffix: "PINK");
+        Notifications.Info("LMS_NOLIVES", 1, 0, "s1", "", "^BG%s^F3 has no more lives left");
+        Notifications.Info("MONSTERS_DISABLED", 0, 0, "", "", "^BGMonsters are currently disabled");
+        Notifications.Info("NEXBALL_RETURN_HELD_RED", 0, 0, "", "", "^BGThe ^1RED^BG team held the ball for too long", teamNum: 1, teamColorSuffix: "RED");
+        Notifications.Info("NEXBALL_RETURN_HELD_BLUE", 0, 0, "", "", "^BGThe ^4BLUE^BG team held the ball for too long", teamNum: 2, teamColorSuffix: "BLUE");
+        Notifications.Info("NEXBALL_RETURN_HELD_YELLOW", 0, 0, "", "", "^BGThe ^3YELLOW^BG team held the ball for too long", teamNum: 3, teamColorSuffix: "YELLOW");
+        Notifications.Info("NEXBALL_RETURN_HELD_PINK", 0, 0, "", "", "^BGThe ^6PINK^BG team held the ball for too long", teamNum: 4, teamColorSuffix: "PINK");
         // QC GoalTouch bprint announcements (sv_nexball.qc:390-414) ported as INFO lines (the port collapses
         // server bprints to INFO, like Domination). s1 = the scorer's netname. The team name is baked into the
         // per-team variant (the established KEYHUNT/ONSLAUGHT/CTF convention), matching Team_ColoredFullName.
-        Notifications.Info("NEXBALL_GOAL_RED", 1, 0, "s1", "", "^BGGoaaaaal! ^BG%s^BG scored a point for the ^1RED^BG team", "");
-        Notifications.Info("NEXBALL_GOAL_BLUE", 1, 0, "s1", "", "^BGGoaaaaal! ^BG%s^BG scored a point for the ^4BLUE^BG team", "");
-        Notifications.Info("NEXBALL_GOAL_YELLOW", 1, 0, "s1", "", "^BGGoaaaaal! ^BG%s^BG scored a point for the ^3YELLOW^BG team", "");
-        Notifications.Info("NEXBALL_GOAL_PINK", 1, 0, "s1", "", "^BGGoaaaaal! ^BG%s^BG scored a point for the ^6PINK^BG team", "");
+        Notifications.Info("NEXBALL_GOAL_RED", 1, 0, "s1", "", "^BGGoaaaaal! ^BG%s^BG scored a point for the ^1RED^BG team");
+        Notifications.Info("NEXBALL_GOAL_BLUE", 1, 0, "s1", "", "^BGGoaaaaal! ^BG%s^BG scored a point for the ^4BLUE^BG team");
+        Notifications.Info("NEXBALL_GOAL_YELLOW", 1, 0, "s1", "", "^BGGoaaaaal! ^BG%s^BG scored a point for the ^3YELLOW^BG team");
+        Notifications.Info("NEXBALL_GOAL_PINK", 1, 0, "s1", "", "^BGGoaaaaal! ^BG%s^BG scored a point for the ^6PINK^BG team");
         // QC own-goal: "Boo! <name>^7 scored a goal against their own team!"
-        Notifications.Info("NEXBALL_OWNGOAL", 1, 0, "s1", "", "^BGBoo! ^BG%s^BG scored a goal against their own team!", "");
+        Notifications.Info("NEXBALL_OWNGOAL", 1, 0, "s1", "", "^BGBoo! ^BG%s^BG scored a goal against their own team!");
         // QC fault (two-team): "<otherteam> gets a point due to <name>^7's silliness." The team is the one that GAINS.
-        Notifications.Info("NEXBALL_FAULT_RED", 1, 0, "s1", "", "^1RED^BG gets a point due to ^BG%s^BG's silliness", "");
-        Notifications.Info("NEXBALL_FAULT_BLUE", 1, 0, "s1", "", "^4BLUE^BG gets a point due to ^BG%s^BG's silliness", "");
-        Notifications.Info("NEXBALL_FAULT_YELLOW", 1, 0, "s1", "", "^3YELLOW^BG gets a point due to ^BG%s^BG's silliness", "");
-        Notifications.Info("NEXBALL_FAULT_PINK", 1, 0, "s1", "", "^6PINK^BG gets a point due to ^BG%s^BG's silliness", "");
+        Notifications.Info("NEXBALL_FAULT_RED", 1, 0, "s1", "", "^1RED^BG gets a point due to ^BG%s^BG's silliness");
+        Notifications.Info("NEXBALL_FAULT_BLUE", 1, 0, "s1", "", "^4BLUE^BG gets a point due to ^BG%s^BG's silliness");
+        Notifications.Info("NEXBALL_FAULT_YELLOW", 1, 0, "s1", "", "^3YELLOW^BG gets a point due to ^BG%s^BG's silliness");
+        Notifications.Info("NEXBALL_FAULT_PINK", 1, 0, "s1", "", "^6PINK^BG gets a point due to ^BG%s^BG's silliness");
         // QC fault (>2-team): "<ballteam> loses a point due to <name>^7's silliness." The team is the one that LOSES.
-        Notifications.Info("NEXBALL_FAULT_LOSE_RED", 1, 0, "s1", "", "^1RED^BG loses a point due to ^BG%s^BG's silliness", "");
-        Notifications.Info("NEXBALL_FAULT_LOSE_BLUE", 1, 0, "s1", "", "^4BLUE^BG loses a point due to ^BG%s^BG's silliness", "");
-        Notifications.Info("NEXBALL_FAULT_LOSE_YELLOW", 1, 0, "s1", "", "^3YELLOW^BG loses a point due to ^BG%s^BG's silliness", "");
-        Notifications.Info("NEXBALL_FAULT_LOSE_PINK", 1, 0, "s1", "", "^6PINK^BG loses a point due to ^BG%s^BG's silliness", "");
+        Notifications.Info("NEXBALL_FAULT_LOSE_RED", 1, 0, "s1", "", "^1RED^BG loses a point due to ^BG%s^BG's silliness");
+        Notifications.Info("NEXBALL_FAULT_LOSE_BLUE", 1, 0, "s1", "", "^4BLUE^BG loses a point due to ^BG%s^BG's silliness");
+        Notifications.Info("NEXBALL_FAULT_LOSE_YELLOW", 1, 0, "s1", "", "^3YELLOW^BG loses a point due to ^BG%s^BG's silliness");
+        Notifications.Info("NEXBALL_FAULT_LOSE_PINK", 1, 0, "s1", "", "^6PINK^BG loses a point due to ^BG%s^BG's silliness");
         // QC out: a carried ball out-of-bounds names the carrier; a loose ball just "was returned".
-        Notifications.Info("NEXBALL_OUT_PLAYER", 1, 0, "s1", "", "^BG%s^BG went out of bounds", "");
-        Notifications.Info("NEXBALL_OUT", 0, 0, "", "", "^BGThe ball was returned", "");
-        Notifications.Info("ONSLAUGHT_CAPTURE", 2, 0, "s1 s2", "", "^BG%s^BG captured %s^BG control point", "");
-        Notifications.Info("ONSLAUGHT_CAPTURE_NONAME", 1, 0, "s1", "", "^BG%s^BG captured a control point", "");
-        Notifications.Info("ONSLAUGHT_CPDESTROYED_RED", 2, 0, "s1 s2", "", "^1RED^BG team %s^BG control point has been destroyed by %s", "");
-        Notifications.Info("ONSLAUGHT_CPDESTROYED_BLUE", 2, 0, "s1 s2", "", "^4BLUE^BG team %s^BG control point has been destroyed by %s", "");
-        Notifications.Info("ONSLAUGHT_CPDESTROYED_YELLOW", 2, 0, "s1 s2", "", "^3YELLOW^BG team %s^BG control point has been destroyed by %s", "");
-        Notifications.Info("ONSLAUGHT_CPDESTROYED_PINK", 2, 0, "s1 s2", "", "^6PINK^BG team %s^BG control point has been destroyed by %s", "");
-        Notifications.Info("ONSLAUGHT_CPDESTROYED_NONAME_RED", 1, 0, "s1", "", "^1RED^BG team control point has been destroyed by %s", "");
-        Notifications.Info("ONSLAUGHT_CPDESTROYED_NONAME_BLUE", 1, 0, "s1", "", "^4BLUE^BG team control point has been destroyed by %s", "");
-        Notifications.Info("ONSLAUGHT_CPDESTROYED_NONAME_YELLOW", 1, 0, "s1", "", "^3YELLOW^BG team control point has been destroyed by %s", "");
-        Notifications.Info("ONSLAUGHT_CPDESTROYED_NONAME_PINK", 1, 0, "s1", "", "^6PINK^BG team control point has been destroyed by %s", "");
-        Notifications.Info("ONSLAUGHT_GENDESTROYED_RED", 0, 0, "", "", "^1RED^BG generator has been destroyed", "");
-        Notifications.Info("ONSLAUGHT_GENDESTROYED_BLUE", 0, 0, "", "", "^4BLUE^BG generator has been destroyed", "");
-        Notifications.Info("ONSLAUGHT_GENDESTROYED_YELLOW", 0, 0, "", "", "^3YELLOW^BG generator has been destroyed", "");
-        Notifications.Info("ONSLAUGHT_GENDESTROYED_PINK", 0, 0, "", "", "^6PINK^BG generator has been destroyed", "");
-        Notifications.Info("ONSLAUGHT_GENDESTROYED_OVERTIME_RED", 0, 0, "", "", "^1RED^BG generator spontaneously combusted due to overtime!", "");
-        Notifications.Info("ONSLAUGHT_GENDESTROYED_OVERTIME_BLUE", 0, 0, "", "", "^4BLUE^BG generator spontaneously combusted due to overtime!", "");
-        Notifications.Info("ONSLAUGHT_GENDESTROYED_OVERTIME_YELLOW", 0, 0, "", "", "^3YELLOW^BG generator spontaneously combusted due to overtime!", "");
-        Notifications.Info("ONSLAUGHT_GENDESTROYED_OVERTIME_PINK", 0, 0, "", "", "^6PINK^BG generator spontaneously combusted due to overtime!", "");
-        Notifications.Info("POWERUP_INVISIBILITY", 1, 0, "s1", "buff_invisible", "^BG%s^K1 picked up Invisibility", "");
-        Notifications.Info("POWERUP_SHIELD", 1, 0, "s1", "shield", "^BG%s^K1 picked up Shield", "");
-        Notifications.Info("POWERUP_SPEED", 1, 0, "s1", "buff_speed", "^BG%s^K1 picked up Speed", "");
-        Notifications.Info("POWERUP_STRENGTH", 1, 0, "s1", "strength", "^BG%s^K1 picked up Strength", "");
-        Notifications.Info("QUIT_DISCONNECT", 1, 0, "s1", "", "^BG%s^F3 disconnected", "");
-        Notifications.Info("QUIT_KICK_IDLING", 1, 1, "s1 f1", "", "^BG%s^F3 was kicked after idling for %s seconds", "");
-        Notifications.Info("MOVETOSPEC_IDLING", 1, 1, "s1 f1", "", "^BG%s^F3 was moved to^BG spectators^F3 after idling for %s seconds", "");
-        Notifications.Info("MOVETOSPEC_IDLING_QUEUE", 1, 1, "s1 f1", "", "^BG%s^F3 has left the join queue after idling for %s seconds", "");
-        Notifications.Info("MOVETOSPEC_REMOVE", 1, 0, "s1", "", "^BG%s^F3 was moved to^BG spectators^F3 for balance reasons", "");
-        Notifications.Info("QUIT_KICK_SPECTATING", 0, 0, "", "", "^F2You were kicked from the server because you are a spectator and spectators aren't allowed at the moment.", "");
-        Notifications.Info("QUIT_KICK_TEAMKILL", 1, 0, "s1", "", "^BG%s^F3 was kicked for excessive teamkilling", "");
-        Notifications.Info("QUIT_PLAYBAN_TEAMKILL", 1, 0, "s1", "", "^BG%s^F3 was forced to spectate for excessive teamkilling", "");
-        Notifications.Info("QUIT_SPECTATE", 1, 0, "s1", "", "^BG%s^F3 is now^BG spectating", "");
-        Notifications.Info("QUIT_QUEUE", 1, 0, "s1", "", "^BG%s^F3 has left the join queue", "");
-        Notifications.Info("RACE_ABANDONED", 1, 0, "s1", "", "^BG%s^BG has abandoned the race", "");
-        Notifications.Info("RACE_FAIL_RANKED", 1, 3, "s1 race_col f1ord race_col f3race_time race_diff", "race_newfail", "^BG%s^BG couldn't break their %s%s^BG place record of %s%s %s", "");
-        Notifications.Info("RACE_FAIL_UNRANKED", 1, 3, "s1 race_col f1ord race_col f3race_time race_diff", "race_newfail", "^BG%s^BG couldn't break the %s%s^BG place record of %s%s %s", "");
-        Notifications.Info("RACE_FINISHED", 1, 0, "s1", "", "^BG%s^BG has finished the race", "");
-        Notifications.Info("RACE_NEW_BROKEN", 2, 3, "s1 s2 race_col f1ord race_col f2race_time race_diff", "race_newrankyellow", "^BG%s^BG broke %s^BG's %s%s^BG place record with %s%s %s", "");
-        Notifications.Info("RACE_NEW_IMPROVED", 1, 3, "s1 race_col f1ord race_col f2race_time race_diff", "race_newtime", "^BG%s^BG improved their %s%s^BG place record with %s%s %s", "");
-        Notifications.Info("RACE_NEW_MISSING_UID", 1, 1, "s1 f1race_time", "race_newfail", "^BG%s^BG scored a new record with ^F2%s^BG, but unfortunately lacks a UID and will be lost.", "");
-        Notifications.Info("RACE_NEW_MISSING_NAME", 1, 1, "s1 f1race_time", "race_newfail", "^BG%s^BG scored a new record with ^F2%s^BG, but is anonymous and will be lost.", "");
-        Notifications.Info("RACE_NEW_SET", 1, 2, "s1 race_col f1ord race_col f2race_time", "race_newrecordserver", "^BG%s^BG set the %s%s^BG place record with %s%s", "");
-        Notifications.Info("MINIGAME_INVITE", 2, 0, "s2 minigame1_name s1", "minigames/%s/icon_notif", "^F4You have been invited by ^BG%s^F4 to join their game of ^F2%s^F4 (^F1%s^F4)", "");
-        Notifications.Info("SCORES_RED", 0, 0, "", "", "^1RED ^BGteam scores!", "");
-        Notifications.Info("SCORES_BLUE", 0, 0, "", "", "^4BLUE ^BGteam scores!", "");
-        Notifications.Info("SCORES_YELLOW", 0, 0, "", "", "^3YELLOW ^BGteam scores!", "");
-        Notifications.Info("SCORES_PINK", 0, 0, "", "", "^6PINK ^BGteam scores!", "");
-        Notifications.Info("SPECTATE_WARNING", 0, 1, "f1secs", "", "^F2You have to become a player within the next %s, otherwise you will be kicked, because spectating isn't allowed at this time!", "");
-        Notifications.Info("SPECTATE_NOTALLOWED", 0, 0, "", "", "^F2Spectating isn't allowed at this time!", "");
-        Notifications.Info("SPECTATE_SPEC_NOTALLOWED", 0, 0, "", "", "^F2Spectating specific players isn't allowed at this time!", "");
-        Notifications.Info("SUPERWEAPON_PICKUP", 1, 0, "s1", "superweapons", "^BG%s^K1 picked up a Superweapon", "");
-        Notifications.Info("SURVIVAL_HUNTER_WIN", 0, 0, "", "", "^K1Hunters^BG win the round", "");
-        Notifications.Info("SURVIVAL_SURVIVOR_WIN", 0, 0, "", "", "^F1Survivors^BG win the round", "");
-        Notifications.Info("TEAMCHANGE_STRONGERTEAM", 0, 0, "", "", "^K2You're not allowed to join a stronger team!", "");
-        Notifications.Info("TEAMCHANGE_NOTALLOWED", 0, 0, "", "", "^K2You're not allowed to join that team!", "");
-        Notifications.Info("TEAMCHANGE_LOCKED", 0, 0, "", "", "^K2Teams are locked, you can't join or change teams until they're unlocked or the map changes.", "");
-        Notifications.Info("TEAMCHANGE_SAME", 0, 0, "", "", "^K2You're already on that team!", "");
-        Notifications.Info("TEAMS_LOCKED", 0, 0, "", "", "^F4The teams are now locked.", "");
-        Notifications.Info("TEAMS_UNLOCKED", 0, 0, "", "", "^F1The teams are now unlocked.", "");
-        Notifications.Info("VERSION_BETA", 2, 0, "s1 s2", "", "^F4NOTE: ^BGThe server is running ^F1Xonotic %s (beta)^BG, you have ^F2Xonotic %s", "");
-        Notifications.Info("VERSION_OLD", 2, 0, "s1 s2", "", "^F4NOTE: ^BGThe server is running ^F1Xonotic %s^BG, you have ^F2Xonotic %s", "");
-        Notifications.Info("VERSION_OUTDATED", 2, 0, "s1 s2", "", "^F4NOTE: ^F1Xonotic %s^BG is out, and you still have ^F2Xonotic %s^BG - get the update from ^F3https://xonotic.org^BG!", "");
-        Notifications.Info("WEAPON_OVERKILL_HMG_MURDER_SPRAY", 3, 2, "spree_inf s1 s2 s3loc spree_end", "weaponhmg", "^BG%s%s^K1 was torn to bits by ^BG%s^K1's Overkill Heavy MachineGun%s%s", "");
-        Notifications.Info("WEAPON_OVERKILL_MACHINEGUN_MURDER", 3, 2, "spree_inf s1 s2 s3loc spree_end", "weaponuzi", "^BG%s%s^K1 was riddled full of holes by ^BG%s^K1's Overkill Machine Gun%s%s", "");
-        Notifications.Info("WEAPON_OVERKILL_NEX_MURDER", 3, 2, "spree_inf s1 s2 s3loc spree_end", "weaponnex", "^BG%s%s^K1 has been vaporized by ^BG%s^K1's Overkill Nex%s%s", "");
-        Notifications.Info("WEAPON_OVERKILL_RPC_MURDER_DIRECT", 3, 2, "spree_inf s1 s2 s3loc spree_end", "weaponrpc", "^BG%s%s^K1 was sawn in half by ^BG%s^K1's Overkill Rocket Propelled Chainsaw%s%s", "");
-        Notifications.Info("WEAPON_OVERKILL_RPC_MURDER_SPLASH", 3, 2, "spree_inf s1 s2 s3loc spree_end", "weaponrpc", "^BG%s%s^K1 almost dodged ^BG%s^K1's Overkill Rocket Propelled Chainsaw%s%s", "");
-        Notifications.Info("WEAPON_OVERKILL_RPC_SUICIDE_DIRECT", 2, 1, "s1 s2loc spree_lost", "weaponrpc", "^BG%s^K1 was sawn in half by their own Overkill Rocket Propelled Chainsaw%s%s", "");
-        Notifications.Info("WEAPON_OVERKILL_RPC_SUICIDE_SPLASH", 2, 1, "s1 s2loc spree_lost", "weaponrpc", "^BG%s^K1 blew themselves up with their Overkill Rocket Propelled Chainsaw%s%s", "");
-        Notifications.Info("WEAPON_OVERKILL_SHOTGUN_MURDER", 3, 2, "spree_inf s1 s2 s3loc spree_end", "weaponshotgun", "^BG%s%s^K1 was gunned down by ^BG%s^K1's Overkill Shotgun%s%s", "");
-        Notifications.Info("WEAPON_THINKING_WITH_PORTALS", 2, 1, "s1 s2loc spree_lost", "notify_selfkill", "^BG%s^K1 is now thinking with portals%s%s", "");
+        Notifications.Info("NEXBALL_OUT_PLAYER", 1, 0, "s1", "", "^BG%s^BG went out of bounds");
+        Notifications.Info("NEXBALL_OUT", 0, 0, "", "", "^BGThe ball was returned");
+        Notifications.Info("ONSLAUGHT_CAPTURE", 2, 0, "s1 s2", "", "^BG%s^BG captured %s^BG control point");
+        Notifications.Info("ONSLAUGHT_CAPTURE_NONAME", 1, 0, "s1", "", "^BG%s^BG captured a control point");
+        Notifications.Info("ONSLAUGHT_CPDESTROYED_RED", 2, 0, "s1 s2", "", "^1RED^BG team %s^BG control point has been destroyed by %s", teamNum: 1, teamColorSuffix: "RED");
+        Notifications.Info("ONSLAUGHT_CPDESTROYED_BLUE", 2, 0, "s1 s2", "", "^4BLUE^BG team %s^BG control point has been destroyed by %s", teamNum: 2, teamColorSuffix: "BLUE");
+        Notifications.Info("ONSLAUGHT_CPDESTROYED_YELLOW", 2, 0, "s1 s2", "", "^3YELLOW^BG team %s^BG control point has been destroyed by %s", teamNum: 3, teamColorSuffix: "YELLOW");
+        Notifications.Info("ONSLAUGHT_CPDESTROYED_PINK", 2, 0, "s1 s2", "", "^6PINK^BG team %s^BG control point has been destroyed by %s", teamNum: 4, teamColorSuffix: "PINK");
+        Notifications.Info("ONSLAUGHT_CPDESTROYED_NONAME_RED", 1, 0, "s1", "", "^1RED^BG team control point has been destroyed by %s", teamNum: 1, teamColorSuffix: "RED");
+        Notifications.Info("ONSLAUGHT_CPDESTROYED_NONAME_BLUE", 1, 0, "s1", "", "^4BLUE^BG team control point has been destroyed by %s", teamNum: 2, teamColorSuffix: "BLUE");
+        Notifications.Info("ONSLAUGHT_CPDESTROYED_NONAME_YELLOW", 1, 0, "s1", "", "^3YELLOW^BG team control point has been destroyed by %s", teamNum: 3, teamColorSuffix: "YELLOW");
+        Notifications.Info("ONSLAUGHT_CPDESTROYED_NONAME_PINK", 1, 0, "s1", "", "^6PINK^BG team control point has been destroyed by %s", teamNum: 4, teamColorSuffix: "PINK");
+        Notifications.Info("ONSLAUGHT_GENDESTROYED_RED", 0, 0, "", "", "^1RED^BG generator has been destroyed", teamNum: 1, teamColorSuffix: "RED");
+        Notifications.Info("ONSLAUGHT_GENDESTROYED_BLUE", 0, 0, "", "", "^4BLUE^BG generator has been destroyed", teamNum: 2, teamColorSuffix: "BLUE");
+        Notifications.Info("ONSLAUGHT_GENDESTROYED_YELLOW", 0, 0, "", "", "^3YELLOW^BG generator has been destroyed", teamNum: 3, teamColorSuffix: "YELLOW");
+        Notifications.Info("ONSLAUGHT_GENDESTROYED_PINK", 0, 0, "", "", "^6PINK^BG generator has been destroyed", teamNum: 4, teamColorSuffix: "PINK");
+        Notifications.Info("ONSLAUGHT_GENDESTROYED_OVERTIME_RED", 0, 0, "", "", "^1RED^BG generator spontaneously combusted due to overtime!", teamNum: 1, teamColorSuffix: "RED");
+        Notifications.Info("ONSLAUGHT_GENDESTROYED_OVERTIME_BLUE", 0, 0, "", "", "^4BLUE^BG generator spontaneously combusted due to overtime!", teamNum: 2, teamColorSuffix: "BLUE");
+        Notifications.Info("ONSLAUGHT_GENDESTROYED_OVERTIME_YELLOW", 0, 0, "", "", "^3YELLOW^BG generator spontaneously combusted due to overtime!", teamNum: 3, teamColorSuffix: "YELLOW");
+        Notifications.Info("ONSLAUGHT_GENDESTROYED_OVERTIME_PINK", 0, 0, "", "", "^6PINK^BG generator spontaneously combusted due to overtime!", teamNum: 4, teamColorSuffix: "PINK");
+        Notifications.Info("POWERUP_INVISIBILITY", 1, 0, "s1", "buff_invisible", "^BG%s^K1 picked up Invisibility", hudArgs: "s1");
+        Notifications.Info("POWERUP_SHIELD", 1, 0, "s1", "shield", "^BG%s^K1 picked up Shield", hudArgs: "s1");
+        Notifications.Info("POWERUP_SPEED", 1, 0, "s1", "buff_speed", "^BG%s^K1 picked up Speed", hudArgs: "s1");
+        Notifications.Info("POWERUP_STRENGTH", 1, 0, "s1", "strength", "^BG%s^K1 picked up Strength", hudArgs: "s1");
+        Notifications.Info("QUIT_DISCONNECT", 1, 0, "s1", "", "^BG%s^F3 disconnected", infoDefault: InfoNotifDefault.ChatConsole);
+        Notifications.Info("QUIT_KICK_IDLING", 1, 1, "s1 f1", "", "^BG%s^F3 was kicked after idling for %s seconds", infoDefault: InfoNotifDefault.ChatConsole);
+        Notifications.Info("MOVETOSPEC_IDLING", 1, 1, "s1 f1", "", "^BG%s^F3 was moved to^BG spectators^F3 after idling for %s seconds", infoDefault: InfoNotifDefault.ChatConsole);
+        Notifications.Info("MOVETOSPEC_IDLING_QUEUE", 1, 1, "s1 f1", "", "^BG%s^F3 has left the join queue after idling for %s seconds", infoDefault: InfoNotifDefault.ChatConsole);
+        Notifications.Info("MOVETOSPEC_REMOVE", 1, 0, "s1", "", "^BG%s^F3 was moved to^BG spectators^F3 for balance reasons", infoDefault: InfoNotifDefault.ChatConsole);
+        Notifications.Info("QUIT_KICK_SPECTATING", 0, 0, "", "", "^F2You were kicked from the server because you are a spectator and spectators aren't allowed at the moment.");
+        Notifications.Info("QUIT_KICK_TEAMKILL", 1, 0, "s1", "", "^BG%s^F3 was kicked for excessive teamkilling", infoDefault: InfoNotifDefault.ChatConsole);
+        Notifications.Info("QUIT_PLAYBAN_TEAMKILL", 1, 0, "s1", "", "^BG%s^F3 was forced to spectate for excessive teamkilling", infoDefault: InfoNotifDefault.ChatConsole);
+        Notifications.Info("QUIT_SPECTATE", 1, 0, "s1", "", "^BG%s^F3 is now^BG spectating", infoDefault: InfoNotifDefault.ChatConsole);
+        Notifications.Info("QUIT_QUEUE", 1, 0, "s1", "", "^BG%s^F3 has left the join queue", infoDefault: InfoNotifDefault.ChatConsole);
+        Notifications.Info("RACE_ABANDONED", 1, 0, "s1", "", "^BG%s^BG has abandoned the race");
+        Notifications.Info("RACE_FAIL_RANKED", 1, 3, "s1 race_col f1ord race_col f3race_time race_diff", "race_newfail", "^BG%s^BG couldn't break their %s%s^BG place record of %s%s %s", hudArgs: "s1 f3race_time");
+        Notifications.Info("RACE_FAIL_UNRANKED", 1, 3, "s1 race_col f1ord race_col f3race_time race_diff", "race_newfail", "^BG%s^BG couldn't break the %s%s^BG place record of %s%s %s", hudArgs: "s1 f3race_time");
+        Notifications.Info("RACE_FINISHED", 1, 0, "s1", "", "^BG%s^BG has finished the race");
+        Notifications.Info("RACE_NEW_BROKEN", 2, 3, "s1 s2 race_col f1ord race_col f2race_time race_diff", "race_newrankyellow", "^BG%s^BG broke %s^BG's %s%s^BG place record with %s%s %s", hudArgs: "s1 f2race_time");
+        Notifications.Info("RACE_NEW_IMPROVED", 1, 3, "s1 race_col f1ord race_col f2race_time race_diff", "race_newtime", "^BG%s^BG improved their %s%s^BG place record with %s%s %s", hudArgs: "s1 f2race_time");
+        Notifications.Info("RACE_NEW_MISSING_UID", 1, 1, "s1 f1race_time", "race_newfail", "^BG%s^BG scored a new record with ^F2%s^BG, but unfortunately lacks a UID and will be lost.", hudArgs: "s1 f1race_time");
+        Notifications.Info("RACE_NEW_MISSING_NAME", 1, 1, "s1 f1race_time", "race_newfail", "^BG%s^BG scored a new record with ^F2%s^BG, but is anonymous and will be lost.", hudArgs: "s1 f1race_time");
+        Notifications.Info("RACE_NEW_SET", 1, 2, "s1 race_col f1ord race_col f2race_time", "race_newrecordserver", "^BG%s^BG set the %s%s^BG place record with %s%s", hudArgs: "s1 f2race_time");
+        Notifications.Info("MINIGAME_INVITE", 2, 0, "s2 minigame1_name s1", "minigames/%s/icon_notif", "^F4You have been invited by ^BG%s^F4 to join their game of ^F2%s^F4 (^F1%s^F4)", hudArgs: "s2", iconArgs: "minigame1_d");
+        Notifications.Info("SCORES_RED", 0, 0, "", "", "^1RED ^BGteam scores!", teamNum: 1, teamColorSuffix: "RED");
+        Notifications.Info("SCORES_BLUE", 0, 0, "", "", "^4BLUE ^BGteam scores!", teamNum: 2, teamColorSuffix: "BLUE");
+        Notifications.Info("SCORES_YELLOW", 0, 0, "", "", "^3YELLOW ^BGteam scores!", teamNum: 3, teamColorSuffix: "YELLOW");
+        Notifications.Info("SCORES_PINK", 0, 0, "", "", "^6PINK ^BGteam scores!", teamNum: 4, teamColorSuffix: "PINK");
+        Notifications.Info("SPECTATE_WARNING", 0, 1, "f1secs", "", "^F2You have to become a player within the next %s, otherwise you will be kicked, because spectating isn't allowed at this time!");
+        Notifications.Info("SPECTATE_NOTALLOWED", 0, 0, "", "", "^F2Spectating isn't allowed at this time!");
+        Notifications.Info("SPECTATE_SPEC_NOTALLOWED", 0, 0, "", "", "^F2Spectating specific players isn't allowed at this time!");
+        Notifications.Info("SUPERWEAPON_PICKUP", 1, 0, "s1", "superweapons", "^BG%s^K1 picked up a Superweapon", hudArgs: "s1");
+        Notifications.Info("SURVIVAL_HUNTER_WIN", 0, 0, "", "", "^K1Hunters^BG win the round");
+        Notifications.Info("SURVIVAL_SURVIVOR_WIN", 0, 0, "", "", "^F1Survivors^BG win the round");
+        Notifications.Info("TEAMCHANGE_ALREADYBEST_RED", 0, 0, "", "", "^K2You're already on ^1RED^K2 team which seems fine.", teamNum: 1, teamColorSuffix: "RED");
+        Notifications.Info("TEAMCHANGE_ALREADYBEST_BLUE", 0, 0, "", "", "^K2You're already on ^4BLUE^K2 team which seems fine.", teamNum: 2, teamColorSuffix: "BLUE");
+        Notifications.Info("TEAMCHANGE_ALREADYBEST_YELLOW", 0, 0, "", "", "^K2You're already on ^3YELLOW^K2 team which seems fine.", teamNum: 3, teamColorSuffix: "YELLOW");
+        Notifications.Info("TEAMCHANGE_ALREADYBEST_PINK", 0, 0, "", "", "^K2You're already on ^6PINK^K2 team which seems fine.", teamNum: 4, teamColorSuffix: "PINK");
+        Notifications.Info("TEAMCHANGE_FORCEDTEAM_RED", 0, 0, "", "", "^K2You may only join ^1RED^K2 team!", teamNum: 1, teamColorSuffix: "RED");
+        Notifications.Info("TEAMCHANGE_FORCEDTEAM_BLUE", 0, 0, "", "", "^K2You may only join ^4BLUE^K2 team!", teamNum: 2, teamColorSuffix: "BLUE");
+        Notifications.Info("TEAMCHANGE_FORCEDTEAM_YELLOW", 0, 0, "", "", "^K2You may only join ^3YELLOW^K2 team!", teamNum: 3, teamColorSuffix: "YELLOW");
+        Notifications.Info("TEAMCHANGE_FORCEDTEAM_PINK", 0, 0, "", "", "^K2You may only join ^6PINK^K2 team!", teamNum: 4, teamColorSuffix: "PINK");
+        Notifications.Info("TEAMCHANGE_STRONGERTEAM", 0, 0, "", "", "^K2You're not allowed to join a stronger team!");
+        Notifications.Info("TEAMCHANGE_NOTALLOWED", 0, 0, "", "", "^K2You're not allowed to join that team!");
+        Notifications.Info("TEAMCHANGE_LOCKED", 0, 0, "", "", "^K2Teams are locked, you can't join or change teams until they're unlocked or the map changes.");
+        Notifications.Info("TEAMCHANGE_SAME", 0, 0, "", "", "^K2You're already on that team!");
+        Notifications.Info("TEAMS_LOCKED", 0, 0, "", "", "^F4The teams are now locked.", infoDefault: InfoNotifDefault.ChatConsole);
+        Notifications.Info("TEAMS_UNLOCKED", 0, 0, "", "", "^F1The teams are now unlocked.", infoDefault: InfoNotifDefault.ChatConsole);
+        Notifications.Info("VERSION_BETA", 2, 0, "s1 s2", "", "^F4NOTE: ^BGThe server is running ^F1Xonotic %s (beta)^BG, you have ^F2Xonotic %s");
+        Notifications.Info("VERSION_OLD", 2, 0, "s1 s2", "", "^F4NOTE: ^BGThe server is running ^F1Xonotic %s^BG, you have ^F2Xonotic %s", infoDefault: InfoNotifDefault.ChatConsole);
+        Notifications.Info("VERSION_OUTDATED", 2, 0, "s1 s2", "", "^F4NOTE: ^F1Xonotic %s^BG is out, and you still have ^F2Xonotic %s^BG - get the update from ^F3https://xonotic.org^BG!", infoDefault: InfoNotifDefault.ChatConsole);
+        Notifications.Info("WEAPON_OVERKILL_HMG_MURDER_SPRAY", 3, 2, "spree_inf s1 s2 s3loc spree_end", "weaponhmg", "^BG%s%s^K1 was torn to bits by ^BG%s^K1's Overkill Heavy MachineGun%s%s", hudArgs: "s2 s1");
+        Notifications.Info("WEAPON_OVERKILL_MACHINEGUN_MURDER", 3, 2, "spree_inf s1 s2 s3loc spree_end", "weaponuzi", "^BG%s%s^K1 was riddled full of holes by ^BG%s^K1's Overkill Machine Gun%s%s", hudArgs: "s2 s1");
+        Notifications.Info("WEAPON_OVERKILL_NEX_MURDER", 3, 2, "spree_inf s1 s2 s3loc spree_end", "weaponnex", "^BG%s%s^K1 has been vaporized by ^BG%s^K1's Overkill Nex%s%s", hudArgs: "s2 s1");
+        Notifications.Info("WEAPON_OVERKILL_RPC_MURDER_DIRECT", 3, 2, "spree_inf s1 s2 s3loc spree_end", "weaponrpc", "^BG%s%s^K1 was sawn in half by ^BG%s^K1's Overkill Rocket Propelled Chainsaw%s%s", hudArgs: "s2 s1");
+        Notifications.Info("WEAPON_OVERKILL_RPC_MURDER_SPLASH", 3, 2, "spree_inf s1 s2 s3loc spree_end", "weaponrpc", "^BG%s%s^K1 almost dodged ^BG%s^K1's Overkill Rocket Propelled Chainsaw%s%s", hudArgs: "s2 s1");
+        Notifications.Info("WEAPON_OVERKILL_RPC_SUICIDE_DIRECT", 2, 1, "s1 s2loc spree_lost", "weaponrpc", "^BG%s^K1 was sawn in half by their own Overkill Rocket Propelled Chainsaw%s%s", hudArgs: "s1");
+        Notifications.Info("WEAPON_OVERKILL_RPC_SUICIDE_SPLASH", 2, 1, "s1 s2loc spree_lost", "weaponrpc", "^BG%s^K1 blew themselves up with their Overkill Rocket Propelled Chainsaw%s%s", hudArgs: "s1");
+        Notifications.Info("WEAPON_OVERKILL_SHOTGUN_MURDER", 3, 2, "spree_inf s1 s2 s3loc spree_end", "weaponshotgun", "^BG%s%s^K1 was gunned down by ^BG%s^K1's Overkill Shotgun%s%s", hudArgs: "s2 s1");
+        Notifications.Info("WEAPON_THINKING_WITH_PORTALS", 2, 1, "s1 s2loc spree_lost", "notify_selfkill", "^BG%s^K1 is now thinking with portals%s%s", hudArgs: "s1");
     }
 
     private static void RegisterGeneratedCenter()

@@ -15173,11 +15173,8 @@ public sealed partial class NetGame : Node3D
         float now = _renderClock; // the clock the reconciler armed the prediction-error decay with (see _Process)
         NVec3 predicted = _client.PredictedOrigin + _client.PredictionErrorOffset(now);
 
-        // A DEAD local player's body is frozen at the death spot (PlayerPhysics.Move bails on IS_DEAD). The server
-        // still networks the velocity it died with, so over a void that's a large downward speed — extrapolating
-        // the eye by it each render frame, then snapping back when the input tic drains, shakes the death-cam (the
-        // "view shakes over a void" report). The corpse isn't predicting movement, so treat its velocity as zero
-        // for all render purposes: no sub-tic eye extrapolation and no velocity-driven view effects while dead.
+        // Corpse motion comes from server snapshots. Keep sub-tick input extrapolation
+        // and velocity-driven camera bob off so the falling death camera does not shake.
         // (net path has no MaxHealth, so dead = Health<=0 — but ONLY after the first spawn, so the pre-spawn
         // observer 0 doesn't engage the death-cam at the world origin.)
         // At intermission the server stamps RES_HEALTH = -2342 (QC FixIntermissionClient's first-phase sentinel),
@@ -15188,7 +15185,7 @@ public sealed partial class NetGame : Node3D
         // `this.velocity += CSQCPlayer_GetPredictionErrorV()`). It is normally ~0; after a smoothed correction —
         // above all a damage-knockback shove (Reconciler force smoothing) — it ramps the rendered velocity from the
         // old value up to the new over the smoothing window, so the view bob/sway and the sub-tic eye extrapolation
-        // below ease into the shove instead of the velocity snapping. Zeroed while dead (frozen corpse has no bob).
+        // below ease into the shove instead of the velocity snapping. Zeroed while dead (corpse has no bob).
         // Intermission: Base CSQCPlayer_SetCamera uses velocity '0 0 0' while `intermission` (unless
         // cl_movement_intermissionrunning), so the frozen player's last running speed doesn't bob/sway or
         // extrapolate the eye on the scoreboard.
@@ -15206,7 +15203,7 @@ public sealed partial class NetGame : Node3D
         // it slides parallel to walls/floors rather than poking through them, and the next real tic lands within a
         // few units of the extrapolated eye — so the error smoother never engages. Render-only: it does not touch
         // the authoritative predicted state, the input ring, or anything the server/reconciler sees. Suppressed
-        // while dead (viewVelocity is zeroed above) so the frozen corpse's death-fall speed can't bob the eye.
+        // while dead (viewVelocity is zeroed above) so the corpse's death-fall speed can't bob the eye.
         //
         // DIAGNOSTIC / quality toggle cl_movement_subtic_extrapolate (default 1 = current behaviour). This LINEAR
         // extrapolation ignores the sub-tic gravity/accel curve, and `_inputAccum` (the leftover < one tic) varies
@@ -15274,7 +15271,7 @@ public sealed partial class NetGame : Node3D
         var st = new Client.FirstPersonView.ViewState
         {
             OriginQuake = predicted,
-            VelocityQuake = viewVelocity, // zeroed while dead (see localDead above) so a frozen corpse has no bob/sway
+            VelocityQuake = viewVelocity, // zeroed while dead (see localDead above) so a corpse has no bob/sway
             // QC `view_angles += view_punchangle` (cl_player.qc): the recoil kick is added to the rendered VIEW
             // only — _viewAngles (the aim sent to the server) stays unpunched so shots still land on the crosshair.
             ViewAnglesQuake = _viewAngles + _client.PunchAngle,

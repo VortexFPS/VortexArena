@@ -16,7 +16,6 @@ using BitWriter = VortexArena.Net.BitWriter;
 using BitReader = VortexArena.Net.BitReader;
 // [W14b LI1] alias the animdecide unit — the `Player` class in VortexArena.Common.Gameplay (imported above) shadows
 // the `...Gameplay.Player` namespace, so `Player.AnimDecide` would bind to the class. The alias resolves the unit.
-using AnimDecideUnit = VortexArena.Common.Gameplay.AnimDecide;
 
 namespace VortexArena.Game.Net;
 
@@ -3284,14 +3283,6 @@ public sealed class ServerNet : IDisposable
             }
             hist.Store(altime, p.Origin);
 
-            // [W14b LI1/LI3] resolve + expire the upper-body animdecide action for the wire. QC's
-            // animdecide_getupperanim runs per frame on the CLIENT; the port decides server-side (the set-site is the
-            // weapon-fire commit) and networks the EXPIRY-RESOLVED action so the client renders a stable contract: an
-            // ACTIVE action while its window (start + numframes/framerate, e.g. SHOOT = 0.2s) hasn't elapsed, else
-            // None. AnimActionTime is the action's start time (the death_time-class raw-float client-observed divergence).
-            var (resolvedAction, _) = AnimDecideUnit.GetUpperAnim(
-                p.AnimUpperAction, p.AnimActionStart, now);
-
             var s = new NetEntityState
             {
                 EntNum = netId,
@@ -3366,11 +3357,9 @@ public sealed class ServerNet : IDisposable
                 HitTime = p.HitTime,
                 TypeHitTime = p.TypeHitTime,
                 KillTime = p.KillTime,
-                // [W14b LI1] the animdecide upper-body action overlay (SHOOT this wave) + its start time. The server
-                // latches the action at the weapon-fire commit (WeaponFireGate) and networks the expiry-resolved id
-                // (resolvedAction above): the client plays it as a torso overlay over the velocity-derived legs (LI3).
-                // None (idle) keeps the EntityField.AnimAction bit clear (Diff) so a not-shooting player costs nothing.
-                UpperAction = (byte)resolvedAction,
+                // Expire actions client-side using the rendered model's framegroups (including
+                // forced models). The server's fallback duration can truncate a longer clip.
+                UpperAction = (byte)p.AnimUpperAction,
                 AnimActionTime = p.AnimActionStart,
                 // [W14a-wepent] the exterior-weapon block (QC common/wepent.qh) populated from the live slot-0 weapon
                 // state machine — the remote third-person held weapon's switch/transparency/skin.

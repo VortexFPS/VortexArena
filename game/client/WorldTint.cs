@@ -128,6 +128,7 @@ public static class WorldTint
         // every global the skin shader declares is added in ONE place, before the first shader compiles —
         // a global a shader declares but nothing registered is a compile error, not a silent default.
         Client.ModelLighting.EnsureRegistered();
+        Client.Particles.ParticleFog.Register();
         // (F4) the realtime-world lightmap dimmer, registered here for the same reason.
         Client.WorldLightRenderer.EnsureRegistered();
         // Packed dynamic-light buffer for the unshaded world/model fast path (DpDynamicLightBuffer).

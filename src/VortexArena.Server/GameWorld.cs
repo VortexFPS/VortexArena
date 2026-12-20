@@ -5251,6 +5251,8 @@ public sealed class GameWorld
 
     private void SpawnMapEntities()
     {
+        // The linked list belongs to this map, including after an editor respawn.
+        LogicGates.MagicEars = null;
         _pendingFlags.Clear();
         MapFog = AuthoredMapInfo?.Fog ?? MapFogSettings.None;
         Cts? cts = GameType as Cts;
@@ -5483,7 +5485,9 @@ public sealed class GameWorld
         if (f.TryGetValue("target", out var tg)) e.Target = tg;
         if (f.TryGetValue("target2", out var tg2)) e.Target2 = tg2; // QC .target2 (onslaught_link's second node ref)
         if (f.TryGetValue("killtarget", out var kt)) e.KillTarget = kt;
-        if (f.TryGetValue("message", out var msg)) e.Message = msg;
+        // The BSP tokenizer preserves backslashes. Decode mapper-authored breaks here, before
+        // triggers, doors and target_print send their text through the raw centerprint channel.
+        if (f.TryGetValue("message", out var msg)) e.Message = msg.Replace("\\n", "\n");
         if (f.TryGetValue("model", out var mdl)) e.Model = mdl;
         if (f.TryGetValue("spawnflags", out var sf) && int.TryParse(sf, out int sfi)) e.SpawnFlags = sfi;
         // QC .new_toys (new_toys/sv_new_toys.qc:109): a weapon_* entity's map-authored New-Toys replacement list

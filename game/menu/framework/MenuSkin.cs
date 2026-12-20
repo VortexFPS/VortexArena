@@ -206,6 +206,9 @@ public static class MenuSkin
     public static Color SkinColor(string key, float r, float g, float b) => TableRgb(key, r, g, b);
     /// <summary>Any skin number by its skinvalues.txt key (e.g. <c>ALPHA_MAPLIST_NOTINCLUDEDFG</c>).</summary>
     public static float SkinNumber(string key, float fallback) => TableNum(key, fallback);
+    /// <summary>Any skin string by its skinvalues.txt key (e.g. <c>ALIGN_BACKGROUND_INGAME</c>): the loaded skin's
+    /// value, else the schema default, else <paramref name="fallback"/>.</summary>
+    public static string SkinString(string key, string fallback) => Skin.Str(key, fallback);
 
     /// <summary>MARGIN_INPUTBOX_CHARS: how far, in characters, an input box's text sits in from each end.</summary>
     public static float InputBoxMarginChars => TableNum("MARGIN_INPUTBOX_CHARS", 1f);

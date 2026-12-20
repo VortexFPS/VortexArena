@@ -18,7 +18,7 @@ namespace VortexArena.Game.Menu;
 /// list does. The Create tab embeds the full <see cref="CreateGameScreen"/> (the QC create tab) and Profile
 /// embeds <see cref="DialogMultiplayerProfile"/>.
 /// </summary>
-public partial class MultiplayerScreen : MenuScreen
+public partial class MultiplayerScreen : MenuScreen, INexposeeDialog
 {
     // The browser model is process-wide so favorites persist across opening/closing the screen, and the
     // net layer can attach its ConnectRequested handler once.

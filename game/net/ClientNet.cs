@@ -85,6 +85,8 @@ public sealed class ClientNet : IDisposable
     public float LatestServerTime { get; private set; }
     /// <summary>Monotonic revision bumped whenever a snapshot updates remote entities or disconnects clear them.</summary>
     public uint SnapshotRevision { get; private set; }
+    /// <summary>True after a complete entity set has been decoded for the current connection, even if empty.</summary>
+    public bool HasEntitySnapshot { get; private set; }
     private bool _hasSnapshot;
     private float _lastMoveVarsTime = -1f;
     private float _lastResolvedMoveVarsTime = -1f;
@@ -509,6 +511,7 @@ public sealed class ClientNet : IDisposable
         RejectReason = null; // fresh session: clear any prior reject so a reconnect isn't born "failed"
         MapTransitionReceivedAt = 0;
         _remotes.Clear();
+        HasEntitySnapshot = false;
         SnapshotRevision++;
         _brushModels.Clear();
         BrushesChanged?.Invoke(_brushModels);
@@ -1825,6 +1828,7 @@ public sealed class ClientNet : IDisposable
         if (LocalNetId != 0 && !entities.ContainsKey(LocalNetId))
             LocalState = null;
 
+        HasEntitySnapshot = true;
         SnapshotRevision++;
     }
 

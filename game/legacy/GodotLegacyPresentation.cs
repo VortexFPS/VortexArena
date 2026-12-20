@@ -356,6 +356,7 @@ public sealed partial class GodotLegacyPresentation : ILegacyPresentation, ILega
         };
         MapLoader.ApplyFog(env, bsp);
         ApplyDisplayBuffer(env, bsp.LightGrid is not null);
+        Client.Particles.ParticleFog.Apply(env);
         _environment.Environment = env;
     }
 

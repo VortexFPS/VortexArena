@@ -3213,7 +3213,10 @@ public sealed partial class NetGame : Node3D
         // Notifications (QC Local_Notification): centerprint + kill-feed + announcer voice on the net path, routed
         // into the full HUD's panels. Previously only MSG_ANNCE was handled (via a hidden host Hud); now the full
         // HUD lets HudNotifications render center/info text too. OnNotificationReceived forwards EVERY type.
-        _notifications = new VortexArena.Game.Hud.HudNotifications(_fullHud);
+        _notifications = new VortexArena.Game.Hud.HudNotifications(_fullHud)
+        {
+            ConsolePrint = line => ConsolePrint?.Invoke(line),
+        };
         // QC client/announcer.qh autocvar_cl_announcer (voice pack dir, "default") + autocvar_cl_announcer_antispam
         // (2s same-sound dedup window). Read from the client cvar store so the user setting actually takes effect
         // (HudNotifications consumes AnnouncerVoice in the sound/announcer/<voice>/ resolve and AntiSpamInterval in
@@ -8289,6 +8292,9 @@ public sealed partial class NetGame : Node3D
         if (_fullHud is not null)
         {
             _fullHud.ScoreboardFade = _scoreboard.FadeAlpha;
+            _fullHud.ScoreboardRect = _scoreboard.DrawnRect.Size.X > 0f && _scoreboard.DrawnRect.Size.Y > 0f
+                ? _scoreboard.DrawnRect
+                : _scoreboard.PanelRect;
             _fullHud.Vehicle.ScoreboardActive = show;
         }
         // The radar is a STANDALONE panel (NetGame-managed pos/size, never LoadConfig'd), so the manager cross-fade

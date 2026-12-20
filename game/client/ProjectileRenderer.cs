@@ -647,22 +647,8 @@ public partial class ProjectileRenderer : Node3D
         mat.ColorRamp = new GradientTexture1D { Gradient = ramp };
 
         var quad = new QuadMesh { Size = new Vector2(1f, 1f) };
-        var meshMat = new StandardMaterial3D
-        {
-            ShadingMode = BaseMaterial3D.ShadingModeEnum.Unshaded,
-            Transparency = BaseMaterial3D.TransparencyEnum.Alpha,
-            BlendMode = c.Additive ? BaseMaterial3D.BlendModeEnum.Add : BaseMaterial3D.BlendModeEnum.Mix,
-            BillboardMode = BaseMaterial3D.BillboardModeEnum.Particles,
-            BillboardKeepScale = true,
-            VertexColorUseAsAlbedo = true,
-            AlbedoColor = Colors.White,
-        };
-        if (sprite is not null)
-        {
-            meshMat.AlbedoTexture = DisplayFramebuffer.ForEngine(sprite);
-            meshMat.TextureFilter = BaseMaterial3D.TextureFilterEnum.Linear;
-        }
-        quad.Material = meshMat;
+        quad.Material = Particles.ParticleSprite.Create(
+            c.Additive ? BaseMaterial3D.BlendModeEnum.Add : BaseMaterial3D.BlendModeEnum.Mix, sprite);
         return (mat, quad);
     }
 
@@ -834,7 +820,7 @@ public partial class ProjectileRenderer : Node3D
                 // Apply the real particlefont atlas sprite when the effectinfo catalog is mounted.
                 // The sprite defines the particle SHAPE (smoke wisps for TR_ROCKET, sparkle dots for TR_NEXUIZPLASMA,
                 // fire blobs for fireball trails, etc.) while c.Color continues to tint it — matching the
-                // StandardMaterial3D formula: albedo_texture × albedo_color × vertex_color_from_ramp.
+                // sprite shader: texture × tint × vertex color from the ramp.
                 Texture2D? sprite = !string.IsNullOrEmpty(desc.TrailEffect)
                     ? Effects?.QueryTrailSprite(desc.TrailEffect)
                     : null;

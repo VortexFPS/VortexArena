@@ -327,12 +327,36 @@ internal static class Env
         return newest;
     }
 
-    /// <summary>
-    /// Run one of the repo's shell scripts. On Windows that needs a bash — Git Bash, which this tree
-    /// already requires (ci/ci.sh is bash-only, and the .run/ Rider configs drive ./vx through it). Finding
-    /// it explicitly rather than assuming <c>bash</c> is on PATH keeps the failure legible: "install Git for
-    /// Windows" is actionable where "the system cannot find the file specified" is not.
-    /// </summary>
+    // Windows' System32\bash.exe can come first on PATH. It launches WSL, which cannot
+    // open the native Windows script paths passed by Bash(). Prefer Git for Windows.
+    private static string? FindBash()
+    {
+        if (!IsWindows) return Which("bash");
+
+        // Git for Windows normally puts only <install>\cmd on PATH. Follow git.exe
+        // for portable/custom installs, then try the machine and per-user defaults.
+        string? gitDir = Path.GetDirectoryName(Which("git"));
+        string? leaf = Path.GetFileName(gitDir);
+        bool gitLayout = string.Equals(leaf, "cmd", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(leaf, "bin", StringComparison.OrdinalIgnoreCase);
+        string?[] roots =
+        {
+            gitLayout ? Path.GetDirectoryName(gitDir) : null,
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Git"),
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "Git"),
+        };
+        foreach (string? root in roots)
+        {
+            if (root is null || !Path.IsPathFullyQualified(root)) continue;
+            string bash = Path.Combine(root, "bin", "bash.exe");
+            if (File.Exists(bash)) return bash;
+            bash = Path.Combine(root, "usr", "bin", "bash.exe");
+            if (File.Exists(bash)) return bash;
+        }
+        return Which("bash");
+    }
+
+    /// <summary>Run a repository shell script with its arguments and exit code intact.</summary>
     internal static int Bash(string scriptRelPath, IEnumerable<string> args)
     {
         string script = Path.Combine(RepoRoot, scriptRelPath);
@@ -342,11 +366,7 @@ internal static class Env
             return 1;
         }
 
-        string? bash = Which("bash");
-        if (bash is null && IsWindows)
-            foreach (string c in new[] { @"C:\Program Files\Git\bin\bash.exe", @"C:\Program Files\Git\usr\bin\bash.exe" })
-                if (File.Exists(c)) { bash = c; break; }
-
+        string? bash = FindBash();
         if (bash is null)
         {
             Console.Error.WriteLine($"vx: {scriptRelPath} needs bash.");

@@ -150,6 +150,8 @@ namespace VortexArena.Common.Gameplay
             // --- effect / emitter keys ---
             if (fields.TryGetValue("mdl", out string? mdl)) e.Mdl = mdl;
             if (TryF(fields, "impulse", out float imp)) e.Impulse = imp;
+            if (e.ClassName == "trigger_magicear" && TryF(fields, "radius", out float earRadius))
+                e.ImpulseRadius = Nonnegative(earRadius);
             if (TryF(fields, "waterlevel", out float wl)) e.ParticleJitter = wl;
             if (TryF(fields, "count", out float cntF))
             {

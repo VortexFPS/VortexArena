@@ -60,6 +60,36 @@ public enum MsgType
 }
 
 /// <summary>
+/// Default playback policy for a <see cref="MsgType.Annce"/> notification (QC <c>N___NEVER</c> /
+/// <c>N_GNTLOFF</c> / <c>N__ALWAYS</c> in <c>common/notifications/all.inc:95-99</c>, stored in
+/// <c>nent_default</c> and backed by the per-notification <c>notification_ANNCE_*</c> cvar).
+/// </summary>
+public enum AnnceNotifDefault
+{
+    /// <summary>QC <c>N___NEVER</c> (0) — off by default.</summary>
+    Never = 0,
+    /// <summary>QC <c>N_GNTLOFF</c> (1) — play only when gentle mode (<c>cl_gentle</c>/<c>cl_gentle_messages</c>) is off.</summary>
+    GentleOff = 1,
+    /// <summary>QC <c>N__ALWAYS</c> (2) — always play regardless of gentle mode.</summary>
+    Always = 2,
+}
+
+/// <summary>
+/// Default display routing for a <see cref="MsgType.Info"/> notification (QC <c>N_DISABLE</c> /
+/// <c>N_CONSOLE</c> / <c>N_CHATCON</c> in <c>common/notifications/all.inc:217-221</c>, stored in
+/// <c>nent_default</c> and backed by the per-notification <c>notification_INFO_*</c> cvar).
+/// </summary>
+public enum InfoNotifDefault
+{
+    /// <summary>QC <c>N_DISABLE</c> (0) — off by default (neither console, chatbox, nor HUD Notify).</summary>
+    Disable = 0,
+    /// <summary>QC <c>N_CONSOLE</c> (1) — print to console (and HUD Notify when <see cref="Notification.Icon"/> and <see cref="Notification.HudArgs"/> are set).</summary>
+    Console = 1,
+    /// <summary>QC <c>N_CHATCON</c> (2) — print to console and chat box (when <c>notification_allow_chatboxprint != 0</c>).</summary>
+    ChatConsole = 2,
+}
+
+/// <summary>
 /// Whether a server permits a client's non-default MSG_CHOICE selection (QC <c>challow</c> A_* levels).
 /// </summary>
 public enum NotifAllowed
@@ -90,6 +120,21 @@ public sealed class Notification : IRegistered
     /// <summary>Whether this notification is enabled by default (QC nent_default != 0 / nent_enabled).</summary>
     public bool Enabled = true;
 
+    /// <summary>
+    /// Default playback policy for <see cref="MsgType.Annce"/> notifications (QC <c>nent_default</c>:
+    /// <c>N___NEVER = 0</c>, <c>N_GNTLOFF = 1</c>, <c>N__ALWAYS = 2</c>). Governs whether an announcer line
+    /// plays by default and whether gentle mode suppresses it (subject to any live <c>notification_ANNCE_*</c> cvar).
+    /// </summary>
+    public AnnceNotifDefault AnnceDefault = AnnceNotifDefault.Always;
+
+    /// <summary>
+    /// Default display routing for <see cref="MsgType.Info"/> notifications (QC <c>nent_default</c>:
+    /// <c>N_DISABLE = 0</c>, <c>N_CONSOLE = 1</c>, <c>N_CHATCON = 2</c>). Governs whether an info line prints
+    /// to console only vs. console + chat box (subject to <c>notification_allow_chatboxprint</c> and any
+    /// live <c>notification_INFO_*</c> cvar override).
+    /// </summary>
+    public InfoNotifDefault InfoDefault = InfoNotifDefault.Console;
+
     /// <summary>Number of string args this notification consumes (QC nent_stringcount). Max 4.</summary>
     public int StringCount;
 
@@ -101,8 +146,12 @@ public sealed class Notification : IRegistered
     public string Normal = "";
     /// <summary>The sprintf format for gentle mode (QC <c>gentle</c>); empty falls back to <see cref="Normal"/>.</summary>
     public string Gentle = "";
-    /// <summary>Ordered arg tokens for the message (QC <c>args</c>, e.g. "s1 s2loc spree_lost"). Informational here.</summary>
+    /// <summary>Ordered arg tokens for the message (QC <c>args</c>, e.g. "s1 s2loc spree_lost").</summary>
     public string Args = "";
+    /// <summary>Ordered HUD Notify panel arg tokens for MSG_INFO (QC <c>nent_hudargs</c>, e.g. "s2 s1", "s1", "s1 f2race_time"); empty means do not push to NotifyPanel.</summary>
+    public string HudArgs = "";
+    /// <summary>Optional dynamic icon format tokens for MSG_INFO (QC <c>nent_iconargs</c>, e.g. "minigame1_d" for <c>MINIGAME_INVITE</c>); empty for static icons.</summary>
+    public string IconArgs = "";
     /// <summary>HUD kill-notify icon name for MSG_INFO (QC <c>icon</c>); empty if none. Client-side.</summary>
     public string Icon = "";
     /// <summary>Centerprint id group for MSG_CENTER (QC CPID_*); empty = CPID_Null. Client-side grouping.</summary>
@@ -152,6 +201,12 @@ public sealed class Notification : IRegistered
     /// <summary>Bare name of option B — chosen when the client's choice value is 2 (QC <c>nent_optionb</c>).</summary>
     public string? ChoiceOptionB;
     /// <summary>
+    /// Default selection for <see cref="MsgType.Choice"/> notifications (QC <c>nent_default</c>:
+    /// <c>N_DISABLE = 0</c>, <c>N__NORMAL = 1</c>, <c>N_VERBOSE = 2</c>).
+    /// </summary>
+    public int ChoiceDefault = NotificationChoiceState.OptionA;
+
+    /// <summary>
     /// Stable per-choice index (QC <c>nent_choice_idx</c>): the slot in a client's
     /// <see cref="NotificationChoiceState"/> array that holds this choice's selection. Assigned by
     /// <see cref="NotificationChoiceIndexer.AssignChoiceIndices"/> after registration; team variants of one
@@ -179,6 +234,14 @@ public sealed class Notification : IRegistered
 
     /// <summary>The QC-style typed registry name, e.g. "INFO_DEATH_SELF_FALL".</summary>
     public string RegistryName => $"{TypePrefix(Type)}_{Name}";
+
+    /// <summary>
+    /// The client cvar name controlling this notification (QC <c>"notification_" + Get_Notif_CvarName(it)</c>,
+    /// <c>all.qh:732</c>). For team-expanded families (<see cref="TeamNum"/> != 0), strips the trailing
+    /// <c>_&lt;TeamColorSuffix&gt;</c> so all four team rows share one cvar (e.g.
+    /// <c>notification_INFO_CTF_CAPTURE</c>, <c>notification_INFO_DEATH_TEAMKILL</c>).
+    /// </summary>
+    public string CvarName => $"notification_{TypePrefix(Type)}_{NotificationChoiceState.ChoiceCvarName(this)}";
 
     public Notification() { }
 
@@ -241,15 +304,24 @@ public static class Notifications
 
     // ---- builder helpers mirroring the QC MSG_*_NOTIF macros ----
 
-    /// <summary>QC <c>MSG_INFO_NOTIF(name, default, strnum, flnum, args, hudargs, icon, normal, gentle)</c>.</summary>
+    /// <summary>QC <c>MSG_INFO_NOTIF(name, default, strnum, flnum, args, hudargs, icon, normal, gentle)</c>
+    /// (plus <c>MULTIICON_INFO</c>'s <paramref name="iconArgs"/> and <c>MULTITEAM_INFO</c>'s team metadata).</summary>
     public static Notification Info(string name, int strCount, int floatCount, string args, string icon,
-        string normal, string gentle = "", bool enabled = true)
-        => Register(new Notification
+        string normal, string gentle = "", bool enabled = true, string hudArgs = "", string iconArgs = "",
+        InfoNotifDefault? infoDefault = null, int teamNum = 0, string teamColorSuffix = "")
+    {
+        InfoNotifDefault def = infoDefault ?? (enabled ? InfoNotifDefault.Console : InfoNotifDefault.Disable);
+        return Register(new Notification
         {
-            Name = name, Type = MsgType.Info, Enabled = enabled,
+            Name = name, Type = MsgType.Info,
+            Enabled = def != InfoNotifDefault.Disable,
+            InfoDefault = def,
             StringCount = strCount, FloatCount = floatCount,
-            Args = args, Icon = icon, Normal = normal, Gentle = gentle,
+            Args = args, HudArgs = hudArgs, IconArgs = iconArgs, Icon = icon,
+            Normal = normal, Gentle = gentle,
+            TeamNum = teamNum, TeamColorSuffix = teamColorSuffix,
         });
+    }
 
     /// <summary>
     /// QC <c>MSG_CENTER_NOTIF(name, default, strnum, flnum, args, cpid, durcnt, normal, gentle)</c>. The
@@ -257,12 +329,14 @@ public static class Notifications
     /// call sites keep binding; it carries the "DURATION COUNT" token pair (resolved at centerprint time).
     /// </summary>
     public static Notification Center(string name, int strCount, int floatCount, string args, string cpid,
-        string normal, string gentle = "", bool enabled = true, string durcnt = "")
+        string normal, string gentle = "", bool enabled = true, string durcnt = "",
+        int teamNum = 0, string teamColorSuffix = "")
         => Register(new Notification
         {
             Name = name, Type = MsgType.Center, Enabled = enabled,
             StringCount = strCount, FloatCount = floatCount,
             Args = args, Cpid = cpid, Durcnt = durcnt, Normal = normal, Gentle = gentle,
+            TeamNum = teamNum, TeamColorSuffix = teamColorSuffix,
         });
 
     /// <summary>
@@ -271,13 +345,18 @@ public static class Notifications
     /// appended LAST so the existing positional <c>enabled</c> call sites keep binding correctly.
     /// </summary>
     public static Notification Annce(string name, string sound, int channel = 0, float volume = 1f,
-        float attenuation = 0f, bool enabled = true, float queuetime = 0f)
-        => Register(new Notification
+        float attenuation = 0f, bool enabled = true, float queuetime = 0f, AnnceNotifDefault? annceDefault = null)
+    {
+        AnnceNotifDefault def = annceDefault ?? (enabled ? AnnceNotifDefault.Always : AnnceNotifDefault.Never);
+        return Register(new Notification
         {
-            Name = name, Type = MsgType.Annce, Enabled = enabled,
+            Name = name, Type = MsgType.Annce,
+            Enabled = def != AnnceNotifDefault.Never,
+            AnnceDefault = def,
             Sound = sound, Channel = channel, Volume = volume, Attenuation = attenuation,
             Queuetime = queuetime,
         });
+    }
 
     /// <summary>QC <c>MSG_MULTI_NOTIF(name, default, anncename, infoname, centername)</c> (sub-notifs referenced by bare name).</summary>
     public static Notification Multi(string name, string? annce, string? info, string? center, bool enabled = true)
@@ -293,11 +372,12 @@ public static class Notifications
     /// dispatches one based on the per-client choice value (subject to <paramref name="allowed"/>).
     /// </summary>
     public static Notification Choice(string name, NotifAllowed allowed, MsgType optionType,
-        string optionA, string optionB, bool enabled = true)
+        string optionA, string optionB, bool enabled = true, int defaultValue = NotificationChoiceState.OptionA)
         => Register(new Notification
         {
             Name = name, Type = MsgType.Choice, Enabled = enabled,
             ChoiceAllowed = allowed, ChoiceType = optionType,
             ChoiceOptionA = optionA, ChoiceOptionB = optionB,
+            ChoiceDefault = defaultValue,
         });
 }

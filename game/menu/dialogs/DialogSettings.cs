@@ -10,7 +10,7 @@ namespace VortexArena.Game.Menu;
 /// Settings persist on close (<see cref="MenuState.SaveUserConfig"/> in <c>_ExitTree</c>, as DarkPlaces archives
 /// cvars to config.cfg at shutdown).
 /// </summary>
-public partial class DialogSettings : MenuScreen
+public partial class DialogSettings : MenuScreen, INexposeeDialog
 {
     private QcTabController _tabs = null!;
 

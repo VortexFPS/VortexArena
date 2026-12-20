@@ -25,7 +25,7 @@ namespace VortexArena.Game.Menu;
 /// <see cref="StartGameRequested"/>; the host turns it into a real listen server (the QC equivalent was
 /// <c>MapList_LoadMap</c>).
 /// </summary>
-public partial class CreateGameScreen : MenuScreen
+public partial class CreateGameScreen : MenuScreen, INexposeeDialog
 {
     /// <summary>
     /// Fired when the user starts a match. The host subscribes once (e.g. at boot) and turns the

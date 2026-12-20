@@ -16,7 +16,7 @@ namespace VortexArena.Game.Menu;
 /// Starting a level fires the shared <see cref="CreateGameScreen.StartGameRequested"/> callback with the campaign id
 /// and level index; Instant Action rolls the QC probability table for a random bot match.
 /// </summary>
-public partial class SingleplayerScreen : MenuScreen
+public partial class SingleplayerScreen : MenuScreen, INexposeeDialog
 {
     private QcLabel _titleLabel = null!;
     private Button _prevButton = null!;

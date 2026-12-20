@@ -11,7 +11,7 @@ namespace VortexArena.Game.Menu;
 /// an empty line — centred, in the title / function / person colour and alpha of the skin. It rolls by one row a
 /// second from a second after the dialog gets focus (<c>focusEnter</c>), until a key is pressed in it.
 /// </summary>
-public partial class CreditsScreen : MenuScreen, IQcFocusEnter
+public partial class CreditsScreen : MenuScreen, IQcFocusEnter, INexposeeDialog
 {
     private readonly QcCreditsList _list = new(Lines());
 

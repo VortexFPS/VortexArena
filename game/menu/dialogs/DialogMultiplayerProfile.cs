@@ -19,7 +19,7 @@ namespace VortexArena.Game.Menu;
 /// Bottom row: the full-width "Apply immediately" command button (same command string the QC issues), disabled
 /// until something it applies changes and again once pressed (QC <c>disableOnClick</c>).
 /// </summary>
-public partial class DialogMultiplayerProfile : MenuScreen
+public partial class DialogMultiplayerProfile : MenuScreen, INexposeeDialog
 {
     // QC profileApplyButton: makeXonoticCommandButton(_("Apply immediately"), ..., COMMANDBUTTON_APPLY).
     private const string ApplyCommand =

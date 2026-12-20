@@ -134,7 +134,7 @@ public sealed class Minelayer : Weapon
             return;
         }
 
-        actor.TakeResource(AmmoType, Cvars.Ammo);
+        TakeReserveAmmo(actor, Cvars.Ammo);
 
         QMath.AngleVectors(actor.Angles, out Vector3 forward, out _, out _);
         ShotInfo shot = WeaponFiring.SetupShot(actor, forward, new Vector3(-4, -4, -4), new Vector3(4, 4, 4), recoil: 5f);

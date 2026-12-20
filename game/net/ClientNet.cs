@@ -61,9 +61,9 @@ public sealed class ClientNet : IDisposable
 
     // remote entities, keyed by their server net id.
     private readonly Dictionary<int, RemoteEntity> _remotes = new();
-    private readonly Dictionary<int, NetEntityState> _brushColliders = new();
-    internal IReadOnlyDictionary<int, NetEntityState> BrushColliders => _brushColliders;
-    internal Dictionary<int, NetEntityState>.ValueCollection BrushPoses => _brushColliders.Values;
+    private readonly Dictionary<int, NetEntityState> _brushModels = new();
+    internal IReadOnlyDictionary<int, NetEntityState> BrushModels => _brushModels;
+    internal event Action<IReadOnlyDictionary<int, NetEntityState>>? BrushesChanged;
 
     internal sealed class RemoteEntity
     {
@@ -85,6 +85,8 @@ public sealed class ClientNet : IDisposable
     public float LatestServerTime { get; private set; }
     /// <summary>Monotonic revision bumped whenever a snapshot updates remote entities or disconnects clear them.</summary>
     public uint SnapshotRevision { get; private set; }
+    /// <summary>True after a complete entity set has been decoded for the current connection, even if empty.</summary>
+    public bool HasEntitySnapshot { get; private set; }
     private bool _hasSnapshot;
     private float _lastMoveVarsTime = -1f;
     private float _lastResolvedMoveVarsTime = -1f;
@@ -509,8 +511,10 @@ public sealed class ClientNet : IDisposable
         RejectReason = null; // fresh session: clear any prior reject so a reconnect isn't born "failed"
         MapTransitionReceivedAt = 0;
         _remotes.Clear();
+        HasEntitySnapshot = false;
         SnapshotRevision++;
-        _brushColliders.Clear();
+        _brushModels.Clear();
+        BrushesChanged?.Invoke(_brushModels);
         LocalState = null; // drop the captured local entcs slice across reconnect/map change
         // session-scoped replication state: a fresh session re-sends all cvars and starts override-free.
         MovementParameters.PredictionOverride = null;
@@ -1709,6 +1713,18 @@ public sealed class ClientNet : IDisposable
         _hasSnapshot = true;
         LatestServerTime = serverTime;
 
+        // Reconstruct brush poses before replaying input. A missing baseline must not
+        // erase the last good scene. Never feed inline models to the alias-model renderer.
+        Dictionary<int, NetEntityState>? entities = _snapHistory.DecodeSnapshot(ref r);
+        if (entities is not null)
+        {
+            _brushModels.Clear();
+            foreach (var (id, state) in entities)
+                if (state.Kind == NetEntityKind.BrushCollider)
+                    _brushModels.Add(id, state);
+            BrushesChanged?.Invoke(_brushModels);
+        }
+
         // Fix B — POST-HITCH STALL HOLD (defense-in-depth for the spawn-rubberband; Fix A removes the pre-match-freeze
         // case, this covers any other shared-thread stall: mid-match GC, a heavier map). After a frame hitch the
         // listen server is transiently BEHIND — it hasn't simulated our queued input yet — so this snapshot's
@@ -1770,19 +1786,14 @@ public sealed class ClientNet : IDisposable
         if ((!MatchWarmup && MatchStartTime > 0f && serverTime < MatchStartTime) || MatchIntermission)
             _reconciler.ResetError();
 
-        // delta-decompress the entity section against the baseline the server named (concrete Dictionary avoids enumerator boxing).
-        Dictionary<int, NetEntityState>? entities = _snapHistory.DecodeSnapshot(ref r);
         if (entities is null)
             return; // bad read or missing baseline — wait for a full snapshot
 
-        // Collider poses belong to the accepted snapshot, independently of render interpolation.
-        _brushColliders.Clear();
         foreach (KeyValuePair<int, NetEntityState> kv in entities)
         {
             int netId = kv.Key;
             if (kv.Value.Kind == NetEntityKind.BrushCollider)
             {
-                _brushColliders.Add(netId, kv.Value);
                 _remotes.Remove(netId);
                 continue;
             }
@@ -1817,6 +1828,7 @@ public sealed class ClientNet : IDisposable
         if (LocalNetId != 0 && !entities.ContainsKey(LocalNetId))
             LocalState = null;
 
+        HasEntitySnapshot = true;
         SnapshotRevision++;
     }
 

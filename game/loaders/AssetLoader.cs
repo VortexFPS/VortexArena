@@ -7,6 +7,7 @@ using VortexArena.Formats.Dpm;
 using VortexArena.Formats.Iqm;
 using VortexArena.Formats.Md3;
 using VortexArena.Formats.Mdl;
+using VortexArena.Formats.Wavefront;
 using VortexArena.Formats.Sidecars;
 using VortexArena.Formats.Sprites;
 using VortexArena.Formats.Vfs;
@@ -309,7 +310,7 @@ public sealed class AssetLoader
     /// <summary>
     /// Parse a model as raw <see cref="Md3Data"/> for the client's per-entity <c>ClientWorld.ModelResolver</c>
     /// (world items/gibs/monsters that render via the MD3 morph/snapshot path). Returns null for a missing file
-    /// or a non-MD3 model (IQM/DPM go through <see cref="LoadModel"/>); cached per normalized vpath.
+    /// or a model outside MD3 and static OBJ (IQM/DPM go through <see cref="LoadModel"/>); cached per normalized vpath.
     /// </summary>
     public Md3Data? LoadMd3(string vpath)
     {
@@ -325,6 +326,8 @@ public sealed class AssetLoader
             ReadOnlySpan<byte> bytes = ReadModelBytes(key);
             if (ReadMagic(bytes).StartsWith(MagicMd3, StringComparison.Ordinal))
                 data = Md3Reader.Read(bytes);
+            else if (key.EndsWith(".obj", StringComparison.OrdinalIgnoreCase))
+                data = ObjReader.Read(bytes);
         }
         catch (Exception ex)
         {
@@ -437,9 +440,10 @@ public sealed class AssetLoader
 
             var mins = new System.Numerics.Vector3(float.PositiveInfinity);
             var maxs = new System.Numerics.Vector3(float.NegativeInfinity);
-            if (magic.StartsWith(MagicMd3, StringComparison.Ordinal))
+            if (magic.StartsWith(MagicMd3, StringComparison.Ordinal) || path.EndsWith(".obj", StringComparison.OrdinalIgnoreCase))
             {
-                foreach (Md3Frame frame in Md3Reader.Read(bytes).Frames)
+                var model = magic.StartsWith(MagicMd3, StringComparison.Ordinal) ? Md3Reader.Read(bytes) : ObjReader.Read(bytes);
+                foreach (Md3Frame frame in model.Frames)
                     Include(frame.Mins, frame.Maxs);
             }
             else if (magic.StartsWith(MagicIqm, StringComparison.Ordinal))
@@ -562,9 +566,9 @@ public sealed class AssetLoader
                         prebuiltAnims: prebuiltAnims, prebuiltClipNames: prebuiltClips, shared: shared),
                     DpmBuilder.EffectiveMaterials(dpm));
             }
-            if (magic.StartsWith(MagicMd3, StringComparison.Ordinal))
+            if (magic.StartsWith(MagicMd3, StringComparison.Ordinal) || key.EndsWith(".obj", StringComparison.OrdinalIgnoreCase))
             {
-                Md3Data md3 = Md3Reader.Read(bytes);
+                Md3Data md3 = magic.StartsWith(MagicMd3, StringComparison.Ordinal) ? Md3Reader.Read(bytes) : ObjReader.Read(bytes);
                 _md3Cache.TryAdd(key, md3);
                 _muzzleModelCache.TryAdd(key, VortexArena.Formats.MuzzleTag.Model.Of(md3));
                 SkinFile? skin = _assets.LoadModelSkin(key, skinIndex);

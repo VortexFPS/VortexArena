@@ -732,19 +732,30 @@ internal sealed class LoadPrewarmer : IDisposable
                     foreach (string cubeName in reflectCubes)
                         QueueReflectCube(cubeName, _mapTexSubLatch, PrioMap);
 
-                    // Prewarm static map entity models (misc_gamemodel props etc.) in parallel so
-                    // BuildItemWarmupInstances never stalls decoding them serially on the main thread.
+                    // Prewarm static map entity models (misc_gamemodel props, misc_breakablemodel + debris gibs,
+                    // etc.) in parallel so BuildItemWarmupInstances and mid-match barrel breaks never stall
+                    // decoding/compressing textures synchronously on the main thread.
                     if (bsp.Entities is { Count: > 0 })
                     {
                         for (int ei = 0; ei < bsp.Entities.Count; ei++)
                         {
                             if (_stopping) break;
-                            if (bsp.Entities[ei].TryGetValue("model", out string? mp)
+                            var ent = bsp.Entities[ei];
+                            if (ent.TryGetValue("model", out string? mp)
                                 && !string.IsNullOrEmpty(mp)
                                 && mp[0] != '*'
                                 && mp.IndexOf("player", StringComparison.OrdinalIgnoreCase) < 0)
                             {
                                 QueueModelAndTextures(mp, _renderAssetsLatch, _itemMaterials, PrioItems);
+                            }
+                            if (ent.TryGetValue("debris", out string? debrisList) && !string.IsNullOrWhiteSpace(debrisList))
+                            {
+                                foreach (string tok in debrisList.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries))
+                                {
+                                    if (_stopping) break;
+                                    if (tok[0] != '*' && tok.IndexOf("player", StringComparison.OrdinalIgnoreCase) < 0)
+                                        QueueModelAndTextures(tok, _renderAssetsLatch, _itemMaterials, PrioItems);
+                                }
                             }
                         }
                     }
@@ -775,8 +786,7 @@ internal sealed class LoadPrewarmer : IDisposable
             {
                 if (!_stopping)
                     PreloadedWorldGeometry = MapLoader.PrepareWorldGeometry(
-                        bsp, _assets, mapName, MapEntityFilter.SplitRotatingSubmodels(bsp, droppedSubmodels).StaticExclusions,
-                        includeEmbeddedMonitors,
+                        bsp, _assets, mapName, droppedSubmodels, includeEmbeddedMonitors,
                         tessTol, cellSize,
                         getPreloadedLightmaps: () =>
                         {

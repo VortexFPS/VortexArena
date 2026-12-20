@@ -310,6 +310,7 @@ public sealed partial class NetGame : Node3D
     // SHARED by both fire modes (Base indexes ATTACK_FINISHED by [weapon][slot], not by primary/secondary).
     private bool _predictFire = true;
     private float _fireClock;
+    private PredictedElectroBurst _orbFlashes;
     private readonly Dictionary<int, float> _weaponReadyTime = new();
     // Pairs each predicted fire sound with the server's copy of the same shot, so exactly one plays. A networked
     // fire sound from the local player with no predicted partner (every secondary attack, and any shot the refire
@@ -681,7 +682,9 @@ public sealed partial class NetGame : Node3D
         // starts immediately with minimal CPU contention; Wave 1 (map textures/lightmaps/skybox/decals) triggers
         // right after bsp.parse; Wave 2 (weapons/sounds+players/items) triggers right after collision.build.
         bool warmAllWeapons = (_sharedCvars?.GetFloat("cl_precache_all_weapons") ?? 1f) != 0f;
-        if (_assets is not null && !_dedicatedSlim && !_dedicatedNoClient)
+        // Let the normal precache path build resources on the main thread for the dummy renderer.
+        if (_assets is not null && !_dedicatedSlim && !_dedicatedNoClient
+            && _assets.Assets.SupportsParallelTextureUploads)
         {
             using (LoadTimeline.Phase("prewarm.init"))
             {
@@ -849,6 +852,7 @@ public sealed partial class NetGame : Node3D
                     {
                         var itemWarms = BuildItemWarmupInstances();
                         _deferredGpuWarmNodes.AddRange(itemWarms);
+                        _render.Water.PrepareForGpuWarm(GetViewport(), _deferredGpuWarmNodes);
                         VortexArena.Game.Client.GpuWarmPass.AppendExtraMultiMeshAndTier1Warmups(itemWarms, _deferredGpuWarmNodes);
                     }
                 }
@@ -1292,7 +1296,7 @@ public sealed partial class NetGame : Node3D
         //     the world origin with no items. Reuse the menu's shared cvar store via the config reader so the
         //     server reads authentic balance/physics; a bare CLI host (no preloaded store) loads them too. ---
         System.Collections.Generic.IReadOnlyList<EntityDict>? mapEntities = bsp is not null
-            ? BuildEntityDicts(bsp)
+            ? EntityDict.FromBsp(bsp)
             : _vmapDoc is not null
                 ? EntityDict.FromVmapDocument(_vmapDoc)
                 : null;
@@ -2231,10 +2235,8 @@ public sealed partial class NetGame : Node3D
 
     /// <summary>
     /// Boot a minimal ambient engine facade for a PURE CLIENT so the prediction sim has a world to trace
-    /// against before/while connected. We use a flat floor: a remote client does not yet replicate the
-    /// server's real map collision (that needs the map name in the handshake + a client-side BSP load — a
-    /// follow-up). Prediction, the camera, input and remote-entity rendering all work over this floor; only
-    /// the local player's collision against real geometry is approximate until that lands.
+    /// against until the handshake identifies the map. LoadClientMapFromServer replaces the
+    /// temporary floor with the BSP and registers live brush collision before input replay.
     /// </summary>
     private void BootClientFacade()
     {
@@ -2626,10 +2628,6 @@ public sealed partial class NetGame : Node3D
         // stamped on this clock, so the client derives the action play phase as LatestServerTime − start.
         _render.ServerTimeProvider = () => _client?.LatestServerTime ?? 0f;
 
-        // AttachWorldRender registers rotating BSP meshes on both local and remote loads.
-        if (_client is not null && !_dedicatedSlim)
-            _entityView = new ClientEntityView(_client, _render);
-
         // Render the world geometry + PVS entity-cull + client particle/decal collision from the loaded BSP.
         // On a listen server _bsp is already set (StartListenServer); a pure --connect client has no BSP here and
         // attaches this later — once the server's map name arrives — via LoadClientMapFromServer. No-op until then.
@@ -2641,6 +2639,7 @@ public sealed partial class NetGame : Node3D
         // broadcast effect/sound costs the dedicated host nothing beyond the packet decode.
         if (_client is not null && !_dedicatedSlim)
         {
+            _entityView = new ClientEntityView(_client, _render);
             // Third-person carried weapons: build each remote player's held weapon from the asset pipeline
             // (RC6) instead of the gray placeholder box — same v_ model the first-person viewmodel uses.
             _entityView.WeaponModelFactory = BuildWeaponWorldModel;
@@ -2730,7 +2729,10 @@ public sealed partial class NetGame : Node3D
         // no geometry). Reuses the SAME BSP + gametype submodel filter the collision was built from — render and
         // collision MUST agree (GameDemo.cs:134/181). The map name resolves external lm_NNNN lightmaps.
         IReadOnlySet<int>? scriptedSubmodels = SetupMapBgm(_bsp);
-        var (staticExclusions, rotating) = MapEntityFilter.SplitRotatingSubmodels(_bsp, _droppedSubmodels);
+        // Compile each entity-owned mesh once. Exclude its face range from static cells,
+        // PVS and occluders even while the entity is absent (e.g. a broken wall).
+        var (_, separate) = MapEntityFilter.SplitEntitySubmodels(_bsp, _droppedSubmodels, BrushSnapshot.UsesPose);
+        if (scriptedSubmodels is not null) separate.UnionWith(scriptedSubmodels);
         using (LoadTimeline.Phase("map.build"))
         {
             MapLoader.PreparedWorldGeometry? preparedGeom = null;
@@ -2744,26 +2746,32 @@ public sealed partial class NetGame : Node3D
             {
                 _loadPrewarmer?.WaitLightmaps();
             }
-            _mapRoot = MapLoader.BuildMap(_bsp, _assets.Assets, _map, staticExclusions, scriptedSubmodels,
+            _mapRoot = MapLoader.BuildMap(_bsp, _assets.Assets, _map, _droppedSubmodels, separate,
                 includeEmbeddedMonitors: !_isListenServer,
                 prebuiltPvs: _sharedBspPvs,
                 preloadedLightmaps: _loadPrewarmer?.PreloadedLightmaps,
                 beforeMaterialResolve: _loadPrewarmer is not null ? () => _loadPrewarmer.WaitMapTextures() : null,
                 preparedGeometry: preparedGeom);
         }
-        _entityView?.RotatingMeshes.Clear();
-        foreach (int index in rotating)
+        var brushes = new MapBrushModels();
+        using (LoadTimeline.Phase("map.brushes"))
+        foreach (int index in separate)
         {
-            if (_entityView is null || scriptedSubmodels?.Contains(index) == true)
+            if (_droppedSubmodels?.Contains(index) == true || scriptedSubmodels?.Contains(index) == true)
                 continue;
-            if (MapLoader.BuildInlineMapModel(_bsp, _assets.Assets, _map, index) is not { } mesh)
-                continue;
-            mesh.Name = $"Rotating_{index}";
-            mesh.Visible = false; // No draw at the world origin while awaiting the first snapshot.
-            _mapRoot.AddChild(mesh);
-            _entityView.RotatingMeshes.Add($"*{index}", mesh);
+            if (MapLoader.BuildInlineMapModel(_bsp, _assets.Assets, _map, index) is { } mesh)
+                brushes.Add(index, mesh);
         }
         AddChild(_mapRoot);
+        if (_client is not null && brushes.Count != 0)
+        {
+            _mapRoot.AddChild(brushes);
+            _client.BrushesChanged += brushes.Sync;
+            brushes.Sync(_client.BrushModels);
+            GD.Print($"[MapLoader] '{_map}' built {brushes.Count} inline meshes for snapshot rendering.");
+        }
+        else
+            brushes.Free();
         if (_bgmModels is not null)
             _mapRoot.AddChild(_bgmModels);
 
@@ -2931,8 +2939,10 @@ public sealed partial class NetGame : Node3D
                 if (!int.TryParse(entity.Model.AsSpan(1), out int submodel) || submodel <= 0 || submodel >= bsp.Models.Length
                     || _droppedSubmodels?.Contains(submodel) == true || submodels.Contains(submodel))
                     continue;
-                mesh = MapLoader.BuildInlineMapModel(bsp, _assets.Assets, _map, submodel);
-                if (mesh is not null) submodels.Add(submodel);
+                if (MapLoader.BuildInlineMapModel(bsp, _assets.Assets, _map, submodel) is not { } geometry)
+                    continue;
+                mesh = MapLoader.InlineInstance(geometry);
+                submodels.Add(submodel);
             }
             else
             {
@@ -4233,14 +4243,15 @@ public sealed partial class NetGame : Node3D
                 // eqRoot); full-model DPM rigs render hModel instead, so build vModel too for 3rd-person carried
                 // weapon PSO warm. No redundant WeaponAttachTransform call (Build already handled the rig).
                 ViewModelEquip eqBuilt = ViewModelEquip.Build(_assets, vModel);
-                bool eqHasVModel = false;
                 if (eqBuilt.Model is { } eqRoot)
                 {
+                    // Apply ViewModelRenderFx BEFORE GpuWarmPass so first-person short-depth-range converted
+                    // materials and CastShadow=Off PSOs compile during load instead of on first weapon switch.
+                    ViewModelRenderFx.Apply(eqRoot);
                     weaponWarmRoots.Add(eqRoot);
                     _viewEquipCache[vModel] = (eqRoot, eqBuilt.Attach);
-                    eqHasVModel = !eqBuilt.IsHandRig || _assets.WeaponRigIsInvisibleHand(hModel) == true;
                 }
-                if (!eqHasVModel && _assets.LoadModel(vModel) is { } vRoot)
+                if (_assets.LoadModel(vModel) is { } vRoot)
                     weaponWarmRoots.Add(vRoot);
                 warmed++;
             }
@@ -4255,8 +4266,31 @@ public sealed partial class NetGame : Node3D
 
         if (!_dedicatedSlim)
             foreach (string muzzle in new[] { WeaponFlash.RocketModel, WeaponFlash.BulletModel })
-                if (_assets.LoadModel(muzzle) is { } mRoot)
-                    weaponWarmRoots.Add(mRoot);
+            {
+                // Warm both first-person (NoDepthTest + ViewModelRenderFx) and third-person remote (depth-tested)
+                // muzzle-flash ModelAnimator pipelines during load so the first local or remote shot never compiles.
+                foreach (bool fp in new[] { true, false })
+                {
+                    Node3D? mRoot = null;
+                    if (_assets.LoadMd3(muzzle) is { FrameCount: > 1 } md3)
+                    {
+                        var anim = ModelAnimator.Create(md3, fp ? "WarmFlashFP" : "WarmFlashTP", _assets.Assets);
+                        anim.SetRawFrame(2);
+                        mRoot = anim;
+                    }
+                    else
+                    {
+                        mRoot = _assets.LoadModel(muzzle);
+                    }
+                    if (mRoot is not null)
+                    {
+                        MuzzleFlashModel.ApplyFlashMaterialFx(mRoot, firstPerson: fp);
+                        if (fp) ViewModelRenderFx.Apply(mRoot);
+                        MuzzleFlashModel.SetFlashAlpha(mRoot, 0.75f);
+                        weaponWarmRoots.Add(mRoot);
+                    }
+                }
+            }
 
         if (weaponWarmRoots.Count > 0)
             _deferredGpuWarmNodes.AddRange(weaponWarmRoots);
@@ -4631,6 +4665,37 @@ public sealed partial class NetGame : Node3D
                     && se.Model[0] != '*'
                     && se.Model.IndexOf("player", StringComparison.OrdinalIgnoreCase) < 0)
                     TryAddWarmModel(se.Model);
+            }
+        }
+        // Also warm breakable-entity debris models from the BSP (e.g. solarium's misc_breakablemodel barrels
+        // spawning models/onslaught/gen_gib1/2/3.md3) so the first barrel explosion never compresses textures
+        // or compiles Vulkan pipelines mid-fight.
+        if (_bsp?.Entities is { Count: > 0 } bspEntities)
+        {
+            for (int ei = 0; ei < bspEntities.Count; ei++)
+            {
+                if (!bspEntities[ei].TryGetValue("debris", out string? debrisList) || string.IsNullOrWhiteSpace(debrisList))
+                    continue;
+                foreach (string tok in debrisList.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries))
+                {
+                    if (string.IsNullOrEmpty(tok) || tok[0] == '*'
+                        || tok.IndexOf("player", StringComparison.OrdinalIgnoreCase) >= 0)
+                        continue;
+                    if (seen.Add(tok))
+                    {
+                        try
+                        {
+                            if (_assets.LoadModel(tok) is { } node)
+                            {
+                                list.Add(node);
+                                // Debris gibs fade out via alpha override at end of life.
+                                if (_assets.LoadModel(tok) is { } fadeNode)
+                                    list.Add(VortexArena.Game.Client.GpuWarmPass.AlphaWarm(fadeNode));
+                            }
+                        }
+                        catch { }
+                    }
+                }
             }
         }
         return list;
@@ -5655,15 +5720,15 @@ public sealed partial class NetGame : Node3D
             }
         }
 
-        // "Client counts as spawned" — shared by the CaptureGate mark below and the loading-screen stage pick:
-        // a real spawn (Health > 0), or an armed --observe camera (which never spawns — Health stays 0).
-        // An editor client never gains health — EDIT is the observer state — so gating "loaded" on a live body
-        // would leave the loading screen up forever. A ready camera is the real readiness signal there, the
-        // same reasoning as the fixed observer camera beside it.
-        bool clientSpawned = _cameraReady && (_client.Health > 0 || ObserverCamera.Active || IsEditorGametype);
+        // The fixed --observe camera can be positioned before the handshake. Keep the loading screen
+        // up until the world arrives, or focus loss can pause a solo host before it sends any entities.
+        // An empty snapshot is valid. Neither a bot nor a live player is required for an observer.
+        bool viewReady = _cameraReady && (!ObserverCamera.Active || _client.HasEntitySnapshot);
+        // EDIT and --observe never spawn a body, so neither can wait for positive health.
+        bool clientSpawned = viewReady && (_client.Health > 0 || ObserverCamera.Active || IsEditorGametype);
         // A remote player may be a spectator until they use Welcome's Join button. Once the owner camera
         // and match state are ready, the loading curtain must let them reach that button.
-        bool welcomeReady = _cameraReady && _client.Accepted && _client.HasMatchState
+        bool welcomeReady = viewReady && _client.Accepted && _client.HasMatchState
             && _client.PendingWelcomeDetails is not null;
 
         // Capture readiness: a windowed --screenshot waits on this so it lands on the spawned world, not the
@@ -5684,7 +5749,7 @@ public sealed partial class NetGame : Node3D
             HandshakeStage stage =
                 clientSpawned || welcomeReady ? HandshakeStage.Spawned
                 : !_client.Accepted    ? HandshakeStage.Connecting
-                : !_cameraReady        ? HandshakeStage.WaitingForServer
+                : !viewReady           ? HandshakeStage.WaitingForServer
                 : HandshakeStage.Joining;
 
             if (stage != _handshakeStage)
@@ -14444,6 +14509,7 @@ public sealed partial class NetGame : Node3D
             // Input is owned elsewhere (in-game menu / console / minigame / quickmenu): drop the edge state and the
             // tap latch so nothing fires on resume (matches SampleInput's in_releaseall edge). The per-weapon ready
             // clock is left intact so a weapon mid-cooldown stays on cooldown across a menu blip.
+            _orbFlashes.Cancel();
             _attackHeld = _attack2Held = false;
             _attackLatch = _attack2Latch = false;
             return;
@@ -14466,6 +14532,7 @@ public sealed partial class NetGame : Node3D
         // server, so the input stream is unaffected — only the local FX skip.
         if (_switchDropLeft >= 0f || _switchRaiseLeft >= 0f)
         {
+            _orbFlashes.Cancel();
             bool a2Drop = BindTable.Attack2Held;
             if (a2Drop && !_attack2Held)
                 _attack2Latch = true;
@@ -14526,10 +14593,24 @@ public sealed partial class NetGame : Node3D
         bool a2 = BindTable.Attack2Held;
         if (a2 && !_attack2Held)
             _attack2Latch = true;
-        bool mgSecondary = ActiveMachinegun(out VortexArena.Common.Gameplay.Machinegun? mg);
-        if (a2 && (!_attack2Held || mgSecondary))
+        int current = _client?.ActiveWeaponId ?? -1;
+        var weapon = current >= 0 && current < Weapons.Count ? Weapons.ById(current) : null;
+        var mg = weapon as Machinegun;
+        // The shooter predicts each flash. Electro has a separate clock for its orb bursts.
+        if (a2 && weapon is Electro electro && !LocalDeadNow())
         {
-            if (SecondaryFiresShot() && !LocalDeadNow()
+            if (_orbFlashes.TryFire(electro, _fireClock, HasAmmoNow(secondary: true)))
+            {
+                _hud?.PulseFire();
+                _viewModel?.Fire();
+            }
+        }
+        else
+        {
+            _orbFlashes.Cancel();
+            bool repeat = mg is not null || (weapon is Crylink cry && !cry.WaitsForRelease(secondary: true));
+            if (a2 && (!_attack2Held || repeat) && SecondaryFiresShot() && !LocalDeadNow()
+                && (weapon is not Crylink || HasAmmoNow(secondary: true))
                 && TryActiveRefire(VortexArena.Common.Gameplay.FireMode.Secondary, out int wid2, out float refire2)
                 && FirePredictReady(wid2))
             {
@@ -14585,17 +14666,6 @@ public sealed partial class NetGame : Node3D
         }
     }
 
-    /// <summary>True (with the weapon) when the active weapon is the Machinegun.</summary>
-    private bool ActiveMachinegun(out VortexArena.Common.Gameplay.Machinegun? mg)
-    {
-        mg = null;
-        int wid = _client?.ActiveWeaponId ?? -1;
-        if (wid < 0 || wid >= VortexArena.Common.Gameplay.Weapons.Count)
-            return false;
-        mg = VortexArena.Common.Gameplay.Weapons.ById(wid) as VortexArena.Common.Gameplay.Machinegun;
-        return mg is not null;
-    }
-
     /// <summary>
     /// Whether the given weapon's PRIMARY refire requires the fire button to be RELEASED between shots (so a
     /// sustained hold does NOT refire). The Devastator is the stock case: Base <c>W_Devastator</c> <c>wr_think</c>
@@ -14649,6 +14719,7 @@ public sealed partial class NetGame : Node3D
             // prediction of the NEXT primary rocket (the fire→detonate→fire combo went silent).
             "devastator" or "minelayer" => false,
             // Machinegun: a burst (mode 1) or a first-shot snipe (mode 0), unless the balance turns it into zoom.
+            "crylink" => Weapons.ById(wid) is Crylink { SecondaryEnabled: true },
             "machinegun" => VortexArena.Common.Gameplay.Weapons.ById(wid) is not VortexArena.Common.Gameplay.Machinegun { ZoomOnSecondary: true },
             // The server chooses between charging and an immediate bouncing rocket. Both modes emit their
             // muzzle effect when the shot actually fires.
@@ -14729,7 +14800,8 @@ public sealed partial class NetGame : Node3D
     /// weapon is ready). Client mirror of the server's <c>ATTACK_FINISHED &lt;= time</c> gate
     /// (<see cref="VortexArena.Common.Gameplay.Weapons.WeaponFireGate"/>) — see <see cref="_weaponReadyTime"/>.</summary>
     private bool FirePredictReady(int weaponId)
-        => !_weaponReadyTime.TryGetValue(weaponId, out float ready) || _fireClock >= ready;
+        => (!_weaponReadyTime.TryGetValue(weaponId, out float ready) || _fireClock >= ready)
+            && (Weapons.ById(weaponId) is not Electro electro || _orbFlashes.PrimaryReady(electro, _fireClock));
 
     /// <summary>Advance the per-weapon predicted-fire clock after a predicted shot, mirroring the server's
     /// ATTACK_FINISHED cadence (WeaponFireGate): if the weapon wasn't firing continuously (its last scheduled shot
@@ -14753,7 +14825,7 @@ public sealed partial class NetGame : Node3D
 
     /// <summary>Whether the active weapon has ammo to fire — else predicting would play phantom shots after the
     /// magazine empties. A remote client reads the inventory and clip from its last owner snapshot.</summary>
-    private bool HasAmmoNow()
+    private bool HasAmmoNow(bool secondary = false)
     {
         if (_client is null || _client.ActiveWeaponId < 0)
             return true;
@@ -14767,12 +14839,24 @@ public sealed partial class NetGame : Node3D
         // yet firing is allowed, so gate on the flag first (same check as Inventory.cs HasWeapon's ammo arm).
         // Without this the weapon-arena Devastator had ammo=False, which silently killed ALL fire prediction —
         // including the legitimate press-edge flash (#24 diagnostic: `ammo=False` was the only failing input).
-        if (p.UnlimitedAmmo || (p.Items & 1) != 0) // bit 0 = QC IT_UNLIMITED_AMMO (common/items/item.qh)
-            return true;
-        float clipLoad = LocalServerPlayer is not null
-            ? p.WeaponState(new WeaponSlot(0)).ClipLoad
-            : _client.LocalWeaponRings.ClipLoad;
-        return clipLoad > 0f || VortexArena.Common.Gameplay.Resources.GetResource(p, w.AmmoType) > 0f;
+        bool unlimited = p.UnlimitedAmmo || (p.Items & (int)ItemFlag.UnlimitedAmmo) != 0;
+        var slot = LocalServerPlayer?.WeaponState(new WeaponSlot(0));
+        float clipLoad = slot?.ClipLoad ?? _client.LocalWeaponRings.ClipLoad;
+        float reserve = VortexArena.Common.Gameplay.Resources.GetResource(p, w.AmmoType);
+        if (w is not (Electro or Crylink))
+            return unlimited || clipLoad > 0f || reserve > 0f;
+
+        float cost = w switch
+        {
+            Electro e => secondary ? e.Secondary.Ammo : e.Primary.Ammo,
+            Crylink c => secondary ? c.Secondary.Ammo : c.Primary.Ammo,
+            _ => 0f,
+        };
+        // Unlimited ammo covers the reserve, but a magazine still has to reload.
+        if ((slot?.ClipSize ?? _client.LocalWeaponRings.ClipSize) > 0f && clipLoad < cost)
+            return false;
+        float required = secondary && w is Electro electro ? electro.SecondaryAmmoRequired : cost;
+        return unlimited || clipLoad >= required || reserve >= required;
     }
 
 #if VA_BOTPLAYER
@@ -15881,45 +15965,18 @@ public sealed partial class NetGame : Node3D
         }
     }
 
-    /// <summary>
-    /// Convert the BSP entity lump (a list of key/value dicts) into the <see cref="EntityDict"/> list the
-    /// <see cref="GameWorld"/> constructor takes, so the server's spawn loop (QC the entity-lump →
-    /// spawnfunc_CLASSNAME) mints the map's spawn points, jump-pads, items, doors, etc. Origin/angles are
-    /// parsed into the struct's first-class fields (the world reads them there); every key (incl. origin/angles)
-    /// is also kept in <see cref="EntityDict.Fields"/> for the generic spawnfunc field reads.
-    /// </summary>
-    private static System.Collections.Generic.List<EntityDict> BuildEntityDicts(VortexArena.Formats.Bsp.BspData bsp)
+    private void AttachRemoteBrushCollision(VortexArena.Engine.Simulation.EngineServices es, BspCollisionBuilder.Result built)
     {
-        var list = new System.Collections.Generic.List<EntityDict>(bsp.Entities.Count);
-        foreach (System.Collections.Generic.IReadOnlyDictionary<string, string> dict in bsp.Entities)
+        // Only the pure client needs mirrors. The listen server already has live
+        // brush entities, and duplicating them would block a door at its old pose.
+        if (_client is not null)
         {
-            if (!dict.TryGetValue("classname", out string? cls) || string.IsNullOrEmpty(cls))
-                continue;
-            var ed = new EntityDict
-            {
-                ClassName = cls,
-                Origin = ParseVec(dict, "origin"),
-                Angles = ParseVec(dict, "angles"),
-            };
-            foreach (System.Collections.Generic.KeyValuePair<string, string> kv in dict)
-                ed.Fields[kv.Key] = kv.Value;
-            list.Add(ed);
+            var bounds = System.Linq.Enumerable.ToDictionary(built.Submodels, m => m.Name, m => (m.Mins, m.Maxs));
+            var collision = new RemoteBrushCollision(es.Entities, bounds);
+            _client.BrushesChanged += collision.Sync;
+            collision.Sync(_client.BrushModels);
         }
-        return list;
     }
-
-    private static NVec3 ParseVec(System.Collections.Generic.IReadOnlyDictionary<string, string> f, string key)
-    {
-        if (!f.TryGetValue(key, out string? s) || string.IsNullOrWhiteSpace(s))
-            return NVec3.Zero;
-        string[] p = s.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
-        if (p.Length < 3) return NVec3.Zero;
-        return new NVec3(ParseF(p[0]), ParseF(p[1]), ParseF(p[2]));
-    }
-
-    private static float ParseF(string s)
-        => float.TryParse(s, System.Globalization.NumberStyles.Float,
-            System.Globalization.CultureInfo.InvariantCulture, out float v) ? v : 0f;
 
     /// <summary>The VFS vpaths a configured map name is probed at (bare → maps/, +.bsp) — mirrors GameDemo.</summary>
     private static System.Collections.Generic.IEnumerable<string> MapVPathCandidates(string mapPath)
@@ -16303,8 +16360,7 @@ public sealed partial class NetGame : Node3D
             es.SetCollisionWorld(built.World);
             es.Pvs = _sharedBspPvs;
             BspCollisionBuilder.RegisterSubmodels(built.Submodels, es.ModelsImpl);
-            if (_shownamesLayer is not null)
-                _shownamesLayer.RemoteCollision = new(built.World, es.ModelsImpl);
+            AttachRemoteBrushCollision(es, built);
         }
 
         // (2) Render the worldmodel + PVS entity-cull + particle/decal collision (the same path the listen server
@@ -16443,8 +16499,7 @@ public sealed partial class NetGame : Node3D
             es.SetCollisionWorld(built.World);
             es.Pvs = null;
             BspCollisionBuilder.RegisterSubmodels(built.Submodels, es.ModelsImpl);
-            if (_shownamesLayer is not null)
-                _shownamesLayer.RemoteCollision = new(built.World, es.ModelsImpl);
+            AttachRemoteBrushCollision(es, built);
         }
 
         // (2) Render worldmodel backed by VmapBuildCache (Tier 1 derived + Tier 2 baked check).

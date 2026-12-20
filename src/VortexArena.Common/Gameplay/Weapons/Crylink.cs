@@ -309,6 +309,7 @@ public sealed class Crylink : Weapon
             float fadeTime = isMiddle ? bal.MiddleFadeTime : bal.OtherFadeTime;
             proj.MaxHealth = Api.Clock.Time + lifetime;         // QC .fade_time
             proj.Health = (fadeTime > 0f) ? 1f / fadeTime : 0f; // QC .fade_rate (reused .health field)
+            proj.CsqcProjectileBouncing = maxBounces > 0;
             proj.Count = maxBounces;                            // QC .cnt = remaining bounces
             proj.LTime = Api.Clock.Time;                        // group spawn time (for joindelay)
 
@@ -436,24 +437,36 @@ public sealed class Crylink : Weapon
             // QC: is there at least 2 projectiles very close to this.origin? (vlen2(p.org-this.org) < vlen2(p.vel)*frametime)
             float frameTime = Api.Clock.FrameTime;
             int n = 0;
+            Entity? head = null;
             foreach (var p in info.Spikes)
             {
                 if (p.IsFreed) continue;
+                head ??= p;
                 float distSq = (p.Origin - self.Origin).LengthSquared();
                 float velSq = p.Velocity.LengthSquared();
                 if (distSq < velSq * frameTime) ++n;
             }
-            if (n >= 2 && info.Bal.JoinExplode != 0)
+            if (n >= 2 && info.Bal.JoinExplode != 0 && head is not null)
             {
                 float scale = n / (float)info.Bal.Shots;
                 WeaponSplash.RadiusDamage(self, self.Origin,
                     scale * info.Bal.JoinExplodeDamage, scale * info.Bal.JoinExplodeEdge,
                     scale * info.Bal.JoinExplodeRadius, info.Owner, RegistryId,
                     scale * info.Bal.JoinExplodeForce, accuracyWeapon: this, deathTag: info.DeathType);
-                EffectEmitter.Emit("CRYLINK_JOINEXPLODE", self.Origin, Vector3.Zero, n);
+                // Xonotic sends DamageInfo from the group head even for a zero-damage
+                // join, then a separate sparkle at the meeting point scaled by n/shots.
+                EmitImpact(head, info.Secondary, info.Bal.JoinExplodeForce == 0f
+                    ? head.Origin + 2f * Vector3.UnitZ : WeaponSplash.ImpactOrigin(head));
+                EffectEmitter.Emit("CRYLINK_JOINEXPLODE", self.Origin, Vector3.Zero, (int)MathF.Round(scale));
             }
             Api.Entities.Remove(self);
         };
+    }
+
+    private static void EmitImpact(Entity spike, bool secondary, Vector3 origin)
+    {
+        WeaponSplash.ImpactSound(spike, secondary ? "weapons/crylink_impact2.wav" : "weapons/crylink_impact.wav");
+        EffectEmitter.Emit(secondary ? "CRYLINK_IMPACT2" : "CRYLINK_IMPACT", origin);
     }
 
     // W_Crylink_Touch — radius damage on contact (faded over lifetime); reduced damage on a bounce, until
@@ -463,11 +476,6 @@ public sealed class Crylink : Weapon
     private void OnTouch(Entity self, Entity other, Entity realOwner, float damage, float edge, float radius,
         float force, float bounceFactor, int linkExplode, string deathType, List<Entity> group, bool secondary)
     {
-        // QC wr_impacteffect keys the impact sprite/sound off HITTYPE_SECONDARY: secondary spikes use the smaller
-        // CRYLINK_IMPACT2 (SND_CRYLINK_IMPACT2), primary the bigger CRYLINK_IMPACT (SND_CRYLINK_IMPACT).
-        string impactFx = secondary ? "CRYLINK_IMPACT2" : "CRYLINK_IMPACT";
-        string impactSnd = secondary ? "weapons/crylink_impact2.wav" : "weapons/crylink_impact.wav";
-
         // a = fade scalar in [0,1]: 1 - (time - fade_time) * fade_rate.
         float a = QMath.Clamp(1f - (Api.Clock.Time - self.MaxHealth) * self.Health, 0f, 1f);
         bool finalHit = self.Count <= 0 || other.TakeDamage != DamageMode.No;
@@ -480,24 +488,17 @@ public sealed class Crylink : Weapon
         float totalDamage = WeaponSplash.RadiusDamage(self, self.Origin, f * damage, f * edge, radius, realOwner,
             RegistryId, f * force, directHit: other, accuracyWeapon: this, deathTag: deathType);
 
+        // Each RadiusDamage sends one DamageInfo, including a non-final wall bounce.
+        EmitImpact(self, secondary, WeaponSplash.ImpactOrigin(self, touching: true));
+
         // QC ordering: chain-detonate FIRST on ANY damaging touch (incl. a non-final bounce) when linkexplode
         // says so — linkexplode==1 is friendly-gated (refrains near teammates), linkexplode==2 is unconditional.
         bool chainDetonate = totalDamage > 0f &&
             ((linkExplode == 1 && !WouldHitFriendly(self, realOwner, radius)) || linkExplode == 2);
         if (chainDetonate)
-        {
             LinkExplode(self, other, realOwner, group, damage, edge, radius, force, deathType, secondary);
-            WeaponSplash.ImpactSound(self, impactSnd);
-            EffectEmitter.Emit(impactFx, self.Origin);
-            RemoveFromGroup(self, group);
-            Api.Entities.Remove(self);
-            return;
-        }
-        if (finalHit)
+        if (chainDetonate || finalHit)
         {
-            // QC just unlinks/deletes (no extra explode); the impact fx/sound play in wr_impacteffect on the client.
-            WeaponSplash.ImpactSound(self, impactSnd);
-            EffectEmitter.Emit(impactFx, self.Origin);
             RemoveFromGroup(self, group);
             Api.Entities.Remove(self);
             return;
@@ -545,8 +546,6 @@ public sealed class Crylink : Weapon
     private void LinkExplode(Entity except, Entity directHit, Entity realOwner, List<Entity> group, float damage,
         float edge, float radius, float force, string deathType, bool secondary)
     {
-        string impactFx = secondary ? "CRYLINK_IMPACT2" : "CRYLINK_IMPACT";
-        string impactSnd = secondary ? "weapons/crylink_impact2.wav" : "weapons/crylink_impact.wav";
         foreach (var e in group.ToArray())
         {
             if (ReferenceEquals(e, except) || e.IsFreed) continue;
@@ -555,8 +554,7 @@ public sealed class Crylink : Weapon
             // attacker and the original toucher as directhitentity.
             WeaponSplash.RadiusDamage(e, e.Origin, a * damage, a * edge, radius, realOwner, RegistryId, a * force,
                 directHit: directHit, accuracyWeapon: this, deathTag: deathType);
-            WeaponSplash.ImpactSound(e, impactSnd);
-            EffectEmitter.Emit(impactFx, e.Origin);
+            EmitImpact(e, secondary, WeaponSplash.ImpactOrigin(e));
             e.Touch = null; e.Think = null;
             Api.Entities.Remove(e);
         }

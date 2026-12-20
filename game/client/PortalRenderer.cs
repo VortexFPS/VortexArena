@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 using Godot;
 using VortexArena.Formats.Materials;
@@ -38,6 +39,7 @@ public partial class PortalRenderer : Node3D
     private static readonly StringName ParamHalfSize = "wz_half_size";
     private static readonly StringName ParamWzTan = "wz_tan";
     private static readonly StringName ParamWzUvTest = "wz_uvtest";
+    private static readonly StringName ParamWzFade = "wz_fade";
 
     /// <summary>Render layer 20 — portal window quads live here (exclusively) so portal cameras can
     /// exclude them (no portal-in-portal feedback). The pocket DECOR nodes join the same layer. The main
@@ -78,6 +80,9 @@ public partial class PortalRenderer : Node3D
         public float HalfR, HalfU;            // window half-extents along OutRight/OutUp (world units)
         public NVec3 ExitViewQuake;           // exit window center +8qu out — the PVS-union viewpoint
         public NVec3 QuakeMin, QuakeMax;      // conservative padded Quake AABB for PVS gate
+        public Aabb WorldAabb;                // Godot-space AABB for pure-C# main-camera frustum gate
+        public float FadeStart, FadeEnd;      // authored warpzone_fadestart / warpzone_fadeend (0 = never fade)
+        public float LastFade = 1f;           // cached wz_fade uniform to avoid redundant shader writes
         public Basis ExitBasisG;              // precomputed Godot camera basis (fixed per portal)
         public float Refraction;
         public float NextGrowOk;              // adaptive-resolution grow cooldown (wall seconds)
@@ -178,6 +183,8 @@ public partial class PortalRenderer : Node3D
     // applying an unwanted sRGB-to-linear darkening curve across every portal plane.
     private static Shader? _sharedPortalShader;
     private static Shader SharedPortalShader => _sharedPortalShader ??= new Shader { Code = PortalShader };
+    internal static Shader SharedPortalShaderForWarmup => SharedPortalShader;
+    public static bool ActiveMapHasPortals { get; private set; }
 
     private static Shader? _fixedCameraShader;
     private static Shader FixedCameraShader => _fixedCameraShader ??= new Shader { Code = FixedCameraShaderCode };
@@ -206,6 +213,7 @@ public partial class PortalRenderer : Node3D
         "uniform float wz_dist;\n" +    // exit-cam perpendicular distance to the exit plane
         "uniform vec2 wz_tan;\n" +      // tan(halfFovX), tan(halfFovY) of the exit camera
         "uniform float wz_uvtest = 0.0;\n" +   // debug: paint the computed UV as color (red=u, green=v)
+        "uniform float wz_fade = 1.0;\n" +     // authored warpzone_fadestart/fadeend visibility factor (1=full, 0=faded)
         DpWaterModel.SafeDistortion +
         "varying vec3 wpos;\n" +
         DisplayFramebuffer.ShaderFunctions +
@@ -224,7 +232,9 @@ public partial class PortalRenderer : Node3D
         "    vec2 uv = vec2(0.5 + 0.5 * ndc.x, 0.5 - 0.5 * ndc.y);\n" +
         "    if (wz_match_view) { uv = SCREEN_UV; }\n" +
         "    if (wz_uvtest > 1.5) { ALBEDO = vec3(1.0, 0.0, 1.0); }\n" +           // 2 = solid magenta (which-quad probe)
-        "    else if (wz_uvtest > 0.5) { ALBEDO = vec3(uv, 0.0); } else {\n" +      // 1 = paint UVs
+        "    else if (wz_uvtest > 0.5) { ALBEDO = vec3(uv, 0.0); } else if (wz_fade <= 0.001) {\n" +
+        "        ALBEDO = dp_fb(vec3(0.015, 0.02, 0.03));\n" +
+        "    } else {\n" +      // 1 = paint UVs
         // Move only the lookup. Taper it to zero at the actual aperture and
         // through the eye crossing, so the silhouette and aim stay continuous.
         "    vec2 shift = vec2(0.0);\n" +
@@ -234,7 +244,8 @@ public partial class PortalRenderer : Node3D
         "        wave *= vec2(1.0, -1.0) * wz_ripple * smoothstep(0.0, 6.0, min(edge.x, edge.y)) * smoothstep(0.0, 24.0, wz_dist);\n" +
         "        shift = dFdx(uv) * wave.x * VIEWPORT_SIZE.x + dFdy(uv) * wave.y * VIEWPORT_SIZE.y;\n" +
         "    }\n" +
-        "    ALBEDO = dp_fb(texture(portal_tex, dp_distort(uv, shift, vec2(textureSize(portal_tex, 0)))).rgb); }\n" +
+        "    ALBEDO = dp_fb(texture(portal_tex, dp_distort(uv, shift, vec2(textureSize(portal_tex, 0)))).rgb);\n" +
+        "    if (wz_fade < 0.999) { ALBEDO = mix(dp_fb(vec3(0.015, 0.02, 0.03)), ALBEDO, wz_fade); } }\n" +
         "}\n";
 
     /// <summary>
@@ -268,6 +279,7 @@ public partial class PortalRenderer : Node3D
         _brushSurfaces.Clear();
         ActiveExitViewsQuake.Clear();
         ActivePortalViewsQuake.Clear();
+        ActiveMapHasPortals = false;
         _built = false;
         _scanned = false;
         Setup(mapRoot, mainCamera, mapZones, remoteCameraPose);
@@ -392,6 +404,7 @@ public partial class PortalRenderer : Node3D
             {
                 Name = $"PortalView_{_portals.Count}",
                 Size = size,
+                PositionalShadowAtlasSize = ShadowSettings.WorldCasts ? 1024 : 0,
                 RenderTargetUpdateMode = fixedCamera is null && t.Valid
                     ? SubViewport.UpdateMode.Always
                     : SubViewport.UpdateMode.Disabled,
@@ -476,6 +489,10 @@ public partial class PortalRenderer : Node3D
             const float PvsPad = 32f;
             NVec3 quakeMin = new(gMin.X - PvsPad, -gMax.Z - PvsPad, gMin.Y - PvsPad);
             NVec3 quakeMax = new(gMax.X + PvsPad, -gMin.Z + PvsPad, gMax.Y + PvsPad);
+            float fadeStart = surface.HasMeta("wz_fadestart") ? surface.GetMeta("wz_fadestart").AsSingle()
+                : (matchedZone?.Trigger?.WarpzoneFadeStart ?? 0f);
+            float fadeEnd = surface.HasMeta("wz_fadeend") ? surface.GetMeta("wz_fadeend").AsSingle()
+                : (matchedZone?.Trigger?.WarpzoneFadeEnd ?? 0f);
 
             _portals.Add(new Portal
             {
@@ -492,9 +509,12 @@ public partial class PortalRenderer : Node3D
                 HalfR = halfR, HalfU = halfU, ExitBasisG = basis,
                 ExitViewQuake = t.OutOrigin + t.OutForward * 8f, // just inside the exit room's airspace
                 QuakeMin = quakeMin, QuakeMax = quakeMax,
+                WorldAabb = worldAabb.Grow(0.5f),
+                FadeStart = fadeStart, FadeEnd = fadeEnd,
             });
         }
 
+        ActiveMapHasPortals = _portals.Count > 0;
         if (_portals.Count > 0)
             GD.Print($"[PortalRenderer] {_portals.Count} live portal(s)");
     }
@@ -547,6 +567,7 @@ public partial class PortalRenderer : Node3D
         // cullers clusters from the WRONG tree).
         ActiveExitViewsQuake.Clear();
         ActivePortalViewsQuake.Clear();
+        ActiveMapHasPortals = false;
     }
 
     public override void _Process(double delta) => TickFrame(delta);
@@ -627,8 +648,15 @@ public partial class PortalRenderer : Node3D
             if (surface.Transform != pose) surface.Transform = pose;
         }
 
+        bool hasFrustum = CameraFrustumCache.Ensure(main);
+        bool useFade = !force && ReadClientFloat("cl_warpzone_fade", 1f) != 0f;
+        int wantShadowAtlas = ShadowSettings.WorldCasts ? 1024 : 0;
+
         foreach (Portal p in _portals)
         {
+            if (p.Viewport.PositionalShadowAtlasSize != wantShadowAtlas)
+                p.Viewport.PositionalShadowAtlasSize = wantShadowAtlas;
+
             if (p.FixedCamera is null && p.Zone is { } liveZone)
             {
                 if (!liveZone.Linked || !liveZone.Transform.Valid)
@@ -644,16 +672,41 @@ public partial class PortalRenderer : Node3D
                 SyncPortalFromZone(p, liveZone);
             }
 
-            // Notifiers report last frame. Use this frame's clipped polygon for
-            // nearby linked windows, including the first sliver visible during a turn.
-            bool facing = NVec3.Dot(camPosQ - p.InOriginQ, p.InForwardQ) > 0f;
-            bool onScreen = p.Notifier.IsOnScreen() || (p.FixedCamera is null
-                && NVec3.DistanceSquared(camPosQ, p.EntryCenterQ) <= p.HalfR * p.HalfR + p.HalfU * p.HalfU + 128f * 128f);
+            // Authored warpzone_fadestart / warpzone_fadeend (DarkPlaces WarpZone_Fade_PreDraw): on huge open
+            // maps like space-elevator (fade 800..1200) and geoplanetary (1400..1600), distant portals fade cleanly
+            // to opaque and skip their entire SubViewport render + PVS exit-room union.
+            float wzFade = 1f;
+            bool fadedOut = false;
+            if (useFade && p.FixedCamera is null && p.FadeEnd > 0f)
+            {
+                float dist = DistanceToPortalQuad(camPosQ, p);
+                if (dist >= p.FadeEnd)
+                {
+                    wzFade = 0f;
+                    fadedOut = true;
+                }
+                else if (dist > p.FadeStart && p.FadeEnd > p.FadeStart)
+                {
+                    wzFade = Mathf.Clamp((p.FadeEnd - dist) / (p.FadeEnd - p.FadeStart), 0f, 1f);
+                }
+            }
+            if (p.FixedCamera is null && MathF.Abs(wzFade - p.LastFade) > 0.002f)
+            {
+                p.LastFade = wzFade;
+                p.Material.SetShaderParameter(ParamWzFade, wzFade);
+            }
+
+            // Pure-C# main-camera frustum check: VisibleOnScreenNotifier3D.IsOnScreen() fires whenever ANY
+            // camera sees the quad (including another portal's SubViewport!), waking up off-screen portals.
+            bool facing = !fadedOut && NVec3.Dot(camPosQ - p.InOriginQ, p.InForwardQ) > 0f;
+            bool nearPortal = p.FixedCamera is null
+                && NVec3.DistanceSquared(camPosQ, p.EntryCenterQ) <= p.HalfR * p.HalfR + p.HalfU * p.HalfU + 128f * 128f;
+            bool onScreen = nearPortal || (hasFrustum ? !CameraFrustumCache.BoxOutsideGodot(p.WorldAabb) : p.Notifier.IsOnScreen());
             bool pvsVisible = !facing || !onScreen
                 || (WorldPvsCuller.Instance?.BoxVisibleFromMainView(p.QuakeMin, p.QuakeMax) ?? true);
             var fixedView = p.FixedCamera?.Invoke();
             bool hasView = p.FixedCamera is null || fixedView is not null;
-            bool visible = hasView && ((facing && onScreen && pvsVisible) || force);
+            bool visible = !fadedOut && hasView && ((facing && onScreen && pvsVisible) || force);
             if (p.FixedCamera is not null && (p.Surface.MaterialOverride is not null) != hasView)
                 p.Surface.MaterialOverride = hasView ? p.Material : null;
 
@@ -857,6 +910,11 @@ public partial class PortalRenderer : Node3D
         p.OutUpQ = t.OutUp;
         p.HalfR = halfR;
         p.HalfU = halfU;
+        p.WorldAabb = (xform * local).Grow(0.5f);
+        Vector3 gMin = p.WorldAabb.Position, gMax = p.WorldAabb.End;
+        const float PvsPad = 32f;
+        p.QuakeMin = new NVec3(gMin.X - PvsPad, -gMax.Z - PvsPad, gMin.Y - PvsPad);
+        p.QuakeMax = new NVec3(gMax.X + PvsPad, -gMin.Z + PvsPad, gMax.Y + PvsPad);
         p.ExitBasisG = new Basis(
             Coords.ToGodot(t.OutRight), Coords.ToGodot(t.OutUp), -Coords.ToGodot(t.OutForward));
         p.ExitViewQuake = t.OutOrigin + t.OutForward * 8f;
@@ -865,6 +923,15 @@ public partial class PortalRenderer : Node3D
         p.Material.SetShaderParameter(ParamWzCenter, Coords.ToGodot(entryCenter));
         p.Material.SetShaderParameter(ParamWzRight, Coords.ToGodot(t.InRight));
         p.Material.SetShaderParameter(ParamWzUp, Coords.ToGodot(t.InUp));
+    }
+
+    private static float DistanceToPortalQuad(NVec3 camPosQ, Portal p)
+    {
+        NVec3 rel = camPosQ - p.EntryCenterQ;
+        float dr = System.Math.Clamp(NVec3.Dot(rel, p.InRightQ), -p.HalfR, p.HalfR);
+        float du = System.Math.Clamp(NVec3.Dot(rel, p.InUpQ), -p.HalfU, p.HalfU);
+        NVec3 closest = p.EntryCenterQ + p.InRightQ * dr + p.InUpQ * du;
+        return NVec3.Distance(camPosQ, closest);
     }
 
     /// <summary>Match a portal surface to the linked warpzone whose IN plane it is: the zone's IN origin must lie

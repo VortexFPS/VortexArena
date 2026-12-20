@@ -477,15 +477,18 @@ public partial class Shell : Node
         _menu.DisconnectRequested += ReturnToMainMenu;
         _menu.VisibilityChanged += () =>
         {
-            _menuVisible = _menu.Visible;
+            // The layer stays live (drawing, processing) for as long as the menu is drawn, a fade-out included;
+            // _menuVisible is the logical open state that hands the cursor and input back to the game.
+            _menuVisible = _menu.IsOpen;
+            bool drawn = _menu.Visible;
             if (GodotObject.IsInstanceValid(_menuLayer))
             {
-                VortexArena.Game.Client.CanvasLayerDetach.SetActive(_menuLayer, _menuVisible);
-                _menuLayer.ProcessMode = _menuVisible ? ProcessModeEnum.Inherit : ProcessModeEnum.Disabled;
+                VortexArena.Game.Client.CanvasLayerDetach.SetActive(_menuLayer, drawn);
+                _menuLayer.ProcessMode = drawn ? ProcessModeEnum.Inherit : ProcessModeEnum.Disabled;
             }
         };
         _menuLayer.AddChild(_menu); // MenuRoot._Ready shows the main menu
-        _menuVisible = _menu.Visible;
+        _menuVisible = _menu.IsOpen;
 
         MouseCapture.SetWantCapture(false); // at the menu the cursor is free
 
@@ -780,7 +783,7 @@ public partial class Shell : Node
     }
 
     private bool IsNamedDialogOpen(string name) =>
-        _menu.Visible && string.Equals(_menu.CurrentRouteName, name, StringComparison.OrdinalIgnoreCase);
+        _menu.IsOpen && string.Equals(_menu.CurrentRouteName, name, StringComparison.OrdinalIgnoreCase);
 
     private bool ReadWelcomeArguments(IReadOnlyList<string> args)
     {
@@ -1017,7 +1020,9 @@ public partial class Shell : Node
     {
         if (!MatchRunning)
             return;
-        _menu.Visible = false;
+        // menu.qc m_hide: the game has input from now on; the menu fades out over the next 0.2 s.
+        _menu.CloseAnimated();
+        _menuVisible = false;
         _paused = false;
         MouseCapture.MenuWantsCursor = false; // clear BEFORE SetWantCapture so recapture lands this frame
         MouseCapture.SetWantCapture(true);
@@ -1349,7 +1354,7 @@ public partial class Shell : Node
             PlayerCvars = MenuState.Cvars,
             LoadingScreen = _loadingScreen,
             DismissLoadingScreen = DismissLoadingScreen,
-            UiHasFocus = () => _paused || _menu.Visible || Game.Hud.ChatPrompt.IsOpen || _legacyMenu is { HasKeys: true },
+            UiHasFocus = () => _paused || _menu.IsOpen || Game.Hud.ChatPrompt.IsOpen || _legacyMenu is { HasKeys: true },
             ToggleMenu = HandleToggleMenu,
             // Started from Xonotic's own menu: the session runs on that menu's console (null otherwise).
             Menu = _legacyMenu,

@@ -140,6 +140,12 @@ namespace VortexArena.Common.Gameplay
             //     host already applied it (GameWorld); fixes the GameDemo path, which never had it. ---
             if (e.Angles == Vector3.Zero && TryF(fields, "angle", out float yaw))
                 e.Angles = new Vector3(0f, yaw, 0f);
+            // SV_OnEntityPreSpawnFunction (server/main.qc), after the engine's angle rewrite.
+            // Radiant uses these two sentinel yaws for vertical travel, including door-based lifts.
+            if (e.Angles == new Vector3(0, -1, 0))
+                e.Angles = new Vector3(-90, 0, 0);
+            else if (e.Angles == new Vector3(0, -2, 0))
+                e.Angles = new Vector3(90, 0, 0);
 
             // --- effect / emitter keys ---
             if (fields.TryGetValue("mdl", out string? mdl)) e.Mdl = mdl;
@@ -157,6 +163,13 @@ namespace VortexArena.Common.Gameplay
             // --- motion keys ---
             if (TryVec(fields, "velocity", out Vector3 vel)) e.Velocity = vel;
             if (TryVec(fields, "movedir", out Vector3 md)) e.MoveDir = md;
+            if (TryF(fields, "freq", out float freq)) e.Freq = freq;
+            if (TryF(fields, "t_width", out float width)) e.TWidth = width;
+            if (TryF(fields, "t_length", out float length)) e.TLength = length;
+            if (TryF(fields, "target_random", out float random)) e.TargetRandom = random != 0f;
+            if (fields.TryGetValue("curvetarget", out string? curve)) e.CurveTarget = curve;
+            if (TryF(fields, "respawntime", out float respawn)) e.RespawnTimeMover = respawn;
+            if (TryF(fields, "respawntimejitter", out float jitter)) e.RespawnTimeJitter = jitter;
             // trigger_multiple key-gate (multi.qc:135): the player must hold one of these movement keys.
             if (TryF(fields, "pressedkeys", out float pk)) e.TriggerPressedKeys = (int)pk;
             if (TryVec(fields, "mins", out Vector3 mins)) { e.Mins = mins; e.Size = e.Maxs - e.Mins; }
@@ -173,6 +186,8 @@ namespace VortexArena.Common.Gameplay
             if (TryF(fields, "solid", out float sol)) e.SolidOverride = sol;
             if (TryF(fields, "fade_start", out float fs)) e.FadeStartDist = fs;
             if (TryF(fields, "fade_end", out float fe)) e.FadeEndDist = fe;
+            if (TryF(fields, "warpzone_fadestart", out float wzfs)) e.WarpzoneFadeStart = wzfs;
+            if (TryF(fields, "warpzone_fadeend", out float wzfe)) e.WarpzoneFadeEnd = wzfe;
             if (TryF(fields, "alpha_max", out float amx)) e.AlphaMax = amx;
             if (TryF(fields, "alpha_min", out float amn)) e.AlphaMin = amn;
             if (TryF(fields, "fade_vertical_offset", out float fvo)) e.FadeVerticalOffset = fvo;
@@ -206,11 +221,9 @@ namespace VortexArena.Common.Gameplay
             if (fields.TryGetValue("chmap", out string? chmap)) e.ChMap = chmap;
             if (fields.TryGetValue("gametype", out string? chgt)) e.ChLevelGameType = chgt;
 
-            // --- breakable blast and respawn settings ---
+            // --- breakable blast settings ---
             if (e.ClassName is "misc_breakablemodel" or "func_breakable")
             {
-                if (TryF(fields, "respawntime", out float respawn)) e.RespawnTimeMover = respawn;
-                if (TryF(fields, "respawntimejitter", out float jitter)) e.RespawnTimeJitter = jitter;
                 if (TryF(fields, "dmg_radius", out float radius)) e.DmgRadius = radius;
                 if (TryF(fields, "dmg_edge", out float edge)) e.DmgEdge = edge;
                 if (TryF(fields, "dmg_force", out float force)) e.DmgForce = force;

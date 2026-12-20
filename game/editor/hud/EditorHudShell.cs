@@ -2145,12 +2145,15 @@ public sealed partial class EditorHudShell : CanvasLayer
             _hintStrip.Clear();
         }
 
-        if (!blocks && _blocksWorkspace.IsPaletteOpen)
+        if (!blocks && _blocksWorkspace is not null && _blocksWorkspace.IsPaletteOpen)
             _blocksWorkspace.ClosePalette();
-        if (!decorate)
-            _decorateWorkspace.Sync(visible: false, controller: null, cvars: null, camera: null);
-        else
-            _decorateWorkspace.Sync(visible: _hudPanelsVisible, controller: _controllerProvider?.Invoke(), cvars: Menu.MenuState.Cvars, camera: null);
+        if (_decorateWorkspace is not null)
+        {
+            if (!decorate)
+                _decorateWorkspace.Sync(visible: false, controller: null, cvars: null, camera: null);
+            else
+                _decorateWorkspace.Sync(visible: _hudPanelsVisible, controller: _controllerProvider?.Invoke(), cvars: Menu.MenuState.Cvars, camera: null);
+        }
 
         UpdateCursorBanner();
     }

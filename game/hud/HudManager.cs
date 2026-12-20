@@ -190,9 +190,10 @@ public partial class Hud : CanvasLayer
         // armor/weapons frequently enough that a second full-res SubViewport pass + PremultAlpha blit regresses
         // both average FPS (-27% at 320p, -2.3x at 1440p) and 1% lows; direct CanvasLayer drawing is much faster.
         string hcRaw = global::VortexArena.Game.Menu.MenuState.Cvars.GetString("r_hud_cache");
-        if (!string.IsNullOrWhiteSpace(hcRaw))
+        float hcVal = string.IsNullOrWhiteSpace(hcRaw) ? -1f : global::VortexArena.Game.Menu.MenuState.Cvars.GetFloat("r_hud_cache");
+        if (hcVal >= 0f)
         {
-            _hudCacheActive = global::VortexArena.Game.Menu.MenuState.Cvars.GetFloat("r_hud_cache") != 0f;
+            _hudCacheActive = hcVal != 0f;
         }
         else
         {
@@ -210,6 +211,7 @@ public partial class Hud : CanvasLayer
                 Name = "HudCacheViewport",
                 TransparentBg = true,
                 Disable3D = true,
+                PositionalShadowAtlasSize = 0,
                 GuiDisableInput = true,
                 AudioListenerEnable2D = false,
                 AudioListenerEnable3D = false,

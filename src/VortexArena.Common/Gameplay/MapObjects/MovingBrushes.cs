@@ -28,6 +28,14 @@ namespace VortexArena.Common.Gameplay;
 /// <summary><c>func_rotating</c> / <c>func_bobbing</c> / <c>func_pendulum</c> / <c>func_train</c>. Each setup is a spawnfunc.</summary>
 public static class MovingBrushes
 {
+    // SV_Physics_Pusher clamps every move to nextthink, including when it is zero. These
+    // brushes are driven by angular velocity or a separate controller, just as in the QC.
+    private static void KeepMoving(Entity mover)
+    {
+        mover.NextThink = mover.LTime + 999999999f;
+        mover.Think = MapMover.NullThink;
+    }
+
     // ---- rotating.qh ----
     public const int RotatingXAxis = 1 << 2; // FUNC_ROTATING_XAXIS
     public const int RotatingYAxis = 1 << 3; // FUNC_ROTATING_YAXIS
@@ -84,9 +92,7 @@ public static class MovingBrushes
         // directly, so the ambient now starts at spawn exactly as Base does.
         RotatingReset(this_);
 
-        // PhysicsPusher advances only up to NextThink. Zero freezes even a nonzero angular velocity.
-        // As in rotating.qc, leave the callback unset and park the deadline far in the future.
-        this_.NextThink = this_.LTime + 999999999f;
+        KeepMoving(this_);
     }
 
     /// <summary>QC <c>func_rotating</c> <c>.use</c>: a trigger toggles the spin on/off (via setactive TOGGLE).</summary>
@@ -167,6 +173,7 @@ public static class MovingBrushes
         // ATTEN_IDLE, 0) — a persistent loop on the mover, replayed to every (incl. late-joining) client.
         MapMover.LoopAmbient(this_, this_.Noise);
 
+        KeepMoving(this_);
         // Spawn the controller that drives the sine every 0.1s (QC func_bobbing_controller).
         if (Api.Services is not null)
         {
@@ -235,6 +242,7 @@ public static class MovingBrushes
         }
 
         this_.MoverCnt = this_.Angles.Z; // initial/rest roll (QC stores angles_z in .cnt)
+        KeepMoving(this_);
 
         if (Api.Services is not null)
         {
@@ -303,16 +311,16 @@ public static class MovingBrushes
             this_.Speed = 100f;
 
         this_.ClassName = "func_train";
+        this_.PlatMoveTurn = (this_.SpawnFlags & TrainTurn) != 0;
         if (!MapMover.InitMovingBrushTrigger(this_))
             return;
 
         if ((this_.SpawnFlags & TrainNeedActivation) != 0)
             this_.Use = TrainUse;
 
-        if ((this_.SpawnFlags & TrainTurn) != 0)
+        if (this_.PlatMoveTurn)
         {
             // a turning train rotates about its own origin (view_ofs 0), not its lower corner.
-            this_.PlatMoveTurn = true;
             this_.DestVec = Vector3.Zero; // reuse DestVec as the view_ofs offset
         }
         else
@@ -335,8 +343,22 @@ public static class MovingBrushes
 
         MapMover.IndexRegister(this_);
 
-        // Find the first path_corner and snap onto it, then schedule the first move.
-        TrainFind(this_);
+        // INITPRIO_FINDTARGET. A train and even its first corner may precede the next
+        // corner in the entity lump. Runtime spawns can resolve the existing index directly.
+        if (MapObjectsRegistry.SpawningMapLump)
+            PendingTrains.Add(this_);
+        else
+            TrainFind(this_);
+    }
+
+    private static readonly List<Entity> PendingTrains = new();
+
+    internal static void PlaceTrains()
+    {
+        foreach (Entity train in PendingTrains)
+            if (!train.IsFreed)
+                TrainFind(train);
+        PendingTrains.Clear();
     }
 
     /// <summary>QC <c>train_next_find</c>: the next corner — weighted-random if target_random, else the first.</summary>

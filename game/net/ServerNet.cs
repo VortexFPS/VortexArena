@@ -3441,18 +3441,10 @@ public sealed class ServerNet : IDisposable
             if (!string.IsNullOrEmpty(e.Model) && e.Model.StartsWith('*'))
             {
                 int brushId = EntityNetBase + e.Index;
-                if ((e.Solid == Solid.Bsp || e.ClassName == "func_rotating") && brushId <= ushort.MaxValue)
-                {
-                    NetEntityState brush = NetEntityState.Empty(brushId);
-                    brush.Kind = NetEntityKind.BrushCollider;
-                    if (e.Solid != Solid.Bsp)
-                        brush.Flags |= NetEntityFlags.NonSolidBrush;
-                    brush.Model = e.Model;
-                    brush.Origin = e.Origin;
-                    brush.Angles = e.Angles;
-                    // A blocking brush can cross the segment even when the brush origin is outside the PVS.
+                // Keep these out of origin-based PVS filtering. A brush's pivot can be across
+                // the level from the visible surface, and collision is needed even out of view.
+                if (brushId <= ushort.MaxValue && BrushSnapshot.TryCreate(brushId, e, out var brush))
                     _entityScratch[brushId] = brush;
-                }
                 continue;
             }
             // Keep the model name for respawn, but remove the broken prop from client snapshots.
@@ -3504,6 +3496,7 @@ public sealed class ServerNet : IDisposable
                 continue;
             if (e.ClassName == OnslaughtControlPoint.ShieldClassName)
                 _onslaughtShields[netId] = e;
+            var (modelOrigin, modelAngles) = Follow.RenderPose(e);
             _entityScratch[netId] = new NetEntityState
             {
                 EntNum = netId,
@@ -3526,8 +3519,8 @@ public sealed class ServerNet : IDisposable
                 Colors = kind == NetEntityKind.Body ? e.Colors : 0,
                 UpperAction = kind == NetEntityKind.Body ? (byte)e.AnimUpperAction : (byte)0,
                 AnimActionTime = kind == NetEntityKind.Body ? e.AnimActionStart : 0f,
-                Origin = e.Origin,
-                Angles = e.Angles,
+                Origin = modelOrigin,
+                Angles = modelAngles,
                 Velocity = e.Velocity,             // static entities keep 0 → the delta never sends it
                 Effects = e.Effects,
                 Colormap = (int)e.Team,
@@ -3598,7 +3591,7 @@ public sealed class ServerNet : IDisposable
                 s.OrbRadius = (int)(e.Maxs.X * 2f);
             }
             _entityScratch[netId] = s;
-            _entityBounds[netId] = RelevanceBounds(e.Origin, e.Mins, e.Maxs);
+            _entityBounds[netId] = RelevanceBounds(modelOrigin, e.Mins, e.Maxs);
         }
 
         // Antilag breadth (world.qc:EndFrame): besides players, record the position history of every MONSTER and

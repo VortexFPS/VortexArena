@@ -45,6 +45,9 @@ public sealed partial class WaterRenderer : Node
     /// <summary>Number of reflection planes rendered on the most recent frame (diagnostics).</summary>
     public static int ActiveRenderedPlanes { get; private set; }
 
+    /// <summary>True when the current map has at least one registered <c>dp_water</c> reflection plane.</summary>
+    public static bool ActiveMapHasPlanes { get; private set; }
+
     private static readonly StringName ParamWaterOn = "water_on";
     private static readonly StringName ParamWaterDistort = "water_distort";
     private static readonly StringName ParamReflectionTex = "reflection_tex";
@@ -90,25 +93,152 @@ public sealed partial class WaterRenderer : Node
 
     // ---- the planes of the level in view ----------------------------------------------------------------------
 
+    private sealed class ViewportSlot
+    {
+        public SubViewport Viewport = null!;
+        public Camera3D Camera = null!;
+        public ViewportTexture Texture = null!;
+        public bool Rendering;
+    }
+
     private sealed class Plane
     {
         public Vector3 Normal;       // unit, towards the side the water is seen from
         public float Dist;           // dot(Normal, p) on the plane
         public Aabb Bounds;
         public readonly List<(ShaderMaterial Material, WaterMaterial Source)> Materials = new();
-        public SubViewport? Viewport;
-        public Camera3D? Camera;
-        public bool Rendering;
         public float Distance;
+        public ViewportTexture? LastBoundTex;
+        public bool LastWaterOn;
     }
 
     private readonly List<Plane> _planes = new();
+    private readonly ViewportSlot?[] _slots = new ViewportSlot?[MaxRendered];
     private int _scannedGeneration = -1, _seenGeneration = -1;
     private bool _applied;
 
     private int _wCvarVer = int.MinValue;
     private bool _cvWaterOn;
     private float _cvResMul = 0.5f, _cvRefract = DpWaterModel.XonoticRefractDistort, _cvReflect = DpWaterModel.DefaultReflectDistort, _cvBias = 1f;
+
+    public override void _ExitTree()
+    {
+        ActiveRenderedPlanes = 0;
+        ActiveMapHasPlanes = false;
+    }
+
+    /// <summary>Run the world-cell water scan, swap <c>dp_water</c> shaders, pre-create the pooled reflection
+    /// viewports, and append 1-triangle warmup meshes into <paramref name="warmTargets"/> BEFORE
+    /// <see cref="GpuWarmPass"/> runs. Eliminates lazy mid-match SubViewport allocations and <c>dp_water</c>
+    /// pipeline compiles.</summary>
+    public void PrepareForGpuWarm(Viewport? mainViewport, List<Node3D> warmTargets)
+    {
+        _wCvarVer = MenuState.Cvars.ChangeVersion;
+        _cvWaterOn = DisplayFramebuffer.Active && Cvar("r_water", 0f) != 0f;
+        _cvResMul = Cvar("r_water_resolutionmultiplier", 0.5f);
+        _cvRefract = Cvar("r_water_refractdistort", DpWaterModel.XonoticRefractDistort);
+        _cvReflect = Cvar("r_water_reflectdistort", DpWaterModel.DefaultReflectDistort);
+        _cvBias = MathF.Max(0f, Cvar("r_water_clippingplanebias", 1f));
+
+        int generation = ShadowSettings.WorldCellGeneration;
+        if (generation != _scannedGeneration)
+        {
+            Scan();
+            _seenGeneration = generation;
+        }
+        ActiveMapHasPlanes = _planes.Count > 0;
+        if (!_cvWaterOn || _planes.Count == 0)
+            return;
+
+        _applied = true;
+        Vector2 view = mainViewport is not null ? mainViewport.GetVisibleRect().Size : new Vector2(1280f, 720f);
+        (int width, int height) = DpWaterModel.TextureSize((int)view.X, (int)view.Y, _cvResMul);
+        Vector2I size = new(width, height);
+        int slotCount = Math.Min(MaxRendered, _planes.Count);
+        if (mainViewport is not null)
+            for (int s = 0; s < slotCount; s++)
+                EnsureSlot(s, size, mainViewport);
+
+        ViewportTexture? fallbackTex = _slots[0]?.Texture;
+        var warmedShaders = new HashSet<Shader>();
+        ArrayMesh? tri = null;
+
+        for (int pi = 0; pi < _planes.Count; pi++)
+        {
+            Plane plane = _planes[pi];
+            ViewportTexture? initTex = pi < slotCount ? _slots[pi]?.Texture : fallbackTex;
+            foreach ((ShaderMaterial material, WaterMaterial source) in plane.Materials)
+            {
+                material.Shader = source.Water;
+                if (initTex is not null)
+                {
+                    material.SetShaderParameter(ParamReflectionTex, initTex);
+                    plane.LastBoundTex = initTex;
+                }
+                if (warmedShaders.Add(source.Water))
+                {
+                    tri ??= GpuWarmPass.BuildWorldTriangleForWarmup();
+                    warmTargets.Add(new MeshInstance3D
+                    {
+                        Name = $"WarmWater_{warmedShaders.Count}",
+                        Mesh = tri,
+                        MaterialOverride = material,
+                        CastShadow = GeometryInstance3D.ShadowCastingSetting.Off,
+                    });
+                }
+            }
+        }
+    }
+
+    private ViewportSlot EnsureSlot(int index, Vector2I size, Viewport mainViewport)
+    {
+        ViewportSlot? slot = _slots[index];
+        if (slot is not null && GodotObject.IsInstanceValid(slot.Viewport))
+            return slot;
+        var vp = new SubViewport
+        {
+            Name = $"WaterReflection_{index}",
+            Size = size,
+            World3D = mainViewport.World3D,
+            Msaa3D = Viewport.Msaa.Disabled,
+            ScreenSpaceAA = mainViewport.ScreenSpaceAA,
+            UseTaa = mainViewport.UseTaa,
+            UseDebanding = mainViewport.UseDebanding,
+            Scaling3DMode = mainViewport.Scaling3DMode,
+            AnisotropicFilteringLevel = mainViewport.AnisotropicFilteringLevel,
+            PositionalShadowAtlasSize = 0, // reflections never need a 2048/4096 secondary shadow atlas
+            UseOcclusionCulling = false,   // the camera sits under the water, inside the level's solid
+            RenderTargetUpdateMode = SubViewport.UpdateMode.Disabled,
+        };
+        var cam = new Camera3D { Name = "WaterCamera", Current = true };
+        vp.AddChild(cam);
+        AddChild(vp);
+        slot = new ViewportSlot
+        {
+            Viewport = vp,
+            Camera = cam,
+            Texture = vp.GetTexture(),
+            Rendering = false,
+        };
+        _slots[index] = slot;
+        return slot;
+    }
+
+    private void StopAllSlots()
+    {
+        for (int i = 0; i < _slots.Length; i++)
+            if (_slots[i] is { } slot)
+                StopSlot(slot);
+        ActiveRenderedPlanes = 0;
+    }
+
+    private static void StopSlot(ViewportSlot slot)
+    {
+        if (!slot.Rendering) return;
+        slot.Rendering = false;
+        if (GodotObject.IsInstanceValid(slot.Viewport))
+            slot.Viewport.RenderTargetUpdateMode = SubViewport.UpdateMode.Disabled;
+    }
 
     public override void _Process(double delta) => TickFrame(delta);
 
@@ -144,8 +274,9 @@ public sealed partial class WaterRenderer : Node
             {
                 foreach ((ShaderMaterial material, WaterMaterial source) in plane.Materials)
                     material.Shader = on ? source.Water : source.Plain;
-                if (!on) Stop(plane);
+                plane.LastWaterOn = false;
             }
+            if (!on) StopAllSlots();
         }
         if (!on) return;
 
@@ -192,34 +323,55 @@ public sealed partial class WaterRenderer : Node
         int rendered = 0;
         foreach (Plane plane in _planes)
         {
-            bool render = plane.Distance < float.MaxValue && rendered < MaxRendered && Aim(plane, eye, origin, bias, size, mainViewport);
+            ViewportSlot? activeSlot = null;
+            bool render = plane.Distance < float.MaxValue && rendered < MaxRendered
+                && Aim(plane, rendered, eye, origin, bias, size, mainViewport, out activeSlot);
             if (render) rendered++;
-            else Stop(plane);
-            foreach ((ShaderMaterial material, WaterMaterial source) in plane.Materials)
+
+            if (render)
             {
-                material.SetShaderParameter(ParamWaterOn, render ? 1f : 0f);
-                if (!render) continue;
-                (float refractScale, float reflectScale) = DpWaterModel.Distort(refract, reflect, source.Def.RefractFactor, source.Def.ReflectFactor);
-                material.SetShaderParameter(ParamWaterDistort, new Vector2(refractScale, reflectScale));
-                material.SetShaderParameter(ParamReflectionTex, plane.Viewport!.GetTexture());
-                material.SetShaderParameter(ParamReflectionVp, _matrix);
+                ViewportTexture tex = activeSlot!.Texture;
+                bool texChanged = !ReferenceEquals(plane.LastBoundTex, tex);
+                bool onChanged = !plane.LastWaterOn;
+                plane.LastBoundTex = tex;
+                plane.LastWaterOn = true;
+                foreach ((ShaderMaterial material, WaterMaterial source) in plane.Materials)
+                {
+                    if (onChanged) material.SetShaderParameter(ParamWaterOn, 1f);
+                    (float refractScale, float reflectScale) = DpWaterModel.Distort(refract, reflect, source.Def.RefractFactor, source.Def.ReflectFactor);
+                    material.SetShaderParameter(ParamWaterDistort, new Vector2(refractScale, reflectScale));
+                    if (texChanged) material.SetShaderParameter(ParamReflectionTex, tex);
+                    material.SetShaderParameter(ParamReflectionVp, _matrix);
+                }
+            }
+            else if (plane.LastWaterOn)
+            {
+                plane.LastWaterOn = false;
+                foreach ((ShaderMaterial material, WaterMaterial _) in plane.Materials)
+                    material.SetShaderParameter(ParamWaterOn, 0f);
             }
         }
+        for (int s = rendered; s < _slots.Length; s++)
+            if (_slots[s] is { } unused)
+                StopSlot(unused);
         ActiveRenderedPlanes = rendered;
     }
 
     private Projection _matrix;
 
-    // Points the plane's camera: from the mirrored eye, along the normal, near plane on the water, the frustum
-    // window around the part of the water that is in view. False when there is nothing to render.
-    private bool Aim(Plane plane, Camera3D eye, Vector3 origin, float bias, Vector2I size, Viewport mainViewport)
+    // Points a pooled reflection slot's camera: from the mirrored eye, along the normal, near plane on the
+    // water, with an off-centre frustum covering the visible part of the water. Returns false (clean fallback
+    // to plain water) when nothing is visible or when extreme grazing angles produce a degenerate frustum
+    // that would trip Godot's RenderingLightCuller::prepare_camera plane-intersection check.
+    private bool Aim(Plane plane, int slotIndex, Camera3D eye, Vector3 origin, float bias, Vector2I size, Viewport mainViewport, out ViewportSlot? activeSlot)
     {
+        activeSlot = null;
         System.Numerics.Vector3 mirrored = DpWaterModel.MirrorPoint(new System.Numerics.Vector3(origin.X, origin.Y, origin.Z),
             new System.Numerics.Vector3(plane.Normal.X, plane.Normal.Y, plane.Normal.Z), plane.Dist);
         Vector3 from = new(mirrored.X, mirrored.Y, mirrored.Z);
         float height = plane.Dist - plane.Normal.Dot(from);            // the mirrored eye's distance to the plane
         float near = height - bias;                                    // R_SetupView: the clip plane, moved back by the bias
-        if (near < 0.25f) return false;
+        if (near < 0.5f || !float.IsFinite(near)) return false;
 
         // An orthonormal frame with -Z along the normal (a camera looks down its -Z axis).
         Vector3 z = -plane.Normal;
@@ -258,53 +410,76 @@ public sealed partial class WaterRenderer : Node
         minX -= margin; maxX += margin; minY -= margin; maxY += margin;
         float scale = near / height;
         float windowWidth = (maxX - minX) * scale, windowHeight = (maxY - minY) * scale;
+        if (!float.IsFinite(windowWidth) || !float.IsFinite(windowHeight) || windowWidth < 0.05f || windowHeight < 0.05f)
+            return false;
         float aspect = size.X / (float)size.Y;
         if (windowWidth / windowHeight > aspect) windowHeight = windowWidth / aspect; else windowWidth = windowHeight * aspect;
         Vector2 offset = new((minX + maxX) * 0.5f * scale, (minY + maxY) * 0.5f * scale);
 
-        if (plane.Viewport is null || !GodotObject.IsInstanceValid(plane.Viewport))
-        {
-            plane.Viewport = new SubViewport
-            {
-                Name = "WaterReflection",
-                Size = size,
-                World3D = mainViewport.World3D,
-                Msaa3D = Viewport.Msaa.Disabled,
-                UseOcclusionCulling = false,      // the camera sits under the water, inside the level's solid
-                RenderTargetUpdateMode = SubViewport.UpdateMode.Disabled,
-            };
-            plane.Camera = new Camera3D { Name = "WaterCamera", Current = true };
-            plane.Viewport.AddChild(plane.Camera);
-            AddChild(plane.Viewport);
-        }
-        // A previously hidden plane may have missed the frame the setting changed.
-        if (plane.Viewport.Size != size) plane.Viewport.Size = size;
-        Camera3D camera = plane.Camera!;
+        // Guard against extreme grazing angles / off-axis slopes where left/right or top/bottom frustum planes
+        // become nearly parallel and fail Godot's RenderingLightCuller::prepare_camera Plane::intersect_3 check.
+        float halfW = windowWidth * 0.5f;
+        float halfH = windowHeight * 0.5f;
+        float maxSlopeX = (MathF.Abs(offset.X) + halfW) / near;
+        float maxSlopeY = (MathF.Abs(offset.Y) + halfH) / near;
+        if (!float.IsFinite(maxSlopeX) || !float.IsFinite(maxSlopeY) || maxSlopeX > 32f || maxSlopeY > 32f)
+            return false;
+
+        float far = MathF.Min(MathF.Max(eye.Far, near + 16f), MathF.Max(16384f, near * 2048f));
+        Transform3D camXform = new(new Basis(x, y, z), from);
+        Projection proj = Projection.CreateFrustum(
+            offset.X - halfW, offset.X + halfW,
+            offset.Y - halfH, offset.Y + halfH,
+            near, far);
+        if (!HasValidFrustumCorners(proj, camXform))
+            return false;
+
+        ViewportSlot slot = EnsureSlot(slotIndex, size, mainViewport);
+        if (slot.Viewport.Size != size) slot.Viewport.Size = size;
+        Camera3D camera = slot.Camera;
         // A water render draws neither water (its shader tests the bit) nor the first-person weapon.
         camera.CullMask = eye.CullMask & ~(DpSurfaceShaderGen.WaterRenderSkipBit | ViewModelRenderFx.RenderLayerBit);
         camera.KeepAspect = Camera3D.KeepAspectEnum.Height;
-        camera.SetFrustum(windowHeight, offset, near, MathF.Max(eye.Far, near + 16f));
-        camera.GlobalTransform = new Transform3D(new Basis(x, y, z), from);
-        _matrix = camera.GetCameraProjection() * new Projection(camera.GlobalTransform.AffineInverse());
-        if (!plane.Rendering)
+        camera.SetFrustum(windowHeight, offset, near, far);
+        camera.GlobalTransform = camXform;
+        _matrix = proj * new Projection(camXform.AffineInverse());
+        if (!slot.Rendering)
         {
-            plane.Rendering = true;
+            slot.Rendering = true;
             if (Net.CameraTrace.Active)
-                GD.Print($"[water] reflection {size} at {plane.Bounds.GetCenter()}");
-            plane.Viewport.RenderTargetUpdateMode = SubViewport.UpdateMode.Always;
+                GD.Print($"[water] reflection slot {slotIndex} {size} at {plane.Bounds.GetCenter()}");
+            slot.Viewport.RenderTargetUpdateMode = SubViewport.UpdateMode.Always;
         }
+        activeSlot = slot;
         return true;
     }
 
-    private List<Vector3> _polygon = new(12), _scratch = new(12);
-
-    private static void Stop(Plane plane)
+    private static bool HasValidFrustumCorners(in Projection proj, in Transform3D camXform)
     {
-        if (!plane.Rendering) return;
-        plane.Rendering = false;
-        if (plane.Viewport is not null && GodotObject.IsInstanceValid(plane.Viewport))
-            plane.Viewport.RenderTargetUpdateMode = SubViewport.UpdateMode.Disabled;
+        Godot.Plane pNear = proj.GetProjectionPlane(Projection.Planes.Near);
+        Godot.Plane pFar = proj.GetProjectionPlane(Projection.Planes.Far);
+        Godot.Plane pLeft = proj.GetProjectionPlane(Projection.Planes.Left);
+        Godot.Plane pRight = proj.GetProjectionPlane(Projection.Planes.Right);
+        Godot.Plane pTop = proj.GetProjectionPlane(Projection.Planes.Top);
+        Godot.Plane pBottom = proj.GetProjectionPlane(Projection.Planes.Bottom);
+        if (pNear.Normal.LengthSquared() < 1e-6f || pFar.Normal.LengthSquared() < 1e-6f
+            || pLeft.Normal.LengthSquared() < 1e-6f || pRight.Normal.LengthSquared() < 1e-6f
+            || pTop.Normal.LengthSquared() < 1e-6f || pBottom.Normal.LengthSquared() < 1e-6f)
+            return false;
+        pNear = camXform * pNear; pFar = camXform * pFar;
+        pLeft = camXform * pLeft; pRight = camXform * pRight;
+        pTop = camXform * pTop; pBottom = camXform * pBottom;
+        return pNear.Intersect3(pLeft, pTop).HasValue
+            && pNear.Intersect3(pLeft, pBottom).HasValue
+            && pNear.Intersect3(pRight, pTop).HasValue
+            && pNear.Intersect3(pRight, pBottom).HasValue
+            && pFar.Intersect3(pLeft, pTop).HasValue
+            && pFar.Intersect3(pLeft, pBottom).HasValue
+            && pFar.Intersect3(pRight, pTop).HasValue
+            && pFar.Intersect3(pRight, pBottom).HasValue;
     }
+
+    private List<Vector3> _polygon = new(12), _scratch = new(12);
 
     // Sutherland-Hodgman against one outward-facing plane (dot(normal, p) - dist <= 0 is inside).
     private static void ClipOutward(List<Vector3> polygon, List<Vector3> result, Vector3 normal, float dist)
@@ -346,10 +521,10 @@ public sealed partial class WaterRenderer : Node
     private void Scan()
     {
         _scannedGeneration = ShadowSettings.WorldCellGeneration;
-        foreach (Plane plane in _planes)
-            if (plane.Viewport is not null && GodotObject.IsInstanceValid(plane.Viewport)) plane.Viewport.QueueFree();
+        StopAllSlots();
         _planes.Clear();
         _applied = false;
+        ActiveMapHasPlanes = false;
 
         foreach (GeometryInstance3D cell in ShadowSettings.WorldCells())
         {
@@ -410,6 +585,7 @@ public sealed partial class WaterRenderer : Node
                 mesh.SurfaceSetMaterial(surface, own);
             }
         }
+        ActiveMapHasPlanes = _planes.Count > 0;
     }
 
     private float Cvar(string name, float fallback)

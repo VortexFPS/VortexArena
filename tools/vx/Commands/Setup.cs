@@ -265,7 +265,12 @@ internal static class Setup
         if (!File.Exists(lockPath)) return false;
         try
         {
-            int pinned = JsonNode.Parse(File.ReadAllText(lockPath))!["packs"]!.AsObject().Count;
+            var manifest = JsonNode.Parse(File.ReadAllText(lockPath))!;
+            if (manifest["runtime_models"] is JsonObject models)
+                foreach (var map in models)
+                    foreach (var file in map.Value!.AsObject())
+                        if (!File.Exists(Path.Combine(dir, file.Key))) return true;
+            int pinned = manifest["packs"]!.AsObject().Count;
             int have = Directory.Exists(dir) ? Directory.GetFiles(dir, "*.pk3").Length : 0;
             return have < pinned;
         }

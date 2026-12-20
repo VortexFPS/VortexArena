@@ -42,6 +42,46 @@ public sealed class EntityDict
     }
 
     /// <summary>
+    /// Convert the BSP entity lump (a list of key/value dicts) into the <see cref="EntityDict"/> list the
+    /// <see cref="GameWorld"/> constructor takes, so the server's spawn loop (QC the entity-lump →
+    /// spawnfunc_CLASSNAME) mints the map's spawn points, jump-pads, items, doors, etc. Origin/angles are
+    /// parsed into the struct's first-class fields (the world reads them there); every key (incl. origin/angles)
+    /// is also kept in <see cref="EntityDict.Fields"/> for the generic spawnfunc field reads.
+    /// </summary>
+    public static List<EntityDict> FromBsp(VortexArena.Formats.Bsp.BspData bsp)
+    {
+        var list = new List<EntityDict>(bsp.Entities.Count);
+        foreach (IReadOnlyDictionary<string, string> dict in bsp.Entities)
+        {
+            if (!dict.TryGetValue("classname", out string? cls) || string.IsNullOrEmpty(cls))
+                continue;
+            var ed = new EntityDict
+            {
+                ClassName = cls,
+                Origin = ParseVec(dict, "origin"),
+                Angles = ParseVec(dict, "angles"),
+            };
+            foreach (KeyValuePair<string, string> kv in dict)
+                ed.Fields[kv.Key] = kv.Value;
+            list.Add(ed);
+        }
+        return list;
+    }
+
+    private static Vector3 ParseVec(IReadOnlyDictionary<string, string> f, string key)
+    {
+        if (!f.TryGetValue(key, out string? s) || string.IsNullOrWhiteSpace(s))
+            return Vector3.Zero;
+        string[] p = s.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+        if (p.Length < 3) return Vector3.Zero;
+        return new Vector3(ParseF(p[0]), ParseF(p[1]), ParseF(p[2]));
+    }
+
+    private static float ParseF(string s)
+        => float.TryParse(s, System.Globalization.NumberStyles.Float,
+            System.Globalization.CultureInfo.InvariantCulture, out float v) ? v : 0f;
+
+    /// <summary>
     /// Convert a <see cref="VmapDocument"/>'s entities into the spawn dictionaries <see cref="GameWorld"/>
     /// feeds to <c>SpawnFuncs</c> — identical contract to the BSP entity lump and editor playtest reconcile.
     /// </summary>

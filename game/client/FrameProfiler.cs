@@ -409,6 +409,8 @@ public partial class FrameProfiler : CanvasLayer
         int cPrims = RenderingServer.ViewportGetRenderInfo(vpRid, RenderingServer.ViewportRenderInfoType.Canvas, RenderingServer.ViewportRenderInfo.PrimitivesInFrame);
         int cObjs = RenderingServer.ViewportGetRenderInfo(vpRid, RenderingServer.ViewportRenderInfoType.Canvas, RenderingServer.ViewportRenderInfo.ObjectsInFrame);
         GD.Print($"[GpuPasses f={f}] rcpu={rcpu:F2}ms rgpu={rgpu:F2}ms | 3D(draws={vDraws} objs={vObjs} prims={vPrims}) shadow(draws={sDraws}) 2D(draws={cDraws} objs={cObjs} prims={cPrims}) | dlights={DpDynamicLightBuffer.LastCount} unshaded={DpDynamicLightBuffer.UnshadedActive} portals={PortalRenderer.ActiveExitViewsQuake.Count} water={WaterRenderer.ActiveRenderedPlanes}");
+        if (f == 240 && GetTree()?.Root is { } treeRoot)
+            DumpDrawCensus(treeRoot);
         RenderingServer.CallOnRenderThread(Callable.From(() =>
         {
             RenderingDevice? rd = RenderingServer.GetRenderingDevice();
@@ -436,6 +438,58 @@ public partial class FrameProfiler : CanvasLayer
             sb.Append($"\n  TOTAL                                            gpu={(endGpu - baseGpu) / 1000.0,7:F2}ms cpu={(endCpu - baseCpu) / 1000.0,7:F2}ms");
             GD.Print(sb.ToString());
         }));
+    }
+
+    private static void DumpDrawCensus(Node root)
+    {
+        var sb = new System.Text.StringBuilder();
+        var visByParent = new Dictionary<string, (int Nodes, int Surfs)>(StringComparer.Ordinal);
+        int visMesh = 0, visSurf = 0, visMm = 0, visMmInst = 0;
+        var vps = new List<SubViewport>();
+        var stack = new Stack<Node>();
+        stack.Push(root);
+        while (stack.Count > 0)
+        {
+            Node n = stack.Pop();
+            if (n is SubViewport sv) vps.Add(sv);
+            if (n is MeshInstance3D mi && mi.IsVisibleInTree() && mi.Mesh is { } m)
+            {
+                int sc = m.GetSurfaceCount();
+                visMesh++;
+                visSurf += sc;
+                string key = mi.GetParent() is { } par
+                    ? (par.Name.ToString().StartsWith("Entity_", StringComparison.Ordinal) ? "EntityNode/" + mi.Name : par.Name + "/" + mi.Name)
+                    : mi.Name.ToString();
+                if (key.StartsWith("Geometry_", StringComparison.Ordinal) || key.Contains("/Geometry_")) key = "WorldCell";
+                else if (key.Contains("PvsStream_")) key = "PvsStream";
+                visByParent.TryGetValue(key, out var cur);
+                visByParent[key] = (cur.Nodes + 1, cur.Surfs + sc);
+            }
+            else if (n is MultiMeshInstance3D mmi && mmi.IsVisibleInTree() && mmi.Multimesh is { } mm)
+            {
+                int cnt = RenderingServer.MultimeshGetVisibleInstances(mm.GetRid());
+                if (cnt < 0) cnt = mm.InstanceCount;
+                if (cnt > 0) { visMm++; visMmInst += cnt; }
+            }
+            for (int i = n.GetChildCount() - 1; i >= 0; i--)
+                stack.Push(n.GetChild(i));
+        }
+        sb.Append($"[DrawCensus] visMesh={visMesh} ({visSurf} surfs) visMM={visMm} ({visMmInst} insts) subVPs={vps.Count}");
+        foreach (SubViewport sv in vps)
+        {
+            Rid rid = sv.GetViewportRid();
+            int dr = RenderingServer.ViewportGetRenderInfo(rid, RenderingServer.ViewportRenderInfoType.Visible, RenderingServer.ViewportRenderInfo.DrawCallsInFrame);
+            int ob = RenderingServer.ViewportGetRenderInfo(rid, RenderingServer.ViewportRenderInfoType.Visible, RenderingServer.ViewportRenderInfo.ObjectsInFrame);
+            int pr = RenderingServer.ViewportGetRenderInfo(rid, RenderingServer.ViewportRenderInfoType.Visible, RenderingServer.ViewportRenderInfo.PrimitivesInFrame);
+            int sh = RenderingServer.ViewportGetRenderInfo(rid, RenderingServer.ViewportRenderInfoType.Shadow, RenderingServer.ViewportRenderInfo.DrawCallsInFrame);
+            sb.Append($"\n  SubVP '{sv.Name}' size={sv.Size} mode={sv.RenderTargetUpdateMode} msaa={sv.Msaa3D} shadAtlas={sv.PositionalShadowAtlasSize} 3D(draws={dr} objs={ob} prims={pr}) shad={sh}");
+        }
+        var top = new List<KeyValuePair<string, (int Nodes, int Surfs)>>(visByParent);
+        top.Sort((a, b) => b.Value.Surfs.CompareTo(a.Value.Surfs));
+        sb.Append("\n  Top visible MeshInstance3D groups:");
+        for (int i = 0; i < Math.Min(15, top.Count); i++)
+            sb.Append($"\n    {top[i].Value.Surfs,4} surfs ({top[i].Value.Nodes,3} nodes)  {top[i].Key}");
+        GD.Print(sb.ToString());
     }
 
     public override void _Process(double delta)

@@ -226,6 +226,7 @@ public static class MapLoader
     public sealed class PreparedWorldGeometry
     {
         internal readonly bool Deluxe;
+        internal readonly IReadOnlySet<int> SeparateSubmodels;
         internal readonly List<int> PortalFaces;
         internal readonly Dictionary<int, List<int>> CameraFaces;
         internal readonly List<int> DecorFaces;
@@ -249,6 +250,7 @@ public static class MapLoader
 
         internal PreparedWorldGeometry(
             bool deluxe,
+            IReadOnlySet<int> separateSubmodels,
             List<int> portalFaces,
             Dictionary<int, List<int>> cameraFaces,
             List<int> decorFaces,
@@ -268,6 +270,7 @@ public static class MapLoader
             PackedSurfaceData[]? prepackedSurfaces = null)
         {
             Deluxe = deluxe;
+            SeparateSubmodels = separateSubmodels;
             PortalFaces = portalFaces;
             CameraFaces = cameraFaces;
             DecorFaces = decorFaces;
@@ -437,7 +440,10 @@ public static class MapLoader
         Dictionary<int, int> cameraOwners = CameraFaceOwners(bsp, includeEmbeddedMonitors);
         var cameraFaces = new Dictionary<int, List<int>>();
         var decorFaces = new List<int>();
-        bool[]? dropFace = BuildDroppedFaceMask(bsp, droppedSubmodels);
+        // Keep entity-owned faces out of prepared cells and occluders just as in the inline path.
+        var (excluded, separate) = MapEntityFilter.SplitEntitySubmodels(
+            bsp, droppedSubmodels, VortexArena.Net.BrushSnapshot.UsesPose);
+        bool[]? dropFace = BuildDroppedFaceMask(bsp, excluded);
         bool deluxe = EffectiveDeluxemapped(bsp, assets, mapName);
 
         for (int fi = 0; fi < bsp.Faces.Length; fi++)
@@ -589,7 +595,7 @@ public static class MapLoader
         }
 
         return new PreparedWorldGeometry(
-            deluxe, portalFaces, cameraFaces, decorFaces,
+            deluxe, separate, portalFaces, cameraFaces, decorFaces,
             occVerts, occIndices, atlas, pvs, faceClusters, cellSize, cellClusters, cells,
             precoalesced, coalescedCount, Math.Max(0, mergeBelow),
             prepackedCellOrder, prepackedKeys, prepackedSurfaces);
@@ -728,7 +734,8 @@ public static class MapLoader
         var root = new Node3D { Name = "Map" };
 
         bool usePrepared = preparedGeometry is not null && !PieceBuild && SharedLightmapAtlases is null
-            && (separateSubmodels is null || separateSubmodels.Count == 0);
+            && (separateSubmodels is null ? preparedGeometry.SeparateSubmodels.Count == 0
+                : preparedGeometry.SeparateSubmodels.SetEquals(separateSubmodels));
 
         List<int> portalFaces;
         Dictionary<int, List<int>> cameraFaces;
@@ -1054,7 +1061,8 @@ public static class MapLoader
                     missingKeys.Add(key);
             }
 
-            if (missingKeys.Count >= 8)
+            // Resolving a missing material can itself create textures, including cubemaps.
+            if (missingKeys.Count >= 8 && assets.SupportsParallelTextureUploads)
             {
                 var parallelMats = new Material?[missingKeys.Count];
                 System.Threading.Tasks.Parallel.For(0, missingKeys.Count, i =>
@@ -1249,8 +1257,8 @@ public static class MapLoader
         return root;
     }
 
-    /// <summary>Mesh for a scripted inline entity, in the BSP model's local coordinates.</summary>
-    internal static MeshInstance3D? BuildInlineMapModel(BspData bsp, AssetSystem assets, string mapName, int modelIndex)
+    /// <summary>Shared mesh in the BSP model's local coordinates. Apply the entity pose exactly once.</summary>
+    internal static ArrayMesh? BuildInlineMapModel(BspData bsp, AssetSystem assets, string mapName, int modelIndex)
     {
         BspModel model = bsp.Models[modelIndex];
         var surfaces = new Dictionary<SurfaceKey, SurfaceBuilder>();
@@ -1282,12 +1290,14 @@ public static class MapLoader
                 withColor: key.LightmapIndex == VertexLitKey || (assets.DarkPlacesRules && !lightmapped));
             mesh.SurfaceSetMaterial(mesh.GetSurfaceCount() - 1, ResolveSurfaceMaterial(bsp, assets, key, mapName, deluxe));
         }
-        return mesh.GetSurfaceCount() == 0 ? null : new MeshInstance3D
-        {
-            Mesh = mesh,
-            CastShadow = GeometryInstance3D.ShadowCastingSetting.Off,
-        };
+        return mesh.GetSurfaceCount() == 0 ? null : mesh;
     }
+
+    internal static MeshInstance3D InlineInstance(ArrayMesh mesh) => new()
+    {
+        Mesh = mesh,
+        CastShadow = GeometryInstance3D.ShadowCastingSetting.Off,
+    };
 
     // ---- Warpzone / portal surfaces (the see-through portal "window" meshes) ----------------------------------
 
@@ -1540,7 +1550,32 @@ public static class MapLoader
             if (cameraModel != 0)
                 mi.SetMeta("wz_camera_model", cameraModel);
             else if (kv.Key.Brush > 0)
-                mi.SetMeta("wz_brush", "*" + kv.Key.Brush);
+            {
+                string brushModel = "*" + kv.Key.Brush;
+                mi.SetMeta("wz_brush", brushModel);
+                // Carry authored warpzone_fadestart / warpzone_fadeend keys (e.g. space-elevator 800/1200,
+                // geoplanetary 1400/1600, runningman 1000/1200) so PortalRenderer skips distant portal renders.
+                if (bsp.Entities is { Count: > 0 })
+                {
+                    for (int ei = 0; ei < bsp.Entities.Count; ei++)
+                    {
+                        var ent = bsp.Entities[ei];
+                        if (ent.TryGetValue("model", out string? em) && em == brushModel
+                            && ent.TryGetValue("classname", out string? cn) && cn == "trigger_warpzone")
+                        {
+                            if (ent.TryGetValue("warpzone_fadestart", out string? fsS)
+                                && float.TryParse(fsS, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out float fsV)
+                                && fsV > 0f)
+                                mi.SetMeta("wz_fadestart", fsV);
+                            if (ent.TryGetValue("warpzone_fadeend", out string? feS)
+                                && float.TryParse(feS, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out float feV)
+                                && feV > 0f)
+                                mi.SetMeta("wz_fadeend", feV);
+                            break;
+                        }
+                    }
+                }
+            }
             portalsRoot.AddChild(mi);
             built++;
         }

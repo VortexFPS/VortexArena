@@ -141,6 +141,26 @@ public static class ModelTint
             hasColor ? pants : Black);
     }
 
+    /// <summary>Cached-list, change-gated overload of <see cref="ApplyColormap(Node,int)"/> for per-frame
+    /// callers (CTF flags): avoids walking the Godot child tree or pushing unchanged uniforms every frame.</summary>
+    public static void ApplyColormap(IReadOnlyList<MeshInstance3D> meshes, int colormap, ref TintCache cache)
+    {
+        ColormapColors(colormap, out Color shirt, out Color pants, out bool hasColor);
+        Color glow = hasColor ? pants : White;
+        Color s = hasColor ? shirt : Black;
+        Color p = hasColor ? pants : Black;
+        ulong firstId = meshes.Count > 0 ? meshes[0].GetInstanceId() : 0;
+        if (cache.Valid && cache.MeshCount == meshes.Count && cache.FirstMeshId == firstId
+            && cache.Colormod == White && cache.Glowmod == glow && cache.Shirt == s && cache.Pants == p)
+            return;
+        Apply(meshes, White, glow, s, p);
+        cache = new TintCache
+        {
+            Colormod = White, Glowmod = glow, Shirt = s, Pants = p,
+            MeshCount = meshes.Count, FirstMeshId = firstId, Valid = true,
+        };
+    }
+
     /// <summary>
     /// Port of the GLOWMOD + death-fade + respawn-ghost tail of <c>CSQCPlayer_ModelAppearance_Apply</c>
     /// (csqcmodel_hooks.qc:331-360). Computes the glowmod from the colormap's low (pants) nibble via the full

@@ -110,6 +110,12 @@ public sealed class AssetSystem
     /// </summary>
     public bool DarkPlacesRules { get; set; }
 
+    // Godot 4.6's dummy texture storage allocates resource IDs on the calling thread,
+    // even in safe render-thread mode. Its slot table is not thread-safe. Check once
+    // here so map-loading workers never have to query the display or render server.
+    internal bool SupportsParallelTextureUploads { get; } =
+        DisplayServer.GetName() != "headless" || RenderingServer.GetRenderingDevice() is not null;
+
     /// <summary>The virtual filesystem this facade reads assets from.</summary>
     public VirtualFileSystem Vfs => _vfs;
 
@@ -2039,7 +2045,12 @@ public sealed class AssetSystem
             // missed wake would strand a worker for the rest of the load. A 20 s ceiling makes the worst case
             // "the pre-pass gave up and the main thread loads it the old way", which is merely slow.
             for (int spins = 0; _predecodedImages.Count >= cap && spins < 20_000; spins++)
+            {
+                // Main has stopped consuming images and is joining this worker.
+                if (VortexArena.Game.Client.BackgroundAssetStreamer.IsShuttingDown)
+                    return;
                 System.Threading.Thread.Sleep(1);
+            }
         }
 
         Image? img = LoadImageFromVpath(vpath, allowPremip: true);

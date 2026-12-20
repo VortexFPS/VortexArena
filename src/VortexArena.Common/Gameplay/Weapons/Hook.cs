@@ -211,7 +211,7 @@ public sealed class Hook : Weapon
             if (st.Hook is null && (st.HookState & HookState.WaitingForRelease) == 0
                 && st.HookRefire < Api.Clock.Time)
             {
-                actor.TakeResource(AmmoType, Primary.Ammo);
+                TakeReserveAmmo(actor, Primary.Ammo);
                 st.HookState |= HookState.Firing | HookState.WaitingForRelease;
             }
         }
@@ -230,7 +230,7 @@ public sealed class Hook : Weapon
 
             // QC: the hook also inhibits health regeneration, but only for 1 second (g_balance_pause_fuel_regen),
             // unless unlimited ammo. PauseRegenFinished gates the player's health/armor/fuel regen tick.
-            bool unlimitedAmmo = actor.UnlimitedAmmo || (actor.Items & (1 << 0)) != 0; // IT_UNLIMITED_AMMO
+            bool unlimitedAmmo = HasUnlimitedAmmo(actor);
             if (!unlimitedAmmo)
                 actor.PauseRegenFinished = MathF.Max(actor.PauseRegenFinished, Api.Clock.Time + PauseFuelRegen);
 

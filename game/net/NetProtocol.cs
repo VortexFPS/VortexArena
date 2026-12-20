@@ -162,7 +162,8 @@ public static class NetProtocol
     /// v34: owner warp rotation with each position ack, input aim in the original room frame.
     /// v35: reliable map warpzone geometry and link changes.
     /// v36: waypoint lookup id and display flags, plus per-viewer radar visibility.
-    public const uint ProtocolVersion = 36;
+    /// v37: render all inline movers from snapshots and honor NonSolidBrush in prediction.
+    public const uint ProtocolVersion = 37;
 
     /// <summary>Ordered, reliable ENet channel — handshake, spawns/removes, notifications, scores.</summary>
     public const int ReliableChannel = 0;

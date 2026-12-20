@@ -39,6 +39,52 @@ public partial class BeamRenderer : Node3D
     private static readonly Random Rng = new();
 
     private Texture2D? _beamTex; // shared glow gradient (built once)
+    private ArrayMesh? _unitRibbonMesh; // shared 1-unit-long cross-ribbon along +X for zero-alloc straight beams
+
+    private sealed class PooledBeam
+    {
+        public MeshInstance3D Node = null!;
+        public StandardMaterial3D Material = null!;
+        public Color BaseColor;
+        public float Age;
+        public float Lifetime;
+        public bool Active;
+    }
+
+    private readonly List<PooledBeam> _beamPool = new();
+    private int _activePooledBeams;
+
+    public override void _Ready() => SetProcess(false);
+
+    public override void _Process(double delta)
+    {
+        if (_activePooledBeams == 0)
+        {
+            SetProcess(false);
+            return;
+        }
+        float dt = (float)delta;
+        int alive = 0;
+        for (int i = 0; i < _beamPool.Count; i++)
+        {
+            PooledBeam b = _beamPool[i];
+            if (!b.Active) continue;
+            b.Age += dt;
+            if (b.Age >= b.Lifetime)
+            {
+                b.Active = false;
+                b.Node.Visible = false;
+                continue;
+            }
+            float t = 1f - b.Age / b.Lifetime;
+            Color c = b.BaseColor;
+            b.Material.AlbedoColor = new Color(c.R, c.G, c.B, c.A * t);
+            alive++;
+        }
+        _activePooledBeams = alive;
+        if (alive == 0)
+            SetProcess(false);
+    }
 
     // =================================================================================================
     //  Public API
@@ -52,11 +98,110 @@ public partial class BeamRenderer : Node3D
     public Node3D? Arc(NVec3 fromQuake, NVec3 toQuake, Color? color = null, float width = 9f, float lifetime = 0.25f)
         => Spawn(BuildJaggedPath(fromQuake, toQuake), color ?? DefaultArcColor, width, lifetime, flicker: true);
 
-    /// <summary>Spawn a straight steady beam (a rail/lightning trunk) between two Quake-space points.</summary>
+    /// <summary>Spawn a straight steady beam (bullet tracer / rail / lightning trunk) between two Quake-space
+    /// points using the pooled unit cross-ribbon (zero per-shot ArrayMesh/Material/Node/Tween allocations).</summary>
     public Node3D? Beam(NVec3 fromQuake, NVec3 toQuake, Color? color = null, float width = 6f, float lifetime = 0.18f)
     {
-        var path = new List<NVec3> { fromQuake, toQuake };
-        return Spawn(path, color ?? DefaultArcColor, width, lifetime, flicker: false);
+        Vector3 a = Coords.ToGodot(fromQuake);
+        Vector3 b = Coords.ToGodot(toQuake);
+        Vector3 seg = b - a;
+        float len = seg.Length();
+        if (len < 1f)
+            return null;
+
+        PooledBeam slot = AcquirePooledBeam();
+        Vector3 x = seg / len;
+        Vector3 upRef = Mathf.Abs(x.Dot(Vector3.Up)) > 0.99f ? Vector3.Forward : Vector3.Up;
+        Vector3 z = x.Cross(upRef).Normalized();
+        Vector3 y = z.Cross(x).Normalized();
+        slot.Node.Transform = new Transform3D(new Basis(x * len, y * width, z * width), a);
+        slot.BaseColor = DisplayFramebuffer.ForEngine(color ?? DefaultArcColor);
+        slot.Material.AlbedoColor = slot.BaseColor;
+        slot.Age = 0f;
+        slot.Lifetime = MathF.Max(0.01f, lifetime);
+        if (!slot.Active)
+        {
+            slot.Active = true;
+            _activePooledBeams++;
+        }
+        slot.Node.Visible = true;
+        if (!IsProcessing())
+            SetProcess(true);
+        return slot.Node;
+    }
+
+    /// <summary>Warmup instance sharing the exact cross-ribbon vertex layout (Vertex + TexUV, no Normal) and
+    /// additive beam <see cref="StandardMaterial3D"/> so the first hitscan tracer or lightning arc never triggers
+    /// a synchronous Vulkan pipeline compile mid-fight.</summary>
+    public Node3D BuildWarmupInstance()
+    {
+        return new MeshInstance3D
+        {
+            Name = "warm_beam",
+            Mesh = GetUnitRibbonMesh(),
+            MaterialOverride = BeamMaterial(DefaultArcColor),
+            CastShadow = GeometryInstance3D.ShadowCastingSetting.Off,
+        };
+    }
+
+    private ArrayMesh GetUnitRibbonMesh()
+    {
+        if (_unitRibbonMesh is not null)
+            return _unitRibbonMesh;
+        // Two crossed quads along +X from 0..1 with width 1 centered on Y and Z (matching CylindricLine.BuildCrossRibbonMesh).
+        var verts = new Vector3[]
+        {
+            new(0f, -0.5f, 0f), new(0f, 0.5f, 0f), new(1f, 0.5f, 0f),
+            new(0f, -0.5f, 0f), new(1f, 0.5f, 0f), new(1f, -0.5f, 0f),
+            new(0f, 0f, -0.5f), new(0f, 0f, 0.5f), new(1f, 0f, 0.5f),
+            new(0f, 0f, -0.5f), new(1f, 0f, 0.5f), new(1f, 0f, -0.5f),
+        };
+        var uvs = new Vector2[]
+        {
+            new(0f, 0f), new(1f, 0f), new(1f, 1f),
+            new(0f, 0f), new(1f, 1f), new(0f, 1f),
+            new(0f, 0f), new(1f, 0f), new(1f, 1f),
+            new(0f, 0f), new(1f, 1f), new(0f, 1f),
+        };
+        var indices = new int[] { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 };
+        var arrays = new Godot.Collections.Array();
+        arrays.Resize((int)Mesh.ArrayType.Max);
+        arrays[(int)Mesh.ArrayType.Vertex] = verts;
+        arrays[(int)Mesh.ArrayType.TexUV] = uvs;
+        arrays[(int)Mesh.ArrayType.Index] = indices;
+        var mesh = new ArrayMesh();
+        mesh.AddSurfaceFromArrays(Mesh.PrimitiveType.Triangles, arrays);
+        GC.KeepAlive(arrays);
+        _unitRibbonMesh = mesh;
+        return mesh;
+    }
+
+    private PooledBeam AcquirePooledBeam()
+    {
+        for (int i = 0; i < _beamPool.Count; i++)
+            if (!_beamPool[i].Active && GodotObject.IsInstanceValid(_beamPool[i].Node))
+                return _beamPool[i];
+        // Cap pool size (recycle oldest active slot under extreme spam).
+        if (_beamPool.Count >= 96)
+        {
+            PooledBeam oldest = _beamPool[0];
+            for (int i = 1; i < _beamPool.Count; i++)
+                if (_beamPool[i].Age > oldest.Age) oldest = _beamPool[i];
+            return oldest;
+        }
+        var mat = BeamMaterial(DefaultArcColor);
+        var mi = new MeshInstance3D
+        {
+            Name = $"BeamPool_{_beamPool.Count}",
+            Mesh = GetUnitRibbonMesh(),
+            MaterialOverride = mat,
+            CastShadow = GeometryInstance3D.ShadowCastingSetting.Off,
+            Visible = false,
+        };
+        AddChild(mi);
+        var slot = new PooledBeam { Node = mi, Material = mat };
+        _beamPool.Add(slot);
+        return slot;
     }
 
     // =================================================================================================

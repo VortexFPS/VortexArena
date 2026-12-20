@@ -379,6 +379,13 @@ public partial class Main : Node
         if (System.Environment.GetEnvironmentVariable("VORTEX_DISABLE_LINUX_EXIT_WORKAROUND") == "1")
             return false;
 
+        // Upstream fix (godotengine/godot#126350) targets Godot 4.9; self-disable automatically once upgraded.
+        var ver = Godot.Engine.GetVersionInfo();
+        int major = ver.TryGetValue("major", out Variant majorV) ? majorV.AsInt32() : 4;
+        int minor = ver.TryGetValue("minor", out Variant minorV) ? minorV.AsInt32() : 6;
+        if (major > 4 || (major == 4 && minor >= 9))
+            return false;
+
         string[] args = OS.GetCmdlineArgs();
         for (int i = 0; i + 1 < args.Length; i++)
         {

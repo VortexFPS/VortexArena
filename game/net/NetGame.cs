@@ -852,6 +852,7 @@ public sealed partial class NetGame : Node3D
                     {
                         var itemWarms = BuildItemWarmupInstances();
                         _deferredGpuWarmNodes.AddRange(itemWarms);
+                        _render.Water.PrepareForGpuWarm(GetViewport(), _deferredGpuWarmNodes);
                         VortexArena.Game.Client.GpuWarmPass.AppendExtraMultiMeshAndTier1Warmups(itemWarms, _deferredGpuWarmNodes);
                     }
                 }
@@ -4242,14 +4243,15 @@ public sealed partial class NetGame : Node3D
                 // eqRoot); full-model DPM rigs render hModel instead, so build vModel too for 3rd-person carried
                 // weapon PSO warm. No redundant WeaponAttachTransform call (Build already handled the rig).
                 ViewModelEquip eqBuilt = ViewModelEquip.Build(_assets, vModel);
-                bool eqHasVModel = false;
                 if (eqBuilt.Model is { } eqRoot)
                 {
+                    // Apply ViewModelRenderFx BEFORE GpuWarmPass so first-person short-depth-range converted
+                    // materials and CastShadow=Off PSOs compile during load instead of on first weapon switch.
+                    ViewModelRenderFx.Apply(eqRoot);
                     weaponWarmRoots.Add(eqRoot);
                     _viewEquipCache[vModel] = (eqRoot, eqBuilt.Attach);
-                    eqHasVModel = !eqBuilt.IsHandRig || _assets.WeaponRigIsInvisibleHand(hModel) == true;
                 }
-                if (!eqHasVModel && _assets.LoadModel(vModel) is { } vRoot)
+                if (_assets.LoadModel(vModel) is { } vRoot)
                     weaponWarmRoots.Add(vRoot);
                 warmed++;
             }
@@ -4264,8 +4266,31 @@ public sealed partial class NetGame : Node3D
 
         if (!_dedicatedSlim)
             foreach (string muzzle in new[] { WeaponFlash.RocketModel, WeaponFlash.BulletModel })
-                if (_assets.LoadModel(muzzle) is { } mRoot)
-                    weaponWarmRoots.Add(mRoot);
+            {
+                // Warm both first-person (NoDepthTest + ViewModelRenderFx) and third-person remote (depth-tested)
+                // muzzle-flash ModelAnimator pipelines during load so the first local or remote shot never compiles.
+                foreach (bool fp in new[] { true, false })
+                {
+                    Node3D? mRoot = null;
+                    if (_assets.LoadMd3(muzzle) is { FrameCount: > 1 } md3)
+                    {
+                        var anim = ModelAnimator.Create(md3, fp ? "WarmFlashFP" : "WarmFlashTP", _assets.Assets);
+                        anim.SetRawFrame(2);
+                        mRoot = anim;
+                    }
+                    else
+                    {
+                        mRoot = _assets.LoadModel(muzzle);
+                    }
+                    if (mRoot is not null)
+                    {
+                        MuzzleFlashModel.ApplyFlashMaterialFx(mRoot, firstPerson: fp);
+                        if (fp) ViewModelRenderFx.Apply(mRoot);
+                        MuzzleFlashModel.SetFlashAlpha(mRoot, 0.75f);
+                        weaponWarmRoots.Add(mRoot);
+                    }
+                }
+            }
 
         if (weaponWarmRoots.Count > 0)
             _deferredGpuWarmNodes.AddRange(weaponWarmRoots);
@@ -4640,6 +4665,37 @@ public sealed partial class NetGame : Node3D
                     && se.Model[0] != '*'
                     && se.Model.IndexOf("player", StringComparison.OrdinalIgnoreCase) < 0)
                     TryAddWarmModel(se.Model);
+            }
+        }
+        // Also warm breakable-entity debris models from the BSP (e.g. solarium's misc_breakablemodel barrels
+        // spawning models/onslaught/gen_gib1/2/3.md3) so the first barrel explosion never compresses textures
+        // or compiles Vulkan pipelines mid-fight.
+        if (_bsp?.Entities is { Count: > 0 } bspEntities)
+        {
+            for (int ei = 0; ei < bspEntities.Count; ei++)
+            {
+                if (!bspEntities[ei].TryGetValue("debris", out string? debrisList) || string.IsNullOrWhiteSpace(debrisList))
+                    continue;
+                foreach (string tok in debrisList.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries))
+                {
+                    if (string.IsNullOrEmpty(tok) || tok[0] == '*'
+                        || tok.IndexOf("player", StringComparison.OrdinalIgnoreCase) >= 0)
+                        continue;
+                    if (seen.Add(tok))
+                    {
+                        try
+                        {
+                            if (_assets.LoadModel(tok) is { } node)
+                            {
+                                list.Add(node);
+                                // Debris gibs fade out via alpha override at end of life.
+                                if (_assets.LoadModel(tok) is { } fadeNode)
+                                    list.Add(VortexArena.Game.Client.GpuWarmPass.AlphaWarm(fadeNode));
+                            }
+                        }
+                        catch { }
+                    }
+                }
             }
         }
         return list;

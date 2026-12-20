@@ -199,6 +199,13 @@ public partial class ClientWorld : Node3D
         public int StaticBatchModelGen;
         public int StaticBatchMatVersion;
         public StaticBatchPartRef[]? StaticBatchParts;
+        // Lazy ModelAnimator promotion for networked multi-frame MD3 props sitting on a static integer frame
+        // (e.g. space-elevator's 22 xonotic_launchpad01.md3 jump pads at frame=2): shares one cached static
+        // ArrayMesh and MultiMesh-batches until/unless Entity.Frame ever moves.
+        public Md3Data? DeferredMorphMd3;
+        public VortexArena.Formats.Sidecars.SkinFile? DeferredMorphSkin;
+        public int DeferredMorphFrame;
+        public MeshInstance3D? DeferredMorphMesh;
     }
     private readonly Dictionary<int, CsqcState> _csqc = new();
 
@@ -456,6 +463,7 @@ public partial class ClientWorld : Node3D
     private LightBudget _lightBudget = null!;
     private CoronaRenderer _coronas = null!;
     private WaterRenderer _water = null!;
+    public WaterRenderer Water => _water;
     private SpawnPointParticles _spawnPointFx = null!;
 
     public override void _Ready()
@@ -1744,6 +1752,11 @@ public partial class ClientWorld : Node3D
             CsqcState st = CsqcStateFor(e);
             RefreshKind(e, st);
 
+            // Promote a lazily-static multi-frame MD3 prop to a full ModelAnimator the first time its networked
+            // frame actually moves (100% animation fidelity while keeping frozen map props MultiMesh-batched).
+            if (st.DeferredMorphMd3 is not null && e.Frame != st.DeferredMorphFrame)
+                PromoteDeferredMorphAnimator(e, node, st);
+
             // Skip purely visual tint/cosmetic/lightprobe passes for PVS-culled non-player entities that have no
             // active effects (no trails/lights to emit or clear). When they re-enter PVS, they refresh on the spot.
             if (!node.EffectiveVisible && !st.IsPlayerModel && e.Effects == 0 && st.Effects.LastEffects == 0 && st.Effects.LoopChannel == 0 && !e.UsingJetpack)
@@ -1800,12 +1813,10 @@ public partial class ClientWorld : Node3D
             {
                 // playtest-bugs #8: the CTF flag banner (banner.tga + banner_shirt.tga) auto-compiles to the
                 // team-colorable PlayerSkinShader with shirt_color defaulting to black (→ the flag reads gray).
-                // Drive the team colormap onto it exactly like a player so the banner shirt-tints red/blue/yellow/
-                // pink (and the glow picks up the team glowmod). Base: flag.colormap |= RENDER_COLORMAPPED
-                // (sv_ctf.qc:1387-1389); the networked team rides Entity.Team (ClientEntityView). NOTE: Entity.Team
-                // is the NUM_TEAM_* color CODE (Red=4/Blue=13/…), but ModelTint.TeamColor wants the colormap low
-                // nibble (1=red..4=pink) — passing the raw code rendered a red flag PINK (TeamColor(4)=pink).
-                ModelTint.ApplyColormap(node, NormalizeTeamColormap((int)e.Team));
+                // Drive the team colormap onto it via the cached mesh list + change-gate so steady CTF frames
+                // do zero tree walks and zero shader-parameter allocations.
+                List<MeshInstance3D> flagMeshes = CsqcModelEffects.GetCachedMeshes(st.Effects, node);
+                ModelTint.ApplyColormap(flagMeshes, NormalizeTeamColormap((int)e.Team), ref st.Effects.Tint);
             }
 
             // Cosmetic add-on layer (csqcmodel_hooks.qc add-ons): the Frozen ice block, the held buff_* glow, and
@@ -2870,15 +2881,33 @@ public partial class ClientWorld : Node3D
         var skin = Assets?.LoadModelSkin(entity.Model, skinIndex: 0);
         if (md3.FrameCount > 1)
         {
+            bool followEntityFrame = _frameDriven.Contains(entity.Index);
+            bool isPlayer = entity.ClassName.Equals("player", StringComparison.OrdinalIgnoreCase)
+                || entity.ClassName == PlayerBody.ClassName;
+            // Static multi-frame MD3 props on a fixed integer frame (e.g. map jump pads with frame="2") start
+            // as a shared cached static MeshInstance3D so they MultiMesh-batch with 0 morph overhead; if their
+            // networked Frame ever changes, PromoteDeferredMorphAnimator swaps in a live ModelAnimator on the spot.
+            if (followEntityFrame && !isPlayer && !IsCtfFlagModel(entity)
+                && float.IsFinite(entity.Frame) && MathF.Floor(entity.Frame) == entity.Frame)
+            {
+                int frameInt = Math.Clamp((int)entity.Frame, 0, md3.FrameCount - 1);
+                MeshInstance3D staticModel = ModelLoader.BuildModel(md3, frameInt, Assets, skin);
+                node.AddChild(staticModel);
+                CsqcState st = CsqcStateFor(entity);
+                st.DeferredMorphMd3 = md3;
+                st.DeferredMorphSkin = skin;
+                st.DeferredMorphFrame = frameInt;
+                st.DeferredMorphMesh = staticModel;
+                return;
+            }
+
             var anim = ModelAnimator.Create(md3, $"anim#{entity.Index}", Assets, skin);
             anim.Entity = entity;
             // Networked entities play their server-computed frame directly (CSQCMODEL_AUTOUPDATE); local
             // (demo) entities fall to the movement-derived clip heuristic in SelectClipFromMovement.
-            anim.FollowEntityFrame = _frameDriven.Contains(entity.Index);
+            anim.FollowEntityFrame = followEntityFrame;
             // Non-local player MD3 models: route the raw frame through the CSQC fallback-frame remap so a model
             // missing the melee/duckwalk anims falls back to a present frame (csqcmodel_hooks.qc:702).
-            bool isPlayer = entity.ClassName.Equals("player", StringComparison.OrdinalIgnoreCase)
-                || entity.ClassName == PlayerBody.ClassName;
             anim.UseFallbackFrame = isPlayer && anim.FollowEntityFrame;
             if (isPlayer)
                 CsqcStateFor(entity).IsPlayerModel = true;
@@ -2902,6 +2931,51 @@ public partial class ClientWorld : Node3D
             }
             node.AddChild(model);
         }
+    }
+
+    private void PromoteDeferredMorphAnimator(Entity entity, EntityNode node, CsqcState st)
+    {
+        Md3Data? md3 = st.DeferredMorphMd3;
+        var skin = st.DeferredMorphSkin;
+        MeshInstance3D? oldMesh = st.DeferredMorphMesh;
+        st.DeferredMorphMd3 = null;
+        st.DeferredMorphSkin = null;
+        st.DeferredMorphMesh = null;
+        if (md3 is null) return;
+
+        // Release any MultiMesh batch ownership before swapping the child mesh out.
+        if (st.StaticBatchParts is { } oldParts)
+        {
+            for (int i = 0; i < oldParts.Length; i++)
+            {
+                if (oldParts[i].HiddenByBatch)
+                {
+                    oldParts[i].HiddenByBatch = false;
+                    oldParts[i].OwnerNode.SetBatchedByMultiMesh(false);
+                }
+            }
+        }
+        st.StaticBatchChecked = false;
+        st.StaticBatchEligible = false;
+        st.StaticBatchParts = null;
+        CsqcModelEffects.InvalidateMeshCache(st.Effects);
+
+        if (oldMesh is not null && GodotObject.IsInstanceValid(oldMesh))
+        {
+            if (oldMesh.GetParent() == node)
+                node.RemoveChild(oldMesh);
+            oldMesh.QueueFree();
+        }
+
+        var anim = ModelAnimator.Create(md3, $"anim#{entity.Index}", Assets, skin);
+        anim.Entity = entity;
+        anim.FollowEntityFrame = true;
+        node.AddChild(anim);
+        anim.SetProcess(false);
+        _animators[entity.Index] = anim;
+        node.BumpModelGeneration();
+        ModelTint.EnableGridLight(anim, true);
+        anim.Advance(0f);
     }
 
     /// <summary>

@@ -1550,7 +1550,32 @@ public static class MapLoader
             if (cameraModel != 0)
                 mi.SetMeta("wz_camera_model", cameraModel);
             else if (kv.Key.Brush > 0)
-                mi.SetMeta("wz_brush", "*" + kv.Key.Brush);
+            {
+                string brushModel = "*" + kv.Key.Brush;
+                mi.SetMeta("wz_brush", brushModel);
+                // Carry authored warpzone_fadestart / warpzone_fadeend keys (e.g. space-elevator 800/1200,
+                // geoplanetary 1400/1600, runningman 1000/1200) so PortalRenderer skips distant portal renders.
+                if (bsp.Entities is { Count: > 0 })
+                {
+                    for (int ei = 0; ei < bsp.Entities.Count; ei++)
+                    {
+                        var ent = bsp.Entities[ei];
+                        if (ent.TryGetValue("model", out string? em) && em == brushModel
+                            && ent.TryGetValue("classname", out string? cn) && cn == "trigger_warpzone")
+                        {
+                            if (ent.TryGetValue("warpzone_fadestart", out string? fsS)
+                                && float.TryParse(fsS, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out float fsV)
+                                && fsV > 0f)
+                                mi.SetMeta("wz_fadestart", fsV);
+                            if (ent.TryGetValue("warpzone_fadeend", out string? feS)
+                                && float.TryParse(feS, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out float feV)
+                                && feV > 0f)
+                                mi.SetMeta("wz_fadeend", feV);
+                            break;
+                        }
+                    }
+                }
+            }
             portalsRoot.AddChild(mi);
             built++;
         }

@@ -600,6 +600,10 @@ public partial class EffectSystem : Node3D
             list.AddRange(FaithfulParticles.BuildWarmupInstances());
         if (Splats is not null)
             list.Add(Splats.BuildWarmupInstance());
+        // Warm BeamRenderer's cross-ribbon additive material (hitscan bullet tracers, lightning arcs, laser beams):
+        // without this the first machinegun/shotgun/vortex shot compiles SYNC[surface+1 draw+1] mid-fight.
+        if (Beams is not null)
+            list.Add(Beams.BuildWarmupInstance());
 
         // (engine-perf 2026-06-16) The gib limbs + brass casings render via the entity feed (cev.process) and are
         // otherwise un-warmed: the first combat death/shot first-instances their (mesh,material) pipeline mid-match

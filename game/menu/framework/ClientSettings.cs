@@ -244,8 +244,8 @@ public static class ClientSettings
         c.Register("r_pvs_cull", "1");
         c.Register("r_bsp_pvs_index", "1", CvarFlags.None,
             "consolidate opaque world surfaces per material/megabatch and stream per-leaf PVS + frustum-culled front-to-back index buffers (0 = legacy 1024-unit cell grid; takes effect at next map load)");
-        c.Register("r_hud_cache", "1", CvarFlags.None,
-            "cache unchanged 2D HUD panels/layers in a dirty-driven transparent SubViewport so static frames skip 2D rasterization");
+        c.Register("r_hud_cache", "-1", CvarFlags.None,
+            "cache unchanged 2D HUD panels/layers in a dirty-driven transparent SubViewport (-1 = auto: software GPUs only, 0 = off, 1 = force on)");
         // (§12.8 A/B) Godot-native occlusion culling — orthogonal to r_pvs_cull, OFF by default (PVS is the
         // shipping path). Eager idempotent register (matches WorldOcclusion's own) so it's a declared cvar.
         c.Register("r_occlusion_cull", "0");
@@ -276,6 +276,8 @@ public static class ClientSettings
         c.Register("cl_portal_update_interval", "1");
         c.Register("cl_portal_msaa", "1");
         c.Register("cl_portal_min_px", "0");
+        c.Register("cl_warpzone_fade", "1", CvarFlags.None,
+            "honor authored warpzone_fadestart/warpzone_fadeend distances on warpzone portals, fading distant windows out and skipping their SubViewport render pass once beyond fadeend (0 = always render at full opacity)");
         // (§12.5) Adaptive world-mesh cell size — scales the spatial split to map size to bound draw calls.
         // adaptive 0 = fixed r_world_cell_size (1024 = today). div ~= cells along the longest axis; min/max clamp.
         c.Register("r_world_cell_adaptive", "0");

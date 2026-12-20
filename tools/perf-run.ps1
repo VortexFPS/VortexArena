@@ -1,6 +1,8 @@
 # perf-run - one-command perf capture + report (the committed successor of _scratch/perf-run.sh).
 #
 #   tools\perf-run.ps1 -Label baseline                        # 35s catharsis + 6 bots on the RELEASE export
+#   tools\perf-run.ps1 -Label se -Preset space-elevator -Secs 40   # 40s space-elevator CTF + 10 bots (portals on)
+#   tools\perf-run.ps1 -Label sol -Preset solarium -Secs 40        # 40s solarium DM + 10 bots (water reflections on)
 #   tools\perf-run.ps1 -Label pvs_off -Cvar "r_pvs_cull 0"    # A/B variant
 #   tools\perf-run.ps1 -Label after -Baseline _scratch\perf_baseline.json   # capture + diff
 #   tools\perf-run.ps1 -Label dbg -DebugBuild                 # run the project via the Godot console binary
@@ -18,6 +20,13 @@
 param(
     [string]$Label = "run",
     [int]$Secs = 35,
+    # Optional named preset that fills Map, Gametype, Bots, and map-specific feature cvars (explicit flags win):
+    #   catharsis       - catharsis/dm, 6 bots
+    #   stormkeep       - stormkeep/dm, 6 bots
+    #   space-elevator  - space-elevator/ctf, 10 bots, cl_portal_render 1, cl_warpzone_fade 1
+    #   solarium        - solarium/dm, 10 bots, r_water 1
+    [ValidateSet("", "catharsis", "stormkeep", "space-elevator", "solarium")]
+    [string]$Preset = "",
     [string]$Map = "catharsis",
     [string]$Gametype = "dm",
     [int]$Bots = 6,
@@ -35,6 +44,33 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+
+# Apply named preset defaults for parameters the caller did not explicitly bind.
+$presetCvars = @()
+switch ($Preset) {
+    "catharsis" {
+        if (-not $PSBoundParameters.ContainsKey("Map"))      { $Map = "catharsis" }
+        if (-not $PSBoundParameters.ContainsKey("Gametype")) { $Gametype = "dm" }
+        if (-not $PSBoundParameters.ContainsKey("Bots"))     { $Bots = 6 }
+    }
+    "stormkeep" {
+        if (-not $PSBoundParameters.ContainsKey("Map"))      { $Map = "stormkeep" }
+        if (-not $PSBoundParameters.ContainsKey("Gametype")) { $Gametype = "dm" }
+        if (-not $PSBoundParameters.ContainsKey("Bots"))     { $Bots = 6 }
+    }
+    "space-elevator" {
+        if (-not $PSBoundParameters.ContainsKey("Map"))      { $Map = "space-elevator" }
+        if (-not $PSBoundParameters.ContainsKey("Gametype")) { $Gametype = "ctf" }
+        if (-not $PSBoundParameters.ContainsKey("Bots"))     { $Bots = 10 }
+        $presetCvars = @("cl_portal_render 1", "cl_warpzone_fade 1")
+    }
+    "solarium" {
+        if (-not $PSBoundParameters.ContainsKey("Map"))      { $Map = "solarium" }
+        if (-not $PSBoundParameters.ContainsKey("Gametype")) { $Gametype = "dm" }
+        if (-not $PSBoundParameters.ContainsKey("Bots"))     { $Bots = 10 }
+        $presetCvars = @("r_water 1")
+    }
+}
 $root = Split-Path -Parent $PSScriptRoot   # repo root (this script lives in tools/)
 $outDir = Join-Path $root "_scratch"
 if (-not (Test-Path $outDir)) { New-Item -ItemType Directory -Path $outDir | Out-Null }
@@ -146,7 +182,7 @@ if ($Scenario -eq "demo") {
                   "--cvar", "g_forced_respawn", "1",
                   "--cvar", "bot_ai_weapon_rotate", "8")
 }
-foreach ($c in $Cvar) {
+foreach ($c in ($presetCvars + $Cvar)) {
     $parts = $c -split "\s+", 2
     if ($parts.Count -eq 2) { $exeArgs += @("--cvar", $parts[0], $parts[1]) }
 }

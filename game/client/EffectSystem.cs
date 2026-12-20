@@ -972,7 +972,7 @@ public partial class EffectSystem : Node3D
     }
 
     /// <summary>
-    /// The parsed effectinfo emitter blocks for a name (raw name, then the registry NetName) — the lookup
+    /// The parsed effectinfo emitter blocks for a name (registry NetName, then the raw name) — the lookup
     /// the PERSISTENT map emitters (func_pointparticles / misc_laser end fx, game/client/MapParticleEmitters
     /// + LaserRenderer) use to configure long-lived <see cref="GpuParticles3D"/> nodes instead of churning a
     /// transient node per frame through <see cref="Spawn(string, NVec3, NVec3, int, Color?)"/>. Loads
@@ -1486,15 +1486,16 @@ public partial class EffectSystem : Node3D
     // the Godot ParticleProcessMaterial.Gravity Y (Godot Y is up; positive gravity should pull down).
     private const float DpGravity = 800f;
 
-    /// <summary>Resolve the parsed emitter list for a name, trying the raw name then the registry NetName.</summary>
+    /// <summary>Resolve the parsed emitter list for a name, honoring the registry mapping before case-insensitive lookup.</summary>
     private IReadOnlyList<EffectInfoEmitter>? LookupInfo(string effectName, Effect? effect)
     {
         if (!Info.Loaded)
             return null;
-        IReadOnlyList<EffectInfoEmitter>? blocks = Info.Get(effectName);
-        if (blocks is null && effect is not null && !string.IsNullOrEmpty(effect.NetName))
-            blocks = Info.Get(effect.NetName);
-        return blocks;
+        // CRYLINK_IMPACT maps to crylink_impactbig. A raw case-insensitive lookup
+        // would silently select crylink_impact, the secondary effect.
+        if (effect is not null && effect.NetName != effectName && Info.Get(effect.NetName) is { } mapped)
+            return mapped;
+        return Info.Get(effectName);
     }
 
     /// <summary>

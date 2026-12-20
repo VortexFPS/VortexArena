@@ -310,6 +310,7 @@ public sealed partial class NetGame : Node3D
     // SHARED by both fire modes (Base indexes ATTACK_FINISHED by [weapon][slot], not by primary/secondary).
     private bool _predictFire = true;
     private float _fireClock;
+    private PredictedElectroBurst _orbFlashes;
     private readonly Dictionary<int, float> _weaponReadyTime = new();
     // Pairs each predicted fire sound with the server's copy of the same shot, so exactly one plays. A networked
     // fire sound from the local player with no predicted partner (every secondary attack, and any shot the refire
@@ -14482,6 +14483,7 @@ public sealed partial class NetGame : Node3D
             // Input is owned elsewhere (in-game menu / console / minigame / quickmenu): drop the edge state and the
             // tap latch so nothing fires on resume (matches SampleInput's in_releaseall edge). The per-weapon ready
             // clock is left intact so a weapon mid-cooldown stays on cooldown across a menu blip.
+            _orbFlashes.Cancel();
             _attackHeld = _attack2Held = false;
             _attackLatch = _attack2Latch = false;
             return;
@@ -14504,6 +14506,7 @@ public sealed partial class NetGame : Node3D
         // server, so the input stream is unaffected — only the local FX skip.
         if (_switchDropLeft >= 0f || _switchRaiseLeft >= 0f)
         {
+            _orbFlashes.Cancel();
             bool a2Drop = BindTable.Attack2Held;
             if (a2Drop && !_attack2Held)
                 _attack2Latch = true;
@@ -14564,10 +14567,24 @@ public sealed partial class NetGame : Node3D
         bool a2 = BindTable.Attack2Held;
         if (a2 && !_attack2Held)
             _attack2Latch = true;
-        bool mgSecondary = ActiveMachinegun(out VortexArena.Common.Gameplay.Machinegun? mg);
-        if (a2 && (!_attack2Held || mgSecondary))
+        int current = _client?.ActiveWeaponId ?? -1;
+        var weapon = current >= 0 && current < Weapons.Count ? Weapons.ById(current) : null;
+        var mg = weapon as Machinegun;
+        // The shooter predicts each flash. Electro has a separate clock for its orb bursts.
+        if (a2 && weapon is Electro electro && !LocalDeadNow())
         {
-            if (SecondaryFiresShot() && !LocalDeadNow()
+            if (_orbFlashes.TryFire(electro, _fireClock, HasAmmoNow(secondary: true)))
+            {
+                _hud?.PulseFire();
+                _viewModel?.Fire();
+            }
+        }
+        else
+        {
+            _orbFlashes.Cancel();
+            bool repeat = mg is not null || (weapon is Crylink cry && !cry.WaitsForRelease(secondary: true));
+            if (a2 && (!_attack2Held || repeat) && SecondaryFiresShot() && !LocalDeadNow()
+                && (weapon is not Crylink || HasAmmoNow(secondary: true))
                 && TryActiveRefire(VortexArena.Common.Gameplay.FireMode.Secondary, out int wid2, out float refire2)
                 && FirePredictReady(wid2))
             {
@@ -14620,17 +14637,6 @@ public sealed partial class NetGame : Node3D
             _burstFlashesLeft--;
             _burstFlashNext += _burstFlashGap;
         }
-    }
-
-    /// <summary>True (with the weapon) when the active weapon is the Machinegun.</summary>
-    private bool ActiveMachinegun(out VortexArena.Common.Gameplay.Machinegun? mg)
-    {
-        mg = null;
-        int wid = _client?.ActiveWeaponId ?? -1;
-        if (wid < 0 || wid >= VortexArena.Common.Gameplay.Weapons.Count)
-            return false;
-        mg = VortexArena.Common.Gameplay.Weapons.ById(wid) as VortexArena.Common.Gameplay.Machinegun;
-        return mg is not null;
     }
 
     /// <summary>
@@ -14686,6 +14692,7 @@ public sealed partial class NetGame : Node3D
             // prediction of the NEXT primary rocket (the fire→detonate→fire combo went silent).
             "devastator" or "minelayer" => false,
             // Machinegun: a burst (mode 1) or a first-shot snipe (mode 0), unless the balance turns it into zoom.
+            "crylink" => Weapons.ById(wid) is Crylink { SecondaryEnabled: true },
             "machinegun" => VortexArena.Common.Gameplay.Weapons.ById(wid) is not VortexArena.Common.Gameplay.Machinegun { ZoomOnSecondary: true },
             // The server chooses between charging and an immediate bouncing rocket. Both modes emit their
             // muzzle effect when the shot actually fires.
@@ -14766,7 +14773,8 @@ public sealed partial class NetGame : Node3D
     /// weapon is ready). Client mirror of the server's <c>ATTACK_FINISHED &lt;= time</c> gate
     /// (<see cref="VortexArena.Common.Gameplay.Weapons.WeaponFireGate"/>) — see <see cref="_weaponReadyTime"/>.</summary>
     private bool FirePredictReady(int weaponId)
-        => !_weaponReadyTime.TryGetValue(weaponId, out float ready) || _fireClock >= ready;
+        => (!_weaponReadyTime.TryGetValue(weaponId, out float ready) || _fireClock >= ready)
+            && (Weapons.ById(weaponId) is not Electro electro || _orbFlashes.PrimaryReady(electro, _fireClock));
 
     /// <summary>Advance the per-weapon predicted-fire clock after a predicted shot, mirroring the server's
     /// ATTACK_FINISHED cadence (WeaponFireGate): if the weapon wasn't firing continuously (its last scheduled shot
@@ -14790,7 +14798,7 @@ public sealed partial class NetGame : Node3D
 
     /// <summary>Whether the active weapon has ammo to fire — else predicting would play phantom shots after the
     /// magazine empties. A remote client reads the inventory and clip from its last owner snapshot.</summary>
-    private bool HasAmmoNow()
+    private bool HasAmmoNow(bool secondary = false)
     {
         if (_client is null || _client.ActiveWeaponId < 0)
             return true;
@@ -14804,12 +14812,24 @@ public sealed partial class NetGame : Node3D
         // yet firing is allowed, so gate on the flag first (same check as Inventory.cs HasWeapon's ammo arm).
         // Without this the weapon-arena Devastator had ammo=False, which silently killed ALL fire prediction —
         // including the legitimate press-edge flash (#24 diagnostic: `ammo=False` was the only failing input).
-        if (p.UnlimitedAmmo || (p.Items & 1) != 0) // bit 0 = QC IT_UNLIMITED_AMMO (common/items/item.qh)
-            return true;
-        float clipLoad = LocalServerPlayer is not null
-            ? p.WeaponState(new WeaponSlot(0)).ClipLoad
-            : _client.LocalWeaponRings.ClipLoad;
-        return clipLoad > 0f || VortexArena.Common.Gameplay.Resources.GetResource(p, w.AmmoType) > 0f;
+        bool unlimited = p.UnlimitedAmmo || (p.Items & (int)ItemFlag.UnlimitedAmmo) != 0;
+        var slot = LocalServerPlayer?.WeaponState(new WeaponSlot(0));
+        float clipLoad = slot?.ClipLoad ?? _client.LocalWeaponRings.ClipLoad;
+        float reserve = VortexArena.Common.Gameplay.Resources.GetResource(p, w.AmmoType);
+        if (w is not (Electro or Crylink))
+            return unlimited || clipLoad > 0f || reserve > 0f;
+
+        float cost = w switch
+        {
+            Electro e => secondary ? e.Secondary.Ammo : e.Primary.Ammo,
+            Crylink c => secondary ? c.Secondary.Ammo : c.Primary.Ammo,
+            _ => 0f,
+        };
+        // Unlimited ammo covers the reserve, but a magazine still has to reload.
+        if ((slot?.ClipSize ?? _client.LocalWeaponRings.ClipSize) > 0f && clipLoad < cost)
+            return false;
+        float required = secondary && w is Electro electro ? electro.SecondaryAmmoRequired : cost;
+        return unlimited || clipLoad >= required || reserve >= required;
     }
 
 #if VA_BOTPLAYER

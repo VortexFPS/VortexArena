@@ -464,6 +464,7 @@ public partial class ClientWorld : Node3D
     private CoronaRenderer _coronas = null!;
     private WaterRenderer _water = null!;
     public WaterRenderer Water => _water;
+    private FrustumProbe _frustumProbe = null!;
     private SpawnPointParticles _spawnPointFx = null!;
 
     public override void _Ready()
@@ -578,7 +579,11 @@ public partial class ClientWorld : Node3D
             HookRope.TextureLoader = _assets.LoadTexture;
         AddChild(HookRope);
 
-        // Central C# frame pump for all 15 child renderers (exact tree order, zero per-child Godot _Process
+        // r_debug_frustum_probe: logs any camera whose frustum Godot's light culler rejects. Inert at 0.
+        _frustumProbe = new FrustumProbe { Name = "FrustumProbe" };
+        AddChild(_frustumProbe);
+
+        // Central C# frame pump for all 16 child renderers (exact tree order, zero per-child Godot _Process
         // native->managed crossings, and ticked AFTER cw.process closes so FrameProfiler stays non-overlapping).
         Effects.SetProcess(false);
         Projectiles.SetProcess(false);
@@ -595,6 +600,7 @@ public partial class ClientWorld : Node3D
         Weather.SetProcess(false);
         PortoPreview.SetProcess(false);
         HookRope.SetProcess(false);
+        _frustumProbe.SetProcess(false);
 
         // Mirror in-process effect emissions (server/local gameplay calling EffectEmitter.Emit) onto the
         // renderer. This is what makes a single-process demo show effects with no network layer present.
@@ -1527,7 +1533,7 @@ public partial class ClientWorld : Node3D
         }
         } // cw.process
 
-        // Pump DpFrame + ClientWorld's 15 child renderers + EffectSystem's 4 sub-renderers OUTSIDE cw.process so
+        // Pump DpFrame + ClientWorld's 16 child renderers + EffectSystem's 4 sub-renderers OUTSIDE cw.process so
         // FrameProfiler.TopLevelNodeScopes never double-counts them, in exact scene-tree order.
         if (VortexArena.Game.Audio.DpNative.Active) DpFrame((float)delta);
         Effects.TickFrame(delta);
@@ -1546,6 +1552,7 @@ public partial class ClientWorld : Node3D
         Weather.TickFrame(delta);
         PortoPreview.TickFrame(delta);
         HookRope.TickFrame(delta);
+        _frustumProbe.TickFrame(delta);
     }
 
     private void DriveChaseBodyAlpha(float delta)

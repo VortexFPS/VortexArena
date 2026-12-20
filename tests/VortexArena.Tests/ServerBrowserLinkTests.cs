@@ -71,6 +71,30 @@ public class ServerBrowserLinkTests
     }
 
     [Fact]
+    public void Dispose_while_replies_stream_in_is_safe_and_poll_after_dispose_is_a_no_op()
+    {
+        // The receive thread loops back into Poll/Receive after every datagram, and Dispose waits for it only 500 ms
+        // before closing the socket. Disposing during a stream of replies gives the close a chance to land mid-loop.
+        // An exception escaping the receive thread would end the test host, so finishing the rounds is the assertion.
+        using var server = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
+        server.Client.ReceiveTimeout = 2000;
+        var serverEp = (IPEndPoint)server.Client.LocalEndPoint!;
+        byte[] noise = MasterServerProtocol.EncodeInfoResponse(new Dictionary<string, string> { ["hostname"] = "flood" });
+        for (int round = 0; round < 20; round++)
+        {
+            var browser = new ServerBrowserLink();
+            browser.Probe(serverEp);
+            IPEndPoint? client = null;
+            server.Receive(ref client);
+            for (int i = 0; i < 64; i++)
+                server.Send(noise, client);
+            browser.Dispose();
+            browser.Poll();
+            browser.Dispose(); // idempotent
+        }
+    }
+
+    [Fact]
     public void Dispose_without_traffic_returns_promptly()
     {
         var browser = new ServerBrowserLink();

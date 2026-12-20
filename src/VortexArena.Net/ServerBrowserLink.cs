@@ -53,6 +53,10 @@ public sealed class ServerBrowserLink : IDisposable
             }
             catch (SocketException) { } // e.g. ICMP port unreachable, receive timeout, or EINTR
             catch (ObjectDisposedException) { return; }
+            // Dispose waits only 500 ms for this thread, so while replies are still streaming in it can close the
+            // socket mid-iteration. UdpClient.Dispose nulls its socket, so Client.Poll or Receive then throws
+            // NullReferenceException, and an exception escaping this background thread would end the process.
+            catch (Exception) when (_disposed) { return; }
         }
     }
 

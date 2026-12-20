@@ -4004,18 +4004,13 @@ public sealed class GameWorld
                 if (e.ClassName != "tdm_team" || e.Cnt == 0)
                     RetirePlaceholder(e);
             }),
-            Ctf ctf => (Action<Entity>?)(e =>
+            Ctf => (Action<Entity>?)(e =>
             {
-                switch (e.ClassName)
-                {
-                    case "item_flag_neutral":
-                        ctf.SpawnNeutralFlag(e.Origin, e.Angles);
-                        break;
-                    case "item_flag_team1" or "item_flag_team2" or "item_flag_team3" or "item_flag_team4":
-                        ctf.SpawnFlag((int)e.Team, e.Origin, e.Angles);
-                        break;
-                }
-                RetirePlaceholder(e);
+                // QC INITPRIO_DROPTOFLOOR runs after all potential platforms have spawned.
+                if (e.ClassName is "item_flag_neutral" or "item_flag_team1" or "item_flag_team2" or "item_flag_team3" or "item_flag_team4")
+                    _pendingFlags.Add(e);
+                else
+                    RetirePlaceholder(e);
             }),
             Domination dom => e =>
             {
@@ -5242,8 +5237,11 @@ public sealed class GameWorld
     /// <summary>Map weapon pickups after gametype filtering and spawn-function processing.</summary>
     public ulong MapWeaponBits { get; private set; }
 
+    private readonly List<Entity> _pendingFlags = new();
+
     private void SpawnMapEntities()
     {
+        _pendingFlags.Clear();
         MapFog = AuthoredMapInfo?.Fog ?? MapFogSettings.None;
         Cts? cts = GameType as Cts;
         cts?.ClearCourse();
@@ -5307,6 +5305,20 @@ public sealed class GameWorld
                 if (!_unhandledClasses.Contains(cls))
                     _unhandledClasses.Add(cls);
             }
+        }
+        if (GameType is Ctf ctf)
+        {
+            foreach (Entity flag in _pendingFlags)
+            {
+                ctf.SpawnFlag((int)flag.Team, flag.Origin, flag.Angles, flag.ScaleFactor,
+                    flag.NoAlign || (flag.SpawnFlags & 1) != 0);
+                RetirePlaceholder(flag);
+            }
+            _pendingFlags.Clear();
+            ctf.DelayedInit();
+            // Editor playtest rebuilds must retire the actual triggers along with the map placeholders.
+            _spawnedMapEntities.AddRange(ctf.FlagEntities);
+            _spawnedMapEntities.AddRange(Api.Entities.FindByClass("ctf_captureshield"));
         }
         MapWeaponBits = 0;
         foreach (Entity entity in _spawnedMapEntities)
@@ -5379,6 +5391,7 @@ public sealed class GameWorld
                     before.Add(e);
 
         _mapEntities = entities;
+        (GameType as Ctf)?.ClearMapFlags();
         SpawnMapEntities();
         if (GameType is Race raceMap)
             raceMap.ValidateMapSpawns(MapName);

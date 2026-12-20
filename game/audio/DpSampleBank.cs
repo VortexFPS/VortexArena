@@ -156,8 +156,8 @@ public sealed class DpSampleBank
         try
         {
             if (bytes is null) return;
-            AudioStreamOggVorbis? stream = AudioStreamOggVorbis.LoadFromBuffer(bytes);
-            AudioStreamPlayback? playback = stream?.InstantiatePlayback();
+            using AudioStreamOggVorbis? stream = AudioStreamOggVorbis.LoadFromBuffer(bytes);
+            using AudioStreamPlayback? playback = stream?.InstantiatePlayback();
             if (playback is null)
             {
                 sfx.Publish(sfx.TotalLength);   // silence rather than a channel that waits for ever

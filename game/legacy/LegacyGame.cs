@@ -137,7 +137,6 @@ public partial class LegacyGame : Node
     // The engine commands of this session ("+attack", "impulse", "+showscores", ...). Through a relay: on the
     // Xonotic menu's console the interpreter outlives the session and must not hold it (LegacySessionCommands).
     private readonly LegacySessionCommands _commands = new();
-    private Action<string, IReadOnlyList<string>>? _unknownCommandBefore;
     private bool _shutDown, _failed, _inGame, _loadingDismissed;
     private double _startedAt, _inGameAt = -1, _nextStatus, _autoJoinAfter;
     private double _timedemoStartedAt = -1;

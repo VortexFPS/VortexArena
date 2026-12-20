@@ -1283,9 +1283,18 @@ public sealed partial class Commands
             ctx.Print("Usage:^3 cmd tell <client> <message>");
             return true;
         }
-        Player? target = FindPlayerByNameOrId(ctx.Arg(1));
+        // #0 is the world, even when a host has a zero-based PlayerId. Maps such as Xoylent
+        // listen for invalid tells (teamsay = -1). Never route their contents through chat.
+        Player? target = ctx.Arg(1) == "#0" ? null : FindPlayerByNameOrId(ctx.Arg(1));
         if (target is null)
         {
+            string message = ctx.ArgTail(2);
+            if (message.Length > 0 && !ctx.Caller.IsObserver)
+            {
+                LogicGates.MagicEarProcessAllEars(ctx.Caller, -1, null, message, out bool matched);
+                if (matched)
+                    return true;
+            }
             ctx.Print($"tell: could not find a player matching \"{ctx.Arg(1)}\".");
             return true;
         }

@@ -356,20 +356,19 @@ public sealed partial class Commands
         if (!_choiceState.TryGetValue(p, out var st))
         {
             _choiceState[p] = st = new NotificationChoiceState();
-            // QC's client replicates EVERY notification_CHOICE_* cvar (cfg-seeded default 1); this port's client
-            // skips pushing unset/unchanged ones, so seed the QC default (option A / terse) here. Choices the
-            // client never pushes then resolve to A instead of the zero-init suppress — without this a client who
-            // customized only some choices would have the rest silently suppressed during warmup.
-            st.FillDefault(NotificationChoiceState.OptionA);
+            // QC's client replicates EVERY notification_CHOICE_* cvar from its catalog default (1 = option A
+            // for most choices, 2 = option B for CTF_CAPTURE_{BROKEN,TIME,UNBROKEN}_*); this port's client
+            // skips pushing unset/unchanged ones, so seed each choice's ChoiceDefault here. Choices the
+            // client never pushes then resolve to their QC default instead of zero-init suppress or a flat 1.
+            st.FillDefaultsFromCatalog();
         }
-        int v = int.TryParse(value, System.Globalization.NumberStyles.Integer,
-            System.Globalization.CultureInfo.InvariantCulture, out int parsed)
-            ? parsed : NotificationChoiceState.OptionA;
+        bool parsedOk = int.TryParse(value, System.Globalization.NumberStyles.Integer,
+            System.Globalization.CultureInfo.InvariantCulture, out int parsed);
         foreach (var n in Notifications.All)
         {
             if (n.Type != MsgType.Choice) continue;
             if (cvarName == ChoiceCvarPrefix + NotificationChoiceState.ChoiceCvarName(n))
-                st.Set(n.ChoiceIdx, v);
+                st.Set(n.ChoiceIdx, parsedOk ? parsed : n.ChoiceDefault);
         }
     }
 
@@ -1967,11 +1966,22 @@ public sealed partial class Commands
             int best = _world.Teamplay.AssignBestTeam(caller, _world.Clients.Players);
             caller.Team = oldTeam;
             if (best == Teams.None) { ctx.Print($"invalid team \"{sel}\""); return true; }
-            // QC clientkill.qc:127-131: already on a best team → CENTER_TEAMCHANGE_ALREADYBEST, no countdown.
+            // QC clientkill.qc:121-122: already on a best team → INFO/CENTER_TEAMCHANGE_ALREADYBEST_<TEAM>, no countdown.
             if (best == oldTeam)
             {
                 if (!caller.IsBot)
-                    NotificationSystem.Send(NotifBroadcast.OneOnly, caller, MsgType.Center, "TEAMCHANGE_ALREADYBEST");
+                {
+                    string suffix = TeamSuffix(oldTeam);
+                    if (suffix.Length > 0)
+                    {
+                        NotificationSystem.Send(NotifBroadcast.OneOnly, caller, MsgType.Info, $"TEAMCHANGE_ALREADYBEST_{suffix}");
+                        NotificationSystem.Send(NotifBroadcast.OneOnly, caller, MsgType.Center, $"TEAMCHANGE_ALREADYBEST_{suffix}");
+                    }
+                    else
+                    {
+                        NotificationSystem.Send(NotifBroadcast.OneOnly, caller, MsgType.Center, "TEAMCHANGE_ALREADYBEST");
+                    }
+                }
                 ctx.Print("already on the best team");
                 return true;
             }
@@ -2104,7 +2114,7 @@ public sealed partial class Commands
 
         // Resolve the deploy position from the location specifier. QC WarpZone_crosshair_trace traces from the
         // player's eyes along the view angles (like a hitscan); the death variant guards on this.death_origin!=0.
-        Vector3? pos = WaypointResolveLocation(p, loc);
+        Vector3? pos = WaypointResolveLocation(p, loc, which == WpDeploy.Here);
         if (pos is null) return true; // QC: death variant "if (!this.death_origin) return;" — silently skip
 
         switch (which)
@@ -2157,7 +2167,7 @@ public sealed partial class Commands
     ///         Returns <c>null</c> when zero (not yet set — QC guards <c>if (!this.death_origin) return;</c>).</item>
     /// </list>
     /// </summary>
-    private static Vector3? WaypointResolveLocation(Player p, WpLocation loc)
+    private static Vector3? WaypointResolveLocation(Player p, WpLocation loc, bool includeVisibleTriggers)
     {
         switch (loc)
         {
@@ -2165,18 +2175,15 @@ public sealed partial class Commands
                 return p.Origin;
 
             case WpLocation.Crosshair:
-                // QC WarpZone_crosshair_trace(this): traceline from the player's eyes along their view direction.
-                // The QC version also walks through WarpZones; the port does a plain server trace (no WarpZone
-                // redirect logic — acceptable simplification, as WarpZone awareness would need the warpzone spatial
-                // index the port doesn't expose from the impulse path).
+                // HERE includes visible triggers (e.g. pickups). All three traces follow linked portals.
                 if (Api.Services is not null)
                 {
                     Vector3 eyes = p.Origin + p.ViewOfs;
                     Vector3 aim  = p.ViewAngles != Vector3.Zero ? p.ViewAngles : p.Angles;
                     VortexArena.Common.Math.QMath.AngleVectors(aim, out Vector3 fwd, out _, out _);
                     Vector3 end = eyes + fwd * WeaponFiring.CurrentMaxShotDistance;
-                    var tr = Api.Trace.Trace(eyes, Vector3.Zero, Vector3.Zero, end, MoveFilter.Normal, p);
-                    return tr.EndPos;
+                    var filter = includeVisibleTriggers ? MoveFilter.NormalWithVisibleTriggers : MoveFilter.Normal;
+                    return Api.Trace.TraceLineWarpzone(eyes, end, filter, p).Trace.EndPos;
                 }
                 return p.Origin; // fallback for test/offline context
 
@@ -2205,7 +2212,7 @@ public sealed partial class Commands
     private static void WaypointDeployHelpme(Player p, int team)
     {
         Waypoints.WaypointDef def = Waypoints.WaypointRegistry.Get("Helpme");
-        Waypoints.WaypointSprites.Attach("Helpme", p, false, team, def.Color, def.RadarIcon);
+        Waypoints.WaypointSprites.Attach("Helpme", p, true, team, def.Color, def.RadarIcon);
     }
 
     /// <summary>QC <c>IMPULSE(waypoint_clear[_personal])</c> (server/impulse.qc:496-521): remove the caller's
@@ -3970,6 +3977,15 @@ public sealed partial class Commands
         "yellow" or "3" => Teams.Yellow,
         "pink" or "4" => Teams.Pink,
         _ => Teams.None,
+    };
+
+    private static string TeamSuffix(int team) => team switch
+    {
+        Teams.Red => "RED",
+        Teams.Blue => "BLUE",
+        Teams.Yellow => "YELLOW",
+        Teams.Pink => "PINK",
+        _ => "",
     };
 
     private Player? FindPlayerByName(string name)

@@ -21,7 +21,8 @@ internal sealed class RemoteShowNamesCollision(CollisionWorld world, ModelServic
         _seen.Clear();
         foreach (var (id, state) in colliders)
         {
-            if (string.IsNullOrEmpty(state.Model) || state.Model[0] != '*'
+            if ((state.Flags & NetEntityFlags.NonSolidBrush) != 0
+                || string.IsNullOrEmpty(state.Model) || state.Model[0] != '*'
                 || !models.TryGetModel(state.Model, out ModelService.ModelDef model) || !model.IsBrushModel)
                 continue;
             if (!float.IsFinite(state.Origin.LengthSquared()) || !float.IsFinite(state.Angles.LengthSquared()))

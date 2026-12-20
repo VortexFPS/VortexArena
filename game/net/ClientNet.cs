@@ -321,11 +321,12 @@ public sealed class ClientNet : IDisposable
         public readonly NVec3 ColorMin;
         public readonly NVec3 ColorMax;
         public readonly bool FirstPersonCasing;
+        public readonly MuzzleFlashSource Flash;
         public EffectEvent(Effect? effect, NVec3 origin, NVec3 velocity, int count, NVec3 colorMin, NVec3 colorMax)
             : this(effect, effect?.Name ?? "", origin, velocity, count, colorMin, colorMax) { }
 
         public EffectEvent(Effect? effect, string effectName, NVec3 origin, NVec3 velocity, int count,
-            NVec3 colorMin, NVec3 colorMax, bool firstPersonCasing = false)
+            NVec3 colorMin, NVec3 colorMax, bool firstPersonCasing = false, MuzzleFlashSource flash = default)
         {
             Effect = effect;
             EffectName = effectName;
@@ -335,6 +336,7 @@ public sealed class ClientNet : IDisposable
             ColorMin = colorMin;
             ColorMax = colorMax;
             FirstPersonCasing = firstPersonCasing;
+            Flash = flash;
         }
     }
 
@@ -1965,10 +1967,11 @@ public sealed class ClientNet : IDisposable
             colorMax = ReadColor(ref br);
 
         int count = br.ReadByte(); // __pointparticles is always a point effect → count present
+        var flash = MuzzleFlashSource.Read(ref br, flags);
         if (br.BadRead || string.IsNullOrEmpty(name))
             return;
 
-        EffectReceived?.Invoke(new EffectEvent(null, name, origin, velocity, count, colorMin, colorMax));
+        EffectReceived?.Invoke(new EffectEvent(null, name, origin, velocity, count, colorMin, colorMax, flash: flash));
     }
 
     /// <summary>
@@ -1998,12 +2001,13 @@ public sealed class ClientNet : IDisposable
 
         bool trail = effect is { IsTrail: true };
         int count = trail ? 0 : br.ReadByte();
+        var flash = MuzzleFlashSource.Read(ref br, flags);
         if (br.BadRead)
             return;
 
         bool firstPersonCasing = (flags & EffectNetProtocol.NetFirstPersonCasing) != 0;
         EffectReceived?.Invoke(new EffectEvent(effect, effect?.Name ?? "", origin, velocity, count,
-            colorMin, colorMax, firstPersonCasing));
+            colorMin, colorMax, firstPersonCasing, flash));
     }
 
     // EFF_NET color components are quantized as rint(bound(0,16*c,255)); decode back to the [0,16) float range.

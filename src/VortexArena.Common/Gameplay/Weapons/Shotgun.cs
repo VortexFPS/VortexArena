@@ -257,7 +257,7 @@ public sealed class Shotgun : Weapon
         }
 
         Api.Sound.Play(actor, SoundChannel.WeaponAuto, "weapons/shotgun_fire.wav");
-        EffectEmitter.Emit("SHOTGUN_MUZZLEFLASH", shot.Origin, shot.Dir * 1000f, 1, except: actor);
+        EffectEmitter.EmitWeaponFlash(this, actor, slot, shot);
 
         // Casing eject — QC W_Shotgun_Attack (shotgun.qc:78-83): SpawnCasing when g_casings>=1 (the shotgun
         // shell gate; default 2). The shared seam applies the per-casingtype gate (Shell => >=1) and the QC

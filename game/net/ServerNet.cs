@@ -4715,26 +4715,23 @@ public sealed class ServerNet : IDisposable
         // (arbitrary cheat args, non-canonical impact_<material>) reach REMOTE clients, not just the listen-server
         // in-process mirror.
         Span<byte> body = stackalloc byte[EffectNetProtocol.MaxBodyBytes];
-        if (r.Effect is null)
-        {
-            if (!EffectNetProtocol.TryEncodeByName(body, r, out int bodyLen))
-                return false;
-            w.WriteUShort(EffectNetProtocol.ByNameSentinelId);
-            // body = length-prefixed name string, then the EFF_NET payload (framed together so the reader knows the
-            // record extent from the single bodyLen, like the registered branch).
-            int namePos = ReserveCount(w); // reuse the ushort-length reservation helper for the body length prefix
-            int start = w.Length;
-            w.WriteString(r.EffectName);
-            w.WriteBytes(body.Slice(0, bodyLen));
-            PatchCount(w, namePos, w.Length - start);
-            return true;
-        }
-
-        if (!EffectNetProtocol.TryEncode(body, r, out int regLen, firstPersonCasing))
+        bool byName = r.Effect is null;
+        int length;
+        if (!(byName ? EffectNetProtocol.TryEncodeByName(body, r, out length)
+                     : EffectNetProtocol.TryEncode(body, r, out length, firstPersonCasing)))
             return false;
-        w.WriteUShort(r.Effect.RegistryId);
-        w.WriteUShort(regLen);
-        w.WriteBytes(body.Slice(0, regLen));
+
+        int shooter = r.FlashWeapon is null ? 0 : NetIdForEntity(r.Except);
+        if (shooter > 0)
+            body[12] |= MuzzleFlashSource.Flag; // extraflags immediately after the origin
+        w.WriteUShort(r.Effect?.RegistryId ?? EffectNetProtocol.ByNameSentinelId);
+        int sizePos = w.Length;
+        w.WriteUShort(length + (shooter > 0 ? MuzzleFlashSource.Size : 0));
+        if (byName) w.WriteString(r.EffectName);
+        w.WriteBytes(body.Slice(0, length));
+        if (shooter > 0)
+            new MuzzleFlashSource(shooter, r.FlashWeapon!.RegistryId, r.FlashMode).Write(w);
+        if (byName) PatchCount(w, sizePos, w.Length - sizePos - sizeof(ushort));
         return true;
     }
 

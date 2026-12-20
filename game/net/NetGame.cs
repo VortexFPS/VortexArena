@@ -2641,6 +2641,7 @@ public sealed partial class NetGame : Node3D
             // Third-person carried weapons: build each remote player's held weapon from the asset pipeline
             // (RC6) instead of the gray placeholder box — same v_ model the first-person viewmodel uses.
             _entityView.WeaponModelFactory = BuildWeaponWorldModel;
+            _entityView.FlashModelFactory = BuildFlashModel;
             _entityView.LocalBgmModel = _bgmModels is { } bgmModels ? bgmModels.RendersAlias : null;
             AddChild(_entityView);
             // Publish this frame's proxies before ClientWorld poses and splits their meshes.
@@ -3052,24 +3053,7 @@ public sealed partial class NetGame : Node3D
         // EquipNetworkedWeapon(); the ViewStateProvider feeds the follow/lean/bob sway from the predicted view.
         _viewModel = new ViewModel { Name = "ViewModel", Effects = _render.Effects };
         _viewModel.ViewStateProvider = BuildViewState;
-        // QC W_MuzzleFlash attaches the weapon's m_muzzlemodel (flash.md3 for the Devastator/MineLayer,
-        // uziflash.md3 for the Machinegun/Shotgun; MDL_Null = no model flash for every other weapon) to the
-        // exterior weapon entity at the shot tag. The port equivalent: a path-keyed loader the ViewModel calls on
-        // each Fire() to spawn a fresh flash mesh node at the muzzle socket, gated by the per-weapon MuzzleModelPath
-        // set at equip (MuzzleModelFor). LoadModel returns null when the file is missing, degrading to no flash.
-        if (_assets is not null)
-        {
-            // Flash-model factory: for multi-frame MD3 flash files (flash.md3=30 frames, uziflash.md3=14 frames)
-            // return a ModelAnimator so SpawnMuzzleFlashModel can drive frame+=2 each 0.05 s tick
-            // (QC W_MuzzleFlash_Model_Think). Static/missing models fall back to plain LoadModel.
-            _viewModel.FlashModelFactory = path =>
-            {
-                VortexArena.Formats.Md3.Md3Data? md3 = _assets.LoadMd3(path);
-                if (md3 is not null && md3.FrameCount > 1)
-                    return ModelAnimator.Create(md3, assets: _assets.Assets);
-                return _assets.LoadModel(path);
-            };
-        }
+        _viewModel.FlashModelFactory = BuildFlashModel;
         _camera.AddChild(_viewModel);
         _render.ViewModel = _viewModel;
 
@@ -3625,6 +3609,7 @@ public sealed partial class NetGame : Node3D
         // ok_*) render the h_ HAND RIG itself; invisible-hand IQM rigs render the v_ model attached to the rig's
         // "weapon" bone. ViewModelEquip.Build is the single source of truth for first-person weapon construction.
         VortexArena.Common.Gameplay.Weapon w = VortexArena.Common.Gameplay.Weapons.ById(id);
+        WeaponFlash flash = WeaponFlash.For(w, FireMode.Primary);
         // wr_viewmodel override replaces the model file (vmOverride = "v_<instrument>.md3"); else the static WorldModel.
         string vModel = string.IsNullOrEmpty(vmOverride) ? WeaponVModelPath(w) : "models/weapons/" + vmOverride;
 
@@ -3642,7 +3627,7 @@ public sealed partial class NetGame : Node3D
             {
                 _pendingEquipModel = vModel;
                 ReleaseInstalledEquip();        // the outgoing cached model must not die with the placeholder install
-                _viewModel.SetWeaponPlaceholder(MuzzleEffectFor(w), "tag_shot", MuzzleModelFor(w));
+                _viewModel.SetWeaponPlaceholder(flash.Effect, "shot", flash.Model);
                 _viewModel.Visible = true;
             }
             _equippedWeaponId = int.MinValue;   // not `id`: keep re-entering until the warm lands
@@ -3666,7 +3651,7 @@ public sealed partial class NetGame : Node3D
             if (eq.Model is not null)
                 _viewEquipCache[vModel] = equip;
         }
-        _viewModel.SetWeaponModel(equip.Node, MuzzleEffectFor(w), "tag_shot", equip.Attach, MuzzleModelFor(w));
+        _viewModel.SetWeaponModel(equip.Node, flash.Effect, "shot", equip.Attach, flash.Model);
         _installedEquipModel = equip.Node is not null ? vModel : null;
         // QC wepent.movedir (CL_WeaponEntity_SetModel): the weapon's registered model-local tag_shot offset —
         // the SAME value the server's SetupShot fires from — so the first-person flash spawns at the real
@@ -4010,9 +3995,7 @@ public sealed partial class NetGame : Node3D
             return;
         }
         // F1-B: with a GPU grid bound the gun samples it PER PIXEL through lobe 1, so lobe 2 must contribute
-        // nothing here or the map's light would be counted twice. The muzzle-flash pop ViewModel folds into
-        // lobe 2's ambient still lands on top, which is what we want - it is a transient the grid cannot know
-        // about. Without a GPU grid, fall through to the per-entity CPU sample below (the pre-F1-B path).
+        // nothing here or the map light would be counted twice. Dynamic lights are handled separately.
         if (Client.ModelLighting.HasGrid)
         {
             _viewModel.SetGridLight(true, Vector3.Zero, Vector3.Zero, Vector3.Up);
@@ -4268,7 +4251,7 @@ public sealed partial class NetGame : Node3D
         }
 
         if (!_dedicatedSlim)
-            foreach (string muzzle in new[] { "models/flash.md3", "models/uziflash.md3" })
+            foreach (string muzzle in new[] { WeaponFlash.RocketModel, WeaponFlash.BulletModel })
                 if (_assets.LoadModel(muzzle) is { } mRoot)
                     weaponWarmRoots.Add(mRoot);
 
@@ -4544,46 +4527,6 @@ public sealed partial class NetGame : Node3D
         return set;
     }
 
-    /// <summary>The muzzle-flash effect name for a weapon — the QC <c>m_muzzleeffect</c> attrib of each
-    /// weapon's .qh (e.g. electro.qh:29 EFFECT_ELECTRO_MUZZLEFLASH, devastator.qh:28 EFFECT_ROCKET_MUZZLEFLASH,
-    /// minelayer.qh:30 EFFECT_ROCKET_MUZZLEFLASH, vaporizer.qh:26 EFFECT_VORTEX_MUZZLEFLASH). Defaults to the
-    /// blaster flash (an unregistered name simply yields no flash, never an error).</summary>
-    private static string MuzzleEffectFor(VortexArena.Common.Gameplay.Weapon w) => w.NetName switch
-    {
-        "vortex" or "vaporizer" => "VORTEX_MUZZLEFLASH",
-        "devastator" or "minelayer" => "ROCKET_MUZZLEFLASH",
-        "mortar" => "GRENADE_MUZZLEFLASH",
-        "machinegun" => "MACHINEGUN_MUZZLEFLASH",
-        "electro" => "ELECTRO_MUZZLEFLASH",
-        "crylink" => "CRYLINK_MUZZLEFLASH",
-        "shotgun" => "SHOTGUN_MUZZLEFLASH",
-        "hagar" => "HAGAR_MUZZLEFLASH",
-        "arc" => "ARC_MUZZLEFLASH",
-        "rifle" => "RIFLE_MUZZLEFLASH",
-        "seeker" => "SEEKER_MUZZLEFLASH",
-        "hook" => "HOOK_MUZZLEFLASH",
-        "hlac" => "GREEN_HLAC_MUZZLEFLASH",
-        "fireball" => "FIREBALL_MUZZLEFLASH",
-        _ => "BLASTER_MUZZLEFLASH",
-    };
-
-    /// <summary>
-    /// The muzzle-flash MODEL vpath for a weapon — the QC <c>m_muzzlemodel</c> attrib (each weapon's
-    /// <c>*.qh</c> ATTRIB). Only the weapons that set a non-null <c>m_muzzlemodel</c> attach a model flash:
-    /// Devastator + MineLayer + Overkill RPC (<c>flash.md3</c>) and Machinegun + Shotgun + Overkill HMG/MachineGun
-    /// (<c>uziflash.md3</c>). NOTE: Vortex/Vaporizer DEFINE a <c>VORTEX_MUZZLEFLASH</c>/<c>VAPORIZER_MUZZLEFLASH</c>
-    /// model (nexflash.md3) but their <c>m_muzzlemodel</c> attrib is <c>MDL_Null</c> — they attach NO model flash,
-    /// so they (and the Arc, also <c>MDL_Null</c>) are correctly absent here. Every other weapon is <c>MDL_Null</c>
-    /// and attaches NO model flash (only the particle effect), so this returns <c>""</c> for them (the ViewModel
-    /// skips the model spawn).
-    /// </summary>
-    private static string MuzzleModelFor(VortexArena.Common.Gameplay.Weapon w) => w.NetName switch
-    {
-        "devastator" or "minelayer" or "okrpc" => "models/flash.md3",
-        "machinegun" or "shotgun" or "okhmg" or "okmachinegun" => "models/uziflash.md3",
-        _ => "",
-    };
-
     /// <summary>
     /// Build the third-person world model for a carried weapon id (RC6 — wired into
     /// <see cref="ClientEntityView.WeaponModelFactory"/>). Uses the same <c>v_*</c> model + asset pipeline as
@@ -4596,7 +4539,22 @@ public sealed partial class NetGame : Node3D
             return null;
         VortexArena.Common.Gameplay.Weapon w = VortexArena.Common.Gameplay.Weapons.ById(weaponId);
         string vModel = WeaponVModelPath(w);
-        return string.IsNullOrEmpty(vModel) ? null : _assets.LoadModel(vModel);
+        Node3D? model = string.IsNullOrEmpty(vModel) ? null : _assets.LoadModel(vModel);
+        if (model is not null && WeaponFlash.For(w, FireMode.Primary).Model.Length != 0)
+        {
+            string rig = vModel.Replace("/v_", "/h_").Replace(".md3", ".iqm");
+            if (_assets.LoadExteriorMuzzle(vModel, rig) is { } origin)
+                model.AddChild(new Marker3D { Name = "ExteriorMuzzle", Position = Coords.ToGodot(origin) });
+        }
+        return model;
+    }
+
+    private Node3D? BuildFlashModel(string path)
+    {
+        if (_assets is null) return null;
+        return _assets.LoadMd3(path) is { FrameCount: > 1 } md3
+            ? ModelAnimator.Create(md3, assets: _assets.Assets)
+            : _assets.LoadModel(path);
     }
 
     /// <summary>
@@ -14572,7 +14530,8 @@ public sealed partial class NetGame : Node3D
                 && FirePredictReady(wid2))
             {
                 _hud?.PulseFire();
-                _viewModel?.Fire(); // local muzzle flash for the secondary shot (remote copy stays networked)
+                WeaponFlash flash = WeaponFlash.For(Weapons.ById(wid2), FireMode.Secondary);
+                _viewModel?.Fire(flash.Effect, flash.Model);
                 if (mg is not null && mg.Cvars.Mode == 1 && mg.Cvars.Burst > 0f)
                 {
                     // The remaining burst rounds follow every burst_refire; the next burst can start only after
@@ -14666,7 +14625,7 @@ public sealed partial class NetGame : Node3D
     /// Whether the active weapon's SECONDARY fire emits a projectile/hitscan shot (so it should pop a local
     /// muzzle flash, Base <c>W_MuzzleFlash</c> per shot) rather than a non-shot action (zoom / melee / mode
     /// toggle) that has no flash. Conservative: excludes the stock weapons whose secondary is a zoom (Vortex /
-    /// Vaporizer / Rifle) or a melee (Shotgun), and the Blaster/Hook whose secondary isn't a barrel shot; every
+    /// Vaporizer / Rifle) or a melee (Shotgun), and the Blaster whose secondary isn't a barrel shot; every
     /// other weapon's secondary is a real shot. Listen-server resolves nothing special — pure name gate.
     /// </summary>
     private bool SecondaryFiresShot()
@@ -14679,7 +14638,7 @@ public sealed partial class NetGame : Node3D
         {
             "vortex" or "vaporizer" or "rifle" => false, // secondary = zoom
             "shotgun" => false,                           // secondary = melee (no muzzle)
-            "blaster" or "hook" => false,                 // secondary isn't a barrel shot
+            "blaster" => false,                          // secondary isn't a barrel shot
             // Remote DETONATE, not a shot: Base wr_think fire&2 just flags the live rockets/mines (no
             // W_MuzzleFlash, no weapon_prepareattack — ATTACK_FINISHED is NOT bumped). Treating it as a shot
             // popped a phantom flash AND advanced the shared client ready clock, which then swallowed the
@@ -15398,6 +15357,8 @@ public sealed partial class NetGame : Node3D
             Basis basis = _camera.GlobalBasis;
             origin += Coords.ToQuake(-basis.Z * offset.X - basis.X * offset.Y + basis.Y * offset.Z);
         }
+        if (e.Flash.ShooterId > 0)
+            _entityView?.Flash(e.Flash);
         _render.OnEffect(name, origin, e.Velocity, Math.Max(1, e.Count), tint);
     }
 

@@ -139,7 +139,7 @@ public sealed class Minelayer : Weapon
         QMath.AngleVectors(actor.Angles, out Vector3 forward, out _, out _);
         ShotInfo shot = WeaponFiring.SetupShot(actor, forward, new Vector3(-4, -4, -4), new Vector3(4, 4, 4), recoil: 5f);
         // W_MuzzleFlash(thiswep, ...) — Base emits EFFECT_ROCKET_MUZZLEFLASH (minelayer.qc:310).
-        EffectEmitter.Emit("ROCKET_MUZZLEFLASH", shot.Origin, shot.Dir * 1000f, 1, except: actor);
+        EffectEmitter.EmitWeaponFlash(this, actor, slot, shot);
 
         Entity mine = Api.Entities.Spawn();
         mine.ClassName = "mine";

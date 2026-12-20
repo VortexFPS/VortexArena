@@ -25,6 +25,7 @@ public sealed class ViewEntityRenderer
 
     /// <summary>Builds the world model for a weapon registry id (host-wired to the asset pipeline). Null → placeholder.</summary>
     public Func<int, Node3D?>? WeaponModelFactory { get; set; }
+    public Func<string, Node3D?>? FlashModelFactory { get; set; }
 
     /// <summary>The hand offset (Godot local space, relative to the player's posed frame) the weapon sits at.</summary>
     public Vector3 HandOffset { get; set; } = new(6f, 36f, -18f);
@@ -41,6 +42,8 @@ public sealed class ViewEntityRenderer
         public Node3D Holder = null!;  // posed to the player frame each Update
         public Node3D? Model;          // the built weapon model child (offset by HandOffset + the switch dip)
         public int WeaponId = int.MinValue;
+        public readonly MuzzleFlashModel Flash = new();
+        public Node3D? Muzzle;
         public float LastAlpha = float.NaN; // last applied render alpha (QC exteriorweaponentity.alpha)
 
         // [#34] Hand-tag attachment (QC CL_ExteriorWeaponentity_Think: gettagindex "tag_weapon" else
@@ -76,6 +79,18 @@ public sealed class ViewEntityRenderer
     private static readonly StringName s_tagWeaponName = "tag_weapon";
 
     public ViewEntityRenderer(ClientWorld render) => _render = render;
+
+    /// <summary>Use the actual attack. A late packet must never flash the replacement gun.</summary>
+    public void Flash(in MuzzleFlashSource source)
+    {
+        if (source.ShooterId <= 0 || (uint)source.WeaponId >= Weapons.Count
+            || !_held.TryGetValue(source.ShooterId, out Held? held) || held.WeaponId != source.WeaponId
+            || held.Muzzle is not { } socket || !GodotObject.IsInstanceValid(socket) || !socket.IsVisibleInTree())
+            return;
+
+        WeaponFlash flash = WeaponFlash.For(Weapons.ById(source.WeaponId), source.Mode);
+        held.Flash.Play(socket, FlashModelFactory, flash.Model, firstPerson: false);
+    }
 
     /// <summary>
     /// Update (or create) the weapon view-entity for <paramref name="e"/>: a player shows its
@@ -162,10 +177,12 @@ public sealed class ViewEntityRenderer
         if (h.WeaponId != key)
         {
             h.WeaponId = key;
+            h.Flash.Clear();
             FreeChildren(h.Holder);
             Node3D? model = WeaponModelFactory?.Invoke(s.Kind == NetEntityKind.ViewModel ? weaponId : displayWeaponId);
             model ??= Placeholder();
             h.Model = model;
+            h.Muzzle = playerHeld ? model.GetNodeOrNull<Node3D>("ExteriorMuzzle") : null;
             if (GodotObject.IsInstanceValid(h.Holder))
             {
                 model.Position = h.RestOffset;
@@ -533,6 +550,7 @@ public sealed class ViewEntityRenderer
     // always were. MD3 holders keep the per-build dispose.
     private static void DisposeOwnedMeshes(Node n)
     {
+        if (n is ModelAnimator) return; // transient flash owns and disposes its own morph mesh
         if (n is MeshInstance3D mi && mi.Mesh is Mesh m)
         {
             mi.Mesh = null;

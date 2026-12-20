@@ -100,6 +100,17 @@ public sealed partial class ClientEntityView : Node
         set => _viewEntities.WeaponModelFactory = value;
     }
 
+    internal Func<string, Node3D?>? FlashModelFactory
+    {
+        set => _viewEntities.FlashModelFactory = value;
+    }
+
+    internal void Flash(in MuzzleFlashSource source)
+    {
+        if (source.ShooterId != _net.LocalNetId)
+            _viewEntities.Flash(source);
+    }
+
     internal Func<int, bool>? LocalBgmModel { get; set; }
     internal bool ShowLocalBody { get; set; }
     internal NVec3? LocalBodyOrigin { get; set; }

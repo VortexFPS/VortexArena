@@ -371,6 +371,10 @@ public sealed class AssetLoader
         return offset;
     }
 
+    public System.Numerics.Vector3? LoadExteriorMuzzle(string visual, string rig)
+        => VortexArena.Formats.MuzzleTag.ExteriorShotOrigin(
+            TryLoadMuzzleModel(AssetPaths.Normalize(visual)), TryLoadMuzzleModel(AssetPaths.Normalize(rig)));
+
     /// <summary>Parse a model into a <see cref="VortexArena.Formats.MuzzleTag.Model"/>, or <c>None</c> on any
     /// failure (empty key, missing file, unparsable) — so one model's absence never nulls the muzzle result.</summary>
     private VortexArena.Formats.MuzzleTag.Model TryLoadMuzzleModel(string key)

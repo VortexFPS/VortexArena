@@ -992,16 +992,8 @@ public static class IqmBuilder
     /// <summary>
     /// Replace characters Godot forbids in node/bone names — the NodePath separators <c>: / @ %</c> and the
     /// dot — with underscores, so a bone name can be embedded verbatim in an animation track sub-path
-    /// (<c>"Skeleton3D:bone"</c>). Matches the sibling MD3/DPM builders' sanitiser.
+    /// (<c>"Skeleton3D:bone"</c>). The rule lives in <see cref="VortexArena.Formats.BoneNames"/>, shared with
+    /// the DPM builder and the view model, so a bone is named the same wherever it is looked up.
     /// </summary>
-    private static string SanitizeBoneName(string raw)
-    {
-        if (string.IsNullOrEmpty(raw))
-            return raw;
-        Span<char> buf = stackalloc char[raw.Length];
-        int n = 0;
-        foreach (char c in raw)
-            buf[n++] = c is ':' or '/' or '@' or '%' or '.' ? '_' : c;
-        return new string(buf[..n]);
-    }
+    private static string SanitizeBoneName(string raw) => VortexArena.Formats.BoneNames.Sanitize(raw);
 }

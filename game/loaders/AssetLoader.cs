@@ -72,6 +72,10 @@ public sealed class AssetLoader
     // and LoadModel.
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, VortexArena.Formats.MuzzleTag.Model> _muzzleModelCache =
         new(StringComparer.Ordinal);
+    // Model keys already reported as having DPM bone names renamed for Godot (BoneNames), so the notice
+    // prints once per model. Concurrent because model parsing runs off the main thread in PrepareModel.
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> _renamedBoneNotices =
+        new(StringComparer.Ordinal);
     // Per-weapon shot-origin (QC movedir, Quake model-local coords), keyed by the "v|h" vpath pair (or just v
     // when no hand rig); null caches "neither model has a shot tag".
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, System.Numerics.Vector3?> _muzzleOffsetCache = new(StringComparer.Ordinal);
@@ -552,6 +556,10 @@ public sealed class AssetLoader
             {
                 DpmData dpm = DpmReader.Read(bytes);
                 _muzzleModelCache.TryAdd(key, VortexArena.Formats.MuzzleTag.Model.Of(dpm));
+                // Once per model, not per skin or re-parse: says which file had names Godot would refuse.
+                if (DpmBuilder.HasRenamedBones(dpm, out string renamed) && _renamedBoneNotices.TryAdd(key, 0))
+                    GD.Print($"[AssetLoader] model '{key}': DPM bone names renamed for Godot, e.g. " +
+                             $"'{renamed}' -> '{VortexArena.Formats.BoneNames.Sanitize(renamed)}'");
                 IReadOnlyList<FrameGroup>? groups = LoadFrameGroups(key);
                 AnimationLibrary? prebuiltAnims = null;
                 List<string>? prebuiltClips = null;

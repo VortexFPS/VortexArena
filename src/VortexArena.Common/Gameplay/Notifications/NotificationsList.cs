@@ -131,66 +131,70 @@ public static class NotificationsList
     private static readonly string[] TeamSuffix = { "RED", "BLUE", "YELLOW", "PINK" };
 
     // =====================================================================================
-    //  MSG_ANNCE — announcer sounds (full set; the default flag governs gentle-mode/always)
+    //  MSG_ANNCE — announcer sounds (full 80-entry Xonotic set from all.inc:117-211)
     // =====================================================================================
     private static void RegisterAnnouncers()
     {
-        // Annce(name, sound, channel, volume, attenuation, enabled). N___NEVER -> enabled:false.
-        void A(string name, string sound, bool enabled = true)
-            => Notifications.Annce(name, sound, CH_INFO, VOL_BASEVOICE, ATTEN_NONE, enabled);
+        // QC queue-time constants (all.inc:105-107): -1 = instant bypass, 0 = sound length, 2 = default spacing.
+        const float AnnceInstant = -1f;
+        const float AnnceDefTime = 2f;
 
-        // achievements
-        A("ACHIEVEMENT_AIRSHOT", "airshot");
-        A("ACHIEVEMENT_AMAZING", "amazing");
-        A("ACHIEVEMENT_AWESOME", "awesome");
-        A("ACHIEVEMENT_BOTLIKE", "botlike");
-        A("ACHIEVEMENT_ELECTROBITCH", "electrobitch");
-        A("ACHIEVEMENT_IMPRESSIVE", "impressive");
-        A("ACHIEVEMENT_YODA", "yoda");
+        void A(string name, string sound, AnnceNotifDefault def, float queuetime)
+            => Notifications.Annce(name, sound, CH_INFO, VOL_BASEVOICE, ATTEN_NONE,
+                enabled: def != AnnceNotifDefault.Never, queuetime: queuetime, annceDefault: def);
 
-        A("BEGIN", "begin");
-        A("HEADSHOT", "headshot");
+        // achievements (all.inc:117-123)
+        A("ACHIEVEMENT_AIRSHOT",      "airshot",      AnnceNotifDefault.GentleOff, AnnceDefTime);
+        A("ACHIEVEMENT_AMAZING",      "amazing",      AnnceNotifDefault.GentleOff, AnnceDefTime);
+        A("ACHIEVEMENT_AWESOME",      "awesome",      AnnceNotifDefault.GentleOff, AnnceDefTime);
+        A("ACHIEVEMENT_BOTLIKE",      "botlike",      AnnceNotifDefault.GentleOff, AnnceDefTime);
+        A("ACHIEVEMENT_ELECTROBITCH", "electrobitch", AnnceNotifDefault.Always,    AnnceDefTime);
+        A("ACHIEVEMENT_IMPRESSIVE",   "impressive",   AnnceNotifDefault.GentleOff, AnnceDefTime);
+        A("ACHIEVEMENT_YODA",         "yoda",         AnnceNotifDefault.GentleOff, AnnceDefTime);
 
-        // kill streaks
-        A("KILLSTREAK_03", "03kills");
-        A("KILLSTREAK_05", "05kills");
-        A("KILLSTREAK_10", "10kills");
-        A("KILLSTREAK_15", "15kills");
-        A("KILLSTREAK_20", "20kills");
-        A("KILLSTREAK_25", "25kills");
-        A("KILLSTREAK_30", "30kills");
+        A("BEGIN",    "begin",    AnnceNotifDefault.Always, AnnceInstant);
+        A("HEADSHOT", "headshot", AnnceNotifDefault.Always, AnnceDefTime);
 
-        // instagib
-        A("INSTAGIB_LASTSECOND", "lastsecond");
-        A("INSTAGIB_NARROWLY", "narrowly");
-        A("INSTAGIB_TERMINATED", "terminated");
+        // kill streaks (all.inc:129-135)
+        A("KILLSTREAK_03", "03kills", AnnceNotifDefault.GentleOff, AnnceDefTime);
+        A("KILLSTREAK_05", "05kills", AnnceNotifDefault.GentleOff, AnnceDefTime);
+        A("KILLSTREAK_10", "10kills", AnnceNotifDefault.GentleOff, AnnceDefTime);
+        A("KILLSTREAK_15", "15kills", AnnceNotifDefault.GentleOff, AnnceDefTime);
+        A("KILLSTREAK_20", "20kills", AnnceNotifDefault.GentleOff, AnnceDefTime);
+        A("KILLSTREAK_25", "25kills", AnnceNotifDefault.GentleOff, AnnceDefTime);
+        A("KILLSTREAK_30", "30kills", AnnceNotifDefault.GentleOff, AnnceDefTime);
 
-        A("MULTIFRAG", "multifrag", enabled: false);
+        // instagib (all.inc:137-139)
+        A("INSTAGIB_LASTSECOND", "lastsecond", AnnceNotifDefault.GentleOff, AnnceDefTime);
+        A("INSTAGIB_NARROWLY",   "narrowly",   AnnceNotifDefault.GentleOff, AnnceDefTime);
+        A("INSTAGIB_TERMINATED", "terminated", AnnceNotifDefault.GentleOff, AnnceDefTime);
 
-        // countdown families. Each shares the numeric sound files "1".."10".
-        // NUM_* (generic), GAMESTART_*, ROUNDSTART_* are mostly on; KILL_*/RESPAWN_* default off.
+        A("MULTIFRAG", "multifrag", AnnceNotifDefault.Never, AnnceDefTime);
+
+        // countdown families (all.inc:143-196): all ANNCE_INSTANT (-1) so ticks bypass the voice queue.
         for (int n = 1; n <= 10; n++)
         {
-            A($"NUM_{n}", n.ToString());
-            A($"NUM_GAMESTART_{n}", n.ToString(), enabled: n <= 5);
-            A($"NUM_ROUNDSTART_{n}", n.ToString(), enabled: n <= 3);
-            A($"NUM_KILL_{n}", n.ToString(), enabled: false);
-            A($"NUM_RESPAWN_{n}", n.ToString(), enabled: false);
+            string snd = n.ToString();
+            A($"NUM_{n}",            snd, AnnceNotifDefault.Always,                                        AnnceInstant);
+            A($"NUM_GAMESTART_{n}",  snd, n <= 5 ? AnnceNotifDefault.Always : AnnceNotifDefault.Never,     AnnceInstant);
+            A($"NUM_KILL_{n}",       snd, AnnceNotifDefault.Never,                                         AnnceInstant);
+            A($"NUM_RESPAWN_{n}",    snd, AnnceNotifDefault.Never,                                         AnnceInstant);
+            A($"NUM_ROUNDSTART_{n}", snd, n <= 3 ? AnnceNotifDefault.Always : AnnceNotifDefault.Never,     AnnceInstant);
         }
 
-        A("PREPARE", "prepareforbattle");
+        A("PREPARE", "prepareforbattle", AnnceNotifDefault.Always, AnnceDefTime);
 
-        // remaining frags / minutes
-        A("REMAINING_FRAG_1", "1fragleft");
-        A("REMAINING_FRAG_2", "2fragsleft");
-        A("REMAINING_FRAG_3", "3fragsleft");
-        A("REMAINING_MIN_1", "1minuteremains");
-        A("REMAINING_MIN_5", "5minutesremain");
+        // remaining frags / minutes (all.inc:200-205)
+        A("REMAINING_FRAG_1", "1fragleft",      AnnceNotifDefault.GentleOff, AnnceDefTime);
+        A("REMAINING_FRAG_2", "2fragsleft",     AnnceNotifDefault.GentleOff, AnnceDefTime);
+        A("REMAINING_FRAG_3", "3fragsleft",     AnnceNotifDefault.GentleOff, AnnceDefTime);
+        A("REMAINING_MIN_1",  "1minuteremains", AnnceNotifDefault.Always,    AnnceDefTime);
+        A("REMAINING_MIN_5",  "5minutesremain", AnnceNotifDefault.Always,    AnnceDefTime);
 
-        A("TIMEOUT", "timeoutcalled");
-        A("VOTE_ACCEPT", "voteaccept");
-        A("VOTE_CALL", "votecall");
-        A("VOTE_FAIL", "votefail");
+        A("TIMEOUT",     "timeoutcalled", AnnceNotifDefault.Always, AnnceInstant);
+        A("VOTE_ACCEPT", "voteaccept",    AnnceNotifDefault.Always, AnnceDefTime);
+        A("VOTE_CALL",   "votecall",      AnnceNotifDefault.Always, AnnceDefTime);
+        A("VOTE_FAIL",   "votefail",      AnnceNotifDefault.Always, AnnceDefTime);
     }
 
     // =====================================================================================
@@ -598,41 +602,17 @@ public static class NotificationsList
         Notifications.Choice("TYPEFRAGGED", NotifAllowed.Warmup, MsgType.Center, "DEATH_MURDER_TYPEFRAGGED", "DEATH_MURDER_TYPEFRAGGED_VERBOSE");
 
         Notifications.Choice("CTF_PICKUP_ENEMY_NEUTRAL", NotifAllowed.Always, MsgType.Center,
-            "CTF_PICKUP_ENEMY_NEUTRAL", "CTF_PICKUP_ENEMY_NEUTRAL");
+            "CTF_PICKUP_ENEMY_NEUTRAL", "CTF_PICKUP_ENEMY_NEUTRAL_VERBOSE");
     }
 
     // =====================================================================================
-    //  MSG_MULTI — bundles that fan out to announcer + info + center
+    //  MSG_MULTI — VortexArena convenience bundles not in Xonotic all.inc
+    //  (all 162 stock Xonotic MSG_MULTI bundles live verbatim in RegisterGeneratedMulti below)
     // =====================================================================================
     private static void RegisterMulti()
     {
-        // Self deaths: info + matching center.
-        foreach (var n in new[]
-        {
-            "GENERIC", "SUICIDE", "CHEAT", "FALL", "DROWN", "LAVA", "FIRE", "SLIME", "SWAMP", "VOID",
-            "CAMP", "BETRAYAL", "NOAMMO", "ROT", "SHOOTING_STAR", "TOUCHEXPLODE",
-            "NADE", "NADE_DARKNESS", "NADE_HEAL", "NADE_ICE", "NADE_NAPALM",
-        })
-        {
-            // Center sub-notif (QC MSG_MULTI_NOTIF centername): usually CENTER_DEATH_SELF_<n>, but the
-            // NADE_DARKNESS / NADE_ICE variants share the generic CENTER_DEATH_SELF_NADE centerprint
-            // (all.inc lines for DEATH_SELF_NADE_DARKNESS / _NADE_ICE), so map those two accordingly.
-            string center = (n == "NADE_DARKNESS" || n == "NADE_ICE") ? "DEATH_SELF_NADE" : "DEATH_SELF_" + n;
-            Notifications.Multi("DEATH_SELF_" + n, null, "DEATH_SELF_" + n, center);
-        }
-        Notifications.Multi("DEATH_SELF_TEAMCHANGE", null, "DEATH_SELF_TEAMCHANGE", "DEATH_SELF_TEAMCHANGE");
-        Notifications.Multi("DEATH_SELF_AUTOTEAMCHANGE", null, "DEATH_SELF_AUTOTEAMCHANGE", "DEATH_SELF_AUTOTEAMCHANGE");
-
-        // Murders: info only (the center half is delivered via the FRAG/FRAGGED choices, not the multi).
-        foreach (var n in new[]
-        {
-            "FRAG", "CHEAT", "DROWN", "FALL", "FIRE", "LAVA", "SLIME", "SWAMP", "VOID", "MONSTER",
-            "SHOOTING_STAR", "TELEFRAG", "TOUCHEXPLODE", "NADE", "NADE_DARKNESS", "NADE_HEAL",
-            "NADE_ICE", "NADE_NAPALM", "BUFF_INFERNO", "BUFF_VENGEANCE",
-            "VH_BUMB_DEATH", "VH_BUMB_GUN", "VH_CRUSH", "VH_RAPT_BOMB", "VH_RAPT_CANNON", "VH_RAPT_DEATH",
-            "VH_SPID_DEATH", "VH_SPID_MINIGUN", "VH_SPID_ROCKET", "VH_WAKI_DEATH", "VH_WAKI_GUN", "VH_WAKI_ROCKET",
-        })
-            Notifications.Multi("DEATH_MURDER_" + n, null, "DEATH_MURDER_" + n, null);
+        // Generic murder fallback used by DeathMessages.
+        Notifications.Multi("DEATH_MURDER_FRAG", null, "DEATH_MURDER_FRAG", null);
 
         // CTF bundles (info + center) — neutral + per-team.
         foreach (var t in new[] { "NEUTRAL", "RED", "BLUE", "YELLOW", "PINK" })
@@ -641,11 +621,7 @@ public static class NotificationsList
             Notifications.Multi("CTF_PICKUP_" + t, null, "CTF_PICKUP_" + t, "CTF_PICKUP_" + t);
         }
 
-        // items
-        Notifications.Multi("ITEM_WEAPON_GOT", null, "ITEM_WEAPON_GOT", "ITEM_WEAPON_GOT");
-        Notifications.Multi("ITEM_BUFF_GOT", null, "ITEM_BUFF_GOT", "ITEM_BUFF_GOT");
-
-        // a pure-announcer bundle is common too (announce + center cue).
+        // Alias for COUNTDOWN_BEGIN.
         Notifications.Multi("BEGIN", "BEGIN", null, "COUNTDOWN_BEGIN");
     }
 
@@ -1162,6 +1138,7 @@ public static class NotificationsList
         Notifications.Multi("DEATH_MURDER_VH_WAKI_ROCKET", null, "DEATH_MURDER_VH_WAKI_ROCKET", null);
         Notifications.Multi("DEATH_MURDER_VOID", null, "DEATH_MURDER_VOID", null);
         Notifications.Multi("DEATH_MURDER_VOID_ENT", null, "DEATH_MURDER_VOID_ENT", null);
+        Notifications.Multi("DEATH_SELF_AUTOTEAMCHANGE", null, "DEATH_SELF_AUTOTEAMCHANGE", "DEATH_SELF_AUTOTEAMCHANGE");
         Notifications.Multi("DEATH_SELF_BETRAYAL", null, "DEATH_SELF_BETRAYAL", "DEATH_SELF_BETRAYAL");
         Notifications.Multi("DEATH_SELF_CAMP", null, "DEATH_SELF_CAMP", "DEATH_SELF_CAMP");
         Notifications.Multi("DEATH_SELF_CHEAT", null, "DEATH_SELF_CHEAT", "DEATH_SELF_CHEAT");
@@ -1190,6 +1167,7 @@ public static class NotificationsList
         Notifications.Multi("DEATH_SELF_SLIME", null, "DEATH_SELF_SLIME", "DEATH_SELF_SLIME");
         Notifications.Multi("DEATH_SELF_SUICIDE", null, "DEATH_SELF_SUICIDE", "DEATH_SELF_SUICIDE");
         Notifications.Multi("DEATH_SELF_SWAMP", null, "DEATH_SELF_SWAMP", "DEATH_SELF_SWAMP");
+        Notifications.Multi("DEATH_SELF_TEAMCHANGE", null, "DEATH_SELF_TEAMCHANGE", "DEATH_SELF_TEAMCHANGE");
         Notifications.Multi("DEATH_SELF_TOUCHEXPLODE", null, "DEATH_SELF_TOUCHEXPLODE", "DEATH_SELF_TOUCHEXPLODE");
         Notifications.Multi("DEATH_SELF_TURRET", null, "DEATH_SELF_TURRET", "DEATH_SELF_TURRET");
         Notifications.Multi("DEATH_SELF_TURRET_EWHEEL", null, "DEATH_SELF_TURRET_EWHEEL", "DEATH_SELF_TURRET_EWHEEL");
@@ -1215,8 +1193,10 @@ public static class NotificationsList
         Notifications.Multi("DEATH_SELF_VOID", null, "DEATH_SELF_VOID", "DEATH_SELF_VOID");
         Notifications.Multi("DEATH_SELF_VOID_ENT", null, "DEATH_SELF_VOID_ENT", "DEATH_SELF_VOID");
         Notifications.Multi("ITEM_BUFF_DROP", null, "ITEM_BUFF_DROP", "ITEM_BUFF_DROP");
+        Notifications.Multi("ITEM_BUFF_GOT", null, "ITEM_BUFF_GOT", "ITEM_BUFF_GOT");
         Notifications.Multi("ITEM_WEAPON_DONTHAVE", null, "ITEM_WEAPON_DONTHAVE", "ITEM_WEAPON_DONTHAVE");
         Notifications.Multi("ITEM_WEAPON_DROP", null, "ITEM_WEAPON_DROP", "ITEM_WEAPON_DROP");
+        Notifications.Multi("ITEM_WEAPON_GOT", null, "ITEM_WEAPON_GOT", "ITEM_WEAPON_GOT");
         Notifications.Multi("ITEM_WEAPON_NOAMMO", null, "ITEM_WEAPON_NOAMMO", "ITEM_WEAPON_NOAMMO");
         Notifications.Multi("ITEM_WEAPON_PRIMORSEC", null, "ITEM_WEAPON_PRIMORSEC", "ITEM_WEAPON_PRIMORSEC");
         Notifications.Multi("ITEM_WEAPON_UNAVAILABLE", null, "ITEM_WEAPON_UNAVAILABLE", "ITEM_WEAPON_UNAVAILABLE");
@@ -1289,18 +1269,18 @@ public static class NotificationsList
 
     private static void RegisterGeneratedChoice()
     {
-        Notifications.Choice("CTF_CAPTURE_BROKEN_RED", NotifAllowed.Always, MsgType.Info, "CTF_CAPTURE_RED", "CTF_CAPTURE_BROKEN_RED");
-        Notifications.Choice("CTF_CAPTURE_BROKEN_BLUE", NotifAllowed.Always, MsgType.Info, "CTF_CAPTURE_BLUE", "CTF_CAPTURE_BROKEN_BLUE");
-        Notifications.Choice("CTF_CAPTURE_BROKEN_YELLOW", NotifAllowed.Always, MsgType.Info, "CTF_CAPTURE_YELLOW", "CTF_CAPTURE_BROKEN_YELLOW");
-        Notifications.Choice("CTF_CAPTURE_BROKEN_PINK", NotifAllowed.Always, MsgType.Info, "CTF_CAPTURE_PINK", "CTF_CAPTURE_BROKEN_PINK");
-        Notifications.Choice("CTF_CAPTURE_TIME_RED", NotifAllowed.Always, MsgType.Info, "CTF_CAPTURE_RED", "CTF_CAPTURE_TIME_RED");
-        Notifications.Choice("CTF_CAPTURE_TIME_BLUE", NotifAllowed.Always, MsgType.Info, "CTF_CAPTURE_BLUE", "CTF_CAPTURE_TIME_BLUE");
-        Notifications.Choice("CTF_CAPTURE_TIME_YELLOW", NotifAllowed.Always, MsgType.Info, "CTF_CAPTURE_YELLOW", "CTF_CAPTURE_TIME_YELLOW");
-        Notifications.Choice("CTF_CAPTURE_TIME_PINK", NotifAllowed.Always, MsgType.Info, "CTF_CAPTURE_PINK", "CTF_CAPTURE_TIME_PINK");
-        Notifications.Choice("CTF_CAPTURE_UNBROKEN_RED", NotifAllowed.Always, MsgType.Info, "CTF_CAPTURE_RED", "CTF_CAPTURE_UNBROKEN_RED");
-        Notifications.Choice("CTF_CAPTURE_UNBROKEN_BLUE", NotifAllowed.Always, MsgType.Info, "CTF_CAPTURE_BLUE", "CTF_CAPTURE_UNBROKEN_BLUE");
-        Notifications.Choice("CTF_CAPTURE_UNBROKEN_YELLOW", NotifAllowed.Always, MsgType.Info, "CTF_CAPTURE_YELLOW", "CTF_CAPTURE_UNBROKEN_YELLOW");
-        Notifications.Choice("CTF_CAPTURE_UNBROKEN_PINK", NotifAllowed.Always, MsgType.Info, "CTF_CAPTURE_PINK", "CTF_CAPTURE_UNBROKEN_PINK");
+        Notifications.Choice("CTF_CAPTURE_BROKEN_RED", NotifAllowed.Always, MsgType.Info, "CTF_CAPTURE_RED", "CTF_CAPTURE_BROKEN_RED", defaultValue: NotificationChoiceState.OptionB);
+        Notifications.Choice("CTF_CAPTURE_BROKEN_BLUE", NotifAllowed.Always, MsgType.Info, "CTF_CAPTURE_BLUE", "CTF_CAPTURE_BROKEN_BLUE", defaultValue: NotificationChoiceState.OptionB);
+        Notifications.Choice("CTF_CAPTURE_BROKEN_YELLOW", NotifAllowed.Always, MsgType.Info, "CTF_CAPTURE_YELLOW", "CTF_CAPTURE_BROKEN_YELLOW", defaultValue: NotificationChoiceState.OptionB);
+        Notifications.Choice("CTF_CAPTURE_BROKEN_PINK", NotifAllowed.Always, MsgType.Info, "CTF_CAPTURE_PINK", "CTF_CAPTURE_BROKEN_PINK", defaultValue: NotificationChoiceState.OptionB);
+        Notifications.Choice("CTF_CAPTURE_TIME_RED", NotifAllowed.Always, MsgType.Info, "CTF_CAPTURE_RED", "CTF_CAPTURE_TIME_RED", defaultValue: NotificationChoiceState.OptionB);
+        Notifications.Choice("CTF_CAPTURE_TIME_BLUE", NotifAllowed.Always, MsgType.Info, "CTF_CAPTURE_BLUE", "CTF_CAPTURE_TIME_BLUE", defaultValue: NotificationChoiceState.OptionB);
+        Notifications.Choice("CTF_CAPTURE_TIME_YELLOW", NotifAllowed.Always, MsgType.Info, "CTF_CAPTURE_YELLOW", "CTF_CAPTURE_TIME_YELLOW", defaultValue: NotificationChoiceState.OptionB);
+        Notifications.Choice("CTF_CAPTURE_TIME_PINK", NotifAllowed.Always, MsgType.Info, "CTF_CAPTURE_PINK", "CTF_CAPTURE_TIME_PINK", defaultValue: NotificationChoiceState.OptionB);
+        Notifications.Choice("CTF_CAPTURE_UNBROKEN_RED", NotifAllowed.Always, MsgType.Info, "CTF_CAPTURE_RED", "CTF_CAPTURE_UNBROKEN_RED", defaultValue: NotificationChoiceState.OptionB);
+        Notifications.Choice("CTF_CAPTURE_UNBROKEN_BLUE", NotifAllowed.Always, MsgType.Info, "CTF_CAPTURE_BLUE", "CTF_CAPTURE_UNBROKEN_BLUE", defaultValue: NotificationChoiceState.OptionB);
+        Notifications.Choice("CTF_CAPTURE_UNBROKEN_YELLOW", NotifAllowed.Always, MsgType.Info, "CTF_CAPTURE_YELLOW", "CTF_CAPTURE_UNBROKEN_YELLOW", defaultValue: NotificationChoiceState.OptionB);
+        Notifications.Choice("CTF_CAPTURE_UNBROKEN_PINK", NotifAllowed.Always, MsgType.Info, "CTF_CAPTURE_PINK", "CTF_CAPTURE_UNBROKEN_PINK", defaultValue: NotificationChoiceState.OptionB);
         Notifications.Choice("CTF_PICKUP_TEAM_RED", NotifAllowed.Always, MsgType.Center, "CTF_PICKUP_TEAM_RED", "CTF_PICKUP_TEAM_VERBOSE_RED");
         Notifications.Choice("CTF_PICKUP_TEAM_BLUE", NotifAllowed.Always, MsgType.Center, "CTF_PICKUP_TEAM_BLUE", "CTF_PICKUP_TEAM_VERBOSE_BLUE");
         Notifications.Choice("CTF_PICKUP_TEAM_YELLOW", NotifAllowed.Always, MsgType.Center, "CTF_PICKUP_TEAM_YELLOW", "CTF_PICKUP_TEAM_VERBOSE_YELLOW");

@@ -46,7 +46,12 @@ public sealed partial class FakeShadowRenderer : Node3D
     /// <summary>Lift off the surface, to stay out of z-fighting with the floor.</summary>
     private const float SurfaceOffset = 1.5f;
 
-    private readonly List<MeshInstance3D> _pool = new();
+    private MultiMeshInstance3D? _mmNode;
+    private MultiMesh? _mm;
+    private Rid _mmRid;
+    private readonly float[] _mmBuffer = new float[MaxShadows * 16]; // 12 transform + 4 color per instance
+    private ulong _mmLastHash;
+    private int _mmLastCount = -1;
     private QuadMesh? _quad;
 
     // A struct: one was allocated per caster per frame while this was a class (the 330 KB/s the allocator
@@ -82,37 +87,86 @@ public sealed partial class FakeShadowRenderer : Node3D
 
     private readonly List<Caster> _casters = new();
 
-    public override void _Process(double delta)
-    {
-        using var _prof = FrameProfiler.Scope("fakeshadows");
+    private int _fsCvarVer = int.MinValue;
+    private int _cvMode;
+    private float _cvThrowDist = 500f, _cvDarken = 0.5f, _cvSize = 1f;
+    private bool _anyVisible;
+    private float _lastSimTime = float.NaN;
+    private NVec3 _lastEye;
+    private NVec3 _lastFwd;
+    private long _nextRevalidateAt;
 
-        int mode = (int)Cvar("r_fakeshadows", 0f);
-        // DarkPlaces' own model shadows (r_shadows, ShadowSettings) replace the blobs while they are on: both
-        // at once would darken the ground under a model twice.
-        if (DisplayFramebuffer.Active && Cvar("r_shadows", 0f) > 0f && Cvar("r_shadow_shadowmapping", 1f) != 0f) mode = 0;
+    public override void _Process(double delta) => TickFrame(delta);
+
+    public void TickFrame(double delta)
+    {
+        int cver = VortexArena.Game.Menu.MenuState.Cvars.ChangeVersion;
+        if (cver == 0 || cver != _fsCvarVer)
+        {
+            _fsCvarVer = cver;
+            int m = (int)Cvar("r_fakeshadows", 0f);
+            if (DisplayFramebuffer.Active && Cvar("r_shadows", 0f) > 0f && Cvar("r_shadow_shadowmapping", 1f) != 0f)
+                m = 0;
+            _cvMode = m;
+            _cvThrowDist = MathF.Max(1f, Cvar("r_fakeshadows_throwdistance", 500f));
+            _cvDarken = Math.Clamp(Cvar("r_fakeshadows_darken", 0.5f), 0f, 1f);
+            _cvSize = MathF.Max(0.05f, Cvar("r_fakeshadows_size", 1f));
+            _lastSimTime = float.NaN;
+        }
+
+        int mode = _cvMode;
         if (mode <= 0 || Api.Services is null)
         {
-            HideAll();
+            if (_anyVisible) { HideAll(); _anyVisible = false; }
             return;
         }
 
-        Camera3D? cam = GetViewport()?.GetCamera3D();
-        if (cam is null || !GodotObject.IsInstanceValid(cam))
+        using var _prof = FrameProfiler.Scope("fakeshadows");
+
+        NVec3 eye, fwd;
+        if (CameraFrustumCache.Valid)
         {
-            HideAll();
+            Transform3D camXf = CameraFrustumCache.CameraTransform;
+            eye = Coords.ToQuake(camXf.Origin);
+            fwd = Coords.ToQuake(-camXf.Basis.Z);
+        }
+        else
+        {
+            Camera3D? cam = GetViewport()?.GetCamera3D();
+            if (cam is null || !GodotObject.IsInstanceValid(cam))
+            {
+                if (_anyVisible) { HideAll(); _anyVisible = false; }
+                return;
+            }
+            eye = Coords.ToQuake(cam.GlobalPosition);
+            // -Z is Godot forward; Coords maps a DIRECTION the same way it maps a position.
+            fwd = Coords.ToQuake(-cam.GlobalTransform.Basis.Z);
+        }
+
+        // FakeShadowRenderer sources caster positions from the 64 Hz server entity store (Api.Entities).
+        // On render frames between sim ticks where the camera hasn't shifted materially and no drop is due for
+        // revalidation, the MultiMesh output is bit-for-bit identical — skip FindInRadius + sort + trace checks.
+        float simTime = Api.Services.Clock.Time;
+        long now = System.Diagnostics.Stopwatch.GetTimestamp();
+        if (simTime == _lastSimTime
+            && NVec3.DistanceSquared(eye, _lastEye) < 64f
+            && NVec3.Dot(fwd, _lastFwd) > 0.999f
+            && now < _nextRevalidateAt)
+        {
             return;
         }
-        NVec3 eye = Coords.ToQuake(cam.GlobalPosition);
+        _lastSimTime = simTime;
+        _lastEye = eye;
+        _lastFwd = fwd;
+        _nextRevalidateAt = now + (DropLifetime / 16);
 
-        float throwDist = MathF.Max(1f, Cvar("r_fakeshadows_throwdistance", 500f));
-        // -Z is Godot forward; Coords maps a DIRECTION the same way it maps a position.
-        NVec3 fwd = Coords.ToQuake(-cam.GlobalTransform.Basis.Z);
+        float throwDist = _cvThrowDist;
         CollectCasters(eye, fwd, throwDist);
-        float darken = Math.Clamp(Cvar("r_fakeshadows_darken", 0.5f), 0f, 1f);
-        float sizeScale = MathF.Max(0.05f, Cvar("r_fakeshadows_size", 1f));
+        float darken = _cvDarken;
+        float sizeScale = _cvSize;
 
         int used = 0;
-        long now = System.Diagnostics.Stopwatch.GetTimestamp();
+        ulong hash = 14695981039346656037UL;
         foreach (Caster c in _casters)
         {
             if (used >= MaxShadows)
@@ -134,11 +188,10 @@ public sealed partial class FakeShadowRenderer : Node3D
                 continue;
 
             PlaceOnSurface(used++, drop.End, drop.Normal,
-                c.Radius * RadiusScale * sizeScale * (1f + (1f - fade) * 0.6f), alpha);
+                c.Radius * RadiusScale * sizeScale * (1f + (1f - fade) * 0.6f), alpha, ref hash);
         }
 
-        for (int i = used; i < _pool.Count; i++)
-            SetSlotVisible(i, false);
+        FlushMultiMesh(used, hash);
     }
 
     // =================================================================================================
@@ -174,23 +227,6 @@ public sealed partial class FakeShadowRenderer : Node3D
         if (_drops.Count > 1024) _drops.Clear();   // entity numbers come and go; never grow without bound
         _drops[index] = d;
         return d;
-    }
-
-    private struct Slot
-    {
-        public Transform3D Transform;
-        public float Alpha;
-        public bool Visible, Placed;
-    }
-
-    private Slot[] _slots = new Slot[MaxShadows];
-
-    private void SetSlotVisible(int index, bool visible)
-    {
-        if (_slots[index].Visible == visible)
-            return;
-        _slots[index].Visible = visible;
-        _pool[index].Visible = visible;
     }
 
     // =================================================================================================
@@ -233,10 +269,17 @@ public sealed partial class FakeShadowRenderer : Node3D
     private readonly List<Entity> _scratch = new();
 
     /// <summary>Players and pickups ground; everything else does not (see CollectCasters).</summary>
-    private static bool IsCaster(string cn) =>
-        cn.StartsWith("player", StringComparison.OrdinalIgnoreCase)
-        || cn.StartsWith("item_", StringComparison.OrdinalIgnoreCase)
-        || cn.StartsWith("weapon_", StringComparison.OrdinalIgnoreCase);
+    private static bool IsCaster(string cn)
+    {
+        if (cn.Length < 5) return false;
+        return (cn[0] | 0x20) switch
+        {
+            'p' => cn.StartsWith("player", StringComparison.OrdinalIgnoreCase),
+            'i' => cn.StartsWith("item_", StringComparison.OrdinalIgnoreCase),
+            'w' => cn.StartsWith("weapon_", StringComparison.OrdinalIgnoreCase),
+            _ => false,
+        };
+    }
 
     /// <summary>
     /// The throw direction for a caster, in Quake axes. Mode 2 is straight down (DP
@@ -261,36 +304,41 @@ public sealed partial class FakeShadowRenderer : Node3D
     public VortexArena.Formats.Bsp.LightGridData? Grid { get; set; }
 
     // =================================================================================================
-    //  Quad pool
+    //  Single-draw-call MultiMesh batch (up to 24 blobs -> 1 draw call, hash-gated GPU upload)
     // =================================================================================================
 
-    private MeshInstance3D Acquire(int index)
+    private void EnsureMultiMesh()
     {
-        while (_pool.Count <= index)
+        if (_mmNode is not null && GodotObject.IsInstanceValid(_mmNode))
+            return;
+        _mm = new MultiMesh
         {
-            var mi = new MeshInstance3D
-            {
-                Name = $"fakeshadow{_pool.Count}",
-                Mesh = SharedQuad(),
-                // Its own material instance so per-blob alpha can ride an instance uniform without unsharing
-                // the mesh: opacity rides an instance uniform instead (see AlphaUniform).
-                MaterialOverride = SharedMaterial(),
-                CastShadow = GeometryInstance3D.ShadowCastingSetting.Off,
-                Visible = false,
-            };
-            AddChild(mi);
-            _pool.Add(mi);
-            if (_pool.Count > _slots.Length)
-                Array.Resize(ref _slots, _pool.Count * 2);
-            _slots[_pool.Count - 1] = default;   // a new quad: hidden, nothing placed yet
-        }
-        return _pool[index];
+            TransformFormat = MultiMesh.TransformFormatEnum.Transform3D,
+            UseColors = true,
+            Mesh = SharedQuad(),
+            InstanceCount = MaxShadows,
+            VisibleInstanceCount = 0,
+        };
+        _mmRid = _mm.GetRid();
+        _mmNode = new MultiMeshInstance3D
+        {
+            Name = "fakeshadow_batch",
+            Multimesh = _mm,
+            MaterialOverride = SharedMaterial(),
+            CastShadow = GeometryInstance3D.ShadowCastingSetting.Off,
+            CustomAabb = new Aabb(new Vector3(-32768f, -32768f, -32768f), new Vector3(65536f, 65536f, 65536f)),
+            Visible = false,
+        };
+        AddChild(_mmNode);
+        _mmLastCount = 0;
+        _mmLastHash = 0;
     }
 
-    /// <summary>Lay pool quad <paramref name="index"/> flat on the hit surface, sized and faded.</summary>
-    private void PlaceOnSurface(int index, NVec3 hit, NVec3 normal, float radius, float alpha)
+    private static ulong MixF(ulong h, float f) => (h ^ (ulong)(uint)BitConverter.SingleToInt32Bits(f)) * 1099511628211UL;
+
+    /// <summary>Pack blob <paramref name="index"/> flat on the hit surface into the MultiMesh buffer.</summary>
+    private void PlaceOnSurface(int index, NVec3 hit, NVec3 normal, float radius, float alpha, ref ulong hash)
     {
-        MeshInstance3D quad = Acquire(index);
         Vector3 n = Coords.ToGodot(normal).Normalized();
         if (n.LengthSquared() < 0.5f)
             n = Vector3.Up;
@@ -300,37 +348,85 @@ public sealed partial class FakeShadowRenderer : Node3D
         Vector3 up = MathF.Abs(n.Dot(Vector3.Up)) > 0.99f ? Vector3.Forward : Vector3.Up;
         Vector3 x = up.Cross(n).Normalized();
         Vector3 y = n.Cross(x).Normalized();
-        var transform = new Transform3D(new Basis(x, y, n).Scaled(new Vector3(radius, radius, 1f)), pos);
+        Basis b = new Basis(x * radius, y * radius, n);
 
-        ref Slot slot = ref _slots[index];
-        if (!slot.Placed || slot.Transform != transform)
+        int o = index * 16;
+        _mmBuffer[o + 0] = b.Row0.X; _mmBuffer[o + 1] = b.Row0.Y; _mmBuffer[o + 2] = b.Row0.Z; _mmBuffer[o + 3] = pos.X;
+        _mmBuffer[o + 4] = b.Row1.X; _mmBuffer[o + 5] = b.Row1.Y; _mmBuffer[o + 6] = b.Row1.Z; _mmBuffer[o + 7] = pos.Y;
+        _mmBuffer[o + 8] = b.Row2.X; _mmBuffer[o + 9] = b.Row2.Y; _mmBuffer[o + 10] = b.Row2.Z; _mmBuffer[o + 11] = pos.Z;
+        _mmBuffer[o + 12] = 0f; _mmBuffer[o + 13] = 0f; _mmBuffer[o + 14] = 0f; _mmBuffer[o + 15] = alpha;
+
+        hash = MixF(hash, pos.X);
+        hash = MixF(hash, pos.Y);
+        hash = MixF(hash, pos.Z);
+        hash = MixF(hash, radius);
+        hash = MixF(hash, alpha);
+    }
+
+    private void FlushMultiMesh(int used, ulong hash)
+    {
+        if (used <= 0)
         {
-            slot.Transform = transform;
-            quad.GlobalTransform = transform;
+            if (_anyVisible) HideAll();
+            return;
         }
-        if (!slot.Placed || slot.Alpha != alpha)
+        EnsureMultiMesh();
+        _anyVisible = true;
+        if (!_mmNode!.Visible)
+            _mmNode.Visible = true;
+        if (used != _mmLastCount || hash != _mmLastHash)
         {
-            slot.Alpha = alpha;
-            quad.SetInstanceShaderParameter(AlphaUniform, alpha);
+            RenderingServer.MultimeshSetBuffer(_mmRid, _mmBuffer);
+            if (used != _mmLastCount)
+                RenderingServer.MultimeshSetVisibleInstances(_mmRid, used);
+            _mmLastCount = used;
+            _mmLastHash = hash;
         }
-        slot.Placed = true;
-        SetSlotVisible(index, true);
     }
 
     private QuadMesh SharedQuad() => _quad ??= new QuadMesh { Size = new Vector2(2f, 2f) };
 
-    /// <summary>Instance uniform: this blob opacity. An instance uniform rather than a per-quad material so
-    /// every pool member shares ONE material - duplicating a material per member cost a 14 ms first-frame
-    /// hitch (24 Resource.Duplicate calls plus 24 fresh material bindings) and bought nothing.</summary>
-    private static readonly StringName AlphaUniform = "blob_alpha";
-
     private static Shader? _shader;
+    private static ImageTexture? _blobTex;
     private ShaderMaterial? _sharedMat;
+
+    /// <summary>Pre-compile the fake-shadow blob shader off the main load path.</summary>
+    internal static void PrimeShader()
+    {
+        Shader s = _shader ??= new Shader { Code = BlobShaderCode };
+        using var mat = new ShaderMaterial { Shader = s };
+        mat.SetShaderParameter("blob_tex", default);
+    }
+
+    /// <summary>Build a 1-instance MultiMeshInstance3D carrying the exact fake-shadow shader + UseColors layout
+    /// so <see cref="GpuWarmPass"/> compiles its Vulkan PSO during load.</summary>
+    public static MultiMeshInstance3D BuildWarmupInstance()
+    {
+        _shader ??= new Shader { Code = BlobShaderCode };
+        var mat = new ShaderMaterial { Shader = _shader };
+        mat.SetShaderParameter("blob_tex", BlobTexture());
+        var mm = new MultiMesh
+        {
+            TransformFormat = MultiMesh.TransformFormatEnum.Transform3D,
+            UseColors = true,
+            Mesh = new QuadMesh { Size = new Vector2(2f, 2f) },
+            InstanceCount = 1,
+            VisibleInstanceCount = 1,
+        };
+        mm.SetInstanceTransform(0, Transform3D.Identity);
+        mm.SetInstanceColor(0, new Color(0f, 0f, 0f, 0.5f));
+        return new MultiMeshInstance3D
+        {
+            Name = "WarmFakeShadowMM",
+            Multimesh = mm,
+            MaterialOverride = mat,
+            CastShadow = GeometryInstance3D.ShadowCastingSetting.Off,
+        };
+    }
 
     /// <summary>
     /// The blob material: a radial alpha falloff, alpha-blended, unshaded, depth-TEST on but depth-WRITE off
-    /// so overlapping blobs do not punch holes in each other. A shader rather than a StandardMaterial3D
-    /// purely so opacity can be an instance uniform.
+    /// so overlapping blobs do not punch holes in each other. Reads per-instance opacity from MultiMesh COLOR.a.
     /// </summary>
     private ShaderMaterial SharedMaterial()
     {
@@ -346,10 +442,9 @@ public sealed partial class FakeShadowRenderer : Node3D
 shader_type spatial;
 render_mode unshaded, cull_disabled, depth_draw_never, blend_mix;
 uniform sampler2D blob_tex : hint_default_white, filter_linear;
-instance uniform float blob_alpha = 0.5;
 void fragment() {
     ALBEDO = vec3(0.0);
-    ALPHA = texture(blob_tex, UV).a * blob_alpha;
+    ALPHA = texture(blob_tex, UV).a * COLOR.a;
 }
 ";
 
@@ -359,8 +454,10 @@ void fragment() {
     /// </summary>
     private static ImageTexture BlobTexture()
     {
+        if (_blobTex is not null)
+            return _blobTex;
         const int n = 64;
-        var img = Image.CreateEmpty(n, n, false, Image.Format.Rgba8);
+        var rgba = new byte[n * n * 4];
         for (int y = 0; y < n; y++)
             for (int x = 0; x < n; x++)
             {
@@ -369,16 +466,29 @@ void fragment() {
                 float d = MathF.Sqrt(dx * dx + dy * dy);
                 float a = Math.Clamp(1f - d, 0f, 1f);
                 a = a * a * (3f - 2f * a);   // smoothstep
-                img.SetPixel(x, y, new Color(1f, 1f, 1f, a));
+                int idx = (y * n + x) * 4;
+                rgba[idx] = 255;
+                rgba[idx + 1] = 255;
+                rgba[idx + 2] = 255;
+                rgba[idx + 3] = (byte)Math.Clamp((int)MathF.Round(a * 255f), 0, 255);
             }
-        return ImageTexture.CreateFromImage(img);
+        using var img = Image.CreateFromData(n, n, false, Image.Format.Rgba8, rgba);
+        return _blobTex = ImageTexture.CreateFromImage(img);
     }
 
     private void HideAll()
     {
-        for (int i = 0; i < _pool.Count; i++)
-            if (GodotObject.IsInstanceValid(_pool[i]))
-                SetSlotVisible(i, false);
+        _anyVisible = false;
+        if (_mmNode is not null && GodotObject.IsInstanceValid(_mmNode))
+        {
+            if (_mmLastCount != 0)
+            {
+                RenderingServer.MultimeshSetVisibleInstances(_mmRid, 0);
+                _mmLastCount = 0;
+            }
+            if (_mmNode.Visible)
+                _mmNode.Visible = false;
+        }
     }
 
     private static float Cvar(string name, float fallback)

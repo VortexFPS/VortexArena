@@ -160,6 +160,7 @@ public sealed partial class LoadingScreen : Control
         _progress = Mathf.Clamp(fraction, 0f, 1f);
         _status = status ?? "";
         _animating = false;
+        SetProcess(false);
         if (IsInsideTree())
             ApplyProgress();
     }
@@ -184,14 +185,18 @@ public sealed partial class LoadingScreen : Control
         _stageStartMsec = Time.GetTicksMsec();
         _status = status ?? "";
         _animating = _stageTargetProgress > _stageStartProgress;
+        SetProcess(_animating);
         if (IsInsideTree())
             ApplyProgress();
     }
 
     public override void _Process(double delta)
     {
-        if (!_animating)
+        if (!_animating || !IsVisibleInTree())
+        {
+            if (!_animating) SetProcess(false);
             return;
+        }
 
         double elapsed = (Time.GetTicksMsec() - _stageStartMsec) / 1000.0;
         double tau = _stageExpectedSeconds / DefaultStageK;

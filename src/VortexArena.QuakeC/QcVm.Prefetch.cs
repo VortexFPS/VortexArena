@@ -37,6 +37,7 @@ public sealed partial class QcVm
         set
         {
             if (value == (_fieldLines is not null)) return;
+            InvalidateCompiled();
             if (!value)
             {
                 _fieldLines = null;
@@ -86,6 +87,7 @@ public sealed partial class QcVm
     {
         ulong[]? fieldLines = _fieldLines, entered = _functionsEntered;
         if (fieldLines is null || entered is null) return;
+        if (_useHotSlab && EnableCompiler) return;
         bool can = Sse.IsSupported;
 
         fixed (int* fields = _fields)

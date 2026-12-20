@@ -47,7 +47,25 @@ public partial class WaypointSpriteLayer : Control
 
     public override void _Ready() => MouseFilter = MouseFilterEnum.Ignore; // QC hud_cursormode off
 
-    public override void _Process(double delta) => QueueRedraw();
+    private bool _hadWaypoints;
+
+    public override void _Process(double delta) => TickFrame(delta);
+
+    public void TickFrame(double delta)
+    {
+        bool hasAny = Camera is not null && Source is not null && Source().Count > 0;
+        if (!hasAny)
+        {
+            if (_hadWaypoints)
+            {
+                _hadWaypoints = false;
+                QueueRedraw();
+            }
+            return;
+        }
+        _hadWaypoints = true;
+        QueueRedraw();
+    }
 
     public override void _Draw()
     {

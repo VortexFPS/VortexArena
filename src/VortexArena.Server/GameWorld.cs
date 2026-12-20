@@ -525,6 +525,15 @@ public sealed class GameWorld
         catch (VortexArena.Formats.AssetParseException) { return null; }
     }
 
+    /// <summary>Optional pre-parsed server config snapshot (built off-thread during map load or cached across
+    /// matches for the same VFS mounts) so <see cref="Boot"/> replays cvars/aliases in ~1 ms instead of
+    /// re-reading and re-parsing 32 <c>.cfg</c> files.</summary>
+    public VortexArena.Common.Config.ConfigLoader.ServerConfigSnapshot? PreloadedServerConfig { get; set; }
+
+    /// <summary>Optional prebuilt per-model <see cref="ModelSurface"/> lists from
+    /// <see cref="BspSurfaceBuilder.BuildAll"/> (computed off-thread during map load).</summary>
+    public List<VortexArena.Engine.Simulation.ModelSurface>[]? PreloadedBspSurfaces { get; set; }
+
     /// <summary>Diagnostics from the last config load (null until <see cref="Boot"/> runs with a <see cref="ConfigReader"/>).</summary>
     public VortexArena.Common.Config.ConfigInterpreter? LoadedConfig { get; private set; }
 
@@ -725,7 +734,9 @@ public sealed class GameWorld
         bool loadedTree = false;
         if (ConfigReader is not null && !_usingSharedStore)
         {
-            LoadedConfig = ConfigLoader.LoadServerConfig(Api.Cvars, ConfigReader);
+            LoadedConfig = PreloadedServerConfig is not null
+                ? PreloadedServerConfig.ApplyTo(Api.Cvars, ConfigReader)
+                : ConfigLoader.LoadServerConfig(Api.Cvars, ConfigReader);
             loadedTree = true;
         }
 
@@ -763,7 +774,12 @@ public sealed class GameWorld
             BspCollisionBuilder.RegisterSubmodels(BrushModels, Services.ModelsImpl);
         // Attach inline-model render surfaces for the getsurface* builtins (warpzone brush auto-plane, decals).
         if (MapBsp is not null)
-            BspSurfaceBuilder.BuildAndAttach(MapBsp, Services.ModelsImpl);
+        {
+            if (PreloadedBspSurfaces is not null)
+                BspSurfaceBuilder.AttachPrebuilt(MapBsp, Services.ModelsImpl, PreloadedBspSurfaces);
+            else
+                BspSurfaceBuilder.BuildAndAttach(MapBsp, Services.ModelsImpl);
+        }
         if (Pvs is not null)
             Services.Pvs = Pvs;
 
@@ -2952,7 +2968,7 @@ public sealed class GameWorld
         using (Prof.Sample("move.pre"))
             MutatorHooks.PlayerPreThink.Call(ref pre);
 
-        // Dead players don't move (QC: PlayerThink bails for IS_DEAD); they await the respawn driver. The
+        // Dead players skip command-driven movement. Their toss physics runs below. The
         // pre-match countdown freezes players (QC: time < game_starttime) — but WARMUP is freely playable, so
         // movement is allowed during warmup even though scoring/creature-damage are off.
         bool qualifyingUntilDeferredReset = GameType is Race { QualifyingThenRace: true } && Warmup.HasDeferredReset;
@@ -3036,15 +3052,25 @@ public sealed class GameWorld
             Intermission.RequestExit();
 
         // ---- dead-player respawn state machine (QC PlayerThink dead branch) ----
-        // A dead (non-observer) player doesn't move; it runs the DEAD_DYING→DEAD→RESPAWNABLE→RESPAWNING machine
+        // A dead (non-observer) player runs the DEAD_DYING→DEAD→RESPAWNABLE→RESPAWNING machine
         // each tick off this tick's fire/jump buttons, so the player respawns by pressing fire after the delay
         // (or is force-respawned with g_forced_respawn). The input was already dequeued/acked above.
         if (p.IsDead && !p.IsObserver)
         {
             if (Mutators.ByName("sandbox") is SandboxMutator { Added: true } sandbox)
                 sandbox.DriveDrag(p, held: false, Simulation.FrameTime);
+            // SimulationLoop excludes clients from its MOVETYPE pass. Advance the corpse here
+            // even when round rules deny respawn, without applying movement commands or tossing
+            // a newly respawned player. Noclip deaths deliberately stay where they died.
+            if (p.MoveType == MoveType.Toss && !GameStopped && !preMatchFreeze)
+                MoveTypePhysics.PhysicsToss(Simulation.Physics, p);
+            if (p.CorpseFadeStart > 0f && Time >= p.CorpseFadeStart && p.Alpha >= 0f)
+            {
+                p.Alpha -= Simulation.FrameTime; // SUB_SetFade over one second
+                if (p.Alpha < 0.01f) p.Alpha = -1f;
+            }
             DeadPlayerThink(p, input);
-            return; // dead players don't run movement/PostThink (PostThink is a no-op while dead anyway)
+            return;
         }
 
         // QC: apply the usercmd view angles to the player entity every frame. Without this the entity keeps its
@@ -3988,18 +4014,13 @@ public sealed class GameWorld
                 if (e.ClassName != "tdm_team" || e.Cnt == 0)
                     RetirePlaceholder(e);
             }),
-            Ctf ctf => (Action<Entity>?)(e =>
+            Ctf => (Action<Entity>?)(e =>
             {
-                switch (e.ClassName)
-                {
-                    case "item_flag_neutral":
-                        ctf.SpawnNeutralFlag(e.Origin, e.Angles);
-                        break;
-                    case "item_flag_team1" or "item_flag_team2" or "item_flag_team3" or "item_flag_team4":
-                        ctf.SpawnFlag((int)e.Team, e.Origin, e.Angles);
-                        break;
-                }
-                RetirePlaceholder(e);
+                // QC INITPRIO_DROPTOFLOOR runs after all potential platforms have spawned.
+                if (e.ClassName is "item_flag_neutral" or "item_flag_team1" or "item_flag_team2" or "item_flag_team3" or "item_flag_team4")
+                    _pendingFlags.Add(e);
+                else
+                    RetirePlaceholder(e);
             }),
             Domination dom => e =>
             {
@@ -5226,8 +5247,11 @@ public sealed class GameWorld
     /// <summary>Map weapon pickups after gametype filtering and spawn-function processing.</summary>
     public ulong MapWeaponBits { get; private set; }
 
+    private readonly List<Entity> _pendingFlags = new();
+
     private void SpawnMapEntities()
     {
+        _pendingFlags.Clear();
         MapFog = AuthoredMapInfo?.Fog ?? MapFogSettings.None;
         Cts? cts = GameType as Cts;
         cts?.ClearCourse();
@@ -5291,6 +5315,20 @@ public sealed class GameWorld
                 if (!_unhandledClasses.Contains(cls))
                     _unhandledClasses.Add(cls);
             }
+        }
+        if (GameType is Ctf ctf)
+        {
+            foreach (Entity flag in _pendingFlags)
+            {
+                ctf.SpawnFlag((int)flag.Team, flag.Origin, flag.Angles, flag.ScaleFactor,
+                    flag.NoAlign || (flag.SpawnFlags & 1) != 0);
+                RetirePlaceholder(flag);
+            }
+            _pendingFlags.Clear();
+            ctf.DelayedInit();
+            // Editor playtest rebuilds must retire the actual triggers along with the map placeholders.
+            _spawnedMapEntities.AddRange(ctf.FlagEntities);
+            _spawnedMapEntities.AddRange(Api.Entities.FindByClass("ctf_captureshield"));
         }
         MapWeaponBits = 0;
         foreach (Entity entity in _spawnedMapEntities)
@@ -5363,6 +5401,7 @@ public sealed class GameWorld
                     before.Add(e);
 
         _mapEntities = entities;
+        (GameType as Ctf)?.ClearMapFlags();
         SpawnMapEntities();
         if (GameType is Race raceMap)
             raceMap.ValidateMapSpawns(MapName);

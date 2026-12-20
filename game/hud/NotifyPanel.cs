@@ -135,7 +135,30 @@ public partial class NotifyPanel : HudPanel
     public void PushDeath(Notification death, string? attacker, string victim)
         => Push(attacker, victim, death?.Icon ?? "");
 
-    public override void _Process(double delta)
+    public override bool HasVisibleContent => _entries.Count > 0;
+
+    private float _nrFgA = -1f;
+    private Vector2 _nrSize;
+
+    public override bool NeedsRedraw()
+    {
+        if (_entries.Count == 0) return false;
+        if (LiveFgAlpha != _nrFgA || Size2 != _nrSize)
+        {
+            _nrFgA = LiveFgAlpha;
+            _nrSize = Size2;
+            return true;
+        }
+        float hold = LiveHoldTime();
+        for (int i = 0; i < _entries.Count; i++)
+        {
+            if (_now - _entries[i].Time >= hold)
+                return true;
+        }
+        return false;
+    }
+
+    public override void DriveFrame(double delta)
     {
         // delta can be NaN/Inf on a stalled frame; never poison the clock (would freeze fades / wedge expiry).
         if (double.IsFinite(delta) && delta > 0d) _now += delta;

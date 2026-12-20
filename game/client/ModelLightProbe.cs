@@ -141,14 +141,20 @@ public static class ModelLightProbe
             && (cache.Direction - dir).LengthSquared() < 1e-6f)
             return;
 
+        bool anyInvalid = false;
         for (int i = 0; i < meshes.Count; i++)
         {
             MeshInstance3D mi = meshes[i];
+            if (!GodotObject.IsInstanceValid(mi))
+            {
+                anyInvalid = true;
+                continue;
+            }
             mi.SetInstanceShaderParameter(PlayerSkinShader.GridAmbientUniform, amb);
             mi.SetInstanceShaderParameter(PlayerSkinShader.GridDiffuseUniform, dif);
             mi.SetInstanceShaderParameter(PlayerSkinShader.GridDirUniform, dir);
         }
-        cache = new ProbeCache { Ambient = amb, Directed = dif, Direction = dir, Valid = true };
+        cache = new ProbeCache { Ambient = amb, Directed = dif, Direction = dir, Valid = !anyInvalid };
     }
 
     /// <summary>Whether <see cref="Apply"/> can do anything at all right now: a light grid is bound and the

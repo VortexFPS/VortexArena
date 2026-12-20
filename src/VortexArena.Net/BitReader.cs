@@ -127,6 +127,22 @@ public ref struct BitReader
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public bool ReadBool() => ReadByte() != 0;
 
+    // Per-thread direct-mapped UTF-8 wire string intern cache for short repeated paths (sound samples,
+    // model names, effect names). Zero heap allocation on cache hit (~99% of steady-state packets).
+    private struct StringCacheSlot
+    {
+        public uint Hash;
+        public byte[]? Utf8;
+        public string? Value;
+    }
+
+    private const int StringCacheSize = 256;
+    private const int StringCacheMask = StringCacheSize - 1;
+    private const int StringCacheMaxBytes = 128;
+
+    [ThreadStatic]
+    private static StringCacheSlot[]? s_stringCache;
+
     /// <summary>Read a length-prefixed UTF-8 string written by <see cref="BitWriter.WriteString"/>.
     /// Empty/zero-length yields <see cref="string.Empty"/>.</summary>
     public string ReadString()
@@ -134,9 +150,24 @@ public ref struct BitReader
         int byteCount = ReadUShort();
         if (byteCount == 0) return string.Empty;
         if (!Check(byteCount)) return string.Empty;
-        string s = Encoding.UTF8.GetString(_data.Slice(_pos, byteCount));
+        ReadOnlySpan<byte> utf8 = _data.Slice(_pos, byteCount);
         _pos += byteCount;
-        return s;
+        if (byteCount <= StringCacheMaxBytes)
+        {
+            uint hash = 2166136261u;
+            for (int i = 0; i < utf8.Length; i++)
+                hash = (hash ^ utf8[i]) * 16777619u;
+            StringCacheSlot[] cache = s_stringCache ??= new StringCacheSlot[StringCacheSize];
+            ref StringCacheSlot slot = ref cache[hash & StringCacheMask];
+            if (slot.Value is not null && slot.Hash == hash && slot.Utf8 is { } cached && utf8.SequenceEqual(cached))
+                return slot.Value;
+            string decoded = Encoding.UTF8.GetString(utf8);
+            slot.Hash = hash;
+            slot.Utf8 = utf8.ToArray();
+            slot.Value = decoded;
+            return decoded;
+        }
+        return Encoding.UTF8.GetString(utf8);
     }
 
     /// <summary>Read <paramref name="count"/> raw bytes as a sub-span (no copy; valid for the reader's lifetime).</summary>

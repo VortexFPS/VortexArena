@@ -452,10 +452,9 @@ public partial class MultiplayerScreen : MenuScreen
         // bookmark that hasn't answered yet, still goes through.
         if (Browser.FindByAddress(ServerBrowser.NormalizeAddress(address)) is { IsIncompatibleXonotic: true } server)
         {
-            // Legacy compatibility mode (planning/specs/legacy-compat.md) can join it, given Xonotic's own
-            // game data to run it with. Where that data comes from is still an open decision, so it is a
-            // setting: with legacy_xonotic_data pointing at a Xonotic install the row connects through the
-            // legacy client; without it the notice below says what to set.
+            // Legacy compatibility mode (planning/specs/legacy-compat.md) is enabled by default using an
+            // auto-detected Xonotic install or Vortex Arena's own bundled data; the incompatible dialog is
+            // only shown as a fallback when no usable data directory exists at all.
             if (LegacyConnectRequested is { } legacyConnect && VortexArena.Game.Legacy.LegacyData.IsConfigured(MenuState.Cvars))
             {
                 GD.Print($"[Menu] Connecting to {server.Address} (Xonotic server, legacy compatibility mode).");

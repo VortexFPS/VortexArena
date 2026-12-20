@@ -1275,7 +1275,7 @@ public partial class ScoreboardPanel : HudPanel
     /// <summary>QC <c>scoreboard_fade_alpha</c> step: ramp the fade toward <see cref="Active"/> using the
     /// fadein/fadeout speeds (per second), self-driving via <see cref="_Process"/> so the cross-fade animates
     /// even though the panel is not <see cref="IsDynamic"/>. Hides the panel once fully faded out.</summary>
-    public override void _Process(double delta)
+    public override void DriveFrame(double delta)
     {
         // QC: fade in at fadeinspeed when active, out at fadeoutspeed when not (0 speed => instant).
         float target = _active ? 1f : 0f;

@@ -71,12 +71,75 @@ public partial class ItemsTimePanel : HudPanel
     public double Now { get; set; } = -1.0;
 
     private double _localClock;
+    private bool _nrWasActive;
+    private ulong _nrLastHash;
+    private float _nrBgA = -1f, _nrFgA = -1f;
+    private Vector2 _nrSize;
+
+    private int ComputeGridState(out ulong hash, out bool animating)
+    {
+        hash = 14695981039346656037UL;
+        animating = false;
+        if (_times.Count == 0)
+            return 0;
+
+        float now = CurrentTime();
+        int hideMode = HideSpawnedMode();
+        bool hideBig = CvarBool("hidebig");
+        bool progBar = CvarBool("progressbar");
+        int count = 0;
+
+        for (int i = 0; i < Catalog.Length; i++)
+        {
+            string key = Catalog[i].Key;
+            if (hideBig && (key == "health_big" || key == "armor_big")) continue;
+            if (!_times.TryGetValue(key, out float t)) continue;
+            if (!CountsForGrid(t, now, hideMode)) continue;
+
+            count++;
+            // Check 0.5s available-flash animation window (QC f = bound(0, (time - availableTime)*2, 1)).
+            if (_availableTime.TryGetValue(key, out float availAt) && now - availAt < 0.55f)
+                animating = true;
+
+            float rem = t > now ? (t - now) : (-t > now ? (-t - now) : 0f);
+            // If progressbar is enabled and counting down, it animates smoothly; otherwise integer seconds tick at 1 Hz.
+            if (progBar && rem > 0f)
+                animating = true;
+            int sec = rem > 0f ? Mathf.CeilToInt(rem) : (t < -1f ? -2 : 0);
+            hash = (hash ^ ((ulong)(uint)i << 32 | (uint)sec)) * 1099511628211UL;
+        }
+        return count;
+    }
+
+    public override bool HasVisibleContent => ComputeGridState(out _, out _) > 0;
+
+    public override bool NeedsRedraw()
+    {
+        int count = ComputeGridState(out ulong hash, out bool animating);
+        if (count == 0)
+        {
+            if (!_nrWasActive) return false;
+            _nrWasActive = false;
+            _nrLastHash = 0;
+            return true;
+        }
+        if (animating || !_nrWasActive || hash != _nrLastHash
+            || LiveBgAlpha != _nrBgA || LiveFgAlpha != _nrFgA || Size2 != _nrSize)
+        {
+            _nrWasActive = true;
+            _nrLastHash = hash;
+            _nrBgA = LiveBgAlpha;
+            _nrFgA = LiveFgAlpha;
+            _nrSize = Size2;
+            return true;
+        }
+        return false;
+    }
 
     // (perf 2026-08-03, R1) Driven centrally by HudManager — no per-panel Godot _Process callback.
     public override void DriveFrame(double delta)
     {
         _localClock += delta;
-        QueueRedraw();
     }
 
     /// <summary>
@@ -125,6 +188,7 @@ public partial class ItemsTimePanel : HudPanel
     {
         if (string.IsNullOrEmpty(itemName)) return;
         if (!float.IsFinite(absoluteTime)) return; // reject corrupt net values so the draw path stays finite
+        if (_times.TryGetValue(itemName, out float prev) && prev == absoluteTime) return;
         _times[itemName] = absoluteTime;
         QueueRedraw();
     }
@@ -132,17 +196,35 @@ public partial class ItemsTimePanel : HudPanel
     /// <summary>Replace all item respawn times at once (QC: a fresh ItemsTime sync).</summary>
     public void SetItemTimes(IEnumerable<KeyValuePair<string, float>>? times)
     {
+        if (times is null)
+        {
+            if (_times.Count == 0) return;
+            _times.Clear();
+            QueueRedraw();
+            return;
+        }
+        int validCount = 0;
+        bool same = true;
+        foreach (var kv in times)
+        {
+            if (string.IsNullOrEmpty(kv.Key) || !float.IsFinite(kv.Value)) continue;
+            validCount++;
+            if (same && (!_times.TryGetValue(kv.Key, out float prev) || prev != kv.Value))
+                same = false;
+        }
+        if (same && validCount == _times.Count) return;
+
         _times.Clear();
-        if (times is not null)
-            foreach (var kv in times)
-                if (!string.IsNullOrEmpty(kv.Key) && float.IsFinite(kv.Value))
-                    _times[kv.Key] = kv.Value; // skip null keys / non-finite times → never poison the draw path
+        foreach (var kv in times)
+            if (!string.IsNullOrEmpty(kv.Key) && float.IsFinite(kv.Value))
+                _times[kv.Key] = kv.Value; // skip null keys / non-finite times → never poison the draw path
         QueueRedraw();
     }
 
     /// <summary>Clear all item times (e.g. on map reset).</summary>
     public void Clear()
     {
+        if (_times.Count == 0 && _availableTime.Count == 0) return;
         _times.Clear();
         _availableTime.Clear();
         QueueRedraw();

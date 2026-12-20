@@ -43,17 +43,42 @@ public partial class EngineInfoPanel : HudPanel
     /// Xonotic panel #13 slot in <see cref="HudLayoutDefaults"/>), NOT the DP "fps" overlay's slot.</summary>
     public override string PanelId => "engineinfo";
 
-    /// <summary>The FPS reading updates continuously, so the panel animates (redraw each frame while shown).</summary>
+    /// <summary>The FPS reading updates continuously, so the panel animates (redraw only when enabled and value changes).</summary>
     public override bool IsDynamic => true;
+    public override bool HasVisibleContent => Cfg.Enabled;
 
-    public override void _Process(double delta)
+    private bool _nrWasEnabled;
+    private int _nrShown = int.MinValue;
+    private Vector2 _nrSize;
+
+    public override bool NeedsRedraw()
     {
-        // Advance the measurement every rendered frame regardless of visibility so the average is warm when the
-        // panel is toggled on (matches engineinfo.qc which only runs when drawn, but the cost here is trivial and
-        // avoids a cold first reading). The clock is the GETTIME_FRAMESTART analogue.
+        if (!Cfg.Enabled)
+        {
+            if (!_nrWasEnabled) return false;
+            _nrWasEnabled = false;
+            return true;
+        }
+        int decimals = (int)CvarF("fps_decimals", DefaultDecimals);
+        if (decimals < 0) decimals = 0;
+        float mult = decimals == 0 ? 1f : decimals == 1 ? 10f : 100f;
+        int shown = Mathf.RoundToInt(_prevFps * mult);
+        if (!_nrWasEnabled || shown != _nrShown || Size2 != _nrSize)
+        {
+            _nrWasEnabled = true;
+            _nrShown = shown;
+            _nrSize = Size2;
+            return true;
+        }
+        return false;
+    }
+
+    public override void DriveFrame(double delta)
+    {
+        if (!Visible)
+            return;
         _clock += delta;
         UpdateFps((float)_clock);
-        base._Process(delta);
     }
 
     /// <summary>engineinfo.qc:42-68 — recompute <c>prevfps</c> via the moving-average or fixed-window path.</summary>

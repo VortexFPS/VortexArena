@@ -182,13 +182,28 @@ public partial class ModIconsPanel : HudPanel
 
     /// <summary>This panel changes only when objective status is pushed, but carrying-blink animates.</summary>
     public override bool IsDynamic => true;
+    public override bool HasVisibleContent => Mode != ModIconsMode.None;
+
+    private bool _nrWasActive;
+
+    public override bool NeedsRedraw()
+    {
+        bool active = Mode != ModIconsMode.None;
+        if (!active)
+        {
+            if (!_nrWasActive) return false;
+            _nrWasActive = false;
+            return true;
+        }
+        _nrWasActive = true;
+        return true;
+    }
 
     private double _localClock;
     // (perf 2026-08-03, R1) Driven centrally by HudManager — no per-panel Godot _Process callback.
     public override void DriveFrame(double delta)
     {
         _localClock += delta;
-        QueueRedraw();
     }
 
     private double CurrentTime()
@@ -210,6 +225,8 @@ public partial class ModIconsPanel : HudPanel
     /// <summary>Set the Domination point-per-second readout (QC STAT(DOM_PPS_*) + DOM_TOTAL_PPS).</summary>
     public void SetDominationPps(float red, float blue, float yellow, float pink, float total)
     {
+        if (_domPps[0] == red && _domPps[1] == blue && _domPps[2] == yellow && _domPps[3] == pink && _domTotalPps == total)
+            return;
         _domPps[0] = red; _domPps[1] = blue; _domPps[2] = yellow; _domPps[3] = pink;
         _domTotalPps = total;
         QueueRedraw();

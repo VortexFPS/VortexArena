@@ -213,8 +213,10 @@ public static class SpriteBuilder
         // spr32 / sprhl: decoded RGBA8 ready to upload. Quake spr: its indices through the Quake palette.
         if (frame.Width > 0 && frame.Height > 0 && frame.ToRgba(palette) is { } rgba)
         {
-            var img = Image.CreateFromData(frame.Width, frame.Height, false, Image.Format.Rgba8, rgba);
-            return ImageTexture.CreateFromImage(img);
+            using var img = Image.CreateFromData(frame.Width, frame.Height, false, Image.Format.Rgba8, rgba);
+            var tex = ImageTexture.CreateFromImage(img);
+            VortexArena.Game.Client.DisplayFramebuffer.PreEncode(tex, img);
+            return tex;
         }
 
         // A zero-size frame.
@@ -317,6 +319,8 @@ public partial class SpriteFramePlayer : Node
     /// <summary>Number of frames available.</summary>
     public int FrameCount => _textures.Length;
 
+    public override void _Ready() => SetProcess(Playing && _textures.Length > 1);
+
     internal void Configure(StandardMaterial3D material, ImageTexture?[] textures, float[] frameTimes)
     {
         _material = material;
@@ -325,12 +329,14 @@ public partial class SpriteFramePlayer : Node
         _frame = 0;
         _accum = 0f;
         Apply();
+        SetProcess(Playing && _textures.Length > 1);
     }
 
     /// <summary>Manually show a specific frame (wraps into range) and pause automatic playback.</summary>
     public void SetFrame(int frame)
     {
         Playing = false;
+        SetProcess(false);
         if (_textures.Length == 0)
             return;
         _frame = ((frame % _textures.Length) + _textures.Length) % _textures.Length;
@@ -339,14 +345,18 @@ public partial class SpriteFramePlayer : Node
     }
 
     /// <summary>Resume automatic playback from the current frame.</summary>
-    public void Play() => Playing = true;
+    public void Play()
+    {
+        Playing = true;
+        SetProcess(_textures.Length > 1);
+    }
 
     public override void _Process(double delta)
     {
         if (!Playing || _textures.Length <= 1)
             return;
 
-        _accum += (float)delta * MathF.Max(0f, TimeScale);
+        _accum += VortexArena.Game.Client.ClientRenderTime.ScaleDelta((float)delta) * MathF.Max(0f, TimeScale);
         // Advance possibly several frames if dt is large; guard against a zero/short interval looping forever.
         int guard = 0;
         while (guard++ < _textures.Length + 1)

@@ -80,6 +80,9 @@ public sealed class LegacyModel
     // (seven floats each, as DarkPlaces' data_poses7s keeps them) or whole matrices.
     internal float[]? Pose7 { get; init; }
     internal BoneMatrix[]? PoseMatrices { get; init; }
+    // Lazily cached per-pose BoneMatrix rows computed from Pose7 so skel_build does not recompute
+    // BoneMatrix.FromTRS from quaternions every frame.
+    private BoneMatrix[]?[]? _poseCache;
     // Tag transforms in model space, [pose * NumTags + tag].
     internal BoneMatrix[]? TagMatrices { get; init; }
 
@@ -87,12 +90,25 @@ public sealed class LegacyModel
     /// Out-of-range indices answer identity.</summary>
     public BoneMatrix BonePose(int pose, int bone)
     {
-        if ((uint)bone >= (uint)NumBones || (uint)pose >= (uint)NumPoses) return BoneMatrix.Identity;
-        int i = pose * NumBones + bone;
-        if (PoseMatrices is not null) return PoseMatrices[i];
+        int numBones = NumBones;
+        if ((uint)bone >= (uint)numBones || (uint)pose >= (uint)NumPoses) return BoneMatrix.Identity;
+        if (PoseMatrices is not null) return PoseMatrices[pose * numBones + bone];
         if (Pose7 is null) return BoneMatrix.Identity;
-        ReadOnlySpan<float> p = Pose7.AsSpan(i * 7, 7);
-        return BoneMatrix.FromTRS(new Vector3(p[0], p[1], p[2]), new Quaternion(p[3], p[4], p[5], p[6]), Vector3.One);
+        BoneMatrix[]?[] cache = _poseCache ??= new BoneMatrix[NumPoses][];
+        BoneMatrix[]? row = cache[pose];
+        if (row is null)
+        {
+            row = new BoneMatrix[numBones];
+            float[] pose7 = Pose7;
+            int baseIdx = pose * numBones * 7;
+            for (int b = 0; b < numBones; b++, baseIdx += 7)
+                row[b] = BoneMatrix.FromTRS(
+                    new Vector3(pose7[baseIdx], pose7[baseIdx + 1], pose7[baseIdx + 2]),
+                    new Quaternion(pose7[baseIdx + 3], pose7[baseIdx + 4], pose7[baseIdx + 5], pose7[baseIdx + 6]),
+                    Vector3.One);
+            cache[pose] = row;
+        }
+        return row[bone];
     }
 
     /// <summary>data_tags[pose * num_tags + tag].matrixgl.</summary>

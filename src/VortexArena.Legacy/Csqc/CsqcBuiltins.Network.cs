@@ -16,6 +16,7 @@ public sealed partial class CsqcBuiltins
     {
         Here(330, "getstatf", GetStatF);
         Here(331, "getstati", GetStatI);
+        _vm.FastStats = _state.Stats;
         Here(332, "getstats", GetStatS);
         Here(348, "getplayerkeyvalue", GetPlayerKey);
         Here(349, "isdemo", IsDemo);
@@ -214,20 +215,18 @@ public sealed partial class CsqcBuiltins
         if (i < 0 || i >= _state.MaxClients) return;
 
         ref CsqcPlayerInfo player = ref _state.Scores[i];
-        string? text = key.ToLowerInvariant() switch
-        {
-            "name" => Truncate(player.Name ?? "", 127),
-            "frags" => player.Frags.ToString(CultureInfo.InvariantCulture),
-            "ping" => player.Ping.ToString(CultureInfo.InvariantCulture),
-            "pl" => player.PacketLoss.ToString(CultureInfo.InvariantCulture),
-            "movementloss" => player.MovementLoss.ToString(CultureInfo.InvariantCulture),
-            "entertime" => player.EnterTime.ToString("F6", CultureInfo.InvariantCulture),
-            "colors" => player.Colors.ToString(CultureInfo.InvariantCulture),
-            "topcolor" => (player.Colors & 0xf0).ToString(CultureInfo.InvariantCulture),
-            "bottomcolor" => ((player.Colors & 15) << 4).ToString(CultureInfo.InvariantCulture),
-            "viewentity" => (i + 1).ToString(CultureInfo.InvariantCulture),
-            _ => null,
-        };
+        string? text;
+        if (key.Equals("name", StringComparison.OrdinalIgnoreCase)) text = Truncate(player.Name ?? "", 127);
+        else if (key.Equals("frags", StringComparison.OrdinalIgnoreCase)) text = player.Frags.ToString(CultureInfo.InvariantCulture);
+        else if (key.Equals("ping", StringComparison.OrdinalIgnoreCase)) text = player.Ping.ToString(CultureInfo.InvariantCulture);
+        else if (key.Equals("pl", StringComparison.OrdinalIgnoreCase)) text = player.PacketLoss.ToString(CultureInfo.InvariantCulture);
+        else if (key.Equals("movementloss", StringComparison.OrdinalIgnoreCase)) text = player.MovementLoss.ToString(CultureInfo.InvariantCulture);
+        else if (key.Equals("entertime", StringComparison.OrdinalIgnoreCase)) text = player.EnterTime.ToString("F6", CultureInfo.InvariantCulture);
+        else if (key.Equals("colors", StringComparison.OrdinalIgnoreCase)) text = player.Colors.ToString(CultureInfo.InvariantCulture);
+        else if (key.Equals("topcolor", StringComparison.OrdinalIgnoreCase)) text = (player.Colors & 0xf0).ToString(CultureInfo.InvariantCulture);
+        else if (key.Equals("bottomcolor", StringComparison.OrdinalIgnoreCase)) text = ((player.Colors & 15) << 4).ToString(CultureInfo.InvariantCulture);
+        else if (key.Equals("viewentity", StringComparison.OrdinalIgnoreCase)) text = (i + 1).ToString(CultureInfo.InvariantCulture);
+        else text = null;
         // "if(!t[0]) return": an empty value is the null string, like an unknown key.
         if (!string.IsNullOrEmpty(text)) vm.ReturnString(text);
     }

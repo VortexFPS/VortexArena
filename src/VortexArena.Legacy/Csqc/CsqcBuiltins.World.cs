@@ -18,6 +18,7 @@ public sealed partial class CsqcBuiltins
         SuperBody = 0x20, SuperCorpse = 0x40, SuperPlayerClip = 0x100, SuperMonsterClip = 0x200;
 
     private readonly int[] _touched = new int[DpProtocol.MaxEdicts];
+    private readonly Dictionary<string, int> _modelIndexCache = new(StringComparer.Ordinal);
 
     private void RegisterWorld()
     {
@@ -81,10 +82,24 @@ public sealed partial class CsqcBuiltins
         if (slot >= 0) index = -(slot + 1);
         else
         {
-            // cl.model_precache[0] is never loaded, so the search effectively starts at 1.
             string?[] names = _state.ModelNames;
-            for (int i = 1; i < names.Length; i++)
-                if (names[i] is { } candidate && string.Equals(candidate, name, StringComparison.Ordinal)) { index = i; break; }
+            if (_modelIndexCache.TryGetValue(name, out int cached)
+                && (uint)cached < (uint)names.Length
+                && string.Equals(names[cached], name, StringComparison.Ordinal))
+            {
+                index = cached;
+            }
+            else
+            {
+                // cl.model_precache[0] is never loaded, so the search effectively starts at 1.
+                for (int i = 1; i < names.Length; i++)
+                    if (names[i] is { } candidate && string.Equals(candidate, name, StringComparison.Ordinal))
+                    {
+                        index = i;
+                        _modelIndexCache[name] = i;
+                        break;
+                    }
+            }
         }
 
         if (index != 0)
@@ -181,11 +196,11 @@ public sealed partial class CsqcBuiltins
 
     internal int HitContentsMask(int ignore)
     {
-        int mask = Int(_vm.FieldFloat(ignore, _f.DpHitContentsMask));
+        int mask = Int(_vm.PeekFieldFloat(ignore, _f.DpHitContentsMask));
         if (mask != 0) return mask;
-        float solid = _vm.FieldFloat(ignore, _f.Solid);
+        float solid = _vm.PeekFieldFloat(ignore, _f.Solid);
         if (solid == SolidSlideBox)
-            return (Int(_vm.FieldFloat(ignore, _f.Flags)) & FlMonster) != 0
+            return (Int(_vm.PeekFieldFloat(ignore, _f.Flags)) & FlMonster) != 0
                 ? SuperSolid | SuperBody | SuperMonsterClip
                 : SuperSolid | SuperBody | SuperPlayerClip;
         if (solid == SolidCorpse || solid == SolidTrigger) return SuperSolid | SuperBody;
@@ -424,8 +439,8 @@ public sealed partial class CsqcBuiltins
         {
             int e = _touched[i];
             // "Quake did not return non-solid entities but darkplaces does"
-            if (!includeNonSolid && vm.FieldFloat(e, _f.Solid) == SolidNot) continue;
-            QcVector origin = vm.FieldVector(e, _f.Origin), emins = vm.FieldVector(e, _f.Mins), emaxs = vm.FieldVector(e, _f.Maxs);
+            if (!includeNonSolid && vm.PeekFieldFloat(e, _f.Solid) == SolidNot) continue;
+            QcVector origin = vm.PeekFieldVector(e, _f.Origin), emins = vm.PeekFieldVector(e, _f.Mins), emaxs = vm.PeekFieldVector(e, _f.Maxs);
             float x = org.X - origin.X, y = org.Y - origin.Y, z = org.Z - origin.Z;
             if (distanceToBox)
             {

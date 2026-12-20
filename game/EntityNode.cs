@@ -144,22 +144,63 @@ public partial class EntityNode : Node3D, IEntityPresence
     // state is a couple of tests a frame instead of one per entity.
     private int _pvsStamp = int.MinValue;
     private System.Numerics.Vector3 _pvsTestedAt;
+    private float _pvsTestedHalf;
     private bool _pvsTestedResult;
+    private int _pvsMeshRadiusGen = -1;
+    private float _pvsMeshRadius;
 
-    /// <summary>True when the cached PVS verdict is still valid for this viewpoint stamp and origin.
+    /// <summary>Cached bounding radius (from this node's origin to the farthest corner of any descendant
+    /// <see cref="MeshInstance3D"/> in local space), recomputed only when <see cref="ModelGeneration"/> changes
+    /// (zero Godot interop on steady-state frames).</summary>
+    public float GetPvsMeshRadius()
+    {
+        if (_pvsMeshRadiusGen == _modelGeneration)
+            return _pvsMeshRadius;
+        _pvsMeshRadiusGen = _modelGeneration;
+        _pvsMeshRadius = MeasureDescendantMeshRadius(this, Transform3D.Identity);
+        return _pvsMeshRadius;
+    }
+
+    private static float MeasureDescendantMeshRadius(Node root, in Transform3D parentTransform)
+    {
+        float reach = 0f;
+        int count = root.GetChildCount();
+        for (int i = 0; i < count; i++)
+        {
+            Node child = root.GetChild(i);
+            Transform3D local = child is Node3D n3 ? parentTransform * n3.Transform : parentTransform;
+            if (child is MeshInstance3D mi && mi.Mesh is { } mesh)
+            {
+                Aabb box = local * mesh.GetAabb();
+                Vector3 center = box.Position + box.Size * 0.5f;
+                float r = center.Length() + box.Size.Length() * 0.5f;
+                if (r > reach) reach = r;
+            }
+            if (child.GetChildCount() > 0)
+            {
+                float sub = MeasureDescendantMeshRadius(child, local);
+                if (sub > reach) reach = sub;
+            }
+        }
+        return reach;
+    }
+
+    /// <summary>True when the cached PVS verdict is still valid for this viewpoint stamp, origin, and half-extent.
     /// <paramref name="moveTolerance"/> is how far the entity may drift before a re-test is required.</summary>
-    public bool TryGetCachedPvs(int stamp, in System.Numerics.Vector3 origin, float moveTolerance, out bool visible)
+    public bool TryGetCachedPvs(int stamp, in System.Numerics.Vector3 origin, float halfExtent, float moveTolerance, out bool visible)
     {
         visible = _pvsTestedResult;
         return _pvsStamp == stamp
+            && halfExtent <= _pvsTestedHalf + 0.01f
             && System.Numerics.Vector3.DistanceSquared(origin, _pvsTestedAt) <= moveTolerance * moveTolerance;
     }
 
-    /// <summary>Record a fresh PVS verdict for this viewpoint stamp + origin.</summary>
-    public void CachePvs(int stamp, in System.Numerics.Vector3 origin, bool visible)
+    /// <summary>Record a fresh PVS verdict for this viewpoint stamp, origin, and half-extent.</summary>
+    public void CachePvs(int stamp, in System.Numerics.Vector3 origin, float halfExtent, bool visible)
     {
         _pvsStamp = stamp;
         _pvsTestedAt = origin;
+        _pvsTestedHalf = halfExtent;
         _pvsTestedResult = visible;
     }
 

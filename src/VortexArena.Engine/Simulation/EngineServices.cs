@@ -92,6 +92,9 @@ public sealed class EntityService : IEntityService, TraceService.IEntityProvider
     /// </summary>
     public ModelService? Models { get; set; }
 
+    /// <summary>Level assets for solid external models. Read at setmodel, never during a trace.</summary>
+    public ModelCollisionCache? MeshModels { get; set; }
+
     /// <summary>
     /// DP's PRVM_EDICT_MARK_SETORIGIN_CAUGHT counter: bumped on every <see cref="SetOrigin"/>. SV_Impact /
     /// SV_PushEntity sample it across a touch call to detect a setorigin-driven teleport and abort the move.
@@ -154,13 +157,36 @@ public sealed class EntityService : IEntityService, TraceService.IEntityProvider
     /// SV_SetModel (sv_main.c) + SV_GetModelByIndex: record the model name, resolve its precache index, and
     /// — for an inline brush model (a name beginning with <c>*</c>, e.g. <c>"*3"</c>) — copy the model's
     /// mins/maxs onto the entity (DP <c>SetMinMaxSize(ent, mod->normalmins, mod->normalmaxs)</c>) and stash
-    /// the brush set so a brush-aware trace can clip against it. Non-brush (alias/sprite) models just set
-    /// the name + index; their hull stays whatever <see cref="SetSize"/> gave them.
+    /// the brush set so a brush-aware trace can clip against it. Solid external models use their mesh. Ordinary actors keep
+    /// the hull supplied by <see cref="SetSize"/>.
     /// </summary>
     public void SetModel(Entity e, string model)
     {
         e.Model = model;
         e.ModelIndex = Models?.IndexOf(model) ?? 0;
+
+        if (e.Solid == Solid.Bsp && Models is not null && MeshModels?.Get(model) is { } mesh)
+        {
+            e.ModelIndex = Models.Register(model, mesh.Mins, mesh.Maxs);
+            if (Models.TryGetModel(model, out var external))
+                external.Mesh = mesh;
+
+            // DarkPlaces uses a conservative box for grid queries, then tests the actual triangles.
+            Vector3 extent = Vector3.Max(Vector3.Abs(mesh.Mins), Vector3.Abs(mesh.Maxs));
+            if (e.Angles.X != 0 || e.Angles.Z != 0)
+            {
+                Vector3 radius = new(extent.Length());
+                SetSize(e, -radius, radius);
+            }
+            else if (e.Angles.Y != 0)
+            {
+                float r = MathF.Sqrt(extent.X * extent.X + extent.Y * extent.Y);
+                SetSize(e, new(-r, -r, mesh.Mins.Z), new(r, r, mesh.Maxs.Z));
+            }
+            else
+                SetSize(e, mesh.Mins, mesh.Maxs);
+            return;
+        }
 
         if (Models is not null && Models.TryGetModel(model, out ModelService.ModelDef def))
         {
@@ -356,6 +382,20 @@ public sealed class EntityService : IEntityService, TraceService.IEntityProvider
 
     /// <summary>Force the solid cache to rebuild (call when an entity's Solid changes outside the builtins).</summary>
     public void InvalidateSolidCache() => _solidDirty = true;
+
+    public bool TryGetEntityMeshModel(Entity e, MoveFilter filter, out CollisionMesh? mesh, out EntityMatrix toWorld)
+    {
+        mesh = null;
+        toWorld = EntityMatrix.Identity;
+        if (e.Solid != Solid.Bsp || Models is null || !Models.TryGetModel(e.Model, out var model)
+            || model.Mesh is null)
+            return false;
+
+        mesh = model.Mesh;
+        // DarkPlaces SV_GetPitchSign reverses alias-model pitch, as does the renderer.
+        toWorld = EntityMatrix.FromQuakeEntity(e.Origin, new Vector3(-e.Angles.X, e.Angles.Y, e.Angles.Z));
+        return true;
+    }
 
     /// <summary>
     /// <see cref="TraceService.IEntityProvider.TryGetEntityBrushModel"/>: resolve a SOLID_BSP entity's
@@ -925,6 +965,7 @@ public sealed class ModelService : IModelService
         /// degradation DP applies when a SOLID_BSP model has no <c>TraceBrush</c> function).
         /// </summary>
         public Collision.Brush[]? CollisionBrushes;
+        public CollisionMesh? Mesh;
 
         /// <summary>
         /// The model's render surfaces in MODEL-LOCAL space, supplied by the BSP/model loader for the

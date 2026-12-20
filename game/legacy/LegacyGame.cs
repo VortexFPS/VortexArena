@@ -223,12 +223,10 @@ public partial class LegacyGame : Node
         }
         else
         {
-            // Native menu demos use a fresh mount of the installed content and user packages.
-            // The browser's VFS is only used to read the recording itself.
+            // MountContentRoot mounts <DataDirectory>/maps/*.pk3 (Vortex Arena's bundled map/shared packs)
+            // beneath <DataDirectory> itself; on a stock Xonotic data directory it is identical to MountGameDir.
             _vfs = new VirtualFileSystem();
-            bool mounted = DemoFiles is null
-                ? _vfs.MountGameDir(DataDirectory)
-                : _vfs.MountContentRoot(DataDirectory);
+            bool mounted = _vfs.MountContentRoot(DataDirectory);
             if (DemoFiles is not null)
                 mounted |= _vfs.MountContentRoot(UserPaths.GameDir);
             if (!mounted)

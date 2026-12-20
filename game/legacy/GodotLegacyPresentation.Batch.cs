@@ -48,6 +48,7 @@ public sealed partial class GodotLegacyPresentation
     {
         public int Stamp;
         public NVec3 Origin;
+        public float Reach;
         public bool Hidden;
     }
 
@@ -202,22 +203,23 @@ public sealed partial class GodotLegacyPresentation
             }
             if (_cullNowCluster >= 0 && _cullPrevCluster >= 0)
             {
+                float reach = batch.CullRadius * MathF.Max(1f, scale) + CullPadding * 2f;
                 bool hidden;
                 if ((uint)key < (uint)_batchEdictCull.Length
                     && _batchEdictCull[key].Stamp == _cullStamp
+                    && reach <= _batchEdictCull[key].Reach + 0.01f
                     && NVec3.DistanceSquared(_batchEdictCull[key].Origin, placement.Origin) < CullPadding * CullPadding)
                 {
                     hidden = _batchEdictCull[key].Hidden;
                 }
                 else
                 {
-                    float reach = batch.CullRadius * MathF.Max(1f, scale) + CullPadding * 2f;
                     NVec3 box = new(reach, reach, reach);
                     hidden = !pvs.BoxAnyClusterVisibleFrom(_cullNowCluster, placement.Origin - box, placement.Origin + box)
                         && (_cullPrevCluster == _cullNowCluster || !pvs.BoxAnyClusterVisibleFrom(_cullPrevCluster, placement.Origin - box, placement.Origin + box));
                     if ((uint)key < (uint)_batchEdictCull.Length)
                     {
-                        _batchEdictCull[key] = new BatchCullCache { Stamp = _cullStamp, Origin = placement.Origin, Hidden = hidden };
+                        _batchEdictCull[key] = new BatchCullCache { Stamp = _cullStamp, Origin = placement.Origin, Reach = reach, Hidden = hidden };
                     }
                 }
                 if (hidden)
@@ -427,7 +429,16 @@ public sealed partial class GodotLegacyPresentation
             else
             {
                 for (int i = 0; i < rawCount; i++)
-                    _batchVisTransforms.Add(batch.Transforms[i]);
+                {
+                    Transform3D t = batch.Transforms[i];
+                    float sx2 = t.Basis.Column0.LengthSquared();
+                    float sy2 = t.Basis.Column1.LengthSquared();
+                    float sz2 = t.Basis.Column2.LengthSquared();
+                    float maxS2 = MathF.Max(sx2, MathF.Max(sy2, sz2));
+                    float r = (maxS2 > 1.001f ? baseR * MathF.Sqrt(maxS2) : baseR) + 4f;
+                    if (r > maxPad) maxPad = r;
+                    _batchVisTransforms.Add(t);
+                }
             }
 
             int count = _batchVisTransforms.Count;

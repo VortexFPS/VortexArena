@@ -6,21 +6,18 @@
 // part of Mod_LoadTextureFromQ3Shader that gives a texture its supercontents and surfaceflags.
 // The mesh itself and how it is traced are VortexArena.Engine.Collision.CollisionMesh / TraceService.
 using System.Numerics;
-using VortexArena.Engine.Collision;
 using VortexArena.Formats;
 using VortexArena.Formats.Iqm;
 using VortexArena.Formats.Materials;
 using VortexArena.Formats.Md3;
 using VortexArena.Formats.Vfs;
-using VortexArena.Legacy.Csqc;
 
-namespace VortexArena.Legacy.Server;
+namespace VortexArena.Engine.Collision;
 
 /// <summary>
 /// The collision meshes of the models a level's entities show, by model name: what a SOLID_BSP
 /// entity whose model is not a map submodel (a crate, a barrel, a jump pad) is clipped against, and
-/// any entity under MOVE_HITMODEL. Used by both halves of legacy mode - <see cref="SvWorld"/> and
-/// the client's BspLegacyWorld - each with its own instance.
+/// in legacy mode any entity under MOVE_HITMODEL. Each world owns its own cache.
 ///
 /// The names come from a QuakeC program, and on the client half that program and the models it
 /// names may be a remote server's. So: a file is read once and its answer kept, including "no
@@ -41,7 +38,7 @@ namespace VortexArena.Legacy.Server;
 /// <item>dpmeshcollisions and the per-material skip masks of a trace are not read.</item>
 /// </list>
 /// </remarks>
-public sealed class SvModelCollision
+public sealed class ModelCollisionCache
 {
     /// <summary>More triangles than this and the model is clipped as its box. (The largest stock
     /// Xonotic model, a player at full detail, has about 14,000.)</summary>
@@ -64,7 +61,7 @@ public sealed class SvModelCollision
     private int _meshes;
     private long _bytes;
 
-    public SvModelCollision(VirtualFileSystem files) => _files = files ?? throw new ArgumentNullException(nameof(files));
+    public ModelCollisionCache(VirtualFileSystem files) => _files = files ?? throw new ArgumentNullException(nameof(files));
 
     /// <summary>Meshes held.</summary>
     public int CachedMeshes => _meshes;
@@ -115,7 +112,7 @@ public sealed class SvModelCollision
 
     private CollisionMesh? Load(string name)
     {
-        if (!LegacyQcHost.IsSafePath(name) || !_files.Exists(name)) return null;
+        if (!AssetPaths.IsSafePath(name) || !_files.Exists(name)) return null;
         byte[] data = _files.ReadBytes(name);
         ModelsRead++;
         if (data.Length < 8 || data.Length > MaxFileBytes) return null;
@@ -212,7 +209,7 @@ public sealed class SvModelCollision
     private Dictionary<string, string>? LoadSkinFile(string model)
     {
         string path = model + "_0.skin";
-        if (!LegacyQcHost.IsSafePath(path) || !_files.Exists(path)) return null;
+        if (!AssetPaths.IsSafePath(path) || !_files.Exists(path)) return null;
         byte[] data = _files.ReadBytes(path);
         if (data.Length > MaxSkinFileBytes) return new Dictionary<string, string>(StringComparer.Ordinal);
         Dictionary<string, string> items = new(StringComparer.Ordinal);

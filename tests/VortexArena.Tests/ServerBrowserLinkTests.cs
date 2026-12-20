@@ -69,4 +69,15 @@ public class ServerBrowserLinkTests
         Reply(server, "hostname", "native");
         Assert.True(Assert.Single(pings) >= 1);
     }
+
+    [Fact]
+    public void Dispose_without_traffic_returns_promptly()
+    {
+        var browser = new ServerBrowserLink();
+        Thread.Sleep(50); // let the receiver thread enter its wait on an idle socket
+        var sw = Stopwatch.StartNew();
+        browser.Dispose();
+        sw.Stop();
+        Assert.True(sw.ElapsedMilliseconds < 2000, $"Dispose took {sw.ElapsedMilliseconds} ms on an idle socket.");
+    }
 }

@@ -4910,6 +4910,7 @@ public sealed class ServerNet : IDisposable
         // map change that tears this down mid-announce does not race the socket out from under the worker.
         _announce?.Dispose();
         _master?.Dispose();
+        _master = null; // a _Process still queued this frame must not poll the closed socket
         _mods?.Dispose();
         _mods = null;
         _transport.Dispose();

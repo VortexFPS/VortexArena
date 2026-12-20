@@ -322,11 +322,12 @@ public sealed class ClientNet : IDisposable
         public readonly NVec3 ColorMin;
         public readonly NVec3 ColorMax;
         public readonly bool FirstPersonCasing;
+        public readonly MuzzleFlashSource Flash;
         public EffectEvent(Effect? effect, NVec3 origin, NVec3 velocity, int count, NVec3 colorMin, NVec3 colorMax)
             : this(effect, effect?.Name ?? "", origin, velocity, count, colorMin, colorMax) { }
 
         public EffectEvent(Effect? effect, string effectName, NVec3 origin, NVec3 velocity, int count,
-            NVec3 colorMin, NVec3 colorMax, bool firstPersonCasing = false)
+            NVec3 colorMin, NVec3 colorMax, bool firstPersonCasing = false, MuzzleFlashSource flash = default)
         {
             Effect = effect;
             EffectName = effectName;
@@ -336,6 +337,7 @@ public sealed class ClientNet : IDisposable
             ColorMin = colorMin;
             ColorMax = colorMax;
             FirstPersonCasing = firstPersonCasing;
+            Flash = flash;
         }
     }
 
@@ -1220,12 +1222,12 @@ public sealed class ClientNet : IDisposable
             float cr = r.ReadByte() / 255f, cg = r.ReadByte() / 255f, cb = r.ReadByte() / 255f;
             float health = r.ReadFloat();
             float fade = r.ReadFloat();
-            float helpme = r.ReadByte();
+            int extra = r.ReadByte();
             float maxDist = r.ReadFloat();
-            bool hideable = r.ReadBool();
+            var display = (VortexArena.Common.Gameplay.Waypoints.WaypointDisplay)r.ReadByte();
             tmp.Add(new VortexArena.Common.Gameplay.Waypoints.WaypointNet(
                 id, new NVec3(x, y, z), team, sprite, radarIcon, new NVec3(cr, cg, cb),
-                health, fade, helpme, maxDist, hideable));
+                health, fade, maxDist, display, extra == 255 ? -1 : extra));
         }
         if (r.BadRead)
             return;
@@ -1436,25 +1438,27 @@ public sealed class ClientNet : IDisposable
         "cl_physics",
     };
 
-    /// <summary>QC <c>notification_CHOICE_*</c> replicated cvars (notifications/all.qh:884 ReplicateVars): one per
-    /// registered MSG_CHOICE notification (team variants collapse to a single shared cvar). Built LAZILY from the
-    /// notification registry (Notifications.RegisterAll runs at GameInit, before the first replicate pump) so the
-    /// watcher pushes exactly the choice cvars the server's gate accepts. Without this the client's verbose/terse
-    /// kill-message preference never reaches the server.</summary>
+    /// <summary>QC <c>notification_CHOICE_*</c> replicated cvars (notifications/all.qh:889 ReplicateVars): one per
+    /// distinct MSG_CHOICE family (MULTITEAM_CHOICE team variants collapse to a single shared cvar via
+    /// <see cref="Notification.CvarName"/>). Built LAZILY from the notification registry (Notifications.RegisterAll
+    /// runs at GameInit, before the first replicate pump) so the watcher pushes the exact 18 choice cvars the
+    /// server's gate accepts and the Game Settings menu writes.</summary>
     private string[]? _replicatedChoiceCvars;
+    private int _replicatedChoiceNotifCount;
     private string[] ReplicatedChoiceCvars
     {
         get
         {
-            if (_replicatedChoiceCvars is null)
+            if (_replicatedChoiceCvars is null || _replicatedChoiceNotifCount != Notifications.Count)
             {
                 var s = new HashSet<string>(StringComparer.Ordinal);
                 foreach (var n in Notifications.All)
                     if (n.Type == MsgType.Choice)
-                        s.Add("notification_" + NotificationChoiceState.ChoiceCvarName(n));
+                        s.Add(n.CvarName);
                 var arr = new string[s.Count];
                 s.CopyTo(arr);
                 _replicatedChoiceCvars = arr;
+                _replicatedChoiceNotifCount = Notifications.Count;
             }
             return _replicatedChoiceCvars;
         }
@@ -1966,10 +1970,11 @@ public sealed class ClientNet : IDisposable
             colorMax = ReadColor(ref br);
 
         int count = br.ReadByte(); // __pointparticles is always a point effect → count present
+        var flash = MuzzleFlashSource.Read(ref br, flags);
         if (br.BadRead || string.IsNullOrEmpty(name))
             return;
 
-        EffectReceived?.Invoke(new EffectEvent(null, name, origin, velocity, count, colorMin, colorMax));
+        EffectReceived?.Invoke(new EffectEvent(null, name, origin, velocity, count, colorMin, colorMax, flash: flash));
     }
 
     /// <summary>
@@ -1999,12 +2004,13 @@ public sealed class ClientNet : IDisposable
 
         bool trail = effect is { IsTrail: true };
         int count = trail ? 0 : br.ReadByte();
+        var flash = MuzzleFlashSource.Read(ref br, flags);
         if (br.BadRead)
             return;
 
         bool firstPersonCasing = (flags & EffectNetProtocol.NetFirstPersonCasing) != 0;
         EffectReceived?.Invoke(new EffectEvent(effect, effect?.Name ?? "", origin, velocity, count,
-            colorMin, colorMax, firstPersonCasing));
+            colorMin, colorMax, firstPersonCasing, flash));
     }
 
     // EFF_NET color components are quantized as rint(bound(0,16*c,255)); decode back to the [0,16) float range.

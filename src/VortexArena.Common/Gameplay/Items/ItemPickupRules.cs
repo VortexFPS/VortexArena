@@ -851,6 +851,7 @@ public static class ItemPickupRules
             // (waypointsprites.qc spritelookuptext/color). Stamp it for weapon respawns (parity with Weapon_whereis).
             if (isWeapon && item.OwnedWeaponSet is { IsEmpty: false } ws)
                 foreach (int wid in ws.Ids()) { wp.WpExtra = wid; break; }
+            if (!isWeapon && item.Pickup is { } pickup) wp.WpExtra = pickup.RegistryId;
             // WaypointSprite_UpdateBuildFinished drives the build-progress bar to full at the scheduled respawn.
             Waypoints.WaypointSprites.UpdateBuildFinished(wp, item.ScheduledRespawnTime);
             item.WaypointAttached = wp;

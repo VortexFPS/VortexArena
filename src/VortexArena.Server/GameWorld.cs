@@ -1862,9 +1862,8 @@ public sealed class GameWorld
         }
 
         // QC ClientConnect: Send_Notification(NOTIF_ALL, NULL, MSG_INFO, INFO_JOIN_CONNECT, this.netname) — the
-        // "<name> connected" kill-feed line (server/client.qc:1153). The port's registered analogue is CHAT_CONNECT
-        // (s1 = name); the NotificationSystem NET sink broadcasts it (it was registered but never emitted).
-        NotificationSystem.Info("CHAT_CONNECT", p.NetName);
+        // "<name> connected" notification line (server/client.qc:1153; N_CHATCON).
+        NotificationSystem.Info("JOIN_CONNECT", p.NetName);
 
         // Native sign-on delivers the per-player Welcome. Non-network GameWorld hosts retain their text sink.
         if (!JoinWelcomeInSignon && !p.IsBot && Cvars.Bool("g_campaign"))
@@ -2116,9 +2115,8 @@ public sealed class GameWorld
             GameLog.Part(p);
 
         // QC ClientDisconnect: Send_Notification(NOTIF_ALL, NULL, MSG_INFO, INFO_QUIT_DISCONNECT, this.netname) —
-        // the "<name> disconnected" kill-feed line (server/client.qc:1297); CHAT_DISCONNECT (s1 = name) is the
-        // registered port analogue, broadcast by the NotificationSystem NET sink (registered but never emitted).
-        NotificationSystem.Info("CHAT_DISCONNECT", p.NetName);
+        // the "<name> disconnected" notification line (server/client.qc:1297; N_CHATCON).
+        NotificationSystem.Info("QUIT_DISCONNECT", p.NetName);
 
         // QC MUTATOR_HOOKFUNCTION(lms, ClientDisconnect) → lms_RemovePlayer: rank the leaver + reshuffle the other
         // ranks (and record last-forfeiter health/armor + broadcast INFO_LMS_NOLIVES). A disconnect sets
@@ -3423,7 +3421,7 @@ public sealed class GameWorld
                 _gametypeTitleShown = false;
                 _duelTitleLeft = _duelTitleRight = "";
             }
-            NotificationSystem.Send(NotifBroadcast.All, null, MsgType.Multi, "BEGIN");
+            NotificationSystem.Send(NotifBroadcast.All, null, MsgType.Multi, "COUNTDOWN_BEGIN");
             return;
         }
 
@@ -3451,7 +3449,7 @@ public sealed class GameWorld
 
     private void BroadcastRoundStartCountdown(int round, int secondsLeft)
     {
-        if (secondsLeft <= 0) { NotificationSystem.Send(NotifBroadcast.All, null, MsgType.Multi, "BEGIN"); return; }
+        if (secondsLeft <= 0) { NotificationSystem.Send(NotifBroadcast.All, null, MsgType.Multi, "COUNTDOWN_BEGIN"); return; }
         AnnceIfEnabled("NUM_ROUNDSTART_" + secondsLeft);
         NotificationSystem.Send(NotifBroadcast.All, null, MsgType.Center, "COUNTDOWN_ROUNDSTART", round + 1, secondsLeft);
     }

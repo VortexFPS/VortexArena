@@ -33,12 +33,22 @@ public partial class MenuRoot : Control
     private Control _screenHost = null!;
 
     // menu.qc menuAlpha: the whole menu fades in at 5 per second when it opens and out at the same rate when it
-    // closes. The opaque main background is not faded: menu.qc draws it at menuLogoAlpha instead (its own intro
-    // fade, not ported), and it never shows during a fade-out, since the menu can only be closed in a match.
+    // closes. The opaque main background is not faded with it: menu.qc draws that at menuLogoAlpha instead, which
+    // only ever moves in the boot intro (PlayIntro), and it never shows during a fade-out, since the menu can only
+    // be closed in a match.
     private const float FadeRate = 5f;
     private float _menuAlpha;
     private bool _closing;
     private Tween? _fade;
+
+    // menu.qc menuLogoAlpha: once per launch it starts at -0.8 and climbs at 2 per second while menuAlpha waits at
+    // 0; the background is drawn at bound(0, menuLogoAlpha, 1) and the menu starts its own fade-in when it reaches
+    // 2. That is 0.4 s of nothing, the background fading in over 0.5 s, a 0.5 s hold, then the 0.2 s menu fade-in.
+    private const float LogoRate = 2f;
+    private const float LogoStart = -0.8f;
+    private const float LogoEnd = 2f;
+    private float _logoAlpha = 1f;
+    private Tween? _intro;
 
     /// <summary>
     /// True while the menu is open for input: shown, and not fading out after <see cref="CloseAnimated"/>.
@@ -150,10 +160,55 @@ public partial class MenuRoot : Control
         AddChild(_screenHost);
         LayoutScreenHost();
 
-        // Boot straight into the main menu, fading in like any other opening.
+        // Boot straight into the main menu, behind menu.qc's one-time intro.
         ShowScreen(new MainMenu());
-        if (Visible)
+        if (!Visible)
+            return;
+        // A scripted capture (--screenshot) shoots after a fixed ~90 frames, about the length of the intro, so it
+        // would catch the menu half faded in; those runs start with the menu already up.
+        if (Array.IndexOf(OS.GetCmdlineArgs(), "--screenshot") >= 0)
+            SetMenuAlpha(1f);
+        else
+            PlayIntro();
+    }
+
+    /// <summary>
+    /// menu.qc's first-frame intro (<c>menuNotTheFirstFrame == 0</c>): the background fades in on menuLogoAlpha,
+    /// then the menu fades in on menuAlpha. It runs once per launch: coming back from a match leaves menuLogoAlpha
+    /// at 2, so later openings only do the menuAlpha fade. Input waits for the menu to appear, so nothing invisible
+    /// can be clicked.
+    /// </summary>
+    private void PlayIntro()
+    {
+        SetMenuAlpha(0f);
+        SetLogoAlpha(0f);
+        SetInputEnabled(false);
+        _intro = CreateTween();
+        _intro.TweenInterval(-LogoStart / LogoRate);
+        _intro.TweenMethod(Callable.From<float>(SetLogoAlpha), 0f, 1f, 1f / LogoRate);
+        _intro.TweenInterval((LogoEnd - 1f) / LogoRate);
+        _intro.TweenCallback(Callable.From(() =>
+        {
+            _intro = null;
             FadeIn();
+        }));
+    }
+
+    /// <summary>Cut the intro short (the menu was hidden for a match): the background is at full strength from now on.</summary>
+    private void EndIntro()
+    {
+        if (_intro is null)
+            return;
+        _intro.Kill();
+        _intro = null;
+        SetLogoAlpha(1f);
+    }
+
+    private void SetLogoAlpha(float a)
+    {
+        _logoAlpha = a;
+        if (_background is not null)
+            _background.Modulate = new Color(1f, 1f, 1f, a);
     }
 
     public override void _Notification(int what)
@@ -167,11 +222,13 @@ public partial class MenuRoot : Control
             // Shown again, possibly in the middle of a fade-out: the topmost screen is always the one on show.
             if (_stack.Count > 0)
                 _stack[^1].Host.Visible = true;
-            FadeIn();
+            if (_intro is null) // the intro brings the menu in itself
+                FadeIn();
         }
         else
         {
             // Hidden outright (or at the end of a fade-out): the next opening fades in from nothing.
+            EndIntro();
             _fade?.Kill();
             _fade = null;
             _closing = false;
@@ -388,6 +445,7 @@ public partial class MenuRoot : Control
     private void BuildBackground()
     {
         BuildMainBackground();
+        SetLogoAlpha(_logoAlpha); // a skin change mid-intro keeps the intro's current strength
         BuildIngameBackground();
         SyncBackdrop();
     }

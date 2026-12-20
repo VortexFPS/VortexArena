@@ -48,8 +48,7 @@ public sealed class TraceService : ITraceService
         /// entity's box - DP's <c>SV_TraceBox</c>: "if (solid == SOLID_BSP || type == MOVE_HITMODEL) model =
         /// SV_GetModelFromEdict(touch)", then <c>Collision_ClipToGenericEntity</c> → <c>model->TraceBox</c>
         /// (<c>Mod_CollisionBIH_TraceBox</c> on the model's collision BIH). Only asked for SOLID_BSP entities
-        /// and under <see cref="MoveFilter.HitModel"/>. The default - and the native game's answer - is
-        /// false: such an entity is clipped as its box, as it always was here.
+        /// and under <see cref="MoveFilter.HitModel"/>. The default is false, falling back to the entity box.
         /// </summary>
         bool TryGetEntityMeshModel(Entity e, MoveFilter filter, out CollisionMesh? mesh, out EntityMatrix toWorld)
         {

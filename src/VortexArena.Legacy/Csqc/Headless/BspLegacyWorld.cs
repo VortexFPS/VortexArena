@@ -43,7 +43,7 @@ namespace VortexArena.Legacy.Csqc;
 /// <item>A SOLID_BSP entity whose model is not a map submodel, and any entity under MOVE_HITMODEL, is
 /// clipped against its model's triangles as DarkPlaces clips it, but at the model's first frame
 /// whatever the entity shows, and only for MD3 and IQM models within the bounds of
-/// <see cref="Server.SvModelCollision"/>; any other is clipped as its box.</item>
+/// <see cref="ModelCollisionCache"/>; any other is clipped as its box.</item>
 /// <item>Every trace is lengthened by one unit (collision_extendtracelinelength and
 /// collision_extendtraceboxlength, both 1, are what the program's traceline and tracebox use); a
 /// tracetoss, which DarkPlaces lengthens by collision_extendmovelength (16), gets the same one unit.</item>
@@ -110,7 +110,7 @@ public sealed class BspLegacyWorld : ILegacyWorld, TraceService.IEntityProvider
     private TraceService? _worldTrace;    // the world: traces before a program exists, pointcontents
     private TraceService? _trace;         // the world and the program's entities
     private TraceService? _entityTrace;   // the entities alone, over an empty world: the MOVE_MISSILE pass
-    private readonly Server.SvModelCollision _models;
+    private readonly ModelCollisionCache _models;
     private BspPvs? _pvs;
     private Vector3 _worldMins, _worldMaxs;
     private readonly Dictionary<string, BspCollisionBuilder.Submodel> _submodels = new(StringComparer.Ordinal);
@@ -150,11 +150,11 @@ public sealed class BspLegacyWorld : ILegacyWorld, TraceService.IEntityProvider
     {
         _files = files ?? throw new ArgumentNullException(nameof(files));
         _calls = calls;
-        _models = new Server.SvModelCollision(files);
+        _models = new ModelCollisionCache(files);
     }
 
     /// <summary>The collision meshes of the level's non-brush models, loaded as traces meet them.</summary>
-    public Server.SvModelCollision ModelCollision => _models;
+    public ModelCollisionCache ModelCollision => _models;
 
     /// <summary>The map that is loaded ("maps/x.bsp"), or null.</summary>
     public string? MapName { get; private set; }

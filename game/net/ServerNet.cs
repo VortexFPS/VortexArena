@@ -3467,6 +3467,9 @@ public sealed class ServerNet : IDisposable
                 }
                 continue;
             }
+            // Keep the model name for respawn, but remove the broken prop from client snapshots.
+            if (e.ClassName is "misc_breakablemodel" or "func_breakable" && e.MoverState == Breakable.StateBroken)
+                continue;
             if (e.PhysNetSuppressed)
                 continue;                          // QC setSendEntity(func_null): physical_items hid this item
                                                    // behind its ghost — the real edict no longer networks

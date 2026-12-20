@@ -5303,6 +5303,14 @@ public sealed class GameWorld
 
             if (SpawnFuncs.TrySpawn(cls, e))
             {
+                // A decorative rotator can have render patches but no clip geometry. The generic
+                // BSP box fallback would block the pickup inside it and push nearby players.
+                if (cls == "func_rotating" && e.Solid == Solid.Bsp
+                    && BrushModels.Any(model => model.Name == e.Model && model.Brushes.Length == 0))
+                {
+                    e.Solid = Solid.Not;
+                    Api.Entities.SetOrigin(e, e.Origin);
+                }
                 SpawnedEntityCount++;
             }
             else

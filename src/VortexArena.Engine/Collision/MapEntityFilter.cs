@@ -66,6 +66,31 @@ public static class MapEntityFilter
     }
 
     /// <summary>
+    /// A func_rotating mesh is in pivot-local coordinates. Keep its faces out of the static world
+    /// (including the prewarmed build), but keep its collision model and draw it at the server pose.
+    /// Running Man CTF's two healpod rings are each a single patch with zero brushes.
+    /// </summary>
+    public static (IReadOnlySet<int>? StaticExclusions, HashSet<int> Rotating) SplitRotatingSubmodels(
+        BspData bsp, IReadOnlySet<int>? dropped)
+    {
+        var rotating = new HashSet<int>();
+        foreach (var entity in bsp.Entities)
+        {
+            if (entity.TryGetValue("classname", out string? name) && name == "func_rotating"
+                && TryGetSubmodelIndex(entity, out int index) && index < bsp.Models.Length
+                && bsp.Models[index].FaceCount > 0 && dropped?.Contains(index) != true)
+                rotating.Add(index);
+        }
+        if (rotating.Count == 0)
+            return (dropped, rotating);
+
+        var excluded = new HashSet<int>(rotating);
+        if (dropped is not null)
+            excluded.UnionWith(dropped);
+        return (excluded, rotating);
+    }
+
+    /// <summary>
     /// <see cref="VmapDocument"/> counterpart of <see cref="DroppedSubmodels(BspData, GametypeContext)"/>:
     /// resolves which inline <c>"*N"</c> submodels belong to gametype-filtered brush entities in a <c>.vmap</c>.
     /// </summary>

@@ -387,10 +387,10 @@ public partial class ServerListBox : MenuListBox
         if (high <= med) high = med + 1f;
 
         Color color;
-        // A row nobody has heard back from yet has ping 0 in the QC's host cache, and drawListBoxItem colours
-        // it from that like any other — so it comes out in the low-ping green until its real ping lands.
-        float ping = s.PingOrZero;
-        if (ping < low)
+        float ping = s.Ping;
+        if (ping < 0)
+            color = Colors.White;
+        else if (ping < low)
             color = MenuSkin.ServerListLowPing;
         else if (ping < med)
             color = MenuSkin.ServerListLowPing.Lerp(MenuSkin.ServerListMedPing, (ping - low) / (med - low));

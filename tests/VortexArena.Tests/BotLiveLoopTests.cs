@@ -4,6 +4,7 @@ using System.Numerics;
 using VortexArena.Common.Framework;
 using VortexArena.Common.Gameplay;
 using VortexArena.Common.Services;
+using VortexArena.Common.Gameplay.Damage;
 using VortexArena.Engine.Collision;
 using VortexArena.Engine.Simulation;
 using VortexArena.Server;
@@ -486,6 +487,97 @@ public class BotLiveLoopTests
         RunTo(world, world.Time + 1f);
         Assert.Equal(0, world.Clients.BotCount);
         Assert.Empty(world.Bots.Brains);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void LiveLoop_AirborneDeath_PreservesMomentumAndLandsUnlessNoclip(bool noclip)
+    {
+        var world = new GameWorld(FlatFloor(), SpawnDicts(new Vector3(0, 0, 32)));
+        world.Boot("dm");
+        Cvars.Set("bot_join_empty", 1);
+        Player bot = Assert.IsType<BotBrain>(world.Bots.AddBot("Falling")).Bot;
+        bot.SpawnShieldExpire = 0f;
+        Api.Entities.SetOrigin(bot, new Vector3(0, 0, 160));
+        bot.Velocity = new Vector3(100, 0, -50);
+        if (noclip) bot.MoveType = MoveType.Noclip;
+        Combat.Damage(bot, null, null, bot.Health + bot.ArmorValue + 1f, DeathTypes.Generic, bot.Origin, Vector3.Zero);
+        Assert.True(bot.IsCorpse);
+        Assert.Equal(noclip ? MoveType.Noclip : MoveType.Toss, bot.MoveType);
+
+        RunTo(world, world.Time + 0.1f);
+        if (noclip)
+        {
+            Assert.Equal(new Vector3(0, 0, 160), bot.Origin);
+            Assert.Equal(Vector3.Zero, bot.Velocity);
+            return;
+        }
+        Assert.InRange(bot.Origin.X, 9f, 12f);
+        Assert.True(bot.Origin.Z < 155f);
+        Assert.True(bot.Velocity.Z < -50f);
+        RunTo(world, world.Time + 0.65f);
+        Assert.True(bot.IsDead);
+        Assert.True(bot.OnGround);
+        Assert.InRange(bot.Origin.Z + bot.Mins.Z, -0.1f, 0.1f);
+        Assert.Equal(Vector3.Zero, bot.Velocity);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void LiveLoop_Respawn_PreservesDeathClipUntilBodyFades(bool ghosts)
+    {
+        var world = new GameWorld(FlatFloor(), SpawnDicts(new Vector3(0, 0, 32)));
+        world.Boot("dm");
+        Cvars.Set("bot_join_empty", 1);
+        Cvars.Set("g_respawn_ghosts", ghosts ? 1 : 0);
+        Cvars.Set("g_respawn_ghosts_time", "0.25");
+        Cvars.Set("g_respawn_ghosts_fadetime", "0.25");
+        Player bot = Assert.IsType<BotBrain>(world.Bots.AddBot("Respawning")).Bot;
+        RunTo(world, 0.1f);
+        bot.SpawnShieldExpire = 0f;
+        Api.Entities.SetOrigin(bot, new Vector3(300, 0, 160));
+        Combat.Damage(bot, null, null, bot.Health + bot.ArmorValue + 1f, DeathTypes.Generic, bot.Origin, Vector3.Zero);
+        var action = bot.AnimUpperAction;
+        float start = bot.AnimActionStart;
+        Assert.True(bot.IsCorpse);
+        Assert.True(world.Clients.Spawn(bot));
+        Assert.False(bot.IsDead);
+        Entity body = Assert.Single(world.Services.Entities.FindByClass(PlayerBody.ClassName));
+        Assert.Equal(DeadFlag.Dead, body.DeadState);
+        Assert.Equal(action, body.AnimUpperAction);
+        Assert.Equal(start, body.AnimActionStart);
+        Assert.Equal(ghosts ? MoveType.Fly : MoveType.Toss, body.MoveType);
+        RunTo(world, 0.25f);
+        Assert.True(ghosts ? body.Origin.Z > 160f : body.Origin.Z < 160f);
+        RunTo(world, 1.3f);
+        Assert.True(body.IsFreed);
+    }
+
+    [Fact]
+    public void LiveLoop_DelayedRespawn_FadesCorpseWithoutRecreatingIt()
+    {
+        var world = new GameWorld(FlatFloor(), SpawnDicts(new Vector3(0, 0, 32)));
+        world.Boot("dm");
+        Cvars.Set("sv_spectate", 0);
+        Cvars.Set("g_forced_respawn", 0);
+        var player = world.Clients.ClientConnect(netName: "Falling").Player;
+        world.Clients.Join(player);
+        RunTo(world, 0.1f);
+        player.SpawnShieldExpire = 0f;
+        Api.Entities.SetOrigin(player, new Vector3(0, 0, 160));
+        Combat.Damage(player, null, null, player.Health + player.ArmorValue + 1f, DeathTypes.Generic, player.Origin, Vector3.Zero);
+        Assert.True(player.IsCorpse);
+        Assert.InRange(player.CorpseFadeStart - world.Time, 5.9f, 7f);
+        RunTo(world, player.CorpseFadeStart + 0.5f);
+        Assert.True(player.OnGround);
+        Assert.InRange(player.Alpha, 0.45f, 0.55f);
+        RunTo(world, player.CorpseFadeStart + 1.1f);
+        Assert.True(player.Alpha < 0f);
+        Assert.True(world.Clients.Spawn(player));
+        Assert.Empty(world.Services.Entities.FindByClass(PlayerBody.ClassName));
+        Assert.Equal(1f, player.Alpha);
     }
 
     [Fact]

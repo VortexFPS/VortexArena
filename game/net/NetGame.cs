@@ -4865,6 +4865,10 @@ public sealed partial class NetGame : Node3D
                 _radar.Maximized ? 1f : 1f - (_scoreboard?.FadeAlpha ?? 0f));
             _radar.DriveFrame(delta);
         }
+        // The networked scoreboard is the other sibling outside HudManager's list: its cross-fade (and so whether it
+        // is drawn at all) runs in DriveFrame, which nothing else calls since panels stopped owning _Process.
+        if (_scoreboard is not null && GodotObject.IsInstanceValid(_scoreboard))
+            _scoreboard.DriveFrame(delta);
         if (_waypointLayer is not null && _client is not null)
         {
             _waypointLayer.Spectator = _client.SpectateeStatus != 0;

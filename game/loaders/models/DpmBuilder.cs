@@ -335,21 +335,35 @@ public static class DpmBuilder
         return root;
     }
 
+    /// <summary>
+    /// Godot names for the skeleton's bones, index for index: sanitized (a Mixamo rig's <c>mixamorig:Hips</c>
+    /// becomes <c>mixamorig_Hips</c>), empty ones named <c>bone&lt;b&gt;</c>, repeats made unique. Used for
+    /// both <c>AddBone</c> and the animation track paths, which must agree. Before 2026-12-20 the names went
+    /// in raw, so a ':' made <c>add_bone</c> refuse every bone and the model loaded with an empty skeleton
+    /// (seen on a legacy server with the <c>zzz-quake1-champions</c> player models).
+    /// </summary>
     private static string[] ResolveBoneNames(DpmBone[] bones)
     {
-        var names = new string[bones.Length];
-        var used = new HashSet<string>(StringComparer.Ordinal);
+        var raw = new string[bones.Length];
         for (int b = 0; b < bones.Length; b++)
+            raw[b] = bones[b].Name;
+        return VortexArena.Formats.BoneNames.ResolveUnique(raw, "bone");
+    }
+
+    /// <summary>True when any bone name had to be changed for Godot; <paramref name="example"/> is the
+    /// first such raw name. Lets the loader say which model was renamed, once.</summary>
+    internal static bool HasRenamedBones(DpmData dpm, out string example)
+    {
+        foreach (DpmBone bone in dpm.Bones)
         {
-            string boneName = string.IsNullOrEmpty(bones[b].Name) ? $"bone{b}" : bones[b].Name;
-            if (!used.Add(boneName))
+            if (VortexArena.Formats.BoneNames.NeedsSanitizing(bone.Name))
             {
-                boneName = $"{boneName}~{b}";
-                used.Add(boneName);
+                example = bone.Name;
+                return true;
             }
-            names[b] = boneName;
         }
-        return names;
+        example = "";
+        return false;
     }
 
     // ===============================================================================================
@@ -700,12 +714,5 @@ public static class DpmBuilder
     }
 
     /// <summary>Strip characters Godot disallows in node names (':' '/' '@' '%' and dots).</summary>
-    private static string SanitizeName(string raw)
-    {
-        Span<char> buf = stackalloc char[raw.Length];
-        int n = 0;
-        foreach (char c in raw)
-            buf[n++] = c is ':' or '/' or '@' or '%' or '.' ? '_' : c;
-        return new string(buf[..n]);
-    }
+    private static string SanitizeName(string raw) => VortexArena.Formats.BoneNames.Sanitize(raw);
 }

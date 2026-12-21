@@ -223,17 +223,38 @@ jobs:
       # to vulkan=no with a warning, which is right for a build smoke and wrong for us. A template built
       # without Vulkan cannot render anything; shipping one would be worse than shipping none, and the
       # marker check cannot see the difference. So this fails hard instead.
+      #
+      # Godot 4.6.3's misc/scripts/install_vulkan_sdk_macos.sh runs the installer with no component list,
+      # and from SDK 1.4.370.0 the default set is only com.lunarg.vulkan + .core: MoltenVK is not installed
+      # and scons fails as above (run 50650757565, 2026-12-20). Godot master's copy of the script names
+      # `com.lunarg.vulkan.core com.lunarg.vulkan.moltenvk` explicitly; this step does the same, then checks
+      # for the exact file Godot's detect_mvk() probes, so a future layout change fails here, by name,
+      # instead of minutes later inside scons.
       - name: Install the Vulkan SDK (macOS)
         if: matrix.leg == 'macos'
-        working-directory: godot
         shell: bash
         run: |
           set -euo pipefail
-          if ! sh misc/scripts/install_vulkan_sdk_macos.sh; then
-            echo "::error::Vulkan SDK install failed. Not falling back to vulkan=no: a template built"
-            echo "::error::without Vulkan cannot render, and nothing downstream would detect that."
+          fail() {
+            echo "::error::$1"
+            echo "::error::Not falling back to vulkan=no: a template built without Vulkan cannot render,"
+            echo "::error::and nothing downstream would detect that."
             exit 1
-          fi
+          }
+          ver="$(curl -fsSL https://sdk.lunarg.com/sdk/download/latest/mac/config.json | jq -r '.version')"
+          [ -n "$ver" ] && [ "$ver" != "null" ] || fail "could not read the latest Vulkan SDK version"
+          echo "Vulkan SDK $ver"
+          tmp="$(mktemp -d)"
+          curl -fsSL "https://sdk.lunarg.com/sdk/download/latest/mac/vulkan-sdk.zip" -o "$tmp/vulkan-sdk.zip"
+          unzip -q "$tmp/vulkan-sdk.zip" -d "$tmp"
+          app="$tmp/vulkansdk-macOS-$ver.app/Contents/MacOS/vulkansdk-macOS-$ver"
+          [ -x "$app" ] || fail "the SDK zip no longer contains vulkansdk-macOS-$ver.app"
+          "$app" --accept-licenses --default-answer --confirm-command install \
+            com.lunarg.vulkan.core com.lunarg.vulkan.moltenvk || fail "the Vulkan SDK installer failed"
+          rm -rf "$tmp"
+          lib="$HOME/VulkanSDK/$ver/macOS/lib/MoltenVK.xcframework/macos-arm64_x86_64/libMoltenVK.a"
+          [ -f "$lib" ] || { ls -R "$HOME/VulkanSDK/$ver" | head -80; fail "MoltenVK not found at $lib"; }
+          echo "MoltenVK: $lib"
 
       # Parse the ENTIRE argument line without compiling. `--help` makes Godot's SConstruct configure,
       # print its options and exit 0; a malformed line exits 2 with the reason. Verified locally against

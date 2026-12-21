@@ -121,6 +121,23 @@ no step at all, with every job still green.
   Vulkan (and a fatal OOB crash in GLES3). Cross-platform (`modules/`), no binary marker; verify
   behaviourally under `thread_model=2`.
 
+- **godot-4.6.3-rd-ownership-after-render-thread.patch** (2026-12-20, **not yet in any published
+  template**; ships in the next rebuild) — backport of
+  [godotengine/godot#126350](https://github.com/godotengine/godot/pull/126350) (merged to `master`
+  2026-12-11, milestone 4.9; fixes [#119000](https://github.com/godotengine/godot/issues/119000)).
+  `RenderingServerDefault::finish()` in `servers/rendering/rendering_server_default.cpp` now calls
+  `RenderingDevice::make_current()` once the render thread has exited, so the main thread owns the
+  device again. Under `thread_model=2`, `_assign_mt_ids` gives the device to the render thread at startup
+  and nothing gave it back, so when the display server deleted it on the main thread
+  (`~DisplayServerWindows` → `memdelete(rendering_device)` → `~RenderingDevice` → `finalize()`),
+  finalize's render-thread guard failed and it returned before freeing anything. Every threaded run
+  ended with `ERROR: This function (finalize) can only be called from the render thread.` and
+  `WARNING: ObjectDB instances leaked at exit`; neither appears under `--render-thread safe`.
+  Cross-platform (`servers/`), no binary marker. Verify it behaviourally: launch a build from the new
+  template, quit from the menu, and check that neither line is printed. The only difference from
+  upstream is the missing `#ifdef RD_ENABLED`: 4.6.3 uses `RenderingDevice` unguarded in the same file.
+  Drop it at 4.9, or earlier if it is cherry-picked to 4.8.x.
+
 ## Rebuilding the template
 
 **Use `tools/build-engine.sh`** (`./vx build-engine`). It is the executable copy of

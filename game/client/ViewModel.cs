@@ -455,12 +455,12 @@ public partial class ViewModel : Node3D
         Skeleton3D? skel = VortexArena.Game.Loaders.Models.IqmBuilder.FindSkeleton(model);
         if (skel is null)
             return null;
-        // Bones may be stored under a sanitized name (IqmBuilder replaces ':','/','@','%','.' with '_'); the
-        // muzzle tag names (tag_shot/shot/…) contain none of those, so a direct find suffices, but fall back to
-        // a sanitized find for safety.
+        // Bones are stored under a sanitized name (BoneNames.Sanitize: ':','/','@','%','.' become '_', for IQM
+        // and DPM alike); the muzzle tag names (tag_shot/shot/…) contain none of those, so a direct find
+        // suffices, but fall back to a sanitized find for safety.
         int idx = skel.FindBone(boneName);
         if (idx < 0)
-            idx = skel.FindBone(boneName.Replace(':', '_').Replace('/', '_').Replace('@', '_').Replace('%', '_').Replace('.', '_'));
+            idx = skel.FindBone(VortexArena.Formats.BoneNames.Sanitize(boneName));
         if (idx < 0)
             return null;
         var follow = new BoneAttachment3D { Name = boneName + "_follow" };

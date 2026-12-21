@@ -146,6 +146,14 @@ Open `_scratch/trace.nettrace` in PerfView or `TraceEvent`. Samples inside `Godo
 
 To find the camera, run with `--cvar r_debug_frustum_probe 1` (or type `r_debug_frustum_probe 1` in the console during a match). `game/client/FrustumProbe.cs` then runs Godot's own corner test (`FrustumCornerCheck`) every frame against each camera that is current in its viewport. For every failing camera it prints a `[frustumprobe]` line with the camera's scene path, projection, near/far, viewport size, origin and planes: the first 10 failures in full, then a count every 300 failures. Setting it back to 0 prints a one-line total. It is inert at the default 0. While on, it shows in the profiler as `frustumprobe`.
 
+The probe only checks cameras that are *current*, and it runs its own copy of the test, so it can miss a camera Godot renders some other way. To cover that gap, the windowed client always runs a second, passive watch, `game/client/LightCullerErrorWatch.cs` (pure logic in `src/VortexArena.Common/Diagnostics/LightCullerErrorWatch.cs`). It registers a Godot `Logger` with `OS.AddLogger`, so it sees the real `prepare_camera` error the moment Godot logs it, from whichever thread logs it (usually the render thread). On the next frame it prints a `[lightculler]` report:
+
+- a header with the number of new errors, the session total, `report k of 5`, the first error's function, file, line and message, and the managed thread it came from (with the main thread's number for comparison);
+- every `Camera3D` in the tree at that frame (the first 32, then a count of the rest): scene path, `CURRENT` or `-`, its viewport's path and size, projection, FOV, near and far, and `frustum=ok` or `frustum=NO <corner> CORNER`;
+- for each camera whose frustum fails the corner test, the same plane dump the probe prints, tagged `[lightculler]`.
+
+The report comes one frame after the error, so a camera that existed only for that one frame may already be gone. A report that lists only `frustum=ok` cameras points at exactly that kind of short-lived camera. After 5 full reports it prints a one-line count each time the total passes a multiple of 500, and at exit it prints the session total. Nothing runs headless (`--dedicated`, CI), and in the profiler it shows as `lightcullerwatch` (one atomic read per frame while no errors arrive). To find the reports in a log: `grep '\[lightculler\]' _scratch/<log>`.
+
 ---
 
 ## Rules for Contributors

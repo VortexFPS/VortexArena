@@ -1,3 +1,5 @@
+using System.Collections.Generic;
+using System;
 using System.Numerics;
 using VortexArena.Common;
 using VortexArena.Common.Framework;
@@ -25,8 +27,19 @@ namespace VortexArena.Tests;
 /// nearby player and chases it.
 /// </summary>
 [Collection("GlobalState")]
-public class InvasionMonsterSpawnTests
+public class InvasionMonsterSpawnTests : IDisposable
 {
+    // Invasion's hooks are static (one of them blocks all player-on-player damage): every Invasion a test starts is
+    // stopped when the test ends, or it would decide later tests' outcomes. The class runs in GlobalState, sequentially.
+    private static readonly List<Invasion> s_started = new();
+
+    public void Dispose()
+    {
+        foreach (Invasion inv in s_started)
+            inv.Deactivate();
+        s_started.Clear();
+    }
+
     private const float Gravity = 800f;
 
     private sealed class Harness
@@ -52,6 +65,7 @@ public class InvasionMonsterSpawnTests
         // round 1, 10 players => skill = 1 + (int)max(1, 10*0.3) = 1 + 3 = 4 (distinct from the engine default of 1).
         var inv = new Invasion { PlayerCount = 10 };
         inv.Activate();
+        s_started.Add(inv);
         return new Harness { Services = services, Sim = sim, Inv = inv };
     }
 

@@ -24,8 +24,13 @@ public sealed class MatchEventRaiseTests : IDisposable
     private readonly IEngineServices? _prevServices = Api.Services;
     private readonly IDamageSystem? _prevDamage = Combat.System;
 
+    // The mutator hook chains are static: a mutator another test left active would decide these tests' outcome.
+    // Start and end with none active, as the mutator tests do. (Gametypes clean up their own: InvasionVariantsTests.)
+    public MatchEventRaiseTests() => MutatorActivation.DeactivateAll();
+
     public void Dispose()
     {
+        MutatorActivation.DeactivateAll();
         Combat.System = _prevDamage!;
         Api.Services = _prevServices!;
     }

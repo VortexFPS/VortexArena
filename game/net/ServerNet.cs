@@ -2097,16 +2097,21 @@ public sealed class ServerNet : IDisposable
     // nothing moved this tick. Encode once per change, including the final unlink.
     private void SendMapPortals(PeerState? joining = null)
     {
-        if (_world.MapBsp is null || _world.GameType is EditorMode
+        if (_world.GameType is EditorMode
             || (_world.Warpzones.Zones.Count == 0 && _lastPortals.Count == 0)) return;
         var zones = _world.Warpzones.Zones;
         _mapPortals.Clear();
         for (int i = 0; i < zones.Count; i++)
         {
             var z = zones[i];
-            if (z.Owner is not null || z.Trigger is not { IsFreed: false } brush) continue;
+            if (z.IsGunPortal && z.Owner is Player owner)
+            {
+                _mapPortals.Add(WarpzoneStateWire.GunEntry(z, NetIdFor(owner)));
+                continue;
+            }
+            if (_world.MapBsp is null || z.Owner is not null || z.Trigger is not { IsFreed: false } brush) continue;
             if (!VortexArena.Engine.Collision.BspWarpzoneViews.TryInlineModel(brush.Model, out int model)
-                || model >= _world.MapBsp.Models.Length || model > ushort.MaxValue) continue;
+                || model >= _world.MapBsp.Models.Length || model >= WarpzoneStateWire.GunBit) continue;
             int dest = 0;
             if (z.Linked && z.Partner is { Owner: null, Trigger: { IsFreed: false } exit })
                 VortexArena.Engine.Collision.BspWarpzoneViews.TryInlineModel(exit.Model, out dest);
@@ -2119,7 +2124,9 @@ public sealed class ServerNet : IDisposable
             // state sent so motion on the very next tick is never swallowed.
             _lastPortals.AddRange(_mapPortals);
             _havePortalBaseline = true;
-            if (joining is null) return;
+            // A map without authored portals has no baseline until the first gun shot.
+            if (joining is null && !_mapPortals.Exists(z => (z.Model & WarpzoneStateWire.GunBit) != 0)) return;
+            _mapPortalsChanged = true;
         }
         else if (joining is null)
         {
@@ -2558,7 +2565,7 @@ public sealed class ServerNet : IDisposable
         SendQuickMenuFile(peerId);
         foreach (string sample in _world.Services.SoundImpl.PrecachedSamples)
             SendSoundPrecache(peerId, sample);
-        if (warpzoneKey.Length == 0 || _mapPortalsChanged) SendMapPortals(st);
+        if (warpzoneKey.Length == 0 || _mapPortalsChanged || _world.Warpzones.Zones.Any(z => z.IsGunPortal)) SendMapPortals(st);
         SendWarpzoneCameraPoses(st);
 
         // Offer this server's mod, if it has one. The offer itself goes out on the next PumpMods.

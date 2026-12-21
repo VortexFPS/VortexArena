@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using Godot;
 using VortexArena.Formats.Materials;
 using VortexArena.Common.Gameplay;  // WarpzoneTrace, WarpzoneManager, Warpzone, WarpzoneTransform
@@ -200,6 +201,7 @@ public partial class PortalRenderer : Node3D
         "shader_type spatial;\n" +
         "render_mode unshaded, cull_disabled, depth_draw_opaque;\n" +
         "uniform sampler2D portal_tex : filter_linear, repeat_disable;\n" +
+        "uniform vec3 gun_rim = vec3(0.0);\n" +
         "uniform bool wz_match_view = false;\n" +
         "uniform sampler2D wz_normal_map : hint_normal, filter_linear_mipmap, repeat_enable;\n" +
         "global uniform float dp_time;\n" +
@@ -225,6 +227,8 @@ public partial class PortalRenderer : Node3D
         "    POSITION = PROJECTION_MATRIX * VIEW_MATRIX * vec4(wpos, 1.0);\n" +
         "}\n" +
         "void fragment() {\n" +
+        "    float radius = length(UV * 2.0 - 1.0);\n" +
+        "    if (gun_rim.x > 0.0 && radius > 1.0) discard;\n" +
         "    vec3 d = wpos - wz_center;\n" +
         "    float a = dot(d, wz_right);\n" +
         "    float b = dot(d, wz_up);\n" +
@@ -246,6 +250,10 @@ public partial class PortalRenderer : Node3D
         "    }\n" +
         "    ALBEDO = dp_fb(texture(portal_tex, dp_distort(uv, shift, vec2(textureSize(portal_tex, 0)))).rgb);\n" +
         "    if (wz_fade < 0.999) { ALBEDO = mix(dp_fb(vec3(0.015, 0.02, 0.03)), ALBEDO, wz_fade); } }\n" +
+        "    if (gun_rim.x > 0.0) {\n" +
+        "        float edge = smoothstep(0.905, 0.97, radius);\n" +
+        "        ALBEDO = mix(ALBEDO, gun_rim * 1.7, edge) + vec3(0.6) * exp(-abs(radius - 0.96) * 100.0);\n" +
+        "    }\n" +
         "}\n";
 
     /// <summary>
@@ -274,6 +282,10 @@ public partial class PortalRenderer : Node3D
                 p.Viewport.QueueFree();
         }
         _portals.Clear();
+        foreach (var disc in _discs.Values) disc.QueueFree();
+        _discs.Clear();
+        _gunManager = null;
+        _gunsEnabled = false;
         foreach (var (surface, _) in _brushSurfaces)
             if (GodotObject.IsInstanceValid(surface)) surface.Transform = Transform3D.Identity;
         _brushSurfaces.Clear();
@@ -298,13 +310,12 @@ public partial class PortalRenderer : Node3D
         if (DisplayServer.GetName() == "headless" || Api.Services is null || !PortalRenderEnabled())
             return; // disabled → portal surfaces keep their placeholder material
 
+        _gunsEnabled = true;
         WarpzoneManager? zones = mapZones ?? WarpzoneTrace.AmbientManager;
 
         Node? portalsRoot = mapRoot.GetNodeOrNull("Portals");
         if (portalsRoot is null)
             return; // map has no warpzone surfaces
-
-        Viewport? mainVp = GetViewport();
 
         foreach (Node child in portalsRoot.GetChildren())
         {
@@ -374,149 +385,232 @@ public partial class PortalRenderer : Node3D
             else if (zones is null || !TryMatchZone(zones, surfOrigin, surfNormal, out matchedZone, out t))
                 continue;
 
-            // The window rectangle on the EXIT plane: warp the entry mesh's corners through the zone and
-            // measure their spread along the exit plane's in-plane basis. (A rotation preserves extents, so
-            // these also serve the entry-side shader mapping.)
-            NVec3 exitCenter = t.Valid ? t.TransformOrigin(surfOrigin) : default;
-            Aabb local = surface.GetAabb();
-            float halfR = 1f, halfU = 1f;
-            for (int i = 0; t.Valid && i < 8; i++)
-            {
-                Vector3 cornerG = surface.GlobalTransform * local.GetEndpoint(i);
-                NVec3 cQ = t.TransformOrigin(Coords.ToQuake(cornerG)) - exitCenter;
-                halfR = Mathf.Max(halfR, Mathf.Abs(NVec3.Dot(cQ, t.OutRight)));
-                halfU = Mathf.Max(halfU, Mathf.Abs(NVec3.Dot(cQ, t.OutUp)));
-            }
-
-            // Allocate both sides at the crossing size before the player can
-            // see the return view in the corner of a frame.
-            var size = new Vector2I(512, 512);
-            if (mainVp is not null)
-            {
-                Vector2 screen = mainVp.GetVisibleRect().Size;
-                if (fixedCamera is null)
-                    size = CrossingSize(screen * Mathf.Max(mainVp.Scaling3DScale, 0.25f));
-                else
-                    size.X = Mathf.RoundToInt(size.Y * screen.Aspect());
-            }
-
-            var vp = new SubViewport
-            {
-                Name = $"PortalView_{_portals.Count}",
-                Size = size,
-                PositionalShadowAtlasSize = ShadowSettings.WorldCasts ? 1024 : 0,
-                RenderTargetUpdateMode = fixedCamera is null && t.Valid
-                    ? SubViewport.UpdateMode.Always
-                    : SubViewport.UpdateMode.Disabled,
-                // The portal camera hugs the exit plane from behind: occlusion culling would cull the whole
-                // room whenever a config enables it (the camera is inside the wall volume). The frustum clip
-                // does the real work.
-                UseOcclusionCulling = false,
-            };
-            if (mainVp is not null)
-            {
-                vp.World3D = mainVp.World3D;     // share the live scene (map, players, effects, sun)
-                // (draws 2026-08-02) MSAA inherit is now a cvar: a portal texture sampled through a
-                // projective UV gains little from 4x MSAA and pays 4x the fragment/resolve cost — AND a
-                // differing portal MSAA level is a new PSO family the warm pass must cover, so the DEFAULT
-                // stays inherit (parity). `cl_portal_msaa 0` renders portals MSAA-off for the cheap path.
-                bool inheritMsaa = ReadClientFloat("cl_portal_msaa", 1f) != 0f;
-                vp.Msaa3D = inheritMsaa ? mainVp.Msaa3D : Viewport.Msaa.Disabled;
-                vp.ScreenSpaceAA = mainVp.ScreenSpaceAA;
-                vp.UseDebanding = mainVp.UseDebanding;
-                vp.AnisotropicFilteringLevel = mainVp.AnisotropicFilteringLevel;
-            }
-            else
-            {
-                vp.OwnWorld3D = true;
-            }
-            AddChild(vp);
-
-            // Fixed orientation: perpendicular to the exit plane, looking INTO the exit room. Basis columns =
-            // (right, up, -forward) in Godot space. KeepHeight ensures camTanX == camTanY * aspect.
-            var basis = t.Valid
-                ? new Basis(Coords.ToGodot(t.OutRight), Coords.ToGodot(t.OutUp), -Coords.ToGodot(t.OutForward))
-                : Basis.Identity;
-            var cam = new Camera3D
-            {
-                Name = "PortalCam",
-                Current = true,
-                KeepAspect = Camera3D.KeepAspectEnum.Height,
-                // Exclude the portal surfaces themselves (no portal-in-portal feedback) AND the first-person
-                // viewmodel layer: DP hides RENDER_VIEWMODEL entities in every reflection/refraction sub-view
-                // (gl_rmain.c R_View_UpdateEntityVisible renderimask), and the gun's short-depth-range remap
-                // would otherwise smear it across the whole portal image whenever a portal shows your position.
-                CullMask = mainCamera.CullMask & ~(PortalSurfaceLayerBit | ViewModelRenderFx.RenderLayerBit),
-            };
-            vp.AddChild(cam);
-            if (t.Valid)
-                cam.GlobalBasis = basis;
-
-            // Ensure global shader parameters (including dp_framebuffer used by DisplayFramebuffer.ShaderFunctions)
-            // are registered before compiling the shared portal shaders.
-            WorldTint.EnsureRegistered();
-
-            // One shared Shader program for every portal (the code is a constant) — each portal's MATERIAL
-            // stays its own (it carries that portal's viewport texture + plane params). Previously each of the
-            // up-to-6 portals compiled an identical program with its own PSO family.
-            var mat = new ShaderMaterial { Shader = fixedCamera is null ? SharedPortalShader : FixedCameraShader };
-            mat.SetShaderParameter(ParamPortalTex, vp.GetTexture());
-            if (fixedCamera is null && t.Valid)
-            {
-                mat.SetShaderParameter(ParamHalfSize, new Vector2(halfR, halfU));
-                if (surface.HasMeta("wz_normal_map"))
-                {
-                    mat.SetShaderParameter("wz_normal_map", surface.GetMeta("wz_normal_map"));
-                    mat.SetShaderParameter("wz_scroll", surface.GetMeta("wz_scroll"));
-                }
-                mat.SetShaderParameter(ParamWzCenter, Coords.ToGodot(surfOrigin));
-                mat.SetShaderParameter(ParamWzRight, Coords.ToGodot(t.InRight));
-                mat.SetShaderParameter(ParamWzUp, Coords.ToGodot(t.InUp));
-            }
-            if ((fixedCamera is null && t.Valid) || (fixedCamera is not null && fixedCamera() is not null))
-                surface.MaterialOverride = mat;
-            uint originalLayers = surface.Layers;
-            surface.Layers = PortalSurfaceLayerBit;
-
-            // On-screen gate: only re-render the exit view while the window itself is visible to the main
-            // camera. The window mesh is a FLAT quad — grow the notifier box so the culling test never sees a
-            // degenerate AABB.
-            var notifier = new VisibleOnScreenNotifier3D { Aabb = local.Grow(0.5f) };
-            surface.AddChild(notifier);
-
-            Aabb worldAabb = surface.GlobalTransform * local;
-            Vector3 gMin = worldAabb.Position, gMax = worldAabb.End;
-            const float PvsPad = 32f;
-            NVec3 quakeMin = new(gMin.X - PvsPad, -gMax.Z - PvsPad, gMin.Y - PvsPad);
-            NVec3 quakeMax = new(gMax.X + PvsPad, -gMin.Z + PvsPad, gMax.Y + PvsPad);
-            float fadeStart = surface.HasMeta("wz_fadestart") ? surface.GetMeta("wz_fadestart").AsSingle()
-                : (matchedZone?.Trigger?.WarpzoneFadeStart ?? 0f);
-            float fadeEnd = surface.HasMeta("wz_fadeend") ? surface.GetMeta("wz_fadeend").AsSingle()
-                : (matchedZone?.Trigger?.WarpzoneFadeEnd ?? 0f);
-
-            _portals.Add(new Portal
-            {
-                Surface = surface, Zone = matchedZone, Transform = t,
-                LastSurfaceXform = surface.GlobalTransform,
-                LocalOriginG = surface.GlobalTransform.AffineInverse() * Coords.ToGodot(surfOrigin),
-                FixedCamera = fixedCamera, OriginalLayers = originalLayers,
-                Viewport = vp, Cam = cam,
-                Material = mat, Notifier = notifier,
-                Refraction = surface.HasMeta("wz_refract") ? surface.GetMeta("wz_refract").AsSingle() : 0f,
-                InOriginQ = t.Valid ? t.InOrigin : surfOrigin, InForwardQ = t.Valid ? t.InForward : surfNormal,
-                EntryCenterQ = surfOrigin, InRightQ = t.InRight, InUpQ = t.InUp,
-                ExitCenterQ = exitCenter, OutFwdQ = t.OutForward, OutRightQ = t.OutRight, OutUpQ = t.OutUp,
-                HalfR = halfR, HalfU = halfU, ExitBasisG = basis,
-                ExitViewQuake = t.OutOrigin + t.OutForward * 8f, // just inside the exit room's airspace
-                QuakeMin = quakeMin, QuakeMax = quakeMax,
-                WorldAabb = worldAabb.Grow(0.5f),
-                FadeStart = fadeStart, FadeEnd = fadeEnd,
-            });
+            AddWindow(surface, matchedZone, t, surfOrigin, surfNormal, fixedCamera);
         }
 
         ActiveMapHasPortals = _portals.Count > 0;
         if (_portals.Count > 0)
             GD.Print($"[PortalRenderer] {_portals.Count} live portal(s)");
+    }
+
+    private void AddWindow(MeshInstance3D surface, Warpzone? matchedZone, WarpzoneTransform t,
+        NVec3 surfOrigin, NVec3 surfNormal, Func<WarpzoneCamera.Pose?>? fixedCamera)
+    {
+        var mainCamera = _mainCamera!;
+        Viewport? mainVp = GetViewport();
+        // The window rectangle on the EXIT plane: warp the entry mesh's corners through the zone and
+        // measure their spread along the exit plane's in-plane basis. (A rotation preserves extents, so
+        // these also serve the entry-side shader mapping.)
+        NVec3 exitCenter = t.Valid ? t.TransformOrigin(surfOrigin) : default;
+        Aabb local = surface.GetAabb();
+        float halfR = 1f, halfU = 1f;
+        for (int i = 0; t.Valid && i < 8; i++)
+        {
+            Vector3 cornerG = surface.GlobalTransform * local.GetEndpoint(i);
+            NVec3 cQ = t.TransformOrigin(Coords.ToQuake(cornerG)) - exitCenter;
+            halfR = Mathf.Max(halfR, Mathf.Abs(NVec3.Dot(cQ, t.OutRight)));
+            halfU = Mathf.Max(halfU, Mathf.Abs(NVec3.Dot(cQ, t.OutUp)));
+        }
+
+        // Allocate both sides at the crossing size before the player can
+        // see the return view in the corner of a frame.
+        var size = new Vector2I(512, 512);
+        if (mainVp is not null)
+        {
+            Vector2 screen = mainVp.GetVisibleRect().Size;
+            if (matchedZone?.IsGunPortal == true)
+                size = new Vector2I(256, 256); // grow on first visible frame
+            else if (fixedCamera is null)
+                size = CrossingSize(screen * Mathf.Max(mainVp.Scaling3DScale, 0.25f));
+            else
+                size.X = Mathf.RoundToInt(size.Y * screen.Aspect());
+        }
+
+        var vp = new SubViewport
+        {
+            Name = $"PortalView_{_portals.Count}",
+            Size = size,
+            PositionalShadowAtlasSize = ShadowSettings.WorldCasts ? 1024 : 0,
+            RenderTargetUpdateMode = fixedCamera is null && t.Valid
+                ? SubViewport.UpdateMode.Always
+                : SubViewport.UpdateMode.Disabled,
+            // The portal camera hugs the exit plane from behind: occlusion culling would cull the whole
+            // room whenever a config enables it (the camera is inside the wall volume). The frustum clip
+            // does the real work.
+            UseOcclusionCulling = false,
+        };
+        if (mainVp is not null)
+        {
+            vp.World3D = mainVp.World3D;     // share the live scene (map, players, effects, sun)
+            // (draws 2026-08-02) MSAA inherit is now a cvar: a portal texture sampled through a
+            // projective UV gains little from 4x MSAA and pays 4x the fragment/resolve cost — AND a
+            // differing portal MSAA level is a new PSO family the warm pass must cover, so the DEFAULT
+            // stays inherit (parity). `cl_portal_msaa 0` renders portals MSAA-off for the cheap path.
+            bool inheritMsaa = ReadClientFloat("cl_portal_msaa", 1f) != 0f;
+            vp.Msaa3D = inheritMsaa ? mainVp.Msaa3D : Viewport.Msaa.Disabled;
+            vp.ScreenSpaceAA = mainVp.ScreenSpaceAA;
+            vp.UseDebanding = mainVp.UseDebanding;
+            vp.AnisotropicFilteringLevel = mainVp.AnisotropicFilteringLevel;
+        }
+        else
+        {
+            vp.OwnWorld3D = true;
+        }
+        AddChild(vp);
+
+        // Fixed orientation: perpendicular to the exit plane, looking INTO the exit room. Basis columns =
+        // (right, up, -forward) in Godot space. KeepHeight ensures camTanX == camTanY * aspect.
+        var basis = t.Valid
+            ? new Basis(Coords.ToGodot(t.OutRight), Coords.ToGodot(t.OutUp), -Coords.ToGodot(t.OutForward))
+            : Basis.Identity;
+        var cam = new Camera3D
+        {
+            Name = "PortalCam",
+            Current = true,
+            KeepAspect = Camera3D.KeepAspectEnum.Height,
+            // Exclude the portal surfaces themselves (no portal-in-portal feedback) AND the first-person
+            // viewmodel layer: DP hides RENDER_VIEWMODEL entities in every reflection/refraction sub-view
+            // (gl_rmain.c R_View_UpdateEntityVisible renderimask), and the gun's short-depth-range remap
+            // would otherwise smear it across the whole portal image whenever a portal shows your position.
+            CullMask = mainCamera.CullMask & ~(PortalSurfaceLayerBit | ViewModelRenderFx.RenderLayerBit),
+        };
+        vp.AddChild(cam);
+        if (t.Valid)
+            cam.GlobalBasis = basis;
+
+        // Ensure global shader parameters (including dp_framebuffer used by DisplayFramebuffer.ShaderFunctions)
+        // are registered before compiling the shared portal shaders.
+        WorldTint.EnsureRegistered();
+
+        // One shared Shader program for every portal (the code is a constant) — each portal's MATERIAL
+        // stays its own (it carries that portal's viewport texture + plane params). Previously each of the
+        // up-to-6 portals compiled an identical program with its own PSO family.
+        var mat = new ShaderMaterial { Shader = fixedCamera is null ? SharedPortalShader : FixedCameraShader };
+        mat.SetShaderParameter(ParamPortalTex, vp.GetTexture());
+        if (matchedZone?.IsGunPortal == true)
+            mat.SetShaderParameter("gun_rim", PortalDiscRenderer.Tint(matchedZone));
+        if (fixedCamera is null && t.Valid)
+        {
+            mat.SetShaderParameter(ParamHalfSize, new Vector2(halfR, halfU));
+            if (surface.HasMeta("wz_normal_map"))
+            {
+                mat.SetShaderParameter("wz_normal_map", surface.GetMeta("wz_normal_map"));
+                mat.SetShaderParameter("wz_scroll", surface.GetMeta("wz_scroll"));
+            }
+            mat.SetShaderParameter(ParamWzCenter, Coords.ToGodot(surfOrigin));
+            mat.SetShaderParameter(ParamWzRight, Coords.ToGodot(t.InRight));
+            mat.SetShaderParameter(ParamWzUp, Coords.ToGodot(t.InUp));
+        }
+        if ((fixedCamera is null && t.Valid) || (fixedCamera is not null && fixedCamera() is not null))
+            surface.MaterialOverride = mat;
+        uint originalLayers = surface.Layers;
+        surface.Layers = PortalSurfaceLayerBit;
+
+        // On-screen gate: only re-render the exit view while the window itself is visible to the main
+        // camera. The window mesh is a FLAT quad — grow the notifier box so the culling test never sees a
+        // degenerate AABB.
+        var notifier = new VisibleOnScreenNotifier3D { Aabb = local.Grow(0.5f) };
+        surface.AddChild(notifier);
+
+        Aabb worldAabb = surface.GlobalTransform * local;
+        Vector3 gMin = worldAabb.Position, gMax = worldAabb.End;
+        const float PvsPad = 32f;
+        NVec3 quakeMin = new(gMin.X - PvsPad, -gMax.Z - PvsPad, gMin.Y - PvsPad);
+        NVec3 quakeMax = new(gMax.X + PvsPad, -gMin.Z + PvsPad, gMax.Y + PvsPad);
+        float fadeStart = surface.HasMeta("wz_fadestart") ? surface.GetMeta("wz_fadestart").AsSingle()
+            : (matchedZone?.Trigger?.WarpzoneFadeStart ?? 0f);
+        float fadeEnd = surface.HasMeta("wz_fadeend") ? surface.GetMeta("wz_fadeend").AsSingle()
+            : (matchedZone?.Trigger?.WarpzoneFadeEnd ?? 0f);
+
+        _portals.Add(new Portal
+        {
+            Surface = surface, Zone = matchedZone, Transform = t,
+            LastSurfaceXform = surface.GlobalTransform,
+            LocalOriginG = surface.GlobalTransform.AffineInverse() * Coords.ToGodot(surfOrigin),
+            FixedCamera = fixedCamera, OriginalLayers = originalLayers,
+            Viewport = vp, Cam = cam,
+            Material = mat, Notifier = notifier,
+            Refraction = surface.HasMeta("wz_refract") ? surface.GetMeta("wz_refract").AsSingle() : 0f,
+            InOriginQ = t.Valid ? t.InOrigin : surfOrigin, InForwardQ = t.Valid ? t.InForward : surfNormal,
+            EntryCenterQ = surfOrigin, InRightQ = t.InRight, InUpQ = t.InUp,
+            ExitCenterQ = exitCenter, OutFwdQ = t.OutForward, OutRightQ = t.OutRight, OutUpQ = t.OutUp,
+            HalfR = halfR, HalfU = halfU, ExitBasisG = basis,
+            ExitViewQuake = t.OutOrigin + t.OutForward * 8f, // just inside the exit room's airspace
+            QuakeMin = quakeMin, QuakeMax = quakeMax,
+            WorldAabb = worldAabb.Grow(0.5f),
+            FadeStart = fadeStart, FadeEnd = fadeEnd,
+        });
+    }
+
+    private bool _gunsEnabled;
+    private WarpzoneManager? _gunManager;
+    private readonly Dictionary<Warpzone, MeshInstance3D> _discs = new();
+    private readonly List<(float Distance, Warpzone Zone)> _candidates = new();
+
+    // Use the ordered client state even on a threaded listen server. Never enumerate
+    // the simulation thread's changing portal list from the render thread.
+    private void SyncGunWindows(WarpzoneManager manager, Camera3D camera)
+    {
+        if (_gunManager != manager)
+        {
+            foreach (var (zone, oldDisc) in _discs)
+            {
+                if (manager.Zones.Contains(zone)) continue;
+                oldDisc.QueueFree();
+                _discs.Remove(zone);
+            }
+            _gunManager = manager;
+            foreach (var zone in manager.Zones)
+            {
+                if (!zone.IsGunPortal || _discs.ContainsKey(zone)) continue;
+                var disc = PortalDiscRenderer.Create(zone);
+                disc.Layers = PortalSurfaceLayerBit;
+                AddChild(disc);
+                _discs.Add(zone, disc);
+            }
+        }
+        if (_discs.Count == 0 && (_portals.Count == 0 || _portals[^1].Zone?.IsGunPortal != true)) return;
+        _candidates.Clear();
+        var eye = Coords.ToQuake(camera.GlobalPosition);
+        foreach (var (zone, disc) in _discs)
+        {
+            var pose = PortalDiscRenderer.Pose(zone);
+            if (disc.GlobalTransform != pose) disc.GlobalTransform = pose;
+            if (!zone.Linked) continue;
+            float distance = NVec3.DistanceSquared(eye, zone.InOrigin);
+            if (NVec3.Dot(eye - zone.InOrigin, zone.Transform.InForward) <= 0) distance += 1e12f;
+            _candidates.Add((distance, zone));
+        }
+        // Keep a bounded number of live views, with room for a pair even on
+        // maps that already use every authored window. Other ends keep their rim.
+        int authored = 0;
+        foreach (var portal in _portals)
+            if (portal.Zone?.IsGunPortal != true) authored++;
+        int budget = System.Math.Max(2, MaxPortals - authored);
+        if (_candidates.Count > budget)
+        {
+            _candidates.Sort(static (a, b) => a.Distance.CompareTo(b.Distance));
+            _candidates.RemoveRange(budget, _candidates.Count - budget);
+        }
+        for (int i = _portals.Count - 1; i >= authored; i--)
+        {
+            Portal p = _portals[i];
+            int match = -1;
+            for (int j = 0; j < _candidates.Count; j++)
+                if (_candidates[j].Zone == p.Zone) { match = j; break; }
+            if (match >= 0)
+            {
+                _candidates.RemoveAt(match);
+                continue;
+            }
+            p.Surface.MaterialOverride = null;
+            p.Notifier.QueueFree();
+            p.Viewport.QueueFree();
+            _portals.RemoveAt(i);
+        }
+        foreach (var (_, zone) in _candidates)
+            AddWindow(_discs[zone], zone, zone.Transform, zone.InOrigin, zone.Transform.InForward, null);
+        ActiveMapHasPortals = _portals.Count != 0;
     }
 
     private static float ReadClientFloat(string name, float fallback)
@@ -572,7 +666,7 @@ public partial class PortalRenderer : Node3D
 
     public override void _Process(double delta) => TickFrame(delta);
 
-    public void TickFrame(double delta)
+    public void TickFrame(double delta, WarpzoneManager? gunManager = null)
     {
         // (P4 2026-07-03) Named profiler scope: the _Process side of the portal drive (gates, frustum math,
         // adaptive resize). The exit-view renders themselves land in rcpu/gpu — a hitch here with rcpu/gpu
@@ -583,6 +677,8 @@ public partial class PortalRenderer : Node3D
         // Rebuilt every frame: only portals that actually render this frame contribute a PVS-union viewpoint.
         ActiveExitViewsQuake.Clear();
         ActivePortalViewsQuake.Clear();
+        if (_gunsEnabled && gunManager is not null && _mainCamera is not null)
+            SyncGunWindows(gunManager, _mainCamera);
         if (_portals.Count == 0 || _mainCamera is null)
             return;
 
@@ -807,7 +903,9 @@ public partial class PortalRenderer : Node3D
             }
 
             ActiveExitViewsQuake.Add(p.ExitViewQuake);
-            bool matchView = proj.MatchedNear > 0f;
+            // Gun windows have solid backing, no recessed map pocket. Always
+            // clip exactly at the exit plane to hide the wall behind the window.
+            bool matchView = proj.MatchedNear > 0f && p.Zone?.IsGunPortal != true;
             p.Material.SetShaderParameter(ParamMatchView, matchView);
             p.Material.SetShaderParameter(ParamWzDist, proj.PlaneDist);
             if (p.Refraction != 0f)
@@ -946,7 +1044,7 @@ public partial class PortalRenderer : Node3D
         NVec3 sn = surfNormal.LengthSquared() > 1e-9f ? NVec3.Normalize(surfNormal) : surfNormal;
         foreach (Warpzone wz in zones.Zones)
         {
-            if (wz.Owner is not null)
+            if (wz.IsGunPortal || wz.Owner is not null)
                 continue;
             NVec3 inOrigin = wz.Transform.Valid ? wz.Transform.InOrigin : wz.InOrigin;
             NVec3 inFwd = wz.Transform.Valid ? wz.Transform.InForward : Common.Math.QMath.Forward(wz.InAngles);

@@ -48,7 +48,7 @@ public static class WarpzoneView
         float best = MathF.Min(Vector3.DistanceSquared(from, to), 256f * 256f);
         foreach (var zone in zones.Zones)
         {
-            if (!zone.Linked || zone.Owner is not null || zone.Trigger is not { IsFreed: false }) continue;
+            if (!zone.Linked || (!zone.IsGunPortal && zone.Owner is not null) || zone.Trigger is not { IsFreed: false }) continue;
             var t = zone.Transform;
             var unwrapped = t.Inverse().TransformOrigin(to);
             float distance = Vector3.DistanceSquared(from, unwrapped);
@@ -69,7 +69,7 @@ public static class WarpzoneView
         float best = float.PositiveInfinity;
         foreach (var zone in zones.Zones)
         {
-            if (zone.Owner is not null || !Overlaps(zone, center - extent, center + extent)) continue;
+            if (zone.IsGunPortal || zone.Owner is not null || !Overlaps(zone, center - extent, center + extent)) continue;
             var t = zone.Transform;
             float distance = MathF.Abs(Vector3.Dot(center - t.InOrigin, t.InForward));
             if (distance >= best || distance >= Vector3.Dot(extent, Vector3.Abs(t.InForward))) continue;
@@ -85,7 +85,7 @@ public static class WarpzoneView
         float nearestDist = float.NegativeInfinity;
         foreach (Warpzone zone in zones.Zones)
         {
-            if (!Overlaps(zone, eye, eye))
+            if (zone.IsGunPortal || !Overlaps(zone, eye, eye))
                 continue;
             WarpzoneTransform transform = zone.Transform;
             float dist = Vector3.Dot(eye - transform.InOrigin, transform.InForward);
@@ -146,7 +146,7 @@ public static class WarpzoneView
         Vector3 best = soundOrigin;
         foreach (Warpzone zone in zones.Zones)
         {
-            if (!zone.Linked || zone.Owner is not null || !zone.Transform.Valid)
+            if (!zone.Linked || (!zone.IsGunPortal && zone.Owner is not null) || !zone.Transform.Valid)
                 continue;
             WarpzoneTransform t = zone.Transform;
             if (Vector3.Dot(listener - t.InOrigin, t.InForward) < 0f)

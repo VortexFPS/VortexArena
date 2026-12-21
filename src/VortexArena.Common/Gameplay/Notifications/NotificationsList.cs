@@ -1044,8 +1044,8 @@ public static class NotificationsList
         Notifications.Center("ONS_TELEPORT", 0, 0, "pass_key", "CPID_ONSLAUGHT", "^BGPress ^F2%s^BG to teleport", "");
         Notifications.Center("ONS_TELEPORT_ANTISPAM", 0, 1, "f1secs", "CPID_ONSLAUGHT", "^BGTeleporting disabled for %s", "");
         Notifications.Center("OVERTIME_CONTROLPOINT", 0, 0, "", "CPID_OVERTIME", "^F2Now playing ^F4OVERTIME^F2!\n\nGenerators are now decaying.\nThe more control points your team holds,\nthe faster the enemy generator decays", "");
-        Notifications.Center("PORTO_CREATED_IN", 0, 0, "", "", "^K1In^BG-portal created", "");
-        Notifications.Center("PORTO_CREATED_OUT", 0, 0, "", "", "^F3Out^BG-portal created", "");
+        Notifications.Center("PORTO_CREATED_IN", 0, 0, "", "", "^1Red^BG portal placed", "");
+        Notifications.Center("PORTO_CREATED_OUT", 0, 0, "", "", "^4Blue^BG portal placed", "");
         Notifications.Center("PORTO_FAILED", 0, 0, "", "", "^F1Portal creation failed", "");
         Notifications.Center("POWERUP_STRENGTH", 0, 0, "", "CPID_POWERUP", "^F2Strength infuses your weapons with devastating power", "");
         Notifications.Center("POWERDOWN_STRENGTH", 0, 0, "", "CPID_POWERUP", "^F2Strength has worn off", "");

@@ -212,6 +212,30 @@ tools/visual-qa.sh --models        # player models only
 tools/visual-qa.sh --frames 240    # longer settle time
 ```
 
+### Portal Gun playtest
+
+The Portal Gun keeps the weapon key `porto`. To start a local match with only the gun in the
+initial loadout, build Debug and run the following command with Courtfun installed.
+
+```sh
+./vx run debug --host courtfun --gametype dm --bots 0 --cvar g_balance_porto_weaponstartoverride 1 --cvar g_balance_blaster_weaponstartoverride 0 --cvar g_balance_shotgun_weaponstartoverride 0 --cvar sv_warpzone_trace 1
+```
+
+Primary fire places red and secondary fire places blue. Aim at a flat, stationary surface with
+a 96 × 96 unit patch and 96 units of clear space in front of it. An invalid shot leaves the
+current pair intact. A single end pulses while waiting for its partner. Both ends work in
+either direction. A linked pair expires after 15 idle seconds under the default balance.
+Set `g_balance_portal_lifetime -1` to disable expiry for a longer test.
+
+1. Place red on a wall and blue on the floor. Strafe past red and check that the view into
+   the other room changes with your position. The wall behind blue should stay hidden.
+2. Jump into blue. The fall should become outward speed at red. Walk back through red and
+   check that you launch upward. Fire a rocket through either end after picking up a launcher.
+3. Re-fire blue. Only blue should move. Try an edge or a narrow pillar and check that both
+   previous windows stay in place. A second client joining now should see the same pair.
+4. Check the console for `[wz] cross` lines with the entry and exit velocities. The
+   `PortalGunTests` test class covers placement, movement, shots and replication headlessly.
+
 ### Windowed checklist
 
 When inspecting captured PNGs (or live builds), verify:

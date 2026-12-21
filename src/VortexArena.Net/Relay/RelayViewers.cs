@@ -264,6 +264,27 @@ namespace VortexArena.Net.Relay
             return list;
         }
 
+        /// <summary>
+        /// [match events] The match events numbered from <paramref name="fromSeq"/> that a viewer may know of now (the
+        /// delay has reached them, the buffer still holds them), at most <paramref name="max"/>, in timeline seconds.
+        /// Returns the number of the first one appended; <paramref name="epoch"/> names the stream. Empty while the
+        /// relay shows nothing yet. The same for every viewer, like the markers.
+        /// </summary>
+        public long TimelineEvents(long fromSeq, int max, List<RelayTimelineEvent> into, out uint epoch)
+        {
+            ArgumentNullException.ThrowIfNull(into);
+            epoch = _buffer.EventEpoch;
+            if (Live is not { } live)
+                return fromSeq;
+            _eventScratch.Clear();
+            long start = _buffer.CopyVisibleMatchEvents(fromSeq, max, _eventScratch);
+            foreach ((float time, DemoMatchEvent e) in _eventScratch)
+                into.Add(new RelayTimelineEvent(Math.Max(0.0, time - live.OriginServerTime), e));
+            return start;
+        }
+
+        private readonly List<(float Time, DemoMatchEvent Event)> _eventScratch = new();
+
         private bool Detach(Viewer v)
         {
             v.Refusal = "";

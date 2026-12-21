@@ -3105,6 +3105,7 @@ public sealed partial class NetGame : Node3D
                 Name = "ReplayControlBar", Timeline = _demoPlayback, Keys = _replayKeys, RunCommand = line => RunCommand?.Invoke(line),
                 AboveHud = () => LocalReplayHudFollowId != 0,
             }; // [T76] keys/buttons run demo_* commands (NetGame.Replay.cs)
+            ConfigureReplayEventStrip(_replayBar); // [match events] the icons above the bar (NetGame.ReplayEvents.cs)
             replayLayer.AddChild(_replayBar);
         }
 

@@ -5124,6 +5124,7 @@ public sealed partial class ServerNet : IDisposable
         // (Any in-progress demo is finalized by NetGame.Shutdown → StopDemoRecording before this runs.)
 
         _fireballBlasts.Clear();
+        ListenForMatchEvents(false); // [match events] the static event must not keep a torn-down server alive
         if (_world.GameType is Onslaught ons)
             ons.RadarRequested -= SendOnslaughtRadar;
         // restore the default recording sinks so a torn-down server doesn't leave dangling net sinks.

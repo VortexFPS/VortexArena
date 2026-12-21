@@ -117,6 +117,17 @@ public sealed class DemoFrameEncoder
         return true;
     }
 
+    /// <summary>[match events] Encode one match event at the last tick. False before the first frame (no anchor).</summary>
+    public bool RecordMatchEvent(in DemoMatchEvent e)
+    {
+        if (!HasFrame)
+            return false;
+        _payload.Reset();
+        e.Encode(_payload);
+        _out.WriteFrame(DemoFrameType.MatchEvent, LastTick, LastServerTime, _payload.WrittenSpan);
+        return true;
+    }
+
     /// <summary>Encode the view angles that changed at wire precision (every player right after a keyframe).</summary>
     public void RecordViewAngles(IReadOnlyList<DemoViewAngle> angles)
     {

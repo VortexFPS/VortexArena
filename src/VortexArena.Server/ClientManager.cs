@@ -398,6 +398,8 @@ public sealed class ClientManager
         // broadcasts INFO_JOIN_PLAY ("<name> is now playing"); a team game centerprints CENTER_JOIN_PLAY_TEAM_<col>
         // to the joiner. The queue-conflict (CENTER_JOIN_PLAY_TEAM_QUEUECONFLICT) + queued-player ANNCE_BEGIN paths
         // depend on the unmodeled join-queue (wants_join / player_with_dibs) and stay deferred.
+        // [match events] Here, not at the team assignment: a team game gives a connecting observer its team already.
+        MatchEvents.Raise(MatchEventKind.PlayerJoin, p, objectTeam: _teamplay.IsTeamGame ? (int)p.Team : 0, detail: p.NetName);
         if (!_teamplay.IsTeamGame)
             NotificationSystem.Info("JOIN_PLAY", p.NetName);
         else

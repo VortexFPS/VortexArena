@@ -87,6 +87,8 @@ public sealed class RelayTimelinePublisher
             p.MarksDigest = _marksDigest;
         }
 
+        CollectEvents(p, into);
+
         bool changed = p.Last is not { } last || Changed(last, state, now - p.SentAt);
         double since = now - p.SentAt;
         bool due = changed ? since >= MinChangeIntervalSeconds : since >= _interval;
@@ -97,6 +99,34 @@ public sealed class RelayTimelinePublisher
         p.Last = state;
         p.SentAt = now;
     }
+
+    /// <summary>[match events] At most one event message per call, reliably: the events this viewer has not had, from
+    /// where its last message ended (or from the start of a new stream's list). A backlog (a viewer who just joined a
+    /// long match) drains <see cref="RelayTimelineWire.MaxEventsPerMessage"/> per broadcast.</summary>
+    private void CollectEvents(PeerSchedule p, List<RelayTimelinePacket> into)
+    {
+        _eventScratch.Clear();
+        long start = _viewers.TimelineEvents(p.EventsNext, RelayTimelineWire.MaxEventsPerMessage, _eventScratch,
+            out uint epoch);
+        if (epoch != p.EventEpoch)
+        {
+            // A new stream: its numbering starts over, and so does this viewer's list.
+            p.EventEpoch = epoch;
+            p.EventsNext = 0;
+            _eventScratch.Clear();
+            start = _viewers.TimelineEvents(0, RelayTimelineWire.MaxEventsPerMessage, _eventScratch, out _);
+        }
+        if (_eventScratch.Count == 0)
+            return;
+        into.Add(new RelayTimelinePacket(RelayTimelineWire.EncodeEvents(epoch, (uint)start, _eventScratch), Reliable: true));
+        p.EventsNext = start + _eventScratch.Count;
+        EventsSent += _eventScratch.Count;
+    }
+
+    /// <summary>[match events] Events sent, all viewers together (diagnostics and the perf test).</summary>
+    public long EventsSent { get; private set; }
+
+    private readonly List<RelayTimelineEvent> _eventScratch = new();
 
     /// <summary>The viewer left: forget its schedule (a reconnect starts with a full state and marker list).</summary>
     public void PeerLeft(int peerId) => _peers.Remove(peerId);
@@ -136,5 +166,7 @@ public sealed class RelayTimelinePublisher
         public RelayTimelineState? Last;
         public bool SentMarks;
         public uint MarksDigest;
+        public uint EventEpoch;      // 0 = none yet (epochs start at 1)
+        public long EventsNext;      // number of the next event this viewer has not been sent
     }
 }

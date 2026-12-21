@@ -51,6 +51,10 @@ public interface IDemoSink
             RecordEventPacket(packet, reliable: true);
     }
 
+    /// <summary>[match events] Record one match moment at the last recorded tick (the tick in <paramref name="e"/> is
+    /// ignored: the sink stamps its own). Default: nothing.</summary>
+    void RecordMatchEvent(in DemoMatchEvent e) { }
+
     /// <summary>[T80] A client joined after the recording started (roster catch-up). Default: nothing.</summary>
     void AddRosterEntry(DemoRosterEntry entry) { }
 }
@@ -223,6 +227,18 @@ public sealed class DemoRecorder : IDemoSink, IDisposable
         {
             if (!_stopped)
                 _encoder.RecordState(channel, block);
+        }
+    }
+
+    /// <inheritdoc />
+    public void RecordMatchEvent(in DemoMatchEvent e)
+    {
+        lock (_sync)
+        {
+            if (_stopped || !_encoder.RecordMatchEvent(e))
+                return;
+            if (_writer.Trailer.MatchEvents.Count < DemoFormat.MaxMatchEvents)
+                _writer.Trailer.MatchEvents.Add(e with { Tick = _encoder.LastTick });
         }
     }
 

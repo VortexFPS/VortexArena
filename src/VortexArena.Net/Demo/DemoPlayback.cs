@@ -127,7 +127,7 @@ public readonly struct DemoEventPacket
 ///
 /// Pure C# — no Godot types; the Godot host opens the stream and drives <see cref="Advance"/> per frame.
 /// </summary>
-public sealed class DemoPlayback : IReplayEntitySource, IReplayStateSource, IReplayTimeline, IDisposable
+public sealed class DemoPlayback : IReplayEntitySource, IReplayStateSource, IReplayTimeline, IReplayMatchEvents, IDisposable
 {
     /// <summary>The supported speed magnitude range (0.25×/0.5×/1×/2×/4× per T63; the clamp admits anything
     /// between). Negative = smooth rewind (§3): the playhead decreases and each frame's state is re-derived
@@ -240,6 +240,7 @@ public sealed class DemoPlayback : IReplayEntitySource, IReplayStateSource, IRep
         double ulp = MathF.BitIncrement(magnitude) - magnitude;
         _epsilon = Math.Min(Math.Max(1e-4, 2.0 * ulp), _tickPeriod * 0.25);
         _cursor = _reader.FirstFrameOffset;
+        _matchEvents = LoadMatchEvents();
         // Prime the state at time 0 so the first snapshot already carries the recorded world.
         ApplyForwardTo(_origin, emitEvents: false, track: null);
     }
@@ -248,6 +249,38 @@ public sealed class DemoPlayback : IReplayEntitySource, IReplayStateSource, IRep
     /// incompatible-version file — callers surface that as an honest console message.</summary>
     public static DemoPlayback OpenFile(string path)
         => new(new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read));
+
+    // ---- [match events] ------------------------------------------------------------------------------------------
+
+    private readonly IReadOnlyList<ReplayMatchEvent> _matchEvents;
+
+    /// <summary>[match events] Every match event of a file replay, in timeline seconds (the trailer's index, or one scan
+    /// of the frames for a file cut short before its trailer). Empty for a recording that has none (older ones) and
+    /// for a relay's live buffer, whose viewers get theirs from the relay's timeline message.</summary>
+    public IReadOnlyList<ReplayMatchEvent> MatchEvents => _matchEvents;
+
+    /// <summary>A file's list never changes.</summary>
+    public int MatchEventsVersion => 1;
+
+    private IReadOnlyList<ReplayMatchEvent> LoadMatchEvents()
+    {
+        if (_reader is not DemoFormat.Reader file)
+            return Array.Empty<ReplayMatchEvent>();
+        IReadOnlyList<DemoMatchEvent> recorded = file.MatchEvents ?? file.ScanMatchEvents();
+        if (recorded.Count == 0)
+            return Array.Empty<ReplayMatchEvent>();
+        var list = new ReplayMatchEvent[recorded.Count];
+        double duration = Math.Max(0.0, DurationSeconds);
+        for (int i = 0; i < list.Length; i++)
+        {
+            double at = Math.Clamp(recorded[i].Tick * _tickPeriod - _origin, 0.0, duration);
+            list[i] = ReplayMatchEvent.FromDemo(recorded[i], at);
+        }
+        return list;
+    }
+
+    /// <summary>Recorded server time of the first frame: timeline second 0.</summary>
+    public double OriginServerTime => _origin;
 
     /// <summary>The demo header (map/gametype/parity/roster) — the replay host boots from this.</summary>
     public DemoHeaderInfo Header => _reader.Header;

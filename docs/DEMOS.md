@@ -46,6 +46,43 @@ unfocused window.
 | `demo_markers [all]` | In a replay: list the bookmarks (`all` adds the automatic kill / flag / round markers). |
 | `demo_bookmark_next [all]`, `demo_bookmark_prev [all]` | In a replay: jump to the next / previous mark, `demo_bookmark_pre` (10) seconds before it. |
 
+### Match events on the seek bar
+
+Demos recorded since 2026-12-21 carry the match's **events**, with who did them: frags and deaths, flag-carrier kills
+(and key, ball carrier kills), flag / key / ball taken, dropped, returned and captured, mega health, mega armor,
+strength, shield, superweapon and buff pickups, Domination and Onslaught points captured, Onslaught points and
+generators and Assault objectives destroyed, Freeze Tag revives, Last Man Standing eliminations, Race / CTS finishes
+and records, Nexball fouls, round ends, the match start, and players (bots included) joining, switching teams and
+leaving. The replay bar shows them as **icons above the seek bar**, each straight above its moment with a line down
+to it. Crowded moments stack up to three rows; beyond that, neighbours merge into one icon with a count, and a
+bracket on the bar spans the moments it stands for. Joins and leaves use the team's player icon with a green + or
+a red −.
+
+- **Hold Tab** to free the cursor, then **hover** an icon: `0:42  Lion fragged Toxic (Vortex)` (a merged icon lists
+  all of its events). **Click** one to jump to 3 seconds before it. Clicking another player's own event (shown with
+  the toggle below) also follows them, so you see it happen; a flag, objective or round event leaves the camera alone.
+- **Whose events.** Following a player shows only *their* events: their frags and deaths (deaths in red), their
+  pickups, their join or leave, and the flag / key / ball and point events they took part in (in the colour of the
+  team the flag or point belongs to). A carrier kill belongs to the killer and replaces that kill's frag icon. In
+  free flight, everyone's events show.
+- **Global events of others** — flags taken, dropped, returned and captured by other players, points, round ends,
+  the match start — are off while you follow someone. Turn them on with "Also flag, objective and round events of
+  others" in the filter list (`cl_replay_events_global 1`, or `demo_events global`).
+- **Other players' actions** — opponents' megas and powerups (in orange) and other players joining or leaving — are
+  off while you follow someone. Turn them on with the filter list's "Also other players' pickups, joins, leaves"
+  (`cl_replay_events_others 1`, or `demo_events others`). Mostly useful in duels; in a team game an opponent is
+  anyone on another team, and a teammate's pickups never show.
+- **Filter.** The ☰ button at the right of the bar lists the kinds this replay has (untick to hide) and the
+  players: tick players to show only theirs, followed or not, in free flight too. The default ("followed player, or
+  everyone in free flight") clears the player choice. Hidden kinds are kept in `cl_replay_events_hide`;
+  `cl_replay_events 0` hides the icons (the old pale ticks come back).
+- **Console:** `demo_events` lists what the strip shows (`demo_events list all` lists every event),
+  `demo_events kinds`, `demo_events show|hide <kind>`, `demo_events player <id|name>`, `demo_events everyone` and
+  `demo_events others [on|off]` and `demo_events global [on|off]`.
+
+Relay viewers get the same strip: the relay sends each viewer the events the delay has reached, once each, and a
+viewer who joins late gets the earlier ones first. Older demos have no events and keep the pale ticks.
+
 ### Watching through a relay: the control bar (T80)
 
 A spectator connected to a relay (see [Dedicated Servers](DEDICATED-SERVER.md#running-a-relay)) gets the same

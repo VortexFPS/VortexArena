@@ -29,12 +29,29 @@ public class DemoGoldenBytesTests
             DemoGoldenScript.Run(rec);
             rec.Stop();
             byte[] bytes = File.ReadAllBytes(path);
-            Assert.Equal(GoldenLength, bytes.Length);
-            Assert.Equal(GoldenSha256, Convert.ToHexString(SHA256.HashData(bytes)));
+            // [match events, 2026-12-21] The one intended change since the golden: the trailer gained a fourth section,
+            // the match-event index (empty here: the script raises no match events). So the file must be the golden
+            // bytes with the section count 3 -> 4 and exactly that empty section appended, and nothing else moved.
+            byte[] emptyEventsSection = { 4, 0, 4, 0, 0, 0, 0, 0, 0, 0 }; // u16 id 4, u32 length 4, u32 count 0
+            Assert.Equal(GoldenLength + emptyEventsSection.Length, bytes.Length);
+            Assert.Equal(emptyEventsSection, bytes[^emptyEventsSection.Length..]);
+            byte[] old = bytes[..GoldenLength];
+            int count = LastIndexOf(old, BitConverter.GetBytes(DemoFormat.TrailerMagic)) + 4;
+            Assert.Equal(4, old[count]);
+            old[count] = 3;
+            Assert.Equal(GoldenSha256, Convert.ToHexString(SHA256.HashData(old)));
         }
         finally
         {
             File.Delete(path);
         }
+    }
+
+    private static int LastIndexOf(byte[] hay, byte[] needle)
+    {
+        for (int i = hay.Length - needle.Length; i >= 0; i--)
+            if (hay.AsSpan(i, needle.Length).SequenceEqual(needle))
+                return i;
+        return -1;
     }
 }

@@ -564,6 +564,7 @@ public sealed class FreezeTag : GameType
             args.Force = Vector3.Zero;
             EffectEmitter.Emit("ICEORGLASS", targ.Origin, count: 3);
             NotificationSystem.Send(NotifBroadcast.All, null, MsgType.Info, "FREEZETAG_REVIVED_NADE", targ.NetName);
+            MatchEvents.Raise(MatchEventKind.Revive, targ, detail: "nade");
             NotificationSystem.Send(NotifBroadcast.One, targ, MsgType.Center, "FREEZETAG_REVIVE_SELF");
             return false;
         }
@@ -592,6 +593,7 @@ public sealed class FreezeTag : GameType
                 targ.SetResource(ResourceType.Health, fallHealth);
                 EffectEmitter.Emit("ICEORGLASS", targ.Origin, count: 3);
                 NotificationSystem.Send(NotifBroadcast.All, null, MsgType.Info, "FREEZETAG_REVIVED_FALL", targ.NetName);
+                MatchEvents.Raise(MatchEventKind.Revive, targ, detail: "fall");
                 NotificationSystem.Send(NotifBroadcast.One, targ, MsgType.Center, "FREEZETAG_REVIVE_SELF");
             }
 
@@ -810,6 +812,7 @@ public sealed class FreezeTag : GameType
                     // QC sv_freezetag.qc:835-836: an auto-thaw of last resort — center to the player + info to all.
                     NotificationSystem.Send(NotifBroadcast.One, frozen, MsgType.Center, "FREEZETAG_AUTO_REVIVED", frozenTime);
                     NotificationSystem.Send(NotifBroadcast.All, null, MsgType.Info, "FREEZETAG_AUTO_REVIVED", frozen.NetName, frozenTime);
+                    MatchEvents.Raise(MatchEventKind.Revive, frozen, detail: "auto");
                 }
                 else if (n > 0)
                 {
@@ -835,6 +838,7 @@ public sealed class FreezeTag : GameType
                         NotificationSystem.Send(NotifBroadcast.One, frozen, MsgType.Center, "FREEZETAG_REVIVED", firstReviver.NetName);
                         NotificationSystem.Send(NotifBroadcast.One, firstReviver, MsgType.Center, "FREEZETAG_REVIVE", frozen.NetName);
                         NotificationSystem.Send(NotifBroadcast.All, null, MsgType.Info, "FREEZETAG_REVIVED", frozen.NetName, firstReviver.NetName);
+                        MatchEvents.Raise(MatchEventKind.Revive, frozen, firstReviver);
                     }
                 }
             }

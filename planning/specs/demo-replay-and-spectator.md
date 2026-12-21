@@ -226,6 +226,10 @@ Frame stream: byte type, uint tick, float serverTime, int length, payload — pe
                             follower sees (health, armor, weapon, respawn time, pressed keys, `OwnerWeaponRings`,
                             `OwnerInventory`); one block per player, sticky per key, a 2-byte id alone = left
   3 Event                   raw wire packet (unchanged); v3 adds FireballBlast (28) and chat as ServerPrint (16)
+  7 MatchEvent (2026-12-21) one match event at the tick it happened (DemoMatchEvent): byte kind (MatchEventKind,
+                            append-only), ushort actor, ushort other (recorded net ids, 0 = nobody), byte actorTeam,
+                            byte otherTeam, byte objectType, byte objectTeam, string detail (≤ 48 chars: weapon, item,
+                            time, reason). An older reader skips the frame; a relay forwards it (same-build gate)
 Trailer (at indexOffset): "XGDX" keyframe index, then the v2 final roster, then (v3) "XGDT" ushort sectionCount ×
   (ushort id, uint length, bytes) — unknown ids skipped by length, a torn section dropped, a section longer than
   64 MiB (DemoFormat.MaxSectionBytes) skipped unread, never an error:
@@ -234,6 +238,8 @@ Trailer (at indexOffset): "XGDX" keyframe index, then the v2 final roster, then 
   2 LoopIndex  uint n × (ushort sourceNetId, sbyte channel, string sample, float volume, float attenuation,
                float originXYZ, float start, float end)                       — §7
   3 Assets     string mapName, string mapHash, ushort n × string model, ushort n × string sound   — §15 item 6
+  4 MatchEvents (2026-12-21) uint n × (uint tick + the MatchEvent payload): every type-7 frame, so opening a
+               replay lists them without a scan; a file cut before its trailer is scanned once at open instead
 ```
 
 **Recorded state blocks are untrusted input** (review, 2026-12-16): the score blocks are spliced into every snapshot
@@ -1524,7 +1530,12 @@ client commands, so the bar can do nothing the console could not.
   sequence, u8 flags (paused, detached), u32 playhead ms, u32 live edge ms, u32 buffer start ms, f32 speed, f32
   delay, f32 tick, u32 marker digest` (33 bytes with the control byte: `RelayTimelineWire.StateBytes`). Kind 2, markers: `u32 digest, u16 count
   (≤ 256, the newest kept), count × (u32 ms, u8 source, u8 kind)`, only markers the delay has reached and still inside
-  the buffer (`RelayViewers.TimelineMarks`). Times are whole milliseconds (cannot carry NaN; 30-day cap). Decoding
+  the buffer (`RelayViewers.TimelineMarks`). Kind 3, match events (2026-12-21), **incremental**: `u32 epoch, u32 first
+  sequence, u16 count (≤ 64), count × (u32 ms, MatchEvent payload)`. The relay's buffer numbers every event of a
+  stream (`RelayFrameBuffer.EventEpoch` changes per stream); each viewer is sent, reliably, at most one message per
+  broadcast of the events the delay has reached from where it left off, so a late joiner catches up in bounded steps
+  and nothing is resent. The viewer skips sequences it has, restarts its list on a new epoch, and drops events older
+  than the buffer's start. Decoding checks every count and string length against the packet before allocating. Times are whole milliseconds (cannot carry NaN; 30-day cap). Decoding
   refuses truncation, unknown kinds, non-finite or out-of-range floats, a buffer start past the live edge and an
   oversized marker count (before allocating); a stray playhead is clamped into the buffer; trailing bytes are
   ignored so a field can be appended.

@@ -31,6 +31,10 @@ public readonly record struct RelayTimelineState(double Playhead, double LiveEdg
 /// recorder did (a kill, a flag event, a round edge).</summary>
 public readonly record struct RelayTimelineMark(double Seconds, DemoMarkerSource Source, DemoMarkerKind Kind);
 
+/// <summary>[match events] One match event on a relay viewer's timeline: when (timeline seconds) and what, with the
+/// recorded player ids (the client moves them into the replay's id space).</summary>
+public readonly record struct RelayTimelineEvent(double Seconds, DemoMatchEvent Event);
+
 /// <summary>
 /// [T80] The relay-to-viewer timeline message (<c>NetControl.RelayTimeline</c>): the state of the viewer's own DVR
 /// timeline, and the marker ticks the delay has reached. It exists so a remote viewer's replay control bar can show and
@@ -49,6 +53,11 @@ public readonly record struct RelayTimelineMark(double Seconds, DemoMarkerSource
 ///   f32 speed, f32 delay, f32 tick seconds, u32 marker digest</c>.</item>
 ///   <item><see cref="KindMarkers"/>: <c>u32 digest, u16 count (≤ <see cref="MaxMarkers"/>)</c>, then per marker
 ///   <c>u32 ms, u8 source, u8 kind</c>.</item>
+///   <item><see cref="KindEvents"/> ([match events]): <c>u32 epoch, u32 first number, u16 count (≤
+///   <see cref="MaxEventsPerMessage"/>)</c>, then per event <c>u32 ms</c> and the <see cref="DemoMatchEvent"/> payload
+///   (<c>u8 kind, u16 actor, u16 other, u8 actor team, u8 other team, u8 object, u8 object team, string detail</c>).
+///   Incremental, unlike the marker list: each viewer is sent only the events it has not had, numbered so a
+///   repeated or overlapping message changes nothing; a new epoch means a new stream and starts the list over.</item>
 /// </list>
 /// Times travel as whole milliseconds (a u32 covers 49 days; <see cref="MaxTimelineSeconds"/> caps it below that), which
 /// is finer than any pixel of a scrub bar and cannot carry a NaN. A reader ignores bytes past the fields it knows, so a
@@ -70,6 +79,13 @@ public static class RelayTimelineWire
 
     /// <summary>The marker ticks.</summary>
     public const byte KindMarkers = 2;
+
+    /// <summary>[match events] The incremental match-event list.</summary>
+    public const byte KindEvents = 3;
+
+    /// <summary>[match events] Most events one message carries (a backlog goes out over several broadcasts). Bounds the
+    /// packet near 4 KB and what a hostile relay can make a client allocate per message.</summary>
+    public const int MaxEventsPerMessage = 64;
 
     /// <summary>Most marker ticks one message carries: the newest ones win. A ten-minute DVR window of a busy match
     /// holds far fewer kills than this; the cap only bounds what a hostile relay can make a client allocate.</summary>
@@ -131,6 +147,79 @@ public static class RelayTimelineWire
             w.WriteByte((byte)marks[i].Kind);
         }
         return w.ToArray();
+    }
+
+    /// <summary>[match events] Encode a run of consecutive events numbered from <paramref name="firstSeq"/>, at most
+    /// <see cref="MaxEventsPerMessage"/> (the rest are the caller's next message).</summary>
+    public static byte[] EncodeEvents(uint epoch, uint firstSeq, IReadOnlyList<RelayTimelineEvent> events)
+    {
+        ArgumentNullException.ThrowIfNull(events);
+        int count = Math.Min(events.Count, MaxEventsPerMessage);
+        var w = new BitWriter(12 + count * 24);
+        w.WriteByte(Control);
+        w.WriteByte(KindEvents);
+        w.WriteULong(epoch);
+        w.WriteULong(firstSeq);
+        w.WriteUShort(count);
+        for (int i = 0; i < count; i++)
+        {
+            w.WriteULong(ToMs(events[i].Seconds));
+            events[i].Event.Encode(w);
+        }
+        return w.ToArray();
+    }
+
+    /// <summary>[match events] Decode an event packet into <paramref name="into"/> (cleared first). False on anything
+    /// malformed, a count over <see cref="MaxEventsPerMessage"/> (checked before anything is read), or a time past
+    /// <see cref="MaxTimelineSeconds"/>; <paramref name="into"/> is then empty.</summary>
+    public static bool TryDecodeEvents(ReadOnlySpan<byte> packet, out uint epoch, out uint firstSeq,
+        List<RelayTimelineEvent> into)
+    {
+        ArgumentNullException.ThrowIfNull(into);
+        into.Clear();
+        epoch = 0;
+        firstSeq = 0;
+        if (PeekKind(packet) != KindEvents)
+            return false;
+        var r = new BitReader(packet);
+        r.ReadByte();
+        r.ReadByte();
+        epoch = r.ReadULong();
+        firstSeq = r.ReadULong();
+        int count = r.ReadUShort();
+        const int MinEventBytes = 4 + 9 + 2; // ms + fixed fields + an empty detail's length
+        if (r.BadRead || count > MaxEventsPerMessage || r.Remaining < count * MinEventBytes)
+            return false;
+        for (int i = 0; i < count; i++)
+        {
+            uint ms = r.ReadULong();
+            int start = r.Position;
+            if (r.BadRead || ms / 1000.0 > MaxTimelineSeconds)
+            {
+                into.Clear();
+                return false;
+            }
+            // The event payload has no length of its own: decode it from the rest, then step over what it used.
+            ReadOnlySpan<byte> rest = packet[start..];
+            var probe = new BitReader(rest);
+            probe.ReadBytes(9);
+            int detailLength = probe.ReadUShort();
+            int used = 9 + 2 + detailLength;
+            if (probe.BadRead || used > rest.Length
+                || !DemoMatchEvent.TryDecode(rest[..used], 0, out DemoMatchEvent e))
+            {
+                into.Clear();
+                return false;
+            }
+            r.ReadBytes(used);
+            into.Add(new RelayTimelineEvent(ms / 1000.0, e));
+        }
+        if (r.BadRead)
+        {
+            into.Clear();
+            return false;
+        }
+        return true;
     }
 
     /// <summary>The kind byte of a whole packet (control byte first), or 0 when it is not this message.</summary>

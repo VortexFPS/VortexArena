@@ -291,6 +291,7 @@ public sealed partial class NetGame
             Name = "ReplayControlBar", Timeline = proxy, Keys = _replayKeys, RunCommand = line => RunCommand?.Invoke(line),
             AboveHud = () => _client?.SpectatingNetId is > 0,
         };
+        ConfigureReplayEventStrip(_replayBar); // [match events] the relay's events, sent incrementally
         layer.AddChild(_replayBar);
     }
 

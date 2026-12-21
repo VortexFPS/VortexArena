@@ -64,8 +64,10 @@ public sealed partial class ServerNet
         if (DemoSink is not { } sink)
         {
             _demoTapSink = null;
+            ListenForMatchEvents(false);
             return;
         }
+        ListenForMatchEvents(ReplaySource is null); // a replay's inert world raises none; a recording of one adds none
         // Nested under net.send (not a node-level system, so no TopLevelNodeScopes entry): the recording's share of
         // the broadcast — view angles, score-block encodes, edge checks — visible on its own in a capture.
         using var _ = VortexArena.Common.Diagnostics.Prof.Sample("net.demo");
@@ -117,7 +119,11 @@ public sealed partial class ServerNet
         _demoRoundStarted = roundStarted;
         bool warmup = _world.Warmup.WarmupStage;
         if (_demoWarmup && !warmup)
+        {
             sink.AddMarker(DemoMarkerKind.MatchStart, "Match start", -1);
+            if (ReplaySource is null)
+                sink.RecordMatchEvent(new DemoMatchEvent(0, MatchEventKind.MatchStart, 0, 0, 0, 0, ObjectiveType.None, 0, ""));
+        }
         _demoWarmup = warmup;
     }
 
@@ -125,9 +131,54 @@ public sealed partial class ServerNet
     /// end — <see cref="DemoMarkerClassifier"/>). Called from the notification demo tap, before encoding.</summary>
     private void RecordDemoMarker(in NotificationDispatch d)
     {
-        if (DemoSink is { } sink && DemoMarkerClassifier.Classify(d.Notification.RegistryName) is { } kind)
+        if (DemoSink is not { } sink)
+            return;
+        if (DemoMarkerClassifier.Classify(d.Notification.RegistryName) is { } kind)
             sink.AddMarker(kind, DemoMarkerClassifier.PlainLabel(d.Text), -1);
+        // [match events] Every mode announces a round's end with the same INFO notifications; that is the one place
+        // all of them meet, so the round-end event is taken from there rather than from each mode's round code.
+        if (ReplaySource is null
+            && DemoRoundEndEvent.Classify(d.Notification.RegistryName, d.StringArgs is { Length: > 0 } a ? a[0] : null)
+                is { } end)
+            sink.RecordMatchEvent(new DemoMatchEvent(0, MatchEventKind.RoundEnd, 0, 0, 0, 0, ObjectiveType.None,
+                DemoMatchEvent.TeamByte(end.Team), end.Detail));
     }
+
+    // =====================================================================================
+    //  [match events] Gameplay's match moments into the recording
+    // =====================================================================================
+
+    private bool _matchEventsHooked;
+    private Action<MatchEvent>? _onMatchEvent;
+
+    /// <summary>Subscribe to <see cref="MatchEvents.Raised"/> only while something records, so a match with no
+    /// recording pays nothing (a raise with no listener is one null check). Idempotent.</summary>
+    private void ListenForMatchEvents(bool on)
+    {
+        if (on == _matchEventsHooked)
+            return;
+        _onMatchEvent ??= RecordMatchEvent;
+        if (on)
+            MatchEvents.Raised += _onMatchEvent;
+        else
+            MatchEvents.Raised -= _onMatchEvent;
+        _matchEventsHooked = on;
+    }
+
+    /// <summary>One gameplay match moment into the recording, players as their net ids (the ids the recorded entities
+    /// carry), at the last recorded tick. A player this server has no id for (another world's entity, in a process that
+    /// hosts two) is recorded as nobody rather than given a new id.</summary>
+    private void RecordMatchEvent(MatchEvent e)
+    {
+        if (DemoSink is not { } sink || ReplaySource is not null)
+            return;
+        sink.RecordMatchEvent(new DemoMatchEvent(0, e.Kind, DemoEventId(e.Actor), DemoEventId(e.Other),
+            DemoMatchEvent.TeamByte(e.Actor?.Team ?? 0f), DemoMatchEvent.TeamByte(e.Other?.Team ?? 0f), e.Object,
+            DemoMatchEvent.TeamByte(e.ObjectTeam), e.Detail));
+    }
+
+    private ushort DemoEventId(VortexArena.Common.Framework.Entity? entity)
+        => entity is Player p && _playerNetIds.TryGetValue(p, out int id) ? DemoMatchEvent.IdUShort(id) : (ushort)0;
 
     /// <summary>The current recording's match-clock block (called where SendMatchState builds its packet).</summary>
     private void RecordDemoMatchState(ReadOnlySpan<byte> packet) => DemoSink?.RecordState(DemoStateChannel.MatchState, packet);

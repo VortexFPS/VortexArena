@@ -618,6 +618,30 @@ Every capture is a runner plus one render child: one game-client job. Put output
 
 ---
 
+## 8b. Match events on the seek bar (added 2026-12-21)
+
+Record a team match with bots (CTF is the richest: `--dedicated <ctf map> --gametype ctf --bots 6 --cvar sv_autodemo 1`),
+then play it back. Hold Tab for the cursor.
+
+- [ ] Icons stand above the seek bar with a line down to their moment; crowded ones stack (up to 3 rows) or merge with a count.
+- [ ] Hovering an icon names it with the time ("0:24.4  [BOT]Discovery fragged [BOT]Toxic (Vortex)"); a merged icon lists each event.
+- [ ] Clicking an icon jumps to 3 s before it.
+- [ ] Following a player: only their frags and deaths (deaths red), their pickups, their join / leave and the flag
+      events they took part in. A flag-carrier kill shows once (not also as a frag). Every line is vertical.
+- [ ] ☰ → "Also flag, objective and round events of others": other players' flag events and round ends appear; clicking
+      one jumps there without changing who you follow.
+- [ ] ☰ → "Also other players' pickups, joins, leaves": opponents' megas appear in orange, and everyone's joins / leaves.
+      Off again on unticking; remembered (`cl_replay_events_others`).
+- [ ] With "other players' pickups" on, clicking an opponent's pickup jumps there and follows them.
+- [ ] Bots joining and leaving (`bot_number` changed mid-match on the server console): + and − player icons, names on hover.
+- [ ] Free flight: everyone's events. ☰ → tick one player: only theirs (plus flags and enemy megas), in free flight too.
+- [ ] ☰ → untick a kind: it disappears, and stays hidden next session (`cl_replay_events_hide`).
+- [ ] `cl_replay_events 0` hides the strip and brings back the pale ticks; `demo_events list all` prints every event.
+- [ ] Relay viewer (§5 setup): icons appear as the delay reaches them; a viewer who connects late still gets the
+      earlier ones; after rewinding past the DVR window, the old events are gone from the strip.
+- [ ] Other modes, one short recording each (`demo_events list all`): Key Hunt, Keepaway, Nexball, Domination,
+      Onslaught, Assault, Freeze Tag (revives), LMS (eliminations), Race / CTS (finishes, records).
+
 ## 9. Performance
 
 `./vx perf-smoke` is owed before merging (house rule) by every branch with per-frame or per-tick work:
@@ -690,7 +714,7 @@ panels for a live remote spectator, the replay keys pressed by hand, and a relay
 - **Relay viewers of a paused replay** in another process do not get the loop keepalive. Loops die after 0.5 s and
   the visual clock does not freeze. While frozen, the sent game start is off by up to 0.5 s (only the displayed
   second is exact).
-- **A local replay's bar draws no marker ticks** (only the relay bar does). `demo_bind` cannot edit a relay viewer's
+- **A local replay's bar draws no marker ticks** (only the relay bar does; a demo with match events shows its icons instead). `demo_bind` cannot edit a relay viewer's
   keys. `demo_bookmark` is not available during playback (no `.xgb` sidecar), and there is no F11 default bind.
 - **Live capture is not offered** (owner decision: demos only). The capture ignores `--capture-rehearse` because it
   always rehearses, which roughly doubles render time.
@@ -705,3 +729,6 @@ panels for a live remote spectator, the replay keys pressed by hand, and a relay
 - **Untested glue:** the Godot glue `ApplyReplayScores`, `DemoTapAfterScoreboard` and
   `ClientNet.ApplyReplayRebuildPacket` have no unit tests (R6 covers them by hand). A v3 demo whose score columns
   differ loses its scoreboard rather than showing a garbled one.
+- **Match events:** demos recorded before 2026-12-21 have none. The first time the strip appears, its icons load
+  from disk (a few ms, once per session; up to tens of ms in a Debug build on a software renderer). An Onslaught
+  point lost with nobody credited shows with no player name.

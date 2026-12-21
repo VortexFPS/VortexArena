@@ -45,9 +45,10 @@ public static class RelayFeed
     }
 
     /// <summary>The frame types a match server's encoder writes. <c>Input</c> is a client-recording slot and never
-    /// rides the uplink.</summary>
+    /// rides the uplink. (A relay refuses a feed with any other type, which is safe only because a relay and its match
+    /// server always run the same build: the handshake refuses a different build parity.)</summary>
     public static bool IsKnownFrameType(DemoFrameType type) => type is DemoFrameType.Keyframe or DemoFrameType.Snapshot
-        or DemoFrameType.Event or DemoFrameType.State or DemoFrameType.ViewAngles;
+        or DemoFrameType.Event or DemoFrameType.State or DemoFrameType.ViewAngles or DemoFrameType.MatchEvent;
 
     public static void WriteStreamHeader(BitWriter w, DemoHeaderInfo header)
     {

@@ -356,6 +356,7 @@ public sealed class Keepaway : GameType
 
         // QC ka_TouchEvent messages: kill-feed line to all + centerprint to everyone-except + self centerprint.
         NotificationSystem.Send(NotifBroadcast.All, null, MsgType.Info, "KEEPAWAY_PICKUP", player.NetName);
+        MatchEvents.Raise(MatchEventKind.ObjectivePickup, player, obj: ObjectiveType.Ball);
         NotificationSystem.Send(NotifBroadcast.AllExcept, player, MsgType.Center, "KEEPAWAY_PICKUP", player.NetName);
         NotificationSystem.Send(NotifBroadcast.One, player, MsgType.Center, "KEEPAWAY_PICKUP_SELF");
         return true;
@@ -381,6 +382,7 @@ public sealed class Keepaway : GameType
 
         // QC ka_DropEvent messages and sounds: kill-feed line to all + centerprint to all + global drop sfx.
         NotificationSystem.Send(NotifBroadcast.All, null, MsgType.Info, "KEEPAWAY_DROPPED", carrier.NetName);
+        MatchEvents.Raise(MatchEventKind.ObjectiveDrop, carrier, obj: ObjectiveType.Ball);
         NotificationSystem.Send(NotifBroadcast.All, null, MsgType.Center, "KEEPAWAY_DROPPED", carrier.NetName);
         SoundSystem.PlayGlobal(Sounds.ByName("KA_DROPPED")); // QC SND_KA_DROPPED, NULL emitter, ATTEN_NONE
     }
@@ -587,6 +589,8 @@ public sealed class Keepaway : GameType
 
         Player? attacker = ev.Attacker as Player;
         bool victimCarried = ReferenceEquals(Ball.Carrier, victim);
+        if (victimCarried && attacker is not null && !ReferenceEquals(attacker, victim))
+            MatchEvents.Raise(MatchEventKind.CarrierKill, attacker, victim, ObjectiveType.Ball);
 
         if (attacker is not null && !ReferenceEquals(attacker, victim))
         {

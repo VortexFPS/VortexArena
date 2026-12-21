@@ -48,6 +48,11 @@ public sealed partial class RelayService : Node
         _listener = RelayEnetListener.Start(ListenPort);
         if (_listener is null)
             return false;
+        // The parity hashes the effect and notification tables, which a match server has filled by the time it
+        // pushes; the relay boots no world until a match arrives, so it fills them here first (both are idempotent:
+        // every game boot runs them again). Without this the relay hashed empty tables and refused every server.
+        VortexArena.Common.Gameplay.Effects.RegisterAll();
+        VortexArena.Common.Gameplay.Notifications.RegisterAll();
         _ingest = new RelayIngest(_listener, () => Cvar("sv_relay_key"), NetProtocol.BuildParity())
         {
             Log = msg => GD.Print(msg),

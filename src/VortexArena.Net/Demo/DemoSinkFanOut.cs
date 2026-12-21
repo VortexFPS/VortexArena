@@ -106,6 +106,12 @@ public sealed class DemoSinkFanOut : IDemoSink
             s.RecordChat(scope, packet);
     }
 
+    public void RecordMatchEvent(in DemoMatchEvent e)
+    {
+        foreach (IDemoSink s in _sinks)
+            s.RecordMatchEvent(e);
+    }
+
     public void AddRosterEntry(DemoRosterEntry entry)
     {
         foreach (IDemoSink s in _sinks)

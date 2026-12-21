@@ -1,5 +1,7 @@
 using System;
+using System.Collections.Generic;
 using Godot;
+using VortexArena.Common.Gameplay;
 using VortexArena.Net.Replay;
 
 namespace VortexArena.Game.Hud;
@@ -47,6 +49,47 @@ public partial class ReplayControlBar : Control
 
     /// <summary>True while the HUD's health/ammo strip is up (following a player): the bar then sits above it.</summary>
     public Func<bool>? AboveHud { get; set; }
+
+    // ---- [match events] the event strip above the bar (the 2026-12-21 round) ------------------------------------
+
+    /// <summary>The host's filter (shared with <c>demo_events</c>). Null = no event strip.</summary>
+    public ReplayEventFilter? EventFilter { get; set; }
+
+    /// <summary>The followed player (replay id, 0 in free flight) and the team the strip is seen from.</summary>
+    public Func<(int Followed, int Team)>? EventPerspective { get; set; }
+
+    /// <summary>The kind mask (<see cref="ReplayEventFilter.KindMask"/>) from <c>cl_replay_events_hide</c>.</summary>
+    public Func<uint>? EventKindMask { get; set; }
+
+    /// <summary>Show or hide one kind (writes <c>cl_replay_events_hide</c>).</summary>
+    public Action<MatchEventKind, bool>? SetEventKindShown { get; set; }
+
+    /// <summary><c>cl_replay_events</c>: the strip at all (the perf A/B switch, and for people who want a bare bar).</summary>
+    public Func<bool>? ShowEvents { get; set; }
+
+    /// <summary>Player name and team for a replay id (the scoreboard's rows).</summary>
+    public Func<int, (string Name, int Team)?>? PlayerInfo { get; set; }
+
+    /// <summary>The players the filter list offers.</summary>
+    public Func<IEnumerable<(int Id, string Name, int Team)>>? EventPlayers { get; set; }
+
+    /// <summary>True while the cursor is free over the replay (Tab held).</summary>
+    public Func<bool>? Pointing { get; set; }
+
+    /// <summary>[match events] Whether other players' actions (enemies' pickups, joins, leaves) show beside the watched
+    /// player's events, and the switch for it
+    /// (the filter list's checkbox; <c>cl_replay_events_others</c>).</summary>
+    public Func<bool>? ShowOthers { get; set; }
+    public Action<bool>? SetShowOthers { get; set; }
+
+    /// <summary>[match events] Whether global events the watched player is not part of show, and its switch
+    /// (<c>cl_replay_events_global</c>).</summary>
+    public Func<bool>? ShowGlobal { get; set; }
+    public Action<bool>? SetShowGlobal { get; set; }
+
+    private ReplayEventStrip? _strip;
+    private ReplayEventFilterPopup? _eventPopup;
+    private Button? _eventsButton;
 
     private PanelContainer _panel = null!;
     private HSlider _scrub = null!;
@@ -110,6 +153,30 @@ public partial class ReplayControlBar : Control
         _live.Visible = Timeline is IReplayLiveWindow;
         row.AddChild(_live);
 
+        // [match events] The strip above the bar, and the button that opens its filter list.
+        if (EventFilter is not null)
+        {
+            _strip = new ReplayEventStrip
+            {
+                Name = "EventStrip", PlayerInfo = PlayerInfo, Pointing = Pointing,
+                Seek = t => RunCommand?.Invoke(string.Create(System.Globalization.CultureInfo.InvariantCulture, $"demo_seek {t:0.###}")),
+                Follow = id => RunCommand?.Invoke(string.Create(System.Globalization.CultureInfo.InvariantCulture, $"camera_follow {id}")),
+            };
+            AddChild(_strip);
+            _eventsButton = MakeButton("☰", "", "Event filter");
+            _eventsButton.TooltipText = "Which events show above the bar (demo_events)";
+            _eventsButton.Visible = false;
+            _eventsButton.Pressed += OpenEventFilter;
+            row.AddChild(_eventsButton);
+            _eventPopup = new ReplayEventFilterPopup
+            {
+                Name = "EventFilter", Filter = EventFilter, Players = EventPlayers, SetKindShown = SetEventKindShown,
+                Others = ShowOthers, SetOthers = SetShowOthers, Global = ShowGlobal, SetGlobal = SetShowGlobal,
+                KindShown = k => ((EventKindMask?.Invoke() ?? ReplayEventFilter.AllKinds) & ReplayEventFilter.Bit(k)) != 0,
+            };
+            AddChild(_eventPopup);
+        }
+
         Visible = Timeline is not null && WindowReady(Timeline);
     }
 
@@ -123,7 +190,8 @@ public partial class ReplayControlBar : Control
             Text = text, TooltipText = $"{tooltip} ({command})", CustomMinimumSize = new Vector2(44, 36),
             FocusMode = FocusModeEnum.None, // never hold keyboard focus (Space/Enter would re-press it)
         };
-        b.Pressed += () => RunCommand?.Invoke(command);
+        if (command.Length > 0)
+            b.Pressed += () => RunCommand?.Invoke(command);
         return b;
     }
 
@@ -159,15 +227,58 @@ public partial class ReplayControlBar : Control
             // Lit while following the live picture; dimmed (and clickable) while behind it.
             _live.Modulate = window.AtLiveEdge ? new Color(1f, 0.35f, 0.3f) : new Color(0.75f, 0.75f, 0.75f, 0.8f);
         }
+        bool hasEvents = timeline is IReplayMatchEvents { MatchEvents.Count: > 0 };
+        _ticks.AutoTicks = !hasEvents || _strip is null; // the strip replaces the anonymous automatic ticks
         if (timeline is IReplayTimelineMarks marks)
             _ticks.SetMarks(marks, lo, hi, GrabberInset());
+        UpdateEventStrip(timeline, hasEvents, lo, hi);
+    }
+
+    /// <summary>[match events] Place the strip over the slider's span, just above the panel, and hand it this frame's
+    /// inputs (it does nothing unless one of them changed).</summary>
+    private void UpdateEventStrip(IReplayTimeline timeline, bool hasEvents, double lo, double hi)
+    {
+        if (_strip is null || EventFilter is null)
+            return;
+        if (_eventsButton is not null && _eventsButton.Visible != hasEvents)
+            _eventsButton.Visible = hasEvents;
+        bool show = hasEvents && ShowEvents?.Invoke() != false;
+        if (_strip.Visible != show)
+            _strip.Visible = show;
+        if (!show)
+            return;
+        using var _scope = VortexArena.Game.Client.FrameProfiler.Scope("replay.events"); // nested in replay.bar
+        Rect2 scrub = _scrub.GetGlobalRect();
+        Vector2 origin = GetGlobalRect().Position;
+        float panelTop = _panel.GetGlobalRect().Position.Y - origin.Y;
+        float h = ReplayEventStrip.StripHeight;
+        var pos = new Vector2(scrub.Position.X - origin.X, panelTop - h - 2f);
+        if (_strip.Position != pos) _strip.Position = pos;
+        var size = new Vector2(scrub.Size.X, h);
+        if (_strip.Size != size) _strip.Size = size;
+        float lineDrop = scrub.Position.Y - origin.Y + scrub.Size.Y * 0.5f - (pos.Y + h);
+        (int followed, int team) = EventPerspective?.Invoke() ?? (0, 0);
+        EventFilter.SetPerspective(followed, team, EventKindMask?.Invoke() ?? ReplayEventFilter.AllKinds,
+            ShowOthers?.Invoke() ?? false, ShowGlobal?.Invoke() ?? false);
+        _strip.Refresh(timeline as IReplayMatchEvents, EventFilter, lo, hi, GrabberInset(), lineDrop);
+    }
+
+    private void OpenEventFilter()
+    {
+        if (_eventPopup is null || _eventsButton is null || Timeline is not IReplayMatchEvents ev)
+            return;
+        _eventPopup.Open(ev.MatchEvents, _eventsButton.GetGlobalRect());
     }
 
     /// <summary>[T80] Where on the slider the grabber's centre can go: Godot moves it over [w/2, width - w/2] for a
     /// grabber icon w wide (unless the theme centres it on the ends), so a tick drawn on the full width would sit up to
     /// half a grabber away from the grabber showing the same instant.</summary>
     private float GrabberInset()
-        => _scrub.GetThemeConstant("center_grabber") != 0 ? 0f : (_scrub.GetThemeIcon("grabber")?.GetWidth() ?? 0) * 0.5f;
+        => _scrub.GetThemeConstant(CenterGrabberName) != 0 ? 0f : (_scrub.GetThemeIcon(GrabberName)?.GetWidth() ?? 0) * 0.5f;
+
+    // Built once: a string argument becomes a new StringName on every call, and the event strip asks every frame.
+    private static readonly StringName CenterGrabberName = "center_grabber";
+    private static readonly StringName GrabberName = "grabber";
 
     private void OnScrubChanged(double value)
     {
@@ -207,6 +318,20 @@ public partial class ReplayControlBar : Control
     {
         private IReplayTimelineMarks? _marks;
         private int _version = -1;
+        private bool _autoTicks = true;
+
+        /// <summary>[match events] Draw the automatic (kill/flag/round) ticks. Off when the event strip shows those
+        /// moments with icons; bookmarks always draw.</summary>
+        public bool AutoTicks
+        {
+            get => _autoTicks;
+            set
+            {
+                if (_autoTicks == value) return;
+                _autoTicks = value;
+                QueueRedraw();
+            }
+        }
         private double _lo, _hi;
         private float _inset;
 
@@ -233,6 +358,7 @@ public partial class ReplayControlBar : Control
                 if (seconds < _lo || seconds > _hi) continue;
                 float x = _inset + (float)((seconds - _lo) / (_hi - _lo) * span);
                 bool user = source == VortexArena.Net.Demo.DemoMarkerSource.User;
+                if (!user && !_autoTicks) continue;
                 float len = user ? h : h * 0.5f;
                 DrawLine(new Vector2(x, (h - len) * 0.5f), new Vector2(x, (h + len) * 0.5f),
                     user ? new Color(1f, 0.82f, 0.3f) : new Color(1f, 1f, 1f, 0.45f), user ? 2f : 1f);

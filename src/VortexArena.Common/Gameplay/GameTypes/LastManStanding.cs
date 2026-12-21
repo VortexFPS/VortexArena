@@ -553,7 +553,10 @@ public sealed class LastManStanding : GameType
             if (st.Lives < _lowestLives)
                 _lowestLives = st.Lives;                    // QC: if (tl < lms_lowest_lives) lms_lowest_lives = tl
             if (st.OutOfGame)
+            {
                 st.Rank = CountAlive() + 1;                 // QC: rank = (#players still in) + 1
+                MatchEvents.Raise(MatchEventKind.Eliminated, victim);
+            }
             SyncColumns(victim, st);                        // mirror LMS_LIVES / LMS_RANK to the scoreboard
         }
 

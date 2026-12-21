@@ -28,7 +28,7 @@ namespace VortexArena.Net.Relay;
 /// <para>Discontinuities reach the client as the relay's markers, through the same gate as before
 /// (<c>ReplayDiscontinuityPolicy.ViewerAcceptsMarkers</c>), so this timeline raises none of its own.</para>
 /// </summary>
-public sealed class RelayTimelineProxy : IReplayTimeline, IReplayLiveWindow, IReplayTimelineMarks
+public sealed class RelayTimelineProxy : IReplayTimeline, IReplayLiveWindow, IReplayTimelineMarks, IReplayMatchEvents
 {
     /// <summary>Fewest seconds between two seeks sent to the relay.</summary>
     public const double MinSeekIntervalSeconds = 0.25;
@@ -66,6 +66,11 @@ public sealed class RelayTimelineProxy : IReplayTimeline, IReplayLiveWindow, IRe
     private bool _shownLive;      // a go-live scrub awaiting the relay's answer: show the (moving) live edge
     private double _shownSeekUntil;
     private IReadOnlyList<(double Seconds, DemoMarkerSource Source)> _marks = Array.Empty<(double, DemoMarkerSource)>();
+    // [match events] The relay's events this viewer has been sent, oldest first; _eventsNext numbers the next one due.
+    private readonly List<ReplayMatchEvent> _events = new();
+    private readonly List<RelayTimelineEvent> _eventScratch = new();
+    private uint _eventEpoch;
+    private long _eventsNext;
 
     /// <param name="sendCommand">Sends one console line to the relay as a client command.</param>
     /// <param name="clock">Monotonic wall seconds.</param>
@@ -95,6 +100,7 @@ public sealed class RelayTimelineProxy : IReplayTimeline, IReplayLiveWindow, IRe
         _state = state;
         _stateAt = _clock();
         _hasState = true;
+        TrimEvents(state.BufferStart);
         // The relay has answered the scrub (it shows the target, or went live): stop showing the local target. A live
         // state answers a go-live whatever its edge says (that edge has moved on by the latency since the drag).
         if (!state.Detached)
@@ -122,10 +128,59 @@ public sealed class RelayTimelineProxy : IReplayTimeline, IReplayLiveWindow, IRe
                 _marks = list;
                 MarksVersion++;
                 return true;
+            case RelayTimelineWire.KindEvents:
+                return ApplyEvents(packet);
             default:
                 return false;
         }
     }
+
+    /// <summary>[match events] Append the new events of one message. A new epoch (the relay moved to another stream)
+    /// starts the list over; an event already held (by number) is skipped, so a repeat changes nothing.</summary>
+    private bool ApplyEvents(ReadOnlySpan<byte> packet)
+    {
+        if (!RelayTimelineWire.TryDecodeEvents(packet, out uint epoch, out uint first, _eventScratch))
+            return false;
+        if (epoch != _eventEpoch)
+        {
+            _eventEpoch = epoch;
+            _events.Clear();
+            _eventsNext = 0;
+            MatchEventsVersion++;
+        }
+        bool added = false;
+        for (int i = 0; i < _eventScratch.Count; i++)
+        {
+            long seq = (long)first + i;
+            if (seq < _eventsNext)
+                continue;
+            RelayTimelineEvent e = _eventScratch[i];
+            _events.Add(ReplayMatchEvent.FromDemo(e.Event, e.Seconds));
+            _eventsNext = seq + 1;
+            added = true;
+        }
+        if (added)
+            MatchEventsVersion++;
+        return true;
+    }
+
+    /// <summary>Drop events the relay no longer holds (before the buffer's start: no seek can reach them).</summary>
+    private void TrimEvents(double bufferStart)
+    {
+        int n = 0;
+        while (n < _events.Count && _events[n].Seconds < bufferStart - 0.5)
+            n++;
+        if (n == 0)
+            return;
+        _events.RemoveRange(0, n);
+        MatchEventsVersion++;
+    }
+
+    // ---- IReplayMatchEvents ----------------------------------------------------------------------------------
+
+    public IReadOnlyList<ReplayMatchEvent> MatchEvents => _events;
+
+    public int MatchEventsVersion { get; private set; }
 
     /// <summary>Once per frame: send a coalesced seek whose gap has passed.</summary>
     public void Pump()

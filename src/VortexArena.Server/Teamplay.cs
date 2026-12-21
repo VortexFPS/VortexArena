@@ -674,6 +674,10 @@ public sealed class Teamplay
         {
             // QC: Send_Notification(NOTIF_ALL, NULL, MSG_INFO, APP_TEAM_NUM(player.team, INFO_JOIN_PLAY_TEAM), ...).
             NotificationSystem.Info($"JOIN_PLAY_TEAM_{TeamSuffix(newTeam)}", player.NetName);
+            // [match events] Only a playing player's switch: a first team (at connect, as an observer) is not a join;
+            // ClientManager.Join raises that when the player enters the game.
+            if (oldIndex >= 0 && !player.IsObserver)
+                MatchEvents.Raise(MatchEventKind.PlayerJoin, player, objectTeam: newTeam, detail: "switch " + player.NetName);
             // QC: if (warmup_stage) ReadyCount(); — teams might be balanced now.
             if (IsWarmup())
                 RequestReadyCount?.Invoke();

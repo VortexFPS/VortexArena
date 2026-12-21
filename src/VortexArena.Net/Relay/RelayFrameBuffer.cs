@@ -36,6 +36,12 @@ public sealed class RelayFrameBuffer
     private float _origin = float.NaN;
     private float _newest;
     private double _horizon = double.NegativeInfinity;
+    // [match events] The MatchEvent frames, decoded once as they arrive, in feed order. _eventBaseSeq numbers
+    // _events[_eventHead]; numbers never repeat within a buffer, so a viewer's "next to send" survives trims.
+    private readonly List<(float Time, DemoMatchEvent Event)> _events = new();
+    private int _eventHead;
+    private long _eventBaseSeq;
+    private static int s_nextEpoch;
 
     private readonly struct Entry
     {
@@ -52,6 +58,10 @@ public sealed class RelayFrameBuffer
             Payload = payload;
         }
     }
+
+    /// <summary>[match events] Names this buffer (one per stream) to a viewer's event list, so a client that sees
+    /// another epoch knows the old list belongs to a stream that is gone. Unique within the process.</summary>
+    public uint EventEpoch { get; } = (uint)System.Threading.Interlocked.Increment(ref s_nextEpoch);
 
     public RelayFrameBuffer(DemoHeaderInfo header)
     {
@@ -172,6 +182,8 @@ public sealed class RelayFrameBuffer
             _frames.Add(new Entry(type, tick, serverTime, payload));
             if (type == DemoFrameType.Keyframe)
                 _keyframes.Add((serverTime, seq));
+            else if (type == DemoFrameType.MatchEvent && DemoMatchEvent.TryDecode(payload, tick, out DemoMatchEvent ev))
+                _events.Add((serverTime, ev));
             if (first)
                 _origin = serverTime;
             _newest = serverTime;
@@ -267,6 +279,13 @@ public sealed class RelayFrameBuffer
                 _keyHead++;
                 evicted += drop;
             }
+            // [match events] An event before the oldest keyframe kept is out of every viewer's reach.
+            float earliest = _keyframes.Count > _keyHead ? _keyframes[_keyHead].Time : _origin;
+            while (_eventHead < _events.Count && _events[_eventHead].Time < earliest)
+            {
+                _events[_eventHead++] = default;
+                _eventBaseSeq++;
+            }
             Compact();
             return evicted;
         }
@@ -287,6 +306,11 @@ public sealed class RelayFrameBuffer
         {
             _keyframes.RemoveRange(0, _keyHead);
             _keyHead = 0;
+        }
+        if (_eventHead > 256 && _eventHead * 2 >= _events.Count)
+        {
+            _events.RemoveRange(0, _eventHead);
+            _eventHead = 0;
         }
     }
 
@@ -309,6 +333,58 @@ public sealed class RelayFrameBuffer
                     lo = mid + 1;
             }
             return found < 0 ? double.NaN : _frames[found].Time;
+        }
+    }
+
+    /// <summary>[match events] Number of the oldest match event still held (events before it were trimmed).</summary>
+    public long MatchEventsStart
+    {
+        get
+        {
+            lock (_sync)
+                return _eventBaseSeq;
+        }
+    }
+
+    /// <summary>[match events] Number one past the newest match event the horizon has reached: what a viewer may know
+    /// of. Events past the horizon stay hidden like frames and markers (a frag shown early spoils what the delay hides).</summary>
+    public long MatchEventsVisibleEnd
+    {
+        get
+        {
+            lock (_sync)
+                return VisibleEventEndLocked();
+        }
+    }
+
+    private long VisibleEventEndLocked()
+    {
+        // Feed order is time order, so the visible ones are a prefix: binary search the first one past the horizon.
+        int lo = _eventHead, hi = _events.Count;
+        while (lo < hi)
+        {
+            int mid = (lo + hi) >>> 1;
+            if (_events[mid].Time <= _horizon + GateSlack)
+                lo = mid + 1;
+            else
+                hi = mid;
+        }
+        return _eventBaseSeq + (lo - _eventHead);
+    }
+
+    /// <summary>[match events] Append up to <paramref name="max"/> visible match events numbered from
+    /// <paramref name="fromSeq"/> (or from the oldest held, if that is later) to <paramref name="into"/>. Returns the
+    /// number of the first one appended (where the copy started), whether or not anything was appended.</summary>
+    public long CopyVisibleMatchEvents(long fromSeq, int max, List<(float Time, DemoMatchEvent Event)> into)
+    {
+        ArgumentNullException.ThrowIfNull(into);
+        lock (_sync)
+        {
+            long start = Math.Max(fromSeq, _eventBaseSeq);
+            long end = Math.Min(VisibleEventEndLocked(), start + Math.Max(0, max));
+            for (long seq = start; seq < end; seq++)
+                into.Add(_events[_eventHead + (int)(seq - _eventBaseSeq)]);
+            return start;
         }
     }
 

@@ -34,6 +34,11 @@ public enum DemoFrameType : byte
     /// <summary>[T78, v3] Per-player VIEW angles (<see cref="DemoFormat.EncodeViewAngles"/>): every player right
     /// after a keyframe, then only the players whose quantized angles changed.</summary>
     ViewAngles = 6,
+
+    /// <summary>[match events] One <see cref="DemoMatchEvent"/> (a frag, a flag taken, a mega picked up) at the tick it
+    /// happened. Playback does not replay it (it is not world state); it feeds the timeline's event strip, and it
+    /// rides the relay uplink like any frame. Readers that predate it ignore the type.</summary>
+    MatchEvent = 7,
 }
 
 /// <summary>One roster entry in the demo header — a player present when recording started (the spectate
@@ -560,6 +565,8 @@ public static partial class DemoFormat
         public List<DemoMarker> Markers { get; } = new();
         public List<DemoLoopInterval> Loops { get; } = new();
         public DemoAssetManifest Assets { get; } = new();
+        /// <summary>[match events] Every match event recorded, in order (the trailer's index of the MatchEvent frames).</summary>
+        public List<DemoMatchEvent> MatchEvents { get; } = new();
     }
 
     // =====================================================================================
@@ -712,10 +719,11 @@ public static partial class DemoFormat
             // v3 ([T78]): the section trailer. Each section is length-prefixed so a reader skips what it does not
             // know and a torn section costs only itself.
             _out.Write(TrailerMagic);
-            _out.Write((ushort)3);
+            _out.Write((ushort)4);
             WriteSection(SectionMarkers, w => WriteMarkers(w, Trailer.Markers));
             WriteSection(SectionLoopIndex, w => WriteLoops(w, Trailer.Loops));
             WriteSection(SectionAssets, w => WriteAssets(w, Trailer.Assets));
+            WriteSection(SectionMatchEvents, w => WriteMatchEvents(w, Trailer.MatchEvents));
 
             _stream.Position = FrameCountOffset;
             _out.Write(_frameCount);
@@ -772,6 +780,10 @@ public static partial class DemoFormat
         /// <summary>[T78] The marker trailer (empty for v2 or a crash-truncated file).</summary>
         public IReadOnlyList<DemoMarker> Markers => _markers;
         private List<DemoMarker> _markers = new();
+
+        /// <summary>[match events] The trailer's match-event index, or null when the file has none (an older recording,
+        /// or one cut short before its trailer: <see cref="ScanMatchEvents"/> then reads them from the frames).</summary>
+        public IReadOnlyList<DemoMatchEvent>? MatchEvents { get; private set; }
 
         /// <summary>[T78] The loop-sound index, or null when the file has none (v2, crash-truncated): playback then
         /// folds the keepalive window instead (<see cref="DemoLoopIndex.Fold"/>).</summary>
@@ -896,6 +908,7 @@ public static partial class DemoFormat
                             case SectionMarkers: _markers = ReadMarkers(r); break;
                             case SectionLoopIndex: LoopIndex = new DemoLoopIndex(ReadLoops(r)); break;
                             case SectionAssets: Assets = ReadAssets(r); break;
+                            case SectionMatchEvents: MatchEvents = ReadMatchEvents(r); break;
                             // unknown section: skipped by length
                         }
                     }
@@ -915,6 +928,29 @@ public static partial class DemoFormat
         /// <summary>[T78] The largest trailer section a reader loads (64 MiB). A multi-hour recording's loop index or
         /// marker list is a few MB at most; a larger declared length is skipped as if unknown.</summary>
         public const uint MaxSectionBytes = 64u * 1024 * 1024;
+
+        /// <summary>[match events] Read every MatchEvent frame (one pass over frame heads; only event payloads are
+        /// read). For a file without the trailer index. Leaves the stream wherever the scan ended, like the other
+        /// scans: callers that read frames position by offset.</summary>
+        public List<DemoMatchEvent> ScanMatchEvents()
+        {
+            var list = new List<DemoMatchEvent>();
+            long offset = _framesStart;
+            while (TryPeekFrameHead(offset, out DemoFrameType type, out uint tick, out _, out long next))
+            {
+                if (type == DemoFrameType.MatchEvent)
+                {
+                    int length = (int)(next - offset - 13);
+                    byte[] payload = _in.ReadBytes(length);
+                    if (payload.Length == length && DemoMatchEvent.TryDecode(payload, tick, out DemoMatchEvent e))
+                        list.Add(e);
+                    if (list.Count >= MaxMatchEvents)
+                        break;
+                }
+                offset = next;
+            }
+            return list;
+        }
 
         private void RebuildIndexByScan()
         {

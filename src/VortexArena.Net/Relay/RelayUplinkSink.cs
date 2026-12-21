@@ -163,6 +163,15 @@ public sealed class RelayUplinkSink : IDemoSink, IDemoFrameOutput
                 _encoder.RecordEventPacket(packet, reliable);
     }
 
+    /// <summary>[match events] A match event is one more frame on the feed: the relay buffers and records it like the
+    /// rest, and its timeline publisher sends it on to viewers.</summary>
+    public void RecordMatchEvent(in DemoMatchEvent e)
+    {
+        lock (_sync)
+            if (_enabled && !_awaitingKeyframe)
+                _encoder.RecordMatchEvent(e);
+    }
+
     public void RecordViewAngles(IReadOnlyList<DemoViewAngle> angles)
     {
         lock (_sync)

@@ -452,6 +452,7 @@ public sealed class BuffsMutator : MutatorBase
         // QC Send_Notification(ITEM_BUFF_GOT, thebuff.m_id). The CENTER variant takes one float (the buff id)
         // and tells the picker "You got the <buff> buff!". (The buff id is the status-effect registry id.)
         NotificationSystem.Center(toucher, "ITEM_BUFF_GOT", thebuff.RegistryId);
+        MatchEvents.Raise(MatchEventKind.Item, toucher, detail: "buff:" + ShortName(thebuff));
         // QC: INFO_ITEM_BUFF to everyone else — "<name> got the <buff> buff!" (guarded by !IS_INDEPENDENT_PLAYER).
         if (!toucher.IsIndependentPlayer)
             NotificationSystem.Send(NotifBroadcast.AllExcept, toucher, MsgType.Info,

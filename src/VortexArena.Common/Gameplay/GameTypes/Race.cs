@@ -1072,6 +1072,7 @@ public sealed class Race : GameType
             (st.LastRecord, st.LastRecordTime) = (LastRecord, LastRecordTime);
             if (Api.Services is not null)
                 NotificationSystem.Info("RACE_NEW_MISSING_NAME", p.NetName, Scoring.GameScores.TimeEncode(time));
+            RaiseRaceEvent(p, time, 0);
             return;
         }
 
@@ -1081,12 +1082,26 @@ public sealed class Race : GameType
         SendRecordNotification(p, time, uid, r);
     }
 
+    /// <summary>Replay match event for a finished run: a record when it ranked (position &gt; 0), else a finish.</summary>
+    private static void RaiseRaceEvent(Player p, float time, int position)
+    {
+        if (!MatchEvents.Listening)
+            return;
+        string t = time.ToString("0.000", System.Globalization.CultureInfo.InvariantCulture);
+        if (position > 0)
+            MatchEvents.Raise(MatchEventKind.RaceRecord, p,
+                detail: t + " " + position.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        else
+            MatchEvents.Raise(MatchEventKind.RaceFinish, p, detail: t);
+    }
+
     /// <summary>
     /// QC race_setTime's <c>showmessage</c> branch: fire the right INFO_RACE_* line for the classified result.
     /// Encoded-time tokens (<c>t</c>, <c>oldrec</c>) mirror QC's TIME_ENCODE'd notification floats.
     /// </summary>
     private static void SendRecordNotification(Player p, float time, string uid, RaceRecordResult r)
     {
+        RaiseRaceEvent(p, time, r.Kind == RaceRecordKind.Fail ? 0 : r.NewPos);
         if (Api.Services is null)
             return;
         string name = p.NetName;

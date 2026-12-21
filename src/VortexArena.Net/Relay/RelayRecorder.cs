@@ -94,6 +94,13 @@ public sealed class RelayRecorder : IDisposable
                             _sounds.Add(s.Sample);
                     }
             }
+            else if (type == DemoFrameType.MatchEvent)
+            {
+                // [match events] The relay's own recording gets the same trailer index a server recording has.
+                if (_writer.Trailer.MatchEvents.Count < DemoFormat.MaxMatchEvents
+                    && DemoMatchEvent.TryDecode(payload, tick, out DemoMatchEvent e))
+                    _writer.Trailer.MatchEvents.Add(e);
+            }
             else if (type == DemoFrameType.Keyframe)
             {
                 _loops.Expire(serverTime);

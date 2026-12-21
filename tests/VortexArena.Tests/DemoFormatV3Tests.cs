@@ -183,7 +183,7 @@ public partial class DemoFormatV3Tests
 
         // Append an unknown section (id 99) and bump the section count: the known ones still read.
         var extended = new List<byte>(bytes);
-        extended[at + 4] = 4;
+        extended[at + 4] = 5; // [match events] four known sections now, plus this one
         extended.AddRange(BitConverter.GetBytes((ushort)99));
         extended.AddRange(BitConverter.GetBytes(3u));
         extended.AddRange(new byte[] { 1, 2, 3 });
@@ -194,12 +194,15 @@ public partial class DemoFormatV3Tests
             Assert.NotNull(r.Assets);
         }
 
-        // Cut the file inside the trailer: markers read, the torn assets section is just missing — no error.
+        // Cut the file inside the trailer: markers and assets read, the torn last section (the match-event index since
+        // 2026-12-21) is just missing — no error, and the reader then scans the frames for the events instead.
         int cut = bytes.Length - 6;
         using (var r = new DemoFormat.Reader(new MemoryStream(bytes[..cut])))
         {
             Assert.Single(r.Markers);
-            Assert.Null(r.Assets);
+            Assert.NotNull(r.Assets);
+            Assert.Null(r.MatchEvents);
+            Assert.Empty(r.ScanMatchEvents());
             Assert.True(r.DurationSeconds > 0f);
         }
     }

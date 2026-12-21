@@ -2111,6 +2111,7 @@ public sealed class GameWorld
         // the "<name> disconnected" kill-feed line (server/client.qc:1297); CHAT_DISCONNECT (s1 = name) is the
         // registered port analogue, broadcast by the NotificationSystem NET sink (registered but never emitted).
         NotificationSystem.Info("CHAT_DISCONNECT", p.NetName);
+        MatchEvents.Raise(MatchEventKind.PlayerLeave, p, objectTeam: (int)p.Team, detail: p.NetName);
 
         // QC MUTATOR_HOOKFUNCTION(lms, ClientDisconnect) → lms_RemovePlayer: rank the leaver + reshuffle the other
         // ranks (and record last-forfeiter health/armor + broadcast INFO_LMS_NOLIVES). A disconnect sets

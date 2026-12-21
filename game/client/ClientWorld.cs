@@ -469,7 +469,9 @@ public partial class ClientWorld : Node3D
 
     public override void _Ready()
     {
-        Effects = new EffectSystem { Name = "Effects" };
+        var weapons = new NativeWeaponFx { Name = "NativeWeaponFx" };
+        AddChild(weapons);
+        Effects = new EffectSystem { Name = "Effects", WeaponsFx = weapons };
         AddChild(Effects);
         // The host set Assets before AddChild (so before this _Ready), when Effects was still null; now that it
         // exists, push the particlefont/effectinfo loaders into it so the real sprites/decals are used.
@@ -583,7 +585,7 @@ public partial class ClientWorld : Node3D
         _frustumProbe = new FrustumProbe { Name = "FrustumProbe" };
         AddChild(_frustumProbe);
 
-        // Central C# frame pump for all 16 child renderers (exact tree order, zero per-child Godot _Process
+        // Central C# frame pump for all 17 child renderers (exact tree order, zero per-child Godot _Process
         // native->managed crossings, and ticked AFTER cw.process closes so FrameProfiler stays non-overlapping).
         Effects.SetProcess(false);
         Projectiles.SetProcess(false);
@@ -652,9 +654,9 @@ public partial class ClientWorld : Node3D
     // =================================================================================================
 
     /// <summary>A networked particle effect fired at a point (Send_Effect). Names are EFFECT_* or effectinfo.</summary>
-    public void OnEffect(string name, NVec3 origin, NVec3 velocity = default, int count = 1, Color? color = null)
+    public void OnEffect(string name, NVec3 origin, NVec3 velocity = default, int count = 1, Color? color = null, ArcPath? path = null)
     {
-        Effects.Spawn(name, origin, velocity, count, color);
+        Effects.Spawn(name, origin, velocity, count, color, path);
     }
 
     /// <summary>Effect fired from a decoded <see cref="EffectRequest"/> (the wire form).</summary>
@@ -1533,12 +1535,13 @@ public partial class ClientWorld : Node3D
         }
         } // cw.process
 
-        // Pump DpFrame + ClientWorld's 16 child renderers + EffectSystem's 4 sub-renderers OUTSIDE cw.process so
+        // Pump DpFrame + ClientWorld's 17 child renderers + EffectSystem's 4 sub-renderers OUTSIDE cw.process so
         // FrameProfiler.TopLevelNodeScopes never double-counts them, in exact scene-tree order.
         if (VortexArena.Game.Audio.DpNative.Active) DpFrame((float)delta);
         Effects.TickFrame(delta);
         Effects.TickChildren(delta);
         Projectiles.TickFrame(delta);
+        Effects.WeaponsFx?.TickFrame(delta);
         Lasers.TickFrame(delta);
         _lightBudget.TickFrame(delta);
         DynamicLights.TickFrame(delta);
@@ -3154,6 +3157,7 @@ public partial class ClientWorld : Node3D
             string name = request.Effect?.Name ?? request.EffectName;
             NVec3 origin = request.Origin;
             NVec3 velocity = request.Velocity;
+            ArcPath? path = request.ArcPath;
             int count = request.Count;
             Color? tint = null;
             if (request.ColorMin != default || request.ColorMax != default)
@@ -3166,7 +3170,7 @@ public partial class ClientWorld : Node3D
             Callable.From(() =>
             {
                 if (GodotObject.IsInstanceValid(world))
-                    world.Effects.Spawn(name, origin, velocity, count, tint);
+                    world.Effects.Spawn(name, origin, velocity, count, tint, path);
             }).CallDeferred();
         }
     }

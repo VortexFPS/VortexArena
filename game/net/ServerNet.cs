@@ -4701,13 +4701,17 @@ public sealed class ServerNet : IDisposable
         int shooter = r.FlashWeapon is null ? 0 : NetIdForEntity(r.Except);
         if (shooter > 0)
             body[12] |= MuzzleFlashSource.Flag; // extraflags immediately after the origin
+        if (r.ArcPath is not null)
+            body[12] |= ArcPathWire.Flag;
         w.WriteUShort(r.Effect?.RegistryId ?? EffectNetProtocol.ByNameSentinelId);
         int sizePos = w.Length;
-        w.WriteUShort(length + (shooter > 0 ? MuzzleFlashSource.Size : 0));
+        w.WriteUShort(length + (shooter > 0 ? MuzzleFlashSource.Size : 0)
+            + (r.ArcPath is { } arc ? ArcPathWire.Size(arc) : 0));
         if (byName) w.WriteString(r.EffectName);
         w.WriteBytes(body.Slice(0, length));
         if (shooter > 0)
             new MuzzleFlashSource(shooter, r.FlashWeapon!.RegistryId, r.FlashMode).Write(w);
+        if (r.ArcPath is { } path) ArcPathWire.Write(w, path);
         if (byName) PatchCount(w, sizePos, w.Length - sizePos - sizeof(ushort));
         return true;
     }

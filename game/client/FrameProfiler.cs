@@ -87,7 +87,7 @@ public partial class FrameProfiler : CanvasLayer
           "portal.render", "cw.warpmodels",
           // (M2/M3) the newer client render nodes: nade-orb followers + dynamic-light spawns — scoped so their
           // per-frame CPU is attributed instead of leaking into proc:other.
-          "nadeorbs", "dynlights",
+          "nadeorbs", "dynlights", "weapon.fx",
           // (N6) the light budget: the per-frame rank+grant pass over every registered dynamic/world light.
           // Scoped because it is the one place that can make lights expensive on the CPU, so if it ever does
           // it should show as its own line rather than as proc:other.

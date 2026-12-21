@@ -44,6 +44,9 @@ public readonly struct EffectRequest
     /// <summary>Owner of an ejected casing whose visibility depends on the recipient.</summary>
     public readonly Entity? CasingOwner;
 
+    // For native Arc beam lines, carry the traced points between Origin and Velocity.
+    public readonly ArcPath? ArcPath;
+
     // For model flashes Except is also the shooter. Capture the actual attack at emission:
     // the actor may already have changed weapons when the bundle is flushed.
     public readonly Weapon? FlashWeapon;
@@ -53,7 +56,7 @@ public readonly struct EffectRequest
 
     public EffectRequest(Effect? effect, string effectName, Vector3 origin, Vector3 velocity, int count,
         Vector3 colorMin, Vector3 colorMax, Entity? except, Entity? casingOwner = null,
-        Weapon? flashWeapon = null, FireMode flashMode = FireMode.Primary)
+        Weapon? flashWeapon = null, FireMode flashMode = FireMode.Primary, ArcPath? arcPath = null)
     {
         Effect = effect;
         EffectName = effectName;
@@ -66,6 +69,7 @@ public readonly struct EffectRequest
         CasingOwner = casingOwner;
         FlashWeapon = flashWeapon;
         FlashMode = flashMode;
+        ArcPath = arcPath;
     }
 
     public override string ToString()
@@ -286,14 +290,14 @@ public static class EffectEmitter
 
     /// <summary>Emit a registered effect with an explicit tint range (QC color_min/color_max).</summary>
     public static void Emit(Effect? effect, Vector3 origin, Vector3 velocity, int count,
-        Vector3 colorMin, Vector3 colorMax, Entity? except = null)
+        Vector3 colorMin, Vector3 colorMax, Entity? except = null, ArcPath? arcPath = null)
     {
         if (effect is null) return;                          // QC: if (!eff) return;
         if (!effect.IsTrail && count == 0) return;           // QC: point effect has no count -> drop
         // (perf 2.1) fx.emit: the listen host's in-process effect mirror runs INSIDE the sink — a cold
         // per-effect first-use build here lands in the emitting gameplay scope (the mp.weapon melt hunt).
         using (VortexArena.Common.Diagnostics.Prof.Sample("fx.emit"))
-            Sink.Emit(new EffectRequest(effect, effect.NetName, origin, velocity, count, colorMin, colorMax, except));
+            Sink.Emit(new EffectRequest(effect, effect.NetName, origin, velocity, count, colorMin, colorMax, except, arcPath: arcPath));
     }
 
     /// <summary>W_MuzzleFlash for attacks with an exterior model. The off-hand has no exterior weapon.</summary>

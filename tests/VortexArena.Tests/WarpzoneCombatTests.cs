@@ -311,6 +311,67 @@ public sealed class WarpzoneCombatTests
     }
 
     [Fact]
+    public void ArcTurnStopsAtStockFractionalSweepDistance()
+    {
+        using var env = new CombatEnv(new CollisionWorld());
+        var arc = new Arc();
+        arc.Configure();
+        var shooter = env.SpawnTarget(Vector3.Zero);
+        shooter.Flags = 0;
+        shooter.ViewOfs = Vector3.Zero;
+        shooter.SetResource(ResourceType.Cells, 100f);
+        var slot = new WeaponSlot(0);
+        var state = shooter.WeaponState(slot);
+        state.CurrentWeaponId = arc.RegistryId;
+        state.ButtonAttack = true;
+        state.BeamInitialized = true;
+        state.BeamDir = Vector3.Normalize(new Vector3(1, .026f, 0));
+
+        // A turn of about 1.49 degrees used to stop at t = 1 / 1.49.
+        float segments = (Vector3.UnitX - state.BeamDir).Length() * QMath.Rad2Deg;
+        float t = 1 / segments;
+        arc.WrThink(shooter, slot, FireMode.Primary);
+        Vector3 control = Vector3.UnitX * (1 - arc.Beam.Tightness) * arc.Beam.Range;
+        Vector3 last = (state.BeamDir * arc.Beam.Range - 2 * control) * (t * t) + 2 * control * t;
+        var shot = Assert.Single(EffectEmitter.Recorder.Log, e => e.ArcPath is not null);
+        Assert.InRange(MathF.Abs((shot.Velocity - shot.Origin).Length() - last.Length()), 0, .002f);
+        Assert.True(last.Length() < .75f * arc.Beam.Range);
+    }
+
+    [Fact]
+    public void ArcRippleHitsAndMissesAGrazingTargetAtSteadyAim()
+    {
+        using var env = new CombatEnv(new CollisionWorld());
+        var arc = new Arc();
+        arc.Configure();
+        Entity shooter = env.SpawnTarget(Vector3.Zero);
+        shooter.Flags = 0;
+        shooter.ViewOfs = Vector3.Zero;
+        shooter.SetResource(ResourceType.Cells, 1000f);
+        var slot = new WeaponSlot(0);
+        shooter.WeaponState(slot).CurrentWeaponId = arc.RegistryId;
+        shooter.WeaponState(slot).ButtonAttack = true;
+        Entity edge = env.SpawnTarget(new Vector3(480, 0, 0), 10000);
+        Api.Entities.SetSize(edge, new Vector3(0, -12, .35f), new Vector3(4, 12, 12));
+        Api.Entities.SetOrigin(edge, edge.Origin);
+        int hits = 0;
+        for (int i = 0; i < 32; ++i)
+        {
+            env.Loop.Tick();
+            EffectEmitter.Recorder.Clear();
+            float health = edge.GetResource(ResourceType.Health);
+            arc.WrThink(shooter, slot, FireMode.Primary);
+            var line = Assert.Single(EffectEmitter.Recorder.Log, e => e.ArcPath is not null);
+            var end = line.ArcPath!.Points[^1];
+            Assert.Equal(line.Velocity, end);
+            bool hit = edge.GetResource(ResourceType.Health) < health;
+            if (hit) hits++;
+            Assert.InRange(end.X, hit ? 479f : 1499f, hit ? 485f : 1501f);
+        }
+        Assert.InRange(hits, 1, 31);
+    }
+
+    [Fact]
     public void ArcBeam_ShotgunMelee_ElectroCombo_And_DevastatorRemote_WorkAcrossWarpzone()
     {
         using var env = new CombatEnv();
@@ -328,10 +389,16 @@ public sealed class WarpzoneCombatTests
         EffectEmitter.Recorder.Clear();
         arc.WrThink(shooter, slot, FireMode.Primary);
         Assert.True(farTarget.GetResource(ResourceType.Health) < 200f, "Arc beam did not hit target through warpzone");
-        int arcBeamLines = EffectEmitter.Recorder.Log.Count(e =>
-            string.Equals(e.Effect?.Name, "ARC_BEAM_LINE", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(e.EffectName, "ARC_BEAM_LINE", StringComparison.OrdinalIgnoreCase));
-        Assert.True(arcBeamLines >= 2, $"Expected split beam segments across portal, got {arcBeamLines}");
+        var sections = EffectEmitter.Recorder.Log.Where(e => e.Effect?.Name == "ARC_BEAM_LINE").ToArray();
+        Assert.Equal(2, sections.Length);
+        for (int i = 0; i < sections.Length; i++)
+        {
+            var path = Assert.IsType<ArcPath>(sections[i].ArcPath);
+            Assert.Equal((shooter.Index, slot.Index, i), (path.Shooter, path.Slot, path.Section));
+            Assert.Equal(sections[i].Origin, path.Points[0]);
+            Assert.Equal(sections[i].Velocity, path.Points[^1]);
+            Assert.All(path.Points, p => Assert.True(i == 0 ? p.X > 1100 : p.X < -550));
+        }
 
         // 2) Shotgun melee reaches across portal and rotates knockback to -X.
         var shotgun = new Shotgun();

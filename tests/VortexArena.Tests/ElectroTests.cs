@@ -3,6 +3,7 @@ using System.Linq;
 using System.Numerics;
 using VortexArena.Common.Framework;
 using VortexArena.Common.Gameplay;
+using VortexArena.Common.Gameplay.Damage;
 using VortexArena.Common.Physics;
 using VortexArena.Common.Services;
 using VortexArena.Engine.Collision;
@@ -227,6 +228,65 @@ public sealed class ElectroTests : IDisposable
             Assert.Equal(pos - 2 * Vector3.UnitX, impact.Origin);
             Assert.Equal(secondary || i == 1, spike.IsFreed);
         }
+    }
+
+    [Theory]
+    [InlineData(2, 1)]
+    [InlineData(1, 0)]
+    public void CrylinkShowsOnlyConfirmedJoinsEvenWithMissingSpikes(int survivors, int expected)
+    {
+        FireCrylink(false);
+        var spikes = Api.Entities.FindByClass("spike").ToArray();
+        foreach (var p in spikes.Skip(survivors)) Api.Entities.Remove(p);
+        for (int i = 0; i < 30; i++)
+        {
+            _loop.Tick();
+            WeaponFireDriver.Frame(_actor, null);
+        }
+        var joins = _effects.Log.Where(e => e.EffectName == "crylink_joinexplode").ToArray();
+        Assert.Equal(expected, joins.Length);
+        Assert.All(joins, j => Assert.Equal(1, j.Count));
+        Assert.DoesNotContain(_effects.Log, e => e.EffectName == "crylink_linkexplode");
+    }
+
+    [Fact]
+    public void CrylinkChainConnectsOnlyLiveMembersAtDetonation()
+    {
+        var previous = Combat.System;
+        try
+        {
+            Combat.System = new DamageSystem();
+            var first = FireCrylink(true);
+            var others = Api.Entities.FindByClass("spike").Where(p => p != first).ToList();
+            var target = Api.Entities.Spawn();
+            target.ClassName = "player";
+            target.Flags = EntFlags.Client;
+            target.TakeDamage = DamageMode.Aim;
+            target.Solid = Solid.BBox;
+            target.Health = target.MaxHealth = 500;
+            target.SetResource(ResourceType.Health, 500);
+            Api.Entities.SetSize(target, new Vector3(-16), new Vector3(16));
+            Api.Entities.SetOrigin(target, new Vector3(817, 0, 0));
+            Vector3 trigger = new(800, 0, 0);
+            Api.Entities.SetOrigin(first, trigger);
+            Api.Entities.Remove(others[^1]);
+            others.RemoveAt(others.Count - 1);
+            var expected = others.Select((_, i) => trigger + (i + 1) * 5 * Vector3.UnitY).ToArray();
+            for (int i = 0; i < others.Count; i++) Api.Entities.SetOrigin(others[i], expected[i]);
+            _effects.Clear();
+            using (TouchTrace.Begin(new TraceResult { PlaneNormal = -Vector3.UnitX }))
+                first.Touch!(first, target);
+            var links = _effects.Log.Where(e => e.EffectName == "crylink_linkexplode").ToArray();
+            Assert.Equal(expected, links.Select(e => e.Velocity));
+            Assert.All(links, e =>
+            {
+                Assert.Equal(trigger, e.Origin);
+                Assert.NotNull(EffectNetProtocol.EncodeByName(e));
+            });
+            Assert.DoesNotContain(_effects.Log, e => e.EffectName == "crylink_joinexplode");
+            Assert.All(others, e => Assert.True(e.IsFreed));
+        }
+        finally { Combat.System = previous; }
     }
 
     [Fact]

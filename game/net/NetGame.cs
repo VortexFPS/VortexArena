@@ -15447,7 +15447,7 @@ public sealed partial class NetGame : Node3D
         }
         if (e.Flash.ShooterId > 0)
             _entityView?.Flash(e.Flash);
-        _render.OnEffect(name, origin, e.Velocity, Math.Max(1, e.Count), tint);
+        _render.OnEffect(name, origin, e.Velocity, Math.Max(1, e.Count), tint, e.ArcPath);
     }
 
     /// <summary>A decoded positional sound (DP SV_StartSound) → play it on the renderer. Routes by the wire flags:

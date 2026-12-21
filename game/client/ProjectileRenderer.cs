@@ -486,6 +486,8 @@ public partial class ProjectileRenderer : Node3D
             if (v.Type is PType.Crylink or PType.CrylinkBouncing)
                 ApplyCrylinkAlpha(v, Mathf.Clamp(v.Entity.Alpha, 0f, 1f));
 
+            Effects?.WeaponsFx?.Projectile(v.Type, curPosG, velocity, v.FadeAlpha);
+
             // Faithful trail segment (DP CL_ParticleTrail): feed this frame's flight segment to the sim —
             // its trailspacing stepping + shared accumulator make the per-frame calls compose into the
             // exact DP trail density regardless of frame rate or projectile speed.

@@ -194,3 +194,10 @@ Legend: **D** = designed in a doc only; **I** = implemented in code; **T** = imp
   harnesses that start no client, and builds are fine.
 - `dotnet build VortexArena.csproj -c Release` and the test suite must pass, with no new compiler warnings.
 - Perf-relevant changes: note it for a later `./vx perf-smoke` run (needs a Godot install this host lacks).
+
+Match events on the seek bar (2026-12-21), release export (`dist/linux-client`, llvmpipe, 640×360), `events-test`
+replay in free flight (all 49 events), two on/off pairs, t ≥ 20 s, via `cl_frameprofiler_watch`:
+`replay.events` 0.010 ms/frame mean, worst frame 0.077 ms (off: 0.001 / 0.041); `replay.bar` unchanged (0.032 vs
+0.031). Whole-frame median ~0.5 ms higher with the strip on in both pairs: the icons' drawing, which is outside any
+scope and runs on the CPU under a software renderer; not measured on a GPU. The strip's scope is its own top-level
+line (`FrameProfiler.TopLevelNodeScopes`), run after `replay.bar` closes.

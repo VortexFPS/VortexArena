@@ -86,7 +86,7 @@ Run `set cl_frameprofiler 1` in the console (`2` also prints 5-second console sn
 
 ## Profiler Cvars & Measurement Caveats
 
-Key cvars: `cl_frameprofiler` (`0`/`1`/`2`; defaults to `1` in Debug builds), `cl_frameprofiler_hitchms` (`12` ms floor, must also exceed 1.8× rolling median), `cl_frameprofiler_watchdog` (`1`), `cl_frameprofiler_alert` (`0`), `cl_frameprofiler_rendertime` (`0`), `cl_frameprofiler_dump` (`1` writes the 240-frame ring buffer to `~/XonData/frameprofile_ring.csv`).
+Key cvars: `cl_frameprofiler` (`0`/`1`/`2`; defaults to `1` in Debug builds), `cl_frameprofiler_hitchms` (`12` ms floor, must also exceed 1.8× rolling median), `cl_frameprofiler_watchdog` (`1`), `cl_frameprofiler_alert` (`0`), `cl_frameprofiler_rendertime` (`0`), `cl_frameprofiler_dump` (`1` writes the 240-frame ring buffer to `~/XonData/frameprofile_ring.csv`), `cl_frameprofiler_watch` (space-separated scope names, top-level or nested: every 5 s window logs `[frameprofile] watch: <scope> <mean ms/frame> (max <worst frame>)` to 0.001 ms. The periodic `ms/frame` line shows only the top 10 and stops at 0.05 ms, so use this to measure a small new system, e.g. `--cvar cl_frameprofiler_watch "replay.events replay.bar"`).
 
 ### Watch out for these measurement traps
 

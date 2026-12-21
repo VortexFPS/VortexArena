@@ -198,11 +198,24 @@ public partial class ReplayControlBar : Control
     public override void _Process(double delta)
     {
         if (Timeline is not { } timeline) return;
+        if (!ProcessBar(timeline, out bool hasEvents, out double lo, out double hi))
+            return;
+        // [match events] Its own top-level scope (FrameProfiler.TopLevelNodeScopes), after replay.bar's has closed, so
+        // the strip is its own line and counted once.
+        using var _scope = VortexArena.Game.Client.FrameProfiler.Scope("replay.events");
+        UpdateEventStrip(timeline, hasEvents, lo, hi);
+    }
+
+    /// <summary>The bar itself (slider, readouts, ticks), under <c>replay.bar</c>. False while the window is unknown.</summary>
+    private bool ProcessBar(IReplayTimeline timeline, out bool hasEvents, out double lo, out double hi)
+    {
         using var _scope = VortexArena.Game.Client.FrameProfiler.Scope("replay.bar"); // house rule: per-frame node → scoped
+        hasEvents = false;
+        lo = hi = 0;
 
         bool ready = WindowReady(timeline);
         if (Visible != ready) Visible = ready;
-        if (!ready) return;
+        if (!ready) return false;
 
         float anchor = AboveHud?.Invoke() == true ? 0.87f : 1f; // the strip starts at 0.87 of the screen's height
         if (_panel.AnchorTop != anchor)
@@ -212,7 +225,7 @@ public partial class ReplayControlBar : Control
         }
 
         double now = timeline.Time;
-        (double lo, double hi) = ReplayBarLayout.ScrubRange(timeline);
+        (lo, hi) = ReplayBarLayout.ScrubRange(timeline);
         _syncing = true;
         if (Math.Abs(_scrub.MinValue - lo) > 1e-6) _scrub.MinValue = lo;
         if (Math.Abs(_scrub.MaxValue - hi) > 1e-6) _scrub.MaxValue = hi;
@@ -227,11 +240,11 @@ public partial class ReplayControlBar : Control
             // Lit while following the live picture; dimmed (and clickable) while behind it.
             _live.Modulate = window.AtLiveEdge ? new Color(1f, 0.35f, 0.3f) : new Color(0.75f, 0.75f, 0.75f, 0.8f);
         }
-        bool hasEvents = timeline is IReplayMatchEvents { MatchEvents.Count: > 0 };
+        hasEvents = timeline is IReplayMatchEvents { MatchEvents.Count: > 0 };
         _ticks.AutoTicks = !hasEvents || _strip is null; // the strip replaces the anonymous automatic ticks
         if (timeline is IReplayTimelineMarks marks)
             _ticks.SetMarks(marks, lo, hi, GrabberInset());
-        UpdateEventStrip(timeline, hasEvents, lo, hi);
+        return true;
     }
 
     /// <summary>[match events] Place the strip over the slider's span, just above the panel, and hand it this frame's
@@ -247,7 +260,6 @@ public partial class ReplayControlBar : Control
             _strip.Visible = show;
         if (!show)
             return;
-        using var _scope = VortexArena.Game.Client.FrameProfiler.Scope("replay.events"); // nested in replay.bar
         Rect2 scrub = _scrub.GetGlobalRect();
         Vector2 origin = GetGlobalRect().Position;
         float panelTop = _panel.GetGlobalRect().Position.Y - origin.Y;

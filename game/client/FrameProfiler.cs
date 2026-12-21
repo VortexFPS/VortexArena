@@ -43,6 +43,9 @@ namespace VortexArena.Game.Client;
 ///         Off by default because reading them syncs the main thread against the render thread every frame;
 ///         the perf scripts turn it on. See <see cref="RenderTimeEnabled"/>.</item>
 ///   <item><c>cl_frameprofiler_dump</c> — transient: writes the forensic ring to <c>frameprofile_ring.csv</c>.</item>
+///   <item><c>cl_frameprofiler_watch</c> — space-separated scope names (top-level or nested) printed every window
+///         as <c>[frameprofile] watch:</c> with their per-frame mean and worst frame to 0.001 ms, even when far too
+///         small for the top-10 <c>ms/frame</c> line (which stops at 0.05 ms). For measuring a small new system.</item>
 /// </list></para>
 ///
 /// <para><b>Hotkey.</b> <c>Ctrl+F11</c> toggles the expanded overlay — top live scopes
@@ -154,6 +157,10 @@ public partial class FrameProfiler : CanvasLayer
           // spectator camera's own "spectator.cam" scope went away with T77: SpectatorCamera has no per-frame work
           // now; its FreeFly/Follow evaluation is the camera host's, counted under "camhost".)
           "replay.bar",
+          // [match events, 2026-12-21] The replay bar's event strip (ReplayControlBar → ReplayEventStrip): places the
+          // strip, works out whose events show, and lays the icons out again only when one of those changed. Run after
+          // "replay.bar" has closed, so it is its own line, not part of the bar's. (Its icon drawing is the renderer's.)
+          "replay.events",
           // [T77] The camera-director host (CameraDirectorHost): evaluates the active camera director (replay
           // free fly / follow, and the live-spectate seam) and writes its pose onto the camera. Its own node,
           // so its own line; idle (an early-out) outside a replay unless cl_camera_director is set.
@@ -320,6 +327,11 @@ public partial class FrameProfiler : CanvasLayer
     // (perf-investigation) per-scope inclusive-ms summed over the snapshot window → a steady-state top-scope
     // breakdown printed each snapshot, so every experiment yields comparable per-frame averages without a hitch.
     private readonly Dictionary<string, double> _windowScopeMs = new();
+    // cl_frameprofiler_watch: the watched scopes' worst single frame in the window (their mean comes from
+    // _windowScopeMs). Parsed only when the cvar's text changes.
+    private readonly Dictionary<string, double> _windowWatchMax = new();
+    private string _watchText = "";
+    private string[] _watch = Array.Empty<string>();
     private readonly Dictionary<string, double> _windowScopeAlloc = new();   // bytes per scope this window (GC audit)
     private int _initGc0, _initGc1, _initGc2;
     private double _initGcPauseMs;
@@ -595,6 +607,9 @@ public partial class FrameProfiler : CanvasLayer
             // (perf-investigation) sum into the snapshot window for the steady-state top-scope dump.
             _windowScopeMs.TryGetValue(kv.Key, out double ws);
             _windowScopeMs[kv.Key] = ws + kv.Value;
+            if (_watch.Length > 0 && Array.IndexOf(_watch, kv.Key) >= 0
+                && (!_windowWatchMax.TryGetValue(kv.Key, out double wm) || kv.Value > wm))
+                _windowWatchMax[kv.Key] = kv.Value;
             // (GC audit 2026-08-03) same aggregation for ALLOCATION, so the snapshot can print a
             // steady-state allocator census (KB/s per scope) instead of only hitch-frame samples.
             if (bytes > 0)
@@ -985,6 +1000,7 @@ public partial class FrameProfiler : CanvasLayer
             }
             Emit(sb.ToString(), toConsole: false);
         }
+        EmitWatched();
 
         // (GC audit 2026-08-03) The steady-state ALLOCATOR census: top scopes by bytes over the window,
         // as KB/s — the evidence line for the 15 MB/s ambient churn (hitch trees only sample the hitch
@@ -1010,6 +1026,8 @@ public partial class FrameProfiler : CanvasLayer
 
         _windowHist.Reset();
         _windowScopeMs.Clear();
+        _windowWatchMax.Clear();
+        RefreshWatchList();
         _windowScopeAlloc.Clear();
         Array.Clear(_windowHitchByClass);
         _windowRecovery = 0;
@@ -1596,6 +1614,36 @@ public partial class FrameProfiler : CanvasLayer
         cvars.Register("cl_frameprofiler_rendertime", "0");
         // Transient trigger (NOT archived): `set cl_frameprofiler_dump 1` writes the forensic ring CSV + re-arms.
         cvars.Register("cl_frameprofiler_dump", "0");
+        // Scopes to print every window to 0.001 ms (see the class summary); empty = none.
+        cvars.Register("cl_frameprofiler_watch", "");
+    }
+
+    /// <summary>Re-read <c>cl_frameprofiler_watch</c> (once a window; parses only when its text changed).</summary>
+    private void RefreshWatchList()
+    {
+        string text = ClientCvars()?.GetString("cl_frameprofiler_watch") ?? "";
+        if (text == _watchText)
+            return;
+        _watchText = text;
+        _watch = text.Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+    }
+
+    /// <summary>The <c>cl_frameprofiler_watch</c> line: each watched scope's mean per frame over the window and its
+    /// worst frame. A scope that never ran in the window prints 0.</summary>
+    private void EmitWatched()
+    {
+        if (_watch.Length == 0 || _windowHist.Count == 0)
+            return;
+        var sb = new StringBuilder("[frameprofile] watch: ");
+        for (int i = 0; i < _watch.Length; i++)
+        {
+            _windowScopeMs.TryGetValue(_watch[i], out double total);
+            _windowWatchMax.TryGetValue(_watch[i], out double max);
+            if (i > 0) sb.Append("  ");
+            sb.Append(_watch[i]).Append(' ').Append((total / _windowHist.Count).ToString("0.000"))
+              .Append(" (max ").Append(max.ToString("0.000")).Append(')');
+        }
+        Emit(sb.ToString(), toConsole: false);
     }
 
     /// <summary>Effective mode: 0 off / 1 graph+hitch-log+record / 2 +console snapshot. Debug-default-on.</summary>
